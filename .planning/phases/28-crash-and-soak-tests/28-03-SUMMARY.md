@@ -64,7 +64,7 @@ completed: 2026-11-28
 - `crash.sh stop-round R`: build, the 45 s wait, then `setup` in the first round (R = 1 or R = `CRASH_ONLY`), or `load_env R-1`, `check_round R-1` and `finish_round R-1`. Then `load_round R`, `round.env` (round, seed, kill time, load start epoch, line count of `mount.log`) with `sync`, and `LOAD STARTED`. Then it watches the load. A load process that ends prints `LOAD ENDED p<I> rc=<rc>` and writes `load-ended`, and the next `check_round` fails with `load p<I> ended before the stop (...)`. If no stop comes within kill time + 600 s, the container exits 1.
 - `crash.sh stop-final`: build, wait, `check_round` of the last round, `end_run`. `crash.sh note TEXT...`: appends the lines to `run.log`, copies the log to `/out`, and keeps `failed-r<R>/` when `CRASH_KEEP=R`.
 - `crash-host.sh crash stop`: the containers `slicefs-crash-<seed>-r<R>` (`-d`, `--init`, no `--rm`), then `slicefs-crash-<seed>-final` (`--rm --init`, in the background with `wait`). Per round: up to 600 polls of `docker logs`, one per second, for `LOAD STARTED round=<R> `; `sleep` of kill_after_ms; a check that the container runs and has no `LOAD ENDED` line; `docker kill`, `docker wait`, the log to `containers/r<R>.log` (also printed to the host output), `docker rm`; the line `host: round <R> killed after <ms> ms`. The shared docker options are in one array. One trap kills and removes the current container (round, final or note). The check that no other `slicefs-crash-` container runs is kept.
-- `CRASH_ONLY` and both plant forms work in the stop mode (the same `[ "$PLANT" = "$R" ]` test, now in `check_round`).
+- `CRASH_ONLY` and `CRASH_PLANT=R` work in the stop mode (the same `[ "$PLANT" = "$R" ]` test, now in `check_round`; run g). `CRASH_PLANT=snap<R>` uses the same `snap_compare` code, but it did not run in the stop mode.
 
 ## Task Commits
 
@@ -150,6 +150,7 @@ None. Every planned run gave the expected result at the first try.
 ## Not yet seen in a live run
 
 - The `LOAD ENDED` path, the "container ended before the stop" path, the HANG at load start (600 polls), the late-stop exit, and a container end with a status other than 1 or 2. Only the FAIL path of a check (run g) and the host trap (run t) ran live. The code paths are short, but plan 28-06 must not count them as proven.
+- `CRASH_PLANT=snap<R>` in the stop mode (it ran only in the kill mode, 28-02 run e).
 - The in-flight partial-write branch had no live match here either: no `+m` in any `matched=` field. In the stop mode `matched` is mostly hi (the started operation is there), sometimes hi-1.
 
 ## Deferred Issues
@@ -173,6 +174,7 @@ None.
 
 - The 600 polls for `LOAD STARTED` also cover the cargo build of each round container. With a warm build (here) the first container needs about 50 s. On a cold CI runner the build can take more than 600 s (the build limit is 2400 s), so plan 28-05 should build once before the round loop, or allow more polls for the first container.
 - The 50-round stop run needs about 75 min here (see the estimates); a limit of 150 min is two times that.
+- **A possible cut journal record in the stop mode (not seen).** In the kill mode the load processes exit by themselves, so each journal ends on a full record. `docker kill` ends them at any point. `crash_load` writes each record with one `write_all` of the full line (`journal.rs`, `Writer::line`). But Linux can end a write that crosses a 4 KiB page boundary at that boundary when SIGKILL comes, and `journal::parse` rejects a journal whose last record has no line end. Then `check` exits 2, and the round fails with `check p<I>: input error (status 2)` (the check output says `the last record has no line end`). This needs a record across a page boundary and the kill in that short time, so it is rare. The 13 checked stop rounds of runs f, g, h, l and f2 had 52 journals with no such case; the 50-round stop run has 200. If it happens, it is an oracle issue (rule 12), not a product bug: a cut last `S` record means that the operation did not start, and a cut `D` or `F` record only lowers what the check can claim. A fix would treat a cut last record as absent, with a unit test.
 
 ## Threat Flags
 
