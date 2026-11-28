@@ -152,6 +152,9 @@ fn cmd_check(root: &Path, journal: &Path, model_in: &Path, model_out: &Path, mod
     let bytes = std::fs::read(model_in).map_err(|e| format!("{}: {e}", model_in.display()))?;
     let (j, m) = check_inputs(&text, &bytes).map_err(|e| format!("{} and {}: {e}", journal.display(), model_in.display()))?;
     let out = check::check(root, &j, &m, mode)?;
+    if let Some(n) = journal::cut_note(&j) {
+        println!("{n}");
+    }
     for l in out.lines(j.proc) {
         println!("{l}");
     }

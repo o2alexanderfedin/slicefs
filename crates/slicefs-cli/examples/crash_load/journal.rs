@@ -6,6 +6,9 @@
 //! - `D <k>`: after operation k returned ok (not synced)
 //! - `F <k>`: synced after an fsync or fsyncdir operation k returned ok
 //! - `E <k> <errno>`: synced when operation k failed; it is the last record
+//!
+//! A last record with no line end (cut by a stop of the whole container)
+//! counts as absent; any other bad record is an error.
 
 use crate::model::Op;
 use std::fs::{File, OpenOptions};
@@ -65,6 +68,11 @@ pub struct Journal {
     pub lo: u64,
     /// The `E` record: (k, errno).
     pub error: Option<(u64, i32)>,
+    /// The text of a cut last record (no line end at the end of the file),
+    /// which counts as absent. `docker kill` can cut the last write of the
+    /// journal. A cut S means that the operation did not start; a cut D or F
+    /// only lowers what the check can claim.
+    pub cut: Option<String>,
 }
 
 impl Journal {
@@ -74,11 +82,23 @@ impl Journal {
     }
 }
 
-/// Parses a journal; any record out of the rules is an error.
+/// The NOTE line of a dropped cut last record, for the check output.
+pub fn cut_note(j: &Journal) -> Option<String> {
+    let c = j.cut.as_ref()?;
+    let shown: String = c.chars().take(80).collect();
+    Some(format!("NOTE p{}: the last journal record has no line end (cut by the stop); it counts as absent: {shown:?}", j.proc))
+}
+
+/// Parses a journal; any record out of the rules is an error. A last record
+/// with no line end is dropped and kept in `cut`; the records before it
+/// follow the rules as usual.
 pub fn parse(text: &str) -> Result<Journal, String> {
-    if !text.is_empty() && !text.ends_with('\n') {
-        return Err("the last record has no line end".into());
-    }
+    let (text, cut) = if text.is_empty() || text.ends_with('\n') {
+        (text, None)
+    } else {
+        let i = text.rfind('\n').map_or(0, |i| i + 1);
+        (&text[..i], Some(text[i..].to_string()))
+    };
     let mut lines = text.lines().enumerate();
     let (_, h) = lines.next().ok_or("the journal is empty")?;
     let hw: Vec<&str> = h.split(' ').collect();
@@ -92,7 +112,7 @@ pub fn parse(text: &str) -> Result<Journal, String> {
     // The seed is only for a person who reads the journal; it must be hex.
     u64::from_str_radix(&field(hw[3], "seed=")?, 16).map_err(|e| format!("line 1: seed: {e}"))?;
     let model_hash = field(hw[4], "model=")?;
-    let mut j = Journal { proc, model_hash, ops: Vec::new(), done: Vec::new(), lo: 0, error: None };
+    let mut j = Journal { proc, model_hash, ops: Vec::new(), done: Vec::new(), lo: 0, error: None, cut };
     for (i, l) in lines {
         let n = i + 1;
         if j.error.is_some() {
@@ -192,7 +212,38 @@ mod tests {
         assert!(parse("").is_err());
         assert!(parse("S 1 create f1\n").is_err());
         assert!(parse("H 2 proc=1 seed=1 model=a\n").is_err());
-        assert!(parse(&format!("{H}S 1 create f1\nD 1")).is_err(), "no line end");
         assert!(parse(&format!("{H}S 1 chmod f1\n")).is_err());
+    }
+
+    /// `docker kill` can cut the last write of the journal (stop mode). A cut
+    /// last record counts as absent: a cut S means that the operation did not
+    /// start; a cut D or F only lowers what the check can claim.
+    #[test]
+    fn a_cut_last_record_counts_as_absent() {
+        let j = parse(&format!("{H}S 1 create f1\nD 1\nS 2 write f1 0 4")).unwrap();
+        assert_eq!((j.hi(), j.lo, j.done.clone()), (1, 0, vec![true]), "cut S");
+        let j = parse(&format!("{H}S 1 create f1\nD")).unwrap();
+        assert_eq!((j.hi(), j.done.clone()), (1, vec![false]), "cut D");
+        // "F 1" of a cut "F 12" must not count as a record of operation 1.
+        let j = parse(&format!("{H}S 1 fsync f1\nD 1\nF 1")).unwrap();
+        assert_eq!((j.hi(), j.lo), (1, 0), "cut F");
+        let j = parse(&format!("{H}S 1 create f1\nE 1 10")).unwrap();
+        assert_eq!((j.hi(), j.error), (1, None), "cut E");
+        assert_eq!(j.cut.as_deref(), Some("E 1 10"));
+        assert!(cut_note(&j).unwrap().starts_with("NOTE p2: the last journal record has no line end"));
+        let j = parse(&format!("{H}S 1 create f1\n")).unwrap();
+        assert!(j.cut.is_none() && cut_note(&j).is_none());
+    }
+
+    #[test]
+    fn a_bad_record_before_the_cut_one_is_still_refused() {
+        // A cut record that is not the last one: the next record follows it
+        // on the same line.
+        assert!(parse(&format!("{H}S 1 create f1\nD 1S 2 create f2\nD 2\n")).is_err());
+        assert!(parse(&format!("{H}S 1 create f1\nD 1S 2 create f2\nD 2")).is_err());
+        assert!(parse(&format!("{H}S 1 chmod f1\nD")).is_err());
+        assert!(parse(&format!("{H}S 2 create f1\nS 3 cr")).is_err());
+        // A cut H record leaves no record at all.
+        assert!(parse("H 1 proc=2 seed=00").unwrap_err().contains("empty"));
     }
 }
