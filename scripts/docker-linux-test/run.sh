@@ -182,7 +182,7 @@ case "${1:-all}" in
     "${RUN_OPTS[@]}" -v "$D":/v230:ro "${RUN_IMG[@]}" bash -c '
       set -o pipefail
       command -v shellcheck >/dev/null || { echo "migrate: shellcheck is not in the image" >&2; exit 1; }
-      shellcheck /dk/migrate-test.sh || exit 1
+      shellcheck /dk/migrate-test.sh /src/scripts/migrate-store.sh || exit 1
       rm -rf /target/v230/src || exit 1
       mkdir -p /target/v230/src || exit 1
       tar -xf /v230/v2.3.0.tar -C /target/v230/src || exit 1
