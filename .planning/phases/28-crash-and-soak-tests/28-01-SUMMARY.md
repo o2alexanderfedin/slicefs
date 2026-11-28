@@ -75,7 +75,7 @@ completed: 2026-11-28
 - The load draws every operation (create, write, append, truncate, rename across folders and over a file, unlink, mkdir, rmdir, fsync, fsyncdir) with the plan weights, the size mix (1 B to 4 MiB writes, files to 8 MiB), 30 % shared pool tags, the caps (40 files, 8 folders, 24 MiB) and the rate bucket (8 MiB start, `--rate-kib`).
 - The check walks the real tree once (64 KiB blocks), steps model(k) from lo to hi with digests that change only for touched paths, tries the in-flight write prefix, and on a FAIL prints the nearest k and its first differences (path, types, sizes, first different offset).
 - `crash.sh kill` and `crash-host.sh`: the whole round of the interfaces, with a time limit per step, `failed-r1/` on a failure, and the run log in CRASH_OUT.
-- Docker results: 5 real rounds pass (1 and 4 processes), 2 planted rounds fail with exit 1 and keep `failed-r1/`.
+- Docker results: 7 real rounds pass (1 tracer round with 1 process; 3 default rounds, the gate smoke and 2 high-rate rounds with 4 processes). 2 planted rounds fail with exit 1 and keep `failed-r1/`. A host `timeout 40` stops the run with rc=124 and leaves no `slicefs-crash-` container.
 
 ## Task Commits
 
@@ -96,6 +96,9 @@ All runs: OrbStack, kernel 7.2.12, 32 CPUs, `Workers: 8 (default)`, release buil
 | T3 default | 3333333333333333 | 4 | 68942 | 72 s | 0 | 65 | 2 / 1 | 1096, 1179, 1066, 1064 | PASS |
 | T3 planted | bc80e9d0a46b45af | 4 | 57421 | 59 s | 1 | 238 | 1 / 0 | 744, 830, 774, 757 | FAIL (planted, exit 1) |
 | Gate smoke (`CRASH_KILL_MAX_MS=20000`) | e70473e7f0955240 | 4 | 4108 | 6 s | 0 | 44 | 0 / 0 | 165, 238, 125, 141 | PASS |
+| High rate (`CRASH_RATE_KIB=65536 CRASH_KILL_MAX_MS=5000`) | aaaaaaaaaaaaaaaa | 4 | 4082 | 6 s | 1 | 188 | 0 / 0 | 568, 559, 582, 535 | PASS |
+| High rate (same) | bbbbbbbbbbbbbbbb | 4 | 3678 | 6 s | 0 | 101 | 0 / 0 | 281, 288, 275, 265 | PASS |
+| Host stop (`timeout 40` on the host) | 3333333333333333 | 4 | - | - | - | - | - | - | rc=124, container gone within 4 s |
 
 - A round takes about `kill_after_ms` + 2 to 4 s (the remount takes 0 to 1 s; the four checks, the unmount, scrub and stats take about 1 to 2 s together).
 - With the default kill range (3 to 75 s, mean 39 s), a 50-round run needs about 50 x 42 s = 35 min, plus the build and the 45 s wait.
@@ -153,7 +156,7 @@ Recorded under rule 15 (reversible):
 ### Other notes
 
 - **Tracer file scope:** Task 1 already used `content.rs`, `model.rs` and `load.rs` (the plan lists them in Task 2). The tracer limited what they do: `apply` refused every operation but create, write, append, fsync and fsyncdir, and the generator drew only create, writes of at most 4 KiB and fsync. Task 2 then filled them in.
-- **TDD and rule 2:** the RED step of Task 2 is a compile failure (25 errors: the tests named functions that did not exist yet, such as `manifest`, `check_inputs`, `MAX_FILES` and `Op::Rename` support). It was not committed, because rule 2 allows only commits with a green workspace. One commit holds the tests and the code.
+- **TDD and rule 2:** the RED step of Task 2 is a compile failure (25 errors: the tests named items that did not exist yet: `manifest`, `check_inputs`, the caps `MAX_FILES`, `MAX_DIRS`, `MAX_BYTES`, `MAX_FILE`, and the imports `fill`, `Op` and `FileExt` in `check.rs`). It was not committed, because rule 2 allows only commits with a green workspace. One commit holds the tests and the code.
 - **Tracer gate vs rule 5:** the two Task 1 Docker runs (pass and planted) on the final Task 1 tree are the tracer gate evidence; they were not run again.
 - **Commit guard:** the generic executor guard allows only `agent-*` branches in a worktree. This plan ran on `exec/28-01`, the branch that the orchestrator and rule 1 assign, so the commits are there. The protected-branch and detached-HEAD checks passed.
 - **Workspace gate:** `cargo test --workspace` ran on the tree of `87f33a6`. No file under `crates/`, `vendor/` or the cargo files changed after it, so the pass is valid for the later commits (rule 2). The gate log says so.
@@ -164,6 +167,11 @@ Recorded under rule 15 (reversible):
 - `retry_tests` did not fail; no rerun was needed (rule 6).
 - bash prints a job line `Killed $B mount ...` on stderr after `kill -9` of the daemon. It is harmless and shows in the run output (also in the gate log smoke section).
 
+## Deferred Issues
+
+- The unit test `load::tests::bucket_waits_when_empty` asserts that a take from a full bucket returns in under 50 ms of wall time. It passed in every run, but a slow or busy machine could break it. If `crates/` changes again, drop that upper bound.
+- CRSH-01 is marked complete for one round only. The 50-round runs are plan 28-06.
+
 ## Known Stubs
 
 None. `snap_every=-` and `rounds=1` in the header are the documented scope of this plan (snapshots and the round loop come in 28-02).
@@ -173,7 +181,7 @@ None. `snap_every=-` and `rounds=1` in the header are the documented scope of th
 - `crash.sh` runs `round 1` once with `N=1`. The `round` function sets `RES` (PASS, FAIL, HANG) and `WHY`, plus the field variables `OPS FSY MAT COM GCS REM SCRUB STA MIB`. The main code after it prints the round line and the RESULT line. For the loop, call `round $R` for R = 1..N (or only `CRASH_ONLY`), keep the store and the models between rounds, and stop at the first bad round (`keep $R` copies `failed-r$R/`).
 - Per round: `p<I>.model-in` is the copy of the model at the start of the round; on a pass `p<I>.model.out` replaces `p<I>.model`. The journal is new each round (`rm -f`, and `run` truncates it). `mount.log` grows over the whole run; the commit and GC counts use the lines of the load mount only.
 - `crash-host.sh` accepts only `crash kill` now. It already passes `CRASH_ROUNDS`, `CRASH_ONLY`, `CRASH_SNAP_EVERY`, `SOAK_*` and `CRASH_CAP_MIB` into the container.
-- In all 6 real rounds every load process was killed in a `write` and got `E <k> 107` at once. `matched` was always hi-1 (or lo when hi was the fsync): the rate bucket sleeps before `S` is written, so the kill nearly always comes while the process waits, and the next request fails at `open`. The in-flight prefix rule therefore did not fire in Docker; only the unit tests cover it. A higher `CRASH_RATE_KIB` in a test run would put more kills inside a write.
+- **In-flight coverage (decision needed before 28-06).** In every real round each `matched` item was hi-1, or lo when op hi was the fsync: the operation that the kill hit never reached the tree. The journal tails of the planted default round (4 processes) were all `E <k> 107` in a `write`: the rate bucket sleeps before `S` is written, so at the default 1024 KiB/s the kill nearly always comes while the process waits, and the next request fails at `open`. In the 2 high-rate rounds (`CRASH_RATE_KIB=65536`), the tails of the second one show `E <k> 103` (ECONNABORTED: a request was in flight and was aborted) for 3 of 4 processes (a 4794-byte write, two fsyncs) and `E 288 107` for a rmdir; still no `k+m` match. So the prefix part of the rule (m > 0) has no live evidence yet; only the unit tests cover it. Rule 11 allows only the defaults for the accepted runs, so a higher rate does not reach the 28-06 evidence unless the default changes. I did not change the default rate: this is for the orchestrator to decide.
 - The store grew to 238 MiB in one 57 s round and fell to 65 MiB after the online GC in the 69 s round. Over 50 rounds the store carries over, so watch `store_mib` and the volume size.
 
 ## Threat Flags
