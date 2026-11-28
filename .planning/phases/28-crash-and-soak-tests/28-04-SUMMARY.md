@@ -19,9 +19,9 @@ affects: [28-05, 28-06]
 actuals:
   tokens: 9300
   tasks: 2
-  commits: 3
+  commits: 6
 plan_head_before: c8e752bac920f6ae6c387322146323ed546a6b8e
-plan_head_after: c2cf1e8951a08eba90d0d48d4a2e82dad3aaa5e4
+plan_head_after: (the commit of this SUMMARY update; 6 commits from plan_head_before, the 2 SUMMARY commits included)
 
 tech-stack:
   added: []
@@ -45,6 +45,7 @@ key-decisions:
   - "A cut last journal record counts as absent only in --mode crashed; --mode clean still exits 2 on it"
   - "Extra steps line per cycle with stop, check, unmount, scrub and stats times in ms"
   - "The soak refuses CRASH_ONLY and CRASH_PLANT (exit 2): it has no rounds and no plant"
+  - "check_round counts ops and fsynced from whole journal lines only, so a cut F record cannot make a round VOID"
 
 requirements-completed: []
 
@@ -70,13 +71,17 @@ completed: 2026-11-28
 - A cycle that is not PASS stops everything, keeps `failed-c<C>/` (store, journals, model-in files, run outputs, `mount.log`, `check.out`, `scrub.out`, `stats.out`, `hwm.last`), writes `RESULT soak: FAIL cycle=<C> reason=<RES>: <why>` and exits 1.
 - At the end: `vmhwm cycles=<v1,...> first= last= max= cap=`, the NOTE line on a rise of more than 10 %, the stats of the last cycle, `RESULT soak: PASS cycles=<n> time=<s>s`. The log is `CRASH_OUT/soak-<seed>.log`.
 - `crash-host.sh soak`: one container `slicefs-crash-<seed>-soak` through `run_last` (the same options, `--init`, the leftover check and the trap as the kill mode).
+- `check_round` (both crash modes) counts `ops=` and `fsynced=` from whole journal lines only (`whole`), so a cut last record does not change them. Before this, a last line cut to `F` gave `fsynced=0`, and the VOID rule failed a round that passed the check.
 - `crash_load` (orchestrator task): `journal::parse` drops a last record with no line end and keeps its text in `Journal.cut`. `cmd_check` prints `NOTE p<I>: the last journal record has no line end (cut by the stop); it counts as absent: "<text>"` before the check lines. `check --mode clean` returns an input error (status 2) on a cut record.
 
 ## Task Commits
 
 1. **Orchestrator task: a cut last journal record counts as absent (TDD)** - `43d6ef9` (fix)
 2. **Task 1: soak mode in crash.sh and crash-host.sh** - `b92e104` (feat)
-3. **Task 2: gate log** - `c2cf1e8` (docs)
+3. **Task 2: gate log** - `c2cf1e8` (docs), refreshed after the fix below
+4. **SUMMARY** - `17e98b0` (docs)
+5. **Fix: ops and fsynced from whole journal lines** - `2148ab1` (fix)
+6. **SUMMARY and gate log update** - the last commit (docs)
 
 ## Runs
 
@@ -86,10 +91,15 @@ All runs: OrbStack, kernel 7.2.12, 32 CPUs, `workers=8(default)`, release build,
 |-----|----------|--------|-------|
 | dbg | `SOAK_SECS=60 SOAK_CYCLE_SECS=30` (extra, uncommitted tree) | PASS, rc=0 | 2 cycles, VmHWM 53, 59 MiB; the NOTE line came (59 > 53 x 1.1); no GC in 30 s; store 150, 283 MiB |
 | j | `CRASH_CAP_MIB=1 SOAK_SECS=60 SOAK_CYCLE_SECS=60` (planted) | FAIL, rc=1 | `cycle 1/1 ... vmhwm_mib=94 ... result=FAIL reason=vmhwm 94 MiB > cap 1 MiB`; `RESULT soak: FAIL cycle=1 reason=FAIL: vmhwm 94 MiB > cap 1 MiB`; `failed-c1/` kept; no container left |
-| i | `SOAK_SECS=480 SOAK_CYCLE_SECS=120`, `dirty=no` | PASS, rc=0 | 4 cycles, each `gcs=2`, VmHWM 83, 88, 81, 81 MiB, no NOTE; `RESULT soak: PASS cycles=4 time=493s` |
-| a | kill smoke (28-02 run a: seed `...02a8`, 3 rounds, kill max 15 s) | PASS, rc=0 | the same seeds and store_mib (25, 44, 30) as 28-02 and 28-03 |
-| f | stop smoke (28-03 run f: seed `...03b9`, 3 rounds, snap every 2, kill max 15 s) | PASS, rc=0 | three `host: round R killed` lines; round 3 `snapshots=1/1`; no cut journal record (no `NOTE p` line) |
-| m | `SOAK_SECS=1200`, all else default, `dirty=no` | PASS, rc=0 | see below |
+| i | `SOAK_SECS=480 SOAK_CYCLE_SECS=120`, `dirty=no`, on `b92e104` | PASS, rc=0 | 4 cycles, each `gcs=2`, VmHWM 83, 88, 81, 81 MiB, no NOTE; `RESULT soak: PASS cycles=4 time=493s` |
+| a | kill smoke (28-02 run a: seed `...02a8`, 3 rounds, kill max 15 s), on `b92e104` | PASS, rc=0 | the same seeds and store_mib (25, 44, 30) as 28-02 and 28-03 |
+| f | stop smoke (28-03 run f: seed `...03b9`, 3 rounds, snap every 2, kill max 15 s), on `b92e104` | PASS, rc=0 | three `host: round R killed` lines; round 3 `snapshots=1/1`; no cut journal record (no `NOTE p` line) |
+| m | `SOAK_SECS=1200`, all else default, `dirty=no`, on `b92e104` | PASS, rc=0 | see below |
+| a2 | run a again on `2148ab1` (gate smoke) | PASS, rc=0 | the same ops, fsynced and matched values as run a |
+| f2 | run f again on `2148ab1` (gate smoke) | PASS, rc=0 | `RESULT crash-stop: PASS rounds=3 time=162s`; round 3 `snapshots=1/1` |
+| i2 | run i again on `2148ab1` (gate smoke) | PASS, rc=0 | VmHWM 78, 79, 82, 95 MiB; the NOTE line came live (`NOTE vmhwm rose from 78 to 95 MiB over 4 cycles`); store_mib 174, 49, 50, 47 |
+
+The gate log uses runs a2, f2 and i2. The fix of `2148ab1` changes only `check_round` and adds `whole`; the soak does not call `check_round`, so run m stays valid evidence for this plan (it is not an accepted log; that is 28-06).
 
 ### Run m (for plans 28-05 and 28-06)
 
@@ -101,14 +111,14 @@ Base seed `31ff357b8308cbbd`, code `f3e328aef965`, `dirty=no`, header `cycle_sec
 | 2 | 10494, 10598, 9045, 10243 | 20 / 9 | 97 | 309 | 2.8 s | 0.27 s | 0.07 s | 0.05 s | 0.01 s | 604 s |
 
 - `vmhwm cycles=92,97 first=92 last=97 max=97 cap=512`. No NOTE (97 is 5 % above 92). Total `time=1208s`.
-- The steps after the load take about 3 to 4 s per cycle together. The stop (1.8 to 3.8 s in all runs) is most of it: a process can sleep in the rate bucket before its next write (up to 4 s for a 4 MiB write at 1024 KiB/s), and it sees the stop file only after that write.
-- At the end the live data was 79 MiB and the packs 307 MiB. The online GC kept the store at 300 to 450 MiB in the 600 s cycles (20 commits, 9 GCs per cycle).
+- The steps after the load take about 3 to 4 s per cycle together. The stop (0.8 to 4.1 s in all runs) is most of it: a process can sleep in the rate bucket before its next write (up to 4 s for a 4 MiB write at 1024 KiB/s), and it sees the stop file only after that write.
+- At the end the live data was 79 MiB and the packs 307 MiB. In the two 600 s cycles the store was 441 and 309 MiB after the unmount (20 commits, 9 GCs per cycle).
 
 ### Estimates for 28-06 and 28-05
 
 - A cycle of the default length takes `600 s + about 4 s`. The 2-hour soak (12 cycles) takes about 12 x 604 s = 121 min, plus about 1 min for the build and the 45 s wait. A run limit of 150 min leaves 25 % room; 180 min leaves 50 %.
 - The step limits (load stop 120 s, check 60 s, unmount 120 s, scrub 60 s, stats 60 s) are 30 times or more above every measured value.
-- Store size: expect 300 to 500 MiB at any cycle end, not a steady rise (cycle 2 was smaller than cycle 1). Watch `store_mib` in the 2-hour log.
+- Store size: two 600 s cycles gave 441 and 309 MiB. That is too few cycles to say there is no rise. In the 2-hour log, watch `store_mib` and `scrub_ms` over the 12 cycles (the scrub limit is 60 s; it took 0.06 s here).
 
 ## Files Created/Modified
 
@@ -141,6 +151,7 @@ Recorded under rule 15 (reversible):
 - **Extra debug run** (dbg, 2 cycles of 30 s) before runs j and i, to find script bugs without a long run. It found none.
 - **Rule 5:** all Docker runs and the two cargo gates ran in the background with `timeout`. One wait for the workspace test was a foreground until-loop; it was moved to the background by the shell and ended with the test.
 - **Commit order:** the scripts were committed after run j and the debug run, before run i, so that runs i, a, f and m have `dirty=no`. Run i then passed with no change.
+- **[Rule 1 - Bug] ops and fsynced from a cut journal record** (found in review after the first SUMMARY, before any live case). `check_round` read `fsynced=` with awk over the raw journal. A last line cut to `F` has no number, so the value was 0, and the VOID rule (`fsynced` 0 for a process) failed a stop round that the check passed. A cut `S` line also made `ops=` one too high. Fix: the counts read only the lines that have a line end (`whole`), the same rule as `crash_load check`. Checked on the host with three journals (cut F, cut S, whole). Then the kill, stop and soak smokes ran again on `2148ab1` (runs a2, f2, i2) and the gate log was written again from them. Commit `2148ab1`.
 
 ### Other notes
 
@@ -156,7 +167,6 @@ None. Every planned run gave the expected result at the first try.
 
 - VOID (a process with 0 operations), HANG of any soak step, the load-ended and daemon-exited paths of the load watch, and the empty-sample FAIL. Only the cap FAIL (run j) ran live.
 - A cut journal record: no `NOTE p` line in any run of this plan (the stop smoke had 12 journals). Only the unit tests cover it.
-- `OPS` and `fsynced` in `crash.sh` come from grep and awk on the raw journal. With a cut `S` last line, `grep -c '^S '` counts it, so `ops=` can be one more than the `hi` of the check. This is only a field of the round line, not the check.
 
 ## Deferred Issues
 
@@ -172,7 +182,8 @@ None.
 - CI soak job (28-05): the job time is the build (cold on a runner) + 45 s + 12 x about 604 s. Give the job at least 150 min plus the cold build time.
 - Expect a VmHWM near 90 to 100 MiB per 600 s cycle here (cap 512). A NOTE line in the 2-hour log is a leak sign to report, not a failure.
 - The `crash_load` change (`43d6ef9`) changes the code hash, so the 50-round logs of 28-06 must run on a tree that includes it (they do, if 28-06 starts after this merge).
-- The doc (28-05) should say: a cut last journal record counts as absent in a crashed check, with a NOTE line; a clean check refuses it.
+- The doc (28-05) should say: a cut last journal record counts as absent in a crashed check, with a NOTE line; a clean check refuses it. The `ops=` and `fsynced=` fields of the round line skip it too.
+- If a stop round shows a `NOTE p<I>: the last journal record has no line end` line, that is expected and not a finding.
 
 ## Threat Flags
 
@@ -181,6 +192,6 @@ None. No network endpoint, no auth path. The new files (`/work/run/stop`, `/work
 ## Self-Check: PASSED
 
 - Files: `crash.sh`, `crash-host.sh`, `journal.rs`, `check.rs`, `main.rs`, `runs/gate-28-04.log` exist.
-- Commits: 43d6ef9, b92e104, c2cf1e8 are ancestors of HEAD.
+- Commits: 43d6ef9, b92e104, c2cf1e8, 17e98b0, 2148ab1 are ancestors of HEAD.
 - Gate log: no `rc=[1-9]` line, no host or scratch path.
 - Run m: 0 `vmhwm_mib` values above 512.
