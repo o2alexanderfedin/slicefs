@@ -2,7 +2,7 @@
 # The in-container driver of the crash tests (Phase 28, CRSH-01, CRSH-02).
 # crash-host.sh runs it in named containers: the work volume at /work, the
 # output folder at /out, the repo read-only at /src.
-# Usage: crash.sh kill | stop-round R | stop-final | note TEXT...
+# Usage: crash.sh kill | stop-round R | stop-final | note TEXT... | soak
 #   kill: CRASH_ROUNDS rounds (default 50) from one base seed (CRASH_SEED).
 #   `crash_load plan --base-seed <seed> --round R` gives the seed and the
 #   kill time of round R.
@@ -22,12 +22,19 @@
 #   note TEXT...: append each TEXT to the run log and copy the log to /out
 #   (no build, no mount). CRASH_KEEP=R also keeps the files of round R.
 #   The checks of both modes are the same functions (check_round).
+#   soak (CRSH-03): the same load for SOAK_SECS (default 7200) in cycles of
+#   SOAK_CYCLE_SECS (default 600), on one store. Each cycle: mount, load,
+#   the stop file (each process ends at an operation boundary), the clean
+#   check of every subtree (every journal entry must be there), a clean
+#   unmount, scrub, stats. A sampler reads the daemon VmHWM until the daemon
+#   exits; a cycle fails when it is above CRASH_CAP_MIB (default 512, the
+#   cap of verify-phases.sh). No offline gc and no snapshots in the soak.
 #   CRASH_ONLY=R runs round R alone on a fresh store (the seed and the kill
 #   time of round R). CRASH_PLANT=R plants a file that no process made in
 #   round R; CRASH_PLANT=snap<R> changes the first snapshot record in round
 #   R (test controls of the oracle and of the compare).
 # The run log is /work/run/run.log; it is copied to /out at the end. A failed
-# round also copies its files to /out/failed-r<R>/.
+# round also copies its files to /out/failed-r<R>/ (the soak: failed-c<C>/).
 # Exit status: 0 PASS; 1 FAIL, HANG or VOID; 2 a setup error.
 set -u
 CMD=${1:-}
@@ -44,6 +51,10 @@ N=${CRASH_ROUNDS:-50}
 ONLY=${CRASH_ONLY:-}
 SE=${CRASH_SNAP_EVERY:-5}
 KEEPR=${CRASH_KEEP:-}
+SS=${SOAK_SECS:-7200}
+CY=${SOAK_CYCLE_SECS:-600}
+CAP=${CRASH_CAP_MIB:-512}
+STOPF= # the stop file of the load (the soak only)
 
 # Time limits of the steps, in seconds: about 5 times the time measured in
 # plan 28-01, at least 60 s. 28-01 measured (OrbStack, 32 CPUs, stores up to
@@ -60,17 +71,20 @@ LIM_STATS=60     # slicefs stats
 LIM_GC=60        # slicefs gc (offline)
 LIM_SNAP=60      # snapshot create; a manifest; a snapshot mount
 LIM_STOP_WAIT=600 # stop mode: the wait for docker kill after the kill time
+LIM_LOAD_STOP=120    # soak: all load processes exit after the stop file
+LIM_SOAK_UNMOUNT=120 # soak: the clean unmount after a cycle of load
 
 die(){ echo "SETUP FAILED: $*" | tee -a $LOG; exit 2; }
 bad(){ echo "SETUP FAILED: $*" >&2; exit 2; }
 # A positive whole number with no leading zero.
 num(){ case $1 in '' | *[!0-9]* | 0*) return 1 ;; esac; }
 
-# RM is the run mode in the log names and the RESULT line: kill or stop.
+# RM is the run mode in the log names and the RESULT line: kill, stop or soak.
 case "$CMD" in
   kill) RM=kill ;;
   stop-round | stop-final | note) RM=stop ;;
-  *) bad "usage: crash.sh kill | stop-round R | stop-final | note TEXT..." ;;
+  soak) RM=soak ;;
+  *) bad "usage: crash.sh kill | stop-round R | stop-final | note TEXT... | soak" ;;
 esac
 num "$P" || bad "CRASH_PROCS must be a positive number: $P"
 num "$N" || bad "CRASH_ROUNDS must be a positive number: $N"
@@ -82,6 +96,14 @@ case "$PLANT" in
   snap*) num "${PLANT#snap}" || bad "CRASH_PLANT must be R or snap<R>: $PLANT" ;;
   *) num "$PLANT" || bad "CRASH_PLANT must be R or snap<R>: $PLANT" ;;
 esac
+if [ $RM = soak ]; then
+  num "$SS" || bad "SOAK_SECS must be a positive number: $SS"
+  num "$CY" || bad "SOAK_CYCLE_SECS must be a positive number: $CY"
+  num "$CAP" || bad "CRASH_CAP_MIB must be a positive number: $CAP"
+  [ -z "$ONLY" ] || bad "the soak has no rounds: CRASH_ONLY is not used"
+  [ -z "$PLANT" ] || bad "the soak has no plant: CRASH_PLANT is not used"
+  NC=$((SS / CY)); [ $NC -ge 1 ] || NC=1
+fi
 # CRASH_ONLY=R runs only round R, on a fresh store.
 if [ -n "$ONLY" ]; then RLIST=$ONLY; N=1; FIRST=$ONLY; LAST=$ONLY
 else RLIST=$(seq 1 "$N"); FIRST=1; LAST=$N; fi
@@ -92,7 +114,11 @@ if [ "$CMD" = stop-round ]; then
 fi
 
 log(){ echo "$*" | tee -a $LOG; }
-copy_log(){ [ -f $LOG ] && cp $LOG /out/crash-$RM-$SEED.log; }
+whole(){ head -n "$(wc -l < "$1")" "$1"; } # the lines of a file that have a line end
+copy_log(){
+  [ -f $LOG ] || return 0
+  if [ $RM = soak ]; then cp $LOG /out/soak-$SEED.log; else cp $LOG /out/crash-$RM-$SEED.log; fi
+}
 
 # --- The build: the daemon and the tool in two calls, so that the features of
 # the dev-dependencies of the tool do not reach the daemon.
@@ -109,7 +135,7 @@ build_wait(){
   local w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w
 }
 
-MP=; SP=; LP=()
+MP=; SP=; HP=; LP=()
 mnt(){ # mnt <dir> <limit-s> [mount options]: mount the store at <dir> in the
   # background and wait for it. DPID is the daemon. Returns 0 when mounted,
   # 1 when the daemon exited, 2 at the time limit.
@@ -143,6 +169,7 @@ stop_all(){
   for p in ${LP[@]+"${LP[@]}"}; do kill -9 $p 2>/dev/null; done
   [ -n "$MP" ] && kill -9 $MP 2>/dev/null
   [ -n "$SP" ] && kill -9 $SP 2>/dev/null
+  [ -n "$HP" ] && kill $HP 2>/dev/null
   mountpoint -q $W/mnt && fusermount -uz $W/mnt 2>/dev/null
   mountpoint -q $W/snapmnt && fusermount -uz $W/snapmnt 2>/dev/null
   return 0
@@ -167,7 +194,11 @@ setup(){
   MP=
   for ((i = 0; i < P; i++)); do timeout 30 $T init --model-out $W/p$i.model || die "init p$i"; done
 
-  log "crash-test mode=$RM base_seed=$SEED rounds=$N only=${ONLY:--} procs=$P rate_kib=$RATE kill_ms=3000-$KMAX snap_every=$SE plant=${PLANT:--} build=release rev=${CRASH_REV:-unknown} code=${CRASH_CODE:-unknown} dirty=${CRASH_DIRTY:-unknown}"
+  if [ $RM = soak ]; then
+    log "crash-test mode=soak base_seed=$SEED soak_secs=$SS cycle_secs=$CY cycles=$NC cap_mib=$CAP procs=$P rate_kib=$RATE build=release rev=${CRASH_REV:-unknown} code=${CRASH_CODE:-unknown} dirty=${CRASH_DIRTY:-unknown}"
+  else
+    log "crash-test mode=$RM base_seed=$SEED rounds=$N only=${ONLY:--} procs=$P rate_kib=$RATE kill_ms=3000-$KMAX snap_every=$SE plant=${PLANT:--} build=release rev=${CRASH_REV:-unknown} code=${CRASH_CODE:-unknown} dirty=${CRASH_DIRTY:-unknown}"
+  fi
   log "env kernel=$(uname -r) cpus=$(nproc) workers=${WL:-unknown} commit_interval=default gc_interval=default"
   log "format: $FMT"
   [ -n "$ONLY" ] && log "NOTE round $ONLY alone: a fresh store and empty models, so the start state differs from round $ONLY of the full run"
@@ -214,8 +245,9 @@ reset_vars(){
   LP=(); RSEED=-; KILL=-; N0=0; RT0=$(date +%s)
 }
 
-# --- The load of round R: plan it, mount, start the P load processes. Both
-# modes. Returns 1 (RES and WHY set) when the round cannot start.
+# --- The load of round R: plan it, mount, start the P load processes. All
+# modes; the soak sets STOPF, the stop file of the load. Returns 1 (RES and
+# WHY set) when the round cannot start.
 load_round(){
   local R=$1 i c pl rs ka
   reset_vars
@@ -229,7 +261,7 @@ load_round(){
   for ((i = 0; i < P; i++)); do
     cp $W/p$i.model $W/p$i.model-in
     $T run --root $W/mnt/p$i --proc $i --seed $RSEED --journal $W/p$i.journal --model-in $W/p$i.model \
-      --rate-kib $RATE </dev/null >$W/p$i.run.out 2>&1 & LP[i]=$!
+      --rate-kib $RATE ${STOPF:+--stop-file $STOPF} </dev/null >$W/p$i.run.out 2>&1 & LP[i]=$!
   done
   return 0
 }
@@ -270,8 +302,10 @@ check_round(){
   local R=$1 i c t n1 names want k pm void= tot sn out
   # Stop mode: a load process ended while the container still ran.
   if [ -f $W/load-ended ]; then RES=FAIL; WHY="load $(head -1 $W/load-ended)"; return; fi
-  OPS=$(for ((i = 0; i < P; i++)); do grep -c '^S ' $W/p$i.journal; done | paste -sd,)
-  FSY=$(for ((i = 0; i < P; i++)); do awk '$1 == "F" { k = $2 } END { print k + 0 }' $W/p$i.journal; done | paste -sd,)
+  # Only whole lines: a docker kill can cut the last record (crash_load
+  # check counts a cut last record as absent, so these counts do too).
+  OPS=$(for ((i = 0; i < P; i++)); do whole $W/p$i.journal | grep -c '^S '; done | paste -sd,)
+  FSY=$(for ((i = 0; i < P; i++)); do whole $W/p$i.journal | awk '$1 == "F" { k = $2 } END { print k + 0 }'; done | paste -sd,)
   # VOID: a round with no real crash under load. It is applied at the end,
   # only when the round would pass, so that a FAIL is not hidden.
   case ",$FSY," in *,0,*) void="a process had no fsync reply before the kill (fsynced=$FSY)" ;; esac
@@ -348,18 +382,18 @@ check_round(){
   fi
 }
 
-# Keep the files of a failed round in /out/failed-r<R>.
-keep(){
-  local R=$1 F=/out/failed-r$1 i
+# Keep the files of a failed round in /out/failed-r<R> (or /out/<name>).
+keep(){ # keep R [name [what]]
+  local R=$1 F=/out/${2:-failed-r$1} i
   rm -rf $F; mkdir -p $F
   [ -d $W/crashed ] && cp -a $W/crashed $F/store-crashed
   cp -a $W/store $F/store
   for ((i = 0; i < P; i++)); do
     cp $W/p$i.journal $W/p$i.model-in $W/p$i.run.out $F/ 2>/dev/null
   done
-  cp $W/mount.log $W/check.out $W/scrub.out $W/stats.out $W/gc.out $W/load-ended $F/ 2>/dev/null
+  cp $W/mount.log $W/check.out $W/scrub.out $W/stats.out $W/gc.out $W/load-ended $W/hwm.last $F/ 2>/dev/null
   cp -a $W/snap $F/snap
-  echo "kept the files of round $R in failed-r$R/"
+  echo "kept the files of ${3:-round $R} in ${F#/out/}/"
 }
 
 # --- The round line of round R. A round that is not PASS also keeps its
@@ -458,6 +492,145 @@ stop_final(){
   end_run
 }
 
+# --- The soak (CRSH-03). One container, one store, NC cycles.
+# The daemon peak RSS in MiB, read as in verify-phases.sh.
+hwm(){ awk '/^VmHWM:/{print int($2/1024)}' /proc/$1/status 2>/dev/null; }
+ms(){ local t=${EPOCHREALTIME/[.,]/}; echo $((t / 1000)); } # epoch ms
+HV=; HMAX=0
+
+# One cycle C: mount and load, the stop file, the clean check, the clean
+# unmount, VmHWM, scrub, stats. It sets RES, WHY and the fields of the cycle
+# line. The models of the processes carry over from cycle to cycle.
+soak_cycle(){
+  local C=$1 i c t0 end alive names want void= n1 h
+  CHK=; HWM=; T_STOP=; T_CHECK=; T_UNMOUNT=; T_SCRUB=; T_STATS=
+  rm -f $W/stop $W/hwm.last
+  STOPF=$W/stop
+  load_round $C || return
+  # The sampler: VmHWM only grows, and it runs until the daemon exits, so the
+  # last value also covers the final commit at the unmount.
+  ( while kill -0 $MP 2>/dev/null; do h=$(hwm $MP); [ -n "$h" ] && echo $h > $W/hwm.last; sleep 0.1; done ) & HP=$!
+  log "LOAD STARTED cycle=$C seed=$RSEED"
+  # The load of the cycle. Every process and the daemon must run until the end.
+  end=$((SECONDS + CY))
+  while [ $SECONDS -lt $end ]; do
+    for ((i = 0; i < P; i++)); do
+      kill -0 ${LP[i]} 2>/dev/null || { RES=FAIL; WHY="load p$i ended before the stop ($(tail -1 $W/p$i.journal); $(tail -1 $W/p$i.run.out))"; return; }
+    done
+    kill -0 $MP 2>/dev/null || { RES=FAIL; WHY="the daemon exited under load ($(tail -1 $W/mount.log))"; return; }
+    sleep 1
+  done
+  # The clean stop: each process ends at an operation boundary with status 0.
+  t0=$(ms); touch $W/stop
+  for ((i = 0; i < LIM_LOAD_STOP * 4; i++)); do
+    alive=0; for ((c = 0; c < P; c++)); do kill -0 ${LP[c]} 2>/dev/null && alive=1; done
+    [ $alive -eq 0 ] && break; sleep 0.25
+  done
+  [ $alive -eq 0 ] || { RES=HANG; WHY=load-stop; return; }
+  for ((i = 0; i < P; i++)); do
+    wait ${LP[i]}; c=$?
+    [ $c -eq 0 ] || { [ $RES = PASS ] && { RES=FAIL; WHY="load p$i exit status $c at the stop, not 0 ($(tail -1 $W/p$i.run.out))"; }; }
+  done
+  LP=(); T_STOP=$(($(ms) - t0))
+  OPS=$(for ((i = 0; i < P; i++)); do grep -c '^S ' $W/p$i.journal; done | paste -sd,)
+  [ $RES = PASS ] || return
+  case ",$OPS," in *,0,*) void="a process made no operation in the cycle (ops=$OPS)" ;; esac
+  # The clean check of each subtree on the live mount.
+  t0=$(ms)
+  mountpoint -q $W/mnt || { RES=FAIL; WHY="no mount at the end of the load"; return; }
+  names=$(timeout -s KILL 60 ls -A $W/mnt | sort | paste -sd' ')
+  want=$(for ((i = 0; i < P; i++)); do echo p$i; done | sort | paste -sd' ')
+  [ "$names" = "$want" ] || { RES=FAIL; WHY="the mount root holds: $names"; }
+  : > $W/check.out
+  for ((i = 0; i < P; i++)); do
+    timeout -s KILL $LIM_CHECK $T check --root $W/mnt/p$i --journal $W/p$i.journal --model-in $W/p$i.model \
+      --model-out $W/p$i.model.out --mode clean >>$W/check.out 2>&1; c=$?
+    case $c in
+      0) ;;
+      1) [ $RES = PASS ] && { RES=FAIL; WHY="check p$i"; } ;;
+      137) [ $RES = PASS ] && { RES=HANG; WHY=check-p$i; } ;;
+      *) [ $RES = PASS ] && { RES=FAIL; WHY="check p$i: input error (status $c)"; } ;;
+    esac
+  done
+  tee -a $LOG < $W/check.out
+  T_CHECK=$(($(ms) - t0))
+  if [ $RES = PASS ]; then CHK=pass; else CHK=fail; return; fi
+  # The clean unmount: the daemon exits, then the sampler ends.
+  t0=$(ms)
+  LIM_UNMOUNT=$LIM_SOAK_UNMOUNT umnt $W/mnt $MP; c=$?
+  [ $c -eq 0 ] || { [ $c -eq 2 ] && { RES=HANG; WHY=unmount; } || { RES=FAIL; WHY="unmount: daemon exit status $UMNT_ST"; }; return; }
+  MP=; T_UNMOUNT=$(($(ms) - t0))
+  wait $HP; HP=
+  n1=$(wc -l < $W/mount.log)
+  COM=$(sed -n "$((N0 + 1)),${n1}p" $W/mount.log | grep -c '\[commit-timer\] committed:')
+  GCS=$(sed -n "$((N0 + 1)),${n1}p" $W/mount.log | grep -c '\[slicefs-gc\]')
+  # The memory check. An empty sample is a FAIL, not a pass.
+  HWM=$(cat $W/hwm.last 2>/dev/null)
+  case $HWM in
+    '' | *[!0-9]*) RES=FAIL; WHY="no VmHWM sample of the daemon"; HWM=- ;;
+    *) [ $HWM -le $CAP ] || { RES=FAIL; WHY="vmhwm $HWM MiB > cap $CAP MiB"; } ;;
+  esac
+  t0=$(ms)
+  timeout -s KILL $LIM_SCRUB $B scrub $W/store >$W/scrub.out 2>&1; c=$?
+  if [ $c -eq 137 ]; then SCRUB=hang; [ $RES = PASS ] && { RES=HANG; WHY=scrub; }
+  elif [ $c -eq 0 ] && grep -q 'Status *: clean' $W/scrub.out; then SCRUB=clean
+  else SCRUB=bad; [ $RES = PASS ] && { RES=FAIL; WHY="scrub status $c: $(grep -m1 'Status' $W/scrub.out)"; }; fi
+  T_SCRUB=$(($(ms) - t0)); t0=$(ms)
+  timeout -s KILL $LIM_STATS $B stats $W/store >$W/stats.out 2>&1; c=$?
+  if [ $c -eq 0 ]; then STA=ok; elif [ $c -eq 137 ]; then STA=hang; [ $RES = PASS ] && { RES=HANG; WHY=stats; }; else STA=bad; [ $RES = PASS ] && { RES=FAIL; WHY="stats status $c"; }; fi
+  T_STATS=$(($(ms) - t0))
+  MIB=$(du -sm $W/store | cut -f1)
+  [ $RES = PASS ] && [ -n "$void" ] && { RES=VOID; WHY=$void; }
+  if [ $RES = PASS ]; then
+    for ((i = 0; i < P; i++)); do mv $W/p$i.model.out $W/p$i.model; done
+    HV=$HV${HV:+,}$HWM; [ $HWM -le $HMAX ] || HMAX=$HWM
+  fi
+}
+
+# The lines of cycle C. A cycle that is not PASS also keeps its files,
+# writes the RESULT line and ends the run with exit 1.
+finish_cycle(){
+  local C=$1 L S
+  [ $RES = PASS ] || stop_all
+  S="steps cycle=$C"
+  [ -n "$T_STOP" ] && S="$S stop_ms=$T_STOP"
+  [ -n "$T_CHECK" ] && S="$S check_ms=$T_CHECK"
+  [ -n "$T_UNMOUNT" ] && S="$S unmount_ms=$T_UNMOUNT"
+  [ -n "$T_SCRUB" ] && S="$S scrub_ms=$T_SCRUB"
+  [ -n "$T_STATS" ] && S="$S stats_ms=$T_STATS"
+  log "$S"
+  L="cycle $C/$NC seed=$RSEED"
+  [ -n "$OPS" ] && L="$L ops=$OPS"
+  [ -n "$CHK" ] && L="$L check=$CHK"
+  [ -n "$COM" ] && L="$L commits=$COM gcs=$GCS"
+  [ -n "$SCRUB" ] && L="$L scrub=$SCRUB"
+  [ -n "$STA" ] && L="$L stats=$STA"
+  [ -n "$HWM" ] && L="$L vmhwm_mib=$HWM"
+  [ -n "$MIB" ] && L="$L store_mib=$MIB"
+  L="$L time=$(($(date +%s) - RT0))s"
+  case $RES in
+    PASS) log "$L result=PASS" ;;
+    HANG) log "$L result=HANG step=$WHY" ;;
+    *) log "$L result=$RES reason=$WHY" ;;
+  esac
+  if [ $RES != PASS ]; then
+    keep $C failed-c$C "cycle $C" | tee -a $LOG
+    log "RESULT soak: FAIL cycle=$C reason=${RES}: $WHY"
+    exit 1
+  fi
+}
+
+# The VmHWM trend, the stats of the last cycle and the RESULT line.
+end_soak(){
+  local a=${HV%%,*} b=${HV##*,}
+  log "vmhwm cycles=$HV first=$a last=$b max=$HMAX cap=$CAP"
+  # A rise of more than 10 % from the first to the last cycle is a leak sign.
+  [ $((b * 10)) -gt $((a * 11)) ] && log "NOTE vmhwm rose from $a to $b MiB over $NC cycles (a leak sign; not a failure by itself)"
+  sed 's/^/stats: /' $W/stats.out | tee -a $LOG
+  log "RESULT soak: PASS cycles=$NC time=$(($(date +%s) - $(cat $W/run.t0)))s"
+  exit 0
+}
+
 case "$CMD" in
   kill)
     build_wait
@@ -469,6 +642,14 @@ case "$CMD" in
     end_run ;;
   stop-round) stop_round $SR ;;
   stop-final) stop_final ;;
+  soak)
+    build_wait
+    setup
+    for ((C = 1; C <= NC; C++)); do
+      soak_cycle $C
+      finish_cycle $C
+    done
+    end_soak ;;
   note)
     shift
     mkdir -p $W

@@ -196,6 +196,11 @@ pub fn check(root: &Path, j: &Journal, model_in: &Model, mode: Mode) -> Result<O
     };
     let mut m = model_in.clone();
     if mode == Mode::Clean {
+        // Each process ends a clean run at the stop file with whole records;
+        // a cut record means that the writer did not end as it should.
+        if let Some(c) = &j.cut {
+            return Err(format!("the last record has no line end: {c:?} (a clean run writes whole records)"));
+        }
         if let Some((k, errno)) = j.error {
             out.reason = format!("operation {k} failed with errno {errno}");
             return Ok(out);
@@ -583,6 +588,21 @@ mod tests {
         let j = journal(&ops(), &["D", "D", "DF", "D", "D", "D", ""], Some(ENOTCONN));
         let d = tree_at(7);
         assert_fail(&clean(d.path(), &j));
+    }
+
+    /// A cut last record counts as absent in a crashed check, and is an
+    /// input error in a clean check.
+    #[test]
+    fn a_cut_last_record_passes_crashed_and_is_refused_clean() {
+        let mut s = String::from("H 1 proc=0 seed=0000000000000001 model=x\n");
+        for (i, op) in ops().iter().enumerate() {
+            s += &format!("S {} {}\nD {}\n", i + 1, op.text(), i + 1);
+        }
+        s += "S 8 wri";
+        let j = parse(&s).unwrap();
+        let d = tree_at(7);
+        assert_pass(&crashed(d.path(), &j), 7, None);
+        assert!(check(d.path(), &j, &Model::empty(), Mode::Clean).unwrap_err().contains("no line end"));
     }
 
     #[test]

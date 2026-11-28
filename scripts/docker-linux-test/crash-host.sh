@@ -11,13 +11,15 @@
 #   `LOAD STARTED`, this script waits kill_after_ms and stops the whole
 #   container with `docker kill`. A last container checks the last round.
 #   The log of each round container is kept in CRASH_OUT/containers/r<R>.log.
+#   soak: one container, slicefs-crash-<seed>-soak, runs all cycles.
 # Env: CRASH_SEED (16 hex digits; default random), CRASH_ROUNDS (default 50),
 #      CRASH_ONLY (run one round R alone, on a fresh store), CRASH_PROCS
 #      (default 4), CRASH_SNAP_EVERY (default 5), CRASH_RATE_KIB (default
 #      1024), CRASH_KILL_MAX_MS (default 75000; smoke runs only), CRASH_PLANT
 #      (test control: R plants a file that no process made in round R;
 #      snap<R> changes a snapshot record in round R), CRASH_OUT,
-#      CRASH_WORK_VOL.
+#      CRASH_WORK_VOL; the soak: SOAK_SECS (default 7200), SOAK_CYCLE_SECS
+#      (default 600), CRASH_CAP_MIB (default 512).
 # Exit status: 0 PASS; 1 FAIL, HANG or VOID; 2 a setup error.
 # Runs on the macOS host (bash 3.2, BSD tools) and on Linux CI.
 set -euo pipefail
@@ -26,7 +28,8 @@ HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 case "${1:-}/${2:-}" in
   crash/kill) MODE=kill ;;
   crash/stop) MODE=stop ;;
-  *) echo "usage: $0 crash kill|stop" >&2; exit 2 ;;
+  soak/) MODE=soak ;;
+  *) echo "usage: $0 crash kill|stop | soak" >&2; exit 2 ;;
 esac
 
 # A positive whole number with no leading zero.
@@ -104,6 +107,10 @@ run_last(){
 if [ "$MODE" = kill ]; then
   echo "crash-host: mode=$MODE seed=$CRASH_SEED out=$CRASH_OUT container=$PFX-kill"
   run_last "$PFX-kill" unshare -m --propagation private bash /dk/crash.sh kill
+fi
+if [ "$MODE" = soak ]; then
+  echo "crash-host: mode=$MODE seed=$CRASH_SEED out=$CRASH_OUT container=$PFX-soak"
+  run_last "$PFX-soak" unshare -m --propagation private bash /dk/crash.sh soak
 fi
 
 # --- The stop mode.
