@@ -114,6 +114,7 @@ if [ "$CMD" = stop-round ]; then
 fi
 
 log(){ echo "$*" | tee -a $LOG; }
+whole(){ head -n "$(wc -l < "$1")" "$1"; } # the lines of a file that have a line end
 copy_log(){
   [ -f $LOG ] || return 0
   if [ $RM = soak ]; then cp $LOG /out/soak-$SEED.log; else cp $LOG /out/crash-$RM-$SEED.log; fi
@@ -301,8 +302,10 @@ check_round(){
   local R=$1 i c t n1 names want k pm void= tot sn out
   # Stop mode: a load process ended while the container still ran.
   if [ -f $W/load-ended ]; then RES=FAIL; WHY="load $(head -1 $W/load-ended)"; return; fi
-  OPS=$(for ((i = 0; i < P; i++)); do grep -c '^S ' $W/p$i.journal; done | paste -sd,)
-  FSY=$(for ((i = 0; i < P; i++)); do awk '$1 == "F" { k = $2 } END { print k + 0 }' $W/p$i.journal; done | paste -sd,)
+  # Only whole lines: a docker kill can cut the last record (crash_load
+  # check counts a cut last record as absent, so these counts do too).
+  OPS=$(for ((i = 0; i < P; i++)); do whole $W/p$i.journal | grep -c '^S '; done | paste -sd,)
+  FSY=$(for ((i = 0; i < P; i++)); do whole $W/p$i.journal | awk '$1 == "F" { k = $2 } END { print k + 0 }'; done | paste -sd,)
   # VOID: a round with no real crash under load. It is applied at the end,
   # only when the round would pass, so that a FAIL is not hidden.
   case ",$FSY," in *,0,*) void="a process had no fsync reply before the kill (fsynced=$FSY)" ;; esac
