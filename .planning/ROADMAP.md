@@ -332,23 +332,26 @@ Plans:
   3. The test repeats N rounds with a recorded seed; a 50-round run passes; each run writes a short log (seed, rounds, result); it runs by hand and nightly on `ci/**` branches, not on each PR
   4. A soak mode runs the same load for hours with periodic unmount and mount and checks VmHWM against the memory cap; a 2-hour run passes
   5. `docs/design/write-log.md` has a "Crash tests" section that says what the test checks and how to run it
-**Plans:** 5 plans
+**Plans:** 6 plans
 
 Plans:
 **Wave 1**
 - [ ] 28-01-PLAN.md — Tracer: `crash_load` tool (load, journal, check rule with the in-flight write, unit tests), `crash.sh`/`crash-host.sh`, one `kill -9` round with 4 processes, planted fail (wave 1)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 28-02-PLAN.md — Round loop from one seed, carry-over, scrub/stats/GC per round, offline snapshots and their compares, `CRASH_ONLY`, the 50-round kill run log (wave 2)
+- [ ] 28-02-PLAN.md — Round loop from one seed, carry-over, scrub/stats/GC per round, offline snapshots and their compares, `CRASH_ONLY`, short kill runs (wave 2)
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 28-03-PLAN.md — Stop mode: a named container per round, `docker kill` after `LOAD STARTED`, the check in the next container, the 50-round stop run log (wave 3)
+- [ ] 28-03-PLAN.md — Stop mode: a named container per round, `docker kill` after `LOAD STARTED`, the check in the next container, short stop runs (wave 3)
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 28-04-PLAN.md — Soak: 10-minute cycles with a clean check, VmHWM through the unmount against the 512 MiB cap, the 2-hour soak log (wave 4)
+- [ ] 28-04-PLAN.md — Soak: 10-minute cycles with a clean check, VmHWM through the unmount against the 512 MiB cap, a 20-minute soak (wave 4)
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 28-05-PLAN.md — `crash.yml` (dispatch, main, `ci/**`, nightly on develop), the "Crash tests" doc section, fresh accepted logs, phase gate (wave 5)
+- [ ] 28-05-PLAN.md — `crash.yml` (dispatch, main, `ci/**`, nightly on develop) and the "Crash tests" doc section; no change of the tested code (wave 5)
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 28-06-PLAN.md — The long runs once each on the final code (50 kill rounds, 50 stop rounds, 2-hour soak), their logs, measured times in CI and the doc, phase gate (wave 6)
 
 ### Phase 29: Scrub damage report
 
