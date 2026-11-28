@@ -10,6 +10,13 @@ description = "SliceFS FUSE binary — mounts, seeds, and manages SliceFS volume
 name = "slicefs"
 path = "src/main.rs"
 
+# The load and oracle of the crash and soak tests (Phase 28). `test = true`
+# makes `cargo test --workspace` run its unit tests.
+[[example]]
+name = "crash_load"
+path = "examples/crash_load/main.rs"
+test = true
+
 [features]
 # Lock hold and wait times in the stress harness report.
 lock-stats = ["chunk-store/lock-stats", "metadata/lock-stats"]
