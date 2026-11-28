@@ -46,7 +46,7 @@ Deferred by the owner on 2026-11-28: no current users. These stay open for a lat
 
 ## Future Requirements
 
-- Store migration (#155, MIGR-01..03): deferred 2026-11-28; needed at the latest before the first published binaries (#178).
+- Store migration (#155, MIGR-01..03): deferred 2026-11-28; needed only when users have stores of a published release and a later release changes the store format.
 - Format freeze (#156): an owner decision after #155, #157 and #161.
 - Scrub key set on disk (#210) beyond what SCRB-01 needs; GC mark memory (#207).
 - Release publishing (#178), refcount removal (#165).

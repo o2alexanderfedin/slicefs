@@ -189,7 +189,7 @@ Release `v2.3.0` (`v2.2.0` was already used). Full details: `.planning/milestone
 
 **Boundaries between phases:**
 - Phase 25 fixes the format: layout, boundary rule and store format 8. Phase 26 puts the maps into the commit, read and GC paths and measures them.
-- Phase 27 (migration, #155) is deferred (owner, 2026-11-28): no current users, so no store needs an upgrade. It comes back when one is needed, at the latest before the first published binaries (#178).
+- Phase 27 (migration, #155) is deferred (owner, 2026-11-28): no current users, so no store needs an upgrade. It comes back only when users have stores of a published release and a later release changes the store format.
 - Phase 26 owns the commit-cut crash test (PMAP-08). Phase 28 owns the `kill -9` run on a live mount (CRSH-01). Phase 28 runs on a prolly store.
 - Phase 30 is last because the page cites the crash tests and the other results.
 

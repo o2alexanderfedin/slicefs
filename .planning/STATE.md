@@ -61,7 +61,7 @@ None.
 - Phase 26: this interim build writes format 8 headers with flat maps (review IN-02); the Phase 26 root record check must refuse such stores cleanly. Also take IN-01 (read `next_ino` after `take_all()`) and IN-05 (bench `--l` default 4096) there.
 - Phase 26: the product writes no refcounts today, so only synthetic rows measured the refcounts map.
 - Phase 26: the flat-map store code goes away. The "1/5 of the flat time" check (PMAP-07) needs a flat baseline; measure it with release `v2.3.0`.
-- Phase 27 (migration, #155) deferred by the owner on 2026-11-28: no current users. Bring it back before the first published binaries (#178). Open design point for then: snapshots are not carried over by the planned copy path.
+- Phase 27 (migration, #155) deferred by the owner on 2026-11-28: no current users. Bring it back only when users have stores of a published release and a later release changes the store format. Open design point for then: snapshots are not carried over by the planned copy path.
 - Phase 29: with prolly maps, a bad metadata node can damage many files or a whole snapshot. The scrub report must handle a bad node, not only a bad chunk.
 - Idle index merge can rewrite GBs after a short pause and is not stopped by new writes (#141).
 - Writes do not scale past 2 workers (the single pack appender is the likely cause); see the Phase 21 deferred list.
