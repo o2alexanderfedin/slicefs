@@ -31,8 +31,13 @@ copy_log(){ [ -f $LOG ] && cp $LOG /out/crash-$MODE-$SEED.log; }
 # --- The build: the daemon and the tool in two calls, so that the features of
 # the dev-dependencies of the tool do not reach the daemon.
 cd /src || exit 2
-timeout 2400 cargo build -q --release --locked -p slicefs-cli --bin slicefs || { echo "SETUP FAILED: build of slicefs"; exit 2; }
-timeout 2400 cargo build -q --release --locked -p slicefs-cli --example crash_load || { echo "SETUP FAILED: build of crash_load"; exit 2; }
+build(){ # build <what> <cargo args...>: the cargo output goes to /tmp/build.log
+  local what=$1; shift
+  timeout 2400 cargo build -q --release --locked -p slicefs-cli "$@" >>/tmp/build.log 2>&1 && return 0
+  tail -20 /tmp/build.log; echo "SETUP FAILED: build of $what"; exit 2
+}
+build slicefs --bin slicefs
+build crash_load --example crash_load
 # The first FUSE mount waits until the container is 45 s old (see run.sh).
 w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w
 
@@ -92,7 +97,7 @@ log "format: $FMT"
 # --- One round of the kill mode. It sets RES (PASS, FAIL, HANG, VOID) and
 # WHY, and the fields of the round line that it measured.
 round(){
-  local R=$1 i c pl rs ka n0 n1 t alive names want
+  local R=$1 i c pl rs ka n0 n1 t alive names want k pm
   RES=PASS; WHY=; OPS=; FSY=; MAT=; COM=; GCS=; REM=; SCRUB=; STA=; MIB=; LP=(); RSEED=-; KILL=-
   pl=$(timeout 30 $T plan --base-seed $SEED --round $R --kill-max-ms $KMAX) || { RES=FAIL; WHY="plan"; return; }
   read -r _ rs ka <<<"$pl"; RSEED=${rs#seed=}; KILL=${ka#kill_after_ms=}
@@ -150,8 +155,10 @@ round(){
   done
   tee -a $LOG < $W/check.out
   MAT=$(for ((i = 0; i < P; i++)); do
-    sed -n "s/^check p$i: pass k=\([0-9]*\).*/\1/p; s/^check p$i: FAIL.*/-/p" $W/check.out | head -1 | tr -d '\n'
-    sed -n "s/^check p$i: pass .* partial=\([0-9]*\)\/.*/+\1/p" $W/check.out | head -1; done | paste -sd,)
+    k=$(sed -n "s/^check p$i: pass k=\([0-9]*\).*/\1/p" $W/check.out | head -1)
+    pm=$(sed -n "s/^check p$i: pass .* partial=\([0-9]*\)\/.*/\1/p" $W/check.out | head -1)
+    echo "${k:--}${pm:++$pm}"
+  done | paste -sd,)
   umnt; c=$?
   [ $c -eq 0 ] || { [ $c -eq 2 ] && { RES=HANG; WHY=unmount; } || { [ $RES = PASS ] && { RES=FAIL; WHY="unmount: daemon exit status $UMNT_ST"; }; }; return; }
   MP=
