@@ -5,10 +5,13 @@
 # in one named container. The store and the journals stay on the work volume
 # (CRASH_WORK_VOL, default slicefs-crash-work); the run log and the files of a
 # failed round go to CRASH_OUT (default <repo>/target/crash-out).
-# Env: CRASH_SEED (16 hex digits; default random), CRASH_PROCS (default 4),
-#      CRASH_RATE_KIB (default 1024), CRASH_KILL_MAX_MS (default 75000; smoke
-#      runs only), CRASH_PLANT (test control: 1 plants a file that no process
-#      made), CRASH_OUT, CRASH_WORK_VOL.
+# Env: CRASH_SEED (16 hex digits; default random), CRASH_ROUNDS (default 50),
+#      CRASH_ONLY (run one round R alone, on a fresh store), CRASH_PROCS
+#      (default 4), CRASH_SNAP_EVERY (default 5), CRASH_RATE_KIB (default
+#      1024), CRASH_KILL_MAX_MS (default 75000; smoke runs only), CRASH_PLANT
+#      (test control: R plants a file that no process made in round R;
+#      snap<R> changes a snapshot record in round R), CRASH_OUT,
+#      CRASH_WORK_VOL.
 # Exit status: 0 PASS; 1 FAIL, HANG or VOID; 2 a setup error.
 # Runs on the macOS host (bash 3.2, BSD tools) and on Linux CI.
 set -euo pipefail

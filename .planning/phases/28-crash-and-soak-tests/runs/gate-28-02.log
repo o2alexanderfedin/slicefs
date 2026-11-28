@@ -1,0 +1,68 @@
+# Gate log of plan 28-02 (rule 9, rule 10). Tree: 687146e.
+== cargo test --workspace
+skipped: no change under crates/
+
+== clippy
+skipped: no change under crates/
+
+== bash -n
+$ bash -n scripts/docker-linux-test/crash.sh
+rc=0
+$ bash -n scripts/docker-linux-test/crash-host.sh
+rc=0
+$ /bin/bash -n scripts/docker-linux-test/run.sh
+rc=0
+$ /bin/bash -n scripts/docker-linux-test/crash-host.sh
+rc=0
+
+== shellcheck
+shellcheck: not available (not in the image, not on the host)
+
+== smoke
+$ CRASH_ROUNDS=5 scripts/docker-linux-test/run.sh crash kill   (run k: every other setting at its default)
+The header lines of the run log, then the last 40 lines of the output:
+crash-test mode=kill base_seed=5bde1f8c733b874d rounds=5 only=- procs=4 rate_kib=1024 kill_ms=3000-75000 snap_every=5 plant=- build=release rev=687146eaee4e1c70321db30a8d488e8828e5df31 code=3dd4303271c75bc10ceea8dcf75164b166b1a86d dirty=no
+env kernel=7.2.12-orbstack-00394-gbecdd6130068 cpus=32 workers=8(default) commit_interval=default gc_interval=default
+format: slicefs-store 8 (store header with feature flags, prolly metadata maps)
+...
+round 2/5 seed=3783260c463ab5aa kill_after_ms=40347 ops=499,753,599,507 fsynced=494,751,593,504 matched=498,752,598,506 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=41 time=41s result=PASS
+LOAD STARTED round=3 seed=679d4d0d9486854f kill_after_ms=39221
+/dk/crash.sh: line 182:   463 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=774 lo=774 hi=775 ops=775
+check p1: pass k=842 lo=841 hi=843 ops=843
+check p2: pass k=548 lo=545 hi=549 ops=549
+check p3: pass k=666 lo=665 hi=667 ops=667
+round 3/5 seed=679d4d0d9486854f kill_after_ms=39221 ops=775,843,549,667 fsynced=774,841,545,665 matched=774,842,548,666 commits=1 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=41 time=43s result=PASS
+LOAD STARTED round=4 seed=445128e943596fa8 kill_after_ms=19198
+/dk/crash.sh: line 182:   655 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=385 lo=382 hi=386 ops=386
+check p1: pass k=499 lo=496 hi=500 ops=500
+check p2: pass k=513 lo=512 hi=514 ops=514
+check p3: pass k=686 lo=686 hi=687 ops=687
+round 4/5 seed=445128e943596fa8 kill_after_ms=19198 ops=386,500,514,687 fsynced=382,496,512,686 matched=385,499,513,686 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=48 time=24s result=PASS
+LOAD STARTED round=5 seed=64d0d589ac89c968 kill_after_ms=51570
+/dk/crash.sh: line 182:   847 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=923 lo=921 hi=924 ops=924
+check p1: pass k=1161 lo=1155 hi=1162 ops=1162
+check p2: pass k=1163 lo=1158 hi=1164 ops=1164
+check p3: pass k=707 lo=701 hi=708 ops=708
+snapshot 1 made after round 5: name=crash-r5 entries=160 sha256=bbc66aab6024c096 time=0s
+round 5/5 seed=64d0d589ac89c968 kill_after_ms=51570 ops=924,1162,1164,708 fsynced=921,1155,1158,701 matched=923,1161,1163,707 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=41 time=57s result=PASS
+stats: SliceFS Store Statistics
+stats: ========================
+stats: Logical bytes    : 75.30 MiB (78958666 bytes)
+stats: Unique content   : 75.30 MiB (78958666 bytes) (each distinct file content once)
+stats: CAS bytes        : 274.45 MiB (287780806 bytes) (packs/, apparent size)
+stats: CAS on disk      : 262.61 MiB (275361792 bytes) (packs/, allocated blocks)
+stats: Host disk used   : 263.02 MiB (275800064 bytes) (whole store, allocated blocks)
+stats: File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+stats: Overall ratio    : 0.27x (logical / CAS bytes; block dedup and format cost included)
+stats: Content sharing  : 103 unique, 0 shared by 2, 0 shared by 3+
+stats: Snapshot count   : 0
+stats: Mounted          : no
+stats: Store format     : 8
+stats: Chunk profile    : 4/8/32 KiB
+stats: Feature flags    : none
+stats: Access           : read-write
+RESULT crash-kill: PASS rounds=5 time=184s
+rc=0
