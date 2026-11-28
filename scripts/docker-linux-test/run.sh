@@ -18,6 +18,7 @@
 #        scripts/docker-linux-test/run.sh index-bench-cold [SIZES...]   (cold page cache; privileged; by hand)
 #        scripts/docker-linux-test/run.sh chunk-profiles-smoke   (chunk profile benchmark, SMOKE=1, no FUSE; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh prolly-bench-smoke   (prolly prototype smoke, SMOKE=1, no FUSE; by hand, not in CI)
+#        scripts/docker-linux-test/run.sh migrate   (MIGR-02: copy a v2.3.0 store into a store of this build; by hand and in the migrate workflow)
 #        OUT=<result dir> scripts/docker-linux-test/run.sh prolly-layout   (Phase 25 layout and constants matrix, synthetic rows only, no FUSE; env LAYOUT_SMOKE CONFIGS LAYOUTS SYNTH_NS SYNTH_KS COMMITS SEED ROW_TIMEOUT RESUME; stores on the volume slicefs-prolly-work; by hand, not in CI)
 # SLICEFS_WORKERS (for example 4) passes --workers to the mounts of the scripts.
 # SLICEFS_TARGET_VOL names the cargo target volume (default slicefs-target), so
@@ -28,11 +29,13 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 docker build -q -t slicefs-fusetest "$HERE" >/dev/null
-RUN=(docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
+RUN_OPTS=(docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
   -v "$REPO":/src:ro -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry
   -v "$HERE":/dk:ro -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL -e BW_KEEP -e BW_QUIET_REF -e SLICEFS_WORKERS
   -e POOL_BENCH_QUICK -e POOL_BENCH_N -e POOL_BENCH_ROUNDS -e POOL_BENCH_EXTRA
-  -e COVERAGE_FLOOR -e COVERAGE_REPORT_ONLY -e CARGO_BUILD_JOBS slicefs-fusetest unshare -m --propagation private)
+  -e COVERAGE_FLOOR -e COVERAGE_REPORT_ONLY -e CARGO_BUILD_JOBS)
+RUN_IMG=(slicefs-fusetest unshare -m --propagation private)
+RUN=("${RUN_OPTS[@]}" "${RUN_IMG[@]}")
 case "${1:-all}" in
   smoke) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/mt-linux.sh /target/debug/slicefs && /dk/dedup-probe.sh /target/debug/slicefs' ;;
   test)  "${RUN[@]}" bash -c 'cargo test -q --workspace && rm -rf /tmp/fuser && cp -r vendor/fuser /tmp/fuser && cd /tmp/fuser && cargo test -q --lib' ;;
@@ -167,5 +170,25 @@ case "${1:-all}" in
           done; done
           echo "# size $n, load after: $(cat /proc/loadavg)"
         done' index-bench ${*:-1000000 10000000} ;;
-  *) echo "usage: $0 [smoke|test|all|verify|pjdfstest] | coverage | bigwrite [size-MiB ...] (by hand; not in CI) | s1 (by hand) | s4 (by hand; not in CI) | s6 [files] (by hand; not in CI) | pool-bench (by hand; not in CI) | harness <test-name> (by hand; not in CI; HARNESS_FEATURES=lock-stats for lock rows) | index-bench [SIZES...] | index-bench-cold [SIZES...] | prolly-layout (OUT=<dir>; LAYOUT_SMOKE=1 for a small run; by hand; not in CI)"; exit 2 ;;
+  migrate)
+    # MIGR-02: copy a store of format 7 (made by v2.3.0) into a store of this
+    # build with scripts/migrate-store.sh. git archive runs on the host: in a
+    # worktree, /src/.git points to a host path that the container cannot see.
+    # v2.3.0 builds in /target/v230/target, apart from the branch build.
+    git -C "$REPO" rev-parse -q --verify 'refs/tags/v2.3.0^{commit}' >/dev/null \
+      || { echo "migrate: no tag v2.3.0 in this clone (git fetch origin tag v2.3.0)" >&2; exit 2; }
+    D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
+    git -C "$REPO" archive -o "$D/v2.3.0.tar" v2.3.0 -- Cargo.toml Cargo.lock .cargo .pkgconfig crates vendor benchmarks
+    "${RUN_OPTS[@]}" -v "$D":/v230:ro "${RUN_IMG[@]}" bash -c '
+      set -o pipefail
+      command -v shellcheck >/dev/null || { echo "migrate: shellcheck is not in the image" >&2; exit 1; }
+      shellcheck /dk/migrate-test.sh || exit 1
+      rm -rf /target/v230/src || exit 1
+      mkdir -p /target/v230/src || exit 1
+      tar -xf /v230/v2.3.0.tar -C /target/v230/src || exit 1
+      (cd /target/v230/src && CARGO_TARGET_DIR=/target/v230/target cargo build -q --locked -p slicefs-cli) || exit 1
+      cargo build -q -p slicefs-cli || exit 1
+      { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } || exit 1
+      /dk/migrate-test.sh /target/v230/target/debug/slicefs /target/debug/slicefs' ;;
+  *) echo "usage: $0 [smoke|test|all|verify|pjdfstest] | coverage | bigwrite [size-MiB ...] (by hand; not in CI) | s1 (by hand) | s4 (by hand; not in CI) | s6 [files] (by hand; not in CI) | pool-bench (by hand; not in CI) | harness <test-name> (by hand; not in CI; HARNESS_FEATURES=lock-stats for lock rows) | index-bench [SIZES...] | index-bench-cold [SIZES...] | prolly-layout (OUT=<dir>; LAYOUT_SMOKE=1 for a small run; by hand; not in CI) | migrate (MIGR-02: copy a v2.3.0 store into a store of this build; by hand and in the migrate workflow)"; exit 2 ;;
 esac
