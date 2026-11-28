@@ -88,6 +88,7 @@ All runs: OrbStack, kernel 7.2.12, 32 CPUs, `workers=8(default)`, release build,
 | d | seed `...02a8`, 4 rounds, snap every 2, kill max 15 s | PASS, rc=0 | `snapshots=0/0, 0/0, 1/1, 1/1`; snapshot 1 after round 2 (84 entries, sha256 `d0974c2c...`), snapshot 2 after round 4 (126 entries, sha256 `3ea6edba...`): the records differ |
 | e | same, `CRASH_PLANT=snap3` | FAIL at round 3, rc=1 | `snapshots=0/1 ... reason=snapshot 1 differs`; diff `85d84 < planted f 1 -` in `check.out` |
 | k | 5 rounds, every other setting at its default | PASS, rc=0, `dirty=no` | header `kill_ms=3000-75000 snap_every=5`; snapshot 1 after round 5 |
+| f | seed `...02a8`, 5 rounds, snap every 2, kill max 15 s (extra run) | PASS, rc=0 | round 5 shows `snapshots=2/2`: two snapshot mounts one after the other in one round, in the order of N; store_mib 25, 44, 67, 89, 116 |
 
 The same seed gave the same snapshot record in runs d and e (sha256 `d0974c2c2540f81e`): the load is repeatable.
 
@@ -138,7 +139,9 @@ Recorded under rule 15 (reversible):
 
 ## Deviations from Plan
 
-None - plan executed as written. The choices above are the discretion items of the plan and rule 15.
+- **Rule 5 (long commands in the background):** runs a and k ran in the background, but the waits for them were a foreground loop that read the log for the `rc=` line. Runs b, c, d, e and x (each 1 to 3 min) ran in the foreground with `timeout 590`. One Docker run at a time in all cases (rule 6), and no run was started twice.
+- **Extra run f** (not in the plan): no planned run compared more than one snapshot in one round (snapshot 2 of run d was made after the last round). Run f covers it.
+- The other choices are the discretion items of the plan and rule 15 (Decisions Made).
 
 ### Other notes
 
@@ -151,6 +154,10 @@ None - plan executed as written. The choices above are the discretion items of t
 
 - bash prints `Killed $B mount ...` on stderr after the kill -9 of the daemon (as in 28-01). It is harmless and shows in the smoke section of the gate log.
 
+## Not yet seen in a live run
+
+- VOID and HANG: no real round hit them; only the FAIL stop path ran live (runs b and e). The code paths are short, but plan 28-06 must not count them as proven.
+
 ## Deferred Issues
 
 None new. The 28-01 decision stands: the in-flight partial-write branch of the check rule had no live match here either (every `matched` item is hi-1 or lo, no `+m`). Only the unit tests cover it; plan 28-05 records it as a known gap in the doc.
@@ -158,6 +165,10 @@ None new. The 28-01 decision stands: the in-flight partial-write branch of the c
 ## Known Stubs
 
 None.
+
+## For plans 28-05 and 28-06
+
+- The 60 s step limits replace the values in the 28-01 interfaces text (remount up to 300 s, load exit 30 s). They come from a 32-CPU host. Plan 28-05 should check them on the CI runner: a slower runner and a larger store at round 50 (scrub, gc) can come nearer to 60 s.
 
 ## For plan 28-03
 
