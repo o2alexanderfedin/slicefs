@@ -306,7 +306,17 @@ Plans:
   1. `scripts/migrate-store.sh` mounts the old store read-only with the old binary, mounts the new store with the new binary, copies with `rsync -aHAX`, and compares `slicefs stats` and a file checksum list; it exits with an error on any difference
   2. A Docker test copies a store made by the `v2.3.0` release (flat maps) into a store made by the branch binary (prolly maps), and the compare step passes; a planted difference makes the script fail (by hand with the log recorded, if CI cannot get the old binary)
   3. `docs/user/upgrade.md` says how to see the store format, which releases read which format, the copy steps, the disk space needed, how to check the result, and what to do on failure
-**Plans**: TBD
+**Plans:** 3 plans
+
+Plans:
+**Wave 1**
+- [ ] 27-01-PLAN.md — `scripts/migrate-store.sh` (copy, compare, `--check`, `--snapshot`, `--manifest`) and the `run.sh migrate` tracer that builds v2.3.0 from its tag (wave 1)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 27-02-PLAN.md — Full mixed v2.3.0 tree, checks without the script, refusals, planted difference, run log, `migrate.yml` CI workflow (by hand, main, `ci/**`) (wave 2)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 27-03-PLAN.md — `docs/user/upgrade.md` rewrite (MIGR-03), M17/M19 wording kept, phase gate (wave 3)
 
 ### Phase 28: Crash and soak tests
 
