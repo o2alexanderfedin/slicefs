@@ -1,8 +1,8 @@
 #!/bin/bash
 # The in-container driver of the crash tests (Phase 28, CRSH-01, CRSH-02).
-# crash-host.sh runs it in a named container: the work volume at /work, the
+# crash-host.sh runs it in named containers: the work volume at /work, the
 # output folder at /out, the repo read-only at /src.
-# Usage: crash.sh kill
+# Usage: crash.sh kill | stop-round R | stop-final | note TEXT...
 #   kill: CRASH_ROUNDS rounds (default 50) from one base seed (CRASH_SEED).
 #   `crash_load plan --base-seed <seed> --round R` gives the seed and the
 #   kill time of round R.
@@ -14,6 +14,14 @@
 #   manifest of the mounted tree is recorded, and after the gc an offline
 #   snapshot is made. Every later round mounts each snapshot read-only and
 #   compares its manifest with the record.
+#   stop-round R: the stop mode, one container per round. Check round R-1
+#   (or make the fresh store in the first round), then start the load of
+#   round R, write /work/run/round.env and print `LOAD STARTED`. The host
+#   then stops the whole container with `docker kill`.
+#   stop-final: check the last round of the stop mode, then the RESULT line.
+#   note TEXT...: append each TEXT to the run log and copy the log to /out
+#   (no build, no mount). CRASH_KEEP=R also keeps the files of round R.
+#   The checks of both modes are the same functions (check_round).
 #   CRASH_ONLY=R runs round R alone on a fresh store (the seed and the kill
 #   time of round R). CRASH_PLANT=R plants a file that no process made in
 #   round R; CRASH_PLANT=snap<R> changes the first snapshot record in round
@@ -22,7 +30,7 @@
 # round also copies its files to /out/failed-r<R>/.
 # Exit status: 0 PASS; 1 FAIL, HANG or VOID; 2 a setup error.
 set -u
-MODE=${1:-}
+CMD=${1:-}
 B=/target/release/slicefs
 T=/target/release/examples/crash_load
 W=/work/run
@@ -35,6 +43,7 @@ SEED=${CRASH_SEED:?CRASH_SEED is not set}
 N=${CRASH_ROUNDS:-50}
 ONLY=${CRASH_ONLY:-}
 SE=${CRASH_SNAP_EVERY:-5}
+KEEPR=${CRASH_KEEP:-}
 
 # Time limits of the steps, in seconds: about 5 times the time measured in
 # plan 28-01, at least 60 s. 28-01 measured (OrbStack, 32 CPUs, stores up to
@@ -50,46 +59,57 @@ LIM_SCRUB=60     # slicefs scrub
 LIM_STATS=60     # slicefs stats
 LIM_GC=60        # slicefs gc (offline)
 LIM_SNAP=60      # snapshot create; a manifest; a snapshot mount
+LIM_STOP_WAIT=600 # stop mode: the wait for docker kill after the kill time
 
 die(){ echo "SETUP FAILED: $*" | tee -a $LOG; exit 2; }
 bad(){ echo "SETUP FAILED: $*" >&2; exit 2; }
 # A positive whole number with no leading zero.
 num(){ case $1 in '' | *[!0-9]* | 0*) return 1 ;; esac; }
 
-[ "$MODE" = kill ] || bad "usage: crash.sh kill"
+# RM is the run mode in the log names and the RESULT line: kill or stop.
+case "$CMD" in
+  kill) RM=kill ;;
+  stop-round | stop-final | note) RM=stop ;;
+  *) bad "usage: crash.sh kill | stop-round R | stop-final | note TEXT..." ;;
+esac
 num "$P" || bad "CRASH_PROCS must be a positive number: $P"
 num "$N" || bad "CRASH_ROUNDS must be a positive number: $N"
 [ -z "$ONLY" ] || num "$ONLY" || bad "CRASH_ONLY must be a positive number: $ONLY"
 num "$SE" || bad "CRASH_SNAP_EVERY must be a positive number: $SE"
+[ -z "$KEEPR" ] || num "$KEEPR" || bad "CRASH_KEEP must be a positive number: $KEEPR"
 case "$PLANT" in
   '') ;;
   snap*) num "${PLANT#snap}" || bad "CRASH_PLANT must be R or snap<R>: $PLANT" ;;
   *) num "$PLANT" || bad "CRASH_PLANT must be R or snap<R>: $PLANT" ;;
 esac
 # CRASH_ONLY=R runs only round R, on a fresh store.
-if [ -n "$ONLY" ]; then RLIST=$ONLY; N=1; else RLIST=$(seq 1 "$N"); fi
+if [ -n "$ONLY" ]; then RLIST=$ONLY; N=1; FIRST=$ONLY; LAST=$ONLY
+else RLIST=$(seq 1 "$N"); FIRST=1; LAST=$N; fi
+if [ "$CMD" = stop-round ]; then
+  SR=${2:-}
+  num "$SR" || bad "usage: crash.sh stop-round R"
+  [ "$SR" -ge "$FIRST" ] && [ "$SR" -le "$LAST" ] || bad "stop-round $SR is not a round of this run ($FIRST to $LAST)"
+fi
 
 log(){ echo "$*" | tee -a $LOG; }
-copy_log(){ [ -f $LOG ] && cp $LOG /out/crash-$MODE-$SEED.log; }
+copy_log(){ [ -f $LOG ] && cp $LOG /out/crash-$RM-$SEED.log; }
 
 # --- The build: the daemon and the tool in two calls, so that the features of
 # the dev-dependencies of the tool do not reach the daemon.
-cd /src || exit 2
 build(){ # build <what> <cargo args...>: the cargo output goes to /tmp/build.log
   local what=$1; shift
   timeout 2400 cargo build -q --release --locked -p slicefs-cli "$@" >>/tmp/build.log 2>&1 && return 0
   tail -20 /tmp/build.log; echo "SETUP FAILED: build of $what"; exit 2
 }
-build slicefs --bin slicefs
-build crash_load --example crash_load
-# The first FUSE mount waits until the container is 45 s old (see run.sh).
-w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w
+build_wait(){
+  cd /src || exit 2
+  build slicefs --bin slicefs
+  build crash_load --example crash_load
+  # The first FUSE mount waits until the container is 45 s old (see run.sh).
+  local w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w
+}
 
-rm -rf $W; mkdir -p $W/empty $W/mnt $W/snapmnt $W/snap
-trap copy_log EXIT
-T0=$SECONDS
-
-MP=; SP=
+MP=; SP=; LP=()
 mnt(){ # mnt <dir> <limit-s> [mount options]: mount the store at <dir> in the
   # background and wait for it. DPID is the daemon. Returns 0 when mounted,
   # 1 when the daemon exited, 2 at the time limit.
@@ -128,22 +148,31 @@ stop_all(){
   return 0
 }
 
-# --- Setup: a fresh store, one folder per process, the empty models.
-timeout 120 $B seed $W/store $W/empty >$W/seed.out 2>&1 || die "seed: $(tail -3 $W/seed.out)"
-FMT=$(head -1 $W/store/FORMAT 2>/dev/null)
-case "$FMT" in "slicefs-store 8"*) ;; *) echo "format: $FMT" >>$LOG; die "the store is not of format 8: $FMT" ;; esac
-mnt $W/mnt $LIM_MOUNT || die "the first mount ($(tail -3 $W/mount.log | tr '\n' ' '))"
-MP=$DPID
-WL=$(grep -m1 -o 'Workers: [0-9]* ([a-z]*)' $W/mount.log | sed 's/Workers: //; s/ //')
-for ((i = 0; i < P; i++)); do timeout -s KILL 30 mkdir $W/mnt/p$i || die "mkdir p$i"; done
-umnt $W/mnt $MP || die "the first unmount (status ${UMNT_ST:-hang})"
-MP=
-for ((i = 0; i < P; i++)); do timeout 30 $T init --model-out $W/p$i.model || die "init p$i"; done
+# --- Setup: a fresh store, one folder per process, the empty models, the
+# header of the run log. run.t0 is the start of the run (epoch seconds): the
+# stop mode runs in many containers, so SECONDS cannot measure the run.
+setup(){
+  local i
+  rm -rf $W; mkdir -p $W/empty $W/mnt $W/snapmnt $W/snap
+  trap copy_log EXIT
+  date +%s > $W/run.t0
+  timeout 120 $B seed $W/store $W/empty >$W/seed.out 2>&1 || die "seed: $(tail -3 $W/seed.out)"
+  FMT=$(head -1 $W/store/FORMAT 2>/dev/null)
+  case "$FMT" in "slicefs-store 8"*) ;; *) echo "format: $FMT" >>$LOG; die "the store is not of format 8: $FMT" ;; esac
+  mnt $W/mnt $LIM_MOUNT || die "the first mount ($(tail -3 $W/mount.log | tr '\n' ' '))"
+  MP=$DPID
+  WL=$(grep -m1 -o 'Workers: [0-9]* ([a-z]*)' $W/mount.log | sed 's/Workers: //; s/ //')
+  for ((i = 0; i < P; i++)); do timeout -s KILL 30 mkdir $W/mnt/p$i || die "mkdir p$i"; done
+  umnt $W/mnt $MP || die "the first unmount (status ${UMNT_ST:-hang})"
+  MP=
+  for ((i = 0; i < P; i++)); do timeout 30 $T init --model-out $W/p$i.model || die "init p$i"; done
 
-log "crash-test mode=$MODE base_seed=$SEED rounds=$N only=${ONLY:--} procs=$P rate_kib=$RATE kill_ms=3000-$KMAX snap_every=$SE plant=${PLANT:--} build=release rev=${CRASH_REV:-unknown} code=${CRASH_CODE:-unknown} dirty=${CRASH_DIRTY:-unknown}"
-log "env kernel=$(uname -r) cpus=$(nproc) workers=${WL:-unknown} commit_interval=default gc_interval=default"
-log "format: $FMT"
-[ -n "$ONLY" ] && log "NOTE round $ONLY alone: a fresh store and empty models, so the start state differs from round $ONLY of the full run"
+  log "crash-test mode=$RM base_seed=$SEED rounds=$N only=${ONLY:--} procs=$P rate_kib=$RATE kill_ms=3000-$KMAX snap_every=$SE plant=${PLANT:--} build=release rev=${CRASH_REV:-unknown} code=${CRASH_CODE:-unknown} dirty=${CRASH_DIRTY:-unknown}"
+  log "env kernel=$(uname -r) cpus=$(nproc) workers=${WL:-unknown} commit_interval=default gc_interval=default"
+  log "format: $FMT"
+  [ -n "$ONLY" ] && log "NOTE round $ONLY alone: a fresh store and empty models, so the start state differs from round $ONLY of the full run"
+  return 0
+}
 
 # --- The compare of every recorded snapshot (snap/<N>.manifest, in the order
 # of N) with the manifest of a fresh read-only mount of it. The store is
@@ -177,23 +206,39 @@ snap_compare(){
   done
 }
 
-# --- One round of the kill mode. It sets RES (PASS, FAIL, HANG, VOID) and
-# WHY, and the fields of the round line that it measured.
-round(){
-  local R=$1 i c pl rs ka n0 n1 t alive names want k pm void= tot sn out
-  RES=PASS; WHY=; OPS=; FSY=; MAT=; COM=; GCS=; REM=; SCRUB=; STA=; SNOK=; SNN=; GCR=; MIB=; LP=(); RSEED=-; KILL=-
+# --- The fields of a round. RES is PASS, FAIL, HANG or VOID; WHY is the
+# reason. RT0 is the start of the round (epoch seconds); N0 is the line count
+# of mount.log before the load mount.
+reset_vars(){
+  RES=PASS; WHY=; OPS=; FSY=; MAT=; COM=; GCS=; REM=; SCRUB=; STA=; SNOK=; SNN=; GCR=; MIB=
+  LP=(); RSEED=-; KILL=-; N0=0; RT0=$(date +%s)
+}
+
+# --- The load of round R: plan it, mount, start the P load processes. Both
+# modes. Returns 1 (RES and WHY set) when the round cannot start.
+load_round(){
+  local R=$1 i c pl rs ka
+  reset_vars
   # No file of the round before may stay: keep would save it as this round's.
-  rm -rf $W/crashed; rm -f $W/check.out $W/scrub.out $W/stats.out $W/gc.out $W/p*.journal $W/p*.run.out $W/p*.model.out $W/snap/*.found $W/snap/pending.*
-  pl=$(timeout 30 $T plan --base-seed $SEED --round $R --kill-max-ms $KMAX) || { RES=FAIL; WHY="plan"; return; }
+  rm -rf $W/crashed; rm -f $W/check.out $W/scrub.out $W/stats.out $W/gc.out $W/p*.journal $W/p*.run.out $W/p*.model.out $W/snap/*.found $W/snap/pending.* $W/load-ended $W/round.env
+  pl=$(timeout 30 $T plan --base-seed $SEED --round $R --kill-max-ms $KMAX) || { RES=FAIL; WHY="plan"; return 1; }
   read -r _ rs ka <<<"$pl"; RSEED=${rs#seed=}; KILL=${ka#kill_after_ms=}
-  n0=$(wc -l < $W/mount.log)
+  N0=$(wc -l < $W/mount.log)
   mnt $W/mnt $LIM_MOUNT; c=$?; MP=$DPID
-  [ $c -eq 0 ] || { [ $c -eq 2 ] && { RES=HANG; WHY=mount; } || { RES=FAIL; WHY="mount: the daemon exited"; }; return; }
+  [ $c -eq 0 ] || { [ $c -eq 2 ] && { RES=HANG; WHY=mount; } || { RES=FAIL; WHY="mount: the daemon exited"; }; return 1; }
   for ((i = 0; i < P; i++)); do
     cp $W/p$i.model $W/p$i.model-in
     $T run --root $W/mnt/p$i --proc $i --seed $RSEED --journal $W/p$i.journal --model-in $W/p$i.model \
       --rate-kib $RATE </dev/null >$W/p$i.run.out 2>&1 & LP[i]=$!
   done
+  return 0
+}
+
+# --- One round of the kill mode: the load, kill -9 of the daemon at the
+# planned time, then the check.
+kill_round(){
+  local R=$1 i c t alive
+  load_round $R || return
   log "LOAD STARTED round=$R seed=$RSEED kill_after_ms=$KILL"
   sleep "$((KILL / 1000)).$(printf '%03d' $((KILL % 1000)))"
   for ((i = 0; i < P; i++)); do
@@ -211,6 +256,20 @@ round(){
   done
   LP=()
   [ $RES = PASS ] || return
+  # Only now, with no load process left, the lazy unmount of the dead mount.
+  fusermount -uz $W/mnt 2>/dev/null; wait $MP 2>/dev/null; MP=
+  check_round $R
+}
+
+# --- The check of round R after the crash, the same for both modes: the
+# counts from the journals and mount.log, the copy of the crashed store, the
+# remount, the check of each subtree, the clean unmount, scrub, stats, the
+# snapshot compares, gc and the snapshot of this round. No load process and
+# no daemon of round R runs. It sets RES, WHY and the fields of the round line.
+check_round(){
+  local R=$1 i c t n1 names want k pm void= tot sn out
+  # Stop mode: a load process ended while the container still ran.
+  if [ -f $W/load-ended ]; then RES=FAIL; WHY="load $(head -1 $W/load-ended)"; return; fi
   OPS=$(for ((i = 0; i < P; i++)); do grep -c '^S ' $W/p$i.journal; done | paste -sd,)
   FSY=$(for ((i = 0; i < P; i++)); do awk '$1 == "F" { k = $2 } END { print k + 0 }' $W/p$i.journal; done | paste -sd,)
   # VOID: a round with no real crash under load. It is applied at the end,
@@ -219,10 +278,8 @@ round(){
   tot=$(( ${OPS//,/+} ))
   [ $tot -ge 10 ] || void="only $tot operations in all (ops=$OPS)"
   n1=$(wc -l < $W/mount.log)
-  COM=$(sed -n "$((n0 + 1)),${n1}p" $W/mount.log | grep -c '\[commit-timer\] committed:')
-  GCS=$(sed -n "$((n0 + 1)),${n1}p" $W/mount.log | grep -c '\[slicefs-gc\]')
-  # Only now, with no load process left, the lazy unmount of the dead mount.
-  fusermount -uz $W/mnt 2>/dev/null; wait $MP 2>/dev/null; MP=
+  COM=$(sed -n "$((N0 + 1)),${n1}p" $W/mount.log | grep -c '\[commit-timer\] committed:')
+  GCS=$(sed -n "$((N0 + 1)),${n1}p" $W/mount.log | grep -c '\[slicefs-gc\]')
   cp -a $W/store $W/crashed || { RES=FAIL; WHY="copy of the crashed store"; return; }
   t=$SECONDS; mnt $W/mnt $LIM_REMOUNT; c=$?; MP=$DPID; REM=$((SECONDS - t))
   [ $c -eq 0 ] || { [ $c -eq 2 ] && { RES=HANG; WHY=remount; } || { RES=FAIL; WHY="remount: the daemon exited ($(tail -2 $W/mount.log | tr '\n' ' '))"; }; return; }
@@ -300,14 +357,15 @@ keep(){
   for ((i = 0; i < P; i++)); do
     cp $W/p$i.journal $W/p$i.model-in $W/p$i.run.out $F/ 2>/dev/null
   done
-  cp $W/mount.log $W/check.out $W/scrub.out $W/stats.out $W/gc.out $F/ 2>/dev/null
+  cp $W/mount.log $W/check.out $W/scrub.out $W/stats.out $W/gc.out $W/load-ended $F/ 2>/dev/null
   cp -a $W/snap $F/snap
   echo "kept the files of round $R in failed-r$R/"
 }
 
-for R in $RLIST; do
-  t=$SECONDS
-  round $R
+# --- The round line of round R. A round that is not PASS also keeps its
+# files, writes the RESULT line and ends the run with exit 1.
+finish_round(){
+  local R=$1 L
   [ $RES = PASS ] || stop_all
   L="round $R/$N seed=$RSEED kill_after_ms=$KILL"
   [ -n "$OPS" ] && L="$L ops=$OPS fsynced=$FSY"
@@ -319,7 +377,7 @@ for R in $RLIST; do
   [ -n "$SNN" ] && L="$L snapshots=$SNOK/$SNN"
   [ -n "$GCR" ] && L="$L gc=$GCR"
   [ -n "$MIB" ] && L="$L store_mib=$MIB"
-  L="$L time=$((SECONDS - t))s"
+  L="$L time=$(($(date +%s) - RT0))s"
   case $RES in
     PASS) log "$L result=PASS" ;;
     HANG) log "$L result=HANG step=$WHY" ;;
@@ -327,10 +385,95 @@ for R in $RLIST; do
   esac
   if [ $RES != PASS ]; then
     keep $R | tee -a $LOG
-    log "RESULT crash-$MODE: FAIL round=$R reason=${RES}: $WHY"
+    log "RESULT crash-$RM: FAIL round=$R reason=${RES}: $WHY"
     exit 1
   fi
-done
-sed 's/^/stats: /' $W/stats.out | tee -a $LOG
-log "RESULT crash-$MODE: PASS rounds=$N time=$((SECONDS - T0))s"
-exit 0
+}
+
+# The stats of the last round and the RESULT line of a passing run.
+end_run(){
+  sed 's/^/stats: /' $W/stats.out | tee -a $LOG
+  log "RESULT crash-$RM: PASS rounds=$N time=$(($(date +%s) - $(cat $W/run.t0)))s"
+  exit 0
+}
+
+# --- The stop mode passes the data of a loaded round to the next container
+# in round.env on the work volume.
+save_env(){
+  printf 'RR=%s\nRSEED=%s\nKILL=%s\nRT0=%s\nN0=%s\n' "$1" "$RSEED" "$KILL" "$RT0" "$N0" > $W/round.env
+  sync $W/round.env
+}
+load_env(){ # load_env R: the data of round R
+  [ -f $W/round.env ] || die "no round.env: round $1 left no round data"
+  reset_vars
+  RR=
+  . $W/round.env
+  [ "$RR" = "$1" ] || die "round.env is of round ${RR:-none}, not of round $1"
+}
+
+# --- One container of the stop mode: the check of round R-1 (or the setup),
+# then the load of round R until the host stops the container.
+stop_round(){
+  local R=$1 i c lim ended=()
+  build_wait
+  if [ "$R" -eq "$FIRST" ]; then
+    setup
+  else
+    trap copy_log EXIT
+    load_env $((R - 1))
+    check_round $((R - 1))
+    finish_round $((R - 1))
+  fi
+  load_round $R || finish_round $R
+  save_env $R
+  log "LOAD STARTED round=$R seed=$RSEED kill_after_ms=$KILL"
+  # Watch the load until the host stops the container. A load process that
+  # ends first is a failed round: the host and the next check see it.
+  lim=$((SECONDS + KILL / 1000 + LIM_STOP_WAIT))
+  while [ $SECONDS -lt $lim ]; do
+    for ((i = 0; i < P; i++)); do
+      [ -n "${ended[i]:-}" ] && continue
+      kill -0 ${LP[i]} 2>/dev/null && continue
+      # A docker kill also ends this script during this sleep; then the end
+      # of the load process was part of the stop, not before it.
+      sleep 0.5
+      wait ${LP[i]}; c=$?; ended[i]=1
+      echo "p$i ended before the stop (rc=$c, last record: $(tail -1 $W/p$i.journal))" >> $W/load-ended
+      sync $W/load-ended
+      log "LOAD ENDED p$i rc=$c"
+    done
+    sleep 0.25
+  done
+  log "no stop came within $((KILL / 1000 + LIM_STOP_WAIT)) s of the load start of round $R"
+  stop_all
+  exit 1
+}
+
+stop_final(){
+  build_wait
+  trap copy_log EXIT
+  load_env $LAST
+  check_round $LAST
+  finish_round $LAST
+  end_run
+}
+
+case "$CMD" in
+  kill)
+    build_wait
+    setup
+    for R in $RLIST; do
+      kill_round $R
+      finish_round $R
+    done
+    end_run ;;
+  stop-round) stop_round $SR ;;
+  stop-final) stop_final ;;
+  note)
+    shift
+    mkdir -p $W
+    for x in "$@"; do log "$x"; done
+    [ -n "$KEEPR" ] && keep $KEEPR | tee -a $LOG
+    copy_log
+    exit 0 ;;
+esac
