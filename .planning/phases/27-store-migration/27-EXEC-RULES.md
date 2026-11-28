@@ -14,7 +14,7 @@ These rules are part of each PLAN.md of this phase (each plan loads this file in
    - `cargo test --workspace`
    - `RUST_STABLE=stable scripts/safety/clippy.sh`
    - `bash -n` on each shell script that the plan changed, one file per call; for `scripts/migrate-store.sh` also `/bin/bash -n` (macOS bash 3.2)
-   - shellcheck: on the host if `command -v shellcheck` finds it, and always in the Docker image (the `migrate` case of `run.sh` runs it first and stops on a finding)
+   - shellcheck: on the host if `command -v shellcheck` finds it, and always in the Docker image. It is required there: the `migrate` case of `run.sh` fails when shellcheck is missing, runs it first, and stops on a finding
    - `scripts/docker-linux-test/run.sh migrate` passes
 10. **Gate log.** The last task of each plan writes `.planning/phases/27-store-migration/runs/gate-27-NN.log`: for each gate one section `== <name>`, the last 40 lines of its output, then `rc=<code>`. Save it through `sed -e "s|$PWD|<repo>|g" -e "s|$HOME|<home>|g" -e "s|$SCR|<scratch>|g"`. A gate log with any `rc=[1-9]` line is not committed as a pass; fix the cause or stop and report.
 11. **Public text.** Committed text (scripts, code comments, docs, logs, commit messages) has no home or user paths, no host names, and no text about the legal terms of the code. Plain, short English: short sentences, one idea each, no idioms.
