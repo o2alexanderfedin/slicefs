@@ -7,6 +7,7 @@
 //!   outside the mount
 //! - `check`: the subtree after a crash (or a clean unmount) against the
 //!   journal and the model
+//! - `manifest`: one line per entry below a folder (path, type, size, BLAKE3)
 //!
 //! Exit status: 0 ok or pass, 1 the check failed, 2 a usage or input error,
 //! 3 an operation failed in `run`.
@@ -86,6 +87,12 @@ enum Cmd {
         #[arg(long, value_enum)]
         mode: ModeArg,
     },
+    /// Print `<path>\t<d|f|other>\t<size or ->\t<BLAKE3 hex or ->` for each
+    /// entry below DIR, sorted by path bytes.
+    Manifest {
+        #[arg(long)]
+        dir: PathBuf,
+    },
 }
 
 fn parse_hex(s: &str) -> Result<u64, String> {
@@ -101,8 +108,26 @@ pub fn plan(base: u64, r: u64, max: u64) -> (u64, u64) {
 /// Reads a model file: the model and the BLAKE3 hex of the file bytes.
 fn read_model(p: &Path) -> Result<(Model, String), String> {
     let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let m: Model = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", p.display()))?;
-    Ok((m, blake3::hash(&bytes).to_hex().to_string()))
+    parse_model(&bytes).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+fn parse_model(bytes: &[u8]) -> Result<(Model, String), String> {
+    let m: Model = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if m.version != 1 {
+        return Err(format!("model version {} is not 1", m.version));
+    }
+    Ok((m, blake3::hash(bytes).to_hex().to_string()))
+}
+
+/// The journal and the model of a check; the model must have the hash that
+/// the `H` record of the journal names.
+fn check_inputs(journal_text: &str, model_bytes: &[u8]) -> Result<(journal::Journal, Model), String> {
+    let j = journal::parse(journal_text)?;
+    let (m, hash) = parse_model(model_bytes)?;
+    if hash != j.model_hash {
+        return Err(format!("the model-in hash {hash} is not the model of the journal ({})", j.model_hash));
+    }
+    Ok((j, m))
 }
 
 fn write_model(p: &Path, m: &Model) -> Result<(), String> {
@@ -124,11 +149,8 @@ fn on_live_mount(root: &Path) -> Result<(), String> {
 fn cmd_check(root: &Path, journal: &Path, model_in: &Path, model_out: &Path, mode: check::Mode) -> Result<u8, String> {
     on_live_mount(root)?;
     let text = std::fs::read_to_string(journal).map_err(|e| format!("{}: {e}", journal.display()))?;
-    let j = journal::parse(&text).map_err(|e| format!("{}: {e}", journal.display()))?;
-    let (m, hash) = read_model(model_in)?;
-    if hash != j.model_hash {
-        return Err(format!("{}: the hash {hash} is not the model of the journal ({})", model_in.display(), j.model_hash));
-    }
+    let bytes = std::fs::read(model_in).map_err(|e| format!("{}: {e}", model_in.display()))?;
+    let (j, m) = check_inputs(&text, &bytes).map_err(|e| format!("{} and {}: {e}", journal.display(), model_in.display()))?;
     let out = check::check(root, &j, &m, mode)?;
     for l in out.lines(j.proc) {
         println!("{l}");
@@ -163,6 +185,12 @@ fn main() -> ExitCode {
             };
             cmd_check(&root, &journal, &model_in, &model_out, mode)
         }
+        Cmd::Manifest { dir } => check::manifest(&dir).map_err(|e| format!("{}: {e}", dir.display())).map(|lines| {
+            for l in lines {
+                println!("{l}");
+            }
+            0
+        }),
     };
     match r {
         Ok(c) => ExitCode::from(c),
@@ -170,5 +198,33 @@ fn main() -> ExitCode {
             eprintln!("crash_load: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_model_with_another_hash_than_the_h_record_is_refused() {
+        let m = serde_json::to_vec(&Model::empty()).unwrap();
+        let hash = blake3::hash(&m).to_hex().to_string();
+        let j = format!("H 1 proc=0 seed=0000000000000001 model={hash}\nS 1 create f1\n");
+        assert!(check_inputs(&j, &m).is_ok());
+        let mut other = m.clone();
+        other.push(b'\n');
+        assert!(check_inputs(&j, &other).unwrap_err().contains("is not the model of the journal"));
+    }
+
+    #[test]
+    fn plan_is_seeded_and_in_range() {
+        let (s1, k1) = plan(0x1234, 1, 75000);
+        assert_eq!(plan(0x1234, 1, 75000), (s1, k1));
+        assert_ne!(plan(0x1234, 2, 75000).0, s1);
+        for r in 0..1000 {
+            let (_, k) = plan(0xABCD, r, 8000);
+            assert!((3000..=8000).contains(&k), "{k}");
+        }
+        assert_eq!(plan(7, 3, 3000).1, 3000);
     }
 }

@@ -91,6 +91,9 @@ impl Op {
     }
 }
 
+/// The most parts of a folder path (so a file below it has at most 3).
+pub const MAX_DIR_DEPTH: usize = 2;
+
 /// The parent folder of a path ("" for the subtree root).
 pub fn parent(p: &str) -> &str {
     p.rfind('/').map_or("", |i| &p[..i])
@@ -156,8 +159,81 @@ impl Model {
                     return Err(format!("fsyncdir {p}: no such folder"));
                 }
             }
-            other => return Err(format!("not supported yet: {}", other.text())),
+            Op::Truncate { path, size } => {
+                let f = self.files.get_mut(path).ok_or_else(|| format!("truncate {path}: no such file"))?;
+                f.extents.retain(|e| e.0 < *size);
+                for e in &mut f.extents {
+                    e.1 = e.1.min(*size);
+                }
+                f.size = *size;
+            }
+            Op::Rename { from, to } => self.rename(from, to)?,
+            Op::Unlink(p) => {
+                self.files.remove(p).ok_or_else(|| format!("unlink {p}: no such file"))?;
+            }
+            Op::Mkdir(p) => {
+                if self.exists(p) || !self.has_dir(parent(p)) || depth(p) > MAX_DIR_DEPTH {
+                    return Err(format!("mkdir {p}: exists, or no parent folder, or too deep"));
+                }
+                self.dirs.insert(p.clone());
+                self.note_name(p);
+            }
+            Op::Rmdir(p) => {
+                if !self.dirs.contains(p) || self.has_children(p) {
+                    return Err(format!("rmdir {p}: no such folder, or not empty"));
+                }
+                self.dirs.remove(p);
+            }
         }
+        Ok(())
+    }
+
+    /// The folder `p` holds a file or a folder.
+    pub fn has_children(&self, p: &str) -> bool {
+        let pre = format!("{p}/");
+        self.dirs.range(pre.clone()..).next().is_some_and(|d| d.starts_with(&pre))
+            || self.files.range(pre.clone()..).next().is_some_and(|f| f.0.starts_with(&pre))
+    }
+
+    /// A rename: a file to a new name or over a file, or a folder to a new
+    /// name (not into itself). All paths keep at most 3 parts, folders 2.
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let bad = |why: &str| Err(format!("rename {from} {to}: {why}"));
+        if from == to {
+            return bad("the same path");
+        }
+        if !self.has_dir(parent(to)) {
+            return bad("no parent folder");
+        }
+        if self.files.contains_key(from) {
+            if self.dirs.contains(to) || depth(to) > 3 {
+                return bad("over a folder, or too deep");
+            }
+            let f = self.files.remove(from).expect("checked above");
+            self.files.insert(to.to_string(), f);
+        } else if self.dirs.contains(from) {
+            let pre = format!("{from}/");
+            if self.exists(to) || to.starts_with(&pre) {
+                return bad("onto a path that exists, or into itself");
+            }
+            let dirs: Vec<String> = self.dirs.iter().filter(|d| *d == from || d.starts_with(&pre)).cloned().collect();
+            let files: Vec<String> = self.files.keys().filter(|f| f.starts_with(&pre)).cloned().collect();
+            let moved = |p: &str| format!("{to}{}", &p[from.len()..]);
+            if dirs.iter().any(|d| depth(&moved(d)) > MAX_DIR_DEPTH) || files.iter().any(|f| depth(&moved(f)) > 3) {
+                return bad("too deep");
+            }
+            for d in dirs {
+                self.dirs.remove(&d);
+                self.dirs.insert(moved(&d));
+            }
+            for f in files {
+                let e = self.files.remove(&f).expect("a key of the map");
+                self.files.insert(moved(&f), e);
+            }
+        } else {
+            return bad("no such path");
+        }
+        self.note_name(to);
         Ok(())
     }
 
@@ -261,3 +337,148 @@ pub enum Entry {
 
 /// Each path of a tree with its entry, sorted by path bytes.
 pub type Digest = BTreeMap<String, Entry>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content::Rng;
+
+    /// The bytes of a model file, all of them (tests only: small files).
+    fn bytes(f: &FileM) -> Vec<u8> {
+        let mut v = vec![0u8; f.size as usize];
+        Model::fill_file(f, 0, &mut v);
+        v
+    }
+
+    /// Random write, append and truncate operations on one file give the
+    /// same size and bytes as a plain byte vector.
+    #[test]
+    fn file_ops_match_a_byte_vector() {
+        for seed in 1..=5u64 {
+            let mut r = Rng::new(seed);
+            let mut m = Model::empty();
+            m.apply(&Op::Create("f1".into())).unwrap();
+            let mut v: Vec<u8> = Vec::new();
+            for i in 0..2000 {
+                let size = v.len() as u64;
+                let op = match r.below(4) {
+                    0 | 1 => {
+                        let off = r.below(size + 100);
+                        Op::Write { path: "f1".into(), off, len: r.range(1, 3000), tag: r.next() }
+                    }
+                    2 => Op::Append { path: "f1".into(), off: size, len: r.range(1, 3000), tag: r.next() },
+                    _ => Op::Truncate { path: "f1".into(), size: r.below(size + 2000) },
+                };
+                match &op {
+                    Op::Write { off, len, tag, .. } | Op::Append { off, len, tag, .. } => {
+                        let end = (off + len) as usize;
+                        if v.len() < end {
+                            v.resize(end, 0);
+                        }
+                        fill(*tag, *off, &mut v[*off as usize..end]);
+                    }
+                    Op::Truncate { size, .. } => v.resize(*size as usize, 0),
+                    _ => unreachable!(),
+                }
+                m.apply(&op).unwrap_or_else(|e| panic!("seed {seed} op {i}: {e}"));
+                let f = &m.files["f1"];
+                assert_eq!(f.size, v.len() as u64, "seed {seed} op {i}");
+                assert!(f.extents.windows(2).all(|w| w[0].1 <= w[1].0), "sorted, no overlap");
+                assert!(f.extents.iter().all(|e| e.0 < e.1 && e.1 <= f.size), "extents below the size");
+            }
+            assert_eq!(bytes(&m.files["f1"]), v, "seed {seed}");
+        }
+    }
+
+    fn tree() -> Model {
+        let mut m = Model::empty();
+        for op in [
+            Op::Mkdir("d1".into()),
+            Op::Mkdir("d1/d2".into()),
+            Op::Create("d1/f3".into()),
+            Op::Create("d1/d2/f4".into()),
+            Op::Create("f5".into()),
+            Op::Write { path: "f5".into(), off: 0, len: 10, tag: 5 },
+            Op::Write { path: "d1/f3".into(), off: 0, len: 20, tag: 3 },
+        ] {
+            m.apply(&op).unwrap();
+        }
+        m
+    }
+
+    #[test]
+    fn rename_of_a_folder_moves_every_path_below_it() {
+        let mut m = tree();
+        let f3 = m.files["d1/f3"].clone();
+        let mut d = m.digest();
+        let op = Op::Rename { from: "d1".into(), to: "d9".into() };
+        m.apply(&op).unwrap();
+        m.update_digest(&mut d, &op);
+        assert_eq!(m.dirs.iter().cloned().collect::<Vec<_>>(), ["d9", "d9/d2"]);
+        assert_eq!(m.files.keys().cloned().collect::<Vec<_>>(), ["d9/d2/f4", "d9/f3", "f5"]);
+        assert_eq!(m.files["d9/f3"], f3);
+        assert_eq!(d, m.digest(), "the updated digest is the digest of the new model");
+        assert_eq!(m.next_id, 10);
+    }
+
+    #[test]
+    fn rename_of_a_file_over_a_file_replaces_it() {
+        let mut m = tree();
+        let f5 = m.files["f5"].clone();
+        let mut d = m.digest();
+        let op = Op::Rename { from: "f5".into(), to: "d1/f3".into() };
+        m.apply(&op).unwrap();
+        m.update_digest(&mut d, &op);
+        assert!(!m.files.contains_key("f5"));
+        assert_eq!(m.files["d1/f3"], f5);
+        assert_eq!(m.files.len(), 2);
+        assert_eq!(d, m.digest());
+    }
+
+    #[test]
+    fn invalid_operations_are_refused() {
+        let m0 = tree();
+        for op in [
+            Op::Rmdir("d1".into()),                                         // not empty
+            Op::Rename { from: "d1".into(), to: "d1/d2/d7".into() },        // into itself
+            Op::Rename { from: "d1".into(), to: "d1".into() },              // onto itself
+            Op::Rename { from: "f5".into(), to: "d1".into() },              // a file over a folder
+            Op::Rename { from: "d1/d2".into(), to: "d1/f3".into() },        // a folder over a file
+            Op::Rename { from: "f8".into(), to: "f9".into() },              // no source
+            Op::Rename { from: "d1".into(), to: "d1/d2/d7".into() },
+            Op::Create("f5".into()),                                        // exists
+            Op::Create("d7/f8".into()),                                     // no parent
+            Op::Mkdir("d1/d2/d7".into()),                                   // too deep
+            Op::Unlink("d1".into()),                                        // a folder
+            Op::Write { path: "d1".into(), off: 0, len: 1, tag: 1 },
+            Op::Append { path: "f5".into(), off: 3, len: 1, tag: 1 },       // not at the size
+            Op::Truncate { path: "f8".into(), size: 1 },
+            Op::Fsync("d1".into()),
+            Op::Fsyncdir("f5".into()),
+        ] {
+            let mut m = m0.clone();
+            assert!(m.apply(&op).is_err(), "{} must be refused", op.text());
+            assert_eq!(m, m0, "a refused {} changes nothing", op.text());
+        }
+    }
+
+    #[test]
+    fn op_text_round_trips() {
+        for op in [
+            Op::Create("d1/f2".into()),
+            Op::Write { path: "f1".into(), off: 7, len: 9, tag: 0xABCD },
+            Op::Append { path: "f1".into(), off: 16, len: 1, tag: u64::MAX },
+            Op::Truncate { path: "f1".into(), size: 3 },
+            Op::Rename { from: "d1".into(), to: "d3".into() },
+            Op::Unlink("f1".into()),
+            Op::Mkdir("d1".into()),
+            Op::Rmdir("d1".into()),
+            Op::Fsync("f1".into()),
+            Op::Fsyncdir(".".into()),
+        ] {
+            assert_eq!(Op::parse(&op.text()).unwrap(), op);
+        }
+        assert!(Op::parse("write f1 1 2").is_err());
+        assert!(Op::parse("chmod f1").is_err());
+    }
+}

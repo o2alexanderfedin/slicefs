@@ -56,7 +56,6 @@ impl Writer {
 #[derive(Debug)]
 pub struct Journal {
     pub proc: u32,
-    pub seed: u64,
     pub model_hash: String,
     /// Operation k is `ops[k - 1]`.
     pub ops: Vec<Op>,
@@ -90,9 +89,10 @@ pub fn parse(text: &str) -> Result<Journal, String> {
         s.strip_prefix(key).map(str::to_string).ok_or_else(|| format!("line 1: no {key}"))
     };
     let proc = field(hw[2], "proc=")?.parse::<u32>().map_err(|e| format!("line 1: proc: {e}"))?;
-    let seed = u64::from_str_radix(&field(hw[3], "seed=")?, 16).map_err(|e| format!("line 1: seed: {e}"))?;
+    // The seed is only for a person who reads the journal; it must be hex.
+    u64::from_str_radix(&field(hw[3], "seed=")?, 16).map_err(|e| format!("line 1: seed: {e}"))?;
     let model_hash = field(hw[4], "model=")?;
-    let mut j = Journal { proc, seed, model_hash, ops: Vec::new(), done: Vec::new(), lo: 0, error: None };
+    let mut j = Journal { proc, model_hash, ops: Vec::new(), done: Vec::new(), lo: 0, error: None };
     for (i, l) in lines {
         let n = i + 1;
         if j.error.is_some() {
@@ -133,4 +133,66 @@ pub fn parse(text: &str) -> Result<Journal, String> {
         }
     }
     Ok(j)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H: &str = "H 1 proc=2 seed=00000000000000ff model=abc\n";
+
+    #[test]
+    fn a_good_journal_parses() {
+        let j = parse(&format!("{H}S 1 create f1\nD 1\nS 2 fsync f1\nD 2\nF 2\nS 3 create f3\nE 3 107\n")).unwrap();
+        assert_eq!((j.proc, j.model_hash.as_str()), (2, "abc"));
+        assert_eq!((j.lo, j.hi(), j.error), (2, 3, Some((3, 107))));
+        assert_eq!(j.done, [true, true, false]);
+    }
+
+    #[test]
+    fn the_writer_gives_a_journal_that_parses() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("j");
+        let mut w = Writer::create(&p, 1, 7, "abc").unwrap();
+        w.start(1, &Op::Create("f1".into())).unwrap();
+        w.done(1).unwrap();
+        w.start(2, &Op::Fsync("f1".into())).unwrap();
+        w.done(2).unwrap();
+        w.fsynced(2).unwrap();
+        w.start(3, &Op::Unlink("f1".into())).unwrap();
+        w.failed(3, 103).unwrap();
+        let j = parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(std::fs::read_to_string(&p).unwrap().starts_with("H 1 proc=1 seed=0000000000000007 model=abc\n"));
+        assert_eq!((j.proc, j.lo, j.hi(), j.error), (1, 2, 3, Some((3, 103))));
+    }
+
+    #[test]
+    fn a_gap_in_the_s_numbers_is_refused() {
+        assert!(parse(&format!("{H}S 1 create f1\nS 3 create f3\n")).unwrap_err().contains("S 3 after S 1"));
+        assert!(parse(&format!("{H}S 2 create f1\n")).is_err());
+    }
+
+    #[test]
+    fn a_record_of_an_operation_that_did_not_start_is_refused() {
+        assert!(parse(&format!("{H}S 1 create f1\nF 2\n")).is_err());
+        assert!(parse(&format!("{H}S 1 create f1\nD 2\n")).is_err());
+        assert!(parse(&format!("{H}D 1\n")).is_err());
+        assert!(parse(&format!("{H}S 1 create f1\nD 0\n")).is_err());
+    }
+
+    #[test]
+    fn an_e_record_must_be_the_last_record() {
+        assert!(parse(&format!("{H}S 1 create f1\nE 1 107\nS 2 create f2\n")).is_err());
+        assert!(parse(&format!("{H}S 1 create f1\nE 1 107\nE 1 107\n")).is_err());
+        assert!(parse(&format!("{H}S 1 create f1\nS 2 create f2\nE 1 107\n")).is_err(), "E names the last started operation");
+    }
+
+    #[test]
+    fn a_bad_head_or_a_torn_line_is_refused() {
+        assert!(parse("").is_err());
+        assert!(parse("S 1 create f1\n").is_err());
+        assert!(parse("H 2 proc=1 seed=1 model=a\n").is_err());
+        assert!(parse(&format!("{H}S 1 create f1\nD 1")).is_err(), "no line end");
+        assert!(parse(&format!("{H}S 1 chmod f1\n")).is_err());
+    }
 }
