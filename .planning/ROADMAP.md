@@ -185,16 +185,16 @@ Release `v2.3.0` (`v2.2.0` was already used). Full details: `.planning/milestone
 
 **Milestone goal:** Move the metadata maps to prolly trees so a commit stays fast with millions of inodes, and make the store safer to use: a migration path between store formats, random crash tests, a scrub that names the damaged files, and a user page for the limits. It ships as release `v2.4.0`.
 
-**Order of work** (owner-approved): prolly maps (#215), then migration (#155), then crash and soak tests (#157), then the scrub report (#159), then the limits page (#158). The phases are one serial track. Each phase depends on the one before it.
+**Order of work** (owner-approved): prolly maps (#215), then crash and soak tests (#157), then the scrub report (#159), then the limits page (#158). The phases are one serial track. Each phase depends on the one before it.
 
 **Boundaries between phases:**
 - Phase 25 fixes the format: layout, boundary rule and store format 8. Phase 26 puts the maps into the commit, read and GC paths and measures them.
-- Phase 27 comes after Phase 26. Its test copies a flat-map store made by release `v2.3.0` into a prolly store.
+- Phase 27 (migration, #155) is deferred (owner, 2026-11-28): no current users, so no store needs an upgrade. It comes back when one is needed, at the latest before the first published binaries (#178).
 - Phase 26 owns the commit-cut crash test (PMAP-08). Phase 28 owns the `kill -9` run on a live mount (CRSH-01). Phase 28 runs on a prolly store.
 - Phase 30 is last because the page cites the crash tests and the other results.
 
 **Owner decisions** (fixed for this milestone):
-- No backward compatibility for stores. The new build refuses a store made by `v2.3.0`. The copy path (#155) is the upgrade.
+- No backward compatibility for stores. The new build refuses a store made by `v2.3.0`. The copy path (#155) is the upgrade; it is deferred until users need it.
 - The default FastCDC profile stays 4/8/32 KiB.
 - Crash tests run by hand and nightly on `ci/**` branches, not on each PR.
 - The format freeze (#156) stays an owner decision after this milestone.
@@ -203,7 +203,7 @@ Release `v2.3.0` (`v2.2.0` was already used). Full details: `.planning/milestone
 
 - [x] **Phase 25: Prolly format and layout** (#215) - map layout decided, `inode_map`/`inode_data` duplication removed, fixed-point boundary rule with a version byte, store format 8 (completed 2026-11-27)
 - [x] **Phase 26: Prolly maps in commit, read and GC** (#215) - every metadata map is a prolly map, commit work in proportion to the change, GC mark with bounded memory, commit-cut replay, benchmark on the product code (completed 2026-11-28)
-- [ ] **Phase 27: Store migration** (#155) - `scripts/migrate-store.sh`, a Docker test from a `v2.3.0` store to a prolly store, `docs/user/upgrade.md`
+- [-] **Phase 27: Store migration** (#155) - DEFERRED (owner, 2026-11-28: no current users) - `scripts/migrate-store.sh`, a Docker test from a `v2.3.0` store to a prolly store, `docs/user/upgrade.md`
 - [ ] **Phase 28: Crash and soak tests** (#157) - random `kill -9` and container-stop rounds on a live mount, a 2-hour soak with a memory check
 - [ ] **Phase 29: Scrub damage report** (#159) - scrub names the files and snapshots that a bad object damages, `--json`, exit codes 0/1/2, bounded memory
 - [ ] **Phase 30: Limits page** (#158) - `docs/user/limits.md` with status, crash guarantees, limits, platforms and known issues; README link
@@ -297,7 +297,10 @@ Plans:
 - `cargo test --workspace` and the lock-stats report test pass (gate log)
 - `cargo test --workspace` passes (gate log)
 
-### Phase 27: Store migration
+### Phase 27: Store migration (DEFERRED)
+
+**Status**: Deferred by the owner on 2026-11-28. There are no current users (no stars, forks, releases or outside issues), so no store needs an upgrade now. The context and the three plans stay in `.planning/phases/27-store-migration/` for later. Partial work of 27-01 is on the local branch `exec/27-01`.
+
 
 **Goal**: A user can move an existing store to the new format with one documented procedure, and the procedure is tested between two real formats (#155)
 **Depends on**: Phase 26 (the test copies a flat-map store into a prolly store)
@@ -321,7 +324,7 @@ Plans:
 ### Phase 28: Crash and soak tests
 
 **Goal**: Random crashes and long runs of a live mount on a prolly store show that synced data survives and that memory stays under its cap (#157)
-**Depends on**: Phase 27
+**Depends on**: Phase 26 (Phase 27 is deferred)
 **Requirements**: CRSH-01, CRSH-02, CRSH-03, CRSH-04
 **Success Criteria** (what must be TRUE):
   1. A Docker Linux test runs a mixed load (create, write in place, append, rename, unlink, fsync, snapshot) from several processes on a live mount of a prolly store, kills the daemon with `kill -9` at a random time, remounts, and checks: `slicefs scrub` exits 0, every fsynced file has its synced content, and no file has content that was never written

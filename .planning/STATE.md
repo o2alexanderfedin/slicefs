@@ -2,13 +2,13 @@
 gsd_state_version: "1.0"
 milestone: v2.3
 milestone_name: Prolly Metadata & Robustness
-current_phase: 27
-current_phase_name: Store migration
+current_phase: 28
+current_phase_name: Crash and soak tests
 status: planning
-stopped_at: Phase 26 complete, ready to plan Phase 27
+stopped_at: Phase 27 deferred, ready to plan Phase 28
 last_updated: "2026-11-28T10:58:12.919Z"
 last_activity: 2026-11-28
-last_activity_desc: Phase 26 complete, transitioned to Phase 27
+last_activity_desc: Phase 27 (migration) deferred by the owner; next is Phase 28
 state_head: b738520d7b137593e773492916d12929eddffcdc
 progress:
   total_phases: 6
@@ -25,14 +25,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-27)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 26 — Prolly maps in commit, read and GC
+**Current focus:** Phase 28 — Crash and soak tests
 
 ## Current Position
 
-Phase: 27 — Store migration
+Phase: 28 — Crash and soak tests
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-11-28 — Phase 26 complete, transitioned to Phase 27
+Last activity: 2026-11-28 — Phase 27 deferred by the owner (no current users); next is Phase 28
 
 Progress: [███░░░░░░░] 33%
 
@@ -61,7 +61,7 @@ None.
 - Phase 26: this interim build writes format 8 headers with flat maps (review IN-02); the Phase 26 root record check must refuse such stores cleanly. Also take IN-01 (read `next_ino` after `take_all()`) and IN-05 (bench `--l` default 4096) there.
 - Phase 26: the product writes no refcounts today, so only synthetic rows measured the refcounts map.
 - Phase 26: the flat-map store code goes away. The "1/5 of the flat time" check (PMAP-07) needs a flat baseline; measure it with release `v2.3.0`.
-- Phase 27: `rsync -aHAX` copies the live tree only. Snapshots of the old store are not carried over; `docs/user/upgrade.md` must say this.
+- Phase 27 (migration, #155) deferred by the owner on 2026-11-28: no current users. Bring it back before the first published binaries (#178). Open design point for then: snapshots are not carried over by the planned copy path.
 - Phase 29: with prolly maps, a bad metadata node can damage many files or a whole snapshot. The scrub report must handle a bad node, not only a bad chunk.
 - Idle index merge can rewrite GBs after a short pause and is not stopped by new writes (#141).
 - Writes do not scale past 2 workers (the single pack appender is the likely cause); see the Phase 21 deferred list.
@@ -105,7 +105,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-11-27T08:09:54Z
-Stopped at: Phase 26 complete, ready to plan Phase 27
+Stopped at: Phase 27 deferred, ready to plan Phase 28
 Resume file: None
 
 ## Operator Next Steps
