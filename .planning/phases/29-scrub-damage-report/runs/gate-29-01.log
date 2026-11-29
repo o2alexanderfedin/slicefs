@@ -45,7 +45,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 rc=0
 
-== clippy (RUST_STABLE=stable scripts/safety/clippy.sh, with scripts/safety/unsafe-count.sh)
+== clippy
+# RUST_STABLE=stable scripts/safety/clippy.sh (it also runs scripts/safety/unsafe-count.sh)
     Checking chunk-store v0.1.0 (<repo>/crates/chunk-store)
     Checking prolly v0.1.0 (<repo>/crates/prolly)
     Checking index-bench v0.1.0 (<repo>/benchmarks/index-bench)
@@ -88,7 +89,8 @@ CLIPPY os=Darwin toolchain=stable result=ok
 UNSAFE files=35 tokens=153 result=ok
 rc=0
 
-== scrub_report_tests (from the cargo test --workspace run above)
+== scrub_report_tests
+# the output of this test binary in the cargo test --workspace run above
      Running tests/scrub_report_tests.rs (target/debug/deps/scrub_report_tests-92b9ea1bb2c240fd)
 
 running 1 test

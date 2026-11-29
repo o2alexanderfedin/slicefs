@@ -84,13 +84,17 @@ plan_head_after: fc032b73927c3742db2003eca9f4f25f9ae275c7
 - `cargo test -p metadata --lib scrub_`: 4 passed.
 - `cargo test --workspace` on the final tree: 1864 passed, 0 failed, 15 ignored, rc=0. `retry_tests` did not fail.
 - `RUST_STABLE=stable scripts/safety/clippy.sh` on the final tree: `CLIPPY result=ok`, `UNSAFE files=35 tokens=153 result=ok`, rc=0.
-- The grep gates of Task 1 hold: `collect_content_keys` 0, `file_objects(` 0, `pub fn collect_content_keys` 0, the Status println 1, `DamageFound` in main.rs 1.
+- The grep gates of Task 1 hold on HEAD (run again after Task 2): `collect_content_keys` 0, `file_objects(` 0, `pub fn collect_content_keys` 0, the Status println 1, `DamageFound` in main.rs 1.
 - Gate log `runs/gate-29-01.log`: no `rc=[1-9]`, and no user or temp paths.
 - A run by hand on a seeded store with `/a.bin` and `/d/b.bin` (same bytes) and one byte flipped in its pack: exit 0, then want=1 got=1 with both paths, including the subdirectory path. A store that does not exist: want=2 got=2.
+- A run by hand of the batch resume and the caps: one directory with 10,500 files of the same 5,000 bytes, and a subdirectory `f05000_dir` (it sorts in the middle) with one more copy. One byte of the chunk payload was flipped in its pack. The results:
+  - Exit want=1 got=1, `bad_objects` 1, error `damaged`, `errors` empty.
+  - `files_total` 10501 (every file once), 10,000 `files` with no duplicate path, in name order. `/f05000_dir/inner` comes between `/f05000` and `/f05001`.
+  - `damaged_truncated` true. The text has `(501 more files not listed)` and the cut line.
 
 ## Tracer feedback gate
 
-The tracer `<verify>` checks are all automated. They were run again on the final tree, inside the workspace run, and passed. No checkpoint was needed (auto mode is off and `human_verify_mode` is the default `end-of-phase`).
+The tracer `<verify>` checks are all automated. They passed before the Task 1 commit and ran again in the final workspace run. No checkpoint was needed.
 
 ## Deviations from Plan
 
@@ -134,6 +138,7 @@ None. The only new file-system write is the sorter temp directory below `<store>
 - **Spilled xattr values.** `for_each_referenced` already gives each spilled value as `Ref::Node`, so the verify pass reads it. The path pass does not look at xattrs yet (`for_each_spilled_xattr`, 29-02).
 - **Exit 2 tests and `--help`.** `main.rs` maps the exit status, and a run by hand gave want=2 got=2 for a store that does not exist. There is no test of exit 2 yet, and `cli.rs` help is unchanged.
 - **Docs.** `docs/research/gc-memory.md` line 300 still names `collect_content_keys` as the scrub memory problem (#210). That file is not in this plan; 29-03 should update it.
+- **No committed test of a large directory.** No committed test has a directory with more than `DIR_BATCH` entries, and no committed test reaches a cap (`BAD_CAP`, `PATH_CAP`). Only the run by hand above checks them. A test with a smaller batch or cap (a parameter, not the const) would cover this.
 - **Duplicate lines.** A `Walk` of a value that is also in the bad set gives an `errors` line and a `damaged` entry. This is harmless, but 29-02 may want to fold them together.
 
 ## Self-Check: PASSED
