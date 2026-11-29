@@ -193,6 +193,295 @@ Overlay tests (#98):
   (memory cap); `run.sh verify` checks that a large copy does not switch to
   an overlay.
 
+## Crash tests
+
+Phase 28 (CRSH-01 to CRSH-04, #157). A random crash test and a soak of a
+live mount, on Linux in Docker, on a store of format 8.
+
+The parts:
+- `crates/slicefs-cli/examples/crash_load/`: the load and the check tool
+  (`crash_load`). It keeps an exact model of each subtree.
+- `scripts/docker-linux-test/crash.sh`: the driver in the container.
+- `scripts/docker-linux-test/crash-host.sh`: the driver on the host. It
+  sets the seed and starts the containers.
+- `run.sh crash kill`, `run.sh crash stop` and `run.sh soak`: the cases of
+  `scripts/docker-linux-test/run.sh` that start `crash-host.sh`.
+- `.github/workflows/crash.yml`: the CI jobs.
+
+### The load
+
+- CRASH_PROCS processes (default 4) run at the same time. Each process
+  has its own folder `p<I>` on the mount and changes only that folder.
+- The operations: create, write in place, append, truncate, rename, unlink,
+  mkdir, rmdir, fsync of a file and fsync of a folder. Only operations
+  that are valid in the model are drawn. After 20 operations with no
+  fsync, the next operation is an fsync.
+- Write sizes go from 1 byte to 4 MiB, and a file grows to at most 8 MiB.
+  So small files and files of many chunks are both in the load.
+- The bytes of a write come from a tag. 30 % of the writes use one of 16
+  tags that all processes share, so files share content and the dedup
+  paths run.
+- Each operation is one call on the mount that changes the tree, or one
+  sync.
+- Each process writes a journal of its operations outside the mount, on
+  the work volume of Docker. It syncs the journal before each operation
+  starts (`S <k>`) and after each fsync reply (`F <k>`). After an
+  operation returns, it adds `D <k>` with no sync. A failed operation
+  gives `E <k> <errno>`, and the process stops.
+- Each process writes at most CRASH_RATE_KIB KiB per second (default
+  1024). The rate limit starts with 8 MiB, so the first seconds are fast.
+
+### The check rule
+
+- lo is the last operation with an fsync reply in the journal (`F`).
+  hi is the last operation that started (`S`).
+- After a crash, each folder must be equal to the model after some
+  operation k, with lo <= k <= hi.
+- One other state is also correct: the first part of the write of
+  operation hi, when hi > lo. The kernel sends a large write in pieces,
+  so a crash can stop it after some pieces. The check takes the length of that part
+  from the real file and then compares the whole folder.
+- So every change before the last fsync reply is there. There is no file,
+  size or byte that the process did not make.
+- "Equal" means: the same paths, each with the same type, and for files
+  the same size and the same bytes. Modes and times are not compared.
+- An `E` record is correct after a crash only with ENOTCONN or
+  ECONNABORTED (the mount went away).
+- The clean check (the soak) needs the state after the last operation:
+  no `E` record, a `D` record for hi, and the model of hi.
+- Why lo works: an fsync syncs the whole log up to the call (see "fsync
+  and group sync"). So after an fsync reply, every earlier change of that
+  process is durable, metadata included.
+- A cut last journal record: a crash can stop the journal write in the
+  middle of a line. In a crashed check, a last record with no line end
+  counts as absent, and the check prints a line that starts with
+  `NOTE p<I>:`. This is expected and is not a failure. A cut `E` record
+  loses its errno, so the check treats that operation as in flight. The
+  `ops=` and `fsynced=` fields of the round line also skip a cut record.
+  A clean check refuses a cut record (exit status 2).
+- Known gap: no live round so far matched the branch of the first part of
+  a write (a `+m` value in `matched=`). Most kills come while a process
+  waits for the rate limit, not inside a write. Only the unit tests of
+  `crash_load` cover that branch.
+
+### A round
+
+1. The load: mount the store and start the load processes.
+2. The crash, at the kill time of the round.
+3. A copy of the store as the crash left it.
+4. The remount. It replays the log.
+5. The mount root must hold only the folders `p0` to `p<P-1>`. Then the
+   check of each folder.
+6. A clean unmount, `slicefs scrub` (exit 0 and `Status : clean`) and
+   `slicefs stats`.
+7. The compare of each snapshot.
+8. An offline `slicefs gc`.
+
+The store and the models carry over from round to round. So later rounds
+run on a store that has been through earlier crashes.
+
+Snapshots: every CRASH_SNAP_EVERY rounds (default 5), the driver records
+the tree after a passing check and makes an offline snapshot after the gc.
+Every later round mounts each snapshot read-only and compares its tree
+with the record. Snapshots are not part of the live load, because
+`slicefs snapshot create` needs a store that is not mounted.
+
+The kill time of a round is random between 3 and 75 s (CRASH_KILL_MAX_MS
+sets the top). So some rounds crash after a timed commit (every 30 s) or
+after an online GC (every 60 s).
+
+### The modes
+
+- `kill`: `kill -9` of the daemon. The load processes then see a cut
+  connection. One container runs all rounds.
+- `stop`: `docker kill` of the whole container. Every process ends at
+  once, and the mount namespace goes away. A new container remounts and
+  checks, then starts the load of the next round. So each round has its
+  own wait of 45 s before the first mount (see `run.sh`).
+- What neither mode tests: Docker shares the kernel of the host. The
+  page cache of the backing disk survives both modes. So neither mode is
+  a power loss. A power loss test of a live mount is not part of this
+  test.
+
+Each round has one result:
+- PASS: every check passed.
+- FAIL: a check failed, or a process or a step failed.
+- HANG: a step went over its time limit (`step=<name>`). Each step of a
+  round has a limit of 60 s. In the soak, the clean stop and the
+  unmount have 120 s each. In the stop mode, the host waits at most 600 s
+  for the load start of each container.
+- VOID: there was no real crash under load. A process had no fsync reply
+  before the crash (`fsynced` 0), or there were fewer than 10 operations
+  in all. In the soak, a process made no operation in a cycle.
+
+Only PASS counts as a pass. The run stops at the first round that is not
+PASS.
+
+### The soak
+
+The soak runs the same load on one store for SOAK_SECS (default 7200), in
+cycles of SOAK_CYCLE_SECS (default 600). Each cycle:
+
+1. Mount and load.
+2. A clean stop: a stop file. Each process ends at an operation boundary.
+3. The clean check of each folder.
+4. A clean unmount.
+5. `slicefs scrub` and `slicefs stats`.
+6. The daemon VmHWM.
+
+The VmHWM is read until the daemon exits, so the last commit at the
+unmount is counted. The cap is CRASH_CAP_MIB (default 512 MiB, the rule of
+`verify-phases.sh`). A cycle above the cap fails. If the last cycle is more
+than 10 % above the first, the log has a NOTE line (a leak sign). That
+does not fail the run. The soak has no offline gc and no snapshots; the
+online GC runs. It refuses CRASH_ONLY and CRASH_PLANT (exit status 2).
+
+### How to run
+
+One run at a time per work volume. `crash-host.sh` refuses to start
+(exit status 2) while a container with a name that starts with
+`slicefs-crash-` runs.
+
+```
+scripts/docker-linux-test/run.sh crash kill
+scripts/docker-linux-test/run.sh crash stop
+scripts/docker-linux-test/run.sh soak
+```
+
+The settings (environment variables) that `crash-host.sh` reads:
+
+| Setting | Default | Use |
+|---|---|---|
+| `CRASH_SEED` | random | The base seed: 16 hex digits (0-9, a-f). The seed of each round comes from it. |
+| `CRASH_ROUNDS` | 50 | The rounds of the kill and the stop mode. |
+| `CRASH_ONLY` | - | Run round R alone, on a fresh store. |
+| `CRASH_PROCS` | 4 | The load processes. |
+| `CRASH_SNAP_EVERY` | 5 | A snapshot after every N rounds. |
+| `CRASH_RATE_KIB` | 1024 | The write rate of each process, in KiB per second. |
+| `CRASH_KILL_MAX_MS` | 75000 | Test control: the top of the kill time, in ms. Only for short smoke runs. |
+| `CRASH_PLANT` | - | Test control: `R` puts a file that no process made into round R; `snap<R>` changes a snapshot record in round R. The run must fail. |
+| `CRASH_OUT` | `target/crash-out` | The host folder for the logs and the kept files. |
+| `CRASH_WORK_VOL` | `slicefs-crash-work` | The Docker volume (or a host folder) for the store and the journals. |
+| `SOAK_SECS` | 7200 | The soak: the run time in seconds. |
+| `SOAK_CYCLE_SECS` | 600 | The soak: the time of one cycle in seconds. |
+| `CRASH_CAP_MIB` | 512 | The soak: the VmHWM cap of the daemon in MiB. |
+| `SLICEFS_TARGET_VOL` | `slicefs-target` | The cargo target volume (or a host folder), as in `run.sh`. |
+| `SLICEFS_CARGO_VOL` | `slicefs-cargo` | The cargo registry volume (or a host folder), as in `run.sh`. |
+
+A real run does not set `CRASH_PLANT` or `CRASH_KILL_MAX_MS`. The host
+sets `CRASH_REV`, `CRASH_CODE` and `CRASH_DIRTY` itself (the revision, the
+hash of the tested code and whether it has changes that are not
+committed). It also sets `CRASH_KEEP` for its own use. `CARGO_INCREMENTAL`
+and `CARGO_BUILD_JOBS` go to the cargo build in the container as they
+are.
+
+The run uses the release build. It builds the daemon and `crash_load` in
+two cargo calls, so the features of the test dependencies do not reach the
+daemon. It uses the default workers and the default commit interval.
+
+Exit status: 0 PASS; 1 FAIL, HANG or VOID; 2 a setup error (a bad
+setting, a failed build, or a crash container that runs already).
+
+The usual time of each run. These are estimates from the short runs of
+plans 28-02 to 28-04 (32 CPUs, a warm build). Plan 28-06 puts in the
+times of the accepted logs.
+
+| Run | Size | Time (estimate) |
+|---|---|---|
+| `crash kill` | 50 rounds | about 40 min |
+| `crash stop` | 50 rounds | about 75 min |
+| `soak` | 2 hours | about 122 min |
+
+Add the build and the first wait of 45 s. A cold build takes longer.
+
+### How to re-run one round
+
+1. Take the base seed from the first line of the log
+   (`base_seed=<seed>`).
+2. Run `CRASH_SEED=<seed> CRASH_ONLY=<R> scripts/docker-linux-test/run.sh crash kill`
+   (or `crash stop`).
+
+This runs the same seed and the same kill time of round R, but on a fresh
+store. So the start state is not the same as in the full run (the log has
+a NOTE line about this).
+
+For a failed round, use the kept files. `failed-r<R>/store-crashed/` is the
+store as the crash left it. To replay it, start a shell in the test image
+with the options of `run.sh` and the output folder at `/out`:
+
+```
+docker run --rm -it --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
+  -v "$PWD":/src:ro -v slicefs-target:/target -v "$PWD/target/crash-out":/out \
+  slicefs-fusetest unshare -m --propagation private bash
+```
+
+In the shell, wait until the container is 45 s old (see `run.sh`). Copy
+`/out/failed-r<R>/store-crashed` to a new folder, so the kept files stay
+as they are, and mount the copy with `/target/release/slicefs mount
+--store <copy> <mount point> &` (the daemon runs in the background). The
+mount replays the log. Then check each
+folder with the kept files:
+
+```
+/target/release/examples/crash_load check --root <mount point>/p<I> \
+  --journal /out/failed-r<R>/p<I>.journal --model-in /out/failed-r<R>/p<I>.model-in \
+  --model-out /tmp/p<I>.model.out --mode crashed
+```
+
+### Where the logs go
+
+`CRASH_OUT` (default `target/crash-out` in the repo):
+- `crash-kill-<seed>.log`, `crash-stop-<seed>.log`, `soak-<seed>.log`: the
+  run log.
+- `failed-r<R>/` (a failed round) or `failed-c<C>/` (a failed soak cycle):
+  `store-crashed/` (the store before the remount; not in the soak),
+  `store/` (the store after the check), `p<I>.journal`, `p<I>.model-in`,
+  `p<I>.run.out`, `mount.log`, `check.out`, `scrub.out`, `stats.out`,
+  `gc.out`, `snap/` (the snapshot records), `load-ended` (the stop mode)
+  and `hwm.last` (the soak). Only the files that the round made are there.
+- `containers/r<R>.log`: the stop mode keeps the log of each round
+  container.
+
+The run log:
+- The header: `crash-test mode= base_seed= rounds= only= procs= rate_kib=
+  kill_ms= snap_every= plant= build=release rev= code= dirty=`. The soak
+  header has `soak_secs=`, `cycle_secs=`, `cycles=` and `cap_mib=` in place
+  of the round fields.
+- `env kernel= cpus= workers= commit_interval= gc_interval=` and
+  `format:` (line 1 of the store FORMAT file).
+- A round line: `round <R>/<N> seed= kill_after_ms= ops= fsynced=
+  matched= commits= gcs= remount_s= scrub= stats= snapshots=<equal>/<made>
+  gc= store_mib= time= result=`. `matched=` gives k for each process,
+  with `+m` when the first part of a write matched.
+- `snapshot <N> made after round <R>: ...` after each snapshot.
+- The soak: a `steps cycle=<C> ...` line with the step times in ms, a
+  `cycle <C>/<n> ... vmhwm_mib= store_mib= ... result=` line, and at the
+  end `vmhwm cycles=<v1,...> first= last= max= cap=`.
+- The end: the `stats:` lines of the last round and `RESULT crash-<mode>:
+  PASS rounds=<N> time=<s>s` (or `FAIL round=<R> reason=<text>`). The
+  soak ends with `RESULT soak: ...`.
+
+CI uploads `CRASH_OUT` as an artifact of each job. The accepted logs of
+Phase 28 are in `.planning/phases/28-crash-and-soak-tests/runs/crash/`
+(plan 28-06 makes them).
+
+### When it runs
+
+- By hand, with the commands above.
+- `.github/workflows/crash.yml` runs the kill and the stop mode (50 rounds
+  each) on a push to `main` or to a branch named `ci/<anything>`, but not
+  for a change of only `.planning/` or Markdown files.
+- Each night it runs both modes on `develop`. GitHub runs a schedule only
+  from the copy of the workflow on `main`, and that copy checks out
+  `develop`.
+- By hand in Actions ("Run workflow"): the mode (both, kill, stop or soak),
+  the rounds (1 to 50), the seed and the soak hours (1 to 5).
+- Not on PRs. The soak runs only by hand.
+- The CI jobs build the daemon and `crash_load` in a step before the test,
+  so the 600 s wait of the stop mode does not include a cold build. The
+  step limits of 60 s come from a host with 32 CPUs; a CI runner is
+  slower.
+
 ## Open points from review (to resolve before code)
 
 1. The cut: one cut function on `SliceFsFilesystem` for every commit (timer,
