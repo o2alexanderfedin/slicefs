@@ -118,9 +118,11 @@ plan_head_after: 0cc1e77167d68d1db23cad58595901868765f611
    - What: a directory whose inode is already on the walk path is not entered. It gives the same entry shape as the depth guard: the path, `incomplete: true`, and no descent.
    - Cost: the check reads only the stack (at most `MAX_DEPTH` frames), so no new state is added (rule 12). A unit test covers it.
    - (Task 1, 944fb10.)
-2. **[Test seam] `Caps` has `depth` and `dir_batch` in addition to `bad`, `paths` and `errors`.** The depth guard and the batch resume are tested with small values (a depth of 2, a batch of 3), and the tests stay fast. 29-01 asked for a test above `DIR_BATCH`. A real directory of 1,025 files through a per-op WAL is slow, so the test uses a batch of 3 on 10 files and a subdirectory in the middle. It also runs with the real `DIR_BATCH`.
+2. **[Test seam] `Caps` has `depth` and `dir_batch` in addition to `bad`, `paths` and `errors`.** The depth guard and the batch resume are tested with small values (a depth of 2, a batch of 3), and the tests stay fast. 29-01 asked for a test above `DIR_BATCH`. A real directory of 1,025 files through a per-op WAL was not tried (it may be slow), so the test uses a batch of 3 on 10 files and a subdirectory in the middle. It also runs with the real `DIR_BATCH`.
 3. **Damage helper.** The unit test helper does not use the "+100" flip. It tries each copy of the ID bytes in the `.pack` files and flips the first payload byte after it. It keeps the flip only if a fresh read-only open reads that ID as `Corrupt`; otherwise it puts the byte back. A copy of the ID in the payload of a parent node or of the root record is thus not damaged.
-4. **TDD order in Task 2.** The help text was written before the RED run. Before the change, the help test does not compile (`SCRUB_EXIT_HELP` does not exist), so the RED proof is that compile error. The first run with the change failed (clap drops the period at the end of the `<STORE>` help), and that test assertion was then fixed.
+4. **TDD order.**
+   - Task 1: the tests and the code were written together, and the first run was green. The only RED evidence is the check of `scrub_goes_on_after_a_damaged_manifest` with a strict `bad` callback (see Verification).
+   - Task 2: the help text was written before a RED run, so no RED run was done. Before the change, the help test cannot compile (`SCRUB_EXIT_HELP` does not exist). The first run with the change failed (clap drops the period at the end of the `<STORE>` help), and that test assertion was then fixed.
 5. **Branch check.** The generic per-commit allow-list wants `agent-*` branches. Rule 1 of 29-EXEC-RULES.md names `exec/29-02`, so each commit asserted `HEAD == exec/29-02`.
 
 No change outside `files_modified`.
@@ -160,7 +162,10 @@ None. The plan adds no new file writes and no new inputs. T-29-06 to T-29-09 hav
   - A metadata entry shows `metadata` in place of the short ID.
 - **Cost for the doc:** the path pass runs only after damage. It walks every root, so a store with K snapshots reads the directories and manifests K+1 times. Identical roots are walked again too.
 - **Not fixed (main.rs is outside this plan):** the `--json` error line is `eprintln!("{{\"error\": \"{e}\"}}")`, and it does not escape the message. A store path with a `"` or a `\` gives JSON that does not parse. The warning line of a mounted store has the same form.
-- **Not fixed:** a damaged tree with no loop, where many directory entries point to one subdirectory (a DAG), can still give many paths, up to the depth cap. Only a crafted store can do this. A guard needs a visited set, and rule 12 does not allow one.
+- **Not fixed:** a damaged tree with no loop, where many directory entries point to one subdirectory (a DAG), can still give many paths, up to the depth cap. Assumption (not verified): only a crafted store can do this. A guard needs a visited set, and rule 12 does not allow one.
+- **Cost for the doc, xattrs:** the path pass also does one xattr range scan per inode per root, in addition to the manifest reads.
+- **Guards for the doc:** the depth guard and the loop guard act only when the path pass runs (after a bad object or a stopped walk). A loop in a store where every object reads well is not reported.
+- **Count in the stderr line:** `scrub found damage: N bad object(s), M error(s)` takes M from `errors.len()`. Above `ERROR_CAP`, M is the cap plus one (the count line), and M never counts the metadata entries. The code was not changed.
 - `docs/research/gc-memory.md` still names `collect_content_keys` (from the 29-01 notes).
 - The duplicate of 29-01 is still there: a `Walk` of a value that is also in the bad set gives an `errors` line and a `damaged` entry.
 
