@@ -1,0 +1,35 @@
+== cargo test --workspace
+skipped: no change under crates/
+
+== clippy
+skipped: no change under crates/
+
+== bash -n
+/bin/bash -n scripts/docker-linux-test/run.sh
+rc=0
+/bin/bash -n scripts/docker-linux-test/crash-host.sh
+rc=0
+
+== shellcheck
+shellcheck: not available (not in the image, not on the host)
+
+== yaml
+yaml-ok
+rc=0
+actionlint: not on the host
+crash.yml lines with ${{ inputs. outside env and if: 0
+crash.yml pull_request lines: 0
+the build step command, run once by hand with the default volumes: exit 0, both binaries built (slicefs, examples/crash_load)
+
+== names
+crash-host.sh: CRASH_CAP_MIB CRASH_CODE CRASH_DIRTY CRASH_KEEP CRASH_KILL_MAX_MS CRASH_ONLY CRASH_OUT CRASH_PLANT CRASH_PROCS CRASH_RATE_KIB CRASH_REV CRASH_ROUNDS CRASH_SEED CRASH_SNAP_EVERY CRASH_WORK_VOL SOAK_CYCLE_SECS SOAK_SECS
+doc section: CRASH_CAP_MIB CRASH_CODE CRASH_DIRTY CRASH_KEEP CRASH_KILL_MAX_MS CRASH_ONLY CRASH_OUT CRASH_PLANT CRASH_PROCS CRASH_RATE_KIB CRASH_REV CRASH_ROUNDS CRASH_SEED CRASH_SNAP_EVERY CRASH_WORK_VOL SOAK_CYCLE_SECS SOAK_SECS
+crash.yml: CRASH_OUT CRASH_ROUNDS CRASH_SEED CRASH_WORK_VOL SOAK_SECS
+in the doc or crash.yml, not in crash-host.sh: none
+in crash-host.sh, not in the doc: none
+rc=0
+
+== tested code unchanged
+changed files of the tested code since the base: none
+rc=0
+doc lines with a home path: 0
