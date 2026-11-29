@@ -1,0 +1,342 @@
+crash-test mode=kill base_seed=505c3ecb81c3cf9d rounds=50 only=- procs=4 rate_kib=1024 kill_ms=3000-75000 snap_every=5 plant=- build=release rev=c25f268858775e1b395e71a2a4a25716b0561c57 code=8a3d784d6a96a3e76f5b7466baca5d4ca1d1dc1a dirty=no
+env kernel=7.0.0-1020-azure cpus=4 workers=2(default) commit_interval=default gc_interval=default
+format: slicefs-store 8 (store header with feature flags, prolly metadata maps)
+LOAD STARTED round=1 seed=a4b636ca5fe22bfb kill_after_ms=56857
+check p0: pass k=1146 lo=1139 hi=1147 ops=1147
+check p1: pass k=464 lo=459 hi=465 ops=465
+check p2: pass k=827 lo=826 hi=828 ops=828
+check p3: pass k=1075 lo=1075 hi=1076 ops=1076
+round 1/50 seed=a4b636ca5fe22bfb kill_after_ms=56857 ops=1147,465,828,1076 fsynced=1139,459,826,1075 matched=1146,464,827,1075 commits=1 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=32 time=60s result=PASS
+LOAD STARTED round=2 seed=454eda3614799a61 kill_after_ms=66989
+check p0: pass k=1117 lo=1113 hi=1118 ops=1118
+check p1: pass k=914 lo=907 hi=915 ops=915
+check p2: pass k=1080 lo=1080 hi=1081 ops=1081
+check p3: pass k=1042 lo=1038 hi=1043 ops=1043
+round 2/50 seed=454eda3614799a61 kill_after_ms=66989 ops=1118,915,1081,1043 fsynced=1113,907,1080,1038 matched=1117,914,1080,1042 commits=2 gcs=1 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=61 time=71s result=PASS
+LOAD STARTED round=3 seed=02b91bf6efc64e1c kill_after_ms=45579
+check p0: pass k=738 lo=737 hi=739 ops=739
+check p1: pass k=857 lo=852 hi=858 ops=858
+check p2: pass k=1042 lo=1041 hi=1043 ops=1043
+check p3: pass k=679 lo=678 hi=680 ops=680
+round 3/50 seed=02b91bf6efc64e1c kill_after_ms=45579 ops=739,858,1043,680 fsynced=737,852,1041,678 matched=738,857,1042,679 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=52 time=49s result=PASS
+LOAD STARTED round=4 seed=bb833682180472b5 kill_after_ms=22344
+check p0: pass k=469 lo=459 hi=470 ops=470
+check p1: pass k=469 lo=469 hi=470 ops=470
+check p2: pass k=373 lo=372 hi=374 ops=374
+check p3: pass k=574 lo=561 hi=575 ops=575
+round 4/50 seed=bb833682180472b5 kill_after_ms=22344 ops=470,470,374,575 fsynced=459,469,372,561 matched=469,469,373,574 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=43 time=25s result=PASS
+LOAD STARTED round=5 seed=8f58a4ccaf1a915b kill_after_ms=13969
+check p0: pass k=333 lo=332 hi=334 ops=334
+check p1: pass k=393 lo=384 hi=394 ops=394
+check p2: pass k=409 lo=404 hi=410 ops=410
+check p3: pass k=454 lo=453 hi=455 ops=455
+snapshot 1 made after round 5: name=crash-r5 entries=193 sha256=9de6706091c5cb3b time=0s
+round 5/50 seed=8f58a4ccaf1a915b kill_after_ms=13969 ops=334,394,410,455 fsynced=332,384,404,453 matched=333,393,409,454 commits=0 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=56 time=16s result=PASS
+LOAD STARTED round=6 seed=2e86c8855f7f342e kill_after_ms=59458
+check p0: pass k=917 lo=917 hi=918 ops=918
+check p1: pass k=1420 lo=1410 hi=1421 ops=1421
+check p2: pass k=972 lo=967 hi=973 ops=973
+check p3: pass k=1392 lo=1387 hi=1393 ops=1393
+round 6/50 seed=2e86c8855f7f342e kill_after_ms=59458 ops=918,1421,973,1393 fsynced=917,1410,967,1387 matched=917,1420,972,1392 commits=1 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=1/1 gc=ok store_mib=98 time=62s result=PASS
+LOAD STARTED round=7 seed=650776ac10cf962c kill_after_ms=49825
+check p0: pass k=990 lo=990 hi=991 ops=991
+check p1: pass k=869 lo=861 hi=870 ops=870
+check p2: pass k=1012 lo=1010 hi=1013 ops=1013
+check p3: pass k=931 lo=931 hi=932 ops=932
+round 7/50 seed=650776ac10cf962c kill_after_ms=49825 ops=991,870,1013,932 fsynced=990,861,1010,931 matched=990,869,1012,931 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=1/1 gc=ok store_mib=106 time=53s result=PASS
+LOAD STARTED round=8 seed=09a98a086958cd37 kill_after_ms=39789
+check p0: pass k=552 lo=551 hi=553 ops=553
+check p1: pass k=616 lo=615 hi=617 ops=617
+check p2: pass k=656 lo=652 hi=657 ops=657
+check p3: pass k=920 lo=919 hi=921 ops=921
+round 8/50 seed=09a98a086958cd37 kill_after_ms=39789 ops=553,617,657,921 fsynced=551,615,652,919 matched=552,616,656,920 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=1/1 gc=ok store_mib=103 time=43s result=PASS
+LOAD STARTED round=9 seed=0bab73a69d8dc969 kill_after_ms=67418
+check p0: pass k=1500 lo=1499 hi=1501 ops=1501
+check p1: pass k=1299 lo=1288 hi=1300 ops=1300
+check p2: pass k=1230 lo=1225 hi=1231 ops=1231
+check p3: pass k=1063 lo=1063 hi=1064 ops=1064
+round 9/50 seed=0bab73a69d8dc969 kill_after_ms=67418 ops=1501,1300,1231,1064 fsynced=1499,1288,1225,1063 matched=1500,1299,1230,1063 commits=1 gcs=1 remount_s=1 scrub=clean stats=ok snapshots=1/1 gc=ok store_mib=90 time=70s result=PASS
+LOAD STARTED round=10 seed=b7958ffd08ef2946 kill_after_ms=45655
+check p0: pass k=940 lo=924 hi=941 ops=941
+check p1: pass k=1002 lo=990 hi=1003 ops=1003
+check p2: pass k=621 lo=620 hi=622 ops=622
+check p3: pass k=927 lo=920 hi=928 ops=928
+snapshot 2 made after round 10: name=crash-r10 entries=159 sha256=419cb3e3c6ccccb5 time=0s
+round 10/50 seed=b7958ffd08ef2946 kill_after_ms=45655 ops=941,1003,622,928 fsynced=924,990,620,920 matched=940,1002,621,927 commits=1 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=1/1 gc=ok store_mib=102 time=49s result=PASS
+LOAD STARTED round=11 seed=06c1d96b684676fa kill_after_ms=60338
+check p0: pass k=1104 lo=1104 hi=1105 ops=1105
+check p1: pass k=1216 lo=1215 hi=1217 ops=1217
+check p2: pass k=1131 lo=1130 hi=1132 ops=1132
+check p3: pass k=544 lo=544 hi=545 ops=545
+round 11/50 seed=06c1d96b684676fa kill_after_ms=60338 ops=1105,1217,1132,545 fsynced=1104,1215,1130,544 matched=1104,1216,1131,544 commits=2 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=2/2 gc=ok store_mib=149 time=63s result=PASS
+LOAD STARTED round=12 seed=67b463f3838765ab kill_after_ms=52320
+check p0: pass k=747 lo=745 hi=748 ops=748
+check p1: pass k=1047 lo=1035 hi=1048 ops=1048
+check p2: pass k=924 lo=921 hi=925 ops=925
+check p3: pass k=687 lo=682 hi=688 ops=688
+round 12/50 seed=67b463f3838765ab kill_after_ms=52320 ops=748,1048,925,688 fsynced=745,1035,921,682 matched=747,1047,924,687 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=2/2 gc=ok store_mib=154 time=55s result=PASS
+LOAD STARTED round=13 seed=46ffa7e3e108d89a kill_after_ms=5846
+check p0: pass k=459 lo=457 hi=460 ops=460
+check p1: pass k=168 lo=165 hi=169 ops=169
+check p2: pass k=116 lo=110 hi=117 ops=117
+check p3: pass k=197 lo=195 hi=198 ops=198
+round 13/50 seed=46ffa7e3e108d89a kill_after_ms=5846 ops=460,169,117,198 fsynced=457,165,110,195 matched=459,168,116,197 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=2/2 gc=ok store_mib=146 time=9s result=PASS
+LOAD STARTED round=14 seed=4f3aaf885817add2 kill_after_ms=52572
+check p0: pass k=969 lo=960 hi=970 ops=970
+check p1: pass k=945 lo=944 hi=946 ops=946
+check p2: pass k=936 lo=931 hi=937 ops=937
+check p3: pass k=1123 lo=1119 hi=1124 ops=1124 partial=3893/257212
+round 14/50 seed=4f3aaf885817add2 kill_after_ms=52572 ops=970,946,937,1124 fsynced=960,944,931,1119 matched=969,945,936,1123+3893 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=2/2 gc=ok store_mib=140 time=56s result=PASS
+LOAD STARTED round=15 seed=65bab3c8a5995d01 kill_after_ms=35180
+check p0: pass k=893 lo=880 hi=894 ops=894
+check p1: pass k=712 lo=712 hi=713 ops=713
+check p2: pass k=938 lo=937 hi=939 ops=939
+check p3: pass k=806 lo=803 hi=807 ops=807
+snapshot 3 made after round 15: name=crash-r15 entries=157 sha256=bdd724a1b0399906 time=0s
+round 15/50 seed=65bab3c8a5995d01 kill_after_ms=35180 ops=894,713,939,807 fsynced=880,712,937,803 matched=893,712,938,806 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=2/2 gc=ok store_mib=133 time=37s result=PASS
+LOAD STARTED round=16 seed=4a5a050e19059984 kill_after_ms=62489
+check p0: pass k=1265 lo=1264 hi=1266 ops=1266
+check p1: pass k=1129 lo=1129 hi=1130 ops=1130
+check p2: pass k=1035 lo=1029 hi=1036 ops=1036
+check p3: pass k=1213 lo=1209 hi=1214 ops=1214
+round 16/50 seed=4a5a050e19059984 kill_after_ms=62489 ops=1266,1130,1036,1214 fsynced=1264,1129,1029,1209 matched=1265,1129,1035,1213 commits=2 gcs=1 remount_s=0 scrub=clean stats=ok snapshots=3/3 gc=ok store_mib=178 time=66s result=PASS
+LOAD STARTED round=17 seed=7ee2ccc34cf41f96 kill_after_ms=8833
+check p0: pass k=515 lo=514 hi=516 ops=516
+check p1: pass k=209 lo=205 hi=210 ops=210
+check p2: pass k=256 lo=253 hi=257 ops=257
+check p3: pass k=143 lo=141 hi=144 ops=144 partial=1048832/2837097
+round 17/50 seed=7ee2ccc34cf41f96 kill_after_ms=8833 ops=516,210,257,144 fsynced=514,205,253,141 matched=515,209,256,143+1048832 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=3/3 gc=ok store_mib=181 time=13s result=PASS
+LOAD STARTED round=18 seed=428c0083958177a8 kill_after_ms=49404
+check p0: pass k=956 lo=955 hi=957 ops=957
+check p1: pass k=1046 lo=1045 hi=1047 ops=1047
+check p2: pass k=1197 lo=1195 hi=1198 ops=1198
+check p3: pass k=717 lo=716 hi=718 ops=718
+round 18/50 seed=428c0083958177a8 kill_after_ms=49404 ops=957,1047,1198,718 fsynced=955,1045,1195,716 matched=956,1046,1197,717 commits=1 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=3/3 gc=ok store_mib=171 time=53s result=PASS
+LOAD STARTED round=19 seed=cd4c8d0375575222 kill_after_ms=8626
+check p0: pass k=292 lo=291 hi=293 ops=293
+check p1: pass k=229 lo=218 hi=230 ops=230
+check p2: pass k=370 lo=356 hi=371 ops=371
+check p3: pass k=515 lo=515 hi=516 ops=516
+round 19/50 seed=cd4c8d0375575222 kill_after_ms=8626 ops=293,230,371,516 fsynced=291,218,356,515 matched=292,229,370,515 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=3/3 gc=ok store_mib=158 time=11s result=PASS
+LOAD STARTED round=20 seed=5f3899379fd43b39 kill_after_ms=32489
+check p0: pass k=1048 lo=1038 hi=1049 ops=1049
+check p1: pass k=705 lo=705 hi=706 ops=706
+check p2: pass k=813 lo=805 hi=814 ops=814
+check p3: pass k=610 lo=602 hi=611 ops=611
+snapshot 4 made after round 20: name=crash-r20 entries=178 sha256=2645f98b7e6b4e43 time=0s
+round 20/50 seed=5f3899379fd43b39 kill_after_ms=32489 ops=1049,706,814,611 fsynced=1038,705,805,602 matched=1048,705,813,610 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=3/3 gc=ok store_mib=166 time=37s result=PASS
+LOAD STARTED round=21 seed=f126cb71d4016904 kill_after_ms=9088
+check p0: pass k=259 lo=259 hi=260 ops=260
+check p1: pass k=240 lo=237 hi=241 ops=241
+check p2: pass k=368 lo=366 hi=369 ops=369
+check p3: pass k=404 lo=397 hi=405 ops=405
+round 21/50 seed=f126cb71d4016904 kill_after_ms=9088 ops=260,241,369,405 fsynced=259,237,366,397 matched=259,240,368,404 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=4/4 gc=ok store_mib=185 time=13s result=PASS
+LOAD STARTED round=22 seed=a34c0b9551928c34 kill_after_ms=16138
+check p0: pass k=197 lo=197 hi=198 ops=198
+check p1: pass k=388 lo=386 hi=389 ops=389
+check p2: pass k=343 lo=340 hi=344 ops=344
+check p3: pass k=452 lo=451 hi=453 ops=453
+round 22/50 seed=a34c0b9551928c34 kill_after_ms=16138 ops=198,389,344,453 fsynced=197,386,340,451 matched=197,388,343,452 commits=0 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=4/4 gc=ok store_mib=208 time=19s result=PASS
+LOAD STARTED round=23 seed=435200e18dbbcba8 kill_after_ms=55251
+check p0: pass k=1123 lo=1122 hi=1124 ops=1124
+check p1: pass k=787 lo=783 hi=788 ops=788
+check p2: pass k=1276 lo=1258 hi=1277 ops=1277
+check p3: pass k=1203 lo=1203 hi=1204 ops=1204
+round 23/50 seed=435200e18dbbcba8 kill_after_ms=55251 ops=1124,788,1277,1204 fsynced=1122,783,1258,1203 matched=1123,787,1276,1203 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=4/4 gc=ok store_mib=203 time=59s result=PASS
+LOAD STARTED round=24 seed=9796496b781d13d6 kill_after_ms=19003
+check p0: pass k=549 lo=548 hi=550 ops=550
+check p1: pass k=525 lo=525 hi=526 ops=526
+check p2: pass k=602 lo=594 hi=603 ops=603
+check p3: pass k=558 lo=554 hi=559 ops=559
+round 24/50 seed=9796496b781d13d6 kill_after_ms=19003 ops=550,526,603,559 fsynced=548,525,594,554 matched=549,525,602,558 commits=0 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=4/4 gc=ok store_mib=209 time=22s result=PASS
+LOAD STARTED round=25 seed=b00447ac969f1266 kill_after_ms=37949
+check p0: pass k=837 lo=831 hi=838 ops=838
+check p1: pass k=567 lo=566 hi=568 ops=568
+check p2: pass k=903 lo=897 hi=904 ops=904
+check p3: pass k=680 lo=677 hi=681 ops=681
+snapshot 5 made after round 25: name=crash-r25 entries=161 sha256=f48ff1b971cc4a16 time=0s
+round 25/50 seed=b00447ac969f1266 kill_after_ms=37949 ops=838,568,904,681 fsynced=831,566,897,677 matched=837,567,903,680 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=4/4 gc=ok store_mib=203 time=41s result=PASS
+LOAD STARTED round=26 seed=3a605911062a66ed kill_after_ms=24625
+check p0: pass k=486 lo=482 hi=487 ops=487
+check p1: pass k=534 lo=532 hi=535 ops=535
+check p2: pass k=451 lo=448 hi=452 ops=452
+check p3: pass k=318 lo=317 hi=319 ops=319
+round 26/50 seed=3a605911062a66ed kill_after_ms=24625 ops=487,535,452,319 fsynced=482,532,448,317 matched=486,534,451,318 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=5/5 gc=ok store_mib=252 time=29s result=PASS
+LOAD STARTED round=27 seed=264f15d0d224417a kill_after_ms=43607
+check p0: pass k=883 lo=880 hi=884 ops=884
+check p1: pass k=931 lo=931 hi=932 ops=932
+check p2: pass k=925 lo=916 hi=926 ops=926
+check p3: pass k=669 lo=669 hi=670 ops=670
+round 27/50 seed=264f15d0d224417a kill_after_ms=43607 ops=884,932,926,670 fsynced=880,931,916,669 matched=883,931,925,669 commits=1 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=5/5 gc=ok store_mib=247 time=49s result=PASS
+LOAD STARTED round=28 seed=216c93ae5463124c kill_after_ms=41972
+check p0: pass k=1049 lo=1048 hi=1050 ops=1050
+check p1: pass k=1130 lo=1128 hi=1131 ops=1131
+check p2: pass k=887 lo=887 hi=888 ops=888
+check p3: pass k=693 lo=690 hi=694 ops=694
+round 28/50 seed=216c93ae5463124c kill_after_ms=41972 ops=1050,1131,888,694 fsynced=1048,1128,887,690 matched=1049,1130,887,693 commits=1 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=5/5 gc=ok store_mib=246 time=45s result=PASS
+LOAD STARTED round=29 seed=85fbd308b083488c kill_after_ms=74395
+check p0: pass k=1443 lo=1443 hi=1444 ops=1444
+check p1: pass k=1307 lo=1303 hi=1308 ops=1308
+check p2: pass k=1522 lo=1513 hi=1523 ops=1523
+check p3: pass k=1506 lo=1503 hi=1507 ops=1507
+round 29/50 seed=85fbd308b083488c kill_after_ms=74395 ops=1444,1308,1523,1507 fsynced=1443,1303,1513,1503 matched=1443,1307,1522,1506 commits=2 gcs=1 remount_s=1 scrub=clean stats=ok snapshots=5/5 gc=ok store_mib=256 time=78s result=PASS
+LOAD STARTED round=30 seed=c7f338de3e23fdcf kill_after_ms=14187
+check p0: pass k=301 lo=301 hi=302 ops=302
+check p1: pass k=429 lo=428 hi=430 ops=430
+check p2: pass k=370 lo=368 hi=371 ops=371
+check p3: pass k=502 lo=502 hi=503 ops=503
+snapshot 6 made after round 30: name=crash-r30 entries=182 sha256=ab57ea857c5f23f3 time=0s
+round 30/50 seed=c7f338de3e23fdcf kill_after_ms=14187 ops=302,430,371,503 fsynced=301,428,368,502 matched=301,429,370,502 commits=0 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=5/5 gc=ok store_mib=242 time=17s result=PASS
+LOAD STARTED round=31 seed=012ecc3036282671 kill_after_ms=37630
+check p0: pass k=959 lo=957 hi=960 ops=960
+check p1: pass k=809 lo=805 hi=810 ops=810
+check p2: pass k=859 lo=855 hi=860 ops=860
+check p3: pass k=747 lo=730 hi=748 ops=748
+round 31/50 seed=012ecc3036282671 kill_after_ms=37630 ops=960,810,860,748 fsynced=957,805,855,730 matched=959,809,859,747 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=6/6 gc=ok store_mib=269 time=41s result=PASS
+LOAD STARTED round=32 seed=49056dfb93864d8f kill_after_ms=61126
+check p0: pass k=1178 lo=1173 hi=1179 ops=1179
+check p1: pass k=1082 lo=1082 hi=1083 ops=1083
+check p2: pass k=1294 lo=1293 hi=1295 ops=1295
+check p3: pass k=1092 lo=1092 hi=1093 ops=1093
+round 32/50 seed=49056dfb93864d8f kill_after_ms=61126 ops=1179,1083,1295,1093 fsynced=1173,1082,1293,1092 matched=1178,1082,1294,1092 commits=2 gcs=1 remount_s=0 scrub=clean stats=ok snapshots=6/6 gc=ok store_mib=275 time=64s result=PASS
+LOAD STARTED round=33 seed=f1d1e9786e72941f kill_after_ms=38851
+check p0: pass k=916 lo=906 hi=917 ops=917
+check p1: pass k=512 lo=511 hi=513 ops=513
+check p2: pass k=820 lo=814 hi=821 ops=821
+check p3: pass k=641 lo=639 hi=642 ops=642
+round 33/50 seed=f1d1e9786e72941f kill_after_ms=38851 ops=917,513,821,642 fsynced=906,511,814,639 matched=916,512,820,641 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=6/6 gc=ok store_mib=274 time=45s result=PASS
+LOAD STARTED round=34 seed=8601d91ef0f31947 kill_after_ms=67184
+check p0: pass k=1150 lo=1145 hi=1151 ops=1151
+check p1: pass k=1129 lo=1128 hi=1130 ops=1130
+check p2: pass k=1384 lo=1380 hi=1385 ops=1385
+check p3: pass k=1251 lo=1249 hi=1252 ops=1252
+round 34/50 seed=8601d91ef0f31947 kill_after_ms=67184 ops=1151,1130,1385,1252 fsynced=1145,1128,1380,1249 matched=1150,1129,1384,1251 commits=2 gcs=1 remount_s=1 scrub=clean stats=ok snapshots=6/6 gc=ok store_mib=279 time=70s result=PASS
+LOAD STARTED round=35 seed=ddf48c9bcbdbe4c2 kill_after_ms=16609
+check p0: pass k=236 lo=236 hi=237 ops=237
+check p1: pass k=344 lo=344 hi=345 ops=345
+check p2: pass k=384 lo=366 hi=385 ops=385
+check p3: pass k=370 lo=365 hi=371 ops=371
+snapshot 7 made after round 35: name=crash-r35 entries=157 sha256=161c4571aa0f30d0 time=0s
+round 35/50 seed=ddf48c9bcbdbe4c2 kill_after_ms=16609 ops=237,345,385,371 fsynced=236,344,366,365 matched=236,344,384,370 commits=0 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=6/6 gc=ok store_mib=294 time=21s result=PASS
+LOAD STARTED round=36 seed=f14441a8a5d9aef0 kill_after_ms=57445
+check p0: pass k=1022 lo=1018 hi=1023 ops=1023
+check p1: pass k=846 lo=840 hi=847 ops=847
+check p2: pass k=1158 lo=1155 hi=1159 ops=1159
+check p3: pass k=846 lo=843 hi=847 ops=847
+round 36/50 seed=f14441a8a5d9aef0 kill_after_ms=57445 ops=1023,847,1159,847 fsynced=1018,840,1155,843 matched=1022,846,1158,846 commits=1 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=7/7 gc=ok store_mib=330 time=61s result=PASS
+LOAD STARTED round=37 seed=e31e0d5ba113ab34 kill_after_ms=11101
+check p0: pass k=267 lo=267 hi=268 ops=268
+check p1: pass k=221 lo=218 hi=222 ops=222
+check p2: pass k=428 lo=428 hi=429 ops=429
+check p3: pass k=375 lo=369 hi=376 ops=376
+round 37/50 seed=e31e0d5ba113ab34 kill_after_ms=11101 ops=268,222,429,376 fsynced=267,218,428,369 matched=267,221,428,375 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=7/7 gc=ok store_mib=327 time=14s result=PASS
+LOAD STARTED round=38 seed=3d00d7fe2fe9e47c kill_after_ms=14681
+check p0: pass k=464 lo=457 hi=465 ops=465
+check p1: pass k=542 lo=538 hi=543 ops=543
+check p2: pass k=610 lo=610 hi=611 ops=611
+check p3: pass k=304 lo=303 hi=305 ops=305
+round 38/50 seed=3d00d7fe2fe9e47c kill_after_ms=14681 ops=465,543,611,305 fsynced=457,538,610,303 matched=464,542,610,304 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=7/7 gc=ok store_mib=329 time=20s result=PASS
+LOAD STARTED round=39 seed=cbc1ab220c68f413 kill_after_ms=71509
+check p0: pass k=1414 lo=1398 hi=1415 ops=1415
+check p1: pass k=1301 lo=1300 hi=1302 ops=1302
+check p2: pass k=1465 lo=1463 hi=1466 ops=1466
+check p3: pass k=1296 lo=1288 hi=1297 ops=1297
+round 39/50 seed=cbc1ab220c68f413 kill_after_ms=71509 ops=1415,1302,1466,1297 fsynced=1398,1300,1463,1288 matched=1414,1301,1465,1296 commits=1 gcs=1 remount_s=1 scrub=clean stats=ok snapshots=7/7 gc=ok store_mib=331 time=74s result=PASS
+LOAD STARTED round=40 seed=c34ee304ac78a286 kill_after_ms=52406
+check p0: pass k=906 lo=906 hi=907 ops=907
+check p1: pass k=1052 lo=1050 hi=1053 ops=1053
+check p2: pass k=1052 lo=1050 hi=1053 ops=1053
+check p3: pass k=1065 lo=1065 hi=1066 ops=1066
+snapshot 8 made after round 40: name=crash-r40 entries=166 sha256=0d7b822dbe15603c time=0s
+round 40/50 seed=c34ee304ac78a286 kill_after_ms=52406 ops=907,1053,1053,1066 fsynced=906,1050,1050,1065 matched=906,1052,1052,1065 commits=1 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=7/7 gc=ok store_mib=341 time=57s result=PASS
+LOAD STARTED round=41 seed=9a8050af83cc86d6 kill_after_ms=59810
+check p0: pass k=1128 lo=1114 hi=1129 ops=1129
+check p1: pass k=966 lo=955 hi=967 ops=967
+check p2: pass k=1041 lo=1040 hi=1042 ops=1042
+check p3: pass k=1173 lo=1169 hi=1174 ops=1174
+round 41/50 seed=9a8050af83cc86d6 kill_after_ms=59810 ops=1129,967,1042,1174 fsynced=1114,955,1040,1169 matched=1128,966,1041,1173 commits=1 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=8/8 gc=ok store_mib=380 time=66s result=PASS
+LOAD STARTED round=42 seed=1b7dbd02c8433173 kill_after_ms=60018
+check p0: pass k=896 lo=894 hi=897 ops=897
+check p1: pass k=880 lo=880 hi=881 ops=881
+check p2: pass k=1442 lo=1441 hi=1443 ops=1443
+check p3: pass k=1150 lo=1148 hi=1151 ops=1151
+round 42/50 seed=1b7dbd02c8433173 kill_after_ms=60018 ops=897,881,1443,1151 fsynced=894,880,1441,1148 matched=896,880,1442,1150 commits=1 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=8/8 gc=ok store_mib=386 time=67s result=PASS
+LOAD STARTED round=43 seed=0c38d53184bba9fa kill_after_ms=40585
+check p0: pass k=1036 lo=1023 hi=1037 ops=1037
+check p1: pass k=663 lo=663 hi=664 ops=664
+check p2: pass k=849 lo=847 hi=850 ops=850
+check p3: pass k=742 lo=741 hi=743 ops=743
+round 43/50 seed=0c38d53184bba9fa kill_after_ms=40585 ops=1037,664,850,743 fsynced=1023,663,847,741 matched=1036,663,849,742 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=8/8 gc=ok store_mib=381 time=44s result=PASS
+LOAD STARTED round=44 seed=8478f8e67933af53 kill_after_ms=7756
+check p0: pass k=336 lo=335 hi=337 ops=337
+check p1: pass k=303 lo=301 hi=304 ops=304
+check p2: pass k=237 lo=235 hi=238 ops=238
+check p3: pass k=273 lo=273 hi=274 ops=274
+round 44/50 seed=8478f8e67933af53 kill_after_ms=7756 ops=337,304,238,274 fsynced=335,301,235,273 matched=336,303,237,273 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=8/8 gc=ok store_mib=377 time=11s result=PASS
+LOAD STARTED round=45 seed=9f571633c7c63d49 kill_after_ms=37446
+check p0: pass k=759 lo=754 hi=760 ops=760
+check p1: pass k=777 lo=776 hi=778 ops=778
+check p2: pass k=821 lo=816 hi=822 ops=822
+check p3: pass k=527 lo=522 hi=528 ops=528
+snapshot 9 made after round 45: name=crash-r45 entries=181 sha256=27496eb9afe6c811 time=0s
+round 45/50 seed=9f571633c7c63d49 kill_after_ms=37446 ops=760,778,822,528 fsynced=754,776,816,522 matched=759,777,821,527 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=8/8 gc=ok store_mib=382 time=41s result=PASS
+LOAD STARTED round=46 seed=153b78697b89183e kill_after_ms=39250
+check p0: pass k=1056 lo=1043 hi=1057 ops=1057
+check p1: pass k=780 lo=780 hi=781 ops=781
+check p2: pass k=644 lo=636 hi=645 ops=645
+check p3: pass k=799 lo=789 hi=800 ops=800
+round 46/50 seed=153b78697b89183e kill_after_ms=39250 ops=1057,781,645,800 fsynced=1043,780,636,789 matched=1056,780,644,799 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=9/9 gc=ok store_mib=421 time=43s result=PASS
+LOAD STARTED round=47 seed=c7fd0567d7cb3505 kill_after_ms=32465
+check p0: pass k=621 lo=620 hi=622 ops=622
+check p1: pass k=546 lo=543 hi=547 ops=547
+check p2: pass k=646 lo=638 hi=647 ops=647
+check p3: pass k=711 lo=711 hi=712 ops=712
+round 47/50 seed=c7fd0567d7cb3505 kill_after_ms=32465 ops=622,547,647,712 fsynced=620,543,638,711 matched=621,546,646,711 commits=1 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=9/9 gc=ok store_mib=418 time=36s result=PASS
+LOAD STARTED round=48 seed=90e2306d2395f5eb kill_after_ms=38392
+check p0: pass k=1133 lo=1131 hi=1134 ops=1134
+check p1: pass k=533 lo=532 hi=534 ops=534
+check p2: pass k=599 lo=593 hi=600 ops=600
+check p3: pass k=760 lo=760 hi=761 ops=761
+round 48/50 seed=90e2306d2395f5eb kill_after_ms=38392 ops=1134,534,600,761 fsynced=1131,532,593,760 matched=1133,533,599,760 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=9/9 gc=ok store_mib=414 time=41s result=PASS
+LOAD STARTED round=49 seed=f3f425ba86325dcf kill_after_ms=18490
+check p0: pass k=439 lo=433 hi=440 ops=440
+check p1: pass k=374 lo=374 hi=375 ops=375
+check p2: pass k=464 lo=462 hi=465 ops=465
+check p3: pass k=486 lo=479 hi=487 ops=487
+round 49/50 seed=f3f425ba86325dcf kill_after_ms=18490 ops=440,375,465,487 fsynced=433,374,462,479 matched=439,374,464,486 commits=0 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=9/9 gc=ok store_mib=416 time=23s result=PASS
+LOAD STARTED round=50 seed=cba064b42dd6308d kill_after_ms=38130
+check p0: pass k=639 lo=638 hi=640 ops=640
+check p1: pass k=679 lo=674 hi=680 ops=680
+check p2: pass k=773 lo=773 hi=774 ops=774
+check p3: pass k=937 lo=934 hi=938 ops=938
+snapshot 10 made after round 50: name=crash-r50 entries=170 sha256=00d47acdef2c44f8 time=0s
+round 50/50 seed=cba064b42dd6308d kill_after_ms=38130 ops=640,680,774,938 fsynced=638,674,773,934 matched=639,679,773,937 commits=1 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=9/9 gc=ok store_mib=418 time=44s result=PASS
+stats: SliceFS Store Statistics
+stats: ========================
+stats: Logical bytes    : 86.24 MiB (90429115 bytes)
+stats: Unique content   : 86.24 MiB (90429115 bytes) (each distinct file content once)
+stats: CAS bytes        : 627.16 MiB (657628568 bytes) (packs/, apparent size)
+stats: CAS on disk      : 564.46 MiB (591884288 bytes) (packs/, allocated blocks)
+stats: Host disk used   : 566.49 MiB (594010112 bytes) (whole store, allocated blocks)
+stats: File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+stats: Overall ratio    : 0.14x (logical / CAS bytes; block dedup and format cost included)
+stats: Content sharing  : 105 unique, 0 shared by 2, 0 shared by 3+
+stats: Snapshot count   : 9
+stats: Mounted          : no
+stats: Store format     : 8
+stats: Chunk profile    : 4/8/32 KiB
+stats: Feature flags    : none
+stats: Access           : read-write
+stats: 
+stats: Snapshots
+stats: ---------
+stats:   v1: crash-r5 (created 1795931145)
+stats:   v2: crash-r10 (created 1795931423)
+stats:   v3: crash-r15 (created 1795931643)
+stats:   v4: crash-r20 (created 1795931823)
+stats:   v5: crash-r25 (created 1795931977)
+stats:   v6: crash-r30 (created 1795932195)
+stats:   v7: crash-r35 (created 1795932436)
+stats:   v8: crash-r40 (created 1795932662)
+stats:   v9: crash-r45 (created 1795932891)
+RESULT crash-kill: PASS rounds=50 time=2154s

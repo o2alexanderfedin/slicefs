@@ -28,16 +28,16 @@ Deferred by the owner on 2026-11-28: no current users. These stay open for a lat
 ### Crash and soak tests (#157)
 
 - [x] **CRSH-01**: A Docker Linux test runs a mixed load (create, write in place, append, rename, unlink, fsync, snapshot) from several processes on a live mount, kills the daemon with `kill -9` at a random time (and, in a second mode, stops the container), remounts, and checks: `slicefs scrub` exits 0, every fsynced file has its synced content, no file has content that was never written.
-- [ ] **CRSH-02**: The test repeats N rounds with a recorded seed; a 50-round run passes; each run writes a short log (seed, rounds, result). It runs by hand and nightly on `ci/**` branches, not on every PR.
+- [x] **CRSH-02**: The test repeats N rounds with a recorded seed; a 50-round run passes; each run writes a short log (seed, rounds, result). It runs by hand and nightly on `ci/**` branches, not on every PR.
 - [ ] **CRSH-03**: A soak mode runs the same load for hours with periodic unmount and mount and checks VmHWM against the memory cap; a 2-hour run passes.
 - [x] **CRSH-04**: `docs/design/write-log.md` has a "Crash tests" section: what the test checks and how to run it.
 
 ### Scrub damage report (#159)
 
-- [ ] **SCRB-01**: When scrub finds a bad object, it prints the paths that reference it, in the current root and in each snapshot; memory stays bounded (manifests are streamed, no whole file and no full key set in RAM, see #210).
-- [ ] **SCRB-02**: `slicefs scrub --json` gives the same report for scripts.
-- [ ] **SCRB-03**: Exit codes are 0 (clean), 1 (corruption found), 2 (scrub could not run); a test plants a bad chunk that two files share, and scrub lists both files and exits 1.
-- [ ] **SCRB-04**: `docs/user/scrub.md` explains when to run scrub, its run time, the output, the exit codes, and what to do after corruption; `slicefs scrub --help` matches it.
+- [x] **SCRB-01**: When scrub finds a bad object, it prints the paths that reference it, in the current root and in each snapshot; memory stays bounded (manifests are streamed, no whole file and no full key set in RAM, see #210).
+- [x] **SCRB-02**: `slicefs scrub --json` gives the same report for scripts.
+- [x] **SCRB-03**: Exit codes are 0 (clean), 1 (corruption found), 2 (scrub could not run); a test plants a bad chunk that two files share, and scrub lists both files and exits 1.
+- [x] **SCRB-04**: `docs/user/scrub.md` explains when to run scrub, its run time, the output, the exit codes, and what to do after corruption; `slicefs scrub --help` matches it.
 
 ### Limits page (#158)
 
@@ -77,13 +77,13 @@ Deferred by the owner on 2026-11-28: no current users. These stay open for a lat
 | MIGR-02 | Phase 27 | Deferred |
 | MIGR-03 | Phase 27 | Deferred |
 | CRSH-01 | Phase 28 | Complete |
-| CRSH-02 | Phase 28 | Open: tool done, 5-round kill and 4-round stop runs pass; the 50-round logs come from `crash.yml` |
+| CRSH-02 | Phase 28 | Complete (50-round kill and stop runs pass on GitHub, 2026-11-29; logs in phase 28 runs/crash/) |
 | CRSH-03 | Phase 28 | Open: soak done, a 20-min run passes (VmHWM 92/97 MiB, cap 512); the 2-hour run is by hand, after `crash.yml` is on main |
 | CRSH-04 | Phase 28 | Complete |
-| SCRB-01 | Phase 29 | Pending |
-| SCRB-02 | Phase 29 | Pending |
-| SCRB-03 | Phase 29 | Pending |
-| SCRB-04 | Phase 29 | Pending |
+| SCRB-01 | Phase 29 | Complete (scrub's own state is bounded; the whole-process peak still grows with one pack's .idx decode at store open, #207 item 3, see docs/research/gc-memory.md) |
+| SCRB-02 | Phase 29 | Complete |
+| SCRB-03 | Phase 29 | Complete |
+| SCRB-04 | Phase 29 | Complete |
 | DOCS-01 | Phase 30 | Pending |
 | DOCS-02 | Phase 30 | Pending |
 

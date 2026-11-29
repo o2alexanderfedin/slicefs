@@ -347,9 +347,12 @@ pub fn store_io_read_only(store: &Path) -> std::io::Result<metadata::store_io::S
     Ok(metadata::store_io::StoreIo::new(store, cs).with_tree_salt(salt))
 }
 
-/// Open the content store of `store` for reading only: nothing on disk
-/// changes, also while a mount writes to it (for `scrub`). The header
-/// check comes first (`Want::Read`).
+/// Open the content store of `store` for reading only (for `scrub`): the
+/// open writes nothing, also while a mount writes to the store. The header
+/// check comes first (`Want::Read`). The GC sorters of scrub may make a
+/// temp directory `<store>/gc-tmp/<pid>-<n>` (only when their records pass
+/// the RAM part) and remove it when they end; a read-only open never
+/// removes `gc-tmp` (a writable open removes what a crash left).
 pub fn open_read_only(store: &Path) -> std::io::Result<Content> {
     open_read_only_with_salt(store).map(|(cs, _)| cs)
 }
@@ -359,7 +362,13 @@ fn open_read_only_with_salt(store: &Path) -> std::io::Result<(Content, Option<[u
     let opened = header::check(store, Want::Read)?;
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(store, opened.header.as_ref())?;
-    let opts = Options { read_only: true, hasher, profile: profile_of(opened.header.as_ref()), ..Options::default() };
+    let opts = Options {
+        read_only: true,
+        hasher,
+        profile: profile_of(opened.header.as_ref()),
+        gc_tmp_dir: Some(store.join(GC_TMP_DIR)),
+        ..Options::default()
+    };
     let cs = ChunkStore::open_with(storage(store), opts).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), salt))
 }

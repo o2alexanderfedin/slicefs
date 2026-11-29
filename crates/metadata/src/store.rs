@@ -1501,6 +1501,24 @@ impl DictMetadataStore {
         }
     }
 
+    /// The manifest digest of `ino`, if it has one: the overlay, else a
+    /// read of the manifest tree. As [`Self::manifest_digest`], but a read
+    /// error is returned, not logged (scrub reports it).
+    pub fn manifest_of(&self, ino: InodeId) -> Result<Option<ObjectKey>, MetaError> {
+        self.manifest.read(&self.trees, &ino)
+    }
+
+    /// Call `f` with each content key of the manifest node `digest`, in
+    /// order. The node is read in windows of whole entries, never as a
+    /// list, so RAM does not grow with the entry count.
+    pub fn for_each_manifest_entry(
+        &self,
+        digest: &ObjectKey,
+        f: &mut dyn FnMut(ObjectKey) -> Result<(), MetaError>,
+    ) -> Result<(), MetaError> {
+        for_each_manifest_key(&self.cs, digest, f)
+    }
+
     /// The entries of the manifest node `digest` (a node read, no lock of
     /// this store held across it).
     pub fn manifest_entries(&self, digest: &ObjectKey) -> Result<Vec<ObjectKey>, MetaError> {
@@ -1553,6 +1571,33 @@ impl DictMetadataStore {
         self.xattrs.scan_keys(&self.trees, crate::pmap::shard_of(ino), &start, end.as_deref(), &mut |k| {
             match crate::xattr::name_of(k) {
                 Ok(n) => f(n),
+                Err(e) => {
+                    bad = Some(e);
+                    ControlFlow::Break(())
+                }
+            }
+        })?;
+        bad.map_or(Ok(()), Err)
+    }
+
+    /// Call `f` with the name and the value key of each spilled xattr of
+    /// `ino` (inline values are skipped), in name byte order: the scan of
+    /// [`Self::for_each_xattr_name`], and a read of each entry in the scan
+    /// callback. `Break` stops it. Memory: one path of tree nodes and one
+    /// entry, never a list of names. Scrub checks the values with it.
+    pub fn for_each_spilled_xattr(
+        &self,
+        ino: InodeId,
+        f: &mut dyn FnMut(&str, ObjectKey) -> ControlFlow<()>,
+    ) -> Result<(), MetaError> {
+        let (start, end) = xattr_range(ino);
+        let mut bad = None;
+        self.xattrs.scan_keys(&self.trees, crate::pmap::shard_of(ino), &start, end.as_deref(), &mut |k| {
+            let got = crate::xattr::name_of(k)
+                .and_then(|name| Ok((name, self.xattrs.read(&self.trees, &XattrKey::from_encoded(k)?)?)));
+            match got {
+                Ok((name, Some(XattrValue::Spilled(key)))) => f(name, key),
+                Ok(_) => ControlFlow::Continue(()),
                 Err(e) => {
                     bad = Some(e);
                     ControlFlow::Break(())
@@ -1957,10 +2002,35 @@ fn xattr_leaf(k: &[u8], v: &[u8]) -> Result<Option<ObjectKey>, MetaError> {
 /// entries, never whole, and the trees with one path of nodes: RAM does
 /// not grow with the entry count. The tree nodes are `Ref::Tree`; a
 /// spilled xattr value is `Ref::Node` (its manifest nodes and chunks).
+///
+/// Strict: the first error ends the walk and is returned (the GC must
+/// not go on after a missing object). This is
+/// [`for_each_referenced_lenient`] with a `bad` that returns the error.
 pub(crate) fn for_each_referenced(
     io: &mut impl crate::store_io::NodeRead,
     root: &ObjectKey,
     f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
+) -> Result<(), MetaError> {
+    for_each_referenced_lenient(io, root, f, &mut Err)
+}
+
+/// [`for_each_referenced`] for scrub: the walk goes on after bad data.
+///
+/// - An error of one manifest (the listing of one leaf entry of the
+///   manifest tree) goes to `bad`, then the walk goes on with the next
+///   entry. The manifest key was given to `f` before, as `Ref::Node`.
+/// - An error of the walk of one map tree goes to `bad`, then the walk
+///   goes on with the next map.
+/// - An error of the root record read is returned: nothing else can be
+///   read.
+///
+/// An `Err` of `bad` ends the walk and is returned. An error of `f` also
+/// goes to `bad` (the caller keeps it apart and makes `bad` return it).
+pub(crate) fn for_each_referenced_lenient(
+    io: &mut impl crate::store_io::NodeRead,
+    root: &ObjectKey,
+    f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
+    bad: &mut dyn FnMut(MetaError) -> Result<(), MetaError>,
 ) -> Result<(), MetaError> {
     let cs = io.chunk_store();
     let bytes = read_root(cs, root)?;
@@ -1968,28 +2038,31 @@ pub(crate) fn for_each_referenced(
     let manifests = at(root_rec::MANIFEST_DATA);
     f(Ref::Node, *root)?;
     // The manifest tree: its nodes, and per leaf entry the manifest node and
-    // its content keys. `f` is used by both callbacks, one at a time.
+    // its content keys. `f` and `bad` are used by both callbacks, one at a
+    // time.
     let f = std::cell::RefCell::new(f);
-    walk_tree(cs, "manifest_data", &manifests, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
+    let bad = std::cell::RefCell::new(bad);
+    let map = |r: Result<(), MetaError>| r.or_else(|e| (bad.borrow_mut())(e));
+    map(walk_tree(cs, "manifest_data", &manifests, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
         let manifest = manifest_leaf(k, v)?;
         let mut f = f.borrow_mut();
         f(Ref::Node, manifest)?;
-        for_each_manifest_key(cs, &manifest, &mut |k| f(Ref::Content, k))
-    })?;
+        for_each_manifest_key(cs, &manifest, &mut |k| f(Ref::Content, k)).or_else(|e| (bad.borrow_mut())(e))
+    }))?;
     // The refcount tree: its nodes only (a counted content key is not a
     // reference; the manifests give the live content).
-    walk_tree(cs, "refcounts", &at(root_rec::REFCOUNTS), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut refcount_leaf)?;
+    map(walk_tree(cs, "refcounts", &at(root_rec::REFCOUNTS), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut refcount_leaf))?;
     // The xattr tree: its nodes, and each spilled value.
-    walk_tree(cs, "xattr_data", &at(root_rec::XATTR_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
+    map(walk_tree(cs, "xattr_data", &at(root_rec::XATTR_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
         match xattr_leaf(k, v)? {
             Some(key) => (f.borrow_mut())(Ref::Node, key),
             None => Ok(()),
         }
-    })?;
+    }))?;
     // The inode tree: its nodes only (the records are inline and hold no key).
-    walk_tree(cs, "inode_data", &at(root_rec::INODE_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut inode_leaf)?;
+    map(walk_tree(cs, "inode_data", &at(root_rec::INODE_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut inode_leaf))?;
     // The directory tree: its nodes only (an entry holds an ino, no key).
-    walk_tree(cs, "dir_data", &at(root_rec::DIR_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut dir_leaf)
+    map(walk_tree(cs, "dir_data", &at(root_rec::DIR_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut dir_leaf))
 }
 
 /// About how many keys [`for_each_referenced`] gives to the sorter for

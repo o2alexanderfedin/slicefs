@@ -113,7 +113,11 @@ fn main() {
                 } else {
                     eprintln!("slicefs scrub error: {e}");
                 }
-                std::process::exit(1);
+                // 1: damage found; 2: scrub could not run (no store, a
+                // refused store or header, segments that do not load, a
+                // temp file error of a sorter).
+                let code = if e.downcast_ref::<scrub::DamageFound>().is_some() { 1 } else { 2 };
+                std::process::exit(code);
             }
         }
     }
