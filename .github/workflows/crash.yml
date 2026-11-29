@@ -1,0 +1,319 @@
+name: Crash tests
+
+# The crash and soak tests of a live mount (Phase 28, CRSH-01 to CRSH-04).
+# Each job runs one case of scripts/docker-linux-test/run.sh in Docker with
+# /dev/fuse: `run.sh crash kill` (kill -9 of the daemon), `run.sh crash stop`
+# (docker kill of the whole container) and `run.sh soak` (the long run with a
+# memory cap). See the section "Crash tests" of docs/design/write-log.md.
+#
+# When it runs:
+# - on a push to main or to a branch named ci/<anything> (a ci/ branch also
+#   starts macos-mounts.yml), but not for a change of only .planning/ or
+#   Markdown files: the kill and the stop job, 50 rounds each;
+# - each night: GitHub runs a schedule only from the copy of this file on the
+#   default branch (main). That run checks out develop and runs the kill and
+#   the stop job, 50 rounds each;
+# - by hand: Actions, "Crash tests", "Run workflow". Select the mode (both,
+#   kill, stop or soak), the rounds (1 to 50), a seed (16 hex digits, or empty
+#   for a random seed) and the soak hours (1 to 5).
+# The soak runs only by hand. Not on PRs: each mode takes one to two hours.
+#
+# The inputs come into the shell only through env, and the first step of each
+# job checks them.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Which test to run"
+        type: choice
+        options: [both, kill, stop, soak]
+        default: both
+      rounds:
+        description: "Rounds of the kill and the stop mode (1 to 50)"
+        default: "50"
+      seed:
+        description: "Base seed: 16 hex digits (0-9, a-f), or empty for a random seed"
+        default: ""
+      soak_hours:
+        description: "Hours of the soak (1 to 5)"
+        default: "2"
+  push:
+    branches: [main, "ci/**"]
+    paths-ignore: [".planning/**", "**/*.md"]   # docs only: no crash run
+  schedule:
+    - cron: "17 2 * * *"   # each night, 02:17 UTC, on develop
+
+permissions:
+  contents: read
+
+jobs:
+  kill:
+    name: Crash test, kill mode
+    if: github.event_name != 'workflow_dispatch' || inputs.mode == 'both' || inputs.mode == 'kill'
+    runs-on: ubuntu-latest
+    # Twice the estimate of a 50-round run: 50 x 57 s (the longest round of
+    # run k of plan 28-02, on a 32-CPU host) = 48 min, times 2 = 95 min,
+    # rounded up to 10 min. The cold build of the first run sits in this
+    # margin. Plan 28-06 puts in a value from the accepted log.
+    timeout-minutes: 100
+    # The env of the Linux job of ci.yml, but no SLICEFS_WORKERS: the default
+    # workers are part of the test.
+    env:
+      SLICEFS_TARGET_VOL: /home/runner/ci-cache/target
+      SLICEFS_CARGO_VOL: /home/runner/ci-cache/registry
+      CARGO_INCREMENTAL: "0"
+      CRASH_WORK_VOL: /home/runner/crash-work
+    steps:
+      - name: Check the inputs
+        env:
+          IN_ROUNDS: ${{ inputs.rounds }}
+          IN_SEED: ${{ inputs.seed }}
+          IN_HOURS: ${{ inputs.soak_hours }}
+        run: |
+          bad(){ echo "bad input: $*"; exit 2; }
+          [[ -z "$IN_SEED" || "$IN_SEED" =~ ^[0-9a-f]{16}$ ]] || bad "seed must be empty or 16 hex digits (0-9, a-f): $IN_SEED"
+          [[ -z "$IN_ROUNDS" || "$IN_ROUNDS" =~ ^([1-9]|[1-4][0-9]|50)$ ]] || bad "rounds must be 1 to 50: $IN_ROUNDS"
+          [[ -z "$IN_HOURS" || "$IN_HOURS" =~ ^[1-5]$ ]] || bad "soak hours must be 1 to 5: $IN_HOURS"
+          echo "inputs ok: rounds=${IN_ROUNDS:-50} seed=${IN_SEED:-random}"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
+
+      - name: Restore the build cache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/ci-cache
+          key: linux-crash-kill-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-${{ github.sha }}
+          restore-keys: |
+            linux-crash-kill-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
+            linux-docker-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
+            linux-crash-
+            linux-docker-
+
+      # The same two cargo calls as crash.sh (never one call: the features of
+      # the dev-dependencies of the tool must not reach the daemon). Then the
+      # build in the test container has nothing left to do.
+      - name: Build the daemon and the crash tool (release)
+        timeout-minutes: 50
+        run: |
+          docker build -q -t slicefs-fusetest scripts/docker-linux-test >/dev/null
+          docker run --rm -v "$PWD":/src:ro -v "$SLICEFS_TARGET_VOL":/target -v "$SLICEFS_CARGO_VOL":/usr/local/cargo/registry \
+            -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL slicefs-fusetest bash -c '
+              cargo build -q --release --locked -p slicefs-cli --bin slicefs &&
+              cargo build -q --release --locked -p slicefs-cli --example crash_load' </dev/null
+
+      - name: Crash test, kill mode
+        env:
+          CRASH_OUT: ${{ runner.temp }}/crash-out
+          IN_ROUNDS: ${{ inputs.rounds }}
+          IN_SEED: ${{ inputs.seed }}
+        run: |
+          set -o pipefail
+          if [ -n "$IN_SEED" ]; then export CRASH_SEED="$IN_SEED"; fi
+          export CRASH_ROUNDS="${IN_ROUNDS:-50}"
+          scripts/docker-linux-test/run.sh crash kill 2>&1 | tee "$RUNNER_TEMP/crash-kill.log"
+
+      # The containers write the output as root.
+      - name: Make the output readable
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/crash-out" 2>/dev/null || true
+
+      - name: Upload the output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-kill-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/crash-out
+            ${{ runner.temp }}/crash-kill.log
+          if-no-files-found: warn
+
+      # The containers write the cache folders as root; the cache step saves
+      # them as the runner user. Drop incremental data before the save.
+      - name: Prepare the build cache for saving
+        if: always()
+        run: |
+          sudo rm -rf /home/runner/ci-cache/target/*/incremental
+          sudo chown -R "$(id -u):$(id -g)" /home/runner/ci-cache 2>/dev/null || true
+          du -sh /home/runner/ci-cache/* 2>/dev/null || true
+
+  stop:
+    name: Crash test, stop mode
+    if: github.event_name != 'workflow_dispatch' || inputs.mode == 'both' || inputs.mode == 'stop'
+    runs-on: ubuntu-latest
+    # Twice the estimate of a 50-round run: 50 x 119 s (the longest round of
+    # run l of plan 28-03, on a 32-CPU host) = 99 min, times 2 = 198 min,
+    # rounded up to 10 min. The cold build of the first run sits in this
+    # margin. Plan 28-06 puts in a value from the accepted log.
+    timeout-minutes: 200
+    # The env of the Linux job of ci.yml, but no SLICEFS_WORKERS: the default
+    # workers are part of the test.
+    env:
+      SLICEFS_TARGET_VOL: /home/runner/ci-cache/target
+      SLICEFS_CARGO_VOL: /home/runner/ci-cache/registry
+      CARGO_INCREMENTAL: "0"
+      CRASH_WORK_VOL: /home/runner/crash-work
+    steps:
+      - name: Check the inputs
+        env:
+          IN_ROUNDS: ${{ inputs.rounds }}
+          IN_SEED: ${{ inputs.seed }}
+          IN_HOURS: ${{ inputs.soak_hours }}
+        run: |
+          bad(){ echo "bad input: $*"; exit 2; }
+          [[ -z "$IN_SEED" || "$IN_SEED" =~ ^[0-9a-f]{16}$ ]] || bad "seed must be empty or 16 hex digits (0-9, a-f): $IN_SEED"
+          [[ -z "$IN_ROUNDS" || "$IN_ROUNDS" =~ ^([1-9]|[1-4][0-9]|50)$ ]] || bad "rounds must be 1 to 50: $IN_ROUNDS"
+          [[ -z "$IN_HOURS" || "$IN_HOURS" =~ ^[1-5]$ ]] || bad "soak hours must be 1 to 5: $IN_HOURS"
+          echo "inputs ok: rounds=${IN_ROUNDS:-50} seed=${IN_SEED:-random}"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'schedule' && 'develop' || '' }}
+
+      - name: Restore the build cache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/ci-cache
+          key: linux-crash-stop-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-${{ github.sha }}
+          restore-keys: |
+            linux-crash-stop-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
+            linux-docker-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
+            linux-crash-
+            linux-docker-
+
+      # The same two cargo calls as crash.sh (never one call: the features of
+      # the dev-dependencies of the tool must not reach the daemon). The host
+      # waits at most 600 s for LOAD STARTED of each round container, and
+      # that time also covers the build in the container. A cold build on a
+      # runner can take longer, so it runs here first.
+      - name: Build the daemon and the crash tool (release)
+        timeout-minutes: 50
+        run: |
+          docker build -q -t slicefs-fusetest scripts/docker-linux-test >/dev/null
+          docker run --rm -v "$PWD":/src:ro -v "$SLICEFS_TARGET_VOL":/target -v "$SLICEFS_CARGO_VOL":/usr/local/cargo/registry \
+            -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL slicefs-fusetest bash -c '
+              cargo build -q --release --locked -p slicefs-cli --bin slicefs &&
+              cargo build -q --release --locked -p slicefs-cli --example crash_load' </dev/null
+
+      - name: Crash test, stop mode
+        env:
+          CRASH_OUT: ${{ runner.temp }}/crash-out
+          IN_ROUNDS: ${{ inputs.rounds }}
+          IN_SEED: ${{ inputs.seed }}
+        run: |
+          set -o pipefail
+          if [ -n "$IN_SEED" ]; then export CRASH_SEED="$IN_SEED"; fi
+          export CRASH_ROUNDS="${IN_ROUNDS:-50}"
+          scripts/docker-linux-test/run.sh crash stop 2>&1 | tee "$RUNNER_TEMP/crash-stop.log"
+
+      # The containers write the output as root.
+      - name: Make the output readable
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/crash-out" 2>/dev/null || true
+
+      - name: Upload the output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-stop-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/crash-out
+            ${{ runner.temp }}/crash-stop.log
+          if-no-files-found: warn
+
+      # The containers write the cache folders as root; the cache step saves
+      # them as the runner user. Drop incremental data before the save.
+      - name: Prepare the build cache for saving
+        if: always()
+        run: |
+          sudo rm -rf /home/runner/ci-cache/target/*/incremental
+          sudo chown -R "$(id -u):$(id -g)" /home/runner/ci-cache 2>/dev/null || true
+          du -sh /home/runner/ci-cache/* 2>/dev/null || true
+
+  soak:
+    name: Soak
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'soak'
+    runs-on: ubuntu-latest
+    # The most that a job can have on GitHub. The longest soak (5 hours) is
+    # 30 cycles of about 604 s (run m of plan 28-04) = 302 min, plus the
+    # build and the 45 s wait.
+    timeout-minutes: 360
+    # The env of the Linux job of ci.yml, but no SLICEFS_WORKERS: the default
+    # workers are part of the test.
+    env:
+      SLICEFS_TARGET_VOL: /home/runner/ci-cache/target
+      SLICEFS_CARGO_VOL: /home/runner/ci-cache/registry
+      CARGO_INCREMENTAL: "0"
+      CRASH_WORK_VOL: /home/runner/crash-work
+    steps:
+      - name: Check the inputs
+        env:
+          IN_ROUNDS: ${{ inputs.rounds }}
+          IN_SEED: ${{ inputs.seed }}
+          IN_HOURS: ${{ inputs.soak_hours }}
+        run: |
+          bad(){ echo "bad input: $*"; exit 2; }
+          [[ -z "$IN_SEED" || "$IN_SEED" =~ ^[0-9a-f]{16}$ ]] || bad "seed must be empty or 16 hex digits (0-9, a-f): $IN_SEED"
+          [[ -z "$IN_ROUNDS" || "$IN_ROUNDS" =~ ^([1-9]|[1-4][0-9]|50)$ ]] || bad "rounds must be 1 to 50: $IN_ROUNDS"
+          [[ -z "$IN_HOURS" || "$IN_HOURS" =~ ^[1-5]$ ]] || bad "soak hours must be 1 to 5: $IN_HOURS"
+          echo "inputs ok: soak_hours=${IN_HOURS:-2} seed=${IN_SEED:-random}"
+
+      - uses: actions/checkout@v4
+
+      - name: Restore the build cache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/ci-cache
+          key: linux-crash-soak-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-${{ github.sha }}
+          restore-keys: |
+            linux-crash-soak-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
+            linux-docker-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
+            linux-crash-
+            linux-docker-
+
+      # The same two cargo calls as crash.sh (never one call: the features of
+      # the dev-dependencies of the tool must not reach the daemon).
+      - name: Build the daemon and the crash tool (release)
+        timeout-minutes: 50
+        run: |
+          docker build -q -t slicefs-fusetest scripts/docker-linux-test >/dev/null
+          docker run --rm -v "$PWD":/src:ro -v "$SLICEFS_TARGET_VOL":/target -v "$SLICEFS_CARGO_VOL":/usr/local/cargo/registry \
+            -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL slicefs-fusetest bash -c '
+              cargo build -q --release --locked -p slicefs-cli --bin slicefs &&
+              cargo build -q --release --locked -p slicefs-cli --example crash_load' </dev/null
+
+      - name: Soak
+        env:
+          CRASH_OUT: ${{ runner.temp }}/crash-out
+          IN_SEED: ${{ inputs.seed }}
+          IN_HOURS: ${{ inputs.soak_hours }}
+        run: |
+          set -o pipefail
+          if [ -n "$IN_SEED" ]; then export CRASH_SEED="$IN_SEED"; fi
+          export SOAK_SECS=$(( ${IN_HOURS:-2} * 3600 ))
+          scripts/docker-linux-test/run.sh soak 2>&1 | tee "$RUNNER_TEMP/soak.log"
+
+      # The containers write the output as root.
+      - name: Make the output readable
+        if: always()
+        run: sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/crash-out" 2>/dev/null || true
+
+      - name: Upload the output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/crash-out
+            ${{ runner.temp }}/soak.log
+          if-no-files-found: warn
+
+      # The containers write the cache folders as root; the cache step saves
+      # them as the runner user. Drop incremental data before the save.
+      - name: Prepare the build cache for saving
+        if: always()
+        run: |
+          sudo rm -rf /home/runner/ci-cache/target/*/incremental
+          sudo chown -R "$(id -u):$(id -g)" /home/runner/ci-cache 2>/dev/null || true
+          du -sh /home/runner/ci-cache/* 2>/dev/null || true
