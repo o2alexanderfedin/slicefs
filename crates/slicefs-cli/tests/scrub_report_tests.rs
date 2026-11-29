@@ -1,0 +1,109 @@
+//! The damage report of `slicefs scrub` (#159), on the real binary: a bad
+//! object is listed with the paths of the files that use it, in text and
+//! in JSON, and the exit status tells clean (0) from damage (1).
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use chunk_store::{ObjectHasher, ObjectId};
+use slicefs_cli::content;
+use slicefs_cli::seed::run_seed;
+use tempfile::TempDir;
+
+/// `n` bytes from `seed` (no two chunks of one file are the same).
+fn data(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
+}
+
+/// `slicefs [--json] scrub <store>`.
+fn scrub(store: &Path, json: bool) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_slicefs"));
+    if json {
+        cmd.arg("--json");
+    }
+    cmd.arg("scrub").arg(store).output().expect("run slicefs scrub")
+}
+
+/// The error of a read of `id` (the store keeps the damaged object in its
+/// index, so the read gets to the record and refuses its bytes).
+fn corrupt_cause(store: &Path, id: &ObjectId) -> String {
+    let cs = content::open_read_only(store).unwrap();
+    assert!(cs.contains(id), "the open keeps the damaged object in its index");
+    match cs.read(id) {
+        Err(e @ chunk_store::Error::Corrupt(_)) => e.to_string(),
+        other => panic!("a read of the damaged object gives {other:?}, not Corrupt"),
+    }
+}
+
+/// Flip one byte of the record of the largest chunk of `bytes`, in the
+/// largest pack file (the seed sealed it with an `.idx`, so an open takes
+/// its entries from the `.idx` and does not cut or drop the record).
+/// Returns the ID of the chunk.
+fn damage_largest_chunk(store: &Path, bytes: &[u8]) -> ObjectId {
+    let r = chunk_store::chunk_ranges(bytes).into_iter().max_by_key(|r| r.len()).unwrap();
+    assert!(r.len() >= 4096, "{r:?}");
+    let id = chunk_store::Blake3_256.id(&bytes[r]);
+    let pack = std::fs::read_dir(store.join("packs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "pack"))
+        .max_by_key(|p| std::fs::metadata(p).unwrap().len())
+        .unwrap();
+    let mut p = std::fs::read(&pack).unwrap();
+    let at = p.windows(id.0.len()).position(|w| w == id.0).expect("the record of the chunk");
+    p[at + 100] ^= 0x5a;
+    std::fs::write(&pack, &p).unwrap();
+    let cause = corrupt_cause(store, &id);
+    assert!(cause.starts_with("damaged data: object"), "{cause}");
+    id
+}
+
+/// Tests, [Shared chunk]: two files with the same content share every
+/// chunk. One damaged chunk names both files, and scrub exits 1.
+#[test]
+fn shared_chunk_damage_lists_both_files_and_exits_1() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let bytes = data(31, 256 << 10);
+    std::fs::write(src.join("a.bin"), &bytes).unwrap();
+    std::fs::write(src.join("b.bin"), &bytes).unwrap();
+    let store = dir.path().join("store");
+    run_seed(&store, &src, None).unwrap();
+
+    let out = scrub(&store, false);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "clean store: {text}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.lines().any(|l| l == "Status           : clean"), "{text}");
+
+    let id = damage_largest_chunk(&store, &bytes);
+    let hex = id.to_hex();
+
+    let out = scrub(&store, false);
+    let text = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "damaged store: {text}\n{err}");
+    assert!(text.contains(&hex[..18]), "the short ID {}: {text}", &hex[..18]);
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    assert!(lines.contains(&"live: /a.bin") && lines.contains(&"live: /b.bin"), "{text}");
+    assert!(text.lines().any(|l| l == "Status           : damaged"), "{text}");
+    assert!(err.contains("scrub found damage"), "{err}");
+
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "--json, damaged store: {stdout}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    let damaged = v["damaged"].as_array().expect("a damaged list");
+    assert_eq!(damaged.len(), 1, "{stdout}");
+    let d = &damaged[0];
+    assert_eq!(d["object"], hex.as_str(), "{stdout}");
+    assert_eq!(d["error"], "damaged", "{stdout}");
+    let file = |path: &str| serde_json::json!({ "root": "live", "version": null, "path": path });
+    assert_eq!(d["files"], serde_json::json!([file("/a.bin"), file("/b.bin")]), "{stdout}");
+    assert_eq!(d["files_total"], 2, "{stdout}");
+    assert_eq!(v["bad_objects"], 1, "{stdout}");
+    assert_eq!(v["damaged_truncated"], false, "{stdout}");
+    assert!(v["objects_verified"].as_u64().is_some_and(|n| n > 0), "{stdout}");
+    assert_eq!(v["status"], "damaged", "{stdout}");
+}

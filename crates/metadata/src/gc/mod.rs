@@ -5,6 +5,8 @@
 //!   in the chunk store, so the mark is one set of `ObjectId`s, and the sweep
 //!   is `ChunkStore::gc_finish`.
 //! - `OnlineGc`: the mark on a mounted store
+//! - [`scrub_objects`]: the verify pass of `slicefs scrub`, on the walk of
+//!   the mark
 //! - `GarbageCollector`: compacts the metadata segment files
 
 pub mod background;
@@ -18,18 +20,9 @@ use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use slicefs_traits::metadata::MetaError;
 
 use crate::store::{for_each_referenced, referenced_estimate, Ref};
-use crate::store_io::{to_id, NodeRead, NodeReader};
+use crate::store_io::{to_id, NodeReader};
 
 use crate::segment::compaction::{compact_segment, SegmentError};
-
-/// The file content keys (chunk store) of `roots`.
-pub fn collect_content_keys(io: &mut impl NodeRead, roots: &[ObjectKey]) -> Result<Vec<ObjectKey>, MetaError> {
-    let mut keys = Vec::new();
-    for root in roots {
-        keys.extend(crate::store::content_keys(io, root)?);
-    }
-    Ok(keys)
-}
 
 /// The GC mark: every chunk-store object that the metadata roots
 /// `meta_roots` (the current root and each snapshot) reach, through their
@@ -222,6 +215,110 @@ fn mark(
         }
     }
     Ok(true)
+}
+
+/// A find of [`scrub_objects`]. Damage is a find, never an `Err`.
+#[derive(Debug)]
+pub enum ScrubFind {
+    /// An object of the walk that a read refused (missing, damaged, an
+    /// unknown hash tag, or an I/O error).
+    Bad { id: ObjectId, error: chunk_store::Error },
+    /// A walk that stopped: `key` is the root, or the file value, whose
+    /// walk stopped (the node that failed is read again by the object
+    /// pass, so a bad chunk-store object of it is a `Bad` find too).
+    Walk { key: ObjectKey, error: MetaError },
+}
+
+/// The counts of [`scrub_objects`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ScrubCounts {
+    /// The unique file values opened (root records, manifest nodes,
+    /// spilled xattr values, file contents).
+    pub values: u64,
+    /// The unique objects read with no error.
+    pub objects: u64,
+}
+
+/// The verify pass of `slicefs scrub`: read each object that `roots` (the
+/// live root and the snapshot roots) reach once, and give each object that
+/// a read refuses, and each walk that stops, to `found`.
+///
+/// 1. The walk of each root (`for_each_referenced`, as the GC mark): the
+///    file values go to a key sorter. The nodes of the map trees are read
+///    and checked by the walk itself and go nowhere.
+/// 2. The values, read back sorted and unique: the walk of each one
+///    (`for_each_file_object`) gives every object ID (manifest nodes and
+///    chunks) to an object sorter.
+/// 3. The IDs, read back sorted and unique: `ChunkStore::read` of each
+///    checks the record CRC and the hash that the tag of the ID names.
+///
+/// RAM does not grow with the object, file or root count: two external
+/// sorters in `<store>/gc-tmp` (`ChunkStore::gc_sorter`; each keeps at
+/// most `ChunkStore::gc_sort_chunk_records` records in RAM, then spills to
+/// a temp file, removed when the sorter ends, also on an error) and one
+/// node path of a walk. No list of all keys and no set of all objects.
+///
+/// `Err` only when scrub cannot run: an error of a sorter or of its temp
+/// files. A walk that stops on bad data is a `Walk` find; the walk of that
+/// root (or value) ends there and the next one starts.
+pub fn scrub_objects(
+    cs: &Arc<ChunkStore>,
+    roots: &[ObjectKey],
+    found: &mut dyn FnMut(ScrubFind),
+) -> Result<ScrubCounts, MetaError> {
+    let mut counts = ScrubCounts::default();
+    let mut keys = cs.gc_sorter::<KEY_BYTES>("scrub-keys").map_err(tmp_err)?;
+    let mut io = NodeReader(Arc::clone(cs));
+    for root in roots {
+        let mut sort_err = None;
+        let walked = for_each_referenced(&mut io, root, &mut |r, k| match r {
+            Ref::Tree => Ok(()),
+            Ref::Node | Ref::Content => keys.push(k.0).map_err(|e| {
+                let msg = e.to_string();
+                sort_err = Some(e);
+                MetaError::Io(std::io::Error::other(msg))
+            }),
+        });
+        if let Some(e) = sort_err {
+            return Err(MetaError::Io(e));
+        }
+        if let Err(error) = walked {
+            found(ScrubFind::Walk { key: *root, error });
+        }
+    }
+    let sorted = keys.finish().map_err(MetaError::Io)?;
+    let mut objects = cs.gc_sorter::<ID_LEN>("scrub-objects").map_err(tmp_err)?;
+    let mut values = sorted.reader().map_err(MetaError::Io)?;
+    while let Some(rec) = values.next_rec().map_err(MetaError::Io)? {
+        let v = ObjectKey(rec);
+        counts.values += 1;
+        let mut sort_err = None;
+        let walked = chunk_store::file::for_each_file_object(cs, to_id(&v), |id| {
+            if sort_err.is_none()
+                && let Err(e) = objects.push(id.0)
+            {
+                sort_err = Some(e);
+            }
+        });
+        if let Some(e) = sort_err {
+            return Err(MetaError::Io(e));
+        }
+        if let Err(e) = walked {
+            found(ScrubFind::Walk { key: v, error: MetaError::Corrupted(format!("file value {}: {e}", &v.to_hex()[..16])) });
+        }
+    }
+    drop(values);
+    drop(sorted);
+    let sorted = objects.finish().map_err(MetaError::Io)?;
+    let mut ids = sorted.reader().map_err(MetaError::Io)?;
+    while let Some(rec) = ids.next_rec().map_err(MetaError::Io)? {
+        let id = ObjectId(rec);
+        match cs.read(&id) {
+            Ok(_) => counts.objects += 1,
+            Err(error) => found(ScrubFind::Bad { id, error }),
+        }
+    }
+    Ok(counts)
 }
 
 /// A GC run on a mounted store.
