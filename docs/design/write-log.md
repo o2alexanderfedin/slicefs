@@ -259,10 +259,9 @@ The parts:
   loses its errno, so the check treats that operation as in flight. The
   `ops=` and `fsynced=` fields of the round line also skip a cut record.
   A clean check refuses a cut record (exit status 2).
-- Known gap: no live round so far matched the branch of the first part of
-  a write (a `+m` value in `matched=`). Most kills come while a process
-  waits for the rate limit, not inside a write. Only the unit tests of
-  `crash_load` cover that branch.
+- The branch of the first part of a write is seen in live rounds: in the
+  50-round runs of 2026-11-29 on GitHub, one round of the kill mode and
+  two rounds of the stop mode matched a `+m` value in `matched=`.
 
 ### A round
 
@@ -382,15 +381,16 @@ daemon. It uses the default workers and the default commit interval.
 Exit status: 0 PASS; 1 FAIL, HANG or VOID; 2 a setup error (a bad
 setting, a failed build, or a crash container that runs already).
 
-The usual time of each run. These are estimates from the short runs of
-plans 28-02 to 28-04 (32 CPUs, a warm build). Plan 28-06 puts in the
-times of the accepted logs.
+The usual time of each run. The kill and the stop row are the measured
+times of the 50-round runs of 2026-11-29 on a GitHub `ubuntu-latest`
+runner (`RESULT ... time=`). The soak row is an estimate from the
+20-minute run of plan 28-04 (32 CPUs); no 2-hour soak has run yet.
 
-| Run | Size | Time (estimate) |
+| Run | Size | Time |
 |---|---|---|
-| `crash kill` | 50 rounds | about 40 min |
-| `crash stop` | 50 rounds | about 75 min |
-| `soak` | 2 hours | about 122 min |
+| `crash kill` | 50 rounds | 36 min (2154 s) |
+| `crash stop` | 50 rounds | 76 min (4584 s) |
+| `soak` | 2 hours | about 122 min (estimate) |
 
 Add the build and the first wait of 45 s. A cold build takes longer.
 
