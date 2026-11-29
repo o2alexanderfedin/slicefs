@@ -204,7 +204,7 @@ Release `v2.3.0` (`v2.2.0` was already used). Full details: `.planning/milestone
 - [x] **Phase 25: Prolly format and layout** (#215) - map layout decided, `inode_map`/`inode_data` duplication removed, fixed-point boundary rule with a version byte, store format 8 (completed 2026-11-27)
 - [x] **Phase 26: Prolly maps in commit, read and GC** (#215) - every metadata map is a prolly map, commit work in proportion to the change, GC mark with bounded memory, commit-cut replay, benchmark on the product code (completed 2026-11-28)
 - [-] **Phase 27: Store migration** (#155) - DEFERRED (owner, 2026-11-28: no current users) - `scripts/migrate-store.sh`, a Docker test from a `v2.3.0` store to a prolly store, `docs/user/upgrade.md`
-- [ ] **Phase 28: Crash and soak tests** (#157) - random `kill -9` and container-stop rounds on a live mount, a 2-hour soak with a memory check
+- [x] **Phase 28: Crash and soak tests** (#157) - (completed 2026-11-28; the long runs go to CI) random `kill -9` and container-stop rounds on a live mount, a 2-hour soak with a memory check
 - [ ] **Phase 29: Scrub damage report** (#159) - scrub names the files and snapshots that a bad object damages, `--json`, exit codes 0/1/2, bounded memory
 - [ ] **Phase 30: Limits page** (#158) - `docs/user/limits.md` with status, crash guarantees, limits, platforms and known issues; README link
 
@@ -336,22 +336,22 @@ Plans:
 
 Plans:
 **Wave 1**
-- [ ] 28-01-PLAN.md — Tracer: `crash_load` tool (load, journal, check rule with the in-flight write, unit tests), `crash.sh`/`crash-host.sh`, one `kill -9` round with 4 processes, planted fail (wave 1)
+- [x] 28-01-PLAN.md — Tracer: `crash_load` tool (load, journal, check rule with the in-flight write, unit tests), `crash.sh`/`crash-host.sh`, one `kill -9` round with 4 processes, planted fail (wave 1)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 28-02-PLAN.md — Round loop from one seed, carry-over, scrub/stats/GC per round, offline snapshots and their compares, `CRASH_ONLY`, short kill runs (wave 2)
+- [x] 28-02-PLAN.md — Round loop from one seed, carry-over, scrub/stats/GC per round, offline snapshots and their compares, `CRASH_ONLY`, short kill runs (wave 2)
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 28-03-PLAN.md — Stop mode: a named container per round, `docker kill` after `LOAD STARTED`, the check in the next container, short stop runs (wave 3)
+- [x] 28-03-PLAN.md — Stop mode: a named container per round, `docker kill` after `LOAD STARTED`, the check in the next container, short stop runs (wave 3)
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 28-04-PLAN.md — Soak: 10-minute cycles with a clean check, VmHWM through the unmount against the 512 MiB cap, a 20-minute soak (wave 4)
+- [x] 28-04-PLAN.md — Soak: 10-minute cycles with a clean check, VmHWM through the unmount against the 512 MiB cap, a 20-minute soak (wave 4)
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 28-05-PLAN.md — `crash.yml` (dispatch, main, `ci/**`, nightly on develop) and the "Crash tests" doc section; no change of the tested code (wave 5)
+- [x] 28-05-PLAN.md — `crash.yml` (dispatch, main, `ci/**`, nightly on develop) and the "Crash tests" doc section; no change of the tested code (wave 5)
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 28-06-PLAN.md — The long runs once each on the final code (50 kill rounds, 50 stop rounds, 2-hour soak), their logs, measured times in CI and the doc, phase gate (wave 6)
+- [-] 28-06-PLAN.md — DEFERRED (owner, 2026-11-28: not worth hours of session time now; `crash.yml` runs the 50-round runs, the soak runs by hand once `crash.yml` is on main) — The long runs once each on the final code (50 kill rounds, 50 stop rounds, 2-hour soak), their logs, measured times in CI and the doc, phase gate (wave 6)
 
 ### Phase 29: Scrub damage report
 
