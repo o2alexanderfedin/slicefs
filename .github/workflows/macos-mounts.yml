@@ -5,7 +5,9 @@ name: macOS mounts
 # without the System Settings GUI (enable-fskit.sh).
 # Long (80-110 min), so it runs only on special occasions: by hand
 # (workflow_dispatch), on main (a release), or on a ci/** branch (push a
-# branch named ci/<anything> to run it on purpose). Not on develop or PRs.
+# branch named ci/<anything> to run it on purpose), but not on a ci/soak/
+# branch (crash.yml only). Not on develop or PRs. There is no path filter:
+# a push that only creates a ci/ branch also starts a run.
 on:
   workflow_dispatch:
     inputs:
@@ -17,8 +19,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [main, "ci/**"]
-    paths-ignore: [".planning/**", "**/*.md"]   # docs only: no 100-min mount test
+    branches: [main, "ci/**", "!ci/soak/**"]
 
 jobs:
   mounts:
