@@ -19,7 +19,7 @@ use chunk_store::{ChunkStore, ExactMark, GcPacer, LiveFilter, NoPacer, ObjectId,
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use slicefs_traits::metadata::MetaError;
 
-use crate::store::{for_each_referenced, referenced_estimate, Ref};
+use crate::store::{for_each_referenced, for_each_referenced_lenient, referenced_estimate, Ref};
 use crate::store_io::{to_id, NodeReader};
 
 use crate::segment::compaction::{compact_segment, SegmentError};
@@ -243,7 +243,7 @@ pub struct ScrubCounts {
 /// live root and the snapshot roots) reach once, and give each object that
 /// a read refuses, and each walk that stops, to `found`.
 ///
-/// 1. The walk of each root (`for_each_referenced`, as the GC mark): the
+/// 1. The walk of each root (`for_each_referenced_lenient`, as the GC mark): the
 ///    file values go to a key sorter. The nodes of the map trees are read
 ///    and checked by the walk itself and go nowhere.
 /// 2. The values, read back sorted and unique: the walk of each one
@@ -259,8 +259,11 @@ pub struct ScrubCounts {
 /// node path of a walk. No list of all keys and no set of all objects.
 ///
 /// `Err` only when scrub cannot run: an error of a sorter or of its temp
-/// files. A walk that stops on bad data is a `Walk` find; the walk of that
-/// root (or value) ends there and the next one starts.
+/// files. Bad data is a `Walk` find. The walk of a root goes on after a
+/// bad manifest or a bad map tree (`for_each_referenced_lenient`), so one
+/// bad node does not hide the rest of the root; a root record that cannot
+/// be read ends the walk of that root. The walk of a value ends at its
+/// first error.
 pub fn scrub_objects(
     cs: &Arc<ChunkStore>,
     roots: &[ObjectKey],
@@ -270,16 +273,28 @@ pub fn scrub_objects(
     let mut keys = cs.gc_sorter::<KEY_BYTES>("scrub-keys").map_err(tmp_err)?;
     let mut io = NodeReader(Arc::clone(cs));
     for root in roots {
-        let mut sort_err = None;
-        let walked = for_each_referenced(&mut io, root, &mut |r, k| match r {
-            Ref::Tree => Ok(()),
-            Ref::Node | Ref::Content => keys.push(k.0).map_err(|e| {
-                let msg = e.to_string();
-                sort_err = Some(e);
-                MetaError::Io(std::io::Error::other(msg))
-            }),
-        });
-        if let Some(e) = sort_err {
+        // A sorter error ends the walk: `bad` returns it while it is set.
+        let sort_err = std::cell::RefCell::new(None);
+        let walked = for_each_referenced_lenient(
+            &mut io,
+            root,
+            &mut |r, k| match r {
+                Ref::Tree => Ok(()),
+                Ref::Node | Ref::Content => keys.push(k.0).map_err(|e| {
+                    let msg = e.to_string();
+                    *sort_err.borrow_mut() = Some(e);
+                    MetaError::Io(std::io::Error::other(msg))
+                }),
+            },
+            &mut |error| {
+                if sort_err.borrow().is_some() {
+                    return Err(error);
+                }
+                found(ScrubFind::Walk { key: *root, error });
+                Ok(())
+            },
+        );
+        if let Some(e) = sort_err.into_inner() {
             return Err(MetaError::Io(e));
         }
         if let Err(error) = walked {
@@ -794,5 +809,32 @@ mod tests {
         }
         assert_eq!(counts, want);
         assert_eq!(tmp_entries(dir.path()), 0, "the temp files are removed");
+    }
+
+    /// The temp folder of the sorters cannot be made (its path is a regular
+    /// file): `scrub_objects` returns `Err` (scrub could not run, exit 2),
+    /// and gives no find (no damage is made up).
+    #[test]
+    fn scrub_without_a_temp_folder_is_an_err_and_no_find() {
+        let dir = tempfile::tempdir().unwrap();
+        let cs = open(dir.path());
+        let (roots, _) = build(&cs);
+        cs.close().unwrap();
+        drop(cs);
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        let opts = Options {
+            read_only: true,
+            gc_sort_chunk_ids: 3,
+            gc_merge_fan_in: 2,
+            gc_tmp_dir: Some(file.clone()),
+            ..Options::default()
+        };
+        let cs = Arc::new(ChunkStore::open(dir.path(), opts).unwrap());
+        let mut finds = Vec::new();
+        let r = scrub_objects(&cs, &roots, &mut |f| finds.push(f));
+        assert!(r.is_err(), "{r:?}");
+        assert!(finds.is_empty(), "{finds:?}");
+        assert!(file.is_file(), "the file is left as it was");
     }
 }
