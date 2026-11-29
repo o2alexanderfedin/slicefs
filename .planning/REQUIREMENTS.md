@@ -17,7 +17,9 @@
 - [x] **PMAP-07**: The Phase 24 benchmark on the product code shows: a one-change commit at 1,000,000 inodes or more does its pre-sync work (CPU and nodes read and written, sync excluded) in at most 1/5 of the flat time, and its total wall time (sync included) is lower than flat (owner, 2026-11-27: a sync-bound total such as 0.7x is an accepted gain); Boost numbers are measured against the rubric in `docs/research/prolly-trees.md` and recorded; a Boost row where prolly is not better (for example insert/delete) is a written, accepted cost and does not block (owner, 2026-11-27: prolly is for data scalability, no early optimization); the insert/delete-heavy regression is measured and recorded with a mitigation or a written acceptance.
 - [x] **PMAP-08**: Crash tests: a commit cut at any point replays to a consistent tree.
 
-### Store format migration (#155)
+### Store format migration (#155) — deferred
+
+Deferred by the owner on 2026-11-28: no current users. These stay open for a later milestone.
 
 - [ ] **MIGR-01**: `scripts/migrate-store.sh` copies a store to a new format: old binary mounts the old store read-only, new binary mounts the new store, `rsync -aHAX` copies, then the script compares `slicefs stats` and a file checksum list.
 - [ ] **MIGR-02**: The copy path is tested in Docker between two formats (old binary from a release, new binary from the branch, for example flat maps to prolly maps), or by hand with the log recorded if CI cannot get the old binary.
@@ -25,10 +27,10 @@
 
 ### Crash and soak tests (#157)
 
-- [ ] **CRSH-01**: A Docker Linux test runs a mixed load (create, write in place, append, rename, unlink, fsync, snapshot) from several processes on a live mount, kills the daemon with `kill -9` at a random time (and, in a second mode, stops the container), remounts, and checks: `slicefs scrub` exits 0, every fsynced file has its synced content, no file has content that was never written.
+- [x] **CRSH-01**: A Docker Linux test runs a mixed load (create, write in place, append, rename, unlink, fsync, snapshot) from several processes on a live mount, kills the daemon with `kill -9` at a random time (and, in a second mode, stops the container), remounts, and checks: `slicefs scrub` exits 0, every fsynced file has its synced content, no file has content that was never written.
 - [ ] **CRSH-02**: The test repeats N rounds with a recorded seed; a 50-round run passes; each run writes a short log (seed, rounds, result). It runs by hand and nightly on `ci/**` branches, not on every PR.
 - [ ] **CRSH-03**: A soak mode runs the same load for hours with periodic unmount and mount and checks VmHWM against the memory cap; a 2-hour run passes.
-- [ ] **CRSH-04**: `docs/design/write-log.md` has a "Crash tests" section: what the test checks and how to run it.
+- [x] **CRSH-04**: `docs/design/write-log.md` has a "Crash tests" section: what the test checks and how to run it.
 
 ### Scrub damage report (#159)
 
@@ -44,6 +46,7 @@
 
 ## Future Requirements
 
+- Store migration (#155, MIGR-01..03): deferred 2026-11-28; needed only when users have stores of a published release and a later release changes the store format.
 - Format freeze (#156): an owner decision after #155, #157 and #161.
 - Scrub key set on disk (#210) beyond what SCRB-01 needs; GC mark memory (#207).
 - Release publishing (#178), refcount removal (#165).
@@ -70,13 +73,13 @@
 | PMAP-06 | Phase 26 | Complete |
 | PMAP-07 | Phase 26 | Complete |
 | PMAP-08 | Phase 26 | Complete |
-| MIGR-01 | Phase 27 | Pending |
-| MIGR-02 | Phase 27 | Pending |
-| MIGR-03 | Phase 27 | Pending |
-| CRSH-01 | Phase 28 | Pending |
-| CRSH-02 | Phase 28 | Pending |
-| CRSH-03 | Phase 28 | Pending |
-| CRSH-04 | Phase 28 | Pending |
+| MIGR-01 | Phase 27 | Deferred |
+| MIGR-02 | Phase 27 | Deferred |
+| MIGR-03 | Phase 27 | Deferred |
+| CRSH-01 | Phase 28 | Complete |
+| CRSH-02 | Phase 28 | Open: tool done, 5-round kill and 4-round stop runs pass; the 50-round logs come from `crash.yml` |
+| CRSH-03 | Phase 28 | Open: soak done, a 20-min run passes (VmHWM 92/97 MiB, cap 512); the 2-hour run is by hand, after `crash.yml` is on main |
+| CRSH-04 | Phase 28 | Complete |
 | SCRB-01 | Phase 29 | Pending |
 | SCRB-02 | Phase 29 | Pending |
 | SCRB-03 | Phase 29 | Pending |

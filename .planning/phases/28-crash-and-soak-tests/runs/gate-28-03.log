@@ -1,0 +1,133 @@
+# Gate log of plan 28-03 (rule 10): the last 40 lines of each gate, then rc.
+# Tree: 8898a200081c1e08f508c6e8cd6463b8227a0ccb
+
+== cargo test --workspace
+skipped: no change under crates/
+
+== clippy
+skipped: no change under crates/
+
+== bash -n
+$ bash -n scripts/docker-linux-test/crash.sh
+rc=0
+$ bash -n scripts/docker-linux-test/crash-host.sh
+rc=0
+$ /bin/bash -n scripts/docker-linux-test/run.sh   (3.2.57(1)-release)
+rc=0
+$ /bin/bash -n scripts/docker-linux-test/crash-host.sh   (3.2.57(1)-release)
+rc=0
+$ portability greps of crash-host.sh (time limit tool, mount check, bash 4 forms)
+matches: 0 and 0
+rc=0
+
+== shellcheck
+shellcheck: not available (not in the image, not on the host)
+
+== smoke stop
+$ CRASH_SEED=00000000000003b9 CRASH_ROUNDS=3 CRASH_SNAP_EVERY=2 CRASH_KILL_MAX_MS=15000 scripts/docker-linux-test/run.sh crash stop   (run f)
+crash-test mode=stop base_seed=00000000000003b9 rounds=3 only=- procs=4 rate_kib=1024 kill_ms=3000-15000 snap_every=2 plant=- build=release rev=8898a200081c1e08f508c6e8cd6463b8227a0ccb code=2bd532f7f6d78836abfeafc1d1ec6161cba00255 dirty=no
+env kernel=7.2.12-orbstack-00394-gbecdd6130068 cpus=32 workers=8(default) commit_interval=default gc_interval=default
+format: slicefs-store 8 (store header with feature flags, prolly metadata maps)
+round, snapshot and host lines:
+host: round 1 killed after 5993 ms
+round 1/3 seed=64f9d190e9a30eb7 kill_after_ms=5993 ops=366,180,91,145 fsynced=364,176,84,143 matched=366,180,91,145 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=12 time=55s result=PASS
+host: round 2 killed after 8232 ms
+snapshot 1 made after round 2: name=crash-r2 entries=54 sha256=cc33fc69914efa96 time=0s
+round 2/3 seed=f12c144b87631d88 kill_after_ms=8232 ops=143,207,204,219 fsynced=142,206,201,209 matched=143,207,204,219 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=16 time=56s result=PASS
+host: round 3 killed after 4021 ms
+round 3/3 seed=05f6535f15937ee8 kill_after_ms=4021 ops=160,101,198,117 fsynced=160,97,185,114 matched=160,101,198,117 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=1/1 gc=ok store_mib=33 time=53s result=PASS
+...
+check p1: pass k=180 lo=176 hi=180 ops=180
+check p2: pass k=91 lo=84 hi=91 ops=91
+check p3: pass k=145 lo=143 hi=145 ops=145
+round 1/3 seed=64f9d190e9a30eb7 kill_after_ms=5993 ops=366,180,91,145 fsynced=364,176,84,143 matched=366,180,91,145 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=12 time=55s result=PASS
+LOAD STARTED round=2 seed=f12c144b87631d88 kill_after_ms=8232
+host: round 2 killed after 8232 ms
+check p0: pass k=143 lo=142 hi=143 ops=143
+check p1: pass k=207 lo=206 hi=207 ops=207
+check p2: pass k=204 lo=201 hi=204 ops=204
+check p3: pass k=219 lo=209 hi=219 ops=219
+snapshot 1 made after round 2: name=crash-r2 entries=54 sha256=cc33fc69914efa96 time=0s
+round 2/3 seed=f12c144b87631d88 kill_after_ms=8232 ops=143,207,204,219 fsynced=142,206,201,209 matched=143,207,204,219 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=16 time=56s result=PASS
+LOAD STARTED round=3 seed=05f6535f15937ee8 kill_after_ms=4021
+host: round 3 killed after 4021 ms
+check p0: pass k=160 lo=160 hi=160 ops=160
+check p1: pass k=101 lo=97 hi=101 ops=101
+check p2: pass k=198 lo=185 hi=198 ops=198
+check p3: pass k=117 lo=114 hi=117 ops=117
+round 3/3 seed=05f6535f15937ee8 kill_after_ms=4021 ops=160,101,198,117 fsynced=160,97,185,114 matched=160,101,198,117 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=1/1 gc=ok store_mib=33 time=53s result=PASS
+stats: SliceFS Store Statistics
+stats: ========================
+stats: Logical bytes    : 53.80 MiB (56418330 bytes)
+stats: Unique content   : 53.80 MiB (56418330 bytes) (each distinct file content once)
+stats: CAS bytes        : 58.95 MiB (61818694 bytes) (packs/, apparent size)
+stats: CAS on disk      : 58.96 MiB (61825024 bytes) (packs/, allocated blocks)
+stats: Host disk used   : 59.09 MiB (61960192 bytes) (whole store, allocated blocks)
+stats: File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+stats: Overall ratio    : 0.91x (logical / CAS bytes; block dedup and format cost included)
+stats: Content sharing  : 25 unique, 0 shared by 2, 0 shared by 3+
+stats: Snapshot count   : 1
+stats: Mounted          : no
+stats: Store format     : 8
+stats: Chunk profile    : 4/8/32 KiB
+stats: Feature flags    : none
+stats: Access           : read-write
+stats: 
+stats: Snapshots
+stats: ---------
+stats:   v1: crash-r2 (created 1795905002)
+RESULT crash-stop: PASS rounds=3 time=164s
+containers/: r1.log r2.log r3.log
+rc=0
+
+== smoke kill
+$ CRASH_SEED=00000000000002a8 CRASH_ROUNDS=3 CRASH_KILL_MAX_MS=15000 scripts/docker-linux-test/run.sh crash kill   (28-02 run a)
+crash-test mode=kill base_seed=00000000000002a8 rounds=3 only=- procs=4 rate_kib=1024 kill_ms=3000-15000 snap_every=5 plant=- build=release rev=8898a200081c1e08f508c6e8cd6463b8227a0ccb code=2bd532f7f6d78836abfeafc1d1ec6161cba00255 dirty=no
+env kernel=7.2.12-orbstack-00394-gbecdd6130068 cpus=32 workers=8(default) commit_interval=default gc_interval=default
+format: slicefs-store 8 (store header with feature flags, prolly metadata maps)
+round lines:
+round 1/3 seed=529c2c9e1dde7585 kill_after_ms=10650 ops=212,136,193,172 fsynced=211,135,191,171 matched=211,135,192,171 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=25 time=15s result=PASS
+round 2/3 seed=f6d8b21247136abb kill_after_ms=10427 ops=126,273,163,208 fsynced=124,264,162,207 matched=125,272,162,207 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=44 time=14s result=PASS
+round 3/3 seed=3840828148f63f8a kill_after_ms=10183 ops=231,278,123,237 fsynced=229,276,122,236 matched=230,277,122,236 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=30 time=15s result=PASS
+...
+env kernel=7.2.12-orbstack-00394-gbecdd6130068 cpus=32 workers=8(default) commit_interval=default gc_interval=default
+format: slicefs-store 8 (store header with feature flags, prolly metadata maps)
+LOAD STARTED round=1 seed=529c2c9e1dde7585 kill_after_ms=10650
+/dk/crash.sh: line 239:   106 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=211 lo=211 hi=212 ops=212
+check p1: pass k=135 lo=135 hi=136 ops=136
+check p2: pass k=192 lo=191 hi=193 ops=193
+check p3: pass k=171 lo=171 hi=172 ops=172
+round 1/3 seed=529c2c9e1dde7585 kill_after_ms=10650 ops=212,136,193,172 fsynced=211,135,191,171 matched=211,135,192,171 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=25 time=15s result=PASS
+LOAD STARTED round=2 seed=f6d8b21247136abb kill_after_ms=10427
+/dk/crash.sh: line 239:   292 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=125 lo=124 hi=126 ops=126
+check p1: pass k=272 lo=264 hi=273 ops=273
+check p2: pass k=162 lo=162 hi=163 ops=163
+check p3: pass k=207 lo=207 hi=208 ops=208
+round 2/3 seed=f6d8b21247136abb kill_after_ms=10427 ops=126,273,163,208 fsynced=124,264,162,207 matched=125,272,162,207 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=44 time=14s result=PASS
+LOAD STARTED round=3 seed=3840828148f63f8a kill_after_ms=10183
+/dk/crash.sh: line 239:   475 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=230 lo=229 hi=231 ops=231
+check p1: pass k=277 lo=276 hi=278 ops=278
+check p2: pass k=122 lo=122 hi=123 ops=123
+check p3: pass k=236 lo=236 hi=237 ops=237
+round 3/3 seed=3840828148f63f8a kill_after_ms=10183 ops=231,278,123,237 fsynced=229,276,122,236 matched=230,277,122,236 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=30 time=15s result=PASS
+stats: SliceFS Store Statistics
+stats: ========================
+stats: Logical bytes    : 60.45 MiB (63391433 bytes)
+stats: Unique content   : 60.45 MiB (63391433 bytes) (each distinct file content once)
+stats: CAS bytes        : 137.12 MiB (143779580 bytes) (packs/, apparent size)
+stats: CAS on disk      : 106.99 MiB (112189440 bytes) (packs/, allocated blocks)
+stats: Host disk used   : 107.43 MiB (112648192 bytes) (whole store, allocated blocks)
+stats: File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+stats: Overall ratio    : 0.44x (logical / CAS bytes; block dedup and format cost included)
+stats: Content sharing  : 55 unique, 0 shared by 2, 0 shared by 3+
+stats: Snapshot count   : 0
+stats: Mounted          : no
+stats: Store format     : 8
+stats: Chunk profile    : 4/8/32 KiB
+stats: Feature flags    : none
+stats: Access           : read-write
+RESULT crash-kill: PASS rounds=3 time=45s
+rc=0

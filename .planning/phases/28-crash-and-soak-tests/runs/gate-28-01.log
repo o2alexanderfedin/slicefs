@@ -1,0 +1,115 @@
+# Gate log of plan 28-01 (rule 9, rule 10). Tree: the crash_load tool of commit 87f33a6, scripts of commit 7d8738f.
+== cargo test --workspace
+(run on the tree of commit 87f33a6; no file under crates/, vendor/, benchmarks/ or the cargo files changed after it)
+test result lines: 94 ok, 0 FAILED; crash_load: test result: ok. 42 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.80s
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests cas_local
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests chunk_store
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests metadata
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests prolly
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests slicefs_cli
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests slicefs_traits
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+rc=0
+== clippy
+    Checking cas-local v0.1.0 (<repo>/crates/cas-local)
+    Checking metadata v0.1.0 (<repo>/crates/metadata)
+    Checking prolly v0.1.0 (<repo>/crates/prolly)
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `fuser` (lib) generated 5 warnings
+    Checking slicefs-cli v0.1.0 (<repo>/crates/slicefs-cli)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 12.34s
+CLIPPY os=Darwin toolchain=stable result=ok
+UNSAFE files=35 tokens=153 result=ok
+rc=0
+== bash -n
+bash -n scripts/docker-linux-test/crash.sh (GNU bash, version 5.2.37(1)-release)
+rc=0
+bash -n scripts/docker-linux-test/crash-host.sh (GNU bash, version 5.2.37(1)-release)
+rc=0
+bash -n scripts/docker-linux-test/run.sh (GNU bash, version 5.2.37(1)-release)
+rc=0
+/bin/bash -n scripts/docker-linux-test/run.sh (GNU bash, version 3.2.57(1)-release)
+rc=0
+/bin/bash -n scripts/docker-linux-test/crash-host.sh (GNU bash, version 3.2.57(1)-release)
+rc=0
+== shellcheck
+shellcheck: not available (not in the image, not on the host)
+== smoke
+CRASH_KILL_MAX_MS=20000 scripts/docker-linux-test/run.sh crash kill (defaults otherwise: 4 processes)
+crash-host: mode=kill seed=e70473e7f0955240 out=<scratch>/out-t3 container=slicefs-crash-e70473e7f0955240-kill
+crash-test mode=kill base_seed=e70473e7f0955240 rounds=1 only=- procs=4 rate_kib=1024 kill_ms=3000-20000 snap_every=- plant=- build=release rev=7d8738f26ecc0e89cb940ee11a18f806b67053b2 code=a3c7f5fca01467b4ccbb305c3c7174f3617fb5d0 dirty=no
+env kernel=7.2.12-orbstack-00394-gbecdd6130068 cpus=32 workers=8(default) commit_interval=default gc_interval=default
+format: slicefs-store 8 (store header with feature flags, prolly metadata maps)
+LOAD STARTED round=1 seed=143d7c986963b0ed kill_after_ms=4108
+/dk/crash.sh: line 99:   101 Killed                  $B mount --store $W/store $W/mnt < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=164 lo=164 hi=165 ops=165
+check p1: pass k=237 lo=237 hi=238 ops=238
+check p2: pass k=124 lo=120 hi=125 ops=125
+check p3: pass k=140 lo=137 hi=141 ops=141
+round 1/1 seed=143d7c986963b0ed kill_after_ms=4108 ops=165,238,125,141 fsynced=164,237,120,137 matched=164,237,124,140 commits=0 gcs=0 remount_s=0 scrub=clean stats=ok store_mib=44 time=6s result=PASS
+RESULT crash-kill: PASS rounds=1 time=7s
+rc=0

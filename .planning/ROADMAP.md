@@ -185,16 +185,16 @@ Release `v2.3.0` (`v2.2.0` was already used). Full details: `.planning/milestone
 
 **Milestone goal:** Move the metadata maps to prolly trees so a commit stays fast with millions of inodes, and make the store safer to use: a migration path between store formats, random crash tests, a scrub that names the damaged files, and a user page for the limits. It ships as release `v2.4.0`.
 
-**Order of work** (owner-approved): prolly maps (#215), then migration (#155), then crash and soak tests (#157), then the scrub report (#159), then the limits page (#158). The phases are one serial track. Each phase depends on the one before it.
+**Order of work** (owner-approved): prolly maps (#215), then crash and soak tests (#157), then the scrub report (#159), then the limits page (#158). The phases are one serial track. Each phase depends on the one before it.
 
 **Boundaries between phases:**
 - Phase 25 fixes the format: layout, boundary rule and store format 8. Phase 26 puts the maps into the commit, read and GC paths and measures them.
-- Phase 27 comes after Phase 26. Its test copies a flat-map store made by release `v2.3.0` into a prolly store.
+- Phase 27 (migration, #155) is deferred (owner, 2026-11-28): no current users, so no store needs an upgrade. It comes back only when users have stores of a published release and a later release changes the store format.
 - Phase 26 owns the commit-cut crash test (PMAP-08). Phase 28 owns the `kill -9` run on a live mount (CRSH-01). Phase 28 runs on a prolly store.
 - Phase 30 is last because the page cites the crash tests and the other results.
 
 **Owner decisions** (fixed for this milestone):
-- No backward compatibility for stores. The new build refuses a store made by `v2.3.0`. The copy path (#155) is the upgrade.
+- No backward compatibility for stores. The new build refuses a store made by `v2.3.0`. The copy path (#155) is the upgrade; it is deferred until users need it.
 - The default FastCDC profile stays 4/8/32 KiB.
 - Crash tests run by hand and nightly on `ci/**` branches, not on each PR.
 - The format freeze (#156) stays an owner decision after this milestone.
@@ -203,8 +203,8 @@ Release `v2.3.0` (`v2.2.0` was already used). Full details: `.planning/milestone
 
 - [x] **Phase 25: Prolly format and layout** (#215) - map layout decided, `inode_map`/`inode_data` duplication removed, fixed-point boundary rule with a version byte, store format 8 (completed 2026-11-27)
 - [x] **Phase 26: Prolly maps in commit, read and GC** (#215) - every metadata map is a prolly map, commit work in proportion to the change, GC mark with bounded memory, commit-cut replay, benchmark on the product code (completed 2026-11-28)
-- [ ] **Phase 27: Store migration** (#155) - `scripts/migrate-store.sh`, a Docker test from a `v2.3.0` store to a prolly store, `docs/user/upgrade.md`
-- [ ] **Phase 28: Crash and soak tests** (#157) - random `kill -9` and container-stop rounds on a live mount, a 2-hour soak with a memory check
+- [-] **Phase 27: Store migration** (#155) - DEFERRED (owner, 2026-11-28: no current users) - `scripts/migrate-store.sh`, a Docker test from a `v2.3.0` store to a prolly store, `docs/user/upgrade.md`
+- [x] **Phase 28: Crash and soak tests** (#157) - (completed 2026-11-28; the long runs go to CI) random `kill -9` and container-stop rounds on a live mount, a 2-hour soak with a memory check
 - [ ] **Phase 29: Scrub damage report** (#159) - scrub names the files and snapshots that a bad object damages, `--json`, exit codes 0/1/2, bounded memory
 - [ ] **Phase 30: Limits page** (#158) - `docs/user/limits.md` with status, crash guarantees, limits, platforms and known issues; README link
 
@@ -297,7 +297,10 @@ Plans:
 - `cargo test --workspace` and the lock-stats report test pass (gate log)
 - `cargo test --workspace` passes (gate log)
 
-### Phase 27: Store migration
+### Phase 27: Store migration (DEFERRED)
+
+**Status**: Deferred by the owner on 2026-11-28. There are no current users (no stars, forks, releases or outside issues), so no store needs an upgrade now. The context and the three plans stay in `.planning/phases/27-store-migration/` for later. Partial work of 27-01 is on the local branch `exec/27-01`.
+
 
 **Goal**: A user can move an existing store to the new format with one documented procedure, and the procedure is tested between two real formats (#155)
 **Depends on**: Phase 26 (the test copies a flat-map store into a prolly store)
@@ -306,12 +309,22 @@ Plans:
   1. `scripts/migrate-store.sh` mounts the old store read-only with the old binary, mounts the new store with the new binary, copies with `rsync -aHAX`, and compares `slicefs stats` and a file checksum list; it exits with an error on any difference
   2. A Docker test copies a store made by the `v2.3.0` release (flat maps) into a store made by the branch binary (prolly maps), and the compare step passes; a planted difference makes the script fail (by hand with the log recorded, if CI cannot get the old binary)
   3. `docs/user/upgrade.md` says how to see the store format, which releases read which format, the copy steps, the disk space needed, how to check the result, and what to do on failure
-**Plans**: TBD
+**Plans:** 3 plans
+
+Plans:
+**Wave 1**
+- [ ] 27-01-PLAN.md — `scripts/migrate-store.sh` (copy, compare, `--check`, `--snapshot`, `--manifest`) and the `run.sh migrate` tracer that builds v2.3.0 from its tag (wave 1)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 27-02-PLAN.md — Full mixed v2.3.0 tree, checks without the script, refusals, planted difference, run log, `migrate.yml` CI workflow (by hand, main, `ci/**`) (wave 2)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 27-03-PLAN.md — `docs/user/upgrade.md` rewrite (MIGR-03), M17/M19 wording kept, phase gate (wave 3)
 
 ### Phase 28: Crash and soak tests
 
 **Goal**: Random crashes and long runs of a live mount on a prolly store show that synced data survives and that memory stays under its cap (#157)
-**Depends on**: Phase 27
+**Depends on**: Phase 26 (Phase 27 is deferred)
 **Requirements**: CRSH-01, CRSH-02, CRSH-03, CRSH-04
 **Success Criteria** (what must be TRUE):
   1. A Docker Linux test runs a mixed load (create, write in place, append, rename, unlink, fsync, snapshot) from several processes on a live mount of a prolly store, kills the daemon with `kill -9` at a random time, remounts, and checks: `slicefs scrub` exits 0, every fsynced file has its synced content, and no file has content that was never written
@@ -319,7 +332,26 @@ Plans:
   3. The test repeats N rounds with a recorded seed; a 50-round run passes; each run writes a short log (seed, rounds, result); it runs by hand and nightly on `ci/**` branches, not on each PR
   4. A soak mode runs the same load for hours with periodic unmount and mount and checks VmHWM against the memory cap; a 2-hour run passes
   5. `docs/design/write-log.md` has a "Crash tests" section that says what the test checks and how to run it
-**Plans**: TBD
+**Plans:** 6 plans
+
+Plans:
+**Wave 1**
+- [x] 28-01-PLAN.md — Tracer: `crash_load` tool (load, journal, check rule with the in-flight write, unit tests), `crash.sh`/`crash-host.sh`, one `kill -9` round with 4 processes, planted fail (wave 1)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 28-02-PLAN.md — Round loop from one seed, carry-over, scrub/stats/GC per round, offline snapshots and their compares, `CRASH_ONLY`, short kill runs (wave 2)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 28-03-PLAN.md — Stop mode: a named container per round, `docker kill` after `LOAD STARTED`, the check in the next container, short stop runs (wave 3)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 28-04-PLAN.md — Soak: 10-minute cycles with a clean check, VmHWM through the unmount against the 512 MiB cap, a 20-minute soak (wave 4)
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [x] 28-05-PLAN.md — `crash.yml` (dispatch, main, `ci/**`, nightly on develop) and the "Crash tests" doc section; no change of the tested code (wave 5)
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [-] 28-06-PLAN.md — DEFERRED (owner, 2026-11-28: not worth hours of session time now; `crash.yml` runs the 50-round runs, the soak runs by hand once `crash.yml` is on main) — The long runs once each on the final code (50 kill rounds, 50 stop rounds, 2-hour soak), their logs, measured times in CI and the doc, phase gate (wave 6)
 
 ### Phase 29: Scrub damage report
 
