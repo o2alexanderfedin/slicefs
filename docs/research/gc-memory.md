@@ -296,5 +296,100 @@ for the sort.
 - A writable open removes all of `gc-tmp`; on a file system without
   `flock`, an offline command can remove the temp files of a running GC
   of a mount, which then fails (safely, nothing deleted).
-- `slicefs scrub` still keeps all content keys of all roots in RAM
-  (`collect_content_keys`), O(files x roots); a follow-up issue is needed.
+- `slicefs scrub` kept all content keys of all roots in RAM
+  (`collect_content_keys`), O(files x roots). Fixed by phase 29: scrub now
+  uses the streaming walk of the mark. See "Scrub (#210)" below.
+
+## Scrub (#210)
+
+Phase 29 changed `slicefs scrub`. It now uses the walk of the GC mark: the
+keys and the object IDs go through two external sorters, and each object
+is read one time. The path pass (only after damage) walks the directories
+of each root and keeps one path of the walk in RAM.
+
+### How it was measured
+
+`GCMEM_SCRUB_ONLY=1 scripts/gc-memory/run.sh 30000 300000`, same machine
+as above (OrbStack Linux VM, 32 CPUs, 16 GiB RAM). For each N, the script
+makes the store with `slicefs seed`, makes 1 snapshot, and then:
+
+1. It runs a clean `slicefs scrub` (exit 0).
+2. It changes the last digit of the stored content of file N/2 in its
+   `.pack` file (the tiny content is stored as-is, so the script finds it
+   by its text).
+3. It runs scrub again. This scrub must exit 1 and print the path of file
+   N/2 under `live:` and under `snapshot 1:`. So the path pass walked both
+   roots to that file.
+
+The steps gc, gc --full and rehash do not run in this mode. Rev of the
+measured code: 5fc1a20. The log is
+`.planning/phases/29-scrub-damage-report/runs/gc-memory-scrub.log`.
+
+### Results
+
+Peak RSS in MiB, anon in parentheses. MB/s is the store size in MB
+(10^6 bytes) divided by the wall time of the clean scrub.
+
+| N files | snapshots | store MiB | objects verified | scrub RSS (anon) MiB / wall s | scrub MB/s | damaged scrub RSS (anon) MiB / wall s | bad objects |
+|---|---|---|---|---|---|---|---|
+| 30,000 | 1 | 16.4 | 120,002 | 29.0 (22.1) / 0.46 | 37.5 | 29.3 (22.2) / 0.94 | 1 |
+| 300,000 | 1 | 205.6 | 1,200,002 | 97.0 (45.4) / 6.39 | 33.7 | 96.7 (44.8) / 11.88 | 1 |
+
+A second run at 300,000 files (with `GCMEM_HEAPTRACK=1`, a store of the
+same size) gave anon 37.3 MiB for the clean scrub (wall 5.94 s) and
+55.0 MiB for the damaged scrub (wall 10.86 s).
+
+### The pass rule and its result
+
+The rule was set before the run: the anon peak at 300,000 files is at most
+1.25 x the anon peak at 30,000 files + 8 MiB, for the clean and for the
+damaged scrub. Anon is the memory of the whole process.
+
+| Scrub | anon 30k | limit | anon 300k (first run) | anon 300k (second run) | Result |
+|---|---|---|---|---|---|
+| clean | 22.1 MiB | 35.6 MiB | 45.4 MiB | 37.3 MiB | FAIL |
+| damaged | 22.2 MiB | 35.75 MiB | 44.8 MiB | 55.0 MiB | FAIL |
+
+The whole-process rule fails. The heap sites below show where the growth
+comes from.
+
+### Where the memory comes from
+
+Heaptrack, clean scrub at 300,000 files: peak heap 60.22 MB.
+
+- 34.7 MB: the decoded `.idx` entries of one pack, at the open of the
+  store (`decode_index` in `ChunkStore::load`, `lib.rs:1579`).
+- 24.1 MB: the bytes of that `.idx` file (`pack_io.rs:427`).
+- 1.3 MB: the Bloom filter of an index run (`run.rs:769`).
+- No site of `scrub.rs`, of `scrub_objects` or of a sorter is at the peak.
+
+So about 58.8 MB of the 60.2 MB peak is the open of the store. This is
+item 3 of the sketch above ("Decode `.idx` files in windows"): about
+120 bytes per object of the pack, bounded by the pack limit (64 MiB). It
+is open (see "Not done" of #207). A store of more files does not make this
+part larger once the pack is at the pack limit; this was not measured
+here.
+
+Limits of the instrument:
+
+- The anon value is a sample every 50 ms, so it can miss a short peak. On
+  the same clean scrub, heaptrack saw a 60.22 MB heap peak while the
+  sampler read 37.3 MiB anon.
+- Two runs at 300,000 files gave values that differ by up to 10 MiB. This
+  is more than the 8 MiB of the rule.
+- The clean scrub at 30,000 files ran 0.46 s, so its anon value is a lower
+  limit too.
+- All four values at 300,000 files are above the limit, so these limits do
+  not change the FAIL.
+
+### Conclusion
+
+- The state of scrub itself does not grow with the object count: the
+  walk, the sorters and the report are not at the heap peak (SCRB-01
+  holds for scrub).
+- The peak of the whole process grows with the objects of one pack, up to
+  the pack limit. That is the open item 3 of #207. It is not fixed in
+  phase 29.
+- Run time: 33.7 to 37.5 MB/s on these stores of tiny files.
+- The 1,000,000-file row is not measured. It is left for a later run by
+  hand.
