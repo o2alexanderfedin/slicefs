@@ -1,0 +1,186 @@
+# Status, crash guarantees and limits
+
+This page tells you what SliceFS promises today, what it does not promise,
+and the limits of a store. The design source of the limits is
+[docs/design/limits.md](../design/limits.md).
+
+## Status
+
+- SliceFS is a preview. The store format can change until the format
+  freeze ([#156](https://github.com/o2alexanderfedin/slicefs/issues/156)).
+- There is no backward compatibility of stores. This release reads and
+  writes store format 8 only. It refuses a store of an older format and
+  changes nothing in it. See [Upgrade a store](upgrade.md).
+- There is no migration tool yet
+  ([#155](https://github.com/o2alexanderfedin/slicefs/issues/155)). Keep a
+  copy of your files outside the store.
+
+## Crash guarantees
+
+### What fsync promises
+
+- `fsync` returns only after the write log is synced up to the time of the
+  call. Then every change before the call is on the disk, metadata
+  included. This is true for all files, not only for the file of the
+  `fsync`. `fsyncdir` and a commit also sync the log.
+- On macOS, a sync uses `F_FULLFSYNC`, because a plain `fsync` there does
+  not flush the drive cache.
+
+### What a crash can lose
+
+The default log mode is `per-op` (`slicefs mount --wal-strategy`).
+
+| Event | Changes before the last sync | Changes after the last sync |
+|---|---|---|
+| The daemon stops (`kill -9`, a panic, an OOM kill) | Kept | `per-op`: each completed request is kept. `flush-on-fsync` and `periodic`: the last 4 MiB of log records, at most, can be lost. |
+| Power loss or a crash of the operating system | Kept | Lost. A commit syncs the log every 30 s (`--commit-interval`) when something changed, so you lose about that much, or less. |
+
+- A request that runs at the time of the crash can be applied in part. For
+  example, a large write can come back with only its first part.
+- With `flush-on-fsync` or `periodic`, a file can come back shorter than
+  it was written: a correct first part of the data.
+- `--wal-strategy no-wal` has no write log. Use it only for tests: a crash
+  loses data.
+
+### What replay does at mount
+
+1. The mount loads the last committed root.
+2. It runs again, in order, each log record after that root.
+3. It stops at the first record with a bad CRC, a short read or a gap in
+   the record numbers (a cut last record). The records before it are kept.
+4. If a record does not apply, the mount stops with an error that names
+   the record. Nothing is lost with no message.
+
+### What the crash tests check
+
+The crash tests run a live mount on Linux in Docker, on a store of format
+8, with the default settings. Four processes change the files at the same
+time: create, write in place, append, truncate, rename, unlink, mkdir,
+rmdir and fsync. Then the test stops the daemon at a random time. After the
+remount, it checks:
+
+- Each change before the last `fsync` reply is there.
+- There is no file, size or byte that a process did not make.
+- `slicefs scrub` exits 0 and reports `clean`.
+- Each snapshot has the same tree as when it was made.
+
+Two modes:
+
+- `kill`: `kill -9` of the daemon.
+- `stop`: `docker kill` of the whole container.
+
+Results on a GitHub `ubuntu-latest` runner (4 CPUs), 2026-11-29:
+
+| Run | Result | Time |
+|---|---|---|
+| `crash kill`, 50 rounds | PASS | 2154 s |
+| `crash stop`, 50 rounds | PASS | 4584 s |
+| soak, 20 minutes (two cycles of 600 s, a 32-CPU host) | PASS; daemon peak memory (VmHWM) 92 and 97 MiB, cap 512 MiB | 1208 s |
+| soak, 2 hours | Not run yet | - |
+
+What the tests do not check:
+
+- **Power loss.** Docker shares the kernel of the host, so the page cache
+  of the disk survives both modes. A container stop is not a power-loss
+  test.
+- macOS.
+- The log modes other than `per-op`.
+
+For the details, see "Crash tests" in
+[docs/design/write-log.md](../design/write-log.md#crash-tests).
+
+## Limits
+
+### Files and names
+
+| Item | Limit |
+|---|---|
+| Size of one file | 1 TiB. A write or a truncate past it fails with `EFBIG`. |
+| Chunk sizes (FastCDC) | 4/8/32 KiB (minimum, average, maximum) by default. `slicefs seed --chunk-profile` sets other sizes for a new store. A store keeps its sizes for its life. |
+| Length of one name | 255 bytes |
+| Length of one xattr name | 1 to 255 bytes |
+
+### Memory (mount options)
+
+| Option | Default | What it limits |
+|---|---|---|
+| `--dirty-budget` | `64M` | Data written but not stored yet, of all open files together. At least `4M`. |
+| `--dirty-limit` | `32M`, or `--dirty-budget` if that is less | The same, for one file that is changed in place. Not above `--dirty-budget`. |
+| `--meta-cache-size` | `64M` | The node cache of the metadata trees. A small cache makes metadata reads slower. It does not change a result. |
+| `--workers` | Linux: half the CPUs, at least 1 and at most 8. macOS: 1. | Request worker threads. Each worker adds some memory. |
+
+- A file that is written from start to end (a stream) can also hold
+  writes that come out of order, up to a fixed window of 64 MiB. The
+  `--dirty-limit` value does not change this window.
+- `--cache-size` is accepted and has no effect.
+- The default limits do not change with the memory limit of a container
+  ([#166](https://github.com/o2alexanderfedin/slicefs/issues/166)).
+
+More about these options: "Dirty data", "Metadata cache" and "Request
+workers" in the [README](../../README.md#dirty-data-mount-options).
+
+### Mounts and snapshots
+
+- One mount per store at a time
+  ([#92](https://github.com/o2alexanderfedin/slicefs/issues/92)). A second
+  mount of the same store is refused while a mount runs. The lock is a
+  `flock` on the store folder. A file system with no `flock` gives no lock.
+- `slicefs snapshot create` and `slicefs snapshot switch` need a store that
+  is not mounted.
+- The list of snapshots is held whole in RAM. The design note says that
+  thousands of snapshots are no problem. No test measures this.
+- No command deletes a snapshot yet
+  ([#90](https://github.com/o2alexanderfedin/slicefs/issues/90)).
+
+The other limits (inode numbers, metadata entries, store header, tree
+nodes) are in [docs/design/limits.md](../design/limits.md).
+
+## Platforms
+
+| Platform | Status |
+|---|---|
+| Linux | Supported, with libfuse. The default workers: half the CPUs, at least 1 and at most 8. |
+| macOS | Supported, with FUSE-T 1.2.x on its FSKit backend only (macOS 26 or later; FUSE-T 1.2.0 or later). There is no SMB and no NFS backend. The default workers: 1. |
+| Windows | Not supported |
+
+## Scrub
+
+`slicefs scrub` checks each stored object and lists the files that a bad
+object damages. See [Check a store with scrub](scrub.md).
+
+## Known issues
+
+- [#170](https://github.com/o2alexanderfedin/slicefs/issues/170): under a
+  heavy write load, a write can fail with `EIO`.
+- [#174](https://github.com/o2alexanderfedin/slicefs/issues/174): on a busy
+  store, a request waits on its worker. With 1 worker (the macOS default),
+  the mount can give no answer for about 70 s. `fsync`, release and commit
+  can still return `EIO` on a busy store. On a slow disk, the daemon can
+  stop, and the mount then gives `ENOTCONN`.
+- [#166](https://github.com/o2alexanderfedin/slicefs/issues/166): in a
+  container or a systemd unit with a low memory limit, the daemon can be
+  stopped by the OOM killer. The defaults do not read that limit.
+- [#207](https://github.com/o2alexanderfedin/slicefs/issues/207): GC and
+  scrub read the index of one data pack whole. So their peak memory grows
+  with the objects of one pack, up to about 150 MB with tiny objects.
+- [#141](https://github.com/o2alexanderfedin/slicefs/issues/141): an index
+  merge after a pause of 5 s can rewrite GBs of index data on a very large
+  store. New writes do not stop it.
+- [#196](https://github.com/o2alexanderfedin/slicefs/issues/196): unmount
+  and the FUSE-T watcher do not check a process ID before they send a
+  signal. With an ID of 0 or -1, the signal goes to the process group or to
+  each process of the user.
+- [#90](https://github.com/o2alexanderfedin/slicefs/issues/90): no command
+  deletes a snapshot. A snapshot that uses a bad object stays bad.
+- [#92](https://github.com/o2alexanderfedin/slicefs/issues/92): one mount
+  per store at a time.
+- GC does not remove damage. It keeps a bad object while a file uses it,
+  and it can copy the bad record to a new pack. See "What to do after
+  damage" in [scrub.md](scrub.md#what-to-do-after-damage).
+- `setxattr` ignores the flags `XATTR_CREATE` and `XATTR_REPLACE`. A set
+  always writes the value.
+- With `--json`, the error line on stderr (`{"error": "<text>"}`) is not
+  escaped, for each command. If the text has a `"` or a `\`, the line is
+  not valid JSON.
+- `--wal-strategy` with an unknown name is not refused: the mount uses
+  `per-op`.
