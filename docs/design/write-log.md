@@ -238,8 +238,8 @@ The parts:
 - After a crash, each folder must be equal to the model after some
   operation k, with lo <= k <= hi.
 - One other state is also correct: the first part of the write of
-  operation hi. The kernel sends a large write in pieces, so a crash can
-  stop it after some pieces. The check takes the length of that part
+  operation hi, when hi > lo. The kernel sends a large write in pieces,
+  so a crash can stop it after some pieces. The check takes the length of that part
   from the real file and then compares the whole folder.
 - So every change before the last fsync reply is there. There is no file,
   size or byte that the process did not make.
@@ -371,7 +371,9 @@ The settings (environment variables) that `crash-host.sh` reads:
 A real run does not set `CRASH_PLANT` or `CRASH_KILL_MAX_MS`. The host
 sets `CRASH_REV`, `CRASH_CODE` and `CRASH_DIRTY` itself (the revision, the
 hash of the tested code and whether it has changes that are not
-committed). It also sets `CRASH_KEEP` for its own use.
+committed). It also sets `CRASH_KEEP` for its own use. `CARGO_INCREMENTAL`
+and `CARGO_BUILD_JOBS` go to the cargo build in the container as they
+are.
 
 The run uses the release build. It builds the daemon and `crash_load` in
 two cargo calls, so the features of the test dependencies do not reach the
@@ -416,8 +418,15 @@ docker run --rm -it --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparm
 In the shell, wait until the container is 45 s old (see `run.sh`). Copy
 `/out/failed-r<R>/store-crashed` to a new folder, so the kept files stay
 as they are, and mount the copy with `/target/release/slicefs mount
---store`. The mount replays the log. Then run `crash_load check --mode
-crashed` on each folder with the kept `p<I>.journal` and `p<I>.model-in`.
+--store <copy> <mount point> &` (the daemon runs in the background). The
+mount replays the log. Then check each
+folder with the kept files:
+
+```
+/target/release/examples/crash_load check --root <mount point>/p<I> \
+  --journal /out/failed-r<R>/p<I>.journal --model-in /out/failed-r<R>/p<I>.model-in \
+  --model-out /tmp/p<I>.model.out --mode crashed
+```
 
 ### Where the logs go
 
