@@ -383,14 +383,15 @@ setting, a failed build, or a crash container that runs already).
 
 The usual time of each run. The kill and the stop row are the measured
 times of the 50-round runs of 2026-11-29 on a GitHub `ubuntu-latest`
-runner (`RESULT ... time=`). The soak row is an estimate from the
-20-minute run of plan 28-04 (32 CPUs); no 2-hour soak has run yet.
+runner (`RESULT ... time=`). The soak row is the measured time of the
+2-hour run of 2026-11-29 on the same runner (CI run 46304713880, 12 cycles,
+VmHWM 68 to 88 MiB, cap 512 MiB).
 
 | Run | Size | Time |
 |---|---|---|
 | `crash kill` | 50 rounds | 36 min (2154 s) |
 | `crash stop` | 50 rounds | 76 min (4584 s) |
-| `soak` | 2 hours | about 122 min (estimate) |
+| `soak` | 2 hours | 121 min (7231 s) |
 
 Add the build and the first wait of 45 s. A cold build takes longer.
 

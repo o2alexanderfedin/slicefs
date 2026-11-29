@@ -79,10 +79,9 @@ Results on a GitHub `ubuntu-latest` runner (4 CPUs), 2026-11-29:
 The soak runs the same load for a long time, with a clean unmount and a
 check every 600 s, and it reads the peak memory of the daemon (VmHWM):
 
-- A soak of 20 minutes (two cycles, on a host with 32 CPUs) passes. The
-  peak memory of the daemon was 92 MiB and 97 MiB, below the cap of
-  512 MiB.
-- There is no result of a soak of 2 hours yet.
+- A soak of 2 hours (12 cycles, 7231 s, GitHub `ubuntu-latest` runner,
+  2026-11-29) passes. The peak memory of the daemon per cycle was 68 to
+  88 MiB (first 76, last 82), below the cap of 512 MiB.
 
 What the tests do not check:
 

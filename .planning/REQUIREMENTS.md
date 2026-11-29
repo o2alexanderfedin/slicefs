@@ -29,7 +29,7 @@ Deferred by the owner on 2026-11-28: no current users. These stay open for a lat
 
 - [x] **CRSH-01**: A Docker Linux test runs a mixed load (create, write in place, append, rename, unlink, fsync, snapshot) from several processes on a live mount, kills the daemon with `kill -9` at a random time (and, in a second mode, stops the container), remounts, and checks: `slicefs scrub` exits 0, every fsynced file has its synced content, no file has content that was never written.
 - [x] **CRSH-02**: The test repeats N rounds with a recorded seed; a 50-round run passes; each run writes a short log (seed, rounds, result). It runs by hand and nightly on `ci/**` branches, not on every PR.
-- [ ] **CRSH-03**: A soak mode runs the same load for hours with periodic unmount and mount and checks VmHWM against the memory cap; a 2-hour run passes.
+- [x] **CRSH-03**: A soak mode runs the same load for hours with periodic unmount and mount and checks VmHWM against the memory cap; a 2-hour run passes.
 - [x] **CRSH-04**: `docs/design/write-log.md` has a "Crash tests" section: what the test checks and how to run it.
 
 ### Scrub damage report (#159)
@@ -78,7 +78,7 @@ Deferred by the owner on 2026-11-28: no current users. These stay open for a lat
 | MIGR-03 | Phase 27 | Deferred |
 | CRSH-01 | Phase 28 | Complete |
 | CRSH-02 | Phase 28 | Complete (50-round kill and stop runs pass on GitHub, 2026-11-29; logs in phase 28 runs/crash/) |
-| CRSH-03 | Phase 28 | Open: soak done, a 20-min run passes (VmHWM 92/97 MiB, cap 512); the 2-hour run is by hand, after `crash.yml` is on main |
+| CRSH-03 | Phase 28 | Complete: 2-hour soak PASS, 12 cycles, VmHWM 68-88 MiB (cap 512), CI run 46304713880, rev 24406c5, `dirty=no` |
 | CRSH-04 | Phase 28 | Complete |
 | SCRB-01 | Phase 29 | Complete (scrub's own state is bounded; the whole-process peak still grows with one pack's .idx decode at store open, #207 item 3, see docs/research/gc-memory.md) |
 | SCRB-02 | Phase 29 | Complete |
