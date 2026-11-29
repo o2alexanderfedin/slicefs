@@ -28,10 +28,14 @@ Example: 8 Boost releases (1.80 to 1.87, as tars), 6,222 MiB of data, take 891 M
 
 Best fit: many similar versions of data (source trees, build output, releases, archives), and machines where ZFS dedup costs too much RAM and reflink copies are not practical.
 
-Limits today:
-- SliceFS is a FUSE file system in user space. Each request has a cost, so it is slower than an in-kernel file system. Multithreaded request handling is in progress (#22).
-- Status is preview: the on-disk store format can still change between releases (see the store header and the format policy in [docs/design/store-format.md](docs/design/store-format.md)).
+## Status and limits
+
+- Status is preview: the store format can change until the format freeze (#156). This release opens only stores of format 8; see [docs/user/upgrade.md](docs/user/upgrade.md).
+- `fsync` makes every earlier change durable, metadata included. The crash tests (50 rounds of `kill -9` and 50 rounds of container stop, Linux in Docker) pass. They do not test a power loss.
+- A file can be at most 1 TiB (`EFBIG`). One mount per store at a time.
+- SliceFS is a FUSE file system in user space. Each request has a cost, so it is slower than an in-kernel file system. Request workers: on Linux up to 8 by default, on macOS 1.
 - It is not yet a good fit for databases or VM images with heavy random I/O.
+- All guarantees, limits and known issues: [docs/user/limits.md](docs/user/limits.md).
 
 ## Status
 
