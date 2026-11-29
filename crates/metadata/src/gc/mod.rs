@@ -680,4 +680,119 @@ mod tests {
             assert_eq!(tmp_entries(dir.path()), 0, "after a stop at {at}");
         }
     }
+
+    /// The distinct values that `scrub_objects` opens for `roots` (the
+    /// values of every root, no file root), and their distinct objects.
+    fn scrub_want(cs: &Arc<ChunkStore>, roots: &[ObjectKey]) -> (BTreeSet<ObjectKey>, BTreeSet<ObjectId>) {
+        let vals = values(cs, roots, &[]);
+        let objs = vals.iter().flat_map(|k| file_objects(cs, to_id(k)).unwrap()).collect();
+        (vals, objs)
+    }
+
+    fn scrub_all(cs: &Arc<ChunkStore>, roots: &[ObjectKey]) -> (ScrubCounts, Vec<ScrubFind>) {
+        let mut finds = Vec::new();
+        let counts = scrub_objects(cs, roots, &mut |f| finds.push(f)).unwrap();
+        (counts, finds)
+    }
+
+    /// Sorters that spill every 3 records: each distinct value is opened
+    /// once and each distinct object is read once, and the temp files are
+    /// removed.
+    #[test]
+    fn scrub_with_spilling_sorters_reads_each_object_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cs = open(dir.path());
+        let (roots, _) = build(&cs);
+        let (counts, finds) = scrub_all(&cs, &roots);
+        assert!(finds.is_empty(), "{finds:?}");
+        let (vals, objs) = scrub_want(&cs, &roots);
+        // Many more than the 3 records a sorter keeps in RAM.
+        assert!(objs.len() > 20, "{} objects", objs.len());
+        assert_eq!(counts, ScrubCounts { values: vals.len() as u64, objects: objs.len() as u64 });
+        assert!(dir.path().join("gc-tmp").exists(), "the sorters did not spill");
+        assert_eq!(tmp_entries(dir.path()), 0, "the temp files are removed");
+    }
+
+    /// Sorters that keep every record in RAM: the same counts, and no temp
+    /// directory is made.
+    #[test]
+    fn scrub_in_ram_gives_the_same_counts_and_makes_no_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cs = Arc::new(ChunkStore::open(dir.path(), Options::default()).unwrap());
+        let (roots, _) = build(&cs);
+        let (counts, finds) = scrub_all(&cs, &roots);
+        assert!(finds.is_empty(), "{finds:?}");
+        let (vals, objs) = scrub_want(&cs, &roots);
+        assert_eq!(counts, ScrubCounts { values: vals.len() as u64, objects: objs.len() as u64 });
+        assert!(!dir.path().join("gc-tmp").exists(), "the temp directory was made");
+    }
+
+    /// Flip the first payload byte of the record of `id` in the pack files
+    /// of the store in `dir` (a write in place: the store stays open).
+    fn damage_record(dir: &std::path::Path, id: &ObjectId) {
+        use std::io::{Seek, SeekFrom, Write};
+        for e in std::fs::read_dir(dir.join("packs")).unwrap() {
+            let path = e.unwrap().path();
+            if path.extension().is_none_or(|x| x != "pack") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let Some(at) = bytes.windows(ID_LEN).position(|w| w == id.0) else {
+                continue;
+            };
+            // id, flags (1), raw length (4), stored length (4), payload.
+            let at = at + ID_LEN + 9;
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.seek(SeekFrom::Start(at as u64)).unwrap();
+            f.write_all(&[bytes[at] ^ 0x5a]).unwrap();
+            f.sync_all().unwrap();
+            return;
+        }
+        panic!("no record of {id:?}");
+    }
+
+    /// One flipped byte in one chunk record: exactly one `Bad` find with
+    /// that ID, one object fewer, no `Err`.
+    #[test]
+    fn scrub_finds_one_damaged_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let cs = open(dir.path());
+        let (roots, _) = build(&cs);
+        let (before, _) = scrub_all(&cs, &roots);
+        // The chunk of a file value that the fixture holds (same bytes,
+        // same key).
+        let value = put_value(&cs, b"shared 3").unwrap();
+        let objs = file_objects(&cs, to_id(&value)).unwrap();
+        let chunk = *objs.iter().find(|id| **id != to_id(&value)).expect("a chunk of the value");
+        damage_record(dir.path(), &chunk);
+        assert!(matches!(cs.read(&chunk), Err(chunk_store::Error::Corrupt(_))), "{:?}", cs.read(&chunk).map(|b| b.len()));
+        let (counts, finds) = scrub_all(&cs, &roots);
+        assert_eq!(finds.len(), 1, "{finds:?}");
+        match &finds[0] {
+            ScrubFind::Bad { id, error: chunk_store::Error::Corrupt(_) } => assert_eq!(*id, chunk),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(counts, ScrubCounts { values: before.values, objects: before.objects - 1 });
+        assert_eq!(tmp_entries(dir.path()), 0, "the temp files are removed");
+    }
+
+    /// A root that is not in the store: one `Walk` find with its key; the
+    /// other roots are still read.
+    #[test]
+    fn scrub_a_missing_root_is_a_walk_find_and_the_rest_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let cs = open(dir.path());
+        let (roots, _) = build(&cs);
+        let (want, _) = scrub_all(&cs, &roots);
+        let missing = ObjectKey::example(9);
+        let with = [&roots[..1], &[missing], &roots[1..]].concat();
+        let (counts, finds) = scrub_all(&cs, &with);
+        assert_eq!(finds.len(), 1, "{finds:?}");
+        match &finds[0] {
+            ScrubFind::Walk { key, .. } => assert_eq!(*key, missing),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(counts, want);
+        assert_eq!(tmp_entries(dir.path()), 0, "the temp files are removed");
+    }
 }

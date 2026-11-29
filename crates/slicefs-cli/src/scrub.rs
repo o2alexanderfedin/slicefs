@@ -219,17 +219,17 @@ impl Findings {
         }
     }
 
-    /// True if `id` is in the bad set. The entry `seq` (path `path` under
-    /// `label`) is recorded as a use of it once.
-    fn note(&mut self, id: &ObjectId, seq: u64, label: RootLabel, path: &str) -> bool {
+    /// True if `id` is in the bad set. The entry `at` is recorded as a use
+    /// of it once.
+    fn note(&mut self, id: &ObjectId, at: Entry<'_>) -> bool {
         let Some(b) = self.bad.get_mut(id) else {
             return false;
         };
-        if b.last_use != seq {
-            b.last_use = seq;
+        if b.last_use != at.seq {
+            b.last_use = at.seq;
             b.files_total += 1;
             if self.recorded < PATH_CAP {
-                b.files.push(FileUse { root: label.root, version: label.version, path: path.to_string() });
+                b.files.push(FileUse { root: at.label.root, version: at.label.version, path: at.path.to_string() });
                 self.recorded += 1;
             } else {
                 self.truncated = true;
@@ -412,6 +412,22 @@ pub fn run_scrub(store_path: &Path, json: bool) -> Result<(), Box<dyn std::error
     }
 }
 
+/// One entry (not a directory) of the path pass: its root, its path, and
+/// its number in the pass (an entry counts once per bad object).
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+    label: RootLabel,
+    path: &'a str,
+    seq: u64,
+}
+
+impl Entry<'_> {
+    /// `<root>: <path>`, for an error line.
+    fn text(&self) -> String {
+        format!("{}: {}", self.label.text(), self.path)
+    }
+}
+
 /// One directory on the path of the walk of the path pass, with the rest
 /// of its current batch of entries.
 struct Frame {
@@ -472,7 +488,8 @@ fn path_pass(
                 stack.push(Frame::new(ino, path));
             } else {
                 *seq += 1;
-                found |= check_entry(&meta, cs, label, &path, ino, *seq, findings, errors);
+                let at = Entry { label, path: &path, seq: *seq };
+                found |= check_entry(&meta, cs, ino, at, findings, errors);
             }
             continue;
         }
@@ -509,60 +526,49 @@ fn path_pass(
 /// The walk of the value `v` (`for_each_file_object`): each object is
 /// tested against the bad set. Returns whether one was bad, and the walk
 /// result.
-fn walk_value(
-    cs: &ChunkStore,
-    v: &ObjectKey,
-    seq: u64,
-    label: RootLabel,
-    path: &str,
-    findings: &mut Findings,
-) -> (bool, chunk_store::Result<()>) {
+fn walk_value(cs: &ChunkStore, v: &ObjectKey, at: Entry<'_>, findings: &mut Findings) -> (bool, chunk_store::Result<()>) {
     let mut hit = false;
     let walked = chunk_store::file::for_each_file_object(cs, to_id(v), |id| {
-        hit |= findings.note(&id, seq, label, path);
+        hit |= findings.note(&id, at);
     });
     (hit, walked)
 }
 
-/// Test the objects of the entry `ino` at `path` (its manifest, then each
-/// content of it) against the bad set. A walk error after a bad object of
-/// the same walk is that object's damage; any other read error is a line
-/// of `errors`. True if the entry has a find.
-#[allow(clippy::too_many_arguments)]
+/// Test the objects of the entry `ino` (its manifest, then each content
+/// of it) against the bad set. A walk error after a bad object of the same
+/// walk is that object's damage; any other read error is a line of
+/// `errors`. True if the entry has a find.
 fn check_entry(
     meta: &DictMetadataStore,
     cs: &ChunkStore,
-    label: RootLabel,
-    path: &str,
     ino: InodeId,
-    seq: u64,
+    at: Entry<'_>,
     findings: &mut Findings,
     errors: &mut Vec<String>,
 ) -> bool {
-    let at = || format!("{}: {path}", label.text());
     let digest = match meta.manifest_of(ino) {
         Ok(Some(d)) => d,
         Ok(None) => return false,
         Err(e) => {
-            errors.push(format!("{}: manifest: {e}", at()));
+            errors.push(format!("{}: manifest: {e}", at.text()));
             return true;
         }
     };
-    let (digest_hit, walked) = walk_value(cs, &digest, seq, label, path, findings);
+    let (digest_hit, walked) = walk_value(cs, &digest, at, findings);
     let mut found = digest_hit;
     if let Err(e) = walked
         && !digest_hit
     {
-        errors.push(format!("{}: manifest {}: {e}", at(), &digest.to_hex()[..16]));
+        errors.push(format!("{}: manifest {}: {e}", at.text(), &digest.to_hex()[..16]));
         found = true;
     }
     let listed = meta.for_each_manifest_entry(&digest, &mut |k| {
-        let (hit, walked) = walk_value(cs, &k, seq, label, path, findings);
+        let (hit, walked) = walk_value(cs, &k, at, findings);
         found |= hit;
         if let Err(e) = walked
             && !hit
         {
-            errors.push(format!("{}: file content {}: {e}", at(), &k.to_hex()[..16]));
+            errors.push(format!("{}: file content {}: {e}", at.text(), &k.to_hex()[..16]));
             found = true;
         }
         Ok(())
@@ -570,7 +576,7 @@ fn check_entry(
     if let Err(e) = listed
         && !digest_hit
     {
-        errors.push(format!("{}: manifest {}: {e}", at(), &digest.to_hex()[..16]));
+        errors.push(format!("{}: manifest {}: {e}", at.text(), &digest.to_hex()[..16]));
         found = true;
     }
     found
