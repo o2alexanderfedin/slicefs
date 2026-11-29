@@ -158,3 +158,77 @@ fn shared_chunk_damage_lists_the_paths_of_each_snapshot() {
     assert_eq!(v["roots_verified"], 2, "{stdout}");
     assert_eq!(v["bad_objects"], 1, "{stdout}");
 }
+
+/// Output, [Exit codes]: a folder with no store exits 2; with `--json`,
+/// stderr is a JSON error.
+#[test]
+fn no_store_exits_2() {
+    let dir = TempDir::new().unwrap();
+    let out = scrub(dir.path(), false);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("store not found"), "{err}");
+
+    let out = scrub(dir.path(), true);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.starts_with("{\"error\""), "{err}");
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+}
+
+/// Output, [Exit codes]: a legacy store (a `dictionary.bin`) exits 2.
+#[test]
+fn legacy_store_exits_2() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("dictionary.bin"), b"").unwrap();
+    let out = scrub(dir.path(), false);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("legacy"), "{err}");
+}
+
+/// Tests, [Shared chunk]: a clean store exits 0, and the JSON says clean.
+#[test]
+fn clean_store_json_exits_0() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.bin"), data(41, 64 << 10)).unwrap();
+    let store = dir.path().join("store");
+    run_seed(&store, &src, None).unwrap();
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(v["status"], "clean", "{stdout}");
+    assert_eq!(v["damaged"], serde_json::json!([]), "{stdout}");
+    assert_eq!(v["bad_objects"], 0, "{stdout}");
+    assert_eq!(v["damaged_truncated"], false, "{stdout}");
+    assert_eq!(v["errors"], serde_json::json!([]), "{stdout}");
+}
+
+/// Docs, [Docs]: `scrub --help` has the summary line and the exit status
+/// block of `SCRUB_EXIT_HELP`.
+#[test]
+fn scrub_help_has_the_exit_status_block() {
+    let out = slicefs(&["scrub".as_ref(), "--help".as_ref()]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    // clap can drop the period at the end of the summary line.
+    assert!(stdout.contains("Check every stored object and list the files that a bad object damages"), "{stdout}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    for want in slicefs_cli::cli::SCRUB_EXIT_HELP.lines() {
+        assert!(lines.contains(&want), "{want:?}: {stdout}");
+    }
+    for line in slicefs_cli::cli::SCRUB_EXIT_HELP.lines() {
+        assert!(line.len() < 80 && !line.contains('\t'), "{line:?}");
+    }
+    // One line per option (clap drops the period at the end).
+    assert!(stdout.contains("Path to the SliceFS block store directory"), "{stdout}");
+    assert!(stdout.contains("--json"), "{stdout}");
+    // `-h` shows the block too.
+    let out = slicefs(&["scrub".as_ref(), "-h".as_ref()]);
+    let short = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{short}");
+    assert!(short.contains(slicefs_cli::cli::SCRUB_EXIT_HELP), "{short}");
+}
