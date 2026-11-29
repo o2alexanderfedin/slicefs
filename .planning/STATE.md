@@ -3,9 +3,9 @@ gsd_state_version: "1.0"
 milestone: v2.3
 milestone_name: Prolly Metadata & Robustness
 current_phase: 30
-current_phase_name: Limits page
+current_phase_name: Limits page (done)
 status: planning
-stopped_at: Phase 29 complete, ready to plan Phase 30
+stopped_at: Phase 30 complete, ready for the milestone audit
 last_updated: "2026-11-28T10:58:12.919Z"
 last_activity: 2026-11-28
 last_activity_desc: Phase 27 (migration) deferred by the owner; next is Phase 28
@@ -25,14 +25,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-27)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 30 — Limits page
+**Current focus:** milestone v2.3 audit
 
 ## Current Position
 
-Phase: 30 — Limits page
-Plan: Not started
-Status: Ready to plan
-Last activity: 2026-11-29 — Phase 29 done (scrub damage report); CRSH-02 passed on GitHub; CRSH-03 (2-hour soak) open
+Phase: 30 — Limits page (done)
+Plan: 30-01 done
+Status: All phases done; ready for the milestone audit
+Last activity: 2026-11-29 — Phase 30 done (limits page); open: CRSH-03 (2-hour soak, by hand after crash.yml is on main)
 
 Progress: [███░░░░░░░] 33%
 
