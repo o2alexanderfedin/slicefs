@@ -10,6 +10,8 @@ name: Crash tests
 # - on a push to main or to a branch named ci/<anything> (a ci/ branch also
 #   starts macos-mounts.yml), but not for a change of only .planning/ or
 #   Markdown files: the kill and the stop job, 50 rounds each;
+#   a push that only creates a ci/ branch can start nothing: push one more
+#   commit with a change outside .planning/ and Markdown files to it;
 # - each night: GitHub runs a schedule only from the copy of this file on the
 #   default branch (main). That run checks out develop and runs the kill and
 #   the stop job, 50 rounds each;
