@@ -7,13 +7,24 @@
 //! - `gc`       — run offline garbage collection
 //! - `snapshot` — create, list, and switch snapshots
 //! - `stats`    — show store statistics (dedup ratio, block counts, etc.)
-//! - `scrub`    — verify integrity of all stored blocks by re-hashing
+//! - `scrub`    — check every stored object and list the files that a bad
+//!   object damages
 
 use std::path::PathBuf;
 
 use chunk_store::ChunkProfile;
 use crate::content::SaltOpt;
 use clap::{Parser, Subcommand};
+
+/// The exit status block of `slicefs scrub --help` (clap prints it as is,
+/// after the options). `docs/user/scrub.md` has the same block.
+pub const SCRUB_EXIT_HELP: &str = "\
+Exit status:
+  0    the store is clean
+  1    damage found: a bad object, or a metadata node that cannot be read
+  2    scrub could not run: no store, a legacy store, a refused header,
+       segments that do not load, or no temp folder in <store>/gc-tmp
+  101  an internal error (a panic); Rust prints the cause";
 
 /// SliceFS deduplicating filesystem
 #[derive(Parser, Debug)]
@@ -235,9 +246,13 @@ pub enum Cmd {
         store: PathBuf,
     },
 
-    /// Verify integrity of all stored blocks by re-hashing content.
+    /// Check every stored object and list the files that a bad object damages.
     ///
-    /// Exits 0 on a clean store, non-zero if any corruption is detected.
+    /// It reads each object of the live root and of each snapshot once and
+    /// checks its CRC and its hash. When it finds damage, it walks the
+    /// directories again and prints the paths that use each bad object. On a
+    /// mounted store, writes that are not committed yet are not checked.
+    #[command(after_help = SCRUB_EXIT_HELP)]
     Scrub {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
