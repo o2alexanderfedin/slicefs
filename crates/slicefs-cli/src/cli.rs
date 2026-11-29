@@ -70,7 +70,7 @@ pub enum Cmd {
         /// After a crash with no fsync, flush-on-fsync and periodic can lose up
         /// to the last 4 MiB of records, and a file can come back shorter: a
         /// correct first part of the data that was written.
-        #[arg(long, value_name = "STRATEGY")]
+        #[arg(long, value_name = "STRATEGY", value_parser = ["per-op", "flush-on-fsync", "periodic", "no-wal"])]
         wal_strategy: Option<String>,
         /// Mount a specific snapshot read-only (by version number or name).
         #[arg(long)]
@@ -86,7 +86,11 @@ pub enum Cmd {
         #[arg(long, default_value_t = false)]
         force: bool,
         /// Commit metadata every SECS seconds while mounted, when something
-        /// changed (0 = only at unmount). A crash loses at most about this much.
+        /// changed (0 = only at unmount). A commit also syncs the write log.
+        /// With per-op (the default), a crash of the daemon loses no
+        /// completed request; a power loss can lose the changes of about the
+        /// last SECS seconds that no fsync synced. With no-wal, a crash of
+        /// the daemon can also lose that much.
         #[arg(long, value_name = "SECS", default_value_t = crate::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS)]
         commit_interval: u64,
         /// GC the stored objects while mounted: at most every SECS seconds,
@@ -302,11 +306,34 @@ pub enum SnapshotAction {
         /// Snapshot version number or name to switch to.
         version_or_name: String,
     },
+    /// Delete a snapshot. The store must be unmounted.
+    ///
+    /// Only the snapshot record goes; the next `slicefs gc` (or the online GC
+    /// of a mount) frees the objects that no other root uses. The live tree
+    /// and the other snapshots do not change. A crash leaves the snapshot
+    /// present or deleted, never half.
+    Delete {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// Snapshot version number or name to delete.
+        version_or_name: String,
+    },
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mount_refuses_an_unknown_wal_strategy() {
+        for good in ["per-op", "flush-on-fsync", "periodic", "no-wal"] {
+            assert!(Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--wal-strategy", good]).is_ok(), "{good}");
+        }
+        for bad in ["perop", "FLUSH-ON-FSYNC", ""] {
+            let err = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--wal-strategy", bad]).err().expect(bad);
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{bad}");
+        }
+    }
 
     #[test]
     fn test_mount_basic() {

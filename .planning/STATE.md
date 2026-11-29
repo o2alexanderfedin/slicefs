@@ -32,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-11-27)
 Phase: 30 — Limits page (done)
 Plan: 30-01 done
 Status: All phases done; ready for the milestone audit
-Last activity: 2026-11-29 — Phase 30 done (limits page); open: CRSH-03 (2-hour soak, by hand after crash.yml is on main)
+Last activity: 2026-11-29 — audit passed; the 8 audit debt items fixed (PR #222), 2-hour soak PASS (CRSH-03 complete); ready for milestone complete (owner decides)
 
 Progress: [███░░░░░░░] 33%
 

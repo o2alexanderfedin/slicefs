@@ -1079,9 +1079,10 @@ fn a_cold_open_reads_no_entry_page() {
     let run_bytes = mem.bytes_read(Kind::Run);
     assert!(run_bytes * 20 < entry_bytes, "{run_bytes} bytes read of runs with {entry_bytes} entry bytes");
     assert!(run_bytes >= info.filter_bytes + info.fence_bytes, "{run_bytes} < filters and fences {info:?}");
-    let above = packs.iter().filter(|&&n| n >= info.hwm_pack).count() as u64;
-    assert_eq!(mem.reads(Kind::Idx), above, "only the .idx of the packs at or above the hwm {info:?}");
-    assert!(above < packs.len() as u64, "some packs are below the hwm");
+    let mut above: Vec<u64> = packs.iter().copied().filter(|&n| n >= info.hwm_pack).collect();
+    above.sort_unstable();
+    assert_eq!(mem.files_read(Kind::Idx), above, "only the .idx of the packs at or above the hwm {info:?}");
+    assert!(above.len() < packs.len(), "some packs are below the hwm");
     assert_eq!(mem.reads(Kind::Manifest), 1);
 }
 

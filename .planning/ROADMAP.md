@@ -351,7 +351,7 @@ Plans:
 - [x] 28-05-PLAN.md — `crash.yml` (dispatch, main, `ci/**`, nightly on develop) and the "Crash tests" doc section; no change of the tested code (wave 5)
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [-] 28-06-PLAN.md — DEFERRED (owner, 2026-11-28: not worth hours of session time now; `crash.yml` runs the 50-round runs, the soak runs by hand once `crash.yml` is on main) — The long runs once each on the final code (50 kill rounds, 50 stop rounds, 2-hour soak), their logs, measured times in CI and the doc, phase gate (wave 6)
+- [x] 28-06-PLAN.md — done in CI, not as a local plan: 50 kill and 50 stop rounds (run 46230116484), 2-hour soak (run 46304713880, on a `ci/soak/` branch) — The long runs once each on the final code (50 kill rounds, 50 stop rounds, 2-hour soak), their logs, measured times in CI and the doc, phase gate (wave 6)
 
 ### Phase 29: Scrub damage report
 

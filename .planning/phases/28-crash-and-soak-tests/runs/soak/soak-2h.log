@@ -1,0 +1,106 @@
+crash-host: mode=soak seed=3816872e6dfa2a84 out=/home/runner/work/_temp/crash-out container=slicefs-crash-3816872e6dfa2a84-soak
+crash-test mode=soak base_seed=3816872e6dfa2a84 soak_secs=7200 cycle_secs=600 cycles=12 cap_mib=512 procs=4 rate_kib=1024 build=release rev=24406c55d2d4b3ca63ee9fe1627867b71125b98c code=f09da7a4934ab007fde3b7704230dd49e0d57e68 dirty=no
+env kernel=7.0.0-1020-azure cpus=4 workers=2(default) commit_interval=default gc_interval=default
+format: slicefs-store 8 (store header with feature flags, prolly metadata maps)
+LOAD STARTED cycle=1 seed=a65715a773110f46
+check p0: pass k=9659 lo=9658 hi=9659 ops=9659
+check p1: pass k=8955 lo=8953 hi=8955 ops=8955
+check p2: pass k=9685 lo=9681 hi=9685 ops=9685
+check p3: pass k=8186 lo=8184 hi=8186 ops=8186
+steps cycle=1 stop_ms=756 check_ms=214 unmount_ms=22 scrub_ms=56 stats_ms=14
+cycle 1/12 seed=a65715a773110f46 ops=9659,8955,9685,8186 check=pass commits=20 gcs=9 scrub=clean stats=ok vmhwm_mib=76 store_mib=241 time=601s result=PASS
+LOAD STARTED cycle=2 seed=18deaeaf4baefece
+check p0: pass k=11057 lo=11054 hi=11057 ops=11057
+check p1: pass k=10638 lo=10637 hi=10638 ops=10638
+check p2: pass k=9537 lo=9533 hi=9537 ops=9537
+check p3: pass k=10862 lo=10850 hi=10862 ops=10862
+steps cycle=2 stop_ms=755 check_ms=201 unmount_ms=42 scrub_ms=52 stats_ms=14
+cycle 2/12 seed=18deaeaf4baefece ops=11057,10638,9537,10862 check=pass commits=20 gcs=9 scrub=clean stats=ok vmhwm_mib=82 store_mib=326 time=601s result=PASS
+LOAD STARTED cycle=3 seed=b7014a7282042965
+check p0: pass k=9158 lo=9148 hi=9158 ops=9158
+check p1: pass k=10315 lo=10308 hi=10315 ops=10315
+check p2: pass k=10928 lo=10926 hi=10928 ops=10928
+check p3: pass k=10706 lo=10693 hi=10706 ops=10706
+steps cycle=3 stop_ms=1259 check_ms=213 unmount_ms=22 scrub_ms=56 stats_ms=13
+cycle 3/12 seed=b7014a7282042965 ops=9158,10315,10928,10706 check=pass commits=19 gcs=9 scrub=clean stats=ok vmhwm_mib=80 store_mib=256 time=602s result=PASS
+LOAD STARTED cycle=4 seed=ea91a0d8c2660125
+check p0: pass k=9445 lo=9439 hi=9445 ops=9445
+check p1: pass k=10500 lo=10494 hi=10500 ops=10500
+check p2: pass k=8839 lo=8832 hi=8839 ops=8839
+check p3: pass k=10526 lo=10524 hi=10526 ops=10526
+steps cycle=4 stop_ms=1007 check_ms=185 unmount_ms=22 scrub_ms=44 stats_ms=13
+cycle 4/12 seed=ea91a0d8c2660125 ops=9445,10500,8839,10526 check=pass commits=20 gcs=9 scrub=clean stats=ok vmhwm_mib=86 store_mib=440 time=601s result=PASS
+LOAD STARTED cycle=5 seed=779c49d6264d957d
+check p0: pass k=8677 lo=8670 hi=8677 ops=8677
+check p1: pass k=9653 lo=9651 hi=9653 ops=9653
+check p2: pass k=9700 lo=9697 hi=9700 ops=9700
+check p3: pass k=11066 lo=11059 hi=11066 ops=11066
+steps cycle=5 stop_ms=2264 check_ms=216 unmount_ms=70 scrub_ms=61 stats_ms=15
+cycle 5/12 seed=779c49d6264d957d ops=8677,9653,9700,11066 check=pass commits=20 gcs=9 scrub=clean stats=ok vmhwm_mib=84 store_mib=253 time=604s result=PASS
+LOAD STARTED cycle=6 seed=2b016889cb02197e
+check p0: pass k=9126 lo=9125 hi=9126 ops=9126
+check p1: pass k=10348 lo=10347 hi=10348 ops=10348
+check p2: pass k=10334 lo=10332 hi=10334 ops=10334
+check p3: pass k=9296 lo=9295 hi=9296 ops=9296
+steps cycle=6 stop_ms=1510 check_ms=190 unmount_ms=41 scrub_ms=51 stats_ms=14
+cycle 6/12 seed=2b016889cb02197e ops=9126,10348,10334,9296 check=pass commits=20 gcs=9 scrub=clean stats=ok vmhwm_mib=81 store_mib=250 time=602s result=PASS
+LOAD STARTED cycle=7 seed=3299757a8c2e8031
+check p0: pass k=9179 lo=9178 hi=9179 ops=9179
+check p1: pass k=10599 lo=10596 hi=10599 ops=10599
+check p2: pass k=9770 lo=9767 hi=9770 ops=9770
+check p3: pass k=9509 lo=9502 hi=9509 ops=9509
+steps cycle=7 stop_ms=1510 check_ms=216 unmount_ms=46 scrub_ms=58 stats_ms=15
+cycle 7/12 seed=3299757a8c2e8031 ops=9179,10599,9770,9509 check=pass commits=20 gcs=9 scrub=clean stats=ok vmhwm_mib=88 store_mib=255 time=603s result=PASS
+LOAD STARTED cycle=8 seed=035e0f7f3e3e8a7f
+check p0: pass k=9848 lo=9846 hi=9848 ops=9848
+check p1: pass k=9983 lo=9982 hi=9983 ops=9983
+check p2: pass k=8226 lo=8223 hi=8226 ops=8226
+check p3: pass k=10744 lo=10741 hi=10744 ops=10744
+steps cycle=8 stop_ms=2515 check_ms=207 unmount_ms=45 scrub_ms=44 stats_ms=4
+cycle 8/12 seed=035e0f7f3e3e8a7f ops=9848,9983,8226,10744 check=pass commits=20 gcs=10 scrub=clean stats=ok vmhwm_mib=81 store_mib=57 time=604s result=PASS
+LOAD STARTED cycle=9 seed=a56ac96c7a69aca5
+check p0: pass k=9786 lo=9785 hi=9786 ops=9786
+check p1: pass k=10327 lo=10322 hi=10327 ops=10327
+check p2: pass k=9564 lo=9560 hi=9564 ops=9564
+check p3: pass k=11049 lo=11046 hi=11049 ops=11049
+steps cycle=9 stop_ms=3521 check_ms=202 unmount_ms=44 scrub_ms=51 stats_ms=13
+cycle 9/12 seed=a56ac96c7a69aca5 ops=9786,10327,9564,11049 check=pass commits=20 gcs=9 scrub=clean stats=ok vmhwm_mib=68 store_mib=260 time=604s result=PASS
+LOAD STARTED cycle=10 seed=b6835f95344fa8a2
+check p0: pass k=10267 lo=10261 hi=10267 ops=10267
+check p1: pass k=10214 lo=10209 hi=10214 ops=10214
+check p2: pass k=9493 lo=9487 hi=9493 ops=9493
+check p3: pass k=10277 lo=10276 hi=10277 ops=10277
+steps cycle=10 stop_ms=1008 check_ms=206 unmount_ms=44 scrub_ms=50 stats_ms=15
+cycle 10/12 seed=b6835f95344fa8a2 ops=10267,10214,9493,10277 check=pass commits=19 gcs=9 scrub=clean stats=ok vmhwm_mib=80 store_mib=256 time=602s result=PASS
+LOAD STARTED cycle=11 seed=58e4bbf8a5bf63cc
+check p0: pass k=10819 lo=10813 hi=10819 ops=10819
+check p1: pass k=10444 lo=10442 hi=10444 ops=10444
+check p2: pass k=10127 lo=10126 hi=10127 ops=10127
+check p3: pass k=9676 lo=9667 hi=9676 ops=9676
+steps cycle=11 stop_ms=2263 check_ms=201 unmount_ms=66 scrub_ms=58 stats_ms=15
+cycle 11/12 seed=58e4bbf8a5bf63cc ops=10819,10444,10127,9676 check=pass commits=19 gcs=9 scrub=clean stats=ok vmhwm_mib=81 store_mib=267 time=602s result=PASS
+LOAD STARTED cycle=12 seed=dd4ec181ef0ed831
+check p0: pass k=9519 lo=9516 hi=9519 ops=9519
+check p1: pass k=9804 lo=9803 hi=9804 ops=9804
+check p2: pass k=10730 lo=10728 hi=10730 ops=10730
+check p3: pass k=9923 lo=9920 hi=9923 ops=9923
+steps cycle=12 stop_ms=3520 check_ms=200 unmount_ms=66 scrub_ms=53 stats_ms=15
+cycle 12/12 seed=dd4ec181ef0ed831 ops=9519,9804,10730,9923 check=pass commits=19 gcs=9 scrub=clean stats=ok vmhwm_mib=82 store_mib=261 time=605s result=PASS
+vmhwm cycles=76,82,80,86,84,81,88,81,68,80,81,82 first=76 last=82 max=88 cap=512
+stats: SliceFS Store Statistics
+stats: ========================
+stats: Logical bytes    : 90.73 MiB (95132454 bytes)
+stats: Unique content   : 90.73 MiB (95132454 bytes) (each distinct file content once)
+stats: CAS bytes        : 274.89 MiB (288238328 bytes) (packs/, apparent size)
+stats: CAS on disk      : 260.23 MiB (272867328 bytes) (packs/, allocated blocks)
+stats: Host disk used   : 260.50 MiB (273149952 bytes) (whole store, allocated blocks)
+stats: File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+stats: Overall ratio    : 0.33x (logical / CAS bytes; block dedup and format cost included)
+stats: Content sharing  : 99 unique, 0 shared by 2, 0 shared by 3+
+stats: Snapshot count   : 0
+stats: Mounted          : no
+stats: Store format     : 8
+stats: Chunk profile    : 4/8/32 KiB
+stats: Feature flags    : none
+stats: Access           : read-write
+RESULT soak: PASS cycles=12 time=7231s
