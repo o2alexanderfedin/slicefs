@@ -2,10 +2,10 @@
 gsd_state_version: "1.0"
 milestone: v2.3
 milestone_name: Prolly Metadata & Robustness
-current_phase: 29
-current_phase_name: Scrub damage report
+current_phase: 30
+current_phase_name: Limits page
 status: planning
-stopped_at: Phase 28 complete (long runs moved to CI), ready to plan Phase 29
+stopped_at: Phase 29 complete, ready to plan Phase 30
 last_updated: "2026-11-28T10:58:12.919Z"
 last_activity: 2026-11-28
 last_activity_desc: Phase 27 (migration) deferred by the owner; next is Phase 28
@@ -25,14 +25,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-27)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 29 — Scrub damage report
+**Current focus:** Phase 30 — Limits page
 
 ## Current Position
 
-Phase: 29 — Scrub damage report
+Phase: 30 — Limits page
 Plan: Not started
 Status: Ready to plan
-Last activity: 2026-11-28 — Phase 28 done (plans 28-01..05); 28-06 long runs deferred to CI by the owner; CRSH-02/03 open until those runs pass
+Last activity: 2026-11-29 — Phase 29 done (scrub damage report); CRSH-02 passed on GitHub; CRSH-03 (2-hour soak) open
 
 Progress: [███░░░░░░░] 33%
 
