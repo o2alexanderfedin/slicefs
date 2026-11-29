@@ -1501,6 +1501,24 @@ impl DictMetadataStore {
         }
     }
 
+    /// The manifest digest of `ino`, if it has one: the overlay, else a
+    /// read of the manifest tree. As [`Self::manifest_digest`], but a read
+    /// error is returned, not logged (scrub reports it).
+    pub fn manifest_of(&self, ino: InodeId) -> Result<Option<ObjectKey>, MetaError> {
+        self.manifest.read(&self.trees, &ino)
+    }
+
+    /// Call `f` with each content key of the manifest node `digest`, in
+    /// order. The node is read in windows of whole entries, never as a
+    /// list, so RAM does not grow with the entry count.
+    pub fn for_each_manifest_entry(
+        &self,
+        digest: &ObjectKey,
+        f: &mut dyn FnMut(ObjectKey) -> Result<(), MetaError>,
+    ) -> Result<(), MetaError> {
+        for_each_manifest_key(&self.cs, digest, f)
+    }
+
     /// The entries of the manifest node `digest` (a node read, no lock of
     /// this store held across it).
     pub fn manifest_entries(&self, digest: &ObjectKey) -> Result<Vec<ObjectKey>, MetaError> {

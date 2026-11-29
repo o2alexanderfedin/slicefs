@@ -1,27 +1,47 @@
-//! `scrub` subcommand — verify integrity of all stored roots in a SliceFS store.
+//! `scrub` subcommand: verify every stored object of a SliceFS store, and
+//! name the files that a bad object damages.
 //!
 //! ## Usage
 //!
 //! ```text
 //! slicefs scrub <store>
-//! slicefs scrub <store> --json
+//! slicefs --json scrub <store>
 //! ```
 //!
-//! ## How integrity verification works
+//! ## How the check works
 //!
-//! Metadata: each live root node is read with `get_node` (a failure names its
-//! cause: missing, damaged, unknown hash, or I/O). Reading a root checks only
-//! that node; the other metadata nodes (maps, inodes, manifests) are read and
-//! checked in the next step, which loads them to reach the file content.
+//! 1. Root nodes: each root (the live root and each snapshot) is read with
+//!    `get_node`. A failure names its cause: missing, damaged, unknown
+//!    hash, or I/O.
+//! 2. Verify pass (`metadata::gc::scrub_objects`, the walk of the GC
+//!    mark): the file values of every root go through one external sorter,
+//!    the object IDs of their walks (manifest nodes and chunks) through a
+//!    second one, and each unique object is read once. The read checks the
+//!    record CRC and the hash that the tag of the ID names (objects of an
+//!    older write hash are checked too). The nodes of the metadata trees
+//!    are checked as the walk reads them. Each object that a read refuses
+//!    goes to the bad set.
+//! 3. Path pass, only when step 2 found damage: a depth-first walk of the
+//!    directories of the live root. For each entry that is not a directory,
+//!    the objects of its manifest and of its contents are tested against
+//!    the bad set, and each bad object that the entry uses gets its path.
+//!    Each name of a hard-linked file is its own path.
+//! 4. The live root is loaded again, and its saturated refcounts are
+//!    counted.
 //!
-//! File content: every object (manifest nodes and chunks) of every file
-//! under each root is read from the chunk store; each read checks the record
-//! CRC and the hash of the decoded bytes, with the hash that the tag of the
-//! object's ID names (objects of an older write hash are checked too).
+//! ## Memory
 //!
-//! Additionally, the current committed root is verified by reloading the full
-//! `DictMetadataStore` from that root — exercising all inode/directory/manifest
-//! deserialization paths.
+//! It does not grow with the object, file or root count: the two sorters
+//! (each spills to `<store>/gc-tmp/<pid>-<n>` above its RAM part, and
+//! removes it at the end), one node path of each walk, one batch of at most
+//! [`DIR_BATCH`] names per directory level of the path that is walked, a
+//! node cache of [`NODE_CACHE`] bytes, and the report: at most [`BAD_CAP`]
+//! bad objects and [`PATH_CAP`] file entries. Above a cap, scrub counts but
+//! does not record, and the report says that the list is cut.
+//!
+//! ## Exit status (main.rs)
+//!
+//! 0: clean. 1: damage found ([`DamageFound`]). 2: scrub could not run.
 //!
 //! ## Online stores (mounted)
 //!
@@ -29,21 +49,42 @@
 //! write-ahead segment is not included in closed segments, so in-flight data
 //! is not covered by this scan.
 
+use std::collections::BTreeMap;
+use std::fmt;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use metadata::store_io::NodeRead;
-use serde::Serialize;
-
+use chunk_store::{ChunkStore, ObjectId};
+use metadata::gc::{scrub_objects, ScrubFind};
 use metadata::segment::load_store_from_segments;
 use metadata::store::DictMetadataStore;
-use metadata::store_io::StoreIo;
+use metadata::store_io::{to_id, NodeRead, StoreIo};
+use serde::Serialize;
+use slicefs_traits::key::ObjectKey;
+use slicefs_traits::metadata::{InodeId, MetadataStore};
 
-/// Scrub report for the entire store.
+/// Bad objects that the report records; above it, scrub only counts them.
+pub const BAD_CAP: usize = 10_000;
+/// File entries that the report records in total (all bad objects); above
+/// it, scrub only counts them (`files_total`).
+pub const PATH_CAP: usize = 10_000;
+/// Entries of one directory read at a time by the path pass.
+pub const DIR_BATCH: usize = 1024;
+/// Bytes of the node cache of the path pass and of step 4.
+pub const NODE_CACHE: usize = 4 << 20;
+/// The type byte of a directory entry that is a directory (`DT_DIR`).
+const DT_DIR: u8 = 4;
+
+/// Scrub report for the entire store (the JSON of `--json` is this struct).
 #[derive(Debug, Serialize)]
 pub struct ScrubReport {
     pub roots_verified: usize,
+    /// The roots (the live root and the snapshots) with at least one find:
+    /// a root node that cannot be read, a walk of that root that stopped,
+    /// or a damaged path under it.
     pub corrupted_roots: usize,
+    /// `clean` or `damaged`.
     pub status: String,
     pub mounted: bool,
     pub errors: Vec<String>,
@@ -52,13 +93,171 @@ pub struct ScrubReport {
     /// Saturated blocks are *immortal* — they will never be garbage-collected.
     /// A non-zero value here is a warning: storage may accumulate unreclaimable blocks.
     pub saturated_blocks: usize,
+    /// The unique objects read with no error.
+    pub objects_verified: u64,
+    /// The bad objects found (also those above [`BAD_CAP`]).
+    pub bad_objects: u64,
+    /// The recorded bad objects, sorted by object ID.
+    pub damaged: Vec<Damaged>,
+    /// True if a cap cut `damaged` or a `files` list.
+    pub damaged_truncated: bool,
 }
 
-/// Run the `scrub` subcommand.
-///
-/// Returns `Ok(())` if no corruption is found. Returns `Err(...)` if any
-/// unresolvable roots are detected (causes a non-zero exit code via main.rs).
-pub fn run_scrub(store_path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+impl ScrubReport {
+    /// No bad object, no error, no damaged entry.
+    pub fn is_clean(&self) -> bool {
+        self.bad_objects == 0 && self.errors.is_empty() && self.damaged.is_empty()
+    }
+}
+
+/// One bad object of the report and the files that use it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Damaged {
+    /// The full hex ID of the object.
+    pub object: Option<String>,
+    /// `missing`, `damaged`, `unknown hash` or `I/O`.
+    pub error: &'static str,
+    /// The error text.
+    pub detail: String,
+    /// The recorded uses (at most [`PATH_CAP`] in the whole report).
+    pub files: Vec<FileUse>,
+    /// All uses found, also those not recorded.
+    pub files_total: u64,
+}
+
+/// One path that uses a bad object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FileUse {
+    /// `live` or `snapshot`.
+    pub root: &'static str,
+    /// The snapshot version; `null` for `live`.
+    pub version: Option<u64>,
+    /// The path from the root directory, starting with `/`.
+    pub path: String,
+}
+
+impl FileUse {
+    /// `live` or `snapshot <version>`.
+    fn root_text(&self) -> String {
+        RootLabel { root: self.root, version: self.version }.text()
+    }
+}
+
+/// The error of [`run_scrub`] when the report is not clean: `main.rs`
+/// maps it to exit status 1 (every other error is exit status 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DamageFound {
+    pub bad_objects: u64,
+    pub errors: usize,
+}
+
+impl fmt::Display for DamageFound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "scrub found damage: {} bad object(s), {} error(s)", self.bad_objects, self.errors)
+    }
+}
+
+impl std::error::Error for DamageFound {}
+
+/// A root of the store, as the report names it.
+#[derive(Clone, Copy, Debug)]
+struct RootLabel {
+    root: &'static str,
+    version: Option<u64>,
+}
+
+const LIVE: RootLabel = RootLabel { root: "live", version: None };
+
+impl RootLabel {
+    fn text(self) -> String {
+        match self.version {
+            Some(v) => format!("{} {v}", self.root),
+            None => self.root.to_string(),
+        }
+    }
+}
+
+/// The kind of a read error, for the report.
+fn kind_of(e: &chunk_store::Error) -> &'static str {
+    match e {
+        chunk_store::Error::Missing(_) => "missing",
+        chunk_store::Error::Corrupt(_) | chunk_store::Error::TooLarge(_) => "damaged",
+        chunk_store::Error::UnknownHash(_) => "unknown hash",
+        chunk_store::Error::Io(_) => "I/O",
+    }
+}
+
+/// A recorded bad object.
+struct BadEntry {
+    kind: &'static str,
+    detail: String,
+    files: Vec<FileUse>,
+    files_total: u64,
+    /// The last entry of the path pass that used it (0: none), so that an
+    /// entry counts once per object.
+    last_use: u64,
+}
+
+/// The bad set and the counts of the report. The only state that grows,
+/// and it has caps.
+#[derive(Default)]
+struct Findings {
+    bad: BTreeMap<ObjectId, BadEntry>,
+    bad_objects: u64,
+    recorded: usize,
+    truncated: bool,
+}
+
+impl Findings {
+    fn add_bad(&mut self, id: ObjectId, e: &chunk_store::Error) {
+        self.bad_objects += 1;
+        if self.bad.len() < BAD_CAP {
+            let entry = BadEntry { kind: kind_of(e), detail: e.to_string(), files: Vec::new(), files_total: 0, last_use: 0 };
+            self.bad.insert(id, entry);
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    /// True if `id` is in the bad set. The entry `at` is recorded as a use
+    /// of it once.
+    fn note(&mut self, id: &ObjectId, at: Entry<'_>) -> bool {
+        let Some(b) = self.bad.get_mut(id) else {
+            return false;
+        };
+        if b.last_use != at.seq {
+            b.last_use = at.seq;
+            b.files_total += 1;
+            if self.recorded < PATH_CAP {
+                b.files.push(FileUse { root: at.label.root, version: at.label.version, path: at.path.to_string() });
+                self.recorded += 1;
+            } else {
+                self.truncated = true;
+            }
+        }
+        true
+    }
+
+    fn damaged(self) -> (Vec<Damaged>, bool) {
+        let list = self
+            .bad
+            .into_iter()
+            .map(|(id, b)| Damaged {
+                object: Some(id.to_hex()),
+                error: b.kind,
+                detail: b.detail,
+                files: b.files,
+                files_total: b.files_total,
+            })
+            .collect();
+        (list, self.truncated)
+    }
+}
+
+/// Every check of scrub, with no output on stdout (the warning of a
+/// mounted store goes to stderr; `json` picks its form). `Err` only when
+/// scrub cannot run: damage is in the report.
+pub fn scrub(store_path: &Path, json: bool) -> Result<ScrubReport, Box<dyn std::error::Error>> {
     // Check if store is currently mounted.
     let lock_path = store_path.join("mount.lock");
     let mounted = lock_path.exists();
@@ -95,81 +294,110 @@ pub fn run_scrub(store_path: &Path, json: bool) -> Result<(), Box<dyn std::error
     let mut roots_verified = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
-    // Collect all roots to verify: current live root + snapshot roots.
-    let mut all_roots = Vec::new();
+    // All roots to verify: the live root, then the snapshot roots.
+    let mut roots: Vec<(RootLabel, ObjectKey)> = Vec::new();
     if let Some(root) = root_opt {
-        all_roots.push(root);
+        roots.push((LIVE, root));
     }
     for snap in &snapshots {
-        all_roots.push(snap.root);
+        roots.push((RootLabel { root: "snapshot", version: Some(snap.version) }, snap.root));
     }
+    // The roots with a find (`corrupted_roots`).
+    let mut bad_root = vec![false; roots.len()];
 
     // Step 1: Verify each root node can be read; say why not (#65).
-    for root in &all_roots {
+    for (i, (_, root)) in roots.iter().enumerate() {
         match io.get_node(root) {
             Ok(_bytes) => roots_verified += 1,
             Err(e) => {
                 let hex = root.to_hex();
                 errors.push(format!("root {}: {e}", &hex[..16]));
+                bad_root[i] = true;
             }
         }
     }
 
-    // Step 1b: Read every object of the file content under each root.
+    // Step 2: the verify pass, every object of every root once.
     let cs = Arc::clone(io.store());
-    match metadata::gc::collect_content_keys(&mut io, &all_roots) {
-        Ok(keys) => {
-            let mut seen = std::collections::HashSet::new();
-            for k in keys {
-                match chunk_store::file::file_objects(&cs, crate::content::to_id(&k)) {
-                    Ok(objs) => {
-                        for id in objs {
-                            // Verified with the hasher of the object's own tag.
-                            if seen.insert(id)
-                                && let Err(e) = cs.read(&id)
-                            {
-                                errors.push(format!("content object {}: {e}", &id.to_hex()[..18]));
-                            }
-                        }
-                    }
-                    Err(e) => errors.push(format!("file content {}: {e}", &crate::content::to_id(&k).to_hex()[..16])),
+    let keys: Vec<ObjectKey> = roots.iter().map(|(_, k)| *k).collect();
+    let mut findings = Findings::default();
+    let mut walks = 0usize;
+    let counts = scrub_objects(&cs, &keys, &mut |find| match find {
+        ScrubFind::Bad { id, error } => findings.add_bad(id, &error),
+        ScrubFind::Walk { key, error } => {
+            walks += 1;
+            let mut of_root = false;
+            for (i, (_, root)) in roots.iter().enumerate() {
+                if *root == key {
+                    bad_root[i] = true;
+                    of_root = true;
                 }
             }
+            if of_root {
+                errors.push(format!("root {}: metadata walk: {error}", &key.to_hex()[..16]));
+            } else {
+                errors.push(error.to_string());
+            }
         }
-        Err(e) => errors.push(format!("metadata tree corrupt: {e}")),
+    })
+    .map_err(|e| format!("scrub could not run: {e}"))?;
+
+    // Step 3: the path pass, only after damage.
+    if findings.bad_objects > 0 || walks > 0 {
+        let mut seq = 0u64;
+        if let Some(root) = root_opt
+            && path_pass(store_path, &cs, LIVE, &root, &mut findings, &mut errors, &mut seq)
+        {
+            bad_root[0] = true;
+        }
     }
 
-    // Step 2: Verify current metadata tree by full reload from root, and collect saturated blocks.
+    // Step 4: Verify current metadata tree by full reload from root, and collect saturated blocks.
     let mut saturated_blocks = 0usize;
     if let Some(root) = root_opt {
-        let io_arc = Arc::new(Mutex::new(StoreIo::new(store_path, Arc::clone(&cs))));
-        match DictMetadataStore::load_from_root(io_arc, &root) {
+        let mut sio = StoreIo::new(store_path, Arc::clone(&cs));
+        sio.set_node_cache_bytes(NODE_CACHE);
+        match DictMetadataStore::load_from_root(Arc::new(Mutex::new(sio)), &root) {
             Ok(meta) => match meta.saturated_refcount_count() {
                 Ok(n) => saturated_blocks = n,
-                Err(e) => errors.push(format!("refcount tree corrupt: {e}")),
+                Err(e) => {
+                    errors.push(format!("refcount tree corrupt: {e}"));
+                    bad_root[0] = true;
+                }
             },
             Err(e) => {
                 errors.push(format!("metadata tree corrupt: {}", e));
+                bad_root[0] = true;
             }
         }
     }
 
-    let corrupted_count = errors.len();
-    let status = if corrupted_count == 0 {
-        "clean".to_string()
-    } else {
-        format!("corrupted ({} error(s))", corrupted_count)
-    };
-
-    let report = ScrubReport {
+    let bad_objects = findings.bad_objects;
+    let (damaged, damaged_truncated) = findings.damaged();
+    let mut report = ScrubReport {
         roots_verified,
-        corrupted_roots: corrupted_count,
-        status,
+        corrupted_roots: bad_root.iter().filter(|b| **b).count(),
+        status: String::new(),
         mounted,
         errors,
         saturated_blocks,
+        objects_verified: counts.objects,
+        bad_objects,
+        damaged,
+        damaged_truncated,
     };
+    report.status = if report.is_clean() { "clean" } else { "damaged" }.to_string();
+    Ok(report)
+}
 
+/// Run the `scrub` subcommand: [`scrub`], then the report on stdout (text,
+/// or JSON with `json`).
+///
+/// Returns `Ok(())` if the report is clean, an `Err` of type
+/// [`DamageFound`] if it is not (exit status 1 in main.rs), and any other
+/// `Err` if scrub could not run (exit status 2).
+pub fn run_scrub(store_path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let report = scrub(store_path, json)?;
     if json {
         let output = serde_json::to_string_pretty(&report)
             .map_err(|e| format!("JSON serialization error: {}", e))?;
@@ -177,15 +405,181 @@ pub fn run_scrub(store_path: &Path, json: bool) -> Result<(), Box<dyn std::error
     } else {
         print_human_report(&report);
     }
-
-    if report.corrupted_roots > 0 {
-        Err(format!(
-            "scrub found {} error(s)",
-            report.corrupted_roots
-        ).into())
-    } else {
+    if report.is_clean() {
         Ok(())
+    } else {
+        Err(Box::new(DamageFound { bad_objects: report.bad_objects, errors: report.errors.len() }))
     }
+}
+
+/// One entry (not a directory) of the path pass: its root, its path, and
+/// its number in the pass (an entry counts once per bad object).
+#[derive(Clone, Copy)]
+struct Entry<'a> {
+    label: RootLabel,
+    path: &'a str,
+    seq: u64,
+}
+
+impl Entry<'_> {
+    /// `<root>: <path>`, for an error line.
+    fn text(&self) -> String {
+        format!("{}: {}", self.label.text(), self.path)
+    }
+}
+
+/// One directory on the path of the walk of the path pass, with the rest
+/// of its current batch of entries.
+struct Frame {
+    ino: InodeId,
+    path: String,
+    /// The last name read (the next read starts after it).
+    after: Option<String>,
+    batch: std::vec::IntoIter<(String, InodeId, u8)>,
+    /// The last read gave fewer than [`DIR_BATCH`] entries.
+    done: bool,
+}
+
+impl Frame {
+    fn new(ino: InodeId, path: String) -> Self {
+        Frame { ino, path, after: None, batch: Vec::new().into_iter(), done: false }
+    }
+}
+
+/// The path of the entry `name` of the directory at `dir`.
+fn child_path(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// The path pass of one root: a depth-first walk of its directories (one
+/// batch of entries per level of the path), and for each entry that is not
+/// a directory the test of its objects against the bad set. A read error
+/// is a line of `errors`, never an `Err`: the walk goes on with the next
+/// entry (a directory that cannot be read is left). True if the root has
+/// a find (a damaged path or an error).
+fn path_pass(
+    store: &Path,
+    cs: &Arc<ChunkStore>,
+    label: RootLabel,
+    root: &ObjectKey,
+    findings: &mut Findings,
+    errors: &mut Vec<String>,
+    seq: &mut u64,
+) -> bool {
+    let mut io = StoreIo::new(store, Arc::clone(cs));
+    io.set_node_cache_bytes(NODE_CACHE);
+    let meta = match DictMetadataStore::load_from_root(Arc::new(Mutex::new(io)), root) {
+        Ok(m) => m,
+        Err(e) => {
+            errors.push(format!("{}: metadata tree: {e}", label.text()));
+            return true;
+        }
+    };
+    let mut found = false;
+    let mut stack = vec![Frame::new(meta.root_ino(), "/".to_string())];
+    while let Some(top) = stack.last_mut() {
+        if let Some((name, ino, kind)) = top.batch.next() {
+            let path = child_path(&top.path, &name);
+            if kind == DT_DIR {
+                stack.push(Frame::new(ino, path));
+            } else {
+                *seq += 1;
+                let at = Entry { label, path: &path, seq: *seq };
+                found |= check_entry(&meta, cs, ino, at, findings, errors);
+            }
+            continue;
+        }
+        if top.done {
+            stack.pop();
+            continue;
+        }
+        let mut got: Vec<(String, InodeId, u8)> = Vec::new();
+        let read = meta.for_each_dir_entry_after(top.ino, top.after.as_deref(), &mut |name, ino, kind| {
+            got.push((name.to_string(), ino, kind));
+            if got.len() >= DIR_BATCH {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        match read {
+            Ok(()) => {
+                top.done = got.len() < DIR_BATCH;
+                top.after = got.last().map(|e| e.0.clone());
+                got.retain(|e| e.0 != "." && e.0 != "..");
+                top.batch = got.into_iter();
+            }
+            Err(e) => {
+                errors.push(format!("{}: {}: directory: {e}", label.text(), top.path));
+                found = true;
+                stack.pop();
+            }
+        }
+    }
+    found
+}
+
+/// The walk of the value `v` (`for_each_file_object`): each object is
+/// tested against the bad set. Returns whether one was bad, and the walk
+/// result.
+fn walk_value(cs: &ChunkStore, v: &ObjectKey, at: Entry<'_>, findings: &mut Findings) -> (bool, chunk_store::Result<()>) {
+    let mut hit = false;
+    let walked = chunk_store::file::for_each_file_object(cs, to_id(v), |id| {
+        hit |= findings.note(&id, at);
+    });
+    (hit, walked)
+}
+
+/// Test the objects of the entry `ino` (its manifest, then each content
+/// of it) against the bad set. A walk error after a bad object of the same
+/// walk is that object's damage; any other read error is a line of
+/// `errors`. True if the entry has a find.
+fn check_entry(
+    meta: &DictMetadataStore,
+    cs: &ChunkStore,
+    ino: InodeId,
+    at: Entry<'_>,
+    findings: &mut Findings,
+    errors: &mut Vec<String>,
+) -> bool {
+    let digest = match meta.manifest_of(ino) {
+        Ok(Some(d)) => d,
+        Ok(None) => return false,
+        Err(e) => {
+            errors.push(format!("{}: manifest: {e}", at.text()));
+            return true;
+        }
+    };
+    let (digest_hit, walked) = walk_value(cs, &digest, at, findings);
+    let mut found = digest_hit;
+    if let Err(e) = walked
+        && !digest_hit
+    {
+        errors.push(format!("{}: manifest {}: {e}", at.text(), &digest.to_hex()[..16]));
+        found = true;
+    }
+    let listed = meta.for_each_manifest_entry(&digest, &mut |k| {
+        let (hit, walked) = walk_value(cs, &k, at, findings);
+        found |= hit;
+        if let Err(e) = walked
+            && !hit
+        {
+            errors.push(format!("{}: file content {}: {e}", at.text(), &k.to_hex()[..16]));
+            found = true;
+        }
+        Ok(())
+    });
+    if let Err(e) = listed
+        && !digest_hit
+    {
+        errors.push(format!("{}: manifest {}: {e}", at.text(), &digest.to_hex()[..16]));
+        found = true;
+    }
+    found
 }
 
 /// Print scrub report in human-readable format.
@@ -197,12 +591,37 @@ fn print_human_report(report: &ScrubReport) {
     println!("Status           : {}", report.status);
     println!("Mounted          : {}", if report.mounted { "yes" } else { "no" });
     println!("Saturated blocks : {}", report.saturated_blocks);
+    println!("Objects verified : {}", report.objects_verified);
+    println!("Bad objects      : {}", report.bad_objects);
 
     if report.saturated_blocks > 0 {
         eprintln!(
             "Warning: {} block(s) have saturated refcounts (immortal — will not be GC'd)",
             report.saturated_blocks
         );
+    }
+
+    if !report.damaged.is_empty() {
+        println!();
+        println!("Damaged objects");
+        println!("---------------");
+        for d in &report.damaged {
+            let id = d.object.as_deref().map_or("metadata", |h| &h[..h.len().min(18)]);
+            println!("{id}  {}: {}", d.error, d.detail);
+            for u in &d.files {
+                println!("  {}: {}", u.root_text(), u.path);
+            }
+            let more = d.files_total.saturating_sub(d.files.len() as u64);
+            if more > 0 {
+                println!("  ({more} more files not listed)");
+            }
+        }
+        if report.damaged_truncated {
+            println!(
+                "The list is cut: {} bad object(s) in total; not all objects and files are listed.",
+                report.bad_objects
+            );
+        }
     }
 
     if !report.errors.is_empty() {
@@ -326,6 +745,10 @@ mod tests {
             mounted: false,
             errors: vec![],
             saturated_blocks: 5, // non-zero to verify the field is read correctly
+            objects_verified: 0,
+            bad_objects: 0,
+            damaged: vec![],
+            damaged_truncated: false,
         };
         assert_eq!(report.saturated_blocks, 5,
             "saturated_blocks field must be present and readable in ScrubReport");
@@ -367,6 +790,10 @@ mod tests {
             mounted: true,
             errors: vec!["missing or corrupt root abcdef01234567".to_string()],
             saturated_blocks: 0,
+            objects_verified: 7,
+            bad_objects: 0,
+            damaged: vec![],
+            damaged_truncated: false,
         };
         let json = serde_json::to_string(&report).expect("ScrubReport should serialize to JSON");
         assert!(json.contains("roots_verified"), "JSON should contain roots_verified");
