@@ -131,11 +131,13 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   ([#92](https://github.com/o2alexanderfedin/slicefs/issues/92)). A second
   mount of the same store is refused while a mount runs. The lock is a
   `flock` on the store folder. A file system with no `flock` gives no lock.
-- `slicefs snapshot create` and `slicefs snapshot switch` need a store that
-  is not mounted.
+- `slicefs snapshot create`, `slicefs snapshot switch` and
+  `slicefs snapshot delete` need a store that is not mounted.
 - The list of snapshots is held whole in RAM. The design note says that
   thousands of snapshots are no problem. No test measures this.
-- No command deletes a snapshot yet
+- `slicefs snapshot delete` removes a snapshot record. The next GC frees
+  the objects that only that snapshot used. There is no command yet that
+  deletes a writable root
   ([#90](https://github.com/o2alexanderfedin/slicefs/issues/90)).
 
 The other limits (inode numbers, metadata entries, store header, tree
@@ -167,9 +169,11 @@ object damages. See [Check a store with scrub](scrub.md).
 - [#166](https://github.com/o2alexanderfedin/slicefs/issues/166): in a
   container or a systemd unit with a low memory limit, the daemon can be
   stopped by the OOM killer. The defaults do not read that limit.
-- [#207](https://github.com/o2alexanderfedin/slicefs/issues/207): GC and
-  scrub read the index of one data pack whole. So their peak memory grows
-  with the objects of one pack, up to about 150 MB with tiny objects.
+- [#207](https://github.com/o2alexanderfedin/slicefs/issues/207): the open
+  of a store reads the index of a data pack in windows, but a GC that
+  compacts a pack still reads that pack's index whole. So the peak memory
+  of a GC grows with the objects of one pack, up to about 150 MB with tiny
+  objects.
 - [#141](https://github.com/o2alexanderfedin/slicefs/issues/141): an index
   merge after a pause of 5 s can rewrite GBs of index data on a very large
   store. New writes do not stop it.
@@ -177,17 +181,12 @@ object damages. See [Check a store with scrub](scrub.md).
   and the FUSE-T watcher do not check a process ID before they send a
   signal. With an ID of 0 or -1, the signal goes to the process group or to
   each process of the user.
-- [#90](https://github.com/o2alexanderfedin/slicefs/issues/90): no command
-  deletes a snapshot. A snapshot that uses a bad object stays bad.
 - [#92](https://github.com/o2alexanderfedin/slicefs/issues/92): one mount
   per store at a time.
-- GC does not remove damage. It keeps a bad object while a file uses it,
-  and it can copy the bad record to a new pack. See "What to do after
-  damage" in [scrub.md](scrub.md#what-to-do-after-damage).
+- GC keeps a bad object while a file or a snapshot uses it, and it can
+  copy the bad record to a new pack. Delete the files and the snapshots
+  that use it first. See "What to do after damage" in
+  [scrub.md](scrub.md#what-to-do-after-damage).
 - `setxattr` ignores the flags `XATTR_CREATE` and `XATTR_REPLACE`. A set
   always writes the value.
-- With `--json`, the error line on stderr (`{"error": "<text>"}`) is not
-  escaped, for each command. If the text has a `"` or a `\`, the line is
-  not valid JSON.
-- `--wal-strategy` with an unknown name is not refused: the mount uses
-  `per-op`.
+

@@ -6,9 +6,10 @@
 //! slicefs snapshot create <store> [--name "tag"]
 //! slicefs snapshot list <store>
 //! slicefs snapshot switch <store> <version_or_name>
+//! slicefs snapshot delete <store> <version_or_name>
 //! ```
 //!
-//! `create` and `switch` require the store to be **unmounted**: no `mount.lock`,
+//! `create`, `switch` and `delete` require the store to be **unmounted**: no `mount.lock`,
 //! and no read-only mount (it holds the store lock, see `header::lock_offline`).
 
 use std::path::Path;
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use metadata::segment::load_store_from_segments;
 use metadata::store::DictMetadataStore;
-use metadata::wal::{WalConfig, create_wal};
+use metadata::wal::{WalConfig, WalEntry, create_wal};
 
 use crate::cli::SnapshotAction;
 use crate::mount::next_segment_id;
@@ -28,6 +29,7 @@ pub fn run_snapshot(action: SnapshotAction) -> Result<(), Box<dyn std::error::Er
         SnapshotAction::Create { store, name } => run_snapshot_create(&store, name),
         SnapshotAction::List { store } => run_snapshot_list(&store),
         SnapshotAction::Switch { store, version_or_name } => run_snapshot_switch(&store, &version_or_name),
+        SnapshotAction::Delete { store, version_or_name } => run_snapshot_delete(&store, &version_or_name),
     }
 }
 
@@ -213,6 +215,69 @@ pub fn run_snapshot_switch(
     Ok(())
 }
 
+/// Delete one snapshot (#90): write a new segment with the last root and every
+/// other snapshot record, sync it, then remove the older segments. A crash
+/// before the sync leaves the snapshot present; after it, deleted. The GC
+/// takes its roots from the segments, so the next GC frees what only this
+/// snapshot used.
+///
+/// # Errors
+/// - The store is mounted, or is not a store this build may write.
+/// - The segments have write log records after the last root (a mount
+///   stopped by a crash): a mount and unmount replays and commits them first.
+/// - No snapshot, or more than one, matches `version_or_name`.
+pub fn run_snapshot_delete(store_path: &Path, version_or_name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    crate::content::require_store(store_path)?;
+    crate::header::check(store_path, crate::header::Want::Write)?;
+    let lock_path = store_path.join("mount.lock");
+    if lock_path.exists() {
+        return Err(format!(
+            "Store is mounted (mount.lock found at {}). Unmount first before deleting snapshots.",
+            lock_path.display()
+        )
+        .into());
+    }
+    let _store_lock = crate::header::lock_offline(store_path)?;
+
+    let segs_dir = store_path.join("segments");
+    let (root_opt, snapshots, log) = metadata::segment::scan_store_with_log(&segs_dir)
+        .map_err(|e| format!("failed to load segments: {}", e))?;
+    let root = root_opt.ok_or_else(|| format!("no committed state found in segments at {}", segs_dir.display()))?;
+    if !log.is_empty() {
+        return Err(format!(
+            "{} has {} write log records after its last commit (a mount that did not unmount). Mount and unmount the store once, then delete the snapshot.",
+            store_path.display(),
+            log.len()
+        )
+        .into());
+    }
+    let hits: Vec<&metadata::snapshot::SnapshotEntry> = match version_or_name.parse::<u64>() {
+        Ok(v) => snapshots.iter().filter(|s| s.version == v).collect(),
+        Err(_) => snapshots.iter().filter(|s| s.name.as_deref() == Some(version_or_name)).collect(),
+    };
+    let target = match hits.as_slice() {
+        [one] => (*one).clone(),
+        [] => return Err(format!("snapshot not found: {}", version_or_name).into()),
+        many => {
+            let v: Vec<String> = many.iter().map(|s| s.version.to_string()).collect();
+            return Err(format!("{} snapshots have the name {}: versions {}. Delete by version.", many.len(), version_or_name, v.join(", ")).into());
+        }
+    };
+
+    let mut seed = vec![WalEntry::RootUpdate { root }];
+    for s in snapshots.iter().filter(|s| s.version != target.version) {
+        seed.push(WalEntry::Snapshot { version: s.version, root: s.root, created_at: s.created_at, name: s.name.clone() });
+    }
+    let wal = create_wal(WalConfig::PerOp, store_path, next_segment_id(&segs_dir))
+        .map_err(|e| format!("failed to create WAL: {}", e))?;
+    wal.rotate(&seed).map_err(|e| format!("failed to write the snapshot list: {}", e))?;
+    wal.shutdown().map_err(|e| format!("WAL shutdown failed: {}", e))?;
+
+    let name = target.name.as_deref().map(|n| format!(" ({n})")).unwrap_or_default();
+    println!("Snapshot {}{} deleted. Run `slicefs gc` to free its space.", target.version, name);
+    Ok(())
+}
+
 /// Write a `RootUpdate` WAL entry pointing at `new_root`.
 ///
 /// The simplest way: use `commit_root` via internal WAL logging.
@@ -392,6 +457,76 @@ mod tests {
         let result = run_snapshot_switch(store_dir.path(), "nonexistent");
         assert!(result.is_err(), "should fail for unknown snapshot ref");
         assert!(result.unwrap_err().to_string().contains("not found"));
+    }
+
+    // ── run_snapshot_delete tests (#90) ──────────────────────────────────────
+
+    fn segs(store_dir: &TempDir) -> (Option<slicefs_traits::key::ObjectKey>, Vec<metadata::snapshot::SnapshotEntry>) {
+        load_store_from_segments(&store_dir.path().join("segments")).unwrap()
+    }
+
+    #[test]
+    fn test_snapshot_delete_by_version_and_by_name_keeps_the_rest() {
+        let store_dir = tempfile::tempdir().unwrap();
+        make_seeded_store(&store_dir);
+        for n in ["a", "b", "c"] {
+            run_snapshot_create(store_dir.path(), Some(n.to_string())).unwrap();
+        }
+        let (root, before) = segs(&store_dir);
+        assert_eq!(before.len(), 3);
+
+        run_snapshot_delete(store_dir.path(), "2").unwrap();
+        let (root2, after) = segs(&store_dir);
+        assert_eq!(root2, root, "the live root does not change");
+        let names: Vec<_> = after.iter().map(|s| (s.version, s.name.clone().unwrap())).collect();
+        assert_eq!(names, vec![(1, "a".to_string()), (3, "c".to_string())]);
+        // The deleted record is in no segment: only one segment is left.
+        let n = std::fs::read_dir(store_dir.path().join("segments")).unwrap().count();
+        assert_eq!(n, 1, "the older segments are removed");
+
+        run_snapshot_delete(store_dir.path(), "c").unwrap();
+        let (_, after) = segs(&store_dir);
+        assert_eq!(after.iter().map(|s| s.version).collect::<Vec<_>>(), vec![1]);
+        // A new snapshot gets the highest version + 1, so a deleted highest
+        // version (3) is used again.
+        run_snapshot_create(store_dir.path(), Some("d".to_string())).unwrap();
+        let after = segs(&store_dir).1;
+        assert_eq!(after.iter().map(|s| (s.version, s.name.clone().unwrap())).collect::<Vec<_>>(), vec![(1, "a".to_string()), (2, "d".to_string())]);
+    }
+
+    #[test]
+    fn test_snapshot_delete_refuses_unknown_mounted_and_ambiguous() {
+        let store_dir = tempfile::tempdir().unwrap();
+        make_seeded_store(&store_dir);
+        run_snapshot_create(store_dir.path(), Some("x".to_string())).unwrap();
+        run_snapshot_create(store_dir.path(), Some("x".to_string())).unwrap();
+
+        let e = run_snapshot_delete(store_dir.path(), "9").unwrap_err().to_string();
+        assert!(e.contains("not found"), "{e}");
+        let e = run_snapshot_delete(store_dir.path(), "x").unwrap_err().to_string();
+        assert!(e.contains("Delete by version"), "{e}");
+        assert_eq!(segs(&store_dir).1.len(), 2, "a refused delete changes nothing");
+
+        std::fs::write(store_dir.path().join("mount.lock"), "pid=1234").unwrap();
+        let e = run_snapshot_delete(store_dir.path(), "1").unwrap_err().to_string();
+        assert!(e.contains("mount.lock"), "{e}");
+        assert_eq!(segs(&store_dir).1.len(), 2);
+    }
+
+    #[test]
+    fn test_snapshot_delete_refuses_a_store_with_an_unreplayed_write_log() {
+        let store_dir = tempfile::tempdir().unwrap();
+        make_seeded_store(&store_dir);
+        run_snapshot_create(store_dir.path(), None).unwrap();
+        // A request record after the last root, as a mount that crashed leaves.
+        let segs_dir = store_dir.path().join("segments");
+        let wal = create_wal(WalConfig::PerOp, store_dir.path(), next_segment_id(&segs_dir)).unwrap();
+        wal.log_mutation(&WalEntry::Op { bytes: vec![1, 2, 3] }).unwrap();
+        wal.shutdown().unwrap();
+
+        let e = run_snapshot_delete(store_dir.path(), "1").unwrap_err().to_string();
+        assert!(e.contains("Mount and unmount"), "{e}");
+        assert_eq!(segs(&store_dir).1.len(), 1);
     }
 
     // ── format_unix_timestamp tests ──────────────────────────────────────────

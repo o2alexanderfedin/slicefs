@@ -15,6 +15,7 @@
 #        scripts/docker-linux-test/run.sh pool-bench   (POOL-05 bench: 16 clients at 1-16 workers, release; POOL_BENCH_QUICK=1, POOL_BENCH_N, POOL_BENCH_ROUNDS, POOL_BENCH_EXTRA; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh coverage   (TSAFE-05: line coverage of the tests and the FUSE smoke; COVERAGE_FLOOR gates the tests number; see coverage.sh)
 #        scripts/docker-linux-test/run.sh crash kill|stop   (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml; see crash-host.sh)
+#        scripts/docker-linux-test/run.sh snapshot-delete   (#90: snapshot delete, then gc frees what only that snapshot used; by hand)
 #        scripts/docker-linux-test/run.sh soak   (CRSH-03: the long run with unmount and mount and a memory cap; by hand; see crash-host.sh)
 #        scripts/docker-linux-test/run.sh index-bench [SIZES...]   (default sizes: 1000000 10000000)
 #        scripts/docker-linux-test/run.sh index-bench-cold [SIZES...]   (cold page cache; privileged; by hand)
@@ -64,6 +65,7 @@ case "${1:-all}" in
       slicefs-fusetest bash -c '
         rustc -V
         cargo test -q --release -p slicefs-cli ${HARNESS_FEATURES:+--features "$HARNESS_FEATURES"} --test stress_harness -- --ignored --exact --nocapture "$@"' harness ${@+"$@"} ;;
+  snapshot-delete) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/snapshot-delete.sh /target/debug/slicefs' ;;
   crash) exec "$HERE/crash-host.sh" "$@" ;;
   soak) exec "$HERE/crash-host.sh" "$@" ;;
   index-bench)
