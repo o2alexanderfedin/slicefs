@@ -9,7 +9,7 @@ read with `gh issue view` (read only).
 
 | # | Fact | Source | Check |
 |---|---|---|---|
-| 1 | SliceFS is a preview | README.md:33 (old "Limits today"), REQUIREMENTS DOCS-01 | checked |
+| 1 | SliceFS is a preview | README.md@24d16aa:33 (old "Limits today"), REQUIREMENTS DOCS-01 | checked |
 | 2 | The store format can change until the format freeze #156; #156 is open | `gh issue view 156` (OPEN, "decision: freeze the store format before first users") | checked |
 | 3 | This release reads and writes store format 8 only | docs/user/upgrade.md:3; crates/slicefs-cli/src/header.rs:308, 315 | checked |
 | 4 | An older store is refused and nothing in it changes | docs/user/upgrade.md:5-8; header.rs:308 (refusal text) | checked |
@@ -51,7 +51,7 @@ read with `gh issue view` (read only).
 | 30 | crash stop 50 rounds PASS, 4584 s | runs/crash/crash-stop-50.log (last line `RESULT crash-stop: PASS rounds=50 time=4584s`); 50 `result=PASS` lines | checked |
 | 31 | 20-minute soak, two 600 s cycles, PASS, VmHWM 92 and 97 MiB, cap 512 MiB, 1208 s | .planning/phases/28-crash-and-soak-tests/28-04-SUMMARY.md:58, 97, 104-113 (run m) | checked (summary only: the log of run m is not in the repo; runs/gate-28-04.log has the 4-cycle run, VmHWM 78..95, 494 s) |
 | 32 | The 20-minute soak ran on a 32-CPU host | write-log.md:386-387 | checked |
-| 33 | The 2-hour soak has not run yet | write-log.md:387; REQUIREMENTS.md:32, 81 (CRSH-03 open) | checked |
+| 33 | There is no result of a 2-hour soak yet | write-log.md:387; REQUIREMENTS.md:32, 81 (CRSH-03 open) | checked |
 | 34 | Not a power-loss test: Docker shares the host kernel, the page cache survives | write-log.md:300-303 | checked |
 | 35 | macOS is not in the crash tests | write-log.md:198-199 (Linux in Docker) | checked |
 | 36 | Log modes other than per-op are not in the crash tests | crash.sh:189 (no `--wal-strategy`); mount.rs:307 | checked |
@@ -73,7 +73,7 @@ read with `gh issue view` (read only).
 | 47 | Each worker adds memory | pool.rs:23 | checked |
 | 48 | A stream holds out-of-order writes up to a fixed 64 MiB window, whatever the limit is | filesystem.rs:53-55 (`REORDER_WINDOW`); cli.rs:129-131 | checked |
 | 49 | `--cache-size` is accepted and has no effect | cli.rs:54-55 | checked |
-| 50 | Default limits do not follow the container memory limit (#166) | `gh issue view 166` ("Today the daemon does not read this limit") | checked |
+| 50 | Default limits do not follow the container memory limit (#166) | `gh issue view 166` ("Today the daemon does not read this limit"); no `cgroup` in crates/slicefs-cli/src (grep) | checked |
 | 51 | One mount per store at a time; a second mount is refused | crates/slicefs-cli/src/header.rs:668-671, 731-739; mount.rs:484 (every writable or snapshot mount takes the exclusive lock); `gh issue view 92` | checked |
 | 52 | The lock is a flock on the store folder; no flock gives no lock | header.rs:668, 674-676 | checked |
 | 53 | snapshot create and switch need an unmounted store | cli.rs:235; crates/slicefs-cli/src/snapshot.rs:46-56, 153-158 | checked |
@@ -85,11 +85,11 @@ read with `gh issue view` (read only).
 
 | # | Fact | Source | Check |
 |---|---|---|---|
-| 57 | Linux supported with libfuse | README.md:49 | checked |
-| 58 | macOS with FUSE-T 1.2.x, FSKit backend only; no SMB, no NFS | crates/slicefs-cli/src/backend.rs:23-25, 48-50 (one variant `Fskit`); mount.rs:681; README.md:48 | checked |
+| 57 | Linux supported with libfuse | README.md:53 | checked |
+| 58 | macOS with FUSE-T 1.2.x, FSKit backend only; no SMB, no NFS | crates/slicefs-cli/src/backend.rs:23-25, 48-50 (one variant `Fskit`); mount.rs:681; README.md:52 | checked |
 | 59 | FSKit needs macOS 26 or later and FUSE-T 1.2.0 or later | backend.rs:24, 137-147 | checked |
 | 60 | Default workers on macOS 1, on Linux half the CPUs (1..8) | pool.rs:100-106 | checked (same as 46) |
-| 61 | Windows not supported | README.md:50 ("Deferred"); no Windows code path in crates/slicefs-cli/src | checked |
+| 61 | Windows not supported | README.md:54 ("Deferred"); no Windows code path in crates/slicefs-cli/src | checked |
 
 ## Scrub
 
@@ -101,24 +101,24 @@ read with `gh issue view` (read only).
 
 | # | Fact | Source | Check |
 |---|---|---|---|
-| 63 | #170: under heavy write load a write can fail with EIO | `gh issue view 170` | checked |
-| 64 | #174: busy-store retry waits on the worker; with 1 worker the mount can give no answer for about 70 s; fsync, release, commit can still give EIO; on a slow disk the daemon can abort, ENOTCONN | `gh issue view 174` (warnings 1, 2; "Also open from #170") | checked |
-| 65 | #166: low cgroup memory limit, OOM kill; defaults do not read the limit | `gh issue view 166` | checked |
+| 63 | #170: on a busy store a write waits and tries again for up to 60 s, then fails with EIO | crates/slicefs-cli/src/handlers.rs:390-412 (`handle_write_retrying`, "the write fails with EIO"); commit d0c0bd0; `gh issue view 170` | checked (the issue is open, but the plain EIO of a write is fixed; the page gives the retry rule) |
+| 64 | #174: busy-store retry waits on the worker; with 1 worker the mount can give no answer for about 70 s; fsync, release, commit can still give EIO; on a slow disk the daemon can abort, ENOTCONN | `gh issue view 174` (warnings 1, 2; "Also open from #170"); handlers.rs:390-412 (the retry sleeps on the request thread) | checked |
+| 65 | #166: low cgroup memory limit, OOM kill; defaults do not read the limit | `gh issue view 166`; no `cgroup` or `memory.max` in crates/slicefs-cli/src (grep) | checked |
 | 66 | #207: GC and scrub decode one pack `.idx` whole; peak up to about 150 MB with tiny objects | docs/research/gc-memory.md:237-242, 289-291, 390-391; docs/user/scrub.md:42-43; `gh issue view 207` (item 4) | checked |
-| 67 | #141: idle merge after 5 s can rewrite GBs of index on a very large store; new writes do not stop it | `gh issue view 141` | checked |
-| 68 | #196: kill() with pid 0 or -1 in unmount and the FUSE-T watcher | `gh issue view 196` | checked |
+| 67 | #141: idle merge after 5 s can rewrite GBs of index on a very large store; new writes do not stop it | `gh issue view 141`; crates/chunk-store/src/index.rs:71 (`IDLE_MERGE_AFTER` 5 s) | checked (5 s in code; "not stopped by new writes" and "GBs" from the issue) |
+| 68 | #196: kill() with pid 0 or -1 in unmount and the FUSE-T watcher | `gh issue view 196`; crates/slicefs-cli/src/unmount.rs:108-114, 129 and fuset_watch.rs:101-104 (no `pid > 1` check before `kill`) | checked |
 | 69 | A snapshot that uses a bad object stays bad (no delete) | docs/user/scrub.md:187-190 | checked |
 | 70 | GC does not remove damage; keeps a bad object in use; can copy the bad record to a new pack | docs/user/scrub.md:170-178; .planning/phases/29-scrub-damage-report/29-03-SUMMARY.md:121-136 (host run) | checked |
 | 71 | setxattr ignores XATTR_CREATE and XATTR_REPLACE | crates/slicefs-cli/src/fuse_callbacks.rs:587-594 (`_flags`); docs/design/limits.md:132-134 | checked |
 | 72 | The `--json` error line is not escaped, for each command | crates/slicefs-cli/src/main.rs:42, 52, 62 and five more (8 `eprintln!("{{\"error\": \"{e}\"}}")`, one per command); docs/user/scrub.md:147-149 | checked |
-| 73 | An unknown `--wal-strategy` name is not refused; the mount uses per-op | mount.rs:306-312 (`_ => WalConfig::PerOp`); cli.rs:73 (no value parser) | checked |
+| 73 | An unknown `--wal-strategy` name is not refused; the mount uses per-op | mount.rs:306-312 (`_ => WalConfig::PerOp`); cli.rs:73-74 (no value parser); main.rs:27 passes it as is; no other check of the name in crates/slicefs-cli/src (grep) | checked |
 
 ## README "Status and limits"
 
 | # | Fact | Source | Check |
 |---|---|---|---|
-| 74 | FUSE in user space: each request has a cost, slower than an in-kernel file system | README.md:32 (old line); the FUSE design (fuser) | checked (kept from the old section; general fact of FUSE) |
-| 75 | Not yet a good fit for databases or VM images with heavy random I/O | README.md:34 (old line) | checked (kept as an owner statement) |
+| 74 | FUSE in user space: each request has a cost, slower than an in-kernel file system | README.md@24d16aa:32 (the old line it replaces) | checked (only source: the old README line) |
+| 75 | Not yet a good fit for databases or VM images with heavy random I/O | README.md@24d16aa:34 (the old line it replaces) | checked (only source: the old README line) |
 | 76 | Request workers: Linux default up to 8, macOS 1 (replaces "in progress (#22)") | pool.rs:100-106; `gh issue view 22` (CLOSED) | checked |
 
 The other README lines reuse rows of the page: status and format (rows 1-3),
@@ -134,9 +134,16 @@ docs/user/upgrade.md and to the page.
 - Dropped: "`F_FULLFSYNC` is configurable" (write-log.md:79-80). No mount
   option for it exists in cli.rs.
 - Dropped: the sum "daemon memory is about `--dirty-budget` plus
-  `--meta-cache-size`" (README.md:148). It is a README claim with no code
+  `--meta-cache-size`" (README.md:152). It is a README claim with no code
   or test row here; the page names each option as memory the daemon may
   use.
+- Changed: #170 "a write can fail with EIO" (the issue title) is not true
+  as is. Commit d0c0bd0 makes a write wait and try again for up to 60 s;
+  only then EIO. The page gives that rule, with #174.
+- Edge case not on the page: a store with a ro_compat feature mounts
+  read-only with a shared lock (header.rs:668-671, mount.rs:490-491), so
+  two such read-only mounts can run at the same time. The page says "one
+  mount per store at a time".
 - Not listed: #210 (open on GitHub, but fixed in phase 29: gc-memory.md
   "Scrub (#210)" and :303-306). #215, #157, #158, #159 are open but are the
   work of this milestone.

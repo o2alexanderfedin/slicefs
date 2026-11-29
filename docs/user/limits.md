@@ -75,8 +75,14 @@ Results on a GitHub `ubuntu-latest` runner (4 CPUs), 2026-11-29:
 |---|---|---|
 | `crash kill`, 50 rounds | PASS | 2154 s |
 | `crash stop`, 50 rounds | PASS | 4584 s |
-| soak, 20 minutes (two cycles of 600 s, a 32-CPU host) | PASS; daemon peak memory (VmHWM) 92 and 97 MiB, cap 512 MiB | 1208 s |
-| soak, 2 hours | Not run yet | - |
+
+The soak runs the same load for a long time, with a clean unmount and a
+check every 600 s, and it reads the peak memory of the daemon (VmHWM):
+
+- A soak of 20 minutes (two cycles, on a host with 32 CPUs) passes. The
+  peak memory of the daemon was 92 MiB and 97 MiB, below the cap of
+  512 MiB.
+- There is no result of a soak of 2 hours yet.
 
 What the tests do not check:
 
@@ -150,13 +156,14 @@ object damages. See [Check a store with scrub](scrub.md).
 
 ## Known issues
 
-- [#170](https://github.com/o2alexanderfedin/slicefs/issues/170): under a
-  heavy write load, a write can fail with `EIO`.
-- [#174](https://github.com/o2alexanderfedin/slicefs/issues/174): on a busy
-  store, a request waits on its worker. With 1 worker (the macOS default),
-  the mount can give no answer for about 70 s. `fsync`, release and commit
-  can still return `EIO` on a busy store. On a slow disk, the daemon can
-  stop, and the mount then gives `ENOTCONN`.
+- [#170](https://github.com/o2alexanderfedin/slicefs/issues/170) and
+  [#174](https://github.com/o2alexanderfedin/slicefs/issues/174): on a busy
+  store (for example a slow disk under a heavy write load), a write waits
+  and tries again for up to 60 s. Then it fails with `EIO`. `fsync`,
+  release and commit can still return `EIO` on a busy store. The write
+  waits on its worker, so with 1 worker (the macOS default) the mount can
+  give no answer for about 70 s. On a slow disk, the daemon can stop, and
+  the mount then gives `ENOTCONN`.
 - [#166](https://github.com/o2alexanderfedin/slicefs/issues/166): in a
   container or a systemd unit with a low memory limit, the daemon can be
   stopped by the OOM killer. The defaults do not read that limit.
