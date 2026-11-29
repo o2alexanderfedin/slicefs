@@ -206,7 +206,7 @@ Release `v2.3.0` (`v2.2.0` was already used). Full details: `.planning/milestone
 - [-] **Phase 27: Store migration** (#155) - DEFERRED (owner, 2026-11-28: no current users) - `scripts/migrate-store.sh`, a Docker test from a `v2.3.0` store to a prolly store, `docs/user/upgrade.md`
 - [x] **Phase 28: Crash and soak tests** (#157) - (completed 2026-11-28; the long runs go to CI) random `kill -9` and container-stop rounds on a live mount, a 2-hour soak with a memory check
 - [x] **Phase 29: Scrub damage report** (#159) - (completed 2026-11-29) scrub names the files and snapshots that a bad object damages, `--json`, exit codes 0/1/2, bounded memory
-- [ ] **Phase 30: Limits page** (#158) - `docs/user/limits.md` with status, crash guarantees, limits, platforms and known issues; README link
+- [x] **Phase 30: Limits page** (#158) - `docs/user/limits.md` with status, crash guarantees, limits, platforms and known issues; README link
 
 ### Phase 25: Prolly format and layout
 
@@ -384,7 +384,10 @@ Plans:
   1. `docs/user/limits.md` gives the status (preview; the format can change until #156), the crash guarantees (from the write log and the crash tests, with links), the limits (1 TiB EFBIG cap, FastCDC 4/8/32 KiB default, memory options, the 64 MiB reorder window, one mount per store), the platforms (Linux libfuse; macOS FUSE-T with FSKit only, default 1 worker; no Windows), and the known issues with links
   2. Each fact on the page is checked against the code or a test, and the check names the source of each fact
   3. The README has a short "Status and limits" section with a link to the page
-**Plans**: TBD
+**Plans**: 1 plan
+
+Plans:
+- [x] 30-01-PLAN.md — `docs/user/limits.md`, fact check (30-FACTS.md, 76 rows), README "Status and limits" (wave 1)
 
 ## Progress
 

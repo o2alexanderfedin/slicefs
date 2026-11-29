@@ -41,8 +41,8 @@ Deferred by the owner on 2026-11-28: no current users. These stay open for a lat
 
 ### Limits page (#158)
 
-- [ ] **DOCS-01**: `docs/user/limits.md` gives the status (preview; the format can change until #156), the crash guarantees (from the write log and the crash tests), the limits (1 TiB EFBIG cap, FastCDC 4/8/32 KiB default, memory options, the 64 MiB reorder window, one mount per store), the platforms (Linux libfuse; macOS FUSE-T with FSKit only, default 1 worker; no Windows), and known issues with links.
-- [ ] **DOCS-02**: Each fact on the page is checked against the code or a test, and the README has a short "Status and limits" section with a link.
+- [x] **DOCS-01**: `docs/user/limits.md` gives the status (preview; the format can change until #156), the crash guarantees (from the write log and the crash tests), the limits (1 TiB EFBIG cap, FastCDC 4/8/32 KiB default, memory options, the 64 MiB reorder window, one mount per store), the platforms (Linux libfuse; macOS FUSE-T with FSKit only, default 1 worker; no Windows), and known issues with links.
+- [x] **DOCS-02**: Each fact on the page is checked against the code or a test, and the README has a short "Status and limits" section with a link.
 
 ## Future Requirements
 
@@ -84,8 +84,8 @@ Deferred by the owner on 2026-11-28: no current users. These stay open for a lat
 | SCRB-02 | Phase 29 | Complete |
 | SCRB-03 | Phase 29 | Complete |
 | SCRB-04 | Phase 29 | Complete |
-| DOCS-01 | Phase 30 | Pending |
-| DOCS-02 | Phase 30 | Pending |
+| DOCS-01 | Phase 30 | Complete |
+| DOCS-02 | Phase 30 | Complete |
 
 **Coverage:**
 - v2.3 requirements: 21 total
