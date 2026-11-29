@@ -525,6 +525,9 @@ impl PackIo for RetryingIo {
     fn read(&self, num: u64, kind: Kind) -> io::Result<Vec<u8>> {
         self.inner.read(num, kind)
     }
+    fn read_part(&self, num: u64, kind: Kind, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.inner.read_part(num, kind, offset, len)
+    }
     fn file_len(&self, num: u64, kind: Kind) -> io::Result<u64> {
         self.inner.file_len(num, kind)
     }

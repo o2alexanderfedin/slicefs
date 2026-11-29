@@ -164,6 +164,17 @@ pub trait PackIo: Send + Sync {
     fn exists(&self, num: u64, kind: Kind) -> bool;
     /// The whole file.
     fn read(&self, num: u64, kind: Kind) -> io::Result<Vec<u8>>;
+    /// `len` bytes of the file from `offset` (#207: a `.idx` read in
+    /// windows). An error if the file is shorter. A strategy that has no
+    /// cheaper way reads the whole file.
+    fn read_part(&self, num: u64, kind: Kind, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let b = self.read(num, kind)?;
+        let start = usize::try_from(offset).ok().filter(|&o| o.checked_add(len).is_some_and(|e| e <= b.len()));
+        match start {
+            Some(o) => Ok(b[o..o + len].to_vec()),
+            None => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read past the end of the file")),
+        }
+    }
     /// The length of the file, without a read of it (a strategy that has no
     /// cheaper way reads it).
     fn file_len(&self, num: u64, kind: Kind) -> io::Result<u64> {
@@ -425,6 +436,12 @@ impl PackIo for FileIo {
 
     fn read(&self, num: u64, kind: Kind) -> io::Result<Vec<u8>> {
         fs::read(self.path(num, kind))
+    }
+
+    fn read_part(&self, num: u64, kind: Kind, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut b = vec![0; len];
+        File::open(self.path(num, kind))?.read_exact_at(&mut b, offset)?;
+        Ok(b)
     }
 
     fn file_len(&self, num: u64, kind: Kind) -> io::Result<u64> {

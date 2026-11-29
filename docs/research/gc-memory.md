@@ -393,3 +393,45 @@ Limits of the instrument:
 - Run time: 33.7 to 37.5 MB/s on these stores of tiny files.
 - The 1,000,000-file row is not measured. It is left for a later run by
   hand.
+
+### After the `.idx` read in windows (#207 item 3)
+
+The open of the store now reads a `.idx` in windows of 16,384 entries
+(about 0.8 MB of file bytes, 1.2 MB decoded): pass 1 checks the magic,
+the CRC, the version and the count; pass 2 decodes each window and
+replays it into the memtable. For the pack at the high-water mark it also
+keeps the `(offset, end)` of each record below the mark (16 bytes per
+record) for the gap check. The whole file and the whole decoded list are
+no longer in RAM at the same time.
+
+Same command (`GCMEM_SCRUB_ONLY=1 scripts/gc-memory/run.sh 30000 300000`),
+same machine, rev b7d8ea6 plus the working tree of the fix. The log is
+`.planning/debt-v2.3/gc-memory-scrub-idx-windows.log`.
+
+| N files | scrub RSS (anon) MiB / wall s | damaged scrub RSS (anon) MiB / wall s |
+|---|---|---|
+| 30,000 | 28.8 (21.1) / 0.47 | 28.7 (22.5) / 0.92 |
+| 300,000 | 71.6 (27.7) / 5.63 | 72.5 (28.9) / 20.50 |
+
+| Scrub | anon 30k | limit (1.25 x + 8 MiB) | anon 300k | before the fix | Result |
+|---|---|---|---|---|---|
+| clean | 21.1 MiB | 34.4 MiB | 27.7 MiB | 45.4 MiB | PASS |
+| damaged | 22.5 MiB | 36.1 MiB | 28.9 MiB | 44.8 MiB | PASS |
+
+Heaptrack, clean scrub at 300,000 files (`GCMEM_HEAPTRACK=1`, log
+`.planning/debt-v2.3/gc-memory-scrub-heaptrack.log`): peak heap 30.57 MB,
+before the fix 60.22 MB.
+
+- 21.4 MB: the memtable of the index, with the records above the
+  high-water mark (`index.rs:654`, from the replay). A read-only open
+  cannot flush it to a run. It grows with the records that the last
+  writer did not flush.
+- 5.6 MB: the `(offset, end)` spans of the pack at the high-water mark, for
+  the gap check (16 bytes per record).
+- 1.3 MB: the Bloom filter of an index run.
+- 0.8 MB: one window of the `.idx` read.
+
+The `.idx` file bytes and the decoded list of a whole pack are no longer at
+the peak. Still read whole: the `.idx` of a pack that a GC compacts
+(`pack_entries`, it needs all entries of that pack) and the locality cache
+fill (capped by `locality::max_idx_len`).

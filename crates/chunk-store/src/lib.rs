@@ -784,21 +784,81 @@ fn decode_index(b: &[u8], num: u64) -> Result<Option<Vec<(ObjectId, Loc)>>> {
     if size != Some(body.len()) {
         return Ok(None);
     }
-    Ok(Some(
-        body[14..]
-            .as_chunks::<IDX_ENTRY>()
-            .0
-            .iter()
-            .map(|e| {
-                let id = ObjectId(e[..ID_LEN].try_into().unwrap());
-                let o = ID_LEN;
-                let offset = u64::from_le_bytes(e[o..o + 8].try_into().unwrap());
-                let stored = u32::from_le_bytes(e[o + 8..o + 12].try_into().unwrap());
-                let raw = u32::from_le_bytes(e[o + 12..o + 16].try_into().unwrap());
-                (id, Loc { pack: num, offset, stored, raw, flags: e[o + 16] })
-            })
-            .collect(),
-    ))
+    Ok(Some(body[14..].as_chunks::<IDX_ENTRY>().0.iter().map(|e| decode_idx_entry(e, num)).collect()))
+}
+
+fn decode_idx_entry(e: &[u8; IDX_ENTRY], num: u64) -> (ObjectId, Loc) {
+    let id = ObjectId(e[..ID_LEN].try_into().unwrap());
+    let o = ID_LEN;
+    let offset = u64::from_le_bytes(e[o..o + 8].try_into().unwrap());
+    let stored = u32::from_le_bytes(e[o + 8..o + 12].try_into().unwrap());
+    let raw = u32::from_le_bytes(e[o + 12..o + 16].try_into().unwrap());
+    (id, Loc { pack: num, offset, stored, raw, flags: e[o + 16] })
+}
+
+/// Entries per window of a `.idx` read at the open of the store (#207):
+/// about 0.8 MB of file bytes and 1.2 MB of decoded entries. A whole `.idx`
+/// of a pack of tiny objects is about 24 MB (35 MB decoded).
+const IDX_WINDOW: usize = 16 * 1024;
+
+/// Pass 1 of a `.idx` read in windows: `Some(count)` if the file is an
+/// intact index, by the same tests as [`decode_index`] (magic, CRC, version,
+/// count), with one window in RAM at a time.
+fn idx_count(io: &dyn PackIo, num: u64) -> Result<Option<u64>> {
+    let Ok(len) = io.file_len(num, Kind::Idx) else { return Ok(None) };
+    if len < 18 {
+        return Ok(None);
+    }
+    let Ok(head) = io.read_part(num, Kind::Idx, 0, 14) else { return Ok(None) };
+    if &head[..4] != IDX_MAGIC {
+        return Ok(None);
+    }
+    let body = len - 4;
+    let Some(crc) = idx_crc(io, num, 0, body) else { return Ok(None) };
+    let Ok(tail) = io.read_part(num, Kind::Idx, body, 4) else { return Ok(None) };
+    if crc != u32::from_le_bytes(tail.try_into().unwrap()) {
+        return Ok(None);
+    }
+    check_version(&head, "index", num)?;
+    let n = u64::from_le_bytes(head[6..14].try_into().unwrap());
+    if n.checked_mul(IDX_ENTRY as u64).and_then(|s| s.checked_add(14)) != Some(body) {
+        return Ok(None);
+    }
+    Ok(Some(n))
+}
+
+/// The CRC of bytes `from..to` of the `.idx` of `num`, read in windows
+/// (`None`: a read failed).
+fn idx_crc(io: &dyn PackIo, num: u64, from: u64, to: u64) -> Option<u32> {
+    let step = (IDX_WINDOW * IDX_ENTRY) as u64;
+    let (mut crc, mut off) = (0u32, from);
+    while off < to {
+        let n = (to - off).min(step) as usize;
+        crc = crc32c::crc32c_append(crc, &io.read_part(num, Kind::Idx, off, n).ok()?);
+        off += n as u64;
+    }
+    Some(crc)
+}
+
+/// Pass 2: call `f` with the `count` entries of the `.idx` of `num` that
+/// pass 1 found intact, at most [`IDX_WINDOW`] at a time, in file order.
+/// `Ok(false)`: the file is not the one pass 1 read (its CRC changed).
+fn for_each_idx_window(io: &dyn PackIo, num: u64, count: u64, mut f: impl FnMut(&[(ObjectId, Loc)]) -> Result<()>) -> Result<bool> {
+    let head = io.read_part(num, Kind::Idx, 0, 14)?;
+    let mut crc = crc32c::crc32c(&head);
+    let mut window = Vec::with_capacity(IDX_WINDOW.min(usize::try_from(count).unwrap_or(IDX_WINDOW)));
+    let mut done = 0u64;
+    while done < count {
+        let k = (count - done).min(IDX_WINDOW as u64) as usize;
+        let b = io.read_part(num, Kind::Idx, 14 + done * IDX_ENTRY as u64, k * IDX_ENTRY)?;
+        crc = crc32c::crc32c_append(crc, &b);
+        window.clear();
+        window.extend(b.as_chunks::<IDX_ENTRY>().0.iter().map(|e| decode_idx_entry(e, num)));
+        f(&window)?;
+        done += k as u64;
+    }
+    let tail = io.read_part(num, Kind::Idx, 14 + count * IDX_ENTRY as u64, 4)?;
+    Ok(crc == u32::from_le_bytes(tail.try_into().unwrap()))
 }
 
 // ── Store ─────────────────────────────────────────────────────────────────────
@@ -1575,17 +1635,37 @@ impl ChunkStore {
         let limit = opts.index_memtable_limit.max(1);
         let last = nums.last().copied();
         for num in nums.into_iter().filter(|&n| n >= hwm.pack) {
-            let loaded = match io.read(num, Kind::Idx) {
-                Ok(b) => decode_index(&b, num)?,
-                Err(_) => None,
-            };
+            let count = idx_count(io, num)?;
             let gap = |e: &[(ObjectId, Loc)]| num == hwm.pack && !covers(e, hwm.offset);
             let missing = || format!("pack {num} lacks records that the index points to, below its high-water mark at {}", hwm.offset);
             let mut active = None;
-            let entries = match loaded {
-                // A sealed pack: nothing to write, also after the repair below.
-                Some(e) if gap(&e) => return Ok(Loaded::Rebuild { reason: missing(), resync: None }),
-                Some(e) => e,
+            let entries = match count {
+                // A sealed pack: nothing to write, also after the repair
+                // below. Its `.idx` is read in windows (#207): RAM holds one
+                // window, and for the pack at the hwm the spans of its
+                // records below the hwm (16 bytes each) for the gap check.
+                // The replay only fills the memtable, so a rebuild after it
+                // drops nothing that is on disk.
+                Some(n) => {
+                    let at_hwm = num == hwm.pack && hwm.offset != 0;
+                    let mut below = Vec::new();
+                    let same = for_each_idx_window(io, num, n, |w| {
+                        if at_hwm {
+                            below.extend(below_spans(w, hwm.offset));
+                        }
+                        inner.replay(w, hwm)
+                    });
+                    match same {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(Loaded::Rebuild { reason: format!("the .idx of pack {num} changed during the open"), resync: None }),
+                        Err(Error::Corrupt(reason)) => return Ok(Loaded::Rebuild { reason, resync: None }),
+                        Err(e) => return Err(e),
+                    }
+                    if at_hwm && !covers_spans(below, hwm.offset) {
+                        return Ok(Loaded::Rebuild { reason: missing(), resync: None });
+                    }
+                    None
+                }
                 None => {
                     let buf = io.read(num, Kind::Pack)?;
                     if buf.starts_with(PACK_MAGIC) {
@@ -1628,19 +1708,21 @@ impl ChunkStore {
                         io.open_rw(num)?.sync()?;
                         io.write_durable(num, Kind::Idx, &encode_index(&entries, false))?;
                     }
-                    entries
+                    Some(entries)
                 }
             };
-            match inner.replay(&entries, hwm) {
-                Ok(()) => {}
-                Err(Error::Corrupt(reason)) => return Ok(Loaded::Rebuild { reason, resync: None }),
-                Err(e) => return Err(e),
-            }
-            if let Some((file, len)) = active {
-                // The pack keeps all its entries (for its `.idx` at seal);
-                // only the memtable skips those below the hwm.
-                inner.active = Some(Active::new(num, file, len, entries, false));
-                continue;
+            if let Some(entries) = entries {
+                match inner.replay(&entries, hwm) {
+                    Ok(()) => {}
+                    Err(Error::Corrupt(reason)) => return Ok(Loaded::Rebuild { reason, resync: None }),
+                    Err(e) => return Err(e),
+                }
+                if let Some((file, len)) = active {
+                    // The pack keeps all its entries (for its `.idx` at seal);
+                    // only the memtable skips those below the hwm.
+                    inner.active = Some(Active::new(num, file, len, entries, false));
+                    continue;
+                }
             }
             if !opts.read_only && inner.index.mem_len() >= limit {
                 // Between two packs: every record of the packs up to `num`
@@ -3495,14 +3577,23 @@ fn covers(entries: &[(ObjectId, Loc)], hwm_offset: u64) -> bool {
     if hwm_offset == 0 {
         return true;
     }
-    let mut below: Vec<&Loc> = entries.iter().map(|(_, l)| l).filter(|l| l.offset < hwm_offset).collect();
-    below.sort_unstable_by_key(|l| l.offset);
+    covers_spans(below_spans(entries, hwm_offset), hwm_offset)
+}
+
+/// `(offset, end)` of each record of `entries` below `hwm_offset`.
+fn below_spans(entries: &[(ObjectId, Loc)], hwm_offset: u64) -> Vec<(u64, u64)> {
+    entries.iter().map(|(_, l)| l).filter(|l| l.offset < hwm_offset).map(|l| (l.offset, rec_end(l))).collect()
+}
+
+/// [`covers`] on the `(offset, end)` spans of the records below `hwm_offset`.
+fn covers_spans(mut below: Vec<(u64, u64)>, hwm_offset: u64) -> bool {
+    below.sort_unstable();
     let mut pos = PACK_HEADER as u64;
-    for l in below {
-        if l.offset != pos {
+    for (offset, end) in below {
+        if offset != pos {
             return false;
         }
-        pos = rec_end(l);
+        pos = end;
     }
     pos == hwm_offset
 }
@@ -3849,6 +3940,64 @@ mod index_tests {
         let mut r = Vec::new();
         encode_record_into(&mut r, id, 0, payload.len() as u32, payload);
         r
+    }
+
+    /// #207: the windowed read of a `.idx` gives the same entries as the
+    /// whole read, over more than two windows, and refuses what
+    /// `decode_index` refuses (a bad CRC, a wrong count, a cut file).
+    #[test]
+    #[cfg_attr(miri, ignore = "too slow under Miri")]
+    fn a_idx_read_in_windows_matches_the_whole_read() {
+        use crate::mem::MemIo;
+        let n = 2 * IDX_WINDOW + 7;
+        let entries: Vec<(ObjectId, Loc)> = (0..n as u64)
+            .map(|i| {
+                let id = Blake3_256.id(&i.to_le_bytes());
+                (id, Loc { pack: 5, offset: PACK_HEADER as u64 + i * 100, stored: 60, raw: 64, flags: (i % 3) as u8 })
+            })
+            .collect();
+        let mem = MemIo::new();
+        let b = encode_index(&entries, true);
+        mem.write_durable(5, Kind::Idx, &b).unwrap();
+        let whole = decode_index(&b, 5).unwrap().unwrap();
+        assert_eq!(idx_count(&mem, 5).unwrap(), Some(n as u64));
+        let mut got = Vec::new();
+        let mut windows = 0;
+        let same = for_each_idx_window(&mem, 5, n as u64, |w| {
+            assert!(w.len() <= IDX_WINDOW);
+            windows += 1;
+            got.extend_from_slice(w);
+            Ok(())
+        });
+        assert!(same.unwrap());
+        assert_eq!(windows, 3);
+        assert_eq!(got, whole);
+        assert_eq!(covers_spans(below_spans(&got, 10_000), 10_000), covers(&whole, 10_000));
+
+        // A flipped byte in the last window, a wrong count, a cut file, no file.
+        let mut bad = b.clone();
+        let at = bad.len() - 10;
+        bad[at] ^= 1;
+        mem.write_durable(5, Kind::Idx, &bad).unwrap();
+        assert_eq!(idx_count(&mem, 5).unwrap(), None);
+        mem.write_durable(5, Kind::Idx, &index_with_count(3)).unwrap();
+        assert_eq!(idx_count(&mem, 5).unwrap(), None);
+        mem.write_durable(5, Kind::Idx, &b[..b.len() - 1]).unwrap();
+        assert_eq!(idx_count(&mem, 5).unwrap(), None);
+        assert_eq!(idx_count(&mem, 6).unwrap(), None);
+        mem.write_durable(5, Kind::Idx, &index_with_count(0)).unwrap();
+        assert_eq!(idx_count(&mem, 5).unwrap(), Some(0));
+    }
+
+    /// The gap check on spans: a gap, an overlap and a short end fail.
+    #[test]
+    fn covers_spans_needs_records_from_the_header_to_the_hwm() {
+        let h = PACK_HEADER as u64;
+        assert!(covers_spans(vec![(h + 10, h + 30), (h, h + 10)], h + 30));
+        assert!(!covers_spans(vec![(h, h + 10), (h + 11, h + 30)], h + 30));
+        assert!(!covers_spans(vec![(h, h + 10), (h + 5, h + 30)], h + 30));
+        assert!(!covers_spans(vec![(h, h + 10)], h + 30));
+        assert!(!covers_spans(vec![], h + 30));
     }
 
     // A CRC-valid record with an unknown tag: real where a record must start
