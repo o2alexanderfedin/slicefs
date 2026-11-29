@@ -432,6 +432,35 @@ before the fix 60.22 MB.
 - 0.8 MB: one window of the `.idx` read.
 
 The `.idx` file bytes and the decoded list of a whole pack are no longer at
-the peak. Still read whole: the `.idx` of a pack that a GC compacts
-(`pack_entries`, it needs all entries of that pack) and the locality cache
-fill (capped by `locality::max_idx_len`).
+the peak. The locality cache fill still reads a `.idx` whole, but only one
+of at most 65,536 entries (`locality::MAX_ENTRIES`, about 3.6 MB).
+
+### GC and rehash after the windowed read
+
+A GC that compacts or punches a pack now reads its `.idx` in windows too,
+and puts each current entry at once into the tombstones (a victim) or the
+copies. Before, it held the decoded entries, then the victims and the
+copies, then the tombstones of the same pack. A punch still keeps the
+current entries of its pack (it needs the records between kept ones).
+
+`GCMEM_HEAPTRACK=1 scripts/gc-memory/run.sh 300000`, same machine, one
+store made by each run. Before: develop 938bea4. Logs:
+`.planning/debt-v2.3/gc-memory-gc-before.log` and `-after.log`.
+
+| Heap peak (heaptrack) | before | after |
+|---|---|---|
+| `gc` | 26.9 MB | 38.1 MB (1) |
+| `gc --full` | 92.0 MB | 13.8 MB |
+| `rehash --to sha256` | 221.3 MB | 147.1 MB (2) |
+
+(1) `gc` compacts no pack here. Its peak site is the read of index run
+pages (`run.rs:526`, 5.2 MB before, 25.3 MB after). It depends on the run
+layout of each new store (background merges), not on this change.
+
+(2) The new peak site of the rehash is the entry list of the active pack
+(`a.entries`, 75.5 MB): a writer keeps one entry (56 bytes) per record of
+the active pack until the pack is sealed, to write its sorted `.idx`. So it
+is up to about 75 MB for a 64 MiB pack of tiny objects, for each writer (a
+mount, seed, rehash). This bound is part of the write path; to remove it,
+the `.idx` would have to be built from sorted spills. It is not changed
+here.

@@ -803,41 +803,59 @@ const IDX_WINDOW: usize = 16 * 1024;
 
 /// Pass 1 of a `.idx` read in windows: `Some(count)` if the file is an
 /// intact index, by the same tests as [`decode_index`] (magic, CRC, version,
-/// count), with one window in RAM at a time.
-fn idx_count(io: &dyn PackIo, num: u64) -> Result<Option<u64>> {
-    let Ok(len) = io.file_len(num, Kind::Idx) else { return Ok(None) };
+/// count), with one window in RAM at a time. A missing file is `None`. Any
+/// other read error is `None` too at the open of the store (the pack scan
+/// rebuilds the entries), and an error with `strict` (a GC must stop and
+/// change nothing).
+fn idx_count(io: &dyn PackIo, num: u64, strict: bool) -> Result<Option<u64>> {
+    match idx_count_io(io, num)? {
+        Ok(n) => Ok(n),
+        Err(e) if !strict || e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// [`idx_count`] with the read error kept apart: the outer `Result` is a
+/// version error, the inner one a read error.
+fn idx_count_io(io: &dyn PackIo, num: u64) -> Result<io::Result<Option<u64>>> {
+    let len = match io.file_len(num, Kind::Idx) {
+        Ok(l) => l,
+        Err(e) => return Ok(Err(e)),
+    };
     if len < 18 {
-        return Ok(None);
+        return Ok(Ok(None));
     }
-    let Ok(head) = io.read_part(num, Kind::Idx, 0, 14) else { return Ok(None) };
-    if &head[..4] != IDX_MAGIC {
-        return Ok(None);
-    }
-    let body = len - 4;
-    let Some(crc) = idx_crc(io, num, 0, body) else { return Ok(None) };
-    let Ok(tail) = io.read_part(num, Kind::Idx, body, 4) else { return Ok(None) };
-    if crc != u32::from_le_bytes(tail.try_into().unwrap()) {
-        return Ok(None);
+    let read = || -> io::Result<(Vec<u8>, u32, Vec<u8>)> {
+        let head = io.read_part(num, Kind::Idx, 0, 14)?;
+        let crc = idx_crc(io, num, 0, len - 4)?;
+        let tail = io.read_part(num, Kind::Idx, len - 4, 4)?;
+        Ok((head, crc, tail))
+    };
+    let (head, crc, tail) = match read() {
+        Ok(r) => r,
+        Err(e) => return Ok(Err(e)),
+    };
+    if &head[..4] != IDX_MAGIC || crc != u32::from_le_bytes(tail.try_into().unwrap()) {
+        return Ok(Ok(None));
     }
     check_version(&head, "index", num)?;
     let n = u64::from_le_bytes(head[6..14].try_into().unwrap());
-    if n.checked_mul(IDX_ENTRY as u64).and_then(|s| s.checked_add(14)) != Some(body) {
-        return Ok(None);
+    if n.checked_mul(IDX_ENTRY as u64).and_then(|s| s.checked_add(14)) != Some(len - 4) {
+        return Ok(Ok(None));
     }
-    Ok(Some(n))
+    Ok(Ok(Some(n)))
 }
 
-/// The CRC of bytes `from..to` of the `.idx` of `num`, read in windows
-/// (`None`: a read failed).
-fn idx_crc(io: &dyn PackIo, num: u64, from: u64, to: u64) -> Option<u32> {
+/// The CRC of bytes `from..to` of the `.idx` of `num`, read in windows.
+fn idx_crc(io: &dyn PackIo, num: u64, from: u64, to: u64) -> io::Result<u32> {
     let step = (IDX_WINDOW * IDX_ENTRY) as u64;
     let (mut crc, mut off) = (0u32, from);
     while off < to {
         let n = (to - off).min(step) as usize;
-        crc = crc32c::crc32c_append(crc, &io.read_part(num, Kind::Idx, off, n).ok()?);
+        crc = crc32c::crc32c_append(crc, &io.read_part(num, Kind::Idx, off, n)?);
         off += n as u64;
     }
-    Some(crc)
+    Ok(crc)
 }
 
 /// Pass 2: call `f` with the `count` entries of the `.idx` of `num` that
@@ -1635,7 +1653,7 @@ impl ChunkStore {
         let limit = opts.index_memtable_limit.max(1);
         let last = nums.last().copied();
         for num in nums.into_iter().filter(|&n| n >= hwm.pack) {
-            let count = idx_count(io, num)?;
+            let count = idx_count(io, num, false)?;
             let gap = |e: &[(ObjectId, Loc)]| num == hwm.pack && !covers(e, hwm.offset);
             let missing = || format!("pack {num} lacks records that the index points to, below its high-water mark at {}", hwm.offset);
             let mut active = None;
@@ -2754,7 +2772,7 @@ impl ChunkStore {
     fn has_unlisted_bytes(&self, num: u64, entries: u64) -> Result<bool> {
         let mut head = [0u8; PACK_HEADER];
         self.io.open_read(num)?.read_at(&mut head, 0)?;
-        Ok(is_punched(&head) || self.pack_entries(num)?.len() as u64 != entries)
+        Ok(is_punched(&head) || self.pack_entry_count(num)? != entries)
     }
 
     /// Step 4 of `gc_finish` for one group of selected packs: the plans
@@ -2781,40 +2799,65 @@ impl ChunkStore {
                 Some(d) => !d.contains(id),
                 None => keep(id),
             };
-            let mut current = Vec::new();
-            for (id, l) in self.pack_entries(num)? {
-                if matches!(snap.get_verified(&id)?, Some(c) if c.pack == num && c.offset == l.offset) {
-                    current.push((id, l));
+            // Each current entry goes at once to the tombstones (a victim)
+            // or to the copies, a window at a time (#207): the pack's
+            // entries are not held as a list first. Only a punch needs the
+            // list of the current entries (its victims are the records
+            // between kept ones).
+            let punch = act == GcAct::Punch;
+            let mut n_current = 0u64;
+            let mut listed = Vec::new();
+            let mut tombs: Vec<(ObjectId, u64)> = Vec::new();
+            let mut copies = Vec::new();
+            let (mut raw, mut stored) = (0u64, 0u64);
+            self.for_each_pack_entry(num, |w| {
+                for &(id, l) in w {
+                    if !matches!(snap.get_verified(&id)?, Some(c) if c.pack == num && c.offset == l.offset) {
+                        continue;
+                    }
+                    n_current += 1;
+                    if punch {
+                        listed.push((id, l));
+                    } else if keep(&id) {
+                        copies.push((id, l));
+                    } else {
+                        tombs.push((id, num));
+                        raw += l.raw as u64;
+                        stored += l.stored as u64;
+                    }
                 }
-            }
-            if current.len() as u64 != entries {
+                Ok(())
+            })?;
+            if n_current != entries {
                 // The entry list of the pack does not have every entry that
                 // the index has: the pack must not change.
                 tracing::warn!(
-                    "chunk store: GC keeps pack {num}: its entry list has {} of the {entries} entries that the index has",
-                    current.len()
+                    "chunk store: GC keeps pack {num}: its entry list has {n_current} of the {entries} entries that the index has"
                 );
                 st.kept_objects += entries;
                 continue;
             }
-            let (victims, copies) = if act == GcAct::Punch {
-                let v = punch_victims(&current, &keep);
+            if punch {
+                let v = punch_victims(&listed, &keep);
+                drop(listed);
                 if v.is_empty() {
                     st.kept_objects += entries;
                     continue;
                 }
-                (v, Vec::new())
-            } else {
-                current.into_iter().partition(|(id, _)| !keep(id))
-            };
-            let run = if victims.is_empty() {
+                raw = v.iter().map(|(_, l)| l.raw as u64).sum();
+                stored = v.iter().map(|(_, l)| l.stored as u64).sum();
+                tombs = v.iter().map(|(id, _)| (*id, num)).collect();
+            }
+            let victims = tombs.len() as u64;
+            let run = if tombs.is_empty() {
                 None
             } else {
                 let n = self.held(holds).index.take_run_num();
                 pending.push(n);
-                let mut tombs: Vec<(ObjectId, u64)> = victims.iter().map(|(id, _)| (*id, num)).collect();
                 tombs.sort_unstable_by_key(|(id, _)| *id);
-                Some(Arc::new(self.index.write_pending(io, n, &tombs)?))
+                let run = Arc::new(self.index.write_pending(io, n, &tombs)?);
+                drop(tombs);
+                Some(run)
             };
             if !copies.is_empty() {
                 // The copies get newer places in the memtable; a flush at
@@ -2840,16 +2883,7 @@ impl ChunkStore {
                     self.flush_if_full()?;
                 }
             }
-            plans.push(GcPlan {
-                num,
-                act,
-                run,
-                victims: victims.len() as u64,
-                raw: victims.iter().map(|(_, l)| l.raw as u64).sum(),
-                stored: victims.iter().map(|(_, l)| l.stored as u64).sum(),
-                entries,
-                dropped: false,
-            });
+            plans.push(GcPlan { num, act, run, victims, raw, stored, entries, dropped: false });
         }
         Ok(plans)
     }
@@ -2905,19 +2939,28 @@ impl ChunkStore {
         Ok(())
     }
 
-    /// The entries of a sealed pack: its `.idx`, or a scan of the pack if
-    /// the `.idx` is missing or damaged. A read error is returned.
-    fn pack_entries(&self, num: u64) -> Result<Vec<(ObjectId, Loc)>> {
-        match self.io.read(num, Kind::Idx) {
-            Ok(b) => {
-                if let Some(e) = decode_index(&b, num)? {
-                    return Ok(e);
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+    /// Call `f` with the entries of a sealed pack, a window at a time: its
+    /// `.idx` (read in windows, #207), or a scan of the pack if the `.idx`
+    /// is missing or damaged. A read error is returned. A `.idx` that
+    /// changes between its two passes (it should not: a GC holds the store)
+    /// is an error, and that pack is not changed.
+    fn for_each_pack_entry(&self, num: u64, mut f: impl FnMut(&[(ObjectId, Loc)]) -> Result<()>) -> Result<()> {
+        if let Some(n) = idx_count(&*self.io, num, true)? {
+            return match for_each_idx_window(&*self.io, num, n, f)? {
+                true => Ok(()),
+                false => Err(Error::Corrupt(format!("the .idx of pack {num} changed during a read"))),
+            };
         }
-        resync_scan(&self.io.read(num, Kind::Pack)?, num)
+        f(&resync_scan(&self.io.read(num, Kind::Pack)?, num)?)
+    }
+
+    /// The number of entries of a sealed pack: the count of its intact
+    /// `.idx` (no decode), else the entries of a scan of the pack.
+    fn pack_entry_count(&self, num: u64) -> Result<u64> {
+        if let Some(n) = idx_count(&*self.io, num, true)? {
+            return Ok(n);
+        }
+        Ok(resync_scan(&self.io.read(num, Kind::Pack)?, num)?.len() as u64)
     }
 
     /// Merge the runs that one GC install added into one run (see
@@ -2993,33 +3036,39 @@ impl ChunkStore {
         let skip = |e: &Error| {
             tracing::warn!("chunk store: GC does not punch pack {num} ({e}); its dead bytes stay until a later GC");
         };
-        let entries = match self.pack_entries(num) {
-            Ok(e) => e,
-            Err(e) => {
-                skip(&e);
-                return Ok(());
-            }
-        };
-        let end = entries.iter().map(|(_, l)| rec_end(l)).max().unwrap_or(0);
+        let mut end = 0;
         let mut rest = Vec::new();
         let mut dead = Vec::new();
-        for (id, l) in entries {
-            match self.index.get_verified(&id) {
-                Ok(Some(c)) if c.pack == num && c.offset == l.offset => rest.push((id, l)),
-                Ok(_) => dead.push(l),
-                Err(e) => {
-                    if let Error::Corrupt(m) = &e {
-                        let inner = self.held(holds);
-                        if !inner.index.rebuild_requested() {
-                            if let Err(e) = inner.index.request_rebuild(io, m) {
-                                tracing::warn!("chunk store: cannot ask for a rebuild of the index: {e}");
-                            }
-                        }
+        let mut lookup_err = None;
+        let walked = self.for_each_pack_entry(num, |w| {
+            for &(id, l) in w {
+                end = end.max(rec_end(&l));
+                match self.index.get_verified(&id) {
+                    Ok(Some(c)) if c.pack == num && c.offset == l.offset => rest.push((id, l)),
+                    Ok(_) => dead.push(l),
+                    Err(e) => {
+                        lookup_err = Some(e);
+                        return Err(Error::Corrupt(String::new()));
                     }
-                    skip(&e);
-                    return Ok(());
                 }
             }
+            Ok(())
+        });
+        if let Some(e) = lookup_err {
+            if let Error::Corrupt(m) = &e {
+                let inner = self.held(holds);
+                if !inner.index.rebuild_requested() {
+                    if let Err(e) = inner.index.request_rebuild(io, m) {
+                        tracing::warn!("chunk store: cannot ask for a rebuild of the index: {e}");
+                    }
+                }
+            }
+            skip(&e);
+            return Ok(());
+        }
+        if let Err(e) = walked {
+            skip(&e);
+            return Ok(());
         }
         let mut ranges = punch_ranges(rest.iter().map(|(_, l)| l).collect(), end);
         // Only the gaps with a removed record (not the holes of earlier GCs).
@@ -3960,7 +4009,7 @@ mod index_tests {
         let b = encode_index(&entries, true);
         mem.write_durable(5, Kind::Idx, &b).unwrap();
         let whole = decode_index(&b, 5).unwrap().unwrap();
-        assert_eq!(idx_count(&mem, 5).unwrap(), Some(n as u64));
+        assert_eq!(idx_count(&mem, 5, true).unwrap(), Some(n as u64));
         let mut got = Vec::new();
         let mut windows = 0;
         let same = for_each_idx_window(&mem, 5, n as u64, |w| {
@@ -3979,14 +4028,14 @@ mod index_tests {
         let at = bad.len() - 10;
         bad[at] ^= 1;
         mem.write_durable(5, Kind::Idx, &bad).unwrap();
-        assert_eq!(idx_count(&mem, 5).unwrap(), None);
+        assert_eq!(idx_count(&mem, 5, true).unwrap(), None);
         mem.write_durable(5, Kind::Idx, &index_with_count(3)).unwrap();
-        assert_eq!(idx_count(&mem, 5).unwrap(), None);
+        assert_eq!(idx_count(&mem, 5, true).unwrap(), None);
         mem.write_durable(5, Kind::Idx, &b[..b.len() - 1]).unwrap();
-        assert_eq!(idx_count(&mem, 5).unwrap(), None);
-        assert_eq!(idx_count(&mem, 6).unwrap(), None);
+        assert_eq!(idx_count(&mem, 5, true).unwrap(), None);
+        assert_eq!(idx_count(&mem, 6, true).unwrap(), None);
         mem.write_durable(5, Kind::Idx, &index_with_count(0)).unwrap();
-        assert_eq!(idx_count(&mem, 5).unwrap(), Some(0));
+        assert_eq!(idx_count(&mem, 5, true).unwrap(), Some(0));
     }
 
     /// The gap check on spans: a gap, an overlap and a short end fail.
