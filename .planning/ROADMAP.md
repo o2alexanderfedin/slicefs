@@ -363,7 +363,17 @@ Plans:
   2. Scrub memory is bounded: manifests are streamed, and no whole file and no full key set is held in RAM (#210); a measurement on a store with many objects shows peak memory that does not grow with the object count
   3. `slicefs scrub --json` gives the same report; exit codes are 0 (clean), 1 (corruption found) and 2 (scrub could not run); a test plants a bad chunk that two files share, and scrub lists both files and exits 1
   4. `docs/user/scrub.md` says when to run scrub, its run time, the output, the exit codes, and what to do after corruption; `slicefs scrub --help` matches it
-**Plans**: TBD
+**Plans:** 3 plans
+
+Plans:
+**Wave 1**
+- [ ] 29-01-PLAN.md — Tracer: streamed verify pass (two external sorters), capped bad set and path list, path pass on the live root, text and JSON report, exit 1 and 2 in `main.rs`, the shared-chunk test on the real binary (wave 1)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 29-02-PLAN.md — Every snapshot in version order, spilled xattrs, hard links, a walk that goes on after a bad manifest or map, `unreadable metadata` entries, cap tests, exit 0 and 2 tests, `scrub --help` exit block (wave 2)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 29-03-PLAN.md — Scrub rows in `scripts/gc-memory/` (clean and damaged), one run at 30k and 300k files, `docs/research/gc-memory.md`, `docs/user/scrub.md` checked against `--help`, phase gate; no change under `crates/` (wave 3)
 
 ### Phase 30: Limits page
 
