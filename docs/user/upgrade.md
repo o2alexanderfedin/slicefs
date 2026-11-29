@@ -15,6 +15,50 @@ snapshot commands.
 
 ## What to do with a format 7 store
 
-Keep using SliceFS v2.3.0 for it. The steps to copy a format 7 store into a
-new format 8 store will be added to this page with issue #155. A copy of the
-live tree does not carry over the snapshots of the old store.
+Keep using SliceFS v2.3.0 for it, or copy its files into a new format 8
+store with the steps below. The old store does not change. Both mounts run
+on the same host. These steps were tested on Linux (in Docker, with
+`scripts/docker-linux-test/run.sh upgrade`); they were not tested on macOS.
+
+You need two `slicefs` binaries:
+
+- `slicefs-old`: SliceFS v2.3.0. Build it from the tag in a separate
+  checkout: `git clone https://github.com/o2alexanderfedin/slicefs slicefs-old`,
+  `cd slicefs-old`, `git checkout v2.3.0`, `cargo build --release -p slicefs-cli`.
+  The binary is `slicefs-old/target/release/slicefs`.
+- `slicefs`: this release.
+
+You also need `rsync` (3.x, for `-A` and `-X`). On macOS, `brew install rsync`.
+
+### Copy the live tree
+
+1. Unmount the old store if it is mounted.
+2. Mount the old store with v2.3.0:
+   `slicefs-old mount /mnt/old --store old-store &`
+3. Make a new, empty store with this release, and mount it:
+   `mkdir empty && slicefs seed new-store empty`, then
+   `slicefs mount /mnt/new --store new-store &`
+4. Copy the files, with hard links, ACLs and xattrs:
+   `rsync -aHAX --numeric-ids /mnt/old/ /mnt/new/`
+5. Unmount both: `slicefs-old unmount /mnt/old` and `slicefs unmount /mnt/new`.
+6. Check the new store: `slicefs scrub new-store` must exit 0. Compare the
+   trees if you want: mount both again and run
+   `diff -r /mnt/old /mnt/new`.
+
+### Copy the snapshots too (optional)
+
+A copy of the live tree does not carry over the snapshots. To keep them, copy
+each snapshot before the live tree, in version order:
+
+1. List them: `slicefs-old snapshot list old-store`.
+2. Make the new store as in step 3 above. Then, for each snapshot N,
+   oldest first:
+   - `slicefs-old mount /mnt/old --store old-store --snapshot N &` (read-only)
+   - `slicefs mount /mnt/new --store new-store &`
+   - `rsync -aHAX --numeric-ids --delete /mnt/old/ /mnt/new/`
+   - unmount both
+   - `slicefs snapshot create new-store --name <the old name>`
+3. Then copy the live tree with `--delete`, as in the steps above.
+
+The new snapshots get new version numbers (1, 2, 3, ...) and new dates. The
+files are stored once: the same data in two snapshots uses no more space.

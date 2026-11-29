@@ -15,6 +15,7 @@
 #        scripts/docker-linux-test/run.sh pool-bench   (POOL-05 bench: 16 clients at 1-16 workers, release; POOL_BENCH_QUICK=1, POOL_BENCH_N, POOL_BENCH_ROUNDS, POOL_BENCH_EXTRA; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh coverage   (TSAFE-05: line coverage of the tests and the FUSE smoke; COVERAGE_FLOOR gates the tests number; see coverage.sh)
 #        scripts/docker-linux-test/run.sh crash kill|stop   (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml; see crash-host.sh)
+#        scripts/docker-linux-test/run.sh upgrade   (the copy steps of docs/user/upgrade.md from a v2.3.0 store; builds the tag v2.3.0 from a worktree in target/v2.3.0-src; by hand)
 #        scripts/docker-linux-test/run.sh snapshot-delete   (#90: snapshot delete, then gc frees what only that snapshot used; by hand)
 #        scripts/docker-linux-test/run.sh soak   (CRSH-03: the long run with unmount and mount and a memory cap; by hand; see crash-host.sh)
 #        scripts/docker-linux-test/run.sh index-bench [SIZES...]   (default sizes: 1000000 10000000)
@@ -66,6 +67,12 @@ case "${1:-all}" in
         rustc -V
         cargo test -q --release -p slicefs-cli ${HARNESS_FEATURES:+--features "$HARNESS_FEATURES"} --test stress_harness -- --ignored --exact --nocapture "$@"' harness ${@+"$@"} ;;
   snapshot-delete) "${RUN[@]}" bash -c 'cargo build -q -p slicefs-cli && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/snapshot-delete.sh /target/debug/slicefs' ;;
+  upgrade)
+    # The source of v2.3.0 goes under target/ (git-ignored), as a detached
+    # worktree; rsync is installed in this container only.
+    OLD_SRC="$REPO/target/v2.3.0-src"
+    [ -d "$OLD_SRC" ] || git -C "$REPO" worktree add -q --detach "$OLD_SRC" v2.3.0
+    "${RUN[@]}" bash -c 'apt-get -qq update >/dev/null && apt-get -qq install -y rsync >/dev/null && cargo build -q -p slicefs-cli && (cd /src/target/v2.3.0-src && RUSTC_WRAPPER= CARGO_TARGET_DIR=/target/v2.3.0 cargo build -q -p slicefs-cli) && { w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w; } && /dk/upgrade-copy.sh /target/debug/slicefs /target/v2.3.0/debug/slicefs' ;;
   crash) exec "$HERE/crash-host.sh" "$@" ;;
   soak) exec "$HERE/crash-host.sh" "$@" ;;
   index-bench)
