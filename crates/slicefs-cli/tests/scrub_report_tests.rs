@@ -176,6 +176,22 @@ fn no_store_exits_2() {
     assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
 }
 
+/// `--json`: the error line is valid JSON, also when the message has a
+/// quote, a backslash and a newline (the store path is in the message).
+#[test]
+fn json_error_line_is_escaped() {
+    let dir = TempDir::new().unwrap();
+    let odd = dir.path().join("a\"b\\c\nd");
+    std::fs::create_dir(&odd).unwrap();
+    let out = scrub(&odd, true);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    let line = err.lines().next().unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}"));
+    let msg = v["error"].as_str().expect("error string");
+    assert!(msg.contains("a\"b\\c"), "{msg}");
+}
+
 /// Output, [Exit codes]: a legacy store (a `dictionary.bin`) exits 2.
 #[test]
 fn legacy_store_exits_2() {

@@ -6,6 +6,12 @@ use slicefs_cli::{cli, gc, mount, rehash, scrub, seed, snapshot, stats, unmount}
 use clap::Parser;
 use cli::{Cli, Cmd};
 
+/// The `--json` error line: one JSON object, with the message escaped
+/// (quotes, backslashes, newlines and control characters).
+fn json_error(e: &dyn std::error::Error) -> String {
+    serde_json::json!({ "error": e.to_string() }).to_string()
+}
+
 fn main() {
     // The allocator first, before any thread starts, for every command:
     // the offline ones (seed, gc, rehash, scrub, ...) free large blocks
@@ -39,7 +45,7 @@ fn main() {
                 meta_cache_size,
             ) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs mount error: {e}");
                 }
@@ -49,7 +55,7 @@ fn main() {
         Cmd::Unmount { mountpoint, store } => {
             if let Err(e) = unmount::run_unmount(&mountpoint, store.as_deref()) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs unmount error: {e}");
                 }
@@ -59,7 +65,7 @@ fn main() {
         Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt } => {
             if let Err(e) = seed::run_seed_with_salt(&store, &source_dir, hash.as_deref(), chunk_profile, boundary_salt) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs seed error: {e}");
                 }
@@ -69,7 +75,7 @@ fn main() {
         Cmd::Gc { store, full } => {
             if let Err(e) = gc::run_gc_mode(&store, full) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs gc error: {e}");
                 }
@@ -79,7 +85,7 @@ fn main() {
         Cmd::Rehash { to, dry_run, store } => {
             if let Err(e) = rehash::run_rehash(&store, &to, dry_run) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs rehash error: {e}");
                 }
@@ -89,7 +95,7 @@ fn main() {
         Cmd::Snapshot { action } => {
             if let Err(e) = snapshot::run_snapshot(action) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs snapshot error: {e}");
                 }
@@ -99,7 +105,7 @@ fn main() {
         Cmd::Stats { store } => {
             if let Err(e) = stats::run_stats(&store, json) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs stats error: {e}");
                 }
@@ -109,7 +115,7 @@ fn main() {
         Cmd::Scrub { store } => {
             if let Err(e) = scrub::run_scrub(&store, json) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs scrub error: {e}");
                 }
