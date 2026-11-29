@@ -26,21 +26,21 @@ decisions:
   - "One mount per store: the page says one mount at a time and names the flock caveat; the ro_compat shared-lock case is left out (an edge case)."
   - "'Thousands of snapshots' is worded as a design note with no test."
   - "#210 is not a known issue: open on GitHub but fixed in phase 29."
-  - "Known issues a user can hit: #170, #174, #166, #207, #141, #196, #90, #92, plus 4 gaps with no issue."
+  - "Known issues a user can hit: #170 with #174, #166, #207, #141, #196, #90, #92, plus 4 gaps with no issue (11 items)."
 metrics:
-  duration: about 45 min
+  duration: not measured
   completed: 2026-11-28
 actuals:
-  tokens: 5900
+  tokens: 6000
   tasks: 3
-  commits: 3
+  commits: 5
 plan_head_before: 24d16aa81801e7a3fc5a04cf784b8853e4610d99
-plan_head_after: e7be3175741f9ca9902b08b3720c79fef8fa34d4
+plan_head_after: 1d07062bdc22efd28f7467f068c7a115e850ef7c
 ---
 
 # Phase 30 Plan 01: the limits page Summary
 
-The user page `docs/user/limits.md` gives the status, the crash guarantees (by event and by sync state, with the 50-round kill and stop results and the 20-minute soak), the limits, the platforms, scrub and 12 known issues. Each of its 76 facts has a checked source in `30-FACTS.md`. The README has a "Status and limits" section that links to the page.
+The user page `docs/user/limits.md` gives the status, the crash guarantees (by event and by sync state, with the 50-round kill and stop results and the 20-minute soak), the limits, the platforms, scrub and 11 known issues. Each of its 76 facts has a checked source in `30-FACTS.md`. The README has a "Status and limits" section that links to the page.
 
 ## Tasks
 
@@ -49,6 +49,8 @@ The user page `docs/user/limits.md` gives the status, the crash guarantees (by e
 | 1 | The user page | 32c9ad8 | docs/user/limits.md |
 | 2 | The fact check (DOCS-02) | 59d49b9 | .planning/phases/30-limits-page/30-FACTS.md |
 | 3 | README section | e7be317 | README.md |
+| - | Summary | 11b21b1 | 30-01-SUMMARY.md |
+| - | Known issues checked against the code (review fix) | 1d07062 | docs/user/limits.md, 30-FACTS.md |
 
 ## Page outline
 
@@ -60,7 +62,7 @@ The user page `docs/user/limits.md` gives the status, the crash guarantees (by e
 4. Platforms: Linux libfuse; macOS FUSE-T 1.2.x FSKit only, 1 worker;
    no Windows.
 5. Scrub: one line and a link.
-6. Known issues: 8 issue links and 4 gaps.
+6. Known issues: 7 items with 9 issue links, and 4 gaps.
 
 ## Checks
 
@@ -85,6 +87,14 @@ The user page `docs/user/limits.md` gives the status, the crash guarantees (by e
   names it so. `--workers` is in the memory table because each worker
   adds memory.
 
+- **Review fix (1d07062):** the issue rows had only the issue text as
+  source. Checked against the code: #170 is fixed in part (commit d0c0bd0:
+  a write retries for up to 60 s, then EIO), so the page gives that rule
+  with #174. #141, #166, #196 and the `--wal-strategy` gap now have code
+  sources. The soak results are apart from the GitHub runs (another host).
+  README line numbers in FACTS are updated, the old lines pinned to
+  `README.md@24d16aa`.
+
 ## Facts dropped or found wrong
 
 See the last section of `30-FACTS.md`. In short: dropped "entries in one
@@ -104,4 +114,4 @@ None.
 ## Self-Check: PASSED
 
 - FOUND: docs/user/limits.md, .planning/phases/30-limits-page/30-FACTS.md, README.md section
-- FOUND: 32c9ad8, 59d49b9, e7be317
+- FOUND: 32c9ad8, 59d49b9, e7be317, 11b21b1, 1d07062
