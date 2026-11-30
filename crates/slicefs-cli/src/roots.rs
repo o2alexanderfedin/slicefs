@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use metadata::registry::{validate_name, RefEntry, RefId, RefKind, Registry};
+use metadata::registry::{validate_name, RefEntry, RefId, RefKind, Registry, PROP_DEFAULT, PROP_EXPIRES};
 use metadata::segment::{scan_store, SegmentError, StoreState};
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::StoreIo;
@@ -231,7 +231,13 @@ pub(crate) fn print_refs(store: &Path, registry: &Registry, keep: impl Fn(&RefEn
         if mounted {
             flags.push("mounted");
         }
-        let props: Vec<String> = e.props.iter().filter(|(k, _)| k.as_str() != "name").map(|(k, v)| format!("{}={}", printable(k), printable(v))).collect();
+        // `name`, `default` and `expires` have their own columns (NAME, FLAGS, EXPIRES).
+        let props: Vec<String> = e
+            .props
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "name" | PROP_DEFAULT | PROP_EXPIRES))
+            .map(|(k, v)| format!("{}={}", printable(k), printable(v)))
+            .collect();
         let dash = |s: String| if s.is_empty() { "-".to_owned() } else { s };
         rows.push([
             e.id.hex()[..*len].to_owned(),
