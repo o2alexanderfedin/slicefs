@@ -7,7 +7,6 @@
 //!   - Metadata operations (chmod, chown, mtime, xattr)
 //!   - Directory operations (mkdir, readdir, rmdir, rename)
 //!   - Symlink and hard link E2E
-//!   - Snapshot E2E
 //!   - WAL/Crash recovery E2E
 //!   - Dedup verification
 //!   - Edge cases (empty files, special names, deep nesting, many files)
@@ -35,17 +34,6 @@ fn fresh_fs() -> (SliceFsFilesystem, TempDir) {
     let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
     let meta = DictMetadataStore::new(io.clone());
     let fs = SliceFsFilesystem::new(meta, io, None);
-    (fs, dir)
-}
-
-fn fresh_fs_with_wal() -> (SliceFsFilesystem, TempDir) {
-    let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-    let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
-    let mut meta = DictMetadataStore::new(io.clone());
-    meta.set_wal(wal);
-    let fs = SliceFsFilesystem::new(meta, io, Some(dir.path().to_path_buf()));
     (fs, dir)
 }
 
@@ -728,74 +716,6 @@ fn test_hardlink_nlink_count() {
 
     fs.simulate_unlink(1, "link1.txt").unwrap();
     assert_eq!(fs.meta().get_inode(ino).unwrap().nlinks, 2);
-}
-
-// ════════════════════════════════════════════════════════════════════════════
-// 8. Snapshot E2E
-// ════════════════════════════════════════════════════════════════════════════
-
-#[test]
-fn test_snapshot_preserves_state_after_modifications() {
-    let (fs, dir) = fresh_fs_with_wal();
-
-    // Create initial file
-    let ino = create_file_with_content(&fs, 1, "data.txt", b"snapshot version 1");
-
-    // Create a named snapshot
-    let snap = fs.meta().create_snapshot(Some("v1".to_string())).unwrap();
-    assert_eq!(snap.version, 1);
-    assert_eq!(snap.name, Some("v1".to_string()));
-
-    // Modify the file after snapshot
-    let (fh, _) = fs.test_open(ino, libc::O_WRONLY | libc::O_TRUNC).unwrap();
-    fs.test_write(fh, 0, b"modified after snapshot").unwrap();
-    fs.test_release(ino, fh).unwrap();
-
-    // Current state should have modified content
-    let current_content = fs.test_read(ino, 0, 1024).unwrap();
-    assert_eq!(current_content, b"modified after snapshot");
-
-    // Load the snapshot root and verify it has the original content
-    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
-    let snap_store = DictMetadataStore::load_from_root(io, &snap.root).unwrap();
-    let snap_ino = snap_store.lookup(1, "data.txt").unwrap();
-    let snap_manifest = snap_store.get_manifest(snap_ino).unwrap();
-    let snap_content = fs.read_content(&snap_manifest[0]).unwrap();
-    assert_eq!(
-        snap_content, b"snapshot version 1",
-        "snapshot must preserve original content"
-    );
-}
-
-#[test]
-fn test_snapshot_list_and_find() {
-    let (fs, _dir) = fresh_fs_with_wal();
-
-    create_file_with_content(&fs, 1, "f1.txt", b"v1");
-    let snap1 = fs
-        .meta()
-        .create_snapshot(Some("release-1".to_string()))
-        .unwrap();
-
-    create_file_with_content(&fs, 1, "f2.txt", b"v2");
-    let snap2 = fs
-        .meta()
-        .create_snapshot(Some("release-2".to_string()))
-        .unwrap();
-
-    // List all snapshots
-    let snaps = fs.meta().list_snapshots();
-    assert_eq!(snaps.len(), 2);
-    assert_eq!(snaps[0].version, snap1.version);
-    assert_eq!(snaps[1].version, snap2.version);
-
-    // Find by name
-    let found = fs.meta().find_snapshot("release-1").unwrap();
-    assert_eq!(found.version, snap1.version);
-
-    // Find by version number
-    let found2 = fs.meta().find_snapshot(&snap2.version.to_string()).unwrap();
-    assert_eq!(found2.name, Some("release-2".to_string()));
 }
 
 // ════════════════════════════════════════════════════════════════════════════

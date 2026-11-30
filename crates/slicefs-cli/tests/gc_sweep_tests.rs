@@ -1,5 +1,5 @@
 //! Offline GC frees the stored objects of deleted files (#25), and keeps the
-//! objects of live files and of snapshots.
+//! objects of live files.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -52,36 +52,30 @@ fn read_at_root(store: &Path, root: &ObjectKey, name: &str) -> Vec<u8> {
 }
 
 #[test]
-fn gc_frees_deleted_files_and_keeps_live_and_snapshot_data() {
+fn gc_frees_deleted_files_and_keeps_live_data() {
     let dir = TempDir::new().unwrap();
     let store = dir.path();
-    let (keep, snap, del) = (data(1, 300_000), data(2, 300_000), data(3, 300_000));
-    let snap_root = {
+    let (keep, del) = (data(1, 300_000), data(3, 300_000));
+    {
         let fs = make_fs(store);
         write_file(&fs, "keep.bin", &keep);
-        write_file(&fs, "snap.bin", &snap);
         fs.meta().commit().unwrap();
-        let s = fs.meta().create_snapshot(Some("s1".into())).unwrap();
-        // del.bin is committed after the snapshot, then deleted: no kept root has it.
         write_file(&fs, "del.bin", &del);
         fs.meta().commit().unwrap();
-        fs.simulate_unlink(1, "snap.bin").unwrap();
         fs.simulate_unlink(1, "del.bin").unwrap();
         fs.meta().commit().unwrap();
         fs.meta().shutdown_wal().unwrap();
-        s.root
-    };
+    }
     let before = objects(store);
 
     run_gc(store).unwrap();
 
     let after = objects(store);
-    // del.bin is in no root: its ~40 objects go. snap.bin is in the snapshot.
+    // del.bin is in no root: its ~40 objects go.
     assert!(after + 30 < before, "gc must free del.bin objects: before {before}, after {after}");
     let (root, _) = load_store_from_segments(&store.join("segments")).unwrap();
-    assert_eq!(read_at_root(store, &root.unwrap(), "keep.bin"), keep);
-    assert_eq!(read_at_root(store, &snap_root, "snap.bin"), snap);
-    assert_eq!(read_at_root(store, &snap_root, "keep.bin"), keep);
+    let root = root.unwrap();
+    assert_eq!(read_at_root(store, &root, "keep.bin"), keep);
 
     // A second run frees at most the false positives of the first mark
     // (each mark is a Bloom filter with its own salt, #113), and keeps the
@@ -89,8 +83,7 @@ fn gc_frees_deleted_files_and_keeps_live_and_snapshot_data() {
     run_gc(store).unwrap();
     let again = objects(store);
     assert!(again <= after && again + 5 >= after, "after {after}, again {again}");
-    assert_eq!(read_at_root(store, &snap_root, "snap.bin"), snap);
-    assert_eq!(read_at_root(store, &snap_root, "keep.bin"), keep);
+    assert_eq!(read_at_root(store, &root, "keep.bin"), keep);
 }
 
 #[test]

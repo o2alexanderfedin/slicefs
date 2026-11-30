@@ -113,52 +113,6 @@ fn slicefs(args: &[&std::ffi::OsStr]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_slicefs")).args(args).output().expect("run slicefs")
 }
 
-/// Tests, [Shared chunk], the snapshot case: the same damaged chunk under
-/// the live root and under snapshot 1 gives the paths of both roots.
-#[test]
-fn shared_chunk_damage_lists_the_paths_of_each_snapshot() {
-    let dir = TempDir::new().unwrap();
-    let src = dir.path().join("src");
-    std::fs::create_dir_all(&src).unwrap();
-    let bytes = data(37, 256 << 10);
-    std::fs::write(src.join("a.bin"), &bytes).unwrap();
-    std::fs::write(src.join("b.bin"), &bytes).unwrap();
-    let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
-    let out = slicefs(&["snapshot".as_ref(), "create".as_ref(), store.as_os_str(), "--name".as_ref(), "s1".as_ref()]);
-    assert!(out.status.success(), "snapshot create: {}", String::from_utf8_lossy(&out.stderr));
-    let id = damage_largest_chunk(&store, &bytes);
-
-    let out = scrub(&store, false);
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(1), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    for want in ["live: /a.bin", "live: /b.bin", "snapshot 1: /a.bin", "snapshot 1: /b.bin"] {
-        assert!(lines.contains(&want), "{want}: {text}");
-    }
-
-    let out = scrub(&store, true);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(1), "{stdout}");
-    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
-    let damaged = v["damaged"].as_array().expect("a damaged list");
-    assert_eq!(damaged.len(), 1, "{stdout}");
-    let d = &damaged[0];
-    assert_eq!(d["object"], id.to_hex().as_str(), "{stdout}");
-    let file = |root: &str, version: Option<u64>, path: &str| serde_json::json!({ "root": root, "version": version, "path": path });
-    let want = serde_json::json!([
-        file("live", None, "/a.bin"),
-        file("live", None, "/b.bin"),
-        file("snapshot", Some(1), "/a.bin"),
-        file("snapshot", Some(1), "/b.bin"),
-    ]);
-    assert_eq!(d["files"], want, "{stdout}");
-    assert_eq!(d["files_total"], 4, "{stdout}");
-    assert_eq!(v["corrupted_roots"], 2, "{stdout}");
-    assert_eq!(v["roots_verified"], 2, "{stdout}");
-    assert_eq!(v["bad_objects"], 1, "{stdout}");
-}
-
 /// Output, [Exit codes]: a folder with no store exits 2; with `--json`,
 /// stderr is a JSON error.
 #[test]

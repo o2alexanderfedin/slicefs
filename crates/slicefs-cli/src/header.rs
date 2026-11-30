@@ -399,12 +399,6 @@ pub fn msg_ro_hash(store: &Path, flag: &Flag) -> String {
     format!("{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so --hash cannot change its write hash.")
 }
 
-/// `--auto-snapshot` on a ro_compat mount.
-pub fn msg_ro_auto_snapshot(store: &Path, flag: &Flag) -> String {
-    let (store, name, release) = (store.display(), &flag.name, &flag.release);
-    format!("{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so --auto-snapshot cannot make a snapshot at unmount.")
-}
-
 /// A ro_compat mount of a store whose write log has `n` records to replay.
 pub fn msg_log_pending(store: &Path, n: usize, flag: &Flag) -> String {
     let (store, name, release) = (store.display(), &flag.name, &flag.release);
@@ -743,7 +737,7 @@ fn has_data(store: &Path) -> std::io::Result<bool> {
 /// mount holds it shared for its life (it writes nothing to the store, so
 /// it makes no `mount.lock`); a writable mount holds it exclusive for its
 /// life (taken before `mount.lock`, released after it); a command that
-/// needs no live mount (offline gc, snapshot create, snapshot switch)
+/// needs no live mount (offline gc, seed, rehash)
 /// holds it exclusive while it runs.
 /// The lock is on the directory and not on FORMAT, because a header
 /// rewrite replaces the FORMAT file. A file system with no `flock` gives no
@@ -786,11 +780,11 @@ fn lock_result(dir: std::fs::File, r: Result<(), std::fs::TryLockError>) -> std:
 }
 
 /// The shared store lock of a read-only mount. Refused while a writable
-/// mount or a command that writes (offline gc, snapshot create or switch)
+/// mount or a command that writes (offline gc, seed or rehash)
 /// holds it.
 pub fn lock_read_mount(store: &Path) -> std::io::Result<StoreLock> {
     try_store_lock(store, true)?.ok_or_else(|| {
-        refuse(format!("{} is in use: it is mounted to write, or a command that writes it (gc, seed, rehash, snapshot create or snapshot switch) runs now. Mount it when that mount or command ends.", store.display()))
+        refuse(format!("{} is in use: it is mounted to write, or a command that writes it (gc, seed or rehash) runs now. Mount it when that mount or command ends.", store.display()))
     })
 }
 
@@ -798,7 +792,7 @@ pub fn lock_read_mount(store: &Path) -> std::io::Result<StoreLock> {
 /// Refused while a mount (or another such command) holds it.
 pub fn lock_offline(store: &Path) -> std::io::Result<StoreLock> {
     try_store_lock(store, false)?.ok_or_else(|| {
-        refuse(format!("{} is in use: it is mounted, or another command (gc, seed, rehash, snapshot create or snapshot switch) runs now. Unmount it or let that command end first.", store.display()))
+        refuse(format!("{} is in use: it is mounted, or another command (gc, seed or rehash) runs now. Unmount it or let that command end first.", store.display()))
     })
 }
 
@@ -808,7 +802,7 @@ pub fn lock_offline(store: &Path) -> std::io::Result<StoreLock> {
 /// not touched.
 pub fn lock_write_mount(store: &Path) -> std::io::Result<StoreLock> {
     try_store_lock(store, false)?.ok_or_else(|| {
-        refuse(format!("{} is in use: it is mounted, or a command (gc, seed, rehash, snapshot create or snapshot switch) runs now. Unmount it or let that command end first.", store.display()))
+        refuse(format!("{} is in use: it is mounted, or a command (gc, seed or rehash) runs now. Unmount it or let that command end first.", store.display()))
     })
 }
 

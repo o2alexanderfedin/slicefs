@@ -398,10 +398,6 @@ pub struct StartArgs {
     pub allow_other: bool,
     /// `--wal-strategy` (`None`: per-op).
     pub wal_strategy: Option<String>,
-    /// `--snapshot`: mount this snapshot (by version number or name) read-only.
-    pub snapshot_ref: Option<String>,
-    /// `--auto-snapshot`: make a snapshot at a clean unmount.
-    pub auto_snapshot: bool,
     /// The interval of the commit timer in seconds (0: no commit timer).
     pub commit_interval_secs: u64,
     /// The interval of the online GC in seconds.
@@ -450,8 +446,7 @@ pub struct Started {
 /// here is process-wide (no signal handler, no panic hook), so a test can
 /// run it in the test process, then [`Started::stop`].
 ///
-/// `backend` is the FUSE-T backend (macOS) for a normal mount; a snapshot
-/// mount does not use it.
+/// `backend` is the FUSE-T backend (macOS).
 pub fn start(
     store_path: &Path,
     args: &StartArgs,
@@ -473,11 +468,7 @@ pub fn start(
         if args.hash.is_some() {
             return Err(header::msg_ro_hash(store_path, flag).into());
         }
-        if args.auto_snapshot {
-            return Err(header::msg_ro_auto_snapshot(store_path, flag).into());
-        }
     }
-    let snapshot_ref = args.snapshot_ref.as_deref();
     let wal_config = parse_wal_config(args.wal_strategy.as_deref());
 
     // Read and write: today's load (the exclusive store lock, mount.lock,
@@ -489,8 +480,6 @@ pub fn start(
     // error below (`?`) they drop after it, the store lock last (#201).
     let store_lock: Option<header::StoreLock>;
     let mount_lock: Option<MountLock>;
-    // A snapshot mount reads through the same node store (and cache) as the
-    // current root, so one cap serves both.
     let meta_cache_size = args.meta_cache_size.unwrap_or(NODE_CACHE_BYTES);
     let (meta, io) = match &access {
         header::Access::ReadWrite => {
@@ -508,37 +497,20 @@ pub fn start(
             (meta, io)
         }
     };
-    // Replay, flusher and online GC: only a writable mount of the current
-    // root. The segment GC and the commit timer: not in the read-only mode
-    // (a snapshot mount of a normal store keeps them, as before).
-    let writable = access.is_read_write() && snapshot_ref.is_none();
+    // Replay, flusher and online GC: only a writable mount. The segment GC
+    // and the commit timer: not in the read-only mode.
+    let writable = access.is_read_write();
 
-    // If mounting a snapshot: resolve it and load from snapshot root (read-only).
-    let (final_meta, final_io, config) = if let Some(snap_ref) = snapshot_ref {
-        let snap = meta.find_snapshot(snap_ref).ok_or_else(|| -> Box<dyn std::error::Error> {
-            format!("snapshot not found: {}", snap_ref).into()
-        })?;
-        println!("Mounting snapshot {} (read-only)", snap.version);
-        let snap_io: Arc<Mutex<StoreIo>> = io.clone();
-        let snap_meta = DictMetadataStore::load_from_root(snap_io.clone(), &snap.root)
-            .map_err(|e| -> Box<dyn std::error::Error> { load_error(store_path, "failed to load snapshot root", e).into() })?;
-        let mut cfg = build_mount_options(args.noatime, args.allow_other, None);
-        cfg.mount_options.push(MountOption::RO);
-        (snap_meta, snap_io, cfg)
-    } else {
-        let mut cfg = build_mount_options(args.noatime, args.allow_other, backend);
-        if !access.is_read_write() {
-            cfg.mount_options.push(MountOption::RO);
-        }
-        (meta, io, cfg)
-    };
+    let mut config = build_mount_options(args.noatime, args.allow_other, backend);
+    if !access.is_read_write() {
+        config.mount_options.push(MountOption::RO);
+    }
 
     let mut fs = SliceFsFilesystem::new(
-        final_meta,
-        final_io,
+        meta,
+        io,
         Some(store_path.to_path_buf()),
     );
-    fs.set_auto_snapshot(args.auto_snapshot);
     fs.set_read_only(!access.is_read_write());
     // A read-only mount runs no GC, and its store does no punch probe.
     if !access.is_read_write() {
@@ -559,7 +531,7 @@ pub fn start(
 
     // Replay the write log (#20): requests after the last root, made durable
     // by fsync before a crash. Then commit, which cuts the log. Not on a
-    // snapshot mount (read-only; the log stays for the next normal mount).
+    // read-only mount (the log stays for the next normal mount).
     if writable {
         let stats = crate::oplog::replay_log(&fs, &store_path.join("segments"))
             .map_err(|e| format!("write log replay failed: {}", e))?;
@@ -575,15 +547,14 @@ pub fn start(
     }
     let fs = Arc::new(fs);
 
-    // The dirty-data flusher (Phase 20). Not on a snapshot mount (read-only).
+    // The dirty-data flusher (Phase 20). Not on a read-only mount.
     // The clone is for the stop after mount() returns.
     let flusher_fs = writable.then(|| {
         fs.start_flusher();
         Arc::clone(&fs)
     });
 
-    // GC of the stored objects while mounted (#25). Not on a snapshot mount:
-    // its metadata is the snapshot, not the current root.
+    // GC of the stored objects while mounted (#25). Not on a read-only mount.
     let online_gc_shutdown = crate::stop::StopSignal::new();
     let online_gc = writable.then(|| {
         crate::online_gc::spawn_online_gc(
@@ -672,8 +643,6 @@ impl Started {
 /// `_cache_size` (`--cache-size`) is accepted but unused (there is no read
 /// cache); `--meta-cache-size` is the byte cap of the metadata node cache.
 /// `allow_other` passes the `allow_other` FUSE mount option (multi-user access).
-/// `snapshot_ref` mounts a specific snapshot read-only (by version number or name).
-/// `auto_snapshot` enables auto-snapshot on clean unmount (--auto-snapshot flag).
 /// `backend` is the FUSE-T backend (macOS only): "fskit", the default and only one.
 /// `force` is accepted but currently unused.
 /// `dirty` holds the dirty-data values; they are checked before any side
@@ -688,8 +657,6 @@ pub fn run_mount(
     allow_other: bool,
     _cache_size: usize,
     wal_strategy: Option<&str>,
-    snapshot_ref: Option<&str>,
-    auto_snapshot: bool,
     backend: Option<&str>,
     force: bool,
     commit_interval_secs: u64,
@@ -758,8 +725,6 @@ pub fn run_mount(
         noatime,
         allow_other,
         wal_strategy: wal_strategy.map(str::to_string),
-        snapshot_ref: snapshot_ref.map(str::to_string),
-        auto_snapshot,
         commit_interval_secs,
         gc_interval_secs,
         zstd_level,
@@ -937,7 +902,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mnt = dir.path().join("mnt");
         let cfg = DirtyConfig { budget: 8 << 20, limit: 16 << 20, ..DirtyConfig::default() };
-        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES);
+        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES);
         let err = r.expect_err("run_mount refuses the dirty values").to_string();
         assert!(!mnt.exists(), "the mount point was not made ({err})");
         assert!(err.contains("16777216") && err.contains("8388608"), "{err}");
@@ -1451,8 +1416,8 @@ mod tests {
 
     /// WR-02: a read-only mount holds a shared lock on the store directory
     /// while it runs. A SliceFS that knows the flag (here: the header with
-    /// no flag line) sees it: offline gc, snapshot create and snapshot
-    /// switch refuse, and stats shows the store as mounted. After `stop`, gc
+    /// no flag line) sees it: offline gc, seed and rehash
+    /// refuse, and stats shows the store as mounted. After `stop`, gc
     /// runs.
     #[test]
     fn offline_commands_see_a_ro_compat_mount() {
@@ -1461,11 +1426,8 @@ mod tests {
         let s = start(&store, &ro_args(), None).expect("start");
         let node = header::parse(&store, &header::read(&store).unwrap().unwrap()).unwrap().node().unwrap();
         std::fs::write(store.join(header::FORMAT_FILE), header::marker(chunk_store::DEFAULT_HASHER, node)).unwrap();
-        let s2 = |r: Result<(), Box<dyn std::error::Error>>| r.map_err(|e| e.to_string());
         let results = [
             ("gc", crate::gc::gc_report(&store, false).map(drop).map_err(|e| e.to_string())),
-            ("snapshot create", s2(crate::snapshot::run_snapshot_create(&store, None))),
-            ("snapshot switch", s2(crate::snapshot::run_snapshot_switch(&store, "1"))),
         ];
         for (name, r) in results {
             let err = r.err().unwrap_or_else(|| panic!("{name} is refused while a read-only mount runs"));

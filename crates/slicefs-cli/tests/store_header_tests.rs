@@ -11,7 +11,7 @@ use std::path::Path;
 
 use slicefs_cli::header::{self, FORMAT_FILE};
 use slicefs_cli::mount::{start, StartArgs};
-use slicefs_cli::{content, gc, rehash, scrub, seed, snapshot, stats};
+use slicefs_cli::{content, gc, rehash, scrub, seed, stats};
 use tempfile::TempDir;
 
 const INCOMPAT: &str = "incompat test-new-feature r-test\n";
@@ -73,8 +73,6 @@ fn write_commands(dir: &Path) -> Vec<(&'static str, Outcome)> {
     let io = |r: std::io::Result<content::Content>| r.map(drop).map_err(|e| e.to_string());
     vec![
         ("gc", gc::gc_report(store, false).map(drop).map_err(|e| e.to_string())),
-        ("snapshot create", s(snapshot::run_snapshot_create(store, None))),
-        ("snapshot switch", s(snapshot::run_snapshot_switch(store, "1"))),
         ("seed", s(seed::run_seed(store, src, None))),
         ("rehash", s(rehash::run_rehash(store, "blake3-256", false))),
         ("content::open", io(content::open(store))),
@@ -88,7 +86,6 @@ fn read_commands(dir: &Path) -> Vec<(&'static str, Outcome)> {
     vec![
         ("stats", s(stats::run_stats(store, false))),
         ("scrub", s(scrub::run_scrub(store, false))),
-        ("snapshot list", s(snapshot::run_snapshot_list(store))),
         ("content::open_read_only", content::open_read_only(store).map(drop).map_err(|e| e.to_string())),
     ]
 }
@@ -151,17 +148,15 @@ fn ro_compat_flag_allows_read_commands() {
     assert_eq!(tree(&store), before, "the store tree does not change");
 }
 
-/// [Ro options]: a ro_compat mount refuses `--hash` and `--auto-snapshot`.
+/// [Ro options]: a ro_compat mount refuses `--hash`.
 #[test]
-fn ro_compat_mount_refuses_hash_and_auto_snapshot() {
+fn ro_compat_mount_refuses_hash() {
     let dir = seeded();
     let store = dir.path().join("store");
     append_line(&store, RO);
     let before = tree(&store);
     let hash = StartArgs { hash: Some("blake3-256".to_string()), ..Default::default() };
     assert_refused(&[("mount --hash", mount(&store, &hash))], &["--hash", "test-ro-feature"]);
-    let auto = StartArgs { auto_snapshot: true, ..Default::default() };
-    assert_refused(&[("mount --auto-snapshot", mount(&store, &auto))], &["--auto-snapshot", "test-ro-feature"]);
     assert_eq!(tree(&store), before, "the store tree does not change");
 }
 
@@ -312,8 +307,7 @@ fn an_empty_store_read_writes_nothing() {
     assert!(!dir.path().join(FORMAT_FILE).exists(), "no header is written");
 }
 
-/// A command that writes an existing store (gc, snapshot create and
-/// switch, rehash) refuses a path with no store and makes nothing there.
+/// A command that writes an existing store (gc, rehash) refuses a path with no store and makes nothing there.
 #[test]
 fn a_write_command_on_no_store_makes_nothing() {
     let dir = TempDir::new().unwrap();
@@ -323,8 +317,6 @@ fn a_write_command_on_no_store_makes_nothing() {
         let s = |r: Result<(), Box<dyn std::error::Error>>| r.map_err(|e| e.to_string());
         let results = [
             ("gc", gc::gc_report(store, false).map(drop).map_err(|e| e.to_string())),
-            ("snapshot create", s(snapshot::run_snapshot_create(store, None))),
-            ("snapshot switch", s(snapshot::run_snapshot_switch(store, "1"))),
             ("rehash", s(rehash::run_rehash(store, "blake3-256", false))),
         ];
         assert_refused(&results, &["failed to load segments: store not found at"]);

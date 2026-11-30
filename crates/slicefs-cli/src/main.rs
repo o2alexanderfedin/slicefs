@@ -2,7 +2,7 @@
 //!
 //! Parses the CLI arguments and dispatches to the appropriate subcommand.
 
-use slicefs_cli::{cli, gc, mount, rehash, scrub, seed, snapshot, stats, unmount};
+use slicefs_cli::{cli, gc, mount, rehash, scrub, seed, stats, unmount};
 use clap::Parser;
 use cli::{Cli, Cmd};
 
@@ -22,7 +22,7 @@ fn main() {
 
     let dirty = cli.command.dirty_config();
     match cli.command {
-        Cmd::Mount { mountpoint, store, noatime, allow_other, cache_size, wal_strategy, snapshot, auto_snapshot, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, workers, meta_cache_size, .. } => {
+        Cmd::Mount { mountpoint, store, noatime, allow_other, cache_size, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, workers, meta_cache_size, .. } => {
             let dirty = dirty.expect("mount has dirty values");
             if let Err(e) = mount::run_mount(
                 &store,
@@ -31,8 +31,6 @@ fn main() {
                 allow_other,
                 cache_size,
                 wal_strategy.as_deref(),
-                snapshot.as_deref(),
-                auto_snapshot,
                 backend.as_deref(),
                 force,
                 commit_interval,
@@ -88,16 +86,6 @@ fn main() {
                     eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs rehash error: {e}");
-                }
-                std::process::exit(1);
-            }
-        }
-        Cmd::Snapshot { action } => {
-            if let Err(e) = snapshot::run_snapshot(action) {
-                if json {
-                    eprintln!("{}", json_error(&*e));
-                } else {
-                    eprintln!("slicefs snapshot error: {e}");
                 }
                 std::process::exit(1);
             }

@@ -23,7 +23,6 @@ pub mod fuset_watch;
 pub mod mount;
 pub mod rehash;
 pub mod scrub;
-pub mod snapshot;
 pub mod seed;
 pub mod signals;
 pub mod stats;

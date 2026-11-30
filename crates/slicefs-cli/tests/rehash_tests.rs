@@ -1,7 +1,6 @@
 //! The `slicefs rehash` command: an offline store converts to another
-//! hash. Every live object gets the target tag, the current tree and the
-//! snapshot trees do not change, scrub passes, and the old objects are
-//! freed by the GC of the run.
+//! hash. Every live object gets the target tag, the current tree does not
+//! change, scrub passes, and the old objects are freed by the GC of the run.
 
 mod common;
 
@@ -21,7 +20,6 @@ use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::header::{self, HASH_SHA256_FLAG, HASH_SHA256_RELEASE};
 use slicefs_cli::rehash::{rehash_report_with, run_rehash, RehashArgs, Step};
 use slicefs_cli::seed::{run_seed, run_seed_with};
-use slicefs_cli::snapshot::run_snapshot_create;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
@@ -110,8 +108,8 @@ fn tree(root: &Path) -> BTreeMap<String, String> {
 }
 
 /// A BLAKE3-256 store at `<dir>/store` seeded from a few files (one with a
-/// zero run), with snapshot `s1`, then one more file written by a mount.
-fn seeded_with_snapshot() -> TempDir {
+/// zero run), then one more file written by a mount.
+fn seeded_store() -> TempDir {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -124,7 +122,6 @@ fn seeded_with_snapshot() -> TempDir {
     std::fs::write(src.join("sparse.bin"), sparse).unwrap();
     let store = dir.path().join("store");
     run_seed(&store, &src, None).unwrap();
-    run_snapshot_create(&store, Some("s1".into())).unwrap();
     let fs = open_fs(&store);
     write_file(&fs, 1, "new.bin", &data(5, 100 << 10));
     close_fs(fs);
@@ -184,17 +181,16 @@ fn number_after(report: &str, prefix: &str) -> u64 {
 }
 
 /// HASH-02 tracer: `rehash --to sha256` converts a seeded BLAKE3-256 store
-/// with a snapshot. The dry-run before it changes no file.
+/// The dry-run before it changes no file.
 #[test]
 fn a_blake3_store_rehashes_to_sha256() {
-    let dir = seeded_with_snapshot();
+    let dir = seeded_store();
     let store = dir.path().join("store");
     let segs = store.join("segments");
-    let (root, snaps) = load_store_from_segments(&segs).unwrap();
+    let (root, _) = load_store_from_segments(&segs).unwrap();
     let root = root.unwrap();
-    assert_eq!(snaps.len(), 1);
-    let (cur_dump, snap_dump) = (dump_root(&store, &root), dump_root(&store, &snaps[0].root));
-    assert!(cur_dump.contains_key("/new.bin") && !snap_dump.contains_key("/new.bin"));
+    let cur_dump = dump_root(&store, &root);
+    assert!(cur_dump.contains_key("/new.bin"));
     assert_eq!(all_tags(&store), BTreeSet::from([0x1e]));
 
     let files = tree(&store);
@@ -204,16 +200,11 @@ fn a_blake3_store_rehashes_to_sha256() {
 
     let report = rehash(&store, "sha256", false);
     assert_eq!(marker(&store), format!("{}hash sha256\nincompat {HASH_SHA256_FLAG} {HASH_SHA256_RELEASE}\n", head(&store)));
-    let (new_root, new_snaps) = load_store_from_segments(&segs).unwrap();
+    let (new_root, _) = load_store_from_segments(&segs).unwrap();
     let new_root = new_root.unwrap();
     assert_ne!(new_root, root);
-    assert_eq!(new_snaps.len(), 1);
-    let (old, new) = (&snaps[0], &new_snaps[0]);
-    assert_eq!((new.version, &new.name, new.created_at), (old.version, &old.name, old.created_at));
-    assert_ne!(new.root, old.root);
     assert_eq!(all_tags(&store), BTreeSet::from([0x12]));
     assert_eq!(dump_root(&store, &new_root), cur_dump);
-    assert_eq!(dump_root(&store, &new.root), snap_dump);
     slicefs_cli::scrub::run_scrub(&store, false).unwrap();
     assert!(!store.join(REHASH_TMP_DIR).exists());
     assert!(number_after(&report, "Bytes freed: ") > 0, "{report}");
@@ -223,7 +214,7 @@ fn a_blake3_store_rehashes_to_sha256() {
 /// read-only open leaves it.
 #[test]
 fn a_writable_open_removes_a_stale_rehash_tmp() {
-    let dir = seeded_with_snapshot();
+    let dir = seeded_store();
     let store = dir.path().join("store");
     let tmp = store.join(REHASH_TMP_DIR);
     std::fs::create_dir_all(&tmp).unwrap();
@@ -360,7 +351,7 @@ fn segment_names(store: &Path) -> BTreeSet<String> {
 /// D-22: the dry-run writes no file and reports an estimate.
 #[test]
 fn dry_run_changes_nothing_and_reports_an_estimate() {
-    let dir = seeded_with_snapshot();
+    let dir = seeded_store();
     let store = dir.path().join("store");
     let files = tree(&store);
     let report = rehash(&store, "sha256", true);
@@ -380,9 +371,8 @@ fn read_counts(report: &str) -> (u64, u64) {
     (n[0], n[1])
 }
 
-/// WR-02: with many values, one content in several files and a snapshot
-/// that shares most values, the dry-run reads and counts each value once,
-/// as the real run does.
+/// WR-02: with many values and one content in several files, the dry-run
+/// reads and counts each value once, as the real run does.
 #[test]
 fn dry_run_counts_equal_the_real_run() {
     let dir = TempDir::new().unwrap();
@@ -396,8 +386,6 @@ fn dry_run_counts_equal_the_real_run() {
     }
     let store = dir.path().join("store");
     run_seed(&store, &src, None).unwrap();
-    run_snapshot_create(&store, Some("s1".into())).unwrap();
-    run_snapshot_create(&store, Some("s2".into())).unwrap();
     let dry = read_counts(&rehash(&store, "sha256", true));
     let real = read_counts(&rehash(&store, "sha256", false));
     assert_eq!(dry, real);
@@ -427,7 +415,7 @@ fn dry_run_refuses_like_a_real_run() {
 /// D-21: the report of a real run.
 #[test]
 fn report_has_the_counts_and_bytes_freed() {
-    let dir = seeded_with_snapshot();
+    let dir = seeded_store();
     let store = dir.path().join("store");
     let report = rehash(&store, "sha256", false);
     for prefix in ["Rehash to sha256:", "Read:", "Rewritten:", "Kept as is:", "GC (full):", "Bytes freed:", "store disk usage: before"] {
@@ -439,15 +427,13 @@ fn report_has_the_counts_and_bytes_freed() {
 /// D-21: a progress line at each step, in order.
 #[test]
 fn progress_lines_come_at_each_step() {
-    let dir = seeded_with_snapshot();
+    let dir = seeded_store();
     let store = dir.path().join("store");
     let mut lines = Vec::new();
     let args = RehashArgs { progress_every: Duration::ZERO, ..RehashArgs::new(&store, "sha256", false) };
     rehash_report_with(&args, &mut |l| lines.push(l.to_string())).unwrap();
     let at = |part: &str| lines.iter().position(|l| l.contains(part)).unwrap_or_else(|| panic!("no {part:?} line in {lines:#?}"));
-    for root in 1..=2 {
-        at(&format!("rewrite: root {root} of 2"));
-    }
+    at("rewrite: root 1 of 1");
     let order = [at("checks passed"), at("rewrite: "), at("rehash: switch"), at("rehash: gc")];
     assert!(order.is_sorted(), "{order:?} {lines:#?}");
 }
@@ -456,7 +442,7 @@ fn progress_lines_come_at_each_step() {
 /// segment, still runs the GC and keeps the header line.
 #[test]
 fn a_second_run_finds_nothing_to_rewrite() {
-    let dir = seeded_with_snapshot();
+    let dir = seeded_store();
     let store = dir.path().join("store");
     rehash(&store, "sha256", false);
     let names = segment_names(&store);
@@ -502,8 +488,7 @@ fn overwrite(fs: &SliceFsFilesystem, parent: u64, name: &str, off: u64, bytes: &
 /// `profile`. Seeded: a 400 KiB random file, a 10-byte file, an empty file,
 /// a 3 MiB sparse file with 64 KiB of data at 1 MiB, and a subdirectory with
 /// two files of equal content. Then by mounts: an xattr, a spliced edit of
-/// the 400 KiB file and a new file; snapshot `s1`; a new file and an edit;
-/// snapshot `s2`; one more edit.
+/// the 400 KiB file and a new file; a new file and an edit; one more edit.
 fn rich_store(hash: Option<&str>, profile: Option<ChunkProfile>) -> TempDir {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
@@ -529,13 +514,11 @@ fn rich_store(hash: Option<&str>, profile: Option<ChunkProfile>) -> TempDir {
     overwrite(&fs, 1, "big.bin", 150 << 10, &data(14, 8 << 10));
     write_file(&fs, 1, "new1.bin", &data(15, 40 << 10));
     close_fs(fs);
-    run_snapshot_create(&store, Some("s1".into())).unwrap();
 
     let fs = open_fs(&store);
     write_file(&fs, 1, "new2.bin", &data(16, 20 << 10));
     overwrite(&fs, 1, "small.txt", 0, b"TEN");
     close_fs(fs);
-    run_snapshot_create(&store, Some("s2".into())).unwrap();
 
     let fs = open_fs(&store);
     overwrite(&fs, 1, "big.bin", 300 << 10, &data(17, 4 << 10));
@@ -543,25 +526,20 @@ fn rich_store(hash: Option<&str>, profile: Option<ChunkProfile>) -> TempDir {
     dir
 }
 
-/// The snapshot list (version, name, `created_at`) and the dumps of the
-/// current tree and of each snapshot tree.
+/// The dumps of the current tree.
 #[derive(Debug, PartialEq)]
 struct Recorded {
-    snapshots: Vec<(u64, Option<String>, u64)>,
     dumps: Vec<BTreeMap<String, String>>,
 }
 
 fn record(store: &Path) -> Recorded {
-    let (_, snaps) = load_store_from_segments(&store.join("segments")).unwrap();
-    let snapshots = snaps.iter().map(|s| (s.version, s.name.clone(), s.created_at)).collect();
     let dumps = loader_roots(store).iter().map(|r| dump_root(store, r)).collect();
-    Recorded { snapshots, dumps }
+    Recorded { dumps }
 }
 
-/// The files and the snapshots are as recorded, and scrub passes.
+/// The files are as recorded, and scrub passes.
 fn same_store(before: &Recorded, store: &Path) {
     let now = record(store);
-    assert_eq!(now.snapshots, before.snapshots, "the snapshot list");
     assert_eq!(now.dumps.len(), before.dumps.len());
     for (i, (a, b)) in before.dumps.iter().zip(&now.dumps).enumerate() {
         assert!(a == b, "root {i}: {:#?}", common::first_differences(a, b, 5));
@@ -588,7 +566,7 @@ fn assert_fresh_write_keys(store: &Path) {
 
 /// Rehash `store` to `to` (tag `tag`), then check: every live object has
 /// the tag; no object of another tag that the old roots used is left; the
-/// GC left no dead object; files, snapshots and scrub are as before; the
+/// GC left no dead object; files and scrub are as before; the
 /// keys are fresh-write keys.
 fn rehash_and_check(store: &Path, to: &str, tag: u8) {
     let old_ids = live_ids(store);
@@ -650,7 +628,6 @@ fn round_trip_mixed_store_ends_with_one_hash() {
     overwrite(&fs, 1, "old.bin", 512 << 10, &data(23, 8 << 10));
     write_file(&fs, 1, "keyed.bin", &data(24, 50 << 10));
     close_fs(fs);
-    run_snapshot_create(&store, Some("mixed".into())).unwrap();
 
     content::select_hash(&store, Some("sha256")).unwrap();
     let fs = open_fs(&store);
@@ -706,15 +683,14 @@ fn stopped_run(store: &Path, stop_after: Option<Step>) -> String {
 
 /// The root set that a crash leaves.
 enum Expect {
-    /// The old current root (and the old snapshot roots).
+    /// The old current root.
     Old(ObjectKey),
-    /// New roots: the current root and every snapshot root have the
-    /// SHA-256 tag.
+    /// New roots: the current root has the SHA-256 tag.
     New,
 }
 
 /// The store after a crash opens with the old or the new roots, reads the
-/// same files, keeps the snapshot list and passes scrub. The writable open
+/// same files and passes scrub. The writable open
 /// is the one of a mount (it removes `rehash-tmp`); nothing is committed,
 /// so the segments that the crash left stay for the rerun.
 fn assert_opens(store: &Path, before: &Recorded, expect: &Expect) {
@@ -732,7 +708,7 @@ fn seg_tmps(store: &Path) -> Vec<String> {
     segment_names(store).into_iter().filter(|n| n.ends_with(".seg.tmp")).collect()
 }
 
-/// After the rerun: one tag, the same files and snapshots, the header line
+/// After the rerun: one tag, the same files, the header line
 /// and the flag, no temp files.
 fn assert_finished(store: &Path, before: &Recorded) {
     assert_eq!(live_tags(store), BTreeSet::from([0x12]));
@@ -757,7 +733,7 @@ fn crash_after_each_step_then_rerun() {
         (Step::GcDone, true),
     ];
     for (step, new) in steps {
-        let dir = seeded_with_snapshot();
+        let dir = seeded_store();
         let store = dir.path().join("store");
         let old = loader_roots(&store)[0];
         let before = record(&store);
@@ -783,7 +759,7 @@ fn crash_after_each_step_then_rerun() {
 /// roots; the writable open removes `rehash-tmp`; a rerun finishes.
 #[test]
 fn crash_inside_the_rewrite_then_rerun() {
-    let dir = seeded_with_snapshot();
+    let dir = seeded_store();
     let store = dir.path().join("store");
     let old = loader_roots(&store)[0];
     let before = record(&store);
@@ -800,7 +776,7 @@ fn crash_inside_the_rewrite_then_rerun() {
 /// is ignored by the loaders and removed by the rerun.
 #[test]
 fn crash_with_a_stale_seg_tmp_then_rerun() {
-    let dir = seeded_with_snapshot();
+    let dir = seeded_store();
     let store = dir.path().join("store");
     let old = loader_roots(&store)[0];
     let before = record(&store);
@@ -814,11 +790,11 @@ fn crash_with_a_stale_seg_tmp_then_rerun() {
 }
 
 /// R-06: old segments that a crash left after the rename of the switch
-/// lose to the switch records (the loaders keep the last record of each
-/// snapshot version); a rerun finishes.
+/// lose to the switch records (the loaders keep the last record of the
+/// current root); a rerun finishes.
 #[test]
 fn crash_with_old_segments_left_after_the_switch() {
-    let dir = seeded_with_snapshot();
+    let dir = seeded_store();
     let store = dir.path().join("store");
     let segs = store.join("segments");
     let before = record(&store);

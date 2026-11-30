@@ -15,7 +15,6 @@
 //! - Overall ratio (logical / stored) — all savings, including block-level
 //!   dedup inside and across files, minus the object-format cost
 //! - Content sharing (distinct file contents referenced by 1, 2, or 3+ files)
-//! - Snapshot count
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -23,7 +22,6 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 
 use metadata::segment::load_store_from_segments;
-use metadata::snapshot::SnapshotEntry;
 use metadata::store::DictMetadataStore;
 use slicefs_traits::metadata::{MetaError, MetadataStore};
 
@@ -88,16 +86,6 @@ pub fn content_stats(meta: &DictMetadataStore) -> Result<ContentStats, MetaError
     Ok(cs)
 }
 
-/// Per-snapshot statistics.
-#[derive(Debug, Serialize)]
-pub struct SnapshotStats {
-    pub version: u64,
-    pub name: Option<String>,
-    pub created_at: u64,
-    /// Number of live roots (always 1 per snapshot — block-level reachability deferred).
-    pub reachable_roots: usize,
-}
-
 /// Store-wide statistics.
 #[derive(Debug, Serialize)]
 pub struct StoreStats {
@@ -115,10 +103,8 @@ pub struct StoreStats {
     /// Everything together: logical / CAS bytes (block-level dedup and the
     /// object-format cost included; > 1.0 means the store is smaller).
     pub overall_ratio: f64,
-    pub snapshot_count: usize,
     /// How many files share each distinct content.
     pub refcount_distribution: RefcountDist,
-    pub snapshots: Vec<SnapshotStats>,
     /// Whether the store was mounted at scan time.
     pub mounted: bool,
     /// The store format number of the header; `None` (JSON `null`) for an
@@ -262,7 +248,7 @@ pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::
     let segs_dir = store_path.join("segments");
 
     // Load store from segment replay.
-    let (root_opt, snapshots) = load_store_from_segments(&segs_dir)
+    let (root_opt, _) = load_store_from_segments(&segs_dir)
         .map_err(|e| format!("failed to load segments: {}", e))?;
 
     // Physical bytes: the packs (metadata nodes and file content).
@@ -287,11 +273,6 @@ pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::
     let file_dedup_ratio = ratio(logical_bytes, content.unique_content_bytes);
     let overall_ratio = ratio(logical_bytes, physical_bytes);
 
-    let snapshot_count = snapshots.len();
-
-    // Build per-snapshot stats.
-    let snap_stats = build_snapshot_stats(&snapshots);
-
     let stats = StoreStats {
         logical_bytes,
         unique_content_bytes: content.unique_content_bytes,
@@ -300,9 +281,7 @@ pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::
         host_disk_bytes,
         file_dedup_ratio,
         overall_ratio,
-        snapshot_count,
         refcount_distribution: content.dist,
-        snapshots: snap_stats,
         mounted,
         format,
         flags,
@@ -310,21 +289,6 @@ pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::
         access,
     };
     Ok(stats)
-}
-
-/// Build per-snapshot statistics.
-fn build_snapshot_stats(snapshots: &[SnapshotEntry]) -> Vec<SnapshotStats> {
-    snapshots
-        .iter()
-        .map(|snap| {
-            SnapshotStats {
-                version: snap.version,
-                name: snap.name.clone(),
-                created_at: snap.created_at,
-                reachable_roots: 1, // each snapshot has exactly one root
-            }
-        })
-        .collect()
 }
 
 /// The stats in human-readable tabular format, one line each.
@@ -342,7 +306,6 @@ fn human_stats(stats: &StoreStats) -> String {
     let _ = writeln!(o, "Overall ratio    : {:.2}x (logical / CAS bytes; block dedup and format cost included)", stats.overall_ratio);
     let d = &stats.refcount_distribution;
     let _ = writeln!(o, "Content sharing  : {} unique, {} shared by 2, {} shared by 3+", d.unique, d.shared_2x, d.shared_3plus);
-    let _ = writeln!(o, "Snapshot count   : {}", stats.snapshot_count);
     let _ = writeln!(o, "Mounted          : {}", if stats.mounted { "yes" } else { "no" });
     match stats.format {
         Some(n) => { let _ = writeln!(o, "Store format     : {n}"); }
@@ -363,17 +326,6 @@ fn human_stats(stats: &StoreStats) -> String {
         let _ = writeln!(o, "Feature flags    : none");
     }
     let _ = writeln!(o, "Access           : {}", stats.access);
-
-    if !stats.snapshots.is_empty() {
-        o.push('\n');
-        let _ = writeln!(o, "Snapshots");
-        let _ = writeln!(o, "---------");
-        for snap in &stats.snapshots {
-            let name = snap.name.as_deref().unwrap_or("<unnamed>");
-            let _ = writeln!(o, "  v{}: {} (created {})",
-                snap.version, name, snap.created_at);
-        }
-    }
     o
 }
 
@@ -554,45 +506,6 @@ mod tests {
         assert!(!s.contains("KiB"), "1023 bytes should not display as KiB, got '{}'", s);
     }
 
-    // ── build_snapshot_stats ─────────────────────────────────────────────────
-
-    #[test]
-    fn test_build_snapshot_stats_empty() {
-        let result = build_snapshot_stats(&[]);
-        assert!(result.is_empty(), "empty snapshots should produce empty stats");
-    }
-
-    #[test]
-    fn test_build_snapshot_stats_preserves_fields() {
-        use metadata::snapshot::SnapshotEntry;
-        let snap = SnapshotEntry {
-            version: 42,
-            name: Some("release-1.0".to_string()),
-            created_at: 1700000000,
-            root: slicefs_traits::key::ObjectKey::ZERO,
-        };
-        let stats = build_snapshot_stats(&[snap]);
-        assert_eq!(stats.len(), 1);
-        assert_eq!(stats[0].version, 42);
-        assert_eq!(stats[0].name.as_deref(), Some("release-1.0"));
-        assert_eq!(stats[0].created_at, 1700000000);
-        assert_eq!(stats[0].reachable_roots, 1);
-    }
-
-    #[test]
-    fn test_build_snapshot_stats_unnamed() {
-        use metadata::snapshot::SnapshotEntry;
-        let snap = SnapshotEntry {
-            version: 1,
-            name: None,
-            created_at: 0,
-            root: slicefs_traits::key::ObjectKey::ZERO,
-        };
-        let stats = build_snapshot_stats(&[snap]);
-        assert_eq!(stats.len(), 1);
-        assert!(stats[0].name.is_none(), "unnamed snapshot should have None name");
-    }
-
     // ── mounted store path ───────────────────────────────────────────────────
 
     #[test]
@@ -629,9 +542,7 @@ mod tests {
             overall_ratio: 1.5,
             unique_content_bytes: 0,
             physical_disk_bytes: 0,
-            snapshot_count: 3,
             refcount_distribution: RefcountDist { unique: 10, shared_2x: 5, shared_3plus: 2 },
-            snapshots: vec![],
             mounted: false,
             format: Some(8),
             flags: FlagSets::default(),
@@ -643,7 +554,7 @@ mod tests {
         assert!(json.contains("logical_bytes"), "JSON should contain logical_bytes");
         assert!(json.contains("physical_bytes"), "JSON should contain physical_bytes");
         assert!(json.contains("file_dedup_ratio"), "JSON should contain file_dedup_ratio");
-        assert!(json.contains("snapshot_count"), "JSON should contain snapshot_count");
+        assert!(!json.contains("snapshot"), "JSON has no snapshot field: {json}");
     }
 
     // ── store header ─────────────────────────────────────────────────────────

@@ -189,12 +189,12 @@ impl Filesystem for MountedFs {
         // Request FUSE_BIG_WRITES so write requests can exceed a single page (4KB).
         // On macOS, fuser's defaults omit this flag, limiting write throughput.
         let r2 = config.add_capabilities(InitFlags::FUSE_BIG_WRITES);
-        eprintln!("[{}][FUSE] init: EXIT ok — FUSE_ATOMIC_O_TRUNC={:?}, FUSE_BIG_WRITES={:?}, store_path={:?}, auto_snapshot={}", ts(), r1.is_ok(), r2.is_ok(), self.store_path, self.auto_snapshot);
+        eprintln!("[{}][FUSE] init: EXIT ok — FUSE_ATOMIC_O_TRUNC={:?}, FUSE_BIG_WRITES={:?}, store_path={:?}", ts(), r1.is_ok(), r2.is_ok(), self.store_path);
         Ok(())
     }
 
     fn destroy(&mut self) {
-        eprintln!("[{}][FUSE] destroy: ENTRY — auto_snapshot={}", ts(), self.auto_snapshot);
+        eprintln!("[{}][FUSE] destroy: ENTRY", ts());
         // The reader has ended, so no new job comes. Run every queued job and
         // join the workers first: the destroy work assumes that no request
         // runs. The flusher still runs during the drain.
