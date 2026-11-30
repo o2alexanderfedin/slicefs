@@ -54,8 +54,8 @@ The default log mode is `per-op` (`slicefs mount --wal-strategy`).
 
 ### What the crash tests check
 
-The crash tests run a live mount on Linux in Docker, on a store of format
-8, with the default settings. Four processes change the files at the same
+The crash tests run a live mount on Linux in Docker, with the default
+settings. Four processes change the files at the same
 time: create, write in place, append, truncate, rename, unlink, mkdir,
 rmdir and fsync. Then the test stops the daemon at a random time. After the
 remount, it checks:
@@ -69,7 +69,8 @@ Two modes:
 - `kill`: `kill -9` of the daemon.
 - `stop`: `docker kill` of the whole container.
 
-Results on a GitHub `ubuntu-latest` runner (4 CPUs), 2026-11-29:
+Results on a GitHub `ubuntu-latest` runner (4 CPUs), 2026-11-29, on a
+store of format 8 (before format 9):
 
 | Run | Result | Time |
 |---|---|---|
