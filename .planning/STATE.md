@@ -1,21 +1,16 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.3
-milestone_name: Prolly Metadata & Robustness
-status: Awaiting next milestone
-stopped_at: v2.3 archived; next is milestone v2.4 (#86)
-last_updated: "2026-11-30T01:36:10.722Z"
+milestone: v2.4
+milestone_name: Commits and refs
+status: planning
+last_updated: "2026-11-30T05:11:12.269Z"
 last_activity: 2026-11-29
-last_activity_desc: Milestone v2.3 completed and archived
-state_head: c34ecb634821246e53fadb07fb716dcc83b5f833
 progress:
-  total_phases: 6
-  completed_phases: 5
-  total_plans: 34
-  completed_plans: 34
-  percent: 100
-current_phase: none
-current_phase_name: v2.3 archived
+  total_phases: 0
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
@@ -29,10 +24,11 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: Milestone v2.3 complete
+Phase: Not started (defining requirements)
 Plan: —
-Status: Awaiting next milestone
-Last activity: 2026-11-29 — Milestone v2.3 completed and archived
+Status: Defining requirements
+Last activity: 2026-11-29 — Milestone v2.4 started
+
 
 ## Performance Metrics
 

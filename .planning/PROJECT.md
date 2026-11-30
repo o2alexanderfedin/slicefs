@@ -20,7 +20,19 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - macOS: FUSE-T 1.2+ with FSKit only. Linux: libfuse.
 - User docs: `docs/user/limits.md` (status, crash guarantees, limits, known issues), `scrub.md`, `upgrade.md` (copy steps for a v2.3.0 store).
 
-## Current Milestone: none (next: v2.4, #86)
+## Current Milestone: v2.4 Commits and refs
+
+**Goal:** Several writable roots in one store, with git-like commits and refs that share one chunk store (#86).
+
+**Target features:**
+- Commits: immutable, content-addressed objects (tree hash, parent hashes, time, node ID, message); parent links are weak (they do not keep history alive).
+- Refs with a UUIDv7 ID and optional properties (`name` and others) in a store-level registry outside the tree; the CLI takes an ID, a unique ID prefix, or a unique name.
+- Four ref kinds, each a GC root: branch (writable), tag (immutable; replaces snapshots), pin (any object, optional TTL), temporary branch (TTL or deleted at unmount).
+- Commands: `root create`, `list`, `set`, `unset` (#88); `root clone` in O(1) (#89); `root delete` (#90); `root commit` with `--snapshot` (#91); `pin add`, `list`, `rm`.
+- `mount --root <id|name>`, `mount <hash> --temp`, a write lock per root.
+- GC marks from every ref of every kind and from the state of the mounted root.
+- Live operations on a mounted store through a request file (as `gc.request`); #87 can replace it later.
+- No backward compatibility for old stores. Not in it: the control channel (#87) and several mounts of one store (#92).
 
 ## Next Milestone Goals
 
@@ -93,7 +105,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 
 ### Active
 
-- [ ] Several writable roots per store: commits and refs (#86, #88-#91) — v2.4
+- [ ] Several writable roots per store: commits and refs (#86, #88-#91), with branches, tags, pins and temporary branches — v2.4
 - [ ] Migration path between store formats (#155) — deferred until users need it
 
 ### Out of Scope
@@ -169,4 +181,4 @@ This document evolves at phase transitions and milestone boundaries.
 
 ---
 
-*Last updated: 2026-11-27 after Phase 25*
+*Last updated: 2026-11-29 at the start of milestone v2.4*
