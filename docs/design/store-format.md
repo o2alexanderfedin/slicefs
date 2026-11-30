@@ -36,6 +36,12 @@ The code is `crates/slicefs-cli/src/header.rs`.
   `boundary-salt` line and the flag line `ro_compat boundary-salt <release>`
   (after the `chunks` lines). Without the option a new store has neither
   line.
+  Every new header has the `node` line and the flag line
+  `incompat refs <release>` right after the first line. The node ID is 16
+  random bytes from `/dev/urandom`, made when the header is made: the
+  store is one node, and every commit object of the store carries the ID.
+  `seed` into a directory whose `segments/` already holds a segment file is
+  refused (M20) after the salt and profile checks and before any write.
 - A rewrite (`--hash` on `mount` or `seed`) changes only the hash line. All
   other lines stay, in their order, also the `chunks` line, the flag lines
   and the lines that this SliceFS does not know. If there is no hash line, the new hash line
@@ -43,10 +49,13 @@ The code is `crates/slicefs-cli/src/header.rs`.
   `incompat hash-sha256 <release>` at the end, in the same header write,
   when the header does not have it.
 
-The header of a new store (format 8, no flags):
+The header of a new store (format 9; the node ID is an example, and the
+release word of the flag is the value of `REFS_RELEASE`, now `v2.5`):
 
 ```
-slicefs-store 8 (store header with feature flags, prolly metadata maps)
+slicefs-store 9 (store header with feature flags, commits and refs)
+node 00112233445566778899aabbccddeeff
+incompat refs v2.5
 hash blake3-256
 ```
 
@@ -55,7 +64,9 @@ The header of a new store with the chunk profile 16/64/256 KiB
 `CHUNK_PROFILE_RELEASE`):
 
 ```
-slicefs-store 8 (store header with feature flags, prolly metadata maps)
+slicefs-store 9 (store header with feature flags, commits and refs)
+node 00112233445566778899aabbccddeeff
+incompat refs v2.5
 hash blake3-256
 chunks 16384 65536 262144
 ro_compat chunk-profile <release>
@@ -66,7 +77,9 @@ The header of a new store with the write hash SHA-256
 `HASH_SHA256_RELEASE`, now `v2.3`):
 
 ```
-slicefs-store 8 (store header with feature flags, prolly metadata maps)
+slicefs-store 9 (store header with feature flags, commits and refs)
+node 00112233445566778899aabbccddeeff
+incompat refs v2.5
 hash sha256
 incompat hash-sha256 v2.3
 ```
@@ -76,7 +89,9 @@ The header of a new store with a boundary salt
 word is the value of `BOUNDARY_SALT_RELEASE`, now `v2.4`):
 
 ```
-slicefs-store 8 (store header with feature flags, prolly metadata maps)
+slicefs-store 9 (store header with feature flags, commits and refs)
+node 00112233445566778899aabbccddeeff
+incompat refs v2.5
 hash blake3-256
 boundary-salt 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff
 ro_compat boundary-salt v2.4
@@ -93,7 +108,9 @@ A header with one flag of each class (the names are examples, and
 `<release>` is the place of a release name):
 
 ```
-slicefs-store 8 (store header with feature flags, prolly metadata maps)
+slicefs-store 9 (store header with feature flags, commits and refs)
+node 00112233445566778899aabbccddeeff
+incompat refs v2.5
 hash blake3-256
 compat example-feature <release>
 ro_compat example-read-feature <release>
@@ -108,6 +125,7 @@ Lines are split into words at each space.
 |------|------|-------|
 | First line | `slicefs-store <number> [free text]` | `<number>` is decimal digits. The free text is optional and SliceFS does not read it. |
 | Flag line | `<class> <name> <release>` | Exactly three words. `<class>` is `compat`, `ro_compat` or `incompat`. |
+| Node line | `node <id>` | The random ID of the store. Exactly two words. `<id>` is exactly 32 digits of `0-9` and `a-f` (lowercase) and stands for 16 bytes. At most one node line. It always comes with the incompat flag `refs`, and the flag always comes with the line. A format 9 header has the line. Any other line that starts with the word `node` is an error (M9), not an other line. |
 | Hash line | `hash <name>` | Exactly two words. At most one hash line. No hash line means `blake3-256`. |
 | Chunks line | `chunks <min> <avg> <max>` | The FastCDC chunk profile of the store. Exactly four words. The sizes are in bytes, as decimal digits. They are powers of two with min < avg < max, max at most 1 MiB (1048576, the SliceFS limit), at least the fastcdc v2020 minimums (min 64 B, avg 256 B, max 1 KiB), and FastCDC must cut a run of zeros at max. At most one chunks line. It always comes with the ro_compat flag `chunk-profile`, and the flag always comes with the line. No chunks line means 4/8/32 KiB. |
 | Boundary-salt line | `boundary-salt <salt>` | The key of the boundary hash of the metadata trees. Exactly two words. `<salt>` is exactly 64 digits of `0-9` and `a-f` (lowercase) and stands for 32 bytes. At most one salt line. It always comes with the ro_compat flag `boundary-salt`, and the flag always comes with the line. No salt line means no salt. Any other line that starts with the word `boundary-salt` is an error (M9), not an other line. |
@@ -121,6 +139,8 @@ Lines are split into words at each space.
   and in `stats`. SliceFS never compares it.
 - An empty line, or a `hash` line that does not have exactly two words, is
   an other line.
+- The node line is a store setting too. It comes with its flag, by the rule
+  below. SliceFS writes it in every new header.
 - The hash line is a store setting, not a flag. A hash name that this
   SliceFS does not know is refused.
 - The chunks line is a store setting too. It comes with its flag, by the
@@ -133,8 +153,9 @@ Lines are split into words at each space.
 Parse order:
 
 1. Read the number of the first line. If the first line does not have the
-   form `slicefs-store <number>`, stop (M4). If the number is not 8, stop
-   (M2 for a number from 0 to 6, M17 for 7, M3 for a larger number). A store of another
+   form `slicefs-store <number>`, stop (M4). If the number is not 9, stop
+   (M2 for a number from 0 to 6 and for 8, M17 for 7, M3 for a larger
+   number). A store of another
    number can have another header layout, so SliceFS reads no more lines.
 2. Read all other lines. A bad flag line, a name that occurs two times, two
    hash lines, a bad chunks line or two chunks lines stop the parse (M9).
@@ -149,7 +170,12 @@ Parse order:
    value, or a second `boundary-salt` line, stops the parse (M9). Then a
    `boundary-salt` line with no `boundary-salt` flag, a `boundary-salt` flag
    with no `boundary-salt` line, or a `boundary-salt` flag that is not
-   ro_compat stops the parse (M9).
+   ro_compat stops the parse (M9). A line that starts with `node` and is
+   not two words with a 32-digit lowercase hex value, or a second `node`
+   line, stops the parse (M9). Then a `node` line with no `refs` flag, a
+   `refs` flag with no `node` line, a `refs` flag that is not incompat, or
+   a header with neither (a format 9 header needs a node line) stops the
+   parse (M9).
 3. Find the unknown flags: the flags whose name is not in `KNOWN_FLAGS`.
    The strongest unknown flag decides:
    - an unknown incompat flag: refuse (M5);
@@ -174,8 +200,10 @@ known flag changes nothing in this table):
 | incompat | refuse | refused (M5) | refused (M5) | refused (M5) |
 
 A SliceFS that knows the flag (the name is in its `KNOWN_FLAGS`) opens the
-store for read and write. A SliceFS of store format 7 or older refuses a
-format 8 store, because the first line has another number.
+store for read and write. A SliceFS of store format 8 or older refuses a
+format 9 store, because the first line has another number; a SliceFS that
+reads format 9 but does not know `refs` refuses it by the unknown incompat
+flag (M5).
 
 If the header has more than one unknown incompat flag, the message has one
 M5 text for each of them. If it has more than one unknown ro_compat flag,
@@ -200,19 +228,20 @@ The SliceFS classes use the same meanings. The differences:
 
 ## Flag list
 
-Store format 8 has three flags: `KNOWN_FLAGS` is `chunk-profile`,
-`hash-sha256` and `boundary-salt`.
+Store format 9 has four flags: `KNOWN_FLAGS` is `chunk-profile`,
+`hash-sha256`, `boundary-salt` and `refs`.
 
 | Name | Class | Release | What it means |
 |------|-------|---------|---------------|
 | chunk-profile | ro_compat | `CHUNK_PROFILE_RELEASE` | The store has a FastCDC chunk profile that is not 4/8/32 KiB, in its `chunks` line. An older SliceFS can read the store: a reader takes each chunk length from the manifest entries, and its zero shortcut matches only zero chunks of its own max length (it reads all other chunks). It must not write the store: it would cut new data with 4/8/32 KiB, so a store would have two profiles, and a spliced file would not have the key of a new write of the same bytes. |
 | hash-sha256 | incompat | `HASH_SHA256_RELEASE` | The store has, or had, objects with SHA-256 IDs (tag 0x12). An older SliceFS cannot verify or read these objects, so it must not open the store. SliceFS writes the flag before the first SHA-256 object: in the first header of `seed --hash sha256`, in the same header write as the hash line of `mount --hash sha256`, and alone before `rehash --to sha256` writes an object. The flag stays when the write hash goes back to `blake3-256`, because SHA-256 objects can still be live. Removing it after a GC that proves no SHA-256 object is left is deferred. |
 | boundary-salt | ro_compat | `BOUNDARY_SALT_RELEASE` | The store has a boundary salt, in its `boundary-salt` line. An older SliceFS can read the metadata trees, because a reader follows the node keys and does not cut. It must not write the store: it would cut the trees with another rule (no salt), so equal data would get different tree nodes, and the trees of the store would mix two rules. Same reason as `chunk-profile`. |
+| refs | incompat | `REFS_RELEASE` | The store has a ref registry (the branches and the default ref) and commit objects that carry the node ID of the store, in its `node` line. An older SliceFS would not see the refs, and its GC would free the objects that they keep alive, so it must not open the store. Every new store has the flag, in its first header. |
 
 The release words are the constants `CHUNK_PROFILE_RELEASE`,
-`HASH_SHA256_RELEASE` and `BOUNDARY_SALT_RELEASE` in `header.rs`. The first
-two are `v2.3`, the first release that writes these flags. The last is
-`v2.4`.
+`HASH_SHA256_RELEASE`, `BOUNDARY_SALT_RELEASE` and `REFS_RELEASE` in
+`header.rs`. The first two are `v2.3`, the first release that writes these
+flags. `BOUNDARY_SALT_RELEASE` is `v2.4` and `REFS_RELEASE` is `v2.5`.
 
 Rule to add a flag:
 
@@ -341,8 +370,8 @@ write.
 | Id | When | Text |
 |----|------|------|
 | M1 | The store has data in packs/ or segments/, but no FORMAT file. | `{store} has data but no store header (the file FORMAT is missing). This SliceFS does not open a store with no header.` |
-| M2 | The format number is 0 to 6. | `{store} was made by an older SliceFS ({what}). The store format changed without a migration: copy the files out with the older version, then into a new store` |
-| M3 | The format number is larger than 8. | `{store} was made by a newer SliceFS (store format {n}). This SliceFS reads store format {known} only.` |
+| M2 | The format number is 0 to 6, or 8. | `{store} was made by an older SliceFS ({what}). The store format changed without a migration: copy the files out with the older version, then into a new store` |
+| M3 | The format number is larger than 9. | `{store} was made by a newer SliceFS (store format {n}). This SliceFS reads store format {known} only.` |
 | M4 | The first line does not have the form slicefs-store and a number. | `{store}: unknown store format {line:?}` |
 | M5 | An unknown incompat flag, for any command. | `{store} uses the feature {name}, which needs SliceFS {release} or later. This SliceFS cannot open it.` |
 | M6 | An unknown ro_compat flag: the mount is read-only (printed on stdout). | `Mounting read-only: {store} uses the feature {name}, which needs SliceFS {release} or later to write.` |
@@ -357,14 +386,15 @@ write.
 | M14 | gc (offline), seed, rehash, snapshot create or snapshot switch while a mount or another of these commands holds the store lock. | `{store} is in use: it is mounted, or another command (gc, seed, rehash, snapshot create or snapshot switch) runs now. Unmount it or let that command end first.` |
 | M15 | A writable mount while another mount, gc, seed, rehash, snapshot create or snapshot switch holds the store lock. | `{store} is in use: it is mounted, or a command (gc, seed, rehash, snapshot create or snapshot switch) runs now. Unmount it or let that command end first.` |
 | M16 | `seed` or `mount` with `--chunk-profile` that differs from the profile of the store (also a read-only mount). Nothing in the store changes. | `{store} has the chunk profile {have}; --chunk-profile {want} is another profile. The chunk profile of a store is fixed when the store is made.` |
-| M17 | The format number is 7 (a store of release v2.3.0). | `{store} was made by SliceFS v2.3.0 (store format 7, flat metadata maps). This SliceFS reads store format 8 only. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
+| M17 | The format number is 7 (a store of release v2.3.0). | `{store} was made by SliceFS v2.3.0 (store format 7, flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
 | M18 | `seed` with `--boundary-salt` on an existing store whose salt differs (also a store with no salt, and always for `random`). Nothing in the store changes. | `{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.` |
-| M19 | A mount (writable, read-only or of a snapshot) of a format 8 store whose root record fields are not prolly trees (a store of an interim build with flat maps). Nothing in the store changes (a mount with `--hash` records that hash in FORMAT before the store loads, as for any store). | `{store} was made by a development build of SliceFS (store format 8 with flat metadata maps). This SliceFS reads store format 8 with prolly metadata maps only. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
+| M19 | A mount (writable, read-only or of a snapshot) of a store whose root record fields are not prolly trees (a store of an interim build with flat maps). Nothing in the store changes (a mount with `--hash` records that hash in FORMAT before the store loads, as for any store). | `{store} was made by a development build of SliceFS (store format 8 with flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
+| M20 | `seed` into a directory whose `segments/` already holds a segment file (an existing store). The salt and profile checks (M18, M16) come first. Nothing in the store changes. | `{store} already holds a store (segments/ has data). seed makes a new store only: seed into a new directory.` |
 
 The values in the texts:
 
 - `{name}` and `{release}`: the words of the flag line.
-- `{n}` in M3: the format number of the store. `{known}` in M3: 8, the
+- `{n}` in M3: the format number of the store. `{known}` in M3: 9, the
   format number of this SliceFS. `{n}` in M7: the number of records in the
   write log.
 - `{have}` in M16: the profile of the store; `{want}`: the profile of the
@@ -388,6 +418,12 @@ The values in the texts:
   - `boundary-salt line with no boundary-salt flag`
   - `boundary-salt flag with no boundary-salt line`
   - `the feature boundary-salt must be ro_compat`
+  - `bad node line`
+  - `two node lines`
+  - `node line with no refs flag`
+  - `refs flag with no node line`
+  - `the feature refs must be incompat`
+  - `a format 9 header needs a node line`
   - `hash sha256 with no hash-sha256 flag`
   - `the feature hash-sha256 must be incompat`
   - `unknown setting`
@@ -395,6 +431,7 @@ The values in the texts:
   - `metadata in vt0/` (format 0 to 4)
   - `224-bit object IDs` (format 5)
   - `store format 6, no feature flags` (format 6)
+  - `store format 8, no commits or refs` (format 8)
 
 Other texts:
 
@@ -410,9 +447,9 @@ Other texts:
 `slicefs stats` shows four lines after the line `Mounted`:
 
 ```
-Store format     : 8
+Store format     : 9
 Chunk profile    : 4/8/32 KiB
-Feature flags    : none
+Feature flags    : incompat refs (needs SliceFS v2.5; known here)
 Access           : read-write
 ```
 
@@ -421,7 +458,8 @@ Access           : read-write
 - `Chunk profile`: the FastCDC min/avg/max of the store, from the
   `chunks` line, or 4/8/32 KiB when there is no chunks line (also for an
   empty store with no header).
-- `Feature flags`: `none`, or one line for each flag in the form
+- `Feature flags`: `none` (a store that has no flag; every format 9 store has
+  `refs`), or one line for each flag in the form
   `<class> <name> (needs SliceFS <release>; known here)` or
   `... unknown here)`. The order is compat, then ro_compat, then incompat.
   The first line has the label; the next lines start with 19 spaces.
@@ -431,8 +469,8 @@ Access           : read-write
 With `--json`, the same data is in four fields:
 
 ```
-"format": 8,
-"flags": {"compat": [], "ro_compat": [], "incompat": []},
+"format": 9,
+"flags": {"compat": [], "ro_compat": [], "incompat": [{"name": "refs", "release": "v2.5", "known": true}]},
 "chunk_profile": {"min": 4096, "avg": 8192, "max": 32768},
 "access": "read-write"
 ```
@@ -444,10 +482,10 @@ With `--json`, the same data is in four fields:
   in bytes.
 - `access`: `read-write` or `read-only`.
 
-## Metadata maps (store format 8)
+## Metadata maps (store format 9)
 
 This section is the normative definition of the metadata maps of store
-format 8: the layout, the node format, the boundary rule and its constants.
+format 9 (the maps have not changed since format 8): the layout, the node format, the boundary rule and its constants.
 The code is `crates/prolly`. The numbers below come from the run of plan
 25-07: `.planning/phases/25-prolly-format-and-layout/runs/layout/decision.txt`
 and the CSV files in the same folder. The last line of that file is
@@ -605,8 +643,8 @@ layout c 98 bytes.)
 
 At load, the root object of each of the five fields must start with the
 node magic `SPT1` (one read per field). A record of another size, or a field
-that is not a tree root, is refused. A store of an interim build of format 8
-had flat maps in these fields; a mount refuses it with M19 and writes
+that is not a tree root, is refused. A store of an interim build (format 8
+before the release of prolly maps) had flat maps in these fields; a mount refuses it with M19 and writes
 nothing to its segments or packs. There is no read path for flat maps.
 
 ### Node format
@@ -823,4 +861,8 @@ that form, and this build refuses it (M19).
   and this release refuses format 7 with M17, which points to
   `docs/user/upgrade.md`. The number stays separate from the release number
   (the flag lines carry the release words).
+- Store format 9 adds the node ID and the ref registry (Phase 31, REG-03).
+  A store of format 8 or older is refused (M2), with no migration, and an
+  older SliceFS refuses format 9 by the number (M3) and by the incompat flag
+  `refs` (M5). The format 8 layout of the metadata maps did not change.
 - The format is not frozen yet.

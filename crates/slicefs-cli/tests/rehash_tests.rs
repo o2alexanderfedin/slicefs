@@ -70,6 +70,18 @@ fn marker(store: &Path) -> String {
     std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap()
 }
 
+/// The first line of the header, the node line and the `refs` flag of the
+/// store `store` (what `FORMAT` starts with in a format 9 store).
+fn head(store: &Path) -> String {
+    format!("{FORMAT}node {}\nincompat {} {}\n", header::node_hex(&node(store)), header::REFS_FLAG, header::REFS_RELEASE)
+}
+
+/// The node ID that the header of `store` records.
+fn node(store: &Path) -> [u8; 16] {
+    let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
+    header::parse(store, &text).unwrap().node().expect("a node line")
+}
+
 /// Names, sizes and BLAKE3 sums of every file of the store tree.
 fn tree(root: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -194,7 +206,7 @@ fn a_blake3_store_rehashes_to_sha256() {
     assert_eq!(tree(&store), files, "the dry-run changes no file");
 
     let report = rehash(&store, "sha256", false);
-    assert_eq!(marker(&store), format!("{FORMAT}hash sha256\nincompat {HASH_SHA256_FLAG} {HASH_SHA256_RELEASE}\n"));
+    assert_eq!(marker(&store), format!("{}hash sha256\nincompat {HASH_SHA256_FLAG} {HASH_SHA256_RELEASE}\n", head(&store)));
     let (new_root, new_snaps) = load_store_from_segments(&segs).unwrap();
     let new_root = new_root.unwrap();
     assert_ne!(new_root, root);

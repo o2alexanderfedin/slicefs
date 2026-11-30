@@ -119,14 +119,19 @@ pub fn parse_boundary_salt(s: &str) -> Result<SaltOpt, String> {
     header::parse_salt_hex(s).map(SaltOpt::Value).ok_or_else(|| format!("invalid boundary salt {s:?}; use random or 64 lowercase hex digits"))
 }
 
-/// 32 random bytes from `/dev/urandom`. A short read or any error is an
+/// `N` random bytes from `/dev/urandom`. A short read or any error is an
 /// error: there is no fallback to a weaker source.
-pub fn random_salt() -> std::io::Result<[u8; 32]> {
-    let mut salt = [0u8; 32];
+pub fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
+    let mut bytes = [0u8; N];
     std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut salt))
-        .map_err(|e| std::io::Error::other(format!("cannot read 32 random bytes from /dev/urandom: {e}")))?;
-    Ok(salt)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+        .map_err(|e| std::io::Error::other(format!("cannot read {N} random bytes from /dev/urandom: {e}")))?;
+    Ok(bytes)
+}
+
+/// 32 random bytes from `/dev/urandom` ([`random_bytes`]).
+pub fn random_salt() -> std::io::Result<[u8; 32]> {
+    random_bytes::<32>()
 }
 
 /// Check `want` (`--boundary-salt`) against the parsed header `h` of
@@ -693,7 +698,9 @@ pub(crate) mod tests {
         let k = put_all(&cs, b"hello").unwrap();
         assert_eq!(get_all(&cs, &k).unwrap(), b"hello");
         drop(cs);
-        assert_eq!(std::fs::read_to_string(d.path().join(FORMAT_FILE)).unwrap(), marker(DEFAULT_HASHER));
+        let text = std::fs::read_to_string(d.path().join(FORMAT_FILE)).unwrap();
+        let node = header::parse(d.path(), &text).unwrap().node().expect("a node line");
+        assert_eq!(text, marker(DEFAULT_HASHER, node));
         std::fs::remove_file(d.path().join(FORMAT_FILE)).unwrap();
         for err in [open(d.path()).err(), open_read_only(d.path()).err()] {
             let err = err.expect("refused").to_string();

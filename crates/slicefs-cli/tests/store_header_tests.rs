@@ -213,6 +213,33 @@ fn a_format_7_store_is_refused() {
     assert_eq!(tree(&store), before, "the store tree does not change");
 }
 
+/// REG-03, D9: a format-8 store (no commits, no refs) is refused by every
+/// command with a text that names its format; no file changes and no lock
+/// file is left. A format 9 header with no node line or no refs flag is
+/// refused too.
+#[test]
+fn a_format_8_store_is_refused() {
+    let dir = seeded();
+    let store = dir.path().join("store");
+    let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
+    let hash_line = text.lines().find(|l| l.starts_with("hash ")).unwrap();
+    std::fs::write(store.join(FORMAT_FILE), format!("slicefs-store 8 (store header with feature flags, prolly metadata maps)\n{hash_line}\n")).unwrap();
+    let before = tree(&store);
+    let mut all = write_commands(dir.path());
+    all.extend(read_commands(dir.path()));
+    all.push(("mount", mount(&store, &StartArgs::default())));
+    assert_refused(&all, &["store format 8"]);
+    assert_eq!(tree(&store), before, "the store tree does not change");
+
+    // A format 9 header without its node line, and one without the flag.
+    for drop_prefix in ["node ", "incompat refs"] {
+        let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with(drop_prefix)).collect();
+        std::fs::write(store.join(FORMAT_FILE), kept.join("\n") + "\n").unwrap();
+        let results = [("mount", mount(&store, &StartArgs::default())), ("stats", stats::run_stats(&store, false).map_err(|e| e.to_string()))];
+        assert_refused(&results, &["FORMAT line"]);
+    }
+}
+
 /// [IN-02]: a format 8 store whose root record fields are flat maps (a
 /// store of an interim build) is refused by the writable mount, the
 /// read-only mount and `start` with M19, which names the store; no file of
@@ -266,12 +293,13 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
 }
 
 /// [Durable first]: seed into a new directory writes the header of a new
-/// store (format 8, the default hash, no flag line).
+/// store (format 9, a random node ID and the refs flag, the default hash).
 #[test]
 fn seed_writes_the_header_first() {
     let dir = seeded();
     let text = std::fs::read_to_string(dir.path().join("store").join(FORMAT_FILE)).unwrap();
-    assert_eq!(text, header::marker(chunk_store::DEFAULT_HASHER));
+    let node = header::parse(&dir.path().join("store"), &text).unwrap().node().expect("a node line");
+    assert_eq!(text, header::marker(chunk_store::DEFAULT_HASHER, node));
 }
 
 /// [Empty store reads]: stats of an empty store with no header writes

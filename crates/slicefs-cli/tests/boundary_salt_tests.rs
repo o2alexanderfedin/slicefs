@@ -77,7 +77,7 @@ fn seed_with_a_hex_salt_round_trips() {
     assert_eq!(header::salt_hex(&h.boundary_salt().unwrap()), HEX_A);
     assert!(text.lines().any(|l| l == format!("boundary-salt {HEX_A}")), "{text}");
     assert_eq!(h.to_text(), text);
-    assert_eq!(text, header::marker_with_salt(DEFAULT_HASHER, chunk_store::ChunkProfile::DEFAULT, h.boundary_salt()));
+    assert_eq!(text, header::marker_with_salt(DEFAULT_HASHER, chunk_store::ChunkProfile::DEFAULT, h.boundary_salt(), h.node().unwrap()));
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn a_new_store_without_the_option_has_no_salt_line() {
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
     seed::run_seed_with_salt(&store, &source(dir.path()), None, None, None).unwrap();
-    assert_eq!(format(&store), header::marker(DEFAULT_HASHER));
+    assert_eq!(format(&store), header::marker(DEFAULT_HASHER, parsed(&store).node().unwrap()));
     assert_eq!(parsed(&store).boundary_salt(), None);
 }
 

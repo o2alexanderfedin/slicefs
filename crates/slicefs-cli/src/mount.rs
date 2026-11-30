@@ -1449,7 +1449,8 @@ mod tests {
         let dir = ro_fixture(true);
         let store = dir.path().join("store");
         let s = start(&store, &ro_args(), None).expect("start");
-        std::fs::write(store.join(header::FORMAT_FILE), header::marker(chunk_store::DEFAULT_HASHER)).unwrap();
+        let node = header::parse(&store, &header::read(&store).unwrap().unwrap()).unwrap().node().unwrap();
+        std::fs::write(store.join(header::FORMAT_FILE), header::marker(chunk_store::DEFAULT_HASHER, node)).unwrap();
         let s2 = |r: Result<(), Box<dyn std::error::Error>>| r.map_err(|e| e.to_string());
         let results = [
             ("gc", crate::gc::gc_report(&store, false).map(drop).map_err(|e| e.to_string())),

@@ -33,6 +33,11 @@ fn large() -> ChunkProfile {
     ChunkProfile::new(16384, 65536, 262144).unwrap()
 }
 
+/// The node ID that the header of `store` records.
+fn node(store: &Path) -> [u8; 16] {
+    header::parse(store, &format(store)).unwrap().node().expect("a node line")
+}
+
 fn format(store: &Path) -> String {
     std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap()
 }
@@ -44,7 +49,7 @@ fn a_store_made_with_a_profile_seeds_with_it() {
     let p = large();
     assert_eq!(content::check_write_with(&store, None, Some(p)).unwrap(), None);
     let text = format(&store);
-    assert_eq!(text, header::marker_with(DEFAULT_HASHER, p));
+    assert_eq!(text, header::marker_with(DEFAULT_HASHER, p, node(&store)));
     assert!(text.lines().any(|l| l == "chunks 16384 65536 262144"), "{text}");
     let flag = format!("ro_compat {CHUNK_PROFILE_FLAG} {CHUNK_PROFILE_RELEASE}");
     assert!(text.lines().any(|l| l == flag), "{text}");
@@ -74,8 +79,8 @@ fn a_default_store_keeps_the_header_of_today() {
     let new2 = dir.path().join("b");
     content::check_write_with(&new, None, None).unwrap();
     content::check_write_with(&new2, None, Some(ChunkProfile::DEFAULT)).unwrap();
-    assert_eq!(format(&new), header::marker(DEFAULT_HASHER));
-    assert_eq!(format(&new2), header::marker(DEFAULT_HASHER));
+    assert_eq!(format(&new), header::marker(DEFAULT_HASHER, node(&new)));
+    assert_eq!(format(&new2), header::marker(DEFAULT_HASHER, node(&new2)));
     assert_eq!(content::open(&new).unwrap().profile(), ChunkProfile::DEFAULT);
 }
 
@@ -165,12 +170,12 @@ fn seed_with_a_profile_makes_the_store_with_it() {
     let (src, p) = (source(dir.path()), large());
     let new = dir.path().join("new");
     seed::run_seed_with(&new, &src, None, Some(p)).unwrap();
-    assert_eq!(format(&new), header::marker_with(DEFAULT_HASHER, p));
+    assert_eq!(format(&new), header::marker_with(DEFAULT_HASHER, p, node(&new)));
     assert_eq!(content::open_read_only(&new).unwrap().profile(), p);
 
     let new2 = dir.path().join("new2");
     seed::run_seed_with(&new2, &src, None, None).unwrap();
-    assert_eq!(format(&new2), header::marker(DEFAULT_HASHER));
+    assert_eq!(format(&new2), header::marker(DEFAULT_HASHER, node(&new2)));
     assert_eq!(content::open_read_only(&new2).unwrap().profile(), ChunkProfile::DEFAULT);
 }
 
@@ -203,7 +208,7 @@ fn a_failed_seed_does_not_fix_the_profile() {
     }
     let p = ChunkProfile::new(8192, 16384, 65536).unwrap();
     seed::run_seed_with(&store, &source(dir.path()), None, Some(p)).unwrap();
-    assert_eq!(format(&store), header::marker_with(DEFAULT_HASHER, p));
+    assert_eq!(format(&store), header::marker_with(DEFAULT_HASHER, p, node(&store)));
     assert_eq!(content::open_read_only(&store).unwrap().profile(), p);
 }
 
@@ -215,7 +220,7 @@ fn a_hash_change_keeps_the_chunk_profile() {
     let (store, p) = (seeded_large(dir.path()), large());
     let keyed = hasher_by_name("test-keyed-blake3").unwrap();
     seed::run_seed_with(&store, &dir.path().join("src"), Some("test-keyed-blake3"), None).unwrap();
-    assert_eq!(format(&store), header::marker_with(keyed, p));
+    assert_eq!(format(&store), header::marker_with(keyed, p, node(&store)));
     let cs = content::open_read_only(&store).unwrap();
     assert_eq!((cs.profile(), cs.hasher().name()), (p, "test-keyed-blake3"));
     drop(cs);
@@ -224,7 +229,7 @@ fn a_hash_change_keeps_the_chunk_profile() {
     let started = start(&store, &args, None).unwrap();
     assert_eq!(started.fs.content().profile(), p);
     started.stop();
-    assert_eq!(format(&store), header::marker_with(DEFAULT_HASHER, p));
+    assert_eq!(format(&store), header::marker_with(DEFAULT_HASHER, p, node(&store)));
 }
 
 #[test]
