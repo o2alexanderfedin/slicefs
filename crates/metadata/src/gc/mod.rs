@@ -209,6 +209,51 @@ fn mark(
     Ok(true)
 }
 
+/// The closure check of a raw-hash ref (protocol C step 3, phase 32): every
+/// object that a GC mark of `commit` would keep exists. That is the commit
+/// object, each node of the five map trees, each manifest, spilled value and
+/// content object, and each chunk those list (checked with
+/// `ChunkStore::contains`: a read of the leaf chunks is not needed and would
+/// not show a missing one). An error names the missing object and its value.
+///
+/// It streams as the mark does: one path of nodes at a time, no list of keys,
+/// no sorter, so RAM does not grow with the state. It does not touch: no GC
+/// may run while its answer is trusted (`put_ref` rechecks `gc_state` under
+/// `commit_lock` before it publishes).
+pub(crate) fn verify_closure(cs: &Arc<ChunkStore>, commit: &ObjectKey, tree: &ObjectKey) -> Result<(), MetaError> {
+    check_value(cs, commit)?;
+    // A manifest or content key often repeats on the next entry.
+    let mut last: Option<ObjectKey> = None;
+    for_each_referenced(&mut NodeReader(Arc::clone(cs)), tree, &mut |r, k| match r {
+        // The walk loaded this node, so it exists.
+        Ref::Tree => Ok(()),
+        Ref::Node | Ref::Content => {
+            if last == Some(k) {
+                return Ok(());
+            }
+            check_value(cs, &k)?;
+            last = Some(k);
+            Ok(())
+        }
+    })
+}
+
+/// The objects of the file value `key` (its nodes and chunks) are all in the
+/// store.
+fn check_value(cs: &ChunkStore, key: &ObjectKey) -> Result<(), MetaError> {
+    let mut missing = None;
+    chunk_store::file::for_each_file_object(cs, to_id(key), |id| {
+        if missing.is_none() && !cs.contains(&id) {
+            missing = Some(id);
+        }
+    })
+    .map_err(|e| MetaError::Corrupted(format!("object {}: {e}", key.to_hex())))?;
+    match missing {
+        Some(id) => Err(MetaError::Corrupted(format!("object {id:?} of value {} is missing", key.to_hex()))),
+        None => Ok(()),
+    }
+}
+
 /// The most parts of a partitioned GC: each part walks every root again,
 /// so more parts would take too long. A store that needs more (its vector
 /// does not fit in [`partition_ram`] even so) is an error.

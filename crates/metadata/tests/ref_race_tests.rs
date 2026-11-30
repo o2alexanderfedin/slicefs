@@ -3,14 +3,16 @@
 //! A ref made from a raw commit hash while a GC runs is refused with
 //! `GcRunning` (the GC took its roots before the ref, so a sweep may delete
 //! part of the commit's state). A ref whose target is the head or is named by
-//! a ref already is made as always.
+//! a ref already is made as always. Any other raw hash is verified first (the
+//! closure of its state), then published only if no GC began or ran meanwhile.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use metadata::commit::read_commit;
 use metadata::registry::{RefEntry, RefId, RefKind, Registry};
-use metadata::store::{tree_nodes, DictMetadataStore, RefChangeError, RefsInit};
+use metadata::store::{content_keys, referenced_roots, tree_nodes, DictMetadataStore, RefChangeError, RefsInit};
 use metadata::store_io::{put_value, to_id, NodeReader, StoreIo};
 use metadata::testkit::{self, BulkSpec};
 use metadata::wal::{create_wal, WalConfig};
@@ -172,4 +174,131 @@ fn a_ref_to_the_head_or_a_named_target_during_a_gc_is_made_and_kept() {
     for k in node_set(&cs, &head_root).union(&node_set(&cs, &a_root)) {
         cs.read(&to_id(k)).unwrap_or_else(|e| panic!("node {k:?} after a second GC: {e}"));
     }
+}
+
+/// True if the object `key` reads.
+fn reads(cs: &chunk_store::ChunkStore, key: &ObjectKey) -> bool {
+    cs.read(&to_id(key)).is_ok()
+}
+
+/// A manifest of file `i` at `version` whose content is 8 KiB, so that the
+/// content value has a chunk of its own.
+fn big_manifest(cs: &chunk_store::ChunkStore, i: u32, version: u32) -> Vec<ObjectKey> {
+    let seed = i.wrapping_mul(7_919).wrapping_add(version.wrapping_mul(104_729));
+    let bytes: Vec<u8> = (0..8_192u32).map(|j| (j.wrapping_mul(2_654_435_761).wrapping_add(seed) >> 13) as u8).collect();
+    vec![put_value(cs, &bytes).unwrap()]
+}
+
+/// A GC of the whole store with the roots of the registry and the head. `spare`
+/// runs after the roots are taken and reads (touches) the objects that must
+/// survive although no root names them.
+fn gc_sparing(cs: &Arc<chunk_store::ChunkStore>, store: &DictMetadataStore, spare: impl FnOnce()) {
+    let boundary = cs.gc_begin_full().unwrap();
+    let roots = store.gc_roots().unwrap();
+    spare();
+    let live = metadata::gc::live_objects_exact(cs, &roots.meta_roots, &roots.file_roots, &AtomicBool::new(false))
+        .unwrap()
+        .unwrap();
+    cs.gc_finish_full(live, boundary).unwrap();
+}
+
+/// Read (touch) every object of the file value `key`.
+fn touch_value(cs: &chunk_store::ChunkStore, key: &ObjectKey) {
+    for id in chunk_store::file::file_objects(cs, to_id(key)).unwrap() {
+        cs.read(&id).unwrap();
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn a_raw_hash_ref_to_a_whole_state_is_verified_and_kept() {
+    let (_dir, cs, _spec, store, a, a_root) = head_moved_off_a();
+    let nodes = node_set(&cs, &a_root);
+    let content = content_keys(&mut NodeReader(Arc::clone(&cs)), &a_root).unwrap();
+    assert!(!cs.gc_state().active);
+
+    store.put_ref(tag_entry(a, 7)).expect("a raw hash of a whole state is made");
+    assert_eq!(store.registry().get(&tag_entry(a, 7).id).map(|e| e.target), Some(a));
+
+    full_gc_registry(&cs, &store);
+    for k in &nodes {
+        cs.read(&to_id(k)).unwrap_or_else(|e| panic!("node {k:?} after the GC: {e}"));
+    }
+    for k in &content {
+        cs.read(&to_id(k)).unwrap_or_else(|e| panic!("content {k:?} after the GC: {e}"));
+    }
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn a_raw_hash_ref_to_a_partly_swept_state_is_refused() {
+    let (dir, cs, _spec, store, a, a_root) = head_moved_off_a();
+    let nodes = node_set(&cs, &a_root);
+    // A GC that does not root A, but that touched the commit object of A.
+    gc_sparing(&cs, &store, || touch_value(&cs, &a));
+    assert!(read_commit(&mut NodeReader(Arc::clone(&cs)), &a).is_ok(), "the commit object of A is there");
+    assert!(nodes.iter().any(|k| !reads(&cs, k)), "a node of A was swept");
+
+    let (len, epoch, files) = (store.registry().len(), store.registry_epoch(), segments_listing(dir.path()));
+    let entry = tag_entry(a, 7);
+    let id = entry.id;
+    let err = store.put_ref(entry).unwrap_err();
+    assert!(matches!(err, RefChangeError::TargetUnresolved { .. }), "{err:?}");
+    let text = err.to_string();
+    assert!(text.contains(&id.to_string()) && text.contains("(t7)"), "the text names the ref: {text}");
+    assert_eq!(store.registry().len(), len);
+    assert_eq!(store.registry_epoch(), epoch);
+    assert_eq!(segments_listing(dir.path()), files, "no segment file changed");
+    full_gc_registry(&cs, &store);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn a_state_whose_content_chunks_alone_are_gone_is_refused() {
+    let (dir, cs, spec, store) = bulk_loaded(3_000);
+    for i in 0..100 {
+        store.set_manifest(spec.file_ino(i), &big_manifest(&cs, i as u32, 1)).unwrap();
+    }
+    let a = store.commit_head().unwrap();
+    let a_root = store.current_root().unwrap();
+    change_and_delete(&cs, &spec, &store, 2);
+    store.commit().unwrap();
+
+    let mut io = NodeReader(Arc::clone(&cs));
+    let (tree, roots, content) = (
+        tree_nodes(&mut io, &a_root).unwrap(),
+        referenced_roots(&mut io, &a_root).unwrap(),
+        content_keys(&mut io, &a_root).unwrap(),
+    );
+    // A GC that touches every node and metadata value of A (the walk reads
+    // them), and the top node of each content value, but not its chunks.
+    gc_sparing(&cs, &store, || {
+        touch_value(&cs, &a);
+        for k in &roots {
+            touch_value(&cs, k);
+        }
+        for k in tree.iter().chain(&content) {
+            cs.read(&to_id(k)).unwrap();
+        }
+    });
+    for k in tree.iter().chain(&roots).chain(&content) {
+        assert!(reads(&cs, k), "{k:?} reads after the sweep");
+    }
+    assert!(
+        content.iter().any(|k| chunk_store::file::file_objects(&cs, to_id(k)).unwrap().iter().any(|id| !cs.contains(id))),
+        "a chunk of the content of A was swept"
+    );
+
+    let (len, epoch, files) = (store.registry().len(), store.registry_epoch(), segments_listing(dir.path()));
+    let err = store.put_ref(tag_entry(a, 7)).unwrap_err();
+    assert!(matches!(err, RefChangeError::TargetUnresolved { .. }), "{err:?}");
+    assert_eq!((store.registry().len(), store.registry_epoch(), segments_listing(dir.path())), (len, epoch, files));
+}
+
+#[test]
+fn not_a_commit_names_the_ref() {
+    let (_dir, _cs, _spec, store) = bulk_loaded(10);
+    let err = store.put_ref(tag_entry(ObjectKey::example(5), 5)).unwrap_err();
+    assert!(matches!(err, RefChangeError::NotACommit { .. }), "{err:?}");
+    assert!(err.to_string().contains("(t5)"), "{err}");
 }

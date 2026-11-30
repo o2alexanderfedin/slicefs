@@ -404,8 +404,22 @@ pub enum RefChangeError {
     #[error("registry change refused: ref {0} is the default ref")]
     DefaultRef(RefId),
     /// A ref target must be a commit object that the store holds (D3).
-    #[error("registry change refused: ref {id}: target {target} is not a commit: {reason}", target = target.to_hex())]
-    NotACommit { id: RefId, target: ObjectKey, reason: String },
+    #[error(
+        "registry change refused: ref {id}{name}: target {target} is not a commit: {reason}",
+        name = name_suffix(name),
+        target = target.to_hex()
+    )]
+    NotACommit { id: RefId, name: Option<String>, target: ObjectKey, reason: String },
+    /// The commit of a raw-hash target is not whole: an object of its state
+    /// (a tree node, a manifest, a content object or a chunk) is missing or
+    /// does not read. A ref to it would point at lost data. Nothing changes
+    /// (protocol C step 3, phase 32).
+    #[error(
+        "registry change refused: ref {id}{name}: target {target} is not whole in the store: {reason}",
+        name = name_suffix(name),
+        target = target.to_hex()
+    )]
+    TargetUnresolved { id: RefId, name: Option<String>, target: ObjectKey, reason: String },
     /// A GC runs, and the target is neither the head commit nor the target
     /// of a ref: the GC took its roots before this ref, so it may sweep
     /// objects of the target. Nothing changes; retry after the GC (protocol
@@ -1509,44 +1523,71 @@ impl DictMetadataStore {
     pub fn put_ref(&self, entry: RefEntry) -> Result<(), RefChangeError> {
         entry.validate().map_err(|e| MetaError::Corrupted(format!("registry change refused: {e}")))?;
         // A commit object never changes, so it is read before the lock.
-        read_commit(&mut self.reader(), &entry.target).map_err(|e| RefChangeError::NotACommit {
+        let name = entry.props.get("name").cloned();
+        let commit = read_commit(&mut self.reader(), &entry.target).map_err(|e| RefChangeError::NotACommit {
             id: entry.id,
+            name: name.clone(),
             target: entry.target,
             reason: e.to_string(),
         })?;
         let record = WalEntry::RefPut(entry.encode());
-        let _serial = self.commit_lock.lock();
-        let named;
-        {
-            let r = self.refs.lock();
-            named = r.head.map(|(c, _)| c) == Some(entry.target) || r.registry.iter().any(|e| e.target == entry.target);
-            if r.owner != RefId::NIL && entry.id == r.owner && r.head.map(|(c, _)| c) != Some(entry.target) {
-                return Err(RefChangeError::OwnerRef(entry.id));
+        // Protocol C. A target that the head or a ref names is safe: it is
+        // published as it is. Any other target is verified with no lock held
+        // and published only if no GC began or ran since (`gc_state` equal to
+        // the state read before the verify). `gc_begin*` comes before the
+        // `commit_cut` of that GC, which takes `commit_lock`; so a recheck
+        // under `commit_lock` that sees the same state either publishes
+        // before the capture of that GC or sees the GC. A changed state
+        // gives one more verify, then `GcRunning`.
+        let gc_running = || RefChangeError::GcRunning { id: entry.id, name: name.clone(), target: entry.target };
+        let mut verified: Option<chunk_store::GcState> = None;
+        let mut verifies = 0u8;
+        loop {
+            {
+                let _serial = self.commit_lock.lock();
+                let named;
+                {
+                    let r = self.refs.lock();
+                    named = r.head.map(|(c, _)| c) == Some(entry.target) || r.registry.iter().any(|e| e.target == entry.target);
+                    if r.owner != RefId::NIL && entry.id == r.owner && r.head.map(|(c, _)| c) != Some(entry.target) {
+                        return Err(RefChangeError::OwnerRef(entry.id));
+                    }
+                    // Every root record carries the whole checkpoint: it must stay
+                    // under the record limit (review WR-04).
+                    let old = r.registry.get(&entry.id);
+                    if old.is_none() && r.registry.len() >= MAX_REFS {
+                        return Err(RefChangeError::TooManyRefs { max: MAX_REFS });
+                    }
+                    let len = r.registry.checkpoint_len() - old.map_or(0, |e| 4 + e.encoded_len()) + 4 + entry.encoded_len();
+                    if len > MAX_CHECKPOINT_BYTES {
+                        return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES });
+                    }
+                }
+                // `refs` is released: the state probe takes the chunk-store lock.
+                if named || verified.is_some_and(|s0| self.cs.gc_state() == s0) {
+                    self.log_registry_change(&record)?;
+                    let mut r = self.refs.lock();
+                    r.registry.apply_put(entry);
+                    r.epoch += 1;
+                    return Ok(());
+                }
             }
-            // Every root record carries the whole checkpoint: it must stay
-            // under the record limit (review WR-04).
-            let old = r.registry.get(&entry.id);
-            if old.is_none() && r.registry.len() >= MAX_REFS {
-                return Err(RefChangeError::TooManyRefs { max: MAX_REFS });
+            if verifies == 2 {
+                return Err(gc_running());
             }
-            let len = r.registry.checkpoint_len() - old.map_or(0, |e| 4 + e.encoded_len()) + 4 + entry.encoded_len();
-            if len > MAX_CHECKPOINT_BYTES {
-                return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES });
+            let s0 = self.cs.gc_state();
+            if s0.active {
+                return Err(gc_running());
             }
-        }
-        // `refs` is released: the state probe takes the chunk-store lock.
-        if !named && self.cs.gc_state().active {
-            return Err(RefChangeError::GcRunning {
+            crate::gc::verify_closure(&self.cs, &entry.target, &commit.tree).map_err(|e| RefChangeError::TargetUnresolved {
                 id: entry.id,
-                name: entry.props.get("name").cloned(),
+                name: name.clone(),
                 target: entry.target,
-            });
+                reason: e.to_string(),
+            })?;
+            verified = Some(s0);
+            verifies += 1;
         }
-        self.log_registry_change(&record)?;
-        let mut r = self.refs.lock();
-        r.registry.apply_put(entry);
-        r.epoch += 1;
-        Ok(())
     }
 
     /// Delete a ref, durable before this returns (see `put_ref`). Returns
