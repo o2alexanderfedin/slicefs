@@ -219,7 +219,7 @@ pub fn load_store_read_only_with(
     let mut node_io = crate::content::store_io_read_only(store_path)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     let io = Arc::new(Mutex::new(node_io));
-    let mut meta = DictMetadataStore::load_from_root(io.clone(), &root)
+    let meta = DictMetadataStore::load_from_root(io.clone(), &root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
     check_head(&io, &head, &state.registry)?;
     let node_id = node_of(header::check(store_path, header::Want::Read)?.header.as_ref())?;
@@ -504,10 +504,10 @@ pub fn start(
     }
     let access = opened.access;
     // A read-only mount writes nothing: refuse the options that write.
-    if let header::Access::ReadOnly(flag) = &access {
-        if args.hash.is_some() {
-            return Err(header::msg_ro_hash(store_path, flag).into());
-        }
+    if let header::Access::ReadOnly(flag) = &access
+        && args.hash.is_some()
+    {
+        return Err(header::msg_ro_hash(store_path, flag).into());
     }
     let wal_config = parse_wal_config(args.wal_strategy.as_deref());
 

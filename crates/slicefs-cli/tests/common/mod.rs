@@ -48,7 +48,7 @@ pub fn new_fs_with_options(store: &Path, config: WalConfig, opts: chunk_store::O
 pub fn load_attached(store: &Path, io: Arc<Mutex<StoreIo>>) -> DictMetadataStore {
     let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
     let head = state.head.expect("a committed head");
-    let mut meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
+    let meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
     let node_id = slicefs_cli::header::read(store)
         .unwrap()
         .map(|text| slicefs_cli::header::parse(store, &text).unwrap())
