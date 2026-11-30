@@ -362,7 +362,7 @@ fn msg_flat_maps(store: &Path) -> String {
 /// root record fields are flat maps, not prolly trees (M19).
 pub fn msg_interim_flat_maps(store: &Path) -> String {
     let store = store.display();
-    format!("{store} was made by a development build of SliceFS (store format 8 with flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.")
+    format!("{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.")
 }
 
 fn msg_newer(store: &Path, n: u32) -> String {
