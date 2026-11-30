@@ -286,6 +286,19 @@ impl KindArg {
 /// The `slicefs root` subcommands.
 #[derive(Subcommand, Debug)]
 pub enum RootCmd {
+    /// Make a branch at an empty commit and print its ID.
+    ///
+    /// The new branch holds an empty root directory and has no parent. The
+    /// store must not be mounted; the command waits for no one.
+    Create {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// A name for the branch (not empty, no leading `-`, no control
+        /// character, at most 255 bytes, not the text of an ID).
+        #[arg(long, allow_hyphen_values = true)]
+        name: Option<String>,
+    },
+
     /// List the refs of a store: ID prefix, kind, name, target commit,
     /// parent, creation time, expiry, default and mounted.
     ///
@@ -658,6 +671,23 @@ mod tests {
         assert!(cli.json);
         assert!(matches!(cli.command, Cmd::Root { cmd: RootCmd::List { .. } }));
         Cli::try_parse_from(["slicefs", "root", "list", "S", "--kind", "bogus"]).expect_err("an unknown kind is refused");
+    }
+
+    #[test]
+    fn test_root_create_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "create", "S"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Create { store, name } } => assert_eq!((store, name), (PathBuf::from("S"), None)),
+            _ => panic!("expected Root Create"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "create", "S", "--name", "dev"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Create { name, .. } } => assert_eq!(name.as_deref(), Some("dev")),
+            _ => panic!("expected Root Create"),
+        }
+        // A name with a leading dash reaches the name check, not clap.
+        match Cli::try_parse_from(["slicefs", "root", "create", "S", "--name", "-x"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Create { name, .. } } => assert_eq!(name.as_deref(), Some("-x")),
+            _ => panic!("expected Root Create"),
+        }
     }
 
     #[test]

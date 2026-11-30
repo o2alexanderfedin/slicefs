@@ -14,15 +14,22 @@ use std::error::Error;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use metadata::registry::{RefEntry, RefId, Registry};
+use metadata::registry::{validate_name, RefEntry, RefId, RefKind, Registry};
 use metadata::segment::{scan_store, SegmentError, StoreState};
+use metadata::store::{DictMetadataStore, RefsInit};
+use metadata::store_io::StoreIo;
+use metadata::wal::{create_wal, WalConfig};
 use serde::Serialize;
+use slicefs_traits::key::ObjectKey;
+use slicefs_traits::metadata::MetadataStore;
 
 use crate::cli::RootCmd;
 use crate::content;
-use crate::header::{self, Want};
+use crate::header::{self, StoreLock, Want};
+use crate::mount;
 
 /// How long a lock that another process holds is polled before it counts as
 /// held (see `header::try_store_lock`: a child process of this process can
@@ -258,11 +265,197 @@ pub(crate) fn print_refs(store: &Path, registry: &Registry, keep: impl Fn(&RefEn
     Ok(())
 }
 
+// ── Changing commands: the offline driver ─────────────────────────────────────
+
+/// The clock of one command: read once, so every record of the command
+/// carries the same time.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Now {
+    pub ms: u64,
+    pub secs: u64,
+}
+
+impl Now {
+    /// The system clock now (a clock before 1970 reads as 0).
+    pub(crate) fn read() -> Now {
+        let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+        Now { ms, secs: ms / 1000 }
+    }
+}
+
+/// A store that a changing command has open: writable, attached to the
+/// owner of its head, with a write log that drops request records (`NoWal`)
+/// and still writes and syncs every ref record.
+pub(crate) struct Offline {
+    pub(crate) meta: DictMetadataStore,
+    pub(crate) io: Arc<Mutex<StoreIo>>,
+    pub(crate) node_id: [u8; 16],
+    #[allow(dead_code, reason = "read by the changing commands of the plans that follow (33-02 only creates)")]
+    pub(crate) owner: RefId,
+    /// `(commit, root)` of the head at the open.
+    #[allow(dead_code, reason = "read by the changing commands of the plans that follow (33-02 only creates)")]
+    pub(crate) head: (ObjectKey, ObjectKey),
+    /// True when the scan found no write-log record after the last root.
+    pub(crate) log_is_empty: bool,
+}
+
+/// Open `store` for a changing command. The held `_lock` (the offline store
+/// lock) is the proof that no mount runs. This is the loader of a mount
+/// (`mount::load_store_with`) without its locks, its crash marker
+/// (`mount.lock`) and its write hash change: a command that crashes must not
+/// leave a marker that makes `gc` think the store is mounted.
+pub(crate) fn open_offline(store: &Path, _lock: &StoreLock, state: &StoreState) -> Result<Offline, Box<dyn Error>> {
+    let segs_dir = store.join("segments");
+    let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", segs_dir.display()))?;
+    let node_io = content::store_io(store)?;
+    let io = Arc::new(Mutex::new(node_io));
+    let mut meta = DictMetadataStore::load_from_root(io.clone(), &head.root).map_err(|e| format!("failed to reconstruct metadata store: {e}"))?;
+    mount::check_head(&io, &head, &state.registry)?;
+    let opened = header::check(store, Want::Read)?;
+    let node_id = mount::node_of(opened.header.as_ref())?;
+    meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry.clone() });
+    let wal = create_wal(WalConfig::NoWal, store, mount::next_segment_id(&segs_dir)).map_err(|e| format!("failed to create the write log: {e}"))?;
+    // The new segment file exists now: sync the directory once, so the first
+    // ref record, which lands in it, survives a power loss.
+    File::open(&segs_dir)?.sync_all()?;
+    meta.set_wal(wal);
+    Ok(Offline { meta, io, node_id, owner: head.owner, head: (head.commit, head.root), log_is_empty: state.log.is_empty() })
+}
+
+impl Offline {
+    /// End the command: commit, then close the write log and the chunk store.
+    ///
+    /// The commit rule: a commit installs a new root and deletes EVERY older
+    /// segment, also when the tree did not change. A mount that crashed left
+    /// its un-replayed write log in those segments. So the commit runs only
+    /// when the scan found no log record; otherwise the synced ref records
+    /// stay as they are and the next mount replays them with the log.
+    pub(crate) fn finish(self) -> Result<(), Box<dyn Error>> {
+        let committed = if self.log_is_empty { MetadataStore::commit(&self.meta).map(|_| ()).map_err(|e| format!("commit failed: {e}")) } else { Ok(()) };
+        self.close_with(committed)
+    }
+
+    /// End the command with no commit (a failed command, or a command that
+    /// changed nothing).
+    pub(crate) fn abort(self) -> Result<(), Box<dyn Error>> {
+        self.close_with(Ok(()))
+    }
+
+    /// Close the write log, then the chunk store; then report `first`, else
+    /// the first close error. Both closes run even after an earlier error.
+    fn close_with(self, first: Result<(), String>) -> Result<(), Box<dyn Error>> {
+        let shut = self.meta.shutdown_wal().map_err(|e| format!("closing the write log failed: {e}"));
+        let cs = Arc::clone(self.io.lock().unwrap().store());
+        let closed = cs.close().map_err(|e| format!("closing the chunk store failed: {e}"));
+        first?;
+        shut?;
+        closed?;
+        Ok(())
+    }
+}
+
+/// What a command sees before it changes anything (see [`with_offline_store`]).
+pub(crate) struct View<'a> {
+    #[allow(dead_code, reason = "read by the changing commands of the plans that follow (33-02 only creates)")]
+    pub registry: &'a Registry,
+    #[allow(dead_code, reason = "read by the changing commands of the plans that follow (33-02 only creates)")]
+    pub owner: RefId,
+    #[allow(dead_code, reason = "read by the changing commands of the plans that follow (33-02 only creates)")]
+    pub log_is_empty: bool,
+    pub now: Now,
+}
+
+/// The one driver of every changing root and pin command: the offline store
+/// lock, the scan, `decide` (an error returns before any write, so a refused
+/// command writes nothing), the writable open, `act`, then the commit rule of
+/// [`Offline::finish`]. It never calls a loader of `mount.rs`.
+///
+/// `decide` is `Fn`: the expiry pass of a later plan runs right after the
+/// open and calls it again on the registry that the open store holds.
+/// `decide` copies what `act` needs (such as `now`) into `D`.
+pub(crate) fn with_offline_store<D, T>(
+    store: &Path,
+    decide: impl Fn(&View) -> Result<D, Box<dyn Error>>,
+    act: impl FnOnce(&Offline, D) -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
+    content::require_store(store)?;
+    header::check(store, Want::Write)?;
+    let lock = header::lock_offline(store).map_err(|e| {
+        let text = e.to_string();
+        if text.contains("is in use") {
+            format!(
+                "{} is in use: it is mounted, or another command runs now. Root and pin commands change a store only while it is not mounted; changes on a mounted store come in a later release.",
+                store.display()
+            )
+        } else {
+            text
+        }
+    })?;
+    let now = Now::read();
+    let state = scan_store(&store.join("segments")).map_err(|e| format!("failed to load segments: {e}"))?;
+    let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", store.join("segments").display()))?;
+    let decided = decide(&View { registry: &state.registry, owner: head.owner, log_is_empty: state.log.is_empty(), now })?;
+    let off = open_offline(store, &lock, &state)?;
+    match act(&off, decided) {
+        Ok(v) => {
+            off.finish()?;
+            Ok(v)
+        }
+        Err(e) => {
+            // The command error is the one to report; a close error is not.
+            let _ = off.abort();
+            Err(e)
+        }
+    }
+}
+
+// ── root create ───────────────────────────────────────────────────────────────
+
+#[derive(Serialize)]
+struct Created {
+    id: String,
+    target: String,
+}
+
+/// ROOT-01: make a branch at a new commit of an empty tree (the root
+/// directory only, no parent) and print its ID. The ref is durable when this
+/// returns: `put_ref` syncs its record.
+fn run_create(store: &Path, name: Option<String>, json: bool) -> Result<(), Box<dyn Error>> {
+    let (id, target) = with_offline_store(
+        store,
+        |view| {
+            if let Some(n) = &name {
+                validate_name(n).map_err(|e| format!("the name {} is refused: {e}", printable(n)))?;
+            }
+            Ok(view.now)
+        },
+        |off, now| {
+            // The tree of a new branch, on a scratch store that shares the
+            // open chunk store: no write log, no owner, no parent.
+            let scratch = DictMetadataStore::new(off.io.clone());
+            scratch.attach_refs(RefsInit { owner: RefId::NIL, node_id: off.node_id, head: None, registry: Registry::new() });
+            MetadataStore::commit(&scratch)?;
+            let target = scratch.head_commit().ok_or("the commit of the empty tree wrote no commit object")?;
+            let id = RefId::new_v7(now.ms, content::random_bytes::<10>()?);
+            let props = name.iter().map(|n| ("name".to_owned(), n.clone())).collect();
+            off.meta.put_ref(RefEntry { id, kind: RefKind::Branch, target, created_at: now.secs, parent: None, props })?;
+            Ok((id, target))
+        },
+    )?;
+    if json {
+        println!("{}", serde_json::to_string(&Created { id: id.to_string(), target: target.to_hex() })?);
+    } else {
+        println!("{id}");
+    }
+    Ok(())
+}
+
 // ── Commands ──────────────────────────────────────────────────────────────────
 
 /// Run one `slicefs root` command.
 pub fn run_root(cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
     match cmd {
+        RootCmd::Create { store, name } => run_create(&store, name, json),
         RootCmd::List { store, kind } => {
             let state = read_registry(&store)?;
             let kind = kind.map(|k| k.kind());

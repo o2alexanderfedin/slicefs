@@ -223,3 +223,55 @@ fn list_escapes_control_chars_in_text() {
     let v = list_json(&store);
     assert!(v["refs"].as_array().unwrap().iter().any(|r| r["name"] == name), "{v}");
 }
+
+/// `slicefs root create <store> <extra...>`.
+fn create(store: &Path, extra: &[&str]) -> Output {
+    let mut args: Vec<&std::ffi::OsStr> = vec!["root".as_ref(), "create".as_ref(), store.as_os_str()];
+    args.extend(extra.iter().map(|a| -> &std::ffi::OsStr { a.as_ref() }));
+    slicefs(&args)
+}
+
+/// ROOT-01, tracer of the write path: `root create` through the binary
+/// prints one UUIDv7, and `root list` reads the new branch back. Its target
+/// is a commit with no parent whose tree holds only the root directory.
+#[test]
+fn create_prints_a_v7_id_and_list_shows_the_branch() {
+    let (_dir, store, main) = seeded();
+    let out = create(&store, &["--name", "dev"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let line = text.trim_end_matches('\n');
+    assert_eq!(line.len(), 36, "{text:?}");
+    let id = RefId::parse(line).expect("a ref ID");
+    assert_eq!(line.as_bytes()[14], b'7', "a UUIDv7: {line}");
+
+    let v = list_json(&store);
+    let refs = v["refs"].as_array().unwrap();
+    assert_eq!(refs.len(), 2, "{v}");
+    let m = refs.iter().find(|r| r["id"] == main.to_string()).expect("main is listed");
+    assert_eq!((m["name"].as_str(), m["default"].as_bool()), (Some("main"), Some(true)), "{m}");
+    let dev = refs.iter().find(|r| r["id"] == id.to_string()).expect("dev is listed");
+    assert_eq!(dev["kind"], "branch");
+    assert_eq!(dev["name"], "dev");
+    assert_eq!(dev["default"], false);
+    assert_eq!(dev["mounted"], false);
+    assert!(dev["parent"].is_null() && dev["expires_at"].is_null(), "{dev}");
+    let target = dev["target"].as_str().unwrap();
+    assert_eq!(target.len(), 66);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert!(dev["created_at"].as_u64().unwrap().abs_diff(now) < 120, "{dev}");
+
+    // The target: a commit with no parent, over a tree of the root directory
+    // alone.
+    let entry = metadata::segment::scan_store(&store.join("segments")).unwrap().registry.get(&id).cloned().unwrap();
+    assert_eq!(entry.target.to_hex(), target);
+    assert_ne!(entry.target, head(&store).commit, "a new commit, not the head");
+    let io = Arc::new(Mutex::new(content::store_io_read_only(&store).unwrap()));
+    let cs = Arc::clone(io.lock().unwrap().store());
+    let commit = metadata::commit::read_commit(&mut metadata::store_io::NodeReader(cs), &entry.target).unwrap();
+    assert!(commit.parents.is_empty(), "{commit:?}");
+    let tree = metadata::store::DictMetadataStore::load_from_root(io, &commit.tree).unwrap();
+    let mut names: Vec<String> = tree.list_directory(1).unwrap().into_iter().map(|e| e.name).collect();
+    names.sort();
+    assert_eq!(names, [".", ".."]);
+}
