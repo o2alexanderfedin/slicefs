@@ -349,6 +349,13 @@ fn note_store_busy(e: &(dyn std::error::Error + 'static)) {
     }
 }
 
+/// Set the busy mark of this thread, as a busy store call does (tests of
+/// the retry loops).
+#[cfg(test)]
+pub(crate) fn mark_store_busy_for_test() {
+    STORE_BUSY.with(|b| b.set(true));
+}
+
 /// Clear the busy mark of this thread (see `note_store_busy`).
 pub(crate) fn clear_store_busy() {
     STORE_BUSY.with(|b| b.set(false));
@@ -2368,6 +2375,7 @@ impl SliceFsFilesystem {
             .and_then(|_| st.finish(cs))
             .map_err(|e| {
                 eprintln!("[{}][FUSE] content store error: {e}", ts());
+                note_store_busy(&e);
                 libc::EIO
             })
     }
@@ -4658,7 +4666,10 @@ impl SliceFsFilesystem {
                 Some(c) => c,
                 None => return (0, 0, 0, files, ffree, 4096),
             };
+            // SAFETY: `statvfs` is a plain C struct; all zero bytes is a valid value.
             let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `path_cstr` is a NUL-terminated path that lives for the
+            // call; `sv` is a valid, writable out pointer.
             let ret = unsafe { libc::statvfs(path_cstr.as_ptr(), &mut sv) };
             if ret == 0 {
                 let bsize = if sv.f_frsize > 0 { sv.f_frsize as u32 } else { 4096 };
@@ -4674,7 +4685,10 @@ impl SliceFsFilesystem {
             }
             // statvfs returned zeros or failed — try statfs(2) as fallback.
             // On macOS, statfs uses a different struct that handles exFAT correctly.
+            // SAFETY: `statfs` is a plain C struct; all zero bytes is a valid value.
             let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `path_cstr` is a NUL-terminated path that lives for the
+            // call; `sf` is a valid, writable out pointer.
             let ret2 = unsafe { libc::statfs(path_cstr.as_ptr(), &mut sf) };
             if ret2 == 0 && sf.f_blocks > 0 {
                 let bsize = if sf.f_bsize > 0 { sf.f_bsize as u32 } else { 4096 };

@@ -109,10 +109,7 @@ pub(crate) fn kill_processes_at_mountpoint(mountpoint: &Path) {
             if fields.len() >= 2
                 && let Ok(pid) = fields[1].parse::<i32>()
             {
-                // SAFETY: kill is a safe POSIX syscall when given a valid pid.
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
+                signal_pid(pid, libc::SIGTERM);
             }
         }
     }
@@ -124,12 +121,26 @@ pub(crate) fn kill_processes_at_mountpoint(mountpoint: &Path) {
     }
     if let Ok(out) = Command::new("ps").args(["-axww", "-o", "pid=,command="]).output() {
         for pid in fuse_t_servers_of(&String::from_utf8_lossy(&out.stdout), &points) {
-            // SAFETY: kill is a safe POSIX syscall when given a valid pid.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
+            signal_pid(pid, libc::SIGKILL);
         }
     }
+}
+
+/// True if `pid` names one other process: more than 1 (0 is our process
+/// group, -1 is every process of the user, 1 is init) and not us (#196).
+pub(crate) fn is_single_other_pid(pid: i32) -> bool {
+    pid > 1 && u32::try_from(pid).is_ok_and(|p| p != std::process::id())
+}
+
+/// Send `sig` to the one process `pid`; a pid that is not
+/// [`is_single_other_pid`] gets nothing (#196). False if nothing was sent.
+pub(crate) fn signal_pid(pid: i32, sig: libc::c_int) -> bool {
+    if !is_single_other_pid(pid) {
+        return false;
+    }
+    // SAFETY: kill(2) takes no pointer; `pid` names exactly one process
+    // (checked above), so the signal cannot reach a process group.
+    unsafe { libc::kill(pid, sig) == 0 }
 }
 
 /// PIDs of the `go-nfsv4` processes in `ps -o pid=,command=` output whose
@@ -151,6 +162,7 @@ fn fuse_t_servers_of(ps: &str, points: &[String]) -> Vec<i32> {
                 })
                 .then(|| pid.parse().ok())
                 .flatten()
+                .filter(|&p| is_single_other_pid(p))
         })
         .collect()
 }
@@ -376,6 +388,20 @@ mod tests {
         let pts = vec!["/tmp/a/mnt".to_string(), "/private/tmp/a/mnt".to_string()];
         assert_eq!(fuse_t_servers_of(ps, &pts), vec![101, 105]);
         assert!(fuse_t_servers_of(ps, &["/nowhere".to_string()]).is_empty());
+    }
+
+    /// #196: a pid of 0, -1 or 1 (a process group, every process, init),
+    /// or our own pid, is never a server to end.
+    #[test]
+    fn fuse_t_servers_of_skips_pids_that_are_not_one_other_process() {
+        let me = std::process::id();
+        let ps = format!("0 /usr/local/bin/go-nfsv4 /mnt/a\n-1 go-nfsv4 /mnt/a\n1 go-nfsv4 /mnt/a\n{me} go-nfsv4 /mnt/a\n204 go-nfsv4 /mnt/a\n");
+        assert_eq!(fuse_t_servers_of(&ps, &["/mnt/a".to_string()]), vec![204]);
+        for bad in [0, -1, 1, me as i32] {
+            assert!(!is_single_other_pid(bad), "{bad}");
+            assert!(!signal_pid(bad, 0), "{bad}");
+        }
+        assert!(is_single_other_pid(204));
     }
 
     #[test]

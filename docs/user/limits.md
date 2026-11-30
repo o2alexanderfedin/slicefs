@@ -160,9 +160,11 @@ object damages. See [Check a store with scrub](scrub.md).
 
 - [#170](https://github.com/o2alexanderfedin/slicefs/issues/170) and
   [#174](https://github.com/o2alexanderfedin/slicefs/issues/174): on a busy
-  store (for example a slow disk under a heavy write load), a write waits
-  and tries again for up to 60 s. Then it fails with `EIO`. `fsync`,
-  release and commit can still return `EIO` on a busy store. The write
+  store (for example a slow disk under a heavy write load), a write, a
+  `flush` (`close`) and an `fsync` wait and try again for up to 60 s. Then
+  they fail with `EIO`. A release or a commit that meets a busy store loses
+  no data: the file stays in memory and in the write log, and a later
+  commit stores it. The write
   waits on its worker, so with 1 worker (the macOS default) the mount can
   give no answer for about 70 s. On a slow disk, the daemon can stop, and
   the mount then gives `ENOTCONN`.
@@ -172,10 +174,6 @@ object damages. See [Check a store with scrub](scrub.md).
 - [#141](https://github.com/o2alexanderfedin/slicefs/issues/141): an index
   merge after a pause of 5 s can rewrite GBs of index data on a very large
   store. New writes do not stop it.
-- [#196](https://github.com/o2alexanderfedin/slicefs/issues/196): unmount
-  and the FUSE-T watcher do not check a process ID before they send a
-  signal. With an ID of 0 or -1, the signal goes to the process group or to
-  each process of the user.
 - [#92](https://github.com/o2alexanderfedin/slicefs/issues/92): one mount
   per store at a time.
 - GC keeps a bad object while a file or a snapshot uses it, and it can

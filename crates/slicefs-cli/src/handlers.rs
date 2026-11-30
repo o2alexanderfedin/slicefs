@@ -217,7 +217,12 @@ pub fn handle_release(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult 
 /// without closing the handle (`flush_cell`).
 /// Only a flush that did work appends a `Flush` record, in the hold of its
 /// install; it is written out here.
-pub fn handle_flush(fs: &SliceFsFilesystem, _ino: u64, fh: u64) -> EmptyResult {
+pub fn handle_flush(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
+    busy_retrying(fs, "flush", || flush_once(fs, ino, fh))
+}
+
+/// One try of `handle_flush`.
+fn flush_once(fs: &SliceFsFilesystem, _ino: u64, fh: u64) -> EmptyResult {
     let l = logged();
     let (r, lsn) = fs.flush_logged(fh, Some(l.time));
     fs.log_write_out(lsn);
@@ -229,8 +234,9 @@ pub fn handle_flush(fs: &SliceFsFilesystem, _ino: u64, fh: u64) -> EmptyResult {
 
 /// Handle `fsync`: as `flush`, then sync the write log.
 pub fn handle_fsync(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
-    // Write the manifest (logged as a flush), then make the log durable: the
-    // sync covers this file's records and the flush record itself (#20).
+    // Write the manifest (logged as a flush; it waits and tries again on a
+    // busy store, #170), then make the log durable: the sync covers this
+    // file's records and the flush record itself (#20).
     if let EmptyResult::Error(e) = handle_flush(fs, ino, fh) {
         return EmptyResult::Error(e);
     }
@@ -420,6 +426,43 @@ pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -
         debug_assert!(
             chunk_store::sync::rank::held().is_empty(),
             "a write pause with a lock held: {:?}",
+            chunk_store::sync::rank::held()
+        );
+        std::thread::sleep(pause.min(limit - waited));
+        pause = (pause * 2).min(BUSY_PAUSE_MAX);
+    }
+}
+
+/// `attempt` again while it ends in EIO because the chunk store was busy
+/// (#170), as `handle_write_retrying` does for a write: the same time limit,
+/// pauses with no lock held, and shutdown check. A flush may try again: it
+/// ends a clone of the stream (Phase B of `flush_cell`), so a failed try
+/// leaves the stream and the manifest as they were. Any other result goes
+/// to the caller at once.
+fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut() -> EmptyResult) -> EmptyResult {
+    let start = Instant::now();
+    let limit = fs.store_busy_limit();
+    let mut pause = BUSY_PAUSE_MIN;
+    let mut tries = 0u32;
+    loop {
+        clear_store_busy();
+        let r = attempt();
+        if !matches!(r, EmptyResult::Error(libc::EIO)) || !take_store_busy() {
+            return r;
+        }
+        let waited = start.elapsed();
+        if waited >= limit || fs.is_shut_down() {
+            eprintln!("[{}][FUSE] {what}: the chunk store stayed busy for {:.1} s ({tries} new tries); it fails with EIO", ts(), waited.as_secs_f64());
+            return r;
+        }
+        tries += 1;
+        fs.count_store_busy_retry();
+        if tries == 1 {
+            eprintln!("[{}][FUSE] {what}: the chunk store is busy (a slow seal or sync); it waits and tries again for up to {:.0} s", ts(), limit.as_secs_f64());
+        }
+        debug_assert!(
+            chunk_store::sync::rank::held().is_empty(),
+            "a {what} pause with a lock held: {:?}",
             chunk_store::sync::rank::held()
         );
         std::thread::sleep(pause.min(limit - waited));
@@ -698,6 +741,45 @@ mod tests {
         let meta = DictMetadataStore::new(io.clone());
         let fs = SliceFsFilesystem::new(meta, io, None);
         (fs, dir)
+    }
+
+    // ── busy_retrying (#170) ──────────────────────────────────────────────────
+
+    /// A flush or fsync that meets a busy store tries again and then
+    /// succeeds; an EIO with no busy mark goes to the caller at once; a store
+    /// that stays busy past the limit gives EIO.
+    #[test]
+    fn a_busy_store_makes_a_flush_try_again_and_a_real_error_does_not() {
+        let (fs, _dir) = fresh_fs();
+        let before = fs.store_busy_retries();
+        let mut n = 0;
+        let r = busy_retrying(&fs, "flush", || {
+            n += 1;
+            if n <= 2 {
+                crate::filesystem::mark_store_busy_for_test();
+                EmptyResult::Error(libc::EIO)
+            } else {
+                EmptyResult::Ok
+            }
+        });
+        assert!(matches!(r, EmptyResult::Ok));
+        assert_eq!(n, 3);
+        assert_eq!(fs.store_busy_retries() - before, 2);
+
+        let mut n = 0;
+        let r = busy_retrying(&fs, "flush", || {
+            n += 1;
+            EmptyResult::Error(libc::EIO)
+        });
+        assert!(matches!(r, EmptyResult::Error(libc::EIO)));
+        assert_eq!(n, 1, "a real error is not tried again");
+
+        fs.test_set_store_busy_limit(std::time::Duration::from_millis(30));
+        let r = busy_retrying(&fs, "fsync", || {
+            crate::filesystem::mark_store_busy_for_test();
+            EmptyResult::Error(libc::EIO)
+        });
+        assert!(matches!(r, EmptyResult::Error(libc::EIO)), "a store busy past the limit gives EIO");
     }
 
     // ── handle_getattr ────────────────────────────────────────────────────────
