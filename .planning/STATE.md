@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 32
 current_phase_name: GC hardening and registry scale
-current_plan: 2
+current_plan: 3
 status: executing
-stopped_at: Completed 32-01-PLAN.md
-last_updated: "2026-11-30T14:07:37.932Z"
+stopped_at: Completed 32-02-PLAN.md
+last_updated: "2026-11-30T14:47:46.303Z"
 last_activity: 2026-11-30
 last_activity_desc: Completed 32-01 (raw-hash ref refused during a GC)
-state_head: 4bcde75e9f0e615b71f7f25a2445c010e4a155ed
+state_head: 074beea2ccc7e4c4db1b8be749a294554e9e9044
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 15
-  completed_plans: 11
+  completed_plans: 12
   percent: 17
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 32 of 36 (GC hardening and registry scale)
-Current Plan: 2
+Current Plan: 3
 Total Plans in Phase: 5
 Status: Executing (plan 32-01 done; GC-02 stays open until 32-02 and 32-03)
 Last activity: 2026-11-30 — Completed 32-01 (raw-hash ref refused during a GC)
@@ -50,6 +50,7 @@ Progress: [██░░░░░░░░] 17% (0 of 6 phases)
 | Plan | Duration | Tasks | Files |
 |------|----------|-------|-------|
 | Phase 32 P01 | 45min | 2 tasks | 5 files |
+| Phase 32 P02 | 60min | 2 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -60,6 +61,7 @@ Owner-approved order of work for v2.3: prolly maps (#215), migration (#155), cra
 Phase 25: layout a (one prolly tree per map), L=8192 / NODE_MAX=16384, integer boundary rule with a version byte, optional boundary salt (ro_compat), store format 8, 197-byte root record with one inode map.
 v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry checkpoint in each `RootUpdate`; store format 9, no compat work; pins on commits only; per-root flock now; `ctl/` spool for live operations; `--auto-snapshot` removed. Serial track: 31 registry and commits, 32 GC hardening, 33 offline root and pin commands, 34 mount and temporary branches, 35 root commit and live spool, 36 rehash, crash tests, docs.
 - [Phase 32]: Protocol C built: put_ref of a raw hash during a GC fails with GcRunning; gc_state takes only the store lock
+- [Phase 32]: put_ref verifies the closure of a raw-hash target with no lock, rechecks gc_state under commit_lock, one retry (TargetUnresolved, GcRunning)
 
 ### Pending Todos
 
@@ -119,8 +121,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T14:07:20.108Z
-Stopped at: Completed 32-01-PLAN.md
+Last session: 2026-11-30T14:47:46.136Z
+Stopped at: Completed 32-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
