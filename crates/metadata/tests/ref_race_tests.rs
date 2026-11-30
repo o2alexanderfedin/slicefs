@@ -317,7 +317,7 @@ fn hook_once(store: &Arc<DictMetadataStore>, f: impl Fn() + Send + Sync + 'stati
 }
 
 /// A store whose head moved off A, in an `Arc` (a hook holds the store).
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, reason = "a test fixture tuple")]
 fn shared_head_moved_off_a() -> (tempfile::TempDir, Arc<chunk_store::ChunkStore>, Arc<DictMetadataStore>, ObjectKey) {
     let (dir, cs, _spec, store, a, _a_root) = head_moved_off_a();
     (dir, cs, Arc::new(store), a)

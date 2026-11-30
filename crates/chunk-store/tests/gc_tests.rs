@@ -506,7 +506,8 @@ fn every_gc_finish_refuses_a_gc_that_never_began() {
         .unwrap();
     let objs = put_many(&s, 20, 11);
     let none = HashSet::new();
-    let finishes: [(&str, &dyn Fn(u64) -> chunk_store::Result<chunk_store::GcStats>); 6] = [
+    type Finish<'a> = &'a dyn Fn(u64) -> chunk_store::Result<chunk_store::GcStats>;
+    let finishes: [(&str, Finish); 6] = [
         ("gc_finish", &|b| s.gc_finish(&none, b)),
         ("gc_finish_paced", &|b| s.gc_finish_paced(&none, b, &chunk_store::NoPacer)),
         ("gc_finish_full", &|b| s.gc_finish_full(s.exact_mark().unwrap(), b)),
@@ -514,7 +515,7 @@ fn every_gc_finish_refuses_a_gc_that_never_began() {
         ("gc_finish_exact", &|b| s.gc_finish_exact(s.exact_mark().unwrap(), b)),
         ("gc_finish_exact_paced", &|b| s.gc_finish_exact_paced(s.exact_mark().unwrap(), b, &chunk_store::NoPacer)),
     ];
-    let refused = |what: &str, case: &str, f: &dyn Fn(u64) -> chunk_store::Result<chunk_store::GcStats>| {
+    let refused = |what: &str, case: &str, f: Finish| {
         let before = s.gc_state();
         let err = f(u64::MAX).expect_err(&format!("{what} {case}: refused"));
         assert!(err.to_string().contains("no GC began"), "{what} {case}: {err}");
