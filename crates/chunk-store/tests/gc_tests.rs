@@ -444,3 +444,51 @@ fn the_sweep_calls_the_pacer_between_pack_groups() {
     assert_eq!(s.gc_finish_paced(&HashSet::new(), b, &pacer).unwrap().removed_objects, 100);
     assert!(pacer.0.get() >= 2, "{} safe points", pacer.0.get());
 }
+
+/// `gc_state` is active from each start to the end of its GC (finish, full
+/// finish or abort), also inside the sweep; `begun` counts each start.
+#[test]
+fn gc_state_follows_every_gc_from_begin_to_end() {
+    struct Probe<'a> {
+        store: &'a ChunkStore,
+        active_in_sweep: std::cell::Cell<bool>,
+    }
+    impl chunk_store::GcPacer for Probe<'_> {
+        fn at_safe_point(&self) {
+            if self.store.gc_state().active {
+                self.active_in_sweep.set(true);
+            }
+        }
+    }
+    let dir = TempDir::new().unwrap();
+    let tmp = dir.path().join("gc-tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let s = ChunkStore::open(
+        dir.path(),
+        Options { pack_limit: 16 * 1024, gc_tmp_dir: Some(tmp), ..Options::default() },
+    )
+    .unwrap();
+    assert_eq!(s.gc_state(), chunk_store::GcState { active: false, begun: 0 });
+    put_many(&s, 100, 7);
+
+    // A Bloom-filter GC: active from the start through the sweep, not after.
+    let b = s.gc_begin().unwrap();
+    assert_eq!(s.gc_state(), chunk_store::GcState { active: true, begun: 1 });
+    let probe = Probe { store: &s, active_in_sweep: std::cell::Cell::new(false) };
+    s.gc_finish_paced(&HashSet::new(), b, &probe).unwrap();
+    assert!(probe.active_in_sweep.get(), "active at a safe point of the sweep");
+    assert_eq!(s.gc_state(), chunk_store::GcState { active: false, begun: 1 });
+
+    // A full GC that is aborted.
+    s.gc_begin_full().unwrap();
+    assert_eq!(s.gc_state(), chunk_store::GcState { active: true, begun: 2 });
+    s.gc_abort();
+    assert_eq!(s.gc_state(), chunk_store::GcState { active: false, begun: 2 });
+
+    // A full GC that finishes.
+    let b = s.gc_begin_full().unwrap();
+    assert_eq!(s.gc_state(), chunk_store::GcState { active: true, begun: 3 });
+    let mark = s.exact_mark().unwrap();
+    s.gc_finish_full(mark, b).unwrap();
+    assert_eq!(s.gc_state(), chunk_store::GcState { active: false, begun: 3 });
+}

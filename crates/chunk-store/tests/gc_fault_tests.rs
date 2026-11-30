@@ -97,6 +97,20 @@ fn a_gc_that_fails_on_a_read_loses_nothing() {
 }
 
 #[test]
+fn a_failed_gc_finish_ends_the_gc_state() {
+    let mem = MemIo::new();
+    let s = store(&mem);
+    let c = begin(&s, 11);
+    assert!(s.gc_state().active, "active after gc_begin");
+    mem.set_fail_reads(true);
+    assert!(s.gc_finish(&c.live, c.boundary).is_err(), "the compaction read fails");
+    mem.set_fail_reads(false);
+    let st = s.gc_state();
+    assert!(!st.active, "a failed finish ends the GC state");
+    assert_eq!(st.begun, 1);
+}
+
+#[test]
 fn a_gc_that_fails_on_a_sync_loses_nothing() {
     let mem = MemIo::new();
     let s = store(&mem);
