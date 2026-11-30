@@ -97,12 +97,44 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| (filled by the roadmap) | | |
+| CMT-01 | Phase 31 | Pending |
+| CMT-02 | Phase 31 | Pending |
+| CMT-03 | Phase 31 | Pending |
+| REG-01 | Phase 31 | Pending |
+| REG-02 | Phase 31 | Pending |
+| REG-03 | Phase 31 | Pending |
+| REG-04 | Phase 33 | Pending |
+| REG-05 | Phase 31 | Pending |
+| REG-06 | Phase 32 | Pending |
+| ROOT-01 | Phase 33 | Pending |
+| ROOT-02 | Phase 33 | Pending |
+| ROOT-03 | Phase 33 | Pending |
+| ROOT-04 | Phase 33 | Pending |
+| ROOT-05 | Phase 33 | Pending |
+| ROOT-06 | Phase 35 | Pending |
+| ROOT-07 | Phase 33 | Pending |
+| PIN-01 | Phase 33 | Pending |
+| PIN-02 | Phase 33 | Pending |
+| TMP-01 | Phase 34 | Pending |
+| TMP-02 | Phase 34 | Pending |
+| TMP-03 | Phase 34 | Pending |
+| MNT-01 | Phase 34 | Pending |
+| MNT-02 | Phase 33 | Pending |
+| MNT-03 | Phase 34 | Pending |
+| GC-01 | Phase 31 | Pending |
+| GC-02 | Phase 32 | Pending |
+| GC-03 | Phase 32 | Pending |
+| LIVE-01 | Phase 35 | Pending |
+| LIVE-02 | Phase 35 | Pending |
+| OPS-01 | Phase 36 | Pending |
+| OPS-02 | Phase 36 | Pending |
+| OPS-03 | Phase 36 | Pending |
 
 **Coverage:**
 - v1 requirements: 32 total
-- Mapped to phases: 0 (roadmap pending)
+- Mapped to phases: 32 (Phase 31: 8, Phase 32: 3, Phase 33: 10, Phase 34: 5, Phase 35: 3, Phase 36: 3)
+- Unmapped: 0
 
 ---
 *Requirements defined: 2026-11-29*
-*Last updated: 2026-11-29 after definition*
+*Last updated: 2026-11-29 after roadmap creation (Phases 31-36)*
