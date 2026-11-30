@@ -756,3 +756,171 @@ fn clone_and_source_change_independently() {
     assert_eq!((feat2["target"].as_str(), feat2["parent"].as_str()), (Some(new.to_hex().as_str()), Some(new.to_hex().as_str())));
     assert_eq!(listed(&store, &feat)["target"], old.to_hex());
 }
+
+// ── root delete (33-06) ───────────────────────────────────────────────────────
+
+/// The refs of `store` as the library reads them: ID, target, properties.
+fn registry_of(store: &Path) -> metadata::registry::Registry {
+    metadata::segment::scan_store(&store.join("segments")).unwrap().registry
+}
+
+/// The text of the failure of a mount start (the mount must fail).
+fn start_error(store: &Path) -> String {
+    match slicefs_cli::mount::start(store, &slicefs_cli::mount::StartArgs::default(), None) {
+        Ok(started) => {
+            started.stop();
+            panic!("the mount must be refused");
+        }
+        Err(e) => e.to_string(),
+    }
+}
+
+/// ROOT-05, T-33-22: delete prints the last commit of the ref, writes one
+/// removal and frees no object (the next GC does). The lock file of the ref
+/// is gone after the delete.
+#[test]
+fn delete_prints_the_last_commit_and_frees_nothing() {
+    let (_dir, store, main) = seeded();
+    let dev = create_named(&store, "dev");
+    let target = listed(&store, &dev)["target"].as_str().unwrap().to_owned();
+    assert_eq!(target.len(), 66);
+    let before = identity(&store);
+
+    let out = root("delete", &store, &["dev"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("deleted {dev} (dev); last commit {target}\n"));
+    let refs = list_json(&store);
+    let ids: Vec<&str> = refs["refs"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [main.to_string()], "only main is left: {refs}");
+    let after = identity(&store);
+    assert_eq!(after.0, before.0, "the head commit is the same");
+    assert_eq!(after.2, before.2, "no object is freed by a delete");
+    assert!(!RootLock::path(&store, &dev).exists(), "the lock file of the deleted ref is removed");
+
+    // The JSON form, with a ref that has no name.
+    let out = create(&store, &[]);
+    let anon = RefId::parse(String::from_utf8(out.stdout).unwrap().trim_end()).unwrap();
+    let target = listed(&store, &anon)["target"].as_str().unwrap().to_owned();
+    let out = root("delete", &store, &[&anon.to_string(), "--json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((v["deleted"].as_str(), v["last_commit"].as_str()), (Some(anon.to_string().as_str()), Some(target.as_str())), "{v}");
+    assert!(v["gc"].is_null(), "{v}");
+    assert_eq!(registry_of(&store).len(), 1);
+}
+
+/// ROOT-05: the default branch and the last branch need `--force`. A
+/// refusal writes nothing. A forced delete of the default leaves a store with
+/// no default branch, and a mount of it names the repair.
+#[test]
+fn delete_refuses_the_default_and_the_last_branch_without_force() {
+    let (_dir, store, main) = seeded();
+    let listing = segment_listing(&store);
+    let checkpoint = registry_of(&store).encode_checkpoint();
+    let err = failed(&root("delete", &store, &["main"]), 1);
+    assert!(err.contains("--force") && err.contains("default branch") && err.contains("last branch"), "{err}");
+    assert_eq!(segment_listing(&store), listing);
+    assert_eq!(registry_of(&store).encode_checkpoint(), checkpoint);
+
+    // A tag is never "the last branch": it goes without --force.
+    let out = root("clone", &store, &["main", "--name", "v1", "--kind", "tag"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = root("delete", &store, &["v1"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // Two branches; dev is the default: refused, then forced.
+    let dev = create_named(&store, "dev");
+    let out = root("set", &store, &["dev", "default"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let listing = segment_listing(&store);
+    let err = failed(&root("delete", &store, &["dev"]), 1);
+    assert!(err.contains("--force") && err.contains("default branch") && !err.contains("last branch"), "{err}");
+    assert_eq!(segment_listing(&store), listing);
+
+    let out = root("delete", &store, &["dev", "--force"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let registry = registry_of(&store);
+    assert!(registry.get(&dev).is_none());
+    assert!(registry.get(&main).is_some());
+    assert_eq!(registry.default_ref(), None, "the store has no default branch");
+    assert!(list_json(&store)["refs"].as_array().unwrap().iter().all(|r| r["default"] == false));
+    let err = start_error(&store);
+    assert!(err.contains("root set") && err.contains("default"), "{err}");
+}
+
+/// MNT-02, T-33-19: a ref whose lock is held is not deleted. Nothing is
+/// written. After the holder lets go, the delete works.
+#[test]
+fn delete_refuses_a_mounted_ref() {
+    let (_dir, store, _main) = seeded();
+    let dev = create_named(&store, "dev");
+    let listing = segment_listing(&store);
+    let checkpoint = registry_of(&store).encode_checkpoint();
+    let held = RootLock::try_acquire(&store, &dev, false).unwrap().expect("the lock is free");
+    let err = failed(&root("delete", &store, &["dev"]), 1);
+    assert!(err.contains("mounted"), "{err}");
+    assert_eq!(segment_listing(&store), listing);
+    assert_eq!(registry_of(&store).encode_checkpoint(), checkpoint);
+    assert!(RootLock::path(&store, &dev).exists(), "the lock file of a held ref stays");
+
+    drop(held);
+    let out = root("delete", &store, &["dev"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(registry_of(&store).get(&dev).is_none());
+}
+
+/// ROOT-05, research OQ1: `--force` of the owner branch (here also the
+/// default) writes owner NIL first. The head commit stays; the store scans
+/// and lists; a mount names `root set ... default`, and after that repair the
+/// store mounts.
+#[test]
+fn forced_delete_of_the_owner_detaches_the_head() {
+    let (_dir, store, main) = seeded();
+    let dev = create_named(&store, "dev");
+    let before = head(&store);
+    assert_eq!(before.owner, main);
+
+    // Without --force the owner is the default branch: refused.
+    assert!(failed(&root("delete", &store, &["main"]), 1).contains("--force"));
+    let out = root("delete", &store, &["main", "--force"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&before.commit.to_hex()), "the last commit is printed");
+
+    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let after = state.head.expect("a head");
+    assert_eq!((after.owner, after.commit, after.root), (RefId::NIL, before.commit, before.root));
+    assert!(state.registry.get(&main).is_none());
+    assert!(state.registry.get(&dev).is_some());
+    assert_eq!(state.registry.default_ref(), None);
+    assert!(state.log.is_empty());
+    assert!(!RootLock::path(&store, &main).exists());
+
+    let err = start_error(&store);
+    assert!(err.contains("root set") && err.contains("default"), "{err}");
+    assert!(!store.join("mount.lock").exists(), "a refused mount leaves no crash marker");
+
+    let out = root("set", &store, &["dev", "default"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let started = slicefs_cli::mount::start(&store, &slicefs_cli::mount::StartArgs::default(), None).expect("the store mounts after the repair");
+    started.stop();
+}
+
+/// An owner branch that is not the default and not the last branch needs no
+/// `--force`; the head is detached all the same, and the default stays.
+#[test]
+fn delete_of_a_non_default_owner_detaches_the_head_and_keeps_the_default() {
+    let (_dir, store, main) = seeded();
+    let dev = create_named(&store, "dev");
+    let out = root("set", &store, &["dev", "default"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let before = head(&store);
+    let out = root("delete", &store, &["main"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let after = state.head.unwrap();
+    assert_eq!((after.owner, after.commit), (RefId::NIL, before.commit));
+    assert!(state.registry.get(&main).is_none());
+    assert_eq!(state.registry.default_ref(), Some(dev));
+    let started = slicefs_cli::mount::start(&store, &slicefs_cli::mount::StartArgs::default(), None).expect("a store with a default mounts");
+    started.stop();
+}

@@ -149,6 +149,7 @@ pub fn load_store_with(
     let mut meta = DictMetadataStore::load_from_root(io.clone(), &root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
     check_head(&io, &head, &state.registry)?;
+    check_default(store_path, &state.registry)?;
 
     // Attach the head
     // commit and the registry (`check_head` read the head commit).
@@ -222,6 +223,7 @@ pub fn load_store_read_only_with(
     let meta = DictMetadataStore::load_from_root(io.clone(), &root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
     check_head(&io, &head, &state.registry)?;
+    check_default(store_path, &state.registry)?;
     let node_id = node_of(header::check(store_path, header::Want::Read)?.header.as_ref())?;
     meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry });
     Ok((meta, io))
@@ -263,6 +265,23 @@ pub(crate) fn check_head(
             }
             None => return Err(format!("the owner ref {} is not in the registry", head.owner).into()),
         }
+    }
+    Ok(())
+}
+
+/// A store with refs and no default branch is not mounted: `root delete
+/// --force` or `root unset <ref> default` left it so, and the mount would
+/// have to guess a branch. A store with no refs at all (one that was made
+/// without a seed) mounts as before. Both loaders call this; the offline
+/// root commands do not, so `root set <store> <ref> default` can repair the
+/// store.
+pub(crate) fn check_default(store_path: &Path, registry: &metadata::registry::Registry) -> Result<(), Box<dyn std::error::Error>> {
+    if !registry.is_empty() && registry.default_ref().is_none() {
+        return Err(format!(
+            "the store at {0} has no default branch. Name one with `slicefs root set {0} <ref> default`, then mount again.",
+            store_path.display()
+        )
+        .into());
     }
     Ok(())
 }
