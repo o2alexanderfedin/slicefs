@@ -49,6 +49,10 @@ gaps:
     missing:
       - "crash.yml on main (the release merge of develop to main)"
       - "one green scheduled (nightly) run of crash.yml"
+audit_acknowledged:
+  milestone: v2.3
+  at: 2026-11-29
+  status: gaps_found
 ---
 
 # Phase 28: Crash and soak tests Verification Report

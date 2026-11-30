@@ -35,9 +35,9 @@
     }
   ],
   "next": {
-    "command": "/gsd-progress --next",
-    "label": "Advance to the next step (plan phase 27)",
-    "reason": "Phase 3 of 6 — needs a plan"
+    "command": "/gsd-progress",
+    "label": "Show progress",
+    "reason": "Unsure of state — showing progress"
   },
-  "updated_at": "2026-11-28T10:58:12.963Z"
+  "updated_at": "2026-11-30T01:36:10.786Z"
 }
