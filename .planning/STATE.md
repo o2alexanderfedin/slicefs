@@ -4,17 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 32
 current_phase_name: GC hardening and registry scale
-status: planning
-stopped_at: Phase 31 complete, ready to plan Phase 32
-last_updated: "2026-11-30T12:25:27.136Z"
+current_plan: 2
+status: executing
+stopped_at: Completed 32-01-PLAN.md
+last_updated: "2026-11-30T14:07:37.932Z"
 last_activity: 2026-11-30
-last_activity_desc: Phase 31 complete, transitioned to Phase 32
-state_head: 0ca7349a6216565b2dbb2d7c09d4639132466df1
+last_activity_desc: Completed 32-01 (raw-hash ref refused during a GC)
+state_head: 4bcde75e9f0e615b71f7f25a2445c010e4a155ed
 progress:
   total_phases: 6
   completed_phases: 1
-  total_plans: 10
-  completed_plans: 10
+  total_plans: 15
+  completed_plans: 11
   percent: 17
 ---
 
@@ -30,9 +31,10 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 32 of 36 (GC hardening and registry scale)
-Plan: Not started
-Status: Ready to plan
-Last activity: 2026-11-30 — Phase 31 complete, transitioned to Phase 32
+Current Plan: 2
+Total Plans in Phase: 5
+Status: Executing (plan 32-01 done; GC-02 stays open until 32-02 and 32-03)
+Last activity: 2026-11-30 — Completed 32-01 (raw-hash ref refused during a GC)
 
 Progress: [██░░░░░░░░] 17% (0 of 6 phases)
 
@@ -43,6 +45,11 @@ Progress: [██░░░░░░░░] 17% (0 of 6 phases)
 - Plans completed in v2.2: 69 (per-plan rows are in the v2.2 archive)
 
 *Updated after each plan completion*
+**Per-Plan Metrics:**
+
+| Plan | Duration | Tasks | Files |
+|------|----------|-------|-------|
+| Phase 32 P01 | 45min | 2 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -52,6 +59,7 @@ Full log: Key Decisions in .planning/PROJECT.md; per-phase detail in .planning/m
 Owner-approved order of work for v2.3: prolly maps (#215), migration (#155), crash and soak tests (#157), scrub report (#159), limits page (#158). Serial track; each phase depends on the one before it.
 Phase 25: layout a (one prolly tree per map), L=8192 / NODE_MAX=16384, integer boundary rule with a version byte, optional boundary salt (ro_compat), store format 8, 197-byte root record with one inode map.
 v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry checkpoint in each `RootUpdate`; store format 9, no compat work; pins on commits only; per-root flock now; `ctl/` spool for live operations; `--auto-snapshot` removed. Serial track: 31 registry and commits, 32 GC hardening, 33 offline root and pin commands, 34 mount and temporary branches, 35 root commit and live spool, 36 rehash, crash tests, docs.
+- [Phase 32]: Protocol C built: put_ref of a raw hash during a GC fails with GcRunning; gc_state takes only the store lock
 
 ### Pending Todos
 
@@ -111,8 +119,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-29
-Stopped at: Phase 31 complete, ready to plan Phase 32
+Last session: 2026-11-30T14:07:20.108Z
+Stopped at: Completed 32-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
