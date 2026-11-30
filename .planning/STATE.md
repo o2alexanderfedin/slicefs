@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 32
 current_phase_name: GC hardening and registry scale
-current_plan: 4
+current_plan: 5
 status: executing
-stopped_at: Completed 32-03-PLAN.md
-last_updated: "2026-11-30T15:19:38.542Z"
+stopped_at: Completed 32-04-PLAN.md
+last_updated: "2026-11-30T16:04:38.662Z"
 last_activity: 2026-11-30
 last_activity_desc: Completed 32-01 (raw-hash ref refused during a GC)
-state_head: 17863bc377c31496693d598c53bb705d64aeafea
+state_head: b178be9edb79932148ffcf5bbbc2a613698b3c9a
 progress:
   total_phases: 6
   completed_phases: 1
   total_plans: 15
-  completed_plans: 13
+  completed_plans: 14
   percent: 17
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 32 of 36 (GC hardening and registry scale)
-Current Plan: 4
+Current Plan: 5
 Total Plans in Phase: 5
 Status: Executing (plan 32-01 done; GC-02 stays open until 32-02 and 32-03)
 Last activity: 2026-11-30 — Completed 32-01 (raw-hash ref refused during a GC)
@@ -52,6 +52,7 @@ Progress: [██░░░░░░░░] 17% (0 of 6 phases)
 | Phase 32 P01 | 45min | 2 tasks | 5 files |
 | Phase 32 P02 | 60min | 2 tasks | 4 files |
 | Phase 32 P03 | 75min | 2 tasks | 5 files |
+| Phase 32 P04 | 70min | 3 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -64,6 +65,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 32]: Protocol C built: put_ref of a raw hash during a GC fails with GcRunning; gc_state takes only the store lock
 - [Phase 32]: put_ref verifies the closure of a raw-hash target with no lock, rechecks gc_state under commit_lock, one retry (TargetUnresolved, GcRunning)
 - [Phase 32]: [32-03] The first capture of an online GC run is a floor: each part roots the floor plus the current registry and head; the capture is a copy inside the gate hold after commit_cut
+- [Phase 32]: [32-04] The strict mark keeps a capped exact visited set of prolly nodes (leaves at most a quarter of 16 MiB as 64-byte entries); scrub never skips; temp-space estimate is the largest root plus 4,096 keys per other root
 
 ### Pending Todos
 
@@ -123,8 +125,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T15:19:38.374Z
-Stopped at: Completed 32-03-PLAN.md
+Last session: 2026-11-30T16:04:38.493Z
+Stopped at: Completed 32-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
