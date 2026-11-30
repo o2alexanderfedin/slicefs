@@ -17,13 +17,13 @@
 - No store backward compatibility; format may change freely (still format 9 unless a record layout must change).
 
 #### Decided autonomously
-- [GC-02 capture] Q: "When is the registry captured?" -> Selected: "once, under the same exclusive gate hold as the GC start (`gc_begin_full` or its current equivalent), and that frozen list is used for every partition and every retry of the run" - research D12, PITFALLS P2.
-- [GC-02 protocol] Q: "Publish-then-verify or read-under-commit_lock?" -> Selected: "a short written spike decides (research D12); default publish-then-verify: the ref is published (synced) first, then its target closure is checked; on failure the ref is deleted and the call fails with an error that names the ref" - the spike result goes in the phase research file; the choice is internal and reversible.
-- [GC-02 proof] Q: "How to prove it?" -> Selected: "forced interleavings in tests (fault or hook points in GC and in `put_ref`), not timing-based sleeps" - deterministic tests.
-- [GC-03] Q: "Mark cost fix?" -> Selected: "measure first at 1, 100 and 10,000 refs that share a 1M-inode state; if refs that share one tree cost one walk each, add the cheapest fix that keeps memory bounded (for example skip a root whose tree key was already walked in this run, or reuse the existing live set as the visited check); else document the limit" - research D13. No whole map in RAM: a visited set must be bounded or reuse the existing mark structure.
-- [GC-03 scale] Q: "1M-inode fixture cost?" -> Selected: "build the fixture with the metadata API (no FUSE); if 1M inodes is too slow for the normal suite, the bench is `#[ignore]` or a bench binary, run by hand, and its numbers are recorded in the docs" - test-time budget.
-- [REG-06] Q: "What to measure?" -> Selected: "commit time and checkpoint size with 10,000 refs (and 1 and 100 for scale); write the soft limit and the numbers into `docs/user/limits.md`" - research D2 (about 1-1.5 MB per commit expected).
-- [REG-06 fix?] Q: "Build a prolly registry if 10k is slow?" -> Selected: "no; document the limit (FUT-04 holds the prolly registry)" - owner rule "no work before needed".
+- [GC-02 capture] Q: "When is the registry captured?" → Selected: "once, under the same exclusive gate hold as the GC start (`gc_begin_full` or its current equivalent), and that frozen list is used for every partition and every retry of the run" — research D12, PITFALLS P2.
+- [GC-02 protocol] Q: "Publish-then-verify or read-under-commit_lock?" → Selected: "a short written spike decides (research D12); default publish-then-verify: the ref is published (synced) first, then its target closure is checked; on failure the ref is deleted and the call fails with an error that names the ref" — the spike result goes in the phase research file; the choice is internal and reversible.
+- [GC-02 proof] Q: "How to prove it?" → Selected: "forced interleavings in tests (fault or hook points in GC and in `put_ref`), not timing-based sleeps" — deterministic tests.
+- [GC-03] Q: "Mark cost fix?" → Selected: "measure first at 1, 100 and 10,000 refs that share a 1M-inode state; if refs that share one tree cost one walk each, add the cheapest fix that keeps memory bounded (for example skip a root whose tree key was already walked in this run, or reuse the existing live set as the visited check); else document the limit" — research D13. No whole map in RAM: a visited set must be bounded or reuse the existing mark structure.
+- [GC-03 scale] Q: "1M-inode fixture cost?" → Selected: "build the fixture with the metadata API (no FUSE); if 1M inodes is too slow for the normal suite, the bench is `#[ignore]` or a bench binary, run by hand, and its numbers are recorded in the docs" — test-time budget.
+- [REG-06] Q: "What to measure?" → Selected: "commit time and checkpoint size with 10,000 refs (and 1 and 100 for scale); write the soft limit and the numbers into `docs/user/limits.md`" — research D2 (about 1-1.5 MB per commit expected).
+- [REG-06 fix?] Q: "Build a prolly registry if 10k is slow?" → Selected: "no; document the limit (FUT-04 holds the prolly registry)" — owner rule "no work before needed".
 
 ### Claude's Discretion
 - Names of hook points, bench layout, exact wording of errors.
@@ -39,7 +39,7 @@
 
 | ID | Description | Research Support |
 |----|-------------|------------------|
-| GC-02 | A GC captures the registry once, under the same gate hold as its start, and uses that list for the whole run (all partitions); a ref made from a raw hash during a GC never loses objects (publish-then-verify or an equivalent protocol, chosen by a spike). | Section "GC-02": where roots are taken today, the race (reproduced), the spike (4 options), the recommended protocol with hook points. One refinement of "frozen list" is flagged (A1). |
+| GC-02 | A GC captures the registry once, under the same gate hold as its start, and uses that list for the whole run (all partitions); a ref made from a raw hash during a GC never loses objects (publish-then-verify or an equivalent protocol, chosen by a spike). | Section "GC-02": where roots are taken today, the race (reproduced), the spike (4 options), the recommended protocol with hook points. Two items need the owner: the frozen list is a floor (A1), and a raw-hash ref asked for during a GC is refused, so it cannot rescue a state that the running GC is about to sweep (A2). |
 | GC-03 | The mark cost with many refs is measured (1, 100 and 10,000 refs sharing a 1M-inode state); the result is either a fix (for example a visited set) or a documented limit. | Section "GC-03": measured 4.0 s per distinct root at 1M files (linear); a bounded visited set on internal prolly nodes needs a `prolly::visit` change; the temp-space estimate must change with it. |
 | REG-06 | A registry with 10,000 refs is measured (commit time and checkpoint size), and the soft limit is documented in `docs/user/limits.md`. | Section "REG-06": measured 768,896 B and no visible commit-time cost at 10,000 refs; where to write the limit. |
 </phase_requirements>
@@ -216,6 +216,7 @@ Facts the spike relies on (all read this session):
 | Publishes something unverified | yes: a crash between publish and verify leaves a durable ref whose tree may be partly gone; every later GC fails (the WR-02 stuck state) | no | no | no |
 | Rollback | must restore the old entry on a failed move (delete drops the old target) | none | none | none |
 | Lock held during the O(state) walk | none | `commit_lock` for the whole walk: 4.0 s per 1M files measured; blocks every commit and GC start | none | none |
+| Raw-hash ref asked for DURING a GC succeeds? | yes, if the closure is still whole when walked and every object (leaf chunks too) is touched; needs the new touch call | yes (after the walk) unless refused for the GC | **no**: refused with `GcRunning`; after the GC the state is usually gone (a retry gives `TargetUnresolved`) | during the mark only; the sweep window is still refused |
 | Effect on the running GC | every touched object keeps its pack from being rewritten, so a closure walk of a big state makes the sweep a near no-op | none | none | extra mark pass over late roots, new machinery in `OnlineGc` |
 | New code | chunk-store touch call + walker + rollback | walker + a GC flag | walker + 15-line `gc_state()` probe | `OnlineGc` late-root drain + seal + refusal |
 | Verdict | reject | works, worse than C | **choose** | reject (C plus more machinery) |
@@ -235,12 +236,14 @@ Why C is exact (the cases, using that `gc_begin*` precedes the capture, and the 
 
 Cost of the walk (measured): one mark walk of a 1M-file state is 4.05 s. The verify is that walk with an existence check on each ID produced (`contains`, an index lookup, no touch needed because no GC may run) and no sorter. [VERIFIED for the 4.05 s: scratch run; the `contains` sink is a design]
 
-**What UX does C give.** A tag of the head, a clone of a branch or of a tag never waits and never walks (R1). A raw hash is refused with `GcRunning` while a GC runs and verified otherwise. Phase 33 and the Phase 35 spool can retry. If the owner wants a wait instead of a refusal, add a wait on a "GC ended" signal in step 3; that is an add-on, not a change of protocol (open question 1).
+**What UX does C give.** A tag of the head, a clone of a branch or of a tag never waits and never walks (R1). A raw hash is refused with `GcRunning` while a GC runs and verified otherwise. Phase 33 and the Phase 35 spool can retry. If the owner wants a wait instead of a refusal, add a wait on a "GC ended" signal in step 3; that is an add-on (open question 1).
+
+**What C gives up (needs the owner's OK, A2).** Under C a ref made from a raw hash while a GC runs is never made. No ref points at a swept state and no object of a ref is lost, which is what criterion 2 protects ("never loses objects"). But the state the caller wanted is not rescued: the running GC sweeps it, and a retry or a wait ends in `TargetUnresolved`. The common raw-hash case is a pin on an old commit of a branch's history (garbage: no ref reaches it). Only A (with a touch call that also reaches the leaf chunks) or D (during the mark only) can make such a ref succeed while a GC runs, and both cost new machinery and, for A, an unverified ref on disk after a crash. The deferred grace period of CONTEXT is the other way to rescue such a state, and it stays deferred. If the owner reads criterion 2 as "the ref is made and kept", choose A with a chunk-store touch call and accept its defects; if it reads as "no ref ever points at lost objects", C meets it.
 
 ### Hook points for deterministic tests (no sleeps)
 1. **Between capture and mark/sweep.** `fs.gc_start()` returns after the capture and `fs.gc_content(&gc, boundary, &stop)` runs mark and sweep (`filesystem.rs:2404`, `:2572`). Existing tests already act between them (`registry_gc_tests.rs:338-341`). Use for: raw-hash `put_ref` during a GC is refused; R1 refs, moves and deletes during a GC lose nothing.
 2. **Inside the mark and sweep.** `GcPacer::at_safe_point` runs between roots and between files in the mark, and before each group of 32 packs in the sweep (`chunk-store/src/lib.rs:436-443`). Pass a pacer that runs a closure at the Nth call to `gc_online_paced(full, &stop, &mark_pacer, &sweep_pacer)` (`filesystem.rs:2491`). No production change.
-3. **Between verify and publish.** New `#[doc(hidden)]` setter on `DictMetadataStore` for a `Box<dyn Fn() + Send + Sync>` called at that point, in the style of `set_flush_hook` and `commit_fault` (`store.rs`, `injected_fault`). A test runs a whole GC (exact, full) inside the hook; `put_ref` must then fail with an error naming the ref, and the registry and the segments must be unchanged. Without the recheck the ref would be published over a swept closure; this test fails on the naive order.
+3. **Between verify and publish.** New `#[doc(hidden)]` setter on `DictMetadataStore` for a `Box<dyn Fn() + Send + Sync>` called after the walk and before `commit_lock` is taken (a file-system GC run inside the hook calls `commit_cut`, which takes that lock, and `commit_lock` is not re-entrant), in the style of `set_flush_hook` and `commit_fault` (`store.rs`, `injected_fault`). A test runs a whole GC (exact, full) inside the hook; `put_ref` must then fail with an error naming the ref, and the registry and the segments must be unchanged. Without the recheck the ref would be published over a swept closure; this test fails on the naive order.
 4. **Between parts.** `run_partitioned_with(cs, parts, ...)` is private (`gc/mod.rs:339`); make it `#[doc(hidden)] pub` so a test can force 2 or 3 parts with a `start` closure that changes refs between calls. `run_partitioned` always computes 1 part for a small store (`partition_count`).
 5. **Store-level without a file system.** `gc_begin_full`, `gc_roots`, `live_objects_exact`, `gc_finish_full` as in `crates/metadata/tests/gc_prolly_tests.rs:290-297` (`full_gc_registry`) and the `bulk_loaded` fixture (`:240-253`, real per-op log and attached registry).
 
@@ -290,6 +293,8 @@ Two shapes of N refs:
 - (b) N refs on N distinct commits that share a 1M-file state: make each by one small edit plus `commit_head()` (about 0.1 s each with a real log; 10,000 of them about 17 minutes). This is the case that costs.
 
 Fixture: reuse `metadata::testkit::bulk_store` (streams five prolly builders; no FUSE; 2.55 s for 1M files) and the `bulk_loaded` shape of `gc_prolly_tests.rs:240-253` (`attach_refs` + `create_wal(WalConfig::PerOp, dir, 1)`). Per ref: `put_value` + `set_manifest` of one inode + `commit_head()` + `put_ref(tag at that commit)`.
+
+Why not `scripts/gc-memory`: it drives the CLI (`seed`, `gc`, `rehash`) in Docker and measures peak RSS, and no CLI command makes a second ref before Phase 33, so it cannot build N distinct roots or time the mark per root. Reuse only its idea (record the machine and the method in `docs/research/`).
 
 Where: **one ignored test binary** `crates/metadata/tests/ref_scale_bench.rs`, run by hand: `cargo test --release -p metadata --test ref_scale_bench -- --ignored --nocapture`. Not a `benchmarks/` crate: the fixture and the store types are `metadata` test APIs, a new workspace member buys nothing. Parameters by environment variable (`REFS=1,100,10000`, `FILES=1000000`) so a short run is possible. Print a markdown table. Time of a full run by hand: setup of 10,000 refs is about 20 minutes (commits plus synced `put_ref`) on macOS; marks after the fix are expected in the minutes range; before the fix 100 refs is about 7 minutes and 10,000 is not run (extrapolate from the slope of 1, 2, 6 and 100 and label it so). Run once before the fix (1 and 100, plus the slope) and once after (1, 100, 10,000). Record in a new `docs/research/ref-scale.md` (method, machine, table, same style as `docs/research/gc-memory.md`), and put only the soft limit and the headline numbers in `docs/user/limits.md`. Linux (Docker) numbers differ from macOS (`fsync` cost); label the platform. [ASSUMED: the Linux numbers]
 
@@ -392,6 +397,7 @@ let _g = cs.gc_begin_full().unwrap();                      // a GC is running
 assert!(matches!(store.put_ref(tag_on(a)), Err(RefChangeError::GcRunning { .. })));
 cs.gc_abort();
 ```
+[ASSUMED: shape. `GcRunning` and `put_ref` as `Result<_, RefChangeError>` with that variant do not exist yet; `tag_on`, `bulk_loaded` and `change_and_delete` are helpers of `gc_prolly_tests.rs` to copy into the new file.]
 
 ## State of the Art
 
@@ -412,7 +418,7 @@ Not a rename or migration phase. Skipped on purpose. (No store format change: th
 | # | Claim | Section | Risk if Wrong |
 |---|-------|---------|---------------|
 | A1 | The "frozen list" of GC-02 must be a floor plus the current registry and the head per part, not a closed list. This deviates from the wording of the locked decision and needs the owner's confirmation. | Q1 | If the owner insists on a closed list, a head commit or a ref made between parts of a partitioned GC can lose objects. |
-| A2 | Refusing a raw-hash ref while a GC runs (`GcRunning`) is acceptable; a wait is an add-on. | Spike | The user may want the command to wait; small add-on. |
+| A2 | Refusing a raw-hash ref while a GC runs (`GcRunning`) meets criterion 2: no ref ever points at lost objects. The cost is that the wanted state (for example an old commit pinned from history) is not rescued from the running GC. | Spike | If the owner wants the ref to be made and the state kept during a GC, protocol A (with a chunk-store touch call) or D is needed, with their defects; a wait does not help. |
 | A3 | The cap of the visited set (about 16 MiB) and "internal nodes only" fit the owner's RAM budget for 1B-file stores. | Q3 | Past the cap the cost degrades toward one walk per ref. |
 | A4 | Expected cost per extra ref after the fix is tens of milliseconds at 1M files. | Q3 | The bench may show less gain; then record the number and a documented limit. |
 | A5 | `ChunkStore::gc_state()` is read-safe: `touched` is `None` after every GC end and error path (comments `lib.rs:2417-2419`, `:2694`, `:2717` read, not executed under fault). | Spike | A leaked `Some` would refuse raw refs until the next GC; the test with an aborted GC covers it. |
@@ -421,10 +427,10 @@ Not a rename or migration phase. Skipped on purpose. (No store format change: th
 
 ## Open Questions
 
-1. **Refuse or wait for a raw-hash ref during a GC?**
-   - What we know: refusal is exact and simple. A GC at scale can run minutes.
-   - What's unclear: whether Phase 33/35 wants the command to block.
-   - Recommendation: refuse in Phase 32 with a clear error; Phase 35's spool retries. Revisit only if it annoys.
+1. **Refuse a raw-hash ref during a GC (C), or make it and keep the state (A)?**
+   - What we know: C is exact, publishes nothing unverified, and needs no content touch. It cannot rescue a state that the running GC will sweep; a wait does not change that. A can, but needs a new chunk-store touch call, walks and touches the whole closure (the sweep then frees little), and can leave an unverified ref after a crash.
+   - What's unclear: how the owner reads criterion 2, and whether pinning an old commit during a GC is a case that matters.
+   - Recommendation: C, with a clear error. Pin before the GC or retry after; a state that no ref held at GC time was garbage anyway.
 
 2. **Size of the visited-set cap.**
    - What we know: internal nodes are about 1% of leaves; 1M files need a few thousand entries.
