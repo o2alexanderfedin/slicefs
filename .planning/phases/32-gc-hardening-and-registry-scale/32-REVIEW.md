@@ -29,6 +29,7 @@ findings:
   total: 9
   necessity: 0
 status: issues_found
+fix_status: 3 warnings fixed, 5 info fixed (IN-06 in part), 1 info skipped (IN-04)
 ---
 
 # Phase 32: Code Review Report
@@ -66,9 +67,31 @@ Scope: `git diff 0990db0..HEAD -- crates benchmarks docs` (18 files; `benchmarks
 
 **Bench and docs (32-05):** the numbers match the bench output format and the summary log, and the docs contain no local paths. There are two small accuracy problems (IN-05).
 
+## Fix Status (2026-11-30)
+
+| Finding | Status | Commit |
+|---|---|---|
+| WR-01 | fixed | b43ba9d |
+| WR-02 | fixed | 4fe2429 (clippy follow-up ec0ceeb) |
+| WR-03 | fixed (error text; no verify-pending counter) | 7b5e316 |
+| IN-01 | fixed | d405e2b |
+| IN-02 | fixed (comment) | d405e2b |
+| IN-03 | fixed (docs) | d405e2b |
+| IN-04 | skipped (needs a new bench run; Phase 33) | - |
+| IN-05 | fixed | d405e2b |
+| IN-06 | fixed in part (I/O errors; `contains` index errors still "missing") | d405e2b |
+
+Verification ran in the main checkout (no worktree): the crate tests of
+chunk-store, metadata and the GC tests of slicefs-cli on macOS, clippy with
+`-D warnings` on every workspace crate except `prolly-bench`, and
+`scripts/docker-linux-test/run.sh test` on Linux: 2,086 passed, 0 failed,
+16 ignored, in 101 test binaries (122 of the passed tests are the vendored fuser tests).
+
 ## Warnings
 
 ### WR-01: Temp-space estimate assumes leaves are in the visited set; past the leaf quota it is about 18x too low
+
+**Status:** fixed — commit b43ba9d. `temp_keys` counts 131,072 keys (one level-1 subtree of the manifest and xattr maps, with slack) for each extra root when the largest root has more than 65,536 × 64 sorter keys (about 2M files), else 4,096; never more than the sum. Docs say it (limits.md, ref-scale.md). Test: `temp_keys_past_the_leaf_quota_counts_a_level_1_subtree_for_each_extra_root`.
 
 **File:** `crates/metadata/src/gc/mod.rs:87-108` (`EXTRA_ROOT_KEYS`, `temp_keys`), `crates/metadata/src/gc/mod.rs:150-209` (`Seen`, leaf quota)
 
@@ -107,6 +130,8 @@ Also say in docs/design/limits.md that past about 2M files (all maps), or about 
 
 ### WR-02: Protocol C's "same `gc_state` ⇒ no sweep" is not enforced by the chunk store: `gc_finish*` accepts a GC that never began and does not bump `begun`
 
+**Status:** fixed — commit 4fe2429. Every `gc_finish*` refuses (I/O error, nothing changes) when no GC began: no begin, after `gc_abort`, or a second finish. So every sweep comes after a `begun` bump. Test: `every_gc_finish_refuses_a_gc_that_never_began` (all six finish entry points). Clippy follow-up: ec0ceeb.
+
 **File:** `crates/chunk-store/src/lib.rs:2612-2616` (`gc_run` start), `:2284-2287`, `:2331-2334` (`gc_begun` bumped only in `gc_begin*`), `crates/metadata/src/store.rs:1574` (the recheck)
 
 **Issue:** `put_ref` publishes a verified raw-hash target when `self.cs.gc_state() == s0`, with `s0.active == false`. That is safe only if every sweep is between a `begun` bump and the end of `touched`.
@@ -138,6 +163,8 @@ At the least, bump `inner.gc_begun` here too, and add a test that `gc_state()` d
 
 ### WR-03: A raw-hash `put_ref` can starve behind the periodic online GC on a large state; the error then says "a GC is running" when none is
 
+**Status:** fixed (error text) — commit 7b5e316. At the retry limit `put_ref` reads `gc_state` again: a running GC still gives `GcRunning`; otherwise the new `GcChangedDuringVerify` (the GC state changed during the verify; retry later), which names the ref. Not done: the "ref verify pending" counter that defers a due GC (outside the scope of this fix pass; no retry loop added). Tests: `a_gc_during_each_verify_refuses_the_ref_with_a_changed_state_error`, `a_gc_still_running_at_the_retry_limit_is_gc_running`.
+
 **File:** `crates/metadata/src/store.rs:1556-1608`
 
 **Issue:** The verify walks the whole state with no lock (`verify_closure` → `for_each_referenced` with no visited set, plus `contains` for every chunk of every value). That is at least the 3.95 s one-root mark at 1M files, and it grows linearly. The verify is thrown away if any GC begins during it. After two verifies, or whenever a GC is active at the start of a round, the call fails with `GcRunning`.
@@ -158,6 +185,8 @@ Also, when the state changed because a GC began *and ended* during the second ve
 
 ### IN-01: Unreachable `let Some(capture) = capture else` branch
 
+**Status:** fixed — commit d405e2b. One `map` and one `match`; the capture still runs after `commit_cut` and before the gate is dropped.
+
 **File:** `crates/slicefs-cli/src/filesystem.rs:2469-2478`
 
 **Issue:** `capture` is `committed.is_ok().then(...)`, and the `if let Err(e) = committed` return comes before it. So `capture` is always `Some` at :2475, and the "GC start: no registry capture" branch is dead code.
@@ -172,6 +201,8 @@ let (_, capture) = committed.map_err(|e| { self.content.gc_abort(); (false, form
 
 ### IN-02: The WR-06 slot is now set before the roots are read; a GC that fails on its roots now records a state, and the comment says it does not
 
+**Status:** fixed (comment) — commit d405e2b. The behavior is kept; the comment in online_gc.rs now says a GC that failed on its roots leaves the state of its capture.
+
 **File:** `crates/slicefs-cli/src/filesystem.rs:2485-2492`, `crates/slicefs-cli/src/online_gc.rs:316-318`
 
 **Issue:** Before this phase, `gc_roots_at` was set only when the roots were read successfully. Now `get_or_insert` runs before `gc_roots_from`. So a GC whose registry roots fail (`MissingCommit`) leaves `(head tree, epoch)` in the slot. After one recheck run, the GC thread then skips due GCs until something changes, where before it retried every interval.
@@ -181,6 +212,8 @@ The effect is harmless, arguably better: the GC would fail the same way again. B
 **Fix:** Move the `get_or_insert` after a successful `gc_roots_from`, or update the comment.
 
 ### IN-03: The `Seen` RAM cap is counted at 64 B per entry; std `HashSet<ObjectId>` (33-byte IDs) uses up to about 78 B steady and about 117 B during a resize
+
+**Status:** fixed (docs) — commit d405e2b. The count of 64 B per entry and the cap of 262,144 entries are kept (WR-01 uses the leaf quota). The code comment and the docs now say about 18 MiB when full and up to about 27 MiB while a table grows.
 
 **File:** `crates/metadata/src/gc/mod.rs:155-159`, `docs/design/limits.md:89`, `docs/research/ref-scale.md:106`
 
@@ -192,6 +225,8 @@ With 262,144 entries mostly in one map (manifest internal nodes plus leaves), th
 
 ### IN-04: Raw-hash `put_ref` verify cost is not measured or documented
 
+**Status:** skipped. A timed raw-hash verify at the largest bench size needs a new bench run (about 20 minutes) and its numbers in the docs; Phase 33, which adds the caller, should measure it.
+
 **File:** `crates/metadata/tests/ref_scale_bench.rs:116-125`, `docs/design/limits.md:100-104`
 
 **Issue:** The bench makes every tag on the free path ("no verify walk"). The docs say a raw-hash ref "is verified first (its commit and the whole state it names must read)", but give no cost. The cost is O(state): one full strict walk plus `contains` for every chunk, with no visited set and no stop. Phase 33 commands will call this path, and WR-03 depends on that cost.
@@ -199,6 +234,8 @@ With 262,144 entries mostly in one map (manifest internal nodes plus leaves), th
 **Fix:** Add one timed raw-hash `put_ref` (of a non-head commit) to the bench at the largest size. Record the result in ref-scale.md and in the limits bullet.
 
 ### IN-05: Small accuracy problems in the bench and research docs
+
+**Status:** fixed — commit d405e2b. Short answer says "95 to 104 ms (85 ms with 1 ref)"; the bench doc says about 20 minutes; ref-scale.md, design/limits.md and user/limits.md say the 1M-file state shares its content, so the mark time is the tree walk.
 
 **File:** `docs/research/ref-scale.md:9-10`, `crates/metadata/tests/ref_scale_bench.rs:10`
 
@@ -211,6 +248,8 @@ With 262,144 entries mostly in one map (manifest internal nodes plus leaves), th
 **Fix:** Change the short answer to "95 to 104 ms (85 ms with 1 ref)". Change the bench doc to "about 20 minutes on the recorded host". Add "content is shared; the mark time is the tree walk" next to the mark numbers.
 
 ### IN-06: `TargetUnresolved` also reports transient read errors as "not whole in the store"
+
+**Status:** fixed (in part) — commit d405e2b. A read I/O error or a store wait timeout during the verify is now `RefChangeError::Store(MetaError::Io)`, not `TargetUnresolved`. Left as is: `ChunkStore::contains` still answers false on an index read error, so that case is still "missing". No test: there is no read-fault hook for the verify path.
 
 **File:** `crates/metadata/src/gc/mod.rs:347-361`, `crates/metadata/src/store.rs:1596-1601`
 
