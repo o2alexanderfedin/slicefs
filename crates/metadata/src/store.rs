@@ -55,7 +55,7 @@ use chunk_store::ChunkStore;
 use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, MetadataStore};
 
 use crate::commit::{Commit, write_commit};
-use crate::registry::{RefId, Registry};
+use crate::registry::{RefEntry, RefId, RefKind, Registry};
 use crate::segment::RootState;
 use crate::snapshot::SnapshotEntry;
 use crate::store_io::StoreIo;
@@ -117,6 +117,10 @@ pub enum CommitFault {
     AfterInstall = 4,
     /// The chunk store is synced, the file content (pre-root sync) is not.
     BeforePreRootSync = 5,
+    /// The commit object is written and its node write ended; the trees have
+    /// no new roots and nothing is synced. A crash here leaves the previous
+    /// head and the whole registry, and a commit object that nothing names.
+    AfterCommitObject = 6,
 }
 
 /// A map tree, for the test hooks `test_fail_next_flush_of` and
@@ -367,11 +371,13 @@ struct RefState {
     /// The refs of the store; every `RootUpdate` carries a checkpoint of it.
     /// Empty when detached.
     registry: Registry,
+    /// Grows by 1 on every `put_ref` and `del_ref` (a GC skip reads it).
+    epoch: u64,
 }
 
 impl RefState {
     fn detached() -> Self {
-        RefState { owner: RefId::NIL, node_id: [0; 16], head: None, registry: Registry::new() }
+        RefState { owner: RefId::NIL, node_id: [0; 16], head: None, registry: Registry::new(), epoch: 0 }
     }
 }
 
@@ -1312,10 +1318,10 @@ impl DictMetadataStore {
         // the tree of the head commit (CMT-02), there is no new commit object
         // and the head stays; the root record is still installed, so the log
         // generation closes and the older segments go.
-        let (owner, commit_key) = {
+        let (owner, commit_key, commit_time) = {
             let r = self.refs.lock();
             match r.head {
-                Some((c, t)) if t == root_digest => (r.owner, c),
+                Some((c, t)) if t == root_digest => (r.owner, c, None),
                 head => {
                     let commit = Commit {
                         tree: root_digest,
@@ -1326,11 +1332,34 @@ impl DictMetadataStore {
                     };
                     let owner = r.owner;
                     drop(r);
-                    (owner, write_commit(&mut w, &commit))
+                    (owner, write_commit(&mut w, &commit), Some(commit.time))
                 }
             }
         };
+        // `commit_lock` (`_serial`) is held from the cut to here, and every
+        // registry change takes it: this copy is the registry of the root
+        // record, and the live registry becomes it once the root is logged.
+        // A changing commit moves the owner ref to the new commit in the same
+        // checkpoint, so the head and the owner ref never disagree.
+        let mut registry = self.refs.lock().registry.clone();
+        if let Some(time) = commit_time
+            && owner != RefId::NIL
+        {
+            let entry = match registry.get(&owner) {
+                Some(e) => RefEntry { target: commit_key, ..e.clone() },
+                None => RefEntry {
+                    id: owner,
+                    kind: RefKind::Branch,
+                    target: commit_key,
+                    created_at: time,
+                    parent: None,
+                    props: Default::default(),
+                },
+            };
+            registry.apply_put(entry);
+        }
         w.result().map_err(|e| MetaError::Corrupted(format!("commit: node write failed: {e}")))?;
+        self.injected_fault(CommitFault::AfterCommitObject)?;
         self.injected_fault(CommitFault::BeforeSync)?;
 
         // The trees get their new roots, and flushes may run again.
@@ -1370,8 +1399,7 @@ impl DictMetadataStore {
         if let Some(wal) = &p.wal {
             // The registry goes into every seed: a commit deletes the older
             // segments, and with them the older checkpoints.
-            let registry = self.refs.lock().registry.encode_checkpoint();
-            let state = RootState { owner, commit: commit_key, root: root_digest, registry };
+            let state = RootState { owner, commit: commit_key, root: root_digest, registry: registry.encode_checkpoint() };
             let mut seed = vec![WalEntry::RootUpdate(state.clone())];
             for s in &p.snapshots {
                 seed.push(WalEntry::Snapshot { version: s.version, root: s.root, created_at: s.created_at, name: s.name.clone() });
@@ -1396,7 +1424,11 @@ impl DictMetadataStore {
 
         // Update last_root so background GC can use it
         *self.last_root.lock() = Some(root_digest);
-        self.refs.lock().head = Some((commit_key, root_digest));
+        {
+            let mut r = self.refs.lock();
+            r.head = Some((commit_key, root_digest));
+            r.registry = registry;
+        }
         self.committed_changes.store(p.changes, Ordering::Relaxed);
         let trees = vec![manifest_stats, refcount_stats, xattr_stats, inode_stats, dir_stats];
         let stats = CommitStats {
@@ -1556,6 +1588,65 @@ impl DictMetadataStore {
         self.rotate_wal(state);
         self.refs.lock().head = Some((commit_key, root));
         Ok(())
+    }
+
+    /// Put a ref (or replace the ref with the same id), durable before this
+    /// returns: the `RefPut` record is written and synced under every `--wal`
+    /// strategy (D1). Takes `commit_lock`, so it waits for a running commit and
+    /// never lands between a cut and its root segment. Refused, and nothing
+    /// changes, when the write log is marked failed or the entry does not fit
+    /// the checkpoint. With no write log the change is in memory only.
+    ///
+    /// Never call this (or `del_ref`) from inside a commit: `commit_lock` is
+    /// `Rank::Rename` and a second take panics in debug builds.
+    pub fn put_ref(&self, entry: RefEntry) -> Result<(), MetaError> {
+        entry.validate().map_err(|e| MetaError::Corrupted(format!("registry change refused: {e}")))?;
+        let record = WalEntry::RefPut(entry.encode());
+        let _serial = self.commit_lock.lock();
+        self.log_registry_change(&record)?;
+        let mut r = self.refs.lock();
+        r.registry.apply_put(entry);
+        r.epoch += 1;
+        Ok(())
+    }
+
+    /// Delete a ref, durable before this returns (see `put_ref`). Returns
+    /// whether the ref was present.
+    pub fn del_ref(&self, id: &RefId) -> Result<bool, MetaError> {
+        let record = WalEntry::RefDel(*id);
+        let _serial = self.commit_lock.lock();
+        self.log_registry_change(&record)?;
+        let mut r = self.refs.lock();
+        r.epoch += 1;
+        Ok(r.registry.apply_del(id))
+    }
+
+    /// The write of a registry record, with `commit_lock` held. A failed
+    /// append or sync marks the log failed, as a failed request record does:
+    /// its tail may not be readable, and the next commit is the way back.
+    fn log_registry_change(&self, record: &WalEntry) -> Result<(), MetaError> {
+        if self.wal_fail_seq.load(Ordering::SeqCst) != self.wal_fail_cleared.load(Ordering::SeqCst) {
+            return Err(MetaError::Corrupted(
+                "registry change refused: an earlier write-log append failed; nothing is durable until the next commit".into(),
+            ));
+        }
+        if let Some(w) = self.wal_handle()
+            && let Err(e) = w.log_durable(record)
+        {
+            self.note_wal_failure(&e);
+            return Err(MetaError::Corrupted(format!("registry change not written: {e}")));
+        }
+        Ok(())
+    }
+
+    /// A copy of the registry.
+    pub fn registry(&self) -> Registry {
+        self.refs.lock().registry.clone()
+    }
+
+    /// Grows by 1 on every `put_ref` and `del_ref`.
+    pub fn registry_epoch(&self) -> u64 {
+        self.refs.lock().epoch
     }
 
     /// The head commit: the commit object of the last commit (or of the

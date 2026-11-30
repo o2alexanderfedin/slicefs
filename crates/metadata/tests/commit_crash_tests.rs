@@ -37,9 +37,10 @@ const S_IFMT: u32 = 0o170_000;
 const S_IFDIR: u32 = 0o040_000;
 const S_IFREG: u32 = 0o100_000;
 
-const FAULTS: [CommitFault; 5] = [
+const FAULTS: [CommitFault; 6] = [
     CommitFault::AfterApply,
     CommitFault::BeforeSync,
+    CommitFault::AfterCommitObject,
     CommitFault::AfterInstall,
     CommitFault::BeforePreRootSync,
     CommitFault::BeforeRoot,
@@ -891,7 +892,7 @@ fn random_case(seed: u64) {
 
     let n = r.range(20, 60);
     w.random_ops(&mut r, n);
-    let fault = [None, Some(FAULTS[0]), Some(FAULTS[1]), Some(FAULTS[2]), Some(FAULTS[3]), Some(FAULTS[4])][r.below(6)];
+    let fault = [None, Some(FAULTS[0]), Some(FAULTS[1]), Some(FAULTS[2]), Some(FAULTS[3]), Some(FAULTS[4]), Some(FAULTS[5])][r.below(7)];
     let what = format!("seed {seed:#x} flush {flush:?} fault {fault:?}");
     eprintln!("  flush {flush:?} fault {fault:?}");
     let (root, want) = match fault {
