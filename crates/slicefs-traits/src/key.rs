@@ -59,10 +59,82 @@ impl ObjectKey {
     pub fn to_hex(&self) -> String {
         self.0.iter().map(|b| format!("{b:02x}")).collect()
     }
+
+    /// The key of its full hex text: exactly `2 * KEY_BYTES` (66) hex
+    /// digits, either case; the tag comes first, as in [`ObjectKey::to_hex`].
+    /// A full key only: object hashes never take prefixes. Anything else is
+    /// `None`.
+    pub fn from_hex(text: &str) -> Option<ObjectKey> {
+        let b = text.as_bytes();
+        if b.len() != 2 * KEY_BYTES {
+            return None;
+        }
+        let mut key = [0u8; KEY_BYTES];
+        for (byte, pair) in key.iter_mut().zip(b.chunks_exact(2)) {
+            *byte = hex_digit(pair[0])? << 4 | hex_digit(pair[1])?;
+        }
+        Some(ObjectKey(key))
+    }
+}
+
+/// The value of one ASCII hex digit, either case.
+fn hex_digit(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
 }
 
 impl Default for ObjectKey {
     fn default() -> Self {
         ObjectKey::ZERO
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_hex_round_trips_to_hex() {
+        let mut digest = [0u8; DIGEST_BYTES];
+        for (i, b) in digest.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        for k in [ObjectKey::example(0), ObjectKey::example(7), ObjectKey::example(u32::MAX), ObjectKey::new(1, digest), ObjectKey::new(255, [0xff; DIGEST_BYTES])] {
+            let text = k.to_hex();
+            assert_eq!(text.len(), 66);
+            assert_eq!(ObjectKey::from_hex(&text), Some(k), "{text}");
+            assert_eq!(ObjectKey::from_hex(&text.to_uppercase()), Some(k), "{text}");
+            // The result prints back as the same lower-case text.
+            assert_eq!(ObjectKey::from_hex(&text.to_uppercase()).unwrap().to_hex(), text);
+        }
+        // The tag is the first byte.
+        assert_eq!(ObjectKey::from_hex(&format!("01{}", "ab".repeat(32))), Some(ObjectKey::new(1, [0xab; DIGEST_BYTES])));
+    }
+
+    #[test]
+    fn from_hex_refuses_other_lengths_and_chars() {
+        let good = ObjectKey::new(1, [0xab; DIGEST_BYTES]).to_hex();
+        assert!(ObjectKey::from_hex(&good).is_some());
+        assert_eq!(ObjectKey::from_hex(""), None);
+        assert_eq!(ObjectKey::from_hex(&good[..65]), None);
+        assert_eq!(ObjectKey::from_hex(&good[..2]), None);
+        assert_eq!(ObjectKey::from_hex(&format!("{good}0")), None);
+        assert_eq!(ObjectKey::from_hex(&format!("{good}00")), None);
+        // A non-hex char at the start, in the middle and at the end.
+        for at in [0, 33, 65] {
+            let mut bad = good.clone().into_bytes();
+            bad[at] = b'g';
+            assert_eq!(ObjectKey::from_hex(std::str::from_utf8(&bad).unwrap()), None, "at {at}");
+        }
+        // Signs, spaces and a 0x prefix are not hex digits.
+        assert_eq!(ObjectKey::from_hex(&format!(" {}", &good[1..])), None);
+        assert_eq!(ObjectKey::from_hex(&format!("+{}", &good[1..])), None);
+        assert_eq!(ObjectKey::from_hex(&format!("0x{}", &good[2..])), None);
+        // 66 bytes that are not 66 ASCII digits (multi-byte chars) are refused, with no panic.
+        assert_eq!(ObjectKey::from_hex(&"é".repeat(33)), None);
     }
 }

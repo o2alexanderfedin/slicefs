@@ -858,6 +858,60 @@ impl Registry {
     }
 }
 
+/// Longest TTL, in seconds: 3650 days (about 10 years). A larger number is
+/// most likely a typo, and an absolute expiry time near `u64::MAX` could
+/// overflow a later sum.
+pub const MAX_TTL_SECS: u64 = 3650 * 86_400;
+
+/// Why a TTL text is refused (PIN-01 `--ttl`).
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum TtlError {
+    #[error("a TTL is a number and one unit of s, m, h, d or w, for example 24h; this one is empty")]
+    Empty,
+    #[error("a TTL needs a unit after the number: s, m, h, d or w, for example 24h")]
+    NoUnit,
+    #[error("a TTL unit is one lower-case letter of s, m, h, d or w, for example 24h")]
+    BadUnit,
+    #[error("a TTL is a number and one unit of s, m, h, d or w, for example 24h; the number is digits only")]
+    BadNumber,
+    #[error("a TTL must be more than zero")]
+    Zero,
+    #[error("a TTL must be at most 3650 days")]
+    TooLong,
+}
+
+/// Read a TTL such as `30s`, `30m`, `24h`, `7d` or `2w` into seconds. The
+/// number is ASCII digits only (no sign, space or dot); the unit is one
+/// lower-case letter. Zero, an overflow, and more than [`MAX_TTL_SECS`] are
+/// refused. Hand-parsed: no crate. The caller turns the result into an
+/// absolute time; a duration is never stored.
+pub fn parse_ttl(text: &str) -> Result<u64, TtlError> {
+    let unit = text.chars().next_back().ok_or(TtlError::Empty)?;
+    let mult: u64 = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3_600,
+        'd' => 86_400,
+        'w' => 604_800,
+        c if c.is_ascii_digit() => return Err(TtlError::NoUnit),
+        _ => return Err(TtlError::BadUnit),
+    };
+    let digits = &text[..text.len() - 1];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(TtlError::BadNumber);
+    }
+    let mut n: u64 = 0;
+    for b in digits.bytes() {
+        n = n.checked_mul(10).and_then(|n| n.checked_add(u64::from(b - b'0'))).ok_or(TtlError::TooLong)?;
+    }
+    let secs = n.checked_mul(mult).ok_or(TtlError::TooLong)?;
+    match secs {
+        0 => Err(TtlError::Zero),
+        s if s > MAX_TTL_SECS => Err(TtlError::TooLong),
+        s => Ok(s),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1701,5 +1755,47 @@ mod tests {
         assert!(text.contains("a\\nb\\u{7}"), "{text:?}");
         let text = r.resolve("zz\tz", branches).unwrap_err().to_string();
         assert!(!text.chars().any(char::is_control), "{text:?}");
+    }
+
+    #[test]
+    fn parse_ttl_accepts_each_unit() {
+        for (text, secs) in [("30s", 30), ("30m", 1800), ("24h", 86_400), ("7d", 604_800), ("2w", 1_209_600), ("3650d", 315_360_000), ("1s", 1), ("007s", 7)] {
+            assert_eq!(parse_ttl(text), Ok(secs), "{text}");
+        }
+        assert_eq!(MAX_TTL_SECS, 315_360_000);
+        assert_eq!(parse_ttl("521w"), Ok(521 * 604_800));
+    }
+
+    #[test]
+    fn parse_ttl_refuses_bad_text() {
+        for (text, err) in [
+            ("", TtlError::Empty),
+            ("0s", TtlError::Zero),
+            ("000d", TtlError::Zero),
+            ("10", TtlError::NoUnit),
+            ("5x", TtlError::BadUnit),
+            ("5M", TtlError::BadUnit),
+            ("5H", TtlError::BadUnit),
+            ("5é", TtlError::BadUnit),
+            ("m", TtlError::BadNumber),
+            ("-5m", TtlError::BadNumber),
+            ("+5m", TtlError::BadNumber),
+            (" 5m", TtlError::BadNumber),
+            ("5 m", TtlError::BadNumber),
+            ("5m ", TtlError::BadUnit),
+            ("1.5h", TtlError::BadNumber),
+            ("5mm", TtlError::BadNumber),
+            ("3651d", TtlError::TooLong),
+            ("315360001s", TtlError::TooLong),
+            ("522w", TtlError::TooLong),
+            ("99999999999999999999s", TtlError::TooLong),
+            ("18446744073709551615w", TtlError::TooLong),
+        ] {
+            assert_eq!(parse_ttl(text), Err(err), "{text:?}");
+        }
+        // Every refusal shows the accepted form or the limit.
+        assert!(TtlError::BadUnit.to_string().contains("24h"));
+        assert!(TtlError::NoUnit.to_string().contains("24h"));
+        assert!(TtlError::TooLong.to_string().contains("3650"));
     }
 }
