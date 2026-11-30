@@ -12,6 +12,7 @@
 //! - [`scrub_objects`]: the verify pass of `slicefs scrub`, on the walk of
 //!   the mark
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use chunk_store::{ChunkStore, ExactMark, GcPacer, NoPacer, ObjectId, ID_LEN};
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use slicefs_traits::metadata::MetaError;
 
-use crate::store::{for_each_referenced, for_each_referenced_lenient, referenced_estimate, Ref};
+use crate::store::{for_each_referenced, for_each_referenced_lenient, for_each_referenced_skipping, referenced_estimate, Ref};
 use crate::store_io::{to_id, NodeReader};
 
 /// The roots of a GC or a scrub (GC-01): one list of metadata roots (the tree
@@ -124,6 +125,65 @@ fn tmp_err(e: chunk_store::Error) -> MetaError {
     }
 }
 
+/// The RAM of the visited set of one mark ([`Seen`]), total over the five
+/// maps. At 1B files the internal nodes are about 150,000 and fit in the
+/// three quarters that leaves cannot take.
+pub(crate) const SEEN_CAP_BYTES: usize = 16 << 20;
+
+/// What one entry of [`Seen`] costs in RAM: an `ObjectId` of `ID_LEN` bytes
+/// plus its hash-table slot and growth slack.
+const SEEN_ENTRY_BYTES: usize = 64;
+
+/// The visited set of one strict mark walk (GC-03): the prolly nodes
+/// (internal nodes and leaves) of each of the five maps that this call has
+/// loaded and walked, one set per map. Roots that share most of their trees
+/// then cost one walk plus their changed paths, not one walk each. A node
+/// that is in the set is skipped before it is loaded: the walk that put it
+/// there already gave the mark its node and every entry key.
+///
+/// It is exact (a hit is a node seen, never a guess) and bounded: it holds
+/// at most `max` entries, of which leaves hold at most a quarter, so leaves
+/// never crowd out internal nodes. Past a cap it stops inserting; a miss
+/// only walks the node again, so the marked set does not change and the
+/// cost degrades toward one walk per root. It grows on demand (nothing is
+/// reserved up front). Make one per mark call and drop it with the call;
+/// scrub never uses one.
+pub(crate) struct Seen {
+    maps: [HashSet<ObjectId>; 5],
+    len: usize,
+    leaves: usize,
+    max: usize,
+}
+
+impl Seen {
+    /// An empty set that holds at most `max` entries.
+    pub(crate) fn new(max: usize) -> Seen {
+        Seen { maps: Default::default(), len: 0, leaves: 0, max }
+    }
+
+    /// A set with the default cap of [`SEEN_CAP_BYTES`].
+    pub(crate) fn with_default_cap() -> Seen {
+        Seen::new(SEEN_CAP_BYTES / SEEN_ENTRY_BYTES)
+    }
+
+    /// Whether the node `id` of map `map` was visited.
+    pub(crate) fn contains(&self, map: usize, id: &ObjectId) -> bool {
+        self.maps[map].contains(id)
+    }
+
+    /// Records the node `id` of map `map` (a leaf if `leaf`), unless a cap
+    /// is reached.
+    pub(crate) fn insert(&mut self, map: usize, id: ObjectId, leaf: bool) {
+        if self.len >= self.max || (leaf && self.leaves >= self.max / 4) {
+            return;
+        }
+        if self.maps[map].insert(id) {
+            self.len += 1;
+            self.leaves += usize::from(leaf);
+        }
+    }
+}
+
 /// Keys of the walk of one root between two asks of the stop of the mark.
 const WALK_STOP_EVERY: u64 = 1 << 12;
 
@@ -138,6 +198,10 @@ const WALK_STOP_EVERY: u64 = 1 << 12;
 /// The nodes of the map trees (`Ref::Tree`) go to `add` at once: each is
 /// one object, and the read-back opens file values only (a tree node is
 /// not one). They bypass the sorter; the walk holds one path of each tree.
+///
+/// A prolly node that an earlier root's walk of the same call loaded is
+/// skipped (the [`Seen`] set, capped, exact): roots that share most of their
+/// trees cost one walk plus their changed paths, not one walk each.
 ///
 /// RAM does not grow with the file or root count (#207): every other key of
 /// the walk (each root can give the same keys again) goes to an external sorter
@@ -154,6 +218,20 @@ fn mark(
     pacer: &dyn GcPacer,
     add: &mut dyn FnMut(ObjectId) -> Result<(), MetaError>,
 ) -> Result<bool, MetaError> {
+    mark_with(cs, meta_roots, file_roots, stop, pacer, add, SEEN_CAP_BYTES / SEEN_ENTRY_BYTES)
+}
+
+/// [`mark`] with the cap of its visited set given in entries (tests).
+fn mark_with(
+    cs: &Arc<ChunkStore>,
+    meta_roots: &[ObjectKey],
+    file_roots: &[ObjectKey],
+    stop: &dyn Fn() -> bool,
+    pacer: &dyn GcPacer,
+    add: &mut dyn FnMut(ObjectId) -> Result<(), MetaError>,
+    seen_max: usize,
+) -> Result<bool, MetaError> {
+    let mut seen = Seen::new(seen_max);
     let mut keys = cs
         .gc_sorter::<KEY_BYTES>("keys")
         .map_err(tmp_err)?;
@@ -167,7 +245,7 @@ fn mark(
             return Ok(false);
         }
         let (mut n, mut stopped) = (0u64, false);
-        let walked = for_each_referenced(&mut io, root, &mut |r, k| {
+        let walked = for_each_referenced_skipping(&mut io, root, &mut seen, &mut |r, k| {
             n += 1;
             if n.is_multiple_of(WALK_STOP_EVERY) && stop() {
                 stopped = true;
@@ -307,7 +385,9 @@ pub fn partition_count(cs: &ChunkStore, ram: u64) -> Result<u32, String> {
 /// sort of the keys); a value of this part that the vector has marked
 /// already is not opened again (the vector is exact, so this skips only
 /// what was seen). A value of another part is opened for each root that
-/// has it. `Ok(None)` if `stop` was set first. The caller runs one whole GC
+/// has it. Each call keeps a [`Seen`] set, so a prolly node that an earlier
+/// root of the call walked is not walked again. `Ok(None)` if `stop` was
+/// set first. The caller runs one whole GC
 /// (`gc_begin`, the roots, this mark, `gc_finish`) for each part.
 pub fn live_objects_partition(
     cs: &Arc<ChunkStore>,
@@ -334,13 +414,14 @@ pub fn live_objects_partition(
         file(&mut live, k)?;
     }
     let mut io = NodeReader(Arc::clone(cs));
+    let mut seen = Seen::with_default_cap();
     for root in meta_roots {
         pacer.at_safe_point();
         if stop() {
             return Ok(None);
         }
         let (mut n, mut stopped) = (0u64, false);
-        let walked = for_each_referenced(&mut io, root, &mut |r, k| {
+        let walked = for_each_referenced_skipping(&mut io, root, &mut seen, &mut |r, k| {
             n += 1;
             if n.is_multiple_of(WALK_STOP_EVERY) && stop() {
                 stopped = true;
@@ -700,7 +781,8 @@ mod tests {
         assert!(done);
         let vals = values(&cs, &roots, &[open_file]);
         let mut want: BTreeSet<ObjectId> = vals.iter().flat_map(|k| file_objects(&cs, to_id(k)).unwrap()).collect();
-        // The tree nodes of every root, added as they are walked (once per root).
+        // The tree nodes of every root, added as they are walked (the visited
+        // set skips a node that an earlier root walked, so each once).
         let mut io = NodeReader(Arc::clone(&cs));
         let trees: Vec<ObjectKey> = roots.iter().flat_map(|r| tree_nodes(&mut io, r).unwrap()).collect();
         want.extend(trees.iter().map(to_id));
@@ -709,7 +791,8 @@ mod tests {
         // Each distinct value once: one safe point per root and per value.
         assert_eq!(pacer.n.load(Ordering::Relaxed), roots.len() + vals.len());
         let per_value: usize = vals.iter().map(|k| file_objects(&cs, to_id(k)).unwrap().len()).sum();
-        assert_eq!(adds, (per_value + trees.len()) as u64, "no value is walked twice");
+        let distinct_trees = trees.iter().collect::<BTreeSet<_>>().len();
+        assert_eq!(adds, (per_value + distinct_trees) as u64, "no value is walked twice");
         assert_eq!(tmp_entries(dir.path()), 0, "the temp files are removed");
         // The public mark agrees.
         let exact = live_objects_exact(&cs, &roots, &[open_file], &stop).unwrap().unwrap();
@@ -1020,6 +1103,101 @@ mod tests {
         }
         assert_eq!(counts, ScrubCounts { values: before.values, objects: before.objects - 1 });
         assert_eq!(tmp_entries(dir.path()), 0, "the temp files are removed");
+    }
+
+    /// A bulk store of 3,000 files, opened with the default sorter sizes,
+    /// and the roots of three states: the bulk root, then two commits that
+    /// each change one manifest (so the states share all but one path).
+    fn shared_states(dir: &std::path::Path) -> (Arc<ChunkStore>, Vec<ObjectKey>) {
+        use crate::testkit::{self, BulkSpec};
+        let io = Arc::new(Mutex::new(StoreIo::open(dir).unwrap()));
+        let spec = BulkSpec { files: 3_000, dirs: 30, xattr_every: 10, refcounts_per_file: 1 };
+        let r1 = testkit::bulk_store(&io, &spec).unwrap();
+        let cs = Arc::clone(io.lock().unwrap().store());
+        let store = DictMetadataStore::load_from_root(io, &r1).unwrap();
+        let mut roots = vec![r1];
+        for (i, v) in [(7u64, "second"), (2_900, "third")] {
+            let key = put_value(&cs, format!("file {i} {v}").as_bytes()).unwrap();
+            store.set_manifest(spec.file_ino(i), &[key]).unwrap();
+            roots.push(store.commit().unwrap());
+        }
+        (cs, roots)
+    }
+
+    /// The visited set only skips: at every cap (none, a few nodes, no leaf,
+    /// two leaves, the default) the mark gives the same objects, and the
+    /// default cap gives fewer `add` calls than none.
+    #[test]
+    fn the_visited_set_marks_the_same_objects_at_every_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cs, states) = shared_states(dir.path());
+        let roots = vec![states[0], states[1], states[2], states[0]];
+        let run = |cap: usize| {
+            let (mut got, mut adds) = (BTreeSet::new(), 0usize);
+            assert!(mark_with(&cs, &roots, &[], &|| false, &NoPacer, &mut |id| {
+                adds += 1;
+                got.insert(id);
+                Ok(())
+            }, cap)
+            .unwrap());
+            (got, adds)
+        };
+        let (want, adds_none) = run(0);
+        assert!(want.len() > 100);
+        for cap in [1, 2, 4, 8, SEEN_CAP_BYTES / SEEN_ENTRY_BYTES] {
+            let (got, adds) = run(cap);
+            assert_eq!(got, want, "cap {cap}");
+            assert!(adds <= adds_none, "cap {cap}: {adds} adds, {adds_none} with none");
+        }
+        let (_, adds_default) = run(SEEN_CAP_BYTES / SEEN_ENTRY_BYTES);
+        println!("add calls: {adds_none} with no visited set, {adds_default} with the default cap");
+        assert!(adds_default < adds_none, "{adds_default} adds with the default cap, {adds_none} with none");
+        // The mark equals the walk of the key lists of each root, too.
+        let mut listed: BTreeSet<ObjectId> = BTreeSet::new();
+        for r in &roots {
+            listed.extend(tree_nodes(&mut NodeReader(Arc::clone(&cs)), r).unwrap().iter().map(to_id));
+        }
+        assert!(listed.is_subset(&want));
+    }
+
+    /// Scrub never skips: damage in a node that two roots share is a `Walk`
+    /// find for each root, not for the first one only.
+    #[test]
+    fn scrub_reports_damage_under_a_shared_node_for_every_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cs, states) = shared_states(dir.path());
+        let (a, b) = (states[0], states[1]);
+        // The edit changes the manifest map only, so the last node of the walk
+        // (a node of the directory map) is the same object in both roots.
+        let nodes_a = tree_nodes(&mut NodeReader(Arc::clone(&cs)), &a).unwrap();
+        let nodes_b = tree_nodes(&mut NodeReader(Arc::clone(&cs)), &b).unwrap();
+        let shared = *nodes_a.last().unwrap();
+        assert_eq!(Some(&shared), nodes_b.last());
+        // It is a leaf of the directory map below an internal root, so a walk
+        // that skips shared nodes would reach it through the first root only.
+        let dir_root = {
+            let rec = crate::store_io::get_value(&cs, &a).unwrap();
+            let at = crate::store::root_rec::DIR_DATA;
+            to_id(&ObjectKey(rec[at..at + KEY_BYTES].try_into().unwrap()))
+        };
+        let ctx = prolly::Ctx::uncached(&cs);
+        assert!(prolly::height(&ctx, &dir_root).unwrap() >= 2, "the directory map has an internal root");
+        assert_ne!(to_id(&shared), dir_root);
+        let mut level = None;
+        prolly::visit(&ctx, &dir_root, &mut |v| {
+            if v.id == to_id(&shared) {
+                level = Some(v.level);
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(level, Some(0), "the damaged node is a leaf of the directory map");
+        damage_record(dir.path(), &to_id(&shared));
+        assert!(matches!(cs.read(&to_id(&shared)), Err(chunk_store::Error::Corrupt(_))));
+        let (_, finds) = scrub_all(&cs, &[a, b]);
+        let walk_keys: Vec<_> = finds.iter().filter_map(|f| if let ScrubFind::Walk { key, .. } = f { Some(*key) } else { None }).collect();
+        assert!(walk_keys.contains(&a), "a Walk find for the first root: {finds:?}");
+        assert!(walk_keys.contains(&b), "a Walk find for the second root: {finds:?}");
     }
 
     /// A root that is not in the store: one `Walk` find with its key; the
