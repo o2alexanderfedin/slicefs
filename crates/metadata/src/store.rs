@@ -1303,19 +1303,28 @@ impl DictMetadataStore {
         assert_eq!(root_bytes.len(), root_rec::SIZE, "root record size");
         let root_digest = w.put_node(&root_bytes);
         // The commit object goes in with the nodes, so the syncs below make
-        // it durable before the root record that names it.
-        let (owner, commit) = {
+        // it durable before the root record that names it. When the tree is
+        // the tree of the head commit (CMT-02), there is no new commit object
+        // and the head stays; the root record is still installed, so the log
+        // generation closes and the older segments go.
+        let (owner, commit_key) = {
             let r = self.refs.lock();
-            let commit = Commit {
-                tree: root_digest,
-                parents: r.head.map(|(c, _)| c).into_iter().collect(),
-                time: self.now_secs(),
-                node: r.node_id,
-                message: None,
-            };
-            (r.owner, commit)
+            match r.head {
+                Some((c, t)) if t == root_digest => (r.owner, c),
+                head => {
+                    let commit = Commit {
+                        tree: root_digest,
+                        parents: head.map(|(c, _)| c).into_iter().collect(),
+                        time: self.now_secs(),
+                        node: r.node_id,
+                        message: None,
+                    };
+                    let owner = r.owner;
+                    drop(r);
+                    (owner, write_commit(&mut w, &commit))
+                }
+            }
         };
-        let commit_key = write_commit(&mut w, &commit);
         w.result().map_err(|e| MetaError::Corrupted(format!("commit: node write failed: {e}")))?;
         self.injected_fault(CommitFault::BeforeSync)?;
 
@@ -1546,6 +1555,15 @@ impl DictMetadataStore {
     /// a detached store.
     pub fn head_commit(&self) -> Option<ObjectKey> {
         self.refs.lock().head.map(|(c, _)| c)
+    }
+
+    /// Commit and return the head commit key (CMT-02): when the tree did not
+    /// change since the head commit, no commit object is written, the head
+    /// stays and its key is returned. "Changed" is decided by the tree key,
+    /// not the commit key. An error if the commit left no head.
+    pub fn commit_head(&self) -> Result<ObjectKey, MetaError> {
+        self.commit()?;
+        self.head_commit().ok_or_else(|| MetaError::Corrupted("commit: no head commit after a commit".into()))
     }
 
     /// Make this store the state of the ref `init.owner` with head

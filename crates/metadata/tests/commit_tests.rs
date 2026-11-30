@@ -106,3 +106,73 @@ fn a_reload_keeps_the_parent_chain() {
     assert_eq!(c.tree, root);
     assert_eq!(c.time, CLOCK + 5);
 }
+
+fn objects(meta: &DictMetadataStore) -> u64 {
+    meta.io().lock().unwrap().store().stats().objects
+}
+
+#[test]
+fn an_unchanged_tree_writes_no_commit() {
+    for config in [WalConfig::PerOp, WalConfig::FlushOnFsync] {
+        let dir = TempDir::new().unwrap();
+        let meta = store(&dir, config);
+        change(&meta, "a");
+        let first = meta.commit_head().unwrap();
+        let objects_after_first = objects(&meta);
+        // Later in time, no change of the tree: still no new commit.
+        meta.test_set_clock(CLOCK + 60);
+        let second = meta.commit_head().unwrap();
+        assert_eq!(second, first, "the same commit key");
+        assert_eq!(meta.head_commit(), Some(first), "the head stays");
+        assert_eq!(objects(&meta), objects_after_first, "no commit object was written");
+        // The head in the segments is the same commit.
+        assert_eq!(scan_store(&segments(&dir)).unwrap().head.unwrap().commit, first);
+    }
+}
+
+#[test]
+fn commit_head_returns_the_commit_after_a_change() {
+    let dir = TempDir::new().unwrap();
+    let meta = store(&dir, WalConfig::PerOp);
+    change(&meta, "a");
+    let c = meta.commit_head().unwrap();
+    assert_eq!(Some(c), meta.head_commit());
+    assert_eq!(read_commit(&mut reader(&meta), &c).unwrap().time, CLOCK);
+}
+
+#[test]
+fn a_detached_store_writes_its_first_commit() {
+    let dir = TempDir::new().unwrap();
+    let root = {
+        let meta = store(&dir, WalConfig::PerOp);
+        change(&meta, "a");
+        let root = meta.commit().unwrap();
+        meta.shutdown_wal().unwrap();
+        root
+    };
+    // Loaded and not attached: no head, so the first commit writes a commit
+    // object even though the tree did not change.
+    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+    let meta = DictMetadataStore::load_from_root(io, &root).unwrap();
+    meta.test_set_clock(CLOCK);
+    assert_eq!(meta.head_commit(), None);
+    let c = meta.commit_head().unwrap();
+    let commit = read_commit(&mut reader(&meta), &c).unwrap();
+    assert_eq!(commit.tree, root);
+    assert!(commit.parents.is_empty());
+}
+
+#[test]
+fn a_change_after_an_unchanged_commit_links_to_it() {
+    let dir = TempDir::new().unwrap();
+    let meta = store(&dir, WalConfig::PerOp);
+    change(&meta, "a");
+    let first = meta.commit_head().unwrap();
+    assert_eq!(meta.commit_head().unwrap(), first);
+    change(&meta, "b");
+    meta.test_set_clock(CLOCK + 1);
+    let third = meta.commit_head().unwrap();
+    assert_ne!(third, first);
+    let c = read_commit(&mut reader(&meta), &third).unwrap();
+    assert_eq!(c.parents, vec![first]);
+}
