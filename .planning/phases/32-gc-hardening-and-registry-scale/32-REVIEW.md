@@ -79,19 +79,20 @@ Scope: `git diff 0990db0..HEAD -- crates benchmarks docs` (18 files; `benchmarks
 | IN-03 | fixed (docs) | d405e2b |
 | IN-04 | skipped (needs a new bench run; Phase 33) | - |
 | IN-05 | fixed | d405e2b |
-| IN-06 | fixed in part (I/O errors; `contains` index errors still "missing") | d405e2b |
+| IN-06 | fixed in part (I/O errors; `contains` index errors still "missing") | d405e2b, test 74cb640 |
 
 Verification ran in the main checkout (no worktree): the crate tests of
-chunk-store, metadata and the GC tests of slicefs-cli on macOS, clippy with
-`-D warnings` on every workspace crate except `prolly-bench`, and
-`scripts/docker-linux-test/run.sh test` on Linux: 2,086 passed, 0 failed,
+chunk-store, metadata and four GC test files of slicefs-cli on macOS; the CI
+clippy command on the pinned `RUST_STABLE` 1.100.0 for the whole workspace
+(clean after 431d931, which fixes an older lint in `rehash_tests.rs`); and
+`scripts/docker-linux-test/run.sh test` on Linux at 431d931: 2,087 passed, 0 failed,
 16 ignored, in 101 test binaries (122 of the passed tests are the vendored fuser tests).
 
 ## Warnings
 
 ### WR-01: Temp-space estimate assumes leaves are in the visited set; past the leaf quota it is about 18x too low
 
-**Status:** fixed — commit b43ba9d. `temp_keys` counts 131,072 keys (one level-1 subtree of the manifest and xattr maps, with slack) for each extra root when the largest root has more than 65,536 × 64 sorter keys (about 2M files), else 4,096; never more than the sum. Docs say it (limits.md, ref-scale.md). Test: `temp_keys_past_the_leaf_quota_counts_a_level_1_subtree_for_each_extra_root`.
+**Status:** fixed — commit b43ba9d. `temp_keys` counts 131,072 keys (one level-1 subtree of the manifest and xattr maps, with slack) for each extra root when the largest root has more than 65,536 × 64 sorter keys (about 2M files), else 4,096; never more than the sum. Docs say it (limits.md, ref-scale.md). Test: `temp_keys_past_the_leaf_quota_counts_a_level_1_subtree_for_each_extra_root`. Known limit: the switch looks at the largest root only, but all roots of one mark share the leaf quota; near the ref cap the quota can fill below about 2M files, and extra roots whose changes reach the same level-1 node are then counted low. Not widened, because a wider rule would refuse the measured 10,000-ref case; the per-write space check still stops the mark before the disk is full.
 
 **File:** `crates/metadata/src/gc/mod.rs:87-108` (`EXTRA_ROOT_KEYS`, `temp_keys`), `crates/metadata/src/gc/mod.rs:150-209` (`Seen`, leaf quota)
 
@@ -249,7 +250,7 @@ With 262,144 entries mostly in one map (manifest internal nodes plus leaves), th
 
 ### IN-06: `TargetUnresolved` also reports transient read errors as "not whole in the store"
 
-**Status:** fixed (in part) — commit d405e2b. A read I/O error or a store wait timeout during the verify is now `RefChangeError::Store(MetaError::Io)`, not `TargetUnresolved`. Left as is: `ChunkStore::contains` still answers false on an index read error, so that case is still "missing". No test: there is no read-fault hook for the verify path.
+**Status:** fixed (in part) — commit d405e2b. A read I/O error or a store wait timeout during the verify is now `RefChangeError::Store(MetaError::Io)`, not `TargetUnresolved`. Left as is: `ChunkStore::contains` still answers false on an index read error, so that case is still "missing". Test (commit 74cb640): `verify_closure_keeps_a_read_io_error_an_io_error` (a `MemIo` store with failing reads; it fails without the fix). The `put_ref` mapping itself is not tested end to end: its commit read comes first and uses the same reads.
 
 **File:** `crates/metadata/src/gc/mod.rs:347-361`, `crates/metadata/src/store.rs:1596-1601`
 
