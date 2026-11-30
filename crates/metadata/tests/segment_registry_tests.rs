@@ -582,7 +582,7 @@ fn a_store_loaded_from_a_root_commits_only_once_attached() {
     meta.shutdown_wal().unwrap();
     let io = Arc::clone(meta.io());
     let state = scan_store(&segs(&dir)).unwrap();
-    let head = state.head.clone().unwrap();
+    let head = state.head.unwrap();
     drop(meta);
 
     // Loaded with `load_from_root` and given a write log, but not attached:
@@ -695,5 +695,5 @@ fn put_ref_refuses_a_ref_over_the_checkpoint_cap() {
     let over = RefEntry { target, ..big(n + 1) };
     assert!(matches!(meta.put_ref(over), Err(RefChangeError::CheckpointTooLarge { .. })));
     assert!(meta.registry().checkpoint_len() <= MAX_CHECKPOINT_BYTES);
-    assert!(MAX_CHECKPOINT_BYTES <= MAX_PAYLOAD / 2, "the cap is well under the record limit");
+    const { assert!(MAX_CHECKPOINT_BYTES <= MAX_PAYLOAD / 2, "the cap is well under the record limit") };
 }
