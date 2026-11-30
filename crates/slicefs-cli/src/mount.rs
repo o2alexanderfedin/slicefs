@@ -148,9 +148,10 @@ pub fn load_store_with(
     let io = Arc::new(Mutex::new(node_io));
     let mut meta = DictMetadataStore::load_from_root(io.clone(), &root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
+    check_head(&io, &head, &state.registry)?;
 
-    // Restore snapshot list from segment replay, and the head commit. The
-    // head commit object is not read here: nothing reads a parent yet.
+    // Restore the snapshot list from segment replay, and attach the head
+    // commit and the registry (`check_head` read the head commit).
     meta.set_snapshots(state.snapshots);
     let node_id = node_of(opened.header.as_ref())?;
     meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry });
@@ -221,10 +222,52 @@ pub fn load_store_read_only_with(
     let io = Arc::new(Mutex::new(node_io));
     let mut meta = DictMetadataStore::load_from_root(io.clone(), &root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
+    check_head(&io, &head, &state.registry)?;
     meta.set_snapshots(state.snapshots);
     let node_id = node_of(header::check(store_path, header::Want::Read)?.header.as_ref())?;
     meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry });
     Ok((meta, io))
+}
+
+/// The checks of a head at load (CMT-03), shared by both loaders: the head
+/// commit decodes (`read_commit(head.commit)`), its tree
+/// is the root of the `RootUpdate`, and the owner ref names this commit. Only
+/// the head commit is read: a parent is weak, and one that is gone does not
+/// stop a mount.
+fn check_head(
+    io: &Arc<Mutex<StoreIo>>,
+    head: &metadata::segment::Head,
+    registry: &metadata::registry::Registry,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cs = Arc::clone(io.lock().unwrap().store());
+    let mut reader = metadata::store_io::NodeReader(cs);
+    let commit = metadata::commit::read_commit(&mut reader, &head.commit)
+        .map_err(|e| format!("the head commit {} cannot be read: {e}", head.commit.to_hex()))?;
+    if commit.tree != head.root {
+        return Err(format!(
+            "the head commit {} holds tree {}, but the last root record names tree {}",
+            head.commit.to_hex(),
+            commit.tree.to_hex(),
+            head.root.to_hex()
+        )
+        .into());
+    }
+    if head.owner != metadata::registry::RefId::NIL {
+        match registry.get(&head.owner) {
+            Some(e) if e.target == head.commit => {}
+            Some(e) => {
+                return Err(format!(
+                    "the owner ref {} names commit {}, but the head commit is {}",
+                    head.owner,
+                    e.target.to_hex(),
+                    head.commit.to_hex()
+                )
+                .into())
+            }
+            None => return Err(format!("the owner ref {} is not in the registry", head.owner).into()),
+        }
+    }
+    Ok(())
 }
 
 /// The node ID of a store header: every commit object of the store carries

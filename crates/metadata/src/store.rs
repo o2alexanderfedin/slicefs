@@ -1658,6 +1658,23 @@ impl DictMetadataStore {
         self.refs.lock().head.map(|(c, _)| c)
     }
 
+    /// The GC roots of the live store: every ref of the registry and the head
+    /// commit (see `Registry::gc_roots`). The registry and the head are
+    /// copied under the `refs` lock; the commit objects are read after it is
+    /// released, so no I/O runs under the lock. An error (a registry commit
+    /// that is missing or does not decode) means no GC may run.
+    pub fn gc_roots(&self) -> Result<crate::gc::GcRoots, MetaError> {
+        let (registry, head) = {
+            let r = self.refs.lock();
+            (r.registry.clone(), r.head)
+        };
+        let mut io = self.reader();
+        let mounted = head.as_ref().map(|(c, t)| (c, t));
+        registry
+            .gc_roots(mounted, &mut io)
+            .map_err(|e| MetaError::Corrupted(format!("GC roots: {e}")))
+    }
+
     /// Commit and return the head commit key (CMT-02): when the tree did not
     /// change since the head commit, no commit object is written, the head
     /// stays and its key is returned. "Changed" is decided by the tree key,

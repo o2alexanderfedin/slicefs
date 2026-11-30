@@ -44,6 +44,10 @@ use std::fmt;
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use thiserror::Error;
 
+use crate::commit::read_commit;
+use crate::gc::GcRoots;
+use crate::store_io::NodeRead;
+
 /// The 16-byte identifier of a ref (a UUID).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RefId(pub [u8; 16]);
@@ -102,6 +106,10 @@ const FLAG_PARENT: u8 = 1;
 pub enum RegistryError {
     #[error("bad registry record: {0}")]
     Bad(String),
+    /// A ref names a commit that is missing or does not decode: the GC roots
+    /// cannot be known, so no GC may run.
+    #[error("ref {id}: its target commit {target} cannot be read: {reason}", target = target.to_hex())]
+    MissingCommit { id: RefId, target: ObjectKey, reason: String },
 }
 
 fn bad<T>(what: &str) -> Result<T, RegistryError> {
@@ -347,6 +355,33 @@ impl Registry {
         }
     }
 
+    /// The GC roots: the one root function of every GC path and of scrub
+    /// (GC-01). Each ref of every kind gives its target commit (a file root:
+    /// a commit is a file value) and the tree of that commit (a meta root).
+    /// `mounted` is the head commit and its tree, as a pair, added last.
+    /// Parents are weak: a commit's parents are never read or marked
+    /// (CMT-03). A target that is missing or does not decode is an error,
+    /// not a skipped root: a GC on a partial root set would delete live data.
+    pub fn gc_roots(
+        &self,
+        mounted: Option<(&ObjectKey, &ObjectKey)>,
+        io: &mut impl NodeRead,
+    ) -> Result<GcRoots, RegistryError> {
+        let mut roots = GcRoots::default();
+        for entry in self.refs.values() {
+            let commit = read_commit(io, &entry.target).map_err(|e| RegistryError::MissingCommit {
+                id: entry.id,
+                target: entry.target,
+                reason: e.to_string(),
+            })?;
+            roots.push_commit(entry.target, commit.tree);
+        }
+        if let Some((commit, tree)) = mounted {
+            roots.push_commit(*commit, *tree);
+        }
+        Ok(roots)
+    }
+
     /// The checkpoint bytes (the `registry` field of a `RootUpdate`).
     pub fn encode_checkpoint(&self) -> Vec<u8> {
         let mut out = vec![CHECKPOINT_VERSION];
@@ -417,6 +452,60 @@ mod tests {
             parent: parent.then(|| ObjectKey::example(100 + n as u32)),
             props: (0..props).map(|i| (format!("k{i}"), format!("value {i} ✓"))).collect(),
         }
+    }
+
+    /// Write `c` into a chunk store and give a reader over it.
+    fn store_with(commits: &[&crate::commit::Commit]) -> (tempfile::TempDir, crate::store_io::NodeReader, Vec<ObjectKey>) {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let cs = Arc::new(chunk_store::ChunkStore::open(dir.path(), chunk_store::Options::default()).unwrap());
+        let mut w = crate::store_io::NodeWriter::new(Arc::clone(&cs));
+        let keys = commits.iter().map(|c| crate::commit::write_commit(&mut w, c)).collect();
+        w.result().unwrap();
+        (dir, crate::store_io::NodeReader(cs), keys)
+    }
+
+    fn commit_of(tree: u32, parents: Vec<ObjectKey>) -> crate::commit::Commit {
+        crate::commit::Commit { tree: ObjectKey::example(tree), parents, time: 1, node: [0; 16], message: None }
+    }
+
+    fn put(reg: &mut Registry, n: u8, kind: RefKind, target: ObjectKey) {
+        reg.apply_put(RefEntry { target, ..entry(n, kind, false, 0) });
+    }
+
+    /// One tag, one pin and one branch, two of them on one commit, and a
+    /// mounted head: each commit and each tree once, in ref order, and the
+    /// parents (not in the store at all) are never read.
+    #[test]
+    fn gc_roots_name_each_commit_and_tree_once_and_never_read_parents() {
+        let gone = ObjectKey::example(900);
+        let (c1, c2, c3) = (commit_of(1, vec![gone]), commit_of(2, vec![gone]), commit_of(3, vec![gone]));
+        let (_dir, mut io, keys) = store_with(&[&c1, &c2, &c3]);
+        let mut reg = Registry::new();
+        put(&mut reg, 1, RefKind::Tag, keys[0]);
+        put(&mut reg, 2, RefKind::Pin, keys[1]);
+        put(&mut reg, 3, RefKind::Branch, keys[1]);
+        let roots = reg.gc_roots(Some((&keys[2], &ObjectKey::example(3))), &mut io).unwrap();
+        assert_eq!(roots.file_roots, keys);
+        assert_eq!(roots.meta_roots, [1, 2, 3].map(ObjectKey::example));
+    }
+
+    #[test]
+    fn gc_roots_refuse_a_missing_or_undecodable_target() {
+        let c1 = commit_of(1, vec![]);
+        let (_dir, mut io, keys) = store_with(&[&c1]);
+        let mut reg = Registry::new();
+        put(&mut reg, 1, RefKind::Tag, keys[0]);
+        put(&mut reg, 2, RefKind::Tag, ObjectKey::example(777));
+        let e = reg.gc_roots(None, &mut io).unwrap_err();
+        assert!(matches!(&e, RegistryError::MissingCommit { id, .. } if *id == RefId([2; 16])), "{e}");
+        assert!(e.to_string().contains(&RefId([2; 16]).to_string()), "{e}");
+
+        // A node that is not a commit.
+        let not_a_commit = crate::store_io::put_value(io.0.as_ref(), b"not a commit").unwrap();
+        let mut reg = Registry::new();
+        put(&mut reg, 3, RefKind::Pin, not_a_commit);
+        assert!(matches!(reg.gc_roots(None, &mut io), Err(RegistryError::MissingCommit { .. })));
     }
 
     #[test]

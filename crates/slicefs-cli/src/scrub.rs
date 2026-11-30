@@ -10,11 +10,13 @@
 //!
 //! ## How the check works
 //!
-//! 1. Root nodes: each root (the live root and each snapshot) is read with
+//! 1. Root nodes: the live root is read with
 //!    `get_node`. A failure names its cause: missing, damaged, unknown
 //!    hash, or I/O.
 //! 2. Verify pass (`metadata::gc::scrub_objects`, the walk of the GC
-//!    mark): the file values of every root go through one external sorter,
+//!    mark, over the roots of `StoreState::gc_roots`: the commit and the
+//!    tree of every ref and of the head): the file values of every root,
+//!    the commit objects among them, go through one external sorter,
 //!    the object IDs of their walks (manifest nodes and chunks) through a
 //!    second one, and each unique object is read once. The read checks the
 //!    record CRC and the hash that the tag of the ID names (objects of an
@@ -23,8 +25,7 @@
 //!    or a bad map tree and goes on. Each object that a read refuses goes
 //!    to the bad set.
 //! 3. Path pass, only when step 2 found damage: a depth-first walk of the
-//!    directories of each root (the live root, then each snapshot in
-//!    version order). For each entry that is not a directory, the objects
+//!    directories of the live root. For each entry that is not a directory, the objects
 //!    of its manifest and of its contents are tested against the bad set,
 //!    and each bad object that the entry uses gets its path. The spilled
 //!    xattr values of each inode that the walk reaches are tested too (the
@@ -64,7 +65,7 @@ use std::sync::{Arc, Mutex};
 
 use chunk_store::{ChunkStore, ObjectId};
 use metadata::gc::{scrub_objects, ScrubFind};
-use metadata::segment::load_store_from_segments;
+use metadata::segment::scan_store;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::{to_id, NodeRead, StoreIo};
 use serde::Serialize;
@@ -114,7 +115,7 @@ const CAPS: Caps = Caps { bad: BAD_CAP, paths: PATH_CAP, errors: ERROR_CAP, dept
 #[derive(Debug, Serialize)]
 pub struct ScrubReport {
     pub roots_verified: usize,
-    /// The roots (the live root and the snapshots) with at least one find:
+    /// The roots (the live root) with at least one find:
     /// a root node that cannot be read, a walk of that root that stopped,
     /// or a damaged path under it.
     pub corrupted_roots: usize,
@@ -391,23 +392,25 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
     crate::header::check(store_path, crate::header::Want::Read)?;
     let segs_dir = store_path.join("segments");
 
-    // Load last committed root + all snapshot roots from segment replay.
-    let (root_opt, mut snapshots) = load_store_from_segments(&segs_dir)
-        .map_err(|e| format!("failed to load segments: {}", e))?;
-    snapshots.sort_by_key(|s| s.version);
+    // Replay the segments: the head and the registry. A registry that did
+    // not load whole means scrub cannot run.
+    let state = scan_store(&segs_dir).map_err(|e| format!("failed to load segments: {}", e))?;
+    let root_opt = state.head.as_ref().map(|h| h.root);
 
     let mut io = crate::content::store_io_read_only(store_path)?;
     let mut roots_verified = 0usize;
     let mut findings = Findings::new(caps);
 
-    // All roots to verify: the live root, then the snapshot roots in
-    // version order.
+    // The objects to verify come from the one root function: the commit and
+    // the tree of every ref, and of the head. A ref commit that is missing
+    // or does not decode stops the scrub with that error.
+    let gc_roots = state.gc_roots(&mut io).map_err(|e| format!("scrub could not run: {e}"))?;
+
+    // The roots of the path pass and of the report: the live root (a report
+    // for each ref is Phase 36).
     let mut roots: Vec<(RootLabel, ObjectKey)> = Vec::new();
     if let Some(root) = root_opt {
         roots.push((LIVE, root));
-    }
-    for snap in &snapshots {
-        roots.push((RootLabel { root: "snapshot", version: Some(snap.version) }, snap.root));
     }
     // The roots with a find (`corrupted_roots`).
     let mut bad_root = vec![false; roots.len()];
@@ -426,9 +429,8 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
 
     // Step 2: the verify pass, every object of every root once.
     let cs = Arc::clone(io.store());
-    let keys: Vec<ObjectKey> = roots.iter().map(|(_, k)| *k).collect();
     let mut walks = 0usize;
-    let counts = scrub_objects(&cs, &keys, &mut |find| match find {
+    let counts = scrub_objects(&cs, &gc_roots, &mut |find| match find {
         ScrubFind::Bad { id, error } => findings.add_bad(id, &error),
         ScrubFind::Walk { key, error } => {
             walks += 1;
@@ -1000,7 +1002,7 @@ mod tests {
         use metadata::wal::create_wal;
         let io = Arc::new(Mutex::new(crate::content::store_io(store).unwrap()));
         let cs = Arc::clone(io.lock().unwrap().store());
-        let (root, _) = load_store_from_segments(&store.join("segments")).unwrap();
+        let root = scan_store(&store.join("segments")).unwrap().head.map(|h| h.root);
         let mut meta = match root {
             Some(r) => DictMetadataStore::load_from_root(io, &r).unwrap(),
             None => DictMetadataStore::new(io),
@@ -1045,7 +1047,7 @@ mod tests {
     /// The live root and a read-only metadata store on it.
     fn live_meta(store: &Path) -> (Arc<ChunkStore>, ObjectKey, DictMetadataStore) {
         let cs = crate::content::open_read_only(store).unwrap();
-        let (root, _) = load_store_from_segments(&store.join("segments")).unwrap();
+        let root = scan_store(&store.join("segments")).unwrap().head.map(|h| h.root);
         let root = root.unwrap();
         let io = Arc::new(Mutex::new(StoreIo::new(store, Arc::clone(&cs))));
         let meta = DictMetadataStore::load_from_root(io, &root).unwrap();

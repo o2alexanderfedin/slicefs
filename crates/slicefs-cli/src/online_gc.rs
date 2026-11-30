@@ -46,6 +46,8 @@ use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use slicefs_traits::key::ObjectKey;
+
 use crate::filesystem::SliceFsFilesystem;
 use crate::stop::StopSignal;
 use crate::gc_pacing::{self, FreeRatio, Mode, RealClock, WritePacer};
@@ -214,6 +216,20 @@ fn gc_due(interval: Duration, since_last: Duration, last_took: Duration, mode: M
     since_last >= interval.max(duty)
 }
 
+/// Whether nothing changed since the last GC (PITFALLS P12): the tree root is
+/// the same, nothing is waiting to be committed, and the registry epoch is the
+/// same, so a deleted or moved ref is never hidden by the skip. `last_root`
+/// is `None` before the first GC.
+pub fn is_unchanged(
+    last_root: Option<ObjectKey>,
+    last_epoch: u64,
+    root: Option<ObjectKey>,
+    epoch: u64,
+    uncommitted: bool,
+) -> bool {
+    last_root.is_some() && root == last_root && epoch == last_epoch && !uncommitted
+}
+
 /// Whether the GC thread skips a GC that is due. The mark is a Bloom filter
 /// with a new random salt for each GC (#113), so a GC can keep a few dead
 /// objects (false positives), and the store cannot tell which. Thus after a
@@ -254,6 +270,7 @@ pub fn spawn_online_gc_with(
             let mut last = Instant::now();
             let mut last_took = Duration::ZERO;
             let mut last_root = None;
+            let mut last_epoch = 0u64;
             // The last GC ran on a tree that did not change since the GC
             // before it (see `skip_due_gc`).
             let mut rechecked = false;
@@ -277,9 +294,13 @@ pub fn spawn_online_gc_with(
                 let Some(fs) = fs.upgrade() else { break };
                 // (With --commit-interval 0 only the GC commits, so also look
                 // at changes that are not committed yet.)
-                let unchanged = last_root.is_some()
-                    && fs.meta().current_root() == last_root
-                    && !fs.meta().has_uncommitted_changes();
+                let unchanged = is_unchanged(
+                    last_root,
+                    last_epoch,
+                    fs.meta().current_root(),
+                    fs.meta().registry_epoch(),
+                    fs.meta().has_uncommitted_changes(),
+                );
                 if !requested && skip_due_gc(unchanged, rechecked) {
                     last = Instant::now();
                     continue;
@@ -292,6 +313,7 @@ pub fn spawn_online_gc_with(
                 history = history.after(ran);
                 last_took = t.elapsed().saturating_sub(waited);
                 last_root = fs.meta().current_root();
+                last_epoch = fs.meta().registry_epoch();
                 drop(fs);
                 last = Instant::now();
                 eprintln!("[slicefs-gc] {outcome}");
@@ -356,6 +378,17 @@ mod tests {
         assert!(skip_due_gc(true, true));
         // A new change ends the skip.
         assert!(!skip_due_gc(false, true));
+    }
+
+    #[test]
+    fn a_ref_change_alone_ends_the_skip() {
+        let root = Some(ObjectKey::example(1));
+        assert!(is_unchanged(root, 4, root, 4, false));
+        // Only the registry epoch differs (a ref was deleted or put).
+        assert!(!is_unchanged(root, 4, root, 5, false));
+        assert!(!is_unchanged(root, 4, Some(ObjectKey::example(2)), 4, false));
+        assert!(!is_unchanged(root, 4, root, 4, true));
+        assert!(!is_unchanged(None, 0, None, 0, false));
     }
 
     const MIB: u64 = 1024 * 1024;

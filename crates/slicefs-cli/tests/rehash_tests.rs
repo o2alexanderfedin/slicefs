@@ -916,3 +916,30 @@ fn a_rehash_moves_a_ref_to_the_new_head_commit() {
     assert_eq!(after.registry.len(), 1);
     assert_eq!(after.registry.get(&id).unwrap().target, new_head.commit);
 }
+
+/// GC-01: the GC of a rehash keeps the new head commit; its tree is the head
+/// root, it carries the node of the header, and a mount passes the head check.
+#[test]
+fn a_rehash_keeps_the_new_head_commit_and_a_mount_accepts_it() {
+    use metadata::commit::read_commit;
+    use metadata::segment::scan_store;
+    use metadata::store_io::NodeReader;
+
+    let dir = seeded_store();
+    let store = dir.path().join("store");
+    let old = scan_store(&store.join("segments")).unwrap().head.unwrap();
+    rehash(&store, "sha256", false);
+    let head = scan_store(&store.join("segments")).unwrap().head.unwrap();
+    assert_ne!(head.commit, old.commit);
+
+    let io = content::store_io_read_only(&store).unwrap();
+    let mut reader = NodeReader(Arc::clone(io.store()));
+    let commit = read_commit(&mut reader, &head.commit).expect("the head commit survives the rehash GC");
+    assert_eq!(commit.tree, head.root);
+    assert_eq!(commit.node, node(&store));
+    assert_eq!(commit.parents, vec![old.commit], "the parent is named, though its object is gone");
+    assert!(read_commit(&mut reader, &old.commit).is_err(), "the old head commit is not a root: GC freed it");
+    drop(io);
+
+    let (_meta, _io, _locks) = slicefs_cli::mount::load_store(&store, WalConfig::PerOp, None).expect("mount passes the head check");
+}

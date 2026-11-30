@@ -151,9 +151,11 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     // of the header goes to the trees that the rewrite builds, so they are
     // the trees a writer of this store makes.
     let mut tree_salt = None;
+    let mut node = [0u8; 16];
     if let Some(h) = header::check(store, Want::Read)?.header {
         header::decide(store, &h, Want::Write)?;
         tree_salt = h.boundary_salt();
+        node = h.node().unwrap_or([0; 16]);
     }
     // A recorded write hash that this build does not know: refused here,
     // before any write (a later step reads it too).
@@ -184,7 +186,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     // Steps 3 to 7. An error that is not a test-hook stop (a crash leaves
     // its files) removes the temp files of the run, best effort: the error
     // of the run is the one returned.
-    let r = rewrite_and_switch(args, target, &old, &head, state.registry, tree_salt, progress);
+    let r = rewrite_and_switch(args, target, &old, &head, state.registry, tree_salt, node, progress);
     if let Err(e) = &r
         && !e.is::<HookStop>()
     {
@@ -210,6 +212,7 @@ fn rewrite_and_switch(
     head: &Head,
     mut registry: Registry,
     tree_salt: Option<[u8; 32]>,
+    node: [u8; 16],
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, Error> {
     let store = args.store;
@@ -244,7 +247,7 @@ fn rewrite_and_switch(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let commit = Commit { tree: new.current, parents: vec![head.commit], time, node: [0; 16], message: None };
+        let commit = Commit { tree: new.current, parents: vec![head.commit], time, node, message: None };
         let mut w = NodeWriter::new(Arc::clone(&cs));
         let key = write_commit(&mut w, &commit);
         w.result().map_err(|e| before_switch(format!("commit object write failed: {e}")))?;
@@ -285,7 +288,15 @@ fn rewrite_and_switch(
     // removed first, so the GC has their space for its own temp files.
     content::remove_rehash_tmp(store)?;
     progress("rehash: gc");
-    let roots: Vec<_> = std::iter::once(new.current).chain(new.snapshots.iter().map(|s| s.root)).collect();
+    // The roots come from the rewritten state: the registry (its head
+    // commit remapped above) and the new head. Every ref's commit is read
+    // through the store, and a missing one stops the GC.
+    let roots = {
+        let mut io = metadata::store_io::NodeReader(Arc::clone(&cs));
+        registry
+            .gc_roots(Some((&state.commit, &state.root)), &mut io)
+            .map_err(|e| format!("rehash: GC refused: {e}"))?
+    };
     let freed = gc::gc_on_open_store(&cs, &roots, true)?;
     hook(args, Step::GcDone)?;
 

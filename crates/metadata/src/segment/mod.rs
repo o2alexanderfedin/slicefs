@@ -47,7 +47,7 @@ pub(crate) const SNAPSHOT_NAME_LEN: usize = SNAPSHOT_CREATED_AT + 8;
 pub(crate) const SNAPSHOT_MIN: usize = SNAPSHOT_NAME_LEN + 4;
 use thiserror::Error;
 
-use crate::registry::{RefEntry, RefId, Registry};
+use crate::registry::{RefEntry, RefId, Registry, RegistryError};
 use crate::snapshot::SnapshotEntry;
 
 /// Errors returned by segment-level operations.
@@ -127,6 +127,16 @@ pub struct StoreState {
     pub snapshots: Vec<SnapshotEntry>,
     /// Where the write log is.
     pub log: WriteLog,
+}
+
+impl StoreState {
+    /// The GC roots of this state: every ref of the registry and the head
+    /// (see `Registry::gc_roots`). Offline GC and scrub call this. A state
+    /// with no head gives the roots of the registry alone.
+    pub fn gc_roots(&self, io: &mut impl crate::store_io::NodeRead) -> Result<crate::gc::GcRoots, RegistryError> {
+        let mounted = self.head.as_ref().map(|h| (&h.commit, &h.root));
+        self.registry.gc_roots(mounted, io)
+    }
 }
 
 /// The one replay of the segments of `segments_dir`: the head (the last

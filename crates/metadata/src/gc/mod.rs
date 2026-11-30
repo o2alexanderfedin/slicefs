@@ -22,8 +22,30 @@ use slicefs_traits::metadata::MetaError;
 use crate::store::{for_each_referenced, for_each_referenced_lenient, referenced_estimate, Ref};
 use crate::store_io::{to_id, NodeReader};
 
+/// The roots of a GC or a scrub (GC-01): one list of metadata roots (the tree
+/// of each commit that a ref or the mounted head names) and one of file roots
+/// (the commit objects themselves, which are file values). The only source is
+/// `Registry::gc_roots`; a commit's parents are not in either list (CMT-03).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GcRoots {
+    pub meta_roots: Vec<ObjectKey>,
+    pub file_roots: Vec<ObjectKey>,
+}
+
+impl GcRoots {
+    /// Add a commit and its tree; a key that is already in its list stays once.
+    pub fn push_commit(&mut self, commit: ObjectKey, tree: ObjectKey) {
+        if !self.file_roots.contains(&commit) {
+            self.file_roots.push(commit);
+        }
+        if !self.meta_roots.contains(&tree) {
+            self.meta_roots.push(tree);
+        }
+    }
+}
+
 /// The GC mark: every chunk-store object that the metadata roots
-/// `meta_roots` (the current root and each snapshot) reach, through their
+/// `meta_roots` (the trees of the commits that refs name) reach, through their
 /// nodes and file content, and the objects of the file contents
 /// `file_roots` (open write handles). `Ok(None)` if `stop` was set first.
 ///
@@ -392,8 +414,8 @@ pub struct ScrubCounts {
 }
 
 /// The verify pass of `slicefs scrub`: read each object that `roots` (the
-/// live root and the snapshot roots) reach once, and give each object that
-/// a read refuses, and each walk that stops, to `found`.
+/// trees and the commit objects of the registry roots) reach once, and give
+/// each object that a read refuses, and each walk that stops, to `found`.
 ///
 /// 1. The walk of each root (`for_each_referenced_lenient`, as the GC mark): the
 ///    file values go to a key sorter. The nodes of the map trees are read
@@ -418,13 +440,17 @@ pub struct ScrubCounts {
 /// first error.
 pub fn scrub_objects(
     cs: &Arc<ChunkStore>,
-    roots: &[ObjectKey],
+    roots: &GcRoots,
     found: &mut dyn FnMut(ScrubFind),
 ) -> Result<ScrubCounts, MetaError> {
     let mut counts = ScrubCounts::default();
     let mut keys = cs.gc_sorter::<KEY_BYTES>("scrub-keys").map_err(tmp_err)?;
+    // The commit objects are file values: they go through the same sorter.
+    for k in &roots.file_roots {
+        keys.push(k.0).map_err(MetaError::Io)?;
+    }
     let mut io = NodeReader(Arc::clone(cs));
-    for root in roots {
+    for root in &roots.meta_roots {
         // A sorter error ends the walk: `bad` returns it while it is set.
         let sort_err = std::cell::RefCell::new(None);
         let walked = for_each_referenced_lenient(
@@ -858,7 +884,8 @@ mod tests {
 
     fn scrub_all(cs: &Arc<ChunkStore>, roots: &[ObjectKey]) -> (ScrubCounts, Vec<ScrubFind>) {
         let mut finds = Vec::new();
-        let counts = scrub_objects(cs, roots, &mut |f| finds.push(f)).unwrap();
+        let gc_roots = GcRoots { meta_roots: roots.to_vec(), file_roots: Vec::new() };
+        let counts = scrub_objects(cs, &gc_roots, &mut |f| finds.push(f)).unwrap();
         (counts, finds)
     }
 
@@ -984,7 +1011,8 @@ mod tests {
         };
         let cs = Arc::new(ChunkStore::open(dir.path(), opts).unwrap());
         let mut finds = Vec::new();
-        let r = scrub_objects(&cs, &roots, &mut |f| finds.push(f));
+        let gc_roots = GcRoots { meta_roots: roots.to_vec(), file_roots: Vec::new() };
+        let r = scrub_objects(&cs, &gc_roots, &mut |f| finds.push(f));
         assert!(r.is_err(), "{r:?}");
         assert!(finds.is_empty(), "{finds:?}");
         assert!(file.is_file(), "the file is left as it was");

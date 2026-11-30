@@ -2439,19 +2439,21 @@ impl SliceFsFilesystem {
             Ok(root)
         });
         drop(gate);
-        let root = match committed {
-            Ok(root) => root,
+        if let Err(e) = committed {
+            self.content.gc_abort();
+            return Err((false, format!("GC start: commit failed: {e}")));
+        }
+        // The roots come from the registry and the head, nowhere else
+        // (GC-01). A registry commit that cannot be read stops the GC.
+        let roots = match self.meta.gc_roots() {
+            Ok(r) => r,
             Err(e) => {
                 self.content.gc_abort();
-                return Err((false, format!("GC start: commit failed: {e}")));
+                return Err((false, format!("GC start: registry roots: {e}")));
             }
         };
-        let mut meta_roots = vec![root];
-        for r in self.meta.snapshot_roots() {
-            if !meta_roots.contains(&r) {
-                meta_roots.push(r);
-            }
-        }
+        let meta_roots = roots.meta_roots;
+        file_roots.extend(roots.file_roots);
         Ok((metadata::gc::OnlineGc::new(Arc::clone(&self.content), meta_roots, file_roots), boundary))
     }
 
