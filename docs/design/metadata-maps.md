@@ -57,7 +57,8 @@ edits since the last flush or commit.
    `next_ino` and the counts, then under the apply lock installs each new
    root and settles the overlays.
 5. The chunk store is synced, the file content (pre-root sync) is synced,
-   and the root is logged (`RootUpdate`).
+   and the root is logged in the `RootUpdate`, together with its commit
+   and the registry checkpoint.
 
 Failure rules:
 
@@ -102,27 +103,31 @@ and not atomic.
 
 ## GC mark
 
-The mark walks each tree of the live root and of each snapshot root with a
+The mark walks each tree of the head and of every ref target (the tree of
+the commit that the ref names) with a
 stack of one node path per tree. The node IDs of a tree go straight to the
 live set. The leaves give the values they refer to: the manifests of
 `manifest_data` and the content they list, and the spilled values of
 `xattr_data`. These keys go to an external sorter (a key that many roots
 give is expanded once), and each sorted key is then expanded to its
-objects. The leaf keys of `refcounts` are not live references. Every snapshot root is walked in full:
-N snapshots cost up to N times the node count of one root. This cost is
-accepted; skipping shared subtrees is later work.
+objects. The leaf keys of `refcounts` are not live references. Every root is walked in full:
+N distinct trees cost up to N times the node count of one tree. Many refs
+on one commit give one root. A commit's parents are never read, so the
+length of the history does not add to the cost. This cost is accepted;
+skipping shared subtrees is later work.
 
 Measured in plan 26-11 (debug build, macOS):
 
 | Measure | Value |
 |---------|-------|
 | Tree nodes the mark visits, 3,000 files, 1 root | 89 |
-| Same store, 1 root and 3 snapshots that share almost all nodes | 356 (95 distinct) |
+| Same store, 4 roots that share almost all nodes (measured in 26-11) | 356 (95 distinct) |
 | Peak heap of a full mark, 50,000 files | 2,086,967 bytes |
 | Peak heap of a full mark, 200,000 files | 2,641,095 bytes |
 
 The walk of 4 roots visits 4 x the nodes of one root, although they have
-only 6 more distinct nodes (`snapshot_roots_cost_one_walk_each`). This
+only 6 more distinct nodes (`tag_roots_cost_one_walk_each` pins the same
+rule for two roots). This
 full walk per root is the accepted limit. The peak heap is measured with
 sort chunks of 4,096 keys, so the keys of both stores spill to temp files
 (`gc_prolly_memory_tests`): 4 x the map adds about 0.55 MB, not the map.
@@ -182,7 +187,7 @@ The full report, with the method, the tables, the boundary rule and the
 crate survey: [Prolly trees for the metadata maps](../research/prolly-trees.md).
 
 What adoption would change: the root record, all five maps, the GC mark,
-rehash, snapshots and the format number (a store format change).
+rehash, refs and the format number (a store format change).
 
 Owner questions (one-way doors; Q-2 and Q-3 are answered):
 

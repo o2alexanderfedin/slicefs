@@ -56,6 +56,29 @@ part of setattr. Plus the existing RootUpdate and the registry records (RefPut, 
 Open and release are not logged: replay keeps one internal write handle per
 inode while it re-runs writes, and finalizes all of them at the end.
 
+## Segment records (format 9)
+
+| Type | Name | Payload |
+|---|---|---|
+| 0x02 | RootUpdate | owner ref ID, head commit key, tree root key, registry checkpoint |
+| 0x04 | Cut | the segment and record count that a commit cut |
+| 0x05 | RefPut | one registry entry |
+| 0x06 | RefDel | the ID of the removed ref |
+| 0x10 | Op | one request (the opaque bytes of the write log) |
+| 0xFF | EOF | none |
+
+Type 0x03 (the old snapshot record) is retired. It is an unknown type like any
+other, so a record of that type with a good CRC is a hard error and the store
+is refused; it is never skipped.
+
+The seed of a rotation is one `RootUpdate`: the head commit, the tree root
+and the whole registry checkpoint. A commit writes it into a new segment and
+deletes the older segments, so every seed holds the whole registry.
+`RefPut` and `RefDel` are synced on their own, under every `--wal` mode,
+and a replay applies the ones after the last checkpoint on top of it. A
+later `RootUpdate` replaces the whole registry. The segment compactor is
+gone: a commit keeps the log at one segment, so no tool compacts segments.
+
 ## Replay
 
 1. Load the last root.
@@ -490,10 +513,9 @@ Phase 28 are in `.planning/phases/28-crash-and-soak-tests/runs/crash/`
    assert the inode. `open` with `O_TRUNC` is a truncate record. Unlink of an
    open file: later writes to it are skipped on replay. Append a record only
    after the apply succeeded; no logging during replay.
-3. Existing code that loses records: `compact_segment` keeps only RootUpdate
-   and the registry records (offline `slicefs gc` runs it on every segment); every caller
-   of `load_store_from_segments` (gc, stats, scrub) must replay
-   first or refuse.
+3. Every caller of `load_store_from_segments` (gc, stats, scrub) must replay
+   first or refuse. (A segment compactor that once kept only RootUpdate and
+   the registry records is gone.)
 4. Tests to add: differential (live state against replayed state, with times,
    over random sequences incl. two handles on one inode, O_TRUNC, unlink while
    open, rename over, out-of-order and sparse writes); sync order (cut the
@@ -507,8 +529,7 @@ Done on `feat/write-log`:
 - Segment frame v2: seq + CRC32C per record; the reader stops at a torn tail.
 - `WalEntry::Op` / `SegmentEntry::Op` (opaque bytes, type 0x10);
   `load_store_with_log` returns the op records after the last RootUpdate;
-  `DictMetadataStore::log_op`; PerOp syncs only non-Op records;
-  `compact_segment` keeps Op records.
+  `DictMetadataStore::log_op`; PerOp syncs only non-Op records.
 
 Next:
 1. `slicefs-cli/src/oplog.rs`: `Op` enum (create, mkdir, mknod, symlink,
@@ -525,7 +546,7 @@ Next:
    commit timer then needs `Weak<SliceFsFilesystem>`.
 4. Rotation at commit: RootUpdate (with the registry checkpoint) into a new segment,
    sync, delete older segments (the log is one segment: root, registry,
-   ops). Then `compact_segment` never sees dead op records.
+   ops). So no dead op records stay on disk.
 5. Tests: differential (live state against replayed state), kill -9 with
    `--commit-interval 0` in the Linux harness, sync order, torn tail.
 
