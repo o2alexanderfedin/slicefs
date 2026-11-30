@@ -2,12 +2,22 @@
 //! object is listed with the paths of the files that use it, in text and
 //! in JSON, and the exit status tells clean (0) from damage (1).
 
+mod common;
+
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use chunk_store::{ObjectHasher, ObjectId};
+use metadata::registry::{RefEntry, RefId, RefKind};
+use metadata::store_io::get_value;
+use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::content;
+use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::seed::run_seed;
+use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
 
 /// `n` bytes from `seed` (no two chunks of one file are the same).
@@ -201,4 +211,103 @@ fn scrub_help_has_the_exit_status_block() {
     let short = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "{short}");
     assert!(short.contains(slicefs_cli::cli::SCRUB_EXIT_HELP), "{short}");
+}
+
+/// Open the store as a mount does (attached to its default branch), with a
+/// write log per operation.
+fn open_fs(store: &Path) -> SliceFsFilesystem {
+    let next = std::fs::read_dir(store.join("segments"))
+        .unwrap()
+        .filter_map(|e| {
+            let n = e.ok()?.file_name().to_string_lossy().to_string();
+            n.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok()
+        })
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
+    let mut meta = common::load_attached(store, io.clone());
+    meta.set_wal(create_wal(WalConfig::PerOp, store, next).unwrap());
+    SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()))
+}
+
+fn close_fs(fs: SliceFsFilesystem) {
+    fs.meta().commit().unwrap();
+    fs.meta().shutdown_wal().unwrap();
+    fs.content().close().unwrap();
+}
+
+fn write_file(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
+    let (ino, fh) = fs.test_create(1, name, 0o644, 0, 0, 0).unwrap();
+    fs.test_write(fh, 0, bytes).unwrap();
+    fs.test_release(ino, fh).unwrap();
+}
+
+/// A store whose seed holds `big.bin` (the bytes `big`).
+fn seeded_with_big(big: &[u8]) -> (TempDir, std::path::PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("big.bin"), big).unwrap();
+    let store = dir.path().join("store");
+    run_seed(&store, &src, None).unwrap();
+    (dir, store)
+}
+
+/// CMT-03: a parent commit that GC removed is pruned, not damage. Scrub
+/// never reads parents, so it finds nothing and exits 0.
+#[test]
+fn a_pruned_parent_gives_no_scrub_finding() {
+    let (_dir, store) = seeded_with_big(&data(51, 128 << 10));
+    let fs = open_fs(&store);
+    write_file(&fs, "one.txt", b"first change");
+    let parent = fs.meta().commit_head().unwrap();
+    write_file(&fs, "two.txt", b"second change");
+    let head = fs.meta().commit_head().unwrap();
+    assert_ne!(head, parent);
+    fs.gc_online(&AtomicBool::new(false)).unwrap().expect("not stopped");
+    assert!(get_value(fs.content(), &parent).is_err(), "the parent commit is gone after the GC");
+    assert!(get_value(fs.content(), &head).is_ok(), "the head commit stays");
+    close_fs(fs);
+
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(v["bad_objects"], 0, "{stdout}");
+    assert_eq!(v["damaged"], serde_json::json!([]), "{stdout}");
+}
+
+/// GC-01: scrub takes its roots from `gc_roots`, so a tree that only a tag
+/// reaches is verified: a damaged chunk of a file that only the tag still
+/// holds is found.
+#[test]
+fn a_tag_only_chunk_is_scrubbed() {
+    let big = data(52, 256 << 10);
+    let (_dir, store) = seeded_with_big(&big);
+    let fs = open_fs(&store);
+    let tag = RefEntry {
+        id: RefId::new_v7(1_700_000_000_000, [7; 10]),
+        kind: RefKind::Tag,
+        target: fs.meta().head_commit().unwrap(),
+        created_at: 1_700_000_000,
+        parent: None,
+        props: BTreeMap::from([("name".to_owned(), "v1".to_owned())]),
+    };
+    fs.meta().put_ref(tag).unwrap();
+    fs.simulate_unlink(1, "big.bin").unwrap();
+    write_file(&fs, "other.bin", &data(53, 4 << 10));
+    close_fs(fs);
+
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "clean before the damage: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+
+    damage_largest_chunk(&store, &big);
+
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(v["bad_objects"], 1, "{stdout}");
 }
