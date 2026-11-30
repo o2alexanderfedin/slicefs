@@ -44,7 +44,7 @@ use std::fmt;
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use thiserror::Error;
 
-use crate::commit::read_commit;
+use crate::commit::{read_commit, CommitError};
 use crate::gc::GcRoots;
 use crate::store_io::NodeRead;
 
@@ -383,14 +383,45 @@ impl Registry {
         mounted: Option<(&ObjectKey, &ObjectKey)>,
         io: &mut impl NodeRead,
     ) -> Result<GcRoots, RegistryError> {
+        self.collect_roots(mounted, io, |entry, e| {
+            Err(RegistryError::MissingCommit { id: entry.id, target: entry.target, reason: e.to_string() })
+        })
+    }
+
+    /// [`gc_roots`](Self::gc_roots) for scrub, which reports damage and
+    /// goes on: a target that is missing or does not decode goes to
+    /// `unreadable` and gives no root; the other refs still do. Never for a
+    /// GC: a GC on a partial root set would delete live data.
+    pub fn gc_roots_lenient(
+        &self,
+        mounted: Option<(&ObjectKey, &ObjectKey)>,
+        io: &mut impl NodeRead,
+        mut unreadable: impl FnMut(&RefEntry, CommitError),
+    ) -> GcRoots {
+        let roots = self.collect_roots(mounted, io, |entry, e| {
+            unreadable(entry, e);
+            Ok::<(), std::convert::Infallible>(())
+        });
+        match roots {
+            Ok(r) => r,
+            Err(never) => match never {},
+        }
+    }
+
+    /// The roots of both: `bad` decides what a target that cannot be read as
+    /// a commit does.
+    fn collect_roots<E>(
+        &self,
+        mounted: Option<(&ObjectKey, &ObjectKey)>,
+        io: &mut impl NodeRead,
+        mut bad: impl FnMut(&RefEntry, CommitError) -> Result<(), E>,
+    ) -> Result<GcRoots, E> {
         let mut roots = GcRoots::default();
         for entry in self.refs.values() {
-            let commit = read_commit(io, &entry.target).map_err(|e| RegistryError::MissingCommit {
-                id: entry.id,
-                target: entry.target,
-                reason: e.to_string(),
-            })?;
-            roots.push_commit(entry.target, commit.tree);
+            match read_commit(io, &entry.target) {
+                Ok(commit) => roots.push_commit(entry.target, commit.tree),
+                Err(e) => bad(entry, e)?,
+            }
         }
         if let Some((commit, tree)) = mounted {
             roots.push_commit(*commit, *tree);

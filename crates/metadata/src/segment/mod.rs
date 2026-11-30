@@ -115,6 +115,18 @@ impl StoreState {
         let mounted = self.head.as_ref().map(|h| (&h.commit, &h.root));
         self.registry.gc_roots(mounted, io)
     }
+
+    /// [`gc_roots`](Self::gc_roots) for scrub (see
+    /// `Registry::gc_roots_lenient`): a ref whose target cannot be read as a
+    /// commit goes to `unreadable`, and the other roots are still given.
+    pub fn gc_roots_lenient(
+        &self,
+        io: &mut impl crate::store_io::NodeRead,
+        unreadable: impl FnMut(&crate::registry::RefEntry, crate::commit::CommitError),
+    ) -> crate::gc::GcRoots {
+        let mounted = self.head.as_ref().map(|h| (&h.commit, &h.root));
+        self.registry.gc_roots_lenient(mounted, io, unreadable)
+    }
 }
 
 /// The one replay of the segments of `segments_dir`: the head (the last

@@ -420,6 +420,8 @@ fn a_ref_whose_commit_is_gone_stops_the_gc_and_deletes_nothing() {
     let head = state.head.unwrap();
     let mut registry = state.registry;
     registry.apply_put(ghost);
+    // And a ref on an object that is there but is not a commit (a tree root).
+    registry.apply_put(RefEntry { id: ref_id(9), target: head.root, ..registry.get(&ref_id(8)).unwrap().clone() });
     let root = RootState { owner: head.owner, commit: head.commit, root: head.root, registry: registry.encode_checkpoint() };
     let id = next_segment(&fx.store);
     let mut w = SegmentWriter::new(&segs.join(format!("segment-{id:06}.seg")), id).unwrap();
@@ -435,7 +437,16 @@ fn a_ref_whose_commit_is_gone_stops_the_gc_and_deletes_nothing() {
     let e = gc::gc_report(&fx.store, false).unwrap_err().to_string();
     assert!(e.contains("GC refused") && e.contains(&ref_id(8).to_string()), "{e}");
     assert_eq!(listing(&fx.store.join("packs")), before, "something was deleted");
-    assert!(scrub::scrub(&fx.store, false).is_err(), "scrub cannot run on this registry");
+    // Scrub reports both refs and still checks the other roots (review WR-07).
+    let report = scrub::scrub(&fx.store, false).expect("scrub runs and reports the damage");
+    assert!(!report.is_clean());
+    assert!(report.objects_verified > 100, "the other roots were checked: {}", report.objects_verified);
+    let ghost = ObjectKey::example(4242).to_hex();
+    let found = |hex: &str| {
+        report.errors.iter().any(|e| e.contains(&hex[..16])) || report.damaged.iter().any(|d| d.object.as_deref() == Some(hex))
+    };
+    assert!(found(&ghost), "the missing commit: {:?} {:?}", report.errors, report.damaged);
+    assert!(report.errors.iter().any(|e| e.contains(&ref_id(9).to_string())), "the ref on a tree: {:?}", report.errors);
 }
 
 /// CMT-03: GC marks the commits that refs name, not their parents.

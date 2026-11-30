@@ -402,9 +402,25 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
     let mut findings = Findings::new(caps);
 
     // The objects to verify come from the one root function: the commit and
-    // the tree of every ref, and of the head. A ref commit that is missing
-    // or does not decode stops the scrub with that error.
-    let gc_roots = state.gc_roots(&mut io).map_err(|e| format!("scrub could not run: {e}"))?;
+    // the tree of every ref, and of the head. A ref commit that cannot be
+    // read is a find, and the other roots are still checked: an object that
+    // cannot be read goes to the verify pass (as the head commit does, so it
+    // is reported as a bad object); one that is there but is not a commit is
+    // an error line.
+    let mut unreadable = Vec::new();
+    let mut gc_roots = state.gc_roots_lenient(&mut io, |entry, e| unreadable.push((entry.id, entry.target, e)));
+    for (id, target, e) in unreadable {
+        match e {
+            metadata::commit::CommitError::Missing { .. } => {
+                if !gc_roots.file_roots.contains(&target) {
+                    gc_roots.file_roots.push(target);
+                }
+            }
+            metadata::commit::CommitError::Bad(_) => {
+                findings.error(format!("ref {id}: target {}: {e}", &target.to_hex()[..16]));
+            }
+        }
+    }
 
     // The roots of the path pass and of the report: the live root (a report
     // for each ref is Phase 36).
