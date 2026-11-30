@@ -99,7 +99,9 @@ changes and no object is written. The change is one synced record, so it is
 durable when the command returns.
 
 On success, the command prints `ref <id>: <key> set`. With `--json`, it
-prints `{"id": ..., "key": ..., "value": ...}`.
+prints `{"id": ..., "key": ..., "value": ...}`, where `value` is the stored
+value (`"1"` for `default`). The flag `--json` can be before or after the
+arguments.
 
 The keys have these rules:
 
@@ -123,6 +125,11 @@ the property note needs a value: root set <store> <ref> note <value>
 a property value must be at most 1024 bytes, this one is 1025 bytes
 ```
 
+If the change breaks another limit of the registry, the message is
+`ref <id>: the change is refused: <reason>`. For example, a ref can have at
+most 64 properties, and the reason is then `bad registry record: too many
+properties`.
+
 An error writes nothing.
 
 ## `slicefs root unset <store> <ref> <key>`
@@ -139,6 +146,9 @@ set a default branch again.
 
 `unset <ref> expires` removes the end time. The ref does not expire after
 that.
+
+`unset <ref> name` removes the name. The ref has no name after that, and a
+command can select it only by its ID or an ID prefix.
 
 If the ref does not have the property, the command stops and writes
 nothing:
@@ -162,7 +172,7 @@ The clone has no property of the source. It never has `default` or
 name rules of `root create`. The command does not check that the name is
 unused. A name that two refs share is ambiguous when a command selects it.
 
-After the clone, the two refs change on their own. When the owner branch of
+After the clone, the two refs change independently. When the owner branch of
 the store gets a new commit, the clone stays at the old commit.
 
 If a crash left a write log for the source, the clone takes the last
