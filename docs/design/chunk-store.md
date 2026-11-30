@@ -58,7 +58,7 @@ them.
 | Kind | Content | Made by |
 |---|---|---|
 | chunk | file data, one FastCDC chunk | file writes |
-| node | serialized metadata: manifest, directory, xattr, inode | commit |
+| node | serialized metadata: a tree node of a metadata map, a manifest node, a root record, a commit | commit |
 
 Both kinds are content-addressed by a tagged hash (33 bytes, type `ObjectId`).
 A chunk and a node with the same bytes are the same object; the kind is not
@@ -160,20 +160,19 @@ log, GC off, dirty limit 32 MiB. VmHWM is the peak RSS of the daemon in MiB.
   at 4 GiB and larger at 1 GiB), so the dirty limit stays 32 MiB. The cause is not
   checked (the load of the machine changed from run to run).
 
-The other metadata (directories, xattrs) keeps its current
-logical layout. Only the storage of its nodes moved from `State::push_all`
-into the chunk store (`metadata::store_io`, step 3). A node is stored like
-a file: FastCDC chunks under a manifest. The five maps (inode, directory,
-manifest, xattr, refcount) are written whole at each commit, so the chunks
-matter: after a change of one file in 5,000, the next commit stored 12 KB,
-against 1.36 MB for the first commit (`tests/node_crash_tests.rs`). Roots and
+The five metadata maps (inode, directory, manifest, xattr, refcount) are
+prolly trees (see "Metadata maps (store format 9)" in
+`docs/design/store-format.md`). A tree node is one chunk-store object, and
+a commit writes only the changed nodes. The root record is stored like a
+file (`metadata::store_io`): FastCDC chunks under a manifest. Roots and
 commits are 33-byte keys in the `RootUpdate` record and the registry records.
 
 The metadata and the file content share one `ChunkStore` instance: a commit
 syncs the active pack once, then logs the root. A directory entry key is
-BLAKE3-256 of the name (no object is stored for it). The store format
-number and the store header are in `docs/design/store-format.md` (format 8;
-a store of an older format is refused).
+the directory inode number and the name (no object is stored for it). The
+store format number and the store header are in
+`docs/design/store-format.md` (format 9; a store of an older format is
+refused).
 
 ## Object IDs and the hash
 
@@ -216,8 +215,8 @@ ObjectId = tag (1 byte) | digest (32 bytes)
   hashes. `slicefs rehash` converts a whole store to one hash (see
   "Rehash (#62)" below).
 - Keys that are not content addresses do not change with the write hash: a
-  directory entry key is always BLAKE3-256 of the name, so lookups keep
-  working for the life of the store.
+  directory entry key is the directory inode number and the name, so
+  lookups keep working for the life of the store.
 - The cut of the manifest nodes (`is_cut`) looks at the last 4 digest bytes,
   never at the tag.
 
@@ -275,19 +274,23 @@ the next `slicefs gc` or rehash run.
 
 ### Conversion
 
-- Each value (a file content, and the inode, directory and xattr nodes) is
+- Each value (a file content, and a spilled xattr value) is
   read with verified reads and streamed, in windows of 1 MiB, into a
   `FileWriter` of the store. That store is open with the target hash and
   the chunk profile of the header. Thus a file gets the key of a fresh
   write of its bytes under the target hash and the store profile. The tree
   is not translated node by node, because the manifest node cuts depend on
   the IDs (`is_cut`).
-- The key-carrying nodes are rebuilt: the manifest lists, the `u64 -> key`
-  maps, the refcount table and the root record. Each key is
-  replaced by its new key. These nodes are always rebuilt, also when they
-  have the target tag, because they can list keys of another tag.
-- Directory entry keys (BLAKE3-256 of the name) are not content addresses.
-  They are inside the copied bytes and do not change.
+- The key-carrying nodes are translated: the manifest lists and the root
+  record. Each key is replaced by its new key. These nodes are always
+  translated, also when they have the target tag, because they can list
+  keys of another tag.
+- The five map trees are rebuilt: each old tree is read in key order with
+  a cursor, each value is translated, and the entries go into a
+  `prolly::Builder` with the boundary salt of the store (see "Rehash" in
+  `docs/design/metadata-maps.md`).
+- Directory entry keys (the directory inode number and the name) and inode
+  records are not content addresses. They are copied and do not change.
 - A value whose own key and every object of its tree already have the
   target tag is kept as it is. Its nodes are read to check the tags; its
   chunks are not read.
@@ -1439,7 +1442,7 @@ down next to the strategy.
 
 ## GC
 
-Mark (`metadata::gc::live_objects`): from the roots of the registry (the
+Mark (`metadata::gc::live_objects_exact`): from the roots of the registry (the
 commit and the tree of every ref, and of the head), through the metadata
 nodes and the manifests, into one set of live `ObjectId`s: the objects of
 every node and of every file content. A commit's parents are not followed: a
@@ -1557,7 +1560,10 @@ each manifest list, each file content key, and the file roots of open
 handles) to an external sort (`ChunkStore::gc_sorter`, the sorter of the
 full GC below) in `<store>/gc-tmp`, and reads the sorted keys without
 duplicates back one at a time. For each key it adds the objects of that
-value to the mark. A second root over the same tree gives the same keys again,
+value to the mark. The tree nodes go to the mark at once, not to the sort. A
+tree node that an earlier root of the same mark has walked is skipped (a
+visited set with a cap, see "Roots and refs" in `docs/design/limits.md`).
+Past the cap, a second root over the same tree gives the same keys again,
 but they go to disk, not to RAM. The map and manifest nodes are read in
 1 MiB windows of whole entries, never whole. RAM of the walk: one sort
 buffer (4 MiB), the merge buffers (32 x 64 KiB), and two read windows.
@@ -1698,8 +1704,8 @@ The growth flattens; an exact set of the live IDs alone would add 33 bytes
 for each live object (594 KB from 12,000 to 48,000 objects). The run
 filters and fences of the index grow by about 2.7 bytes for each object
 of the index (98 KB from 12,000 to 48,000), as without GC. The metadata walk
-(`metadata::gc::mark`) still holds one key for each node and file root
-(as the normal GC does).
+(`metadata::gc::mark`) adds its visited set of tree nodes, with a fixed
+cap (as the normal GC does).
 
 ### GC pacing
 

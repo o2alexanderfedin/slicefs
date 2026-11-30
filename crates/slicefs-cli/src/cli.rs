@@ -5,11 +5,12 @@
 //! - `unmount`  — unmount a SliceFS volume
 //! - `seed`     — ingest files from a source directory into a store
 //! - `gc`       — run offline garbage collection
+//! - `rehash`   — move every object of a store to another hash
 //! - `stats`    — show store statistics (dedup ratio, block counts, etc.)
 //! - `scrub`    — check every stored object and list the files that a bad
 //!   object damages
-//! - `root`     — list the refs of a store (branches, tags, pins); more
-//!   `root` commands change them
+//! - `root`     — `root list` shows the refs of a store (branches, tags,
+//!   pins); `root create` makes a branch at an empty commit
 
 use std::path::PathBuf;
 
@@ -103,7 +104,7 @@ pub enum Cmd {
         /// change at each mount.
         #[arg(long, value_name = "SPEC", default_value = "zstd:3", value_parser = crate::content::parse_compression)]
         compression: i32,
-        /// Hash of the IDs of new objects (`blake3-256`). Default: the hash
+        /// Hash of the IDs of new objects (`blake3-256` or `sha256`). Default: the hash
         /// that the store records (blake3-256 for a new store). A new hash is
         /// recorded; objects of the old hash stay readable.
         #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]
@@ -171,7 +172,7 @@ pub enum Cmd {
         store: PathBuf,
         /// Source directory to ingest.
         source_dir: PathBuf,
-        /// Hash of the IDs of new objects (`blake3-256`). Default: the hash
+        /// Hash of the IDs of new objects (`blake3-256` or `sha256`). Default: the hash
         /// that the store records (blake3-256 for a new store). A new hash is
         /// recorded; objects of the old hash stay readable.
         #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]

@@ -384,7 +384,7 @@ read-only; a mount of a tag comes in a later phase.
 | M16 | `seed` or `mount` with `--chunk-profile` that differs from the profile of the store (also a read-only mount). Nothing in the store changes. | `{store} has the chunk profile {have}; --chunk-profile {want} is another profile. The chunk profile of a store is fixed when the store is made.` |
 | M17 | The format number is 7 (a store of release v2.3.0). | `{store} was made by SliceFS v2.3.0 (store format 7, flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
 | M18 | `seed` with `--boundary-salt` on an existing store whose salt differs (also a store with no salt, and always for `random`). Nothing in the store changes. | `{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.` |
-| M19 | A mount (writable or read-only) of a store whose root record fields are not prolly trees (a store of an interim build with flat maps). Nothing in the store changes (a mount with `--hash` records that hash in FORMAT before the store loads, as for any store). | `{store} was made by a development build of SliceFS (store format 8 with flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
+| M19 | A mount (writable or read-only) of a store with a format 9 header whose root record fields are not prolly trees (an interim build with flat maps wrote format 8, so its store gets M2 first). Nothing in the store changes (a mount with `--hash` records that hash in FORMAT before the store loads, as for any store). | `{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
 | M20 | `seed` into a directory whose `segments/` already holds a segment file (an existing store). The salt and profile checks (M18, M16) come first. Nothing in the store changes. | `{store} already holds a store (segments/ has data). seed makes a new store only: seed into a new directory.` |
 
 The values in the texts:
@@ -640,7 +640,10 @@ layout c 98 bytes.)
 At load, the root object of each of the five fields must start with the
 node magic `SPT1` (one read per field). A record of another size, or a field
 that is not a tree root, is refused. A store of an interim build (format 8
-before the release of prolly maps) had flat maps in these fields; a mount refuses it with M19 and writes
+before the release of prolly maps) had flat maps in these fields. Its
+header has format 8, so every command refuses it at the header (M2)
+before the root record loads. A mount of a format 9 header whose root
+record has flat maps is refused with M19. Both write
 nothing to its segments or packs. There is no read path for flat maps.
 
 ### Node format
@@ -766,7 +769,7 @@ ms); the gain is half the nodes.
 `NODE_MIN` is the Dolt value. `MAX_ENTRY`, `MAX_KEY` and the forced cut at
 `NODE_MAX - MAX_ENTRY` are SliceFS limits: Dolt cuts after the entry that
 passes its maximum, and SliceFS never lets a node pass `NODE_MAX`. A key with
-a name suffix (265 bytes) fits under `MAX_KEY`, and an internal entry of the
+a name suffix (263 bytes) fits under `MAX_KEY`, and an internal entry of the
 longest key is below `MAX_ENTRY`.
 
 The constants decide every node ID. After the format freeze, a change is a new
@@ -837,7 +840,8 @@ a node cache with a byte cap (`--meta-cache-size`, default 64 MiB). The
 protocol is in [Metadata maps](metadata-maps.md).
 
 An interim build before it wrote format 8 with flat maps. No release had
-that form, and this build refuses it (M19).
+that form. This build refuses it at the header (M2), because its format
+number is 8.
 
 ## Format policy
 

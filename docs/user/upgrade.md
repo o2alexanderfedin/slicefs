@@ -6,7 +6,7 @@ A store made by SliceFS v2.3.0 is store format 7. A store of format 8 is
 also older than this release. This release does not open a store of format 7
 or 8. It prints a message that names this page (format 7) or the format
 number (format 8) and changes nothing in the store. Every command does this:
-mount, stats, gc, seed and rehash.
+mount, stats, scrub, gc, seed and rehash.
 
 ## See the format of a store
 

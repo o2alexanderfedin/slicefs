@@ -219,7 +219,8 @@ Overlay tests (#98):
 ## Crash tests
 
 Phase 28 (CRSH-01 to CRSH-04, #157). A random crash test and a soak of a
-live mount, on Linux in Docker, on a store of format 8.
+live mount, on Linux in Docker. The runs of 2026-11-29 below used a store
+of format 8 (before format 9).
 
 The parts:
 - `crates/slicefs-cli/examples/crash_load/`: the load and the check tool
