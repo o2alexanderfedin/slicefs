@@ -1,9 +1,13 @@
 //! Mark-and-sweep GC engine for SliceFS.
 //!
 //! This module provides:
-//! - [`live_objects`]: the GC mark. Metadata nodes and file content are both
-//!   in the chunk store, so the mark is one set of `ObjectId`s, and the sweep
-//!   is `ChunkStore::gc_finish`.
+//! - [`live_objects_exact`]: the GC mark. Metadata nodes and file content are
+//!   both in the chunk store, so the mark is one set of `ObjectId`s, in temp
+//!   files, and the sweep is `ChunkStore::gc_finish_exact` (or
+//!   `gc_finish_full`).
+//! - [`run_partitioned`]: the GC for a disk with no room for those temp
+//!   files: an exact mark in RAM (a perfect hash vector), in parts of the
+//!   ID space if it does not fit.
 //! - `OnlineGc`: the mark on a mounted store
 //! - [`scrub_objects`]: the verify pass of `slicefs scrub`, on the walk of
 //!   the mark
@@ -15,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use chunk_store::{ChunkStore, ExactMark, GcPacer, LiveFilter, NoPacer, ObjectId, ID_LEN};
+use chunk_store::{ChunkStore, ExactMark, GcPacer, NoPacer, ObjectId, ID_LEN};
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use slicefs_traits::metadata::MetaError;
 
@@ -29,43 +33,15 @@ use crate::segment::compaction::{compact_segment, SegmentError};
 /// nodes and file content, and the objects of the file contents
 /// `file_roots` (open write handles). `Ok(None)` if `stop` was set first.
 ///
-/// The mark is a Bloom filter of the live IDs (`ChunkStore::live_filter`,
-/// about 1.25 bytes for each object of the store), not a set of them
-/// (#113): a false positive only keeps a dead object. The walk never asks
-/// the filter, so a false positive cannot hide a live subtree.
+/// The mark is exact, in sorted temp files of the chunk store
+/// (`ChunkStore::exact_mark`), so its RAM does not grow with the object
+/// count (#207). Give it to `ChunkStore::gc_finish_exact` or
+/// `ChunkStore::gc_finish_full`. With no room for the temp files (an I/O
+/// error of kind `StorageFull`, nothing deleted), run a partitioned GC
+/// ([`run_partitioned`]).
 ///
 /// Fails if a reachable object is missing: then the caller must not sweep,
 /// because the live set is not complete.
-pub fn live_objects(
-    cs: &Arc<ChunkStore>,
-    meta_roots: &[ObjectKey],
-    file_roots: &[ObjectKey],
-    stop: &AtomicBool,
-) -> Result<Option<LiveFilter>, MetaError> {
-    live_objects_paced(cs, meta_roots, file_roots, stop, &NoPacer)
-}
-
-/// [`live_objects`], with `pacer` called between roots and between files
-/// (no lock held then).
-pub fn live_objects_paced(
-    cs: &Arc<ChunkStore>,
-    meta_roots: &[ObjectKey],
-    file_roots: &[ObjectKey],
-    stop: &AtomicBool,
-    pacer: &dyn GcPacer,
-) -> Result<Option<LiveFilter>, MetaError> {
-    check_temp_space(cs, meta_roots, file_roots, false)?;
-    let mut live = cs.live_filter();
-    let done = mark(cs, meta_roots, file_roots, &|| stop.load(Ordering::Relaxed), pacer, &mut |id| {
-        live.insert(&id);
-        Ok(())
-    })?;
-    Ok(done.then_some(live))
-}
-
-/// The mark of a full GC: as [`live_objects`], but exact, in sorted temp
-/// files of the chunk store (`ChunkStore::exact_mark`), so its RAM does not
-/// grow with the object count. Give it to `ChunkStore::gc_finish_full`.
 pub fn live_objects_exact(
     cs: &Arc<ChunkStore>,
     meta_roots: &[ObjectKey],
@@ -217,6 +193,188 @@ fn mark(
     Ok(true)
 }
 
+/// The most parts of a partitioned GC: each part walks every root again,
+/// so more parts would take too long. A store that needs more (its vector
+/// does not fit in [`partition_ram`] even so) is an error.
+pub const MAX_PARTS: u32 = 64;
+
+/// The RAM of the mark of one part of a partitioned GC: a quarter of the
+/// RAM of the machine, at least 64 MiB, at most 4 GiB.
+pub fn partition_ram() -> u64 {
+    // SAFETY: sysconf reads two system constants; no pointer.
+    let (pages, page) = unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+    let phys = if pages > 0 && page > 0 { (pages as u64).saturating_mul(page as u64) } else { 0 };
+    (phys / 4).clamp(64 << 20, 4 << 30)
+}
+
+/// The part (of `parts`) of the ID space that `id` is in. BLAKE3 digests
+/// are uniform, so the parts have about the same number of objects.
+pub fn partition_of(id: &ObjectId, parts: u32) -> u32 {
+    let d = id.digest();
+    let x = u64::from_be_bytes(d[..8].try_into().expect("8 bytes"));
+    ((u128::from(x) * u128::from(parts)) >> 64) as u32
+}
+
+/// The number of parts for a partitioned GC of `cs` with `ram` bytes for
+/// the mark of a part: its live vector (`chunk_store::phv::live_vector_ram`
+/// of the object count) over `ram`. Error if more than [`MAX_PARTS`].
+pub fn partition_count(cs: &ChunkStore, ram: u64) -> Result<u32, String> {
+    let objects = cs.stats().objects;
+    let need = chunk_store::phv::live_vector_ram(objects);
+    let parts = need.div_ceil(ram.max(1)).max(1);
+    if parts > u64::from(MAX_PARTS) {
+        return Err(format!(
+            "GC: no room for the temp files of the mark, and its RAM mark of {objects} objects ({} MiB) needs {parts} \
+             passes of {} MiB (at most {MAX_PARTS}); free disk space and run the GC again",
+            need >> 20,
+            ram >> 20
+        ));
+    }
+    Ok(parts as u32)
+}
+
+/// The mark of part `part` of `parts` for a GC on a disk with no room for
+/// the temp files of [`live_objects_exact`] (#207): a perfect hash vector in
+/// RAM (`ChunkStore::live_vector`, about 4.7 bits for each object of the
+/// part), exact, and no file. Make it after the roots are taken. The walk is
+/// that of [`live_objects_exact`], but each file value is opened at once (no
+/// sort of the keys); a value of this part that the vector has marked
+/// already is not opened again (the vector is exact, so this skips only
+/// what was seen). A value of another part is opened for each root that
+/// has it. `Ok(None)` if `stop` was set first. The caller runs one whole GC
+/// (`gc_begin`, the roots, this mark, `gc_finish`) for each part.
+pub fn live_objects_partition(
+    cs: &Arc<ChunkStore>,
+    meta_roots: &[ObjectKey],
+    file_roots: &[ObjectKey],
+    part: u32,
+    parts: u32,
+    stop: &AtomicBool,
+    pacer: &dyn GcPacer,
+) -> Result<Option<chunk_store::phv::LiveVector>, MetaError> {
+    let filter: Box<dyn Fn(&ObjectId) -> bool + Send + Sync> = Box::new(move |id| partition_of(id, parts) == part);
+    let mut live = cs.live_vector(filter).map_err(tmp_err)?;
+    let stop = || stop.load(Ordering::Relaxed);
+    let file = |live: &mut chunk_store::phv::LiveVector, k: &ObjectKey| -> Result<(), MetaError> {
+        if live.contains(&to_id(k)) {
+            return Ok(());
+        }
+        chunk_store::file::for_each_file_object(cs, to_id(k), |id| {
+            live.insert(&id);
+        })
+        .map_err(|e| MetaError::Corrupted(format!("GC mark: object {k:?}: {e}")))
+    };
+    for k in file_roots {
+        file(&mut live, k)?;
+    }
+    let mut io = NodeReader(Arc::clone(cs));
+    for root in meta_roots {
+        pacer.at_safe_point();
+        if stop() {
+            return Ok(None);
+        }
+        let (mut n, mut stopped) = (0u64, false);
+        let walked = for_each_referenced(&mut io, root, &mut |r, k| {
+            n += 1;
+            if n.is_multiple_of(WALK_STOP_EVERY) && stop() {
+                stopped = true;
+                return Err(MetaError::Io(std::io::Error::other("GC stopped")));
+            }
+            match r {
+                Ref::Tree => {
+                    live.insert(&to_id(&k));
+                    Ok(())
+                }
+                Ref::Node | Ref::Content => file(&mut live, &k),
+            }
+        });
+        if stopped {
+            return Ok(None);
+        }
+        walked?;
+    }
+    Ok(Some(live))
+}
+
+/// The start of one GC of [`run_partitioned`]: begins it and gives the meta
+/// roots, the file roots and the boundary.
+pub type GcStart<'a> = dyn FnMut() -> Result<(Vec<ObjectKey>, Vec<ObjectKey>, u64), String> + 'a;
+
+/// A partitioned GC: one whole GC for each part of the ID space, each with
+/// [`live_objects_partition`] and `ChunkStore::gc_finish` (#207). For a
+/// disk with no room for the temp files of an exact mark: it writes no
+/// temp file, and its RAM is the vector of one part (at most
+/// [`partition_ram`]). Usually one part does it all. `start` begins each GC
+/// (`ChunkStore::gc_begin`, then the roots). Between the parts, `stop` is
+/// asked. `Ok(None)` if `stop` was set first. The stats are the sums over
+/// the parts (`kept_objects`: of the last part); `dead_left` is `None`.
+pub fn run_partitioned(
+    cs: &Arc<ChunkStore>,
+    start: &mut GcStart<'_>,
+    stop: &AtomicBool,
+    mark_pacer: &dyn GcPacer,
+    sweep_pacer: &dyn GcPacer,
+) -> Result<Option<chunk_store::GcStats>, String> {
+    let parts = partition_count(cs, partition_ram())?;
+    run_partitioned_with(cs, parts, start, stop, mark_pacer, sweep_pacer)
+}
+
+/// [`run_partitioned`] with `parts` parts.
+fn run_partitioned_with(
+    cs: &Arc<ChunkStore>,
+    parts: u32,
+    start: &mut GcStart<'_>,
+    stop: &AtomicBool,
+    mark_pacer: &dyn GcPacer,
+    sweep_pacer: &dyn GcPacer,
+) -> Result<Option<chunk_store::GcStats>, String> {
+    let parts = parts.max(1);
+    if parts > 1 {
+        tracing::warn!("GC: a partitioned GC of {parts} passes (the mark of all parts does not fit in RAM)");
+    }
+    let mut total = chunk_store::GcStats::default();
+    for part in 0..parts {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let (meta_roots, file_roots, boundary) = start()?;
+        match live_objects_partition(cs, &meta_roots, &file_roots, part, parts, stop, mark_pacer) {
+            Ok(Some(mark)) => {
+                let st = cs.gc_finish_paced(&mark, boundary, sweep_pacer).map_err(|e| format!("GC failed: {e}"))?;
+                add_stats(&mut total, &st);
+            }
+            Ok(None) => {
+                cs.gc_abort();
+                return Ok(None);
+            }
+            Err(e) => {
+                cs.gc_abort();
+                return Err(format!("GC mark failed, nothing deleted: {e}"));
+            }
+        }
+    }
+    Ok(Some(total))
+}
+
+fn add_stats(t: &mut chunk_store::GcStats, s: &chunk_store::GcStats) {
+    // Each part counts the objects of the other parts as kept: the last
+    // part's count is the one of the store.
+    t.kept_objects = s.kept_objects;
+    t.removed_objects += s.removed_objects;
+    t.removed_bytes += s.removed_bytes;
+    t.packs_deleted += s.packs_deleted;
+    t.packs_compacted += s.packs_compacted;
+    t.packs_punched += s.packs_punched;
+    t.punched_bytes += s.punched_bytes;
+}
+
+/// True if `e` says that the disk has no room (an I/O error of kind
+/// `StorageFull`): a GC with an exact mark that fails so has deleted
+/// nothing in its mark, and a partitioned GC can run instead.
+pub fn is_storage_full(e: &MetaError) -> bool {
+    matches!(e, MetaError::Io(e) if e.kind() == std::io::ErrorKind::StorageFull)
+}
+
 /// A find of [`scrub_objects`]. Damage is a find, never an `Err`.
 #[derive(Debug)]
 pub enum ScrubFind {
@@ -354,19 +512,15 @@ impl OnlineGc {
         OnlineGc { cs, meta_roots, file_roots }
     }
 
-    /// The mark. `Ok(None)` if `stop` was set first.
-    pub fn live(&self, stop: &AtomicBool) -> Result<Option<LiveFilter>, MetaError> {
-        live_objects(&self.cs, &self.meta_roots, &self.file_roots, stop)
-    }
-
-    /// The exact mark of a full GC (see [`live_objects_exact`]).
+    /// The mark (see [`live_objects_exact`]). `Ok(None)` if `stop` was set
+    /// first.
     pub fn live_exact(&self, stop: &AtomicBool) -> Result<Option<ExactMark>, MetaError> {
         live_objects_exact(&self.cs, &self.meta_roots, &self.file_roots, stop)
     }
 
-    /// [`OnlineGc::live`], paced (see [`live_objects_paced`]).
-    pub fn live_paced(&self, stop: &AtomicBool, pacer: &dyn GcPacer) -> Result<Option<LiveFilter>, MetaError> {
-        live_objects_paced(&self.cs, &self.meta_roots, &self.file_roots, stop, pacer)
+    /// The meta roots and the file roots of the mark.
+    pub fn into_roots(self) -> (Vec<ObjectKey>, Vec<ObjectKey>) {
+        (self.meta_roots, self.file_roots)
     }
 
     /// [`OnlineGc::live_exact`], paced (see [`live_objects_exact_paced`]).
@@ -571,13 +725,103 @@ mod tests {
         let per_value: usize = vals.iter().map(|k| file_objects(&cs, to_id(k)).unwrap().len()).sum();
         assert_eq!(adds, (per_value + trees.len()) as u64, "no value is walked twice");
         assert_eq!(tmp_entries(dir.path()), 0, "the temp files are removed");
-        // The public marks agree.
-        let live = live_objects(&cs, &roots, &[open_file], &stop).unwrap().unwrap();
-        assert!(got.iter().all(|id| live.may_contain(id)));
+        // The public mark agrees.
         let exact = live_objects_exact(&cs, &roots, &[open_file], &stop).unwrap().unwrap();
         assert_eq!(exact.inserted(), adds);
         drop(exact);
         assert_eq!(tmp_entries(dir.path()), 0);
+    }
+
+    /// The live set of the mark walk (as in the test above).
+    fn walked(cs: &Arc<ChunkStore>, roots: &[ObjectKey], files: &[ObjectKey]) -> BTreeSet<ObjectId> {
+        let mut got = BTreeSet::new();
+        assert!(mark(cs, roots, files, &|| false, &NoPacer, &mut |id| {
+            got.insert(id);
+            Ok(())
+        })
+        .unwrap());
+        got
+    }
+
+    #[test]
+    fn a_partitioned_mark_gives_the_live_set_in_parts_and_makes_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The sorter of this store spills every 3 keys: a walk through it
+        // would make temp files.
+        let cs = open(dir.path());
+        let (roots, open_file) = build(&cs);
+        let want = walked(&cs, &roots, &[open_file]);
+        assert_eq!(tmp_entries(dir.path()), 0);
+        let stop = AtomicBool::new(false);
+        // Dead objects too: values that no root reaches.
+        let dead: BTreeSet<ObjectId> = (0..20u32)
+            .flat_map(|i| file_objects(&cs, to_id(&put_value(&cs, format!("dead {i}").as_bytes()).unwrap())).unwrap())
+            .collect();
+        assert!(dead.iter().all(|id| !want.contains(id)));
+        let every: Vec<ObjectId> = want.iter().chain(&dead).copied().collect();
+        for parts in [1u32, 2, 5] {
+            for part in 0..parts {
+                let m = live_objects_partition(&cs, &roots, &[open_file], part, parts, &stop, &NoPacer).unwrap().unwrap();
+                // Exact in its part; every object of another part counts as
+                // live.
+                for id in &every {
+                    let mine = partition_of(id, parts) == part;
+                    assert_eq!(m.may_contain(id), !mine || want.contains(id), "{parts} parts, part {part}: {id:?}");
+                }
+                assert_eq!(tmp_entries(dir.path()), 0, "a temp file in a partitioned mark");
+            }
+        }
+        let stopped = AtomicBool::new(true);
+        assert!(live_objects_partition(&cs, &roots, &[open_file], 0, 2, &stopped, &NoPacer).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_partitioned_gc_frees_the_dead_objects_and_keeps_the_live_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let cs = Arc::new(ChunkStore::open(dir.path(), Options { pack_limit: 256 << 10, ..Options::default() }).unwrap());
+        let (roots, open_file) = build(&cs);
+        // Garbage: values that no root reaches.
+        let dead: Vec<ObjectKey> = (0..40u32)
+            .map(|i| {
+                let bytes: Vec<u8> = (0..20_000u32).map(|j| (j.wrapping_mul(2_654_435_761) ^ i) as u8).collect();
+                put_value(&cs, &bytes).unwrap()
+            })
+            .collect();
+        let dead_ids: BTreeSet<ObjectId> = dead.iter().flat_map(|k| file_objects(&cs, to_id(k)).unwrap()).collect();
+        let want = walked(&cs, &roots, &[open_file]);
+        assert!(dead_ids.iter().all(|id| !want.contains(id)));
+        let stop = AtomicBool::new(false);
+        let starts = AtomicUsize::new(0);
+        let mut start = || {
+            starts.fetch_add(1, Ordering::Relaxed);
+            let b = cs.gc_begin().map_err(|e| e.to_string())?;
+            Ok((roots.clone(), vec![open_file], b))
+        };
+        let st = run_partitioned_with(&cs, 4, &mut start, &stop, &NoPacer, &NoPacer).unwrap().unwrap();
+        assert_eq!(starts.load(Ordering::Relaxed), 4, "one GC for each part");
+        assert!(st.removed_objects > 0, "{st:?}");
+        assert!(want.iter().all(|id| cs.contains(id)), "a live object was lost: {st:?}");
+        let left = dead_ids.iter().filter(|id| cs.contains(id)).count();
+        assert!(left * 10 <= dead_ids.len(), "{left} of {} dead objects left: {st:?}", dead_ids.len());
+        assert_eq!(tmp_entries(dir.path()), 0);
+        // A stop before the first part: nothing happens.
+        let stopped = AtomicBool::new(true);
+        assert!(run_partitioned_with(&cs, 2, &mut start, &stopped, &NoPacer, &NoPacer).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_part_count_comes_from_the_vector_size_and_has_a_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let cs = open(dir.path());
+        build(&cs);
+        let objects = cs.stats().objects;
+        assert!(objects > 0);
+        let need = chunk_store::phv::live_vector_ram(objects);
+        assert_eq!(partition_count(&cs, need).unwrap(), 1);
+        assert_eq!(partition_count(&cs, need.div_ceil(3)).unwrap(), 3);
+        let e = partition_count(&cs, need / (u64::from(MAX_PARTS) + 1) - 1).unwrap_err();
+        assert!(e.contains("free disk space"), "{e}");
+        assert!((64 << 20..=4 << 30).contains(&partition_ram()));
     }
 
     #[test]
@@ -594,7 +838,6 @@ mod tests {
         }
         let stop = AtomicBool::new(false);
         let pacer = Peek(dir.path(), AtomicUsize::new(0));
-        assert!(live_objects_paced(&cs, &roots, &[open_file], &stop, &pacer).unwrap().is_some());
         assert!(live_objects_exact_paced(&cs, &roots, &[open_file], &stop, &pacer).unwrap().is_some());
         assert_eq!(pacer.1.load(Ordering::Relaxed), 0, "a temp file during the mark");
         assert!(!dir.path().join("gc-tmp").exists(), "the temp directory was made");
@@ -622,13 +865,14 @@ mod tests {
             let opts = Options { gc_sort_chunk_ids: 3, gc_merge_fan_in: 2, gc_free_space: Some(free), ..Options::default() };
             let cs = Arc::new(ChunkStore::open(dir.path(), opts).unwrap());
             for exact in [false, true] {
+                // The partitioned mark writes no temp file: it needs no space.
                 let r = if exact {
                     live_objects_exact(&cs, &roots, &[open_file], &stop).map(|m| m.is_some())
                 } else {
-                    live_objects(&cs, &roots, &[open_file], &stop).map(|m| m.is_some())
+                    live_objects_partition(&cs, &roots, &[open_file], 0, 2, &stop, &NoPacer).map(|m| m.is_some())
                 };
                 match r {
-                    Ok(done) => assert!(ok && done, "exact {exact}"),
+                    Ok(done) => assert!((ok || !exact) && done, "exact {exact}"),
                     Err(MetaError::Io(e)) => {
                         assert!(!ok, "exact {exact}: {e}");
                         assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
@@ -668,9 +912,9 @@ mod tests {
         assert_eq!(cs.stats().objects, before, "nothing is deleted");
         // The same GC without a stop frees the garbage.
         let stop = AtomicBool::new(false);
-        let live = live_objects(&cs, roots, &[], &stop).unwrap().unwrap();
-        let boundary = cs.gc_begin().unwrap();
-        let st = cs.gc_finish(&live, boundary).unwrap();
+        let boundary = cs.gc_begin_full().unwrap();
+        let live = live_objects_exact(&cs, roots, &[], &stop).unwrap().unwrap();
+        let st = cs.gc_finish_exact(live, boundary).unwrap();
         assert!(st.removed_objects > 0, "{st:?}");
     }
 
@@ -682,16 +926,16 @@ mod tests {
         let stop = AtomicBool::new(false);
         let missing = ObjectKey::example(9);
         // A missing file root: the error comes after the walk and the sort.
-        assert!(live_objects(&cs, &roots, &[missing], &stop).is_err());
+        assert!(live_objects_exact(&cs, &roots, &[missing], &stop).is_err());
         assert_eq!(tmp_entries(dir.path()), 0, "after an error");
         // A missing root record: the error comes inside the walk.
-        assert!(live_objects(&cs, &[roots[0], missing], &[], &stop).is_err());
+        assert!(live_objects_exact(&cs, &[roots[0], missing], &[], &stop).is_err());
         assert_eq!(tmp_entries(dir.path()), 0, "after an error in the walk");
         // A stop in the walk, and one in the read-back of the sorted keys.
         for at in [2, roots.len() + 5] {
             let stop = AtomicBool::new(false);
             let pacer = StopAt { n: AtomicUsize::new(0), at, stop: &stop };
-            assert!(live_objects_paced(&cs, &roots, &[], &stop, &pacer).unwrap().is_none(), "stop at {at}");
+            assert!(live_objects_exact_paced(&cs, &roots, &[], &stop, &pacer).unwrap().is_none(), "stop at {at}");
             assert_eq!(tmp_entries(dir.path()), 0, "after a stop at {at}");
         }
     }

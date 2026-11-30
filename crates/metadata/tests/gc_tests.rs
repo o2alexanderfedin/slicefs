@@ -8,26 +8,26 @@ use std::time::Duration;
 
 use slicefs_traits::key::ObjectKey;
 
-use metadata::gc::{live_objects, GarbageCollector};
+use metadata::gc::{live_objects_exact, GarbageCollector};
 use metadata::segment::compaction::compact_segment;
 use metadata::segment::{SegmentEntry, SegmentReader, SegmentWriter};
 
-// ─── live_objects ───────────────────────────────────────────────────────
+// ─── live_objects_exact ───────────────────────────────────────────────────────
 // The full mark-and-sweep is tested end to end in slicefs-cli/tests/gc_sweep_tests.rs.
 
 /// A root that is not in the store gives an error, not an empty or partial
 /// live set: a sweep after a partial mark would delete live objects.
 #[test]
-fn live_objects_fails_on_a_missing_root() {
+fn live_objects_exact_fails_on_a_missing_root() {
     use metadata::store_io::StoreIo;
     use std::sync::atomic::AtomicBool;
     use tempfile::TempDir;
     let dir = TempDir::new().unwrap();
     let io = StoreIo::open(dir.path()).unwrap();
     let stop = AtomicBool::new(false);
-    assert!(live_objects(io.store(), &[ObjectKey::example(1)], &[], &stop).is_err());
-    assert!(live_objects(io.store(), &[], &[ObjectKey::example(1)], &stop).is_err(), "a missing file root too");
-    assert!(live_objects(io.store(), &[], &[], &stop).unwrap().unwrap().is_empty());
+    assert!(live_objects_exact(io.store(), &[ObjectKey::example(1)], &[], &stop).is_err());
+    assert!(live_objects_exact(io.store(), &[], &[ObjectKey::example(1)], &stop).is_err(), "a missing file root too");
+    assert_eq!(live_objects_exact(io.store(), &[], &[], &stop).unwrap().unwrap().inserted(), 0);
 }
 
 // ─── Task 1 tests: compact_segment ──────────────────────────────────────────

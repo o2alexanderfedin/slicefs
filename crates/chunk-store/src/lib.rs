@@ -36,6 +36,7 @@ mod locality_tests;
 #[cfg(test)]
 mod lock_tail_tests;
 mod mark;
+pub mod phv;
 pub mod pack_io;
 #[cfg(test)]
 mod race_tests;
@@ -1108,9 +1109,10 @@ pub struct GcStats {
     pub removed_bytes: u64,
     pub packs_deleted: u64,
     pub packs_compacted: u64,
-    /// A full GC: the dead objects that it did not remove (in packs that an
-    /// object put or read during the GC kept, or whose entry list did not
-    /// match the index). `None` for a normal GC.
+    /// A GC with an exact mark: the dead objects that it did not remove (in
+    /// packs that an object put or read during the GC kept, or whose entry
+    /// list did not match the index, and for `gc_finish_exact` the dead
+    /// records that a punch leaves). `None` for a filter mark.
     pub dead_left: Option<u64>,
     /// A full GC: the merge passes of the sort of its mark (0 if one
     /// sorted chunk held it).
@@ -2322,6 +2324,42 @@ impl ChunkStore {
     pub fn exact_mark(&self) -> Result<ExactMark> {
         let sorter = self.with_space_check(extsort::Sorter::new(self.gc_tmp()?, "live", self.sort_cfg()));
         Ok(ExactMark { sorter, inserted: 0 })
+    }
+
+    /// An exact mark in RAM with no temp files, for a disk with no room for
+    /// those of [`ChunkStore::exact_mark`] (#207): a perfect hash vector
+    /// (see [`phv`]) of the IDs of the index now that `filter` takes (one
+    /// part of a partitioned GC, or all). About 4.7 bits for each ID
+    /// ([`phv::live_vector_ram`]). The index is read about 9 times at 1B
+    /// objects (a count, then a level at a time until few keys are left).
+    ///
+    /// Make it after the roots of the GC are taken (after `gc_begin` and
+    /// its commit): then each object that the mark can reach is in it. The
+    /// objects put later are not, and `gc_finish` keeps them (they are in
+    /// the touched set, and the vector counts an ID it does not know as
+    /// live).
+    pub fn live_vector(&self, filter: Box<dyn Fn(&ObjectId) -> bool + Send + Sync>) -> Result<phv::LiveVector> {
+        let snap = {
+            let inner = self.inner.lock();
+            inner.check()?;
+            inner.index.snapshot()
+        };
+        let mut n = 0u64;
+        for item in snap.iter_all() {
+            if filter(&item?.0) {
+                n += 1;
+            }
+        }
+        let phf = phv::Mphf::build(n, &mut |f| {
+            for item in snap.iter_all() {
+                let (id, _) = item?;
+                if filter(&id) {
+                    f(&id);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(phv::LiveVector::new(phf, filter))
     }
 
     /// An empty external sorter of `N`-byte records, in a new temp
