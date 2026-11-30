@@ -19,7 +19,7 @@
 - [x] **REG-03**: The store format is 9: `seed` makes a store with a random per-store node ID in `FORMAT` and one default branch; a store of an older format is refused (no migration).
 - [ ] **REG-04**: A user can name a ref by its full ID, a unique ID prefix (at least 6 hex digits), or a unique `name`; a name or prefix that matches more than one ref fails with "ambiguous" and lists the candidates. Names that are empty, start with `-`, have control characters, are longer than 255 bytes, or parse as a UUID are refused.
 - [x] **REG-05**: Snapshots are removed: tags replace them, and the `snapshot` commands, `SnapshotRecord` and `--auto-snapshot` are gone.
-- [ ] **REG-06**: A registry with 10,000 refs is measured (commit time and checkpoint size), and the soft limit is documented in `docs/user/limits.md`.
+- [x] **REG-06**: A registry with 10,000 refs is measured (commit time and checkpoint size), and the soft limit is documented in `docs/user/limits.md`.
 
 ### Root commands (#88-#91)
 
@@ -49,7 +49,7 @@
 
 - [x] **GC-01**: Every GC (online, offline `gc`, `gc --full`, rehash, scrub) gets its roots from one function over the registry: every live ref of every kind and the mounted state; GC refuses to run if the registry did not load whole.
 - [x] **GC-02**: A GC captures the registry once, under the same gate hold as its start, and uses that list for the whole run (all partitions); a ref made from a raw hash during a GC never loses objects (publish-then-verify or an equivalent protocol, chosen by a spike).
-- [ ] **GC-03**: The mark cost with many refs is measured (1, 100 and 10,000 refs sharing a 1M-inode state); the result is either a fix (for example a visited set) or a documented limit.
+- [x] **GC-03**: The mark cost with many refs is measured (1, 100 and 10,000 refs sharing a 1M-inode state); the result is either a fix (for example a visited set) or a documented limit.
 
 ### Live operations
 
@@ -105,7 +105,7 @@
 | REG-03 | Phase 31 | Complete |
 | REG-04 | Phase 33 | Pending |
 | REG-05 | Phase 31 | Complete |
-| REG-06 | Phase 32 | Pending |
+| REG-06 | Phase 32 | Complete |
 | ROOT-01 | Phase 33 | Pending |
 | ROOT-02 | Phase 33 | Pending |
 | ROOT-03 | Phase 33 | Pending |
@@ -123,7 +123,7 @@
 | MNT-03 | Phase 34 | Pending |
 | GC-01 | Phase 31 | Complete |
 | GC-02 | Phase 32 | Complete |
-| GC-03 | Phase 32 | Pending |
+| GC-03 | Phase 32 | Complete |
 | LIVE-01 | Phase 35 | Pending |
 | LIVE-02 | Phase 35 | Pending |
 | OPS-01 | Phase 36 | Pending |

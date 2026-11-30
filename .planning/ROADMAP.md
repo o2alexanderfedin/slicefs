@@ -257,14 +257,14 @@ Plans:
   2. A ref made from a raw commit hash while a GC runs never loses objects; the protocol (publish-then-verify or an equal one) is chosen by a written spike and proved with forced interleavings, and a ref whose target does not resolve is refused with an error that names the ref
   3. The mark cost at 1, 100 and 10,000 refs that share a 1M-inode state is measured and recorded; the result is a fix (for example a visited set) with its numbers, or a documented limit
   4. A registry with 10,000 refs is measured (commit time and checkpoint size), and the soft limit is written in `docs/user/limits.md`
-**Plans**: 4/5 plans executed (serial, one per wave)
+**Plans**: 5/5 plans executed (serial, one per wave)
 
 Plans:
 - [x] 32-01-PLAN.md — tracer: ChunkStore::gc_state, put_ref free path (head or named target), raw hash refused with GcRunning during a GC (GC-02)
 - [x] 32-02-PLAN.md — protocol C: closure verify (TargetUnresolved), recheck under commit_lock with one retry, verify-to-publish hook tests (GC-02)
 - [x] 32-03-PLAN.md — registry capture in the gate hold after commit_cut; first capture is the floor of every part; ref changes during exact and 2/3-part GCs (GC-02)
 - [x] 32-04-PLAN.md — prolly visit_skipping, capped 16 MiB visited set of internal and leaf nodes (leaves at most a quarter) in the strict marks, temp-space estimate, flipped tag_roots test (GC-03)
-- [ ] 32-05-PLAN.md — #[ignore] ref_scale_bench run once by hand at 1/100/10,000 refs on 1M files; docs/research/ref-scale.md and both limits pages (GC-03, REG-06)
+- [x] 32-05-PLAN.md — #[ignore] ref_scale_bench run once by hand at 1/100/10,000 refs on 1M files; docs/research/ref-scale.md and both limits pages (GC-03, REG-06)
 
 ### Phase 33: Offline root and pin commands
 
@@ -330,7 +330,7 @@ Plans:
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 31. Registry, commits and format 9 | 10/10 | Complete    | 2026-11-30 |
-| 32. GC hardening and registry scale | 4/5 | In Progress | - |
+| 32. GC hardening and registry scale | 5/5 | In Progress | - |
 | 33. Offline root and pin commands | 0/TBD | Not started | - |
 | 34. Mount, write-log owner and temporary branches | 0/TBD | Not started | - |
 | 35. Root commit and live operations | 0/TBD | Not started | - |
