@@ -1680,15 +1680,6 @@ impl DictMetadataStore {
         self.gc_roots_from(&c.registry, &c)
     }
 
-    /// [`gc_roots`](Self::gc_roots) and the state they were taken at: the
-    /// head tree and the registry epoch. Removed with the capture rewrite of
-    /// the online GC.
-    pub fn gc_roots_at(&self) -> Result<(crate::gc::GcRoots, (Option<ObjectKey>, u64)), MetaError> {
-        let c = self.gc_capture();
-        let roots = self.gc_roots_from(&c.registry, &c)?;
-        Ok((roots, (c.head.map(|(_, t)| t), c.epoch)))
-    }
-
     /// Copy the registry, the head and the registry epoch under the `refs`
     /// lock. No I/O. The online GC calls it inside its gate hold, after
     /// `commit_cut`, so the copy is ordered after every `put_ref` that passed
