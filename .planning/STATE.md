@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 33
 current_phase_name: Offline root and pin commands
-current_plan: 5
+current_plan: 6
 status: executing
-stopped_at: Completed 33-04-PLAN.md
-last_updated: "2026-11-30T22:03:37.949Z"
+stopped_at: Completed 33-05-PLAN.md
+last_updated: "2026-11-30T22:45:44.300Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 32 complete, transitioned to Phase 33
-state_head: 6d60b127dbacdb606801d7eb5e41626332972658
+state_head: f211c9c81d81e2899385691e962c441f9422580f
 progress:
   total_phases: 6
   completed_phases: 2
   total_plans: 26
-  completed_plans: 19
+  completed_plans: 20
   percent: 33
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 33 of 36 (Offline root and pin commands)
-Current Plan: 5
+Current Plan: 6
 Total Plans in Phase: 11
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 32 complete, transitioned to Phase 33
@@ -58,6 +58,7 @@ Progress: [███░░░░░░░] 33% (0 of 6 phases)
 | Phase 33 P02 | 180min | 2 tasks | 4 files |
 | Phase 33 P03 | 90min | 2 tasks | 4 files |
 | Phase 33 P04 | ~1h | 2 tasks | 4 files |
+| Phase 33 P05 | ~1h | 2 tasks | 4 files |
 
 ## Accumulated Context
 
@@ -75,6 +76,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 33]: [33-01] mounted is decided only by the flock on roots/<id>.lock; root list takes no store lock and retries a vanished segment 3 times
 - [Phase 33]: [33-02] Offline commit spike passed; an offline commit leaves a root segment and a Cut-only segment (2 files), and commits only when the write log is empty
 - [Phase 33]: [33-03] default and expires are reserved properties; CHECKPOINT_VERSION 2 carries a high-water time that only rises, also at the commit store-back
+- [Phase 33]: [33-05] root set refuses expires and unset removes it; unset of a missing key is an error; a clone copies no property; duplicate names are not refused (a selector reports them as ambiguous)
 
 ### Pending Todos
 
@@ -134,8 +136,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T22:03:37.673Z
-Stopped at: Completed 33-04-PLAN.md
+Last session: 2026-11-30T22:45:44.012Z
+Stopped at: Completed 33-05-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

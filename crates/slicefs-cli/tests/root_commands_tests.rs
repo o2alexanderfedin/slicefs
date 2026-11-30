@@ -454,3 +454,305 @@ fn bad_names_are_refused_and_write_nothing() {
         assert_eq!(now, registry, "name {name:?}");
     }
 }
+
+// ── root set, root unset, root clone (33-05) ──────────────────────────────────
+
+/// `slicefs <args>` with plain strings.
+fn run(args: &[&str]) -> Output {
+    let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| -> &std::ffi::OsStr { a.as_ref() }).collect();
+    slicefs(&args)
+}
+
+/// `slicefs root <sub> <store> <extra...>`.
+fn root(sub: &str, store: &Path, extra: &[&str]) -> Output {
+    let mut args: Vec<&std::ffi::OsStr> = vec!["root".as_ref(), sub.as_ref(), store.as_os_str()];
+    args.extend(extra.iter().map(|a| -> &std::ffi::OsStr { a.as_ref() }));
+    slicefs(&args)
+}
+
+/// The text of stderr, with a check that the command exited with `code`.
+fn failed(out: &Output, code: i32) -> String {
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(code), "stdout: {} stderr: {err}", String::from_utf8_lossy(&out.stdout));
+    err
+}
+
+/// `root create --name <name>`: the new ID.
+fn create_named(store: &Path, name: &str) -> RefId {
+    let out = create(store, &["--name", name]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    RefId::parse(String::from_utf8(out.stdout).unwrap().trim_end()).expect("a ref ID")
+}
+
+/// The ref `id` in `root list --json`.
+fn listed(store: &Path, id: &RefId) -> serde_json::Value {
+    list_json(store).get("refs").and_then(|r| r.as_array()).unwrap().iter().find(|r| r["id"] == id.to_string()).cloned().expect("the ref is listed")
+}
+
+/// What an offline property change must not touch: the head commit, the
+/// target of every ref, and the number of objects of the closed store.
+fn identity(store: &Path) -> (slicefs_traits::key::ObjectKey, Vec<(RefId, slicefs_traits::key::ObjectKey)>, u64) {
+    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let targets = state.registry.iter().map(|e| (e.id, e.target)).collect();
+    let objects = content::open_read_only(store).unwrap().stats().objects;
+    (state.head.unwrap().commit, targets, objects)
+}
+
+/// ROOT-03, T-33-15: set and unset change one property with one `RefPut` at
+/// the same target. No commit hash, no ref target and no object changes; a
+/// rename is `set name`; the owner ref keeps its properties through the
+/// commit that ends the command.
+#[test]
+fn set_and_unset_change_properties_and_no_commit_hash() {
+    let (_dir, store, main) = seeded();
+    let dev = create_named(&store, "dev");
+    let before = identity(&store);
+
+    let out = root("set", &store, &["dev", "note", "hello world"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("ref {dev}: note set\n"));
+    assert_eq!(listed(&store, &dev)["props"]["note"], "hello world");
+
+    let short = listed(&store, &dev)["id_short"].as_str().unwrap().to_owned();
+    let out = root("set", &store, &[&short, "name", "dev2"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let r = listed(&store, &dev);
+    assert_eq!((r["name"].as_str(), r["props"]["note"].as_str()), (Some("dev2"), Some("hello world")), "{r}");
+    // The old name is gone: it selects nothing now.
+    assert!(failed(&root("set", &store, &["dev", "x", "y"]), 1).contains("no ref matches"));
+
+    // The owner ref: its property change survives the commit of the command.
+    let out = root("set", &store, &["main", "note", "owner"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(listed(&store, &main)["props"]["note"], "owner");
+    assert_eq!(listed(&store, &main)["default"], true);
+
+    let out = run(&["--json", "root", "unset", &store.to_string_lossy(), "dev2", "note"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((v["id"].as_str(), v["key"].as_str(), v["value"].is_null()), (Some(dev.to_string().as_str()), Some("note"), true), "{v}");
+    let out = root("unset", &store, &["main", "note"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), format!("ref {main}: note removed\n"));
+
+    let r = listed(&store, &dev);
+    assert_eq!(r["name"], "dev2");
+    assert!(r["props"].get("note").is_none(), "{r}");
+    assert!(listed(&store, &main)["props"].get("note").is_none());
+    assert_eq!(identity(&store), before, "a property change must not change a commit, a target or an object");
+}
+
+/// ROOT-03, CONTEXT [Default branch]: `set <ref> default` moves the default
+/// (the old one loses it, also after a fresh scan); `unset <ref> default`
+/// leaves the store with no default.
+#[test]
+fn set_default_moves_the_default_and_unset_clears_it() {
+    let (_dir, store, main) = seeded();
+    let dev = create_named(&store, "dev");
+    let scan_default = || metadata::segment::scan_store(&store.join("segments")).unwrap().registry.default_ref();
+    let flags = || (listed(&store, &main)["default"].as_bool().unwrap(), listed(&store, &dev)["default"].as_bool().unwrap());
+    assert_eq!((flags(), scan_default()), ((true, false), Some(main)));
+
+    let out = root("set", &store, &["dev", "default"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!((flags(), scan_default()), ((false, true), Some(dev)));
+    assert!(listed(&store, &main)["props"].get("default").is_none(), "the old default lost the property");
+
+    let out = root("unset", &store, &["dev", "default"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("no default branch"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!((flags(), scan_default()), ((false, false), None));
+    // A branch that is not the default has no default to unset.
+    assert!(failed(&root("unset", &store, &["main", "default"]), 1).contains("has no property default"));
+
+    let out = root("set", &store, &["main", "default"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!((flags(), scan_default()), ((true, false), Some(main)));
+}
+
+/// ROOT-03, T-33-16, [Research OQ5]: a refused change writes nothing.
+#[test]
+fn reserved_and_bad_keys_are_refused() {
+    let (_dir, store, _main) = seeded();
+    create_named(&store, "dev");
+    let before = segment_listing(&store);
+    let registry = metadata::segment::scan_store(&store.join("segments")).unwrap().registry.encode_checkpoint();
+    let long_key = "k".repeat(65);
+    let long_value = "v".repeat(1025);
+    let cases: [(&[&str], &str); 10] = [
+        (&["set", "dev", "default", "x"], "takes no value"),
+        (&["set", "dev", "expires", "5"], "pin add --ttl"),
+        (&["unset", "dev", "expires"], "has no property expires"),
+        (&["set", "dev", "name", "-bad"], "start with '-'"),
+        (&["set", "dev", "name", ""], "must not be empty"),
+        (&["set", "dev", "name"], "needs a value"),
+        (&["set", "dev", "note"], "needs a value"),
+        (&["set", "dev", &long_key, "v"], "1 to 64 bytes"),
+        (&["set", "dev", "note", &long_value], "at most 1024 bytes"),
+        (&["set", "dev", "", "v"], "1 to 64 bytes"),
+    ];
+    for (args, text) in cases {
+        let (sub, rest) = args.split_first().unwrap();
+        let err = failed(&root(sub, &store, rest), 1);
+        assert!(err.contains(text), "{args:?}: {err}");
+        assert_eq!(segment_listing(&store), before, "{args:?}");
+        let now = metadata::segment::scan_store(&store.join("segments")).unwrap().registry.encode_checkpoint();
+        assert_eq!(now, registry, "{args:?}");
+    }
+    // `unset` of a key the ref lacks writes nothing either.
+    assert!(failed(&root("unset", &store, &["dev", "nokey"]), 1).contains("has no property nokey"));
+    assert_eq!(segment_listing(&store), before);
+}
+
+/// REG-04, T-33-18: a selector resolves to one ref or fails with a clear
+/// message, and a failure writes nothing.
+#[test]
+fn selectors_resolve_or_fail_clearly() {
+    let (_dir, store, _main) = seeded();
+    let a = create_named(&store, "x");
+    let b = create_named(&store, "x");
+    let before = segment_listing(&store);
+
+    let err = failed(&root("set", &store, &["x", "note", "v"]), 1);
+    assert!(err.contains("ambiguous"), "{err}");
+    assert!(err.contains(&a.to_string()) && err.contains(&b.to_string()), "both candidates are listed: {err}");
+    assert_eq!(segment_listing(&store), before);
+
+    let err = failed(&root("set", &store, &[&a.hex()[..5], "note", "v"]), 1);
+    assert!(err.contains("too short"), "{err}");
+    let err = failed(&root("unset", &store, &["nosuchref", "note"]), 1);
+    assert!(err.contains("no ref matches"), "{err}");
+    assert_eq!(segment_listing(&store), before);
+
+    // A full ID works, and so does a long prefix.
+    let out = root("set", &store, &[&a.to_string(), "note", "a"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = root("set", &store, &[&b.hex()[..16], "note", "b"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!((listed(&store, &a)["props"]["note"].as_str(), listed(&store, &b)["props"]["note"].as_str()), (Some("a"), Some("b")));
+}
+
+/// ROOT-04, T-33-17: a clone is a new branch at the commit of its source,
+/// with that commit as parent, no copied property, and no new object.
+#[test]
+fn clone_is_o1_with_the_source_commit_as_parent() {
+    let (_dir, store, main) = seeded();
+    let main_target = head(&store).commit;
+    let before = identity(&store).2;
+
+    let out = root("clone", &store, &["main", "--name", "feat"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let line = text.trim_end_matches('\n');
+    assert_eq!(line.len(), 36, "{text:?}");
+    let id = RefId::parse(line).expect("a ref ID");
+    assert_eq!(line.as_bytes()[14], b'7', "a UUIDv7: {line}");
+    assert_ne!(id, main);
+
+    let r = listed(&store, &id);
+    assert_eq!((r["kind"].as_str(), r["name"].as_str(), r["default"].as_bool()), (Some("branch"), Some("feat"), Some(false)), "{r}");
+    assert_eq!(r["target"], main_target.to_hex());
+    assert_eq!(r["parent"], main_target.to_hex());
+    assert_eq!(r["props"], serde_json::json!({ "name": "feat" }), "no property of the source is copied");
+    assert!(r["expires_at"].is_null());
+    assert_eq!(identity(&store).2, before, "a clone writes no object");
+    // The source is as it was.
+    let m = listed(&store, &main);
+    assert_eq!((m["name"].as_str(), m["default"].as_bool(), m["target"].as_str()), (Some("main"), Some(true), Some(main_target.to_hex().as_str())), "{m}");
+
+    // `--json` prints the ID and the target; no name gives no property.
+    let out = run(&["--json", "root", "clone", &store.to_string_lossy(), "feat"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["target"], main_target.to_hex());
+    let nameless = listed(&store, &RefId::parse(v["id"].as_str().unwrap()).unwrap());
+    assert_eq!(nameless["props"], serde_json::json!({}), "{nameless}");
+    assert_eq!(identity(&store).2, before);
+}
+
+/// ROOT-04: a clone is a branch or a tag; the source can be of any kind; a
+/// tag is no default; a bad name or kind writes nothing.
+#[test]
+fn clone_kinds_and_sources() {
+    let (_dir, store, _main) = seeded();
+    let main_target = head(&store).commit;
+    let plant_ids = plant_props(&store, &[(7, RefKind::Pin, "p7", vec![("expires", "1800000000"), ("k", "v")])]);
+
+    let out = root("clone", &store, &["main", "--kind", "tag", "--name", "v1"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let tag = RefId::parse(String::from_utf8(out.stdout).unwrap().trim_end()).unwrap();
+    let r = listed(&store, &tag);
+    assert_eq!((r["kind"].as_str(), r["target"].as_str(), r["parent"].as_str()), (Some("tag"), Some(main_target.to_hex().as_str()), Some(main_target.to_hex().as_str())));
+
+    // A branch from a tag.
+    let out = root("clone", &store, &["v1", "--name", "from-tag"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let from_tag = RefId::parse(String::from_utf8(out.stdout).unwrap().trim_end()).unwrap();
+    let r = listed(&store, &from_tag);
+    assert_eq!((r["kind"].as_str(), r["target"].as_str()), (Some("branch"), Some(main_target.to_hex().as_str())));
+
+    // A clone of a pin copies neither `expires` nor `k`.
+    let out = root("clone", &store, &[&plant_ids[0].to_string(), "--name", "from-pin"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let from_pin = listed(&store, &RefId::parse(String::from_utf8(out.stdout).unwrap().trim_end()).unwrap());
+    assert_eq!(from_pin["props"], serde_json::json!({ "name": "from-pin" }), "{from_pin}");
+    assert!(from_pin["expires_at"].is_null());
+
+    // A tag is never the default.
+    assert!(failed(&root("set", &store, &["v1", "default"]), 1).contains("only a branch"));
+    let before = segment_listing(&store);
+    // A pin is no kind of clone: clap refuses it.
+    failed(&root("clone", &store, &["main", "--kind", "pin"]), 2);
+    // A bad name, a missing source: nothing is written.
+    assert!(failed(&root("clone", &store, &["main", "--name", "-x"]), 1).contains("start with '-'"));
+    assert!(failed(&root("clone", &store, &["nosuchref"]), 1).contains("no ref matches"));
+    assert_eq!(segment_listing(&store), before);
+}
+
+/// Move the owner branch of `store` one commit on: a file written through
+/// the library, then a commit, as a mount does.
+fn move_main(store: &Path, file: &str) {
+    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
+    let mut meta = common::load_attached(store, io.clone());
+    meta.set_wal(create_wal(WalConfig::PerOp, store, next_segment(store)).unwrap());
+    let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+    let (ino, fh) = fs.test_create(1, file, 0o644, 0, 0, 0).unwrap();
+    fs.test_write(fh, 0, b"later").unwrap();
+    fs.test_release(ino, fh).unwrap();
+    fs.meta().commit().unwrap();
+    fs.meta().shutdown_wal().unwrap();
+    fs.content().close().unwrap();
+}
+
+/// ROOT-04: after a clone, the owner branch moves on and the clone stays at
+/// the old commit; a change of the clone leaves the source alone.
+#[test]
+fn clone_and_source_change_independently() {
+    let (_dir, store, main) = seeded();
+    let old = head(&store).commit;
+    let out = root("clone", &store, &["main", "--name", "feat"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let feat = RefId::parse(String::from_utf8(out.stdout).unwrap().trim_end()).unwrap();
+
+    move_main(&store, "b.txt");
+    let new = head(&store).commit;
+    assert_ne!(new, old, "the owner branch moved");
+    assert_eq!(listed(&store, &main)["target"], new.to_hex());
+    let f = listed(&store, &feat);
+    assert_eq!((f["target"].as_str(), f["parent"].as_str()), (Some(old.to_hex().as_str()), Some(old.to_hex().as_str())), "the clone stays at the old commit");
+
+    // The clone changes; the source does not.
+    let out = root("set", &store, &["feat", "name", "f2"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (m, f) = (listed(&store, &main), listed(&store, &feat));
+    assert_eq!((m["name"].as_str(), m["target"].as_str()), (Some("main"), Some(new.to_hex().as_str())), "{m}");
+    assert_eq!((f["name"].as_str(), f["target"].as_str()), (Some("f2"), Some(old.to_hex().as_str())), "{f}");
+
+    // A clone of the moved source starts at the new commit, with the new
+    // parent; the first clone is not affected.
+    let out = root("clone", &store, &["main", "--name", "feat2"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let feat2 = listed(&store, &RefId::parse(String::from_utf8(out.stdout).unwrap().trim_end()).unwrap());
+    assert_eq!((feat2["target"].as_str(), feat2["parent"].as_str()), (Some(new.to_hex().as_str()), Some(new.to_hex().as_str())));
+    assert_eq!(listed(&store, &feat)["target"], old.to_hex());
+}
