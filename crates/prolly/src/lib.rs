@@ -155,7 +155,7 @@ pub use cache::{CacheStats, Ctx, NodeCache};
 pub use range::{count, height, range, Range};
 pub use rule::{boundary_hash, boundary_hash_keyed, threshold, Splitter};
 pub use tree::{build, empty_root, get, get_in, iter, iter_in, walk, BuildStats, Builder, Cursor, NodeInfo};
-pub use visit::{visit, NodeVisit};
+pub use visit::{visit, visit_skipping, NodeVisit};
 
 /// The version of the boundary rule that wrote a node. Every node header
 /// carries it; a reader refuses another version. Version 1 is the integer
