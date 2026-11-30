@@ -26,7 +26,9 @@
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use thiserror::Error;
 
-use crate::store_io::{NodeRead, NodeWrite};
+use chunk_store::file::FileReader;
+
+use crate::store_io::{to_id, NodeRead, NodeWrite};
 
 /// The first bytes of every commit object: the domain tag and a zero byte.
 pub const COMMIT_PREFIX: &[u8; 18] = b"slicefs-commit-v1\0";
@@ -39,6 +41,10 @@ pub const MAX_MESSAGE: usize = 64 * 1024;
 
 /// Bytes of an encoding with no parent and no message.
 const FIXED: usize = COMMIT_PREFIX.len() + 1 + KEY_BYTES + 1 + 8 + 16 + 4;
+
+/// Bytes of the largest commit: 255 parents and a message of [`MAX_MESSAGE`].
+/// `read_commit` refuses a larger object before it reads it.
+pub const MAX_COMMIT_BYTES: usize = FIXED + u8::MAX as usize * KEY_BYTES + MAX_MESSAGE;
 
 /// A commit. `tree` is a strong link (GC keeps it); `parents` are weak
 /// links (GC never follows them, CMT-03).
@@ -155,9 +161,19 @@ pub fn write_commit(w: &mut impl NodeWrite, c: &Commit) -> ObjectKey {
     w.put_node(&c.encode())
 }
 
-/// Read and decode the commit object `key`.
+/// Read and decode the commit object `key`. An object over
+/// [`MAX_COMMIT_BYTES`] is not a commit; it is refused from its length,
+/// before its bytes are read, so a key that names a large file never
+/// brings the file into RAM.
 pub fn read_commit(r: &mut impl NodeRead, key: &ObjectKey) -> Result<Commit, CommitError> {
-    let bytes = r.get_node(key).map_err(|e| CommitError::Missing { key: *key, reason: e.to_string() })?;
+    let missing = |e: chunk_store::Error| CommitError::Missing { key: *key, reason: e.to_string() };
+    let cs = r.chunk_store();
+    let mut f = FileReader::open(cs, to_id(key)).map_err(missing)?;
+    let len = f.len();
+    if len > MAX_COMMIT_BYTES as u64 {
+        return Err(CommitError::Bad(format!("an object of {len} bytes, over the commit limit of {MAX_COMMIT_BYTES}")));
+    }
+    let bytes = f.read(cs, 0, len as usize).map_err(missing)?;
     Commit::decode(&bytes)
 }
 
@@ -216,6 +232,34 @@ mod tests {
         let n = b.len();
         b[n - 1] = 0xFF;
         assert!(Commit::decode(&b).is_err(), "utf-8");
+    }
+
+    /// A chunk store with `values` in it, and a reader over it.
+    fn store_with(values: &[&[u8]]) -> (tempfile::TempDir, crate::store_io::NodeReader, Vec<ObjectKey>) {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let cs = Arc::new(chunk_store::ChunkStore::open(dir.path(), chunk_store::Options::default()).unwrap());
+        let keys = values.iter().map(|v| crate::store_io::put_value(&cs, v).unwrap()).collect();
+        (dir, crate::store_io::NodeReader(cs), keys)
+    }
+
+    /// The largest commit reads back; an object over the commit size is
+    /// refused for its size, before its bytes are read (review WR-05).
+    #[test]
+    fn read_commit_refuses_an_object_over_the_commit_size() {
+        let largest = Commit {
+            parents: (0..255).map(ObjectKey::example).collect(),
+            message: Some("m".repeat(MAX_MESSAGE)),
+            ..sample(0, None)
+        };
+        let bytes = largest.encode();
+        assert_eq!(bytes.len(), MAX_COMMIT_BYTES);
+        let mut padded = bytes.clone();
+        padded.resize(4 * MAX_COMMIT_BYTES, 0);
+        let (_dir, mut io, keys) = store_with(&[&bytes, &padded]);
+        assert_eq!(read_commit(&mut io, &keys[0]).unwrap(), largest);
+        let e = read_commit(&mut io, &keys[1]).unwrap_err();
+        assert!(matches!(&e, CommitError::Bad(m) if m.contains(&padded.len().to_string())), "{e}");
     }
 
     #[test]
