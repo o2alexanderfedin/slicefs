@@ -270,3 +270,71 @@ pub fn run_root(cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_text() {
+        assert_eq!(utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(utc(951_782_399), "2000-02-28T23:59:59Z");
+        assert_eq!(utc(4_102_444_800), "2100-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn printable_escapes_control_chars() {
+        let p = printable("a\u{1b}[2Jb");
+        assert!(!p.contains('\u{1b}'), "{p:?}");
+        assert!(p.contains('a') && p.contains('b'), "{p:?}");
+        assert!(!printable("a\nb\r\u{7}").chars().any(char::is_control));
+        assert_eq!(printable("Grüße"), "Grüße");
+    }
+
+    fn io_err(kind: io::ErrorKind) -> SegmentError {
+        SegmentError::Io(io::Error::from(kind))
+    }
+
+    #[test]
+    fn scan_retry_is_bounded() {
+        // A segment that vanishes, then a header that is not written yet,
+        // then success: three calls.
+        let mut calls = 0;
+        let r = scan_with_retry(|| {
+            calls += 1;
+            match calls {
+                1 => Err(io_err(io::ErrorKind::NotFound)),
+                2 => Err(io_err(io::ErrorKind::UnexpectedEof)),
+                _ => Ok(calls),
+            }
+        });
+        assert_eq!((r.unwrap(), calls), (3, 3));
+
+        // A cause that stays: exactly three calls, then the error.
+        let mut calls = 0;
+        let r = scan_with_retry::<()>(|| {
+            calls += 1;
+            Err(io_err(io::ErrorKind::InvalidData))
+        });
+        assert!(matches!(r, Err(SegmentError::Io(_))));
+        assert_eq!(calls, 3);
+
+        // A damaged store, or an error that a retry cannot fix: one call.
+        let mut calls = 0;
+        let r = scan_with_retry::<()>(|| {
+            calls += 1;
+            Err(SegmentError::Corrupt("bad".to_owned()))
+        });
+        assert!(matches!(r, Err(SegmentError::Corrupt(_))));
+        assert_eq!(calls, 1);
+        let mut calls = 0;
+        let r = scan_with_retry::<()>(|| {
+            calls += 1;
+            Err(io_err(io::ErrorKind::PermissionDenied))
+        });
+        assert!(r.is_err());
+        assert_eq!(calls, 1);
+    }
+}

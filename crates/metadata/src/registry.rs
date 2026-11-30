@@ -694,6 +694,119 @@ mod tests {
         reg.apply_put(RefEntry { target, ..entry(n, kind, false, 0) });
     }
 
+    #[test]
+    fn validate_name_refuses_the_reg04_cases() {
+        assert_eq!(validate_name(""), Err(NameError::Empty));
+        assert_eq!(validate_name("-x"), Err(NameError::LeadingDash));
+        assert_eq!(validate_name("a\u{7}b"), Err(NameError::Control));
+        assert_eq!(validate_name("a\nb"), Err(NameError::Control));
+        assert_eq!(validate_name(&"a".repeat(256)), Err(NameError::TooLong { len: 256 }));
+        assert_eq!(validate_name(&"a".repeat(255)), Ok(()));
+        // The limit is in bytes: 128 two-byte chars are 256 bytes.
+        assert_eq!(validate_name(&"é".repeat(128)), Err(NameError::TooLong { len: 256 }));
+        for ok in ["main", "v1.0", "deadbeef01", "Grüße", "a-b"] {
+            assert_eq!(validate_name(ok), Ok(()), "{ok}");
+        }
+        let id = RefId::new_v7(1_700_000_000_000, [5; 10]);
+        for text in [id.to_string(), id.hex(), id.hex().to_uppercase(), id.to_string().to_uppercase()] {
+            assert_eq!(validate_name(&text), Err(NameError::LooksLikeId), "{text}");
+        }
+        // Every refusal names its rule.
+        assert!(NameError::LooksLikeId.to_string().contains("UUID"));
+        assert!(NameError::TooLong { len: 256 }.to_string().contains("255"));
+    }
+
+    #[test]
+    fn ref_id_text_round_trips() {
+        let id = RefId::new_v7(1_700_000_000_123, [0xAB; 10]);
+        assert_eq!(id.hex().len(), 32);
+        assert_eq!(RefId::parse(&id.to_string()), Some(id));
+        assert_eq!(RefId::parse(&id.hex()), Some(id));
+        assert_eq!(RefId::parse(&id.hex().to_uppercase()), Some(id));
+        assert_eq!(id.hex(), id.to_string().replace('-', ""));
+        let hex = id.hex();
+        assert_eq!(RefId::parse(&hex[..31]), None);
+        assert_eq!(RefId::parse(&format!("{hex}0")), None);
+        assert_eq!(RefId::parse(&id.to_string().replacen('-', "", 1)), None);
+        let mut moved = id.to_string().into_bytes();
+        moved.swap(8, 9);
+        assert_eq!(RefId::parse(std::str::from_utf8(&moved).unwrap()), None);
+        assert_eq!(RefId::parse(&format!("{}g", &hex[..31])), None);
+        assert_eq!(RefId::parse(""), None);
+        assert_eq!(RefId::parse("é".repeat(16).as_str()), None, "32 bytes that are not hex");
+    }
+
+    #[test]
+    fn short_prefixes_are_unique_and_at_least_six() {
+        let mut r = Registry::new();
+        assert!(r.short_prefix_lens().is_empty());
+
+        let one = RefId::new_v7(1_700_000_000_000, [1; 10]);
+        r.apply_put(RefEntry { id: one, ..entry(1, RefKind::Branch, false, 0) });
+        assert_eq!(r.short_prefix_lens(), vec![6]);
+
+        // Same millisecond: the first 13 hex digits are shared.
+        let two = RefId::new_v7(1_700_000_000_000, [2; 10]);
+        r.apply_put(RefEntry { id: two, ..entry(2, RefKind::Branch, false, 0) });
+        let lens = r.short_prefix_lens();
+        assert_eq!(lens.len(), 2);
+        assert!(lens.iter().all(|&l| l > 12), "{lens:?}");
+        let (a, b) = (one.hex(), two.hex());
+        assert_ne!(a[..lens[0]], b[..lens[0]]);
+        assert_ne!(a[..lens[1]], b[..lens[1]]);
+
+        // 50 refs of one millisecond with random tails.
+        let mut r = Registry::new();
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        for n in 0..50u8 {
+            let mut rand = [0u8; 10];
+            for b in &mut rand {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = x as u8;
+            }
+            r.apply_put(RefEntry { id: RefId::new_v7(1_700_000_000_000, rand), ..entry(n, RefKind::Tag, false, 0) });
+        }
+        let ids: Vec<String> = r.iter().map(|e| e.id.hex()).collect();
+        let lens = r.short_prefix_lens();
+        assert_eq!(lens.len(), ids.len());
+        for (i, (id, &len)) in ids.iter().zip(&lens).enumerate() {
+            assert!((6..=32).contains(&len), "{len}");
+            let prefix = &id[..len];
+            for (j, other) in ids.iter().enumerate() {
+                assert!(i == j || !other.starts_with(prefix), "{prefix} of {id} also starts {other}");
+            }
+            // And it is the shortest such prefix (but not under 6).
+            if len > 6 {
+                let shorter = &id[..len - 1];
+                assert!(ids.iter().enumerate().any(|(j, o)| i != j && o.starts_with(shorter)), "{shorter} is already unique");
+            }
+        }
+    }
+
+    #[test]
+    fn expires_at_reads_decimal_seconds_only() {
+        let with = |v: &str| {
+            let mut e = entry(1, RefKind::Pin, false, 0);
+            e.props.insert("expires".to_owned(), v.to_owned());
+            e.expires_at()
+        };
+        assert_eq!(with("1700000000"), Some(1_700_000_000));
+        assert_eq!(with("abc"), None);
+        assert_eq!(with(""), None);
+        assert_eq!(with("+5"), None);
+        assert_eq!(with("-5"), None);
+        assert_eq!(with("99999999999999999999999"), None, "does not fit: never expires");
+        assert_eq!(entry(1, RefKind::Pin, false, 0).expires_at(), None);
+    }
+
+    #[test]
+    fn kind_names() {
+        let names: Vec<_> = [RefKind::Branch, RefKind::Tag, RefKind::Pin, RefKind::Temp].map(RefKind::name).to_vec();
+        assert_eq!(names, ["branch", "tag", "pin", "temp"]);
+    }
+
     /// One tag, one pin and one branch, two of them on one commit, and a
     /// mounted head: each commit and each tree once, in ref order, and the
     /// parents (not in the store at all) are never read.
