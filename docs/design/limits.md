@@ -19,7 +19,7 @@ held whole in RAM.
 | Length of one name | 255 bytes | `NAME_MAX` in `crates/metadata/src/store.rs` |
 | Depth checked by a rename | 2^20 ancestor levels | `MAX_ANCESTOR_STEPS` in `crates/slicefs-cli/src/filesystem.rs` |
 | Live roots per store | 1 (one mount per store at a time) | mount lock |
-| Refs per store (branches, tags, pins) | soft limit about 10,000; see "Roots and refs" below | `crates/metadata/src/registry.rs` |
+| Refs per store (branches, tags, pins) | soft limit 10,000, measured ([ref-scale.md](../research/ref-scale.md)); see "Roots and refs" below | `crates/metadata/src/registry.rs` |
 | Stores | no limit (each store is its own folder) | — |
 | Prolly tree entry (key and value) | 2,048 bytes | `MAX_ENTRY` in `crates/prolly/src/lib.rs` |
 | Prolly key | 1,024 bytes | `MAX_KEY` |
@@ -78,11 +78,34 @@ held whole in RAM.
 - **Limit to note:** the ref registry is held whole in RAM
   (`Registry` in `crates/metadata/src/registry.rs`). It is stored as one
   record in each `RootUpdate` checkpoint of the write log. The soft limit is
-  about 10,000 refs. More refs would break the rule that no list grows
-  without limit in RAM. A registry as a prolly tree is later work.
-- GC gets its roots from the registry alone. With N refs the GC mark visits
-  up to N times the node count of one tree; shared subtrees are not skipped
-  yet (owner decision of Phase 26; skipping them is later work).
+  10,000 refs, measured in
+  [docs/research/ref-scale.md](../research/ref-scale.md): with 10,000 refs
+  that have short names the registry is 768,900 bytes and a commit takes 95
+  to 104 ms (85 ms with 1 ref). The hard caps are 16,384 refs and a 32 MiB
+  checkpoint. More refs would break the rule that no list grows without
+  limit in RAM. A registry as a prolly tree is later work.
+- GC gets its roots from the registry, plus the head. The mark keeps an
+  exact visited set of tree nodes for each map (internal nodes and leaves,
+  with leaves at most a quarter of it), at most 16 MiB in total. A node that
+  an earlier root of the same mark has walked is skipped before it is read.
+  So refs whose trees share nodes cost one walk plus their changed paths.
+  Measured on a 1,000,000-file state: the mark takes 3.95 s with 1 root,
+  4.03 s with 100 roots and 11.24 s with 10,000 roots, which is less than
+  1 ms for each extra root. Past the caps of the set, the cost grows toward
+  one walk per ref. Scrub does not skip nodes.
+- A GC copies the registry once for each part, inside the gate hold of its
+  start. It keeps the first copy for the whole run, so a ref that is deleted
+  during a GC keeps its objects until the run ends. A ref or a head commit
+  that is made between parts is rooted too.
+- A ref made from a raw commit hash is verified first (its commit and the
+  whole state it names must read). It is refused while a GC runs
+  (`GcRunning`; retry after the GC). A target that is not whole is refused
+  (`TargetUnresolved`). A ref to the head or to a commit that a ref already
+  names is made as before.
+- `GcRoots::push_commit` is quadratic in the number of distinct commits:
+  445 ms for 10,000 and 1,193 ms for 16,384 synthetic pairs (measured). It
+  runs once for each GC part. It is not fixed; the hard cap of 16,384 refs
+  bounds it.
 - One namespace over many stores (a global root) does not exist yet.
 
 ## Metadata entries

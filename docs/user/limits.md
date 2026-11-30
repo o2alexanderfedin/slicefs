@@ -130,8 +130,14 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   ([#92](https://github.com/o2alexanderfedin/slicefs/issues/92)). A second
   mount of the same store is refused while a mount runs. The lock is a
   `flock` on the store folder. A file system with no `flock` gives no lock.
-- The ref registry (branches, tags, pins) is held whole in RAM. The soft
-  limit is about 10,000 refs; no test measures it.
+- The ref registry (branches, tags, pins) is held whole in RAM and written
+  whole in every commit. The soft limit is 10,000 refs. It was measured with
+  10,000 refs that have short names: the registry is 768,900 bytes (80 bytes
+  with 1 ref), and a commit takes 95 to 104 ms (85 ms with 1 ref). The hard
+  caps are 16,384 refs and a 32 MiB registry. A GC with 10,000 refs on
+  commits that share one 1,000,000-file state marks in 11.24 s (3.95 s with
+  1 ref). These numbers are from a Mac with an Intel CPU; fsync costs differ
+  on Linux. See [docs/research/ref-scale.md](../research/ref-scale.md).
 - No command makes a tag, and no command mounts one. A store has one
   writable root; more roots per store are a design only
   ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
