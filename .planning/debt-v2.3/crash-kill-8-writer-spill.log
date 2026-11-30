@@ -1,0 +1,83 @@
+crash-host: mode=kill seed=e3a51e89756151d6 out=/Users/alexanderfedin/projects/slicefs/target/crash-out container=slicefs-crash-e3a51e89756151d6-kill
+crash-test mode=kill base_seed=e3a51e89756151d6 rounds=8 only=- procs=4 rate_kib=1024 kill_ms=3000-75000 snap_every=5 plant=- build=release rev=77713f9396b2bd2771d014054fa69cff608e2c0b code=75450208df4c5afce9a733dfd2019f74d6713203 dirty=yes
+env kernel=7.2.12-orbstack-00394-gbecdd6130068 cpus=32 workers=8(default) commit_interval=default gc_interval=default
+format: slicefs-store 8 (store header with feature flags, prolly metadata maps)
+LOAD STARTED round=1 seed=c3472856c0444efd kill_after_ms=49980
+/dk/crash.sh: line 271:   559 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=837 lo=836 hi=838 ops=838
+check p1: pass k=822 lo=821 hi=823 ops=823
+check p2: pass k=581 lo=579 hi=582 ops=582
+check p3: pass k=509 lo=508 hi=510 ops=510
+round 1/8 seed=c3472856c0444efd kill_after_ms=49980 ops=838,823,582,510 fsynced=836,821,579,508 matched=837,822,581,509 commits=1 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=38 time=55s result=PASS
+LOAD STARTED round=2 seed=135b3a4e4c19664f kill_after_ms=5293
+/dk/crash.sh: line 271:   802 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=180 lo=168 hi=181 ops=181
+check p1: pass k=160 lo=159 hi=161 ops=161
+check p2: pass k=165 lo=165 hi=166 ops=166
+check p3: pass k=209 lo=205 hi=210 ops=210
+round 2/8 seed=135b3a4e4c19664f kill_after_ms=5293 ops=181,161,166,210 fsynced=168,159,165,205 matched=180,160,165,209 commits=0 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=33 time=9s result=PASS
+LOAD STARTED round=3 seed=f8095e13bac976d9 kill_after_ms=60743
+/dk/crash.sh: line 271:  1013 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=892 lo=873 hi=893 ops=893
+check p1: pass k=1108 lo=1102 hi=1109 ops=1109
+check p2: pass k=935 lo=934 hi=936 ops=936
+check p3: pass k=663 lo=656 hi=664 ops=664
+round 3/8 seed=f8095e13bac976d9 kill_after_ms=60743 ops=893,1109,936,664 fsynced=873,1102,934,656 matched=892,1108,935,663 commits=2 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=48 time=64s result=PASS
+LOAD STARTED round=4 seed=2bea365723c3bfa8 kill_after_ms=36682
+/dk/crash.sh: line 271:  1255 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=658 lo=653 hi=659 ops=659
+check p1: pass k=947 lo=946 hi=948 ops=948
+check p2: pass k=825 lo=823 hi=826 ops=826
+check p3: pass k=647 lo=647 hi=648 ops=648
+round 4/8 seed=2bea365723c3bfa8 kill_after_ms=36682 ops=659,948,826,648 fsynced=653,946,823,647 matched=658,947,825,647 commits=1 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=40 time=40s result=PASS
+LOAD STARTED round=5 seed=04271fa27b462ec8 kill_after_ms=66453
+/dk/crash.sh: line 271:  1477 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=1244 lo=1244 hi=1245 ops=1245
+check p1: pass k=995 lo=986 hi=996 ops=996
+check p2: pass k=1879 lo=1879 hi=1880 ops=1880
+check p3: pass k=1003 lo=1003 hi=1004 ops=1004
+snapshot 1 made after round 5: name=crash-r5 entries=164 sha256=b9152c622efc0013 time=0s
+round 5/8 seed=04271fa27b462ec8 kill_after_ms=66453 ops=1245,996,1880,1004 fsynced=1244,986,1879,1003 matched=1244,995,1879,1003 commits=2 gcs=1 remount_s=1 scrub=clean stats=ok snapshots=0/0 gc=ok store_mib=53 time=71s result=PASS
+LOAD STARTED round=6 seed=8923de452849d3f1 kill_after_ms=71842
+/dk/crash.sh: line 271:  1743 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=1165 lo=1165 hi=1166 ops=1166
+check p1: pass k=1214 lo=1206 hi=1215 ops=1215
+check p2: pass k=1477 lo=1473 hi=1478 ops=1478
+check p3: pass k=942 lo=938 hi=943 ops=943
+round 6/8 seed=8923de452849d3f1 kill_after_ms=71842 ops=1166,1215,1478,943 fsynced=1165,1206,1473,938 matched=1165,1214,1477,942 commits=2 gcs=1 remount_s=0 scrub=clean stats=ok snapshots=1/1 gc=ok store_mib=96 time=77s result=PASS
+LOAD STARTED round=7 seed=2ff83db4d1a9d173 kill_after_ms=8344
+/dk/crash.sh: line 271:  2026 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=367 lo=365 hi=368 ops=368
+check p1: pass k=233 lo=230 hi=234 ops=234
+check p2: pass k=288 lo=288 hi=289 ops=289
+check p3: pass k=227 lo=227 hi=228 ops=228
+round 7/8 seed=2ff83db4d1a9d173 kill_after_ms=8344 ops=368,234,289,228 fsynced=365,230,288,227 matched=367,233,288,227 commits=0 gcs=0 remount_s=0 scrub=clean stats=ok snapshots=1/1 gc=ok store_mib=89 time=13s result=PASS
+LOAD STARTED round=8 seed=644db359b0759066 kill_after_ms=24200
+/dk/crash.sh: line 271:  2268 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=549 lo=544 hi=550 ops=550
+check p1: pass k=496 lo=494 hi=497 ops=497
+check p2: pass k=454 lo=446 hi=455 ops=455
+check p3: pass k=357 lo=356 hi=358 ops=358
+round 8/8 seed=644db359b0759066 kill_after_ms=24200 ops=550,497,455,358 fsynced=544,494,446,356 matched=549,496,454,357 commits=0 gcs=0 remount_s=1 scrub=clean stats=ok snapshots=1/1 gc=ok store_mib=102 time=28s result=PASS
+stats: SliceFS Store Statistics
+stats: ========================
+stats: Logical bytes    : 84.32 MiB (88414943 bytes)
+stats: Unique content   : 84.32 MiB (88414943 bytes) (each distinct file content once)
+stats: CAS bytes        : 205.31 MiB (215280080 bytes) (packs/, apparent size)
+stats: CAS on disk      : 194.49 MiB (203939840 bytes) (packs/, allocated blocks)
+stats: Host disk used   : 194.95 MiB (204423168 bytes) (whole store, allocated blocks)
+stats: File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+stats: Overall ratio    : 0.41x (logical / CAS bytes; block dedup and format cost included)
+stats: Content sharing  : 97 unique, 0 shared by 2, 0 shared by 3+
+stats: Snapshot count   : 1
+stats: Mounted          : no
+stats: Store format     : 8
+stats: Chunk profile    : 4/8/32 KiB
+stats: Feature flags    : none
+stats: Access           : read-write
+stats: 
+stats: Snapshots
+stats: ---------
+stats:   v1: crash-r5 (created 1795999578)
+RESULT crash-kill: PASS rounds=8 time=358s
+exit 0

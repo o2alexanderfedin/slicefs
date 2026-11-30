@@ -263,6 +263,11 @@ pub struct Options {
     /// it (files that a crash left). [`ChunkStore::open`] sets
     /// `<dir>/gc-tmp` if none. None: a GC fails.
     pub gc_tmp_dir: Option<PathBuf>,
+    /// The folder for the sorted temp files of the `.idx` entries of the
+    /// active pack (#207). A writable open removes it (files that a crash
+    /// left). [`ChunkStore::open`] sets `<dir>/idx-tmp` if none. None: the
+    /// entries stay in RAM (about 56 bytes per record of the pack).
+    pub idx_tmp_dir: Option<PathBuf>,
     /// IDs in one sorted chunk of the exact mark (RAM: 33 bytes each). A
     /// tuning and test knob.
     pub gc_sort_chunk_ids: usize,
@@ -305,6 +310,7 @@ impl Default for Options {
             index_idle_merge_after: Some(index::IDLE_MERGE_AFTER),
             gc_touched_exact: 1 << 16,
             gc_tmp_dir: None,
+            idx_tmp_dir: None,
             gc_sort_chunk_ids: extsort::SORT_CHUNK_BYTES / ID_LEN,
             gc_merge_fan_in: extsort::MERGE_FAN_IN,
             gc_free_space: None,
@@ -712,11 +718,7 @@ fn encode_index(entries: &[(ObjectId, Loc)], exact: bool) -> Vec<u8> {
     b.extend_from_slice(&v.to_le_bytes());
     b.extend_from_slice(&(entries.len() as u64).to_le_bytes());
     for (id, l) in sorted {
-        b.extend_from_slice(&id.0);
-        b.extend_from_slice(&l.offset.to_le_bytes());
-        b.extend_from_slice(&l.stored.to_le_bytes());
-        b.extend_from_slice(&l.raw.to_le_bytes());
-        b.push(l.flags);
+        b.extend_from_slice(&encode_idx_entry(id, l));
     }
     let crc = crc32c::crc32c(&b);
     b.extend_from_slice(&crc.to_le_bytes());
@@ -731,16 +733,6 @@ fn idx_exact(b: &[u8]) -> bool {
     let (body, crc) = b.split_at(b.len() - 4);
     crc32c::crc32c(body) == u32::from_le_bytes(crc.try_into().unwrap())
         && u16::from_le_bytes([b[4], b[5]]) & IDX_EXACT != 0
-}
-
-/// The intact `.idx` `b` without the [`IDX_EXACT`] bit (a new CRC).
-fn idx_without_exact(b: &[u8]) -> Vec<u8> {
-    let mut out = b[..b.len() - 4].to_vec();
-    let v = u16::from_le_bytes([out[4], out[5]]) & !IDX_EXACT;
-    out[4..6].copy_from_slice(&v.to_le_bytes());
-    let crc = crc32c::crc32c(&out);
-    out.extend_from_slice(&crc.to_le_bytes());
-    out
 }
 
 /// The trust floor of the store (see `locality.rs`): 0 if there is no
@@ -885,7 +877,8 @@ struct Active {
     num: u64,
     file: Box<dyn PackFile>,
     len: u64,
-    entries: Vec<(ObjectId, Loc)>,
+    /// The `.idx` entries of the pack, written at seal.
+    entries: IdxEntries,
     /// Bytes appended since the last sync.
     dirty: bool,
     /// A handle that syncs the pack with no store lock held (`None`: the
@@ -904,11 +897,66 @@ struct Active {
 }
 
 impl Active {
-    fn new(num: u64, file: Box<dyn PackFile>, len: u64, entries: Vec<(ObjectId, Loc)>, dirty: bool) -> Self {
+    /// `spill`: the temp folder of the store and the records of the sort
+    /// buffer (see [`IdxEntries`]).
+    fn new(num: u64, file: Box<dyn PackFile>, len: u64, entries: Vec<(ObjectId, Loc)>, dirty: bool, spill: Option<(&Path, usize)>) -> Result<Self> {
         let sync = file.sync_handle();
         let writer = file.writer();
-        Active { num, file, len, entries, dirty, sync, published: 0, writer, writing: None }
+        let entries = IdxEntries::new(spill, entries)?;
+        Ok(Active { num, file, len, entries, dirty, sync, published: 0, writer, writing: None })
     }
+}
+
+/// The `.idx` entries of the active pack (#207). With a temp folder (each
+/// store of the CLI has one), they go to an external sorter: 4 MiB in RAM,
+/// then sorted temp files below it, so RAM does not grow with the records
+/// of the pack. Without one (a store in RAM, the tests), a list in RAM.
+enum IdxEntries {
+    Ram(Vec<(ObjectId, Loc)>),
+    Sorted { sorter: extsort::Sorter<IDX_ENTRY>, n: u64 },
+}
+
+impl IdxEntries {
+    fn new(spill: Option<(&Path, usize)>, entries: Vec<(ObjectId, Loc)>) -> Result<Self> {
+        let Some((dir, chunk_records)) = spill else { return Ok(IdxEntries::Ram(entries)) };
+        let cfg = extsort::SortCfg { chunk_records, fan_in: extsort::MERGE_FAN_IN };
+        let mut e = IdxEntries::Sorted { sorter: extsort::Sorter::new(Arc::new(extsort::TmpDir::new(dir)?), "idx", cfg), n: 0 };
+        for (id, l) in entries {
+            e.push(id, l)?;
+        }
+        Ok(e)
+    }
+
+    fn push(&mut self, id: ObjectId, l: Loc) -> Result<()> {
+        match self {
+            IdxEntries::Ram(v) => v.push((id, l)),
+            IdxEntries::Sorted { sorter, n } => {
+                sorter.push(encode_idx_entry(&id, &l))?;
+                *n += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            IdxEntries::Ram(v) => v.is_empty(),
+            IdxEntries::Sorted { n, .. } => *n == 0,
+        }
+    }
+}
+
+/// One `.idx` entry as it is in the file. Its bytes start with the ID, so
+/// the byte order of the entries is the ID order of `encode_index`.
+fn encode_idx_entry(id: &ObjectId, l: &Loc) -> [u8; IDX_ENTRY] {
+    let mut e = [0u8; IDX_ENTRY];
+    e[..ID_LEN].copy_from_slice(&id.0);
+    let o = ID_LEN;
+    e[o..o + 8].copy_from_slice(&l.offset.to_le_bytes());
+    e[o + 8..o + 12].copy_from_slice(&l.stored.to_le_bytes());
+    e[o + 12..o + 16].copy_from_slice(&l.raw.to_le_bytes());
+    e[o + 16] = l.flags;
+    e
 }
 
 /// A sync that runs with no store lock (see `ChunkStore::sync`): what it
@@ -959,6 +1007,11 @@ struct Inner {
     /// A flush runs now (see `ChunkStore::flush_if_full`), and signals its
     /// end: one flush at a time, and no GC install meanwhile.
     flushing: Option<SyncWait>,
+    /// The temp folder for the `.idx` entries of the active pack (see
+    /// [`IdxEntries`]); `None`: they stay in RAM.
+    /// With the records of the sort buffer (the bytes of
+    /// `Options::gc_sort_chunk_ids` IDs).
+    idx_spill: Option<(PathBuf, usize)>,
 }
 
 /// A slow step that `put` does without the store lock before its append
@@ -982,7 +1035,7 @@ struct SealJob {
     io: Arc<dyn PackIo>,
     num: u64,
     file: Box<dyn PackFile>,
-    idx: Vec<u8>,
+    idx: IdxEntries,
     dirty: bool,
 }
 
@@ -993,7 +1046,45 @@ impl SealJob {
             self.file.sync()?;
         }
         let synced = t.elapsed();
-        self.io.write_durable(self.num, Kind::Idx, &self.idx)?;
+        match self.idx {
+            IdxEntries::Ram(e) => self.io.write_durable(self.num, Kind::Idx, &encode_index(&e, true))?,
+            IdxEntries::Sorted { sorter, n } => {
+                // The sorted entries stream into the file: header, entries,
+                // CRC (the layout of `encode_index`).
+                let sorted = sorter.finish()?;
+                let parts = |sink: &mut dyn FnMut(&[u8]) -> io::Result<()>| -> io::Result<()> {
+                    let mut head = Vec::with_capacity(14);
+                    head.extend_from_slice(IDX_MAGIC);
+                    head.extend_from_slice(&(FORMAT_VERSION | IDX_EXACT).to_le_bytes());
+                    head.extend_from_slice(&n.to_le_bytes());
+                    let mut crc = crc32c::crc32c(&head);
+                    sink(&head)?;
+                    let mut r = sorted.reader()?;
+                    let mut buf = Vec::with_capacity(IDX_WINDOW * IDX_ENTRY);
+                    let mut seen = 0u64;
+                    loop {
+                        let next = r.next_rec()?;
+                        if let Some(e) = &next {
+                            buf.extend_from_slice(e);
+                            seen += 1;
+                        }
+                        if buf.len() >= IDX_WINDOW * IDX_ENTRY || (next.is_none() && !buf.is_empty()) {
+                            crc = crc32c::crc32c_append(crc, &buf);
+                            sink(&buf)?;
+                            buf.clear();
+                        }
+                        if next.is_none() {
+                            break;
+                        }
+                    }
+                    if seen != n {
+                        return Err(io::Error::other(format!("the .idx of pack {} has {seen} sorted entries, want {n}", self.num)));
+                    }
+                    sink(&crc.to_le_bytes())
+                };
+                self.io.write_durable_parts(self.num, Kind::Idx, &parts)?;
+            }
+        }
         retry::log(&format!("seal num={} sync_s={:.3} idx_s={:.3} bg=1",
             self.num, synced.as_secs_f64(), (t.elapsed() - synced).as_secs_f64()));
         Ok(())
@@ -1557,6 +1648,9 @@ impl ChunkStore {
         if opts.gc_tmp_dir.is_none() {
             opts.gc_tmp_dir = Some(dir.join("gc-tmp"));
         }
+        if opts.idx_tmp_dir.is_none() {
+            opts.idx_tmp_dir = Some(dir.join("idx-tmp"));
+        }
         let files = Arc::new(FileIo::new(dir.join("packs")));
         Self::open_with(Arc::new(retry::RetryingIo::new(files)), opts)
     }
@@ -1576,11 +1670,14 @@ impl ChunkStore {
     /// pack: a writable open writes a new index, a read-only open keeps it
     /// in RAM.
     pub fn open_with(io: Arc<dyn PackIo>, opts: Options) -> Result<Self> {
-        if let (Some(d), false) = (&opts.gc_tmp_dir, opts.read_only) {
-            // The temp files of a full GC that a crash ended.
-            match std::fs::remove_dir_all(d) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
+        if !opts.read_only {
+            // The temp files of a full GC, or of an active pack, that a
+            // crash ended.
+            for d in [&opts.gc_tmp_dir, &opts.idx_tmp_dir].into_iter().flatten() {
+                match std::fs::remove_dir_all(d) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => {}
+                }
             }
         }
         if !io.prepare(opts.read_only)? {
@@ -1649,6 +1746,10 @@ impl ChunkStore {
             sealing: None,
             creating: None,
             flushing: None,
+            idx_spill: match (&opts.idx_tmp_dir, opts.read_only) {
+                (Some(d), false) => Some((d.clone(), (opts.gc_sort_chunk_ids.max(1) * ID_LEN / IDX_ENTRY).max(1))),
+                _ => None,
+            },
         };
         let limit = opts.index_memtable_limit.max(1);
         let last = nums.last().copied();
@@ -1738,7 +1839,7 @@ impl ChunkStore {
                 if let Some((file, len)) = active {
                     // The pack keeps all its entries (for its `.idx` at seal);
                     // only the memtable skips those below the hwm.
-                    inner.active = Some(Active::new(num, file, len, entries, false));
+                    inner.active = Some(Active::new(num, file, len, entries, false, inner.idx_spill.as_ref().map(|(d, n)| (d.as_path(), *n)))?);
                     continue;
                 }
             }
@@ -2040,7 +2141,7 @@ impl ChunkStore {
         if inner.active.is_some() {
             return Ok(Some(file));
         }
-        inner.active = Some(Active::new(num, file, PACK_HEADER as u64, Vec::new(), true));
+        inner.active = Some(Active::new(num, file, PACK_HEADER as u64, Vec::new(), true, inner.idx_spill.as_ref().map(|(d, n)| (d.as_path(), *n)))?);
         inner.stats.packs += 1;
         inner.dir_dirty = true;
         inner.created += 1;
@@ -2078,7 +2179,13 @@ impl ChunkStore {
         debug_assert_eq!(a.len, offset, "nothing moves the end of a pack with a write in flight");
         let loc = Loc { pack: a.num, offset, stored, raw, flags };
         a.len += rec.len() as u64;
-        a.entries.push((*id, loc));
+        if let Err(e) = a.entries.push(*id, loc) {
+            // The record is in the pack, but its `.idx` entry is lost: no
+            // write after this (the next open scans the pack).
+            inner.failed = true;
+            return Err(e);
+        }
+        let a = inner.active.as_mut().expect("the active pack");
         a.file.note_written(offset, rec);
         a.dirty = true;
         a.published += 1;
@@ -2116,7 +2223,7 @@ impl ChunkStore {
             inner.next_pack += 1;
             let mut file = self.io.create(num)?;
             file.write_at(&pack_header(num), 0)?;
-            inner.active = Some(Active::new(num, file, PACK_HEADER as u64, Vec::new(), true));
+            inner.active = Some(Active::new(num, file, PACK_HEADER as u64, Vec::new(), true, inner.idx_spill.as_ref().map(|(d, n)| (d.as_path(), *n)))?);
             inner.stats.packs += 1;
             inner.dir_dirty = true;
             inner.created += 1;
@@ -2125,7 +2232,11 @@ impl ChunkStore {
         a.file.write_at(rec, a.len)?;
         let loc = Loc { pack: a.num, offset: a.len, stored, raw, flags };
         a.len += rec.len() as u64;
-        a.entries.push((*id, loc));
+        if let Err(e) = a.entries.push(*id, loc) {
+            inner.failed = true;
+            return Err(e);
+        }
+        let a = inner.active.as_mut().expect("the active pack");
         a.dirty = true;
         a.published += 1;
         if a.len >= self.opts.pack_limit {
@@ -2425,7 +2536,7 @@ impl ChunkStore {
                         Ok(d) => d,
                         Err(e) => return Err(self.gc_abandon(e, &[], holds)),
                     };
-                return self.gc_groups(&snap, &keep, &mut |_| Ok(None), todo, unused, holds, pacer, st);
+                return self.gc_groups(&snap, &keep, &mut |_, _| Ok(None), todo, unused, holds, pacer, st);
             }
             Mark::Exact(live) => live,
         };
@@ -2476,20 +2587,17 @@ impl ChunkStore {
             Ok(c) => c,
             Err(e) => return Err(self.gc_abandon(e.into(), &[], holds)),
         };
-        // The dead IDs of pack `num` (the packs come in ascending order).
-        let mut dead_of = |num: u64| -> Result<Option<HashSet<ObjectId>>> {
-            let mut set = HashSet::new();
-            while let Some(r) = dc.peek() {
-                let p = u64::from_be_bytes(r[..8].try_into().unwrap());
-                if p > num {
-                    break;
-                }
-                if p == num {
-                    set.insert(ObjectId(r[8..].try_into().unwrap()));
-                }
+        // Is `id` of pack `num` dead? A merge join with the sorted dead
+        // records (#207): the calls come in (pack, ID) order, so no set of
+        // the dead IDs of a pack is held.
+        let mut dead_of = |num: u64, id: &ObjectId| -> Result<Option<bool>> {
+            let mut key = [0u8; DEAD_REC];
+            key[..8].copy_from_slice(&num.to_be_bytes());
+            key[8..].copy_from_slice(&id.0);
+            while dc.peek().is_some_and(|r| *r < key) {
                 dc.advance()?;
             }
-            Ok(Some(set))
+            Ok(Some(dc.peek() == Some(&key)))
         };
         // Only for the objects touched during this call (few): a read error
         // counts as "not live", which keeps their packs.
@@ -2501,14 +2609,15 @@ impl ChunkStore {
     }
 
     /// Steps 4 to 6 of a GC over the selected packs `todo` and the unused
-    /// packs. `dead_of(num)` gives the dead IDs of pack `num` (a full GC; the
-    /// calls come in pack order), or `None`: `keep` decides.
+    /// packs. `dead_of(num, id)` tells if `id` of pack `num` is dead (a
+    /// full GC; the calls come in (pack, ID) order), or `None`: `keep`
+    /// decides.
     #[allow(clippy::too_many_arguments, reason = "the GC state of one pass; a struct would only move them")]
     fn gc_groups(
         &self,
         snap: &Snapshot,
         keep: &dyn Fn(&ObjectId) -> bool,
-        dead_of: &mut dyn FnMut(u64) -> Result<Option<HashSet<ObjectId>>>,
+        dead_of: &mut dyn FnMut(u64, &ObjectId) -> Result<Option<bool>>,
         todo: Vec<GcTodo>,
         unused: Vec<u64>,
         holds: &Holds,
@@ -2553,7 +2662,7 @@ impl ChunkStore {
         &self,
         snap: &Snapshot,
         keep: &dyn Fn(&ObjectId) -> bool,
-        dead_of: &mut dyn FnMut(u64) -> Result<Option<HashSet<ObjectId>>>,
+        dead_of: &mut dyn FnMut(u64, &ObjectId) -> Result<Option<bool>>,
         group: &[GcTodo],
         unused: &[u64],
         last: bool,
@@ -2783,7 +2892,7 @@ impl ChunkStore {
         &self,
         snap: &Snapshot,
         keep: &dyn Fn(&ObjectId) -> bool,
-        dead_of: &mut dyn FnMut(u64) -> Result<Option<HashSet<ObjectId>>>,
+        dead_of: &mut dyn FnMut(u64, &ObjectId) -> Result<Option<bool>>,
         group: &[GcTodo],
         holds: &Holds,
         pending: &mut Vec<u64>,
@@ -2794,11 +2903,6 @@ impl ChunkStore {
         self.gc_pass(2);
         let mut plans = Vec::with_capacity(group.len());
         for &(num, act, entries) in group {
-            let dead = dead_of(num)?;
-            let keep = |id: &ObjectId| match &dead {
-                Some(d) => !d.contains(id),
-                None => keep(id),
-            };
             // Each current entry goes at once to the tombstones (a victim)
             // or to the copies, a window at a time (#207): the pack's
             // entries are not held as a list first. Only a punch needs the
@@ -2806,7 +2910,8 @@ impl ChunkStore {
             // between kept ones).
             let punch = act == GcAct::Punch;
             let mut n_current = 0u64;
-            let mut listed = Vec::new();
+            // A punch: the current entries in ID order, each with "keep".
+            let mut listed: Vec<(ObjectId, Loc, bool)> = Vec::new();
             let mut tombs: Vec<(ObjectId, u64)> = Vec::new();
             let mut copies = Vec::new();
             let (mut raw, mut stored) = (0u64, 0u64);
@@ -2816,9 +2921,13 @@ impl ChunkStore {
                         continue;
                     }
                     n_current += 1;
+                    let kept = match dead_of(num, &id)? {
+                        Some(dead) => !dead,
+                        None => keep(&id),
+                    };
                     if punch {
-                        listed.push((id, l));
-                    } else if keep(&id) {
+                        listed.push((id, l, kept));
+                    } else if kept {
                         copies.push((id, l));
                     } else {
                         tombs.push((id, num));
@@ -2838,7 +2947,10 @@ impl ChunkStore {
                 continue;
             }
             if punch {
-                let v = punch_victims(&listed, &keep);
+                let kept = |id: &ObjectId| listed.binary_search_by_key(id, |e| e.0).is_ok_and(|i| listed[i].2);
+                let current: Vec<(ObjectId, Loc)> = listed.iter().map(|&(id, l, _)| (id, l)).collect();
+                let v = punch_victims(&current, &kept);
+                drop(current);
                 drop(listed);
                 if v.is_empty() {
                     st.kept_objects += entries;
@@ -2929,12 +3041,38 @@ impl ChunkStore {
     fn gc_distrust(&self, nums: impl Iterator<Item = u64> + Clone) -> Result<()> {
         self.locality.untrust(nums.clone());
         for num in nums {
-            match self.io.read(num, Kind::Idx) {
-                Ok(b) if idx_exact(&b) => self.io.write_durable(num, Kind::Idx, &idx_without_exact(&b))?,
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // Read and written in windows (#207): an intact `.idx` with the
+            // exact bit gets the same entries with the bit cleared and a
+            // new CRC.
+            let head = match self.io.read_part(num, Kind::Idx, 0, 14) {
+                Ok(h) => h,
+                Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof) => continue,
                 Err(e) => return Err(e.into()),
+            };
+            if &head[..4] != IDX_MAGIC || u16::from_le_bytes([head[4], head[5]]) & IDX_EXACT == 0 {
+                continue;
             }
+            let Some(n) = idx_count(&*self.io, num, true)? else { continue };
+            let mut new_head = head.clone();
+            let v = u16::from_le_bytes([head[4], head[5]]) & !IDX_EXACT;
+            new_head[4..6].copy_from_slice(&v.to_le_bytes());
+            let body = n * IDX_ENTRY as u64;
+            let io = &*self.io;
+            let parts = |sink: &mut dyn FnMut(&[u8]) -> io::Result<()>| -> io::Result<()> {
+                let mut crc = crc32c::crc32c(&new_head);
+                sink(&new_head)?;
+                let step = (IDX_WINDOW * IDX_ENTRY) as u64;
+                let mut off = 0;
+                while off < body {
+                    let k = (body - off).min(step) as usize;
+                    let b = io.read_part(num, Kind::Idx, 14 + off, k)?;
+                    crc = crc32c::crc32c_append(crc, &b);
+                    sink(&b)?;
+                    off += k as u64;
+                }
+                sink(&crc.to_le_bytes())
+            };
+            self.io.write_durable_parts(num, Kind::Idx, &parts)?;
         }
         Ok(())
     }
@@ -2951,7 +3089,10 @@ impl ChunkStore {
                 false => Err(Error::Corrupt(format!("the .idx of pack {num} changed during a read"))),
             };
         }
-        f(&resync_scan(&self.io.read(num, Kind::Pack)?, num)?)
+        // In ID order, as in a `.idx` (a GC merge join needs it).
+        let mut e = resync_scan(&self.io.read(num, Kind::Pack)?, num)?;
+        e.sort_by_key(|(id, _)| *id);
+        f(&e)
     }
 
     /// The number of entries of a sealed pack: the count of its intact
@@ -3562,7 +3703,7 @@ impl ChunkStore {
         // The directory is not marked clean: a pack made after this starts
         // may not be in the directory sync of the `.idx` write.
         let num = a.num;
-        let job = SealJob { io: Arc::clone(&self.io), num: a.num, file: a.file, idx: encode_index(&a.entries, true), dirty: a.dirty };
+        let job = SealJob { io: Arc::clone(&self.io), num: a.num, file: a.file, idx: a.entries, dirty: a.dirty };
         let slot = Arc::new(Mutex::new(Rank::Store, Some(job)));
         let theirs = Arc::clone(&slot);
         let done = SyncWait::default();
@@ -3783,6 +3924,7 @@ impl Inner {
             sealing: None,
             creating: None,
             flushing: None,
+            idx_spill: None,
         }
     }
 
@@ -4036,6 +4178,43 @@ mod index_tests {
         assert_eq!(idx_count(&mem, 6, true).unwrap(), None);
         mem.write_durable(5, Kind::Idx, &index_with_count(0)).unwrap();
         assert_eq!(idx_count(&mem, 5, true).unwrap(), Some(0));
+    }
+
+    /// #207: with a temp folder, the `.idx` entries of the active pack go
+    /// through the external sorter (here a buffer of 42 entries, so each
+    /// pack spills many times), and the seal streams them into the file.
+    /// Each `.idx` is the one `encode_index` writes from the entries of a
+    /// scan of its pack, no temp file is left, and a reopen finds every
+    /// object.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run file I/O here")]
+    fn a_spilled_idx_is_the_same_as_one_from_ram() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Options { pack_limit: 64 << 10, gc_sort_chunk_ids: 64, index_background_merge: false, ..Options::default() };
+        let s = ChunkStore::open(dir.path(), opts.clone()).unwrap();
+        let data = |i: u64| format!("object {i} of the spill test").into_bytes();
+        let ids: Vec<ObjectId> = (0..3000).map(|i| s.put(&data(i)).unwrap()).collect();
+        s.close().unwrap();
+        drop(s);
+
+        let io = FileIo::new(dir.path().join("packs"));
+        let mut sealed = 0;
+        for num in io.list().unwrap() {
+            let Ok(b) = io.read(num, Kind::Idx) else { continue };
+            let (scanned, _) = scan_pack(&io.read(num, Kind::Pack).unwrap(), num);
+            assert!(scanned.len() > 42, "pack {num} has {} records: the sorter did not spill", scanned.len());
+            assert_eq!(b, encode_index(&scanned, true), "the .idx of pack {num}");
+            sealed += 1;
+        }
+        assert!(sealed >= 3, "{sealed} sealed packs");
+        let left = std::fs::read_dir(dir.path().join("idx-tmp")).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(left, 0, "temp files left in idx-tmp");
+        assert!(dir.path().join("idx-tmp").exists(), "the sorter never spilled");
+
+        let s = ChunkStore::open(dir.path(), opts).unwrap();
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(s.get(id), Some(data(i as u64)), "object {i}");
+        }
     }
 
     /// The gap check on spans: a gap, an overlap and a short end fail.

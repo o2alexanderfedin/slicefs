@@ -292,6 +292,11 @@ A read-only mount makes no `mount.lock`, so the commands that look for
   and also on an error that is not a crash. The map of `rehash --dry-run`
   goes to the system temp dir (`TMPDIR`), not to the store.
   Every writable open of the store removes what a crash left there.
+- A writer (a mount, `seed`, `rehash`) keeps the `.idx` entries of the pack
+  that it fills now in an external sort: 4 MiB in RAM, then sorted temp
+  files in `<store>/idx-tmp/` (#207). The seal of the pack merges them into
+  its `.idx` and removes them. Every writable open removes what a crash
+  left there; the pack then has no `.idx`, and the open scans it.
 - A power loss during `rehash` is tested by `scripts/power-loss/` (see
   its README). The store is on LazyFS, which drops all unsynced data on
   `clear-cache`. The rehash process is killed just before each of its

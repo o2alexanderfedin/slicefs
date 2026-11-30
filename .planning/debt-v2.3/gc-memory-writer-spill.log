@@ -1,0 +1,506 @@
+# rev=77713f9
+debconf: delaying package configuration, since apt-utils is not installed
+debconf: delaying package configuration, since apt-utils is not installed
+warning: unused workspace dependency `anyhow`
+  --> Cargo.toml:37:1
+   |
+37 | anyhow     = "1"
+   | ^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `anyhow`
+warning: unused workspace dependency `bincode`
+  --> Cargo.toml:26:1
+   |
+26 | bincode    = "2"
+   | ^^^^^^^
+   |
+help: consider removing the workspace dependency `bincode`
+warning: unused workspace dependency `criterion`
+  --> Cargo.toml:28:1
+   |
+28 | criterion  = { version = "0.5", features = ["html_reports"] }
+   | ^^^^^^^^^
+   |
+help: consider removing the workspace dependency `criterion`
+warning: unused workspace dependency `redb`
+  --> Cargo.toml:33:1
+   |
+33 | redb       = "3.1"
+   | ^^^^
+   |
+help: consider removing the workspace dependency `redb`
+warning: unused workspace dependency `tokio`
+  --> Cargo.toml:35:1
+   |
+35 | tokio      = { version = "1", features = ["full"] }
+   | ^^^^^
+   |
+help: consider removing the workspace dependency `tokio`
+warning: struct `cuse_init_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:635:19
+    |
+635 | pub(crate) struct cuse_init_in {
+    |                   ^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `cuse_init_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:644:19
+    |
+644 | pub(crate) struct cuse_init_out {
+    |                   ^^^^^^^^^^^^^
+
+warning: struct `fuse_ioctl_iovec` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:689:19
+    |
+689 | pub(crate) struct fuse_ioctl_iovec {
+    |                   ^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_out` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:815:19
+    |
+815 | pub(crate) struct fuse_notify_retrieve_out {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: struct `fuse_notify_retrieve_in` is never constructed
+   --> vendor/fuser/src/ll/fuse_abi.rs:825:19
+    |
+825 | pub(crate) struct fuse_notify_retrieve_in {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^
+
+32
+MemTotal:       16442632 kB
+overlay         682G  148G  535G  22% /
+## N=300000 snapshots=1
+# source: 18 s
+# seed: rc=0 peak=119.2 MiB anon=82.2 MiB anon_gc=0.0 MiB wall=26.93s
+# gc: rc=0 peak=185.5 MiB anon=141.6 MiB anon_gc=0.0 MiB wall=10.64s
+# gc-full: rc=0 peak=179.6 MiB anon=129.4 MiB anon_gc=0.0 MiB wall=11.61s
+# dry-run: rc=0 peak=59.6 MiB anon=4.8 MiB anon_gc=0.0 MiB wall=8.80s
+Rehash to sha256 (dry run, nothing written): 2 roots (1 snapshots).
+Read and verified: 600006 values, 13389087 bytes.
+Objects of another hash: 1205734, about 13389087 bytes. This is an estimate of what a real run rewrites and of what its GC frees.
+# scrub: rc=0 peak=63.2 MiB anon=8.3 MiB anon_gc=0.0 MiB wall=8.27s
+### heaptrack: gc
+14.59M peak memory consumed over 9662886 calls from
+5.27M consumed over 11549 calls from:
+      at crates/chunk-store/src/run.rs:526
+      at crates/chunk-store/src/run.rs:566
+      at crates/chunk-store/src/run.rs:497
+3.08M consumed over 1 calls from:
+      at crates/chunk-store/src/run.rs:526
+      at crates/chunk-store/src/run.rs:604
+      at crates/chunk-store/src/index.rs:905
+3.01M consumed over 4 calls from:
+      at crates/chunk-store/src/run.rs:769
+      at crates/chunk-store/src/index.rs:440
+      at crates/chunk-store/src/index.rs:398
+2.99M consumed over 1 calls from:
+      at crates/chunk-store/src/bloom.rs:91
+      at crates/chunk-store/src/run.rs:587
+      at crates/chunk-store/src/run.rs:587
+10.62M peak memory consumed over 418 calls from
+6.16M consumed over 1 calls from:
+      at crates/chunk-store/src/run.rs:603
+      at crates/chunk-store/src/index.rs:905
+      at crates/chunk-store/src/index.rs:888
+4.33M consumed over 9 calls from:
+      at crates/chunk-store/src/extsort.rs:131
+      at crates/metadata/src/gc/mod.rs:186
+      at crates/metadata/src/store.rs:2050
+131.07K consumed over 10 calls from:
+      at crates/chunk-store/src/retry.rs:142
+      at crates/chunk-store/src/retry.rs:245
+      at crates/chunk-store/src/retry.rs:432
+192B consumed over 1 calls from:
+      at crates/chunk-store/src/extsort.rs:152
+      at crates/chunk-store/src/extsort.rs:133
+      at crates/metadata/src/gc/mod.rs:186
+1.57M peak memory consumed over 1811631 calls from
+  at crates/metadata/src/segment/reader.rs:66
+1.51M consumed over 1 calls from:
+      at crates/chunk-store/src/mark.rs:99
+      at crates/chunk-store/src/lib.rs:3689
+      at crates/metadata/src/gc/mod.rs:58
+32.77K consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:3373
+      at crates/chunk-store/src/file.rs:297
+      at crates/metadata/src/store.rs:2099
+16.38K consumed over 4 calls from:
+      at crates/chunk-store/src/index.rs:891
+      at crates/chunk-store/src/index.rs:888
+      at crates/chunk-store/src/lib.rs:1367
+7.53K consumed over 398 calls from:
+      at crates/prolly/src/node.rs:266
+      at crates/prolly/src/node.rs:306
+      at crates/prolly/src/visit.rs:53
+95.99K peak memory consumed over 11466 calls from
+95.99K consumed over 398 calls from:
+      at crates/chunk-store/src/lib.rs:3317
+      at crates/chunk-store/src/lib.rs:3302
+      at crates/prolly/src/node.rs:266
+72.70K peak memory consumed over 1 calls from
+72.70K consumed over 1 calls from:
+1.02K peak memory consumed over 1 calls from
+1.02K consumed over 1 calls from:
+      at crates/chunk-store/src/sync.rs:644
+      at crates/chunk-store/src/lib.rs:1481
+      at crates/chunk-store/src/lib.rs:1416
+672B peak memory consumed over 2 calls from
+336B consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:1550
+      at crates/chunk-store/src/lib.rs:1536
+      at crates/chunk-store/src/lib.rs:0
+336B consumed over 1 calls from:
+      at crates/chunk-store/src/retry.rs:375
+      at crates/chunk-store/src/run.rs:526
+      at crates/chunk-store/src/run.rs:566
+584B peak memory consumed over 471 calls from
+544B consumed over 1 calls from:
+17B consumed over 1 calls from:
+      at crates/chunk-store/src/pack_io.rs:349
+      at crates/slicefs-cli/src/content.rs:332
+      at crates/slicefs-cli/src/content.rs:324
+17B consumed over 6 calls from:
+4B consumed over 1 calls from:
+392B peak memory consumed over 491 calls from
+200B consumed over 4 calls from:
+      at crates/chunk-store/src/extsort.rs:120
+      at crates/chunk-store/src/extsort.rs:146
+      at crates/chunk-store/src/extsort.rs:133
+50B consumed over 1 calls from:
+      at crates/chunk-store/src/extsort.rs:120
+      at crates/chunk-store/src/extsort.rs:146
+      at crates/chunk-store/src/extsort.rs:133
+36B consumed over 1 calls from:
+      at crates/chunk-store/src/extsort.rs:65
+      at crates/chunk-store/src/lib.rs:2360
+      at crates/chunk-store/src/lib.rs:2325
+22B consumed over 1 calls from:
+      at crates/slicefs-cli/src/gc.rs:156
+      at crates/slicefs-cli/src/gc.rs:96
+      at crates/slicefs-cli/src/main.rs:76
+128B peak memory consumed over 11 calls from
+32B consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:1550
+      at crates/chunk-store/src/lib.rs:1536
+      at crates/chunk-store/src/lib.rs:0
+32B consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:569
+      at crates/chunk-store/src/lib.rs:3265
+      at crates/chunk-store/src/file.rs:101
+32B consumed over 1 calls from:
+32B consumed over 1 calls from:
+      at crates/chunk-store/src/sync.rs:644
+      at crates/chunk-store/src/lib.rs:1481
+      at crates/chunk-store/src/lib.rs:1416
+64B peak memory consumed over 6 calls from
+64B consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:1550
+      at crates/chunk-store/src/lib.rs:1536
+      at crates/chunk-store/src/lib.rs:0
+total runtime: 13.968000s.
+peak heap memory consumption: 26.95M
+peak RSS (including heaptrack overhead): 86.47M
+### heaptrack: gc --full
+8.65M peak memory consumed over 440 calls from
+8.39M consumed over 5 calls from:
+      at crates/chunk-store/src/lib.rs:1773
+      at crates/chunk-store/src/lib.rs:867
+      at crates/chunk-store/src/lib.rs:1771
+262.14K consumed over 358 calls from:
+      at crates/chunk-store/src/lib.rs:3775
+      at crates/chunk-store/src/lib.rs:1773
+      at crates/chunk-store/src/lib.rs:867
+132B consumed over 1 calls from:
+      at crates/slicefs-cli/src/gc.rs:167
+      at crates/slicefs-cli/src/gc.rs:96
+      at crates/slicefs-cli/src/main.rs:76
+4.26M peak memory consumed over 9651341 calls from
+2.99M consumed over 1 calls from:
+      at crates/chunk-store/src/run.rs:769
+      at crates/chunk-store/src/index.rs:440
+      at crates/chunk-store/src/index.rs:398
+1.18M consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:1687
+      at crates/slicefs-cli/src/content.rs:324
+      at crates/slicefs-cli/src/content.rs:308
+92.40K consumed over 1 calls from:
+      at crates/chunk-store/src/run.rs:755
+      at crates/chunk-store/src/index.rs:440
+      at crates/chunk-store/src/index.rs:398
+1.02K consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:1687
+      at crates/slicefs-cli/src/content.rs:324
+      at crates/slicefs-cli/src/content.rs:308
+819.21K peak memory consumed over 1811713 calls from
+  at crates/metadata/src/segment/reader.rs:66
+819.20K consumed over 30 calls from:
+      at crates/chunk-store/src/lib.rs:863
+      at crates/chunk-store/src/lib.rs:1771
+      at crates/chunk-store/src/lib.rs:1687
+14B consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:857
+      at crates/chunk-store/src/lib.rs:1771
+      at crates/chunk-store/src/lib.rs:1687
+72.70K peak memory consumed over 1 calls from
+72.70K consumed over 1 calls from:
+567B peak memory consumed over 682 calls from
+544B consumed over 1 calls from:
+17B consumed over 1 calls from:
+      at crates/chunk-store/src/pack_io.rs:349
+      at crates/slicefs-cli/src/content.rs:332
+      at crates/slicefs-cli/src/content.rs:324
+4B consumed over 1 calls from:
+2B consumed over 4 calls from:
+      at crates/metadata/src/segment/mod.rs:566
+      at crates/metadata/src/segment/mod.rs:106
+      at crates/slicefs-cli/src/gc.rs:159
+88B peak memory consumed over 832 calls from
+22B consumed over 1 calls from:
+      at crates/slicefs-cli/src/content.rs:332
+      at crates/slicefs-cli/src/content.rs:324
+      at crates/slicefs-cli/src/content.rs:308
+22B consumed over 1 calls from:
+      at crates/slicefs-cli/src/content.rs:323
+      at crates/slicefs-cli/src/content.rs:308
+      at crates/slicefs-cli/src/content.rs:342
+22B consumed over 1 calls from:
+      at crates/slicefs-cli/src/content.rs:323
+      at crates/slicefs-cli/src/content.rs:308
+      at crates/slicefs-cli/src/content.rs:342
+22B consumed over 1 calls from:
+      at crates/slicefs-cli/src/gc.rs:156
+      at crates/slicefs-cli/src/gc.rs:96
+      at crates/slicefs-cli/src/main.rs:76
+total runtime: 15.209000s.
+peak heap memory consumption: 13.81M
+peak RSS (including heaptrack overhead): 68.38M
+### heaptrack: rehash --to sha256 --dry-run
+8.65M peak memory consumed over 392 calls from
+8.39M consumed over 5 calls from:
+      at crates/chunk-store/src/lib.rs:1773
+      at crates/chunk-store/src/lib.rs:867
+      at crates/chunk-store/src/lib.rs:1771
+262.14K consumed over 358 calls from:
+      at crates/chunk-store/src/lib.rs:3775
+      at crates/chunk-store/src/lib.rs:1773
+      at crates/chunk-store/src/lib.rs:867
+4.26M peak memory consumed over 11753549 calls from
+2.99M consumed over 1 calls from:
+      at crates/chunk-store/src/run.rs:769
+      at crates/chunk-store/src/index.rs:440
+      at crates/chunk-store/src/index.rs:398
+1.18M consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:1687
+      at crates/slicefs-cli/src/content.rs:376
+      at crates/slicefs-cli/src/content.rs:361
+92.40K consumed over 1 calls from:
+      at crates/chunk-store/src/run.rs:755
+      at crates/chunk-store/src/index.rs:440
+      at crates/chunk-store/src/index.rs:398
+1.02K consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:1687
+      at crates/slicefs-cli/src/content.rs:376
+      at crates/slicefs-cli/src/content.rs:361
+819.21K peak memory consumed over 1811595 calls from
+  at crates/metadata/src/segment/reader.rs:66
+819.20K consumed over 30 calls from:
+      at crates/chunk-store/src/lib.rs:863
+      at crates/chunk-store/src/lib.rs:1771
+      at crates/chunk-store/src/lib.rs:1687
+14B consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:857
+      at crates/chunk-store/src/lib.rs:1771
+      at crates/chunk-store/src/lib.rs:1687
+72.70K peak memory consumed over 1 calls from
+72.70K consumed over 1 calls from:
+567B peak memory consumed over 262 calls from
+544B consumed over 1 calls from:
+17B consumed over 1 calls from:
+      at crates/chunk-store/src/pack_io.rs:349
+      at crates/slicefs-cli/src/content.rs:332
+      at crates/slicefs-cli/src/content.rs:376
+4B consumed over 1 calls from:
+2B consumed over 5 calls from:
+      at crates/metadata/src/segment/mod.rs:566
+      at crates/metadata/src/segment/mod.rs:188
+      at crates/slicefs-cli/src/rehash.rs:161
+106B peak memory consumed over 312 calls from
+40B consumed over 9 calls from:
+      at crates/metadata/src/segment/mod.rs:349
+      at crates/metadata/src/segment/mod.rs:351
+      at crates/metadata/src/segment/mod.rs:162
+22B consumed over 1 calls from:
+      at crates/slicefs-cli/src/rehash.rs:160
+      at crates/slicefs-cli/src/rehash.rs:331
+      at crates/slicefs-cli/src/main.rs:86
+22B consumed over 1 calls from:
+      at crates/slicefs-cli/src/content.rs:332
+      at crates/slicefs-cli/src/content.rs:376
+      at crates/slicefs-cli/src/content.rs:361
+22B consumed over 1 calls from:
+      at crates/slicefs-cli/src/content.rs:373
+      at crates/slicefs-cli/src/content.rs:361
+      at crates/slicefs-cli/src/rehash.rs:299
+total runtime: 19.640000s.
+peak heap memory consumption: 13.81M
+peak RSS (including heaptrack overhead): 59.90M
+### heaptrack: rehash --to sha256
+50.49M peak memory consumed over 746 calls from
+50.33M consumed over 35 calls from:
+      at crates/chunk-store/src/lib.rs:2933
+      at crates/chunk-store/src/lib.rs:867
+      at crates/chunk-store/src/lib.rs:3087
+131.07K consumed over 20 calls from:
+      at crates/chunk-store/src/retry.rs:142
+      at crates/chunk-store/src/retry.rs:245
+      at crates/chunk-store/src/retry.rs:432
+15.57K consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:588
+      at crates/chunk-store/src/lib.rs:1914
+      at crates/chunk-store/src/lib.rs:1910
+13.80K consumed over 2 calls from:
+      at crates/chunk-store/src/lib.rs:518
+      at crates/chunk-store/src/lib.rs:1916
+      at crates/chunk-store/src/lib.rs:1910
+50.23M peak memory consumed over 25808740 calls from
+15.61M consumed over 9814 calls from:
+      at crates/chunk-store/src/run.rs:526
+      at crates/chunk-store/src/run.rs:566
+      at crates/chunk-store/src/run.rs:497
+12.57M consumed over 1 calls from:
+      at crates/chunk-store/src/index.rs:689
+      at crates/chunk-store/src/lib.rs:2527
+      at crates/chunk-store/src/lib.rs:2477
+3.79M consumed over 35131 calls from:
+      at crates/chunk-store/src/index.rs:654
+      at crates/chunk-store/src/index.rs:650
+      at crates/chunk-store/src/lib.rs:4028
+3.78M consumed over 35297 calls from:
+      at crates/chunk-store/src/index.rs:654
+      at crates/chunk-store/src/index.rs:650
+      at crates/chunk-store/src/lib.rs:4028
+945.60K peak memory consumed over 4223519 calls from
+  at crates/metadata/src/segment/reader.rs:66
+908.74K consumed over 2 calls from:
+      at crates/chunk-store/src/index.rs:1024
+      at crates/chunk-store/src/index.rs:1023
+      at crates/chunk-store/src/lib.rs:2970
+32.77K consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:3373
+      at crates/chunk-store/src/file.rs:297
+      at crates/metadata/src/rehash/mod.rs:611
+4.10K consumed over 2 calls from:
+      at crates/chunk-store/src/index.rs:1024
+      at crates/chunk-store/src/index.rs:1023
+      at crates/chunk-store/src/lib.rs:2970
+72.70K peak memory consumed over 1 calls from
+72.70K consumed over 1 calls from:
+40.65K peak memory consumed over 16 calls from
+35.37K consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:589
+      at crates/chunk-store/src/lib.rs:1914
+      at crates/chunk-store/src/lib.rs:1910
+5.28K consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:581
+      at crates/chunk-store/src/lib.rs:1914
+      at crates/chunk-store/src/lib.rs:1910
+1.02K peak memory consumed over 1 calls from
+1.02K consumed over 1 calls from:
+      at crates/chunk-store/src/sync.rs:638
+      at crates/chunk-store/src/lib.rs:1455
+      at crates/chunk-store/src/lib.rs:1416
+1.01K peak memory consumed over 3 calls from
+336B consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:1550
+      at crates/chunk-store/src/lib.rs:1536
+      at crates/chunk-store/src/lib.rs:0
+336B consumed over 1 calls from:
+      at crates/chunk-store/src/retry.rs:375
+      at crates/chunk-store/src/retry.rs:490
+      at crates/chunk-store/src/lib.rs:2189
+336B consumed over 1 calls from:
+      at crates/chunk-store/src/retry.rs:375
+      at crates/chunk-store/src/run.rs:526
+      at crates/chunk-store/src/run.rs:566
+635B peak memory consumed over 1704 calls from
+544B consumed over 1 calls from:
+40B consumed over 32 calls from:
+      at crates/chunk-store/src/retry.rs:283
+      at crates/chunk-store/src/retry.rs:376
+      at crates/chunk-store/src/retry.rs:376
+26B consumed over 35 calls from:
+17B consumed over 1 calls from:
+      at crates/chunk-store/src/pack_io.rs:349
+      at crates/slicefs-cli/src/content.rs:332
+      at crates/slicefs-cli/src/content.rs:324
+364B peak memory consumed over 2386 calls from
+50B consumed over 1 calls from:
+      at crates/chunk-store/src/extsort.rs:120
+      at crates/chunk-store/src/extsort.rs:207
+      at crates/chunk-store/src/extsort.rs:172
+50B consumed over 1 calls from:
+      at crates/chunk-store/src/extsort.rs:120
+      at crates/chunk-store/src/extsort.rs:207
+      at crates/chunk-store/src/extsort.rs:172
+40B consumed over 9 calls from:
+      at crates/metadata/src/segment/mod.rs:349
+      at crates/metadata/src/segment/mod.rs:351
+      at crates/metadata/src/segment/mod.rs:162
+36B consumed over 1 calls from:
+      at crates/chunk-store/src/extsort.rs:65
+      at crates/chunk-store/src/lib.rs:2360
+      at crates/chunk-store/src/lib.rs:2297
+224B peak memory consumed over 42 calls from
+32B consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:1550
+      at crates/chunk-store/src/lib.rs:1536
+      at crates/chunk-store/src/lib.rs:0
+32B consumed over 1 calls from:
+32B consumed over 1 calls from:
+      at crates/chunk-store/src/sync.rs:638
+      at crates/chunk-store/src/lib.rs:1455
+      at crates/chunk-store/src/lib.rs:1416
+32B consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:569
+      at crates/chunk-store/src/lib.rs:3265
+      at crates/chunk-store/src/file.rs:101
+128B peak memory consumed over 35 calls from
+64B consumed over 3 calls from:
+      at crates/chunk-store/src/retry.rs:375
+      at crates/chunk-store/src/run.rs:526
+      at crates/chunk-store/src/run.rs:566
+64B consumed over 1 calls from:
+      at crates/chunk-store/src/lib.rs:1550
+      at crates/chunk-store/src/lib.rs:1536
+      at crates/chunk-store/src/lib.rs:0
+total runtime: 76.600000s.
+peak heap memory consumption: 101.78M
+peak RSS (including heaptrack overhead): 185.88M
+# rehash: rc=0 peak=78.2 MiB anon=28.1 MiB anon_gc=14.4 MiB wall=31.72s
+Rehash to sha256: 2 roots (1 snapshots).
+Read: 300006 values, 9900197 bytes; each object read was verified.
+Rewritten: 300006 values; new objects: 0 (0 bytes stored).
+Kept as is: 300000 values. Stale refcount rows dropped: 0.
+Every live object already has hash sha256; no root changed.
+GC (full): kept 1205733 objects, removed 0 (0 bytes); packs: deleted 0, compacted 0, punched 0 (0 bytes freed in holes); dead left: 0
+Bytes freed: 0.
+store disk usage: before 313774621 bytes (313802752 allocated), after 224638890 bytes (224661504 allocated)
+# damage: /packs/0000000000000005.pack byte 57476348 (file 150000)
+# scrub-damaged: rc=1 peak=60.9 MiB anon=10.8 MiB anon_gc=0.0 MiB wall=32.91s
+Damaged objects
+---------------
+1207f9b6c45533689e  damaged: damaged data: object ObjectId(12:07f9b6c45533689e)
+  live: /d00150/f150000
+  snapshot 1: /d00150/f150000
+
+| N files | snapshots | store MiB | seed peak MiB / wall s | gc peak (anon) MiB | gc --full peak (anon) MiB / wall s | dry-run peak (anon) MiB / wall s | rehash peak (anon) MiB / wall s | rehash step-6 GC anon MiB |
+|---|---|---|---|---|---|---|---|---|
+| 300000 | 1 | 205.7 | 119.2 / 26.93 | 185.5 (141.6) | 179.6 (129.4) / 11.61 | 59.6 (4.8) / 8.80 | 78.2 (28.1) / 31.72 | 14.4 |
+
+| N files | snapshots | store MiB | objects verified | scrub RSS (anon) MiB / wall s | scrub MB/s | damaged scrub RSS (anon) MiB / wall s | bad objects |
+|---|---|---|---|---|---|---|---|
+| 300000 | 1 | 257.4 | 1200002 | 63.2 (8.3) / 8.27 | 32.6 | 60.9 (10.8) / 32.91 | 1 |
+exit 0
