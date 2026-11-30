@@ -6,8 +6,7 @@ an optional parent commit and properties (for example `name`). GC keeps the
 objects of every ref target.
 
 This page describes the `root` commands that this release has. Other
-commands (set, clone, delete, log and the `pin` commands) come in later
-releases.
+commands (delete, log and the `pin` commands) come in later releases.
 
 ## `slicefs root list <store>`
 
@@ -60,3 +59,113 @@ store, the command stops with this message:
 
 If a crash left a write log that was not replayed, the command keeps the
 log. The next mount replays it, and the new branch is kept.
+
+## The `<ref>` argument
+
+`root set`, `root unset` and `root clone` take a ref as an argument. The
+command looks for the ref in this order:
+
+1. A full ID (with hyphens, or 32 hex digits).
+2. A name. A name can be on more than one ref.
+3. A prefix of an ID of at least 6 hex digits. Hyphens in the prefix are
+   ignored. A prefix matches refs of all kinds.
+
+If more than one ref matches, the command stops and writes nothing. It
+lists the matches (full ID, kind and name) on stderr:
+
+```
+"x" is ambiguous; it matches:
+  018f...  branch  x
+  018f...  branch  x
+```
+
+Use the full ID, or a longer prefix. The list shows at most 20 matches.
+Other errors:
+
+```
+no ref matches "nosuchref"
+"abc12" is too short: an ID prefix needs at least 6 hex digits
+```
+
+These three commands change the store, so the store must not be mounted.
+The message when a mount or another command holds the store is the same as
+for `root create`. They commit only when the write log is empty, as `root
+create` does.
+
+## `slicefs root set <store> <ref> <key> [<value>]`
+
+Sets one property of a ref. The ref keeps its target commit. No commit hash
+changes and no object is written. The change is one synced record, so it is
+durable when the command returns.
+
+On success, the command prints `ref <id>: <key> set`. With `--json`, it
+prints `{"id": ..., "key": ..., "value": ...}`.
+
+The keys have these rules:
+
+| Key | Rule |
+|---|---|
+| `name` | Needs a value. The value follows the name rules of `root create`. `set <ref> name <new>` renames the ref. The option parser accepts a value that starts with `-`, and the name rules refuse it. |
+| `default` | Takes no value. Only a branch can be the default branch. `set <ref> default` makes the ref the default and takes the property from the old default branch. |
+| `expires` | Refused. Only `pin add --ttl` writes an expiry. `root unset <ref> expires` removes one. |
+| any other key | Needs a value. The key is 1 to 64 bytes. The value is at most 1024 bytes. A ref has at most 64 properties. |
+
+Error messages:
+
+```
+the property name needs a value: root set <store> <ref> name <new name>
+the name -bad is refused: a name must not start with '-' (a command would read it as an option)
+the property default takes no value: root set <store> <ref> default
+ref <id> is a tag: only a branch can be the default branch
+the property expires is not set with root set: use pin add --ttl to make a pin that ends, and root unset <store> <ref> expires to remove an end time
+a property key must be 1 to 64 bytes, this one is 65 bytes
+the property note needs a value: root set <store> <ref> note <value>
+a property value must be at most 1024 bytes, this one is 1025 bytes
+```
+
+An error writes nothing.
+
+## `slicefs root unset <store> <ref> <key>`
+
+Removes one property of a ref. The ref keeps its target commit, as for
+`root set`.
+
+On success, the command prints `ref <id>: <key> removed`. With `--json`, it
+prints `{"id": ..., "key": ..., "value": null}`.
+
+`unset <ref> default` leaves the store with no default branch. The command
+prints a second line that says so. Use `root set <store> <ref> default` to
+set a default branch again.
+
+`unset <ref> expires` removes the end time. The ref does not expire after
+that.
+
+If the ref does not have the property, the command stops and writes
+nothing:
+
+```
+ref <id> has no property <key>
+```
+
+## `slicefs root clone <store> <source> [--name N] [--kind branch|tag]`
+
+Makes a new ref at the commit of `<source>` and prints its ID. `<source>`
+can be a ref of any kind. The new ref is a branch by default. `--kind tag`
+makes a tag. Other kinds are refused by the option parser (exit code 2).
+
+The new ref has the target commit of the source as its target and as its
+parent. The command copies no object, so it takes the same time for a small
+store and for a large one.
+
+The clone has no property of the source. It never has `default` or
+`expires`. It has `name` only when `--name` is given. The name follows the
+name rules of `root create`. The command does not check that the name is
+unused. A name that two refs share is ambiguous when a command selects it.
+
+After the clone, the two refs change on their own. When the owner branch of
+the store gets a new commit, the clone stays at the old commit.
+
+If a crash left a write log for the source, the clone takes the last
+committed state of the source. The next mount replays the log.
+
+With `--json`, the command prints `{"id": ..., "target": ...}`.
