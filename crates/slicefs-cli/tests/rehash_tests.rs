@@ -45,11 +45,8 @@ fn next_segment(store: &Path) -> u64 {
 
 /// Open the store as a mount does, with a write log per operation.
 fn open_fs(store: &Path) -> SliceFsFilesystem {
-    let segs = store.join("segments");
     let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
-    let (root, snaps) = load_store_from_segments(&segs).unwrap();
-    let mut meta = DictMetadataStore::load_from_root(io.clone(), &root.unwrap()).unwrap();
-    meta.set_snapshots(snaps);
+    let mut meta = common::load_attached(store, io.clone());
     meta.set_wal(create_wal(WalConfig::PerOp, store, next_segment(store)).unwrap());
     SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()))
 }

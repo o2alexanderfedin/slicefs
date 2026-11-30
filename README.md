@@ -30,7 +30,7 @@ Best fit: many similar versions of data (source trees, build output, releases, a
 
 ## Status and limits
 
-- Status is preview: the store format can change until the format freeze (#156). This release opens only stores of format 8; see [docs/user/upgrade.md](docs/user/upgrade.md).
+- Status is preview: the store format can change until the format freeze (#156). This release opens only stores of format 9; see [docs/user/upgrade.md](docs/user/upgrade.md).
 - `fsync` makes every earlier change durable, metadata included. The crash tests (50 rounds of `kill -9` and 50 rounds of container stop, Linux in Docker) pass. They do not test a power loss.
 - A file can be at most 1 TiB (`EFBIG`). One mount per store at a time.
 - SliceFS is a FUSE file system in user space. Each request has a cost, so it is slower than an in-kernel file system. Request workers: on Linux up to 8 by default, on macOS 1.
@@ -169,7 +169,7 @@ Linux users can also run the POSIX conformance suite (pjdfstest) — see `.githu
 
 ## Architecture (one paragraph)
 
-The `slicefs` binary is built from `slicefs-traits`, `metadata`, and `chunk-store`. The FUSE layer (`fuser`) maps VFS operations onto `DictMetadataStore`, which keeps inodes, directories, file manifests, xattrs, and refcounts in five prolly trees (store format 8); none is held whole in RAM. On write, file bytes are cut into FastCDC chunks; each chunk is stored once, under its ID (the hash tag + BLAKE3-256 digest by default), in an append-only pack file, and a file is a manifest tree of chunk IDs. At a commit, the changed metadata nodes are stored in the same packs (in chunks too, so a large map costs only its changed chunks), the active pack is synced once, and a `RootUpdate` is appended to the write log in the segment files. A crash replays the log after the last root. A snapshot is a named, immutable pointer to a committed root.
+The `slicefs` binary is built from `slicefs-traits`, `metadata`, and `chunk-store`. The FUSE layer (`fuser`) maps VFS operations onto `DictMetadataStore`, which keeps inodes, directories, file manifests, xattrs, and refcounts in five prolly trees (store format 9); none is held whole in RAM. On write, file bytes are cut into FastCDC chunks; each chunk is stored once, under its ID (the hash tag + BLAKE3-256 digest by default), in an append-only pack file, and a file is a manifest tree of chunk IDs. At a commit, the changed metadata nodes are stored in the same packs (in chunks too, so a large map costs only its changed chunks), the active pack is synced once, and a `RootUpdate` is appended to the write log in the segment files. A crash replays the log after the last root. A snapshot is a named, immutable pointer to a committed root.
 
 For deep detail, see `.planning/PROJECT.md` and the per-phase artifacts under `.planning/phases/`.
 

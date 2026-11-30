@@ -394,7 +394,7 @@ fn owner_id() -> RefId {
 fn the_owner_ref_follows_the_head() {
     let dir = TempDir::new().unwrap();
     let meta = live_store(&dir, WalConfig::PerOp);
-    meta.attach_refs(RefsInit { owner: owner_id(), head: None, registry: Registry::new() });
+    meta.attach_refs(RefsInit { node_id: [0; 16], owner: owner_id(), head: None, registry: Registry::new() });
     change(&meta, "a");
     meta.commit().unwrap();
     let head1 = meta.head_commit().unwrap();
@@ -436,7 +436,7 @@ fn a_commit_stopped_at_any_point_keeps_head_and_registry_together() {
     for fault in ALL_FAULTS {
         let dir = TempDir::new().unwrap();
         let meta = live_store(&dir, WalConfig::PerOp);
-        meta.attach_refs(RefsInit { owner: owner_id(), head: None, registry: Registry::new() });
+        meta.attach_refs(RefsInit { node_id: [0; 16], owner: owner_id(), head: None, registry: Registry::new() });
         change(&meta, "a");
         meta.commit().unwrap();
         let head1 = meta.head_commit().unwrap();

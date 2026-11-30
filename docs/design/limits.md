@@ -4,7 +4,7 @@ This page lists the size and count limits of a SliceFS store and the code
 that sets each one. It is the design source for the user page
 `docs/user/limits.md` (milestone v2.3, issue #158).
 
-Status: the numbers are true for store format 8 with the prolly metadata
+Status: the numbers are true for store format 9 with the prolly metadata
 maps of Phase 26 (#215). The five metadata maps are prolly trees; none is
 held whole in RAM.
 
@@ -14,7 +14,7 @@ held whole in RAM.
 | --- | --- | --- |
 | Size of one file | 1 TiB (2^40 bytes); a larger write or truncate fails with `EFBIG` | `MAX_FILE_SIZE` in `crates/slicefs-cli/src/filesystem.rs` |
 | Inodes created in one store | 2^64 (inode numbers are `u64`, only go up, never reused) | `InodeAlloc` in `crates/metadata/src/inode_alloc.rs` |
-| Files and directories in one store (design target) | 1,000,000,000 or more, no map whole in RAM | `docs/design/store-format.md`, "Metadata maps (store format 8)" |
+| Files and directories in one store (design target) | 1,000,000,000 or more, no map whole in RAM | `docs/design/store-format.md`, "Metadata maps (store format 9)" |
 | Entries in one directory | no limit (one tree entry per name) | `dir_data` key grammar |
 | Length of one name | 255 bytes | `NAME_MAX` in `crates/metadata/src/store.rs` |
 | Depth checked by a rename | 2^20 ancestor levels | `MAX_ANCESTOR_STEPS` in `crates/slicefs-cli/src/filesystem.rs` |
@@ -87,7 +87,7 @@ held whole in RAM.
 
 ## Metadata entries
 
-Store format 8 keeps five metadata maps, each a prolly tree (layout a):
+Store format 9 keeps five metadata maps, each a prolly tree (layout a):
 
 | Map | Key | Value |
 | --- | --- | --- |

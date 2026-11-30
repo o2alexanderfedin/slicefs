@@ -8,8 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use metadata::segment::load_store_from_segments;
-use metadata::store::DictMetadataStore;
+use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::StoreIo;
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::filesystem::SliceFsFilesystem;
@@ -41,6 +40,25 @@ pub fn new_fs_with_options(store: &Path, config: WalConfig, opts: chunk_store::O
     fs
 }
 
+/// The store of the last root, attached to its owner ref as a mount does
+/// (`mount::load_store`): the owner, the node ID of the header (all zero when
+/// the store has no header), the head and the scanned registry. A store loaded
+/// with `load_from_root` alone is detached: its next commit would write owner
+/// NIL and an empty registry, and drop the refs of the store.
+pub fn load_attached(store: &Path, io: Arc<Mutex<StoreIo>>) -> DictMetadataStore {
+    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let head = state.head.expect("a committed head");
+    let mut meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
+    meta.set_snapshots(state.snapshots);
+    let node_id = slicefs_cli::header::read(store)
+        .unwrap()
+        .map(|text| slicefs_cli::header::parse(store, &text).unwrap())
+        .and_then(|h| h.node())
+        .unwrap_or([0; 16]);
+    meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry });
+    meta
+}
+
 /// What a mount after a crash does: the last root, then replay the log.
 pub fn reload_and_replay(store: &Path) -> SliceFsFilesystem {
     reload_and_replay_with(store, |_| {})
@@ -48,10 +66,8 @@ pub fn reload_and_replay(store: &Path) -> SliceFsFilesystem {
 
 /// `reload_and_replay` with `setup` run on the new file system before replay.
 pub fn reload_and_replay_with(store: &Path, setup: impl FnOnce(&SliceFsFilesystem)) -> SliceFsFilesystem {
-    let (root, snaps) = load_store_from_segments(&store.join("segments")).unwrap();
     let io = Arc::new(Mutex::new(StoreIo::open(store).unwrap()));
-    let mut meta = DictMetadataStore::load_from_root(io.clone(), &root.unwrap()).unwrap();
-    meta.set_snapshots(snaps);
+    let mut meta = load_attached(store, io.clone());
     // A new segment after the last one, as a mount makes.
     let next = segment_paths(store).last()
         .and_then(|p| p.file_name()?.to_str()?.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok())

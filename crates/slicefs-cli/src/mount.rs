@@ -102,8 +102,9 @@ pub fn load_store_with(
 
     // The store header, before the lock. The read-only mode is
     // `load_store_read_only`, chosen by `start`: refuse it here.
-    if let header::Access::ReadOnly(flag) = header::check(store_path, header::Want::Mount)?.access {
-        return Err(header::msg_ro_write(store_path, &flag).into());
+    let opened = header::check(store_path, header::Want::Mount)?;
+    if let header::Access::ReadOnly(flag) = &opened.access {
+        return Err(header::msg_ro_write(store_path, flag).into());
     }
 
     // Step 2: the exclusive store lock, before mount.lock (#201). If it is
@@ -151,7 +152,8 @@ pub fn load_store_with(
     // Restore snapshot list from segment replay, and the head commit. The
     // head commit object is not read here: nothing reads a parent yet.
     meta.set_snapshots(state.snapshots);
-    meta.attach_refs(RefsInit { owner: head.owner, head: Some((head.commit, head.root)), registry: state.registry });
+    let node_id = node_of(opened.header.as_ref())?;
+    meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry });
 
     // Step 6: Create WAL and attach to store.
     // Determine next segment_id from existing segments.
@@ -220,8 +222,16 @@ pub fn load_store_read_only_with(
     let mut meta = DictMetadataStore::load_from_root(io.clone(), &root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
     meta.set_snapshots(state.snapshots);
-    meta.attach_refs(RefsInit { owner: head.owner, head: Some((head.commit, head.root)), registry: state.registry });
+    let node_id = node_of(header::check(store_path, header::Want::Read)?.header.as_ref())?;
+    meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry });
     Ok((meta, io))
+}
+
+/// The node ID of a store header: every commit object of the store carries
+/// it. A header always has one (the parse refuses a format 9 header with no
+/// node line); `None` is a store with no header at all.
+fn node_of(header: Option<&header::Header>) -> Result<[u8; 16], Box<dyn std::error::Error>> {
+    header.and_then(header::Header::node).ok_or_else(|| "the store header has no node line".into())
 }
 
 /// The text of a failed `load_from_root` of the store `store_path`: M19

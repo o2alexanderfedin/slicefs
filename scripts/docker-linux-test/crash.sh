@@ -185,7 +185,7 @@ setup(){
   date +%s > $W/run.t0
   timeout 120 $B seed $W/store $W/empty >$W/seed.out 2>&1 || die "seed: $(tail -3 $W/seed.out)"
   FMT=$(head -1 $W/store/FORMAT 2>/dev/null)
-  case "$FMT" in "slicefs-store 8"*) ;; *) echo "format: $FMT" >>$LOG; die "the store is not of format 8: $FMT" ;; esac
+  case "$FMT" in "slicefs-store 9"*) ;; *) echo "format: $FMT" >>$LOG; die "the store is not of format 9: $FMT" ;; esac
   mnt $W/mnt $LIM_MOUNT || die "the first mount ($(tail -3 $W/mount.log | tr '\n' ' '))"
   MP=$DPID
   WL=$(grep -m1 -o 'Workers: [0-9]* ([a-z]*)' $W/mount.log | sed 's/Workers: //; s/ //')

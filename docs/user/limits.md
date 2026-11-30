@@ -9,7 +9,7 @@ and the limits of a store. The design source of the limits is
 - SliceFS is a preview. The store format can change until the format
   freeze ([#156](https://github.com/o2alexanderfedin/slicefs/issues/156)).
 - There is no backward compatibility of stores. This release reads and
-  writes store format 8 only. It refuses a store of an older format and
+  writes store format 9 only. It refuses a store of an older format and
   changes nothing in it. See [Upgrade a store](upgrade.md).
 - There is no migration tool yet
   ([#155](https://github.com/o2alexanderfedin/slicefs/issues/155)). Keep a

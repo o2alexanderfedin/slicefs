@@ -187,7 +187,10 @@ fn seed_refuses_another_profile_and_changes_nothing() {
     let err = seed::run_seed_with(&store, &dir.path().join("src"), None, Some(ChunkProfile::DEFAULT)).unwrap_err().to_string();
     assert_names_both(&err);
     assert_eq!(tree(&store), before, "the store tree does not change");
-    seed::run_seed_with(&store, &dir.path().join("src"), None, Some(large())).unwrap();
+    // The same profile: seed makes a new store only (M20), and changes nothing.
+    let err = seed::run_seed_with(&store, &dir.path().join("src"), None, Some(large())).unwrap_err().to_string();
+    assert_eq!(err, seed::msg_store_has_data(&store));
+    assert_eq!(tree(&store), before, "the store tree does not change");
 }
 
 /// A seed with a bad source (missing, or a file) fails before the header
@@ -219,8 +222,9 @@ fn a_hash_change_keeps_the_chunk_profile() {
     let dir = TempDir::new().unwrap();
     let (store, p) = (seeded_large(dir.path()), large());
     let keyed = hasher_by_name("test-keyed-blake3").unwrap();
-    seed::run_seed_with(&store, &dir.path().join("src"), Some("test-keyed-blake3"), None).unwrap();
-    assert_eq!(format(&store), header::marker_with(keyed, p, node(&store)));
+    let id = node(&store);
+    content::select_hash(&store, Some("test-keyed-blake3")).unwrap();
+    assert_eq!(format(&store), header::marker_with(keyed, p, id));
     let cs = content::open_read_only(&store).unwrap();
     assert_eq!((cs.profile(), cs.hasher().name()), (p, "test-keyed-blake3"));
     drop(cs);

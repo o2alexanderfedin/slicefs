@@ -381,11 +381,13 @@ impl RefState {
     }
 }
 
-/// What `DictMetadataStore::attach_refs` sets: the ref that owns the store
-/// and its head, as `(commit key, tree key)`, and the registry that the
-/// last `RootUpdate` held.
+/// What `DictMetadataStore::attach_refs` sets: the ref that owns the store,
+/// the node ID of the store (every commit object carries it) and its head,
+/// as `(commit key, tree key)`, and the registry that the last `RootUpdate`
+/// held.
 pub struct RefsInit {
     pub owner: RefId,
+    pub node_id: [u8; 16],
     pub head: Option<(ObjectKey, ObjectKey)>,
     pub registry: Registry,
 }
@@ -1671,6 +1673,7 @@ impl DictMetadataStore {
     pub fn attach_refs(&self, init: RefsInit) {
         let mut r = self.refs.lock();
         r.owner = init.owner;
+        r.node_id = init.node_id;
         r.head = init.head;
         r.registry = init.registry;
     }

@@ -53,6 +53,24 @@ fn a_commit_writes_a_commit_object() {
     assert_eq!(c.message, None);
 }
 
+/// REG-03: the node ID that `attach_refs` sets is the node of every commit
+/// object that the store writes.
+#[test]
+fn a_commit_carries_the_node_id_of_attach_refs() {
+    let dir = TempDir::new().unwrap();
+    let meta = store(&dir, WalConfig::PerOp);
+    let node = [0xA5; 16];
+    meta.attach_refs(RefsInit { node_id: node, owner: RefId::NIL, head: None, registry: Registry::new() });
+    change(&meta, "a");
+    meta.commit().unwrap();
+    let first = meta.head_commit().unwrap();
+    change(&meta, "b");
+    meta.commit().unwrap();
+    for key in [first, meta.head_commit().unwrap()] {
+        assert_eq!(read_commit(&mut reader(&meta), &key).unwrap().node, node);
+    }
+}
+
 #[test]
 fn the_next_commit_names_the_first_as_parent() {
     let dir = TempDir::new().unwrap();
@@ -99,7 +117,7 @@ fn a_reload_keeps_the_parent_chain() {
     let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
     let meta = DictMetadataStore::load_from_root(Arc::clone(&io), &old_root).unwrap();
     meta.test_set_clock(CLOCK + 5);
-    meta.attach_refs(RefsInit { owner: RefId::NIL, head: Some((old_head, old_root)), registry: Registry::new() });
+    meta.attach_refs(RefsInit { node_id: [0; 16], owner: RefId::NIL, head: Some((old_head, old_root)), registry: Registry::new() });
     assert_eq!(meta.head_commit(), Some(old_head));
     change(&meta, "b");
     let root = meta.commit().unwrap();
@@ -199,7 +217,7 @@ fn the_registry_survives_a_commit_and_a_reload() {
     let registry = one_tag();
     {
         let meta = store(&dir, WalConfig::PerOp);
-        meta.attach_refs(RefsInit { owner: RefId::NIL, head: None, registry: registry.clone() });
+        meta.attach_refs(RefsInit { node_id: [0; 16], owner: RefId::NIL, head: None, registry: registry.clone() });
         change(&meta, "a");
         meta.commit().unwrap();
         assert_eq!(scan_store(&segments(&dir)).unwrap().registry, registry);
@@ -214,7 +232,7 @@ fn the_registry_survives_a_commit_and_a_reload() {
     let head = state.head.unwrap();
     let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
     let meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
-    meta.attach_refs(RefsInit { owner: head.owner, head: Some((head.commit, head.root)), registry: state.registry });
+    meta.attach_refs(RefsInit { node_id: [0; 16], owner: head.owner, head: Some((head.commit, head.root)), registry: state.registry });
     let wal = create_wal(WalConfig::PerOp, dir.path(), 9).unwrap();
     let mut meta = meta;
     meta.set_wal(wal);

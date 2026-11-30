@@ -5,7 +5,7 @@ The metadata of a store has five maps: `inode_data`, `dir_data`,
 (`crates/metadata/src/store.rs`). Each map is a prolly tree
 (`crates/prolly`), one tree per map (layout a). The key grammar, the value
 encodings and the node format are in
-[Metadata maps (store format 8)](store-format.md). The tree protocol is the
+[Metadata maps (store format 9)](store-format.md). The tree protocol is the
 module doc of `crates/metadata/src/pmap.rs`. This page is a summary of how
 the store uses the trees.
 
@@ -190,11 +190,11 @@ Owner questions (one-way doors; Q-2 and Q-3 are answered):
   later. Answered by the v2.3 milestone: adoption is issue #215.
 - Q-2: one prolly map per metadata map, or one combined namespace map?
   Answered in Phase 25: one prolly tree per map (five trees). See
-  `docs/design/store-format.md`, section "Metadata maps (store format 8)".
+  `docs/design/store-format.md`, section "Metadata maps (store format 9)".
 - Q-3: do the boundary rule and its constants become part of the frozen
   store format? Answered in Phase 25: yes, with a fixed-point table in place
   of the float test and a version byte for the rule. Same section.
 
 The crate is `crates/prolly`. Its node format, rule and constants are part of
-store format 8. Since Phase 26 the store keeps all five maps in its trees
+store format 9 (unchanged since format 8). Since Phase 26 the store keeps all five maps in its trees
 (issue #215).
