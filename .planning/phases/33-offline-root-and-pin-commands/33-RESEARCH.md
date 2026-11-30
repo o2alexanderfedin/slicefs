@@ -400,7 +400,17 @@ Not a rename or migration phase: omitted.
 | A6 | A 10-year `--ttl` cap and refusing `0` | Finding 5.7 | Cosmetic; PITFALLS P5 suggests it |
 | A7 | `Started` can hold `RootLock` and `stop()` order is as described (read from mount.rs:640-676; not run) | Finding 2 | Adjust drop order |
 
-## Open Questions
+## Open Questions (RESOLVED)
+
+Resolution of each question (CONTEXT numbers its research answers OQ1-OQ6 in its own order; the list below follows this file's order):
+- Q1 (`root delete --force` of the default and the owner): RESOLVED in CONTEXT [Research OQ1]: clear the default first; for the owner, commit owner NIL first, only with an empty write log, else refuse with "mount once". Built by plan 33-06.
+- Q2 (does a pending write log block changing commands): RESOLVED in CONTEXT [Research locking]: no; they write synced records and skip the commit; `--gc` and the owner delete are refused. Built by plans 33-02 and 33-06.
+- Q3 (default as a property or a checkpoint field): RESOLVED in CONTEXT [Research OQ2]: a reserved `default` property. Built by plan 33-03.
+- Q4 (empty commit reuse): RESOLVED in CONTEXT [Research OQ4]: one small commit per `root create`, no reuse. Built by plan 33-02.
+- Q5 (high-water placement): RESOLVED in CONTEXT [Research OQ3]: option A, a checkpoint field. Built by plan 33-03.
+- Q6 (expiry as a property or a typed field): RESOLVED in CONTEXT [Research OQ5]: a reserved `expires` property. Built by plan 33-03.
+- Q7 (version numbers): RESOLVED in CONTEXT [Research OQ6] (FORMAT_NUMBER stays 9) and plan 33-03 (CHECKPOINT_VERSION 1 -> 2).
+- Q8 (full hashes for `pin add`): RESOLVED in plan 33-07: `root log` text shows the short hash (hex digits 2..14), `--json` the full 66 digits; `docs/user/roots.md` (plan 33-11) tells users to take the hash from `--json` or to use `pin add --ref`.
 
 1. **`root delete --force` of the default (and the owner).**
    - What we know: `del_ref` refuses the owner (`RefChangeError::OwnerRef`) and the default (`DefaultRef`) [VERIFIED: store.rs:1639-1644]; seed makes owner == default == the only branch [VERIFIED: seed.rs:147-150]; `check_head` rejects a head whose owner ref is gone [VERIFIED: mount.rs:252-265]; this mount (Phase 33) still mounts the head of the last root, which belongs to the owner.
