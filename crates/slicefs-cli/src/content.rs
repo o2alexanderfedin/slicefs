@@ -28,7 +28,7 @@ pub use crate::header::{marker, FORMAT, FORMAT_FILE};
 use crate::header::{self, Header, Line, Want};
 
 /// Refuse a path that is not an existing store (no `segments/` directory).
-/// The commands that write an existing store (gc, seed and rehash)
+/// The commands that write an existing store (gc and rehash)
 /// call it before the header check, so that they make nothing on
 /// such a path. `seed` and `mount` make new stores and do not call it.
 pub fn require_store(store: &Path) -> Result<(), String> {

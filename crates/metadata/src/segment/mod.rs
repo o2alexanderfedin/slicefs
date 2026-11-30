@@ -340,7 +340,7 @@ impl Iterator for WriteLogRecords<'_> {
                 Some(SegmentEntry::RootUpdate(_)) => return self.changed("a root after the last root"),
                 Some(SegmentEntry::Bad { .. }) => return self.changed("a record that does not decode"),
                 // A record that pass 1 also read as the end of the segment
-                // (an EOF marker, a bad root): the span ends here.
+                // (an EOF marker, or a torn record): the span ends here.
                 None if reader.cursor().1 == self.end_seq => {}
                 None => return self.changed("a record is cut or changed"),
             }

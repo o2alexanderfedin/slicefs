@@ -249,8 +249,8 @@ kill_round(){
 
 # --- The check of round R after the crash, the same for both modes: the
 # counts from the journals and mount.log, the copy of the crashed store, the
-# remount, the check of each subtree, the clean unmount, scrub, stats, the
-# and gc. No load process and
+# remount, the check of each subtree, the clean unmount, scrub, stats and
+# gc. No load process and
 # no daemon of round R runs. It sets RES, WHY and the fields of the round line.
 check_round(){
   local R=$1 i c t n1 names want k pm void= tot

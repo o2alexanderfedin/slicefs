@@ -343,7 +343,7 @@ pub struct DictMetadataStore {
     /// Test fault: the next `finish_commit` stops with an error at this
     /// point (see `test_fail_next_commit_at`); 0: none.
     commit_fault: std::sync::atomic::AtomicU8,
-    /// Last committed root digest — updated by `commit()`, used by GC to determine live roots.
+    /// Last committed root digest — updated by `commit()`; the online-GC skip reads it (`current_root`).
     last_root: sync::Mutex<Option<ObjectKey>>,
     /// The work of the last successful commit. A leaf lock (see the lock-order comment).
     last_stats: sync::Mutex<CommitStats>,
@@ -389,8 +389,10 @@ pub struct RefsInit {
     pub registry: Registry,
 }
 
-/// Why `put_ref` or `del_ref` refused a change. A refused change writes no
-/// record and changes nothing.
+/// Why `put_ref` or `del_ref` refused a change. The memory registry does not
+/// change. Every variant but `Store` writes no record; a `Store` error of a
+/// failed write-log sync may leave the record on disk, so the change may or
+/// may not survive a crash before the next commit (whose checkpoint settles it).
 #[derive(Debug, thiserror::Error)]
 pub enum RefChangeError {
     /// The owner ref follows the head commit: only a commit moves it, and
@@ -732,9 +734,6 @@ impl DictMetadataStore {
         }
     }
 
-    /// Return the last committed root digest, or `None` if `commit()` has not been called yet.
-    ///
-    /// Used by the background GC thread to determine which root to use as the live-set anchor.
     /// Point directory `dir_ino`'s `..` entry at `parent_ino` (directory
     /// move): a read-modify-write of the `..` entry (`NotADirectory` if
     /// `dir_ino` has none).
@@ -1437,7 +1436,7 @@ impl DictMetadataStore {
             }
         }
 
-        // Update last_root so background GC can use it
+        // The online-GC skip compares this root (`current_root`).
         *self.last_root.lock() = Some(root_digest);
         {
             let mut r = self.refs.lock();
@@ -1542,6 +1541,8 @@ impl DictMetadataStore {
     /// The write of a registry record, with `commit_lock` held. A failed
     /// append or sync marks the log failed, as a failed request record does:
     /// its tail may not be readable, and the next commit is the way back.
+    /// After a failed sync the record may still be on disk: the change may
+    /// or may not survive a crash before the next commit.
     fn log_registry_change(&self, record: &WalEntry) -> Result<(), RefChangeError> {
         if self.refs.lock().needs_attach {
             return Err(RefChangeError::NotAttached);

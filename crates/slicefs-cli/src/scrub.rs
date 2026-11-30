@@ -168,9 +168,10 @@ pub struct Damaged {
 /// One path that uses a bad object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileUse {
-    /// `live` or `snapshot`.
+    /// `live` (a label per ref is Phase 36).
     pub root: &'static str,
-    /// The snapshot version; `null` for `live`.
+    /// Always `null` now (no root has a version); kept in the JSON until
+    /// Phase 36 changes the schema.
     pub version: Option<u64>,
     /// The path from the root directory, starting with `/`.
     pub path: String,
@@ -191,7 +192,7 @@ fn is_false(b: &bool) -> bool {
 }
 
 impl FileUse {
-    /// `live` or `snapshot <version>`.
+    /// `live` (or `<root> <version>` for a root with a version).
     fn root_text(&self) -> String {
         RootLabel { root: self.root, version: self.version }.text()
     }

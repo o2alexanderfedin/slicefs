@@ -228,10 +228,9 @@ pub fn load_store_read_only_with(
 }
 
 /// The checks of a head at load (CMT-03), shared by both loaders: the head
-/// commit decodes (`read_commit(head.commit)`), its tree
-/// is the root of the `RootUpdate`, and the owner ref names this commit. Only
-/// the head commit is read: a parent is weak, and one that is gone does not
-/// stop a mount.
+/// commit decodes, its tree is the root of the `RootUpdate`, and the owner
+/// ref names this commit. Only the head commit is read: a parent is weak,
+/// and one that is gone does not stop a mount.
 fn check_head(
     io: &Arc<Mutex<StoreIo>>,
     head: &metadata::segment::Head,
