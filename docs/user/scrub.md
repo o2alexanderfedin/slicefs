@@ -7,13 +7,14 @@ object damages.
 
 Scrub has two passes.
 
-1. **The check pass.** Scrub reads each object of the live root and of each
-   snapshot one time. It checks the CRC of the record and the hash of the
-   data.
+1. **The check pass.** Scrub reads each object of the live root and of
+   every ref (the commit that the ref names and the files of its tree) one
+   time. It checks the CRC of the record and the hash of the data. A parent
+   commit that a GC removed is not damage: scrub reads a missing parent as
+   pruned and does not report it.
 2. **The path pass.** This pass runs only when the check pass finds damage.
-   Scrub walks the directories of the live root, then of each snapshot in
-   version order. It prints the paths of the files that use each bad
-   object.
+   Scrub walks the directories of the live root. It prints the paths of the
+   files that use each bad object.
 
 Scrub opens the store for reading only. It does not change the store, and
 it does not repair damage. Its sorters can write temp files below
@@ -34,7 +35,7 @@ it does not repair damage. Its sorters can write temp files below
   37.5 MB/s (a store of 16.4 MiB with 30,000 small files). See the section
   "Scrub (#210)" of [the memory research](../research/gc-memory.md).
 - The path pass runs only after scrub finds damage. It reads every manifest
-  again, for the live root and for each snapshot, but no chunk data. It
+  again, for the live root, but no chunk data. It
   also reads the extended attributes of each file. In our tests, a scrub
   that found damage took 2 to 3.6 times as long as a clean scrub.
 - The memory of the scrub does not grow with the store. In the test, the
@@ -70,7 +71,7 @@ A clean store:
 ```text
 SliceFS Scrub Report
 ====================
-Roots verified   : 2
+Roots verified   : 1
 Corrupted roots  : 0
 Status           : clean
 Mounted          : no
@@ -79,14 +80,13 @@ Objects verified : 42
 Bad objects      : 0
 ```
 
-A store with one bad chunk. The file `/d00000/f5` uses it in the live root
-and in snapshot 1:
+A store with one bad chunk. The file `/d00000/f5` uses it in the live root:
 
 ```text
 SliceFS Scrub Report
 ====================
-Roots verified   : 2
-Corrupted roots  : 2
+Roots verified   : 1
+Corrupted roots  : 1
 Status           : damaged
 Mounted          : no
 Saturated blocks : 0
@@ -97,7 +97,6 @@ Damaged objects
 ---------------
 1e5ce74d0ddf315f4c  damaged: damaged data: object ObjectId(1e:5ce74d0ddf315f4c)
   live: /d00000/f5
-  snapshot 1: /d00000/f5
 ```
 
 Then scrub writes `slicefs scrub error: scrub found damage: N bad
@@ -106,7 +105,6 @@ object(s), M error(s)` to stderr.
 Each line below a bad object is one use of it:
 
 - `live: <path>` is a file of the live root.
-- `snapshot <version>: <path>` is a file of that snapshot.
 - ` (xattr <name>)` at the end: the value of that extended attribute uses
   the object, not the file content.
 - ` (listing incomplete below here)` at the end: scrub cannot read that
@@ -122,7 +120,7 @@ With `--json`, scrub prints one JSON object to stdout.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `roots_verified` | number | The roots read: the live root and each snapshot |
+| `roots_verified` | number | The roots read: the live root |
 | `corrupted_roots` | number | The roots with at least one find |
 | `status` | string | `clean` or `damaged` |
 | `mounted` | bool | True if the store was mounted |
@@ -135,8 +133,8 @@ With `--json`, scrub prints one JSON object to stdout.
 | `damaged[].error` | string | `missing`, `damaged`, `unknown hash`, `I/O` or `unreadable metadata` |
 | `damaged[].detail` | string | The error text |
 | `damaged[].files` | list | The uses of the object (at most 10,000 in the whole report) |
-| `damaged[].files[].root` | string | `live` or `snapshot` |
-| `damaged[].files[].version` | number or null | The snapshot version; `null` for `live` |
+| `damaged[].files[].root` | string | `live` |
+| `damaged[].files[].version` | number or null | `null` for `live` |
 | `damaged[].files[].path` | string | The path from the root directory, starting with `/` |
 | `damaged[].files[].xattr` | string | Only for an xattr value: the name of the xattr |
 | `damaged[].files[].incomplete` | bool | Only when true: the files below `path` are not listed |

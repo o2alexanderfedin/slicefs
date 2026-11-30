@@ -228,10 +228,12 @@ slicefs rehash --to <hash> [--dry-run] <store>
 ```
 
 The command writes every live object of a store again under the hash
-`<hash>`. It does this for the current root and for each snapshot root.
-After the run every live object has the tag of `<hash>`, the files and the
-snapshots (version, name, `created_at`, content) do not change, and the
-header records `hash <hash>`. The engine is `metadata::rehash`, and the
+`<hash>`. It does this for the head and for every ref target: the commit
+that each ref names and the tree of that commit. A commit is rewritten with
+a new tree and the same time, node, message and parents (a parent that a GC
+removed reads as pruned). After the run every live object has the tag of
+`<hash>`, the files and the refs (kind, name, `created_at`, content) do not
+change, and the header records `hash <hash>`. The engine is `metadata::rehash`, and the
 command is `slicefs-cli/src/rehash.rs`.
 
 ### Offline only
@@ -258,7 +260,7 @@ every case, a second run of `rehash` finishes the job.
 | 2. Flag | the header flag of the target (SHA-256 only), before its first object | the old root; the flag alone is valid |
 | 3. Rewrite | new objects; temp files in `<store>/rehash-tmp/` | the old root; the new objects are garbage for the next GC; the next writable open removes `rehash-tmp` |
 | 4. Sync | the packs and the index of the new objects are durable | the old root |
-| 5. Switch | one new segment with the new root and one record per snapshot | the new root, maybe with the old hash line (a mixed store, which is valid) |
+| 5. Switch | one new segment with one `RootUpdate`: the new head commit, its tree and the registry with the new commit keys | the new root, maybe with the old hash line (a mixed store, which is valid) |
 | 6. Header | the line `hash <hash>` | the new root; the old objects are not freed yet |
 | 7. GC | a full GC on the open store, with the new roots | the new root; the GC is crash-safe by its own design |
 | 8. Report | `rehash-tmp` is removed; the report | done |
@@ -301,9 +303,10 @@ the next `slicefs gc` or rehash run.
 
 ### Switch
 
-- The switch is one segment `segment-<N>.seg` with one `RootUpdate` and one
-  `SnapshotRecord` per snapshot. The snapshot records keep the version, the
-  name and `created_at`; only the root changes.
+- The switch is one segment `segment-<N>.seg` with one `RootUpdate`. It
+  holds the new head commit, its tree root and the whole registry, whose
+  ref targets are the new commit keys. The refs keep their ID, kind, name
+  and `created_at`; only the targets change.
 - The segment is written as `segment-<N>.seg.tmp`, synced, renamed to
   `.seg`, and the directory is synced. The rename is the one atomic step.
   Then the older segments are removed.
@@ -314,14 +317,14 @@ the next `slicefs gc` or rehash run.
   switch segment with the same roots. Thus the older segments are removed.
   The write log is empty at that point, so the roots and the registry
   are all that the segments hold.
-- The loaders keep the last record of each snapshot version, in file
-  order. So old segments that a crash left after the rename change
-  nothing: the records of the switch segment win.
+- The loaders take the last `RootUpdate`, in file order. So old segments
+  that a crash left after the rename change nothing: the record of the
+  switch segment wins.
 
 ### Old-to-new map
 
 - The map gives the new key of a (node kind, old key) that the run already
-  did, so a value that many inodes, roots or snapshots share is done once.
+  did, so a value that many inodes, roots or refs share is done once.
   Its keys are files and nodes, not chunks: chunks dedup by themselves
   under the target hash.
 - A miss only costs a rewrite with the same result. So a map that a crash
@@ -361,7 +364,7 @@ what a real run refuses. Then it reads and verifies the live tree through a
 read-only open and writes nothing in the store: no temp files, no flag,
 no header change, no pack. Its old-to-new map is the on-disk map of a real
 run, in a new directory of the system temp dir (`TMPDIR`, not the store),
-removed at the end. So a value that files, roots or snapshots share is
+removed at the end. So a value that files, roots or refs share is
 read and counted once, as in a real run. The map takes about 134 bytes per
 distinct key there. Where the temp dir is a RAM file system (tmpfs), the
 map is in RAM: for a large store, set `TMPDIR` to a directory on a disk.
@@ -377,7 +380,7 @@ passed`, `flag written`, `synced`, `switch` or `no switch needed`,
 (`rehash: rewrite: root i of n: ...`). The report on stdout has these
 lines:
 
-- `Rehash to <hash>: N roots (S snapshots).`
+- `Rehash to <hash>: N roots (M refs).`
 - `Read: ...`: the values and bytes read. Each object read was verified.
 - `Rewritten: ...; new objects: ...`: the values written again, and the
   new objects with their stored bytes. `Rewritten` also counts the
@@ -1436,9 +1439,12 @@ down next to the strategy.
 
 ## GC
 
-Mark (`metadata::gc::live_objects`): from the current root and each
-snapshot, through the metadata nodes and the manifests, into one set of live
-`ObjectId`s: the objects of every node and of every file content.
+Mark (`metadata::gc::live_objects`): from the roots of the registry (the
+commit and the tree of every ref, and of the head), through the metadata
+nodes and the manifests, into one set of live `ObjectId`s: the objects of
+every node and of every file content. A commit's parents are not followed: a
+parent that no ref reaches is freed, and a later read of it is "pruned", not
+damage.
 
 `gc_begin` seals the active pack, so every object so far is in a sealed
 pack. Sweep (`gc_finish`), for each sealed pack up to that point:
@@ -1551,7 +1557,7 @@ each manifest list, each file content key, and the file roots of open
 handles) to an external sort (`ChunkStore::gc_sorter`, the sorter of the
 full GC below) in `<store>/gc-tmp`, and reads the sorted keys without
 duplicates back one at a time. For each key it adds the objects of that
-value to the mark. A snapshot of the same tree gives the same keys again,
+value to the mark. A second root over the same tree gives the same keys again,
 but they go to disk, not to RAM. The map and manifest nodes are read in
 1 MiB windows of whole entries, never whole. RAM of the walk: one sort
 buffer (4 MiB), the merge buffers (32 x 64 KiB), and two read windows.
