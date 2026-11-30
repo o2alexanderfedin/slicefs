@@ -5,8 +5,8 @@ kind (`branch`, `tag`, `pin` or `temp`), a target commit, a creation time,
 an optional parent commit and properties (for example `name`). GC keeps the
 objects of every ref target.
 
-This page describes the `root` commands that this release has. Other
-commands (log and the `pin` commands) come in later releases.
+This page describes the `root` commands that this release has. The `pin`
+commands come in a later release.
 
 ## `slicefs root list <store>`
 
@@ -20,8 +20,8 @@ The text output has one line for each ref, with these columns:
 | `ID` | The shortest unique prefix of the ref ID (6 hex digits or more) |
 | `KIND` | `branch`, `tag`, `pin` or `temp` |
 | `NAME` | The `name` property, or `-` |
-| `TARGET` | The first 12 hex digits of the target commit hash |
-| `PARENT` | The first 12 hex digits of the parent commit hash, or `-` |
+| `TARGET` | 12 hex digits of the target commit hash (digits 3 to 14; the first 2 digits are the tag of the hash) |
+| `PARENT` | 12 hex digits of the parent commit hash, the same digits as for `TARGET`, or `-` |
 | `CREATED` | The creation time, in UTC |
 | `EXPIRES` | The expiry time, in UTC, or `-` |
 | `FLAGS` | `default` for the default branch; `mounted` when a mount holds the lock of the ref |
@@ -62,8 +62,9 @@ log. The next mount replays it, and the new branch is kept.
 
 ## The `<ref>` argument
 
-`root set`, `root unset`, `root clone` and `root delete` take a ref as an
-argument. The command looks for the ref in this order:
+`root set`, `root unset`, `root clone`, `root delete` and `root log` take a
+ref as an argument. A ref of any kind matches. The command looks for the ref
+in this order:
 
 1. A full ID (with hyphens, or 32 hex digits).
 2. A name. A name can be on more than one ref.
@@ -87,10 +88,11 @@ no ref matches "nosuchref"
 "abc12" is too short: an ID prefix needs at least 6 hex digits
 ```
 
-These four commands change the store, so the store must not be mounted.
-The message when a mount or another command holds the store is the same as
-for `root create`. They commit only when the write log is empty, as `root
-create` does.
+`root set`, `root unset`, `root clone` and `root delete` change the store,
+so the store must not be mounted. The message when a mount or another
+command holds the store is the same as for `root create`. They commit only
+when the write log is empty, as `root create` does. `root log` changes
+nothing and has no such limit.
 
 ## `slicefs root set <store> <ref> <key> [<value>]`
 
@@ -240,6 +242,83 @@ deleted <id>; last commit <hash>; but the GC failed: <reason>
 
 The store must not be mounted, as for the other commands that change a
 store.
+
+## `slicefs root log <store> <ref>`
+
+Shows the history of a ref. The command starts at the target commit of the
+ref and follows the first parent of each commit. It does not follow other
+parents. The newest commit is first.
+
+The text output has one line for each commit. Two spaces separate the
+columns:
+
+| Column | Value |
+|---|---|
+| hash | 12 hex digits of the commit hash (digits 3 to 14; the first 2 digits are the tag of the hash) |
+| time | The time of the commit, in UTC |
+| node | The first 8 hex digits of the node that made the commit |
+| message | The message of the commit, or `-` |
+
+Control characters in a message are escaped.
+
+A line looks like this:
+
+```
+43d7d5683da4  2026-11-30T23:32:53Z  e5e5a4cc  -
+```
+
+### The end of a chain: `(pruned)`
+
+A commit holds only a weak link to its parents. A GC frees a commit that no
+ref holds. So a parent can be gone, and this is normal. The command then
+ends the chain and prints one last line, with the hash of the parent that is
+gone:
+
+```
+(pruned) 43d7d5683da4
+```
+
+An object that is in the store and does not read is not `(pruned)`. It is
+an error. The command asks the store if the parent is there before it reads
+the parent. For a parent that is there and does not read, it stops with exit
+code 1 and this message:
+
+```
+commit <66 hex digits> is in the store but does not read: <reason>
+```
+
+If the target commit of the ref is not in the store, the command stops with
+exit code 1 and this message:
+
+```
+the target commit <66 hex digits> is not in the store; run slicefs scrub
+```
+
+The other errors are the errors of the `<ref>` argument (see above). A line
+that the command already printed stays on stdout when an error stops the
+command.
+
+### JSON output
+
+With the global flag `--json` (`slicefs --json root log <store> <ref>`), the
+command prints one JSON object:
+
+```
+{"schema":1,"ref":"<id>","commits":[{"commit":"<66 hex digits>","message":null,"node":"<32 hex digits>","time":1796081573}],"pruned":null}
+```
+
+`commits` has one object for each commit, newest first. The `commit` value
+is the full hash of 66 hex digits. `message` is the text or `null`, `node`
+is 32 hex digits, and `time` is in Unix seconds. `pruned` is the full hash
+of the parent that is gone, or `null` when the chain ends at a first commit.
+A later release can use the full hash for `pin add`.
+
+### Scope
+
+`root log` takes no lock. It also runs while a mount holds the store. It
+reads the last committed state. The command writes each line as it reads the
+commit and keeps one commit in memory, so a long chain needs no more memory
+than a short one.
 
 ## A store with no default branch
 
