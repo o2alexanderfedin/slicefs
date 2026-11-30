@@ -79,7 +79,7 @@ Per task (planner, 2026-11-30):
 | 33-06-T1 | PIN-01 | `cargo test -p slicefs-cli --test pin_expiry_tests`; `--lib cli` | ⬜ |
 | 33-06-T2 | PIN-01 | `cargo test -p slicefs-cli --test pin_expiry_tests` (9 or more) | ⬜ |
 | 33-07-T1 | PIN-02 | `cargo test -p slicefs-cli --test pin_expiry_tests expir`; `--test pin_expiry_tests --test root_commands_tests` | ⬜ |
-| 33-07-T2 | MNT-02, PIN-02 | `cargo test -p slicefs-cli --test pin_expiry_tests`; `--test mount_lifecycle_tests --test gc_cli_tests --test registry_gc_tests --test chunk_profile_tests --test store_busy_tests`; `--lib mount` | ⬜ |
+| 33-07-T2 | MNT-02, PIN-02 | `cargo test -p slicefs-cli --test pin_expiry_tests`; `--test mount_lifecycle_tests --test gc_cli_tests --test registry_gc_tests --test chunk_profile_tests --test store_busy_tests --test store_header_tests`; `--lib mount` (keeps `ro_compat_mount_writes_nothing` green); `--lib roots` | ⬜ |
 | 33-08-T1 | IN-04 | `cargo test -p metadata --test ref_scale_bench` (2 ignored); smoke `FILES=3000 ... raw_hash_verify -- --ignored`; one release run to `target/raw-hash-verify-bench.log` | ⬜ |
 | 33-08-T2 | all (docs) | doc gates (every command named, stale sentence gone, links, no home paths, no licensing text) | ⬜ |
 
@@ -104,7 +104,7 @@ Per task (planner, 2026-11-30):
 | Behavior | Requirement | Why Manual | Test Instructions |
 |----------|-------------|------------|-------------------|
 | raw-hash `put_ref` verify time on a 1,000,000-file state | IN-04 (Phase 32 review) | a release build plus a 1M-file fixture; test-time budget (long runs by hand only) | `FILES=1000000 cargo test --release -p metadata --test ref_scale_bench raw_hash_verify -- --ignored --nocapture > target/raw-hash-verify-bench.log 2>&1` (33-08 Task 1) |
-| read-only mount takes the root lock shared | MNT-02 | needs a store with an unknown ro_compat flag | code review of `mount::start` (33-07 Task 2) |
+| read-only mount takes the root lock shared when the lock file exists (and creates nothing) | MNT-02 | the shared take needs a ro_compat store that already has a lock file | `ro_compat_mount_writes_nothing` and `try_acquire_existing_creates_nothing` are automated; the shared take on an existing file is code review of `mount::start` (33-07 Task 2) |
 
 ---
 
