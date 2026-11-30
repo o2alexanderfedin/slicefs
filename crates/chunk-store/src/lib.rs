@@ -1000,6 +1000,8 @@ struct Inner {
     /// While a GC runs: every object put or read since `gc_begin`. GC keeps
     /// them even if its mark did not find them.
     touched: Option<Touched>,
+    /// GCs started so far (`gc_begin` and `gc_begin_full`); see `GcState`.
+    gc_begun: u64,
     /// A sync failed. After that, a later sync can succeed without the data
     /// (Linux can mark the pages clean), so the store refuses every write and
     /// sync until it is opened again; the open scan finds the durable state.
@@ -1098,6 +1100,17 @@ impl SealJob {
             self.num, synced.as_secs_f64(), (t.elapsed() - synced).as_secs_f64()));
         Ok(())
     }
+}
+
+/// Whether a GC runs (see [`ChunkStore::gc_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GcState {
+    /// A GC is running: from `gc_begin` or `gc_begin_full` to the end of
+    /// `gc_finish*`, to `gc_abort`, or to a failed finish.
+    pub active: bool,
+    /// How many GCs began on this open store. Grows by one for each start,
+    /// so also for each part of a partitioned GC.
+    pub begun: u64,
 }
 
 /// Outcome of a GC.
@@ -1753,6 +1766,7 @@ impl ChunkStore {
             dir_dirty: false,
             created: 0,
             touched: None,
+            gc_begun: 0,
             failed: false,
             merge: Arc::new(MergeCtl::default()),
             sealing: None,
@@ -2270,6 +2284,7 @@ impl ChunkStore {
         // GC reads the `.idx` of every pack up to the one it returns.
         inner.join_seal()?;
         inner.touched = Some(Touched::spilling(self.opts.gc_touched_exact));
+        inner.gc_begun = inner.gc_begun.saturating_add(1);
         Ok(inner.next_pack - 1)
     }
 
@@ -2316,6 +2331,7 @@ impl ChunkStore {
         }
         inner.join_seal()?;
         inner.touched = Some(Touched::on_disk(extsort::Sorter::new(dir, "touched", self.sort_cfg())));
+        inner.gc_begun = inner.gc_begun.saturating_add(1);
         Ok(inner.next_pack - 1)
     }
 
@@ -2417,6 +2433,14 @@ impl ChunkStore {
     pub fn gc_abort(&self) {
         let _one = self.gc.lock();
         self.inner.lock().touched = None;
+    }
+
+    /// Whether a GC is running, and how many began. Takes only the store
+    /// lock, never the GC lock: it does not wait for a sweep, so a caller
+    /// on a hot path (a ref change) is never held behind one.
+    pub fn gc_state(&self) -> GcState {
+        let inner = self.inner.lock();
+        GcState { active: inner.touched.is_some(), begun: inner.gc_begun }
     }
 
     /// End a GC: remove every object of the packs up to `boundary` that is
@@ -3985,6 +4009,7 @@ impl Inner {
             dir_dirty: false,
             created: 0,
             touched: None,
+            gc_begun: 0,
             failed: false,
             merge: Arc::new(MergeCtl::default()),
             sealing: None,

@@ -406,6 +406,16 @@ pub enum RefChangeError {
     /// A ref target must be a commit object that the store holds (D3).
     #[error("registry change refused: ref {id}: target {target} is not a commit: {reason}", target = target.to_hex())]
     NotACommit { id: RefId, target: ObjectKey, reason: String },
+    /// A GC runs, and the target is neither the head commit nor the target
+    /// of a ref: the GC took its roots before this ref, so it may sweep
+    /// objects of the target. Nothing changes; retry after the GC (protocol
+    /// C, phase 32 research A2).
+    #[error(
+        "registry change refused: ref {id}{name}: a GC is running and target {target} is not the head and no ref names it; retry after the GC",
+        name = name_suffix(name),
+        target = target.to_hex()
+    )]
+    GcRunning { id: RefId, name: Option<String>, target: ObjectKey },
     /// The store has no write log: the change would live in memory only.
     #[error("registry change refused: this store has no write log")]
     NoWriteLog,
@@ -422,6 +432,11 @@ pub enum RefChangeError {
     /// An entry over the limits, or a write-log error.
     #[error(transparent)]
     Store(#[from] MetaError),
+}
+
+/// ` (name)` for the text of an error about a ref with a `name`, else empty.
+fn name_suffix(name: &Option<String>) -> String {
+    name.as_ref().map_or_else(String::new, |n| format!(" ({n})"))
 }
 
 impl DictMetadataStore {
@@ -1482,6 +1497,13 @@ impl DictMetadataStore {
     /// The owner ref may only be put at the head commit (`OwnerRef`). The
     /// target must be a commit object of the store (`NotACommit`).
     ///
+    /// While a GC runs (`ChunkStore::gc_state`), a target that is the head
+    /// commit or the target of a ref in the registry is made as always: its
+    /// objects are roots of the GC, or were put during it. Any other target (a
+    /// raw commit hash) is refused with `GcRunning`: the GC took its roots
+    /// before this ref, and a sweep may delete part of the commit's state.
+    /// The check runs under `commit_lock`; retry after the GC.
+    ///
     /// Never call this (or `del_ref`) from inside a commit: `commit_lock` is
     /// `Rank::Rename` and a second take panics in debug builds.
     pub fn put_ref(&self, entry: RefEntry) -> Result<(), RefChangeError> {
@@ -1494,8 +1516,10 @@ impl DictMetadataStore {
         })?;
         let record = WalEntry::RefPut(entry.encode());
         let _serial = self.commit_lock.lock();
+        let named;
         {
             let r = self.refs.lock();
+            named = r.head.map(|(c, _)| c) == Some(entry.target) || r.registry.iter().any(|e| e.target == entry.target);
             if r.owner != RefId::NIL && entry.id == r.owner && r.head.map(|(c, _)| c) != Some(entry.target) {
                 return Err(RefChangeError::OwnerRef(entry.id));
             }
@@ -1509,6 +1533,14 @@ impl DictMetadataStore {
             if len > MAX_CHECKPOINT_BYTES {
                 return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES });
             }
+        }
+        // `refs` is released: the state probe takes the chunk-store lock.
+        if !named && self.cs.gc_state().active {
+            return Err(RefChangeError::GcRunning {
+                id: entry.id,
+                name: entry.props.get("name").cloned(),
+                target: entry.target,
+            });
         }
         self.log_registry_change(&record)?;
         let mut r = self.refs.lock();
