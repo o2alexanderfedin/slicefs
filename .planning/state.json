@@ -1,43 +1,12 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v2.3 — Prolly Metadata & Robustness",
-  "phases": [
-    {
-      "number": "25",
-      "name": "Prolly format and layout",
-      "status": "complete"
-    },
-    {
-      "number": "26",
-      "name": "Prolly maps in commit, read and GC",
-      "status": "complete"
-    },
-    {
-      "number": "27",
-      "name": "Store migration",
-      "status": "pending"
-    },
-    {
-      "number": "28",
-      "name": "Crash and soak tests",
-      "status": "pending"
-    },
-    {
-      "number": "29",
-      "name": "Scrub damage report",
-      "status": "pending"
-    },
-    {
-      "number": "30",
-      "name": "Limits page",
-      "status": "pending"
-    }
-  ],
+  "milestone": "v2.4",
+  "phases": [],
   "next": {
-    "command": "/gsd-progress",
-    "label": "Show progress",
-    "reason": "Unsure of state — showing progress"
+    "command": "/gsd-discuss-phase",
+    "label": "Discuss the first phase",
+    "reason": "Project initialized — plan your first phase"
   },
-  "updated_at": "2026-11-30T01:36:10.786Z"
+  "updated_at": "2026-11-30T05:11:12.278Z"
 }
