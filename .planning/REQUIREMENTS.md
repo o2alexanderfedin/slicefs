@@ -48,7 +48,7 @@
 ### GC
 
 - [x] **GC-01**: Every GC (online, offline `gc`, `gc --full`, rehash, scrub) gets its roots from one function over the registry: every live ref of every kind and the mounted state; GC refuses to run if the registry did not load whole.
-- [ ] **GC-02**: A GC captures the registry once, under the same gate hold as its start, and uses that list for the whole run (all partitions); a ref made from a raw hash during a GC never loses objects (publish-then-verify or an equivalent protocol, chosen by a spike).
+- [x] **GC-02**: A GC captures the registry once, under the same gate hold as its start, and uses that list for the whole run (all partitions); a ref made from a raw hash during a GC never loses objects (publish-then-verify or an equivalent protocol, chosen by a spike).
 - [ ] **GC-03**: The mark cost with many refs is measured (1, 100 and 10,000 refs sharing a 1M-inode state); the result is either a fix (for example a visited set) or a documented limit.
 
 ### Live operations
@@ -122,7 +122,7 @@
 | MNT-02 | Phase 33 | Pending |
 | MNT-03 | Phase 34 | Pending |
 | GC-01 | Phase 31 | Complete |
-| GC-02 | Phase 32 | Pending |
+| GC-02 | Phase 32 | Complete |
 | GC-03 | Phase 32 | Pending |
 | LIVE-01 | Phase 35 | Pending |
 | LIVE-02 | Phase 35 | Pending |
