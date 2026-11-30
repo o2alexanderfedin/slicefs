@@ -43,7 +43,7 @@
 //! target tag is kept as it is: its nodes are read to check the tags, its
 //! chunks are not read. The old-to-new map ([`KeyMap`], on disk in the map
 //! directory) maps (node kind, old key) to the new key, so a value that
-//! many inodes, roots or snapshots share is done once. A miss only costs a
+//! many inodes or roots share is done once. A miss only costs a
 //! rewrite with the same result.
 //!
 //! RAM does not grow with the object count: per value one read window, one
@@ -65,7 +65,6 @@ use chunk_store::file::{for_each_file_object, FileReader, FileWriter};
 use chunk_store::{ChunkStore, ObjectHasher};
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 
-use crate::snapshot::SnapshotEntry;
 use crate::store::root_rec;
 use crate::store_io::{to_id, to_key};
 
@@ -75,11 +74,12 @@ pub use map::{KeyMap, Kind};
 /// Bytes read from a value at a time.
 pub const WINDOW: usize = 1 << 20;
 
-/// The roots of a store: the current root and the snapshot roots.
+/// The tree roots of a store that a rehash rewrites: the tree of the head
+/// commit first, then the tree of every other ref target. The roots are
+/// distinct.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootSet {
-    pub current: ObjectKey,
-    pub snapshots: Vec<SnapshotEntry>,
+    pub roots: Vec<ObjectKey>,
 }
 
 /// What a run does.
@@ -116,7 +116,7 @@ pub struct RehashOptions<'a> {
 /// Counts of a run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
-    /// Roots to do (the current root and the snapshots).
+    /// Roots to do (the tree of the head and of every ref target).
     pub roots_total: u64,
     pub roots_done: u64,
     /// Values (contents and nodes) read, and their bytes.
@@ -658,9 +658,8 @@ impl Walker<'_, '_> {
     }
 }
 
-/// Write every value of the current root and of each snapshot root of
-/// `roots` under `opts.target`, and return the new roots (each snapshot
-/// keeps its version, name and creation time) with the counts. In
+/// Write every value of each root of `roots` under `opts.target`, and
+/// return the new roots, in the same order, with the counts. In
 /// [`Mode::Rewrite`], `cs` must be open with the target hasher and the
 /// store profile; the caller syncs `cs` before it uses the new roots.
 pub fn rehash_roots(cs: &ChunkStore, roots: &RootSet, opts: RehashOptions<'_>) -> Result<(RootSet, Stats), RehashError> {
@@ -681,17 +680,17 @@ pub fn rehash_roots(cs: &ChunkStore, roots: &RootSet, opts: RehashOptions<'_>) -
         map_dir,
         dry,
         map,
-        stats: Stats { roots_total: 1 + roots.snapshots.len() as u64, ..Stats::default() },
+        stats: Stats { roots_total: roots.roots.len() as u64, ..Stats::default() },
         progress: opts.progress,
         every: opts.progress_every,
         last: Instant::now(),
         stop_after: opts.stop_after_values,
         tree_salt: opts.tree_salt,
     };
-    let mut new = Vec::with_capacity(1 + roots.snapshots.len());
-    for root in std::iter::once(roots.current).chain(roots.snapshots.iter().map(|s| s.root)) {
+    let mut new = Vec::with_capacity(roots.roots.len());
+    for root in &roots.roots {
         w.tick(true);
-        new.push(w.root(root)?);
+        new.push(w.root(*root)?);
         w.stats.roots_done += 1;
         w.tick(true);
     }
@@ -699,13 +698,7 @@ pub fn rehash_roots(cs: &ChunkStore, roots: &RootSet, opts: RehashOptions<'_>) -
     w.stats.objects_written = after.objects.saturating_sub(before.objects);
     w.stats.stored_bytes_written = after.stored_bytes.saturating_sub(before.stored_bytes);
     w.tick(true);
-    let snapshots = roots
-        .snapshots
-        .iter()
-        .zip(&new[1..])
-        .map(|(s, root)| SnapshotEntry { root: *root, ..s.clone() })
-        .collect();
-    Ok((RootSet { current: new[0], snapshots }, w.stats))
+    Ok((RootSet { roots: new }, w.stats))
 }
 
 #[cfg(test)]
@@ -765,7 +758,7 @@ mod tests {
     }
 
     fn one(root: ObjectKey) -> RootSet {
-        RootSet { current: root, snapshots: vec![] }
+        RootSet { roots: vec![root] }
     }
 
     /// A file `name` in `parent` with `bytes` as its content and a refcount.
@@ -870,14 +863,14 @@ mod tests {
         let cs = open(&mem, KEYED);
         let dir = tempfile::tempdir().unwrap();
         let (new, stats) = rehash_roots(&cs, &one(root), rewrite(KEYED, dir.path())).unwrap();
-        assert_ne!(new.current, root);
+        assert_ne!(new.roots[0], root);
         assert_eq!(stats.roots_done, 1);
-        let m = load(&cs, &new.current);
+        let m = load(&cs, &new.roots[0]);
         assert_eq!(tree(&m, &cs), old);
         assert_eq!((m.logical_bytes(), m.inode_count()), (lb, ic));
-        assert_one_tag(&cs, &new.current, KEYED.tag());
+        assert_one_tag(&cs, &new.roots[0], KEYED.tag());
         let mut nr = NodeReader(Arc::clone(&cs));
-        for k in content_keys(&mut nr, &new.current).unwrap() {
+        for k in content_keys(&mut nr, &new.roots[0]).unwrap() {
             let bytes = get_value(&cs, &k).unwrap();
             assert_eq!(put_value(&cs, &bytes).unwrap(), k, "the key of a fresh write");
         }
@@ -889,7 +882,7 @@ mod tests {
         put_value(&cs, &[0xA5; 81]).unwrap();
         let one_node = cs.stats().objects - probe_from;
         let objects = cs.stats().objects;
-        assert_eq!(load(&cs, &new.current).commit().unwrap(), new.current);
+        assert_eq!(load(&cs, &new.roots[0]).commit().unwrap(), new.roots[0]);
         assert_eq!(cs.stats().objects, objects + one_node);
     }
 
@@ -915,9 +908,9 @@ mod tests {
         let cs = open(&mem, KEYED);
         let dir = tempfile::tempdir().unwrap();
         let (new, _) = rehash_roots(&cs, &one(root), rewrite(KEYED, dir.path())).unwrap();
-        assert_ne!(new.current, root);
-        assert_one_tag(&cs, &new.current, KEYED.tag());
-        let m = load(&cs, &new.current);
+        assert_ne!(new.roots[0], root);
+        assert_one_tag(&cs, &new.roots[0], KEYED.tag());
+        let m = load(&cs, &new.roots[0]);
         assert_eq!(tree(&m, &cs), old);
         let with_big = old.values().filter(|n| n.1.iter().any(|(k, v)| k == "user.big" && *v == big)).count();
         assert_eq!(with_big, 1, "the spilled value is in the tree");
@@ -945,9 +938,9 @@ mod tests {
         assert!(height(&root) >= 2, "a tree of more than one level");
         let dir = tempfile::tempdir().unwrap();
         let (new, _) = rehash_roots(&cs, &one(root), rewrite(KEYED, dir.path())).unwrap();
-        assert_eq!(height(&new.current), height(&root));
-        assert_one_tag(&cs, &new.current, KEYED.tag());
-        let m = load(&cs, &new.current);
+        assert_eq!(height(&new.roots[0]), height(&root));
+        assert_one_tag(&cs, &new.roots[0], KEYED.tag());
+        let m = load(&cs, &new.roots[0]);
         for (i, f) in files.iter().enumerate() {
             let keys = m.get_manifest(*f).unwrap();
             assert_eq!(keys[0].tag(), KEYED.tag());
@@ -974,7 +967,7 @@ mod tests {
         let cs = open(&mem, BLAKE3);
         let dir = tempfile::tempdir().unwrap();
         let (new, _) = rehash_roots(&cs, &one(root2), rewrite(BLAKE3, dir.path())).unwrap();
-        let m = load(&cs, &new.current);
+        let m = load(&cs, &new.roots[0]);
         let ka = m.get_manifest(a).unwrap()[0];
         assert_eq!(m.get_manifest(b).unwrap()[0], ka);
         assert_eq!(ka.tag(), BLAKE3.tag());
@@ -997,24 +990,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (new, stats) = rehash_roots(&cs, &one(root), rewrite(KEYED, dir.path())).unwrap();
         assert_eq!(stats.stale_refcounts, 1);
-        let m = load(&cs, &new.current);
+        let m = load(&cs, &new.roots[0]);
         assert_eq!(m.get_refcount(&stale), 0);
         let k = m.get_manifest(m.lookup(m.root_ino(), "f").unwrap()).unwrap()[0];
         assert_eq!(m.get_refcount(&k), 1);
     }
 
-    /// A snapshot `v1` of a store (root R1) and a current root R2 with one
-    /// more file. The same bytes each call.
+    /// A root R1 of a store and a root R2 with one more file. The same bytes each call.
     fn build_two(mem: &MemIo) -> (ObjectKey, ObjectKey) {
         let r1 = build(mem);
         let cs = open(mem, BLAKE3);
         let m = load(&cs, &r1);
         add_file(&m, &cs, m.root_ino(), "late", &noise(4, 50_000));
         (r1, m.commit().unwrap())
-    }
-
-    fn snap(version: u64, root: ObjectKey) -> SnapshotEntry {
-        SnapshotEntry { version, name: Some(format!("v{version}")), root, created_at: 1_700_000_000 + version }
     }
 
     /// A run on a new store from `build_two`.
@@ -1028,18 +1016,14 @@ mod tests {
 
     #[test]
     fn shared_values_are_rewritten_once() {
-        let (new, both) = run_two(|r1, r2| RootSet { current: r2, snapshots: vec![snap(1, r1)] });
+        let (new, both) = run_two(|r1, r2| RootSet { roots: vec![r2, r1] });
         let (_, s1) = run_two(|r1, _| one(r1));
         let (_, s2) = run_two(|_, r2| one(r2));
         assert!(both.map_hits > 0);
         assert!(both.values_rewritten < s1.values_rewritten + s2.values_rewritten, "{both:?} {s1:?} {s2:?}");
-        let s = &new.snapshots[0];
-        assert_eq!((s.version, s.name.as_deref(), s.created_at), (1, Some("v1"), 1_700_000_001));
-        assert_ne!(s.root, new.current);
-
-        let (same, st) = run_two(|_, r2| RootSet { current: r2, snapshots: vec![snap(1, r2)] });
-        assert_eq!(same.snapshots[0].root, same.current);
-        assert_eq!(st.values_rewritten, s2.values_rewritten);
+        assert_eq!(new.roots.len(), 2);
+        assert_ne!(new.roots[0], new.roots[1], "the order of the roots is kept");
+        assert_eq!(both.roots_total, 2);
     }
 
     #[test]
@@ -1061,10 +1045,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (new, stats) = rehash_roots(&cs, &one(root2), rewrite(KEYED, dir.path())).unwrap();
         assert!(stats.values_kept >= 1, "{stats:?}");
-        let m = load(&cs, &new.current);
+        let m = load(&cs, &new.roots[0]);
         assert_eq!(m.get_manifest(new_file).unwrap(), vec![k_new], "kept as is");
         assert_eq!(m.get_manifest(old_file).unwrap()[0].tag(), KEYED.tag());
-        assert_one_tag(&cs, &new.current, KEYED.tag());
+        assert_one_tag(&cs, &new.roots[0], KEYED.tag());
     }
 
     #[test]
@@ -1087,11 +1071,11 @@ mod tests {
         let cs = open(&mem, KEYED);
         let dir = tempfile::tempdir().unwrap();
         let (new, _) = rehash_roots(&cs, &one(root), rewrite(KEYED, dir.path())).unwrap();
-        let m = load(&cs, &new.current);
+        let m = load(&cs, &new.roots[0]);
         let read = |ino| get_value(&cs, &m.get_manifest(ino).unwrap()[0]).unwrap();
         assert_eq!(read(x), ky.0.to_vec(), "X keeps its old bytes");
         assert_eq!(read(y), y_bytes);
-        assert_one_tag(&cs, &new.current, KEYED.tag());
+        assert_one_tag(&cs, &new.roots[0], KEYED.tag());
     }
 
     fn dry<'a>(target: &'static dyn ObjectHasher, dir: &Path) -> RehashOptions<'a> {
@@ -1147,7 +1131,7 @@ mod tests {
         let mut seen: Vec<Stats> = Vec::new();
         let mut f = |s: &Stats| seen.push(*s);
         let opts = RehashOptions { progress_every: Duration::ZERO, progress: Some(&mut f), ..rewrite(KEYED, dir.path()) };
-        rehash_roots(&cs, &RootSet { current: r2, snapshots: vec![snap(1, r1)] }, opts).unwrap();
+        rehash_roots(&cs, &RootSet { roots: vec![r2, r1] }, opts).unwrap();
         for r in 0..=2 {
             assert!(seen.iter().any(|s| s.roots_done == r), "a call with {r} roots done");
         }
@@ -1239,6 +1223,6 @@ mod tests {
         };
         mem.crash();
         let cs = open(&mem, KEYED);
-        assert_eq!(tree(&load(&cs, &new.current), &cs), old);
+        assert_eq!(tree(&load(&cs, &new.roots[0]), &cs), old);
     }
 }

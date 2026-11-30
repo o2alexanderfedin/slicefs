@@ -5,10 +5,13 @@
 //! ```
 //!
 //! Every live value (file content, file manifests and metadata nodes) of
-//! the current root and of each snapshot root is written again under the
-//! target hash (`metadata::rehash`). Then the new roots become current in
-//! one step, the header records the target hash, and a full GC frees the
-//! old objects.
+//! the tree of the head commit and of the tree of every ref target is
+//! written again under the target hash (`metadata::rehash`). Each of those
+//! commits gets a new commit object on the new tree (time, node and message
+//! as they are; the parents are copied as they are and read as pruned,
+//! CMT-03). The refs and the head name the new commits; then the new state
+//! becomes current in one step, the header records the target hash, and a
+//! full GC with the roots of the new state frees the old objects.
 //!
 //! Offline only: the command holds the exclusive store lock
 //! (`header::lock_offline`) from the start to the end, GC included. It
@@ -24,9 +27,9 @@
 //! 3. Rewrite into new objects, with the temp files in
 //!    `<store>/rehash-tmp/`; then a sync of the chunk store. The old root
 //!    is current; the new objects are garbage for the next GC.
-//! 4. The switch: one segment with the new root and the new root of every
-//!    snapshot, made current by one rename. Before the rename the store
-//!    has its old roots, after it the new roots.
+//! 4. The switch: one segment with the new head and the registry with the
+//!    new ref targets, made current by one rename. Before the rename the
+//!    store has its old roots, after it the new roots.
 //! 5. The header hash line is set to the target. Before that a mount
 //!    writes with the old hash: a mixed store, which is valid.
 //! 6. A full GC on the open store with the new roots frees the old objects.
@@ -45,16 +48,18 @@
 //! end, so each shared value is read and counted once, as in a real run.
 //! The map file takes disk space there: about 134 bytes per distinct key.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chunk_store::{hasher_by_name, ObjectHasher};
 use metadata::rehash::{rehash_roots, Mode, RehashError, RehashOptions, RootSet, Stats};
-use metadata::commit::{write_commit, Commit};
+use metadata::commit::{read_commit, write_commit, Commit};
 use metadata::segment::{remove_switch_tmps, scan_store, segment_file_count, write_switch_segment, Head, RootState};
 use metadata::registry::Registry;
-use metadata::store_io::NodeWriter;
+use metadata::store_io::{NodeReader, NodeWriter};
+use slicefs_traits::key::ObjectKey;
 
 use crate::content::{self, REHASH_TMP_DIR};
 use crate::gc;
@@ -151,11 +156,9 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     // of the header goes to the trees that the rewrite builds, so they are
     // the trees a writer of this store makes.
     let mut tree_salt = None;
-    let mut node = [0u8; 16];
     if let Some(h) = header::check(store, Want::Read)?.header {
         header::decide(store, &h, Want::Write)?;
         tree_salt = h.boundary_salt();
-        node = h.node().unwrap_or([0; 16]);
     }
     // A recorded write hash that this build does not know: refused here,
     // before any write (a later step reads it too).
@@ -169,12 +172,14 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
         return Err(msg_log_pending(store).into());
     }
     let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", segs.display()))?;
-    let old = RootSet { current: head.root, snapshots: state.snapshots };
+    // Every ref target is read and decoded here, before any write: a ref
+    // that names a missing or damaged commit refuses the run.
+    let old = collect_old(store, &state.registry, &head)?;
     progress("rehash: checks passed");
     hook(args, Step::Checked)?;
 
     if args.dry_run {
-        return dry_run(args, target, &old, tree_salt, progress);
+        return dry_run(args, target, &old.roots, state.registry.len(), tree_salt, progress);
     }
 
     // Step 2: the flag of the target hash, before its first object.
@@ -186,7 +191,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     // Steps 3 to 7. An error that is not a test-hook stop (a crash leaves
     // its files) removes the temp files of the run, best effort: the error
     // of the run is the one returned.
-    let r = rewrite_and_switch(args, target, &old, &head, state.registry, tree_salt, node, progress);
+    let r = rewrite_and_switch(args, target, &old, &head, state.registry, tree_salt, progress);
     if let Err(e) = &r
         && !e.is::<HookStop>()
     {
@@ -194,6 +199,46 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
         let _ = remove_switch_tmps(&segs);
     }
     r
+}
+
+/// What a run reads before it writes: the commits to rewrite and their trees.
+struct Old {
+    /// The distinct trees, the tree of the head commit first.
+    roots: RootSet,
+    /// The distinct commits, the head commit first, each with its key.
+    commits: Vec<(ObjectKey, Commit)>,
+}
+
+/// Read the head commit and the commit of every ref (the one root function
+/// reads the same set: `Registry::gc_roots`). A commit that is missing or
+/// does not decode refuses the run; nothing is written yet.
+fn collect_old(store: &Path, registry: &Registry, head: &Head) -> Result<Old, Error> {
+    let cs = content::open_read_only(store)?;
+    let mut io = NodeReader(Arc::clone(&cs));
+    let mut commits: Vec<(ObjectKey, Commit)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let c = read_commit(&mut io, &head.commit).map_err(|e| format!("rehash refused: head commit {}: {e}", head.commit.to_hex()))?;
+    if c.tree != head.root {
+        return Err(format!(
+            "rehash refused: head commit {} holds tree {}, not the head root {}",
+            head.commit.to_hex(),
+            c.tree.to_hex(),
+            head.root.to_hex()
+        )
+        .into());
+    }
+    seen.insert(head.commit);
+    commits.push((head.commit, c));
+    for e in registry.iter() {
+        if seen.insert(e.target) {
+            let c = read_commit(&mut io, &e.target)
+                .map_err(|err| format!("rehash refused: ref {} names commit {}: {err}", e.id, e.target.to_hex()))?;
+            commits.push((e.target, c));
+        }
+    }
+    let mut trees = std::collections::HashSet::new();
+    let roots = commits.iter().map(|(_, c)| c.tree).filter(|t| trees.insert(*t)).collect();
+    Ok(Old { roots: RootSet { roots }, commits })
 }
 
 /// The error text of a stop before the switch.
@@ -208,11 +253,10 @@ fn before_switch(e: impl std::fmt::Display) -> String {
 fn rewrite_and_switch(
     args: &RehashArgs<'_>,
     target: &'static dyn ObjectHasher,
-    old: &RootSet,
+    old: &Old,
     head: &Head,
     mut registry: Registry,
     tree_salt: Option<[u8; 32]>,
-    node: [u8; 16],
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, Error> {
     let store = args.store;
@@ -232,30 +276,35 @@ fn rewrite_and_switch(
         stop_after_values: args.stop_after_values,
         tree_salt,
     };
-    let (new, stats) = rehash_roots(&cs, old, opts).map_err(|e| -> Error {
+    let (new, stats) = rehash_roots(&cs, &old.roots, opts).map_err(|e| -> Error {
         match e {
             RehashError::Stopped(_) => Box::new(HookStop(before_switch(&e))),
             e => before_switch(e).into(),
         }
     })?;
-    // The new head: when the tree root changed, a new commit on the new tree
-    // (its parent is the old head commit), written with the target hash and
-    // made durable by the sync below, before the switch names it. With no
-    // change of the tree root the head stays as it is.
-    let state = if new.current != old.current {
-        let time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let commit = Commit { tree: new.current, parents: vec![head.commit], time, node, message: None };
-        let mut w = NodeWriter::new(Arc::clone(&cs));
-        let key = write_commit(&mut w, &commit);
-        w.result().map_err(|e| before_switch(format!("commit object write failed: {e}")))?;
-        // The refs that named the old head commit name the new one.
-        registry.remap_targets(|k| (*k == head.commit).then_some(key));
-        RootState { owner: head.owner, commit: key, root: new.current, registry: registry.encode_checkpoint() }
-    } else {
-        RootState { owner: head.owner, commit: head.commit, root: head.root, registry: registry.encode_checkpoint() }
+    // One new commit object per old commit whose tree (or own key) does not
+    // have the target hash: the new tree, and the time, node, message and
+    // parents of the old commit (the parents stay weak: they read as pruned).
+    // Written with the target hash and made durable by the sync below,
+    // before the switch names them.
+    let trees: HashMap<ObjectKey, ObjectKey> = old.roots.roots.iter().copied().zip(new.roots.iter().copied()).collect();
+    let mut commit_map: HashMap<ObjectKey, ObjectKey> = HashMap::new();
+    let mut w = NodeWriter::new(Arc::clone(&cs));
+    for (key, c) in &old.commits {
+        let tree = trees[&c.tree];
+        if tree != c.tree || key.tag() != target.tag() {
+            let moved = Commit { tree, parents: c.parents.clone(), time: c.time, node: c.node, message: c.message.clone() };
+            commit_map.insert(*key, write_commit(&mut w, &moved));
+        }
+    }
+    w.result().map_err(|e| before_switch(format!("commit object write failed: {e}")))?;
+    // The refs and the head name the new commits.
+    registry.remap_targets(|k| commit_map.get(k).copied());
+    let state = RootState {
+        owner: head.owner,
+        commit: commit_map.get(&head.commit).copied().unwrap_or(head.commit),
+        root: trees[&head.root],
+        registry: registry.encode_checkpoint(),
     };
     hook(args, Step::Rewritten)?;
     cs.sync().map_err(before_switch)?;
@@ -265,11 +314,11 @@ fn rewrite_and_switch(
     // Step 4: the switch, when a root changed, or when more than one
     // segment is left (a crash after the rename of an earlier switch, before
     // the older segments went): the switch with the same roots removes them.
-    // The write log is empty (step 1), so the roots and the snapshot list
-    // are all that the segments hold.
-    let changed = new != *old;
+    // The write log is empty (step 1), so the head and the registry are all
+    // that the segments hold.
+    let changed = !commit_map.is_empty();
     if changed || segment_file_count(segs)? > 1 {
-        write_switch_segment(segs, &state, &new.snapshots)
+        write_switch_segment(segs, &state, &[])
             .map_err(|e| format!("rehash stopped in the switch: {e}. Run rehash again to finish the job."))?;
         progress("rehash: switch");
     } else {
@@ -306,7 +355,7 @@ fn rewrite_and_switch(
     let after = gc::store_usage(store);
     let name = target.name();
     let mut lines = vec![
-        format!("Rehash to {name}: {} roots ({} snapshots).", stats.roots_total, new.snapshots.len()),
+        format!("Rehash to {name}: {} roots ({} refs).", stats.roots_total, registry.len()),
         format!("Read: {} values, {} bytes; each object read was verified.", stats.values_read, stats.bytes_read),
         format!(
             "Rewritten: {} values; new objects: {} ({} bytes stored).",
@@ -330,6 +379,7 @@ fn dry_run(
     args: &RehashArgs<'_>,
     target: &'static dyn ObjectHasher,
     old: &RootSet,
+    refs: usize,
     tree_salt: Option<[u8; 32]>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, Error> {
@@ -349,10 +399,10 @@ fn dry_run(
     let (_, stats) = rehash_roots(&cs, old, opts)?;
     Ok([
         format!(
-            "Rehash to {} (dry run, nothing written): {} roots ({} snapshots).",
+            "Rehash to {} (dry run, nothing written): {} roots ({} refs).",
             target.name(),
             stats.roots_total,
-            old.snapshots.len()
+            refs
         ),
         format!("Read and verified: {} values, {} bytes.", stats.values_read, stats.bytes_read),
         format!(

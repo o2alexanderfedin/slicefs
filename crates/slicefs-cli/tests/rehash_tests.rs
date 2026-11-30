@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use chunk_store::file::file_objects;
 use chunk_store::{ChunkProfile, ObjectId};
-use metadata::segment::{load_store_from_segments, scan_store_with_log};
+use metadata::segment::{load_store_from_segments, scan_store, scan_store_with_log};
 use metadata::store::{content_keys, referenced_roots, tree_nodes, DictMetadataStore};
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::content::{self, FORMAT, FORMAT_FILE, REHASH_TMP_DIR};
@@ -136,18 +136,26 @@ fn dump_root(store: &Path, root: &ObjectKey) -> BTreeMap<String, String> {
     common::dump(&fs)
 }
 
-/// The current root and the snapshot roots, as the loader gives them.
+/// The tree roots of the store: the head root first, then the tree of every
+/// other ref (the one root function, `StoreState::gc_roots`).
 fn loader_roots(store: &Path) -> Vec<ObjectKey> {
-    let (root, snaps) = load_store_from_segments(&store.join("segments")).unwrap();
-    root.into_iter().chain(snaps.iter().map(|s| s.root)).collect()
+    let state = scan_store(&store.join("segments")).unwrap();
+    let head = state.head.as_ref().expect("a head").root;
+    let mut io = content::store_io_read_only(store).unwrap();
+    let all = state.gc_roots(&mut io).unwrap().meta_roots;
+    std::iter::once(head).chain(all.into_iter().filter(|r| *r != head)).collect()
 }
 
-/// Every object of the current root and of each snapshot root: the
-/// metadata nodes, the file contents, and their manifest trees and chunks.
+/// Every object of every root: the commit objects, the metadata nodes, the
+/// file contents, and their manifest trees and chunks.
 fn live_ids(store: &Path) -> BTreeSet<ObjectId> {
     let mut io = content::store_io_read_only(store).unwrap();
     let cs = Arc::clone(io.store());
     let mut ids = BTreeSet::new();
+    let state = scan_store(&store.join("segments")).unwrap();
+    for c in state.gc_roots(&mut io).unwrap().file_roots {
+        ids.extend(file_objects(&cs, content::to_id(&c)).unwrap());
+    }
     for r in loader_roots(store) {
         let mut keys = referenced_roots(&mut io, &r).unwrap();
         keys.extend(content_keys(&mut io, &r).unwrap());
@@ -880,7 +888,7 @@ fn verify_a_damaged_object_stops_before_the_switch() {
 #[test]
 fn a_rehash_moves_a_ref_to_the_new_head_commit() {
     use metadata::registry::{RefEntry, RefId, RefKind, Registry};
-    use metadata::segment::{scan_store, RootState, SegmentEntry, SegmentWriter};
+    use metadata::segment::{RootState, SegmentEntry, SegmentWriter};
 
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
@@ -922,12 +930,16 @@ fn a_rehash_moves_a_ref_to_the_new_head_commit() {
 #[test]
 fn a_rehash_keeps_the_new_head_commit_and_a_mount_accepts_it() {
     use metadata::commit::read_commit;
-    use metadata::segment::scan_store;
     use metadata::store_io::NodeReader;
 
     let dir = seeded_store();
     let store = dir.path().join("store");
     let old = scan_store(&store.join("segments")).unwrap().head.unwrap();
+    let old_parents = {
+        let io = content::store_io_read_only(&store).unwrap();
+        read_commit(&mut NodeReader(Arc::clone(io.store())), &old.commit).unwrap().parents
+    };
+    assert_eq!(old_parents.len(), 1, "the mount commit follows the seed commit");
     rehash(&store, "sha256", false);
     let head = scan_store(&store.join("segments")).unwrap().head.unwrap();
     assert_ne!(head.commit, old.commit);
@@ -937,9 +949,134 @@ fn a_rehash_keeps_the_new_head_commit_and_a_mount_accepts_it() {
     let commit = read_commit(&mut reader, &head.commit).expect("the head commit survives the rehash GC");
     assert_eq!(commit.tree, head.root);
     assert_eq!(commit.node, node(&store));
-    assert_eq!(commit.parents, vec![old.commit], "the parent is named, though its object is gone");
+    assert_eq!(commit.parents, old_parents, "the parents are copied as they are");
+    assert!(read_commit(&mut reader, &old_parents[0]).is_err(), "the parent is named, though its object is gone");
     assert!(read_commit(&mut reader, &old.commit).is_err(), "the old head commit is not a root: GC freed it");
     drop(io);
 
     let (_meta, _io, _locks) = slicefs_cli::mount::load_store(&store, WalConfig::PerOp, None).expect("mount passes the head check");
+}
+
+/// A BLAKE3-256 store: the seed, a Tag on the seed commit, then a mount that
+/// drops `big.bin` and adds `new.bin`. The default branch and the tag name
+/// two different trees.
+fn seeded_with_tag() -> TempDir {
+    use metadata::registry::{RefEntry, RefId, RefKind};
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("big.bin"), data(1, 300 << 10)).unwrap();
+    std::fs::write(src.join("small.txt"), b"ten bytes!").unwrap();
+    std::fs::write(src.join("empty"), b"").unwrap();
+    let store = dir.path().join("store");
+    run_seed(&store, &src, None).unwrap();
+    let fs = open_fs(&store);
+    let tag = RefEntry {
+        id: RefId::new_v7(1_700_000_000_000, [5; 10]),
+        kind: RefKind::Tag,
+        target: fs.meta().head_commit().unwrap(),
+        created_at: 1_700_000_000,
+        parent: None,
+        props: BTreeMap::from([("name".to_owned(), "v1".to_owned())]),
+    };
+    fs.meta().put_ref(tag).unwrap();
+    fs.simulate_unlink(1, "big.bin").unwrap();
+    write_file(&fs, 1, "new.bin", &data(5, 100 << 10));
+    close_fs(fs);
+    dir
+}
+
+/// Each ref of the store: its commit and the tree files of its commit.
+fn ref_dumps(store: &Path) -> BTreeMap<metadata::registry::RefId, (metadata::commit::Commit, BTreeMap<String, String>)> {
+    let registry = scan_store(&store.join("segments")).unwrap().registry;
+    let io = content::store_io_read_only(store).unwrap();
+    let mut reader = metadata::store_io::NodeReader(Arc::clone(io.store()));
+    registry
+        .iter()
+        .map(|e| {
+            let c = metadata::commit::read_commit(&mut reader, &e.target).unwrap();
+            let dump = dump_root(store, &c.tree);
+            (e.id, (c, dump))
+        })
+        .collect()
+}
+
+/// GC-01, CMT-03: rehash rewrites the tree and the commit of every ref; the
+/// tag keeps its files, its commit keeps time, node, message and parents.
+#[test]
+fn a_store_with_a_tag_rehashes_every_ref_to_sha256() {
+    let dir = seeded_with_tag();
+    let store = dir.path().join("store");
+    assert_eq!(all_tags(&store), BTreeSet::from([0x1e]));
+    let before = ref_dumps(&store);
+    assert_eq!(before.len(), 2, "the default branch and the tag");
+    let trees: BTreeSet<_> = before.values().map(|(c, _)| c.tree).collect();
+    assert_eq!(trees.len(), 2, "two different trees");
+    let dumps: BTreeSet<_> = before.values().map(|(_, d)| d.keys().cloned().collect::<Vec<_>>()).collect();
+    assert!(dumps.iter().any(|d| d.contains(&"/big.bin".to_owned())), "the tag holds big.bin");
+    assert!(dumps.iter().any(|d| d.contains(&"/new.bin".to_owned())), "the branch holds new.bin");
+
+    let files = tree(&store);
+    let dry = rehash(&store, "sha256", true);
+    assert!(dry.contains("2 roots (2 refs)"), "the dry run counts the tree of every ref:\n{dry}");
+    assert_eq!(tree(&store), files, "the dry run changes no file");
+
+    let report = rehash(&store, "sha256", false);
+    assert!(report.contains("2 roots (2 refs)"), "{report}");
+    assert_eq!(all_tags(&store), BTreeSet::from([0x12]), "every live object has the target hash");
+    let after = ref_dumps(&store);
+    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "every ref is still there");
+    for (id, (old, old_dump)) in &before {
+        let (new, new_dump) = &after[id];
+        assert_eq!(new_dump, old_dump, "ref {id} reads the same files");
+        assert_ne!(new.tree, old.tree);
+        assert_eq!((new.time, new.node, &new.message), (old.time, old.node, &old.message), "ref {id}");
+        assert_eq!(new.parents, old.parents, "ref {id}: the parents are copied as they are");
+    }
+    // The parent of the default branch's commit is the tag's old commit: it
+    // is not a root any more, so it reads as pruned.
+    let io = content::store_io_read_only(&store).unwrap();
+    let mut reader = metadata::store_io::NodeReader(Arc::clone(io.store()));
+    for (_, (c, _)) in after.iter() {
+        for p in &c.parents {
+            assert!(metadata::commit::read_commit(&mut reader, p).is_err(), "a parent is gone after the GC");
+        }
+    }
+    drop(reader);
+    drop(io);
+    let report = slicefs_cli::scrub::scrub(&store, false).unwrap();
+    assert!(report.is_clean(), "{:?}", report.errors);
+    drop(slicefs_cli::mount::load_store(&store, WalConfig::PerOp, None).expect("a mount accepts the store"));
+
+    // A second run finds nothing to rewrite.
+    let again = rehash(&store, "sha256", false);
+    assert!(again.contains("no root changed"), "{again}");
+    assert_eq!(ref_dumps(&store).values().map(|(c, _)| c.tree).collect::<BTreeSet<_>>(), after.values().map(|(c, _)| c.tree).collect());
+}
+
+/// T-31-28: a ref whose commit is missing refuses the run before any write.
+#[test]
+fn rehash_refuses_a_ref_whose_commit_is_missing() {
+    use metadata::registry::{RefEntry, RefId, RefKind};
+    use metadata::segment::{SegmentEntry, SegmentWriter};
+
+    let dir = seeded_with_tag();
+    let store = dir.path().join("store");
+    let ghost = RefEntry {
+        id: RefId::new_v7(1_700_000_000_001, [6; 10]),
+        kind: RefKind::Tag,
+        target: ObjectKey::example(4242),
+        created_at: 1,
+        parent: None,
+        props: BTreeMap::new(),
+    };
+    let id = next_segment(&store);
+    let mut w = SegmentWriter::new(&store.join("segments").join(format!("segment-{id:06}.seg")), id).unwrap();
+    w.write_entry(&SegmentEntry::RefPut(ghost.encode())).unwrap();
+    w.close().unwrap();
+
+    let ghost_id = ghost.id.to_string();
+    assert_refused_and_unchanged(&store, &["rehash refused", &ghost_id], || refused(&store, "sha256", false));
+    assert_refused_and_unchanged(&store, &["rehash refused", &ghost_id], || refused(&store, "sha256", true));
 }
