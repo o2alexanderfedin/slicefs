@@ -54,7 +54,7 @@ use chunk_store::ChunkStore;
 use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, MetadataStore};
 
 use crate::commit::{Commit, read_commit, write_commit};
-use crate::registry::{RefEntry, RefId, RefKind, Registry};
+use crate::registry::{RefEntry, RefId, RefKind, Registry, MAX_CHECKPOINT_BYTES, MAX_REFS};
 use crate::segment::RootState;
 use crate::store_io::StoreIo;
 use crate::pmap::{MapTree, Taken, TreeIo};
@@ -411,6 +411,12 @@ pub enum RefChangeError {
     /// attached (`attach_refs`).
     #[error("registry change refused: this store has no registry attached")]
     NotAttached,
+    /// The registry holds `MAX_REFS` refs already.
+    #[error("registry change refused: the registry holds {max} refs, the most it can hold")]
+    TooManyRefs { max: usize },
+    /// The checkpoint would be over `MAX_CHECKPOINT_BYTES`.
+    #[error("registry change refused: the registry checkpoint would be {len} bytes, over {max}")]
+    CheckpointTooLarge { len: usize, max: usize },
     /// An entry over the limits, or a write-log error.
     #[error(transparent)]
     Store(#[from] MetaError),
@@ -1493,6 +1499,16 @@ impl DictMetadataStore {
             let r = self.refs.lock();
             if r.owner != RefId::NIL && entry.id == r.owner && r.head.map(|(c, _)| c) != Some(entry.target) {
                 return Err(RefChangeError::OwnerRef(entry.id));
+            }
+            // Every root record carries the whole checkpoint: it must stay
+            // under the record limit (review WR-04).
+            let old = r.registry.get(&entry.id);
+            if old.is_none() && r.registry.len() >= MAX_REFS {
+                return Err(RefChangeError::TooManyRefs { max: MAX_REFS });
+            }
+            let len = r.registry.checkpoint_len() - old.map_or(0, |e| 4 + e.encoded_len()) + 4 + entry.encoded_len();
+            if len > MAX_CHECKPOINT_BYTES {
+                return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES });
             }
         }
         self.log_registry_change(&record)?;

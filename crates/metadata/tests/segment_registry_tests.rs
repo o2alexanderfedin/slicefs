@@ -6,10 +6,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use metadata::commit::{write_commit, Commit};
-use metadata::registry::{RefEntry, RefId, RefKind, Registry};
+use metadata::registry::{RefEntry, RefId, RefKind, Registry, MAX_CHECKPOINT_BYTES, MAX_PROPS, MAX_PROP_VALUE, MAX_REFS};
 use metadata::segment::{
-    frame_record, scan_store, SegmentEntry, SegmentError, SegmentReader, SegmentWriter, RootState,
-    SEGMENT_MAGIC, SEGMENT_VERSION,
+    frame_record, scan_store, RecordTooLarge, SegmentEntry, SegmentError, SegmentReader, SegmentWriter, RootState,
+    MAX_PAYLOAD, SEGMENT_MAGIC, SEGMENT_VERSION,
 };
 use metadata::store::{CommitFault, DictMetadataStore, RefChangeError, RefsInit};
 use metadata::store_io::StoreIo;
@@ -597,4 +597,103 @@ fn a_store_loaded_from_a_root_commits_only_once_attached() {
     loaded.attach_refs(RefsInit { node_id: [0; 16], owner: head.owner, head: Some((head.commit, head.root)), registry: state.registry.clone() });
     loaded.commit().unwrap();
     assert_eq!(scan_store(&segs(&dir)).unwrap().registry, state.registry);
+}
+
+// --- the size of a record and of the registry (review WR-04) -----------------
+
+/// A root record whose payload is one byte over the reader's limit.
+fn oversize_root() -> RootState {
+    let head = RootState::empty_registry(RefId::NIL, ObjectKey::example(1), ObjectKey::example(2)).encode().len();
+    let empty = Registry::new().encode_checkpoint().len();
+    let state = RootState {
+        owner: RefId::NIL,
+        commit: ObjectKey::example(1),
+        root: ObjectKey::example(2),
+        registry: vec![0; MAX_PAYLOAD + 1 - (head - empty)],
+    };
+    assert_eq!(state.encode().len(), MAX_PAYLOAD + 1);
+    state
+}
+
+fn too_large(e: &std::io::Error) -> Option<&RecordTooLarge> {
+    e.get_ref().and_then(|i| i.downcast_ref::<RecordTooLarge>())
+}
+
+#[test]
+fn a_writer_refuses_a_record_over_the_reader_limit() {
+    let d = TempDir::new().unwrap();
+    let mut w = SegmentWriter::new(&seg_path(d.path(), 1), 1).unwrap();
+    let e = w.write_entry(&SegmentEntry::RootUpdate(oversize_root())).unwrap_err();
+    assert_eq!(too_large(&e).map(|t| (t.len, t.max)), Some((MAX_PAYLOAD + 1, MAX_PAYLOAD)), "{e}");
+    assert_eq!(w.records(), 0);
+}
+
+#[test]
+fn an_oversize_root_writes_nothing_and_deletes_no_segment() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(segs(&dir)).unwrap();
+    let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
+    wal.log_durable(&WalEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(1), ObjectKey::example(2))))
+        .unwrap();
+    let cut = wal.cut().unwrap().expect("a per-op log has generations");
+    let listing = || {
+        let mut v: Vec<String> = std::fs::read_dir(segs(&dir)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    };
+    let before = listing();
+    let Err(WalError::Io(e)) = wal.install_root(&cut, &[WalEntry::RootUpdate(oversize_root())]) else {
+        panic!("an oversize root must be refused")
+    };
+    assert!(too_large(&e).is_some(), "{e}");
+    assert_eq!(listing(), before, "no root segment, and no segment deleted");
+    assert_eq!(scan_store(&segs(&dir)).unwrap().head.unwrap().commit, ObjectKey::example(1));
+}
+
+#[test]
+fn put_ref_refuses_a_ref_over_the_count_cap() {
+    let dir = TempDir::new().unwrap();
+    let meta = live_store(&dir, WalConfig::PerOp);
+    let mut full = Registry::new();
+    for i in 0..MAX_REFS as u64 {
+        let mut b = [0u8; 10];
+        b[3..].copy_from_slice(&i.to_le_bytes()[..7]);
+        full.apply_put(RefEntry { id: RefId::new_v7(1, b), props: BTreeMap::new(), ..entry(1) });
+    }
+    assert_eq!(full.len(), MAX_REFS);
+    meta.attach_refs(RefsInit { node_id: [0; 16], owner: RefId::NIL, head: None, registry: full.clone() });
+    assert!(matches!(meta.put_ref(live(&meta, 1)), Err(RefChangeError::TooManyRefs { max }) if max == MAX_REFS));
+    assert_eq!(meta.registry(), full);
+    // A put of a ref that is there already is not a new ref.
+    let first = full.iter().next().unwrap().clone();
+    meta.put_ref(RefEntry { target: commit_for(&meta, 1), ..first }).unwrap();
+}
+
+#[test]
+fn put_ref_refuses_a_ref_over_the_checkpoint_cap() {
+    let dir = TempDir::new().unwrap();
+    let meta = live_store(&dir, WalConfig::PerOp);
+    // Entries at the property limits: 64 properties of 1 KiB values.
+    let big = |n: u32| {
+        let props = (0..MAX_PROPS).map(|p| (format!("k{p:02}"), "v".repeat(MAX_PROP_VALUE))).collect();
+        let mut b = [0u8; 10];
+        b[3..7].copy_from_slice(&n.to_le_bytes());
+        RefEntry { id: RefId::new_v7(2, b), props, ..entry(1) }
+    };
+    let mut reg = Registry::new();
+    let mut n = 0;
+    // Fill until one more entry fits and two do not (4: the length of an entry).
+    let each = big(0).encode().len() + 4;
+    while reg.checkpoint_len() + 2 * each <= MAX_CHECKPOINT_BYTES {
+        reg.apply_put(big(n));
+        n += 1;
+    }
+    assert_eq!(reg.len(), n as usize, "no id was used twice");
+    meta.attach_refs(RefsInit { node_id: [0; 16], owner: RefId::NIL, head: None, registry: reg.clone() });
+    let target = commit_for(&meta, 1);
+    meta.put_ref(RefEntry { target, ..big(n) }).unwrap();
+    let over = RefEntry { target, ..big(n + 1) };
+    assert!(matches!(meta.put_ref(over), Err(RefChangeError::CheckpointTooLarge { .. })));
+    assert!(meta.registry().checkpoint_len() <= MAX_CHECKPOINT_BYTES);
+    assert!(MAX_CHECKPOINT_BYTES <= MAX_PAYLOAD / 2, "the cap is well under the record limit");
 }

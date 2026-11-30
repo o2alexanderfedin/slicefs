@@ -383,7 +383,27 @@ pub const SEGMENT_VERSION: u32 = 3;
 pub(crate) const FRAME_HEAD: usize = 1 + 4 + 8;
 
 /// Largest payload the reader accepts (a bad length must not allocate GiBs).
-pub(crate) const MAX_PAYLOAD: usize = 64 << 20;
+/// The writer refuses a larger record ([`RecordTooLarge`]): the reader would
+/// take it for a torn tail.
+pub const MAX_PAYLOAD: usize = 64 << 20;
+
+/// A record that the writer refused because its payload is over
+/// [`MAX_PAYLOAD`]. It is the inner error of the `io::Error` (kind
+/// `InvalidInput`) of the write; nothing was written.
+#[derive(Debug, thiserror::Error)]
+#[error("a segment record of {len} bytes is over the limit of {max} bytes")]
+pub struct RecordTooLarge {
+    pub len: usize,
+    pub max: usize,
+}
+
+/// Refuse a payload of `len` bytes over [`MAX_PAYLOAD`].
+pub(crate) fn check_payload(len: usize) -> std::io::Result<()> {
+    if len > MAX_PAYLOAD {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, RecordTooLarge { len, max: MAX_PAYLOAD }));
+    }
+    Ok(())
+}
 
 /// Frame one record: type(u8) + payload_len(u32 LE) + seq(u64 LE) + payload +
 /// crc32c(u32 LE) over all bytes before the CRC.
@@ -493,6 +513,11 @@ impl RootState {
         RootState { owner, commit, root, registry: Registry::new().encode_checkpoint() }
     }
 
+    /// The length of `encode()`.
+    pub fn encoded_len(&self) -> usize {
+        ROOT_STATE_HEAD + self.registry.len()
+    }
+
     /// The payload bytes.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(ROOT_STATE_HEAD + self.registry.len());
@@ -543,6 +568,17 @@ pub enum SegmentEntry {
 }
 
 impl SegmentEntry {
+    /// The length of `payload_bytes()`, with no copy.
+    pub fn payload_len(&self) -> usize {
+        match self {
+            SegmentEntry::Op { bytes } | SegmentEntry::RefPut(bytes) => bytes.len(),
+            SegmentEntry::Cut { .. } => 16,
+            SegmentEntry::RootUpdate(state) => state.encoded_len(),
+            SegmentEntry::RefDel(_) => 16,
+            SegmentEntry::Bad { .. } => 0,
+        }
+    }
+
     pub fn record_type(&self) -> RecordType {
         match self {
             SegmentEntry::RootUpdate(_) => RecordType::RootUpdate,

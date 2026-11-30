@@ -98,6 +98,16 @@ pub const MAX_PROP_VALUE: usize = 1024;
 pub const MIN_ENTRY: usize = 16 + 1 + 1 + KEY_BYTES + 8 + 2;
 /// The version byte that starts a checkpoint.
 pub const CHECKPOINT_VERSION: u8 = 1;
+/// Most refs of a registry: a hard cap above the soft limit of about 10,000
+/// (measured in Phase 32). `put_ref` refuses a new ref past it.
+pub const MAX_REFS: usize = 16_384;
+/// Largest checkpoint, in bytes: half of the largest segment record
+/// (`segment::MAX_PAYLOAD`, 64 MiB), so a root record that holds it, and the
+/// owner entry a commit adds, always fit. `put_ref` refuses a change past
+/// it. A ref of a typical size (a name, about 100 bytes) leaves room for
+/// far more than `MAX_REFS`; a ref at the property limits is about 70 KB,
+/// so about 480 of those reach this cap first.
+pub const MAX_CHECKPOINT_BYTES: usize = 32 << 20;
 
 const FLAG_PARENT: u8 = 1;
 
@@ -225,6 +235,12 @@ impl RefEntry {
             }
         }
         Ok(())
+    }
+
+    /// The length of `encode()`, with no copy.
+    pub fn encoded_len(&self) -> usize {
+        let parent = if self.parent.is_some() { KEY_BYTES } else { 0 };
+        MIN_ENTRY + parent + self.props.iter().map(|(k, v)| 1 + k.len() + 2 + v.len()).sum::<usize>()
     }
 
     /// The canonical bytes. An entry that fails `validate` encodes to bytes
@@ -382,6 +398,12 @@ impl Registry {
         Ok(roots)
     }
 
+    /// The length of `encode_checkpoint()`, with no copy.
+    pub fn checkpoint_len(&self) -> usize {
+        let default = if self.default.is_some() { 16 } else { 0 };
+        1 + 1 + default + 4 + self.refs.values().map(|e| 4 + e.encoded_len()).sum::<usize>()
+    }
+
     /// The checkpoint bytes (the `registry` field of a `RootUpdate`).
     pub fn encode_checkpoint(&self) -> Vec<u8> {
         let mut out = vec![CHECKPOINT_VERSION];
@@ -506,6 +528,20 @@ mod tests {
         let mut reg = Registry::new();
         put(&mut reg, 3, RefKind::Pin, not_a_commit);
         assert!(matches!(reg.gc_roots(None, &mut io), Err(RegistryError::MissingCommit { .. })));
+    }
+
+    #[test]
+    fn the_lengths_match_the_encodings() {
+        let mut reg = Registry::new();
+        assert_eq!(reg.checkpoint_len(), reg.encode_checkpoint().len());
+        for (n, (parent, props)) in [(false, 0), (true, 0), (false, 3), (true, MAX_PROPS)].into_iter().enumerate() {
+            let e = entry(n as u8, RefKind::Tag, parent, props);
+            assert_eq!(e.encoded_len(), e.encode().len());
+            reg.apply_put(e);
+        }
+        assert_eq!(reg.checkpoint_len(), reg.encode_checkpoint().len());
+        reg.set_default(Some(RefId([1; 16])));
+        assert_eq!(reg.checkpoint_len(), reg.encode_checkpoint().len());
     }
 
     #[test]

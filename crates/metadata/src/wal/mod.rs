@@ -375,9 +375,15 @@ pub(crate) fn write_root_segment(
 ) -> Result<(), WalError> {
     let dir = current.parent().ok_or_else(|| std::io::Error::other("segment has no directory"))?;
     let path = dir.join(format!("segment-{:06}.seg", cut.root_id));
+    // A record over the reader's limit is refused before the file is made
+    // (and so before any older segment is deleted).
+    let entries: Vec<_> = seed.iter().map(per_op::wal_entry_to_segment).collect();
+    for entry in &entries {
+        crate::segment::check_payload(entry.payload_len())?;
+    }
     let mut writer = crate::segment::SegmentWriter::new(&path, cut.root_id)?;
-    for entry in seed {
-        writer.write_entry(&per_op::wal_entry_to_segment(entry))?;
+    for entry in &entries {
+        writer.write_entry(entry)?;
     }
     writer.sync()?;
     std::fs::File::open(dir)?.sync_all()?;
@@ -413,9 +419,14 @@ pub(crate) fn rotate_segment(
     let dir = path.parent().ok_or_else(|| std::io::Error::other("segment has no directory"))?;
     let new_id = id + 1;
     let new_path = dir.join(format!("segment-{:06}.seg", new_id));
+    // As in `write_root_segment`: no file for a record over the limit.
+    let entries: Vec<_> = seed.iter().map(per_op::wal_entry_to_segment).collect();
+    for entry in &entries {
+        crate::segment::check_payload(entry.payload_len())?;
+    }
     let mut writer = crate::segment::SegmentWriter::new(&new_path, new_id)?;
-    for entry in seed {
-        writer.write_entry(&per_op::wal_entry_to_segment(entry))?;
+    for entry in &entries {
+        writer.write_entry(entry)?;
     }
     writer.sync()?;
     std::fs::File::open(dir)?.sync_all()?;

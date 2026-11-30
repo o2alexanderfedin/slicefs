@@ -57,6 +57,7 @@ impl WriteSlot {
         for entry in entries {
             let entry = entry.borrow();
             refuse_bad(entry)?;
+            super::check_payload(entry.payload_len())?;
             buf.extend_from_slice(&super::frame_record(entry.record_type() as u8, seq, &entry.payload_bytes()));
             seq += 1;
         }
@@ -143,6 +144,7 @@ impl SegmentWriter {
             return Err(in_flight_error());
         }
         refuse_bad(entry)?;
+        super::check_payload(entry.payload_len())?;
         let payload = entry.payload_bytes();
         let frame = super::frame_record(entry.record_type() as u8, self.seq, &payload);
         self.buf.extend_from_slice(&frame);
