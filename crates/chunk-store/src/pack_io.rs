@@ -154,6 +154,10 @@ impl SyncWait {
     }
 }
 
+/// The producer of a [`PackIo::write_durable_parts`]: it gives each piece of
+/// the file, in order, to the sink.
+pub type DurableParts<'a> = dyn Fn(&mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> + 'a;
+
 /// The directory of pack files, and the files of the store index.
 pub trait PackIo: Send + Sync {
     /// Make the directories if needed. With `read_only`, make nothing and
@@ -182,6 +186,18 @@ pub trait PackIo: Send + Sync {
     }
     /// Replace the file atomically and durably (also syncs the directory).
     fn write_durable(&self, num: u64, kind: Kind, data: &[u8]) -> io::Result<()>;
+    /// [`PackIo::write_durable`] of the bytes that `parts` gives to its
+    /// sink, piece by piece (a `.idx` that is never whole in RAM, #207).
+    /// `parts` can run again (a retry starts the file again). A strategy
+    /// that has no cheaper way collects the pieces first.
+    fn write_durable_parts(&self, num: u64, kind: Kind, parts: &DurableParts<'_>) -> io::Result<()> {
+        let mut b = Vec::new();
+        parts(&mut |p: &[u8]| {
+            b.extend_from_slice(p);
+            Ok(())
+        })?;
+        self.write_durable(num, kind, &b)
+    }
     fn remove(&self, num: u64, kind: Kind) -> io::Result<()>;
     /// Make creations and removals durable (of packs and of index files).
     fn sync_dir(&self) -> io::Result<()>;
@@ -450,6 +466,22 @@ impl PackIo for FileIo {
 
     fn write_durable(&self, num: u64, kind: Kind, data: &[u8]) -> io::Result<()> {
         write_durable(&self.path(num, kind), data, self.sync)
+    }
+
+    fn write_durable_parts(&self, num: u64, kind: Kind, parts: &DurableParts<'_>) -> io::Result<()> {
+        let path = self.path(num, kind);
+        let tmp = path.with_extension("tmp");
+        let mut w = io::BufWriter::with_capacity(64 << 10, File::create(&tmp)?);
+        parts(&mut |p: &[u8]| w.write_all(p))?;
+        let f = w.into_inner().map_err(|e| e.into_error())?;
+        if self.sync {
+            full_sync(&f)?;
+        }
+        fs::rename(&tmp, &path)?;
+        if self.sync {
+            sync_dir(path.parent().unwrap())?;
+        }
+        Ok(())
     }
 
     fn remove(&self, num: u64, kind: Kind) -> io::Result<()> {

@@ -134,8 +134,9 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   `slicefs snapshot delete` need a store that is not mounted.
 - The list of snapshots is held whole in RAM. The design note says that
   thousands of snapshots are no problem. No test measures this.
-- `slicefs snapshot delete` removes a snapshot record. The next GC frees
-  the objects that only that snapshot used. A store has one writable root;
+- `slicefs snapshot delete` removes a snapshot record. The next
+  `slicefs gc --full` frees the objects that only that snapshot used (a
+  normal GC frees most of them). A store has one writable root;
   more roots per store are a design only
   ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
 
@@ -168,10 +169,6 @@ object damages. See [Check a store with scrub](scrub.md).
 - [#166](https://github.com/o2alexanderfedin/slicefs/issues/166): in a
   container or a systemd unit with a low memory limit, the daemon can be
   stopped by the OOM killer. The defaults do not read that limit.
-- [#207](https://github.com/o2alexanderfedin/slicefs/issues/207): a writer
-  (a mount, `seed`, `rehash`) keeps one entry of 56 bytes for each object
-  of the data pack that it writes now, until that pack is full. With tiny
-  objects, this is up to about 75 MB.
 - [#141](https://github.com/o2alexanderfedin/slicefs/issues/141): an index
   merge after a pause of 5 s can rewrite GBs of index data on a very large
   store. New writes do not stop it.

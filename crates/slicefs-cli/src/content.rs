@@ -269,6 +269,10 @@ pub fn ensure_hash_flag(store: &Path, hasher: &dyn ObjectHasher) -> std::io::Res
 /// crash left).
 pub const GC_TMP_DIR: &str = "gc-tmp";
 
+/// The folder of the sorted temp files of the `.idx` entries of the pack
+/// that a writer fills now (#207). A writable open removes it.
+pub const IDX_TMP_DIR: &str = "idx-tmp";
+
 /// The temp files of `slicefs rehash` (`<store>/rehash-tmp`): the
 /// old-to-new map and the refcount sort files. A writable open removes what
 /// a crash left. It is not under `gc-tmp`, which a second open in one
@@ -316,7 +320,7 @@ fn open_parsed(store: &Path, hasher: Option<&'static dyn ObjectHasher>) -> std::
         None => hasher_of(store, opened.header.as_ref())?,
     };
     remove_rehash_tmp(store)?;
-    let opts = Options { hasher, profile: profile_of(opened.header.as_ref()), gc_tmp_dir: Some(store.join(GC_TMP_DIR)), gc_free_space: Some(crate::gc_pacing::fs_space), ..Options::default() };
+    let opts = Options { hasher, profile: profile_of(opened.header.as_ref()), gc_tmp_dir: Some(store.join(GC_TMP_DIR)), idx_tmp_dir: Some(store.join(IDX_TMP_DIR)), gc_free_space: Some(crate::gc_pacing::fs_space), ..Options::default() };
     let cs = ChunkStore::open_with(storage(store), opts).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), salt))
 }

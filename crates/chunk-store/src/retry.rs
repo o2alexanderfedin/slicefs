@@ -542,6 +542,17 @@ impl PackIo for RetryingIo {
         }
         r
     }
+    fn write_durable_parts(&self, num: u64, kind: Kind, parts: &crate::pack_io::DurableParts<'_>) -> io::Result<()> {
+        let mut r = self.inner.write_durable_parts(num, kind, parts);
+        for wait in &self.backoff {
+            if r.is_ok() {
+                break;
+            }
+            std::thread::sleep(*wait);
+            r = self.inner.write_durable_parts(num, kind, parts);
+        }
+        r
+    }
     fn remove(&self, num: u64, kind: Kind) -> io::Result<()> {
         self.inner.remove(num, kind)
     }

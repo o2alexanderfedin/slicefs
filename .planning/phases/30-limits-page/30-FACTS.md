@@ -165,3 +165,17 @@ docs/user/upgrade.md and to the page.
   "A crash loses at most about this much". With the default `per-op` log,
   a daemon crash keeps each completed request; the bound is true only for
   a power loss with no fsync.
+
+## Update after PRs #222 to #224 (2026-11-29)
+
+Some rows above describe lines that are no longer on the page: rows 31-33, 53, 56, 66, 69-70 and 72-73. The known issues that were fixed are removed from the page. The new lines and their sources:
+
+| Fact | Source | Checked |
+|---|---|---|
+| A 2-hour soak passes: 12 cycles, 7231 s, VmHWM 68 to 88 MiB (first 76, last 82), cap 512 MiB | `.planning/phases/28-crash-and-soak-tests/runs/soak/soak-2h.log` (CI run 46304713880) | checked |
+| `slicefs snapshot delete` needs an unmounted store | `crates/slicefs-cli/src/snapshot.rs` (`run_snapshot_delete`: the `mount.lock` check and `lock_offline`) | checked |
+| The next `slicefs gc --full` frees the objects that only the deleted snapshot used | `scripts/docker-linux-test/snapshot-delete.sh` (`gc --full`, at least 3.5 MB freed); `.planning/debt-v2.3/snapshot-delete.log` | checked |
+| A store has one writable root; more roots are a design only (#86) | `gh issue view 86` (open, design); no `root` command in `crates/slicefs-cli/src/cli.rs` | checked |
+| The fixed known issues: `--json` escaping, `--wal-strategy` check, snapshot delete, the windowed `.idx` reads | `main.rs` `json_error`; `cli.rs` `value_parser`; `snapshot.rs`; `chunk-store/src/lib.rs` `idx_count`, `for_each_idx_window`, `IdxEntries` | checked |
+
+The `--commit-interval` note above is fixed in `crates/slicefs-cli/src/cli.rs` (PR #222).

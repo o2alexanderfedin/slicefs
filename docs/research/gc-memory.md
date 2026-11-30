@@ -288,8 +288,9 @@ for the sort.
 
 ### Not done
 
-- `.idx` decode in windows (item 3 of the sketch): not done (see above),
-  so #207 is only partly done; keep it open or split this part out.
+- `.idx` decode in windows (item 3 of the sketch): done later, see "After
+  the `.idx` read in windows" and "The writer and the full GC with no
+  per-pack list" below.
 - A `ChunkStore` opened with `open_with` and the default options has no
   `gc_tmp_dir`, so every GC on it (now also a normal GC) fails; no caller
   in the tree does this.
@@ -457,10 +458,25 @@ store made by each run. Before: develop 938bea4. Logs:
 pages (`run.rs:526`, 5.2 MB before, 25.3 MB after). It depends on the run
 layout of each new store (background merges), not on this change.
 
-(2) The new peak site of the rehash is the entry list of the active pack
-(`a.entries`, 75.5 MB): a writer keeps one entry (56 bytes) per record of
-the active pack until the pack is sealed, to write its sorted `.idx`. So it
-is up to about 75 MB for a 64 MiB pack of tiny objects, for each writer (a
-mount, seed, rehash). This bound is part of the write path; to remove it,
-the `.idx` would have to be built from sorted spills. It is not changed
-here.
+(2) At that point the peak site of the rehash was the entry list of the
+active pack (75.5 MB). The next change removed it, see below.
+
+### The writer and the full GC with no per-pack list
+
+- A writer (a mount, `seed`, `rehash`) puts the `.idx` entries of the pack
+  that it fills now into an external sort: 4 MiB in RAM, then sorted temp
+  files in `<store>/idx-tmp/`. The seal streams them into the `.idx`.
+  Without a temp folder (a store in RAM, the tests) they stay in a list.
+- Clearing the exact bit of a `.idx` (`gc_distrust`) reads and writes the
+  file in windows.
+- A full GC asks "is this ID of this pack dead?" with a merge join of the
+  pack's entries (ID order) and the sorted dead records, not with a set of
+  the dead IDs of the pack.
+
+Same run, log `.planning/debt-v2.3/gc-memory-writer-spill.log`:
+
+| Heap peak (heaptrack) | develop 938bea4 | after #223 | now |
+|---|---|---|---|
+| `gc --full` | 92.0 MB | 13.8 MB | 13.8 MB |
+| `rehash --to sha256` | 221.3 MB | 147.1 MB | 101.8 MB |
+| `seed` peak RSS (no heaptrack) | 171.6 MiB | 171.6 MiB | 119.2 MiB |

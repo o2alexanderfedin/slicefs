@@ -216,8 +216,11 @@ pub fn run_snapshot_switch(
 }
 
 /// Delete one snapshot (#90): write a new segment with the last root and every
-/// other snapshot record, sync it, then remove the older segments. A crash
-/// before the sync leaves the snapshot present; after it, deleted. The GC
+/// other snapshot record, sync it, then remove the older segments. Until the
+/// older segments are removed, a crash leaves the snapshot present (the
+/// replay keeps the last record of each version, and only the older
+/// segments have it); after that, deleted. Present is safe: GC keeps more,
+/// and the delete can run again. The GC
 /// takes its roots from the segments, so the next GC frees what only this
 /// snapshot used.
 ///

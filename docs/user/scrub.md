@@ -35,12 +35,11 @@ it does not repair damage. Its sorters can write temp files below
   "Scrub (#210)" of [the memory research](../research/gc-memory.md).
 - The path pass runs only after scrub finds damage. It reads every manifest
   again, for the live root and for each snapshot, but no chunk data. It
-  also reads the extended attributes of each file. In the same test, a
-  scrub that found damage took about twice as long as a clean scrub.
-- The memory of the scrub walk does not grow with the store. In the test,
-  the process used 22 MiB (30,000 files) and 37 to 55 MiB (300,000 files).
-  Most of it is the open of the store: the index of one data pack. This
-  part grows with the objects of one pack, up to the size limit of a pack.
+  also reads the extended attributes of each file. In our tests, a scrub
+  that found damage took 2 to 3.6 times as long as a clean scrub.
+- The memory of the scrub does not grow with the store. In the test, the
+  process used 21 MiB (30,000 files) and 28 MiB (300,000 files) of
+  anonymous memory. The index of a data pack is read in windows.
 
 ## How to run it
 
