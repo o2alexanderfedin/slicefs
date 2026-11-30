@@ -385,6 +385,23 @@ pub struct RefsInit {
     pub registry: Registry,
 }
 
+/// Why `put_ref` or `del_ref` refused a change. A refused change writes no
+/// record and changes nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum RefChangeError {
+    /// The owner ref follows the head commit: only a commit moves it, and
+    /// it is never deleted (a store whose owner ref is gone or names another
+    /// commit does not mount).
+    #[error("registry change refused: ref {0} is the owner ref of this store; only a commit moves it")]
+    OwnerRef(RefId),
+    /// The default ref is not deleted.
+    #[error("registry change refused: ref {0} is the default ref")]
+    DefaultRef(RefId),
+    /// An entry over the limits, or a write-log error.
+    #[error(transparent)]
+    Store(#[from] MetaError),
+}
+
 impl DictMetadataStore {
     /// Create a new store with a root directory at inode 1.
     pub fn new(io: Arc<Mutex<StoreIo>>) -> Self {
@@ -1435,12 +1452,20 @@ impl DictMetadataStore {
     /// changes, when the write log is marked failed or the entry does not fit
     /// the checkpoint. With no write log the change is in memory only.
     ///
+    /// The owner ref may only be put at the head commit (`OwnerRef`).
+    ///
     /// Never call this (or `del_ref`) from inside a commit: `commit_lock` is
     /// `Rank::Rename` and a second take panics in debug builds.
-    pub fn put_ref(&self, entry: RefEntry) -> Result<(), MetaError> {
+    pub fn put_ref(&self, entry: RefEntry) -> Result<(), RefChangeError> {
         entry.validate().map_err(|e| MetaError::Corrupted(format!("registry change refused: {e}")))?;
         let record = WalEntry::RefPut(entry.encode());
         let _serial = self.commit_lock.lock();
+        {
+            let r = self.refs.lock();
+            if r.owner != RefId::NIL && entry.id == r.owner && r.head.map(|(c, _)| c) != Some(entry.target) {
+                return Err(RefChangeError::OwnerRef(entry.id));
+            }
+        }
         self.log_registry_change(&record)?;
         let mut r = self.refs.lock();
         r.registry.apply_put(entry);
@@ -1449,10 +1474,20 @@ impl DictMetadataStore {
     }
 
     /// Delete a ref, durable before this returns (see `put_ref`). Returns
-    /// whether the ref was present.
-    pub fn del_ref(&self, id: &RefId) -> Result<bool, MetaError> {
+    /// whether the ref was present. The owner ref (`OwnerRef`) and the
+    /// default ref (`DefaultRef`) are not deleted.
+    pub fn del_ref(&self, id: &RefId) -> Result<bool, RefChangeError> {
         let record = WalEntry::RefDel(*id);
         let _serial = self.commit_lock.lock();
+        {
+            let r = self.refs.lock();
+            if r.owner != RefId::NIL && *id == r.owner {
+                return Err(RefChangeError::OwnerRef(*id));
+            }
+            if r.registry.default_ref() == Some(*id) {
+                return Err(RefChangeError::DefaultRef(*id));
+            }
+        }
         self.log_registry_change(&record)?;
         let mut r = self.refs.lock();
         r.epoch += 1;

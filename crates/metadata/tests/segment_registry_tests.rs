@@ -10,7 +10,7 @@ use metadata::segment::{
     frame_record, scan_store, SegmentEntry, SegmentError, SegmentReader, SegmentWriter, RootState,
     SEGMENT_MAGIC, SEGMENT_VERSION,
 };
-use metadata::store::{CommitFault, DictMetadataStore, RefsInit};
+use metadata::store::{CommitFault, DictMetadataStore, RefChangeError, RefsInit};
 use metadata::store_io::StoreIo;
 use metadata::wal::{create_wal, Lsn, WalConfig, WalEntry, WalError, WalStrategy};
 use slicefs_traits::key::ObjectKey;
@@ -472,4 +472,57 @@ fn a_commit_under_no_wal_is_found_by_a_scan() {
     let st = scan_store(&segs(&dir)).unwrap();
     assert_eq!(st.head.unwrap().commit, head);
     assert_eq!(st.registry, registry(&[1]));
+}
+
+// --- guards of the owner ref and the default ref (review WR-01) --------------
+
+/// A store attached to the owner ref with two commits: (store, older head,
+/// head). The owner ref names the head.
+fn owned_store(dir: &TempDir) -> (DictMetadataStore, ObjectKey, ObjectKey) {
+    let meta = live_store(dir, WalConfig::PerOp);
+    meta.attach_refs(RefsInit { node_id: [0; 16], owner: owner_id(), head: None, registry: Registry::new() });
+    change(&meta, "a");
+    let older = meta.commit_head().unwrap();
+    change(&meta, "b");
+    let head = meta.commit_head().unwrap();
+    assert_ne!(older, head);
+    (meta, older, head)
+}
+
+#[test]
+fn the_owner_ref_cannot_be_deleted_or_moved_off_the_head() {
+    let dir = TempDir::new().unwrap();
+    let (meta, older, head) = owned_store(&dir);
+    let (before, epoch) = (scan_store(&segs(&dir)).unwrap().registry, meta.registry_epoch());
+
+    assert!(matches!(meta.del_ref(&owner_id()), Err(RefChangeError::OwnerRef(id)) if id == owner_id()));
+    let mut moved = meta.registry().get(&owner_id()).cloned().unwrap();
+    moved.target = older;
+    assert!(matches!(meta.put_ref(moved), Err(RefChangeError::OwnerRef(id)) if id == owner_id()));
+    assert_eq!(scan_store(&segs(&dir)).unwrap().registry, before, "no record was written");
+    assert_eq!(meta.registry_epoch(), epoch, "nothing changed");
+
+    // A put of the owner ref at the head (a new property) is allowed.
+    let mut same = meta.registry().get(&owner_id()).cloned().unwrap();
+    same.props.insert("name".to_owned(), "main".to_owned());
+    meta.put_ref(same.clone()).unwrap();
+    assert_eq!(same.target, head);
+    assert_eq!(scan_store(&segs(&dir)).unwrap().registry.get(&owner_id()), Some(&same));
+}
+
+#[test]
+fn the_default_ref_cannot_be_deleted() {
+    let dir = TempDir::new().unwrap();
+    let (meta, older, head) = owned_store(&dir);
+    let tag = RefEntry { target: older, kind: RefKind::Tag, ..entry(1) };
+    let mut reg = meta.registry();
+    reg.apply_put(tag);
+    reg.set_default(Some(id(1)));
+    let tree = meta.current_root().unwrap();
+    meta.attach_refs(RefsInit { node_id: [0; 16], owner: owner_id(), head: Some((head, tree)), registry: reg.clone() });
+    let epoch = meta.registry_epoch();
+
+    assert!(matches!(meta.del_ref(&id(1)), Err(RefChangeError::DefaultRef(i)) if i == id(1)));
+    assert_eq!(meta.registry(), reg, "nothing changed");
+    assert_eq!(meta.registry_epoch(), epoch);
 }
