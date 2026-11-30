@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use metadata::registry::{RefEntry, RefId, RefKind};
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::filesystem::SliceFsFilesystem;
+use slicefs_cli::handlers;
 use slicefs_cli::roots::RootLock;
 use slicefs_cli::seed::run_seed;
 use slicefs_cli::{content, header};
@@ -222,4 +223,191 @@ fn list_escapes_control_chars_in_text() {
 
     let v = list_json(&store);
     assert!(v["refs"].as_array().unwrap().iter().any(|r| r["name"] == name), "{v}");
+}
+
+/// `slicefs root create <store> <extra...>`.
+fn create(store: &Path, extra: &[&str]) -> Output {
+    let mut args: Vec<&std::ffi::OsStr> = vec!["root".as_ref(), "create".as_ref(), store.as_os_str()];
+    args.extend(extra.iter().map(|a| -> &std::ffi::OsStr { a.as_ref() }));
+    slicefs(&args)
+}
+
+/// ROOT-01, tracer of the write path: `root create` through the binary
+/// prints one UUIDv7, and `root list` reads the new branch back. Its target
+/// is a commit with no parent whose tree holds only the root directory.
+#[test]
+fn create_prints_a_v7_id_and_list_shows_the_branch() {
+    let (_dir, store, main) = seeded();
+    let out = create(&store, &["--name", "dev"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let line = text.trim_end_matches('\n');
+    assert_eq!(line.len(), 36, "{text:?}");
+    let id = RefId::parse(line).expect("a ref ID");
+    assert_eq!(line.as_bytes()[14], b'7', "a UUIDv7: {line}");
+
+    let v = list_json(&store);
+    let refs = v["refs"].as_array().unwrap();
+    assert_eq!(refs.len(), 2, "{v}");
+    let m = refs.iter().find(|r| r["id"] == main.to_string()).expect("main is listed");
+    assert_eq!((m["name"].as_str(), m["default"].as_bool()), (Some("main"), Some(true)), "{m}");
+    let dev = refs.iter().find(|r| r["id"] == id.to_string()).expect("dev is listed");
+    assert_eq!(dev["kind"], "branch");
+    assert_eq!(dev["name"], "dev");
+    assert_eq!(dev["default"], false);
+    assert_eq!(dev["mounted"], false);
+    assert!(dev["parent"].is_null() && dev["expires_at"].is_null(), "{dev}");
+    let target = dev["target"].as_str().unwrap();
+    assert_eq!(target.len(), 66);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    assert!(dev["created_at"].as_u64().unwrap().abs_diff(now) < 120, "{dev}");
+
+    // The target: a commit with no parent, over a tree of the root directory
+    // alone.
+    let entry = metadata::segment::scan_store(&store.join("segments")).unwrap().registry.get(&id).cloned().unwrap();
+    assert_eq!(entry.target.to_hex(), target);
+    assert_ne!(entry.target, head(&store).commit, "a new commit, not the head");
+    let io = Arc::new(Mutex::new(content::store_io_read_only(&store).unwrap()));
+    let cs = Arc::clone(io.lock().unwrap().store());
+    let commit = metadata::commit::read_commit(&mut metadata::store_io::NodeReader(cs), &entry.target).unwrap();
+    assert!(commit.parents.is_empty(), "{commit:?}");
+    let tree = metadata::store::DictMetadataStore::load_from_root(io, &commit.tree).unwrap();
+    let mut names: Vec<String> = tree.list_directory(1).unwrap().into_iter().map(|e| e.name).collect();
+    names.sort();
+    assert_eq!(names, [".", ".."]);
+}
+
+/// The names and sizes of the segment files of `store`.
+fn segment_listing(store: &Path) -> Vec<(String, u64)> {
+    common::segment_paths(store)
+        .into_iter()
+        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
+        .collect()
+}
+
+/// The entries of the segment file `path`.
+fn segment_entries(path: &Path) -> Vec<metadata::segment::SegmentEntry> {
+    metadata::segment::SegmentReader::open(path).unwrap().collect()
+}
+
+/// Spike (research assumption A1): an offline commit after `attach_refs`
+/// with a `NoWal` log keeps the owner and the head, and the store still
+/// mounts. The commit really ran: it deleted every older segment, and it
+/// leaves what any commit leaves (a segment with the root, then one that
+/// holds only the `Cut` record that starts the next log), so a second
+/// command does not add to it.
+#[test]
+fn an_offline_commit_keeps_the_owner_and_the_store_mounts() {
+    use metadata::segment::SegmentEntry;
+    let (_dir, store, main) = seeded();
+    let before = head(&store);
+    let first_old = common::segment_paths(&store);
+    let out = create(&store, &["--name", "dev"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let segs = common::segment_paths(&store);
+    assert_eq!(segs.len(), 2, "{:?}", segment_listing(&store));
+    for p in &first_old {
+        assert!(!p.exists(), "the commit must delete the older segment {}", p.display());
+    }
+    assert!(matches!(segment_entries(&segs[0]).as_slice(), [SegmentEntry::RootUpdate(_)]), "the first segment holds the root");
+    assert!(matches!(segment_entries(&segs[1]).as_slice(), [SegmentEntry::Cut { .. }]), "the second holds only a Cut");
+    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let after = state.head.expect("a head");
+    assert_eq!((after.owner, after.commit, after.root), (before.owner, before.commit, before.root));
+    assert_eq!(after.owner, main);
+    assert!(state.log.is_empty(), "the commit leaves no log");
+    assert_eq!(state.registry.len(), 2);
+
+    // A second command: no build-up, and the first command's files are gone.
+    let second_old = common::segment_paths(&store);
+    let out = create(&store, &["--name", "dev2"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(common::segment_paths(&store).len(), 2, "{:?}", segment_listing(&store));
+    for p in &second_old {
+        assert!(!p.exists(), "the commit must delete the older segment {}", p.display());
+    }
+    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    assert_eq!((state.head.unwrap().owner, state.registry.len(), state.log.is_empty()), (main, 3, true));
+
+    let started = slicefs_cli::mount::start(&store, &slicefs_cli::mount::StartArgs::default(), None).expect("the store mounts after an offline commit");
+    started.stop();
+}
+
+/// T-33-01: a crash left a write log. `root create` commits nothing, keeps
+/// every old segment, and the next mount replays the log with the new ref.
+#[test]
+fn a_pending_write_log_is_kept_and_replays() {
+    let (_dir, store, _main) = seeded();
+    {
+        let io = Arc::new(Mutex::new(content::store_io(&store).unwrap()));
+        let mut meta = common::load_attached(&store, io.clone());
+        meta.set_wal(create_wal(WalConfig::PerOp, &store, next_segment(&store)).unwrap());
+        let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+        // Through the handlers, which log each request (the `test_*` calls do not).
+        let (ino, fh) = match handlers::handle_create(&fs, 1, "pending.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+            handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
+            _ => panic!("create pending.txt"),
+        };
+        assert!(matches!(handlers::handle_write(&fs, fh, 0, b"not committed"), handlers::WriteResult::Ok(_)));
+        assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok));
+        fs.meta().flush_wal().unwrap();
+        std::mem::forget(fs); // a crash: no commit, no destroy
+    }
+    let old = common::segment_paths(&store);
+    assert!(!metadata::segment::scan_store(&store.join("segments")).unwrap().log.is_empty(), "the crash left a log");
+
+    let out = create(&store, &["--name", "late"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    for p in &old {
+        assert!(p.exists(), "{} was deleted by an offline command", p.display());
+    }
+    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    assert!(!state.log.is_empty(), "the log must stay");
+    assert!(state.registry.iter().any(|e| e.props.get("name").map(String::as_str) == Some("late")));
+
+    let fs = common::reload_and_replay(&store);
+    assert!(common::dump(&fs).contains_key("/pending.txt"), "the write was lost");
+    assert!(fs.meta().registry().iter().any(|e| e.props.get("name").map(String::as_str) == Some("late")), "the new ref was lost");
+}
+
+/// T-33-02: while the store is held, a changing command refuses and writes
+/// nothing.
+#[test]
+fn mutating_commands_are_refused_while_the_store_is_in_use() {
+    let (_dir, store, _main) = seeded();
+    let before = segment_listing(&store);
+    let _held = header::lock_offline(&store).unwrap();
+    let out = create(&store, &["--name", "dev"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("in use") && err.contains("later release"), "{err}");
+    assert_eq!(segment_listing(&store), before);
+}
+
+/// REG-04: a refused name is refused before anything is written.
+#[test]
+fn bad_names_are_refused_and_write_nothing() {
+    let (_dir, store, _main) = seeded();
+    let before = segment_listing(&store);
+    let registry = metadata::segment::scan_store(&store.join("segments")).unwrap().registry.encode_checkpoint();
+    let uuid = RefId::new_v7(1_700_000_000_000, [1; 10]).to_string();
+    let long = "a".repeat(256);
+    let cases: [(&str, &str); 5] = [
+        ("", "empty"),
+        ("-x", "start with '-'"),
+        ("a\u{7}", "control character"),
+        (long.as_str(), "at most 255 bytes"),
+        (uuid.as_str(), "look like a ref ID"),
+    ];
+    for (name, rule) in cases {
+        let out = create(&store, &["--name", name]);
+        assert_eq!(out.status.code(), Some(1), "name {name:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(rule), "name {name:?}: {err}");
+        assert_eq!(segment_listing(&store), before, "name {name:?}");
+        let now = metadata::segment::scan_store(&store.join("segments")).unwrap().registry.encode_checkpoint();
+        assert_eq!(now, registry, "name {name:?}");
+    }
 }

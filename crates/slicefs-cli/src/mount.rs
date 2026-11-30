@@ -231,7 +231,7 @@ pub fn load_store_read_only_with(
 /// commit decodes, its tree is the root of the `RootUpdate`, and the owner
 /// ref names this commit. Only the head commit is read: a parent is weak,
 /// and one that is gone does not stop a mount.
-fn check_head(
+pub(crate) fn check_head(
     io: &Arc<Mutex<StoreIo>>,
     head: &metadata::segment::Head,
     registry: &metadata::registry::Registry,
@@ -270,7 +270,7 @@ fn check_head(
 /// The node ID of a store header: every commit object of the store carries
 /// it. A header always has one (the parse refuses a format 9 header with no
 /// node line); `None` is a store with no header at all.
-fn node_of(header: Option<&header::Header>) -> Result<[u8; 16], Box<dyn std::error::Error>> {
+pub(crate) fn node_of(header: Option<&header::Header>) -> Result<[u8; 16], Box<dyn std::error::Error>> {
     header.and_then(header::Header::node).ok_or_else(|| "the store header has no node line".into())
 }
 
