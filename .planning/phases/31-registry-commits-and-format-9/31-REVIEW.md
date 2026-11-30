@@ -207,7 +207,7 @@ pub fn read_commit(r: &mut impl NodeRead, key: &ObjectKey) -> Result<Commit, Com
 
 ## Fix Status
 
-Fixed on 2026-11-30 on `feat/phase-31-registry`, in the main checkout (no worktree). Each fix has its own commit and, where practical, a regression test that failed before the fix. `scripts/docker-linux-test/run.sh test` passed after the last fix: 99 test binaries, 2050 passed, 0 failed.
+Fixed on 2026-11-30 on `feat/phase-31-registry`, in the main checkout (no worktree). Each fix has its own commit and, where practical, a regression test that failed before the fix. `scripts/docker-linux-test/run.sh test` passed after the last fix: 99 test binaries, 2051 passed, 0 failed, 15 ignored.
 
 | Finding | Status | Commit | Note |
 |---------|--------|--------|------|
@@ -217,7 +217,7 @@ Fixed on 2026-11-30 on `feat/phase-31-registry`, in the main checkout (no worktr
 | WR-03 | fixed | `9c12b97` | No write log: `NoWriteLog`. A store from `load_from_root` is not attached until `attach_refs`: a commit with a write log is refused, and a ref change gets `NotAttached`. |
 | WR-04 | fixed | `e018f2e`, `1f8dccb` (test lint) | The writer refuses a payload over `MAX_PAYLOAD` with `RecordTooLarge` (inner error of an `InvalidInput` `io::Error`). The root and rotate segments check before the file is made. `put_ref` caps: `MAX_REFS` = 16,384 (`TooManyRefs`) and `MAX_CHECKPOINT_BYTES` = 32 MiB, half the record limit (`CheckpointTooLarge`). The count cap alone cannot bound the record (about 960 refs at the property limits fill 64 MiB), so both caps apply. The reader is unchanged. |
 | WR-05 | fixed | `919dd15` | `read_commit` opens the value, checks its length against `MAX_COMMIT_BYTES` (about 73 KiB), and refuses a larger object before it reads any byte. |
-| WR-06 | fixed | `091ef85` | `DictMetadataStore::gc_roots_at` gives the head tree and the epoch under the same lock as the roots. `gc_start_with` keeps them. The GC thread takes them after `run_once`. A GC that took no roots leaves no state, so the next GC runs. |
+| WR-06 | fixed | `091ef85`, `3d419b8` | `DictMetadataStore::gc_roots_at` gives the head tree and the epoch under the same lock as the roots. `gc_start_with` keeps them. The GC thread takes them after `run_once`. A GC that took no roots leaves no state, so the next GC runs. One run can take roots more than once (the exact try, then the partitioned fallback); the first take of the run is kept. |
 | WR-07 | fixed | `8f62f68` | Scrub uses `Registry::gc_roots_lenient`. A target that cannot be read goes to the verify pass and is reported as damage. A target that is there but is not a commit is an error line with the ref id. The other roots are still checked. The JSON shape is the same. |
 | IN-01 | fixed (doc only) | `1f60548` | Removed the `read_commit(head.commit)` text from the `check_head` doc. Skipped: replacing the other text gates with behavior tests. |
 | IN-02 | fixed | `1f60548` | Removed the orphaned doc on `set_parent`. The `last_root` comments now name the online-GC skip. |
