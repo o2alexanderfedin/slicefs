@@ -1,12 +1,43 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v2.4",
-  "phases": [],
+  "milestone": "v2.4 — Commits and refs",
+  "phases": [
+    {
+      "number": "31",
+      "name": "Registry, commits and format 9",
+      "status": "complete"
+    },
+    {
+      "number": "32",
+      "name": "GC hardening and registry scale",
+      "status": "pending"
+    },
+    {
+      "number": "33",
+      "name": "Offline root and pin commands",
+      "status": "pending"
+    },
+    {
+      "number": "34",
+      "name": "Mount, write-log owner and temporary branches",
+      "status": "pending"
+    },
+    {
+      "number": "35",
+      "name": "Root commit and live operations",
+      "status": "pending"
+    },
+    {
+      "number": "36",
+      "name": "Rehash, crash tests and docs",
+      "status": "pending"
+    }
+  ],
   "next": {
-    "command": "/gsd-discuss-phase",
-    "label": "Discuss the first phase",
-    "reason": "Project initialized — plan your first phase"
+    "command": "/gsd-progress --next",
+    "label": "Advance to the next step (plan phase 32)",
+    "reason": "Phase 2 of 6 — needs a plan"
   },
-  "updated_at": "2026-11-30T05:11:12.278Z"
+  "updated_at": "2026-11-30T12:25:27.170Z"
 }

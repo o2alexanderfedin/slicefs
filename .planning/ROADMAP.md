@@ -215,7 +215,7 @@ Release `v2.4.0` is not tagged yet (owner decides). Open: CRSH-02 nightly needs 
 
 **Research flags** (run `/gsd-plan-phase <N> --research-phase`): Phase 31 (record layout and lock rule; whether the `wal/buffered.rs` strategies sync non-`Op` records), Phase 32 (spike on the GC race protocol and the mark-cost fix), Phase 34 (reuse `start()` for `recover_pending_log` without FUSE; cross-root crash matrix), Phase 35 (spool names, time limits, `--wal no-wal`). Skip for Phases 33 and 36: standard patterns (use an injected clock for the expiry tests in Phase 33).
 
-- [ ] **Phase 31: Registry, commits and format 9** (#86) - commit objects with weak parents, the ref registry in each `RootUpdate`, store format 9 with node ID and default branch, tags replace snapshots, one GC root function over the registry
+- [x] **Phase 31: Registry, commits and format 9** (#86) - commit objects with weak parents, the ref registry in each `RootUpdate`, store format 9 with node ID and default branch, tags replace snapshots, one GC root function over the registry (completed 2026-11-30)
 - [ ] **Phase 32: GC hardening and registry scale** (#86) - one frozen registry capture per GC, publish-then-verify (or equal) for refs made from a raw hash, registry and mark cost measured at 1, 100 and 10,000 refs
 - [ ] **Phase 33: Offline root and pin commands** (#88, #89, #90) - `root create|list|set|unset|clone|delete|log`, `pin add|list|rm`, strict ref selectors, explicit synced expiry, the per-root flock
 - [ ] **Phase 34: Mount, write-log owner and temporary branches** (#86) - `mount --root`, tags mount read-only, the write log names its ref and is replayed onto it first, `mount --commit <hash> --temp`, 24 h TTL, reaping, promote
@@ -231,21 +231,21 @@ Release `v2.4.0` is not tagged yet (owner decides). Open: CRSH-02 nightly needs 
   1. `slicefs seed` makes a format 9 store with a random per-store node ID in `FORMAT` and one default branch; a store of format 8 or older is refused with a clear message, and an older release refuses a format 9 store (incompat flag)
   2. After a mount, a write and an unmount (and after a timer commit), the store holds a commit object that decodes to the metadata tree hash, the parent hash, the time in Unix seconds, the node ID and the message; a commit whose tree hash equals its parent's writes nothing and returns the current commit hash
   3. After `kill -9` at any point of a commit or a WAL rotation, the head and the registry read back together from one `RootUpdate` checkpoint; a registry change between commits (`RefPut` / `RefDel`) is synced before the call returns, also under `--wal no-wal`; a registry that does not decode refuses the mount instead of being skipped
-  4. The `snapshot` commands, `SnapshotRecord`, `snapshot_roots` and `--auto-snapshot` are gone; every GC path (online at mount, background, offline `gc`, `gc --full`, rehash, scrub) takes its roots from one registry function, and a registry fixture with one ref of each kind keeps the objects of all of them through every path; GC refuses to run when the registry did not load whole
+  4. The `snapshot` commands, `SnapshotRecord`, `snapshot_roots` and `--auto-snapshot` are gone; every GC path (online at mount, offline `gc`, `gc --full`, rehash, scrub) takes its roots from one registry function, and a registry fixture with one ref of each kind keeps the objects of all of them through every path; GC refuses to run when the registry did not load whole
   5. A commit whose parent object is gone mounts, scrubs and lists without a damage report (the parent reads as "pruned"), and GC marks a commit object but never walks to its parents
-**Plans**: 10 plans (serial, one per wave)
+**Plans**: 10/10 plans complete (serial, one per wave)
 
 Plans:
-- [ ] 31-01-PLAN.md — tracer: commit object on every commit, RootUpdate v2, scan_store, seed and load; unchanged tree writes nothing (CMT-01, CMT-02)
-- [ ] 31-02-PLAN.md — registry model (UUIDv7, kinds, props) and its checkpoint in every RootUpdate (REG-01, REG-02)
-- [ ] 31-03-PLAN.md — RefPut / RefDel records, strict replay (Bad = hard error); dormant compactor and background GC deleted (REG-02, GC-01)
-- [ ] 31-04-PLAN.md — log_durable under every --wal (no-wal keeps roots and refs), put_ref / del_ref, owner ref follows head, fault-point crash cases (REG-02)
-- [ ] 31-05-PLAN.md — format 9: node line, refs incompat flag, default branch at seed, older formats refused, seed refuses an existing store (REG-03)
-- [ ] 31-06-PLAN.md — snapshot commands, --snapshot, --auto-snapshot and CLI snapshot makers removed from the code (REG-05)
-- [ ] 31-07-PLAN.md — scripts, CI and docs without snapshot commands (REG-05)
-- [ ] 31-08-PLAN.md — GcRoots and Registry::gc_roots used by every GC path, epoch in the skip, mount head check, tag fixture (GC-01, CMT-03)
-- [ ] 31-09-PLAN.md — rehash over every ref (OQ3); scrub keeps gc_roots, a pruned parent is not damage (GC-01, CMT-03)
-- [ ] 31-10-PLAN.md — snapshot code deleted last; tag GC tests; 1000-commit chain (REG-05, CMT-03)
+- [x] 31-01-PLAN.md — tracer: commit object on every commit, RootUpdate v2, scan_store, seed and load; unchanged tree writes nothing (CMT-01, CMT-02)
+- [x] 31-02-PLAN.md — registry model (UUIDv7, kinds, props) and its checkpoint in every RootUpdate (REG-01, REG-02)
+- [x] 31-03-PLAN.md — RefPut / RefDel records, strict replay (Bad = hard error); dormant compactor and background GC deleted (REG-02, GC-01)
+- [x] 31-04-PLAN.md — log_durable under every --wal (no-wal keeps roots and refs), put_ref / del_ref, owner ref follows head, fault-point crash cases (REG-02)
+- [x] 31-05-PLAN.md — format 9: node line, refs incompat flag, default branch at seed, older formats refused, seed refuses an existing store (REG-03)
+- [x] 31-06-PLAN.md — snapshot commands, --snapshot, --auto-snapshot and CLI snapshot makers removed from the code (REG-05)
+- [x] 31-07-PLAN.md — scripts, CI and docs without snapshot commands (REG-05)
+- [x] 31-08-PLAN.md — GcRoots and Registry::gc_roots used by every GC path, epoch in the skip, mount head check, tag fixture (GC-01, CMT-03)
+- [x] 31-09-PLAN.md — rehash over every ref (OQ3); scrub keeps gc_roots, a pruned parent is not damage (GC-01, CMT-03)
+- [x] 31-10-PLAN.md — snapshot code deleted last; tag GC tests; 1000-commit chain (REG-05, CMT-03)
 
 ### Phase 32: GC hardening and registry scale
 
@@ -322,7 +322,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 31. Registry, commits and format 9 | 0/TBD | Not started | - |
+| 31. Registry, commits and format 9 | 10/10 | Complete    | 2026-11-30 |
 | 32. GC hardening and registry scale | 0/TBD | Not started | - |
 | 33. Offline root and pin commands | 0/TBD | Not started | - |
 | 34. Mount, write-log owner and temporary branches | 0/TBD | Not started | - |

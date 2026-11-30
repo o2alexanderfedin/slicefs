@@ -8,17 +8,17 @@
 
 ### Commits
 
-- [ ] **CMT-01**: Each commit (timer, unmount, `root commit`, replay recovery) writes an immutable, content-addressed commit object in the chunk store: a canonical, versioned binary record of the metadata tree hash, the parent commit hash(es), the time in Unix seconds, the store node ID and an optional message.
-- [ ] **CMT-02**: A commit whose metadata tree hash is the same as its parent's writes nothing and returns the current commit hash ("changed" is decided by the tree hash, not the commit hash).
-- [ ] **CMT-03**: Parent links are weak: GC marks a commit object but never follows its parents, and every reader (mount, scrub, rehash, `root log`) treats a missing parent as "pruned", not as damage.
+- [x] **CMT-01**: Each commit (timer, unmount, `root commit`, replay recovery) writes an immutable, content-addressed commit object in the chunk store: a canonical, versioned binary record of the metadata tree hash, the parent commit hash(es), the time in Unix seconds, the store node ID and an optional message.
+- [x] **CMT-02**: A commit whose metadata tree hash is the same as its parent's writes nothing and returns the current commit hash ("changed" is decided by the tree hash, not the commit hash).
+- [x] **CMT-03**: Parent links are weak: GC marks a commit object but never follows its parents, and every reader (mount, scrub, rehash, `root log`) treats a missing parent as "pruned", not as damage.
 
 ### Ref registry
 
-- [ ] **REG-01**: The store has a ref registry outside the metadata tree. Each ref has a UUIDv7 ID, a kind (branch, tag, pin, temporary branch), a target commit hash, a creation time, an optional parent (the source commit of a clone), and optional properties (`name` and others).
-- [ ] **REG-02**: The full registry travels as one CRC-framed checkpoint inside each `RootUpdate` record, so the head and the registry move together after a crash; changes between commits are `RefPut` / `RefDel` records, and a registry change returns only after its record is synced (whatever the `--wal` strategy).
-- [ ] **REG-03**: The store format is 9: `seed` makes a store with a random per-store node ID in `FORMAT` and one default branch; a store of an older format is refused (no migration).
+- [x] **REG-01**: The store has a ref registry outside the metadata tree. Each ref has a UUIDv7 ID, a kind (branch, tag, pin, temporary branch), a target commit hash, a creation time, an optional parent (the source commit of a clone), and optional properties (`name` and others).
+- [x] **REG-02**: The full registry travels as one CRC-framed checkpoint inside each `RootUpdate` record, so the head and the registry move together after a crash; changes between commits are `RefPut` / `RefDel` records, and a registry change returns only after its record is synced (whatever the `--wal` strategy).
+- [x] **REG-03**: The store format is 9: `seed` makes a store with a random per-store node ID in `FORMAT` and one default branch; a store of an older format is refused (no migration).
 - [ ] **REG-04**: A user can name a ref by its full ID, a unique ID prefix (at least 6 hex digits), or a unique `name`; a name or prefix that matches more than one ref fails with "ambiguous" and lists the candidates. Names that are empty, start with `-`, have control characters, are longer than 255 bytes, or parse as a UUID are refused.
-- [ ] **REG-05**: Snapshots are removed: tags replace them, and the `snapshot` commands, `SnapshotRecord` and `--auto-snapshot` are gone.
+- [x] **REG-05**: Snapshots are removed: tags replace them, and the `snapshot` commands, `SnapshotRecord` and `--auto-snapshot` are gone.
 - [ ] **REG-06**: A registry with 10,000 refs is measured (commit time and checkpoint size), and the soft limit is documented in `docs/user/limits.md`.
 
 ### Root commands (#88-#91)
@@ -47,7 +47,7 @@
 
 ### GC
 
-- [ ] **GC-01**: Every GC (online, background, offline `gc`, `gc --full`, rehash, scrub) gets its roots from one function over the registry: every live ref of every kind and the mounted state; GC refuses to run if the registry did not load whole.
+- [x] **GC-01**: Every GC (online, offline `gc`, `gc --full`, rehash, scrub) gets its roots from one function over the registry: every live ref of every kind and the mounted state; GC refuses to run if the registry did not load whole.
 - [ ] **GC-02**: A GC captures the registry once, under the same gate hold as its start, and uses that list for the whole run (all partitions); a ref made from a raw hash during a GC never loses objects (publish-then-verify or an equivalent protocol, chosen by a spike).
 - [ ] **GC-03**: The mark cost with many refs is measured (1, 100 and 10,000 refs sharing a 1M-inode state); the result is either a fix (for example a visited set) or a documented limit.
 
@@ -97,14 +97,14 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| CMT-01 | Phase 31 | Pending |
-| CMT-02 | Phase 31 | Pending |
-| CMT-03 | Phase 31 | Pending |
-| REG-01 | Phase 31 | Pending |
-| REG-02 | Phase 31 | Pending |
-| REG-03 | Phase 31 | Pending |
+| CMT-01 | Phase 31 | Complete |
+| CMT-02 | Phase 31 | Complete |
+| CMT-03 | Phase 31 | Complete |
+| REG-01 | Phase 31 | Complete |
+| REG-02 | Phase 31 | Complete |
+| REG-03 | Phase 31 | Complete |
 | REG-04 | Phase 33 | Pending |
-| REG-05 | Phase 31 | Pending |
+| REG-05 | Phase 31 | Complete |
 | REG-06 | Phase 32 | Pending |
 | ROOT-01 | Phase 33 | Pending |
 | ROOT-02 | Phase 33 | Pending |
@@ -121,7 +121,7 @@
 | MNT-01 | Phase 34 | Pending |
 | MNT-02 | Phase 33 | Pending |
 | MNT-03 | Phase 34 | Pending |
-| GC-01 | Phase 31 | Pending |
+| GC-01 | Phase 31 | Complete |
 | GC-02 | Phase 32 | Pending |
 | GC-03 | Phase 32 | Pending |
 | LIVE-01 | Phase 35 | Pending |
