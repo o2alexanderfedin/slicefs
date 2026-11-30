@@ -233,7 +233,19 @@ Release `v2.4.0` is not tagged yet (owner decides). Open: CRSH-02 nightly needs 
   3. After `kill -9` at any point of a commit or a WAL rotation, the head and the registry read back together from one `RootUpdate` checkpoint; a registry change between commits (`RefPut` / `RefDel`) is synced before the call returns, also under `--wal no-wal`; a registry that does not decode refuses the mount instead of being skipped
   4. The `snapshot` commands, `SnapshotRecord`, `snapshot_roots` and `--auto-snapshot` are gone; every GC path (online at mount, background, offline `gc`, `gc --full`, rehash, scrub) takes its roots from one registry function, and a registry fixture with one ref of each kind keeps the objects of all of them through every path; GC refuses to run when the registry did not load whole
   5. A commit whose parent object is gone mounts, scrubs and lists without a damage report (the parent reads as "pruned"), and GC marks a commit object but never walks to its parents
-**Plans**: TBD
+**Plans**: 10 plans (serial, one per wave)
+
+Plans:
+- [ ] 31-01-PLAN.md — tracer: commit object on every commit, RootUpdate v2, scan_store, seed and load; unchanged tree writes nothing (CMT-01, CMT-02)
+- [ ] 31-02-PLAN.md — registry model (UUIDv7, kinds, props) and its checkpoint in every RootUpdate (REG-01, REG-02)
+- [ ] 31-03-PLAN.md — RefPut / RefDel records, strict replay (Bad = hard error); dormant compactor and background GC deleted (REG-02, GC-01)
+- [ ] 31-04-PLAN.md — log_durable under every --wal (no-wal keeps roots and refs), put_ref / del_ref, owner ref follows head, fault-point crash cases (REG-02)
+- [ ] 31-05-PLAN.md — format 9: node line, refs incompat flag, default branch at seed, older formats refused, seed refuses an existing store (REG-03)
+- [ ] 31-06-PLAN.md — snapshot commands, --snapshot, --auto-snapshot and CLI snapshot makers removed from the code (REG-05)
+- [ ] 31-07-PLAN.md — scripts, CI and docs without snapshot commands (REG-05)
+- [ ] 31-08-PLAN.md — GcRoots and Registry::gc_roots used by every GC path, epoch in the skip, mount head check, tag fixture (GC-01, CMT-03)
+- [ ] 31-09-PLAN.md — rehash over every ref (OQ3); scrub keeps gc_roots, a pruned parent is not damage (GC-01, CMT-03)
+- [ ] 31-10-PLAN.md — snapshot code deleted last; tag GC tests; 1000-commit chain (REG-05, CMT-03)
 
 ### Phase 32: GC hardening and registry scale
 
