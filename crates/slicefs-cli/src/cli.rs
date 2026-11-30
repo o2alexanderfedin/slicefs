@@ -330,7 +330,7 @@ mod tests {
             assert!(Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--wal-strategy", good]).is_ok(), "{good}");
         }
         for bad in ["perop", "FLUSH-ON-FSYNC", ""] {
-            let err = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--wal-strategy", bad]).err().expect(bad);
+            let err = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--wal-strategy", bad]).map(|_| ()).expect_err(bad);
             assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{bad}");
         }
     }

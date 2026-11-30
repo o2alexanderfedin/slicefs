@@ -53,8 +53,10 @@ pub fn stats() -> Option<AllocStats> {
     }
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: a null zone means all zones; `s` is a valid out pointer.
+        // SAFETY: `malloc_statistics_t` is a plain C struct; all zero bytes
+        // is a valid value.
         let mut s: libc::malloc_statistics_t = unsafe { std::mem::zeroed() };
+        // SAFETY: a null zone means all zones; `s` is a valid out pointer.
         unsafe { libc::malloc_zone_statistics(std::ptr::null_mut(), &mut s) };
         Some(AllocStats {
             live_bytes: s.size_in_use as u64,

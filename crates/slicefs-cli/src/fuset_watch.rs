@@ -100,8 +100,7 @@ pub fn spawn_unmount_watcher(
                 }
                 for pid in go_nfsv4_children() {
                     eprintln!("[unmount-watch] {} is unmounted; ending FUSE-T server pid {pid}", path.display());
-                    // SAFETY: plain kill(2) on our own child.
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                    crate::unmount::signal_pid(pid, libc::SIGKILL);
                 }
                 return true;
             }
