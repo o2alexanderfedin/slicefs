@@ -6,9 +6,10 @@ use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use metadata::registry::{RefEntry, RefId, RefKind};
-use metadata::store::{tree_nodes, DictMetadataStore};
+use metadata::registry::{RefEntry, RefId, RefKind, Registry};
+use metadata::store::{tree_nodes, DictMetadataStore, RefsInit};
 use metadata::store_io::{get_value, put_value, to_id, NodeReader, StoreIo};
+use metadata::wal::{create_wal, WalConfig};
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 
@@ -242,7 +243,11 @@ fn bulk_loaded(files: u64) -> (tempfile::TempDir, Arc<chunk_store::ChunkStore>, 
     let spec = BulkSpec { files, dirs: 30, xattr_every: 10, refcounts_per_file: 1 };
     let root = testkit::bulk_store(&io, &spec).unwrap();
     let cs = Arc::clone(io.lock().unwrap().store());
-    let store = DictMetadataStore::load_from_root(io, &root).unwrap();
+    let mut store = DictMetadataStore::load_from_root(io, &root).unwrap();
+    // A ref change needs a write log and an attached registry.
+    store.attach_refs(RefsInit { owner: RefId::NIL, node_id: [0; 16], head: None, registry: Registry::new() });
+    std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+    store.set_wal(create_wal(WalConfig::PerOp, dir.path(), 1).unwrap());
     (dir, cs, spec, store)
 }
 
@@ -408,7 +413,9 @@ fn commit_chain_gc_keeps_only_ref_commits() {
     let opts = chunk_store::Options { gc_tmp_dir: Some(tmp.path().join("gc-tmp")), ..chunk_store::Options::default() };
     let cs = Arc::new(chunk_store::ChunkStore::open_with(Arc::new(mem), opts).unwrap());
     let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::clone(&cs))));
-    let store = DictMetadataStore::new(io);
+    let mut store = DictMetadataStore::new(io);
+    // A ref change needs a write log; this one keeps nothing (the store is in memory).
+    store.set_wal(Box::new(metadata::wal::NoWal));
     let root = store.root_ino();
     let mut commits = Vec::with_capacity(COMMITS);
     for i in 0..COMMITS {

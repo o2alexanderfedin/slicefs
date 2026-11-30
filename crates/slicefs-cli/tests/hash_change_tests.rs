@@ -4,6 +4,8 @@
 //! The second hash is `test-keyed-blake3` (the `test-hasher` feature of
 //! `chunk-store`, on in the dev-dependencies).
 
+mod common;
+
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -41,7 +43,7 @@ fn open_fs(store: &Path) -> SliceFsFilesystem {
     let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
     let (root, _) = load_store_from_segments(&segs).unwrap();
     let mut meta = match root {
-        Some(r) => DictMetadataStore::load_from_root(io.clone(), &r).unwrap(),
+        Some(_) => common::load_attached(store, io.clone()),
         None => DictMetadataStore::new(io.clone()),
     };
     meta.set_wal(create_wal(WalConfig::PerOp, store, next_segment(store)).unwrap());

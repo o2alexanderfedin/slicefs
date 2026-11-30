@@ -366,11 +366,15 @@ struct RefState {
     registry: Registry,
     /// Grows by 1 on every `put_ref` and `del_ref` (a GC skip reads it).
     epoch: u64,
+    /// Loaded by `load_from_root` and not attached yet: the store on disk
+    /// may have refs that this empty registry does not hold, so a commit
+    /// (its checkpoint would drop them) and a ref change are refused.
+    needs_attach: bool,
 }
 
 impl RefState {
     fn detached() -> Self {
-        RefState { owner: RefId::NIL, node_id: [0; 16], head: None, registry: Registry::new(), epoch: 0 }
+        RefState { owner: RefId::NIL, node_id: [0; 16], head: None, registry: Registry::new(), epoch: 0, needs_attach: false }
     }
 }
 
@@ -400,6 +404,13 @@ pub enum RefChangeError {
     /// A ref target must be a commit object that the store holds (D3).
     #[error("registry change refused: ref {id}: target {target} is not a commit: {reason}", target = target.to_hex())]
     NotACommit { id: RefId, target: ObjectKey, reason: String },
+    /// The store has no write log: the change would live in memory only.
+    #[error("registry change refused: this store has no write log")]
+    NoWriteLog,
+    /// The store was loaded with `load_from_root` and has no registry
+    /// attached (`attach_refs`).
+    #[error("registry change refused: this store has no registry attached")]
+    NotAttached,
     /// An entry over the limits, or a write-log error.
     #[error(transparent)]
     Store(#[from] MetaError),
@@ -1179,6 +1190,13 @@ impl DictMetadataStore {
     pub fn begin_commit(&self) -> Result<PreparedCommit<'_>, MetaError> {
         let started = std::time::Instant::now();
         let serial = self.commit_lock.lock();
+        // A store loaded from a root with no registry attached: its root
+        // record would carry an empty registry and drop every ref.
+        if self.wal_handle().is_some() && self.refs.lock().needs_attach {
+            return Err(MetaError::Corrupted(
+                "commit refused: the store was loaded from a root and has no registry attached".into(),
+            ));
+        }
         // Wait out a running tree flush, and stop new ones until the roots of
         // this commit are installed. The lock is not held across the cut: the
         // cut takes locks of the file system that rank below it.
@@ -1453,7 +1471,8 @@ impl DictMetadataStore {
     /// strategy (D1). Takes `commit_lock`, so it waits for a running commit and
     /// never lands between a cut and its root segment. Refused, and nothing
     /// changes, when the write log is marked failed or the entry does not fit
-    /// the checkpoint. With no write log the change is in memory only.
+    /// the checkpoint. Refused with no write log (`NoWriteLog`) and on a
+    /// store loaded from a root that is not attached (`NotAttached`).
     ///
     /// The owner ref may only be put at the head commit (`OwnerRef`). The
     /// target must be a commit object of the store (`NotACommit`).
@@ -1507,17 +1526,21 @@ impl DictMetadataStore {
     /// The write of a registry record, with `commit_lock` held. A failed
     /// append or sync marks the log failed, as a failed request record does:
     /// its tail may not be readable, and the next commit is the way back.
-    fn log_registry_change(&self, record: &WalEntry) -> Result<(), MetaError> {
+    fn log_registry_change(&self, record: &WalEntry) -> Result<(), RefChangeError> {
+        if self.refs.lock().needs_attach {
+            return Err(RefChangeError::NotAttached);
+        }
+        let Some(w) = self.wal_handle() else {
+            return Err(RefChangeError::NoWriteLog);
+        };
         if self.wal_fail_seq.load(Ordering::SeqCst) != self.wal_fail_cleared.load(Ordering::SeqCst) {
             return Err(MetaError::Corrupted(
                 "registry change refused: an earlier write-log append failed; nothing is durable until the next commit".into(),
-            ));
+            ).into());
         }
-        if let Some(w) = self.wal_handle()
-            && let Err(e) = w.log_durable(record)
-        {
+        if let Err(e) = w.log_durable(record) {
             self.note_wal_failure(&e);
-            return Err(MetaError::Corrupted(format!("registry change not written: {e}")));
+            return Err(MetaError::Corrupted(format!("registry change not written: {e}")).into());
         }
         Ok(())
     }
@@ -1574,6 +1597,7 @@ impl DictMetadataStore {
         r.node_id = init.node_id;
         r.head = init.head;
         r.registry = init.registry;
+        r.needs_attach = false;
     }
 
     /// Set the clock of the commit time to `unix_secs` (0: the system
@@ -2404,7 +2428,7 @@ impl DictMetadataStore {
             commit_fault: std::sync::atomic::AtomicU8::new(0),
             last_root: lk(Some(*root)),
             last_stats: lk(CommitStats::default()),
-            refs: lk(RefState::detached()),
+            refs: lk(RefState { needs_attach: true, ..RefState::detached() }),
             clock_override: AtomicU64::new(0),
         })
     }

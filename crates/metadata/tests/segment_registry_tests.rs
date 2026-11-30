@@ -318,11 +318,14 @@ fn registry_epoch_grows_on_every_change() {
 }
 
 #[test]
-fn a_store_with_no_write_log_keeps_the_change_in_memory() {
+fn a_store_with_no_write_log_refuses_ref_changes() {
+    // A change only in memory would be gone at unmount (review WR-03).
     let dir = TempDir::new().unwrap();
     let meta = DictMetadataStore::new(Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap())));
-    meta.put_ref(live(&meta, 1)).unwrap();
-    assert_eq!(meta.registry(), live_registry(&meta, &[1]));
+    assert!(matches!(meta.put_ref(live(&meta, 1)), Err(RefChangeError::NoWriteLog)));
+    assert!(matches!(meta.del_ref(&id(1)), Err(RefChangeError::NoWriteLog)));
+    assert!(meta.registry().is_empty());
+    assert_eq!(meta.registry_epoch(), 0);
 }
 
 /// A strategy whose append of a request record fails; it writes nothing.
@@ -566,4 +569,32 @@ fn put_ref_refuses_a_target_that_is_not_a_commit() {
     }
     assert!(scan_store(&segs(&dir)).unwrap().registry.is_empty(), "no record was written");
     assert_eq!(meta.registry_epoch(), epoch);
+}
+
+// --- a store loaded from a root keeps its refs (review WR-03) ----------------
+
+#[test]
+fn a_store_loaded_from_a_root_commits_only_once_attached() {
+    let dir = TempDir::new().unwrap();
+    let (meta, _, _) = owned_store(&dir);
+    meta.put_ref(live(&meta, 1)).unwrap();
+    meta.commit().unwrap();
+    meta.shutdown_wal().unwrap();
+    let io = Arc::clone(meta.io());
+    let state = scan_store(&segs(&dir)).unwrap();
+    let head = state.head.clone().unwrap();
+    drop(meta);
+
+    // Loaded with `load_from_root` and given a write log, but not attached:
+    // a commit would write an empty registry over every ref.
+    let mut loaded = DictMetadataStore::load_from_root(io, &head.root).unwrap();
+    let next = std::fs::read_dir(segs(&dir)).unwrap().count() as u64 + 100;
+    loaded.set_wal(create_wal(WalConfig::PerOp, dir.path(), next).unwrap());
+    assert!(loaded.commit().is_err(), "a commit of a store with no registry attached");
+    assert!(matches!(loaded.put_ref(live(&loaded, 2)), Err(RefChangeError::NotAttached)));
+    assert_eq!(scan_store(&segs(&dir)).unwrap().registry, state.registry, "the refs are still there");
+
+    loaded.attach_refs(RefsInit { node_id: [0; 16], owner: head.owner, head: Some((head.commit, head.root)), registry: state.registry.clone() });
+    loaded.commit().unwrap();
+    assert_eq!(scan_store(&segs(&dir)).unwrap().registry, state.registry);
 }

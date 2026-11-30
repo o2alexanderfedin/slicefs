@@ -36,7 +36,11 @@ use std::sync::atomic::AtomicBool;
 fn new_store(dir: &tempfile::TempDir) -> (Arc<ChunkStore>, DictMetadataStore) {
     let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
     let cs = Arc::clone(io.lock().unwrap().store());
-    (cs, DictMetadataStore::new(io))
+    let mut store = DictMetadataStore::new(io);
+    // A ref change needs a write log.
+    std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+    store.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, dir.path(), 1).unwrap());
+    (cs, store)
 }
 
 fn ref_at(store: &DictMetadataStore, kind: RefKind, commit: ObjectKey, n: u8) -> RefId {

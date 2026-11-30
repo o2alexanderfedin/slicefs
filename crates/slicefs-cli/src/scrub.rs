@@ -1002,9 +1002,14 @@ mod tests {
         use metadata::wal::create_wal;
         let io = Arc::new(Mutex::new(crate::content::store_io(store).unwrap()));
         let cs = Arc::clone(io.lock().unwrap().store());
-        let root = scan_store(&store.join("segments")).unwrap().head.map(|h| h.root);
-        let mut meta = match root {
-            Some(r) => DictMetadataStore::load_from_root(io, &r).unwrap(),
+        let state = scan_store(&store.join("segments")).unwrap();
+        let mut meta = match state.head {
+            Some(h) => {
+                let meta = DictMetadataStore::load_from_root(io, &h.root).unwrap();
+                let init = metadata::store::RefsInit { owner: h.owner, node_id: [0; 16], head: Some((h.commit, h.root)), registry: state.registry };
+                meta.attach_refs(init);
+                meta
+            }
             None => DictMetadataStore::new(io),
         };
         meta.set_wal(create_wal(WalConfig::PerOp, store, segment).unwrap());
