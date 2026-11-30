@@ -1159,7 +1159,9 @@ fn space_check(free_space: FreeSpaceFn, dir: &Path, need: u64) -> io::Result<()>
 /// The mark that a GC gets.
 enum Mark<'a> {
     Filter(&'a dyn LiveSet),
-    Exact(ExactMark),
+    /// An exact mark; `full`: the policy of a full GC (compact every pack
+    /// with a dead record, never punch), else the policy of `gc_finish`.
+    Exact { mark: ExactMark, full: bool },
 }
 
 /// A dead entry of a full GC: the pack (big endian, so the records sort by
@@ -2298,9 +2300,10 @@ impl ChunkStore {
         }
     }
 
-    /// Start a full GC (see [`ChunkStore::gc_finish_full`]): as
-    /// [`ChunkStore::gc_begin`], but the objects put or read from now on go
-    /// to an exact set in temp files (bounded RAM), not to a Bloom filter.
+    /// Start a GC with an exact mark (see [`ChunkStore::gc_finish_full`]
+    /// and [`ChunkStore::gc_finish_exact`]): as [`ChunkStore::gc_begin`],
+    /// but the objects put or read from now on go to an exact set in temp
+    /// files (bounded RAM), not to a Bloom filter.
     pub fn gc_begin_full(&self) -> Result<u64> {
         let dir = self.gc_tmp()?;
         let _one = self.gc.lock();
@@ -2469,13 +2472,30 @@ impl ChunkStore {
     /// not change, as in `gc_finish`; `GcStats::dead_left` counts the dead
     /// objects left so.
     pub fn gc_finish_full(&self, live: ExactMark, boundary: u64) -> Result<GcStats> {
-        self.gc_finish_mark(Mark::Exact(live), boundary, &NoPacer)
+        self.gc_finish_mark(Mark::Exact { mark: live, full: true }, boundary, &NoPacer)
     }
 
     /// [`ChunkStore::gc_finish_full`], with `pacer` called before each group
     /// of packs (no store lock held then).
     pub fn gc_finish_full_paced(&self, live: ExactMark, boundary: u64, pacer: &dyn GcPacer) -> Result<GcStats> {
-        self.gc_finish_mark(Mark::Exact(live), boundary, pacer)
+        self.gc_finish_mark(Mark::Exact { mark: live, full: true }, boundary, pacer)
+    }
+
+    /// End a GC that has an exact mark (started with
+    /// [`ChunkStore::gc_begin_full`], marked into
+    /// [`ChunkStore::exact_mark`]), with the policy of
+    /// [`ChunkStore::gc_finish`]: it punches mostly live packs and compacts
+    /// mostly dead ones. The mark and the join with the index are those of
+    /// [`ChunkStore::gc_finish_full`], so RAM does not grow with the object
+    /// count and no dead object is kept for a false positive (#207).
+    pub fn gc_finish_exact(&self, live: ExactMark, boundary: u64) -> Result<GcStats> {
+        self.gc_finish_mark(Mark::Exact { mark: live, full: false }, boundary, &NoPacer)
+    }
+
+    /// [`ChunkStore::gc_finish_exact`], with `pacer` called before each
+    /// group of packs (no store lock held then).
+    pub fn gc_finish_exact_paced(&self, live: ExactMark, boundary: u64, pacer: &dyn GcPacer) -> Result<GcStats> {
+        self.gc_finish_mark(Mark::Exact { mark: live, full: false }, boundary, pacer)
     }
 
     fn gc_finish_mark(&self, mark: Mark<'_>, boundary: u64, pacer: &dyn GcPacer) -> Result<GcStats> {
@@ -2535,7 +2555,7 @@ impl ChunkStore {
             (touched, inner.index.snapshot(), inner.active.as_ref().map(|a| a.num))
         };
         let mut st = GcStats::default();
-        let live = match mark {
+        let (live, full) = match mark {
             Mark::Filter(live) => {
                 let keep = |id: &ObjectId| live.may_contain(id) || touched.contains(id);
                 // (2) and (3).
@@ -2546,11 +2566,11 @@ impl ChunkStore {
                     };
                 return self.gc_groups(&snap, &keep, &mut |_, _| Ok(None), todo, unused, holds, pacer, st);
             }
-            Mark::Exact(live) => live,
+            Mark::Exact { mark, full } => (mark, full),
         };
 
-        // A full GC. The touched set so far joins the mark, and all of it is
-        // sorted.
+        // An exact mark. The touched set so far joins the mark, and all of it
+        // is sorted.
         let sorted = (|| -> Result<_> {
             let mut sorter = live.sorter;
             match touched.into_exact().map_err(|e| Error::Io(io::Error::other(e)))? {
@@ -2585,7 +2605,7 @@ impl ChunkStore {
                 }
                 Ok(k)
             };
-            self.gc_select(&snap, &mut keep, true, boundary, active, &mut st)
+            self.gc_select(&snap, &mut keep, full, boundary, active, &mut st)
         })();
         let ((todo, unused), dead) = match selected.and_then(|sel| Ok((sel, dead.finish()?))) {
             Ok(x) => x,

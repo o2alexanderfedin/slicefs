@@ -96,11 +96,11 @@ fn a_write_that_dedups_against_garbage_during_gc_keeps_its_objects() {
     make_garbage(&fs, "old.bin", &same);
 
     let (gc, boundary) = fs.gc_start().unwrap();
-    let live = gc.live(&no_stop()).unwrap().unwrap();
+    let live = gc.live_exact(&no_stop()).unwrap().unwrap();
     // The same bytes again: the chunk store finds the existing (garbage)
     // objects and does not write them; only the touch protects them.
     write_file(&fs, "new.bin", &same);
-    let content = fs.content().gc_finish(&live, boundary).unwrap();
+    let content = fs.content().gc_finish_exact(live, boundary).unwrap();
     drop(gc);
     assert!(content.kept_objects > 0, "{content:?}");
 
@@ -225,8 +225,8 @@ fn online_gc_during_a_rebase_keeps_every_chunk() {
     let (cs, slot, out) = (Arc::clone(fs.content()), Arc::clone(&pending), Arc::clone(&swept));
     fs.test_set_rebase_hook(Some(Arc::new(move || {
         if let Some((gc, boundary)) = slot.lock().unwrap().take() {
-            let ids = gc.live(&no_stop()).unwrap().expect("not stopped");
-            *out.lock().unwrap() = Some(cs.gc_finish(&ids, boundary).unwrap());
+            let ids = gc.live_exact(&no_stop()).unwrap().expect("not stopped");
+            *out.lock().unwrap() = Some(cs.gc_finish_exact(ids, boundary).unwrap());
         }
     })));
     let before = fs.test_rebase_count();
@@ -270,8 +270,8 @@ fn online_gc_inside_a_rebase_step_keeps_every_chunk() {
     fs.test_set_rebase_hook(Some(Arc::new(move || {
         if n.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
             let (gc, boundary) = slot.lock().unwrap().take().unwrap();
-            let ids = gc.live(&no_stop()).unwrap().expect("not stopped");
-            *out.lock().unwrap() = Some(cs.gc_finish(&ids, boundary).unwrap());
+            let ids = gc.live_exact(&no_stop()).unwrap().expect("not stopped");
+            *out.lock().unwrap() = Some(cs.gc_finish_exact(ids, boundary).unwrap());
         }
     })));
     let before = fs.test_rebase_count();
@@ -405,7 +405,7 @@ fn a_write_that_dedups_against_garbage_during_a_full_gc_keeps_its_objects() {
     make_garbage(&fs, "old.bin", &same);
     let other = data(44, 200_000);
 
-    let (gc, boundary) = fs.gc_start_full().unwrap();
+    let (gc, boundary) = fs.gc_start().unwrap();
     let live = gc.live_exact(&no_stop()).unwrap().unwrap();
     // The same bytes again (only the touch protects them), and new bytes.
     write_file(&fs, "new.bin", &same);

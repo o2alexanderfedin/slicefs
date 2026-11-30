@@ -150,8 +150,8 @@ fn test_cli_parses_gc_subcommand() {
 
 // ── Test 5: the report has the disk usage before and after ─────────────────
 
-/// Both modes print the store size before and after; the full GC also
-/// prints the dead objects it left (none here) and leaves no temp files.
+/// Both modes print the store size before and after and the dead objects
+/// they left (none here), and leave no temp files.
 #[test]
 fn test_gc_report_has_the_store_size_before_and_after() {
     let store_dir = TempDir::new().unwrap();
@@ -162,7 +162,8 @@ fn test_gc_report_has_the_store_size_before_and_after() {
         let line = report.lines().find(|l| l.starts_with("store disk usage: before ")).unwrap_or_else(|| panic!("{report}"));
         assert!(line.contains(" allocated), after ") && line.ends_with(" allocated)"), "{line}");
         assert!(report.contains("packs: deleted "), "{report}");
-        assert_eq!(report.contains("dead left: 0"), full, "{report}");
+        // Both modes have an exact mark (#207), so both count the dead left.
+        assert!(report.contains("dead left: 0"), "{report}");
         assert_eq!(report.starts_with("GC (full): "), full, "{report}");
     }
     assert!(!store_dir.path().join("gc-tmp").exists() || std::fs::read_dir(store_dir.path().join("gc-tmp")).unwrap().count() == 0);

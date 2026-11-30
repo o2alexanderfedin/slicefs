@@ -1561,12 +1561,14 @@ per root (a tiny file is 3 keys: inode node, manifest list, content). The
 peak is at the last merge, where its inputs and its output exist at the
 same time: up to twice that. The files are removed at the end, also
 after an error or a stop. An online GC, `slicefs gc`, `gc --full` and the
-GC of `slicefs rehash` share this walk. The RAM that stays (measured in
-`docs/research/gc-memory.md`): the mark of a normal GC, a Bloom filter of
-about 1.25 bytes per stored object (`ChunkStore::live_filter`; it grows
-with the object count, so with the file count); the per-pack `.idx`
-decode (bounded by the pack limit); and the Bloom filters of the index
-runs (about 2.5 bytes per object).
+GC of `slicefs rehash` share this walk. Every GC of SliceFS (a mount,
+`slicefs gc`, `gc --full`, rehash) has the exact mark of the full GC
+(below), also a normal GC (`ChunkStore::gc_finish_exact`: the exact mark
+with the punch and compact policy of `gc_finish`), so the mark holds no
+RAM that grows with the object count (#207). The RAM that stays
+(measured in `docs/research/gc-memory.md`): the per-pack `.idx` windows
+and the Bloom filters and fences of the index runs (about 2.5 bytes per
+object, #227).
 
 Before the walk, the mark checks the free space of the file system of
 `gc-tmp` (`ChunkStore::gc_temp_space_check`) against an estimate: the
@@ -1582,7 +1584,9 @@ for any failed GC. A stop (unmount) is asked before each root, every
 4096 keys of a walk, in the merge passes (before each merge and every
 16384 records) and before each value of the read-back.
 
-The mark (#113) is a Bloom filter of the live IDs, not a set of them:
+The filter mark (#113; the library still has it, `gc_finish` with a
+`LiveSet`, but SliceFS no longer uses it, see above) is a Bloom filter of
+the live IDs, not a set of them:
 10 bits (1.25 bytes) for each object of the store
 (`ChunkStore::live_filter`). A false positive only keeps a dead object; a
 Bloom filter has no false negatives, so no live object is removed. The
