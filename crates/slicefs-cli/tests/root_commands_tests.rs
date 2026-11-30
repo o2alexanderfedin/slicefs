@@ -1249,3 +1249,131 @@ fn both_mount_loaders_refuse_a_store_with_refs_and_no_default() {
     let started = slicefs_cli::mount::start(&store, &slicefs_cli::mount::StartArgs::default(), None).expect("mounts after the repair");
     started.stop();
 }
+
+// ── root log (33-07) ──────────────────────────────────────────────────────────
+
+/// `slicefs --json root log <store> <sel>` as a value; the command must succeed.
+fn log_json(store: &Path, sel: &str) -> serde_json::Value {
+    let out = run(&["--json", "root", "log", store.to_str().unwrap(), sel]);
+    assert!(out.status.success(), "root log failed: {}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).expect("root log --json prints one JSON object")
+}
+
+/// The lines of `slicefs root log <store> <sel>`; the command must succeed.
+fn log_lines(store: &Path, sel: &str) -> Vec<String> {
+    let out = root("log", store, &[sel]);
+    assert!(out.status.success(), "root log failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect()
+}
+
+/// The short hash of a commit: hex digits 2..14.
+fn short(key: &slicefs_traits::key::ObjectKey) -> String {
+    key.to_hex()[2..14].to_owned()
+}
+
+/// ROOT-07: the chain of the owner branch, newest first, in text and in JSON.
+#[test]
+fn log_lists_the_chain_newest_first() {
+    let (_dir, store, _main) = seeded();
+    let c1 = head(&store).commit;
+    move_main(&store, "b.txt");
+    let c2 = head(&store).commit;
+    move_main(&store, "c.txt");
+    let c3 = head(&store).commit;
+    assert!(c1 != c2 && c2 != c3 && c1 != c3);
+
+    // Text: one line each; short hash, UTC time, 8 hex digits of the node, message.
+    let lines = log_lines(&store, "main");
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for (line, want) in lines.iter().zip([&c3, &c2, &c1]) {
+        let cols: Vec<&str> = line.split("  ").collect();
+        assert_eq!(cols.len(), 4, "{line:?}");
+        assert_eq!(cols[0], short(want), "{lines:?}");
+        assert!(cols[1].len() == 20 && cols[1].ends_with('Z') && cols[1].as_bytes()[10] == b'T', "{line:?}");
+        assert!(cols[2].len() == 8 && cols[2].bytes().all(|b| b.is_ascii_hexdigit()), "{line:?}");
+        assert!(!cols[3].is_empty(), "{line:?}");
+    }
+    assert!(!lines.iter().any(|l| l.contains("(pruned)")), "{lines:?}");
+
+    // JSON: full hashes, newest first, no pruned parent.
+    let v = log_json(&store, "main");
+    let commits = v["commits"].as_array().unwrap();
+    let hashes: Vec<&str> = commits.iter().map(|c| c["commit"].as_str().unwrap()).collect();
+    assert_eq!(hashes, [c3.to_hex(), c2.to_hex(), c1.to_hex()], "{v}");
+    assert!(hashes.iter().all(|h| h.len() == 66));
+    assert!(commits.iter().all(|c| c["node"].as_str().unwrap().len() == 32 && c["time"].is_u64() && c.get("message").is_some()), "{v}");
+    assert!(v["pruned"].is_null(), "{v}");
+    assert_eq!((v["schema"].as_u64(), v["ref"].as_str().map(str::to_owned)), (Some(1), Some(head(&store).owner.to_string())));
+}
+
+/// ROOT-07, CMT-03: a GC frees a parent that no ref holds. The chain then
+/// ends with `(pruned)` and the short hash of that parent.
+#[test]
+fn log_stops_at_a_pruned_parent() {
+    let (_dir, store, _main) = seeded();
+    let c1 = head(&store).commit;
+    move_main(&store, "b.txt");
+    let c2 = head(&store).commit;
+    let cs = content::open_read_only(&store).unwrap();
+    assert!(cs.contains(&metadata::store_io::to_id(&c1)), "the parent is in the store before the GC");
+    drop(cs);
+    slicefs_cli::gc::gc_report(&store, false).expect("offline gc");
+    let cs = content::open_read_only(&store).unwrap();
+    assert!(!cs.contains(&metadata::store_io::to_id(&c1)), "the GC freed the parent");
+    drop(cs);
+
+    let lines = log_lines(&store, "main");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].starts_with(&short(&c2)), "{lines:?}");
+    assert_eq!(lines[1], format!("(pruned) {}", short(&c1)));
+
+    let v = log_json(&store, "main");
+    assert_eq!(v["commits"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["commits"][0]["commit"], c2.to_hex());
+    assert_eq!(v["pruned"], c1.to_hex(), "{v}");
+}
+
+/// ROOT-07: the branch of `root create` has one commit, with no parent.
+#[test]
+fn log_of_a_new_branch_has_one_commit() {
+    let (_dir, store, _main) = seeded();
+    let id = create_named(&store, "dev");
+    let target = listed(&store, &id)["target"].as_str().unwrap().to_owned();
+    for sel in ["dev", &id.to_string()] {
+        let lines = log_lines(&store, sel);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with(&target[2..14]) && !lines[0].contains("(pruned)"), "{lines:?}");
+    }
+    let v = log_json(&store, "dev");
+    assert_eq!((v["commits"].as_array().unwrap().len(), v["commits"][0]["commit"].as_str(), v["pruned"].is_null()), (1, Some(target.as_str()), true), "{v}");
+    assert_eq!(v["ref"], id.to_string());
+}
+
+/// ROOT-07, offline scope: `root log` takes no lock, so it runs while a mount
+/// (or `gc`, `seed`, `rehash`) holds the store.
+#[test]
+fn log_runs_while_the_store_is_in_use() {
+    let (_dir, store, _main) = seeded();
+    let c1 = head(&store).commit;
+    let _held = header::lock_offline(&store).unwrap();
+    assert!(header::lock_offline(&store).is_err(), "the store is held");
+    let lines = log_lines(&store, "main");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with(&short(&c1)));
+}
+
+/// A selector that matches no ref is an error (exit 1) with nothing on
+/// stdout, also with `--json`. (A target that is not in the store is an error
+/// too; the unit test `walk_log_tells_pruned_from_unreadable` holds it, as a
+/// store cannot be built where a ref target is gone.)
+#[test]
+fn log_errors_print_nothing_on_stdout() {
+    let (_dir, store, _main) = seeded();
+    for json in [false, true] {
+        let mut args = if json { vec!["--json"] } else { vec![] };
+        args.extend(["root", "log", store.to_str().unwrap(), "nosuchref"]);
+        let out = run(&args);
+        assert!(failed(&out, 1).contains("no ref matches"), "json={json}");
+        assert!(out.stdout.is_empty(), "json={json}");
+    }
+}
