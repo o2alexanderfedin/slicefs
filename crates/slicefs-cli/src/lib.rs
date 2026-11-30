@@ -22,6 +22,7 @@ pub mod online_gc;
 pub mod fuset_watch;
 pub mod mount;
 pub mod rehash;
+pub mod roots;
 pub mod scrub;
 pub mod seed;
 pub mod signals;

@@ -9,10 +9,13 @@
 //! - `stats`    — show store statistics (dedup ratio, block counts, etc.)
 //! - `scrub`    — check every stored object and list the files that a bad
 //!   object damages
+//! - `root`     — list the refs of a store (branches, tags, pins); more
+//!   `root` commands change them
 
 use std::path::PathBuf;
 
 use chunk_store::ChunkProfile;
+use metadata::registry::RefKind;
 use crate::content::SaltOpt;
 use clap::{Parser, Subcommand};
 
@@ -248,6 +251,66 @@ pub enum Cmd {
     Scrub {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
+    },
+
+    /// Branches, tags and pins of a store.
+    ///
+    /// `root list` reads a store that a mount holds. Commands that change
+    /// refs need a store that no mount holds.
+    Root {
+        #[command(subcommand)]
+        cmd: RootCmd,
+    },
+}
+
+/// The kind of ref that `--kind` selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum KindArg {
+    Branch,
+    Tag,
+    Pin,
+    Temp,
+}
+
+impl KindArg {
+    /// The registry kind.
+    pub fn kind(self) -> RefKind {
+        match self {
+            KindArg::Branch => RefKind::Branch,
+            KindArg::Tag => RefKind::Tag,
+            KindArg::Pin => RefKind::Pin,
+            KindArg::Temp => RefKind::Temp,
+        }
+    }
+}
+
+/// The `slicefs root` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum RootCmd {
+    /// Make a branch at an empty commit and print its ID.
+    ///
+    /// The new branch holds an empty root directory and has no parent. The
+    /// store must not be mounted; the command waits for no one.
+    Create {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// A name for the branch (not empty, no leading `-`, no control
+        /// character, at most 255 bytes, not the text of an ID).
+        #[arg(long, allow_hyphen_values = true)]
+        name: Option<String>,
+    },
+
+    /// List the refs of a store: ID prefix, kind, name, target commit,
+    /// parent, creation time, expiry, default and mounted.
+    ///
+    /// Takes no lock: it runs while a mount holds the store. With `--json`
+    /// it prints one object with `schema`, full IDs and full commit hashes.
+    List {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// Show only refs of this kind (default: all kinds).
+        #[arg(long, value_enum)]
+        kind: Option<KindArg>,
     },
 }
 
@@ -592,6 +655,39 @@ mod tests {
                 assert_eq!(store, PathBuf::from("/data"));
             }
             _ => panic!("expected Stats after --json"),
+        }
+    }
+
+    #[test]
+    fn test_root_list_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "list", "S"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::List { store, kind } } => assert_eq!((store, kind), (PathBuf::from("S"), None)),
+            _ => panic!("expected Root List"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "list", "S", "--kind", "tag"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::List { kind, .. } } => assert_eq!(kind, Some(KindArg::Tag)),
+            _ => panic!("expected Root List"),
+        }
+        let cli = Cli::try_parse_from(["slicefs", "--json", "root", "list", "S"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(cli.command, Cmd::Root { cmd: RootCmd::List { .. } }));
+        Cli::try_parse_from(["slicefs", "root", "list", "S", "--kind", "bogus"]).expect_err("an unknown kind is refused");
+    }
+
+    #[test]
+    fn test_root_create_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "create", "S"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Create { store, name } } => assert_eq!((store, name), (PathBuf::from("S"), None)),
+            _ => panic!("expected Root Create"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "create", "S", "--name", "dev"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Create { name, .. } } => assert_eq!(name.as_deref(), Some("dev")),
+            _ => panic!("expected Root Create"),
+        }
+        // A name with a leading dash reaches the name check, not clap.
+        match Cli::try_parse_from(["slicefs", "root", "create", "S", "--name", "-x"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Create { name, .. } } => assert_eq!(name.as_deref(), Some("-x")),
+            _ => panic!("expected Root Create"),
         }
     }
 

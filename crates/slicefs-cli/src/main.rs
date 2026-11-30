@@ -2,7 +2,7 @@
 //!
 //! Parses the CLI arguments and dispatches to the appropriate subcommand.
 
-use slicefs_cli::{cli, gc, mount, rehash, scrub, seed, stats, unmount};
+use slicefs_cli::{cli, gc, mount, rehash, roots, scrub, seed, stats, unmount};
 use clap::Parser;
 use cli::{Cli, Cmd};
 
@@ -112,6 +112,16 @@ fn main() {
                 // temp file error of a sorter).
                 let code = if e.downcast_ref::<scrub::DamageFound>().is_some() { 1 } else { 2 };
                 std::process::exit(code);
+            }
+        }
+        Cmd::Root { cmd } => {
+            if let Err(e) = roots::run_root(cmd, json) {
+                if json {
+                    eprintln!("{}", json_error(&*e));
+                } else {
+                    eprintln!("slicefs root error: {e}");
+                }
+                std::process::exit(1);
             }
         }
     }
