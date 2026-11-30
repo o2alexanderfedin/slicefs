@@ -97,6 +97,40 @@
 
 ---
 
+## Milestone: v2.3 — Prolly Metadata & Robustness
+
+**Archived:** 2026-11-29
+**Phases:** 5 of 6 (27 deferred) | **Plans:** 34
+
+### What Was Built
+- Prolly-tree metadata maps as store format 8 (#215).
+- Crash and soak tests of a live mount in Docker, in CI (#157).
+- A scrub that names the damaged files and snapshots, with bounded memory (#159, #210).
+- The user limits page (#158).
+- After the audit: snapshot delete, and no whole `.idx` or per-pack entry list in the open, the GC or a writer (#207).
+
+### What Worked
+- Long runs moved to GitHub CI (a `ci/` branch, then a `ci/soak/` branch). The owner's time was not spent on hours of local runs.
+- Heaptrack at two sizes found the real peak sites. Each fix then removed one named site.
+- A second audit with verifiers and an integration checker found stale docs and two untested flows that the first audit (orchestrator only) missed.
+
+### What Was Inefficient
+- The first audit skipped the phase verifiers to save time. The second audit had to do them anyway.
+- The `paths-ignore` filter made a new `ci/` branch start nothing. It took several pushes to find this.
+- A whole-file read had three more copies (GC `pack_entries`, `gc_distrust`, the active pack list). Each one came to light only after the one before it was fixed.
+
+### Patterns Established
+- `PackIo::write_durable_parts` and `read_part`: stream a derived file in and out, so no file is whole in RAM.
+- The external sorter for any per-pack list, in its own temp folder (`gc-tmp`, `idx-tmp`). A writable open removes the folder.
+- Merge joins of sorted streams instead of sets.
+
+### Key Lessons
+- When you fix one whole-file read, search for all of them (`io.read(` of a derived file) in the same pass.
+- Any "done" claim needs a memory check by heaptrack, not only the 50 ms sampler.
+
+### Cost Observations
+- Notable: the 2-hour soak and the 50-round runs cost no local time.
+
 ## Cross-Milestone Trends
 
 | Milestone | Phases | Plans | Requirements superseded |
@@ -105,3 +139,4 @@
 | v2.0 | 6 | 13 | 12/21 |
 | v2.1 | 5 | 27 | 0/19 |
 | v2.2 | 9 | 69 | 0/37 |
+| v2.3 | 5 (+1 deferred) | 34 | 0/21 (3 deferred) |

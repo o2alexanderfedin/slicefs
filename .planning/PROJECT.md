@@ -10,38 +10,22 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 
 ## Current State
 
-**Shipped:** v2.2 Concurrency & Store Evolution (2026-11-26). It ships as release `v2.3.0`, because `v2.2.0` was already used by the v2.1 release. Earlier: v2.1 (2026-11-20, release `v2.2.0`), v2.0 (2026-11-17, tag `milestone-v2.0`). Public releases: v2.0.0, v2.0.1, v2.1.0, v2.2.0; next v2.3.0.
+**Done:** v2.3 Prolly Metadata & Robustness (archived 2026-11-29). It ships as release `v2.4.0` (not tagged yet; owner decides). Earlier: v2.2 (2026-11-26, release `v2.3.0`), v2.1 (2026-11-20, release `v2.2.0`), v2.0 (2026-11-17, tag `milestone-v2.0`). Public releases: v2.0.0, v2.0.1, v2.1.0, v2.2.0, v2.3.0; next v2.4.0.
 
-- Chunk store: FastCDC v2020 and BLAKE3-256 by default, append-only packs, zstd per object, on-disk chunk index (sorted runs, MANIFEST, Bloom filters, background merge): 2.2-3.3 B of RAM per object.
-- Store header (format 7) with compat, ro_compat and incompat flags. The flags `chunk-profile` (ro_compat) and `hash-sha256` (incompat) carry the release word `v2.3`.
-- Per-store FastCDC profile, set at `seed` (default 4/8/32 KiB). SHA-256 is a second production hash; `slicefs rehash --to <hash>` converts a store offline and crash-safe.
-- Multithreaded requests: fine-grained locks with a rank checker, a dirty budget with a background flusher, and a worker pool (`--workers`; default 1 on macOS, `clamp(cpus/2, 1, 8)` on Linux). pjdfstest passes with 4 workers. Reads scale (2.69x at 4 workers); writes do not scale past 2 workers.
-- Safety gates (clippy, Miri, TSan, loom, Kani, deadlock stress, coverage) run in the release gate, not on each PR.
-- Writes: streaming for sequential writes; random writes use per-file overlays with a fixed dirty limit, so daemon memory does not grow with the file size. Write log with replay after a crash; reachability GC, online at mount.
+- Store format 8: the five metadata maps are prolly trees; none is held whole in RAM. A one-change commit at 1M inodes does its pre-sync work in at most 1/5 of the flat time.
+- Chunk store: FastCDC v2020 and BLAKE3-256 by default, append-only packs, zstd per object, on-disk chunk index. A `.idx` is read in windows at open and in GC; a writer keeps its active pack's entries in an external sort (`<store>/idx-tmp`); a full GC finds dead IDs by a merge join.
+- Crash tests in Docker: 50 rounds of `kill -9` and 50 rounds of container stop pass, and a 2-hour soak passes (VmHWM 68-88 MiB, cap 512 MiB). Nightly runs start once `crash.yml` is on `main`.
+- `slicefs scrub` names the files and snapshots of each bad object (`--json`, exit 0/1/2, bounded memory); `slicefs snapshot delete` lets GC free a snapshot's objects.
+- Multithreaded requests with fine-grained locks, a dirty budget and a worker pool. Write log with replay; reachability GC, online at mount.
 - macOS: FUSE-T 1.2+ with FSKit only. Linux: libfuse.
+- User docs: `docs/user/limits.md` (status, crash guarantees, limits, known issues), `scrub.md`, `upgrade.md` (copy steps for a v2.3.0 store).
 
-## Current Milestone: v2.3 Prolly Metadata & Robustness
-
-**Goal:** Move the metadata maps to prolly trees so a commit stays fast with millions of inodes, and make the store safer to use: a migration path between store formats, random crash tests, a scrub that names the damaged files, and a user page for the limits. It ships as release `v2.4.0`.
-
-**Target features:**
-- Prolly trees for the metadata maps, as store format 8 (#215)
-- Migration path between store formats: the copy path, `scripts/migrate-store.sh`, `docs/user/upgrade.md` (#155)
-- Random crash tests and soak runs of a live mount in Docker (#157)
-- Scrub lists the files and snapshots that each bad object damages; `--json`; exit codes 0/1/2; bounded memory (#159)
-- User page for status, crash guarantees and limits (#158)
+## Current Milestone: none (next: v2.4, #86)
 
 ## Next Milestone Goals
 
-Items carried forward (not in v2.3):
-- Release publishing (#178, sub-issues #179-#195; review bugs #196-#199): binaries and reports for macOS and Linux.
-- Refcount removal (#165).
-- #207 remaining parts: whole `.idx` decode, Bloom filters at about 1.25 B per object.
-- #210: scrub keeps all content keys in RAM.
-- v2.2 audit warnings: G1 (no end-to-end test with a real mount and N workers around a rehash), G2 (the rehash refcount sorter has no free-space check), G3 (extsort, hash, rehash and the gc-tmp mark have no Miri, loom or TSan target of their own).
-- Open items from the Phase 19-21.2 deferred lists (see STATE.md Deferred Items), for example write scaling (the single pack appender), a macOS worker default above 1, and a public `--read-only` mount option.
-
-Other candidates: idle-merge control (#141), several roots, commits and refs (#86, with #87-#92), index layout again (#110), GC tuning (#121), adaptive control (#152).
+- **v2.4 (chosen by the owner, 2026-11-29): several writable roots per store (#86):** commits and refs (branch, temporary branch, tag, pin), `root create`, `clone`, `delete`, `commit` (#88-#91), `mount --root`, GC from every ref. Not in it: the control channel (#87) and several mounts of one store (#92).
+- Carried forward: release publishing (#178, #179-#195; review bugs #196-#199), refcount removal (#165), the store migration script (#155, deferred until users need it), the v2.2 audit warnings G1-G3, the Phase 19-21.2 deferred items (see STATE.md), idle-merge control (#141), index layout (#110), GC tuning (#121), adaptive control (#152).
 
 <details>
 <summary>Earlier milestone goals (archived)</summary>
@@ -51,6 +35,9 @@ Other candidates: idle-merge control (#141), several roots, commits and refs (#8
 **v2.1:** Record the missing measurements, close the finished issues, and replace the in-memory chunk index with an on-disk index that does not need much RAM per object.
 
 **v2.0:** Remove the file size limitation by streaming writes through data-id's incremental push API, remove write-path compression (dedup on raw content), and fix known v1.0 bugs.
+
+
+**v2.3:** Move the metadata maps to prolly trees (store format 8), add random crash tests and a soak, a scrub that names the damaged files, and a user limits page. The migration path (#155) was deferred by the owner.
 
 </details>
 
@@ -98,14 +85,16 @@ Other candidates: idle-merge control (#141), several roots, commits and refs (#8
 - ✓ Per-store FastCDC profile and a profile benchmark (#67) — v2.2 (default stays 4/8/32 KiB)
 - ✓ SHA-256 write hash and offline, crash-safe `slicefs rehash` (#62) — v2.2
 - ✓ Prolly-tree evaluation with a written decision (#19) — v2.2 (decision: later)
+- ✓ Prolly-tree metadata maps, store format 8 (#215) — v2.3
+- ✓ Random crash tests and a 2-hour soak of a live mount (#157) — v2.3 (nightly run needs `crash.yml` on `main`)
+- ✓ Scrub names the damaged files and snapshots, bounded memory (#159, #210) — v2.3
+- ✓ User page for status, crash guarantees and limits (#158) — v2.3
+- ✓ Snapshot delete; `.idx` reads and GC with no per-pack lists (#90 part, #207) — v2.3
 
 ### Active
 
-- [ ] Prolly-tree metadata maps, store format 8 (#215); format, layout and header done in Phase 25, maps in the commit, read and GC paths in Phase 26
-- [ ] Migration path between store formats (#155)
-- [ ] Random crash tests and soak runs of a live mount (#157)
-- [ ] Scrub names the damaged files and snapshots (#159)
-- [ ] User page for status, crash guarantees and limits (#158)
+- [ ] Several writable roots per store: commits and refs (#86, #88-#91) — v2.4
+- [ ] Migration path between store formats (#155) — deferred until users need it
 
 ### Out of Scope
 

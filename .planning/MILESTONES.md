@@ -1,5 +1,22 @@
 # Milestones
 
+## v2.3 Prolly Metadata & Robustness (Archived: 2026-11-29)
+
+**Phases completed:** 5 of 6 (Phase 27, store migration, deferred by the owner); 34 plans.
+
+**Key accomplishments:**
+- Store format 8: the five metadata maps are prolly trees; a one-change commit at 1M inodes does its pre-sync work in at most 1/5 of the flat time (#215).
+- Crash tests of a live mount in Docker: 50 rounds of `kill -9` and 50 rounds of container stop pass on GitHub; a 2-hour soak passes with VmHWM 68-88 MiB (cap 512 MiB) (#157).
+- `slicefs scrub` names the files and snapshots of each bad object, with `--json`, exit codes 0/1/2 and bounded memory (#159, #210).
+- `docs/user/limits.md`: status, crash guarantees, limits, platforms and known issues, each fact checked (#158).
+- Audit debt fixed (PRs #222-#224): `slicefs snapshot delete`, `.idx` reads in windows, no per-pack entry list in a writer or a full GC (#207), escaped `--json` errors, `--wal-strategy` check, copy steps for a v2.3.0 store.
+
+**Audit:** `.planning/milestones/v2.3-MILESTONE-AUDIT.md` (status tech_debt).
+**Known verification overrides:** 1 newly acknowledged (Phase 28: the CRSH-02 nightly run needs `crash.yml` on `main`), 22 carried forward from a prior close (see STATE.md Deferred Items).
+**Release:** `v2.4.0`, not tagged yet (owner decides; tags only through `release.yml` on `main`).
+
+---
+
 ## v2.2 Concurrency & Store Evolution (Shipped: 2026-11-26)
 
 **Phases completed:** 9 phases (18, 19, 20, 21, 21.1, 21.2, 22, 23, 24), 69 plans, 79 tasks

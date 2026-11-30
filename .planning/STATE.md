@@ -2,44 +2,42 @@
 gsd_state_version: "1.0"
 milestone: v2.3
 milestone_name: Prolly Metadata & Robustness
-current_phase: 30
-current_phase_name: Limits page (done)
-status: planning
-stopped_at: Phase 30 complete, ready for the milestone audit
-last_updated: "2026-11-28T10:58:12.919Z"
-last_activity: 2026-11-28
-last_activity_desc: Phase 27 (migration) deferred by the owner; next is Phase 28
-state_head: b738520d7b137593e773492916d12929eddffcdc
+status: Awaiting next milestone
+stopped_at: v2.3 archived; next is milestone v2.4 (#86)
+last_updated: "2026-11-30T01:36:10.722Z"
+last_activity: 2026-11-29
+last_activity_desc: Milestone v2.3 completed and archived
+state_head: c34ecb634821246e53fadb07fb716dcc83b5f833
 progress:
   total_phases: 6
-  completed_phases: 2
-  total_plans: 24
-  completed_plans: 24
-  percent: 33
+  completed_phases: 5
+  total_plans: 34
+  completed_plans: 34
+  percent: 100
+current_phase: none
+current_phase_name: v2.3 archived
 ---
 
 # Project State
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-11-27)
+See: .planning/PROJECT.md (updated 2026-11-29)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** milestone v2.3 audit
+**Current focus:** planning milestone v2.4 (#86, several writable roots per store)
 
 ## Current Position
 
-Phase: 30 — Limits page (done)
-Plan: 30-01 done
-Status: All phases done; ready for the milestone audit
-Last activity: 2026-11-29 — audit passed; the 8 audit debt items fixed (PR #222), 2-hour soak PASS (CRSH-03 complete); ready for milestone complete (owner decides)
-
-Progress: [███░░░░░░░] 33%
+Phase: Milestone v2.3 complete
+Plan: —
+Status: Awaiting next milestone
+Last activity: 2026-11-29 — Milestone v2.3 completed and archived
 
 ## Performance Metrics
 
 **Velocity:**
-- Plans completed in v2.3: 0
+- Plans completed in v2.3: 34 (per-plan rows are in the v2.3 archive)
 - Plans completed in v2.2: 69 (per-plan rows are in the v2.2 archive)
 
 *Updated after each plan completion*
@@ -79,6 +77,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 | Category | Item | Status | Deferred At | Milestone |
 |----------|------|--------|-------------|-----------|
+| verification_gaps | 28/28-VERIFICATION.md: CRSH-02 nightly run needs crash.yml on main (next release) | acknowledged | 2026-11-29 | v2.3 |
 | deferred_items | 19/deferred-items.md: From 19-09 | acknowledged | 2026-11-26 | v2.2 |
 | deferred_items | 19/deferred-items.md: From 19-10 | acknowledged | 2026-11-26 | v2.2 |
 | deferred_items | 19/deferred-items.md: From 19-16 | acknowledged | 2026-11-26 | v2.2 |
@@ -110,4 +109,5 @@ Resume file: None
 
 ## Operator Next Steps
 
-- Plan Phase 25 with /gsd-plan-phase 25
+
+- Start the next milestone with /gsd-new-milestone
