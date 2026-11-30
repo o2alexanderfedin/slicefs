@@ -1311,6 +1311,22 @@ mod tests {
         assert_eq!(temp_keys([largest, 5], 0), largest + 5);
     }
 
+    /// Review IN-06: a read I/O error during the closure check of a raw-hash
+    /// ref is an I/O error (`put_ref` gives `RefChangeError::Store`), not
+    /// damaged data (`TargetUnresolved`, "not whole in the store").
+    #[test]
+    fn verify_closure_keeps_a_read_io_error_an_io_error() {
+        let mem = chunk_store::mem::MemIo::new();
+        let cs = Arc::new(ChunkStore::open_with(Arc::new(mem.clone()), Options::default()).unwrap());
+        let (roots, _) = build(&cs);
+        let root = roots[0];
+        verify_closure(&cs, &root, &root).expect("a whole state verifies");
+        mem.set_fail_reads(true);
+        let err = verify_closure(&cs, &root, &root).expect_err("a read fails");
+        mem.set_fail_reads(false);
+        assert!(matches!(err, MetaError::Io(_)), "{err:?}");
+    }
+
     #[test]
     fn temp_keys_saturates() {
         assert_eq!(temp_keys([u64::MAX, u64::MAX, 1], u64::MAX), u64::MAX);
