@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use metadata::registry::{validate_name, RefEntry, RefId, RefKind, Registry, PROP_DEFAULT, PROP_EXPIRES};
+use metadata::registry::{validate_name, RefEntry, RefId, RefKind, Registry, MAX_PROP_KEY, MAX_PROP_VALUE, PROP_DEFAULT, PROP_EXPIRES};
 use metadata::segment::{scan_store, SegmentError, StoreState};
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::StoreIo;
@@ -26,7 +26,7 @@ use serde::Serialize;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 
-use crate::cli::RootCmd;
+use crate::cli::{CloneKind, RootCmd};
 use crate::content;
 use crate::header::{self, StoreLock, Want};
 use crate::mount;
@@ -456,12 +456,147 @@ fn run_create(store: &Path, name: Option<String>, json: bool) -> Result<(), Box<
     Ok(())
 }
 
+// ── root set, root unset ──────────────────────────────────────────────────────
+
+/// One property change in the JSON of `root set` and `root unset`
+/// (`value` is null for an unset).
+#[derive(Serialize)]
+struct PropChanged {
+    id: String,
+    key: String,
+    value: Option<String>,
+}
+
+/// ROOT-03: set one property of the ref that `sel` names, with one synced
+/// `RefPut` at the same target (no commit hash and no ref target changes,
+/// and no object is written). `name` is checked by the name rules;
+/// `default` takes no value and only a branch can have it (the registry
+/// takes it from the old default); `expires` is not set here (`pin add
+/// --ttl` writes it); any other key is free text within the registry limits.
+fn run_set(store: &Path, sel: &str, key: &str, value: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
+    let entry = with_offline_store(
+        store,
+        |view| {
+            let mut entry = view.registry.resolve(sel, |_| true)?.clone();
+            match key {
+                "name" => {
+                    let v = value.ok_or("the property name needs a value: root set <store> <ref> name <new name>")?;
+                    validate_name(v).map_err(|e| format!("the name {} is refused: {e}", printable(v)))?;
+                    entry.props.insert(key.to_owned(), v.to_owned());
+                }
+                PROP_DEFAULT => {
+                    if value.is_some() {
+                        return Err("the property default takes no value: root set <store> <ref> default".into());
+                    }
+                    if entry.kind != RefKind::Branch {
+                        return Err(format!("ref {} is a {}: only a branch can be the default branch", entry.id, entry.kind.name()).into());
+                    }
+                    entry.props.insert(key.to_owned(), "1".to_owned());
+                }
+                PROP_EXPIRES => {
+                    return Err("the property expires is not set with root set: use pin add --ttl to make a pin that ends, and root unset <store> <ref> expires to remove an end time".into());
+                }
+                _ => {
+                    if key.is_empty() || key.len() > MAX_PROP_KEY {
+                        return Err(format!("a property key must be 1 to {MAX_PROP_KEY} bytes, this one is {} bytes", key.len()).into());
+                    }
+                    let v = value.ok_or_else(|| format!("the property {} needs a value: root set <store> <ref> {} <value>", printable(key), printable(key)))?;
+                    if v.len() > MAX_PROP_VALUE {
+                        return Err(format!("a property value must be at most {MAX_PROP_VALUE} bytes, this one is {} bytes", v.len()).into());
+                    }
+                    entry.props.insert(key.to_owned(), v.to_owned());
+                }
+            }
+            entry.validate().map_err(|e| format!("ref {}: the change is refused: {e}", entry.id))?;
+            Ok(entry)
+        },
+        |off, entry| {
+            off.meta.put_ref(entry.clone())?;
+            Ok(entry)
+        },
+    )?;
+    let shown = entry.props.get(key).cloned();
+    if json {
+        println!("{}", serde_json::to_string(&PropChanged { id: entry.id.to_string(), key: key.to_owned(), value: shown })?);
+    } else {
+        println!("ref {}: {} set", entry.id, printable(key));
+    }
+    Ok(())
+}
+
+/// ROOT-03: remove one property of the ref that `sel` names, with one synced
+/// `RefPut` at the same target. A ref that lacks the property is an error
+/// that writes nothing. `unset <ref> default` leaves the store with no
+/// default branch; `unset <ref> expires` removes the end time.
+fn run_unset(store: &Path, sel: &str, key: &str, json: bool) -> Result<(), Box<dyn Error>> {
+    let entry = with_offline_store(
+        store,
+        |view| {
+            let mut entry = view.registry.resolve(sel, |_| true)?.clone();
+            if entry.props.remove(key).is_none() {
+                return Err(format!("ref {} has no property {}", entry.id, printable(key)).into());
+            }
+            entry.validate().map_err(|e| format!("ref {}: the change is refused: {e}", entry.id))?;
+            Ok(entry)
+        },
+        |off, entry| {
+            off.meta.put_ref(entry.clone())?;
+            Ok(entry)
+        },
+    )?;
+    if json {
+        println!("{}", serde_json::to_string(&PropChanged { id: entry.id.to_string(), key: key.to_owned(), value: None })?);
+    } else {
+        println!("ref {}: {} removed", entry.id, printable(key));
+        if key == PROP_DEFAULT {
+            println!("the store has no default branch now; set one with: root set <store> <ref> default");
+        }
+    }
+    Ok(())
+}
+
+// ── root clone ────────────────────────────────────────────────────────────────
+
+/// ROOT-04: make a ref at the commit of the ref that `source` names, with
+/// that commit as `parent`. The target is the target of a ref, so `put_ref`
+/// walks no closure (O(1)) and no object is copied. No property of the
+/// source is copied, so the clone is never the default and never expires; it
+/// has only `name` when `--name` is given. A source with a crash's write log
+/// gives its last committed state (its registry target).
+fn run_clone(store: &Path, source: &str, name: Option<&str>, kind: CloneKind, json: bool) -> Result<(), Box<dyn Error>> {
+    let (id, target) = with_offline_store(
+        store,
+        |view| {
+            if let Some(n) = name {
+                validate_name(n).map_err(|e| format!("the name {} is refused: {e}", printable(n)))?;
+            }
+            let src = view.registry.resolve(source, |_| true)?;
+            Ok((src.target, view.now))
+        },
+        |off, (target, now)| {
+            let id = RefId::new_v7(now.ms, content::random_bytes::<10>()?);
+            let props = name.iter().map(|n| ("name".to_owned(), (*n).to_owned())).collect();
+            off.meta.put_ref(RefEntry { id, kind: kind.kind(), target, created_at: now.secs, parent: Some(target), props })?;
+            Ok((id, target))
+        },
+    )?;
+    if json {
+        println!("{}", serde_json::to_string(&Created { id: id.to_string(), target: target.to_hex() })?);
+    } else {
+        println!("{id}");
+    }
+    Ok(())
+}
+
 // ── Commands ──────────────────────────────────────────────────────────────────
 
 /// Run one `slicefs root` command.
 pub fn run_root(cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
     match cmd {
         RootCmd::Create { store, name } => run_create(&store, name, json),
+        RootCmd::Set { store, target, key, value } => run_set(&store, &target, &key, value.as_deref(), json),
+        RootCmd::Unset { store, target, key } => run_unset(&store, &target, &key, json),
+        RootCmd::Clone { store, source, name, kind } => run_clone(&store, &source, name.as_deref(), kind, json),
         RootCmd::List { store, kind } => {
             let state = read_registry(&store)?;
             let kind = kind.map(|k| k.kind());

@@ -312,6 +312,84 @@ pub enum RootCmd {
         #[arg(long, value_enum)]
         kind: Option<KindArg>,
     },
+
+    /// Set one property of a ref (the target and every commit stay the same).
+    ///
+    /// Rename a ref with `set <store> <ref> name <new>`. `default` takes no
+    /// value: `set <store> <ref> default` makes a branch the default branch
+    /// and takes the property from the old default. `expires` is written by
+    /// `pin add --ttl`; remove it with `unset`. Any other key takes a value
+    /// of free text. The store must not be mounted.
+    Set {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The ref: a full ID, a name, or an ID prefix of at least 6 hex
+        /// digits.
+        #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: String,
+        /// The property: `name`, `default`, or a free key (at most 64 bytes).
+        key: String,
+        /// The value (none for `default`; at most 1024 bytes).
+        #[arg(allow_hyphen_values = true)]
+        value: Option<String>,
+    },
+
+    /// Remove one property of a ref (the target and every commit stay the
+    /// same).
+    ///
+    /// `unset <store> <ref> default` leaves the store with no default
+    /// branch. `unset ... expires` makes a ref that does not expire. A ref
+    /// that lacks the property is an error. The store must not be mounted.
+    Unset {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The ref: a full ID, a name, or an ID prefix of at least 6 hex
+        /// digits.
+        #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: String,
+        /// The property to remove.
+        key: String,
+    },
+
+    /// Make a new ref at the commit of another ref, in O(1).
+    ///
+    /// The new ref has the commit of SOURCE as target and as parent. No
+    /// object is copied. The source can be of any kind. No property of the
+    /// source is copied (so never `default` or `expires`), only `--name`. If a
+    /// crash left a write log for the source, the clone takes the last
+    /// committed state. The store must not be mounted.
+    Clone {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The ref to clone: a full ID, a name, or an ID prefix of at least
+        /// 6 hex digits.
+        #[arg(value_name = "SOURCE", allow_hyphen_values = true)]
+        source: String,
+        /// A name for the clone (not empty, no leading `-`, no control
+        /// character, at most 255 bytes, not the text of an ID).
+        #[arg(long, allow_hyphen_values = true)]
+        name: Option<String>,
+        /// The kind of the clone.
+        #[arg(long, value_enum, default_value_t = CloneKind::Branch)]
+        kind: CloneKind,
+    },
+}
+
+/// The kind of ref that `root clone --kind` makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum CloneKind {
+    Branch,
+    Tag,
+}
+
+impl CloneKind {
+    /// The registry kind.
+    pub fn kind(self) -> RefKind {
+        match self {
+            CloneKind::Branch => RefKind::Branch,
+            CloneKind::Tag => RefKind::Tag,
+        }
+    }
 }
 
 impl Cmd {
@@ -689,6 +767,49 @@ mod tests {
             Cmd::Root { cmd: RootCmd::Create { name, .. } } => assert_eq!(name.as_deref(), Some("-x")),
             _ => panic!("expected Root Create"),
         }
+    }
+
+    #[test]
+    fn test_root_set_and_unset_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "set", "S", "R", "k", "v"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Set { store, target, key, value } } => {
+                assert_eq!((store, target.as_str(), key.as_str(), value.as_deref()), (PathBuf::from("S"), "R", "k", Some("v")));
+            }
+            _ => panic!("expected Root Set"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "set", "S", "R", "default"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Set { key, value, .. } } => assert_eq!((key.as_str(), value), ("default", None)),
+            _ => panic!("expected Root Set"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "unset", "S", "R", "k"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Unset { store, target, key } } => assert_eq!((store, target.as_str(), key.as_str()), (PathBuf::from("S"), "R", "k")),
+            _ => panic!("expected Root Unset"),
+        }
+        // A value with a leading dash reaches the name check, not clap.
+        let cli = Cli::try_parse_from(["slicefs", "--json", "root", "set", "S", "R", "name", "-x"]).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Cmd::Root { cmd: RootCmd::Set { key, value, .. } } => assert_eq!((key.as_str(), value.as_deref()), ("name", Some("-x"))),
+            _ => panic!("expected Root Set"),
+        }
+        Cli::try_parse_from(["slicefs", "root", "set", "S", "R"]).expect_err("a key is required");
+        Cli::try_parse_from(["slicefs", "root", "unset", "S", "R"]).expect_err("a key is required");
+    }
+
+    #[test]
+    fn test_root_clone_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "clone", "S", "SRC"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Clone { store, source, name, kind } } => {
+                assert_eq!((store, source.as_str(), name, kind), (PathBuf::from("S"), "SRC", None, CloneKind::Branch));
+            }
+            _ => panic!("expected Root Clone"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "clone", "S", "SRC", "--name", "-x", "--kind", "tag"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Clone { name, kind, .. } } => assert_eq!((name.as_deref(), kind), (Some("-x"), CloneKind::Tag)),
+            _ => panic!("expected Root Clone"),
+        }
+        Cli::try_parse_from(["slicefs", "root", "clone", "S", "SRC", "--kind", "pin"]).expect_err("a clone is a branch or a tag");
+        Cli::try_parse_from(["slicefs", "root", "clone", "S"]).expect_err("a source is required");
     }
 
     #[test]
