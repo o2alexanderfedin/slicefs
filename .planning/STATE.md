@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 33
 current_phase_name: Offline root and pin commands
-current_plan: Not started
-status: planning
-stopped_at: Phase 32 complete, ready to plan Phase 33
-last_updated: "2026-11-30T17:49:12.590Z"
+current_plan: 2
+status: executing
+stopped_at: Completed 33-01-PLAN.md
+last_updated: "2026-11-30T19:53:29.542Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 32 complete, transitioned to Phase 33
-state_head: 344890c4670907334c66bd27ddf1c050271a14f1
+state_head: d8e78418153cc3516943fc05a3ccad0055b9ee45
 progress:
   total_phases: 6
   completed_phases: 2
-  total_plans: 15
-  completed_plans: 15
+  total_plans: 26
+  completed_plans: 16
   percent: 33
 ---
 
@@ -31,9 +31,9 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 33 of 36 (Offline root and pin commands)
-Current Plan: Not started
-Total Plans in Phase: 5
-Status: Ready to plan
+Current Plan: 2
+Total Plans in Phase: 11
+Status: Ready to execute
 Last activity: 2026-11-30 — Phase 32 complete, transitioned to Phase 33
 
 Progress: [███░░░░░░░] 33% (0 of 6 phases)
@@ -54,6 +54,7 @@ Progress: [███░░░░░░░] 33% (0 of 6 phases)
 | Phase 32 P03 | 75min | 2 tasks | 5 files |
 | Phase 32 P04 | 70min | 3 tasks | 6 files |
 | Phase 32 P05 | 75min | 2 tasks | 4 files |
+| Phase 33 P01 | 150min | 3 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -68,6 +69,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 32]: [32-03] The first capture of an online GC run is a floor: each part roots the floor plus the current registry and head; the capture is a copy inside the gate hold after commit_cut
 - [Phase 32]: [32-04] The strict mark keeps a capped exact visited set of prolly nodes (leaves at most a quarter of 16 MiB as 64-byte entries); scrub never skips; temp-space estimate is the largest root plus 4,096 keys per other root
 - [Phase 32]: [32-05] Soft limit of 10,000 refs measured and kept: 10,000 refs = 768,900 B checkpoint, commit 95-104 ms, GC mark 11.24 s (3.95 s for 1 root); quadratic push_commit recorded, not fixed
+- [Phase 33]: [33-01] mounted is decided only by the flock on roots/<id>.lock; root list takes no store lock and retries a vanished segment 3 times
 
 ### Pending Todos
 
@@ -127,8 +129,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T16:43:27.526Z
-Stopped at: Phase 32 complete, ready to plan Phase 33
+Last session: 2026-11-30T19:53:23.670Z
+Stopped at: Completed 33-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
