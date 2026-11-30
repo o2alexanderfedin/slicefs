@@ -167,7 +167,7 @@ a file: FastCDC chunks under a manifest. The five maps (inode, directory,
 manifest, xattr, refcount) are written whole at each commit, so the chunks
 matter: after a change of one file in 5,000, the next commit stored 12 KB,
 against 1.36 MB for the first commit (`tests/node_crash_tests.rs`). Roots and
-snapshots are 33-byte keys in the `RootUpdate` and `Snapshot` records.
+commits are 33-byte keys in the `RootUpdate` record and the registry records.
 
 The metadata and the file content share one `ChunkStore` instance: a commit
 syncs the active pack once, then logs the root. A directory entry key is
@@ -312,7 +312,7 @@ the next `slicefs gc` or rehash run.
 - When no root changes but more than one segment file is there (a crash
   after the rename, before the older segments went), the run writes the
   switch segment with the same roots. Thus the older segments are removed.
-  The write log is empty at that point, so the roots and the snapshot list
+  The write log is empty at that point, so the roots and the registry
   are all that the segments hold.
 - The loaders keep the last record of each snapshot version, in file
   order. So old segments that a crash left after the rename change

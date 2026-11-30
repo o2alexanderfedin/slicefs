@@ -3,9 +3,8 @@
 # file count (docs/research/gc-memory.md). Linux, in Docker, no FUSE mount:
 # the stores are made with `slicefs seed`.
 # Usage: scripts/gc-memory/run.sh [N ...]          (default: 10000 100000 1000000)
-#        GCMEM_SNAPS=4 scripts/gc-memory/run.sh 100000   (more snapshots per store; default 1)
 #        GCMEM_HEAPTRACK=1 scripts/gc-memory/run.sh 100000   (also the allocation sites at the heap peak)
-#        GCMEM_SCRUB_ONLY=1 scripts/gc-memory/run.sh 30000 300000   (only seed, the snapshots and scrub:
+#        GCMEM_SCRUB_ONLY=1 scripts/gc-memory/run.sh 30000 300000   (only seed and scrub:
 #          a clean scrub, then a scrub after one byte of the content of file N/2 is changed)
 # GCMEM_REV: the rev in the first output line (default: the short HEAD of this repo).
 # GCMEM_STEP_TIMEOUT: seconds for each step (default 900). By hand, not in CI.
@@ -19,6 +18,6 @@ docker build -q -t slicefs-gcmem "$REPO/scripts/docker-linux-test" >/dev/null
 docker run --rm --init --name "slicefs-gcmem-$$" \
   -v "$REPO":/src:ro -v "${SLICEFS_TARGET_VOL:-slicefs-gcmem-target}":/target \
   -v slicefs-cargo:/usr/local/cargo/registry -v "$HERE":/gm:ro \
-  -e CARGO_TARGET_DIR=/target -e GCMEM_SNAPS -e GCMEM_STEP_TIMEOUT -e GCMEM_HEAPTRACK \
+  -e CARGO_TARGET_DIR=/target -e GCMEM_STEP_TIMEOUT -e GCMEM_HEAPTRACK \
   -e GCMEM_SCRUB_ONLY -e GCMEM_REV \
   slicefs-gcmem bash /gm/measure.sh ${*:-10000 100000 1000000} </dev/null

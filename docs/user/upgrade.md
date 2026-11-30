@@ -6,7 +6,7 @@ A store made by SliceFS v2.3.0 is store format 7. A store of format 8 is
 also older than this release. This release does not open a store of format 7
 or 8. It prints a message that names this page (format 7) or the format
 number (format 8) and changes nothing in the store. Every command does this:
-mount, stats, gc, seed, rehash and the snapshot commands.
+mount, stats, gc, seed and rehash.
 
 ## See the format of a store
 
@@ -47,20 +47,5 @@ You also need `rsync` (3.x, for `-A` and `-X`). On macOS, `brew install rsync`.
    trees if you want: mount both again and run
    `diff -r /mnt/old /mnt/new`.
 
-### Copy the snapshots too (optional)
-
-A copy of the live tree does not carry over the snapshots. To keep them, copy
-each snapshot before the live tree, in version order:
-
-1. List them: `slicefs-old snapshot list old-store`.
-2. Make the new store as in step 3 above. Then, for each snapshot N,
-   oldest first:
-   - `slicefs-old mount /mnt/old --store old-store --snapshot N &` (read-only)
-   - `slicefs mount /mnt/new --store new-store &`
-   - `rsync -aHAX --numeric-ids --delete /mnt/old/ /mnt/new/`
-   - unmount both
-   - `slicefs snapshot create new-store --name <the old name>`
-3. Then copy the live tree with `--delete`, as in the steps above.
-
-The new snapshots get new version numbers (1, 2, 3, ...) and new dates. The
-files are stored once: the same data in two snapshots uses no more space.
+The snapshots of the old store are not copied. This release has no
+snapshots: its store keeps commits and refs, and no command makes a tag yet.

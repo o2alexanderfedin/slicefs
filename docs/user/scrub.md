@@ -163,28 +163,22 @@ Exit status:
 1. Mount the store. For each `live:` path in the report, delete the file.
    Then copy the file back from a backup. Do not write over the file in
    place: a write to a part of the file can read the bad chunk.
-2. Unmount the store. For each `snapshot <version>:` path in the report,
-   delete that snapshot: `slicefs snapshot delete <store> <version>`. Do
-   not restore files from such a snapshot.
-3. Run `slicefs gc <store>`.
-4. Run `slicefs scrub <store>` again.
+2. Unmount the store. Run `slicefs gc <store>`.
+3. Run `slicefs scrub <store>` again.
 
-GC removes a bad object only when no file and no snapshot uses it:
+GC removes a bad object only when no file and no ref uses it:
 
-- GC keeps a bad object while a file or a snapshot uses it. The GC does not
+- GC keeps a bad object while a file or a ref uses it. The GC does not
   read the chunk data, so it does not see that the chunk is bad.
 - GC can copy the bad record to a new pack. It copies the record unchanged,
   so scrub still finds the damage.
 - In our test, `slicefs gc` and `slicefs gc --full` exited 0 on a store
   with a bad chunk. Scrub found the same bad object and the same path
-  after each GC. After the files and the snapshot that used the chunk were
-  deleted, a GC removed it, and scrub exited 0
-  (`scripts/docker-linux-test/run.sh snapshot-delete`).
+  after each GC. After the files that used the chunk were deleted, a GC
+  removed it, and scrub exited 0.
 - If the bad object is a node of a file's chunk list, GC cannot read it.
   Then GC stops with an error (`GC mark: object ...`) and deletes nothing.
-  Delete the listed files first, then run GC again. GC also reads the
-  snapshots, so if a snapshot uses that file, GC stops until the snapshot
-  is deleted.
+  Delete the listed files first, then run GC again.
 
 Metadata:
 

@@ -193,8 +193,8 @@ older SliceFS never finds an unknown line without an unknown flag.
 What a SliceFS does when the header has a flag that it does not know (a
 known flag changes nothing in this table):
 
-| Class | Decision | Write commands (seed, gc, rehash, snapshot create, snapshot switch) | Read commands (stats, scrub, snapshot list) | mount |
-|-------|----------|---------------------------------------------------------------------|----------------------------------------------|-------|
+| Class | Decision | Write commands (seed, gc, rehash) | Read commands (stats, scrub) | mount |
+|-------|----------|-----------------------------------|------------------------------|-------|
 | compat | go on | run | run | read-write mount |
 | ro_compat | read-only | refused (M6w) | run | read-only mount (M6), see the read-only mode |
 | incompat | refuse | refused (M5) | refused (M5) | refused (M5) |
@@ -278,7 +278,6 @@ The mount is refused when (SliceFS does the checks in this order):
 
 - `--chunk-profile` names another profile than the store has (M16).
 - `--hash` is given (M11).
-- `--auto-snapshot` is given (M12).
 - The store lock is held exclusive: a writable mount or a command that
   needs no live mount runs now (M13).
 - `mount.lock` exists: the last mount did not end cleanly, or a mount runs
@@ -290,9 +289,8 @@ the write requests. A write that reached the daemon would fail in the
 read-only chunk store. A metadata change would stay in RAM and is not
 committed.
 
-Commands that read: `stats`, `scrub`, `snapshot list`, and `mount` in this
-read-only mode. Commands that write: `seed`, `gc`, `rehash`,
-`snapshot create`, `snapshot switch`.
+Commands that read: `stats`, `scrub`, and `mount` in this
+read-only mode. Commands that write: `seed`, `gc`, `rehash`.
 
 ### Store lock
 
@@ -304,13 +302,13 @@ A read-only mount makes no `mount.lock`, so the commands that look for
   protects nothing).
 - A read-only mount takes it shared, with a short retry (250 ms), and holds it until the
   mount ends. The order is: the header check reads `FORMAT`, then the
-  `--chunk-profile` check (M16), the `--hash` and `--auto-snapshot`
-  checks (M11, M12), then the store lock
+  `--chunk-profile` check (M16), the `--hash`
+  check (M11), then the store lock
   (M13), then the `mount.lock` check (M8), the write-log check (M7) and the
   read-only open of the chunk store and the index. Thus the lock comes
   after the read of `FORMAT`, and before every other read of the store.
 - The commands that need no live mount (`gc` with no `mount.lock`,
-  `seed`, `rehash`, `snapshot create`, `snapshot switch`) take it
+  `seed`, `rehash`) take it
   exclusive, with a short retry (250 ms), after their `mount.lock` check
   (`seed`: first, before the header check; `rehash`: after the check
   that the store exists and that the target hash is known, before the
@@ -337,8 +335,8 @@ A read-only mount makes no `mount.lock`, so the commands that look for
   durable at once), torn writes, or a crash during the rerun.
 - `stats` shows `Mounted` as `yes` when `mount.lock` exists or the store
   lock is held, also while an offline `gc` runs. (It takes the lock
-  exclusive and drops it at once, so a mount, `gc` or snapshot command
-  that starts at the same moment can be refused, M13, M14 or M15.)
+  exclusive and drops it at once, so a mount or a `gc`, `seed` or `rehash`
+  command that starts at the same moment can be refused, M13, M14 or M15.)
 - A writable mount takes it exclusive, with a short retry (250 ms), before it looks at
   `mount.lock`, and holds it for the life of the daemon: it is released
   last, after the final commit, the segment clean-up and the removal of
@@ -356,12 +354,11 @@ Rule for later releases: only a SliceFS that knows the ro_compat flag can
 write the store. Before it writes a store that a read-only mount can use,
 each of its commands that writes takes the store lock exclusive (or
 refuses), also a read-write mount, `seed` and a header rewrite. In this
-release, `gc`, `seed`, `rehash`, `snapshot create`, `snapshot switch` and a
+release, `gc`, `seed`, `rehash` and a
 read-write mount take it.
 
-This mode is only for an unknown ro_compat flag. A snapshot mount of a
-store with no unknown flag also has `RO`, but it still opens the store to
-write.
+This mode is only for an unknown ro_compat flag. No other mount is
+read-only; a mount of a tag comes in a later phase.
 
 ## Messages
 
@@ -381,14 +378,13 @@ write.
 | M9 | A line of the header is bad. | `{store}/FORMAT line {k}: {reason}: {line:?}` |
 | M10 | FORMAT is larger than 64 KiB. | `{store}/FORMAT is larger than 64 KiB; it is not a SliceFS store header.` |
 | M11 | A read-only mount with the option --hash. | `{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so --hash cannot change its write hash.` |
-| M12 | A read-only mount with the option --auto-snapshot. | `{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so --auto-snapshot cannot make a snapshot at unmount.` |
-| M13 | A read-only mount while a writable mount, gc, seed, rehash, snapshot create or snapshot switch holds the store lock. | `{store} is in use: it is mounted to write, or a command that writes it (gc, seed, rehash, snapshot create or snapshot switch) runs now. Mount it when that mount or command ends.` |
-| M14 | gc (offline), seed, rehash, snapshot create or snapshot switch while a mount or another of these commands holds the store lock. | `{store} is in use: it is mounted, or another command (gc, seed, rehash, snapshot create or snapshot switch) runs now. Unmount it or let that command end first.` |
-| M15 | A writable mount while another mount, gc, seed, rehash, snapshot create or snapshot switch holds the store lock. | `{store} is in use: it is mounted, or a command (gc, seed, rehash, snapshot create or snapshot switch) runs now. Unmount it or let that command end first.` |
+| M13 | A read-only mount while a writable mount, gc, seed or rehash holds the store lock. | `{store} is in use: it is mounted to write, or a command that writes it (gc, seed or rehash) runs now. Mount it when that mount or command ends.` |
+| M14 | gc (offline), seed or rehash while a mount or another of these commands holds the store lock. | `{store} is in use: it is mounted, or another command (gc, seed or rehash) runs now. Unmount it or let that command end first.` |
+| M15 | A writable mount while another mount, gc, seed or rehash holds the store lock. | `{store} is in use: it is mounted, or a command (gc, seed or rehash) runs now. Unmount it or let that command end first.` |
 | M16 | `seed` or `mount` with `--chunk-profile` that differs from the profile of the store (also a read-only mount). Nothing in the store changes. | `{store} has the chunk profile {have}; --chunk-profile {want} is another profile. The chunk profile of a store is fixed when the store is made.` |
 | M17 | The format number is 7 (a store of release v2.3.0). | `{store} was made by SliceFS v2.3.0 (store format 7, flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
 | M18 | `seed` with `--boundary-salt` on an existing store whose salt differs (also a store with no salt, and always for `random`). Nothing in the store changes. | `{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.` |
-| M19 | A mount (writable, read-only or of a snapshot) of a store whose root record fields are not prolly trees (a store of an interim build with flat maps). Nothing in the store changes (a mount with `--hash` records that hash in FORMAT before the store loads, as for any store). | `{store} was made by a development build of SliceFS (store format 8 with flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
+| M19 | A mount (writable or read-only) of a store whose root record fields are not prolly trees (a store of an interim build with flat maps). Nothing in the store changes (a mount with `--hash` records that hash in FORMAT before the store loads, as for any store). | `{store} was made by a development build of SliceFS (store format 8 with flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
 | M20 | `seed` into a directory whose `segments/` already holds a segment file (an existing store). The salt and profile checks (M18, M16) come first. Nothing in the store changes. | `{store} already holds a store (segments/ has data). seed makes a new store only: seed into a new directory.` |
 
 The values in the texts:
@@ -437,7 +433,7 @@ Other texts:
 
 - FORMAT is not UTF-8 text:
   `{store}/FORMAT is not UTF-8 text; it is not a SliceFS store header.`
-- `gc`, `rehash`, `snapshot create` or `snapshot switch` on a path with no
+- `gc` or `rehash` on a path with no
   `segments/` directory (the command makes nothing there; the text is in
   `content.rs`):
   `failed to load segments: store not found at {store}: no segments/ directory`

@@ -19,7 +19,7 @@ held whole in RAM.
 | Length of one name | 255 bytes | `NAME_MAX` in `crates/metadata/src/store.rs` |
 | Depth checked by a rename | 2^20 ancestor levels | `MAX_ANCESTOR_STEPS` in `crates/slicefs-cli/src/filesystem.rs` |
 | Live roots per store | 1 (one mount per store at a time) | mount lock |
-| Snapshots per store | no fixed limit; see "Snapshots" below | `crates/metadata/src/snapshot.rs` |
+| Refs per store (branches, tags, pins) | soft limit about 10,000; see "Roots and refs" below | `crates/metadata/src/registry.rs` |
 | Stores | no limit (each store is its own folder) | — |
 | Prolly tree entry (key and value) | 2,048 bytes | `MAX_ENTRY` in `crates/prolly/src/lib.rs` |
 | Prolly key | 1,024 bytes | `MAX_KEY` |
@@ -69,18 +69,18 @@ held whole in RAM.
   directory changed since that offset was given, an entry can be skipped or
   repeated. Memory stays bounded: one reply of names per open handle.
 
-## Roots and snapshots
+## Roots and refs
 
 - A store has one live root. One mount at a time can use a store.
-- Each snapshot is one more root, with a `u64` version number. A snapshot
-  costs one root record; the tree nodes are shared with the live root until
-  they change.
-- **Limit to note:** the snapshot list is held whole in RAM
-  (`Vec<SnapshotEntry>` in `crates/metadata/src/store.rs`) and is kept in the
-  write-log segments. Thousands of snapshots are no problem. Millions would
-  break the rule that no list grows without limit in RAM. A snapshot list as a
-  prolly tree is later work.
-- GC walks every snapshot root in full. With N snapshots the GC mark visits
+- A tag is a ref to a commit. A commit names its tree root, and trees
+  share nodes with each other until they change. No command makes a tag
+  yet, and none mounts one.
+- **Limit to note:** the ref registry is held whole in RAM
+  (`Registry` in `crates/metadata/src/registry.rs`). It is stored as one
+  record in each `RootUpdate` checkpoint of the write log. The soft limit is
+  about 10,000 refs. More refs would break the rule that no list grows
+  without limit in RAM. A registry as a prolly tree is later work.
+- GC gets its roots from the registry alone. With N refs the GC mark visits
   up to N times the node count of one tree; shared subtrees are not skipped
   yet (owner decision of Phase 26; skipping them is later work).
 - One namespace over many stores (a global root) does not exist yet.

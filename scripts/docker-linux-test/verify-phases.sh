@@ -24,19 +24,16 @@ umnt(){ # umnt <mountpoint>: unmount and require the daemon to exit
   bad "daemon-exit $1" "(wchan=$(cat /proc/$MP/wchan 2>/dev/null); after 10s; $(tail -2 $R/mount.log | tr '\n' ' '))"
   for i in $(seq 120); do kill -0 $MP 2>/dev/null || { echo "    daemon exited $((10 + i/2))s after unmount"; return; }; sleep 0.5; done
   kill -9 $MP; }
-cas(){ $B stats $1 2>/dev/null | awk -F': ' '/CAS bytes/{print $2}' | grep -oE '[0-9]+ bytes' | head -1 | cut -d' ' -f1; }
 
-echo "== Phase 03: read-only mount (seeded tree, snapshot mounted read-only)"
+echo "== Phase 03: mount of a seeded tree"
 mkdir -p $R/src/subdir; echo "Hello SliceFS" > $R/src/hello.txt; echo "Nested file" > $R/src/subdir/nested.txt
 head -c 65536 /dev/urandom > $R/src/random.bin; chmod 640 $R/src/hello.txt
-$B seed $R/s3 $R/src >/dev/null 2>&1 && $B snapshot create --name base $R/s3 >/dev/null 2>&1
-if mnt $R/s3 $R/m3 --snapshot base; then
+$B seed $R/s3 $R/src >/dev/null 2>&1
+if mnt $R/s3 $R/m3; then
   step ls 10 bash -c "ls -la $R/m3 | grep -q hello.txt && ls $R/m3/subdir | grep -q nested.txt"
   step cat 10 bash -c "[ \"\$(cat $R/m3/hello.txt)\" = 'Hello SliceFS' ] && [ \"\$(cat $R/m3/subdir/nested.txt)\" = 'Nested file' ]"
   step stat 10 bash -c "[ \"\$(stat -c '%F %s %a' $R/m3/hello.txt)\" = 'regular file 14 640' ]"
   step diff 10 diff -r $R/src $R/m3
-  if timeout 10 touch $R/m3/test 2>$R/err; then bad touch-erofs "(write succeeded)";
-  elif grep -q "Read-only file system" $R/err; then ok touch-erofs; else bad touch-erofs "($(cat $R/err))"; fi
   umnt $R/m3; ok unmount
 fi
 
@@ -239,15 +236,6 @@ PRE=()
 
 # POOL-03 (Phase 21): a request panic aborts the daemon; the remount replays the write log.
 bash "$(dirname "$0")/panic-replay.sh" "$B" || F=1
-
-echo "== Phase 06: two snapshots of the same state do not double-count storage"
-$B seed $R/s6 $R/src >/dev/null 2>&1
-mnt $R/s6 $R/m6 && { head -c 2000000 /dev/urandom > $R/m6/data.bin; umnt $R/m6; }
-C0=$(cas $R/s6); $B snapshot create --name a $R/s6 >/dev/null 2>&1; C1=$(cas $R/s6)
-$B snapshot create --name b $R/s6 >/dev/null 2>&1; C2=$(cas $R/s6)
-echo "    CAS bytes: before=$C0 snapA=$C1 snapB=$C2"
-if [ -n "$C0" ] && [ "$C0" = "$C1" ] && [ "$C1" = "$C2" ]; then ok no-double-count; else bad no-double-count; fi
-step snapshot-list 10 bash -c "$B snapshot list $R/s6 | grep -q ' a' && $B snapshot list $R/s6 | grep -q ' b'"
 
 echo "== Large copy (#20): 1 GiB in order and out of order, bounded daemon memory"
 T0=$SECONDS

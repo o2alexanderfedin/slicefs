@@ -51,7 +51,7 @@ request had, after name and permission checks passed):
 
 create, mknod, mkdir, symlink, link, unlink, rmdir, rename, setattr (all
 fields), setxattr, removexattr, write (ino, offset, bytes), and truncate as
-part of setattr. Plus the existing RootUpdate and Snapshot.
+part of setattr. Plus the existing RootUpdate and the registry records (RefPut, RefDel).
 
 Open and release are not logged: replay keeps one internal write handle per
 inode while it re-runs writes, and finalizes all of them at the end.
@@ -273,17 +273,10 @@ The parts:
    check of each folder.
 6. A clean unmount, `slicefs scrub` (exit 0 and `Status : clean`) and
    `slicefs stats`.
-7. The compare of each snapshot.
-8. An offline `slicefs gc`.
+7. An offline `slicefs gc`.
 
 The store and the models carry over from round to round. So later rounds
 run on a store that has been through earlier crashes.
-
-Snapshots: every CRASH_SNAP_EVERY rounds (default 5), the driver records
-the tree after a passing check and makes an offline snapshot after the gc.
-Every later round mounts each snapshot read-only and compares its tree
-with the record. Snapshots are not part of the live load, because
-`slicefs snapshot create` needs a store that is not mounted.
 
 The kill time of a round is random between 3 and 75 s (CRASH_KILL_MAX_MS
 sets the top). So some rounds crash after a timed commit (every 30 s) or
@@ -332,7 +325,7 @@ The VmHWM is read until the daemon exits, so the last commit at the
 unmount is counted. The cap is CRASH_CAP_MIB (default 512 MiB, the rule of
 `verify-phases.sh`). A cycle above the cap fails. If the last cycle is more
 than 10 % above the first, the log has a NOTE line (a leak sign). That
-does not fail the run. The soak has no offline gc and no snapshots; the
+does not fail the run. The soak has no offline gc; the
 online GC runs. It refuses CRASH_ONLY and CRASH_PLANT (exit status 2).
 
 ### How to run
@@ -355,10 +348,9 @@ The settings (environment variables) that `crash-host.sh` reads:
 | `CRASH_ROUNDS` | 50 | The rounds of the kill and the stop mode. |
 | `CRASH_ONLY` | - | Run round R alone, on a fresh store. |
 | `CRASH_PROCS` | 4 | The load processes. |
-| `CRASH_SNAP_EVERY` | 5 | A snapshot after every N rounds. |
 | `CRASH_RATE_KIB` | 1024 | The write rate of each process, in KiB per second. |
 | `CRASH_KILL_MAX_MS` | 75000 | Test control: the top of the kill time, in ms. Only for short smoke runs. |
-| `CRASH_PLANT` | - | Test control: `R` puts a file that no process made into round R; `snap<R>` changes a snapshot record in round R. The run must fail. |
+| `CRASH_PLANT` | - | Test control: `R` puts a file that no process made into round R. The run must fail. |
 | `CRASH_OUT` | `target/crash-out` | The host folder for the logs and the kept files. |
 | `CRASH_WORK_VOL` | `slicefs-crash-work` | The Docker volume (or a host folder) for the store and the journals. |
 | `SOAK_SECS` | 7200 | The soak: the run time in seconds. |
@@ -438,23 +430,22 @@ folder with the kept files:
   `store-crashed/` (the store before the remount; not in the soak),
   `store/` (the store after the check), `p<I>.journal`, `p<I>.model-in`,
   `p<I>.run.out`, `mount.log`, `check.out`, `scrub.out`, `stats.out`,
-  `gc.out`, `snap/` (the snapshot records), `load-ended` (the stop mode)
+  `gc.out`, `load-ended` (the stop mode)
   and `hwm.last` (the soak). Only the files that the round made are there.
 - `containers/r<R>.log`: the stop mode keeps the log of each round
   container.
 
 The run log:
 - The header: `crash-test mode= base_seed= rounds= only= procs= rate_kib=
-  kill_ms= snap_every= plant= build=release rev= code= dirty=`. The soak
+  kill_ms= plant= build=release rev= code= dirty=`. The soak
   header has `soak_secs=`, `cycle_secs=`, `cycles=` and `cap_mib=` in place
   of the round fields.
 - `env kernel= cpus= workers= commit_interval= gc_interval=` and
   `format:` (line 1 of the store FORMAT file).
 - A round line: `round <R>/<N> seed= kill_after_ms= ops= fsynced=
-  matched= commits= gcs= remount_s= scrub= stats= snapshots=<equal>/<made>
+  matched= commits= gcs= remount_s= scrub= stats=
   gc= store_mib= time= result=`. `matched=` gives k for each process,
   with `+m` when the first part of a write matched.
-- `snapshot <N> made after round <R>: ...` after each snapshot.
 - The soak: a `steps cycle=<C> ...` line with the step times in ms, a
   `cycle <C>/<n> ... vmhwm_mib= store_mib= ... result=` line, and at the
   end `vmhwm cycles=<v1,...> first= last= max= cap=`.
@@ -490,7 +481,7 @@ Phase 28 are in `.planning/phases/28-crash-and-soak-tests/runs/crash/`
 ## Open points from review (to resolve before code)
 
 1. The cut: one cut function on `SliceFsFilesystem` for every commit (timer,
-   GC start, unmount, snapshot). Handles with pending (RAM-only) bytes or
+   GC start, unmount). Handles with pending (RAM-only) bytes or
    with an overlay are not flushed under the gate: the cut records, per such
    inode, the LSN from which its write/truncate records must be replayed
    (idempotent in order), and segments are kept back to the lowest such LSN.
@@ -500,8 +491,8 @@ Phase 28 are in `.planning/phases/28-crash-and-soak-tests/runs/crash/`
    open file: later writes to it are skipped on replay. Append a record only
    after the apply succeeded; no logging during replay.
 3. Existing code that loses records: `compact_segment` keeps only RootUpdate
-   and Snapshot (offline `slicefs gc` runs it on every segment); every caller
-   of `load_store_from_segments` (gc, snapshot, stats, scrub) must replay
+   and the registry records (offline `slicefs gc` runs it on every segment); every caller
+   of `load_store_from_segments` (gc, stats, scrub) must replay
    first or refuse.
 4. Tests to add: differential (live state against replayed state, with times,
    over random sequences incl. two handles on one inode, O_TRUNC, unlink while
@@ -532,8 +523,8 @@ Next:
    handle into its manifest (settle pending, Streaming: ended clone; an
    overlay keeps its base and logs its extents again, see "Overlays"). The
    commit timer then needs `Weak<SliceFsFilesystem>`.
-4. Rotation at commit: RootUpdate + all snapshot records into a new segment,
-   sync, delete older segments (the log is one segment: root, snapshots,
+4. Rotation at commit: RootUpdate (with the registry checkpoint) into a new segment,
+   sync, delete older segments (the log is one segment: root, registry,
    ops). Then `compact_segment` never sees dead op records.
 5. Tests: differential (live state against replayed state), kill -9 with
    `--commit-interval 0` in the Linux harness, sync order, torn tail.
@@ -545,7 +536,7 @@ number of disk syncs is the same in all modes as before.
 
 - **per-op** (default): after each operation record, the writer flushes its
   buffer into the segment file (one `write()` into the kernel, no disk
-  sync). Root and snapshot records are synced at once. Thus a completed
+  sync). Root and registry records are synced at once. Thus a completed
   request survives a crash of the daemon (kill -9, panic, OOM kill). fsync,
   fsyncdir or a commit makes it survive a power loss.
 - **flush-on-fsync** and **periodic**: the records stay in RAM until fsync,
