@@ -307,13 +307,16 @@ pub fn spawn_online_gc_with(
                 }
                 rechecked = unchanged;
                 let t = Instant::now();
+                let _ = fs.take_gc_roots_at();
                 let (outcome, waited, ran) = with_heartbeat(&store.join(ACTIVE_FILE), || {
                     run_once(&fs, &store, full, shutdown.flag(), &free, caps)
                 });
                 history = history.after(ran);
                 last_took = t.elapsed().saturating_sub(waited);
-                last_root = fs.meta().current_root();
-                last_epoch = fs.meta().registry_epoch();
+                // The state when this GC took its roots, not after it: a
+                // change during the GC then counts as a change. A GC that
+                // took no roots leaves no state, and the next one runs.
+                (last_root, last_epoch) = fs.take_gc_roots_at().unwrap_or((None, 0));
                 drop(fs);
                 last = Instant::now();
                 eprintln!("[slicefs-gc] {outcome}");

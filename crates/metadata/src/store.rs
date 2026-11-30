@@ -1584,15 +1584,24 @@ impl DictMetadataStore {
     /// released, so no I/O runs under the lock. An error (a registry commit
     /// that is missing or does not decode) means no GC may run.
     pub fn gc_roots(&self) -> Result<crate::gc::GcRoots, MetaError> {
-        let (registry, head) = {
+        self.gc_roots_at().map(|(roots, _)| roots)
+    }
+
+    /// [`gc_roots`](Self::gc_roots) and the state they were taken at: the
+    /// head tree and the registry epoch, copied under the same lock as the
+    /// registry and the head. The online-GC skip compares a later state with
+    /// it, so a change after the roots were taken is never hidden.
+    pub fn gc_roots_at(&self) -> Result<(crate::gc::GcRoots, (Option<ObjectKey>, u64)), MetaError> {
+        let (registry, head, epoch) = {
             let r = self.refs.lock();
-            (r.registry.clone(), r.head)
+            (r.registry.clone(), r.head, r.epoch)
         };
         let mut io = self.reader();
         let mounted = head.as_ref().map(|(c, t)| (c, t));
-        registry
+        let roots = registry
             .gc_roots(mounted, &mut io)
-            .map_err(|e| MetaError::Corrupted(format!("GC roots: {e}")))
+            .map_err(|e| MetaError::Corrupted(format!("GC roots: {e}")))?;
+        Ok((roots, (head.map(|(_, t)| t), epoch)))
     }
 
     /// Commit and return the head commit key (CMT-02): when the tree did not

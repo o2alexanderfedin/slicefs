@@ -330,6 +330,29 @@ fn a_ref_change_is_not_hidden_by_the_skip() {
     assert!(pin_objects.iter().all(|id| cs.read(id).is_err()), "the pin file was not freed");
 }
 
+/// The skip state that a GC records is the state when it took its roots:
+/// a ref change after that, during the GC, ends the skip (review WR-06).
+#[test]
+fn a_ref_change_during_a_gc_is_not_hidden_by_the_skip() {
+    let (fx, fs) = build();
+    let (gc, boundary) = fs.gc_start().unwrap();
+    // The GC has its roots; the pin goes before its mark and sweep.
+    assert!(fs.meta().del_ref(&fx.pin).unwrap());
+    fs.gc_content(&gc, boundary, &AtomicBool::new(false)).unwrap().expect("not stopped");
+    let (last_root, last_epoch) = fs.take_gc_roots_at().expect("the GC took its roots");
+    assert!(
+        !online_gc::is_unchanged(
+            last_root,
+            last_epoch,
+            fs.meta().current_root(),
+            fs.meta().registry_epoch(),
+            fs.meta().has_uncommitted_changes(),
+        ),
+        "the pin went after the roots were taken: the next GC must run"
+    );
+    assert_eq!(fs.take_gc_roots_at(), None, "taken once");
+}
+
 /// File name and size of everything under `dir`.
 fn listing(dir: &Path) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();

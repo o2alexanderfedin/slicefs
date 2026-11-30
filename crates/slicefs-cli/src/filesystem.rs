@@ -1279,6 +1279,9 @@ pub struct SliceFsFilesystem {
     /// The flusher thread of a mount (`start_flusher`); `stop_flusher`
     /// takes it and joins it. `Rank::Short`.
     flusher_thread: sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The head tree and the registry epoch when the last online GC took
+    /// its roots (see `take_gc_roots_at`). `Rank::Short`, a leaf.
+    gc_roots_at: sync::Mutex<Option<(Option<ObjectKey>, u64)>>,
 }
 
 impl SliceFsFilesystem {
@@ -1338,7 +1341,15 @@ impl SliceFsFilesystem {
             shut_down: AtomicBool::new(false),
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
             flusher_thread: sync::Mutex::new(Rank::Short, None),
+            gc_roots_at: sync::Mutex::new(Rank::Short, None),
         }
+    }
+
+    /// The head tree and the registry epoch when the last online GC took its
+    /// roots, once (`None` after that, or if no GC took roots since). The
+    /// GC thread records them for its skip (`online_gc::is_unchanged`).
+    pub fn take_gc_roots_at(&self) -> Option<(Option<ObjectKey>, u64)> {
+        self.gc_roots_at.lock().take()
     }
 
     /// Count a write request (for the GC pacing).
@@ -2445,8 +2456,11 @@ impl SliceFsFilesystem {
         }
         // The roots come from the registry and the head, nowhere else
         // (GC-01). A registry commit that cannot be read stops the GC.
-        let roots = match self.meta.gc_roots() {
-            Ok(r) => r,
+        let roots = match self.meta.gc_roots_at() {
+            Ok((r, at)) => {
+                *self.gc_roots_at.lock() = Some(at);
+                r
+            }
             Err(e) => {
                 self.content.gc_abort();
                 return Err((false, format!("GC start: registry roots: {e}")));
