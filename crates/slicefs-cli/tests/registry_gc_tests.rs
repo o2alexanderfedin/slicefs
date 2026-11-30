@@ -381,7 +381,9 @@ fn a_bad_registry_refuses_every_reader() {
 #[test]
 fn a_ref_whose_commit_is_gone_stops_the_gc_and_deletes_nothing() {
     let (fx, fs) = build();
-    // A ref on a commit that no object holds.
+    close_fs(fs);
+    // A ref on a commit that no object holds. `put_ref` refuses it, so a
+    // root record that holds it is written (as damage or an old build would).
     let ghost = RefEntry {
         id: ref_id(8),
         kind: RefKind::Tag,
@@ -390,7 +392,17 @@ fn a_ref_whose_commit_is_gone_stops_the_gc_and_deletes_nothing() {
         parent: None,
         props: BTreeMap::new(),
     };
-    fs.meta().put_ref(ghost).unwrap();
+    let segs = fx.store.join("segments");
+    let state = scan_store(&segs).unwrap();
+    let head = state.head.unwrap();
+    let mut registry = state.registry;
+    registry.apply_put(ghost);
+    let root = RootState { owner: head.owner, commit: head.commit, root: head.root, registry: registry.encode_checkpoint() };
+    let id = next_segment(&fx.store);
+    let mut w = SegmentWriter::new(&segs.join(format!("segment-{id:06}.seg")), id).unwrap();
+    w.write_entry(&SegmentEntry::RootUpdate(root)).unwrap();
+    w.close().unwrap();
+    let fs = open_fs(&fx.store);
     let objects = fs.content().stats().objects;
     let e = fs.gc_online(&AtomicBool::new(false)).unwrap_err();
     assert!(e.contains("registry roots") && e.contains(&ref_id(8).to_string()), "{e}");

@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
+use metadata::commit::{write_commit, Commit};
 use metadata::registry::{RefEntry, RefId, RefKind, Registry};
 use metadata::segment::{
     frame_record, scan_store, SegmentEntry, SegmentError, SegmentReader, SegmentWriter, RootState,
@@ -258,16 +259,37 @@ fn change(meta: &DictMetadataStore, name: &str) {
     meta.link(1, name, ino).unwrap();
 }
 
+/// A commit object in the store of `meta` for ref `n` (the same key for the
+/// same `n`): a ref target must be a commit.
+fn commit_for(meta: &DictMetadataStore, n: u8) -> ObjectKey {
+    let c = Commit { tree: ObjectKey::example(n as u32), parents: vec![], time: n as u64, node: [n; 16], message: None };
+    write_commit(&mut *meta.io().lock().unwrap(), &c)
+}
+
+/// `entry(n)` with a target that is a commit of `meta`.
+fn live(meta: &DictMetadataStore, n: u8) -> RefEntry {
+    RefEntry { target: commit_for(meta, n), ..entry(n) }
+}
+
+/// `registry(ns)` of `live` entries.
+fn live_registry(meta: &DictMetadataStore, ns: &[u8]) -> Registry {
+    let mut r = Registry::new();
+    for &n in ns {
+        r.apply_put(live(meta, n));
+    }
+    r
+}
+
 #[test]
 fn put_ref_is_on_disk_when_it_returns() {
     for config in [WalConfig::PerOp, WalConfig::FlushOnFsync, WalConfig::Periodic { interval_secs: 0 }, WalConfig::NoWal] {
         let dir = TempDir::new().unwrap();
         let meta = live_store(&dir, config.clone());
-        meta.put_ref(entry(1)).unwrap();
+        meta.put_ref(live(&meta, 1)).unwrap();
         // No flush_wal, no commit, no shutdown.
-        assert_eq!(scan_store(&segs(&dir)).unwrap().registry, registry(&[1]), "{config:?}");
+        assert_eq!(scan_store(&segs(&dir)).unwrap().registry, live_registry(&meta, &[1]), "{config:?}");
         assert!(meta.del_ref(&id(1)).unwrap());
-        assert_eq!(scan_store(&segs(&dir)).unwrap().registry, registry(&[]), "{config:?}");
+        assert_eq!(scan_store(&segs(&dir)).unwrap().registry, live_registry(&meta, &[]), "{config:?}");
     }
 }
 
@@ -275,11 +297,11 @@ fn put_ref_is_on_disk_when_it_returns() {
 fn del_ref_says_whether_the_ref_was_there() {
     let dir = TempDir::new().unwrap();
     let meta = live_store(&dir, WalConfig::PerOp);
-    meta.put_ref(entry(1)).unwrap();
+    meta.put_ref(live(&meta, 1)).unwrap();
     assert!(meta.del_ref(&id(1)).unwrap());
     assert!(!meta.del_ref(&id(1)).unwrap());
     assert!(!meta.del_ref(&id(2)).unwrap());
-    assert_eq!(meta.registry(), registry(&[]));
+    assert_eq!(meta.registry(), live_registry(&meta, &[]));
 }
 
 #[test]
@@ -287,7 +309,7 @@ fn registry_epoch_grows_on_every_change() {
     let dir = TempDir::new().unwrap();
     let meta = live_store(&dir, WalConfig::PerOp);
     let e0 = meta.registry_epoch();
-    meta.put_ref(entry(1)).unwrap();
+    meta.put_ref(live(&meta, 1)).unwrap();
     assert_eq!(meta.registry_epoch(), e0 + 1);
     meta.del_ref(&id(1)).unwrap();
     assert_eq!(meta.registry_epoch(), e0 + 2);
@@ -299,8 +321,8 @@ fn registry_epoch_grows_on_every_change() {
 fn a_store_with_no_write_log_keeps_the_change_in_memory() {
     let dir = TempDir::new().unwrap();
     let meta = DictMetadataStore::new(Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap())));
-    meta.put_ref(entry(1)).unwrap();
-    assert_eq!(meta.registry(), registry(&[1]));
+    meta.put_ref(live(&meta, 1)).unwrap();
+    assert_eq!(meta.registry(), live_registry(&meta, &[1]));
 }
 
 /// A strategy whose append of a request record fails; it writes nothing.
@@ -329,12 +351,12 @@ fn a_failed_write_log_refuses_ref_changes() {
     let dir = TempDir::new().unwrap();
     let mut meta = DictMetadataStore::new(Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap())));
     meta.set_wal(Box::new(FailOps));
-    meta.put_ref(entry(1)).unwrap();
+    meta.put_ref(live(&meta, 1)).unwrap();
     let epoch = meta.registry_epoch();
     meta.log_op(b"lost".to_vec());
-    assert!(meta.put_ref(entry(2)).is_err(), "put_ref after a failed append");
+    assert!(meta.put_ref(live(&meta, 2)).is_err(), "put_ref after a failed append");
     assert!(meta.del_ref(&id(1)).is_err(), "del_ref after a failed append");
-    assert_eq!(meta.registry(), registry(&[1]), "nothing changed");
+    assert_eq!(meta.registry(), live_registry(&meta, &[1]), "nothing changed");
     assert_eq!(meta.registry_epoch(), epoch);
 }
 
@@ -362,8 +384,8 @@ fn a_failed_registry_write_changes_nothing_and_marks_the_log_failed() {
     let mut meta = DictMetadataStore::new(Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap())));
     meta.set_wal(Box::new(FailDurable));
     let epoch = meta.registry_epoch();
-    assert!(meta.put_ref(entry(1)).is_err());
-    assert_eq!(meta.registry(), registry(&[]));
+    assert!(meta.put_ref(live(&meta, 1)).is_err());
+    assert_eq!(meta.registry(), live_registry(&meta, &[]));
     assert_eq!(meta.registry_epoch(), epoch);
     assert!(meta.flush_wal().is_err(), "the log is failed until the next commit");
 }
@@ -373,11 +395,12 @@ fn a_ref_change_waits_for_a_running_commit() {
     let dir = TempDir::new().unwrap();
     let meta = live_store(&dir, WalConfig::PerOp);
     change(&meta, "a");
+    let tag = live(&meta, 1);
     let prepared = meta.begin_commit().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::scope(|sc| {
         sc.spawn(|| {
-            meta.put_ref(entry(1)).unwrap();
+            meta.put_ref(tag).unwrap();
             tx.send(()).unwrap();
         });
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err(), "put_ref must wait for the commit");
@@ -385,7 +408,7 @@ fn a_ref_change_waits_for_a_running_commit() {
         rx.recv_timeout(Duration::from_secs(10)).expect("put_ref after the commit");
     });
     // The ref came after the root: it is a ref record, and the registry has it.
-    assert_eq!(scan_store(&segs(&dir)).unwrap().registry, registry(&[1]));
+    assert_eq!(scan_store(&segs(&dir)).unwrap().registry, live_registry(&meta, &[1]));
 }
 
 fn owner_id() -> RefId {
@@ -442,7 +465,7 @@ fn a_commit_stopped_at_any_point_keeps_head_and_registry_together() {
         change(&meta, "a");
         meta.commit().unwrap();
         let head1 = meta.head_commit().unwrap();
-        meta.put_ref(entry(1)).unwrap();
+        meta.put_ref(live(&meta, 1)).unwrap();
         change(&meta, "b");
         meta.test_fail_next_commit_at(fault);
         assert!(meta.commit().is_err(), "{fault:?}: the commit fails");
@@ -468,10 +491,10 @@ fn a_commit_under_no_wal_is_found_by_a_scan() {
     change(&meta, "a");
     meta.commit().unwrap();
     let head = meta.head_commit().unwrap();
-    meta.put_ref(entry(1)).unwrap();
+    meta.put_ref(live(&meta, 1)).unwrap();
     let st = scan_store(&segs(&dir)).unwrap();
     assert_eq!(st.head.unwrap().commit, head);
-    assert_eq!(st.registry, registry(&[1]));
+    assert_eq!(st.registry, live_registry(&meta, &[1]));
 }
 
 // --- guards of the owner ref and the default ref (review WR-01) --------------
@@ -524,5 +547,23 @@ fn the_default_ref_cannot_be_deleted() {
 
     assert!(matches!(meta.del_ref(&id(1)), Err(RefChangeError::DefaultRef(i)) if i == id(1)));
     assert_eq!(meta.registry(), reg, "nothing changed");
+    assert_eq!(meta.registry_epoch(), epoch);
+}
+
+// --- a ref target is a commit (review WR-02) ---------------------------------
+
+#[test]
+fn put_ref_refuses_a_target_that_is_not_a_commit() {
+    let dir = TempDir::new().unwrap();
+    let meta = live_store(&dir, WalConfig::PerOp);
+    change(&meta, "a");
+    meta.commit().unwrap();
+    let epoch = meta.registry_epoch();
+    // A key with no object, and a root record (an object that is not a commit).
+    for target in [ObjectKey::example(4242), meta.current_root().unwrap()] {
+        let e = RefEntry { target, ..entry(1) };
+        assert!(matches!(meta.put_ref(e), Err(RefChangeError::NotACommit { .. })), "{target:?}");
+    }
+    assert!(scan_store(&segs(&dir)).unwrap().registry.is_empty(), "no record was written");
     assert_eq!(meta.registry_epoch(), epoch);
 }

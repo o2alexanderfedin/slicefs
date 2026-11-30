@@ -53,7 +53,7 @@ use crate::store_io::{NodeRead, NodeReader, NodeWrite, NodeWriter};
 use chunk_store::ChunkStore;
 use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, MetadataStore};
 
-use crate::commit::{Commit, write_commit};
+use crate::commit::{Commit, read_commit, write_commit};
 use crate::registry::{RefEntry, RefId, RefKind, Registry};
 use crate::segment::RootState;
 use crate::store_io::StoreIo;
@@ -397,6 +397,9 @@ pub enum RefChangeError {
     /// The default ref is not deleted.
     #[error("registry change refused: ref {0} is the default ref")]
     DefaultRef(RefId),
+    /// A ref target must be a commit object that the store holds (D3).
+    #[error("registry change refused: ref {id}: target {target} is not a commit: {reason}", target = target.to_hex())]
+    NotACommit { id: RefId, target: ObjectKey, reason: String },
     /// An entry over the limits, or a write-log error.
     #[error(transparent)]
     Store(#[from] MetaError),
@@ -1452,12 +1455,19 @@ impl DictMetadataStore {
     /// changes, when the write log is marked failed or the entry does not fit
     /// the checkpoint. With no write log the change is in memory only.
     ///
-    /// The owner ref may only be put at the head commit (`OwnerRef`).
+    /// The owner ref may only be put at the head commit (`OwnerRef`). The
+    /// target must be a commit object of the store (`NotACommit`).
     ///
     /// Never call this (or `del_ref`) from inside a commit: `commit_lock` is
     /// `Rank::Rename` and a second take panics in debug builds.
     pub fn put_ref(&self, entry: RefEntry) -> Result<(), RefChangeError> {
         entry.validate().map_err(|e| MetaError::Corrupted(format!("registry change refused: {e}")))?;
+        // A commit object never changes, so it is read before the lock.
+        read_commit(&mut self.reader(), &entry.target).map_err(|e| RefChangeError::NotACommit {
+            id: entry.id,
+            target: entry.target,
+            reason: e.to_string(),
+        })?;
         let record = WalEntry::RefPut(entry.encode());
         let _serial = self.commit_lock.lock();
         {
