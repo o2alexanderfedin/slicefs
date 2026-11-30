@@ -22,11 +22,9 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use fuser::{mount, Config, MountOption, SessionACL};
-use metadata::gc::background::spawn_background_gc;
 use metadata::mount_lock::{acquire_mount_lock, MountLock, MountLockError};
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::{StoreIo, NODE_CACHE_BYTES};
@@ -423,8 +421,6 @@ pub struct Started {
     /// The online GC thread (`None`: not started) and its stop flag.
     online_gc: Option<std::thread::JoinHandle<()>>,
     online_gc_shutdown: Arc<crate::stop::StopSignal>,
-    /// The segment GC thread (`None`: not started).
-    segment_gc: Option<metadata::gc::background::GcHandle>,
     /// The commit timer thread (`None`: not started) and its stop flag.
     commit_timer: Option<std::thread::JoinHandle<()>>,
     commit_shutdown: Arc<crate::stop::StopSignal>,
@@ -585,17 +581,6 @@ pub fn start(
         )
     });
 
-    // Spawn background GC thread.
-    // The GC thread holds a Weak<DictMetadataStore> so it exits automatically when
-    // the filesystem is dropped. We also use an explicit shutdown flag to stop it
-    // gracefully before the MountLock drops.
-    let weak_meta = Arc::downgrade(fs.meta());
-    let segments_dir = store_path.join("segments");
-    let gc_shutdown = Arc::new(AtomicBool::new(false));
-    let segment_gc = access.is_read_write().then(|| {
-        spawn_background_gc(weak_meta, segments_dir, Duration::from_secs(60), 1000, Arc::clone(&gc_shutdown))
-    });
-
     // Commit metadata periodically, so a crash does not lose everything since mount (#18).
     let commit_shutdown = crate::stop::StopSignal::new();
     let commit_timer = (access.is_read_write() && args.commit_interval_secs > 0).then(|| {
@@ -614,7 +599,6 @@ pub fn start(
         flusher_fs,
         online_gc,
         online_gc_shutdown,
-        segment_gc,
         commit_timer,
         commit_shutdown,
         lock: mount_lock,
@@ -624,7 +608,7 @@ pub fn start(
 
 impl Started {
     /// Stop what [`start`] started, in this order: the flusher, the online
-    /// GC, the commit timer, the segment GC; then drop the file system,
+    /// GC, the commit timer; then drop the file system,
     /// then the mount lock (its drop removes `mount.lock`) and, last, the
     /// store lock, so no other mount or offline command starts before all
     /// of this ended. Run it after
@@ -637,7 +621,6 @@ impl Started {
             flusher_fs,
             online_gc,
             online_gc_shutdown,
-            segment_gc,
             commit_timer,
             commit_shutdown,
             lock,
@@ -656,9 +639,6 @@ impl Started {
         commit_shutdown.stop();
         if let Some(h) = commit_timer {
             let _ = h.join();
-        }
-        if let Some(gc) = segment_gc {
-            gc.shutdown();
         }
         drop(fs);
         // mount.lock and the store lock go last.
@@ -1440,7 +1420,7 @@ mod tests {
         assert_eq!(s.access, ro_access(), "the access is read-only, by the test flag");
         assert!(s.config.mount_options.contains(&MountOption::RO), "the mount options have RO");
         // Record now, assert after the tree checks.
-        let threads = [s.flusher_fs.is_some(), s.online_gc.is_some(), s.segment_gc.is_some(), s.commit_timer.is_some()];
+        let threads = [s.flusher_fs.is_some(), s.online_gc.is_some(), s.commit_timer.is_some()];
         let lock = s.lock.is_some();
         let mut got = Vec::new();
         read_all(&s.fs, 1, "", &mut got);
@@ -1452,7 +1432,7 @@ mod tests {
         s.stop();
         let t2 = tree(&store);
         assert!(t2 == t0, "destroy and stop changed the store tree:\n{}", diff(&t0, &t2));
-        assert_eq!(threads, [false; 4], "no thread started (flusher, online GC, segment GC, commit timer)");
+        assert_eq!(threads, [false; 3], "no thread started (flusher, online GC, commit timer)");
         assert!(!lock, "no mount lock held");
     }
 

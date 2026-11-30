@@ -29,7 +29,7 @@
 //! 3. Marks every object in the chunk store (`packs/`) that the current
 //!    root and the snapshot roots reach: metadata nodes and file content.
 //!    Deletes, compacts or punches the packs (#25).
-//! 4. Compacts the segment files and prints statistics.
+//! 4. Prints statistics.
 //!
 //! On a mounted store, the mount's GC thread does the work.
 
@@ -39,7 +39,7 @@ use std::sync::Arc;
 use chunk_store::{ChunkStore, NoPacer};
 use slicefs_traits::key::ObjectKey;
 
-use metadata::gc::{live_objects_exact, GarbageCollector};
+use metadata::gc::live_objects_exact;
 use metadata::segment::load_store_from_segments;
 
 /// Bytes of all files under `path`: (apparent size, allocated on disk).
@@ -190,24 +190,20 @@ pub fn gc_report(store_path: &Path, full: bool) -> Result<String, Box<dyn std::e
 
     // Step 3: Mark and sweep the stored objects. A failed mark (missing
     // object, bad record) stops here, before anything is deleted.
-    let mut io = crate::content::store_io(store_path)?;
+    let io = crate::content::store_io(store_path)?;
     let cs = std::sync::Arc::clone(io.store());
     let content = gc_on_open_store(&cs, &roots, full)?;
     cs.close()?;
 
-    let gc = GarbageCollector::new(segs_dir);
-    let stats = gc.run_gc(&mut io, &roots)
-        .map_err(|e| format!("GC failed: {}", e))?;
     drop(io);
     drop(cs);
 
     // Step 4: Report statistics.
     Ok(format!(
-        "GC{}: {}\n{}\nGC complete: scanned {} entries, removed {}, compacted {} segments",
+        "GC{}: {}\n{}",
         if full { " (full)" } else { "" },
         stats_line(&content),
         usage_line(before, store_usage(store_path)),
-        stats.entries_scanned, stats.entries_removed, stats.segments_compacted
     ))
 }
 

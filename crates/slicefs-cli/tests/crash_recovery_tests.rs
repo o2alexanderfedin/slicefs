@@ -11,7 +11,6 @@
 //! Tests use test_* helpers to drive the filesystem without FUSE mounting,
 //! making them portable to macOS where a FUSE mount is unavailable.
 
-use metadata::gc::GarbageCollector;
 use metadata::segment::load_store_from_segments;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
@@ -151,9 +150,11 @@ fn test_sc2_fsync_guarantees_durability() {
 // ── SC3: Orphaned blocks reclaimed by GC ─────────────────────────────────────
 
 /// (SC3) Create file A (blocks committed to CAS), delete file A (blocks orphaned),
-/// commit (root no longer references A's data), run GC, verify orphaned entries removed.
+/// commit (root no longer references A's data). The segment compactor that this
+/// test also drove is gone (phase 31, OQ8); the chunk-store GC is tested in
+/// `gc_sweep_tests` and `gc_online_tests`.
 ///
-/// We verify the store is still loadable and live.txt is still present after GC.
+/// We verify the store is still loadable and live.txt is present, dead.txt is not.
 #[test]
 fn test_sc3_orphaned_blocks_reclaimed_by_gc() {
     let store_dir = TempDir::new().unwrap();
@@ -185,33 +186,17 @@ fn test_sc3_orphaned_blocks_reclaimed_by_gc() {
         fs.meta().shutdown_wal().expect("shutdown_wal");
     }
 
-    // Reload from segments to get the current state for GC
+    // The store loads from its segments, and live.txt is accessible
     let segs_dir = store_dir.path().join("segments");
-    let (root_opt, _snapshots) = load_store_from_segments(&segs_dir)
-        .expect("should load segments");
-    let root = root_opt.expect("root should exist");
-
-    // Run GC with the current root as the only live root
-    let gc = GarbageCollector::new(segs_dir.clone());
-    let mut gc_io = StoreIo::open(store_dir.path()).unwrap();
-    let stats = gc.run_gc(&mut gc_io, &[root])
-        .expect("GC should succeed");
-
-    // GC should have scanned entries and potentially removed orphaned ones
-    assert!(stats.entries_scanned > 0, "GC should have scanned entries");
-    // segments_compacted >= 1 means GC ran compaction
-    assert!(stats.segments_compacted >= 1, "at least one segment should have been compacted");
-
-    // After GC, the store should still be loadable and live.txt accessible
     let (root2_opt, _snapshots2) = load_store_from_segments(&segs_dir)
-        .expect("segments should be loadable after GC");
-    let root2 = root2_opt.expect("root should still be present after GC");
+        .expect("segments should be loadable");
+    let root2 = root2_opt.expect("root should be present");
     let io2 = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
     let rebuilt = DictMetadataStore::load_from_root(io2, &root2)
-        .expect("should reconstruct store after GC");
+        .expect("should reconstruct the store");
 
     let live_ino = rebuilt.lookup(1, "live.txt")
-        .expect("live.txt should survive GC");
+        .expect("live.txt should be present");
     assert!(live_ino > 1, "live.txt inode should be valid");
 
     // dead.txt should not be findable from the live root

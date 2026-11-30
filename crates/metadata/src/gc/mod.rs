@@ -11,11 +11,7 @@
 //! - `OnlineGc`: the mark on a mounted store
 //! - [`scrub_objects`]: the verify pass of `slicefs scrub`, on the walk of
 //!   the mark
-//! - `GarbageCollector`: compacts the metadata segment files
 
-pub mod background;
-
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -25,8 +21,6 @@ use slicefs_traits::metadata::MetaError;
 
 use crate::store::{for_each_referenced, for_each_referenced_lenient, referenced_estimate, Ref};
 use crate::store_io::{to_id, NodeReader};
-
-use crate::segment::compaction::{compact_segment, SegmentError};
 
 /// The GC mark: every chunk-store object that the metadata roots
 /// `meta_roots` (the current root and each snapshot) reach, through their
@@ -527,92 +521,6 @@ impl OnlineGc {
     pub fn live_exact_paced(&self, stop: &AtomicBool, pacer: &dyn GcPacer) -> Result<Option<ExactMark>, MetaError> {
         live_objects_exact_paced(&self.cs, &self.meta_roots, &self.file_roots, stop, pacer)
     }
-}
-
-/// Statistics returned by a GC run.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GcStats {
-    pub entries_scanned: usize,
-    pub entries_removed: usize,
-    pub segments_compacted: usize,
-}
-
-/// Error type for GC operations.
-#[derive(Debug, thiserror::Error)]
-pub enum GcError {
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("Segment error: {0}")]
-    Segment(#[from] SegmentError),
-}
-
-/// GC engine: collects the live set and compacts closed segment files.
-pub struct GarbageCollector {
-    segments_dir: PathBuf,
-}
-
-impl GarbageCollector {
-    pub fn new(segments_dir: PathBuf) -> Self {
-        GarbageCollector { segments_dir }
-    }
-
-    /// Compact all `.seg` files using only root anchors (no in-memory Dictionary needed).
-    ///
-    /// Used by the background GC thread. Segment compaction keeps all
-    /// `RootUpdate` and `SnapshotRecord` entries; the chunk store has its own
-    /// online GC (`gc::OnlineGc`).
-    pub fn run_gc_roots_only(&self, _roots: &[ObjectKey]) -> Result<GcStats, GcError> {
-        self.run_gc_inner()
-    }
-
-    /// Compact all `.seg` files in `segments_dir`. Same as `run_gc_roots_only`;
-    /// the stored objects are swept by `ChunkStore::gc_finish`.
-    pub fn run_gc(
-        &self,
-        io: &mut impl crate::store_io::NodeRead,
-        roots: &[ObjectKey],
-    ) -> Result<GcStats, GcError> {
-        let _ = (io, roots);
-        self.run_gc_inner()
-    }
-
-    fn run_gc_inner(&self) -> Result<GcStats, GcError> {
-        let mut stats = GcStats::default();
-
-        // Enumerate all .seg files in segments_dir
-        let entries = match std::fs::read_dir(&self.segments_dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(stats),
-            Err(e) => return Err(GcError::Io(e)),
-        };
-
-        let seg_paths: Vec<_> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("seg"))
-            .collect();
-
-        for seg_path in seg_paths {
-            // Determine output segment id from filename (e.g. "segment-007.seg" → 7)
-            // For compaction, use a temp directory and then replace.
-            let seg_id = parse_segment_id(&seg_path).unwrap_or(0);
-            let compact_id = seg_id + 100_000; // temp id for compacted output
-
-            let result = compact_segment(&seg_path, &self.segments_dir, compact_id)?;
-            stats.entries_scanned += result.entries_kept + result.entries_removed;
-            stats.entries_removed += result.entries_removed;
-            stats.segments_compacted += 1;
-        }
-
-        Ok(stats)
-    }
-}
-
-/// Parse segment ID from filename pattern "segment-NNN.seg".
-fn parse_segment_id(path: &std::path::Path) -> Option<u64> {
-    let stem = path.file_stem()?.to_str()?;
-    let suffix = stem.strip_prefix("segment-")?;
-    suffix.parse().ok()
 }
 
 #[cfg(test)]

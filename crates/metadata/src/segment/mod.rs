@@ -30,7 +30,6 @@
 
 pub mod writer;
 pub mod reader;
-pub mod compaction;
 pub mod switch;
 
 pub use writer::SegmentWriter;
