@@ -2,7 +2,7 @@
 use metadata::registry::RefId;
 use metadata::segment::RootState;
 use metadata::segment::{SegmentEntry, SegmentReader};
-use metadata::wal::{NoWal, PerOpWal, FlushOnFsyncWal, PeriodicWal, WalEntry, WalStrategy};
+use metadata::wal::{create_wal, WalConfig, NoWal, PerOpWal, FlushOnFsyncWal, PeriodicWal, WalEntry, WalStrategy};
 use slicefs_traits::key::ObjectKey;
 use tempfile::TempDir;
 
@@ -151,4 +151,68 @@ fn test_periodic_wal_shutdown_flushes_entries() {
 
     let entries: Vec<SegmentEntry> = SegmentReader::open(&path).unwrap().collect();
     assert_eq!(entries.len(), 2);
+}
+
+// --- log_durable and the no-wal strategy through create_wal ------------------
+
+fn ref_entry(n: u8) -> metadata::registry::RefEntry {
+    metadata::registry::RefEntry {
+        id: RefId::new_v7(1_000 + n as u64, [n; 10]),
+        kind: metadata::registry::RefKind::Branch,
+        target: make_key(n as u32),
+        created_at: n as u64,
+        parent: None,
+        props: Default::default(),
+    }
+}
+
+fn four_configs() -> [(&'static str, WalConfig); 4] {
+    [
+        ("per-op", WalConfig::PerOp),
+        ("flush-on-fsync", WalConfig::FlushOnFsync),
+        ("periodic", WalConfig::Periodic { interval_secs: 0 }),
+        ("no-wal", WalConfig::NoWal),
+    ]
+}
+
+/// REG-02 / D1: under every strategy, a RefPut and a RefDel are in the file,
+/// seen by a second reader, as soon as `log_durable` returns: no flush, no
+/// shutdown.
+#[test]
+fn log_durable_reaches_the_file_under_every_config() {
+    for (name, config) in four_configs() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+        let wal = create_wal(config, dir.path(), 1).unwrap();
+        let put = WalEntry::RefPut(ref_entry(1).encode());
+        wal.log_durable(&put).unwrap();
+        wal.log_durable(&WalEntry::RefDel(ref_entry(1).id)).unwrap();
+        let path = dir.path().join("segments").join("segment-000001.seg");
+        let got: Vec<SegmentEntry> = SegmentReader::open(&path).unwrap().collect();
+        assert!(
+            matches!(got.as_slice(), [SegmentEntry::RefPut(b), SegmentEntry::RefDel(id)]
+                if *b == ref_entry(1).encode() && *id == ref_entry(1).id),
+            "{name}: got {} records",
+            got.len()
+        );
+    }
+}
+
+/// The no-wal strategy drops Op records and still writes a root segment on
+/// a cut and install_root.
+#[test]
+fn no_wal_drops_ops_and_keeps_roots() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+    let wal = create_wal(WalConfig::NoWal, dir.path(), 1).unwrap();
+    wal.log_mutation(&WalEntry::Op { bytes: vec![1, 2, 3] }).unwrap();
+    wal.flush_and_sync().unwrap();
+    let first = dir.path().join("segments").join("segment-000001.seg");
+    assert_eq!(SegmentReader::open(&first).unwrap().count(), 0, "no Op record is queued");
+    let cut = wal.cut().unwrap().unwrap();
+    let seed = [WalEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(123), make_key(7)))];
+    wal.install_root(&cut, &seed).unwrap();
+    let root_seg = dir.path().join("segments").join(format!("segment-{:06}.seg", cut.root_id));
+    let got: Vec<SegmentEntry> = SegmentReader::open(&root_seg).unwrap().collect();
+    assert!(matches!(got.as_slice(), [SegmentEntry::RootUpdate(_)]));
 }

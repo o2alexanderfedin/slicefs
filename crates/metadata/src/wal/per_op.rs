@@ -54,6 +54,8 @@ pub struct PerOpWal {
     loc: Mutex<(std::path::PathBuf, u64)>,
     /// Segments before the last cut that are not synced yet (#108).
     behind: Mutex<Behind>,
+    /// `append` of an `Op` record queues nothing (the no-wal strategy).
+    drop_ops: bool,
     #[cfg(test)]
     park: super::Parker,
     /// Test fault hook: the Cut record write of the next cut fails.
@@ -64,6 +66,17 @@ pub struct PerOpWal {
 impl PerOpWal {
     /// Create a new `PerOpWal` writing to `path` with the given `segment_id`.
     pub fn new(path: &Path, segment_id: u64) -> io::Result<Self> {
+        Self::build(path, segment_id, false)
+    }
+
+    /// As `new`, but `append` of an `Op` record queues nothing: no request
+    /// log. Every other record is written as `PerOpWal` does, so roots, cuts
+    /// and ref records still reach the segment (`--wal no-wal`).
+    pub fn without_ops(path: &Path, segment_id: u64) -> io::Result<Self> {
+        Self::build(path, segment_id, true)
+    }
+
+    fn build(path: &Path, segment_id: u64, drop_ops: bool) -> io::Result<Self> {
         let writer = SegmentWriter::new(path, segment_id)?;
         Ok(PerOpWal {
             writer: Mutex::new(Rank::Store, writer).timed(Site::WalWriter),
@@ -72,6 +85,7 @@ impl PerOpWal {
             failed: AtomicBool::new(false),
             loc: Mutex::new(Rank::Store, (path.to_path_buf(), segment_id)),
             behind: Mutex::new(Rank::Store, Behind::default()),
+            drop_ops,
             #[cfg(test)]
             park: super::Parker::default(),
             #[cfg(test)]
@@ -175,6 +189,9 @@ impl PerOpWal {
 
 impl WalStrategy for PerOpWal {
     fn append(&self, entry: &WalEntry) -> Result<Lsn, WalError> {
+        if self.drop_ops && matches!(entry, WalEntry::Op { .. }) {
+            return Ok(Lsn(0));
+        }
         // The copy of the record is made before the lock.
         let record = wal_entry_to_segment(entry);
         let mut q = self.queue.lock();
@@ -292,6 +309,8 @@ pub(crate) fn wal_entry_to_segment(entry: &WalEntry) -> SegmentEntry {
     match entry {
         WalEntry::RootUpdate(state) => SegmentEntry::RootUpdate(state.clone()),
         WalEntry::Op { bytes } => SegmentEntry::Op { bytes: bytes.clone() },
+        WalEntry::RefPut(bytes) => SegmentEntry::RefPut(bytes.clone()),
+        WalEntry::RefDel(id) => SegmentEntry::RefDel(*id),
         WalEntry::Snapshot { version, root, created_at, name } => SegmentEntry::SnapshotRecord {
             version: *version,
             root: *root,
@@ -700,5 +719,46 @@ mod tests {
         meta.flush_wal().unwrap();
         let (_, _, ops) = crate::segment::load_store_with_log(&dir.path().join("segments")).unwrap();
         assert_eq!(ops, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+    }
+
+
+    fn ref_puts_in(path: &std::path::Path) -> usize {
+        SegmentReader::open(path)
+            .map(|r| r.filter(|e| matches!(e, SegmentEntry::RefPut(_))).count())
+            .unwrap_or(0)
+    }
+
+    /// D1: a RefPut is in the file, read by a second reader, and synced when
+    /// `log_durable` returns, with no flush or shutdown.
+    #[test]
+    fn log_durable_syncs_a_ref_put() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.seg");
+        let wal = PerOpWal::new(&path, 1).unwrap();
+        let syncs = wal.writer.lock().disk_syncs();
+        wal.log_durable(&super::super::test_ref_put(1)).unwrap();
+        assert_eq!(ref_puts_in(&path), 1);
+        assert!(wal.writer.lock().disk_syncs() > syncs, "the record must be synced");
+    }
+
+    /// No-wal: an Op record queues nothing; a ref record is written and
+    /// synced; a cut and install_root write a root segment.
+    #[test]
+    fn without_ops_drops_ops_and_keeps_ref_records_and_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = |id: u64| dir.path().join(format!("segment-{id:06}.seg"));
+        let wal = PerOpWal::without_ops(&seg(1), 1).unwrap();
+        wal.log_mutation(&op(1, 0)).unwrap();
+        wal.flush_and_sync().unwrap();
+        assert!(ops_in(&seg(1)).is_empty(), "an Op record must queue nothing");
+        let syncs = wal.writer.lock().disk_syncs();
+        wal.log_durable(&super::super::test_ref_put(2)).unwrap();
+        assert_eq!(ref_puts_in(&seg(1)), 1);
+        assert!(wal.writer.lock().disk_syncs() > syncs, "the ref record must be synced");
+        let cut = wal.cut().unwrap().unwrap();
+        let root = crate::segment::RootState::empty_registry(crate::registry::RefId::NIL, slicefs_traits::key::ObjectKey::example(4), slicefs_traits::key::ObjectKey::example(5));
+        wal.install_root(&cut, &[WalEntry::RootUpdate(root)]).unwrap();
+        let got: Vec<SegmentEntry> = SegmentReader::open(&seg(cut.root_id)).unwrap().collect();
+        assert!(matches!(got.as_slice(), [SegmentEntry::RootUpdate(_)]), "the root segment is written");
     }
 }

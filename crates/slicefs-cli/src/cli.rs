@@ -65,7 +65,8 @@ pub enum Cmd {
         /// - flush-on-fsync: keep up to 4 MiB of records in RAM; write them to
         ///   the log at fsync, at a commit, or when they pass 4 MiB
         /// - periodic: as flush-on-fsync, and also sync the log every 5 s
-        /// - no-wal: no write-ahead log (testing only; data loss on crash)
+        /// - no-wal: no request log; commits and ref changes are still written
+        ///   and synced, requests since the last commit are lost on a crash
         ///
         /// After a crash with no fsync, flush-on-fsync and periodic can lose up
         /// to the last 4 MiB of records, and a file can come back shorter: a

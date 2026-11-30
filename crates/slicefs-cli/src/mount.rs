@@ -159,6 +159,9 @@ pub fn load_store_with(
     std::fs::create_dir_all(&segs_dir)?;
     let wal = create_wal(wal_config, store_path, next_segment_id)
         .map_err(|e| format!("failed to create WAL: {}", e))?;
+    // The new segment file is created above; sync the directory once, so that
+    // the first RefPut of this mount, which lands in it, survives a power loss.
+    std::fs::File::open(&segs_dir)?.sync_all()?;
     meta.set_wal(wal);
 
     Ok((meta, io, WriteLocks { mount: mount_lock, store: store_lock }))

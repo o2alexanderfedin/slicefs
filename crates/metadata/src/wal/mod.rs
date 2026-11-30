@@ -8,13 +8,21 @@
 //! | PerOp        | Each completed request                 | After fsync or commit      |
 //! | FlushOnFsync | All but at most the last 4 MiB of records | After fsync or commit   |
 //! | Periodic     | As FlushOnFsync                        | After fsync, commit, timer |
-//! | NoWal        | None (testing only)                    | None                       |
+//! | NoWal        | Roots and ref records only             | Roots and ref records only |
 //!
 //! PerOp writes each operation record into the segment file at once (one
 //! `write()`, no disk sync). FlushOnFsync and Periodic hold records in RAM,
 //! at most `BUFFER_CAP_BYTES`; past it they write them with no sync. After a
 //! crash with no fsync, these two modes can bring back a file as a correct
 //! first part of its data (#98).
+//!
+//! `WalConfig::NoWal` is `PerOpWal::without_ops`: it drops request (`Op`)
+//! records and writes and syncs everything else (roots, snapshots, ref
+//! records). The `NoWal` unit struct writes nothing; it is for in-memory
+//! tests.
+//!
+//! Registry records (`RefPut`, `RefDel`) go through `WalStrategy::log_durable`
+//! under every strategy: they are synced before the call returns.
 
 pub mod no_wal;
 pub mod per_op;
@@ -51,6 +59,11 @@ pub enum WalEntry {
     /// Not synced on its own: `flush_and_sync` (fsync, commit) makes it
     /// survive a power loss. PerOp writes it into the file at once.
     Op { bytes: Vec<u8> },
+    /// A ref was put: the bytes of a `RefEntry` (`RefEntry::encode`). Logged
+    /// with [`WalStrategy::log_durable`], never as a request.
+    RefPut(Vec<u8>),
+    /// A ref was deleted. Logged with [`WalStrategy::log_durable`].
+    RefDel(crate::registry::RefId),
 }
 
 /// Errors returned by WAL operations.
@@ -72,7 +85,9 @@ pub enum WalConfig {
     /// As `FlushOnFsync`, and a timer also syncs every `interval_secs`
     /// (0: no timer).
     Periodic { interval_secs: u64 },
-    /// No-op WAL (testing / in-memory only).
+    /// No request log: request (`Op`) records are dropped, so requests since
+    /// the last commit are lost on a crash. Roots, snapshots and ref records
+    /// are still written and synced (`PerOpWal::without_ops`).
     NoWal,
 }
 
@@ -103,6 +118,15 @@ pub trait WalStrategy: Send + Sync {
     fn log_mutation(&self, entry: &WalEntry) -> Result<(), WalError> {
         let lsn = self.append(entry)?;
         self.write_out(lsn)
+    }
+    /// Record a registry change and return only after it is synced to disk
+    /// (D1): `append`, `write_out` of that record, then `flush_and_sync`. The
+    /// first error is returned. For registry records (`RefPut`, `RefDel`)
+    /// only, never for `Op` records: it costs a disk sync per call.
+    fn log_durable(&self, entry: &WalEntry) -> Result<(), WalError> {
+        let lsn = self.append(entry)?;
+        self.write_out(lsn)?;
+        self.flush_and_sync()
     }
     /// Flush all buffered mutations to disk and call `sync_all`. Holds no
     /// lock of the log across a disk sync.
@@ -430,8 +454,22 @@ pub fn create_wal(
             let wal = PeriodicWal::with_interval(&seg_path, segment_id, interval)?;
             Ok(Box::new(wal))
         }
-        WalConfig::NoWal => Ok(Box::new(NoWal)),
+        WalConfig::NoWal => Ok(Box::new(PerOpWal::without_ops(&seg_path, segment_id)?)),
     }
+}
+
+/// A `RefPut` record for tests: ref `n`.
+#[cfg(test)]
+pub(crate) fn test_ref_put(n: u8) -> WalEntry {
+    let entry = crate::registry::RefEntry {
+        id: crate::registry::RefId::new_v7(1_000 + n as u64, [n; 10]),
+        kind: crate::registry::RefKind::Branch,
+        target: ObjectKey::example(n as u32),
+        created_at: n as u64,
+        parent: None,
+        props: Default::default(),
+    };
+    WalEntry::RefPut(entry.encode())
 }
 
 #[cfg(test)]
@@ -567,5 +605,52 @@ mod tests {
                 t.join().unwrap();
             }
         }
+    }
+
+
+    /// A strategy whose append or sync fails, to see that `log_durable`
+    /// returns the error (T-31-12).
+    struct Failing {
+        fail_append: bool,
+    }
+
+    impl WalStrategy for Failing {
+        fn append(&self, _: &WalEntry) -> Result<Lsn, WalError> {
+            if self.fail_append {
+                return Err(WalError::Io(std::io::Error::other("append failed")));
+            }
+            Ok(Lsn(1))
+        }
+        fn write_out(&self, _: Lsn) -> Result<(), WalError> {
+            Ok(())
+        }
+        fn flush_and_sync(&self) -> Result<(), WalError> {
+            Err(WalError::Io(std::io::Error::other("sync failed")))
+        }
+        fn shutdown(&self) -> Result<(), WalError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn log_durable_returns_the_error_of_a_failing_append_or_sync() {
+        let e = Failing { fail_append: true }.log_durable(&test_ref_put(1)).unwrap_err();
+        assert!(e.to_string().contains("append failed"), "{e}");
+        let e = Failing { fail_append: false }.log_durable(&test_ref_put(1)).unwrap_err();
+        assert!(e.to_string().contains("sync failed"), "{e}");
+    }
+
+    /// `create_wal(NoWal)` writes a segment: a root reaches the file.
+    #[test]
+    fn create_wal_no_wal_writes_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+        let wal = create_wal(WalConfig::NoWal, dir.path(), 1).unwrap();
+        wal.log_mutation(&op(1)).unwrap();
+        let root = ObjectKey::example(3);
+        wal.log_mutation(&WalEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(106), root))).unwrap();
+        wal.flush_and_sync().unwrap();
+        let got = entries(&seg(&dir.path().join("segments"), 1));
+        assert!(matches!(got.as_slice(), [SegmentEntry::RootUpdate(_)]), "got {} entries", got.len());
     }
 }

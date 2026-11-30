@@ -1,4 +1,6 @@
-//! No-op WAL strategy — for testing or purely in-memory usage.
+//! No-op WAL strategy, for unit tests and in-memory use only. `--wal no-wal`
+//! does not use it: that is `PerOpWal::without_ops`, which still writes roots
+//! and ref records.
 
 use super::{Lsn, WalEntry, WalError, WalStrategy};
 

@@ -39,8 +39,9 @@ The default log mode is `per-op` (`slicefs mount --wal-strategy`).
   example, a large write can come back with only its first part.
 - With `flush-on-fsync` or `periodic`, a file can come back shorter than
   it was written: a correct first part of the data.
-- `--wal-strategy no-wal` has no write log. Use it only for tests: a crash
-  loses data.
+- `--wal-strategy no-wal` has no request log: commits and ref changes are
+  still written and synced, but the requests since the last commit are lost
+  on a crash. Use it only for tests.
 
 ### What replay does at mount
 
