@@ -70,8 +70,8 @@ impl ObjectKey {
             return None;
         }
         let mut key = [0u8; KEY_BYTES];
-        for (byte, pair) in key.iter_mut().zip(b.chunks_exact(2)) {
-            *byte = hex_digit(pair[0])? << 4 | hex_digit(pair[1])?;
+        for (i, byte) in key.iter_mut().enumerate() {
+            *byte = hex_digit(b[2 * i])? << 4 | hex_digit(b[2 * i + 1])?;
         }
         Some(ObjectKey(key))
     }
