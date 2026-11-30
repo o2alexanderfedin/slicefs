@@ -396,3 +396,58 @@ fn the_free_path_never_walks() {
     store.put_ref(tag_entry(a, 3)).expect("a ref at a named target");
     assert_eq!(calls.load(Ordering::SeqCst), 0, "the free path ran no verify");
 }
+
+/// Set the verify hook of `store` to run `f` with the number of the call (0
+/// first) on every call.
+fn hook_each(store: &Arc<DictMetadataStore>, f: impl Fn(usize) + Send + Sync + 'static) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    store.test_set_ref_verify_hook(Some(Arc::new(move || f(calls.fetch_add(1, Ordering::SeqCst)))));
+}
+
+/// Review WR-03: a GC that begins and ends during each of the two verifies
+/// refuses the ref at the retry limit. No GC runs then, so the error says
+/// that the GC state changed during the verify (retry later), not that a GC
+/// is running; it still names the ref.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn a_gc_during_each_verify_refuses_the_ref_with_a_changed_state_error() {
+    let (dir, cs, store, a) = shared_head_moved_off_a();
+    let (len, epoch, files) = (store.registry().len(), store.registry_epoch(), segments_listing(dir.path()));
+    let hcs = Arc::clone(&cs);
+    hook_each(&store, move |_| {
+        hcs.gc_begin_full().unwrap();
+        hcs.gc_abort();
+    });
+
+    let entry = tag_entry(a, 8);
+    let id = entry.id;
+    let err = store.put_ref(entry).unwrap_err();
+    store.test_set_ref_verify_hook(None);
+    assert!(!cs.gc_state().active, "no GC runs");
+    assert!(matches!(&err, RefChangeError::GcChangedDuringVerify { id: got, .. } if *got == id), "{err:?}");
+    let text = err.to_string();
+    assert!(text.contains(&id.to_string()) && text.contains("(t8)"), "the error names the ref: {text}");
+    assert!(!text.contains("is running"), "no GC runs, the text must not say one does: {text}");
+    assert!(text.contains("changed during the verify") && text.contains("retry"), "{text}");
+    assert_eq!((store.registry().len(), store.registry_epoch(), segments_listing(dir.path())), (len, epoch, files));
+}
+
+/// At the retry limit a GC that is still running gives `GcRunning`.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn a_gc_still_running_at_the_retry_limit_is_gc_running() {
+    let (_dir, cs, store, a) = shared_head_moved_off_a();
+    let hcs = Arc::clone(&cs);
+    hook_each(&store, move |n| {
+        hcs.gc_begin_full().unwrap();
+        if n == 0 {
+            hcs.gc_abort();
+        }
+    });
+
+    let err = store.put_ref(tag_entry(a, 8)).unwrap_err();
+    store.test_set_ref_verify_hook(None);
+    assert!(cs.gc_state().active);
+    assert!(matches!(err, RefChangeError::GcRunning { .. }), "{err:?}");
+    cs.gc_abort();
+}

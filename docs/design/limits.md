@@ -99,7 +99,9 @@ held whole in RAM.
   that is made between parts is rooted too.
 - A ref made from a raw commit hash is verified first (its commit and the
   whole state it names must read). It is refused while a GC runs
-  (`GcRunning`; retry after the GC). A target that is not whole is refused
+  (`GcRunning`; retry after the GC). If a GC began during each of its two
+  verifies and none runs at the end, it is refused with
+  `GcChangedDuringVerify` (retry later). A target that is not whole is refused
   (`TargetUnresolved`). A ref to the head or to a commit that a ref already
   names is made as before.
 - `GcRoots::push_commit` is quadratic in the number of distinct commits:

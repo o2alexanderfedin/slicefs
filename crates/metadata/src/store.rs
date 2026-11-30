@@ -443,6 +443,16 @@ pub enum RefChangeError {
         target = target.to_hex()
     )]
     GcRunning { id: RefId, name: Option<String>, target: ObjectKey },
+    /// A GC began (and maybe ended) during each of the verifies of a
+    /// raw-hash target, so `put_ref` gave up at its retry limit. No GC runs
+    /// now (else the error is `GcRunning`). Nothing changes; retry later
+    /// (review WR-03, phase 32).
+    #[error(
+        "registry change refused: ref {id}{name}: the GC state changed during the verify of target {target} (a GC began or ran); retry later",
+        name = name_suffix(name),
+        target = target.to_hex()
+    )]
+    GcChangedDuringVerify { id: RefId, name: Option<String>, target: ObjectKey },
     /// The store has no write log: the change would live in memory only.
     #[error("registry change refused: this store has no write log")]
     NoWriteLog,
@@ -1530,7 +1540,10 @@ impl DictMetadataStore {
     /// objects are roots of the GC, or were put during it. Any other target (a
     /// raw commit hash) is refused with `GcRunning`: the GC took its roots
     /// before this ref, and a sweep may delete part of the commit's state.
-    /// The check runs under `commit_lock`; retry after the GC.
+    /// The check runs under `commit_lock`; retry after the GC. Such a target
+    /// is verified with no lock and published only if no GC began meanwhile;
+    /// if a GC began during each of two verifies and none runs now, the
+    /// error is `GcChangedDuringVerify` (retry later).
     ///
     /// Never call this (or `del_ref`) from inside a commit: `commit_lock` is
     /// `Rank::Rename` and a second take panics in debug builds.
@@ -1552,7 +1565,8 @@ impl DictMetadataStore {
         // `commit_cut` of that GC, which takes `commit_lock`; so a recheck
         // under `commit_lock` that sees the same state either publishes
         // before the capture of that GC or sees the GC. A changed state
-        // gives one more verify, then `GcRunning`.
+        // gives one more verify, then `GcRunning` (a GC runs) or
+        // `GcChangedDuringVerify` (none runs now).
         let gc_running = || RefChangeError::GcRunning { id: entry.id, name: name.clone(), target: entry.target };
         let mut verified: Option<chunk_store::GcState> = None;
         let mut verifies = 0u8;
@@ -1587,7 +1601,12 @@ impl DictMetadataStore {
                 }
             }
             if verifies == 2 {
-                return Err(gc_running());
+                // The retry limit. Say what happened: a GC still runs, or
+                // the state changed during the verify and no GC runs now.
+                if self.cs.gc_state().active {
+                    return Err(gc_running());
+                }
+                return Err(RefChangeError::GcChangedDuringVerify { id: entry.id, name: name.clone(), target: entry.target });
             }
             let s0 = self.cs.gc_state();
             if s0.active {
