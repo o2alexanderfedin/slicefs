@@ -134,8 +134,9 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   `slicefs snapshot delete` need a store that is not mounted.
 - The list of snapshots is held whole in RAM. The design note says that
   thousands of snapshots are no problem. No test measures this.
-- `slicefs snapshot delete` removes a snapshot record. The next GC frees
-  the objects that only that snapshot used. A store has one writable root;
+- `slicefs snapshot delete` removes a snapshot record. The next
+  `slicefs gc --full` frees the objects that only that snapshot used (a
+  normal GC frees most of them). A store has one writable root;
   more roots per store are a design only
   ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
 

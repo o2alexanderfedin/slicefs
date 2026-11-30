@@ -260,7 +260,7 @@ The parts:
   `ops=` and `fsynced=` fields of the round line also skip a cut record.
   A clean check refuses a cut record (exit status 2).
 - The branch of the first part of a write is seen in live rounds: in the
-  50-round runs of 2026-11-29 on GitHub, one round of the kill mode and
+  50-round runs of 2026-11-29 on GitHub, two rounds of the kill mode and
   two rounds of the stop mode matched a `+m` value in `matched=`.
 
 ### A round
@@ -464,20 +464,24 @@ The run log:
 
 CI uploads `CRASH_OUT` as an artifact of each job. The accepted logs of
 Phase 28 are in `.planning/phases/28-crash-and-soak-tests/runs/crash/`
-(plan 28-06 makes them).
+(the 50-round kill and stop runs) and `runs/soak/` (the 2-hour soak).
 
 ### When it runs
 
 - By hand, with the commands above.
 - `.github/workflows/crash.yml` runs the kill and the stop mode (50 rounds
-  each) on a push to `main` or to a branch named `ci/<anything>`, but not
-  for a change of only `.planning/` or Markdown files.
+  each) on a push to `main` or to a branch named `ci/<anything>`. There is
+  no path filter: a push that only creates a `ci/` branch also starts a
+  run.
+- A push to a branch named `ci/soak/<anything>` runs only the soak
+  (2 hours, a random seed).
 - Each night it runs both modes on `develop`. GitHub runs a schedule only
   from the copy of the workflow on `main`, and that copy checks out
-  `develop`.
+  `develop`. Until a release puts `crash.yml` on `main`, there is no
+  nightly run and no "Run workflow" button.
 - By hand in Actions ("Run workflow"): the mode (both, kill, stop or soak),
   the rounds (1 to 50), the seed and the soak hours (1 to 5).
-- Not on PRs. The soak runs only by hand.
+- Not on PRs. The soak runs only by hand or from a `ci/soak/` branch.
 - The CI jobs build the daemon and `crash_load` in a step before the test,
   so the 600 s wait of the stop mode does not include a cold build. The
   step limits of 60 s come from a host with 32 CPUs; a CI runner is

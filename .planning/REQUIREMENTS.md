@@ -80,7 +80,7 @@ Deferred by the owner on 2026-11-28: no current users. These stay open for a lat
 | CRSH-02 | Phase 28 | Complete (50-round kill and stop runs pass on GitHub, 2026-11-29; logs in phase 28 runs/crash/) |
 | CRSH-03 | Phase 28 | Complete: 2-hour soak PASS, 12 cycles, VmHWM 68-88 MiB (cap 512), CI run 46304713880, rev 24406c5, `dirty=no` |
 | CRSH-04 | Phase 28 | Complete |
-| SCRB-01 | Phase 29 | Complete (scrub's own state is bounded; the whole-process peak still grows with one pack's .idx decode at store open, #207 item 3, see docs/research/gc-memory.md) |
+| SCRB-01 | Phase 29 | Complete (scrub's own state is bounded; after the windowed `.idx` read of PR #222 the whole-process rule of #210 passes too: anon 21.1 MiB at 30k, 27.7 MiB at 300k, see docs/research/gc-memory.md) |
 | SCRB-02 | Phase 29 | Complete |
 | SCRB-03 | Phase 29 | Complete |
 | SCRB-04 | Phase 29 | Complete |

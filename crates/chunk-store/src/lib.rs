@@ -899,7 +899,7 @@ struct Active {
 impl Active {
     /// `spill`: the temp folder of the store and the records of the sort
     /// buffer (see [`IdxEntries`]).
-    fn new(num: u64, file: Box<dyn PackFile>, len: u64, entries: Vec<(ObjectId, Loc)>, dirty: bool, spill: Option<(&Path, usize)>) -> Result<Self> {
+    fn new(num: u64, file: Box<dyn PackFile>, len: u64, entries: Vec<(ObjectId, Loc)>, dirty: bool, spill: Option<(&Path, usize, Option<FreeSpaceFn>)>) -> Result<Self> {
         let sync = file.sync_handle();
         let writer = file.writer();
         let entries = IdxEntries::new(spill, entries)?;
@@ -917,10 +917,17 @@ enum IdxEntries {
 }
 
 impl IdxEntries {
-    fn new(spill: Option<(&Path, usize)>, entries: Vec<(ObjectId, Loc)>) -> Result<Self> {
-        let Some((dir, chunk_records)) = spill else { return Ok(IdxEntries::Ram(entries)) };
+    fn new(spill: Option<(&Path, usize, Option<FreeSpaceFn>)>, entries: Vec<(ObjectId, Loc)>) -> Result<Self> {
+        let Some((dir, chunk_records, free)) = spill else { return Ok(IdxEntries::Ram(entries)) };
         let cfg = extsort::SortCfg { chunk_records, fan_in: extsort::MERGE_FAN_IN };
-        let mut e = IdxEntries::Sorted { sorter: extsort::Sorter::new(Arc::new(extsort::TmpDir::new(dir)?), "idx", cfg), n: 0 };
+        let mut sorter = extsort::Sorter::new(Arc::new(extsort::TmpDir::new(dir)?), "idx", cfg);
+        if let Some(f) = free {
+            // Each temp file write first checks the free space (as for a GC
+            // sorter): a full disk gives a clear `StorageFull` error.
+            let d = dir.to_path_buf();
+            sorter = sorter.with_space_check(Arc::new(move |need| space_check(f, &d, need)));
+        }
+        let mut e = IdxEntries::Sorted { sorter, n: 0 };
         for (id, l) in entries {
             e.push(id, l)?;
         }
@@ -1011,7 +1018,8 @@ struct Inner {
     /// [`IdxEntries`]); `None`: they stay in RAM.
     /// With the records of the sort buffer (the bytes of
     /// `Options::gc_sort_chunk_ids` IDs).
-    idx_spill: Option<(PathBuf, usize)>,
+    /// The free-space test of the GC sorters is used too.
+    idx_spill: Option<(PathBuf, usize, Option<FreeSpaceFn>)>,
 }
 
 /// A slow step that `put` does without the store lock before its append
@@ -1747,7 +1755,7 @@ impl ChunkStore {
             creating: None,
             flushing: None,
             idx_spill: match (&opts.idx_tmp_dir, opts.read_only) {
-                (Some(d), false) => Some((d.clone(), (opts.gc_sort_chunk_ids.max(1) * ID_LEN / IDX_ENTRY).max(1))),
+                (Some(d), false) => Some((d.clone(), (opts.gc_sort_chunk_ids.max(1) * ID_LEN / IDX_ENTRY).max(1), opts.gc_free_space)),
                 _ => None,
             },
         };
@@ -1839,7 +1847,7 @@ impl ChunkStore {
                 if let Some((file, len)) = active {
                     // The pack keeps all its entries (for its `.idx` at seal);
                     // only the memtable skips those below the hwm.
-                    inner.active = Some(Active::new(num, file, len, entries, false, inner.idx_spill.as_ref().map(|(d, n)| (d.as_path(), *n)))?);
+                    inner.active = Some(Active::new(num, file, len, entries, false, inner.idx_spill.as_ref().map(|(d, n, f)| (d.as_path(), *n, *f)))?);
                     continue;
                 }
             }
@@ -2141,7 +2149,7 @@ impl ChunkStore {
         if inner.active.is_some() {
             return Ok(Some(file));
         }
-        inner.active = Some(Active::new(num, file, PACK_HEADER as u64, Vec::new(), true, inner.idx_spill.as_ref().map(|(d, n)| (d.as_path(), *n)))?);
+        inner.active = Some(Active::new(num, file, PACK_HEADER as u64, Vec::new(), true, inner.idx_spill.as_ref().map(|(d, n, f)| (d.as_path(), *n, *f)))?);
         inner.stats.packs += 1;
         inner.dir_dirty = true;
         inner.created += 1;
@@ -2223,7 +2231,7 @@ impl ChunkStore {
             inner.next_pack += 1;
             let mut file = self.io.create(num)?;
             file.write_at(&pack_header(num), 0)?;
-            inner.active = Some(Active::new(num, file, PACK_HEADER as u64, Vec::new(), true, inner.idx_spill.as_ref().map(|(d, n)| (d.as_path(), *n)))?);
+            inner.active = Some(Active::new(num, file, PACK_HEADER as u64, Vec::new(), true, inner.idx_spill.as_ref().map(|(d, n, f)| (d.as_path(), *n, *f)))?);
             inner.stats.packs += 1;
             inner.dir_dirty = true;
             inner.created += 1;

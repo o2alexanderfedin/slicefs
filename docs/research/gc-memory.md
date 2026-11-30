@@ -288,8 +288,9 @@ for the sort.
 
 ### Not done
 
-- `.idx` decode in windows (item 3 of the sketch): not done (see above),
-  so #207 is only partly done; keep it open or split this part out.
+- `.idx` decode in windows (item 3 of the sketch): done later, see "After
+  the `.idx` read in windows" and "The writer and the full GC with no
+  per-pack list" below.
 - A `ChunkStore` opened with `open_with` and the default options has no
   `gc_tmp_dir`, so every GC on it (now also a normal GC) fails; no caller
   in the tree does this.
