@@ -2,9 +2,9 @@
 //! root records) in the chunk store, next to the file content.
 //!
 //! A node is stored like a file: FastCDC chunks under a manifest tree
-//! (`chunk_store::file`). So a big map that changes in a few places between
-//! commits stores only the changed chunks again. The node key is the
-//! `ObjectId` of the manifest root, as a `ObjectKey`.
+//! (`chunk_store::file`). A prolly tree node is small, so it is often one
+//! chunk, and a commit stores only the changed nodes of each map. The node
+//! key is the `ObjectId` of the manifest root, as a `ObjectKey`.
 //!
 //! The metadata and the file content share one `ChunkStore`: a commit syncs
 //! its active pack once, then logs the root.

@@ -110,13 +110,19 @@ live set. The leaves give the values they refer to: the manifests of
 `manifest_data` and the content they list, and the spilled values of
 `xattr_data`. These keys go to an external sorter (a key that many roots
 give is expanded once), and each sorted key is then expanded to its
-objects. The leaf keys of `refcounts` are not live references. Every root is walked in full:
-N distinct trees cost up to N times the node count of one tree. Many refs
+objects. The leaf keys of `refcounts` are not live references. Many refs
 on one commit give one root. A commit's parents are never read, so the
-length of the history does not add to the cost. This cost is accepted;
-skipping shared subtrees is later work.
+length of the history does not add to the cost.
 
-Measured in plan 26-11 (debug build, macOS):
+Since Phase 32 the mark keeps a visited set of tree nodes (`Seen` in
+`crates/metadata/src/gc/mod.rs`), with a cap of 262,144 entries. A node that an
+earlier root of the same mark has walked is skipped before it is read. So
+roots that share most of their trees cost one walk plus their changed
+paths (`tag_roots_share_walked_subtrees` pins this rule). Past the cap,
+the cost grows toward one walk per root. The caps and the measured times
+are in `docs/design/limits.md`, "Roots and refs".
+
+Measured in plan 26-11, before the visited set (debug build, macOS):
 
 | Measure | Value |
 |---------|-------|
@@ -125,10 +131,9 @@ Measured in plan 26-11 (debug build, macOS):
 | Peak heap of a full mark, 50,000 files | 2,086,967 bytes |
 | Peak heap of a full mark, 200,000 files | 2,641,095 bytes |
 
-The walk of 4 roots visits 4 x the nodes of one root, although they have
-only 6 more distinct nodes (`tag_roots_cost_one_walk_each` pins the same
-rule for two roots). This
-full walk per root is the accepted limit. The peak heap is measured with
+The walk of 4 roots visited 4 x the nodes of one root, although they have
+only 6 more distinct nodes. The visited set of Phase 32 removed this full
+walk per root. The peak heap is measured with
 sort chunks of 4,096 keys, so the keys of both stores spill to temp files
 (`gc_prolly_memory_tests`): 4 x the map adds about 0.55 MB, not the map.
 

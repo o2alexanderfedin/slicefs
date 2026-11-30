@@ -1,5 +1,5 @@
 //! Directory entries: one entry per name in the `dir_data` prolly tree
-//! (store format 8).
+//! (store format 9).
 //!
 //! - **Key:** the directory inode number (8 bytes, big endian), then the
 //!   name bytes (UTF-8, 1 to 255 bytes, so a key is at most 263 bytes). The
