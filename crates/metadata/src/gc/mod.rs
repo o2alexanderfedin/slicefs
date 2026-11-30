@@ -84,15 +84,41 @@ pub fn live_objects_exact_paced(
     Ok(done.then_some(live))
 }
 
+/// More keys that one more root adds to the sorter, in the estimate of the
+/// temp space ([`temp_keys`]). An estimate from the tree shape, not a
+/// measurement: with leaves in the visited set ([`Seen`]), a root that shares
+/// a state with another walks only its changed path, so the sorter gets about
+/// the entries of one changed manifest leaf per changed path (about 190
+/// entries, two keys each), with slack.
+const EXTRA_ROOT_KEYS: u64 = 1 << 12;
+
+/// The keys the mark gives to its sorter, from the estimate of each root
+/// (`referenced_estimate`) and the number of file roots: the largest root
+/// whole, plus [`EXTRA_ROOT_KEYS`] for each other root, and never more than
+/// the sum of the estimates. Saturating.
+fn temp_keys(estimates: impl IntoIterator<Item = u64>, file_roots: u64) -> u64 {
+    let (mut sum, mut largest, mut roots) = (0u64, 0u64, 0u64);
+    for e in estimates {
+        sum = sum.saturating_add(e);
+        largest = largest.max(e);
+        roots += 1;
+    }
+    let shared = largest.saturating_add(EXTRA_ROOT_KEYS.saturating_mul(roots.saturating_sub(1)));
+    file_roots.saturating_add(sum.min(shared))
+}
+
 /// Before the walk of a mark: error (an I/O error of kind `StorageFull`,
 /// nothing deleted) if the temp files of the mark may not fit on the file
 /// system of the store (`ChunkStore::gc_temp_space_check`). The estimate:
-/// the keys of each root (`referenced_estimate`) at `KEY_BYTES` each, twice
+/// the keys of the roots ([`temp_keys`]: the largest root whole and a fixed
+/// amount for each other root, because the visited set walks shared subtrees
+/// once) at `KEY_BYTES` each, twice
 /// (the last merge has its inputs and its output), and for a full GC
 /// (`exact`) the IDs of the exact mark at `ID_LEN` each, twice. A sort that
 /// fits in RAM (`ChunkStore::gc_sort_chunk_records`) needs nothing. The
-/// estimate can be low (a file with many extents); each write of a temp
-/// file checks the space again, so the mark stops before the disk is full.
+/// estimate can be low (a file with many extents, roots that share little);
+/// each write of a temp file checks the space again, so the mark stops
+/// before the disk is full.
 fn check_temp_space(
     cs: &Arc<ChunkStore>,
     meta_roots: &[ObjectKey],
@@ -100,10 +126,8 @@ fn check_temp_space(
     exact: bool,
 ) -> Result<(), MetaError> {
     let mut io = NodeReader(Arc::clone(cs));
-    let mut keys = file_roots.len() as u64;
-    for root in meta_roots {
-        keys = keys.saturating_add(referenced_estimate(&mut io, root)?);
-    }
+    let estimates = meta_roots.iter().map(|root| referenced_estimate(&mut io, root)).collect::<Result<Vec<_>, _>>()?;
+    let keys = temp_keys(estimates, file_roots.len() as u64);
     let ram = cs.gc_sort_chunk_records() as u64;
     let objects = cs.stats().objects;
     let mut need = 0u64;
@@ -1198,6 +1222,33 @@ mod tests {
         let walk_keys: Vec<_> = finds.iter().filter_map(|f| if let ScrubFind::Walk { key, .. } = f { Some(*key) } else { None }).collect();
         assert!(walk_keys.contains(&a), "a Walk find for the first root: {finds:?}");
         assert!(walk_keys.contains(&b), "a Walk find for the second root: {finds:?}");
+    }
+
+    #[test]
+    fn temp_keys_of_one_root_is_the_file_roots_and_its_estimate() {
+        assert_eq!(temp_keys([1_000], 3), 1_003);
+        assert_eq!(temp_keys([], 5), 5);
+    }
+
+    #[test]
+    fn temp_keys_of_many_roots_is_the_largest_and_a_fixed_amount_for_each_other() {
+        assert_eq!(temp_keys(vec![2_100_000; 100], 0), 2_100_000 + 99 * EXTRA_ROOT_KEYS);
+        assert_eq!(temp_keys(vec![2_100_000; 10_000], 7), 7 + 2_100_000 + 9_999 * EXTRA_ROOT_KEYS);
+        // The largest root is the one counted whole.
+        assert_eq!(temp_keys([1_000_000, 2_100_000, 1_000_000], 0), 2_100_000 + 2 * EXTRA_ROOT_KEYS);
+        assert_eq!(temp_keys([10, 2_100_000, 20], 0), 2_100_030);
+    }
+
+    #[test]
+    fn temp_keys_is_never_more_than_the_sum() {
+        assert_eq!(temp_keys(vec![10; 100], 0), 1_000);
+        assert_eq!(temp_keys([EXTRA_ROOT_KEYS, 5], 0), EXTRA_ROOT_KEYS + 5);
+    }
+
+    #[test]
+    fn temp_keys_saturates() {
+        assert_eq!(temp_keys([u64::MAX, u64::MAX, 1], u64::MAX), u64::MAX);
+        assert_eq!(temp_keys([u64::MAX - 1, 5], 0), u64::MAX);
     }
 
     /// A root that is not in the store: one `Walk` find with its key; the
