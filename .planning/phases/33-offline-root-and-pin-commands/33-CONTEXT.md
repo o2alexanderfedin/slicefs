@@ -38,6 +38,14 @@ Not in this phase: `mount --root`, tag mounts, write-log owner and temporary-bra
 - [Expiry pass] Q: "When does expiry run?" → Selected: "at the start of every mutating offline root/pin command, of offline `gc`, and at mount start (after replay); one `now` per pass; skip the pass (with a note on stderr) when `now` is lower than the registry high-water time; each removal is its own synced `RefDel`" — PIN-02 with an injected clock in tests.
 - [High-water time] Q: "Where is the highest time stored?" → Selected: "a registry field updated by every registry change (max of record times), carried in the checkpoint" — layout change allowed (no compat).
 
+- [Research OQ1] Q: "`root delete --force` of the default or the owner ref?" → Selected: "clear the default first, then delete; for the owner ref, write a commit with owner NIL, allowed only when the write log is empty; with a pending write log refuse with a message to mount once (replay) first" — keeps `check_head` valid.
+- [Research OQ2] Q: "How is the default stored?" → Selected: "a reserved `default` property on one branch, so one synced `RefPut` pair moves it" — replaces the checkpoint-only default.
+- [Research OQ3] Q: "High-water time?" → Selected: "option A: a field in the checkpoint, set by the final commit of each command; `CHECKPOINT_VERSION` 1 to 2; `RefPut`/`RefDel` unchanged" — fewer sites.
+- [Research OQ4] Q: "Empty commit reuse?" → Selected: "one small commit per `root create` (the root inode and the commit carry the current time); this replaces the earlier 'written once and reused' line" — reuse is not possible as built.
+- [Research OQ5] Q: "Expiry field?" → Selected: "a reserved `expires` property (Unix seconds); no new `RefEntry` field" — avoids touching 38 literals.
+- [Research OQ6] Q: "Format number?" → Selected: "keep `FORMAT_NUMBER` 9; only `CHECKPOINT_VERSION` changes (no users, no compat)" — owner no-compat rule.
+- [Research locking] Selected as researched: mutating commands take `header::lock_offline` and never call `load_store`; they call `commit()` only when the write log is empty, else keep their synced records; `--gc` uses `gc_on_open_store` and is refused when the write log is not empty; read-only commands take no lock and retry up to 3 times on a vanished segment; `root log` checks `contains(parent)` before `read_commit`, so an I/O error is not printed as `(pruned)`; the expiry function takes `now: u64` (no clock trait).
+
 ### Claude's Discretion
 - Exact CLI help text, column layout, JSON field names (beyond `schema`).
 - Where the selector and TTL parsers live (registry module vs CLI).
