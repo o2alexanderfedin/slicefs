@@ -1,389 +1,495 @@
 # Pitfalls Research
 
-**Domain:** SliceFS v2.2 "Concurrency & Store Evolution": multithreaded FUSE requests (#127, #21, #22), `slicefs rehash` (#62), configurable FastCDC profiles (#67), prolly-tree evaluation (#19), added to an existing single-dispatch-thread Rust dedup filesystem.
-**Researched:** 2026-11-20
-**Confidence:** HIGH for items read from the current code (file and line references are repo-relative); MEDIUM for kernel, FUSE and prolly design knowledge; LOW where marked. No macOS concurrency result exists in this research: spike S1 needs a FSKit mount, which this session did not run. Nothing here states how FUSE-T or FSKit behave under overlap.
+**Domain:** SliceFS v2.4 "Commits and refs": commits, refs (branch, tag, pin, temporary branch), clone, TTL, `root` and `pin` commands, per-root write lock and a request file for live operations (#86, #88-#91), added to an existing Rust FUSE dedup store with online GC (exact mark, touched set, commit gate), a write log and `mount.lock`.
+**Researched:** 2026-11-29
+**Confidence:** HIGH for items read from the current code (repo-relative file references). MEDIUM for prior art (git, containerd, IPFS: web results cross-checked, `classify-confidence --provider websearch --verified`) and for the UUIDv7 layout (RFC 9562, computed by hand). LOW where marked. Nothing here was run: no spike or test was executed for this research.
 
 ## Scope
 
-`docs/research/multithreaded-request-handling.md` already covers the 15 single-thread assumptions, the take-out-of-map pattern, the per-inode lock table, log order, the dirty budget curve, group commit and the S1-S7 spike list. This file does **not** repeat them. It adds what that document misses: where it is stale, where the issue texts disagree with it, and the failure modes of #62, #67 and #19, which it does not cover at all.
+This file covers only what is new in v2.4. It does not repeat the v2.2 and v2.3 material (locks, dirty budget, prolly maps, rehash safety).
 
-Phase names below are topics, not numbers. v2.2 phases are not in `.planning/ROADMAP.md` yet (v2.1 ended at Phase 17). Topics used: **Spikes and baseline** (#127), **Lock foundation** (#21), **Budget and flusher**, **Worker pool** (#22), **Rehash** (#62), **CDC profiles** (#67), **Prolly evaluation** (#19), **Benchmark rules** (cross-cutting).
+There is no ROADMAP for v2.4 yet, so phases are named by topic:
+
+- **Registry core**: record format, in-RAM index, name and ID resolution, per-root lock.
+- **GC from the registry**: one root collector, the live-set protocol.
+- **Commit objects**: commit format, head move, weak parents.
+- **Root commands** (#88-#91): create, list, set, unset, clone, delete, commit.
+- **Mount and write log**: `mount --root`, `mount <hash> --temp`, replay.
+- **Request file**: live operations on a mounted store.
+- **Pins and TTL**: `pin add|list|rm`, expiry, temporary branch cleanup.
+- **Tags replace snapshots**: removal of `SnapshotRecord`, scrub, rehash, stats.
+- **Crash tests and docs**: model, `limits.md`.
+
+**One ordering rule:** GC from the registry must land together with the registry, before any command can make a second ref. A store that has a ref that GC does not see is a data-loss bug on the first GC.
 
 ---
 
 ## Critical Pitfalls
 
-### Pitfall 1: Designing against a stale baseline (research doc and issue texts are out of date)
+### Pitfall 1: A ref kind or a ref source that one of the root collectors does not see
 
 **What goes wrong:**
-Spikes and designs are built on facts that #108 already changed. The research doc is pinned to commit `6fd1e11`. Since then, the commit gate is held only for the generation cut (`crates/slicefs-cli/src/commit_timer.rs` header), the pack sync runs in the background (commits `bb9fa98`, `48b1921`), and `flush_wal` takes a handle, not the `wal` mutex (`crates/metadata/src/store.rs:453-463`). So S2 ("remove the inline pack fsync") and S5 ("1.3 s exclusive commit") test a problem that is mostly gone, and the 1124 / 1772 ms baseline is no longer the number to beat. Issue #21 is stale in another way: it describes a global `Mutex<StoreIo>` held during hashing and I/O, but `filesystem.rs` now has only 3 `io.lock()` sites. Meanwhile `keep_budget` (`filesystem.rs:1242-1273`) still removes another file's state from `open_files`, so that part of the doc is current.
-The documents also **contradict each other**. #21 says "append to the log first, then take the inode lock to publish the extent" and uses `RwLock` + `ArcSwap` + `DashMap`; the research doc says "apply, then append under the inode lock" with a `Mutex`. Both cannot be built.
+GC frees the objects of a branch, pin or temporary branch that it did not know. Today the live roots come from several places:
+- online: `SliceFsFilesystem::gc_start_with` (`crates/slicefs-cli/src/filesystem.rs:2457`) uses `meta.snapshot_roots()`;
+- the background GC (`crates/metadata/src/gc/background.rs:99`) uses `snapshot_roots()` too;
+- offline `slicefs gc` (`crates/slicefs-cli/src/gc.rs`, "Collect roots") builds its own list from `load_store_from_segments` (current root + snapshots);
+- `rehash` has its own `RootSet { current, snapshots }` (`crates/metadata/src/rehash/mod.rs:78`);
+- `scrub` walks the roots to name damaged files and snapshots.
+A new ref kind that is added to two of five places passes every unit test of those two.
 
 **Why it happens:**
-The issue text was written in the v1 era and the research doc before #108 merged. Spikes are copied from the issue table without re-reading the code.
+`snapshot_roots()` is named for snapshots and the offline path never called it. A developer adds "all refs" to the path that the new test uses.
 
 **How to avoid:**
-First plan of the first phase: re-run the current bigwrite and commit-cut measurements (hold time of the cut, not of the whole commit; `flushing` set behaviour in `store.rs` `Live<T>`), record new baselines, then edit S2 and S5 to match. Write one short design note that picks log order (apply-then-append under the inode lock, per the research doc, because replay checks the inode number) and lock type, and mark #21's table as superseded. Update the issue bodies.
+- One function, `registry.gc_roots(now) -> Vec<RootTarget>`, in the metadata crate. Delete `snapshot_roots` and the `(root, snapshots)` tuple of `load_store_from_segments`, so the compiler finds every caller.
+- Make GC refuse to run when the registry did not load whole (any decode error, a short read, a CRC error). Never "skip an unknown record" for registry records (see Pitfall 6).
+- A test that creates one ref of each kind, runs GC through each path (online, request, offline, partitioned fallback `run_partitioned`), and then runs scrub: no object is missing.
 
 **Warning signs:**
-A spike result "shows no improvement" because the thing it removes is already removed. A plan that mentions `ArcSwap` or `DashMap` for the inode table without a decision record.
+`snapshot_roots` still exists after the registry lands. A GC test that has only branches.
 
-**Phase to address:** Spikes and baseline.
-**Confidence:** HIGH (code and git history read).
+**Phase to address:** GC from the registry (lands with Registry core).
+**Confidence:** HIGH (code read).
 
 ---
 
-### Pitfall 2: Gate and inode-lock inversion through a background thread
+### Pitfall 2: Registry changes while a GC marks (roots read at the wrong time)
 
 **What goes wrong:**
-The rank table puts the commit gate first, then inode locks. A new thread breaks it by taking an inode lock and then the gate. Example: the rebase flusher, the release path, or `destroy` holds `OpenFileState` and then calls `gate.read()`. Meanwhile the commit cut waits for `gate.write()` and a worker holds the gate shared while waiting for that same inode lock. Four parties, no progress. The cut also needs the state of every open file, and it can only take those locks safely if every holder of an inode lock also holds the gate shared. Any thread that holds an inode lock without the gate makes the cut block on a mutex it assumed was free.
+Three different races on one mark.
+1. `gc_start_with` drops the commit gate and only then reads `snapshot_roots()` (`filesystem.rs:2447-2461`). With a snapshot list that only changes offline this is safe. With refs that change live, the registry read is no longer atomic with `gc_begin_full` (the start of the touched set).
+2. A ref is created or moved to a state that exists but is not in the root set of this GC. The touched set records objects that are *put or read* (`docs/design/chunk-store.md`, "Online GC"). A `pin add` or a clone writes one registry record and reads no object, so it protects nothing, and even a read of the root node protects that node only, not its subtree.
+3. A ref is deleted while the mark runs. This is safe only because the root list was copied at the start. If the mark re-reads the registry lazily (per partition in `run_partitioned`, or per group), the deleted ref vanishes in the middle and some partitions mark with a different root set than others.
 
 **Why it happens:**
-Today only the FUSE thread and the cut run, so the order was never tested. `std::sync::RwLock` fairness is implementation-defined and differs by platform; whether a waiting writer blocks new readers is the thing S5 must measure on Linux **and** macOS (LOW confidence on what each does; do not assume a Linux result carries to macOS).
+The existing design has no live source of roots except the mounted root, which GC itself cuts under the gate. Refs are the first roots that change independently of the gate.
 
 **How to avoid:**
-Gate first, always, for every thread type (flusher, timer, GC start, release, destroy). Add the debug-build rank checker in the first lock phase and make it fail tests, with a thread-local stack of held ranks. Add a test where all workers are parked on a throttled budget while a cut waits and a flusher needs the gate. Never wait on budget, durability or a commit while holding gate or inode lock (ZFS ERESTART rule from the research doc), so the admission step runs before either lock is taken.
+- Capture the registry (roots + an epoch counter) under the same exclusive gate hold as `gc_begin_full`, and pass that frozen list to the whole GC, partitions included. Do not re-read.
+- Every registry mutation that adds or moves a root takes the gate shared (or a registry lock that is ordered with the gate in the lock rank table). Add the new locks to the debug rank checker.
+- A ref that points to a state made by a live source (a clone of a branch, a tag of a branch head) needs no more protection than the above: the source was in the frozen list, or the state was put after `gc_begin` (touched).
+- For a ref to an existing hash that no live ref holds, see Pitfall 3.
+- Test: a harness thread that creates, moves, clones and deletes refs in a loop while GC runs with a tiny `gc_sort_chunk_ids` (many partitions), plus a model check of "every ref that existed at the end of the GC still has all its objects".
 
 **Warning signs:**
-A hang with the commit timer log line "waiting for gate" and no progress; `fsync` p99 of seconds only under multi-writer tests; the checker panics in a handler that "never" takes two locks.
+`scrub` reports "missing" objects after a run that mixes `root clone` or `pin add` with `slicefs gc`. A registry read that is not under the gate.
 
-**Phase to address:** Lock foundation (checker), Budget and flusher (flusher ordering), Worker pool (re-run on N > 1).
+**Phase to address:** GC from the registry; extend the stress harness (#127 style) in Crash tests.
+**Confidence:** HIGH for the code facts; MEDIUM for the exact lock order (to be fixed by the plan).
 
 ---
 
-### Pitfall 3: Replying to FUSE while holding a lock (and the static send lock)
+### Pitfall 3: A ref to a raw hash revives a state that is already garbage (or half swept)
 
 **What goes wrong:**
-A handler calls `reply.data(...)` inside its inode-lock scope. On FUSE-T the reply goes through `STREAM_SEND_LOCK`, a process-wide static `Mutex` held across the whole blocking write loop (`vendor/fuser/src/channel.rs:142-159`). If the socket peer is slow to read, every worker's reply queues on that mutex, and each of them may be holding an inode lock or a gate share. The system then looks like a global lock again. On Linux the same shape appears with large READ replies and a slow reader. Also, a `Reply` that is dropped without a call sends EIO (`vendor/fuser/src/reply.rs:150-159`): a panicking worker, an early `return`, or a queue discarded at unmount turns into spurious EIO, not a hang.
+`pin add <hash>`, `mount <hash> --temp`, and `root clone` from a hash or from a tag that was just removed take an *existing but unreferenced* state. The state is garbage that no GC has swept yet, or that a running GC has swept in part. The new ref is created, and the next GC (or the running sweep) deletes part of it. The store then has a ref with missing nodes. Git has the same race and covers it with a 2-week prune grace period, and its maintainers say that shortening it makes the race more likely and that no step is atomic ([git-gc docs](https://git-scm.com/docs/git-gc/2.38.0), [lore: git gc race](https://lore.kernel.org/git/87sgvrax0o.fsf@evledraar.gmail.com/)). containerd puts the whole burden on a lease that the client holds before it uses any resource, and its tracing GC doc says the roots must not change until the result is used to delete ([containerd GC](https://containerd.io/docs/2.2/garbage-collection/)). IPFS keeps `ipfs add` pinned by default for the same reason ([IPFS pinning docs](https://docs.ipfs.tech/how-to/pin-files/)).
+
+**Why it happens:**
+"The object exists" is taken as "the object is live". With a content-addressed store, a hash always resolves until the sweep removes it.
 
 **How to avoid:**
-Handlers return a value (`Result<Response, Errno>`); the dispatcher sends the reply after all guards are dropped. Make this structural, not a convention: lock guards must not be in scope at the reply call. For shutdown, drain the queue by replying (EIO or ENODEV) to each queued request, then join workers, then run `destroy`. Do not add a second reader thread on the stream socket: `receive_framed` takes no lock, so two readers can split one frame (the vendored fuser refuses `n_threads != 1` outside Linux; keep that check and add a test that it still refuses).
+- **Publish, then verify.** Write the ref first (a root for any GC that starts later), then walk the whole target state with reads (reads are touched, so a GC that is running keeps what the walk reads). If the walk finds a missing object, delete the ref again and fail with a clear error. Never verify first and publish after: a GC can begin and end between the two.
+- The walk is O(state) and is needed only for raw-hash targets. A target that is named by a live ref (clone of a branch or tag) needs no walk (Pitfall 2).
+- Add a grace rule in addition to the protocol, not instead of it: the sweep keeps objects that were written in the last N minutes (the existing `boundary` already limits the sweep to packs sealed at `gc_begin`; check that a pack that holds a freshly deleted ref's state stays for at least one more GC). This is the cheap defence for a user who runs `root delete` and then `pin add <hash>` a minute later.
+- Document that a raw hash of a deleted state may be gone (`docs/user/limits.md`).
 
 **Warning signs:**
-`stat` latency rises when another process reads a large file over FUSE-T; "Reply not sent for operation" warnings in the log.
+A plan step "check that the root object exists" and nothing more. A test of `pin add <hash>` that runs with no GC in parallel.
 
-**Phase to address:** Worker pool.
-**Confidence:** HIGH for the code facts; LOW for how FUSE-T behaves when the peer stops reading (not measured).
+**Phase to address:** Pins and TTL (pin add), Mount and write log (`--temp`), Root commands (clone from hash).
+**Confidence:** HIGH (the touched-set rule is read in the docs; prior art MEDIUM).
 
 ---
 
-### Pitfall 4: Head-of-line blocking and pool starvation in the reader plus worker design
+### Pitfall 4: TTL expiry decided at different times by different readers
 
 **What goes wrong:**
-One reader thread feeds a queue bounded in bytes. When 4 big writers fill it, the reader blocks, and a `getattr`, `FORGET` or `INTERRUPT` from another process waits behind them. This rebuilds the single-thread latency the milestone is meant to remove. Worse, with N workers all asleep in the dirty-budget admission wait, the `RELEASE` and `fsync` requests that would free budget sit in the same queue and no worker is free to run them. With the default N=1 this deadlocks by itself.
+Expiry is a predicate `expires_at < now` that each reader evaluates alone. GC reads `now` at its start and drops the ref from the roots; a `root clone` that runs a second later, or a `root list`, still sees the ref and clones its state. The clone then points to a state that this GC is about to free (it was not in the frozen roots, and nobody read it). Or a ref that is mounted expires, and the next commit moves a head that no longer exists: the unmount commit fails and the session's data is lost.
+
+**Why it happens:**
+TTL looks like a field, not like a state change.
 
 **How to avoid:**
-Count only WRITE payload bytes against the bound; metadata requests are never held back by it. Handle `FORGET` (no reply) and `INTERRUPT` on the reader thread. Do admission **before dequeue**: the dispatcher holds a WRITE until budget allows and hands it to a worker only then, so workers never sleep on budget. Keep a reserved lane (or one reserved worker) for release, fsync, flush and flusher-owned work. Add to S7 a probe that runs `stat` in a loop while 4 writers saturate the cap; its p99 is the acceptance number, not only peak RSS. Inline fast path on the reader for cache-hit `getattr`/`lookup`, because the queue handoff costs more than the work on macOS, where the pool may add cost with no overlap gain.
+- Expiry is an explicit registry record ("ref expired/removed", synced), written *before* the root list is captured. After that record, every reader sees "not found". There is no lazy predicate in readers, except a list that marks "expires in the past, not yet removed".
+- Evaluate `now` once per sweep of the registry, store it in the record, and use the same value for the whole GC.
+- A mounted ref (its root lock is held, flock alive) is never expired. Its TTL is checked again after the unmount. Define it: TTL counts from the last unmount or the last head move, not from creation (a temporary branch that was mounted for a week must not vanish at once at unmount).
+- A clone that is in progress holds the ref's registry entry (the lookup and the clone record are one registry-lock hold), so expiry cannot run between them.
 
 **Warning signs:**
-Metadata latency tracks writer count; a hang at N=1 under a small `dirty_budget`.
+`is_expired(ref, SystemTime::now())` called in more than one place. A `commit` on a ref id that returns "not found".
 
-**Phase to address:** Budget and flusher (admission), Worker pool (queue lanes).
+**Phase to address:** Pins and TTL (design in Registry core).
+**Confidence:** HIGH for the race; the fix is a design choice (MEDIUM).
 
 ---
 
-### Pitfall 5: Waits that cannot be cancelled (FUSE_INTERRUPT is a TODO) and unmount hangs
+### Pitfall 5: Wall clock jumps expire everything (or nothing)
 
 **What goes wrong:**
-`FUSE_INTERRUPT` is ignored by the vendored fuser (`vendor/fuser/src/request.rs:117-118`, "TODO: handle FUSE_INTERRUPT"). A writer that is paused by the "writer pays" sleep or by the hard-threshold condvar cannot be cancelled, so `kill -9` of the client process waits for the server. An unbounded wait on a stuck flusher (pack fsync stalls of 3.3 s and 9.4 s were measured per the research doc) means an unbounded hang. Unmount while the reader is blocked on a full queue, or while workers wait on a lock, can hang the unmount. `fuset_watch.rs` only ends the session when the mount disappears.
+TTL and UUIDv7 use wall time. A VM resume, a macOS sleep with a bad RTC, an NTP step or a wrong date on a CI runner moves `now` by days. All TTL pins and temporary branches expire in one step, and the next GC frees data that cannot be brought back. A clock set back does the opposite and never expires anything (a slow leak). `Instant` (monotonic) does not survive a restart, so it cannot be the only answer.
+
+**Why it happens:**
+TTL is stored as an absolute time (needed after a restart), and the check trusts the clock.
 
 **How to avoid:**
-Every wait has a timeout (condvar `wait_timeout`) and a fallback: after the cap, run a bounded step on the writer's own file, never on another file. Unmount order: stop the reader, reply to the queue, join workers, then `destroy`. Test: unmount and `SIGTERM` while 4 writers are throttled.
+- Store `expires_at` as an absolute `u64` (never a duration; replay would add it again), computed with a saturating add. Parse `--ttl` with a bound (reject 0, negative, and values past a fixed maximum, such as 10 years).
+- Keep a **clock high-water mark** in the registry (the largest `now` seen at any registry write or commit). If `now < high_water`, do not expire anything, and print a warning. If `now - high_water` is larger than a bound (a store that was closed for 3 months is legitimate; so use a *two-step* rule instead): expiry first writes a tombstone "expired at T", and objects of tombstoned refs stay one more GC cycle after a minimum wall delay (for example 1 hour) before they stop being roots. A jump that is later corrected can then be undone (`root list --expired`, an `undelete`).
+- Expiry runs from the GC thread of a mount or from an explicit command, not on every open.
+- Test with an injected clock (the repo already has `RealClock` in `gc_pacing`): jump forward 10 years, jump back, then check what survives.
 
 **Warning signs:**
-A client process in D state after `kill -9`; the daemon does not exit after `SIGTERM` (signals.rs path).
+`SystemTime::now()` in the registry code, with no `Clock` trait. No "expired, not yet removed" state.
 
-**Phase to address:** Budget and flusher, Worker pool.
-**Confidence:** HIGH (code), MEDIUM (kernel behaviour for non-interruptible FUSE waits).
+**Phase to address:** Pins and TTL.
+**Confidence:** MEDIUM (design reasoning; no incident in this repo).
 
 ---
 
-### Pitfall 6: Lock-table identity bugs (eviction and lookup-then-lock)
+### Pitfall 6: Registry records vanish at WAL rotation, at compaction, or by a silent skip
 
 **What goes wrong:**
-(a) A sharded `HashMap<ino, Arc<Mutex<_>>>` that drops an entry when "nobody uses it" lets thread A hold an `Arc` to the old mutex while thread B inserts a new one for the same inode: two locks for one inode, silent corruption. (b) Locking in increasing inode order needs the child's inode number, and the child is found by reading the parent directory. For unlink, rmdir, rename and link the code reads the parent, drops it, locks both in order, and **must re-check** that the name still maps to the same inode. Without that, it unlinks the wrong thing after a concurrent rename. (c) `create` in a directory that a concurrent `rmdir` just removed leaves entries in an orphan directory; the create must check "directory still live" under the directory lock. (d) Inode numbers are not reused (monotonic), which is a help: entries need not be evicted while the inode is open or has lookups.
+Registry records are planned to live "in the segments next to `RootUpdate` and `SnapshotRecord`" (#86). Today:
+- Both commit paths build a **seed** of `RootUpdate` + one `Snapshot` per snapshot, then start a new segment and delete the older ones (`store.rs:592-602` `rotate_wal`, and `store.rs:1310-1314` in the commit path with `install_root`). Any registry record that is not in the seed is lost at the next commit.
+- The seed grows with the refs, so every commit writes O(refs) records. With 100k temporary branches (a CI farm) each 30-second commit rewrites 100k records and syncs them.
+- `SegmentReader` **skips unknown record types** (`segment/reader.rs:12`). A decoder bug or a binary without the new types does not fail: the refs are just not there, and GC frees their data.
+- `compact_segment` (`segment/compaction.rs`) lists the known entry types in a `match`; a new variant without an arm is a compile error (good), but an arm that drops it by copy-paste is not.
+
+**Why it happens:**
+The snapshot list was small and rarely changed, so "re-write all of it at each rotation" was fine.
 
 **How to avoid:**
-Evict only when `Arc::strong_count == 1` under the shard lock, or never evict while the inode is in the inode cache. Write the lookup/lock/revalidate loop once as a helper for all two-inode operations. Stress test: create/rmdir/rename on the same few names from 8 threads, with `pjdfstest` kept as the single-thread semantic gate.
+- Decide early: **own registry log**, separate from the write-log segments (own file, own CRC and sequence, a checkpoint file replaced with temp + fsync + rename + directory sync, a log that follows it). Reason: the write log cuts and deletes at each commit; the registry does not follow that rhythm. If the owner keeps the registry in the segments, the seed must include every live registry record and the commit cost test must run with 100k refs.
+- Registry records must be **hard errors** on decode problems. Give the store format an incompat flag for the registry, so any binary that does not know it refuses the store (the format policy in `store-format.md` already says every new setting comes with a flag; there is no backward compat to keep, but a binary of the old format must still refuse, not skip).
+- Test: create refs of all kinds, commit 3 times (rotations), kill -9, remount, compare the registry with a model.
 
 **Warning signs:**
-Rare `ENOENT` for a name that exists; inode `nlink` mismatch found by scrub; orphan set grows.
+`list_snapshots()` appears in a seed after the registry lands (two sources). A commit-time benchmark that is flat at 10 refs and grows at 10k.
 
-**Phase to address:** Lock foundation.
+**Phase to address:** Registry core.
+**Confidence:** HIGH (code read).
 
 ---
 
-### Pitfall 7: A read-while-write design that lets GC delete what a reader is still using
+### Pitfall 7: Crash order of registry changes, and of commit + head move
 
 **What goes wrong:**
-#21's lock-free read path copies an extent list or loads a root snapshot and then does `pread` without a lock. If a rebase step or commit installs a new manifest and an online GC runs its mark with the new root only, the objects of the old manifest are unmarked and can be swept while the reader still holds the old one. The `touched` protection covers only objects put or read **after** `gc_begin`, not objects a reader has not read yet. Today's `readers` cache in `filesystem.rs:968-988` re-opens when `r.key() != root`, which hides this with one thread. Long reads and the `readers` cache (up to 64 entries) widen the window with N workers.
+- **Dangling ref:** the record is synced before the objects it names. A crash leaves a ref to a missing commit; the store cannot mount that root. The existing commit path gets this right (`BeforePreRootSync`, `BeforeRoot` fault points, `store.rs:1295-1310`); a new path (`root create`, `clone`, `pin add`, `root commit` through the request file) is a separate path and repeats the mistake.
+- **Skipped put:** `root create` knows the hash of the empty tree and skips the put ("it is a constant"). An earlier GC freed it. The new root points to nothing. `root create` must put (or read) the empty-tree root, the commit object and the empty-state nodes every time (a dedup hit counts as a touch, `chunk-store.md` "Online GC").
+- **Half record:** a record that spans two writes (create + set name). The issue's acceptance says "either no new root or a full one": create and `--name` must be one record, not two.
+- **Plain fsync on macOS** does not flush the drive cache; the write log uses `F_FULLFSYNC` by config. A new `File::sync_all` in registry code is weaker than the log it sits next to.
+- **Head move without compare:** two commits (the timer and `root commit`) both read the head `H0`, make commits with parent `H0`, and the second overwrites the first. Not data loss (the tree is cumulative) but the parent chain forks and the "nothing changed" reply is wrong.
 
 **How to avoid:**
-Readers register the root (or overlay segment `Arc`) they use as an in-flight GC root for the length of the read (an epoch or a counted pin set, the same mechanism the mark already uses for `file_roots` of open write handles). Add a race test beside `crates/chunk-store/src/race_tests.rs`: read a large file in a loop, rewrite it and run GC in a loop; the read must never return `Corrupt`/`NotFound`. Keep reads on overlay RAM under the inode lock or hold an `Arc` to the segment, so a rebase cannot move bytes mid-copy.
+Fixed order, in one function used by all paths: put objects, sync the pack and the file content (the `pre_root_sync` hook), append the registry record, sync with the log's primitive. Head moves are compare-and-swap on the old head under the commit lock. Add a `CommitFault`-style injection point for each new path and run the existing 50-round crash tests on them. Tests: kill between every step (the model of `examples/crash_load/model.rs` needs to know refs).
 
 **Warning signs:**
-Sporadic `Corrupt` or EIO on reads only when GC and writes run; zero failures in single-thread runs.
+A registry write that uses its own `fsync` call. A function that returns a ref ID before the sync.
 
-**Phase to address:** Lock foundation (design), Worker pool (stress).
-**Confidence:** MEDIUM: the mechanism follows from the mark and sweep code read here, but the exact generation check in `ChunkStore::read` may already retry some cases. Verify before building the pin set.
+**Phase to address:** Commit objects, Root commands.
+**Confidence:** HIGH (existing order read in `store.rs`).
 
 ---
 
-### Pitfall 8: Panic and lock-poison policy under N workers
+### Pitfall 8: The write log has no root identity
 
 **What goes wrong:**
-`filesystem.rs` has 59 `lock().unwrap()` calls. With one thread a panic ends the session. With N workers a panic inside a critical section poisons `open_files`, `readers` or `orphans`, and every other worker then panics on its next `unwrap`, each dropping its `Reply` (EIO to clients) while state may be half-updated. Continuing with `into_inner()` is worse: it serves requests from inconsistent state.
+There is one global write log. Replay loads "the last `RootUpdate`" and re-runs the `Op` records after it (`docs/design/write-log.md`, `oplog::replay_log`, `mount.rs:552`). No record names a root, and `mount.lock` is an empty file. With several roots:
+1. Crash while root B is mounted. Next command is `mount --root A`. The log of B is replayed onto A. If the inode numbers fit, it applies silently (the only check is a mismatch error, "the log and the root do not belong together"), and B's writes land in A. If not, the mount fails with an LSN error and the user cannot reach A.
+2. `mount --root A` replays nothing (the log belongs to B), commits, and the commit **rotates the log and deletes the segments**, including B's un-replayed `Op` records. fsynced data of B is gone.
+3. An offline `root commit` or `root create` on a store with a dirty log appends or rotates the same segments.
+4. A temporary branch is removed at unmount, but a crash left its `Op` tail with no ref.
 
 **How to avoid:**
-Decide one policy: a worker panic aborts the process (`panic = "abort"` for the daemon, or a panic hook that calls `abort`). The write log and replay are the designed crash path and are tested, so abort-then-replay is safer than limping on. Add a test that kills the daemon from inside a handler at random points under N threads and checks replay.
+- Every cut record (`RootUpdate`, now "head moved") names the ref ID, and the log records a **session header**: ref ID + the head commit the ops build on. Replay checks that header against the registry and refuses on a mismatch, with the ref name in the message.
+- Rule at open: if the log has an op tail, replay it onto *its own* ref first, whatever `--root` says (or refuse and print the exact command to replay). Nothing may rotate the log before that.
+- `mount.lock` can carry the ref ID and a session ID (it is already a file; writing content into it is free).
+- The state of a temporary branch with an op tail is replayed and committed, then removed, or kept until its TTL (decide; do not drop it).
+- `root commit` on an unmounted root (#91) is the replay path; test it for each combination of crashed ref and requested ref.
 
 **Warning signs:**
-A burst of EIO after one panic; "PoisonError" in logs.
+A test of `mount --root` that always unmounts cleanly. Any code that reads `last_root` without a ref ID.
 
-**Phase to address:** Worker pool (policy), Lock foundation (new locks use the same policy).
-**Confidence:** MEDIUM (recommendation; it is a one-way-ish choice and should be confirmed with the owner).
+**Phase to address:** Mount and write log.
+**Confidence:** HIGH (code and doc read).
 
 ---
 
-### Pitfall 9: Dirty budget races and memory ceilings under N writers
+### Pitfall 9: The request file cannot carry more than one GC request
 
 **What goes wrong:**
-Check-then-add on the budget (`total <= budget`, then add) lets N writers each pass the check and overshoot by N times the write size. Per-file atomics make the sum cheap but stale. More important for the "no whole file in RAM" rule: the budget covers overlays only. The real ceiling also includes the dispatch queue (payload copies), the retry layer's kept pack copies, and the per-writer buffer of `2 * CHUNK_MAX` (`chunk-store/src/file.rs:136`). With #67 profiles up to 512 KiB max, that buffer is 1 MiB per open writer; 1000 open files is 1 GiB, outside every budget.
+`gc.request` is a one-slot, one-purpose channel (`crates/slicefs-cli/src/online_gc.rs`). Reuse it for `root create|clone|delete|commit` and these fail:
+- **Not atomic:** `request_gc_mode` uses `fs::write`. The GC thread can rename and read the file between create and write, and see an empty text. For GC an empty text means "normal GC" (harmless). For `root delete <id>` a half-written line can name a prefix of the real ID.
+- **One slot, one result:** two CLI calls overwrite each other's request, and each deletes the other's `gc.result` (`remove_file(&result)` at start).
+- **Stale request runs later:** on timeout the client removes the request (`online_gc.rs:326-330`), but the mount may have renamed it a moment before: it runs, and the client reported failure. A request left by a dead client, or by a client that timed out while the daemon was busy, is executed after a restart of the daemon. The thread start removes `gc.running` and `gc.active` but **not** `gc.request`. A stale `root delete` is data loss; a retried `root create` makes two roots.
+- **Picked up only between GC runs:** a GC of a big store takes minutes, so `root create` waits behind it. The client keeps waiting only while the heartbeat is fresh, so a long GC means a hang, not an error.
+- **Commands change the registry while a GC runs on the same thread's schedule**: if a separate worker takes them, Pitfall 2 applies.
+- **No identity of the sender:** the daemon cannot tell a live client from a leftover.
 
 **How to avoid:**
-Reserve-then-release with `fetch_add` (admission reserves before the work, the work releases on completion). State one worst-case formula: budget + queue bytes + retry kept bytes + open writers x 2 x max chunk, and assert it in S7 with a hard RSS ceiling (`VmHWM`, as the 4 GiB test does). Count writer buffers into the budget or cap open streaming writers.
+- A request directory: `requests/<UUIDv7>.req`, written to a temp name and renamed in; the result `results/<same id>` written the same way. The daemon claims by rename and handles each ID once; the ID is stored with the result so a retry returns the stored result (idempotent). The client removes its own result.
+- Requests carry a deadline and the client's PID or a start token; the daemon ignores a request that is older than its deadline, and deletes all requests at start.
+- A separate worker thread for registry requests (a short queue), not the GC thread. It takes the gate and registry locks in the documented order. A long GC then does not block `root create`.
+- Only commands that must run in the mount's memory go through the file (commit, clone with `--commit`, delete of a ref the mount holds a lock on, GC). Create, pin add and tag of a hash do not need the mount if the registry is a separate log with its own lock (Pitfall 6): fewer paths, fewer races.
+- Keep one test file for the protocol (kill the client mid-write, kill the daemon mid-request, two clients, stale files at start).
 
 **Warning signs:**
-`VmHWM` grows with the number of open files or with N; budget "overshoot" in the flusher lag graph.
+Request text parsed with `trim() == "full"`-style code for new commands. No request ID in the result file.
 
-**Phase to address:** Budget and flusher; CDC profiles (buffer size).
+**Phase to address:** Request file.
+**Confidence:** HIGH (code read).
 
 ---
 
-### Pitfall 10: Test coverage that cannot see the races ("passes with N workers")
+### Pitfall 10: "Mounted?" is decided by the existence of `mount.lock`
 
 **What goes wrong:**
-The kernel serializes much of what you want to test. The vendored fuser sets only `FUSE_ASYNC_READ` and big writes (`vendor/fuser/src/lib.rs:107-113`), not `FUSE_PARALLEL_DIROPS` or writeback cache, and `max_background` is the fuser default of 16. So lookups and readdirs in one directory are serialized by the kernel, writes to one inode arrive one at a time in write-through mode, and `pjdfstest` is serial. A green run with N workers can mean no overlap happened. A scaling number measured only with fio `numjobs=4` on distinct files (`benchmarks/*.fio`) proves nothing about same-directory or same-file overlap, and `direct=1` skips the kernel page cache but not the daemon's own caches.
+`gc_report` and the snapshot commands decide online or offline with `mount.lock.exists()` (`gc.rs:166`, `snapshot.rs:51`). A crash leaves `mount.lock`. Every `root` command then waits 10 s for a daemon that is not there and fails ("is the daemon alive?"), until the user mounts and unmounts to clean up. The reverse: a read-only mount holds the shared flock and makes **no** `mount.lock` (`header.rs:668`), so a root command sees "unmounted", tries the offline path, and is refused by the flock with a message that says "gc, seed, rehash, snapshot..." and not "root".
 
 **How to avoid:**
-Two harnesses. (1) An in-process stress harness that calls the handlers from threads directly, without the kernel, with random op mixes on a few shared files and directories, plus a replay-equality check (state after crash-replay equals state before). (2) Mounted runs for scaling, with explicit cases: distinct files, same file, same directory create, and a decision about setting `PARALLEL_DIROPS`. Keep long runs on Linux Docker only and the macOS mount run by hand, per the test-time rule.
+One helper `store_state(store) -> {Free, DirtyLeftover, WritableMount, ReadOnlyMount}` built from the flock (`header::store_lock_held`, shared vs exclusive) first and `mount.lock` second. Free + `mount.lock` present = a crash left it: offline commands may run, but they must not rotate a dirty log (Pitfall 8). `WritableMount` = use the request path. `ReadOnlyMount` = refuse with a message that names the root commands. Unit-test all four states for every `root` and `pin` command. The no-`flock` file systems (`StoreLock { _dir: None }`) need a documented behaviour: refuse registry writes, do not fall back to "free".
 
 **Warning signs:**
-A max-in-flight counter that never exceeds 1 in a "multithreaded" test; identical throughput at N=1 and N=4.
+`.exists()` on `mount.lock` in new code.
 
-**Phase to address:** Spikes and baseline (counter and harness), Worker pool.
-
----
-
-### Pitfall 11: Turning the macOS pool on without an S1 result
-
-**What goes wrong:**
-FUSE-T and FSKit concurrency, and whether replies may complete out of order, are unknown (research doc; no result exists in this research). If FUSE-T keeps one request outstanding, the pool only adds handoff cost. If it overlaps but mishandles out-of-order replies, the symptom is a hung client, not an error.
-
-**How to avoid:**
-Default N=1 on macOS until S1 is recorded in the repo with the in-flight counter output. Ship the counter (max requests in flight, reply-order inversions) as a debug stat so S1 can be re-run after any FUSE-T upgrade. Run S1 by hand, never in automated tests.
-
-**Phase to address:** Spikes and baseline (S1), Worker pool (default).
-**Confidence:** HIGH that no result exists; LOW on FUSE-T behaviour.
-
----
-
-### Pitfall 12: `rehash` rebuilds the file manifest 1:1 and gets different keys than a fresh write
-
-**What goes wrong:**
-The manifest node boundaries depend on the **child ID digest**: `is_cut` takes the last 4 digest bytes of each entry (`chunk-store/src/file.rs:41-46`). Change the hash and every cut moves. A rehash that rewrites each node in place (map old child ID to new, keep node shape) produces a tree whose root key differs from a fresh write of the same bytes under the new hash, and `splice` (which assumes the tree depends only on the chunk sequence) will then resync wrongly or never. Zero chunks are a second trap: the zero shortcut table is per hasher (`file.rs:235-245`), so zero-chunk IDs must be remapped to the new hasher's.
-
-**How to avoid:**
-Rebuild each file's manifest from its chunk sequence through the writer path: read the chunk list, map each chunk to its new ID, then push the entries through the same node builder a fresh write uses. Test: for many sizes (0, 1, one chunk, 4096+ entries to force a second level, sparse files of zeros), `rehash(key) == fresh_write(bytes)` under the new hash. A preexisting latent case: after `--hash` today, `splice` copies old entries and adds new ones, so mixed trees already differ from fresh keys. Add a test that documents it now; rehash is its cure.
-
-**Warning signs:**
-Rehashed file keys differ from a freshly copied file; no dedup between a rehashed and a new copy of the same file.
-
-**Phase to address:** Rehash.
-**Confidence:** HIGH (code).
-
----
-
-### Pitfall 13: `rehash` rewrites things that are not object IDs, and misses references that are
-
-**What goes wrong:**
-Directory name keys are always BLAKE3-256 and must stay so (`crates/metadata/src/directory.rs:253`; `hash_change_tests.rs` header). A rehash that finds "every 33-byte key" and rewrites it breaks lookups. In the other direction, references live outside the chunk store: snapshot roots are `SnapshotRecord` entries in WAL segments (`crates/metadata/src/segment/mod.rs:16`, kept by `compaction.rs`), the root record has the six map keys and a `REFCOUNTS` map keyed by `ObjectKey`, the `FORMAT` marker names the write hash, and write-log records after the last root carry bytes plus inode numbers. If old snapshot records stay in the segments, the GC keeps every old object live forever and the store doubles. Two old IDs of equal content collapse to one new ID, so `refcounts` entries (a sorted `BTreeMap`, order changes with the hash) must be merged by summing, not overwritten.
-
-**How to avoid:**
-Walk by typed structure using the same traversal that GC uses (`referenced` / `content_keys`), never by byte pattern. End-of-run check: enumerate all reachable IDs and assert every tag is the target, with an explicit allow-list of name keys. Emit superseding snapshot records for the same version and confirm (and test) that load takes the latest record for a version; segment compaction must keep only the new one after the switch. Require a clean store (no write-log tail) or replay it first.
-
-**Warning signs:**
-`ls` fails for some names after rehash; store size does not drop after GC; scrub passes but `stats` shows two tags.
-
-**Phase to address:** Rehash.
-**Confidence:** HIGH (code); the "latest record wins" behaviour of snapshot load is not verified here.
-
----
-
-### Pitfall 14: `rehash` and GC race (new objects swept, old objects kept alive)
-
-**What goes wrong:**
-GC sweeps objects of packs up to its boundary that are not in `live` **and** were not put or read since `gc_begin` (`chunk-store/src/lib.rs:1491-1545`, `gc_finish`). New-hash objects that rehash wrote before `gc_begin` and that no root reaches yet are unmarked, so a concurrent GC deletes them; the next root then points to missing objects. In the other direction, rehash reads every old object, so during a GC they all enter `touched` and survive that cycle (the auto-GC schedule already runs a follow-up GC to free false positives of the live filter, `online_gc.rs`). The "bytes freed" the job reports after the first GC will be wrong.
-
-**How to avoid:**
-Treat in-progress rehash output as GC roots (the `file_roots` mechanism that already protects open write handles), or hold GC off for the job by taking the GC mutex. Free-space accounting: report freed bytes after the second GC. Check free space before starting (the store needs about 2x the object bytes until the old objects are swept; `gc_pacing` has a low-space mode to reuse).
-
-**Warning signs:**
-`NotFound` for a new-hash ID after a crash-free run with GC on; old objects remain after "rehash done".
-
-**Phase to address:** Rehash.
-**Confidence:** HIGH (sweep rule read in code), MEDIUM (exact `touched` semantics for reads of objects already in the index).
-
----
-
-### Pitfall 15: `rehash` launders corruption
-
-**What goes wrong:**
-If the job copies the stored bytes or hashes what it reads without verifying the old ID, a bit-rotted chunk gets a valid new ID. Scrub then passes, and the data is silently wrong forever.
-
-**How to avoid:**
-Rehash reads through the verifying read (hash the bytes with the old tag's hasher and compare, as `ChunkStore::read` does). A mismatch aborts the job, names the object and the owning path, and leaves the old root. Never skip a bad object. Test with a flipped byte in a pack.
-
-**Phase to address:** Rehash.
-
----
-
-### Pitfall 16: `rehash` crash windows, resume and "done"
-
-**What goes wrong:**
-There are several separate durable steps with no single atomic action: new objects, new file manifests, new metadata nodes, the `RootUpdate`, each superseding `SnapshotRecord`, and the `FORMAT` marker (a separate file written by atomic rename, `content.rs:93-103`). A crash between any two leaves a legal mixed store, because IDs are self-describing; the danger is a design that assumes "marker == new hash means done". Also a mount with `--hash` can change the write hash mid-job, and a build that does not know new marker lines ignores them (`write_hasher` skips unknown lines).
-
-**How to avoid:**
-Make every step idempotent and every prefix legal. Persist a small job journal (target hash, phase) by atomic rename. Define done as "a scan finds no reachable ID with another tag" plus a final pass under exclusive access. Order: write all new objects, then all new roots, then one switch record, then marker. Test with a failpoint after each fsync (kill the process, mount, scrub, resume, compare file contents and snapshot contents by content hash, not by ID). The existing `node_crash_tests.rs` pattern in the metadata crate is the model.
-
-**Phase to address:** Rehash.
-
----
-
-### Pitfall 17: "Refuse while mounted" is not sound with `mount.lock`
-
-**What goes wrong:**
-`acquire_mount_lock` checks `exists()` and then writes (`crates/metadata/src/mount_lock.rs:41-50`): a race, no PID, and the file stays after a crash. An offline rehash that trusts it either refuses a dead mount forever or, in the race, runs next to a live mount. Two writers on one store (pack directory and index MANIFEST) corrupt it.
-
-**How to avoid:**
-Take an OS file lock (`flock`) on a store lock file for the lifetime of a mount and of rehash; the OS releases it on crash, which also fixes stale-lock detection. Online rehash must run inside the daemon through the same request-file protocol as `slicefs gc` (`online_gc.rs`), never as a second process opening the store read-write.
-
-**Phase to address:** Rehash.
-
----
-
-### Pitfall 18: Rehash memory and write volume break the v2.1 wins
-
-**What goes wrong:**
-An in-RAM old-to-new ID map costs about 66 bytes per object plus hash-map overhead: 6.6 GB or more at 100M objects, against 2.2-3.3 B per object for the index. The job doubles the object count until GC, doubling index entries and triggering the background merge (#141 shows idle merges can rewrite GBs).
-
-**How to avoid:**
-No global map. Per-file recompute (read chunk, hash with the new hasher, `put`, which dedups against what exists) with a small bounded cache for hot shared nodes; or a sorted-run side file built with `chunk-store/src/extsort.rs`. State the trade-off: with high dedup ratios an LRU re-reads shared chunks many times, which a sorted sidecar avoids. Pace the job like GC (`gc_pacing`), and report progress, bytes rewritten and bytes freed.
-
-**Phase to address:** Rehash.
-
----
-
-### Pitfall 19: CDC parameters are not persisted, and the implementation hides parameters outside min/avg/max
-
-**What goes wrong:**
-Changing min/avg/max by a mount flag silently changes chunking of new data: dedup against old data collapses, and `splice` never resyncs with old cuts, so it re-chunks to the end of the file (a performance cliff, and keys that differ from a full write). Several inputs to determinism are not recorded today: the normalization level (`FastCDC::new` defaults to level 1 inside `chunk_ranges`, `chunk-store/src/lib.rs:108`), the seed, and the exact `fastcdc` crate version (a crate upgrade can move boundaries). The marker parser skips unknown lines, so an older build mounts a store with CDC lines and chunks with defaults.
-
-**How to avoid:**
-Record an algorithm identifier plus all parameters (`fastcdc-v2020 min avg max norm=1 seed=0` and the crate version) in the store marker, fixed at first write, rejected on change at mount (a `rechunk` is a separate, explicit job). Bump the `FORMAT` number so old builds refuse the store. Add a golden-vector test: fixed bytes, exact expected cut offsets, so a crate upgrade or refactor fails loudly. Add a second test that a default store produces byte-identical keys to v2.1 fixtures.
-
-**Warning signs:**
-Dedup ratio drops after a flag change; `splice` timing jumps on large files.
-
-**Phase to address:** CDC profiles.
-**Confidence:** HIGH (code and crate source read).
-
----
-
-### Pitfall 20: Hard-coded constants and a process-wide static make profiles unsafe
-
-**What goes wrong:**
-`CHUNK_MIN/AVG/MAX` are used as constants in at least `chunk_ranges()`, the `2 * CHUNK_MAX` write buffer and the read-ahead step (`file.rs:111-136, 688-716`), the zero shortcut (`file.rs:555-575`), and `content.rs:384`; `FileWriter` derives `Default`, so there is nowhere to carry parameters. Worst: `zero_chunk()` is a `static OnceLock` built from `CHUNK_MAX` for all hashers (`file.rs:235-245`). With a per-store max, the first store opened in the process wins; another profile gets a zero chunk of the wrong length and the zero shortcut returns wrong bytes. That is data corruption, not a perf issue. The `fastcdc` crate also asserts on bounds (min 64 B to 1 MiB, avg 256 B to 4 MiB, max 1 KiB to 16 MiB) and panics in the daemon on a bad config, and `logarithm2` rounds a non-power-of-two average.
-
-**How to avoid:**
-A `ChunkProfile` value owned by the `ChunkStore` and passed to writer, splice, reader and overlay; remove the static (key the zero table by profile, or compute it per store). Validate at config parse: powers of two, `min < avg < max`, inside crate bounds, with a clear error. Test two stores with different profiles in one process, and a sparse-file round trip per profile.
-
-**Phase to address:** CDC profiles.
+**Phase to address:** Registry core (helper), every command phase uses it.
 **Confidence:** HIGH.
 
 ---
 
-### Pitfall 21: Prolly evaluation uses the wrong baseline and the wrong target
+### Pitfall 11: Per-root write lock: a stale file, or a check without the lock
 
 **What goes wrong:**
-Issue #19 says `commit()` serializes each map in full. In the current code, per-inode, per-manifest and per-xattr objects are written only when dirty (`Live` caches with dirty sets, `store.rs`). What is still O(files) is: the six digest maps (`inode_map`, `inode_data`, `dir_data`, `manifest_data`, `xattr_data`, `refcounts`: `u64 -> key`, 41 bytes per entry, about 3.2 MB per map at 78k entries, estimated, not measured) and **each directory's entry list, stored as one node and re-serialized when any entry changes** (`directory.rs` header). A benchmark against "full re-serialization of everything" overstates the gain. File manifests are already content-cut trees with byte lengths (`SFM1`: 64 minimum entries, 1 in 512 content cut, 4096 maximum). The "file manifests" half of #19 is largely done.
+"One root cannot be mounted twice" built from a lock *file* (create-exclusive) is stale after a crash, and has a PID-reuse problem. A check built as `is_mounted(root)` followed by the action has a gap: `root delete X` checks "not mounted", then `mount --root X` starts, then the delete record is written, and the mount runs on a deleted ref. The same for `root clone --commit` and TTL expiry.
 
 **How to avoid:**
-Baseline = current code. First measure per-commit bytes by map and by directory size (the 78k-file Boost tree, plus one directory of 100k entries, which is the likely real hotspot), and the entries-per-node spread of existing manifests. Prototype one structure only: a map `u64 -> key`, or a large directory. Sweep the number of changed entries per commit (1, 100, 1k, 10k, clustered like `cp -r` versus scattered like timestamp updates). Compare bytes written, commit time, on-disk size after several commits and GC, and cold point-lookup latency.
+- Lock = `flock` on a file named by the **UUID** (never the user name: path characters), held for the life of the mount, as the store lock is. A crash frees it.
+- Every operation that must exclude a mount (`delete`, expiry, `set` of a head, the `--temp` cleanup) takes that same lock **exclusive and keeps it** until its registry record is synced. A mount takes it before it reads the head.
+- Until #92 only one mount exists per store, but the lock has to be right now: it is what #92 will reuse. Do not let "the store lock already excludes it" replace the per-root lock in the code paths.
 
-**Phase to address:** Prolly evaluation.
-**Confidence:** HIGH on the code facts, MEDIUM on the size estimate.
+**Warning signs:**
+A function `is_root_mounted()` that returns a bool.
+
+**Phase to address:** Registry core (lock), Root commands (delete), Pins and TTL.
+**Confidence:** HIGH for the TOCTOU; MEDIUM for the exact layout.
 
 ---
 
-### Pitfall 22: Prolly boundaries chosen from values or child IDs
+### Pitfall 12: GC is skipped because only `current_root()` is compared
 
 **What goes wrong:**
-If a node boundary is decided from the entry value (an `ObjectKey` that changes on every update), each update can create or remove a boundary and cascade into its neighbours: write amplification grows and diffs between versions stop being local. If the boundary is decided from the child ID digest (as `is_cut` does for manifests), then `rehash` reshapes every tree, as in Pitfall 12. If boundary probability is a pure function of the hash, node sizes have a wide geometric spread (Dolt uses a size-dependent probability to narrow it, per issue #19; not verified here, LOW). Note the existing manifest rule has the same spread: with a 64-entry minimum and a 1/512 cut, nodes run from 64 to 4096 entries (about 2.7 KiB to 168 KiB at 41 bytes per entry); measure this before copying it.
+The GC thread skips a due GC when the root is unchanged and a re-check has already run (`skip_due_gc`, `online_gc.rs`; `unchanged` is `current_root() == last_root && !has_uncommitted_changes()`). A `root delete`, `pin rm`, a TTL expiry or a tag removal changes **no** root of the mounted tree. The GC that should free that data is skipped, and `root delete --gc` reports "freed 0 B". Space leaks until the next write. The first GC after a registry change must also not count as a "re-check run": the registry change is a new change. Also the duty rule (`GC_DUTY`) and `--gc-interval 0` ("only on request") apply: `--gc` after a delete needs the request path and a forced run.
 
 **How to avoid:**
-Decide boundaries from the **key** only, with a fixed hash that does not depend on the store hash (as name keys always use BLAKE3-256), so rehash keeps the shape. Use a size-aware boundary rule and measure the node-size histogram first. Keep the tree policy independent of the FastCDC profile (the #67 design invariant): a test that changing the chunk profile does not change map-tree shapes, and the reverse. Batch changes per commit: sort the changed keys and rebuild each path once.
+Add a `registry epoch` (a counter that goes up on every record that removes or moves a root) to the "unchanged" test and to `last_root`. `root delete --gc` and `pin rm --gc` force a run that ignores skip and duty. Test: delete a big branch, run `slicefs gc` on the mounted store, assert the freed bytes.
 
-**Phase to address:** Prolly evaluation (rule), Rehash (shape requirement).
+**Warning signs:**
+`gc.result` with "freed 0" right after a delete of a branch that had unique data.
+
+**Phase to address:** GC from the registry; Root commands (`--gc`).
+**Confidence:** HIGH.
 
 ---
 
-### Pitfall 23: A new node kind that GC, scrub and rehash do not traverse
+### Pitfall 13: Weak parent links done wrong in either direction
 
 **What goes wrong:**
-If prolly nodes (or any new node kind) are written but the GC mark does not enumerate their children, the next GC sweeps live data. Three traversals exist or will exist (GC mark, scrub, rehash), and each can drift. With structural sharing across snapshots, a mark without a visited set re-walks shared subtrees once per snapshot.
+- **Strong by accident:** the mark decodes a commit and follows every `ObjectKey` in it, or a generic "reachable from this object" walk follows the parent field. History is then kept forever. The explicit design ("old history stays only while a ref pins it") is silently void, and nothing fails: only the store never shrinks.
+- **Weak, and everything else assumes it exists:** `root list` ("parent" column), `log`, diff and scrub read the parent commit and fail with "missing" when GC freed it. Scrub counts `chunk_store::Error::Missing` as damage (`scrub.rs:236`): a freed parent would show as a corrupt store, with exit code 1.
+- **The commit object itself is not marked.** A ref that points to a commit must keep the *commit object*, as well as its tree. If the mark only walks the tree, the commit object is swept and the tag points to nothing.
+- **Time in the hash:** the commit has a time and a node ID, so each timer tick makes a new commit hash even when the tree is the same. `current_root()` then changes each tick, the GC "unchanged" test never holds (Pitfall 12), and the "nothing changed returns the current state hash and writes nothing" rule of #91 breaks, because it compares the wrong hash.
 
 **How to avoid:**
-One `children(node)` function used by all three, and a test that writes with every node type, runs GC, and reads everything back. Add a visited-subtree skip to the mark. Do not wire a prototype into the root record in v2.2 (evaluation only; the format change is a later decision).
+- The commit decoder returns two fields with two names: `tree` (strong) and `parents` (weak); the mark API takes only `tree`. A test: 1000 commits on a branch, GC, then the store size equals one state plus one commit object per ref. A second test of the opposite direction: a ref's commit object survives GC.
+- Scrub, `root list` and any history walk treat a missing parent as "pruned" (print the hash and a marker). Scrub checks the parent only to say "pruned", never as an error.
+- "Changed" is decided by the **tree hash**, not the commit hash. A commit is made only when the tree changed or the user asks.
+- Commit hash in tests: pass a fixed clock and node ID.
 
-**Phase to address:** Prolly evaluation (rule: prototype stays outside the root), Rehash (designs the shared traversal first).
+**Warning signs:**
+A `fn children(&self) -> Vec<ObjectKey>` on the commit type. A test that compares commit hashes after a replay.
+
+**Phase to address:** Commit objects.
+**Confidence:** HIGH for the code facts about scrub and the unchanged test; MEDIUM for the design details.
 
 ---
 
-### Pitfall 24: Benchmarks that cannot support the decision
+### Pitfall 14: Name, number and ID resolution is ambiguous in ways the issue text does not cover
 
 **What goes wrong:**
-(a) **Warm versus cold**: a Docker VM (OrbStack) shares one kernel page cache across runs; `drop_caches` needs privilege there and `purge` needs root on macOS; fio `direct=1` bypasses the kernel cache but not the daemon's own caches (the `readers` map, memtable, mapped index runs, Bloom filters). Cold open of the on-disk index depends on the page cache by design. (b) **Fsync cost is not comparable across OS**: on macOS plain `fsync` does not force media flush; Docker on a virtual disk differs again; S6 and any pack-sync numbers cannot be mixed across platforms. (c) **Dataset**: most Boost files are under 32 KiB, so they are a single chunk under every profile and a Boost run barely moves object count; fio data is either random (no dedup at all, every profile equals ratio 1.0) or, if a buffer repeats, extremely dedupable. Neither tests a profile. Use trees with edits (insert, delete, modify at beginning, middle and end, as #67 lists) and large files such as VM images or archives. (d) **Confounds**: larger objects compress better with per-object zstd, so dedup loss and compression gain offset; report physical bytes **after GC and after index merge settles** (`wait_index_settled`). (e) **Random-read amplification**: a 4 KiB read from a 128 KiB average object decompresses the whole object; measure cold random-read latency per profile, not only throughput. (f) Averages hide stalls; the repo's own metric (slowest single write, p99) should be the headline, with several repetitions and reported spread.
+- **One name, one value:** the current code has `snapshots_by_name: HashMap<String, u64>` (`store.rs:349`): one version per name. The issues allow two refs with one name ("lookup fails with ambiguous"). A copied map silently keeps the last one, so "ambiguous" never fires.
+- **Number before name:** `find_snapshot` parses a numeric string as a version first (`store.rs:1436`). A tag called `2024` or `1` cannot be found by name. A name that is all hex (`cafe`, `deadbeef`, `1234`) is at once a name, an ID prefix and a hash prefix.
+- **Cross-kind names:** a branch and a tag with one name; `mount --root X` takes branches only, `clone` takes any. Without a rule, "unique name" is checked per kind in one command and over all in another.
+- **Race:** two `root create --name x` at once both pass the "does it exist" check. Names must be checked at lookup (as the issue says), but also reported at create: print a warning, never refuse silently.
+- **Text:** empty names, `-` at the start (looks like an option), `/`, NUL, newline, spaces, case, Unicode forms (NFC vs NFD on macOS), names that look like a full UUID, and the reserved word for the default root. The record has a `u32` length (`SNAPSHOT_NAME_LEN`), so there is also a size limit to enforce on set.
 
 **How to avoid:**
-A shared benchmark rule sheet checked into `benchmarks/`: fresh process plus cache drop for "cold", repetition count, medians and spread, platform recorded, dataset recipe (seeded edits on a base tree), size measured after GC, and a statement of which cache each run touches. Reuse `benchmarks/chunk-bench` and `index-bench`. Verify what fio's default buffer fill does to dedup before trusting any fio number (LOW: not tested here).
+Write the **resolution rule once**, in one function that every command calls: exact full ID > exact name (all kinds that the command accepts; more than one = ambiguous error that lists the candidates with kind, ID and time) > unique ID prefix. A hash is never taken by name resolution: use `--hash`, or require 12+ hex characters. Reject at `set name`: empty, leading `-`, control characters, over 255 bytes, a string that parses as a UUID or a number. Normalize to NFC. Keep a `HashMap<String, SmallVec<id>>`. Keep the index bounded for 100k refs (sorted vector, not a map per name).
+Remove the number-first rule in the new code (snapshots go away anyway).
 
-**Phase to address:** Benchmark rules first, then CDC profiles, Prolly evaluation, Spikes.
+**Warning signs:**
+`HashMap<String, RefId>` in the registry. A test for ambiguity that has no numeric or hex name.
+
+**Phase to address:** Registry core.
+**Confidence:** HIGH (code read).
+
+---
+
+### Pitfall 15: UUIDv7 prefixes are mostly the same time bytes
+
+**What goes wrong:**
+The CLI takes "a unique ID prefix". A UUIDv7 (RFC 9562) starts with a 48-bit millisecond timestamp, then a version nibble, then random bits. The first 8 hex digits are the top 32 bits of that timestamp: they change only every 2^16 ms (about 65.5 seconds). Every ref made in the same minute shares an 8-character prefix. `root create` in a script, or a CI run of temporary branches, gives refs whose short prefixes are all ambiguous; the first digits of the *random* part come only after position 15 (with the dash and the version digit). A user who copies the first 8 characters, as with a git hash, hits "ambiguous" or, worse, the wrong ref after a rename.
+Also: within one millisecond a plain generator gives no order, so "list sorted by ID is creation order" is false unless a monotonic generator is used (counter in `rand_a`).
+
+**How to avoid:**
+- Print and accept the **tail**, or print the shortest unique prefix *from the end* of the 32 hex digits; show the full ID in `--json`. Or print a short form made from the random part (say 8 characters from the 62 random bits).
+- Use the monotonic `ContextV7`-style generator, one per process, and keep a persisted high-water mark of ID time to survive a clock step back (ties to Pitfall 5).
+- A prefix match is only accepted when it is unique **and** at least 6 characters; the error lists the matches.
+- Case-insensitive; accept the form with or without dashes.
+
+**Warning signs:**
+A test that creates 3 refs in a loop and then resolves by the first 8 characters.
+
+**Phase to address:** Registry core.
+**Confidence:** MEDIUM (RFC layout; arithmetic by hand; no source fetched for this run).
+
+---
+
+### Pitfall 16: Temporary refs that nobody removes
+
+**What goes wrong:**
+"Deleted at unmount" depends on a clean unmount. `kill -9`, a power loss, a forced FUSE-T or FSKit unmount that never calls `destroy()`, or a crash during `mount <hash> --temp` after the ref was created and before the mount started, leave the ref forever, and with it a GC root for the whole state it points to (including everything the session wrote). No TTL means no backstop. Also: the temp ref is created by `mount --temp` for every test run, so one leak per run. Also `--auto-snapshot` (mount option, `mount.rs:390`) would make an immutable tag on every clean unmount; it grows without end unless a retention rule exists.
+
+**How to avoid:**
+- A temporary branch **always has an owner and a TTL**: the owner is the root lock (flock). A default TTL is applied when the user gives none (for example 24 h, set in the registry, shown in `list`).
+- Cleanup rule (one place): at any mount start and at each GC, a temporary ref whose lock is free (nobody holds it) and whose TTL passed, or has no TTL and has no owner session alive, is removed by an explicit record (Pitfall 4). Its op tail is replayed first or its data is dropped by a stated rule (Pitfall 8).
+- `root list` shows "temporary, owner dead, will expire at T" and `slicefs root gc-temp` runs the cleanup by hand.
+- A test: kill -9 a `--temp` mount 20 times; after the rule runs, the registry has 0 temp refs and a GC frees the data.
+- Decide what `--auto-snapshot` becomes (remove it, or make it a pin with TTL).
+
+**Warning signs:**
+`root list` grows by one entry after every test run. Disk usage that does not return after unmount.
+
+**Phase to address:** Pins and TTL, Mount and write log.
+**Confidence:** HIGH for the failure modes (design reading); MEDIUM for the defaults.
+
+---
+
+### Pitfall 17: The mark costs one full walk per ref
+
+**What goes wrong:**
+The mark walks each root **in full** and may not skip "seen" nodes, because the live set is a Bloom filter and a false positive would lose live objects (`mark.rs` header: "A mark must never use the filter to skip a part of its walk"). The test `snapshot_roots_cost_one_walk_each` (`crates/metadata/tests/gc_prolly_tests.rs:339`) records this as an *accepted cost of snapshots*. With O(1) clone, temporary branches for CI, and pins with TTL, 1,000 refs that share 99% of a 1M-inode tree make a GC with 1,000 full walks. The GC duty rule (`GC_DUTY = 10`) then stretches the gap between GCs to 10x that, and a store with churn runs out of space.
+
+**How to avoid:**
+- Decide in the GC phase, with a measurement, one of: (a) an exact visited set on node IDs (the code has an external sorter), used only to skip *nodes whose full subtree was already walked*, so a mark with N refs costs the distinct nodes; (b) a prolly diff between roots (skip identical subtrees: the prolly crate can compare roots); (c) a documented limit of refs per store. Do not change the Bloom rule for the live filter.
+- Add a benchmark with 1, 100 and 10,000 refs that share a 1M-inode state, as a gate. Report GC time per ref.
+- Commit objects are small: a pin on a commit costs one read.
+
+**Warning signs:**
+GC time grows linearly with `root list | wc -l`.
+
+**Phase to address:** GC from the registry (measure first), flagged for deeper research.
+**Confidence:** HIGH for the code facts; MEDIUM for the best fix.
 
 ---
 
 ## Moderate Pitfalls
 
-### Pitfall 25: Log timestamp and order inside locks
+### Pitfall 18: A pin to "a directory subtree" has no object to point to
 
-**What goes wrong:** The request clock is thread-local (`oplog.rs`). If the timestamp is read before the inode lock, a later write can get an earlier mtime or ctime. **Prevention:** Read the clock inside the inode lock; assert ctime never decreases per inode in the stress harness. **Phase:** Lock foundation.
+**What goes wrong:**
+#86 says a pin can hold a commit, a directory subtree or a file manifest. In store format 8 the metadata is five global prolly trees keyed by inode (`docs/design/metadata-maps.md`: `dir_data` is one tree keyed by `(dir inode, name)`). A directory has **no hash** of its own; its entries are a key range in a shared tree, and its children are in other maps (`inode_data`, `manifest_data`, `xattr_data`). There is nothing for the pin to point to. A file manifest is a real object (a content-cut tree of chunk keys), a chunk is a leaf, a commit is a root record: three kinds.
 
-### Pitfall 26: Failed-log state is global
+**How to avoid:**
+Make the target kind explicit in the ref record (`commit | manifest | chunk`) and check it at `pin add`. Mark by the declared kind, never by sniffing bytes. For "keep a directory", say in the plan that it needs a pin per file (done by the command from a commit and a path) or a new tree format, and cut it from v2.4 unless the owner wants the format work.
 
-**What goes wrong:** `wal_fail_seq != wal_fail_cleared` makes every `fsync` fail until the next commit (`store.rs:453-458`). With N workers, many requests fail at once, and a retry storm hits the commit path. **Prevention:** One test with injected append failure under N threads; make the failure state visible in stats. **Phase:** Worker pool.
+**Phase to address:** Registry core (decision), Pins and TTL.
+**Confidence:** HIGH (docs read); the `pin` semantics need an owner decision.
 
-### Pitfall 27: Marker changes shared by #62 and #67
+---
 
-**What goes wrong:** Both add per-store parameters to the `FORMAT` marker. Two ad-hoc edits give two parsers that skip each other's lines. **Prevention:** One structured parameters block with a parser that rejects unknown keys, and one format-number bump. **Phase:** Rehash and CDC profiles; decide it in whichever starts first.
+### Pitfall 19: Type confusion between commit objects and file content
 
-### Pitfall 28: Larger chunks and rebase read cost
+**What goes wrong:**
+Commits are objects in the same content-addressed chunk store, hashed over their bytes. A user file can contain bytes that decode as a commit. If any code decides "what is this hash" by trying to decode it (a `pin add <hash>`, a mount of a raw hash, a future sync), a file chunk can be taken as a commit that names a tree of the user's choice. In a store that is meant to be global, that is also a way to make a victim's tree look pinned.
 
-**What goes wrong:** The rebase step reads ahead by `CHUNK_AVG`, doubling (`file.rs:688-691`). With a 128 KiB average, each overlay step reads and re-chunks more bytes per small edit, and the 73-112 ms p99 rebase step time recorded by #122 may move. **Prevention:** Re-run the random-write bigwrite tests per profile as part of the #67 benchmark. **Phase:** CDC profiles.
+**How to avoid:**
+Domain-separate the commit ID (hash over a prefix such as `slicefs-commit-v1\0` + bytes) or give the ref record a target kind (Pitfall 18) and decode only by the declared kind. Do not add a fallback "try everything".
 
-### Pitfall 29: `readers` cache lock held during the whole read
+**Phase to address:** Commit objects.
+**Confidence:** MEDIUM (design reasoning).
 
-**What goes wrong:** `read_root` holds the `readers` mutex across `Reader::read` (`filesystem.rs:981-988`), so N workers serialize on reads even after inode locks are fine. **Prevention:** Clone an `Arc<Reader>` under the lock and read outside it (research doc step 1). **Phase:** Lock foundation.
+---
+
+### Pitfall 20: Two sources of truth for tags and snapshots
+
+**What goes wrong:**
+"Tag replaces snapshots", but `SnapshotRecord`, `snapshots_by_version`, `snapshot create|list|switch|delete`, `mount --snapshot`, scrub's snapshot names, the `rehash` `RootSet.snapshots` and `stats` all exist now. If both stay for a while, GC (Pitfall 1) must read both, `rehash` must convert both, and scrub names one and not the other. `snapshot switch` (a `RootUpdate` to a snapshot's root without a ref) bypasses the commit-and-head-move rule.
+
+**How to avoid:**
+Remove the snapshot record type and CLI in the same phase that adds tags (no backward compat is needed, and the store format changes anyway). Keep `snapshot` only as a thin alias if the owner wants it, and make it call the registry. Update `rehash` to rewrite **all** refs: the commit objects, the tag and pin targets by kind, and the parent hashes (a parent hash that rehash cannot map is a weak link to an object that is gone: write "pruned" and make sure nothing fails on it, see Pitfall 13). Update scrub to name branches, tags and pins (with names or IDs) for each damaged object.
+
+**Phase to address:** Tags replace snapshots.
+**Confidence:** HIGH (code read: `rehash/mod.rs:78`, `snapshot.rs`).
+
+---
+
+### Pitfall 21: `root clone` of a mounted source
+
+**What goes wrong:**
+- The clone takes the "last committed state", which on a busy mount is up to `--commit-interval` old. The user expects "now". Without `--commit` it is silently stale; with `--commit` it goes through the request file and its queue (Pitfall 9) and may time out *after* the commit happened.
+- The clone reads the head from the registry while the mount moves it: read and record must be one registry-lock hold, and the head must be the one that was durable at that moment (not an in-RAM `last_root` that is not synced yet).
+- Both roots carry the same `next_ino` and the same inode numbers: fine for two separate mounts, but a later diff or sync that compares by inode number sees false conflicts. Note it for #92 and the decentralized goal. Do not "fix" it in v2.4.
+- The state a clone holds also holds the old `refcounts` tree. It is read only by `stats` and `scrub` today (#165 removes it later), but a clone's `stats` shows counts that include the source's history.
+
+**How to avoid:**
+Print, at clone, the exact state hash and the age of the head. `--commit` should return the hash that it cloned. Treat the issue's "O(1)" as: one registry record and **zero** object writes (but the commit object, if the clone makes a new commit with a new parent, is one small put; decide: the clone points to the *same* commit, with a new ref only).
+
+**Phase to address:** Root commands.
+**Confidence:** MEDIUM.
+
+---
+
+### Pitfall 22: Deleting the default root, the last root, or the mounted head
+
+**What goes wrong:**
+`mount` without `--root` uses "the default root". If it is deleted, a mount that creates a new empty root hides the loss ("my data is gone"); a mount that fails leaves the user with no obvious next step. "Refuse to delete the last root unless `--force`" counts which kinds? Tags and pins do not count as a writable root. `root delete` of a branch that a **tag or clone was made from** is safe (objects are shared), but `root list`'s "parent" column then names a state that only a weak link remembers.
+
+**How to avoid:**
+Store the default as a registry property (an ID, set by an explicit record), and make `mount` without `--root` fail with the list of branches if there is none or it is gone. "Last root" = the last writable branch (not temporary). Test the acceptance of #90: delete the source after the clone, GC, scrub.
+
+**Phase to address:** Root commands.
+**Confidence:** MEDIUM.
+
+---
+
+### Pitfall 23: Crash tests and the model do not know refs
+
+**What goes wrong:**
+The 50-round kill tests and the 2-hour soak use `crates/slicefs-cli/examples/crash_load/model.rs`, which models one tree. Refs, TTL and requests are in no scenario, so the new code passes all existing crash tests with no new coverage. The nightly job starts only when `crash.yml` is on `main`.
+
+**How to avoid:**
+Extend the model: each round also creates, clones, pins, deletes and commits with a random kill, and checks (1) every ref in the model that was acknowledged is present and mountable, (2) no ref that was not acknowledged half-exists, (3) scrub finds nothing missing after GC. Add a round type "kill during a request".
+
+**Phase to address:** Crash tests and docs (the harness) but each phase adds its fault points.
+**Confidence:** HIGH.
+
+---
+
+## Minor Pitfalls
+
+### Pitfall 24: Registry size in RAM and at open
+An in-RAM map of all refs (as `snapshots_by_version`) is fine at 100 snapshots and not at 1M temporary refs ("no whole map in RAM" is a standing owner rule). Keep an on-disk sorted checkpoint and a small in-RAM cache; open must not read all refs. **Phase:** Registry core.
+
+### Pitfall 25: Property keys and values are unbounded
+`root set <root> <key> <value>`: limit key and value size and the count per ref; keys other than `name` must not take a path form; `unset name` is allowed. **Phase:** Root commands.
+
+### Pitfall 26: `--json` and exit codes
+`root list`, `pin list` and scrub JSON output are consumed by scripts. Give them a stable schema and a version field on the first release, since IDs, names and kinds are the keys. **Phase:** Root commands.
+
+### Pitfall 27: Node ID in commits
+The commit holds a "node ID". Do not use the hostname or a MAC. Use a random ID made once per store (the registry), documented in `limits.md`. **Phase:** Commit objects.
+
+### Pitfall 28: A read-only mount of a tag and online GC
+A read-only mount holds the shared flock and runs no GC thread, so no live GC is running, and offline commands are refused. Keep it so: a read-only mount of a tag must stay a pure reader, and `root delete` of that tag must be refused (the lock check of Pitfall 11) rather than done through a request that no daemon will take. **Phase:** Mount and write log.
 
 ---
 
@@ -391,106 +497,150 @@ A shared benchmark rule sheet checked into `benchmarks/`: fresh process plus cac
 
 | Shortcut | Immediate Benefit | Long-term Cost | When Acceptable |
 |----------|-------------------|----------------|-----------------|
-| Turn on N workers before the lock rank checker exists | Faster demo | Deadlocks found in production | Never |
-| Keep take-out-of-map and add a mutex around `open_files` | Small patch | EBADF and stale reads remain under N | Never |
-| Global old-to-new ID `HashMap` in rehash | Simple code | Memory use grows with objects | Only for stores under about 1M objects, behind a hard limit and a clear error |
-| Read profile from a CLI flag, not the marker | Easy A/B runs | Silent dedup collapse | Only in a benchmark binary that never opens an existing store |
-| Prototype prolly tree wired into the root record | End-to-end demo | Format change with no decision | Never in v2.2 |
-| Pool default N > 1 on macOS | Looks faster | May add latency with no overlap | Only after S1 is recorded |
+| Keep the registry in the write-log segments, seeded at each rotation | No new file type | O(refs) per commit; one lost seed line loses refs (Pitfall 6) | Only if a 100k-ref commit benchmark passes and a rotation test exists |
+| Reuse `gc.request` with a text command | No new protocol | Races and stale commands (Pitfall 9) | Never for commands that change the registry |
+| Lazy TTL check in each reader | Less code | Different answers, clone of a state that GC drops (Pitfall 4) | Never |
+| Verify-then-publish for raw-hash pins | Simple error messages | GC can run between the steps (Pitfall 3) | Never |
+| Keep `snapshot` commands next to tags | No CLI break | Two sources, `rehash` and GC miss one (Pitfall 20) | Only as an alias that calls the registry |
+| Name map as `HashMap<String, id>` | Copy of the snapshot code | Silent "last wins" (Pitfall 14) | Never |
+| No default TTL on temporary branches | Fewer options | Forgotten refs hold data forever (Pitfall 16) | Never |
+| Mark all refs by full walk | No new mark code | GC time linear in refs (Pitfall 17) | Up to a measured, documented limit |
 
 ## Integration Gotchas
 
 | Integration | Common Mistake | Correct Approach |
 |-------------|----------------|------------------|
-| FUSE-T stream socket | Second reader thread or reply under a lock | One reader; replies after guards are dropped; keep the send lock short |
-| fuser `Reply` | Dropping it on shutdown or panic | Reply to every queued request before exit; abort on worker panic |
-| Online GC | New unreferenced objects before `gc_begin` | Register job output as GC roots |
-| Segment compaction | Old snapshot records survive a rehash | Superseding record plus compaction test |
-| `fastcdc` crate | Treating the numbers as the whole algorithm | Record algorithm, normalization, seed and crate version; golden vectors |
+| Online GC (`gc_start_with`) | Read registry after `drop(gate)` | Capture registry under the gate, with `gc_begin_full`; keep the list for the whole GC |
+| Touched set | Assume a ref creation protects its target | A touch protects only objects put or read; publish, then verify by reading |
+| Commit path (`commit_cut`, `install_root`) | Add a second head-move path that skips the pre-root sync | One function for "objects, sync, record, sync" |
+| WAL rotation | Seed with root + snapshots only | Registry has its own log, or is in every seed |
+| `skip_due_gc` | Compare only `current_root()` | Include the registry epoch |
+| Write-log replay | Replay onto "the last root" | Session header with ref ID; replay first, whatever `--root` says |
+| `mount.lock` | Test `.exists()` | Test the flock; `mount.lock` only says "a crash left a tail" |
+| Scrub | `Missing` is always damage | Missing parent = pruned; name all ref kinds |
+| Rehash | Convert current + snapshots | Convert every ref and every commit; weak parents become "pruned" |
+| Debug lock rank checker | New locks without a rank | Add registry lock and root lock to the rank table before use |
+| FUSE-T / FSKit unmount | Rely on `destroy()` for temp cleanup | Cleanup by lock liveness and TTL |
 
 ## Performance Traps
 
 | Trap | Symptoms | Prevention | When It Breaks |
 |------|----------|------------|----------------|
-| Handoff cost on tiny ops | `getattr` latency up at N > 1 | Inline fast path on the reader | Always on macOS if no overlap |
-| Single pack appender | MB/s flat as N grows | S3 store-lock histograms; per-worker packs only after proof | About 3-4 workers at 530-910 MB/s hashing |
-| Kernel dir mutex | Same-directory creates do not scale | Decide on `PARALLEL_DIROPS`; benchmark it separately | Any N |
-| Flat map re-serialization | Commit time linear in files | Prolly prototype or defer | Hundreds of thousands of files |
-| Rehash index growth | RAM and merge load double | Pace the job; free old objects with GC | Stores near 100M objects |
-| Large profile writer buffers | RSS grows with open files | Count in the memory formula | 512 KiB max with 1000 open files |
+| Seed of every ref at each commit | Commit time grows with ref count | Registry log separate from the write log | About 10k refs (30 s timer, sync each) |
+| One full mark walk per ref | GC time grows linearly with refs | Exact visited set for fully walked nodes, or root diff | About 100 refs that share a 1M-inode tree |
+| Registry read at open | Slow mount with many temp refs | Checkpoint + bounded cache | 100k refs |
+| `root list` reads every commit object | Slow list, many small reads | Keep time, parent and kind in the registry record | 10k refs |
+| Prefix resolution by scan | Slow CLI | Sorted index | 100k refs |
+| Raw-hash verify walk | `pin add` takes minutes on a big state | Report progress; allow `--no-verify` only with `--wait-gc` | 1M inodes |
+| A GC request queued behind a long GC | `root create` times out | A worker thread for registry requests | A store whose GC takes more than 10 s |
 
 ## Security Mistakes
 
 | Mistake | Risk | Prevention |
 |---------|------|------------|
-| Rehash skips verification of old objects | Corruption gets a valid new ID | Verifying read; abort on mismatch |
-| Accepting a profile or hash from an untrusted store marker without validation | Panic (crate asserts) or huge allocation | Validate bounds at mount before any allocation |
-| Debug stats expose paths | Information leak in shared logs | Log inode numbers, not names, in lock and queue traces |
+| A name used as a file name (lock file, request) | Path traversal, `../` | Files named by UUID only |
+| Request directory writable by any local user | A local user deletes a root through the daemon | Mode 0700 owned by the store owner; check owner and mode when the daemon reads |
+| Decoding an object by guess (Pitfall 19) | A file chunk taken as a commit | Declared target kind, domain-separated commit hash |
+| Node ID from hostname | Leak of host identity into a store meant to be global | Random per-store ID |
+| Commit message and properties not bounded | Memory use, huge records | Size limits at the command and at decode |
 
 ## UX Pitfalls
 
 | Pitfall | User Impact | Better Approach |
 |---------|-------------|-----------------|
-| `rehash` prints no progress or an exit status that hides resume | User kills it, then fears a broken store | Progress, "safe to stop" message, `--resume` is automatic |
-| Profile flag on an existing store | Confusing silent no-op or silent change | Hard error that names the stored profile |
-| Hang on unmount with pending throttled writers | User force-kills the daemon | Bounded waits and an ordered shutdown |
+| "Ambiguous" with no candidates | User does not know what to type | List ID tail, kind, name, time |
+| `root delete` says "done" but no space comes back | User thinks it failed (space is freed by GC) | Print "freed by the next GC" and the `--gc` option; `--gc` really frees (Pitfall 12) |
+| Temporary branch vanishes after TTL while the user is away | Lost work | Warn in `list`; TTL counts from the last unmount; tombstone step (Pitfall 5) |
+| Request waits 10 s on a stale `mount.lock` | Looks like a hang | Flock-based state and a message that names the cause |
+| Clone of a mounted root gives an old state | "My latest file is missing" | Print the cloned state's age; `--commit` |
+| Pin of a deleted state fails late | User thinks the data was saved | Fail at once with the verify walk (Pitfall 3) |
 
 ## "Looks Done But Isn't" Checklist
 
-- [ ] **Worker pool:** Often missing a max-in-flight counter; verify N=4 shows more than 1 request in flight under the stress harness.
-- [ ] **Per-inode locks:** Often missing the revalidate step after ordered locking; verify create/rmdir/rename stress.
-- [ ] **Log order:** Often missing a replay-equality test under N threads; verify crash then replay equals pre-crash state.
-- [ ] **Budget:** Often missing the formula for queue, retry copies and writer buffers; verify `VmHWM` ceiling in S7.
-- [ ] **Read while write:** Often missing the GC pin; verify read, rewrite and GC loop without errors.
-- [ ] **Rehash:** Often missing the key-equality test with a fresh write; verify across sizes and multi-level manifests.
-- [ ] **Rehash:** Often missing snapshots; verify each snapshot's file contents match before and after.
-- [ ] **Rehash:** Often missing a crash after each durable step; verify with failpoints.
-- [ ] **CDC profile:** Often missing persistence; verify a mount with a different flag is refused.
-- [ ] **CDC profile:** Often missing the zero-shortcut per store; verify two profiles in one process.
-- [ ] **Prolly:** Often missing GC traversal; verify GC then read all data.
-- [ ] **Benchmarks:** Often missing size after GC; verify the report states cold or warm for each number.
+- [ ] **Registry:** often missing the seed or the rotation path — verify: 3 commits, kill -9, remount, registry equals the model.
+- [ ] **GC roots:** often missing one collector — verify: no `snapshot_roots` left; the same ref set drives online, request, offline, partitioned and rehash.
+- [ ] **GC and refs live:** often missing the loop test — verify: refs created, cloned, moved and deleted while GC runs on a tiny sort chunk; scrub clean.
+- [ ] **TTL:** often missing the injected clock — verify: jump +10 years and -1 day; tombstone step; a mounted ref does not expire.
+- [ ] **Temporary branch:** often missing the crash case — verify: kill -9 a `--temp` mount; the ref is cleaned by rule.
+- [ ] **Write log:** often missing the cross-root crash — verify: crash on B, mount A, no op of B is lost or applied to A.
+- [ ] **Request file:** often missing stale and duplicate cases — verify: stale `root delete` file at daemon start is ignored; two clients; kill mid-write.
+- [ ] **Names:** often missing numeric and hex names — verify: tag `2024`, name `cafe`, two refs with one name, three refs in one second resolved by prefix.
+- [ ] **Weak parents:** often missing both directions — verify: 1000 commits then GC shrinks to one state; scrub has no error for a freed parent.
+- [ ] **No-op commit:** often missing the tree compare — verify: an idle mount makes no new commit and no new GC.
+- [ ] **Delete with `--gc`:** often reports 0 — verify: bytes freed equal the unique data of the root.
+- [ ] **Clone:** often missing the delete-the-source case — verify: clone, delete source, GC, scrub, mount clone.
+- [ ] **Tags replace snapshots:** often missing rehash and scrub — verify: rehash a store that has all ref kinds; scrub names refs.
+- [ ] **Docs:** `docs/user/limits.md` has raw-hash caveat, TTL rules, clock rule, request-file behaviour.
 
 ## Recovery Strategies
 
 | Pitfall | Recovery Cost | Recovery Steps |
 |---------|---------------|----------------|
-| Rehash interrupted | LOW | Re-run `rehash`; steps are idempotent; GC frees leftovers |
-| Rehash laundered corruption (found later) | HIGH | Restore from a copy made before; the verifying read is the only prevention |
-| New objects swept by GC during rehash | MEDIUM | Re-run rehash from the old root (old objects are still referenced by the old root until the switch) |
-| Wrong CDC profile applied | MEDIUM | Re-chunk job is a new feature; until then, restore the marker value and accept lower dedup for the new data |
-| Deadlock in the pool | LOW | Set N=1 (default); crash replay path restores state |
-| Lock-poison cascade | LOW | Abort policy; replay on next mount |
+| Ref lost by seed or skip (6) | HIGH if GC already ran | Stop all mounts; find the last commit hashes in old segment files or from `scrub` output; recreate refs with `pin add <hash>` (works only if objects are still there); add a registry "fsck" that lists commit objects with no ref |
+| Ref points to missing objects (2, 3) | HIGH | `scrub` names the ref; delete the ref; restore the state from another ref if one shares the objects |
+| Log replayed on the wrong root (8) | HIGH | Stop; restore the segments from the copy taken before the mount; replay on the right root with an explicit `--replay-onto <ref>` |
+| Stale request executed (9) | MEDIUM | Registry log has the actor and request ID; `root undelete` within the tombstone window |
+| Mass TTL expiry (5) | LOW-MEDIUM with tombstones, HIGH without | `root list --expired`, `undelete` before the second GC cycle |
+| Forgotten temp refs (16) | LOW | `slicefs root gc-temp`, then GC |
+| Stale `mount.lock` (10) | LOW | Flock check says free; offline commands run; replay by mount |
+| Ambiguous name (14) | LOW | Use the ID from the list output |
 
 ## Pitfall-to-Phase Mapping
 
 | Pitfall | Prevention Phase | Verification |
 |---------|------------------|--------------|
-| 1 stale baseline | Spikes and baseline | New numbers recorded; issue texts updated |
-| 2 gate/inode inversion | Lock foundation, Budget and flusher | Rank checker plus parked-worker test |
-| 3 reply under lock | Worker pool | Structural test; unmount under load |
-| 4 head-of-line, starvation | Budget and flusher, Worker pool | `stat` p99 under 4 writers |
-| 5 uncancellable waits | Budget and flusher, Worker pool | Timeout test; `SIGTERM` under throttle |
-| 6 lock identity | Lock foundation | Stress on shared names |
-| 7 GC under readers | Lock foundation, Worker pool | Read/rewrite/GC loop |
-| 8 panic policy | Worker pool | Abort and replay test |
-| 9 budget and memory | Budget and flusher | RSS ceiling in S7 |
-| 10 blind tests | Spikes and baseline | In-flight counter in CI |
-| 11 macOS without S1 | Spikes and baseline, Worker pool | S1 result file; default N=1 |
-| 12 manifest shape | Rehash | Key equality with fresh write |
-| 13 wrong references | Rehash | Reachable-tag scan with allow-list |
-| 14 GC race | Rehash | GC running during rehash test |
-| 15 laundering | Rehash | Flipped-byte test |
-| 16 crash windows | Rehash | Failpoint after each fsync |
-| 17 mount lock | Rehash | `flock` race test |
-| 18 rehash memory | Rehash | RSS bound at synthetic large store |
-| 19 CDC persistence | CDC profiles | Golden vectors; refusal test |
-| 20 constants and static | CDC profiles | Two profiles in one process |
-| 21-23 prolly | Prolly evaluation | Baseline report; GC-after-prototype test |
-| 24 benchmark validity | Benchmark rules, then each | Rule sheet attached to each report |
+| 1 One root collector | GC from the registry | Grep: no `snapshot_roots`; all-kinds GC test through every path |
+| 2 Live registry vs mark | GC from the registry | Loop harness with tiny sort chunk; scrub clean |
+| 3 Raw hash revives garbage | Pins and TTL, Mount, Root commands | Publish-then-verify test with GC in parallel |
+| 4 Expiry as a record | Pins and TTL | Clone during expiry; mounted ref never expires |
+| 5 Clock jumps | Pins and TTL | Injected clock tests |
+| 6 Registry lost at rotation | Registry core | Rotation, kill, remount model test; 100k-ref commit benchmark |
+| 7 Crash order | Commit objects, Root commands | Fault point per path; 50-round crash run |
+| 8 Log with no root identity | Mount and write log | Cross-root crash matrix |
+| 9 Request file | Request file | Protocol tests (stale, duplicate, torn) |
+| 10 Mounted? by `mount.lock` | Registry core | Four-state tests per command |
+| 11 Per-root lock | Registry core, Root commands | Delete vs mount race test |
+| 12 GC skipped | GC from the registry | Delete then GC frees bytes on a mounted store |
+| 13 Weak parents | Commit objects | 1000-commit shrink test; scrub with a freed parent |
+| 14 Names | Registry core | Resolution table test |
+| 15 UUIDv7 prefix | Registry core | Three refs in one second |
+| 16 Temp refs leak | Pins and TTL, Mount | kill -9 loop; registry has 0 temp refs |
+| 17 Mark cost | GC from the registry (measure first) | Benchmark with 1, 100, 10k refs |
+| 18 Pin of a directory | Registry core (decision) | Plan states the supported target kinds |
+| 19 Type confusion | Commit objects | Test: a file that holds a commit encoding is not taken as a commit |
+| 20 Two sources | Tags replace snapshots | `SnapshotRecord` removed; rehash and scrub tests |
+| 21 Clone of mounted | Root commands | Clone with and without `--commit` |
+| 22 Default and last root | Root commands | #90 acceptance tests |
+| 23 Crash model | Crash tests and docs | Model covers all ref ops |
+
+**Research flags for the roadmap:**
+- **Needs a design decision or spike before planning:** registry placement (own log or in segments) (6); live-set protocol and lock order (2, 3); mark cost with many refs (17); pin target kinds (18); clock and tombstone rules (5).
+- **Standard patterns, plan directly:** name and ID resolution (14, 15), per-root flock (11), state helper (10), commit hash rules (13, 19).
 
 ## Sources
 
-- `docs/research/multithreaded-request-handling.md` (not repeated here); issues #19, #21, #22, #62, #67, #127 (`gh issue view`).
-- Code read in this repo: `crates/chunk-store/src/{file.rs,hash.rs,lib.rs}`, `crates/metadata/src/{store.rs,directory.rs,mount_lock.rs,gc/mod.rs,segment/}`, `crates/slicefs-cli/src/{filesystem.rs,content.rs,commit_timer.rs,online_gc.rs}`, `vendor/fuser/{PATCHES.md,src/channel.rs,src/reply.rs,src/request.rs,src/lib.rs}`, `benchmarks/*.fio`; git log for #108 (HIGH).
-- `fastcdc` 3.2.1 source in the local cargo registry: bounds asserts and `logarithm2` (HIGH).
-- Kernel and FS design points (per-inode lock rank, ZFS and jbd2 wait rules) come from the research doc's cited sources (MEDIUM). Dolt boundary-probability detail comes only from the text of issue #19 (LOW). `std::sync::RwLock` fairness, fio buffer defaults, and FUSE-T behaviour were not verified (LOW).
+**Code (HIGH, read in this run):**
+- `crates/slicefs-cli/src/filesystem.rs` (`gc_start_with`, `gc_exact_paced`, roots read after `drop(gate)`)
+- `crates/slicefs-cli/src/online_gc.rs` (request file, `skip_due_gc`, `PICKUP_TIMEOUT`, thread start cleanup)
+- `crates/slicefs-cli/src/gc.rs` (offline root list, `mount.lock` test)
+- `crates/slicefs-cli/src/snapshot.rs`, `header.rs` (store flock, `store_lock_held`), `mount.rs` (replay at mount, `auto_snapshot`)
+- `crates/slicefs-cli/src/oplog.rs`, `docs/design/write-log.md` (replay model, one global log)
+- `crates/metadata/src/store.rs` (`rotate_wal`, commit seed, `snapshots_by_name`, `find_snapshot`, `snapshot_roots`)
+- `crates/metadata/src/segment/{reader,compaction}.rs`, `crates/metadata/src/wal/mod.rs`, `mount_lock.rs`, `snapshot.rs`
+- `crates/metadata/src/rehash/mod.rs`, `crates/slicefs-cli/src/scrub.rs`
+- `crates/chunk-store/src/mark.rs`, `docs/design/chunk-store.md` ("Online GC", touched set), `docs/design/metadata-maps.md`
+- `crates/metadata/tests/gc_prolly_tests.rs:339` (`snapshot_roots_cost_one_walk_each`)
+- GitHub issues #86, #88, #89, #90, #91
+
+**Prior art (MEDIUM; web results cross-checked, none is a primary spec):**
+- [git-gc documentation, prune expiry](https://git-scm.com/docs/git-gc/2.38.0)
+- [git mailing list, gc vs concurrent ref update race](https://lore.kernel.org/git/87sgvrax0o.fsf@evledraar.gmail.com/)
+- [containerd garbage collection, leases and roots](https://containerd.io/docs/2.2/garbage-collection/)
+- [IPFS pinning docs](https://docs.ipfs.tech/how-to/pin-files/)
+- RFC 9562 UUIDv7 layout (48-bit ms timestamp, then version and random bits): from memory, not fetched in this run (MEDIUM)
+
+**Not found:** no authoritative write-up of an IPFS pin-versus-GC data-loss race (LOW); the search found only a stall and a deadlock report.
+
+---
+*Pitfalls research for: git-like commits and refs on a content-addressed dedup store with online GC (SliceFS v2.4)*
+*Researched: 2026-11-29*
