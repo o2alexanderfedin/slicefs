@@ -136,7 +136,8 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   with 1 ref), and a commit takes 95 to 104 ms (85 ms with 1 ref). The hard
   caps are 16,384 refs and a 32 MiB registry. A GC with 10,000 refs on
   commits that share one 1,000,000-file state marks in 11.24 s (3.95 s with
-  1 ref). These numbers are from a Mac with an Intel CPU; fsync costs differ
+  1 ref; the files of that state share their content, so this is the time
+  of the tree walk). These numbers are from a Mac with an Intel CPU; fsync costs differ
   on Linux. See [docs/research/ref-scale.md](../research/ref-scale.md).
 - No command makes a tag, and no command mounts one. A store has one
   writable root; more roots per store are a design only

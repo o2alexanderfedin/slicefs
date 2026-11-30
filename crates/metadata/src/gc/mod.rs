@@ -190,8 +190,12 @@ fn tmp_err(e: chunk_store::Error) -> MetaError {
 /// its changed level-1 nodes ([`LEVEL1_ROOT_KEYS`]).
 pub(crate) const SEEN_CAP_BYTES: usize = 16 << 20;
 
-/// What one entry of [`Seen`] costs in RAM: an `ObjectId` of `ID_LEN` bytes
-/// plus its hash-table slot and growth slack.
+/// What one entry of [`Seen`] is counted at: an `ObjectId` of `ID_LEN` bytes
+/// plus its hash-table slot and growth slack. The real cost is higher: a
+/// std `HashSet` of 33-byte IDs takes 34 bytes per bucket and up to twice
+/// the buckets of its entries, so a full set (most entries in one map) takes
+/// about 18 MiB, and up to about 27 MiB for a short time while a table grows
+/// (the old and the new table exist together). Still a fixed bound.
 const SEEN_ENTRY_BYTES: usize = 64;
 
 /// The visited set of one strict mark walk (GC-03): the prolly nodes
@@ -353,6 +357,8 @@ fn mark_with(
 /// content object, and each chunk those list (checked with
 /// `ChunkStore::contains`: a read of the leaf chunks is not needed and would
 /// not show a missing one). An error names the missing object and its value.
+/// A read I/O error stays `MetaError::Io` (the walk keeps it too); an index
+/// read error in `contains` still counts as missing.
 ///
 /// It streams as the mark does: one path of nodes at a time, no list of keys,
 /// no sorter, so RAM does not grow with the state. It does not touch: no GC
@@ -390,7 +396,11 @@ fn check_value(cs: &ChunkStore, key: &ObjectKey) -> Result<(), MetaError> {
             missing = Some(id);
         }
     })
-    .map_err(|e| MetaError::Corrupted(format!("object {}: {e}", key.to_hex())))?;
+    .map_err(|e| match e {
+        // A read I/O error (or a store wait timeout) is not a lost object.
+        chunk_store::Error::Io(e) => MetaError::Io(e),
+        e => MetaError::Corrupted(format!("object {}: {e}", key.to_hex())),
+    })?;
     match missing {
         Some(id) => Err(MetaError::Corrupted(format!("object {id:?} of value {} is missing", key.to_hex()))),
         None => Ok(()),

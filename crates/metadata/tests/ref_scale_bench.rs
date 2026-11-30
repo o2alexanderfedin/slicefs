@@ -7,7 +7,8 @@
 //! cost of a commit, the cost of `gc_roots` and the cost of the GC mark. The
 //! mark runs to the end and is then aborted: nothing is deleted.
 //!
-//! Run by hand, in release mode (a full run takes about an hour):
+//! Run by hand, in release mode (the recorded full run took about 20
+//! minutes on its host):
 //!
 //! ```text
 //! cargo test --release -p metadata --test ref_scale_bench -- --ignored --nocapture

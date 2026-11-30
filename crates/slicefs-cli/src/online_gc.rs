@@ -315,7 +315,9 @@ pub fn spawn_online_gc_with(
                 last_took = t.elapsed().saturating_sub(waited);
                 // The state when this GC took its roots, not after it: a
                 // change during the GC then counts as a change. A GC that
-                // took no roots leaves no state, and the next one runs.
+                // failed before its registry capture (its start or commit)
+                // leaves no state, and the next one runs; one that failed
+                // on its roots leaves the state of its capture.
                 (last_root, last_epoch) = fs.take_gc_roots_at().unwrap_or((None, 0));
                 drop(fs);
                 last = Instant::now();

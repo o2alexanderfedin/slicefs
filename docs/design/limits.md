@@ -86,10 +86,13 @@ held whole in RAM.
   limit in RAM. A registry as a prolly tree is later work.
 - GC gets its roots from the registry, plus the head. The mark keeps an
   exact visited set of tree nodes for each map (internal nodes and leaves,
-  with leaves at most a quarter of it), at most 16 MiB in total. A node that
+  with leaves at most a quarter of it), at most 262,144 entries. That is
+  about 18 MiB of RAM when full, and up to about 27 MiB for a short time
+  while a hash table grows (the old and the new table exist together). A node that
   an earlier root of the same mark has walked is skipped before it is read.
   So refs whose trees share nodes cost one walk plus their changed paths.
-  Measured on a 1,000,000-file state: the mark takes 3.95 s with 1 root,
+  Measured on a 1,000,000-file state whose files share their content (so
+  the time is the tree walk): the mark takes 3.95 s with 1 root,
   4.03 s with 100 roots and 11.24 s with 10,000 roots, which is less than
   1 ms for each extra root. The leaves fit in the set only up to about
   2,000,000 files. Past that, each extra ref reads again the leaves under the

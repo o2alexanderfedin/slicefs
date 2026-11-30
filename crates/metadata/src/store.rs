@@ -425,8 +425,9 @@ pub enum RefChangeError {
     NotACommit { id: RefId, name: Option<String>, target: ObjectKey, reason: String },
     /// The commit of a raw-hash target is not whole: an object of its state
     /// (a tree node, a manifest, a content object or a chunk) is missing or
-    /// does not read. A ref to it would point at lost data. Nothing changes
-    /// (protocol C step 3, phase 32).
+    /// damaged. A ref to it would point at lost data. Nothing changes
+    /// (protocol C step 3, phase 32). A read I/O error or a store wait
+    /// timeout during the verify is `Store` instead (review IN-06).
     #[error(
         "registry change refused: ref {id}{name}: target {target} is not whole in the store: {reason}",
         name = name_suffix(name),
@@ -1612,11 +1613,11 @@ impl DictMetadataStore {
             if s0.active {
                 return Err(gc_running());
             }
-            crate::gc::verify_closure(&self.cs, &entry.target, &commit.tree).map_err(|e| RefChangeError::TargetUnresolved {
-                id: entry.id,
-                name: name.clone(),
-                target: entry.target,
-                reason: e.to_string(),
+            crate::gc::verify_closure(&self.cs, &entry.target, &commit.tree).map_err(|e| match e {
+                // A read I/O error or a store wait timeout: the store was
+                // busy or failed, the target is not known to be lost.
+                MetaError::Io(e) => RefChangeError::Store(MetaError::Io(e)),
+                e => RefChangeError::TargetUnresolved { id: entry.id, name: name.clone(), target: entry.target, reason: e.to_string() },
             })?;
             let hook = self.ref_verify_hook.lock().clone();
             if let Some(hook) = hook {

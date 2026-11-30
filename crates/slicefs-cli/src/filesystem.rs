@@ -2466,15 +2466,14 @@ impl SliceFsFilesystem {
         // gate hold. Only the copy is made under the gate; the commit objects
         // are read after it is dropped (up to 16,384 reads must not block
         // every request).
-        let capture = committed.is_ok().then(|| self.meta.gc_capture());
+        let committed = committed.map(|_| self.meta.gc_capture());
         drop(gate);
-        if let Err(e) = committed {
-            self.content.gc_abort();
-            return Err((false, format!("GC start: commit failed: {e}")));
-        }
-        let Some(capture) = capture else {
-            self.content.gc_abort();
-            return Err((false, "GC start: no registry capture".into()));
+        let capture = match committed {
+            Ok(capture) => capture,
+            Err(e) => {
+                self.content.gc_abort();
+                return Err((false, format!("GC start: commit failed: {e}")));
+            }
         };
         // The roots come from the registry and the head, nowhere else
         // (GC-01). A registry commit that cannot be read stops the GC.

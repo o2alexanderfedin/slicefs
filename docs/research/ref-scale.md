@@ -7,8 +7,10 @@ whole in every commit. The other is the GC mark, which must walk every root
 that a ref names ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
 
 Short answer: with 10,000 refs the registry is 768,900 bytes and a commit
-takes 95 to 104 ms, the same as with 1 ref. The GC mark of 10,000 roots takes
-11.24 s, against 3.95 s for 1 root. Before the visited set (plan 32-04), the
+takes 95 to 104 ms (85 ms with 1 ref). The GC mark of 10,000 roots takes
+11.24 s, against 3.95 s for 1 root. The test state shares its file content, so
+these mark times are the time of the tree walk, not of a store with distinct
+content. Before the visited set (plan 32-04), the
 mark cost about 4 s for each distinct root. The soft limit of about 10,000
 refs holds on the measured host.
 
@@ -25,7 +27,9 @@ FILES=1000000 REFS=1,100,10000 cargo test --release -p metadata \
 
 - The store is `testkit::bulk_store` with 1,000,000 files in 1,000
   directories, an xattr on every 10th file and one refcount entry per file.
-  It has 30,290 objects. No FUSE mount is used; the store is built and read
+  It has 30,290 objects: the files share their content (one content object
+  for each group), so nearly all objects are prolly nodes, and a mark time
+  here is the time of the tree walk. No FUSE mount is used; the store is built and read
   with the metadata API.
 - The write log is the real one (`WalConfig::PerOp`), so every `put_ref` and
   every commit pays its fsync.
@@ -103,9 +107,10 @@ the rest before it is read.
   once per GC part, outside the gate, and the hard cap of 16,384 refs bounds
   it at about 1.2 s. It is recorded and not fixed: it has no value at this
   size.
-- The visited set holds internal nodes and leaves, at most 16 MiB in total
-  (262,144 entries of 64 bytes), with leaves at most a quarter of it (65,536
-  leaves). So each extra ref walks only its changed path. If the shared state
+- The visited set holds internal nodes and leaves, at most 262,144 entries
+  (16 MiB counted at 64 bytes each; the hash tables of 33-byte IDs take about
+  18 MiB when full, and up to about 27 MiB for a short time while a table
+  grows), with leaves at most a quarter of it (65,536 leaves). So each extra ref walks only its changed path. If the shared state
   has more than 65,536 leaf nodes, the leaves are not all remembered, and an
   extra ref walks again the leaves under the level-1 nodes that its changes
   reach. Past the whole cap the cost grows toward one walk per ref. This is
