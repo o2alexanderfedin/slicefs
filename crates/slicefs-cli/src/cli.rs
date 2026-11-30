@@ -9,8 +9,8 @@
 //! - `stats`    — show store statistics (dedup ratio, block counts, etc.)
 //! - `scrub`    — check every stored object and list the files that a bad
 //!   object damages
-//! - `root`     — list the refs of a store (branches, tags, pins); more
-//!   `root` commands change them
+//! - `root`     — `root list` shows the refs of a store (branches, tags,
+//!   pins); `root create` makes a branch at an empty commit
 
 use std::path::PathBuf;
 

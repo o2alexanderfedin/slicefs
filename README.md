@@ -59,7 +59,7 @@ Windows is not supported yet.
 │   ├── chunk-store/           # FastCDC + BLAKE3 objects in pack files: index, zstd, crash scan, GC
 │   ├── prolly/                # Prolly trees of the metadata maps: node format, boundary rule, cursor, builder
 │   ├── metadata/              # Inodes, directories, manifests, xattrs, WAL, segments, commits, ref registry, GC mark
-│   └── slicefs-cli/           # `slicefs` binary — mount, unmount, seed, gc, rehash, stats, scrub
+│   └── slicefs-cli/           # `slicefs` binary — mount, unmount, seed, gc, rehash, stats, scrub, root
 ├── benchmarks/
 ├── .github/workflows/ci.yml   # CI: cargo test + pjdfstest (Linux), cargo test (macOS)
 └── .planning/                 # Design docs, roadmap, phase artifacts
