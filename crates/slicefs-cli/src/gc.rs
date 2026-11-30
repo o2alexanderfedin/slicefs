@@ -7,7 +7,7 @@
 //! ```
 //!
 //! Both modes have an exact mark in sorted temp files (`<store>/gc-tmp`),
-//! so the RAM of the mark does not grow with the file, object or snapshot
+//! so the RAM of the mark does not grow with the file, object or ref
 //! count (#207). The normal GC (`ChunkStore::gc_finish_exact`) punches
 //! mostly live packs and compacts mostly dead ones; `--full` compacts every
 //! pack with a dead record and punches nothing, so every dead object goes
@@ -26,10 +26,12 @@
 //! 1. If the store is mounted (`mount.lock` present), asks the mount to run
 //!    the GC (see `online_gc`) and waits for the outcome.
 //! 2. Loads the segment files to reconstruct the dictionary and last committed root.
-//! 3. Marks every object in the chunk store (`packs/`) that the current
-//!    root and the snapshot roots reach: metadata nodes and file content.
-//!    Deletes, compacts or punches the packs (#25).
-//! 4. Compacts the segment files and prints statistics.
+//! 3. Marks every object in the chunk store (`packs/`) that the registry
+//!    roots reach (`StoreState::gc_roots`: the commit and the tree of every
+//!    ref, and of the head): metadata nodes and file content. Refuses, and
+//!    deletes nothing, when the registry did not load or a ref's commit is
+//!    missing. Deletes, compacts or punches the packs (#25).
+//! 4. Prints statistics.
 //!
 //! On a mounted store, the mount's GC thread does the work.
 
@@ -37,10 +39,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use chunk_store::{ChunkStore, NoPacer};
-use slicefs_traits::key::ObjectKey;
 
-use metadata::gc::{live_objects_exact, GarbageCollector};
-use metadata::segment::load_store_from_segments;
+use metadata::gc::{live_objects_exact, GcRoots};
+use metadata::segment::scan_store;
 
 /// Bytes of all files under `path`: (apparent size, allocated on disk).
 pub fn store_usage(path: &Path) -> (u64, u64) {
@@ -104,12 +105,12 @@ pub fn run_gc_mode(store_path: &Path, full: bool) -> Result<(), Box<dyn std::err
 /// The GC of the chunk store (mark and sweep, a full GC if `full`) on a
 /// store that the caller has open and holds the store lock for (`gc_report`,
 /// rehash). It takes no lock, opens nothing and does not touch the segments.
-/// `roots` must be every live root (the current root and every snapshot
-/// root): an object that no root reaches is deleted. A failed mark stops
+/// `roots` must be every live root (`StoreState::gc_roots`: the one root
+/// function): an object that no root reaches is deleted. A failed mark stops
 /// before anything is deleted.
 pub fn gc_on_open_store(
     cs: &Arc<ChunkStore>,
-    roots: &[ObjectKey],
+    roots: &GcRoots,
     full: bool,
 ) -> Result<chunk_store::GcStats, Box<dyn std::error::Error>> {
     let no_stop = std::sync::atomic::AtomicBool::new(false);
@@ -119,29 +120,36 @@ pub fn gc_on_open_store(
     match gc_exact(cs, roots, full, &no_stop) {
         Err((true, e)) => {
             tracing::warn!("GC: {e}; no room for the temp files of the exact mark, so a partitioned GC runs");
-            let mut start = || {
-                let b = cs.gc_begin().map_err(|e| format!("GC start: chunk store error: {e}"))?;
-                Ok((roots.to_vec(), Vec::new(), b))
-            };
-            let st = metadata::gc::run_partitioned(cs, &mut start, &no_stop, &NoPacer, &NoPacer)
-                .map_err(|e| format!("GC of file content failed: {e}"))?;
-            Ok(st.ok_or("GC mark stopped, nothing deleted")?)
+            gc_partitioned(cs, roots)
         }
         r => r.map_err(|(_, e)| e.into()),
     }
+}
+
+/// The partitioned GC (no temp files): the mark in RAM, in parts of the ID
+/// space. It takes both root lists of `roots`, so the commit objects stay.
+pub fn gc_partitioned(cs: &Arc<ChunkStore>, roots: &GcRoots) -> Result<chunk_store::GcStats, Box<dyn std::error::Error>> {
+    let no_stop = std::sync::atomic::AtomicBool::new(false);
+    let mut start = || {
+        let b = cs.gc_begin().map_err(|e| format!("GC start: chunk store error: {e}"))?;
+        Ok((roots.meta_roots.clone(), roots.file_roots.clone(), b))
+    };
+    let st = metadata::gc::run_partitioned(cs, &mut start, &no_stop, &NoPacer, &NoPacer)
+        .map_err(|e| format!("GC of file content failed: {e}"))?;
+    Ok(st.ok_or("GC mark stopped, nothing deleted")?)
 }
 
 /// The exact GC of [`gc_on_open_store`]. The error says (`true`) when it
 /// failed for a full disk.
 fn gc_exact(
     cs: &Arc<ChunkStore>,
-    roots: &[ObjectKey],
+    roots: &GcRoots,
     full: bool,
     no_stop: &std::sync::atomic::AtomicBool,
 ) -> Result<chunk_store::GcStats, (bool, String)> {
     let full_disk = |e: &chunk_store::Error| matches!(e, chunk_store::Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull);
     let boundary = cs.gc_begin_full().map_err(|e| (full_disk(&e), format!("GC start: chunk store error: {e}")))?;
-    let ids = match live_objects_exact(cs, roots, &[], no_stop) {
+    let ids = match live_objects_exact(cs, &roots.meta_roots, &roots.file_roots, no_stop) {
         Ok(Some(ids)) => ids,
         Ok(None) => {
             cs.gc_abort();
@@ -176,38 +184,32 @@ pub fn gc_report(store_path: &Path, full: bool) -> Result<String, Box<dyn std::e
     let before = store_usage(store_path);
     let segs_dir = store_path.join("segments");
 
-    // Step 2: Load last committed root from segment files (no Dictionary needed).
-    let (root_opt, snapshots) = load_store_from_segments(&segs_dir)
-        .map_err(|e| format!("failed to load segments: {}", e))?;
-
-    // Collect roots: current live root + all snapshot roots.
-    // Snapshot roots must be included so GC does not reclaim blocks still
-    // referenced by a snapshot that predates the most recent commit.
-    let mut roots: Vec<_> = root_opt.into_iter().collect();
-    for snap in &snapshots {
-        roots.push(snap.root);
+    // Step 2: replay the segments: the head and the registry. An error (the
+    // registry did not load whole) refuses the GC before anything is read
+    // for deletion.
+    let state = scan_store(&segs_dir).map_err(|e| format!("GC refused: the registry did not load: {e}"))?;
+    if state.head.is_none() {
+        return Err(format!("no committed state found in segments at {}", segs_dir.display()).into());
     }
 
-    // Step 3: Mark and sweep the stored objects. A failed mark (missing
-    // object, bad record) stops here, before anything is deleted.
+    // Step 3: the roots (the one root function), then mark and sweep the
+    // stored objects. A failed root read or a failed mark (missing object,
+    // bad record) stops here, before anything is deleted.
     let mut io = crate::content::store_io(store_path)?;
+    let roots = state.gc_roots(&mut io).map_err(|e| format!("GC refused: {e}"))?;
     let cs = std::sync::Arc::clone(io.store());
     let content = gc_on_open_store(&cs, &roots, full)?;
     cs.close()?;
 
-    let gc = GarbageCollector::new(segs_dir);
-    let stats = gc.run_gc(&mut io, &roots)
-        .map_err(|e| format!("GC failed: {}", e))?;
     drop(io);
     drop(cs);
 
     // Step 4: Report statistics.
     Ok(format!(
-        "GC{}: {}\n{}\nGC complete: scanned {} entries, removed {}, compacted {} segments",
+        "GC{}: {}\n{}",
         if full { " (full)" } else { "" },
         stats_line(&content),
         usage_line(before, store_usage(store_path)),
-        stats.entries_scanned, stats.entries_removed, stats.segments_compacted
     ))
 }
 
@@ -245,17 +247,19 @@ mod tests {
             m.unlink(r, &format!("f{i}")).unwrap();
         }
         let root = m.commit().unwrap();
+        let roots = m.gc_roots().unwrap();
+        assert_eq!(roots.meta_roots, [root]);
         cs.sync().unwrap();
         let objects = cs.stats().objects;
         let tmp = dir.path().join("gc-tmp");
         std::fs::write(&tmp, b"not a directory").unwrap();
         for full in [false, true] {
-            let e = gc_on_open_store(&cs, &[root], full).unwrap_err().to_string();
+            let e = gc_on_open_store(&cs, &roots, full).unwrap_err().to_string();
             assert!(e.contains("GC mark failed, nothing deleted") && !e.contains("orrupt"), "full {full}: {e}");
             assert_eq!(cs.stats().objects, objects, "full {full}: something was deleted");
         }
         std::fs::remove_file(&tmp).unwrap();
-        let st = gc_on_open_store(&cs, &[root], false).unwrap();
+        let st = gc_on_open_store(&cs, &roots, false).unwrap();
         assert!(st.removed_objects > 0, "no garbage to free: {st:?}");
     }
 }

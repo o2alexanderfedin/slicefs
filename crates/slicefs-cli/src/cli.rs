@@ -5,7 +5,6 @@
 //! - `unmount`  — unmount a SliceFS volume
 //! - `seed`     — ingest files from a source directory into a store
 //! - `gc`       — run offline garbage collection
-//! - `snapshot` — create, list, and switch snapshots
 //! - `stats`    — show store statistics (dedup ratio, block counts, etc.)
 //! - `scrub`    — check every stored object and list the files that a bad
 //!   object damages
@@ -65,19 +64,14 @@ pub enum Cmd {
         /// - flush-on-fsync: keep up to 4 MiB of records in RAM; write them to
         ///   the log at fsync, at a commit, or when they pass 4 MiB
         /// - periodic: as flush-on-fsync, and also sync the log every 5 s
-        /// - no-wal: no write-ahead log (testing only; data loss on crash)
+        /// - no-wal: no request log; commits and ref changes are still written
+        ///   and synced, requests since the last commit are lost on a crash
         ///
         /// After a crash with no fsync, flush-on-fsync and periodic can lose up
         /// to the last 4 MiB of records, and a file can come back shorter: a
         /// correct first part of the data that was written.
         #[arg(long, value_name = "STRATEGY", value_parser = ["per-op", "flush-on-fsync", "periodic", "no-wal"])]
         wal_strategy: Option<String>,
-        /// Mount a specific snapshot read-only (by version number or name).
-        #[arg(long)]
-        snapshot: Option<String>,
-        /// Automatically create a snapshot on clean unmount.
-        #[arg(long, default_value_t = false)]
-        auto_snapshot: bool,
         /// FUSE-T backend (macOS): fskit, the default and only backend.
         /// Needs the FUSE-T extension enabled in System Settings.
         #[arg(long, value_name = "BACKEND")]
@@ -206,7 +200,7 @@ pub enum Cmd {
         /// which punches mostly live packs and can leave dead records that
         /// no whole 4 KiB block holds. RAM: both modes have an exact mark
         /// in sorted temp files in the store, so RAM does not grow with the
-        /// file or snapshot count. Disk: no temp file while the keys fit in
+        /// file or ref count. Disk: no temp file while the keys fit in
         /// a 4 MiB buffer; else about 33 bytes per key per root (about 3
         /// keys per file), up to twice that at the last merge, and the
         /// exact mark (about 33 bytes per object, up to twice that). With
@@ -220,7 +214,7 @@ pub enum Cmd {
     },
 
     /// Convert an offline store to another hash: rewrite every live
-    /// object, switch the root and every snapshot in one step, record the
+    /// object, switch the head and every ref in one step, record the
     /// hash, and free the old objects with a full GC. The store must not be
     /// mounted.
     Rehash {
@@ -235,16 +229,7 @@ pub enum Cmd {
         store: PathBuf,
     },
 
-    /// Manage snapshots for a SliceFS block store.
-    ///
-    /// Snapshots capture an immutable point-in-time view of the filesystem.
-    /// The store must NOT be mounted when running snapshot commands.
-    Snapshot {
-        #[command(subcommand)]
-        action: SnapshotAction,
-    },
-
-    /// Show store statistics: dedup ratio, block counts, snapshot info, refcount distribution.
+    /// Show store statistics: dedup ratio, block counts, refcount distribution.
     ///
     /// Works on both mounted and unmounted stores (read-only scan).
     Stats {
@@ -254,7 +239,7 @@ pub enum Cmd {
 
     /// Check every stored object and list the files that a bad object damages.
     ///
-    /// It reads each object of the live root and of each snapshot once and
+    /// It reads each object of the live root and of each ref once and
     /// checks its CRC and its hash. When it finds damage, it walks the
     /// directories again and prints the paths that use each bad object. On a
     /// mounted store, writes that are not committed yet are not checked.
@@ -281,45 +266,6 @@ impl Cmd {
             _ => None,
         }
     }
-}
-
-/// Snapshot subcommands.
-#[derive(Subcommand, Debug)]
-pub enum SnapshotAction {
-    /// Create a new snapshot of the current committed state.
-    Create {
-        /// Path to the SliceFS block store directory.
-        store: PathBuf,
-        /// Optional human-readable name/tag for the snapshot.
-        #[arg(long)]
-        name: Option<String>,
-    },
-    /// List all snapshots in the store.
-    List {
-        /// Path to the SliceFS block store directory.
-        store: PathBuf,
-    },
-    /// Switch the live filesystem root to a snapshot's root.
-    ///
-    /// Automatically saves the current state as an auto-snapshot before switching.
-    Switch {
-        /// Path to the SliceFS block store directory.
-        store: PathBuf,
-        /// Snapshot version number or name to switch to.
-        version_or_name: String,
-    },
-    /// Delete a snapshot. The store must be unmounted.
-    ///
-    /// Only the snapshot record goes; the next `slicefs gc` (or the online GC
-    /// of a mount) frees the objects that no other root uses. The live tree
-    /// and the other snapshots do not change. A crash leaves the snapshot
-    /// present or deleted, never half.
-    Delete {
-        /// Path to the SliceFS block store directory.
-        store: PathBuf,
-        /// Snapshot version number or name to delete.
-        version_or_name: String,
-    },
 }
 
 #[cfg(test)]
@@ -590,102 +536,13 @@ mod tests {
         }
     }
 
-    // ── Snapshot CLI tests ───────────────────────────────────────────────────
+    // ── Removed snapshot surface ─────────────────────────────────────────────
 
     #[test]
-    fn test_snapshot_create_no_name() {
-        let cli = Cli::try_parse_from(["slicefs", "snapshot", "create", "/data"]).unwrap();
-        match cli.command {
-            Cmd::Snapshot { action: SnapshotAction::Create { store, name } } => {
-                assert_eq!(store, PathBuf::from("/data"));
-                assert!(name.is_none());
-            }
-            _ => panic!("expected Snapshot::Create"),
-        }
-    }
-
-    #[test]
-    fn test_snapshot_create_with_name() {
-        let cli = Cli::try_parse_from([
-            "slicefs", "snapshot", "create", "/data", "--name", "release-1.0",
-        ])
-        .unwrap();
-        match cli.command {
-            Cmd::Snapshot { action: SnapshotAction::Create { store, name } } => {
-                assert_eq!(store, PathBuf::from("/data"));
-                assert_eq!(name.as_deref(), Some("release-1.0"));
-            }
-            _ => panic!("expected Snapshot::Create with name"),
-        }
-    }
-
-    #[test]
-    fn test_snapshot_list() {
-        let cli = Cli::try_parse_from(["slicefs", "snapshot", "list", "/data"]).unwrap();
-        match cli.command {
-            Cmd::Snapshot { action: SnapshotAction::List { store } } => {
-                assert_eq!(store, PathBuf::from("/data"));
-            }
-            _ => panic!("expected Snapshot::List"),
-        }
-    }
-
-    #[test]
-    fn test_snapshot_switch_by_version() {
-        let cli =
-            Cli::try_parse_from(["slicefs", "snapshot", "switch", "/data", "3"]).unwrap();
-        match cli.command {
-            Cmd::Snapshot { action: SnapshotAction::Switch { store, version_or_name } } => {
-                assert_eq!(store, PathBuf::from("/data"));
-                assert_eq!(version_or_name, "3");
-            }
-            _ => panic!("expected Snapshot::Switch"),
-        }
-    }
-
-    #[test]
-    fn test_snapshot_switch_by_name() {
-        let cli = Cli::try_parse_from([
-            "slicefs", "snapshot", "switch", "/data", "release-1.0",
-        ])
-        .unwrap();
-        match cli.command {
-            Cmd::Snapshot { action: SnapshotAction::Switch { store, version_or_name } } => {
-                assert_eq!(store, PathBuf::from("/data"));
-                assert_eq!(version_or_name, "release-1.0");
-            }
-            _ => panic!("expected Snapshot::Switch by name"),
-        }
-    }
-
-    #[test]
-    fn test_mount_with_snapshot_flag() {
-        let cli = Cli::try_parse_from([
-            "slicefs", "mount", "/mnt", "--store", "/data", "--snapshot", "3",
-        ])
-        .unwrap();
-        match cli.command {
-            Cmd::Mount { snapshot, auto_snapshot, .. } => {
-                assert_eq!(snapshot.as_deref(), Some("3"));
-                assert!(!auto_snapshot);
-            }
-            _ => panic!("expected Mount with --snapshot"),
-        }
-    }
-
-    #[test]
-    fn test_mount_with_auto_snapshot_flag() {
-        let cli = Cli::try_parse_from([
-            "slicefs", "mount", "/mnt", "--store", "/data", "--auto-snapshot",
-        ])
-        .unwrap();
-        match cli.command {
-            Cmd::Mount { snapshot, auto_snapshot, .. } => {
-                assert!(snapshot.is_none());
-                assert!(auto_snapshot);
-            }
-            _ => panic!("expected Mount with --auto-snapshot"),
-        }
+    fn test_snapshot_command_and_mount_flags_are_rejected() {
+        assert!(Cli::try_parse_from(["slicefs", "snapshot", "list", "/data"]).is_err());
+        assert!(Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--snapshot", "3"]).is_err());
+        assert!(Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--auto-snapshot"]).is_err());
     }
 
     // ── Stats / Scrub / JSON CLI tests ───────────────────────────────────────

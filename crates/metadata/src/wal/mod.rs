@@ -8,13 +8,21 @@
 //! | PerOp        | Each completed request                 | After fsync or commit      |
 //! | FlushOnFsync | All but at most the last 4 MiB of records | After fsync or commit   |
 //! | Periodic     | As FlushOnFsync                        | After fsync, commit, timer |
-//! | NoWal        | None (testing only)                    | None                       |
+//! | NoWal        | Roots and ref records only             | Roots and ref records only |
 //!
 //! PerOp writes each operation record into the segment file at once (one
 //! `write()`, no disk sync). FlushOnFsync and Periodic hold records in RAM,
 //! at most `BUFFER_CAP_BYTES`; past it they write them with no sync. After a
 //! crash with no fsync, these two modes can bring back a file as a correct
 //! first part of its data (#98).
+//!
+//! `WalConfig::NoWal` is `PerOpWal::without_ops`: it drops request (`Op`)
+//! records and writes and syncs everything else (roots, ref
+//! records). The `NoWal` unit struct writes nothing; it is for in-memory
+//! tests.
+//!
+//! Registry records (`RefPut`, `RefDel`) go through `WalStrategy::log_durable`
+//! under every strategy: they are synced before the call returns.
 
 pub mod no_wal;
 pub mod per_op;
@@ -28,8 +36,9 @@ pub use flush_on_fsync::FlushOnFsyncWal;
 pub use periodic::PeriodicWal;
 
 use std::path::Path;
-use slicefs_traits::key::ObjectKey;
 use thiserror::Error;
+
+use crate::segment::RootState;
 
 /// Flush-on-fsync and periodic write their held records to the segment (no
 /// fsync) when the records pass this size, so the RAM of the write log stays
@@ -39,15 +48,19 @@ pub const BUFFER_CAP_BYTES: usize = 4 * 1024 * 1024;
 /// A logical WAL entry representing a metadata state change.
 #[derive(Debug, Clone)]
 pub enum WalEntry {
-    /// Update the filesystem root digest.
-    RootUpdate { root: ObjectKey },
-    /// Persist a snapshot record with version, root, timestamp, and optional name.
-    Snapshot { version: u64, root: ObjectKey, created_at: u64, name: Option<String> },
+    /// Update the head of the store: the owner ref, the head commit, its
+    /// tree root and the registry checkpoint.
+    RootUpdate(RootState),
     /// A file system request since the last root (#20 write log). The bytes
     /// are encoded by the file system; the store only keeps them in order.
     /// Not synced on its own: `flush_and_sync` (fsync, commit) makes it
     /// survive a power loss. PerOp writes it into the file at once.
     Op { bytes: Vec<u8> },
+    /// A ref was put: the bytes of a `RefEntry` (`RefEntry::encode`). Logged
+    /// with [`WalStrategy::log_durable`], never as a request.
+    RefPut(Vec<u8>),
+    /// A ref was deleted. Logged with [`WalStrategy::log_durable`].
+    RefDel(crate::registry::RefId),
 }
 
 /// Errors returned by WAL operations.
@@ -60,7 +73,7 @@ pub enum WalError {
 /// Selects which WAL strategy to use.
 #[derive(Debug, Clone)]
 pub enum WalConfig {
-    /// Sync each root and snapshot record; write each operation record into
+    /// Sync each root record; write each operation record into
     /// the file at once with no sync.
     PerOp,
     /// Hold up to `BUFFER_CAP_BYTES` of records in RAM; write and sync them
@@ -69,7 +82,9 @@ pub enum WalConfig {
     /// As `FlushOnFsync`, and a timer also syncs every `interval_secs`
     /// (0: no timer).
     Periodic { interval_secs: u64 },
-    /// No-op WAL (testing / in-memory only).
+    /// No request log: request (`Op`) records are dropped, so requests since
+    /// the last commit are lost on a crash. Roots and ref records
+    /// are still written and synced (`PerOpWal::without_ops`).
     NoWal,
 }
 
@@ -101,13 +116,22 @@ pub trait WalStrategy: Send + Sync {
         let lsn = self.append(entry)?;
         self.write_out(lsn)
     }
+    /// Record a registry change and return only after it is synced to disk
+    /// (D1): `append`, `write_out` of that record, then `flush_and_sync`. The
+    /// first error is returned. For registry records (`RefPut`, `RefDel`)
+    /// only, never for `Op` records: it costs a disk sync per call.
+    fn log_durable(&self, entry: &WalEntry) -> Result<(), WalError> {
+        let lsn = self.append(entry)?;
+        self.write_out(lsn)?;
+        self.flush_and_sync()
+    }
     /// Flush all buffered mutations to disk and call `sync_all`. Holds no
     /// lock of the log across a disk sync.
     fn flush_and_sync(&self) -> Result<(), WalError>;
     /// Flush remaining mutations and release all resources.
     fn shutdown(&self) -> Result<(), WalError>;
     /// After a commit: continue in a new segment that starts with `seed`
-    /// (the new root and all snapshot records), and delete the older
+    /// (the new root), and delete the older
     /// segments, whose records are now in the root or dead (#20). Keeps the
     /// write log at one segment. Default: nothing.
     fn rotate(&self, _seed: &[WalEntry]) -> Result<(), WalError> {
@@ -124,8 +148,7 @@ pub trait WalStrategy: Send + Sync {
     }
     /// After `cut`, when every object the root refers to is durable: sync
     /// the records logged since the cut (they hold the relog of the open
-    /// files), write the root segment with `seed` (the root and the snapshot
-    /// records), sync it and the directory, then delete the segments before
+    /// files), write the root segment with `seed` (the root), sync it and the directory, then delete the segments before
     /// it. Holds no lock of the log across a disk sync, so requests can log
     /// meanwhile.
     fn install_root(&self, _cut: &WalCut, _seed: &[WalEntry]) -> Result<(), WalError> {
@@ -352,9 +375,15 @@ pub(crate) fn write_root_segment(
 ) -> Result<(), WalError> {
     let dir = current.parent().ok_or_else(|| std::io::Error::other("segment has no directory"))?;
     let path = dir.join(format!("segment-{:06}.seg", cut.root_id));
+    // A record over the reader's limit is refused before the file is made
+    // (and so before any older segment is deleted).
+    let entries: Vec<_> = seed.iter().map(per_op::wal_entry_to_segment).collect();
+    for entry in &entries {
+        crate::segment::check_payload(entry.payload_len())?;
+    }
     let mut writer = crate::segment::SegmentWriter::new(&path, cut.root_id)?;
-    for entry in seed {
-        writer.write_entry(&per_op::wal_entry_to_segment(entry))?;
+    for entry in &entries {
+        writer.write_entry(entry)?;
     }
     writer.sync()?;
     std::fs::File::open(dir)?.sync_all()?;
@@ -378,7 +407,7 @@ pub(crate) fn remove_segments_before(dir: &Path, id: u64) -> std::io::Result<()>
 
 /// Start segment `id + 1` next to `path` with `seed`, sync it and the
 /// directory, then delete the older segment files. The caller holds
-/// `writer` across this (offline only: `snapshot switch`), with no record
+/// `writer` across this (offline only: the rehash switch), with no record
 /// write in flight. Returns the new writer,
 /// its path and id. On error before the new segment is synced, nothing is
 /// deleted (the current segment stays valid).
@@ -390,9 +419,14 @@ pub(crate) fn rotate_segment(
     let dir = path.parent().ok_or_else(|| std::io::Error::other("segment has no directory"))?;
     let new_id = id + 1;
     let new_path = dir.join(format!("segment-{:06}.seg", new_id));
+    // As in `write_root_segment`: no file for a record over the limit.
+    let entries: Vec<_> = seed.iter().map(per_op::wal_entry_to_segment).collect();
+    for entry in &entries {
+        crate::segment::check_payload(entry.payload_len())?;
+    }
     let mut writer = crate::segment::SegmentWriter::new(&new_path, new_id)?;
-    for entry in seed {
-        writer.write_entry(&per_op::wal_entry_to_segment(entry))?;
+    for entry in &entries {
+        writer.write_entry(entry)?;
     }
     writer.sync()?;
     std::fs::File::open(dir)?.sync_all()?;
@@ -427,13 +461,29 @@ pub fn create_wal(
             let wal = PeriodicWal::with_interval(&seg_path, segment_id, interval)?;
             Ok(Box::new(wal))
         }
-        WalConfig::NoWal => Ok(Box::new(NoWal)),
+        WalConfig::NoWal => Ok(Box::new(PerOpWal::without_ops(&seg_path, segment_id)?)),
     }
+}
+
+/// A `RefPut` record for tests: ref `n`.
+#[cfg(test)]
+pub(crate) fn test_ref_put(n: u8) -> WalEntry {
+    let entry = crate::registry::RefEntry {
+        id: crate::registry::RefId::new_v7(1_000 + n as u64, [n; 10]),
+        kind: crate::registry::RefKind::Branch,
+        target: slicefs_traits::key::ObjectKey::example(n as u32),
+        created_at: n as u64,
+        parent: None,
+        props: Default::default(),
+    };
+    WalEntry::RefPut(entry.encode())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::RefId;
+    use slicefs_traits::key::ObjectKey;
     use crate::segment::{SegmentEntry, SegmentReader};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};
@@ -500,13 +550,13 @@ mod tests {
                 wal.append(&op(i)).unwrap();
             }
             let root = ObjectKey::example(3);
-            wal.rotate(&[WalEntry::RootUpdate { root }]).unwrap();
+            wal.rotate(&[WalEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(104), root))]).unwrap();
             let after = wal.append(&op(7)).unwrap();
             wal.write_out(after).unwrap();
             wal.flush_and_sync().unwrap();
             let got = entries(&seg(dir.path(), 2));
             assert!(
-                matches!(got.as_slice(), [SegmentEntry::RootUpdate { root: r }, SegmentEntry::Op { bytes }]
+                matches!(got.as_slice(), [SegmentEntry::RootUpdate(RootState { root: r, .. }), SegmentEntry::Op { bytes }]
                     if *r == root && bytes == &7u32.to_le_bytes().to_vec()),
                 "{kind}: the new segment must hold the seed and the record after the rotate, got {} entries",
                 got.len()
@@ -544,7 +594,7 @@ mod tests {
             })));
             threads.push(spawn("sync", Box::new(|w, _| w.flush_and_sync().unwrap())));
             threads.push(spawn("generation", Box::new(|w, n| {
-                let seed = [WalEntry::RootUpdate { root: ObjectKey::example(n) }];
+                let seed = [WalEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(105), ObjectKey::example(n)))];
                 if n % 2 == 0 {
                     let cut = w.cut().unwrap().unwrap();
                     w.install_root(&cut, &seed).unwrap();
@@ -563,5 +613,52 @@ mod tests {
                 t.join().unwrap();
             }
         }
+    }
+
+
+    /// A strategy whose append or sync fails, to see that `log_durable`
+    /// returns the error (T-31-12).
+    struct Failing {
+        fail_append: bool,
+    }
+
+    impl WalStrategy for Failing {
+        fn append(&self, _: &WalEntry) -> Result<Lsn, WalError> {
+            if self.fail_append {
+                return Err(WalError::Io(std::io::Error::other("append failed")));
+            }
+            Ok(Lsn(1))
+        }
+        fn write_out(&self, _: Lsn) -> Result<(), WalError> {
+            Ok(())
+        }
+        fn flush_and_sync(&self) -> Result<(), WalError> {
+            Err(WalError::Io(std::io::Error::other("sync failed")))
+        }
+        fn shutdown(&self) -> Result<(), WalError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn log_durable_returns_the_error_of_a_failing_append_or_sync() {
+        let e = Failing { fail_append: true }.log_durable(&test_ref_put(1)).unwrap_err();
+        assert!(e.to_string().contains("append failed"), "{e}");
+        let e = Failing { fail_append: false }.log_durable(&test_ref_put(1)).unwrap_err();
+        assert!(e.to_string().contains("sync failed"), "{e}");
+    }
+
+    /// `create_wal(NoWal)` writes a segment: a root reaches the file.
+    #[test]
+    fn create_wal_no_wal_writes_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+        let wal = create_wal(WalConfig::NoWal, dir.path(), 1).unwrap();
+        wal.log_mutation(&op(1)).unwrap();
+        let root = ObjectKey::example(3);
+        wal.log_mutation(&WalEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(106), root))).unwrap();
+        wal.flush_and_sync().unwrap();
+        let got = entries(&seg(&dir.path().join("segments"), 1));
+        assert!(matches!(got.as_slice(), [SegmentEntry::RootUpdate(_)]), "got {} entries", got.len());
     }
 }

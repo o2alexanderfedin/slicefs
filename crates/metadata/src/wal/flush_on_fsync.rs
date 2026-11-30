@@ -58,6 +58,9 @@ impl WalStrategy for FlushOnFsyncWal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::RefId;
+    use crate::segment::RootState;
+    use slicefs_traits::key::ObjectKey;
 
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri (over 300 s in the probe)")]
@@ -113,7 +116,7 @@ mod tests {
         assert!(wal.flush_and_sync().is_err(), "fsync after a failed write-out must fail");
         assert!(wal.flush_and_sync().is_err(), "the failure must stay until rotate");
         let root = slicefs_traits::key::ObjectKey::example(1);
-        wal.rotate(&[WalEntry::RootUpdate { root }]).unwrap();
+        wal.rotate(&[WalEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(102), root))]).unwrap();
         wal.log_mutation(&WalEntry::Op { bytes: vec![1; 10] }).unwrap();
         assert!(wal.flush_and_sync().is_ok(), "after rotate (commit), fsync works again");
     }
@@ -185,5 +188,21 @@ mod tests {
         meta.flush_wal().unwrap();
         let (_, _, ops) = crate::segment::load_store_with_log(&dir.path().join("segments")).unwrap();
         assert_eq!(ops, vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+    }
+
+
+    /// D1: the buffered strategy holds a RefPut in RAM until `log_durable`,
+    /// which writes and syncs it before it returns.
+    #[test]
+    fn log_durable_syncs_a_ref_put() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.seg");
+        let wal = FlushOnFsyncWal::new(&path, 1).unwrap();
+        let syncs = wal.log.disk_syncs();
+        wal.log_durable(&super::super::test_ref_put(1)).unwrap();
+        let on_disk: Vec<crate::segment::SegmentEntry> =
+            crate::segment::SegmentReader::open(&path).map(|r| r.collect()).unwrap_or_default();
+        assert!(matches!(on_disk.as_slice(), [crate::segment::SegmentEntry::RefPut(_)]), "got {} records", on_disk.len());
+        assert!(wal.log.disk_syncs() > syncs, "the record must be synced");
     }
 }

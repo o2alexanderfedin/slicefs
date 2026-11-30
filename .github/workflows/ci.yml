@@ -50,17 +50,11 @@ jobs:
           scripts/docker-linux-test/run.sh all 2>&1 | tee "$RUNNER_TEMP/all.log"
           grep -q 'Workers: 4 (set)' "$RUNNER_TEMP/all.log" || { echo "no 'Workers: 4 (set)' line in the output"; exit 1; }
 
-      - name: Live checks (read-only mount, crash + remount, snapshots)
+      - name: Live checks (read-only mount, crash + remount)
         run: |
           set -o pipefail
           scripts/docker-linux-test/run.sh verify 2>&1 | tee "$RUNNER_TEMP/verify.log"
           grep -q 'Workers: 4 (set)' "$RUNNER_TEMP/verify.log" || { echo "no 'Workers: 4 (set)' line in the output"; exit 1; }
-
-      - name: Snapshot delete, then GC and scrub (#90)
-        run: |
-          set -o pipefail
-          scripts/docker-linux-test/run.sh snapshot-delete 2>&1 | tee "$RUNNER_TEMP/snapshot-delete.log"
-          grep -q 'snapshot-delete: PASS' "$RUNNER_TEMP/snapshot-delete.log"
 
       - name: pjdfstest (must report PASS)
         run: |

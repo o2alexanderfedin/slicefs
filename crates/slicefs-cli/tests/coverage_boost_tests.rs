@@ -5,7 +5,6 @@
 //!   - meta_error_to_fuse_errno for all variants
 //!   - meta_error_to_errno all variants
 //!   - dir_size helper (via compute_statfs with a real store_path)
-//!   - set_auto_snapshot / auto_snapshot field
 //!   - test_write: EBADF on unknown fh
 //!   - test_write: switch from Streaming to Overlay with prior content
 //!   - test_write: a first write past offset 0 (a pending write in the stream)
@@ -216,18 +215,6 @@ fn test_meta_error_to_errno_all_variants() {
     // MetaError::Io wraps std::io::Error
     let io_err = MetaError::Io(std::io::Error::other("test io error"));
     assert_eq!(meta_error_to_errno(&io_err), libc::EIO);
-}
-
-// ── set_auto_snapshot ─────────────────────────────────────────────────────────
-
-#[test]
-fn test_set_auto_snapshot_mutates_field() {
-    let (mut fs, _dir) = fresh_fs();
-    fs.set_auto_snapshot(true);
-    // We can't directly read the field (it's private), but we can verify
-    // the method doesn't panic and the filesystem still works.
-    let meta = fs.meta().get_inode(1).unwrap();
-    assert_eq!(meta.ino, 1);
 }
 
 // ── test_write: error paths ───────────────────────────────────────────────────

@@ -642,7 +642,7 @@ by default). Nodes are not cut again by FastCDC: the prolly rule already
 makes them content-defined and small. A child pointer is the child's
 `ObjectId`. The root of a map is one `ObjectId`, so a snapshot of the map is
 one ID. The node format is part of store format 8 since Phase 25. It is defined in
-`docs/design/store-format.md`, section "Metadata maps (store format 8)".
+`docs/design/store-format.md`, section "Metadata maps (store format 9)".
 
 ## Rust crate survey
 
@@ -755,7 +755,7 @@ answered Q-2 and Q-3.
   namespace map (keys such as `(kind, inode, name)`)? This changes the root
   record and the GC mark design. **Answered in Phase 25: one prolly tree per
   map, five trees** (layout a, L 8,192, `NODE_MAX` 16,384). See
-  `docs/design/store-format.md`, section "Metadata maps (store format 8)".
+  `docs/design/store-format.md`, section "Metadata maps (store format 9)".
 - **Q-3:** If adopted: do the boundary rule and its constants become part of
   the frozen store format? They decide every node ID, so a later change
   rewrites every map. **Answered in Phase 25: yes**, with a fixed-point table

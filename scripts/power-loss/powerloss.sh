@@ -13,8 +13,7 @@ SHIM=/opt/plshim.so
 rm -rf $W; mkdir -p $W/src1/d $W/src2 $W/root $W/mnt $W/smnt $W/pts
 die() { echo "POWERLOSS setup failed: $*"; exit 2; }
 
-# --- The store: 2 roots (current and one snapshot), a value shared by two
-# files and by both roots, about 0.6 MB. It is made on a plain directory and
+# --- The store: one current root, a value shared by two files, about 0.6 MB. It is made on a plain directory and
 # copied into the LazyFS root for each point, so its start is durable.
 head -c 200000 /dev/urandom > $W/src1/a.bin
 cp $W/src1/a.bin $W/src1/b.bin
@@ -22,10 +21,8 @@ echo hello > $W/src1/c.txt
 head -c 300000 /dev/urandom > $W/src1/d/e.bin
 head -c 100000 /dev/urandom > $W/src2/f.bin
 echo changed > $W/src2/c.txt
-cp -a $W/src1 $W/exp-snap
 cp -a $W/src1 $W/exp-cur && cp -a $W/src2/. $W/exp-cur/
 timeout 60 $B seed $W/base $W/src1 >/dev/null 2>&1 || die "seed 1"
-timeout 60 $B snapshot create $W/base --name s1 >/dev/null 2>&1 || die "snapshot create"
 
 # --- LazyFS: unsynced data stays in its cache until fsync; clear-cache drops it.
 cat > $W/lazyfs.toml <<EOF
@@ -68,8 +65,8 @@ lz_clear() {
 # --- slicefs mounts, on a copy of the store (a mount writes the store; the
 # copy keeps the crashed state for the rerun).
 SM=
-sm_up() { # <store> [snapshot]
-  timeout 60 $B mount --store "$1" ${2:+--snapshot $2} $W/smnt </dev/null > $W/smount.log 2>&1 &
+sm_up() { # <store>
+  timeout 60 $B mount --store "$1" $W/smnt </dev/null > $W/smount.log 2>&1 &
   SM=$!
   for _ in $(seq 40); do mountpoint -q $W/smnt && return 0; sleep .25; done
   return 1
@@ -81,44 +78,40 @@ sm_down() {
   wait $SM 2>/dev/null
   return 0
 }
-# Files of the current root and of snapshot 1 byte-equal the sources.
+# Files of the current root byte-equal the sources.
 files_ok() { # <store>
   local c=$W/chk ok=0
   rm -rf $c; cp -a "$1" $c || return 1
   if sm_up $c; then timeout 60 diff -r $W/exp-cur $W/smnt >/dev/null || ok=1; else ok=1; fi; sm_down
-  if [ $ok = 0 ]; then
-    if sm_up $c 1; then timeout 60 diff -r $W/exp-snap $W/smnt >/dev/null || ok=1; else ok=1; fi; sm_down
-  fi
   rm -rf $c
   return $ok
 }
 scrub_ok() { timeout 60 $B scrub "$1" > $W/scrub.out 2>&1 && grep -q "Status *: clean" $W/scrub.out; }
-snap_root() { timeout 30 $B snapshot list "$1" 2>/dev/null | awk '$1 == "1" && $NF ~ /[.][.][.]$/ { print $NF }'; }
 # Live objects with another hash than the target (dry run, writes nothing).
 others() { timeout 60 $B rehash --to $TO --dry-run "$1" 2>/dev/null | sed -n 's/^Objects of another hash: \([0-9]*\),.*/\1/p'; }
 kept() { sed -n 's/^GC (full): kept \([0-9]*\) objects.*/\1/p' "$1"; }
 
-# --- The reference runs: the old roots (the base) and a clean run under the
-# shim with no kill, which counts the sync-type calls and gives the new roots.
+# --- The reference runs: the old root (the base) and a clean run under the
+# shim with no kill, which counts the sync-type calls and gives the new root.
 w=$((45 - SECONDS)); [ $w -le 0 ] || sleep $w   # FUSE gotcha of Docker, see scripts/docker-linux-test/run.sh
-# The current root: the snapshot tree with the changes of src2, written
+# The current root: the tree of src1 with the changes of src2, written
 # through a mount (a seed into a store that has a root adds nothing).
 sm_up $W/base || die "mount of the base"
 cp -a $W/src2/. $W/smnt/ || die "write of src2"
 sm_down
 files_ok $W/base || die "the base store does not give the source files"
-OLD_SNAP=$(snap_root $W/base); OLD_OTHERS=$(others $W/base)
-[ -n "$OLD_SNAP" ] && [ "${OLD_OTHERS:-0}" -gt 0 ] || die "no old root ($OLD_SNAP, $OLD_OTHERS)"
+OLD_OTHERS=$(others $W/base)
+[ "${OLD_OTHERS:-0}" -gt 0 ] || die "no live objects of the old hash (${OLD_OTHERS:-none})"
 cp -a $W/base $W/root/store
 lz_up || die "LazyFS mount"
 PL_LOG=$W/count.log LD_PRELOAD=$SHIM timeout 120 $B rehash --to $TO $W/mnt/store > $W/clean.out 2>&1 || die "clean rehash: $(tail -3 $W/clean.out)"
-NEW_SNAP=$(snap_root $W/mnt/store); NEW_KEPT=$(kept $W/clean.out)
-[ "$(others $W/mnt/store)" = 0 ] && [ -n "$NEW_SNAP" ] && [ "$NEW_SNAP" != "$OLD_SNAP" ] || die "clean run gave no new root"
+NEW_KEPT=$(kept $W/clean.out)
+[ "$(others $W/mnt/store)" = 0 ] || die "clean run left live objects of the old hash"
 lz_down || die "LazyFS unmount"
 rm -rf $W/root/store
 TOTAL=$(grep -c '^[0-9]' $W/count.log)
 POINTS=$((TOTAL + 1))
-echo "POWERLOSS setup: old snapshot root $OLD_SNAP ($OLD_OTHERS live objects of the old hash), new snapshot root $NEW_SNAP, clean run kept $NEW_KEPT objects"
+echo "POWERLOSS setup: old root ($OLD_OTHERS live objects of the old hash), clean run kept $NEW_KEPT objects"
 echo "POWERLOSS setup: $TOTAL sync-type calls in a clean run, so $POINTS crash points (before each call, and after the last one)"
 
 # --- The loop.
@@ -151,15 +144,15 @@ for n in $(seq 1 $POINTS); do
   rm -rf $W/crashed; cp -a $W/root/store $W/crashed   # the state after the power loss, kept on a failure
   [ -z "$why" ] && { lz_up || why="LazyFS remount"; }
   S=$W/mnt/store
-  # After the power loss: the store opens with the old roots or the new roots.
+  # After the power loss: the store opens with the old root or the new root.
   if [ -z "$why" ]; then
     scrub_ok $S || why="scrub after the crash: $(grep -m1 -i 'status\|error' $W/scrub.out)"
   fi
   if [ -z "$why" ]; then
-    sr=$(snap_root $S); ot=$(others $S)
-    if [ "$sr" = "$OLD_SNAP" ] && [ "$ot" = "$OLD_OTHERS" ]; then root=old
-    elif [ "$sr" = "$NEW_SNAP" ] && [ "$ot" = 0 ]; then root=new
-    else why="roots are neither old nor new (snapshot root ${sr:-none}, live objects of another hash ${ot:-none})"; fi
+    ot=$(others $S)
+    if [ "$ot" = "$OLD_OTHERS" ]; then root=old
+    elif [ "$ot" = 0 ]; then root=new
+    else why="the root is neither old nor new (live objects of another hash ${ot:-none})"; fi
   fi
   [ -z "$why" ] && { files_ok $S || why="files after the crash differ"; }
   # A rerun finishes the job.
@@ -170,8 +163,8 @@ for n in $(seq 1 $POINTS); do
     scrub_ok $S || why="scrub after the rerun"
   fi
   if [ -z "$why" ]; then
-    sr=$(snap_root $S); ot=$(others $S); k=$(kept $W/pts/$n.rerun)
-    [ "$sr" = "$NEW_SNAP" ] && [ "$ot" = 0 ] || why="after the rerun: snapshot root $sr, live objects of another hash $ot"
+    ot=$(others $S); k=$(kept $W/pts/$n.rerun)
+    [ "$ot" = 0 ] || why="after the rerun: live objects of another hash $ot"
     [ -z "$why" ] && [ "$k" != "$NEW_KEPT" ] && why="after the rerun the store keeps $k objects, a clean run $NEW_KEPT"
     [ -z "$why" ] && ! grep -q "$TO" $S/FORMAT && why="the header does not record $TO"
     [ -z "$why" ] && [ -e $S/rehash-tmp ] && why="rehash-tmp is left"

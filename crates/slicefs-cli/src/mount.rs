@@ -22,14 +22,11 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use fuser::{mount, Config, MountOption, SessionACL};
-use metadata::gc::background::spawn_background_gc;
 use metadata::mount_lock::{acquire_mount_lock, MountLock, MountLockError};
-use metadata::segment::load_store_from_segments;
-use metadata::store::DictMetadataStore;
+use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::{StoreIo, NODE_CACHE_BYTES};
 use metadata::wal::{WalConfig, create_wal};
 use slicefs_traits::metadata::MetaError;
@@ -105,8 +102,9 @@ pub fn load_store_with(
 
     // The store header, before the lock. The read-only mode is
     // `load_store_read_only`, chosen by `start`: refuse it here.
-    if let header::Access::ReadOnly(flag) = header::check(store_path, header::Want::Mount)?.access {
-        return Err(header::msg_ro_write(store_path, &flag).into());
+    let opened = header::check(store_path, header::Want::Mount)?;
+    if let header::Access::ReadOnly(flag) = &opened.access {
+        return Err(header::msg_ro_write(store_path, flag).into());
     }
 
     // Step 2: the exclusive store lock, before mount.lock (#201). If it is
@@ -133,12 +131,12 @@ pub fn load_store_with(
 
     // Step 4: Load state from segment files.
     let segs_dir = store_path.join("segments");
-    let (last_root, snapshots) = load_store_from_segments(&segs_dir)
+    let state = metadata::segment::scan_store(&segs_dir)
         .map_err(|e| format!("failed to load segments: {}", e))?;
-
-    let root = last_root.ok_or_else(|| {
+    let head = state.head.ok_or_else(|| {
         format!("no committed state found in segments at {}", segs_dir.display())
     })?;
+    let root = head.root;
 
     // Step 5: Reconstruct the metadata store on the chunk store (StoreIo), with the
     // write hash of `--hash` (recorded now, under the lock).
@@ -150,9 +148,12 @@ pub fn load_store_with(
     let io = Arc::new(Mutex::new(node_io));
     let mut meta = DictMetadataStore::load_from_root(io.clone(), &root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
+    check_head(&io, &head, &state.registry)?;
 
-    // Restore snapshot list from segment replay.
-    meta.set_snapshots(snapshots);
+    // Attach the head
+    // commit and the registry (`check_head` read the head commit).
+    let node_id = node_of(opened.header.as_ref())?;
+    meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry });
 
     // Step 6: Create WAL and attach to store.
     // Determine next segment_id from existing segments.
@@ -160,6 +161,9 @@ pub fn load_store_with(
     std::fs::create_dir_all(&segs_dir)?;
     let wal = create_wal(wal_config, store_path, next_segment_id)
         .map_err(|e| format!("failed to create WAL: {}", e))?;
+    // The new segment file is created above; sync the directory once, so that
+    // the first RefPut of this mount, which lands in it, survives a power loss.
+    std::fs::File::open(&segs_dir)?.sync_all()?;
     meta.set_wal(wal);
 
     Ok((meta, io, WriteLocks { mount: mount_lock, store: store_lock }))
@@ -169,7 +173,7 @@ pub fn load_store_with(
 type ReadOnlyStore = (DictMetadataStore, Arc<Mutex<StoreIo>>);
 
 /// Load a store for the read-only daemon mode (a store with the unknown
-/// ro_compat flag `flag`): the root and the snapshots from the segments,
+/// ro_compat flag `flag`): the root and the registry from the segments,
 /// a read-only chunk store and index, no write hash change, no write log,
 /// no `mount.lock`. Nothing on disk changes. Refuses a store that needs a
 /// writer first: `mount.lock` exists (a crash, or a mount runs now), or the
@@ -203,21 +207,71 @@ pub fn load_store_read_only_with(
         ).into());
     }
     let segs_dir = store_path.join("segments");
-    let (last_root, snapshots, log) = metadata::segment::scan_store_with_log(&segs_dir)
+    let state = metadata::segment::scan_store(&segs_dir)
         .map_err(|e| format!("failed to load segments: {}", e))?;
-    if !log.is_empty() {
-        return Err(header::msg_log_pending(store_path, log.len(), flag).into());
+    if !state.log.is_empty() {
+        return Err(header::msg_log_pending(store_path, state.log.len(), flag).into());
     }
-    let root = last_root.ok_or_else(|| {
+    let head = state.head.ok_or_else(|| {
         format!("no committed state found in segments at {}", segs_dir.display())
     })?;
+    let root = head.root;
     let mut node_io = crate::content::store_io_read_only(store_path)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     let io = Arc::new(Mutex::new(node_io));
-    let mut meta = DictMetadataStore::load_from_root(io.clone(), &root)
+    let meta = DictMetadataStore::load_from_root(io.clone(), &root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
-    meta.set_snapshots(snapshots);
+    check_head(&io, &head, &state.registry)?;
+    let node_id = node_of(header::check(store_path, header::Want::Read)?.header.as_ref())?;
+    meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry });
     Ok((meta, io))
+}
+
+/// The checks of a head at load (CMT-03), shared by both loaders: the head
+/// commit decodes, its tree is the root of the `RootUpdate`, and the owner
+/// ref names this commit. Only the head commit is read: a parent is weak,
+/// and one that is gone does not stop a mount.
+fn check_head(
+    io: &Arc<Mutex<StoreIo>>,
+    head: &metadata::segment::Head,
+    registry: &metadata::registry::Registry,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cs = Arc::clone(io.lock().unwrap().store());
+    let mut reader = metadata::store_io::NodeReader(cs);
+    let commit = metadata::commit::read_commit(&mut reader, &head.commit)
+        .map_err(|e| format!("the head commit {} cannot be read: {e}", head.commit.to_hex()))?;
+    if commit.tree != head.root {
+        return Err(format!(
+            "the head commit {} holds tree {}, but the last root record names tree {}",
+            head.commit.to_hex(),
+            commit.tree.to_hex(),
+            head.root.to_hex()
+        )
+        .into());
+    }
+    if head.owner != metadata::registry::RefId::NIL {
+        match registry.get(&head.owner) {
+            Some(e) if e.target == head.commit => {}
+            Some(e) => {
+                return Err(format!(
+                    "the owner ref {} names commit {}, but the head commit is {}",
+                    head.owner,
+                    e.target.to_hex(),
+                    head.commit.to_hex()
+                )
+                .into())
+            }
+            None => return Err(format!("the owner ref {} is not in the registry", head.owner).into()),
+        }
+    }
+    Ok(())
+}
+
+/// The node ID of a store header: every commit object of the store carries
+/// it. A header always has one (the parse refuses a format 9 header with no
+/// node line); `None` is a store with no header at all.
+fn node_of(header: Option<&header::Header>) -> Result<[u8; 16], Box<dyn std::error::Error>> {
+    header.and_then(header::Header::node).ok_or_else(|| "the store header has no node line".into())
 }
 
 /// The text of a failed `load_from_root` of the store `store_path`: M19
@@ -384,10 +438,6 @@ pub struct StartArgs {
     pub allow_other: bool,
     /// `--wal-strategy` (`None`: per-op).
     pub wal_strategy: Option<String>,
-    /// `--snapshot`: mount this snapshot (by version number or name) read-only.
-    pub snapshot_ref: Option<String>,
-    /// `--auto-snapshot`: make a snapshot at a clean unmount.
-    pub auto_snapshot: bool,
     /// The interval of the commit timer in seconds (0: no commit timer).
     pub commit_interval_secs: u64,
     /// The interval of the online GC in seconds.
@@ -420,8 +470,6 @@ pub struct Started {
     /// The online GC thread (`None`: not started) and its stop flag.
     online_gc: Option<std::thread::JoinHandle<()>>,
     online_gc_shutdown: Arc<crate::stop::StopSignal>,
-    /// The segment GC thread (`None`: not started).
-    segment_gc: Option<metadata::gc::background::GcHandle>,
     /// The commit timer thread (`None`: not started) and its stop flag.
     commit_timer: Option<std::thread::JoinHandle<()>>,
     commit_shutdown: Arc<crate::stop::StopSignal>,
@@ -438,8 +486,7 @@ pub struct Started {
 /// here is process-wide (no signal handler, no panic hook), so a test can
 /// run it in the test process, then [`Started::stop`].
 ///
-/// `backend` is the FUSE-T backend (macOS) for a normal mount; a snapshot
-/// mount does not use it.
+/// `backend` is the FUSE-T backend (macOS).
 pub fn start(
     store_path: &Path,
     args: &StartArgs,
@@ -457,15 +504,11 @@ pub fn start(
     }
     let access = opened.access;
     // A read-only mount writes nothing: refuse the options that write.
-    if let header::Access::ReadOnly(flag) = &access {
-        if args.hash.is_some() {
-            return Err(header::msg_ro_hash(store_path, flag).into());
-        }
-        if args.auto_snapshot {
-            return Err(header::msg_ro_auto_snapshot(store_path, flag).into());
-        }
+    if let header::Access::ReadOnly(flag) = &access
+        && args.hash.is_some()
+    {
+        return Err(header::msg_ro_hash(store_path, flag).into());
     }
-    let snapshot_ref = args.snapshot_ref.as_deref();
     let wal_config = parse_wal_config(args.wal_strategy.as_deref());
 
     // Read and write: today's load (the exclusive store lock, mount.lock,
@@ -477,8 +520,6 @@ pub fn start(
     // error below (`?`) they drop after it, the store lock last (#201).
     let store_lock: Option<header::StoreLock>;
     let mount_lock: Option<MountLock>;
-    // A snapshot mount reads through the same node store (and cache) as the
-    // current root, so one cap serves both.
     let meta_cache_size = args.meta_cache_size.unwrap_or(NODE_CACHE_BYTES);
     let (meta, io) = match &access {
         header::Access::ReadWrite => {
@@ -496,37 +537,20 @@ pub fn start(
             (meta, io)
         }
     };
-    // Replay, flusher and online GC: only a writable mount of the current
-    // root. The segment GC and the commit timer: not in the read-only mode
-    // (a snapshot mount of a normal store keeps them, as before).
-    let writable = access.is_read_write() && snapshot_ref.is_none();
+    // Replay, flusher and online GC: only a writable mount. The segment GC
+    // and the commit timer: not in the read-only mode.
+    let writable = access.is_read_write();
 
-    // If mounting a snapshot: resolve it and load from snapshot root (read-only).
-    let (final_meta, final_io, config) = if let Some(snap_ref) = snapshot_ref {
-        let snap = meta.find_snapshot(snap_ref).ok_or_else(|| -> Box<dyn std::error::Error> {
-            format!("snapshot not found: {}", snap_ref).into()
-        })?;
-        println!("Mounting snapshot {} (read-only)", snap.version);
-        let snap_io: Arc<Mutex<StoreIo>> = io.clone();
-        let snap_meta = DictMetadataStore::load_from_root(snap_io.clone(), &snap.root)
-            .map_err(|e| -> Box<dyn std::error::Error> { load_error(store_path, "failed to load snapshot root", e).into() })?;
-        let mut cfg = build_mount_options(args.noatime, args.allow_other, None);
-        cfg.mount_options.push(MountOption::RO);
-        (snap_meta, snap_io, cfg)
-    } else {
-        let mut cfg = build_mount_options(args.noatime, args.allow_other, backend);
-        if !access.is_read_write() {
-            cfg.mount_options.push(MountOption::RO);
-        }
-        (meta, io, cfg)
-    };
+    let mut config = build_mount_options(args.noatime, args.allow_other, backend);
+    if !access.is_read_write() {
+        config.mount_options.push(MountOption::RO);
+    }
 
     let mut fs = SliceFsFilesystem::new(
-        final_meta,
-        final_io,
+        meta,
+        io,
         Some(store_path.to_path_buf()),
     );
-    fs.set_auto_snapshot(args.auto_snapshot);
     fs.set_read_only(!access.is_read_write());
     // A read-only mount runs no GC, and its store does no punch probe.
     if !access.is_read_write() {
@@ -547,7 +571,7 @@ pub fn start(
 
     // Replay the write log (#20): requests after the last root, made durable
     // by fsync before a crash. Then commit, which cuts the log. Not on a
-    // snapshot mount (read-only; the log stays for the next normal mount).
+    // read-only mount (the log stays for the next normal mount).
     if writable {
         let stats = crate::oplog::replay_log(&fs, &store_path.join("segments"))
             .map_err(|e| format!("write log replay failed: {}", e))?;
@@ -563,15 +587,14 @@ pub fn start(
     }
     let fs = Arc::new(fs);
 
-    // The dirty-data flusher (Phase 20). Not on a snapshot mount (read-only).
+    // The dirty-data flusher (Phase 20). Not on a read-only mount.
     // The clone is for the stop after mount() returns.
     let flusher_fs = writable.then(|| {
         fs.start_flusher();
         Arc::clone(&fs)
     });
 
-    // GC of the stored objects while mounted (#25). Not on a snapshot mount:
-    // its metadata is the snapshot, not the current root.
+    // GC of the stored objects while mounted (#25). Not on a read-only mount.
     let online_gc_shutdown = crate::stop::StopSignal::new();
     let online_gc = writable.then(|| {
         crate::online_gc::spawn_online_gc(
@@ -580,17 +603,6 @@ pub fn start(
             Duration::from_secs(args.gc_interval_secs),
             Arc::clone(&online_gc_shutdown),
         )
-    });
-
-    // Spawn background GC thread.
-    // The GC thread holds a Weak<DictMetadataStore> so it exits automatically when
-    // the filesystem is dropped. We also use an explicit shutdown flag to stop it
-    // gracefully before the MountLock drops.
-    let weak_meta = Arc::downgrade(fs.meta());
-    let segments_dir = store_path.join("segments");
-    let gc_shutdown = Arc::new(AtomicBool::new(false));
-    let segment_gc = access.is_read_write().then(|| {
-        spawn_background_gc(weak_meta, segments_dir, Duration::from_secs(60), 1000, Arc::clone(&gc_shutdown))
     });
 
     // Commit metadata periodically, so a crash does not lose everything since mount (#18).
@@ -611,7 +623,6 @@ pub fn start(
         flusher_fs,
         online_gc,
         online_gc_shutdown,
-        segment_gc,
         commit_timer,
         commit_shutdown,
         lock: mount_lock,
@@ -621,7 +632,7 @@ pub fn start(
 
 impl Started {
     /// Stop what [`start`] started, in this order: the flusher, the online
-    /// GC, the commit timer, the segment GC; then drop the file system,
+    /// GC, the commit timer; then drop the file system,
     /// then the mount lock (its drop removes `mount.lock`) and, last, the
     /// store lock, so no other mount or offline command starts before all
     /// of this ended. Run it after
@@ -634,7 +645,6 @@ impl Started {
             flusher_fs,
             online_gc,
             online_gc_shutdown,
-            segment_gc,
             commit_timer,
             commit_shutdown,
             lock,
@@ -653,9 +663,6 @@ impl Started {
         commit_shutdown.stop();
         if let Some(h) = commit_timer {
             let _ = h.join();
-        }
-        if let Some(gc) = segment_gc {
-            gc.shutdown();
         }
         drop(fs);
         // mount.lock and the store lock go last.
@@ -676,8 +683,6 @@ impl Started {
 /// `_cache_size` (`--cache-size`) is accepted but unused (there is no read
 /// cache); `--meta-cache-size` is the byte cap of the metadata node cache.
 /// `allow_other` passes the `allow_other` FUSE mount option (multi-user access).
-/// `snapshot_ref` mounts a specific snapshot read-only (by version number or name).
-/// `auto_snapshot` enables auto-snapshot on clean unmount (--auto-snapshot flag).
 /// `backend` is the FUSE-T backend (macOS only): "fskit", the default and only one.
 /// `force` is accepted but currently unused.
 /// `dirty` holds the dirty-data values; they are checked before any side
@@ -692,8 +697,6 @@ pub fn run_mount(
     allow_other: bool,
     _cache_size: usize,
     wal_strategy: Option<&str>,
-    snapshot_ref: Option<&str>,
-    auto_snapshot: bool,
     backend: Option<&str>,
     force: bool,
     commit_interval_secs: u64,
@@ -762,8 +765,6 @@ pub fn run_mount(
         noatime,
         allow_other,
         wal_strategy: wal_strategy.map(str::to_string),
-        snapshot_ref: snapshot_ref.map(str::to_string),
-        auto_snapshot,
         commit_interval_secs,
         gc_interval_secs,
         zstd_level,
@@ -941,7 +942,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mnt = dir.path().join("mnt");
         let cfg = DirtyConfig { budget: 8 << 20, limit: 16 << 20, ..DirtyConfig::default() };
-        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES);
+        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES);
         let err = r.expect_err("run_mount refuses the dirty values").to_string();
         assert!(!mnt.exists(), "the mount point was not made ({err})");
         assert!(err.contains("16777216") && err.contains("8388608"), "{err}");
@@ -1437,7 +1438,7 @@ mod tests {
         assert_eq!(s.access, ro_access(), "the access is read-only, by the test flag");
         assert!(s.config.mount_options.contains(&MountOption::RO), "the mount options have RO");
         // Record now, assert after the tree checks.
-        let threads = [s.flusher_fs.is_some(), s.online_gc.is_some(), s.segment_gc.is_some(), s.commit_timer.is_some()];
+        let threads = [s.flusher_fs.is_some(), s.online_gc.is_some(), s.commit_timer.is_some()];
         let lock = s.lock.is_some();
         let mut got = Vec::new();
         read_all(&s.fs, 1, "", &mut got);
@@ -1449,26 +1450,24 @@ mod tests {
         s.stop();
         let t2 = tree(&store);
         assert!(t2 == t0, "destroy and stop changed the store tree:\n{}", diff(&t0, &t2));
-        assert_eq!(threads, [false; 4], "no thread started (flusher, online GC, segment GC, commit timer)");
+        assert_eq!(threads, [false; 3], "no thread started (flusher, online GC, commit timer)");
         assert!(!lock, "no mount lock held");
     }
 
     /// WR-02: a read-only mount holds a shared lock on the store directory
     /// while it runs. A SliceFS that knows the flag (here: the header with
-    /// no flag line) sees it: offline gc, snapshot create and snapshot
-    /// switch refuse, and stats shows the store as mounted. After `stop`, gc
+    /// no flag line) sees it: offline gc, seed and rehash
+    /// refuse, and stats shows the store as mounted. After `stop`, gc
     /// runs.
     #[test]
     fn offline_commands_see_a_ro_compat_mount() {
         let dir = ro_fixture(true);
         let store = dir.path().join("store");
         let s = start(&store, &ro_args(), None).expect("start");
-        std::fs::write(store.join(header::FORMAT_FILE), header::marker(chunk_store::DEFAULT_HASHER)).unwrap();
-        let s2 = |r: Result<(), Box<dyn std::error::Error>>| r.map_err(|e| e.to_string());
+        let node = header::parse(&store, &header::read(&store).unwrap().unwrap()).unwrap().node().unwrap();
+        std::fs::write(store.join(header::FORMAT_FILE), header::marker(chunk_store::DEFAULT_HASHER, node)).unwrap();
         let results = [
             ("gc", crate::gc::gc_report(&store, false).map(drop).map_err(|e| e.to_string())),
-            ("snapshot create", s2(crate::snapshot::run_snapshot_create(&store, None))),
-            ("snapshot switch", s2(crate::snapshot::run_snapshot_switch(&store, "1"))),
         ];
         for (name, r) in results {
             let err = r.err().unwrap_or_else(|| panic!("{name} is refused while a read-only mount runs"));

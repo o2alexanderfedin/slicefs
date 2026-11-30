@@ -11,11 +11,7 @@
 //! - `OnlineGc`: the mark on a mounted store
 //! - [`scrub_objects`]: the verify pass of `slicefs scrub`, on the walk of
 //!   the mark
-//! - `GarbageCollector`: compacts the metadata segment files
 
-pub mod background;
-
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -26,10 +22,30 @@ use slicefs_traits::metadata::MetaError;
 use crate::store::{for_each_referenced, for_each_referenced_lenient, referenced_estimate, Ref};
 use crate::store_io::{to_id, NodeReader};
 
-use crate::segment::compaction::{compact_segment, SegmentError};
+/// The roots of a GC or a scrub (GC-01): one list of metadata roots (the tree
+/// of each commit that a ref or the mounted head names) and one of file roots
+/// (the commit objects themselves, which are file values). The only source is
+/// `Registry::gc_roots`; a commit's parents are not in either list (CMT-03).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GcRoots {
+    pub meta_roots: Vec<ObjectKey>,
+    pub file_roots: Vec<ObjectKey>,
+}
+
+impl GcRoots {
+    /// Add a commit and its tree; a key that is already in its list stays once.
+    pub fn push_commit(&mut self, commit: ObjectKey, tree: ObjectKey) {
+        if !self.file_roots.contains(&commit) {
+            self.file_roots.push(commit);
+        }
+        if !self.meta_roots.contains(&tree) {
+            self.meta_roots.push(tree);
+        }
+    }
+}
 
 /// The GC mark: every chunk-store object that the metadata roots
-/// `meta_roots` (the current root and each snapshot) reach, through their
+/// `meta_roots` (the trees of the commits that refs name) reach, through their
 /// nodes and file content, and the objects of the file contents
 /// `file_roots` (open write handles). `Ok(None)` if `stop` was set first.
 ///
@@ -398,8 +414,8 @@ pub struct ScrubCounts {
 }
 
 /// The verify pass of `slicefs scrub`: read each object that `roots` (the
-/// live root and the snapshot roots) reach once, and give each object that
-/// a read refuses, and each walk that stops, to `found`.
+/// trees and the commit objects of the registry roots) reach once, and give
+/// each object that a read refuses, and each walk that stops, to `found`.
 ///
 /// 1. The walk of each root (`for_each_referenced_lenient`, as the GC mark): the
 ///    file values go to a key sorter. The nodes of the map trees are read
@@ -424,13 +440,17 @@ pub struct ScrubCounts {
 /// first error.
 pub fn scrub_objects(
     cs: &Arc<ChunkStore>,
-    roots: &[ObjectKey],
+    roots: &GcRoots,
     found: &mut dyn FnMut(ScrubFind),
 ) -> Result<ScrubCounts, MetaError> {
     let mut counts = ScrubCounts::default();
     let mut keys = cs.gc_sorter::<KEY_BYTES>("scrub-keys").map_err(tmp_err)?;
+    // The commit objects are file values: they go through the same sorter.
+    for k in &roots.file_roots {
+        keys.push(k.0).map_err(MetaError::Io)?;
+    }
     let mut io = NodeReader(Arc::clone(cs));
-    for root in roots {
+    for root in &roots.meta_roots {
         // A sorter error ends the walk: `bad` returns it while it is set.
         let sort_err = std::cell::RefCell::new(None);
         let walked = for_each_referenced_lenient(
@@ -527,92 +547,6 @@ impl OnlineGc {
     pub fn live_exact_paced(&self, stop: &AtomicBool, pacer: &dyn GcPacer) -> Result<Option<ExactMark>, MetaError> {
         live_objects_exact_paced(&self.cs, &self.meta_roots, &self.file_roots, stop, pacer)
     }
-}
-
-/// Statistics returned by a GC run.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GcStats {
-    pub entries_scanned: usize,
-    pub entries_removed: usize,
-    pub segments_compacted: usize,
-}
-
-/// Error type for GC operations.
-#[derive(Debug, thiserror::Error)]
-pub enum GcError {
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("Segment error: {0}")]
-    Segment(#[from] SegmentError),
-}
-
-/// GC engine: collects the live set and compacts closed segment files.
-pub struct GarbageCollector {
-    segments_dir: PathBuf,
-}
-
-impl GarbageCollector {
-    pub fn new(segments_dir: PathBuf) -> Self {
-        GarbageCollector { segments_dir }
-    }
-
-    /// Compact all `.seg` files using only root anchors (no in-memory Dictionary needed).
-    ///
-    /// Used by the background GC thread. Segment compaction keeps all
-    /// `RootUpdate` and `SnapshotRecord` entries; the chunk store has its own
-    /// online GC (`gc::OnlineGc`).
-    pub fn run_gc_roots_only(&self, _roots: &[ObjectKey]) -> Result<GcStats, GcError> {
-        self.run_gc_inner()
-    }
-
-    /// Compact all `.seg` files in `segments_dir`. Same as `run_gc_roots_only`;
-    /// the stored objects are swept by `ChunkStore::gc_finish`.
-    pub fn run_gc(
-        &self,
-        io: &mut impl crate::store_io::NodeRead,
-        roots: &[ObjectKey],
-    ) -> Result<GcStats, GcError> {
-        let _ = (io, roots);
-        self.run_gc_inner()
-    }
-
-    fn run_gc_inner(&self) -> Result<GcStats, GcError> {
-        let mut stats = GcStats::default();
-
-        // Enumerate all .seg files in segments_dir
-        let entries = match std::fs::read_dir(&self.segments_dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(stats),
-            Err(e) => return Err(GcError::Io(e)),
-        };
-
-        let seg_paths: Vec<_> = entries
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("seg"))
-            .collect();
-
-        for seg_path in seg_paths {
-            // Determine output segment id from filename (e.g. "segment-007.seg" → 7)
-            // For compaction, use a temp directory and then replace.
-            let seg_id = parse_segment_id(&seg_path).unwrap_or(0);
-            let compact_id = seg_id + 100_000; // temp id for compacted output
-
-            let result = compact_segment(&seg_path, &self.segments_dir, compact_id)?;
-            stats.entries_scanned += result.entries_kept + result.entries_removed;
-            stats.entries_removed += result.entries_removed;
-            stats.segments_compacted += 1;
-        }
-
-        Ok(stats)
-    }
-}
-
-/// Parse segment ID from filename pattern "segment-NNN.seg".
-fn parse_segment_id(path: &std::path::Path) -> Option<u64> {
-    let stem = path.file_stem()?.to_str()?;
-    let suffix = stem.strip_prefix("segment-")?;
-    suffix.parse().ok()
 }
 
 #[cfg(test)]
@@ -950,7 +884,8 @@ mod tests {
 
     fn scrub_all(cs: &Arc<ChunkStore>, roots: &[ObjectKey]) -> (ScrubCounts, Vec<ScrubFind>) {
         let mut finds = Vec::new();
-        let counts = scrub_objects(cs, roots, &mut |f| finds.push(f)).unwrap();
+        let gc_roots = GcRoots { meta_roots: roots.to_vec(), file_roots: Vec::new() };
+        let counts = scrub_objects(cs, &gc_roots, &mut |f| finds.push(f)).unwrap();
         (counts, finds)
     }
 
@@ -1076,7 +1011,8 @@ mod tests {
         };
         let cs = Arc::new(ChunkStore::open(dir.path(), opts).unwrap());
         let mut finds = Vec::new();
-        let r = scrub_objects(&cs, &roots, &mut |f| finds.push(f));
+        let gc_roots = GcRoots { meta_roots: roots.to_vec(), file_roots: Vec::new() };
+        let r = scrub_objects(&cs, &gc_roots, &mut |f| finds.push(f));
         assert!(r.is_err(), "{r:?}");
         assert!(finds.is_empty(), "{finds:?}");
         assert!(file.is_file(), "the file is left as it was");

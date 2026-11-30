@@ -9,7 +9,7 @@ and the limits of a store. The design source of the limits is
 - SliceFS is a preview. The store format can change until the format
   freeze ([#156](https://github.com/o2alexanderfedin/slicefs/issues/156)).
 - There is no backward compatibility of stores. This release reads and
-  writes store format 8 only. It refuses a store of an older format and
+  writes store format 9 only. It refuses a store of an older format and
   changes nothing in it. See [Upgrade a store](upgrade.md).
 - There is no migration tool yet
   ([#155](https://github.com/o2alexanderfedin/slicefs/issues/155)). Keep a
@@ -39,8 +39,9 @@ The default log mode is `per-op` (`slicefs mount --wal-strategy`).
   example, a large write can come back with only its first part.
 - With `flush-on-fsync` or `periodic`, a file can come back shorter than
   it was written: a correct first part of the data.
-- `--wal-strategy no-wal` has no write log. Use it only for tests: a crash
-  loses data.
+- `--wal-strategy no-wal` has no request log: commits and ref changes are
+  still written and synced, but the requests since the last commit are lost
+  on a crash. Use it only for tests.
 
 ### What replay does at mount
 
@@ -62,7 +63,6 @@ remount, it checks:
 - Each change before the last `fsync` reply is there.
 - There is no file, size or byte that a process did not make.
 - `slicefs scrub` exits 0 and reports `clean`.
-- Each snapshot has the same tree as when it was made.
 
 Two modes:
 
@@ -124,20 +124,16 @@ For the details, see "Crash tests" in
 More about these options: "Dirty data", "Metadata cache" and "Request
 workers" in the [README](../../README.md#dirty-data-mount-options).
 
-### Mounts and snapshots
+### Mounts and refs
 
 - One mount per store at a time
   ([#92](https://github.com/o2alexanderfedin/slicefs/issues/92)). A second
   mount of the same store is refused while a mount runs. The lock is a
   `flock` on the store folder. A file system with no `flock` gives no lock.
-- `slicefs snapshot create`, `slicefs snapshot switch` and
-  `slicefs snapshot delete` need a store that is not mounted.
-- The list of snapshots is held whole in RAM. The design note says that
-  thousands of snapshots are no problem. No test measures this.
-- `slicefs snapshot delete` removes a snapshot record. The next
-  `slicefs gc --full` frees the objects that only that snapshot used (a
-  normal GC frees most of them). A store has one writable root;
-  more roots per store are a design only
+- The ref registry (branches, tags, pins) is held whole in RAM. The soft
+  limit is about 10,000 refs; no test measures it.
+- No command makes a tag, and no command mounts one. A store has one
+  writable root; more roots per store are a design only
   ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
 
 The other limits (inode numbers, metadata entries, store header, tree
@@ -176,9 +172,8 @@ object damages. See [Check a store with scrub](scrub.md).
   store. New writes do not stop it.
 - [#92](https://github.com/o2alexanderfedin/slicefs/issues/92): one mount
   per store at a time.
-- GC keeps a bad object while a file or a snapshot uses it, and it can
-  copy the bad record to a new pack. Delete the files and the snapshots
-  that use it first. See "What to do after damage" in
+- GC keeps a bad object while a file or a ref uses it, and it can
+  copy the bad record to a new pack. Delete the files that use it first. See "What to do after damage" in
   [scrub.md](scrub.md#what-to-do-after-damage).
 - `setxattr` ignores the flags `XATTR_CREATE` and `XATTR_REPLACE`. A set
   always writes the value.

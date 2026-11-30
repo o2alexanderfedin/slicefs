@@ -4,11 +4,14 @@
 
 use std::path::Path;
 
+use metadata::registry::RefId;
+use metadata::segment::RootState;
+use slicefs_traits::key::ObjectKey;
 use metadata::segment::{SegmentEntry, SegmentReader, SegmentWriter};
 use tempfile::TempDir;
 
 fn root(i: u32) -> SegmentEntry {
-    SegmentEntry::RootUpdate { root: slicefs_traits::key::ObjectKey::example(i) }
+    SegmentEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(123), slicefs_traits::key::ObjectKey::example(i)))
 }
 
 /// Write `n` records; return the file length after each record.

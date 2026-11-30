@@ -28,8 +28,8 @@ pub use crate::header::{marker, FORMAT, FORMAT_FILE};
 use crate::header::{self, Header, Line, Want};
 
 /// Refuse a path that is not an existing store (no `segments/` directory).
-/// The commands that write an existing store (gc, snapshot create and
-/// switch) call it before the header check, so that they make nothing on
+/// The commands that write an existing store (gc and rehash)
+/// call it before the header check, so that they make nothing on
 /// such a path. `seed` and `mount` make new stores and do not call it.
 pub fn require_store(store: &Path) -> Result<(), String> {
     if store.join("segments").is_dir() {
@@ -119,14 +119,19 @@ pub fn parse_boundary_salt(s: &str) -> Result<SaltOpt, String> {
     header::parse_salt_hex(s).map(SaltOpt::Value).ok_or_else(|| format!("invalid boundary salt {s:?}; use random or 64 lowercase hex digits"))
 }
 
-/// 32 random bytes from `/dev/urandom`. A short read or any error is an
+/// `N` random bytes from `/dev/urandom`. A short read or any error is an
 /// error: there is no fallback to a weaker source.
-pub fn random_salt() -> std::io::Result<[u8; 32]> {
-    let mut salt = [0u8; 32];
+pub fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
+    let mut bytes = [0u8; N];
     std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut salt))
-        .map_err(|e| std::io::Error::other(format!("cannot read 32 random bytes from /dev/urandom: {e}")))?;
-    Ok(salt)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+        .map_err(|e| std::io::Error::other(format!("cannot read {N} random bytes from /dev/urandom: {e}")))?;
+    Ok(bytes)
+}
+
+/// 32 random bytes from `/dev/urandom` ([`random_bytes`]).
+pub fn random_salt() -> std::io::Result<[u8; 32]> {
+    random_bytes::<32>()
 }
 
 /// Check `want` (`--boundary-salt`) against the parsed header `h` of
@@ -141,6 +146,17 @@ fn check_salt(store: &Path, h: Option<&Header>, want: SaltOpt) -> std::io::Resul
         SaltOpt::Value(v) if have == Some(v) => Ok(()),
         _ => Err(std::io::Error::other(header::msg_salt_differs(store, have.is_some(), &want.to_string()))),
     }
+}
+
+/// The refusals of `seed` options on an existing store: another salt
+/// ([`check_salt`], M18) and another profile ([`check_profile`], M16), against
+/// the header of `store` (no header: nothing to differ from). Writes nothing.
+pub fn check_seed_options(store: &Path, profile: Option<ChunkProfile>, salt: Option<SaltOpt>) -> std::io::Result<()> {
+    let existing = header::read(store)?.map(|text| header::parse(store, &text)).transpose()?;
+    if let Some(want) = salt {
+        check_salt(store, existing.as_ref(), want)?;
+    }
+    check_profile(store, existing.as_ref(), profile)
 }
 
 /// Parse `--hash`: the name of a known hasher.
@@ -693,7 +709,9 @@ pub(crate) mod tests {
         let k = put_all(&cs, b"hello").unwrap();
         assert_eq!(get_all(&cs, &k).unwrap(), b"hello");
         drop(cs);
-        assert_eq!(std::fs::read_to_string(d.path().join(FORMAT_FILE)).unwrap(), marker(DEFAULT_HASHER));
+        let text = std::fs::read_to_string(d.path().join(FORMAT_FILE)).unwrap();
+        let node = header::parse(d.path(), &text).unwrap().node().expect("a node line");
+        assert_eq!(text, marker(DEFAULT_HASHER, node));
         std::fs::remove_file(d.path().join(FORMAT_FILE)).unwrap();
         for err in [open(d.path()).err(), open_read_only(d.path()).err()] {
             let err = err.expect("refused").to_string();

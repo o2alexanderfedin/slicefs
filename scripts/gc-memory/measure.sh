@@ -5,15 +5,15 @@
 # mapped index file pages, so it is the memory that the process allocates.
 # For the real rehash, the anon peak after the "rehash: gc" progress line
 # is the full GC of step 6.
-# GCMEM_SCRUB_ONLY=1: per N only seed, the snapshots, a clean scrub, then a
+# GCMEM_SCRUB_ONLY=1: per N only seed, a clean scrub, then a
 # scrub after one byte of the content of file N/2 is changed (it must exit 1
-# and name that file under the live root and under each snapshot). Without
+# and name that file under the live root). Without
 # it, the clean scrub runs after the dry run (before the rehash changes the
 # hash), and the damaged scrub after the rehash. Both modes print the scrub
 # table at the end.
 set -uo pipefail
 echo "# rev=${GCMEM_REV:--}"
-TO=${GCMEM_STEP_TIMEOUT:-900}; SNAPS=${GCMEM_SNAPS:-1}
+TO=${GCMEM_STEP_TIMEOUT:-900}
 command -v /usr/bin/time >/dev/null || { apt-get update -qq && apt-get install -y -qq time >/dev/null; } || exit 1
 # GCMEM_HEAPTRACK=1: also run gc, gc --full and rehash (with
 # GCMEM_SCRUB_ONLY=1: the clean scrub) under heaptrack and print the
@@ -81,10 +81,10 @@ scrub_clean() {
 # scrub_damaged I: change the last digit of the stored content of file I
 # (the bytes "file I" and a newline, stored as-is: zstd is used only when
 # it makes a payload 1/8 smaller), then scrub: it must exit 1, count a bad
-# object, and name the file under the live root and each snapshot. Sets
+# object, and name the file under the live root. Sets
 # SD, SD_A, SD_W, SD_BAD.
 scrub_damaged() {
-  local i=$1 p ok=1 s rc
+  local i=$1 p ok=1 rc
   p=$(printf '/d%05d/f%d' $((i / 1000)) "$i")
   python3 -I -c '
 import glob, sys
@@ -115,7 +115,6 @@ print("# damage: %s byte %d (file %d)" % (p[len(store):], at, i))
   SD=$PEAK; SD_A=$ANON; SD_W=$WALL
   SD_BAD=$(awk -F': *' '/^Bad objects/ {print $2}' $W/out.txt)
   [ "$rc" -eq 1 ] && [ "${SD_BAD:-0}" -ge 1 ] && grep -qxF "  live: $p" $W/out.txt || ok=0
-  for s in $(seq 1 "$SNAPS"); do grep -qxF "  snapshot $s: $p" $W/out.txt || ok=0; done
   [ $ok -eq 1 ] || { echo "# scrub-damaged: want exit 1 and the paths of $p, got $rc"; return 1; }
 }
 
@@ -123,13 +122,13 @@ print("# damage: %s byte %d (file %d)" % (p[len(store):], at, i))
 scrub_row() {
   local mbs=-
   awk -v w="$SC_W" 'BEGIN { exit !(w > 0) }' && mbs=$(awk -v k="$SC_SIZE" -v w="$SC_W" 'BEGIN { printf "%.1f", k * 1024 / 1e6 / w }')
-  SROWS+=("$N|$SNAPS|$(mib "$SC_SIZE")|$SC_OBJ|$(mib "$SC") ($(mib "$SC_A")) / ${SC_W}|$mbs|$(mib "$SD") ($(mib "$SD_A")) / ${SD_W}|$SD_BAD")
+  SROWS+=("$N|$(mib "$SC_SIZE")|$SC_OBJ|$(mib "$SC") ($(mib "$SC_A")) / ${SC_W}|$mbs|$(mib "$SD") ($(mib "$SD_A")) / ${SD_W}|$SD_BAD")
 }
 
 nproc; grep MemTotal /proc/meminfo; df -h $W | tail -1
 ROWS=(); SROWS=()
 for N in "$@"; do
-  echo "## N=$N snapshots=$SNAPS"
+  echo "## N=$N"
   rm -rf $W/src $W/store
   t0=$SECONDS
   # Unique content per file, 1000 files per directory.
@@ -144,7 +143,6 @@ for i in range(n):
   echo "# source: $((SECONDS - t0)) s"
   meas seed $B seed $W/store $W/src || exit 1; SEED=$PEAK; SEED_W=$WALL
   rm -rf $W/src
-  for s in $(seq 1 "$SNAPS"); do $B snapshot create $W/store --name "s$s" >/dev/null || exit 1; done
   SIZE=$(du -sk $W/store | awk '{print $1}')
   if [ -n "${GCMEM_SCRUB_ONLY:-}" ]; then
     scrub_clean || exit 1
@@ -170,16 +168,16 @@ for i in range(n):
   tail -12 $W/out.txt
   scrub_damaged $((N / 2)) || exit 1
   scrub_row
-  ROWS+=("$N|$SNAPS|$(mib "$SIZE")|$(mib "$SEED") / ${SEED_W}|$(mib "$GC") ($(mib "$GC_A"))|$(mib "$GCF") ($(mib "$GCF_A")) / ${GCF_W}|$(mib "$DRY") ($(mib "$DRY_A")) / ${DRY_W}|$(mib "$RH") ($(mib "$RH_A")) / ${RH_W}|$(mib "$RH_G")")
+  ROWS+=("$N|$(mib "$SIZE")|$(mib "$SEED") / ${SEED_W}|$(mib "$GC") ($(mib "$GC_A"))|$(mib "$GCF") ($(mib "$GCF_A")) / ${GCF_W}|$(mib "$DRY") ($(mib "$DRY_A")) / ${DRY_W}|$(mib "$RH") ($(mib "$RH_A")) / ${RH_W}|$(mib "$RH_G")")
   rm -rf $W/store
 done
 if [ ${#ROWS[@]} -gt 0 ]; then
   echo
-  echo "| N files | snapshots | store MiB | seed peak MiB / wall s | gc peak (anon) MiB | gc --full peak (anon) MiB / wall s | dry-run peak (anon) MiB / wall s | rehash peak (anon) MiB / wall s | rehash step-6 GC anon MiB |"
-  echo "|---|---|---|---|---|---|---|---|---|"
+  echo "| N files | store MiB | seed peak MiB / wall s | gc peak (anon) MiB | gc --full peak (anon) MiB / wall s | dry-run peak (anon) MiB / wall s | rehash peak (anon) MiB / wall s | rehash step-6 GC anon MiB |"
+  echo "|---|---|---|---|---|---|---|---|"
   for r in "${ROWS[@]}"; do echo "| ${r//|/ | } |"; done
 fi
 echo
-echo "| N files | snapshots | store MiB | objects verified | scrub RSS (anon) MiB / wall s | scrub MB/s | damaged scrub RSS (anon) MiB / wall s | bad objects |"
-echo "|---|---|---|---|---|---|---|---|"
+echo "| N files | store MiB | objects verified | scrub RSS (anon) MiB / wall s | scrub MB/s | damaged scrub RSS (anon) MiB / wall s | bad objects |"
+echo "|---|---|---|---|---|---|---|"
 for r in "${SROWS[@]}"; do echo "| ${r//|/ | } |"; done

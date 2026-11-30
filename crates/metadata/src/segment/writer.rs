@@ -56,6 +56,8 @@ impl WriteSlot {
         let mut seq = self.seq;
         for entry in entries {
             let entry = entry.borrow();
+            refuse_bad(entry)?;
+            super::check_payload(entry.payload_len())?;
             buf.extend_from_slice(&super::frame_record(entry.record_type() as u8, seq, &entry.payload_bytes()));
             seq += 1;
         }
@@ -141,6 +143,8 @@ impl SegmentWriter {
         if self.in_flight.is_some() {
             return Err(in_flight_error());
         }
+        refuse_bad(entry)?;
+        super::check_payload(entry.payload_len())?;
         let payload = entry.payload_bytes();
         let frame = super::frame_record(entry.record_type() as u8, self.seq, &payload);
         self.buf.extend_from_slice(&frame);
@@ -338,6 +342,14 @@ impl Drop for SegmentWriter {
     }
 }
 
+/// A `Bad` entry stands for a record that cannot be read; it is not written.
+fn refuse_bad(entry: &SegmentEntry) -> io::Result<()> {
+    if matches!(entry, SegmentEntry::Bad { .. }) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a Bad segment entry is not written"));
+    }
+    Ok(())
+}
+
 fn in_flight_error() -> io::Error {
     io::Error::other("a segment write is in flight or buffered")
 }
@@ -346,6 +358,8 @@ fn in_flight_error() -> io::Error {
 mod sync_tests {
     use super::*;
     use slicefs_traits::key::ObjectKey;
+    use crate::registry::RefId;
+    use crate::segment::RootState;
 
     #[test]
     fn sync_skips_disk_flush_when_nothing_was_written() {
@@ -357,7 +371,7 @@ mod sync_tests {
         w.sync().unwrap();
         assert_eq!(w.disk_syncs(), 1, "no new bytes: no disk flush");
         let root: ObjectKey = ObjectKey::example(7);
-        w.write_entry(&SegmentEntry::RootUpdate { root }).unwrap();
+        w.write_entry(&SegmentEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(101), root))).unwrap();
         w.sync().unwrap();
         assert_eq!(w.disk_syncs(), 2);
     }

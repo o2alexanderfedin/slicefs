@@ -77,7 +77,7 @@ fn seed_with_a_hex_salt_round_trips() {
     assert_eq!(header::salt_hex(&h.boundary_salt().unwrap()), HEX_A);
     assert!(text.lines().any(|l| l == format!("boundary-salt {HEX_A}")), "{text}");
     assert_eq!(h.to_text(), text);
-    assert_eq!(text, header::marker_with_salt(DEFAULT_HASHER, chunk_store::ChunkProfile::DEFAULT, h.boundary_salt()));
+    assert_eq!(text, header::marker_with_salt(DEFAULT_HASHER, chunk_store::ChunkProfile::DEFAULT, h.boundary_salt(), h.node().unwrap()));
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn a_new_store_without_the_option_has_no_salt_line() {
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
     seed::run_seed_with_salt(&store, &source(dir.path()), None, None, None).unwrap();
-    assert_eq!(format(&store), header::marker(DEFAULT_HASHER));
+    assert_eq!(format(&store), header::marker(DEFAULT_HASHER, parsed(&store).node().unwrap()));
     assert_eq!(parsed(&store).boundary_salt(), None);
 }
 
@@ -97,8 +97,10 @@ fn an_existing_store_refuses_another_salt() {
     seed::run_seed_with_salt(&store, &src, None, None, Some(value(HEX_A))).unwrap();
     let before = std::fs::read(store.join(FORMAT_FILE)).unwrap();
 
-    // The same salt again: success, and the header is byte for byte the same.
-    seed::run_seed_with_salt(&store, &src, None, None, Some(value(HEX_A))).unwrap();
+    // The same salt again: seed makes a new store only (M20), and the header
+    // is byte for byte the same.
+    let err = seed::run_seed_with_salt(&store, &src, None, None, Some(value(HEX_A))).unwrap_err().to_string();
+    assert_eq!(err, seed::msg_store_has_data(&store));
     assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before);
 
     // Another value, and `random`: M18, and no change.
@@ -109,8 +111,9 @@ fn an_existing_store_refuses_another_salt() {
         assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before, "{text}");
     }
 
-    // No option: success, and the salt is kept.
-    seed::run_seed_with_salt(&store, &src, None, None, None).unwrap();
+    // No option: M20, and the salt is kept.
+    let err = seed::run_seed_with_salt(&store, &src, None, None, None).unwrap_err().to_string();
+    assert_eq!(err, seed::msg_store_has_data(&store));
     assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before);
     assert_eq!(header::salt_hex(&parsed(&store).boundary_salt().unwrap()), HEX_A);
 }

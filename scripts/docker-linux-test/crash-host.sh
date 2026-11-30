@@ -14,10 +14,10 @@
 #   soak: one container, slicefs-crash-<seed>-soak, runs all cycles.
 # Env: CRASH_SEED (16 hex digits; default random), CRASH_ROUNDS (default 50),
 #      CRASH_ONLY (run one round R alone, on a fresh store), CRASH_PROCS
-#      (default 4), CRASH_SNAP_EVERY (default 5), CRASH_RATE_KIB (default
+#      (default 4), CRASH_RATE_KIB (default
 #      1024), CRASH_KILL_MAX_MS (default 75000; smoke runs only), CRASH_PLANT
-#      (test control: R plants a file that no process made in round R;
-#      snap<R> changes a snapshot record in round R), CRASH_OUT,
+#      (test control: R plants a file that no process made in round R),
+#      CRASH_OUT,
 #      CRASH_WORK_VOL; the soak: SOAK_SECS (default 7200), SOAK_CYCLE_SECS
 #      (default 600), CRASH_CAP_MIB (default 512).
 # Exit status: 0 PASS; 1 FAIL, HANG or VOID; 2 a setup error.
@@ -74,7 +74,7 @@ DOPT=(--init --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unco
   -v "$REPO":/src:ro -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry
   -v "$HERE":/dk:ro -v "${CRASH_WORK_VOL:-slicefs-crash-work}":/work -v "$CRASH_OUT":/out
   -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL -e CARGO_BUILD_JOBS
-  -e CRASH_SEED -e CRASH_ROUNDS -e CRASH_ONLY -e CRASH_PROCS -e CRASH_SNAP_EVERY -e CRASH_RATE_KIB
+  -e CRASH_SEED -e CRASH_ROUNDS -e CRASH_ONLY -e CRASH_PROCS -e CRASH_RATE_KIB
   -e CRASH_KILL_MAX_MS -e CRASH_PLANT -e CRASH_REV -e CRASH_CODE -e CRASH_DIRTY -e CRASH_KEEP
   -e SOAK_SECS -e SOAK_CYCLE_SECS -e CRASH_CAP_MIB)
 

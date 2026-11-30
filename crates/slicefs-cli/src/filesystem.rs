@@ -1208,7 +1208,6 @@ pub struct SliceFsFilesystem {
     ns: NamespaceLocks,
     next_fh: AtomicU64,
     pub(crate) store_path: Option<PathBuf>,
-    pub(crate) auto_snapshot: bool,
     /// The read-only daemon mode of a mount of a store with an unknown
     /// ro_compat flag: `destroy` writes nothing (see `test_destroy`).
     read_only: bool,
@@ -1280,6 +1279,9 @@ pub struct SliceFsFilesystem {
     /// The flusher thread of a mount (`start_flusher`); `stop_flusher`
     /// takes it and joins it. `Rank::Short`.
     flusher_thread: sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The head tree and the registry epoch when the last online GC took
+    /// its roots (see `take_gc_roots_at`). `Rank::Short`, a leaf.
+    gc_roots_at: sync::Mutex<Option<(Option<ObjectKey>, u64)>>,
 }
 
 impl SliceFsFilesystem {
@@ -1313,7 +1315,6 @@ impl SliceFsFilesystem {
             ns: NamespaceLocks::new(),
             next_fh: AtomicU64::new(0),
             store_path,
-            auto_snapshot: false,
             read_only: false,
             commit_gate: Arc::new(raw::RwLock::new(())),
             replaying: std::sync::atomic::AtomicBool::new(false),
@@ -1340,7 +1341,16 @@ impl SliceFsFilesystem {
             shut_down: AtomicBool::new(false),
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
             flusher_thread: sync::Mutex::new(Rank::Short, None),
+            gc_roots_at: sync::Mutex::new(Rank::Short, None),
         }
+    }
+
+    /// The head tree and the registry epoch when an online GC first took its
+    /// roots since the last take, once (`None` after that, or if no GC took
+    /// roots since). The GC thread takes it before and after each run and
+    /// records it for its skip (`online_gc::is_unchanged`).
+    pub fn take_gc_roots_at(&self) -> Option<(Option<ObjectKey>, u64)> {
+        self.gc_roots_at.lock().take()
     }
 
     /// Count a write request (for the GC pacing).
@@ -1650,11 +1660,6 @@ impl SliceFsFilesystem {
         if let Some(hook) = hook {
             hook();
         }
-    }
-
-    /// Enable auto-snapshot on clean unmount.
-    pub fn set_auto_snapshot(&mut self, enabled: bool) {
-        self.auto_snapshot = enabled;
     }
 
     /// Set the read-only daemon mode (a mount of a store with an unknown
@@ -2446,19 +2451,27 @@ impl SliceFsFilesystem {
             Ok(root)
         });
         drop(gate);
-        let root = match committed {
-            Ok(root) => root,
+        if let Err(e) = committed {
+            self.content.gc_abort();
+            return Err((false, format!("GC start: commit failed: {e}")));
+        }
+        // The roots come from the registry and the head, nowhere else
+        // (GC-01). A registry commit that cannot be read stops the GC.
+        let roots = match self.meta.gc_roots_at() {
+            Ok((r, at)) => {
+                // The first take of a run is kept: a run can take roots
+                // again (the partitioned fallback), and a change between
+                // two takes must still count as a change.
+                self.gc_roots_at.lock().get_or_insert(at);
+                r
+            }
             Err(e) => {
                 self.content.gc_abort();
-                return Err((false, format!("GC start: commit failed: {e}")));
+                return Err((false, format!("GC start: registry roots: {e}")));
             }
         };
-        let mut meta_roots = vec![root];
-        for r in self.meta.snapshot_roots() {
-            if !meta_roots.contains(&r) {
-                meta_roots.push(r);
-            }
-        }
+        let meta_roots = roots.meta_roots;
+        file_roots.extend(roots.file_roots);
         Ok((metadata::gc::OnlineGc::new(Arc::clone(&self.content), meta_roots, file_roots), boundary))
     }
 
@@ -5708,7 +5721,7 @@ impl SliceFsFilesystem {
         self.test_release(ino, fh)
     }
 
-    /// Destroy: commit, optionally snapshot, and shut down WAL.
+    /// Destroy: commit and shut down WAL.
     /// Returns true if commit succeeded.
     pub fn test_destroy(&self) -> bool {
         // The read-only daemon mode writes nothing. The kernel sends no
@@ -5734,9 +5747,6 @@ impl SliceFsFilesystem {
         // No handle survives unmount: unlinked-but-open inodes go away now.
         self.reclaim_all_orphans();
         if let Ok(_root) = self.meta.commit() {
-            if self.auto_snapshot {
-                let _ = self.meta.create_snapshot(Some("auto-unmount".to_string()));
-            }
             let _ = self.meta.shutdown_wal();
             // Seal the active pack (sync, index), so the next open needs no scan.
             if let Err(e) = self.content.close() {
@@ -7033,16 +7043,7 @@ mod tests {
         assert_eq!(&data, b"data");
     }
 
-    // ── set_auto_snapshot / meta / io accessors ──────────────────────────────
-
-    #[test]
-    fn test_auto_snapshot_setter() {
-        let (mut fs, _dir) = fresh_fs();
-        fs.set_auto_snapshot(true);
-        assert!(fs.auto_snapshot);
-        fs.set_auto_snapshot(false);
-        assert!(!fs.auto_snapshot);
-    }
+    // ── meta / io accessors ──────────────────────────────────────────────────
 
     #[test]
     fn test_meta_accessor() {
@@ -7297,14 +7298,6 @@ mod tests {
         let (fs, _dir) = fresh_fs_with_store();
         let ok = fs.test_destroy();
         assert!(ok, "destroy should succeed on fresh fs");
-    }
-
-    #[test]
-    fn test_destroy_with_auto_snapshot() {
-        let (mut fs, _dir) = fresh_fs_with_store();
-        fs.set_auto_snapshot(true);
-        let ok = fs.test_destroy();
-        assert!(ok, "destroy with auto-snapshot should succeed");
     }
 
     // ── statfs with store path that has NUL byte ─────────────────────────────

@@ -4,7 +4,7 @@ This page lists the size and count limits of a SliceFS store and the code
 that sets each one. It is the design source for the user page
 `docs/user/limits.md` (milestone v2.3, issue #158).
 
-Status: the numbers are true for store format 8 with the prolly metadata
+Status: the numbers are true for store format 9 with the prolly metadata
 maps of Phase 26 (#215). The five metadata maps are prolly trees; none is
 held whole in RAM.
 
@@ -14,12 +14,12 @@ held whole in RAM.
 | --- | --- | --- |
 | Size of one file | 1 TiB (2^40 bytes); a larger write or truncate fails with `EFBIG` | `MAX_FILE_SIZE` in `crates/slicefs-cli/src/filesystem.rs` |
 | Inodes created in one store | 2^64 (inode numbers are `u64`, only go up, never reused) | `InodeAlloc` in `crates/metadata/src/inode_alloc.rs` |
-| Files and directories in one store (design target) | 1,000,000,000 or more, no map whole in RAM | `docs/design/store-format.md`, "Metadata maps (store format 8)" |
+| Files and directories in one store (design target) | 1,000,000,000 or more, no map whole in RAM | `docs/design/store-format.md`, "Metadata maps (store format 9)" |
 | Entries in one directory | no limit (one tree entry per name) | `dir_data` key grammar |
 | Length of one name | 255 bytes | `NAME_MAX` in `crates/metadata/src/store.rs` |
 | Depth checked by a rename | 2^20 ancestor levels | `MAX_ANCESTOR_STEPS` in `crates/slicefs-cli/src/filesystem.rs` |
 | Live roots per store | 1 (one mount per store at a time) | mount lock |
-| Snapshots per store | no fixed limit; see "Snapshots" below | `crates/metadata/src/snapshot.rs` |
+| Refs per store (branches, tags, pins) | soft limit about 10,000; see "Roots and refs" below | `crates/metadata/src/registry.rs` |
 | Stores | no limit (each store is its own folder) | — |
 | Prolly tree entry (key and value) | 2,048 bytes | `MAX_ENTRY` in `crates/prolly/src/lib.rs` |
 | Prolly key | 1,024 bytes | `MAX_KEY` |
@@ -69,25 +69,25 @@ held whole in RAM.
   directory changed since that offset was given, an entry can be skipped or
   repeated. Memory stays bounded: one reply of names per open handle.
 
-## Roots and snapshots
+## Roots and refs
 
 - A store has one live root. One mount at a time can use a store.
-- Each snapshot is one more root, with a `u64` version number. A snapshot
-  costs one root record; the tree nodes are shared with the live root until
-  they change.
-- **Limit to note:** the snapshot list is held whole in RAM
-  (`Vec<SnapshotEntry>` in `crates/metadata/src/store.rs`) and is kept in the
-  write-log segments. Thousands of snapshots are no problem. Millions would
-  break the rule that no list grows without limit in RAM. A snapshot list as a
-  prolly tree is later work.
-- GC walks every snapshot root in full. With N snapshots the GC mark visits
+- A tag is a ref to a commit. A commit names its tree root, and trees
+  share nodes with each other until they change. No command makes a tag
+  yet, and none mounts one.
+- **Limit to note:** the ref registry is held whole in RAM
+  (`Registry` in `crates/metadata/src/registry.rs`). It is stored as one
+  record in each `RootUpdate` checkpoint of the write log. The soft limit is
+  about 10,000 refs. More refs would break the rule that no list grows
+  without limit in RAM. A registry as a prolly tree is later work.
+- GC gets its roots from the registry alone. With N refs the GC mark visits
   up to N times the node count of one tree; shared subtrees are not skipped
   yet (owner decision of Phase 26; skipping them is later work).
 - One namespace over many stores (a global root) does not exist yet.
 
 ## Metadata entries
 
-Store format 8 keeps five metadata maps, each a prolly tree (layout a):
+Store format 9 keeps five metadata maps, each a prolly tree (layout a):
 
 | Map | Key | Value |
 | --- | --- | --- |

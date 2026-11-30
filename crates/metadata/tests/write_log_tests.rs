@@ -53,28 +53,31 @@ fn segment_files(dir: &TempDir) -> Vec<String> {
 }
 
 #[test]
-fn each_commit_rotates_the_log_to_one_segment_and_keeps_snapshots() {
+fn each_commit_rotates_the_log_to_one_segment() {
     for config in [WalConfig::PerOp, WalConfig::FlushOnFsync] {
         let dir = TempDir::new().unwrap();
         let meta = store(&dir, config);
         meta.log_op(vec![1; 1000]);
         meta.commit().unwrap();
-        let snap = meta.create_snapshot(Some("s".into())).unwrap();
+        let first_head = meta.head_commit();
         for _ in 0..3 {
             meta.log_op(vec![2; 1000]);
             meta.commit().unwrap();
         }
         let root = meta.commit().unwrap();
+        // CMT-02: the commits of an unchanged tree keep the head commit.
+        let head = meta.head_commit();
+        assert!(head.is_some());
+        assert_eq!(head, first_head, "three unchanged commits kept the head commit of the first");
         meta.log_op(b"after".to_vec());
         meta.flush_wal().unwrap();
         // The root segment and the segment the log goes on in (#108).
         assert_eq!(segment_files(&dir).len(), 2, "{:?}", segment_files(&dir));
-        let (last, snaps, ops) = load_store_with_log(&dir.path().join("segments")).unwrap();
+        assert_eq!(meta.head_commit(), head);
+        assert_eq!(metadata::segment::scan_store(&dir.path().join("segments")).unwrap().head.map(|h| h.commit), head);
+        let (last, _registry, ops) = load_store_with_log(&dir.path().join("segments")).unwrap();
         assert_eq!(last, Some(root));
         assert_eq!(ops, vec![b"after".to_vec()]);
-        assert_eq!(snaps.len(), 1);
-        assert_eq!(snaps[0].root, snap.root);
-        assert_eq!(snaps[0].name.as_deref(), Some("s"));
     }
 }
 
@@ -165,10 +168,10 @@ fn append(path: &std::path::Path, bytes: &[u8]) {
     std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(bytes).unwrap();
 }
 
-// The reader skips a record of an unknown type in the same call that reads
-// the next record: pass 2 must not return an op after the end of pass 1.
+// A ref record at the end of the log is not an operation record, and pass 2
+// does not return an op that was added after the end of pass 1.
 #[test]
-fn an_op_after_an_unknown_last_record_is_not_read() {
+fn an_op_after_a_ref_record_at_the_end_is_not_read() {
     use metadata::segment::frame_record;
     let dir = TempDir::new().unwrap();
     let meta = store(&dir, WalConfig::PerOp);
@@ -176,14 +179,13 @@ fn an_op_after_an_unknown_last_record_is_not_read() {
     meta.log_op(b"one".to_vec()); // seq 1
     meta.flush_wal().unwrap();
     let seg = only_segment(&dir);
-    append(&seg, &frame_record(0x01, 2, b"legacy")); // a type the reader skips
+    append(&seg, &frame_record(0x06, 2, &[7u8; 16])); // a RefDel
     let (_, _, log) = scan_store_with_log(&dir.path().join("segments")).unwrap();
     assert_eq!(log.len(), 1);
     append(&seg, &frame_record(0x10, 3, b"late"));
     let got: Vec<_> = log.records().collect();
+    assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(got[0].as_ref().unwrap(), b"one");
-    assert!(got.iter().all(|r| !matches!(r, Ok(b) if b == b"late")), "{got:?}");
-    assert!(got.last().unwrap().is_err(), "a record pass 1 did not see is an error");
 }
 
 #[test]

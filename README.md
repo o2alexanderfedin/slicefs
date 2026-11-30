@@ -7,7 +7,7 @@ SliceFS splits files into variable-sized content-addressed blocks, stores each u
 - **Content-addressable storage** in the `chunk-store` crate: FastCDC content-defined chunking (average 8 KiB; boundaries come from the data, so a byte inserted or removed only changes the chunks near it), self-describing object IDs (a hash tag + the full 256-bit digest, BLAKE3 by default), and append-only pack files. File content and metadata nodes are both stored this way (`docs/design/chunk-store.md`).
 - **Full POSIX semantics** via [`fuser`](https://crates.io/crates/fuser) — FUSE-T on macOS, libfuse on Linux.
 - **Crash-safe**: write log with crash replay, scrub, and online and offline GC (it deletes, compacts, or punches holes in pack files).
-- **Snapshots**: point-in-time create / list / switch.
+- **Commits and refs**: every commit is an immutable, content-addressed object, and a ref registry (branches, tags, pins) is kept in the write log. No command makes a tag yet, and no command mounts one.
 - **Compression**: zstd per object (dedup works on the original bytes, before compression). `slicefs mount --compression zstd[:LEVEL]|none` sets it for the new data of a mount. 8 Boost releases (1.80 to 1.87, as tars) in one store: 6,222 MiB of data in 891 MiB (6.99x).
 - **Hash agility**: an object ID names its hash (a tag byte, then a 32-byte digest). The hashes are BLAKE3-256 (the default) and SHA-256 (`--hash sha256`). `slicefs mount --hash NAME` (or `seed --hash`) changes the hash of new objects and records it in the store; objects of the old hash stay readable and verifiable. `slicefs rehash --to <hash> <store>` converts a whole store to one hash: offline, crash-safe, with `--dry-run` (`docs/design/chunk-store.md`).
 - **Chunk profile**: `slicefs seed --chunk-profile 16/64/256 ./my-store DIR` fixes the FastCDC min/avg/max (KiB, powers of two, max at most 1024) of a new store; the default is 4/8/32. A `seed` or `mount` with another profile is refused (`docs/research/chunk-profiles.md`).
@@ -30,7 +30,7 @@ Best fit: many similar versions of data (source trees, build output, releases, a
 
 ## Status and limits
 
-- Status is preview: the store format can change until the format freeze (#156). This release opens only stores of format 8; see [docs/user/upgrade.md](docs/user/upgrade.md).
+- Status is preview: the store format can change until the format freeze (#156). This release opens only stores of format 9; see [docs/user/upgrade.md](docs/user/upgrade.md).
 - `fsync` makes every earlier change durable, metadata included. The crash tests (50 rounds of `kill -9` and 50 rounds of container stop, Linux in Docker) pass. They do not test a power loss.
 - A file can be at most 1 TiB (`EFBIG`). One mount per store at a time.
 - SliceFS is a FUSE file system in user space. Each request has a cost, so it is slower than an in-kernel file system. Request workers: on Linux up to 8 by default, on macOS 1.
@@ -57,8 +57,8 @@ Windows is not supported yet.
 │   ├── slicefs-traits/        # Trait contracts (metadata, ContentHasher, Chunker, BlockStore, DedupIndex) + ObjectKey
 │   ├── cas-local/             # Reference/test impls of the CAS traits (Blake3 hasher, fixed chunker, stores) — not used by the binary
 │   ├── chunk-store/           # FastCDC + BLAKE3 objects in pack files: index, zstd, crash scan, GC
-│   ├── metadata/              # Inodes, directories, manifests, xattrs, WAL, segments, snapshots, GC mark
-│   └── slicefs-cli/           # `slicefs` binary — mount, unmount, seed, gc, rehash, snapshot, stats, scrub
+│   ├── metadata/              # Inodes, directories, manifests, xattrs, WAL, segments, commits, ref registry, GC mark
+│   └── slicefs-cli/           # `slicefs` binary — mount, unmount, seed, gc, rehash, stats, scrub
 ├── benchmarks/
 ├── .github/workflows/ci.yml   # CI: cargo test + pjdfstest (Linux), cargo test (macOS)
 └── .planning/                 # Design docs, roadmap, phase artifacts
@@ -109,7 +109,6 @@ cp file.bin /tmp/sfs/
 
 # Inspect
 slicefs stats ./my-store
-slicefs snapshot list ./my-store
 
 # Unmount (returns when the daemon has exited and the store is free)
 slicefs unmount /tmp/sfs
@@ -169,7 +168,7 @@ Linux users can also run the POSIX conformance suite (pjdfstest) — see `.githu
 
 ## Architecture (one paragraph)
 
-The `slicefs` binary is built from `slicefs-traits`, `metadata`, and `chunk-store`. The FUSE layer (`fuser`) maps VFS operations onto `DictMetadataStore`, which keeps inodes, directories, file manifests, xattrs, and refcounts in five prolly trees (store format 8); none is held whole in RAM. On write, file bytes are cut into FastCDC chunks; each chunk is stored once, under its ID (the hash tag + BLAKE3-256 digest by default), in an append-only pack file, and a file is a manifest tree of chunk IDs. At a commit, the changed metadata nodes are stored in the same packs (in chunks too, so a large map costs only its changed chunks), the active pack is synced once, and a `RootUpdate` is appended to the write log in the segment files. A crash replays the log after the last root. A snapshot is a named, immutable pointer to a committed root.
+The `slicefs` binary is built from `slicefs-traits`, `metadata`, and `chunk-store`. The FUSE layer (`fuser`) maps VFS operations onto `DictMetadataStore`, which keeps inodes, directories, file manifests, xattrs, and refcounts in five prolly trees (store format 9); none is held whole in RAM. On write, file bytes are cut into FastCDC chunks; each chunk is stored once, under its ID (the hash tag + BLAKE3-256 digest by default), in an append-only pack file, and a file is a manifest tree of chunk IDs. At a commit, the changed metadata nodes are stored in the same packs (in chunks too, so a large map costs only its changed chunks), the active pack is synced once, and a `RootUpdate` is appended to the write log in the segment files. A crash replays the log after the last root. Each commit is a content-addressed object that names its tree root; the registry of refs (branches, tags, pins) points at commits and decides what GC keeps.
 
 For deep detail, see `.planning/PROJECT.md` and the per-phase artifacts under `.planning/phases/`.
 

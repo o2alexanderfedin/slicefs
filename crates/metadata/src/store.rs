@@ -43,7 +43,6 @@
 //!   is set once at the end of a successful commit and cloned by
 //!   `last_commit_stats`; no other store-rank lock and no I/O runs under it.
 
-use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}};
 
@@ -54,7 +53,9 @@ use crate::store_io::{NodeRead, NodeReader, NodeWrite, NodeWriter};
 use chunk_store::ChunkStore;
 use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, MetadataStore};
 
-use crate::snapshot::SnapshotEntry;
+use crate::commit::{Commit, read_commit, write_commit};
+use crate::registry::{RefEntry, RefId, RefKind, Registry, MAX_CHECKPOINT_BYTES, MAX_REFS};
+use crate::segment::RootState;
 use crate::store_io::StoreIo;
 use crate::pmap::{MapTree, Taken, TreeIo};
 use crate::wal::{Lsn, WalCut, WalEntry, WalError, WalStrategy};
@@ -114,6 +115,10 @@ pub enum CommitFault {
     AfterInstall = 4,
     /// The chunk store is synced, the file content (pre-root sync) is not.
     BeforePreRootSync = 5,
+    /// The commit object is written and its node write ended; the trees have
+    /// no new roots and nothing is synced. A crash here leaves the previous
+    /// head and the whole registry, and a commit object that nothing names.
+    AfterCommitObject = 6,
 }
 
 /// A map tree, for the test hooks `test_fail_next_flush_of` and
@@ -198,7 +203,6 @@ pub struct PreparedCommit<'a> {
     dirs: Taken<DirKey, DirValue>,
     logical_bytes: u64,
     inode_count: u64,
-    snapshots: Vec<SnapshotEntry>,
     wal: Option<Arc<dyn WalStrategy>>,
     cut: Option<WalCut>,
     /// Wall time of `begin_commit`, in milliseconds (for `CommitStats::presync_ms`).
@@ -339,14 +343,85 @@ pub struct DictMetadataStore {
     /// Test fault: the next `finish_commit` stops with an error at this
     /// point (see `test_fail_next_commit_at`); 0: none.
     commit_fault: std::sync::atomic::AtomicU8,
-    /// Last committed root digest — updated by `commit()`, used by GC to determine live roots.
+    /// Last committed root digest — updated by `commit()`; the online-GC skip reads it (`current_root`).
     last_root: sync::Mutex<Option<ObjectKey>>,
     /// The work of the last successful commit. A leaf lock (see the lock-order comment).
     last_stats: sync::Mutex<CommitStats>,
-    /// Snapshot index by version number — O(1) lookup (FIX-03).
-    snapshots_by_version: sync::Mutex<HashMap<u64, SnapshotEntry>>,
-    /// Snapshot name → version mapping — O(1) name lookup (FIX-04).
-    snapshots_by_name: sync::Mutex<HashMap<String, u64>>,
+    /// The ref that owns this store, the node id and the head commit (see
+    /// `RefState`). A leaf lock: no I/O runs under it.
+    refs: sync::Mutex<RefState>,
+    /// Test clock for the commit time, in Unix seconds (0: system time).
+    clock_override: AtomicU64,
+}
+
+/// What a commit needs to name itself: the owner ref, the node id and the
+/// head (commit key, tree key). A store made by `new` or `load_from_root`
+/// is detached (owner NIL, node zero, no head) until `attach_refs`.
+struct RefState {
+    owner: RefId,
+    node_id: [u8; 16],
+    head: Option<(ObjectKey, ObjectKey)>,
+    /// The refs of the store; every `RootUpdate` carries a checkpoint of it.
+    /// Empty when detached.
+    registry: Registry,
+    /// Grows by 1 on every `put_ref` and `del_ref` (a GC skip reads it).
+    epoch: u64,
+    /// Loaded by `load_from_root` and not attached yet: the store on disk
+    /// may have refs that this empty registry does not hold, so a commit
+    /// (its checkpoint would drop them) and a ref change are refused.
+    needs_attach: bool,
+}
+
+impl RefState {
+    fn detached() -> Self {
+        RefState { owner: RefId::NIL, node_id: [0; 16], head: None, registry: Registry::new(), epoch: 0, needs_attach: false }
+    }
+}
+
+/// What `DictMetadataStore::attach_refs` sets: the ref that owns the store,
+/// the node ID of the store (every commit object carries it) and its head,
+/// as `(commit key, tree key)`, and the registry that the last `RootUpdate`
+/// held.
+pub struct RefsInit {
+    pub owner: RefId,
+    pub node_id: [u8; 16],
+    pub head: Option<(ObjectKey, ObjectKey)>,
+    pub registry: Registry,
+}
+
+/// Why `put_ref` or `del_ref` refused a change. The memory registry does not
+/// change. Every variant but `Store` writes no record; a `Store` error of a
+/// failed write-log sync may leave the record on disk, so the change may or
+/// may not survive a crash before the next commit (whose checkpoint settles it).
+#[derive(Debug, thiserror::Error)]
+pub enum RefChangeError {
+    /// The owner ref follows the head commit: only a commit moves it, and
+    /// it is never deleted (a store whose owner ref is gone or names another
+    /// commit does not mount).
+    #[error("registry change refused: ref {0} is the owner ref of this store; only a commit moves it")]
+    OwnerRef(RefId),
+    /// The default ref is not deleted.
+    #[error("registry change refused: ref {0} is the default ref")]
+    DefaultRef(RefId),
+    /// A ref target must be a commit object that the store holds (D3).
+    #[error("registry change refused: ref {id}: target {target} is not a commit: {reason}", target = target.to_hex())]
+    NotACommit { id: RefId, target: ObjectKey, reason: String },
+    /// The store has no write log: the change would live in memory only.
+    #[error("registry change refused: this store has no write log")]
+    NoWriteLog,
+    /// The store was loaded with `load_from_root` and has no registry
+    /// attached (`attach_refs`).
+    #[error("registry change refused: this store has no registry attached")]
+    NotAttached,
+    /// The registry holds `MAX_REFS` refs already.
+    #[error("registry change refused: the registry holds {max} refs, the most it can hold")]
+    TooManyRefs { max: usize },
+    /// The checkpoint would be over `MAX_CHECKPOINT_BYTES`.
+    #[error("registry change refused: the registry checkpoint would be {len} bytes, over {max}")]
+    CheckpointTooLarge { len: usize, max: usize },
+    /// An entry over the limits, or a write-log error.
+    #[error(transparent)]
+    Store(#[from] MetaError),
 }
 
 impl DictMetadataStore {
@@ -416,8 +491,8 @@ impl DictMetadataStore {
             commit_fault: std::sync::atomic::AtomicU8::new(0),
             last_root: lk(None),
             last_stats: lk(CommitStats::default()),
-            snapshots_by_version: lk(HashMap::new()),
-            snapshots_by_name: lk(HashMap::new()),
+            refs: lk(RefState::detached()),
+            clock_override: AtomicU64::new(0),
         }
     }
 }
@@ -584,28 +659,6 @@ impl DictMetadataStore {
         Ok(())
     }
 
-    /// Log a single WAL entry if a WAL strategy is configured.
-    ///
-    /// IMPORTANT: Do NOT hold any other Mutex when calling this — WAL I/O
-    /// may block and holding dict/inode_alloc locks would cause deadlocks.
-    /// Continue the WAL in a new segment that starts with `root` and every
-    /// snapshot record, and delete the older segments (#20). A failure leaves
-    /// the current segment in use, which is still correct (only larger).
-    fn rotate_wal(&self, root: ObjectKey) {
-        if let Some(w) = self.wal_handle() {
-            let fails = self.wal_fail_seq.load(Ordering::SeqCst);
-            let mut seed = vec![WalEntry::RootUpdate { root }];
-            for s in self.list_snapshots() {
-                seed.push(WalEntry::Snapshot { version: s.version, root: s.root, created_at: s.created_at, name: s.name });
-            }
-            match w.rotate(&seed) {
-                // A new segment that starts with the root: the log is whole.
-                Ok(()) => { self.wal_fail_cleared.fetch_max(fails, Ordering::SeqCst); }
-                Err(e) => eprintln!("WAL rotation failed (the log keeps growing in the current segment): {e}"),
-            }
-        }
-    }
-
     /// Take the next new inode number and insert nothing, so a caller can
     /// lock the number's stripe before the inode is linked (mkdir, D-08),
     /// then create it with `create_directory_at`. A number reserved and not
@@ -667,6 +720,10 @@ impl DictMetadataStore {
         self.wal_fail_seq.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Log a single WAL entry if a WAL strategy is configured.
+    ///
+    /// IMPORTANT: Do NOT hold any other Mutex when calling this — WAL I/O
+    /// may block and holding dict/inode_alloc locks would cause deadlocks.
     fn log_wal_entry(&self, entry: &WalEntry) {
         // A clone of the handle: the `wal` slot lock is not held while the
         // log writes or syncs.
@@ -677,9 +734,6 @@ impl DictMetadataStore {
         }
     }
 
-    /// Return the last committed root digest, or `None` if `commit()` has not been called yet.
-    ///
-    /// Used by the background GC thread to determine which root to use as the live-set anchor.
     /// Point directory `dir_ino`'s `..` entry at `parent_ino` (directory
     /// move): a read-modify-write of the `..` entry (`NotADirectory` if
     /// `dir_ino` has none).
@@ -1141,6 +1195,13 @@ impl DictMetadataStore {
     pub fn begin_commit(&self) -> Result<PreparedCommit<'_>, MetaError> {
         let started = std::time::Instant::now();
         let serial = self.commit_lock.lock();
+        // A store loaded from a root with no registry attached: its root
+        // record would carry an empty registry and drop every ref.
+        if self.wal_handle().is_some() && self.refs.lock().needs_attach {
+            return Err(MetaError::Corrupted(
+                "commit refused: the store was loaded from a root and has no registry attached".into(),
+            ));
+        }
         // Wait out a running tree flush, and stop new ones until the roots of
         // this commit are installed. The lock is not held across the cut: the
         // cut takes locks of the file system that rank below it.
@@ -1194,7 +1255,6 @@ impl DictMetadataStore {
             dirs,
             logical_bytes: self.logical_bytes.load(Ordering::Relaxed),
             inode_count: self.inode_count.load(Ordering::Relaxed),
-            snapshots: self.list_snapshots(),
             wal,
             cut,
             begin_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -1270,7 +1330,53 @@ impl DictMetadataStore {
         root_bytes.extend_from_slice(&p.inode_count.to_le_bytes());
         assert_eq!(root_bytes.len(), root_rec::SIZE, "root record size");
         let root_digest = w.put_node(&root_bytes);
+        // The commit object goes in with the nodes, so the syncs below make
+        // it durable before the root record that names it. When the tree is
+        // the tree of the head commit (CMT-02), there is no new commit object
+        // and the head stays; the root record is still installed, so the log
+        // generation closes and the older segments go.
+        let (owner, commit_key, commit_time) = {
+            let r = self.refs.lock();
+            match r.head {
+                Some((c, t)) if t == root_digest => (r.owner, c, None),
+                head => {
+                    let commit = Commit {
+                        tree: root_digest,
+                        parents: head.map(|(c, _)| c).into_iter().collect(),
+                        time: self.now_secs(),
+                        node: r.node_id,
+                        message: None,
+                    };
+                    let owner = r.owner;
+                    drop(r);
+                    (owner, write_commit(&mut w, &commit), Some(commit.time))
+                }
+            }
+        };
+        // `commit_lock` (`_serial`) is held from the cut to here, and every
+        // registry change takes it: this copy is the registry of the root
+        // record, and the live registry becomes it once the root is logged.
+        // A changing commit moves the owner ref to the new commit in the same
+        // checkpoint, so the head and the owner ref never disagree.
+        let mut registry = self.refs.lock().registry.clone();
+        if let Some(time) = commit_time
+            && owner != RefId::NIL
+        {
+            let entry = match registry.get(&owner) {
+                Some(e) => RefEntry { target: commit_key, ..e.clone() },
+                None => RefEntry {
+                    id: owner,
+                    kind: RefKind::Branch,
+                    target: commit_key,
+                    created_at: time,
+                    parent: None,
+                    props: Default::default(),
+                },
+            };
+            registry.apply_put(entry);
+        }
         w.result().map_err(|e| MetaError::Corrupted(format!("commit: node write failed: {e}")))?;
+        self.injected_fault(CommitFault::AfterCommitObject)?;
         self.injected_fault(CommitFault::BeforeSync)?;
 
         // The trees get their new roots, and flushes may run again.
@@ -1308,10 +1414,10 @@ impl DictMetadataStore {
         // Log the root only now, after all nodes are durable (crash-safe
         // ordering): a crash before it leaves the last root plus the log.
         if let Some(wal) = &p.wal {
-            let mut seed = vec![WalEntry::RootUpdate { root: root_digest }];
-            for s in &p.snapshots {
-                seed.push(WalEntry::Snapshot { version: s.version, root: s.root, created_at: s.created_at, name: s.name.clone() });
-            }
+            // The registry goes into every seed: a commit deletes the older
+            // segments, and with them the older checkpoints.
+            let state = RootState { owner, commit: commit_key, root: root_digest, registry: registry.encode_checkpoint() };
+            let seed = vec![WalEntry::RootUpdate(state.clone())];
             match &p.cut {
                 Some(cut) => {
                     wal.install_root(cut, &seed)
@@ -1321,7 +1427,7 @@ impl DictMetadataStore {
                 // A log with no generations (`cut` gave None): the root goes
                 // at its end, then the log rotates.
                 None => {
-                    self.log_wal_entry(&WalEntry::RootUpdate { root: root_digest });
+                    self.log_wal_entry(&WalEntry::RootUpdate(state));
                     match wal.rotate(&seed) {
                         Ok(()) => { self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst); }
                         Err(e) => eprintln!("WAL rotation failed (the log keeps growing in the current segment): {e}"),
@@ -1330,8 +1436,13 @@ impl DictMetadataStore {
             }
         }
 
-        // Update last_root so background GC can use it
+        // The online-GC skip compares this root (`current_root`).
         *self.last_root.lock() = Some(root_digest);
+        {
+            let mut r = self.refs.lock();
+            r.head = Some((commit_key, root_digest));
+            r.registry = registry;
+        }
         self.committed_changes.store(p.changes, Ordering::Relaxed);
         let trees = vec![manifest_stats, refcount_stats, xattr_stats, inode_stats, dir_stats];
         let stats = CommitStats {
@@ -1360,118 +1471,177 @@ impl DictMetadataStore {
         *self.last_root.lock()
     }
 
-    /// Load a snapshot list after store reconstruction from segment replay.
+    /// Put a ref (or replace the ref with the same id), durable before this
+    /// returns: the `RefPut` record is written and synced under every `--wal`
+    /// strategy (D1). Takes `commit_lock`, so it waits for a running commit and
+    /// never lands between a cut and its root segment. Refused, and nothing
+    /// changes, when the write log is marked failed or the entry does not fit
+    /// the checkpoint. Refused with no write log (`NoWriteLog`) and on a
+    /// store loaded from a root that is not attached (`NotAttached`).
     ///
-    /// Called by `mount.rs::load_store` after `load_store_from_segments` returns
-    /// the snapshot list. Replaces whatever is in memory (typically empty).
-    pub fn set_snapshots(&mut self, snapshots: Vec<SnapshotEntry>) {
-        let mut by_ver = self.snapshots_by_version.lock();
-        let mut by_name = self.snapshots_by_name.lock();
-        *by_ver = snapshots.iter().map(|s| (s.version, s.clone())).collect();
-        *by_name = snapshots
-            .iter()
-            .filter_map(|s| s.name.as_ref().map(|n| (n.clone(), s.version)))
-            .collect();
-    }
-
-    /// Create a snapshot of the current committed state.
+    /// The owner ref may only be put at the head commit (`OwnerRef`). The
+    /// target must be a commit object of the store (`NotACommit`).
     ///
-    /// Calls `commit()` first to flush all in-memory mutations into the Dictionary,
-    /// then writes a `SnapshotRecord` to the WAL, and returns the new `SnapshotEntry`.
-    ///
-    /// Version numbers auto-increment from the max existing version + 1 (starting at 1).
-    pub fn create_snapshot(&self, name: Option<String>) -> Result<SnapshotEntry, MetaError> {
-        // Flush in-memory state to get a stable root.
-        let root = self.commit()?;
-
-        // Compute next version — O(1) from HashMap keys.
-        let version = {
-            let by_ver = self.snapshots_by_version.lock();
-            by_ver.keys().max().copied().unwrap_or(0) + 1
-        };
-
-        // Capture creation timestamp.
-        let created_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        let entry = SnapshotEntry { version, name: name.clone(), root, created_at };
-
-        // Write SnapshotRecord to WAL (same path as commit writes RootUpdate).
-        self.log_wal_entry(&WalEntry::Snapshot {
-            version,
-            root,
-            created_at,
-            name,
-        });
-
-        // Insert into both indexes.
-        {
-            let mut by_ver = self.snapshots_by_version.lock();
-            by_ver.insert(entry.version, entry.clone());
-        }
-        if let Some(ref n) = entry.name {
-            let mut by_name = self.snapshots_by_name.lock();
-            by_name.insert(n.clone(), entry.version);
-        }
-
-        Ok(entry)
-    }
-
-    /// Return all snapshots sorted by version ascending.
-    pub fn list_snapshots(&self) -> Vec<SnapshotEntry> {
-        let by_ver = self.snapshots_by_version.lock();
-        let mut snaps: Vec<SnapshotEntry> = by_ver.values().cloned().collect();
-        snaps.sort_by_key(|s| s.version);
-        snaps
-    }
-
-    /// Find a snapshot by version number or name. O(1) lookup (FIX-03, FIX-04).
-    ///
-    /// - If `reference` parses as `u64`, search by version using HashMap.
-    /// - Otherwise search by name using the name→version HashMap.
-    ///
-    /// Returns the matching entry, or `None`.
-    pub fn find_snapshot(&self, reference: &str) -> Option<SnapshotEntry> {
-        if let Ok(version) = reference.parse::<u64>() {
-            self.snapshots_by_version.lock().get(&version).cloned()
-        } else {
-            let by_name = self.snapshots_by_name.lock();
-            let version = *by_name.get(reference)?;
-            drop(by_name);
-            self.snapshots_by_version.lock().get(&version).cloned()
-        }
-    }
-
-    /// Return all roots that GC must treat as live-set anchors.
-    ///
-    /// Includes every snapshot root plus the current committed root (if any).
-    /// Used by both background GC and offline `slicefs gc`.
-    pub fn snapshot_roots(&self) -> Vec<ObjectKey> {
-        let by_ver = self.snapshots_by_version.lock();
-        let mut roots: Vec<ObjectKey> = by_ver.values().map(|s| s.root).collect();
-        drop(by_ver);
-        if let Some(root) = self.current_root() {
-            roots.push(root);
-        }
-        roots
-    }
-
-    /// Write a `RootUpdate` WAL entry for an already-committed root.
-    ///
-    /// Used by `snapshot switch` to redirect the live root to a snapshot's root
-    /// without re-serializing all inode data. On next mount, segment replay will
-    /// see this `RootUpdate` as the last root, so `load_store_from_segments` will
-    /// return this root and the store will be reconstructed from the snapshot state.
-    ///
-    /// Also updates `last_root` so `current_root()` reflects the change immediately.
-    pub fn commit_root(&self, root: ObjectKey) -> Result<(), MetaError> {
+    /// Never call this (or `del_ref`) from inside a commit: `commit_lock` is
+    /// `Rank::Rename` and a second take panics in debug builds.
+    pub fn put_ref(&self, entry: RefEntry) -> Result<(), RefChangeError> {
+        entry.validate().map_err(|e| MetaError::Corrupted(format!("registry change refused: {e}")))?;
+        // A commit object never changes, so it is read before the lock.
+        read_commit(&mut self.reader(), &entry.target).map_err(|e| RefChangeError::NotACommit {
+            id: entry.id,
+            target: entry.target,
+            reason: e.to_string(),
+        })?;
+        let record = WalEntry::RefPut(entry.encode());
         let _serial = self.commit_lock.lock();
-        *self.last_root.lock() = Some(root);
-        self.log_wal_entry(&WalEntry::RootUpdate { root });
-        self.rotate_wal(root);
+        {
+            let r = self.refs.lock();
+            if r.owner != RefId::NIL && entry.id == r.owner && r.head.map(|(c, _)| c) != Some(entry.target) {
+                return Err(RefChangeError::OwnerRef(entry.id));
+            }
+            // Every root record carries the whole checkpoint: it must stay
+            // under the record limit (review WR-04).
+            let old = r.registry.get(&entry.id);
+            if old.is_none() && r.registry.len() >= MAX_REFS {
+                return Err(RefChangeError::TooManyRefs { max: MAX_REFS });
+            }
+            let len = r.registry.checkpoint_len() - old.map_or(0, |e| 4 + e.encoded_len()) + 4 + entry.encoded_len();
+            if len > MAX_CHECKPOINT_BYTES {
+                return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES });
+            }
+        }
+        self.log_registry_change(&record)?;
+        let mut r = self.refs.lock();
+        r.registry.apply_put(entry);
+        r.epoch += 1;
         Ok(())
+    }
+
+    /// Delete a ref, durable before this returns (see `put_ref`). Returns
+    /// whether the ref was present. The owner ref (`OwnerRef`) and the
+    /// default ref (`DefaultRef`) are not deleted.
+    pub fn del_ref(&self, id: &RefId) -> Result<bool, RefChangeError> {
+        let record = WalEntry::RefDel(*id);
+        let _serial = self.commit_lock.lock();
+        {
+            let r = self.refs.lock();
+            if r.owner != RefId::NIL && *id == r.owner {
+                return Err(RefChangeError::OwnerRef(*id));
+            }
+            if r.registry.default_ref() == Some(*id) {
+                return Err(RefChangeError::DefaultRef(*id));
+            }
+        }
+        self.log_registry_change(&record)?;
+        let mut r = self.refs.lock();
+        r.epoch += 1;
+        Ok(r.registry.apply_del(id))
+    }
+
+    /// The write of a registry record, with `commit_lock` held. A failed
+    /// append or sync marks the log failed, as a failed request record does:
+    /// its tail may not be readable, and the next commit is the way back.
+    /// After a failed sync the record may still be on disk: the change may
+    /// or may not survive a crash before the next commit.
+    fn log_registry_change(&self, record: &WalEntry) -> Result<(), RefChangeError> {
+        if self.refs.lock().needs_attach {
+            return Err(RefChangeError::NotAttached);
+        }
+        let Some(w) = self.wal_handle() else {
+            return Err(RefChangeError::NoWriteLog);
+        };
+        if self.wal_fail_seq.load(Ordering::SeqCst) != self.wal_fail_cleared.load(Ordering::SeqCst) {
+            return Err(MetaError::Corrupted(
+                "registry change refused: an earlier write-log append failed; nothing is durable until the next commit".into(),
+            ).into());
+        }
+        if let Err(e) = w.log_durable(record) {
+            self.note_wal_failure(&e);
+            return Err(MetaError::Corrupted(format!("registry change not written: {e}")).into());
+        }
+        Ok(())
+    }
+
+    /// A copy of the registry.
+    pub fn registry(&self) -> Registry {
+        self.refs.lock().registry.clone()
+    }
+
+    /// Grows by 1 on every `put_ref` and `del_ref`.
+    pub fn registry_epoch(&self) -> u64 {
+        self.refs.lock().epoch
+    }
+
+    /// The head commit: the commit object of the last commit (or of the
+    /// head this store was attached to). `None` before the first commit of
+    /// a detached store.
+    pub fn head_commit(&self) -> Option<ObjectKey> {
+        self.refs.lock().head.map(|(c, _)| c)
+    }
+
+    /// The GC roots of the live store: every ref of the registry and the head
+    /// commit (see `Registry::gc_roots`). The registry and the head are
+    /// copied under the `refs` lock; the commit objects are read after it is
+    /// released, so no I/O runs under the lock. An error (a registry commit
+    /// that is missing or does not decode) means no GC may run.
+    pub fn gc_roots(&self) -> Result<crate::gc::GcRoots, MetaError> {
+        self.gc_roots_at().map(|(roots, _)| roots)
+    }
+
+    /// [`gc_roots`](Self::gc_roots) and the state they were taken at: the
+    /// head tree and the registry epoch, copied under the same lock as the
+    /// registry and the head. The online-GC skip compares a later state with
+    /// it, so a change after the roots were taken is never hidden.
+    pub fn gc_roots_at(&self) -> Result<(crate::gc::GcRoots, (Option<ObjectKey>, u64)), MetaError> {
+        let (registry, head, epoch) = {
+            let r = self.refs.lock();
+            (r.registry.clone(), r.head, r.epoch)
+        };
+        let mut io = self.reader();
+        let mounted = head.as_ref().map(|(c, t)| (c, t));
+        let roots = registry
+            .gc_roots(mounted, &mut io)
+            .map_err(|e| MetaError::Corrupted(format!("GC roots: {e}")))?;
+        Ok((roots, (head.map(|(_, t)| t), epoch)))
+    }
+
+    /// Commit and return the head commit key (CMT-02): when the tree did not
+    /// change since the head commit, no commit object is written, the head
+    /// stays and its key is returned. "Changed" is decided by the tree key,
+    /// not the commit key. An error if the commit left no head.
+    pub fn commit_head(&self) -> Result<ObjectKey, MetaError> {
+        self.commit()?;
+        self.head_commit().ok_or_else(|| MetaError::Corrupted("commit: no head commit after a commit".into()))
+    }
+
+    /// Make this store the state of the ref `init.owner` with head
+    /// `init.head`. A mount calls it after `load_from_root`, before the
+    /// write log is set.
+    pub fn attach_refs(&self, init: RefsInit) {
+        let mut r = self.refs.lock();
+        r.owner = init.owner;
+        r.node_id = init.node_id;
+        r.head = init.head;
+        r.registry = init.registry;
+        r.needs_attach = false;
+    }
+
+    /// Set the clock of the commit time to `unix_secs` (0: the system
+    /// clock again). For tests.
+    #[doc(hidden)]
+    pub fn test_set_clock(&self, unix_secs: u64) {
+        self.clock_override.store(unix_secs, Ordering::Relaxed);
+    }
+
+    /// Unix seconds now, or the test clock.
+    fn now_secs(&self) -> u64 {
+        match self.clock_override.load(Ordering::Relaxed) {
+            0 => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            t => t,
+        }
     }
 }
 
@@ -2284,8 +2454,8 @@ impl DictMetadataStore {
             commit_fault: std::sync::atomic::AtomicU8::new(0),
             last_root: lk(Some(*root)),
             last_stats: lk(CommitStats::default()),
-            snapshots_by_version: lk(HashMap::new()),
-            snapshots_by_name: lk(HashMap::new()),
+            refs: lk(RefState { needs_attach: true, ..RefState::detached() }),
+            clock_override: AtomicU64::new(0),
         })
     }
 }
@@ -3376,325 +3546,6 @@ mod tests {
         let mut io_guard = reloaded.io().lock().unwrap();
         let read_back = (*io_guard).get_node(&content_digest).expect("content missing");
         assert_eq!(read_back, content.as_slice());
-    }
-
-    // ── Snapshot method tests ──────────────────────────────────────────────
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_create_snapshot_returns_entry() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        let snap = store.create_snapshot(None).expect("create_snapshot should succeed");
-        assert_eq!(snap.version, 1, "first snapshot must have version 1");
-        assert!(snap.name.is_none(), "no name expected");
-        assert_ne!(snap.root, ObjectKey::ZERO, "snapshot root must not be zero");
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_create_snapshot_auto_increments_version() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        let snap1 = store.create_snapshot(None).unwrap();
-        let snap2 = store.create_snapshot(Some("v2".to_string())).unwrap();
-        assert_eq!(snap1.version, 1);
-        assert_eq!(snap2.version, 2);
-        assert_eq!(snap2.name.as_deref(), Some("v2"));
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_list_snapshots_sorted_by_version() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        store.create_snapshot(None).unwrap();
-        store.create_snapshot(None).unwrap();
-        store.create_snapshot(None).unwrap();
-
-        let list = store.list_snapshots();
-        assert_eq!(list.len(), 3);
-        assert_eq!(list[0].version, 1);
-        assert_eq!(list[1].version, 2);
-        assert_eq!(list[2].version, 3);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_find_snapshot_by_version_string() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        store.create_snapshot(None).unwrap();
-        store.create_snapshot(Some("production".to_string())).unwrap();
-
-        let found = store.find_snapshot("2").expect("should find by version string");
-        assert_eq!(found.version, 2);
-        assert_eq!(found.name.as_deref(), Some("production"));
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_find_snapshot_by_name() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        store.create_snapshot(Some("release-1.0".to_string())).unwrap();
-
-        let found = store.find_snapshot("release-1.0").expect("should find by name");
-        assert_eq!(found.name.as_deref(), Some("release-1.0"));
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_find_snapshot_returns_none_for_unknown() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        store.create_snapshot(None).unwrap();
-        assert!(store.find_snapshot("nonexistent").is_none());
-        assert!(store.find_snapshot("99").is_none());
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_snapshot_roots_includes_all_roots() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        store.create_snapshot(None).unwrap();
-        store.create_snapshot(None).unwrap();
-
-        let roots = store.snapshot_roots();
-        // snapshot_roots must include snapshot roots + current live root
-        assert!(roots.len() >= 2, "should include at least 2 roots: {:?}", roots);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_snapshot_roots_no_snapshots_returns_current_root() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        // Commit to establish a root, but no snapshots
-        store.commit().unwrap();
-        let roots = store.snapshot_roots();
-        assert_eq!(roots.len(), 1, "with no snapshots, roots should contain only current_root");
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_snapshots_survive_segment_replay() {
-        use crate::wal::{WalConfig, create_wal};
-        use crate::segment::load_store_from_segments;
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-
-        // Create a store with a snapshot
-        {
-            let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-            let (_dir, mut store) = make_store();
-            store.set_wal(wal);
-            store.create_snapshot(Some("replay-test".to_string())).unwrap();
-            store.shutdown_wal().unwrap();
-        }
-
-        // Reload from segments
-        let segs_dir = dir.path().join("segments");
-        let (_root, snapshots) = load_store_from_segments(&segs_dir).unwrap();
-        assert_eq!(snapshots.len(), 1, "snapshot must survive WAL replay");
-        assert_eq!(snapshots[0].version, 1);
-        assert_eq!(snapshots[0].name.as_deref(), Some("replay-test"));
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_set_snapshots_loads_snapshot_list() {
-        use crate::snapshot::SnapshotEntry;
-        let (_dir, store) = make_store();
-        let snap = SnapshotEntry {
-            version: 5,
-            name: Some("loaded".to_string()),
-            root: ObjectKey::example(1),
-            created_at: 12345,
-        };
-        // set_snapshots must load them so list_snapshots returns them
-        let mut store = store;
-        store.set_snapshots(vec![snap.clone()]);
-        let list = store.list_snapshots();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].version, 5);
-    }
-
-    // ── O(1) HashMap snapshot tests (FIX-03, FIX-04) ──────────────────────
-
-    fn make_snapshot(version: u64, name: Option<&str>) -> crate::snapshot::SnapshotEntry {
-        crate::snapshot::SnapshotEntry {
-            version,
-            name: name.map(|s| s.to_string()),
-            root: ObjectKey::example(version as u32),
-            created_at: version * 1000,
-        }
-    }
-
-    /// FIX-03: find_snapshot by version string uses O(1) lookup.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_hashmap_find_by_version_o1() {
-        let (_dir, mut store) = make_store();
-        store.set_snapshots(vec![
-            make_snapshot(1, None),
-            make_snapshot(2, Some("beta")),
-            make_snapshot(3, Some("gamma")),
-        ]);
-        let found = store.find_snapshot("1").expect("must find version 1");
-        assert_eq!(found.version, 1);
-        let found2 = store.find_snapshot("2").expect("must find version 2");
-        assert_eq!(found2.version, 2);
-        assert!(store.find_snapshot("99").is_none(), "version 99 must not exist");
-    }
-
-    /// FIX-04: find_snapshot by name uses O(1) lookup.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_hashmap_find_by_name_o1() {
-        let (_dir, mut store) = make_store();
-        store.set_snapshots(vec![
-            make_snapshot(1, Some("alpha")),
-            make_snapshot(2, Some("beta")),
-        ]);
-        let found = store.find_snapshot("alpha").expect("must find 'alpha'");
-        assert_eq!(found.version, 1);
-        let found2 = store.find_snapshot("beta").expect("must find 'beta'");
-        assert_eq!(found2.version, 2);
-        assert!(store.find_snapshot("nonexistent").is_none());
-    }
-
-    /// Scale test: 10,000 snapshots — find_snapshot must complete in under 1ms.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_hashmap_10k_snapshots_under_1ms() {
-        let snaps: Vec<_> = (1u64..=10_000)
-            .map(|v| make_snapshot(v, None))
-            .collect();
-        let (_dir, mut store) = make_store();
-        store.set_snapshots(snaps);
-
-        let start = std::time::Instant::now();
-        let found = store.find_snapshot("9999").expect("must find version 9999");
-        let elapsed = start.elapsed();
-
-        assert_eq!(found.version, 9999);
-        assert!(
-            elapsed.as_millis() < 1,
-            "find_snapshot with 10k entries must complete in < 1ms, took {:?}",
-            elapsed
-        );
-    }
-
-    /// create_snapshot adds to both indexes.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_create_snapshot_adds_to_both_indexes() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        store.create_snapshot(Some("my-snap".to_string())).unwrap();
-
-        // Lookup by version
-        let by_ver = store.find_snapshot("1").expect("must find by version=1");
-        assert_eq!(by_ver.version, 1);
-        // Lookup by name
-        let by_name = store.find_snapshot("my-snap").expect("must find by name");
-        assert_eq!(by_name.name.as_deref(), Some("my-snap"));
-    }
-
-    /// set_snapshots populates both by_version and by_name indexes correctly.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_set_snapshots_populates_both_indexes() {
-        let snaps = vec![
-            make_snapshot(10, Some("ten")),
-            make_snapshot(20, None),
-            make_snapshot(30, Some("thirty")),
-        ];
-        let (_dir, mut store) = make_store();
-        store.set_snapshots(snaps);
-
-        assert_eq!(store.find_snapshot("10").unwrap().version, 10);
-        assert!(store.find_snapshot("twenty").is_none());
-        assert_eq!(store.find_snapshot("ten").unwrap().version, 10);
-        assert_eq!(store.find_snapshot("thirty").unwrap().version, 30);
-        assert!(store.find_snapshot("20").is_some());  // unnamed, find by version
-        assert!(store.find_snapshot("20_name").is_none());
-    }
-
-    /// list_snapshots returns sorted by version (existing behavior preserved).
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_hashmap_list_snapshots_sorted() {
-        let snaps = vec![
-            make_snapshot(3, None),
-            make_snapshot(1, None),
-            make_snapshot(2, None),
-        ];
-        let (_dir, mut store) = make_store();
-        store.set_snapshots(snaps);
-
-        let list = store.list_snapshots();
-        assert_eq!(list.len(), 3);
-        assert_eq!(list[0].version, 1);
-        assert_eq!(list[1].version, 2);
-        assert_eq!(list[2].version, 3);
     }
 
     // ── Saturating refcount tests (FIX-01) ────────────────────────────────────
