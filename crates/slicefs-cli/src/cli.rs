@@ -8,10 +8,13 @@
 //! - `stats`    — show store statistics (dedup ratio, block counts, etc.)
 //! - `scrub`    — check every stored object and list the files that a bad
 //!   object damages
+//! - `root`     — list the refs of a store (branches, tags, pins); more
+//!   `root` commands change them
 
 use std::path::PathBuf;
 
 use chunk_store::ChunkProfile;
+use metadata::registry::RefKind;
 use crate::content::SaltOpt;
 use clap::{Parser, Subcommand};
 
@@ -247,6 +250,53 @@ pub enum Cmd {
     Scrub {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
+    },
+
+    /// Branches, tags and pins of a store.
+    ///
+    /// `root list` reads a store that a mount holds. Commands that change
+    /// refs need a store that no mount holds.
+    Root {
+        #[command(subcommand)]
+        cmd: RootCmd,
+    },
+}
+
+/// The kind of ref that `--kind` selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum KindArg {
+    Branch,
+    Tag,
+    Pin,
+    Temp,
+}
+
+impl KindArg {
+    /// The registry kind.
+    pub fn kind(self) -> RefKind {
+        match self {
+            KindArg::Branch => RefKind::Branch,
+            KindArg::Tag => RefKind::Tag,
+            KindArg::Pin => RefKind::Pin,
+            KindArg::Temp => RefKind::Temp,
+        }
+    }
+}
+
+/// The `slicefs root` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum RootCmd {
+    /// List the refs of a store: ID prefix, kind, name, target commit,
+    /// parent, creation time, expiry, default and mounted.
+    ///
+    /// Takes no lock: it runs while a mount holds the store. With `--json`
+    /// it prints one object with `schema`, full IDs and full commit hashes.
+    List {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// Show only refs of this kind (default: all kinds).
+        #[arg(long, value_enum)]
+        kind: Option<KindArg>,
     },
 }
 
@@ -592,6 +642,22 @@ mod tests {
             }
             _ => panic!("expected Stats after --json"),
         }
+    }
+
+    #[test]
+    fn test_root_list_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "list", "S"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::List { store, kind } } => assert_eq!((store, kind), (PathBuf::from("S"), None)),
+            _ => panic!("expected Root List"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "list", "S", "--kind", "tag"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::List { kind, .. } } => assert_eq!(kind, Some(KindArg::Tag)),
+            _ => panic!("expected Root List"),
+        }
+        let cli = Cli::try_parse_from(["slicefs", "--json", "root", "list", "S"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(cli.command, Cmd::Root { cmd: RootCmd::List { .. } }));
+        Cli::try_parse_from(["slicefs", "root", "list", "S", "--kind", "bogus"]).expect_err("an unknown kind is refused");
     }
 
     #[test]
