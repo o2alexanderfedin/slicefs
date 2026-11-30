@@ -5,6 +5,7 @@
 //! in `slicefs-traits`. The nodes are stored in the chunk store
 //! (`store_io`), next to the file content.
 
+pub mod commit;
 pub mod inode;
 pub mod inode_alloc;
 mod dirent;
@@ -18,6 +19,7 @@ pub mod mount_lock;
 pub mod gc;
 pub mod snapshot;
 pub mod rehash;
+pub mod registry;
 mod pmap;
 #[doc(hidden)]
 pub mod testkit;

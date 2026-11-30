@@ -13,9 +13,7 @@
 
 use std::path::Path;
 
-use slicefs_traits::key::ObjectKey;
-
-use super::{SegmentEntry, SegmentError, SegmentWriter};
+use super::{RootState, SegmentEntry, SegmentError, SegmentWriter};
 use crate::snapshot::SnapshotEntry;
 
 /// Name suffix of a switch segment that is not yet renamed.
@@ -58,7 +56,7 @@ pub fn segment_file_count(dir: &Path) -> std::io::Result<usize> {
     Ok(segment_ids(dir)?.len())
 }
 
-/// Make `root` and `snapshots` current in one atomic step; return the id of
+/// Make `state` and `snapshots` current in one atomic step; return the id of
 /// the new segment.
 ///
 /// Steps: remove stale temp files; write `segment-<max id + 1>.seg.tmp` with
@@ -67,9 +65,9 @@ pub fn segment_file_count(dir: &Path) -> std::io::Result<usize> {
 /// sync the directory again.
 ///
 /// Preconditions: the caller holds the store lock (nothing else writes the
-/// segments), and every object that `root` and the snapshot roots reach is
+/// segments), and every object that `state` (its commit and tree root) and the snapshot roots reach is
 /// durable (synced) before this call.
-pub fn write_switch_segment(dir: &Path, root: ObjectKey, snapshots: &[SnapshotEntry]) -> Result<u64, SegmentError> {
+pub fn write_switch_segment(dir: &Path, state: &RootState, snapshots: &[SnapshotEntry]) -> Result<u64, SegmentError> {
     remove_switch_tmps(dir)?;
     // The ids come from file names: a name of id u64::MAX must not wrap the
     // switch to the lowest id.
@@ -78,7 +76,7 @@ pub fn write_switch_segment(dir: &Path, root: ObjectKey, snapshots: &[SnapshotEn
     let fin = dir.join(format!("segment-{id:06}.seg"));
     let write = || -> Result<(), SegmentError> {
         let mut w = SegmentWriter::new(&tmp, id)?;
-        w.write_entry(&SegmentEntry::RootUpdate { root })?;
+        w.write_entry(&SegmentEntry::RootUpdate(state.clone()))?;
         for s in snapshots {
             w.write_entry(&SegmentEntry::SnapshotRecord {
                 version: s.version,
@@ -109,10 +107,16 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+    use slicefs_traits::key::ObjectKey;
     use crate::segment::{load_store_from_segments, scan_store_with_log, SegmentReader};
 
     fn k(n: u32) -> ObjectKey {
         ObjectKey::example(n)
+    }
+
+    /// The head state with tree root `k(n)` (the commit key is `k(1000 + n)`).
+    fn st(n: u32) -> RootState {
+        RootState::empty_registry(crate::registry::RefId::NIL, k(1000 + n), k(n))
     }
 
     fn snap(version: u64, root: ObjectKey, created_at: u64, name: Option<&str>) -> SnapshotEntry {
@@ -155,7 +159,7 @@ mod tests {
     /// segment) has one Op after that root. Returns the old snapshots.
     fn old_store(dir: &Path) -> Vec<SnapshotEntry> {
         let old = vec![snap(1, k(1), 100, Some("x")), snap(2, k(2), 200, None)];
-        write_seg(dir, 1, &[SegmentEntry::RootUpdate { root: k(1) }, rec(&old[0]), rec(&old[1])]);
+        write_seg(dir, 1, &[SegmentEntry::RootUpdate(st(1)), rec(&old[0]), rec(&old[1])]);
         write_seg(dir, 2, &[SegmentEntry::Op { bytes: vec![1, 2, 3] }]);
         assert_eq!(load(dir), (Some(k(1)), old.clone(), 1));
         old
@@ -181,9 +185,9 @@ mod tests {
         let d = tempfile::TempDir::new().unwrap();
         let x = snap(1, k(1), 100, Some("x"));
         let y = snap(2, k(2), 200, None);
-        write_seg(d.path(), 1, &[SegmentEntry::RootUpdate { root: k(1) }, rec(&x), rec(&y)]);
+        write_seg(d.path(), 1, &[SegmentEntry::RootUpdate(st(1)), rec(&x), rec(&y)]);
         let x2 = snap(1, k(3), 100, Some("x"));
-        write_seg(d.path(), 2, &[SegmentEntry::RootUpdate { root: k(3) }, rec(&x2)]);
+        write_seg(d.path(), 2, &[SegmentEntry::RootUpdate(st(3)), rec(&x2)]);
         assert_eq!(load(d.path()), (Some(k(3)), vec![x2, y], 0));
     }
 
@@ -191,10 +195,10 @@ mod tests {
     fn a_switch_makes_the_new_roots_current() {
         let d = tempfile::TempDir::new().unwrap();
         let new = new_snaps(&old_store(d.path()));
-        assert_eq!(write_switch_segment(d.path(), k(10), &new).unwrap(), 3);
+        assert_eq!(write_switch_segment(d.path(), &st(10), &new).unwrap(), 3);
         assert_eq!(names(d.path()), ["segment-000003.seg"]);
         let records: Vec<_> = SegmentReader::open(&seg(d.path(), 3)).unwrap().collect();
-        assert_eq!(records, vec![SegmentEntry::RootUpdate { root: k(10) }, rec(&new[0]), rec(&new[1])]);
+        assert_eq!(records, vec![SegmentEntry::RootUpdate(st(10)), rec(&new[0]), rec(&new[1])]);
         assert_eq!(load(d.path()), (Some(k(10)), new, 0));
     }
 
@@ -203,7 +207,7 @@ mod tests {
         let d = tempfile::TempDir::new().unwrap();
         let old = old_store(d.path());
         let saved = save(d.path());
-        write_switch_segment(d.path(), k(10), &new_snaps(&old)).unwrap();
+        write_switch_segment(d.path(), &st(10), &new_snaps(&old)).unwrap();
         // A complete temp file (a crash after its sync, before the rename).
         restore(&saved);
         let tmp = d.path().join(format!("segment-000003{SWITCH_TMP_SUFFIX}"));
@@ -220,7 +224,7 @@ mod tests {
         let old = old_store(d.path());
         let saved = save(d.path());
         let new = new_snaps(&old);
-        write_switch_segment(d.path(), k(10), &new).unwrap();
+        write_switch_segment(d.path(), &st(10), &new).unwrap();
         // A crash before the removal of the older segments.
         restore(&saved);
         assert_eq!(load(d.path()), (Some(k(10)), new.clone(), 0));
@@ -242,7 +246,7 @@ mod tests {
         let d = tempfile::TempDir::new().unwrap();
         let old = old_store(d.path());
         std::fs::write(d.path().join("segment-000077.seg.tmp"), b"junk").unwrap();
-        assert_eq!(write_switch_segment(d.path(), k(10), &new_snaps(&old)).unwrap(), 3);
+        assert_eq!(write_switch_segment(d.path(), &st(10), &new_snaps(&old)).unwrap(), 3);
         assert_eq!(names(d.path()), ["segment-000003.seg"]);
     }
 
@@ -251,7 +255,7 @@ mod tests {
         let d = tempfile::TempDir::new().unwrap();
         let old = old_store(d.path());
         std::fs::write(seg(d.path(), 9), b"").unwrap();
-        assert_eq!(write_switch_segment(d.path(), k(10), &new_snaps(&old)).unwrap(), 10);
+        assert_eq!(write_switch_segment(d.path(), &st(10), &new_snaps(&old)).unwrap(), 10);
         assert_eq!(names(d.path()), ["segment-000010.seg"]);
     }
 
@@ -261,7 +265,7 @@ mod tests {
         let old = old_store(d.path());
         std::fs::write(d.path().join(format!("segment-{}.seg", u64::MAX)), b"").unwrap();
         let before = names(d.path());
-        let e = write_switch_segment(d.path(), k(10), &new_snaps(&old)).unwrap_err();
+        let e = write_switch_segment(d.path(), &st(10), &new_snaps(&old)).unwrap_err();
         assert!(e.to_string().contains("segment id overflow"), "{e}");
         assert_eq!(names(d.path()), before, "nothing is written or removed");
     }
@@ -270,7 +274,7 @@ mod tests {
     fn a_mount_segment_after_the_switch_is_the_write_log() {
         let d = tempfile::TempDir::new().unwrap();
         let new = new_snaps(&old_store(d.path()));
-        assert_eq!(write_switch_segment(d.path(), k(10), &new).unwrap(), 3);
+        assert_eq!(write_switch_segment(d.path(), &st(10), &new).unwrap(), 3);
         // A mount starts segment 4 with no Cut and logs one request.
         write_seg(d.path(), 4, &[SegmentEntry::Op { bytes: vec![4, 5, 6] }]);
         assert_eq!(load(d.path()), (Some(k(10)), new, 1));

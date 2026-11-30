@@ -28,8 +28,7 @@ use std::time::Duration;
 use fuser::{mount, Config, MountOption, SessionACL};
 use metadata::gc::background::spawn_background_gc;
 use metadata::mount_lock::{acquire_mount_lock, MountLock, MountLockError};
-use metadata::segment::load_store_from_segments;
-use metadata::store::DictMetadataStore;
+use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::{StoreIo, NODE_CACHE_BYTES};
 use metadata::wal::{WalConfig, create_wal};
 use slicefs_traits::metadata::MetaError;
@@ -133,12 +132,12 @@ pub fn load_store_with(
 
     // Step 4: Load state from segment files.
     let segs_dir = store_path.join("segments");
-    let (last_root, snapshots) = load_store_from_segments(&segs_dir)
+    let state = metadata::segment::scan_store(&segs_dir)
         .map_err(|e| format!("failed to load segments: {}", e))?;
-
-    let root = last_root.ok_or_else(|| {
+    let head = state.head.ok_or_else(|| {
         format!("no committed state found in segments at {}", segs_dir.display())
     })?;
+    let root = head.root;
 
     // Step 5: Reconstruct the metadata store on the chunk store (StoreIo), with the
     // write hash of `--hash` (recorded now, under the lock).
@@ -151,8 +150,10 @@ pub fn load_store_with(
     let mut meta = DictMetadataStore::load_from_root(io.clone(), &root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
 
-    // Restore snapshot list from segment replay.
-    meta.set_snapshots(snapshots);
+    // Restore snapshot list from segment replay, and the head commit. The
+    // head commit object is not read here: nothing reads a parent yet.
+    meta.set_snapshots(state.snapshots);
+    meta.attach_refs(RefsInit { owner: head.owner, head: Some((head.commit, head.root)) });
 
     // Step 6: Create WAL and attach to store.
     // Determine next segment_id from existing segments.
@@ -203,20 +204,22 @@ pub fn load_store_read_only_with(
         ).into());
     }
     let segs_dir = store_path.join("segments");
-    let (last_root, snapshots, log) = metadata::segment::scan_store_with_log(&segs_dir)
+    let state = metadata::segment::scan_store(&segs_dir)
         .map_err(|e| format!("failed to load segments: {}", e))?;
-    if !log.is_empty() {
-        return Err(header::msg_log_pending(store_path, log.len(), flag).into());
+    if !state.log.is_empty() {
+        return Err(header::msg_log_pending(store_path, state.log.len(), flag).into());
     }
-    let root = last_root.ok_or_else(|| {
+    let head = state.head.ok_or_else(|| {
         format!("no committed state found in segments at {}", segs_dir.display())
     })?;
+    let root = head.root;
     let mut node_io = crate::content::store_io_read_only(store_path)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     let io = Arc::new(Mutex::new(node_io));
     let mut meta = DictMetadataStore::load_from_root(io.clone(), &root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
-    meta.set_snapshots(snapshots);
+    meta.set_snapshots(state.snapshots);
+    meta.attach_refs(RefsInit { owner: head.owner, head: Some((head.commit, head.root)) });
     Ok((meta, io))
 }
 

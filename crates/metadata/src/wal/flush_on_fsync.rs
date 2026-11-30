@@ -58,6 +58,9 @@ impl WalStrategy for FlushOnFsyncWal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::RefId;
+    use crate::segment::RootState;
+    use slicefs_traits::key::ObjectKey;
 
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri (over 300 s in the probe)")]
@@ -113,7 +116,7 @@ mod tests {
         assert!(wal.flush_and_sync().is_err(), "fsync after a failed write-out must fail");
         assert!(wal.flush_and_sync().is_err(), "the failure must stay until rotate");
         let root = slicefs_traits::key::ObjectKey::example(1);
-        wal.rotate(&[WalEntry::RootUpdate { root }]).unwrap();
+        wal.rotate(&[WalEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(102), root))]).unwrap();
         wal.log_mutation(&WalEntry::Op { bytes: vec![1; 10] }).unwrap();
         assert!(wal.flush_and_sync().is_ok(), "after rotate (commit), fsync works again");
     }

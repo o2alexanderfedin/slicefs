@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use slicefs_traits::key::ObjectKey;
 
+use metadata::registry::RefId;
+use metadata::segment::RootState;
 use metadata::gc::{live_objects_exact, GarbageCollector};
 use metadata::segment::compaction::compact_segment;
 use metadata::segment::{SegmentEntry, SegmentReader, SegmentWriter};
@@ -49,7 +51,7 @@ fn test_compact_segment_retains_all_entries() {
 
     // Write segment with a RootUpdate and SnapshotRecord
     let mut writer = SegmentWriter::new(&seg_path, 1).unwrap();
-    writer.write_entry(&SegmentEntry::RootUpdate { root: root1 }).unwrap();
+    writer.write_entry(&SegmentEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(106), root1))).unwrap();
     writer.write_entry(&SegmentEntry::SnapshotRecord {
         version: 1,
         root: root2,
@@ -107,7 +109,7 @@ fn test_compact_segment_crash_safety_atomic_rename() {
 
     let root = make_root_key(1);
     let mut writer = SegmentWriter::new(&seg_path, 1).unwrap();
-    writer.write_entry(&SegmentEntry::RootUpdate { root }).unwrap();
+    writer.write_entry(&SegmentEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(107), root))).unwrap();
     writer.close().unwrap();
 
     // Record original content

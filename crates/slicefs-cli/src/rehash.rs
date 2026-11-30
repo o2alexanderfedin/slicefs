@@ -46,11 +46,14 @@
 //! The map file takes disk space there: about 134 bytes per distinct key.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chunk_store::{hasher_by_name, ObjectHasher};
 use metadata::rehash::{rehash_roots, Mode, RehashError, RehashOptions, RootSet, Stats};
-use metadata::segment::{remove_switch_tmps, scan_store_with_log, segment_file_count, write_switch_segment};
+use metadata::commit::{write_commit, Commit};
+use metadata::segment::{remove_switch_tmps, scan_store, segment_file_count, write_switch_segment, Head, RootState};
+use metadata::store_io::NodeWriter;
 
 use crate::content::{self, REHASH_TMP_DIR};
 use crate::gc;
@@ -158,12 +161,12 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
         return Err(msg_stale_mount_lock(store).into());
     }
     let segs = store.join("segments");
-    let (root, snapshots, log) = scan_store_with_log(&segs).map_err(|e| format!("failed to load segments: {e}"))?;
-    if !log.is_empty() {
+    let state = scan_store(&segs).map_err(|e| format!("failed to load segments: {e}"))?;
+    if !state.log.is_empty() {
         return Err(msg_log_pending(store).into());
     }
-    let current = root.ok_or_else(|| format!("no committed state found in segments at {}", segs.display()))?;
-    let old = RootSet { current, snapshots };
+    let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", segs.display()))?;
+    let old = RootSet { current: head.root, snapshots: state.snapshots };
     progress("rehash: checks passed");
     hook(args, Step::Checked)?;
 
@@ -180,7 +183,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     // Steps 3 to 7. An error that is not a test-hook stop (a crash leaves
     // its files) removes the temp files of the run, best effort: the error
     // of the run is the one returned.
-    let r = rewrite_and_switch(args, target, &old, tree_salt, &segs, progress);
+    let r = rewrite_and_switch(args, target, &old, &head, tree_salt, &segs, progress);
     if let Err(e) = &r
         && !e.is::<HookStop>()
     {
@@ -203,6 +206,7 @@ fn rewrite_and_switch(
     args: &RehashArgs<'_>,
     target: &'static dyn ObjectHasher,
     old: &RootSet,
+    head: &Head,
     tree_salt: Option<[u8; 32]>,
     segs: &Path,
     progress: &mut dyn FnMut(&str),
@@ -228,6 +232,23 @@ fn rewrite_and_switch(
             e => before_switch(e).into(),
         }
     })?;
+    // The new head: when the tree root changed, a new commit on the new tree
+    // (its parent is the old head commit), written with the target hash and
+    // made durable by the sync below, before the switch names it. With no
+    // change of the tree root the head stays as it is.
+    let state = if new.current != old.current {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let commit = Commit { tree: new.current, parents: vec![head.commit], time, node: [0; 16], message: None };
+        let mut w = NodeWriter::new(Arc::clone(&cs));
+        let key = write_commit(&mut w, &commit);
+        w.result().map_err(|e| before_switch(format!("commit object write failed: {e}")))?;
+        RootState::empty_registry(head.owner, key, new.current)
+    } else {
+        RootState::empty_registry(head.owner, head.commit, head.root)
+    };
     hook(args, Step::Rewritten)?;
     cs.sync().map_err(before_switch)?;
     progress("rehash: synced");
@@ -240,7 +261,7 @@ fn rewrite_and_switch(
     // are all that the segments hold.
     let changed = new != *old;
     if changed || segment_file_count(segs)? > 1 {
-        write_switch_segment(segs, new.current, &new.snapshots)
+        write_switch_segment(segs, &state, &new.snapshots)
             .map_err(|e| format!("rehash stopped in the switch: {e}. Run rehash again to finish the job."))?;
         progress("rehash: switch");
     } else {

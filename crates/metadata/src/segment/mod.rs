@@ -12,7 +12,9 @@
 //!   version:    u32 LE   = 3
 //!   segment_id: u64 LE
 //!
-//! RootUpdate payload: `KEY_BYTES` (33) bytes — ObjectKey (tag + digest)
+//! RootUpdate payload (`RootState`, version 2): version(1) + owner ref id(16) +
+//!   head commit key(KEY_BYTES) + tree root key(KEY_BYTES) + registry
+//!   length(4) + registry bytes. Keys are ObjectKeys (tag + digest).
 //! SnapshotRecord payload: `SNAPSHOT_MIN` (53)+ bytes — version(8) + root(KEY_BYTES) + created_at(8) + name_len(4) + name_bytes(variable)
 //! Cut payload: 16 bytes — prev_id(8) + records(8): the first record of a
 //!   segment that a commit started (#108). The write log goes on from segment
@@ -41,6 +43,7 @@ pub(crate) const SNAPSHOT_NAME_LEN: usize = SNAPSHOT_CREATED_AT + 8;
 pub(crate) const SNAPSHOT_MIN: usize = SNAPSHOT_NAME_LEN + 4;
 use thiserror::Error;
 
+use crate::registry::RefId;
 use crate::snapshot::SnapshotEntry;
 
 /// Errors returned by segment-level operations.
@@ -51,68 +54,15 @@ pub enum SegmentError {
 }
 
 /// Load all segment files from `segments_dir`, replay them, and return the last
-/// `RootUpdate` digest seen along with the last `SnapshotRecord` of each
-/// snapshot version (see [`last_per_version`]).
-///
-/// Segment files are read in ascending order by segment_id (encoded in the filename
-/// as `segment-{id:06}.seg`). Legacy DictEntry records (type 0x01) are silently
-/// skipped: the metadata nodes in the chunk store are the data.
-/// RootUpdate records update the `last_root` tracker;
-/// SnapshotRecord entries are collected in file order; the returned Vec has
-/// the last record of each version, in ascending version.
+/// `RootUpdate` tree root seen along with the last `SnapshotRecord` of each
+/// snapshot version (see [`last_per_version`]). A wrapper of [`scan_store`].
 ///
 /// Returns `(Option<last_root_digest>, Vec<SnapshotEntry>)`.
 pub fn load_store_from_segments(
     segments_dir: &Path,
 ) -> Result<(Option<ObjectKey>, Vec<SnapshotEntry>), SegmentError> {
-    let mut last_root: Option<ObjectKey> = None;
-    let mut snapshots: Vec<SnapshotEntry> = Vec::new();
-
-    // Collect segment files and sort by name (which encodes segment_id numerically)
-    let mut seg_paths: Vec<std::path::PathBuf> = std::fs::read_dir(segments_dir)?
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("segment-") && name.ends_with(".seg") {
-                Some(entry.path())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    // By segment id, not by name: past id 999999 the name has more digits
-    // ("segment-1000000.seg" < "segment-999999.seg" as text).
-    seg_paths.sort_by_key(|p| segment_order(p));
-
-    for path in &seg_paths {
-        // Skip empty segment files (created by WAL init but never written to,
-        // e.g. when the mount is killed before any commits).
-        let file_len = std::fs::metadata(path)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        if file_len < 16 {
-            // Too small to contain even the 16-byte header — skip silently.
-            continue;
-        }
-
-        let reader = SegmentReader::open(path)?;
-        for entry in reader {
-            match entry {
-                SegmentEntry::RootUpdate { root } => {
-                    last_root = Some(root);
-                }
-                ref snap @ SegmentEntry::SnapshotRecord { .. } => {
-                    if let Some(snap_entry) = snap.as_snapshot_entry() {
-                        snapshots.push(snap_entry);
-                    }
-                }
-                SegmentEntry::Op { .. } | SegmentEntry::Cut { .. } => {}
-            }
-        }
-    }
-
-    Ok((last_root, last_per_version(snapshots)))
+    let state = scan_store(segments_dir)?;
+    Ok((state.head.map(|h| h.root), state.snapshots))
 }
 
 /// The last record of each snapshot version, in ascending version. `all` is
@@ -140,15 +90,42 @@ pub fn load_store_with_log(segments_dir: &Path) -> Result<StoreWithLog, SegmentE
     Ok((root, snapshots, ops))
 }
 
-/// Like [`load_store_from_segments`] (the last record of each snapshot
-/// version), and also find the write log (#20): the
-/// operation records after the last `RootUpdate`. Pass 1 of 2: it keeps only
-/// where the log is, not its records, so memory does not grow with the log
-/// (#106). [`WriteLog::records`] is pass 2.
+/// Like [`load_store_from_segments`], and also find the write log (#20): the
+/// operation records after the last `RootUpdate`. A wrapper of [`scan_store`].
 pub fn scan_store_with_log(
     segments_dir: &Path,
 ) -> Result<(Option<ObjectKey>, Vec<SnapshotEntry>, WriteLog), SegmentError> {
-    let mut last_root = None;
+    let state = scan_store(segments_dir)?;
+    Ok((state.head.map(|h| h.root), state.snapshots, state.log))
+}
+
+/// The head of a store: the ref that owns it, its head commit and the tree
+/// root of that commit (from the last `RootUpdate`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub owner: RefId,
+    pub commit: ObjectKey,
+    pub root: ObjectKey,
+}
+
+/// What one replay of the segments finds (see [`scan_store`]).
+#[derive(Debug)]
+pub struct StoreState {
+    /// The last `RootUpdate`, if any.
+    pub head: Option<Head>,
+    /// The last record of each snapshot version.
+    pub snapshots: Vec<SnapshotEntry>,
+    /// Where the write log is.
+    pub log: WriteLog,
+}
+
+/// The one replay of the segments of `segments_dir`: the head (the last
+/// `RootUpdate`), the snapshots and the write log (#20), the operation
+/// records after the last `RootUpdate`. Pass 1 of 2: it keeps only
+/// where the log is, not its records, so memory does not grow with the log
+/// (#106). [`WriteLog::records`] is pass 2.
+pub fn scan_store(segments_dir: &Path) -> Result<StoreState, SegmentError> {
+    let mut head: Option<Head> = None;
     let mut snapshots = Vec::new();
     let mut spans: Vec<LogSpan> = Vec::new();
     let mut ops = 0usize;
@@ -173,8 +150,8 @@ pub fn scan_store_with_log(
                 broken = false;
             }
             match entry {
-                SegmentEntry::RootUpdate { root } => {
-                    last_root = Some(root);
+                SegmentEntry::RootUpdate(state) => {
+                    head = Some(Head { owner: state.owner, commit: state.commit, root: state.root });
                     root_seg = Some(id);
                     broken = false;
                     // The log starts after this record, in this segment.
@@ -219,7 +196,7 @@ pub fn scan_store_with_log(
         spans.last_mut().expect("span of this segment").end_seq = end;
     }
     spans.retain(|s| s.end_seq > s.seq);
-    Ok((last_root, last_per_version(snapshots), WriteLog { spans, ops }))
+    Ok(StoreState { head, snapshots: last_per_version(snapshots), log: WriteLog { spans, ops } })
 }
 
 /// Where the write log is, from pass 1 ([`scan_store_with_log`]).
@@ -328,7 +305,7 @@ impl Iterator for WriteLogRecords<'_> {
                     return Some(Ok(bytes));
                 }
                 Some(SegmentEntry::SnapshotRecord { .. }) | Some(SegmentEntry::Cut { .. }) => {}
-                Some(SegmentEntry::RootUpdate { .. }) => return self.changed("a root after the last root"),
+                Some(SegmentEntry::RootUpdate(_)) => return self.changed("a root after the last root"),
                 // A record that pass 1 also read as the end of the segment
                 // (an EOF marker, a bad root): the span ends here.
                 None if reader.cursor().1 == self.end_seq => {}
@@ -468,10 +445,66 @@ impl SegmentHeader {
     }
 }
 
+/// Version of the `RootUpdate` payload.
+pub const ROOT_STATE_VERSION: u8 = 2;
+
+/// Bytes of a `RootUpdate` payload without the registry bytes: version,
+/// owner, commit key, tree root key, registry length.
+pub(crate) const ROOT_STATE_HEAD: usize = 1 + 16 + KEY_BYTES + KEY_BYTES + 4;
+
+/// The payload of a `RootUpdate` record (type 0x02, version 2): the head of
+/// the store. `commit` is the head commit object; `root` is the tree root of
+/// that commit (a reader checks that they agree). `registry` is the
+/// checkpoint of the ref registry (empty until the registry exists).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootState {
+    pub owner: RefId,
+    pub commit: ObjectKey,
+    pub root: ObjectKey,
+    pub registry: Vec<u8>,
+}
+
+impl RootState {
+    /// The state of a store with no refs. The registry field is the empty
+    /// checkpoint; callers do not build it themselves.
+    pub fn empty_registry(owner: RefId, commit: ObjectKey, root: ObjectKey) -> Self {
+        RootState { owner, commit, root, registry: Vec::new() }
+    }
+
+    /// The payload bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(ROOT_STATE_HEAD + self.registry.len());
+        out.push(ROOT_STATE_VERSION);
+        out.extend_from_slice(self.owner.as_bytes());
+        out.extend_from_slice(&self.commit.0);
+        out.extend_from_slice(&self.root.0);
+        out.extend_from_slice(&(self.registry.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.registry);
+        out
+    }
+
+    /// Parse a payload. A wrong version, a short payload, a length that
+    /// does not match and trailing bytes give `None`.
+    pub fn decode(payload: &[u8]) -> Option<RootState> {
+        if payload.len() < ROOT_STATE_HEAD || payload[0] != ROOT_STATE_VERSION {
+            return None;
+        }
+        let owner = RefId(payload[1..17].try_into().ok()?);
+        let commit = ObjectKey::read(payload, 17);
+        let root = ObjectKey::read(payload, 17 + KEY_BYTES);
+        let len_at = 17 + 2 * KEY_BYTES;
+        let len = u32::from_le_bytes(payload[len_at..len_at + 4].try_into().ok()?) as usize;
+        if payload.len() - ROOT_STATE_HEAD != len {
+            return None;
+        }
+        Some(RootState { owner, commit, root, registry: payload[ROOT_STATE_HEAD..].to_vec() })
+    }
+}
+
 /// A logical entry in a segment file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SegmentEntry {
-    RootUpdate     { root: ObjectKey },
+    RootUpdate(RootState),
     SnapshotRecord { version: u64, root: ObjectKey, created_at: u64, name: Option<String> },
     /// A file system request since the last root (opaque bytes, #20).
     Op { bytes: Vec<u8> },
@@ -483,7 +516,7 @@ pub enum SegmentEntry {
 impl SegmentEntry {
     pub fn record_type(&self) -> RecordType {
         match self {
-            SegmentEntry::RootUpdate     { .. } => RecordType::RootUpdate,
+            SegmentEntry::RootUpdate(_) => RecordType::RootUpdate,
             SegmentEntry::SnapshotRecord { .. } => RecordType::SnapshotRecord,
             SegmentEntry::Op { .. } => RecordType::Op,
             SegmentEntry::Cut { .. } => RecordType::Cut,
@@ -500,9 +533,7 @@ impl SegmentEntry {
                 buf.extend_from_slice(&records.to_le_bytes());
                 buf
             }
-            SegmentEntry::RootUpdate { root } => {
-                root.0.to_vec()
-            }
+            SegmentEntry::RootUpdate(state) => state.encode(),
             SegmentEntry::SnapshotRecord { version, root, created_at, name } => {
                 let name_bytes = name.as_deref().unwrap_or("").as_bytes();
                 let name_len = name_bytes.len() as u32;
@@ -530,11 +561,9 @@ impl SegmentEntry {
         Some(SegmentEntry::Cut { prev_id, records })
     }
 
-    /// Parse a RootUpdate from a `KEY_BYTES`-byte payload.
+    /// Parse a RootUpdate payload (see [`RootState::decode`]).
     pub fn parse_root_update(payload: &[u8]) -> Option<Self> {
-        if payload.len() < KEY_BYTES { return None; }
-        let root = ObjectKey::read(payload, 0);
-        Some(SegmentEntry::RootUpdate { root })
+        RootState::decode(payload).map(SegmentEntry::RootUpdate)
     }
 
     /// Parse a SnapshotRecord from a payload.
@@ -570,5 +599,46 @@ impl SegmentEntry {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod root_state_tests {
+    use super::*;
+
+    fn state(registry: &[u8]) -> RootState {
+        RootState {
+            owner: RefId([9; 16]),
+            commit: ObjectKey::example(1),
+            root: ObjectKey::example(2),
+            registry: registry.to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_root_state_round_trips() {
+        for registry in [&b""[..], b"x", &[7u8; 300][..]] {
+            let s = state(registry);
+            assert_eq!(RootState::decode(&s.encode()), Some(s));
+        }
+        assert_eq!(state(b"").encode().len(), ROOT_STATE_HEAD);
+        assert_eq!(ROOT_STATE_HEAD, 87);
+    }
+
+    #[test]
+    fn a_bad_payload_gives_none() {
+        let good = state(b"abc").encode();
+        let mut wrong_version = good.clone();
+        wrong_version[0] = 1;
+        assert_eq!(RootState::decode(&wrong_version), None);
+        assert_eq!(RootState::decode(&good[..good.len() - 1]), None, "length mismatch");
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert_eq!(RootState::decode(&trailing), None);
+        for n in 0..ROOT_STATE_HEAD {
+            assert_eq!(RootState::decode(&good[..n]), None, "short payload of {n}");
+        }
+        // The old 33-byte payload (version 1 had no version byte) is not read.
+        assert_eq!(RootState::decode(&ObjectKey::example(3).0), None);
     }
 }

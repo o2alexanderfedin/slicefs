@@ -882,10 +882,15 @@ mod tests {
             assert_eq!(put_value(&cs, &bytes).unwrap(), k, "the key of a fresh write");
         }
         // Canonical form: a commit of the loaded root writes every map again
-        // and gives the same root, with no new object.
+        // and gives the same root, with no new tree object. The only new
+        // node is the commit object of the first commit of this store (as
+        // many objects as a probe node of the same size).
+        let probe_from = cs.stats().objects;
+        put_value(&cs, &[0xA5; 81]).unwrap();
+        let one_node = cs.stats().objects - probe_from;
         let objects = cs.stats().objects;
         assert_eq!(load(&cs, &new.current).commit().unwrap(), new.current);
-        assert_eq!(cs.stats().objects, objects);
+        assert_eq!(cs.stats().objects, objects + one_node);
     }
 
     /// An xattr tree with many inline names over several files and one

@@ -108,6 +108,9 @@ impl WalStrategy for PeriodicWal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::RefId;
+    use crate::segment::RootState;
+    use slicefs_traits::key::ObjectKey;
     use crate::segment::{SegmentEntry, SegmentReader};
     use std::time::Instant;
 
@@ -168,7 +171,7 @@ mod tests {
         assert_eq!(wal.log.buffered_bytes(), 0, "the timer did not run");
         assert!(wal.flush_and_sync().is_err(), "fsync after a failed timer sync must fail");
         let root = slicefs_traits::key::ObjectKey::example(1);
-        wal.rotate(&[WalEntry::RootUpdate { root }]).unwrap();
+        wal.rotate(&[WalEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(103), root))]).unwrap();
         assert!(wal.flush_and_sync().is_ok(), "after rotate (commit), fsync works again");
     }
 }

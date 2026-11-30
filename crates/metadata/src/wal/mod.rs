@@ -31,6 +31,8 @@ use std::path::Path;
 use slicefs_traits::key::ObjectKey;
 use thiserror::Error;
 
+use crate::segment::RootState;
+
 /// Flush-on-fsync and periodic write their held records to the segment (no
 /// fsync) when the records pass this size, so the RAM of the write log stays
 /// at most this size (#98).
@@ -39,8 +41,9 @@ pub const BUFFER_CAP_BYTES: usize = 4 * 1024 * 1024;
 /// A logical WAL entry representing a metadata state change.
 #[derive(Debug, Clone)]
 pub enum WalEntry {
-    /// Update the filesystem root digest.
-    RootUpdate { root: ObjectKey },
+    /// Update the head of the store: the owner ref, the head commit, its
+    /// tree root and the registry checkpoint.
+    RootUpdate(RootState),
     /// Persist a snapshot record with version, root, timestamp, and optional name.
     Snapshot { version: u64, root: ObjectKey, created_at: u64, name: Option<String> },
     /// A file system request since the last root (#20 write log). The bytes
@@ -434,6 +437,7 @@ pub fn create_wal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::RefId;
     use crate::segment::{SegmentEntry, SegmentReader};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};
@@ -500,13 +504,13 @@ mod tests {
                 wal.append(&op(i)).unwrap();
             }
             let root = ObjectKey::example(3);
-            wal.rotate(&[WalEntry::RootUpdate { root }]).unwrap();
+            wal.rotate(&[WalEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(104), root))]).unwrap();
             let after = wal.append(&op(7)).unwrap();
             wal.write_out(after).unwrap();
             wal.flush_and_sync().unwrap();
             let got = entries(&seg(dir.path(), 2));
             assert!(
-                matches!(got.as_slice(), [SegmentEntry::RootUpdate { root: r }, SegmentEntry::Op { bytes }]
+                matches!(got.as_slice(), [SegmentEntry::RootUpdate(RootState { root: r, .. }), SegmentEntry::Op { bytes }]
                     if *r == root && bytes == &7u32.to_le_bytes().to_vec()),
                 "{kind}: the new segment must hold the seed and the record after the rotate, got {} entries",
                 got.len()
@@ -544,7 +548,7 @@ mod tests {
             })));
             threads.push(spawn("sync", Box::new(|w, _| w.flush_and_sync().unwrap())));
             threads.push(spawn("generation", Box::new(|w, n| {
-                let seed = [WalEntry::RootUpdate { root: ObjectKey::example(n) }];
+                let seed = [WalEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(105), ObjectKey::example(n)))];
                 if n % 2 == 0 {
                     let cut = w.cut().unwrap().unwrap();
                     w.install_root(&cut, &seed).unwrap();

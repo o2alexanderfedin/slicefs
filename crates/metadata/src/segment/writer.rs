@@ -346,6 +346,8 @@ fn in_flight_error() -> io::Error {
 mod sync_tests {
     use super::*;
     use slicefs_traits::key::ObjectKey;
+    use crate::registry::RefId;
+    use crate::segment::RootState;
 
     #[test]
     fn sync_skips_disk_flush_when_nothing_was_written() {
@@ -357,7 +359,7 @@ mod sync_tests {
         w.sync().unwrap();
         assert_eq!(w.disk_syncs(), 1, "no new bytes: no disk flush");
         let root: ObjectKey = ObjectKey::example(7);
-        w.write_entry(&SegmentEntry::RootUpdate { root }).unwrap();
+        w.write_entry(&SegmentEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(101), root))).unwrap();
         w.sync().unwrap();
         assert_eq!(w.disk_syncs(), 2);
     }

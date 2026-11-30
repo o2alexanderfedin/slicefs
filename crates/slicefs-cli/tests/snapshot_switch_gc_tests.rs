@@ -5,12 +5,14 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use metadata::segment::{load_store_from_segments, scan_store_with_log, write_switch_segment};
+use metadata::registry::RefId;
+use metadata::segment::{load_store_from_segments, scan_store_with_log, write_switch_segment, RootState};
 use metadata::snapshot::SnapshotEntry;
 use metadata::store::{content_keys, DictMetadataStore};
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::content;
 use slicefs_cli::filesystem::SliceFsFilesystem;
+use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
 
@@ -97,7 +99,8 @@ fn a_superseded_snapshot_root_is_no_longer_kept_by_gc() {
 
     // The switch: the snapshot now points at the new root.
     let new_v1 = SnapshotEntry { root: r2, ..v1.clone() };
-    write_switch_segment(&segs, r2, std::slice::from_ref(&new_v1)).unwrap();
+    let state = RootState::empty_registry(RefId::NIL, ObjectKey::example(9000), r2);
+    write_switch_segment(&segs, &state, std::slice::from_ref(&new_v1)).unwrap();
     let (root, snaps) = load_store_from_segments(&segs).unwrap();
     assert_eq!((root, snaps), (Some(r2), vec![new_v1.clone()]));
     let (root, snaps, log) = scan_store_with_log(&segs).unwrap();

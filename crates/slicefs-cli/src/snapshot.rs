@@ -16,7 +16,7 @@ use std::path::Path;
 
 use std::sync::{Arc, Mutex};
 
-use metadata::segment::load_store_from_segments;
+use metadata::segment::{load_store_from_segments, RootState};
 use metadata::store::DictMetadataStore;
 use metadata::wal::{WalConfig, WalEntry, create_wal};
 
@@ -243,9 +243,9 @@ pub fn run_snapshot_delete(store_path: &Path, version_or_name: &str) -> Result<(
     let _store_lock = crate::header::lock_offline(store_path)?;
 
     let segs_dir = store_path.join("segments");
-    let (root_opt, snapshots, log) = metadata::segment::scan_store_with_log(&segs_dir)
-        .map_err(|e| format!("failed to load segments: {}", e))?;
-    let root = root_opt.ok_or_else(|| format!("no committed state found in segments at {}", segs_dir.display()))?;
+    let state = metadata::segment::scan_store(&segs_dir).map_err(|e| format!("failed to load segments: {}", e))?;
+    let (snapshots, log) = (state.snapshots, state.log);
+    let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", segs_dir.display()))?;
     if !log.is_empty() {
         return Err(format!(
             "{} has {} write log records after its last commit (a mount that did not unmount). Mount and unmount the store once, then delete the snapshot.",
@@ -267,7 +267,7 @@ pub fn run_snapshot_delete(store_path: &Path, version_or_name: &str) -> Result<(
         }
     };
 
-    let mut seed = vec![WalEntry::RootUpdate { root }];
+    let mut seed = vec![WalEntry::RootUpdate(RootState::empty_registry(head.owner, head.commit, head.root))];
     for s in snapshots.iter().filter(|s| s.version != target.version) {
         seed.push(WalEntry::Snapshot { version: s.version, root: s.root, created_at: s.created_at, name: s.name.clone() });
     }

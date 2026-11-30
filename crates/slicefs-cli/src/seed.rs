@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::content::{self, Content};
 use chunk_store::ChunkProfile;
-use metadata::segment::{SegmentWriter, SegmentEntry};
+use metadata::registry::RefId;
+use metadata::segment::{RootState, SegmentWriter, SegmentEntry};
 use metadata::store::DictMetadataStore;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeMeta, InodeId, MetadataStore};
@@ -109,7 +110,8 @@ pub fn run_seed_with_salt(
     std::fs::create_dir_all(&segs_dir)?;
     let seg_path = segs_dir.join("segment-000001.seg");
     let mut writer = SegmentWriter::new(&seg_path, 1)?;
-    writer.write_entry(&SegmentEntry::RootUpdate { root })?;
+    let commit = meta_store.head_commit().ok_or("seed: the commit wrote no commit object")?;
+    writer.write_entry(&SegmentEntry::RootUpdate(RootState::empty_registry(RefId::NIL, commit, root)))?;
     writer.close()?;
     cs.close()?;
 

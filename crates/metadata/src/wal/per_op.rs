@@ -290,7 +290,7 @@ impl WalStrategy for PerOpWal {
 /// Convert a `WalEntry` to the corresponding `SegmentEntry`.
 pub(crate) fn wal_entry_to_segment(entry: &WalEntry) -> SegmentEntry {
     match entry {
-        WalEntry::RootUpdate { root } => SegmentEntry::RootUpdate { root: *root },
+        WalEntry::RootUpdate(state) => SegmentEntry::RootUpdate(state.clone()),
         WalEntry::Op { bytes } => SegmentEntry::Op { bytes: bytes.clone() },
         WalEntry::Snapshot { version, root, created_at, name } => SegmentEntry::SnapshotRecord {
             version: *version,

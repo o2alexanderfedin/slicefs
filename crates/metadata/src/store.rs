@@ -54,6 +54,9 @@ use crate::store_io::{NodeRead, NodeReader, NodeWrite, NodeWriter};
 use chunk_store::ChunkStore;
 use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, MetadataStore};
 
+use crate::commit::{Commit, write_commit};
+use crate::registry::RefId;
+use crate::segment::RootState;
 use crate::snapshot::SnapshotEntry;
 use crate::store_io::StoreIo;
 use crate::pmap::{MapTree, Taken, TreeIo};
@@ -347,6 +350,33 @@ pub struct DictMetadataStore {
     snapshots_by_version: sync::Mutex<HashMap<u64, SnapshotEntry>>,
     /// Snapshot name → version mapping — O(1) name lookup (FIX-04).
     snapshots_by_name: sync::Mutex<HashMap<String, u64>>,
+    /// The ref that owns this store, the node id and the head commit (see
+    /// `RefState`). A leaf lock: no I/O runs under it.
+    refs: sync::Mutex<RefState>,
+    /// Test clock for the commit time, in Unix seconds (0: system time).
+    clock_override: AtomicU64,
+}
+
+/// What a commit needs to name itself: the owner ref, the node id and the
+/// head (commit key, tree key). A store made by `new` or `load_from_root`
+/// is detached (owner NIL, node zero, no head) until `attach_refs`.
+struct RefState {
+    owner: RefId,
+    node_id: [u8; 16],
+    head: Option<(ObjectKey, ObjectKey)>,
+}
+
+impl RefState {
+    fn detached() -> Self {
+        RefState { owner: RefId::NIL, node_id: [0; 16], head: None }
+    }
+}
+
+/// What `DictMetadataStore::attach_refs` sets: the ref that owns the store
+/// and its head, as `(commit key, tree key)`. Later plans add fields.
+pub struct RefsInit {
+    pub owner: RefId,
+    pub head: Option<(ObjectKey, ObjectKey)>,
 }
 
 impl DictMetadataStore {
@@ -418,6 +448,8 @@ impl DictMetadataStore {
             last_stats: lk(CommitStats::default()),
             snapshots_by_version: lk(HashMap::new()),
             snapshots_by_name: lk(HashMap::new()),
+            refs: lk(RefState::detached()),
+            clock_override: AtomicU64::new(0),
         }
     }
 }
@@ -591,10 +623,10 @@ impl DictMetadataStore {
     /// Continue the WAL in a new segment that starts with `root` and every
     /// snapshot record, and delete the older segments (#20). A failure leaves
     /// the current segment in use, which is still correct (only larger).
-    fn rotate_wal(&self, root: ObjectKey) {
+    fn rotate_wal(&self, state: RootState) {
         if let Some(w) = self.wal_handle() {
             let fails = self.wal_fail_seq.load(Ordering::SeqCst);
-            let mut seed = vec![WalEntry::RootUpdate { root }];
+            let mut seed = vec![WalEntry::RootUpdate(state)];
             for s in self.list_snapshots() {
                 seed.push(WalEntry::Snapshot { version: s.version, root: s.root, created_at: s.created_at, name: s.name });
             }
@@ -1270,6 +1302,20 @@ impl DictMetadataStore {
         root_bytes.extend_from_slice(&p.inode_count.to_le_bytes());
         assert_eq!(root_bytes.len(), root_rec::SIZE, "root record size");
         let root_digest = w.put_node(&root_bytes);
+        // The commit object goes in with the nodes, so the syncs below make
+        // it durable before the root record that names it.
+        let (owner, commit) = {
+            let r = self.refs.lock();
+            let commit = Commit {
+                tree: root_digest,
+                parents: r.head.map(|(c, _)| c).into_iter().collect(),
+                time: self.now_secs(),
+                node: r.node_id,
+                message: None,
+            };
+            (r.owner, commit)
+        };
+        let commit_key = write_commit(&mut w, &commit);
         w.result().map_err(|e| MetaError::Corrupted(format!("commit: node write failed: {e}")))?;
         self.injected_fault(CommitFault::BeforeSync)?;
 
@@ -1308,7 +1354,8 @@ impl DictMetadataStore {
         // Log the root only now, after all nodes are durable (crash-safe
         // ordering): a crash before it leaves the last root plus the log.
         if let Some(wal) = &p.wal {
-            let mut seed = vec![WalEntry::RootUpdate { root: root_digest }];
+            let state = RootState::empty_registry(owner, commit_key, root_digest);
+            let mut seed = vec![WalEntry::RootUpdate(state.clone())];
             for s in &p.snapshots {
                 seed.push(WalEntry::Snapshot { version: s.version, root: s.root, created_at: s.created_at, name: s.name.clone() });
             }
@@ -1321,7 +1368,7 @@ impl DictMetadataStore {
                 // A log with no generations (`cut` gave None): the root goes
                 // at its end, then the log rotates.
                 None => {
-                    self.log_wal_entry(&WalEntry::RootUpdate { root: root_digest });
+                    self.log_wal_entry(&WalEntry::RootUpdate(state));
                     match wal.rotate(&seed) {
                         Ok(()) => { self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst); }
                         Err(e) => eprintln!("WAL rotation failed (the log keeps growing in the current segment): {e}"),
@@ -1332,6 +1379,7 @@ impl DictMetadataStore {
 
         // Update last_root so background GC can use it
         *self.last_root.lock() = Some(root_digest);
+        self.refs.lock().head = Some((commit_key, root_digest));
         self.committed_changes.store(p.changes, Ordering::Relaxed);
         let trees = vec![manifest_stats, refcount_stats, xattr_stats, inode_stats, dir_stats];
         let stats = CommitStats {
@@ -1468,10 +1516,63 @@ impl DictMetadataStore {
     /// Also updates `last_root` so `current_root()` reflects the change immediately.
     pub fn commit_root(&self, root: ObjectKey) -> Result<(), MetaError> {
         let _serial = self.commit_lock.lock();
+        // A commit object for the new head, durable before the record that
+        // names it.
+        let (owner, commit) = {
+            let r = self.refs.lock();
+            let commit = Commit {
+                tree: root,
+                parents: r.head.map(|(c, _)| c).into_iter().collect(),
+                time: self.now_secs(),
+                node: r.node_id,
+                message: None,
+            };
+            (r.owner, commit)
+        };
+        let mut w = NodeWriter::new(Arc::clone(&self.cs));
+        let commit_key = write_commit(&mut w, &commit);
+        w.result().map_err(|e| MetaError::Corrupted(format!("commit: node write failed: {e}")))?;
+        self.cs.sync().map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
+        let state = RootState::empty_registry(owner, commit_key, root);
         *self.last_root.lock() = Some(root);
-        self.log_wal_entry(&WalEntry::RootUpdate { root });
-        self.rotate_wal(root);
+        self.log_wal_entry(&WalEntry::RootUpdate(state.clone()));
+        self.rotate_wal(state);
+        self.refs.lock().head = Some((commit_key, root));
         Ok(())
+    }
+
+    /// The head commit: the commit object of the last commit (or of the
+    /// head this store was attached to). `None` before the first commit of
+    /// a detached store.
+    pub fn head_commit(&self) -> Option<ObjectKey> {
+        self.refs.lock().head.map(|(c, _)| c)
+    }
+
+    /// Make this store the state of the ref `init.owner` with head
+    /// `init.head`. A mount calls it after `load_from_root`, before the
+    /// write log is set.
+    pub fn attach_refs(&self, init: RefsInit) {
+        let mut r = self.refs.lock();
+        r.owner = init.owner;
+        r.head = init.head;
+    }
+
+    /// Set the clock of the commit time to `unix_secs` (0: the system
+    /// clock again). For tests.
+    #[doc(hidden)]
+    pub fn test_set_clock(&self, unix_secs: u64) {
+        self.clock_override.store(unix_secs, Ordering::Relaxed);
+    }
+
+    /// Unix seconds now, or the test clock.
+    fn now_secs(&self) -> u64 {
+        match self.clock_override.load(Ordering::Relaxed) {
+            0 => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            t => t,
+        }
     }
 }
 
@@ -2286,6 +2387,8 @@ impl DictMetadataStore {
             last_stats: lk(CommitStats::default()),
             snapshots_by_version: lk(HashMap::new()),
             snapshots_by_name: lk(HashMap::new()),
+            refs: lk(RefState::detached()),
+            clock_override: AtomicU64::new(0),
         })
     }
 }

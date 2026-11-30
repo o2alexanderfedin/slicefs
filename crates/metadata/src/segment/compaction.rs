@@ -57,7 +57,7 @@ pub fn compact_segment(
 
     for entry in input_entries {
         match &entry {
-            SegmentEntry::RootUpdate { .. } => {
+            SegmentEntry::RootUpdate(_) => {
                 // Always keep root update records
                 writer.write_entry(&entry)?;
                 result.entries_kept += 1;
