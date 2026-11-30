@@ -492,3 +492,51 @@ fn gc_state_follows_every_gc_from_begin_to_end() {
     s.gc_finish_full(mark, b).unwrap();
     assert_eq!(s.gc_state(), chunk_store::GcState { active: false, begun: 3 });
 }
+
+/// Protocol C (`put_ref`) trusts "the same `gc_state` means no sweep". So
+/// every `gc_finish*` refuses a GC that never began (no begin, after an
+/// abort, or a second finish after a good one): nothing is removed and the
+/// state does not change. A begin and a finish always change `begun`.
+#[test]
+fn every_gc_finish_refuses_a_gc_that_never_began() {
+    let dir = TempDir::new().unwrap();
+    let tmp = dir.path().join("gc-tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let s = ChunkStore::open(dir.path(), Options { pack_limit: 16 * 1024, gc_tmp_dir: Some(tmp), ..Options::default() })
+        .unwrap();
+    let objs = put_many(&s, 20, 11);
+    let none = HashSet::new();
+    let finishes: [(&str, &dyn Fn(u64) -> chunk_store::Result<chunk_store::GcStats>); 6] = [
+        ("gc_finish", &|b| s.gc_finish(&none, b)),
+        ("gc_finish_paced", &|b| s.gc_finish_paced(&none, b, &chunk_store::NoPacer)),
+        ("gc_finish_full", &|b| s.gc_finish_full(s.exact_mark().unwrap(), b)),
+        ("gc_finish_full_paced", &|b| s.gc_finish_full_paced(s.exact_mark().unwrap(), b, &chunk_store::NoPacer)),
+        ("gc_finish_exact", &|b| s.gc_finish_exact(s.exact_mark().unwrap(), b)),
+        ("gc_finish_exact_paced", &|b| s.gc_finish_exact_paced(s.exact_mark().unwrap(), b, &chunk_store::NoPacer)),
+    ];
+    let refused = |what: &str, case: &str, f: &dyn Fn(u64) -> chunk_store::Result<chunk_store::GcStats>| {
+        let before = s.gc_state();
+        let err = f(u64::MAX).expect_err(&format!("{what} {case}: refused"));
+        assert!(err.to_string().contains("no GC began"), "{what} {case}: {err}");
+        assert_eq!(s.gc_state(), before, "{what} {case}: the state did not change");
+        assert_eq!(s.stats().objects, 20, "{what} {case}: nothing removed");
+        assert!(objs.iter().all(|(id, _)| s.contains(id)), "{what} {case}: every object stays");
+    };
+    for (what, f) in finishes {
+        refused(what, "with no begin", f);
+        s.gc_begin_full().unwrap();
+        s.gc_abort();
+        refused(what, "after an abort", f);
+        // A begin and a finish that keeps everything: `begun` changes.
+        let before = s.gc_state();
+        let b = s.gc_begin_full().unwrap();
+        let mut mark = s.exact_mark().unwrap();
+        for (id, _) in &objs {
+            mark.insert(id).unwrap();
+        }
+        s.gc_finish_exact(mark, b).unwrap();
+        assert_ne!(s.gc_state(), before, "{what}: a GC that ran changed the state");
+        assert!(!s.gc_state().active);
+        refused(what, "after a finish", f);
+    }
+}

@@ -1109,7 +1109,8 @@ pub struct GcState {
     /// `gc_finish*`, to `gc_abort`, or to a failed finish.
     pub active: bool,
     /// How many GCs began on this open store. Grows by one for each start,
-    /// so also for each part of a partitioned GC.
+    /// so also for each part of a partitioned GC. A finish with no start is
+    /// refused, so no sweep runs without a change of `begun`.
     pub begun: u64,
 }
 
@@ -2502,6 +2503,10 @@ impl ChunkStore {
     /// (`COPY_BATCH` records), by the memtable limit (a flush, the install),
     /// or by the objects touched during the GC; see
     /// [`ChunkStore::last_gc_timing`].
+    ///
+    /// Every `gc_finish*` refuses (an I/O error, nothing changes) when no GC
+    /// began: no `gc_begin*`, after `gc_abort`, or after the finish of that
+    /// GC. So each sweep comes after a `begun` bump ([`GcState`]).
     pub fn gc_finish(&self, live: &impl LiveSet, boundary: u64) -> Result<GcStats> {
         self.gc_finish_mark(Mark::Filter(live), boundary, &NoPacer)
     }
@@ -2609,9 +2614,18 @@ impl ChunkStore {
         // (1) Start. The touched set ends with this GC, also when it fails
         // (#63): the next GC starts its own set in `gc_begin`, before its
         // gate commit, so its mark sees everything put before that.
+        //
+        // A finish with no GC begun (no `gc_begin*`, after `gc_abort`, or a
+        // second finish) is refused before anything changes: every sweep
+        // then lies between a `begun` bump and the end of `touched`, which
+        // `put_ref` (protocol C) relies on when it sees the same `gc_state`.
         let (touched, snap, active) = {
             let mut inner = self.held(holds);
-            let touched = inner.touched.take().unwrap_or_else(Touched::exact);
+            let Some(touched) = inner.touched.take() else {
+                return Err(Error::Io(io::Error::other(
+                    "GC finish refused: no GC began (call gc_begin or gc_begin_full first)",
+                )));
+            };
             inner.check()?;
             inner.touched = Some(Touched::exact());
             (touched, inner.index.snapshot(), inner.active.as_ref().map(|a| a.num))
