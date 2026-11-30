@@ -6,7 +6,7 @@ an optional parent commit and properties (for example `name`). GC keeps the
 objects of every ref target.
 
 This page describes the `root` commands that this release has. Other
-commands (delete, log and the `pin` commands) come in later releases.
+commands (log and the `pin` commands) come in later releases.
 
 ## `slicefs root list <store>`
 
@@ -62,8 +62,8 @@ log. The next mount replays it, and the new branch is kept.
 
 ## The `<ref>` argument
 
-`root set`, `root unset` and `root clone` take a ref as an argument. The
-command looks for the ref in this order:
+`root set`, `root unset`, `root clone` and `root delete` take a ref as an
+argument. The command looks for the ref in this order:
 
 1. A full ID (with hyphens, or 32 hex digits).
 2. A name. A name can be on more than one ref.
@@ -87,7 +87,7 @@ no ref matches "nosuchref"
 "abc12" is too short: an ID prefix needs at least 6 hex digits
 ```
 
-These three commands change the store, so the store must not be mounted.
+These four commands change the store, so the store must not be mounted.
 The message when a mount or another command holds the store is the same as
 for `root create`. They commit only when the write log is empty, as `root
 create` does.
@@ -179,3 +179,77 @@ If a crash left a write log for the source, the clone takes the last
 committed state of the source. The next mount replays the log.
 
 With `--json`, the command prints `{"id": ..., "target": ...}`.
+
+## `slicefs root delete <store> <ref> [--force] [--gc]`
+
+Deletes one ref and prints its last commit. The command frees no object. The
+next GC frees the objects that no other ref holds. With `--gc`, the command
+runs a GC on the store after the delete.
+
+On success, the command prints one line:
+
+```
+deleted <id> (<name>); last commit <66 hex digits>
+```
+
+A ref with no name has no `(<name>)` part. With `--gc`, a second line follows
+with `GC: ` and the counts of the GC. With `--json`, the command prints
+`{"deleted": ..., "last_commit": ..., "gc": ...}`. The value of `gc` is the
+text of the GC counts with `--gc`, and `null` without it.
+
+The command stops and writes nothing in these cases:
+
+| Case | Message |
+|---|---|
+| A mount holds the lock of the ref | `ref <id> is mounted; unmount it first` |
+| The ref is the default branch | `ref <id> is the default branch; add --force to delete it` |
+| The ref is the only branch | `ref <id> is the last branch; add --force to delete it` |
+| Both | `ref <id> is the default branch and the last branch; add --force to delete it` |
+| The ref is the owner branch and a crash left a write log | `ref <id> is the branch that the store head belongs to, and the store has a write log that a crash left; mount the store once so the log is replayed, then retry` |
+| `--gc` and a crash left a write log | `--gc is refused: the store has a write log that a crash left; mount the store once so the log is replayed, then retry` |
+
+A tag, a pin and a temp ref are never the last branch. `--force` removes the
+three refusals about the default branch and the last branch. The other
+refusals stay.
+
+In this release, a mount does not take the lock of its ref yet, so the check
+for a held lock does not see a mount. The store lock still refuses the
+command while a mount holds the store (see the message in the section on
+`root create`).
+
+The owner branch is the branch that the head of the store belongs to. When
+you delete it, the command first commits the head with no owner branch. The
+head commit does not change. Then it removes the ref. The delete of the
+default branch removes the `default` property first, then the ref. The
+command makes each step durable before the next step. A crash between two
+steps leaves a store that `root list` reads. If the store has no default
+branch then, `root set <store> <ref> default` repairs it.
+
+After a delete of the default branch, the store has no default branch. A mount
+of it is refused until you set one (see the next section).
+
+A clone keeps its data when the ref that it was made from is deleted. The GC
+keeps the objects of every ref that is left.
+
+If the GC fails after the delete, the ref is already gone, and the message
+says so:
+
+```
+deleted <id>; last commit <hash>; but the GC failed: <reason>
+```
+
+The store must not be mounted, as for the other commands that change a
+store.
+
+## A store with no default branch
+
+A store that has refs and no default branch is not mounted. `root delete
+--force` of the default branch and `root unset <ref> default` leave a store
+like this. A mount (read and write, or read only) stops with this message:
+
+```
+the store at <store> has no default branch. Name one with `slicefs root set <store> <ref> default`, then mount again.
+```
+
+`root set <store> <ref> default` works on such a store. A store with no refs
+at all mounts as before.
