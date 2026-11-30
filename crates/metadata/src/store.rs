@@ -359,6 +359,14 @@ pub struct DictMetadataStore {
     ref_verify_hook: sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
+/// A copy of the registry, the head and the registry epoch, taken under one
+/// `refs` lock hold (see [`DictMetadataStore::gc_capture`]).
+pub struct GcCapture {
+    pub registry: Registry,
+    pub head: Option<(ObjectKey, ObjectKey)>,
+    pub epoch: u64,
+}
+
 /// What a commit needs to name itself: the owner ref, the node id and the
 /// head (commit key, tree key). A store made by `new` or `load_from_root`
 /// is detached (owner NIL, node zero, no head) until `attach_refs`.
@@ -1668,24 +1676,39 @@ impl DictMetadataStore {
     /// released, so no I/O runs under the lock. An error (a registry commit
     /// that is missing or does not decode) means no GC may run.
     pub fn gc_roots(&self) -> Result<crate::gc::GcRoots, MetaError> {
-        self.gc_roots_at().map(|(roots, _)| roots)
+        let c = self.gc_capture();
+        self.gc_roots_from(&c.registry, &c)
     }
 
     /// [`gc_roots`](Self::gc_roots) and the state they were taken at: the
-    /// head tree and the registry epoch, copied under the same lock as the
-    /// registry and the head. The online-GC skip compares a later state with
-    /// it, so a change after the roots were taken is never hidden.
+    /// head tree and the registry epoch. Removed with the capture rewrite of
+    /// the online GC.
     pub fn gc_roots_at(&self) -> Result<(crate::gc::GcRoots, (Option<ObjectKey>, u64)), MetaError> {
-        let (registry, head, epoch) = {
-            let r = self.refs.lock();
-            (r.registry.clone(), r.head, r.epoch)
-        };
+        let c = self.gc_capture();
+        let roots = self.gc_roots_from(&c.registry, &c)?;
+        Ok((roots, (c.head.map(|(_, t)| t), c.epoch)))
+    }
+
+    /// Copy the registry, the head and the registry epoch under the `refs`
+    /// lock. No I/O. The online GC calls it inside its gate hold, after
+    /// `commit_cut`, so the copy is ordered after every `put_ref` that passed
+    /// its GC recheck before the GC began. The head tree and the epoch are
+    /// what the online-GC skip compares a later state with, so a change after
+    /// the capture is never hidden.
+    pub fn gc_capture(&self) -> GcCapture {
+        let r = self.refs.lock();
+        GcCapture { registry: r.registry.clone(), head: r.head, epoch: r.epoch }
+    }
+
+    /// The GC roots of a capture: every entry of `floor` (the first capture
+    /// of a GC run), every entry of the capture not in the floor, and the
+    /// head of the capture. Reads the commit objects with no lock held.
+    pub fn gc_roots_from(&self, floor: &Registry, c: &GcCapture) -> Result<crate::gc::GcRoots, MetaError> {
         let mut io = self.reader();
-        let mounted = head.as_ref().map(|(c, t)| (c, t));
-        let roots = registry
-            .gc_roots(mounted, &mut io)
-            .map_err(|e| MetaError::Corrupted(format!("GC roots: {e}")))?;
-        Ok((roots, (head.map(|(_, t)| t), epoch)))
+        let mounted = c.head.as_ref().map(|(commit, tree)| (commit, tree));
+        c.registry
+            .gc_roots_with_floor(floor, mounted, &mut io)
+            .map_err(|e| MetaError::Corrupted(format!("GC roots: {e}")))
     }
 
     /// Commit and return the head commit key (CMT-02): when the tree did not

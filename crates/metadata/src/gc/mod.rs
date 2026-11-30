@@ -385,8 +385,10 @@ pub fn run_partitioned(
     run_partitioned_with(cs, parts, start, stop, mark_pacer, sweep_pacer)
 }
 
-/// [`run_partitioned`] with `parts` parts.
-fn run_partitioned_with(
+/// [`run_partitioned`] with `parts` parts. For tests that force 2 or more
+/// parts.
+#[doc(hidden)]
+pub fn run_partitioned_with(
     cs: &Arc<ChunkStore>,
     parts: u32,
     start: &mut GcStart<'_>,

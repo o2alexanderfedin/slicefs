@@ -383,7 +383,7 @@ impl Registry {
         mounted: Option<(&ObjectKey, &ObjectKey)>,
         io: &mut impl NodeRead,
     ) -> Result<GcRoots, RegistryError> {
-        self.collect_roots(mounted, io, |entry, e| {
+        Self::collect_roots(self.refs.values(), mounted, io, |entry, e| {
             Err(RegistryError::MissingCommit { id: entry.id, target: entry.target, reason: e.to_string() })
         })
     }
@@ -398,7 +398,7 @@ impl Registry {
         io: &mut impl NodeRead,
         mut unreadable: impl FnMut(&RefEntry, CommitError),
     ) -> GcRoots {
-        let roots = self.collect_roots(mounted, io, |entry, e| {
+        let roots = Self::collect_roots(self.refs.values(), mounted, io, |entry, e| {
             unreadable(entry, e);
             Ok::<(), std::convert::Infallible>(())
         });
@@ -408,16 +408,35 @@ impl Registry {
         }
     }
 
-    /// The roots of both: `bad` decides what a target that cannot be read as
-    /// a commit does.
-    fn collect_roots<E>(
+    /// [`gc_roots`](Self::gc_roots) for a partitioned or retried online GC:
+    /// the roots of every entry of `floor`, then of every entry of `self`
+    /// whose `(id, target)` is not in the floor (an unchanged ref is read
+    /// once), then `mounted`. The floor is the copy taken at the first start
+    /// of a GC run; a later part roots it plus the current registry, so a ref
+    /// deleted during the run keeps its objects until the run ends and a ref
+    /// made between parts is rooted. Same strict error as `gc_roots`.
+    pub fn gc_roots_with_floor(
         &self,
+        floor: &Registry,
+        mounted: Option<(&ObjectKey, &ObjectKey)>,
+        io: &mut impl NodeRead,
+    ) -> Result<GcRoots, RegistryError> {
+        let added = self.refs.values().filter(|e| floor.refs.get(&e.id).is_none_or(|f| f.target != e.target));
+        Self::collect_roots(floor.refs.values().chain(added), mounted, io, |entry, e| {
+            Err(RegistryError::MissingCommit { id: entry.id, target: entry.target, reason: e.to_string() })
+        })
+    }
+
+    /// The roots of the entries: `bad` decides what a target that cannot be
+    /// read as a commit does.
+    fn collect_roots<'a, E>(
+        entries: impl Iterator<Item = &'a RefEntry>,
         mounted: Option<(&ObjectKey, &ObjectKey)>,
         io: &mut impl NodeRead,
         mut bad: impl FnMut(&RefEntry, CommitError) -> Result<(), E>,
     ) -> Result<GcRoots, E> {
         let mut roots = GcRoots::default();
-        for entry in self.refs.values() {
+        for entry in entries {
             match read_commit(io, &entry.target) {
                 Ok(commit) => roots.push_commit(entry.target, commit.tree),
                 Err(e) => bad(entry, e)?,
@@ -559,6 +578,71 @@ mod tests {
         let mut reg = Registry::new();
         put(&mut reg, 3, RefKind::Pin, not_a_commit);
         assert!(matches!(reg.gc_roots(None, &mut io), Err(RegistryError::MissingCommit { .. })));
+    }
+
+    /// The roots of `reg` with `floor`, as (commits, trees).
+    fn floor_roots(reg: &Registry, floor: &Registry, io: &mut crate::store_io::NodeReader) -> (Vec<ObjectKey>, Vec<ObjectKey>) {
+        let r = reg.gc_roots_with_floor(floor, None, io).unwrap();
+        (r.file_roots, r.meta_roots)
+    }
+
+    #[test]
+    fn gc_roots_with_floor_adds_a_floor_only_and_a_current_only_ref() {
+        let (c1, c2, c3) = (commit_of(1, vec![]), commit_of(2, vec![]), commit_of(3, vec![]));
+        let (_dir, mut io, k) = store_with(&[&c1, &c2, &c3]);
+        let mut floor = Registry::new();
+        put(&mut floor, 1, RefKind::Tag, k[0]);
+        put(&mut floor, 2, RefKind::Tag, k[1]);
+        let mut cur = Registry::new();
+        put(&mut cur, 1, RefKind::Tag, k[0]);
+        put(&mut cur, 3, RefKind::Tag, k[2]);
+        let (files, trees) = floor_roots(&cur, &floor, &mut io);
+        assert_eq!(files, k);
+        assert_eq!(trees, [1, 2, 3].map(ObjectKey::example));
+        let r = cur.gc_roots_with_floor(&floor, Some((&k[2], &ObjectKey::example(3))), &mut io).unwrap();
+        assert_eq!(r.file_roots, k, "the mounted pair is added once");
+    }
+
+    #[test]
+    fn gc_roots_with_floor_keeps_both_ends_of_a_moved_ref() {
+        let (c1, c2) = (commit_of(1, vec![]), commit_of(2, vec![]));
+        let (_dir, mut io, k) = store_with(&[&c1, &c2]);
+        let mut floor = Registry::new();
+        put(&mut floor, 1, RefKind::Pin, k[0]);
+        let mut cur = Registry::new();
+        put(&mut cur, 1, RefKind::Pin, k[1]);
+        let (files, trees) = floor_roots(&cur, &floor, &mut io);
+        assert_eq!(files, k);
+        assert_eq!(trees, [1, 2].map(ObjectKey::example));
+    }
+
+    #[test]
+    fn gc_roots_with_floor_equal_to_the_registry_is_gc_roots() {
+        let (c1, c2) = (commit_of(1, vec![]), commit_of(2, vec![]));
+        let (_dir, mut io, k) = store_with(&[&c1, &c2]);
+        let mut reg = Registry::new();
+        put(&mut reg, 1, RefKind::Tag, k[0]);
+        put(&mut reg, 2, RefKind::Branch, k[1]);
+        let m = Some((&k[1], &ObjectKey::example(2)));
+        let plain = reg.gc_roots(m, &mut io).unwrap();
+        let floored = reg.gc_roots_with_floor(&reg.clone(), m, &mut io).unwrap();
+        assert_eq!((plain.file_roots, plain.meta_roots), (floored.file_roots, floored.meta_roots));
+    }
+
+    #[test]
+    fn gc_roots_with_floor_refuses_a_missing_target_in_either_part() {
+        let c1 = commit_of(1, vec![]);
+        let (_dir, mut io, k) = store_with(&[&c1]);
+        let mut good = Registry::new();
+        put(&mut good, 1, RefKind::Tag, k[0]);
+        let mut bad_reg = Registry::new();
+        put(&mut bad_reg, 2, RefKind::Tag, ObjectKey::example(777));
+        // Missing in the floor part.
+        let e = good.gc_roots_with_floor(&bad_reg, None, &mut io).unwrap_err();
+        assert!(matches!(&e, RegistryError::MissingCommit { id, .. } if *id == RefId([2; 16])), "{e}");
+        // Missing in the current part.
+        let e = bad_reg.gc_roots_with_floor(&good, None, &mut io).unwrap_err();
+        assert!(matches!(&e, RegistryError::MissingCommit { id, .. } if *id == RefId([2; 16])), "{e}");
     }
 
     #[test]
