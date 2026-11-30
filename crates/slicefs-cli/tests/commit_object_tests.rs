@@ -46,3 +46,37 @@ fn a_commit_after_seed_and_load_names_the_seed_commit_as_parent() {
     assert_eq!(c.parents, vec![seed_commit]);
     assert_eq!(c.tree, head.root);
 }
+
+#[test]
+fn a_bad_checkpoint_refuses_the_load() {
+    use metadata::registry::RefId;
+    use metadata::segment::{RootState, SegmentEntry, SegmentWriter};
+
+    let store = TempDir::new().unwrap();
+    let source = TempDir::new().unwrap();
+    std::fs::write(source.path().join("a.txt"), b"alpha").unwrap();
+    seed::run_seed(store.path(), source.path(), None).unwrap();
+
+    // Replace the seed's segment by one whose registry checkpoint is damaged.
+    let segs = store.path().join("segments");
+    let head = scan_store(&segs).unwrap().head.unwrap();
+    let path = segs.join("segment-000001.seg");
+    std::fs::remove_file(&path).unwrap();
+    let mut w = SegmentWriter::new(&path, 1).unwrap();
+    let bad = RootState { owner: RefId::NIL, commit: head.commit, root: head.root, registry: vec![9] };
+    w.write_entry(&SegmentEntry::RootUpdate(bad)).unwrap();
+    w.close().unwrap();
+
+    let listing = |dir: &std::path::Path| {
+        let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        v.sort();
+        v
+    };
+    let before = listing(&segs);
+    let err = match mount::load_store(store.path(), WalConfig::PerOp, None) {
+        Ok(_) => panic!("a damaged checkpoint must refuse the load"),
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("registry checkpoint"), "{err}");
+    assert_eq!(listing(&segs), before, "segments/ is unchanged");
+}

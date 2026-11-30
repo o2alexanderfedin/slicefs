@@ -43,7 +43,7 @@ pub(crate) const SNAPSHOT_NAME_LEN: usize = SNAPSHOT_CREATED_AT + 8;
 pub(crate) const SNAPSHOT_MIN: usize = SNAPSHOT_NAME_LEN + 4;
 use thiserror::Error;
 
-use crate::registry::RefId;
+use crate::registry::{RefId, Registry};
 use crate::snapshot::SnapshotEntry;
 
 /// Errors returned by segment-level operations.
@@ -51,6 +51,10 @@ use crate::snapshot::SnapshotEntry;
 pub enum SegmentError {
     #[error("segment I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// A record that the log must hold does not decode. A reader refuses the
+    /// store; it never skips the record.
+    #[error("corrupt store: {0}")]
+    Corrupt(String),
 }
 
 /// Load all segment files from `segments_dir`, replay them, and return the last
@@ -113,6 +117,8 @@ pub struct Head {
 pub struct StoreState {
     /// The last `RootUpdate`, if any.
     pub head: Option<Head>,
+    /// The registry of the last `RootUpdate` (empty before any).
+    pub registry: Registry,
     /// The last record of each snapshot version.
     pub snapshots: Vec<SnapshotEntry>,
     /// Where the write log is.
@@ -126,6 +132,7 @@ pub struct StoreState {
 /// (#106). [`WriteLog::records`] is pass 2.
 pub fn scan_store(segments_dir: &Path) -> Result<StoreState, SegmentError> {
     let mut head: Option<Head> = None;
+    let mut registry = Registry::new();
     let mut snapshots = Vec::new();
     let mut spans: Vec<LogSpan> = Vec::new();
     let mut ops = 0usize;
@@ -138,6 +145,7 @@ pub fn scan_store(segments_dir: &Path) -> Result<StoreState, SegmentError> {
     let mut broken = false;
     for path in segment_paths(segments_dir)? {
         let mut reader = SegmentReader::open(&path)?;
+        let seg_name = path.display().to_string();
         let id = reader.segment_id();
         let (pos, seq) = reader.cursor();
         spans.push(LogSpan { path, pos, seq, end_seq: seq });
@@ -151,6 +159,14 @@ pub fn scan_store(segments_dir: &Path) -> Result<StoreState, SegmentError> {
             }
             match entry {
                 SegmentEntry::RootUpdate(state) => {
+                    // Every RootUpdate holds the whole registry, so the last
+                    // one replaces it. A checkpoint that does not decode
+                    // refuses the store: GC would free what a ref keeps.
+                    registry = Registry::decode_checkpoint(&state.registry).map_err(|e| {
+                        SegmentError::Corrupt(format!(
+                            "the registry checkpoint in {seg_name} does not decode: {e}"
+                        ))
+                    })?;
                     head = Some(Head { owner: state.owner, commit: state.commit, root: state.root });
                     root_seg = Some(id);
                     broken = false;
@@ -196,7 +212,7 @@ pub fn scan_store(segments_dir: &Path) -> Result<StoreState, SegmentError> {
         spans.last_mut().expect("span of this segment").end_seq = end;
     }
     spans.retain(|s| s.end_seq > s.seq);
-    Ok(StoreState { head, snapshots: last_per_version(snapshots), log: WriteLog { spans, ops } })
+    Ok(StoreState { head, registry, snapshots: last_per_version(snapshots), log: WriteLog { spans, ops } })
 }
 
 /// Where the write log is, from pass 1 ([`scan_store_with_log`]).
@@ -455,7 +471,7 @@ pub(crate) const ROOT_STATE_HEAD: usize = 1 + 16 + KEY_BYTES + KEY_BYTES + 4;
 /// The payload of a `RootUpdate` record (type 0x02, version 2): the head of
 /// the store. `commit` is the head commit object; `root` is the tree root of
 /// that commit (a reader checks that they agree). `registry` is the
-/// checkpoint of the ref registry (empty until the registry exists).
+/// checkpoint of the ref registry (`Registry::encode_checkpoint`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootState {
     pub owner: RefId,
@@ -468,7 +484,7 @@ impl RootState {
     /// The state of a store with no refs. The registry field is the empty
     /// checkpoint; callers do not build it themselves.
     pub fn empty_registry(owner: RefId, commit: ObjectKey, root: ObjectKey) -> Self {
-        RootState { owner, commit, root, registry: Vec::new() }
+        RootState { owner, commit, root, registry: Registry::new().encode_checkpoint() }
     }
 
     /// The payload bytes.

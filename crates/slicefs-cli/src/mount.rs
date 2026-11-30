@@ -153,7 +153,7 @@ pub fn load_store_with(
     // Restore snapshot list from segment replay, and the head commit. The
     // head commit object is not read here: nothing reads a parent yet.
     meta.set_snapshots(state.snapshots);
-    meta.attach_refs(RefsInit { owner: head.owner, head: Some((head.commit, head.root)) });
+    meta.attach_refs(RefsInit { owner: head.owner, head: Some((head.commit, head.root)), registry: state.registry });
 
     // Step 6: Create WAL and attach to store.
     // Determine next segment_id from existing segments.
@@ -219,7 +219,7 @@ pub fn load_store_read_only_with(
     let mut meta = DictMetadataStore::load_from_root(io.clone(), &root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
     meta.set_snapshots(state.snapshots);
-    meta.attach_refs(RefsInit { owner: head.owner, head: Some((head.commit, head.root)) });
+    meta.attach_refs(RefsInit { owner: head.owner, head: Some((head.commit, head.root)), registry: state.registry });
     Ok((meta, io))
 }
 

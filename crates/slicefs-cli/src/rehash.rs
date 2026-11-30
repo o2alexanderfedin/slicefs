@@ -53,6 +53,7 @@ use chunk_store::{hasher_by_name, ObjectHasher};
 use metadata::rehash::{rehash_roots, Mode, RehashError, RehashOptions, RootSet, Stats};
 use metadata::commit::{write_commit, Commit};
 use metadata::segment::{remove_switch_tmps, scan_store, segment_file_count, write_switch_segment, Head, RootState};
+use metadata::registry::Registry;
 use metadata::store_io::NodeWriter;
 
 use crate::content::{self, REHASH_TMP_DIR};
@@ -183,7 +184,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     // Steps 3 to 7. An error that is not a test-hook stop (a crash leaves
     // its files) removes the temp files of the run, best effort: the error
     // of the run is the one returned.
-    let r = rewrite_and_switch(args, target, &old, &head, tree_salt, &segs, progress);
+    let r = rewrite_and_switch(args, target, &old, &head, state.registry, tree_salt, progress);
     if let Err(e) = &r
         && !e.is::<HookStop>()
     {
@@ -207,11 +208,13 @@ fn rewrite_and_switch(
     target: &'static dyn ObjectHasher,
     old: &RootSet,
     head: &Head,
+    mut registry: Registry,
     tree_salt: Option<[u8; 32]>,
-    segs: &Path,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, Error> {
     let store = args.store;
+    let segs = store.join("segments");
+    let segs = segs.as_path();
     // Step 3: the rewrite (the open removes a stale `rehash-tmp`).
     remove_switch_tmps(segs)?;
     let cs = content::open_with_hasher(store, target)?;
@@ -245,9 +248,11 @@ fn rewrite_and_switch(
         let mut w = NodeWriter::new(Arc::clone(&cs));
         let key = write_commit(&mut w, &commit);
         w.result().map_err(|e| before_switch(format!("commit object write failed: {e}")))?;
-        RootState::empty_registry(head.owner, key, new.current)
+        // The refs that named the old head commit name the new one.
+        registry.remap_targets(|k| (*k == head.commit).then_some(key));
+        RootState { owner: head.owner, commit: key, root: new.current, registry: registry.encode_checkpoint() }
     } else {
-        RootState::empty_registry(head.owner, head.commit, head.root)
+        RootState { owner: head.owner, commit: head.commit, root: head.root, registry: registry.encode_checkpoint() }
     };
     hook(args, Step::Rewritten)?;
     cs.sync().map_err(before_switch)?;

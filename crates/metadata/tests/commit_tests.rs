@@ -4,10 +4,12 @@
 use std::sync::{Arc, Mutex};
 
 use metadata::commit::read_commit;
-use metadata::segment::scan_store;
+use metadata::registry::{RefEntry, RefId, RefKind, Registry};
+use metadata::segment::{scan_store, RootState, SegmentEntry, SegmentWriter};
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::{NodeReader, StoreIo};
 use metadata::wal::{create_wal, WalConfig};
+use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 use tempfile::TempDir;
 
@@ -97,7 +99,7 @@ fn a_reload_keeps_the_parent_chain() {
     let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
     let meta = DictMetadataStore::load_from_root(Arc::clone(&io), &old_root).unwrap();
     meta.test_set_clock(CLOCK + 5);
-    meta.attach_refs(RefsInit { owner: metadata::registry::RefId::NIL, head: Some((old_head, old_root)) });
+    meta.attach_refs(RefsInit { owner: RefId::NIL, head: Some((old_head, old_root)), registry: Registry::new() });
     assert_eq!(meta.head_commit(), Some(old_head));
     change(&meta, "b");
     let root = meta.commit().unwrap();
@@ -175,4 +177,69 @@ fn a_change_after_an_unchanged_commit_links_to_it() {
     assert_ne!(third, first);
     let c = read_commit(&mut reader(&meta), &third).unwrap();
     assert_eq!(c.parents, vec![first]);
+}
+
+/// A registry with one tag.
+fn one_tag() -> Registry {
+    let mut r = Registry::new();
+    r.apply_put(RefEntry {
+        id: RefId::new_v7(CLOCK * 1000, [7; 10]),
+        kind: RefKind::Tag,
+        target: ObjectKey::example(77),
+        created_at: CLOCK,
+        parent: None,
+        props: [("name".to_owned(), "v1".to_owned())].into(),
+    });
+    r
+}
+
+#[test]
+fn the_registry_survives_a_commit_and_a_reload() {
+    let dir = TempDir::new().unwrap();
+    let registry = one_tag();
+    {
+        let meta = store(&dir, WalConfig::PerOp);
+        meta.attach_refs(RefsInit { owner: RefId::NIL, head: None, registry: registry.clone() });
+        change(&meta, "a");
+        meta.commit().unwrap();
+        assert_eq!(scan_store(&segments(&dir)).unwrap().registry, registry);
+        // A second commit rotates the log again: the registry is in the new seed.
+        change(&meta, "b");
+        meta.commit().unwrap();
+        assert_eq!(scan_store(&segments(&dir)).unwrap().registry, registry);
+        meta.shutdown_wal().unwrap();
+    }
+    // A reload attaches what the scan found; the next commit keeps it.
+    let state = scan_store(&segments(&dir)).unwrap();
+    let head = state.head.unwrap();
+    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+    let meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
+    meta.attach_refs(RefsInit { owner: head.owner, head: Some((head.commit, head.root)), registry: state.registry });
+    let wal = create_wal(WalConfig::PerOp, dir.path(), 9).unwrap();
+    let mut meta = meta;
+    meta.set_wal(wal);
+    change(&meta, "c");
+    meta.commit().unwrap();
+    meta.shutdown_wal().unwrap();
+    assert_eq!(scan_store(&segments(&dir)).unwrap().registry, registry);
+}
+
+#[test]
+fn a_bad_checkpoint_fails_the_scan() {
+    let dir = TempDir::new().unwrap();
+    let segs = segments(&dir);
+    std::fs::create_dir_all(&segs).unwrap();
+    let path = segs.join("segment-000001.seg");
+    let mut w = SegmentWriter::new(&path, 1).unwrap();
+    let state = RootState {
+        owner: RefId::NIL,
+        commit: ObjectKey::example(1),
+        root: ObjectKey::example(2),
+        registry: vec![9],
+    };
+    w.write_entry(&SegmentEntry::RootUpdate(state)).unwrap();
+    w.close().unwrap();
+    let err = scan_store(&segs).unwrap_err().to_string();
+    assert!(err.contains("segment-000001.seg"), "names the segment: {err}");
+    assert!(err.contains("registry checkpoint"), "says what failed: {err}");
 }

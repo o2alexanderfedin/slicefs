@@ -55,7 +55,7 @@ use chunk_store::ChunkStore;
 use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, MetadataStore};
 
 use crate::commit::{Commit, write_commit};
-use crate::registry::RefId;
+use crate::registry::{RefId, Registry};
 use crate::segment::RootState;
 use crate::snapshot::SnapshotEntry;
 use crate::store_io::StoreIo;
@@ -364,19 +364,24 @@ struct RefState {
     owner: RefId,
     node_id: [u8; 16],
     head: Option<(ObjectKey, ObjectKey)>,
+    /// The refs of the store; every `RootUpdate` carries a checkpoint of it.
+    /// Empty when detached.
+    registry: Registry,
 }
 
 impl RefState {
     fn detached() -> Self {
-        RefState { owner: RefId::NIL, node_id: [0; 16], head: None }
+        RefState { owner: RefId::NIL, node_id: [0; 16], head: None, registry: Registry::new() }
     }
 }
 
 /// What `DictMetadataStore::attach_refs` sets: the ref that owns the store
-/// and its head, as `(commit key, tree key)`. Later plans add fields.
+/// and its head, as `(commit key, tree key)`, and the registry that the
+/// last `RootUpdate` held.
 pub struct RefsInit {
     pub owner: RefId,
     pub head: Option<(ObjectKey, ObjectKey)>,
+    pub registry: Registry,
 }
 
 impl DictMetadataStore {
@@ -1363,7 +1368,10 @@ impl DictMetadataStore {
         // Log the root only now, after all nodes are durable (crash-safe
         // ordering): a crash before it leaves the last root plus the log.
         if let Some(wal) = &p.wal {
-            let state = RootState::empty_registry(owner, commit_key, root_digest);
+            // The registry goes into every seed: a commit deletes the older
+            // segments, and with them the older checkpoints.
+            let registry = self.refs.lock().registry.encode_checkpoint();
+            let state = RootState { owner, commit: commit_key, root: root_digest, registry };
             let mut seed = vec![WalEntry::RootUpdate(state.clone())];
             for s in &p.snapshots {
                 seed.push(WalEntry::Snapshot { version: s.version, root: s.root, created_at: s.created_at, name: s.name.clone() });
@@ -1527,7 +1535,7 @@ impl DictMetadataStore {
         let _serial = self.commit_lock.lock();
         // A commit object for the new head, durable before the record that
         // names it.
-        let (owner, commit) = {
+        let (owner, commit, registry) = {
             let r = self.refs.lock();
             let commit = Commit {
                 tree: root,
@@ -1536,13 +1544,13 @@ impl DictMetadataStore {
                 node: r.node_id,
                 message: None,
             };
-            (r.owner, commit)
+            (r.owner, commit, r.registry.encode_checkpoint())
         };
         let mut w = NodeWriter::new(Arc::clone(&self.cs));
         let commit_key = write_commit(&mut w, &commit);
         w.result().map_err(|e| MetaError::Corrupted(format!("commit: node write failed: {e}")))?;
         self.cs.sync().map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
-        let state = RootState::empty_registry(owner, commit_key, root);
+        let state = RootState { owner, commit: commit_key, root, registry };
         *self.last_root.lock() = Some(root);
         self.log_wal_entry(&WalEntry::RootUpdate(state.clone()));
         self.rotate_wal(state);
@@ -1573,6 +1581,7 @@ impl DictMetadataStore {
         let mut r = self.refs.lock();
         r.owner = init.owner;
         r.head = init.head;
+        r.registry = init.registry;
     }
 
     /// Set the clock of the commit time to `unix_secs` (0: the system

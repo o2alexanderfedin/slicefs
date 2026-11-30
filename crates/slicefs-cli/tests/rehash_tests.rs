@@ -889,3 +889,45 @@ fn verify_a_damaged_object_stops_before_the_switch() {
     let e = refused(&store, "sha256", true);
     assert!(e.contains("file content") && has_cause(&e), "{e}");
 }
+
+/// A ref that names the head commit names the new head commit after a
+/// rehash, and the ref stays in the checkpoint (REG-02).
+#[test]
+fn a_rehash_moves_a_ref_to_the_new_head_commit() {
+    use metadata::registry::{RefEntry, RefId, RefKind, Registry};
+    use metadata::segment::{scan_store, RootState, SegmentEntry, SegmentWriter};
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.bin"), data(1, 50 << 10)).unwrap();
+    let store = dir.path().join("store");
+    run_seed(&store, &src, None).unwrap();
+
+    // Rewrite the seed's segment with a registry that has one tag on the head.
+    let segs = store.join("segments");
+    let head = scan_store(&segs).unwrap().head.unwrap();
+    let id = RefId::new_v7(1_700_000_000_000, [3; 10]);
+    let mut registry = Registry::new();
+    registry.apply_put(RefEntry {
+        id,
+        kind: RefKind::Tag,
+        target: head.commit,
+        created_at: 1_700_000_000,
+        parent: None,
+        props: BTreeMap::new(),
+    });
+    let path = segs.join("segment-000001.seg");
+    std::fs::remove_file(&path).unwrap();
+    let mut w = SegmentWriter::new(&path, 1).unwrap();
+    let state = RootState { owner: head.owner, commit: head.commit, root: head.root, registry: registry.encode_checkpoint() };
+    w.write_entry(&SegmentEntry::RootUpdate(state)).unwrap();
+    w.close().unwrap();
+
+    rehash(&store, "sha256", false);
+    let after = scan_store(&segs).unwrap();
+    let new_head = after.head.unwrap();
+    assert_ne!(new_head.commit, head.commit);
+    assert_eq!(after.registry.len(), 1);
+    assert_eq!(after.registry.get(&id).unwrap().target, new_head.commit);
+}

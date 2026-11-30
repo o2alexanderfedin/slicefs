@@ -267,7 +267,9 @@ pub fn run_snapshot_delete(store_path: &Path, version_or_name: &str) -> Result<(
         }
     };
 
-    let mut seed = vec![WalEntry::RootUpdate(RootState::empty_registry(head.owner, head.commit, head.root))];
+    // The seed keeps the registry: this record replaces the older ones.
+    let registry = state.registry.encode_checkpoint();
+    let mut seed = vec![WalEntry::RootUpdate(RootState { owner: head.owner, commit: head.commit, root: head.root, registry })];
     for s in snapshots.iter().filter(|s| s.version != target.version) {
         seed.push(WalEntry::Snapshot { version: s.version, root: s.root, created_at: s.created_at, name: s.name.clone() });
     }
