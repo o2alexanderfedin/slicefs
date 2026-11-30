@@ -373,6 +373,29 @@ pub enum RootCmd {
         #[arg(long, value_enum, default_value_t = CloneKind::Branch)]
         kind: CloneKind,
     },
+
+    /// Delete a ref and print its last commit.
+    ///
+    /// A ref that a mount holds is refused. The default branch and the last
+    /// branch need `--force`. The command frees no object: the next GC does,
+    /// or `--gc` runs a GC on the store now (it needs an empty write log). A
+    /// delete of the owner branch of the head also needs an empty write log:
+    /// mount the store once, so the log is replayed, then try again. The
+    /// store must not be mounted.
+    Delete {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The ref to delete: a full ID, a name, or an ID prefix of at least
+        /// 6 hex digits.
+        #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: String,
+        /// Delete the default branch or the last branch.
+        #[arg(long)]
+        force: bool,
+        /// Run an offline GC on the store after the delete.
+        #[arg(long)]
+        gc: bool,
+    },
 }
 
 /// The kind of ref that `root clone --kind` makes.
@@ -810,6 +833,21 @@ mod tests {
         }
         Cli::try_parse_from(["slicefs", "root", "clone", "S", "SRC", "--kind", "pin"]).expect_err("a clone is a branch or a tag");
         Cli::try_parse_from(["slicefs", "root", "clone", "S"]).expect_err("a source is required");
+    }
+
+    #[test]
+    fn test_root_delete_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "delete", "S", "R"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Delete { store, target, force, gc } } => {
+                assert_eq!((store, target.as_str(), force, gc), (PathBuf::from("S"), "R", false, false));
+            }
+            _ => panic!("expected Root Delete"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "delete", "S", "-x", "--force", "--gc"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Delete { target, force, gc, .. } } => assert_eq!((target.as_str(), force, gc), ("-x", true, true)),
+            _ => panic!("expected Root Delete"),
+        }
+        Cli::try_parse_from(["slicefs", "root", "delete", "S"]).expect_err("a ref is required");
     }
 
     #[test]

@@ -296,10 +296,7 @@ pub(crate) struct Offline {
     pub(crate) meta: DictMetadataStore,
     pub(crate) io: Arc<Mutex<StoreIo>>,
     pub(crate) node_id: [u8; 16],
-    #[allow(dead_code, reason = "read by the changing commands of the plans that follow (33-02 only creates)")]
-    pub(crate) owner: RefId,
     /// `(commit, root)` of the head at the open.
-    #[allow(dead_code, reason = "read by the changing commands of the plans that follow (33-02 only creates)")]
     pub(crate) head: (ObjectKey, ObjectKey),
     /// True when the scan found no write-log record after the last root.
     pub(crate) log_is_empty: bool,
@@ -325,7 +322,7 @@ pub(crate) fn open_offline(store: &Path, _lock: &StoreLock, state: &StoreState) 
     // ref record, which lands in it, survives a power loss.
     File::open(&segs_dir)?.sync_all()?;
     meta.set_wal(wal);
-    Ok(Offline { meta, io, node_id, owner: head.owner, head: (head.commit, head.root), log_is_empty: state.log.is_empty() })
+    Ok(Offline { meta, io, node_id, head: (head.commit, head.root), log_is_empty: state.log.is_empty() })
 }
 
 impl Offline {
@@ -347,6 +344,16 @@ impl Offline {
         self.close_with(Ok(()))
     }
 
+    /// Make the store a detached one: owner NIL, with the head and the
+    /// registry it has now. No I/O. The next commit (with an unchanged tree)
+    /// writes a `RootUpdate` with owner NIL, and the head commit stays. A
+    /// delete of the owner ref needs this: the owner ref cannot be deleted
+    /// while the store is attached to it, and `check_head` accepts a head with
+    /// owner NIL.
+    fn detach_owner(&self) {
+        self.meta.attach_refs(RefsInit { owner: RefId::NIL, node_id: self.node_id, head: Some(self.head), registry: self.meta.registry() });
+    }
+
     /// Close the write log, then the chunk store; then report `first`, else
     /// the first close error. Both closes run even after an earlier error.
     fn close_with(self, first: Result<(), String>) -> Result<(), Box<dyn Error>> {
@@ -362,11 +369,8 @@ impl Offline {
 
 /// What a command sees before it changes anything (see [`with_offline_store`]).
 pub(crate) struct View<'a> {
-    #[allow(dead_code, reason = "read by the changing commands of the plans that follow (33-02 only creates)")]
     pub registry: &'a Registry,
-    #[allow(dead_code, reason = "read by the changing commands of the plans that follow (33-02 only creates)")]
     pub owner: RefId,
-    #[allow(dead_code, reason = "read by the changing commands of the plans that follow (33-02 only creates)")]
     pub log_is_empty: bool,
     pub now: Now,
 }
@@ -588,6 +592,118 @@ fn run_clone(store: &Path, source: &str, name: Option<&str>, kind: CloneKind, js
     Ok(())
 }
 
+// ── root delete ───────────────────────────────────────────────────────────────
+
+/// What `decide` of `root delete` hands to `act`.
+struct DeletePlan {
+    entry: RefEntry,
+    is_default: bool,
+    is_owner: bool,
+}
+
+/// The JSON of `root delete`.
+#[derive(Serialize)]
+struct Deleted {
+    deleted: String,
+    last_commit: String,
+    gc: Option<String>,
+}
+
+/// ROOT-05: delete the ref that `sel` names and print its last commit. The
+/// command frees no object: the next GC does, or `--gc` runs one on the open
+/// store after the delete.
+///
+/// The order is chosen so that every crash state scans, lists and can be
+/// repaired (research OQ1). Each step is durable before the next one:
+///
+/// 1. the root lock of the ref (a held lock is a mount: refused, nothing is
+///    written);
+/// 2. for the owner ref: a commit with owner NIL (the head commit stays);
+///    `check_head` accepts that head at every later step;
+/// 3. for the default: the ref without its `default` property (a store with
+///    no default branch is a valid store, a mount of it names the repair);
+/// 4. the removal record (`del_ref`), then the lock file is removed.
+///
+/// The owner delete and `--gc` need an empty write log: a commit installs a
+/// new root and deletes every older segment, and a log that a crash left
+/// must be replayed by a mount first. Both are refused before anything is
+/// written.
+fn run_delete(store: &Path, sel: &str, force: bool, gc: bool, json: bool) -> Result<(), Box<dyn Error>> {
+    let (entry, gc_line) = with_offline_store(
+        store,
+        |view| {
+            let entry = view.registry.resolve(sel, |_| true)?.clone();
+            let id = entry.id;
+            let is_default = view.registry.default_ref() == Some(id);
+            let is_last_branch = entry.kind == RefKind::Branch && view.registry.iter().filter(|e| e.kind == RefKind::Branch).count() == 1;
+            let is_owner = id == view.owner;
+            if (is_default || is_last_branch) && !force {
+                let what = match (is_default, is_last_branch) {
+                    (true, true) => "the default branch and the last branch",
+                    (true, false) => "the default branch",
+                    _ => "the last branch",
+                };
+                return Err(format!("ref {id} is {what}; add --force to delete it").into());
+            }
+            if is_owner && !view.log_is_empty {
+                return Err(format!(
+                    "ref {id} is the branch that the store head belongs to, and the store has a write log that a crash left; mount the store once so the log is replayed, then retry"
+                )
+                .into());
+            }
+            if gc && !view.log_is_empty {
+                return Err("--gc is refused: the store has a write log that a crash left; mount the store once so the log is replayed, then retry".into());
+            }
+            // A held lock is a mount. This look writes nothing; `act` takes
+            // the lock itself, so a mount that starts now is still refused.
+            if RootLock::is_held(store, &id) {
+                return Err(format!("ref {id} is mounted; unmount it first").into());
+            }
+            Ok(DeletePlan { entry, is_default, is_owner })
+        },
+        |off, plan| {
+            let id = plan.entry.id;
+            let lock = RootLock::try_acquire(store, &id, false)?.ok_or_else(|| format!("ref {id} is mounted; unmount it first"))?;
+            if plan.is_owner {
+                off.detach_owner();
+                MetadataStore::commit(&off.meta).map_err(|e| format!("commit failed: {e}"))?;
+            }
+            if plan.is_default {
+                let mut cleared = plan.entry.clone();
+                cleared.props.remove(PROP_DEFAULT);
+                off.meta.put_ref(cleared)?;
+            }
+            off.meta.del_ref(&id)?;
+            lock.remove();
+            let gc_line = if gc {
+                MetadataStore::commit(&off.meta).map_err(|e| format!("commit failed: {e}"))?;
+                // The ref is gone and committed by now: a GC error names it and its
+                // last commit, so the command does not hide what it did.
+                let after = |e: String| format!("deleted {id}; last commit {}; but the GC failed: {e}", plan.entry.target.to_hex());
+                let roots = off.meta.gc_roots().map_err(|e| after(format!("GC refused: {e}")))?;
+                let cs = Arc::clone(off.io.lock().unwrap().store());
+                Some(crate::gc::stats_line(&crate::gc::gc_on_open_store(&cs, &roots, false).map_err(|e| after(e.to_string()))?))
+            } else {
+                None
+            };
+            Ok((plan.entry, gc_line))
+        },
+    )?;
+    if json {
+        let row = Deleted { deleted: entry.id.to_string(), last_commit: entry.target.to_hex(), gc: gc_line };
+        println!("{}", serde_json::to_string(&row)?);
+    } else {
+        match entry.props.get("name") {
+            Some(n) => println!("deleted {} ({}); last commit {}", entry.id, printable(n), entry.target.to_hex()),
+            None => println!("deleted {}; last commit {}", entry.id, entry.target.to_hex()),
+        }
+        if let Some(line) = gc_line {
+            println!("GC: {line}");
+        }
+    }
+    Ok(())
+}
+
 // ── Commands ──────────────────────────────────────────────────────────────────
 
 /// Run one `slicefs root` command.
@@ -597,6 +713,7 @@ pub fn run_root(cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
         RootCmd::Set { store, target, key, value } => run_set(&store, &target, &key, value.as_deref(), json),
         RootCmd::Unset { store, target, key } => run_unset(&store, &target, &key, json),
         RootCmd::Clone { store, source, name, kind } => run_clone(&store, &source, name.as_deref(), kind, json),
+        RootCmd::Delete { store, target, force, gc } => run_delete(&store, &target, force, gc, json),
         RootCmd::List { store, kind } => {
             let state = read_registry(&store)?;
             let kind = kind.map(|k| k.kind());

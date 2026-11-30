@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 33
 current_phase_name: Offline root and pin commands
-current_plan: 6
+current_plan: 7
 status: executing
-stopped_at: Completed 33-05-PLAN.md
-last_updated: "2026-11-30T22:45:44.300Z"
+stopped_at: Completed 33-06-PLAN.md
+last_updated: "2026-11-30T23:26:49.131Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 32 complete, transitioned to Phase 33
-state_head: f211c9c81d81e2899385691e962c441f9422580f
+state_head: 69884f0ecb1a79a49582cd4b3b660eae7c068d6f
 progress:
   total_phases: 6
   completed_phases: 2
   total_plans: 26
-  completed_plans: 20
+  completed_plans: 21
   percent: 33
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 33 of 36 (Offline root and pin commands)
-Current Plan: 6
+Current Plan: 7
 Total Plans in Phase: 11
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 32 complete, transitioned to Phase 33
@@ -59,6 +59,7 @@ Progress: [███░░░░░░░] 33% (0 of 6 phases)
 | Phase 33 P03 | 90min | 2 tasks | 4 files |
 | Phase 33 P04 | ~1h | 2 tasks | 4 files |
 | Phase 33 P05 | ~1h | 2 tasks | 4 files |
+| Phase 33 P06 | ~3h | 2 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -77,6 +78,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 33]: [33-02] Offline commit spike passed; an offline commit leaves a root segment and a Cut-only segment (2 files), and commits only when the write log is empty
 - [Phase 33]: [33-03] default and expires are reserved properties; CHECKPOINT_VERSION 2 carries a high-water time that only rises, also at the commit store-back
 - [Phase 33]: [33-05] root set refuses expires and unset removes it; unset of a missing key is an error; a clone copies no property; duplicate names are not refused (a selector reports them as ambiguous)
+- [Phase 33]: [33-06] root delete order: root lock, owner NIL commit, default cleared, RefDel, then optional commit and GC; --gc and owner delete refused with a pending write log
+- [Phase 33]: [33-06] A mount refuses a store that has refs and no default branch (check_default in both loaders); a store with no refs mounts as before
 
 ### Pending Todos
 
@@ -136,8 +139,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-30T22:45:44.012Z
-Stopped at: Completed 33-05-PLAN.md
+Last session: 2026-11-30T23:26:48.828Z
+Stopped at: Completed 33-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
