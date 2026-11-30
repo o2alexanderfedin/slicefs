@@ -3,7 +3,6 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
@@ -97,12 +96,22 @@ fn next_segment(store: &Path) -> u64 {
 /// close. The IDs come from one millisecond, so they share a long prefix.
 /// The library does not check names.
 fn plant(store: &Path, refs: &[(u8, RefKind, &str)]) -> Vec<RefId> {
+    let refs: Vec<_> = refs.iter().map(|&(n, kind, name)| (n, kind, name, Vec::new())).collect();
+    plant_props(store, &refs)
+}
+
+/// A ref to plant: byte for the ID, kind, name, more properties.
+type PlantedRef<'a> = (u8, RefKind, &'a str, Vec<(&'a str, &'a str)>);
+
+/// Like `plant`, with more properties on each ref.
+fn plant_props(store: &Path, refs: &[PlantedRef]) -> Vec<RefId> {
     let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
     let mut meta = common::load_attached(store, io.clone());
     meta.set_wal(create_wal(WalConfig::PerOp, store, next_segment(store)).unwrap());
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
     let mut ids = Vec::new();
-    for &(n, kind, name) in refs {
+    for (n, kind, name, extra) in refs {
+        let (n, kind) = (*n, *kind);
         let id = RefId::new_v7(1_700_000_000_000, [n; 10]);
         let entry = RefEntry {
             id,
@@ -110,7 +119,7 @@ fn plant(store: &Path, refs: &[(u8, RefKind, &str)]) -> Vec<RefId> {
             target: fs.meta().head_commit().unwrap(),
             created_at: 1_700_000_000,
             parent: None,
-            props: BTreeMap::from([("name".to_owned(), name.to_owned())]),
+            props: std::iter::once(("name", *name)).chain(extra.iter().copied()).map(|(k, v)| (k.to_owned(), v.to_owned())).collect(),
         };
         fs.meta().put_ref(entry).unwrap();
         ids.push(id);
@@ -223,6 +232,40 @@ fn list_escapes_control_chars_in_text() {
 
     let v = list_json(&store);
     assert!(v["refs"].as_array().unwrap().iter().any(|r| r["name"] == name), "{v}");
+}
+
+/// ROOT-02: the reserved properties `default` and `expires` have their own
+/// columns (FLAGS, EXPIRES), so the PROPS column must not repeat them. `name`
+/// is the NAME column. Other properties show as `key=value`.
+#[test]
+fn list_text_props_column_leaves_out_the_reserved_properties() {
+    let (_dir, store, main) = seeded();
+    // The seeded default branch: `default` is in FLAGS, nothing is left for PROPS.
+    let v = list_json(&store);
+    assert!(v["refs"][0]["props"].get("default").is_some(), "the seeded branch holds the reserved property: {v}");
+    let out = slicefs(&["root".as_ref(), "list".as_ref(), store.as_os_str()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut lines = text.lines();
+    let header = lines.next().unwrap();
+    assert_eq!(header.split_whitespace().rev().take(2).collect::<Vec<_>>(), ["PROPS", "FLAGS"], "{header}");
+    let row = lines.next().unwrap();
+    assert!(row.starts_with(&main.hex()[..6]) && lines.next().is_none(), "{text}");
+    assert_eq!(row.split_whitespace().last(), Some("-"), "PROPS is empty: {row}");
+    assert_eq!(row.split_whitespace().rev().take(2).collect::<Vec<_>>(), ["-", "default"], "default in FLAGS, - in PROPS: {row}");
+    assert!(!text.contains("default="), "{text}");
+
+    // A ref with `expires` and one free property: EXPIRES shows the time,
+    // PROPS shows only the free property.
+    plant_props(&store, &[(5, RefKind::Pin, "p5", vec![("expires", "1800000000"), ("k", "v")])]);
+    let out = slicefs(&["root".as_ref(), "list".as_ref(), store.as_os_str()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let row = text.lines().find(|l| l.contains("p5")).unwrap();
+    assert!(row.contains("2027-01-15T08:00:00Z"), "EXPIRES column: {row}");
+    assert_eq!(row.split_whitespace().rev().take(2).collect::<Vec<_>>(), ["k=v", "-"], "PROPS k=v, FLAGS -: {row}");
+    assert!(!text.contains("expires="), "{text}");
+    assert!(!text.contains("default="), "{text}");
 }
 
 /// `slicefs root create <store> <extra...>`.
