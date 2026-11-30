@@ -2,21 +2,21 @@
 gsd_state_version: "1.0"
 milestone: v2.4
 milestone_name: Commits and refs
-current_phase: 32
-current_phase_name: GC hardening and registry scale
-current_plan: 5
-status: executing
-stopped_at: Completed 32-05-PLAN.md
-last_updated: "2026-11-30T16:43:27.702Z"
+current_phase: 33
+current_phase_name: Offline root and pin commands
+current_plan: Not started
+status: planning
+stopped_at: Phase 32 complete, ready to plan Phase 33
+last_updated: "2026-11-30T17:49:12.590Z"
 last_activity: 2026-11-30
-last_activity_desc: Completed 32-01 (raw-hash ref refused during a GC)
-state_head: 0906beee5f0c318a4b0a26c167d9fb554d1f9720
+last_activity_desc: Phase 32 complete, transitioned to Phase 33
+state_head: 344890c4670907334c66bd27ddf1c050271a14f1
 progress:
   total_phases: 6
-  completed_phases: 1
+  completed_phases: 2
   total_plans: 15
   completed_plans: 15
-  percent: 17
+  percent: 33
 ---
 
 # Project State
@@ -30,13 +30,13 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 32 of 36 (GC hardening and registry scale)
-Current Plan: 5
+Phase: 33 of 36 (Offline root and pin commands)
+Current Plan: Not started
 Total Plans in Phase: 5
-Status: Executing (plan 32-01 done; GC-02 stays open until 32-02 and 32-03)
-Last activity: 2026-11-30 — Completed 32-01 (raw-hash ref refused during a GC)
+Status: Ready to plan
+Last activity: 2026-11-30 — Phase 32 complete, transitioned to Phase 33
 
-Progress: [██░░░░░░░░] 17% (0 of 6 phases)
+Progress: [███░░░░░░░] 33% (0 of 6 phases)
 
 ## Performance Metrics
 
@@ -128,7 +128,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-11-30T16:43:27.526Z
-Stopped at: Completed 32-05-PLAN.md
+Stopped at: Phase 32 complete, ready to plan Phase 33
 Resume file: None
 
 ## Operator Next Steps
