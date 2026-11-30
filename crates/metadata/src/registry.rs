@@ -739,6 +739,125 @@ impl Registry {
     }
 }
 
+/// Most candidate lines that an `Ambiguous` error prints.
+const MAX_CANDIDATE_LINES: usize = 20;
+
+/// Why a ref selector did not give one ref (REG-04, D16).
+#[derive(Debug, Error)]
+pub enum SelectorError {
+    #[error("no ref matches \"{}\"", escape_ctl(.sel))]
+    NotFound { sel: String },
+    #[error("\"{}\" is too short: an ID prefix needs at least 6 hex digits", escape_ctl(.sel))]
+    TooShort { sel: String },
+    /// More than one ref matches. `candidates` holds every match: ID, kind
+    /// and name; the text lists at most 20 of them.
+    #[error("{}", ambiguous_text(.sel, .candidates))]
+    Ambiguous { sel: String, candidates: Vec<(RefId, RefKind, Option<String>)> },
+    /// One ref matches, but of a kind that the command does not take.
+    #[error("ref {id}{} is a {}; this command does not take that kind", wrong_kind_name(.name), .kind.name())]
+    WrongKind { id: RefId, kind: RefKind, name: Option<String> },
+}
+
+/// `text` with every control character as an escape (a stored name can
+/// predate a rule, and the selector is the user's own text).
+fn escape_ctl(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn wrong_kind_name(name: &Option<String>) -> String {
+    name.as_deref().map_or_else(String::new, |n| format!(" \"{}\"", escape_ctl(n)))
+}
+
+fn ambiguous_text(sel: &str, candidates: &[(RefId, RefKind, Option<String>)]) -> String {
+    let mut text = format!("\"{}\" is ambiguous; it matches:", escape_ctl(sel));
+    for (id, kind, name) in candidates.iter().take(MAX_CANDIDATE_LINES) {
+        let name = name.as_deref().map_or_else(|| "-".to_owned(), escape_ctl);
+        text.push_str(&format!("\n  {id}  {}  {name}", kind.name()));
+    }
+    if candidates.len() > MAX_CANDIDATE_LINES {
+        text.push_str(&format!("\n  and {} more", candidates.len() - MAX_CANDIDATE_LINES));
+    }
+    text
+}
+
+/// The candidate line data of one entry.
+fn candidate(e: &RefEntry) -> (RefId, RefKind, Option<String>) {
+    (e.id, e.kind, e.props.get("name").cloned())
+}
+
+impl Registry {
+    /// The one ref that `sel` names, among the kinds that `accept` takes
+    /// (REG-04, D16). The order is fixed:
+    ///
+    /// 1. a full ID (hyphenated or 32 hex digits): that ref, or `NotFound`,
+    ///    or `WrongKind`;
+    /// 2. an exact `name` among the accepted kinds: one ref, or `Ambiguous`
+    ///    (names may repeat); a name that only an unaccepted kind holds is
+    ///    `WrongKind`;
+    /// 3. a prefix of the ID of at least 6 hex digits (hyphens ignored):
+    ///    one ref, or `Ambiguous`, or `WrongKind`; fewer digits are
+    ///    `TooShort`.
+    ///
+    /// A name is tried before a prefix, so a ref named `deadbeef` is found
+    /// by that name. A prefix names an ID, whatever the kind, so step 3
+    /// matches over all kinds: an ID prefix that a pin shares with a branch
+    /// must show as ambiguous, not pick the branch silently.
+    ///
+    /// Every step is one linear pass (at most `MAX_REFS` refs) and builds
+    /// the hex text of an ID only inside its loop; nothing is kept.
+    pub fn resolve(&self, sel: &str, accept: impl Fn(RefKind) -> bool) -> Result<&RefEntry, SelectorError> {
+        let wrong = |e: &RefEntry| SelectorError::WrongKind { id: e.id, kind: e.kind, name: e.props.get("name").cloned() };
+        // 1. A full ID.
+        if let Some(id) = RefId::parse(sel) {
+            return match self.get(&id) {
+                Some(e) if accept(e.kind) => Ok(e),
+                Some(e) => Err(wrong(e)),
+                None => Err(SelectorError::NotFound { sel: sel.to_owned() }),
+            };
+        }
+        // 2. An exact name.
+        let mut taken: Vec<&RefEntry> = Vec::new();
+        let mut other: Option<&RefEntry> = None;
+        for e in self.iter().filter(|e| e.props.get("name").is_some_and(|n| n == sel)) {
+            if accept(e.kind) {
+                taken.push(e);
+            } else if other.is_none() {
+                other = Some(e);
+            }
+        }
+        match (taken.as_slice(), other) {
+            ([e], _) => return Ok(e),
+            ([_, ..], _) => return Err(SelectorError::Ambiguous { sel: sel.to_owned(), candidates: taken.into_iter().map(candidate).collect() }),
+            ([], Some(e)) => return Err(wrong(e)),
+            ([], None) => {}
+        }
+        // 3. A unique prefix of the ID.
+        let digits: String = sel.chars().filter(|&c| c != '-').collect();
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SelectorError::NotFound { sel: sel.to_owned() });
+        }
+        if digits.len() < 6 {
+            return Err(SelectorError::TooShort { sel: sel.to_owned() });
+        }
+        let digits = digits.to_ascii_lowercase();
+        let hits: Vec<&RefEntry> = self.iter().filter(|e| e.id.hex().starts_with(&digits)).collect();
+        match hits.as_slice() {
+            [] => Err(SelectorError::NotFound { sel: sel.to_owned() }),
+            [e] if accept(e.kind) => Ok(e),
+            [e] => Err(wrong(e)),
+            _ => Err(SelectorError::Ambiguous { sel: sel.to_owned(), candidates: hits.into_iter().map(candidate).collect() }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1422,5 +1541,165 @@ mod tests {
             prop_assert_eq!(r.default_ref().is_some(), r.iter().any(|e| e.props.contains_key(PROP_DEFAULT)));
             prop_assert_eq!(Registry::decode_checkpoint(&r.encode_checkpoint()).unwrap(), r);
         }
+    }
+
+    /// A ref whose ID starts with `lead` (the rest zero) and holds `name`.
+    fn at(lead: &[u8], kind: RefKind, name: Option<&str>) -> RefEntry {
+        let mut id = [0u8; 16];
+        id[..lead.len()].copy_from_slice(lead);
+        let mut e = RefEntry { id: RefId(id), ..entry(1, kind, false, 0) };
+        if let Some(n) = name {
+            e.props.insert("name".to_owned(), n.to_owned());
+        }
+        e
+    }
+
+    fn registry_of(entries: Vec<RefEntry>) -> Registry {
+        let mut r = Registry::new();
+        for e in entries {
+            r.apply_put(e);
+        }
+        r
+    }
+
+    fn branches(k: RefKind) -> bool {
+        k == RefKind::Branch
+    }
+
+    fn any_kind(_: RefKind) -> bool {
+        true
+    }
+
+    #[test]
+    fn resolve_full_id() {
+        let b = at(&[1, 2, 3], RefKind::Branch, Some("main"));
+        let p = at(&[9, 9, 9], RefKind::Pin, None);
+        let r = registry_of(vec![b.clone(), p.clone()]);
+        for text in [b.id.to_string(), b.id.hex(), b.id.hex().to_uppercase()] {
+            assert_eq!(r.resolve(&text, branches).unwrap().id, b.id, "{text}");
+        }
+        let missing = RefId([7; 16]);
+        assert!(matches!(r.resolve(&missing.to_string(), any_kind), Err(SelectorError::NotFound { .. })));
+        assert!(matches!(r.resolve(&missing.hex(), any_kind), Err(SelectorError::NotFound { .. })));
+        match r.resolve(&p.id.to_string(), branches) {
+            Err(SelectorError::WrongKind { id, kind, name }) => {
+                assert_eq!((id, kind, name), (p.id, RefKind::Pin, None));
+            }
+            other => panic!("a pin where only branches are taken: {other:?}"),
+        }
+        assert_eq!(r.resolve(&p.id.hex(), any_kind).unwrap().id, p.id);
+    }
+
+    #[test]
+    fn resolve_name_over_accepted_kinds() {
+        let r = registry_of(vec![
+            at(&[1], RefKind::Branch, Some("main")),
+            at(&[2], RefKind::Branch, Some("x")),
+            at(&[3], RefKind::Branch, Some("x")),
+            at(&[4], RefKind::Branch, Some("both")),
+            at(&[5], RefKind::Pin, Some("both")),
+            at(&[6], RefKind::Pin, Some("only-pin")),
+        ]);
+        assert_eq!(r.resolve("main", branches).unwrap().id.0[0], 1);
+        // Two accepted refs of one name: ambiguous, with both full IDs.
+        let err = r.resolve("x", branches).unwrap_err();
+        let SelectorError::Ambiguous { candidates, .. } = &err else { panic!("two branches named x: {err:?}") };
+        assert_eq!(candidates.len(), 2);
+        let text = err.to_string();
+        assert!(text.contains("ambiguous"), "{text}");
+        for c in candidates {
+            assert!(text.contains(&c.0.to_string()), "{text}");
+            assert_eq!(c.1, RefKind::Branch);
+            assert_eq!(c.2.as_deref(), Some("x"));
+        }
+        assert!(text.contains("branch  x"), "{text}");
+        // A branch and a pin of one name: the accepted kind wins.
+        assert_eq!(r.resolve("both", branches).unwrap().id.0[0], 4);
+        assert!(matches!(r.resolve("both", any_kind), Err(SelectorError::Ambiguous { .. })));
+        // A name that only a pin holds, when only branches are taken.
+        let err = r.resolve("only-pin", branches).unwrap_err();
+        assert!(matches!(err, SelectorError::WrongKind { kind: RefKind::Pin, .. }), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("is a pin") && text.contains("\"only-pin\""), "{text}");
+        assert!(matches!(r.resolve("nobody", branches), Err(SelectorError::NotFound { .. })));
+        assert!(matches!(r.resolve("", branches), Err(SelectorError::NotFound { .. })));
+        assert!(matches!(r.resolve("-", branches), Err(SelectorError::NotFound { .. })));
+    }
+
+    #[test]
+    fn resolve_name_before_prefix() {
+        let named = at(&[1], RefKind::Branch, Some("deadbeef01"));
+        let by_id = at(&[0xde, 0xad, 0xbe, 0xef, 0x01], RefKind::Branch, None);
+        let r = registry_of(vec![named.clone(), by_id.clone()]);
+        // The text is a name first, although it is also an ID prefix.
+        assert_eq!(r.resolve("deadbeef01", branches).unwrap().id, named.id);
+        // Not a name, so it is read as a prefix.
+        assert_eq!(r.resolve("deadbeef0", branches).unwrap().id, by_id.id);
+    }
+
+    #[test]
+    fn resolve_prefix_rules() {
+        let x = at(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab], RefKind::Branch, Some("x"));
+        let y = at(&[0x01, 0x23, 0x45, 0xff], RefKind::Branch, Some("y"));
+        let z = at(&[0xaa, 0xaa, 0xaa], RefKind::Pin, None);
+        let w = at(&[0xbb, 0xbb, 0xbb, 0x11], RefKind::Branch, None);
+        let v = at(&[0xbb, 0xbb, 0xbb, 0x22], RefKind::Pin, None);
+        let r = registry_of(vec![x.clone(), y, z.clone(), w, v]);
+        // Unique, also with hyphens, upper case, and across the first hyphen.
+        for sel in ["0123456789", "0123456789ab", "01234567-89ab", "01234567-89", "0123456789AB", "01234567-89AB"] {
+            assert_eq!(r.resolve(sel, branches).unwrap().id, x.id, "{sel}");
+        }
+        // Two IDs share the first 6 digits.
+        let err = r.resolve("012345", branches).unwrap_err();
+        assert!(matches!(&err, SelectorError::Ambiguous { candidates, .. } if candidates.len() == 2), "{err:?}");
+        // 5 digits are too short, whatever matches.
+        assert!(matches!(r.resolve("01234", branches), Err(SelectorError::TooShort { .. })));
+        assert!(matches!(r.resolve("0123-4", branches), Err(SelectorError::TooShort { .. })));
+        assert!(r.resolve("01234", branches).unwrap_err().to_string().contains("6 hex digits"));
+        // Nothing matches.
+        assert!(matches!(r.resolve("ffffff", branches), Err(SelectorError::NotFound { .. })));
+        assert!(matches!(r.resolve("0123456789abcdef0", branches), Err(SelectorError::NotFound { .. })));
+        // A prefix of a kind that is not taken.
+        let err = r.resolve("aaaaaa", branches).unwrap_err();
+        assert!(matches!(err, SelectorError::WrongKind { id, kind: RefKind::Pin, .. } if id == z.id), "{err:?}");
+        assert_eq!(r.resolve("aaaaaa", any_kind).unwrap().id, z.id);
+        // A prefix that a pin shares with a branch is ambiguous even when
+        // only branches are taken.
+        let err = r.resolve("bbbbbb", branches).unwrap_err();
+        let SelectorError::Ambiguous { candidates, .. } = &err else { panic!("bbbbbb: {err:?}") };
+        assert_eq!(candidates.iter().map(|c| c.1).collect::<Vec<_>>(), [RefKind::Branch, RefKind::Pin]);
+        // Text that is not hex and not a name.
+        assert!(matches!(r.resolve("012345z", branches), Err(SelectorError::NotFound { .. })));
+    }
+
+    #[test]
+    fn ambiguous_lists_candidates_and_caps_the_list() {
+        let entries: Vec<RefEntry> = (0..25u8).map(|n| at(&[0xcc, 0xcc, 0xcc, n], RefKind::Branch, (n == 0).then_some("first"))).collect();
+        let r = registry_of(entries);
+        let err = r.resolve("cccccc", branches).unwrap_err();
+        let SelectorError::Ambiguous { candidates, .. } = &err else { panic!("{err:?}") };
+        assert_eq!(candidates.len(), 25);
+        let text = err.to_string();
+        assert!(text.starts_with("\"cccccc\" is ambiguous; it matches:"), "{text}");
+        assert_eq!(text.lines().filter(|l| l.contains("branch")).count(), 20, "{text}");
+        assert!(text.ends_with("and 5 more"), "{text}");
+        // The 20 shown are the first 20 in ID order, the first one named.
+        assert!(text.contains("branch  first"), "{text}");
+        assert!(text.contains(&candidates[19].0.to_string()) && !text.contains(&candidates[20].0.to_string()), "{text}");
+        // 20 matches fit without the "more" line.
+        let r20 = registry_of((0..20u8).map(|n| at(&[0xcc, 0xcc, 0xcc, n], RefKind::Branch, None)).collect());
+        let text = r20.resolve("cccccc", branches).unwrap_err().to_string();
+        assert_eq!(text.lines().count(), 21, "{text}");
+        assert!(!text.contains("more"), "{text}");
+    }
+
+    #[test]
+    fn selector_errors_escape_control_characters() {
+        let r = registry_of(vec![at(&[1], RefKind::Pin, Some("a\nb\u{7}"))]);
+        let text = r.resolve("a\nb\u{7}", branches).unwrap_err().to_string();
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert!(text.contains("a\\nb\\u{7}"), "{text:?}");
+        let text = r.resolve("zz\tz", branches).unwrap_err().to_string();
+        assert!(!text.chars().any(char::is_control), "{text:?}");
     }
 }
