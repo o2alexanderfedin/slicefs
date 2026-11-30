@@ -13,6 +13,7 @@ use metadata::segment::{
 };
 use metadata::store::{CommitFault, DictMetadataStore, RefChangeError, RefsInit};
 use metadata::store_io::StoreIo;
+use metadata::testkit::BulkSpec;
 use metadata::wal::{create_wal, Lsn, WalConfig, WalEntry, WalError, WalStrategy};
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
@@ -260,9 +261,13 @@ fn change(meta: &DictMetadataStore, name: &str) {
 }
 
 /// A commit object in the store of `meta` for ref `n` (the same key for the
-/// same `n`): a ref target must be a commit.
+/// same `n`): a ref target must be a commit, and its state must be whole (the
+/// tree is a real, small, deterministic one: two calls give the same root).
 fn commit_for(meta: &DictMetadataStore, n: u8) -> ObjectKey {
-    let c = Commit { tree: ObjectKey::example(n as u32), parents: vec![], time: n as u64, node: [n; 16], message: None };
+    let spec = BulkSpec { files: 1, dirs: 1, xattr_every: 10, refcounts_per_file: 1 };
+    let tree = metadata::testkit::bulk_store(meta.io(), &spec).unwrap();
+    assert_eq!(tree, metadata::testkit::bulk_store(meta.io(), &spec).unwrap(), "the tree of a commit is deterministic");
+    let c = Commit { tree, parents: vec![], time: n as u64, node: [n; 16], message: None };
     write_commit(&mut *meta.io().lock().unwrap(), &c)
 }
 

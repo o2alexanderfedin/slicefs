@@ -1237,3 +1237,149 @@ fn crafted_trees_are_errors_in_range_count_visit() {
         assert_eq!(r.len(), 2);
     }
 }
+
+fn visit_ids(ctx: &Ctx, root: &chunk_store::ObjectId) -> Vec<(chunk_store::ObjectId, u8)> {
+    let mut got = Vec::new();
+    assert!(visit(ctx, root, &mut |v| {
+        got.push((v.id, v.level));
+        true
+    })
+    .unwrap());
+    got
+}
+
+#[test]
+fn visit_skipping_never_skipping_is_visit() {
+    for cfg in [Config::SMALL, Config::DEFAULT] {
+        let s = mem_store();
+        let ctx = Ctx::uncached(&s);
+        let (root, _) = build(&s, cfg, u64_entries(20_000, 3)).unwrap();
+        let mut got = Vec::new();
+        assert!(visit_skipping(&ctx, &root, &mut |_| false, &mut |v| {
+            got.push((v.id, v.level));
+            true
+        })
+        .unwrap());
+        assert_eq!(got, visit_ids(&ctx, &root));
+    }
+}
+
+#[test]
+fn visit_skipping_skips_a_subtree() {
+    let s = mem_store();
+    let ctx = Ctx::uncached(&s);
+    let (root, st) = build(&s, Config::SMALL, u64_entries(20_000, 3)).unwrap();
+    assert!(st.depth >= 3);
+    let all = visit_ids(&ctx, &root);
+    // The first level-1 node, and the IDs of its subtree (itself and its leaves).
+    let at = all.iter().position(|g| g.1 == 1).unwrap();
+    let mut sub = vec![all[at].0];
+    let mut i = at + 1;
+    while i < all.len() && all[i].1 == 0 {
+        sub.push(all[i].0);
+        i += 1;
+    }
+    assert!(sub.len() > 1);
+    let target = all[at].0;
+    let mut got = Vec::new();
+    let done = visit_skipping(&ctx, &root, &mut |id| *id == target, &mut |v| {
+        got.push((v.id, v.level));
+        true
+    })
+    .unwrap();
+    assert!(done);
+    let want: Vec<_> = all.iter().filter(|g| !sub.contains(&g.0)).cloned().collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn visit_skipping_never_loads_a_skipped_child() {
+    use crate::node::{encode_internal, encode_leaf, Child};
+    let s = mem_store();
+    let ctx = Ctx::uncached(&s);
+    let other = mem_store();
+    let entry = |k: &[u8], id, count| Child { last_key: k.to_vec(), id, count };
+    let a = s.put(&encode_leaf(&[(b"a".to_vec(), b"v".to_vec()), (b"m".to_vec(), b"v".to_vec())])).unwrap();
+    let missing_leaf = other.put(&encode_leaf(&[(b"z".to_vec(), b"v".to_vec()), (b"zz".to_vec(), b"v".to_vec())])).unwrap();
+    let first = s.put(&encode_internal(1, &[entry(b"m", a, 2)])).unwrap();
+    // An internal child that is not in the store.
+    let missing = other.put(&encode_internal(1, &[entry(b"zz", missing_leaf, 2)])).unwrap();
+    let root = s.put(&encode_internal(2, &[entry(b"m", first, 2), entry(b"zz", missing, 2)])).unwrap();
+    assert!(visit(&ctx, &root, &mut |_| true).is_err());
+    let mut got = Vec::new();
+    let done = visit_skipping(&ctx, &root, &mut |id| *id == missing, &mut |v| {
+        got.push(v.id);
+        true
+    })
+    .unwrap();
+    assert!(done);
+    assert_eq!(got, vec![root, first, a]);
+}
+
+#[test]
+fn visit_skipping_never_loads_a_skipped_leaf() {
+    use crate::node::{encode_internal, encode_leaf, Child};
+    let s = mem_store();
+    let ctx = Ctx::uncached(&s);
+    let other = mem_store();
+    let entry = |k: &[u8], id, count| Child { last_key: k.to_vec(), id, count };
+    let a = s.put(&encode_leaf(&[(b"a".to_vec(), b"v".to_vec()), (b"m".to_vec(), b"v".to_vec())])).unwrap();
+    let missing = other.put(&encode_leaf(&[(b"z".to_vec(), b"v".to_vec()), (b"zz".to_vec(), b"v".to_vec())])).unwrap();
+    let root = s.put(&encode_internal(1, &[entry(b"m", a, 2), entry(b"zz", missing, 2)])).unwrap();
+    assert!(visit(&ctx, &root, &mut |_| true).is_err());
+    let mut got = Vec::new();
+    let done = visit_skipping(&ctx, &root, &mut |id| *id == missing, &mut |v| {
+        got.push(v.id);
+        true
+    })
+    .unwrap();
+    assert!(done);
+    assert_eq!(got, vec![root, a]);
+}
+
+#[test]
+fn visit_skipping_can_skip_the_root() {
+    let s = mem_store();
+    let ctx = Ctx::uncached(&s);
+    let (root, _) = build(&s, Config::SMALL, u64_entries(500, 3)).unwrap();
+    let mut calls = 0;
+    assert!(visit_skipping(&ctx, &root, &mut |_| true, &mut |_| {
+        calls += 1;
+        true
+    })
+    .unwrap());
+    assert_eq!(calls, 0);
+    // A root that is not in the store is not loaded either.
+    let other = mem_store();
+    let (absent, _) = build(&other, Config::SMALL, u64_entries(7, 5)).unwrap();
+    assert!(visit(&ctx, &absent, &mut |_| true).is_err());
+    assert!(visit_skipping(&ctx, &absent, &mut |_| true, &mut |_| {
+        calls += 1;
+        true
+    })
+    .unwrap());
+    assert_eq!(calls, 0);
+    // A false from f still ends the walk.
+    let mut n = 0;
+    assert!(!visit_skipping(&ctx, &root, &mut |_| false, &mut |_| {
+        n += 1;
+        n < 2
+    })
+    .unwrap());
+    assert_eq!(n, 2);
+}
+
+#[test]
+fn visit_skipping_asks_before_loading_every_node() {
+    let s = mem_store();
+    let ctx = Ctx::uncached(&s);
+    let (root, _) = build(&s, Config::SMALL, u64_entries(20_000, 3)).unwrap();
+    let mut asked = Vec::new();
+    visit_skipping(&ctx, &root, &mut |id| {
+        asked.push(*id);
+        false
+    }, &mut |_| true)
+    .unwrap();
+    let all: Vec<_> = visit_ids(&ctx, &root).into_iter().map(|g| g.0).collect();
+    assert_eq!(asked, all);
+}

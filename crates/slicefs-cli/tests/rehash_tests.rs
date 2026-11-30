@@ -1038,7 +1038,7 @@ fn a_store_with_a_tag_rehashes_every_ref_to_sha256() {
     // is not a root any more, so it reads as pruned.
     let io = content::store_io_read_only(&store).unwrap();
     let mut reader = metadata::store_io::NodeReader(Arc::clone(io.store()));
-    for (_, (c, _)) in after.iter() {
+    for (c, _) in after.values() {
         for p in &c.parents {
             assert!(metadata::commit::read_commit(&mut reader, p).is_err(), "a parent is gone after the GC");
         }

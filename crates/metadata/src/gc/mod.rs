@@ -12,6 +12,7 @@
 //! - [`scrub_objects`]: the verify pass of `slicefs scrub`, on the walk of
 //!   the mark
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use chunk_store::{ChunkStore, ExactMark, GcPacer, NoPacer, ObjectId, ID_LEN};
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use slicefs_traits::metadata::MetaError;
 
-use crate::store::{for_each_referenced, for_each_referenced_lenient, referenced_estimate, Ref};
+use crate::store::{for_each_referenced, for_each_referenced_lenient, for_each_referenced_skipping, referenced_estimate, Ref};
 use crate::store_io::{to_id, NodeReader};
 
 /// The roots of a GC or a scrub (GC-01): one list of metadata roots (the tree
@@ -83,15 +84,74 @@ pub fn live_objects_exact_paced(
     Ok(done.then_some(live))
 }
 
+/// More keys that one more root adds to the sorter, in the estimate of the
+/// temp space ([`temp_keys`]), while the leaves of the largest root fit in
+/// the visited set ([`Seen`]). An estimate from the tree shape, not a
+/// measurement: a root that shares a state with another walks only its
+/// changed path, so the sorter gets about the entries of one changed
+/// manifest leaf per changed path (about 165 entries, two keys each), with
+/// slack.
+const EXTRA_ROOT_KEYS: u64 = 1 << 12;
+
+/// More keys that one more root adds when the leaves of the largest root do
+/// not fit in the visited set ([`SEEN_LEAVES`]): the leaves not in the set
+/// are read again, so a changed path costs the entries under its level-1
+/// node. In the manifest map that is about 145 leaves of about 165 entries,
+/// two keys each (`docs/design/store-format.md`, scale at 1B inodes); in the
+/// xattr map about the same leaves, at most one spilled value per entry.
+/// About 72,000 keys; with slack.
+const LEVEL1_ROOT_KEYS: u64 = 1 << 17;
+
+/// The leaves that the visited set of a mark holds at most: a quarter of
+/// its entries (see [`Seen::insert`]).
+const SEEN_LEAVES: u64 = (SEEN_CAP_BYTES / SEEN_ENTRY_BYTES / 4) as u64;
+
+/// Sorter keys of a root for each leaf of its five maps, rounded down (so
+/// the leaf count of the estimate is high). Measured: the 1,000,000-file
+/// state of `docs/research/ref-scale.md` has about 2.1M keys and 30,290
+/// objects, nearly all prolly nodes, so about 69 keys per leaf.
+const KEYS_PER_LEAF: u64 = 64;
+
+/// The keys that each root after the largest adds ([`temp_keys`]): its
+/// changed path when the leaves of the largest root (`largest` keys) fit in
+/// the visited set, else one level-1 subtree. The switch comes at about
+/// 4.2M keys, a store of about 2M files.
+fn extra_root_keys(largest: u64) -> u64 {
+    if largest / KEYS_PER_LEAF > SEEN_LEAVES {
+        LEVEL1_ROOT_KEYS
+    } else {
+        EXTRA_ROOT_KEYS
+    }
+}
+
+/// The keys the mark gives to its sorter, from the estimate of each root
+/// (`referenced_estimate`) and the number of file roots: the largest root
+/// whole, plus [`extra_root_keys`] for each other root, and never more than
+/// the sum of the estimates. Saturating.
+fn temp_keys(estimates: impl IntoIterator<Item = u64>, file_roots: u64) -> u64 {
+    let (mut sum, mut largest, mut roots) = (0u64, 0u64, 0u64);
+    for e in estimates {
+        sum = sum.saturating_add(e);
+        largest = largest.max(e);
+        roots += 1;
+    }
+    let shared = largest.saturating_add(extra_root_keys(largest).saturating_mul(roots.saturating_sub(1)));
+    file_roots.saturating_add(sum.min(shared))
+}
+
 /// Before the walk of a mark: error (an I/O error of kind `StorageFull`,
 /// nothing deleted) if the temp files of the mark may not fit on the file
 /// system of the store (`ChunkStore::gc_temp_space_check`). The estimate:
-/// the keys of each root (`referenced_estimate`) at `KEY_BYTES` each, twice
+/// the keys of the roots ([`temp_keys`]: the largest root whole and a fixed
+/// amount for each other root, because the visited set walks shared subtrees
+/// once; a larger amount past the leaves the set can hold) at `KEY_BYTES`
+/// each, twice
 /// (the last merge has its inputs and its output), and for a full GC
 /// (`exact`) the IDs of the exact mark at `ID_LEN` each, twice. A sort that
 /// fits in RAM (`ChunkStore::gc_sort_chunk_records`) needs nothing. The
-/// estimate can be low (a file with many extents); each write of a temp
-/// file checks the space again, so the mark stops before the disk is full.
+/// estimate can be low (a file with many extents, roots that share little);
+/// each write of a temp file checks the space again, so the mark stops
+/// before the disk is full.
 fn check_temp_space(
     cs: &Arc<ChunkStore>,
     meta_roots: &[ObjectKey],
@@ -99,10 +159,8 @@ fn check_temp_space(
     exact: bool,
 ) -> Result<(), MetaError> {
     let mut io = NodeReader(Arc::clone(cs));
-    let mut keys = file_roots.len() as u64;
-    for root in meta_roots {
-        keys = keys.saturating_add(referenced_estimate(&mut io, root)?);
-    }
+    let estimates = meta_roots.iter().map(|root| referenced_estimate(&mut io, root)).collect::<Result<Vec<_>, _>>()?;
+    let keys = temp_keys(estimates, file_roots.len() as u64);
     let ram = cs.gc_sort_chunk_records() as u64;
     let objects = cs.stats().objects;
     let mut need = 0u64;
@@ -124,6 +182,72 @@ fn tmp_err(e: chunk_store::Error) -> MetaError {
     }
 }
 
+/// The RAM of the visited set of one mark ([`Seen`]), total over the five
+/// maps, counted at [`SEEN_ENTRY_BYTES`] for each entry. At 1B files the
+/// internal nodes are about 150,000 and fit in the three quarters that
+/// leaves cannot take; the leaves fit only up to about 2M files
+/// ([`SEEN_LEAVES`]). Past that an extra root reads again the leaves under
+/// its changed level-1 nodes ([`LEVEL1_ROOT_KEYS`]).
+pub(crate) const SEEN_CAP_BYTES: usize = 16 << 20;
+
+/// What one entry of [`Seen`] is counted at: an `ObjectId` of `ID_LEN` bytes
+/// plus its hash-table slot and growth slack. The real cost is higher: a
+/// std `HashSet` of 33-byte IDs takes 34 bytes per bucket and up to twice
+/// the buckets of its entries, so a full set (most entries in one map) takes
+/// about 18 MiB, and up to about 27 MiB for a short time while a table grows
+/// (the old and the new table exist together). Still a fixed bound.
+const SEEN_ENTRY_BYTES: usize = 64;
+
+/// The visited set of one strict mark walk (GC-03): the prolly nodes
+/// (internal nodes and leaves) of each of the five maps that this call has
+/// loaded and walked, one set per map. Roots that share most of their trees
+/// then cost one walk plus their changed paths, not one walk each. A node
+/// that is in the set is skipped before it is loaded: the walk that put it
+/// there already gave the mark its node and every entry key.
+///
+/// It is exact (a hit is a node seen, never a guess) and bounded: it holds
+/// at most `max` entries, of which leaves hold at most a quarter, so leaves
+/// never crowd out internal nodes. Past a cap it stops inserting; a miss
+/// only walks the node again, so the marked set does not change and the
+/// cost degrades toward one walk per root. It grows on demand (nothing is
+/// reserved up front). Make one per mark call and drop it with the call;
+/// scrub never uses one.
+pub(crate) struct Seen {
+    maps: [HashSet<ObjectId>; 5],
+    len: usize,
+    leaves: usize,
+    max: usize,
+}
+
+impl Seen {
+    /// An empty set that holds at most `max` entries.
+    pub(crate) fn new(max: usize) -> Seen {
+        Seen { maps: Default::default(), len: 0, leaves: 0, max }
+    }
+
+    /// A set with the default cap of [`SEEN_CAP_BYTES`].
+    pub(crate) fn with_default_cap() -> Seen {
+        Seen::new(SEEN_CAP_BYTES / SEEN_ENTRY_BYTES)
+    }
+
+    /// Whether the node `id` of map `map` was visited.
+    pub(crate) fn contains(&self, map: usize, id: &ObjectId) -> bool {
+        self.maps[map].contains(id)
+    }
+
+    /// Records the node `id` of map `map` (a leaf if `leaf`), unless a cap
+    /// is reached.
+    pub(crate) fn insert(&mut self, map: usize, id: ObjectId, leaf: bool) {
+        if self.len >= self.max || (leaf && self.leaves >= self.max / 4) {
+            return;
+        }
+        if self.maps[map].insert(id) {
+            self.len += 1;
+            self.leaves += usize::from(leaf);
+        }
+    }
+}
+
 /// Keys of the walk of one root between two asks of the stop of the mark.
 const WALK_STOP_EVERY: u64 = 1 << 12;
 
@@ -138,6 +262,10 @@ const WALK_STOP_EVERY: u64 = 1 << 12;
 /// The nodes of the map trees (`Ref::Tree`) go to `add` at once: each is
 /// one object, and the read-back opens file values only (a tree node is
 /// not one). They bypass the sorter; the walk holds one path of each tree.
+///
+/// A prolly node that an earlier root's walk of the same call loaded is
+/// skipped (the [`Seen`] set, capped, exact): roots that share most of their
+/// trees cost one walk plus their changed paths, not one walk each.
 ///
 /// RAM does not grow with the file or root count (#207): every other key of
 /// the walk (each root can give the same keys again) goes to an external sorter
@@ -154,6 +282,20 @@ fn mark(
     pacer: &dyn GcPacer,
     add: &mut dyn FnMut(ObjectId) -> Result<(), MetaError>,
 ) -> Result<bool, MetaError> {
+    mark_with(cs, meta_roots, file_roots, stop, pacer, add, SEEN_CAP_BYTES / SEEN_ENTRY_BYTES)
+}
+
+/// [`mark`] with the cap of its visited set given in entries (tests).
+fn mark_with(
+    cs: &Arc<ChunkStore>,
+    meta_roots: &[ObjectKey],
+    file_roots: &[ObjectKey],
+    stop: &dyn Fn() -> bool,
+    pacer: &dyn GcPacer,
+    add: &mut dyn FnMut(ObjectId) -> Result<(), MetaError>,
+    seen_max: usize,
+) -> Result<bool, MetaError> {
+    let mut seen = Seen::new(seen_max);
     let mut keys = cs
         .gc_sorter::<KEY_BYTES>("keys")
         .map_err(tmp_err)?;
@@ -167,7 +309,7 @@ fn mark(
             return Ok(false);
         }
         let (mut n, mut stopped) = (0u64, false);
-        let walked = for_each_referenced(&mut io, root, &mut |r, k| {
+        let walked = for_each_referenced_skipping(&mut io, root, &mut seen, &mut |r, k| {
             n += 1;
             if n.is_multiple_of(WALK_STOP_EVERY) && stop() {
                 stopped = true;
@@ -207,6 +349,62 @@ fn mark(
         }
     }
     Ok(true)
+}
+
+/// The closure check of a raw-hash ref (protocol C step 3, phase 32): every
+/// object that a GC mark of `commit` would keep exists. That is the commit
+/// object, each node of the five map trees, each manifest, spilled value and
+/// content object, and each chunk those list (checked with
+/// `ChunkStore::contains`: a read of the leaf chunks is not needed and would
+/// not show a missing one). An error names the missing object and its value.
+/// A read I/O error stays `MetaError::Io` (the walk keeps it too); an index
+/// read error in `contains` still counts as missing.
+///
+/// It streams as the mark does: one path of nodes at a time, no list of keys,
+/// no sorter, so RAM does not grow with the state. It does not touch: no GC
+/// may run while its answer is trusted (`put_ref` rechecks `gc_state` under
+/// `commit_lock` before it publishes).
+pub(crate) fn verify_closure(cs: &Arc<ChunkStore>, commit: &ObjectKey, tree: &ObjectKey) -> Result<(), MetaError> {
+    check_value(cs, commit)?;
+    check_tree(cs, tree)
+}
+
+/// The walk of [`verify_closure`] on the root record `tree`.
+fn check_tree(cs: &Arc<ChunkStore>, tree: &ObjectKey) -> Result<(), MetaError> {
+    // A manifest or content key often repeats on the next entry.
+    let mut last: Option<ObjectKey> = None;
+    for_each_referenced(&mut NodeReader(Arc::clone(cs)), tree, &mut |r, k| match r {
+        // The walk loaded this node, so it exists.
+        Ref::Tree => Ok(()),
+        Ref::Node | Ref::Content => {
+            if last == Some(k) {
+                return Ok(());
+            }
+            check_value(cs, &k)?;
+            last = Some(k);
+            Ok(())
+        }
+    })
+}
+
+/// The objects of the file value `key` (its nodes and chunks) are all in the
+/// store.
+fn check_value(cs: &ChunkStore, key: &ObjectKey) -> Result<(), MetaError> {
+    let mut missing = None;
+    chunk_store::file::for_each_file_object(cs, to_id(key), |id| {
+        if missing.is_none() && !cs.contains(&id) {
+            missing = Some(id);
+        }
+    })
+    .map_err(|e| match e {
+        // A read I/O error (or a store wait timeout) is not a lost object.
+        chunk_store::Error::Io(e) => MetaError::Io(e),
+        e => MetaError::Corrupted(format!("object {}: {e}", key.to_hex())),
+    })?;
+    match missing {
+        Some(id) => Err(MetaError::Corrupted(format!("object {id:?} of value {} is missing", key.to_hex()))),
+        None => Ok(()),
+    }
 }
 
 /// The most parts of a partitioned GC: each part walks every root again,
@@ -257,7 +455,9 @@ pub fn partition_count(cs: &ChunkStore, ram: u64) -> Result<u32, String> {
 /// sort of the keys); a value of this part that the vector has marked
 /// already is not opened again (the vector is exact, so this skips only
 /// what was seen). A value of another part is opened for each root that
-/// has it. `Ok(None)` if `stop` was set first. The caller runs one whole GC
+/// has it. Each call keeps a [`Seen`] set, so a prolly node that an earlier
+/// root of the call walked is not walked again. `Ok(None)` if `stop` was
+/// set first. The caller runs one whole GC
 /// (`gc_begin`, the roots, this mark, `gc_finish`) for each part.
 pub fn live_objects_partition(
     cs: &Arc<ChunkStore>,
@@ -284,13 +484,14 @@ pub fn live_objects_partition(
         file(&mut live, k)?;
     }
     let mut io = NodeReader(Arc::clone(cs));
+    let mut seen = Seen::with_default_cap();
     for root in meta_roots {
         pacer.at_safe_point();
         if stop() {
             return Ok(None);
         }
         let (mut n, mut stopped) = (0u64, false);
-        let walked = for_each_referenced(&mut io, root, &mut |r, k| {
+        let walked = for_each_referenced_skipping(&mut io, root, &mut seen, &mut |r, k| {
             n += 1;
             if n.is_multiple_of(WALK_STOP_EVERY) && stop() {
                 stopped = true;
@@ -335,8 +536,10 @@ pub fn run_partitioned(
     run_partitioned_with(cs, parts, start, stop, mark_pacer, sweep_pacer)
 }
 
-/// [`run_partitioned`] with `parts` parts.
-fn run_partitioned_with(
+/// [`run_partitioned`] with `parts` parts. For tests that force 2 or more
+/// parts.
+#[doc(hidden)]
+pub fn run_partitioned_with(
     cs: &Arc<ChunkStore>,
     parts: u32,
     start: &mut GcStart<'_>,
@@ -648,7 +851,8 @@ mod tests {
         assert!(done);
         let vals = values(&cs, &roots, &[open_file]);
         let mut want: BTreeSet<ObjectId> = vals.iter().flat_map(|k| file_objects(&cs, to_id(k)).unwrap()).collect();
-        // The tree nodes of every root, added as they are walked (once per root).
+        // The tree nodes of every root, added as they are walked (the visited
+        // set skips a node that an earlier root walked, so each once).
         let mut io = NodeReader(Arc::clone(&cs));
         let trees: Vec<ObjectKey> = roots.iter().flat_map(|r| tree_nodes(&mut io, r).unwrap()).collect();
         want.extend(trees.iter().map(to_id));
@@ -657,7 +861,8 @@ mod tests {
         // Each distinct value once: one safe point per root and per value.
         assert_eq!(pacer.n.load(Ordering::Relaxed), roots.len() + vals.len());
         let per_value: usize = vals.iter().map(|k| file_objects(&cs, to_id(k)).unwrap().len()).sum();
-        assert_eq!(adds, (per_value + trees.len()) as u64, "no value is walked twice");
+        let distinct_trees = trees.iter().collect::<BTreeSet<_>>().len();
+        assert_eq!(adds, (per_value + distinct_trees) as u64, "no value is walked twice");
         assert_eq!(tmp_entries(dir.path()), 0, "the temp files are removed");
         // The public mark agrees.
         let exact = live_objects_exact(&cs, &roots, &[open_file], &stop).unwrap().unwrap();
@@ -968,6 +1173,164 @@ mod tests {
         }
         assert_eq!(counts, ScrubCounts { values: before.values, objects: before.objects - 1 });
         assert_eq!(tmp_entries(dir.path()), 0, "the temp files are removed");
+    }
+
+    /// A bulk store of 3,000 files, opened with the default sorter sizes,
+    /// and the roots of three states: the bulk root, then two commits that
+    /// each change one manifest (so the states share all but one path).
+    fn shared_states(dir: &std::path::Path) -> (Arc<ChunkStore>, Vec<ObjectKey>) {
+        use crate::testkit::{self, BulkSpec};
+        let io = Arc::new(Mutex::new(StoreIo::open(dir).unwrap()));
+        let spec = BulkSpec { files: 3_000, dirs: 30, xattr_every: 10, refcounts_per_file: 1 };
+        let r1 = testkit::bulk_store(&io, &spec).unwrap();
+        let cs = Arc::clone(io.lock().unwrap().store());
+        let store = DictMetadataStore::load_from_root(io, &r1).unwrap();
+        let mut roots = vec![r1];
+        for (i, v) in [(7u64, "second"), (2_900, "third")] {
+            let key = put_value(&cs, format!("file {i} {v}").as_bytes()).unwrap();
+            store.set_manifest(spec.file_ino(i), &[key]).unwrap();
+            roots.push(store.commit().unwrap());
+        }
+        (cs, roots)
+    }
+
+    /// The visited set only skips: at every cap (none, a few nodes, no leaf,
+    /// two leaves, the default) the mark gives the same objects, and the
+    /// default cap gives fewer `add` calls than none.
+    #[test]
+    fn the_visited_set_marks_the_same_objects_at_every_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cs, states) = shared_states(dir.path());
+        let roots = vec![states[0], states[1], states[2], states[0]];
+        let run = |cap: usize| {
+            let (mut got, mut adds) = (BTreeSet::new(), 0usize);
+            assert!(mark_with(&cs, &roots, &[], &|| false, &NoPacer, &mut |id| {
+                adds += 1;
+                got.insert(id);
+                Ok(())
+            }, cap)
+            .unwrap());
+            (got, adds)
+        };
+        let (want, adds_none) = run(0);
+        assert!(want.len() > 100);
+        for cap in [1, 2, 4, 8, SEEN_CAP_BYTES / SEEN_ENTRY_BYTES] {
+            let (got, adds) = run(cap);
+            assert_eq!(got, want, "cap {cap}");
+            assert!(adds <= adds_none, "cap {cap}: {adds} adds, {adds_none} with none");
+        }
+        let (_, adds_default) = run(SEEN_CAP_BYTES / SEEN_ENTRY_BYTES);
+        println!("add calls: {adds_none} with no visited set, {adds_default} with the default cap");
+        assert!(adds_default < adds_none, "{adds_default} adds with the default cap, {adds_none} with none");
+        // The mark equals the walk of the key lists of each root, too.
+        let mut listed: BTreeSet<ObjectId> = BTreeSet::new();
+        for r in &roots {
+            listed.extend(tree_nodes(&mut NodeReader(Arc::clone(&cs)), r).unwrap().iter().map(to_id));
+        }
+        assert!(listed.is_subset(&want));
+    }
+
+    /// Scrub never skips: damage in a node that two roots share is a `Walk`
+    /// find for each root, not for the first one only.
+    #[test]
+    fn scrub_reports_damage_under_a_shared_node_for_every_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cs, states) = shared_states(dir.path());
+        let (a, b) = (states[0], states[1]);
+        // The edit changes the manifest map only, so the last node of the walk
+        // (a node of the directory map) is the same object in both roots.
+        let nodes_a = tree_nodes(&mut NodeReader(Arc::clone(&cs)), &a).unwrap();
+        let nodes_b = tree_nodes(&mut NodeReader(Arc::clone(&cs)), &b).unwrap();
+        let shared = *nodes_a.last().unwrap();
+        assert_eq!(Some(&shared), nodes_b.last());
+        // It is a leaf of the directory map below an internal root, so a walk
+        // that skips shared nodes would reach it through the first root only.
+        let dir_root = {
+            let rec = crate::store_io::get_value(&cs, &a).unwrap();
+            let at = crate::store::root_rec::DIR_DATA;
+            to_id(&ObjectKey(rec[at..at + KEY_BYTES].try_into().unwrap()))
+        };
+        let ctx = prolly::Ctx::uncached(&cs);
+        assert!(prolly::height(&ctx, &dir_root).unwrap() >= 2, "the directory map has an internal root");
+        assert_ne!(to_id(&shared), dir_root);
+        let mut level = None;
+        prolly::visit(&ctx, &dir_root, &mut |v| {
+            if v.id == to_id(&shared) {
+                level = Some(v.level);
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(level, Some(0), "the damaged node is a leaf of the directory map");
+        damage_record(dir.path(), &to_id(&shared));
+        assert!(matches!(cs.read(&to_id(&shared)), Err(chunk_store::Error::Corrupt(_))));
+        let (_, finds) = scrub_all(&cs, &[a, b]);
+        let walk_keys: Vec<_> = finds.iter().filter_map(|f| if let ScrubFind::Walk { key, .. } = f { Some(*key) } else { None }).collect();
+        assert!(walk_keys.contains(&a), "a Walk find for the first root: {finds:?}");
+        assert!(walk_keys.contains(&b), "a Walk find for the second root: {finds:?}");
+    }
+
+    #[test]
+    fn temp_keys_of_one_root_is_the_file_roots_and_its_estimate() {
+        assert_eq!(temp_keys([1_000], 3), 1_003);
+        assert_eq!(temp_keys([], 5), 5);
+    }
+
+    #[test]
+    fn temp_keys_of_many_roots_is_the_largest_and_a_fixed_amount_for_each_other() {
+        assert_eq!(temp_keys(vec![2_100_000; 100], 0), 2_100_000 + 99 * EXTRA_ROOT_KEYS);
+        assert_eq!(temp_keys(vec![2_100_000; 10_000], 7), 7 + 2_100_000 + 9_999 * EXTRA_ROOT_KEYS);
+        // The largest root is the one counted whole.
+        assert_eq!(temp_keys([1_000_000, 2_100_000, 1_000_000], 0), 2_100_000 + 2 * EXTRA_ROOT_KEYS);
+        assert_eq!(temp_keys([10, 2_100_000, 20], 0), 2_100_030);
+    }
+
+    #[test]
+    fn temp_keys_is_never_more_than_the_sum() {
+        assert_eq!(temp_keys(vec![10; 100], 0), 1_000);
+        assert_eq!(temp_keys([EXTRA_ROOT_KEYS, 5], 0), EXTRA_ROOT_KEYS + 5);
+    }
+
+    /// Review WR-01: past the leaf quarter of the visited set (a store of
+    /// about 2M files), an extra root reads again the leaves under its
+    /// changed level-1 node of the manifest map (about 145 leaves of 165
+    /// entries, two keys each, `docs/design/store-format.md`) and of the
+    /// xattr map (at most one spilled value per entry). The estimate counts at
+    /// least that for each extra root, and never more than the sum.
+    #[test]
+    fn temp_keys_past_the_leaf_quota_counts_a_level_1_subtree_for_each_extra_root() {
+        let level1 = 145 * 165 * 2 + 145 * 165;
+        // About 20M files: 42M keys for the largest root.
+        let largest = 42_000_000u64;
+        let extra = temp_keys(vec![largest; 2_000], 0) - largest;
+        assert!(extra >= 1_999 * level1, "{extra} keys for 1,999 extra roots");
+        assert_eq!(temp_keys(vec![largest; 2], 0), largest + extra / 1_999);
+        // At about 1M files (2.1M keys) the leaves fit: the small amount.
+        assert_eq!(temp_keys(vec![2_100_000; 2], 0), 2_100_000 + EXTRA_ROOT_KEYS);
+        // Never more than the sum.
+        assert_eq!(temp_keys([largest, 5], 0), largest + 5);
+    }
+
+    /// Review IN-06: a read I/O error during the closure check of a raw-hash
+    /// ref is an I/O error (`put_ref` gives `RefChangeError::Store`), not
+    /// damaged data (`TargetUnresolved`, "not whole in the store").
+    #[test]
+    fn verify_closure_keeps_a_read_io_error_an_io_error() {
+        let mem = chunk_store::mem::MemIo::new();
+        let cs = Arc::new(ChunkStore::open_with(Arc::new(mem.clone()), Options::default()).unwrap());
+        let (roots, _) = build(&cs);
+        let root = roots[0];
+        verify_closure(&cs, &root, &root).expect("a whole state verifies");
+        mem.set_fail_reads(true);
+        let err = verify_closure(&cs, &root, &root).expect_err("a read fails");
+        mem.set_fail_reads(false);
+        assert!(matches!(err, MetaError::Io(_)), "{err:?}");
+    }
+
+    #[test]
+    fn temp_keys_saturates() {
+        assert_eq!(temp_keys([u64::MAX, u64::MAX, 1], u64::MAX), u64::MAX);
+        assert_eq!(temp_keys([u64::MAX - 1, 5], 0), u64::MAX);
     }
 
     /// A root that is not in the store: one `Walk` find with its key; the

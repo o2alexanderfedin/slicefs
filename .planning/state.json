@@ -11,7 +11,7 @@
     {
       "number": "32",
       "name": "GC hardening and registry scale",
-      "status": "pending"
+      "status": "complete"
     },
     {
       "number": "33",
@@ -36,8 +36,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step (plan phase 32)",
-    "reason": "Phase 2 of 6 — needs a plan"
+    "label": "Advance to the next step (plan phase 33)",
+    "reason": "Phase 3 of 6 — needs a plan"
   },
-  "updated_at": "2026-11-30T12:25:27.170Z"
+  "updated_at": "2026-11-30T17:49:12.624Z"
 }

@@ -375,6 +375,91 @@ fn a_ref_change_between_two_root_takes_of_one_run_is_not_hidden() {
     ));
 }
 
+/// Refs change while a GC runs: a tag is made (on a commit with a new file),
+/// the pin moves to the commit of the tag, and the temp ref goes. The head
+/// moves too (the new file is removed again). Returns the new tag and the
+/// expectation for the registry after the change: every ref of `fx.expect`
+/// but the temp ref, the pin on the files of the tag, and the new tag.
+fn churn_refs(fs: &SliceFsFilesystem, fx: &Fixture) -> (RefId, Expect) {
+    let made = ref_id(40);
+    let made_bytes = data(40, 300 << 10);
+    write_file(fs, "made.bin", &made_bytes);
+    fs.meta().commit_head().unwrap();
+    put_at_head(fs, made, RefKind::Tag, "made");
+    fs.simulate_unlink(1, "made.bin").unwrap();
+    fs.meta().commit_head().unwrap();
+
+    // The pin moves to a commit that a ref already names: the free path.
+    let registry = fs.meta().registry();
+    let tag_target = registry.get(&fx.tag).unwrap().target;
+    let pin = registry.get(&fx.pin).unwrap().clone();
+    fs.meta().put_ref(RefEntry { target: tag_target, ..pin }).unwrap();
+    assert!(fs.meta().del_ref(&ref_id(3)).unwrap(), "the temp ref goes");
+
+    let files = |id: RefId| fx.expect.iter().find(|(i, _)| *i == id).unwrap().1.clone();
+    let mut after: Expect = fx.expect.iter().filter(|(id, _)| *id != ref_id(3) && *id != fx.pin).cloned().collect();
+    after.push((fx.pin, files(fx.tag)));
+    after.push((made, vec![("seed.txt", b"seed bytes".to_vec()), ("last.txt", b"last bytes".to_vec()), ("made.bin", made_bytes)]));
+    (made, after)
+}
+
+/// Both ends of a run that changed refs: the refs that the registry had when
+/// the run began read back (the temp ref, the old pin target and the old
+/// head included), and so do the refs the registry holds after it, on the
+/// open store and then on the closed store read from disk.
+fn assert_run_lost_nothing(fs: SliceFsFilesystem, fx: &Fixture, captured: &Registry, after: &Expect) {
+    let cs = Arc::clone(fs.content());
+    assert_refs_intact(&cs, &fx.store, captured, &fx.expect);
+    assert_refs_intact(&cs, &fx.store, &fs.meta().registry(), after);
+    drop(cs);
+    close_fs(fs);
+    let cs = content::open_read_only(&fx.store).unwrap();
+    let registry = scan_store(&fx.store.join("segments")).unwrap().registry;
+    assert_eq!(registry.get(&ref_id(3)), None, "the temp ref is gone");
+    assert_refs_intact(&cs, &fx.store, &registry, after);
+}
+
+/// GC-02: refs made, moved and deleted between the start of an exact online
+/// GC and its mark lose nothing of the registry the start captured, nor of
+/// the registry after the run.
+#[test]
+fn refs_made_moved_and_deleted_during_an_online_gc_lose_nothing() {
+    let (fx, fs) = build();
+    let captured = fs.meta().registry();
+    let epoch = fs.meta().registry_epoch();
+    let (gc, boundary) = fs.gc_start().unwrap();
+    let (_made, after) = churn_refs(&fs, &fx);
+    fs.gc_content(&gc, boundary, &AtomicBool::new(false)).unwrap().expect("not stopped");
+    assert_eq!(fs.take_gc_roots_at().map(|(_, e)| e), Some(epoch), "the epoch of the capture, not of the end");
+    assert_run_lost_nothing(fs, &fx, &captured, &after);
+}
+
+/// GC-02: the same changes between the parts of a partitioned GC of 2 and of
+/// 3 parts. The first capture is the floor of the run: the deleted temp ref
+/// and the old pin target stay until the run ends, and the tag made between
+/// the parts (below the boundary of part 2) is rooted by the current registry.
+#[test]
+fn refs_made_moved_and_deleted_between_parts_lose_nothing() {
+    for parts in [2u32, 3] {
+        let (fx, fs) = build();
+        let captured = fs.meta().registry();
+        let epoch = fs.meta().registry_epoch();
+        let mut calls = 0;
+        let mut after = None;
+        let stop = AtomicBool::new(false);
+        let mut before_part = || {
+            calls += 1;
+            if calls == 2 {
+                after = Some(churn_refs(&fs, &fx).1);
+            }
+        };
+        fs.test_gc_partitioned(parts, &stop, &mut before_part).unwrap().expect("not stopped");
+        assert_eq!(calls, parts, "one start for each part");
+        assert_eq!(fs.take_gc_roots_at().map(|(_, e)| e), Some(epoch), "{parts} parts: the first capture is kept");
+        assert_run_lost_nothing(fs, &fx, &captured, &after.expect("the change ran between the parts"));
+    }
+}
+
 /// File name and size of everything under `dir`.
 fn listing(dir: &Path) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();

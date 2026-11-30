@@ -2402,13 +2402,23 @@ impl SliceFsFilesystem {
     /// `ChunkStore::gc_begin_full`: the objects put or read during the GC go
     /// to an exact set in temp files.
     pub fn gc_start(&self) -> Result<(metadata::gc::OnlineGc, u64), String> {
-        self.gc_start_with(true).map_err(|(_, e)| e)
+        self.gc_start_with(true, &mut None).map_err(|(_, e)| e)
     }
 
     /// [`SliceFsFilesystem::gc_start`]; `exact` false: `ChunkStore::gc_begin`
     /// (a partitioned GC, no temp files). The error says (`true`) when the
     /// start failed for a full disk.
-    fn gc_start_with(&self, exact: bool) -> Result<(metadata::gc::OnlineGc, u64), (bool, String)> {
+    ///
+    /// `floor` is the registry copy of the first start of the run (GC-02):
+    /// this start fills it if it is empty, and roots it plus the registry and
+    /// the head copied now. A ref deleted during the run keeps its objects
+    /// until the run ends, and a ref or a head commit made between two parts
+    /// is rooted by the current copy.
+    fn gc_start_with(
+        &self,
+        exact: bool,
+        floor: &mut Option<metadata::registry::Registry>,
+    ) -> Result<(metadata::gc::OnlineGc, u64), (bool, String)> {
         if !Arc::ptr_eq(&self.io, self.meta.io()) {
             return Err((false, "file system and metadata do not share one StoreIo".into()));
         }
@@ -2450,21 +2460,30 @@ impl SliceFsFilesystem {
             self.meta.flush_wal().map_err(|e| e.to_string())?;
             Ok(root)
         });
+        // The registry, the head and the epoch are copied here: after
+        // `commit_cut` (it takes `commit_lock`, so every `put_ref` that passed
+        // its GC recheck before `gc_begin*` is in this copy) and inside the
+        // gate hold. Only the copy is made under the gate; the commit objects
+        // are read after it is dropped (up to 16,384 reads must not block
+        // every request).
+        let committed = committed.map(|_| self.meta.gc_capture());
         drop(gate);
-        if let Err(e) = committed {
-            self.content.gc_abort();
-            return Err((false, format!("GC start: commit failed: {e}")));
-        }
+        let capture = match committed {
+            Ok(capture) => capture,
+            Err(e) => {
+                self.content.gc_abort();
+                return Err((false, format!("GC start: commit failed: {e}")));
+            }
+        };
         // The roots come from the registry and the head, nowhere else
         // (GC-01). A registry commit that cannot be read stops the GC.
-        let roots = match self.meta.gc_roots_at() {
-            Ok((r, at)) => {
-                // The first take of a run is kept: a run can take roots
-                // again (the partitioned fallback), and a change between
-                // two takes must still count as a change.
-                self.gc_roots_at.lock().get_or_insert(at);
-                r
-            }
+        let floor_reg = floor.get_or_insert_with(|| capture.registry.clone());
+        // The first take of a run is kept: a run can take roots again (the
+        // partitioned fallback), and a change between two takes must still
+        // count as a change.
+        self.gc_roots_at.lock().get_or_insert((capture.head.map(|(_, t)| t), capture.epoch));
+        let roots = match self.meta.gc_roots_from(floor_reg, &capture) {
+            Ok(r) => r,
             Err(e) => {
                 self.content.gc_abort();
                 return Err((false, format!("GC start: registry roots: {e}")));
@@ -2495,18 +2514,52 @@ impl SliceFsFilesystem {
         mark_pacer: &dyn chunk_store::GcPacer,
         sweep_pacer: &dyn chunk_store::GcPacer,
     ) -> Result<Option<chunk_store::GcStats>, String> {
-        match self.gc_exact_paced(full, stop, mark_pacer, sweep_pacer) {
+        let mut floor = None;
+        match self.gc_exact_paced(full, &mut floor, stop, mark_pacer, sweep_pacer) {
             Err((true, e)) => {
                 tracing::warn!("GC: {e}; no room for the temp files of the exact mark, so a partitioned GC runs");
-                let mut start = || {
-                    let (gc, boundary) = self.gc_start_with(false).map_err(|(_, e)| e)?;
-                    let (meta, files) = gc.into_roots();
-                    Ok((meta, files, boundary))
-                };
-                metadata::gc::run_partitioned(&self.content, &mut start, stop, mark_pacer, sweep_pacer)
+                self.gc_partitioned(None, &mut floor, &mut || {}, stop, mark_pacer, sweep_pacer)
             }
             r => r.map_err(|(_, e)| e),
         }
+    }
+
+    /// The partitioned GC of [`SliceFsFilesystem::gc_online_paced`]: `parts`
+    /// parts (`None`: as many as the store needs), each with its own start
+    /// under the gate and each rooting `floor` plus the current registry and
+    /// head. `before_part` runs before each start (a test hook).
+    fn gc_partitioned(
+        &self,
+        parts: Option<u32>,
+        floor: &mut Option<metadata::registry::Registry>,
+        before_part: &mut dyn FnMut(),
+        stop: &std::sync::atomic::AtomicBool,
+        mark_pacer: &dyn chunk_store::GcPacer,
+        sweep_pacer: &dyn chunk_store::GcPacer,
+    ) -> Result<Option<chunk_store::GcStats>, String> {
+        let mut start = || {
+            before_part();
+            let (gc, boundary) = self.gc_start_with(false, floor).map_err(|(_, e)| e)?;
+            let (meta, files) = gc.into_roots();
+            Ok((meta, files, boundary))
+        };
+        match parts {
+            None => metadata::gc::run_partitioned(&self.content, &mut start, stop, mark_pacer, sweep_pacer),
+            Some(n) => metadata::gc::run_partitioned_with(&self.content, n, &mut start, stop, mark_pacer, sweep_pacer),
+        }
+    }
+
+    /// A partitioned GC of `parts` parts with `before_part` called before
+    /// each part (and so before the first), for tests that make ref changes
+    /// between parts.
+    #[doc(hidden)]
+    pub fn test_gc_partitioned(
+        &self,
+        parts: u32,
+        stop: &std::sync::atomic::AtomicBool,
+        before_part: &mut dyn FnMut(),
+    ) -> Result<Option<chunk_store::GcStats>, String> {
+        self.gc_partitioned(Some(parts), &mut None, before_part, stop, &chunk_store::NoPacer, &chunk_store::NoPacer)
     }
 
     /// The exact GC of [`SliceFsFilesystem::gc_online_paced`]. The error
@@ -2515,11 +2568,12 @@ impl SliceFsFilesystem {
     fn gc_exact_paced(
         &self,
         full: bool,
+        floor: &mut Option<metadata::registry::Registry>,
         stop: &std::sync::atomic::AtomicBool,
         mark_pacer: &dyn chunk_store::GcPacer,
         sweep_pacer: &dyn chunk_store::GcPacer,
     ) -> Result<Option<chunk_store::GcStats>, (bool, String)> {
-        let (gc, boundary) = self.gc_start_with(true)?;
+        let (gc, boundary) = self.gc_start_with(true, floor)?;
         let cs = &self.content;
         let r = gc.live_exact_paced(stop, mark_pacer).map(|m| {
             m.map(|ids| {

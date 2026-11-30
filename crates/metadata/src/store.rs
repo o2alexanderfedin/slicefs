@@ -37,8 +37,9 @@
 //!   keys of the directory for a scan; the tree reads and the reads of the
 //!   scanned entries run with no lock held.
 //!   The test flush hook and the unit-test read hook of a tree (`pmap`,
-//!   `Rank::Store`) are leaves: each is cloned or taken out and called with
-//!   no tree lock held.
+//!   `Rank::Store`) and the ref verify hook (`ref_verify_hook`) are leaves:
+//!   each is cloned or taken out and called with no tree lock held (the
+//!   verify hook, with no store lock at all).
 //!   The commit stats lock (`last_stats`, `Rank::Store`, untimed) is a leaf: it
 //!   is set once at the end of a successful commit and cloned by
 //!   `last_commit_stats`; no other store-rank lock and no I/O runs under it.
@@ -352,6 +353,18 @@ pub struct DictMetadataStore {
     refs: sync::Mutex<RefState>,
     /// Test clock for the commit time, in Unix seconds (0: system time).
     clock_override: AtomicU64,
+    /// Test hook of a raw-hash `put_ref`, between the closure verify and the
+    /// publish (`test_set_ref_verify_hook`). A leaf lock: the hook is cloned
+    /// out and called with no lock held.
+    ref_verify_hook: sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+/// A copy of the registry, the head and the registry epoch, taken under one
+/// `refs` lock hold (see [`DictMetadataStore::gc_capture`]).
+pub struct GcCapture {
+    pub registry: Registry,
+    pub head: Option<(ObjectKey, ObjectKey)>,
+    pub epoch: u64,
 }
 
 /// What a commit needs to name itself: the owner ref, the node id and the
@@ -404,8 +417,43 @@ pub enum RefChangeError {
     #[error("registry change refused: ref {0} is the default ref")]
     DefaultRef(RefId),
     /// A ref target must be a commit object that the store holds (D3).
-    #[error("registry change refused: ref {id}: target {target} is not a commit: {reason}", target = target.to_hex())]
-    NotACommit { id: RefId, target: ObjectKey, reason: String },
+    #[error(
+        "registry change refused: ref {id}{name}: target {target} is not a commit: {reason}",
+        name = name_suffix(name),
+        target = target.to_hex()
+    )]
+    NotACommit { id: RefId, name: Option<String>, target: ObjectKey, reason: String },
+    /// The commit of a raw-hash target is not whole: an object of its state
+    /// (a tree node, a manifest, a content object or a chunk) is missing or
+    /// damaged. A ref to it would point at lost data. Nothing changes
+    /// (protocol C step 3, phase 32). A read I/O error or a store wait
+    /// timeout during the verify is `Store` instead (review IN-06).
+    #[error(
+        "registry change refused: ref {id}{name}: target {target} is not whole in the store: {reason}",
+        name = name_suffix(name),
+        target = target.to_hex()
+    )]
+    TargetUnresolved { id: RefId, name: Option<String>, target: ObjectKey, reason: String },
+    /// A GC runs, and the target is neither the head commit nor the target
+    /// of a ref: the GC took its roots before this ref, so it may sweep
+    /// objects of the target. Nothing changes; retry after the GC (protocol
+    /// C, phase 32 research A2).
+    #[error(
+        "registry change refused: ref {id}{name}: a GC is running and target {target} is not the head and no ref names it; retry after the GC",
+        name = name_suffix(name),
+        target = target.to_hex()
+    )]
+    GcRunning { id: RefId, name: Option<String>, target: ObjectKey },
+    /// A GC began (and maybe ended) during each of the verifies of a
+    /// raw-hash target, so `put_ref` gave up at its retry limit. No GC runs
+    /// now (else the error is `GcRunning`). Nothing changes; retry later
+    /// (review WR-03, phase 32).
+    #[error(
+        "registry change refused: ref {id}{name}: the GC state changed during the verify of target {target} (a GC began or ran); retry later",
+        name = name_suffix(name),
+        target = target.to_hex()
+    )]
+    GcChangedDuringVerify { id: RefId, name: Option<String>, target: ObjectKey },
     /// The store has no write log: the change would live in memory only.
     #[error("registry change refused: this store has no write log")]
     NoWriteLog,
@@ -422,6 +470,11 @@ pub enum RefChangeError {
     /// An entry over the limits, or a write-log error.
     #[error(transparent)]
     Store(#[from] MetaError),
+}
+
+/// ` (name)` for the text of an error about a ref with a `name`, else empty.
+fn name_suffix(name: &Option<String>) -> String {
+    name.as_ref().map_or_else(String::new, |n| format!(" ({n})"))
 }
 
 impl DictMetadataStore {
@@ -493,6 +546,7 @@ impl DictMetadataStore {
             last_stats: lk(CommitStats::default()),
             refs: lk(RefState::detached()),
             clock_override: AtomicU64::new(0),
+            ref_verify_hook: lk(None),
         }
     }
 }
@@ -1482,39 +1536,96 @@ impl DictMetadataStore {
     /// The owner ref may only be put at the head commit (`OwnerRef`). The
     /// target must be a commit object of the store (`NotACommit`).
     ///
+    /// While a GC runs (`ChunkStore::gc_state`), a target that is the head
+    /// commit or the target of a ref in the registry is made as always: its
+    /// objects are roots of the GC, or were put during it. Any other target (a
+    /// raw commit hash) is refused with `GcRunning`: the GC took its roots
+    /// before this ref, and a sweep may delete part of the commit's state.
+    /// The check runs under `commit_lock`; retry after the GC. Such a target
+    /// is verified with no lock and published only if no GC began meanwhile;
+    /// if a GC began during each of two verifies and none runs now, the
+    /// error is `GcChangedDuringVerify` (retry later).
+    ///
     /// Never call this (or `del_ref`) from inside a commit: `commit_lock` is
     /// `Rank::Rename` and a second take panics in debug builds.
     pub fn put_ref(&self, entry: RefEntry) -> Result<(), RefChangeError> {
         entry.validate().map_err(|e| MetaError::Corrupted(format!("registry change refused: {e}")))?;
         // A commit object never changes, so it is read before the lock.
-        read_commit(&mut self.reader(), &entry.target).map_err(|e| RefChangeError::NotACommit {
+        let name = entry.props.get("name").cloned();
+        let commit = read_commit(&mut self.reader(), &entry.target).map_err(|e| RefChangeError::NotACommit {
             id: entry.id,
+            name: name.clone(),
             target: entry.target,
             reason: e.to_string(),
         })?;
         let record = WalEntry::RefPut(entry.encode());
-        let _serial = self.commit_lock.lock();
-        {
-            let r = self.refs.lock();
-            if r.owner != RefId::NIL && entry.id == r.owner && r.head.map(|(c, _)| c) != Some(entry.target) {
-                return Err(RefChangeError::OwnerRef(entry.id));
+        // Protocol C. A target that the head or a ref names is safe: it is
+        // published as it is. Any other target is verified with no lock held
+        // and published only if no GC began or ran since (`gc_state` equal to
+        // the state read before the verify). `gc_begin*` comes before the
+        // `commit_cut` of that GC, which takes `commit_lock`; so a recheck
+        // under `commit_lock` that sees the same state either publishes
+        // before the capture of that GC or sees the GC. A changed state
+        // gives one more verify, then `GcRunning` (a GC runs) or
+        // `GcChangedDuringVerify` (none runs now).
+        let gc_running = || RefChangeError::GcRunning { id: entry.id, name: name.clone(), target: entry.target };
+        let mut verified: Option<chunk_store::GcState> = None;
+        let mut verifies = 0u8;
+        loop {
+            {
+                let _serial = self.commit_lock.lock();
+                let named;
+                {
+                    let r = self.refs.lock();
+                    named = r.head.map(|(c, _)| c) == Some(entry.target) || r.registry.iter().any(|e| e.target == entry.target);
+                    if r.owner != RefId::NIL && entry.id == r.owner && r.head.map(|(c, _)| c) != Some(entry.target) {
+                        return Err(RefChangeError::OwnerRef(entry.id));
+                    }
+                    // Every root record carries the whole checkpoint: it must stay
+                    // under the record limit (review WR-04).
+                    let old = r.registry.get(&entry.id);
+                    if old.is_none() && r.registry.len() >= MAX_REFS {
+                        return Err(RefChangeError::TooManyRefs { max: MAX_REFS });
+                    }
+                    let len = r.registry.checkpoint_len() - old.map_or(0, |e| 4 + e.encoded_len()) + 4 + entry.encoded_len();
+                    if len > MAX_CHECKPOINT_BYTES {
+                        return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES });
+                    }
+                }
+                // `refs` is released: the state probe takes the chunk-store lock.
+                if named || verified.is_some_and(|s0| self.cs.gc_state() == s0) {
+                    self.log_registry_change(&record)?;
+                    let mut r = self.refs.lock();
+                    r.registry.apply_put(entry);
+                    r.epoch += 1;
+                    return Ok(());
+                }
             }
-            // Every root record carries the whole checkpoint: it must stay
-            // under the record limit (review WR-04).
-            let old = r.registry.get(&entry.id);
-            if old.is_none() && r.registry.len() >= MAX_REFS {
-                return Err(RefChangeError::TooManyRefs { max: MAX_REFS });
+            if verifies == 2 {
+                // The retry limit. Say what happened: a GC still runs, or
+                // the state changed during the verify and no GC runs now.
+                if self.cs.gc_state().active {
+                    return Err(gc_running());
+                }
+                return Err(RefChangeError::GcChangedDuringVerify { id: entry.id, name: name.clone(), target: entry.target });
             }
-            let len = r.registry.checkpoint_len() - old.map_or(0, |e| 4 + e.encoded_len()) + 4 + entry.encoded_len();
-            if len > MAX_CHECKPOINT_BYTES {
-                return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES });
+            let s0 = self.cs.gc_state();
+            if s0.active {
+                return Err(gc_running());
             }
+            crate::gc::verify_closure(&self.cs, &entry.target, &commit.tree).map_err(|e| match e {
+                // A read I/O error or a store wait timeout: the store was
+                // busy or failed, the target is not known to be lost.
+                MetaError::Io(e) => RefChangeError::Store(MetaError::Io(e)),
+                e => RefChangeError::TargetUnresolved { id: entry.id, name: name.clone(), target: entry.target, reason: e.to_string() },
+            })?;
+            let hook = self.ref_verify_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+            verified = Some(s0);
+            verifies += 1;
         }
-        self.log_registry_change(&record)?;
-        let mut r = self.refs.lock();
-        r.registry.apply_put(entry);
-        r.epoch += 1;
-        Ok(())
     }
 
     /// Delete a ref, durable before this returns (see `put_ref`). Returns
@@ -1585,24 +1696,30 @@ impl DictMetadataStore {
     /// released, so no I/O runs under the lock. An error (a registry commit
     /// that is missing or does not decode) means no GC may run.
     pub fn gc_roots(&self) -> Result<crate::gc::GcRoots, MetaError> {
-        self.gc_roots_at().map(|(roots, _)| roots)
+        let c = self.gc_capture();
+        self.gc_roots_from(&c.registry, &c)
     }
 
-    /// [`gc_roots`](Self::gc_roots) and the state they were taken at: the
-    /// head tree and the registry epoch, copied under the same lock as the
-    /// registry and the head. The online-GC skip compares a later state with
-    /// it, so a change after the roots were taken is never hidden.
-    pub fn gc_roots_at(&self) -> Result<(crate::gc::GcRoots, (Option<ObjectKey>, u64)), MetaError> {
-        let (registry, head, epoch) = {
-            let r = self.refs.lock();
-            (r.registry.clone(), r.head, r.epoch)
-        };
+    /// Copy the registry, the head and the registry epoch under the `refs`
+    /// lock. No I/O. The online GC calls it inside its gate hold, after
+    /// `commit_cut`, so the copy is ordered after every `put_ref` that passed
+    /// its GC recheck before the GC began. The head tree and the epoch are
+    /// what the online-GC skip compares a later state with, so a change after
+    /// the capture is never hidden.
+    pub fn gc_capture(&self) -> GcCapture {
+        let r = self.refs.lock();
+        GcCapture { registry: r.registry.clone(), head: r.head, epoch: r.epoch }
+    }
+
+    /// The GC roots of a capture: every entry of `floor` (the first capture
+    /// of a GC run), every entry of the capture not in the floor, and the
+    /// head of the capture. Reads the commit objects with no lock held.
+    pub fn gc_roots_from(&self, floor: &Registry, c: &GcCapture) -> Result<crate::gc::GcRoots, MetaError> {
         let mut io = self.reader();
-        let mounted = head.as_ref().map(|(c, t)| (c, t));
-        let roots = registry
-            .gc_roots(mounted, &mut io)
-            .map_err(|e| MetaError::Corrupted(format!("GC roots: {e}")))?;
-        Ok((roots, (head.map(|(_, t)| t), epoch)))
+        let mounted = c.head.as_ref().map(|(commit, tree)| (commit, tree));
+        c.registry
+            .gc_roots_with_floor(floor, mounted, &mut io)
+            .map_err(|e| MetaError::Corrupted(format!("GC roots: {e}")))
     }
 
     /// Commit and return the head commit key (CMT-02): when the tree did not
@@ -1624,6 +1741,16 @@ impl DictMetadataStore {
         r.head = init.head;
         r.registry = init.registry;
         r.needs_attach = false;
+    }
+
+    /// Run `f` in a raw-hash `put_ref` after the closure verify and before
+    /// `commit_lock` is taken for the publish; `None` removes it. A GC run
+    /// inside it takes `commit_lock` through a commit, which is not
+    /// re-entrant, so the hook must run with no lock held. It runs once per
+    /// verify (so twice when the recheck sees a GC that began).
+    #[doc(hidden)]
+    pub fn test_set_ref_verify_hook(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.ref_verify_hook.lock() = f;
     }
 
     /// Set the clock of the commit time to `unix_secs` (0: the system
@@ -2065,7 +2192,7 @@ pub fn tree_nodes(io: &mut impl crate::store_io::NodeRead, root: &ObjectKey) -> 
         ("inode_data", root_rec::INODE_DATA),
         ("dir_data", root_rec::DIR_DATA),
     ] {
-        walk_tree(cs, name, &at(o), &mut |id| {
+        walk_tree(cs, name, &at(o), None, 0, &mut |id| {
             out.push(id);
             Ok(())
         }, &mut |_, _| Ok(()))?;
@@ -2080,26 +2207,44 @@ type LeafFn<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), MetaError> + 'a;
 /// (the GC mark must not fill the node cache): `node` gets each node ID,
 /// parent first; `leaf` each entry of each leaf. An error of a callback
 /// stops the walk and is returned.
+///
+/// With `seen` (the strict mark walks only; `map` is the index of the map in
+/// it), a node that an earlier walk of the same call visited is skipped
+/// before it is loaded, and each node visited here is recorded once it has
+/// loaded, before its entries go to the callbacks. A skipped node's keys
+/// were given to the callbacks by its first visit. Without it every node is
+/// visited (scrub and the test helpers never skip).
 fn walk_tree(
     cs: &ChunkStore,
     name: &str,
     root: &ObjectKey,
+    seen: Option<&mut crate::gc::Seen>,
+    map: usize,
     node: &mut dyn FnMut(ObjectKey) -> Result<(), MetaError>,
     leaf: &mut LeafFn<'_>,
 ) -> Result<(), MetaError> {
     let mut failed = None;
     let ctx = prolly::Ctx::uncached(cs);
-    let done = prolly::visit(&ctx, &crate::store_io::to_id(root), &mut |v| {
-        let r = node(crate::store_io::to_key(v.id))
-            .and_then(|()| v.entries.iter().try_for_each(|(k, val)| leaf(k, val)));
-        match r {
-            Ok(()) => true,
-            Err(e) => {
-                failed = Some(e);
-                false
+    let seen = seen.map(std::cell::RefCell::new);
+    let done = prolly::visit_skipping(
+        &ctx,
+        &crate::store_io::to_id(root),
+        &mut |id| seen.as_ref().is_some_and(|s| s.borrow().contains(map, id)),
+        &mut |v| {
+            if let Some(s) = &seen {
+                s.borrow_mut().insert(map, v.id, v.level == 0);
             }
-        }
-    })
+            let r = node(crate::store_io::to_key(v.id))
+                .and_then(|()| v.entries.iter().try_for_each(|(k, val)| leaf(k, val)));
+            match r {
+                Ok(()) => true,
+                Err(e) => {
+                    failed = Some(e);
+                    false
+                }
+            }
+        },
+    )
     .map_err(|e| crate::pmap::tree_err(name, e))?;
     match failed {
         Some(e) => Err(e),
@@ -2175,13 +2320,27 @@ fn xattr_leaf(k: &[u8], v: &[u8]) -> Result<Option<ObjectKey>, MetaError> {
 ///
 /// Strict: the first error ends the walk and is returned (the GC must
 /// not go on after a missing object). This is
-/// [`for_each_referenced_lenient`] with a `bad` that returns the error.
+/// [`for_each_referenced_lenient`] with a `bad` that returns the error. It
+/// visits every node of every tree; the GC mark uses
+/// [`for_each_referenced_skipping`].
 pub(crate) fn for_each_referenced(
     io: &mut impl crate::store_io::NodeRead,
     root: &ObjectKey,
     f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
 ) -> Result<(), MetaError> {
-    for_each_referenced_lenient(io, root, f, &mut Err)
+    for_each_referenced_with(io, root, f, &mut Err, None)
+}
+
+/// [`for_each_referenced`] with a visited set of prolly nodes (the strict
+/// GC mark walks): a node that an earlier walk with the same `seen` visited
+/// is not loaded again and gives no key again. Make one `Seen` per mark.
+pub(crate) fn for_each_referenced_skipping(
+    io: &mut impl crate::store_io::NodeRead,
+    root: &ObjectKey,
+    seen: &mut crate::gc::Seen,
+    f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
+) -> Result<(), MetaError> {
+    for_each_referenced_with(io, root, f, &mut Err, Some(seen))
 }
 
 /// [`for_each_referenced`] for scrub: the walk goes on after bad data.
@@ -2202,6 +2361,18 @@ pub(crate) fn for_each_referenced_lenient(
     f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
     bad: &mut dyn FnMut(MetaError) -> Result<(), MetaError>,
 ) -> Result<(), MetaError> {
+    for_each_referenced_with(io, root, f, bad, None)
+}
+
+/// The walk of [`for_each_referenced`], [`for_each_referenced_skipping`] and
+/// [`for_each_referenced_lenient`]; `seen` is only for the strict mark.
+fn for_each_referenced_with(
+    io: &mut impl crate::store_io::NodeRead,
+    root: &ObjectKey,
+    f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
+    bad: &mut dyn FnMut(MetaError) -> Result<(), MetaError>,
+    mut seen: Option<&mut crate::gc::Seen>,
+) -> Result<(), MetaError> {
     let cs = io.chunk_store();
     let bytes = read_root(cs, root)?;
     let at = |o: usize| parse_key(&bytes[o..o + KEY_BYTES]);
@@ -2213,7 +2384,7 @@ pub(crate) fn for_each_referenced_lenient(
     let f = std::cell::RefCell::new(f);
     let bad = std::cell::RefCell::new(bad);
     let map = |r: Result<(), MetaError>| r.or_else(|e| (bad.borrow_mut())(e));
-    map(walk_tree(cs, "manifest_data", &manifests, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
+    map(walk_tree(cs, "manifest_data", &manifests, seen.as_deref_mut(), 0, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
         let manifest = manifest_leaf(k, v)?;
         let mut f = f.borrow_mut();
         f(Ref::Node, manifest)?;
@@ -2221,18 +2392,18 @@ pub(crate) fn for_each_referenced_lenient(
     }))?;
     // The refcount tree: its nodes only (a counted content key is not a
     // reference; the manifests give the live content).
-    map(walk_tree(cs, "refcounts", &at(root_rec::REFCOUNTS), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut refcount_leaf))?;
+    map(walk_tree(cs, "refcounts", &at(root_rec::REFCOUNTS), seen.as_deref_mut(), 1, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut refcount_leaf))?;
     // The xattr tree: its nodes, and each spilled value.
-    map(walk_tree(cs, "xattr_data", &at(root_rec::XATTR_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
+    map(walk_tree(cs, "xattr_data", &at(root_rec::XATTR_DATA), seen.as_deref_mut(), 2, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
         match xattr_leaf(k, v)? {
             Some(key) => (f.borrow_mut())(Ref::Node, key),
             None => Ok(()),
         }
     }))?;
     // The inode tree: its nodes only (the records are inline and hold no key).
-    map(walk_tree(cs, "inode_data", &at(root_rec::INODE_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut inode_leaf))?;
+    map(walk_tree(cs, "inode_data", &at(root_rec::INODE_DATA), seen.as_deref_mut(), 3, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut inode_leaf))?;
     // The directory tree: its nodes only (an entry holds an ino, no key).
-    map(walk_tree(cs, "dir_data", &at(root_rec::DIR_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut dir_leaf))
+    map(walk_tree(cs, "dir_data", &at(root_rec::DIR_DATA), seen, 4, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut dir_leaf))
 }
 
 /// About how many keys [`for_each_referenced`] gives to the sorter for
@@ -2456,6 +2627,7 @@ impl DictMetadataStore {
             last_stats: lk(CommitStats::default()),
             refs: lk(RefState { needs_attach: true, ..RefState::detached() }),
             clock_override: AtomicU64::new(0),
+            ref_verify_hook: lk(None),
         })
     }
 }

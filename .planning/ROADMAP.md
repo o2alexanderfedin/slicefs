@@ -216,7 +216,7 @@ Release `v2.4.0` is not tagged yet (owner decides). Open: CRSH-02 nightly needs 
 **Research flags** (run `/gsd-plan-phase <N> --research-phase`): Phase 31 (record layout and lock rule; whether the `wal/buffered.rs` strategies sync non-`Op` records), Phase 32 (spike on the GC race protocol and the mark-cost fix), Phase 34 (reuse `start()` for `recover_pending_log` without FUSE; cross-root crash matrix), Phase 35 (spool names, time limits, `--wal no-wal`). Skip for Phases 33 and 36: standard patterns (use an injected clock for the expiry tests in Phase 33).
 
 - [x] **Phase 31: Registry, commits and format 9** (#86) - commit objects with weak parents, the ref registry in each `RootUpdate`, store format 9 with node ID and default branch, tags replace snapshots, one GC root function over the registry (completed 2026-11-30)
-- [ ] **Phase 32: GC hardening and registry scale** (#86) - one frozen registry capture per GC, publish-then-verify (or equal) for refs made from a raw hash, registry and mark cost measured at 1, 100 and 10,000 refs
+- [x] **Phase 32: GC hardening and registry scale** (#86) - one frozen registry capture per GC, publish-then-verify (or equal) for refs made from a raw hash, registry and mark cost measured at 1, 100 and 10,000 refs (completed 2026-11-30)
 - [ ] **Phase 33: Offline root and pin commands** (#88, #89, #90) - `root create|list|set|unset|clone|delete|log`, `pin add|list|rm`, strict ref selectors, explicit synced expiry, the per-root flock
 - [ ] **Phase 34: Mount, write-log owner and temporary branches** (#86) - `mount --root`, tags mount read-only, the write log names its ref and is replayed onto it first, `mount --commit <hash> --temp`, 24 h TTL, reaping, promote
 - [ ] **Phase 35: Root commit and live operations** (#91) - `root commit [--snapshot]` on an unmounted or a mounted ref, the `ctl/` request spool for every root and pin command, online or offline by the store flock
@@ -253,11 +253,18 @@ Plans:
 **Depends on**: Phase 31
 **Requirements**: GC-02, GC-03, REG-06
 **Success Criteria** (what must be TRUE):
-  1. A GC captures the registry once, under the same gate hold as its start, and uses that one list for all partitions; a test that creates, moves and deletes refs while a GC runs finds no object of the captured list missing afterwards
+  1. A GC captures the registry once, under the same gate hold as its start, and uses that one list for all partitions; a test that creates, moves and deletes refs while a GC runs finds no object of the captured list missing afterwards (decision A1: the "one list" is the first capture of the run, used as a floor plus the current registry and head in every part)
   2. A ref made from a raw commit hash while a GC runs never loses objects; the protocol (publish-then-verify or an equal one) is chosen by a written spike and proved with forced interleavings, and a ref whose target does not resolve is refused with an error that names the ref
   3. The mark cost at 1, 100 and 10,000 refs that share a 1M-inode state is measured and recorded; the result is a fix (for example a visited set) with its numbers, or a documented limit
   4. A registry with 10,000 refs is measured (commit time and checkpoint size), and the soft limit is written in `docs/user/limits.md`
-**Plans**: TBD
+**Plans**: 5/5 plans complete (serial, one per wave)
+
+Plans:
+- [x] 32-01-PLAN.md — tracer: ChunkStore::gc_state, put_ref free path (head or named target), raw hash refused with GcRunning during a GC (GC-02)
+- [x] 32-02-PLAN.md — protocol C: closure verify (TargetUnresolved), recheck under commit_lock with one retry, verify-to-publish hook tests (GC-02)
+- [x] 32-03-PLAN.md — registry capture in the gate hold after commit_cut; first capture is the floor of every part; ref changes during exact and 2/3-part GCs (GC-02)
+- [x] 32-04-PLAN.md — prolly visit_skipping, capped 16 MiB visited set of internal and leaf nodes (leaves at most a quarter) in the strict marks, temp-space estimate, flipped tag_roots test (GC-03)
+- [x] 32-05-PLAN.md — #[ignore] ref_scale_bench run once by hand at 1/100/10,000 refs on 1M files; docs/research/ref-scale.md and both limits pages (GC-03, REG-06)
 
 ### Phase 33: Offline root and pin commands
 
@@ -323,7 +330,7 @@ Plans:
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 31. Registry, commits and format 9 | 10/10 | Complete    | 2026-11-30 |
-| 32. GC hardening and registry scale | 0/TBD | Not started | - |
+| 32. GC hardening and registry scale | 5/5 | Complete    | 2026-11-30 |
 | 33. Offline root and pin commands | 0/TBD | Not started | - |
 | 34. Mount, write-log owner and temporary branches | 0/TBD | Not started | - |
 | 35. Root commit and live operations | 0/TBD | Not started | - |

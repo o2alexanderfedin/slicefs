@@ -29,8 +29,24 @@ pub struct NodeVisit<'a> {
 /// means every node was visited. A node that two parents share is visited
 /// once per parent.
 pub fn visit(ctx: &Ctx, root: &ObjectId, f: &mut dyn FnMut(&NodeVisit<'_>) -> bool) -> Result<bool> {
+    visit_skipping(ctx, root, &mut |_| false, f)
+}
+
+/// Like `visit`, with a `skip` callback that lets a caller leave out a
+/// subtree it already walked (the GC mark). `skip` is asked for the root and
+/// for every child, leaves included, before the node is loaded. A skipped
+/// node costs no read, does not reach `f`, and its children are not visited.
+pub fn visit_skipping(
+    ctx: &Ctx,
+    root: &ObjectId,
+    skip: &mut dyn FnMut(&ObjectId) -> bool,
+    f: &mut dyn FnMut(&NodeVisit<'_>) -> bool,
+) -> Result<bool> {
+    if skip(root) {
+        return Ok(true);
+    }
     let l = node::load(ctx, &READ_CFG, root, None)?;
-    visit_node(ctx, root, &l.node, None, f)
+    visit_node(ctx, root, &l.node, None, skip, f)
 }
 
 fn visit_node(
@@ -38,6 +54,7 @@ fn visit_node(
     id: &ObjectId,
     n: &Node,
     lo: Option<&[u8]>,
+    skip: &mut dyn FnMut(&ObjectId) -> bool,
     f: &mut dyn FnMut(&NodeVisit<'_>) -> bool,
 ) -> Result<bool> {
     let v = match n {
@@ -49,9 +66,12 @@ fn visit_node(
     }
     if let Node::Internal { level, children } = n {
         for (i, c) in children.iter().enumerate() {
+            if skip(&c.id) {
+                continue;
+            }
             let child_lo = if i > 0 { Some(children[i - 1].last_key.as_slice()) } else { lo };
             let l = node::load_child(ctx, &READ_CFG, level - 1, c, child_lo)?;
-            if !visit_node(ctx, &c.id, &l.node, child_lo, f)? {
+            if !visit_node(ctx, &c.id, &l.node, child_lo, skip, f)? {
                 return Ok(false);
             }
         }

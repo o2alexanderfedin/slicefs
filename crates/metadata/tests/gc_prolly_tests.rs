@@ -365,16 +365,23 @@ fn online_gc_frees_unreached_tree_nodes() {
     assert_eq!(store.get_manifest(spec.file_ino(5)).unwrap(), manifest(&cs, 5, 1));
 }
 
-/// Many refs on one commit cost one tree walk: the roots of the registry
-/// are each commit and each tree once. 50 tags on one commit and a head on a
-/// later commit give two roots that share most nodes, so the mark reads
-/// about two walks, not 51.
+/// Many refs on one commit are one root, and two roots that share a state
+/// cost one walk plus the changed path, not two walks (GC-03): the mark keeps
+/// a visited set of prolly nodes and skips a node of the second root that the
+/// first root's walk has loaded already. 50 tags on one commit and a head on
+/// a later commit (one manifest edited) give two roots that share all nodes
+/// but a path of the manifest tree. The mark itself is measured
+/// (`ExactMark::inserted`); the old one-walk-per-root mark gives about twice
+/// as many inserts.
 #[test]
 #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-fn tag_roots_cost_one_walk_each() {
-    let (_dir, cs, spec, store) = bulk_loaded(3_000);
+fn tag_roots_share_walked_subtrees() {
+    let (_dir, cs, spec, store) = bulk_loaded(100_000);
     let a_commit = store.commit_head().unwrap();
     let a_root = store.current_root().unwrap();
+    // A level-1 node has leaves: the changed path is a path of three nodes or more.
+    let height = prolly::height(&prolly::Ctx::uncached(&cs), &manifest_tree(&cs, &a_root)).unwrap();
+    assert!(height >= 3, "a manifest tree of height {height}");
     for n in 0..50u8 {
         tag_at(&store, a_commit, n);
     }
@@ -386,17 +393,31 @@ fn tag_roots_cost_one_walk_each() {
     let roots = store.gc_roots().unwrap();
     assert_eq!(roots.meta_roots.len(), 2);
     assert!(roots.meta_roots.contains(&a_root) && roots.meta_roots.contains(&live));
-    let walk = |r: &ObjectKey| tree_nodes(&mut NodeReader(Arc::clone(&cs)), r).unwrap().len();
-    let one = walk(&live);
-    let two: usize = roots.meta_roots.iter().map(walk).sum();
-    let distinct = roots.meta_roots.iter().fold(BTreeSet::new(), |mut a, r| {
-        a.extend(node_set(&cs, r));
-        a
-    });
-    println!("GC mark walk of 3,000 files: 1 root {one} nodes; 2 roots {two} nodes ({} distinct)", distinct.len());
-    assert!(two <= 2 * one + 5, "{two} nodes for 2 roots, {one} for 1");
-    assert!(two >= 2 * one - 5, "each root is walked in full: {two} nodes for 2 roots, {one} for 1");
-    assert!(distinct.len() < 2 * one, "the roots share most nodes");
+
+    let stop = AtomicBool::new(false);
+    let marked = |meta: &[ObjectKey]| {
+        metadata::gc::live_objects_exact(&cs, meta, &[], &stop).unwrap().unwrap().inserted()
+    };
+    let one = marked(&[a_root]);
+    let two = marked(&roots.meta_roots);
+    let extra = two - one;
+    let changed = nodes_of(&cs, &manifest_tree(&cs, &live)).difference(&nodes_of(&cs, &manifest_tree(&cs, &a_root))).count() as u64;
+    println!("GC mark of 100,000 files: 1 root {one} inserts; 2 roots {two} inserts; extra {extra}; changed manifest nodes {changed}; height {height}");
+    assert!((1..=u64::from(height) + 2).contains(&changed), "{changed} changed nodes, height {height}");
+    // The changed path, and the new manifest and content objects of the edited file.
+    assert!(extra <= changed + 10, "the second root cost {extra} inserts for {changed} changed nodes");
+
+    // After a full GC every node and content key of both roots reads.
+    full_gc_registry(&cs, &store);
+    let mut io = NodeReader(Arc::clone(&cs));
+    for root in &roots.meta_roots {
+        for k in node_set(&cs, root) {
+            cs.read(&to_id(&k)).unwrap_or_else(|e| panic!("node {k:?} of {root:?}: {e}"));
+        }
+        for k in metadata::store::content_keys(&mut io, root).unwrap() {
+            cs.read(&to_id(&k)).unwrap_or_else(|e| panic!("content {k:?} of {root:?}: {e}"));
+        }
+    }
 }
 
 /// CMT-03: a GC marks commits and never walks to their parents. A chain of
