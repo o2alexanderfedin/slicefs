@@ -91,8 +91,12 @@ held whole in RAM.
   So refs whose trees share nodes cost one walk plus their changed paths.
   Measured on a 1,000,000-file state: the mark takes 3.95 s with 1 root,
   4.03 s with 100 roots and 11.24 s with 10,000 roots, which is less than
-  1 ms for each extra root. Past the caps of the set, the cost grows toward
-  one walk per ref. Scrub does not skip nodes.
+  1 ms for each extra root. The leaves fit in the set only up to about
+  2,000,000 files. Past that, each extra ref reads again the leaves under the
+  level-1 nodes that its changes reach, and the temp-space check of the mark
+  counts about 131,072 sorter keys for each extra ref (4,096 below that size).
+  Past the caps of the set, the cost grows toward one walk per ref. Scrub
+  does not skip nodes.
 - A GC copies the registry once for each part, inside the gate hold of its
   start. It keeps the first copy for the whole run, so a ref that is deleted
   during a GC keeps its objects until the run ends. A ref or a head commit

@@ -85,16 +85,48 @@ pub fn live_objects_exact_paced(
 }
 
 /// More keys that one more root adds to the sorter, in the estimate of the
-/// temp space ([`temp_keys`]). An estimate from the tree shape, not a
-/// measurement: with leaves in the visited set ([`Seen`]), a root that shares
-/// a state with another walks only its changed path, so the sorter gets about
-/// the entries of one changed manifest leaf per changed path (about 190
-/// entries, two keys each), with slack.
+/// temp space ([`temp_keys`]), while the leaves of the largest root fit in
+/// the visited set ([`Seen`]). An estimate from the tree shape, not a
+/// measurement: a root that shares a state with another walks only its
+/// changed path, so the sorter gets about the entries of one changed
+/// manifest leaf per changed path (about 165 entries, two keys each), with
+/// slack.
 const EXTRA_ROOT_KEYS: u64 = 1 << 12;
+
+/// More keys that one more root adds when the leaves of the largest root do
+/// not fit in the visited set ([`SEEN_LEAVES`]): the leaves not in the set
+/// are read again, so a changed path costs the entries under its level-1
+/// node. In the manifest map that is about 145 leaves of about 165 entries,
+/// two keys each (`docs/design/store-format.md`, scale at 1B inodes); in the
+/// xattr map about the same leaves, at most one spilled value per entry.
+/// About 72,000 keys; with slack.
+const LEVEL1_ROOT_KEYS: u64 = 1 << 17;
+
+/// The leaves that the visited set of a mark holds at most: a quarter of
+/// its entries (see [`Seen::insert`]).
+const SEEN_LEAVES: u64 = (SEEN_CAP_BYTES / SEEN_ENTRY_BYTES / 4) as u64;
+
+/// Sorter keys of a root for each leaf of its five maps, rounded down (so
+/// the leaf count of the estimate is high). Measured: the 1,000,000-file
+/// state of `docs/research/ref-scale.md` has about 2.1M keys and 30,290
+/// objects, nearly all prolly nodes, so about 69 keys per leaf.
+const KEYS_PER_LEAF: u64 = 64;
+
+/// The keys that each root after the largest adds ([`temp_keys`]): its
+/// changed path when the leaves of the largest root (`largest` keys) fit in
+/// the visited set, else one level-1 subtree. The switch comes at about
+/// 4.2M keys, a store of about 2M files.
+fn extra_root_keys(largest: u64) -> u64 {
+    if largest / KEYS_PER_LEAF > SEEN_LEAVES {
+        LEVEL1_ROOT_KEYS
+    } else {
+        EXTRA_ROOT_KEYS
+    }
+}
 
 /// The keys the mark gives to its sorter, from the estimate of each root
 /// (`referenced_estimate`) and the number of file roots: the largest root
-/// whole, plus [`EXTRA_ROOT_KEYS`] for each other root, and never more than
+/// whole, plus [`extra_root_keys`] for each other root, and never more than
 /// the sum of the estimates. Saturating.
 fn temp_keys(estimates: impl IntoIterator<Item = u64>, file_roots: u64) -> u64 {
     let (mut sum, mut largest, mut roots) = (0u64, 0u64, 0u64);
@@ -103,7 +135,7 @@ fn temp_keys(estimates: impl IntoIterator<Item = u64>, file_roots: u64) -> u64 {
         largest = largest.max(e);
         roots += 1;
     }
-    let shared = largest.saturating_add(EXTRA_ROOT_KEYS.saturating_mul(roots.saturating_sub(1)));
+    let shared = largest.saturating_add(extra_root_keys(largest).saturating_mul(roots.saturating_sub(1)));
     file_roots.saturating_add(sum.min(shared))
 }
 
@@ -112,7 +144,8 @@ fn temp_keys(estimates: impl IntoIterator<Item = u64>, file_roots: u64) -> u64 {
 /// system of the store (`ChunkStore::gc_temp_space_check`). The estimate:
 /// the keys of the roots ([`temp_keys`]: the largest root whole and a fixed
 /// amount for each other root, because the visited set walks shared subtrees
-/// once) at `KEY_BYTES` each, twice
+/// once; a larger amount past the leaves the set can hold) at `KEY_BYTES`
+/// each, twice
 /// (the last merge has its inputs and its output), and for a full GC
 /// (`exact`) the IDs of the exact mark at `ID_LEN` each, twice. A sort that
 /// fits in RAM (`ChunkStore::gc_sort_chunk_records`) needs nothing. The
@@ -150,8 +183,11 @@ fn tmp_err(e: chunk_store::Error) -> MetaError {
 }
 
 /// The RAM of the visited set of one mark ([`Seen`]), total over the five
-/// maps. At 1B files the internal nodes are about 150,000 and fit in the
-/// three quarters that leaves cannot take.
+/// maps, counted at [`SEEN_ENTRY_BYTES`] for each entry. At 1B files the
+/// internal nodes are about 150,000 and fit in the three quarters that
+/// leaves cannot take; the leaves fit only up to about 2M files
+/// ([`SEEN_LEAVES`]). Past that an extra root reads again the leaves under
+/// its changed level-1 nodes ([`LEVEL1_ROOT_KEYS`]).
 pub(crate) const SEEN_CAP_BYTES: usize = 16 << 20;
 
 /// What one entry of [`Seen`] costs in RAM: an `ObjectId` of `ID_LEN` bytes
@@ -1243,6 +1279,26 @@ mod tests {
     fn temp_keys_is_never_more_than_the_sum() {
         assert_eq!(temp_keys(vec![10; 100], 0), 1_000);
         assert_eq!(temp_keys([EXTRA_ROOT_KEYS, 5], 0), EXTRA_ROOT_KEYS + 5);
+    }
+
+    /// Review WR-01: past the leaf quarter of the visited set (a store of
+    /// about 2M files), an extra root reads again the leaves under its
+    /// changed level-1 node of the manifest map (about 145 leaves of 165
+    /// entries, two keys each, `docs/design/store-format.md`) and of the
+    /// xattr map (at most one spilled value per entry). The estimate counts at
+    /// least that for each extra root, and never more than the sum.
+    #[test]
+    fn temp_keys_past_the_leaf_quota_counts_a_level_1_subtree_for_each_extra_root() {
+        let level1 = 145 * 165 * 2 + 145 * 165;
+        // About 20M files: 42M keys for the largest root.
+        let largest = 42_000_000u64;
+        let extra = temp_keys(vec![largest; 2_000], 0) - largest;
+        assert!(extra >= 1_999 * level1, "{extra} keys for 1,999 extra roots");
+        assert_eq!(temp_keys(vec![largest; 2], 0), largest + extra / 1_999);
+        // At about 1M files (2.1M keys) the leaves fit: the small amount.
+        assert_eq!(temp_keys(vec![2_100_000; 2], 0), 2_100_000 + EXTRA_ROOT_KEYS);
+        // Never more than the sum.
+        assert_eq!(temp_keys([largest, 5], 0), largest + 5);
     }
 
     #[test]

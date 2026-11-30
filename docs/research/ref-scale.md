@@ -109,7 +109,11 @@ the rest before it is read.
   has more than 65,536 leaf nodes, the leaves are not all remembered, and an
   extra ref walks again the leaves under the level-1 nodes that its changes
   reach. Past the whole cap the cost grows toward one walk per ref. This is
-  not measured here: the measured state has 30,290 objects.
+  not measured here: the measured state has 30,290 objects. The temp-space
+  check of the mark follows this: when the largest root has more than about
+  4.2M sorter keys (64 keys per leaf, so more leaves than the set holds; a
+  store of about 2M files), it counts one level-1 subtree (131,072 keys) for
+  each extra root, not 4,096.
 
 ## Platform
 
