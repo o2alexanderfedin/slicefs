@@ -7,7 +7,7 @@
 //! closure of its state), then published only if no GC began or ran meanwhile.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use metadata::commit::read_commit;
@@ -301,4 +301,98 @@ fn not_a_commit_names_the_ref() {
     let err = store.put_ref(tag_entry(ObjectKey::example(5), 5)).unwrap_err();
     assert!(matches!(err, RefChangeError::NotACommit { .. }), "{err:?}");
     assert!(err.to_string().contains("(t5)"), "{err}");
+}
+
+/// Set the verify hook of `store` to run `f` on its first call only; the
+/// counter of the calls is returned.
+fn hook_once(store: &Arc<DictMetadataStore>, f: impl Fn() + Send + Sync + 'static) -> Arc<AtomicUsize> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    store.test_set_ref_verify_hook(Some(Arc::new(move || {
+        if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+            f();
+        }
+    })));
+    calls
+}
+
+/// A store whose head moved off A, in an `Arc` (a hook holds the store).
+#[allow(clippy::type_complexity)]
+fn shared_head_moved_off_a() -> (tempfile::TempDir, Arc<chunk_store::ChunkStore>, Arc<DictMetadataStore>, ObjectKey) {
+    let (dir, cs, _spec, store, a, _a_root) = head_moved_off_a();
+    (dir, cs, Arc::new(store), a)
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn a_whole_gc_between_verify_and_publish_refuses_the_ref() {
+    let (dir, cs, store, a) = shared_head_moved_off_a();
+    let (len, epoch, files_before) = (store.registry().len(), store.registry_epoch(), segments_listing(dir.path()));
+    // The whole GC runs after the verify passed: it sweeps A, which no root names.
+    let (hcs, hstore) = (Arc::clone(&cs), Arc::clone(&store));
+    let calls = hook_once(&store, move || full_gc_registry(&hcs, &hstore));
+
+    let entry = tag_entry(a, 8);
+    let id = entry.id;
+    let err = store.put_ref(entry).expect_err("a GC between the verify and the publish refuses the ref");
+    store.test_set_ref_verify_hook(None);
+    let text = err.to_string();
+    assert!(text.contains(&id.to_string()) && text.contains("(t8)"), "the error names the ref: {text}");
+    assert!(matches!(err, RefChangeError::TargetUnresolved { .. }), "{err:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the second verify failed before the hook of a second round");
+    assert_eq!((store.registry().len(), store.registry_epoch()), (len, epoch), "the registry is unchanged");
+    assert_eq!(segments_listing(dir.path()), files_before, "no segment file changed");
+    full_gc_registry(&cs, &store);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn a_gc_that_begins_between_verify_and_publish_refuses_the_ref() {
+    let (dir, cs, store, a) = shared_head_moved_off_a();
+    let (len, epoch, files) = (store.registry().len(), store.registry_epoch(), segments_listing(dir.path()));
+    let hcs = Arc::clone(&cs);
+    hook_once(&store, move || {
+        hcs.gc_begin_full().unwrap();
+    });
+
+    let entry = tag_entry(a, 8);
+    let id = entry.id;
+    let err = store.put_ref(entry).unwrap_err();
+    store.test_set_ref_verify_hook(None);
+    assert!(matches!(&err, RefChangeError::GcRunning { id: got, .. } if *got == id), "{err:?}");
+    assert!(err.to_string().contains("(t8)"), "{err}");
+    cs.gc_abort();
+    assert_eq!((store.registry().len(), store.registry_epoch(), segments_listing(dir.path())), (len, epoch, files));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn a_gc_that_began_and_ended_during_the_verify_makes_put_ref_verify_again() {
+    let (_dir, cs, store, a) = shared_head_moved_off_a();
+    let hcs = Arc::clone(&cs);
+    let calls = hook_once(&store, move || {
+        hcs.gc_begin_full().unwrap();
+        hcs.gc_abort();
+    });
+
+    store.put_ref(tag_entry(a, 8)).expect("a GC that swept nothing does not refuse the ref");
+    store.test_set_ref_verify_hook(None);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the closure was verified twice");
+    assert_eq!(store.registry().get(&tag_entry(a, 8).id).map(|e| e.target), Some(a));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn the_free_path_never_walks() {
+    let (_dir, _cs, store, a) = shared_head_moved_off_a();
+    store.put_ref(tag_entry(a, 1)).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&calls);
+    store.test_set_ref_verify_hook(Some(Arc::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    })));
+
+    store.put_ref(tag_entry(store.head_commit().unwrap(), 2)).expect("a ref at the head");
+    store.put_ref(tag_entry(a, 3)).expect("a ref at a named target");
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "the free path ran no verify");
 }

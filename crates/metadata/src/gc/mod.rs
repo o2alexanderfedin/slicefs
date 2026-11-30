@@ -222,6 +222,11 @@ fn mark(
 /// `commit_lock` before it publishes).
 pub(crate) fn verify_closure(cs: &Arc<ChunkStore>, commit: &ObjectKey, tree: &ObjectKey) -> Result<(), MetaError> {
     check_value(cs, commit)?;
+    check_tree(cs, tree)
+}
+
+/// The walk of [`verify_closure`] on the root record `tree`.
+fn check_tree(cs: &Arc<ChunkStore>, tree: &ObjectKey) -> Result<(), MetaError> {
     // A manifest or content key often repeats on the next entry.
     let mut last: Option<ObjectKey> = None;
     for_each_referenced(&mut NodeReader(Arc::clone(cs)), tree, &mut |r, k| match r {

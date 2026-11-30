@@ -37,8 +37,9 @@
 //!   keys of the directory for a scan; the tree reads and the reads of the
 //!   scanned entries run with no lock held.
 //!   The test flush hook and the unit-test read hook of a tree (`pmap`,
-//!   `Rank::Store`) are leaves: each is cloned or taken out and called with
-//!   no tree lock held.
+//!   `Rank::Store`) and the ref verify hook (`ref_verify_hook`) are leaves:
+//!   each is cloned or taken out and called with no tree lock held (the
+//!   verify hook, with no store lock at all).
 //!   The commit stats lock (`last_stats`, `Rank::Store`, untimed) is a leaf: it
 //!   is set once at the end of a successful commit and cloned by
 //!   `last_commit_stats`; no other store-rank lock and no I/O runs under it.
@@ -352,6 +353,10 @@ pub struct DictMetadataStore {
     refs: sync::Mutex<RefState>,
     /// Test clock for the commit time, in Unix seconds (0: system time).
     clock_override: AtomicU64,
+    /// Test hook of a raw-hash `put_ref`, between the closure verify and the
+    /// publish (`test_set_ref_verify_hook`). A leaf lock: the hook is cloned
+    /// out and called with no lock held.
+    ref_verify_hook: sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// What a commit needs to name itself: the owner ref, the node id and the
@@ -522,6 +527,7 @@ impl DictMetadataStore {
             last_stats: lk(CommitStats::default()),
             refs: lk(RefState::detached()),
             clock_override: AtomicU64::new(0),
+            ref_verify_hook: lk(None),
         }
     }
 }
@@ -1585,6 +1591,10 @@ impl DictMetadataStore {
                 target: entry.target,
                 reason: e.to_string(),
             })?;
+            let hook = self.ref_verify_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook();
+            }
             verified = Some(s0);
             verifies += 1;
         }
@@ -1697,6 +1707,16 @@ impl DictMetadataStore {
         r.head = init.head;
         r.registry = init.registry;
         r.needs_attach = false;
+    }
+
+    /// Run `f` in a raw-hash `put_ref` after the closure verify and before
+    /// `commit_lock` is taken for the publish; `None` removes it. A GC run
+    /// inside it takes `commit_lock` through a commit, which is not
+    /// re-entrant, so the hook must run with no lock held. It runs once per
+    /// verify (so twice when the recheck sees a GC that began).
+    #[doc(hidden)]
+    pub fn test_set_ref_verify_hook(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.ref_verify_hook.lock() = f;
     }
 
     /// Set the clock of the commit time to `unix_secs` (0: the system
@@ -2529,6 +2549,7 @@ impl DictMetadataStore {
             last_stats: lk(CommitStats::default()),
             refs: lk(RefState { needs_attach: true, ..RefState::detached() }),
             clock_override: AtomicU64::new(0),
+            ref_verify_hook: lk(None),
         })
     }
 }
