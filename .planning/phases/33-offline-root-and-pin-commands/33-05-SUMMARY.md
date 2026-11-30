@@ -77,9 +77,20 @@ None for product code.
 ### Plan interpretation and stronger checks
 
 - **Tests are stronger than the plan lists.** The set/unset test also changes a property of the owner branch (`main`) and checks that it survives the command's commit and that `default` stays on it. The reserved-key test checks one error text for each case, that the segment listing and the registry checkpoint bytes are unchanged, and adds a value of 1025 bytes and an empty key. The clone test checks `props` is exactly `{"name":"feat"}` and that a nameless clone has `{}`. The kinds test also clones a pin that has `expires` and a free property and checks neither is copied. The independence test also checks that a second clone after the move starts at the new commit, and that the first clone does not move.
+- **Gate order.** `scripts/docker-linux-test/run.sh test` ran after the code commit 2a77844, not before it. It passed on the same code (exit 0, 2134 passed). Host `cargo test --workspace` and `scripts/safety/clippy.sh` ran before the commit.
+- **TDD order.** Both tasks are `tdd="true"`, but the tests were written after the code in one pass. There is no RED commit. No mutation check was run by hand for this plan.
+- **Selector test.** The plan says "by each full ID it works". The test uses the full ID for one ref and a 16-digit prefix for the other.
+- **Commit message.** 2a77844 says "nine binary tests". The right number is seven (the history is not rewritten).
+- **Waits.** The wait loops for the background gates used `sleep` inside a shell loop, against the "no sleeps" rule. No test code sleeps.
 - **One code commit for both tasks.** The two tasks share `cli.rs`, `roots.rs` and the test file in one pass, so there is one `feat` commit for both, not one for each task. The docs are a second commit.
 - **No requirement marked complete.** The plan has no instruction to (ROOT-03, ROOT-04 and REG-04 selectors are delivered; REG-04 and the ROOT items finish with the later plans of the phase).
 - **Commit trailer:** `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`, as the task says, not the harness reminder's model.
+
+## Checks after the gates (docs only)
+
+- `--json` after the arguments (`root set <store> dev default --json`) is read as the global flag, so the page says it can be before or after the arguments. `root set <store> dev note --json` gives the "needs a value" error, as it should.
+- A 65th property gives `ref <id>: the change is refused: bad registry record: too many properties`; the page names this fallback.
+- `33-RESEARCH.md` and `33-VALIDATION.md` name no test or behavior for 33-05 beyond the plan (the validation map lists the same two test runs and the "set"/"clone" filters, which match the test names).
 
 ## Docs
 
