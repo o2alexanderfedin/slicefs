@@ -99,10 +99,10 @@ fn test_truncated_record_is_skipped() {
     assert_eq!(entries.len(), 1);
 }
 
-/// A record with an unknown type (good CRC and sequence) is skipped; the
-/// records after it are read.
+/// A record with an unknown type (good CRC and sequence) is returned as
+/// `Bad`, not skipped; the records after it are still read.
 #[test]
-fn test_unknown_record_type_skipped() {
+fn test_unknown_record_type_is_bad() {
     use std::io::Write;
     use metadata::segment::frame_record;
 
@@ -120,8 +120,9 @@ fn test_unknown_record_type_skipped() {
     }
 
     let entries: Vec<SegmentEntry> = SegmentReader::open(&path).unwrap().collect();
-    assert_eq!(entries.len(), 1, "should skip unknown type and read valid entry");
-    match &entries[0] {
+    assert_eq!(entries.len(), 2, "the unknown type is a Bad entry, then the valid entry");
+    assert!(matches!(&entries[0], SegmentEntry::Bad { record_type: 0xFE, .. }));
+    match &entries[1] {
         SegmentEntry::RootUpdate(RootState { root, .. }) => assert_eq!(root, &make_key(7)),
         _ => panic!("expected RootUpdate"),
     }

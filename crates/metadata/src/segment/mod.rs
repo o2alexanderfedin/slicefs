@@ -19,9 +19,14 @@
 //! Cut payload: 16 bytes — prev_id(8) + records(8): the first record of a
 //!   segment that a commit started (#108). The write log goes on from segment
 //!   `prev_id`, which had `records` records at the cut.
+//! RefPut payload (0x05): one `RefEntry` (`RefEntry::encode`).
+//! RefDel payload (0x06): 16 bytes, the `RefId` of the ref to remove.
 //! EofMarker: no payload (payload_len = 0), terminates iteration
 //!
-//! The reader stops at the first cut, changed or out-of-sequence record.
+//! The reader stops at the first cut, bad-CRC or out-of-sequence record (a
+//! torn tail). A record with a good CRC and sequence that it cannot decode,
+//! or whose type it does not know, is `SegmentEntry::Bad`: a replay refuses
+//! the store and never skips the record.
 
 pub mod writer;
 pub mod reader;
@@ -43,7 +48,7 @@ pub(crate) const SNAPSHOT_NAME_LEN: usize = SNAPSHOT_CREATED_AT + 8;
 pub(crate) const SNAPSHOT_MIN: usize = SNAPSHOT_NAME_LEN + 4;
 use thiserror::Error;
 
-use crate::registry::{RefId, Registry};
+use crate::registry::{RefEntry, RefId, Registry};
 use crate::snapshot::SnapshotEntry;
 
 /// Errors returned by segment-level operations.
@@ -151,6 +156,8 @@ pub fn scan_store(segments_dir: &Path) -> Result<StoreState, SegmentError> {
         spans.push(LogSpan { path, pos, seq, end_seq: seq });
         let mut first = true;
         while let Some(entry) = reader.next() {
+            // The number of the record that `next` returned.
+            let rec_no = reader.cursor().1 - 1;
             if first && !matches!(entry, SegmentEntry::Cut { .. }) {
                 // A segment that a mount started (no Cut record): its
                 // requests come after the replay of that mount, so they
@@ -194,6 +201,24 @@ pub fn scan_store(segments_dir: &Path) -> Result<StoreState, SegmentError> {
                     broken = !whole;
                 }
                 SegmentEntry::Cut { .. } => {}
+                // A ref change between commits. It is synced on its own, so
+                // it applies whatever the write log's link says. A later
+                // RootUpdate replaces the whole registry, so a change in an
+                // older segment cannot reach a later checkpoint.
+                SegmentEntry::RefPut(bytes) => {
+                    let e = RefEntry::decode(&bytes).map_err(|e| {
+                        SegmentError::Corrupt(format!("{seg_name}: record {rec_no}: a RefPut does not decode: {e}"))
+                    })?;
+                    registry.apply_put(e);
+                }
+                SegmentEntry::RefDel(id) => {
+                    registry.apply_del(&id);
+                }
+                SegmentEntry::Bad { record_type, reason } => {
+                    return Err(SegmentError::Corrupt(format!(
+                        "{seg_name}: record {rec_no}: type 0x{record_type:02x}: {reason}"
+                    )));
+                }
                 SegmentEntry::Op { .. } if !broken => ops += 1,
                 SegmentEntry::Op { .. } => {}
             }
@@ -310,18 +335,18 @@ impl Iterator for WriteLogRecords<'_> {
                 }
             };
             let entry = reader.next();
-            // The reader skips records of unknown types, so one call can read
-            // past the span: a record there was not seen by pass 1.
-            if reader.cursor().1 > self.end_seq {
-                return self.changed("a record after the end of the log");
-            }
             match entry {
                 Some(SegmentEntry::Op { bytes }) => {
                     self.ops += 1;
                     return Some(Ok(bytes));
                 }
-                Some(SegmentEntry::SnapshotRecord { .. }) | Some(SegmentEntry::Cut { .. }) => {}
+                // Not operation records: ref changes are replayed by pass 1.
+                Some(SegmentEntry::SnapshotRecord { .. })
+                | Some(SegmentEntry::Cut { .. })
+                | Some(SegmentEntry::RefPut(_))
+                | Some(SegmentEntry::RefDel(_)) => {}
                 Some(SegmentEntry::RootUpdate(_)) => return self.changed("a root after the last root"),
+                Some(SegmentEntry::Bad { .. }) => return self.changed("a record that does not decode"),
                 // A record that pass 1 also read as the end of the segment
                 // (an EOF marker, a bad root): the span ends here.
                 None if reader.cursor().1 == self.end_seq => {}
@@ -393,15 +418,16 @@ pub fn frame_record(record_type: u8, seq: u64, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Record type discriminants.
-///
-/// 0x01 (formerly DictEntry) is no longer used but reserved for legacy skip.
+/// Record type discriminants. 0x01 (formerly DictEntry) is not used; it is
+/// an unknown type, like any other value not listed.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordType {
     RootUpdate     = 0x02,
     SnapshotRecord = 0x03,
     Cut            = 0x04,
+    RefPut         = 0x05,
+    RefDel         = 0x06,
     Op             = 0x10,
     EofMarker      = 0xFF,
 }
@@ -409,10 +435,11 @@ pub enum RecordType {
 impl RecordType {
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
-            0x01 => None, // legacy DictEntry — caller should skip payload_len bytes
             0x02 => Some(RecordType::RootUpdate),
             0x03 => Some(RecordType::SnapshotRecord),
             0x04 => Some(RecordType::Cut),
+            0x05 => Some(RecordType::RefPut),
+            0x06 => Some(RecordType::RefDel),
             0x10 => Some(RecordType::Op),
             0xFF => Some(RecordType::EofMarker),
             _ => None,
@@ -527,6 +554,14 @@ pub enum SegmentEntry {
     /// First record of a segment that a commit started (#108): the log goes
     /// on from segment `prev_id`, which had `records` records at the cut.
     Cut { prev_id: u64, records: u64 },
+    /// A ref added or replaced between commits: the bytes of a `RefEntry`
+    /// (decoded by the replay, so the reader stays cheap).
+    RefPut(Vec<u8>),
+    /// A ref removed between commits.
+    RefDel(RefId),
+    /// A record with a good CRC and sequence that the reader cannot decode,
+    /// or of a type it does not know. Never written; a replay refuses it.
+    Bad { record_type: u8, reason: String },
 }
 
 impl SegmentEntry {
@@ -536,6 +571,11 @@ impl SegmentEntry {
             SegmentEntry::SnapshotRecord { .. } => RecordType::SnapshotRecord,
             SegmentEntry::Op { .. } => RecordType::Op,
             SegmentEntry::Cut { .. } => RecordType::Cut,
+            SegmentEntry::RefPut(_) => RecordType::RefPut,
+            SegmentEntry::RefDel(_) => RecordType::RefDel,
+            // Never written (`write_entry` refuses it); a Cut is a harmless
+            // placeholder for the match.
+            SegmentEntry::Bad { .. } => RecordType::Cut,
         }
     }
 
@@ -550,6 +590,9 @@ impl SegmentEntry {
                 buf
             }
             SegmentEntry::RootUpdate(state) => state.encode(),
+            SegmentEntry::RefPut(bytes) => bytes.clone(),
+            SegmentEntry::RefDel(id) => id.as_bytes().to_vec(),
+            SegmentEntry::Bad { .. } => Vec::new(),
             SegmentEntry::SnapshotRecord { version, root, created_at, name } => {
                 let name_bytes = name.as_deref().unwrap_or("").as_bytes();
                 let name_len = name_bytes.len() as u32;
@@ -575,6 +618,12 @@ impl SegmentEntry {
         let prev_id = u64::from_le_bytes(payload[0..8].try_into().unwrap());
         let records = u64::from_le_bytes(payload[8..16].try_into().unwrap());
         Some(SegmentEntry::Cut { prev_id, records })
+    }
+
+    /// Parse a RefDel payload: exactly the 16 bytes of a ref id.
+    pub fn parse_ref_del(payload: &[u8]) -> Option<Self> {
+        let id: [u8; 16] = payload.try_into().ok()?;
+        Some(SegmentEntry::RefDel(RefId(id)))
     }
 
     /// Parse a RootUpdate payload (see [`RootState::decode`]).

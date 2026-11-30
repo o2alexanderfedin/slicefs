@@ -56,6 +56,7 @@ impl WriteSlot {
         let mut seq = self.seq;
         for entry in entries {
             let entry = entry.borrow();
+            refuse_bad(entry)?;
             buf.extend_from_slice(&super::frame_record(entry.record_type() as u8, seq, &entry.payload_bytes()));
             seq += 1;
         }
@@ -141,6 +142,7 @@ impl SegmentWriter {
         if self.in_flight.is_some() {
             return Err(in_flight_error());
         }
+        refuse_bad(entry)?;
         let payload = entry.payload_bytes();
         let frame = super::frame_record(entry.record_type() as u8, self.seq, &payload);
         self.buf.extend_from_slice(&frame);
@@ -336,6 +338,14 @@ impl Drop for SegmentWriter {
             let _ = self.write_buf();
         }
     }
+}
+
+/// A `Bad` entry stands for a record that cannot be read; it is not written.
+fn refuse_bad(entry: &SegmentEntry) -> io::Result<()> {
+    if matches!(entry, SegmentEntry::Bad { .. }) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a Bad segment entry is not written"));
+    }
+    Ok(())
 }
 
 fn in_flight_error() -> io::Error {

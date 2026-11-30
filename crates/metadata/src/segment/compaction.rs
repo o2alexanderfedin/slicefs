@@ -68,11 +68,14 @@ pub fn compact_segment(
                 writer.write_entry(&entry)?;
                 result.entries_kept += 1;
             }
-            SegmentEntry::Op { .. } | SegmentEntry::Cut { .. } => {
+            SegmentEntry::Op { .. } | SegmentEntry::Cut { .. } | SegmentEntry::RefPut(_) | SegmentEntry::RefDel(_) => {
                 // Write-log records (#20): the ones after the last root are
                 // not in any root yet; dropping them would lose fsynced data.
                 writer.write_entry(&entry)?;
                 result.entries_kept += 1;
+            }
+            SegmentEntry::Bad { .. } => {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "a record does not decode").into());
             }
         }
     }

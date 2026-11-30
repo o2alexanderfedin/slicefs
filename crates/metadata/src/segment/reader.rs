@@ -8,8 +8,10 @@ use super::{RecordType, SegmentEntry, SegmentHeader};
 
 /// Reads entries from a segment file.
 ///
-/// Crash-tolerant: a torn tail (a cut, changed or out-of-sequence record) ends
-/// the iteration. Unknown record types are skipped.
+/// Crash-tolerant: a torn tail (a cut, bad-CRC or out-of-sequence record) ends
+/// the iteration. A record with a good CRC and sequence that does not decode,
+/// or of an unknown type, is returned as `SegmentEntry::Bad`; the reader never
+/// skips it.
 pub struct SegmentReader {
     inner: BufReader<File>,
     /// Sequence number that the next record must have.
@@ -73,35 +75,37 @@ fn read_exact_or_none(reader: &mut BufReader<File>, n: usize) -> Option<Vec<u8>>
 impl Iterator for SegmentReader {
     type Item = SegmentEntry;
 
-    /// The next good record. Stops at the end of the file, at an EOF marker,
-    /// and at the first record that is cut, has a bad CRC, or is out of
-    /// sequence: after a crash only the tail can be torn, and nothing after a
-    /// bad record can be trusted.
+    /// The next record. Stops at the end of the file, at an EOF marker, and at
+    /// the first record that is cut, has a bad CRC, or is out of sequence:
+    /// after a crash only the tail can be torn, and nothing after a bad record
+    /// can be trusted. A record that passes those checks but does not decode
+    /// is `SegmentEntry::Bad`.
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let head = read_exact_or_none(&mut self.inner, super::FRAME_HEAD)?;
-            let record_type = head[0];
-            let payload_len = u32::from_le_bytes(head[1..5].try_into().unwrap()) as usize;
-            let seq = u64::from_le_bytes(head[5..13].try_into().unwrap());
-            if payload_len > super::MAX_PAYLOAD || seq != self.next_seq {
-                return None;
-            }
-            let payload = read_exact_or_none(&mut self.inner, payload_len)?;
-            let crc = read_exact_or_none(&mut self.inner, 4)?;
-            let want = crc32c::crc32c_append(crc32c::crc32c(&head), &payload);
-            if u32::from_le_bytes(crc.try_into().unwrap()) != want {
-                return None;
-            }
-            self.next_seq += 1;
-            self.pos += (super::FRAME_HEAD + payload_len + 4) as u64;
-            match RecordType::from_u8(record_type) {
-                Some(RecordType::EofMarker) => return None,
-                Some(RecordType::RootUpdate) => return SegmentEntry::parse_root_update(&payload),
-                Some(RecordType::SnapshotRecord) => return SegmentEntry::parse_snapshot_record(&payload),
-                Some(RecordType::Op) => return Some(SegmentEntry::Op { bytes: payload }),
-                Some(RecordType::Cut) => return SegmentEntry::parse_cut(&payload),
-                None => continue, // a type this version does not know
-            }
+        let head = read_exact_or_none(&mut self.inner, super::FRAME_HEAD)?;
+        let record_type = head[0];
+        let payload_len = u32::from_le_bytes(head[1..5].try_into().unwrap()) as usize;
+        let seq = u64::from_le_bytes(head[5..13].try_into().unwrap());
+        if payload_len > super::MAX_PAYLOAD || seq != self.next_seq {
+            return None;
         }
+        let payload = read_exact_or_none(&mut self.inner, payload_len)?;
+        let crc = read_exact_or_none(&mut self.inner, 4)?;
+        let want = crc32c::crc32c_append(crc32c::crc32c(&head), &payload);
+        if u32::from_le_bytes(crc.try_into().unwrap()) != want {
+            return None;
+        }
+        self.next_seq += 1;
+        self.pos += (super::FRAME_HEAD + payload_len + 4) as u64;
+        let (entry, what) = match RecordType::from_u8(record_type) {
+            Some(RecordType::EofMarker) => return None,
+            Some(RecordType::RootUpdate) => (SegmentEntry::parse_root_update(&payload), "a root update that does not decode"),
+            Some(RecordType::SnapshotRecord) => (SegmentEntry::parse_snapshot_record(&payload), "a snapshot record that does not decode"),
+            Some(RecordType::Op) => (Some(SegmentEntry::Op { bytes: payload }), ""),
+            Some(RecordType::Cut) => (SegmentEntry::parse_cut(&payload), "a cut record that is too short"),
+            Some(RecordType::RefPut) => (Some(SegmentEntry::RefPut(payload)), ""),
+            Some(RecordType::RefDel) => (SegmentEntry::parse_ref_del(&payload), "a ref delete that is not 16 bytes"),
+            None => (None, "a record type this version does not know"),
+        };
+        Some(entry.unwrap_or_else(|| SegmentEntry::Bad { record_type, reason: what.to_owned() }))
     }
 }
