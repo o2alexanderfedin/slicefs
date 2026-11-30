@@ -353,6 +353,28 @@ fn a_ref_change_during_a_gc_is_not_hidden_by_the_skip() {
     assert_eq!(fs.take_gc_roots_at(), None, "taken once");
 }
 
+/// One GC run can take its roots more than once (the exact try, then each
+/// part of the partitioned fallback). The state kept is the first: a ref
+/// change between two takes ends the skip.
+#[test]
+fn a_ref_change_between_two_root_takes_of_one_run_is_not_hidden() {
+    let (fx, fs) = build();
+    let stop = AtomicBool::new(false);
+    let (gc, boundary) = fs.gc_start().unwrap();
+    fs.gc_content(&gc, boundary, &stop).unwrap().expect("not stopped");
+    assert!(fs.meta().del_ref(&fx.pin).unwrap());
+    let (gc, boundary) = fs.gc_start().unwrap();
+    fs.gc_content(&gc, boundary, &stop).unwrap().expect("not stopped");
+    let (last_root, last_epoch) = fs.take_gc_roots_at().expect("the GC took its roots");
+    assert!(!online_gc::is_unchanged(
+        last_root,
+        last_epoch,
+        fs.meta().current_root(),
+        fs.meta().registry_epoch(),
+        fs.meta().has_uncommitted_changes(),
+    ));
+}
+
 /// File name and size of everything under `dir`.
 fn listing(dir: &Path) -> BTreeMap<String, u64> {
     let mut out = BTreeMap::new();

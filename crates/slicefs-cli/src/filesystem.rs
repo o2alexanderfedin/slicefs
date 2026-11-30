@@ -1345,9 +1345,10 @@ impl SliceFsFilesystem {
         }
     }
 
-    /// The head tree and the registry epoch when the last online GC took its
-    /// roots, once (`None` after that, or if no GC took roots since). The
-    /// GC thread records them for its skip (`online_gc::is_unchanged`).
+    /// The head tree and the registry epoch when an online GC first took its
+    /// roots since the last take, once (`None` after that, or if no GC took
+    /// roots since). The GC thread takes it before and after each run and
+    /// records it for its skip (`online_gc::is_unchanged`).
     pub fn take_gc_roots_at(&self) -> Option<(Option<ObjectKey>, u64)> {
         self.gc_roots_at.lock().take()
     }
@@ -2458,7 +2459,10 @@ impl SliceFsFilesystem {
         // (GC-01). A registry commit that cannot be read stops the GC.
         let roots = match self.meta.gc_roots_at() {
             Ok((r, at)) => {
-                *self.gc_roots_at.lock() = Some(at);
+                // The first take of a run is kept: a run can take roots
+                // again (the partitioned fallback), and a change between
+                // two takes must still count as a change.
+                self.gc_roots_at.lock().get_or_insert(at);
                 r
             }
             Err(e) => {
