@@ -236,6 +236,9 @@ fn the_registry_survives_a_commit_and_a_reload() {
     let wal = create_wal(WalConfig::PerOp, dir.path(), 9).unwrap();
     let mut meta = meta;
     meta.set_wal(wal);
+    // The reloaded store has no test clock yet: a commit at the real time
+    // would raise the high-water time above the registry built at CLOCK.
+    meta.test_set_clock(CLOCK);
     change(&meta, "c");
     meta.commit().unwrap();
     meta.shutdown_wal().unwrap();
@@ -260,4 +263,82 @@ fn a_bad_checkpoint_fails_the_scan() {
     let err = scan_store(&segs).unwrap_err().to_string();
     assert!(err.contains("segment-000001.seg"), "names the segment: {err}");
     assert!(err.contains("registry checkpoint"), "says what failed: {err}");
+}
+
+/// CONTEXT [Research OQ3]: every commit puts its time into the high-water
+/// time of the checkpoint, and the high-water time never goes down.
+#[test]
+fn commits_raise_the_high_water_time_and_never_lower_it() {
+    let dir = TempDir::new().unwrap();
+    // A ref created 100 s before the clock of the commit.
+    let mut registry = Registry::new();
+    registry.apply_put(RefEntry {
+        id: RefId::new_v7((CLOCK - 100) * 1000, [3; 10]),
+        kind: RefKind::Tag,
+        target: ObjectKey::example(77),
+        created_at: CLOCK - 100,
+        parent: None,
+        props: [("name".to_owned(), "old".to_owned())].into(),
+    });
+    assert_eq!(registry.high_water(), CLOCK - 100);
+    {
+        let meta = store(&dir, WalConfig::PerOp);
+        meta.attach_refs(RefsInit { node_id: [0; 16], owner: RefId::NIL, head: None, registry });
+        assert_eq!(meta.high_water(), CLOCK - 100);
+        assert_eq!(meta.owner(), RefId::NIL);
+        change(&meta, "a");
+        meta.commit().unwrap();
+        assert_eq!(scan_store(&segments(&dir)).unwrap().registry.high_water(), CLOCK);
+        assert_eq!(meta.high_water(), CLOCK, "memory and disk agree");
+        assert_eq!(meta.high_water(), meta.registry().high_water());
+        // A later commit with a clock that went back keeps the high water.
+        meta.test_set_clock(CLOCK - 50);
+        change(&meta, "b");
+        meta.commit().unwrap();
+        assert_eq!(scan_store(&segments(&dir)).unwrap().registry.high_water(), CLOCK);
+        // note_time raises it in memory; a commit that changes no tree makes it durable.
+        meta.test_set_clock(CLOCK);
+        meta.note_time(CLOCK + 500);
+        assert_eq!(meta.high_water(), CLOCK + 500);
+        assert_eq!(scan_store(&segments(&dir)).unwrap().registry.high_water(), CLOCK, "not durable before a commit");
+        meta.commit().unwrap();
+        assert!(scan_store(&segments(&dir)).unwrap().registry.high_water() >= CLOCK + 500);
+        // note_time with a lower time does nothing.
+        meta.note_time(5);
+        assert_eq!(meta.high_water(), CLOCK + 500);
+        meta.shutdown_wal().unwrap();
+    }
+    // After a reload the high-water time is still there, and a commit of the
+    // reloaded store at an earlier clock (C - 50) does not lower it.
+    let state = scan_store(&segments(&dir)).unwrap();
+    let high = state.registry.high_water();
+    assert!(high >= CLOCK + 500);
+    let head = state.head.unwrap();
+    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+    let mut meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
+    meta.attach_refs(RefsInit { node_id: [0; 16], owner: head.owner, head: Some((head.commit, head.root)), registry: state.registry });
+    assert_eq!(meta.high_water(), high, "attach keeps the scanned high-water time");
+    meta.set_wal(create_wal(WalConfig::PerOp, dir.path(), 50).unwrap());
+    meta.test_set_clock(CLOCK - 50);
+    change(&meta, "c");
+    meta.commit().unwrap();
+    meta.shutdown_wal().unwrap();
+    assert_eq!(scan_store(&segments(&dir)).unwrap().registry.high_water(), high, "an earlier clock does not lower it");
+}
+
+/// An unchanged-tree commit (the tree is the head's tree) still raises the
+/// high-water time with the clock.
+#[test]
+fn an_unchanged_commit_raises_the_high_water_time_with_the_clock() {
+    let dir = TempDir::new().unwrap();
+    let meta = store(&dir, WalConfig::PerOp);
+    meta.attach_refs(RefsInit { node_id: [0; 16], owner: RefId::NIL, head: None, registry: Registry::new() });
+    change(&meta, "a");
+    meta.commit().unwrap();
+    let head = meta.head_commit().unwrap();
+    assert_eq!(scan_store(&segments(&dir)).unwrap().registry.high_water(), CLOCK);
+    meta.test_set_clock(CLOCK + 900);
+    meta.commit().unwrap();
+    assert_eq!(meta.head_commit().unwrap(), head, "the tree did not change: no new commit");
+    assert_eq!(scan_store(&segments(&dir)).unwrap().registry.high_water(), CLOCK + 900);
 }

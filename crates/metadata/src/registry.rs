@@ -373,10 +373,10 @@ impl RefEntry {
                 return bad("the default property must be 1");
             }
         }
-        if let Some(v) = self.props.get(PROP_EXPIRES) {
-            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || v.parse::<u64>().is_err() {
-                return bad("the expires property must be decimal Unix seconds");
-            }
+        if let Some(v) = self.props.get(PROP_EXPIRES)
+            && (v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || v.parse::<u64>().is_err())
+        {
+            return bad("the expires property must be decimal Unix seconds");
         }
         Ok(())
     }
@@ -546,10 +546,10 @@ impl Registry {
     pub fn set_default(&mut self, id: Option<RefId>) {
         match id {
             None => {
-                if let Some(d) = self.default.take() {
-                    if let Some(e) = self.refs.get_mut(&d) {
-                        e.props.remove(PROP_DEFAULT);
-                    }
+                if let Some(d) = self.default.take()
+                    && let Some(e) = self.refs.get_mut(&d)
+                {
+                    e.props.remove(PROP_DEFAULT);
                 }
             }
             Some(id) => {
@@ -575,10 +575,10 @@ impl Registry {
     fn insert_keeping_the_default_rule(&mut self, entry: RefEntry) {
         let id = entry.id;
         if entry.props.contains_key(PROP_DEFAULT) {
-            if let Some(prev) = self.default.filter(|p| *p != id) {
-                if let Some(e) = self.refs.get_mut(&prev) {
-                    e.props.remove(PROP_DEFAULT);
-                }
+            if let Some(prev) = self.default.filter(|p| *p != id)
+                && let Some(e) = self.refs.get_mut(&prev)
+            {
+                e.props.remove(PROP_DEFAULT);
             }
             self.default = Some(id);
         } else if self.default == Some(id) {

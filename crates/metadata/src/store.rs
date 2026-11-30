@@ -1413,6 +1413,10 @@ impl DictMetadataStore {
         // A changing commit moves the owner ref to the new commit in the same
         // checkpoint, so the head and the owner ref never disagree.
         let mut registry = self.refs.lock().registry.clone();
+        // Every root record carries the commit time in the high-water time
+        // (an unchanged-tree commit too), so the highest time the registry
+        // has seen survives a reload and never goes down.
+        registry.note_time(commit_time.unwrap_or_else(|| self.now_secs()));
         if let Some(time) = commit_time
             && owner != RefId::NIL
         {
@@ -1495,6 +1499,9 @@ impl DictMetadataStore {
         {
             let mut r = self.refs.lock();
             r.head = Some((commit_key, root_digest));
+            // `note_time` takes only the `refs` lock: one that ran since the
+            // copy above must not be lost, the high-water time never goes down.
+            registry.note_time(r.registry.high_water());
             r.registry = registry;
         }
         self.committed_changes.store(p.changes, Ordering::Relaxed);
@@ -1681,6 +1688,25 @@ impl DictMetadataStore {
     /// Grows by 1 on every `put_ref` and `del_ref`.
     pub fn registry_epoch(&self) -> u64 {
         self.refs.lock().epoch
+    }
+
+    /// The high-water time of the registry, in Unix seconds: the highest time
+    /// it has seen (see `Registry::high_water`).
+    pub fn high_water(&self) -> u64 {
+        self.refs.lock().registry.high_water()
+    }
+
+    /// Raise the high-water time to `t` when `t` is larger. The expiry pass
+    /// calls it with its `now`. It becomes durable at the next commit; no
+    /// record is written here.
+    pub fn note_time(&self, t: u64) {
+        self.refs.lock().registry.note_time(t);
+    }
+
+    /// The ref this store is attached to as its owner; `RefId::NIL` for a
+    /// store made by `new` that has not been attached.
+    pub fn owner(&self) -> RefId {
+        self.refs.lock().owner
     }
 
     /// The head commit: the commit object of the last commit (or of the
