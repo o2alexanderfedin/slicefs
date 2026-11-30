@@ -6,17 +6,17 @@
 //! slicefs gc [--full] <store>
 //! ```
 //!
-//! `--full` runs a full GC: an exact mark in sorted temp files and no
-//! holes, so every dead object goes (see `ChunkStore::gc_finish_full`).
-//! In both modes the mark walk sorts its keys in a 4 MiB buffer and, when
-//! they do not fit, in temp files (`<store>/gc-tmp`), so the RAM of the walk
-//! does not grow with the file or snapshot count (#207). The normal GC also
-//! holds its mark, a Bloom filter of about 1.25 bytes per stored object; the
-//! full GC holds none (its exact mark is in temp files). Disk: about 33
-//! bytes per key per root, up to twice that at the last merge (and for
-//! `--full` the exact mark, about 33 bytes per object, up to twice that); a
-//! GC without that much free space does not start. Both modes print the
-//! disk usage of the store before and after.
+//! Both modes have an exact mark in sorted temp files (`<store>/gc-tmp`),
+//! so the RAM of the mark does not grow with the file, object or snapshot
+//! count (#207). The normal GC (`ChunkStore::gc_finish_exact`) punches
+//! mostly live packs and compacts mostly dead ones; `--full` compacts every
+//! pack with a dead record and punches nothing, so every dead object goes
+//! (`ChunkStore::gc_finish_full`). The mark walk sorts its keys in a 4 MiB
+//! buffer and, when they do not fit, in temp files. Disk: about 33 bytes
+//! per key per root, up to twice that at the last merge, and the exact mark
+//! (about 33 bytes per object, up to twice that); a GC without that much
+//! free space does not start. Both modes print the disk usage of the store
+//! before and after.
 //!
 //! The command:
 //! 1. If the store is mounted (`mount.lock` present), asks the mount to run
@@ -35,7 +35,7 @@ use std::sync::Arc;
 use chunk_store::ChunkStore;
 use slicefs_traits::key::ObjectKey;
 
-use metadata::gc::{live_objects, live_objects_exact, GarbageCollector};
+use metadata::gc::{live_objects_exact, GarbageCollector};
 use metadata::segment::load_store_from_segments;
 
 /// Bytes of all files under `path`: (apparent size, allocated on disk).
@@ -109,28 +109,21 @@ pub fn gc_on_open_store(
     full: bool,
 ) -> Result<chunk_store::GcStats, Box<dyn std::error::Error>> {
     let no_stop = std::sync::atomic::AtomicBool::new(false);
-    let content = if full {
-        let boundary = cs.gc_begin_full()?;
-        let marked = live_objects_exact(cs, roots, &[], &no_stop);
-        let ids = match marked {
-            Ok(Some(ids)) => ids,
-            Ok(None) => {
-                cs.gc_abort();
-                return Err("GC mark stopped, nothing deleted".into());
-            }
-            Err(e) => {
-                cs.gc_abort();
-                return Err(format!("GC mark failed, nothing deleted: {}", e).into());
-            }
-        };
-        cs.gc_finish_full(ids, boundary)
-    } else {
-        let ids = live_objects(cs, roots, &[], &no_stop)
-            .map_err(|e| format!("GC mark failed, nothing deleted: {}", e))?
-            .ok_or("GC mark stopped, nothing deleted")?;
-        let boundary = cs.gc_begin()?;
-        cs.gc_finish(&ids, boundary)
-    }
+    // Both kinds use the exact mark in temp files (bounded RAM, #207); a
+    // full GC also compacts every pack with a dead record.
+    let boundary = cs.gc_begin_full()?;
+    let ids = match live_objects_exact(cs, roots, &[], &no_stop) {
+        Ok(Some(ids)) => ids,
+        Ok(None) => {
+            cs.gc_abort();
+            return Err("GC mark stopped, nothing deleted".into());
+        }
+        Err(e) => {
+            cs.gc_abort();
+            return Err(format!("GC mark failed, nothing deleted: {}", e).into());
+        }
+    };
+    let content = if full { cs.gc_finish_full(ids, boundary) } else { cs.gc_finish_exact(ids, boundary) }
     .map_err(|e| format!("GC of file content failed: {}", e))?;
     Ok(content)
 }

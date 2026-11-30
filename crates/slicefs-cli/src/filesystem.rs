@@ -2392,18 +2392,11 @@ impl SliceFsFilesystem {
     /// RAM, so they need no root. An overlay base is in the manifest and is
     /// also a file root here. A rebase runs inside a callback that holds
     /// `commit_gate.read()`, so it never straddles `gc_begin`.
+    ///
+    /// Every GC has an exact mark (#207), so the start is
+    /// `ChunkStore::gc_begin_full`: the objects put or read during the GC go
+    /// to an exact set in temp files.
     pub fn gc_start(&self) -> Result<(metadata::gc::OnlineGc, u64), String> {
-        self.gc_start_mode(false)
-    }
-
-    /// As [`SliceFsFilesystem::gc_start`], for a full GC
-    /// (`ChunkStore::gc_begin_full`: the objects put or read during the GC
-    /// go to an exact set in temp files).
-    pub fn gc_start_full(&self) -> Result<(metadata::gc::OnlineGc, u64), String> {
-        self.gc_start_mode(true)
-    }
-
-    fn gc_start_mode(&self, full: bool) -> Result<(metadata::gc::OnlineGc, u64), String> {
         if !Arc::ptr_eq(&self.io, self.meta.io()) {
             return Err("file system and metadata do not share one StoreIo".into());
         }
@@ -2417,8 +2410,7 @@ impl SliceFsFilesystem {
         let gate = self.gate_exclusive();
         // From here the chunk store keeps each object put or read (nodes and
         // file content), and the GC changes only packs up to `boundary`.
-        let begin = if full { self.content.gc_begin_full() } else { self.content.gc_begin() };
-        let boundary = begin.map_err(|e| format!("GC start: chunk store error: {e}"))?;
+        let boundary = self.content.gc_begin_full().map_err(|e| format!("GC start: chunk store error: {e}"))?;
         let mut file_roots = Vec::new();
         let mut states: Vec<Stream> = Vec::new();
         // One cell lock at a time (the exclusive gate is held).
@@ -2482,14 +2474,17 @@ impl SliceFsFilesystem {
         mark_pacer: &dyn chunk_store::GcPacer,
         sweep_pacer: &dyn chunk_store::GcPacer,
     ) -> Result<Option<chunk_store::GcStats>, String> {
-        let (gc, boundary) = self.gc_start_mode(full)?;
+        let (gc, boundary) = self.gc_start()?;
         let cs = &self.content;
-        let r = if full {
-            gc.live_exact_paced(stop, mark_pacer)
-                .map(|m| m.map(|ids| cs.gc_finish_full_paced(ids, boundary, sweep_pacer)))
-        } else {
-            gc.live_paced(stop, mark_pacer).map(|m| m.map(|ids| cs.gc_finish_paced(&ids, boundary, sweep_pacer)))
-        };
+        let r = gc.live_exact_paced(stop, mark_pacer).map(|m| {
+            m.map(|ids| {
+                if full {
+                    cs.gc_finish_full_paced(ids, boundary, sweep_pacer)
+                } else {
+                    cs.gc_finish_exact_paced(ids, boundary, sweep_pacer)
+                }
+            })
+        });
         match r {
             Ok(Some(swept)) => swept.map(Some).map_err(|e| format!("GC failed: {e}")),
             Ok(None) => {
@@ -2510,7 +2505,7 @@ impl SliceFsFilesystem {
         &self,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<chunk_store::GcStats>, String> {
-        let (gc, boundary) = self.gc_start_full()?;
+        let (gc, boundary) = self.gc_start()?;
         let cs = &self.content;
         match gc.live_exact(stop) {
             Ok(Some(ids)) => cs.gc_finish_full(ids, boundary).map(Some).map_err(|e| format!("GC failed: {e}")),
@@ -2536,8 +2531,8 @@ impl SliceFsFilesystem {
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<chunk_store::GcStats>, String> {
         let cs = &self.content;
-        match gc.live(stop) {
-            Ok(Some(ids)) => cs.gc_finish(&ids, boundary).map(Some).map_err(|e| format!("GC failed: {e}")),
+        match gc.live_exact(stop) {
+            Ok(Some(ids)) => cs.gc_finish_exact(ids, boundary).map(Some).map_err(|e| format!("GC failed: {e}")),
             Ok(None) => {
                 cs.gc_abort();
                 Ok(None)

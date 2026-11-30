@@ -234,3 +234,79 @@ fn a_full_gc_without_a_temp_dir_fails_before_it_changes_anything() {
     assert!(s.gc_begin_full().is_err());
     assert!(s.exact_mark().is_err());
 }
+
+fn exact_gc(s: &ChunkStore, live: &HashSet<ObjectId>) -> chunk_store::GcStats {
+    let b = s.gc_begin_full().unwrap();
+    let mut m = s.exact_mark().unwrap();
+    for id in live {
+        m.insert(id).unwrap();
+    }
+    s.gc_finish_exact(m, b).unwrap()
+}
+
+/// The exact normal GC (#207): the policy of `gc_finish` (it punches mostly
+/// live packs), with the exact mark of a full GC, so a false positive keeps
+/// nothing. It leaves only the dead records that no whole block holds.
+#[test]
+fn an_exact_normal_gc_punches_and_keeps_no_false_positive() {
+    let tmp = TempDir::new().unwrap();
+    let o = opts(tmp.path());
+    let mem = MemIo::new();
+    let s = open(&mem, &o);
+    // Chunk-sized objects, runs of 3 dead among 7 live (mostly live packs),
+    // and then a stretch of dead ones (a mostly dead pack).
+    let objs: Vec<Obj> = (0..160).map(|i| { let d = random(8000, 700 + i); (s.put(&d).unwrap(), d) }).collect();
+    let live: HashSet<ObjectId> =
+        objs.iter().enumerate().filter(|(i, _)| *i < 120 && i % 10 >= 3).map(|(_, (id, _))| *id).collect();
+    let st = exact_gc(&s, &live);
+    assert!(st.packs_punched > 0, "{st:?}");
+    assert!(st.packs_deleted + st.packs_compacted > 0, "{st:?}");
+    let left = objs.iter().filter(|(id, _)| !live.contains(id) && s.contains(id)).count() as u64;
+    assert!(left <= 1, "dead objects left: {left}: {st:?}");
+    assert_eq!(st.dead_left, Some(left), "{st:?}");
+    for (id, d) in &objs {
+        if live.contains(id) {
+            assert_eq!(s.get(id).as_deref(), Some(d.as_slice()), "live {id:?} lost");
+        }
+    }
+    assert_eq!(std::fs::read_dir(tmp.path()).map(|d| d.count()).unwrap_or(0), 0, "temp files left");
+    s.sync().unwrap();
+    drop(s);
+    mem.crash();
+    let s = open(&mem, &o);
+    for (id, d) in &objs {
+        if live.contains(id) {
+            assert_eq!(s.get(id).as_deref(), Some(d.as_slice()), "after a reopen: live {id:?} lost");
+        }
+    }
+}
+
+/// The same `gc_finish_exact` keeps each object that is put or read during
+/// the GC, also when its touched set spills to disk.
+#[test]
+fn objects_put_or_read_during_an_exact_normal_gc_survive() {
+    let tmp = TempDir::new().unwrap();
+    let o = Options { gc_sort_chunk_ids: 4, gc_merge_fan_in: 3, ..opts(tmp.path()) };
+    let mem = MemIo::new();
+    let s = open(&mem, &o);
+    let objs = fill(&s, 300, 9);
+    let live: HashSet<ObjectId> = objs.iter().step_by(5).map(|(id, _)| *id).collect();
+    let b = s.gc_begin_full().unwrap();
+    let read: Vec<&Obj> = objs.iter().filter(|(id, _)| !live.contains(id)).take(40).collect();
+    for (id, _) in &read {
+        s.read(id).unwrap();
+    }
+    let t = random(5000, 998);
+    let tid = s.put(&t).unwrap();
+    let mut m = s.exact_mark().unwrap();
+    live.iter().for_each(|id| m.insert(id).unwrap());
+    s.gc_finish_exact(m, b).unwrap();
+    let mut kept = live.clone();
+    kept.extend(read.iter().map(|(id, _)| *id));
+    kept.insert(tid);
+    for (id, d) in objs.iter().chain(std::iter::once(&(tid, t.clone()))) {
+        if kept.contains(id) {
+            assert_eq!(s.get(id).as_deref(), Some(d.as_slice()), "kept {id:?} lost");
+        }
+    }
+}

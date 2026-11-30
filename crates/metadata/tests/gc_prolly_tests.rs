@@ -31,7 +31,10 @@ fn manifest_tree(cs: &chunk_store::ChunkStore, root: &ObjectKey) -> chunk_store:
 /// The node IDs of a tree, with `prolly::visit`.
 fn nodes_of(cs: &chunk_store::ChunkStore, tree: &chunk_store::ObjectId) -> BTreeSet<chunk_store::ObjectId> {
     let mut out = BTreeSet::new();
-    assert!(prolly::visit(&prolly::Ctx::uncached(cs), tree, &mut |v| out.insert(v.id) || true).unwrap());
+    assert!(prolly::visit(&prolly::Ctx::uncached(cs), tree, &mut |v| {
+        out.insert(v.id);
+        true
+    }).unwrap());
     out
 }
 
