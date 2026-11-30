@@ -26,7 +26,7 @@ The text output has one line for each ref, with these columns:
 | `CREATED` | The creation time, in UTC |
 | `EXPIRES` | The expiry time, in UTC, or `-` |
 | `FLAGS` | `default` for the default branch; `mounted` when a mount holds the lock of the ref |
-| `PROPS` | The other properties, as `key=value` |
+| `PROPS` | The properties other than `name`, `default` and `expires`, as `key=value` |
 
 Control characters in names and properties are escaped.
 
