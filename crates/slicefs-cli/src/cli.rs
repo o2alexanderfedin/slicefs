@@ -200,7 +200,7 @@ pub enum Cmd {
         /// which punches mostly live packs and can leave dead records that
         /// no whole 4 KiB block holds. RAM: both modes have an exact mark
         /// in sorted temp files in the store, so RAM does not grow with the
-        /// file or snapshot count. Disk: no temp file while the keys fit in
+        /// file or ref count. Disk: no temp file while the keys fit in
         /// a 4 MiB buffer; else about 33 bytes per key per root (about 3
         /// keys per file), up to twice that at the last merge, and the
         /// exact mark (about 33 bytes per object, up to twice that). With
@@ -214,7 +214,7 @@ pub enum Cmd {
     },
 
     /// Convert an offline store to another hash: rewrite every live
-    /// object, switch the root and every snapshot in one step, record the
+    /// object, switch the head and every ref in one step, record the
     /// hash, and free the old objects with a full GC. The store must not be
     /// mounted.
     Rehash {
@@ -239,7 +239,7 @@ pub enum Cmd {
 
     /// Check every stored object and list the files that a bad object damages.
     ///
-    /// It reads each object of the live root and of each snapshot once and
+    /// It reads each object of the live root and of each ref once and
     /// checks its CRC and its hash. When it finds damage, it walks the
     /// directories again and prints the paths that use each bad object. On a
     /// mounted store, writes that are not committed yet are not checked.

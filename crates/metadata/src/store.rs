@@ -43,7 +43,6 @@
 //!   is set once at the end of a successful commit and cloned by
 //!   `last_commit_stats`; no other store-rank lock and no I/O runs under it.
 
-use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}};
 
@@ -57,7 +56,6 @@ use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, Metadata
 use crate::commit::{Commit, write_commit};
 use crate::registry::{RefEntry, RefId, RefKind, Registry};
 use crate::segment::RootState;
-use crate::snapshot::SnapshotEntry;
 use crate::store_io::StoreIo;
 use crate::pmap::{MapTree, Taken, TreeIo};
 use crate::wal::{Lsn, WalCut, WalEntry, WalError, WalStrategy};
@@ -205,7 +203,6 @@ pub struct PreparedCommit<'a> {
     dirs: Taken<DirKey, DirValue>,
     logical_bytes: u64,
     inode_count: u64,
-    snapshots: Vec<SnapshotEntry>,
     wal: Option<Arc<dyn WalStrategy>>,
     cut: Option<WalCut>,
     /// Wall time of `begin_commit`, in milliseconds (for `CommitStats::presync_ms`).
@@ -350,10 +347,6 @@ pub struct DictMetadataStore {
     last_root: sync::Mutex<Option<ObjectKey>>,
     /// The work of the last successful commit. A leaf lock (see the lock-order comment).
     last_stats: sync::Mutex<CommitStats>,
-    /// Snapshot index by version number — O(1) lookup (FIX-03).
-    snapshots_by_version: sync::Mutex<HashMap<u64, SnapshotEntry>>,
-    /// Snapshot name → version mapping — O(1) name lookup (FIX-04).
-    snapshots_by_name: sync::Mutex<HashMap<String, u64>>,
     /// The ref that owns this store, the node id and the head commit (see
     /// `RefState`). A leaf lock: no I/O runs under it.
     refs: sync::Mutex<RefState>,
@@ -459,8 +452,6 @@ impl DictMetadataStore {
             commit_fault: std::sync::atomic::AtomicU8::new(0),
             last_root: lk(None),
             last_stats: lk(CommitStats::default()),
-            snapshots_by_version: lk(HashMap::new()),
-            snapshots_by_name: lk(HashMap::new()),
             refs: lk(RefState::detached()),
             clock_override: AtomicU64::new(0),
         }
@@ -629,28 +620,6 @@ impl DictMetadataStore {
         Ok(())
     }
 
-    /// Log a single WAL entry if a WAL strategy is configured.
-    ///
-    /// IMPORTANT: Do NOT hold any other Mutex when calling this — WAL I/O
-    /// may block and holding dict/inode_alloc locks would cause deadlocks.
-    /// Continue the WAL in a new segment that starts with `root` and every
-    /// snapshot record, and delete the older segments (#20). A failure leaves
-    /// the current segment in use, which is still correct (only larger).
-    fn rotate_wal(&self, state: RootState) {
-        if let Some(w) = self.wal_handle() {
-            let fails = self.wal_fail_seq.load(Ordering::SeqCst);
-            let mut seed = vec![WalEntry::RootUpdate(state)];
-            for s in self.list_snapshots() {
-                seed.push(WalEntry::Snapshot { version: s.version, root: s.root, created_at: s.created_at, name: s.name });
-            }
-            match w.rotate(&seed) {
-                // A new segment that starts with the root: the log is whole.
-                Ok(()) => { self.wal_fail_cleared.fetch_max(fails, Ordering::SeqCst); }
-                Err(e) => eprintln!("WAL rotation failed (the log keeps growing in the current segment): {e}"),
-            }
-        }
-    }
-
     /// Take the next new inode number and insert nothing, so a caller can
     /// lock the number's stripe before the inode is linked (mkdir, D-08),
     /// then create it with `create_directory_at`. A number reserved and not
@@ -712,6 +681,10 @@ impl DictMetadataStore {
         self.wal_fail_seq.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Log a single WAL entry if a WAL strategy is configured.
+    ///
+    /// IMPORTANT: Do NOT hold any other Mutex when calling this — WAL I/O
+    /// may block and holding dict/inode_alloc locks would cause deadlocks.
     fn log_wal_entry(&self, entry: &WalEntry) {
         // A clone of the handle: the `wal` slot lock is not held while the
         // log writes or syncs.
@@ -1239,7 +1212,6 @@ impl DictMetadataStore {
             dirs,
             logical_bytes: self.logical_bytes.load(Ordering::Relaxed),
             inode_count: self.inode_count.load(Ordering::Relaxed),
-            snapshots: self.list_snapshots(),
             wal,
             cut,
             begin_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -1402,10 +1374,7 @@ impl DictMetadataStore {
             // The registry goes into every seed: a commit deletes the older
             // segments, and with them the older checkpoints.
             let state = RootState { owner, commit: commit_key, root: root_digest, registry: registry.encode_checkpoint() };
-            let mut seed = vec![WalEntry::RootUpdate(state.clone())];
-            for s in &p.snapshots {
-                seed.push(WalEntry::Snapshot { version: s.version, root: s.root, created_at: s.created_at, name: s.name.clone() });
-            }
+            let seed = vec![WalEntry::RootUpdate(state.clone())];
             match &p.cut {
                 Some(cut) => {
                     wal.install_root(cut, &seed)
@@ -1457,139 +1426,6 @@ impl DictMetadataStore {
 
     pub fn current_root(&self) -> Option<ObjectKey> {
         *self.last_root.lock()
-    }
-
-    /// Load a snapshot list after store reconstruction from segment replay.
-    ///
-    /// Called by `mount.rs::load_store` after `load_store_from_segments` returns
-    /// the snapshot list. Replaces whatever is in memory (typically empty).
-    pub fn set_snapshots(&mut self, snapshots: Vec<SnapshotEntry>) {
-        let mut by_ver = self.snapshots_by_version.lock();
-        let mut by_name = self.snapshots_by_name.lock();
-        *by_ver = snapshots.iter().map(|s| (s.version, s.clone())).collect();
-        *by_name = snapshots
-            .iter()
-            .filter_map(|s| s.name.as_ref().map(|n| (n.clone(), s.version)))
-            .collect();
-    }
-
-    /// Create a snapshot of the current committed state.
-    ///
-    /// Calls `commit()` first to flush all in-memory mutations into the Dictionary,
-    /// then writes a `SnapshotRecord` to the WAL, and returns the new `SnapshotEntry`.
-    ///
-    /// Version numbers auto-increment from the max existing version + 1 (starting at 1).
-    pub fn create_snapshot(&self, name: Option<String>) -> Result<SnapshotEntry, MetaError> {
-        // Flush in-memory state to get a stable root.
-        let root = self.commit()?;
-
-        // Compute next version — O(1) from HashMap keys.
-        let version = {
-            let by_ver = self.snapshots_by_version.lock();
-            by_ver.keys().max().copied().unwrap_or(0) + 1
-        };
-
-        // Capture creation timestamp.
-        let created_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-
-        let entry = SnapshotEntry { version, name: name.clone(), root, created_at };
-
-        // Write SnapshotRecord to WAL (same path as commit writes RootUpdate).
-        self.log_wal_entry(&WalEntry::Snapshot {
-            version,
-            root,
-            created_at,
-            name,
-        });
-
-        // Insert into both indexes.
-        {
-            let mut by_ver = self.snapshots_by_version.lock();
-            by_ver.insert(entry.version, entry.clone());
-        }
-        if let Some(ref n) = entry.name {
-            let mut by_name = self.snapshots_by_name.lock();
-            by_name.insert(n.clone(), entry.version);
-        }
-
-        Ok(entry)
-    }
-
-    /// Return all snapshots sorted by version ascending.
-    pub fn list_snapshots(&self) -> Vec<SnapshotEntry> {
-        let by_ver = self.snapshots_by_version.lock();
-        let mut snaps: Vec<SnapshotEntry> = by_ver.values().cloned().collect();
-        snaps.sort_by_key(|s| s.version);
-        snaps
-    }
-
-    /// Find a snapshot by version number or name. O(1) lookup (FIX-03, FIX-04).
-    ///
-    /// - If `reference` parses as `u64`, search by version using HashMap.
-    /// - Otherwise search by name using the name→version HashMap.
-    ///
-    /// Returns the matching entry, or `None`.
-    pub fn find_snapshot(&self, reference: &str) -> Option<SnapshotEntry> {
-        if let Ok(version) = reference.parse::<u64>() {
-            self.snapshots_by_version.lock().get(&version).cloned()
-        } else {
-            let by_name = self.snapshots_by_name.lock();
-            let version = *by_name.get(reference)?;
-            drop(by_name);
-            self.snapshots_by_version.lock().get(&version).cloned()
-        }
-    }
-
-    /// Return all roots that GC must treat as live-set anchors.
-    ///
-    /// Includes every snapshot root plus the current committed root (if any).
-    /// Used by both background GC and offline `slicefs gc`.
-    pub fn snapshot_roots(&self) -> Vec<ObjectKey> {
-        let by_ver = self.snapshots_by_version.lock();
-        let mut roots: Vec<ObjectKey> = by_ver.values().map(|s| s.root).collect();
-        drop(by_ver);
-        if let Some(root) = self.current_root() {
-            roots.push(root);
-        }
-        roots
-    }
-
-    /// Write a `RootUpdate` WAL entry for an already-committed root.
-    ///
-    /// Used by `snapshot switch` to redirect the live root to a snapshot's root
-    /// without re-serializing all inode data. On next mount, segment replay will
-    /// see this `RootUpdate` as the last root, so `load_store_from_segments` will
-    /// return this root and the store will be reconstructed from the snapshot state.
-    ///
-    /// Also updates `last_root` so `current_root()` reflects the change immediately.
-    pub fn commit_root(&self, root: ObjectKey) -> Result<(), MetaError> {
-        let _serial = self.commit_lock.lock();
-        // A commit object for the new head, durable before the record that
-        // names it.
-        let (owner, commit, registry) = {
-            let r = self.refs.lock();
-            let commit = Commit {
-                tree: root,
-                parents: r.head.map(|(c, _)| c).into_iter().collect(),
-                time: self.now_secs(),
-                node: r.node_id,
-                message: None,
-            };
-            (r.owner, commit, r.registry.encode_checkpoint())
-        };
-        let mut w = NodeWriter::new(Arc::clone(&self.cs));
-        let commit_key = write_commit(&mut w, &commit);
-        w.result().map_err(|e| MetaError::Corrupted(format!("commit: node write failed: {e}")))?;
-        self.cs.sync().map_err(|e| MetaError::Corrupted(format!("commit: object sync failed: {e}")))?;
-        let state = RootState { owner, commit: commit_key, root, registry };
-        *self.last_root.lock() = Some(root);
-        self.log_wal_entry(&WalEntry::RootUpdate(state.clone()));
-        self.rotate_wal(state);
-        self.refs.lock().head = Some((commit_key, root));
-        Ok(())
     }
 
     /// Put a ref (or replace the ref with the same id), durable before this
@@ -2523,8 +2359,6 @@ impl DictMetadataStore {
             commit_fault: std::sync::atomic::AtomicU8::new(0),
             last_root: lk(Some(*root)),
             last_stats: lk(CommitStats::default()),
-            snapshots_by_version: lk(HashMap::new()),
-            snapshots_by_name: lk(HashMap::new()),
             refs: lk(RefState::detached()),
             clock_override: AtomicU64::new(0),
         })
@@ -3617,325 +3451,6 @@ mod tests {
         let mut io_guard = reloaded.io().lock().unwrap();
         let read_back = (*io_guard).get_node(&content_digest).expect("content missing");
         assert_eq!(read_back, content.as_slice());
-    }
-
-    // ── Snapshot method tests ──────────────────────────────────────────────
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_create_snapshot_returns_entry() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        let snap = store.create_snapshot(None).expect("create_snapshot should succeed");
-        assert_eq!(snap.version, 1, "first snapshot must have version 1");
-        assert!(snap.name.is_none(), "no name expected");
-        assert_ne!(snap.root, ObjectKey::ZERO, "snapshot root must not be zero");
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_create_snapshot_auto_increments_version() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        let snap1 = store.create_snapshot(None).unwrap();
-        let snap2 = store.create_snapshot(Some("v2".to_string())).unwrap();
-        assert_eq!(snap1.version, 1);
-        assert_eq!(snap2.version, 2);
-        assert_eq!(snap2.name.as_deref(), Some("v2"));
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_list_snapshots_sorted_by_version() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        store.create_snapshot(None).unwrap();
-        store.create_snapshot(None).unwrap();
-        store.create_snapshot(None).unwrap();
-
-        let list = store.list_snapshots();
-        assert_eq!(list.len(), 3);
-        assert_eq!(list[0].version, 1);
-        assert_eq!(list[1].version, 2);
-        assert_eq!(list[2].version, 3);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_find_snapshot_by_version_string() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        store.create_snapshot(None).unwrap();
-        store.create_snapshot(Some("production".to_string())).unwrap();
-
-        let found = store.find_snapshot("2").expect("should find by version string");
-        assert_eq!(found.version, 2);
-        assert_eq!(found.name.as_deref(), Some("production"));
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_find_snapshot_by_name() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        store.create_snapshot(Some("release-1.0".to_string())).unwrap();
-
-        let found = store.find_snapshot("release-1.0").expect("should find by name");
-        assert_eq!(found.name.as_deref(), Some("release-1.0"));
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_find_snapshot_returns_none_for_unknown() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        store.create_snapshot(None).unwrap();
-        assert!(store.find_snapshot("nonexistent").is_none());
-        assert!(store.find_snapshot("99").is_none());
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_snapshot_roots_includes_all_roots() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        store.create_snapshot(None).unwrap();
-        store.create_snapshot(None).unwrap();
-
-        let roots = store.snapshot_roots();
-        // snapshot_roots must include snapshot roots + current live root
-        assert!(roots.len() >= 2, "should include at least 2 roots: {:?}", roots);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_snapshot_roots_no_snapshots_returns_current_root() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        // Commit to establish a root, but no snapshots
-        store.commit().unwrap();
-        let roots = store.snapshot_roots();
-        assert_eq!(roots.len(), 1, "with no snapshots, roots should contain only current_root");
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_snapshots_survive_segment_replay() {
-        use crate::wal::{WalConfig, create_wal};
-        use crate::segment::load_store_from_segments;
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-
-        // Create a store with a snapshot
-        {
-            let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-            let (_dir, mut store) = make_store();
-            store.set_wal(wal);
-            store.create_snapshot(Some("replay-test".to_string())).unwrap();
-            store.shutdown_wal().unwrap();
-        }
-
-        // Reload from segments
-        let segs_dir = dir.path().join("segments");
-        let (_root, snapshots) = load_store_from_segments(&segs_dir).unwrap();
-        assert_eq!(snapshots.len(), 1, "snapshot must survive WAL replay");
-        assert_eq!(snapshots[0].version, 1);
-        assert_eq!(snapshots[0].name.as_deref(), Some("replay-test"));
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_set_snapshots_loads_snapshot_list() {
-        use crate::snapshot::SnapshotEntry;
-        let (_dir, store) = make_store();
-        let snap = SnapshotEntry {
-            version: 5,
-            name: Some("loaded".to_string()),
-            root: ObjectKey::example(1),
-            created_at: 12345,
-        };
-        // set_snapshots must load them so list_snapshots returns them
-        let mut store = store;
-        store.set_snapshots(vec![snap.clone()]);
-        let list = store.list_snapshots();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].version, 5);
-    }
-
-    // ── O(1) HashMap snapshot tests (FIX-03, FIX-04) ──────────────────────
-
-    fn make_snapshot(version: u64, name: Option<&str>) -> crate::snapshot::SnapshotEntry {
-        crate::snapshot::SnapshotEntry {
-            version,
-            name: name.map(|s| s.to_string()),
-            root: ObjectKey::example(version as u32),
-            created_at: version * 1000,
-        }
-    }
-
-    /// FIX-03: find_snapshot by version string uses O(1) lookup.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_hashmap_find_by_version_o1() {
-        let (_dir, mut store) = make_store();
-        store.set_snapshots(vec![
-            make_snapshot(1, None),
-            make_snapshot(2, Some("beta")),
-            make_snapshot(3, Some("gamma")),
-        ]);
-        let found = store.find_snapshot("1").expect("must find version 1");
-        assert_eq!(found.version, 1);
-        let found2 = store.find_snapshot("2").expect("must find version 2");
-        assert_eq!(found2.version, 2);
-        assert!(store.find_snapshot("99").is_none(), "version 99 must not exist");
-    }
-
-    /// FIX-04: find_snapshot by name uses O(1) lookup.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_hashmap_find_by_name_o1() {
-        let (_dir, mut store) = make_store();
-        store.set_snapshots(vec![
-            make_snapshot(1, Some("alpha")),
-            make_snapshot(2, Some("beta")),
-        ]);
-        let found = store.find_snapshot("alpha").expect("must find 'alpha'");
-        assert_eq!(found.version, 1);
-        let found2 = store.find_snapshot("beta").expect("must find 'beta'");
-        assert_eq!(found2.version, 2);
-        assert!(store.find_snapshot("nonexistent").is_none());
-    }
-
-    /// Scale test: 10,000 snapshots — find_snapshot must complete in under 1ms.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_hashmap_10k_snapshots_under_1ms() {
-        let snaps: Vec<_> = (1u64..=10_000)
-            .map(|v| make_snapshot(v, None))
-            .collect();
-        let (_dir, mut store) = make_store();
-        store.set_snapshots(snaps);
-
-        let start = std::time::Instant::now();
-        let found = store.find_snapshot("9999").expect("must find version 9999");
-        let elapsed = start.elapsed();
-
-        assert_eq!(found.version, 9999);
-        assert!(
-            elapsed.as_millis() < 1,
-            "find_snapshot with 10k entries must complete in < 1ms, took {:?}",
-            elapsed
-        );
-    }
-
-    /// create_snapshot adds to both indexes.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_create_snapshot_adds_to_both_indexes() {
-        use crate::wal::{WalConfig, create_wal};
-        use tempfile::TempDir;
-        let dir = TempDir::new().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let (_dir, mut store) = make_store();
-        store.set_wal(wal);
-
-        store.create_snapshot(Some("my-snap".to_string())).unwrap();
-
-        // Lookup by version
-        let by_ver = store.find_snapshot("1").expect("must find by version=1");
-        assert_eq!(by_ver.version, 1);
-        // Lookup by name
-        let by_name = store.find_snapshot("my-snap").expect("must find by name");
-        assert_eq!(by_name.name.as_deref(), Some("my-snap"));
-    }
-
-    /// set_snapshots populates both by_version and by_name indexes correctly.
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_set_snapshots_populates_both_indexes() {
-        let snaps = vec![
-            make_snapshot(10, Some("ten")),
-            make_snapshot(20, None),
-            make_snapshot(30, Some("thirty")),
-        ];
-        let (_dir, mut store) = make_store();
-        store.set_snapshots(snaps);
-
-        assert_eq!(store.find_snapshot("10").unwrap().version, 10);
-        assert!(store.find_snapshot("twenty").is_none());
-        assert_eq!(store.find_snapshot("ten").unwrap().version, 10);
-        assert_eq!(store.find_snapshot("thirty").unwrap().version, 30);
-        assert!(store.find_snapshot("20").is_some());  // unnamed, find by version
-        assert!(store.find_snapshot("20_name").is_none());
-    }
-
-    /// list_snapshots returns sorted by version (existing behavior preserved).
-    #[test]
-    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn test_hashmap_list_snapshots_sorted() {
-        let snaps = vec![
-            make_snapshot(3, None),
-            make_snapshot(1, None),
-            make_snapshot(2, None),
-        ];
-        let (_dir, mut store) = make_store();
-        store.set_snapshots(snaps);
-
-        let list = store.list_snapshots();
-        assert_eq!(list.len(), 3);
-        assert_eq!(list[0].version, 1);
-        assert_eq!(list[1].version, 2);
-        assert_eq!(list[2].version, 3);
     }
 
     // ── Saturating refcount tests (FIX-01) ────────────────────────────────────

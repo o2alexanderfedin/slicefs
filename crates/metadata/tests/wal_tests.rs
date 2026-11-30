@@ -57,34 +57,6 @@ fn test_per_op_wal_log_mutation_root_update() {
     }
 }
 
-/// PerOpWal::log_mutation with Snapshot writes SnapshotRecord to segment.
-#[test]
-fn test_per_op_wal_log_mutation_snapshot() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("wal1.seg");
-
-    let wal = PerOpWal::new(&path, 1).unwrap();
-    let root = make_key(99);
-    wal.log_mutation(&WalEntry::Snapshot {
-        version: 1,
-        root,
-        created_at: 12345,
-        name: Some("v1".to_string()),
-    }).unwrap();
-    wal.shutdown().unwrap();
-
-    let entries: Vec<SegmentEntry> = SegmentReader::open(&path).unwrap().collect();
-    assert_eq!(entries.len(), 1);
-    match &entries[0] {
-        SegmentEntry::SnapshotRecord { version, root: r, name, .. } => {
-            assert_eq!(*version, 1);
-            assert_eq!(r, &root);
-            assert_eq!(name.as_deref(), Some("v1"));
-        }
-        _ => panic!("expected SnapshotRecord"),
-    }
-}
-
 /// PerOpWal::flush_and_sync — entries written before flush are readable.
 #[test]
 fn test_per_op_wal_flush_and_sync() {

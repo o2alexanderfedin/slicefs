@@ -1,4 +1,4 @@
-//! Tests for the GC mark and the snapshot roots.
+//! Tests for the GC mark and the roots of the registry.
 
 use slicefs_traits::key::ObjectKey;
 
@@ -22,102 +22,104 @@ fn live_objects_exact_fails_on_a_missing_root() {
     assert_eq!(live_objects_exact(io.store(), &[], &[], &stop).unwrap().unwrap().inserted(), 0);
 }
 
-// ─── Snapshot-aware GC integration tests ────────────────────────────────────
+// ─── Tag-aware GC roots ──────────────────────────────────────────────────────
 
-/// Snapshot records survive segment replay.
-///
-/// Verifies that SnapshotRecord entries written to WAL are preserved on segment
-/// read-back, which is the prerequisite for snapshot-aware GC.
-/// Full GC integration testing (with FileStorage-backed load_from_root) will be
-/// validated in Plan 03 once load_from_root is migrated to use StoreIo.
-#[test]
-fn test_gc_preserves_snapshot_blocks() {
-    use metadata::segment::load_store_from_segments;
-    use metadata::store::DictMetadataStore;
-    use metadata::wal::{WalConfig, create_wal};
-    use slicefs_traits::metadata::{InodeMeta, MetadataStore};
-    use tempfile::TempDir;
+use std::sync::{Arc, Mutex};
 
-    const S_IFREG: u32 = 0o100_000;
+use chunk_store::ChunkStore;
+use metadata::registry::{RefEntry, RefId, RefKind};
+use metadata::store::DictMetadataStore;
+use metadata::store_io::{put_value, StoreIo};
+use slicefs_traits::metadata::{InodeMeta, MetadataStore};
+use std::sync::atomic::AtomicBool;
 
-    let store_dir = TempDir::new().unwrap();
-    let segs_dir = store_dir.path().join("segments");
-    std::fs::create_dir_all(&segs_dir).unwrap();
-
-    // Create a store, add a file, commit, take snapshot — all written to WAL.
-    {
-        use std::sync::Mutex;
-        use metadata::store_io::StoreIo;
-        let store_io_dir = TempDir::new().unwrap();
-        let io = std::sync::Arc::new(Mutex::new(StoreIo::open(store_io_dir.path()).unwrap()));
-        let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
-        let mut meta = DictMetadataStore::new(io);
-        meta.set_wal(wal);
-
-        let file_meta = InodeMeta::new_file(0, 0, 0, S_IFREG | 0o644);
-        let ino = meta.create_inode(&file_meta).unwrap();
-        meta.link(1, "data.txt", ino).unwrap();
-        meta.commit().unwrap();
-
-        // Take snapshot — writes SnapshotRecord to WAL.
-        let snap = meta.create_snapshot(Some("before-delete".to_string())).unwrap();
-        assert_eq!(snap.version, 1);
-
-        meta.shutdown_wal().unwrap();
-    }
-
-    // Reload from segments — snapshot must survive.
-    let (_root_opt, snapshots) = load_store_from_segments(&segs_dir).unwrap();
-    assert!(!snapshots.is_empty(), "snapshot must survive segment replay");
-    assert_eq!(snapshots[0].name.as_deref(), Some("before-delete"));
-    assert_eq!(snapshots[0].version, 1);
+fn new_store(dir: &tempfile::TempDir) -> (Arc<ChunkStore>, DictMetadataStore) {
+    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+    let cs = Arc::clone(io.lock().unwrap().store());
+    (cs, DictMetadataStore::new(io))
 }
 
-/// snapshot_roots() returns both snapshot roots and current live root.
+fn ref_at(store: &DictMetadataStore, kind: RefKind, commit: ObjectKey, n: u8) -> RefId {
+    let id = RefId::new_v7(1_700_000_000_000 + u64::from(n), [n; 10]);
+    store
+        .put_ref(RefEntry {
+            id,
+            kind,
+            target: commit,
+            created_at: 1_700_000_000,
+            parent: None,
+            props: [("name".to_owned(), format!("r{n}"))].into(),
+        })
+        .unwrap();
+    id
+}
+
+fn gc_with_registry_roots(cs: &Arc<ChunkStore>, store: &DictMetadataStore) {
+    let roots = store.gc_roots().unwrap();
+    let boundary = cs.gc_begin_full().unwrap();
+    let stop = AtomicBool::new(false);
+    let live = live_objects_exact(cs, &roots.meta_roots, &roots.file_roots, &stop).unwrap().unwrap();
+    cs.gc_finish_full(live, boundary).unwrap();
+}
+
+/// The content of a file that only a tag reaches survives a GC; when the tag
+/// is deleted the next GC frees it.
 #[test]
-fn test_snapshot_roots_includes_all_anchors() {
-    use metadata::store::DictMetadataStore;
-    use metadata::wal::{WalConfig, create_wal};
-    use slicefs_traits::metadata::{InodeMeta, MetadataStore};
-    use tempfile::TempDir;
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn test_gc_preserves_tag_blocks() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (cs, store) = new_store(&dir);
+    let content = put_value(&cs, b"only the tag reaches this content").unwrap();
+    let ino = store.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100_644)).unwrap();
+    store.link(1, "data.txt", ino).unwrap();
+    store.set_manifest(ino, &[content]).unwrap();
+    let commit = store.commit_head().unwrap();
+    let tag = ref_at(&store, RefKind::Tag, commit, 1);
 
-    const S_IFREG: u32 = 0o100_000;
+    // The head moves on without the file.
+    store.unlink(1, "data.txt").unwrap();
+    store.delete_inode(ino).unwrap();
+    let head = store.commit_head().unwrap();
+    assert_ne!(head, commit);
 
-    let store_dir = TempDir::new().unwrap();
-    let segs_dir = store_dir.path().join("segments");
-    std::fs::create_dir_all(&segs_dir).unwrap();
+    gc_with_registry_roots(&cs, &store);
+    cs.read(&metadata::store_io::to_id(&content)).expect("a tag keeps the content of its tree");
 
-    let store_io_dir = TempDir::new().unwrap();
-    let io = {
-        use std::sync::{Arc, Mutex};
-        use metadata::store_io::StoreIo;
-        Arc::new(Mutex::new(StoreIo::open(store_io_dir.path()).unwrap()))
-    };
-    let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
-    let mut meta = DictMetadataStore::new(io);
-    meta.set_wal(wal);
-
-    let file_meta = InodeMeta::new_file(0, 0, 0, S_IFREG | 0o644);
-    let ino = meta.create_inode(&file_meta).unwrap();
-    meta.link(1, "a.txt", ino).unwrap();
-    let root1 = meta.commit().unwrap();
-
-    // Before snapshot: only live root
-    let roots_before = meta.snapshot_roots();
-    assert!(roots_before.contains(&root1));
-
-    // Create snapshot — now snapshot root + live root
-    meta.create_snapshot(None).unwrap();
-    let roots_after = meta.snapshot_roots();
-    // snapshot root == root1 (create_snapshot calls commit() first)
+    assert!(store.del_ref(&tag).unwrap());
+    gc_with_registry_roots(&cs, &store);
     assert!(
-        roots_after.contains(&root1),
-        "snapshot root must be in snapshot_roots()"
+        matches!(cs.read(&metadata::store_io::to_id(&content)), Err(chunk_store::Error::Missing(_))),
+        "without the tag nothing reaches the content"
     );
-    assert!(
-        !roots_after.is_empty(),
-        "must have at least one root after snapshot"
-    );
+}
 
-    meta.shutdown_wal().unwrap();
+/// `gc_roots` lists the target commit and the tree of a branch, a tag, a pin
+/// and a temp ref, and the head.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn test_gc_roots_includes_every_ref_kind() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (_cs, store) = new_store(&dir);
+    let mut commits = Vec::new();
+    for (i, kind) in [RefKind::Branch, RefKind::Tag, RefKind::Pin, RefKind::Temp].into_iter().enumerate() {
+        let ino = store.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100_644)).unwrap();
+        store.link(1, &format!("f{i}"), ino).unwrap();
+        let commit = store.commit_head().unwrap();
+        let tree = store.current_root().unwrap();
+        ref_at(&store, kind, commit, i as u8);
+        commits.push((commit, tree));
+    }
+    // A head that no ref names.
+    let ino = store.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100_644)).unwrap();
+    store.link(1, "head", ino).unwrap();
+    let head = (store.commit_head().unwrap(), store.current_root().unwrap());
+    commits.push(head);
+
+    let roots = store.gc_roots().unwrap();
+    for (commit, tree) in &commits {
+        assert!(roots.file_roots.contains(commit), "the commit {commit:?} is a root");
+        assert!(roots.meta_roots.contains(tree), "its tree {tree:?} is a root");
+    }
+    assert_eq!(roots.file_roots.len(), 5);
+    assert_eq!(roots.meta_roots.len(), 5);
 }

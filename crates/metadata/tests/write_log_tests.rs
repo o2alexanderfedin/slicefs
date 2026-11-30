@@ -53,14 +53,13 @@ fn segment_files(dir: &TempDir) -> Vec<String> {
 }
 
 #[test]
-fn each_commit_rotates_the_log_to_one_segment_and_keeps_snapshots() {
+fn each_commit_rotates_the_log_to_one_segment() {
     for config in [WalConfig::PerOp, WalConfig::FlushOnFsync] {
         let dir = TempDir::new().unwrap();
         let meta = store(&dir, config);
         meta.log_op(vec![1; 1000]);
         meta.commit().unwrap();
         let first_head = meta.head_commit();
-        let snap = meta.create_snapshot(Some("s".into())).unwrap();
         for _ in 0..3 {
             meta.log_op(vec![2; 1000]);
             meta.commit().unwrap();
@@ -76,12 +75,9 @@ fn each_commit_rotates_the_log_to_one_segment_and_keeps_snapshots() {
         assert_eq!(segment_files(&dir).len(), 2, "{:?}", segment_files(&dir));
         assert_eq!(meta.head_commit(), head);
         assert_eq!(metadata::segment::scan_store(&dir.path().join("segments")).unwrap().head.map(|h| h.commit), head);
-        let (last, snaps, ops) = load_store_with_log(&dir.path().join("segments")).unwrap();
+        let (last, _registry, ops) = load_store_with_log(&dir.path().join("segments")).unwrap();
         assert_eq!(last, Some(root));
         assert_eq!(ops, vec![b"after".to_vec()]);
-        assert_eq!(snaps.len(), 1);
-        assert_eq!(snaps[0].root, snap.root);
-        assert_eq!(snaps[0].name.as_deref(), Some("s"));
     }
 }
 

@@ -241,7 +241,9 @@ fn a_format_8_store_is_refused() {
 /// the store changes and no lock file is left.
 #[test]
 fn an_interim_flat_map_store_is_refused_with_m19() {
-    use metadata::store_io::put_value;
+    use metadata::commit::{write_commit, Commit};
+    use metadata::segment::{scan_store, write_switch_segment, RootState};
+    use metadata::store_io::{put_value, NodeWriter};
     use metadata::wal::WalConfig;
     use slicefs_cli::mount::{load_store, load_store_read_only};
 
@@ -262,9 +264,20 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
         root.extend_from_slice(&2u64.to_le_bytes());
         assert_eq!(root.len(), 197);
         let key = put_value(&cs, &root).unwrap();
+        // A commit object whose tree is the planted root, durable before the
+        // switch segment that names it as the head.
+        let commit = Commit { tree: key, parents: vec![], time: 0, node: [0; 16], message: None };
+        let mut w = NodeWriter::new(std::sync::Arc::clone(&cs));
+        let commit_key = write_commit(&mut w, &commit);
+        w.result().unwrap();
         cs.sync().unwrap();
-        meta.commit_root(key).unwrap();
         meta.shutdown_wal().unwrap();
+        drop(meta);
+        let segs = store.join("segments");
+        let state = scan_store(&segs).unwrap();
+        let owner = state.head.expect("a seeded head").owner;
+        let planted = RootState { owner, commit: commit_key, root: key, registry: state.registry.encode_checkpoint() };
+        write_switch_segment(&segs, &planted).unwrap();
     }
     assert!(!store.join("mount.lock").exists());
     let before = tree(&store);

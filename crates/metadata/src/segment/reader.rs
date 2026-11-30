@@ -99,7 +99,6 @@ impl Iterator for SegmentReader {
         let (entry, what) = match RecordType::from_u8(record_type) {
             Some(RecordType::EofMarker) => return None,
             Some(RecordType::RootUpdate) => (SegmentEntry::parse_root_update(&payload), "a root update that does not decode"),
-            Some(RecordType::SnapshotRecord) => (SegmentEntry::parse_snapshot_record(&payload), "a snapshot record that does not decode"),
             Some(RecordType::Op) => (Some(SegmentEntry::Op { bytes: payload }), ""),
             Some(RecordType::Cut) => (SegmentEntry::parse_cut(&payload), "a cut record that is too short"),
             Some(RecordType::RefPut) => (Some(SegmentEntry::RefPut(payload)), ""),

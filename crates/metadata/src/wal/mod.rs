@@ -17,7 +17,7 @@
 //! first part of its data (#98).
 //!
 //! `WalConfig::NoWal` is `PerOpWal::without_ops`: it drops request (`Op`)
-//! records and writes and syncs everything else (roots, snapshots, ref
+//! records and writes and syncs everything else (roots, ref
 //! records). The `NoWal` unit struct writes nothing; it is for in-memory
 //! tests.
 //!
@@ -36,7 +36,6 @@ pub use flush_on_fsync::FlushOnFsyncWal;
 pub use periodic::PeriodicWal;
 
 use std::path::Path;
-use slicefs_traits::key::ObjectKey;
 use thiserror::Error;
 
 use crate::segment::RootState;
@@ -52,8 +51,6 @@ pub enum WalEntry {
     /// Update the head of the store: the owner ref, the head commit, its
     /// tree root and the registry checkpoint.
     RootUpdate(RootState),
-    /// Persist a snapshot record with version, root, timestamp, and optional name.
-    Snapshot { version: u64, root: ObjectKey, created_at: u64, name: Option<String> },
     /// A file system request since the last root (#20 write log). The bytes
     /// are encoded by the file system; the store only keeps them in order.
     /// Not synced on its own: `flush_and_sync` (fsync, commit) makes it
@@ -76,7 +73,7 @@ pub enum WalError {
 /// Selects which WAL strategy to use.
 #[derive(Debug, Clone)]
 pub enum WalConfig {
-    /// Sync each root and snapshot record; write each operation record into
+    /// Sync each root record; write each operation record into
     /// the file at once with no sync.
     PerOp,
     /// Hold up to `BUFFER_CAP_BYTES` of records in RAM; write and sync them
@@ -86,7 +83,7 @@ pub enum WalConfig {
     /// (0: no timer).
     Periodic { interval_secs: u64 },
     /// No request log: request (`Op`) records are dropped, so requests since
-    /// the last commit are lost on a crash. Roots, snapshots and ref records
+    /// the last commit are lost on a crash. Roots and ref records
     /// are still written and synced (`PerOpWal::without_ops`).
     NoWal,
 }
@@ -134,7 +131,7 @@ pub trait WalStrategy: Send + Sync {
     /// Flush remaining mutations and release all resources.
     fn shutdown(&self) -> Result<(), WalError>;
     /// After a commit: continue in a new segment that starts with `seed`
-    /// (the new root and all snapshot records), and delete the older
+    /// (the new root), and delete the older
     /// segments, whose records are now in the root or dead (#20). Keeps the
     /// write log at one segment. Default: nothing.
     fn rotate(&self, _seed: &[WalEntry]) -> Result<(), WalError> {
@@ -151,8 +148,7 @@ pub trait WalStrategy: Send + Sync {
     }
     /// After `cut`, when every object the root refers to is durable: sync
     /// the records logged since the cut (they hold the relog of the open
-    /// files), write the root segment with `seed` (the root and the snapshot
-    /// records), sync it and the directory, then delete the segments before
+    /// files), write the root segment with `seed` (the root), sync it and the directory, then delete the segments before
     /// it. Holds no lock of the log across a disk sync, so requests can log
     /// meanwhile.
     fn install_root(&self, _cut: &WalCut, _seed: &[WalEntry]) -> Result<(), WalError> {
@@ -405,7 +401,7 @@ pub(crate) fn remove_segments_before(dir: &Path, id: u64) -> std::io::Result<()>
 
 /// Start segment `id + 1` next to `path` with `seed`, sync it and the
 /// directory, then delete the older segment files. The caller holds
-/// `writer` across this (offline only: `snapshot switch`), with no record
+/// `writer` across this (offline only: the rehash switch), with no record
 /// write in flight. Returns the new writer,
 /// its path and id. On error before the new segment is synced, nothing is
 /// deleted (the current segment stays valid).
@@ -464,7 +460,7 @@ pub(crate) fn test_ref_put(n: u8) -> WalEntry {
     let entry = crate::registry::RefEntry {
         id: crate::registry::RefId::new_v7(1_000 + n as u64, [n; 10]),
         kind: crate::registry::RefKind::Branch,
-        target: ObjectKey::example(n as u32),
+        target: slicefs_traits::key::ObjectKey::example(n as u32),
         created_at: n as u64,
         parent: None,
         props: Default::default(),
@@ -476,6 +472,7 @@ pub(crate) fn test_ref_put(n: u8) -> WalEntry {
 mod tests {
     use super::*;
     use crate::registry::RefId;
+    use slicefs_traits::key::ObjectKey;
     use crate::segment::{SegmentEntry, SegmentReader};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Arc};

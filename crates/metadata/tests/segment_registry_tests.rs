@@ -154,6 +154,8 @@ fn a_record_that_does_not_decode_is_a_hard_error() {
     let cases: Vec<(&str, u8, Vec<u8>)> = vec![
         ("unknown type", 0x07, vec![1, 2, 3]),
         ("legacy type 0x01", 0x01, vec![1, 2, 3]),
+        // A well-formed payload of the retired snapshot record: 8 + key + 8 + 4 bytes.
+        ("retired type 0x03", 0x03, vec![0; 8 + slicefs_traits::key::KEY_BYTES + 8 + 4]),
         ("RefPut with a bad kind", 0x05, bad_kind),
         ("RefPut that is empty", 0x05, vec![]),
         ("RefDel of 15 bytes", 0x06, vec![7; 15]),

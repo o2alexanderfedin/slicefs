@@ -318,7 +318,7 @@ fn rewrite_and_switch(
     // that the segments hold.
     let changed = !commit_map.is_empty();
     if changed || segment_file_count(segs)? > 1 {
-        write_switch_segment(segs, &state, &[])
+        write_switch_segment(segs, &state)
             .map_err(|e| format!("rehash stopped in the switch: {e}. Run rehash again to finish the job."))?;
         progress("rehash: switch");
     } else {

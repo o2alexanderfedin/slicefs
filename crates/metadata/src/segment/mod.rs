@@ -15,13 +15,14 @@
 //! RootUpdate payload (`RootState`, version 2): version(1) + owner ref id(16) +
 //!   head commit key(KEY_BYTES) + tree root key(KEY_BYTES) + registry
 //!   length(4) + registry bytes. Keys are ObjectKeys (tag + digest).
-//! SnapshotRecord payload: `SNAPSHOT_MIN` (53)+ bytes — version(8) + root(KEY_BYTES) + created_at(8) + name_len(4) + name_bytes(variable)
 //! Cut payload: 16 bytes — prev_id(8) + records(8): the first record of a
 //!   segment that a commit started (#108). The write log goes on from segment
 //!   `prev_id`, which had `records` records at the cut.
 //! RefPut payload (0x05): one `RefEntry` (`RefEntry::encode`).
 //! RefDel payload (0x06): 16 bytes, the `RefId` of the ref to remove.
 //! EofMarker: no payload (payload_len = 0), terminates iteration
+//! Record type 0x03 is retired: it is an unknown type, like any value not
+//! listed, and the reader yields `SegmentEntry::Bad` for it.
 //!
 //! The reader stops at the first cut, bad-CRC or out-of-sequence record (a
 //! torn tail). A record with a good CRC and sequence that it cannot decode,
@@ -38,17 +39,9 @@ pub use switch::{remove_switch_tmps, segment_file_count, write_switch_segment};
 
 use std::path::Path;
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
-
-/// Offsets in a SnapshotRecord payload.
-const SNAPSHOT_ROOT: usize = 8;
-const SNAPSHOT_CREATED_AT: usize = SNAPSHOT_ROOT + KEY_BYTES;
-pub(crate) const SNAPSHOT_NAME_LEN: usize = SNAPSHOT_CREATED_AT + 8;
-/// Size of a SnapshotRecord payload without a name.
-pub(crate) const SNAPSHOT_MIN: usize = SNAPSHOT_NAME_LEN + 4;
 use thiserror::Error;
 
 use crate::registry::{RefEntry, RefId, Registry, RegistryError};
-use crate::snapshot::SnapshotEntry;
 
 /// Errors returned by segment-level operations.
 #[derive(Debug, Error)]
@@ -62,49 +55,36 @@ pub enum SegmentError {
 }
 
 /// Load all segment files from `segments_dir`, replay them, and return the last
-/// `RootUpdate` tree root seen along with the last `SnapshotRecord` of each
-/// snapshot version (see [`last_per_version`]). A wrapper of [`scan_store`].
+/// `RootUpdate` tree root seen along with the registry. A wrapper of
+/// [`scan_store`].
 ///
-/// Returns `(Option<last_root_digest>, Vec<SnapshotEntry>)`.
+/// Returns `(Option<last_root_digest>, Registry)`.
 pub fn load_store_from_segments(
     segments_dir: &Path,
-) -> Result<(Option<ObjectKey>, Vec<SnapshotEntry>), SegmentError> {
+) -> Result<(Option<ObjectKey>, Registry), SegmentError> {
     let state = scan_store(segments_dir)?;
-    Ok((state.head.map(|h| h.root), state.snapshots))
+    Ok((state.head.map(|h| h.root), state.registry))
 }
 
-/// The last record of each snapshot version, in ascending version. `all` is
-/// in file order (segments by id, records in order), so a later record
-/// replaces an earlier one. The switch of `slicefs rehash` (a new root for a
-/// snapshot) and a crash between a commit's sync and its removal of older
-/// segments both leave two records of one version; the later one is current.
-fn last_per_version(all: Vec<SnapshotEntry>) -> Vec<SnapshotEntry> {
-    let mut by_version = std::collections::BTreeMap::new();
-    for s in all {
-        by_version.insert(s.version, s);
-    }
-    by_version.into_values().collect()
-}
-
-/// The root, the snapshots and the operation records of [`load_store_with_log`].
-type StoreWithLog = (Option<ObjectKey>, Vec<SnapshotEntry>, Vec<Vec<u8>>);
+/// The root, the registry and the operation records of [`load_store_with_log`].
+type StoreWithLog = (Option<ObjectKey>, Registry, Vec<Vec<u8>>);
 
 /// Like [`load_store_from_segments`], and also return the operation records
 /// after the last `RootUpdate`, in order (the write log, #20), all in RAM.
 /// For tests and tools; a mount streams them with [`scan_store_with_log`].
 pub fn load_store_with_log(segments_dir: &Path) -> Result<StoreWithLog, SegmentError> {
-    let (root, snapshots, log) = scan_store_with_log(segments_dir)?;
+    let (root, registry, log) = scan_store_with_log(segments_dir)?;
     let ops = log.records().collect::<Result<Vec<_>, _>>()?;
-    Ok((root, snapshots, ops))
+    Ok((root, registry, ops))
 }
 
 /// Like [`load_store_from_segments`], and also find the write log (#20): the
 /// operation records after the last `RootUpdate`. A wrapper of [`scan_store`].
 pub fn scan_store_with_log(
     segments_dir: &Path,
-) -> Result<(Option<ObjectKey>, Vec<SnapshotEntry>, WriteLog), SegmentError> {
+) -> Result<(Option<ObjectKey>, Registry, WriteLog), SegmentError> {
     let state = scan_store(segments_dir)?;
-    Ok((state.head.map(|h| h.root), state.snapshots, state.log))
+    Ok((state.head.map(|h| h.root), state.registry, state.log))
 }
 
 /// The head of a store: the ref that owns it, its head commit and the tree
@@ -123,8 +103,6 @@ pub struct StoreState {
     pub head: Option<Head>,
     /// The registry of the last `RootUpdate` (empty before any).
     pub registry: Registry,
-    /// The last record of each snapshot version.
-    pub snapshots: Vec<SnapshotEntry>,
     /// Where the write log is.
     pub log: WriteLog,
 }
@@ -140,14 +118,13 @@ impl StoreState {
 }
 
 /// The one replay of the segments of `segments_dir`: the head (the last
-/// `RootUpdate`), the snapshots and the write log (#20), the operation
+/// `RootUpdate`), the registry and the write log (#20), the operation
 /// records after the last `RootUpdate`. Pass 1 of 2: it keeps only
 /// where the log is, not its records, so memory does not grow with the log
 /// (#106). [`WriteLog::records`] is pass 2.
 pub fn scan_store(segments_dir: &Path) -> Result<StoreState, SegmentError> {
     let mut head: Option<Head> = None;
     let mut registry = Registry::new();
-    let mut snapshots = Vec::new();
     let mut spans: Vec<LogSpan> = Vec::new();
     let mut ops = 0usize;
     // Id and record count of each segment read, and the id of the segment
@@ -192,11 +169,6 @@ pub fn scan_store(segments_dir: &Path) -> Result<StoreState, SegmentError> {
                     spans.clear();
                     spans.push(LogSpan { path: span.path, pos, seq, end_seq: seq });
                     ops = 0;
-                }
-                ref snap @ SegmentEntry::SnapshotRecord { .. } => {
-                    if let Some(s) = snap.as_snapshot_entry() {
-                        snapshots.push(s);
-                    }
                 }
                 SegmentEntry::Cut { prev_id, records } if first => {
                     // A commit started this segment after `records` records of
@@ -246,7 +218,7 @@ pub fn scan_store(segments_dir: &Path) -> Result<StoreState, SegmentError> {
         spans.last_mut().expect("span of this segment").end_seq = end;
     }
     spans.retain(|s| s.end_seq > s.seq);
-    Ok(StoreState { head, registry, snapshots: last_per_version(snapshots), log: WriteLog { spans, ops } })
+    Ok(StoreState { head, registry, log: WriteLog { spans, ops } })
 }
 
 /// Where the write log is, from pass 1 ([`scan_store_with_log`]).
@@ -350,8 +322,7 @@ impl Iterator for WriteLogRecords<'_> {
                     return Some(Ok(bytes));
                 }
                 // Not operation records: ref changes are replayed by pass 1.
-                Some(SegmentEntry::SnapshotRecord { .. })
-                | Some(SegmentEntry::Cut { .. })
+                Some(SegmentEntry::Cut { .. })
                 | Some(SegmentEntry::RefPut(_))
                 | Some(SegmentEntry::RefDel(_)) => {}
                 Some(SegmentEntry::RootUpdate(_)) => return self.changed("a root after the last root"),
@@ -427,13 +398,13 @@ pub fn frame_record(record_type: u8, seq: u64, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Record type discriminants. 0x01 (formerly DictEntry) is not used; it is
-/// an unknown type, like any other value not listed.
+/// Record type discriminants. 0x01 (formerly DictEntry) and 0x03 (formerly the
+/// snapshot record) are not used; they are unknown types, like any other value
+/// not listed.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordType {
     RootUpdate     = 0x02,
-    SnapshotRecord = 0x03,
     Cut            = 0x04,
     RefPut         = 0x05,
     RefDel         = 0x06,
@@ -445,7 +416,6 @@ impl RecordType {
     pub fn from_u8(v: u8) -> Option<Self> {
         match v {
             0x02 => Some(RecordType::RootUpdate),
-            0x03 => Some(RecordType::SnapshotRecord),
             0x04 => Some(RecordType::Cut),
             0x05 => Some(RecordType::RefPut),
             0x06 => Some(RecordType::RefDel),
@@ -557,7 +527,6 @@ impl RootState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SegmentEntry {
     RootUpdate(RootState),
-    SnapshotRecord { version: u64, root: ObjectKey, created_at: u64, name: Option<String> },
     /// A file system request since the last root (opaque bytes, #20).
     Op { bytes: Vec<u8> },
     /// First record of a segment that a commit started (#108): the log goes
@@ -577,7 +546,6 @@ impl SegmentEntry {
     pub fn record_type(&self) -> RecordType {
         match self {
             SegmentEntry::RootUpdate(_) => RecordType::RootUpdate,
-            SegmentEntry::SnapshotRecord { .. } => RecordType::SnapshotRecord,
             SegmentEntry::Op { .. } => RecordType::Op,
             SegmentEntry::Cut { .. } => RecordType::Cut,
             SegmentEntry::RefPut(_) => RecordType::RefPut,
@@ -602,22 +570,6 @@ impl SegmentEntry {
             SegmentEntry::RefPut(bytes) => bytes.clone(),
             SegmentEntry::RefDel(id) => id.as_bytes().to_vec(),
             SegmentEntry::Bad { .. } => Vec::new(),
-            SegmentEntry::SnapshotRecord { version, root, created_at, name } => {
-                let name_bytes = name.as_deref().unwrap_or("").as_bytes();
-                let name_len = name_bytes.len() as u32;
-                let mut buf = Vec::with_capacity(SNAPSHOT_MIN + name_bytes.len());
-                // version: u64 LE (8 bytes)
-                buf.extend_from_slice(&version.to_le_bytes());
-                // root: KEY_BYTES (tag + digest)
-                buf.extend_from_slice(&root.0);
-                // created_at: u64 LE (8 bytes)
-                buf.extend_from_slice(&created_at.to_le_bytes());
-                // name_len: u32 LE (4 bytes)
-                buf.extend_from_slice(&name_len.to_le_bytes());
-                // name bytes (0 or more)
-                buf.extend_from_slice(name_bytes);
-                buf
-            }
         }
     }
 
@@ -638,41 +590,6 @@ impl SegmentEntry {
     /// Parse a RootUpdate payload (see [`RootState::decode`]).
     pub fn parse_root_update(payload: &[u8]) -> Option<Self> {
         RootState::decode(payload).map(SegmentEntry::RootUpdate)
-    }
-
-    /// Parse a SnapshotRecord from a payload.
-    ///
-    /// Layout: version(8) + root(KEY_BYTES) + created_at(8) + name_len(4) + name_bytes(name_len)
-    /// Minimum `SNAPSHOT_MIN` bytes (name_len = 0).
-    pub fn parse_snapshot_record(payload: &[u8]) -> Option<Self> {
-        if payload.len() < SNAPSHOT_MIN { return None; }
-        let version = u64::from_le_bytes(payload[0..8].try_into().unwrap());
-        let root = ObjectKey::read(payload, SNAPSHOT_ROOT);
-        let created_at = u64::from_le_bytes(payload[SNAPSHOT_CREATED_AT..SNAPSHOT_NAME_LEN].try_into().unwrap());
-        let name_len = u32::from_le_bytes(payload[SNAPSHOT_NAME_LEN..SNAPSHOT_MIN].try_into().unwrap()) as usize;
-        if payload.len() < SNAPSHOT_MIN + name_len { return None; }
-        let name = if name_len == 0 {
-            None
-        } else {
-            let name_bytes = &payload[SNAPSHOT_MIN..SNAPSHOT_MIN + name_len];
-            Some(String::from_utf8(name_bytes.to_vec()).ok()?)
-        };
-        Some(SegmentEntry::SnapshotRecord { version, root, created_at, name })
-    }
-
-    /// Convert this entry to a `SnapshotEntry` if it is a `SnapshotRecord`.
-    pub fn as_snapshot_entry(&self) -> Option<SnapshotEntry> {
-        match self {
-            SegmentEntry::SnapshotRecord { version, root, created_at, name } => {
-                Some(SnapshotEntry {
-                    version: *version,
-                    name: name.clone(),
-                    root: *root,
-                    created_at: *created_at,
-                })
-            }
-            _ => None,
-        }
     }
 }
 

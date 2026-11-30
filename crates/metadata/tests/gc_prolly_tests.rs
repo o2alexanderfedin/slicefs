@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use metadata::registry::{RefEntry, RefId, RefKind};
 use metadata::store::{tree_nodes, DictMetadataStore};
 use metadata::store_io::{get_value, put_value, to_id, NodeReader, StoreIo};
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
@@ -229,7 +230,7 @@ fn a_spilled_xattr_value_lives_while_referenced() {
     assert!(store.list_xattrs(c).unwrap().is_empty());
 }
 
-// ─── Snapshots and the online GC on bulk stores (plan 26-11) ─────────────────
+// ─── Tags and the online GC on bulk stores (plan 26-11) ─────────────────
 
 use metadata::testkit::{self, BulkSpec};
 
@@ -266,32 +267,60 @@ fn change_and_delete(cs: &chunk_store::ChunkStore, spec: &BulkSpec, store: &Dict
     }
 }
 
-/// PMAP-06, T-26-32: a GC with the live root and a snapshot root keeps the
-/// nodes of both (also the nodes they share, which the live root alone
-/// still reaches, and the nodes only the snapshot reaches); a GC with the
-/// live root only frees the snapshot-only nodes and keeps every live one.
+/// A tag named `name` at `commit`, with a fixed ID.
+fn tag_at(store: &DictMetadataStore, commit: ObjectKey, n: u8) {
+    store
+        .put_ref(RefEntry {
+            id: RefId::new_v7(1_700_000_000_000 + u64::from(n), [n; 10]),
+            kind: RefKind::Tag,
+            target: commit,
+            created_at: 1_700_000_000,
+            parent: None,
+            props: [("name".to_owned(), format!("t{n}"))].into(),
+        })
+        .unwrap();
+}
+
+/// A full GC with the roots of the registry and the head of `store`.
+fn full_gc_registry(cs: &Arc<chunk_store::ChunkStore>, store: &DictMetadataStore) {
+    let roots = store.gc_roots().unwrap();
+    let boundary = cs.gc_begin_full().unwrap();
+    let live = metadata::gc::live_objects_exact(cs, &roots.meta_roots, &roots.file_roots, &AtomicBool::new(false))
+        .unwrap()
+        .unwrap();
+    cs.gc_finish_full(live, boundary).unwrap();
+}
+
+/// PMAP-06, T-26-32: a GC with the roots of the head and of a tag keeps the
+/// nodes of both (also the nodes they share, which the head alone still
+/// reaches, and the nodes only the tag reaches); after the tag is deleted a
+/// GC frees the tag-only nodes and keeps every live one.
 #[test]
 #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-fn a_node_shared_with_a_snapshot_survives_gc() {
+fn a_node_shared_with_a_tag_survives_gc() {
     let (dir, cs, spec, store) = bulk_loaded(3_000);
-    let snap = store.create_snapshot(Some("before".into())).unwrap();
+    let a_commit = store.commit_head().unwrap();
+    let a_root = store.current_root().unwrap();
+    tag_at(&store, a_commit, 1);
     change_and_delete(&cs, &spec, &store, 1);
     let live = store.commit().unwrap();
-    let (live_nodes, snap_nodes) = (node_set(&cs, &live), node_set(&cs, &snap.root));
-    let shared: Vec<_> = live_nodes.intersection(&snap_nodes).copied().collect();
-    let snap_only: Vec<_> = snap_nodes.difference(&live_nodes).copied().collect();
-    assert!(!shared.is_empty() && !snap_only.is_empty(), "{} shared, {} snapshot-only", shared.len(), snap_only.len());
+    let (live_nodes, tag_nodes) = (node_set(&cs, &live), node_set(&cs, &a_root));
+    let shared: Vec<_> = live_nodes.intersection(&tag_nodes).copied().collect();
+    let tag_only: Vec<_> = tag_nodes.difference(&live_nodes).copied().collect();
+    assert!(!shared.is_empty() && !tag_only.is_empty(), "{} shared, {} tag-only", shared.len(), tag_only.len());
 
-    full_gc(&cs, &[live, snap.root]);
-    for k in live_nodes.iter().chain(&snap_nodes) {
+    full_gc_registry(&cs, &store);
+    for k in live_nodes.iter().chain(&tag_nodes) {
         cs.read(&to_id(k)).unwrap_or_else(|e| panic!("node {k:?}: {e}"));
     }
-    let old = DictMetadataStore::load_from_root(Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::clone(&cs)))), &snap.root).unwrap();
+    let old = DictMetadataStore::load_from_root(Arc::new(Mutex::new(StoreIo::new(dir.path(), Arc::clone(&cs)))), &a_root).unwrap();
     let content = put_value(&cs, &testkit::content(1)).unwrap();
-    assert_eq!(old.get_manifest(spec.file_ino(1_010)).unwrap(), [content], "a file deleted after the snapshot");
+    assert_eq!(old.get_manifest(spec.file_ino(1_010)).unwrap(), [content], "a file deleted after the tag");
 
-    full_gc(&cs, &[live]);
-    assert!(snap_only.iter().any(|k| is_missing(&cs, k)), "a snapshot-only node is freed");
+    let tag = store.registry().iter().next().unwrap().id;
+    assert!(store.del_ref(&tag).unwrap());
+    full_gc_registry(&cs, &store);
+    assert!(tag_only.iter().any(|k| is_missing(&cs, k)), "a tag-only node is freed");
     for k in &live_nodes {
         cs.read(&to_id(k)).unwrap_or_else(|e| panic!("live node {k:?}: {e}"));
     }
@@ -331,29 +360,75 @@ fn online_gc_frees_unreached_tree_nodes() {
     assert_eq!(store.get_manifest(spec.file_ino(5)).unwrap(), manifest(&cs, 5, 1));
 }
 
-/// The accepted cost of snapshots (26-CONTEXT.md, Scope): the mark walks
-/// every root in full, so 1 root and 3 snapshots that share almost all
-/// nodes cost about 4 walks, not one walk and the few changed nodes.
+/// Many refs on one commit cost one tree walk: the roots of the registry
+/// are each commit and each tree once. 50 tags on one commit and a head on a
+/// later commit give two roots that share most nodes, so the mark reads
+/// about two walks, not 51.
 #[test]
 #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-fn snapshot_roots_cost_one_walk_each() {
+fn tag_roots_cost_one_walk_each() {
     let (_dir, cs, spec, store) = bulk_loaded(3_000);
-    let mut roots = Vec::new();
-    for s in 0..3u32 {
-        roots.push(store.create_snapshot(Some(format!("s{s}"))).unwrap().root);
-        store.set_manifest(spec.file_ino(u64::from(s) * 1_000), &manifest(&cs, s, 3)).unwrap();
+    let a_commit = store.commit_head().unwrap();
+    let a_root = store.current_root().unwrap();
+    for n in 0..50u8 {
+        tag_at(&store, a_commit, n);
     }
+    let roots = store.gc_roots().unwrap();
+    assert_eq!((roots.meta_roots.clone(), roots.file_roots.clone()), (vec![a_root], vec![a_commit]), "50 tags, one tree and one commit");
+
+    store.set_manifest(spec.file_ino(0), &manifest(&cs, 0, 3)).unwrap();
     let live = store.commit().unwrap();
-    roots.insert(0, live);
+    let roots = store.gc_roots().unwrap();
+    assert_eq!(roots.meta_roots.len(), 2);
+    assert!(roots.meta_roots.contains(&a_root) && roots.meta_roots.contains(&live));
     let walk = |r: &ObjectKey| tree_nodes(&mut NodeReader(Arc::clone(&cs)), r).unwrap().len();
     let one = walk(&live);
-    let four: usize = roots.iter().map(walk).sum();
-    let distinct = roots.iter().fold(BTreeSet::new(), |mut a, r| {
+    let two: usize = roots.meta_roots.iter().map(walk).sum();
+    let distinct = roots.meta_roots.iter().fold(BTreeSet::new(), |mut a, r| {
         a.extend(node_set(&cs, r));
         a
     });
-    println!("GC mark walk of 3,000 files: 1 root {one} nodes; 1 root + 3 snapshots {four} nodes ({} distinct)", distinct.len());
-    assert!(four <= 4 * one + 5, "{four} nodes for 4 roots, {one} for 1");
-    assert!(four >= 4 * one - 5, "each root is walked in full: {four} nodes for 4 roots, {one} for 1");
+    println!("GC mark walk of 3,000 files: 1 root {one} nodes; 2 roots {two} nodes ({} distinct)", distinct.len());
+    assert!(two <= 2 * one + 5, "{two} nodes for 2 roots, {one} for 1");
+    assert!(two >= 2 * one - 5, "each root is walked in full: {two} nodes for 2 roots, {one} for 1");
     assert!(distinct.len() < 2 * one, "the roots share most nodes");
+}
+
+/// CMT-03: a GC marks commits and never walks to their parents. A chain of
+/// commits with one tag in the middle leaves two commit objects after a GC:
+/// the head and the tag target. The store is in memory, so no commit syncs.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
+fn commit_chain_gc_keeps_only_ref_commits() {
+    const COMMITS: usize = 1_000;
+    let started = std::time::Instant::now();
+    let mem = chunk_store::mem::MemIo::new();
+    // The mark spills to sorted temp files, which are real files.
+    let tmp = tempfile::TempDir::new().unwrap();
+    let opts = chunk_store::Options { gc_tmp_dir: Some(tmp.path().join("gc-tmp")), ..chunk_store::Options::default() };
+    let cs = Arc::new(chunk_store::ChunkStore::open_with(Arc::new(mem), opts).unwrap());
+    let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::clone(&cs))));
+    let store = DictMetadataStore::new(io);
+    let root = store.root_ino();
+    let mut commits = Vec::with_capacity(COMMITS);
+    for i in 0..COMMITS {
+        let ino = store.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100644)).unwrap();
+        store.link(root, &format!("f{i}"), ino).unwrap();
+        let c = store.commit_head().unwrap();
+        if i == COMMITS / 2 {
+            tag_at(&store, c, 1);
+        }
+        commits.push(c);
+    }
+    assert_eq!(commits.iter().collect::<BTreeSet<_>>().len(), COMMITS, "every commit is a new object");
+    assert!(commits.iter().all(|c| !is_missing(&cs, c)), "before the GC every commit reads");
+
+    let roots = store.gc_roots().unwrap();
+    assert_eq!(roots.file_roots.len(), 2, "the tag target and the head");
+    full_gc_registry(&cs, &store);
+    let kept: Vec<usize> = (0..COMMITS).filter(|&i| !is_missing(&cs, &commits[i])).collect();
+    assert_eq!(kept, vec![COMMITS / 2, COMMITS - 1], "exactly the tag target and the head remain");
+    let elapsed = started.elapsed();
+    println!("{COMMITS} commits and a GC in {elapsed:?}");
+    assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
 }

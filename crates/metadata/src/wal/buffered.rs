@@ -186,7 +186,7 @@ impl BufferedLog {
         Ok(())
     }
 
-    /// Offline only (`snapshot switch`): holds `writer` across the sync of
+    /// Offline only (the rehash switch): holds `writer` across the sync of
     /// the new segment. It waits for no record write in flight first.
     pub(crate) fn rotate(&self, seed: &[WalEntry]) -> Result<(), WalError> {
         let mut writer = self.idle(Instant::now() + super::WRITE_WAIT)?;

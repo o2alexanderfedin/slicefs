@@ -150,9 +150,8 @@ pub fn load_store_with(
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
     check_head(&io, &head, &state.registry)?;
 
-    // Restore the snapshot list from segment replay, and attach the head
+    // Attach the head
     // commit and the registry (`check_head` read the head commit).
-    meta.set_snapshots(state.snapshots);
     let node_id = node_of(opened.header.as_ref())?;
     meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry });
 
@@ -174,7 +173,7 @@ pub fn load_store_with(
 type ReadOnlyStore = (DictMetadataStore, Arc<Mutex<StoreIo>>);
 
 /// Load a store for the read-only daemon mode (a store with the unknown
-/// ro_compat flag `flag`): the root and the snapshots from the segments,
+/// ro_compat flag `flag`): the root and the registry from the segments,
 /// a read-only chunk store and index, no write hash change, no write log,
 /// no `mount.lock`. Nothing on disk changes. Refuses a store that needs a
 /// writer first: `mount.lock` exists (a crash, or a mount runs now), or the
@@ -223,7 +222,6 @@ pub fn load_store_read_only_with(
     let mut meta = DictMetadataStore::load_from_root(io.clone(), &root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
     check_head(&io, &head, &state.registry)?;
-    meta.set_snapshots(state.snapshots);
     let node_id = node_of(header::check(store_path, header::Want::Read)?.header.as_ref())?;
     meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry });
     Ok((meta, io))

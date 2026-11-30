@@ -168,7 +168,7 @@ fn live_ids(store: &Path) -> BTreeSet<ObjectId> {
     ids
 }
 
-/// The tags of every object of the current root and of each snapshot root.
+/// The tags of every object of the head and of every ref target.
 fn live_tags(store: &Path) -> BTreeSet<u8> {
     live_ids(store).iter().map(ObjectId::tag).collect()
 }

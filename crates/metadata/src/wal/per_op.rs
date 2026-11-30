@@ -1,4 +1,4 @@
-//! Per-operation WAL strategy: syncs each root and snapshot record before it
+//! Per-operation WAL strategy: syncs each root record before it
 //! returns. Each operation record is written into the segment file (one
 //! `write()` into the kernel, no disk sync) before it returns, so a completed
 //! request survives a crash of the daemon. The next `flush_and_sync` (fsync,
@@ -30,7 +30,7 @@ fn write_failed() -> WalError {
     ))
 }
 
-/// WAL that calls `sync_all` after each root and snapshot record.
+/// WAL that calls `sync_all` after each root record.
 ///
 /// Operation records go into the file at once with no sync; `flush_and_sync`
 /// or a commit syncs them (see `log_mutation`).
@@ -208,7 +208,7 @@ impl WalStrategy for PerOpWal {
         self.write_upto(upto.0, Instant::now() + super::WRITE_WAIT)
     }
 
-    /// Offline only (`snapshot switch`): holds `writer` across the sync of
+    /// Offline only (the rehash switch): holds `writer` across the sync of
     /// the new segment. It waits for no record write in flight first.
     fn rotate(&self, seed: &[WalEntry]) -> Result<(), WalError> {
         // Records appended before the rotate belong to the old segment (the
@@ -269,7 +269,7 @@ impl WalStrategy for PerOpWal {
     fn log_mutation(&self, entry: &WalEntry) -> Result<(), WalError> {
         // Op records: into the kernel at once, with no disk sync, so a crash
         // of the daemon does not lose a completed request. fsync, fsyncdir
-        // or a commit makes it survive a power loss. Root and snapshot
+        // or a commit makes it survive a power loss. Root
         // records are synced.
         let lsn = self.append(entry)?;
         self.write_out(lsn)?;
@@ -311,12 +311,6 @@ pub(crate) fn wal_entry_to_segment(entry: &WalEntry) -> SegmentEntry {
         WalEntry::Op { bytes } => SegmentEntry::Op { bytes: bytes.clone() },
         WalEntry::RefPut(bytes) => SegmentEntry::RefPut(bytes.clone()),
         WalEntry::RefDel(id) => SegmentEntry::RefDel(*id),
-        WalEntry::Snapshot { version, root, created_at, name } => SegmentEntry::SnapshotRecord {
-            version: *version,
-            root: *root,
-            created_at: *created_at,
-            name: name.clone(),
-        },
     }
 }
 
