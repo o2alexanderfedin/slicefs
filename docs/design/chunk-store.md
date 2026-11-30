@@ -1570,6 +1570,31 @@ RAM that grows with the object count (#207). The RAM that stays
 and the Bloom filters and fences of the index runs (about 2.5 bytes per
 object, #227).
 
+With no room for the temp files of the exact mark (the space check fails,
+or a write of a temp file finds the disk full: an I/O error of kind
+`StorageFull`, nothing deleted), the GC runs partitioned
+(`metadata::gc::run_partitioned`) with a mark in RAM and no temp file: a
+perfect hash vector (`chunk_store::phv`, the idea of the physical GC of
+Data Domain, FAST 2017). After the roots are taken, a minimal perfect hash
+function of the IDs in the index gives each its own bit (BBHash, gamma 2:
+about 3.3 bits for the function, 0.4 for its rank table, 1 for the live
+bit, about 4.6 in all; 1B objects: about 570 MB). The build reads the index
+again for each level until about 1M keys are left (then they are in RAM):
+about 9 sequential reads of the index at 1B objects. The mark is exact, so
+the walk skips a file value that it marked already (no sort of the keys
+needed), and the sweep (`gc_finish`, the normal punch and compact policy)
+keeps no dead object for a false positive. An ID that the function does
+not know (an object put after it was made) counts as live; the touched set
+keeps it too. The RAM of the mark is at most a quarter of the RAM of the
+machine (from 64 MiB to 4 GiB, `partition_ram`). A store whose vector is
+larger runs in K parts by the first 8 bytes of the digest (uniform for
+BLAKE3), one whole GC for each part (`gc_begin`, new roots, a vector of
+the IDs of the part, a walk, `gc_finish` that keeps every object of the
+other parts); at most 64 parts, else the GC fails and asks for free disk
+space. In a part, a value of another part is opened for each root that
+has it. A full GC (`gc --full`) with no room runs the same GC (it punches,
+so some dead records stay).
+
 Before the walk, the mark checks the free space of the file system of
 `gc-tmp` (`ChunkStore::gc_temp_space_check`) against an estimate: the
 keys of each root from the sizes of its maps (no map is read), at 33

@@ -2397,11 +2397,18 @@ impl SliceFsFilesystem {
     /// `ChunkStore::gc_begin_full`: the objects put or read during the GC go
     /// to an exact set in temp files.
     pub fn gc_start(&self) -> Result<(metadata::gc::OnlineGc, u64), String> {
+        self.gc_start_with(true).map_err(|(_, e)| e)
+    }
+
+    /// [`SliceFsFilesystem::gc_start`]; `exact` false: `ChunkStore::gc_begin`
+    /// (a partitioned GC, no temp files). The error says (`true`) when the
+    /// start failed for a full disk.
+    fn gc_start_with(&self, exact: bool) -> Result<(metadata::gc::OnlineGc, u64), (bool, String)> {
         if !Arc::ptr_eq(&self.io, self.meta.io()) {
-            return Err("file system and metadata do not share one StoreIo".into());
+            return Err((false, "file system and metadata do not share one StoreIo".into()));
         }
         if !Arc::ptr_eq(self.io.lock().unwrap().store(), &self.content) {
-            return Err("metadata and file content do not share one chunk store".into());
+            return Err((false, "metadata and file content do not share one chunk store".into()));
         }
         // A timed commit may still be writing its root with the gate released
         // (#108). The commit below waits for it in any case; waiting here,
@@ -2410,7 +2417,8 @@ impl SliceFsFilesystem {
         let gate = self.gate_exclusive();
         // From here the chunk store keeps each object put or read (nodes and
         // file content), and the GC changes only packs up to `boundary`.
-        let boundary = self.content.gc_begin_full().map_err(|e| format!("GC start: chunk store error: {e}"))?;
+        let begin = if exact { self.content.gc_begin_full() } else { self.content.gc_begin() };
+        let boundary = begin.map_err(|e| (is_storage_full(&e), format!("GC start: chunk store error: {e}")))?;
         let mut file_roots = Vec::new();
         let mut states: Vec<Stream> = Vec::new();
         // One cell lock at a time (the exclusive gate is held).
@@ -2429,7 +2437,7 @@ impl SliceFsFilesystem {
                 Ok(k) => file_roots.push(k),
                 Err(e) => {
                     self.content.gc_abort();
-                    return Err(format!("GC start: chunk store error: {e}"));
+                    return Err((false, format!("GC start: chunk store error: {e}")));
                 }
             }
         }
@@ -2442,7 +2450,7 @@ impl SliceFsFilesystem {
             Ok(root) => root,
             Err(e) => {
                 self.content.gc_abort();
-                return Err(format!("GC start: commit failed: {e}"));
+                return Err((false, format!("GC start: commit failed: {e}")));
             }
         };
         let mut meta_roots = vec![root];
@@ -2474,7 +2482,31 @@ impl SliceFsFilesystem {
         mark_pacer: &dyn chunk_store::GcPacer,
         sweep_pacer: &dyn chunk_store::GcPacer,
     ) -> Result<Option<chunk_store::GcStats>, String> {
-        let (gc, boundary) = self.gc_start()?;
+        match self.gc_exact_paced(full, stop, mark_pacer, sweep_pacer) {
+            Err((true, e)) => {
+                tracing::warn!("GC: {e}; no room for the temp files of the exact mark, so a partitioned GC runs");
+                let mut start = || {
+                    let (gc, boundary) = self.gc_start_with(false).map_err(|(_, e)| e)?;
+                    let (meta, files) = gc.into_roots();
+                    Ok((meta, files, boundary))
+                };
+                metadata::gc::run_partitioned(&self.content, &mut start, stop, mark_pacer, sweep_pacer)
+            }
+            r => r.map_err(|(_, e)| e),
+        }
+    }
+
+    /// The exact GC of [`SliceFsFilesystem::gc_online_paced`]. The error
+    /// says (`true`) when it failed for a full disk before it deleted
+    /// anything.
+    fn gc_exact_paced(
+        &self,
+        full: bool,
+        stop: &std::sync::atomic::AtomicBool,
+        mark_pacer: &dyn chunk_store::GcPacer,
+        sweep_pacer: &dyn chunk_store::GcPacer,
+    ) -> Result<Option<chunk_store::GcStats>, (bool, String)> {
+        let (gc, boundary) = self.gc_start_with(true)?;
         let cs = &self.content;
         let r = gc.live_exact_paced(stop, mark_pacer).map(|m| {
             m.map(|ids| {
@@ -2486,14 +2518,14 @@ impl SliceFsFilesystem {
             })
         });
         match r {
-            Ok(Some(swept)) => swept.map(Some).map_err(|e| format!("GC failed: {e}")),
+            Ok(Some(swept)) => swept.map(Some).map_err(|e| (is_storage_full(&e), format!("GC failed: {e}"))),
             Ok(None) => {
                 cs.gc_abort();
                 Ok(None)
             }
             Err(e) => {
                 cs.gc_abort();
-                Err(format!("GC mark failed, nothing deleted: {e}"))
+                Err((metadata::gc::is_storage_full(&e), format!("GC mark failed, nothing deleted: {e}")))
             }
         }
     }
@@ -5717,6 +5749,13 @@ impl SliceFsFilesystem {
     }
 }
 
+
+
+/// True if `e` is an I/O error of kind `StorageFull` (a GC with no room for
+/// its temp files).
+fn is_storage_full(e: &chunk_store::Error) -> bool {
+    matches!(e, chunk_store::Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull)
+}
 
 #[cfg(test)]
 mod tests {

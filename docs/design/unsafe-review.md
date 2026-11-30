@@ -168,6 +168,18 @@ next entry is the check for that.
 
 ## metadata
 
+### gc/mod.rs: `sysconf` in `partition_ram`
+
+- **File and item**: `crates/metadata/src/gc/mod.rs`, `partition_ram`, one
+  `unsafe` block with two calls.
+- **What it does**: reads the number of physical memory pages and the page
+  size, for the RAM limit of the mark of a partitioned GC (#207).
+- **Safety argument**: `sysconf` takes one integer name and touches no
+  memory of the caller. An error (`-1`) or an unknown value gives 0, and the
+  limit is then the floor of 64 MiB.
+- **How it is tested**: `gc::tests::the_part_count_comes_from_the_vector_size_and_has_a_cap`
+  in `cargo test` of the CI jobs `linux` and `macos`.
+
 ### store.rs: `getuid` and `getgid` in `DictMetadataStore::new`
 
 - **File and item**: `crates/metadata/src/store.rs`,
@@ -651,6 +663,7 @@ compares these lines with the code.
 - count: benchmarks/prolly-bench/src/main.rs 2
 - count: crates/chunk-store/src/pack_io.rs 12
 - count: crates/chunk-store/tests/gc_full_memory_tests.rs 9
+- count: crates/metadata/src/gc/mod.rs 1
 - count: crates/metadata/src/store.rs 2
 - count: crates/metadata/tests/commit_bench.rs 1
 - count: crates/metadata/tests/gc_prolly_memory_tests.rs 9

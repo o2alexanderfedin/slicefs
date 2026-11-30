@@ -642,3 +642,47 @@ fn reads_during_rewrite_and_gc_never_fail() {
         assert!(fs.test_read(ino, (b * BLOCK) as u64, BLOCK as u32).unwrap() == block(b, last), "block {b}");
     }
 }
+
+/// A file system whose chunk store sees a full disk for its GC temp files
+/// (and sorts only 3 IDs in RAM, so every exact mark needs temp files).
+fn make_fs_full_disk(store: &Path) -> SliceFsFilesystem {
+    // No room in `gc-tmp` only (the writes of the store still work).
+    fn no_room(p: &Path) -> Option<(u64, u64)> {
+        p.to_string_lossy().contains("gc-tmp").then_some((0, 1 << 40))
+    }
+    slicefs_cli::header::create(store).unwrap();
+    std::fs::create_dir_all(store.join("segments")).unwrap();
+    let wal = create_wal(WalConfig::PerOp, store, 1).unwrap();
+    let opts = chunk_store::Options { gc_sort_chunk_ids: 3, gc_free_space: Some(no_room), ..Default::default() };
+    let cs = Arc::new(chunk_store::ChunkStore::open(store, opts).unwrap());
+    // The open removes `gc-tmp`; the space check looks at the nearest
+    // directory that is there.
+    std::fs::create_dir_all(store.join("gc-tmp")).unwrap();
+    let io = Arc::new(Mutex::new(StoreIo::new(store, cs)));
+    let mut meta = DictMetadataStore::new(io.clone());
+    meta.set_wal(wal);
+    SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()))
+}
+
+/// With no room for the temp files of the exact mark, the online GC runs a
+/// partitioned GC (#207): no temp file, the garbage goes, and the live files
+/// read back.
+#[test]
+fn a_gc_with_no_room_for_temp_files_runs_partitioned_and_frees_the_garbage() {
+    let dir = TempDir::new().unwrap();
+    let fs = make_fs_full_disk(dir.path());
+    let keep = data(61, 400_000);
+    write_file(&fs, "keep.bin", &keep);
+    make_garbage(&fs, "junk.bin", &data(62, 600_000));
+    let stop = AtomicBool::new(false);
+    for full in [false, true] {
+        let st = fs.gc_online_paced(full, &stop, &chunk_store::NoPacer, &chunk_store::NoPacer).unwrap().expect("not stopped");
+        assert_eq!(st.dead_left, None, "a partitioned GC (no exact count): {st:?}");
+        if !full {
+            assert!(st.removed_objects > 0, "{st:?}");
+        }
+        let gc_tmp = dir.path().join("gc-tmp");
+        assert!(!gc_tmp.exists() || std::fs::read_dir(&gc_tmp).unwrap().count() == 0, "temp files left");
+    }
+    check_after_remount(fs, dir.path(), &[("keep.bin", &keep)]);
+}
