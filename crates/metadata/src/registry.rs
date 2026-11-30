@@ -1,8 +1,48 @@
-//! The ref registry of a store (REG-01). This file holds only the
-//! identifier that the `RootUpdate` record needs; the registry itself is
-//! added by later plans of Phase 31.
+//! The ref registry of a store (REG-01, REG-02).
+//!
+//! A ref names a commit: a branch, a tag, a pin or a temporary branch. The
+//! registry lives outside the metadata tree. It is an in-memory
+//! `BTreeMap<RefId, RefEntry>`, and its whole checkpoint is the `registry`
+//! field of every `RootUpdate` record, so the head and the registry move
+//! together (D1). A ref target is always a commit key (D3).
+//!
+//! The registry is O(refs) in RAM. This is the accepted exception to the
+//! rule that daemon memory is bounded: the soft limit is about 10,000 refs
+//! (measured in Phase 32). Ref expiry is not stored in this phase.
+//!
+//! Checkpoint layout (integers little endian):
+//!
+//! | field          | bytes                                       |
+//! |----------------|---------------------------------------------|
+//! | version        | 1 (`CHECKPOINT_VERSION`)                    |
+//! | has default    | 1 (0 or 1)                                  |
+//! | default ref    | 16, only when has default is 1              |
+//! | ref count      | 4                                           |
+//! | per ref        | entry length (4), entry bytes; ascending id |
+//!
+//! Entry layout:
+//!
+//! | field      | bytes                                            |
+//! |------------|--------------------------------------------------|
+//! | id         | 16                                               |
+//! | kind       | 1                                                |
+//! | flags      | 1 (bit 0: has parent; other bits must be 0)      |
+//! | target     | 33 (`KEY_BYTES`)                                 |
+//! | created_at | 8 (Unix seconds)                                 |
+//! | parent     | 33, only when flag bit 0 is set                  |
+//! | prop count | 2 (at most `MAX_PROPS`)                          |
+//! | per prop   | key length (1), key, value length (2), value     |
+//!
+//! Properties are in ascending key order. Both decoders are total: any
+//! input gives a value or an error, never a panic, and no count read from
+//! the input is used to allocate before it is checked against the bytes
+//! left.
 
+use std::collections::BTreeMap;
 use std::fmt;
+
+use slicefs_traits::key::{ObjectKey, KEY_BYTES};
+use thiserror::Error;
 
 /// The 16-byte identifier of a ref (a UUID).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -15,6 +55,19 @@ impl RefId {
     /// The 16 bytes.
     pub fn as_bytes(&self) -> &[u8; 16] {
         &self.0
+    }
+
+    /// A UUIDv7 (RFC 9562): the low 48 bits of `unix_ms`, then random bits
+    /// with the version (7) and variant (10) bits set. The caller gives the
+    /// random bytes, so this crate reads no OS randomness.
+    pub fn new_v7(unix_ms: u64, rand: [u8; 10]) -> RefId {
+        let mut b = [0u8; 16];
+        b[0..6].copy_from_slice(&unix_ms.to_be_bytes()[2..8]);
+        b[6] = 0x70 | (rand[0] & 0x0F);
+        b[7] = rand[1];
+        b[8] = 0x80 | (rand[2] & 0x3F);
+        b[9..16].copy_from_slice(&rand[3..10]);
+        RefId(b)
     }
 }
 
@@ -31,14 +84,582 @@ impl fmt::Display for RefId {
     }
 }
 
+/// Most properties of one ref.
+pub const MAX_PROPS: usize = 64;
+/// Longest property key, in bytes.
+pub const MAX_PROP_KEY: usize = 64;
+/// Longest property value, in bytes.
+pub const MAX_PROP_VALUE: usize = 1024;
+/// Bytes of the smallest entry: no parent, no property.
+pub const MIN_ENTRY: usize = 16 + 1 + 1 + KEY_BYTES + 8 + 2;
+/// The version byte that starts a checkpoint.
+pub const CHECKPOINT_VERSION: u8 = 1;
+
+const FLAG_PARENT: u8 = 1;
+
+/// An error of decoding a registry record.
+#[derive(Debug, Error)]
+pub enum RegistryError {
+    #[error("bad registry record: {0}")]
+    Bad(String),
+}
+
+fn bad<T>(what: &str) -> Result<T, RegistryError> {
+    Err(RegistryError::Bad(what.to_owned()))
+}
+
+/// What a ref is.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefKind {
+    Branch = 0,
+    Tag = 1,
+    Pin = 2,
+    Temp = 3,
+}
+
+impl RefKind {
+    pub fn from_u8(b: u8) -> Option<RefKind> {
+        match b {
+            0 => Some(RefKind::Branch),
+            1 => Some(RefKind::Tag),
+            2 => Some(RefKind::Pin),
+            3 => Some(RefKind::Temp),
+            _ => None,
+        }
+    }
+}
+
+/// One ref. `target` is a commit key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefEntry {
+    pub id: RefId,
+    pub kind: RefKind,
+    pub target: ObjectKey,
+    /// Unix seconds.
+    pub created_at: u64,
+    pub parent: Option<ObjectKey>,
+    /// String properties such as `name`.
+    pub props: BTreeMap<String, String>,
+}
+
+/// A reader over a byte slice that fails instead of panicking.
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Cursor { bytes, at: 0 }
+    }
+
+    fn left(&self) -> usize {
+        self.bytes.len() - self.at
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], RegistryError> {
+        if n > self.left() {
+            return bad("truncated");
+        }
+        let s = &self.bytes[self.at..self.at + n];
+        self.at += n;
+        Ok(s)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], RegistryError> {
+        let mut a = [0u8; N];
+        a.copy_from_slice(self.take(N)?);
+        Ok(a)
+    }
+
+    fn u8(&mut self) -> Result<u8, RegistryError> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, RegistryError> {
+        Ok(u16::from_le_bytes(self.array()?))
+    }
+
+    fn u32(&mut self) -> Result<u32, RegistryError> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn u64(&mut self) -> Result<u64, RegistryError> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    fn key(&mut self) -> Result<ObjectKey, RegistryError> {
+        Ok(ObjectKey(self.array()?))
+    }
+
+    fn string(&mut self, n: usize) -> Result<String, RegistryError> {
+        match std::str::from_utf8(self.take(n)?) {
+            Ok(s) => Ok(s.to_owned()),
+            Err(_) => bad("property is not UTF-8"),
+        }
+    }
+}
+
+impl RefEntry {
+    /// Check the limits that `decode` enforces, so a caller can refuse an
+    /// entry that the checkpoint could not hold.
+    pub fn validate(&self) -> Result<(), RegistryError> {
+        if self.props.len() > MAX_PROPS {
+            return bad("too many properties");
+        }
+        for (k, v) in &self.props {
+            if k.is_empty() || k.len() > MAX_PROP_KEY {
+                return bad("property key length");
+            }
+            if v.len() > MAX_PROP_VALUE {
+                return bad("property value length");
+            }
+        }
+        Ok(())
+    }
+
+    /// The canonical bytes. An entry that fails `validate` encodes to bytes
+    /// that `decode` refuses.
+    pub fn encode(&self) -> Vec<u8> {
+        debug_assert!(self.validate().is_ok());
+        let mut out = Vec::with_capacity(MIN_ENTRY + KEY_BYTES);
+        out.extend_from_slice(self.id.as_bytes());
+        out.push(self.kind as u8);
+        out.push(if self.parent.is_some() { FLAG_PARENT } else { 0 });
+        out.extend_from_slice(&self.target.0);
+        out.extend_from_slice(&self.created_at.to_le_bytes());
+        if let Some(p) = &self.parent {
+            out.extend_from_slice(&p.0);
+        }
+        out.extend_from_slice(&(self.props.len() as u16).to_le_bytes());
+        for (k, v) in &self.props {
+            out.push(k.len() as u8);
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&(v.len() as u16).to_le_bytes());
+            out.extend_from_slice(v.as_bytes());
+        }
+        out
+    }
+
+    /// Parse the canonical bytes. Trailing bytes are an error.
+    pub fn decode(bytes: &[u8]) -> Result<RefEntry, RegistryError> {
+        let mut c = Cursor::new(bytes);
+        let id = RefId(c.array()?);
+        let Some(kind) = RefKind::from_u8(c.u8()?) else {
+            return bad("unknown ref kind");
+        };
+        let flags = c.u8()?;
+        if flags & !FLAG_PARENT != 0 {
+            return bad("unknown flag bit");
+        }
+        let target = c.key()?;
+        let created_at = c.u64()?;
+        let parent = if flags & FLAG_PARENT != 0 { Some(c.key()?) } else { None };
+        let n_props = c.u16()? as usize;
+        if n_props > MAX_PROPS {
+            return bad("too many properties");
+        }
+        let mut props = BTreeMap::new();
+        let mut last: Option<String> = None;
+        for _ in 0..n_props {
+            let klen = c.u8()? as usize;
+            if klen == 0 || klen > MAX_PROP_KEY {
+                return bad("property key length");
+            }
+            let key = c.string(klen)?;
+            let vlen = c.u16()? as usize;
+            if vlen > MAX_PROP_VALUE {
+                return bad("property value length");
+            }
+            let value = c.string(vlen)?;
+            if last.as_ref().is_some_and(|l| *l >= key) {
+                return bad("property keys out of order");
+            }
+            last = Some(key.clone());
+            props.insert(key, value);
+        }
+        if c.left() != 0 {
+            return bad("trailing bytes in a ref entry");
+        }
+        Ok(RefEntry { id, kind, target, created_at, parent, props })
+    }
+}
+
+/// The refs of a store and the default ref.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Registry {
+    default: Option<RefId>,
+    refs: BTreeMap<RefId, RefEntry>,
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        Registry::default()
+    }
+
+    pub fn get(&self, id: &RefId) -> Option<&RefEntry> {
+        self.refs.get(id)
+    }
+
+    /// The refs in ascending id.
+    pub fn iter(&self) -> impl Iterator<Item = &RefEntry> {
+        self.refs.values()
+    }
+
+    pub fn len(&self) -> usize {
+        self.refs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.refs.is_empty()
+    }
+
+    pub fn default_ref(&self) -> Option<RefId> {
+        self.default
+    }
+
+    pub fn set_default(&mut self, id: Option<RefId>) {
+        self.default = id;
+    }
+
+    /// Add a ref, or replace the one with the same id.
+    pub fn apply_put(&mut self, entry: RefEntry) {
+        self.refs.insert(entry.id, entry);
+    }
+
+    /// Remove a ref; true when there was one. Removing the default ref
+    /// clears the default.
+    pub fn apply_del(&mut self, id: &RefId) -> bool {
+        let removed = self.refs.remove(id).is_some();
+        if removed && self.default == Some(*id) {
+            self.default = None;
+        }
+        removed
+    }
+
+    /// Change the target of each ref for which `f` returns a new key.
+    pub fn remap_targets(&mut self, mut f: impl FnMut(&ObjectKey) -> Option<ObjectKey>) {
+        for e in self.refs.values_mut() {
+            if let Some(t) = f(&e.target) {
+                e.target = t;
+            }
+        }
+    }
+
+    /// The checkpoint bytes (the `registry` field of a `RootUpdate`).
+    pub fn encode_checkpoint(&self) -> Vec<u8> {
+        let mut out = vec![CHECKPOINT_VERSION];
+        match &self.default {
+            Some(d) => {
+                out.push(1);
+                out.extend_from_slice(d.as_bytes());
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&(self.refs.len() as u32).to_le_bytes());
+        for e in self.refs.values() {
+            let b = e.encode();
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(&b);
+        }
+        out
+    }
+
+    /// Parse a checkpoint. Any damage is an error; a caller must not skip it.
+    pub fn decode_checkpoint(bytes: &[u8]) -> Result<Registry, RegistryError> {
+        let mut c = Cursor::new(bytes);
+        if c.u8()? != CHECKPOINT_VERSION {
+            return bad("unknown checkpoint version");
+        }
+        let default = match c.u8()? {
+            0 => None,
+            1 => Some(RefId(c.array()?)),
+            _ => return bad("bad default flag"),
+        };
+        let n_refs = c.u32()? as u64;
+        // Check the count against the bytes left before any allocation.
+        if n_refs * (4 + MIN_ENTRY as u64) > c.left() as u64 {
+            return bad("ref count larger than the bytes");
+        }
+        let mut refs = BTreeMap::new();
+        let mut last: Option<RefId> = None;
+        for _ in 0..n_refs {
+            let len = c.u32()? as usize;
+            let entry = RefEntry::decode(c.take(len)?)?;
+            if last.is_some_and(|l| l >= entry.id) {
+                return bad("ref ids out of order");
+            }
+            last = Some(entry.id);
+            refs.insert(entry.id, entry);
+        }
+        if c.left() != 0 {
+            return bad("trailing bytes in a checkpoint");
+        }
+        if default.is_some_and(|d| !refs.contains_key(&d)) {
+            return bad("default names no ref");
+        }
+        Ok(Registry { default, refs })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    fn entry(n: u8, kind: RefKind, parent: bool, props: usize) -> RefEntry {
+        RefEntry {
+            id: RefId([n; 16]),
+            kind,
+            target: ObjectKey::example(n as u32),
+            created_at: 1_700_000_000 + n as u64,
+            parent: parent.then(|| ObjectKey::example(100 + n as u32)),
+            props: (0..props).map(|i| (format!("k{i}"), format!("value {i} ✓"))).collect(),
+        }
+    }
 
     #[test]
     fn display_is_a_hyphenated_uuid() {
         let id = RefId([0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
         assert_eq!(id.to_string(), "01234567-89ab-cdef-0123-456789abcdef");
         assert_eq!(RefId::NIL.to_string(), "00000000-0000-0000-0000-000000000000");
+    }
+
+    #[test]
+    fn new_v7_matches_the_rfc_9562_example() {
+        let id = RefId::new_v7(0x017F22E279B0, [0x0C, 0xC3, 0x18, 0xC4, 0xDC, 0x0C, 0x0C, 0x07, 0x39, 0x8F]);
+        assert_eq!(id.to_string(), "017f22e2-79b0-7cc3-98c4-dc0c0c07398f");
+    }
+
+    #[test]
+    fn new_v7_sets_version_and_variant_for_any_input() {
+        for rand in [[0u8; 10], [0xFF; 10], [0xA5; 10]] {
+            let id = RefId::new_v7(u64::MAX, rand);
+            assert_eq!(id.0[6] >> 4, 7);
+            assert_eq!(id.0[8] >> 6, 0b10);
+            assert_eq!(&id.0[0..6], &[0xFF; 6]);
+        }
+    }
+
+    #[test]
+    fn an_entry_round_trips_for_each_kind() {
+        for kind in [RefKind::Branch, RefKind::Tag, RefKind::Pin, RefKind::Temp] {
+            for parent in [false, true] {
+                for props in [0, 3] {
+                    let e = entry(7, kind, parent, props);
+                    assert_eq!(RefEntry::decode(&e.encode()).unwrap(), e);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_entry_with_the_most_properties_round_trips() {
+        let mut e = entry(1, RefKind::Tag, false, 0);
+        e.props = (0..MAX_PROPS).map(|i| ("k".repeat(MAX_PROP_KEY - 3) + &format!("{i:03}"), "v".repeat(MAX_PROP_VALUE))).collect();
+        assert_eq!(RefEntry::decode(&e.encode()).unwrap(), e);
+    }
+
+    /// Bytes of an entry with one property, to break one field at a time.
+    fn raw(kind: u8, flags: u8, props: &[(&[u8], &[u8])], n_props: u16) -> Vec<u8> {
+        let mut b = vec![5u8; 16];
+        b.push(kind);
+        b.push(flags);
+        b.extend_from_slice(&[1u8; KEY_BYTES]);
+        b.extend_from_slice(&9u64.to_le_bytes());
+        b.extend_from_slice(&n_props.to_le_bytes());
+        for (k, v) in props {
+            b.push(k.len() as u8);
+            b.extend_from_slice(k);
+            b.extend_from_slice(&(v.len() as u16).to_le_bytes());
+            b.extend_from_slice(v);
+        }
+        b
+    }
+
+    #[test]
+    fn an_entry_decoder_refuses_bad_fields() {
+        assert!(RefEntry::decode(&raw(0, 0, &[], 0)).is_ok());
+        assert!(RefEntry::decode(&raw(4, 0, &[], 0)).is_err(), "unknown kind");
+        assert!(RefEntry::decode(&raw(0, 2, &[], 0)).is_err(), "unknown flag bit");
+        assert!(RefEntry::decode(&raw(0, 0, &[], 65)).is_err(), "too many props");
+        assert!(RefEntry::decode(&raw(0, 0, &[(b"", b"v")], 1)).is_err(), "key of 0 bytes");
+        let long_key = [b'k'; 65];
+        assert!(RefEntry::decode(&raw(0, 0, &[(&long_key, b"v")], 1)).is_err(), "key of 65 bytes");
+        let long_val = vec![b'v'; 1025];
+        assert!(RefEntry::decode(&raw(0, 0, &[(b"k", &long_val)], 1)).is_err(), "value of 1025 bytes");
+        assert!(RefEntry::decode(&raw(0, 0, &[(b"b", b"1"), (b"a", b"2")], 2)).is_err(), "keys out of order");
+        assert!(RefEntry::decode(&raw(0, 0, &[(b"a", b"1"), (b"a", b"2")], 2)).is_err(), "key repeated");
+        assert!(RefEntry::decode(&raw(0, 0, &[(b"k", &[0xFF, 0xFE])], 1)).is_err(), "bad UTF-8 value");
+        assert!(RefEntry::decode(&raw(0, 0, &[(&[0xFF], b"v")], 1)).is_err(), "bad UTF-8 key");
+        let mut trailing = raw(0, 0, &[], 0);
+        trailing.push(0);
+        assert!(RefEntry::decode(&trailing).is_err(), "trailing byte");
+    }
+
+    #[test]
+    fn an_entry_decoder_refuses_every_truncation() {
+        let b = entry(3, RefKind::Pin, true, 3).encode();
+        for n in 0..b.len() {
+            assert!(RefEntry::decode(&b[..n]).is_err(), "length {n}");
+        }
+    }
+
+    fn registry(n: u8, with_default: bool) -> Registry {
+        let mut r = Registry::new();
+        for i in 1..=n {
+            r.apply_put(entry(i, RefKind::Branch, i % 2 == 0, (i % 4) as usize));
+        }
+        if with_default && n > 0 {
+            r.set_default(Some(RefId([1; 16])));
+        }
+        r
+    }
+
+    #[test]
+    fn a_checkpoint_round_trips() {
+        for n in [0u8, 1, 3] {
+            for with_default in [false, true] {
+                let r = registry(n, with_default);
+                assert_eq!(Registry::decode_checkpoint(&r.encode_checkpoint()).unwrap(), r);
+            }
+        }
+    }
+
+    #[test]
+    fn the_empty_checkpoint_is_six_bytes() {
+        assert_eq!(Registry::new().encode_checkpoint(), vec![CHECKPOINT_VERSION, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_checkpoint_decoder_refuses_every_truncation_and_an_empty_input() {
+        assert!(Registry::decode_checkpoint(&[]).is_err());
+        let b = registry(3, true).encode_checkpoint();
+        for n in 0..b.len() {
+            assert!(Registry::decode_checkpoint(&b[..n]).is_err(), "length {n}");
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_decoder_refuses_bad_records() {
+        let good = registry(2, false).encode_checkpoint();
+        // Unknown version.
+        let mut b = good.clone();
+        b[0] = 2;
+        assert!(Registry::decode_checkpoint(&b).is_err());
+        // Bad default flag.
+        let mut b = good.clone();
+        b[1] = 2;
+        assert!(Registry::decode_checkpoint(&b).is_err());
+        // Trailing byte.
+        let mut b = good.clone();
+        b.push(0);
+        assert!(Registry::decode_checkpoint(&b).is_err());
+        // A default that names no ref.
+        let mut r = registry(2, false);
+        r.set_default(Some(RefId([99; 16])));
+        assert!(Registry::decode_checkpoint(&r.encode_checkpoint()).is_err());
+        // Ids out of order and repeated: build the bytes by hand.
+        for order in [[2u8, 1], [1, 1]] {
+            let mut b = vec![CHECKPOINT_VERSION, 0];
+            b.extend_from_slice(&2u32.to_le_bytes());
+            for n in order {
+                let e = entry(n, RefKind::Tag, false, 0).encode();
+                b.extend_from_slice(&(e.len() as u32).to_le_bytes());
+                b.extend_from_slice(&e);
+            }
+            assert!(Registry::decode_checkpoint(&b).is_err(), "{order:?}");
+        }
+        // An entry length past the end.
+        let mut b = vec![CHECKPOINT_VERSION, 0];
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&u32::MAX.to_le_bytes());
+        b.extend_from_slice(&[0u8; MIN_ENTRY]);
+        assert!(Registry::decode_checkpoint(&b).is_err());
+        // An entry length that is longer than the entry it holds.
+        let e = entry(1, RefKind::Tag, false, 0).encode();
+        let mut b = vec![CHECKPOINT_VERSION, 0];
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&(e.len() as u32 + 1).to_le_bytes());
+        b.extend_from_slice(&e);
+        b.push(0);
+        assert!(Registry::decode_checkpoint(&b).is_err());
+        // A count larger than the bytes allow.
+        let mut b = vec![CHECKPOINT_VERSION, 0];
+        b.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Registry::decode_checkpoint(&b).is_err());
+    }
+
+    #[test]
+    fn put_del_and_remap_work() {
+        let mut r = registry(3, true);
+        let mut changed = entry(2, RefKind::Tag, false, 0);
+        changed.created_at = 5;
+        r.apply_put(changed.clone());
+        assert_eq!(r.len(), 3);
+        assert_eq!(r.get(&RefId([2; 16])), Some(&changed));
+        assert!(!r.apply_del(&RefId([42; 16])));
+        assert_eq!(r.default_ref(), Some(RefId([1; 16])));
+        assert!(r.apply_del(&RefId([1; 16])), "removes the default ref");
+        assert_eq!(r.default_ref(), None);
+        let old = ObjectKey::example(2);
+        let new = ObjectKey::example(900);
+        r.remap_targets(|k| (*k == old).then_some(new));
+        assert_eq!(r.get(&RefId([2; 16])).unwrap().target, new);
+        assert_eq!(r.get(&RefId([3; 16])).unwrap().target, ObjectKey::example(3));
+        assert!(!r.is_empty());
+        assert_eq!(r.iter().count(), 2);
+    }
+
+    fn arb_entry() -> impl Strategy<Value = RefEntry> {
+        (
+            any::<[u8; 16]>(),
+            0u8..4,
+            any::<[u8; KEY_BYTES]>(),
+            any::<u64>(),
+            proptest::option::of(any::<[u8; KEY_BYTES]>()),
+            proptest::collection::btree_map("[a-z]{1,8}", "\\PC{0,20}", 0..5),
+        )
+            .prop_map(|(id, kind, target, created_at, parent, props)| RefEntry {
+                id: RefId(id),
+                kind: RefKind::from_u8(kind).unwrap(),
+                target: ObjectKey(target),
+                created_at,
+                parent: parent.map(ObjectKey),
+                props,
+            })
+    }
+
+    proptest! {
+        #[test]
+        fn random_bytes_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..2048)) {
+            let _ = RefEntry::decode(&bytes);
+            let _ = Registry::decode_checkpoint(&bytes);
+        }
+
+        #[test]
+        fn random_bytes_after_a_valid_header_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..2048)) {
+            let mut v = vec![CHECKPOINT_VERSION, 0];
+            v.extend_from_slice(&bytes);
+            let _ = Registry::decode_checkpoint(&v);
+        }
+
+        #[test]
+        fn random_registries_round_trip(
+            entries in proptest::collection::vec(arb_entry(), 0..6),
+            pick in any::<proptest::sample::Index>(),
+            with_default in any::<bool>(),
+        ) {
+            let mut r = Registry::new();
+            for e in entries {
+                r.apply_put(e);
+            }
+            if with_default && !r.is_empty() {
+                let id = r.iter().nth(pick.index(r.len())).unwrap().id;
+                r.set_default(Some(id));
+            }
+            prop_assert_eq!(Registry::decode_checkpoint(&r.encode_checkpoint()).unwrap(), r);
+        }
     }
 }
