@@ -1,21 +1,16 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.3
-milestone_name: Prolly Metadata & Robustness
-status: Awaiting next milestone
-stopped_at: v2.3 archived; next is milestone v2.4 (#86)
-last_updated: "2026-11-30T01:36:10.722Z"
+milestone: v2.4
+milestone_name: Commits and refs
+status: planning
+last_updated: "2026-11-30T05:46:03.000Z"
 last_activity: 2026-11-29
-last_activity_desc: Milestone v2.3 completed and archived
-state_head: c34ecb634821246e53fadb07fb716dcc83b5f833
 progress:
   total_phases: 6
-  completed_phases: 5
-  total_plans: 34
-  completed_plans: 34
-  percent: 100
-current_phase: none
-current_phase_name: v2.3 archived
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
@@ -25,14 +20,16 @@ current_phase_name: v2.3 archived
 See: .planning/PROJECT.md (updated 2026-11-29)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** planning milestone v2.4 (#86, several writable roots per store)
+**Current focus:** Phase 31, Registry, commits and format 9 (milestone v2.4, several writable roots per store, #86)
 
 ## Current Position
 
-Phase: Milestone v2.3 complete
+Phase: 31 of 36 (Registry, commits and format 9)
 Plan: —
-Status: Awaiting next milestone
-Last activity: 2026-11-29 — Milestone v2.3 completed and archived
+Status: Not started (roadmap created, ready to plan)
+Last activity: 2026-11-29 — Milestone v2.4 roadmap created (6 phases, 32 of 32 requirements mapped)
+
+Progress: [..........] 0% (0 of 6 phases)
 
 ## Performance Metrics
 
@@ -49,6 +46,7 @@ Last activity: 2026-11-29 — Milestone v2.3 completed and archived
 Full log: Key Decisions in .planning/PROJECT.md; per-phase detail in .planning/milestones/v2.2-phases/.
 Owner-approved order of work for v2.3: prolly maps (#215), migration (#155), crash and soak tests (#157), scrub report (#159), limits page (#158). Serial track; each phase depends on the one before it.
 Phase 25: layout a (one prolly tree per map), L=8192 / NODE_MAX=16384, integer boundary rule with a version byte, optional boundary salt (ro_compat), store format 8, 197-byte root record with one inode map.
+v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry checkpoint in each `RootUpdate`; store format 9, no compat work; pins on commits only; per-root flock now; `ctl/` spool for live operations; `--auto-snapshot` removed. Serial track: 31 registry and commits, 32 GC hardening, 33 offline root and pin commands, 34 mount and temporary branches, 35 root commit and live spool, 36 rehash, crash tests, docs.
 
 ### Pending Todos
 
@@ -64,12 +62,17 @@ None.
 - Idle index merge can rewrite GBs after a short pause and is not stopped by new writes (#141).
 - Writes do not scale past 2 workers (the single pack appender is the likely cause); see the Phase 21 deferred list.
 - Closeout of v2.2 was `override_closeout`: 22 deferred items acknowledged (table below); Phases 18-23 read as `stale` in the GSD tool because later phases changed covered source files (all reports say `passed`).
+- v2.4 Phase 31: not verified yet whether the `wal/buffered.rs` strategies sync non-`Op` records; registry records must be synced under every `--wal` strategy (REG-02). Add the registry lock and the per-root lock to the debug rank checker before first use.
+- v2.4 Phase 31: the write log has no root identity today (fixed in Phase 34); until then a crash on one root must not be followed by a mount of another.
+- v2.4 Phase 32: the GC race protocol for a ref made from a raw hash (GC-02) is the only open design choice; a spike decides it. The registry checkpoint is O(refs) per commit; REG-06 and GC-03 measure the breakpoint (soft limit about 10,000 refs).
+- v2.4 Phases 31-34: `snapshot` is removed in Phase 31 and tags cannot be mounted before Phase 34, so there is no way to mount a past state in between. No store is in use (no backward compatibility).
 
 ### Roadmap Evolution
 
 - Phase 21.1 inserted after Phase 21: Store header with compat, ro-compat and incompat feature flags, and a written format policy (#154); owner agreed #154 joins v2.2 after Phase 21
 - Phase 21.2 inserted after Phase 21.1: Thread-safety verification and CI gates (user asked for formal verification and static analysis on every build) (URGENT)
 - v2.3 roadmap: #215 is split into two phases (25 format and layout; 26 maps in the paths, GC, crash replay and the benchmark) instead of three, so the milestone has 6 phases and the benchmark (PMAP-07) is not a single-requirement phase
+- v2.4 roadmap: the research build order had seven steps; `root commit` (ROOT-06 only) is folded into the `ctl/` spool phase, so the milestone has six phases (31-36). MNT-02 (per-root flock) and PIN-02 (expiry) sit in Phase 33, where `root list`, `root delete` and `pin add --ttl` need them; REG-04 (selectors) sits there too; REG-06 (10,000-ref registry measurement) sits in Phase 32 with GC-03
 
 ## Deferred Items
 
@@ -103,11 +106,10 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-27T08:09:54Z
-Stopped at: Phase 27 deferred, ready to plan Phase 28
+Last session: 2026-11-29
+Stopped at: Milestone v2.4 roadmap created; Phase 31 not started
 Resume file: None
 
 ## Operator Next Steps
 
-
-- Start the next milestone with /gsd-new-milestone
+- Plan Phase 31 with /gsd-plan-phase 31 (research flag: use --research-phase for the record layout and the WAL sync question)

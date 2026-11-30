@@ -7,6 +7,7 @@
 - ✅ **v2.1 Store Index & Measurements** - Phases 13-17 (shipped 2026-11-20, release `v2.2.0`)
 - ✅ **v2.2 Concurrency & Store Evolution** - Phases 18-24 (shipped 2026-11-26, release `v2.3.0`)
 - ✅ **v2.3 Prolly Metadata & Robustness** - Phases 25-30 (archived 2026-11-29; release `v2.4.0` not tagged yet)
+- 🚧 **v2.4 Commits and refs** - Phases 31-36 (in progress)
 
 ## Phases
 
@@ -196,6 +197,104 @@ Release `v2.4.0` is not tagged yet (owner decides). Open: CRSH-02 nightly needs 
 
 </details>
 
+### 🚧 v2.4 Commits and refs (Phases 31-36)
+
+**Milestone goal:** Several writable roots in one store, with git-like commits and refs that share one chunk store (#86). A commit is an immutable, content-addressed object with weak parent links. A ref lives in a store-level registry outside the metadata tree, has a UUIDv7 ID and optional properties, and is a GC root. There are four kinds: branch (writable), tag (immutable, replaces snapshots), pin (any commit, optional TTL) and temporary branch (TTL, or deleted at unmount). The commands are #88-#91 (`root create`, `list`, `set`, `unset`, `clone`, `delete`, `commit`) and `pin add|list|rm`, plus `mount --root` and `mount --commit <hash> --temp`.
+
+**Order of work** (research build order, `research/SUMMARY.md`): registry, commit objects and the single GC root function first; then GC hardening; then the offline root and pin commands; then mount, the write-log owner and temporary branches; then `root commit` with the live `ctl/` spool; then rehash, crash tests and docs. The phases are one serial track. Each phase depends on the one before it. No ref may exist that GC cannot see, so GC reads the registry before any command can make a second ref.
+
+**Boundaries between phases:**
+- Phase 31 builds the registry, the commit objects, store format 9 and the one GC root function (`Registry::gc_roots`). It removes `snapshot`. No user command makes a second ref before Phase 33, and no tag can be mounted before Phase 34, so the criteria of Phases 31 and 32 are seen through `seed`, mount, `gc`, scrub, the removed `snapshot` command and registry-API tests. Until Phase 34 there is no way to mount a past state; no store is in use (owner: no backward compatibility).
+- Phase 32 makes the mark correct for every interleaving (the GC race protocol, chosen by a spike) and measures the cost at many refs (registry checkpoint, mark walk). It comes before any command creates refs freely.
+- Phase 33 owns the per-root flock (MNT-02) and expiry (PIN-02). The commands of this phase need them: the `mounted` column and the refusal to delete a mounted ref (ROOT-02, ROOT-05), the TTL of `pin add` (PIN-01), and "a mounted ref never expires" (PIN-02). Phase 34 uses the lock; it does not define it.
+- Phase 34 comes before Phase 35 because an offline `root commit` on a ref with a leftover write log is the replay path that Phase 34 builds (`recover_pending_log`).
+- Phase 35 holds `root commit` (ROOT-06) and the live `ctl/` spool (LIVE-01, LIVE-02). The research listed `root commit` as its own phase; it has one requirement, so it is folded into the spool phase (the live commit of a mounted ref is only visible through the spool). The #88-#91 commands work on a mounted store through the spool; their requirements stay in Phases 33 and 35.
+- Phase 36 is last: rehash needs only Phases 31-32, but the crash tests exercise every command and the docs cite all results.
+
+**Owner decisions** (fixed at definition, not reopened; see REQUIREMENTS.md "Decisions made at definition"): one registry checkpoint inside each `RootUpdate`; store format 9 with no compatibility work; pins on commits only; per-root flock now; commit time in Unix seconds, node ID random per store in `FORMAT`; temporary branches default to 24 h from last use; expiry is an explicit record with one `now` and a clock high-water guard; `mount --commit <hash> --temp`; ID prefixes of at least 6 hex digits; `--auto-snapshot` removed; `ctl/` spool with `.req` / `.running` / `.res` and a 200 ms poll; an unmappable parent in rehash stays as "pruned"; UUIDv7 hand-written, no new crate. Not in the milestone: the control channel (#87) and several mounts of one store (#92). Only the GC-02 race protocol is still open (a spike in Phase 32).
+
+**Research flags** (run `/gsd-plan-phase <N> --research-phase`): Phase 31 (record layout and lock rule; whether the `wal/buffered.rs` strategies sync non-`Op` records), Phase 32 (spike on the GC race protocol and the mark-cost fix), Phase 34 (reuse `start()` for `recover_pending_log` without FUSE; cross-root crash matrix), Phase 35 (spool names, time limits, `--wal no-wal`). Skip for Phases 33 and 36: standard patterns (use an injected clock for the expiry tests in Phase 33).
+
+- [ ] **Phase 31: Registry, commits and format 9** (#86) - commit objects with weak parents, the ref registry in each `RootUpdate`, store format 9 with node ID and default branch, tags replace snapshots, one GC root function over the registry
+- [ ] **Phase 32: GC hardening and registry scale** (#86) - one frozen registry capture per GC, publish-then-verify (or equal) for refs made from a raw hash, registry and mark cost measured at 1, 100 and 10,000 refs
+- [ ] **Phase 33: Offline root and pin commands** (#88, #89, #90) - `root create|list|set|unset|clone|delete|log`, `pin add|list|rm`, strict ref selectors, explicit synced expiry, the per-root flock
+- [ ] **Phase 34: Mount, write-log owner and temporary branches** (#86) - `mount --root`, tags mount read-only, the write log names its ref and is replayed onto it first, `mount --commit <hash> --temp`, 24 h TTL, reaping, promote
+- [ ] **Phase 35: Root commit and live operations** (#91) - `root commit [--snapshot]` on an unmounted or a mounted ref, the `ctl/` request spool for every root and pin command, online or offline by the store flock
+- [ ] **Phase 36: Rehash, crash tests and docs** (#86) - rehash over refs and commits, scrub checks every ref, kill -9 rounds with the new commands, `docs/design/registry.md` and the format, write-log and limits docs
+
+### Phase 31: Registry, commits and format 9
+
+**Goal**: A store has a ref registry outside the metadata tree, every commit writes an immutable content-addressed commit object, snapshots are replaced by tags, and GC gets its roots from the registry alone (#86)
+**Depends on**: Phase 30 (store format 8 and the prolly maps from v2.3)
+**Requirements**: CMT-01, CMT-02, CMT-03, REG-01, REG-02, REG-03, REG-05, GC-01
+**Success Criteria** (what must be TRUE):
+  1. `slicefs seed` makes a format 9 store with a random per-store node ID in `FORMAT` and one default branch; a store of format 8 or older is refused with a clear message, and an older release refuses a format 9 store (incompat flag)
+  2. After a mount, a write and an unmount (and after a timer commit), the store holds a commit object that decodes to the metadata tree hash, the parent hash, the time in Unix seconds, the node ID and the message; a commit whose tree hash equals its parent's writes nothing and returns the current commit hash
+  3. After `kill -9` at any point of a commit or a WAL rotation, the head and the registry read back together from one `RootUpdate` checkpoint; a registry change between commits (`RefPut` / `RefDel`) is synced before the call returns, also under `--wal no-wal`; a registry that does not decode refuses the mount instead of being skipped
+  4. The `snapshot` commands, `SnapshotRecord`, `snapshot_roots` and `--auto-snapshot` are gone; every GC path (online at mount, background, offline `gc`, `gc --full`, rehash, scrub) takes its roots from one registry function, and a registry fixture with one ref of each kind keeps the objects of all of them through every path; GC refuses to run when the registry did not load whole
+  5. A commit whose parent object is gone mounts, scrubs and lists without a damage report (the parent reads as "pruned"), and GC marks a commit object but never walks to its parents
+**Plans**: TBD
+
+### Phase 32: GC hardening and registry scale
+
+**Goal**: GC stays correct while refs change and when refs are many, and the cost of a large registry is measured before any command creates refs freely (#86)
+**Depends on**: Phase 31
+**Requirements**: GC-02, GC-03, REG-06
+**Success Criteria** (what must be TRUE):
+  1. A GC captures the registry once, under the same gate hold as its start, and uses that one list for all partitions; a test that creates, moves and deletes refs while a GC runs finds no object of the captured list missing afterwards
+  2. A ref made from a raw commit hash while a GC runs never loses objects; the protocol (publish-then-verify or an equal one) is chosen by a written spike and proved with forced interleavings, and a ref whose target does not resolve is refused with an error that names the ref
+  3. The mark cost at 1, 100 and 10,000 refs that share a 1M-inode state is measured and recorded; the result is a fix (for example a visited set) with its numbers, or a documented limit
+  4. A registry with 10,000 refs is measured (commit time and checkpoint size), and the soft limit is written in `docs/user/limits.md`
+**Plans**: TBD
+
+### Phase 33: Offline root and pin commands
+
+**Goal**: A user can create, list, rename, clone and delete roots, read their history and pin commits on a store that no mount holds, and expiry removes ended refs safely (#88, #89, #90)
+**Depends on**: Phase 32
+**Requirements**: ROOT-01, ROOT-02, ROOT-03, ROOT-04, ROOT-05, ROOT-07, REG-04, PIN-01, PIN-02, MNT-02
+**Success Criteria** (what must be TRUE):
+  1. `slicefs root create` makes a new branch at an empty commit and prints its UUIDv7 ID; `root list` (with `--kind` and `--json`) shows the shortest unique ID prefix, kind, name, target commit, parent, creation time, expiry and whether the ref is mounted, and `--json` gives full IDs and a schema version; `root set` and `unset` change properties (rename is `set ... name`) and no commit hash changes
+  2. A ref can be named by its full ID, by a unique prefix of at least 6 hex digits, or by a unique name; a name or prefix that matches more than one ref fails with "ambiguous" and lists the candidates; empty names, names that start with `-`, control characters, more than 255 bytes, and names that parse as a UUID are refused
+  3. `root clone` makes a branch or tag at the source commit in O(1) (no object is copied); clone and source change independently, and after `root delete` of the source and a GC the clone still reads all its data; `root delete` prints the last commit hash, refuses the default or the last branch without `--force`, and leaves the objects to the next GC; `root log` lists a ref's commit chain back to the first pruned parent
+  4. `pin add`, `pin list` and `pin rm` keep a commit (its tree and file content) alive through GC until the pin is removed or its `--ttl` ends; an ended pin or temporary-branch TTL is removed by an explicit, synced record with one `now` per pass, never while the clock is behind the highest time the registry has seen (tested with an injected clock)
+  5. "Mounted" is decided by the per-root flock `roots/<id>.lock`, never by `mount.lock`: a mount holds the lock of its ref; `root delete` and expiry take the lock before they act and refuse or skip a held ref; a `mount.lock` left by a crash does not make a ref look mounted
+**Plans**: TBD
+
+### Phase 34: Mount, write-log owner and temporary branches
+
+**Goal**: A user can mount any branch or tag, no write is lost or applied to the wrong ref after a crash, and a commit can be mounted writable through a temporary branch that cleans itself up (#86)
+**Depends on**: Phase 33
+**Requirements**: MNT-01, MNT-03, TMP-01, TMP-02, TMP-03
+**Success Criteria** (what must be TRUE):
+  1. `slicefs mount --root <ref>` mounts that branch writable; a tag mounts read-only (a write gives a read-only error); without `--root` the default branch is mounted
+  2. After a `kill -9` on ref B with fsynced writes in its write log, `mount --root A` first replays B's log onto B and commits it; A mounts unchanged and B has every write, so nothing is lost or applied to the wrong ref
+  3. `slicefs mount <mountpoint> --store S --commit <hash> --temp` mounts that commit through a new temporary branch; writes work and do not change the original commit or any branch; at unmount the temporary branch is deleted and its final commit hash is printed
+  4. A temporary branch has a default TTL of 24 h counted from its last unmount or head move; one left by a crashed mount is replayed and then reaped at the next mount; `slicefs root set <store> <temp> kind branch` turns it into a persistent branch and clears the TTL
+**Plans**: TBD
+
+### Phase 35: Root commit and live operations
+
+**Goal**: A user can commit a ref's current state now, on an unmounted or a mounted store, and run every root and pin command against a live mount (#91)
+**Depends on**: Phase 34
+**Requirements**: ROOT-06, LIVE-01, LIVE-02
+**Success Criteria** (what must be TRUE):
+  1. `slicefs root commit <store> [<ref>] [-m MSG]` commits the current state and prints the new commit hash; it returns only after the objects and the record are synced (a `kill -9` right after the return keeps the commit), and with no change it prints the existing hash and writes nothing; `--snapshot [--name N]` also makes a tag at that commit
+  2. On an unmounted ref whose write log a crash left behind, `root commit` replays the log and then commits, so the printed commit holds the replayed writes
+  3. With the store mounted, `root create|list|set|unset|clone|delete|commit` and `pin add|list|rm` run against the live mount through the `ctl/` spool (one file per request, atomic rename, UUIDv7 names, a result file); they return while a GC runs, because a thread other than the GC thread serves them, and stale requests are removed at the next mount start
+  4. A command decides online versus offline by the store flock (it tries the offline lock first); a read-only mount refuses registry changes with a clear message; a mount under `--wal no-wal` still syncs registry records before a request returns
+**Plans**: TBD
+
+### Phase 36: Rehash, crash tests and docs
+
+**Goal**: Rehash and scrub understand commits and refs, the crash tests prove that no ref or object is lost, and the docs describe the design and the limits (#86)
+**Depends on**: Phase 35
+**Requirements**: OPS-01, OPS-02, OPS-03
+**Success Criteria** (what must be TRUE):
+  1. `slicefs rehash` on a store with refs of every kind rewrites every ref target and every live commit (parents first), a pruned parent keeps its old hash and is tolerated, and every ref reads back and mounts after the rehash; `scrub` checks every ref and does not count a pruned parent as damage
+  2. The kill -9 rounds include `root create`, `clone`, `delete`, `commit`, `pin add`, `pin rm` and a kill during a live request; after each crash every ref reads back and scrub finds no missing object
+  3. `docs/design/registry.md` (new), `docs/design/store-format.md`, `docs/design/write-log.md` and `docs/user/limits.md` describe commits, refs, the registry, GC roots and the limits, and each fact is checked against the code
+**Plans**: TBD
+
 ## Progress
 
 | Milestone | Phases | Plans | Status | Shipped |
@@ -205,3 +304,15 @@ Release `v2.4.0` is not tagged yet (owner decides). Open: CRSH-02 nightly needs 
 | v2.1 Store Index & Measurements | 13-17 | 27 | Complete | 2026-11-20 |
 | v2.2 Concurrency & Store Evolution | 18-24 | 69 | Complete | 2026-11-26 |
 | v2.3 Prolly Metadata & Robustness | 25-30 | 34 | Complete (archived, not tagged) | 2026-11-29 |
+| v2.4 Commits and refs | 31-36 | 0 | In progress | - |
+
+**Execution order:** Phases run in numeric order: 31 → 32 → 33 → 34 → 35 → 36. They are one serial track.
+
+| Phase | Plans Complete | Status | Completed |
+|-------|----------------|--------|-----------|
+| 31. Registry, commits and format 9 | 0/TBD | Not started | - |
+| 32. GC hardening and registry scale | 0/TBD | Not started | - |
+| 33. Offline root and pin commands | 0/TBD | Not started | - |
+| 34. Mount, write-log owner and temporary branches | 0/TBD | Not started | - |
+| 35. Root commit and live operations | 0/TBD | Not started | - |
+| 36. Rehash, crash tests and docs | 0/TBD | Not started | - |
