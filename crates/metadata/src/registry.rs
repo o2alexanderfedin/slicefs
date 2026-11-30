@@ -8,15 +8,23 @@
 //!
 //! The registry is O(refs) in RAM. This is the accepted exception to the
 //! rule that daemon memory is bounded: the soft limit is about 10,000 refs
-//! (measured in Phase 32). Ref expiry is not stored in this phase.
+//! (measured in Phase 32).
+//!
+//! Two properties are reserved. `default` (value `1`, branches only, on at
+//! most one ref) marks the default branch: one `RefPut` of the new default
+//! moves it, and replay gives the same result because `apply_put` keeps the
+//! rule. `expires` (decimal Unix seconds) is the time a ref ends; the pass
+//! that removes ended refs writes an explicit `RefDel` for each, it is never
+//! implied by reading a checkpoint. The registry also keeps a high-water
+//! time, the highest time it has seen, in the checkpoint, so a clock that
+//! goes back cannot make a ref look expired.
 //!
 //! Checkpoint layout (integers little endian):
 //!
 //! | field          | bytes                                       |
 //! |----------------|---------------------------------------------|
 //! | version        | 1 (`CHECKPOINT_VERSION`)                    |
-//! | has default    | 1 (0 or 1)                                  |
-//! | default ref    | 16, only when has default is 1              |
+//! | high water     | 8 (Unix seconds)                            |
 //! | ref count      | 4                                           |
 //! | per ref        | entry length (4), entry bytes; ascending id |
 //!
@@ -193,7 +201,12 @@ pub const MAX_PROP_VALUE: usize = 1024;
 /// Bytes of the smallest entry: no parent, no property.
 pub const MIN_ENTRY: usize = 16 + 1 + 1 + KEY_BYTES + 8 + 2;
 /// The version byte that starts a checkpoint.
-pub const CHECKPOINT_VERSION: u8 = 1;
+pub const CHECKPOINT_VERSION: u8 = 2;
+/// The reserved property that marks the default branch. Its value is `1`.
+pub const PROP_DEFAULT: &str = "default";
+/// The reserved property that holds the end time of a ref, in decimal Unix
+/// seconds.
+pub const PROP_EXPIRES: &str = "expires";
 /// Most refs of a registry: a hard cap above the soft limit of about 10,000
 /// (measured in Phase 32). `put_ref` refuses a new ref past it.
 pub const MAX_REFS: usize = 16_384;
@@ -331,7 +344,7 @@ impl RefEntry {
     /// does not fit) is `None`, which means the ref never expires: the
     /// safe side.
     pub fn expires_at(&self) -> Option<u64> {
-        let v = self.props.get("expires")?;
+        let v = self.props.get(PROP_EXPIRES)?;
         if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
@@ -351,6 +364,19 @@ impl RefEntry {
             if v.len() > MAX_PROP_VALUE {
                 return bad("property value length");
             }
+        }
+        if let Some(v) = self.props.get(PROP_DEFAULT) {
+            if self.kind != RefKind::Branch {
+                return bad("the default property is only for a branch");
+            }
+            if v != "1" {
+                return bad("the default property must be 1");
+            }
+        }
+        if let Some(v) = self.props.get(PROP_EXPIRES)
+            && (v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || v.parse::<u64>().is_err())
+        {
+            return bad("the expires property must be decimal Unix seconds");
         }
         Ok(())
     }
@@ -424,14 +450,21 @@ impl RefEntry {
         if c.left() != 0 {
             return bad("trailing bytes in a ref entry");
         }
-        Ok(RefEntry { id, kind, target, created_at, parent, props })
+        let entry = RefEntry { id, kind, target, created_at, parent, props };
+        entry.validate()?;
+        Ok(entry)
     }
 }
 
-/// The refs of a store and the default ref.
+/// The refs of a store, the default ref and the high-water time.
+///
+/// `default` is a cache: it is always the one entry that holds the reserved
+/// `default` property. `high_water` only goes up and is part of the
+/// checkpoint.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Registry {
     default: Option<RefId>,
+    high_water: u64,
     refs: BTreeMap<RefId, RefEntry>,
 }
 
@@ -492,13 +525,66 @@ impl Registry {
         self.default
     }
 
-    pub fn set_default(&mut self, id: Option<RefId>) {
-        self.default = id;
+    /// The highest time the registry has seen, in Unix seconds: the largest
+    /// `created_at` put, every `note_time` and every commit time. It never
+    /// goes down.
+    pub fn high_water(&self) -> u64 {
+        self.high_water
     }
 
-    /// Add a ref, or replace the one with the same id.
+    /// Raise the high-water time to `t` when `t` is larger.
+    pub fn note_time(&mut self, t: u64) {
+        self.high_water = self.high_water.max(t);
+    }
+
+    /// The in-memory form of a default move: `Some(id)` gives the `default`
+    /// property to that branch (and takes it from the previous default);
+    /// another kind of ref or an absent id changes nothing. `None` removes the
+    /// property from the default ref. The durable move is a `RefPut` of the
+    /// entry with the property (`put_ref`), which `apply_put` replays the
+    /// same way. The high-water time is not touched.
+    pub fn set_default(&mut self, id: Option<RefId>) {
+        match id {
+            None => {
+                if let Some(d) = self.default.take()
+                    && let Some(e) = self.refs.get_mut(&d)
+                {
+                    e.props.remove(PROP_DEFAULT);
+                }
+            }
+            Some(id) => {
+                let Some(e) = self.refs.get(&id).filter(|e| e.kind == RefKind::Branch) else {
+                    return;
+                };
+                let mut e = e.clone();
+                e.props.insert(PROP_DEFAULT.to_owned(), "1".to_owned());
+                self.insert_keeping_the_default_rule(e);
+            }
+        }
+    }
+
+    /// Add a ref, or replace the one with the same id. The high-water time
+    /// rises to the entry's `created_at`. An entry with the `default`
+    /// property becomes the default and the previous default entry loses the
+    /// property; the default entry put without it clears the default.
     pub fn apply_put(&mut self, entry: RefEntry) {
-        self.refs.insert(entry.id, entry);
+        self.note_time(entry.created_at);
+        self.insert_keeping_the_default_rule(entry);
+    }
+
+    fn insert_keeping_the_default_rule(&mut self, entry: RefEntry) {
+        let id = entry.id;
+        if entry.props.contains_key(PROP_DEFAULT) {
+            if let Some(prev) = self.default.filter(|p| *p != id)
+                && let Some(e) = self.refs.get_mut(&prev)
+            {
+                e.props.remove(PROP_DEFAULT);
+            }
+            self.default = Some(id);
+        } else if self.default == Some(id) {
+            self.default = None;
+        }
+        self.refs.insert(id, entry);
     }
 
     /// Remove a ref; true when there was one. Removing the default ref
@@ -599,20 +685,13 @@ impl Registry {
 
     /// The length of `encode_checkpoint()`, with no copy.
     pub fn checkpoint_len(&self) -> usize {
-        let default = if self.default.is_some() { 16 } else { 0 };
-        1 + 1 + default + 4 + self.refs.values().map(|e| 4 + e.encoded_len()).sum::<usize>()
+        1 + 8 + 4 + self.refs.values().map(|e| 4 + e.encoded_len()).sum::<usize>()
     }
 
     /// The checkpoint bytes (the `registry` field of a `RootUpdate`).
     pub fn encode_checkpoint(&self) -> Vec<u8> {
         let mut out = vec![CHECKPOINT_VERSION];
-        match &self.default {
-            Some(d) => {
-                out.push(1);
-                out.extend_from_slice(d.as_bytes());
-            }
-            None => out.push(0),
-        }
+        out.extend_from_slice(&self.high_water.to_le_bytes());
         out.extend_from_slice(&(self.refs.len() as u32).to_le_bytes());
         for e in self.refs.values() {
             let b = e.encode();
@@ -623,22 +702,20 @@ impl Registry {
     }
 
     /// Parse a checkpoint. Any damage is an error; a caller must not skip it.
+    /// A version-1 checkpoint (the old layout) is refused.
     pub fn decode_checkpoint(bytes: &[u8]) -> Result<Registry, RegistryError> {
         let mut c = Cursor::new(bytes);
         if c.u8()? != CHECKPOINT_VERSION {
             return bad("unknown checkpoint version");
         }
-        let default = match c.u8()? {
-            0 => None,
-            1 => Some(RefId(c.array()?)),
-            _ => return bad("bad default flag"),
-        };
+        let high_water = c.u64()?;
         let n_refs = c.u32()? as u64;
         // Check the count against the bytes left before any allocation.
         if n_refs * (4 + MIN_ENTRY as u64) > c.left() as u64 {
             return bad("ref count larger than the bytes");
         }
         let mut refs = BTreeMap::new();
+        let mut default: Option<RefId> = None;
         let mut last: Option<RefId> = None;
         for _ in 0..n_refs {
             let len = c.u32()? as usize;
@@ -647,15 +724,18 @@ impl Registry {
                 return bad("ref ids out of order");
             }
             last = Some(entry.id);
+            if entry.props.contains_key(PROP_DEFAULT) {
+                if default.is_some() {
+                    return bad("more than one default ref");
+                }
+                default = Some(entry.id);
+            }
             refs.insert(entry.id, entry);
         }
         if c.left() != 0 {
             return bad("trailing bytes in a checkpoint");
         }
-        if default.is_some_and(|d| !refs.contains_key(&d)) {
-            return bad("default names no ref");
-        }
-        Ok(Registry { default, refs })
+        Ok(Registry { default, high_water, refs })
     }
 }
 
@@ -917,7 +997,10 @@ mod tests {
             reg.apply_put(e);
         }
         assert_eq!(reg.checkpoint_len(), reg.encode_checkpoint().len());
-        reg.set_default(Some(RefId([1; 16])));
+        reg.apply_put(entry(9, RefKind::Branch, false, 1));
+        reg.set_default(Some(RefId([9; 16])));
+        assert_eq!(reg.default_ref(), Some(RefId([9; 16])));
+        reg.note_time(5_000_000_000);
         assert_eq!(reg.checkpoint_len(), reg.encode_checkpoint().len());
     }
 
@@ -1030,8 +1113,27 @@ mod tests {
     }
 
     #[test]
-    fn the_empty_checkpoint_is_six_bytes() {
-        assert_eq!(Registry::new().encode_checkpoint(), vec![CHECKPOINT_VERSION, 0, 0, 0, 0, 0]);
+    fn checkpoint_v2_layout_and_old_version_refused() {
+        let mut want = vec![2u8];
+        want.extend_from_slice(&[0u8; 8]);
+        want.extend_from_slice(&[0u8; 4]);
+        assert_eq!(Registry::new().encode_checkpoint(), want);
+        assert_eq!(Registry::new().checkpoint_len(), 13);
+        assert_eq!(CHECKPOINT_VERSION, 2);
+        // The high-water time is the 8 bytes after the version, little endian.
+        let mut r = Registry::new();
+        r.note_time(0x0102_0304_0506_0708);
+        let b = r.encode_checkpoint();
+        assert_eq!(&b[1..9], &0x0102_0304_0506_0708u64.to_le_bytes());
+        // A version-1 checkpoint (flag byte, no high water) is refused, whatever follows.
+        for old in [vec![1u8, 0, 0, 0, 0, 0], vec![1u8; 13], {
+            let mut v = b.clone();
+            v[0] = 1;
+            v
+        }] {
+            let e = Registry::decode_checkpoint(&old).unwrap_err().to_string();
+            assert!(e.contains("unknown checkpoint version"), "{e}");
+        }
     }
 
     #[test]
@@ -1043,29 +1145,63 @@ mod tests {
         }
     }
 
+    /// A checkpoint start: the version, a zero high-water time and `n` refs.
+    fn header(n: u32) -> Vec<u8> {
+        let mut b = vec![CHECKPOINT_VERSION];
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.extend_from_slice(&n.to_le_bytes());
+        b
+    }
+
     #[test]
     fn a_checkpoint_decoder_refuses_bad_records() {
         let good = registry(2, false).encode_checkpoint();
         // Unknown version.
         let mut b = good.clone();
-        b[0] = 2;
-        assert!(Registry::decode_checkpoint(&b).is_err());
-        // Bad default flag.
-        let mut b = good.clone();
-        b[1] = 2;
+        b[0] = 3;
         assert!(Registry::decode_checkpoint(&b).is_err());
         // Trailing byte.
         let mut b = good.clone();
         b.push(0);
         assert!(Registry::decode_checkpoint(&b).is_err());
-        // A default that names no ref.
-        let mut r = registry(2, false);
-        r.set_default(Some(RefId([99; 16])));
-        assert!(Registry::decode_checkpoint(&r.encode_checkpoint()).is_err());
+        // Two refs that hold the default property.
+        let with_default = |n: u8| {
+            let mut e = entry(n, RefKind::Branch, false, 0);
+            e.props.insert(PROP_DEFAULT.to_owned(), "1".to_owned());
+            e.encode()
+        };
+        let mut b = header(2);
+        for n in [1u8, 2] {
+            let e = with_default(n);
+            b.extend_from_slice(&(e.len() as u32).to_le_bytes());
+            b.extend_from_slice(&e);
+        }
+        let e = Registry::decode_checkpoint(&b).unwrap_err().to_string();
+        assert!(e.contains("more than one default"), "{e}");
+        // One default is fine.
+        let mut b = header(1);
+        let e = with_default(1);
+        b.extend_from_slice(&(e.len() as u32).to_le_bytes());
+        b.extend_from_slice(&e);
+        assert_eq!(Registry::decode_checkpoint(&b).unwrap().default_ref(), Some(RefId([1; 16])));
+        // An entry that breaks a reserved-property rule (a default on a tag).
+        let mut tag = entry(1, RefKind::Tag, false, 0);
+        tag.props.insert(PROP_DEFAULT.to_owned(), "1".to_owned());
+        let mut b = header(1);
+        let bytes = {
+            // `encode` debug-asserts `validate`; build the bytes from a branch and flip the kind.
+            let mut x = tag.clone();
+            x.kind = RefKind::Branch;
+            let mut v = x.encode();
+            v[16] = RefKind::Tag as u8;
+            v
+        };
+        b.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        b.extend_from_slice(&bytes);
+        assert!(Registry::decode_checkpoint(&b).is_err());
         // Ids out of order and repeated: build the bytes by hand.
         for order in [[2u8, 1], [1, 1]] {
-            let mut b = vec![CHECKPOINT_VERSION, 0];
-            b.extend_from_slice(&2u32.to_le_bytes());
+            let mut b = header(2);
             for n in order {
                 let e = entry(n, RefKind::Tag, false, 0).encode();
                 b.extend_from_slice(&(e.len() as u32).to_le_bytes());
@@ -1074,23 +1210,136 @@ mod tests {
             assert!(Registry::decode_checkpoint(&b).is_err(), "{order:?}");
         }
         // An entry length past the end.
-        let mut b = vec![CHECKPOINT_VERSION, 0];
-        b.extend_from_slice(&1u32.to_le_bytes());
+        let mut b = header(1);
         b.extend_from_slice(&u32::MAX.to_le_bytes());
         b.extend_from_slice(&[0u8; MIN_ENTRY]);
         assert!(Registry::decode_checkpoint(&b).is_err());
         // An entry length that is longer than the entry it holds.
         let e = entry(1, RefKind::Tag, false, 0).encode();
-        let mut b = vec![CHECKPOINT_VERSION, 0];
-        b.extend_from_slice(&1u32.to_le_bytes());
+        let mut b = header(1);
         b.extend_from_slice(&(e.len() as u32 + 1).to_le_bytes());
         b.extend_from_slice(&e);
         b.push(0);
         assert!(Registry::decode_checkpoint(&b).is_err());
         // A count larger than the bytes allow.
-        let mut b = vec![CHECKPOINT_VERSION, 0];
+        let mut b = vec![CHECKPOINT_VERSION];
+        b.extend_from_slice(&0u64.to_le_bytes());
         b.extend_from_slice(&u32::MAX.to_le_bytes());
         assert!(Registry::decode_checkpoint(&b).is_err());
+    }
+
+    fn branch(n: u8, default: bool) -> RefEntry {
+        let mut e = entry(n, RefKind::Branch, false, 0);
+        if default {
+            e.props.insert(PROP_DEFAULT.to_owned(), "1".to_owned());
+        }
+        e
+    }
+
+    #[test]
+    fn default_moves_with_apply_put_and_set_default() {
+        let (a, b) = (RefId([1; 16]), RefId([2; 16]));
+        let mut r = Registry::new();
+        r.apply_put(branch(1, true));
+        r.apply_put(branch(2, false));
+        assert_eq!(r.default_ref(), Some(a));
+        // One put of B with the property moves the default; A loses it.
+        r.apply_put(branch(2, true));
+        assert_eq!(r.default_ref(), Some(b));
+        assert!(!r.get(&a).unwrap().props.contains_key(PROP_DEFAULT));
+        assert!(r.get(&b).unwrap().props.contains_key(PROP_DEFAULT));
+        // Replaying the same record on a copy gives the same registry.
+        let mut again = Registry::new();
+        again.apply_put(branch(1, true));
+        again.apply_put(branch(2, false));
+        again.apply_put(branch(2, true));
+        assert_eq!(again, r);
+        // B put without the property clears the default.
+        r.apply_put(branch(2, false));
+        assert_eq!(r.default_ref(), None);
+        assert!(r.iter().all(|e| !e.props.contains_key(PROP_DEFAULT)));
+        // apply_del of the default clears it.
+        r.apply_put(branch(1, true));
+        assert!(r.apply_del(&a));
+        assert_eq!(r.default_ref(), None);
+        // set_default moves the property the same way.
+        r.apply_put(branch(1, true));
+        r.set_default(Some(b));
+        assert_eq!(r.default_ref(), Some(b));
+        assert!(!r.get(&a).unwrap().props.contains_key(PROP_DEFAULT));
+        assert_eq!(r.get(&b).unwrap().props.get(PROP_DEFAULT).map(String::as_str), Some("1"));
+        // On a tag, a pin or an absent id it changes nothing.
+        let mut t = Registry::new();
+        t.apply_put(branch(1, true));
+        t.apply_put(entry(3, RefKind::Tag, false, 0));
+        t.apply_put(entry(4, RefKind::Pin, false, 0));
+        let before = t.clone();
+        t.set_default(Some(RefId([3; 16])));
+        t.set_default(Some(RefId([4; 16])));
+        t.set_default(Some(RefId([77; 16])));
+        assert_eq!(t, before);
+        // set_default(None) removes the property from the default entry.
+        t.set_default(None);
+        assert_eq!(t.default_ref(), None);
+        assert!(!t.get(&a).unwrap().props.contains_key(PROP_DEFAULT));
+        // set_default does not move the high-water time; apply_put does.
+        let mut h = Registry::new();
+        h.apply_put(branch(1, false));
+        let hw = h.high_water();
+        h.set_default(Some(a));
+        assert_eq!(h.high_water(), hw);
+    }
+
+    #[test]
+    fn reserved_properties_are_validated() {
+        let with = |kind: RefKind, k: &str, v: &str| {
+            let mut e = entry(1, kind, false, 0);
+            e.props.insert(k.to_owned(), v.to_owned());
+            e
+        };
+        assert!(with(RefKind::Branch, PROP_DEFAULT, "1").validate().is_ok());
+        assert!(with(RefKind::Tag, PROP_DEFAULT, "1").validate().is_err(), "default on a tag");
+        assert!(with(RefKind::Pin, PROP_DEFAULT, "1").validate().is_err(), "default on a pin");
+        assert!(with(RefKind::Temp, PROP_DEFAULT, "1").validate().is_err(), "default on a temp branch");
+        assert!(with(RefKind::Branch, PROP_DEFAULT, "0").validate().is_err(), "default 0");
+        assert!(with(RefKind::Branch, PROP_DEFAULT, "").validate().is_err(), "default empty");
+        assert!(with(RefKind::Pin, PROP_EXPIRES, "1700000000").validate().is_ok());
+        for bad in ["abc", "", "-5", "+5", "1e9", "99999999999999999999999"] {
+            assert!(with(RefKind::Pin, PROP_EXPIRES, bad).validate().is_err(), "expires {bad:?}");
+        }
+        // Decode refuses what validate refuses: build the bytes of a bad entry by hand.
+        assert!(RefEntry::decode(&raw(1, 0, &[(b"default", b"1")], 1)).is_err(), "default on a tag");
+        assert!(RefEntry::decode(&raw(0, 0, &[(b"default", b"0")], 1)).is_err(), "default 0");
+        assert!(RefEntry::decode(&raw(0, 0, &[(b"default", b"1")], 1)).is_ok());
+        assert!(RefEntry::decode(&raw(2, 0, &[(b"expires", b"abc")], 1)).is_err(), "expires abc");
+        assert!(RefEntry::decode(&raw(2, 0, &[(b"expires", b"1700000000")], 1)).is_ok());
+    }
+
+    #[test]
+    fn high_water_only_rises() {
+        let mut r = Registry::new();
+        assert_eq!(r.high_water(), 0);
+        let mut e = branch(1, false);
+        e.created_at = 1000;
+        r.apply_put(e);
+        assert_eq!(r.high_water(), 1000);
+        let mut older = branch(2, false);
+        older.created_at = 500;
+        r.apply_put(older);
+        assert_eq!(r.high_water(), 1000, "an older entry does not lower it");
+        r.note_time(900);
+        assert_eq!(r.high_water(), 1000, "an older time does not lower it");
+        r.note_time(2000);
+        assert_eq!(r.high_water(), 2000);
+        // A delete does not lower it.
+        assert!(r.apply_del(&RefId([1; 16])));
+        assert_eq!(r.high_water(), 2000);
+        // It and the default survive an encode and decode.
+        r.apply_put(branch(3, true));
+        let back = Registry::decode_checkpoint(&r.encode_checkpoint()).unwrap();
+        assert_eq!(back.high_water(), 2000.max(r.get(&RefId([3; 16])).unwrap().created_at));
+        assert_eq!(back.default_ref(), Some(RefId([3; 16])));
+        assert_eq!(back, r);
     }
 
     #[test]
@@ -1123,13 +1372,18 @@ mod tests {
             proptest::option::of(any::<[u8; KEY_BYTES]>()),
             proptest::collection::btree_map("[a-z]{1,8}", "\\PC{0,20}", 0..5),
         )
-            .prop_map(|(id, kind, target, created_at, parent, props)| RefEntry {
-                id: RefId(id),
-                kind: RefKind::from_u8(kind).unwrap(),
-                target: ObjectKey(target),
-                created_at,
-                parent: parent.map(ObjectKey),
-                props,
+            .prop_map(|(id, kind, target, created_at, parent, mut props)| {
+                // The reserved keys have rules of their own (tested above).
+                props.remove(PROP_DEFAULT);
+                props.remove(PROP_EXPIRES);
+                RefEntry {
+                    id: RefId(id),
+                    kind: RefKind::from_u8(kind).unwrap(),
+                    target: ObjectKey(target),
+                    created_at,
+                    parent: parent.map(ObjectKey),
+                    props,
+                }
             })
     }
 
@@ -1142,7 +1396,8 @@ mod tests {
 
         #[test]
         fn random_bytes_after_a_valid_header_never_panic(bytes in proptest::collection::vec(any::<u8>(), 0..2048)) {
-            let mut v = vec![CHECKPOINT_VERSION, 0];
+            let mut v = header(0);
+            v.truncate(9);
             v.extend_from_slice(&bytes);
             let _ = Registry::decode_checkpoint(&v);
         }
@@ -1152,15 +1407,19 @@ mod tests {
             entries in proptest::collection::vec(arb_entry(), 0..6),
             pick in any::<proptest::sample::Index>(),
             with_default in any::<bool>(),
+            high_water in any::<u64>(),
         ) {
             let mut r = Registry::new();
             for e in entries {
                 r.apply_put(e);
             }
+            r.note_time(high_water);
             if with_default && !r.is_empty() {
                 let id = r.iter().nth(pick.index(r.len())).unwrap().id;
                 r.set_default(Some(id));
             }
+            prop_assert!(r.iter().filter(|e| e.props.contains_key(PROP_DEFAULT)).count() <= 1);
+            prop_assert_eq!(r.default_ref().is_some(), r.iter().any(|e| e.props.contains_key(PROP_DEFAULT)));
             prop_assert_eq!(Registry::decode_checkpoint(&r.encode_checkpoint()).unwrap(), r);
         }
     }

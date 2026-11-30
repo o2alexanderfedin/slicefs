@@ -277,12 +277,12 @@ Plans:
   3. `root clone` makes a branch or tag at the source commit in O(1) (no object is copied); clone and source change independently, and after `root delete` of the source and a GC the clone still reads all its data; `root delete` prints the last commit hash, refuses the default or the last branch without `--force`, and leaves the objects to the next GC; `root log` lists a ref's commit chain back to the first pruned parent
   4. `pin add`, `pin list` and `pin rm` keep a commit (its tree and file content) alive through GC until the pin is removed or its `--ttl` ends; an ended pin or temporary-branch TTL is removed by an explicit, synced record with one `now` per pass, never while the clock is behind the highest time the registry has seen (tested with an injected clock)
   5. "Mounted" is decided by the per-root flock `roots/<id>.lock`, never by `mount.lock`: a mount holds the lock of its ref; `root delete` and expiry take the lock before they act and refuse or skip a held ref; a `mount.lock` left by a crash does not make a ref look mounted
-**Plans**: 2/11 plans executed (serial, one per wave)
+**Plans**: 3/11 plans executed (serial, one per wave)
 
 Plans:
 - [x] 33-01-PLAN.md — tracer (read path): `root list` through the binary; RootLock (mounted from the flock only), read retry, registry helpers (names, short prefixes, ID text) (ROOT-02, MNT-02, REG-04)
 - [x] 33-02-PLAN.md — tracer (write path): the changing-command driver (store lock, commit only with an empty log), `root create`, the offline-commit spike (ROOT-01, REG-04)
-- [ ] 33-03-PLAN.md — registry checkpoint v2: `default` and `expires` as reserved properties, high-water time; commits raise it; store accessors (ROOT-03, PIN-02)
+- [x] 33-03-PLAN.md — registry checkpoint v2: `default` and `expires` as reserved properties, high-water time; commits raise it; store accessors (ROOT-03, PIN-02)
 - [ ] 33-04-PLAN.md — pure parsers, test first: selectors (full ID, name, prefix >= 6, ambiguous), TTL text, `ObjectKey::from_hex` (REG-04, PIN-01)
 - [ ] 33-05-PLAN.md — `root set|unset` (rename, default move, reserved keys) and `root clone` (O(1), parent, no copied property) (ROOT-03, ROOT-04, REG-04)
 - [ ] 33-06-PLAN.md — `root delete [--force] [--gc]` with crash-safe default/owner paths and the root lock; mount refusal with no default; crash states stay repairable (ROOT-05, ROOT-04, MNT-02)
@@ -344,7 +344,7 @@ Plans:
 |-------|----------------|--------|-----------|
 | 31. Registry, commits and format 9 | 10/10 | Complete    | 2026-11-30 |
 | 32. GC hardening and registry scale | 5/5 | Complete    | 2026-11-30 |
-| 33. Offline root and pin commands | 2/11 | In Progress | - |
+| 33. Offline root and pin commands | 3/11 | In Progress | - |
 | 34. Mount, write-log owner and temporary branches | 0/TBD | Not started | - |
 | 35. Root commit and live operations | 0/TBD | Not started | - |
 | 36. Rehash, crash tests and docs | 0/TBD | Not started | - |

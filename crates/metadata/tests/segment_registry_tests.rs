@@ -285,6 +285,15 @@ fn live_registry(meta: &DictMetadataStore, ns: &[u8]) -> Registry {
     r
 }
 
+/// `live_registry(ns)` for a registry that has seen time `t` (the
+/// high-water time is durable state: it stays after a delete, and a commit
+/// raises it to the commit time).
+fn live_registry_seen(meta: &DictMetadataStore, ns: &[u8], t: u64) -> Registry {
+    let mut r = live_registry(meta, ns);
+    r.note_time(t);
+    r
+}
+
 #[test]
 fn put_ref_is_on_disk_when_it_returns() {
     for config in [WalConfig::PerOp, WalConfig::FlushOnFsync, WalConfig::Periodic { interval_secs: 0 }, WalConfig::NoWal] {
@@ -294,7 +303,8 @@ fn put_ref_is_on_disk_when_it_returns() {
         // No flush_wal, no commit, no shutdown.
         assert_eq!(scan_store(&segs(&dir)).unwrap().registry, live_registry(&meta, &[1]), "{config:?}");
         assert!(meta.del_ref(&id(1)).unwrap());
-        assert_eq!(scan_store(&segs(&dir)).unwrap().registry, live_registry(&meta, &[]), "{config:?}");
+        // The delete leaves the high-water time the put raised (ref 1 was created at 1).
+        assert_eq!(scan_store(&segs(&dir)).unwrap().registry, live_registry_seen(&meta, &[], 1), "{config:?}");
     }
 }
 
@@ -306,7 +316,7 @@ fn del_ref_says_whether_the_ref_was_there() {
     assert!(meta.del_ref(&id(1)).unwrap());
     assert!(!meta.del_ref(&id(1)).unwrap());
     assert!(!meta.del_ref(&id(2)).unwrap());
-    assert_eq!(meta.registry(), live_registry(&meta, &[]));
+    assert_eq!(meta.registry(), live_registry_seen(&meta, &[], 1), "no refs; the high-water time of the put stays");
 }
 
 #[test]
@@ -416,7 +426,8 @@ fn a_ref_change_waits_for_a_running_commit() {
         rx.recv_timeout(Duration::from_secs(10)).expect("put_ref after the commit");
     });
     // The ref came after the root: it is a ref record, and the registry has it.
-    assert_eq!(scan_store(&segs(&dir)).unwrap().registry, live_registry(&meta, &[1]));
+    // The commit raised the high-water time to its clock.
+    assert_eq!(scan_store(&segs(&dir)).unwrap().registry, live_registry_seen(&meta, &[1], CLOCK));
 }
 
 fn owner_id() -> RefId {
@@ -502,7 +513,7 @@ fn a_commit_under_no_wal_is_found_by_a_scan() {
     meta.put_ref(live(&meta, 1)).unwrap();
     let st = scan_store(&segs(&dir)).unwrap();
     assert_eq!(st.head.unwrap().commit, head);
-    assert_eq!(st.registry, live_registry(&meta, &[1]));
+    assert_eq!(st.registry, live_registry_seen(&meta, &[1], CLOCK));
 }
 
 // --- guards of the owner ref and the default ref (review WR-01) --------------
@@ -545,10 +556,12 @@ fn the_owner_ref_cannot_be_deleted_or_moved_off_the_head() {
 fn the_default_ref_cannot_be_deleted() {
     let dir = TempDir::new().unwrap();
     let (meta, older, head) = owned_store(&dir);
-    let tag = RefEntry { target: older, kind: RefKind::Tag, ..entry(1) };
+    // A tag cannot be the default any more; the default is a branch.
+    let branch = RefEntry { target: older, kind: RefKind::Branch, ..entry(1) };
     let mut reg = meta.registry();
-    reg.apply_put(tag);
+    reg.apply_put(branch);
     reg.set_default(Some(id(1)));
+    assert_eq!(reg.default_ref(), Some(id(1)));
     let tree = meta.current_root().unwrap();
     meta.attach_refs(RefsInit { node_id: [0; 16], owner: owner_id(), head: Some((head, tree)), registry: reg.clone() });
     let epoch = meta.registry_epoch();
@@ -556,6 +569,62 @@ fn the_default_ref_cannot_be_deleted() {
     assert!(matches!(meta.del_ref(&id(1)), Err(RefChangeError::DefaultRef(i)) if i == id(1)));
     assert_eq!(meta.registry(), reg, "nothing changed");
     assert_eq!(meta.registry_epoch(), epoch);
+}
+
+fn with_default(mut e: RefEntry) -> RefEntry {
+    e.props.insert("default".to_owned(), "1".to_owned());
+    e
+}
+
+/// CONTEXT [Research OQ2]: one `RefPut` moves the default, before and after
+/// a commit, and the previous default ref can be deleted afterwards.
+#[test]
+fn a_default_move_is_one_durable_ref_put() {
+    let dir = TempDir::new().unwrap();
+    let (meta, older, head) = owned_store(&dir);
+    assert_eq!(meta.owner(), owner_id(), "owner() is the attached owner");
+    let (a, b) = (id(1), id(2));
+    meta.put_ref(with_default(RefEntry { target: older, ..entry(1) })).unwrap();
+    assert_eq!(scan_store(&segs(&dir)).unwrap().registry.default_ref(), Some(a));
+    assert_eq!(meta.registry().default_ref(), Some(a));
+    // The one record that moves the default to B.
+    meta.put_ref(with_default(RefEntry { target: head, ..entry(2) })).unwrap();
+    let check = |reg: &Registry| {
+        assert_eq!(reg.default_ref(), Some(b));
+        assert!(!reg.get(&a).unwrap().props.contains_key("default"), "A lost the property");
+        assert_eq!(reg.get(&b).unwrap().props.get("default").map(String::as_str), Some("1"));
+        assert_eq!(reg.iter().filter(|e| e.props.contains_key("default")).count(), 1);
+    };
+    check(&scan_store(&segs(&dir)).unwrap().registry);
+    check(&meta.registry());
+    // After a commit (the checkpoint holds the move) the scan gives the same.
+    change(&meta, "c");
+    meta.commit().unwrap();
+    check(&scan_store(&segs(&dir)).unwrap().registry);
+    check(&meta.registry());
+    // A is no longer the default and can go; B is the default and cannot.
+    assert!(meta.del_ref(&a).unwrap());
+    assert!(matches!(meta.del_ref(&b), Err(RefChangeError::DefaultRef(i)) if i == b));
+    let reg = scan_store(&segs(&dir)).unwrap().registry;
+    assert!(reg.get(&a).is_none());
+    assert_eq!(reg.default_ref(), Some(b));
+}
+
+#[test]
+fn a_ref_put_of_a_tag_with_default_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (meta, older, _head) = owned_store(&dir);
+    let before = scan_store(&segs(&dir)).unwrap().registry;
+    let epoch = meta.registry_epoch();
+    let tag = with_default(RefEntry { target: older, kind: RefKind::Tag, ..entry(1) });
+    assert!(meta.put_ref(tag).is_err());
+    // A branch with the property set to something else is refused too.
+    let mut zero = RefEntry { target: older, ..entry(2) };
+    zero.props.insert("default".to_owned(), "0".to_owned());
+    assert!(meta.put_ref(zero).is_err());
+    assert_eq!(scan_store(&segs(&dir)).unwrap().registry, before, "nothing was written");
+    assert_eq!(meta.registry_epoch(), epoch);
+    assert_eq!(meta.registry().default_ref(), None);
 }
 
 // --- a ref target is a commit (review WR-02) ---------------------------------
@@ -595,6 +664,9 @@ fn a_store_loaded_from_a_root_commits_only_once_attached() {
     let mut loaded = DictMetadataStore::load_from_root(io, &head.root).unwrap();
     let next = std::fs::read_dir(segs(&dir)).unwrap().count() as u64 + 100;
     loaded.set_wal(create_wal(WalConfig::PerOp, dir.path(), next).unwrap());
+    // The loaded store has no test clock: at the real time its commit would raise
+    // the high-water time above the registry of the scan.
+    loaded.test_set_clock(CLOCK);
     assert!(loaded.commit().is_err(), "a commit of a store with no registry attached");
     assert!(matches!(loaded.put_ref(live(&loaded, 2)), Err(RefChangeError::NotAttached)));
     assert_eq!(scan_store(&segs(&dir)).unwrap().registry, state.registry, "the refs are still there");
