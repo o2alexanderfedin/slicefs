@@ -235,7 +235,7 @@ pub fn partition_count(cs: &ChunkStore, ram: u64) -> Result<u32, String> {
 
 /// The mark of part `part` of `parts` for a GC on a disk with no room for
 /// the temp files of [`live_objects_exact`] (#207): a perfect hash vector in
-/// RAM (`ChunkStore::live_vector`, about 4.6 bits for each object of the
+/// RAM (`ChunkStore::live_vector`, about 4.7 bits for each object of the
 /// part), exact, and no file. Make it after the roots are taken. The walk is
 /// that of [`live_objects_exact`], but each file value is opened at once (no
 /// sort of the keys); a value of this part that the vector has marked

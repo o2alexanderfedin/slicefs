@@ -211,7 +211,7 @@ pub enum Cmd {
         /// keys per file), up to twice that at the last merge, and the
         /// exact mark (about 33 bytes per object, up to twice that). With
         /// less free space than that (plus a reserve of 1 %, at least 64
-        /// MiB), the GC marks in RAM instead: no temp file, about 4.6 bits
+        /// MiB), the GC marks in RAM instead: no temp file, about 4.7 bits
         /// per object (at most a quarter of the RAM, 64 MiB to 4 GiB; a
         /// larger store runs in up to 64 passes). It frees space mostly by
         /// punching holes.

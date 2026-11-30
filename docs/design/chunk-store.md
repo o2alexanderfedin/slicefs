@@ -1578,7 +1578,7 @@ perfect hash vector (`chunk_store::phv`, the idea of the physical GC of
 Data Domain, FAST 2017). After the roots are taken, a minimal perfect hash
 function of the IDs in the index gives each its own bit (BBHash, gamma 2:
 about 3.3 bits for the function, 0.4 for its rank table, 1 for the live
-bit, about 4.6 in all; 1B objects: about 570 MB). The build reads the index
+bit, about 4.7 in all; 1B objects: about 590 MB; measured at 10M IDs in a release build: 4.71 bits, 4 index reads, 8.2 s for the build, about 340 ns for a lookup). The build reads the index
 again for each level until about 1M keys are left (then they are in RAM):
 about 9 sequential reads of the index at 1B objects. The mark is exact, so
 the walk skips a file value that it marked already (no sort of the keys

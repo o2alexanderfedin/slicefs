@@ -2329,7 +2329,7 @@ impl ChunkStore {
     /// An exact mark in RAM with no temp files, for a disk with no room for
     /// those of [`ChunkStore::exact_mark`] (#207): a perfect hash vector
     /// (see [`phv`]) of the IDs of the index now that `filter` takes (one
-    /// part of a partitioned GC, or all). About 4.6 bits for each ID
+    /// part of a partitioned GC, or all). About 4.7 bits for each ID
     /// ([`phv::live_vector_ram`]). The index is read about 9 times at 1B
     /// objects (a count, then a level at a time until few keys are left).
     ///

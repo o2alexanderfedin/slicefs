@@ -2,7 +2,7 @@
 //!
 //! A minimal perfect hash function (MPHF) of the IDs in the index gives each
 //! of them its own position `0..n`; the mark is one bit at that position. So
-//! the mark is exact (no false positive) at about 4.6 bits for each object:
+//! the mark is exact (no false positive) at about 4.7 bits for each object:
 //! about 3.3 bits for the function, about 0.4 for its rank table, and 1 for
 //! the live bit. Data Domain uses the same idea for its physical GC
 //! (Douglis et al., "The Logic of Physical Garbage Collection in
@@ -263,9 +263,9 @@ impl crate::LiveSet for LiveVector {
     }
 }
 
-/// The estimated RAM of a [`LiveVector`] of `n` IDs: about 4.5 bits each.
+/// The estimated RAM of a [`LiveVector`] of `n` IDs: about 5 bits each (4.7 measured).
 pub fn live_vector_ram(n: u64) -> u64 {
-    n.saturating_mul(9).div_ceil(16).saturating_add(64 << 10)
+    n.saturating_mul(5).div_ceil(8).saturating_add(64 << 10)
 }
 
 #[cfg(test)]
