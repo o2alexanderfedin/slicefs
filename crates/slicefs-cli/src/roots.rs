@@ -12,15 +12,16 @@
 
 use std::error::Error;
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use metadata::commit::{read_commit, Commit, CommitError};
 use metadata::registry::{validate_name, RefEntry, RefId, RefKind, Registry, MAX_PROP_KEY, MAX_PROP_VALUE, PROP_DEFAULT, PROP_EXPIRES};
 use metadata::segment::{scan_store, SegmentError, StoreState};
 use metadata::store::{DictMetadataStore, RefsInit};
-use metadata::store_io::StoreIo;
+use metadata::store_io::{to_id, NodeReader, StoreIo};
 use metadata::wal::{create_wal, WalConfig};
 use serde::Serialize;
 use slicefs_traits::key::ObjectKey;
@@ -704,6 +705,112 @@ fn run_delete(store: &Path, sel: &str, force: bool, gc: bool, json: bool) -> Res
     Ok(())
 }
 
+// ── root log ──────────────────────────────────────────────────────────────────
+
+/// One step of the history of a ref.
+enum LogItem {
+    /// A commit that was read.
+    Commit(ObjectKey, Commit),
+    /// A parent that is not in the store: the end of the chain.
+    Pruned(ObjectKey),
+}
+
+/// Walk the first-parent chain from `start`, newest first, and hand each step
+/// to `emit`. Parents are weak links: a GC frees a parent that no ref holds,
+/// so a parent that is not in the store is the normal end of a chain
+/// (`Pruned`). `read_commit` calls every chunk store error "missing", so
+/// `contains` is asked first: a key that is in the store and does not read is
+/// an error, never `Pruned`. A start that is not in the store is an error.
+/// Only the key of the next step is kept: no visited set (a content-addressed
+/// chain cannot cycle) and no list of commits.
+fn walk_log(
+    start: ObjectKey,
+    contains: impl Fn(&ObjectKey) -> bool,
+    mut read: impl FnMut(&ObjectKey) -> Result<Commit, CommitError>,
+    mut emit: impl FnMut(LogItem) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let mut key = start;
+    let mut first = true;
+    loop {
+        if !contains(&key) {
+            if first {
+                return Err(format!("the target commit {} is not in the store; run slicefs scrub", key.to_hex()).into());
+            }
+            return emit(LogItem::Pruned(key));
+        }
+        let commit = read(&key).map_err(|e| format!("commit {} is in the store but does not read: {e}", key.to_hex()))?;
+        let next = commit.parents.first().copied();
+        emit(LogItem::Commit(key, commit))?;
+        match next {
+            Some(parent) => key = parent,
+            None => return Ok(()),
+        }
+        first = false;
+    }
+}
+
+/// The short hash of a commit: hex digits 2..14 (the first two are the tag).
+fn short_hash(key: &ObjectKey) -> String {
+    key.to_hex()[2..14].to_owned()
+}
+
+/// ROOT-07: print the first-parent chain of the ref that `sel` names. Takes no
+/// lock: the registry is read as `root list` reads it and the commits are read
+/// from a read-only open of the chunk store. Each line is written when the
+/// commit is read, so the memory does not depend on the length of the chain.
+fn run_log(store: &Path, sel: &str, json: bool) -> Result<(), Box<dyn Error>> {
+    let state = read_registry(store)?;
+    let entry = state.registry.resolve(sel, |_| true)?;
+    let (id, target) = (entry.id, entry.target);
+    let cs = content::open_read_only(store)?;
+    let mut reader = NodeReader(Arc::clone(&cs));
+
+    let mut out = io::stdout().lock();
+    let mut count = 0usize;
+    let mut pruned: Option<ObjectKey> = None;
+    walk_log(
+        target,
+        |k| cs.contains(&to_id(k)),
+        |k| read_commit(&mut reader, k),
+        |item| {
+            match item {
+                LogItem::Commit(key, c) => {
+                    if json {
+                        // The head of the object is written with the first
+                        // commit, so an error before it leaves stdout empty.
+                        if count == 0 {
+                            write!(out, "{{\"schema\":{JSON_SCHEMA},\"ref\":{},\"commits\":[", serde_json::to_string(&id.to_string())?)?;
+                        } else {
+                            write!(out, ",")?;
+                        }
+                        let node: String = c.node.iter().map(|b| format!("{b:02x}")).collect();
+                        let row = serde_json::json!({ "commit": key.to_hex(), "time": c.time, "node": node, "message": c.message });
+                        write!(out, "{}", serde_json::to_string(&row)?)?;
+                    } else {
+                        let node: String = c.node[..4].iter().map(|b| format!("{b:02x}")).collect();
+                        let msg = c.message.as_deref().map_or_else(|| "-".to_owned(), printable);
+                        writeln!(out, "{}  {}  {node}  {msg}", short_hash(&key), utc(c.time))?;
+                    }
+                    count += 1;
+                }
+                LogItem::Pruned(key) => {
+                    if !json {
+                        writeln!(out, "(pruned) {}", short_hash(&key))?;
+                    }
+                    pruned = Some(key);
+                }
+            }
+            Ok(())
+        },
+    )?;
+    if json {
+        let tail = pruned.map_or_else(|| "null".to_owned(), |k| format!("\"{}\"", k.to_hex()));
+        writeln!(out, "],\"pruned\":{tail}}}")?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
 // ── Commands ──────────────────────────────────────────────────────────────────
 
 /// Run one `slicefs root` command.
@@ -714,6 +821,7 @@ pub fn run_root(cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
         RootCmd::Unset { store, target, key } => run_unset(&store, &target, &key, json),
         RootCmd::Clone { store, source, name, kind } => run_clone(&store, &source, name.as_deref(), kind, json),
         RootCmd::Delete { store, target, force, gc } => run_delete(&store, &target, force, gc, json),
+        RootCmd::Log { store, target } => run_log(&store, &target, json),
         RootCmd::List { store, kind } => {
             let state = read_registry(&store)?;
             let kind = kind.map(|k| k.kind());
@@ -742,6 +850,88 @@ mod tests {
         assert!(p.contains('a') && p.contains('b'), "{p:?}");
         assert!(!printable("a\nb\r\u{7}").chars().any(char::is_control));
         assert_eq!(printable("Grüße"), "Grüße");
+    }
+
+    /// A fake store for `walk_log`: the commits it holds, the keys that are
+    /// present but do not read.
+    struct Fake {
+        commits: std::collections::HashMap<ObjectKey, Commit>,
+        unreadable: Vec<ObjectKey>,
+    }
+
+    impl Fake {
+        fn walk(&self, start: ObjectKey) -> (Vec<LogItem>, Result<(), String>) {
+            let mut items = Vec::new();
+            let r = walk_log(
+                start,
+                |k| self.commits.contains_key(k) || self.unreadable.contains(k),
+                |k| match self.commits.get(k) {
+                    Some(c) => Ok(c.clone()),
+                    None => Err(CommitError::Missing { key: *k, reason: "damaged".to_owned() }),
+                },
+                |item| {
+                    items.push(item);
+                    Ok(())
+                },
+            );
+            (items, r.map_err(|e| e.to_string()))
+        }
+    }
+
+    fn commit_of(parents: &[ObjectKey], time: u64) -> Commit {
+        Commit { tree: ObjectKey::example(99), parents: parents.to_vec(), time, node: [1; 16], message: None }
+    }
+
+    fn shown(items: &[LogItem]) -> Vec<(char, ObjectKey)> {
+        items
+            .iter()
+            .map(|i| match i {
+                LogItem::Commit(k, _) => ('c', *k),
+                LogItem::Pruned(k) => ('p', *k),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn walk_log_tells_pruned_from_unreadable() {
+        let (a, b, c, d) = (ObjectKey::example(1), ObjectKey::example(2), ObjectKey::example(3), ObjectKey::example(4));
+        let mut fake = Fake { commits: Default::default(), unreadable: Vec::new() };
+        fake.commits.insert(a, commit_of(&[b], 3));
+        fake.commits.insert(b, commit_of(&[c], 2));
+        fake.commits.insert(c, commit_of(&[], 1));
+
+        // A chain A -> B -> C: all three, newest first, then the end.
+        let (items, r) = fake.walk(a);
+        assert_eq!(r, Ok(()));
+        assert_eq!(shown(&items), vec![('c', a), ('c', b), ('c', c)]);
+
+        // B is not in the store: A, then Pruned(B).
+        fake.commits.remove(&b);
+        let (items, r) = fake.walk(a);
+        assert_eq!(r, Ok(()));
+        assert_eq!(shown(&items), vec![('c', a), ('p', b)]);
+
+        // B is in the store but does not read: an error, and no Pruned.
+        fake.unreadable.push(b);
+        let (items, r) = fake.walk(a);
+        let e = r.expect_err("a damaged parent is an error");
+        assert!(e.contains(&b.to_hex()) && e.contains("does not read"), "{e}");
+        assert_eq!(shown(&items), vec![('c', a)], "no Pruned for a damaged parent");
+
+        // A start that is absent is an error with no output.
+        let (items, r) = fake.walk(d);
+        let e = r.expect_err("an absent start is an error");
+        assert!(e.contains(&d.to_hex()) && e.contains("not in the store"), "{e}");
+        assert!(items.is_empty());
+
+        // Two parents: only the first is followed.
+        let mut fake = Fake { commits: Default::default(), unreadable: Vec::new() };
+        fake.commits.insert(a, commit_of(&[b, d], 3));
+        fake.commits.insert(b, commit_of(&[], 2));
+        fake.commits.insert(d, commit_of(&[], 1));
+        let (items, r) = fake.walk(a);
+        assert_eq!(r, Ok(()));
+        assert_eq!(shown(&items), vec![('c', a), ('c', b)]);
     }
 
     fn io_err(kind: io::ErrorKind) -> SegmentError {

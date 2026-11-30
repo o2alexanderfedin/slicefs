@@ -396,6 +396,24 @@ pub enum RootCmd {
         #[arg(long)]
         gc: bool,
     },
+
+    /// Print the history of a ref: its first-parent chain, newest first.
+    ///
+    /// One line for each commit: the short hash, the time (UTC), the first 8
+    /// hex digits of the node and the message. The chain ends at the first
+    /// parent that is not in the store (a GC frees such a parent); the last
+    /// line is then `(pruned)` and the short hash of that parent. A parent that
+    /// is in the store and does not read is an error. With `--json`, the
+    /// command prints full 66 digit hashes. It takes no lock, so it also runs
+    /// while the store is mounted.
+    Log {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The ref: a full ID, a name, or an ID prefix of at least 6 hex
+        /// digits.
+        #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: String,
+    },
 }
 
 /// The kind of ref that `root clone --kind` makes.
@@ -848,6 +866,21 @@ mod tests {
             _ => panic!("expected Root Delete"),
         }
         Cli::try_parse_from(["slicefs", "root", "delete", "S"]).expect_err("a ref is required");
+    }
+
+    #[test]
+    fn test_root_log_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "log", "S", "R"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Log { store, target } } => assert_eq!((store, target.as_str()), (PathBuf::from("S"), "R")),
+            _ => panic!("expected Root Log"),
+        }
+        let cli = Cli::try_parse_from(["slicefs", "--json", "root", "log", "S", "-x"]).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Cmd::Root { cmd: RootCmd::Log { target, .. } } => assert_eq!(target, "-x"),
+            _ => panic!("expected Root Log"),
+        }
+        Cli::try_parse_from(["slicefs", "root", "log", "S"]).expect_err("a ref is required");
     }
 
     #[test]
