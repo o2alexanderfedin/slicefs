@@ -137,16 +137,24 @@ pub fn read_registry(store: &Path) -> Result<StoreState, Box<dyn Error>> {
 }
 
 /// The registry for `root list` and `pin list`, with no store lock (F8):
-/// when a mount serves requests (`ctl::server_live`), the registry of the
-/// mount in RAM, and its notes go to stderr; else the committed state of
-/// the segments ([`read_registry`]).
+/// when a mount serves requests (`ctl::probe`), the registry of the mount in
+/// RAM, and its notes go to stderr; else the committed state of the
+/// segments ([`read_registry`]). When the server lock cannot be read
+/// (review WR-04), a note on stderr names the cause, and the list is the
+/// committed state.
 pub(crate) fn list_registry(store: &Path) -> Result<Registry, Box<dyn Error>> {
-    if crate::ctl::server_live(store) {
-        let (registry, notes) = crate::ctl::registry(store)?;
-        for note in notes {
-            eprintln!("{note}");
+    match crate::ctl::probe(store) {
+        crate::ctl::Server::Live => {
+            let (registry, notes) = crate::ctl::registry(store)?;
+            for note in notes {
+                eprintln!("{note}");
+            }
+            return Ok(registry);
         }
-        return Ok(registry);
+        crate::ctl::Server::Absent => {}
+        crate::ctl::Server::Unknown(e) => {
+            eprintln!("note: {} cannot be read ({e}); the list shows the last committed state of the store", crate::ctl::server_lock_path(store).display());
+        }
     }
     Ok(read_registry(store)?.registry)
 }

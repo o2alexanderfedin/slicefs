@@ -1261,6 +1261,16 @@ A command that changes the store first tries the store lock (an exclusive
 - When the lock is free, the command takes it and runs on the store.
 - When a mount holds the lock, and the request server of that mount holds
   `ctl/server.lock`, the command goes to the mount.
+- When the lock is held and the command cannot read `ctl/server.lock` (for
+  example, a mount of another user holds the store, and `ctl/` has mode
+  0700), the command cannot ask a mount, and it stops with this message:
+
+  ```
+  <store> is in use, and <store>/ctl/server.lock cannot be read (<cause>), so the command cannot ask a mount; run it as the user of the mount, or retry when the store is free
+  ```
+
+  `<cause>` is the error of the system, for example `Permission denied (os
+  error 13)`.
 - Else (another command holds the lock, or a mount starts or stops now), the
   command stops with this message:
 
@@ -1275,6 +1285,13 @@ A `mount.lock` file alone never decides: a crash leaves it.
 `root list` and `pin list` never take the store lock. When the request server
 of a mount holds `ctl/server.lock`, they ask the mount for its refs. Else they
 read the store. The output is the same in the two cases.
+
+When they cannot read `ctl/server.lock`, they read the store, and they print
+this note on stderr:
+
+```
+note: <store>/ctl/server.lock cannot be read (<cause>); the list shows the last committed state of the store
+```
 
 ### The request files
 

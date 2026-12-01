@@ -384,6 +384,32 @@ fn mode_is_in_use_when_an_offline_command_holds_the_lock() {
     assert_eq!(segment_listing(&store), before, "a refused command writes nothing");
 }
 
+/// Review WR-04: a busy store lock, and a `ctl/server.lock` that the
+/// command cannot read (here `ctl` is a file, so the open fails with `Not a
+/// directory`). A changing command names the lock file and the cause, not
+/// "in use, retry"; it writes nothing. `root list` reads the store and
+/// prints a note that names the cause.
+#[test]
+fn an_unreadable_server_lock_is_named() {
+    let (dir, store, _main) = seeded();
+    let before = segment_listing(&store);
+    std::fs::write(store.join("ctl"), b"not a directory").unwrap();
+    let held = header::lock_offline(&store).unwrap();
+    let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "b"]);
+    let list = command(dir.path(), "list", false, "root", "list", &store, &[]);
+    drop(held);
+    let lock = server_lock(&store);
+    let err = refused(&run);
+    let head = format!("{} is in use, and {} cannot be read (Not a directory", store.display(), lock.display());
+    let tail = "), so the command cannot ask a mount; run it as the user of the mount, or retry when the store is free";
+    assert!(err.contains(&head) && err.contains(tail), "{err}");
+    assert_eq!(segment_listing(&store), before, "a refused command writes nothing");
+    assert_eq!(list.code, Some(0), "{}", list.stderr);
+    assert!(list.stdout.contains("main"), "{}", list.stdout);
+    let note = format!("note: {} cannot be read (Not a directory", lock.display());
+    assert!(list.stderr.contains(&note) && list.stderr.contains("); the list shows the last committed state of the store"), "{}", list.stderr);
+}
+
 /// P10, T-35-11: a `mount.lock` that a crash left does not decide; the
 /// command runs on the store.
 #[test]

@@ -573,29 +573,71 @@ pub(crate) enum Mode {
 
 /// Choose how a changing command runs: the store check and the header check
 /// (`Want::Write`), then the offline store lock. A free lock: offline. A busy
-/// lock and a live server ([`server_live`]): online. A busy lock and no
-/// server: the store is in use (an offline command runs, or a mount starts
-/// or stops). The choice reads the lock results only: never `mount.lock`,
-/// which a crash leaves, and never the text of an error (IN-10).
+/// lock and a live server ([`probe`]): online. A busy lock and no server: the
+/// store is in use (an offline command runs, or a mount starts or stops). A
+/// busy lock and a server lock that cannot be read (review WR-04): an error
+/// that names the lock file and the cause, because a retry does not help
+/// when the cause stays. The choice reads the lock results only: never
+/// `mount.lock`, which a crash leaves, and never the text of an error
+/// (IN-10).
 pub(crate) fn mode(store: &Path) -> Result<Mode, Box<dyn Error>> {
     crate::content::require_store(store)?;
     header::check(store, Want::Write)?;
     match header::try_lock_offline(store)? {
         Some(lock) => Ok(Mode::Offline(lock)),
-        None if server_live(store) => Ok(Mode::Online),
-        None => Err(format!(
-            "{} is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends",
-            store.display()
-        )
-        .into()),
+        None => match probe(store) {
+            Server::Live => Ok(Mode::Online),
+            Server::Absent => Err(format!(
+                "{} is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends",
+                store.display()
+            )
+            .into()),
+            Server::Unknown(e) => Err(format!(
+                "{} is in use, and {} cannot be read ({e}), so the command cannot ask a mount; run it as the user of the mount, or retry when the store is free",
+                store.display(),
+                server_lock_path(store).display()
+            )
+            .into()),
+        },
     }
 }
 
-/// True when a server holds `ctl/server.lock` of `store` now. Opens the
-/// existing file only and never makes it; one shared try, no retry.
+/// What a probe of `ctl/server.lock` found (review WR-04).
+pub(crate) enum Server {
+    /// A server holds the lock now.
+    Live,
+    /// No server: the file is not there, the lock is free, or the file
+    /// system has no `flock` (F4).
+    Absent,
+    /// The file cannot be opened or probed, for example with no permission:
+    /// the command cannot tell whether a server runs.
+    Unknown(std::io::Error),
+}
+
+/// `ctl/server.lock` of `store`.
+pub(crate) fn server_lock_path(store: &Path) -> std::path::PathBuf {
+    store.join(CTL_DIR).join(SERVER_LOCK)
+}
+
+/// Probe `ctl/server.lock` of `store` now. Opens the existing file only and
+/// never makes it; one shared try, no retry.
+pub(crate) fn probe(store: &Path) -> Server {
+    let file = match File::open(server_lock_path(store)) {
+        Ok(f) => header::Flock(f),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Server::Absent,
+        Err(e) => return Server::Unknown(e),
+    };
+    match file.0.try_lock_shared() {
+        Err(std::fs::TryLockError::WouldBlock) => Server::Live,
+        Ok(()) => Server::Absent,
+        Err(std::fs::TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => Server::Absent,
+        Err(std::fs::TryLockError::Error(e)) => Server::Unknown(e),
+    }
+}
+
+/// True when a server holds `ctl/server.lock` of `store` now ([`probe`]).
 pub(crate) fn server_live(store: &Path) -> bool {
-    let Ok(file) = File::open(store.join(CTL_DIR).join(SERVER_LOCK)).map(header::Flock) else { return false };
-    matches!(file.0.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))
+    matches!(probe(store), Server::Live)
 }
 
 /// Send `op` to the mount of `store` and wait for the answer, with no time
