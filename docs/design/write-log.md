@@ -95,6 +95,13 @@ ref while the log has records, right after it resolves the ref and before any
 write. `switch_head` checks it a second time and writes nothing if the log has
 records. The mount that owns the log replays it first.
 
+The switch leaves the old head behind. When no ref names that head (the head
+owner is NIL, the registry is not empty and no ref has the head commit as its
+target), `rescue_detached_head` first keeps it as a temp ref with an end time of
+24 hours. It runs after the check of the log and before the switch, and the
+switch record holds the registry with the new ref. A store with no refs gets no
+such ref.
+
 ## Replay
 
 1. Load the last root.

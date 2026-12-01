@@ -100,10 +100,10 @@ the store has a write log of a head that no ref names, and no mount has replayed
 
 ### A head that no ref names
 
-The head of the store can belong to no ref. This happens after `root delete
---force` of the ref that owned the head: the head commit is the target of no
+The head of the store can belong to no ref. This happens after `root delete`
+of the branch that the head belongs to: the head commit is the target of no
 ref. A GC frees a commit that no ref names and that is not the head. A mount
-that opens another ref leaves the head, so it would free the old state.
+that opens another ref leaves the head, so the next GC would free the old state.
 
 So the mount keeps it. Before it opens the ref, the mount makes a temporary
 branch at the head commit. The branch ends in 24 hours. The mount prints one
@@ -114,8 +114,8 @@ note: the head commit <hash> was named by no ref; it is kept as temporary branch
 ```
 
 `<hash>` is the head commit, `<id>` is the ID of the new branch, and `<end
-time>` is the end of the 24 hours in UTC. To keep the state for good, run the
-command of the note (see the section on `root set`). Without it, the expiry pass
+time>` is the end of the 24 hours in UTC. To keep the state after that time, run
+the command of the note (see the section on `root set`). Without it, the expiry pass
 removes the branch after the end time, and the next GC frees the state. Until
 then, `slicefs root list <store> --kind temp` shows the branch and `gc` keeps
 the state. After the command of the note, `slicefs mount --root <id>` mounts it.
