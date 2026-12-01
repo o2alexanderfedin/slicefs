@@ -191,6 +191,11 @@ pub fn handle_read(
 /// A write open with `O_TRUNC` appends its `Truncate` record in the cell
 /// hold of the truncate (D-08); it is written out here, before the reply.
 pub fn handle_open(fs: &SliceFsFilesystem, ino: u64, flags: i32) -> OpenResult {
+    // A read-only file system opens for read only: a write access mode or
+    // `O_TRUNC` gets EROFS (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() && (flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0) {
+        return OpenResult::Error(libc::EROFS);
+    }
     let l = logged();
     let (r, lsn) = fs.open_logged(ino, flags, Some(l.time));
     fs.log_write_out(lsn);
@@ -304,6 +309,10 @@ pub fn handle_setxattr(
     name: &str,
     value: &[u8],
 ) -> EmptyResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EmptyResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.setxattr_logged(ino, name, value, &mut l.sink(fs, &mut lsn));
@@ -317,6 +326,10 @@ pub fn handle_removexattr(
     ino: u64,
     name: &str,
 ) -> EmptyResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EmptyResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.removexattr_logged(ino, name, &mut l.sink(fs, &mut lsn));
@@ -362,6 +375,10 @@ pub fn handle_write_admitted(
     flags: i32,
     admit: Admit,
 ) -> WriteResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return WriteResult::Error(libc::EROFS);
+    }
     fs.note_write();
     let l = logged();
     // The record is appended in the cell-lock hold of the apply (D-08); it
@@ -500,6 +517,10 @@ pub fn handle_create_at(
     flags: i32,
     ino: Option<u64>,
 ) -> CreateResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return CreateResult::Error(libc::EROFS);
+    }
     fs.note_write();
     let l = logged();
     let mut lsn = None;
@@ -537,6 +558,10 @@ pub fn handle_mkdir_at(
     gid: u32,
     ino: Option<u64>,
 ) -> EntryResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EntryResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.mkdir_logged(parent, name, mode, umask, uid, gid, ino, &mut l.sink(fs, &mut lsn));
@@ -572,6 +597,10 @@ pub fn handle_mknod_at(
     gid: u32,
     ino: Option<u64>,
 ) -> EntryResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EntryResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.mknod_logged(parent, name, mode, rdev, uid, gid, umask, ino, &mut l.sink(fs, &mut lsn));
@@ -601,6 +630,10 @@ pub fn handle_symlink_at(
     gid: u32,
     ino: Option<u64>,
 ) -> EntryResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EntryResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.symlink_logged(parent, link_name, target, uid, gid, ino, &mut l.sink(fs, &mut lsn));
@@ -639,6 +672,10 @@ pub fn handle_link(
     newparent: u64,
     newname: &str,
 ) -> EntryResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EntryResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.link_logged(ino, newparent, newname, &mut l.sink(fs, &mut lsn));
@@ -652,6 +689,10 @@ pub fn handle_unlink(
     parent: u64,
     name: &str,
 ) -> EmptyResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EmptyResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.unlink_logged(parent, name, &mut l.sink(fs, &mut lsn));
@@ -665,6 +706,10 @@ pub fn handle_rmdir(
     parent: u64,
     name: &str,
 ) -> EmptyResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EmptyResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.rmdir_logged(parent, name, &mut l.sink(fs, &mut lsn));
@@ -681,6 +726,10 @@ pub fn handle_rename(
     newname: &str,
     flags: u32,
 ) -> EmptyResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EmptyResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.rename_logged(parent, name, newparent, newname, flags, &mut l.sink(fs, &mut lsn));
@@ -703,6 +752,10 @@ pub fn handle_setattr(
     atime: Option<(i64, u32)>,
     mtime: Option<(i64, u32)>,
 ) -> AttrResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return AttrResult::Error(libc::EROFS);
+    }
     fs.note_write();
     let l = logged();
     let mut lsn = None;
@@ -1550,6 +1603,97 @@ mod tests {
             }
             AttrResult::Error(e) => panic!("expected Ok, got error {}", e),
         }
+    }
+
+    // ── the read-only guard (Phase 34, MNT-01) ───────────────────────────────
+
+    /// A file system with a file `f` (10 bytes, write handle still open), a
+    /// directory `d`, a symlink `s` and an xattr on `f`, then switched to
+    /// read-only. Returns it with the inode of `f` and its write handle.
+    fn read_only_fixture() -> (SliceFsFilesystem, TempDir, u64, u64) {
+        let (mut fs, dir) = fresh_fs();
+        let (f, fh) = match handle_create(&fs, 1, "f", 0o644, 0, 0, 0, libc::O_WRONLY) {
+            CreateResult::Ok(ino, fh, _) => (ino, fh),
+            CreateResult::Error(e) => panic!("create f: {e}"),
+        };
+        assert!(matches!(handle_write(&fs, fh, 0, b"0123456789"), WriteResult::Ok(10)));
+        assert!(matches!(handle_mkdir(&fs, 1, "d", 0o755, 0, 0, 0), EntryResult::Ok(..)));
+        assert!(matches!(handle_symlink(&fs, 1, "s", "f", 0, 0), EntryResult::Ok(..)));
+        assert!(matches!(handle_setxattr(&fs, f, "user.k", b"v"), EmptyResult::Ok));
+        fs.set_read_only(true);
+        (fs, dir, f, fh)
+    }
+
+    /// On a read-only file system every request that changes the store gets
+    /// EROFS and changes nothing (a backend may not honour the kernel `RO`).
+    #[test]
+    fn read_only_refuses_every_change_with_erofs() {
+        let (fs, _dir, f, fh) = read_only_fixture();
+        let erofs = libc::EROFS;
+        assert!(matches!(handle_create(&fs, 1, "g", 0o644, 0, 0, 0, libc::O_WRONLY), CreateResult::Error(e) if e == erofs), "create");
+        assert!(matches!(handle_mkdir(&fs, 1, "e", 0o755, 0, 0, 0), EntryResult::Error(e) if e == erofs), "mkdir");
+        assert!(matches!(handle_mknod(&fs, 1, "n", 0o100644, 0, 0, 0, 0), EntryResult::Error(e) if e == erofs), "mknod");
+        assert!(matches!(handle_symlink(&fs, 1, "t", "f", 0, 0), EntryResult::Error(e) if e == erofs), "symlink");
+        assert!(matches!(handle_link(&fs, f, 1, "h"), EntryResult::Error(e) if e == erofs), "link");
+        assert!(matches!(handle_unlink(&fs, 1, "f"), EmptyResult::Error(e) if e == erofs), "unlink");
+        assert!(matches!(handle_rmdir(&fs, 1, "d"), EmptyResult::Error(e) if e == erofs), "rmdir");
+        assert!(matches!(handle_rename(&fs, 1, "f", 1, "r", 0), EmptyResult::Error(e) if e == erofs), "rename");
+        assert!(
+            matches!(handle_setattr(&fs, f, None, None, None, Some(0), None, None, None), AttrResult::Error(e) if e == erofs),
+            "setattr size"
+        );
+        assert!(
+            matches!(handle_setattr(&fs, f, Some(0o600), None, None, None, None, None, None), AttrResult::Error(e) if e == erofs),
+            "setattr mode"
+        );
+        assert!(matches!(handle_setxattr(&fs, f, "user.k2", b"w"), EmptyResult::Error(e) if e == erofs), "setxattr");
+        assert!(matches!(handle_removexattr(&fs, f, "user.k"), EmptyResult::Error(e) if e == erofs), "removexattr");
+        assert!(matches!(handle_write(&fs, fh, 0, b"XXXXXXXXXX"), WriteResult::Error(e) if e == erofs), "write");
+        assert!(matches!(handle_open(&fs, f, libc::O_WRONLY), OpenResult::Error(e) if e == erofs), "open O_WRONLY");
+        assert!(matches!(handle_open(&fs, f, libc::O_RDWR), OpenResult::Error(e) if e == erofs), "open O_RDWR");
+        assert!(
+            matches!(handle_open(&fs, f, libc::O_RDONLY | libc::O_TRUNC), OpenResult::Error(e) if e == erofs),
+            "open O_RDONLY|O_TRUNC"
+        );
+
+        for gone in ["g", "e", "n", "t", "h", "r"] {
+            assert!(matches!(handle_lookup(&fs, 1, gone), EntryResult::Error(e) if e == libc::ENOENT), "{gone} must not exist");
+        }
+        for kept in ["f", "d", "s"] {
+            assert!(matches!(handle_lookup(&fs, 1, kept), EntryResult::Ok(..)), "{kept} must still exist");
+        }
+        assert!(matches!(handle_release(&fs, f, fh), EmptyResult::Ok));
+        match handle_read(&fs, f, 0, 64) {
+            DataResult::Ok(d) => assert_eq!(d, b"0123456789", "f keeps its 10 bytes"),
+            DataResult::Error(e) => panic!("read f: {e}"),
+        }
+        assert!(matches!(handle_getxattr(&fs, f, "user.k", 16, 0), XattrResult::Data(d) if d == b"v"), "the xattr is unchanged");
+    }
+
+    /// Reads still work on a read-only file system.
+    #[test]
+    fn read_only_still_reads() {
+        let (fs, _dir, f, fh) = read_only_fixture();
+        assert!(matches!(handle_release(&fs, f, fh), EmptyResult::Ok));
+        assert!(matches!(handle_lookup(&fs, 1, "f"), EntryResult::Ok(ino, _) if ino == f));
+        assert!(matches!(handle_getattr(&fs, f), AttrResult::Ok(a) if a.size == 10));
+        let fh2 = match handle_open(&fs, f, libc::O_RDONLY) {
+            OpenResult::Ok(fh, is_write) => {
+                assert!(!is_write);
+                fh
+            }
+            OpenResult::Error(e) => panic!("open O_RDONLY: {e}"),
+        };
+        assert!(matches!(handle_read(&fs, f, 0, 64), DataResult::Ok(d) if d == b"0123456789"));
+        let names = match handle_readdir(&fs, 1, 0) {
+            ReaddirResult::Ok(v) => v.into_iter().map(|(_, _, n)| n).collect::<Vec<_>>(),
+            ReaddirResult::Error(e) => panic!("readdir: {e}"),
+        };
+        for n in ["f", "d", "s"] {
+            assert!(names.iter().any(|x| x == n), "readdir lists {n}");
+        }
+        assert!(matches!(handle_getxattr(&fs, f, "user.k", 16, 0), XattrResult::Data(d) if d == b"v"));
+        assert!(matches!(handle_release(&fs, f, fh2), EmptyResult::Ok));
     }
 
     // ── handle_getlk ─────────────────────────────────────────────────────────
