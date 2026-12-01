@@ -5,17 +5,17 @@ milestone_name: Commits and refs
 current_phase: 34
 current_phase_name: Mount, write-log owner and temporary branches
 current_plan: 8
-status: executing
-stopped_at: Completed 34-07-PLAN.md
-last_updated: "2026-12-01T10:25:40.511Z"
+status: verifying
+stopped_at: Completed 34-08-PLAN.md
+last_updated: "2026-12-01T11:17:14.840Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 33 complete, transitioned to Phase 34
-state_head: 9c82f385c0dd85d41f093846b037e7ad553149ed
+state_head: bd9a78b2b3449812c15510af125e2f99c0d5e8e1
 progress:
   total_phases: 6
   completed_phases: 3
   total_plans: 34
-  completed_plans: 33
+  completed_plans: 34
   percent: 50
 ---
 
@@ -33,7 +33,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 Phase: 34 of 36 (Mount, write-log owner and temporary branches)
 Current Plan: 8
 Total Plans in Phase: 8
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-11-30 — Phase 33 complete, transitioned to Phase 34
 
 Progress: [█████░░░░░] 50% (0 of 6 phases)
@@ -72,6 +72,7 @@ Progress: [█████░░░░░] 50% (0 of 6 phases)
 | Phase 34 P05 | ~2h | 3 tasks | 11 files |
 | Phase 34 P06 | 42min | 2 tasks | 9 files |
 | Phase 34 P07 | 40min | 2 tasks | 8 files |
+| Phase 34 P08 | 40 min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -107,6 +108,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 34]: 34-06: the --temp help and roots.md 'At the unmount' describe the interim unmount (temp ref kept); 34-07 must add the removal clause to the --temp help and replace that subsection
 - [Phase 34]: 34-07: the kept-ref note of a temp mount has a cause slot and no end-time clause; 34-08 adds the clause with its sweep
 - [Phase 34]: 34-07: a clean temp unmount writes one switch RootUpdate to the default branch with the temp ref left out (not del_ref, not a detach)
+- [Phase 34]: 34-08: the sweep at a writable mount start gives each unowned, unheld temp ref with no expires an end time of 24 h, after the replay and the expiry pass, with the same now; the owner check is a second guard behind is_held
 
 ### Pending Todos
 
@@ -167,8 +169,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T10:25:39.978Z
-Stopped at: Completed 34-07-PLAN.md
+Last session: 2026-12-01T11:17:14.323Z
+Stopped at: Completed 34-08-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

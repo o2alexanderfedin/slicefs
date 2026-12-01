@@ -35,13 +35,13 @@
 
 - [x] **PIN-01**: `slicefs pin add <store> <commit-hash> [--name N] [--ttl T]`, `pin list` and `pin rm` manage immutable pins on commits; a pin keeps its commit (tree and file content) alive until it is removed or expires.
 - [x] **PIN-02**: An expiry (pin TTL or temporary branch TTL) is applied as an explicit, synced removal record with one `now` per pass, and never while the clock is behind the highest time the registry has seen; a mounted ref never expires.
-- [ ] **TMP-01**: `slicefs mount <mountpoint> --store S --commit <hash> --temp` mounts a commit through a new temporary branch, which is deleted at unmount (its final commit hash is printed).
-- [ ] **TMP-02**: A temporary branch has a default TTL of 24 h; a temporary branch left by a crashed mount is replayed onto itself at the next mount and committed, then gets a TTL of 24 h from that mount, and is reaped when the TTL ends.
+- [x] **TMP-01**: `slicefs mount <mountpoint> --store S --commit <hash> --temp` mounts a commit through a new temporary branch, which is deleted at unmount (its final commit hash is printed).
+- [x] **TMP-02**: A temporary branch has a default TTL of 24 h; a temporary branch left by a crashed mount is replayed onto itself at the next mount and committed, then gets a TTL of 24 h from that mount, and is reaped when the TTL ends.
 - [x] **TMP-03**: `slicefs root set <store> <temp> kind branch` (promote) turns a temporary branch into a persistent branch and clears its TTL.
 
 ### Mount
 
-- [ ] **MNT-01**: `slicefs mount --root <ref>` mounts that branch writable (a tag mounts read-only); without `--root` the default branch is mounted.
+- [x] **MNT-01**: `slicefs mount --root <ref>` mounts that branch writable (a tag mounts read-only); without `--root` the default branch is mounted.
 - [x] **MNT-02**: Each mounted ref holds a per-root flock (`roots/<id>.lock`); "mounted" is decided by the flock, never by the existence of `mount.lock`; delete, expiry and temporary-branch cleanup take the lock before they act.
 - [x] **MNT-03**: The write log records the ref that owns it: after a crash on ref B, `mount --root A` first replays B's log onto B and commits it, so no write is lost or applied to the wrong ref.
 
@@ -115,10 +115,10 @@
 | ROOT-07 | Phase 33 | Complete |
 | PIN-01 | Phase 33 | Complete |
 | PIN-02 | Phase 33 | Complete |
-| TMP-01 | Phase 34 | Pending |
-| TMP-02 | Phase 34 | Pending |
+| TMP-01 | Phase 34 | Complete |
+| TMP-02 | Phase 34 | Complete |
 | TMP-03 | Phase 34 | Complete |
-| MNT-01 | Phase 34 | Pending |
+| MNT-01 | Phase 34 | Complete |
 | MNT-02 | Phase 33 | Complete |
 | MNT-03 | Phase 34 | Complete |
 | GC-01 | Phase 31 | Complete |
