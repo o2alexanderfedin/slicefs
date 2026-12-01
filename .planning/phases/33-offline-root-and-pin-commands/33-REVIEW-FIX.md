@@ -1,6 +1,6 @@
 ---
 phase: 33-offline-root-and-pin-commands
-fixed_at: 2026-11-30
+fixed_at: 2026-12-01T03:21:08Z
 review_path: .planning/phases/33-offline-root-and-pin-commands/33-REVIEW.md
 iteration: 1
 findings_in_scope: 9
@@ -11,7 +11,7 @@ status: all_fixed
 
 # Phase 33: Code Review Fix Report
 
-**Fixed at:** 2026-11-30
+**Fixed at:** 2026-12-01T03:21:08Z
 **Source review:** `.planning/phases/33-offline-root-and-pin-commands/33-REVIEW.md`
 **Iteration:** 1
 
@@ -34,7 +34,7 @@ The scope was set by the owner. The scope was WR-01, WR-03, the necessity findin
 
 **Files modified:** `crates/slicefs-cli/src/gc.rs`, `crates/slicefs-cli/tests/pin_expiry_tests.rs`, `docs/user/roots.md`
 **Commit:** dacedce
-**Applied fix:** In `gc_report`, the open, the pass and the finish are one step that can fail. On an error the command prints `note: expiry skipped: <error>; the GC runs with the refs that the store has`, scans again and runs the GC. The pending-log skip and the mount start are unchanged. Test `offline_gc_goes_on_when_the_expiry_pass_fails`: `<store>/roots` is a regular file, so the lock of the ended pin cannot be made. The test checks exit 0, the note, the pin kept with its data, the garbage freed, and the pin removed by the next `gc`. It failed before the fix (exit 1, "File exists").
+**Applied fix:** In `gc_report`, the open, the pass and the finish are one step that can fail. On an error the command prints `note: expiry skipped: <error>; the GC runs with the refs that the store has`, scans again and runs the GC. The pending-log skip and the mount start are unchanged. Test `offline_gc_goes_on_when_the_expiry_pass_fails`: `<store>/roots` is a regular file, so the lock of the ended pin cannot be made. The fault fires in the `run_pass` branch; a failure inside `open_offline` takes the same error path. The test checks exit 0, the note, the pin kept with its data, the garbage freed, and the pin removed by the next `gc`. It failed before the fix (exit 1, "File exists").
 
 ### IN-05 (necessity): a bad `expires` value
 
@@ -119,6 +119,6 @@ All gates ran in the main checkout (`workflow.use_worktrees` is `false`; no work
 
 ---
 
-_Fixed: 2026-11-30_
+_Fixed: 2026-12-01T03:21:08Z_
 _Fixer: Claude (gsd-code-fixer)_
 _Iteration: 1_

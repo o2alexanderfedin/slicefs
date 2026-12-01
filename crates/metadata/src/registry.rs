@@ -1524,7 +1524,8 @@ mod tests {
         for bad in ["abc", "", "-5", "+5", "1e9", "99999999999999999999999"] {
             assert!(with(RefKind::Pin, PROP_EXPIRES, bad).validate().is_err(), "expires {bad:?}");
         }
-        // Decode refuses what validate refuses: build the bytes of a bad entry by hand.
+        // Decode refuses a bad `default`, as validate does: build the bytes of a bad
+        // entry by hand. (Decode takes a bad `expires`: see the next test.)
         assert!(RefEntry::decode(&raw(1, 0, &[(b"default", b"1")], 1)).is_err(), "default on a tag");
         assert!(RefEntry::decode(&raw(0, 0, &[(b"default", b"0")], 1)).is_err(), "default 0");
         assert!(RefEntry::decode(&raw(0, 0, &[(b"default", b"1")], 1)).is_ok());

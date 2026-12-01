@@ -31,7 +31,7 @@ findings:
   necessity: 1
 status: issues_found
 fix_report: 33-REVIEW-FIX.md
-fixed_at: 2026-11-30
+fixed_at: 2026-12-01T03:21:08Z
 fix_status:
   fixed: [WR-01, WR-03, IN-05, IN-06, IN-07, IN-08, IN-11a, IN-11b]
   fixed_doc_only: [IN-01 doc text]

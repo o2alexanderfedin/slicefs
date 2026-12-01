@@ -639,7 +639,7 @@ A ref has ended when its end time is equal to that time or lower.
 A command never writes an `expires` value that is not decimal Unix seconds:
 `root set` refuses the key, and `pin add --ttl` writes the number itself. A
 damaged record or a record made by another program can still hold a bad
-value. Such a value never stops the store from loading. The ref with it never
+value. The store still loads with such a value. The ref with it never
 ends. `root list` and `pin list` show `-` in the column `EXPIRES` and the
 value in the column `PROPS`, and the JSON has `"expires_at": null`. Each
 expiry pass prints this note on stderr for the ref:
