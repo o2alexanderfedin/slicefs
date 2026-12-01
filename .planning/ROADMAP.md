@@ -302,7 +302,17 @@ Plans:
   2. After a `kill -9` on ref B with fsynced writes in its write log, `mount --root A` first replays B's log onto B and commits it; A mounts unchanged and B has every write, so nothing is lost or applied to the wrong ref
   3. `slicefs mount <mountpoint> --store S --commit <hash> --temp` mounts that commit through a new temporary branch; writes work and do not change the original commit or any branch; at unmount the temporary branch is deleted and its final commit hash is printed
   4. A temporary branch has a default TTL of 24 h counted from its last unmount or head move; one left by a crashed mount is replayed and then reaped at the next mount; `slicefs root set <store> <temp> kind branch` turns it into a persistent branch and clears the TTL
-**Plans**: TBD
+**Plans**: 8 plans (serial, one per wave)
+
+Plans:
+- [ ] 34-01-PLAN.md — tracer: A5 test first; `mount --root <branch>`, default branch, switch RootUpdate before create_wal, pending-log guard, WR-02 rescue (MNT-01, MNT-03)
+- [ ] 34-02-PLAN.md — promote `root set <temp> kind branch`, `unset kind` refusal, `--root <temp>` refused (TMP-03)
+- [ ] 34-03-PLAN.md — recover_pending_log: replay onto the log owner and commit before any switch; crash matrix and crash points (MNT-03)
+- [ ] 34-04-PLAN.md — EROFS guard in every mutating handler (MNT-01)
+- [ ] 34-05-PLAN.md — tag and pin mounts read-only, recovery first (OQ1), `--root` on ro_compat stores (MNT-01)
+- [ ] 34-06-PLAN.md — tracer (temp path): `mount --commit <hash> --temp` through put_ref and the switch; refusals (TMP-01)
+- [ ] 34-07-PLAN.md — clean temp unmount: one switch record to the default, final hash on stdout / JSON; crash stop keeps the ref (TMP-01)
+- [ ] 34-08-PLAN.md — sweep: 24 h TTL for crashed and orphan temp refs; phase-wide docs check (TMP-02)
 
 ### Phase 35: Root commit and live operations
 
