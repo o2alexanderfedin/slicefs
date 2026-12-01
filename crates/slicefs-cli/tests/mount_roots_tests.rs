@@ -120,6 +120,23 @@ fn sees(fs: &SliceFsFilesystem, name: &str) -> bool {
     matches!(handlers::handle_lookup(fs, 1, name), handlers::EntryResult::Ok(..))
 }
 
+/// The bytes of the file `name` of the root directory, read through the
+/// request handlers in blocks (`None` when the mount has no such file).
+fn read_all(fs: &SliceFsFilesystem, name: &str) -> Option<Vec<u8>> {
+    let ino = match handlers::handle_lookup(fs, 1, name) {
+        handlers::EntryResult::Ok(ino, _) => ino,
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    loop {
+        match handlers::handle_read(fs, ino, out.len() as u64, 65_536) {
+            handlers::DataResult::Ok(block) if block.is_empty() => return Some(out),
+            handlers::DataResult::Ok(block) => out.extend_from_slice(&block),
+            handlers::DataResult::Error(e) => panic!("read {name}: errno {e}"),
+        }
+    }
+}
+
 /// A crash: sync the write log, then stop with no `shutdown`.
 fn crash(started: Started) {
     started.fs.meta().flush_wal().unwrap();
@@ -280,7 +297,7 @@ fn crash_on_b_then_mount_a_replays_onto_b() {
     assert_eq!(file_in(&store, &target_of(&store, &main), "b.bin"), None, "main has no write of dev after its unmount");
 
     let started = start_on(&store, Some("dev"));
-    assert!(sees(&started.fs, "b.bin"), "a later mount of dev shows the write");
+    assert_eq!(read_all(&started.fs, "b.bin").as_deref(), Some(&bytes[..]), "a later mount of dev reads the same 300 KiB");
     unmount(started);
 }
 
@@ -317,6 +334,9 @@ fn crash_matrix() {
         assert!(state.log.is_empty(), "{case}: the log is empty after the start");
         assert_eq!(started.fs.meta().owner(), id_of(mounted), "{case}");
         assert_eq!(sees(&started.fs, &file), mounted == crashed, "{case}: the mount shows the write only when it mounts the crashed ref");
+        if mounted == crashed {
+            assert_eq!(read_all(&started.fs, &file).as_deref(), Some(&bytes[..]), "{case}: the mount reads the write back");
+        }
         let targets: Vec<(RefId, ObjectKey)> = [main, dev].iter().map(|id| (*id, state.registry.get(id).unwrap().target)).collect();
         for ((id, was), (_, now)) in before.iter().zip(&targets) {
             if *id != id_of(crashed) {

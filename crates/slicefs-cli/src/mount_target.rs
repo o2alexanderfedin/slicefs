@@ -92,8 +92,10 @@ pub(crate) fn resolve_target(root: Option<&str>, state: &StoreState, store: &Pat
 }
 
 /// Refuse a mount of `target` while the write log of another ref is
-/// pending: the switch would remove that log. It writes nothing, and `start`
-/// calls it right after [`resolve_target`], before every write.
+/// pending: the switch would remove that log. It writes nothing. `start`
+/// replays and commits a pending log first ([`recover_pending_log`]), so the
+/// log is empty when it calls this guard; it stays as a second line of
+/// defense behind the recovery.
 pub(crate) fn refuse_foreign_log(store: &Path, state: &StoreState, target: &Target) -> Result<(), Box<dyn Error>> {
     let Some(head) = state.head.as_ref() else { return Ok(()) };
     if state.log.is_empty() || target.id == head.owner {
@@ -264,7 +266,8 @@ pub(crate) fn rescue_note(store: &Path, id: &RefId, commit: &ObjectKey, ends: u6
 /// default branch (`check_default`).
 ///
 /// Preconditions: the exclusive store lock `lock` is held, `state` is the scan
-/// made under it, and the write log is empty (`refuse_foreign_log` ran). The
+/// made under it, and the write log is empty (`recover_pending_log` ran and
+/// the start scanned again). The
 /// call comes before the switch and before the mount opens its own chunk
 /// store: `open_offline` opens another one. The ref is one synced `RefPut`;
 /// its target is the head commit, so no closure is walked. The store is

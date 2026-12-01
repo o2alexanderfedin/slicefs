@@ -556,11 +556,14 @@ pub struct Started {
     store_lock: Option<header::StoreLock>,
 }
 
-/// The setup of a mount, from the store load to the commit timer: load the
-/// store, make the file system, replay the write log, and start the
-/// flusher, the online GC, the segment GC and the commit timer. Nothing
-/// here is process-wide (no signal handler, no panic hook), so a test can
-/// run it in the test process, then [`Started::stop`].
+/// The setup of a mount, from the store load to the commit timer: take the
+/// locks and scan the store; replay a write log that a crash left onto its own
+/// owner and commit it (`recover_pending_log`, before the ref is resolved);
+/// resolve the ref to open, keep a head that no ref names, write the switch
+/// record, load the store, make the file system, and start the flusher, the
+/// online GC, the segment GC and the commit timer. Nothing here is
+/// process-wide (no signal handler, no panic hook), so a test can run it in
+/// the test process, then [`Started::stop`].
 ///
 /// `backend` is the FUSE-T backend (macOS).
 pub fn start(
