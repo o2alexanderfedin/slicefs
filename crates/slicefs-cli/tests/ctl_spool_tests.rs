@@ -358,9 +358,8 @@ fn every_changing_command_on_a_mounted_store_gives_the_interim_text() {
     let (dir, store, _main) = seeded();
     let started = mount(&store);
     let before = segment_listing(&store);
-    let cases: [(&str, &str, &[&str]); 7] = [
+    let cases: [(&str, &str, &[&str]); 6] = [
         ("root", "create", &["--name", "x"]),
-        ("root", "set", &["main", "x", "1"]),
         ("root", "unset", &["main", "x"]),
         ("root", "clone", &["main", "--name", "c"]),
         ("root", "delete", &["main"]),
@@ -375,5 +374,98 @@ fn every_changing_command_on_a_mounted_store_gives_the_interim_text() {
         assert_eq!(spool_files(&store), Vec::<String>::new(), "{group} {sub} sent no request");
     }
     assert_eq!(segment_listing(&store), before, "the refused commands wrote nothing");
+    unmount(started);
+}
+
+// ── Registry changes on a mounted store (35-05) ───────────────────────────────
+
+/// Create `name` in the root directory with `bytes`, through the request
+/// handlers.
+fn write_file(fs: &slicefs_cli::filesystem::SliceFsFilesystem, name: &str, bytes: &[u8]) {
+    use slicefs_cli::handlers;
+    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
+        _ => panic!("create {name}"),
+    };
+    assert!(matches!(handlers::handle_write(fs, fh, 0, bytes), handlers::WriteResult::Ok(_)), "write {name}");
+    assert!(matches!(handlers::handle_release(fs, ino, fh), handlers::EmptyResult::Ok), "release {name}");
+}
+
+/// The stdout of a client run that must succeed, with each ID in `ids`
+/// replaced by `<id>`.
+fn ok_masked(run: &Run, ids: &[RefId]) -> String {
+    assert_eq!(run.code, Some(0), "the command failed: {}", run.stderr);
+    ids.iter().fold(run.stdout.clone(), |s, id| s.replace(&id.to_string(), "<id>"))
+}
+
+/// The stderr of a client run that must fail with exit code 1.
+fn refused(run: &Run) -> &str {
+    assert_eq!(run.code, Some(1), "the command must be refused: {} {}", run.stdout, run.stderr);
+    &run.stderr
+}
+
+/// The read-only text of a mount of `store` that holds the tag `id`.
+fn read_only_text(store: &Path, id: &RefId) -> String {
+    format!("{} is mounted read-only (ref {id}, a tag); a read-only mount changes no ref; unmount it, then run the command again", store.display())
+}
+
+/// A mount of the ref that `sel` names.
+fn mount_ref(store: &Path, sel: &str) -> Started {
+    let args = StartArgs { root: Some(sel.to_owned()), ..StartArgs::default() };
+    start(store, &args, None).unwrap_or_else(|e| panic!("start --root {sel}: {e}"))
+}
+
+/// The value of the property `key` of `id` in the registry of the mount.
+fn prop_of(started: &Started, id: &RefId, key: &str) -> Option<String> {
+    started.fs.meta().registry().get(id).and_then(|e| e.props.get(key).cloned())
+}
+
+/// SC3, research F12: on a mounted store `root set` goes to the mount, and
+/// its output is the output of the offline command (the ID masked). After
+/// a commit moved the mounted ref, a second `root set` of it works (no
+/// `OwnerRef`).
+#[test]
+fn set_on_a_mounted_store_goes_to_the_mount() {
+    let (dir, store, main) = seeded();
+    let started = mount(&store);
+    let run = command(dir.path(), "set-on", false, "root", "set", &store, &["main", "color", "blue"]);
+    let online = ok_masked(&run, &[main]);
+    assert_eq!(online, "ref <id>: color set\n");
+    assert_eq!(prop_of(&started, &main, "color").as_deref(), Some("blue"), "the registry of the mount changed");
+    let json_online = ok_masked(&command(dir.path(), "set-on-json", true, "root", "set", &store, &["main", "size", "9"]), &[main]);
+    assert_eq!(spool_files(&store), Vec::<String>::new(), "no spool file stays");
+
+    write_file(&started.fs, "b.txt", b"a change");
+    let commit = command(dir.path(), "commit", false, "root", "commit", &store, &[]);
+    assert_eq!(commit.code, Some(0), "{}", commit.stderr);
+    let head = started.fs.meta().head_commit().unwrap();
+    assert_eq!(commit.stdout.trim_end(), head.to_hex(), "the commit moved main");
+    let run = command(dir.path(), "set-again", false, "root", "set", &store, &["main", "color", "red"]);
+    assert_eq!(ok_masked(&run, &[main]), "ref <id>: color set\n", "no OwnerRef after the commit");
+    let entry = started.fs.meta().registry().get(&main).cloned().unwrap();
+    assert_eq!((entry.target, entry.props.get("color").map(String::as_str)), (head, Some("red")));
+    unmount(started);
+
+    let (dir2, store2, main2) = seeded();
+    let run = command(dir2.path(), "set-off", false, "root", "set", &store2, &["main", "color", "blue"]);
+    assert_eq!(ok_masked(&run, &[main2]), online, "the same output offline");
+    let run = command(dir2.path(), "set-off-json", true, "root", "set", &store2, &["main", "size", "9"]);
+    assert_eq!(ok_masked(&run, &[main2]), json_online, "the same JSON offline");
+}
+
+/// LIVE-02: a tag mount refuses `root set` with the read-only text and
+/// writes nothing.
+#[test]
+fn set_on_a_tag_mount_is_refused() {
+    let (dir, store, _main) = seeded();
+    let tag = command(dir.path(), "tag", false, "root", "clone", &store, &["main", "--kind", "tag", "--name", "v1"]);
+    let v1 = RefId::parse(tag.stdout.trim_end()).unwrap_or_else(|| panic!("a tag ID: {} {}", tag.stdout, tag.stderr));
+    let started = mount_ref(&store, "v1");
+    let before = segment_listing(&store);
+    let registry = started.fs.meta().registry();
+    let run = command(dir.path(), "set", false, "root", "set", &store, &["main", "color", "blue"]);
+    assert!(refused(&run).contains(&read_only_text(&store, &v1)), "{}", run.stderr);
+    assert_eq!(segment_listing(&store), before, "nothing was written");
+    assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
     unmount(started);
 }

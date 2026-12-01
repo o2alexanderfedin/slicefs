@@ -479,8 +479,10 @@ no ref matches "nosuchref"
 ```
 
 `root set`, `root unset`, `root clone`, `root delete`, `pin add` and `pin
-rm` change the store. On a mounted store, and when another command holds the
-store, they stop as `root create` does (see the section on a mounted store).
+rm` change the store. When another command holds the store, they stop as
+`root create` does. On a mounted store, the mount runs `root set`, and the
+other commands stop as `root create` does (see the section on a mounted
+store).
 They commit only when the write log is empty, as `root create` does. `root
 log` and `pin list` change nothing and have no such limit.
 
@@ -545,6 +547,12 @@ properties`.
 
 An error makes no change to the ref (see [What a refused command writes](#what-a-refused-command-writes)).
 
+On a mounted store, the mount runs the command (see the section on a mounted
+store). The output and the error messages are the same. The mount applies
+the change to the ref as its registry has it at the time of the write. So a
+commit of the mounted ref after the check and before the write does not make
+the command fail.
+
 ### Keep a temporary branch
 
 A temp ref ends after its end time: the expiry pass removes it, and the next GC
@@ -576,9 +584,7 @@ The command refuses these changes, and a refused command writes nothing:
 | `set <ref> kind branch` for a branch, a tag or a pin | `ref <id> is a tag: only a temporary branch can change its kind, and only to branch: root set <store> <ref> kind branch` (`a branch` or `a pin` for those kinds) |
 
 A tag or a pin never becomes a branch, so no command makes a read-only ref
-writable. In this release, only a store that is not mounted takes the command,
-as for every `root` command. A temp ref of a mount that runs cannot be promoted
-until a later release.
+writable. On a mounted store, the mount runs the command.
 
 ## `slicefs root unset <store> <ref> <key>`
 
@@ -696,8 +702,7 @@ says so:
 deleted <id>; last commit <hash>; but the GC failed: <reason>
 ```
 
-The store must not be mounted, as for the other commands that change a
-store.
+The store must not be mounted.
 
 ## `slicefs root log <store> <ref>`
 
@@ -1229,10 +1234,12 @@ request server. `root list` and `pin list` then read the store.
 
 ### The commands that run on a mounted store
 
-In this release, `root list`, `pin list` and `root commit` run on a mounted
-store. Each other root and pin command (`root create`, `root set`, `root unset`, `root clone`, `root
-delete`, `pin add` and `pin rm`) stops on a mounted store with this message,
-and writes nothing:
+In this release, `root list`, `pin list`, `root commit` and `root set` run on
+a mounted store. A change of a ref (`root set`) is one synced record before
+the command returns, also under `--wal-strategy no-wal`. Each other root and
+pin command (`root create`, `root unset`, `root clone`, `root delete`, `pin
+add` and `pin rm`) stops on a mounted store with this message, and writes
+nothing:
 
 ```
 <store> is mounted, and <command> does not run on a mounted store yet; unmount the store first
@@ -1242,7 +1249,7 @@ and writes nothing:
 
 A tag or a pin mount changes no ref. On such a mount, a command that runs on
 a mounted store and changes a ref (in this release, `root commit
---snapshot`) stops with this message, and writes nothing:
+--snapshot` and `root set`) stops with this message, and writes nothing:
 
 ```
 <store> is mounted read-only (ref <id>, a <kind>); a read-only mount changes no ref; unmount it, then run the command again
@@ -1269,7 +1276,9 @@ ref has reached its end time, so a `root commit` with no change writes
 nothing. With `--snapshot`, `root commit` makes a ref, so it always runs the
 pass. On a mounted store, the mount runs the pass of `root commit` with the
 same rule (not on a tag or a pin mount), and the command prints the notes of
-the pass on stderr. No other command runs the pass.
+the pass on stderr. The mount also runs the pass of `root set`, as an offline
+command does, and the command prints the notes. No other command runs the
+pass.
 
 `root list`, `root log` and `pin list` never remove a ref. A pin that has
 ended stays in their output, with its end time in the column `EXPIRES`, until

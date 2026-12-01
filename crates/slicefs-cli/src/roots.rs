@@ -25,7 +25,7 @@ use metadata::segment::{scan_store, SegmentError, StoreState};
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::{to_id, NodeReader, StoreIo};
 use metadata::wal::{create_wal, WalConfig};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 
@@ -548,12 +548,93 @@ fn run_create(store: &Path, name: Option<String>, json: bool) -> Result<(), Box<
 // ── root set, root unset ──────────────────────────────────────────────────────
 
 /// One property change in the JSON of `root set` and `root unset`
-/// (`value` is null for an unset).
-#[derive(Serialize)]
-struct PropChanged {
-    id: String,
-    key: String,
-    value: Option<String>,
+/// (`value` is null for an unset). The reply of the mount, too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PropChanged {
+    pub id: String,
+    pub key: String,
+    pub value: Option<String>,
+}
+
+/// Send `op` to the mount of `store`, print the notes of the reply on
+/// stderr, and return the reply.
+fn ask(store: &Path, op: crate::ctl::Op) -> Result<crate::ctl::Reply, Box<dyn Error>> {
+    let (reply, notes) = crate::ctl::send(store, op)?;
+    for note in notes {
+        eprintln!("{note}");
+    }
+    Ok(reply)
+}
+
+/// The key rules of `root set` on `entry` (see [`run_set`]), then the
+/// validate of the changed entry.
+fn apply_set(entry: &mut RefEntry, key: &str, value: Option<&str>) -> Result<(), String> {
+    match key {
+        "name" => {
+            let v = value.ok_or("the property name needs a value: root set <store> <ref> name <new name>")?;
+            validate_name(v).map_err(|e| format!("the name {} is refused: {e}", printable(v)))?;
+            entry.props.insert(key.to_owned(), v.to_owned());
+        }
+        PROP_DEFAULT => {
+            if value.is_some() {
+                return Err("the property default takes no value: root set <store> <ref> default".into());
+            }
+            if entry.kind != RefKind::Branch {
+                return Err(format!("ref {} is a {}: only a branch can be the default branch", entry.id, entry.kind.name()));
+            }
+            entry.props.insert(key.to_owned(), "1".to_owned());
+        }
+        // `kind` is the kind of the ref, not a property. Only a temp ref can
+        // change it, and only to a branch (the promote). The one `RefPut`
+        // changes the kind and removes the end time, so the ref never has the
+        // kind of a branch with a TTL. Without this arm the key would be
+        // stored as a free property.
+        "kind" => {
+            let v = value.ok_or("the property kind needs a value: root set <store> <ref> kind branch")?;
+            if v != "branch" || entry.kind != RefKind::Temp {
+                return Err(format!(
+                    "ref {} is a {}: only a temporary branch can change its kind, and only to branch: root set <store> <ref> kind branch",
+                    entry.id,
+                    entry.kind.name()
+                ));
+            }
+            entry.kind = RefKind::Branch;
+            entry.props.remove(PROP_EXPIRES);
+        }
+        PROP_EXPIRES => {
+            return Err("the property expires is not set with root set: use pin add --ttl to make a pin that ends, and root unset <store> <ref> expires to remove an end time".into());
+        }
+        _ => {
+            if key.is_empty() || key.len() > MAX_PROP_KEY {
+                return Err(format!("a property key must be 1 to {MAX_PROP_KEY} bytes, this one is {} bytes", key.len()));
+            }
+            let v = value.ok_or_else(|| format!("the property {} needs a value: root set <store> <ref> {} <value>", printable(key), printable(key)))?;
+            if v.len() > MAX_PROP_VALUE {
+                return Err(format!("a property value must be at most {MAX_PROP_VALUE} bytes, this one is {} bytes", v.len()));
+            }
+            entry.props.insert(key.to_owned(), v.to_owned());
+        }
+    }
+    entry.validate().map_err(|e| format!("ref {}: the change is refused: {e}", entry.id))
+}
+
+/// The `decide` of `root set`, offline and on the mount: the ref that `sel`
+/// names, after the key rules ran on a copy of it (a refusal writes
+/// nothing).
+pub(crate) fn decide_set(view: &View, sel: &str, key: &str, value: Option<&str>) -> Result<RefId, Box<dyn Error>> {
+    let entry = view.registry.resolve(sel, |_| true)?;
+    apply_set(&mut entry.clone(), key, value)?;
+    Ok(entry.id)
+}
+
+/// The `act` of `root set`, offline and on the mount: the key rules on the
+/// entry of the registry at the write ([`DictMetadataStore::update_ref`],
+/// research F12), one synced `RefPut`.
+pub(crate) fn act_set(meta: &DictMetadataStore, id: RefId, key: &str, value: Option<&str>) -> Result<PropChanged, Box<dyn Error>> {
+    let entry = meta.update_ref(&id, |e| apply_set(e, key, value))?;
+    // The kind is not in `props`: the JSON value of a promote is the new kind.
+    let shown = if key == "kind" { Some(entry.kind.name().to_owned()) } else { entry.props.get(key).cloned() };
+    Ok(PropChanged { id: entry.id.to_string(), key: key.to_owned(), value: shown })
 }
 
 /// ROOT-03: set one property of the ref that `sel` names, with one synced
@@ -563,77 +644,24 @@ struct PropChanged {
 /// takes it from the old default); `expires` is not set here (`pin add
 /// --ttl` writes it); `kind branch` makes a temporary branch a branch and
 /// removes its end time (TMP-03); any other key is free text within the
-/// registry limits.
+/// registry limits. On a mounted store the mount runs it (`ctl::Op::Set`).
 fn run_set(store: &Path, sel: &str, key: &str, value: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
-    let crate::ctl::Mode::Offline(lock) = crate::ctl::mode(store)? else {
-        return Err(crate::ctl::not_online_yet(store, "root set"));
+    let changed = match crate::ctl::mode(store)? {
+        crate::ctl::Mode::Offline(lock) => {
+            run_locked(store, &lock, |view| decide_set(view, sel, key, value), |off, id| act_set(&off.meta, id, key, value))?
+        }
+        crate::ctl::Mode::Online => {
+            let op = crate::ctl::Op::Set { sel: sel.to_owned(), key: key.to_owned(), value: value.map(str::to_owned) };
+            let crate::ctl::Reply::PropChanged(changed) = ask(store, op)? else {
+                return Err("the mount gave a reply that is not a property change".into());
+            };
+            changed
+        }
     };
-    let entry = run_locked(
-        store,
-        &lock,
-        |view| {
-            let mut entry = view.registry.resolve(sel, |_| true)?.clone();
-            match key {
-                "name" => {
-                    let v = value.ok_or("the property name needs a value: root set <store> <ref> name <new name>")?;
-                    validate_name(v).map_err(|e| format!("the name {} is refused: {e}", printable(v)))?;
-                    entry.props.insert(key.to_owned(), v.to_owned());
-                }
-                PROP_DEFAULT => {
-                    if value.is_some() {
-                        return Err("the property default takes no value: root set <store> <ref> default".into());
-                    }
-                    if entry.kind != RefKind::Branch {
-                        return Err(format!("ref {} is a {}: only a branch can be the default branch", entry.id, entry.kind.name()).into());
-                    }
-                    entry.props.insert(key.to_owned(), "1".to_owned());
-                }
-                // `kind` is the kind of the ref, not a property. Only a temp
-                // ref can change it, and only to a branch (the promote). The
-                // one `RefPut` changes the kind and removes the end time, so
-                // the ref never has the kind of a branch with a TTL. Without
-                // this arm the key would be stored as a free property.
-                "kind" => {
-                    let v = value.ok_or("the property kind needs a value: root set <store> <ref> kind branch")?;
-                    if v != "branch" || entry.kind != RefKind::Temp {
-                        return Err(format!(
-                            "ref {} is a {}: only a temporary branch can change its kind, and only to branch: root set <store> <ref> kind branch",
-                            entry.id,
-                            entry.kind.name()
-                        )
-                        .into());
-                    }
-                    entry.kind = RefKind::Branch;
-                    entry.props.remove(PROP_EXPIRES);
-                }
-                PROP_EXPIRES => {
-                    return Err("the property expires is not set with root set: use pin add --ttl to make a pin that ends, and root unset <store> <ref> expires to remove an end time".into());
-                }
-                _ => {
-                    if key.is_empty() || key.len() > MAX_PROP_KEY {
-                        return Err(format!("a property key must be 1 to {MAX_PROP_KEY} bytes, this one is {} bytes", key.len()).into());
-                    }
-                    let v = value.ok_or_else(|| format!("the property {} needs a value: root set <store> <ref> {} <value>", printable(key), printable(key)))?;
-                    if v.len() > MAX_PROP_VALUE {
-                        return Err(format!("a property value must be at most {MAX_PROP_VALUE} bytes, this one is {} bytes", v.len()).into());
-                    }
-                    entry.props.insert(key.to_owned(), v.to_owned());
-                }
-            }
-            entry.validate().map_err(|e| format!("ref {}: the change is refused: {e}", entry.id))?;
-            Ok(entry)
-        },
-        |off, entry| {
-            off.meta.put_ref(entry.clone())?;
-            Ok(entry)
-        },
-    )?;
-    // The kind is not in `props`: the JSON value of a promote is the new kind.
-    let shown = if key == "kind" { Some(entry.kind.name().to_owned()) } else { entry.props.get(key).cloned() };
     if json {
-        print_line(format_args!("{}", serde_json::to_string(&PropChanged { id: entry.id.to_string(), key: key.to_owned(), value: shown })?))?;
+        print_line(format_args!("{}", serde_json::to_string(&changed)?))?;
     } else {
-        print_line(format_args!("ref {}: {} set", entry.id, printable(key)))?;
+        print_line(format_args!("ref {}: {} set", changed.id, printable(&changed.key)))?;
     }
     Ok(())
 }

@@ -351,8 +351,8 @@ pub enum RootCmd {
     /// and takes the property from the old default. `expires` is written by
     /// `pin add --ttl`; remove it with `unset`. `kind branch` keeps a
     /// temporary branch: it becomes a branch and loses its end time (no other
-    /// kind change is allowed). Any other key takes a value of free text. The
-    /// store must not be mounted.
+    /// kind change is allowed). Any other key takes a value of free text. On
+    /// a mounted store, the mount runs the command.
     Set {
         /// Path to the SliceFS block store directory.
         store: PathBuf,

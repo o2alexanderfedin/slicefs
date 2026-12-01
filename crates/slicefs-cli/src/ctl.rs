@@ -44,6 +44,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metadata::registry::RefId;
+use metadata::store::DictMetadataStore;
 use serde::{Deserialize, Serialize};
 use slicefs_traits::key::ObjectKey;
 
@@ -88,6 +89,8 @@ pub(crate) enum Op {
     /// mounted ref) with `message`; with `snapshot`, a tag named `name` at
     /// the commit, in the same request.
     Commit { sel: Option<String>, message: Option<String>, snapshot: bool, name: Option<String> },
+    /// `root set`: set the property `key` of the ref that `sel` names.
+    Set { sel: String, key: String, value: Option<String> },
 }
 
 /// The answer to an [`Op`].
@@ -99,6 +102,8 @@ pub(crate) enum Reply {
     /// The result of [`Op::Commit`]: the fields of the JSON line of `root
     /// commit` (the ref ID, the hash, a new commit object, the tag ID).
     Committed { r#ref: String, commit: String, new: bool, tag: Option<String> },
+    /// The result of [`Op::Set`]: the JSON line of the command.
+    PropChanged(crate::roots::PropChanged),
 }
 
 /// The result of a request.
@@ -208,7 +213,58 @@ fn handle(fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String
             let r = commit(fs, store, sel.as_deref(), message, snapshot, name.as_deref(), &mut notes);
             (r.map_err(|e| e.to_string()), notes)
         }
+        Op::Set { sel, key, value } => {
+            let mut notes = Vec::new();
+            let r = change(
+                fs,
+                store,
+                &mut notes,
+                |view| crate::roots::decide_set(view, &sel, &key, value.as_deref()),
+                |meta, id| crate::roots::act_set(meta, id, &key, value.as_deref()),
+            );
+            (r.map(Reply::PropChanged).map_err(|e| e.to_string()), notes)
+        }
     }
+}
+
+/// The one driver of a registry change on the mount (research Pattern 3),
+/// with the shape of the offline driver `roots::run_locked`:
+///
+/// 1. a tag or a pin mount: the read-only refusal, and nothing is written;
+/// 2. the clock, once for the command;
+/// 3. `decide` on the registry of the mount (a refusal returns before any
+///    write). The write log of the mount is live, not the log of a crash, so
+///    the view has `log_is_empty` true;
+/// 4. the expiry pass, with its notes in `notes` before any error (they go
+///    with the reply and with an error, research F10). When it removed refs,
+///    `decide` again on the registry that is left: a refusal then returns
+///    the error, and the removals stay, as offline;
+/// 5. `act` on the store of the mount. Each change is one synced record
+///    before the reply, under every `--wal-strategy`; the mount commits on
+///    its own schedule.
+fn change<D, T>(
+    fs: &SliceFsFilesystem,
+    store: &Path,
+    notes: &mut Vec<String>,
+    decide: impl Fn(&crate::roots::View) -> Result<D, Box<dyn Error>>,
+    act: impl FnOnce(&DictMetadataStore, D) -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
+    if fs.is_read_only() {
+        return Err(read_only_refusal(fs, store));
+    }
+    let now = crate::roots::Now::read();
+    let decide_now = || {
+        let registry = fs.meta().registry();
+        decide(&crate::roots::View { registry: &registry, owner: fs.meta().owner(), log_is_empty: true, now })
+    };
+    let mut decided = decide_now()?;
+    let pass = expiry::run_pass(fs.meta(), store, now.secs);
+    notes.extend_from_slice(expiry::notes(&pass));
+    let report = pass.map_err(|failed| failed.error)?;
+    if !report.removed.is_empty() {
+        decided = decide_now()?;
+    }
+    act(fs.meta(), decided)
 }
 
 /// The reply of a commit request that meets a mount after the start of its
