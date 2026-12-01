@@ -204,7 +204,8 @@ and a head that a ref names gets none either.
 A mount that is refused makes no such branch. One case is the exception: a
 temp mount keeps the head first and then checks its commit (see the section on
 temporary branches). When that check refuses the mount, the branch of the head
-stays and ends after its 24 hours.
+stays and ends after its 24 hours (or has no end time when the clock is behind,
+see above).
 
 ## Temporary branches
 
@@ -233,8 +234,8 @@ makes a new ref of kind `temp` at the commit and mounts that ref.
   the writes and the commits of the mount move only the temp ref. The commit
   `<hash>` and all branches do not change.
 - If the head belongs to no ref, the mount first keeps the head as another
-  temporary branch with an end time (see the section on a head that no ref
-  names).
+  temporary branch with an end time, or with no end time when the clock is
+  behind (see the section on a head that no ref names).
 
 `--commit` needs `--temp`, and `--temp` needs `--commit`. `--commit` cannot go
 with `--root`. The command line refuses these mixes before the mount starts.
@@ -543,8 +544,9 @@ A temp ref ends after its end time: the expiry pass removes it, and the next GC
 frees the data that only it holds. A mount makes such a ref when it keeps a head
 that no ref names (see the section on a mount of a ref). The temp ref of a temp
 mount has no end time while it is mounted. When that mount does not end
-cleanly, the next writable mount gives the ref an end time (see [The end time of
-a temp ref that a mount left](#the-end-time-of-a-temp-ref-that-a-mount-left)).
+cleanly, the next writable mount with a clock that is not behind gives the ref
+an end time (see [The end time of a temp ref that a mount
+left](#the-end-time-of-a-temp-ref-that-a-mount-left)).
 To keep a temp ref as a branch, run:
 
 ```

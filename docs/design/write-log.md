@@ -115,8 +115,8 @@ switch record then names the temp ref as the owner, so the log of the mount
 belongs to it. No GC runs at that time: the mount holds the exclusive store
 lock, and its online GC thread starts last. A crash after the `RefPut` and
 before the switch leaves a temp ref with no owner and no end time. The sweep at
-the next writable mount start gives it one (step 9 of "The order of a mount
-start").
+the next writable mount start with a clock that is not behind gives it one (step
+9 of "The order of a mount start").
 
 At the stop of a temp mount, `Started::stop` calls `finish_temp` after it drops
 the file system and before it releases the root lock and the store lock. When
@@ -129,7 +129,8 @@ branch, and its registry checkpoint leaves the temp ref out. It does not use
 `del_ref`, which refuses the owner ref. A detach (owner NIL) would leave a head
 that no ref names, and the next mount would keep it as a new temp ref. In all
 other cases the temp ref stays, and the next mount replays its log onto it and
-commits. Then the sweep of the next writable mount start gives it an end time.
+commits. Then the sweep of the next writable mount start with a clock that is
+not behind gives it an end time.
 The mount process prints `temp branch <id> removed; final commit <hash>` (one JSON
 line with `--json`). The tests in `temp_branch_tests.rs` are
 `temp_mount_cleans_up`, `a_temp_mount_with_no_write_cleans_up`,
