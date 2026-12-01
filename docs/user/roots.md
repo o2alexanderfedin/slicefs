@@ -46,7 +46,12 @@ ambiguous; it matches:`, and one line for each candidate (see the section on the
 `<ref>` argument). Use the ID of the ref to mount it. A refused mount writes
 nothing. One case is the exception: a write log that a crash left is replayed
 first (see the section on the write log of a mount), also when the mount is
-refused after that.
+refused after that. The replay also records `--hash` in the store header, so
+that the replayed data uses the hash of the mount. So a refused mount with
+`--hash` and a write log can change the hash of the store. On a damaged store,
+a refusal can also come after the record of `--hash`. An example is a commit of
+the ref that the mount cannot read, with the text `the commit <hash> of ref
+<id> cannot be read: <error>`.
 
 Without `--root`, the mount opens the default branch. A store that has no refs
 mounts its head, as before. A store that has refs and no default branch is
@@ -144,6 +149,16 @@ write log replay failed: <error>
 commit after replay failed: <error>
 ```
 
+If the sync of the write log fails after the commit, the mount stops with this
+message:
+
+```
+sync after replay failed: <error>
+```
+
+The replayed state can then already be committed, and the log can already be
+cut.
+
 A mount that starts after a crash always does this first. A mount with a bad
 `--root` still replays the log before it reports the error.
 
@@ -155,8 +170,8 @@ ref. A GC frees a commit that no ref names and that is not the head. A mount
 that opens another ref leaves the head, so the next GC would free the old state.
 
 So the mount keeps it. Before it opens the ref, the mount makes a temporary
-branch at the head commit. The branch ends in 24 hours. The mount prints one
-note on stderr:
+branch at the head commit. The branch ends in 24 hours (a clock that is behind
+gives no end time, see below). The mount prints one note on stderr:
 
 ```
 note: the head commit <hash> was named by no ref; it is kept as temporary branch <id> until <end time>; keep it with: slicefs root set <store> <id> kind branch
@@ -169,13 +184,28 @@ removes the branch after the end time, and the next GC frees the state. Until
 then, `slicefs root list <store> --kind temp` shows the branch and `gc` keeps
 the state. After the command of the note, `slicefs mount --root <id>` mounts it.
 
+When the clock of the mount is behind the newest time that the store has seen
+(see [When the clock is behind](#when-the-clock-is-behind)), the branch gets no
+end time. An end time from that clock can already be over when the clock is
+correct again, and the first expiry pass after that would then remove the
+branch at once. The note then has this form:
+
+```
+note: the head commit <hash> was named by no ref; it is kept as temporary branch <id> with no end time, because the clock is behind; the next writable mount with a clock that is not behind gives it an end time 24 h after its start; keep it with: slicefs root set <store> <id> kind branch
+```
+
+The branch stays until a writable mount with a clock that is not behind gives
+it an end time of 24 h after its start (see [The end time of a temp ref that a
+mount left](#the-end-time-of-a-temp-ref-that-a-mount-left)).
+
 A store that has no refs gets no such branch. A mount of a store that has refs
 and a head that a ref names gets none either.
 
 A mount that is refused makes no such branch. One case is the exception: a
 temp mount keeps the head first and then checks its commit (see the section on
 temporary branches). When that check refuses the mount, the branch of the head
-stays and ends after its 24 hours.
+stays and ends after its 24 hours (or has no end time when the clock is behind,
+see above).
 
 ## Temporary branches
 
@@ -204,8 +234,8 @@ makes a new ref of kind `temp` at the commit and mounts that ref.
   the writes and the commits of the mount move only the temp ref. The commit
   `<hash>` and all branches do not change.
 - If the head belongs to no ref, the mount first keeps the head as another
-  temporary branch with an end time (see the section on a head that no ref
-  names).
+  temporary branch with an end time, or with no end time when the clock is
+  behind (see the section on a head that no ref names).
 
 `--commit` needs `--temp`, and `--temp` needs `--commit`. `--commit` cannot go
 with `--root`. The command line refuses these mixes before the mount starts.
@@ -280,22 +310,28 @@ file, or the final commit is lost.
 
 When the file system of the mount did not end cleanly, the mount keeps the temp
 ref. This occurs when the FUSE session ends with no final commit (for example,
-when the mount itself fails), or when a step of the removal fails. The mount
-then prints this note on stderr in place of the line on stdout:
+when the mount itself fails), when the final commit fails (for example, when
+the disk is full), or when a step of the removal fails. The mount then prints
+this note on stderr in place of the line on stdout:
 
 ```
 note: temporary branch <id> was kept: <cause>; the next mount replays a write log that it left; the next writable mount gives the branch an end time 24 h after its start; keep the branch with: slicefs root set <store> <id> kind branch
 ```
 
 `<cause>` tells why. For example, it is `the mount did not end cleanly` when
-the file system did not shut down. A crash (`kill -9`, a power loss, a second
+the file system did not shut down, and `the final commit failed` when the file
+system shut down but its last commit failed. In the second case, the head does
+not hold the last writes of the mount. With `--wal-strategy no-wal`, and with
+`flush-on-fsync` or `periodic` when the log buffer was not written out, these
+writes are lost. The process still exits with status 0. A crash (`kill -9`, a power loss, a second
 signal, or an abort of the mount process) keeps the temp ref too, with no note.
 
 A kept temp ref stays the owner of the head. The next mount replays its write
 log onto it and commits it, then opens the ref that was asked for (see the
 section on the write log of a mount). The next writable mount gives the kept
 temp ref an end time of 24 h after its start, and the expiry pass removes the
-ref after that time (see the next section). To keep it, run `slicefs root set
+ref after that time (see the next section). A mount whose clock is behind gives
+no end time; the next writable mount with a clock that is not behind gives it. To keep it, run `slicefs root set
 <store> <id> kind branch`, also before the next mount. To remove it before its
 end time, run `slicefs root delete <store> <id>` after the next mount.
 
@@ -330,6 +366,14 @@ The mount start does not change these refs:
 - A temp ref whose lock (`roots/<id>.lock`) a process holds.
 - A temp ref that has an end time, or a bad `expires` value.
 - A branch, a tag or a pin.
+
+A writable mount whose clock is behind the newest time that the store has seen
+gives no end times: the expiry pass prints its note (see [When the clock is
+behind](#when-the-clock-is-behind)), and the mount does not do this step. An end
+time from that clock can already be over when the clock is correct again. The
+refs keep no end time, and the first writable mount with a clock that is not
+behind gives each of them an end time of 24 h after its start. So a clock that
+is behind does not make the 24 h shorter.
 
 A read-only mount (a tag, a pin, or a store with an unknown `ro_compat` feature
 flag) gives no end times. Offline `gc`, `root` and `pin` commands give no end
@@ -500,8 +544,9 @@ A temp ref ends after its end time: the expiry pass removes it, and the next GC
 frees the data that only it holds. A mount makes such a ref when it keeps a head
 that no ref names (see the section on a mount of a ref). The temp ref of a temp
 mount has no end time while it is mounted. When that mount does not end
-cleanly, the next writable mount gives the ref an end time (see [The end time of
-a temp ref that a mount left](#the-end-time-of-a-temp-ref-that-a-mount-left)).
+cleanly, the next writable mount with a clock that is not behind gives the ref
+an end time (see [The end time of a temp ref that a mount
+left](#the-end-time-of-a-temp-ref-that-a-mount-left)).
 To keep a temp ref as a branch, run:
 
 ```
@@ -957,8 +1002,9 @@ holds the lock of its own ref, and the pass skips that ref.
 After the pass, a writable mount gives an end time of 24 h to each temp ref
 that has none, that it does not open, and whose lock no process holds. It uses
 the time of the pass. A temp ref with an end time and a held temp ref do not
-change, and a read-only mount does not do this step (see [The end time of a temp
-ref that a mount left](#the-end-time-of-a-temp-ref-that-a-mount-left)).
+change. A read-only mount, and a writable mount whose clock is behind, do not do
+this step (see [The end time of a temp ref that a mount
+left](#the-end-time-of-a-temp-ref-that-a-mount-left)).
 
 An offline `slicefs gc` runs the pass after it has the store lock and before
 it takes the roots of the GC. So the GC frees in the same run the objects that
@@ -1033,6 +1079,12 @@ mount start and `gc`). The refs that have ended are removed by the first command
 after the clock reaches the highest time. A pass at the highest time itself
 is not behind.
 
+A writable mount whose clock is behind also gives no end time to a temp ref:
+not to a temp ref that a mount left, and not to the temporary branch that keeps
+a head that no ref names. The first writable mount with a clock that is not
+behind gives them an end time of 24 h after its start (see [The end time of a
+temp ref that a mount left](#the-end-time-of-a-temp-ref-that-a-mount-left)).
+
 The check does not find a clock that was set forward before the first pass:
 a pass at that time removes every ref that has ended until then.
 
@@ -1085,9 +1137,9 @@ log of a mount). Two commands need one mount first, to replay the log: `root del
 the head. `root list`, `root log` and `pin list` read the last committed state.
 
 After a crash of a temp mount, the next mount replays the log onto the temp ref
-and commits it. The next writable mount then gives the temp ref an end time of
-24 h after its start (see [The end time of a temp ref that a mount
-left](#the-end-time-of-a-temp-ref-that-a-mount-left)).
+and commits it. The next writable mount with a clock that is not behind then
+gives the temp ref an end time of 24 h after its start (see [The end time of a
+temp ref that a mount left](#the-end-time-of-a-temp-ref-that-a-mount-left)).
 
 ## Exit status
 

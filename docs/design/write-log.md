@@ -101,7 +101,11 @@ owner is NIL, the registry is not empty and no ref has the head commit as its
 target), `rescue_detached_head` first keeps it as a temp ref with an end time of
 24 hours. It runs after the check of the log and before the switch, and the
 switch record holds the registry with the new ref. A store with no refs gets no
-such ref.
+such ref. When the clock is behind the high-water time of the registry (the
+same test as the expiry pass), the rescue ref gets no `expires`: an end time
+from that clock can already be over when the clock is correct again. The ref is
+not the owner after the switch and no process holds its lock, so the sweep of a
+later start with a clock that is not behind gives it its end time (step 9).
 
 `mount --commit <hash> --temp` (TMP-01) opens a new temp ref. `make_temp_ref`
 makes it after the rescue and before the switch: one `put_ref` (protocol C
@@ -111,24 +115,30 @@ switch record then names the temp ref as the owner, so the log of the mount
 belongs to it. No GC runs at that time: the mount holds the exclusive store
 lock, and its online GC thread starts last. A crash after the `RefPut` and
 before the switch leaves a temp ref with no owner and no end time. The sweep at
-the next writable mount start gives it one (step 9 of "The order of a mount
-start").
+the next writable mount start with a clock that is not behind gives it one (step
+9 of "The order of a mount start").
 
 At the stop of a temp mount, `Started::stop` calls `finish_temp` after it drops
 the file system and before it releases the root lock and the store lock. When
-the file system was shut down (a clean unmount: `destroy` made the final commit,
-shut down the write log and closed the chunk store), the scan shows no write
+the file system was shut down and its final commit worked (a clean unmount:
+`destroy` made the final commit, shut down the write log and closed the chunk
+store; `final_commit_ok` keeps the result of that commit), the scan shows no write
 log, and the head is the temp ref at the final commit, `finish_temp` writes one
 switch `RootUpdate` with `write_switch_segment`. Its owner is the default
 branch, and its registry checkpoint leaves the temp ref out. It does not use
 `del_ref`, which refuses the owner ref. A detach (owner NIL) would leave a head
 that no ref names, and the next mount would keep it as a new temp ref. In all
 other cases the temp ref stays, and the next mount replays its log onto it and
-commits. Then the sweep of the next writable mount start gives it an end time.
+commits. Then the sweep of the next writable mount start with a clock that is
+not behind gives it an end time.
 The mount process prints `temp branch <id> removed; final commit <hash>` (one JSON
 line with `--json`). The tests in `temp_branch_tests.rs` are
-`temp_mount_cleans_up`, `a_temp_mount_with_no_write_cleans_up` and
-`a_temp_mount_that_did_not_shut_down_keeps_its_ref`.
+`temp_mount_cleans_up`, `a_temp_mount_with_no_write_cleans_up`,
+`a_temp_mount_that_did_not_shut_down_keeps_its_ref` and
+`a_failed_final_commit_keeps_the_temp_ref`. The last one shows why the shutdown
+flag alone is not enough: under `no-wal` a failed final commit leaves no write
+log, and the head is still the temp ref at its last commit that worked, so the
+scan and the head check pass.
 
 ## Replay
 
@@ -172,7 +182,14 @@ the mount chooses its ref. The steps of `start`, in order:
    temp ref of a crashed mount gets its end time after step 2 committed its
    log onto it. The end time is not set when the temp ref is made: a mount
    that runs longer than 24 h and then crashes would find that time over, and
-   the pass would remove the ref with its committed writes.
+   the pass would remove the ref with its committed writes. When the pass
+   reports `clock_behind`, the sweep does not run: an end time from a clock
+   that is behind can already be over when the clock is correct again (for
+   example a device with no RTC that mounts before NTP sets its clock). The
+   refs keep no `expires`, and the sweep of a later start with a clock that is
+   not behind gives the full 24 h. `max(now, high_water)` is not a correct
+   base: the high-water time is the last time the store was used, not the real
+   time.
 
 A crash at each step leaves a store that the next start handles. Before step 2
 ends, the log is intact and the next start replays it again. After the commit of
@@ -190,7 +207,9 @@ and `a_tag_mount_replays_a_crash_log_first`. The temp cases are in
 `a_temp_mount_of_a_detached_head_keeps_the_rescue_ref`. The sweep cases are
 `crashed_temp_is_replayed_then_gets_a_ttl`, `orphan_temp_gets_a_ttl`,
 `the_sweep_leaves_held_and_timed_refs`, `ended_temp_is_reaped_unless_held` and
-`a_crashed_temp_can_be_promoted_before_the_next_mount`.
+`a_crashed_temp_can_be_promoted_before_the_next_mount`. The cases of a clock
+that is behind are `a_clock_behind_gives_no_end_time_to_a_left_temp_ref` and
+`a_clock_behind_gives_the_rescue_ref_no_end_time`.
 
 ## fsync and group sync
 

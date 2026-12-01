@@ -1274,6 +1274,10 @@ pub struct SliceFsFilesystem {
     /// Set at the start of `shutdown()`, never cleared: a timed commit
     /// that gets the gate later does no commit (`commit_unless_shut_down`).
     shut_down: AtomicBool,
+    /// The result of the final commit of the last `shutdown()` (WR-01): true
+    /// only when `test_destroy` committed. The stop of a temp mount reads it
+    /// as the clean-unmount flag.
+    final_commit_ok: AtomicBool,
     /// Threads that wait for the exclusive commit gate now (a test hook;
     /// see `ExclusiveWait`).
     gate_xwaiters: raw::atomic::AtomicUsize,
@@ -1340,6 +1344,7 @@ impl SliceFsFilesystem {
             store_busy_retries: AtomicU64::new(0),
             flush_ctl: Arc::new(FlushCtl::new()),
             shut_down: AtomicBool::new(false),
+            final_commit_ok: AtomicBool::new(false),
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
             flusher_thread: sync::Mutex::new(Rank::Short, None),
             gc_roots_at: sync::Mutex::new(Rank::Short, None),
@@ -3819,17 +3824,26 @@ impl SliceFsFilesystem {
     /// marks the file system as shut down, so a timed commit that waits
     /// for the gate now does no commit after the destroy work (see
     /// `commit_timer::commit_unless_shut_down`). Returns the result of
-    /// `test_destroy` (true if the commit succeeded).
+    /// `test_destroy` (true if the commit succeeded), and keeps it for
+    /// [`Self::final_commit_ok`].
     pub fn shutdown(&self) -> bool {
         self.shut_down.store(true, Ordering::SeqCst);
         self.stop_flusher();
         let _op = self.gate_shared();
-        self.test_destroy()
+        let ok = self.test_destroy();
+        self.final_commit_ok.store(ok, Ordering::SeqCst);
+        ok
     }
 
     /// True after `shutdown()` started.
     pub fn is_shut_down(&self) -> bool {
         self.shut_down.load(Ordering::SeqCst)
+    }
+
+    /// True when the final commit of `shutdown()` worked. False before a
+    /// shutdown and after a shutdown whose commit failed (WR-01).
+    pub fn final_commit_ok(&self) -> bool {
+        self.final_commit_ok.load(Ordering::SeqCst)
     }
 
     /// The flush control block.

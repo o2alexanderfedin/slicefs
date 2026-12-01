@@ -910,10 +910,15 @@ pub fn start(
         // is the owner, so it is skipped; each removal is one synced record,
         // and the next commit folds them. Then the sweep (TMP-02), with the
         // same time: each temp ref that no mount owns and that has no end time
-        // gets one, 24 h from now.
+        // gets one, 24 h from now. Not when the clock is behind the high-water
+        // time (CR-01): an end time from that clock can already be over when
+        // the clock is correct again. The refs keep no end time until a start
+        // with a clock that is not behind.
         let now = crate::roots::Now::read().secs;
-        crate::expiry::run_pass(fs.meta(), store_path, now).map_err(|e| format!("expiry at mount start failed: {e}"))?;
-        crate::mount_target::sweep_temp_refs(fs.meta(), store_path, now).map_err(|e| format!("the end time of a temporary branch at mount start failed: {e}"))?;
+        let pass = crate::expiry::run_pass(fs.meta(), store_path, now).map_err(|e| format!("expiry at mount start failed: {e}"))?;
+        if !pass.clock_behind {
+            crate::mount_target::sweep_temp_refs(fs.meta(), store_path, now).map_err(|e| format!("the end time of a temporary branch at mount start failed: {e}"))?;
+        }
     }
     let fs = Arc::new(fs);
 
@@ -972,7 +977,8 @@ impl Started {
     /// lock, so no other mount or offline command starts before all of this
     /// ended. Run it after the FUSE session ended (`destroy` ran), also when
     /// the mount failed. A stop with no shutdown of the file system before it
-    /// is a crash: a temp ref then stays.
+    /// is a crash, and a shutdown whose final commit failed is not clean: a
+    /// temp ref then stays.
     pub fn stop(self) -> StopReport {
         let Started {
             fs,
@@ -1003,13 +1009,15 @@ impl Started {
         if let Some(h) = commit_timer {
             let _ = h.join();
         }
-        // Read before the drop: a clean unmount set the flag, and the head
-        // commit moves only on a commit that worked.
+        // Read before the drop: a clean unmount set the flag and made the
+        // final commit, and the head commit moves only on a commit that
+        // worked. A shutdown whose final commit failed is not clean (WR-01).
         let shut_down = fs.is_shut_down();
+        let committed = fs.final_commit_ok();
         let final_commit = fs.meta().head_commit();
         drop(fs);
         // The temp ref ends while the store lock is still held.
-        let temp = temp.map(|id| crate::mount_target::finish_temp(&store, id, shut_down, final_commit));
+        let temp = temp.map(|id| crate::mount_target::finish_temp(&store, id, shut_down, committed, final_commit));
         // The ref lock goes right after the file system; mount.lock and the
         // store lock go last.
         match root_lock {
