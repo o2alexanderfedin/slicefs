@@ -123,7 +123,7 @@ completed: 2026-12-01
 ## Accomplishments
 
 - `ctl_spool_tests.rs`:
-  - `matrix(Phase)`: before the GC, `main` moves off `h_raw` (a write and `root commit`), then the clone `c1` and the pin `p1`; the test asserts that no ref names `h_raw`. The GC parks in the mark slot or the sweep slot of `gc_online_paced`. Then 13 commands, each with its own 10 s deadline and its tag in each failure message: `root list`, `pin list`, `root create --name g1` (branch A: works), `root set main color blue`, `root unset main color`, `root clone main --name g2`, `root delete c1`, a write and `root commit -m during`, `root commit --snapshot --name g3`, `pin add --ref main --name g4`, `pin add <h_raw>` (refused with the `GcRunning` text), `pin rm p1`. The GC is released at the drop of `go` and joined. Then the registry checks (main at the new commit, the property gone, `c1` and `p1` gone, `g2` at the commit before the GC, `g3` and `g4` at the new commit), every object of g1 to g4 reads after the GC and after one more, a clean unmount, and `slicefs scrub` exits 0.
+  - `matrix(Phase)`: before the GC, `main` moves off `h_raw` (a write and `root commit`), then the clone `c1` and the pin `p1`; the test asserts that no ref names `h_raw`. The GC parks in the mark slot or the sweep slot of `gc_online_paced`. Then 12 commands, each with its own 10 s deadline and its tag in each failure message: `root list`, `pin list`, `root create --name g1` (branch A: works), `root set main color blue`, `root unset main color`, `root clone main --name g2`, `root delete c1`, a write and `root commit -m during`, `root commit --snapshot --name g3`, `pin add --ref main --name g4`, `pin add <h_raw>` (refused with the `GcRunning` text), `pin rm p1`. The GC is released at the drop of `go` and joined. Then the registry checks (main at the new commit, the property gone, `c1` and `p1` gone, `g2` at the commit before the GC, `g3` and `g4` at the new commit), every object of g1 to g4 reads after the GC and after one more, a clean unmount, and `slicefs scrub` exits 0.
   - `every_command_returns_while_a_gc_is_parked_in_the_mark` and `..._in_the_sweep`: one call each.
   - Amendment: `create_between_two_parts_of_a_partitioned_gc` also writes a file and runs `root commit` and `pin add --ref main` in the `before_part` hook, each within 10 s; the pin is at the new commit, and its objects read after the GC and one more.
   - `gc_client` (a client with the 10 s deadline that prints its time) and `commit_hash` (66 hex digits).
@@ -195,7 +195,7 @@ Claims checked against the code:
 | `root list` and `pin list` copy the registry of the mount | `ctl::handle` (`Op::List`) |
 | `root commit` offline with nothing to do does not open the store to write (write-log.md) | `roots::run_commit` doc and body |
 
-No doc differed from the code, so no doc text was changed by the sweep. The F11 check (`must not be mounted`, `later release`, `not_online_yet`, `does not run on a mounted store yet`) finds 0 lines.
+Scope of the sweep: the code-block texts of all of `roots.md`, the inline backticked texts of all of `roots.md` (each message part found in `crates/slicefs-cli/src` or `crates/metadata/src`, or composed by a format such as `ref {id} is {what}; add --force to delete it` at `roots.rs:898`), the JSON lines (`root commit`: `Committed` with `#[serde(rename = "ref")]`, `roots.rs:1166`; `root delete`: `Deleted`, `roots.rs:857`; `pin add`: `Pinned`, `pins.rs:29`; the unmount lines: `serde_json::json!` with sorted keys, `mount.rs:683-688`), and the prose of the sections on a mounted store, `root commit` on a mounted store, `--snapshot` (`snapshot_tag`, `roots.rs:839`), `root delete` on a mounted store and the design passages in `store-format.md` and `write-log.md`. The prose of "Keep a temporary branch", the promote case of "At the unmount", "The owner branch and the default branch", "How the target is checked" and "root create during a GC" was read but not traced line by line to its function in this plan (35-05, 35-06 and 35-07 wrote and checked them). The sweep found no text that differs from the code; the one fault found was in the new waits text of this plan (deviation 9). The F11 check (`must not be mounted`, `later release`, `not_online_yet`, `does not run on a mounted store yet`) finds 0 lines.
 
 ## Deviations from Plan
 
@@ -205,7 +205,9 @@ No doc differed from the code, so no doc text was changed by the sweep. The F11 
 4. **The `--snapshot` command in the matrix has no `-m`**: it runs after `root commit -m during`, so it has no change and prints the same hash; the test asserts that.
 5. **The waits section names one more wait than the plan:** the expiry pass of a change adds one commit and one sync for each ended ref that it removes (`ctl::change`).
 6. **`docs/design/store-format.md`** gained one item in "Store lock": each lock holder unlocks before it closes the handle (`header::Flock`). It is in the Task 3 commit, not in the flake commit.
-7. **Requirements:** LIVE-01 and ROOT-06 are marked complete (35-08 is the last plan that has them).
+7. **Requirements:** LIVE-01 is marked complete now (35-08 is the last plan that has it). ROOT-06 was already marked complete before this plan; `mark-complete` changed only LIVE-01.
+8. **The commit message of `b677ab5` says 13 commands; the matrix runs 12** (24 timings over the two tests). History is not rewritten.
+9. **Doc fix after review:** the `pin add <commit>` item of "How long a request waits" first said that a second read comes when a GC runs during the first read, and that during a GC the command does not read. `put_ref` reads a second time only when a GC begins and ends during the first read; a GC that begins during a read and still runs at its end gives the `GcRunning` refusal after the read. Fixed in the final docs commit.
 
 ## Known Stubs
 
@@ -215,9 +217,15 @@ None.
 
 None beyond the plan's register. T-35-33: the matrix checks g1 to g4 after the GC and one more, and scrub, in the mark and in the sweep. T-35-34: 10 s per command and the forced RED. T-35-35: the docs sweep tables above and the F11 grep.
 
+## Not done
+
+- Coverage was not measured (the floor is 95.00 at the release gate). The new production code is `header::Flock` (covered by three unit tests); the nine wrong-reply arms now have tests.
+- The repro after the flake fix ran once (3 copies x 4 rounds), not twice. The deterministic unit tests and two clean workspace runs back it.
+- The full gate ran once, on the final tree. Commits 2 to 4 were not gated one by one; they differ from the gated tree only in test code, docs and scripts.
+
 ## Open decisions
 
-- **Deadline exposure under overload.** With 3 test binaries at once and load 35 to 39, the GC tests sometimes trip the 10 s client deadline or the 5 s "the GC parked" wait, with an empty stderr. On an idle host a command takes 0.2 to 0.8 s. The matrix has 13 commands with this deadline, so it is more exposed than the older GC tests. Options: keep 10 s (the SC3 bound of the plan), or a larger bound only for the test runs under load. Not changed here.
+- **Deadline exposure under overload.** With 3 test binaries at once and load 35 to 39, the GC tests sometimes trip the 10 s client deadline or the 5 s "the GC parked" wait, with an empty stderr. On an idle host a command takes 0.2 to 0.8 s. The matrix has 12 commands with this deadline, so it is more exposed than the older GC tests. Options: keep 10 s (the SC3 bound of the plan), or a larger bound only for the test runs under load. Not changed here.
 - **The 250 ms lock retries** now guard only against a real holder that ends at that moment. They can go in a later change.
 
 ## Self-Check: PASSED

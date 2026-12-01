@@ -1362,10 +1362,12 @@ for the requests before it. The server and the command look for files every
   The expiry pass of the command (see "Expiry") adds one such wait for each
   ended ref that it removes.
 - `pin add <commit>` of a hash that no ref names reads every object of the
-  state of that commit before it writes the pin, with no lock held. It reads
-  that state one time, or two times when a GC runs during the first read. On
-  a large state this takes a long time. During a GC of the mount, the
-  command does not read the state: it stops with the `a GC is running`
+  state of that commit before it writes the pin, with no lock held. On a
+  large state this takes a long time. It reads that state one time, or two
+  times when a GC begins and ends during the first read. When a GC of the
+  mount runs at the start, the command does not read the state: it stops at
+  once with the `a GC is running` message. When a GC begins during a read
+  and still runs at its end, the command stops after the read with the same
   message (see the errors of `pin add`).
 - `root create` works during a GC (see "root create during a GC").
 - `root delete --gc`: the mount answers the delete first. Then the command
