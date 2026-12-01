@@ -584,6 +584,18 @@ note: expiry skipped: the store has a write log that no mount has replayed; moun
 
 The next mount start replays the log and then runs the pass.
 
+The pass must write to the store. If the pass fails, for example because the
+disk is full, `gc` does not stop. It prints this note on stderr and runs the
+GC with the refs that the store has:
+
+```
+note: expiry skipped: <reason>; the GC runs with the refs that the store has
+```
+
+A ref that the pass removed before the failure stays removed. A ref that it
+did not remove stays, and the GC keeps its objects. The next `gc` or the next
+command that changes the store tries the pass again.
+
 ### One time for each pass
 
 A command reads the clock once. It uses that one time as the time of the pass

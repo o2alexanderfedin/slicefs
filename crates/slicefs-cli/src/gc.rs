@@ -206,16 +206,28 @@ pub fn gc_report(store_path: &Path, full: bool) -> Result<String, Box<dyn std::e
     // ref can be removed: nothing is opened or written otherwise. Not while
     // a write log that no mount replayed is in the store: an offline command
     // does not commit then, and the mount that replays the log runs the pass.
+    //
+    // The pass only adds work, and it must write (a segment, a lock file, a
+    // removal record, a commit). So a failure of the pass (for example a
+    // full disk, the case where a GC is needed most) does not stop the GC:
+    // a note goes to stderr and the GC runs with the refs of a new scan. A
+    // removal that was written is in that scan, and a ref that was not
+    // removed is a root, so the roots can only be more, never fewer (WR-03).
     let now = crate::roots::Now::read().secs;
     if ended_ref_exists(&state, now) {
         if state.log.is_empty() {
-            let off = crate::roots::open_offline(store_path, &store_lock, &state)?;
-            match crate::expiry::run_pass(&off.meta, store_path, now) {
-                Ok(_) => off.finish()?,
-                Err(e) => {
-                    let _ = off.abort();
-                    return Err(e);
+            let pass = (|| -> Result<(), Box<dyn std::error::Error>> {
+                let off = crate::roots::open_offline(store_path, &store_lock, &state)?;
+                match crate::expiry::run_pass(&off.meta, store_path, now) {
+                    Ok(_) => off.finish(),
+                    Err(e) => {
+                        let _ = off.abort();
+                        Err(e)
+                    }
                 }
+            })();
+            if let Err(e) = pass {
+                eprintln!("note: expiry skipped: {e}; the GC runs with the refs that the store has");
             }
             // The roots come from a new scan: the removals are in it.
             state = scan_store(&segs_dir).map_err(|e| format!("GC refused: the registry did not load: {e}"))?;

@@ -899,6 +899,53 @@ fn offline_gc_runs_the_expiry_pass_first() {
     assert!(a_objects.iter().all(|o| cs.read(o).is_err()), "an object of a.bin is still in the store");
 }
 
+/// WR-03: the expiry pass of offline `gc` fails (here `roots` is a file, so
+/// the lock of the ended pin cannot be made; a full disk fails the same way).
+/// The GC does not stop: it prints a note and frees the garbage with the
+/// refs that the store has. The pin stays, and the next `gc` removes it.
+#[test]
+fn offline_gc_goes_on_when_the_expiry_pass_fails() {
+    let (_dir, store, _) = seeded();
+    let old = head(&store).commit;
+    let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
+    let id = ended.id;
+    plant(&store, vec![ended]);
+    move_on(&store);
+    // The second move makes `b.bin` garbage: no ref holds the commit that has it.
+    let mid = head(&store).commit;
+    let b_objects = objects_of(&store, &mid, "b.bin");
+    let fs = open_fs(&store);
+    fs.simulate_unlink(1, "b.bin").unwrap();
+    write_file(&fs, "c.bin", &data(9, 300 << 10));
+    close_fs(fs);
+    let a_objects = objects_of(&store, &old, "a.bin");
+
+    let roots = store.join("roots");
+    if roots.is_dir() {
+        std::fs::remove_dir_all(&roots).unwrap();
+    }
+    std::fs::write(&roots, b"not a folder").unwrap();
+    let out = run(&["gc", store.to_str().unwrap()]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("note: expiry skipped: "), "{err}");
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("GC"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(registry_of(&store).get(&id).is_some(), "the pin stays");
+    {
+        let cs = content::open_read_only(&store).unwrap();
+        assert!(b_objects.iter().all(|o| cs.read(o).is_err()), "the GC did not free b.bin");
+        assert!(a_objects.iter().all(|o| cs.read(o).is_ok()), "the pin holds a.bin");
+    }
+
+    std::fs::remove_file(&roots).unwrap();
+    let out = run(&["gc", store.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("removed expired ref {id}")), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(registry_of(&store).get(&id).is_none());
+    let cs = content::open_read_only(&store).unwrap();
+    assert!(a_objects.iter().all(|o| cs.read(o).is_err()), "an object of a.bin is still in the store");
+}
+
 /// With no ended ref, offline `gc` opens nothing for the pass: no segment is
 /// made or removed, and the pins stay.
 #[test]
