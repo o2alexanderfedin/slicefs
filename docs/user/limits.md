@@ -45,12 +45,17 @@ The default log mode is `per-op` (`slicefs mount --wal-strategy`).
 
 ### What replay does at mount
 
-1. The mount loads the last committed root.
+1. The mount loads the last committed root and the ref that owns the write log
+   after it (the owner of that root). This is the ref that the crashed mount
+   used, not the ref that the new mount was asked to open.
 2. It runs again, in order, each log record after that root.
 3. It stops at the first record with a bad CRC, a short read or a gap in
    the record numbers (a cut last record). The records before it are kept.
 4. If a record does not apply, the mount stops with an error that names
    the record. Nothing is lost with no message.
+5. It commits the replayed state to that ref, then opens the ref that was asked
+   for. The write log is then empty. It prints `Replayed <n> request(s) from the
+   write log of ref <id> (<m> skipped).`
 
 ### What the crash tests check
 

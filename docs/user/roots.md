@@ -46,7 +46,9 @@ A name or an ID that no ref has is refused in the same way, with the text
 share is refused with the text `cannot mount <selector>: "<selector>" is
 ambiguous; it matches:`, and one line for each candidate (see the section on the
 `<ref>` argument). Use the ID of the branch to mount it. A refused mount writes
-nothing.
+nothing. One case is the exception: a write log that a crash left is replayed
+first (see the section on the write log of a mount), also when the mount is
+refused after that.
 
 Without `--root`, the mount opens the default branch. A store that has no refs
 mounts its head, as before. A store that has refs and no default branch is
@@ -83,20 +85,40 @@ first request, a mount of a ref that does not own the head writes one record
 that makes this ref the owner of the head. After a crash, the next mount of
 this ref replays the log onto the tree of this ref.
 
-A write log that a crash left belongs to the ref of the mount that crashed. A
-mount of another ref is refused, and it writes nothing, so the log stays:
+A write log that a crash left belongs to the ref of the mount that crashed.
+Each mount first replays that log, whichever ref it was asked to open. The mount
+takes these steps, in this order:
+
+1. It replays the log onto the tree of the ref that owns it.
+2. It commits the replayed state to that ref. The target of that ref moves, and
+   the log is closed.
+3. It opens the ref that was asked for. If that ref is not the owner of the log,
+   it is not changed.
+
+So a crash on branch `dev` and then `slicefs mount --root main` keeps every
+write on `dev`, and `main` shows none of them. The next mount of `dev` has the
+writes. The mount prints one line on stdout for the replay:
 
 ```
-the store has a write log of ref <id> that no mount has replayed; mount that ref once with: slicefs mount <mountpoint> --store <store> --root <id>
+Replayed <n> request(s) from the write log of ref <id> (<m> skipped).
 ```
 
-Mount that ref once. The mount replays the log and keeps the data. A log of a
+`<n>` is the number of requests that the replay applied. `<m>` is the number of
+requests that it skipped: a write to a file that was already removed. A log of a
 head that no ref names (the head of a branch that `root delete --force` removed)
-is refused with this message, and this release has no mount that replays it:
+is replayed in the same way. The line then says `of the detached head` in place
+of `of ref <id>`. The next section tells what the mount does with that state.
+
+If a request does not apply, or the commit fails, the mount stops with one of
+these messages and keeps the log for the next mount:
 
 ```
-the store has a write log of a head that no ref names, and no mount has replayed it. The mount is refused so that the log is kept (<n> record(s)).
+write log replay failed: <error>
+commit after replay failed: <error>
 ```
+
+A mount that starts after a crash always does this first. A mount with a bad
+`--root` still replays the log before it reports the error.
 
 ### A head that no ref names
 
@@ -123,7 +145,7 @@ the state. After the command of the note, `slicefs mount --root <id>` mounts it.
 A store that has no refs gets no such branch. A mount of a store that has refs
 and a head that a ref names gets none either.
 
-A mount that is refused writes nothing, and it makes no such branch.
+A mount that is refused makes no such branch.
 
 ## `slicefs root list <store>`
 
@@ -856,9 +878,9 @@ add`).
 
 A crash can leave a write log that no mount has replayed. The commands that
 change the store still work on such a store. They keep the log and make no
-commit, and the next mount of the ref that owns the log replays it. A mount of
-another ref is refused (see the section on the write log of a mount). Two commands need one mount first,
-to replay the log: `root delete --gc`, and `root delete` of the owner branch of
+commit. The next mount, of any ref, replays the log onto the ref that owns it and
+commits it, then opens the ref that was asked for (see the section on the write
+log of a mount). Two commands need one mount first, to replay the log: `root delete --gc`, and `root delete` of the owner branch of
 the head. `root list`, `root log` and `pin list` read the last committed state.
 
 ## Exit status
