@@ -5,8 +5,9 @@
 //! and map results to fuser reply types.
 //!
 //! All business logic lives in `filesystem.rs` / `handlers.rs`; this module
-//! handles only the FUSE protocol layer and is excluded from coverage reporting
-//! because fuser's Request/Reply types cannot be constructed in unit tests.
+//! handles only the FUSE protocol layer. fuser's Request/Reply types cannot be
+//! constructed in unit tests, so a real in-process mount test on Linux
+//! (`tests/fuse_mount_tests.rs`) covers these callbacks.
 
 use std::ffi::OsStr;
 use std::io;
