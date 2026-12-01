@@ -123,7 +123,7 @@ Record the Phase 34 hand-off: before a mount switches away from a detached head,
 
 Each step uses `?` or returns the error (`gc.rs:214-219`), so an `ENOSPC` in any of them ends `slicefs gc` before step 3.
 
-Failure scenario: the disk is full, and the store has one pin whose TTL has ended. The user runs `slicefs gc` to free space, and it fails with a write error. The other paths that remove the pin also write: `pin rm`, `root unset … expires`, and a mount start (which also runs `run_pass(...)?`, `mount.rs:632`). The GC itself was built to work on a full disk: it falls back to a partitioned mark and frees by hole punching (`gc.rs:17-22`). The pass, which only adds work, now blocks that path. Before this phase, `gc` on the same store freed space.
+Failure scenario: the disk is full, and the store has one pin whose TTL has ended. The user runs `slicefs gc` to free space, and it fails with a write error. The other paths that remove the pin also write: `pin rm`, `root unset … expires`, and a mount start (which also runs `run_pass(...)?`, `mount.rs:635`). The GC itself was built to work on a full disk: it falls back to a partitioned mark and frees by hole punching (`gc.rs:17-22`). The pass, which only adds work, now blocks that path. Before this phase, `gc` on the same store freed space.
 **Fix:** Make the pass optional in `gc_report`. On any error from `open_offline`, `run_pass` or `finish`, print `note: expiry skipped: <error>` and continue with roots from a new scan. This is safe in every state: a removal that was written is in the scan, and one that was not keeps its ref, so the roots can only be a superset.
 
 ```rust
