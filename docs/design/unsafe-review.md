@@ -381,6 +381,12 @@ The `unsafe` in test code is listed here with one line per file.
   (`scripts/prolly-bench/pmap07.sh`), not by CI.
 - `crates/slicefs-cli/tests/dirty_budget_tests.rs`: the same counting
   allocator.
+- `crates/slicefs-cli/tests/fuse_mount_tests.rs` (Linux only): libc calls
+  on the live test mount with valid C strings, buffers of the given length
+  and open fds (`setxattr`, `getxattr`, `listxattr`, `removexattr`,
+  `truncate`, `fallocate`, `fcntl` locks, `mkfifo`, `renameat2`, `statvfs`,
+  `access`, `sysconf`), zeroed `flock` and `statvfs` out structs, and one
+  `set_var` of the trace switch while the test holds the mount mutex.
 - `crates/slicefs-cli/tests/memory_bound_tests.rs`: the same counting
   allocator.
 - `crates/slicefs-cli/tests/replay_memory_tests.rs`: the same counting
@@ -675,6 +681,7 @@ compares these lines with the code.
 - count: crates/slicefs-cli/src/signals.rs 16
 - count: crates/slicefs-cli/src/unmount.rs 1
 - count: crates/slicefs-cli/tests/dirty_budget_tests.rs 9
+- count: crates/slicefs-cli/tests/fuse_mount_tests.rs 12
 - count: crates/slicefs-cli/tests/memory_bound_tests.rs 9
 - count: crates/slicefs-cli/tests/no_take_out.rs 3
 - count: crates/slicefs-cli/tests/replay_memory_tests.rs 9
