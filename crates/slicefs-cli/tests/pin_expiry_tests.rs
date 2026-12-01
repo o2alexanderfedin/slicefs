@@ -323,3 +323,192 @@ fn a_pin_is_a_clone_source() {
     assert!(registry_of(&store).get(&id).is_some(), "the pin stays");
     assert!(file_in(&store, &old, "a.bin").as_deref() == Some(a_bytes.as_slice()));
 }
+
+// ── pin add by hash, --ttl (33-08 task 2) ─────────────────────────────────────
+
+/// The names and sizes of the segment files of `store`.
+fn segment_listing(store: &Path) -> Vec<(String, u64)> {
+    common::segment_paths(store)
+        .into_iter()
+        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
+        .collect()
+}
+
+/// The number of ref records (`RefPut` and `RefDel`) in all segments of `store`.
+fn ref_records(store: &Path) -> usize {
+    use metadata::segment::SegmentEntry;
+    common::segment_paths(store)
+        .iter()
+        .flat_map(|p| metadata::segment::SegmentReader::open(p).unwrap())
+        .filter(|e| matches!(e, SegmentEntry::RefPut(_) | SegmentEntry::RefDel(_)))
+        .count()
+}
+
+/// What a refused command must not change: the registry (as its checkpoint
+/// bytes), the head, the number of ref records and the number of objects.
+fn state_of(store: &Path) -> (Vec<u8>, ObjectKey, usize, u64) {
+    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    (state.registry.encode_checkpoint(), state.head.unwrap().commit, ref_records(store), content::open_read_only(store).unwrap().stats().objects)
+}
+
+/// PIN-01: a full commit hash (66 hex digits) makes a pin, in lower or upper
+/// case. The commit is named by no ref at that time (the owner branch moved
+/// on, and no GC ran), so the first add is the raw-hash path of protocol C:
+/// the closure is verified. The pin then keeps the old files through a GC.
+#[test]
+fn pin_add_takes_a_full_commit_hash() {
+    let (_dir, store, a_bytes) = seeded();
+    let old = head(&store).commit;
+    move_on(&store);
+    assert!(registry_of(&store).iter().all(|e| e.target != old), "no ref names the old commit");
+
+    let hex = old.to_hex();
+    assert_eq!(hex.len(), 66);
+    let first = printed_id(&pin("add", &store, &[&hex, "--name", "by-hash"]));
+    let upper = printed_id(&pin("add", &store, &[&hex.to_uppercase(), "--name", "by-upper"]));
+    assert_ne!(first, upper);
+
+    let v = pin_list_json(&store);
+    let refs = v["refs"].as_array().unwrap();
+    assert_eq!(refs.len(), 2, "{v}");
+    for r in refs {
+        assert_eq!((r["kind"].as_str().unwrap(), r["target"].as_str().unwrap()), ("pin", hex.as_str()), "{r}");
+    }
+
+    // The JSON of the add holds the id, the full target and the end time (none here).
+    let j = json_of(&["pin", "add", store.to_str().unwrap(), &hex]);
+    assert_eq!(j["target"], hex);
+    assert!(j["expires_at"].is_null(), "{j}");
+    assert_eq!(j["id"].as_str().unwrap().len(), 36);
+
+    assert!(run(&["gc", store.to_str().unwrap()]).status.success());
+    assert!(file_in(&store, &old, "a.bin").as_deref() == Some(a_bytes.as_slice()), "a.bin of the pinned hash is damaged");
+}
+
+/// T-33-25: a hash that is not 66 hex digits, a key that is not a commit and
+/// a key that is not in the store are refused with exit 1 and no record.
+/// The first two are refused before the store is opened, so the segment
+/// listing is the same too. The two that `put_ref` refuses hold the text
+/// "not a commit" and the name of the pin.
+#[test]
+fn pin_add_refuses_bad_targets_and_writes_nothing() {
+    let (_dir, store, _) = seeded();
+    let old = head(&store).commit;
+    let tree = {
+        let cs = content::open_read_only(&store).unwrap();
+        metadata::commit::read_commit(&mut metadata::store_io::NodeReader(Arc::clone(&cs)), &old).unwrap().tree
+    };
+    let hex = old.to_hex();
+    let absent = format!("{}{}", &hex[..65], if hex.ends_with('0') { '1' } else { '0' });
+    assert!(ObjectKey::from_hex(&absent).is_some_and(|k| !content::open_read_only(&store).unwrap().contains(&content::to_id(&k))), "the absent key is not in the store");
+    let non_hex = format!("{}g{}", &hex[..10], &hex[11..]);
+
+    let listing = segment_listing(&store);
+    let state = state_of(&store);
+
+    // Refused in `decide`: the listing does not change either.
+    for (text, want) in [(&hex[..65], "66 hex digits"), (non_hex.as_str(), "66 hex digits"), ("", "66 hex digits"), (&hex[..64], "66 hex digits")] {
+        let err = failed(&pin("add", &store, &[text, "--name", "p"]), 1);
+        assert!(err.contains(want) && err.contains("--ref"), "{text:?}: {err}");
+        assert_eq!(segment_listing(&store), listing, "{text:?}");
+        assert_eq!(state_of(&store), state, "{text:?}");
+    }
+
+    // Refused by `put_ref`: the text names the pin and says "not a commit".
+    for (key, name) in [(tree.to_hex(), "tree-pin"), (absent, "absent-pin")] {
+        let err = failed(&pin("add", &store, &[&key, "--name", name]), 1);
+        assert!(err.contains("not a commit") && err.contains(&format!("({name})")) && err.contains(&key), "{key}: {err}");
+        assert_eq!(state_of(&store), state, "{key}");
+        // `open_offline` made a segment before `put_ref` refused: it holds no record.
+        for p in common::segment_paths(&store).iter().filter(|p| !listing.iter().any(|(n, _)| p.file_name().unwrap().to_string_lossy() == n.as_str())) {
+            assert_eq!(metadata::segment::SegmentReader::open(p).unwrap().count(), 0, "{}", p.display());
+        }
+    }
+
+    // The store is as it was: it lists, and a good add works.
+    assert_eq!(registry_of(&store).len(), 1);
+    printed_id(&pin("add", &store, &[&hex, "--name", "ok"]));
+    assert_eq!(registry_of(&store).len(), 2);
+}
+
+/// T-33-26: `--ttl` is stored as the absolute end time `now + ttl` in Unix
+/// seconds, in the property `expires` as decimal text. A bad TTL is refused
+/// with exit 1 and writes nothing; 3650 days is the most.
+#[test]
+fn pin_ttl_is_an_absolute_expiry() {
+    let (_dir, store, _) = seeded();
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let t0 = now();
+    let id = printed_id(&pin("add", &store, &["--ref", "main", "--name", "week", "--ttl", "7d"]));
+    let t1 = now();
+
+    let v = pin_list_json(&store);
+    let r = &v["refs"].as_array().unwrap()[0];
+    let (created, expires) = (r["created_at"].as_u64().unwrap(), r["expires_at"].as_u64().unwrap());
+    assert_eq!(expires - created, 604_800, "{r}");
+    assert!((t0..=t1).contains(&created), "created_at {created} is the clock of the command ({t0}..{t1})");
+    assert!(expires >= t0 + 604_800 && expires <= t1 + 604_800, "an absolute time, not a duration: {expires}");
+    assert_eq!(r["props"]["expires"], expires.to_string(), "the property is decimal text: {r}");
+    assert_eq!(registry_of(&store).get(&id).unwrap().props.get("expires").unwrap(), &expires.to_string());
+    // The text list shows the end time as a UTC time.
+    let text = String::from_utf8(pin("list", &store, &[]).stdout).unwrap();
+    assert!(text.lines().nth(1).unwrap().contains('T') && text.contains("EXPIRES"), "{text}");
+
+    // The JSON of the add has the same end time.
+    let j = json_of(&["pin", "add", store.to_str().unwrap(), "--ref", "main", "--ttl", "90s"]);
+    let (id2, ends) = (j["id"].as_str().unwrap().to_owned(), j["expires_at"].as_u64().unwrap());
+    let entry = registry_of(&store).get(&RefId::parse(&id2).unwrap()).cloned().unwrap();
+    assert_eq!((entry.expires_at(), entry.created_at + 90), (Some(ends), ends));
+
+    // Each unit.
+    for (ttl, secs) in [("30s", 30), ("30m", 1_800), ("24h", 86_400), ("2w", 1_209_600), ("3650d", 315_360_000)] {
+        let id = printed_id(&pin("add", &store, &["--ref", "main", "--ttl", ttl]));
+        let e = registry_of(&store).get(&id).cloned().unwrap();
+        assert_eq!(e.expires_at(), Some(e.created_at + secs), "--ttl {ttl}");
+    }
+
+    // Bad TTLs write nothing.
+    let listing = segment_listing(&store);
+    let state = state_of(&store);
+    for (ttl, want) in [
+        ("0s", "more than zero"),
+        ("5x", "unit"),
+        ("3651d", "at most 3650 days"),
+        ("7", "needs a unit"),
+        ("", "empty"),
+        ("d", "digits only"),
+        ("+5s", "digits only"),
+        ("7D", "lower-case"),
+    ] {
+        let err = failed(&pin("add", &store, &["--ref", "main", "--ttl", ttl]), 1);
+        assert!(err.contains("the TTL") && err.contains(want), "--ttl {ttl:?}: {err}");
+        assert_eq!(segment_listing(&store), listing, "--ttl {ttl:?}");
+        assert_eq!(state_of(&store), state, "--ttl {ttl:?}");
+    }
+    // A value that starts with `-` is refused by the option parser (exit 2).
+    failed(&pin("add", &store, &["--ref", "main", "--ttl", "-5s"]), 2);
+    assert_eq!(segment_listing(&store), listing);
+    assert_eq!(state_of(&store), state);
+}
+
+/// REG-04: a pin name follows the name rules; a refused name writes nothing.
+#[test]
+fn pin_names_follow_reg04() {
+    let (_dir, store, _) = seeded();
+    let listing = segment_listing(&store);
+    let state = state_of(&store);
+    let uuid = RefId::new_v7(1_700_000_000_000, [1; 10]).to_string();
+    for (name, rule) in [("-x", "start with '-'"), ("", "empty"), ("a\u{7}", "control character"), (uuid.as_str(), "look like a ref ID")] {
+        let err = failed(&pin("add", &store, &["--ref", "main", "--name", name]), 1);
+        assert!(err.contains("is refused") && err.contains(rule), "name {name:?}: {err}");
+        assert_eq!(segment_listing(&store), listing, "name {name:?}");
+        assert_eq!(state_of(&store), state, "name {name:?}");
+    }
+    // An ID prefix and a bad `--ref` also write nothing.
+    let err = failed(&pin("add", &store, &["--ref", "nosuchref"]), 1);
+    assert!(err.contains("no ref matches \"nosuchref\""), "{err}");
+    let err = failed(&pin("add", &store, &["--ref", "abc"]), 1);
+    assert!(err.contains("too short"), "{err}");
+    assert_eq!(segment_listing(&store), listing);
+    assert_eq!(state_of(&store), state);
+}
