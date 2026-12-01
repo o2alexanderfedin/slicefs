@@ -911,9 +911,11 @@ command stops with this message:
 the mount has no ref; give the ref: slicefs root commit <store> <ref>
 ```
 
-The request waits for at most three commits: the commit that the start of a
-GC makes, one other commit (for example of the commit timer), and its own
-commit. It does not wait for the rest of a GC.
+The commit of the request waits for at most three commits: the commit that
+the start of a GC makes, one other commit (for example of the commit timer),
+and its own commit. Each ref change of the request (a removal of the expiry
+pass, the tag of `--snapshot`) also waits for at most one commit that runs at
+that time, and one sync of the write log. The request does not wait for the rest of a GC.
 
 ### `--snapshot`
 

@@ -72,7 +72,7 @@ coverage:
         status: pass
     human_judgment: false
   - id: D2
-    description: "Under --wal-strategy no-wal the online commit is durable at the reply (SC4)"
+    description: "Under --wal-strategy no-wal the online commit is durable at the reply (SC4); the in-process stop shows the records reached the kernel, not the sync (Pitfall 2)"
     requirement: LIVE-02
     verification:
       - kind: integration
@@ -218,7 +218,7 @@ completed: 2026-12-01
     - another ref;
     - tag and pin mounts, with the read-only text;
     - the ending text and the no-ref text;
-    - the wait bound (three commits, never the rest of a GC).
+    - the wait bound (three commits for the commit; one running commit and one sync for each ref change; never the rest of a GC).
   - "When the mount ends first": the client also stops when none of its request files is there.
   - "The commands that run on a mounted store": `root commit` joins `root list` and `pin list` and leaves the interim list. The section also has the read-only text, with the sentence that a tag or pin mount changes no ref.
   - "When the pass runs": the mount runs the pass of `root commit` with the same rule, and the command prints the notes.
@@ -232,10 +232,15 @@ None.
 ## Threat Flags
 
 None beyond the plan's register. T-35-14..T-35-19 each have their mitigation and a test (T-35-19: the server calls `check_commit_args` again, and the store refuses too). These paths have no test, and the claims rest on the code only:
+- the syncs under `per-op` and `no-wal`. An in-process stop with no shutdown keeps every record that reached the kernel, so those two tests pass also with a missing sync (research Pitfall 2). Only the `flush-on-fsync` test shows a sync at the reply. No test covers a loss of the page cache: the `sync_all` calls in `finish_inner`, `per_op.rs` and `buffered.rs` cover it, and Phase 36 (OPS-02) adds the `kill -9` rounds;
 - the ending text when a shutdown starts during a request (`commit_now` gives `Ok(None)`; the unit test covers `commit_now` itself);
 - the no-ref text (a mount with owner NIL);
 - the ended-ref text online (the pass removed the selected ref) and the notes of a failed pass;
 - `--snapshot` online during a GC (`put_ref` protocol C gives `GcRunning`). 35-08 parks a GC.
+
+## Fast path and a commit in its finish
+
+The no-change fast path reads `has_uncommitted_changes()` and then the registry, with no `commit_lock`. That is safe: `finish_inner` stores `committed_changes` (`store.rs:1548`) after `install_root` and after it sets `r.head` and `r.registry`. A reader that sees the new count locks `refs` after the writer unlocked it, so it sees the new head. While a timer or GC-start commit is still in its finish, the count is the old one. The request then takes `commit_now` and waits for `commit_lock`, so it never replies an old head for a change that is not synced.
 
 ## Handoff to the next plans
 
@@ -243,6 +248,7 @@ None beyond the plan's register. T-35-14..T-35-19 each have their mitigation and
 - `not_online_yet(` has 7 call sites: roots.rs create, set, unset, clone and delete, and pins.rs add and rm. The `ctl_spool_tests` interim test has 7 cases.
 - `roots.md` "The commands that run on a mounted store" has the read-only text and the sentence "in this release, `root commit --snapshot`". Each plan adds its own commands there.
 - `send` stops when its request files are gone, so a client no longer waits for ever after an unmount and a new mount inside one poll.
+- The doc of `expiry::run_pass` (the `meta` parameter) still names only an offline command, offline `gc` and the mount start. The request server of a writable mount calls it now too. The module doc is correct. Fix the comment in the next plan that edits `expiry.rs`.
 - Observation (not fixed): `has_open_writes` is true while an overlay has extents. Such extents stay after a commit (they are logged again, not hashed). So `root commit` on a mount with an open, changed old file writes a root record each time, with the same hash.
 
 ## Self-Check: PASSED
