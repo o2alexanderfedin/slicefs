@@ -872,7 +872,7 @@ pub fn start(
         }
     };
 
-    // Expiry pass, flusher, online GC and commit timer: only a writable mount.
+    // Expiry pass, sweep, flusher, online GC and commit timer: only a writable mount.
 
     let mut config = build_mount_options(args.noatime, args.allow_other, backend);
     if !mount_writable {
@@ -908,8 +908,12 @@ pub fn start(
     if mount_writable {
         // The expiry pass (PIN-02), after the recovery. The ref of this mount
         // is the owner, so it is skipped; each removal is one synced record,
-        // and the next commit folds them.
-        crate::expiry::run_pass(fs.meta(), store_path, crate::roots::Now::read().secs).map_err(|e| format!("expiry at mount start failed: {e}"))?;
+        // and the next commit folds them. Then the sweep (TMP-02), with the
+        // same time: each temp ref that no mount owns and that has no end time
+        // gets one, 24 h from now.
+        let now = crate::roots::Now::read().secs;
+        crate::expiry::run_pass(fs.meta(), store_path, now).map_err(|e| format!("expiry at mount start failed: {e}"))?;
+        crate::mount_target::sweep_temp_refs(fs.meta(), store_path, now).map_err(|e| format!("the end time of a temporary branch at mount start failed: {e}"))?;
     }
     let fs = Arc::new(fs);
 

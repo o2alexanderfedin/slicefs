@@ -20,6 +20,14 @@
 //! A temp mount (`--commit <hash> --temp`) gets its temp ref from
 //! [`make_temp_ref`]. At its stop, [`finish_temp`] writes one more switch
 //! record, to the default branch, that leaves the temp ref out.
+//!
+//! A temp ref has no end time while it is mounted. When a mount does not end
+//! cleanly, the ref stays with no end time, so it would be a GC root forever
+//! (research Pitfall 4). The next writable mount start gives it the end time
+//! ([`sweep_temp_refs`]), after the replay of its write log. The end time is
+//! not set when the ref is made: a mount that runs longer than 24 h and then
+//! crashes would find that time over, and the next expiry pass would remove
+//! the ref with its committed writes.
 
 use std::error::Error;
 use std::path::Path;
@@ -27,6 +35,7 @@ use std::sync::{Arc, Mutex};
 
 use metadata::registry::{RefEntry, RefId, RefKind, PROP_EXPIRES};
 use metadata::segment::{write_switch_segment, RootState, StoreState};
+use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::WalConfig;
 use slicefs_traits::key::ObjectKey;
@@ -36,10 +45,11 @@ use crate::filesystem::{DirtyConfig, SliceFsFilesystem};
 use crate::mount::TempEnd;
 use crate::header::{Header, StoreLock};
 use crate::oplog::ReplayStats;
-use crate::roots::{self, Now};
+use crate::roots::{self, Now, RootLock};
 
-/// The default end time of a temporary branch, in seconds after its start
-/// (24 h). The expiry pass removes the branch when it ends.
+/// The end time of a temporary branch, in seconds after the mount start that
+/// gives it (24 h): the rescue of a detached head, or the sweep of a temp ref
+/// that no mount owns. The expiry pass removes the branch when it ends.
 pub(crate) const TEMP_TTL_SECS: u64 = 86_400;
 
 /// The ref that a mount opens.
@@ -353,12 +363,59 @@ pub(crate) fn make_temp_ref(store: &Path, lock: &StoreLock, state: &StoreState, 
 }
 
 /// The note on stderr when a stop keeps the temp ref of a temp mount: the
-/// ref, the cause `why`, and the command that keeps it.
+/// ref, the cause `why`, the end time that the next writable mount gives it
+/// ([`sweep_temp_refs`]), and the command that keeps it.
 pub(crate) fn kept_note(store: &Path, id: &RefId, why: &str) -> String {
     format!(
-        "note: temporary branch {id} was kept: {why}; the next mount replays a write log that it left; keep the branch with: slicefs root set {} {id} kind branch",
+        "note: temporary branch {id} was kept: {why}; the next mount replays a write log that it left; the next writable mount gives the branch an end time 24 h after its start; keep the branch with: slicefs root set {} {id} kind branch",
         store.display()
     )
+}
+
+/// The note on stderr when the sweep gives a temp ref its end time `ends`
+/// (Unix seconds).
+pub(crate) fn sweep_note(store: &Path, id: &RefId, ends: u64) -> String {
+    format!(
+        "note: temporary branch {id} was left by a mount that did not end; it ends {}; keep it with: slicefs root set {} {id} kind branch",
+        roots::utc(ends),
+        store.display()
+    )
+}
+
+/// Give an end time of `now` + [`TEMP_TTL_SECS`] to each temp ref that no
+/// mount owns and that has none (TMP-02). Returns the IDs of these refs, and
+/// prints the note of [`sweep_note`] on stderr for each one.
+///
+/// A ref gets the end time when it is of kind `temp`, it is not the owner of
+/// `meta`, it has no `expires` value (also no bad one), and no process holds
+/// its lock (`roots/<id>.lock`). This covers a crash of a temp mount (its
+/// write log was replayed onto it and committed before this call), a crash
+/// between the `RefPut` of a temp mount and its switch, and a crash between
+/// the final commit and the removal of the ref. A ref with an end time, a
+/// promoted ref (a branch) and a mounted ref do not change.
+///
+/// `meta` is the store of a writable mount at its start, after the expiry pass
+/// and with the same `now`. Each change is one synced `RefPut` of the entry
+/// with the new end time; its target is in the registry, so no closure is
+/// walked. The next commit folds the records.
+pub(crate) fn sweep_temp_refs(meta: &DictMetadataStore, store: &Path, now: u64) -> Result<Vec<RefId>, Box<dyn Error>> {
+    let owner = meta.owner();
+    let ends = now + TEMP_TTL_SECS;
+    let mut swept = Vec::new();
+    for entry in meta.registry().iter() {
+        if entry.kind != RefKind::Temp || entry.id == owner || entry.expires_at().is_some() || entry.has_bad_expires() {
+            continue;
+        }
+        if RootLock::is_held(store, &entry.id) {
+            continue;
+        }
+        let mut timed = entry.clone();
+        timed.props.insert(PROP_EXPIRES.to_owned(), ends.to_string());
+        meta.put_ref(timed).map_err(|e| format!("cannot give temporary branch {} an end time: {e}", entry.id))?;
+        eprintln!("{}", sweep_note(store, &entry.id, ends));
+        swept.push(entry.id);
+    }
+    Ok(swept)
 }
 
 /// End the temp ref `temp` of a temp mount at its stop (TMP-01). At a clean
@@ -440,6 +497,22 @@ mod tests {
                 "note: the head commit {} was named by no ref; it is kept as temporary branch {id} until 2023-11-15T22:13:20Z; keep it with: slicefs root set /s/store {id} kind branch",
                 "ab".repeat(33)
             )
+        );
+    }
+
+    /// The sweep note names the ID, the end time in UTC and the command that
+    /// keeps the branch; the kept note names the end time that the next
+    /// writable mount gives.
+    #[test]
+    fn sweep_and_kept_note_texts() {
+        let id = RefId::new_v7(1_700_000_000_000, [7; 10]);
+        assert_eq!(
+            sweep_note(Path::new("/s/store"), &id, 1_700_086_400),
+            format!("note: temporary branch {id} was left by a mount that did not end; it ends 2023-11-15T22:13:20Z; keep it with: slicefs root set /s/store {id} kind branch")
+        );
+        assert_eq!(
+            kept_note(Path::new("/s/store"), &id, "the mount did not end cleanly"),
+            format!("note: temporary branch {id} was kept: the mount did not end cleanly; the next mount replays a write log that it left; the next writable mount gives the branch an end time 24 h after its start; keep the branch with: slicefs root set /s/store {id} kind branch")
         );
     }
 
