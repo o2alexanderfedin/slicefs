@@ -251,8 +251,14 @@ fn xattr_round_trip(p: &Path) {
         let mut list = vec![0u8; size as usize];
         let n = libc::listxattr(c.as_ptr(), list.as_mut_ptr().cast(), list.len());
         assert!(list[..n as usize].split(|&b| b == 0).any(|s| s == b"user.k"), "listxattr has user.k");
-        // Not checked: XATTR_CREATE on an existing name. SliceFS ignores the
-        // setxattr flags today (it replaces the value, no EEXIST).
+        // XATTR_CREATE on an existing name: EEXIST; XATTR_REPLACE on a
+        // missing name: ENODATA.
+        assert_eq!(libc::setxattr(c.as_ptr(), name.as_ptr(), val.as_ptr().cast(), val.len(), libc::XATTR_CREATE), -1);
+        assert_eq!(errno(), libc::EEXIST, "setxattr XATTR_CREATE");
+        let other = CString::new("user.absent").unwrap();
+        assert_eq!(libc::setxattr(c.as_ptr(), other.as_ptr(), val.as_ptr().cast(), val.len(), libc::XATTR_REPLACE), -1);
+        assert_eq!(errno(), libc::ENODATA, "setxattr XATTR_REPLACE");
+        assert_eq!(libc::setxattr(c.as_ptr(), name.as_ptr(), val.as_ptr().cast(), val.len(), libc::XATTR_REPLACE), 0, "replace");
         assert_eq!(libc::removexattr(c.as_ptr(), name.as_ptr()), 0, "removexattr");
         assert_eq!(libc::getxattr(c.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0), -1);
         assert_eq!(errno(), libc::ENODATA, "getxattr after remove");

@@ -5588,13 +5588,36 @@ impl SliceFsFilesystem {
     /// a set that loses the race with the delete of the inode leaves no
     /// xattr entry behind.
     pub fn test_setxattr(&self, ino: u64, name: &str, value: &[u8]) -> Result<(), i32> {
-        self.setxattr_logged(ino, name, value, &mut |_| {})
+        self.setxattr_logged(ino, name, value, 0, &mut |_| {})
     }
 
     /// `test_setxattr` that logs its record in the stripe (and cell) hold.
-    pub(crate) fn setxattr_logged(&self, ino: u64, name: &str, value: &[u8], log: LogOp<'_>) -> Result<(), i32> {
+    /// `flags` are the setxattr flags of the request: `XATTR_CREATE` on a
+    /// name that exists is EEXIST, `XATTR_REPLACE` on a name that does not
+    /// is ENODATA (the callback sends ENOATTR on macOS), both at once is
+    /// EINVAL. The check and the set are in the same inode hold, so two
+    /// creates of one name cannot both succeed. Other flag bits are ignored.
+    pub(crate) fn setxattr_logged(&self, ino: u64, name: &str, value: &[u8], flags: i32, log: LogOp<'_>) -> Result<(), i32> {
+        let create = flags & libc::XATTR_CREATE != 0;
+        let replace = flags & libc::XATTR_REPLACE != 0;
+        if create && replace {
+            return Err(libc::EINVAL);
+        }
         self.with_inode_locked(ino, |_| {
             self.meta.get_inode(ino).map_err(|e| meta_error_to_errno(&e))?;
+            if create || replace {
+                let exists = match self.meta.xattr_len(ino, name) {
+                    Ok(_) => true,
+                    Err(MetaError::NotFound(_)) => false,
+                    Err(e) => return Err(xattr_errno(&e)),
+                };
+                if create && exists {
+                    return Err(libc::EEXIST);
+                }
+                if replace && !exists {
+                    return Err(libc::ENODATA);
+                }
+            }
             self.meta.set_xattr(ino, name, value).map_err(|e| xattr_errno(&e))?;
             log(crate::oplog::Op::Setxattr { ino, name: name.to_string(), value: value.to_vec() });
             Ok(())

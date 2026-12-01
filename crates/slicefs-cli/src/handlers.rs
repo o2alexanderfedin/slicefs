@@ -302,12 +302,26 @@ fn xattr_result(r: Result<XattrReply, i32>) -> XattrResult {
     }
 }
 
-/// Handle `setxattr`: set extended attribute `name` to `value` on inode `ino`.
+/// Handle `setxattr`: set extended attribute `name` to `value` on inode
+/// `ino`, with no setxattr flags (create or replace).
 pub fn handle_setxattr(
     fs: &SliceFsFilesystem,
     ino: u64,
     name: &str,
     value: &[u8],
+) -> EmptyResult {
+    handle_setxattr_flags(fs, ino, name, value, 0)
+}
+
+/// Handle `setxattr` with the flags of the request: `XATTR_CREATE` on an
+/// existing name is EEXIST, `XATTR_REPLACE` on a missing name is ENODATA,
+/// both is EINVAL (`setxattr_logged`).
+pub fn handle_setxattr_flags(
+    fs: &SliceFsFilesystem,
+    ino: u64,
+    name: &str,
+    value: &[u8],
+    flags: i32,
 ) -> EmptyResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
     if fs.is_read_only() {
@@ -315,7 +329,7 @@ pub fn handle_setxattr(
     }
     let l = logged();
     let mut lsn = None;
-    let r = fs.setxattr_logged(ino, name, value, &mut l.sink(fs, &mut lsn));
+    let r = fs.setxattr_logged(ino, name, value, flags, &mut l.sink(fs, &mut lsn));
     fs.log_write_out(lsn);
     empty(r)
 }
@@ -1299,6 +1313,54 @@ mod tests {
             XattrResult::Data(data) => assert_eq!(data, b"second"),
             other => panic!("unexpected: {:?}", other),
         }
+    }
+
+    /// `XATTR_CREATE` on an existing name is EEXIST and keeps the value;
+    /// on a new name it sets it.
+    #[test]
+    fn test_handle_setxattr_create_flag() {
+        let (fs, _dir) = fresh_fs();
+        let (ino, fh) = fs.test_create(1, "sxc.txt", 0o644, 0, 0, 0).unwrap();
+        fs.test_release_full(ino, fh).unwrap();
+        assert!(matches!(handle_setxattr_flags(&fs, ino, "user.k", b"one", libc::XATTR_CREATE), EmptyResult::Ok));
+        assert!(matches!(
+            handle_setxattr_flags(&fs, ino, "user.k", b"two", libc::XATTR_CREATE),
+            EmptyResult::Error(e) if e == libc::EEXIST
+        ));
+        match handle_getxattr(&fs, ino, "user.k", 128, 0) {
+            XattrResult::Data(data) => assert_eq!(data, b"one", "the refused set kept the value"),
+            other => panic!("unexpected: {:?}", other),
+        }
+    }
+
+    /// `XATTR_REPLACE` on a missing name is ENODATA (the callback sends
+    /// ENOATTR on macOS) and sets nothing; on an existing name it replaces.
+    #[test]
+    fn test_handle_setxattr_replace_flag() {
+        let (fs, _dir) = fresh_fs();
+        let (ino, fh) = fs.test_create(1, "sxr.txt", 0o644, 0, 0, 0).unwrap();
+        fs.test_release_full(ino, fh).unwrap();
+        assert!(matches!(
+            handle_setxattr_flags(&fs, ino, "user.k", b"one", libc::XATTR_REPLACE),
+            EmptyResult::Error(e) if e == libc::ENODATA
+        ));
+        assert!(matches!(handle_getxattr(&fs, ino, "user.k", 0, 0), XattrResult::Error(e) if e == libc::ENODATA));
+        assert!(matches!(handle_setxattr(&fs, ino, "user.k", b"one"), EmptyResult::Ok));
+        assert!(matches!(handle_setxattr_flags(&fs, ino, "user.k", b"two", libc::XATTR_REPLACE), EmptyResult::Ok));
+        match handle_getxattr(&fs, ino, "user.k", 128, 0) {
+            XattrResult::Data(data) => assert_eq!(data, b"two"),
+            other => panic!("unexpected: {:?}", other),
+        }
+        // Both flags at once: EINVAL, as on Linux.
+        assert!(matches!(
+            handle_setxattr_flags(&fs, ino, "user.k", b"x", libc::XATTR_CREATE | libc::XATTR_REPLACE),
+            EmptyResult::Error(e) if e == libc::EINVAL
+        ));
+        // A missing inode stays ENOENT with a flag.
+        assert!(matches!(
+            handle_setxattr_flags(&fs, 999_999, "user.k", b"x", libc::XATTR_CREATE),
+            EmptyResult::Error(e) if e == libc::ENOENT
+        ));
     }
 
     // ── handle_removexattr ────────────────────────────────────────────────────
