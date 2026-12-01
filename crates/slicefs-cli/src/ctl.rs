@@ -91,6 +91,10 @@ pub(crate) enum Op {
     Commit { sel: Option<String>, message: Option<String>, snapshot: bool, name: Option<String> },
     /// `root set`: set the property `key` of the ref that `sel` names.
     Set { sel: String, key: String, value: Option<String> },
+    /// `root unset`: remove the property `key` of the ref that `sel` names.
+    Unset { sel: String, key: String },
+    /// `root clone`: a ref of `kind` at the last commit of `source`.
+    Clone { source: String, name: Option<String>, kind: crate::cli::CloneKind },
 }
 
 /// The answer to an [`Op`].
@@ -102,8 +106,11 @@ pub(crate) enum Reply {
     /// The result of [`Op::Commit`]: the fields of the JSON line of `root
     /// commit` (the ref ID, the hash, a new commit object, the tag ID).
     Committed { r#ref: String, commit: String, new: bool, tag: Option<String> },
-    /// The result of [`Op::Set`]: the JSON line of the command.
+    /// The result of [`Op::Set`] and [`Op::Unset`]: the JSON line of the
+    /// command.
     PropChanged(crate::roots::PropChanged),
+    /// The result of [`Op::Clone`]: the JSON line of the command.
+    Created(crate::roots::Created),
 }
 
 /// The result of a request.
@@ -223,6 +230,22 @@ fn handle(fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String
                 |meta, id| crate::roots::act_set(meta, id, &key, value.as_deref()),
             );
             (r.map(Reply::PropChanged).map_err(|e| e.to_string()), notes)
+        }
+        Op::Unset { sel, key } => {
+            let mut notes = Vec::new();
+            let r = change(fs, store, &mut notes, |view| crate::roots::decide_unset(view, &sel, &key), |meta, id| crate::roots::act_unset(meta, id, &key));
+            (r.map(Reply::PropChanged).map_err(|e| e.to_string()), notes)
+        }
+        Op::Clone { source, name, kind } => {
+            let mut notes = Vec::new();
+            let r = change(
+                fs,
+                store,
+                &mut notes,
+                |view| crate::roots::decide_clone(view, &source, name.as_deref()),
+                |meta, decided| crate::roots::act_clone(meta, name.as_deref(), kind, decided),
+            );
+            (r.map(Reply::Created).map_err(|e| e.to_string()), notes)
         }
     }
 }

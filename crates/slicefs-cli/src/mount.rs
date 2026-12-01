@@ -652,6 +652,17 @@ pub enum TempEnd {
         /// The last commit of the temp ref.
         commit: slicefs_traits::key::ObjectKey,
     },
+    /// `root set <temp> kind branch` made the temp ref a branch while it was
+    /// mounted (research F13): it stays, at a clean unmount and after a
+    /// crash, with its lock file. No root record moves the head. `commit` is
+    /// the target of the ref in the scan at the stop (after a crash, the next
+    /// mount replays the write log onto it).
+    Promoted {
+        /// The ref, now a branch.
+        id: metadata::registry::RefId,
+        /// The last commit of the ref.
+        commit: slicefs_traits::key::ObjectKey,
+    },
     /// Not a clean unmount, or a step of the removal failed: the temp ref
     /// stays for the crash rule. The note is on stderr.
     Kept {
@@ -662,14 +673,21 @@ pub enum TempEnd {
 
 /// The stdout line of the end of a temp ref (CONTEXT [Unmount output]):
 /// `temp branch <id> removed; final commit <hash>`, or with `json` one JSON
-/// line with `temp_branch`, `removed` and `final_commit`. `None` for a kept
-/// temp ref: its note goes to stderr.
+/// line with `temp_branch`, `removed` and `final_commit`. A promoted ref
+/// (research F13) has its own line, which says that the ref stays, and its
+/// JSON has `removed` false and `promoted` true. `None` for a kept temp ref:
+/// its note goes to stderr.
 pub fn temp_end_line(end: &TempEnd, json: bool) -> Option<String> {
-    let TempEnd::Removed { id, commit } = end else { return None };
-    Some(if json {
-        serde_json::json!({ "temp_branch": id.to_string(), "removed": true, "final_commit": commit.to_hex() }).to_string()
-    } else {
-        format!("temp branch {id} removed; final commit {}", commit.to_hex())
+    Some(match end {
+        TempEnd::Removed { id, commit } if json => {
+            serde_json::json!({ "temp_branch": id.to_string(), "removed": true, "final_commit": commit.to_hex() }).to_string()
+        }
+        TempEnd::Removed { id, commit } => format!("temp branch {id} removed; final commit {}", commit.to_hex()),
+        TempEnd::Promoted { id, commit } if json => {
+            serde_json::json!({ "temp_branch": id.to_string(), "removed": false, "promoted": true, "final_commit": commit.to_hex() }).to_string()
+        }
+        TempEnd::Promoted { id, commit } => format!("temp branch {id} was made a branch while mounted; it stays; final commit {}", commit.to_hex()),
+        TempEnd::Kept { .. } => return None,
     })
 }
 
@@ -2216,5 +2234,15 @@ mod tests {
         assert_eq!(v, serde_json::json!({"temp_branch": id.to_string(), "removed": true, "final_commit": hex}));
         assert_eq!(temp_end_line(&TempEnd::Kept { id }, false), None);
         assert_eq!(temp_end_line(&TempEnd::Kept { id }, true), None);
+        let promoted = TempEnd::Promoted { id, commit };
+        assert_eq!(
+            temp_end_line(&promoted, false),
+            Some(format!("temp branch {id} was made a branch while mounted; it stays; final commit {hex}"))
+        );
+        assert_eq!(
+            temp_end_line(&promoted, true),
+            Some(format!(r#"{{"final_commit":"{hex}","promoted":true,"removed":false,"temp_branch":"{id}"}}"#)),
+            "the text in docs/user/roots.md"
+        );
     }
 }

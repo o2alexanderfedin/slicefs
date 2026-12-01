@@ -887,3 +887,94 @@ fn a_failed_final_commit_keeps_the_temp_ref() {
     assert_eq!(state.head.unwrap().owner, t, "the temp ref still owns the head");
     assert!(state.registry.get(&t).is_some(), "the temp ref stays");
 }
+
+/// `slicefs root <sub> <store> <extra...>` against a store that a mount of
+/// this process holds: stdout and stderr go to files under `dir`, and the
+/// client runs with a 30 s deadline. Returns the exit code, stdout and
+/// stderr.
+fn online_root(dir: &Path, tag: &str, sub: &str, store: &Path, extra: &[&str]) -> (Option<i32>, String, String) {
+    let out = dir.join(format!("{tag}.out"));
+    let err = dir.join(format!("{tag}.err"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_slicefs"))
+        .args(["root", sub, store.to_str().unwrap()])
+        .args(extra)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(std::fs::File::create(&err).unwrap())
+        .spawn()
+        .expect("run slicefs");
+    let t = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if t.elapsed() > std::time::Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the client ran for more than 30 s; stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    (status.code(), std::fs::read_to_string(&out).unwrap(), std::fs::read_to_string(&err).unwrap())
+}
+
+/// A temp mount of the head commit of `store` with the file `p.txt`, and
+/// its temp ref made a branch through the mount (`root set <temp> kind
+/// branch`). Returns the mount, the ref, `main` and the commit of the start.
+fn promoted_temp_mount(dir: &Path, store: &Path) -> (Started, RefId, RefId, ObjectKey) {
+    let start_head = head(store);
+    let (main, h) = (start_head.owner, start_head.commit);
+    let started = start(store, &temp_args(&h.to_hex()), None).unwrap();
+    let t = started.fs.meta().owner();
+    write_file(&started.fs, "p.txt", b"on the promoted branch");
+    let (code, stdout, stderr) = online_root(dir, "promote", "set", store, &[&t.to_string(), "kind", "branch"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, format!("ref {t}: kind set\n"));
+    let e = started.fs.meta().registry().get(&t).cloned().unwrap();
+    assert_eq!((e.kind, e.expires_at()), (RefKind::Branch, None), "the mount made the temp ref a branch");
+    (started, t, main, h)
+}
+
+/// CONTEXT [Research F13], Pitfall 9: a temp ref that `root set <temp> kind
+/// branch` made a branch while mounted stays at the clean unmount: the stop
+/// reports `Promoted` with the final commit, no switch record moves the
+/// head, the ref keeps its lock file, and `main` does not move.
+#[test]
+fn promoted_while_mounted_stays() {
+    let (dir, store) = seeded();
+    let (started, t, main, h) = promoted_temp_mount(dir.path(), &store);
+    assert!(started.fs.shutdown(), "the final commit must work");
+    let report = started.stop();
+    let Some(TempEnd::Promoted { id, commit }) = report.temp else { panic!("the promoted ref must stay: {report:?}") };
+    assert_eq!(id, t);
+    let state = scan(&store);
+    let e = state.registry.get(&t).cloned().expect("the promoted ref stays");
+    assert_eq!((e.kind, e.expires_at(), e.target), (RefKind::Branch, None, commit));
+    let tip = state.head.expect("a head");
+    assert_eq!((tip.owner, tip.commit), (t, commit), "the head stays with the promoted ref");
+    assert!(state.log.is_empty(), "no write log");
+    assert_eq!(file_in(&store, &commit, "p.txt").as_deref(), Some(&b"on the promoted branch"[..]));
+    assert_eq!(entry_of(&store, &main).target, h, "main did not move");
+    assert!(RootLock::path(&store, &t).exists(), "the lock file of the ref stays");
+}
+
+/// F13: the same promote, then a stop with no shutdown (a crash). The stop
+/// reports `Promoted` with the last commit of the ref and prints no kept
+/// note. The next mount of `main` replays the write log onto the ref, and
+/// the sweep gives it no end time: it is a branch.
+#[test]
+fn promoted_then_crash_stays() {
+    let (dir, store) = seeded();
+    let (started, t, main, h) = promoted_temp_mount(dir.path(), &store);
+    started.fs.meta().flush_wal().unwrap();
+    assert_eq!(started.stop().temp, Some(TempEnd::Promoted { id: t, commit: h }), "the crash keeps the promoted ref");
+
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    assert_eq!(started.fs.meta().owner(), main, "the next mount opens main");
+    let e = entry_of(&store, &t);
+    assert_eq!((e.kind, e.expires_at()), (RefKind::Branch, None), "a branch with no end time");
+    assert_ne!(e.target, h, "the replay committed onto the ref");
+    assert_eq!(file_in(&store, &e.target, "p.txt").as_deref(), Some(&b"on the promoted branch"[..]));
+    unmount(started);
+    assert_eq!(entry_of(&store, &t).kind, RefKind::Branch);
+}

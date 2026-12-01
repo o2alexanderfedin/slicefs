@@ -310,6 +310,27 @@ The line goes to the stdout of the mount process. `slicefs unmount` does not
 print it. If the mount process runs in the background, send its stdout to a
 file, or the final commit is lost.
 
+A temp ref that `slicefs root set <store> <id> kind branch` made a branch while
+it was mounted (see [Keep a temporary branch](#keep-a-temporary-branch)) is not
+removed. The mount writes no root record for it: the ref stays the owner of the
+head, at its final commit, and keeps its lock file `roots/<id>.lock`. The mount
+process prints this line on stdout in place of the line above:
+
+```
+temp branch <id> was made a branch while mounted; it stays; final commit <hash>
+```
+
+With `--json`, it prints this JSON line:
+
+```
+{"final_commit":"<hash>","promoted":true,"removed":false,"temp_branch":"<id>"}
+```
+
+The ref also stays as a branch when the mount does not end cleanly. Then
+`<hash>` is the last commit of the ref, and the next mount replays the write
+log of the mount onto the ref and commits it. The next writable mount gives
+the ref no end time, because it is a branch.
+
 When the file system of the mount did not end cleanly, the mount keeps the temp
 ref. This occurs when the FUSE session ends with no final commit (for example,
 when the mount itself fails), when the final commit fails (for example, when
@@ -480,9 +501,9 @@ no ref matches "nosuchref"
 
 `root set`, `root unset`, `root clone`, `root delete`, `pin add` and `pin
 rm` change the store. When another command holds the store, they stop as
-`root create` does. On a mounted store, the mount runs `root set`, and the
-other commands stop as `root create` does (see the section on a mounted
-store).
+`root create` does. On a mounted store, the mount runs `root set`, `root
+unset` and `root clone`, and the other commands stop as `root create` does
+(see the section on a mounted store).
 They commit only when the write log is empty, as `root create` does. `root
 log` and `pin list` change nothing and have no such limit.
 
@@ -584,7 +605,9 @@ The command refuses these changes, and a refused command writes nothing:
 | `set <ref> kind branch` for a branch, a tag or a pin | `ref <id> is a tag: only a temporary branch can change its kind, and only to branch: root set <store> <ref> kind branch` (`a branch` or `a pin` for those kinds) |
 
 A tag or a pin never becomes a branch, so no command makes a read-only ref
-writable. On a mounted store, the mount runs the command.
+writable. On a mounted store, the mount runs the command. So you can keep the
+temp ref of a temp mount while the mount runs. The ref then stays at the
+unmount (see [At the unmount](#at-the-unmount)).
 
 ## `slicefs root unset <store> <ref> <key>`
 
@@ -618,6 +641,10 @@ refused and writes nothing:
 kind is the kind of the ref, not a property; a temporary branch becomes a branch with: root set <store> <ref> kind branch
 ```
 
+On a mounted store, the mount runs the command, as for `root set`. The output
+and the error messages are the same, and a commit of the mounted ref after the
+check and before the write does not make the command fail.
+
 ## `slicefs root clone <store> <source> [--name N] [--kind branch|tag]`
 
 Makes a new ref at the commit of `<source>` and prints its ID. `<source>`
@@ -638,6 +665,11 @@ the store gets a new commit, the clone stays at the old commit.
 
 If a crash left a write log for the source, the clone takes the last
 committed state of the source. The next mount replays the log.
+
+On a mounted store, the mount runs the command (see the section on a mounted
+store). A clone of the mounted ref takes its last commit. The writes after
+that commit are not in the clone. For the current state, run `slicefs root
+commit <store>` first, then the clone.
 
 With `--json`, the command prints `{"id": ..., "target": ...}`.
 
@@ -1234,12 +1266,12 @@ request server. `root list` and `pin list` then read the store.
 
 ### The commands that run on a mounted store
 
-In this release, `root list`, `pin list`, `root commit` and `root set` run on
-a mounted store. A change of a ref (`root set`) is one synced record before
-the command returns, also under `--wal-strategy no-wal`. Each other root and
-pin command (`root create`, `root unset`, `root clone`, `root delete`, `pin
-add` and `pin rm`) stops on a mounted store with this message, and writes
-nothing:
+In this release, `root list`, `pin list`, `root commit`, `root set`, `root
+unset` and `root clone` run on a mounted store. A change of the refs (`root
+set`, `root unset` and `root clone`) is one synced record before the command
+returns, also under `--wal-strategy no-wal`. Each other root and pin command
+(`root create`, `root delete`, `pin add` and `pin rm`) stops on a mounted store
+with this message, and writes nothing:
 
 ```
 <store> is mounted, and <command> does not run on a mounted store yet; unmount the store first
@@ -1249,7 +1281,8 @@ nothing:
 
 A tag or a pin mount changes no ref. On such a mount, a command that runs on
 a mounted store and changes a ref (in this release, `root commit
---snapshot` and `root set`) stops with this message, and writes nothing:
+--snapshot`, `root set`, `root unset` and `root clone`) stops with this
+message, and writes nothing:
 
 ```
 <store> is mounted read-only (ref <id>, a <kind>); a read-only mount changes no ref; unmount it, then run the command again
@@ -1276,9 +1309,9 @@ ref has reached its end time, so a `root commit` with no change writes
 nothing. With `--snapshot`, `root commit` makes a ref, so it always runs the
 pass. On a mounted store, the mount runs the pass of `root commit` with the
 same rule (not on a tag or a pin mount), and the command prints the notes of
-the pass on stderr. The mount also runs the pass of `root set`, as an offline
-command does, and the command prints the notes. No other command runs the
-pass.
+the pass on stderr. The mount also runs the pass of `root set`, `root unset`
+and `root clone`, as an offline command does, and the command prints the
+notes. No other command runs the pass.
 
 `root list`, `root log` and `pin list` never remove a ref. A pin that has
 ended stays in their output, with its end time in the column `EXPIRES`, until
