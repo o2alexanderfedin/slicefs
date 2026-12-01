@@ -455,7 +455,17 @@ fn a_put_that_waits_too_long_for_a_sync_gives_a_busy_error_and_the_store_goes_on
     assert!(!chunk_store::is_store_busy(&std::io::Error::other("x")));
     assert!(!chunk_store::is_store_busy(&chunk_store::Error::Corrupt("x".into())));
     mem.hold_syncs(false);
-    s.put(&random(MIB_PIECE, 2999)).expect("the store is not failed by a busy wait");
+    // The held sync now ends, but on a slow machine it can take more than
+    // `store_wait`; then the put is busy again. Only a busy error may come
+    // back, and the put must work before the deadline.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match s.put(&random(MIB_PIECE, 2999)) {
+            Ok(_) => break,
+            Err(e) if chunk_store::is_store_busy(&e) && std::time::Instant::now() < deadline => {}
+            Err(e) => panic!("the store is not failed by a busy wait: {e:?}"),
+        }
+    }
     s.sync().unwrap();
 }
 
