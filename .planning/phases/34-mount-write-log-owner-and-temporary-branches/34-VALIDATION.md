@@ -23,7 +23,7 @@ created: "2026-11-30"
 | **Quick run command** | `timeout 900 cargo test -p slicefs-cli --test <file> </dev/null` (or `--lib <filter>`), plus `cargo check --workspace --all-targets </dev/null` |
 | **Crash method** | `started.fs.meta().flush_wal()`, then `started.stop()` with no `shutdown` (assumption A5, confirmed first in 34-01 Task 1). A library-built file system: `flush_wal`, then drop it with no commit. Never leak a `Started` or a file system (the store flock would stay held in the test process). Tests that crash keep `commit_interval_secs: 0` |
 | **Clean unmount** | `started.fs.shutdown()`, then `started.stop()` |
-| **Plan gate** | one background job per plan: `cargo test --workspace` (more than 10 minutes), then `scripts/safety/clippy.sh`, then `scripts/docker-linux-test/run.sh test`, each into `target/34-NN-gate-<name>.log` with an `EXIT=` line; waited in slices of `timeout 590` |
+| **Plan gate** | one background job per plan, run in `bash -c` (the zsh login shell stops on an unmatched glob): `cargo test --workspace` (more than 10 minutes), then `scripts/safety/clippy.sh`, then `scripts/docker-linux-test/run.sh test`, each into `target/34-NN-gate-<name>.log` with an `EXIT=` line; wait for the job's exit notice (poll with `timeout 590` only as a fallback); a job that ended with no `EXIT=` line in the Docker log died and is started again after a fix |
 | **Estimated runtime** | under 60 s per quick command after the build (a test binary can take about 16 s to start in the large `target/`); the plan gate takes more than 10 minutes |
 
 Never mount on the macOS host. Docker `kill -9` crash rounds with refs are Phase 36 (CONTEXT [Tests]).
@@ -77,7 +77,7 @@ SC4 note: the roadmap says a crashed temp branch is "replayed and then reaped at
 |-----------|-------------|---------|--------|
 | 34-01-T1 (tracer, A5 first) | MNT-01, MNT-03 | `cargo test -p slicefs-cli --test mount_roots_tests` (7 or more); `--lib cli`; `--test root_commands_tests --test pin_expiry_tests --test commit_object_tests --test store_header_tests` | ⬜ |
 | 34-01-T2 | MNT-03 (WR-02) | `cargo test -p slicefs-cli --test mount_roots_tests` (10 or more); `--lib mount_target`; `--test root_commands_tests --test pin_expiry_tests` | ⬜ |
-| 34-01-T3 | docs | doc gates (old mount sentence gone from roots.md and limits.md; `--root`, `kind branch`, switch text present) | ⬜ |
+| 34-01-T3 | docs | doc gates (old mount sentence gone from roots.md and limits.md; `--root`, `Ref: `, `named by no ref` in roots.md; `write_switch_segment` in write-log.md) | ⬜ |
 | 34-02-T1 | TMP-03 | `cargo test -p slicefs-cli --test temp_branch_tests` (4 or more); `--test root_commands_tests --lib cli` | ⬜ |
 | 34-02-T2 | MNT-01 | `cargo test -p slicefs-cli --test mount_roots_tests` (12 or more) | ⬜ |
 | 34-03-T1 | MNT-03 | `cargo test -p slicefs-cli --test mount_roots_tests`; `--lib mount_target`; `--test pin_expiry_tests --test root_commands_tests --test write_log_replay_tests` | ⬜ |
