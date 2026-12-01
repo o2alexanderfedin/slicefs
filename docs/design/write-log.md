@@ -123,7 +123,9 @@ branch, and its registry checkpoint leaves the temp ref out. It does not use
 that no ref names, and the next mount would keep it as a new temp ref. In all
 other cases the temp ref stays, and the next mount replays its log onto it. The
 mount process prints `temp branch <id> removed; final commit <hash>` (one JSON
-line with `--json`).
+line with `--json`). The tests in `temp_branch_tests.rs` are
+`temp_mount_cleans_up`, `a_temp_mount_with_no_write_cleans_up` and
+`a_temp_mount_that_did_not_shut_down_keeps_its_ref`.
 
 ## Replay
 

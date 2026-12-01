@@ -266,9 +266,9 @@ JSON line in place of this line. The other lines of the mount stay text.
 The mount prints the line also when the mount ends with an error. The line then
 comes before the error message.
 
-After the unmount, no ref names the final commit, so the next GC frees it (the
-offline `slicefs gc`, or the online GC of the next mount). To keep the final
-commit, pin it before that GC:
+After the unmount, the temp ref does not name the final commit. If no other
+ref names it, the next GC frees it (the offline `slicefs gc`, or the online GC
+of the next mount). To keep the final commit, pin it before that GC:
 
 ```
 slicefs pin add <store> <hash>

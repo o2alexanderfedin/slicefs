@@ -107,6 +107,7 @@ Run once on the final tree, before the commit:
 - `docs/user/roots.md`, "At the unmount" (34-06 handoff 1, WINDOWS entry 3 closed): what a clean unmount is (`slicefs unmount`, SIGTERM/SIGINT/SIGHUP, the macOS volume unmount); the last commit, the one root record to the default branch with the temp ref left out, no other ref changes, the lock file goes; the stdout line and the JSON line (quoted); the line also comes before a mount error; the final commit stays until the next GC, and `slicefs pin add <store> <hash>` keeps it; a background daemon prints to its own stdout, and `slicefs unmount` does not print the line (Pitfall 11); a stop that did not end cleanly keeps the ref and prints the note (quoted); a crash keeps it with no note; a kept ref has no end time in this version, with the keep and delete commands.
 - `docs/design/write-log.md`: the switch at the stop of a temp mount.
 - `cli.rs` `--temp` help.
+- A second docs commit (after the review): `roots.md` says the next GC frees the final commit only if no other ref names it (a temp mount with no write ends at H, which `main` still names), and `write-log.md` names the three new stop tests. No code changed and no test reads the docs, so the green gate on the code stands. `commits` and `plan_head_after` above count the code commit only.
 
 ## Notes
 
