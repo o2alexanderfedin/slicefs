@@ -288,10 +288,13 @@ The mount is refused when (SliceFS does the checks in this order):
   now (M8).
 - The write log has records to replay (M7).
 
-The daemon has no EROFS check for each request. With `RO`, the kernel stops
-the write requests. A write that reached the daemon would fail in the
-read-only chunk store. A metadata change would stay in RAM and is not
-committed.
+Each request that changes the store gets `EROFS` from the daemon, beside the
+kernel `RO` option. A backend may not honour `RO`, so the daemon does not rely
+on it. The requests are `setxattr`, `removexattr`, `write`, `create`, `mkdir`,
+`mknod`, `symlink`, `link`, `unlink`, `rmdir`, `rename` and `setattr`. An `open`
+with a write access mode, or with `O_TRUNC`, gets `EROFS` too. The check comes
+before the request changes anything or adds a record to the write log. Reads
+work as before. `fallocate` keeps its `ENOSYS` reply, as it changes nothing.
 
 Commands that read: `stats`, `scrub`, and `mount` in this
 read-only mode. Commands that write: `seed`, `gc`, `rehash`.

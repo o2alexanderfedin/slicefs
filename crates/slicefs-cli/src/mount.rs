@@ -1591,8 +1591,23 @@ mod tests {
         read_all(&s.fs, 1, "", &mut got);
         got.sort();
         assert!(got == source_files(), "the files read through the handlers equal the source");
+        // A change that reaches the daemon (a backend may not honour `RO`) gets EROFS.
+        assert!(
+            matches!(
+                crate::handlers::handle_create(&s.fs, 1, "new.txt", 0o644, 0, 0, 0, libc::O_WRONLY),
+                crate::handlers::CreateResult::Error(e) if e == libc::EROFS
+            ),
+            "create on a ro_compat mount gives EROFS"
+        );
+        assert!(
+            matches!(
+                crate::handlers::handle_mkdir(&s.fs, 1, "newdir", 0o755, 0, 0, 0),
+                crate::handlers::EntryResult::Error(e) if e == libc::EROFS
+            ),
+            "mkdir on a ro_compat mount gives EROFS"
+        );
         let t1 = tree(&store);
-        assert!(t1 == t0, "the setup and the reads changed the store tree:\n{}", diff(&t0, &t1));
+        assert!(t1 == t0, "the setup, the reads and the refused changes changed the store tree:\n{}", diff(&t0, &t1));
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         s.stop();
         let t2 = tree(&store);

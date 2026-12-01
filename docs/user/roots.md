@@ -187,6 +187,8 @@ not `mounted` (`"mounted": false` in the JSON). The shared store lock that the
 read-only mount holds still stops every command that changes the store,
 so no delete and no expiry can run while the mount runs.
 
+A change in a read-only mount fails with `EROFS` (read-only file system).
+
 ## `slicefs root create <store> [--name N]`
 
 Makes a new branch at a new commit of an empty tree (an empty root
