@@ -29,6 +29,8 @@ refs that have reached their end time (see the section on expiry).
 the store. `<ref>` is a full ID, a name or an ID prefix (see the section on the
 `<ref>` argument). A branch mounts writable. A tag or a pin mounts read-only
 (see the section on a tag or a pin mount). A mount has no `--read-only` flag.
+To mount a commit writable with no change to a branch, use `--commit <hash>
+--temp` in place of `--root` (see the section on temporary branches).
 
 A temp ref is refused with the command that keeps it as a branch (see the
 section `Keep a temporary branch`). After that command, `--root` mounts it:
@@ -58,7 +60,7 @@ Ref: <id> (<name>), tag, read-only.
 ```
 
 The first line is for a branch, the second for a tag. A pin has `pin` in its
-place. `<name>` is `-` when the ref has no name. A store that has no refs prints
+place. A temp mount prints `Ref: <id> (-), temp, writable.` `<name>` is `-` when the ref has no name. A store that has no refs prints
 no such line.
 
 A store has one mount at a time, also for two different refs. A second mount of
@@ -170,7 +172,79 @@ the state. After the command of the note, `slicefs mount --root <id>` mounts it.
 A store that has no refs gets no such branch. A mount of a store that has refs
 and a head that a ref names gets none either.
 
-A mount that is refused makes no such branch.
+A mount that is refused makes no such branch. One case is the exception: a
+temp mount keeps the head first and then checks its commit (see the section on
+temporary branches). When that check refuses the mount, the branch of the head
+stays and ends after its 24 hours.
+
+## Temporary branches
+
+```
+slicefs mount <mountpoint> --store <store> --commit <hash> --temp
+```
+
+This command mounts the commit `<hash>` writable. It does not move a branch: it
+makes a new ref of kind `temp` at the commit and mounts that ref.
+
+- `<hash>` is a full commit hash: 66 hex digits, in lower or upper case. A
+  prefix or a ref name is not accepted. `slicefs root log <store> <ref> --json`
+  shows full hashes.
+- The mount checks the commit as `slicefs pin add <store> <hash>` does (see
+  [How the target is checked](#how-the-target-is-checked)). The object must be
+  a commit. If the head and the refs do not name it, the mount reads all objects
+  of the commit first, so a large state takes more time. No GC runs during the
+  check: the mount holds the store lock, and its online GC starts after the
+  temp ref is made.
+- The new ref has the kind `temp`, the target `<hash>` and the parent `<hash>`.
+  It has no name. It has no end time (`expires`) while it is mounted: the mount
+  holds the lock of the ref, so the expiry pass and `root delete` do not remove
+  it. It is not the default branch.
+- Before the first request, the mount writes one record that makes the temp
+  ref the owner of the head (see the section on the write log of a mount). So
+  the writes and the commits of the mount move only the temp ref. The commit
+  `<hash>` and all branches do not change.
+- If the head belongs to no ref, the mount first keeps the head as another
+  temporary branch with an end time (see the section on a head that no ref
+  names).
+
+`--commit` needs `--temp`, and `--temp` needs `--commit`. `--commit` cannot go
+with `--root`. The command line refuses these mixes before the mount starts.
+
+The mount refuses these cases, and a refused temp mount makes no temp ref:
+
+| Case | Message |
+|---|---|
+| The hash is not 66 hex digits | `<text> is not a commit hash: a commit hash is 66 hex digits; slicefs root log --json shows full hashes` |
+| The object is not a commit, or is not in the store | `registry change refused: ref <id>: target <66 hex digits> is not a commit: <reason>` |
+| The commit is not whole | `registry change refused: ref <id>: target <66 hex digits> is not whole in the store: <reason>` |
+| The store has no refs | `the store at <store> has no refs, so a temporary branch has no default branch to return to; make a branch first with: slicefs root create <store> --name <name>, then: slicefs root set <store> <name> default` |
+| The store has refs and no default branch | The message in the section on a store with no default branch |
+| The store has an unknown `ro_compat` feature flag (this release can only read it) | `a temporary branch needs a store that this release can write` |
+
+`<id>` is the ID that the temp ref would have. The mount did not store it.
+
+A store with no refs has no default branch, so a temp mount of it has no branch
+to return to. Make a branch first, then make it the default branch:
+
+```
+slicefs root create <store> --name <name>
+slicefs root set <store> <name> default
+```
+
+The refusals of the hash text and of a store that this release can only read
+come before the mount takes a lock. The refusals of a store with no refs or
+with no default branch come after the store lock and before any write. The
+check of the commit comes after the replay of a write log that a crash left (see
+the section on the write log of a mount). When the check refuses, the mount can
+leave one new segment file with no record in it. The next commit removes that
+file.
+
+### At the unmount
+
+In this version, an unmount keeps the temp ref. It stays the owner of the head,
+with no end time. The next mount of the default branch does not change it. To
+keep it, run `slicefs root set <store> <id> kind branch`. To remove it, run
+`slicefs root delete <store> <id>`.
 
 ## `slicefs root list <store>`
 
@@ -335,7 +409,9 @@ An error makes no change to the ref (see [What a refused command writes](#what-a
 
 A temp ref ends after its end time: the expiry pass removes it, and the next GC
 frees the data that only it holds. A mount makes such a ref when it keeps a head
-that no ref names (see the section on a mount of a ref). To keep it, run:
+that no ref names (see the section on a mount of a ref). The temp ref of a temp
+mount has no end time (see the section on temporary branches). To keep a temp
+ref as a branch, run:
 
 ```
 slicefs root set <store> <ref> kind branch

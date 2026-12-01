@@ -151,8 +151,9 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   not mounted otherwise. See [docs/user/roots.md](roots.md).
 - Refs are made and removed offline with `slicefs root` and `slicefs pin`
   (see [docs/user/roots.md](roots.md)). A mount opens one ref: the one
-  that `--root <ref>` names, or the default branch. A branch mounts
-  writable, a tag or a pin read-only. A store has one mount at a time and
+  that `--root <ref>` names, or the default branch, or a new temporary
+  branch at the commit of `--commit <hash> --temp`. A branch and a
+  temporary branch mount writable, a tag or a pin read-only. A store has one mount at a time and
   one writable root; more writable roots per mount are a
   design only
   ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
