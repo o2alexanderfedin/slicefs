@@ -706,3 +706,102 @@ fn the_pass_time_survives_a_commit_and_a_reload() {
     close_fs(fs);
     assert!(registry_of(&store).high_water() >= base + 5000, "{}", registry_of(&store).high_water());
 }
+
+// ── The pass in the commands ─────────────────────────────────────────────────
+
+/// The IDs in the JSON of `root list`.
+fn listed_ids(store: &Path) -> Vec<String> {
+    json_of(&["root", "list", store.to_str().unwrap()])["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// PIN-02: a changing command removes an ended pin first.
+#[test]
+fn a_mutating_command_removes_an_ended_pin_first() {
+    let (_dir, store, _) = seeded();
+    let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
+    let id = ended.id;
+    plant(&store, vec![ended]);
+
+    let out = root("create", &store, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(&format!("removed expired ref {id}")), "{err}");
+    assert_eq!(pin_list_json(&store)["refs"].as_array().unwrap().len(), 0, "the ended pin is gone");
+    assert!(registry_of(&store).get(&id).is_none());
+    assert!(!RootLock::path(&store, &id).exists(), "its lock file is gone");
+    // The new branch is there: the command still did its own work.
+    assert_eq!(listed_ids(&store).len(), 2, "main and the new branch");
+}
+
+/// T-33-29: while the clock is behind the newest time of the store, a
+/// changing command works but removes nothing and says why.
+#[test]
+fn a_mutating_command_skips_expiry_while_the_clock_is_behind() {
+    let (_dir, store, _) = seeded();
+    let base = base();
+    let tag = ref_at(&store, RefKind::Tag, "later", 1, base + 100 * DAY, &[]);
+    let ended = ref_at(&store, RefKind::Pin, "old", 2, base, &[("expires", "1")]);
+    let id = ended.id;
+    plant(&store, vec![tag, ended]);
+
+    let out = root("create", &store, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("note: expiry skipped: the clock (") && err.contains(") is behind the newest time this store has seen ("), "{err}");
+    assert!(!err.contains("removed expired"), "{err}");
+    let listed = pin_list_json(&store);
+    assert_eq!(listed["refs"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["refs"][0]["id"], id.to_string());
+    assert!(registry_of(&store).high_water() >= base + 100 * DAY, "the high-water time did not go down");
+}
+
+/// The pass runs before the command decides: a command on a ref that has just
+/// ended sees that it is gone.
+#[test]
+fn a_command_on_a_ref_that_just_expired_sees_it_gone() {
+    let (_dir, store, _) = seeded();
+    let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
+    let id = ended.id;
+    plant(&store, vec![ended]);
+
+    let err = failed(&root("clone", &store, &[&id.to_string(), "--name", "x"]), 1);
+    assert!(err.contains("no ref matches"), "{err}");
+    assert!(err.contains(&format!("removed expired ref {id}")), "{err}");
+    // The removal is kept although the command failed.
+    assert!(!listed_ids(&store).contains(&id.to_string()));
+    assert!(registry_of(&store).get(&id).is_none());
+    // No clone was made.
+    assert_eq!(listed_ids(&store).len(), 1);
+}
+
+/// T-33-31: a reader shows an ended pin and removes nothing.
+#[test]
+fn readers_never_expire() {
+    let (_dir, store, _) = seeded();
+    let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
+    let id = ended.id;
+    plant(&store, vec![ended]);
+    let listing = segment_listing(&store);
+    let state = state_of(&store);
+
+    let out = pin("list", &store, &[]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("old"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("expired"));
+    assert_eq!(pin_list_json(&store)["refs"][0]["id"], id.to_string());
+    let out = root("list", &store, &[]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("old"));
+    assert!(listed_ids(&store).contains(&id.to_string()));
+    let log = root("log", &store, &["main"]);
+    assert!(log.status.success(), "{}", String::from_utf8_lossy(&log.stderr));
+
+    assert_eq!(segment_listing(&store), listing, "no segment was made or removed");
+    assert_eq!(state_of(&store), state);
+    assert!(registry_of(&store).get(&id).is_some());
+}

@@ -29,6 +29,7 @@ use slicefs_traits::metadata::MetadataStore;
 
 use crate::cli::{CloneKind, RootCmd};
 use crate::content;
+use crate::expiry;
 use crate::header::{self, StoreLock, Want};
 use crate::mount;
 
@@ -381,9 +382,13 @@ pub(crate) struct View<'a> {
 /// command writes nothing), the writable open, `act`, then the commit rule of
 /// [`Offline::finish`]. It never calls a loader of `mount.rs`.
 ///
-/// `decide` is `Fn`: the expiry pass of a later plan runs right after the
-/// open and calls it again on the registry that the open store holds.
-/// `decide` copies what `act` needs (such as `now`) into `D`.
+/// `decide` is `Fn`: the expiry pass ([`expiry::run_pass`], with the `now` of
+/// the command) runs right after the open. When it removed a ref, the driver
+/// calls `decide` again on the registry that is left, and `act` gets that
+/// result. If the second call refuses, the removals stay (each is a synced
+/// record), the store closes with `finish`, and the command fails with the
+/// refusal. The read-only commands never run the pass. `decide` copies what
+/// `act` needs (such as `now`) into `D`.
 pub(crate) fn with_offline_store<D, T>(
     store: &Path,
     decide: impl Fn(&View) -> Result<D, Box<dyn Error>>,
@@ -405,8 +410,29 @@ pub(crate) fn with_offline_store<D, T>(
     let now = Now::read();
     let state = scan_store(&store.join("segments")).map_err(|e| format!("failed to load segments: {e}"))?;
     let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", store.join("segments").display()))?;
-    let decided = decide(&View { registry: &state.registry, owner: head.owner, log_is_empty: state.log.is_empty(), now })?;
+    let mut decided = decide(&View { registry: &state.registry, owner: head.owner, log_is_empty: state.log.is_empty(), now })?;
     let off = open_offline(store, &lock, &state)?;
+    // The expiry pass (PIN-02): one `now` for the command and for the pass.
+    match expiry::run_pass(&off.meta, store, now.secs) {
+        Ok(report) if !report.removed.is_empty() => {
+            // Refs went: decide again on the registry that is left. The
+            // removals are durable, so a refusal still closes the store the
+            // normal way (`finish`), and the command error is reported.
+            let registry = off.meta.registry();
+            match decide(&View { registry: &registry, owner: head.owner, log_is_empty: state.log.is_empty(), now }) {
+                Ok(d) => decided = d,
+                Err(e) => {
+                    let _ = off.finish();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            let _ = off.abort();
+            return Err(e);
+        }
+    }
     match act(&off, decided) {
         Ok(v) => {
             off.finish()?;
@@ -850,6 +876,53 @@ mod tests {
         assert!(p.contains('a') && p.contains('b'), "{p:?}");
         assert!(!printable("a\nb\r\u{7}").chars().any(char::is_control));
         assert_eq!(printable("Grüße"), "Grüße");
+    }
+
+    /// The driver runs `decide` again after an expiry pass that removed a
+    /// ref, and `act` gets the second result (PIN-02). The `D` of the
+    /// second call is built from the registry that is left.
+    #[test]
+    fn the_driver_decides_again_after_a_removal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let store = dir.path().join("store");
+        crate::seed::run_seed(&store, &src, None).unwrap();
+
+        // A store with no ended ref: one call of `decide`, and its result.
+        let calls = std::cell::Cell::new(0u32);
+        let count = |view: &View| {
+            calls.set(calls.get() + 1);
+            Ok(view.registry.len())
+        };
+        let before = with_offline_store(&store, count, |_, n| Ok(n)).unwrap();
+        assert_eq!((before, calls.get()), (1, 1));
+
+        // Plant a pin that ended at time 1 (the pass of this call comes
+        // before `act`, so the pin is still there for the next call).
+        with_offline_store(
+            &store,
+            |view| Ok(view.now.secs),
+            |off, secs| {
+                let target = off.head.0;
+                let props = [("expires".to_owned(), "1".to_owned())].into_iter().collect();
+                off.meta.put_ref(RefEntry { id: RefId::new_v7(secs * 1000, [9; 10]), kind: RefKind::Pin, target, created_at: secs, parent: None, props })?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(read_registry(&store).unwrap().registry.len(), 2);
+
+        calls.set(0);
+        let after = with_offline_store(&store, count, |_, n| Ok(n)).unwrap();
+        assert_eq!(calls.get(), 2, "decide ran again after the removal");
+        assert_eq!(after, 1, "act got the result of the second decide");
+        assert_eq!(read_registry(&store).unwrap().registry.len(), 1);
+
+        // Nothing ended: no second call.
+        calls.set(0);
+        with_offline_store(&store, count, |_, n| Ok(n)).unwrap();
+        assert_eq!(calls.get(), 1);
     }
 
     /// A fake store for `walk_log`: the commits it holds, the keys that are
