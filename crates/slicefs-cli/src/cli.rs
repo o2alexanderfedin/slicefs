@@ -284,8 +284,8 @@ pub enum Cmd {
 
     /// Pins keep a commit alive through GC.
     ///
-    /// `pin list` reads a store that a mount holds: it asks the mount. `pin
-    /// add` and `pin rm` need a store that no mount holds.
+    /// `pin list` reads a store that a mount holds: it asks the mount. On a
+    /// mounted store, the mount runs `pin add` and `pin rm`.
     Pin {
         #[command(subcommand)]
         cmd: PinCmd,
@@ -491,8 +491,8 @@ pub enum PinCmd {
     ///
     /// Give a full commit hash (66 hex digits) or `--ref`, the ref whose
     /// commit is pinned. A hash is checked: the commit and all that it holds
-    /// must be in the store. `--ttl` sets the end time of the pin. The store
-    /// must not be mounted.
+    /// must be in the store. `--ttl` sets the end time of the pin. On a
+    /// mounted store, the mount runs the command.
     Add {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -529,7 +529,7 @@ pub enum PinCmd {
     ///
     /// Only a pin is taken: a branch, a tag and a temp ref are refused (use
     /// `root delete` for those). The command frees no object: the next GC
-    /// does. The store must not be mounted.
+    /// does. On a mounted store, the mount runs the command.
     Rm {
         /// Path to the SliceFS block store directory.
         store: PathBuf,

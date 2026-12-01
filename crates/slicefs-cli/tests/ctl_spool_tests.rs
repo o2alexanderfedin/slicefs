@@ -351,28 +351,6 @@ fn a_crash_leftover_mount_lock_does_not_decide() {
     assert!(names.iter().any(|n| n == "b"), "the branch was made: {names:?}");
 }
 
-/// LIVE-02, interim: on a mounted store, each changing command stops with
-/// the text that names it, and writes nothing.
-#[test]
-fn every_changing_command_on_a_mounted_store_gives_the_interim_text() {
-    let (dir, store, _main) = seeded();
-    let started = mount(&store);
-    let before = segment_listing(&store);
-    let cases: [(&str, &str, &[&str]); 2] = [
-        ("pin", "add", &["--ref", "main"]),
-        ("pin", "rm", &["main"]),
-    ];
-    for (group, sub, extra) in cases {
-        let run = command(dir.path(), &format!("{group}-{sub}"), false, group, sub, &store, extra);
-        assert_eq!(run.code, Some(1), "{group} {sub}: {}", run.stderr);
-        let want = format!("{} is mounted, and {group} {sub} does not run on a mounted store yet; unmount the store first", store.display());
-        assert!(run.stderr.contains(&want), "{group} {sub}: {}", run.stderr);
-        assert_eq!(spool_files(&store), Vec::<String>::new(), "{group} {sub} sent no request");
-    }
-    assert_eq!(segment_listing(&store), before, "the refused commands wrote nothing");
-    unmount(started);
-}
-
 // ── Registry changes on a mounted store (35-05) ───────────────────────────────
 
 /// Create `name` in the root directory with `bytes`, through the request
@@ -1045,6 +1023,152 @@ fn delete_on_a_tag_mount_is_refused() {
     let registry = started.fs.meta().registry();
     let run = command(dir.path(), "delete", false, "root", "delete", &store, &["main", "--force"]);
     assert!(refused(&run).contains(&read_only_text(&store, &v1)), "{}", run.stderr);
+    assert_eq!(segment_listing(&store), before, "nothing was written");
+    assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
+    unmount(started);
+}
+
+// ── pin add and pin rm on a mounted store (35-07) ─────────────────────────────
+
+/// The outputs of `pin add` and `pin rm` (text and JSON) on `store`, with
+/// the IDs and the target masked. On a mounted store, `started` is the
+/// mount: each change is then checked in the registry of the mount, and
+/// `pin list` (online) shows the end time of `p1`.
+fn pin_outputs(dir: &Path, store: &Path, main: RefId, started: Option<&Started>) -> Vec<String> {
+    let hash = match started {
+        Some(started) => started.fs.meta().registry(),
+        None => metadata::segment::scan_store(&store.join("segments")).unwrap().registry,
+    }
+    .get(&main)
+    .unwrap()
+    .target
+    .to_hex();
+    let mask = |s: &str, id: &RefId| s.replace(&id.to_string(), "<id>").replace(&hash, "<hash>");
+    let mut out = Vec::new();
+    let run = command(dir, "pin-add", false, "pin", "add", store, &["--ref", "main", "--name", "p1", "--ttl", "1d"]);
+    let p1 = printed_id(&run);
+    out.push(mask(&run.stdout, &p1));
+    let run = command(dir, "pin-add-json", true, "pin", "add", store, &["--ref", "main", "--name", "p2"]);
+    let raw: serde_json::Value = serde_json::from_str(&run.stdout).unwrap_or_else(|e| panic!("{e}: {} {}", run.stdout, run.stderr));
+    let p2 = RefId::parse(raw["id"].as_str().unwrap()).expect("an ID");
+    out.push(mask(&ok_masked(&run, &[]), &p2));
+    let list = command(dir, "pin-list", true, "pin", "list", store, &[]);
+    let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap_or_else(|e| panic!("{e}: {} {}", list.stdout, list.stderr));
+    let row = v["refs"].as_array().unwrap().iter().find(|r| r["name"] == "p1").cloned().unwrap_or_else(|| panic!("p1 in the list: {}", list.stdout));
+    assert!(row["expires_at"].is_u64(), "p1 has an end time: {row}");
+    if let Some(started) = started {
+        let registry = started.fs.meta().registry();
+        assert_eq!(registry.get(&p1).map(|e| e.kind), Some(metadata::registry::RefKind::Pin), "the mount made p1");
+        assert!(registry.get(&p1).is_some_and(|e| e.props.contains_key("expires")), "p1 has an end time in the mount");
+    }
+    let run = command(dir, "pin-rm", false, "pin", "rm", store, &["p1"]);
+    out.push(mask(&ok_masked(&run, &[]), &p1));
+    let run = command(dir, "pin-rm-json", true, "pin", "rm", store, &["p2"]);
+    out.push(mask(&ok_masked(&run, &[]), &p2));
+    if let Some(started) = started {
+        let registry = started.fs.meta().registry();
+        assert!(registry.get(&p1).is_none() && registry.get(&p2).is_none(), "the mount removed both pins");
+    }
+    out
+}
+
+/// SC3: on a mounted store `pin add` and `pin rm` go to the mount, and their
+/// output is the output of the offline commands (IDs and the hash masked).
+#[test]
+fn pin_add_and_rm_on_a_mounted_store_go_to_the_mount() {
+    let (dir, store, main) = seeded();
+    let started = mount(&store);
+    let online = pin_outputs(dir.path(), &store, main, Some(&started));
+    assert_eq!(online[0], "<id>\n");
+    assert_eq!(online[1], "{\"id\":\"<id>\",\"target\":\"<hash>\",\"expires_at\":null}\n");
+    assert_eq!(online[2], "removed pin <id>; commit <hash>\n");
+    assert_eq!(online[3], "{\"removed\":\"<id>\",\"commit\":\"<hash>\"}\n");
+    assert_eq!(spool_files(&store), Vec::<String>::new(), "no spool file stays");
+    unmount(started);
+
+    let (dir2, store2, main2) = seeded();
+    assert_eq!(pin_outputs(dir2.path(), &store2, main2, None), online, "the same output offline");
+}
+
+/// Move `main` of the mount from its commit h0 to a new commit: write a
+/// file, then `root commit`. Returns h0, which no ref names now.
+fn move_main(dir: &Path, store: &Path, started: &Started, main: RefId) -> slicefs_traits::key::ObjectKey {
+    let h0 = started.fs.meta().registry().get(&main).unwrap().target;
+    write_file(&started.fs, "b.txt", b"a change");
+    let run = command(dir, "commit", false, "root", "commit", store, &[]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let registry = started.fs.meta().registry();
+    assert!(registry.iter().all(|e| e.target != h0), "no ref names h0 now");
+    h0
+}
+
+/// Protocol C on a mount: `pin add` of a hash that no ref names is verified
+/// whole in the mount and made.
+#[test]
+fn pin_add_of_a_hash_that_no_ref_names_on_a_mounted_store() {
+    let (dir, store, main) = seeded();
+    let started = mount(&store);
+    let h0 = move_main(dir.path(), &store, &started, main);
+    let p = printed_id(&command(dir.path(), "pin-h0", false, "pin", "add", &store, &[&h0.to_hex(), "--name", "old"]));
+    assert_eq!(started.fs.meta().registry().get(&p).map(|e| (e.kind, e.target)), Some((metadata::registry::RefKind::Pin, h0)));
+    unmount(started);
+}
+
+/// T-35-31, protocol C: during a GC of the mount, `pin add` of a hash that
+/// no ref names is refused with the `GcRunning` text and changes nothing;
+/// `pin add --ref main` in the same GC works (the target is named). Both
+/// return within [`GC_DEADLINE`] while the GC still runs.
+#[test]
+fn pin_add_of_a_hash_that_no_ref_names_during_a_gc_is_refused() {
+    let (dir, store, main) = seeded();
+    let started = mount(&store);
+    let h0 = move_main(dir.path(), &store, &started, main);
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let park = Park { parked: std::sync::Mutex::new(parked_tx), go: std::sync::Mutex::new(go_rx), once: false.into() };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let fs = &started.fs;
+    let (raw, named, registry_before, registry_after, gc) = std::thread::scope(|s| {
+        let gc = s.spawn(|| fs.gc_online_paced(false, &stop, &park, &chunk_store::NoPacer));
+        // The GC goes on at the drop of `go`, also when an assert fails.
+        let go = go_tx;
+        parked_rx.recv_timeout(Duration::from_secs(5)).expect("the GC parked");
+        // The refs only: the pass of the command moves the high-water time.
+        let refs = || fs.meta().registry().iter().cloned().collect::<Vec<_>>();
+        let registry_before = refs();
+        let h0_hex = h0.to_hex();
+        let (child, out, err) = spawn(dir.path(), "pin-h0-gc", &[OsStr::new("pin"), OsStr::new("add"), store.as_os_str(), OsStr::new(&h0_hex)]);
+        let raw = wait(child, &out, &err, GC_DEADLINE);
+        let registry_after = refs();
+        let (child, out, err) = spawn(dir.path(), "pin-ref-gc", &[OsStr::new("pin"), OsStr::new("add"), store.as_os_str(), OsStr::new("--ref"), OsStr::new("main")]);
+        let named = wait(child, &out, &err, GC_DEADLINE);
+        assert!(fs.content().gc_state().active, "the GC still runs after both commands");
+        drop(go);
+        (raw, named, registry_before, registry_after, gc.join().expect("the GC thread"))
+    });
+    let want = format!("a GC is running and target {} is not the head and no ref names it; retry after the GC", h0.to_hex());
+    assert!(refused(&raw).contains(&want), "{}", raw.stderr);
+    assert_eq!(registry_after, registry_before, "the refused pin changed no ref");
+    let p = printed_id(&named);
+    assert!(gc.expect("the GC works").is_some(), "the GC was not stopped");
+    assert_eq!(started.fs.meta().registry().get(&p).map(|e| e.target), Some(started.fs.meta().registry().get(&main).unwrap().target));
+    unmount(started);
+}
+
+/// LIVE-02: a tag mount refuses `pin add` and `pin rm` with the read-only
+/// text and writes nothing.
+#[test]
+fn pin_add_and_rm_on_a_tag_mount_are_refused() {
+    let (dir, store, _main) = seeded();
+    let v1 = clone_of_main(dir.path(), &store, "v1", "tag");
+    printed_id(&command(dir.path(), "pin", false, "pin", "add", &store, &["--ref", "main", "--name", "p"]));
+    let started = mount_ref(&store, "v1");
+    let before = segment_listing(&store);
+    let registry = started.fs.meta().registry();
+    for (sub, extra) in [("add", &["--ref", "main"][..]), ("rm", &["p"][..])] {
+        let run = command(dir.path(), sub, false, "pin", sub, &store, extra);
+        assert!(refused(&run).contains(&read_only_text(&store, &v1)), "{sub}: {}", run.stderr);
+    }
     assert_eq!(segment_listing(&store), before, "nothing was written");
     assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
     unmount(started);

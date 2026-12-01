@@ -626,7 +626,7 @@ pub(crate) struct PropChanged {
 
 /// Send `op` to the mount of `store`, print the notes of the reply on
 /// stderr, and return the reply.
-fn ask(store: &Path, op: crate::ctl::Op) -> Result<crate::ctl::Reply, Box<dyn Error>> {
+pub(crate) fn ask(store: &Path, op: crate::ctl::Op) -> Result<crate::ctl::Reply, Box<dyn Error>> {
     let (reply, notes) = crate::ctl::send(store, op)?;
     for note in notes {
         eprintln!("{note}");

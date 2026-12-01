@@ -528,10 +528,10 @@ no ref matches "nosuchref"
 
 `root set`, `root unset`, `root clone`, `root delete`, `pin add` and `pin
 rm` change the store. When another command holds the store, they stop as
-`root create` does. On a mounted store, the mount runs `root create`, `root
-set`, `root unset`, `root clone` and `root delete`, and the other commands
-stop with the message in the section on a mounted store.
-They commit only when the write log is empty, as `root create` does. `root
+`root create` does. On a mounted store, the mount runs each of them, and
+`root create` too (see the section on a mounted store). On a store that no
+mount holds, they commit only when the write log is empty, as `root create`
+does. `root
 log` and `pin list` change nothing and have no such limit.
 
 ### What a refused command writes
@@ -1087,10 +1087,11 @@ pin. The next GC then frees the objects that no other ref holds.
 A pin can have a name and an end time (`--ttl`). All other properties follow
 the rules in the section on `root set`.
 
-`pin add` and `pin rm` change the store, so they stop on a mounted store (see
-the section on a mounted store). They commit only when the
-write log is empty. `pin list` never takes the store lock: it asks the mount
-when one runs, as `root list` does.
+`pin add` and `pin rm` change the store. On a mounted store, the mount runs
+them, and the output is the same (see the section on a mounted store). A tag
+or a pin mount refuses them. On a store that no mount holds, they commit only
+when the write log is empty. `pin list` never takes the store lock: it asks
+the mount when one runs, as `root list` does.
 
 ## `slicefs pin add <store> <commit> [--name N] [--ttl T]`
 
@@ -1141,8 +1142,10 @@ of 1,000,000 files that share their content, this check took 7142.1 ms, in one
 run in release mode (see
 [Raw-hash ref verify](../research/ref-scale.md#raw-hash-ref-verify)). A store
 with many distinct chunks takes longer. The pin is made only if all objects are
-there. No GC runs while the command holds the
-store, so a GC cannot change the store in the time of the check.
+there. On a store that no mount holds, no GC runs while the command holds the
+store, so a GC cannot change the store in the time of the check. On a mounted
+store, the mount does the check, and a GC of the mount can run at the same
+time (see the errors below).
 
 ### Errors
 
@@ -1164,10 +1167,12 @@ prints `{"error": "<message>"}` on stderr. The exit code is 1.
 The `<id>` in these messages is the ID that the pin would have. The command
 did not store it. The part `(<name>)` is there only when `--name` is given.
 
-The two messages about a GC come from the code of the registry. This command
-cannot give them in this release: it holds the lock of the store, and a GC
-needs that lock. A later command that works on a mounted store can give them.
-When one is given, run the command again after the GC.
+The two messages about a GC come only on a mounted store, where a GC of the
+mount can run at the same time as the command. While a GC runs, a hash that
+the head and the refs do not name is refused with the first message. When a
+GC began during the check and no GC runs at its end, the second message
+comes. Run the command again after the GC. With `--ref`, or with a hash that
+the head or a ref names, the command works during a GC.
 
 The reasons of a bad TTL:
 
@@ -1236,8 +1241,11 @@ mount holds it, the command stops with `ref <id> is mounted; unmount it
 first` and makes no change (see the section on `root delete` for the lock
 of a mount, and [What a refused command writes](#what-a-refused-command-writes)). The command removes the lock file after the removal.
 
+On a mounted store, the mount runs the command, and the output is the same.
+A tag or a pin mount refuses it (see the section on a mounted store).
+
 The other errors are the errors of the `<ref>` argument, and the message
-for a store that is in use (see the section on `root create`).
+for a store that is in use (see the section on a mounted store).
 
 ## On a mounted store
 
@@ -1320,23 +1328,18 @@ request server. `root list` and `pin list` then read the store.
 
 ### The commands that run on a mounted store
 
-In this release, `root list`, `pin list`, `root commit`, `root create`, `root
-set`, `root unset`, `root clone` and `root delete` run on a mounted store. A
-change of the refs (`root create`, `root set`, `root unset`, `root clone` and
-`root delete`) is one synced record before the command returns, also under
-`--wal-strategy no-wal`. Each other root and pin command (`pin add` and `pin
-rm`) stops on a mounted store with this message, and writes nothing:
+Every root and pin command runs on a mounted store. `root list` and `pin
+list` ask the mount for its refs. `root log` reads the last committed state.
+A change of the refs (`root create`, `root
+set`, `root unset`, `root clone`, `root delete`, `pin add` and `pin rm`) is
+one synced record before the command returns, also under `--wal-strategy
+no-wal`. `root commit` commits the mounted ref (see the section on `root
+commit`).
 
-```
-<store> is mounted, and <command> does not run on a mounted store yet; unmount the store first
-```
-
-`<command>` is the command, for example `pin add`.
-
-A tag or a pin mount changes no ref. On such a mount, a command that runs on
-a mounted store and changes a ref (in this release, `root commit
---snapshot`, `root create`, `root set`, `root unset`, `root clone` and `root
-delete`) stops with this message, and writes nothing:
+A tag or a pin mount changes no ref. On such a mount, a command that changes
+a ref (`root commit --snapshot`, `root create`, `root set`, `root unset`,
+`root clone`, `root delete`, `pin add` and `pin rm`) stops with this message,
+and writes nothing:
 
 ```
 <store> is mounted read-only (ref <id>, a <kind>); a read-only mount changes no ref; unmount it, then run the command again
@@ -1364,8 +1367,9 @@ nothing. With `--snapshot`, `root commit` makes a ref, so it always runs the
 pass. On a mounted store, the mount runs the pass of `root commit` with the
 same rule (not on a tag or a pin mount), and the command prints the notes of
 the pass on stderr. The mount also runs the pass of `root create`, `root set`, `root
-unset` and `root clone`, as an offline command does, and the command prints
-the notes. No other command runs the pass.
+unset`, `root clone`, `root delete`, `pin add` and `pin rm`, as an offline
+command does, and the command prints the notes. No other command runs the
+pass.
 
 `root list`, `root log` and `pin list` never remove a ref. A pin that has
 ended stays in their output, with its end time in the column `EXPIRES`, until
