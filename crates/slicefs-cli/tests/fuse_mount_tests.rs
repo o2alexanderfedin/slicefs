@@ -89,6 +89,7 @@ fn is_mounted(mp: &Path) -> bool {
 /// A running mount: the `run_mount` thread and its result channel.
 struct Mounted {
     mp: PathBuf,
+    store: PathBuf,
     done: mpsc::Receiver<Result<(), String>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -132,14 +133,29 @@ fn mount(store: &Path, mp: &Path, workers: usize) -> Mounted {
         assert!(Instant::now() < deadline, "no mount at {} after {WAIT:?}", mp.display());
         thread::sleep(Duration::from_millis(20));
     }
-    Mounted { mp: mp.to_path_buf(), done, thread: Some(thread) }
+    Mounted { mp: mp.to_path_buf(), store: store.to_path_buf(), done, thread: Some(thread) }
 }
 
 impl Mounted {
     /// Unmount and wait (bounded) until `run_mount` returned Ok: the session
     /// ended, `destroy` ran and the stop steps released the store.
-    fn unmount(mut self) {
+    fn unmount(self) {
+        self.unmount_with(false);
+    }
+
+    /// `unmount`, through `slicefs unmount --store` (`unmount::run_unmount`):
+    /// it waits until the store lock is free (the stop steps of the mount
+    /// ended) and removes `mount.lock`.
+    fn unmount_cli(self) {
+        self.unmount_with(true);
+    }
+
+    fn unmount_with(mut self, cli: bool) {
         let mp = self.mp.clone();
+        if cli {
+            slicefs_cli::unmount::run_unmount(&mp, Some(&self.store)).unwrap();
+            assert!(!self.store.join("mount.lock").exists(), "unmount removed mount.lock");
+        }
         let deadline = Instant::now() + WAIT;
         loop {
             let ok = ["fusermount3", "fusermount"]
@@ -451,7 +467,7 @@ fn mount_serves_the_fuse_callbacks_and_keeps_data() {
     assert_eq!(fs::read(mp.join("small.txt")).unwrap(), b"Jel");
     assert_eq!(fs::read(mp.join("b.txt")).unwrap(), b"A2");
     assert!(!mp.join("a.txt").exists());
-    mounted.unmount();
+    mounted.unmount_cli();
 }
 
 /// A pool of 4 workers: the same calls, plus writers on 4 threads at once.
@@ -482,5 +498,5 @@ fn mount_with_a_worker_pool() {
     for t in 0..4 {
         check_big(&mp.join(format!("w{t}.bin")));
     }
-    mounted.unmount();
+    mounted.unmount_cli();
 }
