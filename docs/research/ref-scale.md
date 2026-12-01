@@ -78,6 +78,47 @@ root costs the same as before (3.95 s here, 4.05 s before). The mark time at
 shares its state walks only the path that changed, and the visited set skips
 the rest before it is read.
 
+## Raw-hash ref verify
+
+Question: what does `slicefs pin add <store> <hash>` cost on a 1,000,000-file
+state? A ref made from a raw commit hash that is not the head and that no ref
+names must be verified first: `put_ref` reads the commit and walks the whole
+tree of the commit, with a `contains` check for each chunk. A ref at the head,
+or at a commit that a ref already names, takes no walk. A pin made with
+`--ref` takes the commit of a ref that exists, so it takes no walk either
+(Phase 32 review IN-04).
+
+Short answer: the raw-hash `put_ref` took 7142.1 ms and the `put_ref` at the
+head took 19.9 ms, on a state of 1000000 files.
+
+How it was measured: the ignored case `raw_hash_verify` in
+`crates/metadata/tests/ref_scale_bench.rs`, run once by hand in release mode:
+
+```
+FILES=1000000 cargo test --release -p metadata --test ref_scale_bench \
+  raw_hash_verify -- --ignored --nocapture
+```
+
+- The store is the same as in the run above (`testkit::bulk_store`, the real
+  write log with `WalConfig::PerOp`). The run printed
+  `os=macos arch=x86_64 files=1000000 objects=30290 bulk_store_s=2.48`. The
+  host is the same as for the run above.
+- The case edits one file and commits (commit A), then edits another file and
+  commits (commit B). B is the head and A is neither the head nor named by a
+  ref. It times `put_ref` of a tag at A (the verify path), then `put_ref` of a
+  tag at B (no walk).
+- The table is copied from the log:
+
+| files | objects | raw-hash put_ref ms | head put_ref ms |
+|---|---|---|---|
+| 1000000 | 30290 | 7142.1 | 19.9 |
+
+Caveat: the fixture has 30290 objects, because its files share their content.
+So the `contains` part of the verify is small here. A store with many distinct
+chunks has more chunks to check, and pays more for that part. The number is one
+run on one host, and it is a cost of the walk of one commit. It is paid once for
+each `pin add <hash>`.
+
 ## Registry size and commit time
 
 - The checkpoint grows by about 75 to 80 bytes for each ref that has one
