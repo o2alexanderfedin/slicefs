@@ -16,7 +16,7 @@
     {
       "number": "33",
       "name": "Offline root and pin commands",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "34",
@@ -36,8 +36,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step (verify)",
-    "reason": "Phase 3 of 6 · 33% · ready to verify"
+    "label": "Advance to the next step (plan phase 34)",
+    "reason": "Phase 4 of 6 — needs a plan"
   },
-  "updated_at": "2026-12-01T02:11:55.295Z"
+  "updated_at": "2026-12-01T03:29:28.219Z"
 }
