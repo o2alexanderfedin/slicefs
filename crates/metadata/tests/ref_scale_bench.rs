@@ -11,7 +11,15 @@
 //! minutes on its host):
 //!
 //! ```text
-//! cargo test --release -p metadata --test ref_scale_bench -- --ignored --nocapture
+//! cargo test --release -p metadata --test ref_scale_bench ref_scale -- --ignored --nocapture
+//! ```
+//!
+//! The case `raw_hash_verify` times a ref made from a raw commit hash, which
+//! verifies the whole state of that commit, against a ref at the head, which
+//! does not. It prints one table:
+//!
+//! ```text
+//! FILES=1000000 cargo test --release -p metadata --test ref_scale_bench raw_hash_verify -- --ignored --nocapture
 //! ```
 //!
 //! Environment variables:
@@ -75,18 +83,17 @@ fn edit_and_commit(cs: &chunk_store::ChunkStore, spec: &BulkSpec, store: &DictMe
     (commit, t.elapsed())
 }
 
-#[test]
-#[ignore = "by hand, see the module doc"]
-fn ref_scale() {
-    let files = env_or("FILES", 1_000_000);
-    let sizes: Vec<u64> = std::env::var("REFS")
-        .unwrap_or_else(|_| "1,100,10000".to_owned())
-        .split(',')
-        .map(|s| s.trim().parse().unwrap_or_else(|_| panic!("REFS has a bad number: {s}")))
-        .collect();
-    assert!(!sizes.is_empty() && sizes.windows(2).all(|w| w[0] < w[1]) && sizes[0] >= 1, "REFS: ascending, from 1");
-    let top = *sizes.last().unwrap();
+/// A store of `files` files with an attached registry and a write log.
+struct Bench {
+    dir: tempfile::TempDir,
+    cs: Arc<chunk_store::ChunkStore>,
+    store: DictMetadataStore,
+    spec: BulkSpec,
+    build: Duration,
+    objects: u64,
+}
 
+fn build_bench(files: u64) -> Bench {
     let dir = match std::env::var("BENCH_DIR") {
         Ok(d) => tempfile::TempDir::new_in(d).unwrap(),
         Err(_) => tempfile::TempDir::new().unwrap(),
@@ -103,6 +110,22 @@ fn ref_scale() {
     std::fs::create_dir_all(dir.path().join("segments")).unwrap();
     store.set_wal(create_wal(WalConfig::PerOp, dir.path(), 1).unwrap());
     let objects = cs.stats().objects;
+    Bench { dir, cs, store, spec, build, objects }
+}
+
+#[test]
+#[ignore = "by hand, see the module doc"]
+fn ref_scale() {
+    let files = env_or("FILES", 1_000_000);
+    let sizes: Vec<u64> = std::env::var("REFS")
+        .unwrap_or_else(|_| "1,100,10000".to_owned())
+        .split(',')
+        .map(|s| s.trim().parse().unwrap_or_else(|_| panic!("REFS has a bad number: {s}")))
+        .collect();
+    assert!(!sizes.is_empty() && sizes.windows(2).all(|w| w[0] < w[1]) && sizes[0] >= 1, "REFS: ascending, from 1");
+    let top = *sizes.last().unwrap();
+
+    let Bench { dir: _dir, cs, store, spec, build, objects } = build_bench(files);
     say(&format!(
         "os={} arch={} files={files} objects={objects} bulk_store_s={:.2} refs={sizes:?}",
         std::env::consts::OS,
@@ -186,4 +209,35 @@ fn ref_scale() {
         say(&format!("| {pairs} | {:.0} |", ms(t.elapsed())));
         assert_eq!(roots.meta_roots.len(), pairs as usize);
     }
+}
+
+/// The cost of a ref made from a raw commit hash (Phase 32 review IN-04).
+/// `put_ref` of a tag at a commit that is neither the head nor named by a ref
+/// verifies the whole closure of the commit. A tag at the head takes no walk.
+#[test]
+#[ignore = "by hand, see the module doc"]
+fn raw_hash_verify() {
+    let files = env_or("FILES", 1_000_000);
+    let Bench { dir: _dir, cs, store, spec, build, objects } = build_bench(files);
+    // `a` stops being the head when `b` is committed, and no ref names it.
+    let (a, _) = edit_and_commit(&cs, &spec, &store, files, 1);
+    let (b, _) = edit_and_commit(&cs, &spec, &store, files, 2);
+
+    let t = Instant::now();
+    store.put_ref(tag(1, a)).unwrap();
+    let raw_ms = ms(t.elapsed());
+    let t = Instant::now();
+    store.put_ref(tag(2, b)).unwrap();
+    let head_ms = ms(t.elapsed());
+
+    say(&format!(
+        "os={} arch={} files={files} objects={objects} bulk_store_s={:.2}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        build.as_secs_f64()
+    ));
+    say("");
+    say(&format!(
+        "| files | objects | raw-hash put_ref ms | head put_ref ms |\n|---|---|---|---|\n| {files} | {objects} | {raw_ms:.1} | {head_ms:.1} |"
+    ));
 }

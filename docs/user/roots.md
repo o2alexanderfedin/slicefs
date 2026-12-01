@@ -1,14 +1,29 @@
-# Roots and refs
+# Branches, tags and pins
 
-A SliceFS store keeps a registry of refs. A ref has an ID (a UUIDv7), a
-kind (`branch`, `tag`, `pin` or `temp`), a target commit, a creation time,
-an optional parent commit and properties (for example `name`). GC keeps the
-objects of every ref target.
+A SliceFS store keeps a registry of refs. A ref names one commit. GC keeps the
+objects of every ref target, so a ref keeps a state of the store alive.
 
-This page describes the `root` commands and the `pin` commands that this
-release has. A command that changes the store, a mount start and an offline
-`slicefs gc` also remove the refs that have reached their end time (see the
-section on expiry).
+## What a ref is
+
+A ref has these parts:
+
+- An ID (a UUIDv7). The commands show the shortest prefix of it that is unique
+  in the store, with at least 6 hex digits.
+- A kind: `branch`, `tag`, `pin` or `temp` (a temporary branch).
+- A target commit, a creation time and an optional parent commit.
+- Properties. The usual one is `name`. A ref does not need a name.
+
+A store can have a default branch. `slicefs seed` makes the first branch of a
+store, names it `main` and makes it the default branch.
+
+In this release, `slicefs mount` opens the head of the store. The head is the
+state that the branch made by `seed` has, or the last head after that branch
+was deleted. A mount of another branch, a tag or a pin comes in a later
+release ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
+
+This page describes the `root` commands and the `pin` commands. A command that
+changes the store, a mount start and an offline `slicefs gc` also remove the
+refs that have reached their end time (see the section on expiry).
 
 ## `slicefs root list <store>`
 
@@ -406,8 +421,12 @@ not a commit, or is not in the store, the command stops. Then, if the head of
 the store or a ref has the hash as its target, the command makes the pin with no more checks. If not,
 the command checks that the commit is whole: it reads every tree node,
 manifest and content object of the commit, and every chunk. This reads the
-full state of the commit, so it takes more time on a large store. The pin is
-made only if all objects are there. No GC runs while the command holds the
+full state of the commit, so it takes more time on a large store. On a state
+of 1,000,000 files that share their content, this check took 7142.1 ms, in one
+run in release mode (see
+[Raw-hash ref verify](../research/ref-scale.md#raw-hash-ref-verify)). A store
+with many distinct chunks takes longer. The pin is made only if all objects are
+there. No GC runs while the command holds the
 store, so a GC cannot change the store in the time of the check.
 
 ### Errors
@@ -614,3 +633,32 @@ of the pass. When the store has a write log that a crash left, the command
 makes no commit (see the section on `root create`). The removals are on disk
 as records, and the next mount keeps them. At mount start the removals are
 records too, and the next commit of the mount saves them.
+
+## Space and GC
+
+A command that deletes a ref (`root delete`, `pin rm`, the expiry pass) frees
+no object. The next GC frees them. `root delete --gc` runs an offline GC right
+after the delete. A GC frees an object only when no ref and no head commit holds
+it.
+
+A pin keeps all files of its commit through every GC, also when the branch that
+made the commit has new commits.
+
+A pin made from a hash checks the whole state first (see the section on `pin
+add`).
+
+## After a crash
+
+A crash can leave a write log that no mount has replayed. The commands that
+change the store still work on such a store. They keep the log and make no
+commit, and the next mount replays the log. Two commands need one mount first,
+to replay the log: `root delete --gc`, and `root delete` of the owner branch of
+the head. `root list`, `root log` and `pin list` read the last committed state.
+
+## Exit status
+
+| Code | Meaning |
+|---|---|
+| 0 | The command worked. |
+| 1 | The command was refused or failed. The message on stderr says why. |
+| 2 | The command line is wrong: an unknown option, a missing argument or a bad value of `--kind`. |

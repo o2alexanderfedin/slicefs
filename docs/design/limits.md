@@ -73,8 +73,9 @@ held whole in RAM.
 
 - A store has one live root. One mount at a time can use a store.
 - A tag is a ref to a commit. A commit names its tree root, and trees
-  share nodes with each other until they change. No command makes a tag
-  yet, and none mounts one.
+  share nodes with each other until they change. `slicefs root` and
+  `slicefs pin` make and remove refs offline, and no command mounts a tag
+  yet.
 - **Limit to note:** the ref registry is held whole in RAM
   (`Registry` in `crates/metadata/src/registry.rs`). It is stored as one
   record in each `RootUpdate` checkpoint of the write log. The soft limit is
@@ -110,7 +111,9 @@ held whole in RAM.
   verifies and none runs at the end, it is refused with
   `GcChangedDuringVerify` (retry later). A target that is not whole is refused
   (`TargetUnresolved`). A ref to the head or to a commit that a ref already
-  names is made as before.
+  names is made as before. The verify of a state of 1,000,000 files took
+  7142.1 ms (a ref at the head: 19.9 ms); see
+  [Raw-hash ref verify](../research/ref-scale.md#raw-hash-ref-verify).
 - `GcRoots::push_commit` is quadratic in the number of distinct commits:
   445 ms for 10,000 and 1,193 ms for 16,384 synthetic pairs (measured). It
   runs once for each GC part. It is not fixed; the hard cap of 16,384 refs

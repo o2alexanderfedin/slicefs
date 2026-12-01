@@ -48,4 +48,5 @@ You also need `rsync` (3.x, for `-A` and `-X`). On macOS, `brew install rsync`.
    `diff -r /mnt/old /mnt/new`.
 
 The snapshots of the old store are not copied. This release has no
-snapshots: its store keeps commits and refs, and no command makes a tag yet.
+snapshots: its store keeps commits and refs, and `slicefs root` and `slicefs pin` make
+and remove them.
