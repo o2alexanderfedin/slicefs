@@ -28,14 +28,24 @@ refs that have reached their end time (see the section on expiry).
 `slicefs mount <mountpoint> --store <store> --root <ref>` mounts one branch of
 the store. The mount is writable. `<ref>` is a full ID, a name or an ID prefix
 (see the section on the `<ref>` argument). In this release only a branch can be
-mounted. A tag, a pin or a temp ref is refused:
+mounted. A tag or a pin is refused:
 
 ```
 cannot mount v1: ref <id> "v1" is a tag; this command does not take that kind
 ```
 
+A temp ref is refused with the command that keeps it as a branch (see the
+section `Keep a temporary branch`). After that command, `--root` mounts it:
+
+```
+ref <id> is a temporary branch and is not mounted with --root; keep it as a branch first: slicefs root set <store> <id> kind branch
+```
+
 A name or an ID that no ref has is refused in the same way, with the text
-`cannot mount <selector>: no ref matches "<selector>"`. A refused mount writes
+`cannot mount <selector>: no ref matches "<selector>"`. A name that two refs
+share is refused with the text `cannot mount <selector>: "<selector>" is
+ambiguous; it matches:`, and one line for each candidate (see the section on the
+`<ref>` argument). Use the ID of the branch to mount it. A refused mount writes
 nothing.
 
 Without `--root`, the mount opens the default branch. A store that has no refs

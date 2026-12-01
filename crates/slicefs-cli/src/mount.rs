@@ -611,7 +611,7 @@ pub fn start(
             // writes. A refused mount writes nothing.
             let mut state = scan_for_mount(store_path)?;
             check_default(store_path, &state.registry)?;
-            let target = crate::mount_target::resolve_target(args.root.as_deref(), &state)?;
+            let target = crate::mount_target::resolve_target(args.root.as_deref(), &state, store_path)?;
             crate::mount_target::refuse_foreign_log(store_path, &state, &target)?;
             // WR-02: a head that no ref names is kept as a temporary branch
             // before the switch moves away from it. Its own chunk store opens

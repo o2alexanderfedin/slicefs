@@ -54,11 +54,25 @@ impl Target {
 
 /// The ref that `--root` names, or the default branch, or (a store with no
 /// refs) the head as it is. `state` is the scan of the store; its head must
-/// exist. Only a branch is accepted in this release. Writes nothing.
-pub(crate) fn resolve_target(root: Option<&str>, state: &StoreState) -> Result<Target, Box<dyn Error>> {
+/// exist. Only a branch is accepted in this release. A temp ref is found by
+/// the selector and refused with the command that keeps it as a branch (a
+/// temp ref has an end time, so a mount of it is not defined). Writes nothing.
+pub(crate) fn resolve_target(root: Option<&str>, state: &StoreState, store: &Path) -> Result<Target, Box<dyn Error>> {
     let head = state.head.as_ref().ok_or("no committed state found in the segments")?;
     let entry = match root {
-        Some(sel) => state.registry.resolve(sel, |k| k == RefKind::Branch).map_err(|e| format!("cannot mount {sel}: {e}"))?,
+        Some(sel) => {
+            let e = state.registry.resolve(sel, |k| k == RefKind::Branch || k == RefKind::Temp).map_err(|e| format!("cannot mount {sel}: {e}"))?;
+            if e.kind == RefKind::Temp {
+                return Err(format!(
+                    "ref {} is a temporary branch and is not mounted with --root; keep it as a branch first: slicefs root set {} {} kind branch",
+                    e.id,
+                    store.display(),
+                    e.id
+                )
+                .into());
+            }
+            e
+        }
         None if state.registry.is_empty() => {
             return Ok(Target { id: head.owner, commit: head.commit, kind: None, name: None });
         }

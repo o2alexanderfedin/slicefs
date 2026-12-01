@@ -462,3 +462,80 @@ fn a_refused_start_makes_no_rescue_ref() {
     assert_eq!(segment_listing(&store), listing, "nothing was written");
     assert!(refs_of_kind(&store, metadata::registry::RefKind::Temp).is_empty());
 }
+
+// ── `--root` with a temp ref or an ambiguous name (34-02 task 3) ─────────────
+
+/// The number of the next segment of `store`.
+fn next_segment(store: &Path) -> u64 {
+    std::fs::read_dir(store.join("segments"))
+        .unwrap()
+        .filter_map(|e| {
+            let n = e.ok()?.file_name().to_string_lossy().to_string();
+            n.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok()
+        })
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+/// Plant a temp ref `name` at the head commit of `store` (parent the head
+/// commit, an end time 24 h away), the way a mount does: through the library,
+/// then commit and close, so that the next `start` finds a clean store.
+fn plant_temp(store: &Path, name: &str) -> RefId {
+    let commit = head(store).commit;
+    let entry = metadata::registry::RefEntry {
+        id: RefId::new_v7(1_700_000_000_000, [9; 10]),
+        kind: metadata::registry::RefKind::Temp,
+        target: commit,
+        created_at: 1_700_000_000,
+        parent: Some(commit),
+        props: [("name".to_owned(), name.to_owned()), ("expires".to_owned(), (now_secs() + 86_400).to_string())].into_iter().collect(),
+    };
+    let id = entry.id;
+    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
+    let mut meta = common::load_attached(store, io.clone());
+    meta.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, store, next_segment(store)).unwrap());
+    let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+    fs.meta().put_ref(entry).unwrap();
+    fs.meta().commit().unwrap();
+    fs.meta().shutdown_wal().unwrap();
+    fs.content().close().unwrap();
+    id
+}
+
+/// OQ2: `--root` of a temp ref is refused, by ID and by name, before any
+/// write. The message names the ref and the command that promotes it.
+#[test]
+fn root_temp_is_refused_with_the_promote_hint() {
+    let (_dir, store, _main) = seeded();
+    let t = plant_temp(&store, "t");
+    let listing = segment_listing(&store);
+    for sel in [t.to_string(), "t".to_owned()] {
+        let err = start_error(&store, Some(&sel));
+        assert!(err.contains(&t.to_string()), "{sel}: the message names the ref: {err}");
+        assert!(err.contains("temporary branch"), "{sel}: {err}");
+        assert!(err.contains(&format!("slicefs root set {} {t} kind branch", store.display())), "{sel}: the promote command: {err}");
+        assert_eq!(segment_listing(&store), listing, "{sel}: nothing was written");
+        assert!(!store.join("mount.lock").exists(), "{sel}");
+    }
+    // After the promote the same selector mounts.
+    root_ok("set", &store, &[&t.to_string(), "kind", "branch"]);
+    let started = start_on(&store, Some("t"));
+    assert_eq!(started.fs.meta().owner(), t);
+    unmount(started);
+}
+
+/// A name that two refs share is ambiguous: the mount is refused, the message
+/// names both IDs, and nothing is written.
+#[test]
+fn an_ambiguous_root_is_refused() {
+    let (_dir, store, _main) = seeded();
+    let a = clone_branch(&store, "x");
+    let b = clone_branch(&store, "x");
+    let listing = segment_listing(&store);
+    let err = start_error(&store, Some("x"));
+    assert!(err.starts_with("cannot mount x"), "{err}");
+    assert!(err.contains(&a.to_string()) && err.contains(&b.to_string()), "both candidates are named: {err}");
+    assert_eq!(segment_listing(&store), listing, "nothing was written");
+    assert!(!store.join("mount.lock").exists());
+}
