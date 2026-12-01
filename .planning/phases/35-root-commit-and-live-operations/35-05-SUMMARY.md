@@ -187,6 +187,8 @@ The plan's mutation 1 ("`update_ref` applies `f` to an entry that the caller pas
   - Docker `run.sh test`: EXIT=0, 107 `test result: ok`, 0 FAILED.
   - Docker `run.sh roots-smoke`: EXIT=0, 16 checks `ok`, no failure.
 
+- A docs follow-up commit after the plan gate changes Markdown only (`roots.md` and this summary), so it cannot change the gate results.
+
 ## Deviations from Plan
 
 1. **[Rule 2 - correctness] The driver signature.** The plan has `change(..) -> Result<(T, Vec<String>), String>`. That shape drops the notes when `decide` refuses after the pass. The driver takes `notes: &mut Vec<String>`, as `ctl::commit` does (35-04 handoff), and fills it before any `?`.
@@ -220,20 +222,21 @@ None.
 
 ## Threat Flags
 
-None beyond the plan's register. T-35-20..T-35-24 each have a mitigation and a test. T-35-24 has no test of its own: the notes go through the same `notes` path as `root commit`, and 35-04 tested that path. These claims rest on the code only:
+None beyond the plan's register. T-35-20..T-35-23 each have a mitigation and a test. T-35-24 has its mitigation but no test: `ctl::change` has its own fill of `notes` and its own second `decide`, and no test runs either one (35-04 tested the fill of the commit handler only). These claims rest on the code only:
 - the sync of a registry change under `no-wal`. The in-process stop keeps every record that reached the kernel, so `registry_changes_under_no_wal_survive_a_crash` shows the write, not the sync (Pitfall 2). `log_registry_change` calls `log_durable`, which syncs under every strategy;
 - the F12 race inside one request: a timer commit between `decide` and `act`. `update_ref` reads under `commit_lock`, and the metadata test shows `put_ref` of a copy that is out of date next to `update_ref`;
-- the notes of the pass on an online `set`, `unset` or `clone` (the path of 35-04);
+- the notes of the pass on an online `set`, `unset` or `clone`, and the second `decide` of `ctl::change` after the pass removed refs;
 - an online clone during a GC when a commit moved the source after `decide`. `put_ref` then sees a target that no ref names. It verifies the closure, or it gives `GcRunning` while a GC runs. This is the same as an offline clone of a raw hash.
 
 ## Observations (not fixed)
 
-- A temp ref that was promoted while mounted, on a mount whose final commit failed, now gets the promoted line, not the kept note with the cause `the final commit failed`. The ref stays a branch at its last good commit. Under `no-wal` the writes after that commit are lost, as for a kept temp ref. The failed final commit itself is still reported by the shutdown.
+- **Open item for the owner:** a temp ref that was promoted while mounted, on a mount whose final commit failed, gets the promoted line (`it stays; final commit <hash>`), not the kept note with the cause `the final commit failed`. The ref stays a branch at its last commit that worked. Under `no-wal`, or with a log buffer that was not written out, the writes after that commit are lost. No other text reports the failure: `test_destroy` returns false and prints nothing, and the process exits with status 0. `roots.md` "At the unmount" now says this. A fix (for example a note in this case) is not in this plan.
 - `run_commit` still has its own send-and-print code. `roots::ask` does the same thing. Not changed (scope).
 
 ## Handoff to 35-06
 
 - Add `Op::Delete` (and the `--gc` and owner rules) through `ctl::change(fs, store, &mut notes, decide, act)`. The driver does the read-only refusal, the expiry pass with its notes, and `decide` again. `act` gets `&DictMetadataStore` (the mount's `fs.meta()`, or `&off.meta` offline).
+- No test runs the note fill and the second `decide` of `ctl::change` yet. Make the first 35-06 test through `ctl::change` plant an ended ref on a mounted store, then check the note on stderr, and the refusal of a command that names a ref that the pass removed.
 - Put the texts of each command in `roots.rs` as `decide_*`/`act_*` functions that both modes call, and use one printer for the output (see `decide_clone`/`act_clone`/`print_created`). `roots::ask(store, op)` sends and prints the notes.
 - `not_online_yet(` has 4 call sites: `roots.rs` create and delete, `pins.rs` add and rm. The interim test in `ctl_spool_tests.rs` has 4 cases. `must not be mounted` in `cli.rs` is 4.
 - `roots.md` "The commands that run on a mounted store" lists the commands that run and the interim list. The read-only sentence names each changing command that runs on a mount. Each plan adds its own commands.

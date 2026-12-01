@@ -331,6 +331,11 @@ The ref also stays as a branch when the mount does not end cleanly. Then
 log of the mount onto the ref and commits it. The next writable mount gives
 the ref no end time, because it is a branch.
 
+When the final commit of the mount fails, the ref also stays as a branch, and
+the mount prints the same line, with no note. Then `<hash>` is the last commit
+of the ref that worked. The writes after that commit can be lost, as for a
+kept temp ref (see the next paragraphs).
+
 When the file system of the mount did not end cleanly, the mount keeps the temp
 ref. This occurs when the FUSE session ends with no final commit (for example,
 when the mount itself fails), when the final commit fails (for example, when
