@@ -5,8 +5,9 @@ kind (`branch`, `tag`, `pin` or `temp`), a target commit, a creation time,
 an optional parent commit and properties (for example `name`). GC keeps the
 objects of every ref target.
 
-This page describes the `root` commands that this release has. The `pin`
-commands come in a later release.
+This page describes the `root` commands and the `pin` commands that this
+release has. The removal of a pin that has reached its end time comes in a
+later release (see `--ttl` in the section on `pin add`).
 
 ## `slicefs root list <store>`
 
@@ -62,9 +63,10 @@ log. The next mount replays it, and the new branch is kept.
 
 ## The `<ref>` argument
 
-`root set`, `root unset`, `root clone`, `root delete` and `root log` take a
-ref as an argument. A ref of any kind matches. The command looks for the ref
-in this order:
+`root set`, `root unset`, `root clone`, `root delete`, `root log` and
+`pin add --ref` take a ref as an argument. A ref of any kind matches. (`pin
+rm` takes a pin only: see the section on `pin rm`.) The command looks for the
+ref in this order:
 
 1. A full ID (with hyphens, or 32 hex digits).
 2. A name. A name can be on more than one ref.
@@ -88,11 +90,11 @@ no ref matches "nosuchref"
 "abc12" is too short: an ID prefix needs at least 6 hex digits
 ```
 
-`root set`, `root unset`, `root clone` and `root delete` change the store,
-so the store must not be mounted. The message when a mount or another
-command holds the store is the same as for `root create`. They commit only
-when the write log is empty, as `root create` does. `root log` changes
-nothing and has no such limit.
+`root set`, `root unset`, `root clone`, `root delete`, `pin add` and `pin
+rm` change the store, so the store must not be mounted. The message when a
+mount or another command holds the store is the same as for `root create`.
+They commit only when the write log is empty, as `root create` does. `root
+log` and `pin list` change nothing and have no such limit.
 
 ## `slicefs root set <store> <ref> <key> [<value>]`
 
@@ -311,7 +313,8 @@ command prints one JSON object:
 is the full hash of 66 hex digits. `message` is the text or `null`, `node`
 is 32 hex digits, and `time` is in Unix seconds. `pruned` is the full hash
 of the parent that is gone, or `null` when the chain ends at a first commit.
-A later release can use the full hash for `pin add`.
+You can give a full hash of `commit` to `pin add` (see the section on `pin
+add`).
 
 ### Scope
 
@@ -332,3 +335,158 @@ the store at <store> has no default branch. Name one with `slicefs root set <sto
 
 `root set <store> <ref> default` works on such a store. A store with no refs
 at all mounts as before.
+
+## Pins
+
+A pin is a ref of kind `pin`. It points at one commit and has no parent. A GC
+keeps all objects of the commit of a pin: the tree, the files and the chunks.
+Use a pin to keep an old state after a branch got new commits. `pin rm` removes the
+pin. The next GC then frees the objects that no other ref holds.
+
+A pin can have a name and an end time (`--ttl`). All other properties follow
+the rules in the section on `root set`.
+
+`pin add` and `pin rm` change the store, so the store must not be mounted
+(see the message in the section on `root create`). They commit only when the
+write log is empty. `pin list` takes no lock. It also runs while a mount
+holds the store.
+
+## `slicefs pin add <store> <commit> [--name N] [--ttl T]`
+
+## `slicefs pin add <store> --ref <ref> [--name N] [--ttl T]`
+
+Makes a pin at a commit and prints the ID of the pin (a UUIDv7). With
+`--json`, the command prints `{"id": ..., "target": ..., "expires_at": ...}`.
+`target` is the full commit hash. `expires_at` is a number (Unix seconds) or
+`null`.
+
+| Argument | Use |
+|---|---|
+| `<commit>` | The full hash of a commit: 66 hex digits, in lower or upper case. A prefix is not accepted. `root log --json` and `root list --json` show full hashes. |
+| `--ref <ref>` | Pins the commit that the ref has now. The ref can be of any kind. The rules for the ref are in the section on the `<ref>` argument. The pin does not move when the ref moves. |
+| `--name N` | A name for the pin. The name rules are the rules of `root create`. |
+| `--ttl T` | The time after which the pin ends (see below). |
+
+Give a hash or `--ref`. The option parser refuses both and refuses neither
+(exit code 2).
+
+### `--ttl`
+
+A TTL is a number and one unit, with no space: `s` (seconds), `m` (minutes),
+`h` (hours), `d` (days) or `w` (weeks). The unit is one lower-case letter. The
+number has digits only: no sign and no dot. Examples: `30m`, `24h`, `7d`,
+`2w`. The TTL must be more than zero and at most 3650 days. The option parser
+refuses a value that starts with `-` (exit code 2).
+
+The command does not store the TTL. It stores the end time, which is the time
+of the command plus the TTL, in Unix seconds, in the property `expires` (as
+decimal text). `pin list` and `root list` show it in the column `EXPIRES`.
+`root unset <ref> expires` removes it. In this release, a pin that has
+reached its end time is still kept. The command that removes such a pin
+comes in a later release.
+
+### How the target is checked
+
+With `--ref`, the target is the commit of a ref. The command does not read the
+objects of the commit, so it takes the same time for a small store and for a
+large one.
+
+With a hash, the command first reads the object as a commit. If the object is
+not a commit, or is not in the store, the command stops. Then, if the head of
+the store or a ref has the hash as its target, the command makes the pin with no more checks. If not,
+the command checks that the commit is whole: it reads every tree node,
+manifest and content object of the commit, and every chunk. This reads the
+full state of the commit, so it takes more time on a large store. The pin is
+made only if all objects are there. No GC runs while the command holds the
+store, so a GC cannot change the store in the time of the check.
+
+### Errors
+
+A message starts with `slicefs pin error: `. With `--json`, the command
+prints `{"error": "<message>"}` on stderr. The exit code is 1.
+
+| Case | Message |
+|---|---|
+| The hash is not 66 hex digits | ``<text> is not a commit hash: a commit hash is 66 hex digits; `slicefs root log --json` shows full hashes, or use --ref`` |
+| A bad name | `the name <name> is refused: <rule>` (the rules are in the section on `root create`) |
+| A bad TTL | `the TTL <text> is refused: <reason>` (see below) |
+| The ref is not found, is ambiguous or is too short | The messages in the section on the `<ref>` argument |
+| The object is not a commit, or is not in the store | `registry change refused: ref <id> (<name>): target <66 hex digits> is not a commit: <reason>` |
+| The commit is not whole | `registry change refused: ref <id> (<name>): target <66 hex digits> is not whole in the store: <reason>` |
+| A GC runs (see the note below) | `registry change refused: ref <id> (<name>): a GC is running and target <66 hex digits> is not the head and no ref names it; retry after the GC` |
+| A GC began and ended in the time of the check (see the note below) | `registry change refused: ref <id> (<name>): the GC state changed during the verify of target <66 hex digits> (a GC began or ran); retry later` |
+| The store has 16,384 refs | `registry change refused: the registry holds 16384 refs, the most it can hold` |
+
+The `<id>` in these messages is the ID that the pin would have. The command
+did not store it. The part `(<name>)` is there only when `--name` is given.
+
+The two messages about a GC come from the code of the registry. This command
+cannot give them in this release: it holds the lock of the store, and a GC
+needs that lock. A later command that works on a mounted store can give them.
+When one is given, run the command again after the GC.
+
+The reasons of a bad TTL:
+
+| TTL | Reason |
+|---|---|
+| empty | `a TTL is a number and one unit of s, m, h, d or w, for example 24h; this one is empty` |
+| `7` | `a TTL needs a unit after the number: s, m, h, d or w, for example 24h` |
+| `7D`, `5x` | `a TTL unit is one lower-case letter of s, m, h, d or w, for example 24h` |
+| `d`, `+5s` | `a TTL is a number and one unit of s, m, h, d or w, for example 24h; the number is digits only` |
+| `0s` | `a TTL must be more than zero` |
+| `3651d` | `a TTL must be at most 3650 days` |
+
+A refused command writes no ref record. When the command refuses the hash,
+the name, the TTL or the ref, it does so before it opens the store, and the
+segment files stay as they were. When the check of the target refuses, the
+command has opened the store, and it can leave one new segment file with no
+record in it. The next commit removes that file.
+
+## `slicefs pin list <store>`
+
+Shows the pins of the store. It shows the same columns as `root list` (see
+the section on `root list`) and prints the same JSON with `schema` 1, but
+only for refs of kind `pin`. The ID prefix is unique among all refs of the
+store, not only among the pins. A pin has no `PARENT`. This is a line of the
+text output:
+
+```
+ID           KIND  NAME  TARGET        PARENT  CREATED               EXPIRES               FLAGS  PROPS
+01a22eea6e3  pin   keep  4322d5c236a3  -       2026-12-01T00:04:05Z  2026-12-08T00:04:05Z  -      -
+```
+
+`pin list` takes no lock. It also runs while a mount holds the store.
+
+## `slicefs pin rm <store> <pin>`
+
+Removes one pin and prints its commit. The command frees no object. The next
+GC frees the objects that no other ref holds.
+
+On success, the command prints one line:
+
+```
+removed pin <id>; commit <66 hex digits>
+```
+
+With `--json`, it prints `{"removed": ..., "commit": ...}`.
+
+`<pin>` is a full ID, a name or an ID prefix of at least 6 hex digits, as in
+the section on the `<ref>` argument. The command takes pins only. If the ref
+that matches is a branch, a tag or a temp ref, the command stops and writes
+nothing:
+
+```
+ref <id> "<name>" is a branch; this command does not take that kind
+```
+
+When a name is on a pin and on a branch, the name selects the pin. Use `root
+delete` to remove a ref of any kind.
+
+The command tries the lock of the pin first, as `root delete` does. If a
+mount holds it, the command stops with `ref <id> is mounted; unmount it
+first` and writes nothing. In this release, a mount does not take this lock
+yet (see the section on `root delete`). The command removes the lock file
+after the removal.
+
+The other errors are the errors of the `<ref>` argument, and the message
+for a store that is in use (see the section on `root create`).
