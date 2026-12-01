@@ -1363,6 +1363,13 @@ mod tests {
         ));
     }
 
+    /// A read of an inode that does not exist is an error, not data.
+    #[test]
+    fn test_handle_read_of_a_missing_inode_is_an_error() {
+        let (fs, _dir) = fresh_fs();
+        assert!(matches!(handle_read(&fs, 999_999, 0, 16), DataResult::Error(e) if e != 0));
+    }
+
     // ── handle_removexattr ────────────────────────────────────────────────────
 
     #[test]
