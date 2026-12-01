@@ -44,6 +44,16 @@ Not in this phase: two mounts of one store at the same time (#92); a socket or R
 - [Clone of the mounted ref] Q: "Clone source state?" → Selected: "the last committed state of the source; run `root commit` first for the current state; no `--commit` flag on `clone`" — D18.
 - [Tests] Q: "How are live operations proved?" → Selected: "in-process tests that start a mount (as in Phase 34) and call the client functions; one test runs a request while a GC holds its locks; the Docker smoke mode `roots-smoke` gains a live `root commit` and `root create` against a real mount".
 
+- [Research F1] Q: "Online `root create` during a GC (`put_ref` refuses a target that no ref names with `GcRunning`)?" → Selected: "build the fresh-target check for a commit made after the GC began, proved by tests that pause a GC; if the planner or the tests cannot prove it safe, fall back to a clear refusal that is documented" — keeps "requests return while a GC runs".
+- [Research F2] Q: "Where does the request thread stop?" → Selected: "inside `shutdown()` (FUSE `destroy`), joined before the final commit, the same way as the flusher".
+- [Research F6/F8] Q: "How does a client know a live server exists?" → Selected: "the server holds a flock on `ctl/server.lock` for its whole life; the client checks that lock (replaces the heartbeat in [Online vs offline] and [Client wait]); `root list` and `pin list` check the server lock first and never take the store lock".
+- [Research F7] Q: "ro_compat mount?" → Selected: "no `ctl/` and no server (the mount writes nothing); a client that finds the store lock busy and no server lock gives a clear message for changes, and `list` reads the segments directly; [Read-only mount] applies to tag and pin mounts".
+- [Research F4] Q: "File systems with no flock?" → Selected: "document the current behavior only".
+- [Research F5] Q: "Offline `-m` when the leftover log belongs to another ref?" → Selected: "the recovery commit of the other ref gets no message; a note says so; the selected ref is then committed with the message only when it has a change".
+- [Research F13] Q: "Online promote of the mounted temp ref?" → Selected: "allowed; `remove_temp` checks the ref kind at unmount, in the same plan as online `root set`".
+- [Research F3] "No change writes nothing" holds as an observable rule: offline with nothing to do the command does not open the store for writing; online the reply is the existing hash and no root record is written when the tree did not change (an open file's unflushed data counts as a change — research names the check).
+- [Research] `append_registry_segment` does not exist; read it as `put_ref` / `del_ref`.
+
 ### Claude's Discretion
 - Exact messages, JSON field names, module names (`ctl.rs` client and server), the poll interval constant name.
 
