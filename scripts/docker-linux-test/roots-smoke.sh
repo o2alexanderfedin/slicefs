@@ -1,12 +1,16 @@
 #!/bin/bash
 # Smoke check of ref mounts through the Linux kernel (phase 34), inside the
 # container only. Usage: roots-smoke.sh <slicefs-binary>
-# 1. A mount of a tag is read-only: a write fails with "Read-only file system".
+# 1. A mount of a tag is read-only: a write fails with "Read-only file system",
+#    and the file is not there after it.
 # 2. A mount of a commit with --temp takes a write. At `slicefs unmount` the
 #    mount process prints "temp branch <id> removed; final commit <hash>", and
 #    the store has no temp ref after it; main does not move.
 B=$1; R=/tmp/roots-smoke; rm -rf $R; mkdir -p $R/src $R/mnt; echo seed-file > $R/src/a.txt
-F=0
+F=0; MP=
+# On each exit (also after a failed step), stop a daemon that still runs and
+# remove its mount.
+trap '[ -n "$MP" ] && kill -9 $MP 2>/dev/null; umount -l $R/mnt 2>/dev/null' EXIT
 step(){ local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >/dev/null 2>&1; then echo "  $n: ok"; else echo "  $n: FAIL"; F=1; fi; }
 # Mount in the background with the output in the log $1; the rest are the mount arguments.
@@ -20,6 +24,7 @@ unmount_wait(){
   step unmount 15 $B unmount $R/mnt
   for i in $(seq 20); do kill -0 $MP 2>/dev/null || break; sleep .5; done
   if kill -0 $MP 2>/dev/null; then echo "  daemon-exit: FAIL (still running 10s after unmount)"; F=1; kill -9 $MP; else echo "  daemon-exit: ok"; fi
+  MP=
   for i in $(seq 20); do mountpoint -q $R/mnt || break; sleep .5; done
   mountpoint -q $R/mnt && { echo "  mountpoint-gone: FAIL"; exit 1; }; }
 
@@ -31,6 +36,7 @@ mount_bg $R/tag.log --root v1
 step tag-read 10 cmp $R/src/a.txt $R/mnt/a.txt
 step tag-write-refused 10 bash -c "! bash -c 'echo x > $R/mnt/new.txt' 2>$R/tag-write.err && grep -q 'Read-only file system' $R/tag-write.err"
 echo "  tag-write-error: $(cat $R/tag-write.err 2>/dev/null)"
+step tag-no-file 5 test ! -e $R/mnt/new.txt
 unmount_wait
 step tag-line 5 grep -q 'tag, read-only' $R/tag.log
 
