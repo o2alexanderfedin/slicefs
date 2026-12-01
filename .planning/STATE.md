@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 33
 current_phase_name: Offline root and pin commands
-current_plan: 9
+current_plan: 10
 status: executing
-stopped_at: Completed 33-08-PLAN.md
-last_updated: "2026-12-01T00:29:12.552Z"
+stopped_at: Completed 33-09-PLAN.md
+last_updated: "2026-12-01T01:18:05.790Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 32 complete, transitioned to Phase 33
-state_head: 86481e80e56d605e3803b2988db651a425f80011
+state_head: 34ceb5751cd30b871076b8d7239ff35debd16b22
 progress:
   total_phases: 6
   completed_phases: 2
   total_plans: 26
-  completed_plans: 23
+  completed_plans: 24
   percent: 33
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 33 of 36 (Offline root and pin commands)
-Current Plan: 9
+Current Plan: 10
 Total Plans in Phase: 11
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 32 complete, transitioned to Phase 33
@@ -62,6 +62,7 @@ Progress: [███░░░░░░░] 33% (0 of 6 phases)
 | Phase 33 P06 | ~3h | 2 tasks | 5 files |
 | Phase 33 P07 | ~40min | 2 tasks | 4 files |
 | Phase 33 P08 | ~2h | 2 tasks | 6 files |
+| Phase 33 P09 | 35min | 2 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -83,6 +84,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 33]: [33-06] root delete order: root lock, owner NIL commit, default cleared, RefDel, then optional commit and GC; --gc and owner delete refused with a pending write log
 - [Phase 33]: [33-06] A mount refuses a store that has refs and no default branch (check_default in both loaders); a store with no refs mounts as before
 - [Phase 33]: pin rm resolves with the pin kind filter; a refused pin add target check is in put_ref and can leave one empty segment, argument refusals are in decide and leave none (33-08)
+- [Phase 33]: 33-09: the clock-behind note prints on every changing command while the clock is behind; a refused second decide keeps the removals and closes with finish
 
 ### Pending Todos
 
@@ -142,8 +144,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T00:29:12.256Z
-Stopped at: Completed 33-08-PLAN.md
+Last session: 2026-12-01T01:18:05.510Z
+Stopped at: Completed 33-09-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
