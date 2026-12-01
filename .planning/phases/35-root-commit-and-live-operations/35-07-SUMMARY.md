@@ -193,6 +193,7 @@ Redundancy note (orchestrator amendment): with only the two lock checks removed 
 7. **The text fix of the 35-06 handoff** is its own commit (`store.rs`, `ref_race_tests.rs`, `roots.md`). The variant name `GcChangedDuringVerify` stays.
 8. **`pins.rs` module doc**: it said that the removal of an ended pin is a later plan; the expiry pass does it (PIN-02), so the doc says so.
 9. **[Owner rule] The host gate ran before each code commit**, not only at the end. The Docker gate ran once, before the last code commit.
+10. **Requirements: only LIVE-02 is marked complete.** 35-07 is the last plan that has LIVE-02. LIVE-01 is also in 35-08, so it stays pending. 35-06 marked nothing; this is a third way, and the owner can undo it (`REQUIREMENTS.md`).
 
 ## Doc changes
 
@@ -211,7 +212,8 @@ None beyond the plan's register. T-35-29: the ID compare, the lock checks, `del_
 
 ## Observations (not fixed)
 
-- **A busy store lock right after `seeded()` under load.** In one workspace run, 8 `ctl_spool_tests` failed at once with `is in use` on a fresh store (a mount start and a client). The likely cause: a child process that another test thread spawns holds a copy of the store-lock handle of a concurrent `run_seed` for longer than the 250 ms retry while the host is busy (load 20 to 26). The plan adds 7 tests that spawn clients, so the chance is higher. Not reproduced in 3 runs alone and 1 more workspace run. A retry in the test helpers `mount`/`mount_ref` would not cover the clients; not changed (scope).
+- **Open decision: a busy store lock right after `seeded()` under load.** Since the pin tests were added, 1 of 3 workspace runs failed (the first Task 2 run; the rerun and the plan gate passed). All 8 failures were the first take of the store lock after `seeded()`: the mount start in the helper `mount` (line 55), one client, and `header::lock_offline`. No code of this plan ran before them. The likely cause (not proved): a child process that another test thread spawns holds a copy of the store-lock handle of a concurrent `run_seed` for more than the 250 ms retry while the host is busy (load 20 to 26). The plan adds 8 tests and removes 1, and most of them spawn clients, so the chance is higher. Not reproduced in 3 runs of `ctl_spool_tests` alone. One option for the owner or 35-08: `seeded()` waits until the store lock is free before it returns. Not done here, because it needs the full gate again.
+- **Coverage was not measured** in this plan (the floor is 95.00). New arms with no test: the three "the mount gave a reply that is not ..." arms in `run_delete`, `run_add` and `run_rm`. The offline `--gc` failure closures of `run_delete` have no test either; their behavior did not change.
 - `expiry::run_pass` doc (the `meta` parameter does not name the request server as a caller): `expiry.rs` was not edited in this plan, so the fix goes to 35-08.
 
 ## Handoff to 35-08
