@@ -158,6 +158,22 @@ fn scan_with_retry<T>(mut f: impl FnMut() -> Result<T, SegmentError>) -> Result<
 
 // ── Output ────────────────────────────────────────────────────────────────────
 
+/// Write `text` and a newline to stdout, and flush. A closed stdout (`root
+/// list | head -1`) is an `io::Error` of kind `BrokenPipe` that the caller
+/// returns; `main` ends such a command with exit code 0. `println!` would
+/// panic (exit code 101) instead.
+pub(crate) fn print_line(text: std::fmt::Arguments<'_>) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_fmt(text)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+/// True when `e` is a write to a closed stdout (see [`print_line`]).
+pub fn is_broken_pipe(e: &(dyn Error + 'static)) -> bool {
+    e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+}
+
 /// `YYYY-MM-DDTHH:MM:SSZ` for Unix seconds (UTC, proleptic Gregorian).
 pub(crate) fn utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
@@ -238,7 +254,7 @@ pub(crate) fn print_refs(store: &Path, registry: &Registry, keep: impl Fn(&RefEn
                 props: &e.props,
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&RefList { schema: JSON_SCHEMA, refs })?);
+        print_line(format_args!("{}", serde_json::to_string_pretty(&RefList { schema: JSON_SCHEMA, refs })?))?;
         return Ok(());
     }
 
@@ -293,7 +309,7 @@ pub(crate) fn print_refs(store: &Path, registry: &Registry, keep: impl Fn(&RefEn
                 line.extend(std::iter::repeat_n(' ', pad));
             }
         }
-        println!("{line}");
+        print_line(format_args!("{line}"))?;
     }
     Ok(())
 }
@@ -505,9 +521,9 @@ fn run_create(store: &Path, name: Option<String>, json: bool) -> Result<(), Box<
         },
     )?;
     if json {
-        println!("{}", serde_json::to_string(&Created { id: id.to_string(), target: target.to_hex() })?);
+        print_line(format_args!("{}", serde_json::to_string(&Created { id: id.to_string(), target: target.to_hex() })?))?;
     } else {
-        println!("{id}");
+        print_line(format_args!("{id}"))?;
     }
     Ok(())
 }
@@ -573,9 +589,9 @@ fn run_set(store: &Path, sel: &str, key: &str, value: Option<&str>, json: bool) 
     )?;
     let shown = entry.props.get(key).cloned();
     if json {
-        println!("{}", serde_json::to_string(&PropChanged { id: entry.id.to_string(), key: key.to_owned(), value: shown })?);
+        print_line(format_args!("{}", serde_json::to_string(&PropChanged { id: entry.id.to_string(), key: key.to_owned(), value: shown })?))?;
     } else {
-        println!("ref {}: {} set", entry.id, printable(key));
+        print_line(format_args!("ref {}: {} set", entry.id, printable(key)))?;
     }
     Ok(())
 }
@@ -601,11 +617,11 @@ fn run_unset(store: &Path, sel: &str, key: &str, json: bool) -> Result<(), Box<d
         },
     )?;
     if json {
-        println!("{}", serde_json::to_string(&PropChanged { id: entry.id.to_string(), key: key.to_owned(), value: None })?);
+        print_line(format_args!("{}", serde_json::to_string(&PropChanged { id: entry.id.to_string(), key: key.to_owned(), value: None })?))?;
     } else {
-        println!("ref {}: {} removed", entry.id, printable(key));
+        print_line(format_args!("ref {}: {} removed", entry.id, printable(key)))?;
         if key == PROP_DEFAULT {
-            println!("the store has no default branch now; set one with: root set <store> <ref> default");
+            print_line(format_args!("the store has no default branch now; set one with: root set <store> <ref> default"))?;
         }
     }
     Ok(())
@@ -637,9 +653,9 @@ fn run_clone(store: &Path, source: &str, name: Option<&str>, kind: CloneKind, js
         },
     )?;
     if json {
-        println!("{}", serde_json::to_string(&Created { id: id.to_string(), target: target.to_hex() })?);
+        print_line(format_args!("{}", serde_json::to_string(&Created { id: id.to_string(), target: target.to_hex() })?))?;
     } else {
-        println!("{id}");
+        print_line(format_args!("{id}"))?;
     }
     Ok(())
 }
@@ -751,14 +767,14 @@ fn run_delete(store: &Path, sel: &str, force: bool, gc: bool, json: bool) -> Res
     )?;
     if json {
         let row = Deleted { deleted: entry.id.to_string(), last_commit: entry.target.to_hex(), gc: gc_line };
-        println!("{}", serde_json::to_string(&row)?);
+        print_line(format_args!("{}", serde_json::to_string(&row)?))?;
     } else {
         match entry.props.get("name") {
-            Some(n) => println!("deleted {} ({}); last commit {}", entry.id, printable(n), entry.target.to_hex()),
-            None => println!("deleted {}; last commit {}", entry.id, entry.target.to_hex()),
+            Some(n) => print_line(format_args!("deleted {} ({}); last commit {}", entry.id, printable(n), entry.target.to_hex()))?,
+            None => print_line(format_args!("deleted {}; last commit {}", entry.id, entry.target.to_hex()))?,
         }
         if let Some(line) = gc_line {
-            println!("GC: {line}");
+            print_line(format_args!("GC: {line}"))?;
         }
     }
     Ok(())

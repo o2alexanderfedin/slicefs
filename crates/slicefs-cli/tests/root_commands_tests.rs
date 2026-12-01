@@ -309,6 +309,43 @@ fn a_name_never_shadows_a_listed_prefix() {
     assert!(reg.get(&listed_id).is_none() && reg.get(&named_id).is_some(), "the delete hit the wrong ref");
 }
 
+/// `slicefs <args>` with stdout on a pipe that nobody reads: the read end is
+/// closed before the start, so the first write fails with `EPIPE`.
+fn with_closed_stdout(args: &[&std::ffi::OsStr]) -> Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    Command::new(env!("CARGO_BIN_EXE_slicefs"))
+        .args(args)
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("run slicefs")
+}
+
+/// IN-07: a closed stdout (`root list | head -1`) is not a crash. The root and
+/// pin commands stop with exit code 0 and print nothing on stderr; a command
+/// that changes the store has done its change.
+#[test]
+fn a_closed_stdout_exits_0() {
+    let (_dir, store, _main) = seeded();
+    let s = store.as_os_str();
+    let before = registry_of(&store).len();
+    for args in [
+        vec!["root".as_ref(), "list".as_ref(), s],
+        vec!["--json".as_ref(), "root".as_ref(), "list".as_ref(), s],
+        vec!["pin".as_ref(), "list".as_ref(), s],
+        vec!["root".as_ref(), "log".as_ref(), s, "main".as_ref()],
+        vec!["--json".as_ref(), "root".as_ref(), "log".as_ref(), s, "main".as_ref()],
+        vec!["root".as_ref(), "create".as_ref(), s],
+        vec!["pin".as_ref(), "add".as_ref(), s, "--ref".as_ref(), "main".as_ref()],
+    ] {
+        let out = with_closed_stdout(&args);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stderr.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(registry_of(&store).len(), before + 2, "the create and the pin add were done");
+}
+
 /// `slicefs root create <store> <extra...>`.
 fn create(store: &Path, extra: &[&str]) -> Output {
     let mut args: Vec<&std::ffi::OsStr> = vec!["root".as_ref(), "create".as_ref(), store.as_os_str()];

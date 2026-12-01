@@ -18,7 +18,7 @@ use slicefs_traits::key::ObjectKey;
 
 use crate::cli::PinCmd;
 use crate::content;
-use crate::roots::{print_refs, printable, read_registry, with_offline_store, RootLock};
+use crate::roots::{print_line, print_refs, printable, read_registry, with_offline_store, RootLock};
 
 /// The JSON of `pin add`.
 #[derive(Serialize)]
@@ -91,9 +91,9 @@ fn run_add(store: &Path, hash: Option<&str>, from_ref: Option<&str>, name: Optio
         },
     )?;
     if json {
-        println!("{}", serde_json::to_string(&Pinned { id: id.to_string(), target: plan.target.to_hex(), expires_at: plan.expires })?);
+        print_line(format_args!("{}", serde_json::to_string(&Pinned { id: id.to_string(), target: plan.target.to_hex(), expires_at: plan.expires })?))?;
     } else {
-        println!("{id}");
+        print_line(format_args!("{id}"))?;
     }
     Ok(())
 }
@@ -123,9 +123,9 @@ fn run_rm(store: &Path, sel: &str, json: bool) -> Result<(), Box<dyn Error>> {
         },
     )?;
     if json {
-        println!("{}", serde_json::to_string(&Removed { removed: entry.id.to_string(), commit: entry.target.to_hex() })?);
+        print_line(format_args!("{}", serde_json::to_string(&Removed { removed: entry.id.to_string(), commit: entry.target.to_hex() })?))?;
     } else {
-        println!("removed pin {}; commit {}", entry.id, entry.target.to_hex());
+        print_line(format_args!("removed pin {}; commit {}", entry.id, entry.target.to_hex()))?;
     }
     Ok(())
 }

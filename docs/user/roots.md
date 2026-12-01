@@ -719,3 +719,8 @@ the head. `root list`, `root log` and `pin list` read the last committed state.
 | 0 | The command worked. |
 | 1 | The command was refused or failed. The message on stderr says why. |
 | 2 | The command line is wrong: an unknown option, a missing argument or a bad value of `--kind`. |
+
+A closed stdout is not an error. When the reader of stdout stops, for example
+`head -1` in `slicefs root list <store> | head -1`, the command stops its
+output and exits with code 0. A command that changes the store prints only
+after its change, so the change is done at that time.
