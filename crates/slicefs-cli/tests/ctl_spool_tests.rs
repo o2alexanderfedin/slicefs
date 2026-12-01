@@ -1494,13 +1494,27 @@ struct Gap {
     main: RefId,
 }
 
+/// What moves the head in the gap of [`with_a_commit_in_the_gap`].
+#[derive(Clone, Copy)]
+enum Mover {
+    /// A commit of the commit timer.
+    Timer,
+    /// A full online GC: its start makes a commit.
+    Gc,
+}
+
 /// Run `slicefs <group> <sub> <store> <extra...>` on a mount with a change.
 /// The request reads a target of the mounted ref, then writes a ref at it.
-/// Between the two, the request hook starts a commit of the commit timer
-/// (with one more change) on another thread and waits for it for up to
-/// 500 ms. The command must work, and its ref must go in with no verify of
-/// the state: no commit moves the head between the read and the write.
+/// Between the two, the request hook starts `mover` (with one more change)
+/// on another thread and waits for it for up to 500 ms. The command must
+/// work, and its ref must go in with no verify of the state: no commit moves
+/// the head between the read and the write.
 fn with_a_commit_in_the_gap(tag: &str, group: &str, sub: &str, extra: &[&str]) -> Gap {
+    with_a_mover_in_the_gap(Mover::Timer, tag, group, sub, extra)
+}
+
+/// [`with_a_commit_in_the_gap`] with the mover `mover`.
+fn with_a_mover_in_the_gap(mover: Mover, tag: &str, group: &str, sub: &str, extra: &[&str]) -> Gap {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     let (dir, store, main) = seeded();
@@ -1523,7 +1537,16 @@ fn with_a_commit_in_the_gap(tag: &str, group: &str, sub: &str, extra: &[&str]) -
         let (tx, rx) = std::sync::mpsc::channel();
         *slot = Some(std::thread::spawn(move || {
             write_file(&fs, "later.txt", b"later");
-            slicefs_cli::commit_timer::timed_commit(&fs, &fs.commit_gate()).expect("the timer commit");
+            match mover {
+                Mover::Timer => {
+                    slicefs_cli::commit_timer::timed_commit(&fs, &fs.commit_gate()).expect("the timer commit");
+                }
+                Mover::Gc => {
+                    let stop = std::sync::atomic::AtomicBool::new(false);
+                    let gc = fs.gc_online_paced(true, &stop, &chunk_store::NoPacer, &chunk_store::NoPacer);
+                    assert!(gc.expect("the GC works").is_some(), "the GC was not stopped");
+                }
+            }
             let _ = tx.send(());
         }));
         // With no head lock, the commit ends in this wait.
@@ -1557,6 +1580,28 @@ fn snapshot_tags_its_commit_with_a_timer_commit_in_the_gap() {
     let tag = RefId::parse(lines.next().expect("the tag line")).expect("a tag ID");
     assert_eq!(gap_target(&gap, &tag).to_hex(), commit, "the tag is at the printed commit");
     assert_ne!(commit, gap.before.to_hex(), "the request made a new commit");
+    crash(gap.started);
+}
+
+/// Review WR-02: `root commit --snapshot` with a GC in the gap. The start
+/// of the GC waits for the head lock, so the tag is at the printed commit,
+/// and the GC runs to its end after the request.
+#[test]
+fn snapshot_tags_its_commit_with_a_gc_start_in_the_gap() {
+    let gap = with_a_mover_in_the_gap(Mover::Gc, "snap-gc-gap", "root", "commit", &["--snapshot"]);
+    let mut lines = gap.run.stdout.lines();
+    let commit = lines.next().expect("the commit line");
+    let tag = RefId::parse(lines.next().expect("the tag line")).expect("a tag ID");
+    assert_eq!(gap_target(&gap, &tag).to_hex(), commit, "the tag is at the printed commit");
+    crash(gap.started);
+}
+
+/// Review WR-02: `root clone` of the mounted ref with a GC in the gap.
+#[test]
+fn clone_of_the_mounted_ref_with_a_gc_start_in_the_gap() {
+    let gap = with_a_mover_in_the_gap(Mover::Gc, "clone-gc-gap", "root", "clone", &["main", "--name", "c"]);
+    let id = printed_id(&gap.run);
+    assert_eq!(gap_target(&gap, &id), gap.before, "the clone is at the target that the request read");
     crash(gap.started);
 }
 
