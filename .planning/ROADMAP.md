@@ -218,7 +218,7 @@ Release `v2.4.0` is not tagged yet (owner decides). Open: CRSH-02 nightly needs 
 - [x] **Phase 31: Registry, commits and format 9** (#86) - commit objects with weak parents, the ref registry in each `RootUpdate`, store format 9 with node ID and default branch, tags replace snapshots, one GC root function over the registry (completed 2026-11-30)
 - [x] **Phase 32: GC hardening and registry scale** (#86) - one frozen registry capture per GC, publish-then-verify (or equal) for refs made from a raw hash, registry and mark cost measured at 1, 100 and 10,000 refs (completed 2026-11-30)
 - [x] **Phase 33: Offline root and pin commands** (#88, #89, #90) - `root create|list|set|unset|clone|delete|log`, `pin add|list|rm`, strict ref selectors, explicit synced expiry, the per-root flock (completed 2026-11-30)
-- [ ] **Phase 34: Mount, write-log owner and temporary branches** (#86) - `mount --root`, tags mount read-only, the write log names its ref and is replayed onto it first, `mount --commit <hash> --temp`, 24 h TTL, reaping, promote
+- [x] **Phase 34: Mount, write-log owner and temporary branches** (#86) - `mount --root`, tags mount read-only, the write log names its ref and is replayed onto it first, `mount --commit <hash> --temp`, 24 h TTL, reaping, promote (completed 2026-12-01)
 - [ ] **Phase 35: Root commit and live operations** (#91) - `root commit [--snapshot]` on an unmounted or a mounted ref, the `ctl/` request spool for every root and pin command, online or offline by the store flock
 - [ ] **Phase 36: Rehash, crash tests and docs** (#86) - rehash over refs and commits, scrub checks every ref, kill -9 rounds with the new commands, `docs/design/registry.md` and the format, write-log and limits docs
 
@@ -302,7 +302,7 @@ Plans:
   2. After a `kill -9` on ref B with fsynced writes in its write log, `mount --root A` first replays B's log onto B and commits it; A mounts unchanged and B has every write, so nothing is lost or applied to the wrong ref
   3. `slicefs mount <mountpoint> --store S --commit <hash> --temp` mounts that commit through a new temporary branch; writes work and do not change the original commit or any branch; at unmount the temporary branch is deleted and its final commit hash is printed
   4. A temporary branch has a default TTL of 24 h; one left by a crashed mount is replayed onto itself at the next mount and committed, then gets a TTL of 24 h from that mount, and is reaped when the TTL ends (never while it is mounted); `slicefs root set <store> <temp> kind branch` turns it into a persistent branch and clears the TTL
-**Plans**: 8/8 plans executed (serial, one per wave)
+**Plans**: 8/8 plans complete (serial, one per wave)
 
 Plans:
 - [x] 34-01-PLAN.md — tracer: A5 test first; `mount --root <branch>`, default branch, switch RootUpdate before create_wal, pending-log guard right after the resolve (MNT-01, MNT-03)
@@ -355,6 +355,6 @@ Plans:
 | 31. Registry, commits and format 9 | 10/10 | Complete    | 2026-11-30 |
 | 32. GC hardening and registry scale | 5/5 | Complete    | 2026-11-30 |
 | 33. Offline root and pin commands | 11/11 | Complete    | 2026-11-30 |
-| 34. Mount, write-log owner and temporary branches | 8/8 | In Progress | - |
+| 34. Mount, write-log owner and temporary branches | 8/8 | Complete    | 2026-12-01 |
 | 35. Root commit and live operations | 0/TBD | Not started | - |
 | 36. Rehash, crash tests and docs | 0/TBD | Not started | - |
