@@ -231,29 +231,56 @@ fn the_log_after_a_switch_belongs_to_the_new_owner() {
     assert_eq!(file_in(&store, &target_of(&store, &main), "x.txt"), None, "main has no x.txt");
 }
 
-/// T-34-01: a log of `dev` and a start of `main` is refused before any
-/// write. The segments do not change (the switch would remove them), and the
-/// refused start leaves no `mount.lock`.
+/// Pseudo random bytes (a fixed LCG), so that the chunker cuts them into more
+/// than one chunk and the content does not dedup into one object.
+fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (0..len)
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as u8
+        })
+        .collect()
+}
+
+/// MNT-03, SC2: a crash on `dev`, then a start of `main`. The mount first
+/// replays the write log onto `dev` and commits it (the target of `dev`
+/// moves), then switches to `main`. Nothing is lost, nothing reaches `main`,
+/// and the log is gone before the first request of the mount.
 #[test]
-fn a_pending_log_of_another_ref_refuses_the_switch() {
+fn crash_on_b_then_mount_a_replays_onto_b() {
     let (_dir, store, main) = seeded();
     let dev = clone_branch(&store, "dev");
+    let bytes = pseudo_random(300 * 1024, 7);
+
     let started = start_on(&store, Some("dev"));
-    write_file(&started.fs, "keep.txt", b"must survive");
+    write_file(&started.fs, "b.bin", &bytes);
     crash(started);
-    let listing = segment_listing(&store);
+    let state = scan(&store);
+    assert!(!state.log.is_empty(), "the crash left a log");
+    assert_eq!(state.head.unwrap().owner, dev, "the log belongs to dev");
+    let m = target_of(&store, &main);
+    let d = target_of(&store, &dev);
 
-    let err = start_error(&store, Some("main"));
-    assert!(err.contains(&dev.to_string()), "the message names the ref of the log: {err}");
-    assert!(err.contains("slicefs mount"), "the message names the command: {err}");
-    assert!(err.contains("--root"), "{err}");
-    assert_eq!(segment_listing(&store), listing, "the refused start wrote nothing");
-    assert!(!store.join("mount.lock").exists());
-    assert!(!RootLock::path(&store, &main).exists(), "no lock file was made for main");
+    let started = start_on(&store, Some("main"));
+    assert!(!sees(&started.fs, "b.bin"), "main does not show a write of dev");
+    assert!(sees(&started.fs, "a.txt"));
+    let state = scan(&store);
+    let h = state.head.as_ref().unwrap();
+    assert_eq!((h.owner, h.commit), (main, m), "the mount of main owns the head, main is unchanged");
+    assert!(state.log.is_empty(), "no record of dev is left in the log of main");
+    assert_eq!(state.registry.get(&main).unwrap().target, m, "the target of main did not move");
+    let d_after = state.registry.get(&dev).unwrap().target;
+    assert_ne!(d_after, d, "the replay commit moved the target of dev");
+    unmount(started);
 
-    // The log is still there, and a start of dev replays it.
+    assert_eq!(file_in(&store, &d_after, "b.bin").as_deref(), Some(&bytes[..]), "dev has every write");
+    assert_eq!(file_in(&store, &d_after, "a.txt").as_deref(), Some(&b"hello"[..]));
+    assert_eq!(file_in(&store, &m, "b.bin"), None, "main has no write of dev");
+    assert_eq!(file_in(&store, &target_of(&store, &main), "b.bin"), None, "main has no write of dev after its unmount");
+
     let started = start_on(&store, Some("dev"));
-    assert!(sees(&started.fs, "keep.txt"));
+    assert!(sees(&started.fs, "b.bin"), "a later mount of dev shows the write");
     unmount(started);
 }
 
@@ -451,7 +478,6 @@ fn no_rescue_when_a_ref_names_the_head() {
 }
 
 /// A refused start makes no rescue ref: the rescue runs after the log guard.
-/// (The WR-02 state with a pending log is refused until 34-03.)
 #[test]
 fn a_refused_start_makes_no_rescue_ref() {
     let (_dir, store, _main) = seeded();

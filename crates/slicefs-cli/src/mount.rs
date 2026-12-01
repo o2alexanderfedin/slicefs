@@ -92,7 +92,8 @@ pub fn load_store_with(
     let state = scan_for_mount(store_path)?;
     check_default(store_path, &state.registry)?;
     let io = open_node_store(store_path, hash, meta_cache_size)?;
-    let meta = open_at_head(store_path, &io, state, opened.header.as_ref(), wal_config)?;
+    let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", store_path.join("segments").display()))?;
+    let meta = open_at_head(store_path, &io, head, state.registry, opened.header.as_ref(), wal_config)?;
     Ok((meta, io, locks))
 }
 
@@ -166,7 +167,7 @@ fn scan_for_mount(store_path: &Path) -> Result<metadata::segment::StoreState, Bo
 /// with the write hash of `--hash` (recorded now, under the lock; `None`
 /// keeps the recorded one). The cache cap is set before the store loads: the
 /// store keeps the cache it is given.
-fn open_node_store(
+pub(crate) fn open_node_store(
     store_path: &Path,
     hash: Option<&str>,
     meta_cache_size: usize,
@@ -181,25 +182,24 @@ fn open_node_store(
 /// Build the metadata store at the head of `state`: reconstruct it with
 /// `load_from_root`, check the head, attach the head commit and the registry
 /// (`check_head` read the head commit), then create the write log and attach
-/// it. The write log starts after the last root record of `state`, so the
-/// owner of that record owns the log. `header` is the header of the store
-/// (every commit object of the store carries its node ID).
-fn open_at_head(
+/// it. The write log starts after the last root record of the scan that gave
+/// `head` and `registry`, so the owner of that record owns the log. `header`
+/// is the header of the store (every commit object of the store carries its
+/// node ID).
+pub(crate) fn open_at_head(
     store_path: &Path,
     io: &Arc<Mutex<StoreIo>>,
-    state: metadata::segment::StoreState,
+    head: metadata::segment::Head,
+    registry: metadata::registry::Registry,
     header: Option<&header::Header>,
     wal_config: WalConfig,
 ) -> Result<DictMetadataStore, Box<dyn std::error::Error>> {
     let segs_dir = store_path.join("segments");
-    let head = state.head.ok_or_else(|| {
-        format!("no committed state found in segments at {}", segs_dir.display())
-    })?;
     let mut meta = DictMetadataStore::load_from_root(io.clone(), &head.root)
         .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
-    check_head(io, &head, &state.registry)?;
+    check_head(io, &head, &registry)?;
     let node_id = node_of(header)?;
-    meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry });
+    meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry });
 
     // Create the write log and attach it to the store. The next segment id
     // comes from the existing segments.
@@ -608,9 +608,30 @@ pub fn start(
         header::Access::ReadWrite => {
             let (locks, _) = lock_for_write(store_path)?;
             // The order matters (research Q2): the refusals first, then the
-            // writes. A refused mount writes nothing.
+            // writes. A refused mount writes nothing, except the recovery of
+            // a write log that a crash left (MNT-03).
             let mut state = scan_for_mount(store_path)?;
             check_default(store_path, &state.registry)?;
+            // MNT-03: a pending write log is replayed onto its own owner and
+            // committed before the target is resolved and before any switch,
+            // so no write is lost or applied to the ref that this mount opens.
+            // The commit cuts the log; the scan after it shows the new heads.
+            // The recovery records `--hash` (T-34-10), so the node store below
+            // must not record it again.
+            let mut hash = args.hash.as_deref();
+            if !state.log.is_empty() {
+                let opts = crate::mount_target::RecoverOpts {
+                    hash,
+                    wal_config: wal_config.clone(),
+                    meta_cache_size,
+                    zstd_level: args.zstd_level,
+                    dirty: &args.dirty,
+                    header: opened.header.as_ref(),
+                };
+                crate::mount_target::recover_pending_log(store_path, &locks.store, &state, &opts)?;
+                hash = None;
+                state = scan_for_mount(store_path)?;
+            }
             let target = crate::mount_target::resolve_target(args.root.as_deref(), &state, store_path)?;
             crate::mount_target::refuse_foreign_log(store_path, &state, &target)?;
             // WR-02: a head that no ref names is kept as a temporary branch
@@ -620,11 +641,12 @@ pub fn start(
             if crate::mount_target::rescue_detached_head(store_path, &locks.store, &state, crate::roots::Now::read())?.is_some() {
                 state = scan_for_mount(store_path)?;
             }
-            let io = open_node_store(store_path, args.hash.as_deref(), meta_cache_size)?;
+            let io = open_node_store(store_path, hash, meta_cache_size)?;
             if crate::mount_target::switch_head(store_path, &io, &state, &target)? {
                 state = scan_for_mount(store_path)?;
             }
-            let meta = open_at_head(store_path, &io, state, opened.header.as_ref(), wal_config)?;
+            let head = state.head.ok_or("no committed state found in the segments")?;
+            let meta = open_at_head(store_path, &io, head, state.registry, opened.header.as_ref(), wal_config)?;
             if let Some(line) = target.line() {
                 println!("{line}");
             }
@@ -692,22 +714,11 @@ pub fn start(
 
     fs.set_dirty_config(&args.dirty);
 
-    // Replay the write log (#20): requests after the last root, made durable
-    // by fsync before a crash. Then commit, which cuts the log. Not on a
+    // The write log of a crash was replayed and committed before the switch
+    // (`recover_pending_log`), so the log of this mount is empty here. Not on a
     // read-only mount (the log stays for the next normal mount).
     if writable {
-        let stats = crate::oplog::replay_log(&fs, &store_path.join("segments"))
-            .map_err(|e| format!("write log replay failed: {}", e))?;
-        if stats.applied + stats.skipped > 0 {
-            slicefs_traits::metadata::MetadataStore::commit(fs.meta().as_ref())
-                .map_err(|e| format!("commit after replay failed: {}", e))?;
-            fs.meta().flush_wal().map_err(|e| format!("sync after replay failed: {}", e))?;
-            println!(
-                "Replayed {} request(s) from the write log ({} skipped).",
-                stats.applied, stats.skipped
-            );
-        }
-        // The expiry pass (PIN-02), after the replay. The ref of this mount
+        // The expiry pass (PIN-02), after the recovery. The ref of this mount
         // is the owner, so it is skipped; each removal is one synced record,
         // and the next commit folds them.
         crate::expiry::run_pass(fs.meta(), store_path, crate::roots::Now::read().secs).map_err(|e| format!("expiry at mount start failed: {e}"))?;
