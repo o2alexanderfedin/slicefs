@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 35
 current_phase_name: Root commit and live operations
-current_plan: 4
+current_plan: 5
 status: executing
-stopped_at: Completed 35-03-PLAN.md
-last_updated: "2026-12-01T15:59:15.192Z"
+stopped_at: Completed 35-04-PLAN.md
+last_updated: "2026-12-01T16:42:37.025Z"
 last_activity: 2026-12-01
 last_activity_desc: Phase 34 complete, transitioned to Phase 35
-state_head: 1d70bad03f20ffef9c3ef91a54b3048f5acca75d
+state_head: 2221493470425fca34e57928825256a6bf8acf3e
 progress:
   total_phases: 6
   completed_phases: 4
   total_plans: 42
-  completed_plans: 37
+  completed_plans: 38
   percent: 67
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 35 of 36 (Root commit and live operations)
-Current Plan: 4
+Current Plan: 5
 Total Plans in Phase: 8
 Status: Ready to execute
 Last activity: 2026-12-01 — Phase 34 complete, transitioned to Phase 35
@@ -76,6 +76,7 @@ Progress: [███████░░░] 67% (0 of 6 phases)
 | Phase 35 P01 | 38min | 3 tasks | 11 files |
 | Phase 35 P02 | 28min | 3 tasks | 8 files |
 | Phase 35 P03 | 39min | 3 tasks | 15 files |
+| Phase 35 P04 | 38min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -121,6 +122,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 35]: ctl spool: liveness of a mount is an exclusive flock on ctl/server.lock held by the request thread; clients probe it shared once, never mount.lock
 - [Phase 35]: ctl::prepare (dir 0700, cleanup, flock) runs right after the root lock before any thread; only the spawn of slicefs-ctl comes last; shutdown() joins it before the final commit
 - [Phase 35]: with_offline_store removed: ctl::mode does the checks and the lock; each changing command calls run_locked; on a mounted store it stops with ctl::not_online_yet until 35-04..35-07
+- [Phase 35]: 35-04: online root commit runs the expiry pass on the mount with --snapshot, else only when a ref has ended (the offline rule); not on a tag or pin mount
+- [Phase 35]: 35-04: a ctl handler returns (Result<Reply, String>, notes) so an error reply keeps the notes of the pass; texts shared by offline and online live in roots.rs as functions
+- [Phase 35]: 35-04: a file made and removed is not a change that cancels itself (unlink touches the folder times): it gives a new commit; the docs say so
 
 ### Pending Todos
 
@@ -181,8 +185,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T15:59:14.467Z
-Stopped at: Completed 35-03-PLAN.md
+Last session: 2026-12-01T16:42:35.580Z
+Stopped at: Completed 35-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

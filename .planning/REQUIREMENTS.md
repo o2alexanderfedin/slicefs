@@ -28,7 +28,7 @@
 - [x] **ROOT-03**: `slicefs root set|unset <store> <ref> <key> [<value>]` changes a ref's properties (rename is `set ... name`); a property change does not change any commit hash.
 - [x] **ROOT-04**: `slicefs root clone <store> <source> [--name N] [--kind branch|tag]` makes a new ref at the source's commit in O(1) (no object copy); the clone and the source change independently, and deleting the source does not free data that the clone still reaches (#89).
 - [x] **ROOT-05**: `slicefs root delete <store> <ref> [--force] [--gc]` removes a ref and prints its last commit hash; it refuses a mounted ref, and refuses the default or last branch without `--force`; the objects are freed by the next GC (#90).
-- [ ] **ROOT-06**: `slicefs root commit <store> [<ref>] [-m MSG] [--snapshot [--name N]]` commits the current state now and prints the new commit hash; it returns only after the objects and the record are synced; `--snapshot` also makes a tag at that commit; on an unmounted ref it replays a write log left by a crash and then commits (#91).
+- [x] **ROOT-06**: `slicefs root commit <store> [<ref>] [-m MSG] [--snapshot [--name N]]` commits the current state now and prints the new commit hash; it returns only after the objects and the record are synced; `--snapshot` also makes a tag at that commit; on an unmounted ref it replays a write log left by a crash and then commits (#91).
 - [x] **ROOT-07**: `slicefs root log <store> <ref>` lists the commit chain of a ref back to the first pruned parent.
 
 ### Pins and temporary branches
@@ -111,7 +111,7 @@
 | ROOT-03 | Phase 33 | Complete |
 | ROOT-04 | Phase 33 | Complete |
 | ROOT-05 | Phase 33 | Complete |
-| ROOT-06 | Phase 35 | Pending |
+| ROOT-06 | Phase 35 | Complete |
 | ROOT-07 | Phase 33 | Complete |
 | PIN-01 | Phase 33 | Complete |
 | PIN-02 | Phase 33 | Complete |
