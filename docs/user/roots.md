@@ -490,7 +490,7 @@ try, the command stops with one of these messages, and it writes no record:
 
 ```
 registry change refused: ref <id> (<name>): a GC is running and target <66 hex digits> is not the head and no ref names it; retry after the GC
-registry change refused: ref <id> (<name>): the GC state changed during the verify of target <66 hex digits> (a GC began or ran); retry later
+registry change refused: ref <id> (<name>): the GC state changed before the write of the ref to target <66 hex digits> (a GC began or ran); retry later
 ```
 
 The first message comes when a GC runs at the end of the second try, the
@@ -1161,7 +1161,7 @@ prints `{"error": "<message>"}` on stderr. The exit code is 1.
 | The object is not a commit, or is not in the store | `registry change refused: ref <id> (<name>): target <66 hex digits> is not a commit: <reason>` |
 | The commit is not whole | `registry change refused: ref <id> (<name>): target <66 hex digits> is not whole in the store: <reason>` |
 | A GC runs (see the note below) | `registry change refused: ref <id> (<name>): a GC is running and target <66 hex digits> is not the head and no ref names it; retry after the GC` |
-| A GC began and ended in the time of the check (see the note below) | `registry change refused: ref <id> (<name>): the GC state changed during the verify of target <66 hex digits> (a GC began or ran); retry later` |
+| A GC began and ended in the time of the check (see the note below) | `registry change refused: ref <id> (<name>): the GC state changed before the write of the ref to target <66 hex digits> (a GC began or ran); retry later` |
 | The store has 16,384 refs | `registry change refused: the registry holds 16384 refs, the most it can hold` |
 
 The `<id>` in these messages is the ID that the pin would have. The command

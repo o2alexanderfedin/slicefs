@@ -406,8 +406,8 @@ fn hook_each(store: &Arc<DictMetadataStore>, f: impl Fn(usize) + Send + Sync + '
 
 /// Review WR-03: a GC that begins and ends during each of the two verifies
 /// refuses the ref at the retry limit. No GC runs then, so the error says
-/// that the GC state changed during the verify (retry later), not that a GC
-/// is running; it still names the ref.
+/// that the GC state changed before the write of the ref (retry later), not
+/// that a GC is running; it still names the ref.
 #[test]
 #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
 fn a_gc_during_each_verify_refuses_the_ref_with_a_changed_state_error() {
@@ -428,7 +428,7 @@ fn a_gc_during_each_verify_refuses_the_ref_with_a_changed_state_error() {
     let text = err.to_string();
     assert!(text.contains(&id.to_string()) && text.contains("(t8)"), "the error names the ref: {text}");
     assert!(!text.contains("is running"), "no GC runs, the text must not say one does: {text}");
-    assert!(text.contains("changed during the verify") && text.contains("retry"), "{text}");
+    assert!(text.contains("the GC state changed before the write of the ref") && text.contains("retry"), "{text}");
     assert_eq!((store.registry().len(), store.registry_epoch(), segments_listing(dir.path())), (len, epoch, files));
 }
 
