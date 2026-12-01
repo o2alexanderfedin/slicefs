@@ -71,7 +71,7 @@ mod tests {
     fn test_a_bad_or_missing_manifest_is_an_error() {
         use crate::store_io::NodeWrite;
         let (_dir, mut io) = make_io();
-        let odd = (&mut io).put_node(&[7u8; KEY_BYTES + 1]);
+        let odd = io.put_node(&[7u8; KEY_BYTES + 1]);
         match load_manifest(&mut io, &odd) {
             Err(MetaError::Corrupted(m)) => assert!(m.contains(&format!("multiple of {KEY_BYTES} bytes")), "{m}"),
             other => panic!("{other:?}"),
