@@ -427,24 +427,7 @@ impl Offline {
     }
 }
 
-/// The offline store lock of a changing root or pin command. A store that a
-/// mount or another command holds gives the message of these commands.
-fn lock_for_change(store: &Path) -> Result<StoreLock, Box<dyn Error>> {
-    header::lock_offline(store).map_err(|e| {
-        let text = e.to_string();
-        if text.contains("is in use") {
-            format!(
-                "{} is in use: it is mounted, or another command runs now. Root and pin commands change a store only while it is not mounted; changes on a mounted store come in a later release.",
-                store.display()
-            )
-            .into()
-        } else {
-            text.into()
-        }
-    })
-}
-
-/// What a command sees before it changes anything (see [`with_offline_store`]).
+/// What a command sees before it changes anything (see [`run_locked`]).
 pub(crate) struct View<'a> {
     pub registry: &'a Registry,
     pub owner: RefId,
@@ -452,10 +435,13 @@ pub(crate) struct View<'a> {
     pub now: Now,
 }
 
-/// The one driver of every changing root and pin command: the offline store
-/// lock, the scan, `decide` (an error returns before any write, so a refused
-/// command writes nothing), the writable open, `act`, then the commit rule of
-/// [`Offline::finish`]. It never calls a loader of `mount.rs`.
+/// The one offline driver of every changing root and pin command, after
+/// `ctl::mode` gave the offline store lock `lock` (the store check, the
+/// header check and the lock are in `ctl::mode`): the clock, the scan,
+/// `decide` (an error returns before any write, so a refused command writes
+/// nothing), the writable open, the expiry pass, `act`, then the commit rule
+/// of [`Offline::finish`]. It never calls a loader of `mount.rs`. `root
+/// commit` holds the lock before its replay of a crash log, then calls it.
 ///
 /// `decide` is `Fn`: the expiry pass ([`expiry::run_pass`], with the `now` of
 /// the command) runs right after the open. When it removed a ref, the driver
@@ -464,21 +450,6 @@ pub(crate) struct View<'a> {
 /// record), the store closes with `finish`, and the command fails with the
 /// refusal. The read-only commands never run the pass. `decide` copies what
 /// `act` needs (such as `now`) into `D`.
-pub(crate) fn with_offline_store<D, T>(
-    store: &Path,
-    decide: impl Fn(&View) -> Result<D, Box<dyn Error>>,
-    act: impl FnOnce(&Offline, D) -> Result<T, Box<dyn Error>>,
-) -> Result<T, Box<dyn Error>> {
-    content::require_store(store)?;
-    header::check(store, Want::Write)?;
-    let lock = lock_for_change(store)?;
-    run_locked(store, &lock, decide, act)
-}
-
-/// The part of [`with_offline_store`] after the checks and the lock: the
-/// clock, the scan, `decide`, the open, the expiry pass, `act` and the
-/// commit rule. `lock` is the offline store lock that the caller holds
-/// (`root commit` takes it before its replay of a crash log).
 pub(crate) fn run_locked<D, T>(
     store: &Path,
     lock: &StoreLock,
@@ -541,8 +512,12 @@ struct Created {
 /// directory only, no parent) and print its ID. The ref is durable when this
 /// returns: `put_ref` syncs its record.
 fn run_create(store: &Path, name: Option<String>, json: bool) -> Result<(), Box<dyn Error>> {
-    let (id, target) = with_offline_store(
+    let crate::ctl::Mode::Offline(lock) = crate::ctl::mode(store)? else {
+        return Err(crate::ctl::not_online_yet(store, "root create"));
+    };
+    let (id, target) = run_locked(
         store,
+        &lock,
         |view| {
             if let Some(n) = &name {
                 validate_name(n).map_err(|e| format!("the name {} is refused: {e}", printable(n)))?;
@@ -590,8 +565,12 @@ struct PropChanged {
 /// removes its end time (TMP-03); any other key is free text within the
 /// registry limits.
 fn run_set(store: &Path, sel: &str, key: &str, value: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
-    let entry = with_offline_store(
+    let crate::ctl::Mode::Offline(lock) = crate::ctl::mode(store)? else {
+        return Err(crate::ctl::not_online_yet(store, "root set"));
+    };
+    let entry = run_locked(
         store,
+        &lock,
         |view| {
             let mut entry = view.registry.resolve(sel, |_| true)?.clone();
             match key {
@@ -665,8 +644,12 @@ fn run_set(store: &Path, sel: &str, key: &str, value: Option<&str>, json: bool) 
 /// default branch; `unset <ref> expires` removes the end time; `unset <ref>
 /// kind` is refused (the kind is not a property).
 fn run_unset(store: &Path, sel: &str, key: &str, json: bool) -> Result<(), Box<dyn Error>> {
-    let entry = with_offline_store(
+    let crate::ctl::Mode::Offline(lock) = crate::ctl::mode(store)? else {
+        return Err(crate::ctl::not_online_yet(store, "root unset"));
+    };
+    let entry = run_locked(
         store,
+        &lock,
         |view| {
             let mut entry = view.registry.resolve(sel, |_| true)?.clone();
             if key == "kind" {
@@ -703,8 +686,12 @@ fn run_unset(store: &Path, sel: &str, key: &str, json: bool) -> Result<(), Box<d
 /// has only `name` when `--name` is given. A source with a crash's write log
 /// gives its last committed state (its registry target).
 fn run_clone(store: &Path, source: &str, name: Option<&str>, kind: CloneKind, json: bool) -> Result<(), Box<dyn Error>> {
-    let (id, target) = with_offline_store(
+    let crate::ctl::Mode::Offline(lock) = crate::ctl::mode(store)? else {
+        return Err(crate::ctl::not_online_yet(store, "root clone"));
+    };
+    let (id, target) = run_locked(
         store,
+        &lock,
         |view| {
             if let Some(n) = name {
                 validate_name(n).map_err(|e| format!("the name {} is refused: {e}", printable(n)))?;
@@ -775,8 +762,12 @@ struct Deleted {
 /// must be replayed by a mount first. Both are refused before anything is
 /// written.
 fn run_delete(store: &Path, sel: &str, force: bool, gc: bool, json: bool) -> Result<(), Box<dyn Error>> {
-    let (entry, gc_line) = with_offline_store(
+    let crate::ctl::Mode::Offline(lock) = crate::ctl::mode(store)? else {
+        return Err(crate::ctl::not_online_yet(store, "root delete"));
+    };
+    let (entry, gc_line) = run_locked(
         store,
+        &lock,
         |view| {
             let entry = view.registry.resolve(sel, |_| true)?.clone();
             let id = entry.id;
@@ -1021,9 +1012,11 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
         validate_name(n).map_err(|e| format!("the name {} is refused: {e}", printable(n)))?;
     }
     let message = message.filter(|m| !m.is_empty());
-    content::require_store(store)?;
-    let opened = header::check(store, Want::Write)?;
-    let lock = lock_for_change(store)?;
+    let crate::ctl::Mode::Offline(lock) = crate::ctl::mode(store)? else {
+        return Err(crate::ctl::not_online_yet(store, "root commit"));
+    };
+    // The header for the recovery (`ctl::mode` checked it for a write).
+    let opened = header::check(store, Want::Read)?;
     let segs = store.join("segments");
     let scan = || scan_store(&segs).map_err(|e| format!("failed to load segments: {e}"));
     let mut state = scan()?;
@@ -1208,13 +1201,14 @@ mod tests {
             calls.set(calls.get() + 1);
             Ok(view.registry.len())
         };
-        let before = with_offline_store(&store, count, |_, n| Ok(n)).unwrap();
+        let before = run_locked(&store, &header::lock_offline(&store).unwrap(), count, |_, n| Ok(n)).unwrap();
         assert_eq!((before, calls.get()), (1, 1));
 
         // Plant a pin that ended at time 1 (the pass of this call comes
         // before `act`, so the pin is still there for the next call).
-        with_offline_store(
+        run_locked(
             &store,
+            &header::lock_offline(&store).unwrap(),
             |view| Ok(view.now.secs),
             |off, secs| {
                 let target = off.head.0;
@@ -1227,14 +1221,14 @@ mod tests {
         assert_eq!(read_registry(&store).unwrap().registry.len(), 2);
 
         calls.set(0);
-        let after = with_offline_store(&store, count, |_, n| Ok(n)).unwrap();
+        let after = run_locked(&store, &header::lock_offline(&store).unwrap(), count, |_, n| Ok(n)).unwrap();
         assert_eq!(calls.get(), 2, "decide ran again after the removal");
         assert_eq!(after, 1, "act got the result of the second decide");
         assert_eq!(read_registry(&store).unwrap().registry.len(), 1);
 
         // Nothing ended: no second call.
         calls.set(0);
-        with_offline_store(&store, count, |_, n| Ok(n)).unwrap();
+        run_locked(&store, &header::lock_offline(&store).unwrap(), count, |_, n| Ok(n)).unwrap();
         assert_eq!(calls.get(), 1);
     }
 

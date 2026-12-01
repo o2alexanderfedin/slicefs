@@ -2,8 +2,9 @@
 //!
 //! A pin is a ref of kind `pin` at a commit. GC keeps every object of a pin's
 //! commit until the pin is removed. The commands run on the driver of
-//! [`crate::roots`]: `pin add` and `pin rm` take the offline store lock and
-//! refuse every bad input before the store is opened; `pin list` takes no
+//! [`crate::roots`]: `pin add` and `pin rm` choose with `crate::ctl::mode`.
+//! With a free store lock, they take it and refuse every bad input before
+//! the store is opened; on a mounted store they stop and write nothing; `pin list` takes no
 //! lock, and it asks the mount when one runs (`crate::roots::list_registry`).
 //!
 //! A pin ends at an absolute time (the `expires` property, Unix seconds). The
@@ -18,7 +19,7 @@ use slicefs_traits::key::ObjectKey;
 
 use crate::cli::PinCmd;
 use crate::content;
-use crate::roots::{list_registry, print_line, print_refs, printable, with_offline_store, RootLock};
+use crate::roots::{list_registry, print_line, print_refs, printable, run_locked, RootLock};
 
 /// The JSON of `pin add`.
 #[derive(Serialize)]
@@ -55,8 +56,12 @@ struct AddPlan {
 /// `--ttl` is stored as the absolute end time `now + ttl` in the `expires`
 /// property, never as a duration.
 fn run_add(store: &Path, hash: Option<&str>, from_ref: Option<&str>, name: Option<&str>, ttl: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
-    let (id, plan) = with_offline_store(
+    let crate::ctl::Mode::Offline(lock) = crate::ctl::mode(store)? else {
+        return Err(crate::ctl::not_online_yet(store, "pin add"));
+    };
+    let (id, plan) = run_locked(
         store,
+        &lock,
         |view| {
             let target = match (hash, from_ref) {
                 (Some(h), None) => ObjectKey::from_hex(h).ok_or_else(|| {
@@ -103,8 +108,12 @@ fn run_add(store: &Path, hash: Option<&str>, from_ref: Option<&str>, name: Optio
 /// first, as for `root delete`: a held lock is a mount and the command writes
 /// nothing. The command frees no object: the next GC does.
 fn run_rm(store: &Path, sel: &str, json: bool) -> Result<(), Box<dyn Error>> {
-    let entry = with_offline_store(
+    let crate::ctl::Mode::Offline(lock) = crate::ctl::mode(store)? else {
+        return Err(crate::ctl::not_online_yet(store, "pin rm"));
+    };
+    let entry = run_locked(
         store,
+        &lock,
         |view| {
             let entry = view.registry.resolve(sel, |k| k == RefKind::Pin)?.clone();
             // This look writes nothing; `act` takes the lock itself, so a mount

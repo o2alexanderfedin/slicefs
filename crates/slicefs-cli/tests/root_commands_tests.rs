@@ -503,7 +503,7 @@ fn mutating_commands_are_refused_while_the_store_is_in_use() {
     let out = create(&store, &["--name", "dev"]);
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("in use") && err.contains("later release"), "{err}");
+    assert!(err.contains("is in use: another command (gc, seed, rehash, root or pin) runs now"), "{err}");
     assert_eq!(segment_listing(&store), before);
 }
 

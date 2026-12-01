@@ -420,10 +420,11 @@ stops with `ref <id> is mounted by another process; unmount it first`.
 A read-only mount does not make the lock file. It takes
 the lock (shared) only when the file `roots/<id>.lock` exists and can be
 opened. When the file does not exist, `root list` shows a read-only mount as
-not `mounted` (`"mounted": false` in the JSON). The store lock that the
-read-only mount holds (shared for a store that this release can only read,
-exclusive for a tag or a pin mount) still stops every command that changes
-the store, so no delete and no expiry can run while the mount runs.
+not `mounted` (`"mounted": false` in the JSON). No offline command changes
+the store while the read-only mount holds the store lock (shared for a store
+that this release can only read, exclusive for a tag or a pin mount). A
+command that goes to a tag or pin mount is refused (see the section on a
+mounted store). So no delete and no expiry runs while the mount runs.
 
 A change in a read-only mount fails with `EROFS` (read-only file system).
 
@@ -437,11 +438,12 @@ A name must not be empty, must not start with `-`, must not contain a
 control character, must be at most 255 bytes, and must not be the text of
 an ID.
 
-The store must not be mounted. If a mount or another command holds the
-store, the command stops with this message:
+On a mounted store, the command stops and writes nothing (see the section on
+a mounted store). If another command holds the store, or a mount starts or
+stops at that time, the command stops with this message:
 
 ```
-<store> is in use: it is mounted, or another command runs now. Root and pin commands change a store only while it is not mounted; changes on a mounted store come in a later release.
+<store> is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends
 ```
 
 If a crash left a write log that was not replayed, the command keeps the
@@ -477,8 +479,8 @@ no ref matches "nosuchref"
 ```
 
 `root set`, `root unset`, `root clone`, `root delete`, `pin add` and `pin
-rm` change the store, so the store must not be mounted. The message when a
-mount or another command holds the store is the same as for `root create`.
+rm` change the store. On a mounted store, and when another command holds the
+store, they stop as `root create` does (see the section on a mounted store).
 They commit only when the write log is empty, as `root create` does. `root
 log` and `pin list` change nothing and have no such limit.
 
@@ -792,8 +794,10 @@ Commits the current state of a branch or a temporary branch, and prints the
 hash of the commit (66 hex digits). Without `<ref>`, the command commits the
 default branch. A tag or a pin names a fixed commit, so the command refuses it.
 
-The store must not be mounted. If a mount or another command holds the store,
-the command stops with the message in the section on `root create`.
+On a mounted store, the command stops with `<store> is mounted, and root
+commit does not run on a mounted store yet; unmount the store first` and
+writes nothing (see the section on a mounted store). If another command holds
+the store, it stops with the message in the section on `root create`.
 
 A ref that no mount holds has no change that is not committed, except a write
 log that a crash left. So the command does these steps, in this order:
@@ -920,8 +924,8 @@ pin. The next GC then frees the objects that no other ref holds.
 A pin can have a name and an end time (`--ttl`). All other properties follow
 the rules in the section on `root set`.
 
-`pin add` and `pin rm` change the store, so the store must not be mounted
-(see the message in the section on `root create`). They commit only when the
+`pin add` and `pin rm` change the store, so they stop on a mounted store (see
+the section on a mounted store). They commit only when the
 write log is empty. `pin list` never takes the store lock: it asks the mount
 when one runs, as `root list` does.
 
@@ -1078,6 +1082,23 @@ A mount of a store that this release can write (a writable mount, and a tag
 or a pin mount) has a request server. The root and pin commands use it to ask
 the mount, because the mount keeps the refs in RAM while it runs.
 
+### How a command chooses
+
+A command that changes the store first tries the store lock (an exclusive
+`flock` on the store folder):
+
+- When the lock is free, the command takes it and runs on the store.
+- When a mount holds the lock, and the request server of that mount holds
+  `ctl/server.lock`, the command goes to the mount.
+- Else (another command holds the lock, or a mount starts or stops now), the
+  command stops with this message:
+
+  ```
+  <store> is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends
+  ```
+
+A `mount.lock` file alone never decides: a crash leaves it.
+
 ### The lists
 
 `root list` and `pin list` never take the store lock. When the request server
@@ -1131,9 +1152,16 @@ request server. `root list` and `pin list` then read the store.
 
 ### The commands that run on a mounted store
 
-In this release, `root list` and `pin list` run on a mounted store. The
-other root and pin commands change the store, and they stop with the message
-in the section on `root create`.
+In this release, `root list` and `pin list` run on a mounted store. Each
+other root and pin command (`root create`, `root set`, `root unset`, `root
+clone`, `root delete`, `root commit`, `pin add` and `pin rm`) stops on a
+mounted store with this message, and writes nothing:
+
+```
+<store> is mounted, and <command> does not run on a mounted store yet; unmount the store first
+```
+
+`<command>` is the command, for example `root create`.
 
 ## Expiry
 

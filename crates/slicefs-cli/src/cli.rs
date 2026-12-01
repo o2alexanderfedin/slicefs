@@ -275,8 +275,9 @@ pub enum Cmd {
 
     /// Branches, tags and pins of a store.
     ///
-    /// `root list` reads a store that a mount holds. Commands that change
-    /// refs need a store that no mount holds.
+    /// `root list` reads a store that a mount holds: it asks the mount. A
+    /// command that changes refs runs on a mounted store only when its own
+    /// help says so; else it needs a store that no mount holds.
     Root {
         #[command(subcommand)]
         cmd: RootCmd,
@@ -284,8 +285,8 @@ pub enum Cmd {
 
     /// Pins keep a commit alive through GC.
     ///
-    /// `pin list` reads a store that a mount holds. `pin add` and `pin rm`
-    /// change the store, so the store must not be mounted.
+    /// `pin list` reads a store that a mount holds: it asks the mount. `pin
+    /// add` and `pin rm` need a store that no mount holds.
     Pin {
         #[command(subcommand)]
         cmd: PinCmd,

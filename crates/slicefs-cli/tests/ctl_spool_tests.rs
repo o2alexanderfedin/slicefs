@@ -9,6 +9,8 @@
 //! `slicefs` binary. It runs with a 30 s deadline, and its stdout and stderr
 //! go to files, so a full pipe cannot block it.
 
+mod common;
+
 use std::ffi::OsStr;
 use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
@@ -37,6 +39,14 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
     run_seed(&store, &src, None).unwrap();
     let main = metadata::segment::scan_store(&store.join("segments")).unwrap().head.expect("a head").owner;
     (dir, store, main)
+}
+
+/// The names and sizes of the segment files of `store`.
+fn segment_listing(store: &Path) -> Vec<(String, u64)> {
+    common::segment_paths(store)
+        .into_iter()
+        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
+        .collect()
 }
 
 /// A writable mount of the default branch, with no commit timer and no
@@ -290,4 +300,81 @@ fn a_ctl_file_refuses_the_mount() {
     let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "b"]);
     assert_eq!(run.code, Some(0), "an offline command works: {}", run.stderr);
     assert!(std::fs::symlink_metadata(store.join("ctl")).unwrap().is_file(), "the ctl file stays");
+}
+
+/// LIVE-02: with a free store lock, a changing command runs on the store,
+/// and it makes no `ctl/`.
+#[test]
+fn mode_is_offline_when_the_store_is_free() {
+    let (dir, store, _main) = seeded();
+    let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "a"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(RefId::parse(run.stdout.trim_end()).is_some(), "an ID: {}", run.stdout);
+    assert!(std::fs::symlink_metadata(store.join("ctl")).is_err(), "no ctl entry");
+}
+
+/// LIVE-02, IN-10: a busy store lock and no server: the store-in-use text,
+/// and nothing is written.
+#[test]
+fn mode_is_in_use_when_an_offline_command_holds_the_lock() {
+    let (dir, store, _main) = seeded();
+    let before = segment_listing(&store);
+    let held = header::lock_offline(&store).unwrap();
+    let run = command(dir.path(), "set", false, "root", "set", &store, &["main", "x", "1"]);
+    drop(held);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr.contains(&format!(
+            "{} is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends",
+            store.display()
+        )),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(segment_listing(&store), before, "a refused command writes nothing");
+}
+
+/// P10, T-35-11: a `mount.lock` that a crash left does not decide; the
+/// command runs on the store.
+#[test]
+fn a_crash_leftover_mount_lock_does_not_decide() {
+    let (dir, store, _main) = seeded();
+    std::fs::write(store.join("mount.lock"), b"").unwrap();
+    let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "b"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let names: Vec<String> = metadata::segment::scan_store(&store.join("segments"))
+        .unwrap()
+        .registry
+        .iter()
+        .filter_map(|e| e.props.get("name").cloned())
+        .collect();
+    assert!(names.iter().any(|n| n == "b"), "the branch was made: {names:?}");
+}
+
+/// LIVE-02, interim: on a mounted store, each changing command stops with
+/// the text that names it, and writes nothing.
+#[test]
+fn every_changing_command_on_a_mounted_store_gives_the_interim_text() {
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+    let before = segment_listing(&store);
+    let cases: [(&str, &str, &[&str]); 8] = [
+        ("root", "create", &["--name", "x"]),
+        ("root", "set", &["main", "x", "1"]),
+        ("root", "unset", &["main", "x"]),
+        ("root", "clone", &["main", "--name", "c"]),
+        ("root", "delete", &["main"]),
+        ("root", "commit", &[]),
+        ("pin", "add", &["--ref", "main"]),
+        ("pin", "rm", &["main"]),
+    ];
+    for (group, sub, extra) in cases {
+        let run = command(dir.path(), &format!("{group}-{sub}"), false, group, sub, &store, extra);
+        assert_eq!(run.code, Some(1), "{group} {sub}: {}", run.stderr);
+        let want = format!("{} is mounted, and {group} {sub} does not run on a mounted store yet; unmount the store first", store.display());
+        assert!(run.stderr.contains(&want), "{group} {sub}: {}", run.stderr);
+        assert_eq!(spool_files(&store), Vec::<String>::new(), "{group} {sub} sent no request");
+    }
+    assert_eq!(segment_listing(&store), before, "the refused commands wrote nothing");
+    unmount(started);
 }

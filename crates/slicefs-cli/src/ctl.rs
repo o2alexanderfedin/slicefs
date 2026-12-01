@@ -47,6 +47,7 @@ use metadata::registry::RefId;
 use serde::{Deserialize, Serialize};
 
 use crate::filesystem::SliceFsFilesystem;
+use crate::header::{self, StoreLock, Want};
 use crate::stop::StopSignal;
 
 /// The spool folder in the store.
@@ -268,6 +269,40 @@ fn read_request(path: &Path, id: &RefId) -> Result<Op, String> {
 
 // ── Client ────────────────────────────────────────────────────────────────────
 
+/// How a changing root or pin command runs (LIVE-02).
+pub(crate) enum Mode {
+    /// The command runs on the store, with this offline store lock.
+    Offline(StoreLock),
+    /// A mount holds the store, and its request server runs.
+    Online,
+}
+
+/// Choose how a changing command runs: the store check and the header check
+/// (`Want::Write`), then the offline store lock. A free lock: offline. A busy
+/// lock and a live server ([`server_live`]): online. A busy lock and no
+/// server: the store is in use (an offline command runs, or a mount starts
+/// or stops). The choice reads the lock results only: never `mount.lock`,
+/// which a crash leaves, and never the text of an error (IN-10).
+pub(crate) fn mode(store: &Path) -> Result<Mode, Box<dyn Error>> {
+    crate::content::require_store(store)?;
+    header::check(store, Want::Write)?;
+    match header::try_lock_offline(store)? {
+        Some(lock) => Ok(Mode::Offline(lock)),
+        None if server_live(store) => Ok(Mode::Online),
+        None => Err(format!(
+            "{} is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends",
+            store.display()
+        )
+        .into()),
+    }
+}
+
+/// The refusal of the changing command `cmd` on a mounted store, until the
+/// mount runs it (35-04 to 35-07 remove it command by command).
+pub(crate) fn not_online_yet(store: &Path, cmd: &str) -> Box<dyn Error> {
+    format!("{} is mounted, and {cmd} does not run on a mounted store yet; unmount the store first", store.display()).into()
+}
+
 /// True when a server holds `ctl/server.lock` of `store` now. Opens the
 /// existing file only and never makes it; one shared try, no retry.
 pub(crate) fn server_live(store: &Path) -> bool {
@@ -362,4 +397,146 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
         return None;
     }
     (0..text.len()).step_by(2).map(|i| text.get(i..i + 2).and_then(|d| u8::from_str_radix(d, 16).ok())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn id(n: u8) -> RefId {
+        RefId::new_v7(1_700_000_000_000 + u64::from(n), [n; 10])
+    }
+
+    /// A list request of `id`.
+    fn body(id: &RefId) -> String {
+        format!(r#"{{"schema":1,"id":"{id}","op":"list"}}"#)
+    }
+
+    /// The names in `dir`, each with true for a symlink.
+    fn listing(dir: &Path) -> Vec<(String, bool)> {
+        let mut v: Vec<(String, bool)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.file_name().to_string_lossy().into_owned(), e.file_type().unwrap().is_symlink())
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn response(dir: &Path, id: &RefId) -> Response {
+        let r: Response = serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.res"))).unwrap()).unwrap();
+        assert_eq!((r.schema, r.id.as_str()), (SCHEMA, id.to_string().as_str()));
+        r
+    }
+
+    fn error_of(dir: &Path, id: &RefId) -> String {
+        match response(dir, id).result {
+            Outcome::Error(e) => e,
+            r => panic!("an error reply, not {r:?}"),
+        }
+    }
+
+    /// T-35-07: only `<id>.req` names whose ID displays back to the name,
+    /// and only regular files: every other name, spelling and a symlink stay
+    /// unclaimed and unchanged.
+    #[test]
+    fn serve_once_takes_only_request_names_and_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("ctl");
+        std::fs::create_dir(&dir).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, body(&id(9))).unwrap();
+        let a = id(1);
+        let upper = a.to_string().to_uppercase();
+        assert!(RefId::parse(&upper).is_some() && RefId::parse(&a.hex()).is_some(), "both spellings parse");
+        let names = ["x".to_string(), "abc.req".to_string(), "..x.req".to_string(), format!("{upper}.req"), format!("{}.req", a.hex()), format!("{a}.req.tmp"), format!("{a}.REQ")];
+        for name in &names {
+            std::fs::write(dir.join(name), body(&a)).unwrap();
+        }
+        symlink(&outside, dir.join(format!("{}.req", id(2)))).unwrap();
+        let before = listing(&dir);
+        serve_once(&dir, || false, |_| panic!("no request may run"));
+        assert_eq!(listing(&dir), before, "nothing was claimed or written");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), body(&id(9)), "the target of the link is unchanged");
+    }
+
+    /// T-35-08: a body over `MAX_BODY`, bad JSON and an unknown schema each
+    /// get an error reply; the handler never runs.
+    #[test]
+    fn bad_requests_get_an_error_reply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let (big, bad, schema) = (id(1), id(2), id(3));
+        File::create(dir.join(format!("{big}.req"))).unwrap().set_len(MAX_BODY + 1).unwrap();
+        std::fs::write(dir.join(format!("{bad}.req")), b"{not json").unwrap();
+        std::fs::write(dir.join(format!("{schema}.req")), format!(r#"{{"schema":2,"id":"{schema}","op":"list"}}"#)).unwrap();
+        serve_once(dir, || false, |_| panic!("no request may run"));
+        assert_eq!(error_of(dir, &big), format!("request {big} is over 1048576 bytes"));
+        let e = error_of(dir, &bad);
+        assert!(e.starts_with(&format!("request {bad} does not parse: ")), "{e}");
+        assert_eq!(error_of(dir, &schema), "request schema 2 is not known; this mount takes schema 1");
+        let mut want = vec![(format!("{big}.res"), false), (format!("{bad}.res"), false), (format!("{schema}.res"), false)];
+        want.sort();
+        assert_eq!(listing(dir), want, "only the replies stay");
+    }
+
+    /// Two requests are answered one at a time, the oldest ID first; each
+    /// is claimed (`.running`) while it runs.
+    #[test]
+    fn requests_are_answered_in_id_order() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let (first, second) = (id(1), id(2));
+        for r in [&second, &first] {
+            std::fs::write(dir.join(format!("{r}.req")), body(r)).unwrap();
+        }
+        let mut order = Vec::new();
+        serve_once(dir, || false, |op| {
+            assert_eq!(op, Op::List);
+            order.push(listing(dir).into_iter().filter(|(n, _)| n.ends_with(".running")).map(|(n, _)| n).collect::<Vec<_>>());
+            Ok((Reply::Registry { checkpoint: String::new() }, vec!["note".to_string()]))
+        });
+        assert_eq!(order, vec![vec![format!("{first}.running")], vec![format!("{second}.running")]]);
+        for r in [&first, &second] {
+            let res = response(dir, r);
+            assert_eq!(res.result, Outcome::Ok(Reply::Registry { checkpoint: String::new() }));
+            assert_eq!(res.notes, vec!["note".to_string()]);
+            assert!(!dir.join(format!("{r}.running")).exists());
+        }
+    }
+
+    /// F2: after the start of a shutdown, nothing is claimed.
+    #[test]
+    fn nothing_is_claimed_after_the_shutdown() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let a = id(1);
+        std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
+        serve_once(dir, || true, |_| panic!("no request may run"));
+        assert_eq!(listing(dir), vec![(format!("{a}.req"), false)]);
+    }
+
+    /// [Client wait]: with no server lock, `send` stops at its first look,
+    /// with the text that names the request file.
+    #[test]
+    fn send_with_no_server_stops_with_the_request_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = tmp.path();
+        std::fs::create_dir(store.join(CTL_DIR)).unwrap();
+        let err = send(store, Op::List).unwrap_err().to_string();
+        let prefix = format!("the mount of {} ended before it answered request {}/", store.display(), store.join(CTL_DIR).display());
+        assert!(err.starts_with(&prefix), "{err}");
+        assert!(err.ends_with(".req; the request may or may not have run; root list shows the refs now"), "{err}");
+        assert!(!store.join(CTL_DIR).join(SERVER_LOCK).exists(), "the client never makes server.lock");
+    }
+
+    #[test]
+    fn hex_round_trips() {
+        let bytes = [0u8, 1, 0x7f, 0xff];
+        assert_eq!(from_hex(&to_hex(&bytes)).unwrap(), bytes);
+        assert!(from_hex("abc").is_none() && from_hex("+f").is_none() && from_hex("zz").is_none());
+    }
 }
