@@ -454,8 +454,10 @@ pub enum RootCmd {
     ///
     /// Without REF: the default branch. If a crash left a write log, the
     /// command first replays it onto the ref that owns it and commits it.
-    /// With no change, it prints the hash that the ref has and writes
-    /// nothing. A tag or a pin is refused. The store must not be mounted.
+    /// With no change and no --snapshot, it prints the hash that the ref has
+    /// and writes nothing. With --snapshot, it also makes a tag at the
+    /// printed commit and prints the ID of the tag on a second line. A tag or
+    /// a pin is refused. The store must not be mounted.
     Commit {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -467,6 +469,13 @@ pub enum RootCmd {
         /// message).
         #[arg(short = 'm', long = "message", value_name = "MSG", allow_hyphen_values = true)]
         message: Option<String>,
+        /// Also make a tag at the commit that the command prints, also when
+        /// there was no change.
+        #[arg(long)]
+        snapshot: bool,
+        /// A name for the tag of --snapshot (the name rules of root create).
+        #[arg(long, value_name = "N", requires = "snapshot", allow_hyphen_values = true)]
+        name: Option<String>,
     },
 }
 
@@ -1033,9 +1042,21 @@ mod tests {
     #[test]
     fn test_root_commit_parse() {
         let commit = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
-            Cmd::Root { cmd: RootCmd::Commit { store, target, message } } => (store, target, message),
+            Cmd::Root { cmd: RootCmd::Commit { store, target, message, .. } } => (store, target, message),
             _ => panic!("expected Root Commit"),
         };
+        let snapshot = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Commit { target, snapshot, name, .. } } => (target, snapshot, name),
+            _ => panic!("expected Root Commit"),
+        };
+        assert_eq!(snapshot(&["slicefs", "root", "commit", "S"]), (None, false, None));
+        assert_eq!(snapshot(&["slicefs", "root", "commit", "S", "--snapshot"]), (None, true, None));
+        assert_eq!(snapshot(&["slicefs", "root", "commit", "S", "R", "--snapshot", "--name", "n"]), (Some("R".into()), true, Some("n".into())));
+        // A name can start with a hyphen: the name rules refuse it, the parser does not.
+        assert_eq!(snapshot(&["slicefs", "root", "commit", "S", "--snapshot", "--name", "-x"]), (None, true, Some("-x".into())));
+        // `--name` needs `--snapshot`.
+        let err = Cli::try_parse_from(["slicefs", "root", "commit", "S", "--name", "n"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument, "{err}");
         assert_eq!(commit(&["slicefs", "root", "commit", "S"]), (PathBuf::from("S"), None, None));
         assert_eq!(commit(&["slicefs", "root", "commit", "S", "R", "-m", "msg"]), (PathBuf::from("S"), Some("R".into()), Some("msg".into())));
         assert_eq!(commit(&["slicefs", "root", "commit", "S", "--message=-x"]), (PathBuf::from("S"), None, Some("-x".into())));

@@ -372,3 +372,97 @@ fn commit_runs_the_expiry_pass_only_for_an_ended_ref() {
     let j: serde_json::Value = serde_json::from_str(&pins).unwrap();
     assert_eq!(j["refs"].as_array().unwrap().len(), 0, "{j}");
 }
+
+/// The refs of `root list --json` (the binary).
+fn listed(store: &Path) -> Vec<serde_json::Value> {
+    let (stdout, _) = ok(&slicefs(&["--json".as_ref(), "root".as_ref(), "list".as_ref(), store.as_os_str()]));
+    let j: serde_json::Value = serde_json::from_str(&stdout).expect("the JSON of root list");
+    j["refs"].as_array().expect("refs").clone()
+}
+
+/// ROOT-06 SC1, CONTEXT [--snapshot], tracer: a crash log of `main`, then
+/// `root commit <store> -m m1 --snapshot --name s1`. Line 1 is the replay
+/// commit, line 2 is the ID of a tag `s1` at that commit, with the commit as
+/// its parent too.
+#[test]
+fn snapshot_makes_a_tag_at_the_printed_commit() {
+    let (_dir, store, main) = seeded();
+    crash_with_write(&store, None, "crash.txt", b"in the snapshot");
+
+    let (stdout, _) = ok(&root("commit", &store, &["-m", "m1", "--snapshot", "--name", "s1"]));
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "the hash, then the tag ID: {stdout:?}");
+    assert!(is_hash(lines[0]), "{stdout:?}");
+    let tag = RefId::parse(lines[1]).expect("line 2 is a ref ID");
+    assert_eq!(lines[0], target_of(&store, &main).to_hex(), "main is at the printed commit");
+    assert!(scan(&store).log.is_empty(), "the log was replayed and committed");
+    assert_eq!(file_in(&store, &target_of(&store, &tag), "crash.txt").as_deref(), Some(&b"in the snapshot"[..]));
+
+    let row = listed(&store).into_iter().find(|r| r["name"] == "s1").expect("a ref named s1");
+    assert_eq!(row["kind"], "tag");
+    assert_eq!(row["id"], tag.to_string());
+    assert_eq!(row["target"], lines[0]);
+    assert_eq!(row["parent"], lines[0], "the parent of the tag is its target");
+    assert!(last_log_line(&store, "s1").ends_with("  m1"), "the tag shows the commit with m1");
+}
+
+/// CONTEXT [--snapshot]: with no change, the tag is at the target that the
+/// ref has; a tag with no name.
+#[test]
+fn snapshot_with_no_change_tags_the_target() {
+    let (_dir, store, main) = seeded();
+    let target = target_of(&store, &main).to_hex();
+
+    let (stdout, _) = ok(&root("commit", &store, &["main", "--snapshot"]));
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout:?}");
+    assert_eq!(lines[0], target, "no change: the target of main");
+    assert_eq!(target_of(&store, &main).to_hex(), target, "main did not move");
+    let tag = RefId::parse(lines[1]).expect("a ref ID");
+    let row = listed(&store).into_iter().find(|r| r["id"] == tag.to_string()).expect("the tag is listed");
+    assert_eq!(row["kind"], "tag");
+    assert_eq!(row["target"], target);
+    assert!(row["name"].is_null(), "no name: {row}");
+}
+
+/// CONTEXT [--snapshot]: `--name` without `--snapshot` is refused by the
+/// command line (exit 2), and nothing is written.
+#[test]
+fn name_needs_snapshot() {
+    let (_dir, store, _main) = seeded();
+    let files = store_listing(&store);
+    let out = root("commit", &store, &["--name", "x"]);
+    assert_eq!(out.status.code(), Some(2), "a parse error");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--snapshot"), "{err}");
+    assert_eq!(store_listing(&store), files, "a refused command writes nothing");
+}
+
+/// T-35-04: a bad name is refused with the text of `root create` before
+/// any write: the crash log stays and no file changes.
+#[test]
+fn a_bad_snapshot_name_is_refused_before_any_write() {
+    let (_dir, store, _main) = seeded();
+    crash_with_write(&store, None, "crash.txt", b"kept in the log");
+    let files = store_listing(&store);
+
+    let err = refused(&root("commit", &store, &["--snapshot", "--name", "-x"]));
+    assert!(err.contains("the name -x is refused: "), "{err}");
+    assert!(!scan(&store).log.is_empty(), "the log is still there");
+    assert_eq!(store_listing(&store), files, "a refused command writes nothing");
+}
+
+/// The JSON of `--snapshot`: one line whose `tag` is the ID of the new tag.
+#[test]
+fn snapshot_json_has_the_tag() {
+    let (_dir, store, main) = seeded();
+    let (stdout, _) = ok(&slicefs(&["--json".as_ref(), "root".as_ref(), "commit".as_ref(), store.as_os_str(), "--snapshot".as_ref()]));
+    assert_eq!(stdout.lines().count(), 1, "{stdout:?}");
+    let j: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    assert_eq!(j["ref"], main.to_string());
+    assert_eq!(j["new"], false);
+    let tag = RefId::parse(j["tag"].as_str().expect("tag is a string")).expect("a ref ID");
+    let row = listed(&store).into_iter().find(|r| r["id"] == tag.to_string()).expect("the tag is listed");
+    assert_eq!(row["kind"], "tag");
+    assert_eq!(row["target"], j["commit"]);
+}

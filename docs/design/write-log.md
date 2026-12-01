@@ -221,9 +221,9 @@ of a mount with no options: a write log per operation, the zstd level of the
 the store records. The recovery commit gets the message of the command only
 when the log belongs to the ref of the command; a log of another ref is
 committed with no message. `root commit` prints the `Replayed` line on stderr,
-because its stdout can be one JSON line. With no log and no ref that has
-reached its end time, `root commit` does not open the store to write, so it
-writes no segment and no root record.
+because its stdout can be one JSON line. With no log, no ref that has
+reached its end time and no `--snapshot`, `root commit` does not open the
+store to write, so it writes no segment and no root record.
 
 ## fsync and group sync
 
