@@ -500,3 +500,25 @@ fn mount_with_a_worker_pool() {
     }
     mounted.unmount_cli();
 }
+
+/// `slicefs unmount` of a busy mount (a process has its working directory
+/// in it): the soft unmount fails with EBUSY, so the force step lazily
+/// unmounts it; the session ends when that process exits, and the unmount
+/// returns once the store is free. The data stays.
+#[test]
+fn unmount_of_a_busy_mount_is_forced() {
+    let _one = ONE_MOUNT.lock().unwrap_or_else(|e| e.into_inner());
+    if !fuse_available("unmount_of_a_busy_mount_is_forced") {
+        return;
+    }
+    let (_dir, store, mp) = setup();
+    let mounted = mount(&store, &mp, 1);
+    fs::write(mp.join("kept.txt"), b"kept").unwrap();
+    let mut busy = Command::new("sleep").arg("2").current_dir(&mp).spawn().unwrap();
+    mounted.unmount_cli();
+    busy.wait().unwrap();
+
+    let mounted = mount(&store, &mp, 1);
+    assert_eq!(fs::read(mp.join("kept.txt")).unwrap(), b"kept");
+    mounted.unmount();
+}
