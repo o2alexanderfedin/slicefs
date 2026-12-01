@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use metadata::commit::{read_commit, Commit, CommitError, MAX_MESSAGE};
 use metadata::registry::{validate_name, RefEntry, RefId, RefKind, Registry, MAX_PROP_KEY, MAX_PROP_VALUE, PROP_DEFAULT, PROP_EXPIRES};
 use metadata::segment::{scan_store, SegmentError, StoreState};
-use metadata::store::{DictMetadataStore, RefsInit};
+use metadata::store::{DictMetadataStore, RefChangeError, RefsInit};
 use metadata::store_io::{to_id, NodeReader, StoreIo};
 use metadata::wal::{create_wal, WalConfig};
 use serde::{Deserialize, Serialize};
@@ -520,36 +520,95 @@ fn print_created(c: &Created, json: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// ROOT-01: make a branch at a new commit of an empty tree (the root
-/// directory only, no parent) and print its ID. The ref is durable when this
-/// returns: `put_ref` syncs its record.
-fn run_create(store: &Path, name: Option<String>, json: bool) -> Result<(), Box<dyn Error>> {
-    let crate::ctl::Mode::Offline(lock) = crate::ctl::mode(store)? else {
-        return Err(crate::ctl::not_online_yet(store, "root create"));
+/// What the `act` of `root create` reads, offline and on the mount: the
+/// open store (the store of [`Offline`], or `fs.meta()` of the mount), the
+/// store folder and the node ID of the store.
+pub(crate) struct Ctx<'a> {
+    pub meta: &'a DictMetadataStore,
+    pub store: &'a Path,
+    pub node_id: [u8; 16],
+}
+
+impl Offline {
+    /// The [`Ctx`] of this open store of `store`.
+    pub(crate) fn ctx<'a>(&'a self, store: &'a Path) -> Ctx<'a> {
+        Ctx { meta: &self.meta, store, node_id: self.node_id }
+    }
+}
+
+/// The `decide` of `root create`, offline and on the mount: the name rules,
+/// and the clock.
+pub(crate) fn decide_create(view: &View, name: Option<&str>) -> Result<Now, Box<dyn Error>> {
+    if let Some(n) = name {
+        validate_name(n).map_err(|e| format!("the name {} is refused: {e}", printable(n)))?;
+    }
+    Ok(view.now)
+}
+
+/// The `act` of `root create`, offline and on the mount: the commit of an
+/// empty tree (the root directory only, no parent), then one synced `RefPut`
+/// of a branch at it.
+///
+/// The publish is `put_ref_fresh` with the GC state `s0` that is read before
+/// the first put of the commit (research F1): so the command works during a
+/// GC. When a GC began after `s0` (`GcRunning` or `GcChangedDuringVerify`),
+/// nothing is written, and the command makes the commit again once, with a
+/// new `s0` and a new scratch store, so that each object is put again (a
+/// new write or a dedup hit). The error of the second try is the error of
+/// the command.
+///
+/// The commit is made on a scratch store with its own `StoreIo` over the
+/// chunk store of `ctx.meta` (research F14). A `StoreIo` keeps the first put
+/// error of its users, and the next commit on it takes that error. On the
+/// `StoreIo` of a mount, the scratch commit could take the put error of a
+/// FUSE request, and the next commit of the mount would then log a root over
+/// a failed put. The scratch store has the tree salt of the store, so its
+/// trees are the trees that the store makes. No write log, no owner, no
+/// parent.
+pub(crate) fn act_create(ctx: &Ctx, name: Option<&str>, now: Now) -> Result<Created, Box<dyn Error>> {
+    let (cs, salt) = {
+        let io = ctx.meta.io().lock().unwrap();
+        (Arc::clone(io.store()), io.tree_config().salt().copied())
     };
-    let (id, target) = run_locked(
-        store,
-        &lock,
-        |view| {
-            if let Some(n) = &name {
-                validate_name(n).map_err(|e| format!("the name {} is refused: {e}", printable(n)))?;
-            }
-            Ok(view.now)
-        },
-        |off, now| {
-            // The tree of a new branch, on a scratch store that shares the
-            // open chunk store: no write log, no owner, no parent.
-            let scratch = DictMetadataStore::new(off.io.clone());
-            scratch.attach_refs(RefsInit { owner: RefId::NIL, node_id: off.node_id, head: None, registry: Registry::new() });
-            MetadataStore::commit(&scratch)?;
-            let target = scratch.head_commit().ok_or("the commit of the empty tree wrote no commit object")?;
-            let id = RefId::new_v7(now.ms, content::random_bytes::<10>()?);
-            let props = name.iter().map(|n| ("name".to_owned(), n.clone())).collect();
-            off.meta.put_ref(RefEntry { id, kind: RefKind::Branch, target, created_at: now.secs, parent: None, props })?;
-            Ok((id, target))
-        },
-    )?;
-    print_created(&Created { id: id.to_string(), target: target.to_hex() }, json)
+    let id = RefId::new_v7(now.ms, content::random_bytes::<10>()?);
+    let props: std::collections::BTreeMap<String, String> = name.iter().map(|n| ("name".to_owned(), (*n).to_owned())).collect();
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        // Before the first put: `DictMetadataStore::new` puts the nodes of
+        // the empty root.
+        let s0 = cs.gc_state();
+        let io = Arc::new(Mutex::new(StoreIo::new(ctx.store, Arc::clone(&cs)).with_tree_salt(salt)));
+        let scratch = DictMetadataStore::new(io);
+        scratch.attach_refs(RefsInit { owner: RefId::NIL, node_id: ctx.node_id, head: None, registry: Registry::new() });
+        MetadataStore::commit(&scratch)?;
+        let target = scratch.head_commit().ok_or("the commit of the empty tree wrote no commit object")?;
+        let entry = RefEntry { id, kind: RefKind::Branch, target, created_at: now.secs, parent: None, props: props.clone() };
+        match ctx.meta.put_ref_fresh(entry, s0) {
+            Ok(()) => return Ok(Created { id: id.to_string(), target: target.to_hex() }),
+            Err(RefChangeError::GcRunning { .. } | RefChangeError::GcChangedDuringVerify { .. }) if tries == 1 => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// ROOT-01: make a branch at a new commit of an empty tree and print its ID
+/// ([`act_create`]). The ref is durable when this returns: `put_ref` syncs
+/// its record. On a mounted store the mount runs it (`ctl::Op::Create`).
+fn run_create(store: &Path, name: Option<String>, json: bool) -> Result<(), Box<dyn Error>> {
+    let name = name.as_deref();
+    let created = match crate::ctl::mode(store)? {
+        crate::ctl::Mode::Offline(lock) => {
+            run_locked(store, &lock, |view| decide_create(view, name), |off, now| act_create(&off.ctx(store), name, now))?
+        }
+        crate::ctl::Mode::Online => {
+            let crate::ctl::Reply::Created(created) = ask(store, crate::ctl::Op::Create { name: name.map(str::to_owned) })? else {
+                return Err("the mount gave a reply that is not a new ref".into());
+            };
+            created
+        }
+    };
+    print_created(&created, json)
 }
 
 // ── root set, root unset ──────────────────────────────────────────────────────

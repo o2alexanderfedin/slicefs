@@ -319,8 +319,8 @@ impl KindArg {
 pub enum RootCmd {
     /// Make a branch at an empty commit and print its ID.
     ///
-    /// The new branch holds an empty root directory and has no parent. The
-    /// store must not be mounted; the command waits for no one.
+    /// The new branch holds an empty root directory and has no parent. On a
+    /// mounted store, the mount runs the command.
     Create {
         /// Path to the SliceFS block store directory.
         store: PathBuf,

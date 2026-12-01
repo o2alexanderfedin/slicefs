@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 35
 current_phase_name: Root commit and live operations
-current_plan: 6
+current_plan: 7
 status: executing
-stopped_at: Completed 35-05-PLAN.md
-last_updated: "2026-12-01T17:29:38.102Z"
+stopped_at: Completed 35-06-PLAN.md
+last_updated: "2026-12-01T18:26:05.292Z"
 last_activity: 2026-12-01
 last_activity_desc: Phase 34 complete, transitioned to Phase 35
-state_head: de3ddfe5f1c5a2b0253d230237dbac33bfb487a7
+state_head: 5b9346ce689501d9537d8713275bb992a08c7655
 progress:
   total_phases: 6
   completed_phases: 4
   total_plans: 42
-  completed_plans: 39
+  completed_plans: 40
   percent: 67
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 35 of 36 (Root commit and live operations)
-Current Plan: 6
+Current Plan: 7
 Total Plans in Phase: 8
 Status: Ready to execute
 Last activity: 2026-12-01 — Phase 34 complete, transitioned to Phase 35
@@ -78,6 +78,7 @@ Progress: [███████░░░] 67% (0 of 6 phases)
 | Phase 35 P03 | 39min | 3 tasks | 15 files |
 | Phase 35 P04 | 38min | 3 tasks | 8 files |
 | Phase 35 P05 | 35min | 3 tasks | 11 files |
+| Phase 35 P06 | 42min | 3 tasks | 9 files |
 
 ## Accumulated Context
 
@@ -129,6 +130,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 35]: Online registry changes go through ctl::change (read-only refusal, decide, expiry pass with notes, decide again, act); notes by &mut Vec so a refusal keeps them
 - [Phase 35]: update_ref (change of the registry entry at the write, under commit_lock) is the write path of root set and root unset in both modes (F12)
 - [Phase 35]: remove_temp checks the kind before the shutdown check: a temp ref promoted while mounted stays at a clean unmount and after a crash (TempEnd::Promoted, F13)
+- [Phase 35]: 35-06: root create on a mount works during a GC (Branch A): put_ref_fresh publishes only when gc_state equals the state read before the first put; one retry
+- [Phase 35]: 35-06: the scratch commit of root create uses its own StoreIo with the tree salt of the store (F14)
 
 ### Pending Todos
 
@@ -189,8 +192,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T17:29:37.264Z
-Stopped at: Completed 35-05-PLAN.md
+Last session: 2026-12-01T18:26:03.857Z
+Stopped at: Completed 35-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

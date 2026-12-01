@@ -111,7 +111,10 @@ held whole in RAM.
   verifies and none runs at the end, it is refused with
   `GcChangedDuringVerify` (retry later). A target that is not whole is refused
   (`TargetUnresolved`). A ref to the head or to a commit that a ref already
-  names is made as before. The verify of a state of 1,000,000 files took
+  names is made as before. `root create` makes its commit after it reads the
+  GC state, and it writes the ref only when the GC state is the same
+  (`put_ref_fresh`), so it works during a GC; when a GC began in between, it
+  makes the commit again once. The verify of a state of 1,000,000 files took
   7142.1 ms (a ref at the head: 19.9 ms); see
   [Raw-hash ref verify](../research/ref-scale.md#raw-hash-ref-verify).
 - `GcRoots::push_commit` is quadratic in the number of distinct commits:

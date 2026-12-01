@@ -501,3 +501,157 @@ fn update_ref_applies_to_the_entry_of_now() {
     assert_eq!(err.to_string(), format!("registry change refused: ref {a}: update_ref does not change the target of a ref"));
     assert_eq!((store.registry_epoch(), segments_listing(dir.path())), (epoch, files), "a refused change writes no record");
 }
+
+// ── Fresh targets (research F1, phase 35) ─────────────────────────────────────
+
+/// The objects of a commit: the tree nodes (one object each), and the
+/// values (the commit object, the root record and the values it refers to).
+#[derive(Default)]
+struct Objects {
+    nodes: BTreeSet<ObjectKey>,
+    values: BTreeSet<ObjectKey>,
+}
+
+/// A commit of an empty tree, made now on a scratch store with its own
+/// `StoreIo` over `cs` and the commit time `clock` (the work of `root
+/// create`). Returns the commit and every object of it.
+fn scratch_commit(dir: &std::path::Path, cs: &Arc<chunk_store::ChunkStore>, clock: u64) -> (ObjectKey, Objects) {
+    let io = Arc::new(Mutex::new(StoreIo::new(dir, Arc::clone(cs))));
+    let scratch = DictMetadataStore::new(io);
+    scratch.test_set_clock(clock);
+    scratch.attach_refs(RefsInit { owner: RefId::NIL, node_id: [0; 16], head: None, registry: Registry::new() });
+    scratch.commit().unwrap();
+    let commit = scratch.head_commit().unwrap();
+    let tree = read_commit(&mut NodeReader(Arc::clone(cs)), &commit).unwrap().tree;
+    let mut values: BTreeSet<ObjectKey> = referenced_roots(&mut NodeReader(Arc::clone(cs)), &tree).unwrap().into_iter().collect();
+    values.extend([commit, tree]);
+    (commit, Objects { nodes: node_set(cs, &tree), values })
+}
+
+/// A branch named `b{n}` at `commit`, with a fixed ID.
+fn branch_entry(commit: ObjectKey, n: u8) -> RefEntry {
+    RefEntry { kind: RefKind::Branch, props: [("name".to_owned(), format!("b{n}"))].into(), ..tag_entry(commit, n) }
+}
+
+/// True if `commit` reads as a commit, every node of `objects` reads, and
+/// every value of it reads whole.
+fn whole(cs: &Arc<chunk_store::ChunkStore>, commit: &ObjectKey, objects: &Objects) -> bool {
+    read_commit(&mut NodeReader(Arc::clone(cs)), commit).is_ok()
+        && objects.nodes.iter().all(|k| reads(cs, k))
+        && objects.values.iter().all(|k| metadata::store_io::get_value(cs, k).is_ok())
+}
+
+/// F1, branch A: during a GC, a commit whose objects were all put after the
+/// state `s0` was read is published with `put_ref_fresh(entry, s0)`; `put_ref`
+/// refuses it with `GcRunning`. The GC, with roots taken before the ref,
+/// keeps every object of the new commit, and so does the next GC. This holds
+/// for new objects (above the boundary of the GC) and for dedup hits on
+/// objects in the packs that the GC sweeps (the garbage commit `g`, made
+/// before the GC and put again): the touched set of the GC keeps them. A
+/// garbage commit that is not put again (`h`) is swept, so the sweep
+/// reaches those packs.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn a_fresh_target_during_a_gc() {
+    let (dir, cs, _spec, store, _a, _a_root) = head_moved_off_a();
+    let (g, g_objects) = scratch_commit(dir.path(), &cs, 1_700_000_001);
+    let (h, _) = scratch_commit(dir.path(), &cs, 1_700_000_002);
+    assert_ne!(g, h);
+
+    let roots = store.gc_roots().unwrap();
+    let boundary = cs.gc_begin_full().unwrap();
+    let s0 = cs.gc_state();
+    assert!(s0.active);
+    let (f, f_objects) = scratch_commit(dir.path(), &cs, 1_700_000_003);
+    // The objects of `g` again: each put is a dedup hit, so it is touched.
+    for k in &g_objects.nodes {
+        let bytes = cs.read(&to_id(k)).unwrap();
+        assert_eq!(cs.put(&bytes).unwrap(), to_id(k), "a dedup hit");
+    }
+    for k in &g_objects.values {
+        let bytes = metadata::store_io::get_value(&cs, k).unwrap();
+        assert_eq!(put_value(&cs, &bytes).unwrap(), *k, "a dedup hit");
+    }
+
+    let (len, epoch, files) = (store.registry().len(), store.registry_epoch(), segments_listing(dir.path()));
+    let err = store.put_ref(branch_entry(f, 1)).unwrap_err();
+    assert!(matches!(err, RefChangeError::GcRunning { .. }), "protocol C refuses a new target during a GC: {err:?}");
+    assert_eq!((store.registry().len(), store.registry_epoch(), segments_listing(dir.path())), (len, epoch, files), "the refusal wrote nothing");
+
+    store.put_ref_fresh(branch_entry(f, 1), s0).expect("a fresh target is made during the GC");
+    store.put_ref_fresh(branch_entry(g, 2), s0).expect("a fresh target of dedup hits is made during the GC");
+    let live = metadata::gc::live_objects_exact(&cs, &roots.meta_roots, &roots.file_roots, &AtomicBool::new(false))
+        .unwrap()
+        .unwrap();
+    cs.gc_finish_full(live, boundary).unwrap();
+    assert!(whole(&cs, &f, &f_objects), "the new commit is whole after the GC");
+    assert!(whole(&cs, &g, &g_objects), "the commit of dedup hits is whole after the GC");
+    assert!(!reads(&cs, &h), "the GC swept the garbage commit that was not put again");
+
+    full_gc_registry(&cs, &store);
+    assert!(whole(&cs, &f, &f_objects), "the new commit is whole after the next GC");
+    assert!(whole(&cs, &g, &g_objects), "the commit of dedup hits is whole after the next GC");
+}
+
+/// F1: a whole GC between the puts of a fresh commit and its publish sweeps
+/// the commit (no root names it, and its puts came before the GC), so
+/// `put_ref_fresh` refuses it: the state is not `s0`. Nothing is written. A
+/// second try with new puts and a new `s0` is made, and it survives a GC.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn a_gc_between_the_fresh_puts_and_the_publish_refuses_the_ref() {
+    let (dir, cs, store, _a) = shared_head_moved_off_a();
+    let (hcs, hstore) = (Arc::clone(&cs), Arc::clone(&store));
+    let calls = hook_once(&store, move || full_gc_registry(&hcs, &hstore));
+
+    let s0 = cs.gc_state();
+    let (f, _) = scratch_commit(dir.path(), &cs, 1_700_000_001);
+    let (len, epoch, files) = (store.registry().len(), store.registry_epoch(), segments_listing(dir.path()));
+    let err = store.put_ref_fresh(branch_entry(f, 1), s0).unwrap_err();
+    assert!(matches!(err, RefChangeError::GcChangedDuringVerify { .. }), "{err:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!reads(&cs, &f), "the GC swept the commit that no root named");
+    assert_eq!((store.registry().len(), store.registry_epoch(), segments_listing(dir.path())), (len, epoch, files), "the refusal wrote nothing");
+
+    let s1 = cs.gc_state();
+    let (f2, f2_objects) = scratch_commit(dir.path(), &cs, 1_700_000_002);
+    store.put_ref_fresh(branch_entry(f2, 2), s1).expect("the second try is made");
+    store.test_set_ref_verify_hook(None);
+    full_gc_registry(&cs, &store);
+    assert!(whole(&cs, &f2, &f2_objects), "the second try is whole after a GC");
+}
+
+/// F1: a GC that begins between the puts and the publish, and still runs,
+/// gives `GcRunning`. A second try during that GC is made (its puts come
+/// after the start, so the GC keeps them), and it is whole after the GC.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn a_gc_that_begins_between_the_fresh_puts_and_the_publish_gives_gc_running() {
+    let (dir, cs, store, _a) = shared_head_moved_off_a();
+    let begun = Arc::new(Mutex::new(None));
+    let (hcs, hbegun) = (Arc::clone(&cs), Arc::clone(&begun));
+    hook_once(&store, move || *hbegun.lock().unwrap() = Some(hcs.gc_begin_full().unwrap()));
+
+    let s0 = cs.gc_state();
+    let (f, _) = scratch_commit(dir.path(), &cs, 1_700_000_001);
+    let (len, epoch, files) = (store.registry().len(), store.registry_epoch(), segments_listing(dir.path()));
+    let err = store.put_ref_fresh(branch_entry(f, 1), s0).unwrap_err();
+    assert!(matches!(err, RefChangeError::GcRunning { .. }), "{err:?}");
+    assert_eq!((store.registry().len(), store.registry_epoch(), segments_listing(dir.path())), (len, epoch, files), "the refusal wrote nothing");
+
+    // The roots of the GC that runs, taken before the second try.
+    let roots = store.gc_roots().unwrap();
+    let s1 = cs.gc_state();
+    assert!(s1.active);
+    let (f2, f2_objects) = scratch_commit(dir.path(), &cs, 1_700_000_002);
+    store.put_ref_fresh(branch_entry(f2, 2), s1).expect("the second try is made during the GC");
+    store.test_set_ref_verify_hook(None);
+    let boundary = begun.lock().unwrap().take().expect("the hook began a GC");
+    let live = metadata::gc::live_objects_exact(&cs, &roots.meta_roots, &roots.file_roots, &AtomicBool::new(false))
+        .unwrap()
+        .unwrap();
+    cs.gc_finish_full(live, boundary).unwrap();
+    assert!(whole(&cs, &f2, &f2_objects), "the second try is whole after the GC");
+    full_gc_registry(&cs, &store);
+    assert!(whole(&cs, &f2, &f2_objects), "the second try is whole after the next GC");
+}
