@@ -460,3 +460,33 @@ fn a_put_that_waits_too_long_for_a_sync_gives_a_busy_error_and_the_store_goes_on
 }
 
 const MIB_PIECE: usize = 1 << 20;
+
+/// A short error of the durable `.idx` write of a pack seal and of the
+/// close is written again: every object stays readable after a crash. A
+/// lasting one is not hidden.
+#[test]
+fn a_short_error_of_a_durable_idx_write_is_written_again() {
+    let mem = MemIo::new();
+    let io = retrying(&mem);
+    assert!(!io.exists(1, Kind::Idx), "no .idx yet");
+    let o = Options { pack_limit: 256 * 1024, index_background_merge: false, ..Options::default() };
+    let s = ChunkStore::open_with(Arc::clone(&io), o).unwrap();
+    // Each seal writes its .idx: the first two writes fail once each.
+    mem.fail_next_write_durable(Kind::Idx, 2);
+    let objs = put_many(&s, 120, 3000);
+    s.sync().unwrap();
+    s.close().unwrap();
+    drop(s);
+    let sealed: Vec<u64> = mem.list().unwrap().into_iter().filter(|&n| io.exists(n, Kind::Idx)).collect();
+    assert!(sealed.len() >= 2, "sealed packs with an .idx: {sealed:?}");
+    mem.crash();
+    let s = open(&io);
+    for (id, d) in &objs {
+        assert_eq!(&s.get(id).unwrap(), d);
+    }
+    drop(s);
+
+    // More failures than the retries (3): the write error comes through.
+    mem.fail_next_write_durable(Kind::Idx, 10);
+    assert!(io.write_durable(99, Kind::Idx, b"x").is_err());
+}

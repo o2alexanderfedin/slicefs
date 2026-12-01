@@ -205,6 +205,4 @@ object damages. See [Check a store with scrub](scrub.md).
 - GC keeps a bad object while a file or a ref uses it, and it can
   copy the bad record to a new pack. Delete the files that use it first. See "What to do after damage" in
   [scrub.md](scrub.md#what-to-do-after-damage).
-- `setxattr` ignores the flags `XATTR_CREATE` and `XATTR_REPLACE`. A set
-  always writes the value.
 

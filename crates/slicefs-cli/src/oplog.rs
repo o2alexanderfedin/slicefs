@@ -399,6 +399,95 @@ mod tests {
         }
     }
 
+    /// A file system on an empty store (only the root, inode 1).
+    fn empty_fs() -> (SliceFsFilesystem, tempfile::TempDir) {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let io = Arc::new(Mutex::new(metadata::store_io::StoreIo::open(dir.path()).unwrap()));
+        let meta = metadata::store::DictMetadataStore::new(io.clone());
+        (SliceFsFilesystem::new(meta, io, None), dir)
+    }
+
+    fn replay_one(op: Op) -> Result<ReplayStats, String> {
+        let (fs, _dir) = empty_fs();
+        replay(&fs, &[Record { time: (1_700_000_000, 0), op }.encode()])
+    }
+
+    /// A record that does not apply to the root (the log and the root do not
+    /// belong together) stops the replay with an error that names the record
+    /// and its kind. Inode 1 is the root directory; 99 does not exist.
+    #[test]
+    fn a_record_that_does_not_apply_is_an_error() {
+        let long = "n".repeat(300);
+        let cases = [
+            ("create", Op::Create { parent: 99, name: "a".into(), mode: 0o100644, umask: 0, uid: 0, gid: 0, flags: 0, ino: 7 }),
+            ("mkdir", Op::Mkdir { parent: 99, name: "d".into(), mode: 0o40755, umask: 0, uid: 0, gid: 0, ino: 8 }),
+            ("mknod", Op::Mknod { parent: 99, name: "f".into(), mode: 0o10644, umask: 0, rdev: 0, uid: 0, gid: 0, ino: 9 }),
+            ("symlink", Op::Symlink { parent: 99, name: "l".into(), target: "a".into(), uid: 0, gid: 0, ino: 10 }),
+            ("link", Op::Link { ino: 99, newparent: 1, newname: "b".into() }),
+            ("unlink", Op::Unlink { parent: 1, name: "missing".into() }),
+            ("rmdir", Op::Rmdir { parent: 1, name: "missing".into() }),
+            ("rename", Op::Rename { parent: 1, name: "missing".into(), newparent: 1, newname: "c".into(), flags: 0 }),
+            ("setxattr", Op::Setxattr { ino: 1, name: long.clone(), value: vec![1] }),
+            ("removexattr", Op::Removexattr { ino: 1, name: "user.missing".into() }),
+        ];
+        for (what, op) in cases {
+            let err = replay_one(op).expect_err(what);
+            assert!(err.starts_with(&format!("write log record 0 ({what}) did not replay")), "{what}: {err}");
+        }
+    }
+
+    /// A setattr that the file system refuses: a size past the largest file.
+    #[test]
+    fn a_setattr_that_does_not_apply_is_an_error() {
+        let (fs, _dir) = empty_fs();
+        let recs = [
+            Op::Create { parent: 1, name: "a".into(), mode: 0o100644, umask: 0, uid: 0, gid: 0, flags: libc::O_RDWR, ino: 7 },
+            Op::Setattr { ino: 7, mode: None, uid: None, gid: None, size: Some(u64::MAX), atime: None, mtime: None },
+        ]
+        .map(|op| Record { time: (1_700_000_000, 0), op }.encode());
+        let err = replay(&fs, &recs).unwrap_err();
+        assert!(err.starts_with("write log record 1 (setattr) did not replay"), "{err}");
+    }
+
+    /// Records of an inode that replay cannot open or that is gone are
+    /// skipped, not errors: a write and a truncate of a missing inode, and a
+    /// setattr or xattr change of one.
+    #[test]
+    fn records_of_a_gone_inode_are_skipped() {
+        for op in [
+            Op::Write { ino: 99, offset: 0, data: vec![1, 2, 3] },
+            Op::Truncate { ino: 99 },
+            Op::Setattr { ino: 99, mode: Some(0o600), uid: None, gid: None, size: None, atime: None, mtime: None },
+            Op::Setxattr { ino: 99, name: "user.k".into(), value: vec![1] },
+            Op::Removexattr { ino: 99, name: "user.k".into() },
+        ] {
+            let stats = replay_one(op.clone()).unwrap_or_else(|e| panic!("{op:?}: {e}"));
+            assert_eq!((stats.applied, stats.skipped), (0, 1), "{op:?}");
+        }
+        // A flush or release with no replay handle of the inode does nothing.
+        for op in [Op::Flush { ino: 99 }, Op::Release { ino: 99 }] {
+            let stats = replay_one(op).unwrap();
+            assert_eq!((stats.applied, stats.skipped), (1, 0));
+        }
+    }
+
+    /// Bytes that are not a record: an unknown op tag, and a record with
+    /// bytes after its end. The replay names the record.
+    #[test]
+    fn bytes_that_are_not_a_record_do_not_decode() {
+        let mut unknown = Record { time: (1, 2), op: Op::Flush { ino: 7 } }.encode();
+        let tag = unknown.len() - 9; // the tag byte comes before the u64 ino
+        unknown[tag] = 200;
+        assert_eq!(Record::decode(&unknown), None);
+        let mut long = Record { time: (1, 2), op: Op::Flush { ino: 7 } }.encode();
+        long.push(0);
+        assert_eq!(Record::decode(&long), None, "a record with bytes after its end");
+        let (fs, _dir) = empty_fs();
+        let err = replay(&fs, &[long]).unwrap_err();
+        assert_eq!(err, "write log record 0: cannot decode");
+    }
+
     #[test]
     fn the_clock_freeze_nests_and_ends() {
         assert_eq!(frozen_now(), None);
