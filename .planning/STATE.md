@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 35
 current_phase_name: Root commit and live operations
-current_plan: 2
+current_plan: 3
 status: executing
-stopped_at: Completed 35-01-PLAN.md
-last_updated: "2026-12-01T14:35:10.495Z"
+stopped_at: Completed 35-02-PLAN.md
+last_updated: "2026-12-01T15:12:01.986Z"
 last_activity: 2026-12-01
 last_activity_desc: Phase 34 complete, transitioned to Phase 35
-state_head: 9903224f25b26139e7041fea46a10892bef137f3
+state_head: f87a905e65d903426798a013309843aaf77a9854
 progress:
   total_phases: 6
   completed_phases: 4
   total_plans: 42
-  completed_plans: 35
+  completed_plans: 36
   percent: 67
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 35 of 36 (Root commit and live operations)
-Current Plan: 2
+Current Plan: 3
 Total Plans in Phase: 8
 Status: Ready to execute
 Last activity: 2026-12-01 — Phase 34 complete, transitioned to Phase 35
@@ -74,6 +74,7 @@ Progress: [███████░░░] 67% (0 of 6 phases)
 | Phase 34 P07 | 40min | 2 tasks | 8 files |
 | Phase 34 P08 | 40 min | 3 tasks | 8 files |
 | Phase 35 P01 | 38min | 3 tasks | 11 files |
+| Phase 35 P02 | 28min | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -114,6 +115,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 35]: Offline root commit runs the expiry pass only when expiry::has_ended_ref is true, so a commit with nothing to do opens nothing
 - [Phase 35]: Offline recovery uses mount defaults: PerOp WAL, NODE_CACHE_BYTES, DEFAULT_COMPRESSION level, DirtyConfig::default(), recorded hash
 - [Phase 35]: root commit JSON is one line {ref, commit, new, tag} with no schema field
+- [Phase 35]: 35-02: root commit --snapshot makes a tag (target and parent = the printed commit) through run_locked, so the expiry pass always runs with --snapshot; the name is checked before the replay
+- [Phase 35]: 35-02: expiry::run_pass prints nothing; notes in PassReport.notes; a failed pass returns PassFailed { report, error } so the notes of durable removals are kept; callers print via expiry::notes
 
 ### Pending Todos
 
@@ -174,8 +177,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T14:35:09.756Z
-Stopped at: Completed 35-01-PLAN.md
+Last session: 2026-12-01T15:12:00.766Z
+Stopped at: Completed 35-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
