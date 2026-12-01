@@ -1,5 +1,5 @@
-//! The `root` commands: list, and (in later plans) create, change, clone,
-//! delete and log the refs of a store.
+//! The `root` commands: `list`, `create`, `set`, `unset`, `clone`, `delete`,
+//! `log` and `commit` of the refs of a store.
 //!
 //! Read-only commands take no lock: they replay the committed segments the
 //! way `stats` does, so they run while a mount holds the store. A mount may
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use metadata::commit::{read_commit, Commit, CommitError};
+use metadata::commit::{read_commit, Commit, CommitError, MAX_MESSAGE};
 use metadata::registry::{validate_name, RefEntry, RefId, RefKind, Registry, MAX_PROP_KEY, MAX_PROP_VALUE, PROP_DEFAULT, PROP_EXPIRES};
 use metadata::segment::{scan_store, SegmentError, StoreState};
 use metadata::store::{DictMetadataStore, RefsInit};
@@ -948,13 +948,24 @@ struct Committed {
     tag: Option<String>,
 }
 
-/// ROOT-06: commit the ref that `sel` names, on a store that no mount holds,
-/// and print its commit hash. An unmounted ref has no uncommitted state
-/// except a write log that a crash left: the recovery of a mount start
+/// ROOT-06: commit the ref that `sel` names (default: the default branch),
+/// on a store that no mount holds, and print its commit hash. Every refusal
+/// comes before any write. An unmounted ref has no uncommitted state except a
+/// write log that a crash left: the recovery of a mount start
 /// (`recover_pending_log`) replays it onto its owner and commits it, with
-/// `message` when the owner is the selected ref. The hash is printed after
-/// the commit is synced.
+/// `message` only when the owner is the selected ref. The expiry pass runs
+/// only when a ref has ended. With no log and no ended ref the store is not
+/// opened to write (`open_offline` makes a segment file and `finish` writes a
+/// root record), so nothing is written. The hash is printed after the commit
+/// is synced.
 fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
+    // The encoder asserts the limit: refuse it before anything is opened.
+    if let Some(m) = message
+        && m.len() > MAX_MESSAGE
+    {
+        return Err(format!("the message is {} bytes; a commit message is at most {MAX_MESSAGE} bytes", m.len()).into());
+    }
+    let message = message.filter(|m| !m.is_empty());
     content::require_store(store)?;
     let opened = header::check(store, Want::Write)?;
     let lock = lock_for_change(store)?;
@@ -962,8 +973,25 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, json: bool
     let scan = || scan_store(&segs).map_err(|e| format!("failed to load segments: {e}"));
     let mut state = scan()?;
     let owner = state.head.ok_or_else(|| format!("no committed state found in segments at {}", segs.display()))?.owner;
-    let sel = sel.ok_or("give the ref")?;
-    let id = state.registry.resolve(sel, |_| true)?.id;
+    let entry = match sel {
+        Some(sel) => state.registry.resolve(sel, |_| true)?,
+        None => state
+            .registry
+            .default_ref()
+            .and_then(|id| state.registry.get(&id))
+            .ok_or_else(|| format!("the store has no default branch; give the ref: slicefs root commit {} <ref>", store.display()))?,
+    };
+    if !matches!(entry.kind, RefKind::Branch | RefKind::Temp) {
+        return Err(format!(
+            "ref {} is a {}: a tag or a pin names a fixed commit and takes no commit; commit a branch or a temporary branch",
+            entry.id,
+            entry.kind.name()
+        )
+        .into());
+    }
+    let id = entry.id;
+
+    // A write log that a crash left: replay it onto its owner and commit it.
     let mut new = false;
     let dirty = crate::filesystem::DirtyConfig::default();
     let opts = crate::mount_target::RecoverOpts {
@@ -977,10 +1005,32 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, json: bool
     };
     if let Some(recovered) = crate::mount_target::recover_pending_log(store, &lock, &state, &opts)? {
         eprintln!("{}", recovered.line);
-        new = owner == id && recovered.outcome.new;
+        if owner == id {
+            new = recovered.outcome.new;
+        } else if message.is_some() {
+            eprintln!("note: the write log of {} was replayed and committed with no message", crate::mount_target::owner_words(&owner));
+        }
         state = scan()?;
     }
-    let target = state.registry.get(&id).ok_or_else(|| format!("ref {id} is not in the registry after the commit"))?.target;
+
+    // The expiry pass, only when it has a ref to remove.
+    let now = Now::read().secs;
+    if expiry::has_ended_ref(&state.registry, state.head.map(|h| h.owner), now) {
+        let off = open_offline(store, &lock, &state)?;
+        match expiry::run_pass(&off.meta, store, now) {
+            Ok(_) => off.finish()?,
+            Err(e) => {
+                let _ = off.abort();
+                return Err(e);
+            }
+        }
+        state = scan()?;
+    }
+
+    let target = state.registry.get(&id).ok_or_else(|| format!("ref {id} has ended; the expiry pass removed it"))?.target;
+    if message.is_some() && !new {
+        eprintln!("note: ref {id} has no change since commit {}; the message is not stored", target.to_hex());
+    }
     if json {
         print_line(format_args!("{}", serde_json::to_string(&Committed { id: id.to_string(), commit: target.to_hex(), new, tag: None })?))?;
     } else {

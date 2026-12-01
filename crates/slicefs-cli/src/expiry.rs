@@ -22,10 +22,18 @@
 use std::error::Error;
 use std::path::Path;
 
-use metadata::registry::RefId;
+use metadata::registry::{RefId, Registry};
 use metadata::store::DictMetadataStore;
 
 use crate::roots::{printable, utc, RootLock};
+
+/// True when the expiry pass has a ref to remove at `now`: a ref that has
+/// ended and is neither `owner` (the owner of the head) nor the default
+/// branch (the pass never removes those, so they need no open).
+pub(crate) fn has_ended_ref(registry: &Registry, owner: Option<RefId>, now: u64) -> bool {
+    let default = registry.default_ref();
+    registry.iter().any(|e| e.expires_at().is_some_and(|t| t <= now) && owner != Some(e.id) && default != Some(e.id))
+}
 
 /// Why an ended ref stays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
