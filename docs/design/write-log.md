@@ -127,20 +127,25 @@ the mount chooses its ref. The steps of `start`, in order:
    commits, so the log is closed. Then the start scans again. Nothing before
    this step removes or cuts the log.
 3. Resolve the ref to open (`--root`, or the default branch).
-4. If the head belongs to no ref, keep it as a temp ref (the rescue above).
-5. Write the switch record, when the ref is not the owner of the head.
-6. Create the new write log and open the file system.
+4. If the ref is a tag or a pin, the mount is read-only and skips steps 5 to 7.
+   It opens the chunk store read-only and loads the tree of the commit of that
+   ref. It makes no temp ref, no switch record and no write log, and the head
+   stays with its owner. The locks of step 1 stay held.
+5. If the head belongs to no ref, keep it as a temp ref (the rescue above).
+6. Write the switch record, when the ref is not the owner of the head.
+7. Create the new write log and open the file system.
 
 A crash at each step leaves a store that the next start handles. Before step 2
 ends, the log is intact and the next start replays it again. After the commit of
 step 2 the log is empty and the head is the owner. A temp file of a switch that
 did not end is ignored by every scan and is removed by the next switch. After
-step 5 the head belongs to the new ref and its log is empty. The tests in
+step 6 the head belongs to the new ref and its log is empty. The tests in
 `mount_roots_tests.rs` run each case: `crash_on_b_then_mount_a_replays_onto_b`,
 `crash_matrix`, `a_detached_head_with_a_log_is_replayed_then_kept`,
 `crash_after_the_recovery_commit`, `a_torn_switch_leaves_the_old_head`,
 `crash_right_after_the_switch`, `an_offline_ref_beside_a_log_then_mount_another_ref`
-and `the_switch_runs_under_no_wal`.
+and `the_switch_runs_under_no_wal`. The tag cases are `a_tag_mounts_read_only`
+and `a_tag_mount_replays_a_crash_log_first`.
 
 ## fsync and group sync
 

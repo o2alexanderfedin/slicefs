@@ -146,13 +146,14 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   of the tree walk). These numbers are from a Mac with an Intel CPU; fsync costs differ
   on Linux. See [docs/research/ref-scale.md](../research/ref-scale.md).
 - A writable mount holds the lock `roots/<id>.lock` of its ref, so `root
-  list` shows it as `mounted`. A read-only mount writes nothing: it holds
+  list` shows it as `mounted`. A read-only mount makes no lock file: it holds
   that lock only when the file already exists, and `root list` shows it as
   not mounted otherwise. See [docs/user/roots.md](roots.md).
 - Refs are made and removed offline with `slicefs root` and `slicefs pin`
-  (see [docs/user/roots.md](roots.md)). A mount opens one branch: the one
-  that `--root <ref>` names, or the default branch. No command mounts a tag
-  yet. A store has one writable root; more writable roots per mount are a
+  (see [docs/user/roots.md](roots.md)). A mount opens one ref: the one
+  that `--root <ref>` names, or the default branch. A branch mounts
+  writable, a tag or a pin read-only. A store has one mount at a time and
+  one writable root; more writable roots per mount are a
   design only
   ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
 

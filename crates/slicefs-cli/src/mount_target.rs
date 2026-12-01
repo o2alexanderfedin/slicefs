@@ -51,11 +51,20 @@ pub(crate) struct Target {
 }
 
 impl Target {
+    /// True when a mount of this target may write: a branch, a temp ref, or
+    /// the head of a store with no refs. A tag or a pin names a commit that
+    /// must not change, so it mounts read-only.
+    pub(crate) fn is_writable(&self) -> bool {
+        !matches!(self.kind, Some(RefKind::Tag | RefKind::Pin))
+    }
+
     /// The line that `start` prints when the target is a ref, or `None` for
-    /// a store with no refs.
-    pub(crate) fn line(&self) -> Option<String> {
+    /// a store with no refs. `writable` is the mode of the mount: a branch on
+    /// a store that this release can only read mounts read-only too.
+    pub(crate) fn line(&self, writable: bool) -> Option<String> {
         let kind = self.kind?;
-        Some(format!("Ref: {} ({}), {}, writable.", self.id, self.name.as_deref().unwrap_or("-"), kind.name()))
+        let mode = if writable { "writable" } else { "read-only" };
+        Some(format!("Ref: {} ({}), {}, {mode}.", self.id, self.name.as_deref().unwrap_or("-"), kind.name()))
     }
 }
 
@@ -68,7 +77,7 @@ pub(crate) fn resolve_target(root: Option<&str>, state: &StoreState, store: &Pat
     let head = state.head.as_ref().ok_or("no committed state found in the segments")?;
     let entry = match root {
         Some(sel) => {
-            let e = state.registry.resolve(sel, |k| k == RefKind::Branch || k == RefKind::Temp).map_err(|e| format!("cannot mount {sel}: {e}"))?;
+            let e = state.registry.resolve(sel, |_| true).map_err(|e| format!("cannot mount {sel}: {e}"))?;
             if e.kind == RefKind::Temp {
                 return Err(format!(
                     "ref {} is a temporary branch and is not mounted with --root; keep it as a branch first: slicefs root set {} {} kind branch",
