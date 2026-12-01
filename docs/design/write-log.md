@@ -110,7 +110,9 @@ closure) through `open_offline` with the lock of the mount, then a new scan. The
 switch record then names the temp ref as the owner, so the log of the mount
 belongs to it. No GC runs at that time: the mount holds the exclusive store
 lock, and its online GC thread starts last. A crash after the `RefPut` and
-before the switch leaves a temp ref with no owner and no end time.
+before the switch leaves a temp ref with no owner and no end time. The sweep at
+the next writable mount start gives it one (step 9 of "The order of a mount
+start").
 
 At the stop of a temp mount, `Started::stop` calls `finish_temp` after it drops
 the file system and before it releases the root lock and the store lock. When
@@ -121,8 +123,9 @@ switch `RootUpdate` with `write_switch_segment`. Its owner is the default
 branch, and its registry checkpoint leaves the temp ref out. It does not use
 `del_ref`, which refuses the owner ref. A detach (owner NIL) would leave a head
 that no ref names, and the next mount would keep it as a new temp ref. In all
-other cases the temp ref stays, and the next mount replays its log onto it. The
-mount process prints `temp branch <id> removed; final commit <hash>` (one JSON
+other cases the temp ref stays, and the next mount replays its log onto it and
+commits. Then the sweep of the next writable mount start gives it an end time.
+The mount process prints `temp branch <id> removed; final commit <hash>` (one JSON
 line with `--json`). The tests in `temp_branch_tests.rs` are
 `temp_mount_cleans_up`, `a_temp_mount_with_no_write_cleans_up` and
 `a_temp_mount_that_did_not_shut_down_keeps_its_ref`.
@@ -153,7 +156,7 @@ the mount chooses its ref. The steps of `start`, in order:
 3. Resolve the ref to open (`--root`, or the default branch). For `--commit
    <hash> --temp` there is no ref yet: step 6 makes it. A store with no refs
    refuses `--commit --temp` before step 2.
-4. If the ref is a tag or a pin, the mount is read-only and skips steps 5 to 8.
+4. If the ref is a tag or a pin, the mount is read-only and skips steps 5 to 9.
    It opens the chunk store read-only and loads the tree of the commit of that
    ref. It makes no temp ref, no switch record and no write log, and the head
    stays with its owner. The locks of step 1 stay held.
@@ -162,6 +165,14 @@ the mount chooses its ref. The steps of `start`, in order:
    (`make_temp_ref`) and scan again.
 7. Write the switch record, when the ref is not the owner of the head.
 8. Create the new write log and open the file system.
+9. Run the expiry pass, then `sweep_temp_refs` with the same time (TMP-02).
+   The sweep gives `expires` = now + 24 h to each temp ref that is not the
+   owner, has no `expires` value (also no bad one) and whose lock no process
+   holds: one synced `RefPut` for each ref, which the next commit folds. So a
+   temp ref of a crashed mount gets its end time after step 2 committed its
+   log onto it. The end time is not set when the temp ref is made: a mount
+   that runs longer than 24 h and then crashes would find that time over, and
+   the pass would remove the ref with its committed writes.
 
 A crash at each step leaves a store that the next start handles. Before step 2
 ends, the log is intact and the next start replays it again. After the commit of
@@ -176,7 +187,10 @@ and `the_switch_runs_under_no_wal`. The tag cases are `a_tag_mounts_read_only`
 and `a_tag_mount_replays_a_crash_log_first`. The temp cases are in
 `temp_branch_tests.rs`: `temp_mount_writes_to_a_new_temp_branch`,
 `a_temp_mount_writes_its_switch_first` and
-`a_temp_mount_of_a_detached_head_keeps_the_rescue_ref`.
+`a_temp_mount_of_a_detached_head_keeps_the_rescue_ref`. The sweep cases are
+`crashed_temp_is_replayed_then_gets_a_ttl`, `orphan_temp_gets_a_ttl`,
+`the_sweep_leaves_held_and_timed_refs`, `ended_temp_is_reaped_unless_held` and
+`a_crashed_temp_can_be_promoted_before_the_next_mount`.
 
 ## fsync and group sync
 

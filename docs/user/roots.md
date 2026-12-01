@@ -284,7 +284,7 @@ when the mount itself fails), or when a step of the removal fails. The mount
 then prints this note on stderr in place of the line on stdout:
 
 ```
-note: temporary branch <id> was kept: <cause>; the next mount replays a write log that it left; keep the branch with: slicefs root set <store> <id> kind branch
+note: temporary branch <id> was kept: <cause>; the next mount replays a write log that it left; the next writable mount gives the branch an end time 24 h after its start; keep the branch with: slicefs root set <store> <id> kind branch
 ```
 
 `<cause>` tells why. For example, it is `the mount did not end cleanly` when
@@ -293,9 +293,47 @@ signal, or an abort of the mount process) keeps the temp ref too, with no note.
 
 A kept temp ref stays the owner of the head. The next mount replays its write
 log onto it and commits it, then opens the ref that was asked for (see the
-section on the write log of a mount). In this version, a kept temp ref has no
-end time. To keep it, run `slicefs root set <store> <id> kind branch`. To
-remove it after the next mount, run `slicefs root delete <store> <id>`.
+section on the write log of a mount). The next writable mount gives the kept
+temp ref an end time of 24 h after its start, and the expiry pass removes the
+ref after that time (see the next section). To keep it, run `slicefs root set
+<store> <id> kind branch`, also before the next mount. To remove it before its
+end time, run `slicefs root delete <store> <id>` after the next mount.
+
+### The end time of a temp ref that a mount left
+
+A temp ref that a mount left has no end time. This occurs when a temp mount did
+not end cleanly (see the previous section). It also occurs after a crash that
+came after the mount made the temp ref and before the mount opened it. Such a
+temp ref is not mounted, and no expiry pass removes it.
+
+So a writable mount gives an end time to each such temp ref at its start. This
+step comes after the replay of a write log (see the section on the write log of
+a mount) and after the expiry pass, with the same time as the pass. So the
+writes of the mount that crashed are on the temp ref before its end time
+starts. The end time is 24 h after the start of the mount. The mount prints one
+note on stderr for each such ref:
+
+```
+note: temporary branch <id> was left by a mount that did not end; it ends <end time>; keep it with: slicefs root set <store> <id> kind branch
+```
+
+`<end time>` is in UTC. After that time, the expiry pass removes the ref (see
+the section on expiry), and the next GC frees the data that only the ref holds.
+The pass does not remove a ref whose lock a process holds. To keep the ref, run
+the command of the note. You can also run it before the next mount: the next
+mount then replays the write log onto the branch, and the branch gets no end
+time.
+
+The mount start does not change these refs:
+
+- The temp ref that the mount opens. It has no end time while it is mounted.
+- A temp ref whose lock (`roots/<id>.lock`) a process holds.
+- A temp ref that has an end time, or a bad `expires` value.
+- A branch, a tag or a pin.
+
+A read-only mount (a tag, a pin, or a store with an unknown `ro_compat` feature
+flag) gives no end times. Offline `gc`, `root` and `pin` commands give no end
+times either. There is no option to change the 24 h.
 
 ## `slicefs root list <store>`
 
@@ -461,8 +499,10 @@ An error makes no change to the ref (see [What a refused command writes](#what-a
 A temp ref ends after its end time: the expiry pass removes it, and the next GC
 frees the data that only it holds. A mount makes such a ref when it keeps a head
 that no ref names (see the section on a mount of a ref). The temp ref of a temp
-mount has no end time (see the section on temporary branches). To keep a temp
-ref as a branch, run:
+mount has no end time while it is mounted. When that mount does not end
+cleanly, the next writable mount gives the ref an end time (see [The end time of
+a temp ref that a mount left](#the-end-time-of-a-temp-ref-that-a-mount-left)).
+To keep a temp ref as a branch, run:
 
 ```
 slicefs root set <store> <ref> kind branch
@@ -914,6 +954,12 @@ A writable mount runs the pass at its start, after it has replayed the write
 log. A read-only mount does not run the pass. The mount
 holds the lock of its own ref, and the pass skips that ref.
 
+After the pass, a writable mount gives an end time of 24 h to each temp ref
+that has none, that it does not open, and whose lock no process holds. It uses
+the time of the pass. A temp ref with an end time and a held temp ref do not
+change, and a read-only mount does not do this step (see [The end time of a temp
+ref that a mount left](#the-end-time-of-a-temp-ref-that-a-mount-left)).
+
 An offline `slicefs gc` runs the pass after it has the store lock and before
 it takes the roots of the GC. So the GC frees in the same run the objects that
 only an ended ref held. The command opens the store for the pass only when a
@@ -1037,6 +1083,11 @@ commit. The next mount, of any ref, replays the log onto the ref that owns it an
 commits it, then opens the ref that was asked for (see the section on the write
 log of a mount). Two commands need one mount first, to replay the log: `root delete --gc`, and `root delete` of the owner branch of
 the head. `root list`, `root log` and `pin list` read the last committed state.
+
+After a crash of a temp mount, the next mount replays the log onto the temp ref
+and commits it. The next writable mount then gives the temp ref an end time of
+24 h after its start (see [The end time of a temp ref that a mount
+left](#the-end-time-of-a-temp-ref-that-a-mount-left)).
 
 ## Exit status
 

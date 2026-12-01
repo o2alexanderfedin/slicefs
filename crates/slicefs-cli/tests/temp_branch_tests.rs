@@ -4,7 +4,9 @@
 //! --temp` mounts a commit writable through a new temp ref, and every bad
 //! hash or flag mix is refused with no ref record. TMP-01 (34-07): a clean
 //! unmount removes the temp ref and reports its final commit; a stop with no
-//! shutdown keeps the ref. The commands run through the real binary
+//! shutdown keeps the ref. TMP-02 (34-08): the sweep at a writable mount
+//! start gives a temp ref that no mount owns an end time of 24 h, after the
+//! replay of its write log. The commands run through the real binary
 //! on a store that the library seeds and changes. A mount runs in the test
 //! process through `slicefs_cli::mount::start`: nothing is mounted on the
 //! host, and there are no sleeps.
@@ -659,4 +661,147 @@ fn a_temp_mount_that_did_not_shut_down_keeps_its_ref() {
     let state = scan(&store);
     assert_eq!(state.head.unwrap().owner, t, "the temp ref still owns the head");
     assert!(state.registry.get(&t).is_some(), "the temp ref stays");
+}
+
+/// The end time that the sweep must give at a mount start between `t0` and
+/// `t1`: 24 h after that start.
+fn assert_ttl_from(ends: Option<u64>, t0: u64, t1: u64) {
+    let ends = ends.expect("the sweep gave an end time");
+    assert!((t0 + 86_400..=t1 + 86_400).contains(&ends), "the end time is the mount start + 24 h: {ends} not in [{t0}, {t1}] + 86400");
+}
+
+/// TMP-02, SC4: a crash on a temp mount keeps its temp ref with the writes in
+/// the write log and no end time. The next mount of the default branch replays
+/// the log onto the temp ref and commits it (its target moves), then the sweep
+/// gives it an end time of 24 h after that start. The temp ref has no end time
+/// while it is mounted, and main does not change.
+#[test]
+fn crashed_temp_is_replayed_then_gets_a_ttl() {
+    let (_dir, store) = seeded();
+    let start_head = head(&store);
+    let (main, h) = (start_head.owner, start_head.commit);
+    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let t = started.fs.meta().owner();
+    assert_eq!(started.fs.meta().registry().get(&t).expect("the temp ref").expires_at(), None, "no end time right after the start");
+    write_file(&started.fs, "t.txt", b"before the crash");
+    started.fs.meta().flush_wal().unwrap();
+    assert_eq!(started.stop().temp, Some(TempEnd::Kept { id: t }), "the crash keeps the temp ref");
+
+    let t0 = now_secs();
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let t1 = now_secs();
+    assert_eq!(started.fs.meta().owner(), main, "the head owner is main");
+    let e = entry_of(&store, &t);
+    assert_eq!(e.kind, RefKind::Temp);
+    assert_ne!(e.target, h, "the replay committed onto the temp ref");
+    assert_eq!(file_in(&store, &e.target, "t.txt").as_deref(), Some(&b"before the crash"[..]));
+    assert_ttl_from(e.expires_at(), t0, t1);
+    assert_eq!(entry_of(&store, &main).target, h, "main did not move");
+    unmount(started);
+}
+
+/// TMP-02: the expiry pass removes an ended temp ref at the mount start, but
+/// not while a process holds its lock. After the lock goes, the next mount
+/// removes it.
+#[test]
+fn ended_temp_is_reaped_unless_held() {
+    let (_dir, store) = seeded();
+    let a = ref_at(&store, RefKind::Temp, "a", 1, Some(1));
+    let b = ref_at(&store, RefKind::Temp, "b", 2, Some(1));
+    let (a, b) = {
+        let ids = (a.id, b.id);
+        plant(&store, vec![a, b]);
+        ids
+    };
+    let lock = RootLock::try_acquire(&store, &b, false).unwrap().expect("the test holds the lock of B");
+    unmount(start(&store, &StartArgs::default(), None).unwrap());
+    let registry = scan(&store).registry;
+    assert!(registry.get(&a).is_none(), "A ended and is removed");
+    assert_eq!(registry.get(&b).map(RefEntry::expires_at), Some(Some(1)), "B is held, so it stays with its end time");
+    drop(lock);
+    unmount(start(&store, &StartArgs::default(), None).unwrap());
+    assert!(scan(&store).registry.get(&b).is_none(), "B is removed when no process holds it");
+}
+
+/// Pitfall 4: a temp ref with no owner and no end time (a crash between the
+/// `RefPut` of a temp mount and its switch). A tag mount is read-only and does
+/// not change it. The next writable mount gives it an end time of 24 h after
+/// its start, and changes nothing else in the ref.
+#[test]
+fn orphan_temp_gets_a_ttl() {
+    let (_dir, store) = seeded();
+    let o = ref_at(&store, RefKind::Temp, "o", 3, None);
+    let id = o.id;
+    plant(&store, vec![o]);
+    let before = entry_of(&store, &id);
+    let _tag = printed_id(&root("clone", &store, &["main", "--kind", "tag", "--name", "v1"]));
+
+    let started = start(&store, &StartArgs { root: Some("v1".to_owned()), ..StartArgs::default() }, None).unwrap();
+    assert!(started.fs.is_read_only(), "a tag mounts read-only");
+    unmount(started);
+    assert_eq!(entry_of(&store, &id), before, "a read-only mount runs no sweep");
+
+    let t0 = now_secs();
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let t1 = now_secs();
+    let after = entry_of(&store, &id);
+    assert_ttl_from(after.expires_at(), t0, t1);
+    let mut want = before.clone();
+    want.props.insert("expires".to_owned(), after.expires_at().unwrap().to_string());
+    assert_eq!(after, want, "only the end time is new");
+    unmount(started);
+}
+
+/// The sweep does not change a temp ref whose lock a process holds, nor a
+/// temp ref that has an end time. When the lock goes, the next mount gives
+/// the first one an end time.
+#[test]
+fn the_sweep_leaves_held_and_timed_refs() {
+    let (_dir, store) = seeded();
+    let later = now_secs() + 1000;
+    let p = ref_at(&store, RefKind::Temp, "p", 4, None);
+    let q = ref_at(&store, RefKind::Temp, "q", 5, Some(later));
+    let (p, q) = {
+        let ids = (p.id, q.id);
+        plant(&store, vec![p, q]);
+        ids
+    };
+    let lock = RootLock::try_acquire(&store, &p, false).unwrap().expect("the test holds the lock of P");
+    unmount(start(&store, &StartArgs::default(), None).unwrap());
+    assert_eq!(entry_of(&store, &p).expires_at(), None, "a held temp ref gets no end time");
+    assert_eq!(entry_of(&store, &q).expires_at(), Some(later), "a temp ref with an end time keeps it");
+
+    drop(lock);
+    let t0 = now_secs();
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let t1 = now_secs();
+    assert_ttl_from(entry_of(&store, &p).expires_at(), t0, t1);
+    assert_eq!(entry_of(&store, &q).expires_at(), Some(later));
+    unmount(started);
+}
+
+/// Research Q8: the temp ref of a crashed temp mount can be kept as a branch
+/// before the next mount. The next mount replays the log onto it, and the
+/// sweep does not touch it: it is a branch with no end time and with the write.
+#[test]
+fn a_crashed_temp_can_be_promoted_before_the_next_mount() {
+    let (_dir, store) = seeded();
+    let start_head = head(&store);
+    let (main, h) = (start_head.owner, start_head.commit);
+    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let t = started.fs.meta().owner();
+    write_file(&started.fs, "t.txt", b"before the crash");
+    crash(started);
+
+    let out = root("set", &store, &[&t.to_string(), "kind", "branch"]);
+    assert_eq!(stdout_of(&out).trim_end(), format!("ref {t}: kind set"));
+
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    assert_eq!(started.fs.meta().owner(), main, "the head owner is main");
+    let e = entry_of(&store, &t);
+    assert_eq!(e.kind, RefKind::Branch);
+    assert!(!e.props.contains_key("expires"), "no end time");
+    assert_ne!(e.target, h, "the replay committed onto the branch");
+    assert_eq!(file_in(&store, &e.target, "t.txt").as_deref(), Some(&b"before the crash"[..]));
+    unmount(started);
 }
