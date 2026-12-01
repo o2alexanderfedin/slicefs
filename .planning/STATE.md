@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 35
 current_phase_name: Root commit and live operations
-current_plan: Not started
-status: planning
-stopped_at: Phase 34 complete, ready to plan Phase 35
-last_updated: "2026-12-01T12:33:45.584Z"
+current_plan: 2
+status: executing
+stopped_at: Completed 35-01-PLAN.md
+last_updated: "2026-12-01T14:35:10.495Z"
 last_activity: 2026-12-01
 last_activity_desc: Phase 34 complete, transitioned to Phase 35
-state_head: 5a85340e84d4d41862de43b0d8920689275768b6
+state_head: 9903224f25b26139e7041fea46a10892bef137f3
 progress:
   total_phases: 6
   completed_phases: 4
-  total_plans: 34
-  completed_plans: 34
+  total_plans: 42
+  completed_plans: 35
   percent: 67
 ---
 
@@ -31,9 +31,9 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 35 of 36 (Root commit and live operations)
-Current Plan: Not started
+Current Plan: 2
 Total Plans in Phase: 8
-Status: Ready to plan
+Status: Ready to execute
 Last activity: 2026-12-01 — Phase 34 complete, transitioned to Phase 35
 
 Progress: [███████░░░] 67% (0 of 6 phases)
@@ -73,6 +73,7 @@ Progress: [███████░░░] 67% (0 of 6 phases)
 | Phase 34 P06 | 42min | 2 tasks | 9 files |
 | Phase 34 P07 | 40min | 2 tasks | 8 files |
 | Phase 34 P08 | 40 min | 3 tasks | 8 files |
+| Phase 35 P01 | 38min | 3 tasks | 11 files |
 
 ## Accumulated Context
 
@@ -109,6 +110,10 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 34]: 34-07: the kept-ref note of a temp mount has a cause slot and no end-time clause; 34-08 adds the clause with its sweep
 - [Phase 34]: 34-07: a clean temp unmount writes one switch RootUpdate to the default branch with the temp ref left out (not del_ref, not a detach)
 - [Phase 34]: 34-08: the sweep at a writable mount start gives each unowned, unheld temp ref with no expires an end time of 24 h, after the replay and the expiry pass, with the same now; the owner check is a second guard behind is_held
+- [Phase 35]: begin_commit_with refuses a message over MAX_MESSAGE with Corrupted(commit refused: ...) before commit_lock; run_commit refuses it before any open
+- [Phase 35]: Offline root commit runs the expiry pass only when expiry::has_ended_ref is true, so a commit with nothing to do opens nothing
+- [Phase 35]: Offline recovery uses mount defaults: PerOp WAL, NODE_CACHE_BYTES, DEFAULT_COMPRESSION level, DirtyConfig::default(), recorded hash
+- [Phase 35]: root commit JSON is one line {ref, commit, new, tag} with no schema field
 
 ### Pending Todos
 
@@ -169,8 +174,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T11:17:14.323Z
-Stopped at: Phase 34 complete, ready to plan Phase 35
+Last session: 2026-12-01T14:35:09.756Z
+Stopped at: Completed 35-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

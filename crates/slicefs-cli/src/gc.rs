@@ -164,15 +164,6 @@ fn gc_exact(
     content.map_err(|e| (full_disk(&e), format!("GC of file content failed: {e}")))
 }
 
-/// True when the expiry pass has a ref to remove at `now`: a ref that has
-/// ended and is neither the owner nor the default branch (the pass never
-/// removes those, so they need no open).
-fn ended_ref_exists(state: &metadata::segment::StoreState, now: u64) -> bool {
-    let owner = state.head.as_ref().map(|h| h.owner);
-    let default = state.registry.default_ref();
-    state.registry.iter().any(|e| e.expires_at().is_some_and(|t| t <= now) && owner != Some(e.id) && default != Some(e.id))
-}
-
 /// Run the GC and return its report (the lines that `slicefs gc` prints).
 pub fn gc_report(store_path: &Path, full: bool) -> Result<String, Box<dyn std::error::Error>> {
     // An existing store only, then the store header, before anything writes
@@ -214,7 +205,7 @@ pub fn gc_report(store_path: &Path, full: bool) -> Result<String, Box<dyn std::e
     // removal that was written is in that scan, and a ref that was not
     // removed is a root, so the roots can only be more, never fewer (WR-03).
     let now = crate::roots::Now::read().secs;
-    if ended_ref_exists(&state, now) {
+    if crate::expiry::has_ended_ref(&state.registry, state.head.as_ref().map(|h| h.owner), now) {
         if state.log.is_empty() {
             let pass = (|| -> Result<(), Box<dyn std::error::Error>> {
                 let off = crate::roots::open_offline(store_path, &store_lock, &state)?;

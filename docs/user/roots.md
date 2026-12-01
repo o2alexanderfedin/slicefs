@@ -781,6 +781,93 @@ reads the last committed state. The command writes each line as it reads the
 commit and keeps one commit in memory, so a long chain needs no more memory
 than a short one.
 
+## `slicefs root commit <store> [<ref>] [-m MSG]`
+
+Commits the current state of a branch or a temporary branch, and prints the
+hash of the commit (66 hex digits). Without `<ref>`, the command commits the
+default branch. A tag or a pin names a fixed commit, so the command refuses it.
+
+The store must not be mounted. If a mount or another command holds the store,
+the command stops with the message in the section on `root create`.
+
+A ref that no mount holds has no change that is not committed, except a write
+log that a crash left. So the command does these steps, in this order:
+
+1. If a crash left a write log, the command replays the log onto the ref that
+   owns it and commits it, as a mount start does (see the section on the write
+   log of a mount). The `Replayed` line goes to stderr, not to stdout.
+2. If a ref has reached its end time, and that ref is not the owner of the
+   head and not the default branch, the command runs the expiry pass (see the
+   section on expiry). Otherwise, the pass does not run.
+3. The command prints the target commit of the ref.
+
+When the log belongs to the ref of the command, the printed hash is the
+commit of the replay. Its tree has the replayed writes, and `MSG` is its
+message.
+
+When there is no log and no ref has reached its end time, the command does not
+open the store to write. It writes nothing and prints the hash that the ref
+has. If you give `-m`, the message is not stored, and the command prints this
+note on stderr:
+
+```
+note: ref <id> has no change since commit <66 hex digits>; the message is not stored
+```
+
+When the log belongs to another ref, the command replays the log onto that
+ref and commits it with no message. If you give `-m`, the command prints this
+note on stderr, and then the note above for the ref of the command:
+
+```
+note: the write log of ref <id> was replayed and committed with no message
+```
+
+For a log of a head that no ref names, the note says `of the detached head`
+in place of `of ref <id>`.
+
+The command prints the hash only after the commit is synced: the commit
+object, the root record and the registry. A crash after the command returns
+keeps the commit.
+
+`-m MSG` (or `--message MSG`) gives the commit message. A message is at most
+65536 bytes. An empty message is the same as no message: `root log` shows
+`-` for it.
+
+### JSON output
+
+With the global flag `--json`, the command prints one line:
+
+```
+{"ref":"<id>","commit":"<66 hex digits>","new":true,"tag":null}
+```
+
+`new` is `true` when the command wrote a new commit object for the ref, and
+`false` when it printed the hash that the ref had. `tag` is `null`. The
+`Replayed` line and the notes go to stderr, so stdout has only the JSON line.
+
+### Errors
+
+The command does these checks before it writes anything. If a check fails, the
+command stops with exit code 1 and one of these messages:
+
+```
+the message is <n> bytes; a commit message is at most 65536 bytes
+the store has no default branch; give the ref: slicefs root commit <store> <ref>
+ref <id> is a tag: a tag or a pin names a fixed commit and takes no commit; commit a branch or a temporary branch
+```
+
+For a pin, the last message says `is a pin`. The errors of the `<ref>`
+argument are the same as for the other commands.
+
+If the expiry pass removes the ref of the command (a ref that has reached its
+end time, and is not the owner of the head and not the default branch), the
+command stops with exit code 1 and this message. The replay and the removals
+stay.
+
+```
+ref <id> has ended; the expiry pass removed it
+```
+
 ## A store with no default branch
 
 A store that has refs and no default branch is not mounted. `root delete
@@ -969,8 +1056,10 @@ The pass runs at the start of each command that changes the store:
 `root create`, `root set`, `root unset`, `root clone`, `root delete`,
 `pin add` and `pin rm`. It runs after the command has the store lock and has
 opened the store, and before the command changes anything. Two more places
-run the pass: a mount start and an offline `slicefs gc` (see below). No other
-command runs the pass.
+run the pass: a mount start and an offline `slicefs gc` (see below).
+`root commit` runs the pass only when a ref has reached its end time, after
+the replay of a write log, so a `root commit` with no change writes nothing.
+No other command runs the pass.
 
 `root list`, `root log` and `pin list` never remove a ref. A pin that has
 ended stays in their output, with its end time in the column `EXPIRES`, until
@@ -1133,8 +1222,10 @@ A crash can leave a write log that no mount has replayed. The commands that
 change the store still work on such a store. They keep the log and make no
 commit. The next mount, of any ref, replays the log onto the ref that owns it and
 commits it, then opens the ref that was asked for (see the section on the write
-log of a mount). Two commands need one mount first, to replay the log: `root delete --gc`, and `root delete` of the owner branch of
-the head. `root list`, `root log` and `pin list` read the last committed state.
+log of a mount). `slicefs root commit <store>` replays the log without a mount
+(see the section on `root commit`). Two commands need a replay of the log first,
+by one mount or by `root commit`: `root delete --gc`, and `root delete` of the
+owner branch of the head. `root list`, `root log` and `pin list` read the last committed state.
 
 After a crash of a temp mount, the next mount replays the log onto the temp ref
 and commits it. The next writable mount with a clock that is not behind then

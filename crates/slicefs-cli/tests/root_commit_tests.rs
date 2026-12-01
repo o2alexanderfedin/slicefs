@@ -1,0 +1,374 @@
+//! Tests of `slicefs root commit` (ROOT-06). A store is seeded and mounted
+//! in the test process through `slicefs_cli::mount::start` and
+//! `Started::stop`: nothing is mounted on the host. A crash is `flush_wal`
+//! and then `stop` with no `shutdown` (the write log stays, as after a
+//! `kill -9`). The command runs through the binary on a store that no mount
+//! holds.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+
+use metadata::registry::RefId;
+use slicefs_cli::content;
+use slicefs_cli::filesystem::SliceFsFilesystem;
+use slicefs_cli::handlers;
+use slicefs_cli::mount::{start, Started, StartArgs};
+use slicefs_cli::seed::run_seed;
+use slicefs_traits::key::ObjectKey;
+use slicefs_traits::metadata::MetadataStore;
+use tempfile::TempDir;
+
+/// A seeded store with one small file `a.txt`. Returns the folder that
+/// holds it, the store and the ID of its branch `main`.
+fn seeded() -> (TempDir, PathBuf, RefId) {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"hello").unwrap();
+    let store = dir.path().join("store");
+    run_seed(&store, &src, None).unwrap();
+    let main = head(&store).owner;
+    (dir, store, main)
+}
+
+/// The scan of `store`.
+fn scan(store: &Path) -> metadata::segment::StoreState {
+    metadata::segment::scan_store(&store.join("segments")).unwrap()
+}
+
+/// The head of the committed state of `store`.
+fn head(store: &Path) -> metadata::segment::Head {
+    scan(store).head.expect("a committed head")
+}
+
+/// `slicefs <args>`.
+fn slicefs(args: &[&std::ffi::OsStr]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_slicefs")).args(args).output().expect("run slicefs")
+}
+
+/// `slicefs root <sub> <store> <extra...>`.
+fn root(sub: &str, store: &Path, extra: &[&str]) -> Output {
+    let mut args: Vec<&std::ffi::OsStr> = vec!["root".as_ref(), sub.as_ref(), store.as_os_str()];
+    args.extend(extra.iter().map(|a| -> &std::ffi::OsStr { a.as_ref() }));
+    slicefs(&args)
+}
+
+/// The tree of the commit `commit`, as a read-only metadata store.
+fn tree_of(cs: &Arc<chunk_store::ChunkStore>, store: &Path, commit: &ObjectKey) -> metadata::store::DictMetadataStore {
+    let mut io = metadata::store_io::NodeReader(Arc::clone(cs));
+    let tree = metadata::commit::read_commit(&mut io, commit).unwrap_or_else(|e| panic!("commit {}: {e}", commit.to_hex())).tree;
+    let sio = Arc::new(Mutex::new(metadata::store_io::StoreIo::new(store, Arc::clone(cs))));
+    metadata::store::DictMetadataStore::load_from_root(sio, &tree).unwrap()
+}
+
+/// The bytes of the file `name` in the tree of the commit `commit`, read from
+/// disk (`None` when the file or its content is gone).
+fn file_in(store: &Path, commit: &ObjectKey, name: &str) -> Option<Vec<u8>> {
+    let cs = content::open_read_only(store).unwrap();
+    let meta = tree_of(&cs, store, commit);
+    let ino = meta.lookup(1, name).ok()?;
+    let manifest = meta.get_manifest(ino).ok()?;
+    content::get_all(&cs, &manifest[0])
+}
+
+/// The target of the ref `id` in the registry of `store`.
+fn target_of(store: &Path, id: &RefId) -> ObjectKey {
+    scan(store).registry.get(id).expect("the ref is in the registry").target
+}
+
+/// Create `name` in the root directory with `bytes`, through the request
+/// handlers (they log each request).
+fn write_file(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
+    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
+        _ => panic!("create {name}"),
+    };
+    assert!(matches!(handlers::handle_write(fs, fh, 0, bytes), handlers::WriteResult::Ok(_)), "write {name}");
+    assert!(matches!(handlers::handle_release(fs, ino, fh), handlers::EmptyResult::Ok), "release {name}");
+}
+
+/// A crash: sync the write log, then stop with no `shutdown`.
+fn crash(started: Started) {
+    started.fs.meta().flush_wal().unwrap();
+    started.stop();
+}
+
+/// `start` of `store` with `--root root` (`None`: no `--root`). The mount
+/// must start.
+fn start_on(store: &Path, root: Option<&str>) -> Started {
+    let args = StartArgs { root: root.map(str::to_string), ..StartArgs::default() };
+    start(store, &args, None).unwrap_or_else(|e| panic!("start --root {root:?}: {e}"))
+}
+
+/// A crash of a mount of `root` after a write of `name` with `bytes`.
+fn crash_with_write(store: &Path, root: Option<&str>, name: &str, bytes: &[u8]) {
+    let started = start_on(store, root);
+    write_file(&started.fs, name, bytes);
+    crash(started);
+    assert!(!scan(store).log.is_empty(), "the crash leaves a write log");
+}
+
+/// The text of stdout and stderr of a command that must succeed.
+fn ok(out: &Output) -> (String, String) {
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+    assert!(out.status.success(), "the command failed: {stderr}");
+    (stdout, stderr)
+}
+
+/// The `Replayed` line of `stderr` (the replay also logs its syncs there).
+fn replayed_line(stderr: &str) -> &str {
+    stderr.lines().find(|l| l.starts_with("Replayed ")).unwrap_or_else(|| panic!("no Replayed line: {stderr}"))
+}
+
+/// True when `line` is one commit hash: 66 hex digits.
+fn is_hash(line: &str) -> bool {
+    line.len() == 66 && line.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// ROOT-06 SC2, tracer: a crash left a write log of `main`. `root commit
+/// <store> main -m replayed` replays it onto `main`, commits it with the
+/// message, and prints the hash of that commit, which holds the writes. The
+/// `Replayed` line goes to stderr.
+#[test]
+fn offline_commit_replays_the_log_of_the_ref_then_commits() {
+    let (_dir, store, main) = seeded();
+    crash_with_write(&store, None, "crash.txt", b"written before the crash");
+
+    let (stdout, stderr) = ok(&root("commit", &store, &["main", "-m", "replayed"]));
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "one line on stdout: {stdout:?}");
+    assert!(is_hash(lines[0]), "66 hex digits: {stdout:?}");
+    let state = scan(&store);
+    let tip = state.head.unwrap();
+    assert_eq!(lines[0], tip.commit.to_hex(), "the printed hash is the head commit");
+    assert_eq!(lines[0], target_of(&store, &main).to_hex(), "and the target of main");
+    assert!(state.log.is_empty(), "the log was replayed and committed");
+    assert_eq!(file_in(&store, &tip.commit, "crash.txt").as_deref(), Some(&b"written before the crash"[..]));
+
+    let (log, _) = ok(&root("log", &store, &["main"]));
+    assert!(log.lines().next().unwrap().ends_with("  replayed"), "the message is stored: {log}");
+    assert!(replayed_line(&stderr).contains(&format!("from the write log of ref {main}")), "{stderr}");
+    assert!(!stdout.contains("Replayed"), "{stdout}");
+}
+
+/// Every file under `store` (path relative to the store, and size), sorted:
+/// a command that writes nothing leaves it the same.
+fn store_listing(store: &Path) -> Vec<(String, u64)> {
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, u64)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            let rel = p.strip_prefix(base).unwrap().to_string_lossy().into_owned();
+            if p.is_dir() {
+                out.push((format!("{rel}/"), 0));
+                walk(&p, base, out);
+            } else {
+                out.push((rel, std::fs::metadata(&p).unwrap().len()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(store, store, &mut out);
+    out.sort();
+    out
+}
+
+/// The names and sizes of the segment files of `store`.
+fn segment_listing(store: &Path) -> Vec<(String, u64)> {
+    common::segment_paths(store)
+        .into_iter()
+        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
+        .collect()
+}
+
+/// `root clone <store> <source> [--kind tag] --name <name>`: the new ID.
+fn clone_ref(store: &Path, source: &str, name: &str, kind: Option<&str>) -> RefId {
+    let mut extra = vec![source, "--name", name];
+    if let Some(kind) = kind {
+        extra.extend(["--kind", kind]);
+    }
+    let (stdout, _) = ok(&root("clone", store, &extra));
+    RefId::parse(stdout.trim_end()).expect("a ref ID")
+}
+
+/// The text of stderr of a command that must fail with exit code 1.
+fn refused(out: &Output) -> String {
+    assert_eq!(out.status.code(), Some(1), "the command must be refused: {}", String::from_utf8_lossy(&out.stdout));
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The first line of `root log <store> <sel>`.
+fn last_log_line(store: &Path, sel: &str) -> String {
+    let (log, _) = ok(&root("log", store, &[sel]));
+    log.lines().next().expect("a log line").to_owned()
+}
+
+/// ROOT-06 SC1 (research F3): with no write log and no ended ref, the
+/// command prints the target of the ref and does not open the store for
+/// writing: no file of the store changes, also with `-m`, which is then not
+/// stored, and a note says so.
+#[test]
+fn offline_commit_with_nothing_to_do_writes_nothing() {
+    let (_dir, store, main) = seeded();
+    let target = target_of(&store, &main).to_hex();
+    let (segments, files) = (segment_listing(&store), store_listing(&store));
+
+    let (stdout, _) = ok(&root("commit", &store, &["main"]));
+    assert_eq!(stdout, format!("{target}\n"));
+    let (stdout, stderr) = ok(&root("commit", &store, &["main", "-m", "note"]));
+    assert_eq!(stdout, format!("{target}\n"), "the same hash");
+    assert!(stderr.contains(&format!("note: ref {main} has no change since commit {target}; the message is not stored")), "{stderr}");
+
+    assert_eq!(segment_listing(&store), segments, "no segment was written");
+    assert_eq!(store_listing(&store), files, "no file of the store changed");
+    assert!(!ok(&root("log", &store, &["main"])).0.contains("note"), "no commit carries the message");
+}
+
+/// ROOT-06, CONTEXT [root commit target]: without `<ref>` the command
+/// commits the default branch. A store with no default branch is refused,
+/// and nothing is written.
+#[test]
+fn commit_without_a_ref_takes_the_default_branch() {
+    let (_dir, store, _main) = seeded();
+    let dev = clone_ref(&store, "main", "dev", None);
+    ok(&root("set", &store, &["dev", "default"]));
+    crash_with_write(&store, Some("dev"), "d.txt", b"on dev");
+
+    let (stdout, _) = ok(&root("commit", &store, &[]));
+    let tip = target_of(&store, &dev);
+    assert_eq!(stdout, format!("{}\n", tip.to_hex()), "the default branch dev was committed");
+    assert_eq!(file_in(&store, &tip, "d.txt").as_deref(), Some(&b"on dev"[..]));
+
+    ok(&root("unset", &store, &["dev", "default"]));
+    let files = store_listing(&store);
+    let err = refused(&root("commit", &store, &[]));
+    assert!(err.contains(&format!("the store has no default branch; give the ref: slicefs root commit {} <ref>", store.display())), "{err}");
+    assert_eq!(store_listing(&store), files, "a refused command writes nothing");
+}
+
+/// CONTEXT [root commit kinds]: a tag and a pin name a fixed commit; each is
+/// refused, and nothing is written.
+#[test]
+fn commit_refuses_a_tag_and_a_pin() {
+    let (_dir, store, _main) = seeded();
+    let tag = clone_ref(&store, "main", "t1", Some("tag"));
+    let (stdout, _) = ok(&slicefs(&["pin".as_ref(), "add".as_ref(), store.as_os_str(), "--ref".as_ref(), "main".as_ref(), "--name".as_ref(), "p1".as_ref()]));
+    let pin = RefId::parse(stdout.trim_end()).expect("a pin ID");
+    for (sel, id, kind) in [("t1", tag, "tag"), ("p1", pin, "pin")] {
+        let files = store_listing(&store);
+        let err = refused(&root("commit", &store, &[sel, "-m", "x"]));
+        assert!(
+            err.contains(&format!("ref {id} is a {kind}: a tag or a pin names a fixed commit and takes no commit; commit a branch or a temporary branch")),
+            "{err}"
+        );
+        assert_eq!(store_listing(&store), files, "a refused command writes nothing");
+    }
+}
+
+/// T-35-01: a message over the limit is refused before any write: the crash
+/// log stays and no file changes. An empty message commits with no message.
+#[test]
+fn a_message_over_the_limit_is_refused_before_any_write() {
+    let (_dir, store, _main) = seeded();
+    crash_with_write(&store, None, "crash.txt", b"kept in the log");
+    let files = store_listing(&store);
+
+    let long = "x".repeat(metadata::commit::MAX_MESSAGE + 1);
+    let err = refused(&root("commit", &store, &["main", "-m", &long]));
+    assert!(err.contains("the message is 65537 bytes; a commit message is at most 65536 bytes"), "{err}");
+    assert!(!scan(&store).log.is_empty(), "the log is still there");
+    assert_eq!(store_listing(&store), files, "a refused command writes nothing");
+
+    ok(&root("commit", &store, &["main", "-m", ""]));
+    assert!(scan(&store).log.is_empty());
+    assert!(last_log_line(&store, "main").ends_with("  -"), "an empty message is no message");
+}
+
+/// CONTEXT [Research F5], T-35-02: a crash log of `dev` is replayed onto
+/// `dev` and committed with no message; `main` has no change, so its target
+/// is printed and `-m` is not stored. Notes say both.
+#[test]
+fn offline_commit_of_another_ref_replays_its_owner_first() {
+    let (_dir, store, main) = seeded();
+    let dev = clone_ref(&store, "main", "dev", None);
+    crash_with_write(&store, Some("dev"), "d.txt", b"on dev");
+    let (main_before, dev_before) = (target_of(&store, &main), target_of(&store, &dev));
+
+    let (stdout, stderr) = ok(&root("commit", &store, &["main", "-m", "m1"]));
+    assert_eq!(stdout, format!("{}\n", main_before.to_hex()), "main did not change");
+    assert_eq!(target_of(&store, &main), main_before);
+    let dev_after = target_of(&store, &dev);
+    assert_ne!(dev_after, dev_before, "dev moved to the replay commit");
+    assert_eq!(file_in(&store, &dev_after, "d.txt").as_deref(), Some(&b"on dev"[..]));
+    assert!(!last_log_line(&store, "dev").contains("m1"), "the replay commit of dev has no message");
+    assert!(!last_log_line(&store, "main").contains("m1"));
+
+    assert!(replayed_line(&stderr).contains(&format!("from the write log of ref {dev}")), "{stderr}");
+    assert!(stderr.contains(&format!("note: the write log of ref {dev} was replayed and committed with no message")), "{stderr}");
+    assert!(
+        stderr.contains(&format!("note: ref {main} has no change since commit {}; the message is not stored", main_before.to_hex())),
+        "{stderr}"
+    );
+}
+
+/// Research F15: with `--json`, stdout is one JSON line also after a replay;
+/// the `Replayed` line is on stderr.
+#[test]
+fn commit_json_stays_one_line_after_a_replay() {
+    let (_dir, store, main) = seeded();
+    crash_with_write(&store, None, "crash.txt", b"json");
+
+    let (stdout, stderr) = ok(&slicefs(&["--json".as_ref(), "root".as_ref(), "commit".as_ref(), store.as_os_str()]));
+    assert_eq!(stdout.lines().count(), 1, "{stdout:?}");
+    let j: serde_json::Value = serde_json::from_str(&stdout).expect("one JSON object");
+    assert_eq!(j["ref"], main.to_string());
+    assert_eq!(j["commit"], target_of(&store, &main).to_hex());
+    assert_eq!(j["new"], true);
+    assert!(j["tag"].is_null(), "{j}");
+    assert!(!stdout.contains("Replayed"));
+    replayed_line(&stderr);
+}
+
+/// Put `entry` in the registry of `store` the way a mount does, commit and
+/// close.
+fn plant(store: &Path, entry: metadata::registry::RefEntry) {
+    let next = common::segment_paths(store)
+        .iter()
+        .filter_map(|p| p.file_name()?.to_str()?.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
+    let mut meta = common::load_attached(store, io.clone());
+    meta.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, store, next).unwrap());
+    let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+    fs.meta().put_ref(entry).unwrap();
+    fs.meta().commit().unwrap();
+    fs.meta().shutdown_wal().unwrap();
+    fs.content().close().unwrap();
+}
+
+/// The carried rule "the expiry pass runs at the start of each changing
+/// command": `root commit` runs it when a ref has ended (with no ended ref
+/// it writes nothing, see `offline_commit_with_nothing_to_do_writes_nothing`).
+#[test]
+fn commit_runs_the_expiry_pass_only_for_an_ended_ref() {
+    let (_dir, store, main) = seeded();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let id = RefId::new_v7(now * 1000, [7; 10]);
+    let props = [("name", "old"), ("expires", "1")].into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+    plant(
+        &store,
+        metadata::registry::RefEntry { id, kind: metadata::registry::RefKind::Pin, target: target_of(&store, &main), created_at: now, parent: None, props },
+    );
+
+    let (stdout, stderr) = ok(&root("commit", &store, &["main"]));
+    assert_eq!(stdout, format!("{}\n", target_of(&store, &main).to_hex()));
+    assert!(stderr.contains(&format!("removed expired ref {id}")), "{stderr}");
+    assert!(scan(&store).registry.get(&id).is_none(), "the ended pin is gone");
+    let (pins, _) = ok(&slicefs(&["--json".as_ref(), "pin".as_ref(), "list".as_ref(), store.as_os_str()]));
+    let j: serde_json::Value = serde_json::from_str(&pins).unwrap();
+    assert_eq!(j["refs"].as_array().unwrap().len(), 0, "{j}");
+}

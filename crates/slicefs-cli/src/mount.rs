@@ -776,8 +776,11 @@ pub fn start(
                     zstd_level: args.zstd_level,
                     dirty: &args.dirty,
                     header: opened.header.as_ref(),
+                    message: None,
                 };
-                crate::mount_target::recover_pending_log(store_path, &locks.store, &state, &opts)?;
+                if let Some(recovered) = crate::mount_target::recover_pending_log(store_path, &locks.store, &state, &opts)? {
+                    println!("{}", recovered.line);
+                }
                 hash = None;
                 state = scan_for_mount(store_path)?;
             }
