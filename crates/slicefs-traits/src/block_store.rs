@@ -61,3 +61,15 @@ pub trait BlockStore: Send + Sync {
     /// a block that does not exist is not an error.
     fn delete(&self, hash: &ChunkHash) -> Result<(), CasError>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CAS-05: a block store checks the bytes of each read unless it is
+    /// told not to.
+    #[test]
+    fn verify_on_read_is_on_by_default() {
+        assert!(BlockStoreConfig::default().verify_on_read);
+    }
+}

@@ -64,6 +64,22 @@ mod tests {
         (dir, io)
     }
 
+    /// A node whose length is not a whole number of keys is not a manifest;
+    /// a key with no node is a read error. Both are errors, not a list.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+    fn test_a_bad_or_missing_manifest_is_an_error() {
+        use crate::store_io::NodeWrite;
+        let (_dir, mut io) = make_io();
+        let odd = (&mut io).put_node(&[7u8; KEY_BYTES + 1]);
+        match load_manifest(&mut io, &odd) {
+            Err(MetaError::Corrupted(m)) => assert!(m.contains(&format!("multiple of {KEY_BYTES} bytes")), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        let missing = ObjectKey::new(0x1e, [9; 32]);
+        assert!(load_manifest(&mut io, &missing).is_err());
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
     fn test_empty_manifest_round_trip() {
