@@ -1345,6 +1345,37 @@ and writes nothing:
 <store> is mounted read-only (ref <id>, a <kind>); a read-only mount changes no ref; unmount it, then run the command again
 ```
 
+### How long a request waits
+
+The request thread of the mount (`slicefs-ctl`) is not the GC thread, so no
+request waits for a whole GC. The thread runs the requests one at a time, in
+the order of their IDs (a UUIDv7 ID sorts by time). So a request also waits
+for the requests before it. The server and the command look for files every
+200 ms. These are the other waits:
+
+- `root commit` waits for at most three commits: the commit that the start
+  of a GC makes, one other commit (for example the commit of the commit
+  timer), and its own commit.
+- A change of the refs (`root create`, `root set`, `root unset`, `root
+  clone`, `root delete`, `pin add`, `pin rm`, and the tag of `root commit
+  --snapshot`) waits for at most one commit and one sync of its record.
+  The expiry pass of the command (see "Expiry") adds one such wait for each
+  ended ref that it removes.
+- `pin add <commit>` of a hash that no ref names reads every object of the
+  state of that commit before it writes the pin, with no lock held. It reads
+  that state one time, or two times when a GC runs during the first read. On
+  a large state this takes a long time. During a GC of the mount, the
+  command does not read the state: it stops with the `a GC is running`
+  message (see the errors of `pin add`).
+- `root create` works during a GC (see "root create during a GC").
+- `root delete --gc`: the mount answers the delete first. Then the command
+  asks the GC thread of the mount for a GC, and waits for that GC. When a GC
+  runs at that time, the command waits for it first.
+- `root list` and `pin list` wait for no commit and no GC: the mount
+  copies the refs that it holds in RAM.
+- An unmount waits for the request that runs at that time, then makes its
+  final commit.
+
 ## Expiry
 
 A ref has an end time when it has the property `expires` (Unix seconds).

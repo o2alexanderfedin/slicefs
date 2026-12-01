@@ -69,9 +69,10 @@ pub struct PassReport {
 
 /// Remove each ref of any kind whose `expires` time is `now` or earlier.
 ///
-/// `meta` is the open store of an offline command, of offline `gc`, or of a
-/// writable mount at its start (the mount's own ref is the owner and is
-/// skipped); `store` is its folder (for the lock files). Each removal is its own synced `RefDel` (`del_ref`), done
+/// `meta` is the open store of an offline command, of offline `gc`, of a
+/// writable mount at its start, or of a writable mount whose request server
+/// runs a change (`ctl::change`); the mount's own ref is the owner and is
+/// skipped. `store` is its folder (for the lock files). Each removal is its own synced `RefDel` (`del_ref`), done
 /// while the lock of the ref is held, and the lock file goes with the ref.
 /// The time `now` is noted in the registry, and it becomes durable with the
 /// next commit.
