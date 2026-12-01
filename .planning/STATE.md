@@ -70,7 +70,7 @@ Progress: [█████░░░░░] 50% (0 of 6 phases)
 | Phase 34 P03 | ~3h | 3 tasks | 6 files |
 | Phase 34 P04 | 25min | 2 tasks | 5 files |
 | Phase 34 P05 | ~2h | 3 tasks | 11 files |
-| Phase 34 P06 | 60min | 2 tasks | 9 files |
+| Phase 34 P06 | 42min | 2 tasks | 9 files |
 
 ## Accumulated Context
 

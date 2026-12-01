@@ -88,6 +88,9 @@ status: complete
 | `--commit` without `--temp` accepted | `temp_refusals_write_nothing`: the mount starts |
 | `--commit` with `--root` accepted | `temp_refusals_write_nothing`: the mount starts |
 | `put_ref` refusal ignored in `make_temp_ref` | `temp_refusals_write_nothing`: the text has no `not a commit` |
+| `check_default` skipped for a temp mount | `a_temp_mount_needs_a_default_branch`: the mount starts |
+| A bad hash text gives no temp mount (`None`) | `temp_refusals_write_nothing`: the mount starts |
+| `--temp` without `--commit` accepted | `temp_refusals_write_nothing`: the mount starts |
 
 ## Gates
 
