@@ -696,9 +696,11 @@ impl Error for Gone {}
 
 /// Send `op` to the mount of `store` and wait for the answer, with no time
 /// limit. When the server lock goes free first, the mount ended: the error
-/// names the request file. The same error comes when none of the files of
-/// the request (`.req`, `.running`, `.res`) is there: an unmount and a new
-/// mount start inside one poll, and the new start removed the request.
+/// names the request file. When none of the files of the request (`.req`,
+/// `.running`, `.res`) is there, the error names the request file and the
+/// two causes: an unmount and a new mount start inside one poll (the new
+/// start removed the request), or a reply that the server could not write
+/// (review IN-01). Both errors are [`Gone`].
 /// Ctrl-C ends the client and leaves the request; the next mount start
 /// removes it.
 pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn Error>> {
@@ -716,10 +718,18 @@ pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn
     std::fs::rename(&tmp, &req)?;
     let res = dir.join(format!("{id}.res"));
     let running = dir.join(format!("{id}.running"));
-    let gone = || -> Answer {
+    let ended = || -> Answer {
         Err(Box::new(Gone(format!(
             "the mount of {} ended before it answered request {}; the request may or may not have run; root list shows the refs now",
             store.display(),
+            req.display()
+        ))))
+    };
+    // The mount can still run here (review IN-01): a new mount start, or a
+    // reply that the server could not write (for example on a full disk).
+    let files_gone = || -> Answer {
+        Err(Box::new(Gone(format!(
+            "the files of request {} are gone with no answer: a new mount start removed them, or the mount could not write its reply; the request may or may not have run; root list shows the refs now",
             req.display()
         ))))
     };
@@ -731,13 +741,13 @@ pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn
             if let Some(answer) = take_response(&res, &id)? {
                 return answer;
             }
-            return gone();
+            return ended();
         }
         // The server moves a request from `.req` to `.running` to `.res`,
         // and each step makes the next file before the last one goes. So a
         // look in that order sees one of them while the request lives.
         if !req.exists() && !running.exists() && !res.exists() {
-            return gone();
+            return files_gone();
         }
         std::thread::sleep(POLL);
     }
@@ -1001,7 +1011,8 @@ mod tests {
     /// 35-03 handoff: an unmount and a new mount start inside one poll
     /// remove the request, and the lock of the new server looks live. With
     /// none of the files of its request there, `send` stops with the text
-    /// that names the request file.
+    /// that names the request file and the two causes (review IN-01: a
+    /// failed reply write also leaves no file).
     #[test]
     fn send_stops_when_its_request_is_gone() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1028,9 +1039,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let err = rx.recv_timeout(Duration::from_secs(5)).expect("send stopped").unwrap_err();
-        let prefix = format!("the mount of {} ended before it answered request {}/", store.display(), ctl.display());
+        let prefix = format!("the files of request {}/", ctl.display());
         assert!(err.starts_with(&prefix), "{err}");
-        assert!(err.ends_with(".req; the request may or may not have run; root list shows the refs now"), "{err}");
+        assert!(
+            err.ends_with(".req are gone with no answer: a new mount start removed them, or the mount could not write its reply; the request may or may not have run; root list shows the refs now"),
+            "{err}"
+        );
         drop(lock);
     }
 

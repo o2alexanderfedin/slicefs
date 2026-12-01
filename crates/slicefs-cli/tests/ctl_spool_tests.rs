@@ -244,7 +244,7 @@ fn list_reads_the_store_when_the_mount_ends_first() {
     assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
     assert!(run.stdout.contains("main"), "{}", run.stdout);
     assert!(
-        run.stderr.contains(&format!("note: the mount of {} ended before it answered; the list shows the last committed state of the store", store.display())),
+        run.stderr.contains(&format!("note: the mount of {} gave no answer; the list shows the last committed state of the store", store.display())),
         "{}",
         run.stderr
     );

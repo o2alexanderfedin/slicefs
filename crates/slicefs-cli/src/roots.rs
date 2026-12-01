@@ -151,9 +151,10 @@ pub(crate) fn list_registry(store: &Path) -> Result<Registry, Box<dyn Error>> {
                 }
                 return Ok(registry);
             }
-            // The mount ended first (review IN-05): the store has its state.
+            // The mount ended first, or its reply did not come (reviews
+            // IN-05, IN-01): the store has its committed state.
             Err(e) if e.is::<crate::ctl::Gone>() => {
-                eprintln!("note: the mount of {} ended before it answered; the list shows the last committed state of the store", store.display());
+                eprintln!("note: the mount of {} gave no answer; the list shows the last committed state of the store", store.display());
             }
             Err(e) => return Err(e),
         },

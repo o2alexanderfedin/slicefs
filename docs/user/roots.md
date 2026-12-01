@@ -1331,17 +1331,24 @@ the command stops with this message:
 the mount of <store> ended before it answered request <store>/ctl/<id>.req; the request may or may not have run; root list shows the refs now
 ```
 
-`root list` and `pin list` do not stop in this case. They read the store,
+When none of the files of its request (`<id>.req`, `<id>.running` and
+`<id>.res`) is in `ctl/`, the command stops with this message:
+
+```
+the files of request <store>/ctl/<id>.req are gone with no answer: a new mount start removed them, or the mount could not write its reply; the request may or may not have run; root list shows the refs now
+```
+
+That occurs when an unmount and a new mount start come inside one look (the
+new mount start removed the request), or when the mount could not write its
+reply (for example on a full disk). In the second case the mount still runs,
+and it writes the cause on its stderr.
+
+`root list` and `pin list` do not stop in these cases. They read the store,
 and they print this note on stderr:
 
 ```
-note: the mount of <store> ended before it answered; the list shows the last committed state of the store
+note: the mount of <store> gave no answer; the list shows the last committed state of the store
 ```
-
-The command also stops with this message when none of the files of its
-request (`<id>.req`, `<id>.running` and `<id>.res`) is in `ctl/`. That occurs
-when an unmount and a new mount start come inside one look: the new mount
-start removed the request.
 
 Ctrl-C stops the command, but the request stays, and the mount can still run
 it. The next mount start removes it.
