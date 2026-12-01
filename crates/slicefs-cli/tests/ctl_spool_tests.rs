@@ -358,8 +358,7 @@ fn every_changing_command_on_a_mounted_store_gives_the_interim_text() {
     let (dir, store, _main) = seeded();
     let started = mount(&store);
     let before = segment_listing(&store);
-    let cases: [(&str, &str, &[&str]); 3] = [
-        ("root", "delete", &["main"]),
+    let cases: [(&str, &str, &[&str]); 2] = [
         ("pin", "add", &["--ref", "main"]),
         ("pin", "rm", &["main"]),
     ];
@@ -939,5 +938,114 @@ fn create_retries_when_a_gc_runs_between_its_puts_and_its_publish() {
     started.fs.meta().test_set_ref_verify_hook(None);
     gc_once(&started);
     assert_whole(&started, &objects_of(&started, &g4), "after a GC");
+    unmount(started);
+}
+
+// ── root delete on a mounted store (35-07) ────────────────────────────────────
+
+/// The ID of a new clone of `main` named `name` (`kind`: `branch` or `tag`).
+fn clone_of_main(dir: &Path, store: &Path, name: &str, kind: &str) -> RefId {
+    printed_id(&command(dir, &format!("clone-{name}"), false, "root", "clone", store, &["main", "--kind", kind, "--name", name]))
+}
+
+/// The outputs of `root delete` of two clones of `main` (`c` in text, `c2`
+/// in JSON) on `store`, with the IDs and the hash masked. On a mounted
+/// store, `started` is the mount: each delete is then checked in the
+/// registry of the mount and on the lock file of the ref.
+fn delete_outputs(dir: &Path, store: &Path, started: Option<&Started>) -> Vec<String> {
+    let c = clone_of_main(dir, store, "c", "branch");
+    let c2 = clone_of_main(dir, store, "c2", "branch");
+    let registry = match started {
+        Some(started) => started.fs.meta().registry(),
+        None => metadata::segment::scan_store(&store.join("segments")).unwrap().registry,
+    };
+    let hash = registry.get(&c).unwrap().target.to_hex();
+    let mask = |s: &str, id: &RefId| s.replace(&id.to_string(), "<id>").replace(&hash, "<hash>");
+    let run = command(dir, "delete-c", false, "root", "delete", store, &["c"]);
+    let text = mask(&ok_masked(&run, &[]), &c);
+    let run = command(dir, "delete-c2", true, "root", "delete", store, &["c2"]);
+    let json = mask(&ok_masked(&run, &[]), &c2);
+    if let Some(started) = started {
+        let registry = started.fs.meta().registry();
+        assert!(registry.get(&c).is_none() && registry.get(&c2).is_none(), "the mount removed both refs");
+        for id in [c, c2] {
+            assert!(!RootLock::path(store, &id).exists(), "the lock file of {id} is gone");
+        }
+    }
+    vec![text, json]
+}
+
+/// SC3: on a mounted store `root delete` goes to the mount, and its output
+/// is the output of the offline command (the ID and the hash masked; the
+/// JSON with `gc` null).
+#[test]
+fn delete_on_a_mounted_store_goes_to_the_mount() {
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+    let online = delete_outputs(dir.path(), &store, Some(&started));
+    assert_eq!(online[0], "deleted <id> (c); last commit <hash>\n");
+    assert_eq!(online[1], "{\"deleted\":\"<id>\",\"last_commit\":\"<hash>\",\"gc\":null}\n");
+    assert_eq!(spool_files(&store), Vec::<String>::new(), "no spool file stays");
+    unmount(started);
+
+    let (dir2, store2, _main2) = seeded();
+    assert_eq!(delete_outputs(dir2.path(), &store2, None), online, "the same output offline");
+}
+
+/// CONTEXT [Delete online], T-35-29: the mounted ref is refused by its ID,
+/// also with `--force`, and nothing changes.
+#[test]
+fn delete_of_the_mounted_ref_is_refused_also_with_force() {
+    let (dir, store, _main) = seeded();
+    let dev = clone_of_main(dir.path(), &store, "dev", "branch");
+    let started = mount_ref(&store, "dev");
+    let before = segment_listing(&store);
+    let registry = started.fs.meta().registry();
+    for (tag, extra) in [("delete", &["dev"][..]), ("delete-force", &["dev", "--force"][..])] {
+        let run = command(dir.path(), tag, false, "root", "delete", &store, extra);
+        assert!(refused(&run).contains(&format!("ref {dev} is mounted; unmount it first")), "{tag}: {}", run.stderr);
+    }
+    assert_eq!(segment_listing(&store), before, "nothing was written");
+    assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
+    unmount(started);
+}
+
+/// Research F9: `root delete --gc` on a mounted store deletes in the mount,
+/// then asks the GC thread of the mount for a GC and prints its outcome.
+#[test]
+fn delete_with_gc_on_a_mounted_store_asks_the_mount() {
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+    let c = clone_of_main(dir.path(), &store, "c", "branch");
+    let run = command(dir.path(), "delete-gc", false, "root", "delete", &store, &["c", "--gc"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let lines: Vec<&str> = run.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", run.stdout);
+    assert!(lines[0].starts_with(&format!("deleted {c} (c); last commit ")), "{}", run.stdout);
+    assert!(lines[1].starts_with("GC: ok"), "{}", run.stdout);
+    assert!(started.fs.meta().registry().get(&c).is_none(), "the mount removed the ref");
+
+    let c2 = clone_of_main(dir.path(), &store, "c2", "branch");
+    let run = command(dir.path(), "delete-gc-json", true, "root", "delete", &store, &["c2", "--gc"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let v: serde_json::Value = serde_json::from_str(&run.stdout).unwrap_or_else(|e| panic!("{e}: {}", run.stdout));
+    assert_eq!(v["deleted"], c2.to_string());
+    assert!(v["gc"].as_str().is_some_and(|g| g.starts_with("ok")), "{}", run.stdout);
+    unmount(started);
+}
+
+/// LIVE-02: a tag mount refuses `root delete` with the read-only text, also
+/// with `--force`, and writes nothing.
+#[test]
+fn delete_on_a_tag_mount_is_refused() {
+    let (dir, store, _main) = seeded();
+    let v1 = clone_of_main(dir.path(), &store, "v1", "tag");
+    let started = mount_ref(&store, "v1");
+    let before = segment_listing(&store);
+    let registry = started.fs.meta().registry();
+    let run = command(dir.path(), "delete", false, "root", "delete", &store, &["main", "--force"]);
+    assert!(refused(&run).contains(&read_only_text(&store, &v1)), "{}", run.stderr);
+    assert_eq!(segment_listing(&store), before, "nothing was written");
+    assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
     unmount(started);
 }

@@ -529,8 +529,8 @@ no ref matches "nosuchref"
 `root set`, `root unset`, `root clone`, `root delete`, `pin add` and `pin
 rm` change the store. When another command holds the store, they stop as
 `root create` does. On a mounted store, the mount runs `root create`, `root
-set`, `root unset` and `root clone`, and the other commands stop with the
-message in the section on a mounted store.
+set`, `root unset`, `root clone` and `root delete`, and the other commands
+stop with the message in the section on a mounted store.
 They commit only when the write log is empty, as `root create` does. `root
 log` and `pin list` change nothing and have no such limit.
 
@@ -704,7 +704,7 @@ With `--json`, the command prints `{"id": ..., "target": ...}`.
 
 Deletes one ref and prints its last commit. The command frees no object. The
 next GC frees the objects that no other ref holds. With `--gc`, the command
-runs a GC on the store after the delete.
+runs a GC after the delete.
 
 On success, the command prints one line:
 
@@ -723,6 +723,7 @@ The command stops and deletes nothing in these cases (see
 | Case | Message |
 |---|---|
 | A mount holds the lock of the ref | `ref <id> is mounted; unmount it first` |
+| On a mounted store: the ref is the mounted ref, also with `--force` | `ref <id> is mounted; unmount it first` |
 | The ref is the default branch | `ref <id> is the default branch; add --force to delete it` |
 | The ref is the only branch | `ref <id> is the last branch; add --force to delete it` |
 | Both | `ref <id> is the default branch and the last branch; add --force to delete it` |
@@ -731,25 +732,53 @@ The command stops and deletes nothing in these cases (see
 
 A tag, a pin and a temp ref are never the last branch. `--force` removes the
 three refusals about the default branch and the last branch. The other
-refusals stay.
+refusals stay. The two refusals about a write log come only from the
+command on a store that no mount holds: on a mounted store, the write log is
+the live log of the mount.
 
-A writable mount holds the lock of its ref for its whole life, so the check
-for a held lock sees it. A mount also holds the store lock, and the command
-checks that lock first. So a command on a mounted store stops with the
-message in the section on a mounted store. The check of the ref lock is a
-second check. A read-only mount holds the ref lock only when the lock file
-exists (see the section on `root list`).
+The command checks the lock of the ref before it changes anything, and it
+takes that lock for the delete. A writable mount holds the lock of its ref
+for its whole life. A read-only mount holds the ref lock only when the lock
+file exists (see the section on `root list`).
 
-The owner branch is the branch that the head of the store belongs to. When
-you delete it, the command first commits the head with no owner branch. The
-head commit does not change. Then it removes the ref. The delete of the
-default branch removes the `default` property first, then the ref. The
-command makes each step durable before the next step. A crash between two
-steps leaves a store that `root list` reads. If the store has no default
-branch then, `root set <store> <ref> default` repairs it.
+### root delete on a mounted store
+
+On a mounted store, the mount runs the command (see the section on a mounted
+store). The output is the same. The mount refuses the mounted ref with `ref
+<id> is mounted; unmount it first`, also with `--force`: it compares the ID
+of the ref with the ID of the mounted ref first, and it also checks the lock
+of the ref. A tag or a pin mount refuses the command (see the section on a
+mounted store).
+
+With `--gc` on a mounted store, the mount runs only the delete. Then the
+command asks the GC thread of the mount for a GC (as `slicefs gc` does on a
+mounted store) and waits for the end of that GC. The second line is:
+
+```
+GC: <outcome>
+```
+
+`<outcome>` is the outcome line of the GC of the mount. It starts with `ok`.
+With `--json`, the value of `gc` is that outcome line. When the outcome does
+not start with `ok`, or the request to the GC thread fails, the command
+stops with the message below. `<reason>` is that outcome or the error of the
+request. The ref is gone.
+
+### The owner branch and the default branch
+
+The owner branch is the branch that the head of the store belongs to. On a
+store that no mount holds, when you delete it, the command first commits the
+head with no owner branch. The head commit does not change. Then it removes
+the ref. On a mounted store, the owner branch is the mounted ref, and the
+mount refuses it. The delete of the default branch removes the `default`
+property first, then the ref. The command makes each step durable before the
+next step. A crash between two steps leaves a store that `root list` reads.
+If the store has no default branch then, `root set <store> <ref> default`
+repairs it.
 
 After a delete of the default branch, the store has no default branch. A mount
-of it is refused until you set one (see the next section).
+of it is refused until you set one (see the section on a store with no
+default branch).
 
 A clone keeps its data when the ref that it was made from is deleted. The GC
 keeps the objects of every ref that is left.
@@ -760,8 +789,6 @@ says so:
 ```
 deleted <id>; last commit <hash>; but the GC failed: <reason>
 ```
-
-The store must not be mounted.
 
 ## `slicefs root log <store> <ref>`
 
@@ -1294,22 +1321,22 @@ request server. `root list` and `pin list` then read the store.
 ### The commands that run on a mounted store
 
 In this release, `root list`, `pin list`, `root commit`, `root create`, `root
-set`, `root unset` and `root clone` run on a mounted store. A change of the
-refs (`root create`, `root set`, `root unset` and `root clone`) is one synced
-record before the command returns, also under `--wal-strategy no-wal`. Each
-other root and pin command (`root delete`, `pin add` and `pin rm`) stops on a
-mounted store with this message, and writes nothing:
+set`, `root unset`, `root clone` and `root delete` run on a mounted store. A
+change of the refs (`root create`, `root set`, `root unset`, `root clone` and
+`root delete`) is one synced record before the command returns, also under
+`--wal-strategy no-wal`. Each other root and pin command (`pin add` and `pin
+rm`) stops on a mounted store with this message, and writes nothing:
 
 ```
 <store> is mounted, and <command> does not run on a mounted store yet; unmount the store first
 ```
 
-`<command>` is the command, for example `root delete`.
+`<command>` is the command, for example `pin add`.
 
 A tag or a pin mount changes no ref. On such a mount, a command that runs on
 a mounted store and changes a ref (in this release, `root commit
---snapshot`, `root create`, `root set`, `root unset` and `root clone`) stops
-with this message, and writes nothing:
+--snapshot`, `root create`, `root set`, `root unset`, `root clone` and `root
+delete`) stops with this message, and writes nothing:
 
 ```
 <store> is mounted read-only (ref <id>, a <kind>); a read-only mount changes no ref; unmount it, then run the command again
@@ -1485,9 +1512,9 @@ records too, and the next commit of the mount saves them.
 ## Space and GC
 
 A command that deletes a ref (`root delete`, `pin rm`, the expiry pass) frees
-no object. The next GC frees them. `root delete --gc` runs an offline GC right
-after the delete. A GC frees an object only when no ref and no head commit holds
-it.
+no object. The next GC frees them. `root delete --gc` runs a GC right after
+the delete: an offline GC, or on a mounted store the GC of the mount. A GC
+frees an object only when no ref and no head commit holds it.
 
 A pin keeps all files of its commit through every GC, also when the branch that
 made the commit has new commits.
