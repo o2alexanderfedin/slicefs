@@ -156,7 +156,7 @@ pub(crate) struct Response {
 /// frees the lock.
 pub(crate) struct Prepared {
     /// `None` on a file system with no `flock` (F4).
-    lock: Option<File>,
+    lock: Option<header::Flock>,
 }
 
 /// The first part of a server start: `ctl/` with mode 0700, every file in
@@ -186,10 +186,10 @@ pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
             Err(e) => return Err(format!("cannot remove {}: {e}", path.display()).into()),
         }
     }
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(SERVER_LOCK))?;
+    let file = header::Flock(OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(SERVER_LOCK))?);
     let t = Instant::now();
     loop {
-        match file.try_lock() {
+        match file.0.try_lock() {
             Ok(()) => return Ok(Prepared { lock: Some(file) }),
             Err(std::fs::TryLockError::WouldBlock) if t.elapsed() < LOCK_RETRY => std::thread::sleep(LOCK_STEP),
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -544,8 +544,8 @@ pub(crate) fn mode(store: &Path) -> Result<Mode, Box<dyn Error>> {
 /// True when a server holds `ctl/server.lock` of `store` now. Opens the
 /// existing file only and never makes it; one shared try, no retry.
 pub(crate) fn server_live(store: &Path) -> bool {
-    let Ok(file) = File::open(store.join(CTL_DIR).join(SERVER_LOCK)) else { return false };
-    matches!(file.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))
+    let Ok(file) = File::open(store.join(CTL_DIR).join(SERVER_LOCK)).map(header::Flock) else { return false };
+    matches!(file.0.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 /// Send `op` to the mount of `store` and wait for the answer, with no time
@@ -820,6 +820,22 @@ mod tests {
         assert!(err.starts_with(&prefix), "{err}");
         assert!(err.ends_with(".req; the request may or may not have run; root list shows the refs now"), "{err}");
         drop(lock);
+    }
+
+    /// A copy of the handle of the server lock (a child process that
+    /// another thread starts holds one until its exec ends) does not keep
+    /// the lock after the drop: the next server start takes it at once.
+    #[test]
+    fn a_copy_of_the_handle_does_not_keep_the_server_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let prepared = prepare(tmp.path()).unwrap();
+        let copy = prepared.lock.as_ref().unwrap().0.try_clone().unwrap();
+        drop(prepared);
+        assert!(!server_live(tmp.path()), "no server after the drop");
+        let t = Instant::now();
+        prepare(tmp.path()).expect("the lock is free");
+        assert!(t.elapsed() < Duration::from_millis(100), "no retry: {:?}", t.elapsed());
+        drop(copy);
     }
 
     #[test]

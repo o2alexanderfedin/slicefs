@@ -149,15 +149,27 @@ fn server_lock(store: &Path) -> PathBuf {
     store.join("ctl").join("server.lock")
 }
 
+/// A `flock` that the test holds. The drop unlocks it before the close, as
+/// the locks of the crate do: a child process that another test thread
+/// starts holds a copy of the handle until its exec ends, and a close alone
+/// leaves the lock to that copy.
+struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Take the exclusive flock on `ctl/server.lock`, with a retry of up to
-/// 250 ms (a child process that another test thread starts can hold a copy
-/// of a lock handle for a moment). `None`: another holder keeps it.
-fn take_server_lock(store: &Path) -> Option<File> {
+/// 250 ms (a client probe holds the lock shared for a moment). `None`:
+/// another holder keeps it.
+fn take_server_lock(store: &Path) -> Option<Held> {
     let file = File::open(server_lock(store)).unwrap();
     let t = Instant::now();
     loop {
         match file.try_lock() {
-            Ok(()) => return Some(file),
+            Ok(()) => return Some(Held(file)),
             Err(std::fs::TryLockError::WouldBlock) if t.elapsed() < Duration::from_millis(250) => std::thread::sleep(Duration::from_millis(10)),
             Err(std::fs::TryLockError::WouldBlock) => return None,
             Err(e) => panic!("flock of server.lock: {e:?}"),
