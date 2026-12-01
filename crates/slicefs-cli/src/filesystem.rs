@@ -1920,6 +1920,20 @@ impl SliceFsFilesystem {
         }
     }
 
+    /// True when an open file has bytes that its last stamp did not take: a
+    /// cell that is not retired and not clean ([`Self::is_clean`]: a stream
+    /// with pending writes or with writes since its last flush, or an
+    /// overlay with extents). A write through an open handle does not move
+    /// the change counter of the store (research F3), so `root commit` on a
+    /// mount reads this with `has_uncommitted_changes`. It locks each cell in
+    /// turn and holds no other lock.
+    pub fn has_open_writes(&self) -> bool {
+        self.cells.all().iter().any(|cell| {
+            let g = self.lock_cell(cell);
+            !g.retired && !Self::is_clean(&g.file)
+        })
+    }
+
     /// The empty-file rule of `finalize`: no bytes were written through the
     /// cell `g`. Only set an empty manifest if this is a genuinely new file
     /// (no existing manifest): FUSE-T on macOS may open existing files with

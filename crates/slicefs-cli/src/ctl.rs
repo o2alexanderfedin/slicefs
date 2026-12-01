@@ -45,8 +45,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metadata::registry::RefId;
 use serde::{Deserialize, Serialize};
+use slicefs_traits::key::ObjectKey;
 
 use crate::commit_timer;
+use crate::expiry;
 use crate::filesystem::SliceFsFilesystem;
 use crate::header::{self, StoreLock, Want};
 use crate::stop::StopSignal;
@@ -213,10 +215,37 @@ fn handle(fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String
 /// shutdown (F2): the final commit of the unmount holds the writes.
 const ENDING: &str = "the mount is ending; its final commit holds the writes; run root list after the unmount to see the commit";
 
-/// `root commit` on the mount (ROOT-06, CONTEXT [Online commit]). The
-/// mounted ref is committed with the commit of the commit timer and the
-/// unmount ([`commit_timer::commit_now`]), and the reply comes after the
-/// sync. Another ref has no uncommitted state: the reply is its target.
+/// The refusal of a change on a tag or a pin mount (CONTEXT [Read-only
+/// mount]): it names the mounted ref and its kind.
+pub(crate) fn read_only_refusal(fs: &SliceFsFilesystem, store: &Path) -> Box<dyn Error> {
+    let owner = fs.meta().owner();
+    let registry = fs.meta().registry();
+    let kind = registry.get(&owner).map_or("ref", |e| e.kind.name());
+    format!(
+        "{} is mounted read-only (ref {owner}, a {kind}); a read-only mount changes no ref; unmount it, then run the command again",
+        store.display()
+    )
+    .into()
+}
+
+/// `root commit` on the mount (ROOT-06, CONTEXT [Online commit]). Every
+/// refusal comes before any write:
+///
+/// 1. the length of `message` and the name rules of `name`, again (the
+///    server trusts no client);
+/// 2. the ref: `sel`, or the mounted ref;
+/// 3. the kind: a branch or a temporary branch;
+/// 4. `snapshot` on a tag or a pin mount: the read-only refusal;
+/// 5. on a writable mount, with `snapshot` or when a ref has ended: the
+///    expiry pass, with its notes in `notes` (they go with the reply and
+///    with an error, research F10);
+/// 6. the mounted ref on a writable mount: with no change (no uncommitted
+///    change and no open file with a write since its last stamp, research
+///    F3), its target and no write; else the commit of the commit timer and
+///    the unmount ([`commit_timer::commit_now`]), which returns after the
+///    sync. Another ref, or a read-only mount: the target, no write;
+/// 7. `snapshot`: the tag at the commit of step 6, in the same request
+///    (research F5).
 fn commit(
     fs: &SliceFsFilesystem,
     store: &Path,
@@ -224,16 +253,12 @@ fn commit(
     message: Option<String>,
     snapshot: bool,
     name: Option<&str>,
-    _notes: &mut Vec<String>,
+    notes: &mut Vec<String>,
 ) -> Result<Reply, Box<dyn Error>> {
-    // The server trusts no client: the length check again.
     crate::roots::check_commit_args(message.as_deref(), name)?;
-    if snapshot {
-        return Err(not_online_yet(store, "root commit --snapshot"));
-    }
     let message = message.filter(|m| !m.is_empty());
-    let registry = fs.meta().registry();
     let owner = fs.meta().owner();
+    let registry = fs.meta().registry();
     let entry = match sel {
         Some(sel) => registry.resolve(sel, |_| true)?,
         None => registry
@@ -242,14 +267,29 @@ fn commit(
     };
     crate::roots::committable(entry)?;
     let id = entry.id;
-    let reply = |commit: String, new: bool| Reply::Committed { r#ref: id.to_string(), commit, new, tag: None };
-    if id == owner && !fs.is_read_only() {
-        return match commit_timer::commit_now(fs, &fs.commit_gate(), message).map_err(|e| format!("commit failed: {e}"))? {
-            None => Err(ENDING.into()),
-            Some(o) => Ok(reply(o.commit.to_hex(), o.new)),
-        };
+    let writable = !fs.is_read_only();
+    if snapshot && !writable {
+        return Err(read_only_refusal(fs, store));
     }
-    Ok(reply(entry.target.to_hex(), false))
+    let now = crate::roots::Now::read();
+    if writable && (snapshot || expiry::has_ended_ref(&registry, Some(owner), now.secs)) {
+        let pass = expiry::run_pass(fs.meta(), store, now.secs);
+        notes.extend_from_slice(expiry::notes(&pass));
+        pass.map_err(|failed| failed.error)?;
+    }
+    let target = || -> Result<ObjectKey, Box<dyn Error>> {
+        Ok(fs.meta().registry().get(&id).ok_or_else(|| crate::roots::ended_text(&id))?.target)
+    };
+    let (commit, new) = if id == owner && writable && (fs.meta().has_uncommitted_changes() || fs.has_open_writes()) {
+        match commit_timer::commit_now(fs, &fs.commit_gate(), message).map_err(|e| format!("commit failed: {e}"))? {
+            None => return Err(ENDING.into()),
+            Some(o) => (o.commit, o.new),
+        }
+    } else {
+        (target()?, false)
+    };
+    let tag = if snapshot { Some(crate::roots::snapshot_tag(fs.meta(), commit, name, now)?.to_string()) } else { None };
+    Ok(Reply::Committed { r#ref: id.to_string(), commit: commit.to_hex(), new, tag })
 }
 
 /// The ID of a spool name `<id>.req`: only an ID that `RefId` parses and
