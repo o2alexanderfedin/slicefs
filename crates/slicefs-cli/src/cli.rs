@@ -11,6 +11,8 @@
 //!   object damages
 //! - `root`     — `root list` shows the refs of a store (branches, tags,
 //!   pins); `root create` makes a branch at an empty commit
+//! - `pin`      — `pin add`, `pin list` and `pin rm` keep a commit alive
+//!   through GC
 
 use std::path::PathBuf;
 
@@ -261,6 +263,15 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: RootCmd,
     },
+
+    /// Pins keep a commit alive through GC.
+    ///
+    /// `pin list` reads a store that a mount holds. `pin add` and `pin rm`
+    /// change the store, so the store must not be mounted.
+    Pin {
+        #[command(subcommand)]
+        cmd: PinCmd,
+    },
 }
 
 /// The kind of ref that `--kind` selects.
@@ -412,6 +423,61 @@ pub enum RootCmd {
         /// The ref: a full ID, a name, or an ID prefix of at least 6 hex
         /// digits.
         #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: String,
+    },
+}
+
+/// The `slicefs pin` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum PinCmd {
+    /// Pin a commit and print the ID of the pin.
+    ///
+    /// Give a full commit hash (66 hex digits) or `--ref`, the ref whose
+    /// commit is pinned. A hash is checked: the commit and all that it holds
+    /// must be in the store. `--ttl` sets the end time of the pin. The store
+    /// must not be mounted.
+    Add {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The full hash of the commit (66 hex digits). An object hash never
+        /// takes a prefix.
+        #[arg(value_name = "COMMIT", required_unless_present = "from_ref", conflicts_with = "from_ref")]
+        hash: Option<String>,
+        /// Pin the commit that this ref has now (a full ID, a name, or an ID
+        /// prefix of at least 6 hex digits).
+        #[arg(long = "ref", value_name = "REF", allow_hyphen_values = true)]
+        from_ref: Option<String>,
+        /// A name for the pin (not empty, no leading `-`, no control
+        /// character, at most 255 bytes, not the text of an ID).
+        #[arg(long, allow_hyphen_values = true)]
+        name: Option<String>,
+        /// How long the pin lasts: a number and one unit of s, m, h, d or w
+        /// (for example 30m, 24h, 7d), at most 3650 days. It is stored as an
+        /// end time.
+        #[arg(long, value_name = "TTL")]
+        ttl: Option<String>,
+    },
+
+    /// List the pins of a store (the same columns as `root list`).
+    ///
+    /// Takes no lock: it runs while a mount holds the store. With `--json`
+    /// it prints one object with `schema`, full IDs and full commit hashes.
+    List {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+    },
+
+    /// Remove a pin and print its commit.
+    ///
+    /// Only a pin is taken: a branch, a tag and a temp ref are refused (use
+    /// `root delete` for those). The command frees no object: the next GC
+    /// does. The store must not be mounted.
+    Rm {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The pin: a full ID, a name, or an ID prefix of at least 6 hex
+        /// digits.
+        #[arg(value_name = "PIN", allow_hyphen_values = true)]
         target: String,
     },
 }
@@ -881,6 +947,40 @@ mod tests {
             _ => panic!("expected Root Log"),
         }
         Cli::try_parse_from(["slicefs", "root", "log", "S"]).expect_err("a ref is required");
+    }
+
+    #[test]
+    fn test_pin_subcommands_parse() {
+        match Cli::try_parse_from(["slicefs", "pin", "add", "S", "HASH"]).unwrap().command {
+            Cmd::Pin { cmd: PinCmd::Add { store, hash, from_ref, name, ttl } } => {
+                assert_eq!((store, hash.as_deref(), from_ref, name, ttl), (PathBuf::from("S"), Some("HASH"), None, None, None));
+            }
+            _ => panic!("expected Pin Add"),
+        }
+        match Cli::try_parse_from(["slicefs", "pin", "add", "S", "--ref", "main", "--name", "n", "--ttl", "7d"]).unwrap().command {
+            Cmd::Pin { cmd: PinCmd::Add { hash, from_ref, name, ttl, .. } } => {
+                assert_eq!((hash, from_ref.as_deref(), name.as_deref(), ttl.as_deref()), (None, Some("main"), Some("n"), Some("7d")));
+            }
+            _ => panic!("expected Pin Add"),
+        }
+        // A ref and a name can start with a hyphen: the name rules refuse them, the parser does not.
+        match Cli::try_parse_from(["slicefs", "pin", "add", "S", "--ref", "-r", "--name", "-x"]).unwrap().command {
+            Cmd::Pin { cmd: PinCmd::Add { from_ref, name, .. } } => assert_eq!((from_ref.as_deref(), name.as_deref()), (Some("-r"), Some("-x"))),
+            _ => panic!("expected Pin Add"),
+        }
+        match Cli::try_parse_from(["slicefs", "pin", "list", "S"]).unwrap().command {
+            Cmd::Pin { cmd: PinCmd::List { store } } => assert_eq!(store, PathBuf::from("S")),
+            _ => panic!("expected Pin List"),
+        }
+        let cli = Cli::try_parse_from(["slicefs", "--json", "pin", "rm", "S", "-p"]).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Cmd::Pin { cmd: PinCmd::Rm { store, target } } => assert_eq!((store, target.as_str()), (PathBuf::from("S"), "-p")),
+            _ => panic!("expected Pin Rm"),
+        }
+        Cli::try_parse_from(["slicefs", "pin", "rm", "S"]).expect_err("a pin is required");
+        Cli::try_parse_from(["slicefs", "pin", "add", "S"]).expect_err("a hash or --ref is required");
+        Cli::try_parse_from(["slicefs", "pin", "add", "S", "HASH", "--ref", "main"]).expect_err("a hash and --ref together are refused");
     }
 
     #[test]

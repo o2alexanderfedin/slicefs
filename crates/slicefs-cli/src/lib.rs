@@ -14,6 +14,7 @@ pub mod header;
 pub mod locks;
 pub mod oplog;
 pub mod overlay;
+pub mod pins;
 pub mod pool;
 pub mod gc;
 pub mod gc_pacing;
