@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 34
 current_phase_name: Mount, write-log owner and temporary branches
-current_plan: 4
+current_plan: 5
 status: executing
-stopped_at: Completed 34-03-PLAN.md
-last_updated: "2026-12-01T07:11:10.859Z"
+stopped_at: Completed 34-04-PLAN.md
+last_updated: "2026-12-01T07:41:32.663Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 33 complete, transitioned to Phase 34
-state_head: ebe357200e97b0372a23555da835fff8f184a28b
+state_head: bd0261cd2d71eab7db79552ebb9e3a266df41b0f
 progress:
   total_phases: 6
   completed_phases: 3
   total_plans: 34
-  completed_plans: 29
+  completed_plans: 30
   percent: 50
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 34 of 36 (Mount, write-log owner and temporary branches)
-Current Plan: 4
+Current Plan: 5
 Total Plans in Phase: 8
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 33 complete, transitioned to Phase 34
@@ -68,6 +68,7 @@ Progress: [█████░░░░░] 50% (0 of 6 phases)
 | Phase 34 P01 | ~1h | 2 tasks | 11 files |
 | Phase 34 P02 | ~2h | 3 tasks | 8 files |
 | Phase 34 P03 | ~3h | 3 tasks | 6 files |
+| Phase 34 P04 | 25min | 2 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -97,6 +98,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 34]: [34-02] The WR-02 rescue keeps a head that no ref names as a temp ref (24 h) after the log guard and before the switch, never on a store with no refs; root set <temp> kind branch promotes (kind and expires change in one RefPut); mount --root <temp> is refused with the promote command.
 - [Phase 34]: 34-03: recover_pending_log replays a pending write log onto its own owner and commits it before the target is resolved; a bad --root after a crash still writes that recovery
 - [Phase 34]: 34-03: open_at_head takes head and registry; RecoverOpts carries hash and header besides the mount settings
+- [Phase 34]: 34-04: EROFS guards are inline in the innermost handler forms, before the clock freeze and the log record; release/flush/fsync are not guarded
 
 ### Pending Todos
 
@@ -157,8 +159,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T07:11:10.350Z
-Stopped at: Completed 34-03-PLAN.md
+Last session: 2026-12-01T07:41:32.143Z
+Stopped at: Completed 34-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

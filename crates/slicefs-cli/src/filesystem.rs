@@ -1209,7 +1209,8 @@ pub struct SliceFsFilesystem {
     next_fh: AtomicU64,
     pub(crate) store_path: Option<PathBuf>,
     /// The read-only daemon mode of a mount of a store with an unknown
-    /// ro_compat flag: `destroy` writes nothing (see `test_destroy`).
+    /// ro_compat flag: `destroy` writes nothing (see `test_destroy`), and each
+    /// handler that changes the store gives EROFS (see `handlers.rs`).
     read_only: bool,
     /// Shared by FUSE callbacks, exclusive for a timed commit (see `commit_gate()`).
     commit_gate: Arc<raw::RwLock<()>>,
@@ -5779,9 +5780,9 @@ impl SliceFsFilesystem {
     /// Returns true if commit succeeded.
     pub fn test_destroy(&self) -> bool {
         // The read-only daemon mode writes nothing. The kernel sends no
-        // write with the `RO` mount option; a write that reached the
-        // read-only chunk store failed. Nothing is committed, so the store
-        // does not change.
+        // write with the `RO` mount option, and each handler that changes
+        // the store gives EROFS, also when a backend ignores `RO`. Nothing is
+        // committed, so the store does not change.
         if self.read_only {
             return true;
         }
