@@ -7,7 +7,7 @@
 # enough for the first ~40 s of a container's life, so smoke/verify wait until the
 # container is 45 s old before the first mount (the cargo build counts).
 # Usage: scripts/docker-linux-test/run.sh [smoke|test|all|verify|pjdfstest]   (default: all)
-#        scripts/docker-linux-test/run.sh roots-smoke   (a tag mount refuses a write; a --commit --temp mount prints its unmount line; by hand, and in CI through all and smoke)
+#        scripts/docker-linux-test/run.sh roots-smoke   (a tag mount refuses a write; a --commit --temp mount prints its unmount line; a live root commit and root create on a writable mount; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh bigwrite [size-MiB ...]   (#98 memory check; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh s1   (spike S1 control: the probe shows request overlap on Linux; by hand)
 #        scripts/docker-linux-test/run.sh s4   (spike S4: FUSE queue depth during random writes and readahead; by hand, not in CI)

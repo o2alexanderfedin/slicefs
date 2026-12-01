@@ -156,7 +156,7 @@ pub(crate) struct Response {
 /// frees the lock.
 pub(crate) struct Prepared {
     /// `None` on a file system with no `flock` (F4).
-    lock: Option<File>,
+    lock: Option<header::Flock>,
 }
 
 /// The first part of a server start: `ctl/` with mode 0700, every file in
@@ -186,10 +186,10 @@ pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
             Err(e) => return Err(format!("cannot remove {}: {e}", path.display()).into()),
         }
     }
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(SERVER_LOCK))?;
+    let file = header::Flock(OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(SERVER_LOCK))?);
     let t = Instant::now();
     loop {
-        match file.try_lock() {
+        match file.0.try_lock() {
             Ok(()) => return Ok(Prepared { lock: Some(file) }),
             Err(std::fs::TryLockError::WouldBlock) if t.elapsed() < LOCK_RETRY => std::thread::sleep(LOCK_STEP),
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -544,8 +544,8 @@ pub(crate) fn mode(store: &Path) -> Result<Mode, Box<dyn Error>> {
 /// True when a server holds `ctl/server.lock` of `store` now. Opens the
 /// existing file only and never makes it; one shared try, no retry.
 pub(crate) fn server_live(store: &Path) -> bool {
-    let Ok(file) = File::open(store.join(CTL_DIR).join(SERVER_LOCK)) else { return false };
-    matches!(file.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))
+    let Ok(file) = File::open(store.join(CTL_DIR).join(SERVER_LOCK)).map(header::Flock) else { return false };
+    matches!(file.0.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))
 }
 
 /// Send `op` to the mount of `store` and wait for the answer, with no time
@@ -632,6 +632,50 @@ pub(crate) fn registry(store: &Path) -> Result<(metadata::registry::Registry, Ve
     let bytes = from_hex(&checkpoint).ok_or("the registry of the reply is not hex")?;
     let registry = metadata::registry::Registry::decode_checkpoint(&bytes).map_err(|e| format!("the registry of the reply does not decode: {e}"))?;
     Ok((registry, notes))
+}
+
+/// A server for tests that answers each request with a reply of the wrong
+/// kind: a commit for a list, a registry for every other request. It
+/// holds the store lock and the server lock of `store`, so each root and
+/// pin command goes to it. The drop stops and joins its thread.
+#[cfg(test)]
+pub(crate) struct WrongServer {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _locks: (StoreLock, Prepared),
+}
+
+#[cfg(test)]
+impl WrongServer {
+    pub(crate) fn start(store: &Path) -> WrongServer {
+        let locks = (header::lock_offline(store).unwrap(), prepare(store).unwrap());
+        let dir = store.join(CTL_DIR);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !seen.load(std::sync::atomic::Ordering::SeqCst) {
+                serve_once(&dir, || false, |op| {
+                    let reply = match op {
+                        Op::List => Reply::Committed { r#ref: String::new(), commit: String::new(), new: false, tag: None },
+                        _ => Reply::Registry { checkpoint: String::new() },
+                    };
+                    (Ok(reply), Vec::new())
+                });
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        WrongServer { stop, thread: Some(thread), _locks: locks }
+    }
+}
+
+#[cfg(test)]
+impl Drop for WrongServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 // ── Hex ───────────────────────────────────────────────────────────────────────
@@ -820,6 +864,22 @@ mod tests {
         assert!(err.starts_with(&prefix), "{err}");
         assert!(err.ends_with(".req; the request may or may not have run; root list shows the refs now"), "{err}");
         drop(lock);
+    }
+
+    /// A copy of the handle of the server lock (a child process that
+    /// another thread starts holds one until its exec ends) does not keep
+    /// the lock after the drop: the next server start takes it at once.
+    #[test]
+    fn a_copy_of_the_handle_does_not_keep_the_server_lock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let prepared = prepare(tmp.path()).unwrap();
+        let copy = prepared.lock.as_ref().unwrap().0.try_clone().unwrap();
+        drop(prepared);
+        assert!(!server_live(tmp.path()), "no server after the drop");
+        let t = Instant::now();
+        prepare(tmp.path()).expect("the lock is free");
+        assert!(t.elapsed() < Duration::from_millis(100), "no retry: {:?}", t.elapsed());
+        drop(copy);
     }
 
     #[test]

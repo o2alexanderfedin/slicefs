@@ -36,8 +36,7 @@ use crate::header::{self, StoreLock, Want};
 use crate::mount;
 
 /// How long a lock that another process holds is polled before it counts as
-/// held (see `header::try_store_lock`: a child process of this process can
-/// hold a copy of the handle for a short time).
+/// held (as `header::try_store_lock`).
 const LOCK_RETRY: Duration = Duration::from_millis(250);
 const LOCK_POLL: Duration = Duration::from_millis(10);
 
@@ -53,7 +52,7 @@ const JSON_SCHEMA: u32 = 1;
 pub struct RootLock {
     /// `None` when the file system has no `flock` (no lock, as for the store
     /// lock).
-    _file: Option<File>,
+    _file: Option<header::Flock>,
     path: PathBuf,
 }
 
@@ -82,8 +81,8 @@ impl RootLock {
     pub fn try_acquire(store: &Path, id: &RefId, shared: bool) -> io::Result<Option<RootLock>> {
         std::fs::create_dir_all(store.join("roots"))?;
         let path = Self::path(store, id);
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
-        match try_with_retry(&file, shared) {
+        let file = header::Flock(OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?);
+        match try_with_retry(&file.0, shared) {
             Ok(()) => Ok(Some(RootLock { _file: Some(file), path })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => Ok(Some(RootLock { _file: None, path })),
@@ -98,10 +97,10 @@ impl RootLock {
     /// retry gives `Ok(None)`.
     pub fn try_acquire_existing(store: &Path, id: &RefId, shared: bool) -> io::Result<Option<RootLock>> {
         let path = Self::path(store, id);
-        let Ok(file) = File::open(&path) else {
+        let Ok(file) = File::open(&path).map(header::Flock) else {
             return Ok(Some(RootLock { _file: None, path }));
         };
-        match try_with_retry(&file, shared) {
+        match try_with_retry(&file.0, shared) {
             Ok(()) => Ok(Some(RootLock { _file: Some(file), path })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => Ok(Some(RootLock { _file: None, path })),
@@ -113,10 +112,10 @@ impl RootLock {
     /// file and never makes it: no file means no mount. Takes the lock and
     /// drops it at once.
     pub fn is_held(store: &Path, id: &RefId) -> bool {
-        let Ok(file) = File::open(Self::path(store, id)) else {
+        let Ok(file) = File::open(Self::path(store, id)).map(header::Flock) else {
             return false;
         };
-        matches!(try_with_retry(&file, false), Err(std::fs::TryLockError::WouldBlock))
+        matches!(try_with_retry(&file.0, false), Err(std::fs::TryLockError::WouldBlock))
     }
 
     /// Remove the lock file (best effort) while the lock is held, then
@@ -1360,8 +1359,51 @@ pub fn run_root(cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A seeded store with one file, in `dir`.
+    pub(crate) fn seeded_store(dir: &Path) -> PathBuf {
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello").unwrap();
+        let store = dir.join("store");
+        crate::seed::run_seed(&store, &src, None).unwrap();
+        store
+    }
+
+    /// Each command on a mounted store refuses a reply of the wrong kind
+    /// from the mount, with the text that names the kind it waited for.
+    #[test]
+    fn a_reply_of_the_wrong_kind_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = seeded_store(dir.path());
+        let _server = crate::ctl::WrongServer::start(&store);
+        let text = |r: Result<(), Box<dyn Error>>| r.unwrap_err().to_string();
+        let not = |kind: &str| format!("the mount gave a reply that is not {kind}");
+        assert_eq!(crate::ctl::registry(&store).unwrap_err().to_string(), not("a registry"));
+        assert_eq!(text(run_create(&store, None, false)), not("a new ref"));
+        assert_eq!(text(run_set(&store, "main", "color", Some("blue"), false)), not("a property change"));
+        assert_eq!(text(run_unset(&store, "main", "color", false)), not("a property change"));
+        assert_eq!(text(run_clone(&store, "main", None, CloneKind::Branch, false)), not("a new ref"));
+        assert_eq!(text(run_delete(&store, "main", false, false, false)), not("a deleted ref"));
+        assert_eq!(text(run_commit(&store, None, None, false, None, false)), not("a commit"));
+    }
+
+    /// A copy of the handle of a root lock (a child process that another
+    /// thread starts holds one until its exec ends) does not keep the lock
+    /// after the drop, and the probe `is_held` leaves no lock either.
+    #[test]
+    fn a_copy_of_the_handle_does_not_keep_the_root_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = RefId::new_v7(1_000, [4; 10]);
+        let lock = RootLock::try_acquire(dir.path(), &id, false).unwrap().expect("free");
+        let copy = lock._file.as_ref().unwrap().0.try_clone().unwrap();
+        drop(lock);
+        assert!(!RootLock::is_held(dir.path(), &id), "the lock is free after the drop");
+        RootLock::try_acquire(dir.path(), &id, false).unwrap().expect("free after the probe");
+        drop(copy);
+    }
 
     #[test]
     fn utc_text() {

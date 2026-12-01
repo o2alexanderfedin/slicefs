@@ -744,25 +744,40 @@ fn has_data(store: &Path) -> std::io::Result<bool> {
 /// lock (the commands run as before).
 #[derive(Debug)]
 pub struct StoreLock {
-    _dir: Option<std::fs::File>,
+    _dir: Option<Flock>,
+}
+
+/// An open file for a `flock`. The drop unlocks the file before it closes
+/// it. A `flock` belongs to the open file handle, and a child process that
+/// another thread of this process starts gets a copy of each open handle.
+/// The child keeps that copy until its exec ends (on a busy host a spawn
+/// was seen to take 2 s). A close alone leaves the lock to that copy, so the
+/// next take of the lock fails with "in use". The unlock frees the lock at
+/// once, also while a copy of the handle lives. An unlock of a handle that
+/// holds no lock does nothing, so a failed take or a probe drops it safely.
+#[derive(Debug)]
+pub(crate) struct Flock(pub(crate) std::fs::File);
+
+impl Drop for Flock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// Take the store lock of `store`, shared or exclusive, without blocking.
 /// `Ok(None)` when another holder keeps it for more than `LOCK_RETRY`.
 ///
-/// The short retry is for a false "held": the lock belongs to the open
-/// directory handle, and a child process that another thread of this process
-/// starts at that moment holds a copy of the handle for a short time (seen on
-/// macOS: about 5% of immediate re-locks with 4 threads that spawn). A real
-/// holder, such as a live mount, keeps it, and the caller is refused after
-/// the retry.
+/// A real holder, such as a live mount, keeps the lock, and the caller is
+/// refused after the short retry. Each holder of this process releases its
+/// lock with an unlock ([`Flock`]), so a copy of a handle in a child process
+/// does not give a false "held".
 fn try_store_lock(store: &Path, shared: bool) -> std::io::Result<Option<StoreLock>> {
     const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
     const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);
-    let dir = std::fs::File::open(store)?;
+    let dir = Flock(std::fs::File::open(store)?);
     let start = std::time::Instant::now();
     loop {
-        let r = if shared { dir.try_lock_shared() } else { dir.try_lock() };
+        let r = if shared { dir.0.try_lock_shared() } else { dir.0.try_lock() };
         match r {
             Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < LOCK_RETRY => std::thread::sleep(LOCK_POLL),
             r => return lock_result(dir, r),
@@ -770,7 +785,7 @@ fn try_store_lock(store: &Path, shared: bool) -> std::io::Result<Option<StoreLoc
     }
 }
 
-fn lock_result(dir: std::fs::File, r: Result<(), std::fs::TryLockError>) -> std::io::Result<Option<StoreLock>> {
+fn lock_result(dir: Flock, r: Result<(), std::fs::TryLockError>) -> std::io::Result<Option<StoreLock>> {
     match r {
         Ok(()) => Ok(Some(StoreLock { _dir: Some(dir) })),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -902,6 +917,21 @@ fn write_tmp(store: &Path, text: &str) -> std::io::Result<std::path::PathBuf> {
 mod tests {
     use super::*;
 
+    /// A copy of the handle of the store lock, as a child process that
+    /// another thread starts holds until its exec ends, does not keep the
+    /// lock after the drop: the next take works at once.
+    #[test]
+    fn a_copy_of_the_handle_does_not_keep_the_store_lock() {
+        let d = tempfile::TempDir::new().unwrap();
+        let lock = lock_offline(d.path()).unwrap();
+        let copy = lock._dir.as_ref().unwrap().0.try_clone().unwrap();
+        drop(lock);
+        let t = std::time::Instant::now();
+        lock_offline(d.path()).expect("the lock is free after the drop");
+        assert!(t.elapsed() < std::time::Duration::from_millis(100), "no retry: {:?}", t.elapsed());
+        drop(copy);
+    }
+
     /// A store path for the parse and decide tests (no file is read).
     const STORE: &str = "store";
     /// The node of the test headers, and the lines that every format 9
@@ -925,8 +955,9 @@ mod tests {
     }
 
     /// A child process that another thread starts holds a copy of the lock's
-    /// directory handle for a moment, so an immediate re-lock can see a false
-    /// "held". The short retry in `try_store_lock` must hide it.
+    /// directory handle for a moment. The unlock at the drop ([`Flock`])
+    /// frees the lock also while that copy lives, so an immediate re-lock is
+    /// never refused.
     #[test]
     fn a_relock_is_not_refused_while_another_thread_spawns_processes() {
         let d = tempfile::tempdir().unwrap();

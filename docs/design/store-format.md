@@ -314,6 +314,12 @@ A read-only mount makes no `mount.lock`, so the commands that look for
 - The lock is a `flock` on the store directory (not on `FORMAT`: a header
   rewrite replaces the `FORMAT` file, and a lock on the old file then
   protects nothing).
+- A `flock` belongs to the open handle, and a child process that another
+  thread of the process starts keeps a copy of each open handle until its
+  exec ends (on a busy host a spawn took up to 2 s). So each holder of the
+  store lock, of a root lock and of `ctl/server.lock` unlocks the lock
+  before it closes the handle (`header::Flock`). A close alone leaves the
+  lock to that copy, and the next take is refused.
 - A read-only mount takes it shared, with a short retry (250 ms), and holds it until the
   mount ends. The order is: the header check reads `FORMAT`, then the
   `--chunk-profile` check (M16), the `--hash`

@@ -5,17 +5,17 @@ milestone_name: Commits and refs
 current_phase: 35
 current_phase_name: Root commit and live operations
 current_plan: 8
-status: executing
-stopped_at: Completed 35-07-PLAN.md
-last_updated: "2026-12-01T19:48:09.035Z"
+status: verifying
+stopped_at: Completed 35-08-PLAN.md
+last_updated: "2026-12-01T20:46:14.199Z"
 last_activity: 2026-12-01
 last_activity_desc: Phase 34 complete, transitioned to Phase 35
-state_head: 8467d3e8c0cfea3930f3e3c7d3b6fda4a7ebe296
+state_head: b5b939b6c8ab70c5af07724ddf4440de39f19841
 progress:
   total_phases: 6
   completed_phases: 4
   total_plans: 42
-  completed_plans: 41
+  completed_plans: 42
   percent: 67
 ---
 
@@ -33,7 +33,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 Phase: 35 of 36 (Root commit and live operations)
 Current Plan: 8
 Total Plans in Phase: 8
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-12-01 — Phase 34 complete, transitioned to Phase 35
 
 Progress: [███████░░░] 67% (0 of 6 phases)
@@ -80,6 +80,7 @@ Progress: [███████░░░] 67% (0 of 6 phases)
 | Phase 35 P05 | 35min | 3 tasks | 11 files |
 | Phase 35 P06 | 42min | 3 tasks | 9 files |
 | Phase 35 P07 | 80min | 3 tasks | 10 files |
+| Phase 35 P08 | 70min | 4 tasks | 11 files |
 
 ## Accumulated Context
 
@@ -137,6 +138,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 35]: 35-07: online root delete --gc: the client asks the GC thread of the mount through gc.request after the reply and prints GC: <outcome>; the request thread never runs a GC
 - [Phase 35]: 35-07: pin add on a mount stays on put_ref (protocol C): a raw hash that no ref names is refused with GcRunning during a GC
 - [Phase 35]: 35-07: GcChangedDuringVerify text is now 'the GC state changed before the write of the ref to target <hash>' (true for put_ref and put_ref_fresh)
+- [Phase 35]: 35-08: each flock holder unlocks before it closes the handle (header::Flock); a child process that another thread spawns keeps a copy of the handle until its exec ends, and a close alone left the lock to it (the ctl_spool_tests flake)
+- [Phase 35]: 35-08: the GC matrix keeps the 10 s per-command bound; commands take 0.2 to 0.8 s on an idle host
 
 ### Pending Todos
 
@@ -197,8 +200,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T19:48:08.001Z
-Stopped at: Completed 35-07-PLAN.md
+Last session: 2026-12-01T20:46:13.221Z
+Stopped at: Completed 35-08-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

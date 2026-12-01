@@ -181,3 +181,21 @@ pub fn run_pin(cmd: PinCmd, json: bool) -> Result<(), Box<dyn Error>> {
         PinCmd::Rm { store, target } => run_rm(&store, &target, json),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `pin add` and `pin rm` on a mounted store refuse a reply of the
+    /// wrong kind from the mount, with the text that names the kind they
+    /// waited for.
+    #[test]
+    fn a_reply_of_the_wrong_kind_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::roots::tests::seeded_store(dir.path());
+        let _server = crate::ctl::WrongServer::start(&store);
+        let text = |r: Result<(), Box<dyn Error>>| r.unwrap_err().to_string();
+        assert_eq!(text(run_add(&store, None, Some("main"), None, None, false)), "the mount gave a reply that is not a pin");
+        assert_eq!(text(run_rm(&store, "p", false)), "the mount gave a reply that is not a removed pin");
+    }
+}
