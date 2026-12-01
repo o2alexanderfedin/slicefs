@@ -455,19 +455,23 @@ pub enum RefChangeError {
     /// A GC runs, and the target is neither the head commit nor the target
     /// of a ref: the GC took its roots before this ref, so it may sweep
     /// objects of the target. Nothing changes; retry after the GC (protocol
-    /// C, phase 32 research A2).
+    /// C, phase 32 research A2). `put_ref` gives it for a raw-hash target;
+    /// `put_ref_fresh` gives it when a GC began after `s0` and still runs at
+    /// the publish.
     #[error(
         "registry change refused: ref {id}{name}: a GC is running and target {target} is not the head and no ref names it; retry after the GC",
         name = name_suffix(name),
         target = target.to_hex()
     )]
     GcRunning { id: RefId, name: Option<String>, target: ObjectKey },
-    /// A GC began (and maybe ended) during each of the verifies of a
-    /// raw-hash target, so `put_ref` gave up at its retry limit. No GC runs
-    /// now (else the error is `GcRunning`). Nothing changes; retry later
-    /// (review WR-03, phase 32).
+    /// The GC state changed before the write of the ref, and no GC runs now
+    /// (else the error is `GcRunning`). `put_ref`: a GC began (and maybe
+    /// ended) during each of the verifies of a raw-hash target, so it gave
+    /// up at its retry limit (review WR-03, phase 32). `put_ref_fresh`: a GC
+    /// began after `s0` and ended before the publish. Nothing changes; retry
+    /// later.
     #[error(
-        "registry change refused: ref {id}{name}: the GC state changed during the verify of target {target} (a GC began or ran); retry later",
+        "registry change refused: ref {id}{name}: the GC state changed before the write of the ref to target {target} (a GC began or ran); retry later",
         name = name_suffix(name),
         target = target.to_hex()
     )]

@@ -433,6 +433,8 @@ pub(crate) struct View<'a> {
     pub owner: RefId,
     pub log_is_empty: bool,
     pub now: Now,
+    /// True when a mount decides: `owner` is then the mounted ref.
+    pub mounted: bool,
 }
 
 /// The one offline driver of every changing root and pin command, after
@@ -459,7 +461,7 @@ pub(crate) fn run_locked<D, T>(
     let now = Now::read();
     let state = scan_store(&store.join("segments")).map_err(|e| format!("failed to load segments: {e}"))?;
     let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", store.join("segments").display()))?;
-    let mut decided = decide(&View { registry: &state.registry, owner: head.owner, log_is_empty: state.log.is_empty(), now })?;
+    let mut decided = decide(&View { registry: &state.registry, owner: head.owner, log_is_empty: state.log.is_empty(), now, mounted: false })?;
     let off = open_offline(store, lock, &state)?;
     // The expiry pass (PIN-02): one `now` for the command and for the pass.
     // Its notes go to stderr first, also when the pass or `decide` fails.
@@ -473,7 +475,7 @@ pub(crate) fn run_locked<D, T>(
             // removals are durable, so a refusal still closes the store the
             // normal way (`finish`), and the command error is reported.
             let registry = off.meta.registry();
-            match decide(&View { registry: &registry, owner: head.owner, log_is_empty: state.log.is_empty(), now }) {
+            match decide(&View { registry: &registry, owner: head.owner, log_is_empty: state.log.is_empty(), now, mounted: false }) {
                 Ok(d) => decided = d,
                 Err(e) => {
                     let _ = off.finish();
@@ -624,7 +626,7 @@ pub(crate) struct PropChanged {
 
 /// Send `op` to the mount of `store`, print the notes of the reply on
 /// stderr, and return the reply.
-fn ask(store: &Path, op: crate::ctl::Op) -> Result<crate::ctl::Reply, Box<dyn Error>> {
+pub(crate) fn ask(store: &Path, op: crate::ctl::Op) -> Result<crate::ctl::Reply, Box<dyn Error>> {
     let (reply, notes) = crate::ctl::send(store, op)?;
     for note in notes {
         eprintln!("{note}");
@@ -845,7 +847,7 @@ pub(crate) fn snapshot_tag(meta: &DictMetadataStore, commit: ObjectKey, name: Op
 // ── root delete ───────────────────────────────────────────────────────────────
 
 /// What `decide` of `root delete` hands to `act`.
-struct DeletePlan {
+pub(crate) struct DeletePlan {
     entry: RefEntry,
     is_default: bool,
     is_owner: bool,
@@ -859,105 +861,175 @@ struct Deleted {
     gc: Option<String>,
 }
 
+/// The ref that `root delete` removed: the reply of the mount, too. The
+/// name is for the text line only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeletedRef {
+    pub id: String,
+    pub name: Option<String>,
+    pub last_commit: String,
+}
+
+/// The text of a ref that a mount holds.
+fn mounted_text(id: &RefId) -> String {
+    format!("ref {id} is mounted; unmount it first")
+}
+
+/// The `decide` of `root delete`, offline and on the mount (see
+/// [`run_delete`]). On a mount (`view.mounted`), the mounted ref is refused
+/// first by its ID, so `--force` cannot pass it (CONTEXT [Delete online]).
+/// The rules that read the write log are offline rules: on a mount the log
+/// is live, and the owner is refused before them. `gc` is false on a mount:
+/// the mount never runs the GC of a delete.
+pub(crate) fn decide_delete(view: &View, store: &Path, sel: &str, force: bool, gc: bool) -> Result<DeletePlan, Box<dyn Error>> {
+    let entry = view.registry.resolve(sel, |_| true)?.clone();
+    let id = entry.id;
+    let is_owner = id == view.owner;
+    if view.mounted && is_owner {
+        return Err(mounted_text(&id).into());
+    }
+    let is_default = view.registry.default_ref() == Some(id);
+    let is_last_branch = entry.kind == RefKind::Branch && view.registry.iter().filter(|e| e.kind == RefKind::Branch).count() == 1;
+    if (is_default || is_last_branch) && !force {
+        let what = match (is_default, is_last_branch) {
+            (true, true) => "the default branch and the last branch",
+            (true, false) => "the default branch",
+            _ => "the last branch",
+        };
+        return Err(format!("ref {id} is {what}; add --force to delete it").into());
+    }
+    if is_owner && !view.log_is_empty {
+        return Err(format!(
+            "ref {id} is the branch that the store head belongs to, and the store has a write log that a crash left; mount the store once so the log is replayed, then retry"
+        )
+        .into());
+    }
+    if gc && !view.log_is_empty {
+        return Err("--gc is refused: the store has a write log that a crash left; mount the store once so the log is replayed, then retry".into());
+    }
+    // A held lock is a mount. This look writes nothing; `act` takes the lock
+    // itself, so a mount that starts now is still refused.
+    if RootLock::is_held(store, &id) {
+        return Err(mounted_text(&id).into());
+    }
+    // The delete of the default writes the ref without `default` first:
+    // check that write here, before anything is written (a stored bad
+    // `expires` value makes it fail).
+    if is_default {
+        let mut cleared = entry.clone();
+        cleared.props.remove(PROP_DEFAULT);
+        cleared.validate().map_err(|e| format!("ref {id}: the change is refused: {e}"))?;
+    }
+    Ok(DeletePlan { entry, is_default, is_owner })
+}
+
+/// The `act` of `root delete`, offline and on the mount, in the order of
+/// [`run_delete`]: the ref lock (held: refused), `before` (offline: the
+/// owner detach and its commit; on a mount: nothing), the ref without
+/// `default` for the default branch ([`DictMetadataStore::update_ref`]),
+/// the removal record, then the lock file is removed. The detach and the
+/// GC are in the offline path only, so the request thread of a mount has no
+/// way to call them.
+pub(crate) fn act_delete(
+    ctx: &Ctx,
+    plan: &DeletePlan,
+    before: impl FnOnce(&DeletePlan) -> Result<(), Box<dyn Error>>,
+) -> Result<DeletedRef, Box<dyn Error>> {
+    let id = plan.entry.id;
+    let lock = RootLock::try_acquire(ctx.store, &id, false)?.ok_or_else(|| mounted_text(&id))?;
+    before(plan)?;
+    if plan.is_default {
+        ctx.meta.update_ref(&id, |e| {
+            e.props.remove(PROP_DEFAULT);
+            Ok(())
+        })?;
+    }
+    ctx.meta.del_ref(&id)?;
+    lock.remove();
+    Ok(DeletedRef { id: id.to_string(), name: plan.entry.props.get("name").cloned(), last_commit: plan.entry.target.to_hex() })
+}
+
+/// The error of a GC after a delete: the ref is gone by now, so the text
+/// names it and its last commit, and the command does not hide what it did.
+fn gc_after_delete_failed(d: &DeletedRef, reason: &str) -> String {
+    format!("deleted {}; last commit {}; but the GC failed: {reason}", d.id, d.last_commit)
+}
+
+/// The `GC:` text of `--gc` on a mounted store from the answer of the GC of
+/// the mount (`online_gc::request_gc`): an outcome that starts with `ok`, or
+/// the failure text with the outcome or the error.
+fn online_gc_line(d: &DeletedRef, answer: Result<String, String>) -> Result<String, Box<dyn Error>> {
+    match answer {
+        Ok(outcome) if outcome.starts_with("ok") => Ok(outcome),
+        Ok(outcome) | Err(outcome) => Err(gc_after_delete_failed(d, &outcome).into()),
+    }
+}
+
 /// ROOT-05: delete the ref that `sel` names and print its last commit. The
-/// command frees no object: the next GC does, or `--gc` runs one on the open
-/// store after the delete.
+/// command frees no object: the next GC does, or `--gc` runs one after the
+/// delete.
 ///
 /// The order is chosen so that every crash state scans, lists and can be
 /// repaired (research OQ1). Each step is durable before the next one:
 ///
 /// 1. the root lock of the ref (a held lock is a mount: refused, nothing is
 ///    written);
-/// 2. for the owner ref: a commit with owner NIL (the head commit stays);
-///    `check_head` accepts that head at every later step;
+/// 2. for the owner ref (offline only): a commit with owner NIL (the head
+///    commit stays); `check_head` accepts that head at every later step;
 /// 3. for the default: the ref without its `default` property (a store with
 ///    no default branch is a valid store, a mount of it names the repair);
 /// 4. the removal record (`del_ref`), then the lock file is removed.
 ///
-/// The owner delete and `--gc` need an empty write log: a commit installs a
-/// new root and deletes every older segment, and a log that a crash left
-/// must be replayed by a mount first. Both are refused before anything is
-/// written.
+/// Offline, the owner delete and `--gc` need an empty write log: a commit
+/// installs a new root and deletes every older segment, and a log that a
+/// crash left must be replayed by a mount first. Both are refused before
+/// anything is written. `--gc` runs a GC on the open store.
+///
+/// On a mounted store the mount runs the delete (`ctl::Op::Delete`), and
+/// the mounted ref is refused, also with `--force`. With `--gc` the client
+/// then asks the GC thread of the mount for a GC (`online_gc::request_gc`)
+/// and waits for it; the request thread never runs a GC (research F9).
 fn run_delete(store: &Path, sel: &str, force: bool, gc: bool, json: bool) -> Result<(), Box<dyn Error>> {
-    let crate::ctl::Mode::Offline(lock) = crate::ctl::mode(store)? else {
-        return Err(crate::ctl::not_online_yet(store, "root delete"));
-    };
-    let (entry, gc_line) = run_locked(
-        store,
-        &lock,
-        |view| {
-            let entry = view.registry.resolve(sel, |_| true)?.clone();
-            let id = entry.id;
-            let is_default = view.registry.default_ref() == Some(id);
-            let is_last_branch = entry.kind == RefKind::Branch && view.registry.iter().filter(|e| e.kind == RefKind::Branch).count() == 1;
-            let is_owner = id == view.owner;
-            if (is_default || is_last_branch) && !force {
-                let what = match (is_default, is_last_branch) {
-                    (true, true) => "the default branch and the last branch",
-                    (true, false) => "the default branch",
-                    _ => "the last branch",
+    let (deleted, gc_line) = match crate::ctl::mode(store)? {
+        crate::ctl::Mode::Offline(lock) => run_locked(
+            store,
+            &lock,
+            |view| decide_delete(view, store, sel, force, gc),
+            |off, plan| {
+                let deleted = act_delete(&off.ctx(store), &plan, |plan| {
+                    if plan.is_owner {
+                        off.detach_owner();
+                        MetadataStore::commit(&off.meta).map_err(|e| format!("commit failed: {e}"))?;
+                    }
+                    Ok(())
+                })?;
+                let gc_line = if gc {
+                    MetadataStore::commit(&off.meta).map_err(|e| format!("commit failed: {e}"))?;
+                    let roots = off.meta.gc_roots().map_err(|e| gc_after_delete_failed(&deleted, &format!("GC refused: {e}")))?;
+                    let cs = Arc::clone(off.io.lock().unwrap().store());
+                    let stats = crate::gc::gc_on_open_store(&cs, &roots, false).map_err(|e| gc_after_delete_failed(&deleted, &e.to_string()))?;
+                    Some(crate::gc::stats_line(&stats))
+                } else {
+                    None
                 };
-                return Err(format!("ref {id} is {what}; add --force to delete it").into());
-            }
-            if is_owner && !view.log_is_empty {
-                return Err(format!(
-                    "ref {id} is the branch that the store head belongs to, and the store has a write log that a crash left; mount the store once so the log is replayed, then retry"
-                )
-                .into());
-            }
-            if gc && !view.log_is_empty {
-                return Err("--gc is refused: the store has a write log that a crash left; mount the store once so the log is replayed, then retry".into());
-            }
-            // A held lock is a mount. This look writes nothing; `act` takes
-            // the lock itself, so a mount that starts now is still refused.
-            if RootLock::is_held(store, &id) {
-                return Err(format!("ref {id} is mounted; unmount it first").into());
-            }
-            // The delete of the default writes the ref without `default`
-            // first: check that write here, before anything is written (a
-            // stored bad `expires` value makes it fail).
-            if is_default {
-                let mut cleared = entry.clone();
-                cleared.props.remove(PROP_DEFAULT);
-                cleared.validate().map_err(|e| format!("ref {id}: the change is refused: {e}"))?;
-            }
-            Ok(DeletePlan { entry, is_default, is_owner })
-        },
-        |off, plan| {
-            let id = plan.entry.id;
-            let lock = RootLock::try_acquire(store, &id, false)?.ok_or_else(|| format!("ref {id} is mounted; unmount it first"))?;
-            if plan.is_owner {
-                off.detach_owner();
-                MetadataStore::commit(&off.meta).map_err(|e| format!("commit failed: {e}"))?;
-            }
-            if plan.is_default {
-                let mut cleared = plan.entry.clone();
-                cleared.props.remove(PROP_DEFAULT);
-                off.meta.put_ref(cleared)?;
-            }
-            off.meta.del_ref(&id)?;
-            lock.remove();
-            let gc_line = if gc {
-                MetadataStore::commit(&off.meta).map_err(|e| format!("commit failed: {e}"))?;
-                // The ref is gone and committed by now: a GC error names it and its
-                // last commit, so the command does not hide what it did.
-                let after = |e: String| format!("deleted {id}; last commit {}; but the GC failed: {e}", plan.entry.target.to_hex());
-                let roots = off.meta.gc_roots().map_err(|e| after(format!("GC refused: {e}")))?;
-                let cs = Arc::clone(off.io.lock().unwrap().store());
-                Some(crate::gc::stats_line(&crate::gc::gc_on_open_store(&cs, &roots, false).map_err(|e| after(e.to_string()))?))
-            } else {
-                None
+                Ok((deleted, gc_line))
+            },
+        )?,
+        crate::ctl::Mode::Online => {
+            let crate::ctl::Reply::Deleted(deleted) = ask(store, crate::ctl::Op::Delete { sel: sel.to_owned(), force })? else {
+                return Err("the mount gave a reply that is not a deleted ref".into());
             };
-            Ok((plan.entry, gc_line))
-        },
-    )?;
+            let gc_line = if gc { Some(online_gc_line(&deleted, crate::online_gc::request_gc(store))?) } else { None };
+            (deleted, gc_line)
+        }
+    };
     if json {
-        let row = Deleted { deleted: entry.id.to_string(), last_commit: entry.target.to_hex(), gc: gc_line };
+        let row = Deleted { deleted: deleted.id, last_commit: deleted.last_commit, gc: gc_line };
         print_line(format_args!("{}", serde_json::to_string(&row)?))?;
     } else {
-        match entry.props.get("name") {
-            Some(n) => print_line(format_args!("deleted {} ({}); last commit {}", entry.id, printable(n), entry.target.to_hex()))?,
-            None => print_line(format_args!("deleted {}; last commit {}", entry.id, entry.target.to_hex()))?,
+        match &deleted.name {
+            Some(n) => print_line(format_args!("deleted {} ({}); last commit {}", deleted.id, printable(n), deleted.last_commit))?,
+            None => print_line(format_args!("deleted {}; last commit {}", deleted.id, deleted.last_commit))?,
         }
         if let Some(line) = gc_line {
             print_line(format_args!("GC: {line}"))?;
@@ -1298,6 +1370,18 @@ mod tests {
         assert_eq!(utc(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(utc(951_782_399), "2000-02-28T23:59:59Z");
         assert_eq!(utc(4_102_444_800), "2100-01-01T00:00:00Z");
+    }
+
+    /// Research F9: the `GC:` text of `--gc` on a mounted store. An outcome
+    /// that starts with `ok` is the text; another outcome, or an error of
+    /// the request, gives the failure text that names the deleted ref.
+    #[test]
+    fn online_gc_line_maps_the_answer_of_the_mount() {
+        let d = DeletedRef { id: "01ab".to_owned(), name: Some("c".to_owned()), last_commit: "ff00".to_owned() };
+        assert_eq!(online_gc_line(&d, Ok("ok: 3 objects".to_owned())).unwrap(), "ok: 3 objects");
+        let failed = |answer| online_gc_line(&d, answer).unwrap_err().to_string();
+        assert_eq!(failed(Ok("GC failed: no space".to_owned())), "deleted 01ab; last commit ff00; but the GC failed: GC failed: no space");
+        assert_eq!(failed(Err("the mount ended before the GC finished".to_owned())), "deleted 01ab; last commit ff00; but the GC failed: the mount ended before the GC finished");
     }
 
     #[test]

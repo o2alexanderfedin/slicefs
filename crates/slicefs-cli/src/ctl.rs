@@ -98,6 +98,15 @@ pub(crate) enum Op {
     /// `root create`: a branch named `name` at a new commit of an empty
     /// tree.
     Create { name: Option<String> },
+    /// `root delete` of the ref that `sel` names. No `gc`: the request
+    /// thread never runs a GC (research F9); the client asks the GC thread
+    /// of the mount after the reply.
+    Delete { sel: String, force: bool },
+    /// `pin add`: a pin at the commit `hash` or at the target of the ref
+    /// `from_ref`, with `name` and the TTL `ttl`.
+    PinAdd { hash: Option<String>, from_ref: Option<String>, name: Option<String>, ttl: Option<String> },
+    /// `pin rm` of the pin that `sel` names.
+    PinRm { sel: String },
 }
 
 /// The answer to an [`Op`].
@@ -115,6 +124,12 @@ pub(crate) enum Reply {
     /// The result of [`Op::Clone`] and [`Op::Create`]: the JSON line of the
     /// command.
     Created(crate::roots::Created),
+    /// The result of [`Op::Delete`]: the removed ref.
+    Deleted(crate::roots::DeletedRef),
+    /// The result of [`Op::PinAdd`]: the JSON line of the command.
+    Pinned(crate::pins::Pinned),
+    /// The result of [`Op::PinRm`]: the JSON line of the command.
+    Removed(crate::pins::Removed),
 }
 
 /// The result of a request.
@@ -265,6 +280,39 @@ fn handle(fs: &SliceFsFilesystem, store: &Path, node_id: [u8; 16], op: Op) -> (R
             );
             (r.map(Reply::Created).map_err(|e| e.to_string()), notes)
         }
+        Op::Delete { sel, force } => {
+            let mut notes = Vec::new();
+            let r = change(
+                fs,
+                store,
+                &mut notes,
+                |view| crate::roots::decide_delete(view, store, &sel, force, false),
+                |meta, plan| crate::roots::act_delete(&crate::roots::Ctx { meta, store, node_id }, &plan, |_| Ok(())),
+            );
+            (r.map(Reply::Deleted).map_err(|e| e.to_string()), notes)
+        }
+        Op::PinAdd { hash, from_ref, name, ttl } => {
+            let mut notes = Vec::new();
+            let r = change(
+                fs,
+                store,
+                &mut notes,
+                |view| crate::pins::decide_add(view, hash.as_deref(), from_ref.as_deref(), name.as_deref(), ttl.as_deref()),
+                crate::pins::act_add,
+            );
+            (r.map(Reply::Pinned).map_err(|e| e.to_string()), notes)
+        }
+        Op::PinRm { sel } => {
+            let mut notes = Vec::new();
+            let r = change(
+                fs,
+                store,
+                &mut notes,
+                |view| crate::pins::decide_rm(view, store, &sel),
+                |meta, entry| crate::pins::act_rm(&crate::roots::Ctx { meta, store, node_id }, entry),
+            );
+            (r.map(Reply::Removed).map_err(|e| e.to_string()), notes)
+        }
     }
 }
 
@@ -275,7 +323,8 @@ fn handle(fs: &SliceFsFilesystem, store: &Path, node_id: [u8; 16], op: Op) -> (R
 /// 2. the clock, once for the command;
 /// 3. `decide` on the registry of the mount (a refusal returns before any
 ///    write). The write log of the mount is live, not the log of a crash, so
-///    the view has `log_is_empty` true;
+///    the view has `log_is_empty` true, and `mounted` true (its `owner` is
+///    the mounted ref);
 /// 4. the expiry pass, with its notes in `notes` before any error (they go
 ///    with the reply and with an error, research F10). When it removed refs,
 ///    `decide` again on the registry that is left: a refusal then returns
@@ -296,7 +345,7 @@ fn change<D, T>(
     let now = crate::roots::Now::read();
     let decide_now = || {
         let registry = fs.meta().registry();
-        decide(&crate::roots::View { registry: &registry, owner: fs.meta().owner(), log_is_empty: true, now })
+        decide(&crate::roots::View { registry: &registry, owner: fs.meta().owner(), log_is_empty: true, now, mounted: true })
     };
     let mut decided = decide_now()?;
     let pass = expiry::run_pass(fs.meta(), store, now.secs);
@@ -490,12 +539,6 @@ pub(crate) fn mode(store: &Path) -> Result<Mode, Box<dyn Error>> {
         )
         .into()),
     }
-}
-
-/// The refusal of the changing command `cmd` on a mounted store, until the
-/// mount runs it (35-04 to 35-07 remove it command by command).
-pub(crate) fn not_online_yet(store: &Path, cmd: &str) -> Box<dyn Error> {
-    format!("{} is mounted, and {cmd} does not run on a mounted store yet; unmount the store first", store.display()).into()
 }
 
 /// True when a server holds `ctl/server.lock` of `store` now. Opens the

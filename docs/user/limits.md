@@ -153,8 +153,9 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   list` shows it as `mounted`. A read-only mount makes no lock file: it holds
   that lock only when the file already exists, and `root list` shows it as
   not mounted otherwise. See [docs/user/roots.md](roots.md).
-- Refs are made and removed offline with `slicefs root` and `slicefs pin`
-  (see [docs/user/roots.md](roots.md)). A mount opens one ref: the one
+- Refs are made and removed with `slicefs root` and `slicefs pin`, also
+  while the store is mounted: the mount then runs the command (see
+  [docs/user/roots.md](roots.md)). A mount opens one ref: the one
   that `--root <ref>` names, or the default branch, or a new temporary
   branch at the commit of `--commit <hash> --temp`. A branch and a
   temporary branch mount writable, a tag or a pin read-only. A store has one mount at a time and

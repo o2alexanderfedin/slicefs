@@ -275,9 +275,8 @@ pub enum Cmd {
 
     /// Branches, tags and pins of a store.
     ///
-    /// `root list` reads a store that a mount holds: it asks the mount. A
-    /// command that changes refs runs on a mounted store only when its own
-    /// help says so; else it needs a store that no mount holds.
+    /// `root list` reads a store that a mount holds: it asks the mount. On a
+    /// mounted store, the mount runs the commands that change refs.
     Root {
         #[command(subcommand)]
         cmd: RootCmd,
@@ -285,8 +284,8 @@ pub enum Cmd {
 
     /// Pins keep a commit alive through GC.
     ///
-    /// `pin list` reads a store that a mount holds: it asks the mount. `pin
-    /// add` and `pin rm` need a store that no mount holds.
+    /// `pin list` reads a store that a mount holds: it asks the mount. On a
+    /// mounted store, the mount runs `pin add` and `pin rm`.
     Pin {
         #[command(subcommand)]
         cmd: PinCmd,
@@ -413,12 +412,13 @@ pub enum RootCmd {
 
     /// Delete a ref and print its last commit.
     ///
-    /// A ref that a mount holds is refused. The default branch and the last
-    /// branch need `--force`. The command frees no object: the next GC does,
-    /// or `--gc` runs a GC on the store now (it needs an empty write log). A
-    /// delete of the owner branch of the head also needs an empty write log:
-    /// mount the store once, so the log is replayed, then try again. The
-    /// store must not be mounted.
+    /// A ref that a mount holds is refused, also with `--force`. The default
+    /// branch and the last branch need `--force`. The command frees no
+    /// object: the next GC does, or `--gc` runs a GC now (offline, it needs
+    /// an empty write log). A delete of the owner branch of the head also
+    /// needs an empty write log: mount the store once, so the log is
+    /// replayed, then try again. On a mounted store, the mount runs the
+    /// command; with --gc it then asks the mount for a GC.
     Delete {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -429,7 +429,8 @@ pub enum RootCmd {
         /// Delete the default branch or the last branch.
         #[arg(long)]
         force: bool,
-        /// Run an offline GC on the store after the delete.
+        /// Run a GC after the delete: on a store that no mount holds, an
+        /// offline GC; on a mounted store, the GC of the mount.
         #[arg(long)]
         gc: bool,
     },
@@ -490,8 +491,8 @@ pub enum PinCmd {
     ///
     /// Give a full commit hash (66 hex digits) or `--ref`, the ref whose
     /// commit is pinned. A hash is checked: the commit and all that it holds
-    /// must be in the store. `--ttl` sets the end time of the pin. The store
-    /// must not be mounted.
+    /// must be in the store. `--ttl` sets the end time of the pin. On a
+    /// mounted store, the mount runs the command.
     Add {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -528,7 +529,7 @@ pub enum PinCmd {
     ///
     /// Only a pin is taken: a branch, a tag and a temp ref are refused (use
     /// `root delete` for those). The command frees no object: the next GC
-    /// does. The store must not be mounted.
+    /// does. On a mounted store, the mount runs the command.
     Rm {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
