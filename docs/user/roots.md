@@ -149,6 +149,16 @@ write log replay failed: <error>
 commit after replay failed: <error>
 ```
 
+If the sync of the write log fails after the commit, the mount stops with this
+message:
+
+```
+sync after replay failed: <error>
+```
+
+The replayed state can then already be committed, and the log can already be
+cut.
+
 A mount that starts after a crash always does this first. A mount with a bad
 `--root` still replays the log before it reports the error.
 
