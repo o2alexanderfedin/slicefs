@@ -1,6 +1,6 @@
 ---
 phase: 34-mount-write-log-owner-and-temporary-branches
-fixed_at: 2026-12-01T12:30:00Z
+fixed_at: 2026-12-01T12:22:06Z
 review_path: .planning/phases/34-mount-write-log-owner-and-temporary-branches/34-REVIEW.md
 iteration: 1
 findings_in_scope: 6
@@ -11,7 +11,7 @@ status: partial
 
 # Phase 34: Code Review Fix Report
 
-**Fixed at:** 2026-12-01T12:30:00Z
+**Fixed at:** 2026-12-01T12:22:06Z
 **Source review:** .planning/phases/34-mount-write-log-owner-and-temporary-branches/34-REVIEW.md
 **Iteration:** 1
 
@@ -29,7 +29,7 @@ The work ran in the main checkout on `feat/phase-34-mount-roots`, because
 
 **Status:** fixed: requires human verification (a logic change)
 **Files modified:** `crates/slicefs-cli/src/mount.rs`, `crates/slicefs-cli/src/mount_target.rs`, `crates/slicefs-cli/tests/temp_branch_tests.rs`, `docs/user/roots.md`, `docs/user/limits.md`, `docs/design/write-log.md`
-**Commit:** c3d3138
+**Commit:** c3d3138 (code, tests, docs) and e230f65 (a docs-only follow-up: the clock condition in five more end-time sentences in `roots.md` and `write-log.md`)
 **Applied fix:** This follows the owner decision.
 - `start` keeps the `PassReport` of the expiry pass. When `clock_behind` is set, it does not call `sweep_temp_refs`.
 - `rescue_detached_head` uses the same test as the pass (`now.secs < registry.high_water()`). When the clock is behind, the rescue ref gets no `expires`.
@@ -104,12 +104,14 @@ No test can reach the path today: the exclusive store lock blocks every other ho
 
 ## Verification
 
-All gates ran on the final tree (HEAD `da9d159`). The host gates ran in the main checkout. The Docker gates ran in the container of `scripts/docker-linux-test/run.sh`.
+All gates ran on the tree at `da9d159`. The commit `e230f65` after it changes only two docs (`roots.md`, `write-log.md`), and no test reads them, so the gate results stand. The host gates ran in the main checkout. The Docker gates ran in the container of `scripts/docker-linux-test/run.sh`.
 
 - `scripts/safety/clippy.sh`: `target/34-fix-gate-clippy.log`, `EXIT=0` (`CLIPPY ... result=ok`, `UNSAFE files=36 tokens=163 result=ok`).
 - Host `cargo test --workspace`: `target/34-fix-gate-workspace.log`, `EXIT=0`, 104 `test result: ok`, 0 `FAILED`.
 - Docker `run.sh roots-smoke`: `target/34-fix-roots-smoke.log`, `EXIT=0`. All steps are ok, also the new `tag-no-file`.
 - Docker `run.sh test`: `target/34-fix-gate-docker.log`, `EXIT=0`, 105 `test result: ok`, 0 `FAILED`.
+- `shutdown()` has one production caller (`destroy` in `fuse_callbacks.rs`), so `final_commit_ok` holds the result of that one final commit.
+- No test covers "a later mount with a good clock gives the full 24 h" from start to end, because `start` has no clock input. The sweep tests (`orphan_temp_gets_a_ttl` and others) cover that mechanism.
 - Targeted runs: `--test temp_branch_tests` gives 21 passed, and `--lib mount` gives 75 passed.
 - The doc lines added by these fixes have no "-ing" words (checked with grep). Each quoted message matches a string literal in `crates/slicefs-cli/src`.
 
@@ -134,6 +136,6 @@ All gates ran on the final tree (HEAD `da9d159`). The host gates ran in the main
 
 ---
 
-_Fixed: 2026-12-01T12:30:00Z_
+_Fixed: 2026-12-01T12:22:06Z_
 _Fixer: Claude (gsd-code-fixer)_
 _Iteration: 1_
