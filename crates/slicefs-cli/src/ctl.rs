@@ -223,7 +223,9 @@ pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: 
             if fs.is_shut_down() {
                 continue;
             }
-            serve_once(&dir, || fs.is_shut_down(), |op| handle(&fs, &store, node_id, op));
+            // A stop with no shutdown first (a crash, `Started::stop`) also
+            // ends the claims: the stop waits for at most one request.
+            serve_once(&dir, || fs.is_shut_down() || signal.is_stopped(), |op| handle(&fs, &store, node_id, op));
         }
         // The lock goes last, after the last reply.
         drop(lock);
@@ -448,7 +450,7 @@ fn request_id(name: &str) -> Option<RefId> {
 
 /// Serve every request in `dir` once, the oldest first (UUIDv7 names sort
 /// by time). `is_shut_down` is checked before each claim: after the start
-/// of a shutdown, nothing more is claimed. A name that is not a request, or
+/// of a shutdown or a stop of the thread, nothing more is claimed. A name that is not a request, or
 /// an entry that is not a regular file (a symlink), is left as it is.
 pub(crate) fn serve_once(
     dir: &Path,

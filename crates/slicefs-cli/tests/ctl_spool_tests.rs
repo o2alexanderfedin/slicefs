@@ -291,6 +291,44 @@ fn a_stop_with_no_shutdown_joins_the_server() {
     drop(take_server_lock(&store).expect("server.lock is free after the stop"));
 }
 
+/// Wait up to the deadline until `f` is true.
+fn wait_for(what: &str, f: impl Fn() -> bool) {
+    let t = Instant::now();
+    while !f() {
+        assert!(t.elapsed() < DEADLINE, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Review WR-01: a stop with no shutdown (a crash) claims no request after
+/// the stop, and the join waits for at most the one request in flight.
+/// The two requests come together, so one look of the server sees both.
+/// Request 1 (`root commit` on a mount with a change) waits for the gate
+/// that the test holds. The stop starts, then the gate goes free: request 1
+/// ends, and request 2 stays unclaimed.
+#[test]
+fn a_stop_with_no_shutdown_claims_no_more_requests() {
+    let (_dir, store, _main) = seeded();
+    let started = mount(&store);
+    write_file(&started.fs, "dirty.txt", b"change");
+    let ctl = store.join("ctl");
+    let (first, second) = (v7(1), v7(2));
+    let gate = started.fs.gate_shared();
+    std::fs::write(ctl.join(format!("{first}.req")), format!(r#"{{"schema":1,"id":"{first}","op":{{"commit":{{"sel":null,"message":null,"snapshot":false,"name":null}}}}}}"#)).unwrap();
+    std::fs::write(ctl.join(format!("{second}.req")), format!(r#"{{"schema":1,"id":"{second}","op":"list"}}"#)).unwrap();
+    wait_for("request 1 waits for the gate", || ctl.join(format!("{first}.running")).exists() && started.fs.test_gate_exclusive_waiters() > 0);
+    let fs = std::sync::Arc::clone(&started.fs);
+    let stopper = std::thread::spawn(move || fs.stop_ctl());
+    // The stop sets its signal before it joins; give it that moment.
+    std::thread::sleep(Duration::from_millis(300));
+    drop(gate);
+    stopper.join().unwrap();
+    assert!(ctl.join(format!("{first}.res")).exists(), "request 1 got its reply");
+    assert!(ctl.join(format!("{second}.req")).exists(), "request 2 was not claimed: {:?}", spool_files(&store));
+    assert!(!ctl.join(format!("{second}.res")).exists(), "request 2 did not run");
+    crash(started);
+}
+
 /// [Spool layout], T-35-06: a `ctl` that is not a directory refuses the
 /// mount. The refused start leaves the store lock and the root lock free,
 /// and an offline command works.
