@@ -268,6 +268,47 @@ fn list_text_props_column_leaves_out_the_reserved_properties() {
     assert!(!text.contains("default="), "{text}");
 }
 
+/// WR-01: a ref is named like the ID prefix that `root list` would show for
+/// another ref. The list shows a longer prefix, so the text that a user
+/// copies from the list selects the ref of the line, and `root delete` of
+/// it deletes that ref, not the one with the name.
+#[test]
+fn a_name_never_shadows_a_listed_prefix() {
+    let (_dir, store, _main) = seeded();
+    // The two IDs differ in their 3rd hex digit, and the seeded ID is from
+    // today, so 6 digits of `listed` are unique among the IDs.
+    let listed_id = RefId::new_v7(1_600_000_000_000, [7; 10]);
+    let six = listed_id.hex()[..6].to_owned();
+    let named_id = RefId::new_v7(1_900_000_000_000, [8; 10]);
+    {
+        let io = Arc::new(Mutex::new(content::store_io(&store).unwrap()));
+        let mut meta = common::load_attached(&store, io.clone());
+        meta.set_wal(create_wal(WalConfig::PerOp, &store, next_segment(&store)).unwrap());
+        let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+        for (id, name) in [(listed_id, "listed"), (named_id, six.as_str())] {
+            let target = fs.meta().head_commit().unwrap();
+            let props = [("name".to_owned(), name.to_owned())].into_iter().collect();
+            fs.meta().put_ref(RefEntry { id, kind: RefKind::Branch, target, created_at: 1_700_000_000, parent: None, props }).unwrap();
+        }
+        fs.meta().commit().unwrap();
+        fs.meta().shutdown_wal().unwrap();
+        fs.content().close().unwrap();
+    }
+
+    let short = listed(&store, &listed_id)["id_short"].as_str().unwrap().to_owned();
+    assert_eq!(short, listed_id.hex()[..7], "one digit past the name {six}");
+    let out = slicefs(&["root".as_ref(), "list".as_ref(), store.as_os_str()]);
+    let text = String::from_utf8(out.stdout).unwrap();
+    let row = text.lines().find(|l| l.contains("listed")).unwrap();
+    assert!(row.starts_with(&format!("{short} ")), "{text}");
+
+    let out = root("delete", &store, &[&short]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with(&format!("deleted {listed_id} (listed)")), "{}", String::from_utf8_lossy(&out.stdout));
+    let reg = registry_of(&store);
+    assert!(reg.get(&listed_id).is_none() && reg.get(&named_id).is_some(), "the delete hit the wrong ref");
+}
+
 /// `slicefs root create <store> <extra...>`.
 fn create(store: &Path, extra: &[&str]) -> Output {
     let mut args: Vec<&std::ffi::OsStr> = vec!["root".as_ref(), "create".as_ref(), store.as_os_str()];

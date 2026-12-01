@@ -8,7 +8,10 @@ objects of every ref target, so a ref keeps a state of the store alive.
 A ref has these parts:
 
 - An ID (a UUIDv7). The commands show the shortest prefix of it that is unique
-  in the store, with at least 6 hex digits.
+  in the store, with at least 6 hex digits. A command reads a name before an
+  ID prefix (see the section on the `<ref>` argument). So when a prefix is
+  equal to the name of a ref, the commands show a longer prefix. The prefix
+  that a command shows always selects the ref of its line.
 - A kind: `branch`, `tag`, `pin` or `temp` (a temporary branch).
 - A target commit, a creation time and an optional parent commit.
 - Properties. The usual one is `name`. A ref does not need a name.
@@ -34,7 +37,7 @@ The text output has one line for each ref, with these columns:
 
 | Column | Value |
 |---|---|
-| `ID` | The shortest unique prefix of the ref ID (6 hex digits or more) |
+| `ID` | The shortest unique prefix of the ref ID (6 hex digits or more) that is not equal to a ref name |
 | `KIND` | `branch`, `tag`, `pin` or `temp` |
 | `NAME` | The `name` property, or `-` |
 | `TARGET` | 12 hex digits of the target commit hash (digits 3 to 14; the first 2 digits are the tag of the hash) |
@@ -476,7 +479,8 @@ record in it. The next commit removes that file.
 Shows the pins of the store. It shows the same columns as `root list` (see
 the section on `root list`) and prints the same JSON with `schema` 1, but
 only for refs of kind `pin`. The ID prefix is unique among all refs of the
-store, not only among the pins. A pin has no `PARENT`. This is a line of the
+store, not only among the pins, and it is not equal to the name of any ref. A
+pin has no `PARENT`. This is a line of the
 text output:
 
 ```

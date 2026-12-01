@@ -495,7 +495,34 @@ impl Registry {
     /// one more than the longest prefix it shares with a neighbour (IDs are
     /// sorted, so the neighbours are the closest), at least 6 and at most
     /// 32 (D16). One pass, no allocation per pair.
+    ///
+    /// A selector is tried as a `name` before it is tried as a prefix (see
+    /// [`Registry::resolve`]). So a prefix that is equal to the name of any
+    /// ref (of any kind) is made longer, one digit at a time, until no name
+    /// is equal to it: the text that a listing shows always selects the ref
+    /// of its line (WR-01). The names are a set of at most `MAX_REFS`
+    /// borrowed strings.
     pub fn short_prefix_lens(&self) -> Vec<usize> {
+        let names: std::collections::HashSet<&str> = self.refs.values().filter_map(|e| e.props.get("name").map(String::as_str)).collect();
+        self.id_prefix_lens()
+            .into_iter()
+            .zip(self.refs.keys())
+            .map(|(mut len, id)| {
+                if !names.is_empty() {
+                    let hex = id.hex();
+                    // At 32 digits the text is a full ID, which `resolve`
+                    // reads before any name.
+                    while len < 32 && names.contains(&hex[..len]) {
+                        len += 1;
+                    }
+                }
+                len
+            })
+            .collect()
+    }
+
+    /// The part of [`Registry::short_prefix_lens`] that looks at the IDs only.
+    fn id_prefix_lens(&self) -> Vec<usize> {
         const MIN_PREFIX: usize = 6;
         let ids: Vec<&RefId> = self.refs.keys().collect();
         let common = |a: &RefId, b: &RefId| -> usize {
@@ -1689,6 +1716,35 @@ mod tests {
         assert_eq!(r.resolve("deadbeef01", branches).unwrap().id, named.id);
         // Not a name, so it is read as a prefix.
         assert_eq!(r.resolve("deadbeef0", branches).unwrap().id, by_id.id);
+    }
+
+    /// WR-01: a shown prefix never equals a ref name, so the selector gives
+    /// back the ref of the listing line, also when names look like IDs.
+    #[test]
+    fn shown_prefixes_are_never_a_name() {
+        let target = at(&[0x01, 0x95, 0xf3, 0xa2, 0x77], RefKind::Branch, None);
+        let r = registry_of(vec![
+            target.clone(),
+            at(&[0x10], RefKind::Branch, Some("0195f3")),
+            at(&[0x20], RefKind::Tag, Some("0195f3a")),
+            at(&[0x30], RefKind::Pin, Some("0195f3a2")),
+            // Not equal to a prefix: no effect.
+            at(&[0x40], RefKind::Pin, Some("0195F3A27")),
+            at(&[0x50], RefKind::Pin, Some("0195f3a2-7")),
+        ]);
+        let lens = r.short_prefix_lens();
+        let shown: Vec<(&RefEntry, usize)> = r.iter().zip(lens).collect();
+        let (_, len) = shown.iter().find(|(e, _)| e.id == target.id).unwrap();
+        assert_eq!(*len, 9, "past the names 0195f3, 0195f3a and 0195f3a2");
+        for (e, len) in &shown {
+            let prefix = &e.id.hex()[..*len];
+            assert!(r.iter().all(|o| o.props.get("name").map(String::as_str) != Some(prefix)), "{prefix} is a name");
+            assert_eq!(r.resolve(prefix, any_kind).unwrap().id, e.id, "{prefix}");
+            let kind = e.kind;
+            assert_eq!(r.resolve(prefix, |k| k == kind).unwrap().id, e.id, "{prefix} with only the kind {}", kind.name());
+        }
+        // Name before prefix (D16) still holds for a selector that a user types.
+        assert_eq!(r.resolve("0195f3", any_kind).unwrap().props.get("name").map(String::as_str), Some("0195f3"));
     }
 
     #[test]
