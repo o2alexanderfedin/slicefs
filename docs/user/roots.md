@@ -960,8 +960,9 @@ The mounted ref:
   the registry are synced, under each `--wal-strategy` (also `no-wal`). A
   crash of the mount after the reply keeps the commit.
 - With no change, the reply is the hash that the ref has, and the mount
-  writes nothing. A change is a change that is not committed, or a file that
-  is open and has a write since its last flush.
+  writes nothing, except the removals of the expiry pass of step 5. A change
+  is a change that is not committed, or a file that is open and has a write
+  since its last flush.
 - A file that is still open: the bytes that its handle wrote in order are in
   the commit. Bytes that are only in RAM (writes out of order, and a changed
   part of an old file) are not in the commit, as for the commit timer. A
@@ -1351,7 +1352,9 @@ note: the mount of <store> gave no answer; the list shows the last committed sta
 ```
 
 Ctrl-C stops the command, but the request stays, and the mount can still run
-it. The next mount start removes it.
+it. Then its reply (`<id>.res`) stays in `ctl/`, because no command reads it.
+A `<id>.req.tmp` of a command that stopped before its rename also stays. The
+next mount start removes these files.
 
 At an unmount, the mount stops the request thread before its final commit.
 The stop waits for the request that runs at that time, if there is one.
@@ -1407,7 +1410,14 @@ for the requests before it. The server and the command look for files every
   clone`, `root delete`, `pin add`, `pin rm`, and the tag of `root commit
   --snapshot`) waits for at most one commit and one sync of its record.
   The expiry pass of the command (see "Expiry") adds one such wait for each
-  ended ref that it removes.
+  ended ref that it removes. Two requests wait more:
+  - `root delete --force` of the default branch writes two synced records:
+    the removal of the property `default`, then the removal of the ref. Each
+    one waits for at most one commit and one sync.
+  - `root create` makes a commit of an empty tree before its record. That
+    commit syncs the chunk store of the mount, so it also waits for the
+    pack data of the mount that is not synced yet. When a GC begins during
+    that commit, the command makes the commit one more time.
 - `root commit`, `root clone` and `pin add --ref` stop the commits of the
   mount from the read of a commit to the write of the ref at that commit:
   the commit timer and the start of a GC wait for the end of the request.
