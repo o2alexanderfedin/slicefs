@@ -21,8 +21,9 @@
 //! A mount start (a writable mount, and a tag or pin mount of a writable
 //! store) does three steps in this order, after the root lock and before
 //! the flusher, the online GC and the commit timer start ([`prepare`]):
-//! make `ctl/` with mode 0700 (or set that mode), remove every file in it
-//! except `server.lock`, then take the lock. The thread starts last
+//! make `ctl/` with mode 0700 (or set that mode; a `ctl/` of another user
+//! refuses the mount), remove every file in it except a regular
+//! `server.lock`, then take the lock. The thread starts last
 //! ([`start_server`]). The cleanup comes before the lock, so it never
 //! removes the request of a client that saw the lock (Pitfall 5); a stale
 //! request of a crashed mount never runs. A mount of a store that this
@@ -38,7 +39,7 @@
 use std::error::Error;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -160,19 +161,25 @@ pub(crate) struct Prepared {
 }
 
 /// The first part of a server start: `ctl/` with mode 0700, every file in
-/// it except `server.lock` removed, then the exclusive lock on
-/// `server.lock`. A `ctl` that is not a directory refuses the mount.
+/// it except a regular `server.lock` removed, then the exclusive lock on
+/// `server.lock`. A `ctl` that is not a directory, or that belongs to
+/// another user than the user of the mount, refuses the mount (the spool
+/// is private: review WR-03). The open of `server.lock` follows no symlink.
 pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
     let dir = store.join(CTL_DIR);
     match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() => std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?,
+        Ok(m) if m.is_dir() => {
+            check_owner(store, m.uid(), euid())?;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
         Ok(_) => return Err(format!("{}/{CTL_DIR} is not a directory; remove it, then mount again", store.display()).into()),
         Err(e) if e.kind() == ErrorKind::NotFound => std::fs::DirBuilder::new().mode(0o700).create(&dir)?,
         Err(e) => return Err(e.into()),
     }
     for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;
-        if entry.file_name() == SERVER_LOCK {
+        // `file_type` does not follow a symlink.
+        if entry.file_name() == SERVER_LOCK && entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
         let path = entry.path();
@@ -186,7 +193,16 @@ pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
             Err(e) => return Err(format!("cannot remove {}: {e}", path.display()).into()),
         }
     }
-    let file = header::Flock(OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(SERVER_LOCK))?);
+    let path = dir.join(SERVER_LOCK);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let file = header::Flock(file);
     let t = Instant::now();
     loop {
         match file.0.try_lock() {
@@ -199,6 +215,22 @@ pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
     }
+}
+
+/// Refuse a `ctl` folder of `store` whose owner `owner` is not `euid`, the
+/// user of the mount: another user could read and write the spool.
+fn check_owner(store: &Path, owner: u32, euid: u32) -> Result<(), Box<dyn Error>> {
+    if owner == euid {
+        return Ok(());
+    }
+    Err(format!("{}/{CTL_DIR} belongs to another user (uid {owner}); remove it, then mount again", store.display()).into())
+}
+
+/// The effective user ID of the process.
+fn euid() -> u32 {
+    // SAFETY: `geteuid` takes no argument, touches no memory of the caller
+    // and always succeeds (POSIX).
+    unsafe { libc::geteuid() }
 }
 
 /// The last part of a server start: spawn the thread `slicefs-ctl`. It owns
@@ -483,11 +515,7 @@ pub(crate) fn serve_once(
             Err(e) => (Outcome::Error(e), Vec::new()),
         };
         let response = Response { schema: SCHEMA, id: id.to_string(), result, notes };
-        let tmp = dir.join(format!("{id}.res.tmp"));
-        let written = serde_json::to_vec(&response)
-            .map_err(std::io::Error::other)
-            .and_then(|body| std::fs::write(&tmp, body))
-            .and_then(|()| std::fs::rename(&tmp, dir.join(format!("{id}.res"))));
+        let written = serde_json::to_vec(&response).map_err(std::io::Error::other).and_then(|body| write_reply(dir, &id, &body));
         if let Err(e) = written {
             eprintln!("[slicefs-ctl] the reply to request {id} failed: {e}");
         }
@@ -495,9 +523,29 @@ pub(crate) fn serve_once(
     }
 }
 
+/// Write the reply `body` of `id`: `<id>.res.tmp`, then a rename to
+/// `<id>.res`. A stale `<id>.res.tmp` is removed first, and the new file is
+/// made with `create_new` (`O_EXCL`), so a symlink there is never followed
+/// (review WR-03).
+fn write_reply(dir: &Path, id: &RefId, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = dir.join(format!("{id}.res.tmp"));
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(body)?;
+    std::fs::rename(&tmp, dir.join(format!("{id}.res")))
+}
+
 /// Read and check the claimed request `path` of `id`.
 fn read_request(path: &Path, id: &RefId) -> Result<Op, String> {
-    let file = File::open(path).map_err(|e| format!("request {id} cannot be read: {e}"))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("request {id} cannot be read: {e}"))?;
     let mut body = Vec::new();
     file.take(MAX_BODY + 1).read_to_end(&mut body).map_err(|e| format!("request {id} cannot be read: {e}"))?;
     if body.len() as u64 > MAX_BODY {
@@ -882,6 +930,74 @@ mod tests {
         prepare(tmp.path()).expect("the lock is free");
         assert!(t.elapsed() < Duration::from_millis(100), "no retry: {:?}", t.elapsed());
         drop(copy);
+    }
+
+    /// Review WR-03: a `ctl` folder of another user refuses the mount, with
+    /// a text that names the folder and the owner.
+    #[test]
+    fn a_ctl_folder_of_another_user_is_refused() {
+        let store = Path::new("/s");
+        assert!(check_owner(store, 501, 501).is_ok());
+        assert_eq!(check_owner(store, 0, 501).unwrap_err().to_string(), "/s/ctl belongs to another user (uid 0); remove it, then mount again");
+    }
+
+    /// Review WR-03: a `server.lock` that is a symlink is removed at the
+    /// start, and the server makes no file at the target of the link.
+    #[test]
+    fn a_symlink_server_lock_is_removed_and_not_followed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctl = tmp.path().join(CTL_DIR);
+        std::fs::DirBuilder::new().mode(0o700).create(&ctl).unwrap();
+        let outside = tmp.path().join("outside");
+        symlink(&outside, ctl.join(SERVER_LOCK)).unwrap();
+        let prepared = prepare(tmp.path()).unwrap();
+        assert!(!outside.exists(), "no file at the target of the link");
+        assert!(std::fs::symlink_metadata(ctl.join(SERVER_LOCK)).unwrap().file_type().is_file(), "server.lock is a regular file now");
+        drop(prepared);
+    }
+
+    /// Review WR-03: a `server.lock` that is a folder is removed at the
+    /// start, and the server takes a new lock file.
+    #[test]
+    fn a_folder_server_lock_is_removed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctl = tmp.path().join(CTL_DIR);
+        std::fs::create_dir_all(ctl.join(SERVER_LOCK).join("x")).unwrap();
+        let prepared = prepare(tmp.path()).unwrap();
+        assert!(std::fs::symlink_metadata(ctl.join(SERVER_LOCK)).unwrap().file_type().is_file());
+        drop(prepared);
+    }
+
+    /// Review WR-03: a symlink at `<id>.res.tmp` is not followed. The reply
+    /// goes to a new file, and the target of the link stays as it was.
+    #[test]
+    fn the_reply_does_not_follow_a_symlink() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("ctl");
+        std::fs::create_dir(&dir).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, b"keep").unwrap();
+        let a = id(1);
+        std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
+        symlink(&outside, dir.join(format!("{a}.res.tmp"))).unwrap();
+        serve_once(&dir, || false, |_| (Ok(Reply::Registry { checkpoint: String::new() }), Vec::new()));
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep", "the target of the link is unchanged");
+        assert!(std::fs::symlink_metadata(dir.join(format!("{a}.res"))).unwrap().file_type().is_file());
+        assert_eq!(response(&dir, &a).result, Outcome::Ok(Reply::Registry { checkpoint: String::new() }));
+        assert_eq!(listing(&dir), vec![(format!("{a}.res"), false)], "only the reply stays");
+    }
+
+    /// Review WR-03: a `<id>.res.tmp` that is a folder is not removed, and
+    /// the reply fails: no `.res` comes, and the claim goes.
+    #[test]
+    fn a_folder_at_the_reply_path_fails_the_reply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let a = id(1);
+        std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
+        std::fs::create_dir_all(dir.join(format!("{a}.res.tmp")).join("x")).unwrap();
+        serve_once(dir, || false, |_| (Ok(Reply::Registry { checkpoint: String::new() }), Vec::new()));
+        assert_eq!(listing(dir), vec![(format!("{a}.res.tmp"), false)], "no reply, no claim");
     }
 
     #[test]

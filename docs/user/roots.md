@@ -1282,7 +1282,13 @@ The requests go through files in the folder `ctl/` of the store:
 
 - The mount makes `ctl/` with mode 0700 when it starts, or sets that mode. If
   `ctl` is there and is not a folder, the mount stops with `<store>/ctl is not
-  a directory; remove it, then mount again`.
+  a directory; remove it, then mount again`. If `ctl/` belongs to a user
+  other than the user of the mount, the mount stops with `<store>/ctl belongs
+  to another user (uid <n>); remove it, then mount again`. `<n>` is the user
+  ID of the owner.
+- The server opens `ctl/server.lock` and writes its replies with no symlink
+  followed. A `server.lock` that is not a regular file is removed at the
+  mount start.
 - A request is one file, named by a UUIDv7. The command writes
   `<id>.req.tmp` and renames it to `<id>.req`. The server renames it to
   `<id>.running`, runs it, writes `<id>.res.tmp` and renames it to
@@ -1318,8 +1324,8 @@ The stop waits for the request that runs at that time, if there is one.
 
 ### Files that a mount left
 
-A mount start removes every file in `ctl/` except `server.lock` before it
-takes the server lock. So a request that a crashed mount left never runs.
+A mount start removes every file in `ctl/` except a regular `server.lock`
+before it takes the server lock. So a request that a crashed mount left never runs.
 
 ### A store that this release can only read
 
