@@ -308,6 +308,28 @@ fn pin_rm_takes_pins_only() {
     assert!(err.contains("no ref matches \"keep\""), "{err}");
 }
 
+/// MNT-02: a pin whose root lock a process holds is refused by `pin rm`, and
+/// nothing is written (the lock file of a held ref stays). After the holder
+/// lets go, the removal works.
+#[test]
+fn pin_rm_refuses_a_held_pin() {
+    let (_dir, store, _) = seeded();
+    let id = pin_main(&store, "keep");
+    let listing = segment_listing(&store);
+    let checkpoint = registry_of(&store).encode_checkpoint();
+    let held = slicefs_cli::roots::RootLock::try_acquire(&store, &id, false).unwrap().expect("the lock is free");
+    let err = failed(&pin("rm", &store, &["keep"]), 1);
+    assert!(err.contains(&format!("ref {id} is mounted; unmount it first")), "{err}");
+    assert_eq!(segment_listing(&store), listing);
+    assert_eq!(registry_of(&store).encode_checkpoint(), checkpoint);
+    assert!(slicefs_cli::roots::RootLock::path(&store, &id).exists(), "the lock file of a held ref stays");
+
+    drop(held);
+    let out = pin("rm", &store, &["keep"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(registry_of(&store).get(&id).is_none());
+}
+
 /// A pin is a clone source: the clone is a branch at the commit of the pin.
 #[test]
 fn a_pin_is_a_clone_source() {
