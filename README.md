@@ -176,10 +176,14 @@ For deep detail, see `.planning/PROJECT.md` and the per-phase artifacts under `.
 
 ## License
 
-SliceFS is **dual-licensed**:
+SliceFS is licensed under either of
 
-- **AGPL-3.0-or-later** for open-source and internal use — see [LICENSE](./LICENSE).
-- **Commercial license** for organizations that need to avoid AGPL's source-disclosure obligations (e.g. embedding in closed-source products or offering a proprietary hosted service) — see [COMMERCIAL-LICENSE.md](./COMMERCIAL-LICENSE.md).
+- Apache License, Version 2.0 ([LICENSE-APACHE](./LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](./LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option. You may use, modify and distribute SliceFS, including in closed-source products and hosted services, with no copyleft or source-disclosure obligations. The Apache-2.0 option includes an express patent grant.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in SliceFS by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
 ## Contributors
 

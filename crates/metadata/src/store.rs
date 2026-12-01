@@ -1058,10 +1058,9 @@ impl DictMetadataStore {
         }
         self.check_dir(parent_ino)?;
         let mut dir_meta = meta.clone();
-        // Ensure mode has directory type bit
-        if dir_meta.mode & S_IFMT != S_IFDIR {
-            dir_meta.mode |= S_IFDIR;
-        }
+        // The type is a directory: replace any other type bits (an OR of
+        // S_IFDIR into S_IFREG would give S_IFSOCK).
+        dir_meta.mode = (dir_meta.mode & !S_IFMT) | S_IFDIR;
         // Take the number first; `inode_alloc` is released before the parent
         // directory is read or changed.
         let ino = self.insert_inode(at, &dir_meta)?;
@@ -4118,6 +4117,25 @@ mod tests {
         assert_eq!(store.lookup(1, "d").unwrap(), 9);
         assert_eq!(store.inode_count(), count);
         assert_eq!(store.get_inode(1).unwrap().nlinks, root_links + 2);
+    }
+
+    /// A new directory is a directory whatever type bits its meta has:
+    /// with none, and with the bits of a regular file (OR-ing S_IFDIR into
+    /// S_IFREG would give S_IFSOCK). `.` and `..` are not names to create.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+    fn create_directory_sets_the_directory_type() {
+        let (_d, store) = make_store();
+        for (name, mode) in [("plain", 0o755), ("was-file", 0o100_644)] {
+            let meta = InodeMeta { mode, ..new_dir_meta() };
+            let ino = store.create_directory(1, name, &meta).unwrap();
+            let got = store.get_inode(ino).unwrap().mode;
+            assert_eq!(got & S_IFMT, S_IFDIR, "{name}: mode {got:o}");
+            assert_eq!(got & 0o7777, mode & 0o7777, "{name}: the permission bits stay");
+        }
+        for bad in [".", ".."] {
+            assert!(matches!(store.create_directory(1, bad, &new_dir_meta()), Err(MetaError::InvalidName(_))), "{bad}");
+        }
     }
 
     /// A store on a `MemIo` chunk store (for its hold knobs); also its `io`.

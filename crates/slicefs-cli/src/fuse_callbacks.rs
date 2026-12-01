@@ -5,8 +5,9 @@
 //! and map results to fuser reply types.
 //!
 //! All business logic lives in `filesystem.rs` / `handlers.rs`; this module
-//! handles only the FUSE protocol layer and is excluded from coverage reporting
-//! because fuser's Request/Reply types cannot be constructed in unit tests.
+//! handles only the FUSE protocol layer. fuser's Request/Reply types cannot be
+//! constructed in unit tests, so a real in-process mount test on Linux
+//! (`tests/fuse_mount_tests.rs`) covers these callbacks.
 
 use std::ffi::OsStr;
 use std::io;
@@ -28,7 +29,7 @@ use crate::handlers::{
     handle_getxattr, handle_link, handle_listxattr, handle_lookup, handle_mkdir,
     handle_mknod, handle_open, handle_read, handle_readlink,
     handle_release, handle_removexattr, handle_rename, handle_rmdir, handle_setattr,
-    handle_setxattr, handle_statfs, handle_symlink, handle_unlink, handle_write_admitted, handle_write_retrying,
+    handle_setxattr_flags, handle_statfs, handle_symlink, handle_unlink, handle_write_admitted, handle_write_retrying,
     AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, LockResult,
     OpenResult, StatfsResult, WriteResult, XattrResult,
 };
@@ -602,10 +603,15 @@ impl Filesystem for MountedFs {
         self.run(value.len(), move || {
             fuse_trace!("[{}][FUSE] setxattr: ENTRY ino={}, name={:?}, value_len={}, flags={:#x}, position={}", ts(), ino, name, value.len(), _flags, _position);
             let name_str = name.to_str().unwrap_or("");
-            match serve(&fs, || handle_setxattr(&fs, ino, name_str, &value)) {
+            match serve(&fs, || handle_setxattr_flags(&fs, ino, name_str, &value, _flags)) {
                 EmptyResult::Ok => {
                     fuse_trace!("[{}][FUSE] setxattr: EXIT ino={}, name={:?} -> ok", ts(), ino, name);
                     reply.ok();
+                }
+                // XATTR_REPLACE on a missing name: ENODATA on Linux, ENOATTR on macOS.
+                EmptyResult::Error(e) if e == libc::ENODATA => {
+                    fuse_trace!("[{}][FUSE] setxattr: EXIT ino={}, name={:?} -> NO_XATTR (replace of a missing name)", ts(), ino, name);
+                    reply.error(Errno::NO_XATTR);
                 }
                 EmptyResult::Error(errno) => {
                     fuse_trace!("[{}][FUSE] setxattr: EXIT ino={}, name={:?} -> error {}", ts(), ino, name, errno);

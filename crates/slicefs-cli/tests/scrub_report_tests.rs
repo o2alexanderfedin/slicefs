@@ -311,3 +311,23 @@ fn a_tag_only_chunk_is_scrubbed() {
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
     assert_eq!(v["bad_objects"], 1, "{stdout}");
 }
+
+/// A damaged chunk of a spilled xattr value: the text report names the
+/// file with the xattr.
+#[test]
+fn a_damaged_xattr_value_names_the_xattr() {
+    let (_dir, store) = seeded_with_big(&data(55, 8 << 10));
+    let value = data(56, 200 << 10);
+    let fs = open_fs(&store);
+    write_file(&fs, "x.txt", b"small");
+    let (ino, _) = fs.test_lookup(1, "x.txt").unwrap();
+    fs.test_setxattr(ino, "user.big", &value).unwrap();
+    close_fs(fs);
+
+    damage_largest_chunk(&store, &value);
+
+    let out = scrub(&store, false);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.lines().any(|l| l.trim() == "live: /x.txt (xattr user.big)"), "{text}");
+}

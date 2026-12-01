@@ -97,6 +97,18 @@ impl Default for ObjectKey {
 mod tests {
     use super::*;
 
+    /// The default key is the zero key; the digest is the bytes after the tag.
+    #[test]
+    fn default_is_zero_and_digest_drops_the_tag() {
+        assert_eq!(ObjectKey::default(), ObjectKey::ZERO);
+        let mut d = [0u8; DIGEST_BYTES];
+        d[0] = 0xab;
+        d[DIGEST_BYTES - 1] = 0xcd;
+        let k = ObjectKey::new(0x1e, d);
+        assert_eq!(k.tag(), 0x1e);
+        assert_eq!(k.digest(), &d);
+    }
+
     #[test]
     fn from_hex_round_trips_to_hex() {
         let mut digest = [0u8; DIGEST_BYTES];

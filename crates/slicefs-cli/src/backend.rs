@@ -304,4 +304,18 @@ mod tests {
         }
         assert!(select_backend(None, false, (2, 0, 0), true).is_ok());
     }
+
+    /// Linux has no FUSE-T and no `sw_vers`: no FSKit, and the automatic
+    /// choice fails with the install hint (a mount on Linux never calls it;
+    /// this is what a call there gives).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_selection_without_fuse_t_names_the_install() {
+        assert!(!check_macos_version_26_or_later());
+        assert!(!is_fskit_available());
+        if detect_fuse_t_version().is_none() {
+            let err = select_backend_auto(None, false).unwrap_err();
+            assert!(err.starts_with("FUSE-T not found") && err.contains("github.com/macos-fuse-t/fuse-t"), "{err}");
+        }
+    }
 }

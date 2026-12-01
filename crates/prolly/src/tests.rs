@@ -1383,3 +1383,25 @@ fn visit_skipping_asks_before_loading_every_node() {
     let all: Vec<_> = visit_ids(&ctx, &root).into_iter().map(|g| g.0).collect();
     assert_eq!(asked, all);
 }
+
+/// Each error says what went wrong in one line that starts with "prolly:";
+/// only a store error has a source.
+#[test]
+fn errors_name_the_problem_and_the_store_error_is_the_source() {
+    use std::error::Error as _;
+    let cases = [
+        (Error::Corrupt("bad header".into()), "prolly: damaged data: bad header"),
+        (Error::EntryTooLarge { len: 9000, max: 4096 }, "prolly: entry of 9000 bytes is above the limit 4096"),
+        (Error::KeyTooLarge { len: 300, max: 256 }, "prolly: key of 300 bytes is above the limit 256"),
+        (Error::Unsorted, "prolly: keys are not strictly ascending"),
+    ];
+    for (e, want) in cases {
+        assert_eq!(e.to_string(), want);
+        assert!(e.source().is_none(), "{want}");
+    }
+    let v = Error::RuleVersion { found: RULE_VERSION.wrapping_add(1) }.to_string();
+    assert!(v.starts_with("prolly: node of boundary rule version") && v.contains(&format!("knows version {RULE_VERSION} only")), "{v}");
+    let store = Error::from(chunk_store::Error::Corrupt("x".into()));
+    assert!(store.to_string().starts_with("prolly: chunk store: "), "{store}");
+    assert!(store.source().is_some(), "a store error has its source");
+}

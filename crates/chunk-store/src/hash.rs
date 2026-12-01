@@ -164,6 +164,16 @@ mod tests {
         assert_eq!(Sha256.name(), "sha256");
     }
 
+    /// A hasher in an error or log line (`{:?}` of `dyn ObjectHasher`) is
+    /// its name, as `--hash` takes it.
+    #[test]
+    fn debug_of_a_hasher_is_its_name() {
+        let hashers: [&dyn ObjectHasher; 2] = [&Sha256, &Blake3_256];
+        for h in hashers {
+            assert_eq!(format!("{h:?}"), h.name());
+        }
+    }
+
     /// The speed of SHA-256 on 8 KiB blocks, by hand only (VALIDATION manual
     /// check): over 1,000 MB/s means a hardware path, about 250 MB/s the
     /// soft path. Run it in release mode.

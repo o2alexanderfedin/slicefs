@@ -167,6 +167,8 @@ This replaces the earlier design, where all xattrs of a file were one
 serialized set, inline or spilled as one object. With that design a file with
 many or large xattrs had to be read and written whole in RAM.
 
-Known gap: setxattr ignores the flags `XATTR_CREATE` and `XATTR_REPLACE`. A
-set always writes the entry, so "create only" and "replace only" are not
-checked and not atomic.
+setxattr checks the flags `XATTR_CREATE` and `XATTR_REPLACE` in the same
+inode hold as the set: `XATTR_CREATE` on a name that exists is EEXIST,
+`XATTR_REPLACE` on a name that does not exist is ENODATA (ENOATTR on macOS),
+and both flags at once are EINVAL. So two creates of one name cannot both
+succeed.

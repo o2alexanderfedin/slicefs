@@ -97,9 +97,11 @@ listxattr is a range scan of the inode prefix, in name byte order. A
 positioned read of a spilled value (the macOS resource fork) reads only the
 chunks of its range.
 
-Known gap: setxattr ignores `XATTR_CREATE` and `XATTR_REPLACE`. A set is a
-blind put of the entry, so "create only" and "replace only" are not checked
-and not atomic.
+setxattr checks the flags `XATTR_CREATE` and `XATTR_REPLACE` in the same
+inode hold as the set: `XATTR_CREATE` on a name that exists is EEXIST,
+`XATTR_REPLACE` on a name that does not exist is ENODATA (ENOATTR on macOS),
+and both flags at once are EINVAL. So two creates of one name cannot both
+succeed.
 
 ## GC mark
 
