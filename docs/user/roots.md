@@ -6,8 +6,9 @@ an optional parent commit and properties (for example `name`). GC keeps the
 objects of every ref target.
 
 This page describes the `root` commands and the `pin` commands that this
-release has. A command that changes the store also removes the refs that
-have reached their end time (see the section on expiry).
+release has. A command that changes the store, a mount start and an offline
+`slicefs gc` also remove the refs that have reached their end time (see the
+section on expiry).
 
 ## `slicefs root list <store>`
 
@@ -37,9 +38,17 @@ full commit hashes.
 `root list` takes no lock. It also runs while a mount holds the store.
 
 `mounted` shows that a live process holds the lock file `roots/<id>.lock`
-of the ref. A lock file with no holder is not `mounted`. In this release,
-`mount` does not take this lock yet, so a mounted store shows no `mounted`
-flag.
+of the ref. A lock file with no holder is not `mounted`. A mount takes the
+lock of the ref that it mounts for its whole life, and a crash frees it with
+the process. A mount that is refused because another process holds the lock
+stops with `ref <id> is mounted by another process; unmount it first`.
+
+A read-only mount writes nothing, so it does not make the lock file. It takes
+the lock (shared) only when the file `roots/<id>.lock` exists and can be
+opened. When the file does not exist, `root list` shows a read-only mount as
+not `mounted` (`"mounted": false` in the JSON). The shared store lock that the
+read-only mount holds still stops every command that changes the store,
+so no delete and no expiry can run while the mount runs.
 
 ## `slicefs root create <store> [--name N]`
 
@@ -216,10 +225,12 @@ A tag, a pin and a temp ref are never the last branch. `--force` removes the
 three refusals about the default branch and the last branch. The other
 refusals stay.
 
-In this release, a mount does not take the lock of its ref yet, so the check
-for a held lock does not see a mount. The store lock still refuses the
-command while a mount holds the store (see the message in the section on
-`root create`).
+A writable mount holds the lock of its ref for its whole life, so the check
+for a held lock sees it. A mount also holds the store lock, and the command
+checks that lock first. So a command on a mounted store stops with the
+message in the section on `root create`. The check of the ref lock is a
+second check. A read-only mount holds the ref lock only when the lock file
+exists (see the section on `root list`).
 
 The owner branch is the branch that the head of the store belongs to. When
 you delete it, the command first commits the head with no owner branch. The
@@ -483,9 +494,8 @@ delete` to remove a ref of any kind.
 
 The command tries the lock of the pin first, as `root delete` does. If a
 mount holds it, the command stops with `ref <id> is mounted; unmount it
-first` and writes nothing. In this release, a mount does not take this lock
-yet (see the section on `root delete`). The command removes the lock file
-after the removal.
+first` and writes nothing (see the section on `root delete` for the lock of a
+mount). The command removes the lock file after the removal.
 
 The other errors are the errors of the `<ref>` argument, and the message
 for a store that is in use (see the section on `root create`).
@@ -504,8 +514,9 @@ does that.
 The pass runs at the start of each command that changes the store:
 `root create`, `root set`, `root unset`, `root clone`, `root delete`,
 `pin add` and `pin rm`. It runs after the command has the store lock and has
-opened the store, and before the command changes anything. In this release,
-no other command runs the pass.
+opened the store, and before the command changes anything. Two more places
+run the pass: a mount start and an offline `slicefs gc` (see below). No other
+command runs the pass.
 
 `root list`, `root log` and `pin list` never remove a ref. A pin that has
 ended stays in their output, with its end time in the column `EXPIRES`, until
@@ -528,6 +539,28 @@ note: removed expired ref <id> (<name>)
 
 `<name>` is `-` when the ref has no name.
 
+### At mount start and in `gc`
+
+A writable mount runs the pass at its start, after it has replayed the write
+log. A read-only mount writes nothing, so it does not run the pass. The mount
+holds the lock of its own ref, and the pass skips that ref.
+
+An offline `slicefs gc` runs the pass after it has the store lock and before
+it takes the roots of the GC. So the GC frees in the same run the objects that
+only an ended ref held. The command opens the store for the pass only when a
+ref can be removed. An ended owner or default branch does not count, because
+the pass never removes them. A GC that a mount runs does not run the pass.
+
+When a ref can be removed and the store has a write log that no mount
+replayed (a crash left it), `gc` does not run the pass. It prints this note
+on stderr and runs the GC with the refs that the store has:
+
+```
+note: expiry skipped: the store has a write log that no mount has replayed; mount the store once, then run the GC again
+```
+
+The next mount start replays the log and then runs the pass.
+
 ### One time for each pass
 
 A command reads the clock once. It uses that one time as the time of the pass
@@ -546,8 +579,10 @@ then removes nothing, and the command prints this note on stderr:
 note: expiry skipped: the clock (<UTC time>) is behind the newest time this store has seen (<UTC time>); ended refs stay until the clock passes it
 ```
 
-The command does its own work as usual. The note shows each time, also when
-no ref has ended. The refs that have ended are removed by the first command
+The command does its own work as usual. A command that changes the store and a
+writable mount start show the note each time, also when no ref has ended.
+Offline `gc` shows it only when a ref can be removed (see the section on
+mount start and `gc`). The refs that have ended are removed by the first command
 after the clock reaches the highest time. A pass at the highest time itself
 is not behind.
 
@@ -558,9 +593,8 @@ a pass at that time removes every ref that has ended until then.
 
 - The owner: the branch that the head of the store belongs to.
 - The default branch.
-- A ref whose lock file (`roots/<id>.lock`) a process holds. In this release,
-  a mount does not take this lock yet (see the section on `root delete`), so
-  only a command that runs at the same time can hold it.
+- A ref whose lock file (`roots/<id>.lock`) a process holds. A mount holds
+  the lock of its ref (see the section on `root list`).
 
 The pass prints one note on stderr for each such ref, and the ref stays:
 
@@ -578,4 +612,5 @@ default branch, use `root delete --force`.
 After the pass, the command commits as usual, and the commit saves the time
 of the pass. When the store has a write log that a crash left, the command
 makes no commit (see the section on `root create`). The removals are on disk
-as records, and the next mount keeps them.
+as records, and the next mount keeps them. At mount start the removals are
+records too, and the next commit of the mount saves them.

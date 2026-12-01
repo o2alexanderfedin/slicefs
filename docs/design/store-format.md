@@ -262,6 +262,10 @@ A mount of a store with an unknown ro_compat flag is read-only:
 
 - The mount has the FUSE `RO` option.
 - It makes no `mount.lock` and no write-log segment.
+- It makes no `roots/` folder and no root lock file. It takes the lock of
+  its ref (`roots/<id>.lock`, shared) only when that file already exists, so
+  `root list` can show such a mount as not mounted (see
+  [docs/user/roots.md](../user/roots.md)).
 - It holds a shared `flock` on the store directory for the life of the
   mount (the store lock, see below). This writes nothing to the store.
 - It opens the chunk store and the index read-only.
@@ -344,6 +348,10 @@ A read-only mount makes no `mount.lock`, so the commands that look for
   is not touched (it belongs to the holder). With the lock held, an existing
   `mount.lock` is a crash leftover, and the dirty-mount replay runs. Thus
   two writable mounts of one store cannot run at the same time (#201).
+  After the store lock, a writable mount takes the root lock of its ref
+  (`roots/<id>.lock`, exclusive; it makes the file). It holds it for the life
+  of the daemon and releases it after the file system ends, before
+  `mount.lock` and the store lock. A held root lock refuses the mount.
   `slicefs unmount` returns only after the daemon has exited (with
   `--store`: when the store lock is free), at most 30 s; so a mount or a
   command right after it is not refused (M15, M14).

@@ -164,6 +164,15 @@ fn gc_exact(
     content.map_err(|e| (full_disk(&e), format!("GC of file content failed: {e}")))
 }
 
+/// True when the expiry pass has a ref to remove at `now`: a ref that has
+/// ended and is neither the owner nor the default branch (the pass never
+/// removes those, so they need no open).
+fn ended_ref_exists(state: &metadata::segment::StoreState, now: u64) -> bool {
+    let owner = state.head.as_ref().map(|h| h.owner);
+    let default = state.registry.default_ref();
+    state.registry.iter().any(|e| e.expires_at().is_some_and(|t| t <= now) && owner != Some(e.id) && default != Some(e.id))
+}
+
 /// Run the GC and return its report (the lines that `slicefs gc` prints).
 pub fn gc_report(store_path: &Path, full: bool) -> Result<String, Box<dyn std::error::Error>> {
     // An existing store only, then the store header, before anything writes
@@ -179,7 +188,7 @@ pub fn gc_report(store_path: &Path, full: bool) -> Result<String, Box<dyn std::e
 
     // An offline GC: refused while a read-only mount runs (it holds the
     // store lock shared and makes no mount.lock). Held to the end.
-    let _store_lock = crate::header::lock_offline(store_path)?;
+    let store_lock = crate::header::lock_offline(store_path)?;
 
     let before = store_usage(store_path);
     let segs_dir = store_path.join("segments");
@@ -187,9 +196,32 @@ pub fn gc_report(store_path: &Path, full: bool) -> Result<String, Box<dyn std::e
     // Step 2: replay the segments: the head and the registry. An error (the
     // registry did not load whole) refuses the GC before anything is read
     // for deletion.
-    let state = scan_store(&segs_dir).map_err(|e| format!("GC refused: the registry did not load: {e}"))?;
+    let mut state = scan_store(&segs_dir).map_err(|e| format!("GC refused: the registry did not load: {e}"))?;
     if state.head.is_none() {
         return Err(format!("no committed state found in segments at {}", segs_dir.display()).into());
+    }
+
+    // Step 2b: the expiry pass (PIN-02), before the roots are taken, so the
+    // data that only an ended ref held is freed in this run. Only when a
+    // ref can be removed: nothing is opened or written otherwise. Not while
+    // a write log that no mount replayed is in the store: an offline command
+    // does not commit then, and the mount that replays the log runs the pass.
+    let now = crate::roots::Now::read().secs;
+    if ended_ref_exists(&state, now) {
+        if state.log.is_empty() {
+            let off = crate::roots::open_offline(store_path, &store_lock, &state)?;
+            match crate::expiry::run_pass(&off.meta, store_path, now) {
+                Ok(_) => off.finish()?,
+                Err(e) => {
+                    let _ = off.abort();
+                    return Err(e);
+                }
+            }
+            // The roots come from a new scan: the removals are in it.
+            state = scan_store(&segs_dir).map_err(|e| format!("GC refused: the registry did not load: {e}"))?;
+        } else {
+            eprintln!("note: expiry skipped: the store has a write log that no mount has replayed; mount the store once, then run the GC again");
+        }
     }
 
     // Step 3: the roots (the one root function), then mark and sweep the

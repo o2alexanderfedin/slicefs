@@ -805,3 +805,161 @@ fn readers_never_expire() {
     assert_eq!(state_of(&store), state);
     assert!(registry_of(&store).get(&id).is_some());
 }
+
+// ── The mount and its root lock (MNT-02) ─────────────────────────────────────
+
+use slicefs_cli::mount::{start, StartArgs};
+
+/// The ID of the default branch (the owner of a seeded store).
+fn main_id(store: &Path) -> RefId {
+    registry_of(store).default_ref().expect("a default branch")
+}
+
+/// The `mounted` flag that `root list --json` shows for `id`.
+fn mounted_flag(store: &Path, id: &RefId) -> bool {
+    let listed = json_of(&["root", "list", store.to_str().unwrap()]);
+    let row = listed["refs"].as_array().unwrap().iter().find(|r| r["id"] == id.to_string()).expect("the ref is listed").clone();
+    row["mounted"].as_bool().expect("a mounted flag")
+}
+
+/// MNT-02, success criterion 5: a writable mount holds the lock of its ref
+/// while it runs, and `root list` of another process shows it.
+#[test]
+fn a_mount_holds_the_root_lock_of_its_ref() {
+    let (_dir, store, _) = seeded();
+    let main = main_id(&store);
+    assert!(!mounted_flag(&store, &main), "not mounted before the mount");
+    let started = start(&store, &StartArgs::default(), None).expect("the mount starts");
+    assert!(mounted_flag(&store, &main), "the mount holds the lock of main");
+    started.stop();
+    assert!(!mounted_flag(&store, &main), "stop released the lock");
+}
+
+/// T-33-30: a lock that another process holds refuses the mount, and the mount
+/// leaves nothing behind.
+#[test]
+fn a_held_root_lock_refuses_the_mount() {
+    let (_dir, store, _) = seeded();
+    let main = main_id(&store);
+    let held = RootLock::try_acquire(&store, &main, false).unwrap().expect("the lock is free");
+    let err = start(&store, &StartArgs::default(), None).err().expect("the mount is refused").to_string();
+    assert!(err.contains("mounted"), "{err}");
+    assert!(!store.join("mount.lock").exists(), "the refused mount left mount.lock");
+    drop(held);
+    // The store lock of the refused mount is free again: a mount works now.
+    let started = start(&store, &StartArgs::default(), None).expect("the mount starts after the drop");
+    started.stop();
+}
+
+/// PIN-02: mount start removes an ended ref, after the replay.
+#[test]
+fn mount_start_removes_ended_refs() {
+    let (_dir, store, _) = seeded();
+    let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
+    let live = ref_at(&store, RefKind::Pin, "live", 2, base(), &[("expires", &(base() + 100_000).to_string())]);
+    let (ended_id, live_id) = (ended.id, live.id);
+    plant(&store, vec![ended, live]);
+    let started = start(&store, &StartArgs::default(), None).expect("the mount starts");
+    {
+        let reg = started.fs.meta().registry();
+        assert!(reg.get(&ended_id).is_none(), "the mount removed the ended pin");
+        assert!(reg.get(&live_id).is_some(), "a pin that has not ended stays");
+    }
+    started.stop();
+    let reg = registry_of(&store);
+    assert!(reg.get(&ended_id).is_none(), "the removal is durable");
+    assert!(reg.get(&live_id).is_some());
+    assert!(!RootLock::path(&store, &ended_id).exists(), "the lock file of the removed ref is gone");
+}
+
+// ── Offline gc and the pass (PIN-02) ─────────────────────────────────────────
+
+/// T-33-33: offline `gc` removes an ended pin before it takes its roots, so
+/// the data that only the pin held is freed in the same run.
+#[test]
+fn offline_gc_runs_the_expiry_pass_first() {
+    let (_dir, store, _) = seeded();
+    let old = head(&store).commit;
+    let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
+    let id = ended.id;
+    plant(&store, vec![ended]);
+    move_on(&store);
+    let a_objects = objects_of(&store, &old, "a.bin");
+    assert!(a_objects.len() > 10, "{}", a_objects.len());
+    {
+        let cs = content::open_read_only(&store).unwrap();
+        assert!(a_objects.iter().all(|o| cs.read(o).is_ok()), "the pin holds a.bin before the gc");
+    }
+
+    let out = run(&["gc", store.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("removed expired ref {id}")), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(registry_of(&store).get(&id).is_none(), "the ended pin is gone");
+    let cs = content::open_read_only(&store).unwrap();
+    assert!(a_objects.iter().all(|o| cs.read(o).is_err()), "an object of a.bin is still in the store");
+}
+
+/// With no ended ref, offline `gc` opens nothing for the pass: no segment is
+/// made or removed, and the pins stay.
+#[test]
+fn offline_gc_with_nothing_ended_writes_no_segment() {
+    let (_dir, store, _) = seeded();
+    let base = base();
+    let live = ref_at(&store, RefKind::Pin, "live", 1, base, &[("expires", &(base + 100_000).to_string())]);
+    let forever = ref_at(&store, RefKind::Pin, "forever", 2, base, &[]);
+    // The default branch with an end time in the past is never removed, so it does not need a pass either.
+    let main = registry_of(&store).iter().find(|e| e.props.get("name").map(String::as_str) == Some("main")).cloned().unwrap();
+    let mut owner = main.clone();
+    owner.props.insert("expires".to_owned(), "1".to_owned());
+    let (live_id, forever_id) = (live.id, forever.id);
+    plant(&store, vec![live, forever, owner]);
+    let listing = segment_listing(&store);
+    let state = state_of(&store);
+
+    let out = run(&["gc", store.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("expired"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(segment_listing(&store), listing, "gc made or changed a segment");
+    assert_eq!(state_of(&store), state);
+    let reg = registry_of(&store);
+    assert!(reg.get(&live_id).is_some() && reg.get(&forever_id).is_some() && reg.get(&main.id).is_some());
+}
+
+/// A store with a write log that no mount replayed: offline `gc` does not run
+/// the pass (it would commit nothing and leave records beside the log). The
+/// pin stays and says why; the next mount replays the log, then removes it.
+#[test]
+fn offline_gc_skips_the_pass_while_a_write_log_is_pending() {
+    let (_dir, store, _) = seeded();
+    let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
+    let id = ended.id;
+    plant(&store, vec![ended]);
+    // A crash: a file was written, the write log has it, no commit followed.
+    {
+        use slicefs_cli::handlers;
+        let fs = open_fs(&store);
+        // Through the handlers, which log each request (the `test_*` calls do not).
+        let (ino, fh) = match handlers::handle_create(&fs, 1, "late.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+            handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
+            _ => panic!("create late.txt"),
+        };
+        assert!(matches!(handlers::handle_write(&fs, fh, 0, b"not committed"), handlers::WriteResult::Ok(_)));
+        assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok));
+        fs.meta().flush_wal().unwrap();
+        std::mem::forget(fs); // a crash: no commit, no destroy
+    }
+    assert!(!metadata::segment::scan_store(&store.join("segments")).unwrap().log.is_empty(), "the log is pending");
+    let listing = segment_listing(&store);
+
+    let out = run(&["gc", store.to_str().unwrap()]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("expiry") && err.contains("write log"), "{err}");
+    assert!(registry_of(&store).get(&id).is_some(), "the pass did not run");
+    assert_eq!(segment_listing(&store), listing, "gc made or changed a segment");
+
+    let started = start(&store, &StartArgs::default(), None).expect("the mount starts");
+    assert!(started.fs.meta().registry().get(&id).is_none(), "the mount removed it after the replay");
+    started.stop();
+    assert!(registry_of(&store).get(&id).is_none());
+}
