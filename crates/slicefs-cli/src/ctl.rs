@@ -501,8 +501,26 @@ fn request_id(name: &str) -> Option<RefId> {
     (id.to_string() == text).then_some(id)
 }
 
+/// The error reply of request `id` whose handler failed with the panic
+/// `payload` (review IN-05). The panic hook printed it on the stderr of the
+/// mount already.
+fn panic_text(id: &RefId, payload: &(dyn std::any::Any + Send)) -> String {
+    let what = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("a panic");
+    format!("the mount failed while it ran request {id}: {what}; the request may or may not have run; root list shows the refs now")
+}
+
 /// Serve every request in `dir` once, the oldest first (UUIDv7 names sort
-/// by time). `is_shut_down` is checked before each claim: after the start
+/// by time). A panic in `handle` is caught: the request gets an error reply,
+/// and the thread lives on (review IN-05). This is safe enough to go on:
+/// the locks of the shim have no poison and the guards drop on the unwind,
+/// and each registry change is one record that is written before it is
+/// applied in RAM. A std mutex that the panic poisoned (the `StoreIo` lock)
+/// fails each later request that needs it, with an error or a caught panic,
+/// and the reply says so. `is_shut_down` is checked before each claim: after the start
 /// of a shutdown or a stop of the thread, nothing more is claimed. A name that is not a request, or
 /// an entry that is not a regular file (a symlink), is left as it is.
 pub(crate) fn serve_once(
@@ -529,9 +547,10 @@ pub(crate) fn serve_once(
             continue;
         }
         let (result, notes) = match read_request(&running, &id) {
-            Ok(op) => match handle(op) {
-                (Ok(reply), notes) => (Outcome::Ok(reply), notes),
-                (Err(e), notes) => (Outcome::Error(e), notes),
+            Ok(op) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(op))) {
+                Ok((Ok(reply), notes)) => (Outcome::Ok(reply), notes),
+                Ok((Err(e), notes)) => (Outcome::Error(e), notes),
+                Err(panic) => (Outcome::Error(panic_text(&id, panic.as_ref())), Vec::new()),
             },
             Err(e) => (Outcome::Error(e), Vec::new()),
         };
@@ -661,6 +680,20 @@ pub(crate) fn server_live(store: &Path) -> bool {
     matches!(probe(store), Server::Live)
 }
 
+/// The error of [`send`] when the mount ended, or the files of the request
+/// went away, before an answer. `root list` and `pin list` then read the
+/// store (review IN-05).
+#[derive(Debug)]
+pub(crate) struct Gone(String);
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for Gone {}
+
 /// Send `op` to the mount of `store` and wait for the answer, with no time
 /// limit. When the server lock goes free first, the mount ended: the error
 /// names the request file. The same error comes when none of the files of
@@ -684,12 +717,11 @@ pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn
     let res = dir.join(format!("{id}.res"));
     let running = dir.join(format!("{id}.running"));
     let gone = || -> Answer {
-        Err(format!(
+        Err(Box::new(Gone(format!(
             "the mount of {} ended before it answered request {}; the request may or may not have run; root list shows the refs now",
             store.display(),
             req.display()
-        )
-        .into())
+        ))))
     };
     loop {
         if let Some(answer) = take_response(&res, &id)? {
@@ -916,6 +948,29 @@ mod tests {
             assert_eq!(res.notes, vec!["note".to_string()]);
             assert!(!dir.join(format!("{r}.running")).exists());
         }
+    }
+
+    /// Review IN-05: a panic in the handler of a request does not end the
+    /// server. The request gets an error reply, and the next request runs.
+    #[test]
+    fn a_panic_in_a_handler_gets_an_error_reply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let (first, second) = (id(1), id(2));
+        for r in [&first, &second] {
+            std::fs::write(dir.join(format!("{r}.req")), body(r)).unwrap();
+        }
+        let mut n = 0;
+        serve_once(dir, || false, |_| {
+            n += 1;
+            assert!(n > 1, "a test panic");
+            (Ok(Reply::Registry { checkpoint: String::new() }), Vec::new())
+        });
+        assert_eq!(
+            error_of(dir, &first),
+            format!("the mount failed while it ran request {first}: a test panic; the request may or may not have run; root list shows the refs now")
+        );
+        assert_eq!(response(dir, &second).result, Outcome::Ok(Reply::Registry { checkpoint: String::new() }));
     }
 
     /// F2: after the start of a shutdown, nothing is claimed.

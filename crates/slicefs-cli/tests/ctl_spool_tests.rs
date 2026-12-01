@@ -211,19 +211,17 @@ fn list_on_a_mounted_store_goes_to_the_mount() {
     assert_eq!(online, (masked(&roots_offline), masked(&pins_offline)), "the mount gives the refs of the store");
 }
 
-/// LIVE-01, [Client wait]: when the server lock goes free before an answer,
-/// the client stops at once with a message that names its request file.
-#[test]
-fn the_client_stops_when_the_server_is_gone() {
-    let (dir, store, _main) = seeded();
-    let started = mount(&store);
+/// Start `slicefs <args>` against a mount whose request thread is stopped,
+/// while the test holds the server lock, so the client sees a live server
+/// that takes no request. When the request file is there, the lock goes
+/// free. Returns the run and the name of the request file.
+fn run_while_the_server_goes(dir: &Path, store: &Path, started: &Started, tag: &str, args: &[&OsStr]) -> (Run, String) {
     started.fs.stop_ctl();
-    // A server that takes no request: the test holds the server lock.
-    let held = take_server_lock(&store).expect("the request thread let go of server.lock");
-    let (mut child, out, err) = spawn(dir.path(), "gone", &["root".as_ref(), "list".as_ref(), store.as_os_str()]);
+    let held = take_server_lock(store).expect("the request thread let go of server.lock");
+    let (mut child, out, err) = spawn(dir, tag, args);
     let t = Instant::now();
     let req = loop {
-        if let Some(name) = spool_files(&store).into_iter().find(|n| n.ends_with(".req")) {
+        if let Some(name) = spool_files(store).into_iter().find(|n| n.ends_with(".req")) {
             break name;
         }
         if let Some(s) = child.try_wait().unwrap() {
@@ -233,7 +231,34 @@ fn the_client_stops_when_the_server_is_gone() {
         std::thread::sleep(Duration::from_millis(20));
     };
     drop(held);
-    let run = wait(child, &out, &err, Duration::from_secs(2));
+    (wait(child, &out, &err, Duration::from_secs(2)), req)
+}
+
+/// Review IN-05: when the mount ends before it answers `root list`, the
+/// list reads the store and prints a note.
+#[test]
+fn list_reads_the_store_when_the_mount_ends_first() {
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+    let (run, _req) = run_while_the_server_goes(dir.path(), &store, &started, "list-gone", &["root".as_ref(), "list".as_ref(), store.as_os_str()]);
+    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+    assert!(run.stdout.contains("main"), "{}", run.stdout);
+    assert!(
+        run.stderr.contains(&format!("note: the mount of {} ended before it answered; the list shows the last committed state of the store", store.display())),
+        "{}",
+        run.stderr
+    );
+    started.stop();
+}
+
+/// LIVE-01, [Client wait]: when the server lock goes free before an answer,
+/// the client stops at once with a message that names its request file.
+#[test]
+fn the_client_stops_when_the_server_is_gone() {
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+    let args: [&OsStr; 6] = ["root".as_ref(), "set".as_ref(), store.as_os_str(), "main".as_ref(), "k".as_ref(), "v".as_ref()];
+    let (run, req) = run_while_the_server_goes(dir.path(), &store, &started, "gone", &args);
     assert_eq!(run.code, Some(1), "stderr: {}", run.stderr);
     assert!(
         run.stderr.contains(&format!("the mount of {} ended before it answered request", store.display()))

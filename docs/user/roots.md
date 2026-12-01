@@ -1331,6 +1331,13 @@ the command stops with this message:
 the mount of <store> ended before it answered request <store>/ctl/<id>.req; the request may or may not have run; root list shows the refs now
 ```
 
+`root list` and `pin list` do not stop in this case. They read the store,
+and they print this note on stderr:
+
+```
+note: the mount of <store> ended before it answered; the list shows the last committed state of the store
+```
+
 The command also stops with this message when none of the files of its
 request (`<id>.req`, `<id>.running` and `<id>.res`) is in `ctl/`. That occurs
 when an unmount and a new mount start come inside one look: the new mount
@@ -1341,6 +1348,13 @@ it. The next mount start removes it.
 
 At an unmount, the mount stops the request thread before its final commit.
 The stop waits for the request that runs at that time, if there is one.
+
+If the mount fails while it runs a request (a panic), the request thread
+goes on with the next request, and the command stops with this message:
+
+```
+the mount failed while it ran request <id>: <cause>; the request may or may not have run; root list shows the refs now
+```
 
 ### Files that a mount left
 
