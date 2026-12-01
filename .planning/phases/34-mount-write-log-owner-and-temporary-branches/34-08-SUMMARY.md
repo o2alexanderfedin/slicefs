@@ -41,7 +41,7 @@ key-files:
 
 key-decisions:
   - "The sweep skips the owner and every held ref; on a writable mount the owner is also held, so the owner check is a second guard (for a file system with no flock)"
-  - "The sweep runs also when the pass reports a clock behind the high-water time: the end time is still 24 h of clock time after the start, and the pass removes nothing until the clock passes the high-water time"
+  - "The sweep runs also when the pass reports a clock behind the high-water time (open point for the owner: when the clock is more than 24 h behind and is then set forward, the first pass after that removes the swept ref at once; the fix is to skip the sweep when run_pass returns clock_behind)"
   - "The kept note says 'the next writable mount gives the branch an end time 24 h after its start' and has no UTC value: the time is not known at the stop"
 
 requirements-completed: [TMP-02, MNT-01, TMP-01]
@@ -133,7 +133,7 @@ The plan gate ran once on the final tree, before the commits:
 
 - **Memory:** the sweep clones the registry once (the registry is held whole by design, with a soft limit of 10,000 refs) and does one `put_ref` for each changed ref. Nothing grows with data size.
 - **Store format:** no change, no migration.
-- **Clock behind:** the sweep also runs when the pass reports `clock_behind`. The end time is still 24 h of clock time after the start, and no ref is removed until the clock passes the high-water time.
+- **Clock behind (open point, not fixed):** the sweep also runs when the pass reports `clock_behind`, and it sets `expires = now + 24 h` from the clock that is behind. When the clock is more than 24 h behind the high-water time and is then set forward (for example by NTP), the first pass after that removes the ref at once, so the crashed writes are not kept for 24 h. The fix is small: skip the sweep when `run_pass` returns `clock_behind` (the ref then keeps no end time until a start with a good clock). It was not made here, because it needs a full gate; it is for the owner to decide.
 
 ## Auth gates
 
