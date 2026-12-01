@@ -1,10 +1,12 @@
 //! The `root` commands: `list`, `create`, `set`, `unset`, `clone`, `delete`,
 //! `log` and `commit` of the refs of a store.
 //!
-//! Read-only commands take no lock: they replay the committed segments the
-//! way `stats` does, so they run while a mount holds the store. A mount may
-//! remove or start a segment while the scan runs, and the scan is retried a
-//! few times for that (see [`scan_with_retry`]).
+//! Read-only commands take no lock, so they run while a mount holds the
+//! store. `root list` asks the mount when its request server runs
+//! ([`list_registry`], `crate::ctl`). Else they replay the committed
+//! segments the way `stats` does. A mount may remove or start a segment
+//! while the scan runs, and the scan is retried a few times for that (see
+//! [`scan_with_retry`]).
 //!
 //! "Mounted" is decided by one thing only: the `flock` on
 //! `roots/<id>.lock` (MNT-02, D11). A lock file that nobody holds, and a
@@ -133,6 +135,21 @@ pub fn read_registry(store: &Path) -> Result<StoreState, Box<dyn Error>> {
     header::check(store, Want::Read)?;
     let segments = store.join("segments");
     Ok(scan_with_retry(|| scan_store(&segments))?)
+}
+
+/// The registry for `root list` and `pin list`, with no store lock (F8):
+/// when a mount serves requests (`ctl::server_live`), the registry of the
+/// mount in RAM, and its notes go to stderr; else the committed state of
+/// the segments ([`read_registry`]).
+pub(crate) fn list_registry(store: &Path) -> Result<Registry, Box<dyn Error>> {
+    if crate::ctl::server_live(store) {
+        let (registry, notes) = crate::ctl::registry(store)?;
+        for note in notes {
+            eprintln!("{note}");
+        }
+        return Ok(registry);
+    }
+    Ok(read_registry(store)?.registry)
 }
 
 /// Run `f` up to 3 times, 50 ms apart, while it fails because a segment
@@ -1110,9 +1127,9 @@ pub fn run_root(cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
         RootCmd::Log { store, target } => run_log(&store, &target, json),
         RootCmd::Commit { store, target, message, snapshot, name } => run_commit(&store, target.as_deref(), message.as_deref(), snapshot, name.as_deref(), json),
         RootCmd::List { store, kind } => {
-            let state = read_registry(&store)?;
+            let registry = list_registry(&store)?;
             let kind = kind.map(|k| k.kind());
-            print_refs(&store, &state.registry, |e| kind.is_none_or(|k| e.kind == k), json)
+            print_refs(&store, &registry, |e| kind.is_none_or(|k| e.kind == k), json)
         }
     }
 }

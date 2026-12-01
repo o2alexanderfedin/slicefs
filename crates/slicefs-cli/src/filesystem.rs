@@ -1284,6 +1284,9 @@ pub struct SliceFsFilesystem {
     /// The flusher thread of a mount (`start_flusher`); `stop_flusher`
     /// takes it and joins it. `Rank::Short`.
     flusher_thread: sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The request thread of a mount (`ctl::start_server`) and its stop
+    /// signal; `stop_ctl` takes them and joins the thread. `Rank::Short`.
+    ctl_thread: sync::Mutex<Option<(std::thread::JoinHandle<()>, Arc<crate::stop::StopSignal>)>>,
     /// The head tree and the registry epoch when the last online GC took
     /// its roots (see `take_gc_roots_at`). `Rank::Short`, a leaf.
     gc_roots_at: sync::Mutex<Option<(Option<ObjectKey>, u64)>>,
@@ -1347,6 +1350,7 @@ impl SliceFsFilesystem {
             final_commit_ok: AtomicBool::new(false),
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
             flusher_thread: sync::Mutex::new(Rank::Short, None),
+            ctl_thread: sync::Mutex::new(Rank::Short, None),
             gc_roots_at: sync::Mutex::new(Rank::Short, None),
         }
     }
@@ -3815,8 +3819,42 @@ impl SliceFsFilesystem {
         }
     }
 
+    /// Keep the request thread of a mount and its stop signal
+    /// (`ctl::start_server`), for [`Self::stop_ctl`].
+    pub(crate) fn set_ctl_thread(&self, h: std::thread::JoinHandle<()>, stop: Arc<crate::stop::StopSignal>) {
+        let old = self.ctl_thread.lock().replace((h, stop));
+        debug_assert!(old.is_none(), "one request thread per file system");
+    }
+
+    /// Stop the request thread of `ctl::start_server`, if any, and join it.
+    /// The thread claims no request after the stop, and the join waits for
+    /// at most the one request in flight. The thread holds the server lock
+    /// (`ctl/server.lock`) to its end, so after the join no client sees a
+    /// server. Calling it again does nothing. It does not join when it runs
+    /// on the request thread. In a debug build it panics when the thread
+    /// holds any ranked lock (the gate too), as [`Self::stop_flusher`].
+    pub fn stop_ctl(&self) {
+        debug_assert!(
+            sync::rank::held().is_empty(),
+            "stop_ctl with a lock held: {:?}",
+            sync::rank::held()
+        );
+        // Take the handle, then stop and join with no lock held.
+        let Some((h, stop)) = self.ctl_thread.lock().take() else { return };
+        stop.stop();
+        if h.thread().id() == std::thread::current().id() {
+            return;
+        }
+        if h.join().is_err() {
+            eprintln!("[{}][CTL] the request thread ended with a panic", ts());
+        }
+    }
+
     /// The end of a mount (the FUSE `destroy` callback): stop and join the
-    /// flusher with no lock held, then take the gate shared and run
+    /// flusher, then the request thread (F2: no request runs after this
+    /// point, so none runs after the final commit; the join waits for at
+    /// most the one request in flight), with no lock held, then take the
+    /// gate shared and run
     /// `test_destroy` (it writes open files with locked steps, so no
     /// flusher step may run then). The join comes before the gate: under
     /// the gate it could wait for a flusher that waits for the gate behind
@@ -3829,6 +3867,7 @@ impl SliceFsFilesystem {
     pub fn shutdown(&self) -> bool {
         self.shut_down.store(true, Ordering::SeqCst);
         self.stop_flusher();
+        self.stop_ctl();
         let _op = self.gate_shared();
         let ok = self.test_destroy();
         self.final_commit_ok.store(ok, Ordering::SeqCst);

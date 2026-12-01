@@ -113,7 +113,8 @@ checks the commit and, when the head and the refs do not name it, its whole
 closure) through `open_offline` with the lock of the mount, then a new scan. The
 switch record then names the temp ref as the owner, so the log of the mount
 belongs to it. No GC runs at that time: the mount holds the exclusive store
-lock, and its online GC thread starts last. A crash after the `RefPut` and
+lock, and its online GC thread and its request server start after the root
+lock. A crash after the `RefPut` and
 before the switch leaves a temp ref with no owner and no end time. The sweep at
 the next writable mount start with a clock that is not behind gives it one (step
 9 of "The order of a mount start").
@@ -191,6 +192,15 @@ the mount chooses its ref. The steps of `start`, in order:
    not behind gives the full 24 h. `max(now, high_water)` is not a correct
    base: the high-water time is the last time the store was used, not the real
    time.
+10. Start the threads: the flusher, the online GC and the commit timer (a
+    writable mount only), then, last, the request thread of the root and pin
+    commands (also a tag or pin mount). The request server has two parts. Right
+    after the root lock of the ref (after step 8; for a tag or pin mount, after
+    step 4), the start makes `ctl/` (mode 0700) or sets its mode, removes every
+    file in it except `server.lock`, and takes `ctl/server.lock`. A refusal
+    there leaves no thread. In this step only the thread starts. A client sends
+    a request only when it sees the server lock, and the thread claims requests
+    only after this step, so no request reaches the steps before the root lock.
 
 A crash at each step leaves a store that the next start handles. Before step 2
 ends, the log is intact and the next start replays it again. After the commit of

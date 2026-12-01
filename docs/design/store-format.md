@@ -273,6 +273,9 @@ A mount of a store with an unknown ro_compat flag is read-only:
 - It opens the chunk store and the index read-only.
 - It does no write-log replay, and it starts no flusher, no online GC, no
   segment GC and no commit timer.
+- It makes no `ctl/` folder and starts no request thread, so the root and pin
+  commands do not send requests to it (`root list` and `pin list` read the
+  store).
 - It does no commit at unmount.
 - It prints M6 on stdout, then the line `Ref: <id> (<name>), <kind>,
   read-only.` for the ref that it opens (no such line for a store with no
@@ -364,6 +367,19 @@ A read-only mount makes no `mount.lock`, so the commands that look for
   command right after it is not refused (M15, M14).
 - On a file system with no `flock`, there is no lock, and the commands run
   as with no read-only mount.
+- A mount of a store that this release can write (a writable mount, and a
+  tag or a pin mount) has a request thread for the root and pin commands.
+  The thread holds an exclusive `flock` on `ctl/server.lock` for its whole
+  life. The mount takes this lock with a short retry (250 ms), right after
+  the root lock of its ref. Before that, it makes `ctl/` (mode 0700) or sets
+  its mode, and removes every other file in `ctl/`. The thread starts last,
+  after the flusher, the online GC and the commit timer. A client probes the
+  lock shared, once, with no retry, and never makes the file: a held lock is
+  a live server. The kernel frees the lock when the process ends, also at a
+  crash. The unmount stops the thread before the final commit, so the lock
+  is free before the store lock. On a file system with no `flock`, the
+  server takes no lock, so no client sees it (see
+  [docs/user/limits.md](../user/limits.md)).
 
 Rule for later releases: only a SliceFS that knows the ro_compat flag can
 write the store. Before it writes a store that a read-only mount can use,
@@ -388,7 +404,8 @@ commits it, so the log is empty before the mount opens the tag. It never
 refuses a store for a write log. Then it opens the chunk store read-only and
 loads the tree of the commit of the tag or the pin. It writes no switch record
 and no write log, runs no commit, and starts no flusher, no online GC, no
-commit timer and no expiry pass. It takes the lock of the ref (`roots/<id>.lock`)
+commit timer and no expiry pass. It makes `ctl/` and starts only the request
+thread of the root and pin commands (see the store lock above). It takes the lock of the ref (`roots/<id>.lock`)
 shared, and only when that file exists.
 
 ## Messages

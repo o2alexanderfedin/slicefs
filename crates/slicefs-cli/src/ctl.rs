@@ -1,0 +1,365 @@
+//! The request spool of a mount (D17, LIVE-01): the root and pin commands
+//! ask a live mount through files in `<store>/ctl/`.
+//!
+//! A request is one file, named by a UUIDv7:
+//! 1. the client writes `<id>.req.tmp` and renames it to `<id>.req`;
+//! 2. the server claims it with a rename to `<id>.running` (one server, so
+//!    the rename is the claim), runs it, writes `<id>.res.tmp`, renames it
+//!    to `<id>.res`, and removes `<id>.running`;
+//! 3. the client reads `<id>.res` and removes it.
+//!
+//! The body is JSON with `schema` 1. Both sides look every [`POLL`]. No
+//! reply is synced: a reply is not durable state.
+//!
+//! One thread (`slicefs-ctl`) serves the requests, one at a time. It is not
+//! the GC thread: `gc.request` stays for GC only. The thread holds an
+//! exclusive `flock` on `ctl/server.lock` for its whole life; that lock is
+//! the sign of a live server. The kernel frees it when the process ends,
+//! also at a crash. A client sends only when the lock is held, and on each
+//! poll it probes the lock again: a free lock means that the mount ended.
+//!
+//! A mount start (a writable mount, and a tag or pin mount of a writable
+//! store) does three steps in this order, after the root lock and before
+//! the flusher, the online GC and the commit timer start ([`prepare`]):
+//! make `ctl/` with mode 0700 (or set that mode), remove every file in it
+//! except `server.lock`, then take the lock. The thread starts last
+//! ([`start_server`]). The cleanup comes before the lock, so it never
+//! removes the request of a client that saw the lock (Pitfall 5); a stale
+//! request of a crashed mount never runs. A mount of a store that this
+//! release can only read writes nothing, so it makes no `ctl/` and starts no
+//! server (F7).
+//!
+//! On a file system with no `flock`, the server takes no lock, so no client
+//! sees the server and every command runs offline (F4; see
+//! `docs/user/limits.md`).
+//!
+//! The spool never uses inotify or a socket: a socket transport is #87.
+
+use std::error::Error;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::Path;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use metadata::registry::RefId;
+use serde::{Deserialize, Serialize};
+
+use crate::filesystem::SliceFsFilesystem;
+use crate::stop::StopSignal;
+
+/// The spool folder in the store.
+pub(crate) const CTL_DIR: &str = "ctl";
+/// The lock file of the server, in [`CTL_DIR`].
+pub(crate) const SERVER_LOCK: &str = "server.lock";
+/// How often the server and the client look for a file.
+pub(crate) const POLL: Duration = Duration::from_millis(200);
+/// The largest request body that the server reads.
+pub(crate) const MAX_BODY: u64 = 1 << 20;
+/// The version of the request and reply JSON.
+pub(crate) const SCHEMA: u32 = 1;
+
+/// How long the server tries to take its lock: a client probe holds it
+/// shared for a moment (as `header::try_store_lock`).
+const LOCK_RETRY: Duration = Duration::from_millis(250);
+const LOCK_STEP: Duration = Duration::from_millis(10);
+
+/// One request.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Request {
+    pub schema: u32,
+    /// The ID of the file name.
+    pub id: String,
+    pub op: Op,
+}
+
+/// What a request asks for. Later plans add one kind each.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Op {
+    /// The registry of the mount (`root list`, `pin list`).
+    List,
+}
+
+/// The answer to an [`Op`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Reply {
+    /// The registry: the hex of `Registry::encode_checkpoint`.
+    Registry { checkpoint: String },
+}
+
+/// The result of a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Outcome {
+    Ok(Reply),
+    Error(String),
+}
+
+/// One response.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Response {
+    pub schema: u32,
+    pub id: String,
+    pub result: Outcome,
+    /// Notes for the user (the client prints them on stderr).
+    pub notes: Vec<String>,
+}
+
+// ── Server ────────────────────────────────────────────────────────────────────
+
+/// The lock of a server that is not started yet (see [`prepare`]). A drop
+/// frees the lock.
+pub(crate) struct Prepared {
+    /// `None` on a file system with no `flock` (F4).
+    lock: Option<File>,
+}
+
+/// The first part of a server start: `ctl/` with mode 0700, every file in
+/// it except `server.lock` removed, then the exclusive lock on
+/// `server.lock`. A `ctl` that is not a directory refuses the mount.
+pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
+    let dir = store.join(CTL_DIR);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?,
+        Ok(_) => return Err(format!("{}/{CTL_DIR} is not a directory; remove it, then mount again", store.display()).into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => std::fs::DirBuilder::new().mode(0o700).create(&dir)?,
+        Err(e) => return Err(e.into()),
+    }
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        if entry.file_name() == SERVER_LOCK {
+            continue;
+        }
+        let path = entry.path();
+        let removed = match entry.file_type() {
+            Ok(t) if t.is_dir() => std::fs::remove_dir_all(&path),
+            _ => std::fs::remove_file(&path),
+        };
+        match removed {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot remove {}: {e}", path.display()).into()),
+        }
+    }
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(SERVER_LOCK))?;
+    let t = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Prepared { lock: Some(file) }),
+            Err(std::fs::TryLockError::WouldBlock) if t.elapsed() < LOCK_RETRY => std::thread::sleep(LOCK_STEP),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(format!("{}/{CTL_DIR}/{SERVER_LOCK} is held by another process", store.display()).into());
+            }
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => return Ok(Prepared { lock: None }),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
+/// The last part of a server start: spawn the thread `slicefs-ctl`. It owns
+/// the lock of `prepared`, so the lock ends with the thread. The handle and
+/// the stop signal go to the file system ([`SliceFsFilesystem::stop_ctl`]).
+pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: Prepared) -> std::io::Result<()> {
+    let weak: Weak<SliceFsFilesystem> = Arc::downgrade(fs);
+    let dir = store.join(CTL_DIR);
+    let stop = StopSignal::new();
+    let signal = Arc::clone(&stop);
+    let h = std::thread::Builder::new().name("slicefs-ctl".into()).spawn(move || {
+        let lock = prepared.lock;
+        loop {
+            if signal.wait(POLL) {
+                break;
+            }
+            let Some(fs) = weak.upgrade() else { break };
+            if fs.is_shut_down() {
+                continue;
+            }
+            serve_once(&dir, || fs.is_shut_down(), |op| handle(&fs, op));
+        }
+        // The lock goes last, after the last reply.
+        drop(lock);
+    })?;
+    fs.set_ctl_thread(h, stop);
+    Ok(())
+}
+
+/// Run one request on the mount `fs`.
+fn handle(fs: &SliceFsFilesystem, op: Op) -> Result<(Reply, Vec<String>), String> {
+    match op {
+        Op::List => Ok((Reply::Registry { checkpoint: to_hex(&fs.meta().registry().encode_checkpoint()) }, Vec::new())),
+    }
+}
+
+/// The ID of a spool name `<id>.req`: only an ID that `RefId` parses and
+/// that displays back to the same text (no other spelling, no path).
+fn request_id(name: &str) -> Option<RefId> {
+    let text = name.strip_suffix(".req")?;
+    let id = RefId::parse(text)?;
+    (id.to_string() == text).then_some(id)
+}
+
+/// Serve every request in `dir` once, the oldest first (UUIDv7 names sort
+/// by time). `is_shut_down` is checked before each claim: after the start
+/// of a shutdown, nothing more is claimed. A name that is not a request, or
+/// an entry that is not a regular file (a symlink), is left as it is.
+pub(crate) fn serve_once(
+    dir: &Path,
+    is_shut_down: impl Fn() -> bool,
+    mut handle: impl FnMut(Op) -> Result<(Reply, Vec<String>), String>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut ids: Vec<RefId> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| request_id(&e.file_name().to_string_lossy()))
+        .collect();
+    ids.sort_by_key(|id| id.to_string());
+    for id in ids {
+        let req = dir.join(format!("{id}.req"));
+        if !std::fs::symlink_metadata(&req).is_ok_and(|m| m.file_type().is_file()) {
+            continue;
+        }
+        if is_shut_down() {
+            return;
+        }
+        let running = dir.join(format!("{id}.running"));
+        if std::fs::rename(&req, &running).is_err() {
+            continue;
+        }
+        let (result, notes) = match read_request(&running, &id) {
+            Ok(op) => match handle(op) {
+                Ok((reply, notes)) => (Outcome::Ok(reply), notes),
+                Err(e) => (Outcome::Error(e), Vec::new()),
+            },
+            Err(e) => (Outcome::Error(e), Vec::new()),
+        };
+        let response = Response { schema: SCHEMA, id: id.to_string(), result, notes };
+        let tmp = dir.join(format!("{id}.res.tmp"));
+        let written = serde_json::to_vec(&response)
+            .map_err(std::io::Error::other)
+            .and_then(|body| std::fs::write(&tmp, body))
+            .and_then(|()| std::fs::rename(&tmp, dir.join(format!("{id}.res"))));
+        if let Err(e) = written {
+            eprintln!("[slicefs-ctl] the reply to request {id} failed: {e}");
+        }
+        let _ = std::fs::remove_file(&running);
+    }
+}
+
+/// Read and check the claimed request `path` of `id`.
+fn read_request(path: &Path, id: &RefId) -> Result<Op, String> {
+    let file = File::open(path).map_err(|e| format!("request {id} cannot be read: {e}"))?;
+    let mut body = Vec::new();
+    file.take(MAX_BODY + 1).read_to_end(&mut body).map_err(|e| format!("request {id} cannot be read: {e}"))?;
+    if body.len() as u64 > MAX_BODY {
+        return Err(format!("request {id} is over {MAX_BODY} bytes"));
+    }
+    let req: Request = serde_json::from_slice(&body).map_err(|e| format!("request {id} does not parse: {e}"))?;
+    if req.schema != SCHEMA {
+        return Err(format!("request schema {} is not known; this mount takes schema {SCHEMA}", req.schema));
+    }
+    if req.id != id.to_string() {
+        return Err(format!("request {id} names the ID {} in its body", crate::roots::printable(&req.id)));
+    }
+    Ok(req.op)
+}
+
+// ── Client ────────────────────────────────────────────────────────────────────
+
+/// True when a server holds `ctl/server.lock` of `store` now. Opens the
+/// existing file only and never makes it; one shared try, no retry.
+pub(crate) fn server_live(store: &Path) -> bool {
+    let Ok(file) = File::open(store.join(CTL_DIR).join(SERVER_LOCK)) else { return false };
+    matches!(file.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))
+}
+
+/// Send `op` to the mount of `store` and wait for the answer, with no time
+/// limit. When the server lock goes free first, the mount ended: the error
+/// names the request file. Ctrl-C ends the client and leaves the request;
+/// the next mount start removes it.
+pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn Error>> {
+    let dir = store.join(CTL_DIR);
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let id = RefId::new_v7(ms, crate::content::random_bytes::<10>()?);
+    let req = dir.join(format!("{id}.req"));
+    let tmp = dir.join(format!("{id}.req.tmp"));
+    let body = serde_json::to_vec(&Request { schema: SCHEMA, id: id.to_string(), op })?;
+    {
+        use std::io::Write;
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(&body)?;
+    }
+    std::fs::rename(&tmp, &req)?;
+    let res = dir.join(format!("{id}.res"));
+    loop {
+        if let Some(answer) = take_response(&res, &id)? {
+            return answer;
+        }
+        if !server_live(store) {
+            if let Some(answer) = take_response(&res, &id)? {
+                return answer;
+            }
+            return Err(format!(
+                "the mount of {} ended before it answered request {}; the request may or may not have run; root list shows the refs now",
+                store.display(),
+                req.display()
+            )
+            .into());
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// The answer type of [`send`].
+type Answer = Result<(Reply, Vec<String>), Box<dyn Error>>;
+
+/// Read and remove the response `path` of `id` (`None`: not there yet).
+fn take_response(path: &Path, id: &RefId) -> Result<Option<Answer>, Box<dyn Error>> {
+    let body = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let _ = std::fs::remove_file(path);
+    let r: Response = serde_json::from_slice(&body).map_err(|e| format!("the reply to request {id} does not parse: {e}"))?;
+    if r.schema != SCHEMA || r.id != id.to_string() {
+        return Err(format!("the reply to request {id} has schema {} and ID {}; this client takes schema {SCHEMA}", r.schema, crate::roots::printable(&r.id)).into());
+    }
+    Ok(Some(match r.result {
+        Outcome::Ok(reply) => Ok((reply, r.notes)),
+        Outcome::Error(e) => {
+            for note in &r.notes {
+                eprintln!("{note}");
+            }
+            Err(e.into())
+        }
+    }))
+}
+
+/// The registry of the mount of `store`, and the notes of the reply.
+pub(crate) fn registry(store: &Path) -> Result<(metadata::registry::Registry, Vec<String>), Box<dyn Error>> {
+    let (Reply::Registry { checkpoint }, notes) = send(store, Op::List)?;
+    let bytes = from_hex(&checkpoint).ok_or("the registry of the reply is not hex")?;
+    let registry = metadata::registry::Registry::decode_checkpoint(&bytes).map_err(|e| format!("the registry of the reply does not decode: {e}"))?;
+    Ok((registry, notes))
+}
+
+// ── Hex ───────────────────────────────────────────────────────────────────────
+
+fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..text.len()).step_by(2).map(|i| text.get(i..i + 2).and_then(|d| u8::from_str_radix(d, 16).ok())).collect()
+}

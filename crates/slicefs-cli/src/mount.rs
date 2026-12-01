@@ -678,10 +678,13 @@ pub fn temp_end_line(end: &TempEnd, json: bool) -> Option<String> {
 /// owner and commit it (`recover_pending_log`, before the ref is resolved);
 /// resolve the ref to open. A branch: keep a head that no ref names, write the
 /// switch record, load the store, make the file system, and start the
-/// flusher, the online GC and the commit timer. A tag or a pin: no switch, a
-/// read-only chunk store, the tree of its commit, no write log and no thread.
-/// A store that this release can only read opens the ref read-only too
-/// ([`load_store_read_only_at`]). Nothing here is
+/// flusher, the online GC, the commit timer and, last, the request thread
+/// of the root and pin commands (`ctl`). A tag or a pin: no switch, a
+/// read-only chunk store, the tree of its commit, no write log, and only the
+/// request thread, which serves `root list` and `pin list` (a change is
+/// refused). A store that this release can only read opens the ref read-only
+/// too ([`load_store_read_only_at`]), with no request thread and no `ctl/`.
+/// Nothing here is
 /// process-wide (no signal handler, no panic hook), so a test can run it in
 /// the test process, then [`Started::stop`].
 ///
@@ -858,6 +861,9 @@ pub fn start(
     // lock and `mount.lock`, so on an error it drops first. A writable mount
     // makes the file and holds it exclusive; a read-only mount writes
     // nothing, so it takes the lock shared and only when the file exists.
+    // The request server (`ctl`) takes its lock after this lock, so no
+    // request reaches the window of the switch and the temp ref above
+    // (IN-01, research Q5). Do not move this lock.
     let owner = meta.owner();
     // A temp mount owns its new temp ref: the switch made it the owner.
     let temp = temp_commit.map(|_| owner);
@@ -873,6 +879,14 @@ pub fn start(
             Some(lock) => Some(lock),
             None => return Err(format!("ref {owner} is mounted by another process; unmount it first").into()),
         }
+    };
+    // The request server, first part (LIVE-01): `ctl/`, the cleanup and the
+    // server lock, before any thread starts, so a refusal here leaves no
+    // thread. A store that this release can only read gets no server (F7):
+    // the mount writes nothing. The thread starts last, below.
+    let ctl = match access {
+        header::Access::ReadWrite => Some(crate::ctl::prepare(store_path)?),
+        header::Access::ReadOnly(_) => None,
     };
 
     // Expiry pass, sweep, flusher, online GC and commit timer: only a writable mount.
@@ -958,7 +972,7 @@ pub fn start(
         )
     });
 
-    Ok(Started {
+    let started = Started {
         fs,
         config,
         access,
@@ -972,12 +986,21 @@ pub fn start(
         lock: mount_lock,
         store_lock,
         root_lock,
-    })
+    };
+    // The request thread of the root and pin commands, last. A failed spawn
+    // stops the threads above, so a failed start leaves no thread.
+    if let Some(prepared) = ctl
+        && let Err(e) = crate::ctl::start_server(&started.fs, store_path, prepared)
+    {
+        started.stop();
+        return Err(format!("cannot start the request thread: {e}").into());
+    }
+    Ok(started)
 }
 
 impl Started {
-    /// Stop what [`start`] started, in this order: the flusher, the online
-    /// GC, the commit timer; then drop the file system; for a temp mount, end
+    /// Stop what [`start`] started, in this order: the request thread, the
+    /// flusher, the online GC, the commit timer; then drop the file system; for a temp mount, end
     /// the temp ref ([`crate::mount_target::finish_temp`]); then the root
     /// lock of the ref (a removed temp ref also loses its lock file), then
     /// the mount lock (its drop removes `mount.lock`) and, last, the store
@@ -1002,8 +1025,11 @@ impl Started {
             store_lock,
             root_lock,
         } = self;
-        // After a clean unmount destroy() stopped the flusher already; a
-        // second stop does nothing.
+        // A stop with no shutdown (a crash) joins the request thread here;
+        // after a clean unmount destroy() did it already. Then the flusher:
+        // after a clean unmount destroy() stopped it already; a second stop
+        // does nothing.
+        fs.stop_ctl();
         if let Some(fs) = flusher_fs {
             fs.stop_flusher();
         }
@@ -1845,6 +1871,7 @@ mod tests {
         assert!(t2 == t0, "destroy and stop changed the store tree:\n{}", diff(&t0, &t2));
         assert_eq!(threads, [false; 3], "no thread started (flusher, online GC, commit timer)");
         assert!(!lock, "no mount lock held");
+        assert!(!store.join("ctl").exists(), "no ctl/ and no request thread (F7)");
     }
 
     /// Plant a ref of kind `kind` named `name` at the head commit of `store`,
@@ -1869,10 +1896,12 @@ mod tests {
 
     /// 34-05: a tag mount of a writable store keeps the locks of a writable
     /// mount (the exclusive store lock and `mount.lock`, both taken before the
-    /// target is known), and starts no thread: no flusher, no online GC, no
-    /// commit timer. The start values would start all three on a branch.
+    /// target is known), and starts no flusher, no online GC and no commit
+    /// timer. The start values would start all three on a branch. 35-03: it
+    /// starts only the request thread, which holds `ctl/server.lock` until
+    /// the stop; `ctl/` is the one change of the store tree.
     #[test]
-    fn a_tag_mount_starts_no_thread() {
+    fn a_tag_mount_starts_only_the_request_thread() {
         let dir = ro_fixture(false);
         let store = dir.path().join("store");
         plant_ref(&store, metadata::registry::RefKind::Tag, "v1");
@@ -1892,15 +1921,21 @@ mod tests {
         assert!(s.lock.is_some(), "mount.lock is held for the whole mount");
         assert!(store.join("mount.lock").exists());
         assert!(header::lock_offline(&store).is_err(), "the exclusive store lock is held");
+        assert!(crate::ctl::server_live(&store), "the request thread holds the server lock");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         assert!(header::lock_offline(&store).is_err(), "the store lock is held after destroy, until stop");
         s.stop();
+        assert!(!crate::ctl::server_live(&store), "the server lock is free after stop");
         assert!(!store.join("mount.lock").exists(), "stop removes mount.lock");
         drop(header::lock_offline(&store).expect("the store is free after stop"));
         // A writable chunk store removes `gc-tmp/bait` at its open: the tag mount
         // opens it read-only, so the store tree is as it was (the fixture planted
-        // the bait for this check).
-        let t2 = tree(&store);
+        // the bait for this check), except `ctl/`.
+        let without_ctl = |t: BTreeMap<String, String>| -> BTreeMap<String, String> {
+            t.into_iter().filter(|(k, _)| k != "ctl/" && !k.starts_with("ctl/")).collect()
+        };
+        assert!(store.join("ctl").join("server.lock").is_file(), "the tag mount made ctl/server.lock");
+        let (t0, t2) = (without_ctl(t0), without_ctl(tree(&store)));
         assert!(t2 == t0, "the tag mount changed the store tree:\n{}", diff(&t0, &t2));
     }
 

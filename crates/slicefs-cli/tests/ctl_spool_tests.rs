@@ -1,0 +1,293 @@
+//! Tests of the `ctl/` request spool (LIVE-01, LIVE-02): the request thread
+//! of a mount, `root list` and `pin list` against a live mount, the client
+//! when the mount ends, the stale files at a mount start, the stop of the
+//! thread before the final commit, and the choice of online or offline of
+//! the commands that change the store.
+//!
+//! The mounts run in the test process through `slicefs_cli::mount::start`
+//! and `Started::stop`: nothing is mounted on the host. The client is the
+//! `slicefs` binary. It runs with a 30 s deadline, and its stdout and stderr
+//! go to files, so a full pipe cannot block it.
+
+use std::ffi::OsStr;
+use std::fs::File;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use metadata::registry::RefId;
+use slicefs_cli::header;
+use slicefs_cli::mount::{start, Started, StartArgs};
+use slicefs_cli::roots::RootLock;
+use slicefs_cli::seed::run_seed;
+use tempfile::TempDir;
+
+/// How long a client may run before the test kills it and fails.
+const DEADLINE: Duration = Duration::from_secs(30);
+
+/// A seeded store with one small file `a.txt`. Returns the folder that
+/// holds it, the store and the ID of its branch `main`.
+fn seeded() -> (TempDir, PathBuf, RefId) {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"hello").unwrap();
+    let store = dir.path().join("store");
+    run_seed(&store, &src, None).unwrap();
+    let main = metadata::segment::scan_store(&store.join("segments")).unwrap().head.expect("a head").owner;
+    (dir, store, main)
+}
+
+/// A writable mount of the default branch, with no commit timer and no
+/// automatic GC.
+fn mount(store: &Path) -> Started {
+    start(store, &StartArgs::default(), None).unwrap_or_else(|e| panic!("start: {e}"))
+}
+
+/// A crash: sync the write log, then stop with no `shutdown`.
+fn crash(started: Started) {
+    started.fs.meta().flush_wal().unwrap();
+    started.stop();
+}
+
+/// A clean unmount: `shutdown` (the final commit), then stop.
+fn unmount(started: Started) {
+    assert!(started.fs.shutdown(), "the final commit must work");
+    started.stop();
+}
+
+/// The result of one client run.
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// Start `slicefs <args>`, with stdout and stderr in files under `dir`
+/// (named by `tag`).
+fn spawn(dir: &Path, tag: &str, args: &[&OsStr]) -> (Child, PathBuf, PathBuf) {
+    let out = dir.join(format!("{tag}.out"));
+    let err = dir.join(format!("{tag}.err"));
+    let child = Command::new(env!("CARGO_BIN_EXE_slicefs"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(File::create(&out).unwrap())
+        .stderr(File::create(&err).unwrap())
+        .spawn()
+        .expect("run slicefs");
+    (child, out, err)
+}
+
+/// Wait for `child` until `limit`; kill it and fail after that.
+fn wait(mut child: Child, out: &Path, err: &Path, limit: Duration) -> Run {
+    let t = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if t.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the client ran for more than {limit:?}; stderr: {}", std::fs::read_to_string(err).unwrap_or_default());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Run { code: status.code(), stdout: std::fs::read_to_string(out).unwrap(), stderr: std::fs::read_to_string(err).unwrap() }
+}
+
+/// `slicefs <args>` to the end, with the 30 s deadline.
+fn client(dir: &Path, tag: &str, args: &[&OsStr]) -> Run {
+    let (child, out, err) = spawn(dir, tag, args);
+    wait(child, &out, &err, DEADLINE)
+}
+
+/// `slicefs [--json] <group> <sub> <store> <extra...>` to the end.
+fn command(dir: &Path, tag: &str, json: bool, group: &str, sub: &str, store: &Path, extra: &[&str]) -> Run {
+    let mut args: Vec<&OsStr> = Vec::new();
+    if json {
+        args.push("--json".as_ref());
+    }
+    args.extend([OsStr::new(group), OsStr::new(sub), store.as_os_str()]);
+    args.extend(extra.iter().map(OsStr::new));
+    client(dir, tag, &args)
+}
+
+/// The JSON of a list, with the `mounted` field of each ref masked.
+fn masked(run: &Run) -> serde_json::Value {
+    assert_eq!(run.code, Some(0), "the list failed: {}", run.stderr);
+    let mut v: serde_json::Value = serde_json::from_str(&run.stdout).unwrap_or_else(|e| panic!("{e}: {}", run.stdout));
+    for r in v["refs"].as_array_mut().expect("a refs array") {
+        r["mounted"] = serde_json::Value::Null;
+    }
+    v
+}
+
+/// The names in `ctl/` other than `server.lock`.
+fn spool_files(store: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(store.join("ctl"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "server.lock")
+        .collect();
+    names.sort();
+    names
+}
+
+/// `ctl/server.lock` of `store`.
+fn server_lock(store: &Path) -> PathBuf {
+    store.join("ctl").join("server.lock")
+}
+
+/// Take the exclusive flock on `ctl/server.lock`, with a retry of up to
+/// 250 ms (a child process that another test thread starts can hold a copy
+/// of a lock handle for a moment). `None`: another holder keeps it.
+fn take_server_lock(store: &Path) -> Option<File> {
+    let file = File::open(server_lock(store)).unwrap();
+    let t = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(std::fs::TryLockError::WouldBlock) if t.elapsed() < Duration::from_millis(250) => std::thread::sleep(Duration::from_millis(10)),
+            Err(std::fs::TryLockError::WouldBlock) => return None,
+            Err(e) => panic!("flock of server.lock: {e:?}"),
+        }
+    }
+}
+
+/// A UUIDv7 text for a planted request.
+fn v7(n: u8) -> String {
+    RefId::new_v7(1_700_000_000_000 + u64::from(n), [n; 10]).to_string()
+}
+
+/// LIVE-01 tracer: a writable mount makes `ctl/` (mode 0700) with
+/// `server.lock`; `root list` and `pin list` go to the mount and give the
+/// same JSON as the offline lists after the unmount (`mounted` masked); no
+/// spool file stays after a call.
+#[test]
+fn list_on_a_mounted_store_goes_to_the_mount() {
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+    let ctl = store.join("ctl");
+    let m = std::fs::symlink_metadata(&ctl).expect("ctl/ exists");
+    assert!(m.is_dir(), "ctl is a directory");
+    assert_eq!(m.permissions().mode() & 0o777, 0o700, "ctl/ has mode 0700");
+    assert!(server_lock(&store).is_file(), "ctl/server.lock exists");
+
+    let roots_online = command(dir.path(), "roots-on", true, "root", "list", &store, &[]);
+    assert!(roots_online.stderr.is_empty(), "no note: {}", roots_online.stderr);
+    assert_eq!(spool_files(&store), Vec::<String>::new(), "no spool file stays after root list");
+    let pins_online = command(dir.path(), "pins-on", true, "pin", "list", &store, &[]);
+    assert_eq!(spool_files(&store), Vec::<String>::new(), "no spool file stays after pin list");
+    let online = (masked(&roots_online), masked(&pins_online));
+    let v: serde_json::Value = serde_json::from_str(&roots_online.stdout).unwrap();
+    assert_eq!(v["refs"][0]["mounted"], true, "the mount holds its ref");
+
+    unmount(started);
+    let roots_offline = command(dir.path(), "roots-off", true, "root", "list", &store, &[]);
+    let pins_offline = command(dir.path(), "pins-off", true, "pin", "list", &store, &[]);
+    assert_eq!(online, (masked(&roots_offline), masked(&pins_offline)), "the mount gives the refs of the store");
+}
+
+/// LIVE-01, [Client wait]: when the server lock goes free before an answer,
+/// the client stops at once with a message that names its request file.
+#[test]
+fn the_client_stops_when_the_server_is_gone() {
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+    started.fs.stop_ctl();
+    // A server that takes no request: the test holds the server lock.
+    let held = take_server_lock(&store).expect("the request thread let go of server.lock");
+    let (mut child, out, err) = spawn(dir.path(), "gone", &["root".as_ref(), "list".as_ref(), store.as_os_str()]);
+    let t = Instant::now();
+    let req = loop {
+        if let Some(name) = spool_files(&store).into_iter().find(|n| n.ends_with(".req")) {
+            break name;
+        }
+        if let Some(s) = child.try_wait().unwrap() {
+            panic!("the client ended ({s}) before it wrote a request: {}", std::fs::read_to_string(&err).unwrap_or_default());
+        }
+        assert!(t.elapsed() < DEADLINE, "the client wrote no request");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(held);
+    let run = wait(child, &out, &err, Duration::from_secs(2));
+    assert_eq!(run.code, Some(1), "stderr: {}", run.stderr);
+    assert!(
+        run.stderr.contains(&format!("the mount of {} ended before it answered request", store.display()))
+            && run.stderr.contains(&req)
+            && run.stderr.contains("the request may or may not have run; root list shows the refs now"),
+        "{}",
+        run.stderr
+    );
+    started.stop();
+}
+
+/// LIVE-01, SC3: a mount start removes every file in `ctl/` except
+/// `server.lock` before its server starts; a planted request never runs.
+#[test]
+fn stale_spool_files_are_removed_at_mount_start() {
+    let (_dir, store, _main) = seeded();
+    let ctl = store.join("ctl");
+    std::fs::create_dir_all(&ctl).unwrap();
+    let id = v7(1);
+    std::fs::write(ctl.join(format!("{id}.req")), format!(r#"{{"schema":1,"id":"{id}","op":"list"}}"#)).unwrap();
+    std::fs::write(ctl.join(format!("{}.running", v7(2))), b"{}").unwrap();
+    std::fs::write(ctl.join(format!("{}.res", v7(3))), b"{}").unwrap();
+    std::fs::write(ctl.join(format!("{}.req.tmp", v7(4))), b"{").unwrap();
+    std::fs::write(ctl.join("junk"), b"x").unwrap();
+
+    let started = mount(&store);
+    assert_eq!(spool_files(&store), Vec::<String>::new(), "only server.lock stays");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!ctl.join(format!("{id}.res")).exists(), "the planted request did not run");
+    assert_eq!(spool_files(&store), Vec::<String>::new());
+    started.stop();
+}
+
+/// F2, Pitfall 1: `shutdown()` (the FUSE `destroy`) stops and joins the
+/// request thread before the final commit, so the server lock is free when
+/// it returns, while the store lock stays held until `stop`.
+#[test]
+fn shutdown_stops_the_server_before_the_final_commit() {
+    let (_dir, store, _main) = seeded();
+    let started = mount(&store);
+    assert!(take_server_lock(&store).is_none(), "the request thread holds server.lock");
+    assert!(started.fs.shutdown(), "the final commit");
+    drop(take_server_lock(&store).expect("server.lock is free after shutdown"));
+    assert!(header::lock_offline(&store).is_err(), "the store lock is held until stop");
+    started.stop();
+    drop(header::lock_offline(&store).expect("the store is free after stop"));
+}
+
+/// F2: a stop with no shutdown (a crash) also joins the request thread.
+#[test]
+fn a_stop_with_no_shutdown_joins_the_server() {
+    let (_dir, store, _main) = seeded();
+    let started = mount(&store);
+    crash(started);
+    drop(take_server_lock(&store).expect("server.lock is free after the stop"));
+}
+
+/// [Spool layout], T-35-06: a `ctl` that is not a directory refuses the
+/// mount. The refused start leaves the store lock and the root lock free,
+/// and an offline command works.
+#[test]
+fn a_ctl_file_refuses_the_mount() {
+    let (dir, store, main) = seeded();
+    std::fs::write(store.join("ctl"), b"not a directory").unwrap();
+    let err = match start(&store, &StartArgs::default(), None) {
+        Ok(started) => {
+            started.stop();
+            panic!("a ctl file must refuse the mount");
+        }
+        Err(e) => e.to_string(),
+    };
+    assert_eq!(err, format!("{}/ctl is not a directory; remove it, then mount again", store.display()));
+    drop(header::lock_offline(&store).expect("the store lock is free"));
+    drop(RootLock::try_acquire(&store, &main, false).unwrap().expect("the root lock is free"));
+    assert!(!store.join("mount.lock").exists(), "the refused mount left no mount.lock");
+    let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "b"]);
+    assert_eq!(run.code, Some(0), "an offline command works: {}", run.stderr);
+    assert!(std::fs::symlink_metadata(store.join("ctl")).unwrap().is_file(), "the ctl file stays");
+}

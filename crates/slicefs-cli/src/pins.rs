@@ -4,7 +4,7 @@
 //! commit until the pin is removed. The commands run on the driver of
 //! [`crate::roots`]: `pin add` and `pin rm` take the offline store lock and
 //! refuse every bad input before the store is opened; `pin list` takes no
-//! lock.
+//! lock, and it asks the mount when one runs (`crate::roots::list_registry`).
 //!
 //! A pin ends at an absolute time (the `expires` property, Unix seconds). The
 //! removal of a pin that ended is a later plan (PIN-02).
@@ -18,7 +18,7 @@ use slicefs_traits::key::ObjectKey;
 
 use crate::cli::PinCmd;
 use crate::content;
-use crate::roots::{print_line, print_refs, printable, read_registry, with_offline_store, RootLock};
+use crate::roots::{list_registry, print_line, print_refs, printable, with_offline_store, RootLock};
 
 /// The JSON of `pin add`.
 #[derive(Serialize)]
@@ -135,8 +135,8 @@ pub fn run_pin(cmd: PinCmd, json: bool) -> Result<(), Box<dyn Error>> {
     match cmd {
         PinCmd::Add { store, hash, from_ref, name, ttl } => run_add(&store, hash.as_deref(), from_ref.as_deref(), name.as_deref(), ttl.as_deref(), json),
         PinCmd::List { store } => {
-            let state = read_registry(&store)?;
-            print_refs(&store, &state.registry, |e| e.kind == RefKind::Pin, json)
+            let registry = list_registry(&store)?;
+            print_refs(&store, &registry, |e| e.kind == RefKind::Pin, json)
         }
         PinCmd::Rm { store, target } => run_rm(&store, &target, json),
     }

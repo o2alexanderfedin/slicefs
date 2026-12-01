@@ -332,8 +332,9 @@ pub enum RootCmd {
     /// List the refs of a store: ID prefix, kind, name, target commit,
     /// parent, creation time, expiry, default and mounted.
     ///
-    /// Takes no lock: it runs while a mount holds the store. With `--json`
-    /// it prints one object with `schema`, full IDs and full commit hashes.
+    /// Takes no lock. When a mount runs, it asks the mount for its refs;
+    /// else it reads the store. With `--json` it prints one object with
+    /// `schema`, full IDs and full commit hashes.
     List {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -512,8 +513,9 @@ pub enum PinCmd {
 
     /// List the pins of a store (the same columns as `root list`).
     ///
-    /// Takes no lock: it runs while a mount holds the store. With `--json`
-    /// it prints one object with `schema`, full IDs and full commit hashes.
+    /// Takes no lock. When a mount runs, it asks the mount for its refs;
+    /// else it reads the store. With `--json` it prints one object with
+    /// `schema`, full IDs and full commit hashes.
     List {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
