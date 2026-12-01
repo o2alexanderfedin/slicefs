@@ -19,14 +19,79 @@ A ref has these parts:
 A store can have a default branch. `slicefs seed` makes the first branch of a
 store, names it `main` and makes it the default branch.
 
-In this release, `slicefs mount` opens the head of the store. The head is the
-state that the branch made by `seed` has, or the last head after that branch
-was deleted. A mount of another branch, a tag or a pin comes in a later
-release ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
-
 This page describes the `root` commands and the `pin` commands. A command that
 changes the store, a mount start and an offline `slicefs gc` also remove the
 refs that have reached their end time (see the section on expiry).
+
+## Mount a branch: `slicefs mount --root <ref>`
+
+`slicefs mount <mountpoint> --store <store> --root <ref>` mounts one branch of
+the store. The mount is writable. `<ref>` is a full ID, a name or an ID prefix
+(see the section on the `<ref>` argument). In this release only a branch can be
+mounted. A tag, a pin or a temp ref is refused:
+
+```
+cannot mount v1: ref <id> "v1" is a tag; this command does not take that kind
+```
+
+A name or an ID that no ref has is refused in the same way, with the text
+`cannot mount <selector>: no ref matches "<selector>"`. A refused mount writes
+nothing.
+
+Without `--root`, the mount opens the default branch. A store that has no refs
+mounts its head, as before. A store that has refs and no default branch is
+refused (see the section on a store with no default branch).
+
+At the start, the mount prints one line:
+
+```
+Ref: <id> (<name>), branch, writable.
+```
+
+`<name>` is `-` when the ref has no name. A store that has no refs prints no
+such line.
+
+A store has one mount at a time, also for two different refs. A second mount of
+the same store is refused with this message:
+
+```
+<store> is in use: it is mounted, or a command (gc, seed or rehash) runs now. Unmount it or let that command end first.
+```
+
+A store that this release can only read (an unknown `ro_compat` feature flag)
+is mounted read-only, and it opens the head of the store. `--root` is refused
+for such a store:
+
+```
+<store> can only be mounted read-only (feature <name> needs SliceFS <release> or later to write), so --root cannot name the ref to mount. Mount it with SliceFS <release> or later.
+```
+
+### The write log of a mount
+
+The write log of a mount belongs to the ref that the mount opened. Before the
+first request, a mount of a ref that does not own the head writes one record
+that makes this ref the owner of the head. After a crash, the next mount of
+this ref replays the log onto the tree of this ref.
+
+A write log that a crash left belongs to the ref of the mount that crashed. A
+mount of another ref is refused, and it writes nothing, so the log stays:
+
+```
+the store has a write log of ref <id> that no mount has replayed; mount that ref once with: slicefs mount <mountpoint> --store <store> --root <id>
+```
+
+Mount that ref once. The mount replays the log and keeps the data. A log of a
+head that no ref names (the head of a branch that `root delete --force` removed)
+is refused with this message, and this release has no mount that replays it:
+
+```
+the store has a write log of a head that no ref names, and no mount has replayed it. The mount is refused so that the log is kept (<n> record(s)).
+```
+
+A head that no ref names and that has no write log is not an error. A mount
+opens the ref that `--root` names, or the default branch. The head that no ref
+names is not kept: the next GC frees it. Get its hash from the output of `root
+delete` and make a ref with `pin add` before the mount if you want to keep it.
 
 ## `slicefs root list <store>`
 
@@ -719,7 +784,8 @@ add`).
 
 A crash can leave a write log that no mount has replayed. The commands that
 change the store still work on such a store. They keep the log and make no
-commit, and the next mount replays the log. Two commands need one mount first,
+commit, and the next mount of the ref that owns the log replays it. A mount of
+another ref is refused (see the section on the write log of a mount). Two commands need one mount first,
 to replay the log: `root delete --gc`, and `root delete` of the owner branch of
 the head. `root list`, `root log` and `pin list` read the last committed state.
 

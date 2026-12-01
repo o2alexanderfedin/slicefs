@@ -79,6 +79,22 @@ and a replay applies the ones after the last checkpoint on top of it. A
 later `RootUpdate` replaces the whole registry. The segment compactor is
 gone: a commit keeps the log at one segment, so no tool compacts segments.
 
+### The owner of the log
+
+A request record has no owner field. The owner of the log is the owner of the
+last `RootUpdate` before the request records. The owner changes only through
+a `RootUpdate`. A mount of a ref that does not own the head writes one switch
+`RootUpdate` (with `write_switch_segment`) for this ref before it creates its
+write log. The switch record holds the commit of the ref, the tree of that
+commit and the registry. A crash after the first request of the mount then
+replays the requests onto the tree of the mounted ref.
+
+`write_switch_segment` removes every older segment, so the switch never runs
+while the log has request records. A mount start refuses a mount of another
+ref while the log has records, right after it resolves the ref and before any
+write. `switch_head` checks it a second time and writes nothing if the log has
+records. The mount that owns the log replays it first.
+
 ## Replay
 
 1. Load the last root.
