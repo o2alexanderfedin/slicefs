@@ -92,8 +92,10 @@ A tag or a pin names a commit that must not change, so its mount is read-only:
 - The mount has the `RO` option, and each request that changes the store gets
   `EROFS` from the daemon.
 - The mount makes no write log and no switch record, and it never commits. It
-  starts no flusher, no online GC and no commit timer, and it runs no expiry
-  pass. It opens the chunk store read-only and prints `Chunk store: read-only.`
+  does not start the flusher, the online GC or the commit timer, and it runs
+  no expiry pass. Its one thread is the request thread of the root and pin
+  commands, which serves `root list` and `pin list` (see the section on a
+  mounted store). It opens the chunk store read-only and prints `Chunk store: read-only.`
   No segment file changes, and the head stays with the ref that owned it. So a
   tag or a pin mount makes no temporary branch for a head that no ref names
   (see the section on a head that no ref names).
@@ -404,7 +406,10 @@ With the global flag `--json` (`slicefs --json root list <store>`), the
 command prints one JSON object with a `schema` field and the full IDs and
 full commit hashes.
 
-`root list` takes no lock. It also runs while a mount holds the store.
+`root list` never takes the store lock. When the request server of a mount
+holds `ctl/server.lock`, the command asks the mount for its refs. Else it
+reads the store. So it also runs while a mount or another command holds the
+store (see the section on a mounted store).
 
 `mounted` shows that a live process holds the lock file `roots/<id>.lock`
 of the ref. A lock file with no holder is not `mounted`. A mount takes the
@@ -415,10 +420,11 @@ stops with `ref <id> is mounted by another process; unmount it first`.
 A read-only mount does not make the lock file. It takes
 the lock (shared) only when the file `roots/<id>.lock` exists and can be
 opened. When the file does not exist, `root list` shows a read-only mount as
-not `mounted` (`"mounted": false` in the JSON). The store lock that the
-read-only mount holds (shared for a store that this release can only read,
-exclusive for a tag or a pin mount) still stops every command that changes
-the store, so no delete and no expiry can run while the mount runs.
+not `mounted` (`"mounted": false` in the JSON). No offline command changes
+the store while the read-only mount holds the store lock (shared for a store
+that this release can only read, exclusive for a tag or a pin mount). A
+command that goes to a tag or pin mount is refused (see the section on a
+mounted store). So no delete and no expiry runs while the mount runs.
 
 A change in a read-only mount fails with `EROFS` (read-only file system).
 
@@ -432,11 +438,12 @@ A name must not be empty, must not start with `-`, must not contain a
 control character, must be at most 255 bytes, and must not be the text of
 an ID.
 
-The store must not be mounted. If a mount or another command holds the
-store, the command stops with this message:
+On a mounted store, the command stops and writes nothing (see the section on
+a mounted store). If another command holds the store, or a mount starts or
+stops at that time, the command stops with this message:
 
 ```
-<store> is in use: it is mounted, or another command runs now. Root and pin commands change a store only while it is not mounted; changes on a mounted store come in a later release.
+<store> is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends
 ```
 
 If a crash left a write log that was not replayed, the command keeps the
@@ -472,8 +479,8 @@ no ref matches "nosuchref"
 ```
 
 `root set`, `root unset`, `root clone`, `root delete`, `pin add` and `pin
-rm` change the store, so the store must not be mounted. The message when a
-mount or another command holds the store is the same as for `root create`.
+rm` change the store. On a mounted store, and when another command holds the
+store, they stop as `root create` does (see the section on a mounted store).
 They commit only when the write log is empty, as `root create` does. `root
 log` and `pin list` change nothing and have no such limit.
 
@@ -787,8 +794,10 @@ Commits the current state of a branch or a temporary branch, and prints the
 hash of the commit (66 hex digits). Without `<ref>`, the command commits the
 default branch. A tag or a pin names a fixed commit, so the command refuses it.
 
-The store must not be mounted. If a mount or another command holds the store,
-the command stops with the message in the section on `root create`.
+On a mounted store, the command stops with `<store> is mounted, and root
+commit does not run on a mounted store yet; unmount the store first` and
+writes nothing (see the section on a mounted store). If another command holds
+the store, it stops with the message in the section on `root create`.
 
 A ref that no mount holds has no change that is not committed, except a write
 log that a crash left. So the command does these steps, in this order:
@@ -915,10 +924,10 @@ pin. The next GC then frees the objects that no other ref holds.
 A pin can have a name and an end time (`--ttl`). All other properties follow
 the rules in the section on `root set`.
 
-`pin add` and `pin rm` change the store, so the store must not be mounted
-(see the message in the section on `root create`). They commit only when the
-write log is empty. `pin list` takes no lock. It also runs while a mount
-holds the store.
+`pin add` and `pin rm` change the store, so they stop on a mounted store (see
+the section on a mounted store). They commit only when the
+write log is empty. `pin list` never takes the store lock: it asks the mount
+when one runs, as `root list` does.
 
 ## `slicefs pin add <store> <commit> [--name N] [--ttl T]`
 
@@ -1030,7 +1039,9 @@ ID           KIND  NAME  TARGET        PARENT  CREATED               EXPIRES    
 01a22eea6e3  pin   keep  4322d5c236a3  -       2026-12-01T00:04:05Z  2026-12-08T00:04:05Z  -      -
 ```
 
-`pin list` takes no lock. It also runs while a mount holds the store.
+`pin list` never takes the store lock. When the request server of a mount
+holds `ctl/server.lock`, the command asks the mount for its refs. Else it
+reads the store (see the section on a mounted store).
 
 ## `slicefs pin rm <store> <pin>`
 
@@ -1064,6 +1075,93 @@ of a mount, and [What a refused command writes](#what-a-refused-command-writes))
 
 The other errors are the errors of the `<ref>` argument, and the message
 for a store that is in use (see the section on `root create`).
+
+## On a mounted store
+
+A mount of a store that this release can write (a writable mount, and a tag
+or a pin mount) has a request server. The root and pin commands use it to ask
+the mount, because the mount keeps the refs in RAM while it runs.
+
+### How a command chooses
+
+A command that changes the store first tries the store lock (an exclusive
+`flock` on the store folder):
+
+- When the lock is free, the command takes it and runs on the store.
+- When a mount holds the lock, and the request server of that mount holds
+  `ctl/server.lock`, the command goes to the mount.
+- Else (another command holds the lock, or a mount starts or stops now), the
+  command stops with this message:
+
+  ```
+  <store> is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends
+  ```
+
+A `mount.lock` file alone never decides: a crash leaves it.
+
+### The lists
+
+`root list` and `pin list` never take the store lock. When the request server
+of a mount holds `ctl/server.lock`, they ask the mount for its refs. Else they
+read the store. The output is the same in the two cases.
+
+### The request files
+
+The requests go through files in the folder `ctl/` of the store:
+
+- The mount makes `ctl/` with mode 0700 when it starts, or sets that mode. If
+  `ctl` is there and is not a folder, the mount stops with `<store>/ctl is not
+  a directory; remove it, then mount again`.
+- A request is one file, named by a UUIDv7. The command writes
+  `<id>.req.tmp` and renames it to `<id>.req`. The server renames it to
+  `<id>.running`, runs it, writes `<id>.res.tmp` and renames it to
+  `<id>.res`, then removes `<id>.running`. The command reads `<id>.res` and
+  removes it.
+- The files hold JSON with `schema` 1. The command and the server look for
+  files every 200 ms.
+- One thread of the mount (`slicefs-ctl`) runs the requests, one at a time.
+  It holds an exclusive `flock` on `ctl/server.lock` while it runs. A command
+  sends a request only when that lock is held.
+
+### When the mount ends first
+
+A command waits for the answer with no time limit. Each time that it looks
+for the answer, it also checks `ctl/server.lock`. When the lock is free
+before the answer is there, the mount has ended (an unmount or a crash), and
+the command stops with this message:
+
+```
+the mount of <store> ended before it answered request <store>/ctl/<id>.req; the request may or may not have run; root list shows the refs now
+```
+
+Ctrl-C stops the command, but the request stays, and the mount can still run
+it. The next mount start removes it.
+
+At an unmount, the mount stops the request thread before its final commit.
+The stop waits for the request that runs at that time, if there is one.
+
+### Files that a mount left
+
+A mount start removes every file in `ctl/` except `server.lock` before it
+takes the server lock. So a request that a crashed mount left never runs.
+
+### A store that this release can only read
+
+A mount of such a store writes nothing, so it makes no `ctl/` and has no
+request server. `root list` and `pin list` then read the store.
+
+### The commands that run on a mounted store
+
+In this release, `root list` and `pin list` run on a mounted store. Each
+other root and pin command (`root create`, `root set`, `root unset`, `root
+clone`, `root delete`, `root commit`, `pin add` and `pin rm`) stops on a
+mounted store with this message, and writes nothing:
+
+```
+<store> is mounted, and <command> does not run on a mounted store yet; unmount the store first
+```
+
+`<command>` is the command, for example `root create`.
 
 ## Expiry
 

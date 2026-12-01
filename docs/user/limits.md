@@ -136,6 +136,10 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   ([#92](https://github.com/o2alexanderfedin/slicefs/issues/92)). A second
   mount of the same store is refused while a mount runs. The lock is a
   `flock` on the store folder. A file system with no `flock` gives no lock.
+  On such a file system, a mount takes no store lock and no server lock
+  (`ctl/server.lock`). So a root or pin command does not see the mount, and
+  it runs on the store next to the mount. Do not run root or pin commands on
+  such a store while it is mounted.
 - The ref registry (branches, tags, pins) is held whole in RAM and written
   whole in every commit. The soft limit is 10,000 refs. It was measured with
   10,000 refs that have short names: the registry is 768,900 bytes (80 bytes

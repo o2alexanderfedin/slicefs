@@ -175,7 +175,7 @@ fn pass(meta: &DictMetadataStore, store: &Path, now: u64, report: &mut PassRepor
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::roots::{open_offline, with_offline_store, Offline};
+    use crate::roots::{open_offline, run_locked, Offline};
     use metadata::registry::{RefEntry, RefKind};
     use metadata::segment::{scan_store, SegmentEntry, SegmentWriter};
 
@@ -213,7 +213,7 @@ mod tests {
         // An ended pin, through the driver (its pass runs before `act`).
         let ended = pin(&store, 1, "old", &[("expires", "1")]);
         let ended_id = ended.id;
-        with_offline_store(&store, |_| Ok(()), move |off, ()| Ok(off.meta.put_ref(ended)?)).unwrap();
+        run_locked(&store, &crate::header::lock_offline(&store).unwrap(), |_| Ok(()), move |off, ()| Ok(off.meta.put_ref(ended)?)).unwrap();
         // A pin with a bad `expires` value: a write of one is refused, so the
         // record is written by hand, as a damaged record.
         let bad = pin(&store, 2, "bad", &[("expires", "1000000000")]);
@@ -248,7 +248,7 @@ mod tests {
         let (_dir, store) = seeded();
         let ended = pin(&store, 1, "old", &[("expires", "1")]);
         let ended_id = ended.id;
-        with_offline_store(&store, |_| Ok(()), move |off, ()| Ok(off.meta.put_ref(ended)?)).unwrap();
+        run_locked(&store, &crate::header::lock_offline(&store).unwrap(), |_| Ok(()), move |off, ()| Ok(off.meta.put_ref(ended)?)).unwrap();
 
         let (_lock, off) = open(&store);
         off.meta.note_time(2_000_000_000);

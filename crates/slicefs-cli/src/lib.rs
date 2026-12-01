@@ -5,6 +5,7 @@ pub mod backend;
 pub mod cli;
 pub mod commit_timer;
 pub mod content;
+pub(crate) mod ctl;
 pub mod filesystem;
 pub mod expiry;
 pub mod flusher;

@@ -796,6 +796,13 @@ pub fn lock_offline(store: &Path) -> std::io::Result<StoreLock> {
     })
 }
 
+/// The exclusive store lock of a root or pin command (`ctl::mode`), with
+/// the retry of [`lock_offline`]. `Ok(None)` when another holder keeps it:
+/// the caller then decides by the server lock of a mount, not by a text.
+pub(crate) fn try_lock_offline(store: &Path) -> std::io::Result<Option<StoreLock>> {
+    try_store_lock(store, false)
+}
+
 /// The exclusive store lock of a writable mount, held for the life of the
 /// daemon (#201). Refused while another mount or a command that needs no
 /// live mount holds it; then `mount.lock` belongs to that holder and is

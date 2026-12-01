@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 35
 current_phase_name: Root commit and live operations
-current_plan: 3
+current_plan: 4
 status: executing
-stopped_at: Completed 35-02-PLAN.md
-last_updated: "2026-12-01T15:12:01.986Z"
+stopped_at: Completed 35-03-PLAN.md
+last_updated: "2026-12-01T15:59:15.192Z"
 last_activity: 2026-12-01
 last_activity_desc: Phase 34 complete, transitioned to Phase 35
-state_head: f87a905e65d903426798a013309843aaf77a9854
+state_head: 1d70bad03f20ffef9c3ef91a54b3048f5acca75d
 progress:
   total_phases: 6
   completed_phases: 4
   total_plans: 42
-  completed_plans: 36
+  completed_plans: 37
   percent: 67
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 35 of 36 (Root commit and live operations)
-Current Plan: 3
+Current Plan: 4
 Total Plans in Phase: 8
 Status: Ready to execute
 Last activity: 2026-12-01 — Phase 34 complete, transitioned to Phase 35
@@ -75,6 +75,7 @@ Progress: [███████░░░] 67% (0 of 6 phases)
 | Phase 34 P08 | 40 min | 3 tasks | 8 files |
 | Phase 35 P01 | 38min | 3 tasks | 11 files |
 | Phase 35 P02 | 28min | 3 tasks | 8 files |
+| Phase 35 P03 | 39min | 3 tasks | 15 files |
 
 ## Accumulated Context
 
@@ -117,6 +118,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 35]: root commit JSON is one line {ref, commit, new, tag} with no schema field
 - [Phase 35]: 35-02: root commit --snapshot makes a tag (target and parent = the printed commit) through run_locked, so the expiry pass always runs with --snapshot; the name is checked before the replay
 - [Phase 35]: 35-02: expiry::run_pass prints nothing; notes in PassReport.notes; a failed pass returns PassFailed { report, error } so the notes of durable removals are kept; callers print via expiry::notes
+- [Phase 35]: ctl spool: liveness of a mount is an exclusive flock on ctl/server.lock held by the request thread; clients probe it shared once, never mount.lock
+- [Phase 35]: ctl::prepare (dir 0700, cleanup, flock) runs right after the root lock before any thread; only the spawn of slicefs-ctl comes last; shutdown() joins it before the final commit
+- [Phase 35]: with_offline_store removed: ctl::mode does the checks and the lock; each changing command calls run_locked; on a mounted store it stops with ctl::not_online_yet until 35-04..35-07
 
 ### Pending Todos
 
@@ -177,8 +181,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T15:12:00.766Z
-Stopped at: Completed 35-02-PLAN.md
+Last session: 2026-12-01T15:59:14.467Z
+Stopped at: Completed 35-03-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

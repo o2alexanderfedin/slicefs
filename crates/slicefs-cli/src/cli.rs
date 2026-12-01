@@ -275,8 +275,9 @@ pub enum Cmd {
 
     /// Branches, tags and pins of a store.
     ///
-    /// `root list` reads a store that a mount holds. Commands that change
-    /// refs need a store that no mount holds.
+    /// `root list` reads a store that a mount holds: it asks the mount. A
+    /// command that changes refs runs on a mounted store only when its own
+    /// help says so; else it needs a store that no mount holds.
     Root {
         #[command(subcommand)]
         cmd: RootCmd,
@@ -284,8 +285,8 @@ pub enum Cmd {
 
     /// Pins keep a commit alive through GC.
     ///
-    /// `pin list` reads a store that a mount holds. `pin add` and `pin rm`
-    /// change the store, so the store must not be mounted.
+    /// `pin list` reads a store that a mount holds: it asks the mount. `pin
+    /// add` and `pin rm` need a store that no mount holds.
     Pin {
         #[command(subcommand)]
         cmd: PinCmd,
@@ -332,8 +333,9 @@ pub enum RootCmd {
     /// List the refs of a store: ID prefix, kind, name, target commit,
     /// parent, creation time, expiry, default and mounted.
     ///
-    /// Takes no lock: it runs while a mount holds the store. With `--json`
-    /// it prints one object with `schema`, full IDs and full commit hashes.
+    /// Takes no lock. When a mount runs, it asks the mount for its refs;
+    /// else it reads the store. With `--json` it prints one object with
+    /// `schema`, full IDs and full commit hashes.
     List {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -512,8 +514,9 @@ pub enum PinCmd {
 
     /// List the pins of a store (the same columns as `root list`).
     ///
-    /// Takes no lock: it runs while a mount holds the store. With `--json`
-    /// it prints one object with `schema`, full IDs and full commit hashes.
+    /// Takes no lock. When a mount runs, it asks the mount for its refs;
+    /// else it reads the store. With `--json` it prints one object with
+    /// `schema`, full IDs and full commit hashes.
     List {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
