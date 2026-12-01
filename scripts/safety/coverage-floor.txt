@@ -1,2 +1,2 @@
-# TSAFE-05 floor: the first Linux CI tests-only workspace number (Safety run 45750602854: 91.27) minus 1 point; raise it on purpose only
-90.27
+# Coverage goal (2026-12-01): 95.00, the owner's goal for the Linux tests-only workspace number. Develop f472c88 gave 95.35 (local Docker; CI agrees within 0.01). Raise it on purpose only.
+95.00
