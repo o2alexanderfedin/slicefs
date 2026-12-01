@@ -45,7 +45,7 @@ Scope: the offline driver `with_offline_store` / `open_offline` / `Offline::fini
 
 What was checked and holds:
 
-- **Commit rule.** Every commit path is guarded by `log_is_empty` from a scan taken *after* the exclusive store lock (`roots.rs:417-431`). `Offline::finish` (`roots.rs:356-359`), the owner-NIL commit and the `--gc` commit in `run_delete` (`roots.rs:714`, `724`) are only reachable when `decide` saw an empty log (`roots.rs:693-701`). The second `decide` sees the same `log_is_empty`. The gc pass opens and commits only when `state.log.is_empty()` (`gc.rs:211-225`). `WriteLog::is_empty` counts op records only (`segment/mod.rs:260`), so ref records left by an earlier offline command do not change the result. No path deletes un-replayed segments.
+- **Commit rule.** Every commit path is guarded by `log_is_empty` from a scan taken *after* the exclusive store lock (`roots.rs:417-431`). `Offline::finish` (`roots.rs:356-359`), the owner-NIL commit and the `--gc` commit in `run_delete` (`roots.rs:714`, `724`) are only reachable when `decide` saw an empty log (`roots.rs:693-701`). The second `decide` sees the same `log_is_empty`. The gc pass opens and commits only when `state.log.is_empty()` (`gc.rs:211-225`). `WriteLog::is_empty` counts op records only (`SegmentEntry::Op` at `segment/mod.rs:215`, `is_empty` at `:260`), so ref records left by an earlier offline command do not change the result. No path deletes un-replayed segments.
 - **Delete order.** The order is owner-NIL commit, then the default clear (`put_ref`), then `del_ref`, then `lock.remove()`. Every crash state scans and has a repair. `del_ref` itself refuses the owner and the default (`store.rs:1646-1651`), so a wrong order fails loudly, not silently.
 - **Locks.** In this phase, every holder of a root lock (a writable mount holds it exclusive, a read-only mount holds it shared) also holds the store lock. Every mutating command takes the exclusive store lock first. So the window between `decide` (`is_held`) and `act` (`try_acquire`) cannot be raced by a mount. The early-return drop order in `mount::start` is correct: `fs` drops, then `root_lock`, then `mount_lock`, then `store_lock`. A refused mount leaves no `mount.lock`.
 - **Expiry.** The driver, `gc` and the mount each read the clock once per pass. The pass skips when the clock is behind. It never removes the owner, the default or a held ref (and `del_ref` refuses the first two anyway). `decide` runs again after removals. At mount start the pass runs after the replay commit and before the online GC and the commit timer start, so it cannot race a GC capture.
@@ -56,15 +56,15 @@ No Critical finding. The three Warnings are these:
 
 1. A ref name can shadow the ID prefix that `root list` shows, so `root delete <shown prefix>` can delete a different ref.
 2. After an owner delete, the mount keeps writing into a head that no ref names, and no command can show or name that head.
-3. The selector tests do not cover the case in item 1.
+3. On a full disk with one ended ref, offline `gc` fails before it frees anything, because the expiry pass must write first.
 
-Known point 6 (the 16-byte segment left by a refused `pin add`) is judged harmless: see IN-01.
+WR-01 and WR-02 build on recorded decisions (name before prefix, D16; the detached head, research Q1 / CONTEXT OQ1). Each finding says which part was accepted and which part is new, so that a fixer does not undo a deliberate choice. Known point 6 (the 16-byte segment left by a refused `pin add`) is judged harmless: see IN-01.
 
 ## Warnings
 
 ### WR-01: A ref name shadows the ID prefix that `root list` shows: a delete can hit the wrong ref
 
-**File:** `crates/metadata/src/registry.rs:498-522` (`short_prefix_lens`), `crates/metadata/src/registry.rs:826-840` (name before prefix in `resolve`), `crates/metadata/src/registry.rs:163-180` (`validate_name`)
+**File:** `crates/metadata/src/registry.rs:498-522` (`short_prefix_lens`), `crates/metadata/src/registry.rs:826-840` (name before prefix in `resolve`), `crates/metadata/src/registry.rs:163-180` (`validate_name`), `crates/slicefs-cli/src/roots.rs:215-220` (`print_refs`)
 **Issue:** `short_prefix_lens` computes the shown prefix over the IDs only. `resolve` tries an exact `name` (step 2) before an ID prefix (step 3). `validate_name` refuses only full-ID text (32 or 36 characters), so a name of 6 to 31 hex digits is accepted.
 
 Failure scenario:
@@ -72,7 +72,9 @@ Failure scenario:
 2. Ref B has the ID `0195f3a2-…`, and `root list` shows `0195f3a2` as its unique ID.
 3. The user copies the shown ID and runs `slicefs root delete <store> 0195f3a2 --gc`. Step 2 matches A by name. A is deleted and the GC frees its data. B, the ref the user selected from the listing, stays.
 
-The same applies to `pin rm`, `root set` and `root unset`. The design note "a ref named `deadbeef` is found by that name" (`registry.rs:829-830`) makes the shadowing deliberate. But the listing contract ("a prefix that is shown always picks one ref", `roots.rs:215-216`) does not hold.
+The same applies to `pin rm`, `root set` and `root unset`.
+
+**What was decided and what is new.** Name before prefix is a recorded decision: 33-RESEARCH Finding 5 ("a name-vs-prefix clash is therefore resolved by the name"), Pitfall 7, the doc comment at `registry.rs:809-810`, and the unit test `resolve_name_before_prefix` (`registry.rs:1684-1692`), which asserts it. The gap is the *display* side. `short_prefix_lens` ignores names, so the listing contract "a prefix that is shown always picks one ref" (`roots.rs:215-216`) does not hold. The research threat "Ambiguous selector deleting the wrong ref" (33-RESEARCH:502) is mitigated only by an "ambiguous" failure, and that failure never fires in this case.
 
 **Fix:** Use one of these:
 - (a) In `resolve`, when step 2 finds a name match and the selector is also an ID prefix (at least 6 hex digits) of some ref, return `Ambiguous` with both candidates.
@@ -88,7 +90,7 @@ let lens: Vec<usize> = registry.iter().zip(lens).map(|(e, mut l)| {
 }).collect();
 ```
 
-(a) is the safer choice, because a user may also type a prefix by hand.
+(b) keeps the D16 order and closes the listing gap, so it is the fix to apply now. (a) is stronger, because a user may also type a prefix by hand, but it reverses a recorded decision and breaks `resolve_name_before_prefix`. That is an owner call.
 
 ### WR-02: Owner delete leaves the live state in a head that no ref names, and no command can show or name it
 
@@ -102,6 +104,8 @@ Failure scenario:
 
 So the user cannot pin or clone the live state. GC keeps the head today, so no data is lost yet. But once Phase 34 opens the default branch at mount (`mount --root`, #86), nothing holds this state, and the next GC frees it. The `root list` output also misleads: `dev` shows `default`, while the mount serves the old `main` tree.
 
+**What was decided and what is new.** The detached head is accepted: 33-RESEARCH Q1 (`:418`, "the store mounts as a detached head until Phase 34"), CONTEXT [Research OQ1], and `roots.md:19-22`. Not covered by that decision: no command can show or name the detached head, and the `default` flag points at a branch that the mount does not serve.
+
 **Fix:** Use one or more of these:
 - (a) Refuse `root delete` of the owner unless `--force`, with a message that the mount keeps the head with no ref, and print the head commit hash so that it can be pinned.
 - (b) Add the head to `root list` (a `HEAD` row, or a `head` object in the JSON with the commit and owner) so that `pin add <hash>` and `root clone` have a source.
@@ -109,11 +113,34 @@ So the user cannot pin or clone the live state. GC keeps the head today, so no d
 
 Record the Phase 34 hand-off: before a mount switches away from a detached head, it must refuse or pin that head.
 
-### WR-03: The selector tests do not cover a name that collides with a shown prefix
+### WR-03: On a full disk, the expiry pass makes offline `gc` fail before it frees anything
 
-**File:** `crates/slicefs-cli/tests/root_commands_tests.rs:610-636` (`selectors_resolve_or_fail_clearly`), `crates/metadata/src/registry.rs` tests (`short_prefixes_are_unique_and_at_least_six`)
-**Issue:** The prefix-uniqueness test checks prefixes against other IDs only. No test plants a ref whose name equals another ref's shown prefix, so the WR-01 behavior can return after a fix and no test fails. A test whose fixture cannot produce the collision cannot fail on it.
-**Fix:** Add a test: plant B, read its shown prefix from `root --json list` (`id_short`), and create A with `--name <that prefix>`. Assert that `root delete <prefix>` either refuses as ambiguous or deletes B, and that A is still there.
+**File:** `crates/slicefs-cli/src/gc.rs:204-225`; `crates/slicefs-cli/src/roots.rs:330-346` (`open_offline`), `crates/slicefs-cli/src/expiry.rs:98-104`
+**Issue:** When one ended ref can be removed and the log is empty, `gc_report` must write before it marks anything:
+- `open_offline` creates a new segment file and fsyncs `segments/` (`roots.rs:340-343`);
+- `run_pass` makes `roots/` and a lock file and appends a synced `RefDel` (`expiry.rs:98-104`);
+- `off.finish()` commits (map nodes and a root segment).
+
+Each step uses `?` or returns the error (`gc.rs:214-219`), so an `ENOSPC` in any of them ends `slicefs gc` before step 3.
+
+Failure scenario: the disk is full, and the store has one pin whose TTL has ended. The user runs `slicefs gc` to free space, and it fails with a write error. The other paths that remove the pin also write: `pin rm`, `root unset … expires`, and a mount start (which also runs `run_pass(...)?`, `mount.rs:632`). The GC itself was built to work on a full disk: it falls back to a partitioned mark and frees by hole punching (`gc.rs:17-22`). The pass, which only adds work, now blocks that path. Before this phase, `gc` on the same store freed space.
+**Fix:** Make the pass optional in `gc_report`. On any error from `open_offline`, `run_pass` or `finish`, print `note: expiry skipped: <error>` and continue with roots from a new scan. This is safe in every state: a removal that was written is in the scan, and one that was not keeps its ref, so the roots can only be a superset.
+
+```rust
+if ended_ref_exists(&state, now) && state.log.is_empty() {
+    let pass = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let off = crate::roots::open_offline(store_path, &store_lock, &state)?;
+        match crate::expiry::run_pass(&off.meta, store_path, now) {
+            Ok(_) => off.finish(),
+            Err(e) => { let _ = off.abort(); Err(e) }
+        }
+    })();
+    if let Err(e) = pass { eprintln!("note: expiry skipped: {e}; the GC runs with the refs the store has"); }
+    state = scan_store(&segs_dir).map_err(|e| format!("GC refused: the registry did not load: {e}"))?;
+}
+```
+
+Consider the same "note and go on" handling at mount start, so that a full disk does not also stop the mount that would replay a log.
 
 ## Info
 
@@ -130,7 +157,7 @@ Judgement:
 
 Also, `docs/user/roots.md:161` ("An error writes nothing") and the delete table header at `:228` are a little too strong. `roots.md:468-472` states the exception for `pin add` only.
 **Fix (cheap):** Use one of these:
-- In `Offline::abort`, when the command's segment has no record (`meta.registry_epoch()` is unchanged since `open_offline`), unlink it and fsync `segments/`.
+- In `Offline::abort`, after `shutdown_wal`, read the command's own segment back. Only when it holds zero records, unlink it and fsync `segments/`. An unchanged `registry_epoch()` is not proof that the segment is empty: a failed sync can still leave a record on disk (`store.rs:1659-1663`).
 - Or move the commit-object check into `decide`, with a `read_commit` on a read-only chunk-store open, so that `NotACommit` refuses before the open.
 
 ### IN-02: `root delete` / `pin rm` of a ref that expired in the same command exits 1
@@ -167,7 +194,7 @@ Also, `docs/user/roots.md:161` ("An error writes nothing") and the delete table 
 ### IN-07: `println!` panics on a closed pipe (`root list | head -1`)
 
 **File:** `crates/slicefs-cli/src/roots.rs:241`, `crates/slicefs-cli/src/roots.rs:289`, `crates/slicefs-cli/src/roots.rs:500-504`, `crates/slicefs-cli/src/pins.rs:93-97`
-**Issue:** Rust ignores SIGPIPE. `println!` panics on `EPIPE` ("failed printing to stdout") and exits 101, which is outside the documented exit codes 0/1/2 (`roots.md:658-664`). `run_log` uses `writeln!(out, …)?` and exits 1 instead. So the commands do not agree.
+**Issue:** Rust ignores SIGPIPE, and `main` does not restore it (no `SIGPIPE` in `crates/slicefs-cli/src/*.rs`). `println!` panics on `EPIPE` ("failed printing to stdout") and exits 101, which is outside the documented exit codes 0/1/2 (`roots.md:658-664`). `run_log` uses `writeln!(out, …)?` and exits 1 instead. So the commands do not agree.
 **Fix:** Write through a locked `stdout` with `?` everywhere, and map `ErrorKind::BrokenPipe` to exit 0 in `main`.
 
 ### IN-08: `Started` field order contradicts its comment for an implicit drop
@@ -191,7 +218,7 @@ Also, `docs/user/roots.md:161` ("An error writes nothing") and the delete table 
 ### IN-11: Test gaps: no CLI test of protocol C's "not whole" refusal, of the command pass on a pending log, or of the order inside `run_delete`
 
 **File:** `crates/slicefs-cli/tests/pin_expiry_tests.rs:416-457`, `crates/slicefs-cli/tests/pin_expiry_tests.rs:724-782`, `crates/slicefs-cli/tests/root_commands_tests.rs:1129-1212`
-**Issue:**
+**Issue:** All test bodies in both binary test files and in the new `registry.rs` / `commit_tests.rs` tests were read. No test was found that cannot fail: each one asserts on-disk state (segment listing, checkpoint bytes, the scan) and was checked by mutation in the SUMMARY files. The gaps are these:
 - (a) `pin_add_refuses_bad_targets_and_writes_nothing` covers `NotACommit` only. No binary test removes an object of a commit's closure and checks the `is not whole in the store` refusal (`TargetUnresolved`), which is the core of protocol C offline.
 - (b) `offline_gc_skips_the_pass_while_a_write_log_is_pending` covers `gc`. No test covers a *root/pin* command whose pass removes a ref on a store with a pending log. Such a test would check that the `RefDel` is kept beside the log, that nothing is committed, and that the removal survives the next mount's replay and commit.
 - (c) The crash-state test builds states A, B and C with the library, not from `run_delete` (acknowledged in 33-06). A reorder of steps (b) and (c) inside `run_delete` is caught only because `del_ref` refuses the default, and no failpoint proves the real order.
