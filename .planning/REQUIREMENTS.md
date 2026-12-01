@@ -43,7 +43,7 @@
 
 - [ ] **MNT-01**: `slicefs mount --root <ref>` mounts that branch writable (a tag mounts read-only); without `--root` the default branch is mounted.
 - [x] **MNT-02**: Each mounted ref holds a per-root flock (`roots/<id>.lock`); "mounted" is decided by the flock, never by the existence of `mount.lock`; delete, expiry and temporary-branch cleanup take the lock before they act.
-- [ ] **MNT-03**: The write log records the ref that owns it: after a crash on ref B, `mount --root A` first replays B's log onto B and commits it, so no write is lost or applied to the wrong ref.
+- [x] **MNT-03**: The write log records the ref that owns it: after a crash on ref B, `mount --root A` first replays B's log onto B and commits it, so no write is lost or applied to the wrong ref.
 
 ### GC
 
@@ -120,7 +120,7 @@
 | TMP-03 | Phase 34 | Complete |
 | MNT-01 | Phase 34 | Pending |
 | MNT-02 | Phase 33 | Complete |
-| MNT-03 | Phase 34 | Pending |
+| MNT-03 | Phase 34 | Complete |
 | GC-01 | Phase 31 | Complete |
 | GC-02 | Phase 32 | Complete |
 | GC-03 | Phase 32 | Complete |

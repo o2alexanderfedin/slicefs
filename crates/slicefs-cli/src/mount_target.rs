@@ -8,7 +8,10 @@
 //! `RootUpdate{owner=target}` first ([`switch_head`]), so that a crash after
 //! its first request replays the requests onto the tree of that ref.
 //! `write_switch_segment` removes every older segment, so the switch never
-//! runs while the write log has records ([`refuse_foreign_log`]).
+//! runs while the write log has records. [`recover_pending_log`] comes
+//! first: it replays a pending log onto its own owner and commits it, so the
+//! log is empty when the switch runs ([`refuse_foreign_log`] and the check in
+//! [`switch_head`] stay as guards).
 //!
 //! The switch leaves the old head behind. When no ref names that head (owner
 //! NIL, after a forced delete of the owner), the next GC would free it, so
@@ -21,9 +24,13 @@ use std::sync::{Arc, Mutex};
 use metadata::registry::{RefEntry, RefId, RefKind, PROP_EXPIRES};
 use metadata::segment::{write_switch_segment, RootState, StoreState};
 use metadata::store_io::StoreIo;
+use metadata::wal::WalConfig;
 use slicefs_traits::key::ObjectKey;
+use slicefs_traits::metadata::MetadataStore;
 
-use crate::header::StoreLock;
+use crate::filesystem::{DirtyConfig, SliceFsFilesystem};
+use crate::header::{Header, StoreLock};
+use crate::oplog::ReplayStats;
 use crate::roots::{self, Now};
 
 /// The default end time of a temporary branch, in seconds after its start
@@ -85,8 +92,10 @@ pub(crate) fn resolve_target(root: Option<&str>, state: &StoreState, store: &Pat
 }
 
 /// Refuse a mount of `target` while the write log of another ref is
-/// pending: the switch would remove that log. It writes nothing, and `start`
-/// calls it right after [`resolve_target`], before every write.
+/// pending: the switch would remove that log. It writes nothing. `start`
+/// replays and commits a pending log first ([`recover_pending_log`]), so the
+/// log is empty when it calls this guard; it stays as a second line of
+/// defense behind the recovery.
 pub(crate) fn refuse_foreign_log(store: &Path, state: &StoreState, target: &Target) -> Result<(), Box<dyn Error>> {
     let Some(head) = state.head.as_ref() else { return Ok(()) };
     if state.log.is_empty() || target.id == head.owner {
@@ -105,6 +114,101 @@ pub(crate) fn refuse_foreign_log(store: &Path, state: &StoreState, target: &Targ
         store.display()
     )
     .into())
+}
+
+/// The settings of the mount that the recovery of a write log uses. The
+/// replay writes chunks and metadata, so it must write them as the mount
+/// does (T-34-10): the same write hash, compression level, dirty-data limits
+/// and write-log mode.
+pub(crate) struct RecoverOpts<'a> {
+    /// `--hash`: the write hash to record before the store opens (`None`:
+    /// keep the recorded one). `start` skips its own record when it ran here.
+    pub(crate) hash: Option<&'a str>,
+    /// The write-log mode of the mount.
+    pub(crate) wal_config: WalConfig,
+    /// The byte cap of the metadata node cache.
+    pub(crate) meta_cache_size: usize,
+    /// The zstd level for new data.
+    pub(crate) zstd_level: i32,
+    /// The dirty-data limits.
+    pub(crate) dirty: &'a DirtyConfig,
+    /// The header of the store (its node ID goes into every commit).
+    pub(crate) header: Option<&'a Header>,
+}
+
+/// Close `fs` with no commit: the write log and the chunk store. What is on
+/// disk afterwards is what a crash would leave.
+fn close_without_commit(fs: &SliceFsFilesystem) {
+    let _ = fs.meta().shutdown_wal();
+    let _ = fs.content().close();
+}
+
+/// The words that name the owner of a log in the `Replayed` line.
+fn owner_words(owner: &RefId) -> String {
+    if *owner == RefId::NIL {
+        "the detached head".to_owned()
+    } else {
+        format!("ref {owner}")
+    }
+}
+
+/// The line that reports a recovery, on stdout. It starts with `Replayed`
+/// (`verify-phases.sh` greps that word).
+pub(crate) fn recovery_line(stats: &ReplayStats, owner: &RefId) -> String {
+    format!("Replayed {} request(s) from the write log of {} ({} skipped).", stats.applied, owner_words(owner), stats.skipped)
+}
+
+/// Replay the pending write log of `state` onto its own owner and commit it
+/// (MNT-03). The owner of a log is the owner of the last `RootUpdate`
+/// (`state.head`), so the requests apply to the tree they were made on, never
+/// to the tree of the ref that the mount will open. Nothing here writes a
+/// switch record, and nothing removes a log segment before its records are
+/// replayed and committed: the commit is the first write that cuts the log.
+///
+/// It streams the log (`oplog::replay_log`, bounded memory) and always
+/// commits when it runs, also when the replay applied nothing: the commit
+/// installs a root after the log, so the log is closed. It returns the counts
+/// and prints the `Replayed` line. A `state` with an empty log does nothing
+/// and returns zero counts.
+///
+/// On a replay or commit error the file system is closed with no commit and
+/// the error is returned; the log stays for the next start.
+///
+/// Phase 35 `root commit` calls it too. The held store lock `_lock` is the
+/// proof that no other process writes the store; the caller scans again
+/// afterwards.
+pub(crate) fn recover_pending_log(
+    store: &Path,
+    _lock: &StoreLock,
+    state: &StoreState,
+    opts: &RecoverOpts,
+) -> Result<ReplayStats, Box<dyn Error>> {
+    if state.log.is_empty() {
+        return Ok(ReplayStats::default());
+    }
+    let head = state.head.ok_or("no committed state found in the segments")?;
+    let io = crate::mount::open_node_store(store, opts.hash, opts.meta_cache_size)?;
+    let meta = crate::mount::open_at_head(store, &io, head, state.registry.clone(), opts.header, opts.wal_config.clone())?;
+    let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
+    fs.content().set_zstd_level(opts.zstd_level);
+    fs.set_dirty_config(opts.dirty);
+
+    let stats = match crate::oplog::replay_log(&fs, &store.join("segments")) {
+        Ok(stats) => stats,
+        Err(e) => {
+            close_without_commit(&fs);
+            return Err(format!("write log replay failed: {e}").into());
+        }
+    };
+    if let Err(e) = MetadataStore::commit(fs.meta().as_ref()) {
+        close_without_commit(&fs);
+        return Err(format!("commit after replay failed: {e}").into());
+    }
+    let synced = fs.meta().flush_wal();
+    close_without_commit(&fs);
+    synced.map_err(|e| format!("sync after replay failed: {e}"))?;
+    println!("{}", recovery_line(&stats, &head.owner));
+    Ok(stats)
 }
 
 /// Write the switch record: one `RootUpdate` whose owner is `target`, with
@@ -162,7 +266,8 @@ pub(crate) fn rescue_note(store: &Path, id: &RefId, commit: &ObjectKey, ends: u6
 /// default branch (`check_default`).
 ///
 /// Preconditions: the exclusive store lock `lock` is held, `state` is the scan
-/// made under it, and the write log is empty (`refuse_foreign_log` ran). The
+/// made under it, and the write log is empty (`recover_pending_log` ran and
+/// the start scanned again). The
 /// call comes before the switch and before the mount opens its own chunk
 /// store: `open_offline` opens another one. The ref is one synced `RefPut`;
 /// its target is the head commit, so no closure is walked. The store is
@@ -214,5 +319,50 @@ mod tests {
                 "ab".repeat(33)
             )
         );
+    }
+
+    /// The switch guard stays after the recovery comes in front of it: a
+    /// switch with a pending write log is refused, and no segment file
+    /// changes (T-34-09).
+    #[test]
+    fn switch_refuses_a_pending_log() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello").unwrap();
+        let store = dir.path().join("store");
+        crate::seed::run_seed(&store, &src, None).unwrap();
+
+        let started = crate::mount::start(&store, &crate::mount::StartArgs::default(), None).unwrap();
+        let fs = &started.fs;
+        let (_ino, fh) = match crate::handlers::handle_create(fs, 1, "p.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+            crate::handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
+            _ => panic!("create p.txt"),
+        };
+        assert!(matches!(crate::handlers::handle_write(fs, fh, 0, b"pending"), crate::handlers::WriteResult::Ok(_)));
+        fs.meta().flush_wal().unwrap();
+        started.stop();
+
+        let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+        assert!(!state.log.is_empty(), "the stop with no shutdown left a write log");
+        let head = state.head.as_ref().unwrap();
+        let listing = |p: &Path| -> Vec<(String, u64)> {
+            let mut v: Vec<(String, u64)> = std::fs::read_dir(p.join("segments"))
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().len())
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let before = listing(&store);
+
+        let other = Target { id: RefId::new_v7(1_700_000_000_000, [9; 10]), commit: head.commit, kind: Some(RefKind::Branch), name: None };
+        let io = Arc::new(Mutex::new(crate::content::store_io(&store).unwrap()));
+        let err = switch_head(&store, &io, &state, &other).expect_err("a switch with a pending log must be refused");
+        assert!(err.to_string().contains("write log"), "{err}");
+        assert_eq!(listing(&store), before, "the refused switch wrote nothing");
     }
 }

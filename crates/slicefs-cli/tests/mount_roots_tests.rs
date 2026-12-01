@@ -120,6 +120,23 @@ fn sees(fs: &SliceFsFilesystem, name: &str) -> bool {
     matches!(handlers::handle_lookup(fs, 1, name), handlers::EntryResult::Ok(..))
 }
 
+/// The bytes of the file `name` of the root directory, read through the
+/// request handlers in blocks (`None` when the mount has no such file).
+fn read_all(fs: &SliceFsFilesystem, name: &str) -> Option<Vec<u8>> {
+    let ino = match handlers::handle_lookup(fs, 1, name) {
+        handlers::EntryResult::Ok(ino, _) => ino,
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    loop {
+        match handlers::handle_read(fs, ino, out.len() as u64, 65_536) {
+            handlers::DataResult::Ok(block) if block.is_empty() => return Some(out),
+            handlers::DataResult::Ok(block) => out.extend_from_slice(&block),
+            handlers::DataResult::Error(e) => panic!("read {name}: errno {e}"),
+        }
+    }
+}
+
 /// A crash: sync the write log, then stop with no `shutdown`.
 fn crash(started: Started) {
     started.fs.meta().flush_wal().unwrap();
@@ -231,29 +248,274 @@ fn the_log_after_a_switch_belongs_to_the_new_owner() {
     assert_eq!(file_in(&store, &target_of(&store, &main), "x.txt"), None, "main has no x.txt");
 }
 
-/// T-34-01: a log of `dev` and a start of `main` is refused before any
-/// write. The segments do not change (the switch would remove them), and the
-/// refused start leaves no `mount.lock`.
+/// Pseudo random bytes (a fixed LCG), so that the chunker cuts them into more
+/// than one chunk and the content does not dedup into one object.
+fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (0..len)
+        .map(|_| {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (x >> 33) as u8
+        })
+        .collect()
+}
+
+/// MNT-03, SC2: a crash on `dev`, then a start of `main`. The mount first
+/// replays the write log onto `dev` and commits it (the target of `dev`
+/// moves), then switches to `main`. Nothing is lost, nothing reaches `main`,
+/// and the log is gone before the first request of the mount.
 #[test]
-fn a_pending_log_of_another_ref_refuses_the_switch() {
+fn crash_on_b_then_mount_a_replays_onto_b() {
     let (_dir, store, main) = seeded();
     let dev = clone_branch(&store, "dev");
+    let bytes = pseudo_random(300 * 1024, 7);
+
     let started = start_on(&store, Some("dev"));
-    write_file(&started.fs, "keep.txt", b"must survive");
+    write_file(&started.fs, "b.bin", &bytes);
     crash(started);
-    let listing = segment_listing(&store);
+    let state = scan(&store);
+    assert!(!state.log.is_empty(), "the crash left a log");
+    assert_eq!(state.head.unwrap().owner, dev, "the log belongs to dev");
+    let m = target_of(&store, &main);
+    let d = target_of(&store, &dev);
 
-    let err = start_error(&store, Some("main"));
-    assert!(err.contains(&dev.to_string()), "the message names the ref of the log: {err}");
-    assert!(err.contains("slicefs mount"), "the message names the command: {err}");
-    assert!(err.contains("--root"), "{err}");
-    assert_eq!(segment_listing(&store), listing, "the refused start wrote nothing");
-    assert!(!store.join("mount.lock").exists());
-    assert!(!RootLock::path(&store, &main).exists(), "no lock file was made for main");
+    let started = start_on(&store, Some("main"));
+    assert!(!sees(&started.fs, "b.bin"), "main does not show a write of dev");
+    assert!(sees(&started.fs, "a.txt"));
+    let state = scan(&store);
+    let h = state.head.as_ref().unwrap();
+    assert_eq!((h.owner, h.commit), (main, m), "the mount of main owns the head, main is unchanged");
+    assert!(state.log.is_empty(), "no record of dev is left in the log of main");
+    assert_eq!(state.registry.get(&main).unwrap().target, m, "the target of main did not move");
+    let d_after = state.registry.get(&dev).unwrap().target;
+    assert_ne!(d_after, d, "the replay commit moved the target of dev");
+    unmount(started);
 
-    // The log is still there, and a start of dev replays it.
+    assert_eq!(file_in(&store, &d_after, "b.bin").as_deref(), Some(&bytes[..]), "dev has every write");
+    assert_eq!(file_in(&store, &d_after, "a.txt").as_deref(), Some(&b"hello"[..]));
+    assert_eq!(file_in(&store, &m, "b.bin"), None, "main has no write of dev");
+    assert_eq!(file_in(&store, &target_of(&store, &main), "b.bin"), None, "main has no write of dev after its unmount");
+
     let started = start_on(&store, Some("dev"));
-    assert!(sees(&started.fs, "keep.txt"));
+    assert_eq!(read_all(&started.fs, "b.bin").as_deref(), Some(&bytes[..]), "a later mount of dev reads the same 300 KiB");
+    unmount(started);
+}
+
+/// MNT-03, the crash matrix: (crashed ref, requested ref) for `main` and
+/// `dev`. In each case the crash leaves a write on the crashed ref, and the
+/// start of the requested ref must put that write on the crashed ref and on no
+/// other: the file is in the committed tree of the crashed ref, the mount shows
+/// it only when it mounts the crashed ref, the head owner is the mounted ref
+/// with an empty log, and every other ref keeps its target.
+#[test]
+fn crash_matrix() {
+    // (crashed, requested, mounted): `None` requests the default branch.
+    let cases: [(&str, Option<&str>, &str); 4] =
+        [("dev", Some("main"), "main"), ("dev", Some("dev"), "dev"), ("dev", None, "main"), ("main", Some("dev"), "dev")];
+    for (i, (crashed, requested, mounted)) in cases.into_iter().enumerate() {
+        let case = format!("{crashed}->{}", requested.unwrap_or("default"));
+        let file = format!("case{i}.bin");
+        let bytes = pseudo_random(40 * 1024 + i, 100 + i as u64);
+
+        let (_dir, store, main) = seeded();
+        let dev = clone_branch(&store, "dev");
+        let id_of = |name: &str| if name == "main" { main } else { dev };
+        let before: Vec<(RefId, ObjectKey)> = [main, dev].iter().map(|id| (*id, target_of(&store, id))).collect();
+
+        let started = start_on(&store, Some(crashed));
+        write_file(&started.fs, &file, &bytes);
+        crash(started);
+        assert!(!scan(&store).log.is_empty(), "{case}: the crash left a log");
+
+        let started = start_on(&store, requested);
+        let state = scan(&store);
+        let h = state.head.as_ref().unwrap();
+        assert_eq!(h.owner, id_of(mounted), "{case}: the head owner is the mounted ref");
+        assert!(state.log.is_empty(), "{case}: the log is empty after the start");
+        assert_eq!(started.fs.meta().owner(), id_of(mounted), "{case}");
+        assert_eq!(sees(&started.fs, &file), mounted == crashed, "{case}: the mount shows the write only when it mounts the crashed ref");
+        if mounted == crashed {
+            assert_eq!(read_all(&started.fs, &file).as_deref(), Some(&bytes[..]), "{case}: the mount reads the write back");
+        }
+        let targets: Vec<(RefId, ObjectKey)> = [main, dev].iter().map(|id| (*id, state.registry.get(id).unwrap().target)).collect();
+        for ((id, was), (_, now)) in before.iter().zip(&targets) {
+            if *id != id_of(crashed) {
+                assert_eq!(was, now, "{case}: the target of {id} did not change");
+            }
+        }
+        unmount(started);
+
+        let crashed_target = target_of(&store, &id_of(crashed));
+        assert_eq!(file_in(&store, &crashed_target, &file).as_deref(), Some(&bytes[..]), "{case}: the crashed ref has the write");
+        let other = if crashed == "main" { dev } else { main };
+        let other_before = before.iter().find(|(id, _)| *id == other).unwrap().1;
+        assert_eq!(file_in(&store, &other_before, &file), None, "{case}: the other ref has no write");
+        assert_eq!(file_in(&store, &target_of(&store, &other), &file), None, "{case}: the other ref has no write after the unmount");
+    }
+}
+
+/// MNT-03 and WR-02 together: a crash on a head that no ref names leaves a log
+/// with owner NIL. The next start replays it onto that head and commits, then
+/// the rescue keeps the replayed commit as a temporary branch before the switch
+/// to the default branch. Nothing is lost, and the default branch is unchanged.
+#[test]
+fn a_detached_head_with_a_log_is_replayed_then_kept() {
+    let (_dir, store, _main) = seeded();
+    let (dev, old_head) = detach_head(&store);
+    let dev_target = target_of(&store, &dev);
+
+    // A crash on the detached head, made with the library: a mount cannot open
+    // a head that no ref names. Flush the write log, then drop with no commit.
+    {
+        let io = Arc::new(Mutex::new(content::store_io(&store).unwrap()));
+        let mut meta = common::load_attached(&store, io.clone());
+        assert_eq!(meta.owner(), RefId::NIL);
+        meta.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, &store, next_segment(&store)).unwrap());
+        let fs = SliceFsFilesystem::new(meta, io, Some(store.clone()));
+        write_file(&fs, "pending.txt", b"written on the detached head");
+        fs.meta().flush_wal().unwrap();
+    }
+    let state = scan(&store);
+    assert!(!state.log.is_empty(), "the crash left a log");
+    assert_eq!(state.head.unwrap().owner, RefId::NIL, "the log belongs to the detached head");
+
+    let started = start_on(&store, None);
+    assert_eq!(started.fs.meta().owner(), dev);
+    assert!(!sees(&started.fs, "pending.txt"), "the default branch does not show the write");
+    let state = scan(&store);
+    assert!(state.log.is_empty());
+    assert_eq!(state.head.unwrap().owner, dev);
+    assert_eq!(state.registry.get(&dev).unwrap().target, dev_target, "the default branch is unchanged");
+    let temps = refs_of_kind(&store, metadata::registry::RefKind::Temp);
+    assert_eq!(temps.len(), 1, "the rescue kept the replayed head");
+    assert_ne!(temps[0].target, old_head, "it is the replayed commit, not the old head");
+    let kept = temps[0].target;
+    assert!(temps[0].props.contains_key("expires"), "the rescue ref has an end time");
+    unmount(started);
+    assert_eq!(file_in(&store, &kept, "pending.txt").as_deref(), Some(&b"written on the detached head"[..]));
+    assert_eq!(file_in(&store, &kept, "a.txt").as_deref(), Some(&b"hello"[..]));
+    assert_eq!(file_in(&store, &target_of(&store, &dev), "pending.txt"), None);
+}
+
+// ── Crash points of the start (34-03 task 3) ─────────────────────────────────
+
+/// A crash after the recovery commit and before any switch: `start` of `dev`
+/// recovers its own log (no switch is needed) and the process dies with no
+/// write. The store has owner `dev` and an empty log. The next start, of
+/// `main`, switches; `dev` keeps the write, `main` is unchanged.
+#[test]
+fn crash_after_the_recovery_commit() {
+    let (_dir, store, main) = seeded();
+    let dev = clone_branch(&store, "dev");
+    let main_target = target_of(&store, &main);
+    let started = start_on(&store, Some("dev"));
+    write_file(&started.fs, "w.txt", b"written on dev");
+    crash(started);
+
+    let started = start_on(&store, Some("dev"));
+    started.stop();
+    let state = scan(&store);
+    assert_eq!(state.head.as_ref().unwrap().owner, dev);
+    assert!(state.log.is_empty(), "the recovery commit closed the log");
+    let dev_target = state.registry.get(&dev).unwrap().target;
+    assert_eq!(file_in(&store, &dev_target, "w.txt").as_deref(), Some(&b"written on dev"[..]), "the recovery commit kept the write");
+
+    let started = start_on(&store, Some("main"));
+    assert!(!sees(&started.fs, "w.txt"));
+    assert_eq!(scan(&store).head.unwrap().owner, main);
+    unmount(started);
+    assert_eq!(target_of(&store, &dev), dev_target, "dev is unchanged by the switch");
+    assert_eq!(file_in(&store, &target_of(&store, &dev), "w.txt").as_deref(), Some(&b"written on dev"[..]));
+    assert_eq!(file_in(&store, &main_target, "w.txt"), None);
+    assert_eq!(file_in(&store, &target_of(&store, &main), "w.txt"), None);
+}
+
+/// A crash while the switch record is written leaves a temp file that no
+/// loader reads. The scan gives the old head; the next start removes the file
+/// and switches.
+#[test]
+fn a_torn_switch_leaves_the_old_head() {
+    let (_dir, store, main) = seeded();
+    let dev = clone_branch(&store, "dev");
+    // One temp file has the name that the next switch uses (it is replaced),
+    // one has another name (only the removal of stale files deletes it).
+    let suffix = metadata::segment::switch::SWITCH_TMP_SUFFIX;
+    let tmp = store.join("segments").join(format!("segment-{:06}{suffix}", next_segment(&store)));
+    let tmp_far = store.join("segments").join(format!("segment-{:06}{suffix}", next_segment(&store) + 3));
+    for t in [&tmp, &tmp_far] {
+        std::fs::write(t, b"junk bytes of a switch that did not end").unwrap();
+    }
+
+    let state = scan(&store);
+    assert_eq!(state.head.as_ref().unwrap().owner, main, "the scan gives the old head");
+    assert!(state.log.is_empty());
+
+    let started = start_on(&store, Some("dev"));
+    assert!(!tmp.exists() && !tmp_far.exists(), "the start removed the stale temp files");
+    assert_eq!(started.fs.meta().owner(), dev);
+    assert_eq!(scan(&store).head.unwrap().owner, dev);
+    unmount(started);
+}
+
+/// A crash right after the switch, before any request: the store has owner
+/// `dev` and an empty log; the next start of `main` works and `main` is
+/// unchanged.
+#[test]
+fn crash_right_after_the_switch() {
+    let (_dir, store, main) = seeded();
+    let dev = clone_branch(&store, "dev");
+    let main_target = target_of(&store, &main);
+
+    let started = start_on(&store, Some("dev"));
+    started.stop();
+    let state = scan(&store);
+    assert_eq!(state.head.as_ref().unwrap().owner, dev);
+    assert!(state.log.is_empty());
+
+    let started = start_on(&store, Some("main"));
+    let h = scan(&store).head.unwrap();
+    assert_eq!((h.owner, h.commit), (main, main_target));
+    assert!(sees(&started.fs, "a.txt"));
+    unmount(started);
+    assert_eq!(file_in(&store, &target_of(&store, &main), "a.txt").as_deref(), Some(&b"hello"[..]));
+}
+
+/// An offline command beside a pending log: `root create` writes a synced
+/// ref record and runs no commit. The recovery then commits a registry that
+/// has the new ref, so the ref survives, and the write stays on `dev`.
+#[test]
+fn an_offline_ref_beside_a_log_then_mount_another_ref() {
+    let (_dir, store, main) = seeded();
+    let dev = clone_branch(&store, "dev");
+    let main_target = target_of(&store, &main);
+    let started = start_on(&store, Some("dev"));
+    write_file(&started.fs, "w.txt", b"written on dev");
+    crash(started);
+
+    let late = create_named(&store, "late");
+    assert!(!scan(&store).log.is_empty(), "the offline command did not cut the log");
+
+    let started = start_on(&store, Some("main"));
+    let state = scan(&store);
+    assert!(state.registry.get(&late).is_some(), "the ref made beside the log survives");
+    assert!(state.log.is_empty());
+    assert_eq!(state.registry.get(&main).unwrap().target, main_target);
+    unmount(started);
+    assert!(scan(&store).registry.get(&late).is_some());
+    assert_eq!(file_in(&store, &target_of(&store, &dev), "w.txt").as_deref(), Some(&b"written on dev"[..]));
+    assert_eq!(file_in(&store, &target_of(&store, &main), "w.txt"), None);
+}
+
+/// The switch record does not depend on the write-log mode: with `no-wal` the
+/// start still names the mounted ref as the owner of the head.
+#[test]
+fn the_switch_runs_under_no_wal() {
+    let (_dir, store, _main) = seeded();
+    let dev = clone_branch(&store, "dev");
+    let args = StartArgs { wal_strategy: Some("no-wal".to_owned()), root: Some("dev".to_owned()), ..StartArgs::default() };
+    let started = start(&store, &args, None).unwrap();
+    assert_eq!(scan(&store).head.unwrap().owner, dev);
+    assert_eq!(started.fs.meta().owner(), dev);
     unmount(started);
 }
 
@@ -451,7 +713,6 @@ fn no_rescue_when_a_ref_names_the_head() {
 }
 
 /// A refused start makes no rescue ref: the rescue runs after the log guard.
-/// (The WR-02 state with a pending log is refused until 34-03.)
 #[test]
 fn a_refused_start_makes_no_rescue_ref() {
     let (_dir, store, _main) = seeded();

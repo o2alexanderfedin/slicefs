@@ -90,10 +90,11 @@ commit and the registry. A crash after the first request of the mount then
 replays the requests onto the tree of the mounted ref.
 
 `write_switch_segment` removes every older segment, so the switch never runs
-while the log has request records. A mount start refuses a mount of another
-ref while the log has records, right after it resolves the ref and before any
-write. `switch_head` checks it a second time and writes nothing if the log has
-records. The mount that owns the log replays it first.
+while the log has request records. `recover_pending_log` makes sure of that: a
+mount start replays the log onto its owner and commits it before it resolves
+the ref to open (see "Replay"). The log is then empty when the switch runs.
+`refuse_foreign_log` and `switch_head` stay as two guards: each refuses a switch
+while the log has records, and writes nothing.
 
 The switch leaves the old head behind. When no ref names that head (the head
 owner is NIL, the registry is not empty and no ref has the head commit as its
@@ -113,6 +114,33 @@ such ref.
 
 A record that fails on replay (it cannot fail if the order is the same) stops
 the mount with an error that names the LSN, so that nothing is lost silently.
+
+### The order of a mount start
+
+The log belongs to the owner of the last `RootUpdate`, so the replay runs before
+the mount chooses its ref. The steps of `start`, in order:
+
+1. Take the store lock and `mount.lock`, then scan the segments.
+2. When the scan shows a write log, `recover_pending_log` replays it onto the
+   tree of its owner and commits. It uses the settings of the mount: the write
+   hash, the zstd level, the dirty-data limits and the write-log mode. It always
+   commits, so the log is closed. Then the start scans again. Nothing before
+   this step removes or cuts the log.
+3. Resolve the ref to open (`--root`, or the default branch).
+4. If the head belongs to no ref, keep it as a temp ref (the rescue above).
+5. Write the switch record, when the ref is not the owner of the head.
+6. Create the new write log and open the file system.
+
+A crash at each step leaves a store that the next start handles. Before step 2
+ends, the log is intact and the next start replays it again. After the commit of
+step 2 the log is empty and the head is the owner. A temp file of a switch that
+did not end is ignored by every scan and is removed by the next switch. After
+step 5 the head belongs to the new ref and its log is empty. The tests in
+`mount_roots_tests.rs` run each case: `crash_on_b_then_mount_a_replays_onto_b`,
+`crash_matrix`, `a_detached_head_with_a_log_is_replayed_then_kept`,
+`crash_after_the_recovery_commit`, `a_torn_switch_leaves_the_old_head`,
+`crash_right_after_the_switch`, `an_offline_ref_beside_a_log_then_mount_another_ref`
+and `the_switch_runs_under_no_wal`.
 
 ## fsync and group sync
 
