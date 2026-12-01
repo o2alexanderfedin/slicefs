@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 34
 current_phase_name: Mount, write-log owner and temporary branches
-current_plan: 5
+current_plan: 6
 status: executing
-stopped_at: Completed 34-04-PLAN.md
-last_updated: "2026-12-01T07:41:32.663Z"
+stopped_at: Completed 34-05-PLAN.md
+last_updated: "2026-12-01T09:00:45.589Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 33 complete, transitioned to Phase 34
-state_head: bd0261cd2d71eab7db79552ebb9e3a266df41b0f
+state_head: 164ffd0fae978a29000ad7f92e93d0297fe3796e
 progress:
   total_phases: 6
   completed_phases: 3
   total_plans: 34
-  completed_plans: 30
+  completed_plans: 31
   percent: 50
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 34 of 36 (Mount, write-log owner and temporary branches)
-Current Plan: 5
+Current Plan: 6
 Total Plans in Phase: 8
 Status: Ready to execute
 Last activity: 2026-11-30 — Phase 33 complete, transitioned to Phase 34
@@ -69,6 +69,7 @@ Progress: [█████░░░░░] 50% (0 of 6 phases)
 | Phase 34 P02 | ~2h | 3 tasks | 8 files |
 | Phase 34 P03 | ~3h | 3 tasks | 6 files |
 | Phase 34 P04 | 25min | 2 tasks | 5 files |
+| Phase 34 P05 | ~2h | 3 tasks | 11 files |
 
 ## Accumulated Context
 
@@ -99,6 +100,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 34]: 34-03: recover_pending_log replays a pending write log onto its own owner and commits it before the target is resolved; a bad --root after a crash still writes that recovery
 - [Phase 34]: 34-03: open_at_head takes head and registry; RecoverOpts carries hash and header besides the mount settings
 - [Phase 34]: 34-04: EROFS guards are inline in the innermost handler forms, before the clock freeze and the log record; release/flush/fsync are not guarded
+- [Phase 34]: 34-05: a ro_compat mount without --root opens the default branch, not the head; a tag or pin mount records --hash and keeps mount.lock and the exclusive store lock
 
 ### Pending Todos
 
@@ -159,8 +161,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T07:41:32.143Z
-Stopped at: Completed 34-04-PLAN.md
+Last session: 2026-12-01T09:00:45.056Z
+Stopped at: Completed 34-05-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
