@@ -88,10 +88,32 @@ is refused with this message, and this release has no mount that replays it:
 the store has a write log of a head that no ref names, and no mount has replayed it. The mount is refused so that the log is kept (<n> record(s)).
 ```
 
-A head that no ref names and that has no write log is not an error. A mount
-opens the ref that `--root` names, or the default branch. The head that no ref
-names is not kept: the next GC frees it. Get its hash from the output of `root
-delete` and make a ref with `pin add` before the mount if you want to keep it.
+### A head that no ref names
+
+The head of the store can belong to no ref. This happens after `root delete
+--force` of the ref that owned the head: the head commit is the target of no
+ref. A GC frees a commit that no ref names and that is not the head. A mount
+that opens another ref leaves the head, so it would free the old state.
+
+So the mount keeps it. Before it opens the ref, the mount makes a temporary
+branch at the head commit. The branch ends in 24 hours. The mount prints one
+note on stderr:
+
+```
+note: the head commit <hash> was named by no ref; it is kept as temporary branch <id> until <end time>; keep it with: slicefs root set <store> <id> kind branch
+```
+
+`<hash>` is the head commit, `<id>` is the ID of the new branch, and `<end
+time>` is the end of the 24 hours in UTC. To keep the state for good, run the
+command of the note (see the section on `root set`). Without it, the expiry pass
+removes the branch after the end time, and the next GC frees the state. Until
+then, `slicefs root list <store> --kind temp` shows the branch and `gc` keeps
+the state. After the command of the note, `slicefs mount --root <id>` mounts it.
+
+A store that has no refs gets no such branch. A mount of a store that has refs
+and a head that a ref names gets none either.
+
+A mount that is refused writes nothing, and it makes no such branch.
 
 ## `slicefs root list <store>`
 

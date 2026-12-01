@@ -613,6 +613,13 @@ pub fn start(
             check_default(store_path, &state.registry)?;
             let target = crate::mount_target::resolve_target(args.root.as_deref(), &state)?;
             crate::mount_target::refuse_foreign_log(store_path, &state, &target)?;
+            // WR-02: a head that no ref names is kept as a temporary branch
+            // before the switch moves away from it. Its own chunk store opens
+            // and closes here, so it comes before the node store of the mount.
+            // The new ref is in the scan that the switch record carries.
+            if crate::mount_target::rescue_detached_head(store_path, &locks.store, &state, crate::roots::Now::read())?.is_some() {
+                state = scan_for_mount(store_path)?;
+            }
             let io = open_node_store(store_path, args.hash.as_deref(), meta_cache_size)?;
             if crate::mount_target::switch_head(store_path, &io, &state, &target)? {
                 state = scan_for_mount(store_path)?;

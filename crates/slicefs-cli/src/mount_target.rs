@@ -9,15 +9,26 @@
 //! its first request replays the requests onto the tree of that ref.
 //! `write_switch_segment` removes every older segment, so the switch never
 //! runs while the write log has records ([`refuse_foreign_log`]).
+//!
+//! The switch leaves the old head behind. When no ref names that head (owner
+//! NIL, after a forced delete of the owner), the next GC would free it, so
+//! [`rescue_detached_head`] keeps it as a temporary branch first.
 
 use std::error::Error;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use metadata::registry::{RefId, RefKind};
+use metadata::registry::{RefEntry, RefId, RefKind, PROP_EXPIRES};
 use metadata::segment::{write_switch_segment, RootState, StoreState};
 use metadata::store_io::StoreIo;
 use slicefs_traits::key::ObjectKey;
+
+use crate::header::StoreLock;
+use crate::roots::{self, Now};
+
+/// The default end time of a temporary branch, in seconds after its start
+/// (24 h). The expiry pass removes the branch when it ends.
+pub(crate) const TEMP_TTL_SECS: u64 = 86_400;
 
 /// The ref that a mount opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,4 +124,81 @@ pub(crate) fn switch_head(
     )
     .map_err(|e| format!("cannot write the switch record: {e}"))?;
     Ok(true)
+}
+
+/// The note on stderr that tells where the rescue kept a head: the commit,
+/// the ref, the end time (`ends`, Unix seconds) and the command that keeps it.
+pub(crate) fn rescue_note(store: &Path, id: &RefId, commit: &ObjectKey, ends: u64) -> String {
+    format!(
+        "note: the head commit {} was named by no ref; it is kept as temporary branch {id} until {}; keep it with: slicefs root set {} {id} kind branch",
+        commit.to_hex(),
+        roots::utc(ends),
+        store.display()
+    )
+}
+
+/// Keep a head that no ref names (WR-02, Phase 33 review): make a temporary
+/// branch at the head commit, with `parent` the same commit and an end time
+/// of `now` + [`TEMP_TTL_SECS`]. Returns its ID, or `None` when the head needs
+/// no rescue. It prints the note on stderr.
+///
+/// The rule: the registry is not empty, the head owner is NIL, and no ref has
+/// the head commit as its target. A store with no refs gets no rescue ref: a
+/// new ref would make the next mount refuse the store for the lack of a
+/// default branch (`check_default`).
+///
+/// Preconditions: the exclusive store lock `lock` is held, `state` is the scan
+/// made under it, and the write log is empty (`refuse_foreign_log` ran). The
+/// call comes before the switch and before the mount opens its own chunk
+/// store: `open_offline` opens another one. The ref is one synced `RefPut`;
+/// its target is the head commit, so no closure is walked. The store is
+/// closed with no commit, so the segments get no new root. The caller scans
+/// again before the switch, so the switch record carries the new ref.
+pub(crate) fn rescue_detached_head(store: &Path, lock: &StoreLock, state: &StoreState, now: Now) -> Result<Option<RefId>, Box<dyn Error>> {
+    let Some(head) = state.head.as_ref() else { return Ok(None) };
+    if state.registry.is_empty() || head.owner != RefId::NIL || state.registry.iter().any(|e| e.target == head.commit) {
+        return Ok(None);
+    }
+    let ends = now.secs + TEMP_TTL_SECS;
+    let id = RefId::new_v7(now.ms, crate::content::random_bytes::<10>()?);
+    let entry = RefEntry {
+        id,
+        kind: RefKind::Temp,
+        target: head.commit,
+        created_at: now.secs,
+        parent: Some(head.commit),
+        props: [(PROP_EXPIRES.to_owned(), ends.to_string())].into_iter().collect(),
+    };
+    let off = roots::open_offline(store, lock, state)?;
+    match off.meta.put_ref(entry) {
+        Ok(()) => off.abort()?,
+        Err(e) => {
+            let _ = off.abort();
+            return Err(format!("cannot keep the head commit {} as a temporary branch: {e}", head.commit.to_hex()).into());
+        }
+    }
+    eprintln!("{}", rescue_note(store, &id, &head.commit, ends));
+    Ok(Some(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The note names the commit (66 hex characters), the ID, the end time in
+    /// UTC and the command that keeps the branch.
+    #[test]
+    fn rescue_note_text() {
+        let commit = ObjectKey([0xab; 33]);
+        let id = RefId::new_v7(1_700_000_000_000, [7; 10]);
+        let note = rescue_note(Path::new("/s/store"), &id, &commit, 1_700_086_400);
+        assert_eq!(commit.to_hex().len(), 66);
+        assert_eq!(
+            note,
+            format!(
+                "note: the head commit {} was named by no ref; it is kept as temporary branch {id} until 2023-11-15T22:13:20Z; keep it with: slicefs root set /s/store {id} kind branch",
+                "ab".repeat(33)
+            )
+        );
+    }
 }

@@ -302,3 +302,163 @@ fn root_selector_errors_write_nothing() {
         assert!(!store.join("mount.lock").exists(), "{sel}");
     }
 }
+
+// ── The WR-02 rescue (34-02): a head that no ref names ───────────────────────
+
+/// `root create <store> --name <name>`: the ID of the new branch (a branch at
+/// an empty commit, not at the commit of `main`).
+fn create_named(store: &Path, name: &str) -> RefId {
+    let out = root("create", store, &["--name", name]);
+    assert!(out.status.success(), "root create failed: {}", String::from_utf8_lossy(&out.stderr));
+    RefId::parse(String::from_utf8(out.stdout).unwrap().trim_end()).expect("a ref ID")
+}
+
+/// `root <sub> <store> <extra...>` that must succeed.
+fn root_ok(sub: &str, store: &Path, extra: &[&str]) {
+    let out = root(sub, store, extra);
+    assert!(out.status.success(), "root {sub} {extra:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// The WR-02 state: `dev` is a new branch with its own empty commit and the
+/// default branch, and `main` is deleted. The head has owner NIL, and its
+/// commit `C` (the old tree with `a.txt`) is the target of no ref. Returns
+/// `dev` and `C`.
+fn detach_head(store: &Path) -> (RefId, ObjectKey) {
+    let dev = create_named(store, "dev");
+    root_ok("set", store, &["dev", "default"]);
+    root_ok("delete", store, &["main"]);
+    let h = head(store);
+    assert_eq!(h.owner, RefId::NIL, "the head is detached");
+    let state = scan(store);
+    assert!(state.registry.iter().all(|e| e.target != h.commit), "no ref names the head commit");
+    (dev, h.commit)
+}
+
+/// The refs of `store` of kind `kind`.
+fn refs_of_kind(store: &Path, kind: metadata::registry::RefKind) -> Vec<metadata::registry::RefEntry> {
+    scan(store).registry.iter().filter(|e| e.kind == kind).cloned().collect()
+}
+
+/// The clock in Unix seconds.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// WR-02, the rule of the rescue: a mount never switches away from a head that
+/// no ref names, unless a ref holds that head first. The start of the default
+/// branch keeps the old head `C` as one temporary branch with an end time of
+/// 24 h; the scan right after the start (the switch is done, the mount runs)
+/// shows the ref; `gc` does not free `C`.
+#[test]
+fn a_detached_head_is_kept_as_a_temp_branch() {
+    let (_dir, store, _main) = seeded();
+    let (dev, c) = detach_head(&store);
+
+    let t0 = now_secs();
+    let started = start_on(&store, None);
+    let t1 = now_secs();
+    assert_eq!(started.fs.meta().owner(), dev, "the mount switched to the default branch");
+
+    // The invariant, checked on the state of the running mount.
+    let state = scan(&store);
+    assert_eq!(state.head.unwrap().owner, dev);
+    let temps = refs_of_kind(&store, metadata::registry::RefKind::Temp);
+    assert_eq!(temps.len(), 1, "exactly one temporary branch");
+    let temp = &temps[0];
+    assert_eq!(temp.target, c, "it keeps the old head");
+    assert_eq!(temp.parent, Some(c));
+    let expires: u64 = temp.props.get("expires").expect("an end time").parse().unwrap();
+    assert!((t0 + 86_400..=t1 + 86_400).contains(&expires), "the end time is now + 24 h: {expires} not in [{t0}, {t1}] + 86400");
+    assert!(state.registry.iter().any(|e| e.target == c), "a ref names C while the mount runs");
+    unmount(started);
+
+    assert_eq!(refs_of_kind(&store, metadata::registry::RefKind::Temp).len(), 1, "the unmount keeps it");
+    assert!(state_names(&store, &c));
+}
+
+/// True when a ref of the committed state of `store` has the target `commit`.
+fn state_names(store: &Path, commit: &ObjectKey) -> bool {
+    scan(store).registry.iter().any(|e| e.target == *commit)
+}
+
+/// The state that was kept survives `gc`: its data is still readable after
+/// the mount of the default branch and a garbage collection.
+#[test]
+fn a_detached_head_survives_gc() {
+    let (_dir, store, _main) = seeded();
+    let (_dev, c) = detach_head(&store);
+    unmount(start_on(&store, None));
+
+    let out = slicefs(&[std::ffi::OsStr::new("gc"), store.as_os_str()]);
+    assert!(out.status.success(), "gc failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(file_in(&store, &c, "a.txt").as_deref(), Some(&b"hello"[..]), "the old head is not freed");
+}
+
+/// The note on stderr is the text of `rescue_note` (checked in a unit test);
+/// here the binary-free part: the rescue makes its ref before the switch
+/// record, so a crash right after the start still has the ref in the scan.
+#[test]
+fn the_rescue_ref_is_durable_after_a_crash() {
+    let (_dir, store, _main) = seeded();
+    let (dev, c) = detach_head(&store);
+
+    let started = start_on(&store, None);
+    write_file(&started.fs, "crash.txt", b"after the rescue");
+    crash(started);
+
+    let state = scan(&store);
+    assert_eq!(state.head.unwrap().owner, dev);
+    assert!(state.registry.iter().any(|e| e.target == c && e.kind == metadata::registry::RefKind::Temp), "the rescue ref survives the crash");
+    let started = start_on(&store, None);
+    assert!(sees(&started.fs, "crash.txt"));
+    unmount(started);
+    assert_eq!(refs_of_kind(&store, metadata::registry::RefKind::Temp).len(), 1, "the second start made no second rescue ref");
+}
+
+/// A store with no refs gets no rescue ref: its head is "named by no ref" too,
+/// and a ref would make `check_default` refuse the next mount (Pitfall 5).
+#[test]
+fn no_rescue_on_a_store_with_no_refs() {
+    let (_dir, store, _main) = seeded();
+    root_ok("delete", &store, &["main", "--force"]);
+    assert!(scan(&store).registry.is_empty());
+    assert_eq!(head(&store).owner, RefId::NIL);
+
+    unmount(start_on(&store, None));
+    assert!(scan(&store).registry.is_empty(), "no rescue ref on a store with no refs");
+    assert_eq!(head(&store).owner, RefId::NIL);
+
+    unmount(start_on(&store, None));
+    assert!(scan(&store).registry.is_empty());
+}
+
+/// A head that a ref names needs no rescue ref.
+#[test]
+fn no_rescue_when_a_ref_names_the_head() {
+    let (_dir, store, _main) = seeded();
+    let dev = clone_branch(&store, "dev");
+    root_ok("set", &store, &["dev", "default"]);
+    root_ok("delete", &store, &["main"]);
+    let h = head(&store);
+    assert_eq!(h.owner, RefId::NIL);
+    assert_eq!(target_of(&store, &dev), h.commit, "dev names the head commit");
+
+    let started = start_on(&store, None);
+    assert_eq!(started.fs.meta().owner(), dev);
+    assert!(refs_of_kind(&store, metadata::registry::RefKind::Temp).is_empty(), "no rescue ref");
+    unmount(started);
+    assert!(refs_of_kind(&store, metadata::registry::RefKind::Temp).is_empty());
+}
+
+/// A refused start makes no rescue ref: the rescue runs after the log guard.
+/// (The WR-02 state with a pending log is refused until 34-03.)
+#[test]
+fn a_refused_start_makes_no_rescue_ref() {
+    let (_dir, store, _main) = seeded();
+    detach_head(&store);
+    let listing = segment_listing(&store);
+    let err = start_error(&store, Some("nosuch"));
+    assert!(err.starts_with("cannot mount "), "{err}");
+    assert_eq!(segment_listing(&store), listing, "nothing was written");
+    assert!(refs_of_kind(&store, metadata::registry::RefKind::Temp).is_empty());
+}
