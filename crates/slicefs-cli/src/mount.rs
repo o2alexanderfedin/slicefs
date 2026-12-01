@@ -497,6 +497,13 @@ pub struct Started {
     /// The store lock: shared for a read-only mount, exclusive for a
     /// writable mount (#201). Dropped last, after `lock`.
     store_lock: Option<header::StoreLock>,
+    /// The flock of the ref this mount uses (MNT-02): it makes the ref
+    /// "mounted" for `root list`, and keeps delete and expiry away from it.
+    /// A writable mount makes the file and holds it exclusive; a read-only
+    /// mount writes nothing, so it holds the lock (shared) only when the
+    /// file already exists. `None` for a store with no owner ref. Dropped
+    /// after the file system, before `lock` and `store_lock`.
+    root_lock: Option<crate::roots::RootLock>,
 }
 
 /// The setup of a mount, from the store load to the commit timer: load the
@@ -556,6 +563,25 @@ pub fn start(
             (meta, io)
         }
     };
+    // The root lock of the ref this mount uses (MNT-02): after the store
+    // lock and `mount.lock`, so on an error it drops first. A writable mount
+    // makes the file and holds it exclusive; a read-only mount writes
+    // nothing, so it takes the lock shared and only when the file exists.
+    let owner = meta.owner();
+    let root_lock = if owner == metadata::registry::RefId::NIL {
+        None
+    } else {
+        let taken = if access.is_read_write() {
+            crate::roots::RootLock::try_acquire(store_path, &owner, false)
+        } else {
+            crate::roots::RootLock::try_acquire_existing(store_path, &owner, true)
+        };
+        match taken.map_err(|e| format!("cannot take the lock of ref {owner}: {e}"))? {
+            Some(lock) => Some(lock),
+            None => return Err(format!("ref {owner} is mounted by another process; unmount it first").into()),
+        }
+    };
+
     // Replay, flusher and online GC: only a writable mount. The segment GC
     // and the commit timer: not in the read-only mode.
     let writable = access.is_read_write();
@@ -603,6 +629,10 @@ pub fn start(
                 stats.applied, stats.skipped
             );
         }
+        // The expiry pass (PIN-02), after the replay. The ref of this mount
+        // is the owner, so it is skipped; each removal is one synced record,
+        // and the next commit folds them.
+        crate::expiry::run_pass(fs.meta(), store_path, crate::roots::Now::read().secs).map_err(|e| format!("expiry at mount start failed: {e}"))?;
     }
     let fs = Arc::new(fs);
 
@@ -646,15 +676,16 @@ pub fn start(
         commit_shutdown,
         lock: mount_lock,
         store_lock,
+        root_lock,
     })
 }
 
 impl Started {
     /// Stop what [`start`] started, in this order: the flusher, the online
-    /// GC, the commit timer; then drop the file system,
-    /// then the mount lock (its drop removes `mount.lock`) and, last, the
-    /// store lock, so no other mount or offline command starts before all
-    /// of this ended. Run it after
+    /// GC, the commit timer; then drop the file system, then the root lock
+    /// of the ref, then the mount lock (its drop removes `mount.lock`) and,
+    /// last, the store lock, so no other mount or offline command starts
+    /// before all of this ended. Run it after
     /// the FUSE session ended (`destroy` ran), also when the mount failed.
     pub fn stop(self) {
         let Started {
@@ -668,6 +699,7 @@ impl Started {
             commit_shutdown,
             lock,
             store_lock,
+            root_lock,
         } = self;
         // After a clean unmount destroy() stopped the flusher already; a
         // second stop does nothing.
@@ -684,7 +716,9 @@ impl Started {
             let _ = h.join();
         }
         drop(fs);
-        // mount.lock and the store lock go last.
+        // The ref lock goes right after the file system; mount.lock and the
+        // store lock go last.
+        drop(root_lock);
         drop(lock);
         drop(store_lock);
     }
@@ -1471,6 +1505,39 @@ mod tests {
         assert!(t2 == t0, "destroy and stop changed the store tree:\n{}", diff(&t0, &t2));
         assert_eq!(threads, [false; 3], "no thread started (flusher, online GC, commit timer)");
         assert!(!lock, "no mount lock held");
+    }
+
+    /// MNT-02, the known limit (T-33-36): a read-only mount writes nothing, so
+    /// it takes the root lock of its ref only when `roots/<owner>.lock`
+    /// exists. With no file, `root list` shows the mount as not mounted (the
+    /// shared store lock still keeps every writer out). With the file, the
+    /// lock is held while the mount runs, and the mount does not make or
+    /// remove the file.
+    #[test]
+    fn a_read_only_mount_shows_mounted_only_with_a_lock_file() {
+        let dir = ro_fixture(true);
+        let store = dir.path().join("store");
+        let owner = metadata::segment::scan_store(&store.join("segments")).unwrap().head.expect("a head").owner;
+        assert_ne!(owner, metadata::registry::RefId::NIL, "the seeded store has an owner");
+
+        // No lock file: no `roots/` folder, no lock.
+        let s = start(&store, &ro_args(), None).expect("start");
+        assert!(!store.join("roots").exists(), "a read-only mount made roots/");
+        assert!(!crate::roots::RootLock::is_held(&store, &owner), "no file, so no lock");
+        // The store lock is held all the same.
+        assert!(header::lock_offline(&store).is_err(), "the shared store lock keeps a writer out");
+        s.stop();
+        assert!(!store.join("roots").exists(), "stop made roots/");
+
+        // With the file: the lock is held while the mount runs.
+        std::fs::create_dir_all(store.join("roots")).unwrap();
+        let file = crate::roots::RootLock::path(&store, &owner);
+        std::fs::write(&file, b"").unwrap();
+        let s = start(&store, &ro_args(), None).expect("start");
+        assert!(crate::roots::RootLock::is_held(&store, &owner), "the file exists, so the mount holds it");
+        s.stop();
+        assert!(!crate::roots::RootLock::is_held(&store, &owner), "stop released the lock");
+        assert!(file.exists(), "a read-only mount does not remove the file");
     }
 
     /// WR-02: a read-only mount holds a shared lock on the store directory

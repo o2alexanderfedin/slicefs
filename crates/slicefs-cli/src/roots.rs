@@ -89,6 +89,24 @@ impl RootLock {
         }
     }
 
+    /// Take the lock of `id` only when its file already exists: a read-only
+    /// mount writes nothing, so it must not make `roots/` or the file. A file
+    /// that is absent or cannot be opened gives a lock with no file (no lock,
+    /// nothing written). A holder that keeps the lock for more than a short
+    /// retry gives `Ok(None)`.
+    pub fn try_acquire_existing(store: &Path, id: &RefId, shared: bool) -> io::Result<Option<RootLock>> {
+        let path = Self::path(store, id);
+        let Ok(file) = File::open(&path) else {
+            return Ok(Some(RootLock { _file: None, path }));
+        };
+        match try_with_retry(&file, shared) {
+            Ok(()) => Ok(Some(RootLock { _file: Some(file), path })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => Ok(Some(RootLock { _file: None, path })),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+
     /// True when a process holds the lock of `id` now. Opens the existing
     /// file and never makes it: no file means no mount. Takes the lock and
     /// drops it at once.
@@ -876,6 +894,41 @@ mod tests {
         assert!(p.contains('a') && p.contains('b'), "{p:?}");
         assert!(!printable("a\nb\r\u{7}").chars().any(char::is_control));
         assert_eq!(printable("Grüße"), "Grüße");
+    }
+
+    /// MNT-02: the lock for a read-only mount makes nothing. With no `roots/`
+    /// it gives a lock with no file and does not make the folder; a file that
+    /// another handle holds exclusive gives `None`.
+    #[test]
+    fn try_acquire_existing_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path();
+        let id = RefId::new_v7(1_000, [3; 10]);
+        let lock = RootLock::try_acquire_existing(store, &id, true).unwrap().expect("a lock with no file");
+        assert!(lock._file.is_none(), "no file, so no flock");
+        assert!(!store.join("roots").exists(), "roots/ was made");
+        drop(lock);
+
+        // The folder exists, the file does not: still nothing is made.
+        std::fs::create_dir_all(store.join("roots")).unwrap();
+        let lock = RootLock::try_acquire_existing(store, &id, true).unwrap().expect("a lock with no file");
+        assert!(lock._file.is_none());
+        assert!(!RootLock::path(store, &id).exists(), "the lock file was made");
+        drop(lock);
+
+        // A file that is free: the shared lock takes it; two shared locks work together.
+        std::fs::write(RootLock::path(store, &id), b"").unwrap();
+        let a = RootLock::try_acquire_existing(store, &id, true).unwrap().expect("free");
+        assert!(a._file.is_some(), "a real lock");
+        let b = RootLock::try_acquire_existing(store, &id, true).unwrap().expect("shared with shared");
+        assert!(b._file.is_some());
+        drop((a, b));
+
+        // A file that another handle holds exclusive: `None`.
+        let held = RootLock::try_acquire(store, &id, false).unwrap().expect("free");
+        assert!(RootLock::try_acquire_existing(store, &id, true).unwrap().is_none());
+        drop(held);
+        assert!(RootLock::try_acquire_existing(store, &id, true).unwrap().is_some());
     }
 
     /// The driver runs `decide` again after an expiry pass that removed a

@@ -805,3 +805,69 @@ fn readers_never_expire() {
     assert_eq!(state_of(&store), state);
     assert!(registry_of(&store).get(&id).is_some());
 }
+
+// ── The mount and its root lock (MNT-02) ─────────────────────────────────────
+
+use slicefs_cli::mount::{start, StartArgs};
+
+/// The ID of the default branch (the owner of a seeded store).
+fn main_id(store: &Path) -> RefId {
+    registry_of(store).default_ref().expect("a default branch")
+}
+
+/// The `mounted` flag that `root list --json` shows for `id`.
+fn mounted_flag(store: &Path, id: &RefId) -> bool {
+    let listed = json_of(&["root", "list", store.to_str().unwrap()]);
+    let row = listed["refs"].as_array().unwrap().iter().find(|r| r["id"] == id.to_string()).expect("the ref is listed").clone();
+    row["mounted"].as_bool().expect("a mounted flag")
+}
+
+/// MNT-02, success criterion 5: a writable mount holds the lock of its ref
+/// while it runs, and `root list` of another process shows it.
+#[test]
+fn a_mount_holds_the_root_lock_of_its_ref() {
+    let (_dir, store, _) = seeded();
+    let main = main_id(&store);
+    assert!(!mounted_flag(&store, &main), "not mounted before the mount");
+    let started = start(&store, &StartArgs::default(), None).expect("the mount starts");
+    assert!(mounted_flag(&store, &main), "the mount holds the lock of main");
+    started.stop();
+    assert!(!mounted_flag(&store, &main), "stop released the lock");
+}
+
+/// T-33-30: a lock that another process holds refuses the mount, and the mount
+/// leaves nothing behind.
+#[test]
+fn a_held_root_lock_refuses_the_mount() {
+    let (_dir, store, _) = seeded();
+    let main = main_id(&store);
+    let held = RootLock::try_acquire(&store, &main, false).unwrap().expect("the lock is free");
+    let err = start(&store, &StartArgs::default(), None).err().expect("the mount is refused").to_string();
+    assert!(err.contains("mounted"), "{err}");
+    assert!(!store.join("mount.lock").exists(), "the refused mount left mount.lock");
+    drop(held);
+    // The store lock of the refused mount is free again: a mount works now.
+    let started = start(&store, &StartArgs::default(), None).expect("the mount starts after the drop");
+    started.stop();
+}
+
+/// PIN-02: mount start removes an ended ref, after the replay.
+#[test]
+fn mount_start_removes_ended_refs() {
+    let (_dir, store, _) = seeded();
+    let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
+    let live = ref_at(&store, RefKind::Pin, "live", 2, base(), &[("expires", &(base() + 100_000).to_string())]);
+    let (ended_id, live_id) = (ended.id, live.id);
+    plant(&store, vec![ended, live]);
+    let started = start(&store, &StartArgs::default(), None).expect("the mount starts");
+    {
+        let reg = started.fs.meta().registry();
+        assert!(reg.get(&ended_id).is_none(), "the mount removed the ended pin");
+        assert!(reg.get(&live_id).is_some(), "a pin that has not ended stays");
+    }
+    started.stop();
+    let reg = registry_of(&store);
+    assert!(reg.get(&ended_id).is_none(), "the removal is durable");
+    assert!(reg.get(&live_id).is_some());
+    assert!(!RootLock::path(&store, &ended_id).exists(), "the lock file of the removed ref is gone");
+}
