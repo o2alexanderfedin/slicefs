@@ -123,6 +123,7 @@ None. T-33-29, T-33-31 and T-33-37 are mitigated and tested as planned. Residual
 - ce9fb70 feat(33-09): expiry::run_pass - one now, the high-water guard, held/owner/default skips (Task 1: expiry.rs, lib.rs, four library tests)
 - 40d7bd7 feat(33-09): the expiry pass runs at the start of every changing root and pin command (Task 2: roots.rs hook, four binary tests, the unit test)
 - 34ceb57 docs(33-09): roots.md describes the expiry pass
+- feacae4 docs(33-09): complete the expiry pass plan (SUMMARY, STATE, ROADMAP; the measured `commits: 3` counts the three above)
 
 The gates (clippy, host workspace, Docker) ran once on the final tree, before the three commits. All commits end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`, as the task says, not the harness reminder's model. No requirement is marked complete: the plan does not say to; PIN-02 finishes with 33-10 and 33-11.
 
