@@ -35,11 +35,10 @@ use std::sync::{Arc, Mutex};
 
 use metadata::registry::{RefEntry, RefId, RefKind, PROP_EXPIRES};
 use metadata::segment::{write_switch_segment, RootState, StoreState};
-use metadata::store::DictMetadataStore;
+use metadata::store::{CommitOutcome, DictMetadataStore};
 use metadata::store_io::StoreIo;
 use metadata::wal::WalConfig;
 use slicefs_traits::key::ObjectKey;
-use slicefs_traits::metadata::MetadataStore;
 
 use crate::filesystem::{DirtyConfig, SliceFsFilesystem};
 use crate::mount::TempEnd;
@@ -158,6 +157,18 @@ pub(crate) struct RecoverOpts<'a> {
     pub(crate) dirty: &'a DirtyConfig,
     /// The header of the store (its node ID goes into every commit).
     pub(crate) header: Option<&'a Header>,
+    /// The message of the recovery commit (`root commit -m`, only when the
+    /// log belongs to the selected ref). `mount::start` gives `None`.
+    pub(crate) message: Option<&'a str>,
+}
+
+/// What a recovery did ([`recover_pending_log`]).
+pub(crate) struct Recovered {
+    /// The `Replayed` line ([`recovery_line`]). The caller prints it: the
+    /// mount on stdout, `root commit` on stderr (its stdout can be JSON).
+    pub(crate) line: String,
+    /// The commit of the replayed state.
+    pub(crate) outcome: CommitOutcome,
 }
 
 /// Close `fs` with no commit: the write log and the chunk store. What is on
@@ -168,7 +179,7 @@ fn close_without_commit(fs: &SliceFsFilesystem) {
 }
 
 /// The words that name the owner of a log in the `Replayed` line.
-fn owner_words(owner: &RefId) -> String {
+pub(crate) fn owner_words(owner: &RefId) -> String {
     if *owner == RefId::NIL {
         "the detached head".to_owned()
     } else {
@@ -176,7 +187,7 @@ fn owner_words(owner: &RefId) -> String {
     }
 }
 
-/// The line that reports a recovery, on stdout. It starts with `Replayed`
+/// The line that reports a recovery. It starts with `Replayed`
 /// (`verify-phases.sh` greps that word).
 pub(crate) fn recovery_line(stats: &ReplayStats, owner: &RefId) -> String {
     format!("Replayed {} request(s) from the write log of {} ({} skipped).", stats.applied, owner_words(owner), stats.skipped)
@@ -191,24 +202,25 @@ pub(crate) fn recovery_line(stats: &ReplayStats, owner: &RefId) -> String {
 ///
 /// It streams the log (`oplog::replay_log`, bounded memory) and always
 /// commits when it runs, also when the replay applied nothing: the commit
-/// installs a root after the log, so the log is closed. It returns the counts
-/// and prints the `Replayed` line. A `state` with an empty log does nothing
-/// and returns zero counts.
+/// installs a root after the log, so the log is closed. The commit carries
+/// `opts.message`. It returns the `Replayed` line and the outcome of the
+/// commit, and prints nothing. A `state` with an empty log does nothing and
+/// returns `None`.
 ///
 /// On a replay or commit error the file system is closed with no commit and
 /// the error is returned; the log stays for the next start.
 ///
-/// Phase 35 `root commit` calls it too. The held store lock `_lock` is the
-/// proof that no other process writes the store; the caller scans again
-/// afterwards.
+/// `root commit` on a store that no mount holds calls it too. The held store
+/// lock `_lock` is the proof that no other process writes the store; the
+/// caller scans again afterwards.
 pub(crate) fn recover_pending_log(
     store: &Path,
     _lock: &StoreLock,
     state: &StoreState,
     opts: &RecoverOpts,
-) -> Result<ReplayStats, Box<dyn Error>> {
+) -> Result<Option<Recovered>, Box<dyn Error>> {
     if state.log.is_empty() {
-        return Ok(ReplayStats::default());
+        return Ok(None);
     }
     let head = state.head.ok_or("no committed state found in the segments")?;
     let io = crate::mount::open_node_store(store, opts.hash, opts.meta_cache_size)?;
@@ -224,15 +236,18 @@ pub(crate) fn recover_pending_log(
             return Err(format!("write log replay failed: {e}").into());
         }
     };
-    if let Err(e) = MetadataStore::commit(fs.meta().as_ref()) {
-        close_without_commit(&fs);
-        return Err(format!("commit after replay failed: {e}").into());
-    }
-    let synced = fs.meta().flush_wal();
+    let meta = fs.meta();
+    let outcome = match meta.begin_commit_with(opts.message.map(str::to_owned)).and_then(|p| meta.finish_commit_outcome(p)) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            close_without_commit(&fs);
+            return Err(format!("commit after replay failed: {e}").into());
+        }
+    };
+    let synced = meta.flush_wal();
     close_without_commit(&fs);
     synced.map_err(|e| format!("sync after replay failed: {e}"))?;
-    println!("{}", recovery_line(&stats, &head.owner));
-    Ok(stats)
+    Ok(Some(Recovered { line: recovery_line(&stats, &head.owner), outcome }))
 }
 
 /// Write the switch record: one `RootUpdate` whose owner is `target`, with

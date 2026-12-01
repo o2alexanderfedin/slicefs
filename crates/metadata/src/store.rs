@@ -54,7 +54,7 @@ use crate::store_io::{NodeRead, NodeReader, NodeWrite, NodeWriter};
 use chunk_store::ChunkStore;
 use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, MetadataStore};
 
-use crate::commit::{Commit, read_commit, write_commit};
+use crate::commit::{Commit, MAX_MESSAGE, read_commit, write_commit};
 use crate::registry::{RefEntry, RefId, RefKind, Registry, MAX_CHECKPOINT_BYTES, MAX_REFS};
 use crate::segment::RootState;
 use crate::store_io::StoreIo;
@@ -208,6 +208,23 @@ pub struct PreparedCommit<'a> {
     cut: Option<WalCut>,
     /// Wall time of `begin_commit`, in milliseconds (for `CommitStats::presync_ms`).
     begin_ms: f64,
+    /// The message of the commit object (`begin_commit_with`); not empty.
+    message: Option<String>,
+}
+
+/// What one commit did (`finish_commit_outcome`). The caller gets its own
+/// commit key here: a read of the head after the call can see the commit of
+/// another caller (the commit timer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitOutcome {
+    /// The root record that the commit installed.
+    pub root: ObjectKey,
+    /// The head commit after this commit.
+    pub commit: ObjectKey,
+    /// True when this commit wrote a commit object. False when the tree
+    /// equals the tree of the head commit: the head commit is returned, and
+    /// the message is dropped.
+    pub new: bool,
 }
 
 impl Drop for PreparedCommit<'_> {
@@ -1247,6 +1264,23 @@ impl DictMetadataStore {
     /// generation. Fast: no node is written and nothing is synced. Waits for
     /// a commit still in `finish_commit`.
     pub fn begin_commit(&self) -> Result<PreparedCommit<'_>, MetaError> {
+        self.begin_commit_with(None)
+    }
+
+    /// [`begin_commit`](Self::begin_commit) with the message of the commit
+    /// object. A message over [`MAX_MESSAGE`] bytes is refused before
+    /// anything is taken (the encoder asserts the limit); an empty message is
+    /// no message. The message is dropped when the tree does not change.
+    pub fn begin_commit_with(&self, message: Option<String>) -> Result<PreparedCommit<'_>, MetaError> {
+        if let Some(m) = &message
+            && m.len() > MAX_MESSAGE
+        {
+            return Err(MetaError::Corrupted(format!(
+                "commit refused: the message is {} bytes; a commit message is at most {MAX_MESSAGE} bytes",
+                m.len()
+            )));
+        }
+        let message = message.filter(|m| !m.is_empty());
         let started = std::time::Instant::now();
         let serial = self.commit_lock.lock();
         // A store loaded from a root with no registry attached: its root
@@ -1312,6 +1346,7 @@ impl DictMetadataStore {
             wal,
             cut,
             begin_ms: started.elapsed().as_secs_f64() * 1000.0,
+            message,
         })
     }
 
@@ -1320,13 +1355,19 @@ impl DictMetadataStore {
     /// (`WalStrategy::install_root`). Takes no store lock across a write
     /// or a sync of more than one node. On an error before the install, the
     /// edits that `p` took are dirty again.
-    pub fn finish_commit(&self, mut p: PreparedCommit<'_>) -> Result<ObjectKey, MetaError> {
+    pub fn finish_commit(&self, p: PreparedCommit<'_>) -> Result<ObjectKey, MetaError> {
+        self.finish_commit_outcome(p).map(|o| o.root)
+    }
+
+    /// [`finish_commit`](Self::finish_commit) that returns what the commit
+    /// did: its root, its head commit and whether it wrote a commit object.
+    pub fn finish_commit_outcome(&self, mut p: PreparedCommit<'_>) -> Result<CommitOutcome, MetaError> {
         let r = self.finish_inner(&mut p);
         p.done = r.is_ok();
         r
     }
 
-    fn finish_inner(&self, p: &mut PreparedCommit<'_>) -> Result<ObjectKey, MetaError> {
+    fn finish_inner(&self, p: &mut PreparedCommit<'_>) -> Result<CommitOutcome, MetaError> {
         let finish_started = std::time::Instant::now();
         // A dropped refcount change: the trees lack it, so no root may be
         // installed (the edits of `p` are dirty again).
@@ -1399,7 +1440,7 @@ impl DictMetadataStore {
                         parents: head.map(|(c, _)| c).into_iter().collect(),
                         time: self.now_secs(),
                         node: r.node_id,
-                        message: None,
+                        message: p.message.take(),
                     };
                     let owner = r.owner;
                     drop(r);
@@ -1515,7 +1556,7 @@ impl DictMetadataStore {
             trees,
         };
         *self.last_stats.lock() = stats;
-        Ok(root_digest)
+        Ok(CommitOutcome { root: root_digest, commit: commit_key, new: commit_time.is_some() })
     }
 
     /// The work of the last successful commit (all zero before the first).

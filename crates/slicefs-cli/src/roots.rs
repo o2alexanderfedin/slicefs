@@ -410,6 +410,23 @@ impl Offline {
     }
 }
 
+/// The offline store lock of a changing root or pin command. A store that a
+/// mount or another command holds gives the message of these commands.
+fn lock_for_change(store: &Path) -> Result<StoreLock, Box<dyn Error>> {
+    header::lock_offline(store).map_err(|e| {
+        let text = e.to_string();
+        if text.contains("is in use") {
+            format!(
+                "{} is in use: it is mounted, or another command runs now. Root and pin commands change a store only while it is not mounted; changes on a mounted store come in a later release.",
+                store.display()
+            )
+            .into()
+        } else {
+            text.into()
+        }
+    })
+}
+
 /// What a command sees before it changes anything (see [`with_offline_store`]).
 pub(crate) struct View<'a> {
     pub registry: &'a Registry,
@@ -437,17 +454,7 @@ pub(crate) fn with_offline_store<D, T>(
 ) -> Result<T, Box<dyn Error>> {
     content::require_store(store)?;
     header::check(store, Want::Write)?;
-    let lock = header::lock_offline(store).map_err(|e| {
-        let text = e.to_string();
-        if text.contains("is in use") {
-            format!(
-                "{} is in use: it is mounted, or another command runs now. Root and pin commands change a store only while it is not mounted; changes on a mounted store come in a later release.",
-                store.display()
-            )
-        } else {
-            text
-        }
-    })?;
+    let lock = lock_for_change(store)?;
     let now = Now::read();
     let state = scan_store(&store.join("segments")).map_err(|e| format!("failed to load segments: {e}"))?;
     let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", store.join("segments").display()))?;
@@ -927,6 +934,61 @@ fn write_log(
     Ok(())
 }
 
+// ── root commit ───────────────────────────────────────────────────────────────
+
+/// The JSON of `root commit`.
+#[derive(Serialize)]
+struct Committed {
+    #[serde(rename = "ref")]
+    id: String,
+    commit: String,
+    /// True when this command wrote a commit object for the ref.
+    new: bool,
+    /// The tag that the command made (none in this release).
+    tag: Option<String>,
+}
+
+/// ROOT-06: commit the ref that `sel` names, on a store that no mount holds,
+/// and print its commit hash. An unmounted ref has no uncommitted state
+/// except a write log that a crash left: the recovery of a mount start
+/// (`recover_pending_log`) replays it onto its owner and commits it, with
+/// `message` when the owner is the selected ref. The hash is printed after
+/// the commit is synced.
+fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
+    content::require_store(store)?;
+    let opened = header::check(store, Want::Write)?;
+    let lock = lock_for_change(store)?;
+    let segs = store.join("segments");
+    let scan = || scan_store(&segs).map_err(|e| format!("failed to load segments: {e}"));
+    let mut state = scan()?;
+    let owner = state.head.ok_or_else(|| format!("no committed state found in segments at {}", segs.display()))?.owner;
+    let sel = sel.ok_or("give the ref")?;
+    let id = state.registry.resolve(sel, |_| true)?.id;
+    let mut new = false;
+    let dirty = crate::filesystem::DirtyConfig::default();
+    let opts = crate::mount_target::RecoverOpts {
+        hash: None,
+        wal_config: mount::parse_wal_config(None),
+        meta_cache_size: metadata::store_io::NODE_CACHE_BYTES,
+        zstd_level: content::parse_compression(crate::cli::DEFAULT_COMPRESSION)?,
+        dirty: &dirty,
+        header: opened.header.as_ref(),
+        message: if owner == id { message } else { None },
+    };
+    if let Some(recovered) = crate::mount_target::recover_pending_log(store, &lock, &state, &opts)? {
+        eprintln!("{}", recovered.line);
+        new = owner == id && recovered.outcome.new;
+        state = scan()?;
+    }
+    let target = state.registry.get(&id).ok_or_else(|| format!("ref {id} is not in the registry after the commit"))?.target;
+    if json {
+        print_line(format_args!("{}", serde_json::to_string(&Committed { id: id.to_string(), commit: target.to_hex(), new, tag: None })?))?;
+    } else {
+        print_line(format_args!("{}", target.to_hex()))?;
+    }
+    Ok(())
+}
+
 // ── Commands ──────────────────────────────────────────────────────────────────
 
 /// Run one `slicefs root` command.
@@ -938,6 +1000,7 @@ pub fn run_root(cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
         RootCmd::Clone { store, source, name, kind } => run_clone(&store, &source, name.as_deref(), kind, json),
         RootCmd::Delete { store, target, force, gc } => run_delete(&store, &target, force, gc, json),
         RootCmd::Log { store, target } => run_log(&store, &target, json),
+        RootCmd::Commit { store, target, message } => run_commit(&store, target.as_deref(), message.as_deref(), json),
         RootCmd::List { store, kind } => {
             let state = read_registry(&store)?;
             let kind = kind.map(|k| k.kind());

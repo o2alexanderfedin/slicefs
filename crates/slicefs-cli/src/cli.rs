@@ -21,6 +21,10 @@ use metadata::registry::RefKind;
 use crate::content::SaltOpt;
 use clap::{Parser, Subcommand};
 
+/// The default of `--compression`. A replay outside a mount (`root commit`)
+/// writes new data with it too.
+pub const DEFAULT_COMPRESSION: &str = "zstd:3";
+
 /// The exit status block of `slicefs scrub --help` (clap prints it as is,
 /// after the options). `docs/user/scrub.md` has the same block.
 pub const SCRUB_EXIT_HELP: &str = "\
@@ -104,7 +108,7 @@ pub enum Cmd {
         /// Compression of new file data in this mount: `zstd`, `zstd:LEVEL`
         /// (1-22) or `none`. Data already stored keeps its form, so this can
         /// change at each mount.
-        #[arg(long, value_name = "SPEC", default_value = "zstd:3", value_parser = crate::content::parse_compression)]
+        #[arg(long, value_name = "SPEC", default_value = DEFAULT_COMPRESSION, value_parser = crate::content::parse_compression)]
         compression: i32,
         /// Hash of the IDs of new objects (`blake3-256` or `sha256`). Default: the hash
         /// that the store records (blake3-256 for a new store). A new hash is
@@ -443,6 +447,26 @@ pub enum RootCmd {
         /// digits.
         #[arg(value_name = "REF", allow_hyphen_values = true)]
         target: String,
+    },
+
+    /// Commit the current state of a branch or a temporary branch now, and
+    /// print the commit hash.
+    ///
+    /// Without REF: the default branch. If a crash left a write log, the
+    /// command first replays it onto the ref that owns it and commits it.
+    /// With no change, it prints the hash that the ref has and writes
+    /// nothing. A tag or a pin is refused. The store must not be mounted.
+    Commit {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The ref: a full ID, a name, or an ID prefix of at least 6 hex
+        /// digits (default: the default branch).
+        #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: Option<String>,
+        /// The commit message (at most 65536 bytes; an empty message is no
+        /// message).
+        #[arg(short = 'm', long = "message", value_name = "MSG", allow_hyphen_values = true)]
+        message: Option<String>,
     },
 }
 
@@ -1004,6 +1028,21 @@ mod tests {
             _ => panic!("expected Root Log"),
         }
         Cli::try_parse_from(["slicefs", "root", "log", "S"]).expect_err("a ref is required");
+    }
+
+    #[test]
+    fn test_root_commit_parse() {
+        let commit = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Commit { store, target, message } } => (store, target, message),
+            _ => panic!("expected Root Commit"),
+        };
+        assert_eq!(commit(&["slicefs", "root", "commit", "S"]), (PathBuf::from("S"), None, None));
+        assert_eq!(commit(&["slicefs", "root", "commit", "S", "R", "-m", "msg"]), (PathBuf::from("S"), Some("R".into()), Some("msg".into())));
+        assert_eq!(commit(&["slicefs", "root", "commit", "S", "--message=-x"]), (PathBuf::from("S"), None, Some("-x".into())));
+        // `-m` with no ref: the default branch.
+        assert_eq!(commit(&["slicefs", "root", "commit", "S", "-m", "msg"]), (PathBuf::from("S"), None, Some("msg".into())));
+        assert_eq!(commit(&["slicefs", "root", "commit", "S", "-m", "-x"]), (PathBuf::from("S"), None, Some("-x".into())));
+        assert_eq!(commit(&["slicefs", "root", "commit", "S", "-r", "-m", ""]), (PathBuf::from("S"), Some("-r".into()), Some(String::new())));
     }
 
     #[test]

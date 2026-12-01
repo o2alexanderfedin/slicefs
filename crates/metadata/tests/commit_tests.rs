@@ -342,3 +342,59 @@ fn an_unchanged_commit_raises_the_high_water_time_with_the_clock() {
     assert_eq!(meta.head_commit().unwrap(), head, "the tree did not change: no new commit");
     assert_eq!(scan_store(&segments(&dir)).unwrap().registry.high_water(), CLOCK + 900);
 }
+
+/// ROOT-06 (research F4): a commit carries the message of its own
+/// `begin_commit_with`, and its caller gets its own commit key from the
+/// outcome, never from a read of the head after the call.
+#[test]
+fn a_commit_with_a_message_stores_it() {
+    let dir = TempDir::new().unwrap();
+    let meta = store(&dir, WalConfig::PerOp);
+    change(&meta, "a");
+    let p = meta.begin_commit_with(Some("m".into())).unwrap();
+    let outcome = meta.finish_commit_outcome(p).unwrap();
+    assert!(outcome.new, "a changed tree writes a commit object");
+    assert_eq!(read_commit(&mut reader(&meta), &outcome.commit).unwrap().message.as_deref(), Some("m"));
+    assert_eq!(meta.head_commit(), Some(outcome.commit), "the outcome is the head commit");
+    assert_eq!(read_commit(&mut reader(&meta), &outcome.commit).unwrap().tree, outcome.root);
+}
+
+/// CMT-02 with a message: an equal tree gives the head commit, no new
+/// commit object, and the message is dropped.
+#[test]
+fn an_unchanged_tree_gives_the_head_and_no_new_commit() {
+    let dir = TempDir::new().unwrap();
+    let meta = store(&dir, WalConfig::PerOp);
+    change(&meta, "a");
+    let first = meta.finish_commit_outcome(meta.begin_commit_with(None).unwrap()).unwrap();
+    let objects_before = objects(&meta);
+    let p = meta.begin_commit_with(Some("x".into())).unwrap();
+    let outcome = meta.finish_commit_outcome(p).unwrap();
+    assert!(!outcome.new, "an equal tree writes no commit object");
+    assert_eq!(outcome.commit, first.commit, "the old head");
+    assert_eq!(meta.head_commit(), Some(first.commit));
+    assert_eq!(objects(&meta), objects_before, "no commit object carries the message");
+    assert_eq!(read_commit(&mut reader(&meta), &outcome.commit).unwrap().message, None);
+}
+
+/// T-35-01: a message over `MAX_MESSAGE` is refused with an error before the
+/// cut (the encoder would panic); the store still commits afterwards. An
+/// empty message is no message.
+#[test]
+fn a_message_over_the_limit_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let meta = store(&dir, WalConfig::PerOp);
+    change(&meta, "a");
+    let long = "x".repeat(metadata::commit::MAX_MESSAGE + 1);
+    let refused = meta.begin_commit_with(Some(long)).err().expect("a message over the limit is refused");
+    assert!(refused.to_string().contains("at most 65536 bytes"), "{refused}");
+    assert_eq!(meta.head_commit(), None, "nothing was committed");
+    let outcome = meta.finish_commit_outcome(meta.begin_commit_with(Some(String::new())).unwrap()).unwrap();
+    assert!(outcome.new);
+    assert_eq!(read_commit(&mut reader(&meta), &outcome.commit).unwrap().message, None, "an empty message is none");
+    // The limit itself is accepted.
+    change(&meta, "b");
+    let max = "y".repeat(metadata::commit::MAX_MESSAGE);
+    let outcome = meta.finish_commit_outcome(meta.begin_commit_with(Some(max.clone())).unwrap()).unwrap();
+    assert_eq!(read_commit(&mut reader(&meta), &outcome.commit).unwrap().message, Some(max));
+}
