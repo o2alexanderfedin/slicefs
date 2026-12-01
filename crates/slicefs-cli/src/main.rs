@@ -116,6 +116,11 @@ fn main() {
         }
         Cmd::Root { cmd } => {
             if let Err(e) = roots::run_root(cmd, json) {
+                // A closed stdout (`| head -1`): the reader wants no more
+                // output. Not an error of the command (exit 0, no message).
+                if roots::is_broken_pipe(&*e) {
+                    std::process::exit(0);
+                }
                 if json {
                     eprintln!("{}", json_error(&*e));
                 } else {
@@ -126,6 +131,11 @@ fn main() {
         }
         Cmd::Pin { cmd } => {
             if let Err(e) = pins::run_pin(cmd, json) {
+                // A closed stdout (`| head -1`): the reader wants no more
+                // output. Not an error of the command (exit 0, no message).
+                if roots::is_broken_pipe(&*e) {
+                    std::process::exit(0);
+                }
                 if json {
                     eprintln!("{}", json_error(&*e));
                 } else {

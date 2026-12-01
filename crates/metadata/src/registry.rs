@@ -342,7 +342,8 @@ impl RefEntry {
     /// The time the ref ends, in Unix seconds: the reserved `expires`
     /// property, in decimal digits. A value that is not decimal digits (or
     /// does not fit) is `None`, which means the ref never expires: the
-    /// safe side.
+    /// safe side. `validate` refuses such a value on every write, but
+    /// `decode` takes it (see [`RefEntry::has_bad_expires`]).
     pub fn expires_at(&self) -> Option<u64> {
         let v = self.props.get(PROP_EXPIRES)?;
         if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
@@ -351,9 +352,29 @@ impl RefEntry {
         v.parse().ok()
     }
 
-    /// Check the limits that `decode` enforces, so a caller can refuse an
-    /// entry that the checkpoint could not hold.
+    /// True when the ref has an `expires` property that is not an end time
+    /// (`expires_at` is `None`). A write of such a value is refused, so only a
+    /// record that was written in another way holds one. The ref never ends.
+    pub fn has_bad_expires(&self) -> bool {
+        self.props.contains_key(PROP_EXPIRES) && self.expires_at().is_none()
+    }
+
+    /// Check every rule of a ref that is written: the limits of
+    /// [`RefEntry::decode`] and a decimal `expires` value. `put_ref` and the
+    /// commands call it, so a bad `expires` value is refused on write.
     pub fn validate(&self) -> Result<(), RegistryError> {
+        self.validate_layout()?;
+        if self.has_bad_expires() {
+            return bad("the expires property must be decimal Unix seconds");
+        }
+        Ok(())
+    }
+
+    /// Check the limits that `decode` enforces, so a caller can refuse an
+    /// entry that the checkpoint could not hold. A bad `expires` value is not
+    /// checked here: a stored bad value must never stop the store from
+    /// loading, and it means "no end time".
+    fn validate_layout(&self) -> Result<(), RegistryError> {
         if self.props.len() > MAX_PROPS {
             return bad("too many properties");
         }
@@ -373,11 +394,6 @@ impl RefEntry {
                 return bad("the default property must be 1");
             }
         }
-        if let Some(v) = self.props.get(PROP_EXPIRES)
-            && (v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || v.parse::<u64>().is_err())
-        {
-            return bad("the expires property must be decimal Unix seconds");
-        }
         Ok(())
     }
 
@@ -387,10 +403,11 @@ impl RefEntry {
         MIN_ENTRY + parent + self.props.iter().map(|(k, v)| 1 + k.len() + 2 + v.len()).sum::<usize>()
     }
 
-    /// The canonical bytes. An entry that fails `validate` encodes to bytes
-    /// that `decode` refuses.
+    /// The canonical bytes. An entry that breaks a limit of `decode` encodes
+    /// to bytes that `decode` refuses. An entry with a bad `expires` value
+    /// (one that a store loaded) encodes and decodes as it is.
     pub fn encode(&self) -> Vec<u8> {
-        debug_assert!(self.validate().is_ok());
+        debug_assert!(self.validate_layout().is_ok());
         let mut out = Vec::with_capacity(MIN_ENTRY + KEY_BYTES);
         out.extend_from_slice(self.id.as_bytes());
         out.push(self.kind as u8);
@@ -451,7 +468,7 @@ impl RefEntry {
             return bad("trailing bytes in a ref entry");
         }
         let entry = RefEntry { id, kind, target, created_at, parent, props };
-        entry.validate()?;
+        entry.validate_layout()?;
         Ok(entry)
     }
 }
@@ -495,7 +512,34 @@ impl Registry {
     /// one more than the longest prefix it shares with a neighbour (IDs are
     /// sorted, so the neighbours are the closest), at least 6 and at most
     /// 32 (D16). One pass, no allocation per pair.
+    ///
+    /// A selector is tried as a `name` before it is tried as a prefix (see
+    /// [`Registry::resolve`]). So a prefix that is equal to the name of any
+    /// ref (of any kind) is made longer, one digit at a time, until no name
+    /// is equal to it: the text that a listing shows always selects the ref
+    /// of its line (WR-01). The names are a set of at most `MAX_REFS`
+    /// borrowed strings.
     pub fn short_prefix_lens(&self) -> Vec<usize> {
+        let names: std::collections::HashSet<&str> = self.refs.values().filter_map(|e| e.props.get("name").map(String::as_str)).collect();
+        self.id_prefix_lens()
+            .into_iter()
+            .zip(self.refs.keys())
+            .map(|(mut len, id)| {
+                if !names.is_empty() {
+                    let hex = id.hex();
+                    // At 32 digits the text is a full ID, which `resolve`
+                    // reads before any name.
+                    while len < 32 && names.contains(&hex[..len]) {
+                        len += 1;
+                    }
+                }
+                len
+            })
+            .collect()
+    }
+
+    /// The part of [`Registry::short_prefix_lens`] that looks at the IDs only.
+    fn id_prefix_lens(&self) -> Vec<usize> {
         const MIN_PREFIX: usize = 6;
         let ids: Vec<&RefId> = self.refs.keys().collect();
         let common = |a: &RefId, b: &RefId| -> usize {
@@ -1480,12 +1524,32 @@ mod tests {
         for bad in ["abc", "", "-5", "+5", "1e9", "99999999999999999999999"] {
             assert!(with(RefKind::Pin, PROP_EXPIRES, bad).validate().is_err(), "expires {bad:?}");
         }
-        // Decode refuses what validate refuses: build the bytes of a bad entry by hand.
+        // Decode refuses a bad `default`, as validate does: build the bytes of a bad
+        // entry by hand. (Decode takes a bad `expires`: see the next test.)
         assert!(RefEntry::decode(&raw(1, 0, &[(b"default", b"1")], 1)).is_err(), "default on a tag");
         assert!(RefEntry::decode(&raw(0, 0, &[(b"default", b"0")], 1)).is_err(), "default 0");
         assert!(RefEntry::decode(&raw(0, 0, &[(b"default", b"1")], 1)).is_ok());
-        assert!(RefEntry::decode(&raw(2, 0, &[(b"expires", b"abc")], 1)).is_err(), "expires abc");
         assert!(RefEntry::decode(&raw(2, 0, &[(b"expires", b"1700000000")], 1)).is_ok());
+    }
+
+    /// A bad stored `expires` value never stops a load: decode takes it, it
+    /// means no end time, and the entry encodes again (a commit writes it in
+    /// the checkpoint). A write of such a value is still refused (`validate`).
+    #[test]
+    fn a_bad_stored_expires_loads_and_never_ends() {
+        for bad in [&b"abc"[..], b"", b"-5", b"1e9", b"99999999999999999999999"] {
+            let e = RefEntry::decode(&raw(2, 0, &[(b"expires", bad)], 1)).unwrap_or_else(|err| panic!("expires {bad:?}: {err}"));
+            assert_eq!(e.expires_at(), None, "expires {bad:?}");
+            assert!(e.has_bad_expires(), "expires {bad:?}");
+            assert!(e.validate().is_err(), "a write of expires {bad:?} is refused");
+            assert_eq!(RefEntry::decode(&e.encode()).unwrap(), e);
+            let mut r = Registry::new();
+            r.apply_put(e.clone());
+            assert_eq!(Registry::decode_checkpoint(&r.encode_checkpoint()).unwrap(), r, "expires {bad:?}");
+        }
+        let good = RefEntry::decode(&raw(2, 0, &[(b"expires", b"1700000000")], 1)).unwrap();
+        assert!(!good.has_bad_expires());
+        assert!(!entry(1, RefKind::Pin, false, 0).has_bad_expires(), "no expires");
     }
 
     #[test]
@@ -1689,6 +1753,35 @@ mod tests {
         assert_eq!(r.resolve("deadbeef01", branches).unwrap().id, named.id);
         // Not a name, so it is read as a prefix.
         assert_eq!(r.resolve("deadbeef0", branches).unwrap().id, by_id.id);
+    }
+
+    /// WR-01: a shown prefix never equals a ref name, so the selector gives
+    /// back the ref of the listing line, also when names look like IDs.
+    #[test]
+    fn shown_prefixes_are_never_a_name() {
+        let target = at(&[0x01, 0x95, 0xf3, 0xa2, 0x77], RefKind::Branch, None);
+        let r = registry_of(vec![
+            target.clone(),
+            at(&[0x10], RefKind::Branch, Some("0195f3")),
+            at(&[0x20], RefKind::Tag, Some("0195f3a")),
+            at(&[0x30], RefKind::Pin, Some("0195f3a2")),
+            // Not equal to a prefix: no effect.
+            at(&[0x40], RefKind::Pin, Some("0195F3A27")),
+            at(&[0x50], RefKind::Pin, Some("0195f3a2-7")),
+        ]);
+        let lens = r.short_prefix_lens();
+        let shown: Vec<(&RefEntry, usize)> = r.iter().zip(lens).collect();
+        let (_, len) = shown.iter().find(|(e, _)| e.id == target.id).unwrap();
+        assert_eq!(*len, 9, "past the names 0195f3, 0195f3a and 0195f3a2");
+        for (e, len) in &shown {
+            let prefix = &e.id.hex()[..*len];
+            assert!(r.iter().all(|o| o.props.get("name").map(String::as_str) != Some(prefix)), "{prefix} is a name");
+            assert_eq!(r.resolve(prefix, any_kind).unwrap().id, e.id, "{prefix}");
+            let kind = e.kind;
+            assert_eq!(r.resolve(prefix, |k| k == kind).unwrap().id, e.id, "{prefix} with only the kind {}", kind.name());
+        }
+        // Name before prefix (D16) still holds for a selector that a user types.
+        assert_eq!(r.resolve("0195f3", any_kind).unwrap().props.get("name").map(String::as_str), Some("0195f3"));
     }
 
     #[test]

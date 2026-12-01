@@ -217,7 +217,7 @@ Release `v2.4.0` is not tagged yet (owner decides). Open: CRSH-02 nightly needs 
 
 - [x] **Phase 31: Registry, commits and format 9** (#86) - commit objects with weak parents, the ref registry in each `RootUpdate`, store format 9 with node ID and default branch, tags replace snapshots, one GC root function over the registry (completed 2026-11-30)
 - [x] **Phase 32: GC hardening and registry scale** (#86) - one frozen registry capture per GC, publish-then-verify (or equal) for refs made from a raw hash, registry and mark cost measured at 1, 100 and 10,000 refs (completed 2026-11-30)
-- [ ] **Phase 33: Offline root and pin commands** (#88, #89, #90) - `root create|list|set|unset|clone|delete|log`, `pin add|list|rm`, strict ref selectors, explicit synced expiry, the per-root flock
+- [x] **Phase 33: Offline root and pin commands** (#88, #89, #90) - `root create|list|set|unset|clone|delete|log`, `pin add|list|rm`, strict ref selectors, explicit synced expiry, the per-root flock (completed 2026-11-30)
 - [ ] **Phase 34: Mount, write-log owner and temporary branches** (#86) - `mount --root`, tags mount read-only, the write log names its ref and is replayed onto it first, `mount --commit <hash> --temp`, 24 h TTL, reaping, promote
 - [ ] **Phase 35: Root commit and live operations** (#91) - `root commit [--snapshot]` on an unmounted or a mounted ref, the `ctl/` request spool for every root and pin command, online or offline by the store flock
 - [ ] **Phase 36: Rehash, crash tests and docs** (#86) - rehash over refs and commits, scrub checks every ref, kill -9 rounds with the new commands, `docs/design/registry.md` and the format, write-log and limits docs
@@ -277,7 +277,7 @@ Plans:
   3. `root clone` makes a branch or tag at the source commit in O(1) (no object is copied); clone and source change independently, and after `root delete` of the source and a GC the clone still reads all its data; `root delete` prints the last commit hash, refuses the default or the last branch without `--force`, and leaves the objects to the next GC; `root log` lists a ref's commit chain back to the first pruned parent
   4. `pin add`, `pin list` and `pin rm` keep a commit (its tree and file content) alive through GC until the pin is removed or its `--ttl` ends; an ended pin or temporary-branch TTL is removed by an explicit, synced record with one `now` per pass, never while the clock is behind the highest time the registry has seen (tested with an injected clock)
   5. "Mounted" is decided by the per-root flock `roots/<id>.lock`, never by `mount.lock`: a mount holds the lock of its ref; `root delete` and expiry take the lock before they act and refuse or skip a held ref; a `mount.lock` left by a crash does not make a ref look mounted
-**Plans**: 11/11 plans executed (serial, one per wave)
+**Plans**: 11/11 plans complete (serial, one per wave)
 
 Plans:
 - [x] 33-01-PLAN.md — tracer (read path): `root list` through the binary; RootLock (mounted from the flock only), read retry, registry helpers (names, short prefixes, ID text) (ROOT-02, MNT-02, REG-04)
@@ -344,7 +344,7 @@ Plans:
 |-------|----------------|--------|-----------|
 | 31. Registry, commits and format 9 | 10/10 | Complete    | 2026-11-30 |
 | 32. GC hardening and registry scale | 5/5 | Complete    | 2026-11-30 |
-| 33. Offline root and pin commands | 11/11 | In Progress | - |
+| 33. Offline root and pin commands | 11/11 | Complete    | 2026-11-30 |
 | 34. Mount, write-log owner and temporary branches | 0/TBD | Not started | - |
 | 35. Root commit and live operations | 0/TBD | Not started | - |
 | 36. Rehash, crash tests and docs | 0/TBD | Not started | - |

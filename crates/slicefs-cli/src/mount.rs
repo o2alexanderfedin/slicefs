@@ -492,11 +492,9 @@ pub struct Started {
     /// The commit timer thread (`None`: not started) and its stop flag.
     commit_timer: Option<std::thread::JoinHandle<()>>,
     commit_shutdown: Arc<crate::stop::StopSignal>,
-    /// `mount.lock` (`None`: no lock taken). Dropped last.
-    lock: Option<MountLock>,
-    /// The store lock: shared for a read-only mount, exclusive for a
-    /// writable mount (#201). Dropped last, after `lock`.
-    store_lock: Option<header::StoreLock>,
+    // The three locks are the last fields, in the order of their release:
+    // fields drop in declaration order, so an implicit drop (a panic between
+    // `start` and `stop`) releases them in the order of `stop` too.
     /// The flock of the ref this mount uses (MNT-02): it makes the ref
     /// "mounted" for `root list`, and keeps delete and expiry away from it.
     /// A writable mount makes the file and holds it exclusive; a read-only
@@ -504,6 +502,11 @@ pub struct Started {
     /// file already exists. `None` for a store with no owner ref. Dropped
     /// after the file system, before `lock` and `store_lock`.
     root_lock: Option<crate::roots::RootLock>,
+    /// `mount.lock` (`None`: no lock taken). Dropped after `root_lock`.
+    lock: Option<MountLock>,
+    /// The store lock: shared for a read-only mount, exclusive for a
+    /// writable mount (#201). Dropped last, after `lock`.
+    store_lock: Option<header::StoreLock>,
 }
 
 /// The setup of a mount, from the store load to the commit timer: load the

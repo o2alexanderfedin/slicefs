@@ -158,6 +158,22 @@ fn scan_with_retry<T>(mut f: impl FnMut() -> Result<T, SegmentError>) -> Result<
 
 // ── Output ────────────────────────────────────────────────────────────────────
 
+/// Write `text` and a newline to stdout, and flush. A closed stdout (`root
+/// list | head -1`) is an `io::Error` of kind `BrokenPipe` that the caller
+/// returns; `main` ends such a command with exit code 0. `println!` would
+/// panic (exit code 101) instead.
+pub(crate) fn print_line(text: std::fmt::Arguments<'_>) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_fmt(text)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+/// True when `e` is a write to a closed stdout (see [`print_line`]).
+pub fn is_broken_pipe(e: &(dyn Error + 'static)) -> bool {
+    e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+}
+
 /// `YYYY-MM-DDTHH:MM:SSZ` for Unix seconds (UTC, proleptic Gregorian).
 pub(crate) fn utc(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
@@ -238,7 +254,7 @@ pub(crate) fn print_refs(store: &Path, registry: &Registry, keep: impl Fn(&RefEn
                 props: &e.props,
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&RefList { schema: JSON_SCHEMA, refs })?);
+        print_line(format_args!("{}", serde_json::to_string_pretty(&RefList { schema: JSON_SCHEMA, refs })?))?;
         return Ok(());
     }
 
@@ -251,11 +267,18 @@ pub(crate) fn print_refs(store: &Path, registry: &Registry, keep: impl Fn(&RefEn
         if mounted {
             flags.push("mounted");
         }
-        // `name`, `default` and `expires` have their own columns (NAME, FLAGS, EXPIRES).
+        // `name`, `default` and `expires` have their own columns (NAME, FLAGS,
+        // EXPIRES). A bad `expires` value is no time, so EXPIRES shows `-`
+        // and PROPS shows the value.
+        let bad_expires = e.has_bad_expires();
         let props: Vec<String> = e
             .props
             .iter()
-            .filter(|(k, _)| !matches!(k.as_str(), "name" | PROP_DEFAULT | PROP_EXPIRES))
+            .filter(|(k, _)| match k.as_str() {
+                "name" | PROP_DEFAULT => false,
+                PROP_EXPIRES => bad_expires,
+                _ => true,
+            })
             .map(|(k, v)| format!("{}={}", printable(k), printable(v)))
             .collect();
         let dash = |s: String| if s.is_empty() { "-".to_owned() } else { s };
@@ -286,7 +309,7 @@ pub(crate) fn print_refs(store: &Path, registry: &Registry, keep: impl Fn(&RefEn
                 line.extend(std::iter::repeat_n(' ', pad));
             }
         }
-        println!("{line}");
+        print_line(format_args!("{line}"))?;
     }
     Ok(())
 }
@@ -498,9 +521,9 @@ fn run_create(store: &Path, name: Option<String>, json: bool) -> Result<(), Box<
         },
     )?;
     if json {
-        println!("{}", serde_json::to_string(&Created { id: id.to_string(), target: target.to_hex() })?);
+        print_line(format_args!("{}", serde_json::to_string(&Created { id: id.to_string(), target: target.to_hex() })?))?;
     } else {
-        println!("{id}");
+        print_line(format_args!("{id}"))?;
     }
     Ok(())
 }
@@ -566,9 +589,9 @@ fn run_set(store: &Path, sel: &str, key: &str, value: Option<&str>, json: bool) 
     )?;
     let shown = entry.props.get(key).cloned();
     if json {
-        println!("{}", serde_json::to_string(&PropChanged { id: entry.id.to_string(), key: key.to_owned(), value: shown })?);
+        print_line(format_args!("{}", serde_json::to_string(&PropChanged { id: entry.id.to_string(), key: key.to_owned(), value: shown })?))?;
     } else {
-        println!("ref {}: {} set", entry.id, printable(key));
+        print_line(format_args!("ref {}: {} set", entry.id, printable(key)))?;
     }
     Ok(())
 }
@@ -594,11 +617,11 @@ fn run_unset(store: &Path, sel: &str, key: &str, json: bool) -> Result<(), Box<d
         },
     )?;
     if json {
-        println!("{}", serde_json::to_string(&PropChanged { id: entry.id.to_string(), key: key.to_owned(), value: None })?);
+        print_line(format_args!("{}", serde_json::to_string(&PropChanged { id: entry.id.to_string(), key: key.to_owned(), value: None })?))?;
     } else {
-        println!("ref {}: {} removed", entry.id, printable(key));
+        print_line(format_args!("ref {}: {} removed", entry.id, printable(key)))?;
         if key == PROP_DEFAULT {
-            println!("the store has no default branch now; set one with: root set <store> <ref> default");
+            print_line(format_args!("the store has no default branch now; set one with: root set <store> <ref> default"))?;
         }
     }
     Ok(())
@@ -630,9 +653,9 @@ fn run_clone(store: &Path, source: &str, name: Option<&str>, kind: CloneKind, js
         },
     )?;
     if json {
-        println!("{}", serde_json::to_string(&Created { id: id.to_string(), target: target.to_hex() })?);
+        print_line(format_args!("{}", serde_json::to_string(&Created { id: id.to_string(), target: target.to_hex() })?))?;
     } else {
-        println!("{id}");
+        print_line(format_args!("{id}"))?;
     }
     Ok(())
 }
@@ -704,6 +727,14 @@ fn run_delete(store: &Path, sel: &str, force: bool, gc: bool, json: bool) -> Res
             if RootLock::is_held(store, &id) {
                 return Err(format!("ref {id} is mounted; unmount it first").into());
             }
+            // The delete of the default writes the ref without `default`
+            // first: check that write here, before anything is written (a
+            // stored bad `expires` value makes it fail).
+            if is_default {
+                let mut cleared = entry.clone();
+                cleared.props.remove(PROP_DEFAULT);
+                cleared.validate().map_err(|e| format!("ref {id}: the change is refused: {e}"))?;
+            }
             Ok(DeletePlan { entry, is_default, is_owner })
         },
         |off, plan| {
@@ -736,14 +767,14 @@ fn run_delete(store: &Path, sel: &str, force: bool, gc: bool, json: bool) -> Res
     )?;
     if json {
         let row = Deleted { deleted: entry.id.to_string(), last_commit: entry.target.to_hex(), gc: gc_line };
-        println!("{}", serde_json::to_string(&row)?);
+        print_line(format_args!("{}", serde_json::to_string(&row)?))?;
     } else {
         match entry.props.get("name") {
-            Some(n) => println!("deleted {} ({}); last commit {}", entry.id, printable(n), entry.target.to_hex()),
-            None => println!("deleted {}; last commit {}", entry.id, entry.target.to_hex()),
+            Some(n) => print_line(format_args!("deleted {} ({}); last commit {}", entry.id, printable(n), entry.target.to_hex()))?,
+            None => print_line(format_args!("deleted {}; last commit {}", entry.id, entry.target.to_hex()))?,
         }
         if let Some(line) = gc_line {
-            println!("GC: {line}");
+            print_line(format_args!("GC: {line}"))?;
         }
     }
     Ok(())
@@ -808,45 +839,61 @@ fn run_log(store: &Path, sel: &str, json: bool) -> Result<(), Box<dyn Error>> {
     let (id, target) = (entry.id, entry.target);
     let cs = content::open_read_only(store)?;
     let mut reader = NodeReader(Arc::clone(&cs));
+    write_log(&mut io::stdout().lock(), id, target, |k| cs.contains(&to_id(k)), |k| read_commit(&mut reader, k), json)
+}
 
-    let mut out = io::stdout().lock();
+/// The output of `root log` for the ref `id` at `target`, written to `out`
+/// as the walk goes (see [`walk_log`] for `contains` and `read`).
+fn write_log(
+    out: &mut impl Write,
+    id: RefId,
+    target: ObjectKey,
+    contains: impl Fn(&ObjectKey) -> bool,
+    read: impl FnMut(&ObjectKey) -> Result<Commit, CommitError>,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
     let mut count = 0usize;
     let mut pruned: Option<ObjectKey> = None;
-    walk_log(
-        target,
-        |k| cs.contains(&to_id(k)),
-        |k| read_commit(&mut reader, k),
-        |item| {
-            match item {
-                LogItem::Commit(key, c) => {
-                    if json {
-                        // The head of the object is written with the first
-                        // commit, so an error before it leaves stdout empty.
-                        if count == 0 {
-                            write!(out, "{{\"schema\":{JSON_SCHEMA},\"ref\":{},\"commits\":[", serde_json::to_string(&id.to_string())?)?;
-                        } else {
-                            write!(out, ",")?;
-                        }
-                        let node: String = c.node.iter().map(|b| format!("{b:02x}")).collect();
-                        let row = serde_json::json!({ "commit": key.to_hex(), "time": c.time, "node": node, "message": c.message });
-                        write!(out, "{}", serde_json::to_string(&row)?)?;
+    let walked = walk_log(target, contains, read, |item| {
+        match item {
+            LogItem::Commit(key, c) => {
+                if json {
+                    // The head of the object is written with the first
+                    // commit, so an error before it leaves stdout empty.
+                    if count == 0 {
+                        write!(out, "{{\"schema\":{JSON_SCHEMA},\"ref\":{},\"commits\":[", serde_json::to_string(&id.to_string())?)?;
                     } else {
-                        let node: String = c.node[..4].iter().map(|b| format!("{b:02x}")).collect();
-                        let msg = c.message.as_deref().map_or_else(|| "-".to_owned(), printable);
-                        writeln!(out, "{}  {}  {node}  {msg}", short_hash(&key), utc(c.time))?;
+                        write!(out, ",")?;
                     }
-                    count += 1;
+                    let node: String = c.node.iter().map(|b| format!("{b:02x}")).collect();
+                    let row = serde_json::json!({ "commit": key.to_hex(), "time": c.time, "node": node, "message": c.message });
+                    write!(out, "{}", serde_json::to_string(&row)?)?;
+                } else {
+                    let node: String = c.node[..4].iter().map(|b| format!("{b:02x}")).collect();
+                    let msg = c.message.as_deref().map_or_else(|| "-".to_owned(), printable);
+                    writeln!(out, "{}  {}  {node}  {msg}", short_hash(&key), utc(c.time))?;
                 }
-                LogItem::Pruned(key) => {
-                    if !json {
-                        writeln!(out, "(pruned) {}", short_hash(&key))?;
-                    }
-                    pruned = Some(key);
-                }
+                count += 1;
             }
-            Ok(())
-        },
-    )?;
+            LogItem::Pruned(key) => {
+                if !json {
+                    writeln!(out, "(pruned) {}", short_hash(&key))?;
+                }
+                pruned = Some(key);
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = walked {
+        // JSON whose head is out: close the object with the error, so stdout
+        // stays one JSON object (IN-06). The command still fails. A write
+        // error of stdout itself (a closed pipe) gets no tail.
+        if json && count > 0 && !is_broken_pipe(&*e) {
+            let _ = writeln!(out, "],\"pruned\":null,\"error\":{}}}", serde_json::to_string(&e.to_string())?);
+            let _ = out.flush();
+        }
+        return Err(e);
+    }
     if json {
         let tail = pruned.map_or_else(|| "null".to_owned(), |k| format!("\"{}\"", k.to_hex()));
         writeln!(out, "],\"pruned\":{tail}}}")?;
@@ -1002,6 +1049,56 @@ mod tests {
             );
             (items, r.map_err(|e| e.to_string()))
         }
+    }
+
+    /// IN-06: `root --json log` stays one JSON object when the walk fails
+    /// after the first commit: the object ends with `"error"`, and the
+    /// command still fails. An error before the first commit prints nothing.
+    #[test]
+    fn json_log_is_whole_after_an_error() {
+        let (a, b, d) = (ObjectKey::example(1), ObjectKey::example(2), ObjectKey::example(4));
+        let mut fake = Fake { commits: Default::default(), unreadable: vec![b] };
+        fake.commits.insert(a, commit_of(&[b], 3));
+        let id = RefId::new_v7(1_000, [5; 10]);
+        let log = |fake: &Fake, start: ObjectKey, json: bool| {
+            let mut out = Vec::new();
+            let r = write_log(
+                &mut out,
+                id,
+                start,
+                |k| fake.commits.contains_key(k) || fake.unreadable.contains(k),
+                |k| fake.commits.get(k).cloned().ok_or_else(|| CommitError::Missing { key: *k, reason: "damaged".to_owned() }),
+                json,
+            );
+            (String::from_utf8(out).unwrap(), r.map_err(|e| e.to_string()))
+        };
+
+        let (text, r) = log(&fake, a, true);
+        let e = r.expect_err("a damaged parent fails the command");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|err| panic!("{err}: {text}"));
+        assert_eq!(v["commits"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["commits"][0]["commit"], a.to_hex());
+        assert!(v["pruned"].is_null(), "{v}");
+        assert_eq!(v["error"].as_str(), Some(e.as_str()), "{v}");
+        assert!(text.ends_with("}\n"), "{text:?}");
+
+        // The text output is unchanged: the lines that were printed stay.
+        let (text, r) = log(&fake, a, false);
+        assert!(r.is_err());
+        assert_eq!(text.lines().count(), 1, "{text}");
+
+        // An absent start: nothing on stdout, also in JSON.
+        let (text, r) = log(&fake, d, true);
+        assert!(r.is_err() && text.is_empty(), "{text}");
+
+        // A whole chain has no `error`.
+        fake.unreadable.clear();
+        fake.commits.insert(b, commit_of(&[], 2));
+        let (text, r) = log(&fake, a, true);
+        assert_eq!(r, Ok(()));
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(v.get("error").is_none(), "{v}");
+        assert_eq!(v["commits"].as_array().unwrap().len(), 2);
     }
 
     fn commit_of(parents: &[ObjectKey], time: u64) -> Commit {

@@ -2,21 +2,21 @@
 gsd_state_version: "1.0"
 milestone: v2.4
 milestone_name: Commits and refs
-current_phase: 33
-current_phase_name: Offline root and pin commands
-current_plan: 11
-status: verifying
-stopped_at: Completed 33-11-PLAN.md
-last_updated: "2026-12-01T02:12:03.950Z"
+current_phase: 34
+current_phase_name: Mount, write-log owner and temporary branches
+current_plan: Not started
+status: planning
+stopped_at: Phase 33 complete, ready to plan Phase 34
+last_updated: "2026-12-01T03:29:28.163Z"
 last_activity: 2026-11-30
-last_activity_desc: Phase 32 complete, transitioned to Phase 33
-state_head: d239286676264a324d717f63aca60c6a0d477867
+last_activity_desc: Phase 33 complete, transitioned to Phase 34
+state_head: a8e13e2b9d5b89eb33d0215610e3b99eaf2c93c2
 progress:
   total_phases: 6
-  completed_phases: 2
+  completed_phases: 3
   total_plans: 26
   completed_plans: 26
-  percent: 33
+  percent: 50
 ---
 
 # Project State
@@ -30,13 +30,13 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 33 of 36 (Offline root and pin commands)
-Current Plan: 11
+Phase: 34 of 36 (Mount, write-log owner and temporary branches)
+Current Plan: Not started
 Total Plans in Phase: 11
-Status: Phase complete — ready for verification
-Last activity: 2026-11-30 — Phase 32 complete, transitioned to Phase 33
+Status: Ready to plan
+Last activity: 2026-11-30 — Phase 33 complete, transitioned to Phase 34
 
-Progress: [███░░░░░░░] 33% (0 of 6 phases)
+Progress: [█████░░░░░] 50% (0 of 6 phases)
 
 ## Performance Metrics
 
@@ -97,6 +97,7 @@ None.
 
 ### Blockers/Concerns
 
+- Phase 34 (from Phase 33 review WR-02): after `root delete --force` of the owner ref, the mount opens a head that no ref names, so no command can pin or clone it except by the hash that `root delete` prints. When Phase 34 makes mount open the default branch, the next GC frees that detached state. Phase 34 must keep it (for example a temp branch or an explicit refusal) before mount changes what it opens.
 - Phase 26: this interim build writes format 8 headers with flat maps (review IN-02); the Phase 26 root record check must refuse such stores cleanly. Also take IN-01 (read `next_ino` after `take_all()`) and IN-05 (bench `--l` default 4096) there.
 - Phase 26: the product writes no refcounts today, so only synthetic rows measured the refcounts map.
 - Phase 26: the flat-map store code goes away. The "1/5 of the flat time" check (PMAP-07) needs a flat baseline; measure it with release `v2.3.0`.
@@ -150,7 +151,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-01T02:12:03.640Z
-Stopped at: Completed 33-11-PLAN.md
+Stopped at: Phase 33 complete, ready to plan Phase 34
 Resume file: None
 
 ## Operator Next Steps

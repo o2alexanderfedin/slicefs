@@ -8,7 +8,10 @@ objects of every ref target, so a ref keeps a state of the store alive.
 A ref has these parts:
 
 - An ID (a UUIDv7). The commands show the shortest prefix of it that is unique
-  in the store, with at least 6 hex digits.
+  in the store, with at least 6 hex digits. A command reads a name before an
+  ID prefix (see the section on the `<ref>` argument). So when a prefix is
+  equal to the name of a ref, the commands show a longer prefix. The prefix
+  that a command shows always selects the ref of its line.
 - A kind: `branch`, `tag`, `pin` or `temp` (a temporary branch).
 - A target commit, a creation time and an optional parent commit.
 - Properties. The usual one is `name`. A ref does not need a name.
@@ -34,7 +37,7 @@ The text output has one line for each ref, with these columns:
 
 | Column | Value |
 |---|---|
-| `ID` | The shortest unique prefix of the ref ID (6 hex digits or more) |
+| `ID` | The shortest unique prefix of the ref ID (6 hex digits or more) that is not equal to a ref name |
 | `KIND` | `branch`, `tag`, `pin` or `temp` |
 | `NAME` | The `name` property, or `-` |
 | `TARGET` | 12 hex digits of the target commit hash (digits 3 to 14; the first 2 digits are the tag of the hash) |
@@ -42,7 +45,7 @@ The text output has one line for each ref, with these columns:
 | `CREATED` | The creation time, in UTC |
 | `EXPIRES` | The expiry time, in UTC, or `-` |
 | `FLAGS` | `default` for the default branch; `mounted` when a mount holds the lock of the ref |
-| `PROPS` | The properties other than `name`, `default` and `expires`, as `key=value` |
+| `PROPS` | The properties other than `name`, `default` and `expires`, as `key=value`. A bad `expires` value shows here (see the section on expiry). |
 
 Control characters in names and properties are escaped.
 
@@ -97,8 +100,8 @@ ref in this order:
 3. A prefix of an ID of at least 6 hex digits. Hyphens in the prefix are
    ignored. A prefix matches refs of all kinds.
 
-If more than one ref matches, the command stops and writes nothing. It
-lists the matches (full ID, kind and name) on stderr:
+If more than one ref matches, the command stops and makes no change (see
+[What a refused command writes](#what-a-refused-command-writes)). It lists the matches (full ID, kind and name) on stderr:
 
 ```
 "x" is ambiguous; it matches:
@@ -119,6 +122,24 @@ rm` change the store, so the store must not be mounted. The message when a
 mount or another command holds the store is the same as for `root create`.
 They commit only when the write log is empty, as `root create` does. `root
 log` and `pin list` change nothing and have no such limit.
+
+### What a refused command writes
+
+A command that changes the store checks its arguments against the refs
+before it opens the store. A refusal at this check writes nothing. There are
+two exceptions:
+
+- The command opens the store, and then the expiry pass runs (see the section
+  on expiry). When the pass removes a ref, the command checks its arguments
+  again. A refusal at this second check keeps the removals of the pass, and
+  the command commits them as usual.
+- A few checks run after the open: the check of the target of `pin add
+  <commit>` (see the section on `pin add`), a limit of the registry (for
+  example the size of the checkpoint), and the lock of the ref when a process
+  takes it after the first check. A refusal at one of these checks writes no
+  ref record of the command. The removals of the pass stay. The open can
+  leave one new segment file with no record in it. The next commit removes
+  that file.
 
 ## `slicefs root set <store> <ref> <key> [<value>]`
 
@@ -158,7 +179,7 @@ If the change breaks another limit of the registry, the message is
 most 64 properties, and the reason is then `bad registry record: too many
 properties`.
 
-An error writes nothing.
+An error makes no change to the ref (see [What a refused command writes](#what-a-refused-command-writes)).
 
 ## `slicefs root unset <store> <ref> <key>`
 
@@ -178,8 +199,8 @@ that.
 `unset <ref> name` removes the name. The ref has no name after that, and a
 command can select it only by its ID or an ID prefix.
 
-If the ref does not have the property, the command stops and writes
-nothing:
+If the ref does not have the property, the command stops and makes no
+change (see [What a refused command writes](#what-a-refused-command-writes)):
 
 ```
 ref <id> has no property <key>
@@ -225,7 +246,8 @@ with `GC: ` and the counts of the GC. With `--json`, the command prints
 `{"deleted": ..., "last_commit": ..., "gc": ...}`. The value of `gc` is the
 text of the GC counts with `--gc`, and `null` without it.
 
-The command stops and writes nothing in these cases:
+The command stops and deletes nothing in these cases (see
+[What a refused command writes](#what-a-refused-command-writes)):
 
 | Case | Message |
 |---|---|
@@ -341,6 +363,17 @@ is 32 hex digits, and `time` is in Unix seconds. `pruned` is the full hash
 of the parent that is gone, or `null` when the chain ends at a first commit.
 You can give a full hash of `commit` to `pin add` (see the section on `pin
 add`).
+
+The command writes the object as it reads the commits. If an error stops the
+command after the first commit, the object still ends: `pruned` is `null`,
+and an `error` field holds the message. The message is also on stderr, and the
+exit code is 1:
+
+```
+{"schema":1,"ref":"<id>","commits":[...],"pruned":null,"error":"commit <66 hex digits> is in the store but does not read: <reason>"}
+```
+
+If an error stops the command before the first commit, stdout is empty.
 
 ### Scope
 
@@ -465,18 +498,21 @@ The reasons of a bad TTL:
 | `0s` | `a TTL must be more than zero` |
 | `3651d` | `a TTL must be at most 3650 days` |
 
-A refused command writes no ref record. When the command refuses the hash,
-the name, the TTL or the ref, it does so before it opens the store, and the
-segment files stay as they were. When the check of the target refuses, the
-command has opened the store, and it can leave one new segment file with no
-record in it. The next commit removes that file.
+A refused command makes no pin. When the command refuses the hash, the
+name or the TTL, it does so before it opens the store, and the segment files
+stay as they were. A refusal of the ref of `--ref` also comes before the
+open, but it can come after the expiry pass when the pass removed a ref (see
+[What a refused command writes](#what-a-refused-command-writes)). When the check of the target refuses, the command has opened the
+store, and it can leave one new segment file with no record in it. The next
+commit removes that file.
 
 ## `slicefs pin list <store>`
 
 Shows the pins of the store. It shows the same columns as `root list` (see
 the section on `root list`) and prints the same JSON with `schema` 1, but
 only for refs of kind `pin`. The ID prefix is unique among all refs of the
-store, not only among the pins. A pin has no `PARENT`. This is a line of the
+store, not only among the pins, and it is not equal to the name of any ref. A
+pin has no `PARENT`. This is a line of the
 text output:
 
 ```
@@ -501,8 +537,8 @@ With `--json`, it prints `{"removed": ..., "commit": ...}`.
 
 `<pin>` is a full ID, a name or an ID prefix of at least 6 hex digits, as in
 the section on the `<ref>` argument. The command takes pins only. If the ref
-that matches is a branch, a tag or a temp ref, the command stops and writes
-nothing:
+that matches is a branch, a tag or a temp ref, the command stops and makes
+no change (see [What a refused command writes](#what-a-refused-command-writes)):
 
 ```
 ref <id> "<name>" is a branch; this command does not take that kind
@@ -513,8 +549,8 @@ delete` to remove a ref of any kind.
 
 The command tries the lock of the pin first, as `root delete` does. If a
 mount holds it, the command stops with `ref <id> is mounted; unmount it
-first` and writes nothing (see the section on `root delete` for the lock of a
-mount). The command removes the lock file after the removal.
+first` and makes no change (see the section on `root delete` for the lock
+of a mount, and [What a refused command writes](#what-a-refused-command-writes)). The command removes the lock file after the removal.
 
 The other errors are the errors of the `<ref>` argument, and the message
 for a store that is in use (see the section on `root create`).
@@ -580,12 +616,44 @@ note: expiry skipped: the store has a write log that no mount has replayed; moun
 
 The next mount start replays the log and then runs the pass.
 
+The pass must write to the store. If the pass fails, for example because the
+disk is full, `gc` does not stop. It prints this note on stderr and runs the
+GC with the refs that the store has:
+
+```
+note: expiry skipped: <reason>; the GC runs with the refs that the store has
+```
+
+A ref that the pass removed before the failure stays removed. A ref that it
+did not remove stays, and the GC keeps its objects. The next `gc` or the next
+command that changes the store tries the pass again.
+
 ### One time for each pass
 
 A command reads the clock once. It uses that one time as the time of the pass
 and as the time of its own work, for example the creation time of a new ref.
-A ref has ended when its end time is equal to that time or lower. A ref
-whose `expires` value is not a decimal number never ends.
+A ref has ended when its end time is equal to that time or lower.
+
+### A bad `expires` value
+
+A command never writes an `expires` value that is not decimal Unix seconds:
+`root set` refuses the key, and `pin add --ttl` writes the number itself. A
+damaged record or a record made by another program can still hold a bad
+value. The store still loads with such a value. The ref with it never
+ends. `root list` and `pin list` show `-` in the column `EXPIRES` and the
+value in the column `PROPS`, and the JSON has `"expires_at": null`. Each
+expiry pass prints this note on stderr for the ref:
+
+```
+note: ref <id> (<name>) has a bad expires value; it never ends; remove the value with: root unset <store> <id> expires
+```
+
+Until you remove the value, a command that writes this ref again is refused
+with `ref <id>: the change is refused: bad registry record: the expires
+property must be decimal Unix seconds`. These commands are `root set`, `root
+unset` of another key, and `root delete` of the default branch.
+`root unset <store> <ref> expires` works, and so do `root delete` of a ref
+that is not the default branch, a mount and `gc`.
 
 ### When the clock is behind
 
@@ -662,3 +730,8 @@ the head. `root list`, `root log` and `pin list` read the last committed state.
 | 0 | The command worked. |
 | 1 | The command was refused or failed. The message on stderr says why. |
 | 2 | The command line is wrong: an unknown option, a missing argument or a bad value of `--kind`. |
+
+A closed stdout is not an error. When the reader of stdout stops, for example
+`head -1` in `slicefs root list <store> | head -1`, the command stops its
+output and exits with code 0. A command that changes the store prints only
+after its change, so the change is done at that time.
