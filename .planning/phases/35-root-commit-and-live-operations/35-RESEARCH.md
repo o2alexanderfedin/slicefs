@@ -57,6 +57,8 @@
 | LIVE-02 | A command decides online versus offline by the store flock (it tries the offline lock first); a read-only mount refuses registry changes with a clear message. | Q4, Q7, Flags F6-F8, Pattern 4, plans 35-03, 35-05 |
 </phase_requirements>
 
+**Research note on a name in the decisions:** `append_registry_segment` does not exist in the code (`grep -rn append_registry_segment crates` finds nothing). The function that does exist is `put_ref` / `del_ref` → `log_registry_change` → `WalStrategy::log_durable` (`store.rs:1558-1681`, `wal/mod.rs:123-127`). It has the promised behaviour: it syncs the record and never rotates the log. Plans should name the real functions.
+
 ## Project Constraints (from CLAUDE.md and the owner memory)
 
 There is no `./CLAUDE.md` in the repo. The user's global `~/.claude/CLAUDE.md` and the project memory give these rules. They have the authority of locked decisions:
@@ -156,7 +158,7 @@ Several locked decisions do not fit the code as written. The planner must resolv
 
 **Objects, `RootUpdate` and registry, all synced.**
 - Objects: `cs.sync()` and the pre-root sync (`store.rs:1459-1469`).
-- `RootUpdate`: `install_root`. In `PerOpWal` this is `file.sync_all()` plus `write_root_segment` (`wal/per_op.rs:257-268`). In the buffered strategies it is the same pattern (`wal/buffered.rs:262-280`, `file.sync_all()` at `:280`).
+- `RootUpdate`: `install_root`. In `PerOpWal` this is `file.sync_all()` plus `write_root_segment` (`wal/per_op.rs:257-268`). In the buffered strategies (`wal/buffered.rs:262-282`, read): `write_held(true, ..)`, then `file.sync_all()?` (`:280`), then `write_root_segment`.
 - Registry records between commits: `log_durable` = append + write_out + `flush_and_sync` (`wal/mod.rs:123-127`).
 
 All of this holds under every `--wal` strategy. The `RootUpdate` carries the full registry checkpoint (`:1477`), so the commit and the registry move together.
@@ -167,7 +169,7 @@ All of this holds under every `--wal` strategy. The `RootUpdate` carries the ful
 Some((c, t)) if t == root_digest => (r.owner, c, None),
 ```
 
-When the new tree equals the head tree, no commit object is written and the head commit is returned. The root record, however, is **still installed** (comment `:1388-1391`: "the root record is still installed, so the log generation closes and the older segments go"). See F3 for the consequence. Cheap early test: `!fs.meta().has_uncommitted_changes()` (`store.rs:1527-1529`) means nothing to commit. A registry change does not bump `changes` (`put_ref` and `del_ref` never touch it), so a ref change alone does not count as a change.
+When the new tree equals the head tree, no commit object is written and the head commit is returned. The root record, however, is **still installed** (comment `:1388-1391`: "the root record is still installed, so the log generation closes and the older segments go"). See F3 for the consequence. Early test: `!fs.meta().has_uncommitted_changes()` (`store.rs:1527-1529`) is **not** enough on a mount: writes to an open handle do not bump `changes` (F3), so add a check for open handles with unflushed writes. A registry change does not bump `changes` (`put_ref` and `del_ref` never touch it), so a ref change alone does not count as a change.
 
 **The message limit.** VERIFIED: `commit.rs:39-40`:
 
@@ -331,10 +333,12 @@ Each flag names the decision, the evidence, and a recommended fix. The planner a
 - Bound: the join waits for the one request in flight. That is one commit or one registry change; a raw-hash `pin add` verify walk can take minutes, and it delays the unmount by that much. Document it.
 - Server rule: check `fs.is_shut_down()` before it claims a request. An online `root commit` uses the `commit_unless_shut_down` form, and `Ok(None)` gives the reply "the mount is shutting down; its final commit holds the writes".
 
-**F3. "No change: write nothing" is only true when nothing changed at all.**
-- Evidence: when the tree is equal but `changes` moved (for example a file created and then removed), `finish_inner` still installs a root record and deletes the older segments (`store.rs:1388-1391`, `1474-1495`).
-- Fix online: if `!has_uncommitted_changes()`, reply `head_commit()` with no commit call (no write at all). Otherwise commit. An equal tree then gives no commit object and the same head hash (CMT-02 behaviour), plus one root record. Say this in `docs/user/roots.md`. Test: (a) no change: `segment_listing` is equal before and after; (b) a cancelled change: no new commit object, same head hash.
-- Fix offline: never call `Offline::finish` when nothing changes. `finish` always commits when the log is empty (`roots.rs:379-382`), and even `open_offline` makes a new segment file (`roots.rs:363`). So offline `root commit` with no log and no `--snapshot` must not open the store at all (Pattern 2).
+**F3. "No change: write nothing" is only true when nothing changed at all, and `has_uncommitted_changes()` is not a safe "nothing changed" test on a mount.**
+- Evidence 1: when the tree is equal but `changes` moved (for example a file created and then removed), `finish_inner` still installs a root record and deletes the older segments (`store.rs:1388-1391`, `1474-1495`).
+- Evidence 2: a write to an open handle does not bump `changes`. `write_in_cell` (`filesystem.rs:3424` and on) appends to the stream in RAM and only *reads* the inode (`self.meta.get_inode`, the one `self.meta.` call in `:3424-3640`). `changes` moves only when the content is stamped (`stamp_content` → `modify_inode`, `store.rs:936`) at a flush, a release or an overlay switch (`filesystem.rs:2719`, `3123`, `4364`). So after a commit, more writes to a file that is still open leave `has_uncommitted_changes()` false. A real cut would still fold the streamed prefix into the manifest (`commit_cut_begin`, `filesystem.rs:4141-4155`). The commit timer skips in this state today (`commit_timer.rs:111-113`), so this is not new, but `root commit` promises "the current state now". [VERIFIED for `write_in_cell`; ASSUMED that no other step of the write path bumps `changes`]
+- Fix online: take the no-write fast path (reply `head_commit()`, no commit call) only when `!has_uncommitted_changes()` **and** no open handle has written since its last flush (a new small accessor on the file system, for example `has_open_writes()` over the cells). In every other case, run the cut (`commit_now`). An equal tree then gives no commit object and the same head hash (CMT-02 behaviour), but one root record is still written. Say this in `docs/user/roots.md`.
+- Tests: (a) nothing changed: `segment_listing` is the same before and after; (b) a cancelled change: no new commit object, same hash; (c) an open handle written after a commit: `root commit` gives a new hash whose tree holds the bytes.
+- Fix offline: never call `Offline::finish` when nothing changes. `finish` always commits when the log is empty (`roots.rs:379-382`), and even `open_offline` makes a new segment file (`roots.rs:363`). So offline `root commit` with no log and no `--snapshot` must not open the store at all (Pattern 2). Offline has no open handles, so the scan alone decides.
 
 **F4. `-m` needs a per-commit carrier.**
 - Evidence: `message: None` at `store.rs:1402`. A store-level "next message" slot would be eaten by the next `begin_commit`, which can be the timer's or the GC start's (`filesystem.rs:2465`).
@@ -378,6 +382,11 @@ Each flag names the decision, the evidence, and a recommended fix. The planner a
 - `roots.rs:444`: "changes on a mounted store come in a later release";
 - the `cli.rs` help "The store must not be mounted" at `:284`, `318`, `349`, `372`, `390`, `414`, `457`, `493`;
 - `docs/user/roots.md:435-439`, `475`, `574`, `692`, `807`.
+
+Also made false by a ctl thread on tag and pin mounts:
+- the `start` doc at `mount.rs:681-682` ("A tag or a pin: ... no write log and no thread");
+- `docs/user/roots.md:95` ("starts no flusher, no online GC and no commit timer"): add the ctl thread;
+- the unit test `a_tag_mount_starts_no_thread` (`mount.rs:1868-1897`). It asserts `t2 == t0` over the whole store tree, so `ctl/` and `ctl/server.lock` made by a tag mount fail it. The test must leave `ctl/` out of the compare, and assert the ctl thread runs.
 
 33-REVIEW IN-10 (substring match on "is in use", `roots.rs:440-450`): the online/offline helper should match on the lock result, not on text.
 
@@ -544,6 +553,7 @@ For `list` online, the reply carries the registry. Send the checkpoint bytes (`R
 ### Pattern 4: Spool protocol with a flock liveness signal
 
 - Directory `ctl/` made at mount start with mode 0700 (`DirBuilderExt::mode`). If it exists with another mode or owner, set 0700, or refuse the mount (discretion).
+- Probe rules for `server.lock`. The client opens the **existing** file only (`File::open`; a missing file means no server) and never creates it. It tries `try_lock_shared` once, with no retry, and drops it at once. A successful probe holds the lock for a moment. So the **server** takes its exclusive lock with the same 250 ms retry as `try_store_lock` (`header.rs:759-772`), or a mount start can fail on a passing `root list` (F8 makes every list probe).
 - Server start order (inside `start()`, after the root lock):
   1. remove every entry in `ctl/` except `server.lock` (stale `.req`, `.running`, `.res`, `.tmp`);
   2. take the exclusive flock on `ctl/server.lock` (hold it in the server state);
@@ -600,7 +610,8 @@ Not a rename or migration phase. The phase adds runtime state:
 
 ### Pitfall 2: The durability test proves nothing
 **What goes wrong:** the test calls `crash()` (which calls `flush_wal()`), so the records reach disk anyway.
-**How to avoid:** after the reply, `stop()` with no `shutdown` and no `flush_wal`; then scan; assert the head commit is the replied hash and the file content is in it; `commit_interval_secs: 0`.
+**How to avoid:** after the reply, `stop()` with no `shutdown` and no `flush_wal`; then scan; assert the head commit is the replied hash and the file content is in it; `commit_interval_secs: 0`. Run it under `--wal-strategy flush-on-fsync`. Under per-op and no-wal every record has already reached the kernel, so an in-process stop loses nothing and the test passes even with a missing sync.
+**What the in-process test does not prove:** loss of the page cache (a power loss). Only the `sync_all` calls (`store.rs:1459-1469`, `per_op.rs:266`, `buffered.rs:280`) cover that, and they are proved by code reading, not by a test. The Docker `kill -9` rounds of Phase 36 (OPS-02) cover a daemon crash on a real kernel.
 
 ### Pitfall 3: Message lost to a timer commit
 **What goes wrong:** `-m` is given, but the timer committed the changes first; no commit object carries the message.
@@ -692,7 +703,7 @@ impl chunk_store::GcPacer for Park {
 | A2 | An in-process `lock_offline` conflicts with the mount's store lock in the same process (flock per open file description, as `RootLock::is_held` already relies on) | Q6 | in-process client tests would go offline; then test through the binary |
 | A4 | Offline replay in `root commit` should use the mount's default `--zstd-level` and `DirtyConfig::default()` | Pattern 2 | replayed data compressed differently from a mount replay (harmless) |
 | A5 | The F12 `OwnerRef` race is real but rare | F12 | spurious error on `root set <mounted>` under a busy timer |
-| A6 | Overlay bytes of open files are counted in `changes` (so `has_uncommitted_changes` sees them) | F3, F16 | `root commit` could reply "no change" while RAM holds writes; they go in the next commit anyway |
+| A6 | No step of the write path other than the stamp at a flush, a release or a switch bumps `changes` (checked for `write_in_cell` only) | F3 | if some step does bump it, the extra `has_open_writes()` check is harmless; if the check is left out, `root commit` can reply "no change" while an open file holds streamed bytes |
 | A7 | "read-only mount" in the decision means a tag or pin mount, not a ro_compat mount | F7 | if the owner wants a server on ro_compat mounts, the no-write promise of ro_compat changes (one-way: owner call) |
 
 ## Open Questions
@@ -745,8 +756,8 @@ impl chunk_store::GcPacer for Park {
 | ROOT-06 / SC2 | crash with writes on B, then offline `root commit B` prints a hash whose tree holds the writes | integration | `... --test root_commit_tests replays_then_commits` | ❌ |
 | ROOT-06 / SC2 | log owner A, `root commit B`: A replayed and committed, B's target printed | integration | `... --test root_commit_tests log_of_another_ref` | ❌ |
 | ROOT-06 / SC1 | `--snapshot [--name N]`: a tag at the returned hash (also with no change); `--name` alone refused by clap | integration | `... --test root_commit_tests snapshot_` | ❌ |
-| ROOT-06 / SC1 | online commit: reply, stop with no shutdown and no `flush_wal`, scan: head = reply, file in tree | integration | `... --test root_commit_tests online_commit_is_durable_at_reply` | ❌ |
-| ROOT-06 / SC1 | online no change: no segment change; cancelled change: same hash, no new commit object | integration | `... --test root_commit_tests online_no_change` | ❌ |
+| ROOT-06 / SC1 | online commit: reply, stop with no shutdown and no `flush_wal`, scan: head = reply, file in tree; run under `flush-on-fsync` (the one mode where an unflushed record is really lost at stop, 34-REVIEW WR-01) and under per-op | integration | `... --test root_commit_tests online_commit_is_durable_at_reply` | ❌ |
+| ROOT-06 / SC1 | online no change: no segment change; cancelled change: same hash, no new commit object; open handle written after a commit: new hash holds the bytes | integration | `... --test root_commit_tests online_no_change` | ❌ |
 | LIVE-01 / SC3 | every command online (`create/list/set/unset/clone/delete/commit`, `pin add/list/rm`) gives the same stdout as offline (IDs masked) | integration | `... --test ctl_spool_tests same_output_online_and_offline` | ❌ |
 | LIVE-01 / SC3 | stale `.req`/`.running`/`.res`/`.tmp` removed at mount start; a request written before the server lock is never served | integration | `... --test ctl_spool_tests stale_files_removed_at_start` | ❌ |
 | LIVE-01 / SC3 | requests return while a GC is parked in the mark and in the sweep | integration | `... --test ctl_spool_tests requests_return_while_gc_holds` | ❌ |
@@ -756,7 +767,7 @@ impl chunk_store::GcPacer for Park {
 | LIVE-02 / SC4 | offline when free; online when mounted; in-use text when an offline command holds the lock (no server) | integration | `... --test ctl_spool_tests mode_` | ❌ |
 | LIVE-02 / SC4 | tag mount: changes refused with the read-only text; list works; `root commit` of the tag refused | integration | `... --test ctl_spool_tests read_only_mount_` | ❌ |
 | LIVE-02 / SC4 | no-wal mount: `root create` and `root commit` via ctl, crash with no `flush_wal`, both survive | integration | `... --test ctl_spool_tests no_wal_` | ❌ |
-| F13 | temp mount, online promote, clean unmount: the branch stays | integration | `... --test temp_branch_tests promoted_while_mounted_stays` | ❌ |
+| F13 | temp mount, online promote, clean unmount: the branch stays (plan 35-05) | integration | `... --test temp_branch_tests promoted_while_mounted_stays` | ❌ |
 | F12 | online `root set <mounted> name x` while the timer commits: no `OwnerRef` error | integration | `... --test ctl_spool_tests set_of_mounted_ref_during_commits` | ❌ |
 | SC3 live | Linux kernel mount: live `root commit -m`, `root create`, list, log | smoke (Docker) | `scripts/docker-linux-test/run.sh roots-smoke` | ✅ script exists, needs a new block |
 
@@ -805,10 +816,10 @@ impl chunk_store::GcPacer for Park {
 |------|---------|------|-----------------|
 | 35-01 | Commit core and offline `root commit` (tracer). `PreparedCommit.message`, `begin_commit_with`, `CommitOutcome`; `RootCmd::Commit` (`-m`); offline driver (Pattern 2) with recovery plus message (F15 routing); no-change writes nothing; kind refusals; `MAX_MESSAGE` check; `--json` | ROOT-06 SC1, SC2 (offline) | `roots.md` new "root commit" section; `write-log.md` (replay by `root commit`) |
 | 35-02 | `--snapshot [--name N]` (offline), clap `requires`, output with the tag ID; `pub(crate) ended_ref_exists` reuse | ROOT-06 SC1 | `roots.md` |
-| 35-03 | `ctl.rs` protocol and server (tracer for LIVE-01): `ctl/` 0700, cleanup then `server.lock` then spawn (after the root lock, Q5 comment), stop in `shutdown()` and `Started::stop` (F2); mode helper (F6, F8); `root list` and `pin list` online; client wait and server-gone error; unit tests | LIVE-01, LIVE-02 (mode) | `roots.md` "On a mounted store"; `docs/design/write-log.md` or a short ctl section; `cli.rs` help for list |
+| 35-03 | `ctl.rs` protocol and server (tracer for LIVE-01): `ctl/` 0700, cleanup then `server.lock` then spawn (after the root lock, Q5 comment), stop in `shutdown()` and `Started::stop` (F2); mode helper (F6, F8); `root list` and `pin list` online; client wait and server-gone error; unit tests; update `a_tag_mount_starts_no_thread` and the `start` doc (F11) | LIVE-01, LIVE-02 (mode) | `roots.md` "On a mounted store" and line 95; `docs/design/write-log.md` or a short ctl section; `cli.rs` help for list |
 | 35-04 | Online `root commit` (+ `--snapshot` online, F5): `commit_timer::commit_now`; shutdown reply; other-ref reply; tag-mount refusal; durability test (no `flush_wal`); no-wal test | ROOT-06 SC1, SC3; LIVE-02 SC4 | `roots.md` (online commit, F3 and F16 notes); `limits.md` if a wait bound is stated |
-| 35-05 | Decide/act refactor over `Ctx` (Pattern 3); online `create/set/unset/clone`; expiry notes in the reply (F10); scratch `StoreIo` (F14); `update_ref` (F12); read-only refusal text; new in-use text (F11, IN-10) | LIVE-01, LIVE-02 | `roots.md` (texts at 435-439, 574), `cli.rs` help |
-| 35-06 | Online `root delete` (held-ref refusal; `--gc` through `request_gc`, F9) and `pin add/rm`; `remove_temp` kind check (F13) | LIVE-01 | `roots.md` (692, 807, 475), `cli.rs` help |
+| 35-05 | Decide/act refactor over `Ctx` (Pattern 3); online `create/set/unset/clone`; expiry notes in the reply (F10); scratch `StoreIo` (F14); `update_ref` (F12); the `remove_temp` kind check (F13), in the same plan as online `set`, because online `root set <temp> kind branch` ships here; read-only refusal text; new in-use text (F11, IN-10) | LIVE-01, LIVE-02 | `roots.md` (texts at 435-439, 541-574 "Keep a temporary branch", 272-337 "At the unmount"), `cli.rs` help |
+| 35-06 | Online `root delete` (held-ref refusal; `--gc` through `request_gc`, F9) and `pin add/rm` | LIVE-01 | `roots.md` (692, 807, 475), `cli.rs` help |
 | 35-07 | GC concurrency: `Park` pacer tests (mark and sweep) for every command; fresh-target protocol for `root create` (F1) or its documented refusal; record each named wait (Q2) | LIVE-01 SC3 | `docs/design` registry or GC section on the waits; `roots.md` (create during GC) |
 | 35-08 | Docker `roots-smoke.sh` live block (commit with `-m`, create, list, log); full docs sweep (every quoted text grepped against `crates/`), README if it lists commands | SC3 live | `roots.md`, README |
 
