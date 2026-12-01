@@ -162,6 +162,14 @@ pub enum Cmd {
         /// digits. Default: the default branch of the store.
         #[arg(long, value_name = "REF")]
         root: Option<String>,
+        /// Mount the commit HASH (66 hex digits) through a new temporary
+        /// branch. Needs --temp.
+        #[arg(long, value_name = "HASH", requires = "temp", conflicts_with = "root")]
+        commit: Option<String>,
+        /// With --commit: make a temporary branch at the commit and mount it
+        /// writable.
+        #[arg(long, requires = "commit")]
+        temp: bool,
     },
 
     /// Unmount a SliceFS filesystem mounted at the given path.
@@ -566,6 +574,30 @@ mod tests {
             Cmd::Mount { root, .. } => assert_eq!(root, None),
             _ => panic!("expected Mount"),
         }
+    }
+
+    /// TMP-01: `--commit <H> --temp` parses; `--commit` needs `--temp`,
+    /// `--temp` needs `--commit`, and `--commit` does not go with `--root`.
+    #[test]
+    fn test_mount_commit_temp_parse() {
+        let h = "ab".repeat(33);
+        let cli = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--commit", &h, "--temp"]).unwrap();
+        match cli.command {
+            Cmd::Mount { commit, temp, root, .. } => {
+                assert_eq!(commit.as_deref(), Some(h.as_str()));
+                assert!(temp);
+                assert_eq!(root, None);
+            }
+            _ => panic!("expected Mount"),
+        }
+        let kind = |args: &[&str]| {
+            let mut all = vec!["slicefs", "mount", "/mnt", "--store", "/data"];
+            all.extend_from_slice(args);
+            Cli::try_parse_from(all).map(|_| ()).expect_err("must be refused").kind()
+        };
+        assert_eq!(kind(&["--commit", &h]), clap::error::ErrorKind::MissingRequiredArgument);
+        assert_eq!(kind(&["--temp"]), clap::error::ErrorKind::MissingRequiredArgument);
+        assert_eq!(kind(&["--commit", &h, "--temp", "--root", "dev"]), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

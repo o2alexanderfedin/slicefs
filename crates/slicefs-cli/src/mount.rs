@@ -583,6 +583,11 @@ pub struct StartArgs {
     /// `--root`: the branch to mount, as a selector (`None`: the default
     /// branch of the store).
     pub root: Option<String>,
+    /// `--commit`: the full hash of the commit that a temp mount opens.
+    /// Needs `temp`; not with `root`.
+    pub commit: Option<String>,
+    /// `--temp`: mount `commit` through a new temporary branch.
+    pub temp: bool,
 }
 
 /// A mount after its setup: the file system, its FUSE configuration, and
@@ -642,6 +647,22 @@ pub fn start(
     #[cfg(target_os = "macos")] backend: Option<&crate::backend::FuseTBackend>,
     #[cfg(not(target_os = "macos"))] backend: Option<()>,
 ) -> Result<Started, Box<dyn std::error::Error>> {
+    // `--commit` and `--temp` (TMP-01): the flag mix and the hash text are
+    // checked before the store is read, so a refusal writes nothing. The
+    // command line refuses the same mixes; these guards are for a caller of
+    // the library.
+    let temp_commit = match (&args.commit, args.temp) {
+        (None, false) => None,
+        (None, true) => return Err("--temp needs --commit".into()),
+        (Some(_), false) => return Err("--commit needs --temp".into()),
+        (Some(_), true) if args.root.is_some() => return Err("--commit and --root cannot be used together".into()),
+        (Some(h), true) => Some(slicefs_traits::key::ObjectKey::from_hex(h).ok_or_else(|| {
+            format!(
+                "{} is not a commit hash: a commit hash is 66 hex digits; slicefs root log --json shows full hashes",
+                crate::roots::printable(h)
+            )
+        })?),
+    };
     // The store header first, before anything writes to the store. Then
     // `--chunk-profile` against the recorded profile, before the read-only
     // option refusals and before any load. With no header (no store yet; a
@@ -652,6 +673,9 @@ pub fn start(
         crate::content::check_profile(store_path, opened.header.as_ref(), args.chunk_profile)?;
     }
     let access = opened.access;
+    if temp_commit.is_some() && matches!(access, header::Access::ReadOnly(_)) {
+        return Err("a temporary branch needs a store that this release can write".into());
+    }
     // A read-only mount writes nothing: refuse the options that write.
     if let header::Access::ReadOnly(flag) = &access
         && args.hash.is_some()
@@ -682,6 +706,16 @@ pub fn start(
             // a write log that a crash left (MNT-03).
             let mut state = scan_for_mount(store_path)?;
             check_default(store_path, &state.registry)?;
+            // A temp mount needs a default branch to return to at its
+            // unmount. A store with refs and no default branch is refused
+            // above; a store with no refs is refused here.
+            if temp_commit.is_some() && state.registry.is_empty() {
+                return Err(format!(
+                    "the store at {0} has no refs, so a temporary branch has no default branch to return to; make a branch first with: slicefs root create {0} --name <name>, then: slicefs root set {0} <name> default",
+                    store_path.display()
+                )
+                .into());
+            }
             // MNT-03: a pending write log is replayed onto its own owner and
             // committed before the target is resolved and before any switch,
             // so no write is lost or applied to the ref that this mount opens.
@@ -702,7 +736,17 @@ pub fn start(
                 hash = None;
                 state = scan_for_mount(store_path)?;
             }
-            let target = crate::mount_target::resolve_target(args.root.as_deref(), &state, store_path)?;
+            // A temp mount: the temp ref is made below, after the rescue, and
+            // its ID goes into `target.id` there.
+            let mut target = match temp_commit {
+                Some(commit) => crate::mount_target::Target {
+                    id: metadata::registry::RefId::NIL,
+                    commit,
+                    kind: Some(metadata::registry::RefKind::Temp),
+                    name: None,
+                },
+                None => crate::mount_target::resolve_target(args.root.as_deref(), &state, store_path)?,
+            };
             crate::mount_target::refuse_foreign_log(store_path, &state, &target)?;
             let mount_writable = target.is_writable();
             let (meta, io) = if mount_writable {
@@ -712,6 +756,14 @@ pub fn start(
                 // store of the mount. The new ref is in the scan that the
                 // switch record carries.
                 if crate::mount_target::rescue_detached_head(store_path, &locks.store, &state, crate::roots::Now::read())?.is_some() {
+                    state = scan_for_mount(store_path)?;
+                }
+                // TMP-01: the temp ref, after the rescue (the rule of the
+                // rescue sees the store without it) and before the switch,
+                // which names it as the owner. The switch record carries the
+                // registry of the scan after it.
+                if let Some(commit) = temp_commit {
+                    target.id = crate::mount_target::make_temp_ref(store_path, &locks.store, &state, commit, crate::roots::Now::read())?;
                     state = scan_for_mount(store_path)?;
                 }
                 let io = open_node_store(store_path, hash, meta_cache_size)?;
@@ -939,6 +991,8 @@ pub fn run_mount(
     workers: Option<usize>,
     meta_cache_size: usize,
     root: Option<&str>,
+    commit: Option<&str>,
+    temp: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
     let mmap_threshold = crate::alloc_tune::tune_at_start();
@@ -1005,6 +1059,8 @@ pub fn run_mount(
         dirty,
         meta_cache_size: Some(meta_cache_size),
         root: root.map(str::to_string),
+        commit: commit.map(str::to_string),
+        temp,
     };
     #[cfg(target_os = "macos")]
     let started = start(store_path, &args, Some(&selected_backend))?;
@@ -1175,7 +1231,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mnt = dir.path().join("mnt");
         let cfg = DirtyConfig { budget: 8 << 20, limit: 16 << 20, ..DirtyConfig::default() };
-        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES, None);
+        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES, None, None, false);
         let err = r.expect_err("run_mount refuses the dirty values").to_string();
         assert!(!mnt.exists(), "the mount point was not made ({err})");
         assert!(err.contains("16777216") && err.contains("8388608"), "{err}");
@@ -1945,6 +2001,20 @@ mod tests {
         s.stop();
         let t2 = tree(&store);
         assert!(t2 != t0, "a normal mount changes the store tree");
+    }
+
+    /// TMP-01: a store that this release can only read refuses a temp mount
+    /// before it takes a lock, and its tree does not change.
+    #[test]
+    fn ro_compat_refuses_a_temp_mount() {
+        let dir = ro_fixture(true);
+        let store = dir.path().join("store");
+        let h = metadata::segment::scan_store(&store.join("segments")).unwrap().head.unwrap().commit;
+        let t0 = tree(&store);
+        let args = StartArgs { commit: Some(h.to_hex()), temp: true, ..ro_args() };
+        let Err(e) = start(&store, &args, None) else { panic!("a temp mount of a ro_compat store must be refused") };
+        assert_eq!(e.to_string(), "a temporary branch needs a store that this release can write");
+        assert!(tree(&store) == t0, "the refused mount wrote nothing");
     }
 
     /// [Mount lock]: a ro_compat mount refuses a store with `mount.lock` (a

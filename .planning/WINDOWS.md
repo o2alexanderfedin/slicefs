@@ -1,10 +1,10 @@
 ---
 schema_version: 1
-open_count: 2
+open_count: 3
 waived_count: 0
 fixed_count: 0
-total_count: 2
-last_updated: 2026-11-22T21:23:38.007Z
+total_count: 3
+last_updated: 2026-12-01T09:48:10.784Z
 ---
 
 # Broken Windows Ledger
@@ -17,6 +17,7 @@ last_updated: 2026-11-22T21:23:38.007Z
 |----|-------|------|------|------|-------------|--------|--------|-------------|-------------|
 | 1 | 19 | unrun-verify | .planning/phases/19-fine-grained-locks/19-11-PLAN.md |  | 19-11 Task 3: the #21 body checks against gh issue view 21 (same locks >=1, old writer step 0, no licensing or home paths) wait for the orchestrator to apply the staged body | open |  | 2026-11-22T11:33:17.310Z |  |
 | 2 | 19 | deviation | crates/slicefs-cli/src/filesystem.rs |  | 19-14: hard_cap() is limit + limit/GROW_DIV + 2*REBASE_STEP, not the planned limit + 2*REBASE_STEP; a switch above the cap pays one large gate step (owner choice) | open |  | 2026-11-22T21:23:38.007Z |  |
+| 3 | 34 | deviation | docs/user/roots.md |  | roots.md 'At the unmount' (34-06 interim: unmount keeps the temp ref) becomes false at 34-07; 34-07 must replace it and add the unmount clause to the --temp help in cli.rs | open |  | 2026-12-01T09:48:10.784Z |  |
 
 ````json
 [
@@ -45,6 +46,19 @@ last_updated: 2026-11-22T21:23:38.007Z
     "recorded_at": "2026-11-22T21:23:38.007Z",
     "resolved_at": null,
     "milestone": "v2.2"
+  },
+  {
+    "id": 3,
+    "kind": "deviation",
+    "phase": "34",
+    "file": "docs/user/roots.md",
+    "line": null,
+    "description": "roots.md 'At the unmount' (34-06 interim: unmount keeps the temp ref) becomes false at 34-07; 34-07 must replace it and add the unmount clause to the --temp help in cli.rs",
+    "status": "open",
+    "reason": "",
+    "recorded_at": "2026-12-01T09:48:10.784Z",
+    "resolved_at": null,
+    "milestone": "v2.4"
   }
 ]
 ````

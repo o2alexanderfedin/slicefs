@@ -377,7 +377,8 @@ commit of that ref (a branch, a tag or a pin) read-only, from the tree of that
 commit and not from the head. Without `--root` it opens the default branch. It
 writes no switch record, so the head stays with its owner. A temp ref is
 refused with the command that keeps it as a branch (`slicefs root set <store>
-<ref> kind branch`).
+<ref> kind branch`). `--commit <hash> --temp` is refused before any lock with
+`a temporary branch needs a store that this release can write`.
 
 A mount of a tag or a pin on a store that this release can write is also
 read-only, but it is not this mode. It takes the exclusive store lock and

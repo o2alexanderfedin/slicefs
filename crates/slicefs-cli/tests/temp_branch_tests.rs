@@ -1,6 +1,8 @@
 //! Tests of temporary branches (TMP-03 in 34-02): the promote command
 //! `root set <store> <temp> kind branch`, its refusals, and the keep of the
-//! head that the mount rescue made. The commands run through the real binary
+//! head that the mount rescue made. TMP-01 (34-06): `mount --commit <hash>
+//! --temp` mounts a commit writable through a new temp ref, and every bad
+//! hash or flag mix is refused with no ref record. The commands run through the real binary
 //! on a store that the library seeds and changes. A mount runs in the test
 //! process through `slicefs_cli::mount::start`: nothing is mounted on the
 //! host, and there are no sleeps.
@@ -14,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use metadata::registry::{RefEntry, RefId, RefKind};
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::filesystem::SliceFsFilesystem;
+use slicefs_cli::handlers;
 use slicefs_cli::mount::{start, StartArgs, Started};
+use slicefs_cli::roots::RootLock;
 use slicefs_cli::seed::run_seed;
 use slicefs_cli::content;
 use slicefs_traits::key::ObjectKey;
@@ -315,4 +319,236 @@ fn the_rescued_head_can_be_promoted_and_mounted() {
     assert_ne!(r, dev);
     unmount(started);
     assert_eq!(entry_of(&store, &r).kind, RefKind::Branch);
+}
+
+/// Create `name` in the root directory with `bytes`, through the request
+/// handlers (they log each request).
+fn write_file(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
+    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
+        _ => panic!("create {name}"),
+    };
+    assert!(matches!(handlers::handle_write(fs, fh, 0, bytes), handlers::WriteResult::Ok(_)), "write {name}");
+    assert!(matches!(handlers::handle_release(fs, ino, fh), handlers::EmptyResult::Ok), "release {name}");
+}
+
+/// True when the root directory of the mount shows `name`.
+fn sees(fs: &SliceFsFilesystem, name: &str) -> bool {
+    matches!(handlers::handle_lookup(fs, 1, name), handlers::EntryResult::Ok(..))
+}
+
+/// A crash: sync the write log, then stop with no `shutdown`.
+fn crash(started: Started) {
+    started.fs.meta().flush_wal().unwrap();
+    started.stop();
+}
+
+/// The start values of a temp mount of the commit `hash`.
+fn temp_args(hash: &str) -> StartArgs {
+    StartArgs { commit: Some(hash.to_owned()), temp: true, ..StartArgs::default() }
+}
+
+/// The error text of a `start` with `args` that must be refused.
+fn start_error(store: &Path, args: &StartArgs) -> String {
+    match start(store, args, None) {
+        Ok(started) => {
+            started.stop();
+            panic!("start {:?} must be refused", (&args.commit, args.temp, &args.root));
+        }
+        Err(e) => e.to_string(),
+    }
+}
+
+/// The refs of kind `temp` in the registry of `store`.
+fn temps_of(store: &Path) -> Vec<RefEntry> {
+    scan(store).registry.iter().filter(|e| e.kind == RefKind::Temp).cloned().collect()
+}
+
+/// TMP-01, tracer: `--commit H --temp` mounts the commit H writable through a
+/// new ref of kind `temp`: target and parent H, no end time, not the default.
+/// It owns the mount and its lock is held. The mount shows the tree of H (main
+/// moved on after H), and a write moves only the temp ref: H and main stay.
+#[test]
+fn temp_mount_writes_to_a_new_temp_branch() {
+    let (_dir, store) = seeded();
+    let start_head = head(&store);
+    let (main, h) = (start_head.owner, start_head.commit);
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    write_file(&started.fs, "new.txt", b"on main");
+    unmount(started);
+    let m = entry_of(&store, &main).target;
+    assert_ne!(m, h, "main moved on");
+
+    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let registry = started.fs.meta().registry();
+    let temps: Vec<RefEntry> = registry.iter().filter(|e| e.kind == RefKind::Temp).cloned().collect();
+    assert_eq!(temps.len(), 1, "one temp ref");
+    let t = temps[0].clone();
+    assert_eq!((t.target, t.parent), (h, Some(h)), "target and parent are the commit");
+    assert!(!t.props.contains_key("expires"), "no end time while it is mounted");
+    assert_ne!(registry.default_ref(), Some(t.id), "the temp ref is not the default");
+    assert_eq!(registry.default_ref(), Some(main));
+    assert_eq!(started.fs.meta().owner(), t.id, "the temp ref owns the mount");
+    assert!(RootLock::is_held(&store, &t.id), "the mount holds the lock of the temp ref");
+    assert!(sees(&started.fs, "a.txt"), "the tree of H");
+    assert!(!sees(&started.fs, "new.txt"), "not the tree of main");
+
+    write_file(&started.fs, "t.txt", b"on the temp branch");
+    assert!(started.fs.shutdown(), "the final commit must work");
+    let registry = started.fs.meta().registry();
+    let moved = registry.get(&t.id).expect("the temp ref is still there before stop").target;
+    assert_ne!(moved, h, "the commit moved the temp ref");
+    assert_eq!(file_in(&store, &moved, "t.txt").as_deref(), Some(&b"on the temp branch"[..]));
+    assert_eq!(file_in(&store, &h, "t.txt"), None, "the commit H did not change");
+    assert_eq!(registry.get(&main).unwrap().target, m, "main did not move");
+    started.stop();
+}
+
+/// The switch record comes before the first request of a temp mount: a crash
+/// leaves a log that the scan gives to the temp ref.
+#[test]
+fn a_temp_mount_writes_its_switch_first() {
+    let (_dir, store) = seeded();
+    let h = head(&store).commit;
+    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let t = started.fs.meta().owner();
+    write_file(&started.fs, "x.txt", b"written on the temp ref");
+    crash(started);
+
+    let state = scan(&store);
+    assert!(!state.log.is_empty(), "the crash left a log");
+    assert_eq!(state.head.unwrap().owner, t, "the log belongs to the temp ref");
+    assert_eq!(temps_of(&store).iter().map(|e| e.id).collect::<Vec<_>>(), vec![t]);
+}
+
+/// A temp mount of a head that no ref names: the rescue runs first, on the
+/// store without the new temp ref, so the head is kept by a temp ref with an
+/// end time, and the mount owns a second temp ref with none.
+#[test]
+fn a_temp_mount_of_a_detached_head_keeps_the_rescue_ref() {
+    let (_dir, store) = seeded();
+    let (_dev, c) = detach_head(&store);
+    let started = start(&store, &temp_args(&c.to_hex()), None).unwrap();
+    let t = started.fs.meta().owner();
+    let temps = temps_of(&store);
+    assert_eq!(temps.len(), 2, "the rescue ref and the temp ref of the mount");
+    let mine = temps.iter().find(|e| e.id == t).expect("the mount owns one of them");
+    assert!(!mine.props.contains_key("expires"), "the temp ref of the mount has no end time");
+    let rescue = temps.iter().find(|e| e.id != t).unwrap();
+    assert!(rescue.props.contains_key("expires"), "the rescue ref has an end time");
+    assert_eq!((mine.target, rescue.target), (c, c));
+    unmount(started);
+}
+
+/// The number of ref records (`RefPut` and `RefDel`) in all segments of `store`.
+fn ref_records(store: &Path) -> usize {
+    use metadata::segment::SegmentEntry;
+    common::segment_paths(store)
+        .iter()
+        .flat_map(|p| metadata::segment::SegmentReader::open(p).unwrap())
+        .filter(|e| matches!(e, SegmentEntry::RefPut(_) | SegmentEntry::RefDel(_)))
+        .count()
+}
+
+/// What a refused mount must not change: the registry (as its checkpoint
+/// bytes), the head, the number of ref records and the number of objects.
+fn state_of(store: &Path) -> (Vec<u8>, ObjectKey, usize, u64) {
+    let state = scan(store);
+    (state.registry.encode_checkpoint(), state.head.unwrap().commit, ref_records(store), content::open_read_only(store).unwrap().stats().objects)
+}
+
+/// T-34-15: a hash text that is not 66 hex digits, a key that is not a
+/// commit, a key of no object and each bad flag mix are refused, and no ref
+/// record is written. The text and flag refusals come before the store is
+/// read, so the segment listing stays too. The two that `put_ref` refuses
+/// say "not a commit" and name the key; the open before it can leave one new
+/// segment, which holds no record.
+#[test]
+fn temp_refusals_write_nothing() {
+    let (_dir, store) = seeded();
+    let h = head(&store).commit;
+    let tree = {
+        let cs = content::open_read_only(&store).unwrap();
+        metadata::commit::read_commit(&mut metadata::store_io::NodeReader(Arc::clone(&cs)), &h).unwrap().tree
+    };
+    let hex = h.to_hex();
+    let absent = format!("{}{}", &hex[..65], if hex.ends_with('0') { '1' } else { '0' });
+    assert!(ObjectKey::from_hex(&absent).is_some_and(|k| !content::open_read_only(&store).unwrap().contains(&content::to_id(&k))), "the absent key is not in the store");
+    let non_hex = format!("{}g{}", &hex[..10], &hex[11..]);
+
+    let listing = segment_listing(&store);
+    let state = state_of(&store);
+
+    // Refused before the store is read: the listing does not change either.
+    let mut cases: Vec<(StartArgs, &str)> = [&hex[..65], non_hex.as_str(), ""].iter().map(|t| (temp_args(t), "66 hex digits")).collect();
+    cases.push((StartArgs { commit: Some(hex.clone()), ..StartArgs::default() }, "--commit needs --temp"));
+    cases.push((StartArgs { temp: true, ..StartArgs::default() }, "--temp needs --commit"));
+    cases.push((StartArgs { root: Some("main".to_owned()), ..temp_args(&hex) }, "--commit and --root cannot be used together"));
+    for (args, want) in cases {
+        let err = start_error(&store, &args);
+        assert!(err.contains(want), "{:?}: {err}", args.commit);
+        assert_eq!(segment_listing(&store), listing, "{:?}", args.commit);
+        assert_eq!(state_of(&store), state, "{:?}", args.commit);
+        assert!(!store.join("mount.lock").exists(), "{:?}", args.commit);
+    }
+
+    // Refused by `put_ref`: the text says "not a commit" and names the key.
+    for key in [tree.to_hex(), absent] {
+        let err = start_error(&store, &temp_args(&key));
+        assert!(err.contains("not a commit") && err.contains(&key), "{key}: {err}");
+        assert_eq!(state_of(&store), state, "{key}");
+        assert!(temps_of(&store).is_empty(), "{key}: no temp ref");
+        assert!(!store.join("mount.lock").exists(), "{key}");
+        for p in common::segment_paths(&store).iter().filter(|p| !listing.iter().any(|(n, _)| p.file_name().unwrap().to_string_lossy() == n.as_str())) {
+            assert_eq!(metadata::segment::SegmentReader::open(p).unwrap().count(), 0, "{}", p.display());
+        }
+    }
+
+    // The store is as it was: a good temp mount starts.
+    let started = start(&store, &temp_args(&hex), None).unwrap();
+    assert_eq!(temps_of(&store).len(), 1);
+    unmount(started);
+}
+
+/// T-34-24 (coordinator option (b)): a store with no refs has no default
+/// branch for a temp mount to return to, so the mount is refused before any
+/// write, with the commands that make a branch.
+#[test]
+fn a_temp_mount_on_a_store_with_no_refs_is_refused() {
+    let (_dir, store) = seeded();
+    let out = root("delete", &store, &["main", "--force"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let h = head(&store);
+    assert_eq!(h.owner, RefId::NIL);
+    assert!(scan(&store).registry.is_empty(), "the store has no refs");
+    let listing = segment_listing(&store);
+    let registry = scan(&store).registry.encode_checkpoint();
+
+    let err = start_error(&store, &temp_args(&h.commit.to_hex()));
+    assert!(err.contains("has no refs") && err.contains("slicefs root create"), "{err}");
+    assert_eq!(segment_listing(&store), listing, "nothing was written");
+    assert_eq!(scan(&store).registry.encode_checkpoint(), registry);
+    let after = head(&store);
+    assert_eq!((after.owner, after.commit), (h.owner, h.commit), "the head did not change");
+    assert!(temps_of(&store).is_empty(), "no temp ref");
+    assert!(!store.join("mount.lock").exists());
+}
+
+/// A store with refs and no default branch refuses a temp mount with the text
+/// of `check_default`, before any write.
+#[test]
+fn a_temp_mount_needs_a_default_branch() {
+    let (_dir, store) = seeded();
+    let out = root("unset", &store, &["main", "default"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let h = head(&store).commit;
+    let listing = segment_listing(&store);
+    let state = state_of(&store);
+
+    let err = start_error(&store, &temp_args(&h.to_hex()));
+    assert!(err.contains("no default branch"), "{err}");
+    assert_eq!(state_of(&store), state);
+    assert_eq!(segment_listing(&store), listing, "nothing was written");
+    assert!(temps_of(&store).is_empty(), "no temp ref");
+    assert!(!store.join("mount.lock").exists());
 }

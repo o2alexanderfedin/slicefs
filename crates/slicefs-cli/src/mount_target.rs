@@ -309,6 +309,44 @@ pub(crate) fn rescue_detached_head(store: &Path, lock: &StoreLock, state: &Store
     Ok(Some(id))
 }
 
+/// Make the temporary branch of `mount --commit <hash> --temp` (TMP-01): a
+/// ref of kind `temp` at `commit`, with `parent` the same commit and no end
+/// time (the root lock of the mount protects it). Returns its ID. The caller
+/// scans again and then switches to it, so it owns the mount before the first
+/// request.
+///
+/// `put_ref` checks the target (protocol C): it must be a commit, and a
+/// commit that no ref names and that is not the head is verified whole. On a
+/// refusal no record is written, and the error of `put_ref` is returned as it
+/// is (its text says "not a commit" or "not whole" and names the hash).
+///
+/// Preconditions: the exclusive store lock `lock` is held and `state` is the
+/// scan made under it; the write log is empty; the call comes before the
+/// mount opens its own chunk store (`open_offline` opens another one) and
+/// before the online GC thread starts, so no GC runs during the check
+/// (research Pitfall 9). The safety of a commit that is not the head, for the
+/// whole mount: protocol C checks its closure before the ref is published,
+/// the temp ref then names it (later its own commits) in every registry
+/// capture of the online GC, and the old head stays held by its own ref or by
+/// the rescue ref ([`rescue_detached_head`]).
+///
+/// A crash after the put and before the switch leaves a temp ref with no
+/// owner and no end time; the sweep at the next mount handles it (research
+/// Pitfall 4).
+pub(crate) fn make_temp_ref(store: &Path, lock: &StoreLock, state: &StoreState, commit: ObjectKey, now: Now) -> Result<RefId, Box<dyn Error>> {
+    let id = RefId::new_v7(now.ms, crate::content::random_bytes::<10>()?);
+    let entry = RefEntry { id, kind: RefKind::Temp, target: commit, created_at: now.secs, parent: Some(commit), props: Default::default() };
+    let off = roots::open_offline(store, lock, state)?;
+    match off.meta.put_ref(entry) {
+        Ok(()) => off.abort()?,
+        Err(e) => {
+            let _ = off.abort();
+            return Err(e.into());
+        }
+    }
+    Ok(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
