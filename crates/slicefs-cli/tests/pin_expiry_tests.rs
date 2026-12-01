@@ -981,21 +981,7 @@ fn offline_gc_skips_the_pass_while_a_write_log_is_pending() {
     let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
     let id = ended.id;
     plant(&store, vec![ended]);
-    // A crash: a file was written, the write log has it, no commit followed.
-    {
-        use slicefs_cli::handlers;
-        let fs = open_fs(&store);
-        // Through the handlers, which log each request (the `test_*` calls do not).
-        let (ino, fh) = match handlers::handle_create(&fs, 1, "late.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
-            handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
-            _ => panic!("create late.txt"),
-        };
-        assert!(matches!(handlers::handle_write(&fs, fh, 0, b"not committed"), handlers::WriteResult::Ok(_)));
-        assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok));
-        fs.meta().flush_wal().unwrap();
-        std::mem::forget(fs); // a crash: no commit, no destroy
-    }
-    assert!(!metadata::segment::scan_store(&store.join("segments")).unwrap().log.is_empty(), "the log is pending");
+    leave_a_crash_log(&store);
     let listing = segment_listing(&store);
 
     let out = run(&["gc", store.to_str().unwrap()]);
@@ -1089,4 +1075,95 @@ fn put_with_bad_expires(store: &Path, mut entry: RefEntry) {
     w.write_entry(&SegmentEntry::RefPut(bytes)).unwrap();
     w.sync().unwrap();
     w.close().unwrap();
+}
+
+/// A crash: the file `late.txt` was written, the write log has it, no commit
+/// followed.
+fn leave_a_crash_log(store: &Path) {
+    use slicefs_cli::handlers;
+    let fs = open_fs(store);
+    // Through the handlers, which log each request (the `test_*` calls do not).
+    let (ino, fh) = match handlers::handle_create(&fs, 1, "late.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
+        _ => panic!("create late.txt"),
+    };
+    assert!(matches!(handlers::handle_write(&fs, fh, 0, b"not committed"), handlers::WriteResult::Ok(_)));
+    assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok));
+    fs.meta().flush_wal().unwrap();
+    std::mem::forget(fs); // a crash: no commit, no destroy
+    assert!(!metadata::segment::scan_store(&store.join("segments")).unwrap().log.is_empty(), "the log is pending");
+}
+
+// ── Test gaps of the review (IN-11 a, b) ─────────────────────────────────────
+
+/// IN-11 (b): a root command on a store with a pending write log runs the
+/// pass. The removal is a synced record beside the log: nothing is
+/// committed, no old segment goes, and the removal stays through the replay
+/// and the commit of the next mount.
+#[test]
+fn a_command_removes_an_ended_pin_beside_a_pending_log() {
+    let (_dir, store, _) = seeded();
+    let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
+    let id = ended.id;
+    plant(&store, vec![ended]);
+    leave_a_crash_log(&store);
+    let old = common::segment_paths(&store);
+
+    let out = root("create", &store, &["--name", "new"]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains(&format!("removed expired ref {id}")), "{err}");
+    let new_id = printed_id(&out);
+    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    assert!(state.registry.get(&id).is_none(), "the pin is gone in the scan");
+    assert!(state.registry.get(&new_id).is_some());
+    assert!(!state.log.is_empty(), "the log is still there: no commit");
+    for p in &old {
+        assert!(p.exists(), "{} was deleted by an offline command", p.display());
+    }
+
+    let started = start(&store, &StartArgs::default(), None).expect("the mount starts");
+    assert!(common::dump(&started.fs).contains_key("/late.txt"), "the write was lost");
+    assert!(started.fs.meta().registry().get(&id).is_none(), "the removal was lost in the replay");
+    started.stop();
+    let reg = registry_of(&store);
+    assert!(reg.get(&id).is_none() && reg.get(&new_id).is_some(), "the commit of the mount kept the removal and the branch");
+}
+
+/// IN-11 (a): protocol C offline. A GC that roots only the head and reads the
+/// commit object of an old state keeps that object and frees the rest of the
+/// state. `pin add <old hash>` then finds a commit that is not whole: exit 1,
+/// the text "is not whole in the store", and no change.
+#[test]
+fn pin_add_refuses_a_commit_that_is_not_whole() {
+    use std::sync::atomic::AtomicBool;
+    let (_dir, store, _) = seeded();
+    let old = head(&store).commit;
+    move_on(&store);
+    let a_objects = objects_of(&store, &old, "a.bin");
+    {
+        let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+        let mut io = content::store_io(&store).unwrap();
+        let cs = Arc::clone(io.store());
+        let boundary = cs.gc_begin_full().unwrap();
+        let roots = state.gc_roots(&mut io).unwrap();
+        for o in chunk_store::file::file_objects(&cs, content::to_id(&old)).unwrap() {
+            cs.read(&o).unwrap();
+        }
+        let live = metadata::gc::live_objects_exact(&cs, &roots.meta_roots, &roots.file_roots, &AtomicBool::new(false)).unwrap().unwrap();
+        cs.gc_finish_full(live, boundary).unwrap();
+        drop(io);
+        cs.close().unwrap();
+    }
+    {
+        let cs = content::open_read_only(&store).unwrap();
+        assert!(metadata::commit::read_commit(&mut metadata::store_io::NodeReader(Arc::clone(&cs)), &old).is_ok(), "the commit object is there");
+        assert!(a_objects.iter().any(|o| !cs.contains(o)), "an object of a.bin was freed");
+    }
+    let state = state_of(&store);
+
+    let hex = old.to_hex();
+    let err = failed(&pin("add", &store, &[&hex, "--name", "late"]), 1);
+    assert!(err.contains("is not whole in the store") && err.contains("(late)") && err.contains(&hex), "{err}");
+    assert_eq!(state_of(&store), state, "a refusal changes nothing");
 }
