@@ -158,7 +158,8 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   design only
   ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
 - A temporary branch that a mount left (the mount did not end cleanly)
-  ends 24 h after the start of the next writable mount. There is no option
+  ends 24 h after the start of the next writable mount whose clock is not
+  behind the newest time that the store has seen. There is no option
   to change that time. See [docs/user/roots.md](roots.md).
 
 The other limits (inode numbers, metadata entries, store header, tree

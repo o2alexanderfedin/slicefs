@@ -101,7 +101,11 @@ owner is NIL, the registry is not empty and no ref has the head commit as its
 target), `rescue_detached_head` first keeps it as a temp ref with an end time of
 24 hours. It runs after the check of the log and before the switch, and the
 switch record holds the registry with the new ref. A store with no refs gets no
-such ref.
+such ref. When the clock is behind the high-water time of the registry (the
+same test as the expiry pass), the rescue ref gets no `expires`: an end time
+from that clock can already be over when the clock is correct again. The ref is
+not the owner after the switch and no process holds its lock, so the sweep of a
+later start with a clock that is not behind gives it its end time (step 9).
 
 `mount --commit <hash> --temp` (TMP-01) opens a new temp ref. `make_temp_ref`
 makes it after the rescue and before the switch: one `put_ref` (protocol C
@@ -172,7 +176,14 @@ the mount chooses its ref. The steps of `start`, in order:
    temp ref of a crashed mount gets its end time after step 2 committed its
    log onto it. The end time is not set when the temp ref is made: a mount
    that runs longer than 24 h and then crashes would find that time over, and
-   the pass would remove the ref with its committed writes.
+   the pass would remove the ref with its committed writes. When the pass
+   reports `clock_behind`, the sweep does not run: an end time from a clock
+   that is behind can already be over when the clock is correct again (for
+   example a device with no RTC that mounts before NTP sets its clock). The
+   refs keep no `expires`, and the sweep of a later start with a clock that is
+   not behind gives the full 24 h. `max(now, high_water)` is not a correct
+   base: the high-water time is the last time the store was used, not the real
+   time.
 
 A crash at each step leaves a store that the next start handles. Before step 2
 ends, the log is intact and the next start replays it again. After the commit of
@@ -190,7 +201,9 @@ and `a_tag_mount_replays_a_crash_log_first`. The temp cases are in
 `a_temp_mount_of_a_detached_head_keeps_the_rescue_ref`. The sweep cases are
 `crashed_temp_is_replayed_then_gets_a_ttl`, `orphan_temp_gets_a_ttl`,
 `the_sweep_leaves_held_and_timed_refs`, `ended_temp_is_reaped_unless_held` and
-`a_crashed_temp_can_be_promoted_before_the_next_mount`.
+`a_crashed_temp_can_be_promoted_before_the_next_mount`. The cases of a clock
+that is behind are `a_clock_behind_gives_no_end_time_to_a_left_temp_ref` and
+`a_clock_behind_gives_the_rescue_ref_no_end_time`.
 
 ## fsync and group sync
 

@@ -805,3 +805,64 @@ fn a_crashed_temp_can_be_promoted_before_the_next_mount() {
     assert_eq!(file_in(&store, &e.target, "t.txt").as_deref(), Some(&b"before the crash"[..]));
     unmount(started);
 }
+
+/// Raise the high-water time of `store` to `t` with an expiry pass at `t`,
+/// and commit it. A command with the real clock then has a clock that is
+/// behind.
+fn raise_high_water(store: &Path, t: u64) {
+    let fs = open_fs(store);
+    slicefs_cli::expiry::run_pass(fs.meta(), store, t).unwrap();
+    fs.meta().commit().unwrap();
+    fs.meta().shutdown_wal().unwrap();
+    fs.content().close().unwrap();
+    assert!(scan(store).registry.high_water() >= t, "the high-water time is durable");
+}
+
+/// An expiry pass at `t`, as a later command with a clock at `t` runs it.
+/// Asserts that the pass keeps the ref `id`.
+fn assert_a_pass_keeps(store: &Path, t: u64, id: &RefId) {
+    let fs = open_fs(store);
+    let report = slicefs_cli::expiry::run_pass(fs.meta(), store, t).unwrap();
+    assert!(!report.clock_behind, "the clock of this pass is not behind");
+    assert!(!report.removed.contains(id), "the pass at {t} removed {id}");
+    fs.meta().commit().unwrap();
+    fs.meta().shutdown_wal().unwrap();
+    fs.content().close().unwrap();
+    assert!(scan(store).registry.get(id).is_some(), "the ref {id} stays");
+}
+
+/// CR-01: a writable mount whose clock is behind the high-water time gives no
+/// end time to a temp ref that a mount left. An end time from that clock
+/// could already be over when the clock is correct again, and the first pass
+/// would then remove the ref at once.
+#[test]
+fn a_clock_behind_gives_no_end_time_to_a_left_temp_ref() {
+    let (_dir, store) = seeded();
+    let o = ref_at(&store, RefKind::Temp, "o", 6, None);
+    let id = o.id;
+    plant(&store, vec![o]);
+    let later = now_secs() + 3 * 86_400;
+    raise_high_water(&store, later);
+
+    unmount(start(&store, &StartArgs::default(), None).unwrap());
+    assert_eq!(entry_of(&store, &id).expires_at(), None, "a clock that is behind gives no end time");
+    assert_a_pass_keeps(&store, later + 1, &id);
+}
+
+/// CR-01 for the WR-02 rescue: a writable mount whose clock is behind the
+/// high-water time keeps a head that no ref names as a temp ref with no end
+/// time.
+#[test]
+fn a_clock_behind_gives_the_rescue_ref_no_end_time() {
+    let (_dir, store) = seeded();
+    let later = now_secs() + 3 * 86_400;
+    raise_high_water(&store, later);
+    let (_dev, c) = detach_head(&store);
+
+    unmount(start(&store, &StartArgs::default(), None).unwrap());
+    let temps = temps_of(&store);
+    assert_eq!(temps.len(), 1, "the mount kept the head as one temp ref");
+    assert_eq!(temps[0].target, c);
+    assert_eq!(temps[0].expires_at(), None, "a clock that is behind gives no end time");
+    assert_a_pass_keeps(&store, later + 1, &temps[0].id);
+}

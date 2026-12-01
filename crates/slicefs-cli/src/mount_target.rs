@@ -269,12 +269,16 @@ pub(crate) fn switch_head(
 }
 
 /// The note on stderr that tells where the rescue kept a head: the commit,
-/// the ref, the end time (`ends`, Unix seconds) and the command that keeps it.
-pub(crate) fn rescue_note(store: &Path, id: &RefId, commit: &ObjectKey, ends: u64) -> String {
+/// the ref, the end time (`ends`, Unix seconds; `None` when the clock is
+/// behind, see [`rescue_detached_head`]) and the command that keeps it.
+pub(crate) fn rescue_note(store: &Path, id: &RefId, commit: &ObjectKey, ends: Option<u64>) -> String {
+    let until = match ends {
+        Some(ends) => format!("until {}", roots::utc(ends)),
+        None => "with no end time, because the clock is behind; the next writable mount with a clock that is not behind gives it an end time 24 h after its start".to_owned(),
+    };
     format!(
-        "note: the head commit {} was named by no ref; it is kept as temporary branch {id} until {}; keep it with: slicefs root set {} {id} kind branch",
+        "note: the head commit {} was named by no ref; it is kept as temporary branch {id} {until}; keep it with: slicefs root set {} {id} kind branch",
         commit.to_hex(),
-        roots::utc(ends),
         store.display()
     )
 }
@@ -283,6 +287,13 @@ pub(crate) fn rescue_note(store: &Path, id: &RefId, commit: &ObjectKey, ends: u6
 /// branch at the head commit, with `parent` the same commit and an end time
 /// of `now` + [`TEMP_TTL_SECS`]. Returns its ID, or `None` when the head needs
 /// no rescue. It prints the note on stderr.
+///
+/// When `now` is lower than the high-water time of the registry (the clock is
+/// behind, the same test as the expiry pass), the ref gets no end time
+/// (CR-01): an end time from that clock can already be over when the clock is
+/// correct again. The ref is not the owner after the switch and no process
+/// holds its lock, so the sweep of a later start with a clock that is not
+/// behind ([`sweep_temp_refs`]) gives it one.
 ///
 /// The rule: the registry is not empty, the head owner is NIL, and no ref has
 /// the head commit as its target. A store with no refs gets no rescue ref: a
@@ -302,7 +313,7 @@ pub(crate) fn rescue_detached_head(store: &Path, lock: &StoreLock, state: &Store
     if state.registry.is_empty() || head.owner != RefId::NIL || state.registry.iter().any(|e| e.target == head.commit) {
         return Ok(None);
     }
-    let ends = now.secs + TEMP_TTL_SECS;
+    let ends = (now.secs >= state.registry.high_water()).then(|| now.secs + TEMP_TTL_SECS);
     let id = RefId::new_v7(now.ms, crate::content::random_bytes::<10>()?);
     let entry = RefEntry {
         id,
@@ -310,7 +321,7 @@ pub(crate) fn rescue_detached_head(store: &Path, lock: &StoreLock, state: &Store
         target: head.commit,
         created_at: now.secs,
         parent: Some(head.commit),
-        props: [(PROP_EXPIRES.to_owned(), ends.to_string())].into_iter().collect(),
+        props: ends.map(|ends| (PROP_EXPIRES.to_owned(), ends.to_string())).into_iter().collect(),
     };
     let off = roots::open_offline(store, lock, state)?;
     match off.meta.put_ref(entry) {
@@ -484,17 +495,25 @@ mod tests {
     use super::*;
 
     /// The note names the commit (66 hex characters), the ID, the end time in
-    /// UTC and the command that keeps the branch.
+    /// UTC and the command that keeps the branch. With no end time (the clock
+    /// is behind), it tells which mount gives one.
     #[test]
     fn rescue_note_text() {
         let commit = ObjectKey([0xab; 33]);
         let id = RefId::new_v7(1_700_000_000_000, [7; 10]);
-        let note = rescue_note(Path::new("/s/store"), &id, &commit, 1_700_086_400);
+        let note = rescue_note(Path::new("/s/store"), &id, &commit, Some(1_700_086_400));
         assert_eq!(commit.to_hex().len(), 66);
         assert_eq!(
             note,
             format!(
                 "note: the head commit {} was named by no ref; it is kept as temporary branch {id} until 2023-11-15T22:13:20Z; keep it with: slicefs root set /s/store {id} kind branch",
+                "ab".repeat(33)
+            )
+        );
+        assert_eq!(
+            rescue_note(Path::new("/s/store"), &id, &commit, None),
+            format!(
+                "note: the head commit {} was named by no ref; it is kept as temporary branch {id} with no end time, because the clock is behind; the next writable mount with a clock that is not behind gives it an end time 24 h after its start; keep it with: slicefs root set /s/store {id} kind branch",
                 "ab".repeat(33)
             )
         );

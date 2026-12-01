@@ -910,10 +910,15 @@ pub fn start(
         // is the owner, so it is skipped; each removal is one synced record,
         // and the next commit folds them. Then the sweep (TMP-02), with the
         // same time: each temp ref that no mount owns and that has no end time
-        // gets one, 24 h from now.
+        // gets one, 24 h from now. Not when the clock is behind the high-water
+        // time (CR-01): an end time from that clock can already be over when
+        // the clock is correct again. The refs keep no end time until a start
+        // with a clock that is not behind.
         let now = crate::roots::Now::read().secs;
-        crate::expiry::run_pass(fs.meta(), store_path, now).map_err(|e| format!("expiry at mount start failed: {e}"))?;
-        crate::mount_target::sweep_temp_refs(fs.meta(), store_path, now).map_err(|e| format!("the end time of a temporary branch at mount start failed: {e}"))?;
+        let pass = crate::expiry::run_pass(fs.meta(), store_path, now).map_err(|e| format!("expiry at mount start failed: {e}"))?;
+        if !pass.clock_behind {
+            crate::mount_target::sweep_temp_refs(fs.meta(), store_path, now).map_err(|e| format!("the end time of a temporary branch at mount start failed: {e}"))?;
+        }
     }
     let fs = Arc::new(fs);
 
