@@ -23,16 +23,12 @@ This page describes the `root` commands and the `pin` commands. A command that
 changes the store, a mount start and an offline `slicefs gc` also remove the
 refs that have reached their end time (see the section on expiry).
 
-## Mount a branch: `slicefs mount --root <ref>`
+## Mount a ref: `slicefs mount --root <ref>`
 
-`slicefs mount <mountpoint> --store <store> --root <ref>` mounts one branch of
-the store. The mount is writable. `<ref>` is a full ID, a name or an ID prefix
-(see the section on the `<ref>` argument). In this release only a branch can be
-mounted. A tag or a pin is refused:
-
-```
-cannot mount v1: ref <id> "v1" is a tag; this command does not take that kind
-```
+`slicefs mount <mountpoint> --store <store> --root <ref>` mounts one ref of
+the store. `<ref>` is a full ID, a name or an ID prefix (see the section on the
+`<ref>` argument). A branch mounts writable. A tag or a pin mounts read-only
+(see the section on a tag or a pin mount). A mount has no `--read-only` flag.
 
 A temp ref is refused with the command that keeps it as a branch (see the
 section `Keep a temporary branch`). After that command, `--root` mounts it:
@@ -45,7 +41,7 @@ A name or an ID that no ref has is refused in the same way, with the text
 `cannot mount <selector>: no ref matches "<selector>"`. A name that two refs
 share is refused with the text `cannot mount <selector>: "<selector>" is
 ambiguous; it matches:`, and one line for each candidate (see the section on the
-`<ref>` argument). Use the ID of the branch to mount it. A refused mount writes
+`<ref>` argument). Use the ID of the ref to mount it. A refused mount writes
 nothing. One case is the exception: a write log that a crash left is replayed
 first (see the section on the write log of a mount), also when the mount is
 refused after that.
@@ -58,10 +54,12 @@ At the start, the mount prints one line:
 
 ```
 Ref: <id> (<name>), branch, writable.
+Ref: <id> (<name>), tag, read-only.
 ```
 
-`<name>` is `-` when the ref has no name. A store that has no refs prints no
-such line.
+The first line is for a branch, the second for a tag. A pin has `pin` in its
+place. `<name>` is `-` when the ref has no name. A store that has no refs prints
+no such line.
 
 A store has one mount at a time, also for two different refs. A second mount of
 the same store is refused with this message:
@@ -71,12 +69,39 @@ the same store is refused with this message:
 ```
 
 A store that this release can only read (an unknown `ro_compat` feature flag)
-is mounted read-only, and it opens the head of the store. `--root` is refused
-for such a store:
+is mounted read-only. `--root` mounts the commit of any branch, tag or pin of
+such a store, read-only, and its line is `Ref: <id> (<name>), branch,
+read-only.` (or `tag`, or `pin`). Without `--root`, the mount opens the default
+branch. A temp ref is refused as above. This release cannot replay a write log,
+so a store of this kind that has a write log with records, or a `mount.lock`,
+is refused whichever ref `--root` names. `--hash` is refused for it too.
 
-```
-<store> can only be mounted read-only (feature <name> needs SliceFS <release> or later to write), so --root cannot name the ref to mount. Mount it with SliceFS <release> or later.
-```
+### A tag or a pin mount
+
+A tag or a pin names a commit that must not change, so its mount is read-only:
+
+- The mount shows the tree of the commit that the ref names, not the tree of
+  the head.
+- The mount has the `RO` option, and each request that changes the store gets
+  `EROFS` from the daemon.
+- The mount makes no write log and no switch record, and it never commits. It
+  starts no flusher, no online GC and no commit timer, and it runs no expiry
+  pass. It opens the chunk store read-only and prints `Chunk store: read-only.`
+  No segment file changes, and the head stays with the ref that owned it. So a
+  tag or a pin mount makes no temporary branch for a head that no ref names
+  (see the section on a head that no ref names).
+- The mount holds the store lock (exclusive) and `mount.lock`, as a writable
+  mount does, until it ends. A store has one mount at a time.
+- The mount takes the lock of the ref (shared) only when the file
+  `roots/<id>.lock` exists. It does not make the file.
+- If a crash left a write log, the mount first replays it onto the ref that
+  owns it and commits it, as every mount does (see the section on the write log
+  of a mount). So the start of a tag or pin mount can move the target of that
+  ref. The mount then opens the tag. It is never refused for a write log.
+- `--hash` is recorded as for a writable mount.
+
+To change the state that a tag names, make a branch at it with `slicefs root
+clone <store> <tag> --name <name>`, and mount the branch.
 
 ### The write log of a mount
 
@@ -180,12 +205,13 @@ lock of the ref that it mounts for its whole life, and a crash frees it with
 the process. A mount that is refused because another process holds the lock
 stops with `ref <id> is mounted by another process; unmount it first`.
 
-A read-only mount writes nothing, so it does not make the lock file. It takes
+A read-only mount does not make the lock file. It takes
 the lock (shared) only when the file `roots/<id>.lock` exists and can be
 opened. When the file does not exist, `root list` shows a read-only mount as
-not `mounted` (`"mounted": false` in the JSON). The shared store lock that the
-read-only mount holds still stops every command that changes the store,
-so no delete and no expiry can run while the mount runs.
+not `mounted` (`"mounted": false` in the JSON). The store lock that the
+read-only mount holds (shared for a store that this release can only read,
+exclusive for a tag or a pin mount) still stops every command that changes
+the store, so no delete and no expiry can run while the mount runs.
 
 A change in a read-only mount fails with `EROFS` (read-only file system).
 
@@ -309,7 +335,7 @@ An error makes no change to the ref (see [What a refused command writes](#what-a
 
 A temp ref ends after its end time: the expiry pass removes it, and the next GC
 frees the data that only it holds. A mount makes such a ref when it keeps a head
-that no ref names (see the section on a mount of a branch). To keep it, run:
+that no ref names (see the section on a mount of a ref). To keep it, run:
 
 ```
 slicefs root set <store> <ref> kind branch
@@ -758,7 +784,7 @@ note: removed expired ref <id> (<name>)
 ### At mount start and in `gc`
 
 A writable mount runs the pass at its start, after it has replayed the write
-log. A read-only mount writes nothing, so it does not run the pass. The mount
+log. A read-only mount does not run the pass. The mount
 holds the lock of its own ref, and the pass skips that ref.
 
 An offline `slicefs gc` runs the pass after it has the store lock and before

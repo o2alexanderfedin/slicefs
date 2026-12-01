@@ -222,9 +222,11 @@ The SliceFS classes use the same meanings. The differences:
   name the flag and the release. ext4 has only bit numbers.
 - SliceFS also has a format number, for a change of the header layout
   itself.
-- A read-only mount of SliceFS never replays the write log. If the store
-  has a write log to replay, or a `mount.lock`, the read-only mount is
-  refused (M7, M8).
+- A read-only mount of a store with an unknown ro_compat flag never replays
+  the write log. If the store has a write log to replay, or a `mount.lock`,
+  that mount is refused (M7, M8). A store that this release can write has no
+  such limit: its mount replays the log first, also a mount of a tag or a pin
+  (see the end of the read-only mode section).
 
 ## Flag list
 
@@ -272,7 +274,9 @@ A mount of a store with an unknown ro_compat flag is read-only:
 - It does no write-log replay, and it starts no flusher, no online GC, no
   segment GC and no commit timer.
 - It does no commit at unmount.
-- It prints M6 on stdout. In place of the chunk store line of a
+- It prints M6 on stdout, then the line `Ref: <id> (<name>), <kind>,
+  read-only.` for the ref that it opens (no such line for a store with no
+  refs). In place of the chunk store line of a
   read-write mount, it prints `Chunk store: read-only.` (it runs no GC and
   does no hole punch probe). The `Workers`, `Allocator`, `Compression of
   new data` and `SliceFS mounted at` lines are as for every mount. There
@@ -368,8 +372,23 @@ refuses), also a read-write mount, `seed` and a header rewrite. In this
 release, `gc`, `seed`, `rehash` and a
 read-write mount take it.
 
-This mode is only for an unknown ro_compat flag. No other mount is
-read-only; a mount of a tag comes in a later phase.
+The checks above are the same with `--root <ref>`. The mount then opens the
+commit of that ref (a branch, a tag or a pin) read-only, from the tree of that
+commit and not from the head. Without `--root` it opens the default branch. It
+writes no switch record, so the head stays with its owner. A temp ref is
+refused with the command that keeps it as a branch (`slicefs root set <store>
+<ref> kind branch`).
+
+A mount of a tag or a pin on a store that this release can write is also
+read-only, but it is not this mode. It takes the exclusive store lock and
+`mount.lock`, as a writable mount does, and it holds both until it ends. It
+replays a write log that a crash left onto the ref that owns the log, and
+commits it, so the log is empty before the mount opens the tag. It never
+refuses a store for a write log. Then it opens the chunk store read-only and
+loads the tree of the commit of the tag or the pin. It writes no switch record
+and no write log, runs no commit, and starts no flusher, no online GC, no
+commit timer and no expiry pass. It takes the lock of the ref (`roots/<id>.lock`)
+shared, and only when that file exists.
 
 ## Messages
 
@@ -397,7 +416,6 @@ read-only; a mount of a tag comes in a later phase.
 | M18 | `seed` with `--boundary-salt` on an existing store whose salt differs (also a store with no salt, and always for `random`). Nothing in the store changes. | `{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.` |
 | M19 | A mount (writable or read-only) of a store with a format 9 header whose root record fields are not prolly trees (an interim build with flat maps wrote format 8, so its store gets M2 first). Nothing in the store changes (a mount with `--hash` records that hash in FORMAT before the store loads, as for any store). | `{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
 | M20 | `seed` into a directory whose `segments/` already holds a segment file (an existing store). The salt and profile checks (M18, M16) come first. Nothing in the store changes. | `{store} already holds a store (segments/ has data). seed makes a new store only: seed into a new directory.` |
-| M21 | A read-only mount with the option --root (a read-only mount opens the head of the store only). | `{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so --root cannot name the ref to mount. Mount it with SliceFS {release} or later.` |
 
 The values in the texts:
 
