@@ -64,6 +64,16 @@ pub struct PassReport {
 pub fn run_pass(meta: &DictMetadataStore, store: &Path, now: u64) -> Result<PassReport, Box<dyn Error>> {
     let registry = meta.registry();
     let mut report = PassReport::default();
+    // A stored `expires` value that is not decimal seconds (a write of one
+    // is refused, so only a damaged or hand-made record has it): the ref
+    // never ends, and the user is told how to repair it.
+    for e in registry.iter().filter(|e| e.has_bad_expires()) {
+        let name = e.props.get("name").map_or_else(|| "-".to_owned(), |n| printable(n));
+        eprintln!(
+            "note: ref {} ({name}) has a bad expires value; it never ends; remove the value with: root unset <store> {} expires",
+            e.id, e.id
+        );
+    }
     if now < registry.high_water() {
         eprintln!(
             "note: expiry skipped: the clock ({}) is behind the newest time this store has seen ({}); ended refs stay until the clock passes it",

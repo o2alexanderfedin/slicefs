@@ -342,7 +342,8 @@ impl RefEntry {
     /// The time the ref ends, in Unix seconds: the reserved `expires`
     /// property, in decimal digits. A value that is not decimal digits (or
     /// does not fit) is `None`, which means the ref never expires: the
-    /// safe side.
+    /// safe side. `validate` refuses such a value on every write, but
+    /// `decode` takes it (see [`RefEntry::has_bad_expires`]).
     pub fn expires_at(&self) -> Option<u64> {
         let v = self.props.get(PROP_EXPIRES)?;
         if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
@@ -351,9 +352,29 @@ impl RefEntry {
         v.parse().ok()
     }
 
-    /// Check the limits that `decode` enforces, so a caller can refuse an
-    /// entry that the checkpoint could not hold.
+    /// True when the ref has an `expires` property that is not an end time
+    /// (`expires_at` is `None`). A write of such a value is refused, so only a
+    /// record that was written in another way holds one. The ref never ends.
+    pub fn has_bad_expires(&self) -> bool {
+        self.props.contains_key(PROP_EXPIRES) && self.expires_at().is_none()
+    }
+
+    /// Check every rule of a ref that is written: the limits of
+    /// [`RefEntry::decode`] and a decimal `expires` value. `put_ref` and the
+    /// commands call it, so a bad `expires` value is refused on write.
     pub fn validate(&self) -> Result<(), RegistryError> {
+        self.validate_layout()?;
+        if self.has_bad_expires() {
+            return bad("the expires property must be decimal Unix seconds");
+        }
+        Ok(())
+    }
+
+    /// Check the limits that `decode` enforces, so a caller can refuse an
+    /// entry that the checkpoint could not hold. A bad `expires` value is not
+    /// checked here: a stored bad value must never stop the store from
+    /// loading, and it means "no end time".
+    fn validate_layout(&self) -> Result<(), RegistryError> {
         if self.props.len() > MAX_PROPS {
             return bad("too many properties");
         }
@@ -373,11 +394,6 @@ impl RefEntry {
                 return bad("the default property must be 1");
             }
         }
-        if let Some(v) = self.props.get(PROP_EXPIRES)
-            && (v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) || v.parse::<u64>().is_err())
-        {
-            return bad("the expires property must be decimal Unix seconds");
-        }
         Ok(())
     }
 
@@ -387,10 +403,11 @@ impl RefEntry {
         MIN_ENTRY + parent + self.props.iter().map(|(k, v)| 1 + k.len() + 2 + v.len()).sum::<usize>()
     }
 
-    /// The canonical bytes. An entry that fails `validate` encodes to bytes
-    /// that `decode` refuses.
+    /// The canonical bytes. An entry that breaks a limit of `decode` encodes
+    /// to bytes that `decode` refuses. An entry with a bad `expires` value
+    /// (one that a store loaded) encodes and decodes as it is.
     pub fn encode(&self) -> Vec<u8> {
-        debug_assert!(self.validate().is_ok());
+        debug_assert!(self.validate_layout().is_ok());
         let mut out = Vec::with_capacity(MIN_ENTRY + KEY_BYTES);
         out.extend_from_slice(self.id.as_bytes());
         out.push(self.kind as u8);
@@ -451,7 +468,7 @@ impl RefEntry {
             return bad("trailing bytes in a ref entry");
         }
         let entry = RefEntry { id, kind, target, created_at, parent, props };
-        entry.validate()?;
+        entry.validate_layout()?;
         Ok(entry)
     }
 }
@@ -1511,8 +1528,27 @@ mod tests {
         assert!(RefEntry::decode(&raw(1, 0, &[(b"default", b"1")], 1)).is_err(), "default on a tag");
         assert!(RefEntry::decode(&raw(0, 0, &[(b"default", b"0")], 1)).is_err(), "default 0");
         assert!(RefEntry::decode(&raw(0, 0, &[(b"default", b"1")], 1)).is_ok());
-        assert!(RefEntry::decode(&raw(2, 0, &[(b"expires", b"abc")], 1)).is_err(), "expires abc");
         assert!(RefEntry::decode(&raw(2, 0, &[(b"expires", b"1700000000")], 1)).is_ok());
+    }
+
+    /// A bad stored `expires` value never stops a load: decode takes it, it
+    /// means no end time, and the entry encodes again (a commit writes it in
+    /// the checkpoint). A write of such a value is still refused (`validate`).
+    #[test]
+    fn a_bad_stored_expires_loads_and_never_ends() {
+        for bad in [&b"abc"[..], b"", b"-5", b"1e9", b"99999999999999999999999"] {
+            let e = RefEntry::decode(&raw(2, 0, &[(b"expires", bad)], 1)).unwrap_or_else(|err| panic!("expires {bad:?}: {err}"));
+            assert_eq!(e.expires_at(), None, "expires {bad:?}");
+            assert!(e.has_bad_expires(), "expires {bad:?}");
+            assert!(e.validate().is_err(), "a write of expires {bad:?} is refused");
+            assert_eq!(RefEntry::decode(&e.encode()).unwrap(), e);
+            let mut r = Registry::new();
+            r.apply_put(e.clone());
+            assert_eq!(Registry::decode_checkpoint(&r.encode_checkpoint()).unwrap(), r, "expires {bad:?}");
+        }
+        let good = RefEntry::decode(&raw(2, 0, &[(b"expires", b"1700000000")], 1)).unwrap();
+        assert!(!good.has_bad_expires());
+        assert!(!entry(1, RefKind::Pin, false, 0).has_bad_expires(), "no expires");
     }
 
     #[test]

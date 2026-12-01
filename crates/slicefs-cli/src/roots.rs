@@ -251,11 +251,18 @@ pub(crate) fn print_refs(store: &Path, registry: &Registry, keep: impl Fn(&RefEn
         if mounted {
             flags.push("mounted");
         }
-        // `name`, `default` and `expires` have their own columns (NAME, FLAGS, EXPIRES).
+        // `name`, `default` and `expires` have their own columns (NAME, FLAGS,
+        // EXPIRES). A bad `expires` value is no time, so EXPIRES shows `-`
+        // and PROPS shows the value.
+        let bad_expires = e.has_bad_expires();
         let props: Vec<String> = e
             .props
             .iter()
-            .filter(|(k, _)| !matches!(k.as_str(), "name" | PROP_DEFAULT | PROP_EXPIRES))
+            .filter(|(k, _)| match k.as_str() {
+                "name" | PROP_DEFAULT => false,
+                PROP_EXPIRES => bad_expires,
+                _ => true,
+            })
             .map(|(k, v)| format!("{}={}", printable(k), printable(v)))
             .collect();
         let dash = |s: String| if s.is_empty() { "-".to_owned() } else { s };
@@ -703,6 +710,14 @@ fn run_delete(store: &Path, sel: &str, force: bool, gc: bool, json: bool) -> Res
             // the lock itself, so a mount that starts now is still refused.
             if RootLock::is_held(store, &id) {
                 return Err(format!("ref {id} is mounted; unmount it first").into());
+            }
+            // The delete of the default writes the ref without `default`
+            // first: check that write here, before anything is written (a
+            // stored bad `expires` value makes it fail).
+            if is_default {
+                let mut cleared = entry.clone();
+                cleared.props.remove(PROP_DEFAULT);
+                cleared.validate().map_err(|e| format!("ref {id}: the change is refused: {e}"))?;
             }
             Ok(DeletePlan { entry, is_default, is_owner })
         },

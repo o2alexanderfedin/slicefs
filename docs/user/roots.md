@@ -45,7 +45,7 @@ The text output has one line for each ref, with these columns:
 | `CREATED` | The creation time, in UTC |
 | `EXPIRES` | The expiry time, in UTC, or `-` |
 | `FLAGS` | `default` for the default branch; `mounted` when a mount holds the lock of the ref |
-| `PROPS` | The properties other than `name`, `default` and `expires`, as `key=value` |
+| `PROPS` | The properties other than `name`, `default` and `expires`, as `key=value`. A bad `expires` value shows here (see the section on expiry). |
 
 Control characters in names and properties are escaped.
 
@@ -600,8 +600,28 @@ command that changes the store tries the pass again.
 
 A command reads the clock once. It uses that one time as the time of the pass
 and as the time of its own work, for example the creation time of a new ref.
-A ref has ended when its end time is equal to that time or lower. A ref
-whose `expires` value is not a decimal number never ends.
+A ref has ended when its end time is equal to that time or lower.
+
+### A bad `expires` value
+
+A command never writes an `expires` value that is not decimal Unix seconds:
+`root set` refuses the key, and `pin add --ttl` writes the number itself. A
+damaged record or a record made by another program can still hold a bad
+value. Such a value never stops the store from loading. The ref with it never
+ends. `root list` and `pin list` show `-` in the column `EXPIRES` and the
+value in the column `PROPS`, and the JSON has `"expires_at": null`. Each
+expiry pass prints this note on stderr for the ref:
+
+```
+note: ref <id> (<name>) has a bad expires value; it never ends; remove the value with: root unset <store> <id> expires
+```
+
+Until you remove the value, a command that writes this ref again is refused
+with `ref <id>: the change is refused: bad registry record: the expires
+property must be decimal Unix seconds`. These commands are `root set`, `root
+unset` of another key, and `root delete` of the default branch.
+`root unset <store> <ref> expires` works, and so do `root delete` of a ref
+that is not the default branch, a mount and `gc`.
 
 ### When the clock is behind
 

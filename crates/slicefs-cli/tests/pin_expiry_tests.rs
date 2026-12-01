@@ -1010,3 +1010,83 @@ fn offline_gc_skips_the_pass_while_a_write_log_is_pending() {
     started.stop();
     assert!(registry_of(&store).get(&id).is_none());
 }
+
+// ── A bad stored `expires` value (review IN-05) ──────────────────────────────
+
+/// A bad `expires` value in a stored record never stops the store from
+/// loading. `put_ref` refuses such a value, so the test writes the record by
+/// hand. The ref never ends, the pass names it on stderr, `root list` shows
+/// the value, a commit keeps it, and `root unset <ref> expires` repairs it.
+#[test]
+fn a_bad_stored_expires_value_never_stops_the_store() {
+    let (_dir, store, _) = seeded();
+    let pin = ref_at(&store, RefKind::Pin, "bad", 1, base(), &[]);
+    let id = pin.id;
+    put_with_bad_expires(&store, pin);
+
+    let reg = registry_of(&store);
+    let stored = reg.get(&id).expect("the store loads, with the pin");
+    assert_eq!(stored.props.get("expires").map(String::as_str), Some("10000000x0"));
+    assert_eq!(stored.expires_at(), None, "a bad value is no end time");
+
+    // A reader lists it and shows the value.
+    let out = root("list", &store, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    let row = text.lines().find(|l| l.contains(" bad ")).unwrap_or_else(|| panic!("{text}"));
+    assert!(row.ends_with("expires=10000000x0"), "{row}");
+    assert!(pin_list_json(&store)["refs"][0]["expires_at"].is_null());
+
+    // A changing command works, keeps the pin and names the bad value.
+    let out = root("create", &store, &[]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains(&format!("note: ref {id} (bad) has a bad expires value")), "{err}");
+    assert!(err.contains("root unset"), "{err}");
+    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    assert!(state.log.is_empty());
+    assert!(state.registry.get(&id).is_some(), "the commit kept the pin in its checkpoint");
+    assert_eq!(state.registry.len(), 3);
+
+    // gc and a mount start load it too.
+    let out = run(&["gc", store.to_str().unwrap()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let started = start(&store, &StartArgs::default(), None).expect("the mount starts");
+    assert!(started.fs.meta().registry().get(&id).is_some());
+    started.stop();
+
+    // A write that keeps the bad value is refused; the unset repairs the ref.
+    let err = failed(&root("set", &store, &[&id.to_string(), "note", "v"]), 1);
+    assert!(err.contains("expires"), "{err}");
+    let out = root("unset", &store, &[&id.to_string(), "expires"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let reg = registry_of(&store);
+    assert!(!reg.get(&id).unwrap().props.contains_key("expires"));
+
+    // The delete of a default branch with a bad value is refused before it
+    // writes: the step that clears `default` would be refused.
+    let main = reg.iter().find(|e| e.props.get("name").map(String::as_str) == Some("main")).cloned().unwrap();
+    put_with_bad_expires(&store, main.clone());
+    let listing = segment_listing(&store);
+    let err = failed(&root("delete", &store, &["main", "--force"]), 1);
+    assert!(err.contains(&format!("ref {}: the change is refused", main.id)) && err.contains("expires"), "{err}");
+    assert_eq!(segment_listing(&store), listing, "a refusal writes nothing");
+    assert_eq!(head(&store).owner, main.id, "the head is still attached to main");
+}
+
+/// Append a `RefPut` of `entry` with the `expires` value `10000000x0` in a new
+/// segment, as a damaged or hand-made record would. `put_ref` refuses such a
+/// value, so the bytes are made by hand: a good value, then one digit made a
+/// letter.
+fn put_with_bad_expires(store: &Path, mut entry: RefEntry) {
+    use metadata::segment::{SegmentEntry, SegmentWriter};
+    entry.props.insert("expires".to_owned(), "1000000000".to_owned());
+    let mut bytes = entry.encode();
+    let at = bytes.windows(10).position(|w| w == b"1000000000").unwrap();
+    bytes[at + 8] = b'x';
+    let n = next_segment(store);
+    let mut w = SegmentWriter::new(&store.join("segments").join(format!("segment-{n:06}.seg")), n).unwrap();
+    w.write_entry(&SegmentEntry::RefPut(bytes)).unwrap();
+    w.sync().unwrap();
+    w.close().unwrap();
+}
