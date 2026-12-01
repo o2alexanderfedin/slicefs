@@ -162,7 +162,8 @@ the mount chooses its ref. The steps of `start`, in order:
    tree of its owner and commits. It uses the settings of the mount: the write
    hash, the zstd level, the dirty-data limits and the write-log mode. It always
    commits, so the log is closed. Then the start scans again. Nothing before
-   this step removes or cuts the log.
+   this step removes or cuts the log. `recover_pending_log` prints nothing: it
+   returns the `Replayed` line, and the mount prints it on stdout.
 3. Resolve the ref to open (`--root`, or the default branch). For `--commit
    <hash> --temp` there is no ref yet: step 6 makes it. A store with no refs
    refuses `--commit --temp` before step 2.
@@ -210,6 +211,19 @@ and `a_tag_mount_replays_a_crash_log_first`. The temp cases are in
 `a_crashed_temp_can_be_promoted_before_the_next_mount`. The cases of a clock
 that is behind are `a_clock_behind_gives_no_end_time_to_a_left_temp_ref` and
 `a_clock_behind_gives_the_rescue_ref_no_end_time`.
+
+### The recovery by `root commit`
+
+`slicefs root commit` on a store that no mount holds runs the same recovery
+(`recover_pending_log`) under the exclusive store lock. It uses the settings
+of a mount with no options: a write log per operation, the zstd level of the
+`--compression` default, the default dirty-data limits and the write hash that
+the store records. The recovery commit gets the message of the command only
+when the log belongs to the ref of the command; a log of another ref is
+committed with no message. `root commit` prints the `Replayed` line on stderr,
+because its stdout can be one JSON line. With no log and no ref that has
+reached its end time, `root commit` does not open the store to write, so it
+writes no segment and no root record.
 
 ## fsync and group sync
 
