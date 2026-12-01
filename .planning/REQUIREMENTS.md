@@ -17,24 +17,24 @@
 - [x] **REG-01**: The store has a ref registry outside the metadata tree. Each ref has a UUIDv7 ID, a kind (branch, tag, pin, temporary branch), a target commit hash, a creation time, an optional parent (the source commit of a clone), and optional properties (`name` and others).
 - [x] **REG-02**: The full registry travels as one CRC-framed checkpoint inside each `RootUpdate` record, so the head and the registry move together after a crash; changes between commits are `RefPut` / `RefDel` records, and a registry change returns only after its record is synced (whatever the `--wal` strategy).
 - [x] **REG-03**: The store format is 9: `seed` makes a store with a random per-store node ID in `FORMAT` and one default branch; a store of an older format is refused (no migration).
-- [ ] **REG-04**: A user can name a ref by its full ID, a unique ID prefix (at least 6 hex digits), or a unique `name`; a name or prefix that matches more than one ref fails with "ambiguous" and lists the candidates. Names that are empty, start with `-`, have control characters, are longer than 255 bytes, or parse as a UUID are refused.
+- [x] **REG-04**: A user can name a ref by its full ID, a unique ID prefix (at least 6 hex digits), or a unique `name`; a name or prefix that matches more than one ref fails with "ambiguous" and lists the candidates. Names that are empty, start with `-`, have control characters, are longer than 255 bytes, or parse as a UUID are refused.
 - [x] **REG-05**: Snapshots are removed: tags replace them, and the `snapshot` commands, `SnapshotRecord` and `--auto-snapshot` are gone.
 - [x] **REG-06**: A registry with 10,000 refs is measured (commit time and checkpoint size), and the soft limit is documented in `docs/user/limits.md`.
 
 ### Root commands (#88-#91)
 
-- [ ] **ROOT-01**: `slicefs root create <store> [--name N]` makes a new branch at an empty commit and prints its ID (#88).
-- [ ] **ROOT-02**: `slicefs root list <store> [--kind K] [--json]` shows each ref: shortest unique ID prefix, kind, name, target commit, parent, creation time, expiry, and whether it is mounted; `--json` gives full IDs and a schema version.
-- [ ] **ROOT-03**: `slicefs root set|unset <store> <ref> <key> [<value>]` changes a ref's properties (rename is `set ... name`); a property change does not change any commit hash.
-- [ ] **ROOT-04**: `slicefs root clone <store> <source> [--name N] [--kind branch|tag]` makes a new ref at the source's commit in O(1) (no object copy); the clone and the source change independently, and deleting the source does not free data that the clone still reaches (#89).
-- [ ] **ROOT-05**: `slicefs root delete <store> <ref> [--force] [--gc]` removes a ref and prints its last commit hash; it refuses a mounted ref, and refuses the default or last branch without `--force`; the objects are freed by the next GC (#90).
+- [x] **ROOT-01**: `slicefs root create <store> [--name N]` makes a new branch at an empty commit and prints its ID (#88).
+- [x] **ROOT-02**: `slicefs root list <store> [--kind K] [--json]` shows each ref: shortest unique ID prefix, kind, name, target commit, parent, creation time, expiry, and whether it is mounted; `--json` gives full IDs and a schema version.
+- [x] **ROOT-03**: `slicefs root set|unset <store> <ref> <key> [<value>]` changes a ref's properties (rename is `set ... name`); a property change does not change any commit hash.
+- [x] **ROOT-04**: `slicefs root clone <store> <source> [--name N] [--kind branch|tag]` makes a new ref at the source's commit in O(1) (no object copy); the clone and the source change independently, and deleting the source does not free data that the clone still reaches (#89).
+- [x] **ROOT-05**: `slicefs root delete <store> <ref> [--force] [--gc]` removes a ref and prints its last commit hash; it refuses a mounted ref, and refuses the default or last branch without `--force`; the objects are freed by the next GC (#90).
 - [ ] **ROOT-06**: `slicefs root commit <store> [<ref>] [-m MSG] [--snapshot [--name N]]` commits the current state now and prints the new commit hash; it returns only after the objects and the record are synced; `--snapshot` also makes a tag at that commit; on an unmounted ref it replays a write log left by a crash and then commits (#91).
-- [ ] **ROOT-07**: `slicefs root log <store> <ref>` lists the commit chain of a ref back to the first pruned parent.
+- [x] **ROOT-07**: `slicefs root log <store> <ref>` lists the commit chain of a ref back to the first pruned parent.
 
 ### Pins and temporary branches
 
-- [ ] **PIN-01**: `slicefs pin add <store> <commit-hash> [--name N] [--ttl T]`, `pin list` and `pin rm` manage immutable pins on commits; a pin keeps its commit (tree and file content) alive until it is removed or expires.
-- [ ] **PIN-02**: An expiry (pin TTL or temporary branch TTL) is applied as an explicit, synced removal record with one `now` per pass, and never while the clock is behind the highest time the registry has seen; a mounted ref never expires.
+- [x] **PIN-01**: `slicefs pin add <store> <commit-hash> [--name N] [--ttl T]`, `pin list` and `pin rm` manage immutable pins on commits; a pin keeps its commit (tree and file content) alive until it is removed or expires.
+- [x] **PIN-02**: An expiry (pin TTL or temporary branch TTL) is applied as an explicit, synced removal record with one `now` per pass, and never while the clock is behind the highest time the registry has seen; a mounted ref never expires.
 - [ ] **TMP-01**: `slicefs mount <mountpoint> --store S --commit <hash> --temp` mounts a commit through a new temporary branch, which is deleted at unmount (its final commit hash is printed).
 - [ ] **TMP-02**: A temporary branch has a default TTL of 24 h, counted from its last unmount or head move; a temporary branch left by a crashed mount is reaped at the next mount after its write log is replayed.
 - [ ] **TMP-03**: `slicefs root set <store> <temp> kind branch` (promote) turns a temporary branch into a persistent branch and clears its TTL.
@@ -42,7 +42,7 @@
 ### Mount
 
 - [ ] **MNT-01**: `slicefs mount --root <ref>` mounts that branch writable (a tag mounts read-only); without `--root` the default branch is mounted.
-- [ ] **MNT-02**: Each mounted ref holds a per-root flock (`roots/<id>.lock`); "mounted" is decided by the flock, never by the existence of `mount.lock`; delete, expiry and temporary-branch cleanup take the lock before they act.
+- [x] **MNT-02**: Each mounted ref holds a per-root flock (`roots/<id>.lock`); "mounted" is decided by the flock, never by the existence of `mount.lock`; delete, expiry and temporary-branch cleanup take the lock before they act.
 - [ ] **MNT-03**: The write log records the ref that owns it: after a crash on ref B, `mount --root A` first replays B's log onto B and commits it, so no write is lost or applied to the wrong ref.
 
 ### GC
@@ -103,23 +103,23 @@
 | REG-01 | Phase 31 | Complete |
 | REG-02 | Phase 31 | Complete |
 | REG-03 | Phase 31 | Complete |
-| REG-04 | Phase 33 | Pending |
+| REG-04 | Phase 33 | Complete |
 | REG-05 | Phase 31 | Complete |
 | REG-06 | Phase 32 | Complete |
-| ROOT-01 | Phase 33 | Pending |
-| ROOT-02 | Phase 33 | Pending |
-| ROOT-03 | Phase 33 | Pending |
-| ROOT-04 | Phase 33 | Pending |
-| ROOT-05 | Phase 33 | Pending |
+| ROOT-01 | Phase 33 | Complete |
+| ROOT-02 | Phase 33 | Complete |
+| ROOT-03 | Phase 33 | Complete |
+| ROOT-04 | Phase 33 | Complete |
+| ROOT-05 | Phase 33 | Complete |
 | ROOT-06 | Phase 35 | Pending |
-| ROOT-07 | Phase 33 | Pending |
-| PIN-01 | Phase 33 | Pending |
-| PIN-02 | Phase 33 | Pending |
+| ROOT-07 | Phase 33 | Complete |
+| PIN-01 | Phase 33 | Complete |
+| PIN-02 | Phase 33 | Complete |
 | TMP-01 | Phase 34 | Pending |
 | TMP-02 | Phase 34 | Pending |
 | TMP-03 | Phase 34 | Pending |
 | MNT-01 | Phase 34 | Pending |
-| MNT-02 | Phase 33 | Pending |
+| MNT-02 | Phase 33 | Complete |
 | MNT-03 | Phase 34 | Pending |
 | GC-01 | Phase 31 | Complete |
 | GC-02 | Phase 32 | Complete |
