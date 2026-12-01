@@ -1920,6 +1920,20 @@ impl SliceFsFilesystem {
         }
     }
 
+    /// True when an open file has bytes that its last stamp did not take: a
+    /// cell that is not retired and not clean ([`Self::is_clean`]: a stream
+    /// with pending writes or with writes since its last flush, or an
+    /// overlay with extents). A write through an open handle does not move
+    /// the change counter of the store (research F3), so `root commit` on a
+    /// mount reads this with `has_uncommitted_changes`. It locks each cell in
+    /// turn and holds no other lock.
+    pub fn has_open_writes(&self) -> bool {
+        self.cells.all().iter().any(|cell| {
+            let g = self.lock_cell(cell);
+            !g.retired && !Self::is_clean(&g.file)
+        })
+    }
+
     /// The empty-file rule of `finalize`: no bytes were written through the
     /// cell `g`. Only set an empty manifest if this is a genuinely new file
     /// (no existing manifest): FUSE-T on macOS may open existing files with
@@ -4165,10 +4179,16 @@ impl SliceFsFilesystem {
     /// log the root. Needs no gate: requests after the cut go to the next
     /// generation of the log and of the store.
     pub fn commit_cut_finish(&self, cut: CommitCut<'_>) -> Result<ObjectKey, MetaError> {
+        self.commit_cut_finish_outcome(cut).map(|o| o.root)
+    }
+
+    /// [`Self::commit_cut_finish`] that returns what the commit did: its
+    /// root, its head commit and whether it wrote a commit object.
+    pub fn commit_cut_finish_outcome(&self, cut: CommitCut<'_>) -> Result<metadata::store::CommitOutcome, MetaError> {
         let t = std::time::Instant::now();
-        let root = self.meta.finish_commit(cut.prepared)?;
+        let outcome = self.meta.finish_commit_outcome(cut.prepared)?;
         eprintln!("[t={}][commit-cut] finish_ms={}", crate::util::epoch(), t.elapsed().as_millis());
-        Ok(root)
+        Ok(outcome)
     }
 
     /// First half of [`Self::commit_cut`] (#108), under the exclusive commit
@@ -4178,6 +4198,12 @@ impl SliceFsFilesystem {
     /// generation of the log. No node of the root is written and nothing is
     /// synced here; [`Self::commit_cut_finish`] does that with the gate released.
     pub fn commit_cut_begin(&self) -> Result<CommitCut<'_>, MetaError> {
+        self.commit_cut_begin_with(None)
+    }
+
+    /// [`Self::commit_cut_begin`] with the message of the commit object
+    /// (`root commit -m`; `None` or an empty text: no message).
+    pub fn commit_cut_begin_with(&self, message: Option<String>) -> Result<CommitCut<'_>, MetaError> {
         use crate::oplog::{Op, Record};
         // The exclusive gate is held: lock the cells one at a time.
         let cells = self.cells.all();
@@ -4232,7 +4258,7 @@ impl SliceFsFilesystem {
             }
         }
         let t_commit = std::time::Instant::now();
-        let prepared = self.meta.begin_commit()?;
+        let prepared = self.meta.begin_commit_with(message)?;
         let commit_ms = t_commit.elapsed().as_millis();
         let t_relog = std::time::Instant::now();
         // These records go into the new generation of the log, after the cut

@@ -2,14 +2,19 @@
 //! in the test process through `slicefs_cli::mount::start` and
 //! `Started::stop`: nothing is mounted on the host. A crash is `flush_wal`
 //! and then `stop` with no `shutdown` (the write log stays, as after a
-//! `kill -9`). The command runs through the binary on a store that no mount
-//! holds.
+//! `kill -9`). The command runs through the binary. On a store that a mount
+//! holds (the `online_` tests), the binary runs with a 30 s deadline, and its
+//! stdout and stderr go to files, so a client that waits for ever fails the
+//! test and a full pipe cannot block it.
 
 mod common;
 
+use std::ffi::OsStr;
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use metadata::registry::RefId;
 use slicefs_cli::content;
@@ -465,4 +470,317 @@ fn snapshot_json_has_the_tag() {
     let row = listed(&store).into_iter().find(|r| r["id"] == tag.to_string()).expect("the tag is listed");
     assert_eq!(row["kind"], "tag");
     assert_eq!(row["target"], j["commit"]);
+}
+
+// ── On a mounted store (35-04) ───────────────────────────────────────────────
+
+/// How long a client of an in-process mount may run before the test kills it
+/// and fails.
+const DEADLINE: Duration = Duration::from_secs(30);
+
+/// The result of one client run.
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// `slicefs <args>` to the end, with stdout and stderr in files under `dir`
+/// (named by `tag`), and the 30 s deadline.
+fn client(dir: &Path, tag: &str, args: &[&OsStr]) -> Run {
+    let out = dir.join(format!("{tag}.out"));
+    let err = dir.join(format!("{tag}.err"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_slicefs"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(File::create(&out).unwrap())
+        .stderr(File::create(&err).unwrap())
+        .spawn()
+        .expect("run slicefs");
+    let t = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if t.elapsed() > DEADLINE {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the client ran for more than {DEADLINE:?}; stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Run { code: status.code(), stdout: std::fs::read_to_string(&out).unwrap(), stderr: std::fs::read_to_string(&err).unwrap() }
+}
+
+/// `slicefs [--json] root <sub> <store> <extra...>` against a mounted store.
+fn online(dir: &Path, tag: &str, json: bool, sub: &str, store: &Path, extra: &[&str]) -> Run {
+    let mut args: Vec<&OsStr> = Vec::new();
+    if json {
+        args.push("--json".as_ref());
+    }
+    args.extend([OsStr::new("root"), OsStr::new(sub), store.as_os_str()]);
+    args.extend(extra.iter().map(OsStr::new));
+    client(dir, tag, &args)
+}
+
+/// The stdout of a client run that must succeed.
+fn online_ok(run: &Run) -> &str {
+    assert_eq!(run.code, Some(0), "the command failed: {}", run.stderr);
+    &run.stdout
+}
+
+/// `start` of `store` with the write-log strategy `wal`, no commit timer and
+/// no automatic GC.
+fn start_with_wal(store: &Path, wal: &str) -> Started {
+    let args = StartArgs { wal_strategy: Some(wal.to_string()), commit_interval_secs: 0, ..StartArgs::default() };
+    start(store, &args, None).unwrap_or_else(|e| panic!("start --wal-strategy {wal}: {e}"))
+}
+
+/// ROOT-06 SC1, LIVE-02 SC4, tracer (Pitfall 2): on a mounted store, `root
+/// commit -m live` commits the mounted ref and prints one hash. Then the
+/// mount stops with no `shutdown` and no `flush_wal`: the scan has that
+/// commit as the head of `main`, with the file and the message.
+fn online_commit_is_durable_at_the_reply(wal: &str) {
+    let (dir, store, main) = seeded();
+    let started = start_with_wal(&store, wal);
+    write_file(&started.fs, "live.txt", b"written on the mount");
+
+    let run = online(dir.path(), "commit", false, "commit", &store, &["-m", "live"]);
+    let lines: Vec<&str> = online_ok(&run).lines().collect();
+    assert_eq!(lines.len(), 1, "one line on stdout: {:?}", run.stdout);
+    assert!(is_hash(lines[0]), "66 hex digits: {:?}", run.stdout);
+    // No shutdown and no flush_wal: only what the reply made durable stays.
+    started.stop();
+
+    let tip = head(&store);
+    assert_eq!(tip.commit.to_hex(), lines[0], "the head commit is the reply");
+    assert_eq!(tip.owner, main, "of main");
+    assert_eq!(file_in(&store, &tip.commit, "live.txt").as_deref(), Some(&b"written on the mount"[..]));
+    assert!(last_log_line(&store, "main").ends_with("  live"), "the message is stored");
+}
+
+#[test]
+fn online_commit_is_durable_at_the_reply_flush_on_fsync() {
+    online_commit_is_durable_at_the_reply("flush-on-fsync");
+}
+
+#[test]
+fn online_commit_is_durable_at_the_reply_per_op() {
+    online_commit_is_durable_at_the_reply("per-op");
+}
+
+/// LIVE-02 SC4, CONTEXT [no-wal]: the same under `--wal-strategy no-wal`.
+#[test]
+fn online_commit_under_no_wal_is_durable() {
+    online_commit_is_durable_at_the_reply("no-wal");
+}
+
+/// The stderr of a client run that must fail with exit code 1.
+fn online_refused(run: &Run) -> &str {
+    assert_eq!(run.code, Some(1), "the command must be refused: {} {}", run.stdout, run.stderr);
+    &run.stderr
+}
+
+/// A clean unmount: `shutdown` (the final commit), then stop.
+fn unmount(started: Started) {
+    assert!(started.fs.shutdown(), "the final commit must work");
+    started.stop();
+}
+
+/// Create `name` through the request handlers and keep it open: the inode
+/// and the write handle.
+fn create_open(fs: &SliceFsFilesystem, name: &str) -> (u64, u64) {
+    match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
+        _ => panic!("create {name}"),
+    }
+}
+
+/// Write `bytes` at `offset` through the open handle `fh`, in pieces of 128
+/// KiB (the largest FUSE write).
+fn write_at(fs: &SliceFsFilesystem, fh: u64, offset: u64, bytes: &[u8]) {
+    for (i, piece) in bytes.chunks(128 * 1024).enumerate() {
+        let at = offset + (i * 128 * 1024) as u64;
+        assert!(matches!(handlers::handle_write(fs, fh, at, piece), handlers::WriteResult::Ok(_)), "write at {at}");
+    }
+}
+
+/// CONTEXT [No change], research F3 (a): with no change, `root commit`
+/// prints the target of the mounted ref and writes nothing; also with a
+/// write handle open that has no write, and with `-m`, which is then not
+/// stored (the no-change note).
+#[test]
+fn online_commit_with_no_change_writes_nothing() {
+    let (dir, store, main) = seeded();
+    let started = start_on(&store, None);
+    let target = target_of(&store, &main).to_hex();
+    let before = segment_listing(&store);
+    let run = online(dir.path(), "plain", false, "commit", &store, &[]);
+    assert_eq!(online_ok(&run), format!("{target}\n"));
+    assert_eq!(segment_listing(&store), before, "no change: nothing was written");
+
+    let ino = started.fs.meta().lookup(1, "a.txt").unwrap();
+    let fh = match handlers::handle_open(&started.fs, ino, libc::O_RDWR) {
+        handlers::OpenResult::Ok(fh, _) => fh,
+        handlers::OpenResult::Error(e) => panic!("open a.txt: errno {e}"),
+    };
+    let opened = segment_listing(&store);
+    let run = online(dir.path(), "open", false, "commit", &store, &["-m", "x"]);
+    assert_eq!(online_ok(&run), format!("{target}\n"), "the same hash");
+    assert!(run.stderr.contains(&format!("note: ref {main} has no change since commit {target}; the message is not stored")), "{}", run.stderr);
+    assert_eq!(segment_listing(&store), opened, "an open file with no write: nothing was written");
+    assert!(matches!(handlers::handle_release(&started.fs, ino, fh), handlers::EmptyResult::Ok));
+    unmount(started);
+    assert!(!last_log_line(&store, "main").ends_with("  x"), "no commit carries the message");
+}
+
+/// Research F3 (b): a change that leaves the tree as it was (the change
+/// counter moved, the tree did not) gives the old hash and no new commit
+/// object; the commit still writes one root record. A file made and removed
+/// is not such a change: the times of its folder change, so it gives a new
+/// commit.
+#[test]
+fn online_commit_of_a_cancelled_change_keeps_the_hash() {
+    let (dir, store, main) = seeded();
+    let started = start_on(&store, None);
+    let target = target_of(&store, &main).to_hex();
+    let log = ok(&root("log", &store, &["main"])).0;
+    let before = segment_listing(&store);
+    let ino = started.fs.meta().lookup(1, "a.txt").unwrap();
+    started.fs.meta().modify_inode(ino, |_| ()).unwrap();
+    assert!(started.fs.meta().has_uncommitted_changes(), "the change counter moved");
+
+    let run = online(dir.path(), "same", false, "commit", &store, &[]);
+    assert_eq!(online_ok(&run), format!("{target}\n"), "the old hash");
+    assert_eq!(ok(&root("log", &store, &["main"])).0, log, "no new commit");
+    assert_ne!(segment_listing(&store), before, "one root record");
+
+    let (ino, fh) = create_open(&started.fs, "tmp.txt");
+    assert!(matches!(handlers::handle_release(&started.fs, ino, fh), handlers::EmptyResult::Ok));
+    assert!(matches!(handlers::handle_unlink(&started.fs, 1, "tmp.txt"), handlers::EmptyResult::Ok));
+    let run = online(dir.path(), "made-and-removed", false, "commit", &store, &[]);
+    assert_ne!(online_ok(&run), format!("{target}\n"), "the folder times changed: a new commit");
+    unmount(started);
+}
+
+/// Research F3 (c), T-35-15: writes through a handle that stays open after
+/// a commit do not move the change counter; `root commit` still takes them.
+#[test]
+fn online_commit_takes_the_writes_of_an_open_file() {
+    const MIB: usize = 1 << 20;
+    let (dir, store, _main) = seeded();
+    let started = start_on(&store, None);
+    let bytes: Vec<u8> = (0..2 * MIB).map(|i| (i % 251) as u8).collect();
+    let (ino, fh) = create_open(&started.fs, "o.txt");
+    write_at(&started.fs, fh, 0, &bytes[..MIB]);
+    let first = online(dir.path(), "first", false, "commit", &store, &[]);
+    let h1 = online_ok(&first).trim_end().to_owned();
+    write_at(&started.fs, fh, MIB as u64, &bytes[MIB..]);
+    assert!(!started.fs.meta().has_uncommitted_changes(), "writes through an open handle do not move the change counter");
+    let second = online(dir.path(), "second", false, "commit", &store, &[]);
+    let h2 = online_ok(&second).trim_end().to_owned();
+    assert_ne!(h1, h2, "a new commit");
+    assert!(matches!(handlers::handle_release(&started.fs, ino, fh), handlers::EmptyResult::Ok));
+    unmount(started);
+
+    let key = |h: &str| ObjectKey::from_hex(h).expect("a hash");
+    assert_eq!(file_in(&store, &key(&h1), "o.txt").as_deref(), Some(&bytes[..MIB]), "the first commit has the first MiB");
+    assert_eq!(file_in(&store, &key(&h2), "o.txt").as_deref(), Some(&bytes[..]), "the second commit has the 2 MiB");
+}
+
+/// CONTEXT [Online commit]: a ref other than the mounted one has no
+/// uncommitted state: the reply is its target, and nothing is written.
+#[test]
+fn online_commit_of_another_ref_writes_nothing() {
+    let (dir, store, _main) = seeded();
+    let dev = clone_ref(&store, "main", "dev", None);
+    let started = start_on(&store, None);
+    let target = target_of(&store, &dev).to_hex();
+    let before = segment_listing(&store);
+    let run = online(dir.path(), "dev", false, "commit", &store, &["dev", "-m", "d"]);
+    assert_eq!(online_ok(&run), format!("{target}\n"));
+    assert!(run.stderr.contains(&format!("note: ref {dev} has no change since commit {target}; the message is not stored")), "{}", run.stderr);
+    assert_eq!(segment_listing(&store), before, "nothing was written");
+    unmount(started);
+}
+
+/// CONTEXT [Read-only mount], research F5, T-35-18: on a tag mount, `root
+/// commit` of the mounted tag is refused by its kind; another branch gets
+/// its target; `--snapshot` is refused with the read-only text; nothing is
+/// written.
+#[test]
+fn online_commit_on_a_tag_mount() {
+    let (dir, store, main) = seeded();
+    let v1 = clone_ref(&store, "main", "v1", Some("tag"));
+    let started = start_on(&store, Some("v1"));
+    let target = target_of(&store, &main).to_hex();
+    let before = segment_listing(&store);
+
+    let run = online(dir.path(), "own", false, "commit", &store, &[]);
+    let err = online_refused(&run);
+    assert!(
+        err.contains(&format!("ref {v1} is a tag: a tag or a pin names a fixed commit and takes no commit; commit a branch or a temporary branch")),
+        "{err}"
+    );
+    let run = online(dir.path(), "main", false, "commit", &store, &["main"]);
+    assert_eq!(online_ok(&run), format!("{target}\n"));
+    let run = online(dir.path(), "snap", false, "commit", &store, &["main", "--snapshot"]);
+    let err = online_refused(&run);
+    let want = format!(
+        "{} is mounted read-only (ref {v1}, a tag); a read-only mount changes no ref; unmount it, then run the command again",
+        store.display()
+    );
+    assert!(err.contains(&want), "{err}");
+    assert_eq!(segment_listing(&store), before, "nothing was written");
+    unmount(started);
+}
+
+/// CONTEXT [--snapshot], research F5, T-35-16: online, the tag is made in
+/// the same request, at the commit of the reply; it stays after the unmount.
+#[test]
+fn online_snapshot_tags_the_reply_commit() {
+    let (dir, store, _main) = seeded();
+    let started = start_on(&store, None);
+    write_file(&started.fs, "s.txt", b"in the snapshot");
+    let run = online(dir.path(), "snap", false, "commit", &store, &["-m", "m", "--snapshot", "--name", "s1"]);
+    let lines: Vec<&str> = online_ok(&run).lines().collect();
+    assert_eq!(lines.len(), 2, "the hash, then the tag ID: {:?}", run.stdout);
+    assert!(is_hash(lines[0]), "{:?}", run.stdout);
+    let tag = RefId::parse(lines[1]).expect("line 2 is a ref ID");
+
+    let list = online(dir.path(), "list", true, "list", &store, &[]);
+    let j: serde_json::Value = serde_json::from_str(online_ok(&list)).expect("the JSON of root list");
+    let row = j["refs"].as_array().unwrap().iter().find(|r| r["name"] == "s1").expect("the mount lists s1").clone();
+    assert_eq!((row["kind"].as_str(), row["id"].as_str(), row["target"].as_str()), (Some("tag"), Some(tag.to_string().as_str()), Some(lines[0])));
+    unmount(started);
+
+    let row = listed(&store).into_iter().find(|r| r["name"] == "s1").expect("s1 stays after the unmount");
+    assert_eq!(row["target"], lines[0]);
+    assert!(last_log_line(&store, "s1").ends_with("  m"), "the tag shows the commit with m");
+    assert_eq!(file_in(&store, &target_of(&store, &tag), "s.txt").as_deref(), Some(&b"in the snapshot"[..]));
+}
+
+/// Research F10: the notes of the expiry pass on the mount come in the
+/// reply, and the client prints them on stderr.
+#[test]
+fn online_commit_returns_the_notes_of_the_pass() {
+    let (dir, store, main) = seeded();
+    let started = start_on(&store, None);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let id = RefId::new_v7(now * 1000, [7; 10]);
+    let props = [("expires", "1")].into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+    let target = target_of(&store, &main);
+    started
+        .fs
+        .meta()
+        .put_ref(metadata::registry::RefEntry { id, kind: metadata::registry::RefKind::Pin, target, created_at: now, parent: None, props })
+        .unwrap();
+
+    let run = online(dir.path(), "commit", false, "commit", &store, &[]);
+    assert_eq!(online_ok(&run), format!("{}\n", target.to_hex()));
+    assert!(run.stderr.contains(&format!("note: removed expired ref {id} (-)")), "{}", run.stderr);
+    let pins = client(dir.path(), "pins", &["--json".as_ref(), "pin".as_ref(), "list".as_ref(), store.as_os_str()]);
+    let j: serde_json::Value = serde_json::from_str(online_ok(&pins)).unwrap();
+    assert_eq!(j["refs"].as_array().unwrap().len(), 0, "{j}");
+    unmount(started);
 }

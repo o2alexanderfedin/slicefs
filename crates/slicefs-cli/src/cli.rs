@@ -454,12 +454,13 @@ pub enum RootCmd {
     /// Commit the current state of a branch or a temporary branch now, and
     /// print the commit hash.
     ///
-    /// Without REF: the default branch. If a crash left a write log, the
-    /// command first replays it onto the ref that owns it and commits it.
-    /// With no change and no --snapshot, it prints the hash that the ref has
-    /// and writes nothing. With --snapshot, it also makes a tag at the
+    /// Without REF: the default branch (on a mounted store: the mounted ref).
+    /// If a crash left a write log, the command first replays it onto the
+    /// ref that owns it and commits it. With no change and no --snapshot, it
+    /// prints the hash that the ref has and writes nothing. With --snapshot, it also makes a tag at the
     /// printed commit and prints the ID of the tag on a second line. A tag or
-    /// a pin is refused. The store must not be mounted.
+    /// a pin is refused. On a mounted store, the mount runs the command: it
+    /// commits the mounted ref, or prints the commit of another ref.
     Commit {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
