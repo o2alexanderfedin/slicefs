@@ -22,9 +22,17 @@ status: partial
 - Fixed: 9 (IN-02 as a doc change only)
 - Skipped: 1 (IN-06)
 
-Each fix has a test that failed before the fix and passes after it. Each
-commit passed `cargo test --workspace` and `scripts/safety/clippy.sh` before
-it was made.
+Each code fix (WR-01 to WR-04, IN-01, IN-04, IN-05) has a test that failed
+before the fix and passes after it. IN-02 and IN-03 are doc changes with no
+test. Three tests were added as guards after their fix and did not fail
+first: `head_requests_return_during_a_gc_parked_in_the_mark` (WR-02),
+`a_folder_at_the_reply_path_fails_the_reply` (WR-03), and the two GC-start
+tests of WR-02, which failed with `GcRunning` when the head take of
+`gc_start_with` was removed for the check. Each commit passed `cargo test
+--workspace` and `scripts/safety/clippy.sh` before it was made.
+
+IN-02, IN-03 and IN-04 share one commit (41d2b05): all three are changes of
+docs and help texts.
 
 ## Where the gates ran
 
@@ -32,16 +40,18 @@ it was made.
   with `unsafe-count.sh`): in this worktree on macOS (Darwin), before each
   commit. All green.
 - `scripts/docker-linux-test/run.sh test` and `run.sh roots-smoke`: in Docker
-  (OrbStack, Linux FUSE) on the tree of the last commit, with
-  `SLICEFS_TARGET_VOL=slicefs-target-fix35`. Both green. The first `test` run
-  failed once in `chunk-store`
+  (OrbStack, Linux FUSE), with `SLICEFS_TARGET_VOL=slicefs-target-fix35`,
+  first on the tree of 41d2b05, then again on the tree of the last code
+  commit a3c347d (the WR-02 GC-start tests). All green. On 41d2b05 the first `test`
+  run failed once in `chunk-store`
   `index_tests::a_spilled_idx_is_the_same_as_one_from_ram` with a 10 s store
   wait timeout, while the local gates ran at the same time on the host. The
-  run again, with no other load, passed. The test does not touch the code of
-  this branch.
-- The coverage run (`run.sh coverage`, floor 95.00) was not run. Each new
-  branch has a test, except two probe branches of `ctl::probe` (a `flock`
-  error that is not `WouldBlock`), which no portable test can make.
+  run again, with no other load, passed. That test does not touch the code
+  of this branch.
+- The coverage run (`run.sh coverage`, floor 95.00) was not run, so the
+  number is not measured. Each new branch has a test, except two probe
+  branches of `ctl::probe` (a `flock` error that is not `WouldBlock`), which
+  no portable test can make.
 
 ## Fixed Issues
 
@@ -94,10 +104,18 @@ commit; the ref must go in with no verify (`test_set_ref_verify_hook` count
 requests return while a GC is parked in its mark. Three rank tests in
 `chunk-store` cover `Head`.
 
+GC start: `snapshot_tags_its_commit_with_a_gc_start_in_the_gap` and
+`clone_of_the_mounted_ref_with_a_gc_start_in_the_gap` (commit a3c347d) run a full online GC
+in the gap. With the head take removed from `gc_start_with`, both failed
+with `GcRunning`; with it, the GC starts after the request and runs to its
+end.
+
 Not done: the commit hash in the error when the tag fails after a new
-commit (the review's "at a minimum" item). With the lock, the tag no longer
-fails for a moved head; the other refusals of the tag (the ref limits) come
-from checks that do not depend on the commit.
+commit (the review's "at a minimum" item). With the lock, a moved head no
+longer refuses the tag. But the tag can still be refused after a synced
+commit, for example by the ref limits (`TooManyRefs`,
+`CheckpointTooLarge`) or a failed write log. The user then gets the error
+and no commit hash, as before.
 
 ### WR-03: The server does not check the owner of `ctl/` and follows symlinks
 
@@ -213,6 +231,14 @@ its hex text and the JSON at the same time.
   worktree on the branch that the task names.
 - `35-REVIEW.md` was missing on `origin/develop`. It was copied from the
   main checkout and committed first (a6b6a29).
+- `catch_unwind` (IN-05) works in the shipped binary: no profile sets
+  `panic = "abort"`.
+- WR-03 compares the owner of `ctl/` with `geteuid()`. On a file system that
+  maps owners (for example NFS with root squash), a second mount can be
+  refused. Remove `ctl/` then, as the message says.
+- The WR-01 test gives the stop 300 ms to set its signal before the gate
+  goes free. Under very heavy load it can fail falsely.
+- The Docker volume `slicefs-target-fix35` was removed after the runs.
 
 ---
 
