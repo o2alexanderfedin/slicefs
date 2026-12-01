@@ -12,12 +12,17 @@
 //!   `now` and needs no sleep.
 //! - **The high-water time.** The registry keeps the highest time it has
 //!   seen (every commit and every pass raises it). When `now` is lower, the
-//!   clock was set back, and the pass removes nothing and prints a note. A
+//!   clock was set back, and the pass removes nothing and gives a note. A
 //!   pass with a `now` that is too high (a clock that jumped forward before
 //!   the first pass) is not caught: that is the residual risk of this rule.
 //! - **Never the owner, the default branch or a held ref.** The pass takes
 //!   the lock of each ref (`roots/<id>.lock`) before it removes the ref, and
 //!   it skips a ref that a mount holds.
+//!
+//! The pass prints nothing. It returns its notes in [`PassReport::notes`],
+//! also when it fails, and the caller prints them: an offline command and
+//! the mount start on stderr; the request server of a mount returns them to
+//! the client.
 
 use std::error::Error;
 use std::path::Path;
@@ -56,6 +61,10 @@ pub struct PassReport {
     /// True when `now` was lower than the high-water time: the pass did
     /// nothing.
     pub clock_behind: bool,
+    /// The notes of the pass, in order, one line each. The caller prints
+    /// them: an offline command and the mount start on stderr; the request
+    /// server of a mount returns them to the client.
+    pub notes: Vec<String>,
 }
 
 /// Remove each ref of any kind whose `expires` time is `now` or earlier.
@@ -67,29 +76,66 @@ pub struct PassReport {
 /// The time `now` is noted in the registry, and it becomes durable with the
 /// next commit.
 ///
-/// When `now` is lower than the high-water time, nothing is removed and one
-/// note goes to stderr.
-pub fn run_pass(meta: &DictMetadataStore, store: &Path, now: u64) -> Result<PassReport, Box<dyn Error>> {
-    let registry = meta.registry();
+/// When `now` is lower than the high-water time, nothing is removed and the
+/// report has one note.
+///
+/// A pass that fails gives its report too ([`PassFailed`]): a removal
+/// before the error is durable, and its note must reach the user.
+pub fn run_pass(meta: &DictMetadataStore, store: &Path, now: u64) -> Result<PassReport, PassFailed> {
     let mut report = PassReport::default();
+    match pass(meta, store, now, &mut report) {
+        Ok(()) => Ok(report),
+        Err(error) => Err(PassFailed { report, error }),
+    }
+}
+
+/// A pass that failed: the error, and the report up to the error. Its text
+/// is the text of the error.
+#[derive(Debug)]
+pub struct PassFailed {
+    /// What the pass did before the error, with its notes.
+    pub report: PassReport,
+    /// The error that stopped the pass.
+    pub error: Box<dyn Error>,
+}
+
+impl std::fmt::Display for PassFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl Error for PassFailed {}
+
+/// The notes of a pass that ended or failed, for the caller to print.
+pub fn notes(pass: &Result<PassReport, PassFailed>) -> &[String] {
+    match pass {
+        Ok(report) => &report.notes,
+        Err(failed) => &failed.report.notes,
+    }
+}
+
+/// The body of [`run_pass`]: it fills `report`.
+fn pass(meta: &DictMetadataStore, store: &Path, now: u64, report: &mut PassReport) -> Result<(), Box<dyn Error>> {
+    let registry = meta.registry();
     // A stored `expires` value that is not decimal seconds (a write of one
     // is refused, so only a damaged or hand-made record has it): the ref
     // never ends, and the user is told how to repair it.
     for e in registry.iter().filter(|e| e.has_bad_expires()) {
         let name = e.props.get("name").map_or_else(|| "-".to_owned(), |n| printable(n));
-        eprintln!(
+        report.notes.push(format!(
             "note: ref {} ({name}) has a bad expires value; it never ends; remove the value with: root unset <store> {} expires",
             e.id, e.id
-        );
+        ));
     }
     if now < registry.high_water() {
-        eprintln!(
+        report.notes.push(format!(
             "note: expiry skipped: the clock ({}) is behind the newest time this store has seen ({}); ended refs stay until the clock passes it",
             utc(now),
             utc(registry.high_water())
-        );
+        ));
         report.clock_behind = true;
-        return Ok(report);
+        return Ok(());
     }
     meta.note_time(now);
 
@@ -109,19 +155,109 @@ pub fn run_pass(meta: &DictMetadataStore, store: &Path, now: u64) -> Result<Pass
         };
         if let Some(why) = skip {
             let text = if why == Skip::Owner { "the store is attached to it" } else { "it is the default branch" };
-            eprintln!("note: expired ref {id} ({name}) stays: {text}");
+            report.notes.push(format!("note: expired ref {id} ({name}) stays: {text}"));
             report.skipped.push((id, why));
             continue;
         }
         let Some(lock) = RootLock::try_acquire(store, &id, false)? else {
-            eprintln!("note: expired ref {id} ({name}) stays: it is mounted");
+            report.notes.push(format!("note: expired ref {id} ({name}) stays: it is mounted"));
             report.skipped.push((id, Skip::Held));
             continue;
         };
         meta.del_ref(&id)?;
         lock.remove();
-        eprintln!("note: removed expired ref {id} ({name})");
+        report.notes.push(format!("note: removed expired ref {id} ({name})"));
         report.removed.push(id);
     }
-    Ok(report)
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::roots::{open_offline, with_offline_store, Offline};
+    use metadata::registry::{RefEntry, RefKind};
+    use metadata::segment::{scan_store, SegmentEntry, SegmentWriter};
+
+    /// A seeded store (one branch, the owner and the default).
+    fn seeded() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let store = dir.path().join("store");
+        crate::seed::run_seed(&store, &src, None).unwrap();
+        (dir, store)
+    }
+
+    /// The store open for a change, as an offline command opens it.
+    fn open(store: &Path) -> (crate::header::StoreLock, Offline) {
+        let lock = crate::header::lock_offline(store).unwrap();
+        let state = scan_store(&store.join("segments")).unwrap();
+        let off = open_offline(store, &lock, &state).unwrap();
+        (lock, off)
+    }
+
+    /// A pin named `name` at the head, with `props`.
+    fn pin(store: &Path, tag: u8, name: &str, props: &[(&str, &str)]) -> RefEntry {
+        let head = scan_store(&store.join("segments")).unwrap().head.unwrap().commit;
+        let mut all: std::collections::BTreeMap<String, String> = [("name".to_owned(), name.to_owned())].into_iter().collect();
+        all.extend(props.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+        RefEntry { id: RefId::new_v7(1_000, [tag; 10]), kind: RefKind::Pin, target: head, created_at: 1, parent: None, props: all }
+    }
+
+    /// F10: the pass returns its notes in order, with the texts of today,
+    /// and prints nothing (the caller prints them).
+    #[test]
+    fn notes_are_returned_not_printed() {
+        let (_dir, store) = seeded();
+        // An ended pin, through the driver (its pass runs before `act`).
+        let ended = pin(&store, 1, "old", &[("expires", "1")]);
+        let ended_id = ended.id;
+        with_offline_store(&store, |_| Ok(()), move |off, ()| Ok(off.meta.put_ref(ended)?)).unwrap();
+        // A pin with a bad `expires` value: a write of one is refused, so the
+        // record is written by hand, as a damaged record.
+        let bad = pin(&store, 2, "bad", &[("expires", "1000000000")]);
+        let bad_id = bad.id;
+        let mut bytes = bad.encode();
+        let at = bytes.windows(10).position(|w| w == b"1000000000").unwrap();
+        bytes[at + 8] = b'x';
+        let n = crate::mount::next_segment_id(&store.join("segments"));
+        let mut w = SegmentWriter::new(&store.join("segments").join(format!("segment-{n:06}.seg")), n).unwrap();
+        w.write_entry(&SegmentEntry::RefPut(bytes)).unwrap();
+        w.sync().unwrap();
+        w.close().unwrap();
+
+        let (_lock, off) = open(&store);
+        let report = run_pass(&off.meta, &store, 2_000_000_000).unwrap();
+        assert_eq!(report.removed, vec![ended_id]);
+        assert!(!report.clock_behind);
+        assert_eq!(
+            report.notes,
+            vec![
+                format!("note: ref {bad_id} (bad) has a bad expires value; it never ends; remove the value with: root unset <store> {bad_id} expires"),
+                format!("note: removed expired ref {ended_id} (old)"),
+            ]
+        );
+        off.finish().unwrap();
+    }
+
+    /// When the clock is behind the high-water time, the pass removes
+    /// nothing and returns one note.
+    #[test]
+    fn a_clock_behind_gives_one_note() {
+        let (_dir, store) = seeded();
+        let ended = pin(&store, 1, "old", &[("expires", "1")]);
+        let ended_id = ended.id;
+        with_offline_store(&store, |_| Ok(()), move |off, ()| Ok(off.meta.put_ref(ended)?)).unwrap();
+
+        let (_lock, off) = open(&store);
+        off.meta.note_time(2_000_000_000);
+        let report = run_pass(&off.meta, &store, 1_000_000_000).unwrap();
+        assert!(report.clock_behind);
+        assert!(report.removed.is_empty());
+        assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
+        assert!(report.notes[0].starts_with("note: expiry skipped: the clock (2001-09-09T01:46:40Z) is behind the newest time this store has seen ("), "{:?}", report.notes);
+        assert!(off.meta.registry().get(&ended_id).is_some(), "the ended pin stays");
+        off.abort().unwrap();
+    }
 }

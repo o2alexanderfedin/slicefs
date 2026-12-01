@@ -455,13 +455,31 @@ pub(crate) fn with_offline_store<D, T>(
     content::require_store(store)?;
     header::check(store, Want::Write)?;
     let lock = lock_for_change(store)?;
+    run_locked(store, &lock, decide, act)
+}
+
+/// The part of [`with_offline_store`] after the checks and the lock: the
+/// clock, the scan, `decide`, the open, the expiry pass, `act` and the
+/// commit rule. `lock` is the offline store lock that the caller holds
+/// (`root commit` takes it before its replay of a crash log).
+pub(crate) fn run_locked<D, T>(
+    store: &Path,
+    lock: &StoreLock,
+    decide: impl Fn(&View) -> Result<D, Box<dyn Error>>,
+    act: impl FnOnce(&Offline, D) -> Result<T, Box<dyn Error>>,
+) -> Result<T, Box<dyn Error>> {
     let now = Now::read();
     let state = scan_store(&store.join("segments")).map_err(|e| format!("failed to load segments: {e}"))?;
     let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", store.join("segments").display()))?;
     let mut decided = decide(&View { registry: &state.registry, owner: head.owner, log_is_empty: state.log.is_empty(), now })?;
-    let off = open_offline(store, &lock, &state)?;
+    let off = open_offline(store, lock, &state)?;
     // The expiry pass (PIN-02): one `now` for the command and for the pass.
-    match expiry::run_pass(&off.meta, store, now.secs) {
+    // Its notes go to stderr first, also when the pass or `decide` fails.
+    let pass = expiry::run_pass(&off.meta, store, now.secs);
+    for note in expiry::notes(&pass) {
+        eprintln!("{note}");
+    }
+    match pass {
         Ok(report) if !report.removed.is_empty() => {
             // Refs went: decide again on the registry that is left. The
             // removals are durable, so a refusal still closes the store the
@@ -476,9 +494,9 @@ pub(crate) fn with_offline_store<D, T>(
             }
         }
         Ok(_) => {}
-        Err(e) => {
+        Err(failed) => {
             let _ = off.abort();
-            return Err(e);
+            return Err(failed.error);
         }
     }
     match act(&off, decided) {
@@ -690,6 +708,17 @@ fn run_clone(store: &Path, source: &str, name: Option<&str>, kind: CloneKind, js
         print_line(format_args!("{id}"))?;
     }
     Ok(())
+}
+
+/// Make a tag at `commit`, with `commit` as its parent (the shape of a tag
+/// of `root clone --kind tag`), and the property `name` when `name` is
+/// given. One synced `RefPut`; the name rules are the caller's check. The
+/// tag of `root commit --snapshot`.
+pub(crate) fn snapshot_tag(meta: &DictMetadataStore, commit: ObjectKey, name: Option<&str>, now: Now) -> Result<RefId, Box<dyn Error>> {
+    let id = RefId::new_v7(now.ms, content::random_bytes::<10>()?);
+    let props = name.iter().map(|n| ("name".to_owned(), (*n).to_owned())).collect();
+    meta.put_ref(RefEntry { id, kind: RefKind::Tag, target: commit, created_at: now.secs, parent: Some(commit), props })?;
+    Ok(id)
 }
 
 // ── root delete ───────────────────────────────────────────────────────────────
@@ -944,7 +973,7 @@ struct Committed {
     commit: String,
     /// True when this command wrote a commit object for the ref.
     new: bool,
-    /// The tag that the command made (none in this release).
+    /// The ID of the tag of `--snapshot` (none without it).
     tag: Option<String>,
 }
 
@@ -954,16 +983,25 @@ struct Committed {
 /// write log that a crash left: the recovery of a mount start
 /// (`recover_pending_log`) replays it onto its owner and commits it, with
 /// `message` only when the owner is the selected ref. The expiry pass runs
-/// only when a ref has ended. With no log and no ended ref the store is not
-/// opened to write (`open_offline` makes a segment file and `finish` writes a
-/// root record), so nothing is written. The hash is printed after the commit
-/// is synced.
-fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
+/// only when a ref has ended. With no log, no ended ref and no `snapshot`
+/// the store is not opened to write (`open_offline` makes a segment file and
+/// `finish` writes a root record), so nothing is written. The hash is printed
+/// after the commit is synced.
+///
+/// `snapshot` (CONTEXT [--snapshot]): after the replay, the driver
+/// [`run_locked`] runs with the held lock (the expiry pass first, as for
+/// each command that makes a ref) and makes a tag at the target of the ref
+/// ([`snapshot_tag`]); the tag ID is printed after the hash. The name is
+/// checked before the replay.
+fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: bool, name: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
     // The encoder asserts the limit: refuse it before anything is opened.
     if let Some(m) = message
         && m.len() > MAX_MESSAGE
     {
         return Err(format!("the message is {} bytes; a commit message is at most {MAX_MESSAGE} bytes", m.len()).into());
+    }
+    if let Some(n) = name {
+        validate_name(n).map_err(|e| format!("the name {} is refused: {e}", printable(n)))?;
     }
     let message = message.filter(|m| !m.is_empty());
     content::require_store(store)?;
@@ -1013,28 +1051,48 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, json: bool
         state = scan()?;
     }
 
-    // The expiry pass, only when it has a ref to remove.
-    let now = Now::read().secs;
-    if expiry::has_ended_ref(&state.registry, state.head.map(|h| h.owner), now) {
-        let off = open_offline(store, &lock, &state)?;
-        match expiry::run_pass(&off.meta, store, now) {
-            Ok(_) => off.finish()?,
-            Err(e) => {
-                let _ = off.abort();
-                return Err(e);
+    let ended = || format!("ref {id} has ended; the expiry pass removed it");
+    let (target, tag) = if snapshot {
+        // The driver: the expiry pass, then the tag at the target that the
+        // ref has after the pass (a ref that the pass removed is refused).
+        run_locked(
+            store,
+            &lock,
+            |view| Ok((view.registry.get(&id).ok_or_else(ended)?.target, view.now)),
+            |off, (target, now)| Ok((target, Some(snapshot_tag(&off.meta, target, name, now)?))),
+        )?
+    } else {
+        // The expiry pass, only when it has a ref to remove.
+        let now = Now::read().secs;
+        if expiry::has_ended_ref(&state.registry, state.head.map(|h| h.owner), now) {
+            let off = open_offline(store, &lock, &state)?;
+            let pass = expiry::run_pass(&off.meta, store, now);
+            for note in expiry::notes(&pass) {
+                eprintln!("{note}");
             }
+            match pass {
+                Ok(_) => off.finish()?,
+                Err(failed) => {
+                    let _ = off.abort();
+                    return Err(failed.error);
+                }
+            }
+            state = scan()?;
         }
-        state = scan()?;
-    }
+        (state.registry.get(&id).ok_or_else(ended)?.target, None)
+    };
 
-    let target = state.registry.get(&id).ok_or_else(|| format!("ref {id} has ended; the expiry pass removed it"))?.target;
     if message.is_some() && !new {
         eprintln!("note: ref {id} has no change since commit {}; the message is not stored", target.to_hex());
     }
     if json {
-        print_line(format_args!("{}", serde_json::to_string(&Committed { id: id.to_string(), commit: target.to_hex(), new, tag: None })?))?;
+        let tag = tag.map(|t| t.to_string());
+        print_line(format_args!("{}", serde_json::to_string(&Committed { id: id.to_string(), commit: target.to_hex(), new, tag })?))?;
     } else {
         print_line(format_args!("{}", target.to_hex()))?;
+        if let Some(tag) = tag {
+            print_line(format_args!("{tag}"))?;
+        }
     }
     Ok(())
 }
@@ -1050,7 +1108,7 @@ pub fn run_root(cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
         RootCmd::Clone { store, source, name, kind } => run_clone(&store, &source, name.as_deref(), kind, json),
         RootCmd::Delete { store, target, force, gc } => run_delete(&store, &target, force, gc, json),
         RootCmd::Log { store, target } => run_log(&store, &target, json),
-        RootCmd::Commit { store, target, message } => run_commit(&store, target.as_deref(), message.as_deref(), json),
+        RootCmd::Commit { store, target, message, snapshot, name } => run_commit(&store, target.as_deref(), message.as_deref(), snapshot, name.as_deref(), json),
         RootCmd::List { store, kind } => {
             let state = read_registry(&store)?;
             let kind = kind.map(|k| k.kind());

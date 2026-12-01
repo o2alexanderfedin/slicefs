@@ -781,7 +781,7 @@ reads the last committed state. The command writes each line as it reads the
 commit and keeps one commit in memory, so a long chain needs no more memory
 than a short one.
 
-## `slicefs root commit <store> [<ref>] [-m MSG]`
+## `slicefs root commit <store> [<ref>] [-m MSG] [--snapshot [--name N]]`
 
 Commits the current state of a branch or a temporary branch, and prints the
 hash of the commit (66 hex digits). Without `<ref>`, the command commits the
@@ -798,16 +798,19 @@ log that a crash left. So the command does these steps, in this order:
    log of a mount). The `Replayed` line goes to stderr, not to stdout.
 2. If a ref has reached its end time, and that ref is not the owner of the
    head and not the default branch, the command runs the expiry pass (see the
-   section on expiry). Otherwise, the pass does not run.
-3. The command prints the target commit of the ref.
+   section on expiry). Otherwise, the pass does not run. With `--snapshot`,
+   the pass always runs.
+3. With `--snapshot`, the command makes a tag at the target commit of the ref
+   (see below).
+4. The command prints the target commit of the ref.
 
 When the log belongs to the ref of the command, the printed hash is the
 commit of the replay. Its tree has the replayed writes, and `MSG` is its
 message.
 
-When there is no log and no ref has reached its end time, the command does not
-open the store to write. It writes nothing and prints the hash that the ref
-has. If you give `-m`, the message is not stored, and the command prints this
+When there is no log, no ref has reached its end time and you do not give
+`--snapshot`, the command does not open the store to write. It writes nothing
+and prints the hash that the ref has. If you give `-m`, the message is not stored, and the command prints this
 note on stderr:
 
 ```
@@ -833,6 +836,24 @@ keeps the commit.
 65536 bytes. An empty message is the same as no message: `root log` shows
 `-` for it.
 
+### `--snapshot`
+
+`--snapshot` makes a tag at the commit that the command prints, also when
+there was no change. The tag has that commit as its target and as its
+parent, as a tag of `root clone --kind tag`. The tag has the property `name`
+only when you give `--name N`. The name follows the name rules of
+`root create`. The command does not check that the name is unused.
+
+With `--snapshot`, the command prints two lines: the commit hash, then the
+ID of the tag.
+
+`--name` needs `--snapshot`. Without `--snapshot`, the option parser refuses
+`--name` (exit code 2), and the command writes nothing.
+
+The tag is a new ref, so the expiry pass runs first, as for each command that
+makes a ref (see the section on expiry). The command checks the name before
+it writes anything, also before the replay of a write log.
+
 ### JSON output
 
 With the global flag `--json`, the command prints one line:
@@ -842,7 +863,8 @@ With the global flag `--json`, the command prints one line:
 ```
 
 `new` is `true` when the command wrote a new commit object for the ref, and
-`false` when it printed the hash that the ref had. `tag` is `null`. The
+`false` when it printed the hash that the ref had. `tag` is the ID of the tag
+of `--snapshot`, and `null` without `--snapshot`. The
 `Replayed` line and the notes go to stderr, so stdout has only the JSON line.
 
 ### Errors
@@ -852,11 +874,13 @@ command stops with exit code 1 and one of these messages:
 
 ```
 the message is <n> bytes; a commit message is at most 65536 bytes
+the name <name> is refused: <rule>
 the store has no default branch; give the ref: slicefs root commit <store> <ref>
 ref <id> is a tag: a tag or a pin names a fixed commit and takes no commit; commit a branch or a temporary branch
 ```
 
-For a pin, the last message says `is a pin`. The errors of the `<ref>`
+The rules of a name are in the section on `root create`. For a pin, the last
+message says `is a pin`. The errors of the `<ref>`
 argument are the same as for the other commands.
 
 If the expiry pass removes the ref of the command (a ref that has reached its
@@ -1057,9 +1081,10 @@ The pass runs at the start of each command that changes the store:
 `pin add` and `pin rm`. It runs after the command has the store lock and has
 opened the store, and before the command changes anything. Two more places
 run the pass: a mount start and an offline `slicefs gc` (see below).
-`root commit` runs the pass only when a ref has reached its end time, after
-the replay of a write log, so a `root commit` with no change writes nothing.
-No other command runs the pass.
+`root commit` runs the pass after the replay of a write log, and only when a
+ref has reached its end time, so a `root commit` with no change writes
+nothing. With `--snapshot`, `root commit` makes a ref, so it always runs the
+pass. No other command runs the pass.
 
 `root list`, `root log` and `pin list` never remove a ref. A pin that has
 ended stays in their output, with its end time in the column `EXPIRES`, until

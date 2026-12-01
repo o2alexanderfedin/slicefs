@@ -918,7 +918,11 @@ pub fn start(
         // the clock is correct again. The refs keep no end time until a start
         // with a clock that is not behind.
         let now = crate::roots::Now::read().secs;
-        let pass = crate::expiry::run_pass(fs.meta(), store_path, now).map_err(|e| format!("expiry at mount start failed: {e}"))?;
+        let pass = crate::expiry::run_pass(fs.meta(), store_path, now);
+        for note in crate::expiry::notes(&pass) {
+            eprintln!("{note}");
+        }
+        let pass = pass.map_err(|e| format!("expiry at mount start failed: {e}"))?;
         if !pass.clock_behind {
             crate::mount_target::sweep_temp_refs(fs.meta(), store_path, now).map_err(|e| format!("the end time of a temporary branch at mount start failed: {e}"))?;
         }
