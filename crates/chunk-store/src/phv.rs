@@ -388,7 +388,8 @@ mod tests {
         assert!(empty.is_empty());
         assert_eq!(empty.len(), 0);
         let v = LiveVector::new(empty, Box::new(|_| true));
-        assert!(v.is_empty() && v.len() == 0);
+        assert!(v.is_empty());
+        assert_eq!(v.len(), 0);
         let keys = ids(5000, 7);
         let (f, _) = build(&keys);
         assert!(!f.is_empty());
