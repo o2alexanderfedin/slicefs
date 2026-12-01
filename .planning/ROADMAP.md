@@ -324,7 +324,7 @@ Plans:
   2. On an unmounted ref whose write log a crash left behind, `root commit` replays the log and then commits, so the printed commit holds the replayed writes
   3. With the store mounted, `root create|list|set|unset|clone|delete|commit` and `pin add|list|rm` run against the live mount through the `ctl/` spool (one file per request, atomic rename, UUIDv7 names, a result file); they return while a GC runs, because a thread other than the GC thread serves them, and stale requests are removed at the next mount start
   4. A command decides online versus offline by the store flock (it tries the offline lock first); a read-only mount refuses registry changes with a clear message; a mount under `--wal no-wal` still syncs registry records before a request returns
-**Plans**: 6/8 plans executed (serial, one per wave)
+**Plans**: 7/8 plans executed (serial, one per wave)
 
 Plans:
 - [x] 35-01-PLAN.md — tracer: commit core (message and own outcome), offline root commit with replay; nothing to do writes nothing (ROOT-06)
@@ -333,7 +333,7 @@ Plans:
 - [x] 35-04-PLAN.md — online root commit: durable at the reply (no-wal too), open files, --snapshot in the same request, tag mounts (ROOT-06, LIVE-01, LIVE-02)
 - [x] 35-05-PLAN.md — shared driver; online set, unset, clone; update_ref; a promoted temp ref stays at the unmount (LIVE-01, LIVE-02)
 - [x] 35-06-PLAN.md — online root create on its own StoreIo; fresh-target check proved with a parked GC, or the documented refusal (LIVE-01)
-- [ ] 35-07-PLAN.md — online root delete (--gc through the mount), pin add, pin rm; interim refusal removed (LIVE-01, LIVE-02)
+- [x] 35-07-PLAN.md — online root delete (--gc through the mount), pin add, pin rm; interim refusal removed (LIVE-01, LIVE-02)
 - [ ] 35-08-PLAN.md — every command against a GC parked in the mark and the sweep; waits named; live roots-smoke; docs sweep (LIVE-01, ROOT-06)
 
 ### Phase 36: Rehash, crash tests and docs
@@ -366,5 +366,5 @@ Plans:
 | 32. GC hardening and registry scale | 5/5 | Complete    | 2026-11-30 |
 | 33. Offline root and pin commands | 11/11 | Complete    | 2026-11-30 |
 | 34. Mount, write-log owner and temporary branches | 8/8 | Complete    | 2026-12-01 |
-| 35. Root commit and live operations | 6/8 | In Progress | - |
+| 35. Root commit and live operations | 7/8 | In Progress | - |
 | 36. Rehash, crash tests and docs | 0/TBD | Not started | - |

@@ -54,7 +54,7 @@
 ### Live operations
 
 - [ ] **LIVE-01**: On a mounted store, the root and pin commands go to the mount through a `ctl/` request spool (one file per request, atomic rename, UUIDv7 names, a result file, stale requests removed at mount start), served by a thread that is not the GC thread.
-- [ ] **LIVE-02**: A command decides online versus offline by the store flock (it tries the offline lock first); a read-only mount refuses registry changes with a clear message.
+- [x] **LIVE-02**: A command decides online versus offline by the store flock (it tries the offline lock first); a read-only mount refuses registry changes with a clear message.
 
 ### Rehash, scrub, crash tests, docs
 
@@ -125,7 +125,7 @@
 | GC-02 | Phase 32 | Complete |
 | GC-03 | Phase 32 | Complete |
 | LIVE-01 | Phase 35 | Pending |
-| LIVE-02 | Phase 35 | Pending |
+| LIVE-02 | Phase 35 | Complete |
 | OPS-01 | Phase 36 | Pending |
 | OPS-02 | Phase 36 | Pending |
 | OPS-03 | Phase 36 | Pending |

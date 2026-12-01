@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 35
 current_phase_name: Root commit and live operations
-current_plan: 7
+current_plan: 8
 status: executing
-stopped_at: Completed 35-06-PLAN.md
-last_updated: "2026-12-01T18:26:05.292Z"
+stopped_at: Completed 35-07-PLAN.md
+last_updated: "2026-12-01T19:48:09.035Z"
 last_activity: 2026-12-01
 last_activity_desc: Phase 34 complete, transitioned to Phase 35
-state_head: 5b9346ce689501d9537d8713275bb992a08c7655
+state_head: 8467d3e8c0cfea3930f3e3c7d3b6fda4a7ebe296
 progress:
   total_phases: 6
   completed_phases: 4
   total_plans: 42
-  completed_plans: 40
+  completed_plans: 41
   percent: 67
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 35 of 36 (Root commit and live operations)
-Current Plan: 7
+Current Plan: 8
 Total Plans in Phase: 8
 Status: Ready to execute
 Last activity: 2026-12-01 — Phase 34 complete, transitioned to Phase 35
@@ -79,6 +79,7 @@ Progress: [███████░░░] 67% (0 of 6 phases)
 | Phase 35 P04 | 38min | 3 tasks | 8 files |
 | Phase 35 P05 | 35min | 3 tasks | 11 files |
 | Phase 35 P06 | 42min | 3 tasks | 9 files |
+| Phase 35 P07 | 80min | 3 tasks | 10 files |
 
 ## Accumulated Context
 
@@ -132,6 +133,10 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 35]: remove_temp checks the kind before the shutdown check: a temp ref promoted while mounted stays at a clean unmount and after a crash (TempEnd::Promoted, F13)
 - [Phase 35]: 35-06: root create on a mount works during a GC (Branch A): put_ref_fresh publishes only when gc_state equals the state read before the first put; one retry
 - [Phase 35]: 35-06: the scratch commit of root create uses its own StoreIo with the tree salt of the store (F14)
+- [Phase 35]: 35-07: online root delete refuses the mounted ref by its ID before every rule (also --force); act_delete keeps the offline crash order with a hook for the owner detach
+- [Phase 35]: 35-07: online root delete --gc: the client asks the GC thread of the mount through gc.request after the reply and prints GC: <outcome>; the request thread never runs a GC
+- [Phase 35]: 35-07: pin add on a mount stays on put_ref (protocol C): a raw hash that no ref names is refused with GcRunning during a GC
+- [Phase 35]: 35-07: GcChangedDuringVerify text is now 'the GC state changed before the write of the ref to target <hash>' (true for put_ref and put_ref_fresh)
 
 ### Pending Todos
 
@@ -192,8 +197,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T18:26:03.857Z
-Stopped at: Completed 35-06-PLAN.md
+Last session: 2026-12-01T19:48:08.001Z
+Stopped at: Completed 35-07-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
