@@ -796,9 +796,9 @@ log that a crash left. So the command does these steps, in this order:
 1. If a crash left a write log, the command replays the log onto the ref that
    owns it and commits it, as a mount start does (see the section on the write
    log of a mount). The `Replayed` line goes to stderr, not to stdout.
-2. If a ref has reached its end time, the command runs the expiry pass (see
-   the section on expiry). If no ref has reached its end time, the pass does
-   not run.
+2. If a ref has reached its end time, and that ref is not the owner of the
+   head and not the default branch, the command runs the expiry pass (see the
+   section on expiry). Otherwise, the pass does not run.
 3. The command prints the target commit of the ref.
 
 When the log belongs to the ref of the command, the printed hash is the
