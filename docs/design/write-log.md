@@ -202,8 +202,9 @@ the mount chooses its ref. The steps of `start`, in order:
     writable mount only), then, last, the request thread of the root and pin
     commands (also a tag or pin mount). The request server has two parts. Right
     after the root lock of the ref (after step 8; for a tag or pin mount, after
-    step 4), the start makes `ctl/` (mode 0700) or sets its mode, removes every
-    file in it except `server.lock`, and takes `ctl/server.lock`. A refusal
+    step 4), the start makes `ctl/` (mode 0700) or sets its mode (a `ctl/` of
+    another user refuses the mount), removes every file in it except a regular
+    `server.lock`, and takes `ctl/server.lock`. A refusal
     there leaves no thread. In this step only the thread starts. A client sends
     a request only when it sees the server lock, and the thread claims requests
     only after this step, so no request reaches the steps before the root lock.

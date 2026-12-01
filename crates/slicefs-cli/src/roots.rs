@@ -137,16 +137,31 @@ pub fn read_registry(store: &Path) -> Result<StoreState, Box<dyn Error>> {
 }
 
 /// The registry for `root list` and `pin list`, with no store lock (F8):
-/// when a mount serves requests (`ctl::server_live`), the registry of the
-/// mount in RAM, and its notes go to stderr; else the committed state of
-/// the segments ([`read_registry`]).
+/// when a mount serves requests (`ctl::probe`), the registry of the mount in
+/// RAM, and its notes go to stderr; else the committed state of the
+/// segments ([`read_registry`]). When the server lock cannot be read
+/// (review WR-04), or the mount ends before it answers (review IN-05), a
+/// note on stderr says so, and the list is the committed state.
 pub(crate) fn list_registry(store: &Path) -> Result<Registry, Box<dyn Error>> {
-    if crate::ctl::server_live(store) {
-        let (registry, notes) = crate::ctl::registry(store)?;
-        for note in notes {
-            eprintln!("{note}");
+    match crate::ctl::probe(store) {
+        crate::ctl::Server::Live => match crate::ctl::registry(store) {
+            Ok((registry, notes)) => {
+                for note in notes {
+                    eprintln!("{note}");
+                }
+                return Ok(registry);
+            }
+            // The mount ended first, or its reply did not come (reviews
+            // IN-05, IN-01): the store has its committed state.
+            Err(e) if e.is::<crate::ctl::Gone>() => {
+                eprintln!("note: the mount of {} gave no answer; the list shows the last committed state of the store", store.display());
+            }
+            Err(e) => return Err(e),
+        },
+        crate::ctl::Server::Absent => {}
+        crate::ctl::Server::Unknown(e) => {
+            eprintln!("note: {} cannot be read ({e}); the list shows the last committed state of the store", crate::ctl::server_lock_path(store).display());
         }
-        return Ok(registry);
     }
     Ok(read_registry(store)?.registry)
 }

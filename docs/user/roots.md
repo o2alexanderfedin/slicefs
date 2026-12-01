@@ -960,8 +960,9 @@ The mounted ref:
   the registry are synced, under each `--wal-strategy` (also `no-wal`). A
   crash of the mount after the reply keeps the commit.
 - With no change, the reply is the hash that the ref has, and the mount
-  writes nothing. A change is a change that is not committed, or a file that
-  is open and has a write since its last flush.
+  writes nothing, except the removals of the expiry pass of step 5. A change
+  is a change that is not committed, or a file that is open and has a write
+  since its last flush.
 - A file that is still open: the bytes that its handle wrote in order are in
   the commit. Bytes that are only in RAM (writes out of order, and a changed
   part of an old file) are not in the commit, as for the commit timer. A
@@ -1004,9 +1005,12 @@ the mount has no ref; give the ref: slicefs root commit <store> <ref>
 
 The commit of the request waits for at most three commits: the commit that
 the start of a GC makes, one other commit (for example of the commit timer),
-and its own commit. Each ref change of the request (a removal of the expiry
-pass, the tag of `--snapshot`) also waits for at most one commit that runs at
-that time, and one sync of the write log. The request does not wait for the rest of a GC.
+and its own commit. While the request runs, the mount makes no other commit:
+the commit timer and the start of a GC wait for the end of the request. So
+the tag of `--snapshot` is at the commit that the command prints, also while
+a GC runs. Each ref change of the request (a removal of the expiry pass, the
+tag of `--snapshot`) waits for one sync of the write log. The request does
+not wait for the rest of a GC.
 
 ### `--snapshot`
 
@@ -1261,6 +1265,16 @@ A command that changes the store first tries the store lock (an exclusive
 - When the lock is free, the command takes it and runs on the store.
 - When a mount holds the lock, and the request server of that mount holds
   `ctl/server.lock`, the command goes to the mount.
+- When the lock is held and the command cannot read `ctl/server.lock` (for
+  example, a mount of another user holds the store, and `ctl/` has mode
+  0700), the command cannot ask a mount, and it stops with this message:
+
+  ```
+  <store> is in use, and <store>/ctl/server.lock cannot be read (<cause>), so the command cannot ask a mount; run it as the user of the mount, or retry when the store is free
+  ```
+
+  `<cause>` is the error of the system, for example `Permission denied (os
+  error 13)`.
 - Else (another command holds the lock, or a mount starts or stops now), the
   command stops with this message:
 
@@ -1276,13 +1290,26 @@ A `mount.lock` file alone never decides: a crash leaves it.
 of a mount holds `ctl/server.lock`, they ask the mount for its refs. Else they
 read the store. The output is the same in the two cases.
 
+When they cannot read `ctl/server.lock`, they read the store, and they print
+this note on stderr:
+
+```
+note: <store>/ctl/server.lock cannot be read (<cause>); the list shows the last committed state of the store
+```
+
 ### The request files
 
 The requests go through files in the folder `ctl/` of the store:
 
 - The mount makes `ctl/` with mode 0700 when it starts, or sets that mode. If
   `ctl` is there and is not a folder, the mount stops with `<store>/ctl is not
-  a directory; remove it, then mount again`.
+  a directory; remove it, then mount again`. If `ctl/` belongs to a user
+  other than the user of the mount, the mount stops with `<store>/ctl belongs
+  to another user (uid <n>); remove it, then mount again`. `<n>` is the user
+  ID of the owner.
+- The server opens `ctl/server.lock` and writes its replies with no symlink
+  followed. A `server.lock` that is not a regular file is removed at the
+  mount start.
 - A request is one file, named by a UUIDv7. The command writes
   `<id>.req.tmp` and renames it to `<id>.req`. The server renames it to
   `<id>.running`, runs it, writes `<id>.res.tmp` and renames it to
@@ -1305,21 +1332,44 @@ the command stops with this message:
 the mount of <store> ended before it answered request <store>/ctl/<id>.req; the request may or may not have run; root list shows the refs now
 ```
 
-The command also stops with this message when none of the files of its
-request (`<id>.req`, `<id>.running` and `<id>.res`) is in `ctl/`. That occurs
-when an unmount and a new mount start come inside one look: the new mount
-start removed the request.
+When none of the files of its request (`<id>.req`, `<id>.running` and
+`<id>.res`) is in `ctl/`, the command stops with this message:
+
+```
+the files of request <store>/ctl/<id>.req are gone with no answer: a new mount start removed them, or the mount could not write its reply; the request may or may not have run; root list shows the refs now
+```
+
+That occurs when an unmount and a new mount start come inside one look (the
+new mount start removed the request), or when the mount could not write its
+reply (for example on a full disk). In the second case the mount still runs,
+and it writes the cause on its stderr.
+
+`root list` and `pin list` do not stop in these cases. They read the store,
+and they print this note on stderr:
+
+```
+note: the mount of <store> gave no answer; the list shows the last committed state of the store
+```
 
 Ctrl-C stops the command, but the request stays, and the mount can still run
-it. The next mount start removes it.
+it. Then its reply (`<id>.res`) stays in `ctl/`, because no command reads it.
+A `<id>.req.tmp` of a command that stopped before its rename also stays. The
+next mount start removes these files.
 
 At an unmount, the mount stops the request thread before its final commit.
 The stop waits for the request that runs at that time, if there is one.
 
+If the mount fails while it runs a request (a panic), the request thread
+goes on with the next request, and the command stops with this message:
+
+```
+the mount failed while it ran request <id>: <cause>; the request may or may not have run; root list shows the refs now
+```
+
 ### Files that a mount left
 
-A mount start removes every file in `ctl/` except `server.lock` before it
-takes the server lock. So a request that a crashed mount left never runs.
+A mount start removes every file in `ctl/` except a regular `server.lock`
+before it takes the server lock. So a request that a crashed mount left never runs.
 
 ### A store that this release can only read
 
@@ -1360,7 +1410,20 @@ for the requests before it. The server and the command look for files every
   clone`, `root delete`, `pin add`, `pin rm`, and the tag of `root commit
   --snapshot`) waits for at most one commit and one sync of its record.
   The expiry pass of the command (see "Expiry") adds one such wait for each
-  ended ref that it removes.
+  ended ref that it removes. Two requests wait more:
+  - `root delete --force` of the default branch writes two synced records:
+    the removal of the property `default`, then the removal of the ref. Each
+    one waits for at most one commit and one sync.
+  - `root create` makes a commit of an empty tree before its record. That
+    commit syncs the chunk store of the mount, so it also waits for the
+    pack data of the mount that is not synced yet. When a GC begins during
+    that commit, the command makes the commit one more time.
+- `root commit`, `root clone` and `pin add --ref` stop the commits of the
+  mount from the read of a commit to the write of the ref at that commit:
+  the commit timer and the start of a GC wait for the end of the request.
+  So the clone, the pin and the tag of `--snapshot` are at the commit that
+  the command read, and the mount does not read the state of that commit
+  to write them, also while a GC runs.
 - `pin add <commit>` of a hash that no ref names reads every object of the
   state of that commit before it writes the pin, with no lock held. On a
   large state this takes a long time. It reads that state one time, or two

@@ -459,8 +459,10 @@ pub enum RootCmd {
     /// Without REF: the default branch (on a mounted store: the mounted ref).
     /// If a crash left a write log, the command first replays it onto the
     /// ref that owns it and commits it. With no change and no --snapshot, it
-    /// prints the hash that the ref has and writes nothing. With --snapshot, it also makes a tag at the
-    /// printed commit and prints the ID of the tag on a second line. A tag or
+    /// prints the hash that the ref has and writes nothing, except the
+    /// removals of the expiry pass when a ref has ended. With --snapshot, it
+    /// also makes a tag at the printed commit and prints the ID of the tag on
+    /// a second line. A tag or
     /// a pin is refused. On a mounted store, the mount runs the command: it
     /// commits the mounted ref, or prints the commit of another ref.
     Commit {

@@ -54,6 +54,19 @@ fn slicefs(args: &[&std::ffi::OsStr]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_slicefs")).args(args).output().expect("run slicefs")
 }
 
+/// Review IN-04: the help of `root commit` says that the expiry pass can
+/// write when there is no change (the docs say so too).
+#[test]
+fn commit_help_names_the_writes_of_the_expiry_pass() {
+    let out = slicefs(&["root".as_ref(), "commit".as_ref(), "--help".as_ref()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let help = String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        help.contains("With no change and no --snapshot, it prints the hash that the ref has and writes nothing, except the removals of the expiry pass when a ref has ended."),
+        "{help}"
+    );
+}
+
 /// `slicefs root <sub> <store> <extra...>`.
 fn root(sub: &str, store: &Path, extra: &[&str]) -> Output {
     let mut args: Vec<&std::ffi::OsStr> = vec!["root".as_ref(), sub.as_ref(), store.as_os_str()];

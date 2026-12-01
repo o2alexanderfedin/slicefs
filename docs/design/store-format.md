@@ -378,7 +378,10 @@ A read-only mount makes no `mount.lock`, so the commands that look for
   The thread holds an exclusive `flock` on `ctl/server.lock` for its whole
   life. The mount takes this lock with a short retry (250 ms), right after
   the root lock of its ref. Before that, it makes `ctl/` (mode 0700) or sets
-  its mode, and removes every other file in `ctl/`. The thread starts last,
+  its mode, and removes every other file in `ctl/`. A `ctl/` of another user
+  refuses the mount, and a `server.lock` that is not a regular file is
+  removed. The open of the lock and the writes of the replies follow no
+  symlink. The thread starts last,
   after the flusher, the online GC and the commit timer. A client probes the
   lock shared, once, with no retry, and never makes the file: a held lock is
   a live server. The kernel frees the lock when the process ends, also at a

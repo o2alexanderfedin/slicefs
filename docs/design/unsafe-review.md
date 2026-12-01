@@ -230,6 +230,19 @@ next entry is the check for that.
 - **Note**: the `SAFETY` comment is above the `zeroed` line, not above the
   call. A comment-only follow-up.
 
+### ctl.rs: `geteuid` in `euid`
+
+- **File and item**: `crates/slicefs-cli/src/ctl.rs`, `euid`.
+- **What it does**: reads the effective user ID of the process. A mount
+  start compares it with the owner of `<store>/ctl` and refuses a folder of
+  another user (review WR-03 of Phase 35).
+- **Safety argument**: `geteuid` takes no argument and touches no memory of
+  the caller. POSIX says that it always succeeds.
+- **How it is tested**: every test that starts a server on a `ctl/` that is
+  there already, for example
+  `ctl::tests::a_symlink_server_lock_is_removed_and_not_followed`, in
+  `cargo test` of the CI jobs `linux` and `macos`.
+
 ### fuset_watch.rs: `getfsstat` in `is_mounted`
 
 - **File and item**: `crates/slicefs-cli/src/fuset_watch.rs`,
@@ -675,6 +688,7 @@ compares these lines with the code.
 - count: crates/metadata/tests/gc_prolly_memory_tests.rs 9
 - count: crates/metadata/tests/xattr_memory_tests.rs 9
 - count: crates/slicefs-cli/src/alloc_tune.rs 4
+- count: crates/slicefs-cli/src/ctl.rs 1
 - count: crates/slicefs-cli/src/filesystem.rs 4
 - count: crates/slicefs-cli/src/fuset_watch.rs 1
 - count: crates/slicefs-cli/src/gc_pacing.rs 2

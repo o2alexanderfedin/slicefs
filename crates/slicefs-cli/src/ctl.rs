@@ -21,8 +21,9 @@
 //! A mount start (a writable mount, and a tag or pin mount of a writable
 //! store) does three steps in this order, after the root lock and before
 //! the flusher, the online GC and the commit timer start ([`prepare`]):
-//! make `ctl/` with mode 0700 (or set that mode), remove every file in it
-//! except `server.lock`, then take the lock. The thread starts last
+//! make `ctl/` with mode 0700 (or set that mode; a `ctl/` of another user
+//! refuses the mount), remove every file in it except a regular
+//! `server.lock`, then take the lock. The thread starts last
 //! ([`start_server`]). The cleanup comes before the lock, so it never
 //! removes the request of a client that saw the lock (Pitfall 5); a stale
 //! request of a crashed mount never runs. A mount of a store that this
@@ -38,7 +39,7 @@
 use std::error::Error;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -160,19 +161,25 @@ pub(crate) struct Prepared {
 }
 
 /// The first part of a server start: `ctl/` with mode 0700, every file in
-/// it except `server.lock` removed, then the exclusive lock on
-/// `server.lock`. A `ctl` that is not a directory refuses the mount.
+/// it except a regular `server.lock` removed, then the exclusive lock on
+/// `server.lock`. A `ctl` that is not a directory, or that belongs to
+/// another user than the user of the mount, refuses the mount (the spool
+/// is private: review WR-03). The open of `server.lock` follows no symlink.
 pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
     let dir = store.join(CTL_DIR);
     match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() => std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?,
+        Ok(m) if m.is_dir() => {
+            check_owner(store, m.uid(), euid())?;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
         Ok(_) => return Err(format!("{}/{CTL_DIR} is not a directory; remove it, then mount again", store.display()).into()),
         Err(e) if e.kind() == ErrorKind::NotFound => std::fs::DirBuilder::new().mode(0o700).create(&dir)?,
         Err(e) => return Err(e.into()),
     }
     for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;
-        if entry.file_name() == SERVER_LOCK {
+        // `file_type` does not follow a symlink.
+        if entry.file_name() == SERVER_LOCK && entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
         let path = entry.path();
@@ -186,7 +193,16 @@ pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
             Err(e) => return Err(format!("cannot remove {}: {e}", path.display()).into()),
         }
     }
-    let file = header::Flock(OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(SERVER_LOCK))?);
+    let path = dir.join(SERVER_LOCK);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let file = header::Flock(file);
     let t = Instant::now();
     loop {
         match file.0.try_lock() {
@@ -199,6 +215,22 @@ pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
     }
+}
+
+/// Refuse a `ctl` folder of `store` whose owner `owner` is not `euid`, the
+/// user of the mount: another user could read and write the spool.
+fn check_owner(store: &Path, owner: u32, euid: u32) -> Result<(), Box<dyn Error>> {
+    if owner == euid {
+        return Ok(());
+    }
+    Err(format!("{}/{CTL_DIR} belongs to another user (uid {owner}); remove it, then mount again", store.display()).into())
+}
+
+/// The effective user ID of the process.
+fn euid() -> u32 {
+    // SAFETY: `geteuid` takes no argument, touches no memory of the caller
+    // and always succeeds (POSIX).
+    unsafe { libc::geteuid() }
 }
 
 /// The last part of a server start: spawn the thread `slicefs-ctl`. It owns
@@ -223,7 +255,9 @@ pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: 
             if fs.is_shut_down() {
                 continue;
             }
-            serve_once(&dir, || fs.is_shut_down(), |op| handle(&fs, &store, node_id, op));
+            // A stop with no shutdown first (a crash, `Started::stop`) also
+            // ends the claims: the stop waits for at most one request.
+            serve_once(&dir, || fs.is_shut_down() || signal.is_stopped(), |op| handle(&fs, &store, node_id, op));
         }
         // The lock goes last, after the last reply.
         drop(lock);
@@ -260,6 +294,9 @@ fn handle(fs: &SliceFsFilesystem, store: &Path, node_id: [u8; 16], op: Op) -> (R
         }
         Op::Clone { source, name, kind } => {
             let mut notes = Vec::new();
+            // The head lock from the read of the source to the write of the
+            // clone (review WR-02): the source can be the mounted ref.
+            let _head = fs.hold_head();
             let r = change(
                 fs,
                 store,
@@ -293,6 +330,10 @@ fn handle(fs: &SliceFsFilesystem, store: &Path, node_id: [u8; 16], op: Op) -> (R
         }
         Op::PinAdd { hash, from_ref, name, ttl } => {
             let mut notes = Vec::new();
+            // `--ref`: the head lock from the read of the target to the
+            // write of the pin (review WR-02). A hash can need a verify of
+            // its whole state, so it runs with no head lock.
+            let _head = from_ref.is_some().then(|| fs.hold_head());
             let r = change(
                 fs,
                 store,
@@ -354,6 +395,7 @@ fn change<D, T>(
     if !report.removed.is_empty() {
         decided = decide_now()?;
     }
+    fs.run_request_hook();
     act(fs.meta(), decided)
 }
 
@@ -392,6 +434,10 @@ pub(crate) fn read_only_refusal(fs: &SliceFsFilesystem, store: &Path) -> Box<dyn
 ///    sync. Another ref, or a read-only mount: the target, no write;
 /// 7. `snapshot`: the tag at the commit of step 6, in the same request
 ///    (research F5).
+///
+/// The request holds the head lock (`SliceFsFilesystem::hold_head`) from
+/// its start to its end, so the commit of step 6 is still the head or the
+/// target of the ref at step 7, and the tag needs no verify of the state.
 fn commit(
     fs: &SliceFsFilesystem,
     store: &Path,
@@ -401,6 +447,10 @@ fn commit(
     name: Option<&str>,
     notes: &mut Vec<String>,
 ) -> Result<Reply, Box<dyn Error>> {
+    // The head lock for the whole request (review WR-02): no other commit
+    // moves the head between the commit (or the read of the target) and the
+    // tag of `--snapshot`.
+    let head = fs.hold_head();
     crate::roots::check_commit_args(message.as_deref(), name)?;
     let message = message.filter(|m| !m.is_empty());
     let owner = fs.meta().owner();
@@ -427,14 +477,19 @@ fn commit(
         Ok(fs.meta().registry().get(&id).ok_or_else(|| crate::roots::ended_text(&id))?.target)
     };
     let (commit, new) = if id == owner && writable && (fs.meta().has_uncommitted_changes() || fs.has_open_writes()) {
-        match commit_timer::commit_now(fs, &fs.commit_gate(), message).map_err(|e| format!("commit failed: {e}"))? {
+        match commit_timer::commit_now(fs, &fs.commit_gate(), message, &head).map_err(|e| format!("commit failed: {e}"))? {
             None => return Err(ENDING.into()),
             Some(o) => (o.commit, o.new),
         }
     } else {
         (target()?, false)
     };
-    let tag = if snapshot { Some(crate::roots::snapshot_tag(fs.meta(), commit, name, now)?.to_string()) } else { None };
+    let tag = if snapshot {
+        fs.run_request_hook();
+        Some(crate::roots::snapshot_tag(fs.meta(), commit, name, now)?.to_string())
+    } else {
+        None
+    };
     Ok(Reply::Committed { r#ref: id.to_string(), commit: commit.to_hex(), new, tag })
 }
 
@@ -446,9 +501,27 @@ fn request_id(name: &str) -> Option<RefId> {
     (id.to_string() == text).then_some(id)
 }
 
+/// The error reply of request `id` whose handler failed with the panic
+/// `payload` (review IN-05). The panic hook printed it on the stderr of the
+/// mount already.
+fn panic_text(id: &RefId, payload: &(dyn std::any::Any + Send)) -> String {
+    let what = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("a panic");
+    format!("the mount failed while it ran request {id}: {what}; the request may or may not have run; root list shows the refs now")
+}
+
 /// Serve every request in `dir` once, the oldest first (UUIDv7 names sort
-/// by time). `is_shut_down` is checked before each claim: after the start
-/// of a shutdown, nothing more is claimed. A name that is not a request, or
+/// by time). A panic in `handle` is caught: the request gets an error reply,
+/// and the thread lives on (review IN-05). This is safe enough to go on:
+/// the locks of the shim have no poison and the guards drop on the unwind,
+/// and each registry change is one record that is written before it is
+/// applied in RAM. A std mutex that the panic poisoned (the `StoreIo` lock)
+/// fails each later request that needs it, with an error or a caught panic,
+/// and the reply says so. `is_shut_down` is checked before each claim: after the start
+/// of a shutdown or a stop of the thread, nothing more is claimed. A name that is not a request, or
 /// an entry that is not a regular file (a symlink), is left as it is.
 pub(crate) fn serve_once(
     dir: &Path,
@@ -474,18 +547,15 @@ pub(crate) fn serve_once(
             continue;
         }
         let (result, notes) = match read_request(&running, &id) {
-            Ok(op) => match handle(op) {
-                (Ok(reply), notes) => (Outcome::Ok(reply), notes),
-                (Err(e), notes) => (Outcome::Error(e), notes),
+            Ok(op) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(op))) {
+                Ok((Ok(reply), notes)) => (Outcome::Ok(reply), notes),
+                Ok((Err(e), notes)) => (Outcome::Error(e), notes),
+                Err(panic) => (Outcome::Error(panic_text(&id, panic.as_ref())), Vec::new()),
             },
             Err(e) => (Outcome::Error(e), Vec::new()),
         };
         let response = Response { schema: SCHEMA, id: id.to_string(), result, notes };
-        let tmp = dir.join(format!("{id}.res.tmp"));
-        let written = serde_json::to_vec(&response)
-            .map_err(std::io::Error::other)
-            .and_then(|body| std::fs::write(&tmp, body))
-            .and_then(|()| std::fs::rename(&tmp, dir.join(format!("{id}.res"))));
+        let written = serde_json::to_vec(&response).map_err(std::io::Error::other).and_then(|body| write_reply(dir, &id, &body));
         if let Err(e) = written {
             eprintln!("[slicefs-ctl] the reply to request {id} failed: {e}");
         }
@@ -493,9 +563,29 @@ pub(crate) fn serve_once(
     }
 }
 
+/// Write the reply `body` of `id`: `<id>.res.tmp`, then a rename to
+/// `<id>.res`. A stale `<id>.res.tmp` is removed first, and the new file is
+/// made with `create_new` (`O_EXCL`), so a symlink there is never followed
+/// (review WR-03).
+fn write_reply(dir: &Path, id: &RefId, body: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = dir.join(format!("{id}.res.tmp"));
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(body)?;
+    std::fs::rename(&tmp, dir.join(format!("{id}.res")))
+}
+
 /// Read and check the claimed request `path` of `id`.
 fn read_request(path: &Path, id: &RefId) -> Result<Op, String> {
-    let file = File::open(path).map_err(|e| format!("request {id} cannot be read: {e}"))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("request {id} cannot be read: {e}"))?;
     let mut body = Vec::new();
     file.take(MAX_BODY + 1).read_to_end(&mut body).map_err(|e| format!("request {id} cannot be read: {e}"))?;
     if body.len() as u64 > MAX_BODY {
@@ -523,36 +613,94 @@ pub(crate) enum Mode {
 
 /// Choose how a changing command runs: the store check and the header check
 /// (`Want::Write`), then the offline store lock. A free lock: offline. A busy
-/// lock and a live server ([`server_live`]): online. A busy lock and no
-/// server: the store is in use (an offline command runs, or a mount starts
-/// or stops). The choice reads the lock results only: never `mount.lock`,
-/// which a crash leaves, and never the text of an error (IN-10).
+/// lock and a live server ([`probe`]): online. A busy lock and no server: the
+/// store is in use (an offline command runs, or a mount starts or stops). A
+/// busy lock and a server lock that cannot be read (review WR-04): an error
+/// that names the lock file and the cause, because a retry does not help
+/// when the cause stays. The choice reads the lock results only: never
+/// `mount.lock`, which a crash leaves, and never the text of an error
+/// (IN-10).
 pub(crate) fn mode(store: &Path) -> Result<Mode, Box<dyn Error>> {
     crate::content::require_store(store)?;
     header::check(store, Want::Write)?;
     match header::try_lock_offline(store)? {
         Some(lock) => Ok(Mode::Offline(lock)),
-        None if server_live(store) => Ok(Mode::Online),
-        None => Err(format!(
-            "{} is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends",
-            store.display()
-        )
-        .into()),
+        None => match probe(store) {
+            Server::Live => Ok(Mode::Online),
+            Server::Absent => Err(format!(
+                "{} is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends",
+                store.display()
+            )
+            .into()),
+            Server::Unknown(e) => Err(format!(
+                "{} is in use, and {} cannot be read ({e}), so the command cannot ask a mount; run it as the user of the mount, or retry when the store is free",
+                store.display(),
+                server_lock_path(store).display()
+            )
+            .into()),
+        },
     }
 }
 
-/// True when a server holds `ctl/server.lock` of `store` now. Opens the
-/// existing file only and never makes it; one shared try, no retry.
-pub(crate) fn server_live(store: &Path) -> bool {
-    let Ok(file) = File::open(store.join(CTL_DIR).join(SERVER_LOCK)).map(header::Flock) else { return false };
-    matches!(file.0.try_lock_shared(), Err(std::fs::TryLockError::WouldBlock))
+/// What a probe of `ctl/server.lock` found (review WR-04).
+pub(crate) enum Server {
+    /// A server holds the lock now.
+    Live,
+    /// No server: the file is not there, the lock is free, or the file
+    /// system has no `flock` (F4).
+    Absent,
+    /// The file cannot be opened or probed, for example with no permission:
+    /// the command cannot tell whether a server runs.
+    Unknown(std::io::Error),
 }
+
+/// `ctl/server.lock` of `store`.
+pub(crate) fn server_lock_path(store: &Path) -> std::path::PathBuf {
+    store.join(CTL_DIR).join(SERVER_LOCK)
+}
+
+/// Probe `ctl/server.lock` of `store` now. Opens the existing file only and
+/// never makes it; one shared try, no retry.
+pub(crate) fn probe(store: &Path) -> Server {
+    let file = match File::open(server_lock_path(store)) {
+        Ok(f) => header::Flock(f),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Server::Absent,
+        Err(e) => return Server::Unknown(e),
+    };
+    match file.0.try_lock_shared() {
+        Err(std::fs::TryLockError::WouldBlock) => Server::Live,
+        Ok(()) => Server::Absent,
+        Err(std::fs::TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => Server::Absent,
+        Err(std::fs::TryLockError::Error(e)) => Server::Unknown(e),
+    }
+}
+
+/// True when a server holds `ctl/server.lock` of `store` now ([`probe`]).
+pub(crate) fn server_live(store: &Path) -> bool {
+    matches!(probe(store), Server::Live)
+}
+
+/// The error of [`send`] when the mount ended, or the files of the request
+/// went away, before an answer. `root list` and `pin list` then read the
+/// store (review IN-05).
+#[derive(Debug)]
+pub(crate) struct Gone(String);
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl Error for Gone {}
 
 /// Send `op` to the mount of `store` and wait for the answer, with no time
 /// limit. When the server lock goes free first, the mount ended: the error
-/// names the request file. The same error comes when none of the files of
-/// the request (`.req`, `.running`, `.res`) is there: an unmount and a new
-/// mount start inside one poll, and the new start removed the request.
+/// names the request file. When none of the files of the request (`.req`,
+/// `.running`, `.res`) is there, the error names the request file and the
+/// two causes: an unmount and a new mount start inside one poll (the new
+/// start removed the request), or a reply that the server could not write
+/// (review IN-01). Both errors are [`Gone`].
 /// Ctrl-C ends the client and leaves the request; the next mount start
 /// removes it.
 pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn Error>> {
@@ -570,13 +718,20 @@ pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn
     std::fs::rename(&tmp, &req)?;
     let res = dir.join(format!("{id}.res"));
     let running = dir.join(format!("{id}.running"));
-    let gone = || -> Answer {
-        Err(format!(
+    let ended = || -> Answer {
+        Err(Box::new(Gone(format!(
             "the mount of {} ended before it answered request {}; the request may or may not have run; root list shows the refs now",
             store.display(),
             req.display()
-        )
-        .into())
+        ))))
+    };
+    // The mount can still run here (review IN-01): a new mount start, or a
+    // reply that the server could not write (for example on a full disk).
+    let files_gone = || -> Answer {
+        Err(Box::new(Gone(format!(
+            "the files of request {} are gone with no answer: a new mount start removed them, or the mount could not write its reply; the request may or may not have run; root list shows the refs now",
+            req.display()
+        ))))
     };
     loop {
         if let Some(answer) = take_response(&res, &id)? {
@@ -586,13 +741,13 @@ pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn
             if let Some(answer) = take_response(&res, &id)? {
                 return answer;
             }
-            return gone();
+            return ended();
         }
         // The server moves a request from `.req` to `.running` to `.res`,
         // and each step makes the next file before the last one goes. So a
         // look in that order sees one of them while the request lives.
         if !req.exists() && !running.exists() && !res.exists() {
-            return gone();
+            return files_gone();
         }
         std::thread::sleep(POLL);
     }
@@ -805,6 +960,29 @@ mod tests {
         }
     }
 
+    /// Review IN-05: a panic in the handler of a request does not end the
+    /// server. The request gets an error reply, and the next request runs.
+    #[test]
+    fn a_panic_in_a_handler_gets_an_error_reply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let (first, second) = (id(1), id(2));
+        for r in [&first, &second] {
+            std::fs::write(dir.join(format!("{r}.req")), body(r)).unwrap();
+        }
+        let mut n = 0;
+        serve_once(dir, || false, |_| {
+            n += 1;
+            assert!(n > 1, "a test panic");
+            (Ok(Reply::Registry { checkpoint: String::new() }), Vec::new())
+        });
+        assert_eq!(
+            error_of(dir, &first),
+            format!("the mount failed while it ran request {first}: a test panic; the request may or may not have run; root list shows the refs now")
+        );
+        assert_eq!(response(dir, &second).result, Outcome::Ok(Reply::Registry { checkpoint: String::new() }));
+    }
+
     /// F2: after the start of a shutdown, nothing is claimed.
     #[test]
     fn nothing_is_claimed_after_the_shutdown() {
@@ -833,7 +1011,8 @@ mod tests {
     /// 35-03 handoff: an unmount and a new mount start inside one poll
     /// remove the request, and the lock of the new server looks live. With
     /// none of the files of its request there, `send` stops with the text
-    /// that names the request file.
+    /// that names the request file and the two causes (review IN-01: a
+    /// failed reply write also leaves no file).
     #[test]
     fn send_stops_when_its_request_is_gone() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -860,9 +1039,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let err = rx.recv_timeout(Duration::from_secs(5)).expect("send stopped").unwrap_err();
-        let prefix = format!("the mount of {} ended before it answered request {}/", store.display(), ctl.display());
+        let prefix = format!("the files of request {}/", ctl.display());
         assert!(err.starts_with(&prefix), "{err}");
-        assert!(err.ends_with(".req; the request may or may not have run; root list shows the refs now"), "{err}");
+        assert!(
+            err.ends_with(".req are gone with no answer: a new mount start removed them, or the mount could not write its reply; the request may or may not have run; root list shows the refs now"),
+            "{err}"
+        );
         drop(lock);
     }
 
@@ -880,6 +1062,74 @@ mod tests {
         prepare(tmp.path()).expect("the lock is free");
         assert!(t.elapsed() < Duration::from_millis(100), "no retry: {:?}", t.elapsed());
         drop(copy);
+    }
+
+    /// Review WR-03: a `ctl` folder of another user refuses the mount, with
+    /// a text that names the folder and the owner.
+    #[test]
+    fn a_ctl_folder_of_another_user_is_refused() {
+        let store = Path::new("/s");
+        assert!(check_owner(store, 501, 501).is_ok());
+        assert_eq!(check_owner(store, 0, 501).unwrap_err().to_string(), "/s/ctl belongs to another user (uid 0); remove it, then mount again");
+    }
+
+    /// Review WR-03: a `server.lock` that is a symlink is removed at the
+    /// start, and the server makes no file at the target of the link.
+    #[test]
+    fn a_symlink_server_lock_is_removed_and_not_followed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctl = tmp.path().join(CTL_DIR);
+        std::fs::DirBuilder::new().mode(0o700).create(&ctl).unwrap();
+        let outside = tmp.path().join("outside");
+        symlink(&outside, ctl.join(SERVER_LOCK)).unwrap();
+        let prepared = prepare(tmp.path()).unwrap();
+        assert!(!outside.exists(), "no file at the target of the link");
+        assert!(std::fs::symlink_metadata(ctl.join(SERVER_LOCK)).unwrap().file_type().is_file(), "server.lock is a regular file now");
+        drop(prepared);
+    }
+
+    /// Review WR-03: a `server.lock` that is a folder is removed at the
+    /// start, and the server takes a new lock file.
+    #[test]
+    fn a_folder_server_lock_is_removed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctl = tmp.path().join(CTL_DIR);
+        std::fs::create_dir_all(ctl.join(SERVER_LOCK).join("x")).unwrap();
+        let prepared = prepare(tmp.path()).unwrap();
+        assert!(std::fs::symlink_metadata(ctl.join(SERVER_LOCK)).unwrap().file_type().is_file());
+        drop(prepared);
+    }
+
+    /// Review WR-03: a symlink at `<id>.res.tmp` is not followed. The reply
+    /// goes to a new file, and the target of the link stays as it was.
+    #[test]
+    fn the_reply_does_not_follow_a_symlink() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("ctl");
+        std::fs::create_dir(&dir).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, b"keep").unwrap();
+        let a = id(1);
+        std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
+        symlink(&outside, dir.join(format!("{a}.res.tmp"))).unwrap();
+        serve_once(&dir, || false, |_| (Ok(Reply::Registry { checkpoint: String::new() }), Vec::new()));
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep", "the target of the link is unchanged");
+        assert!(std::fs::symlink_metadata(dir.join(format!("{a}.res"))).unwrap().file_type().is_file());
+        assert_eq!(response(&dir, &a).result, Outcome::Ok(Reply::Registry { checkpoint: String::new() }));
+        assert_eq!(listing(&dir), vec![(format!("{a}.res"), false)], "only the reply stays");
+    }
+
+    /// Review WR-03: a `<id>.res.tmp` that is a folder is not removed, and
+    /// the reply fails: no `.res` comes, and the claim goes.
+    #[test]
+    fn a_folder_at_the_reply_path_fails_the_reply() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let a = id(1);
+        std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
+        std::fs::create_dir_all(dir.join(format!("{a}.res.tmp")).join("x")).unwrap();
+        serve_once(dir, || false, |_| (Ok(Reply::Registry { checkpoint: String::new() }), Vec::new()));
+        assert_eq!(listing(dir), vec![(format!("{a}.res.tmp"), false)], "no reply, no claim");
     }
 
     #[test]

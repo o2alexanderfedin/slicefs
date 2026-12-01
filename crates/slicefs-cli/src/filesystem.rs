@@ -1290,6 +1290,10 @@ pub struct SliceFsFilesystem {
     /// The head tree and the registry epoch when the last online GC took
     /// its roots (see `take_gc_roots_at`). `Rank::Short`, a leaf.
     gc_roots_at: sync::Mutex<Option<(Option<ObjectKey>, u64)>>,
+    /// Test hook (see `test_set_request_hook`). `Rank::Short`.
+    request_hook: sync::Mutex<Option<RebaseHook>>,
+    /// The head lock (see `hold_head`). `Rank::Head`, before the gate.
+    head_lock: sync::Mutex<()>,
 }
 
 impl SliceFsFilesystem {
@@ -1352,6 +1356,8 @@ impl SliceFsFilesystem {
             flusher_thread: sync::Mutex::new(Rank::Short, None),
             ctl_thread: sync::Mutex::new(Rank::Short, None),
             gc_roots_at: sync::Mutex::new(Rank::Short, None),
+            request_hook: sync::Mutex::new(Rank::Short, None),
+            head_lock: sync::Mutex::new(Rank::Head, ()),
         }
     }
 
@@ -1597,6 +1603,38 @@ impl SliceFsFilesystem {
     /// Test hook: true when a stop of the flusher was asked.
     pub fn test_flusher_stopping(&self) -> bool {
         self.flush_ctl.flags.lock().stop
+    }
+
+    /// Hold the head lock (review WR-02 of Phase 35). Take it before the
+    /// gate, and with no other lock held. Each commit that moves the head of
+    /// a mount holds it to its end: the commit of the commit timer
+    /// (`commit_timer`), the commit at the start of an online GC
+    /// (`gc_start_with`, up to the release of the gate) and `root commit`
+    /// on the mount. The request thread (`ctl`) also holds it from the read
+    /// of a target of the mounted ref to the write of a ref at that target
+    /// (`root commit --snapshot`, `root clone`, `pin add --ref`). So no
+    /// commit moves the head between the read and the write: the target
+    /// stays the head or the target of a ref, and `put_ref` writes the ref
+    /// with no verify of the state, also while a GC runs. The final commit
+    /// of `shutdown` does not take it: the request thread ends before it.
+    pub fn hold_head(&self) -> sync::MutexGuard<'_, ()> {
+        self.head_lock.lock()
+    }
+
+    /// Test hook: run `hook` on the request thread of a mount (`ctl`) after
+    /// a request read the target of a ref and before it writes a ref at that
+    /// target (`None`: no hook).
+    pub fn test_set_request_hook(&self, hook: Option<RebaseHook>) {
+        *self.request_hook.lock() = hook;
+    }
+
+    /// Run the hook of `test_set_request_hook`, if any, with no lock of
+    /// the hook held.
+    pub(crate) fn run_request_hook(&self) {
+        let hook = self.request_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// Test hook: commits (or GC starts) that wait for the exclusive gate now.
@@ -2449,6 +2487,9 @@ impl SliceFsFilesystem {
         if !Arc::ptr_eq(self.io.lock().unwrap().store(), &self.content) {
             return Err((false, "metadata and file content do not share one chunk store".into()));
         }
+        // The head lock (`hold_head`) comes first: a commit of the timer
+        // holds it to its end, so the wait below finds no commit running.
+        let head = self.hold_head();
         // A timed commit may still be writing its root with the gate released
         // (#108). The commit below waits for it in any case; waiting here,
         // before the gate, keeps requests from waiting for it too.
@@ -2492,6 +2533,7 @@ impl SliceFsFilesystem {
         // every request).
         let committed = committed.map(|_| self.meta.gc_capture());
         drop(gate);
+        drop(head);
         let capture = match committed {
             Ok(capture) => capture,
             Err(e) => {
