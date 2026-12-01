@@ -364,6 +364,17 @@ of the parent that is gone, or `null` when the chain ends at a first commit.
 You can give a full hash of `commit` to `pin add` (see the section on `pin
 add`).
 
+The command writes the object as it reads the commits. If an error stops the
+command after the first commit, the object still ends: `pruned` is `null`,
+and an `error` field holds the message. The message is also on stderr, and the
+exit code is 1:
+
+```
+{"schema":1,"ref":"<id>","commits":[...],"pruned":null,"error":"commit <66 hex digits> is in the store but does not read: <reason>"}
+```
+
+If an error stops the command before the first commit, stdout is empty.
+
 ### Scope
 
 `root log` takes no lock. It also runs while a mount holds the store. It

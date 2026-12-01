@@ -839,45 +839,61 @@ fn run_log(store: &Path, sel: &str, json: bool) -> Result<(), Box<dyn Error>> {
     let (id, target) = (entry.id, entry.target);
     let cs = content::open_read_only(store)?;
     let mut reader = NodeReader(Arc::clone(&cs));
+    write_log(&mut io::stdout().lock(), id, target, |k| cs.contains(&to_id(k)), |k| read_commit(&mut reader, k), json)
+}
 
-    let mut out = io::stdout().lock();
+/// The output of `root log` for the ref `id` at `target`, written to `out`
+/// as the walk goes (see [`walk_log`] for `contains` and `read`).
+fn write_log(
+    out: &mut impl Write,
+    id: RefId,
+    target: ObjectKey,
+    contains: impl Fn(&ObjectKey) -> bool,
+    read: impl FnMut(&ObjectKey) -> Result<Commit, CommitError>,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
     let mut count = 0usize;
     let mut pruned: Option<ObjectKey> = None;
-    walk_log(
-        target,
-        |k| cs.contains(&to_id(k)),
-        |k| read_commit(&mut reader, k),
-        |item| {
-            match item {
-                LogItem::Commit(key, c) => {
-                    if json {
-                        // The head of the object is written with the first
-                        // commit, so an error before it leaves stdout empty.
-                        if count == 0 {
-                            write!(out, "{{\"schema\":{JSON_SCHEMA},\"ref\":{},\"commits\":[", serde_json::to_string(&id.to_string())?)?;
-                        } else {
-                            write!(out, ",")?;
-                        }
-                        let node: String = c.node.iter().map(|b| format!("{b:02x}")).collect();
-                        let row = serde_json::json!({ "commit": key.to_hex(), "time": c.time, "node": node, "message": c.message });
-                        write!(out, "{}", serde_json::to_string(&row)?)?;
+    let walked = walk_log(target, contains, read, |item| {
+        match item {
+            LogItem::Commit(key, c) => {
+                if json {
+                    // The head of the object is written with the first
+                    // commit, so an error before it leaves stdout empty.
+                    if count == 0 {
+                        write!(out, "{{\"schema\":{JSON_SCHEMA},\"ref\":{},\"commits\":[", serde_json::to_string(&id.to_string())?)?;
                     } else {
-                        let node: String = c.node[..4].iter().map(|b| format!("{b:02x}")).collect();
-                        let msg = c.message.as_deref().map_or_else(|| "-".to_owned(), printable);
-                        writeln!(out, "{}  {}  {node}  {msg}", short_hash(&key), utc(c.time))?;
+                        write!(out, ",")?;
                     }
-                    count += 1;
+                    let node: String = c.node.iter().map(|b| format!("{b:02x}")).collect();
+                    let row = serde_json::json!({ "commit": key.to_hex(), "time": c.time, "node": node, "message": c.message });
+                    write!(out, "{}", serde_json::to_string(&row)?)?;
+                } else {
+                    let node: String = c.node[..4].iter().map(|b| format!("{b:02x}")).collect();
+                    let msg = c.message.as_deref().map_or_else(|| "-".to_owned(), printable);
+                    writeln!(out, "{}  {}  {node}  {msg}", short_hash(&key), utc(c.time))?;
                 }
-                LogItem::Pruned(key) => {
-                    if !json {
-                        writeln!(out, "(pruned) {}", short_hash(&key))?;
-                    }
-                    pruned = Some(key);
-                }
+                count += 1;
             }
-            Ok(())
-        },
-    )?;
+            LogItem::Pruned(key) => {
+                if !json {
+                    writeln!(out, "(pruned) {}", short_hash(&key))?;
+                }
+                pruned = Some(key);
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = walked {
+        // JSON whose head is out: close the object with the error, so stdout
+        // stays one JSON object (IN-06). The command still fails. A write
+        // error of stdout itself (a closed pipe) gets no tail.
+        if json && count > 0 && !is_broken_pipe(&*e) {
+            let _ = writeln!(out, "],\"pruned\":null,\"error\":{}}}", serde_json::to_string(&e.to_string())?);
+            let _ = out.flush();
+        }
+        return Err(e);
+    }
     if json {
         let tail = pruned.map_or_else(|| "null".to_owned(), |k| format!("\"{}\"", k.to_hex()));
         writeln!(out, "],\"pruned\":{tail}}}")?;
@@ -1033,6 +1049,56 @@ mod tests {
             );
             (items, r.map_err(|e| e.to_string()))
         }
+    }
+
+    /// IN-06: `root --json log` stays one JSON object when the walk fails
+    /// after the first commit: the object ends with `"error"`, and the
+    /// command still fails. An error before the first commit prints nothing.
+    #[test]
+    fn json_log_is_whole_after_an_error() {
+        let (a, b, d) = (ObjectKey::example(1), ObjectKey::example(2), ObjectKey::example(4));
+        let mut fake = Fake { commits: Default::default(), unreadable: vec![b] };
+        fake.commits.insert(a, commit_of(&[b], 3));
+        let id = RefId::new_v7(1_000, [5; 10]);
+        let log = |fake: &Fake, start: ObjectKey, json: bool| {
+            let mut out = Vec::new();
+            let r = write_log(
+                &mut out,
+                id,
+                start,
+                |k| fake.commits.contains_key(k) || fake.unreadable.contains(k),
+                |k| fake.commits.get(k).cloned().ok_or_else(|| CommitError::Missing { key: *k, reason: "damaged".to_owned() }),
+                json,
+            );
+            (String::from_utf8(out).unwrap(), r.map_err(|e| e.to_string()))
+        };
+
+        let (text, r) = log(&fake, a, true);
+        let e = r.expect_err("a damaged parent fails the command");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|err| panic!("{err}: {text}"));
+        assert_eq!(v["commits"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["commits"][0]["commit"], a.to_hex());
+        assert!(v["pruned"].is_null(), "{v}");
+        assert_eq!(v["error"].as_str(), Some(e.as_str()), "{v}");
+        assert!(text.ends_with("}\n"), "{text:?}");
+
+        // The text output is unchanged: the lines that were printed stay.
+        let (text, r) = log(&fake, a, false);
+        assert!(r.is_err());
+        assert_eq!(text.lines().count(), 1, "{text}");
+
+        // An absent start: nothing on stdout, also in JSON.
+        let (text, r) = log(&fake, d, true);
+        assert!(r.is_err() && text.is_empty(), "{text}");
+
+        // A whole chain has no `error`.
+        fake.unreadable.clear();
+        fake.commits.insert(b, commit_of(&[], 2));
+        let (text, r) = log(&fake, a, true);
+        assert_eq!(r, Ok(()));
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(v.get("error").is_none(), "{v}");
+        assert_eq!(v["commits"].as_array().unwrap().len(), 2);
     }
 
     fn commit_of(parents: &[ObjectKey], time: u64) -> Commit {
