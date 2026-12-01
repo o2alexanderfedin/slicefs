@@ -377,6 +377,128 @@ fn a_detached_head_with_a_log_is_replayed_then_kept() {
     assert_eq!(file_in(&store, &target_of(&store, &dev), "pending.txt"), None);
 }
 
+// ── Crash points of the start (34-03 task 3) ─────────────────────────────────
+
+/// A crash after the recovery commit and before any switch: `start` of `dev`
+/// recovers its own log (no switch is needed) and the process dies with no
+/// write. The store has owner `dev` and an empty log. The next start, of
+/// `main`, switches; `dev` keeps the write, `main` is unchanged.
+#[test]
+fn crash_after_the_recovery_commit() {
+    let (_dir, store, main) = seeded();
+    let dev = clone_branch(&store, "dev");
+    let main_target = target_of(&store, &main);
+    let started = start_on(&store, Some("dev"));
+    write_file(&started.fs, "w.txt", b"written on dev");
+    crash(started);
+
+    let started = start_on(&store, Some("dev"));
+    started.stop();
+    let state = scan(&store);
+    assert_eq!(state.head.as_ref().unwrap().owner, dev);
+    assert!(state.log.is_empty(), "the recovery commit closed the log");
+    let dev_target = state.registry.get(&dev).unwrap().target;
+    assert_eq!(file_in(&store, &dev_target, "w.txt").as_deref(), Some(&b"written on dev"[..]), "the recovery commit kept the write");
+
+    let started = start_on(&store, Some("main"));
+    assert!(!sees(&started.fs, "w.txt"));
+    assert_eq!(scan(&store).head.unwrap().owner, main);
+    unmount(started);
+    assert_eq!(target_of(&store, &dev), dev_target, "dev is unchanged by the switch");
+    assert_eq!(file_in(&store, &target_of(&store, &dev), "w.txt").as_deref(), Some(&b"written on dev"[..]));
+    assert_eq!(file_in(&store, &main_target, "w.txt"), None);
+    assert_eq!(file_in(&store, &target_of(&store, &main), "w.txt"), None);
+}
+
+/// A crash while the switch record is written leaves a temp file that no
+/// loader reads. The scan gives the old head; the next start removes the file
+/// and switches.
+#[test]
+fn a_torn_switch_leaves_the_old_head() {
+    let (_dir, store, main) = seeded();
+    let dev = clone_branch(&store, "dev");
+    // One temp file has the name that the next switch uses (it is replaced),
+    // one has another name (only the removal of stale files deletes it).
+    let suffix = metadata::segment::switch::SWITCH_TMP_SUFFIX;
+    let tmp = store.join("segments").join(format!("segment-{:06}{suffix}", next_segment(&store)));
+    let tmp_far = store.join("segments").join(format!("segment-{:06}{suffix}", next_segment(&store) + 3));
+    for t in [&tmp, &tmp_far] {
+        std::fs::write(t, b"junk bytes of a switch that did not end").unwrap();
+    }
+
+    let state = scan(&store);
+    assert_eq!(state.head.as_ref().unwrap().owner, main, "the scan gives the old head");
+    assert!(state.log.is_empty());
+
+    let started = start_on(&store, Some("dev"));
+    assert!(!tmp.exists() && !tmp_far.exists(), "the start removed the stale temp files");
+    assert_eq!(started.fs.meta().owner(), dev);
+    assert_eq!(scan(&store).head.unwrap().owner, dev);
+    unmount(started);
+}
+
+/// A crash right after the switch, before any request: the store has owner
+/// `dev` and an empty log; the next start of `main` works and `main` is
+/// unchanged.
+#[test]
+fn crash_right_after_the_switch() {
+    let (_dir, store, main) = seeded();
+    let dev = clone_branch(&store, "dev");
+    let main_target = target_of(&store, &main);
+
+    let started = start_on(&store, Some("dev"));
+    started.stop();
+    let state = scan(&store);
+    assert_eq!(state.head.as_ref().unwrap().owner, dev);
+    assert!(state.log.is_empty());
+
+    let started = start_on(&store, Some("main"));
+    let h = scan(&store).head.unwrap();
+    assert_eq!((h.owner, h.commit), (main, main_target));
+    assert!(sees(&started.fs, "a.txt"));
+    unmount(started);
+    assert_eq!(file_in(&store, &target_of(&store, &main), "a.txt").as_deref(), Some(&b"hello"[..]));
+}
+
+/// An offline command beside a pending log: `root create` writes a synced
+/// ref record and runs no commit. The recovery then commits a registry that
+/// has the new ref, so the ref survives, and the write stays on `dev`.
+#[test]
+fn an_offline_ref_beside_a_log_then_mount_another_ref() {
+    let (_dir, store, main) = seeded();
+    let dev = clone_branch(&store, "dev");
+    let main_target = target_of(&store, &main);
+    let started = start_on(&store, Some("dev"));
+    write_file(&started.fs, "w.txt", b"written on dev");
+    crash(started);
+
+    let late = create_named(&store, "late");
+    assert!(!scan(&store).log.is_empty(), "the offline command did not cut the log");
+
+    let started = start_on(&store, Some("main"));
+    let state = scan(&store);
+    assert!(state.registry.get(&late).is_some(), "the ref made beside the log survives");
+    assert!(state.log.is_empty());
+    assert_eq!(state.registry.get(&main).unwrap().target, main_target);
+    unmount(started);
+    assert!(scan(&store).registry.get(&late).is_some());
+    assert_eq!(file_in(&store, &target_of(&store, &dev), "w.txt").as_deref(), Some(&b"written on dev"[..]));
+    assert_eq!(file_in(&store, &target_of(&store, &main), "w.txt"), None);
+}
+
+/// The switch record does not depend on the write-log mode: with `no-wal` the
+/// start still names the mounted ref as the owner of the head.
+#[test]
+fn the_switch_runs_under_no_wal() {
+    let (_dir, store, _main) = seeded();
+    let dev = clone_branch(&store, "dev");
+    let args = StartArgs { wal_strategy: Some("no-wal".to_owned()), root: Some("dev".to_owned()), ..StartArgs::default() };
+    let started = start(&store, &args, None).unwrap();
+    assert_eq!(scan(&store).head.unwrap().owner, dev);
+    assert_eq!(started.fs.meta().owner(), dev);
+    unmount(started);
+}
+
 /// MNT-01: with no `--root` the mount opens the default branch, also when
 /// the head belongs to another branch.
 #[test]
