@@ -120,7 +120,13 @@ the next writable mount start with a clock that is not behind gives it one (step
 9 of "The order of a mount start").
 
 At the stop of a temp mount, `Started::stop` calls `finish_temp` after it drops
-the file system and before it releases the root lock and the store lock. When
+the file system and before it releases the root lock and the store lock.
+`finish_temp` first scans the store and reads the kind of the ref. When `root
+set <ref> kind branch` made the ref a branch while it was mounted (the request
+server of the mount ran it), the ref stays: no switch record, no removal, and
+the root lock file stays. This occurs at a clean unmount and after a crash,
+because the check comes before the shutdown check (`TempEnd::Promoted`; tests
+`promoted_while_mounted_stays` and `promoted_then_crash_stays`). Else, when
 the file system was shut down and its final commit worked (a clean unmount:
 `destroy` made the final commit, shut down the write log and closed the chunk
 store; `final_commit_ok` keeps the result of that commit), the scan shows no write

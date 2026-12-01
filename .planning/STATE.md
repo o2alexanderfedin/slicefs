@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 35
 current_phase_name: Root commit and live operations
-current_plan: 5
+current_plan: 6
 status: executing
-stopped_at: Completed 35-04-PLAN.md
-last_updated: "2026-12-01T16:42:37.025Z"
+stopped_at: Completed 35-05-PLAN.md
+last_updated: "2026-12-01T17:29:38.102Z"
 last_activity: 2026-12-01
 last_activity_desc: Phase 34 complete, transitioned to Phase 35
-state_head: 2221493470425fca34e57928825256a6bf8acf3e
+state_head: de3ddfe5f1c5a2b0253d230237dbac33bfb487a7
 progress:
   total_phases: 6
   completed_phases: 4
   total_plans: 42
-  completed_plans: 38
+  completed_plans: 39
   percent: 67
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 35 of 36 (Root commit and live operations)
-Current Plan: 5
+Current Plan: 6
 Total Plans in Phase: 8
 Status: Ready to execute
 Last activity: 2026-12-01 — Phase 34 complete, transitioned to Phase 35
@@ -77,6 +77,7 @@ Progress: [███████░░░] 67% (0 of 6 phases)
 | Phase 35 P02 | 28min | 3 tasks | 8 files |
 | Phase 35 P03 | 39min | 3 tasks | 15 files |
 | Phase 35 P04 | 38min | 3 tasks | 8 files |
+| Phase 35 P05 | 35min | 3 tasks | 11 files |
 
 ## Accumulated Context
 
@@ -125,6 +126,9 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 35]: 35-04: online root commit runs the expiry pass on the mount with --snapshot, else only when a ref has ended (the offline rule); not on a tag or pin mount
 - [Phase 35]: 35-04: a ctl handler returns (Result<Reply, String>, notes) so an error reply keeps the notes of the pass; texts shared by offline and online live in roots.rs as functions
 - [Phase 35]: 35-04: a file made and removed is not a change that cancels itself (unlink touches the folder times): it gives a new commit; the docs say so
+- [Phase 35]: Online registry changes go through ctl::change (read-only refusal, decide, expiry pass with notes, decide again, act); notes by &mut Vec so a refusal keeps them
+- [Phase 35]: update_ref (change of the registry entry at the write, under commit_lock) is the write path of root set and root unset in both modes (F12)
+- [Phase 35]: remove_temp checks the kind before the shutdown check: a temp ref promoted while mounted stays at a clean unmount and after a crash (TempEnd::Promoted, F13)
 
 ### Pending Todos
 
@@ -185,8 +189,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T16:42:35.580Z
-Stopped at: Completed 35-04-PLAN.md
+Last session: 2026-12-01T17:29:37.264Z
+Stopped at: Completed 35-05-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

@@ -351,8 +351,8 @@ pub enum RootCmd {
     /// and takes the property from the old default. `expires` is written by
     /// `pin add --ttl`; remove it with `unset`. `kind branch` keeps a
     /// temporary branch: it becomes a branch and loses its end time (no other
-    /// kind change is allowed). Any other key takes a value of free text. The
-    /// store must not be mounted.
+    /// kind change is allowed). Any other key takes a value of free text. On
+    /// a mounted store, the mount runs the command.
     Set {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -375,7 +375,7 @@ pub enum RootCmd {
     /// `unset <store> <ref> default` leaves the store with no default
     /// branch. `unset ... expires` makes a ref that does not expire. A ref
     /// that lacks the property is an error. `kind` is not a property and is
-    /// refused. The store must not be mounted.
+    /// refused. On a mounted store, the mount runs the command.
     Unset {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -393,7 +393,8 @@ pub enum RootCmd {
     /// object is copied. The source can be of any kind. No property of the
     /// source is copied (so never `default` or `expires`), only `--name`. If a
     /// crash left a write log for the source, the clone takes the last
-    /// committed state. The store must not be mounted.
+    /// committed state. On a mounted store, the mount runs the command. A
+    /// clone of the mounted ref takes its last commit.
     Clone {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -538,8 +539,10 @@ pub enum PinCmd {
     },
 }
 
-/// The kind of ref that `root clone --kind` makes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+/// The kind of ref that `root clone --kind` makes (also in a request to a
+/// mount, so a request can ask for no other kind).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CloneKind {
     Branch,
     Tag,

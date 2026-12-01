@@ -451,6 +451,13 @@ pub(crate) fn sweep_temp_refs(meta: &DictMetadataStore, store: &Path, now: u64) 
 /// default branch and every other ref do not change, and the final commit
 /// stays in the store until a GC frees it.
 ///
+/// First the kind (research F13, phase 35): when the scan shows that
+/// `root set <temp> kind branch` made the ref a branch while it was mounted,
+/// the ref stays, with no switch record and no note: [`TempEnd::Promoted`]
+/// with the target of the ref. This check comes before the shutdown check,
+/// so a crash keeps a promoted ref as a branch too (the next mount replays
+/// its write log onto it), and the crash rule of temp refs does not apply.
+///
 /// It is not `del_ref`: that refuses the owner ref, and the write log is shut
 /// down by then. A detach (owner NIL) would leave a head that no ref names,
 /// and the next mount would keep it as a new temp ref (research Pitfall 6).
@@ -471,7 +478,7 @@ pub(crate) fn sweep_temp_refs(meta: &DictMetadataStore, store: &Path, now: u64) 
 /// default branch is read through a new read-only chunk store.
 pub(crate) fn finish_temp(store: &Path, temp: RefId, shut_down: bool, committed: bool, final_commit: Option<ObjectKey>) -> TempEnd {
     match remove_temp(store, &temp, shut_down, committed, final_commit) {
-        Ok(commit) => TempEnd::Removed { id: temp, commit },
+        Ok(end) => end,
         Err(why) => {
             eprintln!("{}", kept_note(store, &temp, &why));
             TempEnd::Kept { id: temp }
@@ -479,17 +486,21 @@ pub(crate) fn finish_temp(store: &Path, temp: RefId, shut_down: bool, committed:
     }
 }
 
-/// The checks and the switch of [`finish_temp`]. Returns the final commit,
-/// or the cause to keep the ref.
-fn remove_temp(store: &Path, temp: &RefId, shut_down: bool, committed: bool, final_commit: Option<ObjectKey>) -> Result<ObjectKey, String> {
+/// The checks and the switch of [`finish_temp`]. Returns the end of the
+/// ref (`Removed` or `Promoted`), or the cause to keep it.
+fn remove_temp(store: &Path, temp: &RefId, shut_down: bool, committed: bool, final_commit: Option<ObjectKey>) -> Result<TempEnd, String> {
+    let segments = store.join("segments");
+    let scanned = metadata::segment::scan_store(&segments);
+    if let Some(e) = scanned.as_ref().ok().and_then(|state| state.registry.get(temp)).filter(|e| e.kind != RefKind::Temp) {
+        return Ok(TempEnd::Promoted { id: *temp, commit: e.target });
+    }
     if !shut_down {
         return Err("the mount did not end cleanly".to_owned());
     }
     if !committed {
         return Err("the final commit failed".to_owned());
     }
-    let segments = store.join("segments");
-    let state = metadata::segment::scan_store(&segments).map_err(|e| format!("the scan of the store failed: {e}"))?;
+    let state = scanned.map_err(|e| format!("the scan of the store failed: {e}"))?;
     if !state.log.is_empty() {
         return Err(format!("the store has a write log of {} record(s)", state.log.len()));
     }
@@ -508,7 +519,7 @@ fn remove_temp(store: &Path, temp: &RefId, shut_down: bool, committed: bool, fin
         &RootState { owner: default.id, commit: default.target, root: commit.tree, registry: registry.encode_checkpoint() },
     )
     .map_err(|e| format!("cannot write the switch record: {e}"))?;
-    Ok(head.commit)
+    Ok(TempEnd::Removed { id: *temp, commit: head.commit })
 }
 
 #[cfg(test)]

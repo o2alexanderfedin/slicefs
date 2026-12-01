@@ -484,6 +484,13 @@ pub enum RefChangeError {
     /// The checkpoint would be over `MAX_CHECKPOINT_BYTES`.
     #[error("registry change refused: the registry checkpoint would be {len} bytes, over {max}")]
     CheckpointTooLarge { len: usize, max: usize },
+    /// `update_ref` found no ref with this ID.
+    #[error("registry change refused: no ref {0}")]
+    NoRef(RefId),
+    /// The change function of `update_ref` refused the change; the text is
+    /// its own.
+    #[error("{0}")]
+    Refused(String),
     /// An entry over the limits, or a write-log error.
     #[error(transparent)]
     Store(#[from] MetaError),
@@ -1674,6 +1681,47 @@ impl DictMetadataStore {
             verified = Some(s0);
             verifies += 1;
         }
+    }
+
+    /// Change the ref `id` with `f`, durable before this returns (one synced
+    /// `RefPut`, as `put_ref`), and return the new entry. Under `commit_lock`,
+    /// `f` gets a copy of the entry that the registry has at the write. So a
+    /// commit that moved the owner ref after the caller looked cannot make
+    /// the change fail with `OwnerRef` (research F12, phase 35): use it for a
+    /// change of the properties or the kind of a ref.
+    ///
+    /// Refused, and nothing changes: no ref `id` (`NoRef`); an error of `f`
+    /// (`Refused`, with the text of `f`); a change of the target; an entry
+    /// that does not validate or does not fit the checkpoint; and every
+    /// refusal of the write (see `put_ref`). The target stays the target
+    /// that the registry has, so the ref names state that a ref names
+    /// already: no GC check and no closure walk is needed.
+    ///
+    /// Never call this from inside a commit (see `put_ref`), and never from
+    /// `f`: `f` runs with `commit_lock` and the registry lock held.
+    pub fn update_ref(&self, id: &RefId, f: impl FnOnce(&mut RefEntry) -> Result<(), String>) -> Result<RefEntry, RefChangeError> {
+        let _serial = self.commit_lock.lock();
+        let entry = {
+            let r = self.refs.lock();
+            let old = r.registry.get(id).ok_or(RefChangeError::NoRef(*id))?;
+            let mut entry = old.clone();
+            f(&mut entry).map_err(RefChangeError::Refused)?;
+            if entry.id != *id || entry.target != old.target {
+                return Err(RefChangeError::Refused(format!("registry change refused: ref {id}: update_ref does not change the target of a ref")));
+            }
+            entry.validate().map_err(|e| MetaError::Corrupted(format!("registry change refused: {e}")))?;
+            let len = r.registry.checkpoint_len() - (4 + old.encoded_len()) + 4 + entry.encoded_len();
+            if len > MAX_CHECKPOINT_BYTES {
+                return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES });
+            }
+            entry
+        };
+        // `refs` is released: the write takes it.
+        self.log_registry_change(&WalEntry::RefPut(entry.encode()))?;
+        let mut r = self.refs.lock();
+        r.registry.apply_put(entry.clone());
+        r.epoch += 1;
+        Ok(entry)
     }
 
     /// Delete a ref, durable before this returns (see `put_ref`). Returns

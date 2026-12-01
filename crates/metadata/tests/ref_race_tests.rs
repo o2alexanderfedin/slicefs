@@ -451,3 +451,53 @@ fn a_gc_still_running_at_the_retry_limit_is_gc_running() {
     assert!(matches!(err, RefChangeError::GcRunning { .. }), "{err:?}");
     cs.gc_abort();
 }
+
+/// F12 (35-05): `update_ref` applies its change to the entry of the registry
+/// at the write. A copy taken before a commit moved the owner ref gives
+/// `OwnerRef` with `put_ref`; `update_ref` of the same change works and keeps
+/// the new target. An ID that is not in the registry is an error that writes
+/// no record.
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn update_ref_applies_to_the_entry_of_now() {
+    let (dir, cs, spec, store) = bulk_loaded(10);
+    let a = RefId::new_v7(5_000, [7; 10]);
+    store.attach_refs(RefsInit { owner: a, node_id: [0; 16], head: None, registry: Registry::new() });
+    store.commit().unwrap();
+    let copy = store.registry().get(&a).cloned().expect("the commit made the owner ref");
+    assert_eq!(Some(copy.target), store.head_commit());
+
+    store.set_manifest(spec.file_ino(0), &manifest(&cs, 0, 1)).unwrap();
+    store.commit().unwrap();
+    let head = store.head_commit().unwrap();
+    assert_ne!(head, copy.target, "the commit moved the owner ref");
+
+    let mut stale = copy.clone();
+    stale.props.insert("name".to_owned(), "x".to_owned());
+    assert!(matches!(store.put_ref(stale), Err(RefChangeError::OwnerRef(id)) if id == a), "the race of F12");
+
+    let entry = store
+        .update_ref(&a, |e| {
+            e.props.insert("name".to_owned(), "x".to_owned());
+            Ok(())
+        })
+        .expect("the change applies to the entry of now");
+    assert_eq!((entry.target, entry.props.get("name").map(String::as_str)), (head, Some("x")));
+    assert_eq!(store.registry().get(&a), Some(&entry), "the registry has the new entry");
+
+    let (epoch, files) = (store.registry_epoch(), segments_listing(dir.path()));
+    let missing = RefId::new_v7(6_000, [8; 10]);
+    let err = store.update_ref(&missing, |_| Ok(())).unwrap_err();
+    assert_eq!(err.to_string(), format!("registry change refused: no ref {missing}"));
+    let err = store.update_ref(&a, |_| Err("no".to_owned())).unwrap_err();
+    assert_eq!(err.to_string(), "no", "the text of the change goes back unchanged");
+    let old = copy.target;
+    let err = store
+        .update_ref(&a, move |e| {
+            e.target = old;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(err.to_string(), format!("registry change refused: ref {a}: update_ref does not change the target of a ref"));
+    assert_eq!((store.registry_epoch(), segments_listing(dir.path())), (epoch, files), "a refused change writes no record");
+}
