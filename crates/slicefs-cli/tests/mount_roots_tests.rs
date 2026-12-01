@@ -284,6 +284,99 @@ fn crash_on_b_then_mount_a_replays_onto_b() {
     unmount(started);
 }
 
+/// MNT-03, the crash matrix: (crashed ref, requested ref) for `main` and
+/// `dev`. In each case the crash leaves a write on the crashed ref, and the
+/// start of the requested ref must put that write on the crashed ref and on no
+/// other: the file is in the committed tree of the crashed ref, the mount shows
+/// it only when it mounts the crashed ref, the head owner is the mounted ref
+/// with an empty log, and every other ref keeps its target.
+#[test]
+fn crash_matrix() {
+    // (crashed, requested, mounted): `None` requests the default branch.
+    let cases: [(&str, Option<&str>, &str); 4] =
+        [("dev", Some("main"), "main"), ("dev", Some("dev"), "dev"), ("dev", None, "main"), ("main", Some("dev"), "dev")];
+    for (i, (crashed, requested, mounted)) in cases.into_iter().enumerate() {
+        let case = format!("{crashed}->{}", requested.unwrap_or("default"));
+        let file = format!("case{i}.bin");
+        let bytes = pseudo_random(40 * 1024 + i, 100 + i as u64);
+
+        let (_dir, store, main) = seeded();
+        let dev = clone_branch(&store, "dev");
+        let id_of = |name: &str| if name == "main" { main } else { dev };
+        let before: Vec<(RefId, ObjectKey)> = [main, dev].iter().map(|id| (*id, target_of(&store, id))).collect();
+
+        let started = start_on(&store, Some(crashed));
+        write_file(&started.fs, &file, &bytes);
+        crash(started);
+        assert!(!scan(&store).log.is_empty(), "{case}: the crash left a log");
+
+        let started = start_on(&store, requested);
+        let state = scan(&store);
+        let h = state.head.as_ref().unwrap();
+        assert_eq!(h.owner, id_of(mounted), "{case}: the head owner is the mounted ref");
+        assert!(state.log.is_empty(), "{case}: the log is empty after the start");
+        assert_eq!(started.fs.meta().owner(), id_of(mounted), "{case}");
+        assert_eq!(sees(&started.fs, &file), mounted == crashed, "{case}: the mount shows the write only when it mounts the crashed ref");
+        let targets: Vec<(RefId, ObjectKey)> = [main, dev].iter().map(|id| (*id, state.registry.get(id).unwrap().target)).collect();
+        for ((id, was), (_, now)) in before.iter().zip(&targets) {
+            if *id != id_of(crashed) {
+                assert_eq!(was, now, "{case}: the target of {id} did not change");
+            }
+        }
+        unmount(started);
+
+        let crashed_target = target_of(&store, &id_of(crashed));
+        assert_eq!(file_in(&store, &crashed_target, &file).as_deref(), Some(&bytes[..]), "{case}: the crashed ref has the write");
+        let other = if crashed == "main" { dev } else { main };
+        let other_before = before.iter().find(|(id, _)| *id == other).unwrap().1;
+        assert_eq!(file_in(&store, &other_before, &file), None, "{case}: the other ref has no write");
+        assert_eq!(file_in(&store, &target_of(&store, &other), &file), None, "{case}: the other ref has no write after the unmount");
+    }
+}
+
+/// MNT-03 and WR-02 together: a crash on a head that no ref names leaves a log
+/// with owner NIL. The next start replays it onto that head and commits, then
+/// the rescue keeps the replayed commit as a temporary branch before the switch
+/// to the default branch. Nothing is lost, and the default branch is unchanged.
+#[test]
+fn a_detached_head_with_a_log_is_replayed_then_kept() {
+    let (_dir, store, _main) = seeded();
+    let (dev, old_head) = detach_head(&store);
+    let dev_target = target_of(&store, &dev);
+
+    // A crash on the detached head, made with the library: a mount cannot open
+    // a head that no ref names. Flush the write log, then drop with no commit.
+    {
+        let io = Arc::new(Mutex::new(content::store_io(&store).unwrap()));
+        let mut meta = common::load_attached(&store, io.clone());
+        assert_eq!(meta.owner(), RefId::NIL);
+        meta.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, &store, next_segment(&store)).unwrap());
+        let fs = SliceFsFilesystem::new(meta, io, Some(store.clone()));
+        write_file(&fs, "pending.txt", b"written on the detached head");
+        fs.meta().flush_wal().unwrap();
+    }
+    let state = scan(&store);
+    assert!(!state.log.is_empty(), "the crash left a log");
+    assert_eq!(state.head.unwrap().owner, RefId::NIL, "the log belongs to the detached head");
+
+    let started = start_on(&store, None);
+    assert_eq!(started.fs.meta().owner(), dev);
+    assert!(!sees(&started.fs, "pending.txt"), "the default branch does not show the write");
+    let state = scan(&store);
+    assert!(state.log.is_empty());
+    assert_eq!(state.head.unwrap().owner, dev);
+    assert_eq!(state.registry.get(&dev).unwrap().target, dev_target, "the default branch is unchanged");
+    let temps = refs_of_kind(&store, metadata::registry::RefKind::Temp);
+    assert_eq!(temps.len(), 1, "the rescue kept the replayed head");
+    assert_ne!(temps[0].target, old_head, "it is the replayed commit, not the old head");
+    let kept = temps[0].target;
+    assert!(temps[0].props.contains_key("expires"), "the rescue ref has an end time");
+    unmount(started);
+    assert_eq!(file_in(&store, &kept, "pending.txt").as_deref(), Some(&b"written on the detached head"[..]));
+    assert_eq!(file_in(&store, &kept, "a.txt").as_deref(), Some(&b"hello"[..]));
+    assert_eq!(file_in(&store, &target_of(&store, &dev), "pending.txt"), None);
+}
+
 /// MNT-01: with no `--root` the mount opens the default branch, also when
 /// the head belongs to another branch.
 #[test]
