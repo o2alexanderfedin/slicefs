@@ -91,7 +91,9 @@ fn read_commands(dir: &Path) -> Vec<(&'static str, Outcome)> {
 }
 
 fn mount(store: &Path, args: &StartArgs) -> Outcome {
-    start(store, args, None).map(|s| s.stop()).map_err(|e| e.to_string())
+    start(store, args, None).map(|s| {
+        s.stop();
+    }).map_err(|e| e.to_string())
 }
 
 /// Assert that each result is an error whose text has every part of `parts`.

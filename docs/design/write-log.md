@@ -112,6 +112,21 @@ belongs to it. No GC runs at that time: the mount holds the exclusive store
 lock, and its online GC thread starts last. A crash after the `RefPut` and
 before the switch leaves a temp ref with no owner and no end time.
 
+At the stop of a temp mount, `Started::stop` calls `finish_temp` after it drops
+the file system and before it releases the root lock and the store lock. When
+the file system was shut down (a clean unmount: `destroy` made the final commit,
+shut down the write log and closed the chunk store), the scan shows no write
+log, and the head is the temp ref at the final commit, `finish_temp` writes one
+switch `RootUpdate` with `write_switch_segment`. Its owner is the default
+branch, and its registry checkpoint leaves the temp ref out. It does not use
+`del_ref`, which refuses the owner ref. A detach (owner NIL) would leave a head
+that no ref names, and the next mount would keep it as a new temp ref. In all
+other cases the temp ref stays, and the next mount replays its log onto it. The
+mount process prints `temp branch <id> removed; final commit <hash>` (one JSON
+line with `--json`). The tests in `temp_branch_tests.rs` are
+`temp_mount_cleans_up`, `a_temp_mount_with_no_write_cleans_up` and
+`a_temp_mount_that_did_not_shut_down_keeps_its_ref`.
+
 ## Replay
 
 1. Load the last root.

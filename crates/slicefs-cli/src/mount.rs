@@ -607,6 +607,11 @@ pub struct Started {
     /// The commit timer thread (`None`: not started) and its stop flag.
     commit_timer: Option<std::thread::JoinHandle<()>>,
     commit_shutdown: Arc<crate::stop::StopSignal>,
+    /// The store path: [`Started::stop`] reads the segments of a temp mount.
+    store: std::path::PathBuf,
+    /// The temp ref of `--commit --temp` (`None` for every other mount).
+    /// [`Started::stop`] removes it at a clean unmount.
+    temp: Option<metadata::registry::RefId>,
     // The three locks are the last fields, in the order of their release:
     // fields drop in declaration order, so an implicit drop (a panic between
     // `start` and `stop`) releases them in the order of `stop` too.
@@ -626,6 +631,46 @@ pub struct Started {
     /// exclusive for every mount of a store that it can write, also a tag or
     /// pin mount (#201). Dropped last, after `lock`.
     store_lock: Option<header::StoreLock>,
+}
+
+/// What [`Started::stop`] did. The caller may ignore it: a mount that is not
+/// a temp mount has nothing to report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopReport {
+    /// The end of the temp ref of a temp mount (`None`: not a temp mount).
+    pub temp: Option<TempEnd>,
+}
+
+/// The end of the temp ref of a temp mount (TMP-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TempEnd {
+    /// A clean unmount: one root record names the default branch and leaves
+    /// the temp ref out. `commit` is the final commit of the temp ref.
+    Removed {
+        /// The temp ref.
+        id: metadata::registry::RefId,
+        /// The last commit of the temp ref.
+        commit: slicefs_traits::key::ObjectKey,
+    },
+    /// Not a clean unmount, or a step of the removal failed: the temp ref
+    /// stays for the crash rule. The note is on stderr.
+    Kept {
+        /// The temp ref.
+        id: metadata::registry::RefId,
+    },
+}
+
+/// The stdout line of the end of a temp ref (CONTEXT [Unmount output]):
+/// `temp branch <id> removed; final commit <hash>`, or with `json` one JSON
+/// line with `temp_branch`, `removed` and `final_commit`. `None` for a kept
+/// temp ref: its note goes to stderr.
+pub fn temp_end_line(end: &TempEnd, json: bool) -> Option<String> {
+    let TempEnd::Removed { id, commit } = end else { return None };
+    Some(if json {
+        serde_json::json!({ "temp_branch": id.to_string(), "removed": true, "final_commit": commit.to_hex() }).to_string()
+    } else {
+        format!("temp branch {id} removed; final commit {}", commit.to_hex())
+    })
 }
 
 /// The setup of a mount, from the store load to the commit timer: take the
@@ -811,6 +856,8 @@ pub fn start(
     // makes the file and holds it exclusive; a read-only mount writes
     // nothing, so it takes the lock shared and only when the file exists.
     let owner = meta.owner();
+    // A temp mount owns its new temp ref: the switch made it the owner.
+    let temp = temp_commit.map(|_| owner);
     let root_lock = if owner == metadata::registry::RefId::NIL {
         None
     } else {
@@ -904,6 +951,8 @@ pub fn start(
         online_gc_shutdown,
         commit_timer,
         commit_shutdown,
+        store: store_path.to_path_buf(),
+        temp,
         lock: mount_lock,
         store_lock,
         root_lock,
@@ -912,12 +961,15 @@ pub fn start(
 
 impl Started {
     /// Stop what [`start`] started, in this order: the flusher, the online
-    /// GC, the commit timer; then drop the file system, then the root lock
-    /// of the ref, then the mount lock (its drop removes `mount.lock`) and,
-    /// last, the store lock, so no other mount or offline command starts
-    /// before all of this ended. Run it after
-    /// the FUSE session ended (`destroy` ran), also when the mount failed.
-    pub fn stop(self) {
+    /// GC, the commit timer; then drop the file system; for a temp mount, end
+    /// the temp ref ([`crate::mount_target::finish_temp`]); then the root
+    /// lock of the ref (a removed temp ref also loses its lock file), then
+    /// the mount lock (its drop removes `mount.lock`) and, last, the store
+    /// lock, so no other mount or offline command starts before all of this
+    /// ended. Run it after the FUSE session ended (`destroy` ran), also when
+    /// the mount failed. A stop with no shutdown of the file system before it
+    /// is a crash: a temp ref then stays.
+    pub fn stop(self) -> StopReport {
         let Started {
             fs,
             config: _,
@@ -927,6 +979,8 @@ impl Started {
             online_gc_shutdown,
             commit_timer,
             commit_shutdown,
+            store,
+            temp,
             lock,
             store_lock,
             root_lock,
@@ -945,12 +999,22 @@ impl Started {
         if let Some(h) = commit_timer {
             let _ = h.join();
         }
+        // Read before the drop: a clean unmount set the flag, and the head
+        // commit moves only on a commit that worked.
+        let shut_down = fs.is_shut_down();
+        let final_commit = fs.meta().head_commit();
         drop(fs);
+        // The temp ref ends while the store lock is still held.
+        let temp = temp.map(|id| crate::mount_target::finish_temp(&store, id, shut_down, final_commit));
         // The ref lock goes right after the file system; mount.lock and the
         // store lock go last.
-        drop(root_lock);
+        match root_lock {
+            Some(l) if matches!(temp, Some(TempEnd::Removed { .. })) => l.remove(),
+            l => drop(l),
+        }
         drop(lock);
         drop(store_lock);
+        StopReport { temp }
     }
 }
 
@@ -972,6 +1036,7 @@ impl Started {
 /// effect and set before the write-log replay.
 /// `workers` is the number of request worker threads (`None`: the default
 /// of `pool::default_workers`); with 1 there is no pool.
+/// `json` (`--json`) prints the line of a removed temp ref as one JSON line.
 #[allow(clippy::too_many_arguments, reason = "the mount options of the command line; a struct would only move them")]
 pub fn run_mount(
     store_path: &Path,
@@ -993,6 +1058,7 @@ pub fn run_mount(
     root: Option<&str>,
     commit: Option<&str>,
     temp: bool,
+    json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
     let mmap_threshold = crate::alloc_tune::tune_at_start();
@@ -1140,8 +1206,12 @@ pub fn run_mount(
 
     // mount has returned: the FUSE session ended (destroy() ran after a
     // clean unmount). Stop the threads and release mount.lock, also when
-    // mount failed.
-    started.stop();
+    // mount failed. The line of a removed temp ref comes before the error of
+    // the mount, so its final commit is printed in both cases.
+    let report = started.stop();
+    if let Some(line) = report.temp.as_ref().and_then(|end| temp_end_line(end, json)) {
+        println!("{line}");
+    }
     mounted?;
 
     print_lock_rows();
@@ -1231,7 +1301,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mnt = dir.path().join("mnt");
         let cfg = DirtyConfig { budget: 8 << 20, limit: 16 << 20, ..DirtyConfig::default() };
-        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES, None, None, false);
+        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES, None, None, false, false);
         let err = r.expect_err("run_mount refuses the dirty values").to_string();
         assert!(!mnt.exists(), "the mount point was not made ({err})");
         assert!(err.contains("16777216") && err.contains("8388608"), "{err}");
@@ -2074,5 +2144,23 @@ mod tests {
         assert_eq!(s.access, ro_access());
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         s.stop();
+    }
+
+    /// TMP-01 [Unmount output]: the line of a removed temp branch, as text and
+    /// as one JSON line. A kept temp branch prints no stdout line (its note
+    /// goes to stderr).
+    #[test]
+    fn temp_end_line_text_and_json() {
+        let id = metadata::registry::RefId::new_v7(1_700_000_000_000, [7; 10]);
+        let commit = slicefs_traits::key::ObjectKey([0xab; 33]);
+        let hex = "ab".repeat(33);
+        let removed = TempEnd::Removed { id, commit };
+        assert_eq!(temp_end_line(&removed, false), Some(format!("temp branch {id} removed; final commit {hex}")));
+        let line = temp_end_line(&removed, true).expect("one JSON line");
+        assert_eq!(line, format!(r#"{{"final_commit":"{hex}","removed":true,"temp_branch":"{id}"}}"#), "the text in docs/user/roots.md");
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v, serde_json::json!({"temp_branch": id.to_string(), "removed": true, "final_commit": hex}));
+        assert_eq!(temp_end_line(&TempEnd::Kept { id }, false), None);
+        assert_eq!(temp_end_line(&TempEnd::Kept { id }, true), None);
     }
 }

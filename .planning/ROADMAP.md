@@ -302,7 +302,7 @@ Plans:
   2. After a `kill -9` on ref B with fsynced writes in its write log, `mount --root A` first replays B's log onto B and commits it; A mounts unchanged and B has every write, so nothing is lost or applied to the wrong ref
   3. `slicefs mount <mountpoint> --store S --commit <hash> --temp` mounts that commit through a new temporary branch; writes work and do not change the original commit or any branch; at unmount the temporary branch is deleted and its final commit hash is printed
   4. A temporary branch has a default TTL of 24 h; one left by a crashed mount is replayed onto itself at the next mount and committed, then gets a TTL of 24 h from that mount, and is reaped when the TTL ends (never while it is mounted); `slicefs root set <store> <temp> kind branch` turns it into a persistent branch and clears the TTL
-**Plans**: 6/8 plans executed (serial, one per wave)
+**Plans**: 7/8 plans executed (serial, one per wave)
 
 Plans:
 - [x] 34-01-PLAN.md — tracer: A5 test first; `mount --root <branch>`, default branch, switch RootUpdate before create_wal, pending-log guard right after the resolve (MNT-01, MNT-03)
@@ -311,7 +311,7 @@ Plans:
 - [x] 34-04-PLAN.md — EROFS guard in every mutating handler (MNT-01)
 - [x] 34-05-PLAN.md — tag and pin mounts read-only, recovery first (OQ1), `--root` on ro_compat stores (MNT-01)
 - [x] 34-06-PLAN.md — tracer (temp path): `mount --commit <hash> --temp` through put_ref and the switch; refusals; a store with no refs or no default branch is refused (TMP-01)
-- [ ] 34-07-PLAN.md — clean temp unmount: one switch record to the default branch, final hash on stdout / JSON; crash stop keeps the ref (TMP-01)
+- [x] 34-07-PLAN.md — clean temp unmount: one switch record to the default branch, final hash on stdout / JSON; crash stop keeps the ref (TMP-01)
 - [ ] 34-08-PLAN.md — sweep: 24 h TTL for crashed and orphan temp refs; Docker smoke (`run.sh roots-smoke`); phase-wide docs check (TMP-02)
 
 ### Phase 35: Root commit and live operations
@@ -355,6 +355,6 @@ Plans:
 | 31. Registry, commits and format 9 | 10/10 | Complete    | 2026-11-30 |
 | 32. GC hardening and registry scale | 5/5 | Complete    | 2026-11-30 |
 | 33. Offline root and pin commands | 11/11 | Complete    | 2026-11-30 |
-| 34. Mount, write-log owner and temporary branches | 6/8 | In Progress | - |
+| 34. Mount, write-log owner and temporary branches | 7/8 | In Progress | - |
 | 35. Root commit and live operations | 0/TBD | Not started | - |
 | 36. Rehash, crash tests and docs | 0/TBD | Not started | - |

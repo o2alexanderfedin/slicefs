@@ -167,7 +167,8 @@ pub enum Cmd {
         #[arg(long, value_name = "HASH", requires = "temp", conflicts_with = "root")]
         commit: Option<String>,
         /// With --commit: make a temporary branch at the commit and mount it
-        /// writable.
+        /// writable. A clean unmount removes the temporary branch and prints
+        /// its final commit.
         #[arg(long, requires = "commit")]
         temp: bool,
     },
