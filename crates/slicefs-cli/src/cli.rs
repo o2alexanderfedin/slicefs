@@ -157,6 +157,10 @@ pub enum Cmd {
         /// is allowed.
         #[arg(long, value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         workers: Option<usize>,
+        /// The branch to mount: a full ID, a name, or an ID prefix of at
+        /// least 6 hex digits. Default: the default branch of the store.
+        #[arg(long, value_name = "REF")]
+        root: Option<String>,
     },
 
     /// Unmount a SliceFS filesystem mounted at the given path.
@@ -540,6 +544,20 @@ mod tests {
                 assert_eq!(mountpoint, PathBuf::from("/mnt"));
                 assert_eq!(store, PathBuf::from("/data"));
             }
+            _ => panic!("expected Mount"),
+        }
+    }
+
+    #[test]
+    fn test_mount_root_parse() {
+        let cli = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--root", "dev"]).unwrap();
+        match cli.command {
+            Cmd::Mount { root, .. } => assert_eq!(root.as_deref(), Some("dev")),
+            _ => panic!("expected Mount"),
+        }
+        let cli = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data"]).unwrap();
+        match cli.command {
+            Cmd::Mount { root, .. } => assert_eq!(root, None),
             _ => panic!("expected Mount"),
         }
     }
