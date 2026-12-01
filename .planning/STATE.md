@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 34
 current_phase_name: Mount, write-log owner and temporary branches
-current_plan: Not started
-status: planning
-stopped_at: Phase 33 complete, ready to plan Phase 34
-last_updated: "2026-12-01T03:29:28.163Z"
+current_plan: 2
+status: executing
+stopped_at: Completed 34-01-PLAN.md
+last_updated: "2026-12-01T05:33:30.400Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 33 complete, transitioned to Phase 34
-state_head: a8e13e2b9d5b89eb33d0215610e3b99eaf2c93c2
+state_head: e5eba7c249f6b4407970e50d6a84ce42d72b7874
 progress:
   total_phases: 6
   completed_phases: 3
-  total_plans: 26
-  completed_plans: 26
+  total_plans: 34
+  completed_plans: 27
   percent: 50
 ---
 
@@ -31,9 +31,9 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 34 of 36 (Mount, write-log owner and temporary branches)
-Current Plan: Not started
-Total Plans in Phase: 11
-Status: Ready to plan
+Current Plan: 2
+Total Plans in Phase: 8
+Status: Ready to execute
 Last activity: 2026-11-30 — Phase 33 complete, transitioned to Phase 34
 
 Progress: [█████░░░░░] 50% (0 of 6 phases)
@@ -65,6 +65,7 @@ Progress: [█████░░░░░] 50% (0 of 6 phases)
 | Phase 33 P09 | 35min | 2 tasks | 5 files |
 | Phase 33 P10 | ~2h | 2 tasks | 8 files |
 | Phase 33 P11 | 35min | 2 tasks | 7 files |
+| Phase 34 P01 | ~1h | 2 tasks | 11 files |
 
 ## Accumulated Context
 
@@ -90,6 +91,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 33]: 33-10: offline gc skips the expiry pass while the store has a write log that no mount replayed (note on stderr); the mount start runs it after the replay
 - [Phase 33]: 33-10: a read-only mount takes the ref lock (shared) only when roots/<id>.lock exists; root list shows it as mounted only then (known limit, tested)
 - [Phase 33]: 33-11: roots.md kept from 33-05..10 and checked against the code; raw-hash verify measured at 7142.1 ms on 1,000,000 files (head ref 19.9 ms)
+- [Phase 34]: [34-01] A5 holds: stop with no shutdown leaves the write log. A mount of another ref writes a switch RootUpdate before create_wal; a pending log of another ref is refused before any write (refuse_foreign_log). --root on a ro_compat store is refused (M21).
 
 ### Pending Todos
 
@@ -150,8 +152,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T02:12:03.640Z
-Stopped at: Phase 33 complete, ready to plan Phase 34
+Last session: 2026-12-01T05:33:18.499Z
+Stopped at: Completed 34-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
