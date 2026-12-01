@@ -16,12 +16,12 @@ provides:
 affects: [33-09, 33-10, 33-11]
 
 actuals:
-  tokens: 12000
+  tokens: 13500
   tasks: 2
-  commits: 4
+  commits: 6
 
 plan_head_before: 47cd09212523cb46f7e22b8982ea927880c3ce6b
-plan_head_after: 86481e80e56d605e3803b2988db651a425f80011
+plan_head_after: 2eb57f05f8837163bf72e50b9688e741e5494ca2
 
 tech-stack:
   added: []
@@ -70,7 +70,7 @@ status: complete
   - Task 2: `pin_add_takes_a_full_commit_hash`, `pin_add_refuses_bad_targets_and_writes_nothing`, `pin_ttl_is_an_absolute_expiry`, `pin_names_follow_reg04`.
   - Extra: `pin_rm_refuses_a_held_pin` (a held root lock: exit 1, text `ref <id> is mounted; unmount it first`, segment listing and registry unchanged, lock file stays; after the holder is dropped the rm works).
 - `scripts/safety/clippy.sh`: clean, unsafe gate ok.
-- `cargo test --workspace` (host, before the extra test): 2053 passed, 0 failed, 16 ignored (33-07: 2043; +10 = 9 binary + 1 parse). The extra test was added after; the whole `pin_expiry_tests` file (10 passed) and clippy ran on it.
+- `cargo test --workspace` (host): 2053 passed before the extra test, and 2054 passed, 0 failed, 16 ignored on the final tree (33-07: 2043; +11 = 10 binary + 1 parse).
 - `scripts/docker-linux-test/run.sh test`: exit 0, 2162 passed (before the extra test) and 2163 passed (on the final tree), 0 failed, 16 ignored (33-07: 2152).
 
 ### TDD
@@ -121,7 +121,7 @@ None for product code.
 - The `<ref>` section lists `pin add --ref` (any kind), says `pin rm` takes pins only, and names `pin add` and `pin rm` with the commands that need an unmounted store.
 - The `root log` JSON line no longer says "a later release can use the full hash"; it points to `pin add`.
 - New sections: Pins; `pin add` (arguments, `--ttl` units `s m h d w`, lower case, digits only, more than zero, at most 3650 days, the absolute end time and the `expires` property, how the target is checked, a table of errors with exact texts including `GcRunning` and `GcChangedDuringVerify` with the retry hints, a table of the six TTL reasons, what a refused command leaves); `pin list` (a real sample line); `pin rm` (output, JSON, the wrong-kind text, the lock).
-- Every text was read from the code and from the output of the binary on a seeded store; the two GC messages are from `store.rs` and are marked as such. The new text has no "-ing" verb form outside the quoted program messages ("is running", "during").
+- The first row of the `pin add` error table is a double-backtick span, so the inner backticks show. Every text was read from the code and from the output of the binary on a seeded store; the two GC messages are from `store.rs` and are marked as such. The new text has no "-ing" verb form outside the quoted program messages ("is running", "during").
 
 ## Known Stubs
 
@@ -137,10 +137,12 @@ None. T-33-25 to T-33-27 are mitigated and tested as planned (`put_ref` reads th
 - 7913396 test(33-08): pin add by hash and --ttl: bad targets, absolute expiry, REG-04 names write nothing (Task 2)
 - 54794ba docs(33-08): roots.md describes pin add, pin list and pin rm
 - 86481e8 test(33-08): pin rm refuses a pin whose root lock is held and writes nothing
+- 6cb39c1 docs(33-08): complete pin add, list and rm plan (first metadata commit: SUMMARY, STATE, ROADMAP)
+- 2eb57f0 docs(33-08): roots.md pin add: fix a code span and two idioms (the first row of the error table had a broken code span; two idioms replaced)
 
-The gates (clippy, host workspace, Docker) ran once on the tree of the first three commits, as in 33-07, and the commits were then made in this order. The fourth commit adds one test only; clippy, the test file and Docker ran before it. All commits end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`, as the task says, not the harness reminder's model. No requirement is marked complete: the plan does not say to, and PIN-01 and MNT-02 finish with 33-09 to 33-11.
+The gates (clippy, host workspace, Docker) ran once on the tree of the first three commits, as in 33-07, and the commits were then made in this order. The fourth commit adds one test only; clippy, the test file and Docker ran before it, and the host workspace ran on the final tree. The measured `commits: 6` counts the first metadata commit (6cb39c1) and the docs fix; this SUMMARY, committed again after the count, is the seventh. All commits end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`, as the task says, not the harness reminder's model. No requirement is marked complete: the plan does not say to, and PIN-01 and MNT-02 finish with 33-09 to 33-11.
 
 ## Self-Check: PASSED
 
 - FOUND: `crates/slicefs-cli/src/pins.rs` (`pub fn run_pin` 1), `crates/slicefs-cli/tests/pin_expiry_tests.rs` (`fn a_pin_keeps_its_commit_through_gc` 1, `fn pin_add_refuses_bad_targets_and_writes_nothing` 1); `lib.rs` has `pub mod pins;`; `main.rs` has `Cmd::Pin`; `cli.rs` has `pub enum PinCmd`.
-- FOUND commits: 9a6c5f8, 7913396, 54794ba, 86481e8 on `feat/phase-33-root-commands`.
+- FOUND commits: 9a6c5f8, 7913396, 54794ba, 86481e8, 6cb39c1, 2eb57f0 on `feat/phase-33-root-commands`.
