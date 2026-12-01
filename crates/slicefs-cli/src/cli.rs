@@ -333,8 +333,10 @@ pub enum RootCmd {
     /// Rename a ref with `set <store> <ref> name <new>`. `default` takes no
     /// value: `set <store> <ref> default` makes a branch the default branch
     /// and takes the property from the old default. `expires` is written by
-    /// `pin add --ttl`; remove it with `unset`. Any other key takes a value
-    /// of free text. The store must not be mounted.
+    /// `pin add --ttl`; remove it with `unset`. `kind branch` keeps a
+    /// temporary branch: it becomes a branch and loses its end time (no other
+    /// kind change is allowed). Any other key takes a value of free text. The
+    /// store must not be mounted.
     Set {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -342,9 +344,11 @@ pub enum RootCmd {
         /// digits.
         #[arg(value_name = "REF", allow_hyphen_values = true)]
         target: String,
-        /// The property: `name`, `default`, or a free key (at most 64 bytes).
+        /// The property: `name`, `default`, `kind` (only `kind branch`, to keep
+        /// a temporary branch), or a free key (at most 64 bytes).
         key: String,
-        /// The value (none for `default`; at most 1024 bytes).
+        /// The value (none for `default`; `branch` for `kind`; at most 1024
+        /// bytes).
         #[arg(allow_hyphen_values = true)]
         value: Option<String>,
     },
@@ -354,7 +358,8 @@ pub enum RootCmd {
     ///
     /// `unset <store> <ref> default` leaves the store with no default
     /// branch. `unset ... expires` makes a ref that does not expire. A ref
-    /// that lacks the property is an error. The store must not be mounted.
+    /// that lacks the property is an error. `kind` is not a property and is
+    /// refused. The store must not be mounted.
     Unset {
         /// Path to the SliceFS block store directory.
         store: PathBuf,

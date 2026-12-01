@@ -246,6 +246,7 @@ The keys have these rules:
 | `name` | Needs a value. The value follows the name rules of `root create`. `set <ref> name <new>` renames the ref. The option parser accepts a value that starts with `-`, and the name rules refuse it. |
 | `default` | Takes no value. Only a branch can be the default branch. `set <ref> default` makes the ref the default and takes the property from the old default branch. |
 | `expires` | Refused. Only `pin add --ttl` writes an expiry. `root unset <ref> expires` removes one. |
+| `kind` | Needs the value `branch`. The kind of a ref is not a property, so the key is reserved. Only a temp ref can change its kind, and only to `branch`: `set <ref> kind branch` makes the temp ref a branch and removes its end time (see [Keep a temporary branch](#keep-a-temporary-branch)). Every other change of the kind is refused. |
 | any other key | Needs a value. The key is 1 to 64 bytes. The value is at most 1024 bytes. A ref has at most 64 properties. |
 
 Error messages:
@@ -256,6 +257,8 @@ the name -bad is refused: a name must not start with '-' (a command would read i
 the property default takes no value: root set <store> <ref> default
 ref <id> is a tag: only a branch can be the default branch
 the property expires is not set with root set: use pin add --ttl to make a pin that ends, and root unset <store> <ref> expires to remove an end time
+the property kind needs a value: root set <store> <ref> kind branch
+ref <id> is a branch: only a temporary branch can change its kind, and only to branch: root set <store> <ref> kind branch
 a property key must be 1 to 64 bytes, this one is 65 bytes
 the property note needs a value: root set <store> <ref> note <value>
 a property value must be at most 1024 bytes, this one is 1025 bytes
@@ -267,6 +270,36 @@ most 64 properties, and the reason is then `bad registry record: too many
 properties`.
 
 An error makes no change to the ref (see [What a refused command writes](#what-a-refused-command-writes)).
+
+### Keep a temporary branch
+
+A temp ref ends after its end time: the expiry pass removes it, and the next GC
+frees the data that only it holds. A mount makes such a ref when it keeps a head
+that no ref names (see the section on a mount of a branch). To keep it, run:
+
+```
+slicefs root set <store> <ref> kind branch
+```
+
+The command changes the kind of the ref from `temp` to `branch` and removes
+the property `expires`. Both changes are in one record, so the ref is never a
+branch that ends. The ref keeps its ID, its target, its parent, its creation
+time and its name. The command stores no property named `kind`. It prints
+`ref <id>: kind set`. With `--json`, it prints
+`{"id": ..., "key": "kind", "value": "branch"}`.
+
+The command refuses these changes, and a refused command writes nothing:
+
+| Command | Message |
+|---|---|
+| `set <ref> kind` with no value | `the property kind needs a value: root set <store> <ref> kind branch` |
+| `set <ref> kind <value>` with a value other than `branch` | `ref <id> is a temp: only a temporary branch can change its kind, and only to branch: root set <store> <ref> kind branch` |
+| `set <ref> kind branch` for a branch, a tag or a pin | `ref <id> is a tag: only a temporary branch can change its kind, and only to branch: root set <store> <ref> kind branch` (`a branch` or `a pin` for those kinds) |
+
+A tag or a pin never becomes a branch, so no command makes a read-only ref
+writable. In this release, only a store that is not mounted takes the command,
+as for every `root` command. A temp ref of a mount that runs cannot be promoted
+until a later release.
 
 ## `slicefs root unset <store> <ref> <key>`
 
@@ -291,6 +324,13 @@ change (see [What a refused command writes](#what-a-refused-command-writes)):
 
 ```
 ref <id> has no property <key>
+```
+
+`kind` is the kind of the ref, not a property, so `unset <ref> kind` is always
+refused and writes nothing:
+
+```
+kind is the kind of the ref, not a property; a temporary branch becomes a branch with: root set <store> <ref> kind branch
 ```
 
 ## `slicefs root clone <store> <source> [--name N] [--kind branch|tag]`
