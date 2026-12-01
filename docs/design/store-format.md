@@ -394,6 +394,7 @@ read-only; a mount of a tag comes in a later phase.
 | M18 | `seed` with `--boundary-salt` on an existing store whose salt differs (also a store with no salt, and always for `random`). Nothing in the store changes. | `{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.` |
 | M19 | A mount (writable or read-only) of a store with a format 9 header whose root record fields are not prolly trees (an interim build with flat maps wrote format 8, so its store gets M2 first). Nothing in the store changes (a mount with `--hash` records that hash in FORMAT before the store loads, as for any store). | `{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.` |
 | M20 | `seed` into a directory whose `segments/` already holds a segment file (an existing store). The salt and profile checks (M18, M16) come first. Nothing in the store changes. | `{store} already holds a store (segments/ has data). seed makes a new store only: seed into a new directory.` |
+| M21 | A read-only mount with the option --root (a read-only mount opens the head of the store only). | `{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so --root cannot name the ref to mount. Mount it with SliceFS {release} or later.` |
 
 The values in the texts:
 

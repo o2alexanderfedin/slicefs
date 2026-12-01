@@ -145,9 +145,10 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   that lock only when the file already exists, and `root list` shows it as
   not mounted otherwise. See [docs/user/roots.md](roots.md).
 - Refs are made and removed offline with `slicefs root` and `slicefs pin`
-  (see [docs/user/roots.md](roots.md)). A mount opens the head of the store,
-  and no command mounts a tag. A store has one writable root; more writable
-  roots per mount are a design only
+  (see [docs/user/roots.md](roots.md)). A mount opens one branch: the one
+  that `--root <ref>` names, or the default branch. No command mounts a tag
+  yet. A store has one writable root; more writable roots per mount are a
+  design only
   ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
 
 The other limits (inode numbers, metadata entries, store header, tree

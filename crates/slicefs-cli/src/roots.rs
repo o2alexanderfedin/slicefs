@@ -544,7 +544,9 @@ struct PropChanged {
 /// and no object is written). `name` is checked by the name rules;
 /// `default` takes no value and only a branch can have it (the registry
 /// takes it from the old default); `expires` is not set here (`pin add
-/// --ttl` writes it); any other key is free text within the registry limits.
+/// --ttl` writes it); `kind branch` makes a temporary branch a branch and
+/// removes its end time (TMP-03); any other key is free text within the
+/// registry limits.
 fn run_set(store: &Path, sel: &str, key: &str, value: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
     let entry = with_offline_store(
         store,
@@ -564,6 +566,24 @@ fn run_set(store: &Path, sel: &str, key: &str, value: Option<&str>, json: bool) 
                         return Err(format!("ref {} is a {}: only a branch can be the default branch", entry.id, entry.kind.name()).into());
                     }
                     entry.props.insert(key.to_owned(), "1".to_owned());
+                }
+                // `kind` is the kind of the ref, not a property. Only a temp
+                // ref can change it, and only to a branch (the promote). The
+                // one `RefPut` changes the kind and removes the end time, so
+                // the ref never has the kind of a branch with a TTL. Without
+                // this arm the key would be stored as a free property.
+                "kind" => {
+                    let v = value.ok_or("the property kind needs a value: root set <store> <ref> kind branch")?;
+                    if v != "branch" || entry.kind != RefKind::Temp {
+                        return Err(format!(
+                            "ref {} is a {}: only a temporary branch can change its kind, and only to branch: root set <store> <ref> kind branch",
+                            entry.id,
+                            entry.kind.name()
+                        )
+                        .into());
+                    }
+                    entry.kind = RefKind::Branch;
+                    entry.props.remove(PROP_EXPIRES);
                 }
                 PROP_EXPIRES => {
                     return Err("the property expires is not set with root set: use pin add --ttl to make a pin that ends, and root unset <store> <ref> expires to remove an end time".into());
@@ -587,7 +607,8 @@ fn run_set(store: &Path, sel: &str, key: &str, value: Option<&str>, json: bool) 
             Ok(entry)
         },
     )?;
-    let shown = entry.props.get(key).cloned();
+    // The kind is not in `props`: the JSON value of a promote is the new kind.
+    let shown = if key == "kind" { Some(entry.kind.name().to_owned()) } else { entry.props.get(key).cloned() };
     if json {
         print_line(format_args!("{}", serde_json::to_string(&PropChanged { id: entry.id.to_string(), key: key.to_owned(), value: shown })?))?;
     } else {
@@ -599,12 +620,16 @@ fn run_set(store: &Path, sel: &str, key: &str, value: Option<&str>, json: bool) 
 /// ROOT-03: remove one property of the ref that `sel` names, with one synced
 /// `RefPut` at the same target. A ref that lacks the property is an error
 /// that writes nothing. `unset <ref> default` leaves the store with no
-/// default branch; `unset <ref> expires` removes the end time.
+/// default branch; `unset <ref> expires` removes the end time; `unset <ref>
+/// kind` is refused (the kind is not a property).
 fn run_unset(store: &Path, sel: &str, key: &str, json: bool) -> Result<(), Box<dyn Error>> {
     let entry = with_offline_store(
         store,
         |view| {
             let mut entry = view.registry.resolve(sel, |_| true)?.clone();
+            if key == "kind" {
+                return Err("kind is the kind of the ref, not a property; a temporary branch becomes a branch with: root set <store> <ref> kind branch".into());
+            }
             if entry.props.remove(key).is_none() {
                 return Err(format!("ref {} has no property {}", entry.id, printable(key)).into());
             }

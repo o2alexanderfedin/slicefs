@@ -4,18 +4,18 @@ milestone: v2.4
 milestone_name: Commits and refs
 current_phase: 34
 current_phase_name: Mount, write-log owner and temporary branches
-current_plan: Not started
-status: planning
-stopped_at: Phase 33 complete, ready to plan Phase 34
-last_updated: "2026-12-01T03:29:28.163Z"
+current_plan: 3
+status: executing
+stopped_at: Completed 34-02-PLAN.md
+last_updated: "2026-12-01T06:12:13.475Z"
 last_activity: 2026-11-30
 last_activity_desc: Phase 33 complete, transitioned to Phase 34
-state_head: a8e13e2b9d5b89eb33d0215610e3b99eaf2c93c2
+state_head: cc25aac5ffd349f0ca6cf1d243037a8ca3601b60
 progress:
   total_phases: 6
   completed_phases: 3
-  total_plans: 26
-  completed_plans: 26
+  total_plans: 34
+  completed_plans: 28
   percent: 50
 ---
 
@@ -31,9 +31,9 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 ## Current Position
 
 Phase: 34 of 36 (Mount, write-log owner and temporary branches)
-Current Plan: Not started
-Total Plans in Phase: 11
-Status: Ready to plan
+Current Plan: 3
+Total Plans in Phase: 8
+Status: Ready to execute
 Last activity: 2026-11-30 — Phase 33 complete, transitioned to Phase 34
 
 Progress: [█████░░░░░] 50% (0 of 6 phases)
@@ -65,6 +65,8 @@ Progress: [█████░░░░░] 50% (0 of 6 phases)
 | Phase 33 P09 | 35min | 2 tasks | 5 files |
 | Phase 33 P10 | ~2h | 2 tasks | 8 files |
 | Phase 33 P11 | 35min | 2 tasks | 7 files |
+| Phase 34 P01 | ~1h | 2 tasks | 11 files |
+| Phase 34 P02 | ~2h | 3 tasks | 8 files |
 
 ## Accumulated Context
 
@@ -90,6 +92,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 33]: 33-10: offline gc skips the expiry pass while the store has a write log that no mount replayed (note on stderr); the mount start runs it after the replay
 - [Phase 33]: 33-10: a read-only mount takes the ref lock (shared) only when roots/<id>.lock exists; root list shows it as mounted only then (known limit, tested)
 - [Phase 33]: 33-11: roots.md kept from 33-05..10 and checked against the code; raw-hash verify measured at 7142.1 ms on 1,000,000 files (head ref 19.9 ms)
+- [Phase 34]: [34-01] A5 holds: stop with no shutdown leaves the write log. A mount of another ref writes a switch RootUpdate before create_wal; a pending log of another ref is refused before any write (refuse_foreign_log). --root on a ro_compat store is refused (M21).
+- [Phase 34]: [34-02] The WR-02 rescue keeps a head that no ref names as a temp ref (24 h) after the log guard and before the switch, never on a store with no refs; root set <temp> kind branch promotes (kind and expires change in one RefPut); mount --root <temp> is refused with the promote command.
 
 ### Pending Todos
 
@@ -97,7 +101,7 @@ None.
 
 ### Blockers/Concerns
 
-- Phase 34 (from Phase 33 review WR-02): after `root delete --force` of the owner ref, the mount opens a head that no ref names, so no command can pin or clone it except by the hash that `root delete` prints. When Phase 34 makes mount open the default branch, the next GC frees that detached state. Phase 34 must keep it (for example a temp branch or an explicit refusal) before mount changes what it opens.
+- Phase 34 (from Phase 33 review WR-02): closed by 34-02. A mount keeps a head that no ref names as a temp branch (24 h) before it switches; `root set <store> <id> kind branch` keeps it.
 - Phase 26: this interim build writes format 8 headers with flat maps (review IN-02); the Phase 26 root record check must refuse such stores cleanly. Also take IN-01 (read `next_ino` after `take_all()`) and IN-05 (bench `--l` default 4096) there.
 - Phase 26: the product writes no refcounts today, so only synthetic rows measured the refcounts map.
 - Phase 26: the flat-map store code goes away. The "1/5 of the flat time" check (PMAP-07) needs a flat baseline; measure it with release `v2.3.0`.
@@ -150,8 +154,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T02:12:03.640Z
-Stopped at: Phase 33 complete, ready to plan Phase 34
+Last session: 2026-12-01T06:12:12.996Z
+Stopped at: Completed 34-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

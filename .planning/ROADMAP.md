@@ -211,7 +211,7 @@ Release `v2.4.0` is not tagged yet (owner decides). Open: CRSH-02 nightly needs 
 - Phase 35 holds `root commit` (ROOT-06) and the live `ctl/` spool (LIVE-01, LIVE-02). The research listed `root commit` as its own phase; it has one requirement, so it is folded into the spool phase (the live commit of a mounted ref is only visible through the spool). The #88-#91 commands work on a mounted store through the spool; their requirements stay in Phases 33 and 35.
 - Phase 36 is last: rehash needs only Phases 31-32, but the crash tests exercise every command and the docs cite all results.
 
-**Owner decisions** (fixed at definition, not reopened; see REQUIREMENTS.md "Decisions made at definition"): one registry checkpoint inside each `RootUpdate`; store format 9 with no compatibility work; pins on commits only; per-root flock now; commit time in Unix seconds, node ID random per store in `FORMAT`; temporary branches default to 24 h from last use; expiry is an explicit record with one `now` and a clock high-water guard; `mount --commit <hash> --temp`; ID prefixes of at least 6 hex digits; `--auto-snapshot` removed; `ctl/` spool with `.req` / `.running` / `.res` and a 200 ms poll; an unmappable parent in rehash stays as "pruned"; UUIDv7 hand-written, no new crate. Not in the milestone: the control channel (#87) and several mounts of one store (#92). Only the GC-02 race protocol is still open (a spike in Phase 32).
+**Owner decisions** (fixed at definition, not reopened; see REQUIREMENTS.md "Decisions made at definition"): one registry checkpoint inside each `RootUpdate`; store format 9 with no compatibility work; pins on commits only; per-root flock now; commit time in Unix seconds, node ID random per store in `FORMAT`; temporary branches have a TTL of 24 h, counted from the last unmount or head move; expiry is an explicit record with one `now` and a clock high-water guard; `mount --commit <hash> --temp`; ID prefixes of at least 6 hex digits; `--auto-snapshot` removed; `ctl/` spool with `.req` / `.running` / `.res` and a 200 ms poll; an unmappable parent in rehash stays as "pruned"; UUIDv7 hand-written, no new crate. Not in the milestone: the control channel (#87) and several mounts of one store (#92). Only the GC-02 race protocol is still open (a spike in Phase 32).
 
 **Research flags** (run `/gsd-plan-phase <N> --research-phase`): Phase 31 (record layout and lock rule; whether the `wal/buffered.rs` strategies sync non-`Op` records), Phase 32 (spike on the GC race protocol and the mark-cost fix), Phase 34 (reuse `start()` for `recover_pending_log` without FUSE; cross-root crash matrix), Phase 35 (spool names, time limits, `--wal no-wal`). Skip for Phases 33 and 36: standard patterns (use an injected clock for the expiry tests in Phase 33).
 
@@ -301,8 +301,18 @@ Plans:
   1. `slicefs mount --root <ref>` mounts that branch writable; a tag mounts read-only (a write gives a read-only error); without `--root` the default branch is mounted
   2. After a `kill -9` on ref B with fsynced writes in its write log, `mount --root A` first replays B's log onto B and commits it; A mounts unchanged and B has every write, so nothing is lost or applied to the wrong ref
   3. `slicefs mount <mountpoint> --store S --commit <hash> --temp` mounts that commit through a new temporary branch; writes work and do not change the original commit or any branch; at unmount the temporary branch is deleted and its final commit hash is printed
-  4. A temporary branch has a default TTL of 24 h counted from its last unmount or head move; one left by a crashed mount is replayed and then reaped at the next mount; `slicefs root set <store> <temp> kind branch` turns it into a persistent branch and clears the TTL
-**Plans**: TBD
+  4. A temporary branch has a default TTL of 24 h; one left by a crashed mount is replayed onto itself at the next mount and committed, then gets a TTL of 24 h from that mount, and is reaped when the TTL ends (never while it is mounted); `slicefs root set <store> <temp> kind branch` turns it into a persistent branch and clears the TTL
+**Plans**: 2/8 plans executed (serial, one per wave)
+
+Plans:
+- [x] 34-01-PLAN.md — tracer: A5 test first; `mount --root <branch>`, default branch, switch RootUpdate before create_wal, pending-log guard right after the resolve (MNT-01, MNT-03)
+- [x] 34-02-PLAN.md — WR-02 rescue (detached head kept as a temp ref, 24 h); promote `root set <temp> kind branch`; `unset kind` refused; `--root <temp>` refused (TMP-03, MNT-03)
+- [ ] 34-03-PLAN.md — recover_pending_log: replay onto the log owner and commit before any switch; crash matrix and crash points (MNT-03)
+- [ ] 34-04-PLAN.md — EROFS guard in every mutating handler (MNT-01)
+- [ ] 34-05-PLAN.md — tag and pin mounts read-only, recovery first (OQ1), `--root` on ro_compat stores (MNT-01)
+- [ ] 34-06-PLAN.md — tracer (temp path): `mount --commit <hash> --temp` through put_ref and the switch; refusals; a store with no refs or no default branch is refused (TMP-01)
+- [ ] 34-07-PLAN.md — clean temp unmount: one switch record to the default branch, final hash on stdout / JSON; crash stop keeps the ref (TMP-01)
+- [ ] 34-08-PLAN.md — sweep: 24 h TTL for crashed and orphan temp refs; Docker smoke (`run.sh roots-smoke`); phase-wide docs check (TMP-02)
 
 ### Phase 35: Root commit and live operations
 
@@ -345,6 +355,6 @@ Plans:
 | 31. Registry, commits and format 9 | 10/10 | Complete    | 2026-11-30 |
 | 32. GC hardening and registry scale | 5/5 | Complete    | 2026-11-30 |
 | 33. Offline root and pin commands | 11/11 | Complete    | 2026-11-30 |
-| 34. Mount, write-log owner and temporary branches | 0/TBD | Not started | - |
+| 34. Mount, write-log owner and temporary branches | 2/8 | In Progress | - |
 | 35. Root commit and live operations | 0/TBD | Not started | - |
 | 36. Rehash, crash tests and docs | 0/TBD | Not started | - |

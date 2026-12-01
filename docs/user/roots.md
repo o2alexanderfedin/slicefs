@@ -19,14 +19,111 @@ A ref has these parts:
 A store can have a default branch. `slicefs seed` makes the first branch of a
 store, names it `main` and makes it the default branch.
 
-In this release, `slicefs mount` opens the head of the store. The head is the
-state that the branch made by `seed` has, or the last head after that branch
-was deleted. A mount of another branch, a tag or a pin comes in a later
-release ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
-
 This page describes the `root` commands and the `pin` commands. A command that
 changes the store, a mount start and an offline `slicefs gc` also remove the
 refs that have reached their end time (see the section on expiry).
+
+## Mount a branch: `slicefs mount --root <ref>`
+
+`slicefs mount <mountpoint> --store <store> --root <ref>` mounts one branch of
+the store. The mount is writable. `<ref>` is a full ID, a name or an ID prefix
+(see the section on the `<ref>` argument). In this release only a branch can be
+mounted. A tag or a pin is refused:
+
+```
+cannot mount v1: ref <id> "v1" is a tag; this command does not take that kind
+```
+
+A temp ref is refused with the command that keeps it as a branch (see the
+section `Keep a temporary branch`). After that command, `--root` mounts it:
+
+```
+ref <id> is a temporary branch and is not mounted with --root; keep it as a branch first: slicefs root set <store> <id> kind branch
+```
+
+A name or an ID that no ref has is refused in the same way, with the text
+`cannot mount <selector>: no ref matches "<selector>"`. A name that two refs
+share is refused with the text `cannot mount <selector>: "<selector>" is
+ambiguous; it matches:`, and one line for each candidate (see the section on the
+`<ref>` argument). Use the ID of the branch to mount it. A refused mount writes
+nothing.
+
+Without `--root`, the mount opens the default branch. A store that has no refs
+mounts its head, as before. A store that has refs and no default branch is
+refused (see the section on a store with no default branch).
+
+At the start, the mount prints one line:
+
+```
+Ref: <id> (<name>), branch, writable.
+```
+
+`<name>` is `-` when the ref has no name. A store that has no refs prints no
+such line.
+
+A store has one mount at a time, also for two different refs. A second mount of
+the same store is refused with this message:
+
+```
+<store> is in use: it is mounted, or a command (gc, seed or rehash) runs now. Unmount it or let that command end first.
+```
+
+A store that this release can only read (an unknown `ro_compat` feature flag)
+is mounted read-only, and it opens the head of the store. `--root` is refused
+for such a store:
+
+```
+<store> can only be mounted read-only (feature <name> needs SliceFS <release> or later to write), so --root cannot name the ref to mount. Mount it with SliceFS <release> or later.
+```
+
+### The write log of a mount
+
+The write log of a mount belongs to the ref that the mount opened. Before the
+first request, a mount of a ref that does not own the head writes one record
+that makes this ref the owner of the head. After a crash, the next mount of
+this ref replays the log onto the tree of this ref.
+
+A write log that a crash left belongs to the ref of the mount that crashed. A
+mount of another ref is refused, and it writes nothing, so the log stays:
+
+```
+the store has a write log of ref <id> that no mount has replayed; mount that ref once with: slicefs mount <mountpoint> --store <store> --root <id>
+```
+
+Mount that ref once. The mount replays the log and keeps the data. A log of a
+head that no ref names (the head of a branch that `root delete --force` removed)
+is refused with this message, and this release has no mount that replays it:
+
+```
+the store has a write log of a head that no ref names, and no mount has replayed it. The mount is refused so that the log is kept (<n> record(s)).
+```
+
+### A head that no ref names
+
+The head of the store can belong to no ref. This happens after `root delete`
+of the branch that the head belongs to: the head commit is the target of no
+ref. A GC frees a commit that no ref names and that is not the head. A mount
+that opens another ref leaves the head, so the next GC would free the old state.
+
+So the mount keeps it. Before it opens the ref, the mount makes a temporary
+branch at the head commit. The branch ends in 24 hours. The mount prints one
+note on stderr:
+
+```
+note: the head commit <hash> was named by no ref; it is kept as temporary branch <id> until <end time>; keep it with: slicefs root set <store> <id> kind branch
+```
+
+`<hash>` is the head commit, `<id>` is the ID of the new branch, and `<end
+time>` is the end of the 24 hours in UTC. To keep the state after that time, run
+the command of the note (see the section on `root set`). Without it, the expiry pass
+removes the branch after the end time, and the next GC frees the state. Until
+then, `slicefs root list <store> --kind temp` shows the branch and `gc` keeps
+the state. After the command of the note, `slicefs mount --root <id>` mounts it.
+
+A store that has no refs gets no such branch. A mount of a store that has refs
+and a head that a ref names gets none either.
+
+A mount that is refused writes nothing, and it makes no such branch.
 
 ## `slicefs root list <store>`
 
@@ -159,6 +256,7 @@ The keys have these rules:
 | `name` | Needs a value. The value follows the name rules of `root create`. `set <ref> name <new>` renames the ref. The option parser accepts a value that starts with `-`, and the name rules refuse it. |
 | `default` | Takes no value. Only a branch can be the default branch. `set <ref> default` makes the ref the default and takes the property from the old default branch. |
 | `expires` | Refused. Only `pin add --ttl` writes an expiry. `root unset <ref> expires` removes one. |
+| `kind` | Needs the value `branch`. The kind of a ref is not a property, so the key is reserved. Only a temp ref can change its kind, and only to `branch`: `set <ref> kind branch` makes the temp ref a branch and removes its end time (see [Keep a temporary branch](#keep-a-temporary-branch)). Every other change of the kind is refused. |
 | any other key | Needs a value. The key is 1 to 64 bytes. The value is at most 1024 bytes. A ref has at most 64 properties. |
 
 Error messages:
@@ -169,6 +267,8 @@ the name -bad is refused: a name must not start with '-' (a command would read i
 the property default takes no value: root set <store> <ref> default
 ref <id> is a tag: only a branch can be the default branch
 the property expires is not set with root set: use pin add --ttl to make a pin that ends, and root unset <store> <ref> expires to remove an end time
+the property kind needs a value: root set <store> <ref> kind branch
+ref <id> is a branch: only a temporary branch can change its kind, and only to branch: root set <store> <ref> kind branch
 a property key must be 1 to 64 bytes, this one is 65 bytes
 the property note needs a value: root set <store> <ref> note <value>
 a property value must be at most 1024 bytes, this one is 1025 bytes
@@ -180,6 +280,36 @@ most 64 properties, and the reason is then `bad registry record: too many
 properties`.
 
 An error makes no change to the ref (see [What a refused command writes](#what-a-refused-command-writes)).
+
+### Keep a temporary branch
+
+A temp ref ends after its end time: the expiry pass removes it, and the next GC
+frees the data that only it holds. A mount makes such a ref when it keeps a head
+that no ref names (see the section on a mount of a branch). To keep it, run:
+
+```
+slicefs root set <store> <ref> kind branch
+```
+
+The command changes the kind of the ref from `temp` to `branch` and removes
+the property `expires`. Both changes are in one record, so the ref is never a
+branch that ends. The ref keeps its ID, its target, its parent, its creation
+time and its name. The command stores no property named `kind`. It prints
+`ref <id>: kind set`. With `--json`, it prints
+`{"id": ..., "key": "kind", "value": "branch"}`.
+
+The command refuses these changes, and a refused command writes nothing:
+
+| Command | Message |
+|---|---|
+| `set <ref> kind` with no value | `the property kind needs a value: root set <store> <ref> kind branch` |
+| `set <ref> kind <value>` with a value other than `branch` | `ref <id> is a temp: only a temporary branch can change its kind, and only to branch: root set <store> <ref> kind branch` |
+| `set <ref> kind branch` for a branch, a tag or a pin | `ref <id> is a tag: only a temporary branch can change its kind, and only to branch: root set <store> <ref> kind branch` (`a branch` or `a pin` for those kinds) |
+
+A tag or a pin never becomes a branch, so no command makes a read-only ref
+writable. In this release, only a store that is not mounted takes the command,
+as for every `root` command. A temp ref of a mount that runs cannot be promoted
+until a later release.
 
 ## `slicefs root unset <store> <ref> <key>`
 
@@ -204,6 +334,13 @@ change (see [What a refused command writes](#what-a-refused-command-writes)):
 
 ```
 ref <id> has no property <key>
+```
+
+`kind` is the kind of the ref, not a property, so `unset <ref> kind` is always
+refused and writes nothing:
+
+```
+kind is the kind of the ref, not a property; a temporary branch becomes a branch with: root set <store> <ref> kind branch
 ```
 
 ## `slicefs root clone <store> <source> [--name N] [--kind branch|tag]`
@@ -719,7 +856,8 @@ add`).
 
 A crash can leave a write log that no mount has replayed. The commands that
 change the store still work on such a store. They keep the log and make no
-commit, and the next mount replays the log. Two commands need one mount first,
+commit, and the next mount of the ref that owns the log replays it. A mount of
+another ref is refused (see the section on the write log of a mount). Two commands need one mount first,
 to replay the log: `root delete --gc`, and `root delete` of the owner branch of
 the head. `root list`, `root log` and `pin list` read the last committed state.
 

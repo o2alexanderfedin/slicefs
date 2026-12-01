@@ -21,7 +21,7 @@
     {
       "number": "34",
       "name": "Mount, write-log owner and temporary branches",
-      "status": "pending"
+      "status": "in_progress"
     },
     {
       "number": "35",
@@ -36,8 +36,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step (plan phase 34)",
-    "reason": "Phase 4 of 6 — needs a plan"
+    "label": "Advance to the next step",
+    "reason": "Phase 4 of 6 · 50% · executing"
   },
-  "updated_at": "2026-12-01T03:29:28.219Z"
+  "updated_at": "2026-12-01T06:12:10.228Z"
 }

@@ -399,6 +399,13 @@ pub fn msg_ro_hash(store: &Path, flag: &Flag) -> String {
     format!("{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so --hash cannot change its write hash.")
 }
 
+/// `--root` on a ro_compat mount: the read-only mount opens the head of the
+/// store only, so it cannot open the named ref.
+pub fn msg_ro_root(store: &Path, flag: &Flag) -> String {
+    let (store, name, release) = (store.display(), &flag.name, &flag.release);
+    format!("{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so --root cannot name the ref to mount. Mount it with SliceFS {release} or later.")
+}
+
 /// A ro_compat mount of a store whose write log has `n` records to replay.
 pub fn msg_log_pending(store: &Path, n: usize, flag: &Flag) -> String {
     let (store, name, release) = (store.display(), &flag.name, &flag.release);

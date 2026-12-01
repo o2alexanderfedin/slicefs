@@ -9,7 +9,7 @@ RUN apt-get update -q && apt-get install -y -q libfuse-dev fuse pkg-config attr 
 RUN rustup component add llvm-tools-preview
 ARG LLVM_COV_VERSION=0.9.2
 ARG LLVM_COV_SHA256=1e0ed5c64f11e9217f7b9d7c776b3125eab26f27d49313919c909881a2fc7cff
-RUN curl -fsSL -o /tmp/llvm-cov.tar.gz \
+RUN curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/llvm-cov.tar.gz \
       "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${LLVM_COV_VERSION}/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz" \
  && echo "${LLVM_COV_SHA256}  /tmp/llvm-cov.tar.gz" | sha256sum -c - \
  && tar -xzf /tmp/llvm-cov.tar.gz -C /usr/local/cargo/bin cargo-llvm-cov \

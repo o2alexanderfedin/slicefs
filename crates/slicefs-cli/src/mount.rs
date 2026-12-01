@@ -80,14 +80,36 @@ pub fn load_store(
 }
 
 /// [`load_store`] with the byte cap of the metadata node cache
-/// (`--meta-cache-size`).
+/// (`--meta-cache-size`). It opens the head as it is (the owner of the last
+/// root record) and writes no switch record: [`start`] chooses a ref.
 pub fn load_store_with(
     store_path: &Path,
     wal_config: WalConfig,
     hash: Option<&str>,
     meta_cache_size: usize,
 ) -> Result<LoadedStore, Box<dyn std::error::Error>> {
-    // Step 1: Reject legacy format — migration path removed.
+    let (locks, opened) = lock_for_write(store_path)?;
+    let state = scan_for_mount(store_path)?;
+    check_default(store_path, &state.registry)?;
+    let io = open_node_store(store_path, hash, meta_cache_size)?;
+    let meta = open_at_head(store_path, &io, state, opened.header.as_ref(), wal_config)?;
+    Ok((meta, io, locks))
+}
+
+/// The steps of a writable mount before any state is read: the legacy and
+/// header refusals, the exclusive store lock and `mount.lock`. Returns the
+/// locks (keep them for the whole mount) and the open decision of the header.
+///
+/// 1. Reject a legacy `dictionary.bin` store: re-seed needed.
+/// 2. Check the store header. A store that this build may only read is
+///    refused ([`start`] chooses the read-only mode for it).
+/// 3. Take the exclusive store lock, with no wait. If another mount or an
+///    offline command holds it, refuse ("in use") and leave `mount.lock` as
+///    it is: it belongs to that holder (#201).
+/// 4. Acquire `mount.lock` (`DirtyMount` if a previous mount crashed). With
+///    the store lock held, an existing `mount.lock` is a crash leftover; the
+///    write log is replayed by the mount, and the stale file is replaced.
+fn lock_for_write(store_path: &Path) -> Result<(WriteLocks, header::Opened), Box<dyn std::error::Error>> {
     if store_path.join("dictionary.bin").exists() {
         return Err(format!(
             "legacy store format detected at {}. Re-seed required: slicefs seed <store> <source>",
@@ -107,20 +129,17 @@ pub fn load_store_with(
         return Err(header::msg_ro_write(store_path, flag).into());
     }
 
-    // Step 2: the exclusive store lock, before mount.lock (#201). If it is
-    // held, a live daemon (or an offline command) owns the store and its
+    // The exclusive store lock, before mount.lock (#201). If it is held, a
+    // live daemon (or an offline command) owns the store and its
     // mount.lock: refuse, and touch nothing.
     let store_lock = header::lock_write_mount(store_path)?;
 
-    // Step 3: Acquire mount lock.
     // With the store lock held, no other mount runs: DirtyMount means a
-    // previous mount crashed — segments already contain all
-    // durably written mutations, so re-loading segments is idempotent WAL replay.
-    let lock_result = acquire_mount_lock(store_path);
-    let mount_lock = match lock_result {
+    // previous mount crashed. The segments hold every durably written
+    // request, and the mount replays them.
+    let mount_lock = match acquire_mount_lock(store_path) {
         Ok(lock) => lock,
         Err(MountLockError::DirtyMount) => {
-            // Dirty mount — proceed with segment replay (re-loading is idempotent).
             // Remove the stale lock file and create a fresh one.
             let _ = std::fs::remove_file(store_path.join("mount.lock"));
             acquire_mount_lock(store_path)
@@ -128,36 +147,62 @@ pub fn load_store_with(
         }
         Err(e) => return Err(format!("mount lock error: {}", e).into()),
     };
+    Ok((WriteLocks { mount: mount_lock, store: store_lock }, opened))
+}
 
-    // Step 4: Load state from segment files.
+/// The scan of the segments of a mount. A store with no committed state is
+/// refused.
+fn scan_for_mount(store_path: &Path) -> Result<metadata::segment::StoreState, Box<dyn std::error::Error>> {
     let segs_dir = store_path.join("segments");
     let state = metadata::segment::scan_store(&segs_dir)
         .map_err(|e| format!("failed to load segments: {}", e))?;
-    let head = state.head.ok_or_else(|| {
-        format!("no committed state found in segments at {}", segs_dir.display())
-    })?;
-    let root = head.root;
+    if state.head.is_none() {
+        return Err(format!("no committed state found in segments at {}", segs_dir.display()).into());
+    }
+    Ok(state)
+}
 
-    // Step 5: Reconstruct the metadata store on the chunk store (StoreIo), with the
-    // write hash of `--hash` (recorded now, under the lock).
+/// The node store (the chunk store with the node cache) of a writable mount,
+/// with the write hash of `--hash` (recorded now, under the lock; `None`
+/// keeps the recorded one). The cache cap is set before the store loads: the
+/// store keeps the cache it is given.
+fn open_node_store(
+    store_path: &Path,
+    hash: Option<&str>,
+    meta_cache_size: usize,
+) -> Result<Arc<Mutex<StoreIo>>, Box<dyn std::error::Error>> {
     crate::content::select_hash(store_path, hash)?;
     chunk_store::retry::LOG_SYNCS.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut node_io = crate::content::store_io(store_path)?;
-    // The cache cap is set before the store loads: the store keeps the cache it is given.
     node_io.set_node_cache_bytes(meta_cache_size);
-    let io = Arc::new(Mutex::new(node_io));
-    let mut meta = DictMetadataStore::load_from_root(io.clone(), &root)
-        .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
-    check_head(&io, &head, &state.registry)?;
-    check_default(store_path, &state.registry)?;
+    Ok(Arc::new(Mutex::new(node_io)))
+}
 
-    // Attach the head
-    // commit and the registry (`check_head` read the head commit).
-    let node_id = node_of(opened.header.as_ref())?;
+/// Build the metadata store at the head of `state`: reconstruct it with
+/// `load_from_root`, check the head, attach the head commit and the registry
+/// (`check_head` read the head commit), then create the write log and attach
+/// it. The write log starts after the last root record of `state`, so the
+/// owner of that record owns the log. `header` is the header of the store
+/// (every commit object of the store carries its node ID).
+fn open_at_head(
+    store_path: &Path,
+    io: &Arc<Mutex<StoreIo>>,
+    state: metadata::segment::StoreState,
+    header: Option<&header::Header>,
+    wal_config: WalConfig,
+) -> Result<DictMetadataStore, Box<dyn std::error::Error>> {
+    let segs_dir = store_path.join("segments");
+    let head = state.head.ok_or_else(|| {
+        format!("no committed state found in segments at {}", segs_dir.display())
+    })?;
+    let mut meta = DictMetadataStore::load_from_root(io.clone(), &head.root)
+        .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
+    check_head(io, &head, &state.registry)?;
+    let node_id = node_of(header)?;
     meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry });
 
-    // Step 6: Create WAL and attach to store.
-    // Determine next segment_id from existing segments.
+    // Create the write log and attach it to the store. The next segment id
+    // comes from the existing segments.
     let next_segment_id = next_segment_id(&segs_dir);
     std::fs::create_dir_all(&segs_dir)?;
     let wal = create_wal(wal_config, store_path, next_segment_id)
@@ -166,8 +211,7 @@ pub fn load_store_with(
     // the first RefPut of this mount, which lands in it, survives a power loss.
     std::fs::File::open(&segs_dir)?.sync_all()?;
     meta.set_wal(wal);
-
-    Ok((meta, io, WriteLocks { mount: mount_lock, store: store_lock }))
+    Ok(meta)
 }
 
 /// The store of a read-only mount: the metadata and its node store.
@@ -473,6 +517,9 @@ pub struct StartArgs {
     /// `--meta-cache-size`: the byte cap of the metadata node cache (`None`:
     /// the default of 64 MiB, `NODE_CACHE_BYTES`).
     pub meta_cache_size: Option<usize>,
+    /// `--root`: the branch to mount, as a selector (`None`: the default
+    /// branch of the store).
+    pub root: Option<String>,
 }
 
 /// A mount after its setup: the file system, its FUSE configuration, and
@@ -538,6 +585,13 @@ pub fn start(
     {
         return Err(header::msg_ro_hash(store_path, flag).into());
     }
+    // `--root` is not ignored: a read-only mount opens the head only (a tag
+    // or pin mount of a read-only store comes with 34-05).
+    if let header::Access::ReadOnly(flag) = &access
+        && args.root.is_some()
+    {
+        return Err(header::msg_ro_root(store_path, flag).into());
+    }
     let wal_config = parse_wal_config(args.wal_strategy.as_deref());
 
     // Read and write: today's load (the exclusive store lock, mount.lock,
@@ -552,7 +606,28 @@ pub fn start(
     let meta_cache_size = args.meta_cache_size.unwrap_or(NODE_CACHE_BYTES);
     let (meta, io) = match &access {
         header::Access::ReadWrite => {
-            let (meta, io, locks) = load_store_with(store_path, wal_config, args.hash.as_deref(), meta_cache_size)?;
+            let (locks, _) = lock_for_write(store_path)?;
+            // The order matters (research Q2): the refusals first, then the
+            // writes. A refused mount writes nothing.
+            let mut state = scan_for_mount(store_path)?;
+            check_default(store_path, &state.registry)?;
+            let target = crate::mount_target::resolve_target(args.root.as_deref(), &state, store_path)?;
+            crate::mount_target::refuse_foreign_log(store_path, &state, &target)?;
+            // WR-02: a head that no ref names is kept as a temporary branch
+            // before the switch moves away from it. Its own chunk store opens
+            // and closes here, so it comes before the node store of the mount.
+            // The new ref is in the scan that the switch record carries.
+            if crate::mount_target::rescue_detached_head(store_path, &locks.store, &state, crate::roots::Now::read())?.is_some() {
+                state = scan_for_mount(store_path)?;
+            }
+            let io = open_node_store(store_path, args.hash.as_deref(), meta_cache_size)?;
+            if crate::mount_target::switch_head(store_path, &io, &state, &target)? {
+                state = scan_for_mount(store_path)?;
+            }
+            let meta = open_at_head(store_path, &io, state, opened.header.as_ref(), wal_config)?;
+            if let Some(line) = target.line() {
+                println!("{line}");
+            }
             store_lock = Some(locks.store);
             mount_lock = Some(locks.mount);
             (meta, io)
@@ -763,6 +838,7 @@ pub fn run_mount(
     dirty: DirtyConfig,
     workers: Option<usize>,
     meta_cache_size: usize,
+    root: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
     let mmap_threshold = crate::alloc_tune::tune_at_start();
@@ -828,6 +904,7 @@ pub fn run_mount(
         chunk_profile,
         dirty,
         meta_cache_size: Some(meta_cache_size),
+        root: root.map(str::to_string),
     };
     #[cfg(target_os = "macos")]
     let started = start(store_path, &args, Some(&selected_backend))?;
@@ -998,7 +1075,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mnt = dir.path().join("mnt");
         let cfg = DirtyConfig { budget: 8 << 20, limit: 16 << 20, ..DirtyConfig::default() };
-        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES);
+        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES, None);
         let err = r.expect_err("run_mount refuses the dirty values").to_string();
         assert!(!mnt.exists(), "the mount point was not made ({err})");
         assert!(err.contains("16777216") && err.contains("8388608"), "{err}");
@@ -1508,6 +1585,25 @@ mod tests {
         assert!(t2 == t0, "destroy and stop changed the store tree:\n{}", diff(&t0, &t2));
         assert_eq!(threads, [false; 3], "no thread started (flusher, online GC, commit timer)");
         assert!(!lock, "no mount lock held");
+    }
+
+    /// `--root` on a ro_compat store is refused, not ignored: the read-only
+    /// mount can only open the head of the store, and the store stays as it is.
+    #[test]
+    fn ro_compat_refuses_root() {
+        let dir = ro_fixture(true);
+        let store = dir.path().join("store");
+        let t0 = tree(&store);
+        let args = StartArgs { root: Some("main".to_string()), ..ro_args() };
+        let err = match start(&store, &args, None) {
+            Ok(s) => {
+                s.stop();
+                panic!("a ro_compat mount must refuse --root");
+            }
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("--root") && err.contains("r-test"), "{err}");
+        assert!(tree(&store) == t0, "the refused start changed the store tree");
     }
 
     /// MNT-02, the known limit (T-33-36): a read-only mount writes nothing, so
