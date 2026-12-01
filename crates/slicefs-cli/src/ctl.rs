@@ -95,6 +95,9 @@ pub(crate) enum Op {
     Unset { sel: String, key: String },
     /// `root clone`: a ref of `kind` at the last commit of `source`.
     Clone { source: String, name: Option<String>, kind: crate::cli::CloneKind },
+    /// `root create`: a branch named `name` at a new commit of an empty
+    /// tree.
+    Create { name: Option<String> },
 }
 
 /// The answer to an [`Op`].
@@ -109,7 +112,8 @@ pub(crate) enum Reply {
     /// The result of [`Op::Set`] and [`Op::Unset`]: the JSON line of the
     /// command.
     PropChanged(crate::roots::PropChanged),
-    /// The result of [`Op::Clone`]: the JSON line of the command.
+    /// The result of [`Op::Clone`] and [`Op::Create`]: the JSON line of the
+    /// command.
     Created(crate::roots::Created),
 }
 
@@ -185,7 +189,10 @@ pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
 /// The last part of a server start: spawn the thread `slicefs-ctl`. It owns
 /// the lock of `prepared`, so the lock ends with the thread. The handle and
 /// the stop signal go to the file system ([`SliceFsFilesystem::stop_ctl`]).
+/// The node ID of the store (for the commit of `root create`) is read here,
+/// once.
 pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: Prepared) -> std::io::Result<()> {
+    let node_id = crate::mount::node_of(header::check(store, Want::Read)?.header.as_ref()).map_err(|e| std::io::Error::other(e.to_string()))?;
     let weak: Weak<SliceFsFilesystem> = Arc::downgrade(fs);
     let store = store.to_path_buf();
     let dir = store.join(CTL_DIR);
@@ -201,7 +208,7 @@ pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: 
             if fs.is_shut_down() {
                 continue;
             }
-            serve_once(&dir, || fs.is_shut_down(), |op| handle(&fs, &store, op));
+            serve_once(&dir, || fs.is_shut_down(), |op| handle(&fs, &store, node_id, op));
         }
         // The lock goes last, after the last reply.
         drop(lock);
@@ -210,9 +217,9 @@ pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: 
     Ok(())
 }
 
-/// Run one request on the mount `fs` of `store`. The notes go with the
-/// reply and with an error.
-fn handle(fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String>, Vec<String>) {
+/// Run one request on the mount `fs` of `store` (whose node ID is
+/// `node_id`). The notes go with the reply and with an error.
+fn handle(fs: &SliceFsFilesystem, store: &Path, node_id: [u8; 16], op: Op) -> (Result<Reply, String>, Vec<String>) {
     match op {
         Op::List => (Ok(Reply::Registry { checkpoint: to_hex(&fs.meta().registry().encode_checkpoint()) }), Vec::new()),
         Op::Commit { sel, message, snapshot, name } => {
@@ -244,6 +251,17 @@ fn handle(fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String
                 &mut notes,
                 |view| crate::roots::decide_clone(view, &source, name.as_deref()),
                 |meta, decided| crate::roots::act_clone(meta, name.as_deref(), kind, decided),
+            );
+            (r.map(Reply::Created).map_err(|e| e.to_string()), notes)
+        }
+        Op::Create { name } => {
+            let mut notes = Vec::new();
+            let r = change(
+                fs,
+                store,
+                &mut notes,
+                |view| crate::roots::decide_create(view, name.as_deref()),
+                |meta, now| crate::roots::act_create(&crate::roots::Ctx { meta, store, node_id }, name.as_deref(), now),
             );
             (r.map(Reply::Created).map_err(|e| e.to_string()), notes)
         }

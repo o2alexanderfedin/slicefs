@@ -358,8 +358,7 @@ fn every_changing_command_on_a_mounted_store_gives_the_interim_text() {
     let (dir, store, _main) = seeded();
     let started = mount(&store);
     let before = segment_listing(&store);
-    let cases: [(&str, &str, &[&str]); 4] = [
-        ("root", "create", &["--name", "x"]),
+    let cases: [(&str, &str, &[&str]); 3] = [
         ("root", "delete", &["main"]),
         ("pin", "add", &["--ref", "main"]),
         ("pin", "rm", &["main"]),
@@ -611,6 +610,131 @@ fn unset_and_clone_on_a_tag_mount_are_refused() {
         let run = command(dir.path(), sub, false, "root", sub, &store, extra);
         assert!(refused(&run).contains(&read_only_text(&store, &v1)), "{sub}: {}", run.stderr);
     }
+    assert_eq!(segment_listing(&store), before, "nothing was written");
+    assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
+    unmount(started);
+}
+
+// ── root create on a mounted store (35-06) ────────────────────────────────────
+
+/// An ended pin named `name` at the head of the mount (`expires` 1), put in
+/// the registry of the mount. Returns its ID.
+fn plant_ended_pin(started: &Started, name: &str, n: u8) -> RefId {
+    let meta = started.fs.meta();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let entry = metadata::registry::RefEntry {
+        id: RefId::new_v7(now * 1000, [n; 10]),
+        kind: metadata::registry::RefKind::Pin,
+        target: meta.head_commit().unwrap(),
+        created_at: now,
+        parent: None,
+        props: [("name".to_owned(), name.to_owned()), ("expires".to_owned(), "1".to_owned())].into(),
+    };
+    let id = entry.id;
+    meta.put_ref(entry).unwrap();
+    id
+}
+
+/// The handoff of 35-05 (research F10): on a mounted store the mount runs
+/// the expiry pass of a change, and the client prints its notes on stderr.
+/// When the pass removed the ref that the command names, the second
+/// `decide` refuses it, and the note is still printed. `root create` prints
+/// the note of its pass too.
+#[test]
+fn a_change_on_a_mounted_store_prints_the_notes_of_the_pass() {
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+    let old = plant_ended_pin(&started, "old", 1);
+    let run = command(dir.path(), "clone-old", false, "root", "clone", &store, &["old", "--name", "c"]);
+    let err = refused(&run);
+    assert!(err.contains(&format!("note: removed expired ref {old} (old)")), "{err}");
+    assert!(err.contains("no ref matches \"old\""), "the second decide refused the removed ref: {err}");
+    assert!(started.fs.meta().registry().get(&old).is_none(), "the pass removed the pin");
+    assert!(!started.fs.meta().registry().iter().any(|e| e.props.get("name").map(String::as_str) == Some("c")), "no clone was made");
+
+    let old2 = plant_ended_pin(&started, "old2", 2);
+    let run = command(dir.path(), "create-old2", false, "root", "create", &store, &["--name", "n0"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.stderr, format!("note: removed expired ref {old2} (old2)\n"));
+    unmount(started);
+}
+
+/// The names of the refs of `kind` in the JSON of `root list`.
+fn listed(run: &Run, kind: &str) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(&run.stdout).unwrap_or_else(|e| panic!("{e}: {} {}", run.stdout, run.stderr));
+    v["refs"].as_array().unwrap().iter().filter(|r| r["kind"] == kind).filter_map(|r| r["name"].as_str().map(str::to_owned)).collect()
+}
+
+/// The names in the root directory of the mount, without `.` and `..`.
+fn root_names(started: &Started) -> Vec<String> {
+    use slicefs_traits::metadata::MetadataStore;
+    let meta = started.fs.meta();
+    meta.list_directory(meta.root_ino()).unwrap().into_iter().map(|e| e.name).filter(|n| n != "." && n != "..").collect()
+}
+
+/// SC3: on a mounted store `root create` goes to the mount, and its output
+/// is the output of the offline command (the ID masked; the JSON with `id`
+/// and `target`). The new branch is in the list of the mount, and a mount of
+/// it shows an empty root folder.
+#[test]
+fn create_on_a_mounted_store_goes_to_the_mount() {
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+    let run = command(dir.path(), "create-on", false, "root", "create", &store, &["--name", "n1"]);
+    let n1 = printed_id(&run);
+    let online = ok_masked(&run, &[n1]);
+    assert_eq!(online, "<id>\n");
+    let run = command(dir.path(), "create-on-json", true, "root", "create", &store, &["--name", "n2"]);
+    let json_online = json_masked(&run, true);
+    let raw: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    let n2 = RefId::parse(raw["id"].as_str().unwrap()).expect("an ID");
+    assert_eq!(started.fs.meta().registry().get(&n2).map(|e| e.target.to_hex()), raw["target"].as_str().map(str::to_owned), "the target is the target of the ref");
+    assert_eq!(spool_files(&store), Vec::<String>::new(), "no spool file stays");
+    let list = command(dir.path(), "list", true, "root", "list", &store, &[]);
+    assert_eq!(listed(&list, "branch").iter().filter(|n| *n == "n1" || *n == "n2").count(), 2, "{}", list.stdout);
+    assert_eq!(started.fs.meta().registry().get(&n1).map(|e| e.kind), Some(metadata::registry::RefKind::Branch));
+    unmount(started);
+
+    let started = mount_ref(&store, "n1");
+    assert_eq!(root_names(&started), Vec::<String>::new(), "the new branch has an empty root folder");
+    unmount(started);
+
+    let (dir2, store2, _main2) = seeded();
+    let run = command(dir2.path(), "create-off", false, "root", "create", &store2, &["--name", "n1"]);
+    let id = printed_id(&run);
+    assert_eq!(ok_masked(&run, &[id]), online, "the same output offline");
+    let run = command(dir2.path(), "create-off-json", true, "root", "create", &store2, &["--name", "n2"]);
+    assert_eq!(json_masked(&run, true), json_online, "the same JSON offline");
+}
+
+/// Research F14: the commit of `root create` on a mount has a `StoreIo` of
+/// its own. A put error that the `StoreIo` of the mount keeps does not reach
+/// the create, and it stays for the next commit of the mount.
+#[test]
+fn create_does_not_take_the_put_error_of_the_mount() {
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+    started.fs.meta().io().lock().unwrap().test_keep_put_error(std::io::Error::other("a planted put error"));
+    let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "n2"]);
+    let n2 = printed_id(&run);
+    assert!(started.fs.meta().registry().get(&n2).is_some(), "the branch was made");
+    write_file(&started.fs, "b.txt", b"a change");
+    let run = command(dir.path(), "commit", false, "root", "commit", &store, &[]);
+    assert!(refused(&run).contains("a planted put error"), "the next commit of the mount took the error: {}", run.stderr);
+    unmount(started);
+}
+
+/// LIVE-02: a tag mount refuses `root create` with the read-only text and
+/// writes nothing.
+#[test]
+fn create_on_a_tag_mount_is_refused() {
+    let (dir, store, _main) = seeded();
+    let v1 = printed_id(&command(dir.path(), "tag", false, "root", "clone", &store, &["main", "--kind", "tag", "--name", "v1"]));
+    let started = mount_ref(&store, "v1");
+    let before = segment_listing(&store);
+    let registry = started.fs.meta().registry();
+    let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "n"]);
+    assert!(refused(&run).contains(&read_only_text(&store, &v1)), "{}", run.stderr);
     assert_eq!(segment_listing(&store), before, "nothing was written");
     assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
     unmount(started);

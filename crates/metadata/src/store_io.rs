@@ -273,6 +273,16 @@ impl StoreIo {
         self.syncs += 1;
         Ok(())
     }
+
+    /// Keep `e` as the put error of this store, as a failed `put_node`
+    /// does, when no error is kept yet. A test seam (as
+    /// `DictMetadataStore::test_set_ref_verify_hook`).
+    #[doc(hidden)]
+    pub fn test_keep_put_error(&mut self, e: io::Error) {
+        if self.failed.is_none() {
+            self.failed = Some(e);
+        }
+    }
 }
 
 impl NodeRead for StoreIo {
