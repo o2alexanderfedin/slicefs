@@ -157,8 +157,9 @@ pub enum Cmd {
         /// is allowed.
         #[arg(long, value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         workers: Option<usize>,
-        /// The branch to mount: a full ID, a name, or an ID prefix of at
-        /// least 6 hex digits. Default: the default branch of the store.
+        /// The ref to mount: a branch mounts writable, a tag or a pin
+        /// read-only. A full ID, a name, or an ID prefix of at least 6 hex
+        /// digits. Default: the default branch of the store.
         #[arg(long, value_name = "REF")]
         root: Option<String>,
     },

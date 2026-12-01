@@ -549,20 +549,154 @@ fn a_second_mount_of_another_ref_is_refused() {
     started.stop();
 }
 
-/// A selector that names no branch is refused with `cannot mount`, and
-/// nothing is written: not for a missing name, not for a tag.
+/// A selector that names no ref is refused with `cannot mount`, and nothing
+/// is written: not for a missing name, not for an ID prefix that no ref has.
+/// (A tag mounts read-only since 34-05, so it is no longer a refused case.)
 #[test]
 fn root_selector_errors_write_nothing() {
     let (_dir, store, _main) = seeded();
     clone_ref(&store, "main", "v1", Some("tag"));
     let listing = segment_listing(&store);
-    for sel in ["nosuch", "v1"] {
+    for sel in ["nosuch", "ffffffffffff"] {
         let err = start_error(&store, Some(sel));
         assert!(err.starts_with("cannot mount "), "{sel}: {err}");
         assert!(err.contains(sel), "{sel}: {err}");
         assert_eq!(segment_listing(&store), listing, "{sel}: nothing was written");
         assert!(!store.join("mount.lock").exists(), "{sel}");
     }
+}
+
+// ── Tag and pin mounts (34-05): read-only, no switch, no log ─────────────────
+
+/// MNT-01, SC1: a tag mounts read-only. Main moves after the tag was made, so
+/// the mount shows the tag's tree, not the head. The mount has the `RO`
+/// option and the handlers refuse a change with `EROFS`. The ref lock of the
+/// tag is not held (no lock file), the head owner stays `main`, and after the
+/// unmount the segments, the head and every target are as they were.
+#[test]
+fn a_tag_mounts_read_only() {
+    let (_dir, store, main) = seeded();
+    let v1 = clone_ref(&store, "main", "v1", Some("tag"));
+    let v1_target = target_of(&store, &v1);
+
+    // Main moves: its tree gets `new.txt`, the tag's tree does not have it.
+    let started = start_on(&store, Some("main"));
+    write_file(&started.fs, "new.txt", b"after the tag");
+    unmount(started);
+    let main_target = target_of(&store, &main);
+    assert_ne!(main_target, v1_target);
+    let listing = segment_listing(&store);
+    let before = head(&store);
+    assert_eq!(before.owner, main);
+
+    let started = start_on(&store, Some("v1"));
+    assert!(started.config.mount_options.contains(&fuser::MountOption::RO), "a tag mount has the RO option");
+    assert!(started.fs.is_read_only());
+    assert!(sees(&started.fs, "a.txt"));
+    assert!(!sees(&started.fs, "new.txt"), "the tag's tree has no file of a later commit");
+    assert_eq!(read_all(&started.fs, "a.txt").as_deref(), Some(&b"hello"[..]));
+    assert!(matches!(handlers::handle_create(&started.fs, 1, "x.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR), handlers::CreateResult::Error(e) if e == libc::EROFS));
+    assert!(matches!(handlers::handle_mkdir(&started.fs, 1, "d", 0o755, 0o022, 501, 20), handlers::EntryResult::Error(e) if e == libc::EROFS));
+    assert!(!RootLock::is_held(&store, &v1), "no lock file, so no lock");
+    assert!(!store.join("roots").join(format!("{v1}.lock")).exists(), "a read-only mount makes no lock file");
+    let state = scan(&store);
+    let h = state.head.as_ref().unwrap();
+    assert_eq!((h.owner, h.commit), (before.owner, before.commit), "no switch: the head owner stays main");
+    assert!(state.log.is_empty(), "no write log");
+    assert_eq!(segment_listing(&store), listing, "the start and the refused changes wrote no segment");
+    unmount(started);
+
+    assert_eq!(segment_listing(&store), listing, "the unmount wrote no segment");
+    let after = head(&store);
+    assert_eq!((after.owner, after.commit), (before.owner, before.commit));
+    assert_eq!(target_of(&store, &v1), v1_target, "the tag did not move");
+    assert_eq!(target_of(&store, &main), main_target, "main did not move");
+    assert!(!store.join("roots").join(format!("{v1}.lock")).exists());
+    assert!(!store.join("mount.lock").exists(), "stop removed mount.lock");
+}
+
+/// MNT-02 rule of 33-10: a tag mount makes no lock file. When the file
+/// `roots/<id>.lock` exists, the mount takes the lock shared while it runs, and
+/// it does not remove the file.
+#[test]
+fn a_tag_mount_takes_an_existing_ref_lock_shared() {
+    let (_dir, store, _main) = seeded();
+    let v1 = clone_ref(&store, "main", "v1", Some("tag"));
+    std::fs::create_dir_all(store.join("roots")).unwrap();
+    let file = RootLock::path(&store, &v1);
+    std::fs::write(&file, b"").unwrap();
+    assert!(!RootLock::is_held(&store, &v1));
+
+    let started = start_on(&store, Some("v1"));
+    assert!(RootLock::is_held(&store, &v1), "the file exists, so the mount holds the lock");
+    // Shared, not exclusive: a second shared lock is granted while the mount runs.
+    let second = RootLock::try_acquire_existing(&store, &v1, true).unwrap();
+    assert!(second.is_some(), "the mount holds the lock of the tag shared");
+    drop(second);
+    unmount(started);
+    assert!(!RootLock::is_held(&store, &v1), "stop released the lock");
+    assert!(file.exists(), "a read-only mount does not remove the file");
+}
+
+/// A pin mounts read-only and shows the tree of main at the time of the pin.
+#[test]
+fn a_pin_mounts_read_only() {
+    let (_dir, store, main) = seeded();
+    let out = slicefs(&["pin".as_ref(), "add".as_ref(), store.as_os_str(), "--ref".as_ref(), "main".as_ref(), "--name".as_ref(), "p".as_ref()]);
+    assert!(out.status.success(), "pin add failed: {}", String::from_utf8_lossy(&out.stderr));
+    let started = start_on(&store, Some("main"));
+    write_file(&started.fs, "late.txt", b"after the pin");
+    unmount(started);
+    let main_target = target_of(&store, &main);
+    let listing = segment_listing(&store);
+    let before = head(&store);
+
+    let started = start_on(&store, Some("p"));
+    assert!(started.config.mount_options.contains(&fuser::MountOption::RO));
+    assert!(started.fs.is_read_only());
+    assert!(sees(&started.fs, "a.txt"));
+    assert!(!sees(&started.fs, "late.txt"), "the pin shows main as it was at the pin time");
+    assert!(matches!(handlers::handle_mkdir(&started.fs, 1, "d", 0o755, 0o022, 501, 20), handlers::EntryResult::Error(e) if e == libc::EROFS));
+    unmount(started);
+
+    assert_eq!(segment_listing(&store), listing, "nothing was written");
+    let after = head(&store);
+    assert_eq!((after.owner, after.commit), (before.owner, before.commit));
+    assert_eq!(target_of(&store, &main), main_target);
+}
+
+/// OQ1: a crash on `main` leaves a write log. A tag mount replays it onto
+/// `main` first and commits it (the target of `main` moves), then mounts the
+/// tag read-only. The tag's tree does not show the replayed file, and the
+/// head owner stays `main` (no switch).
+#[test]
+fn a_tag_mount_replays_a_crash_log_first() {
+    let (_dir, store, main) = seeded();
+    let v1 = clone_ref(&store, "main", "v1", Some("tag"));
+    let v1_target = target_of(&store, &v1);
+    let main_before = target_of(&store, &main);
+
+    let started = start_on(&store, Some("main"));
+    write_file(&started.fs, "m.txt", b"written before the crash");
+    crash(started);
+    assert!(!scan(&store).log.is_empty(), "the crash left a log");
+
+    let started = start_on(&store, Some("v1"));
+    assert!(started.fs.is_read_only());
+    assert!(!sees(&started.fs, "m.txt"), "the tag's tree does not show the replayed file");
+    assert!(sees(&started.fs, "a.txt"));
+    let state = scan(&store);
+    let h = state.head.as_ref().unwrap();
+    assert_eq!(h.owner, main, "no switch: the head owner is the crashed ref");
+    assert!(state.log.is_empty(), "the recovery closed the log");
+    let main_after = state.registry.get(&main).unwrap().target;
+    assert_ne!(main_after, main_before, "the replay commit moved main");
+    assert_eq!(state.registry.get(&v1).unwrap().target, v1_target, "the tag did not move");
+    unmount(started);
+
+    assert_eq!(file_in(&store, &main_after, "m.txt").as_deref(), Some(&b"written before the crash"[..]), "main has the write");
+    assert_eq!(file_in(&store, &v1_target, "m.txt"), None, "the tag has no write");
+    assert_eq!(target_of(&store, &main), main_after, "the tag mount did not move main again");
 }
 
 // ── The WR-02 rescue (34-02): a head that no ref names ───────────────────────
