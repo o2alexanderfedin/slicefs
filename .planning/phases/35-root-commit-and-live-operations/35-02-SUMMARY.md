@@ -134,7 +134,7 @@ completed: 2026-12-01
 ## TDD
 
 - Task 1 RED: 5 of 13 failed. `unexpected argument '--snapshot' found` / `'--name' found`; in `name_needs_snapshot` the exit code was 2, but the reason was `unexpected argument 'x'` and stderr did not name `--snapshot`. `--json root commit <store> --snapshot` failed with `no ref matches "--snapshot"`, because the REF positional took it. After the change, clap matches the known flag first. GREEN: 13 passed; `--lib cli` 38 passed.
-- Task 2 RED: `cargo test -p slicefs-cli --lib expiry` did not compile: 2 x E0308 (mismatched types). The tests then expected a `(report, result)` pair; the final shape is `Result<PassReport, PassFailed>` (see the deviations). GREEN: 2 passed; `pin_expiry_tests` 28 passed, with no change to the file.
+- Task 2 RED: `cargo test -p slicefs-cli --lib expiry` did not compile: 2 x E0308 (mismatched types). This RED was against the `(report, result)` pair shape, which I then dropped. The final shape is `Result<PassReport, PassFailed>` (see the deviations), and the tests changed to `.unwrap()` on it. No separate RED was recorded for the final shape. GREEN: 2 passed; `pin_expiry_tests` 28 passed, with no change to the file.
 - Tracer gate: the Task 1 `<verify>` ran again in the full workspace gate before the Task 1 commit. It passed.
 
 ## Mutation checks (each restored, `cmp` OK)
@@ -142,7 +142,7 @@ completed: 2026-12-01
 | Mutation | Named test | Result |
 |---|---|---|
 | The name check moved after the replay | a_bad_snapshot_name_is_refused_before_any_write | FAILED ("the log is still there") |
-| The tag at the target from the scan before the replay | snapshot_makes_a_tag_at_the_printed_commit | FAILED (the tag target is not line 1) |
+| The tag at the target from the scan before the replay | snapshot_makes_a_tag_at_the_printed_commit | FAILED at line 399: the tree of the tag target has no `crash.txt` (the assert before the `row["target"]` check) |
 | The driver (`run_locked`) prints no note (`.take(0)`) | pin_expiry_tests: a_mutating_command_removes_an_ended_pin_first, a_mutating_command_skips_expiry_while_the_clock_is_behind, a_command_on_a_ref_that_just_expired_sees_it_gone, a_command_removes_an_ended_pin_beside_a_pending_log, a_bad_stored_expires_value_never_stops_the_store | 5 FAILED |
 
 ## Gate results
@@ -176,7 +176,7 @@ None.
 
 ## Threat Flags
 
-None. `--name` is checked by `validate_name` before any write (T-35-04). The notes reach stderr also after a failed pass (T-35-05).
+None. `--name` is checked by `validate_name` before any write (T-35-04, tested). For T-35-05, the notes of a pass that fails after a removal reach stderr through `PassFailed.report`. That path has no test: a failure in the middle of the pass is hard to cause, and the plan does not ask for a test. The claim rests on the code only.
 
 ## Handoff to the next plans
 
