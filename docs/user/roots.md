@@ -46,7 +46,12 @@ ambiguous; it matches:`, and one line for each candidate (see the section on the
 `<ref>` argument). Use the ID of the ref to mount it. A refused mount writes
 nothing. One case is the exception: a write log that a crash left is replayed
 first (see the section on the write log of a mount), also when the mount is
-refused after that.
+refused after that. The replay also records `--hash` in the store header, so
+that the replayed data uses the hash of the mount. So a refused mount with
+`--hash` and a write log can change the hash of the store. On a damaged store,
+a refusal can also come after the record of `--hash`. An example is a commit of
+the ref that the mount cannot read, with the text `the commit <hash> of ref
+<id> cannot be read: <error>`.
 
 Without `--root`, the mount opens the default branch. A store that has no refs
 mounts its head, as before. A store that has refs and no default branch is
