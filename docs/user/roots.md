@@ -792,12 +792,12 @@ than a short one.
 
 Commits the current state of a branch or a temporary branch, and prints the
 hash of the commit (66 hex digits). Without `<ref>`, the command commits the
-default branch. A tag or a pin names a fixed commit, so the command refuses it.
+default branch (on a mounted store: the mounted ref). A tag or a pin names a
+fixed commit, so the command refuses it.
 
-On a mounted store, the command stops with `<store> is mounted, and root
-commit does not run on a mounted store yet; unmount the store first` and
-writes nothing (see the section on a mounted store). If another command holds
-the store, it stops with the message in the section on `root create`.
+On a mounted store, the mount runs the command (see "On a mounted store"
+below). If another command holds the store, the command stops with the
+message in the section on `root create`.
 
 A ref that no mount holds has no change that is not committed, except a write
 log that a crash left. So the command does these steps, in this order:
@@ -844,6 +844,41 @@ keeps the commit.
 `-m MSG` (or `--message MSG`) gives the commit message. A message is at most
 65536 bytes. An empty message is the same as no message: `root log` shows
 `-` for it.
+
+### On a mounted store
+
+On a mounted store, the command goes to the mount (see the section on a
+mounted store):
+
+- Without `<ref>`, or with the mounted ref, the mount commits the mounted ref.
+  It uses the same commit as the commit timer and the unmount. The mount
+  replies after the commit object, the root record and the registry are
+  synced, under each `--wal-strategy` (also `no-wal`). A crash of the mount
+  after the reply keeps the commit.
+- With a ref other than the mounted one, the reply is the target commit of
+  that ref. Such a ref has no change that is not committed, so the mount
+  writes nothing.
+
+If the unmount of the mount starts while the request runs, the mount does
+not commit, and the command stops with this message:
+
+```
+the mount is ending; its final commit holds the writes; run root list after the unmount to see the commit
+```
+
+A mount with no ref (a head that no ref names) needs `<ref>`. Without it, the
+command stops with this message:
+
+```
+the mount has no ref; give the ref: slicefs root commit <store> <ref>
+```
+
+In this release, `--snapshot` does not run on a mounted store. The command
+stops with this message and writes nothing:
+
+```
+<store> is mounted, and root commit --snapshot does not run on a mounted store yet; unmount the store first
+```
 
 ### `--snapshot`
 
@@ -1134,6 +1169,11 @@ the command stops with this message:
 the mount of <store> ended before it answered request <store>/ctl/<id>.req; the request may or may not have run; root list shows the refs now
 ```
 
+The command also stops with this message when none of the files of its
+request (`<id>.req`, `<id>.running` and `<id>.res`) is in `ctl/`. That occurs
+when an unmount and a new mount start come inside one look: the new mount
+start removed the request.
+
 Ctrl-C stops the command, but the request stays, and the mount can still run
 it. The next mount start removes it.
 
@@ -1152,10 +1192,11 @@ request server. `root list` and `pin list` then read the store.
 
 ### The commands that run on a mounted store
 
-In this release, `root list` and `pin list` run on a mounted store. Each
-other root and pin command (`root create`, `root set`, `root unset`, `root
-clone`, `root delete`, `root commit`, `pin add` and `pin rm`) stops on a
-mounted store with this message, and writes nothing:
+In this release, `root list`, `pin list` and `root commit` run on a mounted
+store (see the section on `root commit` for `--snapshot`). Each other root
+and pin command (`root create`, `root set`, `root unset`, `root clone`, `root
+delete`, `pin add` and `pin rm`) stops on a mounted store with this message,
+and writes nothing:
 
 ```
 <store> is mounted, and <command> does not run on a mounted store yet; unmount the store first

@@ -2,14 +2,19 @@
 //! in the test process through `slicefs_cli::mount::start` and
 //! `Started::stop`: nothing is mounted on the host. A crash is `flush_wal`
 //! and then `stop` with no `shutdown` (the write log stays, as after a
-//! `kill -9`). The command runs through the binary on a store that no mount
-//! holds.
+//! `kill -9`). The command runs through the binary. On a store that a mount
+//! holds (the `online_` tests), the binary runs with a 30 s deadline, and its
+//! stdout and stderr go to files, so a client that waits for ever fails the
+//! test and a full pipe cannot block it.
 
 mod common;
 
+use std::ffi::OsStr;
+use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use metadata::registry::RefId;
 use slicefs_cli::content;
@@ -465,4 +470,107 @@ fn snapshot_json_has_the_tag() {
     let row = listed(&store).into_iter().find(|r| r["id"] == tag.to_string()).expect("the tag is listed");
     assert_eq!(row["kind"], "tag");
     assert_eq!(row["target"], j["commit"]);
+}
+
+// ── On a mounted store (35-04) ───────────────────────────────────────────────
+
+/// How long a client of an in-process mount may run before the test kills it
+/// and fails.
+const DEADLINE: Duration = Duration::from_secs(30);
+
+/// The result of one client run.
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// `slicefs <args>` to the end, with stdout and stderr in files under `dir`
+/// (named by `tag`), and the 30 s deadline.
+fn client(dir: &Path, tag: &str, args: &[&OsStr]) -> Run {
+    let out = dir.join(format!("{tag}.out"));
+    let err = dir.join(format!("{tag}.err"));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_slicefs"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(File::create(&out).unwrap())
+        .stderr(File::create(&err).unwrap())
+        .spawn()
+        .expect("run slicefs");
+    let t = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if t.elapsed() > DEADLINE {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the client ran for more than {DEADLINE:?}; stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Run { code: status.code(), stdout: std::fs::read_to_string(&out).unwrap(), stderr: std::fs::read_to_string(&err).unwrap() }
+}
+
+/// `slicefs [--json] root <sub> <store> <extra...>` against a mounted store.
+fn online(dir: &Path, tag: &str, json: bool, sub: &str, store: &Path, extra: &[&str]) -> Run {
+    let mut args: Vec<&OsStr> = Vec::new();
+    if json {
+        args.push("--json".as_ref());
+    }
+    args.extend([OsStr::new("root"), OsStr::new(sub), store.as_os_str()]);
+    args.extend(extra.iter().map(OsStr::new));
+    client(dir, tag, &args)
+}
+
+/// The stdout of a client run that must succeed.
+fn online_ok(run: &Run) -> &str {
+    assert_eq!(run.code, Some(0), "the command failed: {}", run.stderr);
+    &run.stdout
+}
+
+/// `start` of `store` with the write-log strategy `wal`, no commit timer and
+/// no automatic GC.
+fn start_with_wal(store: &Path, wal: &str) -> Started {
+    let args = StartArgs { wal_strategy: Some(wal.to_string()), commit_interval_secs: 0, ..StartArgs::default() };
+    start(store, &args, None).unwrap_or_else(|e| panic!("start --wal-strategy {wal}: {e}"))
+}
+
+/// ROOT-06 SC1, LIVE-02 SC4, tracer (Pitfall 2): on a mounted store, `root
+/// commit -m live` commits the mounted ref and prints one hash. Then the
+/// mount stops with no `shutdown` and no `flush_wal`: the scan has that
+/// commit as the head of `main`, with the file and the message.
+fn online_commit_is_durable_at_the_reply(wal: &str) {
+    let (dir, store, main) = seeded();
+    let started = start_with_wal(&store, wal);
+    write_file(&started.fs, "live.txt", b"written on the mount");
+
+    let run = online(dir.path(), "commit", false, "commit", &store, &["-m", "live"]);
+    let lines: Vec<&str> = online_ok(&run).lines().collect();
+    assert_eq!(lines.len(), 1, "one line on stdout: {:?}", run.stdout);
+    assert!(is_hash(lines[0]), "66 hex digits: {:?}", run.stdout);
+    // No shutdown and no flush_wal: only what the reply made durable stays.
+    started.stop();
+
+    let tip = head(&store);
+    assert_eq!(tip.commit.to_hex(), lines[0], "the head commit is the reply");
+    assert_eq!(tip.owner, main, "of main");
+    assert_eq!(file_in(&store, &tip.commit, "live.txt").as_deref(), Some(&b"written on the mount"[..]));
+    assert!(last_log_line(&store, "main").ends_with("  live"), "the message is stored");
+}
+
+#[test]
+fn online_commit_is_durable_at_the_reply_flush_on_fsync() {
+    online_commit_is_durable_at_the_reply("flush-on-fsync");
+}
+
+#[test]
+fn online_commit_is_durable_at_the_reply_per_op() {
+    online_commit_is_durable_at_the_reply("per-op");
+}
+
+/// LIVE-02 SC4, CONTEXT [no-wal]: the same under `--wal-strategy no-wal`.
+#[test]
+fn online_commit_under_no_wal_is_durable() {
+    online_commit_is_durable_at_the_reply("no-wal");
 }

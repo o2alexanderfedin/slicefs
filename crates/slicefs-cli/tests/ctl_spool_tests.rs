@@ -358,13 +358,12 @@ fn every_changing_command_on_a_mounted_store_gives_the_interim_text() {
     let (dir, store, _main) = seeded();
     let started = mount(&store);
     let before = segment_listing(&store);
-    let cases: [(&str, &str, &[&str]); 8] = [
+    let cases: [(&str, &str, &[&str]); 7] = [
         ("root", "create", &["--name", "x"]),
         ("root", "set", &["main", "x", "1"]),
         ("root", "unset", &["main", "x"]),
         ("root", "clone", &["main", "--name", "c"]),
         ("root", "delete", &["main"]),
-        ("root", "commit", &[]),
         ("pin", "add", &["--ref", "main"]),
         ("pin", "rm", &["main"]),
     ];

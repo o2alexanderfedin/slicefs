@@ -46,6 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use metadata::registry::RefId;
 use serde::{Deserialize, Serialize};
 
+use crate::commit_timer;
 use crate::filesystem::SliceFsFilesystem;
 use crate::header::{self, StoreLock, Want};
 use crate::stop::StopSignal;
@@ -81,6 +82,10 @@ pub(crate) struct Request {
 pub(crate) enum Op {
     /// The registry of the mount (`root list`, `pin list`).
     List,
+    /// `root commit` (ROOT-06): commit the ref that `sel` names (`None`: the
+    /// mounted ref) with `message`; with `snapshot`, a tag named `name` at
+    /// the commit, in the same request.
+    Commit { sel: Option<String>, message: Option<String>, snapshot: bool, name: Option<String> },
 }
 
 /// The answer to an [`Op`].
@@ -89,6 +94,9 @@ pub(crate) enum Op {
 pub(crate) enum Reply {
     /// The registry: the hex of `Registry::encode_checkpoint`.
     Registry { checkpoint: String },
+    /// The result of [`Op::Commit`]: the fields of the JSON line of `root
+    /// commit` (the ref ID, the hash, a new commit object, the tag ID).
+    Committed { r#ref: String, commit: String, new: bool, tag: Option<String> },
 }
 
 /// The result of a request.
@@ -165,6 +173,7 @@ pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
 /// the stop signal go to the file system ([`SliceFsFilesystem::stop_ctl`]).
 pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: Prepared) -> std::io::Result<()> {
     let weak: Weak<SliceFsFilesystem> = Arc::downgrade(fs);
+    let store = store.to_path_buf();
     let dir = store.join(CTL_DIR);
     let stop = StopSignal::new();
     let signal = Arc::clone(&stop);
@@ -178,7 +187,7 @@ pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: 
             if fs.is_shut_down() {
                 continue;
             }
-            serve_once(&dir, || fs.is_shut_down(), |op| handle(&fs, op));
+            serve_once(&dir, || fs.is_shut_down(), |op| handle(&fs, &store, op));
         }
         // The lock goes last, after the last reply.
         drop(lock);
@@ -187,11 +196,60 @@ pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: 
     Ok(())
 }
 
-/// Run one request on the mount `fs`.
-fn handle(fs: &SliceFsFilesystem, op: Op) -> Result<(Reply, Vec<String>), String> {
+/// Run one request on the mount `fs` of `store`. The notes go with the
+/// reply and with an error.
+fn handle(fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String>, Vec<String>) {
     match op {
-        Op::List => Ok((Reply::Registry { checkpoint: to_hex(&fs.meta().registry().encode_checkpoint()) }, Vec::new())),
+        Op::List => (Ok(Reply::Registry { checkpoint: to_hex(&fs.meta().registry().encode_checkpoint()) }), Vec::new()),
+        Op::Commit { sel, message, snapshot, name } => {
+            let mut notes = Vec::new();
+            let r = commit(fs, store, sel.as_deref(), message, snapshot, name.as_deref(), &mut notes);
+            (r.map_err(|e| e.to_string()), notes)
+        }
     }
+}
+
+/// The reply of a commit request that meets a mount after the start of its
+/// shutdown (F2): the final commit of the unmount holds the writes.
+const ENDING: &str = "the mount is ending; its final commit holds the writes; run root list after the unmount to see the commit";
+
+/// `root commit` on the mount (ROOT-06, CONTEXT [Online commit]). The
+/// mounted ref is committed with the commit of the commit timer and the
+/// unmount ([`commit_timer::commit_now`]), and the reply comes after the
+/// sync. Another ref has no uncommitted state: the reply is its target.
+fn commit(
+    fs: &SliceFsFilesystem,
+    store: &Path,
+    sel: Option<&str>,
+    message: Option<String>,
+    snapshot: bool,
+    name: Option<&str>,
+    _notes: &mut Vec<String>,
+) -> Result<Reply, Box<dyn Error>> {
+    // The server trusts no client: the length check again.
+    crate::roots::check_commit_args(message.as_deref(), name)?;
+    if snapshot {
+        return Err(not_online_yet(store, "root commit --snapshot"));
+    }
+    let message = message.filter(|m| !m.is_empty());
+    let registry = fs.meta().registry();
+    let owner = fs.meta().owner();
+    let entry = match sel {
+        Some(sel) => registry.resolve(sel, |_| true)?,
+        None => registry
+            .get(&owner)
+            .ok_or_else(|| format!("the mount has no ref; give the ref: slicefs root commit {} <ref>", store.display()))?,
+    };
+    crate::roots::committable(entry)?;
+    let id = entry.id;
+    let reply = |commit: String, new: bool| Reply::Committed { r#ref: id.to_string(), commit, new, tag: None };
+    if id == owner && !fs.is_read_only() {
+        return match commit_timer::commit_now(fs, &fs.commit_gate(), message).map_err(|e| format!("commit failed: {e}"))? {
+            None => Err(ENDING.into()),
+            Some(o) => Ok(reply(o.commit.to_hex(), o.new)),
+        };
+    }
+    Ok(reply(entry.target.to_hex(), false))
 }
 
 /// The ID of a spool name `<id>.req`: only an ID that `RefId` parses and
@@ -209,7 +267,7 @@ fn request_id(name: &str) -> Option<RefId> {
 pub(crate) fn serve_once(
     dir: &Path,
     is_shut_down: impl Fn() -> bool,
-    mut handle: impl FnMut(Op) -> Result<(Reply, Vec<String>), String>,
+    mut handle: impl FnMut(Op) -> (Result<Reply, String>, Vec<String>),
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut ids: Vec<RefId> = entries
@@ -231,8 +289,8 @@ pub(crate) fn serve_once(
         }
         let (result, notes) = match read_request(&running, &id) {
             Ok(op) => match handle(op) {
-                Ok((reply, notes)) => (Outcome::Ok(reply), notes),
-                Err(e) => (Outcome::Error(e), Vec::new()),
+                (Ok(reply), notes) => (Outcome::Ok(reply), notes),
+                (Err(e), notes) => (Outcome::Error(e), notes),
             },
             Err(e) => (Outcome::Error(e), Vec::new()),
         };
@@ -312,8 +370,11 @@ pub(crate) fn server_live(store: &Path) -> bool {
 
 /// Send `op` to the mount of `store` and wait for the answer, with no time
 /// limit. When the server lock goes free first, the mount ended: the error
-/// names the request file. Ctrl-C ends the client and leaves the request;
-/// the next mount start removes it.
+/// names the request file. The same error comes when none of the files of
+/// the request (`.req`, `.running`, `.res`) is there: an unmount and a new
+/// mount start inside one poll, and the new start removed the request.
+/// Ctrl-C ends the client and leaves the request; the next mount start
+/// removes it.
 pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn Error>> {
     let dir = store.join(CTL_DIR);
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
@@ -328,6 +389,15 @@ pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn
     }
     std::fs::rename(&tmp, &req)?;
     let res = dir.join(format!("{id}.res"));
+    let running = dir.join(format!("{id}.running"));
+    let gone = || -> Answer {
+        Err(format!(
+            "the mount of {} ended before it answered request {}; the request may or may not have run; root list shows the refs now",
+            store.display(),
+            req.display()
+        )
+        .into())
+    };
     loop {
         if let Some(answer) = take_response(&res, &id)? {
             return answer;
@@ -336,12 +406,13 @@ pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn
             if let Some(answer) = take_response(&res, &id)? {
                 return answer;
             }
-            return Err(format!(
-                "the mount of {} ended before it answered request {}; the request may or may not have run; root list shows the refs now",
-                store.display(),
-                req.display()
-            )
-            .into());
+            return gone();
+        }
+        // The server moves a request from `.req` to `.running` to `.res`,
+        // and each step makes the next file before the last one goes. So a
+        // look in that order sees one of them while the request lives.
+        if !req.exists() && !running.exists() && !res.exists() {
+            return gone();
         }
         std::thread::sleep(POLL);
     }
@@ -375,7 +446,9 @@ fn take_response(path: &Path, id: &RefId) -> Result<Option<Answer>, Box<dyn Erro
 
 /// The registry of the mount of `store`, and the notes of the reply.
 pub(crate) fn registry(store: &Path) -> Result<(metadata::registry::Registry, Vec<String>), Box<dyn Error>> {
-    let (Reply::Registry { checkpoint }, notes) = send(store, Op::List)?;
+    let (Reply::Registry { checkpoint }, notes) = send(store, Op::List)? else {
+        return Err("the mount gave a reply that is not a registry".into());
+    };
     let bytes = from_hex(&checkpoint).ok_or("the registry of the reply is not hex")?;
     let registry = metadata::registry::Registry::decode_checkpoint(&bytes).map_err(|e| format!("the registry of the reply does not decode: {e}"))?;
     Ok((registry, notes))
@@ -497,7 +570,7 @@ mod tests {
         serve_once(dir, || false, |op| {
             assert_eq!(op, Op::List);
             order.push(listing(dir).into_iter().filter(|(n, _)| n.ends_with(".running")).map(|(n, _)| n).collect::<Vec<_>>());
-            Ok((Reply::Registry { checkpoint: String::new() }, vec!["note".to_string()]))
+            (Ok(Reply::Registry { checkpoint: String::new() }), vec!["note".to_string()])
         });
         assert_eq!(order, vec![vec![format!("{first}.running")], vec![format!("{second}.running")]]);
         for r in [&first, &second] {
@@ -531,6 +604,42 @@ mod tests {
         assert!(err.starts_with(&prefix), "{err}");
         assert!(err.ends_with(".req; the request may or may not have run; root list shows the refs now"), "{err}");
         assert!(!store.join(CTL_DIR).join(SERVER_LOCK).exists(), "the client never makes server.lock");
+    }
+
+    /// 35-03 handoff: an unmount and a new mount start inside one poll
+    /// remove the request, and the lock of the new server looks live. With
+    /// none of the files of its request there, `send` stops with the text
+    /// that names the request file.
+    #[test]
+    fn send_stops_when_its_request_is_gone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = tmp.path().to_path_buf();
+        let ctl = store.join(CTL_DIR);
+        std::fs::create_dir(&ctl).unwrap();
+        // A live server that takes no request: the test holds the lock.
+        let lock = File::create(ctl.join(SERVER_LOCK)).unwrap();
+        lock.try_lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = store.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(send(&s, Op::List).map(|_| ()).map_err(|e| e.to_string()));
+        });
+        let t = Instant::now();
+        loop {
+            let req = std::fs::read_dir(&ctl).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|x| x == "req"));
+            if let Some(req) = req {
+                // The cleanup of a new mount start.
+                std::fs::remove_file(req).unwrap();
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "the client wrote no request");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let err = rx.recv_timeout(Duration::from_secs(5)).expect("send stopped").unwrap_err();
+        let prefix = format!("the mount of {} ended before it answered request {}/", store.display(), ctl.display());
+        assert!(err.starts_with(&prefix), "{err}");
+        assert!(err.ends_with(".req; the request may or may not have run; root list shows the refs now"), "{err}");
+        drop(lock);
     }
 
     #[test]

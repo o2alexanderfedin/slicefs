@@ -985,24 +985,11 @@ struct Committed {
     tag: Option<String>,
 }
 
-/// ROOT-06: commit the ref that `sel` names (default: the default branch),
-/// on a store that no mount holds, and print its commit hash. Every refusal
-/// comes before any write. An unmounted ref has no uncommitted state except a
-/// write log that a crash left: the recovery of a mount start
-/// (`recover_pending_log`) replays it onto its owner and commits it, with
-/// `message` only when the owner is the selected ref. The expiry pass runs
-/// only when a ref has ended. With no log, no ended ref and no `snapshot`
-/// the store is not opened to write (`open_offline` makes a segment file and
-/// `finish` writes a root record), so nothing is written. The hash is printed
-/// after the commit is synced.
-///
-/// `snapshot` (CONTEXT [--snapshot]): after the replay, the driver
-/// [`run_locked`] runs with the held lock (the expiry pass first, as for
-/// each command that makes a ref) and makes a tag at the target of the ref
-/// ([`snapshot_tag`]); the tag ID is printed after the hash. The name is
-/// checked before the replay.
-fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: bool, name: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
-    // The encoder asserts the limit: refuse it before anything is opened.
+/// The checks of the arguments of `root commit`, before any write: the
+/// length of `message` (the encoder asserts the limit) and the name rules of
+/// `name`. The client runs them, and the request server of a mount runs them
+/// again (it trusts no client).
+pub(crate) fn check_commit_args(message: Option<&str>, name: Option<&str>) -> Result<(), Box<dyn Error>> {
     if let Some(m) = message
         && m.len() > MAX_MESSAGE
     {
@@ -1011,9 +998,84 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
     if let Some(n) = name {
         validate_name(n).map_err(|e| format!("the name {} is refused: {e}", printable(n)))?;
     }
+    Ok(())
+}
+
+/// The kind rule of `root commit`: a branch or a temporary branch.
+pub(crate) fn committable(entry: &RefEntry) -> Result<(), Box<dyn Error>> {
+    if matches!(entry.kind, RefKind::Branch | RefKind::Temp) {
+        return Ok(());
+    }
+    Err(format!(
+        "ref {} is a {}: a tag or a pin names a fixed commit and takes no commit; commit a branch or a temporary branch",
+        entry.id,
+        entry.kind.name()
+    )
+    .into())
+}
+
+/// The refusal of `root commit` when the expiry pass removed its ref.
+pub(crate) fn ended_text(id: &RefId) -> String {
+    format!("ref {id} has ended; the expiry pass removed it")
+}
+
+/// The output of `root commit`, offline and online: the no-change note on
+/// stderr when a message was given and no commit object was written, then
+/// the hash (and the tag ID of `--snapshot`), or one JSON line.
+fn print_committed(c: &Committed, message_given: bool, json: bool) -> Result<(), Box<dyn Error>> {
+    if message_given && !c.new {
+        eprintln!("note: ref {} has no change since commit {}; the message is not stored", c.id, c.commit);
+    }
+    if json {
+        print_line(format_args!("{}", serde_json::to_string(c)?))?;
+    } else {
+        print_line(format_args!("{}", c.commit))?;
+        if let Some(tag) = &c.tag {
+            print_line(format_args!("{tag}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// ROOT-06: commit the ref that `sel` names and print its commit hash.
+///
+/// On a mounted store (`ctl::Mode::Online`) the mount runs the command
+/// (`ctl::Op::Commit`): without `sel` it commits the mounted ref with the
+/// commit of the commit timer and the unmount, and it replies after the
+/// sync. The client prints the notes of the reply on stderr, then the same
+/// output as offline.
+///
+/// Offline (default: the default branch), on a store that no mount holds.
+/// Every refusal comes before any write. An unmounted ref has no
+/// uncommitted state except a write log that a crash left: the recovery of a
+/// mount start (`recover_pending_log`) replays it onto its owner and commits
+/// it, with `message` only when the owner is the selected ref. The expiry
+/// pass runs only when a ref has ended. With no log, no ended ref and no
+/// `snapshot` the store is not opened to write (`open_offline` makes a
+/// segment file and `finish` writes a root record), so nothing is written.
+/// The hash is printed after the commit is synced.
+///
+/// `snapshot` (CONTEXT [--snapshot]): after the replay, the driver
+/// [`run_locked`] runs with the held lock (the expiry pass first, as for
+/// each command that makes a ref) and makes a tag at the target of the ref
+/// ([`snapshot_tag`]); the tag ID is printed after the hash. The name is
+/// checked before the replay.
+fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: bool, name: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
+    check_commit_args(message, name)?;
     let message = message.filter(|m| !m.is_empty());
-    let crate::ctl::Mode::Offline(lock) = crate::ctl::mode(store)? else {
-        return Err(crate::ctl::not_online_yet(store, "root commit"));
+    let lock = match crate::ctl::mode(store)? {
+        crate::ctl::Mode::Offline(lock) => lock,
+        crate::ctl::Mode::Online => {
+            let op = crate::ctl::Op::Commit { sel: sel.map(str::to_owned), message: message.map(str::to_owned), snapshot, name: name.map(str::to_owned) };
+            let (reply, notes) = crate::ctl::send(store, op)?;
+            for note in notes {
+                eprintln!("{note}");
+            }
+            let crate::ctl::Reply::Committed { r#ref, commit, new, tag } = reply else {
+                return Err("the mount gave a reply that is not a commit".into());
+            };
+            return print_committed(&Committed { id: r#ref, commit, new, tag }, message.is_some(), json);
+        }
     };
     // The header for the recovery (`ctl::mode` checked it for a write).
     let opened = header::check(store, Want::Read)?;
@@ -1029,14 +1091,7 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
             .and_then(|id| state.registry.get(&id))
             .ok_or_else(|| format!("the store has no default branch; give the ref: slicefs root commit {} <ref>", store.display()))?,
     };
-    if !matches!(entry.kind, RefKind::Branch | RefKind::Temp) {
-        return Err(format!(
-            "ref {} is a {}: a tag or a pin names a fixed commit and takes no commit; commit a branch or a temporary branch",
-            entry.id,
-            entry.kind.name()
-        )
-        .into());
-    }
+    committable(entry)?;
     let id = entry.id;
 
     // A write log that a crash left: replay it onto its owner and commit it.
@@ -1061,7 +1116,7 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
         state = scan()?;
     }
 
-    let ended = || format!("ref {id} has ended; the expiry pass removed it");
+    let ended = || ended_text(&id);
     let (target, tag) = if snapshot {
         // The driver: the expiry pass, then the tag at the target that the
         // ref has after the pass (a ref that the pass removed is refused).
@@ -1092,19 +1147,7 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
         (state.registry.get(&id).ok_or_else(ended)?.target, None)
     };
 
-    if message.is_some() && !new {
-        eprintln!("note: ref {id} has no change since commit {}; the message is not stored", target.to_hex());
-    }
-    if json {
-        let tag = tag.map(|t| t.to_string());
-        print_line(format_args!("{}", serde_json::to_string(&Committed { id: id.to_string(), commit: target.to_hex(), new, tag })?))?;
-    } else {
-        print_line(format_args!("{}", target.to_hex()))?;
-        if let Some(tag) = tag {
-            print_line(format_args!("{tag}"))?;
-        }
-    }
-    Ok(())
+    print_committed(&Committed { id: id.to_string(), commit: target.to_hex(), new, tag: tag.map(|t| t.to_string()) }, message.is_some(), json)
 }
 
 // ── Commands ──────────────────────────────────────────────────────────────────
