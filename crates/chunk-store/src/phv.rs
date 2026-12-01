@@ -379,4 +379,41 @@ mod tests {
         let mut v = LiveVector::new(f, Box::new(even));
         assert!(keys.iter().filter(|k| !even(k)).all(|k| v.may_contain(k) && !v.insert(k)));
     }
+
+    /// The size of a function and of a live vector: the count of IDs, empty
+    /// only with none, and a RAM figure that grows with the IDs.
+    #[test]
+    fn len_is_empty_and_ram_follow_the_ids() {
+        let (empty, _) = build(&[]);
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        let v = LiveVector::new(empty, Box::new(|_| true));
+        assert!(v.is_empty() && v.len() == 0);
+        let keys = ids(5000, 7);
+        let (f, _) = build(&keys);
+        assert!(!f.is_empty());
+        assert_eq!(f.len(), 5000);
+        let f_ram = f.ram();
+        let v = LiveVector::new(f, Box::new(|_| true));
+        assert!(!v.is_empty());
+        assert_eq!(v.len(), 5000);
+        // The live bits: one u64 per 64 IDs on top of the function.
+        assert_eq!(v.ram(), f_ram + 5000u64.div_ceil(64) * 8);
+    }
+
+    /// The same ID twice has no perfect hash: the build stops with an
+    /// error after its last level, it does not loop.
+    #[test]
+    fn a_repeated_id_is_an_error() {
+        let mut keys = ids(100, 8);
+        keys.push(keys[0]);
+        let r = Mphf::build(keys.len() as u64, &mut |f| {
+            for k in keys.iter() {
+                f(k);
+            }
+            Ok(())
+        });
+        let err = r.err().expect("a build with a repeated ID fails").to_string();
+        assert!(err.contains("the same digest twice"), "{err}");
+    }
 }
