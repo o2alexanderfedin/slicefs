@@ -44,6 +44,7 @@ fn main() {
                 root.as_deref(),
                 commit.as_deref(),
                 temp,
+                json,
             ) {
                 if json {
                     eprintln!("{}", json_error(&*e));

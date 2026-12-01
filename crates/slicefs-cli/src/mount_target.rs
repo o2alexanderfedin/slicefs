@@ -16,6 +16,10 @@
 //! The switch leaves the old head behind. When no ref names that head (owner
 //! NIL, after a forced delete of the owner), the next GC would free it, so
 //! [`rescue_detached_head`] keeps it as a temporary branch first.
+//!
+//! A temp mount (`--commit <hash> --temp`) gets its temp ref from
+//! [`make_temp_ref`]. At its stop, [`finish_temp`] writes one more switch
+//! record, to the default branch, that leaves the temp ref out.
 
 use std::error::Error;
 use std::path::Path;
@@ -29,6 +33,7 @@ use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 
 use crate::filesystem::{DirtyConfig, SliceFsFilesystem};
+use crate::mount::TempEnd;
 use crate::header::{Header, StoreLock};
 use crate::oplog::ReplayStats;
 use crate::roots::{self, Now};
@@ -345,6 +350,76 @@ pub(crate) fn make_temp_ref(store: &Path, lock: &StoreLock, state: &StoreState, 
         }
     }
     Ok(id)
+}
+
+/// The note on stderr when a stop keeps the temp ref of a temp mount: the
+/// ref, the cause `why`, and the command that keeps it.
+pub(crate) fn kept_note(store: &Path, id: &RefId, why: &str) -> String {
+    format!(
+        "note: temporary branch {id} was kept: {why}; the next mount replays a write log that it left; keep the branch with: slicefs root set {} {id} kind branch",
+        store.display()
+    )
+}
+
+/// End the temp ref `temp` of a temp mount at its stop (TMP-01). At a clean
+/// unmount: one switch record whose owner is the default branch, with the tree
+/// of its commit and the registry without `temp` (CONTEXT [Research OQ3]).
+/// Returns [`TempEnd::Removed`] with the final commit of the temp ref. The
+/// default branch and every other ref do not change, and the final commit
+/// stays in the store until a GC frees it.
+///
+/// It is not `del_ref`: that refuses the owner ref, and the write log is shut
+/// down by then. A detach (owner NIL) would leave a head that no ref names,
+/// and the next mount would keep it as a new temp ref (research Pitfall 6).
+///
+/// The ref stays ([`TempEnd::Kept`], and the note of [`kept_note`] on stderr)
+/// when the file system was not shut down (`shut_down` false: a crash, with or
+/// without writes), when the scan fails or shows a write log, when the head is
+/// not `temp` at `final_commit`, and when a step of the switch fails. It never
+/// panics: the stop must release the locks.
+///
+/// Preconditions: the caller holds the exclusive store lock and the root lock
+/// of `temp`; the file system was dropped, so its write log is shut down and
+/// its chunk store is closed. At a clean unmount the final commit is durable:
+/// `test_destroy` committed and closed the chunk store. The tree of the
+/// default branch is read through a new read-only chunk store.
+pub(crate) fn finish_temp(store: &Path, temp: RefId, shut_down: bool, final_commit: Option<ObjectKey>) -> TempEnd {
+    match remove_temp(store, &temp, shut_down, final_commit) {
+        Ok(commit) => TempEnd::Removed { id: temp, commit },
+        Err(why) => {
+            eprintln!("{}", kept_note(store, &temp, &why));
+            TempEnd::Kept { id: temp }
+        }
+    }
+}
+
+/// The checks and the switch of [`finish_temp`]. Returns the final commit,
+/// or the cause to keep the ref.
+fn remove_temp(store: &Path, temp: &RefId, shut_down: bool, final_commit: Option<ObjectKey>) -> Result<ObjectKey, String> {
+    if !shut_down {
+        return Err("the mount did not end cleanly".to_owned());
+    }
+    let segments = store.join("segments");
+    let state = metadata::segment::scan_store(&segments).map_err(|e| format!("the scan of the store failed: {e}"))?;
+    if !state.log.is_empty() {
+        return Err(format!("the store has a write log of {} record(s)", state.log.len()));
+    }
+    let head = state.head.ok_or("the store has no committed state")?;
+    if head.owner != *temp || Some(head.commit) != final_commit {
+        return Err("the head is not the last commit of the temporary branch".to_owned());
+    }
+    let mut registry = state.registry.clone();
+    registry.apply_del(temp);
+    let default = registry.default_ref().and_then(|id| registry.get(&id)).ok_or("the store has no default branch")?;
+    let cs = crate::content::open_read_only(store).map_err(|e| format!("the chunk store cannot be opened: {e}"))?;
+    let commit = metadata::commit::read_commit(&mut metadata::store_io::NodeReader(cs), &default.target)
+        .map_err(|e| format!("the commit {} of the default branch cannot be read: {e}", default.target.to_hex()))?;
+    write_switch_segment(
+        &segments,
+        &RootState { owner: default.id, commit: default.target, root: commit.tree, registry: registry.encode_checkpoint() },
+    )
+    .map_err(|e| format!("cannot write the switch record: {e}"))?;
+    Ok(head.commit)
 }
 
 #[cfg(test)]

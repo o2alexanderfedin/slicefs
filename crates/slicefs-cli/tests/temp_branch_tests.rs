@@ -2,7 +2,9 @@
 //! `root set <store> <temp> kind branch`, its refusals, and the keep of the
 //! head that the mount rescue made. TMP-01 (34-06): `mount --commit <hash>
 //! --temp` mounts a commit writable through a new temp ref, and every bad
-//! hash or flag mix is refused with no ref record. The commands run through the real binary
+//! hash or flag mix is refused with no ref record. TMP-01 (34-07): a clean
+//! unmount removes the temp ref and reports its final commit; a stop with no
+//! shutdown keeps the ref. The commands run through the real binary
 //! on a store that the library seeds and changes. A mount runs in the test
 //! process through `slicefs_cli::mount::start`: nothing is mounted on the
 //! host, and there are no sleeps.
@@ -17,7 +19,7 @@ use metadata::registry::{RefEntry, RefId, RefKind};
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::handlers;
-use slicefs_cli::mount::{start, StartArgs, Started};
+use slicefs_cli::mount::{start, StartArgs, Started, StopReport, TempEnd};
 use slicefs_cli::roots::RootLock;
 use slicefs_cli::seed::run_seed;
 use slicefs_cli::content;
@@ -551,4 +553,110 @@ fn a_temp_mount_needs_a_default_branch() {
     assert_eq!(segment_listing(&store), listing, "nothing was written");
     assert!(temps_of(&store).is_empty(), "no temp ref");
     assert!(!store.join("mount.lock").exists());
+}
+
+/// TMP-01, SC3: a clean unmount of a temp mount removes the temp ref in one
+/// root record that names the default branch, removes its lock file and
+/// reports the final commit. The default branch, the other refs and the
+/// commit H do not change. The final commit stays in the store: `pin add`
+/// keeps it through `gc`. The next mount opens the default branch and finds no
+/// temp ref.
+#[test]
+fn temp_mount_cleans_up() {
+    let (_dir, store) = seeded();
+    let start_head = head(&store);
+    let (main, h) = (start_head.owner, start_head.commit);
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    write_file(&started.fs, "new.txt", b"on main");
+    assert!(started.fs.shutdown(), "the final commit must work");
+    assert_eq!(started.stop(), StopReport { temp: None }, "a mount of a branch reports no temp branch");
+    let m = entry_of(&store, &main).target;
+    assert_ne!(m, h, "main moved on");
+    let _tag = printed_id(&root("clone", &store, &["main", "--kind", "tag", "--name", "v1"]));
+    let refs_before: Vec<RefEntry> = scan(&store).registry.iter().cloned().collect();
+
+    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let t = started.fs.meta().owner();
+    assert!(RootLock::path(&store, &t).exists(), "the lock file of the temp ref");
+    write_file(&started.fs, "t.txt", b"on the temp branch");
+    assert!(started.fs.shutdown(), "the final commit must work");
+    let report = started.stop();
+    let Some(TempEnd::Removed { id, commit: c }) = report.temp else { panic!("the temp ref must be removed: {report:?}") };
+    assert_eq!(id, t);
+    assert_ne!(c, h, "the final commit holds the write");
+
+    let state = scan(&store);
+    let after = state.head.expect("a head");
+    assert_eq!((after.owner, after.commit), (main, m), "the head is main at its commit");
+    assert!(state.log.is_empty(), "no write log");
+    assert!(state.registry.get(&t).is_none(), "the temp ref is gone");
+    assert_eq!(state.registry.iter().cloned().collect::<Vec<_>>(), refs_before, "the other refs did not change");
+    assert_eq!(state.registry.default_ref(), Some(main));
+    assert!(!RootLock::path(&store, &t).exists(), "the lock file of the temp ref is gone");
+    assert_eq!(file_in(&store, &c, "t.txt").as_deref(), Some(&b"on the temp branch"[..]));
+    assert_eq!(file_in(&store, &h, "t.txt"), None, "the commit H did not change");
+
+    let s = store.to_str().unwrap();
+    let out = run(&["pin", "add", s, &c.to_hex(), "--name", "kept"]);
+    assert!(out.status.success(), "pin add: {}", String::from_utf8_lossy(&out.stderr));
+    let out = run(&["gc", s]);
+    assert!(out.status.success(), "gc: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(file_in(&store, &c, "t.txt").as_deref(), Some(&b"on the temp branch"[..]), "the pin keeps the final commit");
+
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    assert_eq!(started.fs.meta().owner(), main, "the next mount opens main");
+    assert!(sees(&started.fs, "new.txt") && !sees(&started.fs, "t.txt"), "the tree of main");
+    assert!(temps_of(&store).is_empty(), "no temp ref, no rescue ref");
+    unmount(started);
+}
+
+/// A temp mount with no write: the clean unmount removes the temp ref, and
+/// the final commit is the commit that the ref had before the stop.
+#[test]
+fn a_temp_mount_with_no_write_cleans_up() {
+    let (_dir, store) = seeded();
+    let main = head(&store).owner;
+    let h = head(&store).commit;
+    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let t = started.fs.meta().owner();
+    assert!(started.fs.shutdown(), "the final commit must work");
+    let last = started.fs.meta().registry().get(&t).expect("the temp ref before the stop").target;
+    let report = started.stop();
+    assert_eq!(report.temp, Some(TempEnd::Removed { id: t, commit: last }));
+    assert_eq!(last, h, "no write, so no new commit");
+    let state = scan(&store);
+    assert!(temps_of(&store).is_empty(), "no temp ref");
+    assert_eq!(state.head.unwrap().owner, main, "the head is main");
+}
+
+/// T-34-18: a stop that did not follow a shutdown is a crash, so the temp
+/// ref stays for the crash rule. (a) With a write: the log stays and belongs
+/// to the temp ref. (b) With no write: the ref stays too, because the shutdown
+/// flag decides, not the scan.
+#[test]
+fn a_temp_mount_that_did_not_shut_down_keeps_its_ref() {
+    // (a) A write, then a crash.
+    let (_dir, store) = seeded();
+    let h = head(&store).commit;
+    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let t = started.fs.meta().owner();
+    write_file(&started.fs, "x.txt", b"written on the temp ref");
+    started.fs.meta().flush_wal().unwrap();
+    let report = started.stop();
+    assert_eq!(report.temp, Some(TempEnd::Kept { id: t }));
+    let state = scan(&store);
+    assert_eq!(state.head.unwrap().owner, t, "the temp ref still owns the head");
+    assert!(!state.log.is_empty(), "the write log stays");
+    assert!(state.registry.get(&t).is_some(), "the temp ref stays");
+
+    // (b) No write, no shutdown.
+    let (_dir2, store) = seeded();
+    let h = head(&store).commit;
+    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let t = started.fs.meta().owner();
+    let report = started.stop();
+    assert_eq!(report.temp, Some(TempEnd::Kept { id: t }));
+    let state = scan(&store);
+    assert_eq!(state.head.unwrap().owner, t, "the temp ref still owns the head");
+    assert!(state.registry.get(&t).is_some(), "the temp ref stays");
 }

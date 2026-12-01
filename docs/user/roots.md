@@ -241,10 +241,61 @@ file.
 
 ### At the unmount
 
-In this version, an unmount keeps the temp ref. It stays the owner of the head,
-with no end time. The next mount of the default branch does not change it. To
-keep it, run `slicefs root set <store> <id> kind branch`. To remove it, run
-`slicefs root delete <store> <id>`.
+A clean unmount removes the temp ref. A clean unmount is `slicefs unmount
+<mountpoint>`, a SIGTERM, SIGINT or SIGHUP signal to the mount process, or (on
+macOS) the unmount of the volume. The mount first makes its last commit to the
+temp ref. Then it writes one root record. This record makes the default branch
+the owner of the head, and it leaves the temp ref out of the refs. The default
+branch and all other refs do not change. The mount also removes the lock file
+`roots/<id>.lock` of the temp ref.
+
+Then the mount process prints one line on stdout. `<id>` is the ID of the temp
+ref and `<hash>` is its final commit (66 hex digits):
+
+```
+temp branch <id> removed; final commit <hash>
+```
+
+With the global flag `--json` (`slicefs --json mount ...`), the mount prints one
+JSON line in place of this line. The other lines of the mount stay text.
+
+```
+{"final_commit":"<hash>","removed":true,"temp_branch":"<id>"}
+```
+
+The mount prints the line also when the mount ends with an error. The line then
+comes before the error message.
+
+After the unmount, no ref names the final commit, so the next GC frees it (the
+offline `slicefs gc`, or the online GC of the next mount). To keep the final
+commit, pin it before that GC:
+
+```
+slicefs pin add <store> <hash>
+```
+
+The line goes to the stdout of the mount process. `slicefs unmount` does not
+print it. If the mount process runs in the background, send its stdout to a
+file, or the final commit is lost.
+
+When the file system of the mount did not end cleanly, the mount keeps the temp
+ref. This occurs when the FUSE session ends with no final commit (for example,
+when the mount itself fails), or when a step of the removal fails. The mount
+then prints this note on stderr in place of the line on stdout:
+
+```
+note: temporary branch <id> was kept: <cause>; the next mount replays a write log that it left; keep the branch with: slicefs root set <store> <id> kind branch
+```
+
+`<cause>` tells why. For example, it is `the mount did not end cleanly` when
+the file system did not shut down. A crash (`kill -9`, a power loss, a second
+signal, or an abort of the mount process) keeps the temp ref too, with no note.
+
+A kept temp ref stays the owner of the head. The next mount replays its write
+log onto it and commits it, then opens the ref that was asked for (see the
+section on the write log of a mount). In this version, a kept temp ref has no
+end time. To keep it, run `slicefs root set <store> <id> kind branch`. To
+remove it after the next mount, run `slicefs root delete <store> <id>`.
 
 ## `slicefs root list <store>`
 
