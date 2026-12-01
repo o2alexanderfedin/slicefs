@@ -1,0 +1,209 @@
+---
+phase: 33-offline-root-and-pin-commands
+reviewed: 2026-12-01T02:28:48Z
+depth: standard
+files_reviewed: 19
+files_reviewed_list:
+  - crates/metadata/src/dirent.rs
+  - crates/metadata/src/registry.rs
+  - crates/metadata/src/store.rs
+  - crates/metadata/src/store_io.rs
+  - crates/metadata/tests/commit_tests.rs
+  - crates/metadata/tests/ref_scale_bench.rs
+  - crates/metadata/tests/segment_registry_tests.rs
+  - crates/slicefs-cli/src/cli.rs
+  - crates/slicefs-cli/src/expiry.rs
+  - crates/slicefs-cli/src/gc.rs
+  - crates/slicefs-cli/src/header.rs
+  - crates/slicefs-cli/src/lib.rs
+  - crates/slicefs-cli/src/main.rs
+  - crates/slicefs-cli/src/mount.rs
+  - crates/slicefs-cli/src/pins.rs
+  - crates/slicefs-cli/src/roots.rs
+  - crates/slicefs-cli/tests/pin_expiry_tests.rs
+  - crates/slicefs-cli/tests/root_commands_tests.rs
+  - crates/slicefs-traits/src/key.rs
+findings:
+  critical: 0
+  warning: 3
+  info: 11
+  total: 14
+  necessity: 1
+status: issues_found
+---
+
+# Phase 33: Code Review Report
+
+**Reviewed:** 2026-12-01T02:28:48Z
+**Depth:** standard (with cross-file checks of the call chains below)
+**Files Reviewed:** 19 (`git diff 1b21082..HEAD -- crates scripts`; `scripts/` has no change)
+**Status:** issues_found
+
+## Summary
+
+Scope: the offline driver `with_offline_store` / `open_offline` / `Offline::finish` (`roots.rs`), every `root` and `pin` command, the expiry pass (`expiry.rs`) and its three callers (the driver, `gc_report`, `mount::start`), the mount root lock and `check_default` (`mount.rs`), and the registry changes (selectors, TTL, default property, high-water time, checkpoint v2). Cross-file checks: `put_ref` / `del_ref` / `commit` high-water merge (`store.rs`), `verify_closure` (`metadata/src/gc/mod.rs`), `StoreState::gc_roots` against `DictMetadataStore::gc_roots`, `WriteLog::is_empty` (ops only), `header::lock_offline`, `content::require_store`, and `docs/user/roots.md`.
+
+What was checked and holds:
+
+- **Commit rule.** Every commit path is guarded by `log_is_empty` from a scan taken *after* the exclusive store lock (`roots.rs:417-431`). `Offline::finish` (`roots.rs:356-359`), the owner-NIL commit and the `--gc` commit in `run_delete` (`roots.rs:714`, `724`) are only reachable when `decide` saw an empty log (`roots.rs:693-701`). The second `decide` sees the same `log_is_empty`. The gc pass opens and commits only when `state.log.is_empty()` (`gc.rs:211-225`). `WriteLog::is_empty` counts op records only (`segment/mod.rs:260`), so ref records left by an earlier offline command do not change the result. No path deletes un-replayed segments.
+- **Delete order.** The order is owner-NIL commit, then the default clear (`put_ref`), then `del_ref`, then `lock.remove()`. Every crash state scans and has a repair. `del_ref` itself refuses the owner and the default (`store.rs:1646-1651`), so a wrong order fails loudly, not silently.
+- **Locks.** In this phase, every holder of a root lock (a writable mount holds it exclusive, a read-only mount holds it shared) also holds the store lock. Every mutating command takes the exclusive store lock first. So the window between `decide` (`is_held`) and `act` (`try_acquire`) cannot be raced by a mount. The early-return drop order in `mount::start` is correct: `fs` drops, then `root_lock`, then `mount_lock`, then `store_lock`. A refused mount leaves no `mount.lock`.
+- **Expiry.** The driver, `gc` and the mount each read the clock once per pass. The pass skips when the clock is behind. It never removes the owner, the default or a held ref (and `del_ref` refuses the first two anyway). `decide` runs again after removals. At mount start the pass runs after the replay commit and before the online GC and the commit timer start, so it cannot race a GC capture.
+- **GC with refs.** `root delete --gc` uses `DictMetadataStore::gc_roots` (every registry entry plus the head, `store.rs:1724-1749`), the same root set as `StoreState::gc_roots`. A clone targets its own commit, and a parent is weak, so a clone survives the delete of its source (also tested). In offline `put_ref`, protocol C runs `verify_closure`, which streams.
+- **Memory.** `root log` keeps only the next key and writes each line as it reads it (`roots.rs:770-794`). `verify_closure` keeps no key list. The `Vec`s in `print_refs`, `resolve` and `run_pass` are bounded by `MAX_REFS`.
+
+No Critical finding. The three Warnings are these:
+
+1. A ref name can shadow the ID prefix that `root list` shows, so `root delete <shown prefix>` can delete a different ref.
+2. After an owner delete, the mount keeps writing into a head that no ref names, and no command can show or name that head.
+3. The selector tests do not cover the case in item 1.
+
+Known point 6 (the 16-byte segment left by a refused `pin add`) is judged harmless: see IN-01.
+
+## Warnings
+
+### WR-01: A ref name shadows the ID prefix that `root list` shows: a delete can hit the wrong ref
+
+**File:** `crates/metadata/src/registry.rs:498-522` (`short_prefix_lens`), `crates/metadata/src/registry.rs:826-840` (name before prefix in `resolve`), `crates/metadata/src/registry.rs:163-180` (`validate_name`)
+**Issue:** `short_prefix_lens` computes the shown prefix over the IDs only. `resolve` tries an exact `name` (step 2) before an ID prefix (step 3). `validate_name` refuses only full-ID text (32 or 36 characters), so a name of 6 to 31 hex digits is accepted.
+
+Failure scenario:
+1. Ref A is named `0195f3a2` (a script names refs by a hash fragment, or a user copies an ID fragment as a name).
+2. Ref B has the ID `0195f3a2-…`, and `root list` shows `0195f3a2` as its unique ID.
+3. The user copies the shown ID and runs `slicefs root delete <store> 0195f3a2 --gc`. Step 2 matches A by name. A is deleted and the GC frees its data. B, the ref the user selected from the listing, stays.
+
+The same applies to `pin rm`, `root set` and `root unset`. The design note "a ref named `deadbeef` is found by that name" (`registry.rs:829-830`) makes the shadowing deliberate. But the listing contract ("a prefix that is shown always picks one ref", `roots.rs:215-216`) does not hold.
+
+**Fix:** Use one of these:
+- (a) In `resolve`, when step 2 finds a name match and the selector is also an ID prefix (at least 6 hex digits) of some ref, return `Ambiguous` with both candidates.
+- (b) In `print_refs`, lengthen a shown prefix until it equals no ref's name:
+
+```rust
+// in print_refs, after `let lens = registry.short_prefix_lens();`
+let names: std::collections::HashSet<&str> = registry.iter().filter_map(|e| e.props.get("name").map(String::as_str)).collect();
+let lens: Vec<usize> = registry.iter().zip(lens).map(|(e, mut l)| {
+    let hex = e.id.hex();
+    while l < 32 && names.contains(&hex[..l]) { l += 1; }
+    l
+}).collect();
+```
+
+(a) is the safer choice, because a user may also type a prefix by hand.
+
+### WR-02: Owner delete leaves the live state in a head that no ref names, and no command can show or name it
+
+**File:** `crates/slicefs-cli/src/roots.rs:373-375`, `crates/slicefs-cli/src/roots.rs:712-715`; `crates/slicefs-cli/src/mount.rs:566-583`, `crates/slicefs-cli/src/mount.rs:272-288`
+**Issue:** `root delete <owner>` commits the head with owner NIL. Every later mount opens that head (`docs/user/roots.md:19-22`), takes no root lock (owner NIL), and commits with owner NIL, so no ref moves. `root set dev default` does not change what is mounted: `check_default` only requires *some* default, and the default plays no part in choosing the head.
+
+Failure scenario:
+1. The user runs `root set <store> dev default`, then `root delete <store> main` (no `--force` is needed: main is no longer the default and is not the last branch).
+2. The user mounts and writes for days. All of this is in the detached head.
+3. `root list` shows no ref for it. `root log` needs a ref. `pin add` needs a full hash, and no command prints the current head hash: `root delete` printed only the head *at delete time*, and `stats`, `gc` and `mount` print none.
+
+So the user cannot pin or clone the live state. GC keeps the head today, so no data is lost yet. But once Phase 34 opens the default branch at mount (`mount --root`, #86), nothing holds this state, and the next GC frees it. The `root list` output also misleads: `dev` shows `default`, while the mount serves the old `main` tree.
+
+**Fix:** Use one or more of these:
+- (a) Refuse `root delete` of the owner unless `--force`, with a message that the mount keeps the head with no ref, and print the head commit hash so that it can be pinned.
+- (b) Add the head to `root list` (a `HEAD` row, or a `head` object in the JSON with the commit and owner) so that `pin add <hash>` and `root clone` have a source.
+- (c) Make `root clone` / `pin add --ref` accept a reserved selector `HEAD`.
+
+Record the Phase 34 hand-off: before a mount switches away from a detached head, it must refuse or pin that head.
+
+### WR-03: The selector tests do not cover a name that collides with a shown prefix
+
+**File:** `crates/slicefs-cli/tests/root_commands_tests.rs:610-636` (`selectors_resolve_or_fail_clearly`), `crates/metadata/src/registry.rs` tests (`short_prefixes_are_unique_and_at_least_six`)
+**Issue:** The prefix-uniqueness test checks prefixes against other IDs only. No test plants a ref whose name equals another ref's shown prefix, so the WR-01 behavior can return after a fix and no test fails. A test whose fixture cannot produce the collision cannot fail on it.
+**Fix:** Add a test: plant B, read its shown prefix from `root --json list` (`id_short`), and create A with `--name <that prefix>`. Assert that `root delete <prefix>` either refuses as ambiguous or deletes B, and that A is still there.
+
+## Info
+
+### IN-01: Known point 6: a refusal in `act` leaves one empty write-log segment (judged harmless)
+
+**File:** `crates/slicefs-cli/src/roots.rs:340-343`, `crates/slicefs-cli/src/roots.rs:363-365`, `crates/slicefs-cli/src/roots.rs:454-463`
+**Issue:** `open_offline` creates the `NoWal` segment before `act`. When `act` refuses (`put_ref` NotACommit / TargetUnresolved / CheckpointTooLarge, `del_ref` error, or a failed expiry `try_acquire`), `abort()` closes without a commit. The 16-byte header-only segment stays.
+
+Judgement:
+- It does not affect correctness. The scan reads it as zero records, and `WriteLog::is_empty` stays true.
+- It is removed by the next successful offline command (when the log is empty) or the next mount commit.
+- Segments pile up only between commits. A script that loops `pin add <hash>` over many non-commit keys makes one file per refusal. On a store with a pending write log, *every* offline command, successful or not, adds a segment, and none goes until a mount commits.
+- The cost is one inode and one extra open per scan, and three retries for readers. It does not grow without bound in normal use.
+
+Also, `docs/user/roots.md:161` ("An error writes nothing") and the delete table header at `:228` are a little too strong. `roots.md:468-472` states the exception for `pin add` only.
+**Fix (cheap):** Use one of these:
+- In `Offline::abort`, when the command's segment has no record (`meta.registry_epoch()` is unchanged since `open_offline`), unlink it and fsync `segments/`.
+- Or move the commit-object check into `decide`, with a `read_commit` on a read-only chunk-store open, so that `NotACommit` refuses before the open.
+
+### IN-02: `root delete` / `pin rm` of a ref that expired in the same command exits 1
+
+**File:** `crates/slicefs-cli/src/roots.rs:438-446`
+**Issue:** The user asks to delete X. The pass removes X (the outcome the user wants). The second `decide` then fails with `no ref matches "X"`, and the command exits 1. A script that checks the exit status sees a failure for a delete that happened. This is documented (`roots.md:544-551`) but surprising.
+**Fix:** For the delete commands only, treat "the ref named by the first `decide` was removed by the pass" as success. Print the `removed expired ref` note and exit 0.
+
+### IN-03: The pass runs only after the first `decide` succeeds, so a stale expired ref can block its own cleanup by name
+
+**File:** `crates/slicefs-cli/src/roots.rs:431-434`
+**Issue:** `decide` runs on the pre-pass registry. If name `x` is on a live branch and on an expired pin, then `root delete x` fails as `Ambiguous` before the pass runs. Retrying gives the same refusal until some *other* mutating command runs the pass. `roots.md:533-536` says the pass runs "at the start of each command that changes the store", which overstates it.
+**Fix:** Before refusing, run the pass when the refusal is `SelectorError::Ambiguous` or `NotFound`, then `decide` again. Or reword the doc: "after the command's arguments are accepted".
+
+### IN-04: The high-water time has no repair, and a pass's raise is lost while a log is pending
+
+**File:** `crates/metadata/src/store.rs:1416-1419`, `crates/slicefs-cli/src/expiry.rs:67-76`
+**Issue:** Every mount commit raises the high water to the commit clock. One mount on a host with a wrong RTC (for example a VM that boots with a clock years ahead) makes every later pass skip and print the note, until real time reaches that value. TTL pins then never expire. No command resets the high water. Separately, `note_time` from a pass is durable only through a commit, and offline commands do not commit while a log is pending. So `roots.md:592-593` ("Each commit and each pass raises it") does not hold in that state.
+**Fix:** Document both limits, and consider an explicit `root clock-reset --to-now` (or a `--force-expiry` flag) as the repair.
+
+### IN-05: Impossible-state guard: a "bad `expires` never ends" branch that decode and `put_ref` already rule out
+
+**File:** `crates/metadata/src/registry.rs:346-352` (`expires_at`), `docs/user/roots.md:587-588`
+**Category:** necessity
+**Issue:** `RefEntry::validate` refuses a non-decimal `expires`. It runs in `RefEntry::decode` (`registry.rs:454`) and at the top of `put_ref` (`store.rs:1559`). Every entry that `run_pass` and `ended_ref_exists` see comes from one of these, so the "not decimal, so `None`, so never ends" branch cannot happen. What actually happens with such a record is that the *whole scan fails* (`bad registry record`), and the store does not load. The user doc promises the first behavior.
+**Fix:** Keep the defensive `None` if wanted. Change `roots.md:587-588` to say that a bad `expires` value is refused when it is written, and that a store with such a record does not load.
+
+### IN-06: `root --json log` leaves truncated JSON on stdout when the walk fails mid-chain
+
+**File:** `crates/slicefs-cli/src/roots.rs:822-852`
+**Issue:** The object head and the first rows are written as the walk goes. An error at commit N (for example "is in the store but does not read") returns before `],"pruned":…}`, so stdout holds invalid JSON. The exit code is 1, but a consumer that parses stdout first gets a parse error, not the reason. `roots.md:325-327` describes this only for text output.
+**Fix:** Close the object on error, for example `],"pruned":null,"error":"…"}`, or document that stdout is undefined on exit 1 in JSON mode.
+
+### IN-07: `println!` panics on a closed pipe (`root list | head -1`)
+
+**File:** `crates/slicefs-cli/src/roots.rs:241`, `crates/slicefs-cli/src/roots.rs:289`, `crates/slicefs-cli/src/roots.rs:500-504`, `crates/slicefs-cli/src/pins.rs:93-97`
+**Issue:** Rust ignores SIGPIPE. `println!` panics on `EPIPE` ("failed printing to stdout") and exits 101, which is outside the documented exit codes 0/1/2 (`roots.md:658-664`). `run_log` uses `writeln!(out, …)?` and exits 1 instead. So the commands do not agree.
+**Fix:** Write through a locked `stdout` with `?` everywhere, and map `ErrorKind::BrokenPipe` to exit 0 in `main`.
+
+### IN-08: `Started` field order contradicts its comment for an implicit drop
+
+**File:** `crates/slicefs-cli/src/mount.rs:495-506`
+**Issue:** The comment says `root_lock` is "Dropped after the file system, before `lock` and `store_lock`". `stop()` does that. But an implicit drop of `Started` (a panic between `start` and `stop`, or a future caller that forgets `stop`) drops the fields in declaration order: `lock`, then `store_lock`, then `root_lock`. In that short window an offline command gets the store lock and sees the ref as "mounted". The effect is a false refusal only.
+**Fix:** Declare `root_lock` before `lock`, or add `impl Drop` that runs the `stop` order.
+
+### IN-09: `RootLock::remove` unlinks a lock file while it is held (latent flock-on-unlinked-inode race)
+
+**File:** `crates/slicefs-cli/src/roots.rs:80-90`, `crates/slicefs-cli/src/roots.rs:122-124`
+**Issue:** A process that opened `roots/<id>.lock` before the unlink and waits in `try_with_retry` gets the flock on the unlinked inode after the release. A third process can then create a new file at the same path and lock it too, so there are two "holders". Today the store lock serializes every taker except `root list`'s `is_held`, which is harmless. But Phase 35 (`ctl/` on a mounted store) relies on this lock without the store lock.
+**Fix:** After a successful lock in `try_acquire` / `try_acquire_existing`, compare `fstat(fd).ino` with `stat(path).ino`, and retry the open when they differ (the usual lock-file pattern).
+
+### IN-10: The lock error is mapped by substring match
+
+**File:** `crates/slicefs-cli/src/roots.rs:417-427`
+**Issue:** `text.contains("is in use")` decides whether to replace the message. A store path that contains that phrase, or a later rewording in `header.rs:795`, changes the result without warning.
+**Fix:** Have `lock_offline` return a distinct `io::ErrorKind` (for example `WouldBlock`, or a custom error type), and match on that.
+
+### IN-11: Test gaps: no CLI test of protocol C's "not whole" refusal, of the command pass on a pending log, or of the order inside `run_delete`
+
+**File:** `crates/slicefs-cli/tests/pin_expiry_tests.rs:416-457`, `crates/slicefs-cli/tests/pin_expiry_tests.rs:724-782`, `crates/slicefs-cli/tests/root_commands_tests.rs:1129-1212`
+**Issue:**
+- (a) `pin_add_refuses_bad_targets_and_writes_nothing` covers `NotACommit` only. No binary test removes an object of a commit's closure and checks the `is not whole in the store` refusal (`TargetUnresolved`), which is the core of protocol C offline.
+- (b) `offline_gc_skips_the_pass_while_a_write_log_is_pending` covers `gc`. No test covers a *root/pin* command whose pass removes a ref on a store with a pending log. Such a test would check that the `RefDel` is kept beside the log, that nothing is committed, and that the removal survives the next mount's replay and commit.
+- (c) The crash-state test builds states A, B and C with the library, not from `run_delete` (acknowledged in 33-06). A reorder of steps (b) and (c) inside `run_delete` is caught only because `del_ref` refuses the default, and no failpoint proves the real order.
+- (d) The `try_acquire` guard in `act` cannot be tested (also acknowledged).
+
+**Fix:**
+- (a) Seed, move on, delete one chunk file of the old commit's `a.bin` pack entry (or punch it), then run `pin add <old hash>`. Assert exit 1, `not whole`, and an unchanged registry.
+- (b) Reuse `leave_a_crash_log`, plant an ended pin, run `root create`, assert that the pin is gone from the scan, that `!state.log.is_empty()` still holds, and that the old segments exist. Then `reload_and_replay` and assert that the pin is still gone.
+- (c) Add a `#[cfg(test)]` hook in `run_delete` that stops after each step, and drive it from a unit test.
+
+---
+
+_Reviewed: 2026-12-01T02:28:48Z_
+_Reviewer: Claude (gsd-code-reviewer)_
+_Depth: standard_
