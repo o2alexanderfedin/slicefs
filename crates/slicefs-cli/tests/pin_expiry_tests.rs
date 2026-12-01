@@ -534,3 +534,274 @@ fn pin_names_follow_reg04() {
     assert_eq!(segment_listing(&store), listing);
     assert_eq!(state_of(&store), state);
 }
+
+// ── The expiry pass (PIN-02) ─────────────────────────────────────────────────
+//
+// `now` is injected: no test sleeps. Every commit raises the high-water time
+// of the registry to the real clock, so an injected time is `base + offset`
+// with `base` the real Unix seconds at the start of the test.
+
+use metadata::registry::{RefEntry, RefKind};
+use slicefs_cli::expiry::{run_pass, Skip};
+use slicefs_cli::roots::RootLock;
+
+const DAY: u64 = 86_400;
+
+/// The real Unix seconds now.
+fn base() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// A ref at the head commit of `store`. `tag` makes the ID distinct.
+fn ref_at(store: &Path, kind: RefKind, name: &str, tag: u8, created_at: u64, props: &[(&str, &str)]) -> RefEntry {
+    let mut all: Vec<(String, String)> = vec![("name".to_owned(), name.to_owned())];
+    all.extend(props.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
+    RefEntry {
+        id: RefId::new_v7(created_at.max(1) * 1000, [tag; 10]),
+        kind,
+        target: head(store).commit,
+        created_at,
+        parent: None,
+        props: all.into_iter().collect(),
+    }
+}
+
+/// Put `entries` in the registry of `store` the way a mount does, commit and
+/// close, so that a command of the binary finds a clean store.
+fn plant(store: &Path, entries: Vec<RefEntry>) {
+    let fs = open_fs(store);
+    for e in entries {
+        fs.meta().put_ref(e).unwrap();
+    }
+    close_fs(fs);
+}
+
+/// Close the write log and the chunk store with no commit: what a crash
+/// leaves is what the scan of the segments shows.
+fn close_without_commit(fs: SliceFsFilesystem) {
+    fs.meta().shutdown_wal().unwrap();
+    fs.content().close().unwrap();
+}
+
+/// PIN-02: the pass removes each ended ref of any kind with its own synced
+/// record, and keeps a ref that has not ended.
+#[test]
+fn expiry_removes_ended_refs_with_one_record_each() {
+    let (_dir, store, _) = seeded();
+    let base = base();
+    let e = base + 100;
+    let p1 = ref_at(&store, RefKind::Pin, "p1", 1, base, &[("expires", &e.to_string())]);
+    let t1 = ref_at(&store, RefKind::Temp, "t1", 2, base, &[("expires", &e.to_string())]);
+    let p2 = ref_at(&store, RefKind::Pin, "p2", 3, base, &[("expires", &(base + 100_000).to_string())]);
+    // An end time equal to `now` has ended; one second later has not.
+    let p3 = ref_at(&store, RefKind::Pin, "p3", 4, base, &[("expires", &(base + 1000).to_string())]);
+    let p4 = ref_at(&store, RefKind::Pin, "p4", 5, base, &[("expires", &(base + 1001).to_string())]);
+    let (p1_id, t1_id, p2_id, p3_id, p4_id) = (p1.id, t1.id, p2.id, p3.id, p4.id);
+    plant(&store, vec![p1, t1, p2, p3, p4]);
+
+    let fs = open_fs(&store);
+    let epoch = fs.meta().registry_epoch();
+    let report = run_pass(fs.meta(), &store, base + 1000).unwrap();
+    assert!(!report.clock_behind);
+    let mut removed = report.removed.clone();
+    removed.sort();
+    let mut want = vec![p1_id, t1_id, p3_id];
+    want.sort();
+    assert_eq!(removed, want);
+    assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+    assert_eq!(fs.meta().registry_epoch(), epoch + 3, "one record for each removal");
+    // The removal records are durable with no commit.
+    close_without_commit(fs);
+    let reg = registry_of(&store);
+    assert!(reg.get(&p1_id).is_none() && reg.get(&t1_id).is_none() && reg.get(&p3_id).is_none(), "ended refs are gone");
+    assert!(reg.get(&p2_id).is_some() && reg.get(&p4_id).is_some(), "a pin that has not ended stays");
+    // The lock files of the removed refs are gone too.
+    assert!(!RootLock::path(&store, &p1_id).exists() && !RootLock::path(&store, &t1_id).exists());
+}
+
+/// T-33-29: while `now` is behind the highest time that the registry has seen,
+/// the pass removes nothing and says so; at that time it works.
+#[test]
+fn expiry_waits_while_the_clock_is_behind() {
+    let (_dir, store, _) = seeded();
+    let base = base();
+    let future = base + 100 * DAY;
+    let tag = ref_at(&store, RefKind::Tag, "later", 1, future, &[]);
+    let pin = ref_at(&store, RefKind::Pin, "ended", 2, base, &[("expires", &(base + 10).to_string())]);
+    let pin_id = pin.id;
+    plant(&store, vec![tag, pin]);
+
+    let fs = open_fs(&store);
+    assert_eq!(fs.meta().high_water(), future, "the tag raised the high-water time");
+    let epoch = fs.meta().registry_epoch();
+    let report = run_pass(fs.meta(), &store, base + 50 * DAY).unwrap();
+    assert!(report.clock_behind);
+    assert!(report.removed.is_empty() && report.skipped.is_empty());
+    assert_eq!(fs.meta().registry_epoch(), epoch, "nothing was written");
+    assert!(fs.meta().registry().get(&pin_id).is_some());
+
+    // At the high-water time itself the clock is not behind.
+    let report = run_pass(fs.meta(), &store, fs.meta().high_water()).unwrap();
+    assert!(!report.clock_behind);
+    assert_eq!(report.removed, vec![pin_id]);
+    close_without_commit(fs);
+}
+
+/// T-33-37: a held ref, the owner and the default branch are never removed,
+/// also when they have ended.
+#[test]
+fn expiry_skips_held_owner_and_default_refs() {
+    let (_dir, store, _) = seeded();
+    let base = base();
+    let main = registry_of(&store).iter().find(|e| e.props.get("name").map(String::as_str) == Some("main")).cloned().unwrap();
+    // The owner (and default) branch has an end time in the past.
+    let mut owner = main.clone();
+    owner.props.insert("expires".to_owned(), "1".to_owned());
+    let pin = ref_at(&store, RefKind::Pin, "held", 1, base, &[("expires", "1")]);
+    let pin_id = pin.id;
+    plant(&store, vec![owner, pin]);
+
+    let lock = RootLock::try_acquire(&store, &pin_id, false).unwrap().expect("the lock is free");
+    let fs = open_fs(&store);
+    let report = run_pass(fs.meta(), &store, base + 1000).unwrap();
+    assert!(report.removed.is_empty(), "{:?}", report.removed);
+    let mut skipped = report.skipped.clone();
+    skipped.sort_by_key(|(id, _)| *id);
+    let mut want = vec![(main.id, Skip::Owner), (pin_id, Skip::Held)];
+    want.sort_by_key(|(id, _)| *id);
+    assert_eq!(skipped, want);
+    assert!(fs.meta().registry().get(&pin_id).is_some() && fs.meta().registry().get(&main.id).is_some());
+    close_fs(fs);
+
+    // A branch that is the default but not the owner, with an end time in the past.
+    let dev = ref_at(&store, RefKind::Branch, "dev", 2, base, &[("expires", "1"), ("default", "1")]);
+    let dev_id = dev.id;
+    plant(&store, vec![dev]);
+    let fs = open_fs(&store);
+    assert_eq!(fs.meta().registry().default_ref(), Some(dev_id));
+    let report = run_pass(fs.meta(), &store, base + 1000).unwrap();
+    assert!(report.removed.is_empty(), "{:?}", report.removed);
+    assert!(report.skipped.contains(&(dev_id, Skip::Default)), "{:?}", report.skipped);
+    assert!(report.skipped.contains(&(main.id, Skip::Owner)), "{:?}", report.skipped);
+    assert!(report.skipped.contains(&(pin_id, Skip::Held)), "{:?}", report.skipped);
+    close_fs(fs);
+
+    // After the holder lets go, the next pass removes the pin.
+    drop(lock);
+    let fs = open_fs(&store);
+    let report = run_pass(fs.meta(), &store, base + 1000).unwrap();
+    assert_eq!(report.removed, vec![pin_id]);
+    assert!(fs.meta().registry().get(&pin_id).is_none());
+    close_fs(fs);
+}
+
+/// The time that a pass notes is in the checkpoint of the next commit.
+#[test]
+fn the_pass_time_survives_a_commit_and_a_reload() {
+    let (_dir, store, _) = seeded();
+    let base = base();
+    let fs = open_fs(&store);
+    assert!(fs.meta().high_water() < base + 5000);
+    run_pass(fs.meta(), &store, base + 5000).unwrap();
+    close_fs(fs);
+    assert!(registry_of(&store).high_water() >= base + 5000, "{}", registry_of(&store).high_water());
+}
+
+// ── The pass in the commands ─────────────────────────────────────────────────
+
+/// The IDs in the JSON of `root list`.
+fn listed_ids(store: &Path) -> Vec<String> {
+    json_of(&["root", "list", store.to_str().unwrap()])["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// PIN-02: a changing command removes an ended pin first.
+#[test]
+fn a_mutating_command_removes_an_ended_pin_first() {
+    let (_dir, store, _) = seeded();
+    let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
+    let id = ended.id;
+    plant(&store, vec![ended]);
+
+    let out = root("create", &store, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains(&format!("removed expired ref {id}")), "{err}");
+    assert_eq!(pin_list_json(&store)["refs"].as_array().unwrap().len(), 0, "the ended pin is gone");
+    assert!(registry_of(&store).get(&id).is_none());
+    assert!(!RootLock::path(&store, &id).exists(), "its lock file is gone");
+    // The new branch is there: the command still did its own work.
+    assert_eq!(listed_ids(&store).len(), 2, "main and the new branch");
+}
+
+/// T-33-29: while the clock is behind the newest time of the store, a
+/// changing command works but removes nothing and says why.
+#[test]
+fn a_mutating_command_skips_expiry_while_the_clock_is_behind() {
+    let (_dir, store, _) = seeded();
+    let base = base();
+    let tag = ref_at(&store, RefKind::Tag, "later", 1, base + 100 * DAY, &[]);
+    let ended = ref_at(&store, RefKind::Pin, "old", 2, base, &[("expires", "1")]);
+    let id = ended.id;
+    plant(&store, vec![tag, ended]);
+
+    let out = root("create", &store, &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("note: expiry skipped: the clock (") && err.contains(") is behind the newest time this store has seen ("), "{err}");
+    assert!(!err.contains("removed expired"), "{err}");
+    let listed = pin_list_json(&store);
+    assert_eq!(listed["refs"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["refs"][0]["id"], id.to_string());
+    assert!(registry_of(&store).high_water() >= base + 100 * DAY, "the high-water time did not go down");
+}
+
+/// The pass runs before the command decides: a command on a ref that has just
+/// ended sees that it is gone.
+#[test]
+fn a_command_on_a_ref_that_just_expired_sees_it_gone() {
+    let (_dir, store, _) = seeded();
+    let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
+    let id = ended.id;
+    plant(&store, vec![ended]);
+
+    let err = failed(&root("clone", &store, &[&id.to_string(), "--name", "x"]), 1);
+    assert!(err.contains("no ref matches"), "{err}");
+    assert!(err.contains(&format!("removed expired ref {id}")), "{err}");
+    // The removal is kept although the command failed.
+    assert!(!listed_ids(&store).contains(&id.to_string()));
+    assert!(registry_of(&store).get(&id).is_none());
+    // No clone was made.
+    assert_eq!(listed_ids(&store).len(), 1);
+}
+
+/// T-33-31: a reader shows an ended pin and removes nothing.
+#[test]
+fn readers_never_expire() {
+    let (_dir, store, _) = seeded();
+    let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
+    let id = ended.id;
+    plant(&store, vec![ended]);
+    let listing = segment_listing(&store);
+    let state = state_of(&store);
+
+    let out = pin("list", &store, &[]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("old"), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("expired"));
+    assert_eq!(pin_list_json(&store)["refs"][0]["id"], id.to_string());
+    let out = root("list", &store, &[]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("old"));
+    assert!(listed_ids(&store).contains(&id.to_string()));
+    let log = root("log", &store, &["main"]);
+    assert!(log.status.success(), "{}", String::from_utf8_lossy(&log.stderr));
+
+    assert_eq!(segment_listing(&store), listing, "no segment was made or removed");
+    assert_eq!(state_of(&store), state);
+    assert!(registry_of(&store).get(&id).is_some());
+}

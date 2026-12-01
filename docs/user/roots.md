@@ -6,8 +6,8 @@ an optional parent commit and properties (for example `name`). GC keeps the
 objects of every ref target.
 
 This page describes the `root` commands and the `pin` commands that this
-release has. The removal of a pin that has reached its end time comes in a
-later release (see `--ttl` in the section on `pin add`).
+release has. A command that changes the store also removes the refs that
+have reached their end time (see the section on expiry).
 
 ## `slicefs root list <store>`
 
@@ -381,9 +381,8 @@ refuses a value that starts with `-` (exit code 2).
 The command does not store the TTL. It stores the end time, which is the time
 of the command plus the TTL, in Unix seconds, in the property `expires` (as
 decimal text). `pin list` and `root list` show it in the column `EXPIRES`.
-`root unset <ref> expires` removes it. In this release, a pin that has
-reached its end time is still kept. The command that removes such a pin
-comes in a later release.
+`root unset <ref> expires` removes it. After that time, the next command
+that changes the store removes the pin (see the section on expiry).
 
 ### How the target is checked
 
@@ -490,3 +489,93 @@ after the removal.
 
 The other errors are the errors of the `<ref>` argument, and the message
 for a store that is in use (see the section on `root create`).
+
+## Expiry
+
+A ref has an end time when it has the property `expires` (Unix seconds).
+`pin add --ttl` writes it. A ref of any kind can have it, for example a temp
+ref. The expiry pass removes the refs that have ended. Each removal is one
+`RefDel` record, which is on disk when the removal is done. The lock file of
+a removed ref is removed too. The pass does not free objects: the next GC
+does that.
+
+### When the pass runs
+
+The pass runs at the start of each command that changes the store:
+`root create`, `root set`, `root unset`, `root clone`, `root delete`,
+`pin add` and `pin rm`. It runs after the command has the store lock and has
+opened the store, and before the command changes anything. In this release,
+no other command runs the pass.
+
+`root list`, `root log` and `pin list` never remove a ref. A pin that has
+ended stays in their output, with its end time in the column `EXPIRES`, until
+a command that changes the store removes it.
+
+When the pass has removed a ref, the command checks its arguments again
+against the refs that are left. If the command names a ref that the pass
+removed, it stops with exit code 1 and this message (the text of the `<ref>`
+argument):
+
+```
+no ref matches "<ref>"
+```
+
+The removals stay. The command prints one note on stderr for each removed ref:
+
+```
+note: removed expired ref <id> (<name>)
+```
+
+`<name>` is `-` when the ref has no name.
+
+### One time for each pass
+
+A command reads the clock once. It uses that one time as the time of the pass
+and as the time of its own work, for example the creation time of a new ref.
+A ref has ended when its end time is equal to that time or lower. A ref
+whose `expires` value is not a decimal number never ends.
+
+### When the clock is behind
+
+The registry keeps the highest time that it has seen. Each commit and each
+pass raises it, and nothing lowers it. When the clock of a command shows a
+time that is lower than this time, the clock was probably set back. The pass
+then removes nothing, and the command prints this note on stderr:
+
+```
+note: expiry skipped: the clock (<UTC time>) is behind the newest time this store has seen (<UTC time>); ended refs stay until the clock passes it
+```
+
+The command does its own work as usual. The note shows each time, also when
+no ref has ended. The refs that have ended are removed by the first command
+after the clock reaches the highest time. A pass at the highest time itself
+is not behind.
+
+The check does not find a clock that was set forward before the first pass:
+a pass at that time removes every ref that has ended until then.
+
+### What the pass never removes
+
+- The owner: the branch that the head of the store belongs to.
+- The default branch.
+- A ref whose lock file (`roots/<id>.lock`) a process holds. In this release,
+  a mount does not take this lock yet (see the section on `root delete`), so
+  only a command that runs at the same time can hold it.
+
+The pass prints one note on stderr for each such ref, and the ref stays:
+
+```
+note: expired ref <id> (<name>) stays: the store is attached to it
+note: expired ref <id> (<name>) stays: it is the default branch
+note: expired ref <id> (<name>) stays: it is mounted
+```
+
+The pass tries the ref again at the next command. To remove an owner or a
+default branch, use `root delete --force`.
+
+### The commit
+
+After the pass, the command commits as usual, and the commit saves the time
+of the pass. When the store has a write log that a crash left, the command
+makes no commit (see the section on `root create`). The removals are on disk
+as records, and the next mount keeps them.
