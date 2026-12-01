@@ -209,11 +209,15 @@ pub fn gc_report(store_path: &Path, full: bool) -> Result<String, Box<dyn std::e
         if state.log.is_empty() {
             let pass = (|| -> Result<(), Box<dyn std::error::Error>> {
                 let off = crate::roots::open_offline(store_path, &store_lock, &state)?;
-                match crate::expiry::run_pass(&off.meta, store_path, now) {
+                let pass = crate::expiry::run_pass(&off.meta, store_path, now);
+                for note in crate::expiry::notes(&pass) {
+                    eprintln!("{note}");
+                }
+                match pass {
                     Ok(_) => off.finish(),
-                    Err(e) => {
+                    Err(failed) => {
                         let _ = off.abort();
-                        Err(e)
+                        Err(failed.error)
                     }
                 }
             })();

@@ -474,7 +474,12 @@ pub(crate) fn run_locked<D, T>(
     let mut decided = decide(&View { registry: &state.registry, owner: head.owner, log_is_empty: state.log.is_empty(), now })?;
     let off = open_offline(store, lock, &state)?;
     // The expiry pass (PIN-02): one `now` for the command and for the pass.
-    match expiry::run_pass(&off.meta, store, now.secs) {
+    // Its notes go to stderr first, also when the pass or `decide` fails.
+    let pass = expiry::run_pass(&off.meta, store, now.secs);
+    for note in expiry::notes(&pass) {
+        eprintln!("{note}");
+    }
+    match pass {
         Ok(report) if !report.removed.is_empty() => {
             // Refs went: decide again on the registry that is left. The
             // removals are durable, so a refusal still closes the store the
@@ -489,9 +494,9 @@ pub(crate) fn run_locked<D, T>(
             }
         }
         Ok(_) => {}
-        Err(e) => {
+        Err(failed) => {
             let _ = off.abort();
-            return Err(e);
+            return Err(failed.error);
         }
     }
     match act(&off, decided) {
@@ -1061,11 +1066,15 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
         let now = Now::read().secs;
         if expiry::has_ended_ref(&state.registry, state.head.map(|h| h.owner), now) {
             let off = open_offline(store, &lock, &state)?;
-            match expiry::run_pass(&off.meta, store, now) {
+            let pass = expiry::run_pass(&off.meta, store, now);
+            for note in expiry::notes(&pass) {
+                eprintln!("{note}");
+            }
+            match pass {
                 Ok(_) => off.finish()?,
-                Err(e) => {
+                Err(failed) => {
                     let _ = off.abort();
-                    return Err(e);
+                    return Err(failed.error);
                 }
             }
             state = scan()?;
