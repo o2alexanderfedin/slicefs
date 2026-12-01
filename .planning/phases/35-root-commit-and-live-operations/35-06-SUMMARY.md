@@ -145,7 +145,7 @@ The safety argument (also in the doc of `put_ref_fresh` in `store.rs`):
 
 What the tests prove, and what rests on the code:
 
-- In the parked tests (`create_during_a_gc_parked_in_the_mark`, `..._sweep`), the objects of the new commit are new writes. `gc_begin*` sealed the active pack before them, so they are above the boundary of that GC. They survive because of the boundary, and the touched set is not needed there. These tests show: the create returns within 10 s while the GC still runs, the branch is made, and the next GC roots it.
+- In the parked tests (`create_during_a_gc_parked_in_the_mark`, `..._sweep`), the objects of the new commit are new writes (the root inode has a time in nanoseconds, so no two scratch trees are equal). `gc_begin*` sealed the active pack before them, so they are above the boundary of that GC. This is a code reading; the tests do not measure pack numbers. They survive because of the boundary, and the touched set is not needed there. These tests show: the create returns within 10 s while the GC still runs, the branch is made, and the next GC roots it.
 - The touched-set path is proved in `a_fresh_target_during_a_gc`. The garbage commit `g` (made before the GC, no ref) is put again during the GC: each put is a dedup hit on an object in the swept packs. `g` is whole after the GC. A second garbage commit `h` that is not put again is swept, so the sweep reaches those packs.
 - `create_between_two_parts_of_a_partitioned_gc`: the objects of `gp` were put before the start of part 2. `gc_begin` of part 2 seals the active pack, so they are in the packs that part 2 can change (code reading of `ChunkStore::gc_begin`: it seals the active pack and returns `next_pack - 1`; the test does not check pack numbers). So part 2 and part 3 keep them only because they root the ref. The test shows the rooting.
 - No seam parks a part of a partitioned GC in its mark or sweep (`test_gc_partitioned` runs with `NoPacer`).
@@ -212,6 +212,7 @@ What the tests prove, and what rests on the code:
    - `docs/user/roots.md`: two references said "stop as `root create` does" or "the message in the section on `root create`" for a mounted store. That section has no mounted-store refusal now, so they point to the section on a mounted store.
    - `docs/design/limits.md`: one sentence on `root create` and `put_ref_fresh` next to the raw-hash rules.
 10. **[Owner rule] The gate ran before each code commit**, not only once at the end.
+11. **A window between the two commits.** In `0cb0283` alone, online `root create` during a GC is refused with the `GcRunning` text, and no doc says so. `5b9346c` closes it. Both commits are in this plan, so the branch has no such window at a merge.
 
 ## Doc changes
 
@@ -234,7 +235,7 @@ None beyond the plan's register. Each of T-35-25 to T-35-28 has its mitigation a
 
 ## Observations (not fixed)
 
-- **Open decision (text):** `GcChangedDuringVerify` says `the GC state changed during the verify of target ...`. `put_ref_fresh` has no verify walk, so for `root create` the word "verify" is not exact. The text is the text of the code, and `roots.md` quotes it. A new variant or text is a small change; not done here (scope).
+- **Open decision (text):** `GcChangedDuringVerify` says `the GC state changed during the verify of target ...`. `put_ref_fresh` has no verify walk, so for `root create` the word "verify" is not exact. The text is the text of the code, and `roots.md` quotes it. The doc comments of `GcRunning` and `GcChangedDuringVerify` in `store.rs` still name only `put_ref`. A new variant or text, and the doc comments, are a small change; not done here (scope).
 - The ref ID of `root create` is made once, before the first try. A second try keeps it, so the `<id>` of a refusal is the ID that the branch would have.
 - `run_commit` still has its own send-and-print code (35-05 note); not changed.
 
