@@ -100,8 +100,8 @@ ref in this order:
 3. A prefix of an ID of at least 6 hex digits. Hyphens in the prefix are
    ignored. A prefix matches refs of all kinds.
 
-If more than one ref matches, the command stops and writes nothing. It
-lists the matches (full ID, kind and name) on stderr:
+If more than one ref matches, the command stops and makes no change (see
+[What a refused command writes](#what-a-refused-command-writes)). It lists the matches (full ID, kind and name) on stderr:
 
 ```
 "x" is ambiguous; it matches:
@@ -122,6 +122,24 @@ rm` change the store, so the store must not be mounted. The message when a
 mount or another command holds the store is the same as for `root create`.
 They commit only when the write log is empty, as `root create` does. `root
 log` and `pin list` change nothing and have no such limit.
+
+### What a refused command writes
+
+A command that changes the store checks its arguments against the refs
+before it opens the store. A refusal at this check writes nothing. There are
+two exceptions:
+
+- The command opens the store, and then the expiry pass runs (see the section
+  on expiry). When the pass removes a ref, the command checks its arguments
+  again. A refusal at this second check keeps the removals of the pass, and
+  the command commits them as usual.
+- A few checks run after the open: the check of the target of `pin add
+  <commit>` (see the section on `pin add`), a limit of the registry (for
+  example the size of the checkpoint), and the lock of the ref when a process
+  takes it after the first check. A refusal at one of these checks writes no
+  ref record of the command. The removals of the pass stay. The open can
+  leave one new segment file with no record in it. The next commit removes
+  that file.
 
 ## `slicefs root set <store> <ref> <key> [<value>]`
 
@@ -161,7 +179,7 @@ If the change breaks another limit of the registry, the message is
 most 64 properties, and the reason is then `bad registry record: too many
 properties`.
 
-An error writes nothing.
+An error makes no change to the ref (see [What a refused command writes](#what-a-refused-command-writes)).
 
 ## `slicefs root unset <store> <ref> <key>`
 
@@ -181,8 +199,8 @@ that.
 `unset <ref> name` removes the name. The ref has no name after that, and a
 command can select it only by its ID or an ID prefix.
 
-If the ref does not have the property, the command stops and writes
-nothing:
+If the ref does not have the property, the command stops and makes no
+change (see [What a refused command writes](#what-a-refused-command-writes)):
 
 ```
 ref <id> has no property <key>
@@ -228,7 +246,8 @@ with `GC: ` and the counts of the GC. With `--json`, the command prints
 `{"deleted": ..., "last_commit": ..., "gc": ...}`. The value of `gc` is the
 text of the GC counts with `--gc`, and `null` without it.
 
-The command stops and writes nothing in these cases:
+The command stops and deletes nothing in these cases (see
+[What a refused command writes](#what-a-refused-command-writes)):
 
 | Case | Message |
 |---|---|
@@ -468,11 +487,13 @@ The reasons of a bad TTL:
 | `0s` | `a TTL must be more than zero` |
 | `3651d` | `a TTL must be at most 3650 days` |
 
-A refused command writes no ref record. When the command refuses the hash,
-the name, the TTL or the ref, it does so before it opens the store, and the
-segment files stay as they were. When the check of the target refuses, the
-command has opened the store, and it can leave one new segment file with no
-record in it. The next commit removes that file.
+A refused command makes no pin. When the command refuses the hash, the
+name or the TTL, it does so before it opens the store, and the segment files
+stay as they were. A refusal of the ref of `--ref` also comes before the
+open, but it can come after the expiry pass when the pass removed a ref (see
+[What a refused command writes](#what-a-refused-command-writes)). When the check of the target refuses, the command has opened the
+store, and it can leave one new segment file with no record in it. The next
+commit removes that file.
 
 ## `slicefs pin list <store>`
 
@@ -505,8 +526,8 @@ With `--json`, it prints `{"removed": ..., "commit": ...}`.
 
 `<pin>` is a full ID, a name or an ID prefix of at least 6 hex digits, as in
 the section on the `<ref>` argument. The command takes pins only. If the ref
-that matches is a branch, a tag or a temp ref, the command stops and writes
-nothing:
+that matches is a branch, a tag or a temp ref, the command stops and makes
+no change (see [What a refused command writes](#what-a-refused-command-writes)):
 
 ```
 ref <id> "<name>" is a branch; this command does not take that kind
@@ -517,8 +538,8 @@ delete` to remove a ref of any kind.
 
 The command tries the lock of the pin first, as `root delete` does. If a
 mount holds it, the command stops with `ref <id> is mounted; unmount it
-first` and writes nothing (see the section on `root delete` for the lock of a
-mount). The command removes the lock file after the removal.
+first` and makes no change (see the section on `root delete` for the lock
+of a mount, and [What a refused command writes](#what-a-refused-command-writes)). The command removes the lock file after the removal.
 
 The other errors are the errors of the `<ref>` argument, and the message
 for a store that is in use (see the section on `root create`).
