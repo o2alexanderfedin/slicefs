@@ -501,22 +501,29 @@ pub struct RootState { pub owner: RefId, pub commit: ObjectKey, pub root: Object
 | A6 | A temp ref that the sweep keeps for 24 h is acceptable for tests that plant a past `expires` | Pattern 5 | Low |
 | A7 | The handler result enums each have an error variant that carries an errno | Pattern 8 | The guard needs per-enum code; read `handlers.rs` before writing |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
 1. **OQ1: tag or pin mount on a store this binary can write (CONTEXT: refuse when a log is pending).**
    - What we know: the CONTEXT rule is what `load_store_read_only_with` does (`mount.rs:191-216`), and `mount.lock` makes it refuse after any crash. A tag mount with the exclusive lock, the same recovery and no switch never needs to refuse, and it removes the lock-kind race.
    - What's unclear: the owner wrote "a read-only mount cannot commit"; the recommended rule lets the mount process commit once at start (the replay), then mount read-only.
    - **Recommendation:** use the exclusive-lock recovery for tag and pin mounts on a writable store (less code, no refusal trap). Keep the CONTEXT refusal for a `ro_compat` store and reword its messages to name the ref and the release. If the owner prefers the literal CONTEXT rule: take the shared lock, use the r/o loader for the target's tree, refuse on `mount.lock` or a non-empty log with new text. Plan 1 should state which one the owner picked.
+   - RESOLVED: CONTEXT [Research OQ1]: on a store this release can write, a tag or pin mount takes the exclusive store lock, replays a pending log onto its owner and commits, does not switch, and mounts read-only; the refusal stays only for `ro_compat` stores. Built in 34-05.
 2. **OQ2: `--root <temp ref>`.**
    - What we know: CONTEXT says "a branch or temp ref mounts writable". Mounting a crashed temp ref needs a TTL refresh at its clean unmount (the TTL counts from the last unmount), which means another registry write after the WAL is shut down.
    - **Recommendation:** refuse `--root` of a temp ref with the hint `promote it first: slicefs root set <store> <id> kind branch`. Promote already exists and is the intended rescue path; this saves the refresh code. Reversible.
+   - RESOLVED: CONTEXT [Research OQ2]: `--root <temp ref>` is refused with the promote hint. Built in 34-02 Task 3.
 3. **OQ3: temp removal mechanism (CONTEXT: `RefDel`).**
    - What we know: `del_ref` refuses the owner; the WAL is shut down by `destroy`; owner-NIL leaves a detached head that the WR-02 rule would turn into a new temp ref.
    - **Recommendation:** one `RootUpdate` with owner = default branch and the checkpoint without the temp ref (`write_switch_segment`). Same observable result (ref gone, hash printed), one atomic step. State it in the plan as a change of mechanism.
+   - RESOLVED: CONTEXT [Research OQ3]: one `RootUpdate` whose owner is the default branch and whose checkpoint leaves the temp ref out; when the temp ref is the last ref, owner NIL and a registry with no refs (planner, from the plan check W1). Built in 34-07.
 4. **OQ4: there is no `--read-only` flag on `mount`.** CONTEXT says "`--read-only` on a branch still works". `Cmd::Mount` has no such argument (`cli.rs:50-155`; the only `read-only` text in `cli.rs` is the `stats` doc comment, line 240). **Recommendation:** add none (no requirement needs it); strike the clause when planning.
+   - RESOLVED: CONTEXT [Mount target]: `mount` has no `--read-only` flag and gets none. 34-01 and 34-05 add none.
 5. **OQ5: success criterion 4 text vs CONTEXT.** The roadmap says a crashed temp ref "is replayed and then reaped at the next mount". CONTEXT (locked, later) says it is replayed, committed, and gets `expires = now + 24 h`, and the pass reaps it when the TTL ends. **Recommendation:** follow CONTEXT; the test shows the temp ref exists with `expires` after the second mount and is removed by the pass once its `expires` is in the past.
+   - RESOLVED: CONTEXT [Research OQ5] and [Temp TTL]: replay onto itself, commit, then a 24 h TTL; the pass reaps it when the TTL ends. ROADMAP SC4 and REQUIREMENTS TMP-02 now say this. Built in 34-08.
 6. **OQ6: writes of a read-only mount start.** Under OQ1 the mount of a tag may replay and commit (a write) at start; the store header and `docs/user/roots.md` say read-only mounts write nothing. **Recommendation:** say in the docs: a mount of a tag or a pin first replays a log that a crash left, then mounts read-only.
+   - RESOLVED: the docs say that a tag or pin mount first replays a log that a crash left (34-05 Task 3), as CONTEXT [Research OQ1] allows.
 7. **OQ7: the final hash when stdout is lost** (Pitfall 11). **Recommendation:** document only.
+   - RESOLVED: document only (34-07 Task 2: `docs/user/roots.md` says a background daemon prints the line to its own stdout).
 
 ## Environment Availability
 

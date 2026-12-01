@@ -36,7 +36,7 @@
 - [x] **PIN-01**: `slicefs pin add <store> <commit-hash> [--name N] [--ttl T]`, `pin list` and `pin rm` manage immutable pins on commits; a pin keeps its commit (tree and file content) alive until it is removed or expires.
 - [x] **PIN-02**: An expiry (pin TTL or temporary branch TTL) is applied as an explicit, synced removal record with one `now` per pass, and never while the clock is behind the highest time the registry has seen; a mounted ref never expires.
 - [ ] **TMP-01**: `slicefs mount <mountpoint> --store S --commit <hash> --temp` mounts a commit through a new temporary branch, which is deleted at unmount (its final commit hash is printed).
-- [ ] **TMP-02**: A temporary branch has a default TTL of 24 h, counted from its last unmount or head move; a temporary branch left by a crashed mount is reaped at the next mount after its write log is replayed.
+- [ ] **TMP-02**: A temporary branch has a default TTL of 24 h; a temporary branch left by a crashed mount is replayed onto itself at the next mount and committed, then gets a TTL of 24 h from that mount, and is reaped when the TTL ends.
 - [ ] **TMP-03**: `slicefs root set <store> <temp> kind branch` (promote) turns a temporary branch into a persistent branch and clears its TTL.
 
 ### Mount
