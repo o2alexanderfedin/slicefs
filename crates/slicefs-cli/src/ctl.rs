@@ -634,6 +634,50 @@ pub(crate) fn registry(store: &Path) -> Result<(metadata::registry::Registry, Ve
     Ok((registry, notes))
 }
 
+/// A server for tests that answers each request with a reply of the wrong
+/// kind: a commit for a list, a registry for every other request. It
+/// holds the store lock and the server lock of `store`, so each root and
+/// pin command goes to it. The drop stops and joins its thread.
+#[cfg(test)]
+pub(crate) struct WrongServer {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _locks: (StoreLock, Prepared),
+}
+
+#[cfg(test)]
+impl WrongServer {
+    pub(crate) fn start(store: &Path) -> WrongServer {
+        let locks = (header::lock_offline(store).unwrap(), prepare(store).unwrap());
+        let dir = store.join(CTL_DIR);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            while !seen.load(std::sync::atomic::Ordering::SeqCst) {
+                serve_once(&dir, || false, |op| {
+                    let reply = match op {
+                        Op::List => Reply::Committed { r#ref: String::new(), commit: String::new(), new: false, tag: None },
+                        _ => Reply::Registry { checkpoint: String::new() },
+                    };
+                    (Ok(reply), Vec::new())
+                });
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        WrongServer { stop, thread: Some(thread), _locks: locks }
+    }
+}
+
+#[cfg(test)]
+impl Drop for WrongServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 // ── Hex ───────────────────────────────────────────────────────────────────────
 
 fn to_hex(bytes: &[u8]) -> String {

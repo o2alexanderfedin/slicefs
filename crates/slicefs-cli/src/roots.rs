@@ -1359,8 +1359,36 @@ pub fn run_root(cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A seeded store with one file, in `dir`.
+    pub(crate) fn seeded_store(dir: &Path) -> PathBuf {
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello").unwrap();
+        let store = dir.join("store");
+        crate::seed::run_seed(&store, &src, None).unwrap();
+        store
+    }
+
+    /// Each command on a mounted store refuses a reply of the wrong kind
+    /// from the mount, with the text that names the kind it waited for.
+    #[test]
+    fn a_reply_of_the_wrong_kind_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = seeded_store(dir.path());
+        let _server = crate::ctl::WrongServer::start(&store);
+        let text = |r: Result<(), Box<dyn Error>>| r.unwrap_err().to_string();
+        let not = |kind: &str| format!("the mount gave a reply that is not {kind}");
+        assert_eq!(crate::ctl::registry(&store).unwrap_err().to_string(), not("a registry"));
+        assert_eq!(text(run_create(&store, None, false)), not("a new ref"));
+        assert_eq!(text(run_set(&store, "main", "color", Some("blue"), false)), not("a property change"));
+        assert_eq!(text(run_unset(&store, "main", "color", false)), not("a property change"));
+        assert_eq!(text(run_clone(&store, "main", None, CloneKind::Branch, false)), not("a new ref"));
+        assert_eq!(text(run_delete(&store, "main", false, false, false)), not("a deleted ref"));
+        assert_eq!(text(run_commit(&store, None, None, false, None, false)), not("a commit"));
+    }
 
     /// A copy of the handle of a root lock (a child process that another
     /// thread starts holds one until its exec ends) does not keep the lock
