@@ -442,7 +442,10 @@ pub(crate) fn sweep_temp_refs(meta: &DictMetadataStore, store: &Path, now: u64) 
 ///
 /// The ref stays ([`TempEnd::Kept`], and the note of [`kept_note`] on stderr)
 /// when the file system was not shut down (`shut_down` false: a crash, with or
-/// without writes), when the scan fails or shows a write log, when the head is
+/// without writes), when the final commit of the shutdown failed (`committed`
+/// false, WR-01: with `no-wal` or a log buffer that was not written out, the
+/// scan shows no log, and the head is not the last state of the mount), when
+/// the scan fails or shows a write log, when the head is
 /// not `temp` at `final_commit`, and when a step of the switch fails. It never
 /// panics: the stop must release the locks.
 ///
@@ -451,8 +454,8 @@ pub(crate) fn sweep_temp_refs(meta: &DictMetadataStore, store: &Path, now: u64) 
 /// its chunk store is closed. At a clean unmount the final commit is durable:
 /// `test_destroy` committed and closed the chunk store. The tree of the
 /// default branch is read through a new read-only chunk store.
-pub(crate) fn finish_temp(store: &Path, temp: RefId, shut_down: bool, final_commit: Option<ObjectKey>) -> TempEnd {
-    match remove_temp(store, &temp, shut_down, final_commit) {
+pub(crate) fn finish_temp(store: &Path, temp: RefId, shut_down: bool, committed: bool, final_commit: Option<ObjectKey>) -> TempEnd {
+    match remove_temp(store, &temp, shut_down, committed, final_commit) {
         Ok(commit) => TempEnd::Removed { id: temp, commit },
         Err(why) => {
             eprintln!("{}", kept_note(store, &temp, &why));
@@ -463,9 +466,12 @@ pub(crate) fn finish_temp(store: &Path, temp: RefId, shut_down: bool, final_comm
 
 /// The checks and the switch of [`finish_temp`]. Returns the final commit,
 /// or the cause to keep the ref.
-fn remove_temp(store: &Path, temp: &RefId, shut_down: bool, final_commit: Option<ObjectKey>) -> Result<ObjectKey, String> {
+fn remove_temp(store: &Path, temp: &RefId, shut_down: bool, committed: bool, final_commit: Option<ObjectKey>) -> Result<ObjectKey, String> {
     if !shut_down {
         return Err("the mount did not end cleanly".to_owned());
+    }
+    if !committed {
+        return Err("the final commit failed".to_owned());
     }
     let segments = store.join("segments");
     let state = metadata::segment::scan_store(&segments).map_err(|e| format!("the scan of the store failed: {e}"))?;

@@ -633,8 +633,8 @@ fn a_temp_mount_with_no_write_cleans_up() {
 
 /// T-34-18: a stop that did not follow a shutdown is a crash, so the temp
 /// ref stays for the crash rule. (a) With a write: the log stays and belongs
-/// to the temp ref. (b) With no write: the ref stays too, because the shutdown
-/// flag decides, not the scan.
+/// to the temp ref. (b) With no write: the ref stays too, because a shutdown
+/// with a final commit that worked decides, not the scan.
 #[test]
 fn a_temp_mount_that_did_not_shut_down_keeps_its_ref() {
     // (a) A write, then a crash.
@@ -865,4 +865,25 @@ fn a_clock_behind_gives_the_rescue_ref_no_end_time() {
     assert_eq!(temps[0].target, c);
     assert_eq!(temps[0].expires_at(), None, "a clock that is behind gives no end time");
     assert_a_pass_keeps(&store, later + 1, &temps[0].id);
+}
+
+/// WR-01: a shutdown whose final commit fails is not a clean unmount. Under
+/// `no-wal` the store has no write log, so only the result of the final
+/// commit can show that the last writes are not in the head. The temp ref
+/// stays and owns the head; no "removed" report gives a stale final commit.
+#[test]
+fn a_failed_final_commit_keeps_the_temp_ref() {
+    let (_dir, store) = seeded();
+    let h = head(&store).commit;
+    let args = StartArgs { wal_strategy: Some("no-wal".to_owned()), ..temp_args(&h.to_hex()) };
+    let started = start(&store, &args, None).unwrap();
+    let t = started.fs.meta().owner();
+    write_file(&started.fs, "x.txt", b"not in a commit");
+    started.fs.meta().test_fail_next_commit_at(metadata::store::CommitFault::AfterApply);
+    assert!(!started.fs.shutdown(), "the final commit must fail");
+    let report = started.stop();
+    assert_eq!(report.temp, Some(TempEnd::Kept { id: t }), "a failed final commit keeps the temp ref");
+    let state = scan(&store);
+    assert_eq!(state.head.unwrap().owner, t, "the temp ref still owns the head");
+    assert!(state.registry.get(&t).is_some(), "the temp ref stays");
 }

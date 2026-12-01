@@ -977,7 +977,8 @@ impl Started {
     /// lock, so no other mount or offline command starts before all of this
     /// ended. Run it after the FUSE session ended (`destroy` ran), also when
     /// the mount failed. A stop with no shutdown of the file system before it
-    /// is a crash: a temp ref then stays.
+    /// is a crash, and a shutdown whose final commit failed is not clean: a
+    /// temp ref then stays.
     pub fn stop(self) -> StopReport {
         let Started {
             fs,
@@ -1008,13 +1009,15 @@ impl Started {
         if let Some(h) = commit_timer {
             let _ = h.join();
         }
-        // Read before the drop: a clean unmount set the flag, and the head
-        // commit moves only on a commit that worked.
+        // Read before the drop: a clean unmount set the flag and made the
+        // final commit, and the head commit moves only on a commit that
+        // worked. A shutdown whose final commit failed is not clean (WR-01).
         let shut_down = fs.is_shut_down();
+        let committed = fs.final_commit_ok();
         let final_commit = fs.meta().head_commit();
         drop(fs);
         // The temp ref ends while the store lock is still held.
-        let temp = temp.map(|id| crate::mount_target::finish_temp(&store, id, shut_down, final_commit));
+        let temp = temp.map(|id| crate::mount_target::finish_temp(&store, id, shut_down, committed, final_commit));
         // The ref lock goes right after the file system; mount.lock and the
         // store lock go last.
         match root_lock {

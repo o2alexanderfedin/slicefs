@@ -120,8 +120,9 @@ start").
 
 At the stop of a temp mount, `Started::stop` calls `finish_temp` after it drops
 the file system and before it releases the root lock and the store lock. When
-the file system was shut down (a clean unmount: `destroy` made the final commit,
-shut down the write log and closed the chunk store), the scan shows no write
+the file system was shut down and its final commit worked (a clean unmount:
+`destroy` made the final commit, shut down the write log and closed the chunk
+store; `final_commit_ok` keeps the result of that commit), the scan shows no write
 log, and the head is the temp ref at the final commit, `finish_temp` writes one
 switch `RootUpdate` with `write_switch_segment`. Its owner is the default
 branch, and its registry checkpoint leaves the temp ref out. It does not use
@@ -131,8 +132,12 @@ other cases the temp ref stays, and the next mount replays its log onto it and
 commits. Then the sweep of the next writable mount start gives it an end time.
 The mount process prints `temp branch <id> removed; final commit <hash>` (one JSON
 line with `--json`). The tests in `temp_branch_tests.rs` are
-`temp_mount_cleans_up`, `a_temp_mount_with_no_write_cleans_up` and
-`a_temp_mount_that_did_not_shut_down_keeps_its_ref`.
+`temp_mount_cleans_up`, `a_temp_mount_with_no_write_cleans_up`,
+`a_temp_mount_that_did_not_shut_down_keeps_its_ref` and
+`a_failed_final_commit_keeps_the_temp_ref`. The last one shows why the shutdown
+flag alone is not enough: under `no-wal` a failed final commit leaves no write
+log, and the head is still the temp ref at its last commit that worked, so the
+scan and the head check pass.
 
 ## Replay
 

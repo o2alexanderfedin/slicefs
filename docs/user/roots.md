@@ -294,15 +294,20 @@ file, or the final commit is lost.
 
 When the file system of the mount did not end cleanly, the mount keeps the temp
 ref. This occurs when the FUSE session ends with no final commit (for example,
-when the mount itself fails), or when a step of the removal fails. The mount
-then prints this note on stderr in place of the line on stdout:
+when the mount itself fails), when the final commit fails (for example, when
+the disk is full), or when a step of the removal fails. The mount then prints
+this note on stderr in place of the line on stdout:
 
 ```
 note: temporary branch <id> was kept: <cause>; the next mount replays a write log that it left; the next writable mount gives the branch an end time 24 h after its start; keep the branch with: slicefs root set <store> <id> kind branch
 ```
 
 `<cause>` tells why. For example, it is `the mount did not end cleanly` when
-the file system did not shut down. A crash (`kill -9`, a power loss, a second
+the file system did not shut down, and `the final commit failed` when the file
+system shut down but its last commit failed. In the second case, the head does
+not hold the last writes of the mount. With `--wal-strategy no-wal`, and with
+`flush-on-fsync` or `periodic` when the log buffer was not written out, these
+writes are lost. The process still exits with status 0. A crash (`kill -9`, a power loss, a second
 signal, or an abort of the mount process) keeps the temp ref too, with no note.
 
 A kept temp ref stays the owner of the head. The next mount replays its write
