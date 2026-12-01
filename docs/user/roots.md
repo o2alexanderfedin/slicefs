@@ -340,7 +340,7 @@ at all mounts as before.
 
 A pin is a ref of kind `pin`. It points at one commit and has no parent. A GC
 keeps all objects of the commit of a pin: the tree, the files and the chunks.
-Use a pin to keep an old state after a branch moved on. `pin rm` removes the
+Use a pin to keep an old state after a branch got new commits. `pin rm` removes the
 pin. The next GC then frees the objects that no other ref holds.
 
 A pin can have a name and an end time (`--ttl`). All other properties follow
@@ -393,7 +393,7 @@ large one.
 
 With a hash, the command first reads the object as a commit. If the object is
 not a commit, or is not in the store, the command stops. Then, if the head of
-the store or a ref has the hash as its target, the pin is made at once. If not,
+the store or a ref has the hash as its target, the command makes the pin with no more checks. If not,
 the command checks that the commit is whole: it reads every tree node,
 manifest and content object of the commit, and every chunk. This reads the
 full state of the commit, so it takes more time on a large store. The pin is
@@ -407,7 +407,7 @@ prints `{"error": "<message>"}` on stderr. The exit code is 1.
 
 | Case | Message |
 |---|---|
-| The hash is not 66 hex digits | `<text> is not a commit hash: a commit hash is 66 hex digits; `slicefs root log --json` shows full hashes, or use --ref` |
+| The hash is not 66 hex digits | ``<text> is not a commit hash: a commit hash is 66 hex digits; `slicefs root log --json` shows full hashes, or use --ref`` |
 | A bad name | `the name <name> is refused: <rule>` (the rules are in the section on `root create`) |
 | A bad TTL | `the TTL <text> is refused: <reason>` (see below) |
 | The ref is not found, is ambiguous or is too short | The messages in the section on the `<ref>` argument |
