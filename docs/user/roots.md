@@ -1004,9 +1004,12 @@ the mount has no ref; give the ref: slicefs root commit <store> <ref>
 
 The commit of the request waits for at most three commits: the commit that
 the start of a GC makes, one other commit (for example of the commit timer),
-and its own commit. Each ref change of the request (a removal of the expiry
-pass, the tag of `--snapshot`) also waits for at most one commit that runs at
-that time, and one sync of the write log. The request does not wait for the rest of a GC.
+and its own commit. While the request runs, the mount makes no other commit:
+the commit timer and the start of a GC wait for the end of the request. So
+the tag of `--snapshot` is at the commit that the command prints, also while
+a GC runs. Each ref change of the request (a removal of the expiry pass, the
+tag of `--snapshot`) waits for one sync of the write log. The request does
+not wait for the rest of a GC.
 
 ### `--snapshot`
 
@@ -1384,6 +1387,12 @@ for the requests before it. The server and the command look for files every
   --snapshot`) waits for at most one commit and one sync of its record.
   The expiry pass of the command (see "Expiry") adds one such wait for each
   ended ref that it removes.
+- `root commit`, `root clone` and `pin add --ref` stop the commits of the
+  mount from the read of a commit to the write of the ref at that commit:
+  the commit timer and the start of a GC wait for the end of the request.
+  So the clone, the pin and the tag of `--snapshot` are at the commit that
+  the command read, and the mount does not read the state of that commit
+  to write them, also while a GC runs.
 - `pin add <commit>` of a hash that no ref names reads every object of the
   state of that commit before it writes the pin, with no lock held. On a
   large state this takes a long time. It reads that state one time, or two

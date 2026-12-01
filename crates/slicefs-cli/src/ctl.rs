@@ -294,6 +294,9 @@ fn handle(fs: &SliceFsFilesystem, store: &Path, node_id: [u8; 16], op: Op) -> (R
         }
         Op::Clone { source, name, kind } => {
             let mut notes = Vec::new();
+            // The head lock from the read of the source to the write of the
+            // clone (review WR-02): the source can be the mounted ref.
+            let _head = fs.hold_head();
             let r = change(
                 fs,
                 store,
@@ -327,6 +330,10 @@ fn handle(fs: &SliceFsFilesystem, store: &Path, node_id: [u8; 16], op: Op) -> (R
         }
         Op::PinAdd { hash, from_ref, name, ttl } => {
             let mut notes = Vec::new();
+            // `--ref`: the head lock from the read of the target to the
+            // write of the pin (review WR-02). A hash can need a verify of
+            // its whole state, so it runs with no head lock.
+            let _head = from_ref.is_some().then(|| fs.hold_head());
             let r = change(
                 fs,
                 store,
@@ -388,6 +395,7 @@ fn change<D, T>(
     if !report.removed.is_empty() {
         decided = decide_now()?;
     }
+    fs.run_request_hook();
     act(fs.meta(), decided)
 }
 
@@ -426,6 +434,10 @@ pub(crate) fn read_only_refusal(fs: &SliceFsFilesystem, store: &Path) -> Box<dyn
 ///    sync. Another ref, or a read-only mount: the target, no write;
 /// 7. `snapshot`: the tag at the commit of step 6, in the same request
 ///    (research F5).
+///
+/// The request holds the head lock (`SliceFsFilesystem::hold_head`) from
+/// its start to its end, so the commit of step 6 is still the head or the
+/// target of the ref at step 7, and the tag needs no verify of the state.
 fn commit(
     fs: &SliceFsFilesystem,
     store: &Path,
@@ -435,6 +447,10 @@ fn commit(
     name: Option<&str>,
     notes: &mut Vec<String>,
 ) -> Result<Reply, Box<dyn Error>> {
+    // The head lock for the whole request (review WR-02): no other commit
+    // moves the head between the commit (or the read of the target) and the
+    // tag of `--snapshot`.
+    let head = fs.hold_head();
     crate::roots::check_commit_args(message.as_deref(), name)?;
     let message = message.filter(|m| !m.is_empty());
     let owner = fs.meta().owner();
@@ -461,14 +477,19 @@ fn commit(
         Ok(fs.meta().registry().get(&id).ok_or_else(|| crate::roots::ended_text(&id))?.target)
     };
     let (commit, new) = if id == owner && writable && (fs.meta().has_uncommitted_changes() || fs.has_open_writes()) {
-        match commit_timer::commit_now(fs, &fs.commit_gate(), message).map_err(|e| format!("commit failed: {e}"))? {
+        match commit_timer::commit_now(fs, &fs.commit_gate(), message, &head).map_err(|e| format!("commit failed: {e}"))? {
             None => return Err(ENDING.into()),
             Some(o) => (o.commit, o.new),
         }
     } else {
         (target()?, false)
     };
-    let tag = if snapshot { Some(crate::roots::snapshot_tag(fs.meta(), commit, name, now)?.to_string()) } else { None };
+    let tag = if snapshot {
+        fs.run_request_hook();
+        Some(crate::roots::snapshot_tag(fs.meta(), commit, name, now)?.to_string())
+    } else {
+        None
+    };
     Ok(Reply::Committed { r#ref: id.to_string(), commit: commit.to_hex(), new, tag })
 }
 

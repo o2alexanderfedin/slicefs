@@ -196,12 +196,18 @@ pub mod raw {
 /// ascending rank. Rules, checked in debug builds:
 ///
 /// - A lower rank than the lock last taken panics.
-/// - The same rank panics for `Gate`, `Rename` and `Cell` (one at a time).
+/// - The same rank panics for `Head`, `Gate`, `Rename` and `Cell` (one at a
+///   time).
 /// - The same rank for `Stripe` needs a strictly greater key (stripes in
 ///   ascending order).
 /// - The same rank may nest for `Short` and `Store`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rank {
+    /// The head lock of a mount (`SliceFsFilesystem::hold_head` in
+    /// slicefs-cli): a commit that moves the head holds it to its end, and
+    /// the request thread holds it from the read of a target of the mounted
+    /// ref to the write of a ref at that target. It comes before the gate.
+    Head = 0,
     /// The commit gate (std, modelled through [`rank::enter`]).
     Gate = 1,
     /// The cross-directory rename mutex, and the commit lock of the metadata
@@ -246,7 +252,7 @@ mod track {
                     rank < top
                 } else {
                     match rank {
-                        Rank::Gate | Rank::Rename | Rank::Cell => true,
+                        Rank::Head | Rank::Gate | Rank::Rename | Rank::Cell => true,
                         Rank::Stripe => key <= top_key,
                         Rank::Short | Rank::Store => false,
                     }
@@ -800,6 +806,30 @@ mod tests {
         *pair.0.lock() = true;
         pair.1.notify_all();
         assert_eq!(t.join().unwrap(), [(Rank::Short, 0)]);
+    }
+
+    #[test]
+    fn head_then_gate_passes() {
+        let h = Mutex::new(Rank::Head, ());
+        let _h = h.lock();
+        let _gate = rank::enter(Rank::Gate);
+        assert_eq!(rank::held(), [(Rank::Head, 0), (Rank::Gate, 0)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "lock rank violation: Head/0 taken while holding Gate/0")]
+    fn gate_then_head_panics() {
+        let h = Mutex::new(Rank::Head, ());
+        let _gate = rank::enter(Rank::Gate);
+        let _h = h.lock();
+    }
+
+    #[test]
+    #[should_panic(expected = "lock rank violation: Head/0 taken while holding Head/0")]
+    fn head_twice_panics() {
+        let (a, b) = (Mutex::new(Rank::Head, ()), Mutex::new(Rank::Head, ()));
+        let _a = a.lock();
+        let _b = b.lock();
     }
 
     #[test]

@@ -903,6 +903,49 @@ fn create_during_a_parked_gc(in_sweep: bool) {
     unmount(started);
 }
 
+/// Review WR-02: the head lock is not held for the mark of a GC. While a GC
+/// of the mount is parked in its mark, `root commit --snapshot` (with a
+/// change), `root clone` and `pin add --ref` of the mounted ref return
+/// within [`GC_DEADLINE`] and work, and the GC still runs after them. The
+/// GC is released on every path and joined; then the commit timer commits.
+#[test]
+fn head_requests_return_during_a_gc_parked_in_the_mark() {
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+    write_file(&started.fs, "change.txt", b"change");
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let park = Park { parked: std::sync::Mutex::new(parked_tx), go: std::sync::Mutex::new(go_rx), once: false.into() };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let fs = &started.fs;
+    let (runs, gc) = std::thread::scope(|s| {
+        let gc = s.spawn(|| fs.gc_online_paced(false, &stop, &park, &chunk_store::NoPacer));
+        let go = go_tx;
+        parked_rx.recv_timeout(Duration::from_secs(5)).expect("the GC parked");
+        let mut runs = Vec::new();
+        for (tag, group, sub, extra) in [
+            ("snap-gc", "root", "commit", &["--snapshot"][..]),
+            ("clone-gc", "root", "clone", &["main", "--name", "c"][..]),
+            ("pin-gc", "pin", "add", &["--ref", "main"][..]),
+        ] {
+            let mut args: Vec<&OsStr> = vec![OsStr::new(group), OsStr::new(sub), store.as_os_str()];
+            args.extend(extra.iter().map(OsStr::new));
+            let (child, out, err) = spawn(dir.path(), tag, &args);
+            runs.push(wait(child, &out, &err, GC_DEADLINE));
+            assert!(fs.content().gc_state().active, "the GC still runs after {tag}");
+        }
+        drop(go);
+        (runs, gc.join().expect("the GC thread"))
+    });
+    for run in &runs {
+        assert_eq!(run.code, Some(0), "the command failed: {}", run.stderr);
+    }
+    assert!(gc.expect("the GC works").is_some(), "the GC was not stopped");
+    write_file(&started.fs, "after.txt", b"after");
+    slicefs_cli::commit_timer::timed_commit(&started.fs, &started.fs.commit_gate()).expect("a timer commit after the GC");
+    unmount(started);
+}
+
 /// SC3, F1: `root create` during a GC parked in its mark.
 #[test]
 fn create_during_a_gc_parked_in_the_mark() {
@@ -1412,4 +1455,104 @@ fn every_command_returns_while_a_gc_is_parked_in_the_mark() {
 #[test]
 fn every_command_returns_while_a_gc_is_parked_in_the_sweep() {
     matrix(Phase::Sweep);
+}
+
+// ── A commit between the read of a target and the write of a ref (WR-02) ────
+
+/// The result of [`with_a_commit_in_the_gap`].
+struct Gap {
+    run: Run,
+    /// The target of `main` before the request.
+    before: slicefs_traits::key::ObjectKey,
+    started: Started,
+    _dir: TempDir,
+    main: RefId,
+}
+
+/// Run `slicefs <group> <sub> <store> <extra...>` on a mount with a change.
+/// The request reads a target of the mounted ref, then writes a ref at it.
+/// Between the two, the request hook starts a commit of the commit timer
+/// (with one more change) on another thread and waits for it for up to
+/// 500 ms. The command must work, and its ref must go in with no verify of
+/// the state: no commit moves the head between the read and the write.
+fn with_a_commit_in_the_gap(tag: &str, group: &str, sub: &str, extra: &[&str]) -> Gap {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    let (dir, store, main) = seeded();
+    let started = mount(&store);
+    write_file(&started.fs, "first.txt", b"first");
+    let verifies = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&verifies);
+    started.fs.meta().test_set_ref_verify_hook(Some(Arc::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    })));
+    let committer: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&committer);
+    let weak = Arc::downgrade(&started.fs);
+    started.fs.test_set_request_hook(Some(Arc::new(move || {
+        let mut slot = slot.lock().unwrap();
+        if slot.is_some() {
+            return;
+        }
+        let fs = weak.upgrade().expect("the mount lives");
+        let (tx, rx) = std::sync::mpsc::channel();
+        *slot = Some(std::thread::spawn(move || {
+            write_file(&fs, "later.txt", b"later");
+            slicefs_cli::commit_timer::timed_commit(&fs, &fs.commit_gate()).expect("the timer commit");
+            let _ = tx.send(());
+        }));
+        // With no head lock, the commit ends in this wait.
+        let _ = rx.recv_timeout(Duration::from_millis(500));
+    })));
+    let before = started.fs.meta().registry().get(&main).unwrap().target;
+    let run = command(dir.path(), tag, false, group, sub, &store, extra);
+    let h = committer.lock().unwrap().take().expect("the request hook ran");
+    h.join().unwrap();
+    started.fs.test_set_request_hook(None);
+    started.fs.meta().test_set_ref_verify_hook(None);
+    assert_eq!(run.code, Some(0), "the command failed: {}", run.stderr);
+    assert_eq!(verifies.load(Ordering::SeqCst), 0, "the ref went in with no verify of the state");
+    assert_ne!(started.fs.meta().registry().get(&main).unwrap().target, before, "the timer commit ran after the request");
+    Gap { run, before, started, _dir: dir, main }
+}
+
+/// The target of the ref `id` in the registry of the mount of `gap`.
+fn gap_target(gap: &Gap, id: &RefId) -> slicefs_traits::key::ObjectKey {
+    gap.started.fs.meta().registry().get(id).unwrap_or_else(|| panic!("ref {id}")).target
+}
+
+/// Review WR-02: `root commit --snapshot` on a mount. The tag is at the
+/// printed commit, also when the commit timer wants to commit right after
+/// the commit of the request.
+#[test]
+fn snapshot_tags_its_commit_with_a_timer_commit_in_the_gap() {
+    let gap = with_a_commit_in_the_gap("snap", "root", "commit", &["--snapshot"]);
+    let mut lines = gap.run.stdout.lines();
+    let commit = lines.next().expect("the commit line");
+    let tag = RefId::parse(lines.next().expect("the tag line")).expect("a tag ID");
+    assert_eq!(gap_target(&gap, &tag).to_hex(), commit, "the tag is at the printed commit");
+    assert_ne!(commit, gap.before.to_hex(), "the request made a new commit");
+    crash(gap.started);
+}
+
+/// Review WR-02: `root clone` of the mounted ref takes the target that it
+/// read, with a timer commit in the gap.
+#[test]
+fn clone_of_the_mounted_ref_with_a_timer_commit_in_the_gap() {
+    let main = "main";
+    let gap = with_a_commit_in_the_gap("clone", "root", "clone", &[main, "--name", "c"]);
+    let id = printed_id(&gap.run);
+    assert_eq!(gap_target(&gap, &id), gap.before, "the clone is at the target that the request read");
+    let _ = gap.main;
+    crash(gap.started);
+}
+
+/// Review WR-02: `pin add --ref` of the mounted ref takes the target that
+/// it read, with a timer commit in the gap.
+#[test]
+fn pin_of_the_mounted_ref_with_a_timer_commit_in_the_gap() {
+    let gap = with_a_commit_in_the_gap("pin", "pin", "add", &["--ref", "main"]);
+    let id = printed_id(&gap.run);
+    assert_eq!(gap_target(&gap, &id), gap.before, "the pin is at the target that the request read");
+    crash(gap.started);
 }

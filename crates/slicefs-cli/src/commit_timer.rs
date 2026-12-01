@@ -14,12 +14,19 @@
 //! (the metadata nodes, O(files), about 1.3 s at 78k files; the syncs; the
 //! root record) runs after the gate is released, so FUSE requests wait only
 //! for the cut.
+//!
+//! Each commit here also holds the head lock of the file system
+//! (`SliceFsFilesystem::hold_head`) from before the gate to its end. The
+//! request thread of the mount holds that lock from the read of a target of
+//! the mounted ref to the write of a ref at that target, so no commit of the
+//! timer moves the head between the two (review WR-02 of Phase 35).
 
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use chunk_store::sync::raw::RwLock;
+use chunk_store::sync::MutexGuard;
 
 use crate::filesystem::SliceFsFilesystem;
 use crate::stop::StopSignal;
@@ -43,9 +50,10 @@ pub struct CommitTimes {
 }
 
 /// One timed commit: a clean cut of the open files (#20) under the exclusive
-/// gate, then the rest of the commit.
+/// gate, then the rest of the commit, with the head lock held.
 pub fn timed_commit(fs: &SliceFsFilesystem, gate: &RwLock<()>) -> Result<CommitTimes, MetaError> {
-    Ok(commit(fs, gate, false, None)?.expect("a commit that does not check the shutdown always runs").0)
+    let head = fs.hold_head();
+    Ok(commit(fs, gate, false, None, &head)?.expect("a commit that does not check the shutdown always runs").0)
 }
 
 /// The commit of the timer: `timed_commit` that does no commit and returns
@@ -55,7 +63,8 @@ pub fn timed_commit(fs: &SliceFsFilesystem, gate: &RwLock<()>) -> Result<CommitT
 /// work held it shared gets the gate only after that work, when the write
 /// log is shut down and the active pack is sealed.
 pub fn commit_unless_shut_down(fs: &SliceFsFilesystem, gate: &RwLock<()>) -> Result<Option<CommitTimes>, MetaError> {
-    Ok(commit(fs, gate, true, None)?.map(|(t, _)| t))
+    let head = fs.hold_head();
+    Ok(commit(fs, gate, true, None, &head)?.map(|(t, _)| t))
 }
 
 /// The commit of `root commit` on a mounted store (ROOT-06): the commit of
@@ -64,13 +73,27 @@ pub fn commit_unless_shut_down(fs: &SliceFsFilesystem, gate: &RwLock<()>) -> Res
 /// commit when the file system is shut down (checked before and after the
 /// gate), so no commit comes after the final commit of the unmount. It
 /// returns after the objects, the root record and the registry are synced.
-pub fn commit_now(fs: &SliceFsFilesystem, gate: &RwLock<()>, message: Option<String>) -> Result<Option<CommitOutcome>, MetaError> {
-    Ok(commit(fs, gate, true, message)?.map(|(_, o)| o))
+/// The caller holds the head lock `head` (`SliceFsFilesystem::hold_head`),
+/// and can keep it after the commit, up to the tag of `--snapshot`.
+pub fn commit_now(
+    fs: &SliceFsFilesystem,
+    gate: &RwLock<()>,
+    message: Option<String>,
+    head: &MutexGuard<'_, ()>,
+) -> Result<Option<CommitOutcome>, MetaError> {
+    Ok(commit(fs, gate, true, message, head)?.map(|(_, o)| o))
 }
 
 /// `timed_commit` with `message`; with `check_shutdown`, `Ok(None)` and no
 /// commit when the file system is shut down (see `commit_unless_shut_down`).
-fn commit(fs: &SliceFsFilesystem, gate: &RwLock<()>, check_shutdown: bool, message: Option<String>) -> Result<Option<(CommitTimes, CommitOutcome)>, MetaError> {
+/// `_head` is the head lock, which the caller holds.
+fn commit(
+    fs: &SliceFsFilesystem,
+    gate: &RwLock<()>,
+    check_shutdown: bool,
+    message: Option<String>,
+    _head: &MutexGuard<'_, ()>,
+) -> Result<Option<(CommitTimes, CommitOutcome)>, MetaError> {
     if check_shutdown && fs.is_shut_down() {
         return Ok(None);
     }
@@ -229,7 +252,7 @@ mod tests {
         assert!(fs.shutdown(), "the destroy commit succeeded");
         let (root, head) = (fs.meta().current_root(), fs.meta().head_commit());
         fs.test_create(1, "late", 0o100_644, 0o022, 0, 0).unwrap();
-        let r = commit_now(&fs, &fs.commit_gate(), Some("m".to_string()));
+        let r = commit_now(&fs, &fs.commit_gate(), Some("m".to_string()), &fs.hold_head());
         assert!(matches!(r, Ok(None)), "no commit after shutdown: {:?}", r.map(|o| o.map(|o| o.commit)));
         assert_eq!((fs.meta().current_root(), fs.meta().head_commit()), (root, head), "the head does not move");
     }
