@@ -22,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use metadata::commit::{read_commit, Commit, CommitError, MAX_MESSAGE};
 use metadata::registry::{validate_name, RefEntry, RefId, RefKind, Registry, MAX_PROP_KEY, MAX_PROP_VALUE, PROP_DEFAULT, PROP_EXPIRES};
 use metadata::segment::{scan_store, SegmentError, StoreState};
-use metadata::store::{DictMetadataStore, RefsInit};
+use metadata::store::{DictMetadataStore, RefChangeError, RefsInit};
 use metadata::store_io::{to_id, NodeReader, StoreIo};
 use metadata::wal::{create_wal, WalConfig};
 use serde::{Deserialize, Serialize};
@@ -549,6 +549,14 @@ pub(crate) fn decide_create(view: &View, name: Option<&str>) -> Result<Now, Box<
 /// empty tree (the root directory only, no parent), then one synced `RefPut`
 /// of a branch at it.
 ///
+/// The publish is `put_ref_fresh` with the GC state `s0` that is read before
+/// the first put of the commit (research F1): so the command works during a
+/// GC. When a GC began after `s0` (`GcRunning` or `GcChangedDuringVerify`),
+/// nothing is written, and the command makes the commit again once, with a
+/// new `s0` and a new scratch store, so that each object is put again (a
+/// new write or a dedup hit). The error of the second try is the error of
+/// the command.
+///
 /// The commit is made on a scratch store with its own `StoreIo` over the
 /// chunk store of `ctx.meta` (research F14). A `StoreIo` keeps the first put
 /// error of its users, and the next commit on it takes that error. On the
@@ -562,15 +570,26 @@ pub(crate) fn act_create(ctx: &Ctx, name: Option<&str>, now: Now) -> Result<Crea
         let io = ctx.meta.io().lock().unwrap();
         (Arc::clone(io.store()), io.tree_config().salt().copied())
     };
-    let io = Arc::new(Mutex::new(StoreIo::new(ctx.store, cs).with_tree_salt(salt)));
-    let scratch = DictMetadataStore::new(io);
-    scratch.attach_refs(RefsInit { owner: RefId::NIL, node_id: ctx.node_id, head: None, registry: Registry::new() });
-    MetadataStore::commit(&scratch)?;
-    let target = scratch.head_commit().ok_or("the commit of the empty tree wrote no commit object")?;
     let id = RefId::new_v7(now.ms, content::random_bytes::<10>()?);
-    let props = name.iter().map(|n| ("name".to_owned(), (*n).to_owned())).collect();
-    ctx.meta.put_ref(RefEntry { id, kind: RefKind::Branch, target, created_at: now.secs, parent: None, props })?;
-    Ok(Created { id: id.to_string(), target: target.to_hex() })
+    let props: std::collections::BTreeMap<String, String> = name.iter().map(|n| ("name".to_owned(), (*n).to_owned())).collect();
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        // Before the first put: `DictMetadataStore::new` puts the nodes of
+        // the empty root.
+        let s0 = cs.gc_state();
+        let io = Arc::new(Mutex::new(StoreIo::new(ctx.store, Arc::clone(&cs)).with_tree_salt(salt)));
+        let scratch = DictMetadataStore::new(io);
+        scratch.attach_refs(RefsInit { owner: RefId::NIL, node_id: ctx.node_id, head: None, registry: Registry::new() });
+        MetadataStore::commit(&scratch)?;
+        let target = scratch.head_commit().ok_or("the commit of the empty tree wrote no commit object")?;
+        let entry = RefEntry { id, kind: RefKind::Branch, target, created_at: now.secs, parent: None, props: props.clone() };
+        match ctx.meta.put_ref_fresh(entry, s0) {
+            Ok(()) => return Ok(Created { id: id.to_string(), target: target.to_hex() }),
+            Err(RefChangeError::GcRunning { .. } | RefChangeError::GcChangedDuringVerify { .. }) if tries == 1 => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// ROOT-01: make a branch at a new commit of an empty tree and print its ID

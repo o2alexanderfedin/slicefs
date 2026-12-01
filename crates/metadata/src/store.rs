@@ -370,8 +370,9 @@ pub struct DictMetadataStore {
     refs: sync::Mutex<RefState>,
     /// Test clock for the commit time, in Unix seconds (0: system time).
     clock_override: AtomicU64,
-    /// Test hook of a raw-hash `put_ref`, between the closure verify and the
-    /// publish (`test_set_ref_verify_hook`). A leaf lock: the hook is cloned
+    /// Test hook of a raw-hash `put_ref` (between the closure verify and the
+    /// publish) and of `put_ref_fresh` (before the publish)
+    /// (`test_set_ref_verify_hook`). A leaf lock: the hook is cloned
     /// out and called with no lock held.
     ref_verify_hook: sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -1629,31 +1630,10 @@ impl DictMetadataStore {
         loop {
             {
                 let _serial = self.commit_lock.lock();
-                let named;
-                {
-                    let r = self.refs.lock();
-                    named = r.head.map(|(c, _)| c) == Some(entry.target) || r.registry.iter().any(|e| e.target == entry.target);
-                    if r.owner != RefId::NIL && entry.id == r.owner && r.head.map(|(c, _)| c) != Some(entry.target) {
-                        return Err(RefChangeError::OwnerRef(entry.id));
-                    }
-                    // Every root record carries the whole checkpoint: it must stay
-                    // under the record limit (review WR-04).
-                    let old = r.registry.get(&entry.id);
-                    if old.is_none() && r.registry.len() >= MAX_REFS {
-                        return Err(RefChangeError::TooManyRefs { max: MAX_REFS });
-                    }
-                    let len = r.registry.checkpoint_len() - old.map_or(0, |e| 4 + e.encoded_len()) + 4 + entry.encoded_len();
-                    if len > MAX_CHECKPOINT_BYTES {
-                        return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES });
-                    }
-                }
+                let named = self.put_checks(&entry)?;
                 // `refs` is released: the state probe takes the chunk-store lock.
                 if named || verified.is_some_and(|s0| self.cs.gc_state() == s0) {
-                    self.log_registry_change(&record)?;
-                    let mut r = self.refs.lock();
-                    r.registry.apply_put(entry);
-                    r.epoch += 1;
-                    return Ok(());
+                    return self.publish_put(&record, entry);
                 }
             }
             if verifies == 2 {
@@ -1681,6 +1661,91 @@ impl DictMetadataStore {
             verified = Some(s0);
             verifies += 1;
         }
+    }
+
+    /// Put a ref whose target is a commit that the caller made just now,
+    /// durable before this returns (as `put_ref`): the fresh-target form of
+    /// protocol C (research F1, phase 35), for `root create` during a GC.
+    ///
+    /// Precondition: every object that `entry.target` reaches was put (a new
+    /// write or a dedup hit) after the caller read `s0` with
+    /// `ChunkStore::gc_state`. So there is no verify walk.
+    ///
+    /// Under `commit_lock`, the ref is published when its target is the head
+    /// or the target of a ref (as `put_ref`), or when `gc_state()` still
+    /// equals `s0`. This is safe:
+    /// - A GC ran at `s0`, and it is the same run now (`begun` did not
+    ///   change). Each object of the target was put after the `gc_begin*` of
+    ///   that run, and a put (also a dedup hit) goes to its touched set, so
+    ///   its sweep keeps the object. The next GC sees the ref (below).
+    /// - No GC ran at `s0`, and none began. A later `gc_begin*` comes after
+    ///   this check, and the `commit_cut` of that GC waits for
+    ///   `commit_lock`; its capture of the registry then has the ref.
+    /// - A partitioned GC calls `gc_begin` once for each part, so a part
+    ///   that begins after `s0` changes `begun`, and the publish is refused.
+    ///
+    /// Else nothing changes, and the error is `GcRunning` when a GC runs now,
+    /// `GcChangedDuringVerify` when none runs: the caller makes the commit
+    /// again with a new `s0`. The other refusals are those of `put_ref`. The
+    /// verify hook (`test_set_ref_verify_hook`) runs once, with no lock held,
+    /// before `commit_lock`.
+    pub fn put_ref_fresh(&self, entry: RefEntry, s0: chunk_store::GcState) -> Result<(), RefChangeError> {
+        entry.validate().map_err(|e| MetaError::Corrupted(format!("registry change refused: {e}")))?;
+        let name = entry.props.get("name").cloned();
+        read_commit(&mut self.reader(), &entry.target).map_err(|e| RefChangeError::NotACommit {
+            id: entry.id,
+            name: name.clone(),
+            target: entry.target,
+            reason: e.to_string(),
+        })?;
+        let record = WalEntry::RefPut(entry.encode());
+        let hook = self.ref_verify_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        let _serial = self.commit_lock.lock();
+        let named = self.put_checks(&entry)?;
+        // `refs` is released: the state probe takes the chunk-store lock.
+        let now = self.cs.gc_state();
+        if named || now == s0 {
+            return self.publish_put(&record, entry);
+        }
+        if now.active {
+            return Err(RefChangeError::GcRunning { id: entry.id, name, target: entry.target });
+        }
+        Err(RefChangeError::GcChangedDuringVerify { id: entry.id, name, target: entry.target })
+    }
+
+    /// The checks of a put of `entry`, with `commit_lock` held: the owner
+    /// ref, the ref count and the checkpoint size. Returns true when the
+    /// head or a ref names the target.
+    fn put_checks(&self, entry: &RefEntry) -> Result<bool, RefChangeError> {
+        let r = self.refs.lock();
+        let named = r.head.map(|(c, _)| c) == Some(entry.target) || r.registry.iter().any(|e| e.target == entry.target);
+        if r.owner != RefId::NIL && entry.id == r.owner && r.head.map(|(c, _)| c) != Some(entry.target) {
+            return Err(RefChangeError::OwnerRef(entry.id));
+        }
+        // Every root record carries the whole checkpoint: it must stay
+        // under the record limit (review WR-04).
+        let old = r.registry.get(&entry.id);
+        if old.is_none() && r.registry.len() >= MAX_REFS {
+            return Err(RefChangeError::TooManyRefs { max: MAX_REFS });
+        }
+        let len = r.registry.checkpoint_len() - old.map_or(0, |e| 4 + e.encoded_len()) + 4 + entry.encoded_len();
+        if len > MAX_CHECKPOINT_BYTES {
+            return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES });
+        }
+        Ok(named)
+    }
+
+    /// Write the `RefPut` `record` of `entry` and apply it, with
+    /// `commit_lock` held and `refs` released.
+    fn publish_put(&self, record: &WalEntry, entry: RefEntry) -> Result<(), RefChangeError> {
+        self.log_registry_change(record)?;
+        let mut r = self.refs.lock();
+        r.registry.apply_put(entry);
+        r.epoch += 1;
+        Ok(())
     }
 
     /// Change the ref `id` with `f`, durable before this returns (one synced
@@ -1859,7 +1924,8 @@ impl DictMetadataStore {
     }
 
     /// Run `f` in a raw-hash `put_ref` after the closure verify and before
-    /// `commit_lock` is taken for the publish; `None` removes it. A GC run
+    /// `commit_lock` is taken for the publish, and in `put_ref_fresh` before
+    /// `commit_lock`; `None` removes it. A GC run
     /// inside it takes `commit_lock` through a commit, which is not
     /// re-entrant, so the hook must run with no lock held. It runs once per
     /// verify (so twice when the recheck sees a GC that began).

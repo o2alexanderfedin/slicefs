@@ -739,3 +739,205 @@ fn create_on_a_tag_mount_is_refused() {
     assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
     unmount(started);
 }
+
+// ── root create during a GC (35-06, research F1) ──────────────────────────────
+
+/// How long a create during a GC may run (CONTEXT [Server thread]: no
+/// request waits for a whole GC).
+const GC_DEADLINE: Duration = Duration::from_secs(10);
+
+/// A GC pacer that parks its GC at the first safe point: it signals
+/// `parked`, then waits for `go` (or for the drop of its sender).
+struct Park {
+    parked: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    once: std::sync::atomic::AtomicBool,
+}
+
+impl chunk_store::GcPacer for Park {
+    fn at_safe_point(&self) {
+        if !self.once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = self.parked.lock().unwrap().send(());
+            let _ = self.go.lock().unwrap().recv();
+        }
+    }
+}
+
+/// The objects of the commit of the ref `id` in the registry of the mount:
+/// the tree nodes (one object each), and the values (the commit object, the
+/// root record and the values it refers to).
+struct Objects {
+    nodes: Vec<slicefs_traits::key::ObjectKey>,
+    values: Vec<slicefs_traits::key::ObjectKey>,
+}
+
+/// The [`Objects`] of the ref `id`, read from the chunk store of the mount.
+fn objects_of(started: &Started, id: &RefId) -> Objects {
+    let target = started.fs.meta().registry().get(id).expect("the ref is in the registry").target;
+    let mut io = metadata::store_io::NodeReader(std::sync::Arc::clone(started.fs.content()));
+    let tree = metadata::commit::read_commit(&mut io, &target).unwrap_or_else(|e| panic!("the commit of the ref reads: {e}")).tree;
+    let nodes = metadata::store::tree_nodes(&mut io, &tree).unwrap_or_else(|e| panic!("the tree of the ref reads: {e}"));
+    let mut values = metadata::store::referenced_roots(&mut io, &tree).unwrap_or_else(|e| panic!("the values of the tree read: {e}"));
+    values.extend([target, tree]);
+    Objects { nodes, values }
+}
+
+/// Assert that every node of `objects` reads, and every value of it reads
+/// whole, from the chunk store of the mount.
+fn assert_whole(started: &Started, objects: &Objects, when: &str) {
+    let cs = started.fs.content();
+    for k in &objects.nodes {
+        cs.read(&metadata::store_io::to_id(k)).unwrap_or_else(|e| panic!("{when}: node {k:?}: {e}"));
+    }
+    for k in &objects.values {
+        metadata::store_io::get_value(cs, k).unwrap_or_else(|e| panic!("{when}: value {k:?}: {e}"));
+    }
+}
+
+/// One full online GC of the mount, to the end.
+fn gc_once(started: &Started) {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    started.fs.gc_online_paced(true, &stop, &chunk_store::NoPacer, &chunk_store::NoPacer).unwrap().expect("not stopped");
+}
+
+/// The args of `root create <store> --name <name>`.
+fn create_args<'a>(store: &'a Path, name: &'a str) -> [&'a OsStr; 5] {
+    [OsStr::new("root"), OsStr::new("create"), store.as_os_str(), OsStr::new("--name"), OsStr::new(name)]
+}
+
+/// `root create <store> --name g1` while a GC of the mount is parked in its
+/// mark (`in_sweep` false) or at the start of its sweep. The create returns
+/// within [`GC_DEADLINE`] while the GC still runs, and makes the branch.
+/// The GC is released on every path (the drop of `go` ends the wait of the
+/// pacer) and joined. Every object of the branch reads after that GC and
+/// after the next one, and the branch mounts with an empty root folder.
+fn create_during_a_parked_gc(in_sweep: bool) {
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let park = Park { parked: std::sync::Mutex::new(parked_tx), go: std::sync::Mutex::new(go_rx), once: false.into() };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let fs = &started.fs;
+    let (run, gc) = std::thread::scope(|s| {
+        let gc = s.spawn(|| {
+            let none = chunk_store::NoPacer;
+            if in_sweep {
+                fs.gc_online_paced(false, &stop, &none, &park)
+            } else {
+                fs.gc_online_paced(false, &stop, &park, &none)
+            }
+        });
+        // The GC goes on at the drop of `go`, also when an assert fails.
+        let go = go_tx;
+        parked_rx.recv_timeout(Duration::from_secs(5)).expect("the GC parked");
+        assert!(fs.content().gc_state().active, "a GC runs");
+        let (child, out, err) = spawn(dir.path(), "create-gc", &create_args(&store, "g1"));
+        let run = wait(child, &out, &err, GC_DEADLINE);
+        assert!(fs.content().gc_state().active, "the GC still runs after the create");
+        drop(go);
+        (run, gc.join().expect("the GC thread"))
+    });
+    let g1 = printed_id(&run);
+    assert!(gc.expect("the GC works").is_some(), "the GC was not stopped");
+    let objects = objects_of(&started, &g1);
+    assert_whole(&started, &objects, "after the GC");
+    gc_once(&started);
+    assert_whole(&started, &objects, "after the next GC");
+    unmount(started);
+    let started = mount_ref(&store, "g1");
+    assert_eq!(root_names(&started), Vec::<String>::new(), "the branch has an empty root folder");
+    unmount(started);
+}
+
+/// SC3, F1: `root create` during a GC parked in its mark.
+#[test]
+fn create_during_a_gc_parked_in_the_mark() {
+    create_during_a_parked_gc(false);
+}
+
+/// SC3, F1: `root create` during a GC parked at the start of its sweep.
+#[test]
+fn create_during_a_gc_parked_in_the_sweep() {
+    create_during_a_parked_gc(true);
+}
+
+/// F1, research A1: `root create` between two parts of a partitioned GC.
+/// The part after it takes its roots after the publish (its `commit_cut`
+/// waits for `commit_lock`), so it roots the branch; the objects of the
+/// branch were put before the start of that part, so they are in its packs
+/// (`gc_begin` seals the active pack).
+#[test]
+fn create_between_two_parts_of_a_partitioned_gc() {
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut calls = 0;
+    let mut run = None;
+    let mut before_part = || {
+        if calls == 1 {
+            let (child, out, err) = spawn(dir.path(), "create-gp", &create_args(&store, "gp"));
+            run = Some(wait(child, &out, &err, GC_DEADLINE));
+        }
+        calls += 1;
+    };
+    started.fs.test_gc_partitioned(3, &stop, &mut before_part).unwrap().expect("not stopped");
+    assert_eq!(calls, 3, "one start for each part");
+    let gp = printed_id(&run.expect("the create ran before the second part"));
+    let objects = objects_of(&started, &gp);
+    assert_whole(&started, &objects, "after the partitioned GC");
+    gc_once(&started);
+    assert_whole(&started, &objects, "after the next GC");
+    unmount(started);
+}
+
+/// Set the verify hook of the mount to run `f` on its first call only; the
+/// counter of the calls is returned. The hook holds the file system weakly,
+/// so the mount can end.
+fn hook_once(started: &Started, f: impl Fn(&slicefs_cli::filesystem::SliceFsFilesystem) + Send + Sync + 'static) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&calls);
+    let weak = std::sync::Arc::downgrade(&started.fs);
+    started.fs.meta().test_set_ref_verify_hook(Some(std::sync::Arc::new(move || {
+        if seen.fetch_add(1, Ordering::SeqCst) == 0
+            && let Some(fs) = weak.upgrade()
+        {
+            f(&fs);
+        }
+    })));
+    calls
+}
+
+/// F1: a GC between the puts of the create and its publish refuses the
+/// publish, and the create makes the commit again once. Case 1: a whole GC
+/// (it sweeps the first commit; no GC runs at the publish). Case 2: a GC
+/// that begins and still runs at the publish (`GcRunning`); the second try
+/// is made during it.
+#[test]
+fn create_retries_when_a_gc_runs_between_its_puts_and_its_publish() {
+    use std::sync::atomic::Ordering;
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+
+    let calls = hook_once(&started, |fs| {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        fs.gc_online_paced(true, &stop, &chunk_store::NoPacer, &chunk_store::NoPacer).unwrap().expect("not stopped");
+    });
+    let g3 = printed_id(&client(dir.path(), "create-g3", &create_args(&store, "g3")));
+    gc_once(&started);
+    assert_whole(&started, &objects_of(&started, &g3), "after a GC");
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the create made its commit twice");
+
+    let calls = hook_once(&started, |fs| {
+        fs.content().gc_begin_full().unwrap();
+    });
+    let g4 = printed_id(&client(dir.path(), "create-g4", &create_args(&store, "g4")));
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the create made its commit twice");
+    assert!(started.fs.content().gc_state().active, "the GC of the hook still runs");
+    started.fs.content().gc_abort();
+    started.fs.meta().test_set_ref_verify_hook(None);
+    gc_once(&started);
+    assert_whole(&started, &objects_of(&started, &g4), "after a GC");
+    unmount(started);
+}

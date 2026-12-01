@@ -479,6 +479,24 @@ or stops at that time, the command stops with this message:
 If a crash left a write log that was not replayed, the command keeps the
 log. The next mount replays it, and the new branch is kept.
 
+### root create during a GC
+
+During a GC of the mount the command works. The objects of the new commit
+are written after the GC began, and a GC keeps each object that is written
+while it runs. If a GC begins after these writes and before the record of
+the branch, the command does not write the record; it makes the commit
+again once, then writes the record. If a GC begins again in that second
+try, the command stops with one of these messages, and it writes no record:
+
+```
+registry change refused: ref <id> (<name>): a GC is running and target <66 hex digits> is not the head and no ref names it; retry after the GC
+registry change refused: ref <id> (<name>): the GC state changed during the verify of target <66 hex digits> (a GC began or ran); retry later
+```
+
+The first message comes when a GC runs at the end of the second try, the
+second when no GC runs then. The part `(<name>)` is there only when
+`--name` is given. Run the command again.
+
 ## The `<ref>` argument
 
 `root set`, `root unset`, `root clone`, `root delete`, `root log` and
