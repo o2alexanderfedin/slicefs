@@ -24,7 +24,7 @@ Not in this phase: `root commit` and commands on a mounted store through `ctl/` 
 - Phase 33 review WR-02 (STATE.md): after `root delete --force` of the owner ref, the last `RootUpdate` has owner NIL and its head is named by no ref.
 
 ### Decided autonomously (reversible)
-- [Mount target] Q: "What does `mount` open?" → Selected: "`--root <ref>` (selector rules of Phase 33) opens that ref's target commit and makes it the owner; without `--root`, the default branch; a branch or temp ref mounts writable, a tag or pin mounts read-only (writes give EROFS / the existing read-only error); `--read-only` on a branch still works" — MNT-01.
+- [Mount target] Q: "What does `mount` open?" → Selected: "`--root <ref>` (selector rules of Phase 33) opens that ref's target commit and makes it the owner; without `--root`, the default branch; a branch mounts writable, a tag or pin mounts read-only (writes give EROFS); `mount` has no `--read-only` flag and gets none" — MNT-01.
 - [One mount per store] Q: "Can two refs of one store be mounted at once?" → Selected: "no; the store lock stays exclusive for a writable mount, so a second writable mount of another ref is refused with the existing store-in-use message; #92 lifts this" — scope.
 - [Log owner] Q: "Which ref owns a pending write log?" → Selected: "the owner of the last `RootUpdate` before the log tail (the log after a root belongs to that root's owner); research must confirm that every write-log record follows a `RootUpdate` of the mounted owner and that nothing rotates the log before replay; add an owner field to the cut record only if research finds a gap" — MNT-03, P8.
 - [Replay onto the owner first] Q: "Crash on B, then `mount --root A`?" → Selected: "mount start replays B's tail onto B's tree and commits it (B's target moves), then expiry, then switches to A's tree before the first operation; A is unchanged; a read-only mount of A with a pending log of B refuses with a message to mount B (or A) writable once, because a read-only mount cannot commit" — MNT-03.
@@ -36,6 +36,13 @@ Not in this phase: `root commit` and commands on a mounted store through `ctl/` 
 - [Unmount output] Q: "Where is the final hash printed?" → Selected: "the `slicefs` mount process prints `temp branch <id> removed; final commit <hash>` on stdout at clean unmount; with `--json`, one JSON line" — TMP-01.
 - [`--auto-snapshot`] Already removed (cli test refuses it, D15). Nothing to do.
 - [Tests] Q: "How is MNT-03 proved?" → Selected: "in-process crash tests that leave a write log through the request handlers (as in Phase 33 plan 02), then `mount --root A`; Docker `kill -9` crash rounds with refs come in Phase 36" — test-time budget.
+
+- [Research OQ1] Q: "Tag or pin mount with a pending log?" → Selected: "on a store this binary can write, a tag or pin mount takes the exclusive store lock, runs the same recovery (replay onto the log owner and commit), does not switch the owner, and mounts read-only; it never refuses; the refusal stays only for `ro_compat` stores" — replaces the read-only refusal line above.
+- [Research OQ2] Q: "`mount --root <temp ref>`?" → Selected: "refused, with a hint to promote it first (`root set <store> <ref> kind branch`)".
+- [Research OQ3] Q: "How is a temp ref removed at clean unmount?" → Selected: "one `RootUpdate` whose owner is the default branch and whose checkpoint leaves the temp ref out (not `del_ref`, which refuses the owner); the final hash is printed" — same visible result as CONTEXT.
+- [Research EROFS] Q: "Read-only enforcement?" → Selected: "add an `EROFS` guard to every mutating handler when the mount is read-only, beside the kernel `RO` option; it is also the in-process test of SC1".
+- [Research OQ5] SC4 "reaped at the next mount" follows the locked TTL rule above (replay, then 24 h).
+- [Research switch] The switch to the target ref writes a `RootUpdate{owner=target}` with `write_switch_segment` while the log is empty, before `create_wal`; mount start order: lock, scan, `recover_pending_log`, resolve target, temp or WR-02 rescue ref, switch, loader. The WR-02 rescue never runs on a store with no refs.
 
 ### Claude's Discretion
 - Exact messages, the JSON field names, where the temp logic lives (`mount.rs` vs a new module).
