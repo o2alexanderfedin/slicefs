@@ -5,33 +5,37 @@
 # Usage: crash.sh kill | stop-round R | stop-final | note TEXT... | soak
 #   kill: CRASH_ROUNDS rounds (default 50) from one base seed (CRASH_SEED).
 #   `crash_load plan --base-seed <seed> --round R` gives the seed, the
-#   kill time and the kill kind (time or sight) of round R.
+#   kill time, the kill kind (time or sight) and the wanted command class
+#   (want=) of round R.
 #   The setup also makes the tag t0 of the default branch (offline) and
 #   keeps its target in t0.target.
 #   Each round: load from CRASH_PROCS processes on a live mount and the ref
-#   actor (`crash_load refs`: root create and root delete through the
-#   mount), kill -9 of the daemon at a planned time (kill=time) or, after
-#   that time, on sight of a ctl/*.running file of the store (kill=sight,
-#   half of the rounds; at most 20 s of polls every 10 ms), the stop of the
-#   actor, remount, check every process subtree with crash_load, clean
-#   unmount, the ref check (`crash_load refs-check`: the journal of the
-#   actor against root list, root log of every ref, the tag t0), scrub,
-#   stats, gc. The store and the models carry over from round to round.
+#   actor (`crash_load refs`: root create, root clone, root delete, root
+#   commit, pin add and pin rm through the mount), kill -9 of the daemon at
+#   a planned time (kill=time) or, after that time, on sight of a live
+#   request of the wanted class in ctl/ of the store (kill=sight, half of
+#   the rounds; `crash_load watch` polls every 200 microseconds for at most
+#   20 s), the stop of the actor, a scratch copy of the crashed store,
+#   remount, check every process subtree with crash_load, clean unmount,
+#   the ref check (`crash_load refs-check`: the journal of the actor against
+#   root list, the commits against root log of main in the scratch copy,
+#   root log of every ref, the tag t0), a read-only mount of one tag or pin
+#   of the actor (ro=), scrub, stats, gc. The store and the models carry
+#   over from round to round. A run of 10 or more rounds with no live=yes
+#   round fails (not with CRASH_ONLY).
 #   stop-round R: the stop mode, one container per round. Check round R-1
-#   (or make the fresh store in the first round), then start the load of
-#   round R, write /work/run/round.env and print `LOAD STARTED`. The host
-#   then stops the whole container with `docker kill`.
+#   (or make the fresh store in the first round), then start the load and
+#   the ref actor of round R, write /work/run/round.env and print `LOAD
+#   STARTED`. The host then stops the whole container with `docker kill`.
 #   stop-final: check the last round of the stop mode, then the RESULT line.
 #   note TEXT...: append each TEXT to the run log and copy the log to /out
 #   (no build, no mount). CRASH_KEEP=R also keeps the files of round R.
-#   The checks of both modes are the same functions (check_round). The stop
-#   mode has no ref actor yet; its ref check sees no journal and checks
-#   only root list, root log and the tag t0.
+#   The checks of both modes are the same functions (check_round).
 #   soak (CRSH-03): the same load for SOAK_SECS (default 7200) in cycles of
 #   SOAK_CYCLE_SECS (default 600), on one store. Each cycle: mount, load,
 #   the stop file (each process ends at an operation boundary), the clean
 #   check of every subtree (every journal entry must be there), a clean
-#   unmount, scrub, stats. A sampler reads the daemon VmHWM until the daemon
+#   unmount, scrub, stats (no ref actor). A sampler reads the daemon VmHWM until the daemon
 #   exits; a cycle fails when it is above CRASH_CAP_MIB (default 512, the
 #   cap of verify-phases.sh). No offline gc in the soak.
 #   CRASH_ONLY=R runs round R alone on a fresh store (the seed and the kill
@@ -212,7 +216,7 @@ setup(){
 # of mount.log before the load mount.
 reset_vars(){
   RES=PASS; WHY=; OPS=; FSY=; MAT=; COM=; GCS=; REM=; SCRUB=; STA=; GCR=; MIB=
-  REFS=; LIVE=; KM=
+  REFS=; LIVE=; LIVEOP=; KM=; WANT=; RO=
   LP=(); RP=; RSEED=-; KILL=-; N0=0; RT0=$(date +%s)
 }
 
@@ -223,10 +227,10 @@ load_round(){
   local R=$1 i c pl rs ka
   reset_vars
   # No file of the round before may stay: keep would save it as this round's.
-  rm -rf $W/crashed; rm -f $W/check.out $W/scrub.out $W/stats.out $W/gc.out $W/p*.journal $W/p*.run.out $W/p*.model.out $W/load-ended $W/round.env
-  rm -f $W/refs.journal $W/refs.out $W/refs.model.out $W/refs-check.out
+  rm -rf $W/crashed $W/crashed-check; rm -f $W/check.out $W/scrub.out $W/stats.out $W/gc.out $W/p*.journal $W/p*.run.out $W/p*.model.out $W/load-ended $W/round.env
+  rm -f $W/refs.journal $W/refs.out $W/refs.model.out $W/refs-check.out $W/ro.out
   pl=$(timeout 30 $T plan --base-seed $SEED --round $R --kill-max-ms $KMAX) || { RES=FAIL; WHY="plan"; return 1; }
-  read -r _ rs ka km <<<"$pl"; RSEED=${rs#seed=}; KILL=${ka#kill_after_ms=}; KM=${km#kill=}
+  read -r _ rs ka km wt <<<"$pl"; RSEED=${rs#seed=}; KILL=${ka#kill_after_ms=}; KM=${km#kill=}; WANT=${wt#want=}
   N0=$(wc -l < $W/mount.log)
   mnt $W/mnt $LIM_MOUNT; c=$?; MP=$DPID
   [ $c -eq 0 ] || { [ $c -eq 2 ] && { RES=HANG; WHY=mount; } || { RES=FAIL; WHY="mount: the daemon exited"; }; return 1; }
@@ -235,12 +239,13 @@ load_round(){
     $T run --root $W/mnt/p$i --proc $i --seed $RSEED --journal $W/p$i.journal --model-in $W/p$i.model \
       --rate-kib $RATE ${STOPF:+--stop-file $STOPF} </dev/null >$W/p$i.run.out 2>&1 & LP[i]=$!
   done
-  # The ref actor (kill mode): root create and root delete through the
-  # mount. setsid gives it its own process group, so kill_round can stop it
-  # and any slicefs command that it started.
-  if [ $RM = kill ]; then
+  # The ref actor (kill and stop modes, not the soak): the root and pin
+  # commands through the mount. setsid gives it its own process group, so
+  # kill_round can stop it and any slicefs command that it started. In the
+  # stop mode it ends with the container.
+  if [ $RM != soak ]; then
     setsid $T refs --bin $B --store $W/store --seed $RSEED --round $R --journal $W/refs.journal \
-      --model-in $W/refs.model --daemon-pid $MP </dev/null >$W/refs.out 2>&1 & RP=$!
+      --model-in $W/refs.model --daemon-pid $MP --tag-target "$(cat $W/t0.target)" </dev/null >$W/refs.out 2>&1 & RP=$!
   fi
   return 0
 }
@@ -249,7 +254,7 @@ load_round(){
 # daemon at the planned time (or after it, on sight of a live ctl request),
 # the stop of the actor, then the check.
 kill_round(){
-  local R=$1 i c t alive
+  local R=$1 i c t alive seen
   load_round $R || return
   log "LOAD STARTED round=$R seed=$RSEED kill_after_ms=$KILL"
   sleep "$((KILL / 1000)).$(printf '%03d' $((KILL % 1000)))"
@@ -257,15 +262,14 @@ kill_round(){
     kill -0 ${LP[i]} 2>/dev/null || { RES=FAIL; WHY="load p$i exited before the kill ($(tail -1 $W/p$i.journal))"; return; }
   done
   # Kill on sight: the server of the mount keeps <id>.running while a
-  # request runs. At the limit (20 s) the kill is a time kill.
+  # request runs. crash_load watch prints the label of the first live
+  # request of the class WANT; the reader of the pipe kills at once. At the
+  # limit (20 s) the kill is a time kill.
   if [ "$KM" = sight ]; then
-    for ((t = 0; t < 2000; t++)); do
-      compgen -G "$W/store/ctl/*.running" >/dev/null && break
-      sleep 0.01
-    done
-    [ $t -lt 2000 ] || { KM=sight-limit; log "NOTE round $R: no live ctl request within 20 s; the kill is a time kill"; }
+    seen=$(timeout -s KILL 30 $T watch --ctl $W/store/ctl --want "$WANT" --limit-ms 20000 | { read -r l && kill -9 $MP && echo "$l"; })
+    [ -n "$seen" ] || { KM=sight-limit; log "NOTE round $R: no live $WANT request within 20 s; the kill is a time kill"; }
   fi
-  kill -9 $MP
+  kill -9 $MP 2>/dev/null
   for ((t = 0; t < LIM_LOAD_EXIT * 4; t++)); do
     alive=0; for ((i = 0; i < P; i++)); do kill -0 ${LP[i]} 2>/dev/null && alive=1; done
     [ $alive -eq 0 ] && break; sleep 0.25
@@ -302,7 +306,7 @@ kill_round(){
 # gc. No load process and
 # no daemon of round R runs. It sets RES, WHY and the fields of the round line.
 check_round(){
-  local R=$1 i c t n1 names want k pm void= tot
+  local R=$1 i c t n1 names want k pm void= tot ros id
   # Stop mode: a load process ended while the container still ran.
   if [ -f $W/load-ended ]; then RES=FAIL; WHY="load $(head -1 $W/load-ended)"; return; fi
   # Only whole lines: a docker kill can cut the last record (crash_load
@@ -318,8 +322,14 @@ check_round(){
   COM=$(sed -n "$((N0 + 1)),${n1}p" $W/mount.log | grep -c '\[commit-timer\] committed:')
   GCS=$(sed -n "$((N0 + 1)),${n1}p" $W/mount.log | grep -c '\[slicefs-gc\]')
   cp -a $W/store $W/crashed || { RES=FAIL; WHY="copy of the crashed store"; return; }
-  # live=yes: the kill came while the mount ran a ctl request.
-  if compgen -G "$W/crashed/ctl/*.running" >/dev/null; then LIVE=yes; else LIVE=no; fi
+  # A scratch copy for the commit rule of refs-check: root log may write
+  # lock files, so the kept copy `crashed` stays as the crash left it.
+  cp -a $W/crashed $W/crashed-check || { RES=FAIL; WHY="copy of the crashed store"; return; }
+  # live=yes: the kill came while the mount ran a ctl request; liveop= is
+  # the label of that request (crash_load live).
+  if compgen -G "$W/crashed/ctl/*.running" >/dev/null; then
+    LIVE=yes; LIVEOP=$(timeout 30 $T live --ctl $W/crashed/ctl); LIVEOP=${LIVEOP:-unknown}
+  else LIVE=no; fi
   [ -f $W/refs.journal ] && REFS="$(whole $W/refs.journal | grep -c '^D ')/$(whole $W/refs.journal | grep -c '^S ')"
   t=$SECONDS; mnt $W/mnt $LIM_REMOUNT; c=$?; MP=$DPID; REM=$((SECONDS - t))
   [ $c -eq 0 ] || { [ $c -eq 2 ] && { RES=HANG; WHY=remount; } || { RES=FAIL; WHY="remount: the daemon exited ($(tail -2 $W/mount.log | tr '\n' ' '))"; }; return; }
@@ -349,10 +359,12 @@ check_round(){
   umnt $W/mnt $MP; c=$?
   [ $c -eq 0 ] || { [ $c -eq 2 ] && { RES=HANG; WHY=unmount; } || { [ $RES = PASS ] && { RES=FAIL; WHY="unmount: daemon exit status $UMNT_ST"; }; }; return; }
   MP=
-  # The ref check on the unmounted store: the journal of the actor (none in
-  # the stop mode) against root list, root log of every ref, the tag t0.
+  # The ref check on the unmounted store: the journal of the actor against
+  # root list, the commits against the chain of main in the scratch copy,
+  # root log of every ref, the tag t0.
   timeout -s KILL $LIM_CHECK $T refs-check --bin $B --store $W/store --journal $W/refs.journal --model-in $W/refs.model \
-    --model-out $W/refs.model.out --tag-name $TAG --tag-target "$(cat $W/t0.target)" >$W/refs-check.out 2>&1; c=$?
+    --model-out $W/refs.model.out --tag-name $TAG --tag-target "$(cat $W/t0.target)" --crashed $W/crashed-check >$W/refs-check.out 2>&1; c=$?
+  rm -rf $W/crashed-check
   tee -a $LOG < $W/refs-check.out
   case $c in
     0) ;;
@@ -360,6 +372,26 @@ check_round(){
     137) [ $RES = PASS ] && { RES=HANG; WHY=refs-check; } ;;
     *) [ $RES = PASS ] && { RES=FAIL; WHY="refs-check: input error (status $c: $(tail -1 $W/refs-check.out))"; } ;;
   esac
+  # One tag or pin of the actor (by the round seed) mounts read-only and its
+  # root lists (ro=ok); with no tag or pin of the actor, ro=-.
+  RO=-
+  if [ -f $W/refs.model.out ]; then
+    mapfile -t ros < <(awk '$3 == "tag" || $3 == "pin" { print $1 }' $W/refs.model.out)
+    if [ ${#ros[@]} -gt 0 ]; then
+      id=${ros[$((16#${RSEED:0:8} % ${#ros[@]}))]}
+      mnt $W/mnt $LIM_MOUNT --root "$id"; c=$?; MP=$DPID
+      if [ $c -ne 0 ]; then
+        RO=bad; [ $RES = PASS ] && { [ $c -eq 2 ] && { RES=HANG; WHY="read-only mount of $id"; } || { RES=FAIL; WHY="read-only mount of $id: the daemon exited ($(tail -1 $W/mount.log))"; }; }
+      elif ! timeout -s KILL 60 ls -A $W/mnt >$W/ro.out 2>&1; then
+        RO=bad; [ $RES = PASS ] && { RES=FAIL; WHY="read-only mount of $id: ls of its root failed ($(tail -1 $W/ro.out))"; }
+      else
+        umnt $W/mnt $MP; c=$?
+        if [ $c -eq 0 ]; then RO=ok; MP=
+        else RO=bad; [ $RES = PASS ] && { RES=FAIL; WHY="read-only mount of $id: unmount (status ${UMNT_ST:-hang})"; }; fi
+      fi
+      [ $RO = bad ] && return
+    fi
+  fi
   timeout -s KILL $LIM_SCRUB $B scrub $W/store >$W/scrub.out 2>&1; c=$?
   if [ $c -eq 137 ]; then SCRUB=hang; [ $RES = PASS ] && { RES=HANG; WHY=scrub; }
   elif [ $c -eq 0 ] && grep -q 'Status *: clean' $W/scrub.out; then SCRUB=clean
@@ -390,7 +422,7 @@ keep(){ # keep R [name [what]]
     cp $W/p$i.journal $W/p$i.model-in $W/p$i.run.out $F/ 2>/dev/null
   done
   cp $W/mount.log $W/check.out $W/scrub.out $W/stats.out $W/gc.out $W/load-ended $W/hwm.last $F/ 2>/dev/null
-  cp $W/refs.journal $W/refs.model $W/refs.out $W/refs-check.out $W/t0.target $F/ 2>/dev/null
+  cp $W/refs.journal $W/refs.model $W/refs.out $W/refs-check.out $W/t0.target $W/ro.out $F/ 2>/dev/null
   echo "kept the files of ${3:-round $R} in ${F#/out/}/"
 }
 
@@ -401,10 +433,13 @@ finish_round(){
   [ $RES = PASS ] || stop_all
   L="round $R/$N seed=$RSEED kill_after_ms=$KILL"
   [ -n "$KM" ] && L="$L kill=$KM"
+  [ -n "$KM" ] && [ "$KM" != time ] && L="$L want=$WANT"
   [ -n "$OPS" ] && L="$L ops=$OPS fsynced=$FSY"
   [ -n "$MAT" ] && L="$L matched=$MAT"
   [ -n "$REFS" ] && L="$L refs=$REFS"
   [ -n "$LIVE" ] && L="$L live=$LIVE"
+  [ -n "$LIVEOP" ] && L="$L liveop=$LIVEOP"
+  [ -n "$RO" ] && L="$L ro=$RO"
   [ -n "$COM" ] && L="$L commits=$COM gcs=$GCS"
   [ -n "$REM" ] && L="$L remount_s=$REM"
   [ -n "$SCRUB" ] && L="$L scrub=$SCRUB"
@@ -424,9 +459,27 @@ finish_round(){
   fi
 }
 
-# The stats of the last round and the RESULT line of a passing run.
+# The stats of the last round and the RESULT line of a passing run. The
+# kill mode also counts the live=yes rounds and the labels of their live
+# requests, with a NOTE for each class of CLASSES (refs.rs) that no round
+# killed live. A run of 10 or more rounds (not CRASH_ONLY) with no live=yes
+# round fails.
 end_run(){
+  local nl ops c pat
   sed 's/^/stats: /' $W/stats.out | tee -a $LOG
+  if [ $RM = kill ]; then
+    nl=$(grep -c '^round .* live=yes' $LOG)
+    ops=$(grep -o 'liveop=[a-z,-]*' $LOG | sed 's/liveop=//' | tr ',' '\n' | sort | uniq -c | awk '{ printf "%s%s=%s", s, $2, $1; s = "," }')
+    log "live rounds=$nl of $N ops=${ops:--}"
+    for c in clone commit snapshot pin-add pin-rm; do
+      case $c in clone) pat='clone|clone-tag' ;; pin-add) pat='pin-ref|pin-hash' ;; *) pat=$c ;; esac
+      grep -qE "liveop=([a-z-]*,)*($pat)(,| |$)" $LOG || log "NOTE class $c: no live kill in this run"
+    done
+    if [ -z "$ONLY" ] && [ "$N" -ge 10 ] && [ "$nl" -eq 0 ]; then
+      log "RESULT crash-$RM: FAIL reason=no round killed the daemon during a live request"
+      exit 1
+    fi
+  fi
   log "RESULT crash-$RM: PASS rounds=$N time=$(($(date +%s) - $(cat $W/run.t0)))s"
   exit 0
 }
@@ -448,7 +501,7 @@ load_env(){ # load_env R: the data of round R
 # --- One container of the stop mode: the check of round R-1 (or the setup),
 # then the load of round R until the host stops the container.
 stop_round(){
-  local R=$1 i c lim ended=()
+  local R=$1 i c lim ended=() rended=
   build_wait
   if [ "$R" -eq "$FIRST" ]; then
     setup
@@ -476,6 +529,14 @@ stop_round(){
       sync $W/load-ended
       log "LOAD ENDED p$i rc=$c"
     done
+    # The ref actor also runs until the stop.
+    if [ -n "$RP" ] && [ -z "$rended" ] && ! kill -0 $RP 2>/dev/null; then
+      sleep 0.5
+      wait $RP; c=$?; rended=1
+      echo "the ref actor ended before the stop (rc=$c, last record: $(tail -1 $W/refs.journal 2>/dev/null))" >> $W/load-ended
+      sync $W/load-ended
+      log "REFS ENDED rc=$c"
+    fi
     sleep 0.25
   done
   log "no stop came within $((KILL / 1000 + LIM_STOP_WAIT)) s of the load start of round $R"
