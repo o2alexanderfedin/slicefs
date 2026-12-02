@@ -359,7 +359,9 @@ the next `slicefs gc` or rehash run.
   live parent (at most 255 parents). So at most about 20 MB at the
   registry cap, about 3 MB with one parent each. The rewrite of the
   commits reads each commit again, one at a time (up to 74,032 bytes), and
-  keeps only the old-to-new map of the commits (about 70 bytes each).
+  keeps only the old-to-new map of the commits (about 70 bytes each). The
+  parents-first walk keeps at most one stack frame of 16 bytes per live
+  commit, whatever the count of parents.
   Before review IN-03 the run kept each commit whole, with its message:
   up to about 1.2 GB at the cap.
 - Disk: the run writes the new objects next to the old ones. So it needs

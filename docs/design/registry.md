@@ -323,8 +323,9 @@ The waits of each command are in "How long a request waits" in
   keeps its old hash; the GC of the rehash frees it, so it reads as pruned.
 - RAM: the run keeps the key, the tree and the live-parent indices of each
   live commit, not the commit itself; the rewrite reads each commit again
-  when it writes it. So the RAM is bounded by the registry cap (about
-  20 MB at most; "Memory and disk" in
+  when it writes it. The walk of `parents_first` keeps one stack frame
+  (16 bytes) per commit on its path, not one per link. So the RAM is
+  bounded by the registry cap (about 20 MB at most; "Memory and disk" in
   [chunk-store.md](chunk-store.md#memory-and-disk)).
 - A commit gets a new object when its tree changed, when its key has
   another hash, or when one of its parents got a new hash.

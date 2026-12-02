@@ -224,7 +224,8 @@ struct LiveCommit {
 /// 100 bytes plus 4 bytes per live parent (at most 255 parents), and one
 /// index entry per commit while it is built. So at most about 20 MB, and
 /// about 3 MB for commits with one parent each. The rewrite adds the
-/// old-to-new map of the commits (two keys per commit, about 70 bytes).
+/// old-to-new map of the commits (two keys per commit, about 70 bytes) and
+/// the stack of [`parents_first`] (at most one 16-byte frame per commit).
 struct Old {
     /// The distinct trees, the tree of the head commit first.
     roots: RootSet,
@@ -280,40 +281,42 @@ fn collect_old(store: &Path, registry: &Registry, head: &Head) -> Result<Old, Er
 }
 
 /// The indices of `commits` in dependency order, parents first: each commit
-/// comes after every live parent of it. An explicit stack, no recursion; the
-/// memory is bounded by the number of live commits and their live parents
-/// (the registry cap, see [`Old`]). A cycle cannot occur (a commit names its
-/// parents by their hash), and a commit already on the path is not visited
-/// again, so the walk always ends.
+/// comes after every live parent of it. A depth-first walk with an explicit
+/// stack, no recursion. Each stack frame is a commit on the path and the
+/// position of its next parent, so the stack holds at most one frame per
+/// live commit (16 bytes each), whatever the count of parents. A cycle
+/// cannot occur (a commit names its parents by their hash), and a commit
+/// already on the path or done is not entered again, so the walk always
+/// ends.
 fn parents_first(commits: &[LiveCommit]) -> Vec<usize> {
     const NEW: u8 = 0;
     const OPEN: u8 = 1;
     const DONE: u8 = 2;
     let mut state = vec![NEW; commits.len()];
     let mut order = Vec::with_capacity(commits.len());
-    let mut stack = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
     for start in 0..commits.len() {
-        stack.push(start);
-        while let Some(&i) = stack.last() {
-            match state[i] {
-                NEW => {
-                    state[i] = OPEN;
-                    for &j in &commits[i].live_parents {
-                        let j = j as usize;
-                        if state[j] == NEW {
-                            stack.push(j);
-                        }
+        if state[start] != NEW {
+            continue;
+        }
+        state[start] = OPEN;
+        stack.push((start, 0));
+        while let Some((i, at)) = stack.last_mut() {
+            let i = *i;
+            match commits[i].live_parents.get(*at) {
+                Some(&j) => {
+                    *at += 1;
+                    let j = j as usize;
+                    if state[j] == NEW {
+                        state[j] = OPEN;
+                        stack.push((j, 0));
                     }
                 }
-                OPEN => {
-                    // Every parent pushed above is done: the commit is next.
+                None => {
+                    // Every live parent is done: the commit is next.
                     stack.pop();
                     state[i] = DONE;
                     order.push(i);
-                }
-                _ => {
-                    // Pushed twice (by two children) and done already.
-                    stack.pop();
                 }
             }
         }
@@ -549,6 +552,25 @@ mod tests {
     fn parents_first_ends_on_a_cycle() {
         let at = positions(&[(1, vec![2]), (2, vec![1]), (3, vec![3])]);
         assert_eq!(at.len(), 3);
+    }
+
+    /// A long chain listed child first (no recursion), and commits with many
+    /// live parents: the order holds, each commit once.
+    #[test]
+    fn parents_first_on_a_long_chain_and_wide_commits() {
+        let n = 20_000u32;
+        let chain: Vec<(u32, Vec<u32>)> = (1..=n).rev().map(|k| (k, if k > 1 { vec![k - 1] } else { vec![] })).collect();
+        let at = positions(&chain);
+        assert!((2..=n).all(|k| at[&(k - 1)] < at[&k]));
+
+        // 255 parents each, all live, shared by three children.
+        let parents: Vec<u32> = (1..=255).collect();
+        let mut wide: Vec<(u32, Vec<u32>)> = (1000..1003).map(|k| (k, parents.clone())).collect();
+        wide.extend(parents.iter().map(|&k| (k, vec![])));
+        let at = positions(&wide);
+        for c in 1000..1003 {
+            assert!(parents.iter().all(|p| at[p] < at[&c]), "{c}");
+        }
     }
 
     /// Review IN-03: a live commit keeps only the indices of its live
