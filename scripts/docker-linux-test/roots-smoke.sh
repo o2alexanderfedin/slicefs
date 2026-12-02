@@ -27,7 +27,13 @@ mount_bg(){ local log=$1; shift
 unmount_wait(){
   step unmount 15 $B unmount $R/mnt
   for i in $(seq 20); do kill -0 $MP 2>/dev/null || break; sleep .5; done
-  if kill -0 $MP 2>/dev/null; then echo "  daemon-exit: FAIL (still running 10s after unmount)"; F=1; kill -9 $MP; else echo "  daemon-exit: ok"; fi
+  if kill -0 $MP 2>/dev/null; then echo "  daemon-exit: FAIL (still running 10s after unmount)"; F=1; kill -9 $MP
+  else
+    echo "  daemon-exit: ok"
+    # A clean unmount (its final commit worked) exits with status 0.
+    wait $MP; local rc=$?
+    if [ $rc = 0 ]; then echo "  daemon-status: ok"; else echo "  daemon-status: FAIL (status $rc)"; F=1; fi
+  fi
   MP=
   for i in $(seq 20); do mountpoint -q $R/mnt || break; sleep .5; done
   mountpoint -q $R/mnt && { echo "  mountpoint-gone: FAIL"; exit 1; }; }
@@ -55,6 +61,8 @@ unmount_wait
 L=$(grep -cE '^temp branch [0-9a-f-]{36} removed; final commit [0-9a-f]{66}$' $R/temp.log)
 echo "  temp-line: $(grep -m1 '^temp branch' $R/temp.log)"
 if [ "$L" = 1 ]; then echo "  temp-line-once: ok"; else echo "  temp-line-once: FAIL ($L lines)"; F=1; fi
+# Only the mount daemon prints its pack sync lines on stderr.
+step pack-lines 5 grep -q '\[pack\]' $R/temp.log
 step final-commit-new 5 bash -c "! grep -q 'final commit $H\$' $R/temp.log"
 step no-temp-ref 10 bash -c "[ \$($B --json root list $R/store | jq '[.refs[] | select(.kind == \"temp\")] | length') = 0 ]"
 step main-unchanged 10 bash -c "[ \"\$($B --json root list $R/store | jq -r '.refs[] | select(.default) | .target')\" = '$H' ]"
