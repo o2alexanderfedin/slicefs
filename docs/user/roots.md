@@ -1380,6 +1380,9 @@ The requests go through files in the folder `ctl/` of the store:
   `<id>.running`, runs it, writes `<id>.res.tmp` and renames it to
   `<id>.res`, then removes `<id>.running`. The command reads `<id>.res` and
   removes it.
+- For `root list` and `pin list`, the server also writes the refs as raw
+  bytes to `<id>.res.bin` (through `<id>.res.bin.tmp`), before `<id>.res`.
+  The command reads this file and removes it too.
 - The files hold JSON with `schema` 1. The command and the server look for
   files every 200 ms.
 - One thread of the mount (`slicefs-ctl`) runs the requests, one at a time.
@@ -1417,7 +1420,8 @@ note: the mount of <store> gave no answer; the list shows the last committed sta
 ```
 
 Ctrl-C stops the command, but the request stays, and the mount can still run
-it. Then its reply (`<id>.res`) stays in `ctl/`, because no command reads it.
+it. Then its reply (`<id>.res`, and `<id>.res.bin` for a list) stays in
+`ctl/`, because no command reads it.
 A `<id>.req.tmp` of a command that stopped before its rename also stays. The
 next mount start removes these files.
 

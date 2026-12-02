@@ -282,6 +282,9 @@ fn stale_spool_files_are_removed_at_mount_start() {
     std::fs::write(ctl.join(format!("{}.running", v7(2))), b"{}").unwrap();
     std::fs::write(ctl.join(format!("{}.res", v7(3))), b"{}").unwrap();
     std::fs::write(ctl.join(format!("{}.req.tmp", v7(4))), b"{").unwrap();
+    // The registry bytes of a list reply (Phase 35 review IN-06).
+    std::fs::write(ctl.join(format!("{}.res.bin", v7(5))), b"\x02").unwrap();
+    std::fs::write(ctl.join(format!("{}.res.bin.tmp", v7(6))), b"\x02").unwrap();
     std::fs::write(ctl.join("junk"), b"x").unwrap();
 
     let started = mount(&store);

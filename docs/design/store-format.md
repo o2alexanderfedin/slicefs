@@ -1055,12 +1055,24 @@ file system with no `flock` there is no lock.
 - `ctl/server.lock`: the request thread holds an exclusive `flock` on it
   for its whole life. A client tests it with one shared take and no retry,
   and never makes the file. The open follows no symlink.
-- A request has five file names. `<id>` is a UUIDv7 in its hyphenated text.
-  The client writes `<id>.req.tmp` and renames it to `<id>.req`. The server
+- A request has five file names (seven for a list request, see below).
+  `<id>` is a UUIDv7 in its hyphenated text. The client writes `<id>.req.tmp` and renames it to `<id>.req`. The server
   renames `<id>.req` to `<id>.running` (the claim), runs the request, writes
   `<id>.res.tmp` (mode 0600, made new, so a symlink is not followed),
   renames it to `<id>.res`, and removes `<id>.running`. The client reads
   `<id>.res` and removes it.
+- The reply to a list request (`root list`, `pin list`) has one more file:
+  `<id>.res.bin` holds the raw bytes of the registry checkpoint, not hex.
+  The server writes it before `<id>.res`, with the same rules:
+  `<id>.res.bin.tmp` (mode 0600, made new) and a rename. The JSON reply
+  holds only the length of these bytes. The client opens `<id>.res.bin`
+  with no symlink followed, and refuses it when it is not a regular file of
+  that length, or when the length is more than the registry cap (32 MiB).
+  It removes the file in each case. When the server cannot write the bytes,
+  the reply is an error; when it cannot write the reply, it removes the
+  bytes. So the mount holds the checkpoint bytes and, for a short time
+  while it encodes them, one copy of the registry: at most about 64 MiB at
+  the registry cap. The client holds the bytes and the decoded registry.
 - A request and a reply are JSON with `schema` 1. The server reads at most
   1 MiB of a request (`MAX_BODY`). No request file and no reply file is
   synced: they are not durable state.

@@ -175,7 +175,11 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   whole in every commit. The soft limit is 10,000 refs. It was measured with
   10,000 refs that have short names: the registry is about 769 KB (about
   77 bytes for each ref), and a commit takes 95 to 104 ms (85 ms with 1
-  ref). The hard caps are 16,384 refs and a 32 MiB registry. A GC with 10,000 refs on
+  ref). The hard caps are 16,384 refs and a 32 MiB registry. On a mounted
+  store, `root list` and `pin list` get the refs from the mount as raw bytes
+  in a file (`ctl/<id>.res.bin`). For this, the mount holds at most about
+  two copies of the registry (64 MiB at the cap), and the command holds the
+  bytes and the refs that it reads from them. A GC with 10,000 refs on
   commits that share one 1,000,000-file state marks in 11.24 s (3.95 s with
   1 ref; the files of that state share their content, so this is the time
   of the tree walk). These numbers are from a Mac with an Intel CPU; fsync costs differ

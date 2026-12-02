@@ -8,6 +8,11 @@
 //!    to `<id>.res`, and removes `<id>.running`;
 //! 3. the client reads `<id>.res` and removes it.
 //!
+//! The reply to a list request (`root list`, `pin list`) has a second file:
+//! the raw registry checkpoint in `<id>.res.bin` (`<id>.res.bin.tmp`, then a
+//! rename), written before `<id>.res`. The JSON reply holds only its length,
+//! so neither side holds a hex copy (Phase 35 review IN-06).
+//!
 //! The body is JSON with `schema` 1. Both sides look every [`POLL`]. No
 //! reply is synced: a reply is not durable state.
 //!
@@ -114,8 +119,15 @@ pub(crate) enum Op {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Reply {
-    /// The registry: the hex of `Registry::encode_checkpoint`.
-    Registry { checkpoint: String },
+    /// The registry. The bytes of `Registry::encode_checkpoint` go in the
+    /// file `<id>.res.bin`, not in the JSON: the JSON has only their length
+    /// `len`. `checkpoint` holds the bytes in RAM on each side (the server
+    /// before the write, the client after the read).
+    Registry {
+        len: u64,
+        #[serde(skip)]
+        checkpoint: Vec<u8>,
+    },
     /// The result of [`Op::Commit`]: the fields of the JSON line of `root
     /// commit` (the ref ID, the hash, a new commit object, the tag ID).
     Committed { r#ref: String, commit: String, new: bool, tag: Option<String> },
@@ -270,7 +282,9 @@ pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: 
 /// `node_id`). The notes go with the reply and with an error.
 fn handle(fs: &SliceFsFilesystem, store: &Path, node_id: [u8; 16], op: Op) -> (Result<Reply, String>, Vec<String>) {
     match op {
-        Op::List => (Ok(Reply::Registry { checkpoint: to_hex(&fs.meta().registry().encode_checkpoint()) }), Vec::new()),
+        // The clone of the registry is dropped at the end of the statement,
+        // so the checkpoint bytes are the only copy while they are written.
+        Op::List => (Ok(registry_reply(fs.meta().registry().encode_checkpoint())), Vec::new()),
         Op::Commit { sel, message, snapshot, name } => {
             let mut notes = Vec::new();
             let r = commit(fs, store, sel.as_deref(), message, snapshot, name.as_deref(), &mut notes);
@@ -355,6 +369,11 @@ fn handle(fs: &SliceFsFilesystem, store: &Path, node_id: [u8; 16], op: Op) -> (R
             (r.map(Reply::Removed).map_err(|e| e.to_string()), notes)
         }
     }
+}
+
+/// The reply to a list request with the checkpoint bytes `checkpoint`.
+pub(crate) fn registry_reply(checkpoint: Vec<u8>) -> Reply {
+    Reply::Registry { len: checkpoint.len() as u64, checkpoint }
 }
 
 /// The one driver of a registry change on the mount (research Pattern 3),
@@ -548,7 +567,7 @@ pub(crate) fn serve_once(
         if std::fs::rename(&req, &running).is_err() {
             continue;
         }
-        let (result, notes) = match read_request(&running, &id) {
+        let (mut result, notes) = match read_request(&running, &id) {
             Ok(op) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(op))) {
                 Ok((Ok(reply), notes)) => (Outcome::Ok(reply), notes),
                 Ok((Err(e), notes)) => (Outcome::Error(e), notes),
@@ -556,29 +575,41 @@ pub(crate) fn serve_once(
             },
             Err(e) => (Outcome::Error(e), Vec::new()),
         };
+        // The registry bytes go to `<id>.res.bin` before the JSON reply, so
+        // a client that sees `<id>.res` finds them. A failed write is an
+        // error reply.
+        let bin = dir.join(format!("{id}.res.bin"));
+        if let Outcome::Ok(Reply::Registry { checkpoint, .. }) = &mut result {
+            let bytes = std::mem::take(checkpoint);
+            if let Err(e) = write_file(dir, &format!("{id}.res.bin"), &bytes) {
+                result = Outcome::Error(format!("the registry of request {id} cannot be written: {e}"));
+            }
+        }
         let response = Response { schema: SCHEMA, id: id.to_string(), result, notes };
-        let written = serde_json::to_vec(&response).map_err(std::io::Error::other).and_then(|body| write_reply(dir, &id, &body));
+        let written = serde_json::to_vec(&response).map_err(std::io::Error::other).and_then(|body| write_file(dir, &format!("{id}.res"), &body));
         if let Err(e) = written {
             eprintln!("[slicefs-ctl] the reply to request {id} failed: {e}");
+            let _ = std::fs::remove_file(&bin);
         }
         let _ = std::fs::remove_file(&running);
     }
 }
 
-/// Write the reply `body` of `id`: `<id>.res.tmp`, then a rename to
-/// `<id>.res`. A stale `<id>.res.tmp` is removed first, and the new file is
-/// made with `create_new` (`O_EXCL`), so a symlink there is never followed
-/// (review WR-03).
-fn write_reply(dir: &Path, id: &RefId, body: &[u8]) -> std::io::Result<()> {
+/// Write a reply file `name` (`<id>.res` or `<id>.res.bin`) with `body`:
+/// `<name>.tmp` with mode 0600, then a rename to `name`. A stale
+/// `<name>.tmp` is removed first, and the new file is made with
+/// `create_new` (`O_EXCL`), so a symlink there is never followed (review
+/// WR-03).
+fn write_file(dir: &Path, name: &str, body: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let tmp = dir.join(format!("{id}.res.tmp"));
+    let tmp = dir.join(format!("{name}.tmp"));
     match std::fs::remove_file(&tmp) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
     OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(body)?;
-    std::fs::rename(&tmp, dir.join(format!("{id}.res")))
+    std::fs::rename(&tmp, dir.join(name))
 }
 
 /// Read and check the claimed request `path` of `id`.
@@ -759,6 +790,8 @@ pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn
 type Answer = Result<(Reply, Vec<String>), Box<dyn Error>>;
 
 /// Read and remove the response `path` of `id` (`None`: not there yet).
+/// The registry bytes of a list reply come from `<path>.bin`
+/// ([`read_checkpoint`]); that file is removed on every path.
 fn take_response(path: &Path, id: &RefId) -> Result<Option<Answer>, Box<dyn Error>> {
     let body = match std::fs::read(path) {
         Ok(b) => b,
@@ -766,10 +799,15 @@ fn take_response(path: &Path, id: &RefId) -> Result<Option<Answer>, Box<dyn Erro
         Err(e) => return Err(e.into()),
     };
     let _ = std::fs::remove_file(path);
-    let r: Response = serde_json::from_slice(&body).map_err(|e| format!("the reply to request {id} does not parse: {e}"))?;
-    if r.schema != SCHEMA || r.id != id.to_string() {
-        return Err(format!("the reply to request {id} has schema {} and ID {}; this client takes schema {SCHEMA}", r.schema, crate::roots::printable(&r.id)).into());
-    }
+    let bin = path.with_extension("res.bin");
+    let parsed = parse_response(&body, id).and_then(|mut r| {
+        if let Outcome::Ok(Reply::Registry { len, checkpoint }) = &mut r.result {
+            *checkpoint = read_checkpoint(&bin, *len).map_err(|e| format!("the registry of the reply to request {id} cannot be read: {e}"))?;
+        }
+        Ok(r)
+    });
+    let _ = std::fs::remove_file(&bin);
+    let r = parsed?;
     Ok(Some(match r.result {
         Outcome::Ok(reply) => Ok((reply, r.notes)),
         Outcome::Error(e) => {
@@ -781,13 +819,40 @@ fn take_response(path: &Path, id: &RefId) -> Result<Option<Answer>, Box<dyn Erro
     }))
 }
 
+/// Parse and check the reply `body` of `id`.
+fn parse_response(body: &[u8], id: &RefId) -> Result<Response, Box<dyn Error>> {
+    let r: Response = serde_json::from_slice(body).map_err(|e| format!("the reply to request {id} does not parse: {e}"))?;
+    if r.schema != SCHEMA || r.id != id.to_string() {
+        return Err(format!("the reply to request {id} has schema {} and ID {}; this client takes schema {SCHEMA}", r.schema, crate::roots::printable(&r.id)).into());
+    }
+    Ok(r)
+}
+
+/// Read the registry bytes `path` of a list reply that says they are `len`
+/// bytes. The open follows no symlink; the file must be a regular file of
+/// exactly `len` bytes, and `len` is at most `MAX_CHECKPOINT_BYTES`. One
+/// buffer of `len` bytes, read once.
+fn read_checkpoint(path: &Path, len: u64) -> Result<Vec<u8>, Box<dyn Error>> {
+    let max = metadata::registry::MAX_CHECKPOINT_BYTES as u64;
+    if len > max {
+        return Err(format!("the reply names {len} bytes, more than {max}").into());
+    }
+    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != len {
+        return Err(format!("{} is not a regular file of {len} bytes", path.display()).into());
+    }
+    let mut bytes = vec![0; len as usize];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// The registry of the mount of `store`, and the notes of the reply.
 pub(crate) fn registry(store: &Path) -> Result<(metadata::registry::Registry, Vec<String>), Box<dyn Error>> {
-    let (Reply::Registry { checkpoint }, notes) = send(store, Op::List)? else {
+    let (Reply::Registry { checkpoint, .. }, notes) = send(store, Op::List)? else {
         return Err("the mount gave a reply that is not a registry".into());
     };
-    let bytes = from_hex(&checkpoint).ok_or("the registry of the reply is not hex")?;
-    let registry = metadata::registry::Registry::decode_checkpoint(&bytes).map_err(|e| format!("the registry of the reply does not decode: {e}"))?;
+    let registry = metadata::registry::Registry::decode_checkpoint(&checkpoint).map_err(|e| format!("the registry of the reply does not decode: {e}"))?;
     Ok((registry, notes))
 }
 
@@ -814,7 +879,7 @@ impl WrongServer {
                 serve_once(&dir, || false, |op| {
                     let reply = match op {
                         Op::List => Reply::Committed { r#ref: String::new(), commit: String::new(), new: false, tag: None },
-                        _ => Reply::Registry { checkpoint: String::new() },
+                        _ => registry_reply(Vec::new()),
                     };
                     (Ok(reply), Vec::new())
                 });
@@ -833,24 +898,6 @@ impl Drop for WrongServer {
             let _ = t.join();
         }
     }
-}
-
-// ── Hex ───────────────────────────────────────────────────────────────────────
-
-fn to_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
-fn from_hex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    (0..text.len()).step_by(2).map(|i| text.get(i..i + 2).and_then(|d| u8::from_str_radix(d, 16).ok())).collect()
 }
 
 #[cfg(test)]
@@ -951,12 +998,12 @@ mod tests {
         serve_once(dir, || false, |op| {
             assert_eq!(op, Op::List);
             order.push(listing(dir).into_iter().filter(|(n, _)| n.ends_with(".running")).map(|(n, _)| n).collect::<Vec<_>>());
-            (Ok(Reply::Registry { checkpoint: String::new() }), vec!["note".to_string()])
+            (Ok(registry_reply(Vec::new())), vec!["note".to_string()])
         });
         assert_eq!(order, vec![vec![format!("{first}.running")], vec![format!("{second}.running")]]);
         for r in [&first, &second] {
             let res = response(dir, r);
-            assert_eq!(res.result, Outcome::Ok(Reply::Registry { checkpoint: String::new() }));
+            assert_eq!(res.result, Outcome::Ok(registry_reply(Vec::new())));
             assert_eq!(res.notes, vec!["note".to_string()]);
             assert!(!dir.join(format!("{r}.running")).exists());
         }
@@ -976,13 +1023,13 @@ mod tests {
         serve_once(dir, || false, |_| {
             n += 1;
             assert!(n > 1, "a test panic");
-            (Ok(Reply::Registry { checkpoint: String::new() }), Vec::new())
+            (Ok(registry_reply(Vec::new())), Vec::new())
         });
         assert_eq!(
             error_of(dir, &first),
             format!("the mount failed while it ran request {first}: a test panic; the request may or may not have run; root list shows the refs now")
         );
-        assert_eq!(response(dir, &second).result, Outcome::Ok(Reply::Registry { checkpoint: String::new() }));
+        assert_eq!(response(dir, &second).result, Outcome::Ok(registry_reply(Vec::new())));
     }
 
     /// F2: after the start of a shutdown, nothing is claimed.
@@ -1114,11 +1161,123 @@ mod tests {
         let a = id(1);
         std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
         symlink(&outside, dir.join(format!("{a}.res.tmp"))).unwrap();
-        serve_once(&dir, || false, |_| (Ok(Reply::Registry { checkpoint: String::new() }), Vec::new()));
+        serve_once(&dir, || false, |_| (Ok(registry_reply(Vec::new())), Vec::new()));
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep", "the target of the link is unchanged");
         assert!(std::fs::symlink_metadata(dir.join(format!("{a}.res"))).unwrap().file_type().is_file());
-        assert_eq!(response(&dir, &a).result, Outcome::Ok(Reply::Registry { checkpoint: String::new() }));
-        assert_eq!(listing(&dir), vec![(format!("{a}.res"), false)], "only the reply stays");
+        assert_eq!(response(&dir, &a).result, Outcome::Ok(registry_reply(Vec::new())));
+        assert_eq!(listing(&dir), vec![(format!("{a}.res"), false), (format!("{a}.res.bin"), false)], "only the reply stays");
+    }
+
+    /// Phase 35 review IN-06: the registry of a list reply goes as raw bytes
+    /// to `<id>.res.bin` (mode 0600); the JSON has only the length and no
+    /// copy of the bytes. The client reads both files, removes both, and
+    /// gets the bytes back.
+    #[test]
+    fn a_list_reply_carries_the_registry_in_a_bin_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let a = id(1);
+        let bytes: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
+        std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
+        let sent = bytes.clone();
+        serve_once(dir, || false, |_| (Ok(registry_reply(sent.clone())), vec!["n".to_string()]));
+        let bin = dir.join(format!("{a}.res.bin"));
+        assert_eq!(std::fs::read(&bin).unwrap(), bytes);
+        assert_eq!(std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777, 0o600);
+        let json = std::fs::read_to_string(dir.join(format!("{a}.res"))).unwrap();
+        assert!(json.contains(r#""registry":{"len":5000}"#) && !json.contains("checkpoint"), "{json}");
+
+        let (reply, notes) = take_response(&dir.join(format!("{a}.res")), &a).unwrap().unwrap().unwrap();
+        assert_eq!(reply, Reply::Registry { len: 5000, checkpoint: bytes });
+        assert_eq!(notes, vec!["n".to_string()]);
+        assert_eq!(listing(dir), Vec::new(), "the client removes both files");
+    }
+
+    /// Put a list reply of `len` bytes for `a` in `dir` (JSON only).
+    fn list_reply(dir: &Path, a: &RefId, len: u64) -> std::path::PathBuf {
+        let res = dir.join(format!("{a}.res"));
+        std::fs::write(&res, format!(r#"{{"schema":1,"id":"{a}","result":{{"ok":{{"registry":{{"len":{len}}}}}}},"notes":[]}}"#)).unwrap();
+        res
+    }
+
+    /// The client refuses a `.res.bin` that is missing, a symlink, of
+    /// another size than the reply says, or a length over the registry cap;
+    /// it removes both files in each case.
+    #[test]
+    fn a_bad_bin_file_is_refused_and_removed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ctl = tmp.path().join("ctl");
+        std::fs::create_dir(&ctl).unwrap();
+        let dir = ctl.as_path();
+        let a = id(1);
+        let bin = dir.join(format!("{a}.res.bin"));
+        let take = |len: u64| take_response(&list_reply(dir, &a, len), &a).unwrap_err().to_string();
+        let prefix = format!("the registry of the reply to request {a} cannot be read: ");
+
+        let e = take(3);
+        assert!(e.starts_with(&prefix), "a missing file: {e}");
+
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, b"abc").unwrap();
+        symlink(&outside, &bin).unwrap();
+        let e = take(3);
+        assert!(e.starts_with(&prefix), "a symlink: {e}");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"abc");
+        std::fs::remove_file(&outside).unwrap();
+        assert_eq!(listing(dir), Vec::new(), "both files removed");
+
+        std::fs::write(&bin, b"abcd").unwrap();
+        assert_eq!(take(3), format!("{prefix}{} is not a regular file of 3 bytes", bin.display()));
+        assert_eq!(listing(dir), Vec::new());
+
+        let over = metadata::registry::MAX_CHECKPOINT_BYTES as u64 + 1;
+        std::fs::write(&bin, b"").unwrap();
+        assert_eq!(take(over), format!("{prefix}the reply names {over} bytes, more than {}", over - 1));
+        assert_eq!(listing(dir), Vec::new());
+
+        // An error reply with a stale `.res.bin`: the client removes it too.
+        std::fs::write(&bin, b"x").unwrap();
+        std::fs::write(dir.join(format!("{a}.res")), format!(r#"{{"schema":1,"id":"{a}","result":{{"error":"no"}},"notes":[]}}"#)).unwrap();
+        let e = take_response(&dir.join(format!("{a}.res")), &a).unwrap().unwrap().unwrap_err();
+        assert_eq!(e.to_string(), "no");
+        assert_eq!(listing(dir), Vec::new());
+    }
+
+    /// The server does not follow a symlink at `<id>.res.bin.tmp`. A
+    /// folder there fails the write of the bytes: the reply is an error, and
+    /// no `.res.bin` is left.
+    #[test]
+    fn the_bin_file_follows_no_symlink_and_a_failed_write_is_an_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("ctl");
+        std::fs::create_dir(&dir).unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::write(&outside, b"keep").unwrap();
+        let (a, b) = (id(1), id(2));
+        for r in [&a, &b] {
+            std::fs::write(dir.join(format!("{r}.req")), body(r)).unwrap();
+        }
+        symlink(&outside, dir.join(format!("{a}.res.bin.tmp"))).unwrap();
+        std::fs::create_dir_all(dir.join(format!("{b}.res.bin.tmp")).join("x")).unwrap();
+        serve_once(&dir, || false, |_| (Ok(registry_reply(b"new".to_vec())), Vec::new()));
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep", "the target of the link is unchanged");
+        assert_eq!(std::fs::read(dir.join(format!("{a}.res.bin"))).unwrap(), b"new");
+        let e = error_of(&dir, &b);
+        assert!(e.starts_with(&format!("the registry of request {b} cannot be written: ")), "{e}");
+        assert!(!dir.join(format!("{b}.res.bin")).exists());
+    }
+
+    /// A failed write of the JSON reply removes the `.res.bin` of the
+    /// request, so no bytes stay with no reply.
+    #[test]
+    fn a_failed_reply_removes_the_bin_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path();
+        let a = id(1);
+        std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
+        std::fs::create_dir_all(dir.join(format!("{a}.res.tmp")).join("x")).unwrap();
+        serve_once(dir, || false, |_| (Ok(registry_reply(b"x".to_vec())), Vec::new()));
+        assert_eq!(listing(dir), vec![(format!("{a}.res.tmp"), false)], "no reply, no bytes, no claim");
     }
 
     /// Review WR-03: a `<id>.res.tmp` that is a folder is not removed, and
@@ -1130,14 +1289,8 @@ mod tests {
         let a = id(1);
         std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
         std::fs::create_dir_all(dir.join(format!("{a}.res.tmp")).join("x")).unwrap();
-        serve_once(dir, || false, |_| (Ok(Reply::Registry { checkpoint: String::new() }), Vec::new()));
+        serve_once(dir, || false, |_| (Ok(registry_reply(Vec::new())), Vec::new()));
         assert_eq!(listing(dir), vec![(format!("{a}.res.tmp"), false)], "no reply, no claim");
     }
 
-    #[test]
-    fn hex_round_trips() {
-        let bytes = [0u8, 1, 0x7f, 0xff];
-        assert_eq!(from_hex(&to_hex(&bytes)).unwrap(), bytes);
-        assert!(from_hex("abc").is_none() && from_hex("+f").is_none() && from_hex("zz").is_none());
-    }
 }
