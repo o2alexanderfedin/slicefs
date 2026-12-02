@@ -173,7 +173,6 @@ pub(crate) fn open_node_store(
     meta_cache_size: usize,
 ) -> Result<Arc<Mutex<StoreIo>>, Box<dyn std::error::Error>> {
     crate::content::select_hash(store_path, hash)?;
-    chunk_store::retry::LOG_SYNCS.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut node_io = crate::content::store_io(store_path)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     Ok(Arc::new(Mutex::new(node_io)))
@@ -1191,6 +1190,10 @@ pub fn run_mount(
         commit: commit.map(str::to_string),
         temp,
     };
+    // Only the mount daemon logs its pack syncs (`[t=..][pack] ...` on
+    // stderr), also for the replay of its start. An offline command that
+    // replays a write log (`root commit`) prints no such line.
+    chunk_store::retry::LOG_SYNCS.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     let started = start(store_path, &args, Some(&selected_backend))?;
     #[cfg(not(target_os = "macos"))]

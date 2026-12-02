@@ -50,7 +50,8 @@ pub const KEEP_CAP: usize = 3 * KEEP_LIMIT;
 /// When true, each pack sync prints one line to stderr: the wall time (epoch
 /// seconds), the unsynced bytes it made durable and its duration, and each
 /// wait of a write for a background sync (#108: match slow writes to their
-/// cause). The mount turns it on.
+/// cause). Only the mount daemon turns it on (`run_mount`); an offline
+/// command that replays a write log leaves it off.
 pub static LOG_SYNCS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const BACKOFF: [Duration; 3] = [Duration::from_millis(10), Duration::from_millis(100), Duration::from_millis(500)];
