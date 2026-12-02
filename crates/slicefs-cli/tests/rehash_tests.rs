@@ -925,8 +925,10 @@ fn a_rehash_moves_a_ref_to_the_new_head_commit() {
     assert_eq!(after.registry.get(&id).unwrap().target, new_head.commit);
 }
 
-/// GC-01: the GC of a rehash keeps the new head commit; its tree is the head
-/// root, it carries the node of the header, and a mount passes the head check.
+/// GC-01, CMT-03: the GC of a rehash keeps the new head commit; its tree is
+/// the head root, it carries the node of the header, and a mount passes the
+/// head check. Its parent (the seed commit) is not live: no ref names it, so
+/// it keeps its old hash, reads as pruned, and is no scrub finding.
 #[test]
 fn a_rehash_keeps_the_new_head_commit_and_a_mount_accepts_it() {
     use metadata::commit::read_commit;
@@ -949,10 +951,13 @@ fn a_rehash_keeps_the_new_head_commit_and_a_mount_accepts_it() {
     let commit = read_commit(&mut reader, &head.commit).expect("the head commit survives the rehash GC");
     assert_eq!(commit.tree, head.root);
     assert_eq!(commit.node, node(&store));
-    assert_eq!(commit.parents, old_parents, "the parents are copied as they are");
-    assert!(read_commit(&mut reader, &old_parents[0]).is_err(), "the parent is named, though its object is gone");
+    assert_eq!(commit.parents, old_parents, "a parent that is not live keeps its old hash");
+    assert!(read_commit(&mut reader, &old_parents[0]).is_err(), "the parent is named, though its object is gone (pruned)");
     assert!(read_commit(&mut reader, &old.commit).is_err(), "the old head commit is not a root: GC freed it");
+    drop(reader);
     drop(io);
+    let report = slicefs_cli::scrub::scrub(&store, false).unwrap();
+    assert!(report.is_clean(), "a pruned parent is no scrub finding: {:?}", report.errors);
 
     let (_meta, _io, _locks) = slicefs_cli::mount::load_store(&store, WalConfig::PerOp, None).expect("mount passes the head check");
 }
@@ -1002,8 +1007,15 @@ fn ref_dumps(store: &Path) -> BTreeMap<metadata::registry::RefId, (metadata::com
         .collect()
 }
 
+/// The target of each ref of the store.
+fn ref_targets(store: &Path) -> BTreeMap<metadata::registry::RefId, ObjectKey> {
+    scan_store(&store.join("segments")).unwrap().registry.iter().map(|e| (e.id, e.target)).collect()
+}
+
 /// GC-01, CMT-03: rehash rewrites the tree and the commit of every ref; the
-/// tag keeps its files, its commit keeps time, node, message and parents.
+/// tag keeps its files, each commit keeps time, node and message. The parent
+/// of main's commit is the tag's commit, a live commit: main's new commit
+/// names the tag's new commit (parents first).
 #[test]
 fn a_store_with_a_tag_rehashes_every_ref_to_sha256() {
     let dir = seeded_with_tag();
@@ -1032,17 +1044,20 @@ fn a_store_with_a_tag_rehashes_every_ref_to_sha256() {
         assert_eq!(new_dump, old_dump, "ref {id} reads the same files");
         assert_ne!(new.tree, old.tree);
         assert_eq!((new.time, new.node, &new.message), (old.time, old.node, &old.message), "ref {id}");
-        assert_eq!(new.parents, old.parents, "ref {id}: the parents are copied as they are");
     }
-    // The parent of the default branch's commit is the tag's old commit: it
-    // is not a root any more, so it reads as pruned.
+    // The tag is on the seed commit (no parents); main's commit has the seed
+    // commit as its one parent. After the rehash, main's parent is the tag's
+    // new commit: it reads, and its tree is the tag's new tree.
+    let tag = metadata::registry::RefId::new_v7(1_700_000_000_000, [5; 10]);
+    let main = *before.keys().find(|id| **id != tag).unwrap();
+    let targets = ref_targets(&store);
+    assert_eq!(before[&main].0.parents.len(), 1);
+    assert_eq!(after[&tag].0.parents, Vec::<ObjectKey>::new(), "the tag's commit keeps its parents (none)");
+    assert_eq!(after[&main].0.parents, vec![targets[&tag]], "main names the tag's new commit");
     let io = content::store_io_read_only(&store).unwrap();
     let mut reader = metadata::store_io::NodeReader(Arc::clone(io.store()));
-    for (c, _) in after.values() {
-        for p in &c.parents {
-            assert!(metadata::commit::read_commit(&mut reader, p).is_err(), "a parent is gone after the GC");
-        }
-    }
+    let parent = metadata::commit::read_commit(&mut reader, &after[&main].0.parents[0]).expect("a live parent reads");
+    assert_eq!(parent.tree, after[&tag].0.tree);
     drop(reader);
     drop(io);
     let report = slicefs_cli::scrub::scrub(&store, false).unwrap();
@@ -1053,6 +1068,7 @@ fn a_store_with_a_tag_rehashes_every_ref_to_sha256() {
     let again = rehash(&store, "sha256", false);
     assert!(again.contains("no root changed"), "{again}");
     assert_eq!(ref_dumps(&store).values().map(|(c, _)| c.tree).collect::<BTreeSet<_>>(), after.values().map(|(c, _)| c.tree).collect());
+    assert_eq!(ref_targets(&store), targets, "a second run moves no ref");
 }
 
 /// T-31-28: a ref whose commit is missing refuses the run before any write.

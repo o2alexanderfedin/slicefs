@@ -6,12 +6,15 @@
 //!
 //! Every live value (file content, file manifests and metadata nodes) of
 //! the tree of the head commit and of the tree of every ref target is
-//! written again under the target hash (`metadata::rehash`). Each of those
-//! commits gets a new commit object on the new tree (time, node and message
-//! as they are; the parents are copied as they are and read as pruned,
-//! CMT-03). The refs and the head name the new commits; then the new state
-//! becomes current in one step, the header records the target hash, and a
-//! full GC with the roots of the new state frees the old objects.
+//! written again under the target hash (`metadata::rehash`). The live
+//! commits are the head commit and the ref targets. Each of them gets a new
+//! commit object on the new tree, with the time, node and message as they
+//! are. Its parents: a live parent by its new hash (the rewrite runs parents
+//! first), a parent that is not live by its old hash (the GC frees that
+//! object, so it reads as pruned, CMT-03). The refs and the head name the new
+//! commits; then the new state becomes current in one step, the header
+//! records the target hash, and a full GC with the roots of the new state
+//! frees the old objects.
 //!
 //! Offline only: the command holds the exclusive store lock
 //! (`header::lock_offline`) from the start to the end, GC included. It
@@ -241,6 +244,51 @@ fn collect_old(store: &Path, registry: &Registry, head: &Head) -> Result<Old, Er
     Ok(Old { roots: RootSet { roots }, commits })
 }
 
+/// The indices of `commits` in dependency order, parents first: each commit
+/// comes after every parent of it that is also in `commits` (a live parent).
+/// A parent that is not in `commits` does not count. An explicit stack, no
+/// recursion; the memory is bounded by the number of live commits (the
+/// registry cap). A cycle cannot occur (a commit names its parents by their
+/// hash), and a commit already on the path is not visited again, so the
+/// walk always ends.
+fn parents_first(commits: &[(ObjectKey, Commit)]) -> Vec<usize> {
+    const NEW: u8 = 0;
+    const OPEN: u8 = 1;
+    const DONE: u8 = 2;
+    let index: HashMap<ObjectKey, usize> = commits.iter().enumerate().map(|(i, (k, _))| (*k, i)).collect();
+    let mut state = vec![NEW; commits.len()];
+    let mut order = Vec::with_capacity(commits.len());
+    let mut stack = Vec::new();
+    for start in 0..commits.len() {
+        stack.push(start);
+        while let Some(&i) = stack.last() {
+            match state[i] {
+                NEW => {
+                    state[i] = OPEN;
+                    for p in &commits[i].1.parents {
+                        if let Some(&j) = index.get(p)
+                            && state[j] == NEW
+                        {
+                            stack.push(j);
+                        }
+                    }
+                }
+                OPEN => {
+                    // Every parent pushed above is done: the commit is next.
+                    stack.pop();
+                    state[i] = DONE;
+                    order.push(i);
+                }
+                _ => {
+                    // Pushed twice (by two children) and done already.
+                    stack.pop();
+                }
+            }
+        }
+    }
+    order
+}
+
 /// The error text of a stop before the switch.
 fn before_switch(e: impl std::fmt::Display) -> String {
     format!(
@@ -282,18 +330,23 @@ fn rewrite_and_switch(
             e => before_switch(e).into(),
         }
     })?;
-    // One new commit object per old commit whose tree (or own key) does not
-    // have the target hash: the new tree, and the time, node, message and
-    // parents of the old commit (the parents stay weak: they read as pruned).
+    // One new commit object per live commit whose tree or own key does not
+    // have the target hash, or whose parent got a new hash: the new tree, the
+    // time, node and message of the old commit, and its parents mapped. The
+    // rewrite runs parents first, so a live parent has its new hash before
+    // its child is written. A parent that is not live keeps its old hash: the
+    // GC below frees it and it reads as pruned (parents are weak, CMT-03).
     // Written with the target hash and made durable by the sync below,
     // before the switch names them.
     let trees: HashMap<ObjectKey, ObjectKey> = old.roots.roots.iter().copied().zip(new.roots.iter().copied()).collect();
     let mut commit_map: HashMap<ObjectKey, ObjectKey> = HashMap::new();
     let mut w = NodeWriter::new(Arc::clone(&cs));
-    for (key, c) in &old.commits {
+    for i in parents_first(&old.commits) {
+        let (key, c) = &old.commits[i];
         let tree = trees[&c.tree];
-        if tree != c.tree || key.tag() != target.tag() {
-            let moved = Commit { tree, parents: c.parents.clone(), time: c.time, node: c.node, message: c.message.clone() };
+        let parents: Vec<ObjectKey> = c.parents.iter().map(|p| commit_map.get(p).copied().unwrap_or(*p)).collect();
+        if tree != c.tree || key.tag() != target.tag() || parents != c.parents {
+            let moved = Commit { tree, parents, time: c.time, node: c.node, message: c.message.clone() };
             commit_map.insert(*key, write_commit(&mut w, &moved));
         }
     }
@@ -418,4 +471,47 @@ pub fn run_rehash(store: &Path, to: &str, dry_run: bool) -> Result<(), Error> {
     let report = rehash_report_with(&RehashArgs::new(store, to, dry_run), &mut |l| eprintln!("{l}"))?;
     println!("{report}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commit(parents: &[u32]) -> Commit {
+        Commit { tree: ObjectKey::example(0), parents: parents.iter().map(|&n| ObjectKey::example(n)).collect(), time: 0, node: [0; 16], message: None }
+    }
+
+    /// The position of each key in the order.
+    fn positions(commits: &[(ObjectKey, Commit)]) -> HashMap<u32, usize> {
+        let order = parents_first(commits);
+        assert_eq!(order.len(), commits.len(), "each commit once: {order:?}");
+        order.iter().enumerate().map(|(at, &i)| (u32::from_le_bytes(commits[i].0.0[1..5].try_into().unwrap()), at)).collect()
+    }
+
+    /// A chain listed child first, and a diamond: each live parent comes
+    /// before its child, once; a parent that is not live does not count.
+    #[test]
+    fn parents_first_puts_each_live_parent_before_its_child() {
+        let at = positions(&[
+            (ObjectKey::example(3), commit(&[2])),
+            (ObjectKey::example(2), commit(&[1, 99])),
+            (ObjectKey::example(1), commit(&[])),
+        ]);
+        assert!(at[&1] < at[&2] && at[&2] < at[&3], "{at:?}");
+
+        let at = positions(&[
+            (ObjectKey::example(4), commit(&[2, 3])),
+            (ObjectKey::example(3), commit(&[1])),
+            (ObjectKey::example(2), commit(&[1])),
+            (ObjectKey::example(1), commit(&[])),
+        ]);
+        assert!(at[&1] < at[&2] && at[&1] < at[&3] && at[&2] < at[&4] && at[&3] < at[&4], "{at:?}");
+    }
+
+    /// A cycle cannot be made with hashes, but the walk ends on one.
+    #[test]
+    fn parents_first_ends_on_a_cycle() {
+        let at = positions(&[(ObjectKey::example(1), commit(&[2])), (ObjectKey::example(2), commit(&[1])), (ObjectKey::example(3), commit(&[3]))]);
+        assert_eq!(at.len(), 3);
+    }
 }
