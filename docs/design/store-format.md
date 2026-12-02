@@ -900,6 +900,172 @@ An interim build before it wrote format 8 with flat maps. No release had
 that form. This build refuses it at the header (M2), because its format
 number is 8.
 
+## Commits and refs (store format 9)
+
+This section gives the bytes of the commit object, of the ref registry and of
+the `RootUpdate` record, and the files of the refs in the store. The design is
+in [registry.md](registry.md). All integers are little endian. A key is an
+`ObjectKey` of 33 bytes (`KEY_BYTES`): the hash tag, then the 32-byte digest.
+
+### Commit object
+
+The code is `crates/metadata/src/commit.rs` (`Commit::encode`,
+`Commit::decode`). `n` is the parent count and `m` is the message length.
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 18 | prefix: `slicefs-commit-v1` and a zero byte (`COMMIT_PREFIX`) |
+| 18 | 1 | version, 1 (`COMMIT_VERSION`) |
+| 19 | 33 | tree: the key of the root record of the tree |
+| 52 | 1 | parent count `n`, 0 to 255 |
+| 53 | 33 × `n` | the parent commit keys |
+| 53 + 33`n` | 8 | time, `u64`, Unix seconds |
+| 61 + 33`n` | 16 | node ID of the store that made the commit (the `node` line of `FORMAT`) |
+| 77 + 33`n` | 4 | message length `m`, `u32`; 0 is no message |
+| 81 + 33`n` | `m` | message, UTF-8 |
+
+- A commit with no parent and no message has 81 bytes. The largest commit
+  has 255 parents and a message of 64 KiB (`MAX_MESSAGE`, 65,536 bytes):
+  74,032 bytes (`MAX_COMMIT_BYTES`).
+- An empty message is written as length 0. The decoder gives an error for a
+  wrong prefix, a version that is not 1, a message over `MAX_MESSAGE`, a
+  message that is not UTF-8, bytes after the message, and an input that is
+  too short. It reads no length before it checks it against the bytes that
+  are left.
+- `write_commit` stores the bytes as a value, as file content is stored: a
+  manifest node and the chunks that it names. The commit key is the key of
+  the manifest node. `read_commit` refuses a value over `MAX_COMMIT_BYTES`
+  from its length, before it reads the bytes.
+- The prefix keeps commit bytes apart from every other object kind: a node of
+  another kind never decodes as a commit.
+
+### Registry entry
+
+One ref. The code is `crates/metadata/src/registry.rs` (`RefEntry::encode`,
+`RefEntry::decode`). `p` is 33 when flag bit 0 is set, else 0.
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 16 | ref ID (`RefId`, a UUIDv7) |
+| 16 | 1 | kind: 0 branch, 1 tag, 2 pin, 3 temp (`RefKind`) |
+| 17 | 1 | flags: bit 0 set when a parent follows; the other bits must be 0 |
+| 18 | 33 | target: the key of a commit object |
+| 51 | 8 | `created_at`, `u64`, Unix seconds |
+| 59 | `p` | parent: the commit that the ref was made from, only when bit 0 is set |
+| 59 + `p` | 2 | property count, `u16`, at most 64 (`MAX_PROPS`) |
+| 61 + `p` | | the properties, sorted by key; each key is larger than the key before it |
+
+Each property is: key length (1 byte, 1 to 64, `MAX_PROP_KEY`), the key
+(UTF-8), value length (`u16`, 0 to 1,024, `MAX_PROP_VALUE`), the value
+(UTF-8).
+
+- An entry with no parent and no property has 61 bytes (`MIN_ENTRY`).
+- The decoder gives an error for an unknown kind, an unknown flag bit, a
+  property count over 64, a key or value length out of its range, text that
+  is not UTF-8, a key that is not larger than the key before it, bytes after
+  the last property, and an input that is too short.
+- SliceFS uses three property keys. `name` is the name of the ref. Two keys
+  are reserved: `default` (`PROP_DEFAULT`) marks the default branch: its value must be `1`,
+  and only a branch can have it. `expires` (`PROP_EXPIRES`) is the end time
+  of the ref, in decimal Unix seconds. A write of an `expires` value that is
+  not decimal digits is refused (`RefEntry::validate`). The decoder accepts
+  such a value, and the ref then has no end time.
+
+### Registry checkpoint
+
+The whole registry. It is the registry field of each `RootUpdate` record.
+The code is `Registry::encode_checkpoint` and `Registry::decode_checkpoint`
+in `crates/metadata/src/registry.rs`.
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 1 | version, 2 (`CHECKPOINT_VERSION`) |
+| 1 | 8 | high-water time, `u64`, Unix seconds |
+| 9 | 4 | ref count, `u32` |
+| 13 | | for each ref, sorted by ID from low to high: entry length (`u32`), then the entry |
+
+- A registry with no refs gives 13 bytes. A tag with a 2-byte name and no
+  parent adds 74 bytes: 4 for the length and 70 for the entry.
+- The decoder refuses a version that is not 2 (also the version 1 of older
+  builds), a ref count that the bytes left cannot hold (each ref needs at
+  least 4 + 61 bytes), an ID that is not larger than the ID before it, more
+  than one entry with the `default` property, a bad entry, and bytes after
+  the last entry.
+- The decoder does not check the two caps. A write checks them: a new ref
+  is refused when the registry holds 16,384 refs (`MAX_REFS`), and a change
+  is refused when the checkpoint would be over 32 MiB
+  (`MAX_CHECKPOINT_BYTES`, 33,554,432 bytes). The checks are in
+  `put_checks` and `update_ref` of `crates/metadata/src/store.rs`.
+
+### RootUpdate record
+
+The payload of a segment record of type 0x02 (`RootState`, version 2). The
+code is `RootState::encode` and `RootState::decode` in
+`crates/metadata/src/segment/mod.rs`.
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 1 | version, 2 (`ROOT_STATE_VERSION`) |
+| 1 | 16 | owner: the ID of the ref that owns the head; all zero bytes for no ref (`RefId::NIL`) |
+| 17 | 33 | head commit key |
+| 50 | 33 | tree root key: the root record of the head commit |
+| 83 | 4 | registry length `r`, `u32` |
+| 87 | `r` | the registry checkpoint |
+
+- The fixed part has 87 bytes (`ROOT_STATE_HEAD`). The decoder refuses a
+  version that is not 2, a payload shorter than 87 bytes, and a length `r`
+  that is not equal to the bytes after offset 87.
+- The record frame is the frame of every segment record (`frame_record`):
+  type (1 byte), payload length (`u32`), sequence number (`u64`), payload,
+  CRC32C (`u32`) over the bytes before it. The reader takes a payload of at
+  most 64 MiB (`MAX_PAYLOAD`), and the writer refuses a larger one. The
+  checkpoint cap is half of it, so a `RootUpdate` with the largest
+  checkpoint fits.
+- The two registry records between commits have the same frame. `RefPut`
+  (type 0x05) has one registry entry as its payload (the bytes of
+  `RefEntry::encode`). `RefDel` (type 0x06) has exactly the 16 bytes of the
+  ID of the removed ref.
+- A record with a good CRC and a good sequence number that does not decode
+  is `SegmentEntry::Bad`. The scan refuses the store; it never skips the
+  record (`scan_store`).
+
+### Ref files in the store
+
+`roots/<id>.lock` is the lock file of one ref. `<id>` is the ref ID in its
+hyphenated text (`RootLock::path` in `crates/slicefs-cli/src/roots.rs`). The
+lock is a `flock` on the file, never the file alone: a file that no process
+holds means "not mounted".
+
+| Holder | How | When |
+| --- | --- | --- |
+| A writable mount | exclusive; it makes `roots/` and the file | for the life of the mount |
+| A tag or a pin mount, and a mount of a store that this release can only read | shared; only when the file is already there; it makes nothing | for the life of the mount |
+| `root delete`, `pin rm` and the expiry pass | exclusive; it makes the file | around the `RefDel` record, then it removes the file |
+| `root list`, the sweep of temp refs, and the checks of `root delete` and `pin rm` | a test only (`RootLock::is_held`): take the lock and drop it at once | one moment |
+
+A holder that keeps the lock for more than 250 ms makes a take fail. On a
+file system with no `flock` there is no lock.
+
+`ctl/` is the request spool of a mount (`crates/slicefs-cli/src/ctl.rs`):
+
+- A mount of a store that this release can write makes `ctl/` with mode
+  0700, or sets that mode. A `ctl/` that is not a directory, or whose owner
+  is not the user of the mount, refuses the mount. The mount removes every
+  file in `ctl/` except a regular `server.lock`.
+- `ctl/server.lock`: the request thread holds an exclusive `flock` on it
+  for its whole life. A client tests it with one shared take and no retry,
+  and never makes the file. The open follows no symlink.
+- A request has five file names. `<id>` is a UUIDv7 in its hyphenated text.
+  The client writes `<id>.req.tmp` and renames it to `<id>.req`. The server
+  renames `<id>.req` to `<id>.running` (the claim), runs the request, writes
+  `<id>.res.tmp` (mode 0600, made new, so a symlink is not followed),
+  renames it to `<id>.res`, and removes `<id>.running`. The client reads
+  `<id>.res` and removes it.
+- A request and a reply are JSON with `schema` 1. The server reads at most
+  1 MiB of a request (`MAX_BODY`). No request file and no reply file is
+  synced: they are not durable state.
+- A mount of a store that this release can only read makes no `ctl/`.
+
 ## Format policy
 
 - The format number changes when an older SliceFS cannot parse the
