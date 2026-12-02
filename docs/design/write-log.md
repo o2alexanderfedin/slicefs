@@ -434,8 +434,9 @@ Overlay tests (#98):
 ## Crash tests
 
 Phase 28 (CRSH-01 to CRSH-04, #157). A random crash test and a soak of a
-live mount, on Linux in Docker. The runs of 2026-11-29 below used a store
-of format 8 (before format 9).
+live mount, on Linux in Docker. Phase 36 (OPS-02) added the ref actor. The
+crash runs in "Results" below used a store of format 9; the soak run there
+used an older store format (before format 9).
 
 The parts:
 - `crates/slicefs-cli/examples/crash_load/`: the load and the check tool
@@ -560,8 +561,10 @@ Phase 36 (OPS-02). In the kill and the stop mode, a ref actor
   `ops=` and `fsynced=` fields of the round line also skip a cut record.
   A clean check refuses a cut record (exit status 2).
 - The branch of the first part of a write is seen in live rounds: in the
-  50-round runs of 2026-11-29 on GitHub, two rounds of the kill mode and
-  two rounds of the stop mode matched a `+m` value in `matched=`.
+  50-round runs of 2026-11-29 on GitHub (an older store format), two
+  rounds of the kill mode and two rounds of the stop mode matched a `+m`
+  value in `matched=`. The runs of 2026-12-01 (see "Results") had no `+m`
+  round.
 
 The rules of the refs (`crash_load refs-check`, after the clean unmount;
 CONTEXT [Oracle] of Phase 36):
@@ -731,19 +734,47 @@ daemon. It uses the default workers and the default commit interval.
 Exit status: 0 PASS; 1 FAIL, HANG or VOID; 2 a setup error (a bad
 setting, a failed build, or a crash container that runs already).
 
-The usual time of each run. The kill and the stop row are the measured
-times of the 50-round runs of 2026-11-29 on a GitHub `ubuntu-latest`
-runner (`RESULT ... time=`). The soak row is the measured time of the
-2-hour run of 2026-11-29 on the same runner (CI run 46304713880, 12 cycles,
-VmHWM 68 to 88 MiB, cap 512 MiB).
-
-| Run | Size | Time |
-|---|---|---|
-| `crash kill` | 50 rounds | 36 min (2154 s) |
-| `crash stop` | 50 rounds | 76 min (4584 s) |
-| `soak` | 2 hours | 121 min (7231 s) |
-
+The time of each run, from the runs in "Results" (`RESULT ... time=`):
+`crash kill` 41 s per round, `crash stop` 75 s per round (each round has
+its own container and its own wait of 45 s), the soak 121 min for 2 hours.
 Add the build and the first wait of 45 s. A cold build takes longer.
+
+### Results
+
+The runs of 2026-12-01, on a Mac with OrbStack (Docker, Linux kernel
+7.2.12-orbstack, 32 CPUs, 8 workers by default), base seed
+`3604000000000001`, store format 9, with the ref actor:
+
+| Run | Rounds | Result | Time | `live=yes` |
+|---|---|---|---|---|
+| `crash kill` | 20 | PASS | 813 s | 8 of 20 |
+| `crash stop` | 5 | PASS | 374 s | - (no kill on sight) |
+
+- `crash kill`: 10 rounds were sight rounds. 8 of them killed the daemon
+  during a live request of the class `want=`; in 2 rounds (`want=pin-add`
+  and `want=snapshot`) no request of that class came within 20 s
+  (`kill=sight-limit`). The live requests: `clone` 1, `clone-tag` 1,
+  `commit` 2, `snapshot` 1, `pin-hash` 1, `pin-rm` 2. So each command class
+  was killed live at least once. Every round had `scrub=clean`; 19 rounds
+  had `ro=ok` (round 1 had no tag or pin of the actor, `ro=-`). In 3 rounds
+  (the 3 rounds with an online GC, `gcs=1`), 27 acknowledged commits passed
+  the commit rule only at a pruned parent (`weak=12`, `9` and `6`); in the
+  other 17 rounds, `weak=0`.
+- `crash stop`: every round had `scrub=clean`, `refs=` from 19/20 to
+  28/28, and `ro=ok` in 4 of 5 rounds (round 1: `ro=-`); `weak=0` in each
+  round. This run used the build before the fix of `root log` below; that
+  fix changes only how `root log` reads a parent.
+- The first kill run of 2026-12-01, on the build before that fix, failed
+  in round 2: `root log` of `main` stopped at a parent commit with "is in
+  the store but does not read". A GC frees objects one at a time, so it can
+  free the chunk of a dead parent commit and keep its manifest node.
+  `root log` now reads such a parent as pruned.
+- CI (`crash.yml`) runs 50 rounds of each mode on a push to `main` or to a
+  `ci/` branch (see "When it runs").
+
+The soak run of 2026-11-29 on a GitHub `ubuntu-latest` runner used an older
+store format (before format 9) and no ref actor: 2 hours, 12 cycles,
+7231 s, PASS (CI run 46304713880), VmHWM 68 to 88 MiB, cap 512 MiB.
 
 ### How to re-run one round
 
@@ -830,7 +861,9 @@ The run log:
 
 CI uploads `CRASH_OUT` as an artifact of each job. The accepted logs of
 Phase 28 are in `.planning/phases/28-crash-and-soak-tests/runs/crash/`
-(the 50-round kill and stop runs) and `runs/soak/` (the 2-hour soak).
+(the 50-round kill and stop runs) and `runs/soak/` (the 2-hour soak). The
+logs of the runs of 2026-12-01 ("Results") are in
+`.planning/phases/36-rehash-crash-tests-and-docs/runs/36-04/`.
 
 ### When it runs
 

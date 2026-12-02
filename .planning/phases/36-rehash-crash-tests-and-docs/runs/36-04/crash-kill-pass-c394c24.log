@@ -1,0 +1,184 @@
+crash-host: mode=kill seed=3604000000000001 out=/Users/alexanderfedin/projects/slicefs/.claude/worktrees/agent-accf0a6be2e910c05/target/pprf-crash-out container=slicefs-crash-3604000000000001-kill
+crash-test mode=kill base_seed=3604000000000001 rounds=20 only=- procs=4 rate_kib=1024 kill_ms=3000-75000 plant=- build=release rev=c394c248bbd73f09d28a23e0d7419e85426be63c code=9db518b8085e0f191b75103b6a300f3973958b4d dirty=no
+env kernel=7.2.12-orbstack-00394-gbecdd6130068 cpus=32 workers=8(default) commit_interval=default gc_interval=default
+format: slicefs-store 9 (store header with feature flags, commits and refs)
+LOAD STARTED round=1 seed=bacde483b4c13edb kill_after_ms=25481
+/dk/crash.sh: line 256:  3842 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=310 lo=306 hi=311 ops=311
+check p1: pass k=450 lo=445 hi=451 ops=451
+check p2: pass k=353 lo=350 hi=354 ops=354
+check p3: pass k=460 lo=458 hi=461 ops=461
+refs-check: pass d=22 s=22 inflight=- refs=4 weak=0
+round 1/20 seed=bacde483b4c13edb kill_after_ms=25481 kill=time ops=311,451,354,461 fsynced=306,445,350,458 matched=310,450,353,460 refs=22/22 live=no ro=- commits=0 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=44 time=29s result=PASS
+LOAD STARTED round=2 seed=68db3ce25f84070d kill_after_ms=29857
+/dk/crash.sh: line 256:  4147 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=741 lo=739 hi=742 ops=742
+check p1: pass k=660 lo=649 hi=661 ops=661
+check p2: pass k=590 lo=583 hi=591 ops=591
+check p3: pass k=347 lo=347 hi=348 ops=348
+refs-check: pass d=27 s=27 inflight=- refs=13 weak=0
+round 2/20 seed=68db3ce25f84070d kill_after_ms=29857 kill=time ops=742,661,591,348 fsynced=739,649,583,347 matched=741,660,590,347 refs=27/27 live=no ro=ok commits=1 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=93 time=35s result=PASS
+LOAD STARTED round=3 seed=c51a0c04d1f3f72a kill_after_ms=20675
+/dk/crash.sh: line 256:  4502 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=531 lo=527 hi=532 ops=532
+check p1: pass k=491 lo=485 hi=492 ops=492
+check p2: pass k=643 lo=638 hi=644 ops=644
+check p3: pass k=174 lo=171 hi=175 ops=175
+refs-check: pass d=22 s=23 inflight=clone refs=16 weak=0
+round 3/20 seed=c51a0c04d1f3f72a kill_after_ms=20675 kill=sight want=clone ops=532,492,644,175 fsynced=527,485,638,171 matched=531,491,643,174 refs=22/23 live=yes liveop=clone ro=ok commits=0 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=154 time=31s result=PASS
+LOAD STARTED round=4 seed=37d9f1a3d0031482 kill_after_ms=26505
+/dk/crash.sh: line 256:  4847 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=1052 lo=1048 hi=1053 ops=1053
+check p1: pass k=703 lo=697 hi=704 ops=704
+check p2: pass k=850 lo=847 hi=851 ops=851
+check p3: pass k=640 lo=637 hi=641 ops=641
+refs-check: pass d=39 s=40 inflight=commit refs=16 weak=0
+round 4/20 seed=37d9f1a3d0031482 kill_after_ms=26505 kill=sight want=commit ops=1053,704,851,641 fsynced=1048,697,847,637 matched=1052,703,850,640 refs=39/40 live=yes liveop=commit ro=ok commits=1 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=184 time=52s result=PASS
+LOAD STARTED round=5 seed=5e08d0d3452f353f kill_after_ms=24782
+/dk/crash.sh: line 256:  5232 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=375 lo=375 hi=376 ops=376
+check p1: pass k=753 lo=753 hi=754 ops=754
+check p2: pass k=554 lo=552 hi=555 ops=555
+check p3: pass k=691 lo=691 hi=692 ops=692
+refs-check: pass d=27 s=28 inflight=snapshot refs=16 weak=0
+round 5/20 seed=5e08d0d3452f353f kill_after_ms=24782 kill=sight want=snapshot ops=376,754,555,692 fsynced=375,753,552,691 matched=375,753,554,691 refs=27/28 live=yes liveop=snapshot ro=ok commits=0 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=149 time=35s result=PASS
+LOAD STARTED round=6 seed=390318b0a7d8fb87 kill_after_ms=3773
+/dk/crash.sh: line 256:  5598 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=124 lo=121 hi=125 ops=125
+check p1: pass k=159 lo=159 hi=160 ops=160
+check p2: pass k=207 lo=200 hi=208 ops=208
+check p3: pass k=185 lo=185 hi=186 ops=186
+refs-check: pass d=4 s=4 inflight=- refs=17 weak=0
+round 6/20 seed=390318b0a7d8fb87 kill_after_ms=3773 kill=time ops=125,160,208,186 fsynced=121,159,200,185 matched=124,159,207,185 refs=4/4 live=no ro=ok commits=0 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=170 time=8s result=PASS
+LOAD STARTED round=7 seed=a90d2bc716fb556d kill_after_ms=49720
+NOTE round 7: no live pin-add request within 20 s; the kill is a time kill
+/dk/crash.sh: line 256:  5881 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=1204 lo=1198 hi=1205 ops=1205
+check p1: pass k=1524 lo=1523 hi=1525 ops=1525
+check p2: pass k=1352 lo=1352 hi=1353 ops=1353
+check p3: pass k=1311 lo=1307 hi=1312 ops=1312
+refs-check: pass d=60 s=60 inflight=- refs=18 weak=12
+round 7/20 seed=a90d2bc716fb556d kill_after_ms=49720 kill=sight-limit want=pin-add ops=1205,1525,1353,1312 fsynced=1198,1523,1352,1307 matched=1204,1524,1352,1311 refs=60/60 live=no ro=ok commits=2 gcs=1 remount_s=1 scrub=clean stats=ok gc=ok store_mib=227 time=74s result=PASS
+LOAD STARTED round=8 seed=b504b96ad6c2c6ac kill_after_ms=53581
+/dk/crash.sh: line 256:  6324 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=1384 lo=1376 hi=1385 ops=1385
+check p1: pass k=1195 lo=1195 hi=1196 ops=1196
+check p2: pass k=1450 lo=1447 hi=1451 ops=1451
+check p3: pass k=1254 lo=1249 hi=1255 ops=1255
+refs-check: pass d=55 s=56 inflight=pin-rm refs=17 weak=0
+round 8/20 seed=b504b96ad6c2c6ac kill_after_ms=53581 kill=sight want=pin-rm ops=1385,1196,1451,1255 fsynced=1376,1195,1447,1249 matched=1384,1195,1450,1254 refs=55/56 live=yes liveop=pin-rm ro=ok commits=2 gcs=0 remount_s=1 scrub=clean stats=ok gc=ok store_mib=124 time=68s result=PASS
+LOAD STARTED round=9 seed=e2879b1dfd959613 kill_after_ms=44966
+/dk/crash.sh: line 256:  6760 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=1148 lo=1144 hi=1149 ops=1149
+check p1: pass k=818 lo=809 hi=819 ops=819
+check p2: pass k=1113 lo=1113 hi=1114 ops=1114
+check p3: pass k=1381 lo=1381 hi=1382 ops=1382
+refs-check: pass d=48 s=49 inflight=clone-tag refs=18 weak=0
+round 9/20 seed=e2879b1dfd959613 kill_after_ms=44966 kill=sight want=clone ops=1149,819,1114,1382 fsynced=1144,809,1113,1381 matched=1148,818,1113,1381 refs=48/49 live=yes liveop=clone-tag ro=ok commits=1 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=169 time=57s result=PASS
+LOAD STARTED round=10 seed=a1fea6c3488981e6 kill_after_ms=12995
+/dk/crash.sh: line 256:  7162 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=373 lo=373 hi=374 ops=374
+check p1: pass k=350 lo=350 hi=351 ops=351
+check p2: pass k=298 lo=297 hi=299 ops=299
+check p3: pass k=355 lo=354 hi=356 ops=356
+refs-check: pass d=12 s=12 inflight=- refs=18 weak=0
+round 10/20 seed=a1fea6c3488981e6 kill_after_ms=12995 kill=time ops=374,351,299,356 fsynced=373,350,297,354 matched=373,350,298,355 refs=12/12 live=no ro=ok commits=0 gcs=0 remount_s=1 scrub=clean stats=ok gc=ok store_mib=205 time=18s result=PASS
+LOAD STARTED round=11 seed=fbe0a9afdcd29829 kill_after_ms=5860
+/dk/crash.sh: line 256:  7475 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=306 lo=306 hi=307 ops=307
+check p1: pass k=197 lo=192 hi=198 ops=198
+check p2: pass k=245 lo=241 hi=246 ops=246
+check p3: pass k=323 lo=323 hi=324 ops=324
+refs-check: pass d=7 s=7 inflight=- refs=17 weak=0
+round 11/20 seed=fbe0a9afdcd29829 kill_after_ms=5860 kill=time ops=307,198,246,324 fsynced=306,192,241,323 matched=306,197,245,323 refs=7/7 live=no ro=ok commits=0 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=230 time=10s result=PASS
+LOAD STARTED round=12 seed=8c972ef808e52a61 kill_after_ms=12509
+/dk/crash.sh: line 256:  7762 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=411 lo=410 hi=412 ops=412
+check p1: pass k=390 lo=388 hi=391 ops=391
+check p2: pass k=256 lo=253 hi=257 ops=257
+check p3: pass k=254 lo=254 hi=255 ops=255
+refs-check: pass d=12 s=12 inflight=- refs=17 weak=0
+round 12/20 seed=8c972ef808e52a61 kill_after_ms=12509 kill=time ops=412,391,257,255 fsynced=410,388,253,254 matched=411,390,256,254 refs=12/12 live=no ro=ok commits=0 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=254 time=17s result=PASS
+LOAD STARTED round=13 seed=6ac18d72f9ef0ba9 kill_after_ms=11919
+/dk/crash.sh: line 256:  8065 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=247 lo=239 hi=248 ops=248
+check p1: pass k=422 lo=418 hi=423 ops=423
+check p2: pass k=412 lo=411 hi=413 ops=413
+check p3: pass k=275 lo=274 hi=276 ops=276
+refs-check: pass d=13 s=14 inflight=commit refs=16 weak=0
+round 13/20 seed=6ac18d72f9ef0ba9 kill_after_ms=11919 kill=sight want=commit ops=248,423,413,276 fsynced=239,418,411,274 matched=247,422,412,275 refs=13/14 live=yes liveop=commit ro=ok commits=0 gcs=0 remount_s=1 scrub=clean stats=ok gc=ok store_mib=272 time=17s result=PASS
+LOAD STARTED round=14 seed=aa31dcdc18a246d4 kill_after_ms=27499
+NOTE round 14: no live snapshot request within 20 s; the kill is a time kill
+/dk/crash.sh: line 256:  8376 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=815 lo=805 hi=816 ops=816
+check p1: pass k=1038 lo=1035 hi=1039 ops=1039
+check p2: pass k=795 lo=792 hi=796 ops=796
+check p3: pass k=670 lo=670 hi=671 ops=671
+refs-check: pass d=45 s=45 inflight=- refs=17 weak=0
+round 14/20 seed=aa31dcdc18a246d4 kill_after_ms=27499 kill=sight-limit want=snapshot ops=816,1039,796,671 fsynced=805,1035,792,670 matched=815,1038,795,670 refs=45/45 live=no ro=ok commits=1 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=249 time=52s result=PASS
+LOAD STARTED round=15 seed=af8f68c9d997e065 kill_after_ms=38219
+/dk/crash.sh: line 256:  8767 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=778 lo=775 hi=779 ops=779
+check p1: pass k=1124 lo=1124 hi=1125 ops=1125
+check p2: pass k=556 lo=546 hi=557 ops=557
+check p3: pass k=896 lo=896 hi=897 ops=897
+refs-check: pass d=40 s=41 inflight=pin-hash refs=17 weak=0
+round 15/20 seed=af8f68c9d997e065 kill_after_ms=38219 kill=sight want=pin-add ops=779,1125,557,897 fsynced=775,1124,546,896 matched=778,1124,556,896 refs=40/41 live=yes liveop=pin-hash ro=ok commits=1 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=195 time=47s result=PASS
+LOAD STARTED round=16 seed=416dc66ff6a05ec3 kill_after_ms=13186
+/dk/crash.sh: line 256:  9149 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=401 lo=399 hi=402 ops=402
+check p1: pass k=245 lo=240 hi=246 ops=246
+check p2: pass k=362 lo=362 hi=363 ops=363
+check p3: pass k=391 lo=386 hi=392 ops=392
+refs-check: pass d=15 s=15 inflight=- refs=18 weak=0
+round 16/20 seed=416dc66ff6a05ec3 kill_after_ms=13186 kill=time ops=402,246,363,392 fsynced=399,240,362,386 matched=401,245,362,391 refs=15/15 live=no ro=ok commits=0 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=218 time=19s result=PASS
+LOAD STARTED round=17 seed=43f024ca49dbb915 kill_after_ms=59597
+/dk/crash.sh: line 256:  9465 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=1348 lo=1339 hi=1349 ops=1349
+check p1: pass k=984 lo=984 hi=985 ops=985
+check p2: pass k=1265 lo=1265 hi=1266 ops=1266
+check p3: pass k=1147 lo=1145 hi=1148 ops=1148
+refs-check: pass d=58 s=59 inflight=pin-rm refs=13 weak=0
+round 17/20 seed=43f024ca49dbb915 kill_after_ms=59597 kill=sight want=pin-rm ops=1349,985,1266,1148 fsynced=1339,984,1265,1145 matched=1348,984,1265,1147 refs=58/59 live=yes liveop=pin-rm ro=ok commits=2 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=145 time=66s result=PASS
+LOAD STARTED round=18 seed=eb4b77d89c2e84e2 kill_after_ms=67710
+/dk/crash.sh: line 256:  9893 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=1312 lo=1309 hi=1313 ops=1313
+check p1: pass k=813 lo=801 hi=814 ops=814
+check p2: pass k=1323 lo=1321 hi=1324 ops=1324
+check p3: pass k=1340 lo=1334 hi=1341 ops=1341
+refs-check: pass d=60 s=60 inflight=- refs=17 weak=9
+round 18/20 seed=eb4b77d89c2e84e2 kill_after_ms=67710 kill=time ops=1313,814,1324,1341 fsynced=1309,801,1321,1334 matched=1312,813,1323,1340 refs=60/60 live=no ro=ok commits=2 gcs=1 remount_s=0 scrub=clean stats=ok gc=ok store_mib=191 time=71s result=PASS
+LOAD STARTED round=19 seed=d0ab5c45996f376b kill_after_ms=74082
+/dk/crash.sh: line 256: 10331 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=1690 lo=1688 hi=1691 ops=1691
+check p1: pass k=1231 lo=1229 hi=1232 ops=1232
+check p2: pass k=960 lo=952 hi=961 ops=961
+check p3: pass k=1377 lo=1377 hi=1378 ops=1378
+refs-check: pass d=69 s=69 inflight=- refs=17 weak=6
+round 19/20 seed=d0ab5c45996f376b kill_after_ms=74082 kill=time ops=1691,1232,961,1378 fsynced=1688,1229,952,1377 matched=1690,1231,960,1377 refs=69/69 live=no ro=ok commits=2 gcs=1 remount_s=0 scrub=clean stats=ok gc=ok store_mib=244 time=78s result=PASS
+LOAD STARTED round=20 seed=4562007d71b04de6 kill_after_ms=24870
+/dk/crash.sh: line 256: 10783 Killed                  $B mount --store $W/store "$@" $dir < /dev/null >> $W/mount.log 2>&1
+check p0: pass k=765 lo=764 hi=766 ops=766
+check p1: pass k=618 lo=616 hi=619 ops=619
+check p2: pass k=590 lo=589 hi=591 ops=591
+check p3: pass k=617 lo=615 hi=618 ops=618
+refs-check: pass d=21 s=22 inflight=create refs=17 weak=0
+round 20/20 seed=4562007d71b04de6 kill_after_ms=24870 kill=time ops=766,619,591,618 fsynced=764,616,589,615 matched=765,618,590,617 refs=21/22 live=no ro=ok commits=0 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=262 time=28s result=PASS
+stats: SliceFS Store Statistics
+stats: ========================
+stats: Logical bytes    : 83.70 MiB (87769869 bytes)
+stats: Unique content   : 83.70 MiB (87769869 bytes) (each distinct file content once)
+stats: CAS bytes        : 451.21 MiB (473125852 bytes) (packs/, apparent size)
+stats: CAS on disk      : 357.86 MiB (375242752 bytes) (packs/, allocated blocks)
+stats: Host disk used   : 359.06 MiB (376504320 bytes) (whole store, allocated blocks)
+stats: File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+stats: Overall ratio    : 0.19x (logical / CAS bytes; block dedup and format cost included)
+stats: Content sharing  : 98 unique, 0 shared by 2, 0 shared by 3+
+stats: Mounted          : no
+stats: Store format     : 9
+stats: Chunk profile    : 4/8/32 KiB
+stats: Feature flags    : incompat refs (needs SliceFS v2.5; known here)
+stats: Access           : read-write
+live rounds=8 of 20 ops=clone=1,clone-tag=1,commit=2,pin-hash=1,pin-rm=2,snapshot=1
+RESULT crash-kill: PASS rounds=20 time=813s
+EXIT=0

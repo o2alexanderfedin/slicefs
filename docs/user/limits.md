@@ -62,11 +62,22 @@ The default log mode is `per-op` (`slicefs mount --wal-strategy`).
 The crash tests run a live mount on Linux in Docker, with the default
 settings. Four processes change the files at the same
 time: create, write in place, append, truncate, rename, unlink, mkdir,
-rmdir and fsync. Then the test stops the daemon at a random time. After the
-remount, it checks:
+rmdir and fsync. At the same time, a ref actor runs ref and pin commands
+through the mount: `root create`, `root clone` (a branch or a tag),
+`root delete`, `root commit -m` (half of them with `--snapshot`),
+`pin add --ref main`, `pin add <hash>` and `pin rm`. Then the test stops the
+daemon at a random time. In half of the rounds of the `kill` mode, the
+test then waits (at most 20 s) for one of these commands and stops the
+daemon while the mount runs it. After the remount, it checks:
 
 - Each change before the last `fsync` reply is there.
 - There is no file, size or byte that a process did not make.
+- Each ref that a command made and acknowledged is there, with its name,
+  kind and commit, and each acknowledged `root commit` is in the history
+  of `main` (or a GC freed it after a newer commit).
+- No ref that a command removed and acknowledged comes back.
+- `slicefs root log` reads every ref.
+- One tag or pin of the ref actor mounts read-only, and its root lists.
 - `slicefs scrub` exits 0 and reports `clean`.
 
 Two modes:
@@ -74,19 +85,24 @@ Two modes:
 - `kill`: `kill -9` of the daemon.
 - `stop`: `docker kill` of the whole container.
 
-Results on a GitHub `ubuntu-latest` runner (4 CPUs), 2026-11-29, on a
-store of format 8 (before format 9):
+Results on a Mac with OrbStack (Docker, 32 CPUs), 2026-12-01, on a store
+of format 9, with the ref actor:
 
-| Run | Result | Time |
-|---|---|---|
-| `crash kill`, 50 rounds | PASS | 2154 s |
-| `crash stop`, 50 rounds | PASS | 4584 s |
+| Run | Result | Time | Rounds with a stop during a ref command |
+|---|---|---|---|
+| `crash kill`, 20 rounds | PASS | 813 s | 8 of 20 |
+| `crash stop`, 5 rounds | PASS | 374 s | - |
+
+In the `kill` run, each kind of command was stopped while it ran at least
+once: `root clone` (2), `root commit` (2), `root commit --snapshot` (1),
+`pin add` (1) and `pin rm` (2). CI runs 50 rounds of each mode on the
+`main` branch and on `ci/` branches.
 
 The soak runs the same load for a long time, with a clean unmount and a
 check every 600 s, and it reads the peak memory of the daemon (VmHWM):
 
 - A soak of 2 hours (12 cycles, 7231 s, GitHub `ubuntu-latest` runner,
-  2026-11-29) passes. The peak memory of the daemon per cycle was 68 to
+  2026-11-29, an older store format before format 9, no ref actor) passes. The peak memory of the daemon per cycle was 68 to
   88 MiB (first 76, last 82), below the cap of 512 MiB.
 
 What the tests do not check:

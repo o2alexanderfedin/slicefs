@@ -2,8 +2,8 @@
 phase: 36-rehash-crash-tests-and-docs
 plan: 04
 subsystem: testing
-tags: [crash-tests, refs, ctl-spool, docker, oracle, product-fault]
-status: blocked
+tags: [crash-tests, refs, ctl-spool, docker, oracle]
+status: complete
 
 requires:
   - phase: 36-rehash-crash-tests-and-docs
@@ -13,14 +13,15 @@ provides:
   - "crash_load refs-check --crashed: the commit rule (Oracle 4) and the snapshot tag rule"
   - "crash_load watch and crash_load live: kill on sight of one command class, live labels"
   - "crash.sh: actor in the stop mode, read-only mount of an actor tag or pin (ro=), liveop=, want=, the no-live-kill run rule"
-affects: [36-05, the fix plan of the product fault below]
+  - "docs: write-log.md 'The ref actor', the ref rules, 'Results'; limits.md 'What the crash tests check' with the 2026-12-01 runs"
+affects: [36-05]
 
 actuals:
-  tokens: 26000
-  tasks: 2
-  commits: 4
+  tokens: 34000
+  tasks: 3
+  commits: 7
 plan_head_before: 9f01f8f96564c3989b6581b5dc9f76a4cae466ec
-plan_head_after: see the commit of this summary (the last commit of the branch)
+plan_head_after: the commit of this summary (the last commit of the branch)
 
 tech-stack:
   added: []
@@ -30,95 +31,106 @@ tech-stack:
 
 key-files:
   created:
-    - .planning/phases/36-rehash-crash-tests-and-docs/runs/36-04/ (run logs and the small files of the failed round)
+    - .planning/phases/36-rehash-crash-tests-and-docs/runs/36-04/
   modified:
     - crates/slicefs-cli/examples/crash_load/refs.rs
     - crates/slicefs-cli/examples/crash_load/main.rs
     - scripts/docker-linux-test/crash.sh
     - docs/design/write-log.md
+    - docs/user/limits.md
 
 key-decisions:
   - "Kill on sight of one class per sight round (clone, commit, snapshot, pin-add, pin-rm in turn), polled every 200 microseconds by crash_load watch; 36-03 polled any ctl/*.running every 10 ms from bash and caught only slow requests"
   - "The target of main before a commit comes from root log (no lock, no ctl request), not root list (that goes through the mount and makes its own .running file)"
   - "The plain-commit rule is weaker than the snapshot rule: a parent is weak, so a GC frees a commit that main moved past and the walk of main can end at a pruned parent before H; such a pass counts as weak=. The snapshot tag keeps its commit, so the tag rule (listed at the printed commit) is strong"
-  - "The plan stopped at the product fault: no result tables in the docs, limits.md not changed"
+  - "The product fault that the first kill run found was fixed outside this plan (c394c24, branch fix/pruned-parent-read) and fast-forwarded into this branch"
 
-requirements-completed: []
+requirements-completed: [OPS-02]
 
-duration: about 60 min
+duration: about 2 h (with the stop for the product fault)
 completed: 2026-12-01
 ---
 
 # Phase 36 Plan 04: Every ref command in the crash rounds Summary
 
-**The ref actor now runs every SC2 command, the oracle checks acknowledged commits against the chain of main in a copy of the crashed store, a tag or pin of the actor mounts read-only after each crash, and the stop mode runs the actor. The first reported kill run found a product fault in round 2: `root log` of main fails with "commit ... is in the store but does not read" for a parent commit that a GC freed in part. The plan stopped there, as the launch rules say. OPS-02 is not done.**
+**The ref actor runs every SC2 command, the oracle checks each acknowledged commit against the chain of main in a copy of the crashed store, a tag or pin of the actor mounts read-only after each crash, and the stop mode runs the actor. The first kill run found a product fault in `root log` (fixed in `c394c24`). With the fix, a 20-round kill run passed with 8 live kills that cover every command class, and a 5-round stop run passed.**
 
-## Status: blocked by a product fault
+## Product fault and its fix
 
-Task 1 and Task 2 are done and committed. Task 3 is blocked: the 20-round kill run failed, so the result tables of `write-log.md` and `docs/user/limits.md` were not replaced. The Task 3 acceptance greps fail on purpose (`grep -c 'format 8'` is still 1 in each doc). The description text of `write-log.md` that the code commits made false is updated.
+The first 20-round kill run (`CRASH_SEED=3604000000000001`, rev `47630d7`) failed in round 2: `root log` of `main` stopped with "commit 1e3932... is in the store but does not read ... object not in the store: ObjectId(1e:8ab94dc4b6bf9ff8)". `1e3932` was a parent commit that no ref names. Scrub was clean, and the error repeated offline on a copy of the kept store.
 
-Warning for a merge: with this branch, `crash kill` (and `crash.yml`) fails each time the fault shows, because refs-check runs `root log` of every ref.
+Cause (from the debug session `.planning/debug/pruned-parent-read.md`): a commit object is two store objects, a chunk with the commit bytes and a manifest node whose ID is the commit key. A GC frees dead objects one at a time; in a mostly live pack it punches only whole 4 KiB blocks between kept records. So a GC can free the chunk of a dead parent and keep its node. `walk_log` took "the node is in the store" as "the commit is there" and called this normal pruned state damage (CMT-03, D14). The fault was on the read side only. The freed commit `r1-19` was made on the live mount before the kill, so the offline `root commit` of round 1 (see the process notes) is not part of the cause.
 
-## Product fault (for its own fix plan)
-
-Run: `CRASH_SEED=3604000000000001 CRASH_ROUNDS=20 scripts/docker-linux-test/run.sh crash kill` (log `target/36-04-crash-kill.log`, header `rev=47630d788908ebebf9bdbb555b6fc8f158f16522 dirty=no`, `kernel=7.2.12-orbstack-00394-gbecdd6130068 cpus=32 workers=8(default)`).
-
-```
-round 1/20 ... kill=time ... refs=23/23 live=no ro=- commits=0 gcs=0 remount_s=1 scrub=clean stats=ok gc=ok store_mib=44 time=29s result=PASS
-round 2/20 ... kill=time ... refs=27/27 live=no ro=- commits=1 gcs=0 remount_s=1 scrub=clean stats=ok store_mib=180 time=34s result=FAIL reason=refs-check: refs-check: FAIL command 1 (commit 1e564ca7...): no chain of main from a crashed copy
-RESULT crash-kill: FAIL round=2 reason=FAIL: refs-check: ...
-```
-
-The full refs-check output (`runs/36-04/refs-check.out`) has two kinds of lines:
-- `root log of main in the crashed copy does not read: ... commit 1e3932159f4e33e39c78636ea94a546a675215c418aafb63e6e47924bd05c2a590 is in the store but does not read: commit object ... is missing: object not in the store: ObjectId(1e:8ab94dc4b6bf9ff8)`
-- the same error for `root log` of main and of six refs of the actor (snapshot tags c2-5, c2-11, c2-17, c2-18 and pins r2-24, r2-26) in the store after the clean unmount: all chains that go through `1e3932`.
-
-Facts (each checked):
-- The error reproduces offline on the host on a copy of the kept `store-crashed`: `slicefs root log <copy> main` prints `r2-22` back to `r2-1`, then `r1-23` (`a567be6aff60`, 03:39:16Z), then the error on its parent `1e3932`.
-- `walk_log` (`crates/slicefs-cli/src/roots.rs`) prints `(pruned)` when `contains(to_id(key))` is false. Here `contains` is true, and `read_commit` (`crates/metadata/src/commit.rs`) fails because the chunk `1e:8ab94dc4b6bf9ff8` that the commit object names is not in the store.
-- `1e3932` is not the target of any ref in `root list` of the crashed copy; only the parent link of `r1-23` names it.
-- `slicefs scrub` of the crashed copy is clean (scrub does not read parents).
-- Round 1's refs-check passed, so `root log` of main read at the end of round 1 (before scrub, stats and the offline gc of round 1).
-- In round 2, every `S ... commit` and `S ... snapshot` record has `before` `-`: `root log` of main did not read before round 2's first command. In stop round 5 (another run, same binary) the same records have real hashes, so `root log` does read on a live mount; the fault was in the store at the start of round 2.
-- The commit `r1-23` has the time 03:39:16Z; the daemon of round 1 was killed at about 03:39:14.5 (the last FUSE lines before the kill). So the actor's `root commit -m r1-23` passed its daemon check just before the kill and ran offline. The offline recovery path of `root commit` replayed the write log and committed it. The round 1 remount found nothing to replay (no replay lines in `mount.log`). So round 1 tested the offline recovery path, not the remount replay.
-
-Likely cause (not proven): a GC (the offline `slicefs gc` at the end of round 1 is the first candidate) freed the chunk of the commit object `1e3932` but left its top object findable, or the offline replay commit wrote the commit object so that a GC frees its parts apart. Either way it breaks the rule of CMT-03 / D14: a parent that is gone must read as pruned, never as damage.
-
-Files: `.planning/phases/36-rehash-crash-tests-and-docs/runs/36-04/` (both run logs, `refs.journal`, `refs-check.out`, `refs.model`, `refs.out`, `t0.target`, `mount.log.gz`, the two smoke logs). The two stores are in `/Users/alexanderfedin/projects/slicefs/.claude/worktrees/agent-a8a9fabe5345cdd8b/target/36-04-evidence/failed-r2/` (`store-crashed/`, `store/`, 412 MiB with the other kept files). A cleanup of this worktree deletes them.
+Fix: `c394c24` "fix(roots): a parent that a GC freed in part reads as pruned" (branch `fix/pruned-parent-read`, built on this branch at `e823e29`; `e0d5e06` adds the debug file). This branch took both commits with `git merge --ff-only`. The files of the failed run stay in `runs/36-04/` (`crash-kill-fail-47630d7.log`, `refs.journal`, `refs-check.out`, `refs.model`, `refs.out`, `t0.target`, `mount.log.gz`).
 
 ## What was built
 
-- `crash_load refs` (`refs.rs`): the draw has seven classes (create, clone, delete, commit, snapshot, pin add, pin rm) with the same weight among the classes that are allowed now; a clone is a branch or a tag (half and half) of `main`, `t0` or an own ref; a pin add is `--ref main` or the hash of `t0` or of an own tag (half and half). At the bound of 16 own refs only `root delete` and `pin rm`. Snapshot tags are named `c<R>-<k>`. The `S` record of a commit carries main's target from `root log`, read just before the daemon check. The model line is `<id> <name> <kind> <target>`.
-- `refs-check` (`check`, `commit_rule`): rules 1 to 6 and 9 of CONTEXT [Oracle] for all commands. New: the kind and the printed target of each made ref, the asked hash of `pin add <hash>`, the ID of `pin rm`, the kind and target of model-in refs, the in-flight exemption by name for clone, pin add and snapshot, and the commit rule on `--crashed` (see key-decisions for why the plain rule is weaker). The pass line has `weak=`.
-- `crash_load watch` and `crash_load live`; `plan` prints `want=<class>`.
-- `crash.sh`: the stop mode starts the actor (a stop round whose actor ends before the stop fails); `crashed-check` before the remount, removed after refs-check; the read-only mount (`mnt $W/mnt $LIM_MOUNT --root "$id"`, `ls -A`, `umnt`) after refs-check, `ro=`; `want=`, `liveop=` and `ro=` on the round line; `end_run` prints `live rounds=`, a NOTE per class with no live kill, and fails a run of 10 or more rounds (not `CRASH_ONLY`) with no `live=yes` round.
+- `crash_load refs` (`refs.rs`): seven classes (create, clone, delete, commit, snapshot, pin add, pin rm) with the same weight among the classes that are allowed now. A clone is a branch or a tag (half and half) of `main`, `t0` or an own ref. A pin add is `--ref main` or the hash of `t0` or of an own tag (half and half). At the bound of 16 own refs, only `root delete` and `pin rm`. Snapshot tags are named `c<R>-<k>`. The `S` record of a commit has main's target from `root log`, read before the daemon check. The model line is `<id> <name> <kind> <target>`.
+- `refs-check` (`check`, `commit_rule`): rules 1 to 6 and 9 of CONTEXT [Oracle] for all commands; also the kind and printed target of each made ref, the asked hash of `pin add <hash>`, the ID of `pin rm`, the kind and target of model-in refs, the in-flight exemption by name for clone, pin add and snapshot. The commit rule runs on `--crashed`: H in the chain passes; the target before the request in the chain without H fails (main went back); a walk that ends at a pruned parent after at least one commit passes as `weak=`; any other chain fails.
+- Why the plain-commit rule is weaker than the snapshot rule: a parent is weak, so a GC frees a commit that main moved past, and the walk of main can end at a pruned parent before it reaches H. The rule cannot then tell a lost H from a freed H. The snapshot tag keeps its commit, so "the tag is listed at H" is a strong check.
+- `crash_load watch` (polls `ctl/` every 200 microseconds for a `.running` request of one class) and `crash_load live` (the labels of the `.running` files of the crashed copy); `plan` prints `want=<class>` (the sight rounds of a base seed take clone, commit, snapshot, pin-add, pin-rm in turn).
+- `crash.sh`: the stop mode starts the actor (a stop round whose actor ends before the stop fails); `crashed-check` before the remount, removed after refs-check; the read-only mount (`mnt $W/mnt $LIM_MOUNT --root "$id"`, `ls -A`, `umnt`) after refs-check, `ro=`; `want=`, `liveop=` and `ro=` on the round line; `end_run` prints `live rounds=`, a NOTE for each class with no live kill, and fails a run of 10 or more rounds (not `CRASH_ONLY`) with no `live=yes` round.
+- Docs: `write-log.md` has "The ref actor", the ref rules in "The check rule", the new "A round", the kept files, the round line, the end lines and a new "Results" subsection; `limits.md` "What the crash tests check" has the ref commands, the ref checks and the new results table. The 2026-11-29 crash tables are replaced. The soak numbers of 2026-11-29 stay (no new soak run), marked as an older store format.
 
-## Runs
+## Results
 
-| Run | Result | live=yes | Notes |
-|---|---|---|---|
-| Kill smoke, `CRASH_ONLY=3` (sight, want=clone) | PASS, 32 s | 1 (`liveop=clone`) | `refs=24/25 ro=ok`, `refs-check: pass d=24 s=25 inflight=clone refs=11 weak=0` |
-| Stop smoke, 2 rounds | PASS, 153 s | 0 | `refs=23/23`, `refs=28/28`, `ro=-`, `ro=ok` |
-| Kill, 20 rounds (reported) | FAIL in round 2 (product fault) | 0 | rounds 1 and 2 were time rounds; no sight round ran |
-| Stop, 5 rounds (reported) | PASS, 374 s | 0 | `refs=` 23/23, 28/28, 19/20, 23/23, 24/25; `ro=` -, ok, ok, ok, ok; all `scrub=clean gc=ok` |
+| Run | Rev | Result | Time | live=yes | Log |
+|---|---|---|---|---|---|
+| Kill, 20 rounds | `c394c24` | PASS | 813 s | 8 of 20 | `runs/36-04/crash-kill-pass-c394c24.log` |
+| Stop, 5 rounds | `47630d7` | PASS | 374 s | - | `runs/36-04/crash-stop-pass-47630d7.log` |
+| Kill, 20 rounds | `47630d7` | FAIL round 2 (the fault above) | - | 0 | `runs/36-04/crash-kill-fail-47630d7.log` |
+| Kill smoke, `CRASH_ONLY=3` | `47630d7` | PASS | 32 s | 1 (clone) | `runs/36-04/36-04-smoke-kill.log` |
+| Stop smoke, 2 rounds | `47630d7` | PASS | 153 s | - | `runs/36-04/36-04-smoke-stop.log` |
 
-All runs: seed `3604000000000001`, volumes `slicefs-target-3604`, `slicefs-cargo-3604`, `slicefs-crash-work-3604` (removed after the runs), a Mac with OrbStack (32 CPUs).
+All runs: base seed `3604000000000001`, a Mac with OrbStack, kernel `7.2.12-orbstack-00394-gbecdd6130068`, 32 CPUs, `workers=8(default)`, `format: slicefs-store 9`, `dirty=no`. The passing kill run was made by the coordinator after the fix. The stop run used the build before the fix, which changes only how `root log` reads a parent; it passed. The fix and the debug file came after the stop run, and no code of the actor or the driver changed after it.
 
-Live catches per command (the launch rule): `clone` 1 (the smoke only). `commit`, `snapshot`, `pin add` and `pin rm`: 0, because the reported kill run ended in round 2, before its first sight round (round 3). `create`: 0. `delete`: 0 in this plan. The stop mode does no kill on sight. No more rounds were run, because the launch rules say to stop at a product fault. `weak=` was 0 in every refs-check that passed (9 lines: 1 kill smoke, 2 stop smoke, 1 kill run, 5 stop run), so the pruned exemption of the commit rule was not used.
+Live catches per command (the passing kill run, `live rounds=8 of 20 ops=clone=1,clone-tag=1,commit=2,pin-hash=1,pin-rm=2,snapshot=1`):
 
-Stop-mode commit rule: the stop rounds acknowledged commits and snapshots with real `before` hashes (stop round 5: `S 5 snapshot c5-5 1ecc44c8...`, `S 22 commit 1e2c6b56...`), and refs-check passed, so the commit rule ran on real chains there. In the failed kill round, `before` was `-`, so only the "H in the chain" half could run.
+| Class | Live kills | Sight rounds |
+|---|---|---|
+| clone | 2 (clone 1, clone-tag 1) | 3 (`liveop=clone`), 9 (`liveop=clone-tag`) |
+| commit | 2 | 4, 13 |
+| snapshot | 1 | 5; round 14 reached the 20 s limit (`kill=sight-limit`) |
+| pin add | 1 (pin-hash) | 15; round 7 reached the 20 s limit; no `pin-ref` live kill |
+| pin rm | 2 | 8, 17 |
+| create, delete | 0 | no sight round looks for them |
+
+So each of the five new command classes was caught live at least once. Not caught live: `pin add --ref` (only `pin add <hash>` was), `root create` and `root delete` in this run (36-03 caught `delete` 6 times).
+
+Other numbers of the passing kill run: every round `scrub=clean stats=ok gc=ok`; `ro=ok` in 19 rounds (round 1 `ro=-`); `weak=12`, `9` and `6` in rounds 7, 18 and 19 (the three rounds with `gcs=1`), `weak=0` in the other 17, so 27 acknowledged commits passed only at a pruned parent; no `+m` in `matched=`. The stop run: `refs=` 23/23, 28/28, 19/20, 23/23, 24/25; `ro=` -, ok, ok, ok, ok; `weak=0` in each round; no `+m`.
+
+Each number of the new doc text and its log line:
+
+| Doc text | Log line |
+|---|---|
+| kill 20 rounds, PASS, 813 s | `RESULT crash-kill: PASS rounds=20 time=813s` |
+| 8 of 20 live | `live rounds=8 of 20 ops=clone=1,clone-tag=1,commit=2,pin-hash=1,pin-rm=2,snapshot=1` |
+| 10 sight rounds, 2 at the limit (pin-add, snapshot) | round lines 3, 4, 5, 7, 8, 9, 13, 14, 15, 17 (`kill=sight`/`sight-limit`); `NOTE round 7: no live pin-add request`, `NOTE round 14: no live snapshot request` |
+| clone 2 (1 + 1), commit 2, snapshot 1, pin add 1, pin rm 2 | the `live rounds=` line above |
+| 19 rounds `ro=ok`, round 1 `ro=-` | round lines 1 to 20 |
+| 27 weak commits in 3 rounds with `gcs=1` | `refs-check: pass ... weak=12` (round 7), `weak=9` (18), `weak=6` (19); round lines 7, 18, 19 `gcs=1` |
+| stop 5 rounds, PASS, 374 s | `RESULT crash-stop: PASS rounds=5 time=374s` |
+| stop `refs=` 19/20 to 28/28, `ro=ok` in 4 of 5, `weak=0` | stop round lines 1 to 5, `refs-check: pass` lines |
+| 41 s and 75 s per round | 813 / 20 = 40.65; 374 / 5 = 74.8 |
+| kernel 7.2.12-orbstack, 32 CPUs, 8 workers | `env kernel=7.2.12-orbstack-00394-gbecdd6130068 cpus=32 workers=8(default)` |
+| format 9 | `format: slicefs-store 9 (store header with feature flags, commits and refs)` |
+| no `+m` | no `matched=` field with `+` in either log |
 
 ## Task Commits
 
 1. Task 1: actor, oracle, watch and live, unit tests: `cb1876f` (feat)
 2. Task 2: crash.sh wiring: `47630d7` (feat)
-3. Docs: the design text that the code made false: `833b24c` (docs)
-4. This summary and the run files (docs)
+3. Docs, part 1: the design text that the code made false: `833b24c` (docs)
+4. First summary (blocked) and the run files: `e823e29` (docs)
+5. The fix of the product fault, from `fix/pruned-parent-read`: `c394c24` (fix), `e0d5e06` (debug file), not made in this plan
+6. Task 3: the results in the docs, the passing run log, this summary (docs)
+
+`commits: 7` counts `9f01f8f..HEAD` with the commit of this summary, the two fix commits included.
 
 ## Deviations from Plan
 
 **1. [Rule 2 - Missing check] Kill on sight of one command class, polled from Rust**
-- The launch message asks that each new command is caught live. 36-03's bash poll (every 10 ms, any `.running`) caught only `root delete`. Now `crash_load watch` polls every 200 microseconds for the class `want=`; the sight rounds of a run take the five classes in turn. This changes CONTEXT [Kill during a live request] ("any `ctl/*.running`, every 10 ms"); the design doc says the new rule. Commit `cb1876f`, `47630d7`.
+- The launch message asks that each new command is caught live. 36-03's bash poll (every 10 ms, any `.running`) caught only `root delete`. Now `crash_load watch` polls every 200 microseconds for the class `want=`, and the sight rounds of a run take the five classes in turn. This changes CONTEXT [Kill during a live request] ("any `ctl/*.running`, every 10 ms"); the design doc says the new rule. Commits `cb1876f`, `47630d7`.
 
 **2. [Rule 3 - Blocking] `main.rs` changed** (not in `files_modified`): new arguments, the `watch` and `live` subcommands, `want=` in `plan`, help texts. Commit `cb1876f`.
 
@@ -126,23 +138,26 @@ Stop-mode commit rule: the stop rounds acknowledged commits and snapshots with r
 
 **4. [Rule 2] A stop round fails when the actor ends before the stop** (else a short journal would pass and prove nothing).
 
-**5. Scope cut at the product fault:** Task 3 is not done (no new result tables; `docs/user/limits.md` unchanged; its text "What the crash tests check" is not false, only short of the ref rules). The plan's `verify` of Task 3 fails.
+**5. Product fault:** the plan stopped at the failed kill run as the launch rules say; the fix came from another branch (`c394c24`), and the passing 20-round kill run was made by the coordinator at `c394c24`, not by this agent. The stop run of this plan is at `47630d7`.
+
+**6. `target/36-04-crash-kill.log`:** the plan's verify reads this file. It is now a copy of the passing run log; the failed run log is `target/36-04-crash-kill-fail-47630d7.log`.
 
 ### Process notes
 
 - TDD: the tests of Task 1 were written first against `todo!()` bodies; 19 failed (RED), then all 75 passed (GREEN); the want-class change added one test (76). The RED state was not committed alone, because the launch rules need `cargo test --workspace` to pass before each commit.
 - An offline sanity run on the host (no mount; `slicefs seed`, the actor for 15 s against a `sleep` PID, then refs-check with `--crashed`) passed 3 rounds, and a negative control (a deleted model ref) failed as it must.
 - Branch: `feat/phase-36-plan-04` from `origin/develop`, as the launch message says (the plan text names `feat/phase-36-crash-refs-all`). Not pushed.
-- Test weakness seen in round 1: the window between the daemon check and the client's probe of the server lock lets an acknowledged command run offline after the kill (36-03 had the same window). The oracle allows it, but such a round does not test the remount replay.
+- Test weakness seen in round 1 of the failed run: the window between the daemon check and the client's probe of the server lock lets a command run offline after the kill (`r1-23`, time 03:39:16Z, after the kill at about 03:39:14.5). The oracle allows it, but such a round tests the offline recovery path of `root commit`, not the remount replay. 36-03 had the same window.
+- The Docker volumes of this plan (`slicefs-target-3604`, `slicefs-cargo-3604`, `slicefs-crash-work-3604`) are removed. The kept stores of the failed round are in `target/36-04-evidence/failed-r2/` of this worktree only.
 
 ## Gate Results
 
-- `scripts/safety/clippy.sh`: `CLIPPY os=Darwin toolchain=1.100.0 result=ok`, `UNSAFE files=39 tokens=179 result=ok`, `EXIT=0` (`target/36-04-gate/clippy.log`), on the code of `cb1876f`/`47630d7`.
-- Host `cargo test --workspace`: `EXIT=0`, 110 `test result: ok`, no FAILED (`target/36-04-gate/host-test-t1.log`), same code.
+- `scripts/safety/clippy.sh` on the final tree (`e0d5e06` plus the doc changes): `CLIPPY os=Darwin toolchain=1.100.0 result=ok`, `UNSAFE files=39 tokens=179 result=ok`, `EXIT=0` (`target/36-04-gate/clippy-final.log`)
+- Host `cargo test --workspace` on the final tree: `EXIT=0`, 110 `test result: ok`, no FAILED (`target/36-04-gate/host-test-final.log`)
+- Earlier, at `47630d7`: clippy ok, host tests `EXIT=0` (110 ok), Docker `run.sh test` `EXIT=0` (111 ok, at `833b24c`, alone).
 - `cargo test -p slicefs-cli --example crash_load`: 76 passed.
-- `bash -n scripts/docker-linux-test/crash.sh`: ok. Greps: `no round killed the daemon during a live request` 1, `LIM_MOUNT --root` 1, `crashed-check` 4, `--snapshot` in refs.rs >= 1, `"clone"\|"pin"` in refs.rs >= 2, `^### The ref actor` in write-log.md 1.
-- Docker `run.sh test`: `EXIT=0`, 111 `test result: ok`, no FAILED (`target/36-04-gate/docker-test.log`), at `833b24c`, with no crash run or host test beside it.
-- Crash runs: see "Runs" (kill FAIL on the product fault, stop PASS).
+- Task 3 verify: `RESULT crash-kill: PASS rounds=20` in `target/36-04-crash-kill.log`, `RESULT crash-stop: PASS` in `target/36-04-crash-stop.log`, `^### The ref actor` in `write-log.md`: all ok.
+- Acceptance greps: `^### The ref actor` 1; `format 8` 0 in `docs/user/limits.md` and 0 in `docs/design/write-log.md`; `no round killed the daemon during a live request` 1 and `LIM_MOUNT --root` 1 in `crash.sh`; `--snapshot` >= 1 and `"clone"\|"pin"` >= 2 in `refs.rs`.
 
 ## Known Stubs
 
@@ -150,10 +165,9 @@ None.
 
 ## Threat Flags
 
-None. No new network, auth or store-format surface; the changes are in the test tool and the test driver.
+None. No new network, auth or store-format surface; the changes are in the test tool, the test driver and the docs.
 
 ## Self-Check: PASSED
 
-- FOUND: `crates/slicefs-cli/examples/crash_load/refs.rs`, `runs/36-04/refs-check.out`, `target/36-04-evidence/failed-r2/store-crashed/`
-- FOUND: `cb1876f`, `47630d7`, `833b24c` (`git log 9f01f8f..HEAD`); the commit of this summary comes after them (`commits: 4`).
-- The Docker volumes `slicefs-target-3604`, `slicefs-cargo-3604` and `slicefs-crash-work-3604` are removed.
+- FOUND: `crates/slicefs-cli/examples/crash_load/refs.rs`, `runs/36-04/crash-kill-pass-c394c24.log`, `runs/36-04/crash-stop-pass-47630d7.log`
+- FOUND: `cb1876f`, `47630d7`, `833b24c`, `e823e29`, `c394c24`, `e0d5e06` (ancestors of HEAD)
