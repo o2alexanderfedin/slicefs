@@ -1,6 +1,6 @@
 ---
 phase: 36-rehash-crash-tests-and-docs
-fixed_at: 2026-12-02T07:45:00Z
+fixed_at: 2026-12-02T08:14:00Z
 review_path: .planning/phases/36-rehash-crash-tests-and-docs/36-REVIEW.md
 iteration: 1
 findings_in_scope: 6
@@ -11,7 +11,7 @@ status: all_fixed
 
 # Phase 36: Code Review Fix Report
 
-**Fixed at:** 2026-12-02T07:45:00Z
+**Fixed at:** 2026-12-02T08:14:00Z
 **Source review:** .planning/phases/36-rehash-crash-tests-and-docs/36-REVIEW.md
 **Iteration:** 1
 **Branch:** `fix/phase-36-review` (from `origin/develop`, with the review commit picked)
@@ -88,6 +88,16 @@ live can be `(pruned)`. Tests:
 
 The text `roots.md` asked for is added, and the help of `root log` is updated.
 
+Limit, for the human check: `root log` takes no lock. It builds the live set from the
+committed registry (`read_registry`), not from the registry of a running mount. On a mounted
+store, a race is possible: a ref is deleted, and an online GC frees its target, between the read
+of the registry and the step of the walk that reaches that commit as a parent. `root log` then
+reports an error where it printed `(pruned)` before. The window is the time of one walk. The
+same race already existed for the start of the chain (the target of the ref that is logged). On
+an unmounted store, there is no race. The crash actor reads `main` this way during a round. On
+an error, it records `-` as `before`; the commit rule does not need that value to prove a
+commit.
+
 ### IN-01: After the early stop of the path pass, `files_total` and `corrupted_roots` count less than the docs say
 
 **Status:** fixed (docs, as the review recommended)
@@ -111,25 +121,41 @@ gate; the next write-out after the commit starts the sync of these bytes.
 
 **Status:** fixed
 **Files modified:** `crates/slicefs-cli/src/rehash.rs`, `docs/design/chunk-store.md`, `docs/design/registry.md`
-**Commit:** b70a68c
+**Commits:** b70a68c, 63a86a2
 **Applied fix:** A live commit is now kept as `LiveCommit`: its key, its tree, and the indices of
 its live parents. The keys come from the registry with no read. `collect_old` reads each commit
 once. The rewrite reads each commit again, one at a time, and keeps only the old-to-new map.
-`parents_first` walks the live-parent indices. RAM bound: about 100 bytes per live commit, plus
-4 bytes per live parent. That is at most about 20 MB at the registry cap, and about 3 MB when
-each commit has one parent. The bound is in `chunk-store.md` ("Memory and disk"), in
-`registry.md`, and in the doc comment of `Old`. Tests:
+`parents_first` walks the live-parent indices. In 63a86a2, each stack frame of the walk is one
+commit on the path and the position of its next parent, so the stack holds at most one 16-byte
+frame per live commit. The old walk pushed one entry per live-parent link: up to about 33 MB at
+255 parents per commit. RAM bound: about 100 bytes per live commit, plus 4 bytes per live
+parent. That is at most about 20 MB at the registry cap, and about 3 MB when each commit has one
+parent. The old-to-new map and the walk stack come on top: about 70 and 16 bytes per commit.
+The bound is in `chunk-store.md` ("Memory and disk"), in `registry.md`, and in the doc comment
+of `Old`. Tests:
 - the parents-first order on the new form;
+- a chain of 20,000 commits listed child first;
+- commits with 255 live parents, shared by three children;
 - a live commit keeps only its live parents, in order.
 
 The 33 rehash integration tests still pass. They check that time, node and message stay the same.
 
 ## Verification
 
+- **Coverage** at `63a86a2` (HEAD code):
+  - command: `COVERAGE_FLOOR=95.00 scripts/docker-linux-test/run.sh coverage`, with separate
+    volumes and nothing else running;
+  - `COVERAGE tests workspace=95.45` (slicefs-cli 94.11, metadata 96.96, chunk-store 95.64);
+  - `COVERAGE floor=95.00 result=ok`, exit 0;
+  - this run also ran the instrumented `cargo test --workspace` on Linux at HEAD, with no
+    failure;
+  - `crash_load` is an example, so its lines are not counted (`coverage.sh` ignores
+    `examples/`).
+
 - **Where:** the gates ran in the main checkout of the fix branch (the worktree of this agent),
   not in a temporary worktree.
 - **Before each commit:**
-  - `cargo test --workspace`: 0 failed. The passed count went from 2318 to 2320 over the fixes.
+  - `cargo test --workspace`: 0 failed. The passed count went from 2318 to 2321 over the fixes.
   - `scripts/safety/clippy.sh` (toolchain 1.100.0): `result=ok`, and `UNSAFE ... result=ok`.
 - **Crash run** (WR-01 and WR-02 changed the crash tooling):
   - command: `CRASH_ROUNDS=10 scripts/docker-linux-test/run.sh crash kill`, with separate
@@ -143,7 +169,20 @@ The 33 rehash integration tests still pass. They check that time, node and messa
   - no round ended with `refs-freeze`.
 
   `docs/design/write-log.md` "Results" records this run (commit cb73373).
-- **Docker `run.sh test`** at `b70a68c` (all fixes), with separate volumes for this run:
+- **Second crash run, at HEAD:** the first run predates WR-03, which changed `root log`. The
+  oracle calls `root log` (the actor's `before`, the chain of the crashed copy, the log of each
+  ref). So the run was repeated with all fixes:
+  - command and volumes as above, with nothing else running;
+  - build `63a86a2`, `dirty=no`, base seed `a10f5df42380af49`;
+  - result: **PASS**, 10/10 rounds in 451 s;
+  - `live=yes` in 5 of 10 rounds (`clone-tag`, `commit`, `pin-ref`, `pin-rm` and `snapshot`,
+    1 each);
+  - `scrub=clean` and `ro=ok` in every round;
+  - `linked=9` in the one round with an online GC.
+
+  `write-log.md` "Results" records this run too.
+- **Docker `run.sh test`** at `b70a68c` (all fixes except the stack change of 63a86a2), with
+  separate volumes for this run:
   - final run: PASS, 2435 passed and 0 failed (the workspace and the `fuser` lib tests),
     exit 0;
   - first try: it ran at the same time as the local gate (CPU load), and 3 timing tests of
@@ -155,6 +194,6 @@ The 33 rehash integration tests still pass. They check that time, node and messa
 
 ---
 
-_Fixed: 2026-12-02T07:45:00Z_
+_Fixed: 2026-12-02T08:14:00Z_
 _Fixer: Claude (gsd-code-fixer)_
 _Iteration: 1_

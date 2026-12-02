@@ -821,6 +821,13 @@ commits passed through the links of the log past a pruned parent
 (`linked=10`, `9`, `1` and `8`); in the other 6 rounds, `linked=0`. No
 round ended with `refs-freeze`.
 
+A second run on the build with all fixes of the review (WR-03 changed
+`root log`, which the oracle uses), build `63a86a2` (`dirty=no`), base
+seed `a10f5df42380af49`: `crash kill`, 10 rounds, PASS, 451 s, `live=yes`
+in 5 of 10 rounds (`clone-tag`, `commit`, `pin-ref`, `pin-rm`, `snapshot`,
+1 each), `scrub=clean` and `ro=ok` in every round, `linked=9` in the one
+round with an online GC.
+
 The soak run of 2026-11-29 on a GitHub `ubuntu-latest` runner used an older
 store format (before format 9) and no ref actor: 2 hours, 12 cycles,
 7231 s, PASS (CI run 46304713880), VmHWM 68 to 88 MiB, cap 512 MiB.
