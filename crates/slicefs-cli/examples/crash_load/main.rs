@@ -8,14 +8,18 @@
 //! - `check`: the subtree after a crash (or a clean unmount) against the
 //!   journal and the model
 //! - `manifest`: one line per entry below a folder (path, type, size, BLAKE3)
-//! - `refs`: the ref actor (Phase 36): `root create` and `root delete` on the
+//! - `refs`: the ref actor (Phase 36): the root and pin commands on the
 //!   store of a live mount, with a journal outside the mount
 //! - `refs-check`: the refs of an unmounted store after a crash against the
 //!   journal and the model of the actor
+//! - `watch`: wait for a live request of one command class in `ctl/` (the
+//!   kill on sight)
+//! - `live`: the labels of the live requests in `ctl/` of a crashed store
 //!
 //! Exit status: 0 ok or pass, 1 the check failed (or a command of `refs`
 //! failed with a text that is not a `Gone` text), 2 a usage or input error,
-//! 3 an operation failed in `run`, or the daemon is gone in `refs`.
+//! 3 an operation failed in `run`, or the daemon is gone in `refs`, 4 no
+//! request of the class ran before the limit of `watch`.
 
 mod check;
 mod content;
@@ -46,7 +50,8 @@ enum ModeArg {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Print `round=R seed=<16 hex> kill_after_ms=<n> kill=<time|sight>`.
+    /// Print `round=R seed=<16 hex> kill_after_ms=<n> kill=<time|sight>
+    /// want=<class>` (the class of command that a kill on sight waits for).
     Plan {
         #[arg(long, value_parser = parse_hex)]
         base_seed: u64,
@@ -118,10 +123,14 @@ enum Cmd {
         /// The PID of the mount daemon; the actor checks it before each command.
         #[arg(long)]
         daemon_pid: u32,
+        /// The target of the setup tag (its hex as `root list` prints it), a
+        /// hash for `pin add <hash>`.
+        #[arg(long)]
+        tag_target: String,
     },
     /// Check the refs of an unmounted store against the journal (a journal
     /// that is not there is an empty one) and the model of the actor; print
-    /// `refs-check: pass d=<n> s=<n> inflight=<create|delete|-> refs=<n>`.
+    /// `refs-check: pass d=<n> s=<n> inflight=<label|-> refs=<n> weak=<n>`.
     RefsCheck {
         /// The `slicefs` binary.
         #[arg(long)]
@@ -140,6 +149,28 @@ enum Cmd {
         /// The first target of the setup tag (its hex as `root list` prints it).
         #[arg(long)]
         tag_target: String,
+        /// A copy of the crashed store, made before the remount: the chain
+        /// of main for the commit rule.
+        #[arg(long)]
+        crashed: Option<PathBuf>,
+    },
+    /// Poll DIR (the `ctl/` of a store) every 200 microseconds until a
+    /// request of the class WANT runs; print its label and exit 0, or exit 4
+    /// at the limit.
+    Watch {
+        #[arg(long)]
+        ctl: PathBuf,
+        /// clone, commit, snapshot, pin-add, pin-rm, create, delete or any.
+        #[arg(long)]
+        want: String,
+        #[arg(long, default_value_t = 20000)]
+        limit_ms: u64,
+    },
+    /// Print the labels of the `<id>.running` files of DIR, one line,
+    /// comma-separated (an empty line when none).
+    Live {
+        #[arg(long)]
+        ctl: PathBuf,
     },
 }
 
@@ -157,6 +188,15 @@ pub fn plan(base: u64, r: u64, max: u64) -> (u64, u64) {
 /// a live ctl request after the kill time), half and half by the seed.
 pub fn kill_kind(seed: u64) -> &'static str {
     if splitmix(seed ^ 0x6B69_6C6C_6B69_6E64) & 1 == 0 { "time" } else { "sight" }
+}
+
+/// The command class that a kill on sight of round `round` waits for: the
+/// sight rounds of a base seed take the classes in turn
+/// ([`refs::want_of`]). It depends only on the base seed and the round, so
+/// `CRASH_ONLY=R` gives the class of round R of the full run.
+pub fn want(base: u64, round: u64) -> &'static str {
+    let before = (1..round).filter(|&r| kill_kind(plan(base, r, 3000).0) == "sight").count();
+    refs::want_of(before as u64)
 }
 
 /// Reads a model file: the model and the BLAKE3 hex of the file bytes.
@@ -227,7 +267,7 @@ fn main() -> ExitCode {
                 Err("--kill-max-ms must be at least 3000".into())
             } else {
                 let (seed, kill) = plan(base_seed, round, kill_max_ms);
-                println!("round={round} seed={seed:016x} kill_after_ms={kill} kill={}", kill_kind(seed));
+                println!("round={round} seed={seed:016x} kill_after_ms={kill} kill={} want={}", kill_kind(seed), want(base_seed, round));
                 Ok(0)
             }
         }
@@ -248,10 +288,17 @@ fn main() -> ExitCode {
             }
             0
         }),
-        Cmd::Refs { bin, store, seed, round, journal, model_in, daemon_pid } => {
-            refs::run_actor(&refs::ActorArgs { bin: &bin, store: &store, seed, round, journal: &journal, model_in: &model_in, daemon_pid })
-        }
-        Cmd::RefsCheck { bin, store, journal, model_in, model_out, tag_name, tag_target } => refs::run_check(&refs::CheckArgs {
+        Cmd::Refs { bin, store, seed, round, journal, model_in, daemon_pid, tag_target } => refs::run_actor(&refs::ActorArgs {
+            bin: &bin,
+            store: &store,
+            seed,
+            round,
+            journal: &journal,
+            model_in: &model_in,
+            daemon_pid,
+            tag_target: &tag_target,
+        }),
+        Cmd::RefsCheck { bin, store, journal, model_in, model_out, tag_name, tag_target, crashed } => refs::run_check(&refs::CheckArgs {
             bin: &bin,
             store: &store,
             journal: &journal,
@@ -259,7 +306,19 @@ fn main() -> ExitCode {
             model_out: &model_out,
             tag_name: &tag_name,
             tag_target: &tag_target,
+            crashed: crashed.as_deref(),
         }),
+        Cmd::Watch { ctl, want, limit_ms } => Ok(match refs::watch(&ctl, &want, std::time::Duration::from_millis(limit_ms)) {
+            Some(label) => {
+                println!("{label}");
+                0
+            }
+            None => 4,
+        }),
+        Cmd::Live { ctl } => {
+            println!("{}", refs::running_labels(&ctl).join(","));
+            Ok(0)
+        }
     };
     match r {
         Ok(c) => ExitCode::from(c),
@@ -299,6 +358,18 @@ mod tests {
 
     /// Half of the rounds kill on sight of a live request (CONTEXT [Kill
     /// during a live request]).
+    #[test]
+    fn the_sight_rounds_take_the_classes_in_turn() {
+        let base = 0x3604_0000_0000_0001;
+        let sight: Vec<&str> = (1..=20).filter(|&r| kill_kind(plan(base, r, 75000).0) == "sight").map(|r| want(base, r)).collect();
+        assert!(sight.len() >= 5, "{sight:?}");
+        for (i, w) in sight.iter().enumerate() {
+            assert_eq!(*w, refs::CLASSES[i % refs::CLASSES.len()], "{sight:?}");
+        }
+        // The seed of a round does not depend on the largest kill time.
+        assert_eq!(plan(base, 7, 3000).0, plan(base, 7, 75000).0);
+    }
+
     #[test]
     fn half_of_the_rounds_kill_on_sight() {
         let sight = (0..1000).filter(|&r| kill_kind(plan(0x1234_5678, r, 75000).0) == "sight").count();

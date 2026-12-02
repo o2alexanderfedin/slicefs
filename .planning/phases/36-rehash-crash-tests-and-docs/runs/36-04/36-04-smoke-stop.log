@@ -1,0 +1,37 @@
+crash-host: mode=stop seed=3604000000000001 rounds=2 out=<worktree>/target/crash-out containers=slicefs-crash-3604000000000001-r<R>
+crash-test mode=stop base_seed=3604000000000001 rounds=2 only=- procs=4 rate_kib=1024 kill_ms=3000-75000 plant=- build=release rev=47630d788908ebebf9bdbb555b6fc8f158f16522 code=0e34dcb5a199a15b500e624e8e29e859675ddad3 dirty=no
+env kernel=7.2.12-orbstack-00394-gbecdd6130068 cpus=32 workers=8(default) commit_interval=default gc_interval=default
+format: slicefs-store 9 (store header with feature flags, commits and refs)
+LOAD STARTED round=1 seed=bacde483b4c13edb kill_after_ms=25481
+host: round 1 killed after 25481 ms
+check p0: pass k=328 lo=328 hi=328 ops=328
+check p1: pass k=450 lo=445 hi=450 ops=450
+check p2: pass k=402 lo=397 hi=402 ops=402
+check p3: pass k=480 lo=471 hi=480 ops=480
+refs-check: pass d=23 s=23 inflight=- refs=4 weak=0
+round 1/2 seed=bacde483b4c13edb kill_after_ms=25481 ops=328,450,402,480 fsynced=328,445,397,471 matched=328,450,402,480 refs=23/23 live=no ro=- commits=0 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=34 time=74s result=PASS
+LOAD STARTED round=2 seed=68db3ce25f84070d kill_after_ms=29857
+host: round 2 killed after 29857 ms
+check p0: pass k=439 lo=436 hi=439 ops=439
+check p1: pass k=664 lo=649 hi=664 ops=664
+check p2: pass k=470 lo=466 hi=470 ops=470
+check p3: pass k=363 lo=363 hi=363 ops=363
+refs-check: pass d=28 s=28 inflight=- refs=14 weak=0
+round 2/2 seed=68db3ce25f84070d kill_after_ms=29857 ops=439,664,470,363 fsynced=436,649,466,363 matched=439,664,470,363 refs=28/28 live=no ro=ok commits=1 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=103 time=79s result=PASS
+stats: SliceFS Store Statistics
+stats: ========================
+stats: Logical bytes    : 67.71 MiB (71001207 bytes)
+stats: Unique content   : 67.71 MiB (71001207 bytes) (each distinct file content once)
+stats: CAS bytes        : 166.08 MiB (174143243 bytes) (packs/, apparent size)
+stats: CAS on disk      : 166.09 MiB (174153728 bytes) (packs/, allocated blocks)
+stats: Host disk used   : 166.28 MiB (174358528 bytes) (whole store, allocated blocks)
+stats: File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+stats: Overall ratio    : 0.41x (logical / CAS bytes; block dedup and format cost included)
+stats: Content sharing  : 83 unique, 0 shared by 2, 0 shared by 3+
+stats: Mounted          : no
+stats: Store format     : 9
+stats: Chunk profile    : 4/8/32 KiB
+stats: Feature flags    : incompat refs (needs SliceFS v2.5; known here)
+stats: Access           : read-write
+RESULT crash-stop: PASS rounds=2 time=153s
+EXIT=0

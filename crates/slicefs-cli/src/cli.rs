@@ -439,9 +439,10 @@ pub enum RootCmd {
     ///
     /// One line for each commit: the short hash, the time (UTC), the first 8
     /// hex digits of the node and the message. The chain ends at the first
-    /// parent that is not in the store (a GC frees such a parent); the last
-    /// line is then `(pruned)` and the short hash of that parent. A parent that
-    /// is in the store and does not read is an error. With `--json`, the
+    /// parent that is gone, in whole or in part (a GC frees such a parent
+    /// one object at a time); the last line is then `(pruned)` and the short
+    /// hash of that parent. A parent whose objects are all in the store and
+    /// do not read is an error. With `--json`, the
     /// command prints full 66 digit hashes. It takes no lock, so it also runs
     /// while the store is mounted.
     Log {

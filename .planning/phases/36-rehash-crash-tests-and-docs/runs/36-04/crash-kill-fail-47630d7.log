@@ -1,0 +1,35 @@
+crash-test mode=kill base_seed=3604000000000001 rounds=20 only=- procs=4 rate_kib=1024 kill_ms=3000-75000 plant=- build=release rev=47630d788908ebebf9bdbb555b6fc8f158f16522 code=0e34dcb5a199a15b500e624e8e29e859675ddad3 dirty=no
+env kernel=7.2.12-orbstack-00394-gbecdd6130068 cpus=32 workers=8(default) commit_interval=default gc_interval=default
+format: slicefs-store 9 (store header with feature flags, commits and refs)
+LOAD STARTED round=1 seed=bacde483b4c13edb kill_after_ms=25481
+check p0: pass k=310 lo=306 hi=311 ops=311
+check p1: pass k=450 lo=445 hi=451 ops=451
+check p2: pass k=358 lo=355 hi=360 ops=360
+check p3: pass k=462 lo=458 hi=463 ops=463
+refs-check: pass d=23 s=23 inflight=- refs=4 weak=0
+round 1/20 seed=bacde483b4c13edb kill_after_ms=25481 kill=time ops=311,451,360,463 fsynced=306,445,355,458 matched=310,450,358,462 refs=23/23 live=no ro=- commits=0 gcs=0 remount_s=1 scrub=clean stats=ok gc=ok store_mib=44 time=29s result=PASS
+LOAD STARTED round=2 seed=68db3ce25f84070d kill_after_ms=29857
+check p0: pass k=741 lo=739 hi=742 ops=742
+check p1: pass k=658 lo=649 hi=659 ops=659
+check p2: pass k=306 lo=299 hi=307 ops=307
+check p3: pass k=397 lo=396 hi=398 ops=398
+refs-check: FAIL command 1 (commit 1e564ca7ff6a74d51dca1c24d26e4639632c69ad588035469b0fc6050aab53694b): no chain of main from a crashed copy
+refs-check: FAIL command 5 (commit 1eb69f29e3fce78cd236feaa06787f43ed30e913c269d4cc505e914e26f654d865): no chain of main from a crashed copy
+refs-check: FAIL command 7 (commit 1e7757efa9ea2e8bc1c806e11d55426446f9a4d556877bc5662ddd8d05934fb5bd): no chain of main from a crashed copy
+refs-check: FAIL command 9 (commit 1e12a2a5a65adaa71c6631a0273438776d369bbd8f2932eef00c6ddc3325f5bf7a): no chain of main from a crashed copy
+refs-check: FAIL command 11 (commit 1eb4d7bd6a21b97aac39fbb553484fdc745560779fb00fb2d9738aaaa84465a8ec): no chain of main from a crashed copy
+refs-check: FAIL command 16 (commit 1ec6c6d642f482ad7332670dcda10abb0c21275eda6f8daf949a6cded8645ecd1f): no chain of main from a crashed copy
+refs-check: FAIL command 17 (commit 1eb9c5d825275e151b70fd8ba02e7c78d0eca3c5af1c4df38bc1b5e3aab28a8d70): no chain of main from a crashed copy
+refs-check: FAIL command 18 (commit 1e326d7c4dc8cdca4a731d554b858cc647accb6fb5635e3e22354266e3904b4c92): no chain of main from a crashed copy
+refs-check: FAIL command 22 (commit 1e34e6d2736f8b8de9359446db3328710416cf1359ce659d2dd45656b142056723): no chain of main from a crashed copy
+refs-check: FAIL root log of main in the crashed copy does not read: status 1: {"error":"commit 1e3932159f4e33e39c78636ea94a546a675215c418aafb63e6e47924bd05c2a590 is in the store but does not read: commit object ObjectKey([30, 57, 50, 21, 159, 78, 51, 227, 156, 120, 99, 110, 169, 74, 84, 106, 103, 82, 21, 196, 24, 170, 251, 99, 230, 228, 121, 36, 189, 5, 194, 165, 144]) is missing: object not in the store: ObjectId(1e:8ab94dc4b6bf9ff8)"}
+refs-check: FAIL root log of ref 01a234d5-6716-7846-951c-dd41b3137bdc does not read: status 1: slicefs root error: commit 1e3932159f4e33e39c78636ea94a546a675215c418aafb63e6e47924bd05c2a590 is in the store but does not read: commit object ObjectKey([30, 57, 50, 21, 159, 78, 51, 227, 156, 120, 99, 110, 169, 74, 84, 106, 103, 82, 21, 196, 24, 170, 251, 99, 230, 228, 121, 36, 189, 5, 194, 165, 144]) is missing: object not in the store: ObjectId(1e:8ab94dc4b6bf9ff8)
+refs-check: FAIL root log of ref 01a234d5-ed39-75f9-8801-d86d3d984675 does not read: status 1: slicefs root error: commit 1e3932159f4e33e39c78636ea94a546a675215c418aafb63e6e47924bd05c2a590 is in the store but does not read: commit object ObjectKey([30, 57, 50, 21, 159, 78, 51, 227, 156, 120, 99, 110, 169, 74, 84, 106, 103, 82, 21, 196, 24, 170, 251, 99, 230, 228, 121, 36, 189, 5, 194, 165, 144]) is missing: object not in the store: ObjectId(1e:8ab94dc4b6bf9ff8)
+refs-check: FAIL root log of ref 01a234d6-08fc-79f9-adbb-b2d9c0b7fac0 does not read: status 1: slicefs root error: commit 1e3932159f4e33e39c78636ea94a546a675215c418aafb63e6e47924bd05c2a590 is in the store but does not read: commit object ObjectKey([30, 57, 50, 21, 159, 78, 51, 227, 156, 120, 99, 110, 169, 74, 84, 106, 103, 82, 21, 196, 24, 170, 251, 99, 230, 228, 121, 36, 189, 5, 194, 165, 144]) is missing: object not in the store: ObjectId(1e:8ab94dc4b6bf9ff8)
+refs-check: FAIL root log of ref 01a234d6-2322-7c0b-bafd-3eb076fa232e does not read: status 1: slicefs root error: commit 1e3932159f4e33e39c78636ea94a546a675215c418aafb63e6e47924bd05c2a590 is in the store but does not read: commit object ObjectKey([30, 57, 50, 21, 159, 78, 51, 227, 156, 120, 99, 110, 169, 74, 84, 106, 103, 82, 21, 196, 24, 170, 251, 99, 230, 228, 121, 36, 189, 5, 194, 165, 144]) is missing: object not in the store: ObjectId(1e:8ab94dc4b6bf9ff8)
+refs-check: FAIL root log of ref 01a234d6-2726-7ce9-9043-99790cb32c0d does not read: status 1: slicefs root error: commit 1e3932159f4e33e39c78636ea94a546a675215c418aafb63e6e47924bd05c2a590 is in the store but does not read: commit object ObjectKey([30, 57, 50, 21, 159, 78, 51, 227, 156, 120, 99, 110, 169, 74, 84, 106, 103, 82, 21, 196, 24, 170, 251, 99, 230, 228, 121, 36, 189, 5, 194, 165, 144]) is missing: object not in the store: ObjectId(1e:8ab94dc4b6bf9ff8)
+refs-check: FAIL root log of ref 01a234d6-43b9-7fba-b2df-d1f02c588a1a does not read: status 1: slicefs root error: commit 1e3932159f4e33e39c78636ea94a546a675215c418aafb63e6e47924bd05c2a590 is in the store but does not read: commit object ObjectKey([30, 57, 50, 21, 159, 78, 51, 227, 156, 120, 99, 110, 169, 74, 84, 106, 103, 82, 21, 196, 24, 170, 251, 99, 230, 228, 121, 36, 189, 5, 194, 165, 144]) is missing: object not in the store: ObjectId(1e:8ab94dc4b6bf9ff8)
+refs-check: FAIL root log of ref 01a234d6-4aca-79ac-b922-9ece4d6f4019 does not read: status 1: slicefs root error: commit 1e3932159f4e33e39c78636ea94a546a675215c418aafb63e6e47924bd05c2a590 is in the store but does not read: commit object ObjectKey([30, 57, 50, 21, 159, 78, 51, 227, 156, 120, 99, 110, 169, 74, 84, 106, 103, 82, 21, 196, 24, 170, 251, 99, 230, 228, 121, 36, 189, 5, 194, 165, 144]) is missing: object not in the store: ObjectId(1e:8ab94dc4b6bf9ff8)
+round 2/20 seed=68db3ce25f84070d kill_after_ms=29857 kill=time ops=742,659,307,398 fsynced=739,649,299,396 matched=741,658,306,397 refs=27/27 live=no ro=- commits=1 gcs=0 remount_s=1 scrub=clean stats=ok store_mib=180 time=34s result=FAIL reason=refs-check: refs-check: FAIL command 1 (commit 1e564ca7ff6a74d51dca1c24d26e4639632c69ad588035469b0fc6050aab53694b): no chain of main from a crashed copy
+kept the files of round 2 in failed-r2/
+RESULT crash-kill: FAIL round=2 reason=FAIL: refs-check: refs-check: FAIL command 1 (commit 1e564ca7ff6a74d51dca1c24d26e4639632c69ad588035469b0fc6050aab53694b): no chain of main from a crashed copy
