@@ -26,8 +26,8 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 **Goal:** Choose, by a measured comparison of 3 prototypes, one set of traits and data types that lets SliceFS run on more than one kind of storage, then move SliceFS onto it with the local file-system backend.
 
 **Target features:**
-- Research of storage abstractions in other systems and of the target backends: local FS, S3 / object store, NVMe 2.0 KV through a simulator (research finds the exact tool, for example NVMeVirt or FEMU), and an in-memory fault mock.
-- Three different prototype designs of the abstraction. Each covers chunk and pack data, the root log / write log, and temp and control files, and each runs on all four backends.
+- Research of storage abstractions in other systems and of the target backends: local FS, S3 / object store, and an in-memory fault mock. NVMe 2.0 KV is postponed to a later milestone (owner, 2026-12-02); the design must not block it.
+- Three different prototype designs of the abstraction. Each covers chunk and pack data, the root log / write log, and temp and control files, and each runs on all three backends.
 - A scored comparison by bench numbers, backend fit, crash semantics and code impact, and a written decision (ADR).
 - SliceFS moved onto the chosen abstraction with the local FS backend: same tests green, no bench loss, coverage at or above 95%.
 
@@ -117,7 +117,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 
 ### Active
 
-- [ ] Storage abstraction chosen from 3 measured prototypes (local FS, S3, NVMe KV simulator, memory mock) — v2.5
+- [ ] Storage abstraction chosen from 3 measured prototypes (local FS, S3, memory mock) — v2.5
 - [ ] SliceFS runs on the chosen abstraction with the local FS backend, no test or bench loss — v2.5
 - [ ] Migration path between store formats (#155) — deferred until users need it
 
@@ -128,6 +128,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - Network protocol design — depends on distributed topology decisions
 - GUI or management UI — CLI-first
 - Windows support — winfsp-rs GPL-3 license issue, deferred
+- NVMe 2.0 KV backend and its simulator — postponed by the owner (2026-12-02); the simulators (NVMeVirt, FEMU) need a kernel module or a VM, which OrbStack Docker cannot host
 - Segment-level compression (Option C) — not needed: zstd per stored object covers it
 
 ## Context
