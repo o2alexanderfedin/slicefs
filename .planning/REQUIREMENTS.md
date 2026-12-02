@@ -58,9 +58,9 @@
 
 ### Rehash, scrub, crash tests, docs
 
-- [ ] **OPS-01**: `slicefs rehash` rewrites every ref target and every live commit (parents first; a pruned parent keeps its old hash and is tolerated), and `scrub` checks every ref and does not count a pruned parent as damage.
-- [ ] **OPS-02**: The crash tests (kill -9 rounds) include root create, clone, delete, commit, pin add/rm and a kill during a live request; after each crash every ref reads back and scrub finds no missing object.
-- [ ] **OPS-03**: `docs/design/registry.md` (new), `store-format.md`, `write-log.md` and `docs/user/limits.md` describe commits, refs, the registry, GC roots and the limits.
+- [x] **OPS-01**: `slicefs rehash` rewrites every ref target and every live commit (parents first; a pruned parent keeps its old hash and is tolerated), and `scrub` checks every ref and does not count a pruned parent as damage.
+- [x] **OPS-02**: The crash tests (kill -9 rounds) include root create, clone, delete, commit, pin add/rm and a kill during a live request; after each crash every ref reads back and scrub finds no missing object.
+- [x] **OPS-03**: `docs/design/registry.md` (new), `store-format.md`, `write-log.md` and `docs/user/limits.md` describe commits, refs, the registry, GC roots and the limits.
 
 ## Future Requirements (deferred)
 
@@ -126,9 +126,9 @@
 | GC-03 | Phase 32 | Complete |
 | LIVE-01 | Phase 35 | Complete |
 | LIVE-02 | Phase 35 | Complete |
-| OPS-01 | Phase 36 | Pending |
-| OPS-02 | Phase 36 | Pending |
-| OPS-03 | Phase 36 | Pending |
+| OPS-01 | Phase 36 | Complete |
+| OPS-02 | Phase 36 | Complete |
+| OPS-03 | Phase 36 | Complete |
 
 **Coverage:**
 - v1 requirements: 32 total

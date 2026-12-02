@@ -31,13 +31,13 @@
     {
       "number": "36",
       "name": "Rehash, crash tests and docs",
-      "status": "pending"
+      "status": "complete"
     }
   ],
   "next": {
-    "command": "/gsd-progress --next",
-    "label": "Advance to the next step (plan phase 36)",
-    "reason": "Phase 6 of 6 — needs a plan"
+    "command": "/gsd-new-milestone",
+    "label": "Start a new milestone",
+    "reason": "All phases complete — start a new milestone"
   },
-  "updated_at": "2026-12-02T00:17:15.132Z"
+  "updated_at": "2026-12-02T08:58:38.885Z"
 }
