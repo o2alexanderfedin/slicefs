@@ -4322,9 +4322,10 @@ impl SliceFsFilesystem {
         // fsync may already have made durable: `finish_commit` syncs them
         // before it logs the root. A crash before that replays them on top
         // of the old root and the old log, where they change nothing.
-        // No write-behind wait under the exclusive gate (issue #170): the
-        // records still start background syncs of the log, but a wait for
-        // one would stop every request. The bytes are at most the dirty budget.
+        // No write-behind step under the exclusive gate (issue #170): no
+        // background sync starts and nothing waits here (a wait would stop
+        // every request); the next write-out after the commit starts the
+        // sync of these bytes. The bytes are at most the dirty budget.
         let relog_bytes = metadata::segment::writer::unpaced(|| -> Result<u64, MetaError> {
             let mut relog_bytes = 0u64;
             for Item { ino, time, ctime, what } in items {
