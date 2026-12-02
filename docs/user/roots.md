@@ -872,6 +872,14 @@ commit <66 hex digits> is not in the store, but a ref or the head names it; run 
 If it is gone only in part, the message is the `does not read` message
 above.
 
+The command reads the refs once, when it starts. On a mounted store, a
+`root delete` and a GC can run while the command reads the chain. Then a
+parent that a ref named at the start can be gone. So before the command
+gives one of the two errors above, it reads the refs again, one time. If no
+ref and not the head names the parent now, the command prints `(pruned)` for
+it, and does not give an error. The command reads the refs again only in
+this case, not for each commit.
+
 The target commit of the ref is not a weak link: a GC keeps all of its
 objects. If it is not in the store, the command stops with exit code 1 and
 this message:
@@ -883,6 +891,15 @@ the target commit <66 hex digits> is not in the store; run slicefs scrub
 If its top object is in the store but it does not read (also when one of its
 objects is missing), the command stops with exit code 1 and the message
 `commit <66 hex digits> is in the store but does not read: <reason>`.
+
+Before the command gives one of these two errors, it reads the refs again,
+one time. If the ref does not name the target commit now (a `root delete`,
+or a commit that moved the ref, while the command ran on a mounted store),
+the command stops with exit code 1 and this message:
+
+```
+the target commit <66 hex digits> is gone, and the ref no longer names it: the ref changed or was deleted while the log ran; run the command again
+```
 
 The other errors are the errors of the `<ref>` argument (see above). A line
 that the command already printed stays on stdout when an error stops the

@@ -51,7 +51,14 @@ target of a ref) must read whole. So must a parent that is live: the target
 of a ref or the head commit (review WR-03). Every GC marks these whole, so
 a live parent that is gone, in whole or in part, is damage and an error.
 `run_log` gives `walk_log` the set of live commits (at most `MAX_REFS` + 1
-keys).
+keys). This set is the committed state at the start of the walk. On a
+mounted store, a ref delete and a GC during the walk can free a commit that
+was live then. So a kept key that is gone (in whole or in part) makes
+`walk_log` read the committed registry again, one time (`recheck_in`). A
+parent that no ref and not the head names in that state is `(pruned)`. A
+start that the ref no longer names gives an error that says that the ref
+changed while the log ran. Otherwise the old error stays. The re-read runs
+only on this failure path, so the normal walk costs nothing more.
 
 ## Refs
 
