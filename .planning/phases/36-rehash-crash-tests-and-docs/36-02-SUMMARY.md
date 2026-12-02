@@ -15,9 +15,9 @@ affects: [36-05 docs check, scrub --json readers]
 actuals:
   tokens: 7630
   tasks: 2
-  commits: 2
+  commits: 4
 plan_head_before: 66c3591
-plan_head_after: 8537576b3240bf9ee978ed740a8d2e6064a2003b
+plan_head_after: 79851056db992861c0e453d861a24e0a85a2beb7
 tech-stack:
   added: []
   patterns:
@@ -51,6 +51,8 @@ Branch `feat/phase-36-plan-02` (from `origin/plan/phase-36`, as the orchestrator
 |------|--------|---------|
 | 1 (tracer) | a874679 | per-ref roots for steps 1 and 3, `RootLabel` enum, `FileUse.ref_id` (`rename = "ref"`), `FileUse.label` (text only), test `a_tag_only_chunk_names_the_tag_path` |
 | 2 | 8537576 | cap stop, three unit tests, one integration test, `docs/user/scrub.md`, `damaged_truncated` doc |
+| - | 3f8fcd3 | this SUMMARY (first version) |
+| - | 7985105 | docs only: removes the sentence "These tests had no refs." from `docs/user/scrub.md` (no source; the gc-memory run had a snapshot) |
 
 ## What was built
 
@@ -58,7 +60,7 @@ Branch `feat/phase-36-plan-02` (from `origin/plan/phase-36`, as the orchestrator
 - Step 3 stops before the next tree when `findings.recorded >= caps.paths` and sets `truncated`.
 - JSON is additive: `live` uses are unchanged (`root`, `version: null`, `path`, ...); `ref` uses add `"ref": "<full ID>"`. No field is removed or renamed.
 - Module doc of `scrub.rs` (steps 1, 3, 4, Memory), the `roots_verified`, `corrupted_roots`, `damaged_truncated` and `FileUse` field docs. No "Phase 36" text is left in `scrub.rs`.
-- `docs/user/scrub.md`: "What scrub does" (each distinct tree once, the cap, the root-node check), "Run time and memory" (one walk per distinct tree; the measured runs had no refs), a second output example copied from a real run of `a_tag_only_chunk_names_the_tag_path` (`  ref 018bcf (v1): /big.bin`, `Roots verified : 2`), the use line list, the JSON rows (`roots_verified`, `corrupted_roots`, `root`, new `damaged[].files[].ref`, `version` always `null`, `damaged_truncated`), and "What to do after damage" for a `ref` path (mount a branch with `--root`; delete a tag or pin with `slicefs root delete <store> <ref>`).
+- `docs/user/scrub.md`: "What scrub does" (each distinct tree once, the cap, the root-node check), "Run time and memory" (one walk per distinct tree), a second output example copied from a real run of `a_tag_only_chunk_names_the_tag_path` (`  ref 018bcf (v1): /big.bin`, `Roots verified : 2`), the use line list, the JSON rows (`roots_verified`, `corrupted_roots`, `root`, new `damaged[].files[].ref`, `version` always `null`, `damaged_truncated`), and "What to do after damage" for a `ref` path (mount a branch with `--root`; delete a tag or pin with `slicefs root delete <store> <ref>`).
 
 ## TDD record
 
@@ -82,7 +84,7 @@ Branch `feat/phase-36-plan-02` (from `origin/plan/phase-36`, as the orchestrator
 ### Auto-fixed Issues
 
 **1. [Rule 2 - Missing coverage] Two more unit tests**
-- `a_ref_whose_commit_does_not_read_adds_no_root` (a damaged tag commit: no root, `roots_verified` 1) and `a_ref_label_has_the_name_only_when_the_ref_has_one` (no ` (<name>)` part with no name), for the new branches (95.00 % floor).
+- `a_ref_whose_commit_does_not_read_adds_no_root` (a damaged tag commit: no root, `roots_verified` 1) and `a_ref_label_has_the_name_only_when_the_ref_has_one` (no ` (<name>)` part with no name), for the new branches. Coverage was not measured here (`run.sh coverage` not run); the 95.00 % floor runs in CI.
 - Commit: 8537576
 
 **2. [Rule 2 - Doc made false] Doc text outside the plan's list of sections, in the same files**
@@ -93,7 +95,14 @@ Branch `feat/phase-36-plan-02` (from `origin/plan/phase-36`, as the orchestrator
 - One commit per task, each after a green `cargo test --workspace` and clippy (the user rule), so no RED-only commit; the RED runs are recorded above. The cap stop moved to the Task 2 commit as the plan orders it.
 
 **4. Branch**
-- `feat/phase-36-plan-02` from `origin/plan/phase-36` (orchestrator instruction) in place of the plan's `feat/phase-36-scrub-refs` from `develop`.
+- `feat/phase-36-plan-02` from `origin/plan/phase-36` (orchestrator instruction) in place of the plan's `feat/phase-36-scrub-refs` from `develop`. The name is outside the executor's `agent-*` allow-list; it was used on the orchestrator's instruction.
+
+**5. Form of the `ref` value**
+- The plan says "full ID hex"; the code writes the hyphen form (`RefId` Display, for example `018bcfe5-6800-7707-8707-070707070707`), the same text as `id` of `root list --json`. A change to the 32-digit form is one line (`entry.id.hex()` in `RootLabel::of_ref`) plus the expected values of two tests.
+
+**6. Gate scope of the last commits**
+- 3f8fcd3, 7985105 and the SUMMARY fix are docs only, on the code tree that passed the plan gate. No test or script reads `docs/user/scrub.md` (`grep -rn 'scrub\.md' crates scripts`: only a comment in `cli.rs` about the exit block, which did not change), so the gate was not run again.
+- Other readers checked: `grep -rn 'Roots verified\|roots_verified\|corrupted_roots' scripts .github` and the same names plus `live: ` in `docs/`: no hit outside `scrub.md`.
 
 Not changed: `docs/research/gc-memory.md` line 308 ("walks the directories of each root") is a record of a Phase 29 measurement and stays true; no change needed.
 
@@ -104,4 +113,4 @@ None.
 ## Self-Check: PASSED
 
 - FOUND: crates/slicefs-cli/src/scrub.rs, crates/slicefs-cli/tests/scrub_report_tests.rs, docs/user/scrub.md
-- FOUND: a874679, 8537576 (ancestors of HEAD)
+- FOUND: a874679, 8537576, 3f8fcd3, 7985105 (ancestors of HEAD)
