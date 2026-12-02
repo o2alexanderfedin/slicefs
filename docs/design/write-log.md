@@ -470,6 +470,67 @@ The parts:
 - Each process writes at most CRASH_RATE_KIB KiB per second (default
   1024). The rate limit starts with 8 MiB, so the first seconds are fast.
 
+### The ref actor
+
+Phase 36 (OPS-02). In the kill and the stop mode, a ref actor
+(`crash_load refs`) runs beside the load. The soak has no ref actor.
+
+- The commands: `slicefs root create`, `root clone` (a branch, or a tag with
+  `--kind tag`; the source is `main`, `t0` or a ref of the actor),
+  `root delete` (a branch or a tag of the actor), `root commit -m r<R>-<k>`
+  (half of them with `--snapshot --name c<R>-<k>`), `pin add --ref main`,
+  `pin add <hash>` (the target of `t0` or of a tag of the actor) and `pin rm`
+  (a pin of the actor). The store is mounted, so each command goes through
+  the `ctl/` spool of the mount.
+- The draw: seven classes (create, clone, delete, commit, snapshot, pin
+  add, pin rm), each with the same weight among the classes that are
+  allowed now. The actor draws only commands that the mount accepts: it
+  never deletes `main` or `t0`, never pins a hash that no ref names (that
+  pin is refused during a GC), and never commits a tag or a pin (`root
+  commit` has no REF, so it commits the mounted ref, `main`).
+- The bound: at most 16 refs of its own. At the bound it draws only
+  `root delete` or `pin rm`. Its names are `r<R>-<k>` (round R, command
+  k), and `c<R>-<k>` for the tag of a snapshot.
+- The journal: outside the mount, and each record is synced.
+  `S <k> <label> <args>` before a command. `D <k> <values>` after exit 0:
+  the ID and the target of a new ref, the ID of a removed ref, the commit
+  hash, or the commit hash and the tag ID of a snapshot.
+  `E <k> <status> <text>` after a failure; then the actor stops. The `S`
+  record of a commit has the target of `main` before the command (from
+  `root log`, which takes no lock and sends no request; `-` when it does
+  not read).
+- The model (`refs.model`): one line `<ref ID> <name> <kind> <target>` for
+  each ref of the actor that the check of the last round found.
+- The daemon check: before each command the actor reads
+  `/proc/<pid>/stat` of the daemon. A daemon that `kill -9` ended is a
+  zombie until the driver reaps it, so `kill -0` is not enough. When the
+  daemon is gone, the actor stops with status 3. It also stops with status
+  3 after a `Gone` text, and with status 1 after any other error.
+- The stop before the remount (kill mode): after the load processes end,
+  the driver waits for the actor (status 3), then kills its process group.
+  So no command of the actor runs offline beside the copy and the remount.
+  In the stop mode, the actor ends with the container. A stop round in
+  which the actor ends before the stop fails.
+- The kill on sight (kill mode, `kill=sight`, half of the rounds by the
+  round seed): after the kill time, `crash_load watch` reads `ctl/` of the
+  store every 200 microseconds. It looks for an `<id>.running` file (a
+  request that runs now) of one command class, `want=`. The sight rounds of
+  a run take the classes in turn: clone, commit, snapshot, pin-add,
+  pin-rm. The class depends only on the base seed and the round, so
+  `CRASH_ONLY=R` gives the same class. When `watch` prints the label of the
+  request, the driver sends `kill -9` at once. At the limit of 20 s, the kill
+  is a time kill (`kill=sight-limit`).
+- `live=`: `yes` when the copy of the crashed store has a `ctl/*.running`
+  file, so the kill came during a request. `liveop=` is the label of that
+  request (`crash_load live`): `create`, `clone`, `clone-tag`, `delete`,
+  `commit`, `snapshot`, `pin-ref`, `pin-hash` or `pin-rm`.
+- The run rule: a kill-mode run of 10 or more rounds with no `live=yes`
+  round fails (`RESULT crash-kill: FAIL reason=no round killed the daemon
+  during a live request`). A `CRASH_ONLY` run is not counted. At the end, a
+  kill-mode run prints `live rounds=<n> of <N> ops=<label>=<count>,...` and
+  one `NOTE class <class>: no live kill in this run` line for each class
+  that no round caught.
+
 ### The check rule
 
 - lo is the last operation with an fsync reply in the journal (`F`).
@@ -502,48 +563,78 @@ The parts:
   50-round runs of 2026-11-29 on GitHub, two rounds of the kill mode and
   two rounds of the stop mode matched a `+m` value in `matched=`.
 
+The rules of the refs (`crash_load refs-check`, after the clean unmount;
+CONTEXT [Oracle] of Phase 36):
+
+1. A ref with a `D` for `create`, `clone`, `clone-tag`, `snapshot`,
+   `pin-ref` or `pin-hash` is in `root list` with the printed ID, the name
+   of the `S` record, its kind (branch, tag or pin) and the printed target,
+   when no later command of the round removed it. A `pin-hash` printed the
+   hash that it asked for.
+2. A ref with a `D` for `delete` or `pin-rm` is not in `root list`, and the
+   `D` names the ID that the command asked for.
+3. The one command in flight (an `S` with no `D` or `E`, or an `S` with an
+   `E` that has a `Gone` text) can have run or not. Its ref (by its name)
+   can be there or not.
+4. A `root commit` with a `D` printed a commit hash H. The driver copies
+   the crashed store before the remount (the remount and the unmount make
+   newer commits), and the rule reads `root log` of `main` in that copy.
+   It passes when H is the target of `main` or is in its chain. It fails
+   when the target of `main` before the command (in the `S` record) is in
+   the chain and H is not: `main` went back, and the acknowledged commit
+   is lost. A parent is weak, so a GC frees a commit that `main` moved past,
+   and the walk ends at the first pruned parent. A walk that ends at a
+   pruned parent after at least one commit, with neither H nor the commit
+   before in the chain, passes (`weak=` counts these). Any other chain
+   fails. A snapshot also gives a tag at H (rule 1), and that tag keeps H,
+   so the snapshot rule is the strong one.
+5. An `E` is correct only with one of the two texts of a mount that ended
+   (`ended before it answered request`, `are gone with no answer`). Any
+   other `E` fails the round.
+6. `slicefs root log` reads every ref of `root list`.
+7. One tag or pin of the actor (by the round seed), when one exists, mounts
+   read-only (`slicefs mount --root <ID>`) and `ls -A` lists its root
+   (`ro=ok`; `ro=-` when the actor has no tag or pin).
+8. `slicefs scrub` exits 0 with `Status : clean`. Scrub verifies the
+   objects of every ref.
+9. The tag `t0`, which the setup makes, is there with its first target.
+
+Also: each ref of the actor from earlier rounds is still there with its
+kind and target, unless the round removed it, and there is no ref with an
+actor name that the actor did not make.
+
 ### A round
 
-1. The load: mount the store and start the load processes. In the kill
-   mode, also start the ref actor (`crash_load refs`). It runs
-   `slicefs root create` and `slicefs root delete` through the mount, with
-   a pause of 200 to 1000 ms between two commands. It keeps at most 16
-   refs of its own, with the names `r<R>-<k>`. Its journal is outside the
-   mount, and each record is synced: `S <k> <command>` before a command,
-   `D <k> <ref ID>` after exit 0, `E <k> <status> <text>` after a failure.
+1. The load: mount the store, start the load processes and the ref actor
+   (see "The ref actor"; not in the soak). The actor pauses 200 to 1000 ms
+   between two commands.
 2. The crash, at the kill time of the round. In half of the kill-mode
    rounds (`kill=sight`, from the round seed), the kill comes after the
-   kill time, when a `ctl/*.running` file of the store shows a live
-   request (a poll every 10 ms, at most 20 s; at the limit it is a time
-   kill, `kill=sight-limit`). The ref actor sees that the daemon is gone
-   before its next command and stops with status 3. Then the driver stops
-   its process group, so that no command runs offline beside the remount.
-3. A copy of the store as the crash left it. `live=yes` when the copy has
-   a `ctl/*.running` file: the kill came during a request.
+   kill time, on sight of a live request of the class `want=` (see "The
+   ref actor"; at the limit of 20 s it is a time kill,
+   `kill=sight-limit`). The ref actor sees that the daemon is gone before
+   its next command and stops with status 3. Then the driver stops its
+   process group, so that no command runs offline beside the remount. In
+   the stop mode, `docker kill` stops the actor with the container.
+3. A copy of the store as the crash left it (`crashed`), and a scratch
+   copy of it for the commit rule (`crashed-check`; `root log` can write
+   lock files, so `crashed` stays as the crash left it). `live=yes` when
+   the copy has a `ctl/*.running` file: the kill came during a request.
+   `liveop=` is the label of that request.
 4. The remount. It replays the log.
 5. The mount root must hold only the folders `p0` to `p<P-1>`. Then the
    check of each folder.
 6. A clean unmount, then the ref check (`crash_load refs-check`) on the
-   unmounted store:
-   - a ref with a `D` for `create` is in `root list`, with the printed ID
-     and its name, when no later command of the round deleted it;
-   - a ref with a `D` for `delete` is not in `root list`, and the `D`
-     names the ID of the delete;
-   - an `E` is correct only with one of the two texts of a mount that
-     ended (`ended before it answered request`, `are gone with no
-     answer`);
-   - the one command in flight (an `S` with no `D` or `E`, or an `S` with
-     an `E` that has one of the two texts) can have run or not;
-   - each ref of the actor from earlier rounds is still there, and there
-     is no ref of the actor that it did not make;
-   - `slicefs root log` reads every ref of `root list`;
-   - the tag `t0`, which the setup makes, has its first target.
-7. `slicefs scrub` (exit 0 and `Status : clean`) and `slicefs stats`.
-8. An offline `slicefs gc`.
+   unmounted store, with the chain of `main` from the scratch copy (rules
+   1 to 6 and 9 of the refs in "The check rule"). Then the driver removes
+   the scratch copy.
+7. The read-only mount of one tag or pin of the actor (rule 7 of the
+   refs, `ro=`).
+8. `slicefs scrub` (exit 0 and `Status : clean`) and `slicefs stats`.
+9. An offline `slicefs gc`.
 
 The store and the models carry over from round to round. So later rounds
-run on a store that has been through earlier crashes. The stop mode has no
-ref actor; its ref check has no journal and checks the other rules.
+run on a store that has been through earlier crashes.
 
 The kill time of a round is random between 3 and 75 s (CRASH_KILL_MAX_MS
 sets the top). So some rounds crash after a timed commit (every 30 s) or
@@ -699,7 +790,8 @@ folder with the kept files:
   `p<I>.run.out`, `mount.log`, `check.out`, `scrub.out`, `stats.out`,
   `gc.out`, `load-ended` (the stop mode)
   and `hwm.last` (the soak), `refs.journal`, `refs.model`, `refs.out`,
-  `refs-check.out` and `t0.target` (the ref actor and the ref check).
+  `refs-check.out`, `t0.target` and `ro.out` (the ref actor, the ref check
+  and the read-only mount).
   Only the files that the round made are there.
 - `containers/r<R>.log`: the stop mode keeps the log of each round
   container.
@@ -711,23 +803,30 @@ The run log:
   of the round fields.
 - `env kernel= cpus= workers= commit_interval= gc_interval=` and
   `format:` (line 1 of the store FORMAT file).
-- A round line: `round <R>/<N> seed= kill_after_ms= kill= ops= fsynced=
-  matched= refs= live= commits= gcs= remount_s= scrub= stats=
-  gc= store_mib= time= result=`. `matched=` gives k for each process,
-  with `+m` when the first part of a write matched. `kill=` is `time`,
-  `sight` or `sight-limit` (the kill mode only). `refs=<D>/<S>` gives the
-  `D` and `S` counts of the journal of the ref actor (the kill mode only).
-  `live=yes` when the kill came during a ctl request.
-- The ref check prints `refs-check: pass d= s= inflight= refs=`
-  (`inflight=` is `create`, `delete` or `-`; `refs=` is the count of all
-  refs), or one `refs-check: FAIL <reason>` line for each rule that does
-  not hold.
+- A round line: `round <R>/<N> seed= kill_after_ms= kill= want= ops=
+  fsynced= matched= refs= live= liveop= ro= commits= gcs= remount_s=
+  scrub= stats= gc= store_mib= time= result=`. `matched=` gives k for each
+  process, with `+m` when the first part of a write matched. `kill=` is
+  `time`, `sight` or `sight-limit`, and `want=` is the class of a sight
+  round (the kill mode only). `refs=<D>/<S>` gives the `D` and `S` counts
+  of the journal of the ref actor. `live=yes` when the kill came during a
+  ctl request, and `liveop=` is the label of that request. `ro=` is `ok`,
+  `bad` or `-` (the read-only mount of a tag or pin of the actor).
+- The ref check prints `refs-check: pass d= s= inflight= refs= weak=`
+  (`inflight=` is the label of the command in flight or `-`; `refs=` is the
+  count of all refs; `weak=` counts the commits that passed only at a
+  pruned parent), or one `refs-check: FAIL <reason>` line for each rule
+  that does not hold.
 - The soak: a `steps cycle=<C> ...` line with the step times in ms, a
   `cycle <C>/<n> ... vmhwm_mib= store_mib= ... result=` line, and at the
   end `vmhwm cycles=<v1,...> first= last= max= cap=`.
-- The end: the `stats:` lines of the last round and `RESULT crash-<mode>:
-  PASS rounds=<N> time=<s>s` (or `FAIL round=<R> reason=<text>`). The
-  soak ends with `RESULT soak: ...`.
+- The end: the `stats:` lines of the last round, in the kill mode the
+  `live rounds=<n> of <N> ops=<label>=<count>,...` line and a `NOTE class
+  <class>: no live kill in this run` line for each class that no round
+  caught, then `RESULT crash-<mode>: PASS rounds=<N> time=<s>s` (or `FAIL
+  round=<R> reason=<text>`, or in the kill mode `FAIL reason=no round
+  killed the daemon during a live request`). The soak ends with `RESULT
+  soak: ...`.
 
 CI uploads `CRASH_OUT` as an artifact of each job. The accepted logs of
 Phase 28 are in `.planning/phases/28-crash-and-soak-tests/runs/crash/`
