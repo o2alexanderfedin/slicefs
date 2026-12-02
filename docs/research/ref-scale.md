@@ -119,6 +119,13 @@ chunks has more chunks to check, and pays more for that part. The number is one
 run on one host, and it is a cost of the walk of one commit. It is paid once for
 each `pin add <hash>`.
 
+A second run after the change of review IN-06 (the chunk check gives an
+index read error as an I/O error) took 9812.6 and 9877.3 ms (head: 21.0 and
+21.2 ms). The host was busy then (load average about 30), and `bulk_store`
+took 3.46 s, not 2.48 s. The two numbers are higher by about the same ratio,
+so the change did not make the verify slower in a way that this run can
+show. The table above keeps the number from the quiet host.
+
 ## Registry size and commit time
 
 - The checkpoint grows by about 75 to 80 bytes for each ref that has one
