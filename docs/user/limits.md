@@ -151,20 +151,25 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
 - One mount per store at a time
   ([#92](https://github.com/o2alexanderfedin/slicefs/issues/92)). A second
   mount of the same store is refused while a mount runs. The lock is a
-  `flock` on the store folder. A file system with no `flock` gives no lock.
+  `flock` on the store folder. The one exception: a store that this release
+  can only read (it has a `ro_compat` flag that this release does not know)
+  mounts read-only with a shared lock, so two such mounts can run at the
+  same time. A file system with no `flock` gives no lock.
   On such a file system, a mount takes no store lock and no server lock
   (`ctl/server.lock`). So a root or pin command does not see the mount, and
   it runs on the store next to the mount. Do not run root or pin commands on
   such a store while it is mounted.
 - The ref registry (branches, tags, pins) is held whole in RAM and written
   whole in every commit. The soft limit is 10,000 refs. It was measured with
-  10,000 refs that have short names: the registry is 768,900 bytes (80 bytes
-  with 1 ref), and a commit takes 95 to 104 ms (85 ms with 1 ref). The hard
-  caps are 16,384 refs and a 32 MiB registry. A GC with 10,000 refs on
+  10,000 refs that have short names: the registry is about 769 KB (about
+  77 bytes for each ref), and a commit takes 95 to 104 ms (85 ms with 1
+  ref). The hard caps are 16,384 refs and a 32 MiB registry. A GC with 10,000 refs on
   commits that share one 1,000,000-file state marks in 11.24 s (3.95 s with
   1 ref; the files of that state share their content, so this is the time
   of the tree walk). These numbers are from a Mac with an Intel CPU; fsync costs differ
-  on Linux. See [docs/research/ref-scale.md](../research/ref-scale.md).
+  on Linux. See [docs/research/ref-scale.md](../research/ref-scale.md). The
+  design of commits, refs and the registry is in
+  [docs/design/registry.md](../design/registry.md).
 - A writable mount holds the lock `roots/<id>.lock` of its ref, so `root
   list` shows it as `mounted`. A read-only mount makes no lock file: it holds
   that lock only when the file already exists, and `root list` shows it as

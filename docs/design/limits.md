@@ -18,8 +18,10 @@ held whole in RAM.
 | Entries in one directory | no limit (one tree entry per name) | `dir_data` key grammar |
 | Length of one name | 255 bytes | `NAME_MAX` in `crates/metadata/src/store.rs` |
 | Depth checked by a rename | 2^20 ancestor levels | `MAX_ANCESTOR_STEPS` in `crates/slicefs-cli/src/filesystem.rs` |
-| Live roots per store | 1 (one mount per store at a time) | mount lock |
-| Refs per store (branches, tags, pins) | soft limit 10,000, measured ([ref-scale.md](../research/ref-scale.md)); see "Roots and refs" below | `crates/metadata/src/registry.rs` |
+| Head per store | 1: the last `RootUpdate` names one head commit and the ref that owns it (no ref after a delete of that ref) | `RootState` in `crates/metadata/src/segment/mod.rs` |
+| Mounts of one store at a time | 1; mounts of a store that this release can only read share the lock | the store lock (`lock_write_mount`, `lock_read_mount` in `crates/slicefs-cli/src/header.rs`) |
+| Refs per store (branches, tags, pins, temp) | 16,384 (`MAX_REFS`); soft limit 10,000, measured ([ref-scale.md](../research/ref-scale.md)); see "Roots and refs" below | `crates/metadata/src/registry.rs` |
+| Registry checkpoint | 32 MiB | `MAX_CHECKPOINT_BYTES` in `crates/metadata/src/registry.rs` |
 | Stores | no limit (each store is its own folder) | — |
 | Prolly tree entry (key and value) | 2,048 bytes | `MAX_ENTRY` in `crates/prolly/src/lib.rs` |
 | Prolly key | 1,024 bytes | `MAX_KEY` |
@@ -71,20 +73,29 @@ held whole in RAM.
 
 ## Roots and refs
 
-- A store has one live root. One mount at a time can use a store.
+The design is in [registry.md](registry.md).
+
+- A store has one head: the commit of the last `RootUpdate` record and the
+  ref that owns it (no ref after an offline delete of that ref). A mount that opens another branch first moves the head
+  to that branch (a switch record). GC keeps the head and the commit of
+  every ref, with their trees.
+- One mount at a time can use a store: a writable mount, and a tag or a pin
+  mount, hold the exclusive store lock. The one exception is a store that
+  this release can only read: its mounts are read-only and share the lock.
 - A tag is a ref to a commit. A commit names its tree root, and trees
   share nodes with each other until they change. `slicefs root` and
   `slicefs pin` make and remove refs, offline or through the mount of the
   store (the `ctl/` spool). `slicefs mount --root <ref>`
   mounts a branch writable, and a tag or a pin read-only.
 - **Limit to note:** the ref registry is held whole in RAM
-  (`Registry` in `crates/metadata/src/registry.rs`). It is stored as one
-  record in each `RootUpdate` checkpoint of the write log. The soft limit is
-  10,000 refs, measured in
+  (`Registry` in `crates/metadata/src/registry.rs`). It is stored whole in
+  each `RootUpdate` record of the write log (the registry checkpoint). The
+  soft limit is 10,000 refs, measured in
   [docs/research/ref-scale.md](../research/ref-scale.md): with 10,000 refs
-  that have short names the registry is 768,900 bytes and a commit takes 95
-  to 104 ms (85 ms with 1 ref). The hard caps are 16,384 refs and a 32 MiB
-  checkpoint. More refs would break the rule that no list grows without
+  that have short names a commit takes 95 to 104 ms (85 ms with 1 ref). The
+  run measured a checkpoint of 768,900 bytes with the checkpoint version 1;
+  version 2 has a fixed part 7 bytes larger, so the same refs now give
+  768,907 bytes. The hard caps are 16,384 refs and a 32 MiB checkpoint. More refs would break the rule that no list grows without
   limit in RAM. A registry as a prolly tree is later work.
 - GC gets its roots from the registry, plus the head. The mark keeps an
   exact visited set of tree nodes for each map (internal nodes and leaves,

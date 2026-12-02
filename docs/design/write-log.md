@@ -32,18 +32,19 @@ the content of each open handle into its manifest.
 
 ## Records
 
-Frame (new segment version 2):
+Frame (segment version 2 added it; this release writes segment version 3,
+`SEGMENT_VERSION`, and the frame of `frame_record`):
 
 | Field | Size |
 |---|---|
 | record type | u8 |
 | payload length | u32 LE |
-| LSN | u64 LE |
+| sequence number (the records of the segment, from 0) | u64 LE |
 | payload | n bytes |
-| CRC32C over type, length, LSN, payload | u32 LE |
+| CRC32C over type, length, sequence number, payload | u32 LE |
 
-Replay stops at the first record with a bad CRC, a short read, or an LSN
-that is not the previous LSN + 1 (a torn tail). The segment is cut there, and
+Replay stops at the first record with a bad CRC, a short read, or a sequence
+number that is not the previous one + 1 (a torn tail). The segment is cut there, and
 new records go to a new segment.
 
 Record types (one for each mutating request, with the arguments that the
@@ -57,6 +58,11 @@ Open and release are not logged: replay keeps one internal write handle per
 inode while it re-runs writes, and finalizes all of them at the end.
 
 ## Segment records (format 9)
+
+The design of commits, refs and the registry is in
+[registry.md](registry.md). The byte layouts of the `RootUpdate`, `RefPut`
+and `RefDel` payloads are in
+[store-format.md](store-format.md#rootupdate-record).
 
 | Type | Name | Payload |
 |---|---|---|
@@ -72,12 +78,17 @@ other, so a record of that type with a good CRC is a hard error and the store
 is refused; it is never skipped.
 
 The seed of a rotation is one `RootUpdate`: the head commit, the tree root
-and the whole registry checkpoint. A commit writes it into a new segment and
-deletes the older segments, so every seed holds the whole registry.
-`RefPut` and `RefDel` are synced on their own, under every `--wal` mode,
-and a replay applies the ones after the last checkpoint on top of it. A
-later `RootUpdate` replaces the whole registry. The segment compactor is
-gone: a commit keeps the log at one segment, so no tool compacts segments.
+and the whole registry checkpoint. A commit writes it as the first record of
+a new segment and then deletes every segment with a lower ID, so the first
+segment of the log always starts with the whole registry. With a cut
+(`install_root`), the new segment is the root segment; its ID is between the
+segment before the cut and the segment that the cut started, and that last
+segment stays. With no cut (`rotate`), the new segment is the next segment
+of the log. `RefPut` and `RefDel` are synced on their own, under every
+`--wal-strategy`, and a replay applies the ones after the last checkpoint on
+top of it. A later `RootUpdate` replaces the whole registry. The segment
+compactor is gone: each commit deletes the segments before its root, so no
+tool compacts segments.
 
 ### The owner of the log
 
@@ -157,7 +168,9 @@ scan and the head check pass.
 4. Finalize the replay handles, commit, and start the mount.
 
 A record that fails on replay (it cannot fail if the order is the same) stops
-the mount with an error that names the LSN, so that nothing is lost silently.
+the mount with an error that names the position of the record in the write
+log (`write log record <n>`, in `oplog::replay_stream`), so that nothing is
+lost silently.
 
 ### The order of a mount start
 
@@ -288,7 +301,7 @@ The write-behind bounds the unsynced bytes of a segment
   visible to every open file description of the file, so the `fsync` of
   the log still sees it, and the result of the background sync is not
   used. Other systems have no write-behind.
-- The promise of each `--wal` mode does not change: a record can be
+- The promise of each `--wal-strategy` mode does not change: a record can be
   durable earlier, never later.
 
 With a first form of the write-behind (the relog paced too, a 10 s wait)
