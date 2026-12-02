@@ -1,21 +1,16 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.4
-milestone_name: Commits and refs
-status: Awaiting next milestone
-stopped_at: Phase 36 complete — all phases complete
-last_updated: "2026-12-02T09:51:44.764Z"
+milestone: v2.5
+milestone_name: Storage backends
+status: planning
+last_updated: "2026-12-02T22:54:05.248Z"
 last_activity: 2026-12-02
-last_activity_desc: Milestone v2.4 completed and archived
-state_head: 5d93807ff3aff2938f68c8002f249f40df582e47
 progress:
-  total_phases: 6
-  completed_phases: 6
-  total_plans: 47
-  completed_plans: 47
-  percent: 100
-current_phase: 36
-current_phase_name: Rehash, crash tests and docs
+  total_phases: 0
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
@@ -29,10 +24,11 @@ See: .planning/PROJECT.md (updated 2026-12-02)
 
 ## Current Position
 
-Phase: Milestone v2.4 complete
+Phase: Not started (defining requirements)
 Plan: —
-Status: Awaiting next milestone
-Last activity: 2026-12-02 — Milestone v2.4 completed and archived
+Status: Defining requirements
+Last activity: 2026-12-02 — Milestone v2.5 started
+
 
 ## Performance Metrics
 
