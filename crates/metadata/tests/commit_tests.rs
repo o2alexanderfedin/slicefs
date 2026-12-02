@@ -359,6 +359,28 @@ fn a_commit_with_a_message_stores_it() {
     assert_eq!(read_commit(&mut reader(&meta), &outcome.commit).unwrap().tree, outcome.root);
 }
 
+/// Phase 36 review WR-01: the outcome names the first parent of the commit
+/// object that it wrote (the head before the commit), so a mount can log the
+/// link; no new commit object gives no parent.
+#[test]
+fn the_outcome_names_the_parent_of_a_new_commit() {
+    let dir = TempDir::new().unwrap();
+    let meta = store(&dir, WalConfig::PerOp);
+    change(&meta, "a");
+    let before = meta.head_commit();
+    let first = meta.finish_commit_outcome(meta.begin_commit_with(None).unwrap()).unwrap();
+    assert!(first.new);
+    assert_eq!(first.parent, before, "the head before the commit");
+    assert_eq!(read_commit(&mut reader(&meta), &first.commit).unwrap().parents.first().copied(), first.parent);
+    change(&meta, "b");
+    let second = meta.finish_commit_outcome(meta.begin_commit_with(None).unwrap()).unwrap();
+    assert!(second.new);
+    assert_eq!(second.parent, Some(first.commit));
+    let same = meta.finish_commit_outcome(meta.begin_commit_with(None).unwrap()).unwrap();
+    assert!(!same.new);
+    assert_eq!(same.parent, None, "no new commit object: no new link");
+}
+
 /// CMT-02 with a message: an equal tree gives the head commit, no new
 /// commit object, and the message is dropped.
 #[test]

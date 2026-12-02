@@ -595,15 +595,23 @@ CONTEXT [Oracle] of Phase 36):
 4. A `root commit` with a `D` printed a commit hash H. The driver copies
    the crashed store before the remount (the remount and the unmount make
    newer commits), and the rule reads `root log` of `main` in that copy.
-   It passes when H is the target of `main` or is in its chain. It fails
-   when the target of `main` before the command (in the `S` record) is in
-   the chain and H is not: `main` went back, and the acknowledged commit
-   is lost. A parent is weak, so a GC frees a commit that `main` moved past,
-   and the walk ends at the first pruned parent. A walk that ends at a
-   pruned parent after at least one commit, with neither H nor the commit
-   before in the chain, passes (`weak=` counts these). Any other chain
-   fails. A snapshot also gives a tag at H (rule 1), and that tag keeps H,
-   so the snapshot rule is the strong one.
+   The rule passes only when it shows that H is the target of `main` at
+   the crash or an ancestor of it: H is in the chain, or H is the pruned
+   parent at its end, or the parent links of `mount.log` lead from that
+   pruned parent to H. A parent is weak, so a GC frees a commit that
+   `main` moved past, and the walk in the store ends at the first pruned
+   parent. Each commit of a mount logs its link (`[commit-cut]
+   finish_ms=<ms> commit=<hash> parent=<hash>`; `parent=-` when the commit
+   wrote no commit object), so the log carries the chain on past the
+   pruned parent (`linked=` counts the commits that passed this way). The
+   rule fails when the target of `main` before the command (in the `S`
+   record) is in the chain or on the links before H (`main` went back, and
+   the acknowledged commit is lost), and when the chain or the links end
+   before H. A snapshot also gives a tag at H (rule 1), and that tag keeps
+   H whole.
+   Phase 36 review WR-01: before this rule, any chain that ended at a
+   pruned parent passed (`weak=`), so a crash that took `main` back past an
+   acknowledged commit could pass.
 5. An `E` is correct only with one of the two texts of a mount that ended
    (`ended before it answered request`, `are gone with no answer`). Any
    other `E` fails the round.
@@ -771,8 +779,9 @@ The runs of 2026-12-01, on a Mac with OrbStack (Docker, Linux kernel
   was killed live at least once. Every round had `scrub=clean`; 19 rounds
   had `ro=ok` (round 1 had no tag or pin of the actor, `ro=-`). In 3 rounds
   (the 3 rounds with an online GC, `gcs=1`), 27 acknowledged commits passed
-  the commit rule only at a pruned parent (`weak=12`, `9` and `6`); in the
-  other 17 rounds, `weak=0`.
+  the old commit rule only at a pruned parent (`weak=12`, `9` and `6`); in
+  the other 17 rounds, `weak=0`. The old rule did not prove these 27
+  commits (review WR-01); see the run after the fix below.
 - `crash stop`: every round had `scrub=clean`, `refs=` from 19/20 to
   28/28, and `ro=ok` in 4 of 5 rounds (round 1: `ro=-`); `weak=0` in each
   round. This run used the build before the fix of `root log` below; that
@@ -856,11 +865,13 @@ The run log:
   of the journal of the ref actor. `live=yes` when the kill came during a
   ctl request, and `liveop=` is the label of that request. `ro=` is `ok`,
   `bad` or `-` (the read-only mount of a tag or pin of the actor).
-- The ref check prints `refs-check: pass d= s= inflight= refs= weak=`
+- The ref check prints `refs-check: pass d= s= inflight= refs= linked=`
   (`inflight=` is the label of the command in flight or `-`; `refs=` is the
-  count of all refs; `weak=` counts the commits that passed only at a
-  pruned parent), or one `refs-check: FAIL <reason>` line for each rule
-  that does not hold.
+  count of all refs; `linked=` counts the commits that passed through the
+  links of `mount.log`, past a pruned parent), or one `refs-check: FAIL
+  <reason>` line for each rule that does not hold. Runs before the fix of
+  review WR-01 printed `weak=`: the commits that passed only at a pruned
+  parent, with no proof.
 - The soak: a `steps cycle=<C> ...` line with the step times in ms, a
   `cycle <C>/<n> ... vmhwm_mib= store_mib= ... result=` line, and at the
   end `vmhwm cycles=<v1,...> first= last= max= cap=`.

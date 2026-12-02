@@ -73,8 +73,10 @@ daemon while the mount runs it. After the remount, it checks:
 - Each change before the last `fsync` reply is there.
 - There is no file, size or byte that a process did not make.
 - Each ref that a command made and acknowledged is there, with its name,
-  kind and commit, and each acknowledged `root commit` is in the history
-  of `main` (or a GC freed it after a newer commit).
+  kind and commit, and each acknowledged `root commit` is the commit of
+  `main` at the crash or an ancestor of it. The test follows the history
+  of `main` in the store; past a commit that a GC freed, it follows the
+  parent links that the mount writes to its log for each commit.
 - No ref that a command removed and acknowledged comes back.
 - `slicefs root log` reads every ref.
 - One tag or pin of the ref actor mounts read-only, and its root lists.

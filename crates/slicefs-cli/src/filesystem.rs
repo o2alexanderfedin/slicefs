@@ -2156,6 +2156,17 @@ pub struct GateGuard<'a> {
     _rank: sync::rank::Marker,
 }
 
+/// The log line of a finished commit, after the time prefix:
+/// `[commit-cut] finish_ms=<ms> commit=<hash> parent=<hash>`. `commit` is
+/// the head commit after the commit; `parent` is the first parent of the
+/// commit object that the commit wrote, or `-` when it wrote none. The crash
+/// test reads these links (`crash_load refs-check --mount-log`): a parent
+/// that a GC freed is not in the store, but its link is in the log.
+pub(crate) fn commit_cut_line(finish_ms: u128, o: &metadata::store::CommitOutcome) -> String {
+    let parent = o.parent.map_or_else(|| "-".to_owned(), |p| p.to_hex());
+    format!("[commit-cut] finish_ms={finish_ms} commit={} parent={parent}", o.commit.to_hex())
+}
+
 /// Convert a `SystemTime` to `(seconds, nanoseconds)` since the epoch.
 /// Times before 1970 give negative seconds with a non-negative nanosecond part.
 pub fn system_time_to_pair(t: SystemTime) -> (i64, u32) {
@@ -4226,10 +4237,12 @@ impl SliceFsFilesystem {
 
     /// [`Self::commit_cut_finish`] that returns what the commit did: its
     /// root, its head commit and whether it wrote a commit object.
+    /// Each commit of a mount goes through here, so its log line names the
+    /// commit and its parent ([`commit_cut_line`]).
     pub fn commit_cut_finish_outcome(&self, cut: CommitCut<'_>) -> Result<metadata::store::CommitOutcome, MetaError> {
         let t = std::time::Instant::now();
         let outcome = self.meta.finish_commit_outcome(cut.prepared)?;
-        eprintln!("[t={}][commit-cut] finish_ms={}", crate::util::epoch(), t.elapsed().as_millis());
+        eprintln!("[t={}]{}", crate::util::epoch(), commit_cut_line(t.elapsed().as_millis(), &outcome));
         Ok(outcome)
     }
 
@@ -5982,6 +5995,17 @@ mod tests {
 
     const S_IFDIR_TEST: u32 = 0o040_000;
     const S_IFREG_TEST: u32 = 0o100_000;
+
+    /// Phase 36 review WR-01: the line of a commit names the commit and the
+    /// parent link of a new commit object; `crash_load` parses this form.
+    #[test]
+    fn the_commit_cut_line_names_the_commit_and_its_parent() {
+        let (c, p) = (ObjectKey::example(1), ObjectKey::example(2));
+        let o = metadata::store::CommitOutcome { root: ObjectKey::example(3), commit: c, new: true, parent: Some(p) };
+        assert_eq!(commit_cut_line(7, &o), format!("[commit-cut] finish_ms=7 commit={} parent={}", c.to_hex(), p.to_hex()));
+        let o = metadata::store::CommitOutcome { new: false, parent: None, ..o };
+        assert_eq!(commit_cut_line(0, &o), format!("[commit-cut] finish_ms=0 commit={} parent=-", c.to_hex()));
+    }
 
     fn fresh_fs() -> (SliceFsFilesystem, TempDir) {
         let dir = tempfile::tempdir().unwrap();

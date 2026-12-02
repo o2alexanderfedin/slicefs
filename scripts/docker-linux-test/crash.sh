@@ -18,7 +18,8 @@
 #   20 s), the stop of the actor, a scratch copy of the crashed store,
 #   remount, check every process subtree with crash_load, clean unmount,
 #   the ref check (`crash_load refs-check`: the journal of the actor against
-#   root list, the commits against root log of main in the scratch copy,
+#   root list, the commits against root log of main in the scratch copy
+#   and the commit links of mount.log,
 #   root log of every ref, the tag t0), a read-only mount of one tag or pin
 #   of the actor (ro=), scrub, stats, gc. The store and the models carry
 #   over from round to round. A run of 10 or more rounds with no live=yes
@@ -360,10 +361,11 @@ check_round(){
   [ $c -eq 0 ] || { [ $c -eq 2 ] && { RES=HANG; WHY=unmount; } || { [ $RES = PASS ] && { RES=FAIL; WHY="unmount: daemon exit status $UMNT_ST"; }; }; return; }
   MP=
   # The ref check on the unmounted store: the journal of the actor against
-  # root list, the commits against the chain of main in the scratch copy,
+  # root list, the commits against the chain of main in the scratch copy
+  # and the commit links of mount.log,
   # root log of every ref, the tag t0.
   timeout -s KILL $LIM_CHECK $T refs-check --bin $B --store $W/store --journal $W/refs.journal --model-in $W/refs.model \
-    --model-out $W/refs.model.out --tag-name $TAG --tag-target "$(cat $W/t0.target)" --crashed $W/crashed-check >$W/refs-check.out 2>&1; c=$?
+    --model-out $W/refs.model.out --tag-name $TAG --tag-target "$(cat $W/t0.target)" --crashed $W/crashed-check --mount-log $W/mount.log >$W/refs-check.out 2>&1; c=$?
   rm -rf $W/crashed-check
   tee -a $LOG < $W/refs-check.out
   case $c in

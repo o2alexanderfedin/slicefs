@@ -28,8 +28,9 @@
 //! ([`op_label`]): the kill on sight and the `live=` field of a round.
 
 use crate::content::Rng;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -292,12 +293,38 @@ pub fn parse_listing(json: &str) -> Result<Vec<Listed>, String> {
 }
 
 /// The first-parent chain of a ref, from `slicefs --json root log`: the
-/// commit hashes, newest first, and whether the walk ended at a pruned
-/// parent.
+/// commit hashes, newest first, and the pruned parent at which the walk
+/// ended, if any.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Chain {
     pub commits: Vec<String>,
-    pub pruned: bool,
+    pub pruned: Option<String>,
+}
+
+/// The parent links of the commits of the mounts: commit hash to the hash of
+/// its first parent, from the `[commit-cut]` lines of the mount log.
+pub type Links = HashMap<String, String>;
+
+/// Parses the links of a mount log: each line with `[commit-cut]` and the
+/// fields `commit=<hash> parent=<hash>` (filesystem.rs `commit_cut_line`)
+/// gives one link. A line with `parent=-` (no new commit object) and every
+/// other line give none. The log is read line by line.
+pub fn parse_links(r: impl BufRead) -> io::Result<Links> {
+    let mut links = Links::new();
+    for line in r.split(b'\n') {
+        let line = line?;
+        let line = String::from_utf8_lossy(&line);
+        if !line.contains("[commit-cut]") {
+            continue;
+        }
+        let field = |name: &str| line.split(' ').find_map(|w| w.strip_prefix(name)).filter(|v| !v.is_empty());
+        if let (Some(c), Some(p)) = (field("commit="), field("parent="))
+            && p != "-"
+        {
+            links.insert(c.to_string(), p.to_string());
+        }
+    }
+    Ok(links)
 }
 
 /// Parses the output of `slicefs --json root log`.
@@ -308,7 +335,7 @@ pub fn parse_chain(json: &str) -> Result<Chain, String> {
         .iter()
         .map(|c| c.get("commit").and_then(|h| h.as_str()).map(str::to_string).ok_or("root log: a commit with no hash"))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Chain { commits, pruned: v.get("pruned").is_some_and(|p| !p.is_null()) })
+    Ok(Chain { commits, pruned: v.get("pruned").and_then(|p| p.as_str()).map(str::to_string) })
 }
 
 /// A ref of the actor in its model.
@@ -362,9 +389,9 @@ pub struct Outcome {
     /// The label of the command in flight at the crash, if any: an `S` with
     /// no `D` or `E`, or an `E` with a `Gone` text.
     pub inflight: Option<&'static str>,
-    /// The acknowledged commits that passed only because the walk of main
-    /// ended at a pruned parent ([`commit_rule`]).
-    pub weak: usize,
+    /// The acknowledged commits that passed through the links of the mount
+    /// log, past a pruned parent ([`commit_rule`], [`CommitPass::Linked`]).
+    pub linked: usize,
 }
 
 impl Outcome {
@@ -376,35 +403,60 @@ impl Outcome {
 /// How an acknowledged commit `h` passed [`commit_rule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitPass {
-    /// `h` is the target of main or in its chain.
+    /// `h` is the target of main, in its chain, or the pruned parent at the
+    /// end of the chain: the store shows the link.
     InChain,
-    /// The walk ended at a pruned parent before `h` or `before`.
-    Pruned,
+    /// The parent links of the mount log lead from the pruned parent at the
+    /// end of the chain to `h`.
+    Linked,
 }
 
 /// CONTEXT [Oracle] 4: the commit `h` that `root commit` printed, against
-/// the chain of main in the crashed store. `before` is the target of main
-/// before the request (`-` when unknown). It passes when `h` is in the
-/// chain. It fails when `before` is in the chain and `h` is not: main is at
-/// the commit before the request or behind it, so the acknowledged commit is
-/// lost. A GC frees a commit that main moved past (a parent is weak), so a
-/// walk that ends at a pruned parent after at least one commit passes.
-/// Any other chain fails.
-pub fn commit_rule(h: &str, before: &str, chain: &Chain) -> Result<CommitPass, String> {
+/// the chain of main in the crashed store and the parent links of the mount
+/// log. `before` is the target of main before the request (`-` when
+/// unknown). The rule passes only when it shows that `h` is the target of
+/// main or an ancestor of it:
+/// - `h` is in the chain, or is the pruned parent at its end;
+/// - or, past the pruned parent, the links of the log lead to `h`.
+///
+/// A parent is weak: a GC frees a commit that main moved past, so the walk
+/// in the store ends at the first pruned parent. Each commit of a mount logs
+/// its link (`[commit-cut] ... commit=<hash> parent=<hash>`), so the log
+/// carries the chain on. The rule fails when `before` is in the chain or on
+/// the links before `h` (main is at the commit before the request or
+/// behind it: the acknowledged commit is lost), and when the chain or the
+/// links end before `h`.
+pub fn commit_rule(h: &str, before: &str, chain: &Chain, links: &Links) -> Result<CommitPass, String> {
+    let lost = || format!("main is at {before}, the commit before the request, or behind it: the acknowledged commit {h} is lost");
     if chain.commits.iter().any(|c| c == h) {
         return Ok(CommitPass::InChain);
     }
     if chain.commits.iter().any(|c| c == before) {
-        return Err(format!("main is at {before}, the commit before the request, or behind it: the acknowledged commit {h} is lost"));
+        return Err(lost());
     }
-    if chain.pruned && !chain.commits.is_empty() {
-        return Ok(CommitPass::Pruned);
+    let Some(pruned) = &chain.pruned else {
+        return Err(format!("the acknowledged commit {h} is not in the chain of main ({} commits, to the first commit)", chain.commits.len()));
+    };
+    if pruned == h {
+        return Ok(CommitPass::InChain);
     }
-    Err(format!(
-        "the acknowledged commit {h} is not in the chain of main ({} commits, {})",
-        chain.commits.len(),
-        if chain.pruned { "then a pruned parent" } else { "to the first commit" }
-    ))
+    // Each step takes a link of the log, so a walk longer than the log loops.
+    let mut x = pruned;
+    for _ in 0..=links.len() {
+        if x == before {
+            return Err(lost());
+        }
+        x = links.get(x).ok_or_else(|| {
+            format!(
+                "the acknowledged commit {h} is not in the chain of main ({} commits, then the pruned {pruned}), and the mount log names no parent of {x}",
+                chain.commits.len()
+            )
+        })?;
+        if x == h {
+            return Ok(CommitPass::Linked);
+        }
+    }
+    Err(format!("the parent links of the mount log loop after {pruned}; the acknowledged commit {h} is not reached"))
 }
 
 /// The oracle of the refs after a crash (CONTEXT [Oracle] 1 to 5):
@@ -415,7 +467,8 @@ pub fn commit_rule(h: &str, before: &str, chain: &Chain) -> Result<CommitPass, S
 /// - a delete or pin rm with a `D` printed the asked ID and leaves no ref
 ///   of that ID;
 /// - each commit with a `D` passes [`commit_rule`] on `chain`, the chain of
-///   main in a copy of the crashed store;
+///   main in a copy of the crashed store, and `links`, the parent links of
+///   the mount log;
 /// - the one command in flight (an `S` with no `D` or `E`, or an `E` with a
 ///   `Gone` text) may have run or not;
 /// - an `E` with another text is a fault;
@@ -424,7 +477,7 @@ pub fn commit_rule(h: &str, before: &str, chain: &Chain) -> Result<CommitPass, S
 /// - no ref of the actor is there that the actor did not make: each listed
 ///   actor name is in the model in, has a `D`, or is the name of the
 ///   command in flight.
-pub fn check(steps: &[Step], listing: &[Listed], model_in: &[Own], chain: Option<&Chain>) -> Outcome {
+pub fn check(steps: &[Step], listing: &[Listed], model_in: &[Own], chain: Option<&Chain>, links: &Links) -> Outcome {
     let mut o = Outcome { s: steps.len(), ..Outcome::default() };
     let listed = |id: &str| listing.iter().find(|l| l.id == id);
     // The refs that this journal made or removed for certain, its
@@ -522,10 +575,10 @@ pub fn check(steps: &[Step], listing: &[Listed], model_in: &[Own], chain: Option
         o.model_out.push(Own { id: l.id.clone(), name: name.to_string(), kind: l.kind.clone(), target: l.target.clone() });
     }
     for (k, h, before) in commits {
-        match chain.map(|c| commit_rule(h, before, c)) {
+        match chain.map(|c| commit_rule(h, before, c, links)) {
             None => o.reasons.push(format!("command {k} (commit {h}): no chain of main from a crashed copy")),
             Some(Ok(CommitPass::InChain)) => {}
-            Some(Ok(CommitPass::Pruned)) => o.weak += 1,
+            Some(Ok(CommitPass::Linked)) => o.linked += 1,
             Some(Err(e)) => o.reasons.push(format!("command {k}: {e}")),
         }
     }
@@ -798,6 +851,8 @@ pub struct CheckArgs<'a> {
     /// A scratch copy of the crashed store, made before the remount: the
     /// chain of main for [`commit_rule`].
     pub crashed: Option<&'a Path>,
+    /// The log of the mounts: the parent links for [`commit_rule`] ([`parse_links`]).
+    pub mount_log: Option<&'a Path>,
 }
 
 /// Runs the binary and gives its stdout, or the error with its exit status
@@ -812,7 +867,7 @@ fn slicefs(bin: &Path, args: &[&std::ffi::OsStr]) -> Result<String, String> {
 }
 
 /// The oracle on an unmounted store: [`check`] over `root list` (and the
-/// chain of main in the crashed copy), then `root log` of every listed ref
+/// chain of main in the crashed copy with the links of the mount log), then `root log` of every listed ref
 /// (CONTEXT [Oracle] 6) and the setup tag ([Oracle] 9). A journal that is
 /// not there (a round with no actor) is an empty one.
 /// Exit 0 pass (the model out is written), 1 fail.
@@ -839,7 +894,11 @@ pub fn run_check(a: &CheckArgs) -> Result<u8, String> {
             }
         },
     };
-    let mut o = check(&steps, &listing, &model_in, chain.as_ref());
+    let links = match a.mount_log {
+        None => Links::new(),
+        Some(p) => File::open(p).and_then(|f| parse_links(io::BufReader::new(f))).map_err(|e| format!("{}: {e}", p.display()))?,
+    };
+    let mut o = check(&steps, &listing, &model_in, chain.as_ref(), &links);
     o.reasons.extend(early);
     for l in &listing {
         if let Err(e) = slicefs(a.bin, &["root".as_ref(), "log".as_ref(), a.store.as_os_str(), l.id.as_ref()]) {
@@ -857,12 +916,12 @@ pub fn run_check(a: &CheckArgs) -> Result<u8, String> {
     }
     std::fs::write(a.model_out, model_text(&o.model_out)).map_err(|e| format!("{}: {e}", a.model_out.display()))?;
     println!(
-        "refs-check: pass d={} s={} inflight={} refs={} weak={}",
+        "refs-check: pass d={} s={} inflight={} refs={} linked={}",
         o.d,
         o.s,
         o.inflight.unwrap_or("-"),
         listing.len(),
-        o.weak
+        o.linked
     );
     Ok(0)
 }
@@ -898,19 +957,28 @@ mod tests {
     }
 
     fn run(journal: &str, refs: &[(&str, &str)], model_in: &str) -> Outcome {
-        check(&parse(journal).unwrap(), &parse_listing(&listing(refs)).unwrap(), &parse_model(model_in).unwrap(), None)
+        check(&parse(journal).unwrap(), &parse_listing(&listing(refs)).unwrap(), &parse_model(model_in).unwrap(), None, &Links::new())
     }
 
     fn run4(journal: &str, refs: &[(&str, &str, &str, &str)], model_in: &str, chain: Option<&Chain>) -> Outcome {
-        check(&parse(journal).unwrap(), &parse_listing(&listing4(refs)).unwrap(), &parse_model(model_in).unwrap(), chain)
+        run5(journal, refs, model_in, chain, &Links::new())
+    }
+
+    fn run5(journal: &str, refs: &[(&str, &str, &str, &str)], model_in: &str, chain: Option<&Chain>, links: &Links) -> Outcome {
+        check(&parse(journal).unwrap(), &parse_listing(&listing4(refs)).unwrap(), &parse_model(model_in).unwrap(), chain, links)
     }
 
     fn has(o: &Outcome, part: &str) -> bool {
         o.reasons.iter().any(|r| r.contains(part))
     }
 
-    fn chain(commits: &[&str], pruned: bool) -> Chain {
-        Chain { commits: commits.iter().map(|c| c.to_string()).collect(), pruned }
+    fn chain(commits: &[&str], pruned: Option<&str>) -> Chain {
+        Chain { commits: commits.iter().map(|c| c.to_string()).collect(), pruned: pruned.map(str::to_string) }
+    }
+
+    /// The links of a mount log: `(commit, parent)`.
+    fn links(pairs: &[(&str, &str)]) -> Links {
+        pairs.iter().map(|(c, p)| (c.to_string(), p.to_string())).collect()
     }
 
     #[test]
@@ -965,7 +1033,7 @@ mod tests {
         assert_eq!(steps.len(), 1, "a cut S: the command did not start");
         let steps = parse(&format!("S 1 create r1-1\nD 1 {}", &A[..10])).unwrap();
         assert_eq!(steps[0].end, End::Open, "a cut D: the command is in flight");
-        let o = check(&steps, &parse_listing(&listing(&[])).unwrap(), &[], None);
+        let o = check(&steps, &parse_listing(&listing(&[])).unwrap(), &[], None, &Links::new());
         assert!(o.pass(), "{:?}", o.reasons);
         assert_eq!(o.inflight, Some("create"));
     }
@@ -1077,7 +1145,7 @@ mod tests {
         // A clone, a pin add or a snapshot in flight: its ref is there or not.
         for (s, name, kind) in [("clone-tag r1-1 main", "r1-1", "tag"), ("pin-ref r1-1", "r1-1", "pin"), ("snapshot c1-1 aa", "c1-1", "tag")] {
             for refs in [vec![], vec![(B, name, kind, "aa")]] {
-                let o = run4(&format!("S 1 {s}\n"), &refs, "", Some(&chain(&["aa"], false)));
+                let o = run4(&format!("S 1 {s}\n"), &refs, "", Some(&chain(&["aa"], None)));
                 assert!(o.pass(), "{s}: {:?}", o.reasons);
                 assert_eq!(o.model_out.len(), refs.len());
             }
@@ -1133,7 +1201,7 @@ mod tests {
     #[test]
     fn an_acknowledged_snapshot_gives_its_tag() {
         let j = format!("S 1 snapshot c1-1 aa\nD 1 h1 {A}\n");
-        let ch = chain(&["h2", "h1", "aa"], false);
+        let ch = chain(&["h2", "h1", "aa"], None);
         let o = run4(&j, &[(A, "c1-1", "tag", "h1")], "", Some(&ch));
         assert!(o.pass(), "{:?}", o.reasons);
         assert_eq!(o.model_out, parse_model(&format!("{A} c1-1 tag h1\n")).unwrap());
@@ -1141,7 +1209,7 @@ mod tests {
         assert!(has(&o, &format!("acknowledged ref {A} is gone")), "{:?}", o.reasons);
         let o = run4(&j, &[(A, "c1-1", "tag", "h0")], "", Some(&ch));
         assert!(has(&o, &format!("acknowledged ref {A} has the target h0, not h1")), "{:?}", o.reasons);
-        let o = run4(&j, &[(A, "c1-1", "tag", "h1")], "", Some(&chain(&["aa"], false)));
+        let o = run4(&j, &[(A, "c1-1", "tag", "h1")], "", Some(&chain(&["aa"], None)));
         assert!(has(&o, "the acknowledged commit h1 is lost"), "{:?}", o.reasons);
     }
 
@@ -1149,25 +1217,31 @@ mod tests {
     #[test]
     fn an_acknowledged_commit_is_in_the_chain_of_main() {
         let j = "S 1 commit aa\nD 1 h1\n";
-        // The target of main, or a commit of its chain.
-        for ch in [chain(&["h1", "aa"], false), chain(&["h3", "h2", "h1"], true)] {
+        // The target of main, a commit of its chain, or the pruned parent at
+        // the end of the chain: the store itself shows the link.
+        for ch in [chain(&["h1", "aa"], None), chain(&["h3", "h2", "h1"], Some("aa")), chain(&["h3", "h2"], Some("h1"))] {
             let o = run4(j, &[], "", Some(&ch));
             assert!(o.pass(), "{:?}", o.reasons);
-            assert_eq!(o.weak, 0);
+            assert_eq!(o.linked, 0);
         }
-        // A walk that ends at a pruned parent after a newer commit.
-        let o = run4(j, &[], "", Some(&chain(&["h3", "h2"], true)));
+        // Past a pruned parent, the links of the mount log reach h1.
+        let ch = chain(&["h3"], Some("t2"));
+        let o = run5(j, &[], "", Some(&ch), &links(&[("t2", "t1"), ("t1", "h1"), ("h1", "aa")]));
         assert!(o.pass(), "{:?}", o.reasons);
-        assert_eq!(o.weak, 1);
+        assert_eq!(o.linked, 1);
+        // With no link there, the commit is not proven: a fail.
+        let o = run4(j, &[], "", Some(&ch));
+        assert!(has(&o, "the mount log names no parent of t2"), "{:?}", o.reasons);
         // Main at the commit before the request, or behind it: lost.
-        for ch in [chain(&["aa", "a9"], false), chain(&["aa"], true), chain(&["h9", "aa"], true)] {
+        for ch in [chain(&["aa", "a9"], None), chain(&["aa"], Some("a9")), chain(&["h9", "aa"], Some("a8"))] {
             let o = run4(j, &[], "", Some(&ch));
             assert!(has(&o, "the acknowledged commit h1 is lost"), "{ch:?}: {:?}", o.reasons);
         }
-        // A whole chain with neither commit, or no commit before the pruned one.
-        let o = run4(j, &[], "", Some(&chain(&["h3"], false)));
-        assert!(has(&o, "the acknowledged commit h1 is not in the chain of main"), "{:?}", o.reasons);
-        let o = run4(j, &[], "", Some(&chain(&[], true)));
+        // The links reach the commit before the request first: lost too.
+        let o = run5(j, &[], "", Some(&chain(&["t2"], Some("t1"))), &links(&[("t1", "aa"), ("aa", "a9")]));
+        assert!(has(&o, "the acknowledged commit h1 is lost"), "{:?}", o.reasons);
+        // A whole chain with neither commit.
+        let o = run4(j, &[], "", Some(&chain(&["h3"], None)));
         assert!(has(&o, "the acknowledged commit h1 is not in the chain of main"), "{:?}", o.reasons);
         // No crashed copy: the rule cannot run.
         let o = run4(j, &[], "", None);
@@ -1176,15 +1250,52 @@ mod tests {
         assert!(run4("S 1 commit aa\n", &[], "", None).pass());
     }
 
+    /// Phase 36 review WR-01: the old rule passed any chain that ended at a
+    /// pruned parent. Main went back to m0, behind the timer commit h0 that
+    /// the actor read as `before` and the acknowledged h1: lost.
+    #[test]
+    fn a_rollback_behind_a_pruned_parent_fails() {
+        let log = links(&[("h1", "h0"), ("h0", "m0"), ("m0", "mp")]);
+        let e = commit_rule("h1", "h0", &chain(&["m0"], Some("mp")), &log).unwrap_err();
+        assert!(e.contains("names no parent of mp"), "{e}");
+        assert!(commit_rule("h1", "-", &chain(&["m0"], Some("mp")), &log).is_err(), "no before");
+        assert!(commit_rule("h1", "aa", &chain(&["a9"], Some("a8")), &links(&[("a8", "a7")])).is_err());
+        // Main moved on from h1, and a GC freed h1 and h2: the log links it.
+        let log = links(&[("h3", "h2"), ("h2", "h1"), ("h1", "h0")]);
+        assert_eq!(commit_rule("h1", "h0", &chain(&["h3"], Some("h2")), &log), Ok(CommitPass::Linked));
+    }
+
     #[test]
     fn the_commit_rule() {
-        assert_eq!(commit_rule("h", "b", &chain(&["h"], false)), Ok(CommitPass::InChain));
-        assert_eq!(commit_rule("h", "-", &chain(&["x", "h", "b"], false)), Ok(CommitPass::InChain));
-        assert_eq!(commit_rule("h", "-", &chain(&["x"], true)), Ok(CommitPass::Pruned));
-        assert!(commit_rule("h", "b", &chain(&["b"], true)).is_err());
-        assert!(commit_rule("h", "-", &chain(&["x"], false)).is_err());
+        let none = Links::new();
+        assert_eq!(commit_rule("h", "b", &chain(&["h"], None), &none), Ok(CommitPass::InChain));
+        assert_eq!(commit_rule("h", "-", &chain(&["x", "h", "b"], None), &none), Ok(CommitPass::InChain));
+        assert!(commit_rule("h", "-", &chain(&["x"], Some("p")), &none).is_err(), "a pruned end proves nothing");
+        assert!(commit_rule("h", "b", &chain(&["b"], Some("p")), &none).is_err());
+        assert!(commit_rule("h", "-", &chain(&["x"], None), &none).is_err());
         // A commit with no change prints the target that main had.
-        assert_eq!(commit_rule("b", "b", &chain(&["b"], false)), Ok(CommitPass::InChain));
+        assert_eq!(commit_rule("b", "b", &chain(&["b"], None), &none), Ok(CommitPass::InChain));
+        // `[x, (pruned h)]` with h == before: x was made on top of h.
+        assert_eq!(commit_rule("b", "b", &chain(&["x"], Some("b")), &none), Ok(CommitPass::InChain));
+        // Links that loop end the walk with an error.
+        let e = commit_rule("h", "-", &chain(&["x"], Some("p")), &links(&[("p", "q"), ("q", "p")])).unwrap_err();
+        assert!(e.contains("loop"), "{e}");
+    }
+
+    /// The links of the `[commit-cut]` lines of a mount log
+    /// (filesystem.rs `commit_cut_line`); a commit with no new object
+    /// (`parent=-`) and other lines add none.
+    #[test]
+    fn the_links_of_a_mount_log() {
+        let log = "[t=1][commit-cut] finish_ms=3 commit=c1 parent=c0\n\
+                   [t=2][commit-timer] committed: gate_wait_ms=0\n\
+                   [t=3][commit-cut] finish_ms=0 commit=c1 parent=-\n\
+                   other commit=zz parent=yy\n\
+                   [t=4][commit-cut] finish_ms=1 commit=c2 parent=c1\n\
+                   [t=5][commit-cut] finish_ms=1\n\
+                   [t=6][commit-cut] finish_ms=1 commit=c3 par";
+        let l = parse_links(log.as_bytes()).unwrap();
+        assert_eq!(l, links(&[("c1", "c0"), ("c2", "c1")]));
     }
 
     #[test]
@@ -1197,9 +1308,9 @@ mod tests {
         assert!(parse_listing("not json").is_err());
         assert!(parse_listing(r#"{"schema":1}"#).is_err());
         let c = parse_chain(r#"{"schema":1,"ref":"x","commits":[{"commit":"h2","time":1,"node":"00","message":null},{"commit":"h1","time":1,"node":"00","message":"m"}],"pruned":"h0"}"#).unwrap();
-        assert_eq!(c, chain(&["h2", "h1"], true));
+        assert_eq!(c, chain(&["h2", "h1"], Some("h0")));
         let c = parse_chain(r#"{"schema":1,"ref":"x","commits":[{"commit":"h1","time":1,"node":"00","message":null}],"pruned":null}"#).unwrap();
-        assert_eq!(c, chain(&["h1"], false));
+        assert_eq!(c, chain(&["h1"], None));
         assert!(parse_chain(r#"],"pruned":"h0"}"#).is_err());
         assert!(parse_chain(r#"{"commits":[{"time":1}],"pruned":null}"#).is_err());
     }

@@ -225,6 +225,10 @@ pub struct CommitOutcome {
     /// equals the tree of the head commit: the head commit is returned, and
     /// the message is dropped.
     pub new: bool,
+    /// The first parent of the commit object that this commit wrote (the
+    /// head commit before it). `None` when it wrote no commit object, or
+    /// when the store had no head commit (a first commit).
+    pub parent: Option<ObjectKey>,
 }
 
 impl Drop for PreparedCommit<'_> {
@@ -1449,10 +1453,10 @@ impl DictMetadataStore {
         // the tree of the head commit (CMT-02), there is no new commit object
         // and the head stays; the root record is still installed, so the log
         // generation closes and the older segments go.
-        let (owner, commit_key, commit_time) = {
+        let (owner, commit_key, commit_time, parent) = {
             let r = self.refs.lock();
             match r.head {
-                Some((c, t)) if t == root_digest => (r.owner, c, None),
+                Some((c, t)) if t == root_digest => (r.owner, c, None, None),
                 head => {
                     let commit = Commit {
                         tree: root_digest,
@@ -1463,7 +1467,8 @@ impl DictMetadataStore {
                     };
                     let owner = r.owner;
                     drop(r);
-                    (owner, write_commit(&mut w, &commit), Some(commit.time))
+                    let parent = commit.parents.first().copied();
+                    (owner, write_commit(&mut w, &commit), Some(commit.time), parent)
                 }
             }
         };
@@ -1575,7 +1580,7 @@ impl DictMetadataStore {
             trees,
         };
         *self.last_stats.lock() = stats;
-        Ok(CommitOutcome { root: root_digest, commit: commit_key, new: commit_time.is_some() })
+        Ok(CommitOutcome { root: root_digest, commit: commit_key, new: commit_time.is_some(), parent })
     }
 
     /// The work of the last successful commit (all zero before the first).
