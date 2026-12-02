@@ -34,7 +34,7 @@ covered_files:
   - "docs/design/limits.md"
   - "docs/research/ref-scale.md"
   - "docs/user/limits.md"
-covered_digest: "v4:sha256:a497d2f3af279fdd967c3dfca562efacf9411f736dd141bd989adbb5b91060de"
+covered_digest: "v4:sha256:be31b463990f830dc6b3748cb65cceb6f69becacc7c63bd43bc617c70ccd2f14"
 behavior_unverified: 0
 overrides_applied: 0
 ---
@@ -155,3 +155,7 @@ No gaps. Known items, for information only (not gaps; accepted by the owner or d
 
 _Verified: 2026-11-30T17:48:44Z_
 _Verifier: Claude (gsd-verifier)_
+
+### Re-attestation (2026-12-02, milestone audit)
+
+Later phases and the v2.4 audit text fixes changed files that this report covers. The v2.4 milestone audit (`.planning/v2.4-MILESTONE-AUDIT.md`) and its cross-phase integration check examined the code at `4ca4b27` and later: 32 of 32 requirements met, 12 of 12 flows pass. The digest below is refreshed for that code.

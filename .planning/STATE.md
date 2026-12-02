@@ -2,45 +2,42 @@
 gsd_state_version: "1.0"
 milestone: v2.4
 milestone_name: Commits and refs
-current_phase: 36
-current_phase_name: Rehash, crash tests and docs
-current_plan: Not started
-status: completed
+status: Awaiting next milestone
 stopped_at: Phase 36 complete — all phases complete
-last_updated: "2026-12-02T08:58:38.814Z"
+last_updated: "2026-12-02T09:51:44.764Z"
 last_activity: 2026-12-02
-last_activity_desc: Phase 36 complete
-state_head: 8fd86cb26f5da271fba07ffb5ada66105f139412
+last_activity_desc: Milestone v2.4 completed and archived
+state_head: 5d93807ff3aff2938f68c8002f249f40df582e47
 progress:
   total_phases: 6
   completed_phases: 6
   total_plans: 47
   completed_plans: 47
   percent: 100
+current_phase: 36
+current_phase_name: Rehash, crash tests and docs
 ---
 
 # Project State
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-11-29)
+See: .planning/PROJECT.md (updated 2026-12-02)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 31, Registry, commits and format 9 (milestone v2.4, several writable roots per store, #86)
+**Current focus:** Planning the next milestone (v2.4 Commits and refs is archived; the owner chooses the next scope)
 
 ## Current Position
 
-Phase: 36 of 36 (Rehash, crash tests and docs)
-Current Plan: Not started
-Total Plans in Phase: 5
-Status: All phases complete
-Last activity: 2026-12-02 — Phase 36 complete
-
-Progress: [██████████] 100% (0 of 6 phases)
+Phase: Milestone v2.4 complete
+Plan: —
+Status: Awaiting next milestone
+Last activity: 2026-12-02 — Milestone v2.4 completed and archived
 
 ## Performance Metrics
 
 **Velocity:**
+- Plans completed in v2.4: 47 (per-plan rows below)
 - Plans completed in v2.3: 34 (per-plan rows are in the v2.3 archive)
 - Plans completed in v2.2: 69 (per-plan rows are in the v2.2 archive)
 
@@ -174,6 +171,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 | Category | Item | Status | Deferred At | Milestone |
 |----------|------|--------|-------------|-----------|
+| debug_sessions | 170-eio-under-load: fix merged (PR #278); the owner check on a slow Linux disk is open | acknowledged | 2026-12-02 | v2.4 |
 | verification_gaps | 28/28-VERIFICATION.md: CRSH-02 nightly run needs crash.yml on main (next release) | acknowledged | 2026-11-29 | v2.3 |
 | deferred_items | 19/deferred-items.md: From 19-09 | acknowledged | 2026-11-26 | v2.2 |
 | deferred_items | 19/deferred-items.md: From 19-10 | acknowledged | 2026-11-26 | v2.2 |
@@ -206,4 +204,5 @@ Resume file: None
 
 ## Operator Next Steps
 
-- Plan Phase 31 with /gsd-plan-phase 31 (research flag: use --research-phase for the record layout and the WAL sync question)
+
+- Start the next milestone with /gsd-new-milestone

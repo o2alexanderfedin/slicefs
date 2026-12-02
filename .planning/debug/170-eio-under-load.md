@@ -3,6 +3,10 @@ status: awaiting_human_verify
 trigger: "GitHub issue #170: write returns EIO under heavy S7 load (4 x 2 GiB): flusher errors and a 45 s commit. Owner wants it investigated and fixed (branch fix/170-eio-under-load from origin/develop)."
 created: 2026-12-01
 updated: 2026-12-01
+audit_acknowledged:
+  milestone: v2.4
+  at: 2026-12-02
+  status: awaiting_human_verify
 ---
 
 ## Current Focus

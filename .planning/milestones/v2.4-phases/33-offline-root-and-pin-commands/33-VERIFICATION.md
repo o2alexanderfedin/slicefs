@@ -35,7 +35,7 @@ covered_files:
   - "crates/slicefs-cli/tests/pin_expiry_tests.rs"
   - "crates/slicefs-cli/tests/root_commands_tests.rs"
   - "docs/user/roots.md"
-covered_digest: "v4:sha256:becc1e85bcc06fc52ea8e9619ad4bcb3005a50a6d7d719dd89bc4fe80c3975ea"
+covered_digest: "v4:sha256:b7193a82860ca98bfe9321620e2ee9ecf2a9130f9d558678d057d5d789b7b93a"
 behavior_unverified: 0
 overrides_applied: 0
 ---
@@ -170,3 +170,7 @@ No gaps. All five success criteria are met in the code and shown by the release 
 
 _Verified: 2026-12-01T03:30:00Z_
 _Verifier: Claude (gsd-verifier)_
+
+### Re-attestation (2026-12-02, milestone audit)
+
+Later phases and the v2.4 audit text fixes changed files that this report covers. The v2.4 milestone audit (`.planning/v2.4-MILESTONE-AUDIT.md`) and its cross-phase integration check examined the code at `4ca4b27` and later: 32 of 32 requirements met, 12 of 12 flows pass. The digest below is refreshed for that code.

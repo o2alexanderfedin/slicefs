@@ -1,8 +1,8 @@
 ---
-status: awaiting_human_verify
+status: resolved
 trigger: "36-04 crash kill run round 2: `slicefs root log main` fails with 'commit 1e3932... is in the store but does not read' for an unnamed parent whose top object is present but a chunk it names is missing"
 created: 2026-12-01T00:00:00Z
-updated: 2026-12-01T21:15:00Z
+updated: 2026-12-02
 ---
 
 ## Current Focus
@@ -104,3 +104,7 @@ commit: "c394c24 fix(roots): a parent that a GC freed in part reads as pruned"
 crash_run: "CRASH_SEED=3604000000000001 CRASH_ROUNDS=20 run.sh crash kill at rev=c394c24 dirty=no (own volumes *-pprf, removed): RESULT crash-kill: PASS rounds=20 time=813s; live rounds=8 of 20 ops=clone=1,clone-tag=1,commit=2,pin-hash=1,pin-rm=2,snapshot=1; every refs-check pass; weak=12/9/6 in rounds 7/18/19; round 2 (the failed round of 36-04) PASS. Log target/pprf-crash-kill.log"
 oracle_type: specified (CMT-03/D14: a gone parent reads as pruned; target strict)
 files_changed: [crates/metadata/src/commit.rs, crates/metadata/tests/ref_race_tests.rs, crates/slicefs-cli/src/roots.rs, crates/slicefs-cli/src/scrub.rs, crates/slicefs-cli/src/cli.rs, docs/user/roots.md, docs/design/chunk-store.md]
+
+## Resolution (2026-12-02)
+
+Fixed in c394c24 (merged). Since then, every crash kill run passed with root log of every ref: the 36-04 run of 20 rounds, two 10-round runs of the review fixer, and the Phase 36 verifier run of 10 rounds at bb5ca82.

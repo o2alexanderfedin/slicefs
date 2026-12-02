@@ -51,7 +51,7 @@ covered_files:
   - "docs/user/roots.md"
   - "scripts/docker-linux-test/roots-smoke.sh"
   - "scripts/docker-linux-test/run.sh"
-covered_digest: "v4:sha256:166ba556b78b70ba24bf17316d81df98cb9e358581e05628c1270e67efb636da"
+covered_digest: "v4:sha256:bf9f919e05ced547cd29049631ead69c671715e874b04c24c2e9bbf516a47db2"
 behavior_unverified: 0
 overrides_applied: 0
 gaps:
@@ -265,3 +265,7 @@ The status is `human_needed` for the two fixes that the review-fix report asks a
 ## Human check (2026-12-01)
 
 The owner approved WR-01 (the stop of the request thread) and WR-02 (the head lock, `Rank::Head`, before the gate). The full safety run on develop at 014d990 passed (run 46772578875: model, miri, tsan, deadlock, kani, clippy-linux, clippy-macos, coverage). The status is `passed`.
+
+### Re-attestation (2026-12-02, milestone audit)
+
+Later phases and the v2.4 audit text fixes changed files that this report covers. The v2.4 milestone audit (`.planning/v2.4-MILESTONE-AUDIT.md`) and its cross-phase integration check examined the code at `4ca4b27` and later: 32 of 32 requirements met, 12 of 12 flows pass. The digest below is refreshed for that code.
