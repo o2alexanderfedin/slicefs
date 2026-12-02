@@ -5,8 +5,8 @@ milestone_name: Commits and refs
 current_phase: 36
 current_phase_name: Rehash, crash tests and docs
 current_plan: Not started
-status: planning
-stopped_at: Phase 35 complete, ready to plan Phase 36
+status: planned
+stopped_at: Phase 36 planned (5 plans, 3 waves), ready to execute
 last_updated: "2026-12-02T00:17:15.078Z"
 last_activity: 2026-12-01
 last_activity_desc: Phase 35 complete, transitioned to Phase 36
@@ -32,8 +32,8 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 Phase: 36 of 36 (Rehash, crash tests and docs)
 Current Plan: Not started
-Total Plans in Phase: 8
-Status: Ready to plan
+Total Plans in Phase: 5
+Status: Ready to execute
 Last activity: 2026-12-01 — Phase 35 complete, transitioned to Phase 36
 
 Progress: [████████░░] 83% (0 of 6 phases)
@@ -201,7 +201,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-01T20:46:13.221Z
-Stopped at: Phase 35 complete, ready to plan Phase 36
+Stopped at: Phase 36 planned (5 plans, 3 waves), ready to execute
 Resume file: None
 
 ## Operator Next Steps
