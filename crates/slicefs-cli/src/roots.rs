@@ -1078,11 +1078,21 @@ enum LogItem {
 /// too, so if it is gone, in whole or in part, that is damage. Only the key
 /// of the next step is kept: no visited set (a content-addressed chain
 /// cannot cycle) and no list of commits.
+///
+/// `live` is the state at the start of the walk. On a mounted store, a ref
+/// delete and a GC during the walk can free a commit that was live then
+/// (Phase 36 review WR-03 limit). So before a kept key that is gone (in
+/// whole or in part) gives an error, `recheck(key, first)` reads the state
+/// again, once: true when the key is still kept (for the start: the ref
+/// still names it). A parent that is no longer live is `Pruned`; a start
+/// that the ref no longer names is an error that says the ref changed. The
+/// re-read runs only on this failure path.
 fn walk_log(
     start: ObjectKey,
     live: impl Fn(&ObjectKey) -> bool,
     contains: impl Fn(&ObjectKey) -> bool,
     mut read: impl FnMut(&ObjectKey) -> Result<Commit, CommitError>,
+    mut recheck: impl FnMut(&ObjectKey, bool) -> Result<bool, Box<dyn Error>>,
     mut emit: impl FnMut(LogItem) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let mut key = start;
@@ -1090,27 +1100,45 @@ fn walk_log(
     loop {
         // A key that the GC keeps whole: the start, or a live parent.
         let kept = first || live(&key);
-        if !contains(&key) {
+        // The error of a kept key that is gone, in whole or in part.
+        let lost = if !contains(&key) {
+            if !kept {
+                return emit(LogItem::Pruned(key));
+            }
             if first {
-                return Err(format!("the target commit {} is not in the store; run slicefs scrub", key.to_hex()).into());
+                format!("the target commit {} is not in the store; run slicefs scrub", key.to_hex())
+            } else {
+                format!("commit {} is not in the store, but a ref or the head names it; run slicefs scrub", key.to_hex())
             }
-            if kept {
-                return Err(format!("commit {} is not in the store, but a ref or the head names it; run slicefs scrub", key.to_hex()).into());
+        } else {
+            match read(&key) {
+                Ok(commit) => {
+                    let next = commit.parents.first().copied();
+                    emit(LogItem::Commit(key, commit))?;
+                    match next {
+                        Some(parent) => key = parent,
+                        None => return Ok(()),
+                    }
+                    first = false;
+                    continue;
+                }
+                Err(CommitError::Missing { .. }) if !kept => return emit(LogItem::Pruned(key)),
+                Err(e @ CommitError::Missing { .. }) => format!("commit {} is in the store but does not read: {e}", key.to_hex()),
+                Err(e) => return Err(format!("commit {} is in the store but does not read: {e}", key.to_hex()).into()),
             }
-            return emit(LogItem::Pruned(key));
-        }
-        let commit = match read(&key) {
-            Ok(c) => c,
-            Err(CommitError::Missing { .. }) if !kept => return emit(LogItem::Pruned(key)),
-            Err(e) => return Err(format!("commit {} is in the store but does not read: {e}", key.to_hex()).into()),
         };
-        let next = commit.parents.first().copied();
-        emit(LogItem::Commit(key, commit))?;
-        match next {
-            Some(parent) => key = parent,
-            None => return Ok(()),
+        // The state can have changed since the walk started: read it again.
+        if recheck(&key, first)? {
+            return Err(lost.into());
         }
-        first = false;
+        if first {
+            return Err(format!(
+                "the target commit {} is gone, and the ref no longer names it: the ref changed or was deleted while the log ran; run the command again",
+                key.to_hex()
+            )
+            .into());
+        }
+        return emit(LogItem::Pruned(key));
     }
 }
 
@@ -1125,7 +1153,8 @@ fn short_hash(key: &ObjectKey) -> String {
 /// commit is read, so the memory does not depend on the length of the chain.
 /// The live commits (every ref target and the head commit, at most
 /// `MAX_REFS` + 1 keys) are kept in a set: a parent among them is never
-/// pruned (review WR-03).
+/// pruned (review WR-03). A kept commit that is gone makes the command read
+/// the registry again, once ([`recheck_in`]).
 fn run_log(store: &Path, sel: &str, json: bool) -> Result<(), Box<dyn Error>> {
     let state = read_registry(store)?;
     let entry = state.registry.resolve(sel, |_| true)?;
@@ -1134,23 +1163,54 @@ fn run_log(store: &Path, sel: &str, json: bool) -> Result<(), Box<dyn Error>> {
         state.registry.iter().map(|e| e.target).chain(state.head.as_ref().map(|h| h.commit)).collect();
     let cs = content::open_read_only(store)?;
     let mut reader = NodeReader(Arc::clone(&cs));
-    write_log(&mut io::stdout().lock(), id, target, |k| live.contains(k), |k| cs.contains(&to_id(k)), |k| read_commit(&mut reader, k), json)
+    let walk = Walk { live: |k: &ObjectKey| live.contains(k), contains: |k: &ObjectKey| cs.contains(&to_id(k)), recheck: recheck_in(store, id) };
+    write_log(&mut io::stdout().lock(), id, target, walk, |k| read_commit(&mut reader, k), json)
+}
+
+/// The `recheck` of [`walk_log`] for `root log` of the ref `id` in `store`:
+/// read the committed registry again, then [`still_kept`].
+fn recheck_in(store: &Path, id: RefId) -> impl FnMut(&ObjectKey, bool) -> Result<bool, Box<dyn Error>> + '_ {
+    move |key, start| {
+        let fresh = read_registry(store)?;
+        Ok(still_kept(&fresh.registry, fresh.head.map(|h| h.commit), id, key, start))
+    }
+}
+
+/// True when `key` is kept whole in the state of `registry` and the head
+/// commit `head`: for the start, the ref `id` still names it; for a parent,
+/// a ref or the head names it.
+fn still_kept(registry: &Registry, head: Option<ObjectKey>, id: RefId, key: &ObjectKey, start: bool) -> bool {
+    if start {
+        return registry.get(&id).is_some_and(|e| e.target == *key);
+    }
+    head == Some(*key) || registry.iter().any(|e| e.target == *key)
+}
+
+/// The views of the store that [`walk_log`] takes, besides `read`.
+struct Walk<L, C, R> {
+    live: L,
+    contains: C,
+    recheck: R,
 }
 
 /// The output of `root log` for the ref `id` at `target`, written to `out`
-/// as the walk goes (see [`walk_log`] for `live`, `contains` and `read`).
-fn write_log(
+/// as the walk goes (see [`walk_log`] for the parts of `walk` and `read`).
+fn write_log<L, C, R>(
     out: &mut impl Write,
     id: RefId,
     target: ObjectKey,
-    live: impl Fn(&ObjectKey) -> bool,
-    contains: impl Fn(&ObjectKey) -> bool,
+    walk: Walk<L, C, R>,
     read: impl FnMut(&ObjectKey) -> Result<Commit, CommitError>,
     json: bool,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<(), Box<dyn Error>>
+where
+    L: Fn(&ObjectKey) -> bool,
+    C: Fn(&ObjectKey) -> bool,
+    R: FnMut(&ObjectKey, bool) -> Result<bool, Box<dyn Error>>,
+{
     let mut count = 0usize;
     let mut pruned: Option<ObjectKey> = None;
-    let walked = walk_log(target, live, contains, read, |item| {
+    let walked = walk_log(target, walk.live, walk.contains, read, walk.recheck, |item| {
         match item {
             LogItem::Commit(key, c) => {
                 if json {
@@ -1560,12 +1620,18 @@ pub(crate) mod tests {
     /// A fake store for `walk_log`: the commits it holds, the keys that are
     /// present but do not read (damage), the keys whose top node is present
     /// but whose chunk is not (freed in part), and the live keys (the ref
-    /// targets and the head commit, which a GC keeps whole).
+    /// targets and the head commit, which a GC keeps whole). `fresh` is the
+    /// state that a re-read of the registry finds (`None`: no change since
+    /// the start, so every kept key is still kept); `rechecks` counts the
+    /// re-reads.
+    #[derive(Default)]
     struct Fake {
         commits: std::collections::HashMap<ObjectKey, Commit>,
         unreadable: Vec<ObjectKey>,
         partial: Vec<ObjectKey>,
         live: Vec<ObjectKey>,
+        fresh: Option<Vec<ObjectKey>>,
+        rechecks: std::cell::Cell<usize>,
     }
 
     impl Fake {
@@ -1581,6 +1647,11 @@ pub(crate) mod tests {
             }
         }
 
+        fn recheck(&self, k: &ObjectKey, _first: bool) -> Result<bool, Box<dyn Error>> {
+            self.rechecks.set(self.rechecks.get() + 1);
+            Ok(self.fresh.as_ref().is_none_or(|f| f.contains(k)))
+        }
+
         fn walk(&self, start: ObjectKey) -> (Vec<LogItem>, Result<(), String>) {
             let mut items = Vec::new();
             let r = walk_log(
@@ -1588,6 +1659,7 @@ pub(crate) mod tests {
                 |k| self.live.contains(k),
                 |k| self.contains(k),
                 |k| self.read(k),
+                |k, first| self.recheck(k, first),
                 |item| {
                     items.push(item);
                     Ok(())
@@ -1603,12 +1675,13 @@ pub(crate) mod tests {
     #[test]
     fn json_log_is_whole_after_an_error() {
         let (a, b, d) = (ObjectKey::example(1), ObjectKey::example(2), ObjectKey::example(4));
-        let mut fake = Fake { commits: Default::default(), unreadable: vec![b], partial: Vec::new(), live: Vec::new() };
+        let mut fake = Fake { commits: Default::default(), unreadable: vec![b], partial: Vec::new(), live: Vec::new(), ..Default::default() };
         fake.commits.insert(a, commit_of(&[b], 3));
         let id = RefId::new_v7(1_000, [5; 10]);
         let log = |fake: &Fake, start: ObjectKey, json: bool| {
             let mut out = Vec::new();
-            let r = write_log(&mut out, id, start, |_| false, |k| fake.contains(k), |k| fake.read(k), json);
+            let walk = Walk { live: |_: &ObjectKey| false, contains: |k: &ObjectKey| fake.contains(k), recheck: |k: &ObjectKey, f| fake.recheck(k, f) };
+            let r = write_log(&mut out, id, start, walk, |k| fake.read(k), json);
             (String::from_utf8(out).unwrap(), r.map_err(|e| e.to_string()))
         };
 
@@ -1657,7 +1730,7 @@ pub(crate) mod tests {
     #[test]
     fn walk_log_tells_pruned_from_unreadable() {
         let (a, b, c, d) = (ObjectKey::example(1), ObjectKey::example(2), ObjectKey::example(3), ObjectKey::example(4));
-        let mut fake = Fake { commits: Default::default(), unreadable: Vec::new(), partial: Vec::new(), live: Vec::new() };
+        let mut fake = Fake { commits: Default::default(), unreadable: Vec::new(), partial: Vec::new(), live: Vec::new(), ..Default::default() };
         fake.commits.insert(a, commit_of(&[b], 3));
         fake.commits.insert(b, commit_of(&[c], 2));
         fake.commits.insert(c, commit_of(&[], 1));
@@ -1713,13 +1786,129 @@ pub(crate) mod tests {
         fake.live.clear();
 
         // Two parents: only the first is followed.
-        let mut fake = Fake { commits: Default::default(), unreadable: Vec::new(), partial: Vec::new(), live: Vec::new() };
+        let mut fake = Fake { commits: Default::default(), unreadable: Vec::new(), partial: Vec::new(), live: Vec::new(), ..Default::default() };
         fake.commits.insert(a, commit_of(&[b, d], 3));
         fake.commits.insert(b, commit_of(&[], 2));
         fake.commits.insert(d, commit_of(&[], 1));
         let (items, r) = fake.walk(a);
         assert_eq!(r, Ok(()));
         assert_eq!(shown(&items), vec![('c', a), ('c', b)]);
+    }
+
+    /// Phase 36 review WR-03 limit: on a mounted store, a ref delete and a GC
+    /// during the walk can free a commit that was live at the start. A kept
+    /// key that is gone makes the walk read the state again, once; the
+    /// normal path never reads it again.
+    #[test]
+    fn walk_log_reads_the_state_again_before_a_kept_key_fails() {
+        let (a, b, c) = (ObjectKey::example(1), ObjectKey::example(2), ObjectKey::example(3));
+        let mut fake = Fake { live: vec![b], ..Default::default() };
+        fake.commits.insert(a, commit_of(&[b], 3));
+        fake.commits.insert(b, commit_of(&[c], 2));
+        fake.commits.insert(c, commit_of(&[], 1));
+
+        // The normal path: no re-read, also with a live parent.
+        let (items, r) = fake.walk(a);
+        assert_eq!(r, Ok(()));
+        assert_eq!(shown(&items), vec![('c', a), ('c', b), ('c', c)]);
+        assert_eq!(fake.rechecks.get(), 0, "no re-read on the normal path");
+        // A parent that is not live and is gone: Pruned, no re-read.
+        fake.commits.remove(&c);
+        let (items, r) = fake.walk(a);
+        assert_eq!((shown(&items), r), (vec![('c', a), ('c', b), ('p', c)], Ok(())));
+        assert_eq!(fake.rechecks.get(), 0);
+
+        // The live parent B is gone, and a fresh read has no ref at B: the
+        // ref was deleted and a GC freed B during the walk. Pruned.
+        fake.commits.remove(&b);
+        fake.fresh = Some(Vec::new());
+        let (items, r) = fake.walk(a);
+        assert_eq!((shown(&items), r), (vec![('c', a), ('p', b)], Ok(())));
+        assert_eq!(fake.rechecks.get(), 1, "one re-read");
+        // The same when B is gone only in part.
+        fake.partial.push(b);
+        let (items, r) = fake.walk(a);
+        assert_eq!((shown(&items), r), (vec![('c', a), ('p', b)], Ok(())));
+        assert_eq!(fake.rechecks.get(), 2);
+
+        // B is still live in the fresh read: the old error (damage).
+        fake.fresh = Some(vec![b]);
+        let (items, r) = fake.walk(a);
+        let e = r.expect_err("a parent that is still live is an error");
+        assert!(e.contains(&b.to_hex()) && e.contains("does not read"), "{e}");
+        assert_eq!(shown(&items), vec![('c', a)]);
+        fake.partial.clear();
+        let (_, r) = fake.walk(a);
+        let e = r.expect_err("an absent parent that is still live is an error");
+        assert!(e.contains("names it") && e.contains("run slicefs scrub"), "{e}");
+        assert_eq!(fake.rechecks.get(), 4);
+
+        // Damage (bytes that do not read) is an error with no re-read.
+        fake.unreadable.push(b);
+        fake.fresh = Some(Vec::new());
+        let (_, r) = fake.walk(a);
+        assert!(r.expect_err("damage").contains("does not read"));
+        assert_eq!(fake.rechecks.get(), 4, "no re-read for damage");
+    }
+
+    /// The start that is gone: when the ref no longer names it in a fresh
+    /// read, the error says that the ref changed while the log ran; when the
+    /// ref still names it, the old error that asks for a scrub.
+    #[test]
+    fn walk_log_tells_a_changed_ref_from_a_lost_target() {
+        let (a, d) = (ObjectKey::example(1), ObjectKey::example(4));
+        let mut fake = Fake { partial: vec![a], ..Default::default() };
+        let (_, r) = fake.walk(d);
+        assert_eq!(r.unwrap_err(), format!("the target commit {} is not in the store; run slicefs scrub", d.to_hex()));
+        let (_, r) = fake.walk(a);
+        assert!(r.unwrap_err().contains("does not read"));
+        assert_eq!(fake.rechecks.get(), 2);
+
+        fake.fresh = Some(Vec::new());
+        let changed = |k: &ObjectKey| {
+            format!(
+                "the target commit {} is gone, and the ref no longer names it: the ref changed or was deleted while the log ran; run the command again",
+                k.to_hex()
+            )
+        };
+        let (items, r) = fake.walk(d);
+        assert_eq!((items.len(), r), (0, Err(changed(&d))));
+        let (items, r) = fake.walk(a);
+        assert_eq!((items.len(), r), (0, Err(changed(&a))));
+        assert_eq!(fake.rechecks.get(), 4);
+    }
+
+    /// A re-read that fails gives its own error.
+    #[test]
+    fn walk_log_returns_the_error_of_a_failed_re_read() {
+        let d = ObjectKey::example(4);
+        let r = walk_log(d, |_| false, |_| false, |k| Err(CommitError::Missing { key: *k, reason: String::new() }), |_, _| Err("no registry".into()), |_| Ok(()));
+        assert_eq!(r.unwrap_err().to_string(), "no registry");
+    }
+
+    /// `recheck_in` reads the committed registry of the store: the start is
+    /// kept while the ref names it, a parent while a ref or the head names
+    /// it. A store that does not read is an error.
+    #[test]
+    fn recheck_in_reads_the_registry_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = seeded_store(dir.path());
+        let state = read_registry(&store).unwrap();
+        let main = state.registry.resolve("main", |_| true).unwrap().clone();
+        let other = ObjectKey::example(7);
+        let mut recheck = recheck_in(&store, main.id);
+        assert!(recheck(&main.target, true).unwrap(), "main still names its target");
+        assert!(!recheck(&other, true).unwrap(), "main does not name another commit");
+        assert!(recheck(&main.target, false).unwrap(), "a ref names it");
+        assert!(!recheck(&other, false).unwrap(), "no ref and not the head");
+        let gone = RefId::new_v7(1, [1; 10]);
+        assert!(!recheck_in(&store, gone)(&main.target, true).unwrap(), "a deleted ref names nothing");
+        assert!(recheck_in(&dir.path().join("none"), main.id)(&main.target, true).is_err());
+
+        // The head alone keeps a parent.
+        let empty = Registry::new();
+        assert!(still_kept(&empty, Some(other), main.id, &other, false));
+        assert!(!still_kept(&empty, None, main.id, &other, false));
     }
 
     /// Bytes that do not compress and do not repeat (a filler of a pack).
@@ -1795,7 +1984,8 @@ pub(crate) mod tests {
         let log = |start: ObjectKey, json: bool, live: &[ObjectKey]| {
             let mut out = Vec::new();
             let mut reader = NodeReader(Arc::clone(&cs));
-            let r = write_log(&mut out, id, start, |k| live.contains(k), |k| cs.contains(&to_id(k)), |k| read_commit(&mut reader, k), json);
+            let walk = Walk { live: |k: &ObjectKey| live.contains(k), contains: |k: &ObjectKey| cs.contains(&to_id(k)), recheck: |_: &ObjectKey, _| Ok(true) };
+            let r = write_log(&mut out, id, start, walk, |k| read_commit(&mut reader, k), json);
             (String::from_utf8(out).unwrap(), r.map_err(|e| e.to_string()))
         };
         let (text, r) = log(child, false, &[]);

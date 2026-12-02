@@ -164,6 +164,23 @@ cut.
 A mount that starts after a crash always does this first. A mount with a bad
 `--root` still replays the log before it reports the error.
 
+### A failed final commit
+
+At a clean unmount, the mount makes a final commit to the ref that it opened.
+When this commit fails (for example, when the disk is full), the mount does
+all the other steps of the unmount: it keeps the ref, prints the lines of the
+unmount (also `SliceFS unmounted.`), and releases its locks. Then it prints
+this message on stderr and exits with status 1:
+
+```
+slicefs mount error: the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left
+```
+
+With `--json`, the message is one JSON object: `{"error":"<text>"}`. This is
+true for each mount, not only for a temp mount. With `--wal-strategy
+no-wal`, and with `flush-on-fsync` or `periodic` when the log buffer was not
+written out, the writes after the last commit that worked are lost.
+
 ### A head that no ref names
 
 The head of the store can belong to no ref. This happens after `root delete`
@@ -334,7 +351,7 @@ the ref no end time, because it is a branch.
 When the final commit of the mount fails, the ref also stays as a branch, and
 the mount prints the same line, with no note. Then `<hash>` is the last commit
 of the ref that worked. The writes after that commit can be lost, as for a
-kept temp ref (see the next paragraphs).
+kept temp ref (see the next paragraphs). The process exits with status 1.
 
 When the file system of the mount did not end cleanly, the mount keeps the temp
 ref. This occurs when the FUSE session ends with no final commit (for example,
@@ -351,7 +368,8 @@ the file system did not shut down, and `the final commit failed` when the file
 system shut down but its last commit failed. In the second case, the head does
 not hold the last writes of the mount. With `--wal-strategy no-wal`, and with
 `flush-on-fsync` or `periodic` when the log buffer was not written out, these
-writes are lost. The process still exits with status 0. A crash (`kill -9`, a power loss, a second
+writes are lost. The process then exits with status 1 (see [A failed final
+commit](#a-failed-final-commit)). A crash (`kill -9`, a power loss, a second
 signal, or an abort of the mount process) keeps the temp ref too, with no note.
 
 A kept temp ref stays the owner of the head. The next mount replays its write
@@ -854,6 +872,14 @@ commit <66 hex digits> is not in the store, but a ref or the head names it; run 
 If it is gone only in part, the message is the `does not read` message
 above.
 
+The command reads the refs once, when it starts. On a mounted store, a
+`root delete` and a GC can run while the command reads the chain. Then a
+parent that a ref named at the start can be gone. So before the command
+gives one of the two errors above, it reads the refs again, one time. If no
+ref and not the head names the parent now, the command prints `(pruned)` for
+it, and does not give an error. The command reads the refs again only in
+this case, not for each commit.
+
 The target commit of the ref is not a weak link: a GC keeps all of its
 objects. If it is not in the store, the command stops with exit code 1 and
 this message:
@@ -865,6 +891,15 @@ the target commit <66 hex digits> is not in the store; run slicefs scrub
 If its top object is in the store but it does not read (also when one of its
 objects is missing), the command stops with exit code 1 and the message
 `commit <66 hex digits> is in the store but does not read: <reason>`.
+
+Before the command gives one of these two errors, it reads the refs again,
+one time. If the ref does not name the target commit now (a `root delete`,
+or a commit that moved the ref, while the command ran on a mounted store),
+the command stops with exit code 1 and this message:
+
+```
+the target commit <66 hex digits> is gone, and the ref no longer names it: the ref changed or was deleted while the log ran; run the command again
+```
 
 The other errors are the errors of the `<ref>` argument (see above). A line
 that the command already printed stays on stdout when an error stops the
@@ -920,7 +955,8 @@ log that a crash left. So the command does these steps, in this order:
 
 1. If a crash left a write log, the command replays the log onto the ref that
    owns it and commits it, as a mount start does (see the section on the write
-   log of a mount). The `Replayed` line goes to stderr, not to stdout.
+   log of a mount). The `Replayed` line goes to stderr, not to stdout. The
+   command prints no `[pack]` sync lines. Only a mount prints them.
 2. If a ref has reached its end time, and that ref is not the owner of the
    head and not the default branch, the command runs the expiry pass (see the
    section on expiry). Otherwise, the pass does not run. With `--snapshot`,
@@ -1344,6 +1380,9 @@ The requests go through files in the folder `ctl/` of the store:
   `<id>.running`, runs it, writes `<id>.res.tmp` and renames it to
   `<id>.res`, then removes `<id>.running`. The command reads `<id>.res` and
   removes it.
+- For `root list` and `pin list`, the server also writes the refs as raw
+  bytes to `<id>.res.bin` (through `<id>.res.bin.tmp`), before `<id>.res`.
+  The command reads this file and removes it too.
 - The files hold JSON with `schema` 1. The command and the server look for
   files every 200 ms.
 - One thread of the mount (`slicefs-ctl`) runs the requests, one at a time.
@@ -1381,7 +1420,8 @@ note: the mount of <store> gave no answer; the list shows the last committed sta
 ```
 
 Ctrl-C stops the command, but the request stays, and the mount can still run
-it. Then its reply (`<id>.res`) stays in `ctl/`, because no command reads it.
+it. Then its reply (`<id>.res`, and `<id>.res.bin` for a list) stays in
+`ctl/`, because no command reads it.
 A `<id>.req.tmp` of a command that stopped before its rename also stays. The
 next mount start removes these files.
 

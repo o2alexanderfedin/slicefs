@@ -173,7 +173,6 @@ pub(crate) fn open_node_store(
     meta_cache_size: usize,
 ) -> Result<Arc<Mutex<StoreIo>>, Box<dyn std::error::Error>> {
     crate::content::select_hash(store_path, hash)?;
-    chunk_store::retry::LOG_SYNCS.store(true, std::sync::atomic::Ordering::Relaxed);
     let mut node_io = crate::content::store_io(store_path)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     Ok(Arc::new(Mutex::new(node_io)))
@@ -639,6 +638,21 @@ pub struct Started {
 pub struct StopReport {
     /// The end of the temp ref of a temp mount (`None`: not a temp mount).
     pub temp: Option<TempEnd>,
+    /// True when the file system shut down (a clean unmount) but its final
+    /// commit failed (WR-01). A stop with no shutdown (a crash) is false.
+    pub final_commit_failed: bool,
+}
+
+impl StopReport {
+    /// The result of the mount process after the unmount (owner decision
+    /// (a)): an error when the final commit failed, so the process exits
+    /// with code 1. `run_mount` prints the unmount line first.
+    pub fn result(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.final_commit_failed {
+            return Err("the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left".into());
+        }
+        Ok(())
+    }
 }
 
 /// The end of the temp ref of a temp mount (TMP-01).
@@ -1077,7 +1091,7 @@ impl Started {
         }
         drop(lock);
         drop(store_lock);
-        StopReport { temp }
+        StopReport { temp, final_commit_failed: shut_down && !committed }
     }
 }
 
@@ -1191,6 +1205,10 @@ pub fn run_mount(
         commit: commit.map(str::to_string),
         temp,
     };
+    // Only the mount daemon logs its pack syncs (`[t=..][pack] ...` on
+    // stderr), also for the replay of its start. An offline command that
+    // replays a write log (`root commit`) prints no such line.
+    chunk_store::retry::LOG_SYNCS.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     let started = start(store_path, &args, Some(&selected_backend))?;
     #[cfg(not(target_os = "macos"))]
@@ -1281,7 +1299,9 @@ pub fn run_mount(
 
     println!("SliceFS unmounted.");
 
-    Ok(())
+    // A failed final commit keeps every step above (the ref stays, the
+    // lines are printed), and the process exits with code 1.
+    report.result()
 }
 
 /// A lock-stats build (feature `lock-stats`) prints one `lock_row` line per

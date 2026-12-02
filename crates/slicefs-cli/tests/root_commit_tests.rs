@@ -136,7 +136,7 @@ fn ok(out: &Output) -> (String, String) {
     (stdout, stderr)
 }
 
-/// The `Replayed` line of `stderr` (the replay also logs its syncs there).
+/// The `Replayed` line of `stderr`.
 fn replayed_line(stderr: &str) -> &str {
     stderr.lines().find(|l| l.starts_with("Replayed ")).unwrap_or_else(|| panic!("no Replayed line: {stderr}"))
 }
@@ -170,6 +170,9 @@ fn offline_commit_replays_the_log_of_the_ref_then_commits() {
     assert!(log.lines().next().unwrap().ends_with("  replayed"), "the message is stored: {log}");
     assert!(replayed_line(&stderr).contains(&format!("from the write log of ref {main}")), "{stderr}");
     assert!(!stdout.contains("Replayed"), "{stdout}");
+    // Only a mount logs its pack syncs: the replay of an offline command
+    // prints no `[pack]` line.
+    assert!(!stderr.contains("[pack]"), "{stderr}");
 }
 
 /// Every file under `store` (path relative to the store, and size), sorted:

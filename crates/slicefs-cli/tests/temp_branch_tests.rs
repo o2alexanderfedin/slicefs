@@ -571,7 +571,7 @@ fn temp_mount_cleans_up() {
     let started = start(&store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "new.txt", b"on main");
     assert!(started.fs.shutdown(), "the final commit must work");
-    assert_eq!(started.stop(), StopReport { temp: None }, "a mount of a branch reports no temp branch");
+    assert_eq!(started.stop(), StopReport { temp: None, final_commit_failed: false }, "a mount of a branch reports no temp branch");
     let m = entry_of(&store, &main).target;
     assert_ne!(m, h, "main moved on");
     let _tag = printed_id(&root("clone", &store, &["main", "--kind", "tag", "--name", "v1"]));
@@ -883,9 +883,40 @@ fn a_failed_final_commit_keeps_the_temp_ref() {
     assert!(!started.fs.shutdown(), "the final commit must fail");
     let report = started.stop();
     assert_eq!(report.temp, Some(TempEnd::Kept { id: t }), "a failed final commit keeps the temp ref");
+    // Owner decision (a): the mount process exits with code 1.
+    assert!(report.final_commit_failed, "the report says that the final commit failed");
+    assert_eq!(report.result().unwrap_err().to_string(), FINAL_COMMIT_FAILED);
     let state = scan(&store);
     assert_eq!(state.head.unwrap().owner, t, "the temp ref still owns the head");
     assert!(state.registry.get(&t).is_some(), "the temp ref stays");
+}
+
+/// The error of a mount whose final commit failed (exit code 1).
+const FINAL_COMMIT_FAILED: &str = "the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left";
+
+/// Owner decision (a): a failed final commit of a mount of a branch (not a
+/// temp mount) also fails the mount process. A clean unmount and a stop
+/// with no shutdown (a crash) report no failed final commit.
+#[test]
+fn a_failed_final_commit_fails_the_mount() {
+    let (_dir, store) = seeded();
+    let args = StartArgs { wal_strategy: Some("no-wal".to_owned()), ..StartArgs::default() };
+    let started = start(&store, &args, None).unwrap();
+    write_file(&started.fs, "x.txt", b"not in a commit");
+    started.fs.meta().test_fail_next_commit_at(metadata::store::CommitFault::AfterApply);
+    assert!(!started.fs.shutdown(), "the final commit must fail");
+    let report = started.stop();
+    assert_eq!(report, StopReport { temp: None, final_commit_failed: true });
+    assert_eq!(report.result().unwrap_err().to_string(), FINAL_COMMIT_FAILED);
+
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    assert!(started.fs.shutdown(), "the final commit must work");
+    let report = started.stop();
+    assert!(!report.final_commit_failed && report.result().is_ok(), "{report:?}");
+
+    // A stop with no shutdown is a crash, not a failed final commit.
+    let report = start(&store, &StartArgs::default(), None).unwrap().stop();
+    assert!(!report.final_commit_failed && report.result().is_ok(), "{report:?}");
 }
 
 /// `slicefs root <sub> <store> <extra...>` against a store that a mount of
