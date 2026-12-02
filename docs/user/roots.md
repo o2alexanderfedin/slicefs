@@ -164,6 +164,23 @@ cut.
 A mount that starts after a crash always does this first. A mount with a bad
 `--root` still replays the log before it reports the error.
 
+### A failed final commit
+
+At a clean unmount, the mount makes a final commit to the ref that it opened.
+When this commit fails (for example, when the disk is full), the mount does
+all the other steps of the unmount: it keeps the ref, prints the lines of the
+unmount (also `SliceFS unmounted.`), and releases its locks. Then it prints
+this message on stderr and exits with status 1:
+
+```
+slicefs mount error: the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left
+```
+
+With `--json`, the message is one JSON object: `{"error":"<text>"}`. This is
+true for each mount, not only for a temp mount. With `--wal-strategy
+no-wal`, and with `flush-on-fsync` or `periodic` when the log buffer was not
+written out, the writes after the last commit that worked are lost.
+
 ### A head that no ref names
 
 The head of the store can belong to no ref. This happens after `root delete`
@@ -334,7 +351,7 @@ the ref no end time, because it is a branch.
 When the final commit of the mount fails, the ref also stays as a branch, and
 the mount prints the same line, with no note. Then `<hash>` is the last commit
 of the ref that worked. The writes after that commit can be lost, as for a
-kept temp ref (see the next paragraphs).
+kept temp ref (see the next paragraphs). The process exits with status 1.
 
 When the file system of the mount did not end cleanly, the mount keeps the temp
 ref. This occurs when the FUSE session ends with no final commit (for example,
@@ -351,7 +368,8 @@ the file system did not shut down, and `the final commit failed` when the file
 system shut down but its last commit failed. In the second case, the head does
 not hold the last writes of the mount. With `--wal-strategy no-wal`, and with
 `flush-on-fsync` or `periodic` when the log buffer was not written out, these
-writes are lost. The process still exits with status 0. A crash (`kill -9`, a power loss, a second
+writes are lost. The process then exits with status 1 (see [A failed final
+commit](#a-failed-final-commit)). A crash (`kill -9`, a power loss, a second
 signal, or an abort of the mount process) keeps the temp ref too, with no note.
 
 A kept temp ref stays the owner of the head. The next mount replays its write

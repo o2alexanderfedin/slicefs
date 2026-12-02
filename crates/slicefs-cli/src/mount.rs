@@ -638,6 +638,21 @@ pub struct Started {
 pub struct StopReport {
     /// The end of the temp ref of a temp mount (`None`: not a temp mount).
     pub temp: Option<TempEnd>,
+    /// True when the file system shut down (a clean unmount) but its final
+    /// commit failed (WR-01). A stop with no shutdown (a crash) is false.
+    pub final_commit_failed: bool,
+}
+
+impl StopReport {
+    /// The result of the mount process after the unmount (owner decision
+    /// (a)): an error when the final commit failed, so the process exits
+    /// with code 1. `run_mount` prints the unmount line first.
+    pub fn result(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.final_commit_failed {
+            return Err("the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left".into());
+        }
+        Ok(())
+    }
 }
 
 /// The end of the temp ref of a temp mount (TMP-01).
@@ -1076,7 +1091,7 @@ impl Started {
         }
         drop(lock);
         drop(store_lock);
-        StopReport { temp }
+        StopReport { temp, final_commit_failed: shut_down && !committed }
     }
 }
 
@@ -1284,7 +1299,9 @@ pub fn run_mount(
 
     println!("SliceFS unmounted.");
 
-    Ok(())
+    // A failed final commit keeps every step above (the ref stays, the
+    // lines are printed), and the process exits with code 1.
+    report.result()
 }
 
 /// A lock-stats build (feature `lock-stats`) prints one `lock_row` line per
