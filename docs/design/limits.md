@@ -18,7 +18,7 @@ held whole in RAM.
 | Entries in one directory | no limit (one tree entry per name) | `dir_data` key grammar |
 | Length of one name | 255 bytes | `NAME_MAX` in `crates/metadata/src/store.rs` |
 | Depth checked by a rename | 2^20 ancestor levels | `MAX_ANCESTOR_STEPS` in `crates/slicefs-cli/src/filesystem.rs` |
-| Head per store | 1: the last `RootUpdate` names one head commit and the ref that owns it | `RootState` in `crates/metadata/src/segment/mod.rs` |
+| Head per store | 1: the last `RootUpdate` names one head commit and the ref that owns it (no ref after a delete of that ref) | `RootState` in `crates/metadata/src/segment/mod.rs` |
 | Mounts of one store at a time | 1; mounts of a store that this release can only read share the lock | the store lock (`lock_write_mount`, `lock_read_mount` in `crates/slicefs-cli/src/header.rs`) |
 | Refs per store (branches, tags, pins, temp) | 16,384 (`MAX_REFS`); soft limit 10,000, measured ([ref-scale.md](../research/ref-scale.md)); see "Roots and refs" below | `crates/metadata/src/registry.rs` |
 | Registry checkpoint | 32 MiB | `MAX_CHECKPOINT_BYTES` in `crates/metadata/src/registry.rs` |
@@ -76,7 +76,7 @@ held whole in RAM.
 The design is in [registry.md](registry.md).
 
 - A store has one head: the commit of the last `RootUpdate` record and the
-  ref that owns it. A mount that opens another branch first moves the head
+  ref that owns it (no ref after an offline delete of that ref). A mount that opens another branch first moves the head
   to that branch (a switch record). GC keeps the head and the commit of
   every ref, with their trees.
 - One mount at a time can use a store: a writable mount, and a tag or a pin

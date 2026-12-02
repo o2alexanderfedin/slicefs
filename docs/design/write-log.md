@@ -60,7 +60,8 @@ inode while it re-runs writes, and finalizes all of them at the end.
 ## Segment records (format 9)
 
 The design of commits, refs and the registry is in
-[registry.md](registry.md). The byte layout of each payload is in
+[registry.md](registry.md). The byte layouts of the `RootUpdate`, `RefPut`
+and `RefDel` payloads are in
 [store-format.md](store-format.md#rootupdate-record).
 
 | Type | Name | Payload |
@@ -300,7 +301,7 @@ The write-behind bounds the unsynced bytes of a segment
   visible to every open file description of the file, so the `fsync` of
   the log still sees it, and the result of the background sync is not
   used. Other systems have no write-behind.
-- The promise of each `--wal` mode does not change: a record can be
+- The promise of each `--wal-strategy` mode does not change: a record can be
   durable earlier, never later.
 
 With a first form of the write-behind (the relog paced too, a 10 s wait)

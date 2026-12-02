@@ -35,8 +35,8 @@ the tree (CMT-01). It holds:
 
 A commit writes a commit object only when the tree changed: when the new
 root record has the key of the tree of the head commit, no object is
-written and the head stays (CMT-02, `commit_head`). The root record is still
-written, so the write log is closed.
+written and the head stays (CMT-02, `commit_head`). The `RootUpdate` record
+is still written, so the write log is closed.
 
 A commit object is stored as a value, as file content is: a manifest node
 and the chunks that it names. A GC frees the dead objects one at a time,
@@ -76,10 +76,12 @@ A ref names a commit (D3). It has:
   one ref has it, and only a branch. `expires` is the end time in decimal
   Unix seconds.
 
-A name is checked on write (`validate_name`): it is not empty, it does not
-start with `-`, it has no control character, it has at most 255 bytes
-(`MAX_NAME`), and it is not the text of a ref ID. A name is not
-normalized. Names can repeat: two refs can have one name (D16).
+The commands that set a name check it (`validate_name`): it is not empty,
+it does not start with `-`, it has no control character, it has at most
+255 bytes (`MAX_NAME`), and it is not the text of a ref ID. A name is not
+normalized. `put_ref` and the decoder check no name rule: for them `name`
+is a property value, at most 1,024 bytes. Names can repeat: two refs can
+have one name (D16).
 
 A `<ref>` argument (a selector) is resolved in this order
 (`Registry::resolve`):
@@ -108,9 +110,16 @@ rule that daemon memory is bounded; the caps below bound it.
   the head commit, the tree root and the registry in one record, so the
   head and the refs always move together (D1).
 - A commit moves the owner ref (the ref that owns the head) to the new
-  commit in the same checkpoint. The owner ref is never deleted, and
-  `put_ref` moves it only to the head commit (`OwnerRef`). The default
-  branch is never deleted (`DefaultRef`).
+  commit in the same checkpoint. `put_ref` moves the owner ref only to the
+  head commit (`OwnerRef`). `del_ref` refuses the owner ref (`OwnerRef`)
+  and the default branch (`DefaultRef`), and the expiry pass skips them. `root delete` can remove both (the default branch only with
+  `--force`), in steps (`act_delete` and `run_delete` in `roots.rs`):
+  offline, for the owner ref it first commits the head with no owner
+  (`RefId::NIL`); for the default branch it first writes the ref with no
+  `default` property; then it removes the ref. A mount refuses the delete
+  of its own ref. When no ref names a head with no owner, the next writable
+  mount that moves away from it keeps it as a temp ref (see "Temporary
+  refs and expiry").
 - A ref change between commits is one record: `RefPut` (a new or changed
   ref) or `RefDel` (a removed ref). `put_ref`, `put_ref_fresh`,
   `update_ref` and `del_ref` write the record, sync it, and only then
@@ -362,7 +371,7 @@ rules and the results are in "The ref actor", "The check rule" and
 | Refs in one registry | 16,384 | `MAX_REFS` |
 | Registry checkpoint | 32 MiB | `MAX_CHECKPOINT_BYTES` |
 | Refs, soft limit | 10,000, measured | [ref-scale.md](../research/ref-scale.md) |
-| Name | 255 bytes | `MAX_NAME` |
+| Name | 255 bytes, checked by the commands | `MAX_NAME`, `validate_name` |
 | Properties of one ref | 64 | `MAX_PROPS` |
 | Property key | 64 bytes | `MAX_PROP_KEY` |
 | Property value | 1,024 bytes | `MAX_PROP_VALUE` |
