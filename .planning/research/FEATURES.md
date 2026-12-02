@@ -1,286 +1,248 @@
 # Feature Research
 
-**Domain:** Git-like commits and refs (branches, tags, pins, temporary branches) on a deduplicating, content-addressed FUSE file system
-**Milestone:** v2.4 "Commits and refs" (#86, #88-#91; control channel #87 and multi-mount #92 are out)
-**Researched:** 2026-11-29
-**Confidence:** MEDIUM-HIGH. Git, ZFS, btrfs, IPFS and restic behavior is stable and well known (HIGH, from official docs and long-standing behavior; not re-fetched this session except Kopia). Kopia pins, IPFS pin names and Dolt GC details are MEDIUM. The fit with SliceFS internals (prolly maps, scrub, rehash) is read from PROJECT.md and a file listing only, so it is MEDIUM and flagged for phase research where it matters.
+**Domain:** Storage-backend abstraction for a content-addressed, append-only-pack dedup file system (SliceFS)
+**Milestone:** v2.5 "Storage backends"
+**Researched:** 2026-12-02
+**Overall confidence:** MEDIUM. AWS, R2, GCS, restic, kopia, libgit2, go-datastore, Perkeep and desync claims come from pages fetched this session (tag P). MinIO, Delta, SNIA claims are second-hand (tag S). Some claims were not fetched and are tagged U: do not build on them without a check. Claims about our code come from files read this session (tag C).
 
-## How comparable systems behave (reference)
+## Scope change (read first)
 
-One row per system. The "Lesson" column is what SliceFS should copy or avoid.
+The owner postponed NVMe KV to a later milestone. v2.5 backends are **local FS, S3 and the in-memory fault mock**. NVMe KV appears only as one short "future" column. It does not drive any table stake below. `.planning/PROJECT.md` still names four backends (and the NVMe simulator); it was not edited here and needs a fix when the milestone is set up.
 
-| System | Mutable pointer | Immutable object | Retention / GC | Lesson for SliceFS |
-|--------|-----------------|------------------|----------------|--------------------|
-| **git** | branch = file in `refs/heads`, moves on commit with a compare-and-swap (`update-ref <ref> <new> <old>`); tag in `refs/tags` is never moved by convention (`-f` to force) | commit = hash over tree + parent hashes + author/time + message | `git gc` marks from all refs, reflogs, index, HEAD; unreachable objects are kept for `gc.pruneExpire` (2 weeks) so concurrent writers and mistakes survive; reflog entries expire at 90 days (reachable) / 30 days (unreachable). `branch -d` refuses unmerged work, `-D` forces; "Deleted branch X (was abc123)" is printed so the user can recover. Detached HEAD: commits are lost to GC once you leave, with a loud warning. A branch cannot be checked out in two worktrees at once. `commit` with no change: "nothing to commit" | Print the old hash on delete and on leaving a temp mount. A per-branch single-writer lock is normal. Git has no TTL and no per-ref property map. Parents are strong in git; SliceFS chooses weak (like a shallow clone). |
-| **git ambiguity** | `rev-parse` tries exact refname, `refs/<n>`, `refs/tags/<n>`, `refs/heads/<n>`, remotes; a name that is also a hex prefix produces "refname is ambiguous" and picks one | abbreviated hashes need at least 4 chars; an ambiguous prefix errors and lists candidates | n/a | Never pick silently on destructive commands. List candidates in the error. |
-| **IPFS (Kubo)** | MFS root and IPNS are mutable pointers; pins are the GC roots | pin types: direct, recursive, indirect; `pin add/rm/ls`, `pin add --name`, `pin update` (atomic swap old pin to new CID) | `repo gc` frees every unpinned block; pinning a recursive root keeps its whole DAG. No TTL in Kubo; remote pinning services track status (queued, pinning, pinned, failed). Known hazard: a block added but not yet pinned is collectable, so `add` pins by default and GC takes a lock | Pins of any object type are normal. A pin that targets an object must verify the object exists completely. Adding a root while GC runs needs a lock or a mark-time snapshot rule. |
-| **ZFS** | dataset = writable; `zfs clone snap fs` = writable clone, O(1) | snapshot = immutable, named `fs@snap` (separate namespace, so no name/dataset ambiguity) | A clone depends on its origin snapshot: you cannot destroy the snapshot while clones exist (`promote` flips the dependency). `zfs hold <tag> snap` blocks destroy until `release` (a pin). `destroy -nv` prints the reclaimable space; `destroy -d` defers. `rollback` destroys newer snapshots. User properties (`zfs set user:key=val`) hang off any object. Retention policies (sanoid) are external tools | Weak parents mean SliceFS clones are free of the ZFS dependency trap. Copy: properties as free key/value, hold = pin. Space-would-be-freed is useful but costly. |
-| **btrfs** | a snapshot is just another writable subvolume (read-only is a flag); subvolumes have numeric IDs and paths | extent refcounts, not named objects | `subvolume delete` returns at once and cleans up in the background (`subvolume sync` waits); cannot delete a mounted/busy subvolume; qgroups for per-subvolume space are slow | Delete returns before space is free: say so, offer `--gc`. Snapshot = clone: SliceFS tag vs branch is the same implementation with an immutable flag. |
-| **restic** | none (snapshots only); `latest` selector | snapshot has an 8-char short ID, tags, host, paths and an optional `parent` field that is used only to speed up change detection | `forget` removes snapshot records only; `prune` frees data in a separate, exclusive-lock step (`forget --prune` joins them); `--keep-last/-daily/-weekly/--keep-tag` policies; `--dry-run`; repo locks with stale-lock detection | restic's `parent` is exactly SliceFS's weak parent: it never keeps anything alive. Two-step delete then GC is accepted behavior. Dry run is expected for destructive maintenance. |
-| **kopia** | none | snapshot manifests with retention labels (latest, hourly, daily, ...) | Retention policy deletes snapshots without a retaining label. `kopia snapshot pin` (add/remove named pins) exempts a snapshot from retention (community-sourced, no official page found). Full maintenance deletes unreferenced blobs only after a safety age | Pin = "retention override". Blob GC with a minimum age protects concurrent writers. |
-| **Perkeep** | permanode (random identity, signed) whose attributes (`camliContent`, `title`, `tag`) are set by an append-only log of set/add/del-attribute claims; latest claim wins | content blobs | Append-only; blobs are not collected unless you delete them | Good model for the registry: ID is random and stable, properties are an event log (`set`/`unset` records), history of renames is free. Matches #86 registry records. |
-| **Dolt** | branch = pointer to a commit plus a separate working set; `dolt branch -c` is O(1) on prolly trees; `dolt branch -d` refuses unmerged, `-D` forces; `USE db/<tag-or-commit>` opens read-only | commit over a prolly-tree root, parents strong | `dolt gc` keeps commits reachable from branches, tags and working sets; it needs no concurrent writers (older versions drop open sessions). Live branch ops through SQL procedures on a running server (`CALL DOLT_BRANCH`) | Prolly-tree clone and commit are O(1)-ish, the same bet as SliceFS. A live-ops channel on a running server is expected (request file now, #87 later). |
-| **Nix store** | GC roots are symlinks under `gcroots/`, plus per-process "temp roots" | store paths | GC reads all roots, plus temp roots of running builds; dangling root links are reaped | Temp roots of running processes map to "the state of the mounted root is always a root" and to temp branches. |
+**Confidence seam note:** `classify-confidence` returned LOW for the WebFetch and WebSearch providers, also with `--verified`, because it scores package provenance. So the tiers below are per claim, by source class: P = primary page fetched, S = secondary page or search snippet, U = not fetched, C = our code.
 
-## Feature Landscape
+## 1. Capability matrix
 
-### Table Stakes (users expect these)
+### 1a. Write side
 
-Missing any of these makes the commits-and-refs feature feel broken or unsafe.
+| Capability | POSIX Linux (ext4/xfs) | POSIX macOS (APFS) | S3 (AWS general purpose) | S3 variants: MinIO / R2 / GCS | Memory (`MemIo`, C) | NVMe KV (future) |
+|---|---|---|---|---|---|---|
+| Create if absent (atomic) | `O_CREAT\|O_EXCL`; our `create`/`create_run` use `create_new` (C). `renameat2 RENAME_NOREPLACE` on ext4 (3.15) and xfs (4.0) [P S16] | same open flag (C); `RENAME_NOREPLACE` equivalent not checked (U) | `If-None-Match: *` on PutObject, CompleteMultipartUpload, CopyObject; 412 if present; 409 if a delete races [P S1] | R2: conditional PutObject, at most one concurrent `If-None-Match:*` wins [P S8]. GCS: `ifGenerationMatch=0` [P S9]. MinIO: lists If-Match and If-None-Match on PutObject [S S10] | `create` must not exist (C) | Store options for "only if absent" not read (text lost in extraction): **unverified** [S11] |
+| Atomic replace | tmp file + fsync + `rename` + dir fsync: our `write_durable` (C). Rename replaces atomically, no moment with no target [P S16] | same, with `F_FULLFSYNC` (C) | Plain PUT replaces the whole object; a reader sees old or new, never a mix (object_store documents PUT as atomic) [P S31]. Consistent for readers [P S2] | R2/GCS/MinIO: same whole-object PUT (not separately verified) | `write_durable` swaps the whole file (C) | Store of an existing key: reader gets all old or all new value after power loss [P S12, S11] |
+| Compare-and-swap | None native. Single writer under `flock`, or rename-based. Our ref and root changes rely on one writer plus a synced log (C) | same | `If-Match: <ETag>` on PutObject, CompleteMultipartUpload, CopyObject; 412 on mismatch; 404 if the object was deleted meanwhile [P S1]. `If-Match` also on DeleteObject (general purpose and directory buckets) [P S6] | R2 supports If-Match on PutObject [P S8]. GCS: generation numbers, `ifGenerationMatch=<n>` also guard deletes [P S9]. MinIO: listed [S S10] | none; add as a mode | none documented |
+| Append | `O_APPEND` or positional write at the end; our packs and segments use `write_at` (C) | same | **None** on general purpose buckets. Only S3 Express One Zone directory buckets: `x-amz-write-offset-bytes`, max 10,000 appends, 5 GB per append [P S4] | not found for R2/MinIO/GCS (U). GCS has compose (U) | `write_at` on a growing file (C) | none (whole value only) |
+| Random write inside an object | `pwrite` (C) | same | **None.** Whole object or multipart parts | none | `write_at` (C) | none |
+| Partial (ranged) read | `pread` (C) | same | `Range` GET. R2 documents it [P S8]; AWS page for it not fetched (U) but restic and kopia both rely on it [P S19, S20] | R2 yes [P S8] | `read_at` (C) | Retrieve returns the value **from its start**, cut at the host buffer size; no offset field read [P S11]: partial read is weak |
+| List with prefix and order | `read_dir`: no order, no prefix; we sort by hex name (C) | same | ListObjectsV2: prefix, `start-after`, lexicographic order, 1,000 keys per page [P S5]. **Directory buckets: no lexicographic order, no `start-after`, prefix must end in `/`** [P S5] | R2: prefix, delimiter, start-after, token supported; order not stated [P S8]. object_store says list order is not guaranteed [P S31] | list of numbers (C) | List returns keys from a start key, in no defined order, stable if no Store/Delete [P S11] |
+| Delete | `unlink`; whole file only. Packs: `remove` (C) | same | DeleteObject; bulk DeleteObjects (R2 lists it [P S8]) | same | `remove` (C) | Delete is atomic per pair [P S11] |
+| Durable flush and what "acknowledged" means | `fsync` on file; `fsync` on the directory for a new name or rename (we do it: `sync_dir`) (C). Ack of `write` is not durable | `fsync` is not enough: `F_FULLFSYNC` (C). Our segment writer notes 10-20 ms per sync (C) | No barrier verb. The 2xx reply is the acknowledgement of a stored object. How many copies exist: **not fetched** (U) | R2/GCS/MinIO: not fetched (U). ZeroFS says a successful fsync means data is committed to the object store [P S28] | Models two byte sets: current and durable. `sync` makes dirty ranges durable; new names need `sync_dir`; `crash()` drops the rest. A failed sync marks bytes clean, as on Linux (C) | Flush is a KV opcode [P S13]. Whether a Store completion is durable without Flush: not read (U) |
+| Rename | `rename` atomic; the base of our durable publish | same | **None on general purpose buckets** (copy + delete, not atomic; object_store's default `rename` does exactly that) [P S31]. Directory buckets have RenameObject, priced like PUT [P S7] | R2: CopyObject only [P S8] | not present as a verb (replace is `write_durable`) | none |
 
-| Feature | Why expected | Complexity | Notes |
-|---------|--------------|------------|-------|
-| Commit object: immutable, content-addressed (tree hash, parent hashes, time, node ID, optional message) | The word "commit"; global ID of a state (git, Dolt) | MEDIUM | New object type in the chunk store. Commit with identical tree and no new change must not make a new object: "nothing changed" returns the current hash and writes nothing (#91). Decide whether time is inside the hash (it makes timer commits distinct; fine). |
-| Weak parent links: GC never follows them; tools tolerate a missing parent | Matches restic `parent` and git shallow clones; bounded growth | MEDIUM | Every reader (`root list`, `log`, scrub, rehash, future sync) must treat a missing parent as "pruned", never as corruption. This is the main correctness risk of the model. |
-| Ref registry at store level, outside the tree: records create / head moved / delete / property set / property unset, synced before the command returns | Atomic, crash-safe ref changes (#88 AC: "no root or a full one"); git uses lockfile + rename | MEDIUM | Append-only records in the existing segments, next to `RootUpdate` and `SnapshotRecord`. Head move is a compare-and-swap on the expected old head so the commit timer and `root commit` cannot lose an update. New store format (no backward compat needed). |
-| Ref kinds as flags on one record type: branch, tag, pin, temporary branch | One mark loop, one list command | LOW-MEDIUM | Tag and pin are both immutable GC roots with an optional name. Keep both kinds for UX (tag = commit only, no TTL; pin = any object, TTL), one implementation. |
-| UUIDv7 ref IDs, printed on create (stdout carries only the ID) | `ID=$(slicefs root create ...)` scripting; unnamed temp branches must be addressable | LOW | Match existing `--json` and exit-code habits of the CLI. |
-| Selector resolution: full UUID, unique ID prefix, unique name; "ambiguous" error that lists candidates | #88 AC; git/restic/Kopia all accept short IDs | LOW-MEDIUM | See "Names and ambiguity" below for the strict order. UUIDv7 prefixes are time-ordered: the first 8 hex chars are identical for refs created within about 65 s. Expect users to need 12+ chars; `list` must show the shortest unique prefix, not a fixed 8. |
-| `root list` showing ID, kind, name, state hash, parent, created, mounted, expiry; `--json`; `--kind` filter | #88 AC; `git branch -vv`, `zfs list` | LOW | Pins and tags appear in the same list (filter by kind); `pin list` is the same query with `--kind pin`. |
-| `root create`: new empty branch; optional `--name` | #88 | LOW | First state = hash of an empty metadata tree. Allowed while mounted (through the request file); never changes the mounted root. |
-| `root set / unset` free-form properties; rename = `set name` | #86 (ZFS user properties, Perkeep attributes) | LOW | Properties are not part of any state hash, so rename costs nothing and never changes a commit. Warn (do not fail) when a name is already used, since duplicates are allowed by design. |
-| `root clone` O(1) from a branch, a tag or a commit hash; clone records its parent state | #89; git `branch new <start>`, ZFS clone, Dolt branch -c | LOW-MEDIUM | Just a new registry record with the same head hash. Name is not copied. The command must print which state hash it cloned. From a mounted source it clones the last committed state; say that in the output, and offer `--commit` to commit first (needs live ops). |
-| Clone independence: delete of the source never blocked, clone keeps all data after GC | #89 AC; the ZFS clone-dependency problem is the thing users hate | LOW | Falls out of "every ref is a root, parents are weak". Needs an explicit test. |
-| `root delete`: refuse if mounted; refuse the last/default root unless `--force`; print the final state hash; space freed by GC, `--gc` optional | #90; git "Deleted branch X (was abc123)"; btrfs/restic two-step | LOW-MEDIUM | The printed hash is the undo path: `pin add <hash>` before the next GC. Warn that online GC at mount can free it at once. Delete of a tag or temp branch uses the same command. Delete is a single synced registry record. |
-| `root commit`: explicit commit, returns only after objects and the head move are durable; new parent = observed head | #91; git commit; same path as the commit timer | MEDIUM | Reuse `commit_cut` under the exclusive commit gate. No change returns the current hash, exit 0. Optional `-m` message. Offline case: replay a leftover write log, then commit. |
-| `root commit --snapshot [--name]`: commit and tag in one step | #91; replaces unmount-then-`snapshot create` | LOW | A tag created from the commit just made. Without it, tags cannot be made from a mounted store at all. |
-| Tag = immutable named commit ref; mounted read-only; cannot be moved | Replaces snapshots; git/ZFS/restic all treat tags/snapshots as immutable | LOW | Reuses the existing read-only snapshot mount path (`mount --snapshot` today). `set`/`unset` of properties on a tag is allowed (properties are not state). |
-| `mount --root <selector>`; no `--root` = default root; write lock per root | #86; git worktree: one writable checkout per branch | MEDIUM | One mount per store remains (#92 is out), so the per-root lock mostly serves "is it mounted?" for delete/commit/list. Store the mounted root ID in the existing `mount.lock` payload. Lock must vanish on crash (flock-style or stale-pid check), as the crash tests already require. |
-| Default root: a store-level pointer, set at seed, used by plain `mount` | `git HEAD` / `init.defaultBranch` | LOW | Needs a stated rule when the default is deleted (refuse, or require `--force` and a new default). Not in the issue text: add to the design. |
-| Pin: `pin add <hash> [--name] [--ttl]`, `pin list`, `pin rm` | IPFS `pin`, ZFS hold, Kopia pin | MEDIUM | `pin add` must verify the object exists and is complete before recording (else a pin on already-collected data is a lie). Pin list shows object type, name, expiry. |
-| Pin TTL evaluated lazily at GC mark time (no daemon timer); `pin list` shows "expired" until swept | Neither git nor IPFS has TTL; this is the milestone's own feature. Docker prune `until`, k8s TTL controllers are the closest analogue | LOW-MEDIUM | An expired ref is simply skipped as a root and removed at the next GC or mount. Wall-clock based, so document clock-skew behavior. Human TTL syntax (`7d`, `12h`). |
-| Temporary branch: TTL or removed at unmount; `mount <hash> --temp` | git worktree `--detach`, `docker run --rm`, ZFS clone then destroy | MEDIUM | Print the final state hash at unmount, since the data is no longer protected. |
-| Orphan reaping of temp branches left by `kill -9`, power loss | "Deleted at unmount" cannot run after a crash; the crash tests kill the daemon | MEDIUM | At next open of the store (mount, `root list`, GC): a temp branch whose lock is not held, or whose TTL passed, is removed. Without this, every crashed scratch mount leaks data forever. |
-| GC marks from every live ref (all kinds, expiry honored) and from the state of the mounted root | #86; git/IPFS/Nix | MEDIUM | The existing mark already handles the live root and snapshots (store.rs). Refs sharing a state must be marked once (visited set), so cost follows the union, not the number of refs. Interacts with the exact-mark vector from #207. |
-| Registry changes versus a running GC are race-safe | Git's 2-week prune grace, IPFS gc lock, Nix temp roots all exist to cover this | MEDIUM-HIGH | A ref created or a pin added after the mark started must not point at objects the sweep then frees. Pick one rule (GC snapshots the registry and blocks root-adding changes for the sweep, or GC re-reads the registry before sweep). Flag for PITFALLS. |
-| Live operations on a mounted store through a request file (like `gc.request`) | Dolt SQL procedures, #87 later | MEDIUM | Single writer for the registry: the daemon. The CLI writes a request, waits for a reply (result file or ack with timeout), prints the result and the right exit code. A generic request enum is cheaper than per-command files. Read-only commands (`list`) read the registry directly. |
-| Scrub, stats and every command that names objects speak refs, not snapshots | v2.3 scrub names "files and snapshots" | LOW-MEDIUM | Scrub output must name refs (kind + ID/name) and tolerate pruned parents. |
-| Tests that match each issue's acceptance criteria (crash during create/delete/commit, clone then write, delete source then GC, ambiguous names, concurrent commit) | The project is crash-tested | MEDIUM | Reuse the crash harness for registry records. |
+### 1b. Read side, size, cost, space
 
-### Differentiators (competitive advantage)
+| Capability | POSIX Linux | POSIX macOS | S3 (AWS) | S3 variants | Memory | NVMe KV (future) |
+|---|---|---|---|---|---|---|
+| Consistency | Local: read-after-write on one host. NFS rename can succeed after a failure reply [P S16] | same | **Strong** read-after-write for PUT, overwrite, DELETE, and strong LIST [P S2] | MinIO and GCS: not fetched (U). R2: conditional ops evaluate against committed state [P S8] | exact | atomic per pair; List stable absent writes [P S11] |
+| Max object / value size | file system limit (not fetched); SliceFS cap is 1 TiB (EFBIG) (C: PROJECT.md) | same | 48.8 TiB via multipart; 10,000 parts; part 5 MiB to 5 GiB, last part any size [P S3] | R2 limit not stated on the page fetched [P S8] | RAM | Value up to 4 GB, bounded by MDTS [P S12]. **Key at most 16 bytes**; a longer key aborts with Invalid Field [P S11] |
+| Min efficient size | 4 KiB block (`PUNCH_BLOCK`) (C) | 4 KiB (C) | Each request costs money and time: aim for MiB-size objects. Standard-IA bills 128 KB minimum [P S7]. Multipart parts at least 5 MiB [P S3] | similar | none | small values are the use case |
+| Cost per op / latency class | local, microseconds to ms; sync 10-20 ms on macOS (C) | same | GET $0.0004 per 1,000 [P S7]. PUT/LIST price **not on the page fetched**; latency class not fetched (U). Do not quote numbers into the ADR before measuring | R2 pricing not fetched (U) | zero | device-level, not fetched |
+| Hole punch / reclaim | `fallocate PUNCH_HOLE\|KEEP_SIZE`: xfs, ext4, btrfs, tmpfs; others fail with EOPNOTSUPP [P S17]; we probe (`can_punch`) (C) | `fcntl F_PUNCHHOLE` is what our code calls (C); which APFS conditions allow it: not checked | **None.** Reclaim = write new packs without dead records, delete old objects. CopyObject resets Express append part count [P S4] | same | `set_no_punch`, `set_fail_punch` knobs (C) | Delete per pair only |
+| mmap | yes: `map_run` (C) | yes (C) | no | no | `map_run` returns `None` (C) | no |
+| Page-size listing cost | n/a | n/a | 1,000 keys per request [P S5] | n/a | n/a | n/a |
 
-Not expected, but each one fits the core value (a daily-driver POSIX file system) or the decentralized goal.
+### Memory column: the real fault knobs of `MemIo` (C, `crates/chunk-store/src/mem.rs`)
 
-| Feature | Value proposition | Complexity | Notes |
-|---------|-------------------|------------|-------|
-| Writable O(1) clone of a whole file system by ID, sharing every chunk, with weak parents (no clone/origin dependency) | ZFS and btrfs need a pool or tie clones to origin snapshots; restic/kopia are read-only. Dolt is closest but is a database | LOW (given prolly + CAS) | The headline feature. Make the O(1) claim measurable: a bench of clone time at 1M inodes. |
-| Per-ref TTL (pins and temp branches) | git, IPFS, ZFS have no native TTL; scratch work cleans itself | LOW-MEDIUM | See table stakes; marked differentiator because the comparable systems lack it. |
-| Temp mount of any commit hash, writable, discarded on unmount (`mount <hash> --temp`) | Detached-HEAD without the footgun: work is either kept or deliberately dropped | MEDIUM | Pair with `keep` below. |
-| Promote a temp branch to a branch (`root set`-style, or `root keep --name`) | Git's detached-HEAD hint ("create a new branch to retain commits"); ZFS `promote` | LOW | Registry kind change temp to branch only; clears TTL. Cheap, removes the worst temp-mount footgun. Never allow branch to tag conversion. |
-| Pin of a file manifest hash (keep one file of an old state) | IPFS-style content pinning; fine-grained retention | MEDIUM | File manifests are content-cut trees and are addressable. A path-to-hash lookup (for example `slicefs hash <root>:<path>`) is needed or the pin is unusable. A way to read a pinned file out (export or mounting it) is a follow-up; without it the pin is write-only. |
-| Strict selector resolution: an ID prefix that also matches a name is an error on any command | Git only warns and picks; deleting the wrong ref is silent data loss here | LOW | Resolution order below. |
-| Shortest-unique-prefix display in `root list` | UUIDv7 prefixes collide in time (see table stakes); Jujutsu does this for change IDs | LOW | List computes the shortest unique prefix over the current registry (min 4 chars). |
-| Registry as an event log with `set`/`unset` of properties (Perkeep claims) | History of renames, easy later sync (latest claim wins per key) | LOW | Already the proposed record format; the differentiator is to define merge rule now (latest timestamp per ref+key) so #86's decentralized goal is not blocked. Do not build sync. |
-| Idempotent commit and delete (same hash back, deleting twice is a clear no-op or clear error) | Scriptable, safe to retry after a crash | LOW | Comes with CAS head moves. |
-| `root log` / `show`: walk parents that still exist, mark pruned ones | Makes commits visible; git `log` | LOW-MEDIUM | `show` (head commit info) is nearly table stakes; `log` is the differentiator. Both must print "(parent pruned)" and stop. |
-| Delete/prune dry run (`--dry-run`) | restic `forget --dry-run`, ZFS `destroy -n` | LOW | List what would be removed (refs), not bytes. Bytes belong to GC dry run. |
+Fail reads (all, after N, once after N), fail syncs (all, next N, after N), fail `write_durable` per kind (next N, after N), fail removes, fail or disable punch, space limit (`set_space_left`), holds that park sync, create, durable write, open, pack read and pack write (`hold_*`, `parked`, `wait_parked`), `crash()` (drops non-durable bytes and names), `flip` (corrupt a byte), read counters and handle counters.
 
-### Anti-Features (commonly requested, often problematic)
+**Gaps against S3 semantics (new knobs the mock needs):** a failed precondition (412), a delete racing a conditional put (409/404), an abandoned multipart upload, a list page boundary, a transient error with retry, "ack = durable" mode (no dirty set), a fence lost to another writer, and per-op latency. The current dirty/durable model does not fit S3, where there is no volatile window.
 
-| Feature | Why requested | Why problematic | Alternative |
-|---------|---------------|-----------------|-------------|
-| Reflog / hidden history of every head move | Git users rely on it to undo | Contradicts weak parents ("history stays only while pinned") and the timer commits at every interval would flood it; needs its own expiry rules (git: 90/30 days) | Print the state hash on delete, unmount of a temp root and `commit`; the user pins it. Revisit with a retention-policy milestone. |
-| Strong parent links / "keep the last N commits" in v2.4 | Feels safer; restic/kopia have `--keep-*` | Unbounded growth, GC cost, and policy design (what counts as a snapshot when the timer commits every few seconds) | Policies later, as pins a policy tool creates and removes (already stated in #86). |
-| Merge, rebase, cherry-pick, conflict resolution of file trees | "Git-like" | Huge semantic surface (file-level three-way merge on a POSIX tree) with no demand in the issues | Diff-by-hash on prolly trees later is cheap; merge stays out. |
-| Moving or force-updating a tag | Git allows `tag -f` | Breaks the immutability that replaces snapshots; sync would diverge | Create a new tag; delete the old one. |
-| Clone/origin dependency tracking and `promote` (ZFS) | Space accounting per origin | Not needed with weak parents; adds a blocked-delete failure mode | None: deletes never block on clones. |
-| Per-ref unique-space accounting ("how much would delete free") in `root list` | ZFS `used`, btrfs qgroups | Needs a full mark over everything else; very costly at the 1B-file target; qgroups are btrfs's known slow spot | A GC dry run, on demand. |
-| Abbreviated object-hash arguments (`pin add ab12`, `mount ab12 --temp`) | git allows short hashes | Needs a prefix scan over a 1B-object index; ambiguity gets worse with scale | Require the full hash for objects. Short forms are for ref IDs only. Display may abbreviate, input may not. |
-| Auto-delete of the oldest ref when space is low | "Self-cleaning" | Silent data loss | Explicit TTL and explicit delete. |
-| Names that must be globally unique | Simple CLI | Conflicts with the local-names-only decentralized rule (#86) and with sync | Allow duplicates, warn on create/rename, error on ambiguous lookup. |
-| Many mounts of one store, control channel, remote refs, sync | Natural next steps | Out of scope (#92, #87, DIST-01..03) | Request file now; registry designed so remote-tracking refs can come later (global IDs, local names). |
-| Directory-subtree pins as a v2.4 promise | Issue text mentions "a directory subtree" | The five metadata maps are prolly trees keyed by inode (per PROJECT.md), not a hierarchical Merkle tree of directories; a directory has no single object hash. A subtree pin would be a (state, inode) walk that must also keep the covering map nodes | Pins of commits and file manifests in v2.4; decide on subtree pins only after a spike on what GC must mark (LOW-MEDIUM confidence on this finding: verify against the metadata crate). |
-| Keeping the `snapshot` CLI group as a parallel path | Familiar commands | Two ways to make a tag; double docs and tests; there are no deployed stores | Remove it; `root commit --snapshot` and `root list --kind tag`. If a transition aid is wanted, a one-line deprecation alias, nothing more. |
+### Future column: NVMe KV (one paragraph, not driving v2.5)
 
-## Detailed expected behavior (per operation)
+Opcodes: Store, Retrieve, List, Delete, Exist, Flush, plus reservations [P S13]. Atomic per pair [P S11, S12]. Key is at most 16 bytes [P S11]; our `ObjectKey` is a tag byte plus a BLAKE3-256 digest, so it does not fit and would need hashing or an indirection (this also kills "device KV replaces our own index" as a simple idea). List is unordered [P S11] and Retrieve has no offset in what we read, so ranged chunk reads and GC listing both need extra layers. Linux access is by passthrough only (io_uring `OP_URING_CMD`, `NVME_IOCTL_IO64_CMD`) [P S14]. Spec text on the conditional Store options was lost in extraction: unverified. Revisit with a fresh read of spec 1.0e when the milestone opens.
 
-These are the user-visible behaviors the roadmap should turn into acceptance criteria.
+## 2. How other systems shape the interface
 
-### Names and ambiguity
+| System | Interface shape | Level | Refs, locks, control | Lesson for SliceFS |
+|---|---|---|---|---|
+| **restic** (P S18, S19) | `Save`, `Load(length, offset)`, `Stat`, `List(type)`, `Remove`; `Properties{Connections, HasAtomicReplace, HasFlakyErrors}`; typed namespaces config, data, index, keys, locks, snapshots | Object | Locks are ordinary files in `locks/`; stale after 30 min; no CAS used. Files are write-once, never modified; write order pack, then index, then snapshot | Capability flags are a few booleans, not a matrix. Write-once objects plus ordering rules need no append or CAS. The tiny `HasAtomicReplace` flag is the model for our capability query |
+| **rustic** (P S21) | `ReadBackend`: `list_with_size`, `read_full`, `read_partial`, `warm_up`; `WriteBackend`: `create`, `write_bytes`, `remove`; `FileType` of 5 kinds with a `cacheable` flag; `RepositoryBackends` with an optional hot repo; built on OpenDAL, local, REST, rclone | Object | Same layout as restic | Typed file kinds let the cache and hot/cold split decide by kind. Cold-storage warm-up is part of the read side |
+| **kopia** (P S20) | `PutBlob`, `GetBlob(offset, length)`, `GetMetadata`, `DeleteBlob`, `ListBlobs(prefix)`, `FlushCaches`, `GetCapacity`; `PutOptions{DoNotRecreate, retention, set mod time}` | Blob | Format and manifests are blobs. **Doc comment states the demands:** read-after-write for `GetBlob` and `ListBlobs`, `PutBlob` atomic, timestamps never move back | The best precedent: write the consistency demands into the trait doc, then each backend must prove them. `DoNotRecreate` is create-if-absent |
+| **borg / borgstore** (P S22) | borgstore: string keys with a namespace (`data/...`), store, load (partial loads), delete, list, move, soft delete, defrag; backends posixfs, sftp, REST, S3/B2, rclone. README: API unstable | Object (KV) | Quotas and permissions only on posixfs (REST server enforces its own) | Borg left its own segment-file repository for a key/value store: same direction as this milestone. Classic borg internals and bupstash: **not researched** (U) |
+| **casync / desync** (P S30 for desync) | `GetChunk`, `HasChunk`; `WriteStore.StoreChunk`; `PruneStore.Prune(set of ids)`; separate `IndexStore` for named indexes. casync itself not fetched | Chunk | Index files (`.caibx`) live apart from chunks | The smallest possible chunk interface. GC by passing the live set is how our mark-and-sweep would call a remote store |
+| **git, libgit2** (P S23, S24) | Two plug-in points. ODB backend: `read`, `read_prefix`, `read_header`, `write`, `writestream`, `readstream`, `exists`, `refresh`, `foreach`, `writepack`, `freshen`. Refdb backend: `exists`, `lookup`, `iterator`, `write(ref, force, old, old_target)`, `rename`, `del`, `lock`, `unlock`, `compress`, reflog calls | Object **and** separate ref store | `write` carries the expected old value (CAS built into the call). `lock`/`unlock` optional. `freshen` touches an existing object so GC grace works | **The strongest precedent: split chunk/pack store from root/ref store.** Put the expected-old value into the publish call itself. `refresh` is the cache-reload hook for stores that change under you |
+| **Perkeep** (P S26) | `Fetch`, `ReceiveBlob`, `StatBlobs`, `EnumerateBlobs(after, limit)` sorted, `RemoveBlobs`; extras `BlobStreamer`, `WholeRefFetcher`, `Generationer` | Blob | Index is separate and rebuildable. Rule: no blob visible to Stat, Enumerate or Fetch before it is durable | Cursor-style list (`after`, `limit`) fits S3 `start-after`. "Durable before visible" is the exact S3 ack rule; state it in our trait |
+| **IPFS go-datastore** (P S25) | `Put`, `Get`, `Has`, `GetSize`, `Query`, `Delete` (missing key is no error), **`Sync(prefix)`**, `Batch`, `Txn`, `PersistentDatastore.DiskUsage` | KV | none | A scoped, explicit barrier verb exists in this API. `Has` and `GetSize` are named cheaper than `Get`: keep `exists` and `len` as verbs. The blockstore layer on top: not fetched (U) |
+| **ZeroFS** (P S28) | 32 KiB extents, compressed and encrypted, packed into immutable segments up to 256 MiB; metadata as an LSM with SSTs and a manifest in the same bucket; fsync over 9P returns after commit to the object store; needs conditional put for writer fencing (Redis fallback) | Segment objects | Fencing by writer epoch with conditional writes | Big immutable segments plus one small fenced manifest. Whether SlateDB is the engine: **not confirmed** by the README or site |
+| **SlateDB** (P S27) | LSM on object storage: WAL, SSTs, a manifest that records SST locations and the WAL start; manifest changes written atomically | Object | Manifest CAS and fencing: **not confirmed** (RFC 0001 not fetched) | Same shape: immutable data, tiny atomically changed manifest |
+| **JuiceFS** (P S29) | Files split into 64 MiB chunks, slices, blocks up to 4 MiB; blocks are objects under `chunks/`; metadata is in Redis/TiKV/SQL engines | Block objects plus separate metadata engine | Metadata engine holds locks and sessions | Data blocks are plain objects; all mutable state sits in a separate transactional store. The object interface it needs is not listed on the page |
+| **Delta Lake** (S S32) | Commit = new numbered log object created only if absent. S3 lacked put-if-absent, so a DynamoDB LogStore was used; conditional writes now replace it (blog report, unverified) | Object plus log store | Log store is the one component with atomic create | Maps to our root log on S3: the commit is `create-if-absent` of the next sequence-numbered object |
+| **object_store (Rust)** (P S31) | `put_opts` (atomic), `put_multipart_opts`, `get_opts` and ranges, `delete_stream`, `list` (order not guaranteed), `list_with_offset`, `list_with_delimiter`, `copy_opts`, `rename_opts` (default copy then delete) | Object | none | A ready Rust S3 client that covers the object-level half. It has no append, no positional write, no fsync, no hole punch. OpenDAL's capability struct: page failed to load (U) |
 
-Resolution for any selector, strict and deterministic:
+**Pattern across the survey:** every mature system with an S3 backend uses object-level verbs (put, ranged get, list by prefix or after, delete), keeps mutable pointers in a small separate place (git refdb, Delta log, SlateDB manifest, JuiceFS metadata engine), and gets by with a few capability flags. None puts positional write, mmap or rename in the portable interface.
 
-1. A full hyphenated UUID is an ID. Done.
-2. Otherwise collect matches by exact name and by ID prefix (prefix must be at least 4 hex chars, hyphens ignored).
-3. Exactly one ref matched in total: use it. Zero: "not found". More than one ref: "ambiguous", list each candidate as `<shortest-unique-prefix> <kind> <name> <state>`, change nothing, exit non-zero. This includes the case where a name equals another ref's ID prefix. Git picks one and warns; destructive commands here must not.
-4. Name rules: reject empty names, control characters, a leading `-`, and names that parse as a full UUID. Duplicates are allowed (issue #88); warn at create and at `set name`.
-5. Object hashes (64 hex BLAKE3-256 or the SHA-256 form) are separate arguments (`pin add`, `mount <hash>`), never mixed with ref selectors, so no shared namespace exists.
+## 3. Feature Landscape for the SliceFS abstraction
 
-### Create
+### Table Stakes (the abstraction MUST express)
 
-Empty branch, prints only the ID on stdout. Works unmounted (direct) and mounted (request file). Does not touch any mounted root. A crash leaves nothing or a complete ref.
+| Feature | Why needed | Complexity | Dependencies on existing code |
+|---|---|---|---|
+| **Immutable object put, create-if-absent, durable on return** (sealed pack, `.idx`, `.run`, commit objects) | Content-addressed data is write-once; restic and kopia work on exactly this | MEDIUM | `PackIo::write_durable`, `write_durable_parts` (streaming source, no whole file in RAM), `create`, `create_run` |
+| **Durable atomic publish of one small mutable pointer with an expected-old version** (root head, `MANIFEST`, `TRUST`, store header) | Heart of crash safety. Local: tmp + fsync + rename + dir fsync. S3: `If-Match` PutObject, or create-if-absent of the next numbered object. The trait must return an opaque version token (never ETag or inode) | HIGH | `write_durable(Manifest/Trust)`; `segment/switch.rs` (tmp, rename, dir sync, leftover `.seg.tmp` cleanup) (C); git refdb `write(old)` is the model |
+| **Ranged read of an object, and its length without a read** | Every chunk read is `read_at`; `.idx` is read in windows (#207) | LOW | `PackRead::read_at`, `read_part`, `file_len`. Keep `read` (whole file) only for small control objects with a size bound, so no whole file in RAM |
+| **List by prefix, with a cursor, order not assumed** | GC, recovery, `list` of packs and runs, segment replay | LOW | `list`, `list_runs`; segment loaders sort by id. Keep fixed-width hex names (`{num:016x}`) so lexicographic order equals numeric order; sort client-side anyway (directory buckets are unordered) |
+| **Idempotent delete; delete after durable replacement** | GC removes whole packs; restic order "index first, then pack" | LOW | `remove`; online GC; trait doc: missing object is not an error |
+| **Durable log append with a clear ack** | The write log gives `fsync` its meaning. Local: positional write + sync on the live segment. S3 has no append outside Express directory buckets [P S4], so the portable form is "an open log segment that is sealed as one object per group commit" | HIGH | `metadata/src/segment/writer.rs` (write-behind second handle, `sync_data`/`sync_all`), `wal/mod.rs` (`sync_all` on file and dir), #170 bounded unsynced amount. This is where the three prototypes will differ most |
+| **Active-pack write path that works with a growing, unsealed object** | Reads of fresh chunks must hit data not yet published; a pack is sealed before it is a remote object | HIGH | `PackFile` (`write_at`, `set_len`, `sync`, `sync_handle`, `writer`, `note_written`, `sync_soon`, `write_wait`), multi-writer positional writes from v2.2. Portable form: append to a pack stream, `seal()` publishes; read-your-writes from a local buffer |
+| **Single-writer exclusion with a fence token** | One writer per store/root; a stale writer must not publish | HIGH | `metadata/src/mount_lock.rs` (C: exists-check then write, not `O_EXCL`; dirty-mount detection triggers replay), root lock per root, `ctl/server.lock` `flock`. S3: conditional put of a lease/epoch object (ZeroFS fences this way [P S28]) |
+| **Capability query** | GC picks punch or rewrite; lookups pick mmap or `read_at`; publish picks rename or CAS | LOW | `can_punch`, `map_run -> Option<RunMap>` already return optional answers. Add: atomic-replace, conditional-put, append, ordered-list, max object size, min efficient size |
+| **Error kinds** | NotFound, AlreadyExists, PreconditionFailed, Unsupported, Transient (retry), Permanent | LOW-MEDIUM | `retry.rs` exists; `Unsupported` already used for punch |
+| **Fault mock runs the same trait, with a crash model per backend class** | The project is crash-tested; the mock is the proof for S3 semantics too | MEDIUM | `MemIo` (751 lines, C). Add S3-like modes (see section 1 gap list). Needs "ack = durable" and "dirty window" as two selectable models |
+| **Exists / size as separate cheap verbs** | HEAD is cheaper than GET (go-datastore `Has`, `GetSize`) | LOW | `exists`, `file_len` |
 
-### Clone
+### Differentiators (v2.5 scope)
 
-New branch at the head of the source (branch, tag, or commit hash). O(1). Output states the state hash used, so a surprise about uncommitted writes in a mounted source is visible. `--commit` first commits the source (needs live ops). Clone of a tag gives a writable branch; the tag is untouched. No name copied. Parent recorded for `list`.
+| Feature | Value | Complexity | Notes |
+|---|---|---|---|
+| **Capability-driven behavior instead of backend `if`s** | One GC and one index path run on every backend | MEDIUM | Extends `can_punch`; restic `HasAtomicReplace` is the precedent |
+| **Opaque version token in publish and in fence** | CAS root head on S3; lays the ground for #92 several mounts | MEDIUM | Local version can be (inode generation, mtime, len) or a counter in the log |
+| **Streaming upload with bounded memory** | Keeps "no whole file in RAM" on S3: multipart with 5 MiB or larger parts, 10,000 part cap [P S3] | MEDIUM-HIGH | At 10,000 parts, pack size or part size sets the max pack. Decide part size from the pack size |
+| **Read coalescing and a local block cache for object stores** | A ranged GET per 8 KiB chunk costs one request each (GET $0.0004 per 1,000 [P S7]); neighbours in one pack are read together | MEDIUM-HIGH | rustic `cacheable` flag and ZeroFS tiers are the precedent. Needed for any S3 bench to look sane; not a trait verb, but the trait must allow batch ranged reads |
+| **Backend-independent crash oracle** | Same crash tests prove S3-style semantics on the mock | MEDIUM | Extends the existing ref-actor crash tests |
+| **Typed object kinds with a cacheable flag** | Cache and hot/cold policy by kind (pack vs idx vs run vs log) | LOW | `Kind` enum already exists (`Pack`, `Idx`, `Run`, `Manifest`, `Trust`) |
 
-### Delete
+### Deferred (not in v2.5; recorded so they are not lost)
 
-Refuses mounted and last/default root (unless `--force`). Prints "Deleted <kind> <id> <name> (was <state>)". Frees nothing at once; the next GC (or `--gc`) does. Because online GC runs at mount, a deleted ref's data can vanish at the next mount: say it in the output and in docs. Tag and temp delete use the same command; pins use `pin rm` (accept either on a pin, with a hint).
+| Item | Why deferred |
+|---|---|
+| NVMe KV backend, simulator choice, device-side KV replacing our index, computational offload (hash, compress, GC filter) | Owner postponed. The 16-byte key limit, unordered List and no ranged Retrieve make it a poor fit without a mapping layer |
+| S3 Express append for the write log | Directory buckets only, 10,000 append cap, unordered list [P S4, S5]; a later optimisation on top of the portable log form |
+| Hot/cold repositories and warm-up (rustic) | No cold tier in scope |
+| Several mounts of one store (#92) | Needs the fence token first |
+| R2, MinIO, GCS verification run | Check on a real endpoint in the S3 prototype; docs are second-hand for MinIO |
 
-### Commit
+### Anti-Features and non-portable features
 
-Durable before returning. No change: prints the current hash, writes nothing. Parent = the head observed under the commit gate. Timer commits and explicit commits share one code path; only explicit ones carry a message. With the weak-parent rule, old timer commits are free to disappear at GC, which is the intended behavior and must be documented (otherwise users expect a history that is not kept).
+mmap, rename and positional write are all in use today and the milestone gate is "no bench loss". They are therefore **not in the portable trait, but kept as optional local capabilities**, not forbidden.
 
-### Pin and TTL
+| Item | Status | Reason | What to do |
+|---|---|---|---|
+| mmap of runs (`map_run`) | Optional local capability; `Option` stays | Measured gain on local FS (17-05 spike, per `pack_io.rs`); S3 has no mmap | Keep returning `None` on memory and S3; lookups fall back to `read_at` |
+| `rename` | Not a trait verb | S3 general purpose has none; copy + delete is not atomic [P S31] | Expose "publish" (atomic replace with expected version); the local backend does tmp + rename inside |
+| `write_at` / `set_len` into a live object | Local capability only | S3 cannot do it; the portable form is append + seal | Keep positional writers (`PackWrite`, `writer`) on the local active-pack extension so write scaling from v2.2 is not lost |
+| Exposing S3 words (ETag, multipart, storage class) in the trait | No | Leaks; MinIO/R2/GCS differ (GCS has generation, not ETag [P S9]) | Opaque `Version`; backend hides multipart |
+| Read-modify-write PUT to fake append | No | O(object) cost per append; breaks bounded memory | Group commit into sealed objects |
+| Relying on list order | No | Directory buckets are unordered [P S5]; object_store warns too [P S31] | Sort client-side; fixed-width names |
+| Clock-only leases | No | Stale writer can still publish | Lease plus fence token on every publish |
+| Whole-object `read()` for big objects | No | Violates "no whole file in RAM" | `read_part` windows; whole read only for small control files |
 
-`pin add` verifies the target exists. Immutable. `--ttl` sets an expiry timestamp; expiry is checked at GC and at list time. Expired pins show as expired until swept. No timer thread. Extending a TTL: `root set <pin> ...` or re-add; decide one (open question). Pins and tags can name the same commit; that is fine.
+### Scratch, temp and control files: keep out of the remote trait
 
-### Temporary branch and `mount <hash> --temp`
+| File family | Recommendation | Reason |
+|---|---|---|
+| `gc-tmp`, `extsort` temp dirs (`extsort.rs`, `gc/mod.rs`) | Local scratch seam, not the storage trait | Machine-local, never needs durability, may be large; remote round-trips would add cost for no gain. Give the mock a way to fail them |
+| `ctl/` request spool and `server.lock` (`ctl.rs`: rename claim, `flock`) | Host-local always | It is IPC to the mount daemon on this host; even with an S3 store the mount runs here |
+| `mount.lock` | Becomes the writer exclusion (above) | Across hosts it needs a fence; locally it can stay a file. Today it is an exists-check then write, which is racy: fix with `create_new` or a fence |
+| Punch probe file | Local capability probe | Only for backends with `punch` |
 
-Creates an unnamed temp branch at the hash, mounts it writable, removes it at unmount. On unmount print the final state hash and how to keep it. A crashed temp mount is reaped at the next open when its lock is dead (or its TTL has passed). Promote with a kind change to branch. A TTL on a temp branch removes it even if the mount is gone.
-
-### Lock
-
-One writer per root. Delete/commit/promote of a mounted root go through the daemon. The lock must disappear if the daemon dies, and the stale case must be handled the same way as the existing `mount.lock`.
-
-### GC interaction summary
-
-| Event | Effect on GC |
-|-------|--------------|
-| Ref created, cloned, pinned | New root from the next mark. Must be race-safe against a mark in progress (see table stakes). |
-| Ref deleted or expired | No longer a root; objects freed at the next GC if no other ref reaches them. |
-| Commit made | Head moves to the new commit; the old commit is unreferenced (parents are weak) unless something else points to it. |
-| Parent link | Never followed by the mark. |
-| Mounted root | Its live state (open files, write log) is a root as today. |
-| Temp branch | A root while it exists. When it goes (unmount, crash reap, TTL) its data is collectable. |
-| Many refs on one state | One visit per node; cost follows the union of reachable objects. |
-| Pin on a file manifest | Marks manifest tree and chunks only (no metadata maps). |
+The milestone text says the prototypes cover "temp and control files". Research advice: the prototypes should show the **split** (storage trait vs local host seam) and score it, rather than force these through the object interface.
 
 ## Feature Dependencies
 
 ```
-Commit object (new object type, weak parents)
-    └──requires──> store format bump + header flag (#154 policy)
-    └──requires──> tolerant readers (missing parent = pruned)
-
-Ref registry (records in segments, CAS head move, sync before return)
-    ├──requires──> commit object (heads point to commits)
-    ├──requires──> UUIDv7 IDs
-    └──enables──> every ref command below
-
-Selector resolution (ID, prefix, name, strict ambiguity)
-    └──requires──> registry
-    └──required by──> mount --root, clone, delete, commit, pin rm, set/unset
-
-root create / list / set / unset
-    └──requires──> registry
-
-root clone ──requires──> registry + selector + commit-hash lookup
-root delete ──requires──> registry + selector + mount lock (is it mounted?) + default-root rule
-root commit ──requires──> registry CAS + commit_cut (existing) + commit object
-root commit --snapshot ──requires──> root commit + tag kind
-mount --root ──requires──> registry + selector + per-root lock + existing read-only mount path (tags)
-Default root ──requires──> registry (store-level pointer) + seed change
-
-Pin add/list/rm ──requires──> registry + object-exists check (+ path-to-hash lookup for file pins)
-Pin TTL ──requires──> pin + expiry check inside GC mark and list
-Temp branch ──requires──> registry + mount lock liveness
-mount <hash> --temp ──requires──> temp branch + mount --root path
-Orphan reaping ──requires──> temp branch + lock liveness check at open
-Promote temp to branch ──enhances──> temp branch
-
-GC from every ref ──requires──> registry + existing exact mark (#207)
-GC race rule ──requires──> GC from every ref + registry snapshot or lock
-Live ops via request file ──requires──> registry + existing gc.request mechanism
-    ──enables──> create/clone/delete/commit/pin while mounted
-Scrub/stats speak refs ──requires──> registry
-Rehash handles refs, pins and commits ──requires──> registry + commit object (see PITFALLS note)
-
-Snapshot CLI removal ──requires──> tag + root commit --snapshot + scrub update
-Reflog ──conflicts──> weak parents
-Per-ref space accounting ──conflicts──> 1B-file scale
+Capability query ──requires──> error kinds (Unsupported)
+Atomic publish with version ──requires──> opaque Version token
+Writer fence ──requires──> Atomic publish with version (S3: conditional put)
+Durable log append ──requires──> Atomic publish (seal) + ack rule ("durable before visible")
+Active-pack path ──requires──> Immutable object put + streaming upload
+Streaming upload ──requires──> capability: max object size, min part size
+GC on object store ──requires──> list + delete + Ranged read; replaces punch with pack rewrite
+Read coalescing ──enhances──> Ranged read
+Crash oracle on mock ──requires──> mock ack model per backend class
+Several mounts (#92, later) ──requires──> Writer fence
 ```
 
-### Dependency Notes
+### Dependency notes
 
-- **Existing code touched** (from a file listing, MEDIUM confidence on detail): `crates/metadata/src/store.rs` and `snapshot.rs` (RootUpdate, SnapshotRecord, GC marks), `crates/metadata/src/segment/*` (new record types, sync), `crates/slicefs-cli/src/snapshot.rs` (superseded by tags), `mount.rs` and `unmount.rs` (`mount.lock`, `--root`, `--temp`, unmount cleanup), `online_gc.rs` (`gc.request` pattern and online GC at mount), `seed.rs` (create the default root and ref), `rehash.rs` (see below), the scrub code (names snapshots today), `stats`, the prolly crate (empty-tree hash for `create`), and `docs/user/limits.md` plus `upgrade.md` (format bump).
-- **Rehash is a hidden dependency:** `slicefs rehash` rewrites every object ID. Refs, pins and commit objects contain hashes. A commit's hash changes when its tree hash changes, which changes any commit that names it as parent; but a weak parent that was already pruned cannot be remapped. Decide: rehash rewrites only reachable commits, and dangling parent hashes are cleared or left stale and marked pruned. Needs a phase-level decision.
-- **GC at mount** already runs online; a delete followed by a mount can free the deleted ref's data. The delete message must say so.
-- **Commit timer** produces a commit per tick if anything changed; with weak parents they are garbage at once. Check that GC and the registry are not flooded by one head-move record per tick (segment growth; compaction exists in `segment/compaction.rs`).
-- **Tag read-only mount** reuses today's `mount --snapshot` path. Writable use of a tag goes through clone or `--temp`.
-- **The request file** has one writer rule: the daemon. All registry-mutating commands on a mounted store must go through it; the offline CLI path must refuse while `mount.lock` is held.
+- Publish before log: the log's seal on S3 is the same primitive as the root publish, so build and measure publish first.
+- GC without punch: `can_punch() == false` already makes GC keep dead records and compact; on S3 this becomes the only path, so compaction cost and pack size matter earlier than on local FS.
+- Direct `std::fs` use outside `PackIo` (C): `metadata/src/segment/{writer,reader,switch}.rs`, `metadata/src/wal/*`, `metadata/src/mount_lock.rs`, `metadata/src/gc/mod.rs` (gc-tmp), `chunk-store/src/extsort.rs`, `slicefs-cli/src/{ctl,header,seed,gc,scrub,stats,roots,...}.rs` (not audited line by line). Metadata nodes already go through `ChunkStore` (`metadata/src/store_io.rs`), so the prolly maps are already behind `PackIo`. `cas-local` is dead v1 code.
 
-## MVP Definition
+## MVP Definition (for the prototypes and the ADR)
 
-### Launch With (v2.4 core)
+### Every prototype must show
 
-Order follows dependencies, which suggests the phase split below.
+- [ ] Immutable put, ranged read, list with cursor, delete on local FS, S3 and the mock
+- [ ] Atomic publish with expected version, on all three (rename on local, `If-Match` or create-if-absent on S3)
+- [ ] Log append with an explicit ack rule and seal, on all three
+- [ ] Writer fence on S3 and locally
+- [ ] Capability query that drives GC (punch vs rewrite) and the lookup path (mmap vs `read_at`)
+- [ ] Mock with a dirty/durable model and an ack = durable model, plus 412/409 faults
 
-- [ ] Commit object, weak parents, store format bump, tolerant readers
-- [ ] Ref registry with UUIDv7 IDs, CAS head move, properties, default root created at seed
-- [ ] Selector resolution with strict ambiguity
-- [ ] GC marks from all refs; GC race rule; scrub and stats use refs
-- [ ] `root create`, `list`, `set`, `unset`, `clone`, `delete`, `commit` (+ `--snapshot` = tag); snapshot CLI removed
-- [ ] `mount --root`, per-root lock in `mount.lock`
-- [ ] `pin add|list|rm` for commits and file manifests, TTL
-- [ ] Temp branch, `mount <hash> --temp`, orphan reaping, promote
-- [ ] Request file for the mutating commands while mounted
+### Score on (from the milestone gate)
 
-### Add After Validation (v2.4.x or next milestone)
+- Bench numbers (local FS no loss; S3 requests per commit and per GB read)
+- Backend fit (how many `Unsupported` or emulations per backend)
+- Crash semantics (can the mock prove what S3 promises)
+- Code impact (lines moved; direct `std::fs` sites removed)
 
-- [ ] `root log` and richer `show`
-- [ ] Pins of directory subtrees (after a spike on the metadata layout)
-- [ ] A way to read a pinned file object (export or mount)
-- [ ] `--dry-run` on delete/pin rm, `pin update` (atomic swap, IPFS-style)
-- [ ] Retention policies as external pin creators (keep last N, last T days)
+### Defer
 
-### Future Consideration (v3+)
-
-- [ ] Sync and remote-tracking refs by node ID (DIST-01..03)
-- [ ] Diff of two states on prolly trees; merge only if a real need appears
-- [ ] Several mounts of one store (#92), control channel (#87)
-- [ ] Reflog, if a policy milestone wants it
+- Read cache tuning, hot/cold, Express append, NVMe KV.
 
 ## Feature Prioritization Matrix
 
-| Feature | User value | Implementation cost | Priority |
-|---------|------------|---------------------|----------|
-| Commit object + weak parents | HIGH | MEDIUM | P1 |
-| Ref registry, CAS head move, default root | HIGH | MEDIUM | P1 |
-| GC from every ref + race rule | HIGH | MEDIUM-HIGH | P1 |
-| Selector resolution with strict ambiguity | HIGH | LOW-MEDIUM | P1 |
-| `root create/list/set/unset` | HIGH | LOW | P1 |
-| `root clone` O(1) | HIGH | LOW-MEDIUM | P1 |
-| `root delete` | HIGH | LOW-MEDIUM | P1 |
-| `root commit` and `--snapshot` (tags) | HIGH | MEDIUM | P1 |
-| `mount --root` + per-root lock | HIGH | MEDIUM | P1 |
-| Remove `snapshot` CLI, scrub speaks refs | MEDIUM | LOW-MEDIUM | P1 |
-| Pin add/list/rm for commits + TTL | MEDIUM | MEDIUM | P2 |
-| Temp branch, `mount --temp`, orphan reaping | MEDIUM | MEDIUM | P2 |
-| Request file for live ops | HIGH | MEDIUM | P2 (P1 for `commit` and `--snapshot`, since #91 needs it) |
-| Promote temp to branch | MEDIUM | LOW | P2 |
-| Shortest-unique-prefix display | MEDIUM | LOW | P2 |
-| Pin of file manifest + path-to-hash lookup | LOW-MEDIUM | MEDIUM | P3 |
-| `root log` | LOW-MEDIUM | LOW-MEDIUM | P3 |
-| Directory-subtree pins | LOW | HIGH | P3 (spike first) |
-| Dry run on delete | LOW | LOW | P3 |
-| Reflog, space accounting, merge | LOW | HIGH | Do not build |
+| Feature | Value | Cost | Priority |
+|---|---|---|---|
+| Immutable put / ranged read / list / delete | HIGH | LOW | P1 |
+| Atomic publish with version | HIGH | HIGH | P1 |
+| Durable log append and seal | HIGH | HIGH | P1 |
+| Writer fence | HIGH | HIGH | P1 |
+| Capability query, error kinds | HIGH | LOW | P1 |
+| Mock with S3 fault modes | HIGH | MEDIUM | P1 |
+| Active-pack path (append + seal, local positional extension) | HIGH | HIGH | P1 |
+| Streaming upload, bounded memory | MEDIUM | MEDIUM | P2 |
+| Read coalescing and cache | MEDIUM | MEDIUM | P2 |
+| Typed kinds with cache flag | LOW | LOW | P2 |
+| Express append, hot/cold, NVMe KV, offload | LOW now | HIGH | P3 |
 
-**Priority key:** P1 = needed for the milestone's stated goal; P2 = in the milestone, can slip within it; P3 = defer.
+## Open points (flag for phase research)
 
-## Competitor Feature Analysis
-
-| Feature | git / Dolt | ZFS / btrfs | restic / kopia | IPFS | Our approach |
-|---------|------------|-------------|----------------|------|--------------|
-| Writable O(1) fork | branch (Dolt: O(1) on prolly) | clone / snapshot (btrfs writable) | none | MFS copy | `root clone`, no origin dependency |
-| Immutable named point | tag | snapshot | snapshot | pin | tag; pin for any object |
-| Retention override | reflog expiry, `gc` grace | hold | pin / `--keep-tag` | pin | pin with optional TTL |
-| TTL | none | none (external tools) | policy-based expiry | none | per-ref TTL, checked lazily at GC |
-| Names | unique per namespace | unique per dataset | tags, free labels | optional pin name | optional, duplicates allowed, strict ambiguity error |
-| Delete | `-d` refuses unmerged; prints old hash | blocked by clones/holds | `forget` then `prune` | `pin rm` then `repo gc` | delete record, GC frees; prints old hash |
-| Temp scratch | worktree --detach | clone then destroy | none | none | `mount <hash> --temp`, auto-removed, reaped after a crash |
-| History retention | strong parents | snapshots only | optional parent, policies | none | weak parents; retention = pins |
-| Live ops while in use | git is lock-file based | online | repo lock | daemon API | request file (control channel later) |
+- Latency and PUT/LIST price of S3: not fetched; measure in the S3 prototype.
+- Directory fsync rules on Linux for the exact crash order we rely on: our code does it; no man page fetched for it.
+- APFS conditions for `F_PUNCHHOLE`: our code calls it with a probe; no vendor page read.
+- MinIO and GCS consistency statements, R2 list order and size limits.
+- SlateDB manifest CAS and fencing details (RFC 0001), whether ZeroFS uses SlateDB.
+- NVMe KV Store options (conditional store bits) and flush semantics: re-read spec 1.0e when the milestone opens.
+- Classic borg, bupstash, casync, IPFS blockstore, and OpenDAL `Capability` fields: not covered.
 
 ## Sources
 
-Official documentation for behavior of git (`git-gc`, `git-reflog`, `git-update-ref`, `git-worktree`, gitrevisions), OpenZFS (`zfs-clone`, `zfs-hold`, `zfs-destroy`, `zfs-promote`), btrfs (`btrfs-subvolume`), IPFS/Kubo pinning docs, restic (`forget`, `prune`, snapshot format), Dolt (branches, `dolt gc`), Perkeep (permanodes and claims), Nix (GC roots, temp roots). These were read from established knowledge, not re-fetched in this session: HIGH for git, ZFS, btrfs, restic basics; MEDIUM for IPFS pin names, Dolt GC concurrency details, and Perkeep GC behavior.
+Tags: P = fetched this session, S = search snippet or second-hand, C = SliceFS code.
 
-- Kopia pins (community-sourced, no official page found, MEDIUM-LOW): https://kopia.discourse.group/t/retention-policy-to-keep-first-and-latest-snapshot-forever/3576 and https://kopia.discourse.group/t/kopia-snapshot-retention-policies-demystified/2941
-- Project context: `/Users/alexanderfedin/projects/slicefs/.planning/PROJECT.md`; GitHub issues #86, #88, #89, #90, #91 in o2alexanderfedin/slicefs.
-- UUIDv7 layout (48-bit millisecond timestamp first), RFC 9562: the basis for the prefix-collision note.
+- S1 AWS, conditional writes: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html (P)
+- S2 AWS, S3 strong consistency: https://aws.amazon.com/s3/consistency/ (P)
+- S3 AWS, multipart limits: https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html (P)
+- S4 AWS, append to objects in directory buckets: https://docs.aws.amazon.com/AmazonS3/latest/userguide/directory-buckets-objects-append.html (P)
+- S5 AWS, ListObjectsV2: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html (P)
+- S6 AWS, DeleteObject: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html (P)
+- S7 AWS, S3 pricing (partial: GET price, 128 KB IA minimum, RenameObject exists): https://aws.amazon.com/s3/pricing/ (P)
+- S8 Cloudflare R2, S3 API support: https://developers.cloudflare.com/r2/api/s3/api/ (P)
+- S9 Google Cloud Storage, request preconditions: https://docs.cloud.google.com/storage/docs/request-preconditions (P)
+- S10 MinIO conditional writes: https://www.min.io/blog/leading-the-way-minios-conditional-write-feature-for-modern-data-workloads and https://docs.min.io/aistor/developers/s3-api-compatibility/ (S; the blog claim that AWS lacks If-Match is wrong, see S1)
+- S11 NVMe Key Value Command Set Specification 1.0e (2024-07-01), text extracted locally (key size 16 B, atomic Store and Delete, List order, Retrieve): https://nvmexpress.org/wp-content/uploads/NVM-Express-Key-Value-Command-Set-Specification-1.0e-2024.07.01-Ratified.pdf (P, partial: tables lost)
+- S12 SNIA, NVMe KV standard Q&A: https://snia.org/blog/2020/nvme-key-value-standard-qa (P)
+- S13 libnvme KV opcodes: https://man.archlinux.org/man/nvme_kv_opcode-libnvme3.2.en (P)
+- S14 linux-nvme list, KV via passthrough: https://lists.infradead.org/pipermail/linux-nvme/2023-August/041702.html (P)
+- S15 SNIA Key Value Storage API v1.0/1.1 and standard (List returns keys from a start key in no sorted order): https://www.snia.org/sites/default/files/technical-work/kvsapi/release/SNIA-Key-Value-Storage-API-v1.0.pdf (S, PDF not readable)
+- S16 man7 rename(2): https://man7.org/linux/man-pages/man2/rename.2.html (P)
+- S17 man7 fallocate(2): https://man7.org/linux/man-pages/man2/fallocate.2.html (P)
+- S18 restic, repository design: https://restic.readthedocs.io/en/stable/100_references.html (P)
+- S19 restic `Backend` interface: https://raw.githubusercontent.com/restic/restic/master/internal/backend/backend.go (P)
+- S20 kopia `blob.Storage`: https://raw.githubusercontent.com/kopia/kopia/master/repo/blob/storage.go (P)
+- S21 rustic_core backend traits: https://raw.githubusercontent.com/rustic-rs/rustic_core/main/crates/core/src/backend.rs and https://raw.githubusercontent.com/rustic-rs/rustic_core/main/crates/backend/src/lib.rs (P)
+- S22 borgstore: https://github.com/borgbackup/borgstore (P, README only)
+- S23 libgit2 ODB backend: https://raw.githubusercontent.com/libgit2/libgit2/main/include/git2/sys/odb_backend.h (P)
+- S24 libgit2 refdb backend: https://raw.githubusercontent.com/libgit2/libgit2/main/include/git2/sys/refdb_backend.h (P)
+- S25 go-datastore: https://raw.githubusercontent.com/ipfs/go-datastore/master/datastore.go (P)
+- S26 Perkeep blobserver: https://raw.githubusercontent.com/perkeep/perkeep/master/pkg/blobserver/interface.go (P)
+- S27 SlateDB design overview: https://slatedb.io/docs/design/overview/ (P, partial)
+- S28 ZeroFS: https://www.zerofs.net/ and https://github.com/Barre/ZeroFS (P)
+- S29 JuiceFS architecture: https://juicefs.com/docs/community/architecture/ (P)
+- S30 desync store interfaces: https://raw.githubusercontent.com/folbricht/desync/master/store.go (P)
+- S31 Rust `object_store` trait: https://docs.rs/object_store/latest/object_store/trait.ObjectStore.html (P)
+- S32 Delta Lake on S3 (LogStore, put-if-absent): https://delta.io/blog/2022-05-18-multi-cluster-writes-to-delta-lake-storage-in-s3/ and https://docs.delta.io/delta-storage/ (S)
+- C: `crates/chunk-store/src/pack_io.rs`, `crates/chunk-store/src/mem.rs`, `crates/chunk-store/src/extsort.rs`, `crates/metadata/src/{mount_lock.rs, store_io.rs}`, `crates/metadata/src/segment/{writer,switch}.rs`, `crates/metadata/src/wal/mod.rs`, `crates/slicefs-cli/src/ctl.rs`
 
 ---
-*Feature research for: git-like commits and refs on a content-addressed file system*
-*Researched: 2026-11-29*
+*Feature research for: storage-backend abstraction, SliceFS v2.5*
+*Researched: 2026-12-02*

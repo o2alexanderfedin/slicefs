@@ -1,495 +1,398 @@
 # Pitfalls Research
 
-**Domain:** SliceFS v2.4 "Commits and refs": commits, refs (branch, tag, pin, temporary branch), clone, TTL, `root` and `pin` commands, per-root write lock and a request file for live operations (#86, #88-#91), added to an existing Rust FUSE dedup store with online GC (exact mark, touched set, commit gate), a write log and `mount.lock`.
-**Researched:** 2026-11-29
-**Confidence:** HIGH for items read from the current code (repo-relative file references). MEDIUM for prior art (git, containerd, IPFS: web results cross-checked, `classify-confidence --provider websearch --verified`) and for the UUIDv7 layout (RFC 9562, computed by hand). LOW where marked. Nothing here was run: no spike or test was executed for this research.
+**Domain:** SliceFS v2.5 "Storage backends": one storage abstraction (chosen from 3 measured prototypes) for the local file system, S3 / object stores and the in-memory fault mock, added to an existing crash-safe Rust FUSE dedup store with online GC. Only the local FS backend ships in v2.5; S3 and the mock are what each prototype must run on.
+**Researched:** 2026-12-02
+**Confidence:** HIGH for items read from the current code (file references are repo-relative). MEDIUM for S3 facts taken from AWS and Cloudflare documentation. LOW where marked. Nothing here was run: no spike or test was executed for this research.
 
 ## Scope
 
-This file covers only what is new in v2.4. It does not repeat the v2.2 and v2.3 material (locks, dirty budget, prolly maps, rehash safety).
+**Scope change (owner, 2026-12-02):** NVMe KV is postponed. v2.5 backends are local FS, S3 and the in-memory fault mock. NVMe KV has only a short note at the end (see "Note for later: NVMe KV").
 
-There is no ROADMAP for v2.4 yet, so phases are named by topic:
+This file covers only what is new in v2.5. It does not repeat the v2.2 to v2.4 material.
 
-- **Registry core**: record format, in-RAM index, name and ID resolution, per-root lock.
-- **GC from the registry**: one root collector, the live-set protocol.
-- **Commit objects**: commit format, head move, weak parents.
-- **Root commands** (#88-#91): create, list, set, unset, clone, delete, commit.
-- **Mount and write log**: `mount --root`, `mount <hash> --temp`, replay.
-- **Request file**: live operations on a mounted store.
-- **Pins and TTL**: `pin add|list|rm`, expiry, temporary branch cleanup.
-- **Tags replace snapshots**: removal of `SnapshotRecord`, scrub, rehash, stats.
-- **Crash tests and docs**: model, `limits.md`.
+There is no ROADMAP for v2.5 yet, so phases are named by topic. Use these names when you build the roadmap:
 
-**One ordering rule:** GC from the registry must land together with the registry, before any command can make a second ref. A store that has a ref that GC does not see is a data-loss bug on the first GC.
+- **Research**: abstractions in other systems, S3-compatible servers, the exact S3 test server.
+- **Criteria and harness**: pre-registered scoring rules, a bench harness that is the same for every prototype, the contract test suite.
+- **Prototypes**: three designs, each on local FS, S3 and the mock.
+- **Decision (ADR)**: scored comparison, written decision.
+- **Chunk-store migration**: `PackIo` and the chunk-store files move onto the chosen abstraction.
+- **Log and control migration**: write log, segments, gc-tmp, extsort, mount lock and `ctl/` spool move onto it.
+- **Close-out**: coverage, bench parity, docs.
+
+**One ordering rule:** the contract test suite (the durability and GC rules written as tests that run on every backend) comes before the first prototype. A prototype without it measures speed and never correctness.
+
+## What the code already tells us
+
+Read from `crates/chunk-store/src/pack_io.rs` and `crates/chunk-store/src/lib.rs`. These facts drive most pitfalls below.
+
+- `PackIo` has about 22 methods. It is the only seam of the chunk store, and the only strategy besides `FileIo` is `MemIo` (`mem.rs`, with about 30 fault and hold switches such as `fail_next_syncs`, `hold_syncs`, `crash`, `flip`, `set_space_left`).
+- The files outside `pack_io.rs` that call `std::fs` directly (counts of matching lines): `slicefs-cli/src/ctl.rs` 81, `mount.rs` 33, `header.rs` 31, `roots.rs` 21, `online_gc.rs` 20, `chunk-store/src/extsort.rs` 21, `metadata/src/segment/switch.rs` 18, `seed.rs` 16, `scrub.rs` 14, `stats.rs` 11, `metadata/src/wal/mod.rs` 9, `rehash/map.rs` 6, `mount_lock.rs`, `segment/writer.rs` and others. The log and control side is larger than the seam, and it has no fault mock at all.
+- Four default methods read a whole file into RAM: `read`, the default `read_part`, the default `file_len`, and the default `write_durable_parts` (it collects pieces into a `Vec`). The comment on `map_run` already records one lesson of this kind ("a wrapper that forgot to pass it on would silently put lookups back on `read_at`").
+- `exists() -> bool` and `list()` (with `filter_map(|e| e.ok())`) have no error path. On a local disk that is fine. On a network backend "the call failed" would read as "the file is not there".
+- `open_read` returns a reader and `map_run` returns a mapping that stay valid after `remove`. GC and merge rely on that (`RunMap` doc: "the file system keeps a removed file while a mapping of it exists").
+- A pack is written with `write_at(offset)`, then `sync()` makes every earlier write durable. `punch` frees blocks inside a pack in place and the pack keeps its length. `set_len` exists.
+- The GC race is closed by a touched set under the store lock: `put` of an existing object calls `inner.touch(id)` under the lock (`lib.rs` around line 1905), and GC checks the touched set per group and drops the plan of any pack that has a touched object (`lib.rs` around line 2813-2829). Before a punch GC writes the new `.idx` durably, marks the pack header `PACK_PUNCHED`, syncs, and only then punches (`lib.rs` around line 3330). This is an in-process protocol.
+- The locks have ranks (`Rank::Head` to `Rank::Store`, `sync.rs`), a debug checker, and measured holds of 262 us (macOS) and 1967 us (Linux). The step wait limits are 10-15 s and end in EIO.
 
 ---
 
 ## Critical Pitfalls
 
-### Pitfall 1: A ref kind or a ref source that one of the root collectors does not see
+### Pitfall 1: Whole-file reads hidden in default methods (breaks "no whole file in RAM")
 
 **What goes wrong:**
-GC frees the objects of a branch, pin or temporary branch that it did not know. Today the live roots come from several places:
-- online: `SliceFsFilesystem::gc_start_with` (`crates/slicefs-cli/src/filesystem.rs:2457`) uses `meta.snapshot_roots()`;
-- the background GC (`crates/metadata/src/gc/background.rs:99`) uses `snapshot_roots()` too;
-- offline `slicefs gc` (`crates/slicefs-cli/src/gc.rs`, "Collect roots") builds its own list from `load_store_from_segments` (current root + snapshots);
-- `rehash` has its own `RootSet { current, snapshots }` (`crates/metadata/src/rehash/mod.rs:78`);
-- `scrub` walks the roots to name damaged files and snapshots.
-A new ref kind that is added to two of five places passes every unit test of those two.
+An S3 or mock backend implements only the required methods. The defaults then give `read_part` by reading the whole object, `file_len` by reading the whole object, and `write_durable_parts` by buffering the whole file. Everything compiles, all tests pass on small stores, and a 4 GiB pack or a 600 MB run file now costs its size in RAM. The same failure appears again when a prototype returns `Vec<u8>` or `Bytes` for each read: a ranged GET of one record then allocates and copies once per call.
 
 **Why it happens:**
-`snapshot_roots()` is named for snapshots and the offline path never called it. A developer adds "all refs" to the path that the new test uses.
+Default methods are written as a convenience for the second implementation. The bounded-memory rule is a property of the whole system and no type enforces it.
 
 **How to avoid:**
-- One function, `registry.gc_roots(now) -> Vec<RootTarget>`, in the metadata crate. Delete `snapshot_roots` and the `(root, snapshots)` tuple of `load_store_from_segments`, so the compiler finds every caller.
-- Make GC refuse to run when the registry did not load whole (any decode error, a short read, a CRC error). Never "skip an unknown record" for registry records (see Pitfall 6).
-- A test that creates one ref of each kind, runs GC through each path (online, request, offline, partitioned fallback `run_partitioned`), and then runs scrub: no object is missing.
+- No default method that allocates in proportion to a file size. Every backend must write `read_range`, `len` (HEAD), and a streaming durable write. A missing one is a compile error.
+- The contract test suite has a memory test: run the large-file cases (a 256 MiB object, a 1 GiB streamed write) with a counting allocator or `VmHWM` budget on every backend, and fail above a fixed bound.
+- Read API takes `&mut [u8]` (caller-owned buffer) for the hot path, as `read_at` does today. Return owned buffers only for cold paths (manifest, `.idx` window).
+- Write streaming has a part size cap per call (the abstraction states the largest piece it ever holds). For S3 that is the multipart part size: 5 MiB minimum for all but the last part, 10,000 parts maximum per upload (S3 documentation; MEDIUM). A pack larger than part size times 10,000 cannot be one object, so pack size and part size must be chosen together.
 
 **Warning signs:**
-`snapshot_roots` still exists after the registry lands. A GC test that has only branches.
+A trait method with a default body. A `Vec<u8>` in a trait return type on the read path. A bench whose RSS grows with file size.
 
-**Phase to address:** GC from the registry (lands with Registry core).
+**Phase to address:** Criteria and harness (memory test and the "no default" rule), Prototypes (each must pass it).
 **Confidence:** HIGH (code read).
 
 ---
 
-### Pitfall 2: Registry changes while a GC marks (roots read at the wrong time)
+### Pitfall 2: "Removed file stays readable" is a local FS property, not a storage property
 
 **What goes wrong:**
-Three different races on one mark.
-1. `gc_start_with` drops the commit gate and only then reads `snapshot_roots()` (`filesystem.rs:2447-2461`). With a snapshot list that only changes offline this is safe. With refs that change live, the registry read is no longer atomic with `gc_begin_full` (the start of the touched set).
-2. A ref is created or moved to a state that exists but is not in the root set of this GC. The touched set records objects that are *put or read* (`docs/design/chunk-store.md`, "Online GC"). A `pin add` or a clone writes one registry record and reads no object, so it protects nothing, and even a read of the root node protects that node only, not its subtree.
-3. A ref is deleted while the mark runs. This is safe only because the root list was copied at the start. If the mark re-reads the registry lazily (per partition in `run_partitioned`, or per group), the deleted ref vanishes in the middle and some partitions mark with a different root set than others.
+`RunMap`, `open_read` and `open_run` give readers a handle that survives a `remove`. GC, merge and compaction remove files while readers (index lookups, FUSE reads) still hold them. On S3 a DELETE makes every later ranged GET return 404. A reader that opened a pack before GC removed it fails mid-read with an error that the store reads as damage or "object missing", and then may request an index rebuild (the code does this for `Error::Corrupt`).
 
 **Why it happens:**
-The existing design has no live source of roots except the mounted root, which GC itself cuts under the gate. Refs are the first roots that change independently of the gate.
+The seam was shaped on a POSIX file where unlink and open are decoupled. The trait documents it only in a comment on `RunMap`.
 
 **How to avoid:**
-- Capture the registry (roots + an epoch counter) under the same exclusive gate hold as `gc_begin_full`, and pass that frozen list to the whole GC, partitions included. Do not re-read.
-- Every registry mutation that adds or moves a root takes the gate shared (or a registry lock that is ordered with the gate in the lock rank table). Add the new locks to the debug rank checker.
-- A ref that points to a state made by a live source (a clone of a branch, a tag of a branch head) needs no more protection than the above: the source was in the frozen list, or the state was put after `gc_begin` (touched).
-- For a ref to an existing hash that no live ref holds, see Pitfall 3.
-- Test: a harness thread that creates, moves, clones and deletes refs in a loop while GC runs with a tiny `gc_sort_chunk_ids` (many partitions), plus a model check of "every ref that existed at the end of the GC still has all its objects".
+- Write the rule as an explicit contract line: "a removed object is still readable by every handle opened before the removal, until the handle is dropped". Local FS gets it free. For S3 the backend must provide it: delay the DELETE until the last handle drops (reference count in the backend object, plus a grace period for other processes), or move removal into a separate "retire then purge" step.
+- A contract test: open a reader, remove the file, read through the reader, drop, and only then see "not found".
+- Distinguish error kinds in the trait: `NotFound` (definite), `Transient` (retry), `Unsupported`. Never fold network errors into `Corrupt` or `NotFound`.
+- Rule out the mmap path for object stores explicitly: `map_run` returns `None`, and the cost is measured, not guessed (see Pitfall 8).
 
 **Warning signs:**
-`scrub` reports "missing" objects after a run that mixes `root clone` or `pin add` with `slicefs gc`. A registry read that is not under the gate.
+GC tests that pass on `MemIo` only because `MemIo` keeps a clone of the `Arc` data. A reader error of kind NotFound during a bench with GC on.
 
-**Phase to address:** GC from the registry; extend the stress harness (#127 style) in Crash tests.
-**Confidence:** HIGH for the code facts; MEDIUM for the exact lock order (to be fixed by the plan).
+**Phase to address:** Criteria and harness (contract test), Prototypes.
+**Confidence:** HIGH (code read) for the local side; MEDIUM for the S3 behaviour (a deleted object is gone; no "open handle" state).
 
 ---
 
-### Pitfall 3: A ref to a raw hash revives a state that is already garbage (or half swept)
+### Pitfall 3: Publishing a root that points to data that is not yet durable
 
 **What goes wrong:**
-`pin add <hash>`, `mount <hash> --temp`, and `root clone` from a hash or from a tag that was just removed take an *existing but unreferenced* state. The state is garbage that no GC has swept yet, or that a running GC has swept in part. The new ref is created, and the next GC (or the running sweep) deletes part of it. The store then has a ref with missing nodes. Git has the same race and covers it with a 2-week prune grace period, and its maintainers say that shortening it makes the race more likely and that no step is atomic ([git-gc docs](https://git-scm.com/docs/git-gc/2.38.0), [lore: git gc race](https://lore.kernel.org/git/87sgvrax0o.fsf@evledraar.gmail.com/)). containerd puts the whole burden on a lease that the client holds before it uses any resource, and its tracing GC doc says the roots must not change until the result is used to delete ([containerd GC](https://containerd.io/docs/2.2/garbage-collection/)). IPFS keeps `ipfs add` pinned by default for the same reason ([IPFS pinning docs](https://docs.ipfs.tech/how-to/pin-files/)).
+On local FS the order is: pack records `write_at`, `sync`, `sync_dir`, then the `RootUpdate` in the write log is made durable (the checkpoint table in `docs/design/chunk-store.md` shows "Sync: the packs and the index of the new objects are durable" before the new root). A backend that acknowledges a write before it is durable (an async S3 client, a write-behind cache, a KV flush that returns early) lets the root be published first. After a crash the root names a chunk that does not exist. The crash tests catch this only if the fault model can lose acknowledged-but-unsynced data on that backend.
 
 **Why it happens:**
-"The object exists" is taken as "the object is live". With a content-addressed store, a hash always resolves until the sweep removes it.
+"sync" has three meanings. Local: `fsync` or `F_FULLFSYNC` (a plain `fsync` on macOS does not flush the drive cache, see `full_sync`). S3: a PUT that returned 200 is durable (strong, replicated). Mock: whatever the mock models. A single `sync()` method hides that on S3 the durable point is the completion of the PUT or `CompleteMultipartUpload`, not a call after it, and that an unfinished multipart upload has no readable object at all.
 
 **How to avoid:**
-- **Publish, then verify.** Write the ref first (a root for any GC that starts later), then walk the whole target state with reads (reads are touched, so a GC that is running keeps what the walk reads). If the walk finds a missing object, delete the ref again and fail with a clear error. Never verify first and publish after: a GC can begin and end between the two.
-- The walk is O(state) and is needed only for raw-hash targets. A target that is named by a live ref (clone of a branch or tag) needs no walk (Pitfall 2).
-- Add a grace rule in addition to the protocol, not instead of it: the sweep keeps objects that were written in the last N minutes (the existing `boundary` already limits the sweep to packs sealed at `gc_begin`; check that a pack that holds a freshly deleted ref's state stays for at least one more GC). This is the cheap defence for a user who runs `root delete` and then `pin add <hash>` a minute later.
-- Document that a raw hash of a deleted state may be gone (`docs/user/limits.md`).
+- The abstraction names the durable point per operation, not a generic `sync`: `put_object` returns when durable; `append`-like handles say what `sync` covers. Write the ordering rule in the contract: "no root or manifest write may start before the `await` of every object it references".
+- `MemIo` must keep a model of "acknowledged but not durable" for each backend flavour (it has `crash()` and `hold_syncs`; check that `crash()` drops unsynced writes for the S3-shaped mock too, and that a PUT in flight at crash time is either wholly absent or wholly present, never partial).
+- Crash tests run on the mock configured as each backend's semantics. This is the only way to test S3 ordering in CI without a network.
+- Keep the local FS ordering exactly as is during migration. A reorder "for cleanliness" is a data-loss bug that unit tests do not see.
 
 **Warning signs:**
-A plan step "check that the root object exists" and nothing more. A test of `pin add <hash>` that runs with no GC in parallel.
+A prototype where `sync` is a no-op for the S3 backend. A crash test that only kills the process and never drops cached writes (a process kill does not lose page cache; a power loss does, and the project has `FileIo::unsynced` for tests, which turns sync off).
 
-**Phase to address:** Pins and TTL (pin add), Mount and write log (`--temp`), Root commands (clone from hash).
-**Confidence:** HIGH (the touched-set rule is read in the docs; prior art MEDIUM).
+**Phase to address:** Criteria and harness (ordering contract and crash-model flavours), Chunk-store migration (verify with the existing crash tests).
+**Confidence:** HIGH for local (code read), MEDIUM for S3 (AWS strong consistency announced December 2020: all GET, PUT and LIST are strongly consistent).
 
 ---
 
-### Pitfall 4: TTL expiry decided at different times by different readers
+### Pitfall 4: Atomic replace and directory sync do not exist on S3, and the tests that cover them do not move
 
 **What goes wrong:**
-Expiry is a predicate `expires_at < now` that each reader evaluates alone. GC reads `now` at its start and drops the ref from the roots; a `root clone` that runs a second later, or a `root list`, still sees the ref and clones its state. The clone then points to a state that this GC is about to free (it was not in the frozen roots, and nobody read it). Or a ref that is mounted expires, and the next commit moves a head that no longer exists: the unmount commit fails and the session's data is lost.
+`write_durable` is temp file, `fsync`, `rename`, `sync_dir`. S3 has no rename (a "rename" is copy plus delete) and no directory. A PUT of one object is atomic, so a small replace is easy, but three things break:
+1. `MANIFEST` (the list of live index runs) and `TRUST` are replaced in place. Two writers (two mounts of one store, #92, later) can overwrite each other: last writer wins silently.
+2. `sync_dir` has no meaning. If the abstraction keeps it, the S3 backend implements it as a no-op, and the code that relied on "creation is durable after `sync_dir`" is correct only by luck.
+3. Listing is the only way to find files that were created but never named by a manifest (the open scan removes "pending runs" if no MANIFEST lists them). A LIST over a prefix with millions of objects is paged (1,000 keys per page on S3; MEDIUM) and costs a request per page.
 
 **Why it happens:**
-TTL looks like a field, not like a state change.
+The abstraction is drawn from the POSIX calls the code makes today.
 
 **How to avoid:**
-- Expiry is an explicit registry record ("ref expired/removed", synced), written *before* the root list is captured. After that record, every reader sees "not found". There is no lazy predicate in readers, except a list that marks "expires in the past, not yet removed".
-- Evaluate `now` once per sweep of the registry, store it in the record, and use the same value for the whole GC.
-- A mounted ref (its root lock is held, flock alive) is never expired. Its TTL is checked again after the unmount. Define it: TTL counts from the last unmount or the last head move, not from creation (a temporary branch that was mounted for a week must not vanish at once at unmount).
-- A clone that is in progress holds the ref's registry entry (the lookup and the clone record are one registry-lock hold), so expiry cannot run between them.
+- Make "replace a small control object atomically and durably" one operation (`put_replace`) and "create if absent" another (`put_if_absent`). Do not expose `rename` and `sync_dir`. Local FS implements them with temp, rename and `sync_dir` inside the backend. S3 uses a single PUT.
+- For anything with more than one writer, use compare-and-swap on the object version (If-Match on ETag) and a loop; for create-once use `If-None-Match: *`. Support differs by server, see "Integration Gotchas" and test with a startup capability probe, as `FileIo::can_punch` does for punching.
+- Keep every list bounded: store a manifest of numbers instead of listing a prefix wherever the format allows. Where a list is needed (orphan cleanup), run it in pages and never collect all names (the current `list()` returns a `Vec<u64>`).
+- Do not change the on-disk format of v2.5 for this: the owner's no-compat rule allows it, but format changes in the same milestone as the migration make a failure impossible to bisect. Change the format only if the ADR says it is needed.
 
 **Warning signs:**
-`is_expired(ref, SystemTime::now())` called in more than one place. A `commit` on a ref id that returns "not found".
+A trait with `rename` in it. `sync_dir` still on the trait after the ADR. A manifest replace without a version check on S3.
 
-**Phase to address:** Pins and TTL (design in Registry core).
-**Confidence:** HIGH for the race; the fix is a design choice (MEDIUM).
+**Phase to address:** Prototypes (each must show `put_replace` and `put_if_absent` on S3), Decision (score "crash semantics"), Log and control migration.
+**Confidence:** MEDIUM (AWS documents If-None-Match and If-Match on PutObject, CopyObject and CompleteMultipartUpload; If-None-Match accepts only `*` on AWS).
 
 ---
 
-### Pitfall 5: Wall clock jumps expire everything (or nothing)
+### Pitfall 5: Online GC protocol assumes one process, a local lock and in-place punch
 
 **What goes wrong:**
-TTL and UUIDv7 use wall time. A VM resume, a macOS sleep with a bad RTC, an NTP step or a wrong date on a CI runner moves `now` by days. All TTL pins and temporary branches expire in one step, and the next GC frees data that cannot be brought back. A clock set back does the opposite and never expires anything (a slow leak). `Instant` (monotonic) does not survive a restart, so it cannot be the only answer.
+Today GC and `put` meet under one store lock in one process. `put` that finds an existing object calls `touch(id)`, then GC at the end of each group drops the plan for every pack that holds a touched object (`gc_group`). Before a punch it writes a new `.idx` and sets `PACK_PUNCHED` in the header, then punches in place. On an object store:
+- There is no punch. A dead record in a pack cannot be freed. The only way to get space back is to rewrite the pack (read live records, PUT a new object, DELETE the old one). Write amplification is the live fraction rewritten per pass, and a pack at 90% live costs a full rewrite to free 10%.
+- A dedup hit and a delete race across a network. A writer deduplicates to object X in pack P and the GC deletes P between the lookup and the root publish. Locally the touched set under the store lock closes this. With two processes (a second mount, a repair tool, the future decentralized case) the touched set is not shared, so GC deletes P and the writer's root references a missing chunk. Even in one process, the touched set only works if the delete is ordered after the "plan dropped" check; with a slow DELETE and a retried request, that order can invert.
+- DELETE of an object that readers still use (Pitfall 2) and a delete that succeeded on the server but timed out at the client (retry gets 404, GC reads it as "already gone", which is fine, but a retried PUT of the replacement may reorder).
+- Costs: DELETE on S3 is a request per object (batch delete up to 1,000 keys per call, MEDIUM). Some classes bill early deletion. GC pacing (`GcPacer`) was tuned for disk I/O, not request rate.
 
 **Why it happens:**
-TTL is stored as an absolute time (needed after a restart), and the check trusts the clock.
+The in-place punch and the local lock make GC cheap and safe locally, so the protocol never needed a durable "do not delete" marker.
 
 **How to avoid:**
-- Store `expires_at` as an absolute `u64` (never a duration; replay would add it again), computed with a saturating add. Parse `--ttl` with a bound (reject 0, negative, and values past a fixed maximum, such as 10 years).
-- Keep a **clock high-water mark** in the registry (the largest `now` seen at any registry write or commit). If `now < high_water`, do not expire anything, and print a warning. If `now - high_water` is larger than a bound (a store that was closed for 3 months is legitimate; so use a *two-step* rule instead): expiry first writes a tombstone "expired at T", and objects of tombstoned refs stay one more GC cycle after a minimum wall delay (for example 1 hour) before they stop being roots. A jump that is later corrected can then be undone (`root list --expired`, an `undelete`).
-- Expiry runs from the GC thread of a mount or from an explicit command, not on every open.
-- Test with an injected clock (the repo already has `RealClock` in `gc_pacing`): jump forward 10 years, jump back, then check what survives.
+- Design the GC step of each prototype as: write new pack, publish the new index state (one atomic replace), then retire the old pack with a delay. Never delete in the same step that publishes.
+- Add a grace period (a "tombstone then purge" step with a time bound longer than the longest reader hold and the longest write-to-root-publish time). State the bound in the ADR and test it with `MemIo` hold switches (`hold_syncs`, `hold_creates`) set to park a writer between "dedup hit" and "root published".
+- Single-writer lease for the whole store in v2.5 (the mount lock exists). Say plainly in the ADR that S3 multi-process GC is out of scope and not safe.
+- Keep local FS `can_punch` behaviour exactly. An abstraction with `can_punch() == false` already works (GC "keeps dead records in the index so that compaction still counts their bytes"). Extend that path, do not replace it.
+- Measure write amplification of compaction on S3 with a pre-registered number (bytes PUT per byte freed), not just wall time.
+- Lifecycle and multipart garbage: an abandoned multipart upload costs storage until aborted. Set a lifecycle rule `AbortIncompleteMultipartUpload` (AWS recommends it) and have the backend abort uploads it started when a write fails. A crash leaves uploads behind, so a startup "list multipart uploads" sweep is needed (MEDIUM).
 
 **Warning signs:**
-`SystemTime::now()` in the registry code, with no `Clock` trait. No "expired, not yet removed" state.
+A GC prototype that deletes inside the same call that publishes. No test that parks a writer between dedup hit and root publish. A write amplification number missing from the bench report.
 
-**Phase to address:** Pins and TTL.
-**Confidence:** MEDIUM (design reasoning; no incident in this repo).
+**Phase to address:** Prototypes (GC on S3 flavour), Decision (GC cost is a scored criterion), Chunk-store migration (local FS keeps punch).
+**Confidence:** HIGH (code read of `put`, `gc_group`, punch order), MEDIUM (S3 rules, lifecycle), LOW for exact request-rate limits (not verified).
 
 ---
 
-### Pitfall 6: Registry records vanish at WAL rotation, at compaction, or by a silent skip
+### Pitfall 6: Network I/O under ranked locks, and a hot path that crosses the seam in microseconds
 
 **What goes wrong:**
-Registry records are planned to live "in the segments next to `RootUpdate` and `SnapshotRecord`" (#86). Today:
-- Both commit paths build a **seed** of `RootUpdate` + one `Snapshot` per snapshot, then start a new segment and delete the older ones (`store.rs:592-602` `rotate_wal`, and `store.rs:1310-1314` in the commit path with `install_root`). Any registry record that is not in the seed is lost at the next commit.
-- The seed grows with the refs, so every commit writes O(refs) records. With 100k temporary branches (a CI farm) each 30-second commit rewrites 100k records and syncs them.
-- `SegmentReader` **skips unknown record types** (`segment/reader.rs:12`). A decoder bug or a binary without the new types does not fail: the refs are just not there, and GC frees their data.
-- `compact_segment` (`segment/compaction.rs`) lists the known entry types in a `match`; a new variant without an arm is a compile error (good), but an arm that drops it by copy-paste is not.
+The six lock sites hold at most 262 us (macOS) and 1967 us (Linux). The step wait limit is 10-15 s and then gives EIO. A remote backend with 10-100 ms per request, called while a `Rank::Store`, `Cell` or `Gate` lock is held, turns every holder into a convoy and trips the wait limits. The debug rank checker does not see it: ranks are about order, not about how long a lock is held across a blocking call. The commit gate is especially exposed because a commit waits for the longest hold.
 
 **Why it happens:**
-The snapshot list was small and rarely changed, so "re-write all of it at each rotation" was fine.
+The abstraction is written to be sync (as today) so that it fits the existing code. A sync call to S3 looks the same as a call to a disk at the call site.
 
 **How to avoid:**
-- Decide early: **own registry log**, separate from the write-log segments (own file, own CRC and sequence, a checkpoint file replaced with temp + fsync + rename + directory sync, a log that follows it). Reason: the write log cuts and deletes at each commit; the registry does not follow that rhythm. If the owner keeps the registry in the segments, the seed must include every live registry record and the commit cost test must run with 100k refs.
-- Registry records must be **hard errors** on decode problems. Give the store format an incompat flag for the registry, so any binary that does not know it refuses the store (the format policy in `store-format.md` already says every new setting comes with a flag; there is no backward compat to keep, but a binary of the old format must still refuse, not skip).
-- Test: create refs of all kinds, commit 3 times (rotations), kill -9, remount, compare the registry with a model.
+- Decide in the ADR if the trait is sync or async. A sync trait with a blocking S3 client is acceptable for v2.5 only if the prototype shows that no lock above `Rank::Store` is held across a remote call, and the existing `SyncWait`/`write_wait` pattern (wait without the lock first, LOCK-01) is applied to remote writes.
+- Add a debug assertion to the lock shim: a lock held longer than a fixed bound across a backend call logs and fails in tests (the shim already has `lock_stats.rs`).
+- Never mix a runtime into the lock-ranked code. If the S3 client needs `tokio`, keep it behind a thread that owns the runtime and give the store a plain blocking handle, and measure the added thread hop in the local FS path (it must be zero: local FS must not go through the hop).
+- Keep the write log local (see Pitfall 7).
 
 **Warning signs:**
-`list_snapshots()` appears in a seed after the registry lands (two sources). A commit-time benchmark that is flat at 10 refs and grows at 10k.
+A `block_on` inside a method that is called under `inner.lock()`. A prototype whose local FS bench is slower only because it was written as async.
 
-**Phase to address:** Registry core.
-**Confidence:** HIGH (code read).
+**Phase to address:** Criteria and harness (hold-time budget), Prototypes, Chunk-store migration (lock-rank and loom/TSan gates must still pass).
+**Confidence:** HIGH (code read of ranks and holds), MEDIUM (design judgement).
 
 ---
 
-### Pitfall 7: Crash order of registry changes, and of commit + head move
+### Pitfall 7: The write log and the ctl spool on remote storage
 
 **What goes wrong:**
-- **Dangling ref:** the record is synced before the objects it names. A crash leaves a ref to a missing commit; the store cannot mount that root. The existing commit path gets this right (`BeforePreRootSync`, `BeforeRoot` fault points, `store.rs:1295-1310`); a new path (`root create`, `clone`, `pin add`, `root commit` through the request file) is a separate path and repeats the mistake.
-- **Skipped put:** `root create` knows the hash of the empty tree and skips the put ("it is a constant"). An earlier GC freed it. The new root points to nothing. `root create` must put (or read) the empty-tree root, the commit object and the empty-state nodes every time (a dedup hit counts as a touch, `chunk-store.md` "Online GC").
-- **Half record:** a record that spans two writes (create + set name). The issue's acceptance says "either no new root or a full one": create and `--name` must be one record, not two.
-- **Plain fsync on macOS** does not flush the drive cache; the write log uses `F_FULLFSYNC` by config. A new `File::sync_all` in registry code is weaker than the log it sits next to.
-- **Head move without compare:** two commits (the timer and `root commit`) both read the head `H0`, make commits with parent `H0`, and the second overwrites the first. Not data loss (the tree is cumulative) but the parent chain forks and the "nothing changed" reply is wrong.
+The write log syncs on every acknowledged durable operation (`wal/mod.rs`, `flush_on_fsync.rs`, `per_op.rs`; write-behind with a bounded unsynced amount, #170). S3 has no append and no `fsync`; each durable record is a PUT with 10-100 ms latency and a request fee. Small objects cost per request, not per byte: a log of tiny records becomes the dominant bill and the dominant latency. Putting `ctl/` (a request spool with polling) on S3 turns each poll into a LIST. S3 Express One Zone supports append, but only for directory buckets of that storage class, with at most 10,000 parts per object and 5 GB per append request (AWS documentation; MEDIUM), so it is not a general answer.
+
+**Why it happens:**
+The task text says every prototype covers the root log, write log and temp and control files. "Covers" gets read as "must run remotely".
 
 **How to avoid:**
-Fixed order, in one function used by all paths: put objects, sync the pack and the file content (the `pre_root_sync` hook), append the registry record, sync with the log's primitive. Head moves are compare-and-swap on the old head under the commit lock. Add a `CommitFault`-style injection point for each new path and run the existing 50-round crash tests on them. Tests: kill between every step (the model of `examples/crash_load/model.rs` needs to know refs).
+- State in the criteria: the write log, the `ctl/` spool, `mount.lock`, gc-tmp and extsort are local-only by contract. The abstraction has a second, narrower role for them ("local scratch and log"), and prototypes show only that this role is implemented by local FS and the mock. A remote log is a design for a later milestone. Score "can this role be remote later" as a note, not a gate.
+- The root pointer (the `RootUpdate` checkpoint) on S3 is a different matter: it must be one atomic replace with version check (Pitfall 4). A remote store with a local log means the log and the root can disagree after a lost local disk. Document that the local log is the commit point and the remote root is a published copy, or reject S3 as a primary store in v2.5 and say it is "pack storage only".
+- If a remote log is tried, batch records into one PUT per group-commit interval and measure latency per acknowledged `fsync`, not throughput.
+- `mount.lock` as an S3 object is a lock with no owner liveness; use the local lock plus an optional remote lease with expiry later.
 
 **Warning signs:**
-A registry write that uses its own `fsync` call. A function that returns a ref ID before the sync.
+A prototype that uses `PackFile` (positional write plus sync) for the log on S3. A bench that reports MB/s for the log.
 
-**Phase to address:** Commit objects, Root commands.
-**Confidence:** HIGH (existing order read in `store.rs`).
+**Phase to address:** Research (decide the roles), Criteria and harness, Log and control migration.
+**Confidence:** MEDIUM.
 
 ---
 
-### Pitfall 8: The write log has no root identity
+### Pitfall 8: Designing for the lowest common denominator, or for the richest backend
 
 **What goes wrong:**
-There is one global write log. Replay loads "the last `RootUpdate`" and re-runs the `Op` records after it (`docs/design/write-log.md`, `oplog::replay_log`, `mount.rs:552`). No record names a root, and `mount.lock` is an empty file. With several roots:
-1. Crash while root B is mounted. Next command is `mount --root A`. The log of B is replayed onto A. If the inode numbers fit, it applies silently (the only check is a mismatch error, "the log and the root do not belong together"), and B's writes land in A. If not, the mount fails with an LSN error and the user cannot reach A.
-2. `mount --root A` replays nothing (the log belongs to B), commits, and the commit **rotates the log and deletes the segments**, including B's un-replayed `Op` records. fsynced data of B is gone.
-3. An offline `root commit` or `root create` on a store with a dirty log appends or rotates the same segments.
-4. A temporary branch is removed at unmount, but a crash left its `Op` tail with no ref.
+Two opposite failures. (a) The trait is drawn so that S3 can implement it: whole-object `put`/`get` and ranged reads only. The local FS then loses `write_at` into the active pack, `sync_handle` (a second descriptor that syncs while writes continue), `writer()` (positional writes from many threads without `&mut`), mmap of run files with `MADV_RANDOM` (the 17-05 spike: 7.6 times less data read and 1.7 times faster per hit at 585 MB), and punch. The index lookup path loses the mapping and every lookup does a `read_at` syscall plus a copy. (b) The trait is drawn as the local FS (positional writes, set_len, punch, mmap) and S3 cannot emulate it, so the S3 backend is a pretend one, with a local cache file doing the real work.
+
+**Why it happens:**
+Each prototype author starts from the backend they know. The criteria ("backend fit" and "bench loss") pull in different directions.
 
 **How to avoid:**
-- Every cut record (`RootUpdate`, now "head moved") names the ref ID, and the log records a **session header**: ref ID + the head commit the ops build on. Replay checks that header against the registry and refuses on a mismatch, with the ref name in the message.
-- Rule at open: if the log has an op tail, replay it onto *its own* ref first, whatever `--root` says (or refuse and print the exact command to replay). Nothing may rotate the log before that.
-- `mount.lock` can carry the ref ID and a session ID (it is already a file; writing content into it is free).
-- The state of a temporary branch with an op tail is replayed and committed, then removed, or kept until its TTL (decide; do not drop it).
-- `root commit` on an unmounted root (#91) is the replay path; test it for each combination of crashed ref and requested ref.
+- Split the trait by capability, not by backend: a small required core (create, ranged read, whole-object durable put, remove, list) and optional capabilities that a backend reports (`positional_write`, `map`, `punch`, `append`, `atomic_replace`, `conditional_put`). Callers ask for a capability and fall back. `can_punch()` and `map_run() -> Option<RunMap>` already work like this; extend the pattern and keep them as is.
+- Write down which operations the hot paths use today (pack append, pack ranged read, run mmap read, `.idx` window read, durable replace) and measure each on local FS before the migration. These are the "no bench loss" baselines.
+- Require each prototype to show the S3 backend running the same code paths as the local FS through the capability fallbacks, with no S3-only code in the store.
+- Do not call `Box<dyn PackFile>` per read: look at the per-read call count in the existing benches before and after (see Pitfall 10).
 
 **Warning signs:**
-A test of `mount --root` that always unmounts cleanly. Any code that reads `last_root` without a ref ID.
+A prototype whose local FS backend has no `map`. A prototype where S3 "supports" `write_at` by buffering a whole pack. A `cfg(feature = "s3")` branch inside chunk-store logic.
 
-**Phase to address:** Mount and write log.
-**Confidence:** HIGH (code and doc read).
+**Phase to address:** Criteria and harness (capability list and baselines), Prototypes, Decision.
+**Confidence:** HIGH (code read and the recorded mmap spike numbers).
 
 ---
 
-### Pitfall 9: The request file cannot carry more than one GC request
+### Pitfall 9: Prototype comparison bias (unequal effort, one metric, sunk cost, criteria after data)
 
 **What goes wrong:**
-`gc.request` is a one-slot, one-purpose channel (`crates/slicefs-cli/src/online_gc.rs`). Reuse it for `root create|clone|delete|commit` and these fail:
-- **Not atomic:** `request_gc_mode` uses `fs::write`. The GC thread can rename and read the file between create and write, and see an empty text. For GC an empty text means "normal GC" (harmless). For `root delete <id>` a half-written line can name a prefix of the real ID.
-- **One slot, one result:** two CLI calls overwrite each other's request, and each deletes the other's `gc.result` (`remove_file(&result)` at start).
-- **Stale request runs later:** on timeout the client removes the request (`online_gc.rs:326-330`), but the mount may have renamed it a moment before: it runs, and the client reported failure. A request left by a dead client, or by a client that timed out while the daemon was busy, is executed after a restart of the daemon. The thread start removes `gc.running` and `gc.active` but **not** `gc.request`. A stale `root delete` is data loss; a retried `root create` makes two roots.
-- **Picked up only between GC runs:** a GC of a big store takes minutes, so `root create` waits behind it. The client keeps waiting only while the heartbeat is fresh, so a long GC means a hang, not an error.
-- **Commands change the registry while a GC runs on the same thread's schedule**: if a separate worker takes them, Pitfall 2 applies.
-- **No identity of the sender:** the daemon cannot tell a live client from a leftover.
+Three prototypes are built in sequence. The first gets the most effort and the most tests; the third is rushed and loses. Or the scoring weights are written after the numbers are known and the favourite wins. Or one metric (throughput on local FS) decides. Or someone who built a prototype for two weeks defends it.
+
+**Why it happens:**
+Normal for any design bake-off. The project already solved this once: v2.3 Phase 25 pre-registered the bench rules and decided layout "a" by rule, even though the owner could revisit the tolerance.
 
 **How to avoid:**
-- A request directory: `requests/<UUIDv7>.req`, written to a temp name and renamed in; the result `results/<same id>` written the same way. The daemon claims by rename and handles each ID once; the ID is stored with the result so a retry returns the stored result (idempotent). The client removes its own result.
-- Requests carry a deadline and the client's PID or a start token; the daemon ignores a request that is older than its deadline, and deletes all requests at start.
-- A separate worker thread for registry requests (a short queue), not the GC thread. It takes the gate and registry locks in the documented order. A long GC then does not block `root create`.
-- Only commands that must run in the mount's memory go through the file (commit, clone with `--commit`, delete of a ref the mount holds a lock on, GC). Create, pin add and tag of a hash do not need the mount if the registry is a separate log with its own lock (Pitfall 6): fewer paths, fewer races.
-- Keep one test file for the protocol (kill the client mid-write, kill the daemon mid-request, two clients, stale files at start).
+- Pre-register before any prototype code: the criteria, weights, pass/fail gates, the workloads, the number of runs, the noise rule, the tie-break rule, and what "no bench loss" means in numbers (for example, each local FS bench within 2% median and 5% p99 of the baseline, with a stated confidence rule). Commit this as a document and do not edit it after the first measurement; changes go in a dated amendment with a reason.
+- Separate hard gates from scores: gates (no whole file in RAM, ordering contract, GC safe, memory bound, contract tests pass on all three backends, coverage) are pass/fail. Scores (code impact, backend fit, bench) decide among survivors. A prototype that fails a gate is out, however fast.
+- Equal effort: a fixed time box per prototype, the same contract test suite, the same bench harness, and the same backends. Record lines of code and days for each so that "effort" is a visible number.
+- The harness is written first and independently, and runs every prototype through the same binary with a backend flag.
+- Have the third reviewer (or the advisor role) read each prototype against the criteria, not the author.
+- Plan for the ADR to choose "none of the three" or "a mix" only through a written rule, not by feel.
 
 **Warning signs:**
-Request text parsed with `trim() == "full"`-style code for new commands. No request ID in the result file.
+Weights in a commit that is newer than the first bench result. Prototype test counts that differ by a factor of two. A prototype with no S3 run.
 
-**Phase to address:** Request file.
-**Confidence:** HIGH (code read).
+**Phase to address:** Criteria and harness (before Prototypes), Decision.
+**Confidence:** HIGH (the project's own practice in v2.3 Phase 25).
 
 ---
 
-### Pitfall 10: "Mounted?" is decided by the existence of `mount.lock`
+### Pitfall 10: Benchmark noise: warm cache, Docker and OrbStack variance, loaded host
 
 **What goes wrong:**
-`gc_report` and the snapshot commands decide online or offline with `mount.lock.exists()` (`gc.rs:166`, `snapshot.rs:51`). A crash leaves `mount.lock`. Every `root` command then waits 10 s for a daemon that is not there and fails ("is the daemon alive?"), until the user mounts and unmounts to clean up. The reverse: a read-only mount holds the shared flock and makes **no** `mount.lock` (`header.rs:668`), so a root command sees "unmounted", tries the offline path, and is refused by the flock with a message that says "gc, seed, rehash, snapshot..." and not "root".
+- The page cache is warm, so local FS "reads" are RAM reads, and a mmap prototype looks free. The existing 17-05 spike showed the effect flips with cold cache and size (readahead helped at 58 MB, hurt at 585 MB).
+- OrbStack and Docker on macOS add a VM and a virtual file system. The project has already seen loaded-host noise. A bench that ran while a build or test ran in another container is not a measurement. A shared Docker target volume and sccache add I/O load.
+- `FileIo::unsynced` turns off all sync. A backend compared with it on one side and a synced backend on the other is a comparison of fsync, not of designs.
+- S3 tests against a local server (MinIO or a mock) over the Docker network measure the server on one host, not S3: latency is about 1 ms, not 20-100 ms. Throughput numbers of the S3 backend say nothing about real S3.
+- `F_FULLFSYNC` on macOS and `fsync` on Linux differ by a large factor; a result from one host does not transfer.
+- A huge `target/` directory makes every test binary start slow (the project saw 840k files give 16 s), which spoils any wall-clock number that includes startup.
+
+**Why it happens:**
+Benchmarks are run where they are convenient. The project has the gate that Linux FUSE tests run in OrbStack and macOS mounts run only on CI or by hand.
 
 **How to avoid:**
-One helper `store_state(store) -> {Free, DirtyLeftover, WritableMount, ReadOnlyMount}` built from the flock (`header::store_lock_held`, shared vs exclusive) first and `mount.lock` second. Free + `mount.lock` present = a crash left it: offline commands may run, but they must not rotate a dirty log (Pitfall 8). `WritableMount` = use the request path. `ReadOnlyMount` = refuse with a message that names the root commands. Unit-test all four states for every `root` and `pin` command. The no-`flock` file systems (`StoreLock { _dir: None }`) need a documented behaviour: refuse registry writes, do not fall back to "free".
+- Pre-register the environment: one named host (or the Linux CI runner), idle (record `uptime` load before and after), same sync mode on every side, cold-cache runs (drop caches on Linux, `purge` on macOS) next to warm runs, at least N runs with median and spread, and discard runs where the load average passed a bound.
+- Report two kinds of numbers: bytes read and syscall counts (stable, `MemIo` already counts `reads` and `bytes_read`) and wall time (noisy). Decide by the stable ones first.
+- For S3, inject a fixed latency (for example 20 ms and 80 ms) into the test server or a proxy, and report per-request counts and bytes, since cost is per request. Say in the report that numbers are shape, not S3 truth.
+- Run each bench with `cargo clean` first if the target dir is large, or time only inside the process.
+- Do not decide on one metric: the scored table has bench, backend fit, crash semantics and code impact as the task lists, and the gates in Pitfall 9.
 
 **Warning signs:**
-`.exists()` on `mount.lock` in new code.
+A bench spread above the claimed difference. A claimed gain below 5% from one run. The same bench giving different winners on macOS and Linux.
 
-**Phase to address:** Registry core (helper), every command phase uses it.
-**Confidence:** HIGH.
+**Phase to address:** Criteria and harness (environment rules), Prototypes (run), Decision.
+**Confidence:** HIGH (project history: loaded-host noise, huge-target slowdown; mmap spike numbers in `pack_io.rs`).
 
 ---
 
-### Pitfall 11: Per-root write lock: a stale file, or a check without the lock
+### Pitfall 11: Big-bang migration of chunk-store and the log side
 
 **What goes wrong:**
-"One root cannot be mounted twice" built from a lock *file* (create-exclusive) is stale after a crash, and has a PID-reuse problem. A check built as `is_mounted(root)` followed by the action has a gap: `root delete X` checks "not mounted", then `mount --root X` starts, then the delete record is written, and the mount runs on a deleted ref. The same for `root clone --commit` and TTL expiry.
+All of `chunk-store` (about 16,000 lines) and the code that calls `std::fs` directly in `slicefs-cli` and `metadata` are changed in one branch. The workspace has about 2,300 tests. One failure cannot be traced to its cause, coverage drops under the 95% floor, the crash tests (which are slow and run in Docker) are rerun for each fix, and merging gets blocked behind a long-lived branch with conflicts.
+
+**Why it happens:**
+A new trait feels like a single change. The two worlds (chunk-store through `PackIo`, everything else through `std::fs`) have different test coverage: the first has `MemIo`, the second has none.
 
 **How to avoid:**
-- Lock = `flock` on a file named by the **UUID** (never the user name: path characters), held for the life of the mount, as the store lock is. A crash frees it.
-- Every operation that must exclude a mount (`delete`, expiry, `set` of a head, the `--temp` cleanup) takes that same lock **exclusive and keeps it** until its registry record is synced. A mount takes it before it reads the head.
-- Until #92 only one mount exists per store, but the lock has to be right now: it is what #92 will reuse. Do not let "the store lock already excludes it" replace the per-root lock in the code paths.
+- Strangler order, each step its own PR with the full suite green and the bench baseline checked:
+  1. Introduce the new trait; implement it for `FileIo` as an adapter that calls today's code. No behaviour change. The old `PackIo` stays as the implementation.
+  2. Move chunk-store call sites over, one `Kind` at a time (Pack, then Idx, then Run and Manifest, then Trust).
+  3. Port `MemIo` to the new trait, keeping every fault switch, before removing the old trait.
+  4. Only then move the log and control files, one component per PR: extsort, gc-tmp, segments, write log, mount lock, `ctl/`.
+  5. Delete the old seam last.
+- Before step 4, add a fault-injecting mock for the log side (it has none today) so that crash behaviour is tested in-process, not only in Docker.
+- Treat `cas-local` (`disk_block_store.rs`, 8 `std::fs` lines) as dead v1 code: delete it first or exclude it from the scope, so it does not become a fourth thing to migrate.
+- Keep the 95% coverage floor per PR, not at the end. A new trait with an adapter and a forwarding layer lowers coverage by adding lines that only a backend test hits: write the contract test suite so that it runs against `FileIo`, `MemIo` and the S3 test backend, and count it in coverage.
+- Run the safety gates (clippy, Miri on the unsafe parts such as `RunMap`, TSan, loom, deadlock stress, Kani) in the release gate as the v2.2 rule says, and run them once on the migration branch before the last PR, not only on release day.
 
 **Warning signs:**
-A function `is_root_mounted()` that returns a bool.
+A PR over a few thousand changed lines. `MemIo` still on the old trait while production code is on the new one. A crash test skipped "for now".
 
-**Phase to address:** Registry core (lock), Root commands (delete), Pins and TTL.
-**Confidence:** HIGH for the TOCTOU; MEDIUM for the exact layout.
+**Phase to address:** Chunk-store migration and Log and control migration (the step order is the roadmap), Close-out.
+**Confidence:** HIGH (code facts; the strangler approach is standard practice).
 
 ---
 
-### Pitfall 12: GC is skipped because only `current_root()` is compared
+### Pitfall 12: Losing the fault mock's value (MemIo) and the lock-rank checks during the move
 
 **What goes wrong:**
-The GC thread skips a due GC when the root is unchanged and a re-check has already run (`skip_due_gc`, `online_gc.rs`; `unchanged` is `current_root() == last_root && !has_uncommitted_changes()`). A `root delete`, `pin rm`, a TTL expiry or a tag removal changes **no** root of the mounted tree. The GC that should free that data is skipped, and `root delete --gc` reports "freed 0 B". Space leaks until the next write. The first GC after a registry change must also not count as a "re-check run": the registry change is a new change. Also the duty rule (`GC_DUTY`) and `--gc-interval 0` ("only on request") apply: `--gc` after a delete needs the request path and a forced run.
+`MemIo` has about 30 switches and the tests depend on them (`fail_next_write_durable`, `hold_pack_writes`, `crash`, `flip`, `set_space_left`, `open_handles`, `peak_handles`). A new abstraction with a simpler mock drops switches silently and tests that "pass" no longer test the fault. A test that lost its fault injection still goes green. Similarly the rank checker (`Rank`, `rank::enter`, `track` in debug builds) only sees locks made through the `sync` shim: a new backend that uses `std::sync::Mutex` directly or a runtime's own locks escapes it. Loom models (`cfg(loom)`) of the commit gate and others do not model the new code.
+
+**Why it happens:**
+The mock is test code and nobody owns it. A rewrite copies the happy path.
 
 **How to avoid:**
-Add a `registry epoch` (a counter that goes up on every record that removes or moves a root) to the "unchanged" test and to `last_root`. `root delete --gc` and `pin rm --gc` force a run that ignores skip and duty. Test: delete a big branch, run `slicefs gc` on the mounted store, assert the freed bytes.
+- Count the uses of each `MemIo` switch in tests (grep) before the migration and keep a table; each switch must have an equal or stronger equivalent, and a "mutation" check: remove the fault in the new mock and see the test fail.
+- Make the mock configurable as a backend flavour (local-like, S3-like with per-request latency, loss of unsynced data on `crash()`), as in Pitfall 3, so that the same fault tests run on all flavours.
+- Backend code takes locks from the `sync` shim with a rank. Add a rank for backend internals if needed (below `Rank::Store`) and run the debug checker and TSan on the new code.
+- Do not let a backend client library own long locks that the checker cannot see; wrap or isolate it behind its own thread (Pitfall 6).
 
 **Warning signs:**
-`gc.result` with "freed 0" right after a delete of a branch that had unique data.
+A drop in the number of `MemIo`-based tests. Coverage falling in `mem.rs` only. A fault test that no longer fails when the fault is removed.
 
-**Phase to address:** GC from the registry; Root commands (`--gc`).
-**Confidence:** HIGH.
-
----
-
-### Pitfall 13: Weak parent links done wrong in either direction
-
-**What goes wrong:**
-- **Strong by accident:** the mark decodes a commit and follows every `ObjectKey` in it, or a generic "reachable from this object" walk follows the parent field. History is then kept forever. The explicit design ("old history stays only while a ref pins it") is silently void, and nothing fails: only the store never shrinks.
-- **Weak, and everything else assumes it exists:** `root list` ("parent" column), `log`, diff and scrub read the parent commit and fail with "missing" when GC freed it. Scrub counts `chunk_store::Error::Missing` as damage (`scrub.rs:236`): a freed parent would show as a corrupt store, with exit code 1.
-- **The commit object itself is not marked.** A ref that points to a commit must keep the *commit object*, as well as its tree. If the mark only walks the tree, the commit object is swept and the tag points to nothing.
-- **Time in the hash:** the commit has a time and a node ID, so each timer tick makes a new commit hash even when the tree is the same. `current_root()` then changes each tick, the GC "unchanged" test never holds (Pitfall 12), and the "nothing changed returns the current state hash and writes nothing" rule of #91 breaks, because it compares the wrong hash.
-
-**How to avoid:**
-- The commit decoder returns two fields with two names: `tree` (strong) and `parents` (weak); the mark API takes only `tree`. A test: 1000 commits on a branch, GC, then the store size equals one state plus one commit object per ref. A second test of the opposite direction: a ref's commit object survives GC.
-- Scrub, `root list` and any history walk treat a missing parent as "pruned" (print the hash and a marker). Scrub checks the parent only to say "pruned", never as an error.
-- "Changed" is decided by the **tree hash**, not the commit hash. A commit is made only when the tree changed or the user asks.
-- Commit hash in tests: pass a fixed clock and node ID.
-
-**Warning signs:**
-A `fn children(&self) -> Vec<ObjectKey>` on the commit type. A test that compares commit hashes after a replay.
-
-**Phase to address:** Commit objects.
-**Confidence:** HIGH for the code facts about scrub and the unchanged test; MEDIUM for the design details.
-
----
-
-### Pitfall 14: Name, number and ID resolution is ambiguous in ways the issue text does not cover
-
-**What goes wrong:**
-- **One name, one value:** the current code has `snapshots_by_name: HashMap<String, u64>` (`store.rs:349`): one version per name. The issues allow two refs with one name ("lookup fails with ambiguous"). A copied map silently keeps the last one, so "ambiguous" never fires.
-- **Number before name:** `find_snapshot` parses a numeric string as a version first (`store.rs:1436`). A tag called `2024` or `1` cannot be found by name. A name that is all hex (`cafe`, `deadbeef`, `1234`) is at once a name, an ID prefix and a hash prefix.
-- **Cross-kind names:** a branch and a tag with one name; `mount --root X` takes branches only, `clone` takes any. Without a rule, "unique name" is checked per kind in one command and over all in another.
-- **Race:** two `root create --name x` at once both pass the "does it exist" check. Names must be checked at lookup (as the issue says), but also reported at create: print a warning, never refuse silently.
-- **Text:** empty names, `-` at the start (looks like an option), `/`, NUL, newline, spaces, case, Unicode forms (NFC vs NFD on macOS), names that look like a full UUID, and the reserved word for the default root. The record has a `u32` length (`SNAPSHOT_NAME_LEN`), so there is also a size limit to enforce on set.
-
-**How to avoid:**
-Write the **resolution rule once**, in one function that every command calls: exact full ID > exact name (all kinds that the command accepts; more than one = ambiguous error that lists the candidates with kind, ID and time) > unique ID prefix. A hash is never taken by name resolution: use `--hash`, or require 12+ hex characters. Reject at `set name`: empty, leading `-`, control characters, over 255 bytes, a string that parses as a UUID or a number. Normalize to NFC. Keep a `HashMap<String, SmallVec<id>>`. Keep the index bounded for 100k refs (sorted vector, not a map per name).
-Remove the number-first rule in the new code (snapshots go away anyway).
-
-**Warning signs:**
-`HashMap<String, RefId>` in the registry. A test for ambiguity that has no numeric or hex name.
-
-**Phase to address:** Registry core.
-**Confidence:** HIGH (code read).
-
----
-
-### Pitfall 15: UUIDv7 prefixes are mostly the same time bytes
-
-**What goes wrong:**
-The CLI takes "a unique ID prefix". A UUIDv7 (RFC 9562) starts with a 48-bit millisecond timestamp, then a version nibble, then random bits. The first 8 hex digits are the top 32 bits of that timestamp: they change only every 2^16 ms (about 65.5 seconds). Every ref made in the same minute shares an 8-character prefix. `root create` in a script, or a CI run of temporary branches, gives refs whose short prefixes are all ambiguous; the first digits of the *random* part come only after position 15 (with the dash and the version digit). A user who copies the first 8 characters, as with a git hash, hits "ambiguous" or, worse, the wrong ref after a rename.
-Also: within one millisecond a plain generator gives no order, so "list sorted by ID is creation order" is false unless a monotonic generator is used (counter in `rand_a`).
-
-**How to avoid:**
-- Print and accept the **tail**, or print the shortest unique prefix *from the end* of the 32 hex digits; show the full ID in `--json`. Or print a short form made from the random part (say 8 characters from the 62 random bits).
-- Use the monotonic `ContextV7`-style generator, one per process, and keep a persisted high-water mark of ID time to survive a clock step back (ties to Pitfall 5).
-- A prefix match is only accepted when it is unique **and** at least 6 characters; the error lists the matches.
-- Case-insensitive; accept the form with or without dashes.
-
-**Warning signs:**
-A test that creates 3 refs in a loop and then resolves by the first 8 characters.
-
-**Phase to address:** Registry core.
-**Confidence:** MEDIUM (RFC layout; arithmetic by hand; no source fetched for this run).
-
----
-
-### Pitfall 16: Temporary refs that nobody removes
-
-**What goes wrong:**
-"Deleted at unmount" depends on a clean unmount. `kill -9`, a power loss, a forced FUSE-T or FSKit unmount that never calls `destroy()`, or a crash during `mount <hash> --temp` after the ref was created and before the mount started, leave the ref forever, and with it a GC root for the whole state it points to (including everything the session wrote). No TTL means no backstop. Also: the temp ref is created by `mount --temp` for every test run, so one leak per run. Also `--auto-snapshot` (mount option, `mount.rs:390`) would make an immutable tag on every clean unmount; it grows without end unless a retention rule exists.
-
-**How to avoid:**
-- A temporary branch **always has an owner and a TTL**: the owner is the root lock (flock). A default TTL is applied when the user gives none (for example 24 h, set in the registry, shown in `list`).
-- Cleanup rule (one place): at any mount start and at each GC, a temporary ref whose lock is free (nobody holds it) and whose TTL passed, or has no TTL and has no owner session alive, is removed by an explicit record (Pitfall 4). Its op tail is replayed first or its data is dropped by a stated rule (Pitfall 8).
-- `root list` shows "temporary, owner dead, will expire at T" and `slicefs root gc-temp` runs the cleanup by hand.
-- A test: kill -9 a `--temp` mount 20 times; after the rule runs, the registry has 0 temp refs and a GC frees the data.
-- Decide what `--auto-snapshot` becomes (remove it, or make it a pin with TTL).
-
-**Warning signs:**
-`root list` grows by one entry after every test run. Disk usage that does not return after unmount.
-
-**Phase to address:** Pins and TTL, Mount and write log.
-**Confidence:** HIGH for the failure modes (design reading); MEDIUM for the defaults.
-
----
-
-### Pitfall 17: The mark costs one full walk per ref
-
-**What goes wrong:**
-The mark walks each root **in full** and may not skip "seen" nodes, because the live set is a Bloom filter and a false positive would lose live objects (`mark.rs` header: "A mark must never use the filter to skip a part of its walk"). The test `snapshot_roots_cost_one_walk_each` (`crates/metadata/tests/gc_prolly_tests.rs:339`) records this as an *accepted cost of snapshots*. With O(1) clone, temporary branches for CI, and pins with TTL, 1,000 refs that share 99% of a 1M-inode tree make a GC with 1,000 full walks. The GC duty rule (`GC_DUTY = 10`) then stretches the gap between GCs to 10x that, and a store with churn runs out of space.
-
-**How to avoid:**
-- Decide in the GC phase, with a measurement, one of: (a) an exact visited set on node IDs (the code has an external sorter), used only to skip *nodes whose full subtree was already walked*, so a mark with N refs costs the distinct nodes; (b) a prolly diff between roots (skip identical subtrees: the prolly crate can compare roots); (c) a documented limit of refs per store. Do not change the Bloom rule for the live filter.
-- Add a benchmark with 1, 100 and 10,000 refs that share a 1M-inode state, as a gate. Report GC time per ref.
-- Commit objects are small: a pin on a commit costs one read.
-
-**Warning signs:**
-GC time grows linearly with `root list | wc -l`.
-
-**Phase to address:** GC from the registry (measure first), flagged for deeper research.
-**Confidence:** HIGH for the code facts; MEDIUM for the best fix.
+**Phase to address:** Criteria and harness (mock flavours and switch inventory), Chunk-store migration.
+**Confidence:** HIGH (code read of `mem.rs`, `sync.rs`).
 
 ---
 
 ## Moderate Pitfalls
 
-### Pitfall 18: A pin to "a directory subtree" has no object to point to
+### Pitfall 13: Error model: "not found", "failed" and "unknown outcome" collapsed into `io::Error`
 
 **What goes wrong:**
-#86 says a pin can hold a commit, a directory subtree or a file manifest. In store format 8 the metadata is five global prolly trees keyed by inode (`docs/design/metadata-maps.md`: `dir_data` is one tree keyed by `(dir inode, name)`). A directory has **no hash** of its own; its entries are a key range in a shared tree, and its children are in other maps (`inode_data`, `manifest_data`, `xattr_data`). There is nothing for the pin to point to. A file manifest is a real object (a content-cut tree of chunk keys), a chunk is a leaf, a commit is a root record: three kinds.
+`exists() -> bool` and `list()` swallow errors. On S3 a timeout after a PUT may have succeeded. `create` says "it must not exist": a retry after an unknown outcome fails with "exists", and a retry of a remove gets 404. A client library retries for you (and sends a second PUT), so the retry layer and the store's own `retry.rs` stack and multiply wait times or hide errors.
+**Prevention:** One error enum (`NotFound`, `AlreadyExists`, `Transient`, `Unsupported`, `Corrupt`, `UnknownOutcome`). `exists` and `list` return `Result`. Make writes idempotent by name (objects are content-named or numbered by the store, so a repeated PUT of the same bytes is safe) and say so in the contract. Pick one retry layer.
+**Phase:** Criteria and harness (error contract), Prototypes.
 
-**How to avoid:**
-Make the target kind explicit in the ref record (`commit | manifest | chunk`) and check it at `pin add`. Mark by the declared kind, never by sniffing bytes. For "keep a directory", say in the plan that it needs a pin per file (done by the command from a commit and a path) or a new tree format, and cut it from v2.4 unless the owner wants the format work.
+### Pitfall 14: Conditional-write support differs between S3-compatible servers
 
-**Phase to address:** Registry core (decision), Pins and TTL.
-**Confidence:** HIGH (docs read); the `pin` semantics need an owner decision.
+**What goes wrong:** Code relies on `If-None-Match: *` and `If-Match` and runs on one server only.
+- AWS S3 supports both on PutObject, CopyObject and CompleteMultipartUpload; `If-None-Match` accepts only `*`; concurrent requests may give 409 and a racing delete gives 409 or 404; requests must be Signature V4 signed.
+- Cloudflare R2 accepts both headers on PutObject and multipart, evaluated atomically; `If-Match` uses strong comparison and `If-None-Match` weak comparison (R2 documentation).
+- MinIO: its blog says it added conditional write in 2023 and supports both; its current compatibility page lists only `If-Match` in the conditional table. LOW confidence; test the exact version used.
+- Google Cloud Storage: its own API uses `x-goog-if-generation-match` (XML) or `ifGenerationMatch` (JSON); documentation on `If-None-Match` on writes through the S3 interop layer was not found; preconditions on multipart uploads in the XML API are reported as not implemented. LOW confidence.
+- OVHcloud documents both for PutObject, DeleteObject and CompleteMultipartUpload.
+**Prevention:** A capability probe at open (try a conditional create of a probe object, as `can_punch` does) and a fallback: if no compare-and-swap, the backend refuses a multi-writer role and runs as single writer only. Pick one S3 test server for CI (MinIO or a local mock) and say that real S3 and R2 are checked by hand or by a gated test. Do not use a Rust client's "conditional put" abstraction without reading how it maps to each server (the `object_store` crate keeps separate precondition code per provider, MEDIUM).
+**Phase:** Research (matrix), Prototypes (probe).
 
----
+### Pitfall 15: S3 consistency history leaks into the design
 
-### Pitfall 19: Type confusion between commit objects and file content
+**What goes wrong:** Older designs (and S3-compatible servers and some caches) assume eventual list consistency and use a side manifest or retries. AWS made GET, PUT and LIST strongly consistent in December 2020 (AWS announcement), so the abstraction need not assume the weak model on AWS. But other S3-compatible stores may differ, and a design with a "list after write" pattern can fail on them.
+**Prevention:** Do not depend on LIST to find what you just wrote; the manifest names live objects. State in the ADR which consistency is assumed (read-after-write for a single key, no cross-key order), and test the S3 mock with a delayed-visibility flavour.
+**Phase:** Prototypes, Decision.
 
-**What goes wrong:**
-Commits are objects in the same content-addressed chunk store, hashed over their bytes. A user file can contain bytes that decode as a commit. If any code decides "what is this hash" by trying to decode it (a `pin add <hash>`, a mount of a raw hash, a future sync), a file chunk can be taken as a commit that names a tree of the user's choice. In a store that is meant to be global, that is also a way to make a victim's tree look pinned.
+### Pitfall 16: Prototype S3 backend uses the wrong test target
 
-**How to avoid:**
-Domain-separate the commit ID (hash over a prefix such as `slicefs-commit-v1\0` + bytes) or give the ref record a target kind (Pitfall 18) and decode only by the declared kind. Do not add a fallback "try everything".
+**What goes wrong:** The S3 backend is tested only against an in-process fake that implements the happy path (no 409, no 412, no 503 slow down, no partial multipart). Bugs appear at first contact with a real server.
+**Prevention:** Two targets: the fault mock configured as S3 (for fault tests) and one real server in a container (MinIO or similar, started by the Docker test setup the project already has). Both run the contract suite. A real AWS run is manual and recorded once for the ADR.
+**Phase:** Criteria and harness.
 
-**Phase to address:** Commit objects.
-**Confidence:** MEDIUM (design reasoning).
+### Pitfall 17: Object naming and listing scale (hot prefixes, million-object listing)
 
----
+**What goes wrong:** Names like `0000000000000001.pack` in one prefix concentrate load, and an `open` that lists all packs and runs (`list()` returns every number) does O(objects) requests.
+**Prevention:** Open reads the manifest, not a list. List only for recovery. Put packs under a hashed or numbered prefix if the S3 limits matter (per-prefix request rates; exact numbers not verified here, LOW). Do not invent sharding in v2.5 unless a measured need appears (owner rule: no work before it is needed).
+**Phase:** Prototypes, Decision.
 
-### Pitfall 20: Two sources of truth for tags and snapshots
+### Pitfall 18: Integrity is only as good as what the backend checks
 
-**What goes wrong:**
-"Tag replaces snapshots", but `SnapshotRecord`, `snapshots_by_version`, `snapshot create|list|switch|delete`, `mount --snapshot`, scrub's snapshot names, the `rehash` `RootSet.snapshots` and `stats` all exist now. If both stay for a while, GC (Pitfall 1) must read both, `rehash` must convert both, and scrub names one and not the other. `snapshot switch` (a `RootUpdate` to a snapshot's root without a ref) bypasses the commit-and-head-move rule.
+**What goes wrong:** S3 ETag is not always a content hash (multipart ETags are not an MD5 of the data). A backend that trusts the ETag for verification misses damage. Local scrub reads with `read_at` where errors are values; a remote read returns bytes that may be truncated by a proxy.
+**Prevention:** SliceFS verifies the BLAKE3-256 object ID on read (`get_verified`) and uses the CRC of records; keep that, and send a checksum header (`x-amz-checksum-*`) on PUT where the server supports it. Never use ETag as a content hash.
+**Phase:** Prototypes.
 
-**How to avoid:**
-Remove the snapshot record type and CLI in the same phase that adds tags (no backward compat is needed, and the store format changes anyway). Keep `snapshot` only as a thin alias if the owner wants it, and make it call the registry. Update `rehash` to rewrite **all** refs: the commit objects, the tag and pin targets by kind, and the parent hashes (a parent hash that rehash cannot map is a weak link to an object that is gone: write "pruned" and make sure nothing fails on it, see Pitfall 13). Update scrub to name branches, tags and pins (with names or IDs) for each damaged object.
+### Pitfall 19: Crash and soak tests only run on local FS
 
-**Phase to address:** Tags replace snapshots.
-**Confidence:** HIGH (code read: `rehash/mod.rs:78`, `snapshot.rs`).
-
----
-
-### Pitfall 21: `root clone` of a mounted source
-
-**What goes wrong:**
-- The clone takes the "last committed state", which on a busy mount is up to `--commit-interval` old. The user expects "now". Without `--commit` it is silently stale; with `--commit` it goes through the request file and its queue (Pitfall 9) and may time out *after* the commit happened.
-- The clone reads the head from the registry while the mount moves it: read and record must be one registry-lock hold, and the head must be the one that was durable at that moment (not an in-RAM `last_root` that is not synced yet).
-- Both roots carry the same `next_ino` and the same inode numbers: fine for two separate mounts, but a later diff or sync that compares by inode number sees false conflicts. Note it for #92 and the decentralized goal. Do not "fix" it in v2.4.
-- The state a clone holds also holds the old `refcounts` tree. It is read only by `stats` and `scrub` today (#165 removes it later), but a clone's `stats` shows counts that include the source's history.
-
-**How to avoid:**
-Print, at clone, the exact state hash and the age of the head. `--commit` should return the hash that it cloned. Treat the issue's "O(1)" as: one registry record and **zero** object writes (but the commit object, if the clone makes a new commit with a new parent, is one small put; decide: the clone points to the *same* commit, with a new ref only).
-
-**Phase to address:** Root commands.
-**Confidence:** MEDIUM.
-
----
-
-### Pitfall 22: Deleting the default root, the last root, or the mounted head
-
-**What goes wrong:**
-`mount` without `--root` uses "the default root". If it is deleted, a mount that creates a new empty root hides the loss ("my data is gone"); a mount that fails leaves the user with no obvious next step. "Refuse to delete the last root unless `--force`" counts which kinds? Tags and pins do not count as a writable root. `root delete` of a branch that a **tag or clone was made from** is safe (objects are shared), but `root list`'s "parent" column then names a state that only a weak link remembers.
-
-**How to avoid:**
-Store the default as a registry property (an ID, set by an explicit record), and make `mount` without `--root` fail with the list of branches if there is none or it is gone. "Last root" = the last writable branch (not temporary). Test the acceptance of #90: delete the source after the clone, GC, scrub.
-
-**Phase to address:** Root commands.
-**Confidence:** MEDIUM.
-
----
-
-### Pitfall 23: Crash tests and the model do not know refs
-
-**What goes wrong:**
-The 50-round kill tests and the 2-hour soak use `crates/slicefs-cli/examples/crash_load/model.rs`, which models one tree. Refs, TTL and requests are in no scenario, so the new code passes all existing crash tests with no new coverage. The nightly job starts only when `crash.yml` is on `main`.
-
-**How to avoid:**
-Extend the model: each round also creates, clones, pins, deletes and commits with a random kill, and checks (1) every ref in the model that was acknowledged is present and mountable, (2) no ref that was not acknowledged half-exists, (3) scrub finds nothing missing after GC. Add a round type "kill during a request".
-
-**Phase to address:** Crash tests and docs (the harness) but each phase adds its fault points.
-**Confidence:** HIGH.
+**What goes wrong:** The migration passes local crash tests (Docker, ref actor, kill during commands) but nothing tests the S3 backend under crash. The decision then rests on theory.
+**Prevention:** For each prototype, run the in-process crash tests on the S3-flavoured mock (drop of unacknowledged PUTs, a PUT that is in flight at crash, a lost DELETE response) and run one short Docker crash run on the S3 server. Mark which crash checks are not done for each backend in the ADR.
+**Phase:** Prototypes, Decision.
 
 ---
 
 ## Minor Pitfalls
 
-### Pitfall 24: Registry size in RAM and at open
-An in-RAM map of all refs (as `snapshots_by_version`) is fine at 100 snapshots and not at 1M temporary refs ("no whole map in RAM" is a standing owner rule). Keep an on-disk sorted checkpoint and a small in-RAM cache; open must not read all refs. **Phase:** Registry core.
+### Pitfall 20: Naming and docs drift
+The trait name stays `PackIo` after it covers non-pack files, or `store-format.md` and `chunk-store.md` still describe `std::fs` steps. **Prevention:** rename at the last migration PR; update `docs/design/chunk-store.md` (checkpoint table) in the same PR as the ordering rule.
+**Phase:** Close-out.
 
-### Pitfall 25: Property keys and values are unbounded
-`root set <root> <key> <value>`: limit key and value size and the count per ref; keys other than `name` must not take a path form; `unset name` is allowed. **Phase:** Root commands.
+### Pitfall 21: Dependency weight
+An S3 client (AWS SDK, `object_store`, `rusty-s3`) adds a large tree, a runtime and a licence review (the owner rule: no licence text in public issues; check licences privately). A feature flag keeps it out of the default build, but a flag doubles the CI matrix and hides compile errors.
+**Prevention:** One feature, built in CI on Linux; compare compile time and binary size in the ADR.
+**Phase:** Research, Decision.
 
-### Pitfall 26: `--json` and exit codes
-`root list`, `pin list` and scrub JSON output are consumed by scripts. Give them a stable schema and a version field on the first release, since IDs, names and kinds are the keys. **Phase:** Root commands.
-
-### Pitfall 27: Node ID in commits
-The commit holds a "node ID". Do not use the hostname or a MAC. Use a random ID made once per store (the registry), documented in `limits.md`. **Phase:** Commit objects.
-
-### Pitfall 28: A read-only mount of a tag and online GC
-A read-only mount holds the shared flock and runs no GC thread, so no live GC is running, and offline commands are refused. Keep it so: a read-only mount of a tag must stay a pure reader, and `root delete` of that tag must be refused (the lock check of Pitfall 11) rather than done through a request that no daemon will take. **Phase:** Mount and write log.
+### Pitfall 22: macOS and Linux differences kept in the backend, not in the callers
+`F_FULLFSYNC`, `F_PUNCHHOLE`, `fallocate` stay inside the local backend (already true). A new generic layer must not add `cfg(target_os)` branches.
+**Prevention:** review checklist item.
+**Phase:** Chunk-store migration.
 
 ---
 
@@ -497,150 +400,132 @@ A read-only mount holds the shared flock and runs no GC thread, so no live GC is
 
 | Shortcut | Immediate Benefit | Long-term Cost | When Acceptable |
 |----------|-------------------|----------------|-----------------|
-| Keep the registry in the write-log segments, seeded at each rotation | No new file type | O(refs) per commit; one lost seed line loses refs (Pitfall 6) | Only if a 100k-ref commit benchmark passes and a rotation test exists |
-| Reuse `gc.request` with a text command | No new protocol | Races and stale commands (Pitfall 9) | Never for commands that change the registry |
-| Lazy TTL check in each reader | Less code | Different answers, clone of a state that GC drops (Pitfall 4) | Never |
-| Verify-then-publish for raw-hash pins | Simple error messages | GC can run between the steps (Pitfall 3) | Never |
-| Keep `snapshot` commands next to tags | No CLI break | Two sources, `rehash` and GC miss one (Pitfall 20) | Only as an alias that calls the registry |
-| Name map as `HashMap<String, id>` | Copy of the snapshot code | Silent "last wins" (Pitfall 14) | Never |
-| No default TTL on temporary branches | Fewer options | Forgotten refs hold data forever (Pitfall 16) | Never |
-| Mark all refs by full walk | No new mark code | GC time linear in refs (Pitfall 17) | Up to a measured, documented limit |
+| Trait default methods that read the whole file | Second backend compiles fast | Silent break of "no whole file in RAM" | Never |
+| `sync_dir` and `rename` kept on the trait | Local code does not change | Every non-POSIX backend fakes them | Only inside the local backend, not on the public trait |
+| S3 backend with a local cache file that does the real work | Prototype runs sooner | Not a real S3 result; hides write amplification | Never in the comparison; fine as a labelled experiment |
+| One shared fault mock with fewer switches | Smaller migration | Tests go green without testing faults | Never; port every switch |
+| Delete-on-publish GC for S3 | Simple code | Lost data when a writer deduped to the deleted pack | Never; use retire then purge with a grace bound |
+| Remote write log in v2.5 | "Complete" abstraction | Per-record latency and cost; wrong commit point | Only as a measured, non-gating experiment |
+| `async` trait with `block_on` in the lock paths | Reuse of an S3 client | Network waits under ranked locks, EIO at 10-15 s waits | Never under `Rank::Store` or above |
+| Criteria edited after first bench | Chosen design matches the preferred one | Decision not trusted; owner must redo it | Never; use a dated amendment |
 
 ## Integration Gotchas
 
 | Integration | Common Mistake | Correct Approach |
 |-------------|----------------|------------------|
-| Online GC (`gc_start_with`) | Read registry after `drop(gate)` | Capture registry under the gate, with `gc_begin_full`; keep the list for the whole GC |
-| Touched set | Assume a ref creation protects its target | A touch protects only objects put or read; publish, then verify by reading |
-| Commit path (`commit_cut`, `install_root`) | Add a second head-move path that skips the pre-root sync | One function for "objects, sync, record, sync" |
-| WAL rotation | Seed with root + snapshots only | Registry has its own log, or is in every seed |
-| `skip_due_gc` | Compare only `current_root()` | Include the registry epoch |
-| Write-log replay | Replay onto "the last root" | Session header with ref ID; replay first, whatever `--root` says |
-| `mount.lock` | Test `.exists()` | Test the flock; `mount.lock` only says "a crash left a tail" |
-| Scrub | `Missing` is always damage | Missing parent = pruned; name all ref kinds |
-| Rehash | Convert current + snapshots | Convert every ref and every commit; weak parents become "pruned" |
-| Debug lock rank checker | New locks without a rank | Add registry lock and root lock to the rank table before use |
-| FUSE-T / FSKit unmount | Rely on `destroy()` for temp cleanup | Cleanup by lock liveness and TTL |
+| AWS S3 | `If-None-Match` with a value other than `*`; unsigned (SigV2) requests with conditional headers | `If-None-Match: *` only; SigV4; handle 409 and 412 as defined outcomes |
+| AWS S3 multipart | Parts under 5 MiB (except the last), more than 10,000 parts, never aborting failed uploads | Part size from pack size; abort on failure; lifecycle `AbortIncompleteMultipartUpload`; startup sweep |
+| AWS S3 Express One Zone append | Treating append as a general log primitive | Only directory buckets of that class; 10,000 parts and 5 GB per append; not portable |
+| Cloudflare R2 | Weak ETags with `If-Match` never match | Use strong ETags from the server response |
+| MinIO | Assuming `If-None-Match` works because AWS does | Probe at open; pin the tested server version |
+| GCS | Assuming S3-style conditional headers through the interop layer | Probe; plan for `x-goog-if-generation-match` in a native backend later |
+| Client library retries | Library retries plus the store's `retry.rs` | One retry layer; idempotent names |
+| Local FS (kept) | New layer adds a copy per read | Keep `read_at(&mut [u8])` and `map_run` on the hot path |
 
 ## Performance Traps
 
 | Trap | Symptoms | Prevention | When It Breaks |
 |------|----------|------------|----------------|
-| Seed of every ref at each commit | Commit time grows with ref count | Registry log separate from the write log | About 10k refs (30 s timer, sync each) |
-| One full mark walk per ref | GC time grows linearly with refs | Exact visited set for fully walked nodes, or root diff | About 100 refs that share a 1M-inode tree |
-| Registry read at open | Slow mount with many temp refs | Checkpoint + bounded cache | 100k refs |
-| `root list` reads every commit object | Slow list, many small reads | Keep time, parent and kind in the registry record | 10k refs |
-| Prefix resolution by scan | Slow CLI | Sorted index | 100k refs |
-| Raw-hash verify walk | `pin add` takes minutes on a big state | Report progress; allow `--no-verify` only with `--wait-gc` | 1M inodes |
-| A GC request queued behind a long GC | `root create` times out | A worker thread for registry requests | A store whose GC takes more than 10 s |
+| One request per record on S3 | Latency per FUSE read in tens of ms, request bill | Read whole records in ranged GETs of at least a pack-window size, cache hot ranges; measure requests per FUSE op | First S3 read bench |
+| `list()` of all packs and runs at open | Open time grows with object count | Open from manifest | Above about 10^5 objects |
+| Compaction rewrite on S3 | Bytes PUT per byte freed far above 1 | Pre-registered write-amplification bound; compaction threshold by live fraction | Packs at 70-90% live |
+| `Vec<u8>` return per read | Allocator time, RSS growth | Caller buffer API on the hot path | Many small reads (4/8/32 KiB chunks) |
+| `dyn` call per read on the hot path | A few ns each, only matters if the call count is huge | Measure with the existing read benches before accepting a cost; keep one `Arc<dyn PackRead>` per open pack as today | Check, do not assume: it is probably small against a syscall |
+| mmap lost for run files | Index lookup does a syscall and copy per probe | Capability `map` stays; fallback only on backends that lack it | Large runs (`MADV_RANDOM_MIN` 256 MiB and up) |
+| Warm-cache bench | Local FS looks as fast as RAM | Cold-cache runs in the pre-registered rules | Every local bench |
+| Thread hop for async runtime on local path | Extra latency in local FS bench | Local backend never uses the runtime | Any local bench |
 
 ## Security Mistakes
 
 | Mistake | Risk | Prevention |
 |---------|------|------------|
-| A name used as a file name (lock file, request) | Path traversal, `../` | Files named by UUID only |
-| Request directory writable by any local user | A local user deletes a root through the daemon | Mode 0700 owned by the store owner; check owner and mode when the daemon reads |
-| Decoding an object by guess (Pitfall 19) | A file chunk taken as a commit | Declared target kind, domain-separated commit hash |
-| Node ID from hostname | Leak of host identity into a store meant to be global | Random per-store ID |
-| Commit message and properties not bounded | Memory use, huge records | Size limits at the command and at decode |
+| Credentials in store config or logs | Leaked keys | Read from the environment or the SDK chain; never write to the store header or `tracing` output |
+| Trusting server-side checks instead of the object ID | A damaged or swapped object is accepted | Verify BLAKE3-256 on read (existing) |
+| Public bucket or no encryption setting | Data exposure | Out of scope for v2.5; note in the ADR that encryption at rest is a later item |
 
 ## UX Pitfalls
 
 | Pitfall | User Impact | Better Approach |
 |---------|-------------|-----------------|
-| "Ambiguous" with no candidates | User does not know what to type | List ID tail, kind, name, time |
-| `root delete` says "done" but no space comes back | User thinks it failed (space is freed by GC) | Print "freed by the next GC" and the `--gc` option; `--gc` really frees (Pitfall 12) |
-| Temporary branch vanishes after TTL while the user is away | Lost work | Warn in `list`; TTL counts from the last unmount; tombstone step (Pitfall 5) |
-| Request waits 10 s on a stale `mount.lock` | Looks like a hang | Flock-based state and a message that names the cause |
-| Clone of a mounted root gives an old state | "My latest file is missing" | Print the cloned state's age; `--commit` |
-| Pin of a deleted state fails late | User thinks the data was saved | Fail at once with the verify walk (Pitfall 3) |
+| A backend failure shows as plain EIO with no cause | User cannot tell network from disk damage | Keep the error kinds and log the kind once per mount |
+| New config switch needed to keep today's behaviour | Existing local stores need new flags | Default is the local backend with no change in CLI or store layout |
 
 ## "Looks Done But Isn't" Checklist
 
-- [ ] **Registry:** often missing the seed or the rotation path — verify: 3 commits, kill -9, remount, registry equals the model.
-- [ ] **GC roots:** often missing one collector — verify: no `snapshot_roots` left; the same ref set drives online, request, offline, partitioned and rehash.
-- [ ] **GC and refs live:** often missing the loop test — verify: refs created, cloned, moved and deleted while GC runs on a tiny sort chunk; scrub clean.
-- [ ] **TTL:** often missing the injected clock — verify: jump +10 years and -1 day; tombstone step; a mounted ref does not expire.
-- [ ] **Temporary branch:** often missing the crash case — verify: kill -9 a `--temp` mount; the ref is cleaned by rule.
-- [ ] **Write log:** often missing the cross-root crash — verify: crash on B, mount A, no op of B is lost or applied to A.
-- [ ] **Request file:** often missing stale and duplicate cases — verify: stale `root delete` file at daemon start is ignored; two clients; kill mid-write.
-- [ ] **Names:** often missing numeric and hex names — verify: tag `2024`, name `cafe`, two refs with one name, three refs in one second resolved by prefix.
-- [ ] **Weak parents:** often missing both directions — verify: 1000 commits then GC shrinks to one state; scrub has no error for a freed parent.
-- [ ] **No-op commit:** often missing the tree compare — verify: an idle mount makes no new commit and no new GC.
-- [ ] **Delete with `--gc`:** often reports 0 — verify: bytes freed equal the unique data of the root.
-- [ ] **Clone:** often missing the delete-the-source case — verify: clone, delete source, GC, scrub, mount clone.
-- [ ] **Tags replace snapshots:** often missing rehash and scrub — verify: rehash a store that has all ref kinds; scrub names refs.
-- [ ] **Docs:** `docs/user/limits.md` has raw-hash caveat, TTL rules, clock rule, request-file behaviour.
+- [ ] **Backend trait:** Often missing a memory bound on large files. Verify the 1 GiB streamed write and the 256 MiB read run under the `VmHWM` budget on every backend.
+- [ ] **S3 backend:** Often missing multipart abort and the startup sweep. Verify a killed upload leaves nothing after the next open.
+- [ ] **GC on S3:** Often missing a test that parks a writer between dedup hit and root publish. Verify with `MemIo` hold switches, and that the grace bound is in the ADR.
+- [ ] **Ordering:** Often missing a crash test that drops acknowledged-but-unsynced data. Verify on the S3-flavoured mock.
+- [ ] **Mock port:** Often missing switches. Verify the inventory table: every old switch has a test that fails when the fault is removed.
+- [ ] **Local migration:** Often missing the log side (it uses `std::fs` directly). Verify a grep for `std::fs` in `chunk-store`, `metadata` and `slicefs-cli` shows only the local backend and test code.
+- [ ] **Bench parity:** Often compared warm and on one run. Verify cold and warm medians, same sync mode, and the load average on file.
+- [ ] **Coverage:** Often dips from forwarding code. Verify the workspace is at or above 95.00% on each migration PR.
+- [ ] **Docs:** Often stale. Verify `docs/design/chunk-store.md` and `store-format.md` name the new durable points.
 
 ## Recovery Strategies
 
 | Pitfall | Recovery Cost | Recovery Steps |
 |---------|---------------|----------------|
-| Ref lost by seed or skip (6) | HIGH if GC already ran | Stop all mounts; find the last commit hashes in old segment files or from `scrub` output; recreate refs with `pin add <hash>` (works only if objects are still there); add a registry "fsck" that lists commit objects with no ref |
-| Ref points to missing objects (2, 3) | HIGH | `scrub` names the ref; delete the ref; restore the state from another ref if one shares the objects |
-| Log replayed on the wrong root (8) | HIGH | Stop; restore the segments from the copy taken before the mount; replay on the right root with an explicit `--replay-onto <ref>` |
-| Stale request executed (9) | MEDIUM | Registry log has the actor and request ID; `root undelete` within the tombstone window |
-| Mass TTL expiry (5) | LOW-MEDIUM with tombstones, HIGH without | `root list --expired`, `undelete` before the second GC cycle |
-| Forgotten temp refs (16) | LOW | `slicefs root gc-temp`, then GC |
-| Stale `mount.lock` (10) | LOW | Flock check says free; offline commands run; replay by mount |
-| Ambiguous name (14) | LOW | Use the ID from the list output |
+| Criteria changed after data | MEDIUM | Revert to the pre-registered text, re-score, record the amendment |
+| Whole-file read found late | MEDIUM | Remove the default, add the memory test, fix each backend |
+| Ordering bug (root before data) | HIGH | Stop the migration; restore the old order; add the crash test that would have caught it; check store with scrub |
+| GC deleted a pack a writer needed | HIGH | Scrub names damaged files; restore from the refs that still hold the data; add the park test |
+| Big-bang branch fails | HIGH | Cut the branch into the strangler steps; land the adapter first |
+| `MemIo` switch lost | LOW | Restore from the inventory table; add the "fault removed, test fails" check |
+| Bench noise decided the winner | MEDIUM | Rerun on an idle host with the registered rules; amend the ADR |
 
 ## Pitfall-to-Phase Mapping
 
 | Pitfall | Prevention Phase | Verification |
 |---------|------------------|--------------|
-| 1 One root collector | GC from the registry | Grep: no `snapshot_roots`; all-kinds GC test through every path |
-| 2 Live registry vs mark | GC from the registry | Loop harness with tiny sort chunk; scrub clean |
-| 3 Raw hash revives garbage | Pins and TTL, Mount, Root commands | Publish-then-verify test with GC in parallel |
-| 4 Expiry as a record | Pins and TTL | Clone during expiry; mounted ref never expires |
-| 5 Clock jumps | Pins and TTL | Injected clock tests |
-| 6 Registry lost at rotation | Registry core | Rotation, kill, remount model test; 100k-ref commit benchmark |
-| 7 Crash order | Commit objects, Root commands | Fault point per path; 50-round crash run |
-| 8 Log with no root identity | Mount and write log | Cross-root crash matrix |
-| 9 Request file | Request file | Protocol tests (stale, duplicate, torn) |
-| 10 Mounted? by `mount.lock` | Registry core | Four-state tests per command |
-| 11 Per-root lock | Registry core, Root commands | Delete vs mount race test |
-| 12 GC skipped | GC from the registry | Delete then GC frees bytes on a mounted store |
-| 13 Weak parents | Commit objects | 1000-commit shrink test; scrub with a freed parent |
-| 14 Names | Registry core | Resolution table test |
-| 15 UUIDv7 prefix | Registry core | Three refs in one second |
-| 16 Temp refs leak | Pins and TTL, Mount | kill -9 loop; registry has 0 temp refs |
-| 17 Mark cost | GC from the registry (measure first) | Benchmark with 1, 100, 10k refs |
-| 18 Pin of a directory | Registry core (decision) | Plan states the supported target kinds |
-| 19 Type confusion | Commit objects | Test: a file that holds a commit encoding is not taken as a commit |
-| 20 Two sources | Tags replace snapshots | `SnapshotRecord` removed; rehash and scrub tests |
-| 21 Clone of mounted | Root commands | Clone with and without `--commit` |
-| 22 Default and last root | Root commands | #90 acceptance tests |
-| 23 Crash model | Crash tests and docs | Model covers all ref ops |
+| 1 Whole-file reads in defaults | Criteria and harness; Prototypes | Memory test on every backend |
+| 2 Removed file stays readable | Criteria and harness | Contract test: read after remove through an open handle |
+| 3 Root before durable data | Criteria and harness; Chunk-store migration | Crash tests on S3-flavoured mock; existing crash tests still green |
+| 4 Atomic replace and dir sync | Prototypes; Log and control migration | `put_replace` and `put_if_absent` shown on S3 |
+| 5 GC and dedup race, no punch | Prototypes; Decision | Park test; write-amplification number in the report |
+| 6 Network I/O under locks | Criteria and harness; Chunk-store migration | Hold-time budget; rank checker, loom and TSan green |
+| 7 Write log remote | Research; Criteria and harness | Roles table in the ADR |
+| 8 Lowest or richest denominator | Criteria and harness; Decision | Capability list; local baselines held |
+| 9 Comparison bias | Criteria and harness (before Prototypes) | Pre-registration commit older than first result |
+| 10 Bench noise | Criteria and harness; Prototypes | Environment record in each report |
+| 11 Big-bang rewrite | Chunk-store migration; Log and control migration | One PR per step, full suite green each |
+| 12 Mock and rank checker lost | Criteria and harness; Chunk-store migration | Switch inventory table; mutation check |
+| 13 Error model | Criteria and harness | Error enum; `exists` and `list` return `Result` |
+| 14 Conditional write support | Research; Prototypes | Probe at open; server matrix in the ADR |
+| 15-19 Consistency, test target, naming scale, integrity, crash on S3 | Prototypes; Decision | Items in the checklist above |
+| 20-22 Docs, dependencies, cfg branches | Close-out | Review checklist |
 
-**Research flags for the roadmap:**
-- **Needs a design decision or spike before planning:** registry placement (own log or in segments) (6); live-set protocol and lock order (2, 3); mark cost with many refs (17); pin target kinds (18); clock and tombstone rules (5).
-- **Standard patterns, plan directly:** name and ID resolution (14, 15), per-root flock (11), state helper (10), commit hash rules (13, 19).
+## Note for later: NVMe KV (postponed by the owner on 2026-12-02)
+
+Not in v2.5. Short list of what to check when it comes back:
+- Key size: the SNIA Q&A says the current implementation limits the key to 16 bytes, passed inside the NVMe command, although the key length field can describe up to 255 bytes. A SNIA slide deck lists 32 bytes. Both are under the 33-byte `ObjectId`, so a key map (hash of the ID, or split key, with a collision check on the value) is needed. Check the ratified Key Value Command Set 1.0e text and the device's Identify data before design. (MEDIUM)
+- Value size: up to 4 GB by the Q&A, but also limited by MDTS. A pack does not fit; the unit would be a chunk record. (MEDIUM)
+- List and iterate order: not verified; do not assume order.
+- Simulator: NVMeVirt is a Linux kernel module (kernel 5.15 or higher recommended), needs memory reserved at boot with `memmap=` and a reboot, is not compatible with IOMMU, needs at least 2 cores, and builds one device type at a time (README). It cannot run in OrbStack containers or on GitHub-hosted runners without such control. Its KV mode is listed only as a build option; its completeness was not verified. No user-space KV emulator was found. Linux sends KV commands only through passthrough (io_uring `OP_URING_CMD` or `NVME_IOCTL_IO64_CMD`). (MEDIUM)
+- Simulator fidelity: a simulator timing model is not a device; do not decide on its latency numbers.
 
 ## Sources
 
-**Code (HIGH, read in this run):**
-- `crates/slicefs-cli/src/filesystem.rs` (`gc_start_with`, `gc_exact_paced`, roots read after `drop(gate)`)
-- `crates/slicefs-cli/src/online_gc.rs` (request file, `skip_due_gc`, `PICKUP_TIMEOUT`, thread start cleanup)
-- `crates/slicefs-cli/src/gc.rs` (offline root list, `mount.lock` test)
-- `crates/slicefs-cli/src/snapshot.rs`, `header.rs` (store flock, `store_lock_held`), `mount.rs` (replay at mount, `auto_snapshot`)
-- `crates/slicefs-cli/src/oplog.rs`, `docs/design/write-log.md` (replay model, one global log)
-- `crates/metadata/src/store.rs` (`rotate_wal`, commit seed, `snapshots_by_name`, `find_snapshot`, `snapshot_roots`)
-- `crates/metadata/src/segment/{reader,compaction}.rs`, `crates/metadata/src/wal/mod.rs`, `mount_lock.rs`, `snapshot.rs`
-- `crates/metadata/src/rehash/mod.rs`, `crates/slicefs-cli/src/scrub.rs`
-- `crates/chunk-store/src/mark.rs`, `docs/design/chunk-store.md` ("Online GC", touched set), `docs/design/metadata-maps.md`
-- `crates/metadata/tests/gc_prolly_tests.rs:339` (`snapshot_roots_cost_one_walk_each`)
-- GitHub issues #86, #88, #89, #90, #91
+Code and project (HIGH, read in this session):
+- `crates/chunk-store/src/pack_io.rs`, `crates/chunk-store/src/lib.rs` (put, touch, gc_group, punch order), `crates/chunk-store/src/mem.rs`, `crates/chunk-store/src/sync.rs`
+- `.planning/PROJECT.md`, `docs/design/chunk-store.md`, v2.3 Phase 25 pre-registration practice (`.planning/milestones/v2.3-phases/25-prolly-format-and-layout/`)
 
-**Prior art (MEDIUM; web results cross-checked, none is a primary spec):**
-- [git-gc documentation, prune expiry](https://git-scm.com/docs/git-gc/2.38.0)
-- [git mailing list, gc vs concurrent ref update race](https://lore.kernel.org/git/87sgvrax0o.fsf@evledraar.gmail.com/)
-- [containerd garbage collection, leases and roots](https://containerd.io/docs/2.2/garbage-collection/)
-- [IPFS pinning docs](https://docs.ipfs.tech/how-to/pin-files/)
-- RFC 9562 UUIDv7 layout (48-bit ms timestamp, then version and random bits): from memory, not fetched in this run (MEDIUM)
+External (MEDIUM unless marked):
+- AWS S3 conditional writes: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+- AWS S3 strong read-after-write consistency (December 2020): https://aws.amazon.com/blogs/aws/amazon-s3-update-strong-read-after-write-consistency
+- AWS S3 Express One Zone append limits: https://docs.aws.amazon.com/AmazonS3/latest/userguide/directory-buckets-objects-append.html
+- Cloudflare R2 conditional operations: https://developers.cloudflare.com/r2/api/s3/conditional-operations/
+- MinIO conditional write blog (LOW for current behaviour; the AIStor compatibility page lists only If-Match): https://www.min.io/blog/leading-the-way-minios-conditional-write-feature-for-modern-data-workloads and https://docs.min.io/aistor/developers/s3-api-compatibility/
+- Google Cloud Storage request preconditions (LOW for S3 interop behaviour): https://docs.cloud.google.com/storage/docs/request-preconditions
+- OVHcloud conditional writes: https://docs.ovhcloud.com/en/guides/storage-and-backup/object-storage/s3-conditional-writes
+- Apache arrow-rs object_store conditional put discussion: https://github.com/apache/arrow-rs/issues/6285
+- SNIA NVMe KV Q&A: https://snia.org/blog/2020/nvme-key-value-standard-qa
+- NVM Express Key Value Command Set 1.0e (not read in full): https://nvmexpress.org/wp-content/uploads/NVM-Express-Key-Value-Command-Set-Specification-1.0e-2024.07.01-Ratified.pdf
+- NVMeVirt README: https://github.com/snu-csl/nvmevirt
+- linux-nvme thread on KV passthrough: https://lists.infradead.org/pipermail/linux-nvme/2023-August/041702.html
 
-**Not found:** no authoritative write-up of an IPFS pin-versus-GC data-loss race (LOW); the search found only a stall and a deadlock report.
+Not verified: S3 per-prefix request rates and 1,000-key list and batch-delete page sizes (stated from general knowledge, MEDIUM-LOW); GCS conditional create through the S3 interop layer; MinIO `If-None-Match` in current releases; NVMe KV list ordering.
 
 ---
-*Pitfalls research for: git-like commits and refs on a content-addressed dedup store with online GC (SliceFS v2.4)*
-*Researched: 2026-11-29*
+*Pitfalls research for: SliceFS v2.5 storage backends (local FS, S3, in-memory fault mock)*
+*Researched: 2026-12-02*

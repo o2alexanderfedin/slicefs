@@ -26,9 +26,9 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 **Goal:** Choose, by a measured comparison of 3 prototypes, one set of traits and data types that lets SliceFS run on more than one kind of storage, then move SliceFS onto it with the local file-system backend.
 
 **Target features:**
-- Research of storage abstractions in other systems and of the target backends: local FS, S3 / object store, and an in-memory fault mock. NVMe 2.0 KV is postponed to a later milestone (owner, 2026-12-02); the design must not block it.
+- Research of storage abstractions in other systems and of the target backends: local FS, S3 / object store, and an in-memory fault mock. The NVMe 2.0 backend code is postponed to a later milestone (owner, 2026-12-02), but its specifics (KV command set limits, Computational Programs offload) must shape the designs now and are scored.
 - Three different prototype designs of the abstraction. Each covers chunk and pack data, the root log / write log, and temp and control files, and each runs on all three backends.
-- A scored comparison by bench numbers, backend fit, crash semantics and code impact, and a written decision (ADR).
+- A scored comparison by bench numbers, backend fit, crash semantics, code impact and NVMe 2.0 fit (KV + compute, shown with a mock of the device limits), and a written decision (ADR).
 - SliceFS moved onto the chosen abstraction with the local FS backend: same tests green, no bench loss, coverage at or above 95%.
 
 **Key context:** The live seam today is `PackIo` (chunk-store); the write log, segments, gc-tmp, extsort, mount lock and `ctl/` spool use `std::fs` directly; `BlockStore`/`cas-local` is dead v1 code. Rules that stay: online GC, no whole file in RAM, FastCDC 4/8/32 KiB, BLAKE3-256, the 1 TiB EFBIG cap, no store backward compatibility.
@@ -128,7 +128,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - Network protocol design — depends on distributed topology decisions
 - GUI or management UI — CLI-first
 - Windows support — winfsp-rs GPL-3 license issue, deferred
-- NVMe 2.0 KV backend and its simulator — postponed by the owner (2026-12-02); the simulators (NVMeVirt, FEMU) need a kernel module or a VM, which OrbStack Docker cannot host
+- NVMe 2.0 KV / computational-storage backend code and its simulator — postponed by the owner (2026-12-02); the simulators (NVMeVirt, FEMU) need a kernel module or a VM, which OrbStack Docker cannot host. The v2.5 design still models its semantics.
 - Segment-level compression (Option C) — not needed: zstd per stored object covers it
 
 ## Context
