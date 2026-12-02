@@ -8,15 +8,21 @@
 //! - `check`: the subtree after a crash (or a clean unmount) against the
 //!   journal and the model
 //! - `manifest`: one line per entry below a folder (path, type, size, BLAKE3)
+//! - `refs`: the ref actor (Phase 36): `root create` and `root delete` on the
+//!   store of a live mount, with a journal outside the mount
+//! - `refs-check`: the refs of an unmounted store after a crash against the
+//!   journal and the model of the actor
 //!
-//! Exit status: 0 ok or pass, 1 the check failed, 2 a usage or input error,
-//! 3 an operation failed in `run`.
+//! Exit status: 0 ok or pass, 1 the check failed (or a command of `refs`
+//! failed with a text that is not a `Gone` text), 2 a usage or input error,
+//! 3 an operation failed in `run`, or the daemon is gone in `refs`.
 
 mod check;
 mod content;
 mod journal;
 mod load;
 mod model;
+mod refs;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use content::splitmix;
@@ -40,7 +46,7 @@ enum ModeArg {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Print `round=R seed=<16 hex> kill_after_ms=<n>`.
+    /// Print `round=R seed=<16 hex> kill_after_ms=<n> kill=<time|sight>`.
     Plan {
         #[arg(long, value_parser = parse_hex)]
         base_seed: u64,
@@ -93,6 +99,48 @@ enum Cmd {
         #[arg(long)]
         dir: PathBuf,
     },
+    /// Run the ref actor on the store of a live mount until the daemon is
+    /// gone (exit 3) or a command fails (exit 3 for a `Gone` text, else 1).
+    Refs {
+        /// The `slicefs` binary.
+        #[arg(long)]
+        bin: PathBuf,
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long, value_parser = parse_hex)]
+        seed: u64,
+        #[arg(long)]
+        round: u64,
+        #[arg(long)]
+        journal: PathBuf,
+        #[arg(long)]
+        model_in: PathBuf,
+        /// The PID of the mount daemon; the actor checks it before each command.
+        #[arg(long)]
+        daemon_pid: u32,
+    },
+    /// Check the refs of an unmounted store against the journal (a journal
+    /// that is not there is an empty one) and the model of the actor; print
+    /// `refs-check: pass d=<n> s=<n> inflight=<create|delete|-> refs=<n>`.
+    RefsCheck {
+        /// The `slicefs` binary.
+        #[arg(long)]
+        bin: PathBuf,
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        journal: PathBuf,
+        #[arg(long)]
+        model_in: PathBuf,
+        #[arg(long)]
+        model_out: PathBuf,
+        /// The name of the setup tag.
+        #[arg(long)]
+        tag_name: String,
+        /// The first target of the setup tag (its hex as `root list` prints it).
+        #[arg(long)]
+        tag_target: String,
+    },
 }
 
 fn parse_hex(s: &str) -> Result<u64, String> {
@@ -103,6 +151,12 @@ fn parse_hex(s: &str) -> Result<u64, String> {
 pub fn plan(base: u64, r: u64, max: u64) -> (u64, u64) {
     let seed = splitmix(base ^ splitmix(r));
     (seed, 3000 + splitmix(seed) % (max - 3000 + 1))
+}
+
+/// The kill of a round: `time` (at the kill time) or `sight` (on sight of
+/// a live ctl request after the kill time), half and half by the seed.
+pub fn kill_kind(seed: u64) -> &'static str {
+    if splitmix(seed ^ 0x6B69_6C6C_6B69_6E64) & 1 == 0 { "time" } else { "sight" }
 }
 
 /// Reads a model file: the model and the BLAKE3 hex of the file bytes.
@@ -173,7 +227,7 @@ fn main() -> ExitCode {
                 Err("--kill-max-ms must be at least 3000".into())
             } else {
                 let (seed, kill) = plan(base_seed, round, kill_max_ms);
-                println!("round={round} seed={seed:016x} kill_after_ms={kill}");
+                println!("round={round} seed={seed:016x} kill_after_ms={kill} kill={}", kill_kind(seed));
                 Ok(0)
             }
         }
@@ -193,6 +247,18 @@ fn main() -> ExitCode {
                 println!("{l}");
             }
             0
+        }),
+        Cmd::Refs { bin, store, seed, round, journal, model_in, daemon_pid } => {
+            refs::run_actor(&refs::ActorArgs { bin: &bin, store: &store, seed, round, journal: &journal, model_in: &model_in, daemon_pid })
+        }
+        Cmd::RefsCheck { bin, store, journal, model_in, model_out, tag_name, tag_target } => refs::run_check(&refs::CheckArgs {
+            bin: &bin,
+            store: &store,
+            journal: &journal,
+            model_in: &model_in,
+            model_out: &model_out,
+            tag_name: &tag_name,
+            tag_target: &tag_target,
         }),
     };
     match r {
@@ -229,5 +295,13 @@ mod tests {
             assert!((3000..=8000).contains(&k), "{k}");
         }
         assert_eq!(plan(7, 3, 3000).1, 3000);
+    }
+
+    /// Half of the rounds kill on sight of a live request (CONTEXT [Kill
+    /// during a live request]).
+    #[test]
+    fn half_of_the_rounds_kill_on_sight() {
+        let sight = (0..1000).filter(|&r| kill_kind(plan(0x1234_5678, r, 75000).0) == "sight").count();
+        assert!((400..=600).contains(&sight), "{sight}");
     }
 }
