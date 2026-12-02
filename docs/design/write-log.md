@@ -440,18 +440,45 @@ The parts:
 
 ### A round
 
-1. The load: mount the store and start the load processes.
-2. The crash, at the kill time of the round.
-3. A copy of the store as the crash left it.
+1. The load: mount the store and start the load processes. In the kill
+   mode, also start the ref actor (`crash_load refs`). It runs
+   `slicefs root create` and `slicefs root delete` through the mount, with
+   a pause of 200 to 1000 ms between two commands. It keeps at most 16
+   refs of its own, with the names `r<R>-<k>`. Its journal is outside the
+   mount, and each record is synced: `S <k> <command>` before a command,
+   `D <k> <ref ID>` after exit 0, `E <k> <status> <text>` after a failure.
+2. The crash, at the kill time of the round. In half of the kill-mode
+   rounds (`kill=sight`, from the round seed), the kill comes after the
+   kill time, when a `ctl/*.running` file of the store shows a live
+   request (a poll every 10 ms, at most 20 s; at the limit it is a time
+   kill, `kill=sight-limit`). The ref actor sees that the daemon is gone
+   before its next command and stops with status 3. Then the driver stops
+   its process group, so that no command runs offline beside the remount.
+3. A copy of the store as the crash left it. `live=yes` when the copy has
+   a `ctl/*.running` file: the kill came during a request.
 4. The remount. It replays the log.
 5. The mount root must hold only the folders `p0` to `p<P-1>`. Then the
    check of each folder.
-6. A clean unmount, `slicefs scrub` (exit 0 and `Status : clean`) and
-   `slicefs stats`.
-7. An offline `slicefs gc`.
+6. A clean unmount, then the ref check (`crash_load refs-check`) on the
+   unmounted store:
+   - a ref with a `D` for `create` is in `root list`, with the printed ID
+     and its name;
+   - a ref with a `D` for `delete` is not in `root list`;
+   - the one command in flight (an `S` with no `D` or `E`) can have run or
+     not;
+   - an `E` is correct only with one of the two texts of a mount that
+     ended (`ended before it answered request`, `are gone with no
+     answer`);
+   - each ref of the actor from earlier rounds is still there, and there
+     is no ref of the actor that it did not make;
+   - `slicefs root log` reads every ref of `root list`;
+   - the tag `t0`, which the setup makes, has its first target.
+7. `slicefs scrub` (exit 0 and `Status : clean`) and `slicefs stats`.
+8. An offline `slicefs gc`.
 
 The store and the models carry over from round to round. So later rounds
-run on a store that has been through earlier crashes.
+run on a store that has been through earlier crashes. The stop mode has no
+ref actor; its ref check has no journal and checks the other rules.
 
 The kill time of a round is random between 3 and 75 s (CRASH_KILL_MAX_MS
 sets the top). So some rounds crash after a timed commit (every 30 s) or
@@ -606,7 +633,9 @@ folder with the kept files:
   `store/` (the store after the check), `p<I>.journal`, `p<I>.model-in`,
   `p<I>.run.out`, `mount.log`, `check.out`, `scrub.out`, `stats.out`,
   `gc.out`, `load-ended` (the stop mode)
-  and `hwm.last` (the soak). Only the files that the round made are there.
+  and `hwm.last` (the soak), `refs.journal`, `refs.model`, `refs.out`,
+  `refs-check.out` and `t0.target` (the ref actor and the ref check).
+  Only the files that the round made are there.
 - `containers/r<R>.log`: the stop mode keeps the log of each round
   container.
 
@@ -617,10 +646,17 @@ The run log:
   of the round fields.
 - `env kernel= cpus= workers= commit_interval= gc_interval=` and
   `format:` (line 1 of the store FORMAT file).
-- A round line: `round <R>/<N> seed= kill_after_ms= ops= fsynced=
-  matched= commits= gcs= remount_s= scrub= stats=
+- A round line: `round <R>/<N> seed= kill_after_ms= kill= ops= fsynced=
+  matched= refs= live= commits= gcs= remount_s= scrub= stats=
   gc= store_mib= time= result=`. `matched=` gives k for each process,
-  with `+m` when the first part of a write matched.
+  with `+m` when the first part of a write matched. `kill=` is `time`,
+  `sight` or `sight-limit` (the kill mode only). `refs=<D>/<S>` gives the
+  `D` and `S` counts of the journal of the ref actor (the kill mode only).
+  `live=yes` when the kill came during a ctl request.
+- The ref check prints `refs-check: pass d= s= inflight= refs=`
+  (`inflight=` is `create`, `delete` or `-`; `refs=` is the count of all
+  refs), or one `refs-check: FAIL <reason>` line for each rule that does
+  not hold.
 - The soak: a `steps cycle=<C> ...` line with the step times in ms, a
   `cycle <C>/<n> ... vmhwm_mib= store_mib= ... result=` line, and at the
   end `vmhwm cycles=<v1,...> first= last= max= cap=`.
