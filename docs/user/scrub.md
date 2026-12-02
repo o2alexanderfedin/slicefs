@@ -46,7 +46,7 @@ it does not repair damage. Its sorters can write temp files below
   again, for the live root and for each distinct tree of the refs, but no
   chunk data. It also reads the extended attributes of each file. In our
   tests, a scrub that found damage took 2 to 3.6 times as long as a clean
-  scrub. These tests had no refs.
+  scrub.
 - A store with many refs and damage takes one walk for each distinct tree.
   Refs on the same commit, or on commits with the same tree, add no walk.
 - The memory of the scrub does not grow with the store. In the test, the
