@@ -293,6 +293,14 @@ writeback bytes were 48 MiB (1047 before), the slowest write 1.1 s (26.5 s
 before), and no store wait and no log wait ended in an error. On a fast disk
 the 4 x 2048 MiB run was not slower.
 
+The write-out of a request that waits `WRITE_WAIT` (10 s) for the record
+write of another thread loses nothing: its record stays queued (or held),
+and the next write-out, fsync or commit writes it
+(`wal::is_write_wait`). Before, that timeout counted as a failure of the
+log, so every fsync failed with `EIO` until the next commit: the fsync
+`EIO` of the 40 MB/s run. A failed write or sync of the log still fails
+every later fsync until the next commit.
+
 ## Commit changes
 
 1. Under the gate: write the content of each open stream into its manifest
