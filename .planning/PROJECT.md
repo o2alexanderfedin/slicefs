@@ -23,7 +23,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 
 ## Next Milestone Goals
 
-- Not chosen yet (owner decides). Open from v2.4: the control channel (#87) and several mounts of one store (#92); the 16 tech-debt items in `.planning/milestones/v2.4-MILESTONE-AUDIT.md`; the #170 check on a slow Linux disk; two open owner decisions (a nonzero exit after a failed final commit; the `[pack] sync` lines on stderr).
+- Not chosen yet (owner decides). Open from v2.4: the control channel (#87) and several mounts of one store (#92); the tech-debt items in `.planning/milestones/v2.4-MILESTONE-AUDIT.md` (fixed after the audit in PR #288: the index read error in the raw-hash verify, the shared leaf quota of the temp-space estimate, the raw-hash verify bench; in PR #289: `root log` during an online GC, the `root list` peak; the Phase 32 WR-03 remainder is still open); the #170 check on a slow Linux disk. Decided in PR #289: a failed final commit makes the mount exit 1; only the mount daemon prints the `[pack] sync` lines.
 - Carried forward: release publishing (#178, #179-#195), refcount removal (#165), the store migration script (#155, deferred until users need it), the v2.2 audit warnings G1-G3, the Phase 19-21.2 deferred items (see STATE.md), idle-merge control (#141), index layout (#110), GC tuning (#121), adaptive control (#152).
 
 <details>
