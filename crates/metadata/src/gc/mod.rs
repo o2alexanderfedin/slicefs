@@ -85,16 +85,16 @@ pub fn live_objects_exact_paced(
 }
 
 /// More keys that one more root adds to the sorter, in the estimate of the
-/// temp space ([`temp_keys`]), while the leaves of the largest root fit in
-/// the visited set ([`Seen`]). An estimate from the tree shape, not a
+/// temp space ([`temp_keys`]), while its leaves fit in the visited set
+/// ([`Seen`], see [`extra_roots_keys`]). An estimate from the tree shape, not a
 /// measurement: a root that shares a state with another walks only its
 /// changed path, so the sorter gets about the entries of one changed
 /// manifest leaf per changed path (about 165 entries, two keys each), with
 /// slack.
 const EXTRA_ROOT_KEYS: u64 = 1 << 12;
 
-/// More keys that one more root adds when the leaves of the largest root do
-/// not fit in the visited set ([`SEEN_LEAVES`]): the leaves not in the set
+/// More keys that one more root adds when its leaves do not fit in the
+/// visited set ([`SEEN_LEAVES`], see [`extra_roots_keys`]): the leaves not in the set
 /// are read again, so a changed path costs the entries under its level-1
 /// node. In the manifest map that is about 145 leaves of about 165 entries,
 /// two keys each (`docs/design/store-format.md`, scale at 1B inodes); in the
@@ -112,22 +112,37 @@ const SEEN_LEAVES: u64 = (SEEN_CAP_BYTES / SEEN_ENTRY_BYTES / 4) as u64;
 /// objects, nearly all prolly nodes, so about 69 keys per leaf.
 const KEYS_PER_LEAF: u64 = 64;
 
-/// The keys that each root after the largest adds ([`temp_keys`]): its
-/// changed path when the leaves of the largest root (`largest` keys) fit in
-/// the visited set, else one level-1 subtree. The switch comes at about
-/// 4.2M keys, a store of about 2M files.
-fn extra_root_keys(largest: u64) -> u64 {
-    if largest / KEYS_PER_LEAF > SEEN_LEAVES {
-        LEVEL1_ROOT_KEYS
-    } else {
-        EXTRA_ROOT_KEYS
-    }
+/// The new leaves that one more root adds to the visited set when it
+/// shares a state: about one leaf in each map that its changes reach.
+/// From the measured run of `docs/research/ref-scale.md` (one file edit
+/// for each ref): the marked objects grow from 30,296 at 1 ref to 140,317
+/// at 10,000 refs, about 11 for each extra root. That is about one leaf and
+/// two internal nodes in each of three maps, plus the new value. No slack
+/// (unlike [`EXTRA_ROOT_KEYS`]): with 4, the 10,000 refs of that run would
+/// fill the quota in the estimate, and their full GC would be refused.
+const EXTRA_ROOT_LEAVES: u64 = 3;
+
+/// The keys that the `extra` roots after the largest add ([`temp_keys`]).
+/// All roots of one mark share the leaf quota of the visited set
+/// ([`SEEN_LEAVES`]): the largest root takes about `largest /
+/// KEYS_PER_LEAF` leaves, each other root about [`EXTRA_ROOT_LEAVES`] more.
+/// The extra roots that fit in what is left cost their changed path
+/// ([`EXTRA_ROOT_KEYS`]), the others one level-1 subtree
+/// ([`LEVEL1_ROOT_KEYS`]). So one more root adds one of the two amounts,
+/// never a jump for all roots. When the largest root alone fills the quota
+/// (about 4.2M keys, a store of about 2M files), every extra root costs a
+/// level-1 subtree. At 2.1M keys (1M files) 10,908 extra roots fit.
+/// Saturating.
+fn extra_roots_keys(largest: u64, extra: u64) -> u64 {
+    let room = SEEN_LEAVES.saturating_sub(largest / KEYS_PER_LEAF);
+    let fit = (room / EXTRA_ROOT_LEAVES).min(extra);
+    fit.saturating_mul(EXTRA_ROOT_KEYS).saturating_add((extra - fit).saturating_mul(LEVEL1_ROOT_KEYS))
 }
 
 /// The keys the mark gives to its sorter, from the estimate of each root
 /// (`referenced_estimate`) and the number of file roots: the largest root
-/// whole, plus [`extra_root_keys`] for each other root, and never more than
-/// the sum of the estimates. Saturating.
+/// whole, plus [`extra_roots_keys`] for the other roots, and never more
+/// than the sum of the estimates. Saturating.
 fn temp_keys(estimates: impl IntoIterator<Item = u64>, file_roots: u64) -> u64 {
     let (mut sum, mut largest, mut roots) = (0u64, 0u64, 0u64);
     for e in estimates {
@@ -135,7 +150,7 @@ fn temp_keys(estimates: impl IntoIterator<Item = u64>, file_roots: u64) -> u64 {
         largest = largest.max(e);
         roots += 1;
     }
-    let shared = largest.saturating_add(extra_root_keys(largest).saturating_mul(roots.saturating_sub(1)));
+    let shared = largest.saturating_add(extra_roots_keys(largest, roots.saturating_sub(1)));
     file_roots.saturating_add(sum.min(shared))
 }
 
@@ -144,7 +159,8 @@ fn temp_keys(estimates: impl IntoIterator<Item = u64>, file_roots: u64) -> u64 {
 /// system of the store (`ChunkStore::gc_temp_space_check`). The estimate:
 /// the keys of the roots ([`temp_keys`]: the largest root whole and a fixed
 /// amount for each other root, because the visited set walks shared subtrees
-/// once; a larger amount past the leaves the set can hold) at `KEY_BYTES`
+/// once; a larger amount for the roots past the leaves the set can hold,
+/// which all roots share) at `KEY_BYTES`
 /// each, twice
 /// (the last merge has its inputs and its output), and for a full GC
 /// (`exact`) the IDs of the exact mark at `ID_LEN` each, twice. A sort that
@@ -186,8 +202,9 @@ fn tmp_err(e: chunk_store::Error) -> MetaError {
 /// maps, counted at [`SEEN_ENTRY_BYTES`] for each entry. At 1B files the
 /// internal nodes are about 150,000 and fit in the three quarters that
 /// leaves cannot take; the leaves fit only up to about 2M files
-/// ([`SEEN_LEAVES`]). Past that an extra root reads again the leaves under
-/// its changed level-1 nodes ([`LEVEL1_ROOT_KEYS`]).
+/// ([`SEEN_LEAVES`]), and all roots of a mark share that quota. Past it an
+/// extra root reads again the leaves under its changed level-1 nodes
+/// ([`LEVEL1_ROOT_KEYS`], [`extra_roots_keys`]).
 pub(crate) const SEEN_CAP_BYTES: usize = 16 << 20;
 
 /// What one entry of [`Seen`] is counted at: an `ObjectId` of `ID_LEN` bytes
@@ -1317,6 +1334,27 @@ mod tests {
         assert_eq!(temp_keys(vec![2_100_000; 2], 0), 2_100_000 + EXTRA_ROOT_KEYS);
         // Never more than the sum.
         assert_eq!(temp_keys([largest, 5], 0), largest + 5);
+    }
+
+    /// Review WR-01 (the limit): all roots of one mark share the leaf
+    /// quarter of the visited set. When the largest root fits but the extra
+    /// roots fill the rest, the roots past that point cost one level-1
+    /// subtree each; the roots before it cost the small amount. No cliff:
+    /// one more root adds one amount.
+    #[test]
+    fn temp_keys_counts_the_leaf_quota_that_all_roots_share() {
+        let (small, level1) = (EXTRA_ROOT_KEYS, LEVEL1_ROOT_KEYS);
+        // 4M keys: 62,500 leaves, 3,036 left, room for 1,012 extra roots.
+        let largest = 4_000_000u64;
+        assert_eq!(temp_keys(vec![largest; 1_013], 0), largest + 1_012 * small);
+        assert_eq!(temp_keys(vec![largest; 2_000], 0), largest + 1_012 * small + 987 * level1);
+        // 2.1M keys (the measured 1M-file state): 32,812 leaves, room for
+        // 10,908 extra roots, so 10,000 refs stay small; the hard cap of
+        // 16,384 refs does not.
+        let largest = 2_100_000u64;
+        assert_eq!(temp_keys(vec![largest; 10_909], 0), largest + 10_908 * small);
+        assert_eq!(temp_keys(vec![largest; 16_384], 0), largest + 10_908 * small + 5_475 * level1);
+        assert_eq!(temp_keys(vec![largest; 10_910], 0) - temp_keys(vec![largest; 10_909], 0), level1);
     }
 
     /// Review IN-06: a read I/O error during the closure check of a raw-hash
