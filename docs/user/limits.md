@@ -67,8 +67,10 @@ through the mount: `root create`, `root clone` (a branch or a tag),
 `root delete`, `root commit -m` (half of them with `--snapshot`),
 `pin add --ref main`, `pin add <hash>` and `pin rm`. Then the test stops the
 daemon at a random time. In half of the rounds of the `kill` mode, the
-test then waits (at most 20 s) for one of these commands and stops the
-daemon while the mount runs it. After the remount, it checks:
+test then waits (at most 20 s) for a `root clone`, `root commit`,
+`root commit --snapshot`, `pin add` or `pin rm` (one kind per round) and
+stops the daemon while the mount runs it. The test does not wait for
+`root create` or `root delete`. After the remount, it checks:
 
 - Each change before the last `fsync` reply is there.
 - There is no file, size or byte that a process did not make.
@@ -87,17 +89,25 @@ Two modes:
 - `kill`: `kill -9` of the daemon.
 - `stop`: `docker kill` of the whole container.
 
-Results on a Mac with OrbStack (Docker, 32 CPUs), 2026-12-01, on a store
-of format 9, with the ref actor:
+Results on a Mac with OrbStack (Docker, 32 CPUs), on a store of format 9,
+with the ref actor:
 
-| Run | Result | Time | Rounds with a stop during a ref command |
-|---|---|---|---|
-| `crash kill`, 20 rounds | PASS | 813 s | 8 of 20 |
-| `crash stop`, 5 rounds | PASS | 374 s | - |
+| Run | Build | Result | Time | Rounds with a stop during a ref command |
+|---|---|---|---|---|
+| `crash kill`, 20 rounds | 2026-12-01, before the Phase 36 review fixes | PASS | 813 s | 8 of 20 |
+| `crash stop`, 5 rounds | 2026-12-01, before the Phase 36 review fixes | PASS | 374 s | - |
+| `crash kill`, 10 rounds | 2026-12-02, `bb5ca82` | PASS | 441 s | 5 of 10 |
+| `crash stop`, 3 rounds | 2026-12-02, `bb5ca82` | PASS | 247 s | - |
 
-In the `kill` run, each kind of command was stopped while it ran at least
+The runs before the review fixes did not have all of the checks above:
+the parent links in the mount log and the freeze of the ref actor before
+the stop came with the fixes. In the 20-round `kill` run, each of the five
+kinds of command that the test waits for was stopped while it ran at least
 once: `root clone` (2), `root commit` (2), `root commit --snapshot` (1),
-`pin add` (1) and `pin rm` (2). CI runs 50 rounds of each mode on the
+`pin add` (1) and `pin rm` (2). In the 10-round `kill` run on `bb5ca82`,
+the stops came during `root clone` (a tag), `root commit`,
+`root commit --snapshot`, `pin add --ref` and `pin rm`, one each.
+CI runs 50 rounds of each mode on the
 `main` branch and on `ci/` branches.
 
 The soak runs the same load for a long time, with a clean unmount and a

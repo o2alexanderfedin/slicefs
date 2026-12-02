@@ -40,7 +40,7 @@ covered_files:
   - "docs/user/roots.md"
   - "docs/user/scrub.md"
   - "scripts/docker-linux-test/crash.sh"
-covered_digest: "v4:sha256:1407a3d7a94124de8f90fdc7c35a726b623d60386d084083b817afa6038d9f0e"
+covered_digest: "v4:sha256:2e1aa024de77c25f04666824c72476f01c1e8306ea89259cd263426f25ba5ba5"
 behavior_unverified: 0
 overrides_applied: 0
 ---
@@ -242,6 +242,8 @@ Notes (Info, not gaps):
 | `docs/user/limits.md` | 90-99 | The results table is from the 2026-12-01 build `c394c24`, before the WR-01/WR-02 checks. The text above the table describes the newer checks. write-log.md "Results" records the later runs; the user doc does not. |
 | `docs/user/limits.md` | 98 | "In the `kill` run, each kind of command was stopped while it ran at least once" follows a list of seven commands. The committed log (`crash-kill-pass-c394c24.log:182`) has no `create` or `delete` live kill. The sentence then names five kinds, so it is loose, not false. |
 | `docs/user/scrub.md` | 13 | "scrub reads a missing parent as pruned": scrub never reads a parent (`collect_roots` reads only targets). The outcome (no report) is correct. |
+
+Closure (2026-12-02): all four notes are fixed in the same branch. `docs/user/limits.md` now names the five kinds of command that the kill on sight waits for and says it does not wait for `root create` or `root delete`; the results table marks the 2026-12-01 runs as before the review fixes and adds the verifier's runs at `bb5ca82` (kill 10 rounds, 441 s, 5 live; stop 3 rounds, 247 s). `docs/user/scrub.md` now says scrub does not read parent commits.
 
 ### Human Verification Required
 

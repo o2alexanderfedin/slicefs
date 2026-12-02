@@ -10,8 +10,8 @@ Scrub has two passes.
 1. **The check pass.** Scrub reads each object of the live root and of
    every ref (the commit that the ref names and the files of its tree) one
    time. It checks the CRC of the record and the hash of the data. A parent
-   commit that a GC removed is not damage: scrub reads a missing parent as
-   pruned and does not report it.
+   commit that a GC removed is not damage: scrub does not read parent
+   commits, so it does not report a missing parent.
 2. **The path pass.** This pass runs only when the check pass finds damage.
    Scrub walks the directories of the tree of the live root, then of the
    tree of each ref, in ID order. It walks each distinct tree one time: a
