@@ -939,8 +939,8 @@ keeps the commit.
 ### On a mounted store
 
 On a mounted store, the command goes to the mount (see the section on a
-mounted store). The mount does these steps, in this order. Each refusal
-comes before the mount writes anything.
+mounted store). The mount does these steps, in this order. A refusal in
+steps 1 to 4 comes before the mount writes anything.
 
 1. It checks `-m` and `--name` again, with the same messages.
 2. It finds the ref. Without `<ref>`, the ref is the mounted ref.
@@ -952,6 +952,10 @@ comes before the mount writes anything.
 6. It commits the ref (see below).
 7. With `--snapshot`, it makes the tag at the commit of step 6, right after
    step 6, in the same request.
+
+A refusal of the tag in step 7 (for example a limit of the ref registry, or
+an error of the write log) comes after the commit of step 6. That commit
+stays, and the error does not show its hash: `slicefs root log` shows it.
 
 The mounted ref:
 
