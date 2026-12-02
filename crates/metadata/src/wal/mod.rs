@@ -109,7 +109,9 @@ pub trait WalStrategy: Send + Sync {
     /// for a completed request (PerOp: written into the segment file and
     /// flushed to the kernel, in LSN order; buffered: held in RAM up to the
     /// cap). Idempotent: an LSN already written out returns at once. An
-    /// error means a record up to `upto` may be lost.
+    /// error means a record up to `upto` may be lost, but for a wait for
+    /// another thread's record write that reached `WRITE_WAIT`
+    /// ([`is_write_wait`]): its records stay queued.
     fn write_out(&self, upto: Lsn) -> Result<(), WalError>;
     /// Record a single mutation: `append`, then `write_out`.
     fn log_mutation(&self, entry: &WalEntry) -> Result<(), WalError> {
@@ -194,16 +196,34 @@ impl Parker {
 /// `TimedOut` (nothing is lost then: the log is not marked failed).
 pub(crate) const WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Wait for the record write of `wait` to end, at most until `deadline`.
+/// Wait for the record write of `wait` to end, at most until `deadline`. At
+/// the limit: an I/O error of kind `TimedOut` that [`is_write_wait`] tells.
 pub(crate) fn wait_for(wait: &chunk_store::pack_io::SyncWait, deadline: std::time::Instant) -> Result<(), WalError> {
     let left = deadline.saturating_duration_since(std::time::Instant::now());
     if wait.wait_timeout(left) {
         return Ok(());
     }
-    Err(WalError::Io(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        "a write-log record write did not end in time",
-    )))
+    Err(WalError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, WriteWaitTimeout)))
+}
+
+/// The inner error of a `wait_for` that reached its limit.
+#[derive(Debug)]
+struct WriteWaitTimeout;
+
+impl std::fmt::Display for WriteWaitTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a write-log record write did not end in time")
+    }
+}
+
+impl std::error::Error for WriteWaitTimeout {}
+
+/// True if `e` is a wait for another thread's record write that reached
+/// `WRITE_WAIT` (issue #170). Nothing is lost then, and the log is not
+/// failed: the records stay queued (or held), and the next write-out, fsync
+/// or cut writes them.
+pub fn is_write_wait(e: &WalError) -> bool {
+    matches!(e, WalError::Io(e) if e.get_ref().is_some_and(|r| r.is::<WriteWaitTimeout>()))
 }
 
 /// A generation switch of the write log (see [`WalStrategy::cut`]).
@@ -646,6 +666,21 @@ mod tests {
         assert!(e.to_string().contains("append failed"), "{e}");
         let e = Failing { fail_append: false }.log_durable(&test_ref_put(1)).unwrap_err();
         assert!(e.to_string().contains("sync failed"), "{e}");
+    }
+
+    // Issue #170: the timeout of a wait for another record write is told
+    // from any other error.
+    #[test]
+    fn a_write_wait_timeout_is_told_from_a_failure() {
+        let pending = chunk_store::pack_io::SyncWait::default();
+        let e = wait_for(&pending, std::time::Instant::now()).unwrap_err();
+        assert!(is_write_wait(&e), "{e}");
+        assert_eq!(e.to_string(), "segment I/O error: a write-log record write did not end in time");
+        let done = chunk_store::pack_io::SyncWait::default();
+        done.done();
+        assert!(wait_for(&done, std::time::Instant::now()).is_ok());
+        assert!(!is_write_wait(&WalError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "a disk"))));
+        assert!(!is_write_wait(&WalError::Io(std::io::Error::other("x"))));
     }
 
     /// `create_wal(NoWal)` writes a segment: a root reaches the file.

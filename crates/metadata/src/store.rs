@@ -791,6 +791,14 @@ impl DictMetadataStore {
     pub fn log_write_out(&self, lsn: Option<Lsn>) {
         let (Some(lsn), Some(w)) = (lsn, self.wal_handle()) else { return };
         if let Err(e) = w.write_out(lsn) {
+            // A wait for another thread's record write that reached its
+            // limit lost nothing (issue #170): the record stays queued, and
+            // the next write-out, fsync or commit writes it. Only a real
+            // failure makes every later fsync fail.
+            if crate::wal::is_write_wait(&e) {
+                eprintln!("write log: {e}; the record stays queued (the next write-out, fsync or commit writes it)");
+                return;
+            }
             self.note_wal_failure(&e);
         }
     }
@@ -2905,6 +2913,43 @@ mod tests {
 
     fn new_file_meta() -> InodeMeta {
         InodeMeta::new_file(0, 1000, 1000, 0o644)
+    }
+
+    /// A write log whose write-out fails once with `first` (then works).
+    struct WriteOutOnce(std::sync::Mutex<Option<WalError>>);
+
+    impl WalStrategy for WriteOutOnce {
+        fn append(&self, _: &WalEntry) -> Result<Lsn, WalError> {
+            Ok(Lsn(1))
+        }
+        fn write_out(&self, _: Lsn) -> Result<(), WalError> {
+            self.0.lock().unwrap().take().map_or(Ok(()), Err)
+        }
+        fn flush_and_sync(&self) -> Result<(), WalError> {
+            Ok(())
+        }
+        fn shutdown(&self) -> Result<(), WalError> {
+            Ok(())
+        }
+    }
+
+    // Issue #170: under a slow disk the write-out of a request waited 10 s
+    // for another thread's record write, and that timeout was counted as a
+    // log failure, so every later fsync failed with EIO until the next
+    // commit, though nothing was lost. A real write-out error still fails
+    // the later fsyncs.
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+    fn a_write_out_wait_timeout_does_not_fail_later_fsyncs() {
+        let timeout = crate::wal::wait_for(&chunk_store::pack_io::SyncWait::default(), std::time::Instant::now()).unwrap_err();
+        let (_d, mut store) = make_store();
+        store.set_wal(Box::new(WriteOutOnce(std::sync::Mutex::new(Some(timeout)))));
+        store.log_op(b"queued".to_vec());
+        store.flush_wal().expect("a write-out that only waited too long must not fail the fsync");
+        let (_d, mut store) = make_store();
+        store.set_wal(Box::new(WriteOutOnce(std::sync::Mutex::new(Some(WalError::Io(std::io::Error::other("disk")))))));
+        store.log_op(b"lost".to_vec());
+        assert!(store.flush_wal().is_err(), "a failed write-out fails the fsync until the next commit");
     }
 
     /// Create a new DictMetadataStore backed by a temporary directory.
