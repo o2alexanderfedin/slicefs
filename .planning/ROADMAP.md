@@ -219,7 +219,7 @@ Release `v2.4.0` is not tagged yet (owner decides). Open: CRSH-02 nightly needs 
 - [x] **Phase 32: GC hardening and registry scale** (#86) - one frozen registry capture per GC, publish-then-verify (or equal) for refs made from a raw hash, registry and mark cost measured at 1, 100 and 10,000 refs (completed 2026-11-30)
 - [x] **Phase 33: Offline root and pin commands** (#88, #89, #90) - `root create|list|set|unset|clone|delete|log`, `pin add|list|rm`, strict ref selectors, explicit synced expiry, the per-root flock (completed 2026-11-30)
 - [x] **Phase 34: Mount, write-log owner and temporary branches** (#86) - `mount --root`, tags mount read-only, the write log names its ref and is replayed onto it first, `mount --commit <hash> --temp`, 24 h TTL, reaping, promote (completed 2026-12-01)
-- [ ] **Phase 35: Root commit and live operations** (#91) - `root commit [--snapshot]` on an unmounted or a mounted ref, the `ctl/` request spool for every root and pin command, online or offline by the store flock
+- [x] **Phase 35: Root commit and live operations** (#91) - `root commit [--snapshot]` on an unmounted or a mounted ref, the `ctl/` request spool for every root and pin command, online or offline by the store flock (completed 2026-12-01)
 - [ ] **Phase 36: Rehash, crash tests and docs** (#86) - rehash over refs and commits, scrub checks every ref, kill -9 rounds with the new commands, `docs/design/registry.md` and the format, write-log and limits docs
 
 ### Phase 31: Registry, commits and format 9
@@ -324,7 +324,7 @@ Plans:
   2. On an unmounted ref whose write log a crash left behind, `root commit` replays the log and then commits, so the printed commit holds the replayed writes
   3. With the store mounted, `root create|list|set|unset|clone|delete|commit` and `pin add|list|rm` run against the live mount through the `ctl/` spool (one file per request, atomic rename, UUIDv7 names, a result file); they return while a GC runs, because a thread other than the GC thread serves them, and stale requests are removed at the next mount start
   4. A command decides online versus offline by the store flock (it tries the offline lock first); a read-only mount refuses registry changes with a clear message; a mount under `--wal no-wal` still syncs registry records before a request returns
-**Plans**: 8/8 plans executed (serial, one per wave)
+**Plans**: 8/8 plans complete (serial, one per wave)
 
 Plans:
 - [x] 35-01-PLAN.md — tracer: commit core (message and own outcome), offline root commit with replay; nothing to do writes nothing (ROOT-06)
@@ -366,5 +366,5 @@ Plans:
 | 32. GC hardening and registry scale | 5/5 | Complete    | 2026-11-30 |
 | 33. Offline root and pin commands | 11/11 | Complete    | 2026-11-30 |
 | 34. Mount, write-log owner and temporary branches | 8/8 | Complete    | 2026-12-01 |
-| 35. Root commit and live operations | 8/8 | In Progress | - |
+| 35. Root commit and live operations | 8/8 | Complete    | 2026-12-01 |
 | 36. Rehash, crash tests and docs | 0/TBD | Not started | - |

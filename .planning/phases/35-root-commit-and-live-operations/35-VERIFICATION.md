@@ -1,7 +1,7 @@
 ---
 phase: 35-root-commit-and-live-operations
 verified: 2026-12-01T23:39:11Z
-status: human_needed
+status: passed
 score: 47/47 must-haves verified after the gap closure (4/4 roadmap success criteria; 43/43 plan truths)
 covered_files:
   - ".planning/phases/35-root-commit-and-live-operations/35-01-PLAN.md"
@@ -51,7 +51,7 @@ covered_files:
   - "docs/user/roots.md"
   - "scripts/docker-linux-test/roots-smoke.sh"
   - "scripts/docker-linux-test/run.sh"
-covered_digest: "v4:sha256:0e9297a5aa2ae77c9f48319f10f28c8e8b74746d83f412d015f1ffc81d4e15e7"
+covered_digest: "v4:sha256:166ba556b78b70ba24bf17316d81df98cb9e358581e05628c1270e67efb636da"
 behavior_unverified: 0
 overrides_applied: 0
 gaps:
@@ -261,3 +261,7 @@ Both doc gaps are closed in the commit that follows this report:
 2. `docs/user/roots.md` and the comment on the online `root commit` in `crates/slicefs-cli/src/ctl.rs` now say: a refusal in steps 1 to 4 comes before any write; a refusal of the `--snapshot` tag in step 7 comes after the commit of step 6, the commit stays, and the error has no commit hash (`slicefs root log` shows it).
 
 The status is `human_needed` for the two fixes that the review-fix report asks a human to check: WR-01 (the stop of the request thread) and WR-02 (the head lock in the lock order).
+
+## Human check (2026-12-01)
+
+The owner approved WR-01 (the stop of the request thread) and WR-02 (the head lock, `Rank::Head`, before the gate). The full safety run on develop at 014d990 passed (run 46772578875: model, miri, tsan, deadlock, kani, clippy-linux, clippy-macos, coverage). The status is `passed`.
