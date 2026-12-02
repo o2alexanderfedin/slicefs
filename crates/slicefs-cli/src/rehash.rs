@@ -205,22 +205,56 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     r
 }
 
+/// A live commit as a run keeps it in RAM: its key, its tree and the
+/// indices of its live parents (review IN-03). The time, the node, the
+/// message (up to 64 KiB) and the parents that are not live are read again
+/// when the commit is rewritten, one commit at a time, so the run never holds
+/// all commit bodies at once (up to 1.2 GB at the registry cap).
+struct LiveCommit {
+    key: ObjectKey,
+    tree: ObjectKey,
+    /// The indices in `Old::commits` of the parents that are live commits.
+    live_parents: Vec<u32>,
+}
+
 /// What a run reads before it writes: the commits to rewrite and their trees.
+///
+/// The RAM of this state is bounded by the registry cap: at most
+/// `MAX_REFS` + 1 live commits (16,385), each a [`LiveCommit`] of about
+/// 100 bytes plus 4 bytes per live parent (at most 255 parents), and one
+/// index entry per commit while it is built. So at most about 20 MB, and
+/// about 3 MB for commits with one parent each. The rewrite adds the
+/// old-to-new map of the commits (two keys per commit, about 70 bytes).
 struct Old {
     /// The distinct trees, the tree of the head commit first.
     roots: RootSet,
-    /// The distinct commits, the head commit first, each with its key.
-    commits: Vec<(ObjectKey, Commit)>,
+    /// The distinct commits, the head commit first.
+    commits: Vec<LiveCommit>,
+}
+
+/// The indices in `index` of the parents that are live commits, in the
+/// order of `parents`. A parent that is not live does not count.
+fn live_parents(parents: &[ObjectKey], index: &HashMap<ObjectKey, u32>) -> Vec<u32> {
+    parents.iter().filter_map(|p| index.get(p).copied()).collect()
 }
 
 /// Read the head commit and the commit of every ref (the one root function
 /// reads the same set: `Registry::gc_roots`). A commit that is missing or
-/// does not decode refuses the run; nothing is written yet.
+/// does not decode refuses the run; nothing is written yet. The keys of the
+/// live commits come from the registry with no read, so each commit is read
+/// once here, and only its key, tree and live parents stay in RAM.
 fn collect_old(store: &Path, registry: &Registry, head: &Head) -> Result<Old, Error> {
     let cs = content::open_read_only(store)?;
     let mut io = NodeReader(Arc::clone(&cs));
-    let mut commits: Vec<(ObjectKey, Commit)> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    // The index of each live commit: the head commit, then each distinct
+    // ref target in registry order (the order of `commits` below).
+    let mut index: HashMap<ObjectKey, u32> = HashMap::new();
+    index.insert(head.commit, 0);
+    for e in registry.iter() {
+        let next = index.len() as u32;
+        index.entry(e.target).or_insert(next);
+    }
+    let mut commits: Vec<LiveCommit> = Vec::with_capacity(index.len());
     let c = read_commit(&mut io, &head.commit).map_err(|e| format!("rehash refused: head commit {}: {e}", head.commit.to_hex()))?;
     if c.tree != head.root {
         return Err(format!(
@@ -231,32 +265,30 @@ fn collect_old(store: &Path, registry: &Registry, head: &Head) -> Result<Old, Er
         )
         .into());
     }
-    seen.insert(head.commit);
-    commits.push((head.commit, c));
+    commits.push(LiveCommit { key: head.commit, tree: c.tree, live_parents: live_parents(&c.parents, &index) });
     for e in registry.iter() {
-        if seen.insert(e.target) {
+        // A target seen before has an index below the next one.
+        if index[&e.target] as usize == commits.len() {
             let c = read_commit(&mut io, &e.target)
                 .map_err(|err| format!("rehash refused: ref {} names commit {}: {err}", e.id, e.target.to_hex()))?;
-            commits.push((e.target, c));
+            commits.push(LiveCommit { key: e.target, tree: c.tree, live_parents: live_parents(&c.parents, &index) });
         }
     }
     let mut trees = std::collections::HashSet::new();
-    let roots = commits.iter().map(|(_, c)| c.tree).filter(|t| trees.insert(*t)).collect();
+    let roots = commits.iter().map(|c| c.tree).filter(|t| trees.insert(*t)).collect();
     Ok(Old { roots: RootSet { roots }, commits })
 }
 
 /// The indices of `commits` in dependency order, parents first: each commit
-/// comes after every parent of it that is also in `commits` (a live parent).
-/// A parent that is not in `commits` does not count. An explicit stack, no
-/// recursion; the memory is bounded by the number of live commits (the
-/// registry cap). A cycle cannot occur (a commit names its parents by their
-/// hash), and a commit already on the path is not visited again, so the
-/// walk always ends.
-fn parents_first(commits: &[(ObjectKey, Commit)]) -> Vec<usize> {
+/// comes after every live parent of it. An explicit stack, no recursion; the
+/// memory is bounded by the number of live commits and their live parents
+/// (the registry cap, see [`Old`]). A cycle cannot occur (a commit names its
+/// parents by their hash), and a commit already on the path is not visited
+/// again, so the walk always ends.
+fn parents_first(commits: &[LiveCommit]) -> Vec<usize> {
     const NEW: u8 = 0;
     const OPEN: u8 = 1;
     const DONE: u8 = 2;
-    let index: HashMap<ObjectKey, usize> = commits.iter().enumerate().map(|(i, (k, _))| (*k, i)).collect();
     let mut state = vec![NEW; commits.len()];
     let mut order = Vec::with_capacity(commits.len());
     let mut stack = Vec::new();
@@ -266,10 +298,9 @@ fn parents_first(commits: &[(ObjectKey, Commit)]) -> Vec<usize> {
             match state[i] {
                 NEW => {
                     state[i] = OPEN;
-                    for p in &commits[i].1.parents {
-                        if let Some(&j) = index.get(p)
-                            && state[j] == NEW
-                        {
+                    for &j in &commits[i].live_parents {
+                        let j = j as usize;
+                        if state[j] == NEW {
                             stack.push(j);
                         }
                     }
@@ -338,16 +369,19 @@ fn rewrite_and_switch(
     // its child is written. A parent that is not live keeps its old hash: the
     // GC below frees it and it reads as pruned (parents are weak, CMT-03).
     // Written with the target hash and made durable by the sync below,
-    // before the switch names them.
+    // before the switch names them. Each old commit is read again here, one
+    // at a time (review IN-03): only the old-to-new map stays in RAM.
     let trees: HashMap<ObjectKey, ObjectKey> = old.roots.roots.iter().copied().zip(new.roots.iter().copied()).collect();
     let mut commit_map: HashMap<ObjectKey, ObjectKey> = HashMap::new();
     let mut w = NodeWriter::new(Arc::clone(&cs));
+    let mut io = NodeReader(Arc::clone(&cs));
     for i in parents_first(&old.commits) {
-        let (key, c) = &old.commits[i];
+        let key = &old.commits[i].key;
+        let c = read_commit(&mut io, key).map_err(|e| before_switch(format!("commit {} does not read again: {e}", key.to_hex())))?;
         let tree = trees[&c.tree];
         let parents: Vec<ObjectKey> = c.parents.iter().map(|p| commit_map.get(p).copied().unwrap_or(*p)).collect();
         if tree != c.tree || key.tag() != target.tag() || parents != c.parents {
-            let moved = Commit { tree, parents, time: c.time, node: c.node, message: c.message.clone() };
+            let moved = Commit { tree, parents, time: c.time, node: c.node, message: c.message };
             commit_map.insert(*key, write_commit(&mut w, &moved));
         }
     }
@@ -479,41 +513,53 @@ pub fn run_rehash(store: &Path, to: &str, dry_run: bool) -> Result<(), Error> {
 mod tests {
     use super::*;
 
-    fn commit(parents: &[u32]) -> Commit {
-        Commit { tree: ObjectKey::example(0), parents: parents.iter().map(|&n| ObjectKey::example(n)).collect(), time: 0, node: [0; 16], message: None }
+    /// The live commits `(key number, parent numbers)` as `collect_old`
+    /// keeps them: the index of each key, then its live parents.
+    fn live(list: &[(u32, Vec<u32>)]) -> Vec<LiveCommit> {
+        let index: HashMap<ObjectKey, u32> = list.iter().enumerate().map(|(i, (k, _))| (ObjectKey::example(*k), i as u32)).collect();
+        list.iter()
+            .map(|(k, ps)| {
+                let parents: Vec<ObjectKey> = ps.iter().map(|&n| ObjectKey::example(n)).collect();
+                LiveCommit { key: ObjectKey::example(*k), tree: ObjectKey::example(0), live_parents: live_parents(&parents, &index) }
+            })
+            .collect()
     }
 
     /// The position of each key in the order.
-    fn positions(commits: &[(ObjectKey, Commit)]) -> HashMap<u32, usize> {
-        let order = parents_first(commits);
+    fn positions(list: &[(u32, Vec<u32>)]) -> HashMap<u32, usize> {
+        let commits = live(list);
+        let order = parents_first(&commits);
         assert_eq!(order.len(), commits.len(), "each commit once: {order:?}");
-        order.iter().enumerate().map(|(at, &i)| (u32::from_le_bytes(commits[i].0.0[1..5].try_into().unwrap()), at)).collect()
+        order.iter().enumerate().map(|(at, &i)| (list[i].0, at)).collect()
     }
 
     /// A chain listed child first, and a diamond: each live parent comes
     /// before its child, once; a parent that is not live does not count.
     #[test]
     fn parents_first_puts_each_live_parent_before_its_child() {
-        let at = positions(&[
-            (ObjectKey::example(3), commit(&[2])),
-            (ObjectKey::example(2), commit(&[1, 99])),
-            (ObjectKey::example(1), commit(&[])),
-        ]);
+        let at = positions(&[(3, vec![2]), (2, vec![1, 99]), (1, vec![])]);
         assert!(at[&1] < at[&2] && at[&2] < at[&3], "{at:?}");
 
-        let at = positions(&[
-            (ObjectKey::example(4), commit(&[2, 3])),
-            (ObjectKey::example(3), commit(&[1])),
-            (ObjectKey::example(2), commit(&[1])),
-            (ObjectKey::example(1), commit(&[])),
-        ]);
+        let at = positions(&[(4, vec![2, 3]), (3, vec![1]), (2, vec![1]), (1, vec![])]);
         assert!(at[&1] < at[&2] && at[&1] < at[&3] && at[&2] < at[&4] && at[&3] < at[&4], "{at:?}");
     }
 
     /// A cycle cannot be made with hashes, but the walk ends on one.
     #[test]
     fn parents_first_ends_on_a_cycle() {
-        let at = positions(&[(ObjectKey::example(1), commit(&[2])), (ObjectKey::example(2), commit(&[1])), (ObjectKey::example(3), commit(&[3]))]);
+        let at = positions(&[(1, vec![2]), (2, vec![1]), (3, vec![3])]);
         assert_eq!(at.len(), 3);
+    }
+
+    /// Review IN-03: a live commit keeps only the indices of its live
+    /// parents (no message, no time, no parent that is not live), in the
+    /// order of the parents; a parent named twice is there twice.
+    #[test]
+    fn a_live_commit_keeps_only_its_live_parents() {
+        let c = live(&[(5, vec![9, 7, 8, 7]), (7, vec![]), (8, vec![5])]);
+        assert_eq!(c[0].live_parents, vec![1, 2, 1], "9 is not live");
+        assert!(c[1].live_parents.is_empty());
+        assert_eq!(c[2].live_parents, vec![0]);
+        assert_eq!(c[0].key, ObjectKey::example(5));
     }
 }

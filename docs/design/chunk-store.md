@@ -353,6 +353,15 @@ the next `slicefs gc` or rehash run.
   content), with one 1 MiB read window, one reader and one writer each. In
   addition there are the map cache and the fixed buffers of the refcount
   sort. No value and no map is read into RAM whole.
+- The live commits (the head commit and each distinct ref target, at most
+  `MAX_REFS` + 1 = 16,385) are in RAM only as their key, their tree and the
+  indices of their live parents: about 100 bytes each, plus 4 bytes per
+  live parent (at most 255 parents). So at most about 20 MB at the
+  registry cap, about 3 MB with one parent each. The rewrite of the
+  commits reads each commit again, one at a time (up to 74,032 bytes), and
+  keeps only the old-to-new map of the commits (about 70 bytes each).
+  Before review IN-03 the run kept each commit whole, with its message:
+  up to about 1.2 GB at the cap.
 - Disk: the run writes the new objects next to the old ones. So it needs
   room for up to a second copy of the live data until the GC of step 7
   frees the old objects. The report shows the store disk usage before and

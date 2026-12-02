@@ -321,6 +321,11 @@ The waits of each command are in "How long a request waits" in
   order of the registry (`parents_first`, an explicit stack, no
   recursion). A live parent gets its new hash. A parent that is not live
   keeps its old hash; the GC of the rehash frees it, so it reads as pruned.
+- RAM: the run keeps the key, the tree and the live-parent indices of each
+  live commit, not the commit itself; the rewrite reads each commit again
+  when it writes it. So the RAM is bounded by the registry cap (about
+  20 MB at most; "Memory and disk" in
+  [chunk-store.md](chunk-store.md#memory-and-disk)).
 - A commit gets a new object when its tree changed, when its key has
   another hash, or when one of its parents got a new hash.
 - `Registry::remap_targets` moves the target and the parent of each ref
