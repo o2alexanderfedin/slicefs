@@ -811,6 +811,16 @@ The runs of 2026-12-01, on a Mac with OrbStack (Docker, Linux kernel
 - CI (`crash.yml`) runs 50 rounds of each mode on a push to `main` or to a
   `ci/` branch (see "When it runs").
 
+The run after the fixes of review WR-01 (the commit rule with the links of
+`mount.log`) and WR-02 (the freeze of the actor), 2026-12-02, same host,
+base seed `f86766be31cedd42`, build `0831989` (`dirty=no`): `crash kill`,
+10 rounds, PASS, 527 s, `live=yes` in 6 of 10 rounds (`clone` 2, `commit`
+1, `pin-ref` 1, `pin-rm` 1, `snapshot` 1). Every round had `scrub=clean`
+and `ro=ok`. In the 4 rounds with an online GC (`gcs=1`), 28 acknowledged
+commits passed through the links of the log past a pruned parent
+(`linked=10`, `9`, `1` and `8`); in the other 6 rounds, `linked=0`. No
+round ended with `refs-freeze`.
+
 The soak run of 2026-11-29 on a GitHub `ubuntu-latest` runner used an older
 store format (before format 9) and no ref actor: 2 hours, 12 cycles,
 7231 s, PASS (CI run 46304713880), VmHWM 68 to 88 MiB, cap 512 MiB.
