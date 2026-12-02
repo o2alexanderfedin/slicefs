@@ -31,8 +31,9 @@
 //!    directories of each root of step 1, in the same order (the head tree
 //!    first), so each distinct tree is walked one time. A use names its
 //!    root: `live`, or the ref (its full ID in the JSON, `ref <short ID>
-//!    (<name>)` in the text). For each entry that is not a directory, the
-//!    objects
+//!    (<name>)` in the text). When the report holds [`PATH_CAP`] uses, the
+//!    trees that are left are not walked, and the list is cut. For each
+//!    entry that is not a directory, the objects
 //!    of its manifest and of its contents are tested against the bad set,
 //!    and each bad object that the entry uses gets its path. The spilled
 //!    xattr values of each inode that the walk reaches are tested too (the
@@ -150,7 +151,8 @@ pub struct ScrubReport {
     /// The recorded bad objects, sorted by object ID, then the recorded
     /// `unreadable metadata` entries (`object: null`).
     pub damaged: Vec<Damaged>,
-    /// True if a cap cut `damaged` or a `files` list.
+    /// True if a cap cut `damaged` or a `files` list, or stopped the path
+    /// pass before the last tree.
     pub damaged_truncated: bool,
 }
 
@@ -513,10 +515,16 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
     })
     .map_err(|e| format!("scrub could not run: {e}"))?;
 
-    // Step 3: the path pass of each root, only after damage.
+    // Step 3: the path pass of each root, only after damage. When the report
+    // holds all the uses that it keeps, the trees that are left are not
+    // walked (a store with many refs gives one walk for each distinct tree).
     if findings.bad_objects > 0 || walks > 0 {
         let mut seq = 0u64;
         for (i, (label, root)) in roots.iter().enumerate() {
+            if findings.recorded >= findings.caps.paths {
+                findings.truncated = true;
+                break;
+            }
             if path_pass(store_path, &cs, label, root, &mut findings, &mut seq) {
                 bad_root[i] = true;
             }
@@ -1404,6 +1412,101 @@ mod tests {
         assert_eq!(metas.len(), 1, "{report:?}");
         assert_eq!(metas[0].files, vec![incomplete("/d1/up")]);
         assert!(metas[0].detail.contains("loop"), "{}", metas[0].detail);
+    }
+
+    /// A tag on the head commit, with the name `name`, put through `meta`.
+    /// Returns its ID.
+    fn tag_head(meta: &DictMetadataStore, seed: u8, name: Option<&str>) -> metadata::registry::RefId {
+        use metadata::registry::{RefId, RefKind};
+        let id = RefId::new_v7(1_700_000_000_000, [seed; 10]);
+        let props = name.map(|n| BTreeMap::from([("name".to_owned(), n.to_owned())])).unwrap_or_default();
+        let target = meta.head_commit().unwrap();
+        meta.put_ref(RefEntry { id, kind: RefKind::Tag, target, created_at: 1_700_000_000, parent: None, props }).unwrap();
+        id
+    }
+
+    /// The store of the per-ref tests: the tree of a tag (no name) holds
+    /// `/b`, the head tree holds `/a`; both files have the same bytes, so
+    /// they share every chunk. Returns the tag and the content key.
+    fn head_and_tag_on_one_chunk(store: &Path) -> (metadata::registry::RefId, ObjectKey) {
+        let bytes = data(60, 20_000);
+        let key = commit_file(store, 1, "b", &bytes);
+        let tag = commit_with(store, 2, |meta, cs| {
+            let tag = tag_head(meta, 9, None);
+            meta.unlink(1, "b").unwrap();
+            add_file(meta, cs, 1, "a", &bytes);
+            tag
+        });
+        (tag, key)
+    }
+
+    /// OPS-01, [Cost]: with a use cap of 1, the head tree fills the cap, so
+    /// the tree of the tag is not walked: one use, `files_total` 1, and the
+    /// list is cut. With the real cap both trees are walked, and the use in
+    /// the tag tree names the tag (it has no name: no ` (<name>)` part).
+    #[test]
+    fn the_path_pass_stops_at_the_use_cap() {
+        let dir = new_store();
+        let store = dir.path();
+        let (tag, key) = head_and_tag_on_one_chunk(store);
+        let id = last_object(store, &key);
+        damage(store, &id);
+
+        let report = scrub_with(store, true, Caps { paths: 1, ..CAPS }).unwrap();
+        let d = entry_of(&report, &id);
+        assert_eq!(d.files, vec![live("/a")], "{report:?}");
+        assert_eq!(d.files_total, 1, "the tag tree is not walked: {report:?}");
+        assert!(report.damaged_truncated, "{report:?}");
+        assert_eq!(report.roots_verified, 2, "{report:?}");
+
+        let full = scrub_with(store, true, CAPS).unwrap();
+        let state = scan_store(&store.join("segments")).unwrap();
+        let (_, short) = state.registry.iter().zip(state.registry.short_prefix_lens()).find(|(e, _)| e.id == tag).unwrap();
+        let in_tag = FileUse { root: "ref", ref_id: Some(tag.to_string()), label: format!("ref {}", &tag.hex()[..short]), ..live("/b") };
+        assert_eq!(entry_of(&full, &id).files, vec![live("/a"), in_tag], "{full:?}");
+        assert!(!full.damaged_truncated, "{full:?}");
+        assert_eq!(full.corrupted_roots, 2, "{full:?}");
+        let json = serde_json::to_value(&entry_of(&full, &id).files[1]).unwrap();
+        assert_eq!(json, serde_json::json!({ "root": "ref", "version": null, "ref": tag.to_string(), "path": "/b" }));
+    }
+
+    /// A ref whose commit does not read adds no root: the commit is a bad
+    /// object, and only the head tree is read and walked.
+    #[test]
+    fn a_ref_whose_commit_does_not_read_adds_no_root() {
+        let dir = new_store();
+        let store = dir.path();
+        let (tag, _) = head_and_tag_on_one_chunk(store);
+        let state = scan_store(&store.join("segments")).unwrap();
+        let commit = state.registry.iter().find(|e| e.id == tag).unwrap().target;
+        damage(store, &to_id(&commit));
+
+        let report = scrub_with(store, true, CAPS).unwrap();
+        assert_eq!(report.roots_verified, 1, "{report:?}");
+        assert!(report.bad_objects >= 1, "{report:?}");
+        assert!(entry_of(&report, &to_id(&commit)).files.is_empty(), "{report:?}");
+        let uses: Vec<&FileUse> = report.damaged.iter().flat_map(|d| &d.files).collect();
+        assert!(uses.iter().all(|u| u.root == "live"), "{report:?}");
+    }
+
+    #[test]
+    fn a_ref_label_has_the_name_only_when_the_ref_has_one() {
+        use metadata::registry::{RefId, RefKind};
+        let mut entry = RefEntry {
+            id: RefId([0xab; 16]),
+            kind: RefKind::Pin,
+            target: ObjectKey::example(1),
+            created_at: 0,
+            parent: None,
+            props: BTreeMap::new(),
+        };
+        let label = RootLabel::of_ref(&entry, 6);
+        assert_eq!((label.root(), label.text()), ("ref", "ref ababab"));
+        entry.props.insert("name".to_owned(), "keep".to_owned());
+        let label = RootLabel::of_ref(&entry, 8);
+        assert_eq!(label.text(), "ref abababab (keep)");
+        assert_eq!(label, RootLabel::Ref { id: entry.id.to_string(), text: "ref abababab (keep)".to_owned() });
+        assert_eq!((RootLabel::Live.root(), RootLabel::Live.text()), ("live", "live"));
     }
 
     /// Scrub verifies the objects of both hashes after a change of the

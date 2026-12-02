@@ -361,6 +361,30 @@ fn a_tag_only_chunk_names_the_tag_path() {
     assert!(text.lines().any(|l| l == line), "{line:?}: {text}");
 }
 
+/// OPS-01, [Per-ref check]: a branch and a tag on the head commit have the
+/// head tree, so scrub reads and walks that tree one time. A bad chunk of
+/// a head file has one use (`live`), and one root is read.
+#[test]
+fn refs_on_one_tree_are_walked_once() {
+    let big = data(57, 256 << 10);
+    let (_dir, store) = seeded_with_big(&big);
+    let fs = open_fs(&store);
+    put_ref_on_head(&fs, RefKind::Branch, 8, Some("b2"));
+    put_ref_on_head(&fs, RefKind::Tag, 9, Some("t1"));
+    close_fs(fs);
+    damage_largest_chunk(&store, &big);
+
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    let d = &v["damaged"][0];
+    assert_eq!(d["files"], serde_json::json!([{ "root": "live", "version": null, "path": "/big.bin" }]), "{stdout}");
+    assert_eq!(d["files_total"], 1, "{stdout}");
+    assert_eq!(v["roots_verified"], 1, "{stdout}");
+    assert_eq!(v["corrupted_roots"], 1, "{stdout}");
+}
+
 /// A damaged chunk of a spilled xattr value: the text report names the
 /// file with the xattr.
 #[test]

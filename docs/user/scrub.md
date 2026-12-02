@@ -13,8 +13,16 @@ Scrub has two passes.
    commit that a GC removed is not damage: scrub reads a missing parent as
    pruned and does not report it.
 2. **The path pass.** This pass runs only when the check pass finds damage.
-   Scrub walks the directories of the live root. It prints the paths of the
-   files that use each bad object.
+   Scrub walks the directories of the tree of the live root, then of the
+   tree of each ref, in ID order. It walks each distinct tree one time: a
+   ref whose tree is the tree of the live root or of an earlier ref adds no
+   walk. It prints the paths of the files that use each bad object, and the
+   root of each path. When the report holds 10,000 uses, scrub does not walk
+   the trees that are left, and the report says that the list is cut.
+
+Before the two passes, scrub reads the root node of each distinct tree: the
+tree of the live root and the tree of each ref. The line `Roots verified`
+gives the count.
 
 Scrub opens the store for reading only. It does not change the store, and
 it does not repair damage. Its sorters can write temp files below
@@ -35,9 +43,12 @@ it does not repair damage. Its sorters can write temp files below
   37.5 MB/s (a store of 16.4 MiB with 30,000 small files). See the section
   "Scrub (#210)" of [the memory research](../research/gc-memory.md).
 - The path pass runs only after scrub finds damage. It reads every manifest
-  again, for the live root, but no chunk data. It
-  also reads the extended attributes of each file. In our tests, a scrub
-  that found damage took 2 to 3.6 times as long as a clean scrub.
+  again, for the live root and for each distinct tree of the refs, but no
+  chunk data. It also reads the extended attributes of each file. In our
+  tests, a scrub that found damage took 2 to 3.6 times as long as a clean
+  scrub. These tests had no refs.
+- A store with many refs and damage takes one walk for each distinct tree.
+  Refs on the same commit, or on commits with the same tree, add no walk.
 - The memory of the scrub does not grow with the store. In the test, the
   process used 21 MiB (30,000 files) and 28 MiB (300,000 files) of
   anonymous memory. The index of a data pack is read in windows.
@@ -99,12 +110,37 @@ Damaged objects
   live: /d00000/f5
 ```
 
+A store with one bad chunk that only the tag `v1` holds. The live root does
+not have the file `/big.bin`, the tree of the tag has it:
+
+```text
+SliceFS Scrub Report
+====================
+Roots verified   : 2
+Corrupted roots  : 1
+Status           : damaged
+Mounted          : no
+Saturated blocks : 0
+Objects verified : 37
+Bad objects      : 1
+
+Damaged objects
+---------------
+1ebf3b7fc3bf6e07c3  damaged: damaged data: object ObjectId(1e:bf3b7fc3bf6e07c3)
+  ref 018bcf (v1): /big.bin
+```
+
 Then scrub writes `slicefs scrub error: scrub found damage: N bad
 object(s), M error(s)` to stderr.
 
 Each line below a bad object is one use of it:
 
 - `live: <path>` is a file of the live root.
+- `ref <short ID> (<name>): <path>` is a file of the tree of a ref.
+  `<short ID>` is the shortest unique prefix of the ref ID, as `root list`
+  shows it. A ref with no name has no ` (<name>)` part. When the live root
+  and a ref, or two refs, have the same tree, scrub walks the tree one time:
+  the line names the live root, or else the first of the refs in ID order.
 - ` (xattr <name>)` at the end: the value of that extended attribute uses
   the object, not the file content.
 - ` (listing incomplete below here)` at the end: scrub cannot read that
@@ -120,8 +156,8 @@ With `--json`, scrub prints one JSON object to stdout.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `roots_verified` | number | The roots read: the live root |
-| `corrupted_roots` | number | The roots with at least one find |
+| `roots_verified` | number | The root nodes read with no error: the tree of the live root and each distinct tree of the refs |
+| `corrupted_roots` | number | The roots (the tree of the live root and each distinct tree of the refs) with at least one find |
 | `status` | string | `clean` or `damaged` |
 | `mounted` | bool | True if the store was mounted |
 | `errors` | list of strings | Other errors; at most 1,000 lines, then one line with the count not listed |
@@ -133,13 +169,14 @@ With `--json`, scrub prints one JSON object to stdout.
 | `damaged[].error` | string | `missing`, `damaged`, `unknown hash`, `I/O` or `unreadable metadata` |
 | `damaged[].detail` | string | The error text |
 | `damaged[].files` | list | The uses of the object (at most 10,000 in the whole report) |
-| `damaged[].files[].root` | string | `live` |
-| `damaged[].files[].version` | number or null | `null` for `live` |
+| `damaged[].files[].root` | string | `live` (the tree of the live root) or `ref` (the tree of a ref) |
+| `damaged[].files[].ref` | string | Only for `ref`: the full ref ID, as `root list --json` prints it in `id` |
+| `damaged[].files[].version` | null | Always `null` |
 | `damaged[].files[].path` | string | The path from the root directory, starting with `/` |
 | `damaged[].files[].xattr` | string | Only for an xattr value: the name of the xattr |
 | `damaged[].files[].incomplete` | bool | Only when true: the files below `path` are not listed |
 | `damaged[].files_total` | number | All uses found, also the ones not listed |
-| `damaged_truncated` | bool | True if a limit cut `damaged` or a `files` list |
+| `damaged_truncated` | bool | True if a limit cut `damaged` or a `files` list, or stopped the path pass before the last tree |
 
 When scrub finds damage or cannot run, it also writes one line
 `{"error":"<text>"}` to stderr. The line is valid JSON: quotes,
@@ -161,6 +198,13 @@ Exit status:
 1. Mount the store. For each `live:` path in the report, delete the file.
    Then copy the file back from a backup. Do not write over the file in
    place: a write to a part of the file can read the bad chunk.
+   For each `ref` path, the file is in the tree of that ref:
+   - A branch: mount it with `slicefs mount <mountpoint> --store <store>
+     --root <ref>`, then delete the file and copy it back as above.
+   - A tag or a pin: its mount is read-only, so you cannot delete the file.
+     If you do not need the state of the ref, delete the ref with
+     `slicefs root delete <store> <ref>`. See [Branches, tags and
+     pins](roots.md).
 2. Unmount the store. Run `slicefs gc <store>`.
 3. Run `slicefs scrub <store>` again.
 
