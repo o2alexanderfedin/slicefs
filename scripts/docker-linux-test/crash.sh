@@ -15,7 +15,9 @@
 #   a planned time (kill=time) or, after that time, on sight of a live
 #   request of the wanted class in ctl/ of the store (kill=sight, half of
 #   the rounds; `crash_load watch` polls every 200 microseconds for at most
-#   20 s), the stop of the actor, a scratch copy of the crashed store,
+#   20 s). Just before that kill, the freeze of the actor (SIGSTOP of its
+#   process group, freeze_actor); after the load ends, the kill of that
+#   group. Then a scratch copy of the crashed store,
 #   remount, check every process subtree with crash_load, clean unmount,
 #   the ref check (`crash_load refs-check`: the journal of the actor against
 #   root list, the commits against root log of main in the scratch copy
@@ -177,6 +179,33 @@ stop_all(){
   mountpoint -q $W/mnt && fusermount -uz $W/mnt 2>/dev/null
   return 0
 }
+# Freeze the ref actor before the kill of the daemon (review WR-02): SIGSTOP
+# of its process group, then a wait until each process of the group is
+# stopped (T) or a zombie (Z). A process in a system call stops only when
+# the call returns, so the wait is needed. Then no command of the actor
+# starts or goes on after the kill: none can find the store lock free and
+# run offline on the crashed store before the copy and the remount. The
+# driver never continues the group; it kills it after the load ends.
+# Returns 1 when a process of the group did not stop within 2 s. Only shell
+# builtins in the loop, so the kill on sight is not slowed down.
+freeze_actor(){
+  [ -n "$RP" ] || return 0
+  kill -STOP -- -$RP 2>/dev/null
+  local t f s st
+  for ((t = 0; t < 200; t++)); do
+    st=ok
+    for f in /proc/[0-9]*/stat; do
+      s=; read -r s 2>/dev/null <"$f"; [ -n "$s" ] || continue
+      # The fields after the name: state, ppid, pgrp.
+      set -- ${s##*) }
+      [ "${3:-}" = "$RP" ] || continue
+      case $1 in T | t | Z | X | x) ;; *) st=no; break ;; esac
+    done
+    [ $st = ok ] && return 0
+    sleep 0.01
+  done
+  return 1
+}
 
 # --- Setup: a fresh store, one folder per process, the empty models, the
 # header of the run log. run.t0 is the start of the run (epoch seconds): the
@@ -229,7 +258,7 @@ load_round(){
   reset_vars
   # No file of the round before may stay: keep would save it as this round's.
   rm -rf $W/crashed $W/crashed-check; rm -f $W/check.out $W/scrub.out $W/stats.out $W/gc.out $W/p*.journal $W/p*.run.out $W/p*.model.out $W/load-ended $W/round.env
-  rm -f $W/refs.journal $W/refs.out $W/refs.model.out $W/refs-check.out $W/ro.out
+  rm -f $W/refs.journal $W/refs.out $W/refs.model.out $W/refs-check.out $W/ro.out $W/freeze-failed
   pl=$(timeout 30 $T plan --base-seed $SEED --round $R --kill-max-ms $KMAX) || { RES=FAIL; WHY="plan"; return 1; }
   read -r _ rs ka km wt <<<"$pl"; RSEED=${rs#seed=}; KILL=${ka#kill_after_ms=}; KM=${km#kill=}; WANT=${wt#want=}
   N0=$(wc -l < $W/mount.log)
@@ -242,8 +271,8 @@ load_round(){
   done
   # The ref actor (kill and stop modes, not the soak): the root and pin
   # commands through the mount. setsid gives it its own process group, so
-  # kill_round can stop it and any slicefs command that it started. In the
-  # stop mode it ends with the container.
+  # kill_round can freeze and then kill it and any slicefs command that it
+  # started (freeze_actor). In the stop mode it ends with the container.
   if [ $RM != soak ]; then
     setsid $T refs --bin $B --store $W/store --seed $RSEED --round $R --journal $W/refs.journal \
       --model-in $W/refs.model --daemon-pid $MP --tag-target "$(cat $W/t0.target)" </dev/null >$W/refs.out 2>&1 & RP=$!
@@ -251,9 +280,9 @@ load_round(){
   return 0
 }
 
-# --- One round of the kill mode: the load and the ref actor, kill -9 of the
-# daemon at the planned time (or after it, on sight of a live ctl request),
-# the stop of the actor, then the check.
+# --- One round of the kill mode: the load and the ref actor, the freeze of
+# the actor and kill -9 of the daemon at the planned time (or after it, on
+# sight of a live ctl request), the kill of the actor, then the check.
 kill_round(){
   local R=$1 i c t alive seen
   load_round $R || return
@@ -264,13 +293,17 @@ kill_round(){
   done
   # Kill on sight: the server of the mount keeps <id>.running while a
   # request runs. crash_load watch prints the label of the first live
-  # request of the class WANT; the reader of the pipe kills at once. At the
-  # limit (20 s) the kill is a time kill.
+  # request of the class WANT; the reader of the pipe freezes the actor and
+  # kills at once. At the limit (20 s) the kill is a time kill.
   if [ "$KM" = sight ]; then
-    seen=$(timeout -s KILL 30 $T watch --ctl $W/store/ctl --want "$WANT" --limit-ms 20000 | { read -r l && kill -9 $MP && echo "$l"; })
+    seen=$(timeout -s KILL 30 $T watch --ctl $W/store/ctl --want "$WANT" --limit-ms 20000 \
+      | { read -r l || exit 0; freeze_actor || : >$W/freeze-failed; kill -9 $MP && echo "$l"; })
     [ -n "$seen" ] || { KM=sight-limit; log "NOTE round $R: no live $WANT request within 20 s; the kill is a time kill"; }
   fi
+  # The time kill (after a sight kill, the freeze finds the group stopped).
+  freeze_actor || : >$W/freeze-failed
   kill -9 $MP 2>/dev/null
+  [ -f $W/freeze-failed ] && { RES=HANG; WHY=refs-freeze; return; }
   for ((t = 0; t < LIM_LOAD_EXIT * 4; t++)); do
     alive=0; for ((i = 0; i < P; i++)); do kill -0 ${LP[i]} 2>/dev/null && alive=1; done
     [ $alive -eq 0 ] && break; sleep 0.25
@@ -281,19 +314,13 @@ kill_round(){
     [ $c -eq 3 ] || { RES=FAIL; WHY="load p$i exit status $c, not 3 ($(tail -1 $W/p$i.run.out))"; }
   done
   LP=()
-  # The actor sees the daemon gone before its next command and ends with
-  # status 3 (also after a Gone text); 1 is a command that failed with
-  # another text. Then the stop of its process group, so that no command of
-  # it runs offline beside the copy and the remount (Pitfall P4).
-  for ((t = 0; t < LIM_LOAD_EXIT * 4; t++)); do kill -0 $RP 2>/dev/null || break; sleep 0.25; done
-  if kill -0 $RP 2>/dev/null; then
-    kill -9 -- -$RP 2>/dev/null; wait $RP 2>/dev/null
-    [ $RES = PASS ] && { RES=HANG; WHY=refs-exit; }
-  else
-    wait $RP; c=$?
-    kill -9 -- -$RP 2>/dev/null
-    [ $c -eq 3 ] || { [ $RES = PASS ] && { RES=FAIL; WHY="refs actor exit status $c, not 3 ($(tail -1 $W/refs.journal 2>/dev/null; tail -1 $W/refs.out))"; }; }
-  fi
+  # The actor is frozen since before the kill: now the kill of its process
+  # group, never a SIGCONT (Pitfall P4, review WR-02). Its command in flight,
+  # if any, has an S record and no end. Status 137 is this kill. Any other
+  # status: the actor ended before the freeze, so the daemon was gone before
+  # the kill (status 3) or a command failed (status 1).
+  kill -9 -- -$RP 2>/dev/null; wait $RP; c=$?
+  [ $c -eq 137 ] || { [ $RES = PASS ] && { RES=FAIL; WHY="refs actor ended before the kill, status $c ($(tail -1 $W/refs.journal 2>/dev/null; tail -1 $W/refs.out))"; }; }
   RP=
   [ $RES = PASS ] || return
   # Only now, with no load process left, the lazy unmount of the dead mount.

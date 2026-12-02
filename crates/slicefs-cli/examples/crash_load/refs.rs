@@ -784,10 +784,14 @@ fn main_target(bin: &Path, store: &Path) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
-/// Runs the actor until the daemon is gone (exit 3) or a command fails
-/// (exit 3 for a `Gone` text, 1 for any other text). Before each command it
-/// checks that the daemon runs, so it does not run offline commands beside
-/// the remount (Pitfall P4).
+/// Runs the actor until the driver kills it, the daemon is gone (exit 3) or
+/// a command fails (exit 3 for a `Gone` text, 1 for any other text). In the
+/// kill mode the driver freezes the process group of the actor (SIGSTOP)
+/// before it kills the daemon, and kills the group later, so no command of
+/// the actor starts after the kill and runs offline beside the copy and the
+/// remount (Pitfall P4, review WR-02). The check of the daemon before each
+/// command alone cannot do that: a kill can come between the check and the
+/// start of the command.
 pub fn run_actor(a: &ActorArgs) -> Result<u8, String> {
     let text = std::fs::read_to_string(a.model_in).map_err(|e| format!("{}: {e}", a.model_in.display()))?;
     let mut own = parse_model(&text).map_err(|e| format!("{}: {e}", a.model_in.display()))?;
@@ -802,7 +806,8 @@ pub fn run_actor(a: &ActorArgs) -> Result<u8, String> {
             *before = main_target(a.bin, a.store);
         }
         // The check comes last, just before the command (the `root log` of
-        // a commit takes time).
+        // a commit takes time). It ends the actor when the daemon ended
+        // before the freeze of the driver (`crash.sh` `freeze_actor`).
         if !daemon_alive(a.daemon_pid) {
             return Ok(3);
         }

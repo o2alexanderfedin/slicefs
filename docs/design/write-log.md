@@ -515,16 +515,32 @@ Phase 36 (OPS-02). In the kill and the stop mode, a ref actor
   not read).
 - The model (`refs.model`): one line `<ref ID> <name> <kind> <target>` for
   each ref of the actor that the check of the last round found.
-- The daemon check: before each command the actor reads
+- The freeze before the kill (kill mode; review WR-02): just before
+  `kill -9` of the daemon, the driver sends SIGSTOP to the process group of
+  the actor (`freeze_actor` in `crash.sh`). It then waits until each
+  process of the group is stopped (`T`) or a zombie (`Z`) in
+  `/proc/<pid>/stat`, because a process in a system call stops only when
+  the call returns. A group that does not stop within 2 s ends the round
+  with `HANG step=refs-freeze`. So no command of the actor starts or goes
+  on after the kill: a command that found the store lock of the dead
+  mount free would run offline on the crashed store (an offline `root
+  commit` replays and commits the write log) before the copy and the
+  remount. The kill on sight freezes the actor too, before its kill. The
+  command in flight then has an `S` record and no end.
+- The stop before the remount (kill mode): after the load processes end,
+  the driver kills the frozen process group (SIGKILL; it never sends
+  SIGCONT, which would let the command run offline). The actor must end
+  with status 137 (that kill); an actor that ended before the freeze (the
+  daemon was gone before the kill, or a command failed) fails the round.
+  In the stop mode, the actor ends with the container. A stop round in
+  which the actor ends before the stop fails.
+- The daemon check: before each command the actor also reads
   `/proc/<pid>/stat` of the daemon. A daemon that `kill -9` ended is a
   zombie until the driver reaps it, so `kill -0` is not enough. When the
   daemon is gone, the actor stops with status 3. It also stops with status
-  3 after a `Gone` text, and with status 1 after any other error.
-- The stop before the remount (kill mode): after the load processes end,
-  the driver waits for the actor (status 3), then kills its process group.
-  So no command of the actor runs offline beside the copy and the remount.
-  In the stop mode, the actor ends with the container. A stop round in
-  which the actor ends before the stop fails.
+  3 after a `Gone` text, and with status 1 after any other error. This
+  check alone has a race: a kill between the check and the start of the
+  command lets the command run offline. The freeze closes that race.
 - The kill on sight (kill mode, `kill=sight`, half of the rounds by the
   round seed): after the kill time, `crash_load watch` reads `ctl/` of the
   store every 200 microseconds. It looks for an `<id>.running` file (a
@@ -636,10 +652,11 @@ actor name that the actor did not make.
    rounds (`kill=sight`, from the round seed), the kill comes after the
    kill time, on sight of a live request of the class `want=` (see "The
    ref actor"; at the limit of 20 s it is a time kill,
-   `kill=sight-limit`). The ref actor sees that the daemon is gone before
-   its next command and stops with status 3. Then the driver stops its
-   process group, so that no command runs offline beside the remount. In
-   the stop mode, `docker kill` stops the actor with the container.
+   `kill=sight-limit`). Just before the kill, the driver freezes the ref
+   actor (SIGSTOP of its process group, see "The ref actor"); after the
+   load ends, it kills that group. So no command of the actor runs
+   offline beside the copy and the remount. In the stop mode, `docker
+   kill` stops the actor with the container.
 3. A copy of the store as the crash left it (`crashed`), and a scratch
    copy of it for the commit rule (`crashed-check`; `root log` can write
    lock files, so `crashed` stays as the crash left it). `live=yes` when
