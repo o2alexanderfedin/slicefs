@@ -162,8 +162,10 @@ pub enum Cmd {
         #[arg(long, value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         workers: Option<usize>,
         /// The ref to mount: a branch mounts writable, a tag or a pin
-        /// read-only. A full ID, a name, or an ID prefix of at least 6 hex
-        /// digits. Default: the default branch of the store.
+        /// read-only. A temporary branch is refused: keep it as a branch
+        /// first (root set ... kind branch). A full ID, a name, or an ID
+        /// prefix of at least 6 hex digits. Default: the default branch of
+        /// the store.
         #[arg(long, value_name = "REF")]
         root: Option<String>,
         /// Mount the commit HASH (66 hex digits) through a new temporary

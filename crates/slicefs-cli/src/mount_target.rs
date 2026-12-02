@@ -84,7 +84,7 @@ impl Target {
 
 /// The ref that `--root` names, or the default branch, or (a store with no
 /// refs) the head as it is. `state` is the scan of the store; its head must
-/// exist. Only a branch is accepted in this release. A temp ref is found by
+/// exist. A branch mounts writable, a tag or a pin read-only. A temp ref is found by
 /// the selector and refused with the command that keeps it as a branch (a
 /// temp ref has an end time, so a mount of it is not defined). Writes nothing.
 pub(crate) fn resolve_target(root: Option<&str>, state: &StoreState, store: &Path) -> Result<Target, Box<dyn Error>> {
