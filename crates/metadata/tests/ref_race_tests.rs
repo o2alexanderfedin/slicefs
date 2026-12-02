@@ -295,6 +295,46 @@ fn a_state_whose_content_chunks_alone_are_gone_is_refused() {
     assert_eq!((store.registry().len(), store.registry_epoch(), segments_listing(dir.path())), (len, epoch, files));
 }
 
+/// The 36-04 crash fault: a GC frees a dead commit object one object at a
+/// time, so the commit object of A can lose its chunk and keep its top node.
+/// `root log` reads such a parent as pruned. No ref can name it: the raw-hash
+/// ref is refused, and the registry and the segments do not change. So a
+/// commit that a ref names is never freed in part (the GC marks every object
+/// of each named commit).
+#[test]
+#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
+fn a_raw_hash_ref_to_a_commit_freed_in_part_is_refused() {
+    let (dir, cs, _spec, store, a, a_root) = head_moved_off_a();
+    let parts = chunk_store::file::file_objects(&cs, to_id(&a)).unwrap();
+    assert_eq!(parts.len(), 2, "the commit object is one node and one chunk: {parts:?}");
+    let mut io = NodeReader(Arc::clone(&cs));
+    let (tree, roots, content) = (
+        tree_nodes(&mut io, &a_root).unwrap(),
+        referenced_roots(&mut io, &a_root).unwrap(),
+        content_keys(&mut io, &a_root).unwrap(),
+    );
+    // A GC that spares the whole state of A and the top node of its commit
+    // object, but not the chunk of the commit object.
+    gc_sparing(&cs, &store, || {
+        cs.read(&parts[0]).unwrap();
+        for k in &tree {
+            cs.read(&to_id(k)).unwrap();
+        }
+        for k in roots.iter().chain(&content) {
+            touch_value(&cs, k);
+        }
+    });
+    assert!(cs.contains(&to_id(&a)), "the top node of the commit object stays");
+    assert!(!cs.contains(&parts[1]), "the chunk of the commit object is gone");
+    assert!(read_commit(&mut NodeReader(Arc::clone(&cs)), &a).is_err());
+
+    let (len, epoch, files) = (store.registry().len(), store.registry_epoch(), segments_listing(dir.path()));
+    let err = store.put_ref(tag_entry(a, 7)).unwrap_err();
+    assert!(matches!(err, RefChangeError::NotACommit { .. }), "{err:?}");
+    assert!(err.to_string().contains("(t7)"), "{err}");
+    assert_eq!((store.registry().len(), store.registry_epoch(), segments_listing(dir.path())), (len, epoch, files));
+}
+
 #[test]
 fn not_a_commit_names_the_ref() {
     let (_dir, _cs, _spec, store) = bulk_loaded(10);

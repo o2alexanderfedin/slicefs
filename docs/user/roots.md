@@ -825,21 +825,31 @@ gone:
 (pruned) 43d7d5683da4
 ```
 
-An object that is in the store and does not read is not `(pruned)`. It is
-an error. The command asks the store if the parent is there before it reads
-the parent. For a parent that is there and does not read, it stops with exit
-code 1 and this message:
+A commit object is more than one object in the store: a top object (its
+hash) and the chunk that holds its bytes. A GC frees these objects one at a
+time, so it can free the chunk of a parent and keep its top object for a
+later GC. Such a parent is also gone: the command prints `(pruned)` for it.
+
+A parent whose objects are all in the store but do not read (damaged data,
+an unknown hash, a read error, bytes that are not a commit) is not
+`(pruned)`. It is an error. The command stops with exit code 1 and this
+message:
 
 ```
 commit <66 hex digits> is in the store but does not read: <reason>
 ```
 
-If the target commit of the ref is not in the store, the command stops with
-exit code 1 and this message:
+The target commit of the ref is not a weak link: a GC keeps all of its
+objects. If it is not in the store, the command stops with exit code 1 and
+this message:
 
 ```
 the target commit <66 hex digits> is not in the store; run slicefs scrub
 ```
+
+If its top object is in the store but it does not read (also when one of its
+objects is missing), the command stops with exit code 1 and the message
+`commit <66 hex digits> is in the store but does not read: <reason>`.
 
 The other errors are the errors of the `<ref>` argument (see above). A line
 that the command already printed stays on stdout when an error stops the

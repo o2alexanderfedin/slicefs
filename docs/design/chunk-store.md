@@ -1456,6 +1456,18 @@ every node and of every file content. A commit's parents are not followed: a
 parent that no ref reaches is freed, and a later read of it is "pruned", not
 damage.
 
+The sweep frees dead objects one at a time, not dead values. A value (a file
+content, a metadata node, a commit object) is a manifest node and the chunks
+it names, and these are separate objects. The punch rule below can remove
+one object of a dead value and keep another: a dead chunk whose record
+overlaps a punched block goes, and the dead manifest node next to it stays
+when it holds no whole block of the gap. So a parent commit that no ref holds
+can be freed in part: its key (the manifest node) is still in the store, and
+its chunk is not. A reader of a parent must take "an object of the value is
+not in the store" as pruned, not only "the key is not in the store" (`root
+log` does, see `walk_log`). A value that a root reaches is marked whole (each
+manifest node and each chunk it names), so it is never freed in part.
+
 `gc_begin` seals the active pack, so every object so far is in a sealed
 pack. Sweep (`gc_finish`), for each sealed pack up to that point:
 

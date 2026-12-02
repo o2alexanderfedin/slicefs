@@ -448,7 +448,7 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
     let mut gc_roots = state.gc_roots_lenient(&mut io, |entry, e| unreadable.push((entry.id, entry.target, e)));
     for (id, target, e) in unreadable {
         match e {
-            metadata::commit::CommitError::Missing { .. } => {
+            metadata::commit::CommitError::Missing { .. } | metadata::commit::CommitError::Unreadable { .. } => {
                 if !gc_roots.file_roots.contains(&target) {
                     gc_roots.file_roots.push(target);
                 }

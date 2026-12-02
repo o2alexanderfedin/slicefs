@@ -1058,18 +1058,23 @@ fn run_delete(store: &Path, sel: &str, force: bool, gc: bool, json: bool) -> Res
 enum LogItem {
     /// A commit that was read.
     Commit(ObjectKey, Commit),
-    /// A parent that is not in the store: the end of the chain.
+    /// A parent that is gone, in whole or in part: the end of the chain.
     Pruned(ObjectKey),
 }
 
 /// Walk the first-parent chain from `start`, newest first, and hand each step
 /// to `emit`. Parents are weak links: a GC frees a parent that no ref holds,
-/// so a parent that is not in the store is the normal end of a chain
-/// (`Pruned`). `read_commit` calls every chunk store error "missing", so
-/// `contains` is asked first: a key that is in the store and does not read is
-/// an error, never `Pruned`. A start that is not in the store is an error.
-/// Only the key of the next step is kept: no visited set (a content-addressed
-/// chain cannot cycle) and no list of commits.
+/// so a parent that is gone is the normal end of a chain (`Pruned`). The GC
+/// frees the objects of a dead value one by one, so a parent can also be gone
+/// in part: its top node is in the store, and the chunk that the node names
+/// is not (`CommitError::Missing`). That is `Pruned` too. A parent whose
+/// objects are there and do not read (damaged data, an unknown hash, an I/O
+/// error, bytes that are not a commit) is an error, never `Pruned`.
+///
+/// The start is the target of a ref, which the GC keeps whole: a start that
+/// is not in the store (`contains` says so) or that does not read, also in
+/// part, is an error. Only the key of the next step is kept: no visited set
+/// (a content-addressed chain cannot cycle) and no list of commits.
 fn walk_log(
     start: ObjectKey,
     contains: impl Fn(&ObjectKey) -> bool,
@@ -1085,7 +1090,11 @@ fn walk_log(
             }
             return emit(LogItem::Pruned(key));
         }
-        let commit = read(&key).map_err(|e| format!("commit {} is in the store but does not read: {e}", key.to_hex()))?;
+        let commit = match read(&key) {
+            Ok(c) => c,
+            Err(CommitError::Missing { .. }) if !first => return emit(LogItem::Pruned(key)),
+            Err(e) => return Err(format!("commit {} is in the store but does not read: {e}", key.to_hex()).into()),
+        };
         let next = commit.parents.first().copied();
         emit(LogItem::Commit(key, commit))?;
         match next {
@@ -1534,22 +1543,33 @@ pub(crate) mod tests {
     }
 
     /// A fake store for `walk_log`: the commits it holds, the keys that are
-    /// present but do not read.
+    /// present but do not read (damage), and the keys whose top node is
+    /// present but whose chunk is not (freed in part).
     struct Fake {
         commits: std::collections::HashMap<ObjectKey, Commit>,
         unreadable: Vec<ObjectKey>,
+        partial: Vec<ObjectKey>,
     }
 
     impl Fake {
+        fn contains(&self, k: &ObjectKey) -> bool {
+            self.commits.contains_key(k) || self.unreadable.contains(k) || self.partial.contains(k)
+        }
+
+        fn read(&self, k: &ObjectKey) -> Result<Commit, CommitError> {
+            match self.commits.get(k) {
+                Some(c) => Ok(c.clone()),
+                None if self.partial.contains(k) => Err(CommitError::Missing { key: *k, reason: "no chunk".to_owned() }),
+                None => Err(CommitError::Unreadable { key: *k, reason: "damaged".to_owned() }),
+            }
+        }
+
         fn walk(&self, start: ObjectKey) -> (Vec<LogItem>, Result<(), String>) {
             let mut items = Vec::new();
             let r = walk_log(
                 start,
-                |k| self.commits.contains_key(k) || self.unreadable.contains(k),
-                |k| match self.commits.get(k) {
-                    Some(c) => Ok(c.clone()),
-                    None => Err(CommitError::Missing { key: *k, reason: "damaged".to_owned() }),
-                },
+                |k| self.contains(k),
+                |k| self.read(k),
                 |item| {
                     items.push(item);
                     Ok(())
@@ -1565,19 +1585,12 @@ pub(crate) mod tests {
     #[test]
     fn json_log_is_whole_after_an_error() {
         let (a, b, d) = (ObjectKey::example(1), ObjectKey::example(2), ObjectKey::example(4));
-        let mut fake = Fake { commits: Default::default(), unreadable: vec![b] };
+        let mut fake = Fake { commits: Default::default(), unreadable: vec![b], partial: Vec::new() };
         fake.commits.insert(a, commit_of(&[b], 3));
         let id = RefId::new_v7(1_000, [5; 10]);
         let log = |fake: &Fake, start: ObjectKey, json: bool| {
             let mut out = Vec::new();
-            let r = write_log(
-                &mut out,
-                id,
-                start,
-                |k| fake.commits.contains_key(k) || fake.unreadable.contains(k),
-                |k| fake.commits.get(k).cloned().ok_or_else(|| CommitError::Missing { key: *k, reason: "damaged".to_owned() }),
-                json,
-            );
+            let r = write_log(&mut out, id, start, |k| fake.contains(k), |k| fake.read(k), json);
             (String::from_utf8(out).unwrap(), r.map_err(|e| e.to_string()))
         };
 
@@ -1626,7 +1639,7 @@ pub(crate) mod tests {
     #[test]
     fn walk_log_tells_pruned_from_unreadable() {
         let (a, b, c, d) = (ObjectKey::example(1), ObjectKey::example(2), ObjectKey::example(3), ObjectKey::example(4));
-        let mut fake = Fake { commits: Default::default(), unreadable: Vec::new() };
+        let mut fake = Fake { commits: Default::default(), unreadable: Vec::new(), partial: Vec::new() };
         fake.commits.insert(a, commit_of(&[b], 3));
         fake.commits.insert(b, commit_of(&[c], 2));
         fake.commits.insert(c, commit_of(&[], 1));
@@ -1649,6 +1662,18 @@ pub(crate) mod tests {
         assert!(e.contains(&b.to_hex()) && e.contains("does not read"), "{e}");
         assert_eq!(shown(&items), vec![('c', a)], "no Pruned for a damaged parent");
 
+        // A GC freed B in part (its top node stays, its chunk is gone): A,
+        // then Pruned(B). As a start (a ref target), that is an error.
+        fake.unreadable.clear();
+        fake.partial.push(b);
+        let (items, r) = fake.walk(a);
+        assert_eq!(r, Ok(()));
+        assert_eq!(shown(&items), vec![('c', a), ('p', b)]);
+        let (items, r) = fake.walk(b);
+        let e = r.expect_err("a target freed in part is an error");
+        assert!(e.contains(&b.to_hex()) && e.contains("does not read"), "{e}");
+        assert!(items.is_empty());
+
         // A start that is absent is an error with no output.
         let (items, r) = fake.walk(d);
         let e = r.expect_err("an absent start is an error");
@@ -1656,13 +1681,108 @@ pub(crate) mod tests {
         assert!(items.is_empty());
 
         // Two parents: only the first is followed.
-        let mut fake = Fake { commits: Default::default(), unreadable: Vec::new() };
+        let mut fake = Fake { commits: Default::default(), unreadable: Vec::new(), partial: Vec::new() };
         fake.commits.insert(a, commit_of(&[b, d], 3));
         fake.commits.insert(b, commit_of(&[], 2));
         fake.commits.insert(d, commit_of(&[], 1));
         let (items, r) = fake.walk(a);
         assert_eq!(r, Ok(()));
         assert_eq!(shown(&items), vec![('c', a), ('c', b)]);
+    }
+
+    /// Bytes that do not compress and do not repeat (a filler of a pack).
+    fn noise(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    /// The 36-04 crash fault. A commit object is two store objects: a chunk
+    /// with the commit bytes and the manifest node that names it (its key).
+    /// A GC frees the dead objects of a mostly live pack one by one: it
+    /// punches the whole blocks between kept records, and a dead record that
+    /// holds no such block stays. So a GC can free the chunk of an unnamed
+    /// parent and keep its manifest node. That parent is pruned (CMT-03), not
+    /// damaged: `root log` must end the chain there. A named commit is marked
+    /// whole, so it reads.
+    ///
+    /// The layout of the one pack (14-byte header; a record is a 42-byte head,
+    /// the data and a 4-byte CRC): a live value to 4096, a dead filler to 8
+    /// bytes before 8192, the parent's chunk across 8192, its manifest node,
+    /// the child commit (named), a live value. The GC punches [4096, 8192):
+    /// the filler and the parent's chunk go, the parent's node stays.
+    #[test]
+    fn a_parent_that_a_gc_freed_in_part_is_pruned() {
+        use chunk_store::{mem::MemIo, ChunkStore, Options};
+        use metadata::commit::write_commit;
+        use metadata::gc::GcRoots;
+        use metadata::store_io::{put_value, NodeWriter};
+
+        const HEAD: usize = 14;
+        const REC: usize = 42 + 4;
+        const NODE_REC: usize = REC + 9 + 41;
+        const BLOCK: usize = 4096;
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = Options {
+            pack_limit: 64 << 10,
+            zstd_level: 0,
+            index_background_merge: false,
+            index_idle_merge_after: None,
+            gc_tmp_dir: Some(tmp.path().join("gc-tmp")),
+            ..Options::default()
+        };
+        let cs = Arc::new(ChunkStore::open_with(Arc::new(MemIo::new()), opts).unwrap());
+        let live1 = put_value(&cs, &noise(BLOCK - HEAD - REC - NODE_REC, 1)).unwrap();
+        cs.put(&noise(BLOCK - REC - 8, 2)).unwrap();
+        let mut w = NodeWriter::new(Arc::clone(&cs));
+        let parent = write_commit(&mut w, &commit_of(&[], 1));
+        let child = write_commit(&mut w, &commit_of(&[parent], 2));
+        w.result().unwrap();
+        let live2 = put_value(&cs, &noise(2000, 3)).unwrap();
+        let parts = chunk_store::file::file_objects(&cs, to_id(&parent)).unwrap();
+        assert_eq!(parts.len(), 2, "the parent is one node and one chunk: {parts:?}");
+        let parent_chunk = parts[1];
+
+        // The offline GC (`slicefs gc`): the child is the only named commit
+        // (a file root, as `Registry::gc_roots` gives it).
+        let roots = GcRoots { meta_roots: Vec::new(), file_roots: vec![child, live1, live2] };
+        let st = crate::gc::gc_on_open_store(&cs, &roots, false).unwrap();
+        assert_eq!((st.packs_punched, st.packs_compacted, st.packs_deleted), (1, 0, 0), "{st:?}");
+        assert!(cs.contains(&to_id(&parent)), "the parent's manifest node stays");
+        assert!(!cs.contains(&parent_chunk), "the parent's chunk is gone");
+        let mut reader = NodeReader(Arc::clone(&cs));
+        assert_eq!(read_commit(&mut reader, &child).unwrap(), commit_of(&[parent], 2), "the named commit reads whole");
+
+        let id = RefId::new_v7(1_000, [5; 10]);
+        let log = |start: ObjectKey, json: bool| {
+            let mut out = Vec::new();
+            let mut reader = NodeReader(Arc::clone(&cs));
+            let r = write_log(&mut out, id, start, |k| cs.contains(&to_id(k)), |k| read_commit(&mut reader, k), json);
+            (String::from_utf8(out).unwrap(), r.map_err(|e| e.to_string()))
+        };
+        let (text, r) = log(child, false);
+        assert_eq!(r, Ok(()), "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].starts_with(&short_hash(&child)), "{text}");
+        assert_eq!(lines[1], format!("(pruned) {}", short_hash(&parent)));
+        let (text, r) = log(child, true);
+        assert_eq!(r, Ok(()), "{text}");
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["pruned"], parent.to_hex(), "{v}");
+        assert!(v.get("error").is_none(), "{v}");
+
+        // A ref target is not a weak link: a target freed in part is an error.
+        let (text, r) = log(parent, false);
+        let e = r.expect_err("a target freed in part is an error");
+        assert!(e.contains(&parent.to_hex()) && e.contains("does not read"), "{e}");
+        assert!(text.is_empty(), "{text}");
     }
 
     fn io_err(kind: io::ErrorKind) -> SegmentError {
