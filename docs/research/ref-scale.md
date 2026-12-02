@@ -119,6 +119,13 @@ chunks has more chunks to check, and pays more for that part. The number is one
 run on one host, and it is a cost of the walk of one commit. It is paid once for
 each `pin add <hash>`.
 
+A second run after the change of review IN-06 (the chunk check gives an
+index read error as an I/O error) took 9812.6 and 9877.3 ms (head: 21.0 and
+21.2 ms). The host was busy then (load average about 30), and `bulk_store`
+took 3.46 s, not 2.48 s. The two numbers are higher by about the same ratio,
+so the change did not make the verify slower in a way that this run can
+show. The table above keeps the number from the quiet host.
+
 ## Registry size and commit time
 
 - The checkpoint grows by about 75 to 80 bytes for each ref that has one
@@ -156,10 +163,18 @@ each `pin add <hash>`.
   extra ref walks again the leaves under the level-1 nodes that its changes
   reach. Past the whole cap the cost grows toward one walk per ref. This is
   not measured here: the measured state has 30,290 objects. The temp-space
-  check of the mark follows this: when the largest root has more than about
-  4.2M sorter keys (64 keys per leaf, so more leaves than the set holds; a
-  store of about 2M files), it counts one level-1 subtree (131,072 keys) for
-  each extra root, not 4,096.
+  check of the mark follows this. All roots of one mark share the leaf
+  quota. The check counts the leaves of the largest root (its sorter keys
+  divided by 64) and 3 new leaves for each other root. The marked objects of
+  the run above grow by about 11 for each extra root (30,296 at 1 ref,
+  140,317 at 10,000 refs): about one leaf and two internal nodes in each of
+  three maps, plus the new value. The extra roots that fit in the quota count
+  4,096 sorter keys each. The other roots count one level-1 subtree (131,072
+  keys) each. When the largest root alone has more than about 4.2M sorter
+  keys (a store of about 2M files), every extra root counts 131,072 keys. At
+  2.1M keys (this state), 10,908 extra roots fit, so the 10,000 refs above
+  count 4,096 keys each. The value 3 has no slack: with 4, some of these
+  10,000 refs would count 131,072 keys, and the check could refuse the GC.
 
 ## Platform
 

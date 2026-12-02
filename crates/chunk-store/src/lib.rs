@@ -3480,10 +3480,18 @@ impl ChunkStore {
         })
     }
 
-    /// True if the store has `id` (false also if the index cannot be read).
-    /// A point-in-time answer: the lookup runs outside the store lock.
+    /// True if the store has `id` (false also if the index cannot be read;
+    /// [`ChunkStore::try_contains`] tells that case apart). A point-in-time
+    /// answer: the lookup runs outside the store lock.
     pub fn contains(&self, id: &ObjectId) -> bool {
-        matches!(self.index.get(id), Ok(Some(_)))
+        matches!(self.try_contains(id), Ok(true))
+    }
+
+    /// True if the store has `id`; an index read error is an error (an I/O
+    /// error stays `Error::Io`), not "not in the store". A point-in-time
+    /// answer, as [`ChunkStore::contains`].
+    pub fn try_contains(&self, id: &ObjectId) -> Result<bool> {
+        Ok(self.index.get(id)?.is_some())
     }
 
     /// Stored (possibly compressed) payload length of `id` (`None` also if

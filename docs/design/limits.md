@@ -108,9 +108,12 @@ The design is in [registry.md](registry.md).
   the time is the tree walk): the mark takes 3.95 s with 1 root,
   4.03 s with 100 roots and 11.24 s with 10,000 roots, which is less than
   1 ms for each extra root. The leaves fit in the set only up to about
-  2,000,000 files. Past that, each extra ref reads again the leaves under the
-  level-1 nodes that its changes reach, and the temp-space check of the mark
-  counts about 131,072 sorter keys for each extra ref (4,096 below that size).
+  2,000,000 files, and all refs of one mark share that leaf quota. Past it,
+  an extra ref reads again the leaves under the level-1 nodes that its
+  changes reach. The temp-space check of the mark counts the leaves of the
+  largest ref and about 3 new leaves for each other ref. The refs that fit
+  in the quota count 4,096 sorter keys each, and the other refs count about
+  131,072 each. At 1,000,000 files, 10,908 extra refs fit.
   Past the caps of the set, the cost grows toward one walk per ref. Scrub
   does not skip nodes.
 - A GC copies the registry once for each part, inside the gate hold of its

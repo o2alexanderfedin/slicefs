@@ -448,8 +448,9 @@ pub enum RefChangeError {
     /// The commit of a raw-hash target is not whole: an object of its state
     /// (a tree node, a manifest, a content object or a chunk) is missing or
     /// damaged. A ref to it would point at lost data. Nothing changes
-    /// (protocol C step 3, phase 32). A read I/O error or a store wait
-    /// timeout during the verify is `Store` instead (review IN-06).
+    /// (protocol C step 3, phase 32). A read I/O error, a store wait
+    /// timeout or an index read error of a chunk check during the verify is
+    /// `Store` instead (review IN-06).
     #[error(
         "registry change refused: ref {id}{name}: target {target} is not whole in the store: {reason}",
         name = name_suffix(name),
