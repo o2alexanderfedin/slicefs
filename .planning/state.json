@@ -26,7 +26,7 @@
     {
       "number": "35",
       "name": "Root commit and live operations",
-      "status": "in_progress"
+      "status": "complete"
     },
     {
       "number": "36",
@@ -36,8 +36,8 @@
   ],
   "next": {
     "command": "/gsd-progress --next",
-    "label": "Advance to the next step (verify)",
-    "reason": "Phase 5 of 6 · 67% · ready to verify"
+    "label": "Advance to the next step (plan phase 36)",
+    "reason": "Phase 6 of 6 — needs a plan"
   },
-  "updated_at": "2026-12-01T20:46:00.790Z"
+  "updated_at": "2026-12-02T00:17:15.132Z"
 }

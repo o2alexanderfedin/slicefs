@@ -2,21 +2,21 @@
 gsd_state_version: "1.0"
 milestone: v2.4
 milestone_name: Commits and refs
-current_phase: 35
-current_phase_name: Root commit and live operations
-current_plan: 8
-status: verifying
-stopped_at: Completed 35-08-PLAN.md
-last_updated: "2026-12-01T20:46:14.199Z"
+current_phase: 36
+current_phase_name: Rehash, crash tests and docs
+current_plan: Not started
+status: planning
+stopped_at: Phase 35 complete, ready to plan Phase 36
+last_updated: "2026-12-02T00:17:15.078Z"
 last_activity: 2026-12-01
-last_activity_desc: Phase 34 complete, transitioned to Phase 35
-state_head: b5b939b6c8ab70c5af07724ddf4440de39f19841
+last_activity_desc: Phase 35 complete, transitioned to Phase 36
+state_head: 4f60e1ad54a46d49efbe9a61d2ed79df57ab8300
 progress:
   total_phases: 6
-  completed_phases: 4
+  completed_phases: 5
   total_plans: 42
   completed_plans: 42
-  percent: 67
+  percent: 83
 ---
 
 # Project State
@@ -30,13 +30,13 @@ See: .planning/PROJECT.md (updated 2026-11-29)
 
 ## Current Position
 
-Phase: 35 of 36 (Root commit and live operations)
-Current Plan: 8
+Phase: 36 of 36 (Rehash, crash tests and docs)
+Current Plan: Not started
 Total Plans in Phase: 8
-Status: Phase complete — ready for verification
-Last activity: 2026-12-01 — Phase 34 complete, transitioned to Phase 35
+Status: Ready to plan
+Last activity: 2026-12-01 — Phase 35 complete, transitioned to Phase 36
 
-Progress: [███████░░░] 67% (0 of 6 phases)
+Progress: [████████░░] 83% (0 of 6 phases)
 
 ## Performance Metrics
 
@@ -201,7 +201,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-01T20:46:13.221Z
-Stopped at: Completed 35-08-PLAN.md
+Stopped at: Phase 35 complete, ready to plan Phase 36
 Resume file: None
 
 ## Operator Next Steps
