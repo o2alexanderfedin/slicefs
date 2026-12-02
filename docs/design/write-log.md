@@ -291,10 +291,12 @@ The write-behind bounds the unsynced bytes of a segment
 - The promise of each `--wal` mode does not change: a record can be
   durable earlier, never later.
 
-With the write-behind and the same 40 MB/s limit, on a quiet host, the
-most dirty and writeback bytes were 48 MiB (1047 before), the slowest write 1.1 s (26.5 s
-before), and no store wait and no log wait ended in an error. On a fast disk
-the 4 x 2048 MiB run was not slower.
+With a first form of the write-behind (the relog paced too, a 10 s wait)
+and the same 40 MB/s limit, on a quiet host, the most dirty and writeback
+bytes were 48 MiB (1047 before), the slowest write 1.1 s (26.5 s before),
+and no store wait and no log wait ended in an error. On a fast disk the
+4 x 2048 MiB run with that form was not slower. The numbers below are of
+the final form.
 
 The cost: every byte of the log now reaches the disk. Before, a segment
 that a commit deleted before the kernel wrote it back cost no disk write.

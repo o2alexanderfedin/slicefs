@@ -195,8 +195,10 @@ object damages. See [Check a store with scrub](scrub.md).
   disk that stops), a write, a
   `flush` (`close`) and an `fsync` wait and try again for up to 60 s. Then
   they fail with `EIO`. On Linux the write log syncs in the background
-  every 8 MiB and keeps at most about 24 MiB unsynced, so a sync waits for
-  at most that much of it, and writers wait at the speed of the disk. With
+  every 8 MiB and keeps at most about 24 MiB unsynced (plus, after each
+  commit, the bytes that the commit logs again: at most the dirty budget),
+  so a sync waits for at most that much of it, and writers wait at the
+  speed of the disk. With
   a disk limited to 40 MB/s and 4 writers, no store wait ended in a busy
   error; a slower disk can still make the store busy (see "Write-behind" in
   [docs/design/write-log.md](../design/write-log.md)). On macOS the write
