@@ -137,7 +137,7 @@ enum Cmd {
         /// The name of the setup tag.
         #[arg(long)]
         tag_name: String,
-        /// The first target of the setup tag (64 hex).
+        /// The first target of the setup tag (its hex as `root list` prints it).
         #[arg(long)]
         tag_target: String,
     },

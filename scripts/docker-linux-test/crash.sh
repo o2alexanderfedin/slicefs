@@ -193,7 +193,7 @@ setup(){
   for ((i = 0; i < P; i++)); do timeout 30 $T init --model-out $W/p$i.model || die "init p$i"; done
   # The setup tag and its first target; the ref check of each round wants it.
   timeout 60 $B --json root clone $W/store main --kind tag --name t0 2>>$W/seed.out | jq -r .target > $W/t0.target
-  grep -qE '^[0-9a-f]{64}$' $W/t0.target || die "the tag $TAG ($(tail -1 $W/seed.out))"
+  grep -qE '^[0-9a-f]+$' $W/t0.target || die "the tag $TAG ($(tail -1 $W/seed.out))"
   : > $W/refs.model
 
   if [ $RM = soak ]; then
