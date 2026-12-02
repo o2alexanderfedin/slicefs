@@ -1,8 +1,8 @@
 ---
 phase: 35-root-commit-and-live-operations
 verified: 2026-12-01T23:39:11Z
-status: gaps_found
-score: 45/47 must-haves verified (4/4 roadmap success criteria; 41/43 plan truths)
+status: human_needed
+score: 47/47 must-haves verified after the gap closure (4/4 roadmap success criteria; 43/43 plan truths)
 covered_files:
   - ".planning/phases/35-root-commit-and-live-operations/35-01-PLAN.md"
   - ".planning/phases/35-root-commit-and-live-operations/35-01-SUMMARY.md"
@@ -252,3 +252,12 @@ the error of a refused tag.
 
 _Verified: 2026-12-01T23:39:11Z_
 _Verifier: Claude (gsd-verifier)_
+
+## Gap closure (2026-12-01)
+
+Both doc gaps are closed in the commit that follows this report:
+
+1. `docs/design/limits.md` now says that `slicefs root` and `slicefs pin` make and remove refs offline or through the mount of the store (the `ctl/` spool).
+2. `docs/user/roots.md` and the comment on the online `root commit` in `crates/slicefs-cli/src/ctl.rs` now say: a refusal in steps 1 to 4 comes before any write; a refusal of the `--snapshot` tag in step 7 comes after the commit of step 6, the commit stays, and the error has no commit hash (`slicefs root log` shows it).
+
+The status is `human_needed` for the two fixes that the review-fix report asks a human to check: WR-01 (the stop of the request thread) and WR-02 (the head lock in the lock order).

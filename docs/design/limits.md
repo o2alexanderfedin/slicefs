@@ -74,7 +74,8 @@ held whole in RAM.
 - A store has one live root. One mount at a time can use a store.
 - A tag is a ref to a commit. A commit names its tree root, and trees
   share nodes with each other until they change. `slicefs root` and
-  `slicefs pin` make and remove refs offline. `slicefs mount --root <ref>`
+  `slicefs pin` make and remove refs, offline or through the mount of the
+  store (the `ctl/` spool). `slicefs mount --root <ref>`
   mounts a branch writable, and a tag or a pin read-only.
 - **Limit to note:** the ref registry is held whole in RAM
   (`Registry` in `crates/metadata/src/registry.rs`). It is stored as one

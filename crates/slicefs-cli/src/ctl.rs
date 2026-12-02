@@ -416,8 +416,10 @@ pub(crate) fn read_only_refusal(fs: &SliceFsFilesystem, store: &Path) -> Box<dyn
     .into()
 }
 
-/// `root commit` on the mount (ROOT-06, CONTEXT [Online commit]). Every
-/// refusal comes before any write:
+/// `root commit` on the mount (ROOT-06, CONTEXT [Online commit]). A
+/// refusal in steps 1 to 4 comes before any write. A refusal of the tag in
+/// step 7 (registry limits, a write-log error) comes after the commit of
+/// step 6; that commit stays, and the error has no commit hash:
 ///
 /// 1. the length of `message` and the name rules of `name`, again (the
 ///    server trusts no client);
