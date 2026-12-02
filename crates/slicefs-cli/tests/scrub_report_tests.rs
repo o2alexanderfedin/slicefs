@@ -278,6 +278,45 @@ fn a_pruned_parent_gives_no_scrub_finding() {
     assert_eq!(v["damaged"], serde_json::json!([]), "{stdout}");
 }
 
+/// Phase 36 review WR-03: a parent that a ref names is kept whole by every
+/// GC, so if it is gone, that is damage. `root log` of main must fail on it,
+/// not end the chain with `(pruned)`; scrub reports it too. The damage here:
+/// a GC whose roots leave out the tag on the parent (a GC bug).
+#[test]
+fn root_log_fails_on_a_parent_that_a_ref_names_and_that_is_gone() {
+    let (_dir, store) = seeded_with_big(&data(54, 64 << 10));
+    let fs = open_fs(&store);
+    write_file(&fs, "one.txt", b"first change");
+    let parent = fs.meta().commit_head().unwrap();
+    put_ref_on_head(&fs, RefKind::Tag, 9, Some("t"));
+    write_file(&fs, "two.txt", b"second change");
+    let head = fs.meta().commit_head().unwrap();
+    assert_ne!(head, parent);
+    close_fs(fs);
+    let log = |store: &Path| slicefs(&["root".as_ref(), "log".as_ref(), store.as_os_str(), "main".as_ref()]);
+    let out = log(&store);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // The damage: a GC with the head only as its roots frees the parent.
+    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let root = state.head.as_ref().unwrap().root;
+    let cs = content::open(&store).unwrap();
+    let roots = metadata::gc::GcRoots { meta_roots: vec![root], file_roots: vec![head] };
+    slicefs_cli::gc::gc_on_open_store(&cs, &roots, true).unwrap();
+    assert!(get_value(&cs, &parent).is_err(), "the GC freed the parent");
+    cs.close().unwrap();
+    drop(cs);
+
+    let out = log(&store);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(!stdout.contains("(pruned)"), "{stdout}");
+    assert_eq!(stdout.lines().count(), 1, "the head commit is printed: {stdout}");
+    assert!(stderr.contains(&parent.to_hex()), "{stderr}");
+    assert_eq!(scrub(&store, true).status.code(), Some(1), "scrub reports the lost target of the tag");
+}
+
 /// A ref of `kind` on the head commit of `fs`, with the name `name`.
 /// Returns its ID.
 fn put_ref_on_head(fs: &SliceFsFilesystem, kind: RefKind, seed: u8, name: Option<&str>) -> RefId {

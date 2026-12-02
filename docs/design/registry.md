@@ -47,7 +47,11 @@ not in the store, and `CommitError::Unreadable` when the objects are there
 and do not read. `root log` (`walk_log` in `roots.rs`) reads a `Missing`
 parent as `(pruned)`, also when only its chunk is gone. A parent whose
 objects are there and do not read is an error. The start of the chain (the
-target of a ref) must read whole.
+target of a ref) must read whole. So must a parent that is live: the target
+of a ref or the head commit (review WR-03). Every GC marks these whole, so
+a live parent that is gone, in whole or in part, is damage and an error.
+`run_log` gives `walk_log` the set of live commits (at most `MAX_REFS` + 1
+keys).
 
 ## Refs
 
