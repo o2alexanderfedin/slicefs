@@ -1,4 +1,4 @@
-crash-host: mode=kill seed=3604000000000001 out=/Users/alexanderfedin/projects/slicefs/.claude/worktrees/agent-a8a9fabe5345cdd8b/target/crash-out container=slicefs-crash-3604000000000001-kill
+crash-host: mode=kill seed=3604000000000001 out=<worktree>/target/crash-out container=slicefs-crash-3604000000000001-kill
 crash-test mode=kill base_seed=3604000000000001 rounds=1 only=3 procs=4 rate_kib=1024 kill_ms=3000-75000 plant=- build=release rev=47630d788908ebebf9bdbb555b6fc8f158f16522 code=0e34dcb5a199a15b500e624e8e29e859675ddad3 dirty=no
 env kernel=7.2.12-orbstack-00394-gbecdd6130068 cpus=32 workers=8(default) commit_interval=default gc_interval=default
 format: slicefs-store 9 (store header with feature flags, commits and refs)
