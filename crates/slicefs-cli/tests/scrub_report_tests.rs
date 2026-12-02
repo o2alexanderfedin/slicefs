@@ -278,23 +278,23 @@ fn a_pruned_parent_gives_no_scrub_finding() {
     assert_eq!(v["damaged"], serde_json::json!([]), "{stdout}");
 }
 
-/// GC-01: scrub takes its roots from `gc_roots`, so a tree that only a tag
-/// reaches is verified: a damaged chunk of a file that only the tag still
-/// holds is found.
-#[test]
-fn a_tag_only_chunk_is_scrubbed() {
-    let big = data(52, 256 << 10);
-    let (_dir, store) = seeded_with_big(&big);
+/// A ref of `kind` on the head commit of `fs`, with the name `name`.
+/// Returns its ID.
+fn put_ref_on_head(fs: &SliceFsFilesystem, kind: RefKind, seed: u8, name: Option<&str>) -> RefId {
+    let id = RefId::new_v7(1_700_000_000_000, [seed; 10]);
+    let props = name.map(|n| BTreeMap::from([("name".to_owned(), n.to_owned())])).unwrap_or_default();
+    let entry = RefEntry { id, kind, target: fs.meta().head_commit().unwrap(), created_at: 1_700_000_000, parent: None, props };
+    fs.meta().put_ref(entry).unwrap();
+    id
+}
+
+/// The store of `a_tag_only_chunk_is_scrubbed`: a tag `v1` on the seed
+/// commit, then `big.bin` (the bytes `big`) removed from the head, so only
+/// the tag holds it. The store is clean. Returns the ID of the tag.
+fn tag_only_store(big: &[u8]) -> (TempDir, std::path::PathBuf, RefId) {
+    let (dir, store) = seeded_with_big(big);
     let fs = open_fs(&store);
-    let tag = RefEntry {
-        id: RefId::new_v7(1_700_000_000_000, [7; 10]),
-        kind: RefKind::Tag,
-        target: fs.meta().head_commit().unwrap(),
-        created_at: 1_700_000_000,
-        parent: None,
-        props: BTreeMap::from([("name".to_owned(), "v1".to_owned())]),
-    };
-    fs.meta().put_ref(tag).unwrap();
+    let tag = put_ref_on_head(&fs, RefKind::Tag, 7, Some("v1"));
     fs.simulate_unlink(1, "big.bin").unwrap();
     write_file(&fs, "other.bin", &data(53, 4 << 10));
     close_fs(fs);
@@ -302,6 +302,25 @@ fn a_tag_only_chunk_is_scrubbed() {
     let out = scrub(&store, true);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "clean before the damage: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    (dir, store, tag)
+}
+
+/// The shortest unique prefix of the ID of the ref `id`, as `root list`
+/// shows it.
+fn short_id(store: &Path, id: &RefId) -> String {
+    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let lens = state.registry.short_prefix_lens();
+    let (_, len) = state.registry.iter().zip(lens).find(|(e, _)| e.id == *id).expect("the ref is in the registry");
+    id.hex()[..len].to_owned()
+}
+
+/// GC-01: scrub takes its roots from `gc_roots`, so a tree that only a tag
+/// reaches is verified: a damaged chunk of a file that only the tag still
+/// holds is found.
+#[test]
+fn a_tag_only_chunk_is_scrubbed() {
+    let big = data(52, 256 << 10);
+    let (_dir, store, _) = tag_only_store(&big);
 
     damage_largest_chunk(&store, &big);
 
@@ -310,6 +329,36 @@ fn a_tag_only_chunk_is_scrubbed() {
     assert_eq!(out.status.code(), Some(1), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
     assert_eq!(v["bad_objects"], 1, "{stdout}");
+}
+
+/// OPS-01, [Per-ref check] and [Labels]: the path pass walks the tree of
+/// each ref too. A bad chunk of a file that only the tag `v1` holds is
+/// listed with the tag: `root: "ref"`, the full ID of the tag in `ref`, and
+/// the path; the text line is `ref <short ID> (v1): <path>`.
+#[test]
+fn a_tag_only_chunk_names_the_tag_path() {
+    let big = data(52, 256 << 10);
+    let (_dir, store, tag) = tag_only_store(&big);
+    let id = damage_largest_chunk(&store, &big);
+
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    let d = &v["damaged"][0];
+    assert_eq!(d["object"], id.to_hex().as_str(), "{stdout}");
+    let want = serde_json::json!([{ "root": "ref", "version": null, "ref": tag.to_string(), "path": "/big.bin" }]);
+    assert_eq!(d["files"], want, "{stdout}");
+    assert_eq!(d["files_total"], 1, "{stdout}");
+    assert_eq!(v["roots_verified"], 2, "the head tree and the tag tree: {stdout}");
+    assert_eq!(v["corrupted_roots"], 1, "the tag tree: {stdout}");
+    assert_eq!(v["damaged_truncated"], false, "{stdout}");
+
+    let out = scrub(&store, false);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    let line = format!("  ref {} (v1): /big.bin", short_id(&store, &tag));
+    assert!(text.lines().any(|l| l == line), "{line:?}: {text}");
 }
 
 /// A damaged chunk of a spilled xattr value: the text report names the

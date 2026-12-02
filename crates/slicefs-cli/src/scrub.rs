@@ -10,9 +10,12 @@
 //!
 //! ## How the check works
 //!
-//! 1. Root nodes: the live root is read with
-//!    `get_node`. A failure names its cause: missing, damaged, unknown
-//!    hash, or I/O.
+//! 1. Root nodes: the root node of the head tree (`live`) and of the tree of
+//!    every ref is read with `get_node`, each distinct tree one time. A ref
+//!    whose tree is the head tree or the tree of an earlier ref (in ID
+//!    order) adds no root. A failure names its cause: missing, damaged,
+//!    unknown hash, or I/O. A ref target that does not read as a commit
+//!    adds no root: step 2 reports it.
 //! 2. Verify pass (`metadata::gc::scrub_objects`, the walk of the GC
 //!    mark, over the roots of `StoreState::gc_roots`: the commit and the
 //!    tree of every ref and of the head): the file values of every root,
@@ -25,19 +28,25 @@
 //!    or a bad map tree and goes on. Each object that a read refuses goes
 //!    to the bad set.
 //! 3. Path pass, only when step 2 found damage: a depth-first walk of the
-//!    directories of the live root. For each entry that is not a directory, the objects
+//!    directories of each root of step 1, in the same order (the head tree
+//!    first), so each distinct tree is walked one time. A use names its
+//!    root: `live`, or the ref (its full ID in the JSON, `ref <short ID>
+//!    (<name>)` in the text). For each entry that is not a directory, the
+//!    objects
 //!    of its manifest and of its contents are tested against the bad set,
 //!    and each bad object that the entry uses gets its path. The spilled
 //!    xattr values of each inode that the walk reaches are tested too (the
 //!    path and the xattr name). Each name of a hard-linked file is its own
 //!    path. A metadata node that cannot be read is an `unreadable metadata`
 //!    entry at the path where the walk stops.
-//! 4. The live root is loaded again, and its saturated refcounts are
+//! 4. The head tree is loaded again, and its saturated refcounts are
 //!    counted.
 //!
 //! ## Memory
 //!
-//! It does not grow with the object, file or root count: the two sorters
+//! It does not grow with the object or file count: the list of roots (one
+//! entry for each distinct tree, so at most one more than the ref count; the
+//! registry is in RAM already), the two sorters
 //! (each spills to `<store>/gc-tmp/<pid>-<n>` above its RAM part, and
 //! removes it at the end), one node path of each walk, one batch of at most
 //! [`DIR_BATCH`] names per directory level of the path that is walked (at
@@ -57,14 +66,16 @@
 //! write-ahead segment is not included in closed segments, so in-flight data
 //! is not covered by this scan.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use chunk_store::{ChunkStore, ObjectId};
+use metadata::commit::read_commit;
 use metadata::gc::{scrub_objects, ScrubFind};
+use metadata::registry::RefEntry;
 use metadata::segment::scan_store;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::{to_id, NodeRead, StoreIo};
@@ -114,10 +125,12 @@ const CAPS: Caps = Caps { bad: BAD_CAP, paths: PATH_CAP, errors: ERROR_CAP, dept
 /// Scrub report for the entire store (the JSON of `--json` is this struct).
 #[derive(Debug, Serialize)]
 pub struct ScrubReport {
+    /// The root nodes read with no error: the head tree and each distinct
+    /// tree of the refs.
     pub roots_verified: usize,
-    /// The roots (the live root) with at least one find:
-    /// a root node that cannot be read, a walk of that root that stopped,
-    /// or a damaged path under it.
+    /// The roots (the head tree and each distinct tree of the refs) with at
+    /// least one find: a root node that cannot be read, a walk of that root
+    /// that stopped, or a damaged path under it.
     pub corrupted_roots: usize,
     /// `clean` or `damaged`.
     pub status: String,
@@ -168,11 +181,15 @@ pub struct Damaged {
 /// One path that uses a bad object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileUse {
-    /// `live` (a label per ref is Phase 36).
+    /// `live` (the head tree) or `ref` (the tree of a ref that is not the
+    /// head tree).
     pub root: &'static str,
-    /// Always `null` now (no root has a version); kept in the JSON until
-    /// Phase 36 changes the schema.
+    /// Always `null` (no root has a version); kept so that no field of the
+    /// JSON goes away.
     pub version: Option<u64>,
+    /// The full ID of the ref, for `root: "ref"`; not in the JSON for `live`.
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub ref_id: Option<String>,
     /// The path from the root directory, starting with `/`.
     pub path: String,
     /// The xattr whose spilled value uses the object (not in the JSON for
@@ -184,18 +201,15 @@ pub struct FileUse {
     /// JSON when false.
     #[serde(skip_serializing_if = "is_false")]
     pub incomplete: bool,
+    /// The root in the text report: `live`, or `ref <short ID>` and
+    /// ` (<name>)` when the ref has a name. Not in the JSON.
+    #[serde(skip)]
+    pub label: String,
 }
 
 /// For `skip_serializing_if`.
 fn is_false(b: &bool) -> bool {
     !*b
-}
-
-impl FileUse {
-    /// `live` (or `<root> <version>` for a root with a version).
-    fn root_text(&self) -> String {
-        RootLabel { root: self.root, version: self.version }.text()
-    }
 }
 
 /// The error of [`run_scrub`] when the report is not clean: `main.rs`
@@ -215,19 +229,39 @@ impl fmt::Display for DamageFound {
 impl std::error::Error for DamageFound {}
 
 /// A root of the store, as the report names it.
-#[derive(Clone, Copy, Debug)]
-struct RootLabel {
-    root: &'static str,
-    version: Option<u64>,
+#[derive(Debug, PartialEq, Eq)]
+enum RootLabel {
+    /// The head tree.
+    Live,
+    /// The tree of a ref: its full ID, and the text of the report.
+    Ref { id: String, text: String },
 }
 
-const LIVE: RootLabel = RootLabel { root: "live", version: None };
-
 impl RootLabel {
-    fn text(self) -> String {
-        match self.version {
-            Some(v) => format!("{} {v}", self.root),
-            None => self.root.to_string(),
+    /// The label of the ref `entry`; `short` is the length of the shortest
+    /// unique prefix of its ID (`Registry::short_prefix_lens`).
+    fn of_ref(entry: &RefEntry, short: usize) -> Self {
+        let hex = entry.id.hex();
+        let mut text = format!("ref {}", &hex[..short.min(hex.len())]);
+        if let Some(name) = entry.props.get("name") {
+            text.push_str(&format!(" ({name})"));
+        }
+        RootLabel::Ref { id: entry.id.to_string(), text }
+    }
+
+    /// `live` or `ref` (the `root` of the JSON).
+    fn root(&self) -> &'static str {
+        match self {
+            RootLabel::Live => "live",
+            RootLabel::Ref { .. } => "ref",
+        }
+    }
+
+    /// The text of the report.
+    fn text(&self) -> &str {
+        match self {
+            RootLabel::Live => "live",
+            RootLabel::Ref { text, .. } => text,
         }
     }
 }
@@ -423,12 +457,24 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
         }
     }
 
-    // The roots of the path pass and of the report: the live root (a report
-    // for each ref is Phase 36).
+    // The roots of the path pass and of the report: the head tree, then the
+    // tree of each ref (in ID order) that is not in the list yet, so each
+    // distinct tree is walked one time. A ref target that does not read as a
+    // commit adds no root: it is a find of the step above.
     let mut roots: Vec<(RootLabel, ObjectKey)> = Vec::new();
+    let mut trees: HashSet<ObjectKey> = HashSet::new();
     if let Some(root) = root_opt {
-        roots.push((LIVE, root));
+        trees.insert(root);
+        roots.push((RootLabel::Live, root));
     }
+    for (entry, short) in state.registry.iter().zip(state.registry.short_prefix_lens()) {
+        if let Ok(commit) = read_commit(&mut io, &entry.target)
+            && trees.insert(commit.tree)
+        {
+            roots.push((RootLabel::of_ref(entry, short), commit.tree));
+        }
+    }
+    drop(trees);
     // The roots with a find (`corrupted_roots`).
     let mut bad_root = vec![false; roots.len()];
 
@@ -471,7 +517,7 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
     if findings.bad_objects > 0 || walks > 0 {
         let mut seq = 0u64;
         for (i, (label, root)) in roots.iter().enumerate() {
-            if path_pass(store_path, &cs, *label, root, &mut findings, &mut seq) {
+            if path_pass(store_path, &cs, label, root, &mut findings, &mut seq) {
                 bad_root[i] = true;
             }
         }
@@ -542,7 +588,7 @@ pub fn run_scrub(store_path: &Path, json: bool) -> Result<(), Box<dyn std::error
 /// object).
 #[derive(Clone, Copy)]
 struct Use<'a> {
-    label: RootLabel,
+    label: &'a RootLabel,
     path: &'a str,
     xattr: Option<&'a str>,
     seq: u64,
@@ -550,12 +596,18 @@ struct Use<'a> {
 
 impl Use<'_> {
     fn file_use(&self, incomplete: bool) -> FileUse {
+        let ref_id = match self.label {
+            RootLabel::Live => None,
+            RootLabel::Ref { id, .. } => Some(id.clone()),
+        };
         FileUse {
-            root: self.label.root,
-            version: self.label.version,
+            root: self.label.root(),
+            version: None,
+            ref_id,
             path: self.path.to_string(),
             xattr: self.xattr.map(str::to_string),
             incomplete,
+            label: self.label.text().to_string(),
         }
     }
 }
@@ -600,7 +652,7 @@ fn child_path(dir: &str, name: &str) -> String {
 fn path_pass(
     store: &Path,
     cs: &Arc<ChunkStore>,
-    label: RootLabel,
+    label: &RootLabel,
     root: &ObjectKey,
     findings: &mut Findings,
     seq: &mut u64,
@@ -705,7 +757,7 @@ fn check_xattrs(
     meta: &DictMetadataStore,
     cs: &ChunkStore,
     ino: InodeId,
-    label: RootLabel,
+    label: &RootLabel,
     path: &str,
     findings: &mut Findings,
     seq: &mut u64,
@@ -792,7 +844,7 @@ fn print_human_report(report: &ScrubReport) {
             let id = d.object.as_deref().map_or("metadata", |h| &h[..h.len().min(18)]);
             println!("{id}  {}: {}", d.error, d.detail);
             for u in &d.files {
-                let mut line = format!("  {}: {}", u.root_text(), u.path);
+                let mut line = format!("  {}: {}", u.label, u.path);
                 if let Some(x) = &u.xattr {
                     line.push_str(&format!(" (xattr {x})"));
                 }
@@ -1123,7 +1175,7 @@ mod tests {
 
     /// A use of the live root.
     fn live(path: &str) -> FileUse {
-        FileUse { root: "live", version: None, path: path.to_string(), xattr: None, incomplete: false }
+        FileUse { root: "live", version: None, ref_id: None, path: path.to_string(), xattr: None, incomplete: false, label: "live".to_string() }
     }
 
     /// The recorded entry of the object `id`.
