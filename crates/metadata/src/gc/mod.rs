@@ -355,10 +355,10 @@ fn mark_with(
 /// object that a GC mark of `commit` would keep exists. That is the commit
 /// object, each node of the five map trees, each manifest, spilled value and
 /// content object, and each chunk those list (checked with
-/// `ChunkStore::contains`: a read of the leaf chunks is not needed and would
+/// `ChunkStore::try_contains`: a read of the leaf chunks is not needed and would
 /// not show a missing one). An error names the missing object and its value.
-/// A read I/O error stays `MetaError::Io` (the walk keeps it too); an index
-/// read error in `contains` still counts as missing.
+/// A read I/O error stays `MetaError::Io` (the walk keeps it too), also an
+/// index read error of the chunk check (`ChunkStore::try_contains`).
 ///
 /// It streams as the mark does: one path of nodes at a time, no list of keys,
 /// no sorter, so RAM does not grow with the state. It does not touch: no GC
@@ -391,13 +391,21 @@ fn check_tree(cs: &Arc<ChunkStore>, tree: &ObjectKey) -> Result<(), MetaError> {
 /// store.
 fn check_value(cs: &ChunkStore, key: &ObjectKey) -> Result<(), MetaError> {
     let mut missing = None;
+    let mut failed = None;
     chunk_store::file::for_each_file_object(cs, to_id(key), |id| {
-        if missing.is_none() && !cs.contains(&id) {
-            missing = Some(id);
+        if missing.is_some() || failed.is_some() {
+            return;
+        }
+        match cs.try_contains(&id) {
+            Ok(true) => {}
+            Ok(false) => missing = Some(id),
+            Err(e) => failed = Some(e),
         }
     })
+    .and_then(|()| failed.map_or(Ok(()), Err))
     .map_err(|e| match e {
-        // A read I/O error (or a store wait timeout) is not a lost object.
+        // A read I/O error (or a store wait timeout), also one of the index,
+        // is not a lost object.
         chunk_store::Error::Io(e) => MetaError::Io(e),
         e => MetaError::Corrupted(format!("object {}: {e}", key.to_hex())),
     })?;
@@ -1325,6 +1333,39 @@ mod tests {
         let err = verify_closure(&cs, &root, &root).expect_err("a read fails");
         mem.set_fail_reads(false);
         assert!(matches!(err, MetaError::Io(_)), "{err:?}");
+    }
+
+    /// Review IN-06 (the rest): an index read error in the chunk check of
+    /// the closure check is an I/O error too, not a missing chunk. The index
+    /// is in runs (a small memtable), so each `contains` reads a run page.
+    /// One read fails, at each point of the check in turn: every error is
+    /// `MetaError::Io`, never "missing" (`Corrupted`).
+    #[test]
+    fn verify_closure_keeps_an_index_read_error_an_io_error() {
+        let mem = chunk_store::mem::MemIo::new();
+        let opts = Options { index_memtable_limit: 16, index_background_merge: false, ..Options::default() };
+        let cs = Arc::new(ChunkStore::open_with(Arc::new(mem.clone()), opts).unwrap());
+        let (roots, _) = build(&cs);
+        let root = roots[0];
+        cs.sync().unwrap();
+        assert!(cs.index_info().runs > 0, "the index is in runs");
+        verify_closure(&cs, &root, &root).expect("a whole state verifies");
+        let mut errors = 0;
+        for skip in 0..2_000 {
+            mem.fail_read_once_after(skip);
+            let r = verify_closure(&cs, &root, &root);
+            let failed = mem.take_fail_read_once_after().is_none();
+            if !failed {
+                // The check made fewer reads than `skip`: all points done.
+                r.expect("no read failed");
+                break;
+            }
+            if let Err(e) = r {
+                errors += 1;
+                assert!(matches!(e, MetaError::Io(_)), "read {skip} failed: {e:?}");
+            }
+        }
+        assert!(errors > 0, "some read failed");
     }
 
     #[test]

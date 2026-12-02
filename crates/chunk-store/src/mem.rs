@@ -242,6 +242,12 @@ impl MemIo {
         self.s.lock().fail_read_once_after = Some(skip);
     }
 
+    /// End `fail_read_once_after`: the good reads still to come before the
+    /// failure, or `None` if the read already failed (or none was set).
+    pub fn take_fail_read_once_after(&self) -> Option<u32> {
+        self.s.lock().fail_read_once_after.take()
+    }
+
     /// End `fail_reads_after`.
     pub fn clear_fail_reads_after(&self) {
         self.s.lock().fail_reads_after = None;
