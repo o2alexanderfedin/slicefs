@@ -4309,58 +4309,64 @@ impl SliceFsFilesystem {
         // fsync may already have made durable: `finish_commit` syncs them
         // before it logs the root. A crash before that replays them on top
         // of the old root and the old log, where they change nothing.
-        let mut relog_bytes = 0u64;
-        for Item { ino, time, ctime, what } in items {
-            match what {
-                Relog::Pending(recs) => {
-                    for rec in recs {
-                        if let Op::Write { data, .. } = &rec.op {
-                            relog_bytes += data.len() as u64;
-                        }
-                        self.log_record(rec);
-                    }
-                }
-                Relog::Overlay { cell, base_len, visible, size, extents } => {
-                    // The base is the manifest root. Shrink first (the zeros
-                    // past `visible` come back), then the size, then the
-                    // extents in pieces of at most RELOG_PIECE, one at a time.
-                    let size_rec = |n: u64| Record { time, op: Op::Setattr {
-                        ino, mode: None, uid: None, gid: None, size: Some(n), atime: None, mtime: None,
-                    } };
-                    if visible < base_len {
-                        self.log_record(size_rec(visible));
-                    }
-                    if size != visible {
-                        self.log_record(size_rec(size));
-                    }
-                    for r in extents {
-                        let mut off = r.start;
-                        while off < r.end {
-                            let n = (r.end - off).min(RELOG_PIECE);
-                            let data = {
-                                let g = self.lock_cell(&cell);
-                                match &g.file.write_mode {
-                                    WriteMode::Overlay(ov) if !g.retired => ov.copy_out(off, n as usize),
-                                    _ => Vec::new(),
-                                }
-                            };
-                            if data.len() as u64 != n {
-                                // `prepared` drops: the commit is not made.
-                                return Err(MetaError::Corrupted(format!("cut: extent of open file {ino} changed during the cut")));
+        // No write-behind wait under the exclusive gate (issue #170): the
+        // records still start background syncs of the log, but a wait for
+        // one would stop every request. The bytes are at most the dirty budget.
+        let relog_bytes = metadata::segment::writer::unpaced(|| -> Result<u64, MetaError> {
+            let mut relog_bytes = 0u64;
+            for Item { ino, time, ctime, what } in items {
+                match what {
+                    Relog::Pending(recs) => {
+                        for rec in recs {
+                            if let Op::Write { data, .. } = &rec.op {
+                                relog_bytes += data.len() as u64;
                             }
-                            relog_bytes += n;
-                            self.log_record(Record { time, op: Op::Write { ino, offset: off, data } });
-                            off += n;
+                            self.log_record(rec);
+                        }
+                    }
+                    Relog::Overlay { cell, base_len, visible, size, extents } => {
+                        // The base is the manifest root. Shrink first (the zeros
+                        // past `visible` come back), then the size, then the
+                        // extents in pieces of at most RELOG_PIECE, one at a time.
+                        let size_rec = |n: u64| Record { time, op: Op::Setattr {
+                            ino, mode: None, uid: None, gid: None, size: Some(n), atime: None, mtime: None,
+                        } };
+                        if visible < base_len {
+                            self.log_record(size_rec(visible));
+                        }
+                        if size != visible {
+                            self.log_record(size_rec(size));
+                        }
+                        for r in extents {
+                            let mut off = r.start;
+                            while off < r.end {
+                                let n = (r.end - off).min(RELOG_PIECE);
+                                let data = {
+                                    let g = self.lock_cell(&cell);
+                                    match &g.file.write_mode {
+                                        WriteMode::Overlay(ov) if !g.retired => ov.copy_out(off, n as usize),
+                                        _ => Vec::new(),
+                                    }
+                                };
+                                if data.len() as u64 != n {
+                                    // `prepared` drops: the commit is not made.
+                                    return Err(MetaError::Corrupted(format!("cut: extent of open file {ino} changed during the cut")));
+                                }
+                                relog_bytes += n;
+                                self.log_record(Record { time, op: Op::Write { ino, offset: off, data } });
+                                off += n;
+                            }
                         }
                     }
                 }
+                if let Some(ctime) = ctime {
+                    self.log_record(Record { time: ctime, op: Op::Setattr {
+                        ino, mode: None, uid: None, gid: None, size: None, atime: None, mtime: Some(time),
+                    } });
+                }
             }
-            if let Some(ctime) = ctime {
-                self.log_record(Record { time: ctime, op: Op::Setattr {
-                    ino, mode: None, uid: None, gid: None, size: None, atime: None, mtime: Some(time),
-                } });
-            }
-        }
+            Ok(relog_bytes)
+        })?;
         self.last_relog_bytes.store(relog_bytes, Ordering::Relaxed);
         let relog_ms = t_relog.elapsed().as_millis();
         eprintln!("[t={}][commit-cut] begin_ms={commit_ms} relog_bytes={relog_bytes} relog_ms={relog_ms}",

@@ -253,6 +253,46 @@ store to write, so it writes no segment and no root record.
 - macOS: `F_FULLFSYNC` (plain `fsync` does not flush the drive cache). This
   is configurable; measure both on the Boost tree first.
 
+## Write-behind (#170)
+
+The log gets the bytes of every write request, and it syncs only at fsync
+and commit. Before the write-behind, the kernel kept up to about 1 GiB of
+them dirty in the page cache, then wrote them back in one burst. On a slow
+disk every other sync waited behind that burst (a pack sync, a seal, the
+commit syncs), and so did the record writes of the log. In Docker with a 40 MB/s disk limit (S7, 4 writers x 512
+MiB) a burst of 1047 MiB took 26 s. The 10 s store wait ended in a busy
+error (the write retry of #170), and the 10 s wait of the log for a record
+write ended in `write log append failed`, so the next `fsync` gave `EIO`.
+With the request records off (`WalConfig::NoWal`) the same run had no
+stall: the pack bytes are already synced every 8 MiB (`KEEP_LIMIT`).
+
+The write-behind bounds the unsynced bytes of a segment
+(`segment::writer`):
+
+- After a record write, with no lock held: when `BEHIND_START` (8 MiB) of
+  record bytes are not covered by a background sync and none runs, a
+  background sync starts (`sync_data` in a `wal-sync` thread). It covers
+  the file up to its end at that time.
+- When one runs and `BEHIND_CAP` (24 MiB) are not covered by a finished
+  one, the write-out of a request waits for it, at most `WRITE_WAIT` (10
+  s), then goes on. So a writer goes at the speed of the disk, and no burst
+  forms.
+- An fsync, a cut and an install do not wait (they sync the file anyway).
+  The relog of a commit under its exclusive gate runs inside `unpaced`, so
+  it does not wait either: it is at most the dirty budget.
+- Linux only. The background sync uses a second open of the segment file,
+  not a clone of the writer's handle. On Linux a writeback error stays
+  visible to every open file description of the file, so the `fsync` of
+  the log still sees it, and the result of the background sync is not
+  used. Other systems have no write-behind.
+- The promise of each `--wal` mode does not change: a record can be
+  durable earlier, never later.
+
+With the write-behind and the same 40 MB/s limit, the most dirty and
+writeback bytes were 48 MiB (1047 before), the slowest write 1.1 s (26.5 s
+before), and no store wait and no log wait ended in an error. On a fast disk
+the 4 x 2048 MiB run was not slower.
+
 ## Commit changes
 
 1. Under the gate: write the content of each open stream into its manifest

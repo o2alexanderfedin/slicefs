@@ -191,13 +191,18 @@ object damages. See [Check a store with scrub](scrub.md).
 
 - [#170](https://github.com/o2alexanderfedin/slicefs/issues/170) and
   [#174](https://github.com/o2alexanderfedin/slicefs/issues/174): on a busy
-  store (for example a slow disk under a heavy write load), a write, a
+  store (a pack sync or seal that does not end in 10 s, for example on a
+  disk that stops), a write, a
   `flush` (`close`) and an `fsync` wait and try again for up to 60 s. Then
-  they fail with `EIO`. A release or a commit that meets a busy store loses
+  they fail with `EIO`. On Linux a slow disk under a heavy write load does
+  not make the store busy: the write log syncs in the background every 8
+  MiB, and writers wait at the speed of the disk (see "Write-behind" in
+  [docs/design/write-log.md](../design/write-log.md)). On macOS the write
+  log has no write-behind. A release or a commit that meets a busy store loses
   no data: the file stays in memory and in the write log, and a later
   commit stores it. The write
   waits on its worker, so with 1 worker (the macOS default) the mount can
-  give no answer for about 70 s. On a slow disk, the daemon can stop, and
+  give no answer for about 70 s. On a disk that stops, the daemon can stop, and
   the mount then gives `ENOTCONN`.
 - [#166](https://github.com/o2alexanderfedin/slicefs/issues/166): in a
   container or a systemd unit with a low memory limit, the daemon can be

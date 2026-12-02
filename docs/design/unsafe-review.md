@@ -392,6 +392,10 @@ The `unsafe` in test code is listed here with one line per file.
   `timespec` that is valid for the whole call, with a constant clock id, and
   the test asserts that the return value is 0. The benchmark is run by hand
   (`scripts/prolly-bench/pmap07.sh`), not by CI.
+- `crates/metadata/tests/wal_write_behind_tests.rs` (Linux only): the
+  `cachestat` system call on an open fd of the segment, with one range
+  struct and one out struct that live for the call; a zeroed `statfs` out
+  struct and `statfs` on a valid C string of the test folder.
 - `crates/slicefs-cli/tests/dirty_budget_tests.rs`: the same counting
   allocator.
 - `crates/slicefs-cli/tests/fuse_mount_tests.rs` (Linux only): libc calls
@@ -686,6 +690,7 @@ compares these lines with the code.
 - count: crates/metadata/src/store.rs 2
 - count: crates/metadata/tests/commit_bench.rs 1
 - count: crates/metadata/tests/gc_prolly_memory_tests.rs 9
+- count: crates/metadata/tests/wal_write_behind_tests.rs 3
 - count: crates/metadata/tests/xattr_memory_tests.rs 9
 - count: crates/slicefs-cli/src/alloc_tune.rs 4
 - count: crates/slicefs-cli/src/ctl.rs 1

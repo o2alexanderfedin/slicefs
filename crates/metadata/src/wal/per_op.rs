@@ -99,8 +99,11 @@ impl PerOpWal {
     /// held; publish it under `writer` (`end_write`), then move `done`. A
     /// write-out that needs a record of the write in flight waits for that
     /// write with no lock, until `deadline`. A failed segment writes nothing
-    /// more: its queued records are taken out as lost.
-    fn write_upto(&self, upto: u64, deadline: Instant) -> Result<(), WalError> {
+    /// more: its queued records are taken out as lost. After each record
+    /// write it runs the write-behind step of the segment (issue #170), with
+    /// no lock; only with `pace` (the write-out of a request) does it wait at
+    /// `BEHIND_CAP`, since an fsync, a cut or an install syncs the file anyway.
+    fn write_upto(&self, upto: u64, deadline: Instant, pace: bool) -> Result<(), WalError> {
         loop {
             let (slot, batch) = {
                 let mut writer = self.writer.lock();
@@ -146,7 +149,11 @@ impl PerOpWal {
                 self.failed.store(true, Ordering::Release);
             }
             self.done.store(last, Ordering::Release);
+            let behind = r.is_ok().then(|| writer.write_behind()).flatten();
             drop(writer);
+            if let Some(step) = behind {
+                step.run(if pace { super::WRITE_WAIT } else { std::time::Duration::ZERO });
+            }
             r?;
         }
     }
@@ -162,7 +169,7 @@ impl PerOpWal {
     fn settled(&self) -> Result<(MutexGuard<'_, SegmentWriter>, bool), WalError> {
         let deadline = Instant::now() + super::WRITE_WAIT;
         let target = self.queue.lock().last;
-        match self.write_upto(target, deadline) {
+        match self.write_upto(target, deadline, false) {
             Ok(()) => {}
             Err(_) if self.failed.load(Ordering::Acquire) => {}
             Err(e) => return Err(e),
@@ -205,7 +212,7 @@ impl WalStrategy for PerOpWal {
         if self.done.load(Ordering::Acquire) >= upto.0 && !self.failed.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.write_upto(upto.0, Instant::now() + super::WRITE_WAIT)
+        self.write_upto(upto.0, Instant::now() + super::WRITE_WAIT, true)
     }
 
     /// Offline only (the rehash switch): holds `writer` across the sync of
@@ -289,7 +296,7 @@ impl WalStrategy for PerOpWal {
         // record write), then take the file under `writer`; the disk sync
         // runs with no lock held, so requests append and write out.
         let target = self.queue.lock().last;
-        self.write_upto(target, Instant::now() + super::WRITE_WAIT)?;
+        self.write_upto(target, Instant::now() + super::WRITE_WAIT, false)?;
         let check = |_: &mut SegmentWriter| {
             if self.failed.load(Ordering::Acquire) { Err(write_failed()) } else { Ok(()) }
         };
