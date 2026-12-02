@@ -10,34 +10,21 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 
 ## Current State
 
-**Done:** v2.3 Prolly Metadata & Robustness (archived 2026-11-29). It ships as release `v2.4.0` (not tagged yet; owner decides). Earlier: v2.2 (2026-11-26, release `v2.3.0`), v2.1 (2026-11-20, release `v2.2.0`), v2.0 (2026-11-17, tag `milestone-v2.0`). Public releases: v2.0.0, v2.0.1, v2.1.0, v2.2.0, v2.3.0; next v2.4.0.
+**Done:** v2.4 Commits and refs (archived 2026-12-02). Not tagged yet (owner decides). Earlier: v2.3 (archived 2026-11-29; release `v2.4.0` planned, not tagged), v2.2 (2026-11-26, release `v2.3.0`), v2.1 (2026-11-20, release `v2.2.0`), v2.0 (2026-11-17, tag `milestone-v2.0`). Public releases: v2.0.0, v2.0.1, v2.1.0, v2.2.0, v2.3.0. `develop` holds v2.3 and v2.4; neither is on `main` yet.
 
-- Store format 8: the five metadata maps are prolly trees; none is held whole in RAM. A one-change commit at 1M inodes does its pre-sync work in at most 1/5 of the flat time.
-- Chunk store: FastCDC v2020 and BLAKE3-256 by default, append-only packs, zstd per object, on-disk chunk index. A `.idx` is read in windows at open and in GC; a writer keeps its active pack's entries in an external sort (`<store>/idx-tmp`); a full GC finds dead IDs by a merge join.
-- Crash tests in Docker: 50 rounds of `kill -9` and 50 rounds of container stop pass, and a 2-hour soak passes (VmHWM 68-88 MiB, cap 512 MiB). Nightly runs start once `crash.yml` is on `main`.
-- `slicefs scrub` names the files and snapshots of each bad object (`--json`, exit 0/1/2, bounded memory); `slicefs snapshot delete` lets GC free a snapshot's objects.
-- Multithreaded requests with fine-grained locks, a dirty budget and a worker pool. Write log with replay; reachability GC, online at mount.
-- macOS: FUSE-T 1.2+ with FSKit only. Linux: libfuse.
-- User docs: `docs/user/limits.md` (status, crash guarantees, limits, known issues), `scrub.md`, `upgrade.md` (copy steps for a v2.3.0 store).
-
-## Current Milestone: v2.4 Commits and refs
-
-**Goal:** Several writable roots in one store, with git-like commits and refs that share one chunk store (#86).
-
-**Target features:**
-- Commits: immutable, content-addressed objects (tree hash, parent hashes, time, node ID, message); parent links are weak (they do not keep history alive).
-- Refs with a UUIDv7 ID and optional properties (`name` and others) in a store-level registry outside the tree; the CLI takes an ID, a unique ID prefix, or a unique name.
-- Four ref kinds, each a GC root: branch (writable), tag (immutable; replaces snapshots), pin (any object, optional TTL), temporary branch (TTL or deleted at unmount).
-- Commands: `root create`, `list`, `set`, `unset` (#88); `root clone` in O(1) (#89); `root delete` (#90); `root commit` with `--snapshot` (#91); `pin add`, `list`, `rm`.
-- `mount --root <id|name>`, `mount <hash> --temp`, a write lock per root.
-- GC marks from every ref of every kind and from the state of the mounted root.
-- Live operations on a mounted store through a request file (as `gc.request`); #87 can replace it later.
-- No backward compatibility for old stores. Not in it: the control channel (#87) and several mounts of one store (#92).
+- Store format 9: a ref registry (branch, tag, pin, temporary branch; UUIDv7 IDs, optional names and properties) outside the metadata tree, kept in every `RootUpdate` checkpoint, with `RefPut`/`RefDel` records synced before return. Every commit writes an immutable, content-addressed commit object with weak parent links. Snapshots are gone; tags replace them.
+- `slicefs root` (create, list, set, unset, clone, delete, commit, log) and `slicefs pin` (add, list, rm) work offline and on a mounted store, through the `ctl/` request spool of the mount. `mount --root <ref>` mounts a branch writable or a tag or pin read-only; `mount --commit <hash> --temp` mounts a commit through a temporary branch.
+- GC takes its roots from one registry function for every ref kind and the head, also while refs change during an online GC. Rehash and scrub cover every ref.
+- Crash tests in Docker include a ref actor and a kill during a live ref command; after each crash every acknowledged ref and commit is checked and scrub is clean.
+- Store format 8 parts stay: prolly-tree metadata maps, FastCDC v2020 and BLAKE3-256, append-only packs, zstd per object, on-disk chunk index. Write-behind of the write log with a bounded unsynced amount (#170).
+- Multithreaded requests with fine-grained locks, a dirty budget and a worker pool. macOS: FUSE-T 1.2+ with FSKit only. Linux: libfuse.
+- Workspace line coverage 95.45% (CI floor 95.00%).
+- User docs: `docs/user/roots.md`, `limits.md`, `scrub.md`, `upgrade.md`; design: `docs/design/registry.md`, `store-format.md`, `write-log.md`.
 
 ## Next Milestone Goals
 
-- **v2.4 (chosen by the owner, 2026-11-29): several writable roots per store (#86):** commits and refs (branch, temporary branch, tag, pin), `root create`, `clone`, `delete`, `commit` (#88-#91), `mount --root`, GC from every ref. Not in it: the control channel (#87) and several mounts of one store (#92).
-- Carried forward: release publishing (#178, #179-#195; review bugs #196-#199), refcount removal (#165), the store migration script (#155, deferred until users need it), the v2.2 audit warnings G1-G3, the Phase 19-21.2 deferred items (see STATE.md), idle-merge control (#141), index layout (#110), GC tuning (#121), adaptive control (#152).
+- Not chosen yet (owner decides). Open from v2.4: the control channel (#87) and several mounts of one store (#92); the 16 tech-debt items in `.planning/milestones/v2.4-MILESTONE-AUDIT.md`; the #170 check on a slow Linux disk; two open owner decisions (a nonzero exit after a failed final commit; the `[pack] sync` lines on stderr).
+- Carried forward: release publishing (#178, #179-#195), refcount removal (#165), the store migration script (#155, deferred until users need it), the v2.2 audit warnings G1-G3, the Phase 19-21.2 deferred items (see STATE.md), idle-merge control (#141), index layout (#110), GC tuning (#121), adaptive control (#152).
 
 <details>
 <summary>Earlier milestone goals (archived)</summary>
@@ -48,6 +35,8 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 
 **v2.0:** Remove the file size limitation by streaming writes through data-id's incremental push API, remove write-path compression (dedup on raw content), and fix known v1.0 bugs.
 
+
+**v2.4:** Several writable roots per store with git-like commits and refs (#86, #88-#91): registry, four ref kinds, root and pin commands offline and live, `mount --root`, GC from every ref. Not in it: #87, #92.
 
 **v2.3:** Move the metadata maps to prolly trees (store format 8), add random crash tests and a soak, a scrub that names the damaged files, and a user limits page. The migration path (#155) was deferred by the owner.
 
@@ -103,9 +92,19 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - ✓ User page for status, crash guarantees and limits (#158) — v2.3
 - ✓ Snapshot delete; `.idx` reads and GC with no per-pack lists (#90 part, #207) — v2.3
 
+### Validated (v2.4)
+
+- ✓ Immutable content-addressed commit objects with weak parents; store format 9 with a node ID (#86) — v2.4
+- ✓ Ref registry outside the tree: UUIDv7 IDs, names and properties, four kinds; snapshots replaced by tags (#86) — v2.4
+- ✓ `root create`, `list`, `set`, `unset`, `clone`, `delete`, `log` and `pin add`, `list`, `rm`, with expiry (#88, #89, #90) — v2.4
+- ✓ `root commit` with `--snapshot` (#91) — v2.4
+- ✓ `mount --root`, `mount --commit --temp`, a write-log owner and a lock per root — v2.4
+- ✓ GC from every ref kind, correct while refs change; registry measured at 10,000 refs — v2.4
+- ✓ Live root and pin commands on a mounted store through the `ctl/` spool — v2.4
+- ✓ Rehash and scrub over refs; crash tests with a ref actor; registry design doc — v2.4
+
 ### Active
 
-- [ ] Several writable roots per store: commits and refs (#86, #88-#91), with branches, tags, pins and temporary branches — v2.4
 - [ ] Migration path between store formats (#155) — deferred until users need it
 
 ### Out of Scope
@@ -123,7 +122,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - FUSE-T is the macOS FUSE implementation (kext-free, uses NFS under the hood)
 - The `fuser` Rust crate provides cross-platform FUSE bindings
 - Rust workspace with a vendored, patched fuser; CI runs Linux tests in Docker (with pjdfstest, 4 workers) and macOS tests with FSKit mounts
-- About 82,000 lines of Rust in `crates/` after v2.2 (v2.2 added about 41,000 lines in `crates/` and `vendor/fuser`)
+- About 117,000 lines of Rust in `crates/` after v2.4 (v2.3 and v2.4 together changed 116 files in `crates/`: about 27,000 lines added, 3,800 removed). About 82,000 lines after v2.2
 - The architecture should anticipate distributed use but not build for it yet — clean interfaces at storage and metadata boundaries are the preparation
 
 ## Constraints
@@ -161,6 +160,11 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 | Prolly layout a: one tree per metadata map, refcounts included (v2.3, Phase 25) | Pre-registered bench rules at Boost, 1M and 10M inodes: the combined layouts touch about 30% fewer nodes per small commit but have 2.4-3.4% more nodes at 1B inodes | ✓ Decided by rule; owner may revisit the 1B tolerance |
 | Prolly constants L=8192, NODE_MAX=16384, integer rule with version byte (v2.3, Phase 25) | Halves the nodes at 1B inodes (23.5M vs 47.3M); costs 1.68x bytes and 1.64x CPU per small commit, inside the limits | ✓ Decided by rule |
 | Store format 8 for prolly stores; v2.3.0 and format 7 refuse each other (v2.3, Phase 25) | Owner decision D-12; format policy text amended | ✓ Done |
+| Refs in a registry outside the tree, UUIDv7 IDs, optional names; the whole registry rides in every `RootUpdate` (v2.4, Phase 31) | Owner design (#86); head and registry must read back together after a crash | ✓ Good; 32 MiB checkpoint cap, 16,384 refs |
+| Weak parent links: GC never walks to parents; a missing parent reads as pruned (v2.4, Phase 31) | History must not keep data alive; only refs do | ✓ Good; `root log` stops at the first pruned parent |
+| Snapshots removed with no alias; tags replace them (v2.4, Phase 31) | No users yet; no store backward compatibility | ✓ Done |
+| Live commands through a file spool in `<store>/ctl/`, not a control channel (v2.4, Phase 35) | #87 can replace it later; the spool reuses the offline `decide`/`act` code | ✓ Good |
+| Crash oracle proves each acknowledged commit by the parent links in the mount log (v2.4, Phase 36 review) | The earlier "older hash" rule could pass with no proof | ✓ Good |
 
 ## Evolution
 
@@ -181,4 +185,4 @@ This document evolves at phase transitions and milestone boundaries.
 
 ---
 
-*Last updated: 2026-11-29 at the start of milestone v2.4*
+*Last updated: 2026-12-02 after the v2.4 milestone*

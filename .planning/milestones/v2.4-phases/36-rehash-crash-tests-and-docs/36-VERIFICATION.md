@@ -40,7 +40,7 @@ covered_files:
   - "docs/user/roots.md"
   - "docs/user/scrub.md"
   - "scripts/docker-linux-test/crash.sh"
-covered_digest: "v4:sha256:2e1aa024de77c25f04666824c72476f01c1e8306ea89259cd263426f25ba5ba5"
+covered_digest: "v4:sha256:580e1732bbab86fe5b06dc27b63a91cc630d7c125d47f96bc1bee3694c2fadf6"
 behavior_unverified: 0
 overrides_applied: 0
 ---
@@ -257,3 +257,7 @@ None. All three success criteria hold at `bb5ca82`. The test suite and crash run
 
 _Verified: 2026-12-02T08:56:35Z_
 _Verifier: Claude (gsd-verifier)_
+
+### Re-attestation (2026-12-02, milestone audit)
+
+Later phases and the v2.4 audit text fixes changed files that this report covers. The v2.4 milestone audit (`.planning/v2.4-MILESTONE-AUDIT.md`) and its cross-phase integration check examined the code at `4ca4b27` and later: 32 of 32 requirements met, 12 of 12 flows pass. The digest below is refreshed for that code.

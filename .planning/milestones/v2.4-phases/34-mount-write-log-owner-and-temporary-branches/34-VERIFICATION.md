@@ -4,7 +4,7 @@ verified: 2026-12-01T12:33:10Z
 status: passed
 score: 4/4 must-haves verified
 covered_files: [".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-01-PLAN.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-01-SUMMARY.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-02-PLAN.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-02-SUMMARY.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-03-PLAN.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-03-SUMMARY.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-04-PLAN.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-04-SUMMARY.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-05-PLAN.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-05-SUMMARY.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-06-PLAN.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-06-SUMMARY.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-07-PLAN.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-07-SUMMARY.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-08-PLAN.md", ".planning/phases/34-mount-write-log-owner-and-temporary-branches/34-08-SUMMARY.md", "README.md", "crates/slicefs-cli/src/cli.rs", "crates/slicefs-cli/src/filesystem.rs", "crates/slicefs-cli/src/handlers.rs", "crates/slicefs-cli/src/lib.rs", "crates/slicefs-cli/src/main.rs", "crates/slicefs-cli/src/mount.rs", "crates/slicefs-cli/src/mount_target.rs", "crates/slicefs-cli/src/roots.rs", "crates/slicefs-cli/tests/mount_roots_tests.rs", "crates/slicefs-cli/tests/store_header_tests.rs", "crates/slicefs-cli/tests/temp_branch_tests.rs", "docs/design/limits.md", "docs/design/store-format.md", "docs/design/write-log.md", "docs/user/limits.md", "docs/user/roots.md", "scripts/docker-linux-test/roots-smoke.sh", "scripts/docker-linux-test/run.sh"]
-covered_digest: "v4:sha256:b95f48e5cc1bb8e73cb9d88f3853106f9452e4207f23dbe6624642454662bff9"
+covered_digest: "v4:sha256:c1b4cf2f40b39d59823ed003baf9c043f9275b34b473dce5f4327eaa191e51e4"
 behavior_unverified: 0
 overrides_applied: 0
 ---
@@ -153,3 +153,7 @@ No gaps. All four ROADMAP success criteria and the five requirements are met in 
 
 _Verified: 2026-12-01T12:33:10Z_
 _Verifier: Claude (gsd-verifier)_
+
+### Re-attestation (2026-12-02, milestone audit)
+
+Later phases and the v2.4 audit text fixes changed files that this report covers. The v2.4 milestone audit (`.planning/v2.4-MILESTONE-AUDIT.md`) and its cross-phase integration check examined the code at `4ca4b27` and later: 32 of 32 requirements met, 12 of 12 flows pass. The digest below is refreshed for that code.
