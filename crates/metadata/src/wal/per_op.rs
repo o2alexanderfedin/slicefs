@@ -14,6 +14,7 @@ use std::time::Instant;
 use chunk_store::lock_stats::Site;
 use chunk_store::sync::{Mutex, MutexGuard, Rank};
 use crate::segment::{SegmentEntry, SegmentWriter};
+use crate::segment::writer::BEHIND_WAIT;
 use super::{Behind, Lsn, WalCut, WalEntry, WalError, WalStrategy};
 
 /// Records appended and not yet written out, in LSN order.
@@ -102,8 +103,10 @@ impl PerOpWal {
     /// more: its queued records are taken out as lost. After each record
     /// write it runs the write-behind step of the segment (issue #170), with
     /// no lock; only with `pace` (the write-out of a request) does it wait at
-    /// `BEHIND_CAP`, since an fsync, a cut or an install syncs the file anyway.
+    /// `BEHIND_CAP`, at most once per call, since an fsync, a cut or an
+    /// install syncs the file anyway.
     fn write_upto(&self, upto: u64, deadline: Instant, pace: bool) -> Result<(), WalError> {
+        let mut pace = pace;
         loop {
             let (slot, batch) = {
                 let mut writer = self.writer.lock();
@@ -152,7 +155,7 @@ impl PerOpWal {
             let behind = r.is_ok().then(|| writer.write_behind()).flatten();
             drop(writer);
             if let Some(step) = behind {
-                step.run(if pace { super::WRITE_WAIT } else { std::time::Duration::ZERO });
+                step.run(if std::mem::take(&mut pace) { BEHIND_WAIT } else { std::time::Duration::ZERO });
             }
             r?;
         }

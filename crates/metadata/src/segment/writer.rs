@@ -27,10 +27,15 @@ const BUF_CAP: usize = 64 * 1024;
 pub const BEHIND_START: u64 = 8 << 20;
 
 /// Record bytes not covered by a finished background sync at which the
-/// write-out of a request waits for the running one (at most `WRITE_WAIT`,
+/// write-out of a request waits for the running one (at most `BEHIND_WAIT`,
 /// then it goes on). So the write log keeps at most about this many unsynced
 /// bytes in the page cache, and a writer goes at the speed of the disk.
 pub const BEHIND_CAP: u64 = 3 * BEHIND_START;
+
+/// The longest wait of one write-out at `BEHIND_CAP`. The wait only paces
+/// the writers (the packs pace them too, at their own cap), so it is short:
+/// it stays inside the time bound of one request (`pool::SUBMIT_WAIT`).
+pub const BEHIND_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The write-behind of a segment (see `BEHIND_START`). Linux only: there a
 /// writeback error stays visible to every other open file description of
@@ -61,10 +66,8 @@ impl BehindStep {
     /// Run the step; call it with no lock held. A background sync runs in
     /// its own thread (in this thread if no thread can start); its error is
     /// not used (see `WriteBehind`). A wait ends after `limit` at the
-    /// latest (at once inside [`unpaced`]), and the caller goes on: the
-    /// write-behind only paces writers.
+    /// latest, and the caller goes on: the write-behind only paces writers.
     pub fn run(self, limit: std::time::Duration) {
-        let limit = if UNPACED.with(Cell::get) { std::time::Duration::ZERO } else { limit };
         match self {
             BehindStep::Start(file, done) => {
                 let (f, end) = (Arc::clone(&file), done.clone());
@@ -89,11 +92,14 @@ thread_local! {
     static UNPACED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Run `f` with no write-behind wait on this thread: its record writes still
-/// start background syncs, but never wait at `BEHIND_CAP`. For the records
-/// that a commit logs again under its exclusive gate (the bytes of the open
-/// files that are only in RAM, at most the dirty budget): a wait there would
-/// stop every request of the mount.
+/// Run `f` with no write-behind step on this thread: its record writes start
+/// no background sync and never wait at `BEHIND_CAP`. For the records that a
+/// commit logs again under its exclusive gate (the bytes of the open files
+/// that are only in RAM, at most the dirty budget): a wait there would stop
+/// every request of the mount, and so would a sync of the new segment that
+/// the relog runs into (on btrfs a sync holds the inode lock, and the
+/// record writes of the file wait for it). The next write-out after it
+/// starts the sync of these bytes.
 pub fn unpaced<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
     impl Drop for Restore {
@@ -367,7 +373,11 @@ impl SegmentWriter {
     /// at least `BEHIND_START` bytes past the last one, a new one starts (it
     /// covers the file up to the end now). With one running and at least
     /// `BEHIND_CAP` bytes past the last finished one, the caller waits for it.
+    /// No step inside [`unpaced`].
     pub fn write_behind(&mut self) -> Option<BehindStep> {
+        if UNPACED.with(Cell::get) {
+            return None;
+        }
         let end = self.end;
         let b = self.behind.as_mut()?;
         if let Some((upto, w)) = &b.running
@@ -527,6 +537,7 @@ mod sync_tests {
     // `BEHIND_START` bytes and paces a writer at `BEHIND_CAP`, so it never
     // holds much more than `BEHIND_CAP` bytes that no sync covers.
     #[test]
+    #[cfg_attr(miri, ignore = "writes 25 MiB of records: too slow under the interpreter")]
     fn write_behind_starts_a_sync_and_paces_at_the_cap() {
         const MIB: usize = 1 << 20;
         let dir = tempfile::tempdir().unwrap();
@@ -569,23 +580,22 @@ mod sync_tests {
     }
 
     // Inside `unpaced` (the relog of a commit under its exclusive gate) a
-    // wait at the cap returns at once; the mark ends with the call, also
-    // when nested.
+    // record write gets no write-behind step: no sync starts, no wait. The
+    // mark ends with the call, also when nested; the next record write
+    // outside it starts the sync of all the bytes.
     #[test]
-    fn unpaced_skips_the_wait() {
-        let running = SyncWait::default();
-        let t = std::time::Instant::now();
+    #[cfg_attr(miri, ignore = "writes 9 MiB of records: too slow under the interpreter")]
+    fn unpaced_gives_no_step() {
+        const MIB: usize = 1 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = SegmentWriter::new_with_write_behind(&dir.path().join("s.seg"), 1).unwrap();
         let r = unpaced(|| {
-            unpaced(|| BehindStep::Wait(running.clone()).run(std::time::Duration::from_secs(30)));
-            BehindStep::Wait(running.clone()).run(std::time::Duration::from_secs(30));
-            7
+            unpaced(|| assert!(record(&mut w, MIB).is_none()));
+            (0..8).all(|_| record(&mut w, MIB).is_none())
         });
-        assert_eq!(r, 7);
-        assert!(t.elapsed() < std::time::Duration::from_secs(5), "no wait inside unpaced");
+        assert!(r, "no step inside unpaced, also past BEHIND_START");
         assert!(!UNPACED.with(Cell::get), "the mark ends with the call");
-        let t = std::time::Instant::now();
-        BehindStep::Wait(running).run(std::time::Duration::from_millis(200));
-        assert!(t.elapsed() >= std::time::Duration::from_millis(200), "outside unpaced the writer waits");
+        assert!(matches!(record(&mut w, 16), Some(BehindStep::Start(..))), "the next write starts the sync");
     }
 
     // The write-behind is on by default on Linux only (see `WriteBehind`),
@@ -598,7 +608,7 @@ mod sync_tests {
         let mut w = SegmentWriter::new_with_write_behind(&dir.path().join("b.seg"), 1).unwrap();
         w.fail_next_io();
         let slot = w.begin_write(1).unwrap();
-        let r = slot.write([SegmentEntry::Op { bytes: vec![1; BEHIND_START as usize] }]);
+        let r = slot.write([SegmentEntry::Op { bytes: vec![1; 16] }]);
         assert!(r.is_err());
         w.end_write(slot, &r);
         assert!(w.write_behind().is_none(), "a failed write adds no bytes");

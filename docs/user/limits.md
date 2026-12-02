@@ -194,9 +194,11 @@ object damages. See [Check a store with scrub](scrub.md).
   store (a pack sync or seal that does not end in 10 s, for example on a
   disk that stops), a write, a
   `flush` (`close`) and an `fsync` wait and try again for up to 60 s. Then
-  they fail with `EIO`. On Linux a slow disk under a heavy write load does
-  not make the store busy: the write log syncs in the background every 8
-  MiB, and writers wait at the speed of the disk (see "Write-behind" in
+  they fail with `EIO`. On Linux the write log syncs in the background
+  every 8 MiB and keeps at most about 24 MiB unsynced, so a sync waits for
+  at most that much of it, and writers wait at the speed of the disk. With
+  a disk limited to 40 MB/s and 4 writers, no store wait ended in a busy
+  error; a slower disk can still make the store busy (see "Write-behind" in
   [docs/design/write-log.md](../design/write-log.md)). On macOS the write
   log has no write-behind. A release or a commit that meets a busy store loses
   no data: the file stays in memory and in the write log, and a later

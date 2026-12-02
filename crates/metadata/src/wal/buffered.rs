@@ -159,7 +159,7 @@ impl BufferedLog {
         if let Some(step) = behind {
             // Only the write-out of a request waits at `BEHIND_CAP` (an
             // fsync, a cut or an install syncs the file anyway).
-            step.run(if force { std::time::Duration::ZERO } else { super::WRITE_WAIT });
+            step.run(if force { std::time::Duration::ZERO } else { crate::segment::writer::BEHIND_WAIT });
         }
         r.map(drop).map_err(WalError::from)
     }
