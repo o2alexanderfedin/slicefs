@@ -220,7 +220,7 @@ Release `v2.4.0` is not tagged yet (owner decides). Open: CRSH-02 nightly needs 
 - [x] **Phase 33: Offline root and pin commands** (#88, #89, #90) - `root create|list|set|unset|clone|delete|log`, `pin add|list|rm`, strict ref selectors, explicit synced expiry, the per-root flock (completed 2026-11-30)
 - [x] **Phase 34: Mount, write-log owner and temporary branches** (#86) - `mount --root`, tags mount read-only, the write log names its ref and is replayed onto it first, `mount --commit <hash> --temp`, 24 h TTL, reaping, promote (completed 2026-12-01)
 - [x] **Phase 35: Root commit and live operations** (#91) - `root commit [--snapshot]` on an unmounted or a mounted ref, the `ctl/` request spool for every root and pin command, online or offline by the store flock (completed 2026-12-01)
-- [ ] **Phase 36: Rehash, crash tests and docs** (#86) - rehash over refs and commits, scrub checks every ref, kill -9 rounds with the new commands, `docs/design/registry.md` and the format, write-log and limits docs
+- [x] **Phase 36: Rehash, crash tests and docs** (#86) - rehash over refs and commits, scrub checks every ref, kill -9 rounds with the new commands, `docs/design/registry.md` and the format, write-log and limits docs (completed 2026-12-02)
 
 ### Phase 31: Registry, commits and format 9
 
@@ -345,14 +345,14 @@ Plans:
   1. `slicefs rehash` on a store with refs of every kind rewrites every ref target and every live commit (parents first), a pruned parent keeps its old hash and is tolerated, and every ref reads back and mounts after the rehash; `scrub` checks every ref and does not count a pruned parent as damage
   2. The kill -9 rounds include `root create`, `clone`, `delete`, `commit`, `pin add`, `pin rm` and a kill during a live request; after each crash every ref reads back and scrub finds no missing object
   3. `docs/design/registry.md` (new), `docs/design/store-format.md`, `docs/design/write-log.md` and `docs/user/limits.md` describe commits, refs, the registry, GC roots and the limits, and each fact is checked against the code
-**Plans**: 5 plans (wave 1: 36-01, 36-02, 36-03 in parallel, disjoint files; wave 2: 36-04; wave 3: 36-05)
+**Plans**: 5/5 plans complete (wave 1: 36-01, 36-02, 36-03 in parallel, disjoint files; wave 2: 36-04; wave 3: 36-05)
 
 Plans:
-- [ ] 36-01-PLAN.md — tracer: rehash maps live parents, parents first; a parent that is not live stays pruned; every ref opens after the rehash (OPS-01)
-- [ ] 36-02-PLAN.md — scrub checks the tree of every ref: root check and path pass per distinct tree, additive `ref` field in the JSON (OPS-01)
-- [ ] 36-03-PLAN.md — tracer: ref actor (`crash_load refs`) with create and delete in the kill rounds, kill on sight of a live request, the ref oracle, tag `t0` (OPS-02)
-- [ ] 36-04-PLAN.md — every SC2 command in the actor, commit and read-only mount rules, the stop mode, the live-kill run rule, the crash docs with new results (OPS-02)
-- [ ] 36-05-PLAN.md — `docs/design/registry.md` (new), the layouts in `store-format.md`, `write-log.md` and the limits docs, each claim checked against the code (OPS-03)
+- [x] 36-01-PLAN.md — tracer: rehash maps live parents, parents first; a parent that is not live stays pruned; every ref opens after the rehash (OPS-01)
+- [x] 36-02-PLAN.md — scrub checks the tree of every ref: root check and path pass per distinct tree, additive `ref` field in the JSON (OPS-01)
+- [x] 36-03-PLAN.md — tracer: ref actor (`crash_load refs`) with create and delete in the kill rounds, kill on sight of a live request, the ref oracle, tag `t0` (OPS-02)
+- [x] 36-04-PLAN.md — every SC2 command in the actor, commit and read-only mount rules, the stop mode, the live-kill run rule, the crash docs with new results (OPS-02)
+- [x] 36-05-PLAN.md — `docs/design/registry.md` (new), the layouts in `store-format.md`, `write-log.md` and the limits docs, each claim checked against the code (OPS-03)
 
 ## Progress
 
@@ -374,4 +374,4 @@ Plans:
 | 33. Offline root and pin commands | 11/11 | Complete    | 2026-11-30 |
 | 34. Mount, write-log owner and temporary branches | 8/8 | Complete    | 2026-12-01 |
 | 35. Root commit and live operations | 8/8 | Complete    | 2026-12-01 |
-| 36. Rehash, crash tests and docs | 0/5 | Planned | - |
+| 36. Rehash, crash tests and docs | 5/5 | Complete    | 2026-12-02 |
