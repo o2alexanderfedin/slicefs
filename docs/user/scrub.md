@@ -149,6 +149,9 @@ Each line below a bad object is one use of it:
   read. The line below it gives the path where the walk stopped.
 - Each name of a hard-linked file is its own line.
 - `(N more files not listed)`: there are more uses than the report keeps.
+  When the report is cut (`The list is cut: ...`), scrub can stop the walk
+  of the trees early, so N counts only the uses in the trees that it
+  walked: there can be more.
 
 ### JSON fields
 
@@ -157,7 +160,7 @@ With `--json`, scrub prints one JSON object to stdout.
 | Field | Type | Meaning |
 |---|---|---|
 | `roots_verified` | number | The root nodes read with no error: the tree of the live root and each distinct tree of the refs |
-| `corrupted_roots` | number | The roots (the tree of the live root and each distinct tree of the refs) with at least one find |
+| `corrupted_roots` | number | The roots (the tree of the live root and each distinct tree of the refs) with at least one find. A lower bound when `damaged_truncated` is true: the trees that the path pass did not walk are not counted |
 | `status` | string | `clean` or `damaged` |
 | `mounted` | bool | True if the store was mounted |
 | `errors` | list of strings | Other errors; at most 1,000 lines, then one line with the count not listed |
@@ -175,7 +178,7 @@ With `--json`, scrub prints one JSON object to stdout.
 | `damaged[].files[].path` | string | The path from the root directory, starting with `/` |
 | `damaged[].files[].xattr` | string | Only for an xattr value: the name of the xattr |
 | `damaged[].files[].incomplete` | bool | Only when true: the files below `path` are not listed |
-| `damaged[].files_total` | number | All uses found, also the ones not listed |
+| `damaged[].files_total` | number | All uses found, also the ones not listed. A lower bound when `damaged_truncated` is true: the trees that the path pass did not walk are not counted |
 | `damaged_truncated` | bool | True if a limit cut `damaged` or a `files` list, or stopped the path pass before the last tree |
 
 When scrub finds damage or cannot run, it also writes one line

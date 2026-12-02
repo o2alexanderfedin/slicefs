@@ -131,7 +131,9 @@ pub struct ScrubReport {
     pub roots_verified: usize,
     /// The roots (the head tree and each distinct tree of the refs) with at
     /// least one find: a root node that cannot be read, a walk of that root
-    /// that stopped, or a damaged path under it.
+    /// that stopped, or a damaged path under it. A lower bound when the path
+    /// pass stopped early (`damaged_truncated`): the trees that it did not
+    /// walk add nothing (review IN-01).
     pub corrupted_roots: usize,
     /// `clean` or `damaged`.
     pub status: String,
@@ -176,7 +178,9 @@ pub struct Damaged {
     /// The recorded uses (at most [`PATH_CAP`] in the whole report); one
     /// path for a metadata entry.
     pub files: Vec<FileUse>,
-    /// All uses found, also those not recorded.
+    /// All uses found, also those not recorded. A lower bound when the
+    /// path pass stopped early (`ScrubReport::damaged_truncated`): the trees
+    /// that it did not walk add nothing (review IN-01).
     pub files_total: u64,
 }
 
