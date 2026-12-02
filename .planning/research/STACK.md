@@ -1,249 +1,204 @@
 # Technology Stack
 
-**Domain:** content-addressed commits and refs in an existing Rust FUSE dedup file system (SliceFS v2.4 "Commits and refs"; stack additions only)
-**Researched:** 2026-11-29
-**Confidence:** HIGH (the repo was read; crate versions come from the crates.io API on 2026-11-29; two MEDIUM items are marked)
+**Domain:** storage-backend abstraction for an existing Rust FUSE dedup file system (SliceFS v2.5 "Storage backends"; stack additions only)
+**Researched:** 2026-12-02
+**Scope after the owner change of 2026-12-02:** backends are (1) local FS, (2) S3 / object store, (3) in-memory fault mock. NVMe KV is postponed; it has only a short note at the end.
+**Confidence:** HIGH for crate versions (crates.io API, 2026-12-02) and for the three server probes (run in Docker, results below). MEDIUM for the NVMe note (source read plus search). LOW items are marked.
+
+Confidence labels: HIGH = checked first-hand (crates.io API, a published `.crate` unpacked, or a probe that I ran). MEDIUM = read in primary docs or source on `main`, not run. LOW = web search only. The `classify-confidence` seam gives LOW for a web search alone and MEDIUM when cross-checked, and I used the same rule.
 
 ## Verdict
 
-**Add no new crate to any `Cargo.toml`** (the one optional exception, `getrandom`, is already in the lock file). Every capability of v2.4 can be built with `std`, the
-crates that are already in the workspace, and code in the style that the repo already uses.
-The only decision that needs a rule is what NOT to reuse (`bincode`, see below). `bincode`, `redb` and `tokio` are in `[workspace.dependencies]` but no workspace member uses them (checked in `crates/*` and `benchmarks/*`).
-
-Why this is the right call here: each candidate crate saves 15-60 lines, but every one of them adds
-a dependency to a store that has a stated goal of global, content-addressed, byte-exact formats
-(commit hash = global ID). The repo has hand-written, versioned, CRC-framed binary formats for all
-its on-disk records (`segment/mod.rs`, prolly nodes, manifests, `FORMAT` header). The new records
-should follow the same style, so one reader knows all formats and no format depends on a crate's
-version.
+1. **S3 client: `object_store` 0.14.2** (Apache arrow-rs project), feature `aws` only, behind one cargo feature in one new crate. It is the only candidate where I checked conditional PUT (`PutMode::Create`, `PutMode::Update`), multipart, ranged GET and the retry code together in the published source. Its `ObjectStore` trait is also the closest ready-made shape of "what S3 can do" (no append, no in-place write, no rename, no hole punch), so it is good study material for the trait design.
+2. **Sync use: own one multi-thread tokio `Runtime` inside the S3 backend and call `rt.block_on(..)` from the fuser worker threads.** No async runtime leaks into the rest of SliceFS. Details and rules below.
+3. **Local S3 test server for CI: VersityGW 1.11.0 (posix backend) as the main one; RustFS 1.0.7 as the second one.** Both passed my conditional-write probe, including a concurrent create race (exactly one winner). **s3s-fs 0.17.0 failed the race (8 winners of 8)**: use it only for fast API smoke tests, never for lock or CAS tests.
+4. **Do not use MinIO or LocalStack.** Both upstream repos are archived. Details in "What NOT to Use".
+5. **No new crate for local FS, the memory mock, NVMe, or KV emulation.** `PackIo`/`FileIo`/`MemIo` stay the reference for those. The three prototypes share one S3 client, so S3 client choice never decides the abstraction comparison.
 
 ## Recommended Stack
 
-### Core Technologies (no change)
+### Core Technologies
 
-| Technology | Version (already in the workspace) | Purpose in v2.4 | Why |
-|------------|---------|---------|-----|
-| Rust std (`SystemTime`, `File::try_lock`, `fs::rename`, `thread`) | edition 2021/2024, toolchain with `File::try_lock` (already used in `header.rs`) | Time, per-root locks, request files, poller thread | Already the precedent in `header.rs` (`StoreLock`) and `online_gc.rs` (request file, heartbeat) |
-| `chunk-store` (`ChunkStore::put/get`, `ObjectId`) | in tree | Stores commit objects; a commit is an ordinary content-addressed object | The commit hash is the existing write-hash ID (BLAKE3-256 by default, or SHA-256 with tag 0x12), so no second hash function and no new code for "content-addressed" |
-| `blake3` 1 | workspace | Not needed for commits (the chunk store hashes them); keep for tests only | Do not hash a commit twice |
-| `crc32c` 0.6 | `chunk-store`, `metadata` | CRC of the new registry records | Same framing as `RootUpdate` and `SnapshotRecord` |
-| `serde` 1 (derive) + `serde_json` 1 | `slicefs-cli` only | Request and result files of the live-operations protocol | Already a dependency of the CLI; JSON handles arbitrary names and messages (spaces, newlines, quotes) with no escape code of our own |
-| `clap` 4 | workspace | New subcommands `root ...`, `pin ...`, flags `--root`, `--temp`, `--ttl` | Existing |
-| `thiserror` 2, `tracing` 0.1, `parking_lot` 0.12 | workspace | Errors, logs, locks | Existing; use `chunk_store::sync` shim for any lock that is in the hot path (rank checker) |
+| Technology | Version | Purpose | Why Recommended |
+|------------|---------|---------|-----------------|
+| `object_store` | 0.14.2 (2026-09-15, MSRV 1.85) | S3 client for the S3 backend of all 3 prototypes | `put_opts` with `PutMode::Create` (sends `If-None-Match: *`, maps 412/304 to `AlreadyExists`) and `PutMode::Update(etag)` (sends `If-Match`, retries on 409, maps 404 to `Precondition`). `get_range`/`get_ranges`/`get_opts` with range and `if_match`. `put_multipart` + `WriteMultipart` (5 MiB default chunk). `copy_opts` with `CopyMode::Create`. `S3ConditionalPut` defaults to `ETagMatch` (HIGH: read in the 0.14.2 `.crate`). Retry and backoff are built in. 168 unique crates with tokio (HIGH: `cargo tree`, host target). |
+| `tokio` | 1.54.1 (2026-10-21) | Private runtime inside the S3 backend only | Needed by `object_store`. The workspace already lists `tokio = "1"` with `full` but no member uses it; for v2.5 use features `rt-multi-thread`, `time` only, in the S3 crate, not in `[workspace.dependencies]` with `full`. |
+| VersityGW | v1.11.0 (2026-11-06; Hub image amd64+arm64) | Local S3 server for tests and the bench, posix backend | Active (pushed 2026-12-02). Passed the probe (below). The `rusty-s3` project also runs its CI on it (HIGH for the probe, MEDIUM for the CI claim). Starts in 1 s, no setup beyond two env vars. |
+| RustFS | 1.0.7 (2026-11-26; Hub image amd64+arm64) | Second S3 server, to cross-check the first | Passed the same probe. Its compatibility matrix lists conditional writes as supported (MEDIUM from the doc, HIGH from the probe). Younger project: use as second opinion, not as the only server. |
 
-### Supporting Libraries: none new. New capabilities, and how to build each one without a crate
+### Supporting Libraries
 
-| Capability | Build with | Where | Notes |
-|------------|-----------|-------|-------|
-| **UUIDv7 ref ID** | ~35 lines of `std`: 48-bit Unix ms from `SystemTime`, version nibble 7, variant bits 10, remaining 74 bits random from `/dev/urandom` | `metadata` crate (new `refs/id.rs`) or a tiny `ObjectKey`-style type `RefId([u8; 16])` in `slicefs-traits` | The repo already reads `/dev/urandom` for the boundary salt (`content.rs:122`, 32 bytes). Reuse that pattern (one read of 16 bytes; a short read is an error). Add a process-wide `Mutex<(u64 ms, u16 counter)>` so two IDs in one ms still sort (RFC 9562 method 1: the 12-bit `rand_a` field is a counter; on overflow, add 1 ms). Display and parse: 8-4-4-4-12 lowercase hex, parse accepts also no dashes. **Prefix trap:** the first 12 hex digits are the ms clock, so the first 8 digits repeat for about 65 s. Refs made in the same minute share an 8-digit prefix. Make `root list` print the shortest unique prefix (min 8) and accept any unique prefix; do not promise that 8 digits are enough. |
-| **Node ID** (in each commit) | 16 random bytes made once at `seed`, stored as a new `FORMAT` header line (as `boundary-salt` is) | `header.rs` | Follow the rule in `docs/design/store-format.md`: a new setting line always comes with a flag line. Use one `incompat` flag for the whole feature (see Integration). A random value is enough; it need not be a UUID. **Owner decision needed:** the node ID in `FORMAT` is per store, so a copied or cloned store directory has the same node ID and its commits cannot be told from the original's. Per-machine (a file outside the store, in the user's config dir) is the alternative. State the choice in the roadmap; the commit field is the same either way. |
-| **Time and TTL** | `SystemTime::now()` as `u64` Unix **seconds** (UTC); store the **absolute** `expires_at`, never the relative TTL | records and commit | Seconds match `SnapshotEntry.created_at` and the existing `format_unix_timestamp` (`snapshot.rs:301`) used by `snapshot list`. `Instant` is useless (not valid across processes and restarts). Capture ONE `now` at the start of each GC mark and judge every ref by it. A clock that goes back only keeps a ref longer: safe. A clock that jumps forward expires refs early: document it, and show `expires_at` in `root list` / `pin list`. |
-| **TTL argument** (`--ttl 30m`) | ~15 lines `value_parser` in `content.rs`, next to `parse_dirty_bytes` and `parse_chunk_profile`: `<digits>(s\|m\|h\|d\|w)`, `checked_mul`, reject 0 | `slicefs-cli` | `humantime` 2.4.0 is one small crate, but the CLI already hand-parses every other unit (sizes, hash names, profiles). Not worth a dependency. |
-| **Commit object encoding** | Hand-written canonical binary, versioned (see below) | new `commit.rs` in `metadata` (or `chunk-store` if GC marking needs it below the metadata layer) | `put(bytes)` returns the commit ID; `get(id)` returns the bytes; parse with bounds checks. |
-| **Registry records** (ref created / head moved / deleted / property set) | New `RecordType` values in `segment/mod.rs`, same frame (type, len, seq, payload, crc32c) | `metadata/src/segment` | See "Registry encoding" below. |
-| **Prefix and name lookup** (`ID`, unique ID prefix, unique name) | `BTreeMap<RefId, RefEntry>` with `range(prefix..)` plus a linear scan for names | `metadata` | The registry has tens to thousands of entries, not millions. No index crate. |
-| **Write lock per root** | `std::fs::File::try_lock` (already used by `StoreLock`) on `<store>/roots/<uuid>.lock`, or the existing store-wide `flock` while #92 is not done | `header.rs` (or new `root_lock.rs`) | See "Locks" below. No `fs2`, `fd-lock`, `fs4`, `nix`, `rustix`. |
-| **Request-file protocol** | `std::fs` + `serde_json` + one poller thread in the mount | `slicefs-cli/src/ctl.rs` (new) | See "Request protocol" below. No `notify`, no `tokio`. |
-
-### Commit object encoding
-
-A commit is hashed as the bytes that `ChunkStore::put` receives, so the encoding must be
-**canonical**: exactly one byte string for each commit, no maps with free order, no
-platform-dependent integers.
-
-```
-magic        4 bytes   "SLCM"
-version      1 byte    1
-tree         33 bytes  ObjectKey (tag + digest), the root of the metadata tree
-parent_count 1 byte    0 for the first commit, 1 for a normal commit, 2+ for a merge later (max 255)
-parents      33 * parent_count bytes, in the given order (first parent first)
-time         8 bytes   u64 LE, Unix seconds
-node         16 bytes  node ID
-msg_len      4 bytes   u32 LE, at most a fixed cap (for example 64 KiB)
-message      msg_len bytes, UTF-8, no normalization
-```
-
-- Reject trailing bytes, a wrong magic or version, `msg_len` above the cap, invalid UTF-8.
-- A fixed layout with explicit lengths is what the repo does for `SnapshotRecord`
-  (`SNAPSHOT_MIN`, offsets as constants). Keep the offsets as `const`s and add round-trip and
-  fuzz-style `proptest` tests (`proptest` 1 is already a dev-dependency).
-- Same tree + same parent + same second + same node + same message gives the same commit ID. This
-  is correct: "nothing changed since the last commit" (#91) returns the existing hash.
-- **Do not hash a commit with a separate function.** The commit ID is the store's write-hash ID, so
-  `rehash` (offline) must learn the commit kind: it rewrites the tree key and the parent keys, and
-  therefore the commit ID. That is a real integration cost; see Integration point 4.
-
-### Registry encoding
-
-Make the registry **last-record-wins per ref ID, full state per record**, like
-`last_per_version` for snapshots (`segment/mod.rs`), not a log of events that needs a replay
-engine:
-
-| Record type (new) | Payload |
-|---|---|
-| `RefState` (0x05) | id(16), kind(1: branch/tag/pin/temp), target ObjectKey(33), created_at(8), expires_at(8, 0 = none), owner_mount flag(1), prop_count(2), then props: key_len(2) key, val_len(4) val |
-| `RefDelete` (0x06) | id(16) |
-
-- Why full-state records: `rotate_wal` (`store.rs:~592`) starts every new segment with a seed
-  (`RootUpdate` + one record per snapshot) and deletes older segments. The seed must carry the
-  whole registry. With "one `RefState` per live ref" the seed is a plain loop, a head move is one
-  record, a property change is one record (rewrite the props of that ref), and a delete is one
-  tombstone. `compaction.rs` and `switch.rs` (rehash) get the same one-loop change.
-- The existing reader **skips unknown record types silently** (`reader.rs`, `None => continue`).
-  So an old build would ignore refs and could run GC without them: this is why the `FORMAT`
-  incompat flag is not optional (Integration point 1).
-- Bound the sizes: name <= 255 bytes, value <= 4 KiB, props per ref <= 32 (a `RefState` is then at most about 130 KiB; `MAX_PAYLOAD` is 64 MiB, so it is no limit here, our caps are). Check the caps on the write path and on parse.
-- The registry is held in RAM (a `BTreeMap`). That is right for refs by hand. If a later policy
-  creates one pin per commit, a million pins will not fit the "no whole map in RAM" rule: then
-  move the registry to a prolly map (the `prolly` crate is already there). Not in v2.4. Record it
-  as a limit in `docs/user/limits.md`.
-- `SnapshotRecord` and `snapshot create/list/switch/delete` become tags. Since there is no
-  backward compatibility, remove the snapshot record path instead of keeping two.
-
-### Locks
-
-- Store-wide: `StoreLock` (`header.rs`, `File::try_lock` on the store directory) stays. A writable
-  mount holds it exclusive; offline commands (`root create`, `root commit` on an unmounted store)
-  take `lock_offline`. Until #92 exists, one mount per store means this lock already makes a root
-  unique per writer.
-- Per root: put the mounted ref ID in the content of `mount.lock` (today it is an empty file,
-  `mount_lock.rs`). `root delete` and `root list` read it to say "root X is mounted". This costs
-  no crate and no new lock file. When #92 comes, replace it by a `File::try_lock` on
-  `roots/<uuid>.lock` per root.
-- **Decision rule for the CLI.** Today `slicefs gc` decides by `mount.lock` (`gc.rs:165`: present,
-  ask the mount; else `lock_offline`), and `snapshot create` refuses when it is present. Keep that
-  shape, with one fix: **try `lock_offline` first.** Got it: run offline (a stale `mount.lock`
-  after a crash is then the dirty-mount path, not a 10 s request timeout). Refused and `mount.lock`
-  exists: send a request. Refused and no `mount.lock`: say "in use by a read-only mount or another
-  command". A read-only mount holds the store lock shared, makes no `mount.lock` and runs no
-  poller, so a request to it would only time out. `lock_offline` retries for 250 ms before it
-  refuses (`header.rs`, `LOCK_RETRY`); this is the cost of the check.
-
-### Request protocol for a mounted store
-
-Generalize the `gc.request` pattern. Do not replace `gc.request` (it works, the tests exist, and
-#87 will replace the whole thing).
-
-```
-<store>/ctl/<uuidv7>.req        written as <uuidv7>.tmp, then renamed (atomic)
-<store>/ctl/<uuidv7>.running    the poller renames .req to .running (takes it)
-<store>/ctl/<uuidv7>.result     written as .tmp, renamed; then .running is removed
-```
-
-- **Format: one JSON object per file**, `{"v":1,"op":"root_commit","root":"...","snapshot":true,"name":"..."}`
-  with `#[derive(Deserialize)]` and `#[serde(tag = "op", deny_unknown_fields)]`. The result is
-  `{"ok":true,...}` or `{"ok":false,"error":"..."}`. `serde` and `serde_json` are already
-  dependencies of `slicefs-cli`; the `metadata` crate never sees JSON.
-- The file name is a UUIDv7, so the poller sorts the directory and handles requests in the order of
-  arrival. (The single-slot `gc.request` cannot hold two requests.)
-- A **separate poller thread** (`std::thread`, 500 ms poll, woken by `StopSignal` like
-  `online_gc.rs`). The GC thread takes a request only between GC runs and an automatic GC of a
-  large store takes minutes (see the module doc of `online_gc.rs`): a `root commit` that waits for
-  GC would fail the 10 s pickup timeout. Do not run requests on the GC thread.
-- The client decides "mounted" by the store lock (above) and waits for `.result` by polling every
-  50-100 ms. The mount refreshes a heartbeat file while it runs a request that takes time, as
-  `with_heartbeat` does for GC. Reuse that function (move it to a shared module); it is already
-  written and tested.
-- Atomicity of the answer: the mount writes the registry record and syncs it **before** it writes
-  `.result` (#88, #91 acceptance). **Do not copy `create_snapshot`**: it calls `log_wal_entry`,
-  which goes through the `--wal` strategy (`flush-on-fsync` and `periodic` hold records in RAM,
-  `no-wal` drops them, `NoWal::append` is a no-op) and only notes a failure (`note_wal_failure`).
-  Registry writes need their own path: append, then `flush_and_sync()`, and return the error to the
-  caller; with `--wal no-wal` write the segment record directly or refuse the command. Check how
-  `commit()` makes its `RootUpdate` durable and use the same call.
-- Clean up: the mount removes stale `*.running` and old `*.result` at start; the client removes its
-  own `.result`.
-- Security note: the directory is in the store, so access is the store directory's access. Do not
-  put secrets in a request. Cap the request file at 64 KiB before parsing.
-
-## Alternatives Considered
-
-(`Why Not` is also the answer to "when to use the alternative": only when the stated condition changes.)
-
-| Category | Recommended | Alternative | Why Not |
-|----------|-------------|-------------|---------|
-| UUIDv7 | std code, random bytes from the existing `/dev/urandom` helper | `uuid` 1.29.3 with `v7` + `rng` | Checked: `uuid`'s `rng` feature only adds the optional `getrandom` dependency, and `getrandom` is already in `Cargo.lock` (0.4.2 through `tempfile`, a normal dependency of `slicefs-cli`; 0.3.4 through `fastbloom`/`rand_core`). So the cost is not the dependency tree: it is one more crate (and its feature set) in front of a persisted ID format, to save about 35 lines. A hand-written ID has one fixed layout we test; the crate is acceptable if the owner prefers it, with `features = ["v7", "rng"]` (a `std`-only build has no `now_v7`). |
-| Random bytes | generalize the `/dev/urandom` read of `content.rs:122` to `random_bytes::<N>()` | `getrandom` 0.4.x as a direct dependency | `getrandom` is already linked (see above), so adding `getrandom = "0.4"` costs no new crate in the lock and avoids the file open (no fd, works if `/dev` is odd). This is the one dependency that is cheap to justify. Pick it if the helper is used in a place where an fd error is likely (a mount near its fd limit); otherwise keep one code path for the salt and the IDs. Either is fine; do not add `rand`. |
-| Commit encoding | hand-written canonical binary | `bincode` 2 (in workspace deps, **used by no crate**) | A content-addressed object needs a byte-exact, specified format that another node can re-hash. A serde-derive format ties the bytes to a Rust struct and a crate version. Delete the unused `bincode` line from the workspace, or leave it; never use it for objects. |
-| Commit encoding | hand-written canonical binary | `serde_json` / CBOR / protobuf | JSON is not canonical (key order, number form, spaces). CBOR/protobuf need a crate and a canonical mode for no gain at 150 bytes. |
-| Registry store | records in the existing segments | `redb` 3.1 (workspace deps, used by no crate), a new `refs/` file, SQLite | A second durable store means a second crash-safety story. The segments already have CRC framing, sync, rotation, rehash switch and tests. A new file also has to be crash-consistent with the `RootUpdate`. |
-| Registry store | segments, in RAM `BTreeMap` | prolly map | Over-built for hundreds of refs; revisit only if pins can be created in bulk (see above). |
-| Time | `SystemTime` seconds | `chrono`, `time`, `jiff` 1.0.3 | Only epoch seconds and `YYYY-MM-DD HH:MM:SS` display are needed; both exist (`format_unix_timestamp`). No time zones, no calendar math, no parsing of dates. |
-| TTL parse | 15-line `value_parser` | `humantime` 2.4.0 | Saves ~15 lines; the CLI hand-parses all other units. |
-| File lock | `File::try_lock` | `fs2`, `fd-lock`, `fs4`, `nix`, `rustix` | std has it since 1.89, `header.rs` already relies on it. |
-| Request transport | request files | `notify` (inotify/FSEvents), Unix socket, `tokio` | #87 is the control channel and is out of scope. `notify` has different semantics on FUSE-T/macOS and Linux and gives no gain at a 500 ms poll. A socket is #87. `tokio` is in the workspace deps but no crate uses it: do not start using it for this. |
-| Request format | JSON | line text like `gc.request` | Names and messages are free text. A text protocol needs escape rules we would write and test ourselves; `serde_json` is already in the CLI. |
-| Ref ID in commit-like hash | UUIDv7 as the issue says | content hash | A hash cannot name a writable head (it changes at each commit). Decided in #86; not open. |
-
-## Integration Points (what the other crates must change)
-
-1. **`FORMAT` header (`header.rs`).** Add one `incompat` flag (for example `refs`) with the node ID
-   line `node-id <32 hex>`. Add it to `KNOWN_FLAGS`. Reason: `reader.rs` skips unknown record types,
-   so a build without refs support would mount the store, never see the refs, and GC could free
-   what only a tag or pin keeps alive. The flag makes it refuse the store. Bump the format number (the owner said that
-   format changes need not be readable by old releases; whether to use 9 is the owner's call).
-2. **GC roots (`store.rs` ~598, `gc/mod.rs`, `online_gc.rs`).** The mark input becomes
-   "state of the mounted root + the `target` of every non-expired ref". A target can be a commit, a
-   tree node, or one file manifest (pin of any object). So the mark must read the object kind. If
-   the commit object has no kind byte in the chunk store, GC cannot tell a commit from a metadata
-   node; **decide in the architecture phase how a commit is recognized** (a registry field `target_kind` is simplest: the
-   ref says "commit", "tree", or "manifest"). A commit target adds one hop: commit -> its `tree`
-   (never its `parents`: parent links are weak).
-3. **Segments (`segment/*`).** New record types, reader/writer, the seed in `rotate_wal`,
-   `compaction.rs`, and `switch.rs` (rehash rewrites the registry targets too).
-4. **`slicefs rehash` (`rehash/`).** Every ref target, every commit's `tree` and `parents`, and the
-   commit IDs themselves change with the hash. The map old ID -> new ID that rehash already makes
-   must cover commits; parents are rewritten in topological order (parents before children).
-   Weak parents may point to a freed commit: rehash must keep a dangling parent as a record
-   ("unknown") and not fail. Flag this as a research item for that phase.
-5. **`scrub`.** Check commit objects (parse, tree exists) and report refs whose target is missing.
-   A missing parent is NOT an error (weak links).
-6. **Mount.** `mount --root`, `mount <hash> --temp` create/choose a ref; a temporary branch that is
-   "deleted at unmount" is lost as a GC root only after a clean unmount. After a crash it stays
-   (no TTL) and pins its data forever: mark it with the owner-mount flag and delete the
-   temp branches of a dead mount when the next mount takes the store lock (dirty-mount path).
-7. **Seed.** `seed` creates the default branch with a new UUIDv7 and the node ID; no old-store
-   path.
+| Library | Version | Purpose | When to Use |
+|---------|---------|---------|-------------|
+| `futures` | 0.3.34 | `StreamExt` for `list`/`delete_stream` results | Only inside the S3 crate (object_store returns streams). |
+| `bytes` | already pulled by `object_store` | Zero-copy payload for `PutPayload`/`get_range` | Only inside the S3 crate; do not leak `Bytes` into the new traits (use `&[u8]` and caller buffers to keep the "no whole file in RAM" rule). |
+| `s3s-fs` | 0.17.0 (2026-09-24, MSRV 1.96) | In-process / one-binary fake S3 for quick API smoke tests | Fast lane only (a Rust dev-dependency or `cargo install s3s-fs --features binary`). Not atomic for conditional PUT (see probe). Needs Rust 1.96+; the repo toolchain is 1.100, so fine. |
+| `opendal` | 0.59.5 (2026-10-18, MSRV 1.91) | Reference only: read its `Capability` struct | Do not add as a dependency. Copy the idea: a backend reports capability flags (`write_can_append`, `write_with_if_not_exists`, `write_with_if_match`, `write_multi_min_size`, `copy_with_if_not_exists`, `delete_with_if_match`), exactly like `PackIo::can_punch` today. |
 
 ### Development Tools
 
 | Tool | Purpose | Notes |
 |------|---------|-------|
-| `proptest` 1 (already a dev-dependency) | Round-trip and malformed-input tests of the commit and registry encodings | Generate random commits and torn/cut records; the segment reader must stop at the first bad record |
-| `tempfile` 3 (already) | Store directories for request-file and lock tests | Existing pattern in `mount.rs` tests |
-| `loom` 0.7 (already, `cfg(loom)`) | Only if the registry gets its own lock in the commit gate path | Follow `chunk_store::sync` ranks; not needed for the request files |
+| Docker (OrbStack on macOS; `docker run` in GitHub Actions `ubuntu-latest`) | Run the S3 server next to the test container | Put server and test container on one user network (`docker network create`); tests reach it by container name. Never mount the FUSE file system on the host. |
+| `amazon/aws-cli:latest` (image) | Probe script for new servers | `--entrypoint sh`, then `aws s3api put-object ... --if-none-match '*'` (flags `--if-none-match` and `--if-match` exist in current CLI). |
+| Probe scripts (to be committed by the first S3 task) | Conformance check of a server before it is trusted | Sequential checks and a concurrent create race with a 40 MB body (see "Probe results"). |
+
+## Sync use of an async client (the fuser worker pool)
+
+SliceFS has no async runtime. The S3 backend owns one:
+
+```rust
+// inside crates/<s3 backend crate>, behind feature "s3"
+struct S3Backend { rt: tokio::runtime::Runtime, store: Arc<dyn object_store::ObjectStore> }
+impl S3Backend {
+    fn new(...) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2).enable_all().thread_name("s3-io").build().unwrap();
+        ...
+    }
+    fn get_range(&self, key: &str, off: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.rt.block_on(async { /* store.get_range(..) */ }).map_err(to_io)
+    }
+}
+```
+
+Rules (HIGH, from the tokio `Handle` docs, fetched 2026-12-02):
+- `Handle::block_on` **panics inside an async context** (inside `Runtime::block_on`, `Handle::block_on` or `#[tokio::main]`). SliceFS threads (fuser workers, flusher, GC) are plain `std::thread`s, so this is safe as long as no SliceFS code ever runs on a runtime worker. Never call a backend method from inside a `rt.spawn`ed task.
+- With `Handle::block_on` on a **current_thread** runtime, IO and timers are **not driven** (the docs: only `Runtime::block_on` drives them). Use a **multi-thread** runtime, so its workers drive IO while the calling thread parks. This is why the code above uses `new_multi_thread`.
+- Map `object_store::Error` to `io::Error` kinds: `NotFound` to `NotFound`, `AlreadyExists` to `AlreadyExists`, `Precondition`/`NotModified` to a new explicit "precondition failed" kind in the trait's error type (do not hide a CAS loss as a generic IO error), everything else to `Other`/retry. Timeouts: object_store retries itself; add a hard per-call deadline in the backend so a worker never waits unbounded (the repo already has 10-15 s wait limits for steps).
+- Per-call cost is a network round trip (ms), so the trait must be **coarse**: ranged reads of whole chunks/pages, whole-object puts, no 4 KiB `write_at` calls. This is a trait-design input, not a library detail.
+- The runtime adds 2 threads and its own memory; it is created only when an S3 store is opened. Local FS stores never build it.
+
+## What S3 can and cannot do (design inputs for the three prototypes)
+
+| Need in SliceFS | S3 reality | Consequence |
+|-----------------|-----------|-------------|
+| `write_at` / `set_len` on an open pack | None. Objects are immutable. No append on normal S3 buckets. | Pack and segment writers must buffer a bounded window and upload as multipart parts, or the unit of storage becomes a small immutable object. Part min 5 MiB except the last, max 10,000 parts (AWS limits, MEDIUM; object_store default chunk 5 MiB). Never hold a whole pack in RAM: stream parts. |
+| `sync` / `F_FULLFSYNC` | PUT or `CompleteMultipartUpload` that returned 200 is durable and strongly consistent (S3 since 2020; MEDIUM, not re-fetched). | "Sync" = complete the upload. An unfinished multipart upload is invisible and costs money: add a lifecycle rule or an abort-on-recovery step. |
+| `write_durable` (atomic replace) | Single PUT is atomic. | Maps directly. |
+| Create-if-absent (mount lock, `create(num)` "must not exist") | `If-None-Match: *` on PutObject, CompleteMultipartUpload and CopyObject (AWS docs, 2024-08). 412 if it exists; 409 on a racing delete. | `object_store` supports it for PutObject only: **`PutMultipartOptions` has no mode** (HIGH, source), so a multipart upload cannot be create-if-absent through `object_store`. Fine for content-addressed immutable packs (re-upload of the same bytes is harmless); a lock or a head pointer must be a small single PUT. |
+| Compare-and-swap of the root-log head | `If-Match: <etag>` on PutObject. Missing key: AWS answers 404, R2 and s3s-fs answer 412; VersityGW and RustFS answered `NoSuchKey` in my probe. | Treat 404 and 412 as the same "lost CAS". `object_store` already converts 404 to `Precondition` for `PutMode::Update` (HIGH, source). |
+| `punch` (free blocks) | None. | `can_punch() = false`; GC frees space by deleting whole objects, so packs on S3 should be small enough to delete (this is a design input for pack size, and a real difference between the prototypes). |
+| `map_run` (mmap) | None. | Already optional (`Option<RunMap>`); S3 returns `None` and lookups use ranged GET. |
+| rename | None (copy + delete, not atomic). | Do not put "rename" in the trait for S3; use `write_durable` of the final name. |
+| list | `ListObjectsV2` with prefix and delimiter, 1,000 keys per page. | Fine for `list()`; paginate; no ordering guarantee beyond lexicographic. |
+
+## Probe results (run 2026-12-02 in OrbStack Docker, x86_64 host, `amazon/aws-cli:latest` as client)
+
+Sequence: create twice with `--if-none-match '*'`; `--if-match` with a wrong ETag; `--if-match` with the right ETag; `--if-match` on a missing key; ranged GET `bytes=1-3`; then 12 parallel creates of one key (small body) and 12 parallel `If-Match` writes with one ETag; then 8 parallel creates of one key with a **40 MB body** (the check runs at the start of each request while all bodies are still in flight, so a "check, then write" server lets several through).
+
+| Server (version, image) | create 2nd time | wrong `If-Match` | `If-Match` on missing key | ranged GET | race, small body | CAS race | race, 40 MB body | Verdict |
+|---|---|---|---|---|---|---|---|---|
+| VersityGW v1.11.0 (`versity/versitygw`, posix) | 412 | 412 | `NoSuchKey` | ok | 1 winner | 1 winner | **1 winner** | Use (main) |
+| RustFS 1.0.7 (`rustfs/rustfs`) | 412 | 412 | `NoSuchKey` | ok | 1 winner | 1 winner | **1 winner** | Use (second) |
+| s3s-fs 0.17.0 (`cargo install s3s-fs --features binary`) | 412 | 412 | 412 | ok | 1 winner | 1 winner | **8 winners** | Smoke tests only |
+
+- Evidence is HIGH for these rows, with a limit: the CLI starts processes about 100 ms apart, so the small-body races are weak; only the big-body race is strong. A threaded in-process race test with `object_store` (N threads, `PutMode::Create`, one key, repeat 1,000 times) must be the **first S3 task** and gate the server choice. It also proves the client path.
+- The s3s-fs result matches its code: `put_object` calls `object_path.exists()` and writes later, with no lock (HIGH, 0.17.0 source). It is a fine mock for "does the code speak S3", not for "is my lock correct".
+- VersityGW has open issues on concurrent PutObject/DeleteObject on one key (#2200) and on torn objects in sidecar mode after SIGKILL (#2708) (MEDIUM, issue titles). Use the plain `posix` mode as in the probe; do not use `--sidecar`. Do not use it to prove crash behavior of the server itself; crash semantics of S3 come from the AWS docs and from the mock.
+- Not probed: Garage (`dxflrs/garage`, Hub tags are commit hashes, pushed 2026-12-02), SeaweedFS (4.56, 2026-11-30; issue #12208 shows concurrent `If-None-Match` CompleteMultipartUpload had a race, now closed). The Garage compatibility page lists the multipart, list and copy endpoints as implemented but says nothing about conditional headers (LOW). Garage needs a cluster layout step before use. Skip both in v2.5 unless the owner wants a real "distributed" server later.
+- Real AWS S3 is not in CI (no account in a public repo). Its behavior is specified by the AWS doc page "How to prevent object overwrites with conditional writes" (HIGH: fetched): first of concurrent writers wins, others get 412; 409 on a racing delete; `CompleteMultipartUpload` fails with 412 if another writer created the key during the upload. The prototype tests must include this "multipart lost the race" case against the fault mock, because no local server above is guaranteed to produce it.
 
 ## Installation
 
 ```bash
-# Nothing to install. No Cargo.toml dependency changes.
-# Optional clean-up (not needed for v2.4): `bincode`, `redb`, `tokio` are in
-# [workspace.dependencies] but no crate uses them.
+# New crate (name decided in the roadmap), feature "s3" off by default in the daemon build
+# crates/<s3-backend>/Cargo.toml
+#   [dependencies]
+#   object_store = { version = "=0.14.2", default-features = false, features = ["aws"], optional = true }
+#   tokio        = { version = "1.54", default-features = false, features = ["rt-multi-thread", "time"], optional = true }
+#   futures      = { version = "0.3", default-features = false, features = ["std"], optional = true }
+#   [features]
+#   s3 = ["dep:object_store", "dep:tokio", "dep:futures"]
+
+# Test servers (Docker, one network)
+docker network create s3t
+docker run -d --name vgw --network s3t -e ROOT_ACCESS_KEY=testuser -e ROOT_SECRET_KEY=testsecret \
+  -v "$PWD/vgw-data:/data" versity/versitygw:v1.11.0 --port :7070 posix /data
+docker run -d --name rfs --network s3t -e RUSTFS_ACCESS_KEY=rustfsadmin -e RUSTFS_SECRET_KEY=rustfsadmin \
+  -v "$PWD/rfs-data:/data" rustfs/rustfs:1.0.7 /data
+
+# Client config in tests: endpoint http://vgw:7070, region us-east-1, path-style, allow_http, static keys
+#   AmazonS3Builder::new().with_endpoint(..).with_region("us-east-1").with_allow_http(true)
+#       .with_bucket_name("slicefs").with_access_key_id(..).with_secret_access_key(..)
+#       .with_conditional_put(S3ConditionalPut::ETagMatch)
+# Create the bucket once (aws s3api create-bucket) before the test run.
 ```
+
+Notes for CI (GitHub Actions `ubuntu-latest`, public repo): `docker run` the server in a step (or a `services:` container), wait on a port check with a loop (not a fixed sleep), run the Rust tests in the existing Linux test container on the same network. Pin the server image by tag (and digest once chosen); both listed images have amd64 and arm64 builds, so OrbStack on either Mac architecture works. Do not run the S3 lane on every PR if it costs minutes; follow the repo's "short waits, heavy runs by hand/main/ci" rule: a quick lane with the in-process `MemIo`-style fault mock on every PR, the VersityGW lane on `main` and by hand.
+
+## Alternatives Considered
+
+| Recommended | Alternative | When to Use Alternative |
+|-------------|-------------|-------------------------|
+| `object_store` 0.14.2 | `aws-sdk-s3` 1.163.0 (+ `aws-config` 1.13.4, MSRV 1.94.1) | Real AWS fidelity (SSE-KMS, S3 Express, every checksum) is needed. Costs 266 unique crates vs 168, async only, a much larger compile. Has `if_none_match` and `if_match` on PutObject and CompleteMultipartUpload. Not worth it for a prototype comparison. |
+| `object_store` 0.14.2 | `opendal` 0.59.5 (MSRV 1.91; `blocking` feature) | Many backends from one API are wanted. Has a blocking `Operator` and per-service capability flags, 137 crates with `services-s3`. But its blocking operator needs a tokio runtime handle at construction, it is 0.x with frequent breaking releases (0.59 now), and it hides S3 details (for example, multipart conditional behavior) that the comparison must see. Study the `Capability` struct; do not depend on it. |
+| `object_store` 0.14.2 | `rusty-s3` 0.12.0 (sans-IO signing, MSRV 1.89) + `ureq` 3.5.2 (sync HTTP) | A truly sync client with no tokio at all, 102 crates. Real option for the final product if the owner wants no async code in the daemon. **Unverified for this work:** I did not check conditional-header signing, multipart orchestration, XML parsing and retries there; you write the multipart state machine and retries yourself. Decide after the prototypes if the S3 backend survives. |
+| `object_store` 0.14.2 | `rust-s3` 0.39.0 with feature `sync` (attohttpc) | Same wish for sync; 121 crates with `sync-rustls-tls`. It has `put_object_with_headers` (so an `If-None-Match` header can be set) but I did not verify error mapping or multipart in sync mode. LOW. |
+| VersityGW | `s3s-fs` as the only server | Never for CAS or lock tests (not atomic). Good for in-process smoke tests with no Docker. |
+| VersityGW + RustFS | SeaweedFS 4.56, Garage | Only when testing against a "real" clustered store. Not probed; see above. |
 
 ## What NOT to Use
 
-| Do not add | Reason |
-|------------|--------|
-| `uuid`, `getrandom`, `rand` | ~35 lines of std; `/dev/urandom` precedent exists. |
-| `chrono`, `time`, `jiff`, `humantime` | Epoch seconds and an existing formatter are enough. |
-| `bincode`, `postcard`, `rkyv`, `borsh`, `ciborium` | Not canonical/specified for content-addressed objects; the repo hand-writes all formats. |
-| `fs2`, `fd-lock`, `fs4`, `nix`, `rustix` | `File::try_lock` is in std and in use. |
-| `notify`, `inotify`, `tokio`, `mio`, a socket library | The request file is polled; the socket belongs to #87. |
-| `git2`, `gix` | Git object layout and SHA-1 are not wanted; the commit is a 150-byte SliceFS object under the store's own hash. |
-| A second database (`redb`, SQLite, `fjall`) | A second crash-safety story; the segments already do the job. (`fjall` was already rejected in v2.1.) |
+| Avoid | Why | Use Instead |
+|-------|-----|-------------|
+| MinIO (`minio/minio`) as the CI server | The GitHub repo is marked archived and its README says it is no longer maintained (last release 2025-10-15; `docker manifest inspect minio/minio:latest` returned "denied: authentication required" on 2026-12-02). A test server that gets no fixes will drift from S3. | VersityGW, RustFS |
+| LocalStack | Repo archived (last release v4.14.0, 2026-02-26). | VersityGW, RustFS |
+| `rusoto` | Dead for years; replaced by the official SDK. | `object_store` |
+| `aws-sdk-s3` in the daemon default build | 266 crates, async, long compile, no gain for the abstraction decision. | `object_store` behind feature `s3` |
+| tokio, reqwest, TLS in the default daemon build | S3 is prototype and bench work in v2.5. The local FS backend must not pay compile time, binary size or attack surface for it. | Cargo feature `s3` in its own crate; the daemon enables it only when a later milestone ships S3 |
+| A second S3 client for "comparison" | The three prototypes must differ in the abstraction, not in the HTTP client. | One client, one set of server settings, for all three |
+| `sled` (0.34.7, last release 2024-10-11) | Unmaintained. KV emulation is out of scope now anyway. | Nothing in v2.5 |
+| `fjall` 3.1.13, `rocksdb` 0.25.0, `redb` 5.0.1 as "KV backend" | Not needed without the NVMe KV backend; the repo already decided against fjall for the chunk index (second-process open, size). | Nothing in v2.5 |
+| Trait methods that need random-offset writes, truncate, rename or hole punch on every backend | S3 cannot do them; a trait that requires them forces an emulation layer that hides cost. | Optional capabilities, queried (`can_punch`-style), or whole-object semantics |
+| Treating a passing s3s-fs run as proof of lock or CAS correctness | It admitted 8 of 8 concurrent creates. | The race gate on VersityGW and RustFS plus the fault mock |
+
+## Stack Patterns by Variant
+
+**If the prototype writes packs and segments as objects (no append):**
+- Use `put_multipart` (`WriteMultipart`) with a fixed bounded window (5 MiB part size, at most a few parts in flight), upload on seal, finish with `CompleteMultipartUpload`.
+- Because the "no whole file in RAM" rule applies on the S3 path too. Add an abort of unfinished uploads on open (`list_multipart` is not in `object_store` 0.14.2's main trait; use a lifecycle rule or a name-based cleanup; check the `MultipartStore` trait in `object_store::multipart` in the first S3 task).
+
+**If a record must be visible before a pack is sealed (root log, write log):**
+- Use small immutable segment objects (one PUT each), and a head pointer object updated with `If-Match` (or a create-if-absent chain `seg-<n>`).
+- Because S3 has no append and `If-None-Match` on a numbered key gives a lock-free "append" with one winner.
+
+**If the backend is the fault mock:**
+- Extend the existing `MemIo` pattern (counted, failable operations) to the new trait, and add S3-specific faults: 412 on create, 409 on racing delete, 404 on `If-Match`, multipart `Complete` that loses a race, a part upload that fails after N parts, a response lost after the PUT succeeded (duplicate retry).
+- Because no local server produces these on demand, and `object_store` retries make "response lost" real.
+
+## Version Compatibility
+
+| Package A | Compatible With | Notes |
+|-----------|-----------------|-------|
+| `object_store` 0.14.2 (MSRV 1.85) | repo toolchain 1.100.0 (Dockerfile `rust:1.100.0-bookworm`) | OK. The host has 1.100.0 and 1.85 installed. |
+| `object_store` feature `aws` | pulls `reqwest` (rustls) and `aws-lc-rs` | `aws-lc-rs` needs a C compiler and cmake-free build on Linux amd64/arm64 in the Docker image (not built here; check in the first S3 task, the `ring` feature is the fallback; `aws-base` + own HTTP client is the way to avoid reqwest entirely). |
+| `s3s-fs` 0.17.0 (MSRV 1.96, edition 2024) | toolchain 1.100.0 | OK. Built and run in `rust:1.100.0-bookworm` on 2026-12-02 (about 3 minutes). |
+| `opendal` 0.59.5 | MSRV 1.91 on crates.io (the repo `main` says 1.95: read the published crate, not `main`) | Reference only. |
+| `tokio` 1.54.1 | `object_store` 0.14.2 | OK (crate resolves). Keep tokio out of the crates `chunk-store` and `metadata`. |
+| `aws-sdk-s3` 1.163.0 | MSRV 1.94.1 | Alternative only. |
+
+## Future: NVMe KV (postponed by the owner; notes only)
+
+- **Blocker:** every simulator that speaks NVMe KV is a **kernel module or a VM**, not a library. **NVMeVirt** (`snu-csl/nvmevirt`, last commit 2026-11-19, no releases or tags, kernel 5.15+ recommended) is a Linux kernel module that needs kernel headers, a reserved physical-memory range given with the `memmap=` boot parameter (a reboot), and dedicated CPUs. That cannot run in a Docker container on OrbStack (containers share OrbStack's own VM kernel; module building is "possible but not supported" per the OrbStack docs) or on a GitHub-hosted runner (no reboot, no boot parameters). The host here is x86_64 (Docker server `linux/amd64`, kernel `7.2.12-orbstack`), so the Apple-Silicon "no nested KVM" argument does not apply; still, nothing was tested. (MEDIUM)
+- **Standard mismatch:** NVMeVirt's KV device uses Samsung-style opcodes (store 0x81, retrieve 0x90, delete 0xA1, iterate 0xB1/0xB2, exist 0xB3), not the ratified NVMe KV Command Set (store 0x01, retrieve 0x02, list 0x06, delete 0x10, exist 0x14; command set identifier 1). (MEDIUM: `nvme.h` on `main` vs `libnvme` and `xNVMe` headers.)
+- **Key size:** the standard KV command carries the key inside the command, 16 bytes (SNIA Q&A; the xNVMe command struct has two 64-bit key words). SliceFS IDs are 32-byte BLAKE3. A KV backend needs a key mapping rule (prefix plus collision check, or keys that are not full IDs). (MEDIUM)
+- **Others:** QEMU's `nvme` device implements spec 1.4 and no KV or computational commands in its docs (LOW-MEDIUM). FEMU 9.0.1 (2024-06-20, QEMU-based) needs a VM. xNVMe 0.8.1 (2026-11-24) is the active user-space library; it has the KV opcodes in its headers and talks to devices through io_uring passthrough, `/dev/ng*` or SPDK, but it is not a simulator. SPDK v26.09 is active. OpenMPDK/KVSSD has a user-space KV emulator behind the SNIA KV API, but its last release is v1.4.0 (2019) (MEDIUM). No emulator of the NVMe Computational Programs command set was found; the SNIA material is a proposal (LOW). GitHub runners expose `/dev/kvm` for 2-vCPU Linux runners since 2024-04 after a udev rule step (MEDIUM, GitHub changelog), so a QEMU-based lane might be possible later on x86.
+- **Recommended later path:** a user-space KV emulation behind the same trait for CI, which the in-memory fault mock already is; NVMeVirt only as a manual lane on a Linux x86 VM or machine with a boot parameter.
 
 ## Sources
 
-- Repo (HIGH, read on 2026-11-29): `Cargo.toml` and `crates/*/Cargo.toml` (dependency list),
-  `crates/metadata/src/segment/{mod,reader}.rs` (record framing, unknown types skipped),
-  `crates/metadata/src/store.rs` (`rotate_wal`, snapshot seed), `crates/metadata/src/mount_lock.rs`,
-  `crates/slicefs-cli/src/header.rs` (`StoreLock`, flags, `boundary-salt`),
-  `crates/slicefs-cli/src/online_gc.rs` (request file, heartbeat, poll), `crates/slicefs-cli/src/content.rs`
-  (`/dev/urandom`), `crates/slicefs-cli/src/util.rs`, `snapshot.rs` (time), `docs/design/store-format.md`.
-- GitHub issues #86, #88, #89, #90, #91 (`gh issue view`, HIGH).
-- crates.io API (HIGH for versions): `uuid` 1.29.3, `getrandom` 0.4.3, `humantime` 2.4.0, `jiff` 1.0.3,
-  `bincode` 3.0.0 (latest stable; the workspace pins `2`, unused).
-- RFC 9562 (UUID version 7 layout, counter method) (MEDIUM: from knowledge, not re-fetched).
-- crates.io `uuid` 1.29.3 dependencies API: `getrandom` is an optional dependency (HIGH). `Cargo.lock`: `getrandom` 0.4.2 (via `tempfile`) and 0.3.4 (via `fastbloom`, `rand_core`, `jobserver`) are already present; no `uuid` (HIGH).
-- `crates/metadata/src/wal/*.rs`, `store.rs` `create_snapshot`/`log_wal_entry`, `slicefs-cli/src/gc.rs`, `snapshot.rs` (HIGH: read for the durability and mounted-store notes).
+- crates.io API (2026-12-02): `object_store` 0.14.2, `aws-sdk-s3` 1.163.0, `aws-config` 1.13.4, `opendal` 0.59.5, `s3s` / `s3s-fs` 0.17.0, `rust-s3` 0.39.0, `rusty-s3` 0.12.0, `ureq` 3.5.2, `tokio` 1.54.1, `futures` 0.3.34, `fjall` 3.1.13, `sled` 0.34.7, `redb` 5.0.1, `rocksdb` 0.25.0. MSRVs from the per-version crates.io record. HIGH.
+- `object_store-0.14.2.crate`, `s3s-fs-0.17.0.crate`, `opendal-0.59.5.crate` unpacked and read (feature names, `PutMode`, `PutMultipartOptions`, `S3ConditionalPut` default, s3s-fs `put_object`). HIGH.
+- `apache/opendal` `core/core/src/types/capability.rs` and `blocking/operator.rs` on `main` (capability field names, blocking operator needs `Handle::try_current`). MEDIUM.
+- AWS S3 User Guide, "How to prevent object overwrites with conditional writes" (fetched 2026-12-02); AWS What's New 2024-08 and 2024-11. HIGH.
+- tokio docs, `runtime::Handle::block_on` (fetched 2026-12-02). HIGH.
+- Probe runs against VersityGW v1.11.0, RustFS 1.0.7, s3s-fs 0.17.0 in OrbStack Docker, 2026-12-02. HIGH (see limits above).
+- GitHub API: repo state of `minio/minio` (archived), `localstack/localstack` (archived), `versity/versitygw`, `rustfs/rustfs`, `s3s-project/s3s`, `snu-csl/nvmevirt`, `OpenMPDK/xNVMe`, `MoatLab/FEMU`, `spdk/spdk`, `OpenMPDK/KVSSD`. Docker Hub tag lists. HIGH for dates.
+- RustFS `docs/architecture/s3-compatibility-matrix.md`; VersityGW and SeaweedFS issue titles. MEDIUM.
+- NVMe: `libnvme` `types.h`, `xNVMe` `libxnvme_spec.h`, `nvmevirt` `nvme.h` and README; SNIA "NVMe key value standard Q&A"; QEMU NVMe emulation docs; OrbStack machines docs; GitHub changelog 2024-04-02 (KVM on 2-vCPU runners). MEDIUM. The ratified KV spec PDF (1.0e) could not be read as text; the opcode and key-size facts come from the headers and the SNIA Q&A.
+- Garage S3 compatibility page (no statement on conditional headers). LOW.
+
+---
+*Stack research for: SliceFS v2.5 Storage backends (S3 client, S3 test servers, sync bridge; NVMe KV postponed)*
+*Researched: 2026-12-02*
