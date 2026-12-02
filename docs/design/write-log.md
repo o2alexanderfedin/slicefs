@@ -462,13 +462,14 @@ The parts:
 6. A clean unmount, then the ref check (`crash_load refs-check`) on the
    unmounted store:
    - a ref with a `D` for `create` is in `root list`, with the printed ID
-     and its name;
-   - a ref with a `D` for `delete` is not in `root list`;
-   - the one command in flight (an `S` with no `D` or `E`) can have run or
-     not;
+     and its name, when no later command of the round deleted it;
+   - a ref with a `D` for `delete` is not in `root list`, and the `D`
+     names the ID of the delete;
    - an `E` is correct only with one of the two texts of a mount that
      ended (`ended before it answered request`, `are gone with no
      answer`);
+   - the one command in flight (an `S` with no `D` or `E`, or an `S` with
+     an `E` that has one of the two texts) can have run or not;
    - each ref of the actor from earlier rounds is still there, and there
      is no ref of the actor that it did not make;
    - `slicefs root log` reads every ref of `root list`;

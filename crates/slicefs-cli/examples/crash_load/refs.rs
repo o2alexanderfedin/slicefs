@@ -563,6 +563,9 @@ mod tests {
         assert!(o.model_out.is_empty());
         let o = run(&j, &[(A, "r0-1")], &model);
         assert!(has(&o, &format!("deleted ref {A} is back")), "{:?}", o.reasons);
+        // A delete that printed another ID than the one it was asked for.
+        let o = run(&format!("S 1 delete {A}\nD 1 {B}\n"), &[], &model);
+        assert!(has(&o, &format!("command 1 (delete {A}) printed the ID {B}")), "{:?}", o.reasons);
     }
 
     /// A ref that this round made and then deleted is not there, and a ref
@@ -672,6 +675,10 @@ mod tests {
         assert!(check_tag(&parse_listing(&tag("dd")).unwrap(), "t0", "cc").unwrap_err().contains("target dd, not cc"));
         assert!(check_tag(&parse_listing(&listing(&[])).unwrap(), "t0", "cc").unwrap_err().contains("no ref named t0"));
         assert!(check_tag(&parse_listing(&listing(&[(B, "t0")])).unwrap(), "t0", "bb").unwrap_err().contains("a branch, not a tag"));
+        let two = format!(
+            r#"{{"schema":1,"refs":[{{"id":"{A}","kind":"tag","name":"t0","target":"cc"}},{{"id":"{B}","kind":"tag","name":"t0","target":"cc"}}]}}"#
+        );
+        assert!(check_tag(&parse_listing(&two).unwrap(), "t0", "cc").unwrap_err().contains("2 refs are named t0"));
     }
 
     #[test]
