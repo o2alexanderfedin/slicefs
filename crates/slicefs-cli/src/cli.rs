@@ -442,7 +442,8 @@ pub enum RootCmd {
     /// parent that is gone, in whole or in part (a GC frees such a parent
     /// one object at a time); the last line is then `(pruned)` and the short
     /// hash of that parent. A parent whose objects are all in the store and
-    /// do not read is an error. With `--json`, the
+    /// do not read is an error, and so is a parent that is gone while a ref
+    /// or the head names it (every GC keeps those whole). With `--json`, the
     /// command prints full 66 digit hashes. It takes no lock, so it also runs
     /// while the store is mounted.
     Log {

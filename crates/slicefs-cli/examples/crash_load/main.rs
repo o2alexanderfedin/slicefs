@@ -130,7 +130,7 @@ enum Cmd {
     },
     /// Check the refs of an unmounted store against the journal (a journal
     /// that is not there is an empty one) and the model of the actor; print
-    /// `refs-check: pass d=<n> s=<n> inflight=<label|-> refs=<n> weak=<n>`.
+    /// `refs-check: pass d=<n> s=<n> inflight=<label|-> refs=<n> linked=<n>`.
     RefsCheck {
         /// The `slicefs` binary.
         #[arg(long)]
@@ -153,6 +153,11 @@ enum Cmd {
         /// of main for the commit rule.
         #[arg(long)]
         crashed: Option<PathBuf>,
+        /// The log of the mounts of the store (their stderr): the links
+        /// `commit=<hash> parent=<hash>` of each commit, for the part of the
+        /// chain of main that a GC freed.
+        #[arg(long)]
+        mount_log: Option<PathBuf>,
     },
     /// Poll DIR (the `ctl/` of a store) every 200 microseconds until a
     /// request of the class WANT runs; print its label and exit 0, or exit 4
@@ -298,7 +303,7 @@ fn main() -> ExitCode {
             daemon_pid,
             tag_target: &tag_target,
         }),
-        Cmd::RefsCheck { bin, store, journal, model_in, model_out, tag_name, tag_target, crashed } => refs::run_check(&refs::CheckArgs {
+        Cmd::RefsCheck { bin, store, journal, model_in, model_out, tag_name, tag_target, crashed, mount_log } => refs::run_check(&refs::CheckArgs {
             bin: &bin,
             store: &store,
             journal: &journal,
@@ -307,6 +312,7 @@ fn main() -> ExitCode {
             tag_name: &tag_name,
             tag_target: &tag_target,
             crashed: crashed.as_deref(),
+            mount_log: mount_log.as_deref(),
         }),
         Cmd::Watch { ctl, want, limit_ms } => Ok(match refs::watch(&ctl, &want, std::time::Duration::from_millis(limit_ms)) {
             Some(label) => {

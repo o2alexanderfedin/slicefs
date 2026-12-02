@@ -839,6 +839,18 @@ message:
 commit <66 hex digits> is in the store but does not read: <reason>
 ```
 
+A parent that a ref names is never `(pruned)`; if it is gone, that is an
+error. The same holds for the head commit of the store. Every GC keeps
+these commits whole. If such a parent is not in the store, the command
+stops with exit code 1 and this message:
+
+```
+commit <66 hex digits> is not in the store, but a ref or the head names it; run slicefs scrub
+```
+
+If it is gone only in part, the message is the `does not read` message
+above.
+
 The target commit of the ref is not a weak link: a GC keeps all of its
 objects. If it is not in the store, the command stops with exit code 1 and
 this message:

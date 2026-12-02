@@ -515,16 +515,32 @@ Phase 36 (OPS-02). In the kill and the stop mode, a ref actor
   not read).
 - The model (`refs.model`): one line `<ref ID> <name> <kind> <target>` for
   each ref of the actor that the check of the last round found.
-- The daemon check: before each command the actor reads
+- The freeze before the kill (kill mode; review WR-02): just before
+  `kill -9` of the daemon, the driver sends SIGSTOP to the process group of
+  the actor (`freeze_actor` in `crash.sh`). It then waits until each
+  process of the group is stopped (`T`) or a zombie (`Z`) in
+  `/proc/<pid>/stat`, because a process in a system call stops only when
+  the call returns. A group that does not stop within 2 s ends the round
+  with `HANG step=refs-freeze`. So no command of the actor starts or goes
+  on after the kill: a command that found the store lock of the dead
+  mount free would run offline on the crashed store (an offline `root
+  commit` replays and commits the write log) before the copy and the
+  remount. The kill on sight freezes the actor too, before its kill. The
+  command in flight then has an `S` record and no end.
+- The stop before the remount (kill mode): after the load processes end,
+  the driver kills the frozen process group (SIGKILL; it never sends
+  SIGCONT, which would let the command run offline). The actor must end
+  with status 137 (that kill); an actor that ended before the freeze (the
+  daemon was gone before the kill, or a command failed) fails the round.
+  In the stop mode, the actor ends with the container. A stop round in
+  which the actor ends before the stop fails.
+- The daemon check: before each command the actor also reads
   `/proc/<pid>/stat` of the daemon. A daemon that `kill -9` ended is a
   zombie until the driver reaps it, so `kill -0` is not enough. When the
   daemon is gone, the actor stops with status 3. It also stops with status
-  3 after a `Gone` text, and with status 1 after any other error.
-- The stop before the remount (kill mode): after the load processes end,
-  the driver waits for the actor (status 3), then kills its process group.
-  So no command of the actor runs offline beside the copy and the remount.
-  In the stop mode, the actor ends with the container. A stop round in
-  which the actor ends before the stop fails.
+  3 after a `Gone` text, and with status 1 after any other error. This
+  check alone has a race: a kill between the check and the start of the
+  command lets the command run offline. The freeze closes that race.
 - The kill on sight (kill mode, `kill=sight`, half of the rounds by the
   round seed): after the kill time, `crash_load watch` reads `ctl/` of the
   store every 200 microseconds. It looks for an `<id>.running` file (a
@@ -595,15 +611,23 @@ CONTEXT [Oracle] of Phase 36):
 4. A `root commit` with a `D` printed a commit hash H. The driver copies
    the crashed store before the remount (the remount and the unmount make
    newer commits), and the rule reads `root log` of `main` in that copy.
-   It passes when H is the target of `main` or is in its chain. It fails
-   when the target of `main` before the command (in the `S` record) is in
-   the chain and H is not: `main` went back, and the acknowledged commit
-   is lost. A parent is weak, so a GC frees a commit that `main` moved past,
-   and the walk ends at the first pruned parent. A walk that ends at a
-   pruned parent after at least one commit, with neither H nor the commit
-   before in the chain, passes (`weak=` counts these). Any other chain
-   fails. A snapshot also gives a tag at H (rule 1), and that tag keeps H,
-   so the snapshot rule is the strong one.
+   The rule passes only when it shows that H is the target of `main` at
+   the crash or an ancestor of it: H is in the chain, or H is the pruned
+   parent at its end, or the parent links of `mount.log` lead from that
+   pruned parent to H. A parent is weak, so a GC frees a commit that
+   `main` moved past, and the walk in the store ends at the first pruned
+   parent. Each commit of a mount logs its link (`[commit-cut]
+   finish_ms=<ms> commit=<hash> parent=<hash>`; `parent=-` when the commit
+   wrote no commit object), so the log carries the chain on past the
+   pruned parent (`linked=` counts the commits that passed this way). The
+   rule fails when the target of `main` before the command (in the `S`
+   record) is in the chain or on the links before H (`main` went back, and
+   the acknowledged commit is lost), and when the chain or the links end
+   before H. A snapshot also gives a tag at H (rule 1), and that tag keeps
+   H whole.
+   Phase 36 review WR-01: before this rule, any chain that ended at a
+   pruned parent passed (`weak=`), so a crash that took `main` back past an
+   acknowledged commit could pass.
 5. An `E` is correct only with one of the two texts of a mount that ended
    (`ended before it answered request`, `are gone with no answer`). Any
    other `E` fails the round.
@@ -628,10 +652,11 @@ actor name that the actor did not make.
    rounds (`kill=sight`, from the round seed), the kill comes after the
    kill time, on sight of a live request of the class `want=` (see "The
    ref actor"; at the limit of 20 s it is a time kill,
-   `kill=sight-limit`). The ref actor sees that the daemon is gone before
-   its next command and stops with status 3. Then the driver stops its
-   process group, so that no command runs offline beside the remount. In
-   the stop mode, `docker kill` stops the actor with the container.
+   `kill=sight-limit`). Just before the kill, the driver freezes the ref
+   actor (SIGSTOP of its process group, see "The ref actor"); after the
+   load ends, it kills that group. So no command of the actor runs
+   offline beside the copy and the remount. In the stop mode, `docker
+   kill` stops the actor with the container.
 3. A copy of the store as the crash left it (`crashed`), and a scratch
    copy of it for the commit rule (`crashed-check`; `root log` can write
    lock files, so `crashed` stays as the crash left it). `live=yes` when
@@ -771,8 +796,9 @@ The runs of 2026-12-01, on a Mac with OrbStack (Docker, Linux kernel
   was killed live at least once. Every round had `scrub=clean`; 19 rounds
   had `ro=ok` (round 1 had no tag or pin of the actor, `ro=-`). In 3 rounds
   (the 3 rounds with an online GC, `gcs=1`), 27 acknowledged commits passed
-  the commit rule only at a pruned parent (`weak=12`, `9` and `6`); in the
-  other 17 rounds, `weak=0`.
+  the old commit rule only at a pruned parent (`weak=12`, `9` and `6`); in
+  the other 17 rounds, `weak=0`. The old rule did not prove these 27
+  commits (review WR-01); see the run after the fix below.
 - `crash stop`: every round had `scrub=clean`, `refs=` from 19/20 to
   28/28, and `ro=ok` in 4 of 5 rounds (round 1: `ro=-`); `weak=0` in each
   round. This run used the build before the fix of `root log` below; that
@@ -784,6 +810,23 @@ The runs of 2026-12-01, on a Mac with OrbStack (Docker, Linux kernel
   `root log` now reads such a parent as pruned.
 - CI (`crash.yml`) runs 50 rounds of each mode on a push to `main` or to a
   `ci/` branch (see "When it runs").
+
+The run after the fixes of review WR-01 (the commit rule with the links of
+`mount.log`) and WR-02 (the freeze of the actor), 2026-12-02, same host,
+base seed `f86766be31cedd42`, build `0831989` (`dirty=no`): `crash kill`,
+10 rounds, PASS, 527 s, `live=yes` in 6 of 10 rounds (`clone` 2, `commit`
+1, `pin-ref` 1, `pin-rm` 1, `snapshot` 1). Every round had `scrub=clean`
+and `ro=ok`. In the 4 rounds with an online GC (`gcs=1`), 28 acknowledged
+commits passed through the links of the log past a pruned parent
+(`linked=10`, `9`, `1` and `8`); in the other 6 rounds, `linked=0`. No
+round ended with `refs-freeze`.
+
+A second run on the build with all fixes of the review (WR-03 changed
+`root log`, which the oracle uses), build `63a86a2` (`dirty=no`), base
+seed `a10f5df42380af49`: `crash kill`, 10 rounds, PASS, 451 s, `live=yes`
+in 5 of 10 rounds (`clone-tag`, `commit`, `pin-ref`, `pin-rm`, `snapshot`,
+1 each), `scrub=clean` and `ro=ok` in every round, `linked=9` in the one
+round with an online GC.
 
 The soak run of 2026-11-29 on a GitHub `ubuntu-latest` runner used an older
 store format (before format 9) and no ref actor: 2 hours, 12 cycles,
@@ -856,11 +899,13 @@ The run log:
   of the journal of the ref actor. `live=yes` when the kill came during a
   ctl request, and `liveop=` is the label of that request. `ro=` is `ok`,
   `bad` or `-` (the read-only mount of a tag or pin of the actor).
-- The ref check prints `refs-check: pass d= s= inflight= refs= weak=`
+- The ref check prints `refs-check: pass d= s= inflight= refs= linked=`
   (`inflight=` is the label of the command in flight or `-`; `refs=` is the
-  count of all refs; `weak=` counts the commits that passed only at a
-  pruned parent), or one `refs-check: FAIL <reason>` line for each rule
-  that does not hold.
+  count of all refs; `linked=` counts the commits that passed through the
+  links of `mount.log`, past a pruned parent), or one `refs-check: FAIL
+  <reason>` line for each rule that does not hold. Runs before the fix of
+  review WR-01 printed `weak=`: the commits that passed only at a pruned
+  parent, with no proof.
 - The soak: a `steps cycle=<C> ...` line with the step times in ms, a
   `cycle <C>/<n> ... vmhwm_mib= store_mib= ... result=` line, and at the
   end `vmhwm cycles=<v1,...> first= last= max= cap=`.
