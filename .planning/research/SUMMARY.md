@@ -1,284 +1,220 @@
 # Project Research Summary
 
-**Project:** SliceFS, milestone v2.4 "Commits and refs" (#86, #88-#91)
-**Domain:** Git-like commits and refs on a content-addressed, deduplicating Rust FUSE file system with online GC
-**Researched:** 2026-11-29
-**Confidence:** MEDIUM-HIGH (facts about today's code are HIGH; the new design is a proposal, nothing is built or spiked)
+**Project:** SliceFS, milestone v2.5 "Storage backends"
+**Domain:** Storage-backend abstraction for a crash-safe, content-addressed dedup FUSE file system in Rust
+**Researched:** 2026-12-02
+**Confidence:** MEDIUM overall (HIGH on current code, crate versions and S3 server probes; MEDIUM on the three designs, which are untested proposals; LOW on NVMe CP/SLM/KV wire details)
 
 ## Executive Summary
 
-v2.4 adds two things to the store and makes everything else a consumer of them: a **commit object** (immutable, content-addressed, in the chunk store, with weak parent links that GC never follows) and a **ref registry** (a store-level set of mutable pointers, outside the metadata tree). Refs come in four kinds: branch (writable head), tag (immutable commit, replaces snapshots), pin (any object, optional TTL) and temporary branch (removed at unmount or at TTL). Every ref is a GC root. Retention is therefore "refs only": history lives exactly as long as some ref reaches it. This matches restic's weak `parent`, Dolt's O(1) prolly branch, and the Nix temp-root idea. It avoids the ZFS clone/origin dependency trap. The headline feature is a writable O(1) clone of a whole file system that shares every chunk.
+SliceFS already has one storage seam, `PackIo` in `crates/chunk-store`, and it covers only about half of the storage I/O. The other half is raw `std::fs`: write-log segments, the atomic head switch, the mount lock, the FORMAT header, the `ctl/` spool, GC request files, and temp files. The fault mock `MemIo` models `PackIo` only, so the log and head have no in-process fault injection today. Mature systems with an object-store backend (restic, kopia, git refdb, Delta, SlateDB, ZeroFS) all do the same three things. They use object-level verbs (put-once, ranged get, list, delete). They keep mutable pointers in a small, separate, compare-and-swap place. They use a few capability flags, not a matrix. None of them puts positional write, mmap or rename in the portable interface.
 
-All four researchers agree on the shape and on the stack: **add no new crate**. Hand-write the canonical commit encoding, UUIDv7 IDs (about 35 lines), the TTL parser and the registry records, in the repo's existing CRC-framed style. Use `serde_json` (already in the CLI) for the live-operation protocol. Use `File::try_lock` for locks. The registry lives in the existing segments. Live operations on a mounted store use a new per-request spool (`ctl/`) with its own thread. `gc.request` stays for GC only, and #87 replaces the transport later.
+Recommended approach: build a comparison harness before any prototype, then three prototypes that differ in where the line between SliceFS and the backend is drawn. A is file-ish (widen `PackIo`). B is blob + ref (CAS) + log. C is a batch `ObjectEngine` that owns placement. The harness is a lab outside the product workspace, with one facade, a shared conformance suite, a fault world with one `crash()`, and counts-first bench metrics. The bench scoring rule is pre-registered, as in v2.3 Phase 25. The research hypothesis, which the prototypes must be able to disprove, is that **C in batch form over B** is the only stack whose contract can live on a device, and that B alone is the smallest local change. A scores lowest on NVMe fit because its contract is POSIX-shaped. The NVMe 2.0 criterion therefore decides between B alone and C over B. Weight it at 20% with knock-outs on N2 (no host-only assumptions) and N4 (fallback and verification).
 
-The main risk is **data loss through GC**: a ref kind or ref source that one of the five root collectors does not see, or a ref created or deleted while a mark runs. The second risk is **losing registry records** at WAL rotation, because every commit seed deletes older segments and the reader silently skips unknown record types. The third is the **write log, which has no root identity**: after a crash on root B, mounting root A can replay or delete B's fsynced data. The mitigation is order and scope. Put the registry, the single root collector and the format flag in the first phase, before any command can make a second ref. Then prove the interleavings with tests (GC while refs change, kill -9 rounds with registry commands, a cross-root crash matrix).
+Main risks, in order: (1) a comparison that is biased by unequal effort, late criteria or noisy benches; (2) hidden whole-file reads and POSIX semantics (removed-but-readable files, rename, `sync_dir`) leaking into the trait; (3) wrong crash ordering ("root published before data is durable") on backends whose ack is already durable; (4) GC on object stores, which have no punch and where the touched-set protocol is in-process only; (5) a big-bang migration. Mitigations: pre-register criteria and gates, write the conformance suite first, use a mock with selectable ack models, keep the write log, `ctl/`, locks and scratch local-only in v2.5, and migrate in strangler steps, one PR each with the full suite green and the baseline checked.
 
 ## Key Findings
 
-Detail: `STACK.md`, `FEATURES.md`, `ARCHITECTURE.md`, `PITFALLS.md` in this directory.
+### Recommended Stack (see STACK.md)
 
-### Recommended Stack
+S3 stays lab-only in v2.5. It must not add tokio, TLS or an async runtime to the default daemon build.
 
-No `Cargo.toml` change. `bincode`, `redb` and `tokio` are in `[workspace.dependencies]` but unused; do not start using them for objects, registry or transport.
+**Core technologies:**
+- `object_store` 0.14.2 (feature `aws` only): S3 client shared by all three prototypes. It was the only candidate where conditional PUT (`PutMode::Create` and `Update`), ranged GET, multipart and retry were all checked in the published source. One client for all three keeps client choice out of the comparison.
+- Private multi-thread `tokio` runtime inside the S3 backend, with `rt.block_on` from plain `std::thread` workers. It must be multi-thread, because a current-thread runtime does not drive IO under `Handle::block_on`. Never call a backend method from inside a runtime task. Local FS never builds the runtime.
+- VersityGW 1.11.0 (posix mode, no `--sidecar`) as the main local S3 test server. RustFS 1.0.7 is the second one. Both gave exactly one winner in the concurrent create race with a 40 MB body.
+- `s3s-fs` 0.17.0 only for fast API smoke tests. It admitted 8 of 8 concurrent creates, so it must never back lock or CAS tests.
+- Do not use MinIO or LocalStack (both upstream repos archived), `rusoto`, `aws-sdk-s3` in the default build, or `sled`/`fjall`/`redb` as a "KV emulation".
+- No new crate for local FS, the mock or NVMe. `opendal` is reference reading only: copy the idea of its capability flags.
+- NVMe tooling is design input only. FEMU on `master` (pinned by commit; it has KV, Computational Programs and Subsystem Local Memory with eBPF) needs KVM and cannot run in OrbStack. NVMeVirt has no CP/SLM and non-standard KV opcodes. SPDK `kvmalloc` runs in Docker, for KV only. The v2.5 NVMe proof is an in-process device mock.
 
-**Core technologies (all already in the tree):**
-- `chunk-store` `put/get` and the existing write-hash ID: a commit is an ordinary content-addressed object, so there is no second hash function.
-- Hand-written canonical binary commit (`"SLCM"`, version, tree key, parents, time, node ID, message), like `SnapshotRecord` and the prolly nodes: byte-exact, re-hashable by another node, no serde-format dependency.
-- New `RecordType` values in `segment/mod.rs` with the existing type/len/seq/payload/crc32c frame: one crash-safety story, no second database.
-- `serde` + `serde_json` (CLI only) for `ctl/` request and result files: names and messages are free text.
-- `std::fs::File::try_lock` (already used by `StoreLock`) for per-root locks; `/dev/urandom` helper (already read for the boundary salt) for UUIDv7 and node ID. `getrandom` is the one cheap, already-linked optional dependency; `uuid` is acceptable but not needed.
-- Time: absolute `expires_at` as Unix seconds, one `now` captured per GC; a 15-line `value_parser` for `--ttl` (`30m`, `7d`).
+**Critical version/CI facts:** `object_store` needs MSRV 1.85 and the repo is on 1.100, so this is fine. `aws-lc-rs` needs a C compiler in the Docker image, with `ring` as the fallback. The S3 lane runs on `main` and by hand. PRs run only the fast in-process fault-mock lane (the repo's short-wait rule).
 
-### Expected Features
+### Expected Features (see FEATURES.md)
 
-**Must have (table stakes):**
-- Commit object with weak parents; "nothing changed" returns the current hash and writes nothing (#91).
-- Ref registry (create / head move / delete / property set) synced before a command returns; compare-and-swap head moves.
-- UUIDv7 IDs, strict selector resolution (full ID, unique prefix, unique name; ambiguous = error listing candidates; never silent on destructive commands); `root list` with shortest-unique-prefix display and `--json`.
-- `root create / list / set / unset / clone / delete / commit [--snapshot]`; O(1) clone with no clone/origin dependency; delete prints the final state hash.
-- `mount --root`, default root set at `seed`, per-root write lock.
-- GC marks from every live ref (all kinds, expiry honored) and from the mounted state; GC is race-safe against registry changes.
-- `pin add|list|rm` with lazy TTL; temporary branch, `mount <hash> --temp`, and reaping of temp branches left by a crash.
-- Live operations on a mounted store; scrub, stats and rehash speak refs; `snapshot` CLI removed; tests per issue acceptance criteria.
+**Must have (table stakes; the abstraction must express them):**
+- Immutable put with create-if-absent, durable on return, with streamed parts and no whole file in RAM.
+- Atomic publish of one small mutable pointer with an expected-old opaque `Version` token (head, MANIFEST, TRUST, FORMAT).
+- Ranged read plus length without a read, and list with a cursor (order never assumed; fixed-width hex names, sorted client-side).
+- Idempotent delete.
+- Durable log append with an explicit ack rule ("durable before visible"). On S3 the portable form is seal-as-object per group commit, because there is no append outside Express directory buckets.
+- An active-pack path that works with an unsealed, growing object (append + seal; positional writes stay a local extension).
+- Single-writer fence token. Today `mount_lock` is a racy exists-then-write.
+- Capability query that drives GC (punch vs rewrite) and lookups (mmap vs `read_at`).
+- Error kinds: NotFound, AlreadyExists, PreconditionFailed, Unsupported, Transient, Ambiguous, Permanent.
+- Coarse, batchable verbs (`exists_many`, `get_ranges`, `delete_many`). Cost is per request on S3 and per command on a device.
+- Host-only mechanisms (mmap, rename, host locks, positional write, directory sync, punch) are optional capabilities and never in the required contract.
+- Optional compute pushdown with a host fallback and a sampled host re-check.
+- A fault mock that runs the same trait, with two selectable crash models (dirty/durable window, and ack = durable) and S3 faults (412, 409/404, abandoned multipart, lost response, list page boundary).
 
 **Should have (differentiators):**
-- Per-ref TTL (git, IPFS and ZFS have none); promote temp branch to branch; strict ambiguity; idempotent commit and delete; registry properties as last-writer-wins events (keeps the decentralized goal open); `root log` / `show`; `--dry-run` on delete.
+- Capability-driven behavior instead of backend `if`s (extend `can_punch`, restic `HasAtomicReplace`).
+- Opaque version token that also lays the ground for #92.
+- Streaming upload with bounded memory (multipart, 5 MiB parts, 10,000-part cap, so part size must be derived from pack size).
+- Read coalescing for object stores. Every S3 bench is unfair without it, although it is not a trait verb.
+- A backend-independent crash oracle.
+- Typed object kinds with a cacheable flag.
 
-**Defer (v2.4.x or later):**
-- Directory-subtree pins (a directory has no object hash in format 8); reading a pinned file back out; `pin update`; retention policies as external pin creators; reflog, merge, per-ref space accounting (do not build); sync and remote-tracking refs (DIST-01..03); #87, #92.
+**Defer (not v2.5):**
+- The NVMe backend and real offload programs.
+- S3 Express append.
+- Hot/cold tiers and warm-up.
+- Several mounts (#92).
+- A real-endpoint run for R2, GCS and MinIO.
+- A remote write log.
 
-### Architecture Approach
+**Anti-features (kept out of the portable trait):** mmap, rename, `write_at`/`set_len` on a live object, S3 words (ETag, multipart) in the trait, read-modify-write fake append, reliance on list order, clock-only leases, whole-object `read()` of big objects, correctness that depends on a pushdown result, stock-KV limits written into the trait.
 
-A pure `registry.rs` and `commit.rs` in the `metadata` crate (no FUSE knowledge, testable without a mount). The CLI owns commands and the `ctl` spool. The registry checkpoint travels inside the `RootUpdate` seed so a commit's head and registry move atomically. Small live changes are `RefPut` / `RefDel` records. Every live registry change takes `commit_lock`, appends and syncs (returning errors, unlike `log_wal_entry`), then changes memory. GC roots come from one function, `Registry::gc_roots`, which reads commits and never follows parents. The mark functions keep their signatures. Replay returns one `StoreState` type from one function.
+### Architecture Approach (see ARCHITECTURE.md)
+
+All three designs are sync and object-safe. They stream parts and never take whole packs as `&[u8]`. They share one error type with kinds including `Ambiguous` and `CasConflict`. The designs stack: C over B over A, because `ChunkStore` already runs over any `PackIo`. The three prototypes need not be three full vertical stacks. Build `FilesOverBlobs` once as the shared S3 path for A and for C-on-A, and give B its own cheaper path.
+
+Rules R1 to R10 apply to every design. They are batch calls, self-contained request and response, no host-only assumptions, an `Epoch` fencing token on mutating calls, durability by `barrier`, `append -> offset` with the backend choosing the offset, the live set as ascending id batches, structured binary keys, a host fallback for every offloadable op, and limits from `info()`.
 
 **Major components:**
-1. `commit.rs`: encode/decode, `write_commit`, `read_commit`.
-2. `registry.rs`: `RefId`, `RefKind`, `TargetKind`, `RefEntry`, `Registry` (resolve, apply, checkpoint, `gc_roots`, expire).
-3. `segment/*`: new records, `StoreState`, `append_registry_segment` (offline writer that appends one record in a new segment and never rotates, so a pending write log survives).
-4. `store.rs`: registry field, owner and last commit, commit and seed built in `finish_inner` under `commit_lock`, `switch_base`.
-5. CLI: `root.rs`, `pin.rs`, `ctl.rs` (client + daemon thread), `mount.rs` (`--root`, temp, recovery, base switch), `seed.rs`, `header.rs`; `snapshot.rs` deleted.
+1. Facade (`Session`, `Candidate`, `World`) in a lab outside the product workspace. It is the comparison surface only and must never become the product trait.
+2. `FaultWorld` is one in-memory world (blob + ref + log + local) with one `crash()`, extending the `MemIo` model. Two small mocks sit on top: `DeviceMock` (SLM, zones, program registry, refuse/fail/wrong-result knobs, host-versus-device byte counters) and `KvLowerMock` (16-byte keys, unordered list that reorders on every write, `SINKE`/`SIKE`, prefix-only Retrieve, Flush as the durability point). About 600 lines, shared by all three prototypes, for conformance and counters only.
+3. Conformance suite of 14 properties, written before any prototype. It includes root-after-objects, torn writes, head CAS races, epoch/replay, GC pin protocol, bounded memory, batch equivalence, sweep tolerance, offload equivalence and refusal, and fencing.
+4. Bench driver. Counts first (syncs, requests by kind, bytes, GC copy bytes, peak RAM), wall time second with the A/A noise floor measured first. A baseline from the unmodified code is captured first.
+5. After integration: traits in `chunk-store` (avoids a new crate edge), local backend from `FileIo`, `mem.rs` as the fault world, `content.rs::storage()` as the only composition point. Machine-local scratch (gc-tmp, extsort, rehash-tmp), flock locks, `mount.lock`, `ctl/` and `gc.*` spool stay Local.
 
-### Critical Pitfalls
+Dead code to delete at integration: `slicefs-traits` `BlockStore`/`DedupIndex` and `cas-local`.
 
-1. **A root collector that misses a ref (P1).** Five places collect roots today (online `gc_start_with`, background GC, offline `gc.rs`, `rehash` `RootSet`, `scrub`). Replace all with `Registry::gc_roots`, delete `snapshot_roots` so the compiler finds callers, and make GC refuse to run if the registry did not load whole. Test one ref of each kind through every GC path.
-2. **Registry changes while a GC marks, and refs to raw hashes that are already garbage (P2, P3).** Capture the registry once, in the same hold as `gc_begin_full`, and use that frozen list for the whole GC including partitions. For a ref made from a raw hash, run a closure check (walk the target; reads are touched). Publish-then-verify and read-under-`commit_lock` are the two candidate protocols (see D12).
-3. **Registry records lost at rotation or skipped silently (P6).** Every commit seed deletes older segments, and `SegmentReader` skips unknown types. The registry must be in every seed, as one record, and old builds must refuse the store through a `FORMAT` flag. Registry decode errors are hard errors.
-4. **The write log has no root identity (P8).** Name the owner ref in the cut record. Replay a pending tail onto its own ref first whatever `--root` says. Nothing may rotate the log before that. Test: crash on B, mount A, nothing lost or misapplied.
-5. **Stale or racing live requests (P9) and "mounted?" decided by `mount.lock` (P10).** Use per-request spool files (atomic rename, UUIDv7 names, idempotent results, stale files cleared at daemon start) on a separate thread. Decide mounted state from the flock (`store_lock_held`, try `lock_offline` first), never from the existence of `mount.lock`.
+### Critical Pitfalls (see PITFALLS.md)
 
-Also high value: weak parents must not be followed by the mark but the commit object itself must be marked (P13); "changed" is decided by the tree hash, not the commit hash, so the GC "unchanged" skip still works, and the skip test needs a registry epoch (P12); temp refs always need an owner and a TTL (P16); one full mark walk per ref is accepted today and will not scale to many clones (P17, measure first).
+1. **Comparison bias** (unequal effort, criteria after data, one metric, warm cache, Docker/OrbStack noise). Pre-register criteria, weights, gates, workloads, run counts, noise and tie-break rules before any prototype code. Separate hard gates from scores. Use equal time boxes, one harness, and an independent reviewer. Decide on counts first. Inject fixed latency for S3 and call the numbers "shape, not S3 truth".
+2. **Hidden whole-file reads and POSIX leaks.** No trait default that allocates in proportion to file size. Add a memory test (1 GiB streamed write, 256 MiB read) on every backend. State the "removed file stays readable through an open handle" rule in the contract and test it, because S3 DELETE gives 404 mid-read.
+3. **Root published before data is durable.** Name the durable point per operation. The mock must model acknowledged-but-not-durable per backend flavour, and a PUT in flight at crash is wholly absent or wholly present. Keep the local order exactly as is during migration.
+4. **GC on object stores.** No punch, so compaction by rewrite, with write amplification as a pre-registered number. The touched set is in-process only. Use retire-then-purge with a grace bound, and test it by parking a writer between dedup hit and root publish. Multi-process S3 GC is explicitly out of scope.
+5. **Network I/O under ranked locks, and a big-bang migration.** No backend call under `Rank::Store` or above, and add a hold-time budget. Migrate in strangler order: adapter first, then Pack/Idx/Run/Manifest/Trust one kind at a time, port `MemIo` with every switch kept, then log and control files one component per PR, then delete the old seam. Add a log-side fault mock before moving the log.
 
-## Open decisions for the owner
+Also watch these items. `exists`/`list` must return `Result`. Conditional-write support differs by server, so probe at open. Multipart abort and a startup sweep are needed. Never use ETag as a content hash. The `MemIo` switch inventory must be preserved, each with a test that fails when the fault is removed.
 
-Already decided and not reopened: four ref kinds; request file with a `ctl/` spool (not `gc.request`); `name` as a property in a store-level registry outside the tree; no backward compatibility; #87 and #92 out of scope.
+## Open Owner Decisions
 
-Each item states what the researchers recommend and where they disagree. One-way doors are marked.
+These are collected from ARCHITECTURE.md (D1 to D7) and from conflicts or gaps across the four files (D8 to D12). They override nothing the owner already decided. They set the crash-semantics and NVMe scores, so settle them before the scoring rule is pre-registered and before any prototype runs, except where marked reversible.
 
-### D1. Where the registry lives (ONE-WAY once released)
-- **ARCH:** inside the segments. The full checkpoint is part of the `RootUpdate` record (one CRC frame, so head and registry are all-or-nothing). Live changes are `RefPut` / `RefDel`. A seed of several records can be torn because the root segment is written at its final name.
-- **STACK:** inside the segments, but as one `RefState` record per live ref (last-record-wins), with the seed as a plain loop. This is the multi-record seed that ARCH calls torn-unsafe.
-- **PITFALLS:** prefers a separate registry log (own file, CRC, sequence, checkpoint replaced by temp + fsync + rename) because the WAL cuts and deletes at each commit, and a seed costs O(refs) per commit. It accepts the in-segment form only if a 100k-ref commit benchmark passes plus a rotation/kill test.
-- **Where they conflict:** ARCH and STACK differ on one record versus many. PITFALLS differs on file placement. The owner's "outside the tree" decision allows both.
-- **Recommendation:** ARCH's single-record checkpoint in `RootUpdate`. It is the only form that is crash-atomic with the head. Accept the O(refs) per-commit cost for now, and gate it with the many-ref benchmark so the breakpoint is known.
+| # | Decision | Research recommendation |
+|---|----------|-------------------------|
+| D1 | What `fsync` promises on S3: host-durable (local log) or store-durable (commit per fsync) | Host-durable by default, documented. After losing the host disk, the store rolls back to the last commit (30 s by default). Store-durable as an option (fsync = seal PUT + CAS, tens of ms, one small pack per fsync). The largest single term in the crash score of every design. |
+| D2 | Is the write log part of the store, or a per-host journal | Per-host journal. `LogStore` is always local in v2.5. Prototypes must still show the log role implemented on local FS and the mock, and score "could it be remote later" as a note, not a gate. |
+| D3 | Head record shape: registry checkpoint inside `head` (up to 32 MiB per ref change today) or a content key pointing to a checkpoint object | Content key if the scoring shows a ref change costing more than one request. Otherwise keep today's shape. Measure the CAS cost on S3 first. |
+| D4 | Does the S3 backend ship in the product, or stay lab code | Lab code for v2.5, archived as a tag if it loses. The product gets the local backend only. The abstraction must still carry S3 and the bench must run it. |
+| D5 | Local layout: byte-identical (A, C) or accept a head move (B) | Accept, with an `incompat` flag on FORMAT (no store backward compatibility is required). Only if the ADR picks a design that needs it. Do not change the format earlier for tidiness, because that would make migration failures impossible to bisect. |
+| D6 | Trust model for device-side work: may the host rely on a device saying "verified" or "chunked" | No. Integrity is checked by a sampled host re-verify, and a bit-exact host replay of a sample of ingest results. The device is never the only verifier of scrub. A wrong device result must be caught before any delete (criterion N4). |
+| D7 | Weight of the NVMe criterion, and whether v2.5 integrates the engine layer (C over B) or only what the local backend needs | Weight 20% of the total, with knock-outs on N2 and N4. Integrate the top trait over today's `PackIo` first. Integrate the lower traits only if the ADR picks C over B. Integrating both layers is the largest cost, and the R1 to R10 rules apply either way. |
+| D8 | Scope of "temp and control files" in the prototypes | Show the split, do not force everything through the object interface. gc-tmp, extsort, rehash-tmp, `ctl/`, `gc.*` spool, flock locks and the punch probe are Local by contract. `mount.lock` becomes the writer fence (and the exists-then-write race is fixed). FORMAT moves behind the trait because it is store identity. Score the split itself. |
+| D9 | Sync or async trait | Sync, with a private multi-thread runtime inside the S3 backend only. Local FS must not take a thread hop. Reversible, so the prototype can confirm it. A rusty-s3 + ureq sync client stays a fallback if the owner wants no async code in the daemon. |
+| D10 | S3 test server and CI lane | VersityGW 1.11.0 (main) and RustFS 1.0.7 (second). Gate the choice with a threaded in-process `object_store` create-race test as the first S3 task. Fault-mock lane on every PR. Server lane on `main` and by hand. Reversible, so the owner can delegate this one. |
+| D11 | Pre-registered numbers: "no bench loss" tolerance, hard-fail thresholds, per-criterion weights, run counts, noise rule, tie-break | Owner sets the weights. Research suggests the example of local benches within 2% median and 5% p99 of the baseline, cold and warm runs, an A/A noise floor, and counts before wall time. Gates (conformance on all three backends, memory bound, ordering contract, GC safe, coverage) are pass/fail. Scores decide among survivors. The document is frozen at the first measurement, and any change is a dated amendment. |
+| D12 | Where traits and the lab live | Lab in a separate excluded workspace (`labs/storage-lab/`), so prototype code never counts toward the 95% floor and S3 deps stay out of the product `Cargo.lock`. Product traits go in `chunk-store`, since `metadata` already depends on it. Decide a new crate in the ADR only if two crates need the traits without `chunk-store`. Losers are archived as tags and winning traits are rewritten, never promoted from lab code. |
 
-### D2. Registry scale
-- **STACK:** in-RAM `BTreeMap`, document the limit in `docs/user/limits.md`, move to a prolly map only if bulk pins appear.
-- **ARCH:** segment checkpoint now. At 10k refs the checkpoint is about 1-1.5 MB synced per commit, and this is the first thing to break. Fix later with a sixth prolly map whose root key is in `RootUpdate`.
-- **PITFALLS:** the "no whole map in RAM" rule applies; open must not read all refs; benchmark at 10k and 100k.
-- **Recommendation:** all agree not to build the prolly registry now ("no work before needed"). Document a soft limit of about 10k refs and add the benchmark as a gate. Revisit when retention policies create refs in bulk.
-
-### D3. Pin target kinds
-- **FEATURES:** commits and file manifests in v2.4; directory-subtree pins are out until a spike (a directory has no single hash in format 8).
-- **ARCH:** commit, root record, file value. `pin add` detects the kind by reading the object and stores a `target_kind`.
-- **PITFALLS:** declare the kind explicitly (`commit | manifest | chunk`); never sniff bytes (type-confusion risk, P19). Cut directory pins unless the owner wants format work.
-- **STACK:** a `target_kind` field in the ref record is simplest.
-- **Disagreement:** whether `pin add` may auto-detect the kind (ARCH) or the kind must be declared (PITFALLS); whether a raw root record is a pin target (ARCH yes, FEATURES no).
-- **Recommendation:** store an explicit `target_kind` and mark by that kind only. In v2.4 allow commit and file manifest. A root record is reachable through its commit. Directory subtrees are out, and `pin add --help` says so. A manifest pin needs a path-to-hash helper (`slicefs hash <root>:<path>`), which FEATURES rates P3 and suggests deferring.
-
-### D4. Temporary branch cleanup and default TTL
-- **ARCH:** `ephemeral` flag plus a default TTL of 24 h. At mount start, after recovery, delete every ephemeral ref that is not the mount target. Replay a crashed temp mount's log before deleting it.
-- **STACK:** an owner-mount flag; delete temp branches of a dead mount when the next mount takes the store lock.
-- **FEATURES:** reap when the lock is free or the TTL passed; print the final hash at unmount; promote clears the TTL.
-- **PITFALLS:** always an owner plus a default TTL (24 h); TTL counts from the last unmount or head move, not creation. Removal is an explicit registry record written before the GC root list is captured. A mounted ref never expires.
-- **Open points:** the default TTL value; creation versus last-use for the TTL clock; whether a crashed temp mount's tail is replayed (ARCH yes, PITFALLS "decide").
-- **Recommendation:** 24 h default, counted from the last unmount or head move. Replay the log first, then delete. Always write an explicit removal record. Print the state hash. Add promote.
-
-### D5. TTL expiry model and clock safety
-- **FEATURES / ARCH:** lazy. `gc_roots` skips an expired ref. The daemon writes the `RefDel` before each online GC, and offline `gc_report` before its mark. Document clock skew.
-- **PITFALLS:** never lazy in readers. Expiry is an explicit synced record with one `now`, plus a clock high-water mark (do not expire if `now` is behind it). Write a tombstone first and keep the data one more GC cycle and at least an hour, so a clock jump can be undone. Test with an injected clock.
-- **Recommendation:** adopt PITFALLS' explicit record with one `now`, plus the high-water guard. The full tombstone/undelete flow can start smaller, but a forward clock jump of years is irreversible data loss, so write the guard. Absolute `expires_at` (all agree).
-
-### D6. Node ID scope
-- **STACK:** per store, 16 random bytes in a new `FORMAT` header line made at `seed`. Weakness: a copied store directory shares the ID. Per-machine (a file in the user's config dir) is the alternative.
-- **ARCH:** a `node <uuid>` line in `FORMAT` with a `compat` flag, made by `seed`. A copied store keeps it.
-- **PITFALLS:** random per store, stored with the registry; never a hostname or MAC.
-- **Disagreement:** the flag class (STACK: one `incompat` flag for the feature; ARCH: `compat node-id`), and the copy problem.
-- **Recommendation:** per store, random, in `FORMAT`, covered by the single feature `incompat` flag (D9). Per-machine scope matters only once sync exists (DIST-01..03); the commit field is the same either way. Reversible before release.
-
-### D7. Time in the commit hash
-- **STACK:** Unix seconds (u64). The same tree, parent, second, node and message give the same commit ID.
-- **ARCH:** `time_ms` (u64).
-- **PITFALLS:** a timestamp in the hash makes every tick a new commit hash even for an identical tree, so "changed" must be decided by the tree hash.
-- **Recommendation:** seconds (matches `format_unix_timestamp` and `created_at`). A commit is made only when the tree changed or the user asks.
-
-### D8. Does every commit write a commit object?
-- **ARCH:** yes: timer, unmount, `root commit`, replay recovery. One small `put_node` each. The head must be a commit for `mount` to find the tree.
-- **FEATURES:** yes, but no change writes nothing and returns the current hash.
-- **PITFALLS:** yes, with the tree-hash trap above.
-- **Recommendation:** yes. Reversible. Document that timer commits are garbage at once (weak parents).
-
-### D9. Format number, incompat flag, removing `snapshot` (ONE-WAY once released)
-- **ARCH:** `FORMAT_NUMBER` 8 to 9, incompat. `SegmentReader` skips unknown types, so an old build would mount a v2.4 store and run GC without the refs.
-- **STACK:** one `incompat` flag (for example `refs`) plus the node ID line; whether the number becomes 9 is the owner's call.
-- **PITFALLS:** the flag is non-negotiable; registry decode errors are hard errors.
-- **Snapshot removal:** all four agree to remove `SnapshotRecord`, `snapshots_by_*` and the `snapshot` CLI in the same phase that adds tags. FEATURES and PITFALLS tolerate a thin alias that calls the registry.
-- **Recommendation:** bump to 9 with one `refs` incompat flag. Remove `snapshot` outright, with no alias. `root commit --snapshot`, `root list --kind tag`, `root delete`, `root clone` and `mount --root <tag>` replace it. Rewrite tests that name snapshots instead of patching them.
-
-### D10. `mount <hash> --temp` CLI shape
-- **ARCH:** `mount` takes `<mountpoint>` as its positional argument, so the literal shape cannot work. Candidates: `mount <mountpoint> --store S --temp <commit>` or `--commit <hash> --temp`.
-- **FEATURES / STACK:** assume the issue shape and do not check the CLI.
-- **Recommendation:** `--commit <hash> --temp`. Object hashes are always full length; short forms apply to ref IDs only. Reversible.
-
-### D11. Per-root lock: now or with #92
-- **ARCH:** a `flock` on `roots/<ref-id>.lock` now, so #92 changes only the store-lock part. The alternative is `store_lock_held` plus the last `RootUpdate.owner`.
-- **STACK:** put the mounted ref ID in `mount.lock` content now; add the per-root `try_lock` file only with #92.
-- **FEATURES:** store the mounted root ID in the `mount.lock` payload.
-- **PITFALLS:** flock per UUID now. `delete`, expiry and `--temp` cleanup take it exclusive until their record is synced, because an `is_mounted()` check followed by an action is a race.
-- **Conflict:** ARCH warns that `mount.lock` survives a crash and must not answer "is it mounted".
-- **Recommendation:** flock per root now (ARCH + PITFALLS). It is a few lines, and it is the only safe basis for the delete/mount race and for temp-ref liveness. Deferring it under "no work before needed" means those two need another mechanism.
-
-### D12. GC protocol for registry changes
-- **ARCH:** create from a hash reads the target under `commit_lock` after `gc_begin_full`; copy the registry after `commit_cut`; run a closure check only for refs made from raw hashes.
-- **PITFALLS:** capture the registry under the same exclusive gate hold as `gc_begin_full`, never lazily per partition. For raw-hash targets, publish the ref first, then verify by walking; if the walk fails, delete the ref. Verify-then-publish is rejected as a race. Also add a grace for objects of a just-deleted ref.
-- **Disagreement:** which step runs first, verify or publish.
-- **Recommendation:** needs a short spike in the GC phase. Default to PITFALLS' publish-then-verify with the frozen registry list from ARCH's lock rule.
-
-### D13. Mark cost per ref
-- **PITFALLS:** the mark walks every root in full, so 1,000 clones cost 1,000 walks. The test `snapshot_roots_cost_one_walk_each` records this as an accepted cost. Options: an exact visited set for fully walked subtrees, a prolly diff, or a documented limit.
-- **ARCH:** accepts the cost.
-- **FEATURES:** one visit per node via a visited set.
-- **Recommendation:** measure first at 1, 100 and 10,000 refs sharing a 1M-inode state, then choose a fix or a documented limit. The owner decides whether the first release can ship with a limit.
-
-### D14. Rehash over refs
-- All agree: rehash rewrites every ref target, every commit's `tree`, and the commit IDs (parents first). A weak parent that is not live cannot be mapped.
-- **Open:** what to write for an unmappable parent. ARCH keeps the old key as dangling. STACK says "unknown". FEATURES says clear or mark stale. PITFALLS says "pruned".
-- **Recommendation:** keep the old key and tolerate it everywhere as "pruned"; never fail. Schedule rehash as its own phase beside the command phases.
-
-### D15. `--auto-snapshot`
-- **ARCH:** makes a tag at clean unmount.
-- **PITFALLS:** one immutable tag per clean unmount grows without limit. Remove the option or make it a pin with TTL.
-- **Recommendation:** make it a pin with a default TTL, or remove it. Reversible.
-
-### D16. Names, IDs and display
-- Allow duplicate names (issue #88). Resolution order: exact full ID, then exact name across the kinds the command accepts, then unique ID prefix. More than one match is "ambiguous" and lists candidates. Reject empty names, leading `-`, control characters, over 255 bytes, and names that parse as a UUID or a number. Normalize to NFC.
-- UUIDv7 prefix trap (all agree): the first 8 hex digits are the clock for about 65 s. Researchers differ on the minimum prefix (STACK 8, FEATURES 4, PITFALLS 6).
-- **Recommendation:** shortest-unique-prefix display, minimum 6 for input, full ID in `--json`. The default root is a registry property; `root delete` of it needs `--force`.
-
-### D17. Request spool details
-- All agree: separate `ctl/` spool, not the GC thread, per-request names, JSON, stale files removed at daemon start.
-- **Minor conflict:** STACK uses `.req/.running/.result` with a 500 ms poll. ARCH uses `.req/.running/.res` with a 200 ms poll. Pick one in the plan.
-- **PITFALLS goes further:** only commands that need mount memory (commit, clone `--commit`, delete of a held ref, GC) go through the daemon; create, pin add and tag of a hash could run offline if the registry has its own lock. That depends on D1.
-- **Also open:** `--wal no-wal` mounts (refuse registry writes, or write the segment record directly); read-only mount refuses with a clear message; mode 0700 on `ctl/`.
-
-### D18. Minor calls
-- Hand-written UUIDv7 (all recommend) versus `uuid` with `v7` and `rng` (acceptable).
-- Whether to delete the unused workspace deps `bincode`, `redb`, `tokio` (optional).
-- Commit domain separation (`slicefs-commit-v1\0` prefix) versus an explicit `target_kind` only. The prefix is optional hardening once D3 is explicit.
-- `root clone` of a mounted source: last committed state by default, `--commit` to commit first.
-- `root list` and `pin list` read segments directly without the daemon (ARCH and FEATURES: yes).
-- Extending a pin's TTL: `root set` versus re-add.
+One open item is not an owner decision but needs a note in the ADR. PROJECT.md earlier named four backends and an NVMe simulator. Keep it aligned with the 2026-12-02 scope (local FS, S3, mock; NVMe code postponed).
 
 ## Implications for Roadmap
 
-Seven phases, matching ARCHITECTURE.md's build order and PITFALLS' ordering rule: GC from the registry lands with the registry, before any command can make a second ref. Phase numbers are relative; the roadmapper renumbers.
+Seven suggested phases. Dependencies force the order: the baseline and scoring rule precede any measurement, and the harness and suite precede the prototypes. The three prototypes then run in parallel, and the ADR waits for all of them. Integration is split into steps that keep tests green.
 
-### Phase 1: Registry, commit objects, format 9, tags replace snapshots
-**Rationale:** Everything depends on it, and it carries the milestone's crash-safety risk.
-**Delivers:** `commit.rs`, `registry.rs`; `RootUpdate` v2 with checkpoint, `RefPut`, `RefDel`; `StoreState` and one replay function; commit object and seed written in `finish_inner` under `commit_lock`; `seed` makes the default branch and node ID; format 9 with the `refs` flag; every root collector reads `Registry::gc_roots`; `SnapshotRecord`, `snapshot_roots` and the `snapshot` CLI removed; tag mount reuses the old snapshot mount path.
-**Avoids:** P1, P6, P7, P10, P13, P19, P20.
-**Resolve first:** D1, D6, D7, D8, D9.
+### Phase 1: Baseline, scoring rule and owner decisions
+**Rationale:** "No bench loss" cannot be checked without a baseline of the unmodified code, and a rule written after data is worthless (the v2.3 Phase 25 precedent).
+**Delivers:** Baseline of `chunk-bench`, `index-bench`, the Boost mount run, `crash_load`, test wall times and coverage. A `MemIo` switch inventory (uses per switch). A `std::fs` call-site inventory. The frozen pre-registration document with D1 to D12 settled.
+**Addresses:** Bench numbers criterion, code-impact baseline.
+**Avoids:** Comparison bias, bench noise (environment record: idle host, same sync mode, cold and warm), criteria edited after data.
 
-### Phase 2: GC hardening for refs
-**Rationale:** Make the mark correct for every ref kind and every interleaving before commands create refs freely.
-**Delivers:** explicit `target_kind` roots; frozen registry capture with `gc_begin_full`; closure check or publish-then-verify for raw-hash targets; expiry as an explicit record with one `now` and a high-water guard; missing-commit error that names the ref; registry epoch in the `skip_due_gc` test; benchmark of mark cost at 1 / 100 / 10k refs.
-**Avoids:** P2, P3, P4, P5, P12, P17.
-**Resolve first:** D3, D5, D12, D13.
+### Phase 2: Lab, facade, fault world and conformance suite
+**Rationale:** The suite must exist before the prototypes, or it encodes the first prototype's accidents. The shared mocks are written once.
+**Delivers:** `lab-core`, `lab-world` (`FaultWorld` with ack-is-durable and dirty-window models, `DeviceMock`, `KvLowerMock`), `lab-conformance` (14 properties), `lab-s3` with the threaded create-race gate on VersityGW and RustFS, `lab-bench` with counters, and `FilesOverBlobs` (the shared S3 path).
+**Uses:** `object_store`, a private tokio runtime, VersityGW, RustFS, Docker network in OrbStack.
+**Implements:** Facade and the `Metered`/`Retrying`/`FaultInjecting` decorators.
+**Avoids:** Whole-file-read defaults (memory test), removed-file semantics (contract test), root-before-data (crash model flavours), wrong S3 test target (fault mock plus one real server), `MemIo` switch loss.
 
-### Phase 3: Offline root and pin commands
-**Delivers:** `root create / list / set / unset / clone / delete`, `pin add / list / rm` through `append_registry_segment` (no rotation, so a pending log survives); strict selector resolution; shortest-unique-prefix display; UUIDv7 helper; TTL parser; delete refuses the mounted, default or last root without `--force`; `--json` with a schema version.
-**Avoids:** P11, P14, P15, P22, P25, P26.
-**Resolve first:** D11, D16.
+### Phase 3: Three prototypes in parallel
+**Rationale:** Equal time boxes, the same suite, the same harness and the same backends. Each prototype runs on local FS, S3 and the mock. Each covers chunk/pack data, root and write log, and temp/control files (with the Local split of D8), and each follows R1 to R10. Use three worktrees, one per prototype.
+**Delivers:** A (file-ish `FileStore`), B (`BlobStoreBatch` + `RefStore` + `LogStore`, epoch rule), C (batch `ObjectEngine`, `HostEngine` over B or `PackIo`). Each has its facade impl, per-trait tests, and recorded lines of code and days.
+**Avoids:** Network I/O under ranked locks (hold-time budget), GC deleting on publish (retire-then-purge with grace), conditional-write drift (probe at open), unequal effort.
 
-### Phase 4: Mount, write log owner, temp branches
-**Rationale:** The write log has no root identity today. This is the highest-risk integration after Phase 1.
-**Delivers:** `mount --root`, `--commit <hash> --temp`, per-root flock, owner ref and head commit in `RootUpdate`, `recover_pending_log`, `switch_base` before the first op, tag read-only mount, temp-ref sweep with default TTL, orphan reaping, promote to branch, `--auto-snapshot` decision.
-**Avoids:** P8, P10, P16, P28.
-**Resolve first:** D4, D10, D15.
+### Phase 4: Bench, score and ADR
+**Rationale:** Apply the frozen rule, with no edits.
+**Delivers:** W1 to W5 results for 3 designs x 3 backends (plus mock lower layers for conformance and counters only). N1 to N5 NVMe scores computed from call counts and the mocks. The ADR (decision, rejected options, D-decisions, which crash checks are not done per backend, S3 write-amplification number). Losers archived as tags. A named reviewer other than the prototype author reads each prototype against the criteria.
+**Avoids:** Bench noise deciding the winner, sunk-cost defence.
 
-### Phase 5: `root commit` and `--snapshot`
-**Delivers:** shared commit function (objects, sync, record, sync), CAS head move, offline `root commit` (recover a leftover log, then commit), `--snapshot` (tag from the commit just returned), idempotent no-change reply.
-**Avoids:** P7, P13.
+### Phase 5: Integration step 1, chunk-store onto the chosen traits
+**Rationale:** Strangler order, because a big-bang change breaks 2,300 tests and the 95% floor.
+**Delivers:** Add traits to `chunk-store`. Implement them for `FileIo` as an adapter with no behavior change. Move Pack, Idx, Run, Manifest and Trust one kind at a time. Port `MemIo` with every switch kept (mutation check). `content.rs::storage()` builds the backend. Each step is its own PR.
+**Avoids:** Big-bang migration, lost mock switches, lock-rank bypass, reordered local durability.
 
-### Phase 6: `ctl/` spool for live operations
-**Delivers:** `ctl.rs` client and thread (separate from the GC thread), JSON op set, heartbeat reuse, stale cleanup, flock-first online/offline decision, read-only mount refusal, live acceptance for #88-#91.
-**Avoids:** P9, P10, P21.
-**Resolve first:** D17.
+### Phase 6: Integration step 2, log, head, FORMAT and control files
+**Rationale:** This step has the most risk (the format change under B or C and the new epoch rule). It needs a log-side fault mock first, since the log has none today.
+**Delivers:** Segments, write log, head switch, FORMAT and mount lock behind the traits, one component per PR. Crash tests rewritten, Docker kill tests green. The `incompat` flag if D5 requires it.
+**Avoids:** Root-before-data and the epoch crash window, and the racy `mount.lock`.
 
-### Phase 7: Rehash over refs, crash model, docs
-**Delivers:** rehash translating commits, tags and pins (parents first, dangling parents kept as pruned); `write_switch_segment(base, registry)`; extended crash model and `crash.yml` rounds with create, clone, pin, delete, commit and kill during a request; `docs/design/registry.md`, `store-format.md`, `write-log.md`, `docs/user/limits.md`.
-**Avoids:** P20, P23.
-**Resolve first:** D14.
+### Phase 7: Cleanup, docs and close-out
+**Delivers:** Delete `BlockStore`/`DedupIndex` and `cas-local`. Adapt the benchmarks. Put `statfs` and size walks behind `capacity()`/`usage()`. Add `docs/design/storage-backends.md`. Update `store-format.md`, `write-log.md` and `chunk-store.md` (checkpoint table). Rename `PackIo` last. Gate: all tests green, no bench loss against the baseline, coverage at or above 95.00% (checked per PR, not only at the end), safety gates run once on the migration branch, `std::fs` grep shows only the local backend, Local scratch and tests.
 
 ### Phase Ordering Rationale
-- Registry, then collectors, then commands, then mount, then live ops: no ref may exist that GC cannot see.
-- Offline commands come before mount: `append_registry_segment` needs no FUSE and gives a testable path.
-- The write-log owner work (Phase 4) precedes `root commit` (Phase 5), because an offline commit on a dirty log is the replay path.
-- The live spool is last: it is a transport over finished operations, and #87 will replace it.
-- Rehash needs only Phases 1-2 and can run beside Phases 3-5.
+
+- Baseline and pre-registration first, because nothing measured earlier can be trusted.
+- The facade, world and suite before the prototypes, so all three are judged on the same properties.
+- The prototypes in parallel only after Phase 2. The ADR only after all three.
+- Phase 5 before Phase 6: chunk-store has a mock and 2,300 tests, while the log side has neither, so build the log mock first.
+- The NVMe criterion is computed from call counts and mocks, which is why the two small mocks live in Phase 2 and no simulator phase exists.
 
 ### Research Flags
-Needs deeper research (`/gsd-plan-phase --research-phase <N>`):
-- **Phase 1:** record layout and lock rule; whether `wal/buffered.rs` strategies sync non-`Op` records (not verified).
-- **Phase 2:** spike on the GC race protocol (D12) and the mark-cost fix (D13).
-- **Phase 4:** spike on reusing `start()` for `recover_pending_log` without FUSE; cross-root crash matrix.
-- **Phase 6:** small design review of spool names, timeouts and `--wal no-wal`.
 
-Standard patterns (skip research): Phase 3, Phase 5, Phase 7.
+Phases likely needing deeper research during planning (`/gsd-plan-phase --research-phase <N>`):
+- **Phase 2:** Conditional-write behavior of the chosen S3 servers under a threaded race. The multipart-lost-race case cannot be produced by a local server, so it needs the fault mock. The `MultipartStore` abort path in `object_store`. The `aws-lc-rs` build in the Docker image. The faithful device-mock requirements (program table, range sets, in-use refusals, volatile SLM).
+- **Phase 3:** B's epoch rule, which is a new correctness argument that needs the most crash testing. C's GC protocol (`gc_begin`/`gc_feed`/`gc_finish` and the touched-set rule) and its `Maintenance` surface (about 25 `ChunkStore` methods used by `scrub`, `stats` and `rehash`). Streaming upload sizing (pack size vs the 10,000-part cap).
+- **Phase 6:** The log and head crash window, registry-size CAS cost (D3), and how much of the segment code needs the fault mock.
+
+Phases with standard patterns (skip research-phase):
+- **Phase 1:** Baseline capture and pre-registration follow v2.3 Phase 25 practice.
+- **Phase 5:** Strangler migration with an adapter. The seam and mock already exist.
+- **Phase 7:** Deletion, renames and docs.
+- **Phase 4:** Mechanical application of the frozen rule. The only judgment is the owner's.
 
 ## Confidence Assessment
 
 | Area | Confidence | Notes |
 |------|------------|-------|
-| Stack | HIGH | Repo read, crates.io versions checked; RFC 9562 layout from memory; `uuid` v7 build not tried. |
-| Features | MEDIUM-HIGH | Git, ZFS, btrfs and restic behavior is well known; Kopia and Dolt GC details MEDIUM; fit with internals read from PROJECT.md and a file listing only. |
-| Architecture | MEDIUM | Today's code is HIGH; the new design is a proposal; node ID place and `mount --temp` shape are LOW. |
-| Pitfalls | HIGH for code facts, MEDIUM for prior art and fixes | Nothing was run; clock and tombstone rules are design reasoning. |
+| Stack | HIGH | Crate versions from the crates.io API, `object_store` read from the published crate, three S3 servers probed in Docker (the small-body races are weak, only the 40 MB race is strong). NVMe tool facts are HIGH for FEMU and SPDK docs and MEDIUM for spec details. |
+| Features | MEDIUM | AWS, R2, GCS and the restic, kopia, libgit2 and Perkeep interfaces were fetched. MinIO, Delta and SNIA claims are second-hand. NVMe KV bit positions and CP program types were lost in text extraction. |
+| Architecture | MEDIUM | The code map is read directly (HIGH). The three designs are proposals. The trait sketches only passed `cargo check` for shape and object safety, and nothing is built or measured. |
+| Pitfalls | MEDIUM-HIGH | Code-derived pitfalls are HIGH. S3 limits and server differences are MEDIUM. Request-rate limits and the GCS/MinIO conditional behavior are LOW or unverified. |
 
-**Overall confidence:** MEDIUM-HIGH. The shape and stack are settled across all four files. None of the open decisions blocks starting Phase 1 once D1 and D6-D9 are answered.
+**Overall confidence:** MEDIUM
 
 ### Gaps to Address
-- Sync behavior of `wal/buffered.rs` strategies for non-`Op` records: check in Phase 1 planning.
-- Registry checkpoint size at 10k refs is an estimate (about 100-150 B per ref): measure in the Phase 2 benchmark.
-- Lock rank for the registry lock and the per-root lock: add to the debug rank checker before first use.
-- Clone of a mounted source shares inode numbers with the source: harmless in v2.4; note for #92 and sync.
-- Dolt, IPFS and Perkeep GC concurrency details are MEDIUM, and no authoritative IPFS pin-versus-GC race write-up was found.
+
+- **NVMe spec facts.** The NVMe PDFs could not be read as text. STACK.md cites the FEMU implementation of CP/SLM 1.2, while ARCHITECTURE.md cites ratified revisions KV 1.4, CP 1.3 and SLM 1.3, read through a lossy decode. Get the ratified PDFs before the ADR and re-check: Store durability vs Flush, a Retrieve offset, Execute Program parameter limits, and whether a program may touch an LBA namespace directly. No standard program exists (the PUID registry is a placeholder), and whether eBPF can host a store is not established. The contract needs only an operation with a host fallback, and this does not block the mocks.
+- **MinIO conflict.** ARCHITECTURE.md and PITFALLS.md plan on MinIO, while STACK.md found the upstream repo archived and recommends VersityGW and RustFS. Follow STACK.md and treat the MinIO references as superseded. Settle by the Phase 2 race gate.
+- **Lab placement vs a feature-gated crate.** ARCHITECTURE.md puts the S3 code in the excluded lab and STACK.md describes a feature-gated crate. Both agree that nothing S3-related enters the default daemon build in v2.5. Choose per D12.
+- **Format-change timing.** PITFALLS.md advises against a format change in the migration milestone, while ARCHITECTURE.md accepts B's head move. Resolved by D5: change the format only if the ADR picks a design that needs it, and then in its own PR.
+- **Hashing share `p` of write time** is not measured, and it decides whether `ingest` (level P) is worth a level. At today's scale the pushdown value is low for exists and index lookup, and high for compaction, scrub and sweep at the 1B-object goal.
+- **Cold-open cost** of a remote store (index rebuild) and an S3 read cache design are not measured or designed. The bench reports uncached numbers and counts requests.
+- **Unmeasured S3 numbers:** latency and PUT/LIST price. Do not quote them in the ADR before measuring. Inject fixed latency (for example 20 ms and 80 ms) and report per-request counts.
+- **Direct `std::fs` sites** outside `PackIo` were not audited line by line (`slicefs-cli` especially). Phase 1 produces the inventory.
+- **Real AWS S3, R2, GCS** are not in CI. A manual run is recorded once for the ADR.
 
 ## Sources
 
 ### Primary (HIGH confidence)
-- Repository code read on 2026-11-29: `crates/metadata`, `crates/slicefs-cli`, `crates/chunk-store/src/mark.rs`, `docs/design/{store-format,write-log,chunk-store,metadata-maps}.md`.
-- GitHub issues #86, #88, #89, #90, #91.
-- crates.io API: `uuid` 1.29.3, `getrandom` 0.4.3, `humantime` 2.4.0, `jiff` 1.0.3.
+- Repository code and docs read by the researchers: `crates/chunk-store/src/{pack_io,mem,retry,lib,index,run,locality,extsort,sync}.rs`, `crates/metadata/src/{wal,segment,mount_lock,store_io}`, `crates/slicefs-cli/src/{content,header,roots,ctl,online_gc,gc_pacing,mount}.rs`, `docs/design/{chunk-store,store-format,write-log}.md`, `docs/research/{nvme2,arena-spikes}.md`
+- crates.io API (2026-12-02) for `object_store`, `tokio`, `aws-sdk-s3`, `opendal`, `s3s-fs`, `rusty-s3`, `rbpf` and others. The `object_store`, `s3s-fs` and `opendal` crates unpacked and read.
+- Probe runs against VersityGW 1.11.0, RustFS 1.0.7 and s3s-fs 0.17.0 in OrbStack Docker, and the SPDK `kvmalloc` lane-B probe
+- AWS S3 User Guide pages on conditional writes, consistency, multipart limits, ListObjectsV2, and directory-bucket append
+- FEMU `master` docs (KV, CSD, CP/SLM modes), SPDK v26.09 changelog and headers, Cloudflare R2 S3 API docs, GCS request preconditions
+- restic, kopia, rustic, libgit2, go-datastore, Perkeep and desync interface sources
 
 ### Secondary (MEDIUM confidence)
-- git, OpenZFS, btrfs, restic, Dolt, Perkeep and Nix documented behavior, from established knowledge (not re-fetched).
-- git-gc docs and lore thread on the gc-vs-ref-update race; containerd GC and leases; IPFS pinning docs.
-- RFC 9562 UUIDv7 layout (from memory).
+- AWS What's New posts (2024-08, 2024-11), the OVHcloud and R2 conditional-write docs, the `object_store` docs, JuiceFS, ZeroFS, SlateDB and borgstore overview pages
+- NVMe KV 1.0e text (partial extraction), SNIA KV Q&A, the SNIA slides on computational storage, the UNH-IOL Computational Programs conformance plan, libnvme headers
+- VersityGW and SeaweedFS issue titles, RustFS compatibility matrix
 
 ### Tertiary (LOW confidence)
-- Kopia pin behavior (community posts only).
-- Registry checkpoint size at 10k refs (estimate).
+- MinIO conditional-write blog and AIStor compatibility page (partly out of date; the community edition was not verified)
+- Ratified NVMe KV 1.4, CP 1.3 and SLM 1.3 PDFs read through a lossy text-stream decode. Re-read before the ADR.
+- S3 per-prefix request rates, batch-delete page sizes, GCS interop conditional behavior
 
 ---
-*Research completed: 2026-11-29*
-*Ready for roadmap: yes (after the owner answers D1, D6-D9, or accepts the roadmap defaults)*
+*Research completed: 2026-12-02*
+*Ready for roadmap: yes*

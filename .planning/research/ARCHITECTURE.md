@@ -2,9 +2,9 @@
 
 **Domain:** Deduplicating FUSE file system (Rust), milestone v2.5 "Storage backends": three candidate storage abstractions, one chosen by measurement, SliceFS moved onto it with the local file-system backend.
 **Researched:** 2026-12-02
-**Confidence:** HIGH for what the code does today (read directly). MEDIUM for the three designs (proposals that follow from the code; the trait sketches were compiled, nothing else is built or measured). LOW for S3 and MinIO behaviour that comes from web pages only (marked `[LOW]` or `[MEDIUM]`; tiers from `classify-confidence`: one web source is LOW, cross-checked is MEDIUM).
+**Confidence:** HIGH for what the code does today (read directly). MEDIUM for the three designs (proposals that follow from the code; the trait sketches were compiled, nothing else is built or measured). LOW for S3, MinIO and NVMe behaviour that comes from web pages or from my own text extraction of the NVMe PDFs (marked `[LOW]` or `[MEDIUM]`; tiers from `classify-confidence`: one web source is LOW, cross-checked is MEDIUM).
 
-This file replaces the v2.4 version. Paths are relative to the repository root. Scope change from the owner (2026-12-02): **NVMe KV is postponed.** Each prototype runs on three backends: local FS, S3 (MinIO or similar) and the in-memory fault mock. Section "How a later KV backend would fit" says only how each design would take one. There is no KV or simulator phase.
+This file replaces the v2.4 version. Paths are relative to the repository root. Scope from the owner (2026-12-02): each prototype runs on three backends: local FS, S3 (MinIO or similar) and the in-memory fault mock. **NVMe is postponed as an implementation but shapes the contract now**: the stock KV command set is only one possible lower layer, and the contract must allow a store that runs on the device as a computational program (section "NVMe 2.0 fit"). There is no NVMe backend phase and no simulator phase; two small user-space mocks in the lab prove the fit.
 
 ## The short answer
 
@@ -14,8 +14,9 @@ This file replaces the v2.4 version. Paths are relative to the repository root. 
    - **B (blob + ref + log)** draws it at three small contracts: immutable blobs, a compare-and-swap register for the head, and a log. The store keeps pack and index code.
    - **C (chunk KV)** draws it at the object: the backend owns placement, index and GC. Today's `ChunkStore` becomes one backend.
 3. They stack. `C` over `B` over `A` is real: `ChunkStore` already runs over any `PackIo`, so "C on S3" is "the existing `ChunkStore` on a blob-backed file adapter". The prototypes must therefore be built so that the lower one is reusable; the scoring then asks which layer SliceFS should call, not which is "right".
-4. Hypothesis to test (not a decision): **B wins.** A leaks S3 (no append, no positional write, fsync is a PUT) through `AppendFile` and, to publish a head, has to invent B's root/log split anyway. C moves GC, index and compaction behind the trait, so every backend re-implements the hardest 4,000 lines of `chunk-store`, and the GC-versus-dedup-hit race (`docs/research/nvme2.md`) has to be solved in the trait. B keeps the proven pack format and index, gives S3 a clean crash model (immutable blobs, one CAS, an epoch) and makes the local backend nearly mechanical. The prototypes must be able to prove this wrong.
-5. Four things the owner must decide, because they set the crash-semantics score (details in "Owner decisions"): the meaning of `fsync` on S3, whether the write log is part of the store, the head record shape (registry inside or beside it), and whether the S3 backend ships or stays lab code.
+4. Hypothesis to test (not a decision). Before the NVMe criterion: B wins (A leaks S3 through `AppendFile` and has to invent B's root/log split; C moves GC, index and compaction behind the trait). **With the NVMe criterion** (device-resident store, batch contract, host/device split): C in its **batch form (`ObjectEngine`)** is the only design whose contract can live on a device, B is the right layer below it and the smallest local change, and A scores lowest. The realistic ADR options are B alone, **C over B**, or C over today's `PackIo`. The prototypes must be able to prove this wrong.
+5. Seven things the owner must decide (details in "Owner decisions"): the meaning of `fsync` on S3, whether the write log is part of the store, the head record shape, whether the S3 backend ships or stays lab code, the layout of the local store, the trust model for device-side verify and ingest (D6), and the weight of the NVMe criterion plus whether this milestone integrates the engine layer (D7).
+6. **Rules that apply to every design now** (from the NVMe section): batch calls, no host-only assumptions in the contract (mmap, host locks, paths, per-object callbacks), a fencing epoch on mutating calls, durability by `barrier`, `append -> offset`, the live set as sorted batches, structured binary keys, limits from `info()`, and a host fallback for every offloadable operation. The first sketches below are single-item and file-shaped; the batch forms are in the NVMe section and must replace them in the prototypes.
 
 ## What is touched today: the full storage map
 
@@ -94,6 +95,8 @@ pub struct Page<T> { pub items: Vec<T>, pub next: Option<Vec<u8>> }   // paged l
 /// Wait of a background sync (today `pack_io::SyncWait`).
 pub trait Wait: Send + Sync { fn is_done(&self) -> bool; fn wait_timeout(&self, d: Duration) -> bool; }
 ```
+
+**Note (NVMe 2.0 fit):** these shared types and the three sketches are the first, single-item cut. Rules R1-R10 in "NVMe 2.0 fit" change them: batch forms, `Epoch`, `barrier`, `append -> offset`, structured `BlobId`, `info()` limits instead of boolean `Caps` only, and no `open_map`/`Local::try_lock` in the contract (they stay in the local implementation).
 
 Two kinds are new and matter: `Ambiguous` (a PUT or CAS that timed out: the outcome is unknown, the caller must re-read before it retries; a local disk never returns it) and `CasConflict`. `Caps` replaces the one `can_punch()`; GC already degrades without punch (it keeps dead records in the index and compacts), and a missing `map` already falls back to `read_at`.
 
@@ -243,7 +246,7 @@ recover: head = refs.get("head"); replay log gens >= head.log_gen
 
 ### Design C: chunk-level KV (backend owns placement)
 
-**Idea.** The trait speaks `ObjectId`: put, get, contains, scan, plus a durability barrier and a GC protocol. Packs, index, compaction and punch become implementation detail of one backend (the existing `ChunkStore` is the "local pack" backend). Root and log use the same `RefStore` and `LogStore` as B.
+**Idea.** The trait speaks `ObjectId`: put, get, contains, scan, plus a durability barrier and a GC protocol. (This single-item sketch is superseded by the batch `ObjectEngine` in "NVMe 2.0 fit", which a prototype of C must use; `LiveSet::is_live` below becomes a sorted `gc_feed` stream.) Packs, index, compaction and punch become implementation detail of one backend (the existing `ChunkStore` is the "local pack" backend). Root and log use the same `RefStore` and `LogStore` as B.
 
 ```rust
 pub struct Barrier(pub u64);
@@ -306,7 +309,10 @@ Consequence for the roadmap: the three prototypes do not have to be three full v
 | Local impact | lowest (rename) | highest (head leaves the log) | low now, high per backend |
 | New crash argument | none | epoch rule | GC pin protocol in the trait |
 | What the index is | files (Run, Manifest) | derived local cache | hidden in the backend |
-| Fits a later KV | blocks as values (16-byte keys fit) | blob = value chain; CAS = one key | id = key (33-byte `ObjectId` does not fit 16 bytes) |
+| Unit of a call | one file range | one blob range (batch form added) | a batch of objects |
+| Device-resident store (NVMe 2.0 fit) | level F at best, POSIX-shaped | level F; O only if the index moves behind it | level O, P with `ingest` |
+| Host/device split | none (host owns everything) | host owns index and packing | policy on host, mechanism behind the trait |
+| Stock KV as a lower layer | blocks as values; `put_durable` not atomic | blob = parts + manifest key; head = single-writer key (fits well) | 33-byte id needs a truncated key and a header check; sweep is O(objects) commands |
 
 ## Durability per design and backend
 
@@ -335,6 +341,8 @@ What "host-durable" costs: after losing the host disk, a store on S3 rolls back 
 | D3 | Head record: registry checkpoint inside `head` (today, up to 32 MiB per ref change) or a content key that points to it | Content key (checkpoint becomes an object) if the scoring shows a ref change costing more than one request; else keep today's shape | Ref changes are synced before return today; on S3 each is one CAS of the whole record. |
 | D4 | Does the S3 backend ship in the product, or stay lab code as a measured prototype? | Stay lab code for v2.5 (archived as a tag if it loses); the product gets the local backend only | The milestone goal says "with the local FS backend"; shipping S3 adds a support surface. The abstraction must still carry it. |
 | D5 | Local layout: keep byte-identical (A, C) or accept a head move (B) | Accept, with an `incompat` flag | No store backward compatibility is required; B's head move is a format change by design. |
+| D6 | Trust model for device-side work: may the host rely on a device that says "verified" or "chunked"? | No for integrity: the device result is checked by sampled host re-verify and by bit-exact host replay of a sample of ingest results; the device may never be the only verifier of scrub | A wrong device result must not delete or lose data (criterion N4). |
+| D7 | Weight of the NVMe criterion in the score, and whether this milestone integrates the engine layer (C over B) or only the layer that the local backend needs | Weight 20% of the total with a knock-out on N2 and N4; integrate the top trait over today's `PackIo` first, the lower traits only if the ADR picks C over B | Integrating both layers is the largest cost; the contract rules R1-R10 apply either way. |
 
 ## Prototype harness
 
@@ -346,7 +354,8 @@ A **separate, excluded workspace** `labs/storage-lab/` with its own `Cargo.toml`
 labs/storage-lab/
   Cargo.toml                 # [workspace], excluded from the root workspace
   lab-core/                  # shared types: StoreError, Caps, Parts, Page; Session/Candidate/World facade
-  lab-world/                 # FaultWorld: mem blob + ref + log + local stores, one crash(), op counters
+  lab-world/                 # FaultWorld: mem blob + ref + log + local stores, one crash(), op counters;
+                             # DeviceMock (SLM, zones, programs, refuse/fail/wrong-result knobs) and KvLowerMock (spec limits)
   lab-conformance/           # the shared suite (below), generic over Candidate
   lab-a/  lab-b/  lab-c/     # one crate each: traits, local backend, S3 backend, mem backend, facade impl
   lab-s3/                    # S3 client wrapper shared by the three (MinIO), sync API, retry, counters
@@ -392,6 +401,10 @@ Properties, each run on every Candidate x backend (local, MinIO, mem world):
 8. Listing: pages, `after` tokens, strong list after put (S3 is strongly consistent `[MEDIUM]`; the suite asserts it rather than assuming it).
 9. Fault matrix: `NoSpace`, `Transient` with retry, `Corrupt` bytes detected by CRC, `TimedOut`.
 10. Bounded memory: a 1 GiB sequential put, with a counter-based check that no call holds more than a fixed number of bytes (no whole file in RAM).
+11. Batch equivalence: every batch call returns what the single-item calls return, for batch sizes 1, `max_batch_items` and over the limit (the wrapper splits).
+12. Sweep tolerance: GC with a scan that skips and repeats keys (the `KvLowerMock` list reorders after every write) never deletes a live object and never loses a put made after `gc_begin`.
+13. Offload equivalence and refusal: for every op bit in `info().ops` (verify, sweep, compact, mark, ingest), the device result equals the host fallback bit for bit; with the op set to refuse, fail or return a wrong result the operation still ends correct or the wrong result is caught before any delete (N4).
+14. Fencing: a mutating call with a stale `Epoch` is refused and changes nothing; after a crash the new session's epoch wins.
 
 The CAS tests are also the **check of the MinIO conditional-write claim**: the claim (`If-Match`/`If-None-Match` on PutObject) comes from the MinIO AIStor docs and a blog that is partly out of date. AWS S3 documents both headers (`If-None-Match` since August 2024, `If-Match` since November 2024) and R2 and OVH document them `[MEDIUM]`, but the open-source MinIO build on the lab machine is `[LOW]` until test 5 passes on it. If it fails, `RefStore` on S3 falls back to an `if_absent` chain (`head/000001`, `head/000002`, newest wins) which is the A trick, and that is itself a score input.
 
@@ -399,7 +412,7 @@ The CAS tests are also the **check of the MinIO conditional-write claim**: the c
 
 Workloads (the same code for every Candidate x backend): (W1) seed a tree (many small files plus a few large ones; Boost-like and a random-data mix), (W2) random reads of the seeded tree, cold and warm, (W3) commit-heavy small writes with `fsync` (the #170 pattern), (W4) GC with 50% dead objects (full and online), (W5) crash loop: kill at random points, reopen, run the conformance checks. Metrics, **counts first** (the arena spikes showed an 11-32% noise floor on wall time): syncs, requests by kind (PUT, GET, LIST, CAS, DELETE), bytes written and read, bytes of GC copy, peak RAM, then wall time as a secondary number with the A/A noise floor measured first (as in the arena spikes). A `Metered` decorator at each trait (like `RetryingIo`) gives backend-independent counts.
 
-**Pre-register the scoring rule** before any prototype runs (project precedent: v2.3 Phase 25): the criteria (bench numbers, backend fit, crash semantics, code impact), the weights, and the thresholds that make a design lose outright (for example: any failed conformance property on local or mem; more than a set loss against the **baseline captured from the unmodified code** on W1-W4 on the local backend). Backend fit is scored from the S3 and mem results. The baseline (the current `main`) must be captured first; "no bench loss" cannot be checked without it.
+**Pre-register the scoring rule** before any prototype runs (project precedent: v2.3 Phase 25): the criteria (bench numbers, backend fit, crash semantics, code impact), the weights, and the thresholds that make a design lose outright (for example: any failed conformance property on local or mem; more than a set loss against the **baseline captured from the unmodified code** on W1-W4 on the local backend). Backend fit is scored from the S3 and mem results. **NVMe 2.0 fit** is a fifth criterion with sub-criteria N1-N5 (see "NVMe 2.0 fit"), computed from call counts and the two mocks, not from wall time. The baseline (the current `main`) must be captured first; "no bench loss" cannot be checked without it.
 
 ## Recommended project structure after integration
 
@@ -494,12 +507,156 @@ First bottleneck on S3: request count per commit and per cold read, not bandwidt
 **Why it's wrong:** It bypasses fault injection and the backend; the log and head already do this today.
 **Do this instead:** Everything under the store goes through `Backend` or is declared Local scratch.
 
-## How a later KV backend would fit (not planned)
+## NVMe 2.0 fit (device-resident store, KV and compute)
 
-- **B**: best fit. A value store maps `BlobStore` as `(blob number, block number)` keys (two u64 = 16 bytes, which fits the NVMe KV limit of 16-byte keys `[MEDIUM]` from `docs/research/nvme2.md` and a vendor page) with a block table in a head value; `RefStore::cas` is one key (per-key atomicity is enough); `LogStore` stays Local or becomes blocks.
-- **A**: the same `(pack number, block)` keys fit naturally; the cost is emulating `AppendFile`.
-- **C**: `ObjectId` is 33 bytes and the NVMe KV key is at most 16, so C needs a truncated key plus a header check on every hit (rejected in `nvme2.md`), and the GC protocol must run in the device-facing backend.
-- Simulator facts for the future milestone: NVMeVirt is a Linux kernel module with a KV mode (FAST 2023), and a kernel module is a harness risk in Docker on macOS; the limits of its KV mode are **not verified**. A user-space shim with the same limits (16-byte keys, no cross-key atomicity, unordered list) is the fallback. All of this is a later-milestone task.
+**Framing (owner, 2026-12-02).** NVMe is postponed as an implementation, but it shapes the contract now. The stock KV command set is **one possible lower layer, not a limit**: with computational storage we can run our own key, index, packing and GC logic on the device. The question for each design is: which parts of SliceFS can run device-side as a computational program over device memory and the NVM or ZNS namespace, and does the trait allow an implementation that lives on the device? A device-side store needs a **coarse-grained, batchable, message-like contract** and a clean split between host-side policy and device-side mechanism. This section turns that into contract rules, a per-design mapping, one revised sketch (the batch `ObjectEngine`), and a scoring criterion that a prototype can pass without a device.
+
+### What the specifications give (facts that bound a device-side design)
+
+Read from the NVM Express PDFs (KV Command Set rev 1.4, Computational Programs rev 1.3, Subsystem Local Memory rev 1.3, all ratified 2026-07-31), by decoding their text streams myself (lossy: some words are missing). Tier: the seam gives `webfetch` LOW; a fact that also appears in search snippets of other revisions is MEDIUM. **Re-read the PDFs before the ADR.**
+
+| Topic | What the spec says | Consequence for the contract | Tier |
+|---|---|---|---|
+| Computational program | A downloadable program (types such as eBPF or vendor-specific, loaded with Load Program, activated with Program Activation Management) or a device-defined program (vendor or NVMe-standard, identified by a PUID). Rev 1.3 still has a placeholder for the registry of standard program IDs (TP4166), so **no standard program exists**: BLAKE3, zstd, FastCDC or "our store" can only be a vendor program or an eBPF-class downloaded program. | The contract cannot name a device program. It names an **operation** with a host fallback; a device maps it to whatever program it has. | LOW |
+| What a program can touch | Programs read and write **Subsystem Local Memory (SLM)** through a Memory Range Set (NSID, offset, length ranges, created per compute namespace; limited by `MAXMEMR`, granularity `MRSG`). The Execute Program command passes a parameter buffer (size limit from Identify) and returns a status and a return value. Several Execute Program commands are **unordered**; the host coordinates dependencies. | A device call is a request buffer in, a response buffer out, bounded in size, with no ordering between calls. Calls must be idempotent and carry their own sequencing. | LOW |
+| Data movement | Data from an LBA (NVM or ZNS) namespace reaches SLM with the SLM Memory Copy command or the NVM Copy command, and back the same way; the host issues these. The CP and SLM texts do **not mention the Key Value namespace at all** (no copy path between a KV namespace and SLM is specified). SLM is **volatile**; Flush has no effect on compute or memory namespaces; accesses by programs are byte-atomic. | A stock-spec pipeline is **Copy in, Execute, Copy out**: three commands per operation, so only MiB-scale batches pay. All state that must survive lives in the LBA/ZNS namespace; a program holds state only in SLM and must be restartable. Whether a vendor program may touch the namespace directly is unspecified. | LOW |
+| KV keys | Maximum key 16 bytes (the field `KVKML` is at most 16; a longer key is aborted with Invalid Field in Command). | Our 33-byte `ObjectId` (tag + 32-byte digest) does not fit **if the stock KV command set is the lower layer**. A device-resident store has its own key space and is not bound by this. | MEDIUM |
+| KV values | The maximum value size and the maximum number of keys are per KV format (`KVVML`, `MNKS`). Store takes a value size (0 = key exists with no value). | Pack parts must follow `info().max_batch_bytes`, not a constant. | LOW |
+| KV store options | `SIKE` (store only if the key exists), `SINKE` (store only if no key exists), `NOCOMP`. Per-key atomic Store and Delete; a read returns all-old or all-new. There is no compare-and-swap on a version. | `SINKE` is create-if-absent: a head register can be a chain of create-only keys, or a single-writer overwrite. A contract must not require ETag-style CAS (S3 `If-None-Match: *` has the same shape as `SINKE`). | LOW (SIKE: MEDIUM) |
+| KV retrieve | The host gives a buffer size; the device returns that prefix of the value and the full length. No offset field was found in the Retrieve dwords. | Ranged reads can only be "prefix of a value". Small values (a part per chunk-sized unit) or whole-value reads. | LOW |
+| KV exist and list | Exist is one key per command. List returns keys **in no specified order**; the order is constant only while no Store, Delete, Format or Sanitize happens; the start key is the continuation. | A scan during writes can skip or repeat keys. A sweep must tolerate an incomplete scan (it may only delete what the live set says is dead). No design may rely on list order. | MEDIUM-LOW |
+| Durability | The text read has no force-unit-access bit in Store; Flush is in the command table. A completed Store is atomic; durability is expected at Flush (not confirmed in the text read; `docs/research/nvme2.md` lists "is a completed Store durable before Flush?" as open). | The contract has an explicit **barrier**: calls are atomic and visible on return, durable at `barrier()`. Local fsync-per-file and S3 durable PUT are the two ends. | LOW |
+| ZNS and Zone Append | Zones are written sequentially; Zone Append lets the device choose the offset and return it; a zone is freed whole by a reset. `docs/research/nvme2.md`. | A pack is already an append-only file freed whole: it maps to a zone. A contract of `append(data) -> offset` fits; positional `write_at(offset)` does not. | MEDIUM (project note) |
+
+### What can run on the device: levels and the value of each pushdown
+
+Three levels of residency, from the least to the most of SliceFS on the device. A design is scored by the highest level its contract allows **without** a redesign.
+
+| Level | Device holds | Host keeps | Device-side work |
+|---|---|---|---|
+| F: bytes | named byte ranges (blobs, files, zones) | pack format, index, GC planning, everything | byte kernels only: range verify, range copy, decompress |
+| O: objects | the chunk store: keys, index, packs, sweep, compaction | policy: chunking, hashing, mark (roots), commit, head, write log, FUSE | put/get/exists batches, index lookup, pack append, sweep, compaction, verify, optional mark |
+| P: pipeline | everything of O | only FUSE, overlay, commit policy | O, plus chunk and hash of incoming data |
+
+Per piece of SliceFS work: what it costs on the host today, what pushing it down saves, and the spec path.
+
+| SliceFS work | Level | What the device saves | Fallback (host) | Value (my estimate) |
+|---|---|---|---|---|
+| Compaction copy of live records (GC) | F or O | Read and write PCIe traffic of every compacted pack; with NVM Copy or a program it is device-internal | read ranges, append, as today | **High**; no hash needed, the plan is a list of ranges |
+| Scrub: BLAKE3 verify of every record | F or O | Whole-store read over PCIe and the hash CPU; the result is a short list of bad ids | read and hash on the host | **High** for large stores; a device that lies defeats end-to-end integrity, so a sampled host re-verify stays (owner decision D6) |
+| Sweep: merge of sorted live ids against index runs | O | Index run reads and the per-entry live probe; the existing exact mark and `extsort` already produce **sorted** ids, and index runs are sorted by id: a merge join | host sweep | **High** at 1B objects (index runs are GBs) |
+| Dedup exists, batch | O | Host RAM and I/O of the index (today 2.2-3.3 B per object, runs on disk). At today's scale the local index is cheap, so the gain is the global-scale goal, not Boost | local index | Medium, grows with scale |
+| Mark: walk our prolly and manifest trees from roots | O | Reads of every node over PCIe; the device parses our own node formats | host mark (level-order batches of `get`) | Medium; the roots and their kinds stay host policy (`Registry::gc_roots`) |
+| Index lookup for reads (id to location) | O | A round trip per read on a device index; useless if the host index stays | host index | Low to medium |
+| Decompress (zstd per object) | F or O | Little: output is larger than input, so PCIe traffic grows | host decompress | Low |
+| FastCDC chunk and hash of incoming data | P | Host CPU (530-910 MB/s per core, #17); the gain is `1 / (1 - p)` with `p`, the hashing share of write time, **not measured** (`nvme2.md`) | `FileWriter` as today | Unknown until `p` is measured; bit-exact boundaries are required (dedup), so a host spot check is mandatory |
+
+### The host/device split
+
+Host policy stays on the host and is **not** in the device contract: FUSE, overlay and dirty budget, commit and head publication, the write log and its fsync meaning, ref registry and roots (`Registry::gc_roots`), locks, scheduling and pacing of GC, the hash and chunk profile (passed as parameters), and every user-visible decision. Device mechanism is the store: key space, index, pack layout, append, free-space handling, sweep and compaction. Rule: **the contract carries policy as parameters and data, never as callbacks.** A callback (`LiveSet::is_live(&id)`, `FnMut` per object, a `&mut` sink called per record) is a round trip when the callee is on the other side of PCIe; a sorted batch is not.
+
+### Contract rules (R1 to R10) for every design
+
+| # | Rule | Why | Where it differs from the first sketches |
+|---|---|---|---|
+| R1 | Every data call takes a **batch** (slice of items, sizes bounded by `info()`), and the single-item form is a wrapper. | One command pipeline (Copy in, Execute, Copy out) per call, and one S3 request per range. | `read_at` and `put` were single-item. |
+| R2 | A call is a self-contained request and response; no handle that the device must keep open between calls, no callback during a call. | SLM is volatile; programs are restartable; Execute calls are unordered. | `AppendFile` (`write_at`, `sync_handle`, `writer`, `sync_soon`, `write_wait`) is a host-FS shape. |
+| R3 | **No host-only assumptions in the contract:** no mmap (`open_map`, `map_run`), no host lock (`Local::try_lock`), no `std::path`, no `&mut self` file handle, no `SyncWait`. They stay inside the **local** implementation. | A device cannot be mapped or flocked. | `open_map` and `Local` moved out of the contract. |
+| R4 | Mutating calls carry an **`Epoch`** (fencing token of the host session). A stale epoch returns `CasConflict`. The host lock stays host-side policy that issues the epoch. | A device cannot see the host flock; fencing is also what #92 (several mounts) needs. | New. |
+| R5 | Durability is the **`barrier`**: atomic and visible on return, durable after `barrier(ep)`. `info().durable_on_return` says which backends skip it (S3). | Matches NVMe Flush; batches many small writes. | The sketches had `sync` on files. |
+| R6 | The active pack is `append(data) -> offset`: **the backend picks the offset.** Positional `write_at` stays inside the local implementation. | Zone Append, a staging counter and a file counter all fit; positional parallel writes only fit a file. | `ChunkStore::begin_write` reserves an offset first; the publish already happens after the write returns, so the change is local to `append_locked`. |
+| R7 | The live set crosses the boundary as **ascending id batches** (`gc_feed`), not as random probes. | The sorted exact mark and the sorted index runs make the sweep a merge join; a probe per entry is chatty. | `LiveSet::is_live` in the C sketch. The local engine adapts the stream to its current probe set. |
+| R8 | Keys are **binary and structured** (`BlobId {kind, num, part}`, `ObjectId`); no path strings; the backend decides its own key space. Nothing relies on `list` order, prefix listing or `list` completeness during writes. | A device has its own key space and an unordered scan. | `BlobName(String)` in B. |
+| R9 | Every offloadable operation has a **host fallback by composition** (`verify` by get and hash; `compose` by read and write; `sweep` by host loop) and the caller must work when the device returns `Unsupported`. `info().ops` tells what exists. Offload results must be **checkable**: a verify that says "clean" can be sampled by the host. | There are no standard programs; a device may refuse; a device may be wrong. | New. |
+| R10 | Limits come from **`info()`** (batch items, batch bytes, parameter bytes, durability, fencing, ops). No constant in the store depends on a backend (pack size, part size, batch size). | Identify data limits differ per device. | `Caps` had booleans only. |
+
+### Map per design
+
+How each design would host a device-side store, what breaks, and what its trait needs **now**.
+
+| | A (file-ish) | B (blob + ref + log) | C (chunk engine, batch form) |
+|---|---|---|---|
+| Best level reachable | **F**, with effort. The contract is POSIX-shaped (`open_rw`, `set_len`, `write_at`, rename-like `put_durable`, `open_map`), so a device must emulate a file system. | **F**, and **O** only when the index is device-side behind it (then the host index disappears and B turns into C). | **O**, **P** with the optional `ingest`. This is the shape of a device-side store. |
+| Stock KV as a lower layer | Blocks of a file as values; a file is a header value plus parts; `put_durable` is not atomic over several keys (needs a generation key flipped last); `punch` = delete whole block values (natural); `list(ns)` unordered. Hard. | Blob = parts (key `BlobId{kind,num,part}`, 13 bytes) + a manifest key written last with `SINKE` (atomic publish by per-key atomicity); head = single-writer overwrite of a fixed key with sequence and CRC (no CAS); log = values keyed (gen, seq). Fits well. | `ObjectId` 33 B needs a 16 B key: `trunc16(blake3(id))` with the full id in a value header and a header check on a hit (a Retrieve of a short prefix), plus a collision chain. Sweep is a List scan with a header Retrieve per key: O(objects) device commands. Or keep a host index and let the device store values under a counter key: that is B with a different name. |
+| Computational pushdown | Per-file kernels only; no natural place for a plan. `compose` and `verify` bolt on. | `compose` (compaction), `verify_ranges` (scrub) as optional batch ops on `BlobStoreBatch`. Sweep and mark stay on the host (it owns the index). | All of the table above: sweep merge join, compaction, verify, mark, ingest, exists batch. |
+| What breaks | `write_at` positional, `set_len` torn-tail cut, `open_map`/`map_run`, rename atomicity, size-in-header. | The host index (local runs, mmap) is derived data on the host; a device cannot help it. Epoch rule needs fencing. | The trait must not leak the host index and the 25 `ChunkStore` maintenance methods; `scrub`, `stats`, `rehash` need engine-level calls (`verify_batch`, `scan`, `stats`). |
+| Trait must contain now | `read_ranges` batch; `append -> offset`; `barrier`; structured keys; **no** `open_map` or `sync_handle` in the contract (local-only extension trait). | `BlobStoreBatch` (`read_ranges`, `exists_many`, `delete_many`, `compose`, `open_append`, `barrier`); structured `BlobId`; `Caps`/`info()` limits; epoch on `RefStore` writes; `cas` optional with a single-writer fallback; `Offload` ops with fallbacks. | `ObjectEngine` below: batches, `gc_feed` stream, `gc_mark` optional, `verify_batch`, `ingest` optional, `Epoch`, `barrier`, `info()`. |
+| Local backend with these rules | Mostly mechanical, but the contract is wider than the code needs. | Mechanical; `BlobStoreBatch` defaults are loops over the single calls. | `ChunkStore` plus a thin batch wrapper; the index stays local and mmap stays inside. |
+
+The three compile-checked additions (scratch crate, `cargo check` passes, all used as `dyn`):
+
+```rust
+// B: structured key and the batch side (R1, R5, R6, R8)
+pub struct BlobId { pub kind: u8, pub num: u64, pub part: u32 }          // 13 bytes; paths and S3 keys are formatted from it
+pub trait BlobAppender: Send + Sync {
+    fn append(&self, data: &[u8]) -> Result<u64>;                         // the backend picks the offset (Zone Append, counter)
+    fn barrier(&self) -> Result<()>;
+    fn seal(self: Box<Self>) -> Result<()>;
+}
+pub trait BlobStoreBatch: Send + Sync {
+    fn read_ranges(&self, reqs: &[(BlobId, u64, u32)], sink: &mut dyn FnMut(usize, &[u8]) -> Result<()>) -> Result<()>;
+    fn exists_many(&self, ids: &[BlobId], out: &mut Vec<bool>) -> Result<()>;
+    fn delete_many(&self, ids: &[BlobId]) -> Result<()>;
+    fn compose(&self, dst: BlobId, from: &[(BlobId, u64, u64)]) -> Result<()>;   // S3 UploadPartCopy, copy_file_range, device copy; Unsupported -> host copy
+    fn open_append(&self, id: BlobId) -> Result<Option<Box<dyn BlobAppender>>>;
+    fn barrier(&self) -> Result<()>;
+}
+
+// C: the device-resident object engine (all of R1-R10)
+pub struct Epoch(pub u64);                                                  // fencing token (R4)
+pub enum Level { Bytes, Objects, Pipeline }
+pub struct EngineInfo { pub level: Level, pub max_batch_items: u32, pub max_batch_bytes: u64, pub max_param_bytes: u32,
+                        pub durable_on_return: bool, pub fencing: bool, pub ops: u32, pub ordered_scan: bool }
+pub trait ObjectEngine: Send + Sync {
+    fn info(&self) -> EngineInfo;
+    fn put_batch(&self, ep: Epoch, items: &[PutItem<'_>], out: &mut Vec<Put>) -> Result<()>;
+    fn get_batch(&self, ids: &[ObjectId], want: Want, sink: &mut dyn FnMut(usize, Option<&[u8]>) -> Result<()>) -> Result<()>;
+    fn contains_batch(&self, ids: &[ObjectId], out: &mut Vec<bool>) -> Result<()>;
+    fn barrier(&self, ep: Epoch) -> Result<()>;
+    fn verify_batch(&self, ids: &[ObjectId], out: &mut Vec<VerifyResult>) -> Result<()>;        // Unsupported -> host
+    fn gc_begin(&self, ep: Epoch) -> Result<GcId>;
+    fn gc_feed(&self, g: &GcId, sorted_live: &[ObjectId]) -> Result<()>;                         // ascending; many calls (R7)
+    fn gc_mark(&self, g: &GcId, roots: &[(ObjectId, RootKind)]) -> Result<()>;                   // optional: device walks our trees
+    fn gc_finish(&self, g: GcId, pace: GcPace) -> Result<GcStats>;                               // sweep + compact on the engine
+    fn ingest(&self, ep: Epoch, p: &IngestParams, stream: &[u8], carry: &mut Vec<u8>, out: &mut Vec<ChunkRef>) -> Result<()>; // optional (Level::Pipeline)
+}
+// `Want { Stored, Raw, RawVerified }`: the device may decompress and verify (R9: the host can still do both).
+```
+
+Callbacks that remain are **sinks inside one call** (`get_batch` returns the batch to the caller); no call goes back to the host per object.
+
+**Layering with a device in the stack.** `ObjectEngine` is the one trait SliceFS core calls (it replaces the single-object `ChunkBackend` of the first sketch). Two implementations:
+- `HostEngine<B>`: today's `ChunkStore` (host index, packs, GC, mmap, flock inside) on a lower layer `B` (or `A`); the host fallback for every optional op is its own code. This is the local backend and the S3 backend.
+- `DeviceEngine`: a vendor or downloaded program pipeline (Copy in, Execute, Copy out) over SLM and an LBA/ZNS namespace; it reports `info()` and sets bits in `ops` for the operations it has. A device that has only level F offers `BlobStoreBatch` and runs under `HostEngine`.
+
+So "C over B" is the stack that can later host a device at every level. The finalist the scoring may pick is therefore a **pair** (the engine trait on top, the blob and ref and log traits below), and the milestone has to decide whether to integrate both layers or to integrate the top one over the existing `PackIo`. That is the question the NVMe criterion adds to the ADR.
+
+### Scored criterion: "NVMe 2.0 fit (device-resident)"
+
+Score each design 0-5 on five sub-criteria. The bench driver and the conformance suite compute them; no device is needed.
+
+| Sub-criterion | How it is measured | Pass looks like |
+|---|---|---|
+| N1 Batch granularity | count of **calls per operation** for put 1,000 chunks, read 1,000 chunks, sweep 1M objects, compact 100 packs, verify a store | a call count that does not grow with the number of objects (items per call near `max_batch_items`) |
+| N2 No host-only assumptions | a lint of the contract (no `Path`, `mmap`, `flock`, `&mut` handle, callback per object) plus the device mock rejecting any call that needs them | the mock backend implements the whole contract without a file system |
+| N3 Host/device split | the share of `ChunkStore`-level code that must move for a device implementation (list the functions) and whether policy crosses as parameters and data | policy stays in the host crates; the device-side function list is a closed set |
+| N4 Fallback and verification | with each offload op set to **refuse**, to **fail**, to **return a wrong result**: the host fallback finishes the operation, or the host spot check catches the wrong result | no data loss; wrong result detected before a delete |
+| N5 Data moved | bytes that cross the host/device boundary versus bytes moved inside the device, for scrub, compaction and sweep on a fixed store | device-internal bytes dominate on the offload ops; the host-only run equals today's bytes |
+
+### How a prototype proves it without a device
+
+Two **mocks in `lab-world`** (user-space, in memory; they are conformance targets and counters, **not** a simulator phase and not timing models):
+
+1. **`DeviceMock` (compute offload).** SLM as a bounded RAM buffer, an LBA/ZNS namespace as an in-memory zone array (append-only per zone, zone reset), `Memory Copy` in and out with counters, a program registry (our own Rust functions registered as device-defined programs, selected by operation), unordered execution (a seeded shuffle of queued commands), parameter and range limits taken from `info()`, **volatile SLM** lost at `crash()`, and fault knobs: refuse a program, fail a program, return a wrong result, return `Busy`. It reports host-bytes versus device-internal bytes and the command count per operation.
+2. **`KvLowerMock` (stock KV as a lower layer).** A key-value map with the limits of the spec (key at most 16 bytes, a value limit per format, `SIKE` and `SINKE`, per-key atomicity, Retrieve returning a prefix, **List in an order that changes after every Store or Delete**, Flush as the durability point, `crash()` dropping unflushed Stores). It is a lower layer for `B` (blobs and head as above) and for a C adapter, and it makes any reliance on list order, ranged reads, CAS or multi-key atomicity fail a test.
+
+Both attach to the same `FaultWorld` so one `crash()` covers them. Cost: about 600 lines for both, once, shared by the three prototypes. The matrix grows from 3 designs by 3 backends to 3 designs by 3 backends plus two mock lower layers, run **for conformance and counters only** (no wall-time bench).
+
+### What this changes in the scoring and the hypothesis
+
+- The earlier hypothesis "B wins" was made without this criterion. With it, **C in its batch form scores highest on N1 to N5** (it is the only design whose contract can live on a device at level O or P) and B scores well at level F and as the layer below a `HostEngine`. A scores lowest. The earlier objections to C stay (the trait is wide, `ChunkStore` has about 25 maintenance methods, the GC-versus-dedup-hit protocol is part of the contract): the batch `ObjectEngine` must solve them by `gc_begin`/`gc_feed`/`gc_finish` and the touched-set rule of today's `ChunkStore`.
+- So the realistic ADR options are: **B alone** (smallest local change, byte-level offload only), **C over B** (the engine trait on top, `HostEngine` on B; most work, best device fit), or **C over today's `PackIo`** (the engine trait now, the lower traits later). The scores decide; the pre-registered rule should give N1 to N5 a weight the owner sets before any prototype runs. My weighting suggestion: 20% of the total, so that a design that fails N2 or N4 cannot win on speed alone.
+- Not decided here: the weight of NVMe fit against crash semantics and code impact, and whether the integration in this milestone includes the engine layer. Both are for the owner (D6, D7).
 
 ## Integration points
 
@@ -527,7 +684,7 @@ First bottleneck on S3: request count per commit and per cold read, not bandwidt
 Dependencies drive the order: the baseline and the scoring rule come before anything is measured; the facade, world and suite come before the prototypes; the prototypes run in parallel; the ADR waits for all of them; integration is split so each step keeps the tests green.
 
 1. **Research and baseline** (no code risk). Capture the baseline bench of the unmodified code: `benchmarks/chunk-bench`, `index-bench`, the Boost mount run, `crash_load`, `cargo test` wall times, coverage. Read S3 semantics and crates (STACK.md). Pre-register the scoring rule and the three owner decisions D1-D5.
-2. **Lab skeleton, facade, fault world, conformance suite.** `lab-core`, `lab-world` (extends the `MemIo` model: dirty and durable bytes, one `crash()` over blob, ref, log, local), `lab-conformance`, `lab-s3` against MinIO (CAS check), `lab-bench` with counters and the baseline workload. Also `FilesOverBlobs`, the shared S3 path for A and C.
+2. **Lab skeleton, facade, fault world, conformance suite.** `lab-core`, `lab-world` (extends the `MemIo` model: dirty and durable bytes, one `crash()` over blob, ref, log, local), `lab-conformance`, `lab-s3` against MinIO (CAS check), `lab-bench` with counters and the baseline workload. Also `FilesOverBlobs`, the shared S3 path for A and C, and the two small mocks `DeviceMock` and `KvLowerMock` (about 600 lines, once; conformance and counters only, no simulator).
 3. **Three prototypes in parallel worktrees** (A, B, C), each: traits, local backend, S3 backend, mem backend, facade impl, own per-trait tests, passes the suite.
 4. **Bench and score.** Run W1-W5 for 3 designs x 3 backends, measure the A/A noise floor, apply the pre-registered rule, write the scores.
 5. **ADR.** Decision, rejected options, the owner decisions, archive the losers as tags.
@@ -544,6 +701,10 @@ Parallelism: 3 prototypes in parallel only after step 2; step 6a before 6b; docs
 - **Read cache for S3** is not designed (RAM versus a local disk cache); the bench reports uncached numbers and a cache is a later decision.
 - **`RetryingIo`** semantics under a new fault world: the retry tests (21 uses of `MemIo`) must be re-expressed on the local backend only.
 - **Multi-host and leases** (#92, #87) are out of scope; D2 keeps the log local so nothing here blocks them.
+- **NVMe spec facts are from my own text extraction** of the ratified PDFs (KV 1.4, Computational Programs 1.3, SLM 1.3): lossy, tier LOW by the seam (key limit and `SIKE` are MEDIUM, confirmed in search snippets of other revisions). Re-read the PDFs before the ADR for: Store durability versus Flush, whether Retrieve has an offset, the Execute Program parameter limits, and whether a program may touch an LBA namespace directly (the text read says programs use SLM and the host copies data in and out).
+- **No standard program exists** (the PUID registry is a placeholder in rev 1.3): "our store on the device" means a vendor or eBPF-class program; whether eBPF can host a store (bounded loops, no heap) is not established. The contract only requires an operation with a host fallback.
+- **`p`, the hashing share of write time, is not measured** (open in `docs/research/nvme2.md`); it decides whether `ingest` is worth a level at all.
+- **Value of pushdown at today's scale** is low for exists and index lookup (the host index is 2.2-3.3 B per object); the high-value pushdowns are compaction, scrub and sweep at the 1B-object goal.
 - The compile check covered trait shape and object safety only; the sketches are not semantically checked.
 
 ## Sources
@@ -552,7 +713,8 @@ Parallelism: 3 prototypes in parallel only after step 2; step 6a before 6b; docs
 - `docs/design/chunk-store.md`, `store-format.md`, `write-log.md`; `docs/research/nvme2.md`, `arena-spikes.md`. HIGH (project documents, dated 2026-11).
 - [Amazon S3 conditional writes (AWS docs)](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html), [AWS What's New, August 2024](https://aws.amazon.com/about-aws/whats-new/2024/08/amazon-s3-conditional-writes), [AWS What's New, November 2024](https://aws.amazon.com/about-aws/whats-new/2024/11/amazon-s3-functionality-conditional-writes), [Cloudflare R2 conditional operations](https://developers.cloudflare.com/r2/api/s3/conditional-operations/), [OVHcloud S3 conditional writes](https://docs.ovhcloud.com/en/guides/storage-and-backup/object-storage/s3-conditional-writes). MEDIUM (cross-checked).
 - [MinIO S3 API compatibility](https://docs.min.io/aistor/developers/s3-api-compatibility/), [MinIO conditional write blog](https://www.min.io/blog/leading-the-way-minios-conditional-write-feature-for-modern-data-workloads). LOW (AIStor docs and a partly out-of-date blog; not verified on the build used in the lab).
-- [NVMeVirt, FAST 2023](https://www.usenix.org/conference/fast23/presentation/kim-sang-hoon). LOW for KV-mode limits (not found).
+- [NVMeVirt, FAST 2023](https://www.usenix.org/conference/fast23/presentation/kim-sang-hoon). LOW for KV-mode limits (not found); not needed any more (no simulator phase).
+- [NVMe Key Value Command Set 1.4](https://nvmexpress.org/wp-content/uploads/NVM-Express-Key-Value-Command-Set-Specification-Revision-1.4-Ratified-2026.07.31.pdf), [Computational Programs Command Set 1.3](https://nvmexpress.org/wp-content/uploads/NVM-Express-Computational-Programs-Command-Set-Specification-Revision-1.3-Ratified-2026.07.31.pdf), [Subsystem Local Memory Command Set 1.3](https://nvmexpress.org/wp-content/uploads/NVM-Express-Subsystem-Local-Memory-Command-Set-Specification-Revision-1.3-Ratified-2026.07.31.pdf) (all 2026-07-31). Read through a text-stream decode (lossy). Key limit 16 bytes and `SIKE` also seen in search snippets of revisions 1.0a, 1.0b and 1.2: MEDIUM; the rest LOW.
 - Compile check of the trait sketches: scratch crate with its own target dir (not part of the repository); `cargo check` passes, traits used as `dyn`.
 
 ---
