@@ -20,9 +20,9 @@ affects: [36-04, 36-05]
 actuals:
   tokens: 13500
   tasks: 3
-  commits: 3
+  commits: 5
 plan_head_before: 66c3591d0b84b9655e305c28ba8d062292d21f18
-plan_head_after: 29472437d40a8acaee352c1977e18bcb55878898
+plan_head_after: ffdeebad3a7d5312b8c36a4a5540d7ff10edb7b6
 
 tech-stack:
   added: []
@@ -111,6 +111,7 @@ Every round had `scrub=clean stats=ok gc=ok`, and each `refs-check` passed.
 
 - Catch rate of a kill on sight: 5 of 5 sight rounds have `live=yes` (100 %), and no round reached the 20 s limit. One time round (3) also hit a live request by chance. The rate is far above one in four, so the `root commit` fallback of CONTEXT [Kill during a live request] was not needed.
 - The final journal of round 10 ends with `E 27 1 {"error":"the mount of /work/run/store ended before it answered request ...; the request may or may not have run; ..."}`. This is the Gone path, end to end.
+- What the live kills caught: in all 6 `live=yes` rounds (3, 6, 7, 8, 9, 10), the command in flight was a `root delete`. No `root create` was killed live in this run. So the "create in flight" path after a live kill was seen only in round 2 (a time kill, `live=no`) and in the unit tests. 36-04 should know this.
 - Actor refs at the end of each round: 1, 4, 5, 4, 9, 5, 5, 2, 3, 0. The bound of 16 was not reached in this run; a unit test covers it.
 - Time per round: 430 s / 10 = 43 s (the mean of the `time=` fields is 42.4 s). The 50-round kill run of 2026-11-29 took 2154 s / 50 = 43 s per round, on a GitHub `ubuntu-latest` runner (another host, and no round lines are kept). The mean kill time of this run is 34.0 s, so a round adds 8.4 s on average (median about 5 s). The new steps are small: `refs-check` took 18 ms on the final store in Docker, and the actor stop adds at most about 1.2 s (the pause plus one 200 ms client poll). The large extra times are in rounds with `commits=0` (round 3: 23 s, rounds 5 and 7: 11 s). The steps are not timed one by one, so their cause is not measured here.
 - Before the 10-round run, a one-round smoke (`CRASH_ONLY=7`) passed with `kill=sight refs=9/10 live=yes`.
@@ -120,6 +121,10 @@ Every round had `scrub=clean stats=ok gc=ok`, and each `refs-check` passed.
 1. Task 1: actor, journal, oracle, unit tests (and the `kill=` field of `plan`): `d31fbff` (test)
 2. Task 2: crash.sh wiring and write-log.md: `75371bb` (feat)
 3. Task 3: fix found by the Docker smoke: `2947243` (fix)
+4. First summary: `5b99d4b` (docs)
+5. Review follow-up, unit tests and doc text only: `ffdeeba` (test)
+
+`commits: 5` counts `66c3591..ffdeeba`. The commit of this updated summary comes after it.
 
 ## Deviations from Plan
 
@@ -139,7 +144,7 @@ Every round had `scrub=clean stats=ok gc=ok`, and each `refs-check` passed.
 
 **3. [Rule 2 - Missing check] Two oracle rules more than the plan lists**
 - An actor-named ref that is not in the model in, has no `D`, and is not the create in flight fails ("was not made by the actor"). A delete `D` must print the deleted ID.
-- Both are tested (`a_ref_that_the_actor_did_not_make_fails`, `check`).
+- Both are tested (`a_ref_that_the_actor_did_not_make_fails`, `an_acknowledged_delete_must_not_be_listed`). The test of the delete ID, and the test of two refs named `t0` in `the_setup_tag_must_name_its_first_target`, came in a later commit, after a review of this summary.
 
 ### Process notes
 
@@ -150,10 +155,12 @@ Every round had `scrub=clean stats=ok gc=ok`, and each `refs-check` passed.
 
 ## Gate Results
 
-- `scripts/safety/clippy.sh`: `CLIPPY os=Darwin toolchain=1.100.0 result=ok`. It ran before each commit.
-- Host `cargo test --workspace`: `EXIT=0` before commits 1 and 2 (`target/36-03-gate/host-test-t1.log`), and again before commit 3 (`target/36-03-gate/host-test.log`).
+- `scripts/safety/clippy.sh`: `CLIPPY os=Darwin toolchain=1.100.0 result=ok`. It ran before each commit; the last run is in `target/36-03-gate/clippy.log` (`EXIT=0`).
+- Host `cargo test --workspace`: `EXIT=0` before commits 1 and 2 (`target/36-03-gate/host-test-t1.log`), before commit 3 (`target/36-03-gate/host-test.log`), and before the last code commit (`target/36-03-gate/host-test-final.log`).
 - `cargo test -p slicefs-cli --example crash_load`: 63 passed.
-- `bash -n scripts/docker-linux-test/crash.sh`: ok. The acceptance greps: `'\$T refs'` gives 1, `'name t0'` gives exactly 1, `live=` gives 2.
+- The crash run and the Docker `run.sh test` ran at `2947243`. The later commit changes only unit tests (`refs.rs`) and `write-log.md`, so neither run was made again.
+- Not run in this plan: the stop mode and the soak. `setup` and `check_round` changed for them too (the `t0` clone, and the ref check with no journal). 36-04 runs the stop mode.
+- `bash -n scripts/docker-linux-test/crash.sh`: ok. The acceptance greps (`grep -c`): `'\$T refs'` gives 2 (the actor line and the `$T refs-check` line), `'name t0'` gives exactly 1, and the `live=` pattern gives 2.
 - Docker `run.sh test`: `EXIT=0` (`target/36-03-gate/docker-test.log`). The first try failed in `chunk-store` `index_tests::a_spilled_idx_is_the_same_as_one_from_ram` with `StoreWaitTimeout` (a 10 s store wait). That try ran at the same time as the host test run and the other agents. The rerun with no other load from this plan passed. No file of this plan touches that code.
 - Docker `CRASH_ROUNDS=10 run.sh crash kill`: `RESULT crash-kill: PASS rounds=10 time=430s`.
 
@@ -173,5 +180,5 @@ None.
 ## Self-Check: PASSED
 
 - FOUND: crates/slicefs-cli/examples/crash_load/refs.rs
-- FOUND: d31fbff, 75371bb, 2947243 (ancestors of HEAD)
+- FOUND: d31fbff, 75371bb, 2947243, 5b99d4b, ffdeeba (ancestors of HEAD)
 - FOUND: `RESULT crash-kill: PASS rounds=10` in target/36-03-crash-kill.log
