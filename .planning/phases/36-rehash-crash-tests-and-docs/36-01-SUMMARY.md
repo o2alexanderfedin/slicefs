@@ -78,6 +78,8 @@ plan_head_after: 561a123
 
 - `RefEntry.parent` (the commit that a ref was made from, shown by `root list` as `parent`) is not remapped by `Registry::remap_targets` (`registry.rs:645`), which maps only `target`. After a rehash, `root list` shows the old hash in that column. The field is not a GC root, so no data is at risk. A fix belongs in `registry.rs` (a remap of `parent` too), which is not in this plan's file list.
 
+- Fixed after the coordinator asked for it (the commit after `939991e`): `Registry::remap_targets` now maps the `parent` of a ref with the same old-to-new map (a key out of the map keeps its old hash). Tests: `registry::tests::remap_targets_maps_the_parent_too` and `rehash_tests::root_list_shows_the_new_parent_of_a_clone_after_a_rehash` (RED: the parent stayed `1e...`). Doc: `chunk-store.md` "Rehash (#62)". Gates: clippy EXIT=0, workspace EXIT=0 (109 ok), Docker `test` EXIT=0 (110 ok).
+
 ## Known Stubs
 
 None.

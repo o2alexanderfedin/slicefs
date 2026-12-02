@@ -641,11 +641,16 @@ impl Registry {
         removed
     }
 
-    /// Change the target of each ref for which `f` returns a new key.
+    /// Change the target and the parent of each ref for which `f` returns a
+    /// new key (rehash: the old-to-new map of the commits). A parent for
+    /// which `f` returns `None` keeps its old key.
     pub fn remap_targets(&mut self, mut f: impl FnMut(&ObjectKey) -> Option<ObjectKey>) {
         for e in self.refs.values_mut() {
             if let Some(t) = f(&e.target) {
                 e.target = t;
+            }
+            if let Some(p) = e.parent.as_ref().and_then(&mut f) {
+                e.parent = Some(p);
             }
         }
     }
@@ -1598,6 +1603,28 @@ mod tests {
         assert_eq!(r.get(&RefId([3; 16])).unwrap().target, ObjectKey::example(3));
         assert!(!r.is_empty());
         assert_eq!(r.iter().count(), 2);
+    }
+
+    /// Rehash: `remap_targets` maps the parent of a ref with the same map
+    /// as its target. A parent that the map does not have keeps its old key
+    /// (it reads as pruned), and a ref with no parent keeps none.
+    #[test]
+    fn remap_targets_maps_the_parent_too() {
+        let mut r = Registry::new();
+        let mut moved = entry(1, RefKind::Branch, false, 0);
+        moved.parent = Some(ObjectKey::example(1));
+        let kept = entry(2, RefKind::Branch, true, 0);
+        let none = entry(3, RefKind::Pin, false, 0);
+        for e in [&moved, &kept, &none] {
+            r.apply_put(e.clone());
+        }
+        let new = ObjectKey::example(900);
+        r.remap_targets(|k| (*k == ObjectKey::example(1)).then_some(new));
+        let got = r.get(&RefId([1; 16])).unwrap();
+        assert_eq!((got.target, got.parent), (new, Some(new)), "the target and the parent move together");
+        let got = r.get(&RefId([2; 16])).unwrap();
+        assert_eq!((got.target, got.parent), (kept.target, kept.parent), "a key out of the map stays");
+        assert_eq!(r.get(&RefId([3; 16])).unwrap().parent, None);
     }
 
     fn arb_entry() -> impl Strategy<Value = RefEntry> {

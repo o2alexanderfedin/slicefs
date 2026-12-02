@@ -235,7 +235,9 @@ that is a live commit gets its new hash: the rewrite does each live parent
 before its child (parents first). A parent that is not a live commit keeps
 its old hash; the GC of the run removes that object, so it reads as pruned.
 A commit whose tree and hash are already correct gets a new object when one
-of its parents got a new hash. After the run every live object has the tag of
+of its parents got a new hash. The `parent` of a ref (the `PARENT` column of
+`root list`) follows the same rule: a live commit gets its new hash, another
+commit keeps its old hash. After the run every live object has the tag of
 `<hash>`, the files and the refs (kind, name, `created_at`, content) do not
 change, and the header records `hash <hash>`. The engine is `metadata::rehash`, and the
 command is `slicefs-cli/src/rehash.rs`.

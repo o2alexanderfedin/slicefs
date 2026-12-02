@@ -1302,3 +1302,48 @@ fn a_moved_parent_gives_a_new_child_commit() {
     assert!(again.contains("no root changed"), "{again}");
     assert_eq!(ref_targets(&store), n);
 }
+
+/// The JSON row of the ref `name` in `slicefs --json root list <store>`.
+fn listed(store: &Path, name: &str) -> serde_json::Value {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs"))
+        .args(["--json".as_ref(), "root".as_ref(), "list".as_ref(), store.as_os_str()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "root list: {}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    v["refs"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("no ref {name}: {v}")).clone()
+}
+
+/// A ref made by `root clone` has the commit of its source as its parent.
+/// That commit is live (the clone names it), so after a rehash `root list`
+/// shows its new hash as the parent, the same as the target.
+#[test]
+fn root_list_shows_the_new_parent_of_a_clone_after_a_rehash() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.bin"), data(51, 40 << 10)).unwrap();
+    let store = dir.path().join("store");
+    run_seed(&store, &src, None).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs"))
+        .args(["root".as_ref(), "clone".as_ref(), store.as_os_str(), "main".as_ref(), "--name".as_ref(), "dev".as_ref()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "root clone: {}", String::from_utf8_lossy(&out.stderr));
+    // Main moves on; the clone keeps the seed commit as its target and parent.
+    let fs = open_fs(&store);
+    write_file(&fs, 1, "b.bin", &data(52, 30 << 10));
+    close_fs(fs);
+    let before = listed(&store, "dev");
+    assert_eq!(before["parent"], before["target"]);
+    assert!(before["parent"].as_str().unwrap().starts_with("1e"), "{before}");
+
+    rehash(&store, "sha256", false);
+    let after = listed(&store, "dev");
+    assert_ne!(after["target"], before["target"]);
+    assert!(after["parent"].as_str().unwrap().starts_with("12"), "{after}");
+    assert_eq!(after["parent"], after["target"], "the parent has the new hash of the seed commit");
+    let again = rehash(&store, "sha256", false);
+    assert!(again.contains("no root changed"), "{again}");
+    assert_eq!(listed(&store, "dev"), after);
+}

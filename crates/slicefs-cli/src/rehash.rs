@@ -12,9 +12,10 @@
 //! are. Its parents: a live parent by its new hash (the rewrite runs parents
 //! first), a parent that is not live by its old hash (the GC frees that
 //! object, so it reads as pruned, CMT-03). The refs and the head name the new
-//! commits; then the new state becomes current in one step, the header
-//! records the target hash, and a full GC with the roots of the new state
-//! frees the old objects.
+//! commits, and the `parent` of a ref gets the new hash by the same rule;
+//! then the new state becomes current in one step, the header records the
+//! target hash, and a full GC with the roots of the new state frees the old
+//! objects.
 //!
 //! Offline only: the command holds the exclusive store lock
 //! (`header::lock_offline`) from the start to the end, GC included. It
@@ -351,7 +352,8 @@ fn rewrite_and_switch(
         }
     }
     w.result().map_err(|e| before_switch(format!("commit object write failed: {e}")))?;
-    // The refs and the head name the new commits.
+    // The refs and the head name the new commits; the `parent` of a ref
+    // too, when it is a live commit.
     registry.remap_targets(|k| commit_map.get(k).copied());
     let state = RootState {
         owner: head.owner,
