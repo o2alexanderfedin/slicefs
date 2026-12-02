@@ -228,9 +228,14 @@ slicefs rehash --to <hash> [--dry-run] <store>
 
 The command writes every live object of a store again under the hash
 `<hash>`. It does this for the head and for every ref target: the commit
-that each ref names and the tree of that commit. A commit is rewritten with
-a new tree and the same time, node, message and parents (a parent that a GC
-removed reads as pruned). After the run every live object has the tag of
+that each ref names and the tree of that commit. These are the live
+commits: the head commit and the ref targets. Each live commit is rewritten
+with its new tree, its time, node and message, and its parents. A parent
+that is a live commit gets its new hash: the rewrite does each live parent
+before its child (parents first). A parent that is not a live commit keeps
+its old hash; the GC of the run removes that object, so it reads as pruned.
+A commit whose tree and hash are already correct gets a new object when one
+of its parents got a new hash. After the run every live object has the tag of
 `<hash>`, the files and the refs (kind, name, `created_at`, content) do not
 change, and the header records `hash <hash>`. The engine is `metadata::rehash`, and the
 command is `slicefs-cli/src/rehash.rs`.
