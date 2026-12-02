@@ -704,7 +704,10 @@ With `--json`, the command prints `{"id": ..., "target": ...}`.
 
 Deletes one ref and prints its last commit. The command frees no object. The
 next GC frees the objects that no other ref holds. With `--gc`, the command
-runs a GC after the delete.
+runs a GC after the delete. An exception is the branch that the head of the
+store belongs to (on a store that no mount holds): its last commit
+stays the head, and a GC keeps the head. The next mount keeps that state as a
+temporary branch (see [A head that no ref names](#a-head-that-no-ref-names)).
 
 On success, the command prints one line:
 
