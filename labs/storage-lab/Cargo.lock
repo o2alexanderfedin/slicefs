@@ -1116,6 +1116,7 @@ name = "lab-local-world"
 version = "0.0.0"
 dependencies = [
  "blake3",
+ "lab-bench",
  "lab-conformance",
  "lab-facade",
  "lab-stub",
