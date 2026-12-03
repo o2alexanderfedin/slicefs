@@ -77,8 +77,9 @@ pub trait BlobStore: Send + Sync {
     fn complete(&self, ep: Epoch, u: &Upload, parts: &[(u32, Version)]) -> Result<()>;
     /// Drops an upload.
     fn abort(&self, ep: Epoch, u: &Upload) -> Result<()>;
-    /// Drops every upload of an earlier epoch.
-    fn abort_older(&self, ep: Epoch) -> Result<()>;
+    /// Drops every upload of an earlier epoch, and those of this epoch whose
+    /// number is not in use.
+    fn abort_older(&self, ep: Epoch, in_use: &dyn Fn(u32) -> bool) -> Result<()>;
     /// Reads ranges. `sink` gets each index once: the bytes (fewer at the end
     /// of the blob), or `None` when the blob does not exist.
     fn read_ranges(
@@ -126,17 +127,14 @@ pub trait Scratch: Send + Sync {
     fn create(&self) -> Result<u64>;
     /// Writes at an offset.
     fn write(&self, file: u64, off: u64, data: &[u8]) -> Result<()>;
-    /// Fills `buf`, or gives Corrupt when the file is shorter.
+    /// Fills `buf`, or gives Corrupt when the file is shorter. A file that is
+    /// gone gives Io.
     fn read(&self, file: u64, off: u64, buf: &mut [u8]) -> Result<()>;
     /// Removes a file. A file that stays only costs space.
     fn remove(&self, file: u64);
-    /// Removes the files that earlier writers left, their claims too.
-    fn clean(&self) -> Result<()>;
-    /// Makes the claim of this writer on the log of this host. A later writer
-    /// on the host takes it away with `clean`.
-    fn claim(&self) -> Result<()>;
-    /// True while no later writer on the host took the claim.
-    fn claimed(&self) -> Result<bool>;
+    /// The epoch of a Writer is known. It comes before the first file. Removes
+    /// the files of writers of earlier epochs, and only those.
+    fn start(&self, ep: Epoch) -> Result<()>;
 }
 
 /// Work that a device can do. `None` means that the device gave no result, so

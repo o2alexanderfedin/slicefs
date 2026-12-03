@@ -181,8 +181,15 @@ fn parse(id: BlobId, len: u64, tail: &[u8]) -> Parsed {
     Parsed::Table(out)
 }
 
-/// Reads the table of a pack of this length.
+/// Reads the table of a pack of this length. One wrong read is read again.
 pub fn table(blobs: &dyn BlobStore, id: BlobId, len: u64) -> Result<Found> {
+    match table_once(blobs, id, len) {
+        Err(e) if e.kind == ErrorKind::Corrupt => table_once(blobs, id, len),
+        r => r,
+    }
+}
+
+fn table_once(blobs: &dyn BlobStore, id: BlobId, len: u64) -> Result<Found> {
     let mut want = TAIL;
     loop {
         let take = (want as u64).min(len) as usize;

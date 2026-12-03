@@ -2,10 +2,9 @@
 //!
 //! Who checks the epoch:
 //! - `RefStore::cas`: the version of the value, which holds the epoch.
-//! - The session reads the head at the start of every changing call, but not
-//!   of `log_append`. The log is a journal of the host (D2), so there the claim
-//!   of the host is enough, and no request goes out. `contract::Scratch` has
-//!   the claim.
+//! - The session reads the head at the start of every changing call. In
+//!   `log_append` it also looks at the position of the new record. `store.rs`
+//!   says how.
 //! - A blob key has the epoch of its writer, so a late `put` of an older
 //!   writer takes no key of a newer one.
 //! - A removal is fenced by the list of doomed packs in the head.
@@ -21,7 +20,8 @@ use lab_facade::{
 use std::fs;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const HEAD: &str = "head";
@@ -36,23 +36,32 @@ pub fn stores(world: &Arc<dyn World>, writer: bool, unique: &str) -> Result<Stor
     world.blobs().ok_or_else(|| no("the world has no blobs"))?;
     world.refs().ok_or_else(|| no("the world has no refs"))?;
     world.log().ok_or_else(|| no("the world has no log"))?;
-    let tag = match writer {
-        true => format!("{WRITER_FILES}{unique}-"),
-        false => format!("{READER_FILES}{unique}-"),
+    let names = Names {
+        unique: unique.into(),
+        tag: match writer {
+            true => OnceLock::new(),
+            false => OnceLock::from(format!("{READER_FILES}{unique}-")),
+        },
+        next: AtomicU64::new(0),
+    };
+    let in_dir = |dir, names, own_dir| DirScratch {
+        world: world.clone(),
+        dir,
+        names,
+        own_dir,
     };
     let scratch: Arc<dyn Scratch> = match (world.local(), world.location()) {
         (Some(_), _) => Arc::new(LocalScratch {
             world: world.clone(),
-            tag,
-            next: AtomicU64::new(0),
+            names,
         }),
-        (None, Location::Dir(dir) | Location::S3 { local: dir, .. }) => Arc::new(DirScratch {
-            world: world.clone(),
-            dir,
-            tag,
-            next: AtomicU64::new(0),
-        }),
-        (None, Location::Memory) => return Err(no("the world has no place for scratch files")),
+        (None, Location::Dir(dir) | Location::S3 { local: dir, .. }) => {
+            Arc::new(in_dir(dir, names, false))
+        }
+        (None, Location::Memory) => {
+            let dir = std::env::temp_dir().join(format!("lab-proto-b-scratch-{unique}"));
+            Arc::new(in_dir(dir, names, true))
+        }
     };
     Ok(Stores {
         blobs: Box::new(OnWorld(world.clone())),
@@ -71,6 +80,19 @@ struct OnWorld(Arc<dyn World>);
 
 fn gone(op: &'static str) -> StoreError {
     StoreError::new(ErrorKind::Unsupported, op)
+}
+
+/// A read that a few more tries can make good.
+fn again<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    for wait in [2, 10] {
+        match f() {
+            Err(e) if e.kind == ErrorKind::Transient => {
+                std::thread::sleep(Duration::from_millis(wait));
+            }
+            r => return r,
+        }
+    }
+    f()
 }
 
 impl OnWorld {
@@ -152,14 +174,18 @@ impl BlobStore for OnWorld {
         self.blobs()?.upload_abort(&UploadId(u.token.clone()))
     }
 
-    fn abort_older(&self, ep: Epoch) -> Result<()> {
+    fn abort_older(&self, ep: Epoch, in_use: &dyn Fn(u32) -> bool) -> Result<()> {
         self.call("call.blob_abort_older");
         let b = self.blobs()?;
         let mut after: Option<Vec<u8>> = None;
         loop {
-            let page = b.uploads(after.as_deref(), ITEMS)?;
+            let page = again(|| b.uploads(after.as_deref(), ITEMS))?;
             for (key, up) in &page.items {
-                if id_of(key).is_some_and(|id| u64::from(id.epoch) < ep.0) {
+                let old = |id: BlobId| match u64::from(id.epoch) {
+                    e if e == ep.0 => !in_use(id.seq),
+                    e => e < ep.0,
+                };
+                if id_of(key).is_some_and(old) {
                     match b.upload_abort(up) {
                         Err(e) if e.kind == ErrorKind::NotFound => {}
                         r => r?,
@@ -183,7 +209,7 @@ impl BlobStore for OnWorld {
         let mut buf = Vec::new();
         for (i, r) in reqs.iter().enumerate() {
             buf.resize(r.len, 0);
-            match b.get_range(&key(r.id), r.off, &mut buf) {
+            match again(|| b.get_range(&key(r.id), r.off, &mut buf)) {
                 Ok(n) => sink(i, Some(&buf[..n]))?,
                 Err(e) if e.kind == ErrorKind::NotFound => sink(i, None)?,
                 Err(e) => return Err(e),
@@ -196,7 +222,8 @@ impl BlobStore for OnWorld {
         self.call("call.blob_lens");
         out.clear();
         for id in ids {
-            out.push(self.blobs()?.head(&key(*id))?.map(|(n, _)| n));
+            let b = self.blobs()?;
+            out.push(again(|| b.head(&key(*id)))?.map(|(n, _)| n));
         }
         Ok(())
     }
@@ -214,7 +241,8 @@ impl BlobStore for OnWorld {
     fn list(&self, after: Option<&[u8]>) -> Result<Page<(BlobId, u64)>> {
         self.call("call.blob_list");
         let b = self.blobs()?;
-        let page = b.list(PACKS, after, b.limits().list_page.max(1))?;
+        let limit = b.limits().list_page.max(1);
+        let page = again(|| b.list(PACKS, after, limit))?;
         let items = page.items.iter();
         Ok(Page {
             items: items.filter_map(|(k, n)| Some((id_of(k)?, *n))).collect(),
@@ -234,7 +262,8 @@ impl BlobStore for OnWorld {
 impl RefStore for OnWorld {
     fn get(&self) -> Result<Option<(Vec<u8>, Version)>> {
         self.call("call.ref_get");
-        self.ref_space()?.get(HEAD)
+        let r = self.ref_space()?;
+        again(|| r.get(HEAD))
     }
 
     fn cas(&self, _: Epoch, expected: Option<&Version>, new: &[u8]) -> Result<Version> {
@@ -277,43 +306,79 @@ impl LogStore for OnWorld {
 /// remove them. It must not remove the files of a Reader.
 const WRITER_FILES: &str = "b-scratch-w-";
 const READER_FILES: &str = "b-scratch-r-";
-/// The end of the name of a claim.
-const CLAIM: &str = "claim";
 
 fn short() -> StoreError {
     StoreError::with(ErrorKind::Corrupt, "scratch", "a scratch file is short")
 }
 
+/// The names of the scratch files of one session.
+struct Names {
+    unique: String,
+    /// For a Writer it has the epoch, so it comes late.
+    tag: OnceLock<String>,
+    next: AtomicU64,
+}
+
+impl Names {
+    fn writer(ep: u64) -> String {
+        format!("{WRITER_FILES}{ep:016x}-")
+    }
+
+    fn start(&self, ep: Epoch) {
+        let tag = format!("{}{}-", Names::writer(ep.0), self.unique);
+        let _ = self.tag.set(tag);
+    }
+
+    /// True for a file of a writer of an earlier epoch.
+    fn old(name: &str, ep: Epoch) -> bool {
+        name.starts_with(WRITER_FILES) && name < Names::writer(ep.0).as_str()
+    }
+
+    fn take(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn name(&self, file: u64) -> String {
+        let tag = self.tag.get().map_or("", String::as_str);
+        format!("{tag}{file}")
+    }
+}
+
+/// A file that another writer removed is not a missing object.
+fn lost(e: StoreError) -> StoreError {
+    match e.kind {
+        ErrorKind::NotFound => StoreError::with(ErrorKind::Io, "scratch", e),
+        _ => e,
+    }
+}
+
 /// Scratch files in the local space of the world.
 struct LocalScratch {
     world: Arc<dyn World>,
-    tag: String,
-    next: AtomicU64,
+    names: Names,
 }
 
 impl LocalScratch {
     fn local(&self) -> Result<&dyn LocalSpace> {
         self.world.local().ok_or_else(|| gone("local"))
     }
-
-    fn name(&self, file: u64) -> String {
-        format!("{}{file}", self.tag)
-    }
 }
 
 impl Scratch for LocalScratch {
     fn create(&self) -> Result<u64> {
-        let file = self.next.fetch_add(1, Ordering::SeqCst);
-        self.local()?.create(&self.name(file))?;
+        let file = self.names.take();
+        self.local()?.create(&self.names.name(file))?;
         Ok(file)
     }
 
     fn write(&self, file: u64, off: u64, data: &[u8]) -> Result<()> {
-        self.local()?.write_at(&self.name(file), off, data)
+        let name = self.names.name(file);
+        self.local()?.write_at(&name, off, data).map_err(lost)
     }
 
     fn read(&self, file: u64, off: u64, buf: &mut [u8]) -> Result<()> {
-        let n = self.local()?.read_at(&self.name(file), off, buf)?;
+        let (l, name) = (self.local()?, self.names.name(file));
+        let n = again(|| l.read_at(&name, off, buf)).map_err(lost)?;
         match n == buf.len() {
             true => Ok(()),
             false => Err(short()),
@@ -322,16 +387,17 @@ impl Scratch for LocalScratch {
 
     fn remove(&self, file: u64) {
         if let Some(l) = self.world.local() {
-            let _ = l.remove(&self.name(file));
+            let _ = l.remove(&self.names.name(file));
         }
     }
 
-    fn clean(&self) -> Result<()> {
+    fn start(&self, ep: Epoch) -> Result<()> {
+        self.names.start(ep);
         let l = self.local()?;
         let mut after: Option<Vec<u8>> = None;
         loop {
-            let page = l.list(WRITER_FILES, after.as_deref(), ITEMS)?;
-            for name in page.items.iter().filter(|n| !n.starts_with(&self.tag)) {
+            let page = again(|| l.list(WRITER_FILES, after.as_deref(), ITEMS))?;
+            for name in page.items.iter().filter(|n| Names::old(n, ep)) {
                 match l.remove(name) {
                     Err(e) if e.kind == ErrorKind::NotFound => {}
                     r => r?,
@@ -343,18 +409,6 @@ impl Scratch for LocalScratch {
             }
         }
     }
-
-    fn claim(&self) -> Result<()> {
-        self.local()?.create(&format!("{}{CLAIM}", self.tag))
-    }
-
-    fn claimed(&self) -> Result<bool> {
-        match self.local()?.len(&format!("{}{CLAIM}", self.tag)) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind == ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-        }
-    }
 }
 
 /// Scratch files in a real directory, for a world with no local space. The
@@ -362,19 +416,28 @@ impl Scratch for LocalScratch {
 struct DirScratch {
     world: Arc<dyn World>,
     dir: PathBuf,
-    tag: String,
-    next: AtomicU64,
+    names: Names,
+    /// The directory is of this session only.
+    own_dir: bool,
 }
 
 impl DirScratch {
     fn path(&self, file: u64) -> PathBuf {
-        self.dir.join(format!("{}{file}", self.tag))
+        self.dir.join(self.names.name(file))
     }
 
     /// These bytes go around the spaces of the world.
     fn count(&self, name: &'static str, n: usize) {
         self.world.meter().add(name, n as u64);
         self.world.meter().max(names::MAX_CALL_BYTES, n as u64);
+    }
+}
+
+impl Drop for DirScratch {
+    fn drop(&mut self) {
+        if self.own_dir {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -388,7 +451,7 @@ fn io(e: std::io::Error) -> StoreError {
 
 impl Scratch for DirScratch {
     fn create(&self) -> Result<u64> {
-        let file = self.next.fetch_add(1, Ordering::SeqCst);
+        let file = self.names.take();
         fs::create_dir_all(&self.dir).map_err(io)?;
         fs::File::create_new(self.path(file)).map_err(io)?;
         Ok(file)
@@ -403,7 +466,10 @@ impl Scratch for DirScratch {
 
     fn read(&self, file: u64, off: u64, buf: &mut [u8]) -> Result<()> {
         let f = fs::File::open(self.path(file)).map_err(io)?;
-        f.read_exact_at(buf, off).map_err(|_| short())?;
+        f.read_exact_at(buf, off).map_err(|e| match e.kind() {
+            std::io::ErrorKind::UnexpectedEof => short(),
+            _ => io(e),
+        })?;
         self.count(names::READ_BYTES, buf.len());
         Ok(())
     }
@@ -412,13 +478,12 @@ impl Scratch for DirScratch {
         let _ = fs::remove_file(self.path(file));
     }
 
-    fn clean(&self) -> Result<()> {
+    fn start(&self, ep: Epoch) -> Result<()> {
+        self.names.start(ep);
         fs::create_dir_all(&self.dir).map_err(io)?;
         for e in fs::read_dir(&self.dir).map_err(io)? {
             let e = e.map_err(io)?;
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(WRITER_FILES) && !name.starts_with(&self.tag) {
+            if Names::old(&e.file_name().to_string_lossy(), ep) {
                 match fs::remove_file(e.path()) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     r => r.map_err(io)?,
@@ -426,17 +491,5 @@ impl Scratch for DirScratch {
             }
         }
         Ok(())
-    }
-
-    fn claim(&self) -> Result<()> {
-        fs::create_dir_all(&self.dir).map_err(io)?;
-        let path = self.dir.join(format!("{}{CLAIM}", self.tag));
-        fs::File::create_new(path).map_err(io)?;
-        Ok(())
-    }
-
-    fn claimed(&self) -> Result<bool> {
-        let path = self.dir.join(format!("{}{CLAIM}", self.tag));
-        path.try_exists().map_err(io)
     }
 }

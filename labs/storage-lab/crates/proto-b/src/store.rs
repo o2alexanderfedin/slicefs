@@ -5,15 +5,24 @@
 //!   one blob. A barrier seals all of them.
 //! - Lock order: `head`, `seal`, `core`. Only `core` is held for lookups. No
 //!   blob, ref or log call is made under `core`.
+//! - After a failed sync the session changes nothing more. Each sync, each
+//!   change of the head and each removal looks at that again, under the lock
+//!   that the failed call held.
+//! - A pack that an earlier session left with no sync that is known is
+//!   suspect: it can be read, but it gives no dedup hit, and a GC writes its
+//!   live objects again.
+//! - A damaged pack is set aside. While there is one, no object is said not to
+//!   exist.
 
 use crate::contract::{BlobId, PACK, Range, Stores};
 use crate::gc::Gc;
 use crate::head::HeadValue;
 use crate::index::Index;
-use crate::logrec::{self, Record};
+use crate::logrec::{self, Filter, Kind, Rec};
 use crate::pack::{self, Found, HEADER, Loc, MAX_ENTRIES};
-use lab_facade::{Epoch, ErrorKind, Lsn, ObjId, Result, StoreError, Version};
-use std::collections::{BTreeMap, HashSet};
+use crate::pins::Pins;
+use lab_facade::{Epoch, ErrorKind, HeadRecord, Lsn, ObjId, Result, StoreError, Version};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -60,6 +69,8 @@ const HOLE: u64 = 16 << 10;
 const MAX_RANGE: u64 = 1 << 20;
 /// How often a lookup is done again when a pack is gone.
 const TRIES: u32 = 8;
+/// How often a call is made again when the server could not decide.
+pub const AGAIN: u32 = 4;
 
 /// A staging pack.
 pub struct Buf {
@@ -79,6 +90,16 @@ pub struct Core {
     /// The sealed packs and their lengths.
     pub packs: BTreeMap<BlobId, u64>,
     next_seq: u32,
+    /// The packs of streams that are not stored yet.
+    pub sending: BTreeSet<u32>,
+    /// Packs whose `put` or upload has an end that nobody knows.
+    pub unsure: BTreeSet<u32>,
+    /// See the top of this file.
+    pub suspect: BTreeSet<BlobId>,
+    /// Damaged packs and their lengths.
+    pub bad: BTreeMap<BlobId, u64>,
+    /// What puts and streams used since the last commit.
+    pub pins: Pins,
     /// The GC that runs.
     pub gc: Option<Gc>,
 }
@@ -89,6 +110,36 @@ impl Core {
         match &mut self.gc {
             Some(gc) => gc.pins.add(id),
             None => Ok(()),
+        }
+    }
+
+    /// Pins what a put or a stream uses, until a commit.
+    pub fn pin_put(&mut self, id: &ObjId) -> Result<()> {
+        self.pin(id)?;
+        self.pins.add(id)
+    }
+
+    /// A location that a put can use.
+    pub fn sound(&self, id: &ObjId) -> Result<Option<Loc>> {
+        let found = self.index.get(id)?;
+        Ok(found.filter(|l| !self.suspect.contains(&l.pack)))
+    }
+
+    /// A dedup hit, pinned until a commit.
+    pub fn hit(&mut self, id: &ObjId) -> Result<bool> {
+        let found = self.sound(id)?.is_some();
+        if found {
+            self.pin_put(id)?;
+        }
+        Ok(found)
+    }
+
+    /// A commit gave Ok. The GC that runs keeps what was pinned at its start.
+    fn end_commit(&mut self, cut: u64) {
+        let ended = self.pins.end_commit(cut);
+        if let Some(gc) = &mut self.gc {
+            let held = ended.into_iter().filter(|(r, _)| *r < gc.hold_below);
+            gc.held.extend(held.map(|(_, set)| set));
         }
     }
 
@@ -190,6 +241,8 @@ pub struct HeadCache {
     ver: Option<Version>,
     /// False after a change whose end is unknown.
     known: bool,
+    /// The value can be seen, but a sync of it did not end well.
+    dirty: bool,
 }
 
 /// Counts the calls that run, so that a GC can wait for the older ones.
@@ -233,6 +286,15 @@ impl Drop for InCall<'_> {
     }
 }
 
+/// A put or a stream that runs.
+pub struct InWrite<'a>(&'a Store, u64);
+
+impl Drop for InWrite<'_> {
+    fn drop(&mut self) {
+        self.0.core().pins.leave(self.1);
+    }
+}
+
 /// An open store.
 pub struct Store {
     pub s: Stores,
@@ -247,6 +309,12 @@ pub struct Store {
     pub head: Mutex<HeadCache>,
     /// The end of the log, or `None` when it must be read again.
     log: Mutex<Option<u64>>,
+    /// One sync of the log at a time.
+    log_sync: Mutex<()>,
+    /// The name of the log of this host.
+    log_id: [u8; 16],
+    /// The durable mark at the open.
+    base: (u32, u32),
     /// Packs that are doomed and whose blobs can still be there.
     pub doomed: Mutex<Vec<BlobId>>,
     pub gate: Gate,
@@ -258,6 +326,8 @@ pub struct Store {
 /// What a read found.
 pub enum Got<'a> {
     Missing,
+    /// It is not found, but a damaged pack can have it.
+    Unknown,
     /// The stored bytes are wrong.
     Bad,
     Good(&'a [u8]),
@@ -267,9 +337,23 @@ fn err(kind: ErrorKind, op: &'static str, what: &'static str) -> StoreError {
     StoreError::with(kind, op, what)
 }
 
+/// The server answered, but it did not say if a compare failed.
+pub fn undecided(op: &'static str) -> StoreError {
+    err(ErrorKind::Transient, op, "the server could not decide")
+}
+
+/// An open publishes nothing, so its change of the head can be made again.
+fn open_kind(e: StoreError) -> StoreError {
+    match e.kind {
+        ErrorKind::Ambiguous => StoreError::with(ErrorKind::Transient, "open", e),
+        _ => e,
+    }
+}
+
 impl Store {
     pub fn new(s: Stores, sizes: Sizes, writer: bool, me: [u8; 16]) -> Self {
         let index = Index::new(&s.scratch, sizes.index_entries);
+        let pins = Pins::new(&s.scratch, sizes.pin_entries);
         Store {
             s,
             sizes,
@@ -282,12 +366,20 @@ impl Store {
                 open: None,
                 packs: BTreeMap::new(),
                 next_seq: 0,
+                sending: BTreeSet::new(),
+                unsure: BTreeSet::new(),
+                suspect: BTreeSet::new(),
+                bad: BTreeMap::new(),
+                pins,
                 gc: None,
             }),
             // Blobs of an earlier session can have no barrier yet.
             seal: Mutex::new(true),
             head: Mutex::default(),
             log: Mutex::new(None),
+            log_sync: Mutex::new(()),
+            log_id: me,
+            base: (0, 0),
             doomed: Mutex::default(),
             gate: Gate::default(),
             broken: AtomicBool::new(false),
@@ -303,97 +395,107 @@ impl Store {
 
     /// Opens as Writer or as Reader.
     pub fn open(&mut self) -> Result<()> {
-        if self.writer {
-            self.take_epoch()?;
-            // From here on no older writer of this host adds to the log.
-            self.s.scratch.clean()?;
-            self.s.scratch.claim()?;
-            let from = self.head.get_mut().unwrap().value.log_from;
-            if from > 0 {
-                // A crash can have taken records that the head covers. Then
-                // the log must not give their positions again.
-                self.s.log.drop_before(self.epoch, Lsn(from))?;
+        if !self.writer {
+            if let Some((v, _)) = self.read_head()? {
+                self.epoch = Epoch(v.epoch);
+                self.load(&v, false)?;
+                self.head.get_mut().unwrap().value = v;
             }
-            self.s.blobs.abort_older(self.epoch)?;
-            let mut end = self.log.lock().unwrap();
-            *end = Some(self.read_log_end()?);
-            drop(end);
-        } else if let Some((v, _)) = self.read_head()? {
-            self.epoch = Epoch(v.epoch);
-            self.head.get_mut().unwrap().value = v;
+            return Ok(());
         }
-        let doomed = self.head.get_mut().unwrap().value.doomed.clone();
-        self.load(&doomed, false)?;
-        if self.writer && !doomed.is_empty() {
-            *self.doomed.get_mut().unwrap() = doomed;
-            self.delete_doomed()?;
+        // A damaged head or log stops the open before it stops a writer.
+        self.log_name()?;
+        self.take_epoch()?;
+        let mut value = self.head.get_mut().unwrap().value.clone();
+        self.base = value.mark;
+        *self.doomed.get_mut().unwrap() = value.doomed.clone();
+        self.s.scratch.start(self.epoch)?;
+        let moved = self.start_log(&value)?;
+        self.s.blobs.abort_older(self.epoch, &|_| true)?;
+        let cut = self.load(&value, false)?;
+        if moved.is_some() || !cut.is_empty() {
+            // Nobody can use a cut pack. Its name is durable before it goes.
+            self.doomed.get_mut().unwrap().extend(cut);
+            if let Some(from) = moved {
+                value.cover(&self.log_id, from, self.epoch.0);
+            }
+            let mut h = self.lock_head("open")?;
+            self.swap_raw(&mut h, value).map_err(open_kind)?;
         }
-        Ok(())
+        if let Some(from) = moved {
+            let _ = self.s.log.drop_before(self.epoch, Lsn(from));
+        }
+        // What stays is in the head, and the next GC or open removes it.
+        match self.delete_doomed() {
+            Err(e) if e.kind == ErrorKind::Transient => {}
+            r => r?,
+        }
+        // A newer writer can have come in between.
+        self.fence("open")
     }
 
     /// Starts a new epoch.
     fn take_epoch(&mut self) -> Result<()> {
-        let mut tries = 0;
-        loop {
+        for _ in 0..2 * TRIES {
             let (mut value, ver) = match self.read_head()? {
                 Some((v, ver)) => (v, Some(ver)),
                 None => (HeadValue::default(), None),
             };
             if value.writer != self.me || ver.is_none() {
                 value.epoch += 1;
+                if u32::try_from(value.epoch).is_err() {
+                    return Err(err(ErrorKind::Unsupported, "open", "no epoch is left"));
+                }
                 value.writer = self.me;
                 let ep = Epoch(value.epoch);
                 match self.s.refs.cas(ep, ver.as_ref(), &value.encode()) {
                     Ok(_) => {}
                     // Read again: another writer opened, or the answer was
-                    // lost.
-                    Err(e) if e.kind == ErrorKind::CasConflict && tries < TRIES => {}
-                    Err(e) if e.kind == ErrorKind::Ambiguous && tries < 1 => {}
+                    // lost, or the server did not compare.
+                    Err(e) if matches!(e.kind, ErrorKind::CasConflict | ErrorKind::Ambiguous) => {}
                     Err(e) => return Err(e),
                 }
-                tries += 1;
                 continue;
-            }
-            if u32::try_from(value.epoch).is_err() {
-                return Err(err(ErrorKind::Unsupported, "open", "no epoch is left"));
             }
             self.epoch = Epoch(value.epoch);
             *self.head.get_mut().unwrap() = HeadCache {
                 value,
                 ver,
                 known: true,
+                dirty: false,
             };
-            return self.s.refs.barrier(self.epoch);
+            return self.synced(self.s.refs.barrier(self.epoch));
         }
+        Err(undecided("open"))
     }
 
     /// Adds the packs of the store that it does not know to the index, but not
     /// the ones of this epoch. With `adopt` an object that is there stays where
-    /// it is.
-    pub fn load(&self, doomed: &[BlobId], adopt: bool) -> Result<()> {
-        let doomed: HashSet<BlobId> = doomed.iter().copied().collect();
+    /// it is. Gives the cut packs that no commit covers.
+    pub fn load(&self, v: &HeadValue, adopt: bool) -> Result<Vec<BlobId>> {
+        let skip: HashSet<BlobId> = v.doomed.iter().copied().collect();
         let mut cut = Vec::new();
         let mut after: Option<Vec<u8>> = None;
+        let mut new = false;
         loop {
             let page = self.s.blobs.list(after.as_deref())?;
             for (id, len) in page.items {
                 let mine = self.writer && u64::from(id.epoch) >= self.epoch.0;
-                if mine || doomed.contains(&id) || self.core().packs.contains_key(&id) {
+                if mine || skip.contains(&id) || self.core().packs.contains_key(&id) {
                     continue;
                 }
-                match pack::table(&*self.s.blobs, id, len)? {
-                    Found::Missing => {}
-                    Found::Cut => cut.push(id),
-                    Found::Table(t) => {
-                        let mut core = self.core();
-                        core.index.room()?;
-                        for (oid, loc) in t {
-                            if !adopt || core.index.get(&oid)?.is_none() {
-                                core.index.set(&oid, Some(loc));
-                            }
-                        }
-                        core.packs.insert(id, len);
+                match pack::table(&*self.s.blobs, id, len) {
+                    Ok(Found::Missing) => {}
+                    Ok(Found::Cut) if (id.epoch, id.seq) >= v.mark => cut.push(id),
+                    Ok(Found::Table(t)) => {
+                        new = true;
+                        self.add_pack(id, len, t, v, adopt)?;
                     }
+                    Ok(Found::Cut) => drop(self.core().bad.insert(id, len)),
+                    Err(e) if e.kind == ErrorKind::Corrupt => {
+                        self.core().bad.insert(id, len);
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             match page.next {
@@ -401,35 +503,121 @@ impl Store {
                 None => break,
             }
         }
-        if self.writer && !cut.is_empty() {
-            // Nobody can use them. They only cost space.
-            let _ = self.s.blobs.delete_many(self.epoch, &cut);
+        if new && self.writer {
+            // They can have no sync yet.
+            *self.seal.lock().unwrap() = true;
         }
+        Ok(cut)
+    }
+
+    fn add_pack(
+        &self,
+        id: BlobId,
+        len: u64,
+        table: Vec<(ObjId, Loc)>,
+        v: &HeadValue,
+        adopt: bool,
+    ) -> Result<()> {
+        let mut core = self.core();
+        core.index.room()?;
+        let old = (id.epoch, id.seq) < self.base && !v.suspect.contains(&id);
+        let suspect = self.writer && !old && !self.s.blobs.info().durable_on_return;
+        if suspect {
+            core.suspect.insert(id);
+        }
+        for (oid, loc) in table {
+            let keep = match core.index.get(&oid)? {
+                None => false,
+                // A suspect copy never hides a sound one.
+                Some(l) => adopt || (suspect && !core.suspect.contains(&l.pack)),
+            };
+            if !keep {
+                core.index.set(&oid, Some(loc));
+            }
+        }
+        core.bad.remove(&id);
+        core.packs.insert(id, len);
         Ok(())
+    }
+
+    /// Reads the tables of the damaged packs again. A read can have been
+    /// wrong. True when one of them is good.
+    pub fn heal(&self) -> Result<bool> {
+        let bad: Vec<(BlobId, u64)> = {
+            let core = self.core();
+            core.bad.iter().map(|(id, len)| (*id, *len)).collect()
+        };
+        let mut any = false;
+        for (id, len) in bad {
+            match pack::table(&*self.s.blobs, id, len) {
+                Ok(Found::Table(t)) => {
+                    let v = self.head.lock().unwrap().value.clone();
+                    self.add_pack(id, len, t, &v, true)?;
+                    any = true;
+                }
+                Ok(Found::Missing) => {
+                    self.core().bad.remove(&id);
+                }
+                Ok(Found::Cut) => {}
+                Err(e) if e.kind == ErrorKind::Corrupt => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if any && self.writer {
+            *self.seal.lock().unwrap() = true;
+        }
+        Ok(any)
+    }
+
+    /// Some lookup found nothing. An error when that is not certain.
+    pub fn sure_missing(&self, op: &'static str) -> Result<()> {
+        if self.writer {
+            self.fence(op)?;
+        }
+        match self.core().bad.is_empty() {
+            true => Ok(()),
+            false => Err(err(ErrorKind::Corrupt, op, "a pack is damaged")),
+        }
     }
 
     /// A Reader reads the head. When it is a new one, the Reader also looks
     /// for new packs.
     pub fn follow(&self) -> Result<Option<(HeadValue, Version)>> {
+        if self.writer {
+            self.sync_dirty_head()?;
+            return self.read_head();
+        }
         let now = self.read_head()?;
-        if let Some((v, _)) = &now
-            && !self.writer
-        {
+        if let Some((v, _)) = &now {
             let mut h = self.head.lock().unwrap();
             if h.value != *v {
-                self.load(&v.doomed, false)?;
+                self.load(v, false)?;
                 h.value = v.clone();
             }
         }
         Ok(now)
     }
 
+    /// The last change of the head had no good sync. The caller reads the head
+    /// to see what is there, so it is made durable first.
+    fn sync_dirty_head(&self) -> Result<()> {
+        // When a commit runs, that one syncs.
+        if let Ok(mut h) = self.head.try_lock()
+            && h.dirty
+            && !self.broken.load(Ordering::SeqCst)
+        {
+            self.synced(self.s.refs.barrier(self.epoch))?;
+            h.dirty = false;
+        }
+        Ok(())
+    }
+
     /// The Writer moved objects, so the packs of this Reader are old. It reads
     /// the new ones. A location in a pack that is gone is hidden by the one in
     /// the new pack.
     fn refresh(&self) -> Result<()> {
-        let doomed = self.read_head()?.map_or(Vec::new(), |(v, _)| v.doomed);
-        self.load(&doomed, false)
+        let v = self.read_head()?.map_or(HeadValue::default(), |(v, _)| v);
+        self.load(&v, false).map(drop)
     }
 
     // ---- checks ----
@@ -439,10 +627,37 @@ impl Store {
         if !self.writer {
             return Err(err(ErrorKind::Unsupported, op, "a Reader changes nothing"));
         }
+        self.not_broken(op)
+    }
+
+    /// An error after a failed sync.
+    fn not_broken(&self, op: &'static str) -> Result<()> {
         if self.broken.load(Ordering::SeqCst) {
             return Err(err(ErrorKind::Io, op, "a sync of this session failed"));
         }
         Ok(())
+    }
+
+    /// A newer writer can remove packs and scratch files of this session. Then
+    /// the true error is that there is a newer writer.
+    pub fn mine<T>(&self, op: &'static str, r: Result<T>) -> Result<T> {
+        if let Err(e) = &r
+            && self.writer
+            && matches!(
+                e.kind,
+                ErrorKind::Io | ErrorKind::Corrupt | ErrorKind::NotFound
+            )
+            && let Err(f) = self.fence(op)
+            && f.kind == ErrorKind::CasConflict
+        {
+            return Err(f);
+        }
+        r
+    }
+
+    /// Notes a put or a stream, for the pins.
+    pub fn write_call(&self) -> InWrite<'_> {
+        InWrite(self, self.core().pins.enter())
     }
 
     /// CasConflict when another writer opened the store.
@@ -483,6 +698,7 @@ impl Store {
                         value,
                         ver: Some(ver),
                         known: true,
+                        dirty: h.dirty,
                     };
                 }
                 _ => return Err(err(ErrorKind::CasConflict, op, "there is a newer writer")),
@@ -493,63 +709,203 @@ impl Store {
 
     /// Writes a new head value, durable. Once the value can be seen, a failed
     /// barrier gives Ambiguous.
-    pub fn swap_head(&self, h: &mut HeadCache, mut new: HeadValue) -> Result<()> {
+    pub fn swap_head(&self, h: &mut HeadCache, new: HeadValue) -> Result<()> {
+        self.swap_raw(h, new).map_err(|e| match h.dirty {
+            true if e.kind != ErrorKind::Crashed => {
+                StoreError::with(ErrorKind::Ambiguous, "head barrier", e)
+            }
+            _ => e,
+        })
+    }
+
+    /// The same, with the kind of the failed barrier. Then `dirty` is true.
+    fn swap_raw(&self, h: &mut HeadCache, mut new: HeadValue) -> Result<()> {
+        self.not_broken("head")?;
         new.doomed = self.doomed.lock().unwrap().clone();
-        let bytes = new.encode();
-        match self.s.refs.cas(self.epoch, h.ver.as_ref(), &bytes) {
-            Ok(v) => h.ver = Some(v),
-            Err(e) if e.kind == ErrorKind::Ambiguous => {
-                h.known = false;
-                match self.s.refs.get() {
-                    Ok(Some((b, v))) if b == bytes => h.ver = Some(v),
-                    _ => return Err(e),
-                }
-            }
-            Err(e) => {
-                h.known &= e.kind != ErrorKind::CasConflict;
-                return Err(e);
-            }
+        new.suspect = self.core().suspect.iter().copied().collect();
+        let was = std::mem::take(&mut h.dirty);
+        if let Err(e) = self.cas_head(h, &new.encode()) {
+            h.dirty = was;
+            return Err(e);
         }
         h.value = new;
         h.known = true;
-        self.synced(self.s.refs.barrier(self.epoch))
-            .map_err(|e| match e.kind {
-                ErrorKind::Crashed => e,
-                _ => StoreError::with(ErrorKind::Ambiguous, "head barrier", e),
-            })
+        h.dirty = true;
+        self.synced(self.s.refs.barrier(self.epoch))?;
+        h.dirty = false;
+        Ok(())
+    }
+
+    /// The compare and swap. A conflict is one only when the value changed.
+    fn cas_head(&self, h: &mut HeadCache, bytes: &[u8]) -> Result<()> {
+        let op = "head";
+        let mut lost: Option<StoreError> = None;
+        for _ in 0..AGAIN {
+            let e = match self.s.refs.cas(self.epoch, h.ver.as_ref(), bytes) {
+                Ok(v) => {
+                    h.ver = Some(v);
+                    return Ok(());
+                }
+                Err(e) => e,
+            };
+            match e.kind {
+                ErrorKind::Ambiguous => lost = Some(e),
+                ErrorKind::CasConflict => {}
+                _ => {
+                    h.known &= lost.is_none();
+                    return Err(lost.unwrap_or(e));
+                }
+            }
+            match self.s.refs.get() {
+                Ok(Some((b, v))) if b == bytes => {
+                    h.ver = Some(v);
+                    return Ok(());
+                }
+                // Nothing changed.
+                Ok(now) if now.as_ref().map(|n| &n.1) == h.ver.as_ref() => {}
+                Ok(_) => {
+                    h.known = false;
+                    return Err(err(ErrorKind::CasConflict, op, "the head changed"));
+                }
+                Err(e) => {
+                    h.known = false;
+                    return Err(match lost {
+                        Some(lost) => lost,
+                        None => StoreError::with(ErrorKind::Transient, op, e),
+                    });
+                }
+            }
+        }
+        h.known &= lost.is_none();
+        Err(lost.unwrap_or_else(|| undecided(op)))
     }
 
     // ---- log ----
 
+    /// Reads the whole log: its name and its end. An empty log gets a new
+    /// name: no head can cover what is not there.
+    fn log_name(&mut self) -> Result<u64> {
+        let (mut end, mut newest, mut id) = (0, 0, self.me);
+        self.s.log.read(Lsn(0), &mut |l, rec| {
+            if let Some(r) = logrec::decode(rec)?
+                && r.epoch >= newest
+            {
+                (newest, id) = (r.epoch, r.log);
+            }
+            end = l.0 + 1;
+            Ok(true)
+        })?;
+        self.log_id = id;
+        Ok(end)
+    }
+
     fn read_log_end(&self) -> Result<u64> {
         let mut end = 0;
-        self.s.log.read(Lsn(0), &mut |l, rec| {
-            logrec::decode(rec)?;
+        self.s.log.read(Lsn(0), &mut |l, _| {
             end = l.0 + 1;
             Ok(true)
         })?;
         Ok(end)
     }
 
-    pub fn log_append(&self, rec: &[u8]) -> Result<Lsn> {
-        let bytes = logrec::encode(self.epoch.0, rec)?;
-        let mut end = self.log.lock().unwrap();
-        if !self.s.scratch.claimed()? {
-            let op = "log_append";
-            return Err(err(ErrorKind::CasConflict, op, "there is a newer writer"));
+    /// Adds a record of this session.
+    fn add_record(&self, kind: Kind, data: &[u8]) -> Result<Lsn> {
+        let bytes = logrec::encode(&Rec {
+            epoch: self.epoch.0,
+            kind,
+            log: self.log_id,
+            data,
+        })?;
+        self.s.log.append(self.epoch, &bytes)
+    }
+
+    /// Puts a fence into the log. From there on a record of an older writer
+    /// does not count. The records that no head covers are written again and
+    /// synced. Gives the position of the fence when there are such records:
+    /// the head must name it.
+    fn start_log(&mut self, v: &HeadValue) -> Result<Option<u64>> {
+        // An older writer can have named the log by now.
+        let end = self.log_name()?;
+        let from = v.log(&self.log_id).from;
+        if end < from {
+            // A crash took records that the head covers. The log must not give
+            // their positions again.
+            self.s.log.drop_before(self.epoch, Lsn(from))?;
         }
-        match self.s.log.append(self.epoch, &bytes) {
+        let fence = self.add_record(Kind::Fence, &[])?.0;
+        let mut end = fence + 1;
+        let mut filter = Filter::default();
+        let mut any = false;
+        self.s.log.read(Lsn(0), &mut |l, rec| {
+            if l.0 >= fence {
+                return Ok(false);
+            }
+            if let Some(r) = logrec::decode(rec)?
+                && filter.counts(v, l.0, &r)
+            {
+                end = self.add_record(Kind::Copy, r.data)?.0 + 1;
+                any = true;
+            }
+            Ok(true)
+        })?;
+        if any {
+            self.synced(self.s.log.barrier(self.epoch))?;
+        }
+        *self.log.get_mut().unwrap() = Some(end);
+        Ok(any.then_some(fence))
+    }
+
+    pub fn log_append(&self, rec: &[u8]) -> Result<Lsn> {
+        let op = "log_append";
+        let mut end = self.log.lock().unwrap();
+        self.fence(op)?;
+        let want = match *end {
+            Some(e) => e,
+            None => self.read_log_end()?,
+        };
+        // Until the position is known.
+        *end = None;
+        match self.add_record(Kind::Data, rec) {
             Ok(l) => {
-                *end = end.map(|e| e.max(l.0 + 1));
+                if l.0 != want {
+                    self.not_late(want, l.0)?;
+                }
+                *end = Some(l.0 + 1);
                 Ok(l)
             }
             Err(e) => {
-                if matches!(e.kind, ErrorKind::Ambiguous | ErrorKind::Io) {
-                    *end = None;
+                if !matches!(e.kind, ErrorKind::Ambiguous | ErrorKind::Io) {
+                    *end = Some(want);
                 }
                 Err(e)
             }
         }
+    }
+
+    /// Somebody else added records just before the record `at` of this
+    /// session. When one of them is the fence of a newer writer, the record
+    /// does not count. With no fence before it, a newer writer replays it.
+    fn not_late(&self, from: u64, at: u64) -> Result<()> {
+        let op = "log_append";
+        let (mut first, mut newer, mut seen) = (None, false, false);
+        let read = self.s.log.read(Lsn(from), &mut |l, rec| {
+            first.get_or_insert(l.0);
+            seen |= l.0 == at;
+            if l.0 < at
+                && let Some(r) = logrec::decode(rec)?
+            {
+                newer |= r.epoch > self.epoch.0;
+            }
+            Ok(l.0 < at)
+        });
+        if newer {
+            return Err(err(ErrorKind::CasConflict, op, "there is a newer writer"));
+        }
+        if read.is_err() || !seen || first != Some(from) {
+            // A newer writer dropped a part, so nobody can say.
+            return Err(err(ErrorKind::Ambiguous, op, "there is a newer writer"));
+        }
+        Ok(())
     }
 
     /// The position after the last record.
@@ -566,22 +922,56 @@ impl Store {
     }
 
     pub fn fsync(&self) -> Result<()> {
+        let _one = self.log_sync.lock().unwrap();
+        self.not_broken("fsync")?;
         self.synced(self.s.log.barrier(self.epoch))
     }
 
-    /// Gives the records from a position on. A cut record was never synced. A
-    /// record of an older writer after one of a newer writer came too late.
-    pub fn read_log(&self, from: u64, f: &mut dyn FnMut(Lsn, &[u8]) -> Result<()>) -> Result<()> {
-        let mut newest = 0;
-        self.s.log.read(Lsn(from), &mut |l, rec| {
-            if let Record::Whole(epoch, data) = logrec::decode(rec)?
-                && epoch >= newest
+    /// Gives the records that no head covers.
+    pub fn read_log(&self, f: &mut dyn FnMut(Lsn, &[u8]) -> Result<()>) -> Result<()> {
+        let v = self.read_head()?.map_or(HeadValue::default(), |(v, _)| v);
+        let mut filter = Filter::default();
+        self.s.log.read(Lsn(0), &mut |l, rec| {
+            if let Some(r) = logrec::decode(rec)?
+                && filter.counts(&v, l.0, &r)
             {
-                newest = epoch;
-                f(l, data)?;
+                f(l, r.data)?;
             }
             Ok(true)
         })
+    }
+
+    // ---- commit ----
+
+    /// Publishes a head.
+    pub fn commit(&self, expected: Option<&Version>, head: &HeadRecord) -> Result<Version> {
+        let op = "commit";
+        let cut = self.core().pins.begin_commit();
+        let covered = self.log_end()?;
+        let mut h = self.lock_head(op)?;
+        let now = h.value.head.as_ref().map(|_| h.value.version());
+        if now.as_ref() != expected {
+            return Err(err(ErrorKind::CasConflict, op, "the version is old"));
+        }
+        // With nothing to seal, the compare and swap alone is the check.
+        if self.has_staged() {
+            self.fence(op)?;
+        }
+        let mark = self.barrier()?;
+        let mut new = h.value.clone();
+        new.commits += 1;
+        new.mark = new.mark.max(mark);
+        new.cover(&self.log_id, covered, self.epoch.0);
+        new.head = Some(head.clone());
+        self.swap_head(&mut h, new)?;
+        let version = h.value.version();
+        drop(h);
+        self.core().end_commit(cut);
+        // The last covered record stays: it has the name of the log. When the
+        // drop fails, the next commit does it.
+        let upto = Lsn(covered.saturating_sub(1));
+        let _ = self.s.log.drop_before(self.epoch, upto);
+        Ok(version)
     }
 
     // ---- write ----
@@ -606,7 +996,7 @@ impl Store {
         // The compression runs with no lock.
         let mut new = Vec::new();
         for (i, id) in out.iter().enumerate() {
-            if self.core().find(id, true)?.is_none() {
+            if !self.core().hit(id)? {
                 new.push(i);
             }
         }
@@ -614,8 +1004,8 @@ impl Store {
         for i in new {
             let (form, stored) = pack::encode(items[i]);
             let mut core = self.core();
-            if core.find(&out[i], true)?.is_none() {
-                core.pin(&out[i])?;
+            if !core.hit(&out[i])? {
+                core.pin_put(&out[i])?;
                 let form = (form, items[i].len());
                 core.stage(self.epoch, self.sizes.pack_bytes, &out[i], form, &stored);
                 full = !core.to_seal(false).is_empty();
@@ -630,48 +1020,88 @@ impl Store {
     /// Makes blobs of the staging packs: of all, or of the full ones.
     pub fn seal(&self, all: bool) -> Result<()> {
         let mut changed = self.seal.lock().unwrap();
-        self.seal_locked(&mut changed, all)
+        self.seal_locked(&mut changed, all).map(drop)
     }
 
-    fn seal_locked(&self, changed: &mut bool, all: bool) -> Result<()> {
-        let ids = self.core().to_seal(all);
+    /// Gives the mark: each pack of this session below it is stored.
+    fn seal_locked(&self, changed: &mut bool, all: bool) -> Result<(u32, u32)> {
+        self.not_broken("seal")?;
+        let (ids, mark) = {
+            let core = self.core();
+            let open = [&core.sending, &core.unsure];
+            let open = open.into_iter().filter_map(|s| s.first().copied());
+            let mark = open.min().unwrap_or(core.next_seq).min(core.next_seq);
+            (core.to_seal(all), mark)
+        };
         for id in ids {
             let Some(data) = self.core().freeze(id) else {
                 continue;
             };
             *changed = true;
-            let mut r = self.s.blobs.put(self.epoch, id, &data);
-            if r.as_ref().is_err_and(|e| e.kind == ErrorKind::Ambiguous) {
-                r = self.s.blobs.put(self.epoch, id, &data);
-            }
-            match r {
-                Ok(()) => {}
-                // The key is of this session only, so an earlier try worked.
-                Err(e) if e.kind == ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
+            self.put_pack(id, &data)?;
             let mut core = self.core();
             core.bufs.remove(&id);
             core.packs.insert(id, data.len() as u64);
         }
-        Ok(())
+        Ok((self.epoch.0 as u32, mark))
     }
 
-    /// Every object so far is durable after this.
-    pub fn barrier(&self) -> Result<()> {
+    /// Puts a pack. Only this session uses the key, so a pack that is there is
+    /// one of an earlier try.
+    fn put_pack(&self, id: BlobId, data: &[u8]) -> Result<()> {
+        let op = "put";
+        let mut last = None;
+        for _ in 0..AGAIN {
+            match self.s.blobs.put(self.epoch, id, data) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind == ErrorKind::Ambiguous => last = Some(e),
+                Err(e) if e.kind == ErrorKind::CasConflict => {}
+                // A server can also say this and not mean it.
+                Err(e) if e.kind == ErrorKind::AlreadyExists => {
+                    if self.stored(id, data.len() as u64)? {
+                        return Ok(());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            self.fence(op)?;
+        }
+        Err(last.unwrap_or_else(|| undecided(op)))
+    }
+
+    /// True when the pack is there.
+    pub fn stored(&self, id: BlobId, len: u64) -> Result<bool> {
+        let mut lens = Vec::new();
+        self.s.blobs.lens(&[id], &mut lens)?;
+        Ok(lens == [Some(len)])
+    }
+
+    /// Every object so far is durable after this. Gives the durable mark.
+    pub fn barrier(&self) -> Result<(u32, u32)> {
         let mut changed = self.seal.lock().unwrap();
-        self.seal_locked(&mut changed, true)?;
+        let mark = self.seal_locked(&mut changed, true)?;
         if *changed {
             self.synced(self.s.blobs.barrier(self.epoch))?;
             *changed = false;
         }
-        Ok(())
+        Ok(mark)
     }
 
-    /// A blob came by another way than a seal.
-    pub fn note_blob(&self, id: BlobId, len: u64) {
-        *self.seal.lock().unwrap() = true;
-        self.core().packs.insert(id, len);
+    /// A pack came by another way than a seal. The pack and its objects become
+    /// known in one step: for a GC a pack with no objects has no use.
+    pub fn note_blob(&self, id: BlobId, len: u64, entries: &[(ObjId, Loc)]) -> Result<()> {
+        let mut changed = self.seal.lock().unwrap();
+        *changed = true;
+        let mut core = self.core();
+        for (oid, loc) in entries {
+            if core.sound(oid)?.is_none() {
+                core.index.set(oid, Some(*loc));
+            }
+            core.pin_put(oid)?;
+        }
+        core.sending.remove(&id.seq);
+        core.packs.insert(id, len);
+        Ok(())
     }
 
     /// True when a barrier has something to seal.
@@ -686,12 +1116,20 @@ impl Store {
         if ids.is_empty() {
             return Ok(());
         }
+        self.not_broken("delete")?;
         self.s.blobs.delete_many(self.epoch, &ids)?;
-        self.synced(self.s.blobs.barrier(self.epoch))?;
+        {
+            // A sync that fails must stop the one that waits for it.
+            let _one = self.seal.lock().unwrap();
+            self.not_broken("delete")?;
+            self.synced(self.s.blobs.barrier(self.epoch))?;
+        }
         {
             let mut core = self.core();
             ids.iter().for_each(|id| {
                 core.packs.remove(id);
+                core.suspect.remove(id);
+                core.bad.remove(id);
             });
         }
         self.doomed.lock().unwrap().retain(|id| !ids.contains(id));
@@ -734,12 +1172,23 @@ impl Store {
                         }
                     }
                 }
+                let bad = !core.bad.is_empty();
                 drop(core);
+                if !missing.is_empty() {
+                    if bad && self.heal()? {
+                        lost.append(&mut missing);
+                    } else if self.writer {
+                        self.fence("get")?;
+                    }
+                }
                 for i in missing {
-                    f(i, Got::Missing)?;
+                    f(i, if bad { Got::Unknown } else { Got::Missing })?;
                 }
                 for (i, loc, rec) in staged {
-                    give(check.then_some(&ids[i]), i, &loc, Some(&rec), f)?;
+                    match good(check.then_some(&ids[i]), &loc, Some(&rec)) {
+                        Some(d) => f(i, Got::Good(&d))?,
+                        None => f(i, Got::Bad)?,
+                    }
                 }
                 self.read_sealed(ids, sealed, check, &mut lost, f)?;
             }
@@ -753,6 +1202,7 @@ impl Store {
             todo = lost;
         }
         if self.writer {
+            self.fence("get")?;
             return Err(err(ErrorKind::Corrupt, "get", "a pack is missing"));
         }
         // No new pack has them, so the Writer removed them.
@@ -793,6 +1243,7 @@ impl Store {
         if ranges.is_empty() {
             return Ok(());
         }
+        let mut wrong = Vec::new();
         self.s.blobs.read_ranges(&ranges, &mut |k, data| {
             for (i, loc) in &groups[k] {
                 let Some(data) = data else {
@@ -801,23 +1252,37 @@ impl Store {
                 };
                 let at = (u64::from(loc.off) - ranges[k].off) as usize;
                 let rec = data.get(at..at + loc.len as usize);
-                give(check.then_some(&ids[*i]), *i, loc, rec, f)?;
+                match good(check.then_some(&ids[*i]), loc, rec) {
+                    Some(d) => f(*i, Got::Good(&d))?,
+                    None => wrong.push((*i, *loc)),
+                }
             }
             Ok(())
-        })
+        })?;
+        // One wrong read does not make an object wrong.
+        for (i, loc) in wrong {
+            let one = Range {
+                id: loc.pack,
+                off: u64::from(loc.off),
+                len: loc.len as usize,
+            };
+            self.s.blobs.read_ranges(&[one], &mut |_, data| {
+                let Some(d) = data else {
+                    lost.push(i);
+                    return Ok(());
+                };
+                match good(check.then_some(&ids[i]), &loc, Some(d)) {
+                    Some(d) => f(i, Got::Good(&d)),
+                    None => f(i, Got::Bad),
+                }
+            })?;
+        }
+        Ok(())
     }
 }
 
-fn give(
-    id: Option<&ObjId>,
-    i: usize,
-    loc: &Loc,
-    rec: Option<&[u8]>,
-    f: &mut dyn FnMut(usize, Got<'_>) -> Result<()>,
-) -> Result<()> {
-    let data = rec.and_then(|r| pack::unpack(loc, r));
-    match data.filter(|d| id.is_none_or(|id| ObjId::of(d) == *id)) {
-        Some(d) => f(i, Got::Good(&d)),
-        None => f(i, Got::Bad),
-    }
+/// The right bytes of an object, or `None`.
+fn good(id: Option<&ObjId>, loc: &Loc, rec: Option<&[u8]>) -> Option<Vec<u8>> {
+    let data = rec.and_then(|r| pack::unpack(loc, r))?;
+    id.is_none_or(|id| ObjId::of(&data) == *id).then_some(data)
 }
