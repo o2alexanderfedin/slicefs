@@ -1,12 +1,14 @@
 //! Prototype A: the file layer of the product (`PackIo`), made wider.
 //!
 //! - [`files`] is the contract: named files in a few namespaces.
-//! - `local` is the backend for one directory, and `blob` the one for S3.
+//! - `local` is the backend for one directory (`dir` is a real one), and
+//!   `blob` the one for S3.
 //! - `store`, `index`, `gc`, `root` and `journal` are the store over the
 //!   contract. They have no code for one backend.
 //! - This file is the adapter to the facade.
 
 pub mod blob;
+mod dir;
 pub mod files;
 mod gc;
 mod index;
@@ -18,14 +20,15 @@ mod sorted;
 mod store;
 
 use blob::{BlobFiles, Routed};
+use dir::DirHome;
 use fastcdc::v2020;
 use files::FileStore;
 use lab_facade::{
     Candidate, ChunkParams, ChunkRef, CrashModel, Epoch, ErrorKind, Exec, GcReport, GcTicket,
-    HeadRecord, Info, Lsn, ObjId, ObjReader, OpSet, OpenMode, Page, Result, Session, Source, Space,
-    StoreError, StreamRef, Verdict, Version, World, stream,
+    HeadRecord, Info, Location, Lsn, ObjId, ObjReader, OpSet, OpenMode, Page, Result, Session,
+    Source, Space, StoreError, StreamRef, Verdict, Version, World, stream,
 };
-use local::{LocalFiles, WorldHome};
+use local::{LocalFiles, LocalHome, WorldHome};
 use std::sync::Arc;
 use store::{BATCH_BYTES, BATCH_ITEMS, Got, Store};
 
@@ -63,11 +66,14 @@ impl ProtoA {
     /// The backend for a world.
     fn backend(&self, world: &Arc<dyn World>) -> Result<Arc<dyn FileStore>> {
         let no = || StoreError::new(ErrorKind::Unsupported, "open");
-        if world.local().is_none() {
-            return Err(no());
-        }
-        let local: Arc<dyn FileStore> =
-            Arc::new(LocalFiles::new(Box::new(WorldHome(world.clone()))));
+        let home: Box<dyn LocalHome> = match (world.local(), world.location()) {
+            (Some(_), _) => Box::new(WorldHome::new(world.clone())),
+            (None, Location::Dir(dir) | Location::S3 { local: dir, .. }) => {
+                Box::new(DirHome::new(world.clone(), dir.join("proto-a"))?)
+            }
+            (None, Location::Memory) => return Err(no()),
+        };
+        let local: Arc<dyn FileStore> = Arc::new(LocalFiles::new(home));
         let remote = match self.place {
             Place::Auto => world.crash_model(Space::Blob) == CrashModel::AckDurable,
             Place::Local => false,

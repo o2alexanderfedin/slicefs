@@ -8,22 +8,62 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-/// The local files of a world.
+/// Where the local files are.
 pub trait LocalHome: Send + Sync {
     fn space(&self) -> &dyn LocalSpace;
-    /// A number that is the same for all sessions on the same files.
-    fn place(&self) -> usize;
+    /// Renames, and gives AlreadyExists when the new name is taken. After an
+    /// error nothing changed.
+    fn name_new(&self, from: &str, to: &str) -> Result<()>;
+    /// The space can free ranges of a file.
+    fn punches(&self) -> bool;
 }
 
-/// The local space of a world.
-pub struct WorldHome(pub Arc<dyn World>);
+type Lock = Mutex<()>;
+
+/// The locks of the worlds that are in use, by address.
+static NAMING: Mutex<Vec<(usize, Weak<Lock>)>> = Mutex::new(Vec::new());
+
+/// The local space of a world. It has only a rename that replaces. So the
+/// check and the rename are under a lock that all sessions of the world
+/// share. It stands for the flock of the store.
+pub struct WorldHome {
+    world: Arc<dyn World>,
+    naming: Arc<Lock>,
+}
+
+impl WorldHome {
+    /// The caller checked that the world has a local space.
+    pub fn new(world: Arc<dyn World>) -> Self {
+        let place = Arc::as_ptr(&world).cast::<()>() as usize;
+        let mut locks = NAMING.lock().unwrap();
+        locks.retain(|(_, l)| l.strong_count() > 0);
+        let known = locks.iter().find(|(p, _)| *p == place);
+        let naming = known.and_then(|(_, l)| l.upgrade()).unwrap_or_else(|| {
+            let l = Arc::new(Lock::new(()));
+            locks.push((place, Arc::downgrade(&l)));
+            l
+        });
+        WorldHome { world, naming }
+    }
+}
 
 impl LocalHome for WorldHome {
     fn space(&self) -> &dyn LocalSpace {
-        self.0.local().expect("the open checked that it is there")
+        self.world
+            .local()
+            .expect("the open checked that it is there")
     }
-    fn place(&self) -> usize {
-        Arc::as_ptr(&self.0).cast::<()>() as usize
+
+    fn name_new(&self, from: &str, to: &str) -> Result<()> {
+        let _one = self.naming.lock().unwrap();
+        if found(again(|| self.space().len(to)))?.is_some() {
+            return Err(StoreError::new(ErrorKind::AlreadyExists, "put_durable"));
+        }
+        again(|| self.space().rename(from, to))
+    }
+
+    fn punches(&self) -> bool {
+        true
     }
 }
 
@@ -31,26 +71,6 @@ impl LocalHome for WorldHome {
 struct Open {
     len: u64,
     dirty: bool,
-}
-
-type Lock = Mutex<()>;
-
-/// The locks of `put_durable`, by place.
-static PUBLISH: Mutex<Vec<(usize, Weak<Lock>)>> = Mutex::new(Vec::new());
-
-/// A real file system has `link`, which fails when the name is taken. The
-/// local space of the lab has only a rename that replaces. So the check and
-/// the rename are under this lock, which stands for the flock of the store.
-fn publish_lock(place: usize) -> Arc<Lock> {
-    let mut locks = PUBLISH.lock().unwrap();
-    locks.retain(|(_, l)| l.strong_count() > 0);
-    let known = locks.iter().find(|(p, _)| *p == place);
-    if let Some(l) = known.and_then(|(_, l)| l.upgrade()) {
-        return l;
-    }
-    let l = Arc::new(Mutex::new(()));
-    locks.push((place, Arc::downgrade(&l)));
-    l
 }
 
 /// The backend.
@@ -63,7 +83,6 @@ pub struct LocalFiles {
     /// promises nothing more.
     broken: AtomicBool,
     temps: AtomicU64,
-    publish: Arc<Lock>,
 }
 
 const TEMP: &str = "tmp-";
@@ -83,7 +102,6 @@ fn found<T>(r: Result<T>) -> Result<Option<T>> {
 
 impl LocalFiles {
     pub fn new(home: Box<dyn LocalHome>) -> Self {
-        let publish = publish_lock(home.place());
         LocalFiles {
             home,
             open: Mutex::default(),
@@ -91,7 +109,6 @@ impl LocalFiles {
             dir_dirty: AtomicBool::new(true),
             broken: AtomicBool::new(false),
             temps: AtomicU64::new(0),
-            publish,
         }
     }
 
@@ -149,9 +166,8 @@ impl LocalFiles {
 
     /// Gives the temporary file its name. After an error nothing changed.
     fn publish(&self, temp: &str, k: FileKey, if_absent: bool) -> Result<()> {
-        let _one = self.publish.lock().unwrap();
-        if if_absent && self.len(k)?.is_some() {
-            return Err(StoreError::new(ErrorKind::AlreadyExists, "put_durable"));
+        if if_absent {
+            return again(|| self.home.name_new(temp, &name(k)));
         }
         again(|| self.fs().rename(temp, &name(k)))
     }
@@ -168,7 +184,7 @@ impl FileStore for LocalFiles {
                 64 << 20
             },
             barrier_seals: false,
-            punch: Some(4096),
+            punch: self.home.punches().then_some(4096),
             local: true,
         }
     }
@@ -252,8 +268,10 @@ impl FileStore for LocalFiles {
     fn put_durable(&self, k: FileKey, data: &[u8], if_absent: bool) -> Result<()> {
         self.works("put_durable")?;
         let n = self.temps.fetch_add(1, Ordering::SeqCst);
-        // The address makes the name differ between the sessions that live.
-        let temp = format!("{TEMP}{:x}-{n:x}", std::ptr::from_ref(self) as usize);
+        // The process and the address make the name differ between the
+        // sessions that live.
+        let own = std::ptr::from_ref(self) as usize;
+        let temp = format!("{TEMP}{:x}-{own:x}-{n:x}", std::process::id());
         let made = self
             .write_temp(&temp, data)
             .and_then(|()| self.publish(&temp, k, if_absent));
