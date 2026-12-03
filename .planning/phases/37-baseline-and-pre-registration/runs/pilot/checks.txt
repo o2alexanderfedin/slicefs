@@ -1,0 +1,11 @@
+a2_drop=ok chunk-linux blocks_in_count warm=0 cold=3374232; index1m-linux open_major_faults_count warm=0 cold=7; open_read_bytes warm=0 cold=82317312
+a7_index_syncs=ok index1m-linux cold syncs_count=55
+a7_boost_pack_syncs=ok boost-linux syncs_pack_count per row (warmup,warm,cold)=89,89,88
+boost_sha_equal=ok host tar (machine.txt)=fda716c965911f8609aa52764c940469020e30ceeb79311ddf65f8c69d67ff71 workload file (volume tar)=fda716c965911f8609aa52764c940469020e30ceeb79311ddf65f8c69d67ff71; a new shasum of the host tar gives the same value
+host_load1_min=3.62
+host_load1_median=36.56
+host_load1_max=114.10 over 36 rows (all attempts)
+loaded_runs=32 of 36 rows (status loaded or void)
+vm_load1_min=4.61 vm_load1_median=48.65 vm_load1_max=82.64
+foreign_containers_min=0 foreign_containers_max=5
+failed_runs=4 coverage-linux/warmup/0/a1 coverage-linux/warm/1/a1 coverage-linux/warm/1/a2 coverage-linux/warm/1/a3 all in coverage-linux: product test lock_tail_tests::put_and_read_pass_a_held_keep_cap_wait (crates/chunk-store/src/lock_tail_tests.rs), 4 of 6 coverage runs on a loaded host; warm seq=1 has no run with rc 0
