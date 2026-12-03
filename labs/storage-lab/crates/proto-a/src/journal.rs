@@ -9,9 +9,14 @@
 //! again, to a new segment, and syncs that: a sync that failed before can
 //! have lost them. So there is one segment at least, and only records of it
 //! count.
+//!
+//! A record also has the number of its log. So a damaged place, also the
+//! header, hides only the records that it hit. When no head covers them, the
+//! position that is missing is Corrupt. A cut end with no whole record after
+//! it is the end of the log.
 
 use crate::files::{FileKey, FileStore, Ns, epoch_of, list_all};
-use crate::pack::{MAX_LOG, frame, scan};
+use crate::pack::{FrameSink, LOOK, MAX_LOG, frame, scan_all};
 use lab_facade::{ErrorKind, Lsn, Result, StoreError};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,12 +55,36 @@ fn corrupt(why: &'static str) -> StoreError {
     StoreError::new(ErrorKind::Corrupt, why)
 }
 
-/// The kind of a frame, its number, and the rest.
-fn split(body: &[u8]) -> Result<(u8, u64, &[u8])> {
-    let bad = || corrupt("journal");
-    let (kind, rest) = body.split_first().ok_or_else(bad)?;
-    let (num, rec) = rest.split_first_chunk::<8>().ok_or_else(bad)?;
-    Ok((*kind, u64::from_le_bytes(*num), rec))
+fn long(d: &[u8]) -> Result<(u64, &[u8])> {
+    let (num, rest) = d.split_first_chunk::<8>().ok_or(corrupt("journal"))?;
+    Ok((u64::from_le_bytes(*num), rest))
+}
+
+/// A record: its position and its bytes.
+type Record<'a> = (u64, &'a [u8]);
+
+/// The log of a frame, and its record. A header has none.
+fn split(body: &[u8]) -> Result<(u64, Option<Record<'_>>)> {
+    let (kind, rest) = body.split_first().ok_or(corrupt("journal"))?;
+    let (log, rest) = long(rest)?;
+    if *kind != RECORD {
+        return Ok((log, None));
+    }
+    Ok((log, Some(long(rest)?)))
+}
+
+/// A cheap look at the start of what can be a record. No log and no position
+/// comes near these limits.
+fn like(body: &[u8]) -> bool {
+    body.len() >= LOOK && body[0] == RECORD && body[6..9] == [0; 3] && body[15..17] == [0; 2]
+}
+
+/// The frames of a segment. A segment that is gone is NotFound.
+fn scan(fs: &dyn FileStore, num: u64, f: &mut FrameSink<'_>) -> Result<()> {
+    match scan_all(fs, key(num), &like, f)? {
+        true => Ok(()),
+        false => Err(StoreError::new(ErrorKind::NotFound, "journal")),
+    }
 }
 
 /// Takes every segment of an older session away from it.
@@ -85,17 +114,16 @@ fn claim(fs: &dyn FileStore, epoch: u64, number: &dyn Fn() -> u64) -> Result<BTr
 }
 
 /// The log of some segments, and the ones with records, in their order. A
-/// segment with no good header was cut by a crash in its open, before anyone
+/// segment with no good frame was cut by a crash in its open, before anyone
 /// used it.
 fn order(fs: &dyn FileStore, nums: impl Iterator<Item = u64>) -> Result<Option<(u64, Vec<u64>)>> {
     let mut found = Vec::new();
     for num in nums {
         let (mut log, mut first) = (None, None);
-        scan(fs, key(num), &mut |_, _, body| {
-            match split(body)? {
-                (HEADER, n, _) => log = log.or(Some(n)),
-                (_, pos, _) => first = first.or(Some(pos)),
-            }
+        scan(fs, num, &mut |_, _, body| {
+            let (of, rec) = split(body)?;
+            log = log.or(Some(of));
+            first = first.or(rec.map(|(pos, _)| pos));
             Ok(())
         })?;
         if let Some(log) = log {
@@ -119,11 +147,11 @@ type RecordSink<'a> = dyn FnMut(u64, &[u8], &[u8]) -> Result<()> + 'a;
 /// crash came while an open copied it.
 fn records(fs: &dyn FileStore, nums: &[u64], mut next: u64, f: &mut RecordSink<'_>) -> Result<u64> {
     for num in nums {
-        scan(fs, key(*num), &mut |_, _, body| {
-            let (kind, pos, rec) = split(body)?;
-            if kind != RECORD || pos < next {
+        scan(fs, *num, &mut |_, _, body| {
+            let rec = split(body)?.1.filter(|(pos, _)| *pos >= next);
+            let Some((pos, rec)) = rec else {
                 return Ok(());
-            }
+            };
             if pos > next {
                 return Err(corrupt("journal: gap"));
             }
@@ -239,7 +267,8 @@ impl Journal {
             return Err(StoreError::new(ErrorKind::Unsupported, "log_append"));
         }
         let mut d = Vec::with_capacity(rec.len() + 32);
-        frame(&[&[RECORD], &self.next.to_le_bytes(), rec], &mut d);
+        let (log, next) = (self.log.to_le_bytes(), self.next.to_le_bytes());
+        frame(&[&[RECORD], &log, &next, rec], &mut d);
         self.room(fs, number)?;
         fence()?;
         let pos = self.next;
@@ -263,43 +292,87 @@ impl Journal {
         View {
             nums: self.segments.iter().map(|s| s.num).collect(),
             covered: covers.get(&self.log).copied().unwrap_or(0),
-            end: Some(self.next),
+            end: self.next,
         }
     }
 }
 
+/// What a replay of the Writer reads.
 pub struct View {
     nums: Vec<u64>,
     covered: u64,
-    /// A Reader takes what is there.
-    end: Option<u64>,
+    end: u64,
 }
 
 impl View {
-    /// What a replay of a Reader reads.
-    pub fn of_reader(fs: &dyn FileStore, covers: &Covers) -> Result<View> {
-        let nums = list_all(fs, Ns::Segment)?;
-        let found = order(fs, nums.into_iter())?;
-        let (log, nums) = found.unwrap_or((0, Vec::new()));
-        Ok(View {
-            nums,
-            covered: covers.get(&log).copied().unwrap_or(0),
-            end: None,
-        })
-    }
-
     pub fn replay(
         &self,
         fs: &dyn FileStore,
         f: &mut dyn FnMut(Lsn, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let end = self.end.unwrap_or(u64::MAX);
         let next = records(fs, &self.nums, self.covered, &mut |pos, rec, _| {
-            if pos < end { f(Lsn(pos), rec) } else { Ok(()) }
+            if pos < self.end {
+                f(Lsn(pos), rec)
+            } else {
+                Ok(())
+            }
         })?;
-        if self.end.is_some_and(|end| next < end) {
+        if next < self.end {
             return Err(corrupt("replay: the log is short"));
         }
         Ok(())
+    }
+}
+
+/// The replay of a Reader. Writers can open and commit beside it.
+#[derive(Default)]
+pub struct Tail {
+    /// The log and the next position, when a record was given.
+    at: Option<(u64, u64)>,
+}
+
+impl Tail {
+    /// One try. True: all of the log was given. False: the segments changed
+    /// meanwhile, so the next try goes on. `same`: the head is still the one
+    /// of `covers`.
+    pub fn step(
+        &mut self,
+        fs: &dyn FileStore,
+        covers: &Covers,
+        same: &dyn Fn() -> Result<bool>,
+        f: &mut dyn FnMut(Lsn, &[u8]) -> Result<()>,
+    ) -> Result<bool> {
+        let nums = list_all(fs, Ns::Segment)?;
+        let mut stop = false;
+        let done = order(fs, nums.iter().copied()).and_then(|found| {
+            let Some((log, nums)) = found else {
+                return Ok(());
+            };
+            let covered = covers.get(&log).copied().unwrap_or(0);
+            let next = match self.at {
+                Some((l, next)) if l != log || next < covered => {
+                    // Some were given, and the next ones can be gone.
+                    stop = true;
+                    return Err(StoreError::new(ErrorKind::Transient, "replay"));
+                }
+                Some((_, next)) => next,
+                None => covered,
+            };
+            records(fs, &nums, next, &mut |pos, rec, _| {
+                self.at = Some((log, pos + 1));
+                f(Lsn(pos), rec).inspect_err(|_| stop = true)
+            })
+            .map(drop)
+        });
+        if stop {
+            return done.map(|()| true);
+        }
+        let same = list_all(fs, Ns::Segment)? == nums && same()?;
+        match done {
+            Ok(()) => Ok(same),
+            Err(e) if same && e.kind != ErrorKind::NotFound => Err(e),
+            Err(e) if !matches!(e.kind, ErrorKind::NotFound | ErrorKind::Corrupt) => Err(e),
+            Err(_) => Ok(false),
+        }
     }
 }

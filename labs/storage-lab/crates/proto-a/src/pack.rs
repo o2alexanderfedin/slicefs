@@ -4,9 +4,10 @@
 //! check covers the length and the rest. So a frame that was cut, or that is
 //! not there, never looks like a whole one.
 
-use crate::files::{FileKey, FileStore, ReadReq};
+use crate::files::{FileKey, FileStore, ReadReq, read_one};
 use lab_facade::{ErrorKind, ObjId, Result, StoreError};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use zstd::bulk::Compressor;
 
 /// The most bytes of one object.
@@ -85,17 +86,37 @@ const READS: usize = 3;
 /// Gets the offset, the length and the body of a frame.
 pub type FrameSink<'a> = dyn FnMut(u64, u32, &[u8]) -> Result<()> + 'a;
 
+/// Places that a scan jumps over, and their length.
+pub type Skip = HashMap<u64, u32>;
+
 /// Gives the frames of a file in order, with their offset and length, and
-/// stops at the first one that is not whole. A read that gives different
-/// bytes each time is Corrupt: it says nothing about the file.
-pub fn scan(fs: &dyn FileStore, key: FileKey, f: &mut FrameSink<'_>) -> Result<()> {
+/// stops at the first one that is not whole. Gives the place of the stop, or
+/// `None` when the file is not there. A read that gives different bytes each
+/// time is Corrupt: it says nothing about the file.
+pub fn scan(fs: &dyn FileStore, key: FileKey, f: &mut FrameSink<'_>) -> Result<Option<u64>> {
+    scan_from(fs, key, 0, &Skip::new(), f)
+}
+
+/// The same from a place on.
+pub fn scan_from(
+    fs: &dyn FileStore,
+    key: FileKey,
+    mut pos: u64,
+    skip: &Skip,
+    f: &mut FrameSink<'_>,
+) -> Result<Option<u64>> {
     let Some(len) = fs.len(key)? else {
-        return Ok(());
+        return Ok(None);
     };
-    let mut pos = 0;
     let mut want = WINDOW;
     let mut bad: Vec<blake3::Hash> = Vec::new();
-    while pos < len {
+    loop {
+        while let Some(n) = skip.get(&pos) {
+            pos += u64::from(*n);
+        }
+        if pos >= len {
+            return Ok(Some(pos.min(len)));
+        }
         let n = want.min(len - pos);
         let (mut there, mut at, mut need) = (false, 0, 0);
         fs.read_ranges(
@@ -109,7 +130,7 @@ pub fn scan(fs: &dyn FileStore, key: FileKey, f: &mut FrameSink<'_>) -> Result<(
                     return Ok(());
                 };
                 there = true;
-                (at, need) = frames(d, pos, f)?;
+                (at, need) = frames(d, pos, skip, f)?;
                 let retry = need > n && pos + need <= len && bad.is_empty();
                 if at == 0 && !retry {
                     bad.push(blake3::hash(d));
@@ -119,7 +140,7 @@ pub fn scan(fs: &dyn FileStore, key: FileKey, f: &mut FrameSink<'_>) -> Result<(
         )?;
         if !there {
             // The file was removed or cut.
-            return Ok(());
+            return Ok(None);
         }
         if at > 0 {
             pos += at as u64;
@@ -132,19 +153,75 @@ pub fn scan(fs: &dyn FileStore, key: FileKey, f: &mut FrameSink<'_>) -> Result<(
             if bad.windows(2).any(|w| w[0] != w[1]) {
                 return Err(StoreError::new(ErrorKind::Corrupt, "scan"));
             }
-            return Ok(());
+            return Ok(Some(pos));
         } else {
             want = WINDOW.max(n);
         }
     }
-    Ok(())
+}
+
+/// The bytes of a body that `Like` looks at.
+pub const LOOK: usize = 17;
+/// True when a body can start with these bytes.
+pub type Like<'a> = dyn Fn(&[u8]) -> bool + 'a;
+
+/// Gives all whole frames of a file. Damaged bytes between two of them are
+/// jumped over. False: the file is not there.
+pub fn scan_all(
+    fs: &dyn FileStore,
+    key: FileKey,
+    like: &Like<'_>,
+    f: &mut FrameSink<'_>,
+) -> Result<bool> {
+    let mut pos = 0;
+    loop {
+        let Some(end) = scan_from(fs, key, pos, &Skip::new(), f)? else {
+            return Ok(false);
+        };
+        match next_frame(fs, key, end + 1, like)? {
+            Some(p) => pos = p,
+            None => return Ok(true),
+        }
+    }
+}
+
+/// The place of the first whole frame from `pos` on.
+fn next_frame(
+    fs: &dyn FileStore,
+    key: FileKey,
+    mut pos: u64,
+    like: &Like<'_>,
+) -> Result<Option<u64>> {
+    const HEAD: usize = FRAME + LOOK;
+    let len = fs.len(key)?.unwrap_or(0);
+    while pos + HEAD as u64 <= len {
+        let n = WINDOW.min(len - pos);
+        let Some(d) = read_one(fs, key, pos, n as u32)? else {
+            return Ok(None);
+        };
+        for (i, h) in d.windows(HEAD).enumerate() {
+            let body = u32_at(h, CHECK) as usize;
+            let at = pos + i as u64;
+            let whole = FRAME + body;
+            if !(LOOK..=MAX_BODY).contains(&body) || at + whole as u64 > len || !like(&h[FRAME..]) {
+                continue;
+            }
+            if let Some(d) = read_one(fs, key, at, whole as u32)?
+                && let Parsed::Frame(_) = parse(&d)
+            {
+                return Ok(Some(at));
+            }
+        }
+        pos += n - (HEAD as u64 - 1);
+    }
+    Ok(None)
 }
 
 /// Gives the whole frames at the start of `d`, which is at `pos` of the file.
 /// Gives their bytes, and the bytes that the next one needs (0: it is wrong).
-fn frames(d: &[u8], pos: u64, f: &mut FrameSink<'_>) -> Result<(usize, u64)> {
+fn frames(d: &[u8], pos: u64, skip: &Skip, f: &mut FrameSink<'_>) -> Result<(usize, u64)> {
     let mut at = 0;
-    while at < d.len() {
+    while at < d.len() && (at == 0 || !skip.contains_key(&(pos + at as u64))) {
         match parse(&d[at..]) {
             Parsed::Frame(body) => {
                 let whole = FRAME + body.len();

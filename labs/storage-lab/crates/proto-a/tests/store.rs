@@ -515,3 +515,90 @@ fn a_manifest_from_before_many_gcs_is_not_trusted() {
     all_there(&*s, &gone);
     all_there(&*s, &live);
 }
+
+/// The one local file whose name starts like this.
+fn the_file(w: &AnyWorld, prefix: &str) -> String {
+    let names = w.faults().unwrap().names(Space::Local);
+    let mut of = names.into_iter().filter(|n| n.starts_with(prefix));
+    let name = of.next().unwrap();
+    assert_eq!(of.next(), None);
+    name
+}
+
+/// N1: a wrong byte in a committed pack that was not sealed stops the open,
+/// and no byte of the pack goes. When the byte is right again, all is there.
+#[test]
+fn a_damaged_open_pack_is_corrupt_and_stays() {
+    use lab_facade::Candidate;
+    let w = world(CrashModel::DirtyWindow);
+    let set = objects(1, 10, 500);
+    let s = open(&w, OpenMode::Writer);
+    put(&*s, &set);
+    commit(&*s, 1);
+    drop(s);
+    let pack = the_file(&w, "pack-");
+    let len = w.local().unwrap().len(&pack).unwrap();
+    for at in [0, len / 2, len - 1] {
+        let f = w.faults().unwrap();
+        f.damage(Space::Local, &pack, at).unwrap();
+        for mode in [OpenMode::Reader, OpenMode::Writer] {
+            let e = ProtoA::default().open(&w, mode).err().unwrap();
+            assert_eq!(e.kind, ErrorKind::Corrupt, "{mode:?} {at}: {e}");
+        }
+        assert_eq!(the_file(&w, "pack-"), pack);
+        assert_eq!(w.local().unwrap().len(&pack).unwrap(), len);
+        f.damage(Space::Local, &pack, at).unwrap();
+    }
+    all_there(&*open(&w, OpenMode::Writer), &set);
+}
+
+/// N1: a damaged header, and a damaged record that a commit covers, hide no
+/// other record. Any other damage with a good record after it is Corrupt, and
+/// the segment stays: when the byte is right again, all records are given.
+#[test]
+fn damage_in_the_log_hides_no_record() {
+    use lab_facade::Candidate;
+    let want: Vec<Vec<u8>> = (0..4).map(|n| vec![n; 100]).collect();
+    let replay = |s: &dyn Session| -> Result<Vec<Vec<u8>>> {
+        let mut out = Vec::new();
+        s.replay(&mut |_, r| {
+            out.push(r.to_vec());
+            Ok(())
+        })?;
+        Ok(out)
+    };
+    // The header has 29 bytes, and a record here has 137.
+    for (at, hit) in [(5, false), (60, false), (180, true), (400, true)] {
+        for model in BOTH {
+            let w = world(model);
+            let s = open(&w, OpenMode::Writer);
+            s.log_append(&[7; 100]).unwrap();
+            commit(&*s, 1);
+            for rec in &want {
+                s.log_append(rec).unwrap();
+            }
+            s.fsync().unwrap();
+            drop(s);
+            w.crash();
+            let f = w.faults().unwrap();
+            f.damage(Space::Local, &the_file(&w, "segment-"), at)
+                .unwrap();
+            let got = replay(&*open(&w, OpenMode::Reader));
+            if !hit {
+                assert_eq!(got.unwrap(), want, "{at}");
+                assert_eq!(replay(&*open(&w, OpenMode::Writer)).unwrap(), want);
+                continue;
+            }
+            assert_eq!(got.unwrap_err().kind, ErrorKind::Corrupt, "{at}");
+            let e = ProtoA::default().open(&w, OpenMode::Writer).err().unwrap();
+            assert_eq!(e.kind, ErrorKind::Corrupt, "{at}: {e}");
+            // The open took the segment over and started a new one.
+            let names = f.names(Space::Local);
+            let mut old = names
+                .iter()
+                .filter(|n| n.starts_with("segment-") && w.local().unwrap().len(n).unwrap() > 600);
+            f.damage(Space::Local, old.next().unwrap(), at).unwrap();
+            assert_eq!(replay(&*open(&w, OpenMode::Writer)).unwrap(), want, "{at}");
+        }
+    }
+}

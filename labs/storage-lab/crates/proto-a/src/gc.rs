@@ -69,8 +69,8 @@ pub struct Gate {
     /// More pins, in sorted files that can be runs.
     more: Vec<Sorted>,
     pub hold: Hold,
-    /// A `gc_begin` runs: the objects of every call are noted.
-    reads: Option<IdSet>,
+    /// Each `gc_begin` that runs: the objects of every call are noted.
+    reads: BTreeMap<u64, IdSet>,
     /// Files that a GC can still read. They go when it ends.
     trash: Vec<Sorted>,
 }
@@ -114,6 +114,8 @@ struct Retired {
     report: GcReport,
     /// The packs that stay and that have new dead places.
     punch: BTreeSet<u64>,
+    /// The mark of the copies.
+    mark: Option<(u64, u64)>,
 }
 
 fn err<T>(kind: ErrorKind, op: &'static str) -> Result<T> {
@@ -153,6 +155,29 @@ impl Dead<'_> {
         self.files.push(self.store.spool(&self.ram)?);
         self.ram.clear();
         Ok(())
+    }
+
+    /// The files, at most `SET_FILES`: they are merged in rounds.
+    fn end(mut self) -> Result<Vec<Sorted>> {
+        self.flush()?;
+        let fs = &*self.store.fs;
+        while self.files.len() > SET_FILES {
+            let mut next = Vec::new();
+            for part in self.files.chunks(SET_FILES) {
+                let cursors = part.iter().map(|s| s.cursor(fs, None));
+                let mut all = Merge::new(cursors.collect::<Result<_>>()?, PLACE);
+                let key = FileKey::new(Ns::Spool, self.store.number());
+                let mut w = Writer::new(key, ENTRY);
+                while let Some(e) = all.peek() {
+                    w.push(fs, e)?;
+                    all.step()?;
+                }
+                next.push(w.finish(fs)?);
+            }
+            self.store.drop_files(&self.files);
+            self.files = next;
+        }
+        Ok(self.files)
     }
 }
 
@@ -222,10 +247,9 @@ impl Store {
 
     /// Notes the objects of a call that runs beside a `gc_begin`.
     pub fn note_read(&self, g: &mut Gate, ids: &[ObjId]) -> Result<()> {
-        match &mut g.reads {
-            Some(set) => self.add_ids(set, ids, &mut g.trash),
-            None => Ok(()),
-        }
+        let Gate { reads, trash, .. } = g;
+        let mut sets = reads.values_mut();
+        sets.try_for_each(|set| self.add_ids(set, ids, trash))
     }
 
     /// A commit starts. Gives the first group that its Ok does not end: one
@@ -285,23 +309,29 @@ impl Store {
     }
 
     pub fn gc_begin(&self) -> Result<u64> {
-        {
+        let me = {
             // From here on the objects of every call survive.
             let mut g = self.gate.lock().unwrap();
+            g.calls += 1;
+            let me = g.calls;
             let running: Vec<Vec<ObjId>> = g.running.values().cloned().collect();
-            g.reads = Some(IdSet::default());
+            let mut set = IdSet::default();
             for ids in running {
-                self.note_read(&mut g, &ids)?;
+                self.add_ids(&mut set, &ids, &mut g.trash)?;
             }
-        }
-        let done = self.begin();
-        if done.is_err() {
-            self.gate.lock().unwrap().reads = None;
+            g.reads.insert(me, set);
+            me
+        };
+        let done = self.begin(me);
+        if done.is_err()
+            && let Some(mut set) = self.gate.lock().unwrap().reads.remove(&me)
+        {
+            self.drop_files(&std::mem::take(&mut set.files));
         }
         done
     }
 
-    fn begin(&self) -> Result<u64> {
+    fn begin(&self, me: u64) -> Result<u64> {
         self.fence("gc_begin")?;
         let mut b = self.gc.lock().unwrap();
         if let Some(old) = b.now.take() {
@@ -320,7 +350,7 @@ impl Store {
             // A call that looked before this looks again, and then it pins.
             self.index.swap();
             let mut hold = Vec::new();
-            if let Some(mut set) = g.reads.take() {
+            if let Some(mut set) = g.reads.remove(&me) {
                 self.spill_ids(&mut set, &mut g.trash)?;
                 hold.extend(set.files.iter().copied());
                 g.trash.append(&mut set.files);
@@ -453,7 +483,7 @@ impl Store {
             }
             all.step()?;
         }
-        dead.flush()?;
+        let dead = dead.end()?;
         let file = kept.finish(fs)?;
         // The new run has all that is left of these packs.
         let packs = old.iter().flat_map(|r| r.packs.iter().copied());
@@ -477,7 +507,7 @@ impl Store {
         self.index.replace(&old, new, true);
         g.sweep = None;
         Ok(Cleanup {
-            dead: dead.files,
+            dead,
             pins,
             report,
             old,
@@ -565,23 +595,34 @@ impl Store {
             Ok(())
         })?;
         self.copy_pack(&group, &mut moved, &mut punch, &mut report)?;
-        moved.flush()?;
-        if !moved.files.is_empty() {
+        let moved = moved.end()?;
+        let mut mark = None;
+        if !moved.is_empty() {
             // The copies are durable before the first old place is retired.
-            self.barrier()?;
+            mark = self.barrier()?;
         }
+        // A pack that this session does not know can be there: a list can
+        // leave it out. Only the places of a pack that is gone are dropped.
         let known = self.packs_now();
+        let mut pack = (0, false);
+        let mut there = |num: u64| -> Result<bool> {
+            if pack.0 != num {
+                let there = known.contains(&num) || fs.len(FileKey::new(Ns::Pack, num))?.is_some();
+                pack = (num, there);
+            }
+            Ok(pack.1)
+        };
         let key = FileKey::new(Ns::Dead, self.number());
         let mut w = Writer::new(key, ENTRY);
         let mut last = [0; PLACE];
         let mut add = |d: &[u8]| -> Result<()> {
-            if d[..PLACE] != last && known.contains(&place(d).0) {
+            if d[..PLACE] != last && there(place(d).0)? {
                 last.copy_from_slice(&d[..PLACE]);
                 w.push(fs, d)?;
             }
             Ok(())
         };
-        let cursors = moved.files.iter().map(|s| s.cursor(fs, None));
+        let cursors = moved.iter().map(|s| s.cursor(fs, None));
         let mut moved_all = Merge::new(cursors.collect::<Result<_>>()?, PLACE);
         self.each_dead(c, &pins, &mut |d, how| {
             if how == Dying::Pinned {
@@ -603,11 +644,12 @@ impl Store {
             fs.seal(f.key)?;
         }
         self.drop_files(&pins);
-        self.drop_files(&moved.files);
+        self.drop_files(&moved);
         Ok(Retired {
             file,
             report,
             punch,
+            mark,
         })
     }
 
@@ -633,6 +675,7 @@ impl Store {
         if root.dead != num {
             let mut next = root.next();
             next.dead = num;
+            next.mark = next.mark.max(r.mark);
             next.gc = self.number();
             self.publish(&one, next)?;
         }
@@ -701,23 +744,23 @@ impl Store {
             }
             return Ok(());
         };
-        if idx.count == g.dead.len() as u64 {
+        // The places count, not their number.
+        let may_go = idx.count <= g.dead.len() as u64;
+        let block = self.fs.info(Ns::Pack).punch;
+        if !may_go && (block.is_none() || !r.punch.contains(&g.pack)) {
+            return Ok(());
+        }
+        let all = all_of(&*self.fs, &idx)?;
+        let locs = all.iter().map(|e| parse(e).1);
+        let dead = locs.filter(|l| g.dead.contains(&l.off));
+        let mut dead: Vec<_> = dead.map(|l| (l.off, u64::from(l.stored))).collect();
+        if dead.len() == all.len() {
             gone.push(g.pack);
             return Ok(());
         }
-        let Some(block) = self.fs.info(Ns::Pack).punch else {
+        let Some(block) = block else {
             return Ok(());
         };
-        if !r.punch.contains(&g.pack) {
-            return Ok(());
-        }
-        let mut dead = Vec::new();
-        for e in all_of(&*self.fs, &idx)? {
-            let l = parse(&e).1;
-            if g.dead.contains(&l.off) {
-                dead.push((l.off, u64::from(l.stored)));
-            }
-        }
         dead.sort_unstable();
         let ranges = holes(&dead, block);
         self.fs.punch(FileKey::new(Ns::Pack, g.pack), &ranges)

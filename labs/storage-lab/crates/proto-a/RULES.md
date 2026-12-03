@@ -29,7 +29,7 @@ It is in the code: `Ns::local_only` in `src/files.rs`. Two tests show it:
 | Head (D3) and epoch | one ref (or one file under a file lock) | remote |
 | Write log | Segment | host disk |
 | Index | Run, Manifest | host disk, made again from Idx |
-| Temporary and control files | Spool, Stage, temporary names | host disk |
+| Temporary and control files | Spool, Stage, temporary names, the note about a failed sync | host disk |
 
 The daemon files of the product (locks, sockets, gc spool of the CLI) are not
 in the contract.
@@ -38,12 +38,13 @@ in the contract.
 
 - D3, head rule: the head is one value. A commit changes it only after a
   barrier, by compare and swap. It also has the epoch, the covered position of
-  each log and the number of the Dead file.
+  each log, the number of the Dead file, and how many bytes of the open pack are
+  durable (local files only). Fewer good bytes than that are damage.
 - D5, fence and epoch: see R4.
 - D6, the host checks device results: there are none.
 - D9, sync traits: all traits are sync.
 - Bounded memory: one batch (4 MiB), one part (8 MiB), one pack of index
-  entries (32768), one page per open sorted file, at most 64 files in one merge,
+  entries (32768), one page per open sorted file, at most 64 files in one merge (16 in a GC),
   32768 ids of objects with no commit yet (the rest is in files). Not bounded by
   a constant: the numbers of all packs that exist (about 16 bytes each). With
   S3 each commit makes a pack, so they grow with the commits too. A Reader also

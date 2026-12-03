@@ -3,6 +3,7 @@
 //! Only this file knows about temporary files.
 
 use crate::files::{FileKey, FileStore, Ns, NsInfo, ReadReq, Sink, again, epoch_of, joined};
+use crate::root::{Note, nonce};
 use lab_facade::{ErrorKind, LocalSpace, Page, Result, StoreError, World};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -39,6 +40,81 @@ impl LocalHome for WorldHome {
     }
 }
 
+/// The file of the note.
+const NOTE: &str = "failed";
+const NOTE_BYTES: usize = 16;
+
+/// A note is a file with random bytes. It needs no sync: after a crash there
+/// is nothing that an earlier failed sync can still take away.
+pub struct LocalNote {
+    home: Arc<dyn LocalHome>,
+    /// The note when the session began.
+    first: Option<[u8; NOTE_BYTES]>,
+    /// The note of another session was found.
+    found: AtomicBool,
+}
+
+impl LocalNote {
+    /// A Reader does no sync, so it needs no note.
+    pub fn new(home: Arc<dyn LocalHome>, writer: bool) -> Result<Self> {
+        let mut note = LocalNote {
+            home,
+            first: None,
+            found: AtomicBool::new(false),
+        };
+        if writer {
+            // One read can be wrong, so two must give the same.
+            note.first = note.read()?;
+            for _ in 0..10 {
+                let now = note.read()?;
+                if now == note.first {
+                    break;
+                }
+                note.first = now;
+            }
+        }
+        Ok(note)
+    }
+
+    fn read(&self) -> Result<Option<[u8; NOTE_BYTES]>> {
+        let mut buf = [0; NOTE_BYTES];
+        let n = found(again(|| self.home.space().read_at(NOTE, 0, &mut buf)))?;
+        Ok(n.map(|_| buf))
+    }
+
+    /// True when a session left a note beside this one.
+    pub fn found(&self) -> bool {
+        self.found.load(Ordering::SeqCst)
+    }
+}
+
+impl Note for LocalNote {
+    fn leave(&self) {
+        let space = self.home.space();
+        // An error says that it is there, or the write says what is wrong.
+        let _ = again(|| space.create(NOTE));
+        let mut b = [0; NOTE_BYTES];
+        b[..8].copy_from_slice(&nonce().to_le_bytes());
+        b[8..].copy_from_slice(&nonce().to_le_bytes());
+        let _ = again(|| space.write_at(NOTE, 0, &b));
+    }
+
+    fn check(&self) -> Result<()> {
+        // A read that is wrong never gives the right bytes.
+        for _ in 0..3 {
+            if self.read()? == self.first {
+                return Ok(());
+            }
+        }
+        self.found.store(true, Ordering::SeqCst);
+        Err(StoreError::with(
+            ErrorKind::Io,
+            "sync",
+            "a sync of another session failed; open the store again",
+        ))
+    }
+}
+
 #[derive(Default)]
 struct Open {
     len: u64,
@@ -47,7 +123,8 @@ struct Open {
 
 /// The backend.
 pub struct LocalFiles {
-    home: Box<dyn LocalHome>,
+    home: Arc<dyn LocalHome>,
+    note: Arc<LocalNote>,
     open: Mutex<HashMap<FileKey, Arc<Mutex<Open>>>>,
     /// A name changed since the last `sync_dir`.
     dir_dirty: AtomicBool,
@@ -77,9 +154,10 @@ fn found<T>(r: Result<T>) -> Result<Option<T>> {
 }
 
 impl LocalFiles {
-    pub fn new(home: Box<dyn LocalHome>) -> Self {
+    pub fn new(home: Arc<dyn LocalHome>, note: Arc<LocalNote>) -> Self {
         LocalFiles {
             home,
+            note,
             open: Mutex::default(),
             // An earlier session can have left a name that is not durable.
             dir_dirty: AtomicBool::new(true),
@@ -117,6 +195,13 @@ impl LocalFiles {
         self.works("sync")?;
         let r = again(f);
         if r.as_ref().is_err_and(|e| e.kind == ErrorKind::Io) {
+            self.broken.store(true, Ordering::SeqCst);
+            self.note.leave();
+        }
+        r?;
+        // The sync can say Ok for what a sync of an older session lost.
+        let r = self.note.check();
+        if self.note.found() {
             self.broken.store(true, Ordering::SeqCst);
         }
         r

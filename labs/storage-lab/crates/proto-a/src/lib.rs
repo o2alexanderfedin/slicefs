@@ -28,7 +28,7 @@ use lab_facade::{
     HeadRecord, Info, Location, Lsn, ObjId, ObjReader, OpSet, OpenMode, Page, Result, Session,
     Source, Space, StoreError, StreamRef, Verdict, Version, World, stream,
 };
-use local::{LocalFiles, LocalHome, WorldHome};
+use local::{LocalFiles, LocalHome, LocalNote, WorldHome};
 use root::{Head, HeadCell, RefHead};
 use std::sync::Arc;
 use store::{BATCH_BYTES, BATCH_ITEMS, Got, Store};
@@ -57,25 +57,43 @@ impl Candidate for ProtoA {
     }
 
     fn open(&self, world: &Arc<dyn World>, mode: OpenMode) -> Result<Arc<dyn Session>> {
-        let fs = self.backend(world)?;
-        let head = Head::new(head_of(world)?);
-        let store = Store::open(world.clone(), fs, head, mode == OpenMode::Writer)?;
-        Ok(Arc::new(SessionA(Arc::new(store))))
+        let writer = mode == OpenMode::Writer;
+        let mut n = 1;
+        loop {
+            let note = Arc::new(LocalNote::new(home_of(world)?, writer)?);
+            let fs = self.backend(world, note.clone())?;
+            let head = Head::new(head_of(world)?, note.clone());
+            match Store::open(world.clone(), fs, head, writer) {
+                Ok(store) => return Ok(Arc::new(SessionA(Arc::new(store)))),
+                // A sync of an older session failed beside this open, and it
+                // can have hit what the open wrote. So it starts again.
+                Err(e) if e.kind == ErrorKind::Io && note.found() && n < OPENS => n += 1,
+                Err(e) => return Err(e),
+            }
+        }
     }
+}
+
+/// How often an open starts again after a failed sync of another session.
+const OPENS: usize = 5;
+
+/// The local files of a world.
+fn home_of(world: &Arc<dyn World>) -> Result<Arc<dyn LocalHome>> {
+    Ok(match (world.local(), world.location()) {
+        (Some(_), _) => Arc::new(WorldHome::new(world.clone())),
+        (None, Location::Dir(dir) | Location::S3 { local: dir, .. }) => {
+            Arc::new(DirHome::new(world.clone(), dir.join("proto-a"))?)
+        }
+        (None, Location::Memory) => {
+            return Err(StoreError::new(ErrorKind::Unsupported, "open"));
+        }
+    })
 }
 
 impl ProtoA {
     /// The backend for a world.
-    fn backend(&self, world: &Arc<dyn World>) -> Result<Arc<dyn FileStore>> {
-        let no = || StoreError::new(ErrorKind::Unsupported, "open");
-        let home: Box<dyn LocalHome> = match (world.local(), world.location()) {
-            (Some(_), _) => Box::new(WorldHome::new(world.clone())),
-            (None, Location::Dir(dir) | Location::S3 { local: dir, .. }) => {
-                Box::new(DirHome::new(world.clone(), dir.join("proto-a"))?)
-            }
-            (None, Location::Memory) => return Err(no()),
-        };
-        let local: Arc<dyn FileStore> = Arc::new(LocalFiles::new(home));
+    fn backend(&self, world: &Arc<dyn World>, note: Arc<LocalNote>) -> Result<Arc<dyn FileStore>> {
+        let local: Arc<dyn FileStore> = Arc::new(LocalFiles::new(home_of(world)?, note));
         let remote = match self.place {
             Place::Auto => world.crash_model(Space::Blob) == CrashModel::AckDurable,
             Place::Local => false,
@@ -85,7 +103,7 @@ impl ProtoA {
             return Ok(local);
         }
         if world.blobs().is_none() {
-            return Err(no());
+            return Err(StoreError::new(ErrorKind::Unsupported, "open"));
         }
         let remote = Arc::new(BlobFiles::new(world.clone(), local.clone()));
         Ok(Arc::new(Routed { local, remote }))
@@ -246,7 +264,7 @@ impl Session for SessionA {
     }
 
     fn barrier(&self) -> Result<()> {
-        self.run("call.barrier", Store::barrier)
+        self.run("call.barrier", |s| s.barrier().map(drop))
     }
 
     fn log_append(&self, rec: &[u8]) -> Result<Lsn> {
