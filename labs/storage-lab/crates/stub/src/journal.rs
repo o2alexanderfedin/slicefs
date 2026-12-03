@@ -18,7 +18,7 @@
 use crate::format::{Stored, rest_unchecked, unwrap, wrap};
 use crate::head::{Cover, HeadValue};
 use crate::retry::TRIES;
-use crate::{HEAD, StubBug, StubSession, err};
+use crate::{HEAD, OPEN_TRIES, StubBug, StubSession, err};
 use lab_facade::{ErrorKind, LogSpace, Lsn, RefSpace, Result, Space};
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -113,6 +113,7 @@ impl StubSession {
                 Stored::Good(rest) => Frame::decode(rest),
                 // A crash cut it, so it was never durable.
                 Stored::Cut => return Ok(true),
+                Stored::Bad if self.bug == StubBug::BadRecordEndsLog => return Ok(false),
                 Stored::Bad => self.read_again(l)?,
             };
             match frame {
@@ -324,15 +325,28 @@ impl StubSession {
         Ok(())
     }
 
-    /// Gives the records that no commit covers.
+    /// Gives the records that no commit covers. A Writer that opens meanwhile
+    /// moves them, and a commit drops them. Then the cover is another one, and
+    /// the log is read again.
     pub(crate) fn uncovered(&self, f: &mut dyn FnMut(Lsn, &[u8]) -> Result<()>) -> Result<()> {
-        let Some(name) = self.find_log_name()? else {
-            return Ok(());
-        };
-        let cover = match self.bug {
-            StubBug::ReplayIgnoresHead => Cover::default(),
-            _ => self.cover(name)?,
-        };
-        self.records(&cover, u64::MAX, &mut |at, rec| f(Lsn(at), rec))
+        for _ in 0..OPEN_TRIES {
+            let Some(name) = self.find_log_name()? else {
+                return Ok(());
+            };
+            let cover = match self.bug {
+                StubBug::ReplayIgnoresHead => Cover::default(),
+                _ => self.cover(name)?,
+            };
+            let mut found = Vec::new();
+            self.records(&cover, u64::MAX, &mut |at, rec| {
+                found.push((at, rec.to_vec()));
+                Ok(())
+            })?;
+            let same = self.bug == StubBug::ReplayIgnoresHead || self.cover(name)? == cover;
+            if same || self.bug == StubBug::ReplayKeepsCover {
+                return found.iter().try_for_each(|(at, rec)| f(Lsn(*at), rec));
+            }
+        }
+        err(ErrorKind::Transient, "stub.replay")
     }
 }

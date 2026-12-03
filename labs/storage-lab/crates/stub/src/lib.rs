@@ -193,14 +193,19 @@ pub enum StubBug {
     /// After a failed sync an object that reads wrong once is not written
     /// again.
     WrongReadIsSkipped,
-    /// The session that finds lost bytes writes them again only at a put.
-    LostOnlyAtPut,
+    /// `replay` goes by the head that it read first.
+    ReplayKeepsCover,
+    /// A Reader that opens reads the list once and goes by it.
+    OpenListIsOld,
+    /// A commit whose answer got lost is not synced.
+    LostAnswerNotSynced,
+    /// A GC deletes the marked objects of the GC that it replaced, before the
+    /// ref names them.
+    NewGcEndsOld,
     /// A GC removes a live object that is damaged.
     GcDropsDamaged,
     /// A wrong log record is the end of the log.
     BadRecordEndsLog,
-    /// A damaged object is moved out of the way at an open.
-    OpenDropsDamaged,
 }
 
 /// The stub.
@@ -815,6 +820,15 @@ impl StubSession {
             if self.bug == StubBug::OpenTrustsList {
                 let staged = self.buggy.staged.lock().unwrap();
                 dead.extend(ids.iter().filter(|id| staged.contains_key(id)));
+            }
+            if self.bug == StubBug::GcDropsDamaged {
+                for id in &ids {
+                    if matches!(self.look(id)?, Found::Bad) {
+                        dead.push(*id);
+                    }
+                }
+                dead.sort();
+                dead.dedup();
             }
             if self.bug == StubBug::UnknownIsDead {
                 dead.extend(ids.iter().filter(|id| !self.is_known(id)));
