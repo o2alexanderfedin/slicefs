@@ -49,7 +49,35 @@ Filled in by the planner per task. Requirement coverage:
 | BASE-03 | PREREG.md has all required sections; weights sum to 100 | script | `check-phase37.sh prereg` |
 | BASE-03 | PREREG committed before any `labs/storage-lab` commit | git | `check-phase37.sh order` |
 | BASE-03 | after freeze, only appended dated amendments | git | `check-phase37.sh freeze` |
-| Phase | no product code change | git | `git diff --stat <base>..HEAD -- crates vendor Cargo.toml Cargo.lock` is empty |
+| Phase | no product code change | git | `check-phase37.sh product` (C0 and the product-code hash in `runs/c0.txt`) |
+| Phase | commit trailer on every commit since C0 | git | `check-phase37.sh trailer` |
+
+Per task (plans 37-01 to 37-10):
+
+| Task | Req | Automated Command | Status |
+|------|-----|-------------------|--------|
+| 37-01 T1 | BASE-01, BASE-03 | `python3 scripts/baseline/tolerance.py --self-test`; `check-phase37.sh --quick` | ⬜ |
+| 37-01 T2 | BASE-03 | `check-phase37.sh --self-test`; `check-phase37.sh product trailer` | ⬜ |
+| 37-02 T1 | BASE-02 | `scripts/storage-inventory.sh` output diffs clean against `inventory.generated.tsv` | ⬜ |
+| 37-02 T2 | BASE-02 | the same diff on the host and in the Docker image; no `check ... missing` record | ⬜ |
+| 37-03 T1 | BASE-01 | `tolerance.py spread runs/tracer/chunk-macos.csv` shows chunk metrics | ⬜ |
+| 37-03 T2 | BASE-01 | `run-all.sh --dry-run` lists 11 cells; `runs/tracer/index1m-linux.csv` cold row has `syncs_count` above 0 | ⬜ |
+| 37-04 T1 | BASE-02 | `grep -n '^| \`hold_syncs\`' INVENTORY.md` | ⬜ |
+| 37-04 T2 | BASE-02 | `check-phase37.sh inventory` | ⬜ |
+| 37-05 T1 | BASE-01 | `runs/boost-pilot/tracer/metrics.txt` has `tar_to_s` and `failures_count=0` | ⬜ |
+| 37-05 T2 | BASE-01 | `runs/boost-workload.txt` has `skip_tree`, pilot time and tar sha256; daemon HWM and pack syncs recorded | ⬜ |
+| 37-06 T1 | BASE-01 | every pilot CSV has a successful warm-up, warm and cold row | ⬜ |
+| 37-06 T2 | BASE-01 | `runs/queue.txt` total_hours; 11 lines in `runs/timeouts.txt`; 4 checks in `runs/pilot/checks.txt` | ⬜ |
+| 37-06 T3 | BASE-01 | manual: owner quiet window or loaded host | ⬜ |
+| 37-07 T1 | BASE-03 | `check-phase37.sh prereg` | ⬜ |
+| 37-07 T2 | BASE-03 | `check-phase37.sh prereg`; terms Candidate 0, G6, N4, tie margin, skip_tree present | ⬜ |
+| 37-08 T1 | BASE-01 | `tolerance.py census --cells chunk-macos` gives warm=10 cold=5 | ⬜ |
+| 37-08 T2 | BASE-01 | `tolerance.py census` prints `census ok`; `check-phase37.sh order product` | ⬜ |
+| 37-09 T1 | BASE-03 | `check-phase37.sh --self-test`; `check-phase37.sh prereg` | ⬜ |
+| 37-09 T2 | BASE-03 | manual: owner approves the freeze or names changes | ⬜ |
+| 37-09 T3 | BASE-03 | `check-phase37.sh freeze order prereg` | ⬜ |
+| 37-10 T1 | BASE-01 | the A/A block of BASELINE.md diffs clean against `tolerance.py spread --markdown` | ⬜ |
+| 37-10 T2 | BASE-01, BASE-02, BASE-03 | `check-phase37.sh` (all checks) | ⬜ |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -60,7 +88,7 @@ Filled in by the planner per task. Requirement coverage:
 - [ ] `scripts/baseline/check-phase37.sh` — all checks above
 - [ ] `scripts/baseline/tolerance.py` with `--self-test`
 - [ ] `scripts/storage-inventory.sh`
-- [ ] Docker Boost run (`scripts/docker-linux-test/boost.sh`, `run.sh boost` mode)
+- [ ] Docker Boost run (`scripts/docker-linux-test/boost.sh` and the launcher `boost-docker.sh`; no `run.sh` change, so the CRASH_CODE paths stay the same)
 - [ ] Pilot run of each job to measure run times
 
 ---

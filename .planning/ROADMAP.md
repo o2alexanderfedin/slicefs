@@ -252,7 +252,19 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
   3. A pre-registration document is committed and dated before the first prototype measurement (the git history shows the order). It holds the criteria, the weights, the hard gates, the workloads, the run counts, the noise rule, the "no bench loss" tolerance rule, the tie-break, and a decision for each of D3, D5, D6 and D8-D11
   4. After the freeze, a change to the pre-registration is a dated amendment that names its reason; no earlier text is rewritten
 
-**Plans**: TBD
+**Plans**: 10 plans
+
+Plans:
+- [ ] 37-01-PLAN.md — the tolerance rule as code (tolerance.py, self-test) and the phase check script with negative fixtures; C0 record
+- [ ] 37-02-PLAN.md — scripts/storage-inventory.sh and the committed generated listing (std::fs sites, MemIo switches, D8 cross-check)
+- [ ] 37-03-PLAN.md — the serial, resumable baseline driver with host-state probe, getrusage wrapper, cache drop and sync counter; tracer runs
+- [ ] 37-04-PLAN.md — INVENTORY.md, the reviewed inventory with every switch resolved to its tests
+- [ ] 37-05-PLAN.md — the Linux Boost mount run in Docker (boost.sh, boost-docker.sh), timed pilot, baseline workload
+- [ ] 37-06-PLAN.md — pilot of all 11 cells, queue estimate, assumption checks, owner quiet-window checkpoint
+- [ ] 37-07-PLAN.md — PREREG.md draft with score formulas, gates, workloads, run counts, noise and tolerance rules
+- [ ] 37-08-PLAN.md — the full baseline runs (10 warm, 5 cold per cell) and the census
+- [ ] 37-09-PLAN.md — owner review of PREREG.md, freeze commit and PREREG.freeze record
+- [ ] 37-10-PLAN.md — BASELINE.md with the generated A/A floor, host state and sync mode; full phase check
 
 ### Phase 38: Lab, mocks and conformance suite
 
