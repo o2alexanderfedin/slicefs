@@ -5,10 +5,10 @@ mod common;
 use common::{DirWorld, Dirs, NoPlace, new_world, wait_parked, world};
 use lab_facade::{
     Candidate, CrashModel, ErrorKind, Exec, Fault, FaultRule, HeadRecord, ObjId, OpenMode, Rng,
-    SeededSource, Session, Space, Version, World, WorldSpec, put_all,
+    SeededSource, Session, Source, Space, Version, World, WorldSpec, put_all,
 };
 use lab_proto_b::{ProtoB, Sizes};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 
 const MODELS: [CrashModel; 2] = [CrashModel::DirtyWindow, CrashModel::AckDurable];
 
@@ -336,4 +336,101 @@ fn a_store_opens_with_no_local_space() {
         gc(&*s, &objects(1, 4));
         assert_eq!(found(&*s, &objects(1, 4)), 4);
     }
+}
+
+/// B5. The older one of two openers does not get a session that cannot work.
+#[test]
+fn an_open_that_a_newer_one_overtook_gives_a_conflict() {
+    let world = new_world(CrashModel::AckDurable);
+    drop(open(&world));
+    let f = world.faults().unwrap();
+    f.hold(Space::Log, "append", true).unwrap();
+    let opened: Vec<_> = std::thread::scope(|sc| {
+        let start = |n| {
+            let t = sc.spawn(|| ProtoB::default().open(&world, OpenMode::Writer));
+            wait_parked(f, Space::Log, "append", n);
+            t
+        };
+        let both = [start(1), start(2)];
+        f.hold(Space::Log, "append", false).unwrap();
+        both.map(|t| t.join().unwrap()).into_iter().collect()
+    });
+    let old = opened[0].as_ref().err().map(|e| e.kind);
+    assert_eq!(old, Some(ErrorKind::CasConflict));
+    let new = opened[1].as_ref().unwrap();
+    new.log_append(b"record").unwrap();
+    commit(&**new, 1);
+}
+
+/// A source that stops in the middle until the test goes on.
+struct Stops<'a>(SeededSource, &'a Barrier);
+
+impl Source for Stops<'_> {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> lab_facade::Result<()> {
+        if off == 1 << 20 {
+            self.1.wait();
+            self.1.wait();
+        }
+        self.0.read_at(off, buf)
+    }
+}
+
+/// A commit that started while a stream was running does not end its pins.
+#[test]
+fn a_commit_beside_a_stream_does_not_end_its_pins() {
+    const LEN: u64 = 2 << 20;
+    let world = new_world(CrashModel::AckDurable);
+    let s = open(&world);
+    let first = s.write_stream(&mut SeededSource::new(7, LEN)).unwrap();
+    commit(&*s, 1);
+    let at = Barrier::new(2);
+    let again = std::thread::scope(|sc| {
+        let t = sc.spawn(|| s.write_stream(&mut Stops(SeededSource::new(7, LEN), &at)));
+        at.wait();
+        // It has hit the first leaves.
+        commit(&*s, 2);
+        at.wait();
+        t.join().unwrap().unwrap()
+    });
+    assert_eq!(again, first);
+    gc(&*s, &[]);
+    let mut buf = vec![0; LEN as usize];
+    assert_eq!(s.read_stream(&again, 0, &mut buf).unwrap(), LEN as usize);
+    // The next commit ends them.
+    commit(&*s, 3);
+    gc(&*s, &[]);
+    assert!(s.read_stream(&again, 0, &mut buf).is_err());
+}
+
+/// A stream ends after a commit. The mark of that commit is not for its pack.
+#[test]
+fn a_commit_says_nothing_of_a_stream_that_ends_later() {
+    let world = new_world(CrashModel::DirtyWindow);
+    let source = || SeededSource::new(7, 1 << 20);
+    let s = open(&world);
+    let f = world.faults().unwrap();
+    f.hold(Space::Blob, "upload_complete", true).unwrap();
+    std::thread::scope(|sc| {
+        let t = sc.spawn(|| s.write_stream(&mut source()));
+        wait_parked(f, Space::Blob, "upload_complete", 1);
+        put(&*s, &objects(1, 3));
+        commit(&*s, 1);
+        f.hold(Space::Blob, "upload_complete", false).unwrap();
+        t.join().unwrap().unwrap();
+    });
+    fails(&world, Space::Blob, "sync", Fault::SyncFails, 1);
+    s.barrier().unwrap_err();
+    f.clear();
+    drop(s);
+    let s = open(&world);
+    let stream = s.write_stream(&mut source()).unwrap();
+    commit(&*s, 2);
+    drop(s);
+    world.crash();
+    let mut buf = vec![0; 1 << 20];
+    let n = open(&world).read_stream(&stream, 0, &mut buf).unwrap();
+    assert_eq!(n, 1 << 20);
 }

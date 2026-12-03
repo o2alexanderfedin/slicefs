@@ -16,16 +16,32 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[test]
-fn properties_on_a_tiny_server() {
+fn some_properties_on_a_tiny_server() {
+    let some = [
+        "round_trip_dedup",
+        "root_after_objects",
+        "list_pages",
+        "fencing",
+    ];
+    run(|name| some.contains(&name));
+}
+
+/// `abandoned_uploads` cannot run here: only a fault leaves an upload behind.
+/// `bounded_memory` moves 64 MiB, and the server of the test holds them in
+/// RAM.
+#[test]
+#[ignore = "6 minutes"]
+fn all_properties_on_a_tiny_server() {
+    run(|name| !["abandoned_uploads", "bounded_memory"].contains(&name));
+}
+
+fn run(wanted: impl Fn(&str) -> bool) {
     let dirs = Dirs::new("s3");
     let only = std::env::var("B_ONLY").unwrap_or_default();
     let mut bad = Vec::new();
     for p in all() {
-        if !p.backends.contains(&Backend::S3) || !p.name.contains(&only) {
-            continue;
-        }
-        // It moves 64 MiB, and the server of the test holds them in RAM.
-        if p.name == "bounded_memory" {
+        let here = p.backends.contains(&Backend::S3);
+        if !here || !wanted(p.name) || !p.name.contains(&only) {
             continue;
         }
         let server = mini::Mini::start();

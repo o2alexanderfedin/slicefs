@@ -176,5 +176,9 @@ mod tests {
         assert_eq!(which(&head), [5]);
         head.cover(&[8; 16], 100, 9);
         assert_eq!(which(&head), [5], "the position of another log");
+        // The fence was dropped, and then a record of the older writer came.
+        let mut f = Filter::default();
+        assert!(!f.counts(&head, 9, &rec(1, Kind::Data, b"late")));
+        assert!(f.counts(&head, 10, &rec(2, Kind::Data, b"c")));
     }
 }

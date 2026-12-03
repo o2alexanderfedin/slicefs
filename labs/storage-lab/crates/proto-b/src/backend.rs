@@ -487,3 +487,17 @@ impl Scratch for DirScratch {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_files_of_lower_epochs_are_old() {
+        let name = |ep| format!("{}abc-7", Names::writer(ep));
+        for (ep, old) in [(0, true), (9, true), (10, false), (11, false), (256, false)] {
+            assert_eq!(Names::old(&name(ep), Epoch(10)), old, "{ep}");
+        }
+        assert!(!Names::old(&format!("{READER_FILES}abc-7"), Epoch(10)));
+    }
+}
