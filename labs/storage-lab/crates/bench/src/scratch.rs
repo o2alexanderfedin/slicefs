@@ -61,7 +61,7 @@ pub struct FileRec {
 /// length of the name.
 const REC: usize = ID + 8 + 1 + 8 + 8 + 4;
 
-/// The list of the files, in the order of the paths, on the disk.
+/// The list of the files on the disk, in the order in which W1 wrote them.
 pub struct Table {
     recs: BufWriter<File>,
     names: BufWriter<File>,

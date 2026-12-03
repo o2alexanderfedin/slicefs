@@ -288,7 +288,8 @@ fn size(rng: &mut Rng, min: u64, max: u64) -> u64 {
     (n as u64).clamp(min, max)
 }
 
-/// Writes the files of W1 in the order of their paths.
+/// Writes the files of W1 in the sorted order of their paths: `big`, `random`,
+/// then the tree, which counts as a directory of the name `tree`.
 fn seed(ctx: &Ctx<'_>, s: &dyn Session) -> Run<Files> {
     let z = &ctx.sizes;
     let mut rng = Rng::new(z.seed);
