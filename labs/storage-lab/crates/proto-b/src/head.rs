@@ -11,6 +11,8 @@ use lab_facade::{ErrorKind, HeadRecord, ObjId, Result, StoreError, Version};
 
 const MAGIC: &[u8; 4] = b"sBh2";
 const HASH: usize = 32;
+/// The most epochs with a mark of their own.
+const MARKS: usize = 256;
 
 /// What the head covers of the log of one host.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -34,12 +36,12 @@ pub struct HeadValue {
     pub commits: u64,
     /// The logs. One host never looks at the entry of another one.
     pub logs: Vec<LogPos>,
-    /// Each pack below this epoch and number was whole and synced, if it is
-    /// there and not in `suspect`. So a shorter one is damaged.
-    pub mark: (u32, u32),
-    /// Packs that an earlier session left with no sync that is known. A sync
-    /// of them can have failed, so they give no dedup hit.
-    pub suspect: Vec<BlobId>,
+    /// An epoch and a number: each pack of this epoch below the number was
+    /// whole and synced, if it is there. So a shorter one is damaged. Of any
+    /// other pack no sync is known.
+    pub marks: Vec<(u32, u32)>,
+    /// The packs of the epochs below this one count as synced.
+    pub floor: u32,
     /// Packs that do not count any more and that will be removed.
     pub doomed: Vec<BlobId>,
     /// The published head.
@@ -86,14 +88,16 @@ impl HeadValue {
             b.extend(l.from.to_le_bytes());
             b.extend(l.epoch.to_le_bytes());
         }
-        b.extend(self.mark.0.to_le_bytes());
-        b.extend(self.mark.1.to_le_bytes());
-        for list in [&self.suspect, &self.doomed] {
-            b.extend((list.len() as u32).to_le_bytes());
-            for id in list {
-                b.extend(id.epoch.to_le_bytes());
-                b.extend(id.seq.to_le_bytes());
-            }
+        b.extend(self.floor.to_le_bytes());
+        b.extend((self.marks.len() as u32).to_le_bytes());
+        for (epoch, seq) in &self.marks {
+            b.extend(epoch.to_le_bytes());
+            b.extend(seq.to_le_bytes());
+        }
+        b.extend((self.doomed.len() as u32).to_le_bytes());
+        for id in &self.doomed {
+            b.extend(id.epoch.to_le_bytes());
+            b.extend(id.seq.to_le_bytes());
         }
         match &self.head {
             None => b.push(0),
@@ -135,15 +139,16 @@ impl HeadValue {
                 epoch: f.u64()?,
             });
         }
-        v.mark = (f.u32()?, f.u32()?);
-        for list in [&mut v.suspect, &mut v.doomed] {
-            for _ in 0..f.u32()? {
-                list.push(BlobId {
-                    kind: PACK,
-                    epoch: f.u32()?,
-                    seq: f.u32()?,
-                });
-            }
+        v.floor = f.u32()?;
+        for _ in 0..f.u32()? {
+            v.marks.push((f.u32()?, f.u32()?));
+        }
+        for _ in 0..f.u32()? {
+            v.doomed.push(BlobId {
+                kind: PACK,
+                epoch: f.u32()?,
+                seq: f.u32()?,
+            });
         }
         let kind = f.array::<1>()?[0];
         if kind > 0 {
@@ -182,6 +187,24 @@ impl HeadValue {
         }
     }
 
+    /// True when the pack was synced, if it is there.
+    pub fn synced(&self, id: BlobId) -> bool {
+        let below = |m: &(u32, u32)| m.0 == id.epoch && id.seq < m.1;
+        id.epoch < self.floor || self.marks.iter().any(below)
+    }
+
+    /// The packs of this epoch below the number are synced.
+    pub fn mark(&mut self, epoch: u32, seq: u32) {
+        match self.marks.last_mut().filter(|m| m.0 == epoch) {
+            Some(m) => m.1 = m.1.max(seq),
+            None => self.marks.push((epoch, seq)),
+        }
+        // Later writers synced the packs of the oldest epochs many times.
+        while self.marks.len() > MARKS {
+            self.floor = self.marks.remove(0).0 + 1;
+        }
+    }
+
     /// The version that the caller of the facade sees. It is not the version
     /// of the ref: a GC changes the ref and must not make this one old.
     pub fn version(&self) -> Version {
@@ -208,12 +231,8 @@ mod tests {
                     from: 11,
                     epoch: 6,
                 }],
-                mark: (6, 3),
-                suspect: vec![BlobId {
-                    kind: PACK,
-                    epoch: 5,
-                    seq: 8,
-                }],
+                marks: vec![(5, 9), (6, 3)],
+                floor: 4,
                 doomed: vec![BlobId {
                     kind: PACK,
                     epoch: 1,
@@ -234,5 +253,26 @@ mod tests {
                 assert_eq!(e.kind, ErrorKind::Corrupt);
             }
         }
+    }
+
+    #[test]
+    fn a_mark_holds_for_its_own_epoch_only() {
+        let mut v = HeadValue::default();
+        let pack = |epoch, seq| BlobId {
+            kind: PACK,
+            epoch,
+            seq,
+        };
+        v.mark(2, 5);
+        v.mark(4, 1);
+        v.mark(4, 3);
+        assert!(v.synced(pack(2, 4)) && v.synced(pack(4, 2)));
+        // A late pack of an older writer.
+        assert!(!v.synced(pack(2, 5)) && !v.synced(pack(3, 0)) && !v.synced(pack(4, 3)));
+        for epoch in 5..5 + MARKS as u32 {
+            v.mark(epoch, 1);
+        }
+        assert_eq!(v.marks.len(), MARKS);
+        assert!(v.synced(pack(2, 5)) && !v.synced(pack(5, 1)));
     }
 }

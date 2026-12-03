@@ -20,9 +20,9 @@ use lab_facade::{
 use std::fs;
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const HEAD: &str = "head";
 const PACKS: &str = "p/";
@@ -252,10 +252,7 @@ impl BlobStore for OnWorld {
 
     fn barrier(&self, _: Epoch) -> Result<()> {
         self.call("call.blob_barrier");
-        match self.durable(Space::Blob) {
-            true => Ok(()),
-            false => self.blobs()?.sync(),
-        }
+        self.blobs()?.sync()
     }
 }
 
@@ -273,10 +270,7 @@ impl RefStore for OnWorld {
 
     fn barrier(&self, _: Epoch) -> Result<()> {
         self.call("call.ref_barrier");
-        match self.durable(Space::Ref) {
-            true => Ok(()),
-            false => self.ref_space()?.sync(),
-        }
+        self.ref_space()?.sync()
     }
 }
 

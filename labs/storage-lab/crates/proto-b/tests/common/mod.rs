@@ -122,6 +122,13 @@ pub struct Dir {
     _dirs: Arc<Dirs>,
 }
 
+impl Dir {
+    /// The path of a directory that goes with the top one.
+    pub fn keep(self) -> PathBuf {
+        self.path.clone()
+    }
+}
+
 impl Drop for Dir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
@@ -177,5 +184,44 @@ impl World for DirWorld {
     }
     fn crash(&self) {
         self.under.crash();
+    }
+}
+
+/// The same world, and it has no directory either.
+pub struct NoPlace(pub Arc<dyn World>);
+
+impl World for NoPlace {
+    fn location(&self) -> Location {
+        Location::Memory
+    }
+    fn crash_model(&self, s: Space) -> CrashModel {
+        self.0.crash_model(s)
+    }
+    fn blobs(&self) -> Option<&dyn BlobSpace> {
+        self.0.blobs()
+    }
+    fn refs(&self) -> Option<&dyn RefSpace> {
+        self.0.refs()
+    }
+    fn log(&self) -> Option<&dyn LogSpace> {
+        self.0.log()
+    }
+    fn local(&self) -> Option<&dyn LocalSpace> {
+        None
+    }
+    fn device(&self) -> Option<&dyn Device> {
+        self.0.device()
+    }
+    fn kv(&self) -> Option<&dyn KvSpace> {
+        self.0.kv()
+    }
+    fn faults(&self) -> Option<&dyn Faults> {
+        self.0.faults()
+    }
+    fn meter(&self) -> &Meter {
+        self.0.meter()
+    }
+    fn crash(&self) {
+        self.0.crash();
     }
 }

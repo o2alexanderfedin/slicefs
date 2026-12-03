@@ -306,7 +306,7 @@ impl Store {
             let before = self.doomed.lock().unwrap().clone();
             self.doomed.lock().unwrap().extend(old.iter());
             let mut new = h.value.clone();
-            new.mark = new.mark.max(mark);
+            new.mark(self.epoch.0 as u32, mark);
             if let Err(e) = self.swap_head(&mut h, new) {
                 // The names must not stay in the list: with no durable head,
                 // the blobs may not go.

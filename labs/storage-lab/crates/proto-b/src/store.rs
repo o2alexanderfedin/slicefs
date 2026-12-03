@@ -313,8 +313,6 @@ pub struct Store {
     log_sync: Mutex<()>,
     /// The name of the log of this host.
     log_id: [u8; 16],
-    /// The durable mark at the open.
-    base: (u32, u32),
     /// Packs that are doomed and whose blobs can still be there.
     pub doomed: Mutex<Vec<BlobId>>,
     pub gate: Gate,
@@ -379,7 +377,6 @@ impl Store {
             log: Mutex::new(None),
             log_sync: Mutex::new(()),
             log_id: me,
-            base: (0, 0),
             doomed: Mutex::default(),
             gate: Gate::default(),
             broken: AtomicBool::new(false),
@@ -407,7 +404,6 @@ impl Store {
         self.log_name()?;
         self.take_epoch()?;
         let mut value = self.head.get_mut().unwrap().value.clone();
-        self.base = value.mark;
         *self.doomed.get_mut().unwrap() = value.doomed.clone();
         self.s.scratch.start(self.epoch)?;
         let moved = self.start_log(&value)?;
@@ -486,7 +482,7 @@ impl Store {
                 }
                 match pack::table(&*self.s.blobs, id, len) {
                     Ok(Found::Missing) => {}
-                    Ok(Found::Cut) if (id.epoch, id.seq) >= v.mark => cut.push(id),
+                    Ok(Found::Cut) if !v.synced(id) => cut.push(id),
                     Ok(Found::Table(t)) => {
                         new = true;
                         self.add_pack(id, len, t, v, adopt)?;
@@ -520,8 +516,8 @@ impl Store {
     ) -> Result<()> {
         let mut core = self.core();
         core.index.room()?;
-        let old = (id.epoch, id.seq) < self.base && !v.suspect.contains(&id);
-        let suspect = self.writer && !old && !self.s.blobs.info().durable_on_return;
+        let safe = v.synced(id) || self.s.blobs.info().durable_on_return;
+        let suspect = self.writer && !safe;
         if suspect {
             core.suspect.insert(id);
         }
@@ -722,7 +718,6 @@ impl Store {
     fn swap_raw(&self, h: &mut HeadCache, mut new: HeadValue) -> Result<()> {
         self.not_broken("head")?;
         new.doomed = self.doomed.lock().unwrap().clone();
-        new.suspect = self.core().suspect.iter().copied().collect();
         let was = std::mem::take(&mut h.dirty);
         if let Err(e) = self.cas_head(h, &new.encode()) {
             h.dirty = was;
@@ -764,8 +759,11 @@ impl Store {
                 // Nothing changed.
                 Ok(now) if now.as_ref().map(|n| &n.1) == h.ver.as_ref() => {}
                 Ok(_) => {
+                    // With a lost answer, the value can have been there.
                     h.known = false;
-                    return Err(err(ErrorKind::CasConflict, op, "the head changed"));
+                    return Err(
+                        lost.unwrap_or_else(|| err(ErrorKind::CasConflict, op, "the head changed"))
+                    );
                 }
                 Err(e) => {
                     h.known = false;
@@ -960,7 +958,7 @@ impl Store {
         let mark = self.barrier()?;
         let mut new = h.value.clone();
         new.commits += 1;
-        new.mark = new.mark.max(mark);
+        new.mark(self.epoch.0 as u32, mark);
         new.cover(&self.log_id, covered, self.epoch.0);
         new.head = Some(head.clone());
         self.swap_head(&mut h, new)?;
@@ -1024,7 +1022,7 @@ impl Store {
     }
 
     /// Gives the mark: each pack of this session below it is stored.
-    fn seal_locked(&self, changed: &mut bool, all: bool) -> Result<(u32, u32)> {
+    fn seal_locked(&self, changed: &mut bool, all: bool) -> Result<u32> {
         self.not_broken("seal")?;
         let (ids, mark) = {
             let core = self.core();
@@ -1043,7 +1041,7 @@ impl Store {
             core.bufs.remove(&id);
             core.packs.insert(id, data.len() as u64);
         }
-        Ok((self.epoch.0 as u32, mark))
+        Ok(mark)
     }
 
     /// Puts a pack. Only this session uses the key, so a pack that is there is
@@ -1077,7 +1075,7 @@ impl Store {
     }
 
     /// Every object so far is durable after this. Gives the durable mark.
-    pub fn barrier(&self) -> Result<(u32, u32)> {
+    pub fn barrier(&self) -> Result<u32> {
         let mut changed = self.seal.lock().unwrap();
         let mark = self.seal_locked(&mut changed, true)?;
         if *changed {
