@@ -339,18 +339,19 @@ fn a_writer_beside_a_gc_loses_nothing() {
     let stop = AtomicBool::new(false);
     std::thread::scope(|sc| {
         let h = sc.spawn(|| {
-            let mut seen = Vec::new();
             let mut i = 0;
-            while !stop.load(Ordering::SeqCst) {
+            // The first round always runs, also on a busy host.
+            loop {
                 let t = s.gc_begin().unwrap();
                 // Put (new or a dedup hit) after the begin, then finish.
                 let ids = put(&*s, i % 50..i % 50 + 10);
                 s.gc_finish(t, Exec::Auto).unwrap();
                 assert!(exists(&*s, &ids).iter().all(|e| *e));
-                seen.push(i);
                 i += 1;
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
             }
-            seen.len()
         });
         // This writer knows nothing of the GC: an object that it put can go
         // later, but a get gives the right bytes or nothing.
@@ -362,7 +363,7 @@ fn a_writer_beside_a_gc_loses_nothing() {
             }
         }
         stop.store(true, Ordering::SeqCst);
-        assert!(h.join().unwrap() > 0);
+        h.join().unwrap();
     });
 }
 

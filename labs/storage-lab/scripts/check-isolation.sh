@@ -13,6 +13,7 @@
 # (e) the coverage run tests with --workspace and names no manifest path
 # --self-test proves that each check can fail, with changed copies.
 set -euo pipefail
+PATH="$HOME/.cargo/bin:$PATH"
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd -P)
 LAB=labs/storage-lab
