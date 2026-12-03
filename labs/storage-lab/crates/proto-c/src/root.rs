@@ -302,7 +302,11 @@ pub fn publish(
     let passed = std::cell::Cell::new(false);
     let other = |now: Option<(Vec<u8>, Version)>, unsure: bool| {
         if let (Some((v, version)), true) = (now, unsure) {
-            let by = HeadValue::from_bytes(&v)?.by;
+            let now = HeadValue::from_bytes(&v);
+            // The swap can have worked.
+            let by = now
+                .map_err(|e| StoreError::with(ErrorKind::Ambiguous, "root.swap", e))?
+                .by;
             if by == new.by {
                 passed.set(true);
                 return Ok(version);
@@ -404,11 +408,21 @@ impl Doomed {
         let list: Vec<(u64, u64)> = packs.iter().map(|p| (p.num, p.len)).collect();
         pairs(&list, &mut v);
         proven.write(&mut v);
-        // Only a newer Writer swaps it beside this one.
-        let other = |_, _| err(ErrorKind::CasConflict, "epoch");
+        // A newer Writer swaps it beside this one. Or an earlier request of
+        // this session came late: then the value is read again.
+        let late = std::cell::Cell::new(false);
+        let other = |now: Option<(Vec<u8>, Version)>, _| {
+            let epoch = now.and_then(|(v, _)| Some(u64_at(open(&v, DOOM_MAGIC, 8).ok()?, 0)));
+            late.set(epoch == Some(ep.0));
+            err(ErrorKind::CasConflict, "epoch")
+        };
         let expected = self.version.as_ref();
         let new = swap(roots, RootKey::Doomed, expected, &seal(v), &other);
-        self.unsure = matches!(&new, Err(e) if e.kind == ErrorKind::Ambiguous);
+        let late = late.get();
+        self.unsure = late || matches!(&new, Err(e) if e.kind == ErrorKind::Ambiguous);
+        if late {
+            return err(ErrorKind::Transient, "root.swap");
+        }
         let new = new?;
         self.epoch = ep.0;
         self.version = Some(new);
@@ -472,6 +486,33 @@ mod tests {
             assert!(HeadValue::from_bytes(&bad).is_err());
             assert!(HeadValue::from_bytes(&good[..i]).is_err());
         }
+    }
+
+    /// A late request of this session is no newer Writer.
+    #[test]
+    fn a_late_list_does_not_stop_the_next_one() {
+        use lab_facade::{CrashModel, World, WorldSpec};
+        let spec = WorldSpec {
+            model: CrashModel::AckDurable,
+            payload_on_disk: false,
+            seed: 1,
+        };
+        let world: std::sync::Arc<dyn World> = lab_world::FaultWorld::new(spec, None, None);
+        let low = crate::lower::Spaces::new(&world).unwrap();
+        let mut d = take_doomed(&low, Epoch(3)).unwrap();
+        let pack = |num| vec![PackId { num, len: 9 }];
+        let mut late = Doomed::load(&low).unwrap();
+        let none = Ranges::default;
+        late.publish(&low, Epoch(3), pack(1), none()).unwrap();
+        let e = d.publish(&low, Epoch(3), pack(2), none()).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Transient);
+        d.refresh(&low, Epoch(3)).unwrap();
+        assert_eq!(d.packs, pack(1));
+        d.publish(&low, Epoch(3), pack(2), none()).unwrap();
+        // A newer Writer is a conflict.
+        take_doomed(&low, Epoch(4)).unwrap();
+        let e = d.publish(&low, Epoch(3), pack(5), none()).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::CasConflict);
     }
 
     #[test]

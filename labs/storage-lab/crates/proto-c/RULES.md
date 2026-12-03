@@ -34,6 +34,7 @@ conformance suite.
 | packs | blob space | yes |
 | head, epoch, covered position of each log, proven packs | ref `head` | yes |
 | packs that a GC removes, proven packs | ref `doomed` | yes |
+| note of a failed sync of blobs or refs | ref `lost` | no, a new session looks only for a change |
 | write log | log space, this host only | yes |
 | index runs (`run-*`) | local space or temporary files | no, made again at each open |
 | live set of a GC (`live-*`) | local space or temporary files | no, the GC ends with the process |

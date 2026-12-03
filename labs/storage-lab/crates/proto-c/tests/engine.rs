@@ -233,6 +233,112 @@ fn a_pack_that_the_list_of_an_open_left_out_comes_back() {
     }
 }
 
+fn fault(space: Space, op: &'static str, fault: Fault) -> FaultRule {
+    FaultRule {
+        space,
+        op,
+        fault,
+        skip: 0,
+        times: 1,
+    }
+}
+
+/// A Reader has no `gc_begin`. It lists again when it misses an object.
+#[test]
+fn a_reader_finds_what_its_first_list_left_out() {
+    for model in BOTH {
+        let w = world(*model);
+        let f = w.faults().unwrap();
+        let s = writer(&w, small());
+        let live = objects(1, 40, 300);
+        put(&*s, &live);
+        s.commit(None, &head(1)).expect("commit");
+        // The first miss reads all tables again, and that list is short too.
+        let rule = FaultRule {
+            times: 2,
+            ..fault(Space::Blob, "list", Fault::ListSkips)
+        };
+        let rule = f.inject(rule).unwrap();
+        let c = ProtoC { tuning: small() };
+        let r = c.open(&w, OpenMode::Reader).expect("open as Reader");
+        assert_eq!(f.fired(rule), 1);
+        assert_eq!(count(&*r, &live), live.len());
+        assert_eq!(f.fired(rule), 2);
+    }
+}
+
+/// A failed sync can have lost a pack. When an object of it does not read, an
+/// open cannot copy it. A put of the object stores it again.
+#[test]
+fn a_put_does_not_count_on_a_pack_that_was_not_copied() {
+    let w = world(CrashModel::DirtyWindow);
+    let f = w.faults().unwrap();
+    let all = objects(1, 5, 300);
+    let s = writer(&w, small());
+    put(&*s, &all);
+    f.inject(fault(Space::Blob, "sync", Fault::SyncFails))
+        .unwrap();
+    s.barrier().expect_err("the sync fails");
+    drop(s);
+    let names = f.names(Space::Blob);
+    f.damage(Space::Blob, &names[0], 0).unwrap();
+    let s = writer(&w, small());
+    put(&*s, &all);
+    s.commit(None, &head(1)).expect("commit");
+    drop(s);
+    w.crash();
+    assert_eq!(count(&*writer(&w, small()), &all), all.len());
+}
+
+/// An open copies a pack that nobody knows to be durable one time only.
+#[test]
+fn opens_with_no_commit_make_no_more_copies() {
+    let w = world(CrashModel::DirtyWindow);
+    let all = objects(1, 40, 300);
+    let s = writer(&w, small());
+    for part in all.chunks(5) {
+        put(&*s, part);
+    }
+    drop(s);
+    let packs = |_| {
+        let s = writer(&w, small());
+        assert!(count(&*s, &all) > 0);
+        let names = w.faults().unwrap().names(Space::Blob);
+        names.len()
+    };
+    let counts: Vec<usize> = (0..5).map(packs).collect();
+    assert!(counts[1..].iter().all(|n| *n == counts[0]), "{counts:?}");
+}
+
+/// A crash can take an epoch back. A pack with its number can be there.
+#[test]
+fn an_epoch_of_a_pack_is_not_used_again() {
+    for model in BOTH {
+        let w = world(*model);
+        let name = "pack/0000000500000000-64";
+        let always = lab_facade::PutCond::Always;
+        w.blobs().unwrap().put(name, &[7; 100], always).unwrap();
+        assert!(writer(&w, small()).epoch().0 > 5);
+    }
+}
+
+/// After a lost answer a head that does not read says nothing.
+#[test]
+fn a_commit_with_a_lost_answer_is_never_corrupt() {
+    for model in BOTH {
+        let w = world(*model);
+        let f = w.faults().unwrap();
+        let s = writer(&w, small());
+        let v = s.commit(None, &head(1)).expect("commit");
+        f.inject(fault(Space::Ref, "cas", Fault::LostResponse))
+            .unwrap();
+        f.inject(fault(Space::Ref, "get", Fault::CorruptRead))
+            .unwrap();
+        let e = s.commit(Some(&v), &head(2)).expect_err("a lost answer");
+        assert_eq!(e.kind, ErrorKind::Ambiguous);
+    }
+}
+
 /// The objects of a put that runs at `gc_begin` survive, also when they are
 /// not in the live set. `gc_begin` does not wait for the put.
 #[test]

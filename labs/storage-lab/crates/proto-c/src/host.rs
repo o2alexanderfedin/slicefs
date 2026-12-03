@@ -18,7 +18,8 @@
 use crate::engine::{EngineInfo, GcId, GcPace, Level, ObjectEngine, Put, Sink};
 use crate::gc::GcState;
 use crate::index::{self, Builder, Merge, Run, Runs};
-use crate::lower::{Journal, PackId, Packs, Roots, Scratch};
+use crate::log::Log;
+use crate::lower::{PackId, Packs, Roots, Scratch};
 use crate::offload::Offload;
 use crate::pack::{self, ENTRY, Loc, OpenPack, SealedPack, check, compress, corrupt};
 use crate::pins::{self, Layers};
@@ -115,6 +116,9 @@ pub struct State {
     pub written: Vec<u64>,
     /// The packs that are durable for sure.
     pub proven: Ranges,
+    /// Packs that read, but that a failed sync can have lost. Their objects
+    /// are no hits for a put, and each barrier tries to copy them.
+    pub suspect: BTreeSet<u64>,
     /// Packs that do not read, and their lengths.
     pub damaged: BTreeMap<u64, (PackId, u64)>,
     /// What a Reader read the tables for.
@@ -148,6 +152,11 @@ impl State {
             self.open.num = self.new_pack();
         }
         self.open.num
+    }
+
+    /// The place of an object that a put may count on.
+    fn sure(&self, l: &Loc) -> bool {
+        !self.suspect.contains(&l.pack)
     }
 
     /// The packs of puts that no commit covers.
@@ -223,6 +232,9 @@ impl Drop for Stream<'_> {
     }
 }
 
+/// The store can change each time that a call looks for an object.
+const LOOKS: usize = 16;
+
 /// The lower layer of an engine.
 pub struct Lower {
     pub packs: Arc<dyn Packs>,
@@ -285,6 +297,7 @@ impl HostEngine {
                 cut_pack: None,
                 written: Vec::new(),
                 proven: Ranges::default(),
+                suspect: BTreeSet::new(),
                 damaged: BTreeMap::new(),
                 seen: (None, None),
             }),
@@ -308,8 +321,15 @@ impl HostEngine {
         }
         e.load(&gone, proven, (None, None))?;
         if !reader {
-            let all: Vec<PackMeta> = e.state().packs.values().copied().collect();
-            e.renew(all)?;
+            let before = e.proven();
+            e.renew()?;
+            let after = e.proven();
+            if after != before && !e.packs.durable_on_return() {
+                // So the next open makes no copies of them again.
+                let mut doomed = e.doomed.lock().unwrap();
+                doomed.publish(&*e.roots, ep, gone, after)?;
+                e.root_barrier()?;
+            }
         }
         Ok(e)
     }
@@ -334,6 +354,10 @@ impl HostEngine {
             st.mem = new.mem;
             st.packs = new.packs;
             st.damaged = new.damaged;
+            if !self.reader && !self.packs.durable_on_return() {
+                let unproven = st.packs.keys().filter(|n| !proven.has(**n));
+                st.suspect = unproven.copied().collect();
+            }
             st.proven = proven;
             st.seen = seen;
             st.generation += 1;
@@ -347,14 +371,26 @@ impl HostEngine {
     fn read_packs(&self, gone: &HashSet<PackId>, proven: &Ranges) -> Result<(Loaded, bool)> {
         let mut found: BTreeMap<u64, (PackId, u64)> = BTreeMap::new();
         self.packs.each(&mut |id, len| {
-            if !gone.contains(&id) {
-                found.insert(id.num, (id, len));
+            if gone.contains(&id) {
+                return Ok(());
             }
-            Ok(())
+            if !self.reader && id.num >> 32 >= self.ep.0 {
+                // A newer Writer is there. Or a crash took this epoch back,
+                // and an older session had it.
+                return err(ErrorKind::CasConflict, "epoch");
+            }
+            match found.insert(id.num, (id, len)) {
+                Some((old, _)) if old != id => Err(corrupt("two packs have one number")),
+                _ => Ok(()),
+            }
         })?;
+        // A later pack wins. So a copy that is not proven wins over no proven
+        // one, and losing it loses nothing.
+        let mut found: Vec<(PackId, u64)> = found.into_values().collect();
+        found.sort_by_key(|(id, _)| (proven.has(id.num), id.num));
         let mut new = Loaded::default();
         let mut vanished = false;
-        for (id, len) in found.into_values() {
+        for (id, len) in found {
             if is_cut(id, len) {
                 // A cut write, and no barrier with Ok came after it. But a
                 // proven pack was whole.
@@ -383,7 +419,8 @@ impl HostEngine {
         Ok((new, vanished))
     }
 
-    /// Takes a pack in. Entries that are there already win.
+    /// Takes a pack in. Entries that are there already win, but for the ones
+    /// in a suspect pack.
     pub fn adopt(&self, id: PackId, len: u64) -> Result<PackMeta> {
         let entries = read_table(&*self.packs, id, len)?;
         let pack = meta(id, len, &entries);
@@ -396,56 +433,122 @@ impl HostEngine {
                 if st.generation != generation {
                     continue;
                 }
-                st.packs.insert(id.num, pack);
+                self.add_pack(&mut st, pack);
+                let sure = st.sure(&Loc {
+                    pack: id.num,
+                    ..part[0].1
+                });
                 for ((id, l), there) in part.iter().zip(found) {
-                    if there.is_none() {
-                        st.mem.entry(*id).or_insert(*l);
+                    let there = st.mem.get(id).copied().or(there);
+                    if there.is_none_or(|t| sure && !st.sure(&t)) {
+                        st.mem.insert(*id, *l);
                     }
                 }
                 break;
             }
         }
         // A pack with no object.
-        self.state().packs.insert(id.num, pack);
+        self.add_pack(&mut self.state(), pack);
         Ok(pack)
     }
 
-    /// Copies the objects of packs that are not proven to be durable.
-    pub fn renew(&self, packs: Vec<PackMeta>) -> Result<()> {
+    /// Nobody trusts a pack that is not proven to be durable.
+    fn add_pack(&self, st: &mut State, pack: PackMeta) {
+        let n = pack.id.num;
+        st.packs.insert(n, pack);
         if self.packs.durable_on_return() {
-            // A pack that is there is durable.
-            let mut st = self.state();
-            packs.iter().for_each(|p| st.proven.add(p.id.num));
-            return Ok(());
+            st.proven.add(n);
+        } else if !self.reader && !st.proven.has(n) {
+            st.suspect.insert(n);
         }
-        let unproven: Vec<PackMeta> = {
-            let st = self.state();
-            let old = packs.into_iter().filter(|p| !st.proven.has(p.id.num));
-            old.collect()
-        };
-        self.compact(&unproven, &mut Vec::new(), &mut 0)
     }
 
-    /// Tries the damaged packs again. True: one of them reads now.
-    pub fn heal(&self) -> Result<bool> {
+    /// Copies the objects of the suspect packs. A pack that does not read as
+    /// a whole stays suspect.
+    pub fn renew(&self) -> Result<()> {
+        let suspect: Vec<PackMeta> = {
+            let mut st = self.state();
+            let st = &mut *st;
+            if self.packs.durable_on_return() {
+                // A pack that is there is durable.
+                st.packs.keys().for_each(|n| st.proven.add(*n));
+            }
+            let packs = &st.packs;
+            st.suspect
+                .iter()
+                .filter_map(|n| packs.get(n).copied())
+                .collect()
+        };
+        if suspect.is_empty() {
+            return Ok(());
+        }
+        let mut whole = Vec::new();
+        self.compact(&suspect, &mut whole, &mut 0)?;
+        let mut st = self.state();
+        whole.iter().for_each(|p| {
+            st.suspect.remove(&p.num);
+        });
+        Ok(())
+    }
+
+    /// Tries the damaged packs again. True: one of them reads now. No GC
+    /// runs meanwhile.
+    pub fn heal(&self, _gc: &Doomed) -> Result<bool> {
         let damaged: Vec<(PackId, u64)> = self.state().damaged.values().copied().collect();
-        let mut healed = Vec::new();
+        let mut healed = false;
         for (id, len) in damaged {
             if is_cut(id, len) {
                 continue;
             }
             match self.adopt(id, len) {
-                Ok(p) => {
+                Ok(_) => {
                     self.state().damaged.remove(&id.num);
-                    healed.push(p);
+                    healed = true;
                 }
                 Err(e) if matches!(e.kind, ErrorKind::Corrupt | ErrorKind::NotFound) => {}
                 Err(e) => return Err(e),
             }
         }
-        let any = !healed.is_empty();
-        if !self.reader {
-            self.renew(healed)?;
+        if healed {
+            self.renew()?;
+        }
+        Ok(healed)
+    }
+
+    /// The same beside calls. While a GC looks at the packs, no pack comes
+    /// back. Then the caller tries again later.
+    fn heal_now(&self) -> Result<bool> {
+        if self.reader {
+            // It has no GC. Another thread may try the packs now.
+            return self.heal(&self.doomed.lock().unwrap());
+        }
+        match self.doomed.try_lock() {
+            Ok(gc) => self.heal(&gc),
+            Err(_) => err(ErrorKind::Transient, "heal"),
+        }
+    }
+
+    /// Takes in the packs that the list of a Reader left out.
+    fn late_packs(&self, doomed: &[PackId]) -> Result<bool> {
+        let mut new = Vec::new();
+        self.packs.each(&mut |id, len| {
+            let st = self.state();
+            let known = st.packs.contains_key(&id.num) || st.damaged.contains_key(&id.num);
+            if !known && !doomed.contains(&id) && !is_cut(id, len) {
+                new.push((id, len));
+            }
+            Ok(())
+        })?;
+        let mut any = false;
+        for (id, len) in new {
+            match self.adopt(id, len) {
+                Ok(_) => any = true,
+                Err(e) if e.kind == ErrorKind::NotFound => {}
+                Err(e) if e.kind == ErrorKind::Corrupt => {
+                    self.state().damaged.insert(id.num, (id, len));
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(any)
     }
@@ -465,17 +568,24 @@ impl HostEngine {
             let doomed = Doomed::load(&*self.roots)?;
             let (head, version) = head.map_or((HeadValue::default(), None), |(h, v)| (h, Some(v)));
             let seen = (version, doomed.version.clone());
-            if self.state().seen != seen {
+            let stale = {
+                let st = self.state();
+                // Late packs filled the map, so it goes to a file.
+                st.seen != seen || st.mem.len() > self.t.index_in_ram
+            };
+            if stale {
                 let mut proven = head.proven;
                 proven.join(&doomed.proven);
                 self.load(&doomed.packs, proven, seen)?;
                 again = true;
+            } else {
+                again = self.late_packs(&doomed.packs)?;
             }
         } else {
             root::check(&*self.roots, self.ep)?;
         }
         if !self.state().damaged.is_empty() {
-            again |= self.heal()?;
+            again |= self.heal_now()?;
             if !again {
                 return Err(corrupt("a pack is damaged"));
             }
@@ -485,12 +595,13 @@ impl HostEngine {
 
     /// Like `find`, but `None` is certain.
     fn find_sure(&self, ids: &[ObjId]) -> Result<Vec<Option<Loc>>> {
-        loop {
+        for _ in 0..LOOKS {
             let (found, generation) = self.find(ids)?;
             if found.iter().all(Option::is_some) || !self.absent(generation)? {
                 return Ok(found);
             }
         }
+        err(ErrorKind::Transient, "find")
     }
 
     /// Fails after a failed sync.
@@ -538,10 +649,10 @@ impl HostEngine {
     }
 
     /// After Ok each log record before is durable.
-    pub fn log_sync(&self, journal: &dyn Journal) -> Result<()> {
+    pub fn log_sync(&self, log: &Log) -> Result<()> {
         let _turn = self.log_turn.lock().unwrap();
         self.alive()?;
-        self.synced(journal.sync())
+        self.synced(log.sync())
     }
 
     /// The packs that are durable for sure.
@@ -655,6 +766,14 @@ impl HostEngine {
         Ok((out, generation))
     }
 
+    /// A put stores again what is in a suspect pack.
+    fn distrust(&self, found: &mut [Option<Loc>]) {
+        let st = self.state();
+        for l in found {
+            *l = l.filter(|l| st.sure(l));
+        }
+    }
+
     /// The length of an object, which this pins.
     pub fn look(&self, id: &ObjId) -> Result<Option<u64>> {
         let _call = self.pin(&[*id], false)?;
@@ -746,6 +865,19 @@ impl HostEngine {
     /// check.
     pub fn flush(&self) -> Result<()> {
         self.alive()?;
+        if !self.state().suspect.is_empty() {
+            let gc = self.doomed.lock().unwrap();
+            return self.flush_in(&gc);
+        }
+        self.seal()?;
+        self.blob_barrier()
+    }
+
+    /// The same, when the caller has the lock of the GC. A GC must not look
+    /// at the packs while copies come in beside it.
+    pub fn flush_in(&self, _gc: &Doomed) -> Result<()> {
+        self.alive()?;
+        self.renew()?;
         self.seal()?;
         self.blob_barrier()
     }
@@ -754,7 +886,12 @@ impl HostEngine {
     /// such object. Too few bytes: the pack does not have them.
     fn read_each(&self, ids: &[ObjId], f: &mut Stored<'_>) -> Result<()> {
         let mut todo: Vec<(usize, Option<Loc>)> = (0..ids.len()).map(|i| (i, None)).collect();
+        let mut looks = 0;
         while !todo.is_empty() {
+            looks += 1;
+            if looks > LOOKS {
+                return err(ErrorKind::Transient, "get");
+            }
             let asked: Vec<ObjId> = todo.iter().map(|(i, _)| ids[*i]).collect();
             let (found, generation) = self.find(&asked)?;
             let mut staged: Vec<(usize, Loc, Vec<u8>)> = Vec::new();
@@ -947,7 +1084,8 @@ impl ObjectEngine for HostEngine {
         let mut call = self.pin(&hashed, true)?;
         self.check(ep)?;
         self.roll()?;
-        let (found, mut generation) = self.find(&hashed)?;
+        let (mut found, mut generation) = self.find(&hashed)?;
+        self.distrust(&mut found);
         let mut missing: Vec<(usize, Option<Vec<u8>>)> = Vec::new();
         let mut seen = HashSet::new();
         for (i, l) in found.iter().enumerate() {
@@ -966,7 +1104,8 @@ impl ObjectEngine for HostEngine {
                 // Another call stored one of them, and it is in a run now.
                 drop(st);
                 let asked: Vec<ObjId> = missing.iter().map(|(i, _)| hashed[*i]).collect();
-                let (now, g) = self.find(&asked)?;
+                let (mut now, g) = self.find(&asked)?;
+                self.distrust(&mut now);
                 generation = g;
                 let mut now = now.into_iter();
                 missing.retain(|(i, _)| {
@@ -980,7 +1119,7 @@ impl ObjectEngine for HostEngine {
                 continue;
             }
             missing.retain(|(i, _)| {
-                let there = st.mem.contains_key(&hashed[*i]);
+                let there = st.mem.get(&hashed[*i]).is_some_and(|l| st.sure(l));
                 if there {
                     out[*i] = Put::Dup;
                     call.hits.push(hashed[*i]);
@@ -1194,7 +1333,7 @@ impl ObjectEngine for HostEngine {
         let limit = limit.clamp(1, self.t.max_batch_items);
         // A damaged pack hides ids, so the list is not right.
         while !self.state().damaged.is_empty() {
-            if !self.heal()? {
+            if !self.heal_now()? {
                 return Err(corrupt("a pack is damaged"));
             }
         }
