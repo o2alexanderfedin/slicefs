@@ -15,10 +15,7 @@ use std::time::Duration;
 const EXE: &str = env!("CARGO_BIN_EXE_lab-matrix");
 
 /// The rows of the gate that are not Pass. None of them is a pass.
-const RECORDED: [&str; 2] = [
-    "proto-a | fault world | ambiguous_outcome | DirtyWindow | NotRun",
-    "proto-a | fault world | sweep_tolerance | DirtyWindow | NotRun",
-];
+const RECORDED: [&str; 1] = ["proto-a | fault world | sweep_tolerance | DirtyWindow | NotRun"];
 
 fn plan(place: Place, jobs: usize, limit_s: u64) -> Plan {
     Plan {
@@ -47,28 +44,28 @@ fn check(plan: &Plan, per_candidate: usize, recorded: &[&str]) {
     assert_eq!(got, recorded, "the rows that are not Pass");
 }
 
-/// 18 properties under both crash models and one under one.
+/// 26 properties under both crash models and two under one.
 #[test]
 fn fault_world() {
-    check(&plan(Place::Fault, 4, 240), 37, &RECORDED);
+    check(&plan(Place::Fault, 4, 240), 54, &RECORDED);
 }
 
 #[test]
 fn directory_with_no_syncs() {
-    check(&plan(Place::LocalNoSync, 4, 240), 12, &[]);
+    check(&plan(Place::LocalNoSync, 4, 240), 16, &[]);
 }
 
 #[test]
 #[ignore = "by hand: real syncs"]
 fn directory_with_real_syncs() {
-    check(&plan(Place::Local, 1, 300), 12, &[]);
+    check(&plan(Place::Local, 1, 300), 16, &[]);
 }
 
 /// It needs `S3_LANE_ENDPOINT`, and fails without it.
 #[test]
 #[ignore = "by hand: needs an S3 emulator"]
 fn s3_server() {
-    check(&plan(Place::S3, 1, 1800), 13, &[]);
+    check(&plan(Place::S3, 1, 1800), 18, &[]);
 }
 
 #[test]

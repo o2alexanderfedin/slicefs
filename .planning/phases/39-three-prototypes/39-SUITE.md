@@ -564,3 +564,10 @@ failure.
 
 - Conflict409 at Ref cas number 2, 1 times: step 5 gave CasConflict for Conflict409
   - cases: D/A
+
+## After the fix round: one change of `failed_sync`
+
+Under AckDurable a pair of calls that makes no sync does not count in
+`failed_sync`. Before, a design that rightly made no sync got NotRun, and B and
+C had added a sync only to get a Pass. Their added syncs are gone again. Under
+DirtyWindow nothing changed. The broken stubs still fail.

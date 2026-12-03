@@ -252,7 +252,10 @@ impl BlobStore for OnWorld {
 
     fn barrier(&self, _: Epoch) -> Result<()> {
         self.call("call.blob_barrier");
-        self.blobs()?.sync()
+        match self.durable(Space::Blob) {
+            true => Ok(()),
+            false => self.blobs()?.sync(),
+        }
     }
 }
 
@@ -270,7 +273,10 @@ impl RefStore for OnWorld {
 
     fn barrier(&self, _: Epoch) -> Result<()> {
         self.call("call.ref_barrier");
-        self.ref_space()?.sync()
+        match self.durable(Space::Ref) {
+            true => Ok(()),
+            false => self.ref_space()?.sync(),
+        }
     }
 }
 

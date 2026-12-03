@@ -8,14 +8,12 @@ use common::run;
 use lab_conformance::{Outcome, all};
 use lab_proto_a::Place;
 
-/// Local files have no wrong list and no upload, and a barrier on blobs that
-/// are durable at once makes no sync that can fail. So these properties do not
-/// run there. That is never a pass.
+/// Local files have no wrong list and no upload. So these properties do not run
+/// there. That is never a pass.
 fn cannot_run(name: &str, place: Place, model: &str) -> bool {
     let local = place == Place::Local || (place == Place::Auto && model == "DirtyWindow");
     match name {
         "sweep_tolerance" | "abandoned_uploads" => local,
-        "failed_sync" => !local && model == "AckDurable",
         _ => false,
     }
 }

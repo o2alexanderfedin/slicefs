@@ -371,7 +371,18 @@ fn two_thread_cases(lab: &Lab, model: CrashModel, cases: &mut Cases) -> Check {
     for pair in PAIRS {
         let name = format!("two threads, {:?} beside {:?}", pair.1, pair.0);
         let mut ran = 0;
-        let mut run = || -> Check<bool> {
+        let mut run = || -> Check<Option<bool>> {
+            // What is acknowledged is durable: a pair that makes no sync is
+            // right, and no sync of it can fail.
+            if model == CrashModel::AckDurable {
+                let mut syncs = 0;
+                for target in &targets {
+                    syncs += two_threads(lab, model, pair, *target, 0, u64::MAX)?.1;
+                }
+                if syncs == 0 {
+                    return Ok(None);
+                }
+            }
             for target in &targets {
                 // With no stop: the count of the calls.
                 let (_, _, calls) = two_threads(lab, model, pair, *target, 1000, u64::MAX)?;
@@ -388,9 +399,9 @@ fn two_thread_cases(lab: &Lab, model: CrashModel, cases: &mut Cases) -> Check {
                     }
                 }
             }
-            Ok(ran > 0)
+            Ok(Some(ran > 0))
         };
-        cases.add(&name, run());
+        cases.add_some(&name, run());
     }
     Ok(())
 }

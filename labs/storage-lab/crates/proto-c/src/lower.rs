@@ -301,6 +301,9 @@ impl Packs for Spaces {
     }
 
     fn barrier(&self) -> Result<()> {
+        if self.durable {
+            return Ok(());
+        }
         again(unchanged, || self.blobs().sync())
     }
 }
@@ -322,6 +325,9 @@ impl Roots for Spaces {
     }
 
     fn barrier(&self) -> Result<()> {
+        if self.durable {
+            return Ok(());
+        }
         again(unchanged, || self.refs().sync())
     }
 }
