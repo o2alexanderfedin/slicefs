@@ -83,6 +83,8 @@ pub struct BlobFiles {
     open: Mutex<HashMap<u64, Arc<Mutex<Open>>>>,
     /// The blobs need a sync to be durable (not so on S3).
     needs_sync: bool,
+    /// The part that goes out. There is one at a time.
+    part: Mutex<Vec<u8>>,
     broken: AtomicBool,
 }
 
@@ -122,6 +124,7 @@ impl BlobFiles {
             world,
             stage,
             open: Mutex::default(),
+            part: Mutex::default(),
             broken: AtomicBool::new(false),
         }
     }
@@ -207,14 +210,33 @@ impl BlobFiles {
     }
 
     /// Reads staged bytes, from the start of a block on.
-    fn staged(&self, num: u64, o: &Open, off: u64, len: u64) -> Result<Vec<u8>> {
-        for _ in 0..TRIES {
-            let d = read_one(&*self.stage, stage(num), off, len as u32)?;
-            if let Some(d) = d.filter(|d| o.good(off, d)) {
-                return Ok(d);
+    fn staged(&self, num: u64, o: &Open, off: u64, len: u64, out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
+        out.reserve(len as usize);
+        for at in (off..off + len).step_by(BLOCK) {
+            let req = ReadReq {
+                key: stage(num),
+                off: at,
+                len: (off + len - at).min(BLOCK as u64) as u32,
+            };
+            let mut good = false;
+            for _ in 0..TRIES {
+                self.stage.read_ranges(&[req], &mut |_, d| {
+                    if let Some(d) = d.filter(|d| o.good(at, d)) {
+                        good = true;
+                        out.extend_from_slice(d);
+                    }
+                    Ok(())
+                })?;
+                if good {
+                    break;
+                }
+            }
+            if !good {
+                return Err(StoreError::new(ErrorKind::Corrupt, "stage"));
             }
         }
-        Err(StoreError::new(ErrorKind::Corrupt, "stage"))
+        Ok(())
     }
 
     /// Sends one part of the staging file.
@@ -229,7 +251,8 @@ impl BlobFiles {
         if len == 0 {
             return Ok(());
         }
-        let data = self.staged(num, o, o.sent, len)?;
+        let mut data = self.part.lock().unwrap();
+        self.staged(num, o, o.sent, len, &mut data)?;
         let number = o.parts.len() as u32 + 1;
         let v = again_idempotent(|| self.blobs().upload_part(u, number, &data))?;
         o.parts.push((number, v));
@@ -270,7 +293,8 @@ impl BlobFiles {
             return Ok(());
         }
         if o.upload.is_none() && o.len <= ONE_PUT {
-            let data = self.staged(num, o, 0, o.len)?;
+            let mut data = Vec::new();
+            self.staged(num, o, 0, o.len, &mut data)?;
             self.create(&name(FileKey::new(Ns::Pack, num)), &data)?;
         } else {
             while o.sent < o.len {

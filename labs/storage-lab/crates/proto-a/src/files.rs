@@ -6,6 +6,7 @@
 //! an offset that the caller picks for a write.
 
 use lab_facade::{ErrorKind, Page, Result, StoreError};
+use std::cell::Cell;
 
 /// The namespaces.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -214,12 +215,38 @@ pub type ReadFile<'a> = dyn FnMut(FileKey, u64, &mut [u8]) -> Result<Option<usiz
 /// The most bytes of one read that serves more than one request.
 const JOIN: u64 = 1 << 20;
 
+thread_local! {
+    static SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+/// Runs `f` with a buffer that the thread uses again, so a large read does
+/// not need new memory each time.
+pub fn with_scratch<T>(f: impl FnOnce(&mut Vec<u8>) -> T) -> T {
+    let mut buf = SCRATCH.take();
+    buf.clear();
+    let out = f(&mut buf);
+    // What one thread keeps has a limit.
+    if buf.capacity() <= 2 * JOIN as usize {
+        SCRATCH.set(buf);
+    }
+    out
+}
+
 /// Serves a batch with few reads: requests that touch in the same file are
 /// one read.
 pub fn joined(reqs: &[ReadReq], read: &mut ReadFile<'_>, sink: &mut Sink<'_>) -> Result<()> {
     let mut order: Vec<usize> = (0..reqs.len()).collect();
     order.sort_by_key(|i| (reqs[*i].key, reqs[*i].off));
-    let mut buf = Vec::new();
+    with_scratch(|buf| joined_in(reqs, &order, buf, read, sink))
+}
+
+fn joined_in(
+    reqs: &[ReadReq],
+    order: &[usize],
+    buf: &mut Vec<u8>,
+    read: &mut ReadFile<'_>,
+    sink: &mut Sink<'_>,
+) -> Result<()> {
     let mut at = 0;
     while at < order.len() {
         let first = reqs[order[at]];
@@ -236,7 +263,7 @@ pub fn joined(reqs: &[ReadReq], read: &mut ReadFile<'_>, sink: &mut Sink<'_>) ->
         }
         buf.clear();
         buf.resize((end - first.off) as usize, 0);
-        let got = read(first.key, first.off, &mut buf)?;
+        let got = read(first.key, first.off, buf)?;
         for i in &order[at..to] {
             let r = reqs[*i];
             let from = (r.off - first.off) as usize;

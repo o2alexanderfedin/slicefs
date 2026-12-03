@@ -62,6 +62,8 @@ pub struct Store {
     pub gc_on: AtomicBool,
     /// Held for the time of a stream write; a GC starts when none runs.
     pub streams: RwLock<()>,
+    /// The records of the last put. It has at most one batch.
+    buffer: Mutex<Vec<u8>>,
 }
 
 /// A running call. Its objects survive a GC that starts beside it.
@@ -119,6 +121,7 @@ impl Store {
             gc: Mutex::default(),
             gc_on: AtomicBool::new(false),
             streams: RwLock::new(()),
+            buffer: Mutex::default(),
         };
         if writer {
             store.fs.clean()?;
@@ -451,7 +454,12 @@ impl Store {
             }
         }
         let found = self.find(Some(&call), &ids)?;
-        let mut data = Vec::new();
+        let want = ids.iter().zip(&found).filter(|(_, l)| l.is_none());
+        let want = want.map(|(id, _)| first[id].len() + pack::OVERHEAD);
+        // Puts of one size use the same memory again.
+        let mut data = std::mem::take(&mut *self.buffer.lock().unwrap());
+        data.clear();
+        data.reserve(want.sum());
         let mut new = Vec::new();
         for (id, _) in ids.iter().zip(&found).filter(|(_, l)| l.is_none()) {
             let d = first[id];
@@ -465,7 +473,9 @@ impl Store {
         if new.is_empty() {
             return Ok(());
         }
-        self.append(&new, &data)
+        let done = self.append(&new, &data);
+        *self.buffer.lock().unwrap() = data;
+        done
     }
 
     /// Reads objects. The sink gets each index once.

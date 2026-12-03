@@ -4,8 +4,10 @@
 //! check covers the length and the rest. So a frame that was cut, or that is
 //! not there, never looks like a whole one.
 
-use crate::files::{FileKey, FileStore, read_one};
+use crate::files::{FileKey, FileStore, ReadReq};
 use lab_facade::{ErrorKind, ObjId, Result, StoreError};
+use std::cell::RefCell;
+use zstd::bulk::Compressor;
 
 /// The most bytes of one object.
 pub const MAX_OBJECT: usize = 1 << 20;
@@ -92,48 +94,68 @@ pub fn scan(fs: &dyn FileStore, key: FileKey, f: &mut FrameSink<'_>) -> Result<(
     };
     let mut pos = 0;
     let mut want = WINDOW;
-    let mut bad: Vec<Vec<u8>> = Vec::new();
+    let mut bad: Vec<blake3::Hash> = Vec::new();
     while pos < len {
         let n = want.min(len - pos);
-        let Some(d) = read_one(fs, key, pos, n as u32)? else {
+        let (mut there, mut at, mut need) = (false, 0, 0);
+        fs.read_ranges(
+            &[ReadReq {
+                key,
+                off: pos,
+                len: n as u32,
+            }],
+            &mut |_, d| {
+                let Some(d) = d else {
+                    return Ok(());
+                };
+                there = true;
+                (at, need) = frames(d, pos, f)?;
+                let retry = need > n && pos + need <= len && bad.is_empty();
+                if at == 0 && !retry {
+                    bad.push(blake3::hash(d));
+                }
+                Ok(())
+            },
+        )?;
+        if !there {
             // The file was removed or cut.
             return Ok(());
-        };
-        let mut at = 0;
-        let mut need = 0;
-        while at < d.len() {
-            match parse(&d[at..]) {
-                Parsed::Frame(body) => {
-                    let whole = FRAME + body.len();
-                    f(pos + at as u64, whole as u32, body)?;
-                    at += whole;
-                }
-                Parsed::More(n) => {
-                    need = n as u64;
-                    break;
-                }
-                Parsed::Wrong => break,
-            }
         }
         if at > 0 {
             pos += at as u64;
             bad.clear();
             want = WINDOW.max(need);
-        } else if need > n && pos + need <= len && bad.is_empty() {
+        } else if bad.is_empty() {
             want = need;
-        } else {
+        } else if bad.len() == READS {
             // No whole frame here: a torn end, or a wrong read.
-            bad.push(d);
-            if bad.len() == READS {
-                if bad.windows(2).any(|w| w[0] != w[1]) {
-                    return Err(StoreError::new(ErrorKind::Corrupt, "scan"));
-                }
-                return Ok(());
+            if bad.windows(2).any(|w| w[0] != w[1]) {
+                return Err(StoreError::new(ErrorKind::Corrupt, "scan"));
             }
+            return Ok(());
+        } else {
             want = WINDOW.max(n);
         }
     }
     Ok(())
+}
+
+/// Gives the whole frames at the start of `d`, which is at `pos` of the file.
+/// Gives their bytes, and the bytes that the next one needs (0: it is wrong).
+fn frames(d: &[u8], pos: u64, f: &mut FrameSink<'_>) -> Result<(usize, u64)> {
+    let mut at = 0;
+    while at < d.len() {
+        match parse(&d[at..]) {
+            Parsed::Frame(body) => {
+                let whole = FRAME + body.len();
+                f(pos + at as u64, whole as u32, body)?;
+                at += whole;
+            }
+            Parsed::More(n) => return Ok((at, n as u64)),
+            Parsed::Wrong => return Ok((at, 0)),
+        }
+    }
+    Ok((at, 0))
 }
 
 const RAW: u8 = 0;
@@ -141,9 +163,18 @@ const ZSTD: u8 = 1;
 /// The zstd level.
 const LEVEL: i32 = 3;
 
+thread_local! {
+    /// A compressor needs much memory, so each thread uses its own again.
+    static ZIP: RefCell<Option<Compressor<'static>>> =
+        RefCell::new(Compressor::new(LEVEL).ok());
+}
+
+/// The most bytes that a record has more than its object.
+pub const OVERHEAD: usize = FRAME + OBJECT;
+
 /// Adds the record of an object to `out` and gives its length.
 pub fn object(id: &ObjId, data: &[u8], out: &mut Vec<u8>) -> u32 {
-    let small = zstd::bulk::compress(data, LEVEL).ok();
+    let small = ZIP.with_borrow_mut(|z| z.as_mut()?.compress(data).ok());
     let small = small.filter(|s| s.len() < data.len());
     let (flag, body) = match &small {
         Some(s) => (ZSTD, s.as_slice()),
