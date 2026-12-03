@@ -12,8 +12,8 @@
 //!
 //! - The store: packs, the head, the list of doomed packs.
 //! - This host, durable: the write log.
-//! - This host, can be lost: index runs, live sets of a GC, the owner of the
-//!   journal. Nothing syncs them.
+//! - This host, can be lost: index runs, live sets of a GC, pins. Nothing
+//!   syncs them. With no local space they are temporary files.
 //!
 //! [`Exec::Auto`](lab_facade::Exec) is the host.
 
@@ -21,9 +21,11 @@ pub mod engine;
 mod gc;
 mod host;
 mod index;
+mod log;
 pub mod lower;
 mod offload;
 mod pack;
+mod pins;
 mod root;
 mod session;
 

@@ -1,8 +1,9 @@
 //! The GC of the engine.
 //!
-//! 1. `begin` writes the open pack. Every later put is in a pack with a
-//!    higher number, and a sweep never looks at those. From now on each put
-//!    and each get notes its ids.
+//! 1. `begin` takes in the packs that only the list knows and writes the open
+//!    pack. Every later put is in a pack with a higher number, and a sweep
+//!    never looks at those. From now on each put and each get notes its ids.
+//!    The puts that no commit covers are noted already.
 //! 2. `feed` adds sorted live ids to a scratch file.
 //! 3. `finish` walks the index and the live ids together and makes a new
 //!    index of what survives. Then, under the lock, it adds the noted ids
@@ -13,17 +14,19 @@
 //! 5. The packs to remove are published in the root `Doomed`. A newer Writer
 //!    makes this fail. Only then they are removed.
 //!
-//! A list of packs is never trusted: a pack that only the list knows is
-//! taken into the index, and the next steps decide about its objects.
+//! A list of packs is never trusted: a GC removes only packs that the index
+//! knew at `begin`. A pack that does not read goes only when no live object
+//! is missing.
 
 use crate::engine::{GcId, GcPace};
-use crate::host::{HostEngine, PackMeta, builder};
+use crate::host::{HostEngine, PackMeta, builder, is_cut, read_table};
 use crate::index::{self, Merge, Run, new_file};
 use crate::lower::{PackId, PartWriter, Scratch};
-use crate::pack::{self, ID, Loc, check, corrupt, id_at, read_table, short_hash, u32_at};
+use crate::pack::{self, ID, Loc, check, corrupt, id_at, short_hash, u32_at};
+use crate::pins::Pins;
 use crate::root::err;
-use lab_facade::{Epoch, ErrorKind, GcReport, ObjId, Result};
-use std::collections::{HashMap, HashSet};
+use lab_facade::{Epoch, ErrorKind, GcReport, ObjId, Result, StoreError};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// The entries that are looked at together.
@@ -40,19 +43,20 @@ pub struct GcState {
     pub id: u64,
     /// The packs below this number are swept.
     bound: u64,
-    touched: HashSet<ObjId>,
-    /// The touched ids that a sweep did not look at yet.
-    fresh: Vec<ObjId>,
+    /// The packs of puts that no commit covers. They are not swept.
+    uncommitted: BTreeSet<u64>,
+    pub touched: Pins,
+    /// The ids that came in since the sweep looked at `touched`.
+    fresh: Option<Vec<ObjId>>,
     job: Arc<Mutex<Job>>,
 }
 
 impl GcState {
     /// Pins ids.
     pub fn touch(&mut self, ids: &[ObjId]) {
-        for id in ids {
-            if self.touched.insert(*id) {
-                self.fresh.push(*id);
-            }
+        self.touched.add(ids);
+        if let Some(fresh) = &mut self.fresh {
+            fresh.extend(ids);
         }
     }
 }
@@ -65,6 +69,8 @@ struct Job {
     len: u64,
     last: Option<ObjId>,
     report: GcReport,
+    /// Packs whose write was cut.
+    left: Vec<PackId>,
 }
 
 impl Drop for Job {
@@ -154,8 +160,45 @@ impl<'a> Live<'a> {
     }
 }
 
+/// Walks the live set and the pins together.
+struct Keep<'a> {
+    live: Live<'a>,
+    pins: Merge,
+    pin: Option<ObjId>,
+}
+
+impl<'a> Keep<'a> {
+    fn new(job: &'a Job, pins: &index::Runs) -> Result<Self> {
+        let mut k = Keep {
+            live: Live::new(job)?,
+            pins: Merge::new(pins, None)?,
+            pin: None,
+        };
+        k.pin = k.pins.next()?.map(|e| e.0);
+        Ok(k)
+    }
+
+    fn now(&self) -> Option<ObjId> {
+        self.live.now.into_iter().chain(self.pin).min()
+    }
+
+    /// Goes past `id`. True: it is in the live set.
+    fn pass(&mut self, id: ObjId) -> Result<bool> {
+        let live = self.live.now == Some(id);
+        while self.live.now == Some(id) {
+            self.live.step()?;
+        }
+        if self.pin == Some(id) {
+            self.pin = self.pins.next()?.map(|e| e.0);
+        }
+        Ok(live)
+    }
+}
+
 /// What a sweep found.
 struct Swept {
+    /// A live id is in no pack that reads.
+    missing: bool,
     base: Run,
     /// The live bytes of the swept packs.
     live: HashMap<u64, u64>,
@@ -241,7 +284,8 @@ impl<'a> Out<'a> {
             self.e.packs.finish(w)?;
         }
         self.parts = None;
-        self.e.synced(self.e.packs.barrier())?;
+        self.e.state().written.push(self.id.num);
+        self.e.blob_barrier()?;
         let meta = PackMeta {
             id: self.id,
             len: self.done,
@@ -270,6 +314,10 @@ impl Drop for Out<'_> {
 impl HostEngine {
     pub fn begin(&self, ep: Epoch) -> Result<GcId> {
         self.check(ep)?;
+        // A GC that ends now keeps its pins until then.
+        let doomed = self.doomed.lock().unwrap();
+        self.heal()?;
+        let left = self.take_in(&doomed.packs)?;
         self.seal()?;
         let job = Arc::new(Mutex::new(Job {
             scratch: self.scratch.clone(),
@@ -277,6 +325,7 @@ impl HostEngine {
             len: 0,
             last: None,
             report: GcReport::default(),
+            left,
         }));
         let mut st = self.state();
         let running: Vec<ObjId> = st.running().copied().collect();
@@ -284,10 +333,14 @@ impl HostEngine {
         let mut gc = GcState {
             id,
             bound: st.bound(),
-            touched: HashSet::new(),
-            fresh: Vec::new(),
+            uncommitted: st.uncommitted(),
+            touched: Pins::default(),
+            fresh: None,
             job,
         };
+        for l in &st.layers.all {
+            gc.touched.join(&l.pins);
+        }
         gc.touch(&running);
         st.next_gc += 1;
         let before = st.gc.replace(gc);
@@ -319,19 +372,36 @@ impl HostEngine {
         let mut job = job.lock().unwrap();
         // What an earlier try or an earlier session published.
         self.packs.remove(&doomed.packs)?;
-        let mut remove = self.look_at_list(bound, &doomed.packs)?;
-        let live = self.sweep(&mut job, bound, device)?;
+        let (live, missing) = self.sweep(&mut job, bound, device)?;
         let victims = self.victims(bound, &live, pace);
-        remove.extend(&victims.remove);
+        let mut remove = victims.remove;
+        if !missing {
+            remove.extend(&job.left);
+            remove.extend(self.state().damaged.values().map(|(id, _)| *id));
+        }
         self.compact(&victims.copy, &mut remove, &mut job.report.copied_bytes)?;
+        if !remove.is_empty() {
+            // A newer copy of an object can be in the open pack.
+            self.flush()?;
+        }
         for part in remove.chunks(DOOMED) {
-            doomed.publish(&*self.roots, ep, part.to_vec())?;
-            self.synced(self.roots.barrier())?;
+            doomed.publish(&*self.roots, ep, part.to_vec(), self.proven())?;
+            self.root_barrier()?;
             self.packs.remove(part)?;
             let mut st = self.state();
             for p in part {
                 st.packs.remove(&p.num);
+                st.damaged.remove(&p.num);
             }
+        }
+        {
+            let mut st = self.state();
+            let mut proven = std::mem::take(&mut st.proven);
+            proven.keep(|from, to| {
+                let pack = st.packs.range(from..to).next().is_some();
+                pack || st.damaged.range(from..to).next().is_some()
+            });
+            st.proven = proven;
         }
         let report = job.report;
         let mut st = self.state();
@@ -345,38 +415,62 @@ impl HostEngine {
         Ok(report)
     }
 
-    /// Looks for packs that the index does not know, and gives the ones whose
-    /// write was cut.
-    fn look_at_list(&self, bound: u64, doomed: &[PackId]) -> Result<Vec<PackId>> {
+    /// Takes in the packs of older epochs that the index does not know, and
+    /// gives the ones whose write was cut.
+    fn take_in(&self, doomed: &[PackId]) -> Result<Vec<PackId>> {
         let doomed: HashSet<&PackId> = doomed.iter().collect();
         let mut new: HashMap<PackId, u64> = HashMap::new();
         self.packs.each(&mut |id, len| {
-            let known = self.state().packs.contains_key(&id.num);
-            if id.num < bound && !known && !doomed.contains(&id) {
+            let st = self.state();
+            let known = st.packs.contains_key(&id.num) || st.damaged.contains_key(&id.num);
+            if id.num >> 32 < self.ep.0 && !known && !doomed.contains(&id) {
                 new.insert(id, len);
             }
             Ok(())
         })?;
         let mut cut = Vec::new();
+        let mut unproven = Vec::new();
         for (id, len) in new {
-            if id.len != 0 && id.len != len {
-                cut.push(id);
-                continue;
-            }
-            match self.adopt(id, len, false) {
-                // A bad table, or a pack that went away, changes nothing.
-                Err(e) if matches!(e.kind, ErrorKind::Corrupt | ErrorKind::NotFound) => {}
-                r => r?,
+            let damaged = match is_cut(id, len) {
+                true if !self.state().proven.has(id.num) => {
+                    cut.push(id);
+                    false
+                }
+                true => true,
+                false => match self.adopt(id, len) {
+                    Ok(p) => {
+                        unproven.push(p);
+                        false
+                    }
+                    Err(e) if e.kind == ErrorKind::Corrupt => true,
+                    Err(e) if e.kind == ErrorKind::NotFound => false,
+                    Err(e) => return Err(e),
+                },
+            };
+            if damaged {
+                self.state().damaged.insert(id.num, (id, len));
             }
         }
+        self.renew(unproven)?;
         cut.sort();
         Ok(cut)
     }
 
     /// Puts an index of the live and the pinned objects in place. Gives the
-    /// live bytes of the swept packs.
-    fn sweep(&self, job: &mut Job, bound: u64, device: bool) -> Result<HashMap<u64, u64>> {
+    /// live bytes of the swept packs, and if a live object is missing.
+    fn sweep(&self, job: &mut Job, bound: u64, device: bool) -> Result<(HashMap<u64, u64>, bool)> {
         let _turn = self.index_turn.lock().unwrap();
+        // The set of all pins stays, so a second try after an error looks at
+        // all of them again.
+        let (ids, runs, uncommitted) = {
+            let mut st = self.state();
+            let Some(g) = &mut st.gc else {
+                return err(ErrorKind::NotFound, "gc");
+            };
+            g.fresh = Some(Vec::new());
+            let runs = g.touched.runs.clone();
+            (g.touched.ids(), runs, g.uncommitted.clone())
+        };
         let old = {
             let mut st = self.state();
             if !st.mem.is_empty() {
@@ -391,7 +485,14 @@ impl HostEngine {
             mut live,
             mut dead,
             mut dead_bytes,
-        } = self.survivors(job, &old, bound, device)?;
+            missing,
+        } = self.survivors(
+            job,
+            &runs,
+            &old,
+            &|p| p < bound && !uncommitted.contains(&p),
+            device,
+        )?;
         let base = Arc::new(base);
         let mut pinned: HashMap<ObjId, Loc> = HashMap::new();
         let mut keep = |ids: &[ObjId]| -> Result<()> {
@@ -407,23 +508,12 @@ impl HostEngine {
             }
             Ok(())
         };
-        // Most pins are looked at with no lock. The set of all pins stays, so
-        // a second try after an error looks at all of them again.
-        let ids: Vec<ObjId> = {
-            let mut st = self.state();
-            match &mut st.gc {
-                Some(g) => {
-                    g.fresh.clear();
-                    g.touched.iter().copied().collect()
-                }
-                None => Vec::new(),
-            }
-        };
+        // Most pins are looked at with no lock.
         keep(&ids)?;
         let gone: Vec<Arc<Run>> = {
             let mut st = self.state();
             let fresh = match &mut st.gc {
-                Some(g) => std::mem::take(&mut g.fresh),
+                Some(g) => g.fresh.take().unwrap_or_default(),
                 None => Vec::new(),
             };
             keep(&fresh)?;
@@ -439,15 +529,23 @@ impl HostEngine {
         drop(gone);
         job.report.removed_objects += dead;
         job.report.removed_bytes += dead_bytes;
-        Ok(live)
+        Ok((live, missing))
     }
 
     /// Walks the index and the live set together.
-    fn survivors(&self, job: &Job, old: &[Arc<Run>], bound: u64, device: bool) -> Result<Swept> {
+    fn survivors(
+        &self,
+        job: &Job,
+        pins: &index::Runs,
+        old: &[Arc<Run>],
+        swept: &dyn Fn(u64) -> bool,
+        device: bool,
+    ) -> Result<Swept> {
         let most = old.iter().map(|r| r.count()).sum();
         let mut out = builder(self, most);
         let mut all = Merge::new(old, None)?;
-        let mut live = Live::new(job)?;
+        let mut keep = Keep::new(job, pins)?;
+        let mut missing = false;
         let mut live_bytes: HashMap<u64, u64> = HashMap::new();
         let (mut dead_count, mut dead_bytes) = (0, 0);
         loop {
@@ -464,20 +562,21 @@ impl HostEngine {
             let ids: Vec<ObjId> = page.iter().map(|(id, _)| *id).collect();
             // The live ids of this page.
             let mut here: Vec<ObjId> = Vec::new();
-            while let Some(id) = live.now
+            while let Some(id) = keep.now()
                 && id <= last
             {
-                if id >= first && here.last() != Some(&id) {
+                let live = keep.pass(id)?;
+                missing |= live && ids.binary_search(&id).is_err();
+                if id >= first {
                     here.push(id);
                 }
                 if here.len() >= MANY {
                     here.retain(|id| ids.binary_search(id).is_ok());
                 }
-                live.step()?;
             }
             let dead = self.dead(&ids, &here, device);
             for ((id, l), dead) in page.into_iter().zip(dead) {
-                if l.pack < bound {
+                if swept(l.pack) {
                     if dead {
                         dead_count += 1;
                         dead_bytes += u64::from(l.stored);
@@ -489,6 +588,7 @@ impl HostEngine {
             }
         }
         Ok(Swept {
+            missing: missing || keep.live.now.is_some(),
             base: out.finish()?,
             live: live_bytes,
             dead: dead_count,
@@ -514,7 +614,11 @@ impl HostEngine {
     fn victims(&self, bound: u64, live: &HashMap<u64, u64>, pace: GcPace) -> Victims {
         let packs: Vec<PackMeta> = {
             let st = self.state();
-            st.packs.range(..bound).map(|(_, p)| *p).collect()
+            let mine = st.gc.as_ref().map(|g| &g.uncommitted);
+            let all = st.packs.range(..bound);
+            all.filter(|(n, _)| mine.is_none_or(|m| !m.contains(n)))
+                .map(|(_, p)| *p)
+                .collect()
         };
         let small = |p: &PackMeta| p.data < self.t.pack_bytes as u64 / 8;
         let merge = packs.iter().filter(|p| small(p)).count() >= pace.small_packs;
@@ -538,7 +642,7 @@ impl HostEngine {
 
     /// Copies the live objects of packs. `remove` gets each pack that has
     /// durable copies of all of them.
-    fn compact(
+    pub fn compact(
         &self,
         packs: &[PackMeta],
         remove: &mut Vec<PackId>,
@@ -565,10 +669,13 @@ impl HostEngine {
         out: &mut Option<Out<'a>>,
         copied: &mut u64,
     ) -> Result<bool> {
+        // A pack that is lost stays as it is too.
+        let bad = |e: &StoreError| matches!(e.kind, ErrorKind::Corrupt | ErrorKind::NotFound);
         let entries = match read_table(&*self.packs, p.id, p.len) {
-            Err(e) if e.kind == ErrorKind::Corrupt => return Ok(false),
+            Err(e) if bad(&e) => return Ok(false),
             r => r?,
         };
+        let mut whole = true;
         let end = |l: &Loc| u64::from(l.off) + u64::from(l.stored);
         for page in entries.chunks(PAGE) {
             let ids: Vec<ObjId> = page.iter().map(|(id, _)| *id).collect();
@@ -591,13 +698,17 @@ impl HostEngine {
                     to += 1;
                 }
                 let mut buf = vec![0; (end(&live[to - 1].1) - first) as usize];
-                let n = self.packs.read(p.id, first, &mut buf)?;
+                let n = match self.packs.read(p.id, first, &mut buf) {
+                    Err(e) if bad(&e) => return Ok(false),
+                    r => r?,
+                };
                 for (id, l) in &live[at..to] {
                     let from = (u64::from(l.off) - first) as usize;
                     let stored = buf[..n].get(from..from + l.stored as usize);
                     // A wrong read must not become the only copy.
                     let Some(stored) = stored.filter(|d| check(id, l, d).is_some()) else {
-                        return Ok(false);
+                        whole = false;
+                        continue;
                     };
                     if let Some(full) = out.take_if(|o| o.full(u64::from(l.stored))) {
                         *copied += full.finish()?;
@@ -608,6 +719,6 @@ impl HostEngine {
                 at = to;
             }
         }
-        Ok(true)
+        Ok(whole)
     }
 }

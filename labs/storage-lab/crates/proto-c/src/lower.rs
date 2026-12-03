@@ -6,7 +6,7 @@
 //! | [`Packs`] | packs, by a number | the blob space |
 //! | [`Roots`] | two small values with compare and swap | the ref space |
 //! | [`Journal`] | the write log | the log space, always local |
-//! | [`Scratch`] | files that can be lost: index runs, live sets, the journal owner | the local space |
+//! | [`Scratch`] | files that can be lost: index runs, live sets, pins | the local space, or temporary files |
 //!
 //! A pack is written once, in one call or in parts. Nobody writes a pack at
 //! an offset that the caller picks.
@@ -15,10 +15,15 @@
 //! A call that gave Ambiguous is made again only when that does no harm.
 
 use lab_facade::{
-    BlobSpace, CrashModel, ErrorKind, LocalSpace, LogSpace, Lsn, PutCond, RefSpace, Result, Space,
-    StoreError, UploadId, Version, World,
+    BlobSpace, CrashModel, ErrorKind, LocalSpace, Location, LogSpace, Lsn, PutCond, RefSpace,
+    Result, Space, StoreError, UploadId, Version, World,
 };
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// The name of a pack. The number is never used again.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -50,8 +55,8 @@ pub trait Packs: Send + Sync {
     fn finish(&self, w: &PartWriter) -> Result<()>;
     /// Drops the parts.
     fn abort(&self, w: &PartWriter) -> Result<()>;
-    /// Drops the parts of every pack that is not finished.
-    fn abort_all(&self) -> Result<()>;
+    /// Drops the parts of every pack of an older epoch that is not finished.
+    fn abort_below(&self, epoch: u64) -> Result<()>;
     /// Fills the buffer from `off`, or gives fewer bytes at the end.
     fn read(&self, id: PackId, off: u64, buf: &mut [u8]) -> Result<usize>;
     /// Removes packs. One that is not there is no error.
@@ -111,8 +116,6 @@ pub trait Scratch: Send + Sync {
     fn read(&self, name: &str, off: u64, buf: &mut [u8]) -> Result<()>;
     /// Removes a file.
     fn remove(&self, name: &str) -> Result<()>;
-    /// All names.
-    fn names(&self) -> Result<Vec<String>>;
 }
 
 /// The tries of one call.
@@ -145,11 +148,7 @@ pub struct Spaces {
 impl Spaces {
     /// Unsupported when a space is missing.
     pub fn new(world: &Arc<dyn World>) -> Result<Self> {
-        if world.blobs().is_none()
-            || world.refs().is_none()
-            || world.log().is_none()
-            || world.local().is_none()
-        {
+        if world.blobs().is_none() || world.refs().is_none() || world.log().is_none() {
             return Err(StoreError::new(ErrorKind::Unsupported, "open"));
         }
         Ok(Spaces {
@@ -168,10 +167,6 @@ impl Spaces {
 
     fn log(&self) -> &dyn LogSpace {
         self.world.log().expect("checked at open")
-    }
-
-    fn local(&self) -> &dyn LocalSpace {
-        self.world.local().expect("checked at open")
     }
 }
 
@@ -252,13 +247,14 @@ impl Packs for Spaces {
         }
     }
 
-    fn abort_all(&self) -> Result<()> {
+    fn abort_below(&self, epoch: u64) -> Result<()> {
         let blobs = self.blobs();
         let mut after: Option<Vec<u8>> = None;
         loop {
             let page = again(unchanged, || blobs.uploads(after.as_deref(), 1000))?;
             for (key, u) in page.items {
-                if !key.starts_with(PACKS) {
+                // A newer Writer needs its own parts.
+                if parse_pack(&key).is_none_or(|id| id.num >> 32 >= epoch) {
                     continue;
                 }
                 match again(harmless, || blobs.upload_abort(&u)) {
@@ -305,9 +301,6 @@ impl Packs for Spaces {
     }
 
     fn barrier(&self) -> Result<()> {
-        if self.durable {
-            return Ok(());
-        }
         again(unchanged, || self.blobs().sync())
     }
 }
@@ -329,9 +322,6 @@ impl Roots for Spaces {
     }
 
     fn barrier(&self) -> Result<()> {
-        if self.durable {
-            return Ok(());
-        }
         again(unchanged, || self.refs().sync())
     }
 }
@@ -366,17 +356,80 @@ impl Journal for Spaces {
     }
 }
 
-impl Scratch for Spaces {
+/// The scratch files of a session. A Writer uses the local space. A Reader
+/// changes nothing, and a world can have no local space: then it is
+/// temporary files with no name.
+pub fn scratch(world: &Arc<dyn World>, epoch: u64, reader: bool) -> Result<Arc<dyn Scratch>> {
+    if world.local().is_none() || reader {
+        return Ok(Arc::new(TempScratch::new(world)));
+    }
+    let s = LocalScratch {
+        world: world.clone(),
+        epoch,
+    };
+    s.clean()?;
+    Ok(Arc::new(s))
+}
+
+/// Files of the local space. Each name starts with the epoch, so a session
+/// touches no file of a newer one.
+struct LocalScratch {
+    world: Arc<dyn World>,
+    epoch: u64,
+}
+
+impl LocalScratch {
+    fn local(&self) -> &dyn LocalSpace {
+        self.world.local().expect("checked at open")
+    }
+
+    fn name(&self, name: &str) -> String {
+        format!("s{:016x}-{name}", self.epoch)
+    }
+
+    /// Removes the files of older epochs.
+    fn clean(&self) -> Result<()> {
+        let mut after: Option<Vec<u8>> = None;
+        let mut old = Vec::new();
+        loop {
+            let page = again(unchanged, || self.local().list("s", after.as_deref(), 1000))?;
+            for name in page.items {
+                let epoch = name
+                    .get(1..17)
+                    .and_then(|e| u64::from_str_radix(e, 16).ok());
+                if epoch.is_some_and(|e| e < self.epoch) {
+                    old.push(name);
+                }
+            }
+            match page.next {
+                Some(t) => after = Some(t),
+                None => break,
+            }
+        }
+        for name in old {
+            match again(unchanged, || self.local().remove(&name)) {
+                // The session that made it removed it.
+                Err(e) if e.kind == ErrorKind::NotFound => {}
+                r => r?,
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Scratch for LocalScratch {
     fn create(&self, name: &str) -> Result<()> {
-        again(unchanged, || self.local().create(name))
+        again(unchanged, || self.local().create(&self.name(name)))
     }
 
     fn write(&self, name: &str, off: u64, data: &[u8]) -> Result<()> {
-        again(unchanged, || self.local().write_at(name, off, data))
+        let name = self.name(name);
+        again(unchanged, || self.local().write_at(&name, off, data))
     }
 
     fn read(&self, name: &str, off: u64, buf: &mut [u8]) -> Result<()> {
-        let n = again(unchanged, || self.local().read_at(name, off, buf))?;
+        let name = self.name(name);
+        let n = again(unchanged, || self.local().read_at(&name, off, buf))?;
         if n < buf.len() {
             return Err(StoreError::new(ErrorKind::Corrupt, "scratch.read"));
         }
@@ -384,19 +437,78 @@ impl Scratch for Spaces {
     }
 
     fn remove(&self, name: &str) -> Result<()> {
-        again(unchanged, || self.local().remove(name))
+        again(unchanged, || self.local().remove(&self.name(name)))
+    }
+}
+
+/// Temporary files. A file has no name after it is open, so nothing stays
+/// after the process.
+pub struct TempScratch {
+    dir: PathBuf,
+    files: Mutex<HashMap<String, Arc<File>>>,
+}
+
+/// Makes file names that differ inside a process.
+static TEMP: AtomicU64 = AtomicU64::new(0);
+
+impl TempScratch {
+    pub fn new(world: &Arc<dyn World>) -> Self {
+        let dir = match world.location() {
+            Location::S3 { local, .. } => local,
+            Location::Memory | Location::Dir(_) => std::env::temp_dir(),
+        };
+        TempScratch {
+            dir,
+            files: Mutex::default(),
+        }
     }
 
-    fn names(&self) -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let page = again(unchanged, || self.local().list("", after.as_deref(), 1000))?;
-            out.extend(page.items);
-            match page.next {
-                Some(t) => after = Some(t),
-                None => return Ok(out),
-            }
+    fn file(&self, name: &str) -> Result<Arc<File>> {
+        let files = self.files.lock().unwrap();
+        let f = files.get(name).cloned();
+        f.ok_or_else(|| StoreError::new(ErrorKind::NotFound, "scratch"))
+    }
+}
+
+fn io(e: std::io::Error) -> StoreError {
+    let kind = match e.kind() {
+        std::io::ErrorKind::StorageFull => ErrorKind::NoSpace,
+        _ => ErrorKind::Io,
+    };
+    StoreError::with(kind, "scratch", e)
+}
+
+impl Scratch for TempScratch {
+    fn create(&self, name: &str) -> Result<()> {
+        std::fs::create_dir_all(&self.dir).map_err(io)?;
+        let mut files = self.files.lock().unwrap();
+        if files.contains_key(name) {
+            return Err(StoreError::new(ErrorKind::AlreadyExists, "scratch.create"));
         }
+        let (path, file) = loop {
+            let n = TEMP.fetch_add(1, Ordering::Relaxed);
+            let path = self.dir.join(format!(".lab-c-{}-{n}", std::process::id()));
+            let mut how = File::options();
+            match how.read(true).write(true).create_new(true).open(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                r => break (path, r.map_err(io)?),
+            }
+        };
+        std::fs::remove_file(path).map_err(io)?;
+        files.insert(name.to_string(), Arc::new(file));
+        Ok(())
+    }
+
+    fn write(&self, name: &str, off: u64, data: &[u8]) -> Result<()> {
+        self.file(name)?.write_all_at(data, off).map_err(io)
+    }
+
+    fn read(&self, name: &str, off: u64, buf: &mut [u8]) -> Result<()> {
+        self.file(name)?.read_exact_at(buf, off).map_err(io)
+    }
+
+    fn remove(&self, name: &str) -> Result<()> {
+        self.files.lock().unwrap().remove(name);
+        Ok(())
     }
 }
