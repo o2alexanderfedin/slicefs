@@ -1,0 +1,18 @@
+[package]
+name = "lab-matrix"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+lab-conformance = { path = "../conformance" }
+lab-devices = { path = "../devices" }
+lab-facade = { path = "../facade" }
+lab-local-world = { path = "../local-world" }
+lab-proto-a = { path = "../proto-a" }
+lab-proto-b = { path = "../proto-b" }
+lab-proto-c = { path = "../proto-c" }
+lab-s3-world = { path = "../s3-world" }
+lab-world = { path = "../world" }
+tempfile = "3"
