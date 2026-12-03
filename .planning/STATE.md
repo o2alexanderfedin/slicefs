@@ -4,12 +4,12 @@ milestone: v2.5
 milestone_name: Storage backends
 current_phase: 37
 current_phase_name: Baseline and pre-registration
-status: planning
+status: executing
 stopped_at: Roadmap for v2.5 written; Phase 37 not planned yet
-last_updated: "2026-12-03T03:05:21.067Z"
+last_updated: "2026-12-03T03:06:45.507Z"
 last_activity: 2026-12-02
-last_activity_desc: Milestone v2.5 roadmap created (8 phases, 33 of 33 requirements mapped)
-state_head: ebe2f349508e45142683264ac88587b118687049
+last_activity_desc: Phase 37 execution started
+state_head: bd0679fe8f9ee9449ea183f94ed6cb56b01726bd
 progress:
   total_phases: 8
   completed_phases: 0
@@ -25,14 +25,14 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-02)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 37, Baseline and pre-registration (milestone v2.5 Storage backends)
+**Current focus:** Phase 37 — Baseline and pre-registration
 
 ## Current Position
 
-Phase: 37 (Baseline and pre-registration) — READY TO EXECUTE
-Plan: —
-Status: Not started (roadmap created, ready to plan)
-Last activity: 2026-12-02 — Milestone v2.5 roadmap created (8 phases, 33 of 33 requirements mapped)
+Phase: 37 (Baseline and pre-registration) — EXECUTING
+Plan: 1 of 10
+Status: Executing Phase 37
+Last activity: 2026-12-02 — Phase 37 execution started
 
 Progress: [░░░░░░░░░░] 0% (0 of 8 phases)
 
