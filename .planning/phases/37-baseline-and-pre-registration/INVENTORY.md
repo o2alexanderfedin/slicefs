@@ -77,6 +77,22 @@ Totals of the listing: prod=250, test=1261, bench=74, excluded-packio=37, files=
 - The `check` records of the listing show the first hit of each D8 name. Some first hits are comments, tests or other items with the same name. For example, `FORMAT` is first found at `crates/chunk-store/src/lib.rs:407`, which is `FORMAT_VERSION` of the index file, and `TryLockError` is first found in `lock_stats.rs`, which is a mutex type. The D8 table below uses lines that were read in the code.
 - Some hits in storage files are not storage calls. They are marked in the tables: `lib.rs:2086`, and `filesystem.rs` lines 3215, 3445, 4882 and 4883.
 
+### Prod calls that the pattern misses
+
+The pattern of the script has `read_at` and `write_at`, but not `write_all_at` or `read_exact_at`. It has `std::fs`, but not a method call such as `path.exists()`, `is_dir()`, `metadata()` or `read_to_end`. For this review, the script was run once more in a scratch copy with a wider pattern. That run found 60 more prod hits, in 17 of the files above and in one more file: `crates/slicefs-cli/src/scrub.rs`. The listing and the tables above keep the count of the committed script. The table below holds the extra hits, so that Phases 41 and 42 do not miss them. This is a finding for a fix of `scripts/storage-inventory.sh`; it is not edited here.
+
+| Group | Lines | D8 |
+|-------|-------|----|
+| Existence checks of `mount.lock` (they read the writer fence) | `crates/metadata/src/mount_lock.rs:44`, `crates/slicefs-cli/src/mount.rs:278`, `gc.rs:174`, `rehash.rs:170`, `stats.rs:209` and 230, `scrub.rs:410`, `online_gc.rs:366` (all in `crates/slicefs-cli/src`) | behind trait: each must follow the new fence |
+| Checks of the store layout (`dictionary.bin` for a legacy store, `segments/` as a directory) | `crates/slicefs-cli/src/mount.rs:114`, 119, 281 and 286; `stats.rs:233` and 238; `scrub.rs:421` and 426; `content.rs:35` | no rule |
+| FORMAT | `crates/slicefs-cli/src/header.rs:459` (`read_to_end` in `read`), 855 (`format.exists()` in `create_with`) | behind trait |
+| Write log and segment files | `crates/metadata/src/segment/writer.rs:163` (record write), 230 (header write), 283 (write of the buffer); `crates/metadata/src/segment/reader.rs:4`, 16, 29, 45 and 64 (`BufReader` and `seek` on a segment file) | no rule; Phase 42 must cover them |
+| Files that are local by contract | `crates/metadata/src/rehash/map.rs:108`, 121, 123, 140 and 240; `crates/chunk-store/src/extsort.rs:21`, 232, 233, 308 and 327; `crates/slicefs-cli/src/ctl.rs:183`, 194, 623, 782, 841 and 842; `crates/slicefs-cli/src/online_gc.rs:346` | yes |
+| Size walks of the store | `crates/slicefs-cli/src/gc.rs:55` and 57; `crates/slicefs-cli/src/stats.rs:183`, 184 and 187 | no |
+| Not store storage | `crates/slicefs-cli/src/mount.rs:502` and 1160 (mount point); `backend.rs:122` (FUSE-T application path); `seed.rs:82`, 179 and 183 (source tree); `crates/chunk-store/src/lib.rs:1163` (`space_check` looks for the nearest parent that exists, to read free space); `crates/cas-local/src/disk_block_store.rs:85`, 105, 125 and 130 (dead crate) | no |
+
+Rows of this table that name only a file name after the first path are in the same directory as the first path of the row.
+
 ## Inside PackIo (excluded)
 
 The listing has 37 hits of class `excluded-packio`. All are in `crates/chunk-store/src/pack_io.rs` (lines 11 to 619). They are the real file system code of `FileIo`, which is inside the trait. They are not in the table above.
