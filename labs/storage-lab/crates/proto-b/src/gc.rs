@@ -19,6 +19,7 @@ use crate::pack::{self, Found, Loc};
 use crate::run::{IdSet, Run, RunWriter};
 use crate::store::{Core, Got, Store};
 use lab_facade::{ErrorKind, GcReport, GcTicket, ObjId, Result, StoreError, names};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -95,7 +96,7 @@ impl Store {
         // The caller walks its tree now, so each pack must be known.
         self.heal()?;
         let v = self.lock_head("gc_begin")?.value.clone();
-        self.load(&v, true)?;
+        self.load(&self.core, &v, true)?;
         // Uploads that this session could not drop. They only cost space.
         let sending = |seq: u32| self.core().sending.contains(&seq);
         let _ = self.s.blobs.abort_older(self.epoch, &sending);
@@ -153,10 +154,16 @@ impl Store {
         }
         // When each live object is in a good pack, nobody needs the damaged
         // ones.
+        let mut bad = BTreeMap::new();
         if !self.core().bad.is_empty() && self.all_live(&live)? {
-            old.extend(self.core().bad.keys());
+            // From here on no read can find one of them good and use it.
+            bad = std::mem::take(&mut self.core().bad);
+            old.extend(bad.keys());
         }
-        self.remove(&mut old)?;
+        if let Err(e) = self.remove(&mut old) {
+            self.core().bad.append(&mut bad);
+            return Err(e);
+        }
         // Packs of an earlier try.
         self.delete_doomed()?;
         let mut core = self.core();
@@ -261,6 +268,34 @@ impl Store {
         Ok(true)
     }
 
+    /// Copies what counts of a pack to the staging pack. A wrong record stays.
+    pub fn save_pack(&self, table: Vec<(ObjId, Loc)>) -> Result<()> {
+        let mut report = GcReport::default();
+        let mut rest = &table[..];
+        while !rest.is_empty() {
+            let mut now = Vec::new();
+            let mut bytes = 0;
+            let mut core = self.core();
+            while let Some((rec, more)) = rest.split_first()
+                && bytes < COPY
+            {
+                rest = more;
+                if core.index.get(&rec.0)? == Some(rec.1) {
+                    bytes += rec.1.len as usize;
+                    now.push(*rec);
+                }
+            }
+            core.index.room()?;
+            drop(core);
+            if !self.copy(&now, &mut report)? {
+                for rec in &now {
+                    self.copy(&[*rec], &mut report)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Copies records to the staging pack. False when one of them is wrong.
     fn copy(&self, recs: &[(ObjId, Loc)], report: &mut GcReport) -> Result<bool> {
         let ids: Vec<ObjId> = recs.iter().map(|r| r.0).collect();
@@ -279,7 +314,11 @@ impl Store {
         }
         for ((oid, loc), data) in recs.iter().zip(data) {
             let Some(data) = data else {
-                return Ok(false);
+                // A put or a GC can have made this one old.
+                match self.core().index.get(oid)? == Some(*loc) {
+                    true => return Ok(false),
+                    false => continue,
+                }
             };
             let (form, stored) = pack::encode(&data);
             let mut core = self.core();
@@ -300,20 +339,13 @@ impl Store {
         if old.is_empty() {
             return Ok(());
         }
-        let mark = self.barrier()?;
-        {
-            let mut h = self.lock_head("gc_finish")?;
-            let before = self.doomed.lock().unwrap().clone();
-            self.doomed.lock().unwrap().extend(old.iter());
-            let mut new = h.value.clone();
-            new.mark(self.epoch.0 as u32, mark);
-            if let Err(e) = self.swap_head(&mut h, new) {
-                // The names must not stay in the list: with no durable head,
-                // the blobs may not go.
-                *self.doomed.lock().unwrap() = before;
-                return Err(e);
-            }
-        }
+        let synced = self.barrier()?;
+        let mut h = self.lock_head("gc_finish")?;
+        let mut new = h.value.clone();
+        self.mark(&mut new, &synced);
+        self.doom(&mut h, new, old)?;
+        drop(h);
+        self.marked(&synced);
         old.clear();
         self.delete_doomed()
     }

@@ -104,8 +104,18 @@ impl Writing<'_> {
         send(s, now)?;
         // From here on the blob can be there, also after an error.
         s.core().unsure.insert(now.id.seq);
-        complete(s, now)?;
-        s.core().unsure.remove(&now.id.seq);
+        let done = complete(s, now);
+        // After these errors nothing changed, so the blob never comes.
+        let nothing = |e: &StoreError| {
+            matches!(
+                e.kind,
+                ErrorKind::Transient | ErrorKind::TimedOut | ErrorKind::NoSpace
+            )
+        };
+        if done.as_ref().err().is_none_or(nothing) {
+            s.core().unsure.remove(&now.id.seq);
+        }
+        done?;
         s.note_blob(now.id, now.sent, &entries)?;
         self.now = None;
         Ok(())
@@ -136,7 +146,7 @@ fn complete(s: &Store, now: &Sending) -> Result<()> {
             ErrorKind::CasConflict | ErrorKind::AlreadyExists => {}
             // A newer writer drops the uploads of older ones.
             ErrorKind::NotFound => last = Some(StoreError::with(ErrorKind::Io, op, e)),
-            _ => return Err(e),
+            _ => return Err(last.unwrap_or(e)),
         }
         if s.stored(now.id, now.sent)? {
             return Ok(());

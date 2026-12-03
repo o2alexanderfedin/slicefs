@@ -47,12 +47,13 @@ fn random() -> [u8; 16] {
     b
 }
 
-impl Candidate for ProtoB {
-    fn name(&self) -> &'static str {
-        "proto-b"
-    }
-
-    fn open(&self, world: &Arc<dyn World>, mode: OpenMode) -> Result<Arc<dyn Session>> {
+impl ProtoB {
+    fn open_once(
+        &self,
+        world: &Arc<dyn World>,
+        mode: OpenMode,
+        tries: u32,
+    ) -> Result<Arc<dyn Session>> {
         let me = random();
         let unique = format!("{:032x}", u128::from_le_bytes(me));
         let writer = mode == OpenMode::Writer;
@@ -61,10 +62,25 @@ impl Candidate for ProtoB {
         let most = stores.blobs.info().max_put_bytes / 2;
         sizes.pack_bytes = sizes.pack_bytes.min(most as usize);
         let mut store = Store::new(stores, sizes, writer, me);
-        store.open()?;
-        Ok(Arc::new(BSession {
-            store: Arc::new(store),
-        }))
+        match store.open() {
+            // It starts again, so it writes all again that the sync can have
+            // lost.
+            Err(_) if store.open_again() && tries > 0 => self.open_once(world, mode, tries - 1),
+            Err(e) => Err(e),
+            Ok(()) => Ok(Arc::new(BSession {
+                store: Arc::new(store),
+            })),
+        }
+    }
+}
+
+impl Candidate for ProtoB {
+    fn name(&self) -> &'static str {
+        "proto-b"
+    }
+
+    fn open(&self, world: &Arc<dyn World>, mode: OpenMode) -> Result<Arc<dyn Session>> {
+        self.open_once(world, mode, 4)
     }
 }
 
@@ -220,15 +236,12 @@ impl Session for BSession {
             }
             Ok(out.contains(&false))
         };
-        let r = look(out).and_then(|missing| {
-            if missing && s.heal()? {
-                look(out)?;
-            }
-            match missing {
+        let r = look(out).and_then(
+            |missing| match missing && (!s.look_again()? || look(out)?) {
                 true => s.sure_missing(op),
                 false => Ok(()),
-            }
-        });
+            },
+        );
         s.mine(op, r)
     }
 
@@ -291,6 +304,9 @@ impl Session for BSession {
         }
         let page = s.core().index.page(after.as_ref(), limit);
         let (items, more) = s.mine("scan", page)?;
+        if s.writer {
+            s.fence("scan")?;
+        }
         let next = items.last().filter(|_| more).map(|id| id.0.to_vec());
         Ok(Page { items, next })
     }
@@ -301,7 +317,7 @@ impl Session for BSession {
         let op = "open_reader";
         let find = || s.mine(op, s.core().find(id, true));
         let mut found = find()?;
-        if found.is_none() && s.heal()? {
+        if found.is_none() && s.mine(op, s.look_again())? {
             found = find()?;
         }
         let Some(loc) = found else {
@@ -343,6 +359,7 @@ impl Session for BSession {
         if self.store.has_staged() {
             self.store.fence(op)?;
         }
+        self.store.save_suspect(op)?;
         self.store.barrier().map(drop)
     }
 

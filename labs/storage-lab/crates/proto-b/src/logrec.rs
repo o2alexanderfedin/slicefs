@@ -29,6 +29,8 @@ pub enum Kind {
     Fence,
     /// A record of an earlier session, written again.
     Copy,
+    /// A sync failed, so records before this one can be lost.
+    Lost,
 }
 
 /// A whole record.
@@ -90,6 +92,7 @@ pub fn decode(rec: &[u8]) -> Result<Option<Rec<'_>>> {
             0 => Kind::Data,
             1 => Kind::Fence,
             2 => Kind::Copy,
+            3 => Kind::Lost,
             _ => return Err(corrupt()),
         },
         log: std::array::from_fn(|k| head[9 + k]),
@@ -113,7 +116,7 @@ impl Filter {
         let pos = head.log(&r.log);
         let after = at >= pos.from && r.epoch >= pos.epoch;
         match r.kind {
-            Kind::Fence => false,
+            Kind::Fence | Kind::Lost => false,
             Kind::Data => after,
             Kind::Copy => after && r.epoch == pos.epoch,
         }

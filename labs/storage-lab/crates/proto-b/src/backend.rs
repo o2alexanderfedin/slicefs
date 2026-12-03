@@ -25,6 +25,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const HEAD: &str = "head";
+/// The ref that changes when a sync failed.
+const LOSSES: &str = "losses";
 const PACKS: &str = "p/";
 /// The items of one list or delete request.
 const ITEMS: usize = 1000;
@@ -86,7 +88,7 @@ fn gone(op: &'static str) -> StoreError {
 fn again<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
     for wait in [2, 10] {
         match f() {
-            Err(e) if e.kind == ErrorKind::Transient => {
+            Err(e) if matches!(e.kind, ErrorKind::Transient | ErrorKind::TimedOut) => {
                 std::thread::sleep(Duration::from_millis(wait));
             }
             r => return r,
@@ -277,6 +279,29 @@ impl RefStore for OnWorld {
             true => Ok(()),
             false => self.ref_space()?.sync(),
         }
+    }
+
+    fn note_loss(&self, ep: Epoch) -> Result<()> {
+        self.call("call.ref_note_loss");
+        let r = self.ref_space()?;
+        let mut last = None;
+        for _ in 0..8 {
+            let now = again(|| r.get(LOSSES))?;
+            match r.cas(LOSSES, now.as_ref().map(|n| &n.1), &ep.0.to_le_bytes()) {
+                Ok(_) => return Ok(()),
+                Err(e) => last = Some(e),
+            }
+        }
+        last.map_or(Ok(()), Err)
+    }
+
+    fn losses(&self) -> Result<Option<Version>> {
+        if self.durable(Space::Blob) && self.durable(Space::Ref) {
+            return Ok(None);
+        }
+        self.call("call.ref_losses");
+        let r = self.ref_space()?;
+        Ok(again(|| r.get(LOSSES))?.map(|(_, v)| v))
     }
 }
 
