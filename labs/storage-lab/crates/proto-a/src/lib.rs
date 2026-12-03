@@ -1,11 +1,12 @@
 //! Prototype A: the file layer of the product (`PackIo`), made wider.
 //!
 //! - [`files`] is the contract: named files in a few namespaces.
-//! - `local` is the backend for one directory.
+//! - `local` is the backend for one directory, and `blob` the one for S3.
 //! - `store`, `index`, `gc`, `root` and `journal` are the store over the
 //!   contract. They have no code for one backend.
 //! - This file is the adapter to the facade.
 
+pub mod blob;
 pub mod files;
 mod gc;
 mod index;
@@ -16,20 +17,35 @@ mod root;
 mod sorted;
 mod store;
 
+use blob::{BlobFiles, Routed};
 use fastcdc::v2020;
 use files::FileStore;
 use lab_facade::{
-    Candidate, ChunkParams, ChunkRef, Epoch, ErrorKind, Exec, GcReport, GcTicket, HeadRecord, Info,
-    Lsn, ObjId, ObjReader, OpSet, OpenMode, Page, Result, Session, Source, StoreError, StreamRef,
-    Verdict, Version, World, stream,
+    Candidate, ChunkParams, ChunkRef, CrashModel, Epoch, ErrorKind, Exec, GcReport, GcTicket,
+    HeadRecord, Info, Lsn, ObjId, ObjReader, OpSet, OpenMode, Page, Result, Session, Source, Space,
+    StoreError, StreamRef, Verdict, Version, World, stream,
 };
 use local::{LocalFiles, WorldHome};
 use std::sync::Arc;
 use store::{BATCH_BYTES, BATCH_ITEMS, Got, Store};
 
+/// Which files a store is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Place {
+    /// Blobs when a blob is durable at once (S3), else local files.
+    #[default]
+    Auto,
+    /// Local files.
+    Local,
+    /// Packs and roots in blobs, the local-only list in local files.
+    Remote,
+}
+
 /// Design A.
 #[derive(Default)]
-pub struct ProtoA;
+pub struct ProtoA {
+    pub place: Place,
+}
 
 impl Candidate for ProtoA {
     fn name(&self) -> &'static str {
@@ -37,20 +53,35 @@ impl Candidate for ProtoA {
     }
 
     fn open(&self, world: &Arc<dyn World>, mode: OpenMode) -> Result<Arc<dyn Session>> {
-        let fs = backend(world)?;
+        let fs = self.backend(world)?;
         let store = Store::open(world.clone(), fs, mode == OpenMode::Writer)?;
         Ok(Arc::new(SessionA(Arc::new(store))))
     }
 }
 
-/// The backend for a world.
-fn backend(world: &Arc<dyn World>) -> Result<Arc<dyn FileStore>> {
-    if world.local().is_none() {
-        return Err(StoreError::new(ErrorKind::Unsupported, "open"));
+impl ProtoA {
+    /// The backend for a world.
+    fn backend(&self, world: &Arc<dyn World>) -> Result<Arc<dyn FileStore>> {
+        let no = || StoreError::new(ErrorKind::Unsupported, "open");
+        if world.local().is_none() {
+            return Err(no());
+        }
+        let local: Arc<dyn FileStore> =
+            Arc::new(LocalFiles::new(Box::new(WorldHome(world.clone()))));
+        let remote = match self.place {
+            Place::Auto => world.crash_model(Space::Blob) == CrashModel::AckDurable,
+            Place::Local => false,
+            Place::Remote => true,
+        };
+        if !remote {
+            return Ok(local);
+        }
+        if world.blobs().is_none() {
+            return Err(no());
+        }
+        let remote = Arc::new(BlobFiles::new(world.clone(), local.clone()));
+        Ok(Arc::new(Routed { local, remote }))
     }
-    Ok(Arc::new(LocalFiles::new(Box::new(WorldHome(
-        world.clone(),
-    )))))
 }
 
 struct SessionA(Arc<Store>);
