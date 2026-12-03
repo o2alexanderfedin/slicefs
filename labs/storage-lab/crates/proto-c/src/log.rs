@@ -11,6 +11,7 @@
 //!   sync. Without the `End` the copies do not count.
 //! - The head has one covered position for each log. A position of one log
 //!   says nothing about another log.
+//! - After the `End` the frames before the `Start` go.
 //! - One durable frame always stays, so the log keeps its name.
 
 use crate::lower::{Journal, Roots};
@@ -236,6 +237,18 @@ impl Log {
             last = j.append(&framed(END, id, epoch, &[]))?.0;
         }
         j.sync()?;
+        // The frames before the start have no use now. When a newer Writer
+        // took the log over before the end, it needs them.
+        let mut passed = false;
+        j.read(Lsn(0), &mut |l, f| {
+            let f = parse(f)?.filter(|f| f.log == id);
+            passed |= l.0 < last && f.is_some_and(|f| f.epoch > epoch);
+            Ok(l.0 < last && !passed)
+        })?;
+        if passed {
+            return err(ErrorKind::CasConflict, "open");
+        }
+        j.drop_before(Lsn(start))?;
         let mut starts = c.starts;
         starts.extend(p.starts);
         starts.push((epoch, start));
@@ -290,31 +303,35 @@ impl Log {
     /// The frame of this session at `at` is before each takeover of a newer
     /// epoch. Nothing is known of the frames from `from` on.
     fn in_time(&self, from: u64, at: u64) -> Result<()> {
-        let (mut next, mut late) = (from, false);
-        if at > from {
+        let (mut next, mut late, mut gap) = (from, false, false);
+        let mut there = at == from;
+        if !there {
             self.journal.read(Lsn(from), &mut |l, f| {
-                if l.0 >= at || l.0 != next {
+                if l.0 >= at {
+                    there = l.0 == at;
                     return Ok(false);
                 }
-                next += 1;
+                gap |= l.0 != next;
+                next = l.0 + 1;
                 if let Some(f) = parse(f)? {
                     late |= f.kind == START && f.log == self.id && f.epoch > self.epoch;
                 }
                 Ok(true)
             })?;
+            gap |= next != at;
         }
-        if !late && next >= at {
-            return Ok(());
-        }
-        if !late {
-            // Frames were dropped. A commit did that, so the head knows where
-            // the takeovers were.
+        if !late && gap {
+            // Frames were dropped. After a commit the head knows where the
+            // takeovers were. An open keeps its own start.
             let head = root::load(&*self.roots)?
                 .map(|(v, _)| v)
                 .unwrap_or_default();
             let c = head.cover(self.id);
             if c.epoch <= self.epoch {
-                return Ok(());
+                return match there {
+                    true => Ok(()),
+                    false => err(ErrorKind::Ambiguous, "log_append"),
+                };
             }
             if c.starts.first().is_none_or(|s| s.0 > self.epoch) {
                 return err(ErrorKind::Ambiguous, "log_append");
@@ -420,6 +437,19 @@ mod tests {
             let (head, _) = open();
             assert_eq!(left(&head), [b"runs"]);
         }
+        // Opens with no commit do not make the log grow.
+        let frames = || {
+            let mut n = 0;
+            low.read(Lsn(0), &mut |_, _| {
+                n += 1;
+                Ok(true)
+            })
+            .unwrap();
+            n
+        };
+        let before = frames();
+        open();
+        assert_eq!(frames(), before);
         // When it has returned, the next commit covers it.
         let (mut head, log) = open();
         head.set_cover(log.cover());
