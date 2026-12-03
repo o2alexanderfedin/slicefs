@@ -25,9 +25,9 @@ decisions:
 actuals:
   tokens: 26900
   tasks: 2
-  commits: 3
-plan_head_before: 59689c1
-plan_head_after: 48ef23ccb8ca8ad7543986fa271d3adfc8622be0
+  commits: 5
+plan_head_before: 59689c15ba604eab7d239814633cdc501fa9fad2
+plan_head_after: 97060aecf2b16450f36526f9a886458812eb13fc
 completed: 2026-12-03
 ---
 
@@ -45,6 +45,7 @@ The long tests are in one list. The CI workflow exists.
 | before 1 | `65c445d` | s3-lane: `client()`, `block_on()`, `bucket()` and nothing else |
 | 1 | `d5a5595` | `lab-s3-world` and the program `lab-bench-s3` |
 | 2 | `48ef23c` | `LONG-TESTS.md` and `storage-lab.yml` |
+| 2 | `97060ae` | the two world rows say NOT RUN |
 
 ## The LAB-06 record
 
@@ -129,32 +130,31 @@ started one time and stopped by its name.
    for that part. This is why `tokio` is a dependency.
 5. **Keys with empty parts, `.` or `..` are refused**, and the prefix is one
    plain name. VersityGW keeps objects as files.
-6. **Two rows of `LONG-TESTS.md` do not say NOT RUN.** The plan wants every row
-   NOT RUN. The S3 world tests did run in the allowed smoke. Their rows say so,
-   and that this is not a kept result. All other rows say NOT RUN.
-7. **The smoke checks every area in one run**, so one start of a server shows
+6. **The smoke checks every area in one run**, so one start of a server shows
    all failures.
-8. **The gate ran the whole lab workspace.** The coordinator asked for that.
-9. **Not test first.** The code and the tests were written together. Then eight
+7. **The gate ran the whole lab workspace.** The coordinator asked for that.
+8. **Not test first.** The code and the tests were written together. Then eight
    parts were switched off by hand, one at a time. Six were found at once. Two
    in the log were not, so tests were added, and then all eight were found.
-10. **A wrong commit, replaced.** I made the first commit of Task 1 (`3fed486`)
-    before I read the gate, and clippy failed (one type in a test helper). It
-    was local and not pushed. I fixed it, ran the whole gate and amended it to
-    `d5a5595`.
+9. **A wrong commit, replaced.** I made the first commit of Task 1 (`3fed486`)
+   before I read the gate, and clippy failed (one type in a test helper). It
+   was local and not pushed. I fixed it, ran the whole gate and amended it to
+   `d5a5595`.
 
 No facade change and no bench change were needed.
 
+The first summary commit is `cae82a3`, between `48ef23c` and `97060ae`.
+
 ## Gates as observed (whole lab workspace)
 
-| Gate | `65c445d` | `d5a5595` | `48ef23c` |
+| Gate | `65c445d` | `d5a5595` | `48ef23c` and `97060ae` |
 |---|---|---|---|
 | `cargo +1.100.0 test` | 236 passed, 0 failed, 3 ignored | 259 passed, 0 failed, 5 ignored | 259 passed, 0 failed, 5 ignored |
 | `cargo +1.100.0 clippy --all-targets -- -D warnings` | clean | clean (after one fix) | clean |
 | `cargo +1.85 fmt --all --check` | clean | clean | clean |
 | `check-isolation.sh` | 5 PASS, rc 0 | 5 PASS, rc 0 | 5 PASS, rc 0 |
 
-- Task 2 checks: `NOT RUN` is on 9 lines (the plan needs 7 or more);
+- Task 2 checks: `NOT RUN` is on 12 lines (the plan needs 7 or more);
   `jobs ['emulator', 'lab'] dispatch True`. A YAML reader reads the workflow.
 - The gate also runs `lab-bench-s3` on the tiny server with w1, w3, d3 (with a
   latency) and w5 at smoke scale. Its numbers were not kept.
@@ -166,6 +166,7 @@ No facade change and no bench change were needed.
 | The race on VersityGW | `labs/storage-lab/scripts/emulator.sh race versitygw` |
 | The race on RustFS | `labs/storage-lab/scripts/emulator.sh race rustfs` |
 | The smoke of s3-lane on each server | `labs/storage-lab/scripts/emulator.sh smoke versitygw`, then `smoke rustfs` |
+| The S3 world as a kept run | in `labs/storage-lab/LONG-TESTS.md` (only the short smoke above ran) |
 | Bench on S3, 20 ms and 80 ms | in `labs/storage-lab/LONG-TESTS.md` |
 | Bench on mem, 32 rows | in `labs/storage-lab/crates/bench/LONG-TESTS.md` |
 | `payload_on_disk_1gib`, `bounded_memory_1gib` | in `labs/storage-lab/LONG-TESTS.md` |
@@ -184,7 +185,9 @@ workloads w2, w4-full, w4-online and n1 on S3. No measurement was made.
 3. The text in `crates/bench/LONG-TESTS.md` that `--payload-on-disk` panics is
    old: plan 02 added that mode. I did not edit it.
 4. `--payload-on-disk` and `--model dirty` are refused on S3.
-5. CI reads pull requests to main and develop. The trigger on a push to main
+5. **Question, yes or no:** must S3World drop left uploads itself when it opens?
+   Now it does not. The candidate must do it, and the stub does not.
+6. CI reads pull requests to main and develop. The trigger on a push to main
    waits for the first race, as decided.
 
 ## Threat Flags
@@ -199,5 +202,5 @@ None.
 
 ## Self-Check: PASSED
 
-The created files exist. The commits `65c445d`, `d5a5595` and `48ef23c` are on
-the branch.
+The created files exist. The commits `65c445d`, `d5a5595`, `48ef23c`, `cae82a3` and
+`97060ae` are on the branch.
