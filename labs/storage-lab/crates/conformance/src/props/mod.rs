@@ -6,6 +6,7 @@ mod batch_equivalence;
 mod bounded_memory;
 mod calls_at_once;
 mod common;
+mod damaged_more;
 mod damaged_store;
 mod epoch_replay;
 mod failed_sync;

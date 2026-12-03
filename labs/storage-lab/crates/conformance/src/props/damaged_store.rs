@@ -6,6 +6,19 @@
 //! the rest of the store is good but nobody can reach it. After an open that
 //! works, the head is the committed one and each committed object gives its
 //! bytes or Corrupt. It is never "does not exist" and never wrong bytes.
+//!
+//! The first cases close the store well. `damaged_more` has the others:
+//!
+//! - `after`: a process leaves the store in another way. It ends with no new
+//!   open, or in a stream that still ran at the commit, or after a stream with
+//!   an error, or after a barrier that the next session builds on.
+//! - `then a GC`: the store had a GC before the damage. A Writer opens it,
+//!   commits and runs GCs. A live object that it could read before can be read
+//!   after. `new host`: with an empty log and an empty local space.
+//! - `records`: a byte of a synced record is wrong, and more records come
+//!   after it. The replay gives all records, or Corrupt. The last record stays
+//!   good: one with a wrong end looks like one that a crash cut.
+//! - `heals`: the damage goes away during a GC. The live set survives.
 
 use super::common::{Cases, Check, Say, head, head_number, ids, objects, put, weakness, writer};
 use crate::{BOTH, Backend, Lab, Outcome, Property};
@@ -22,12 +35,12 @@ pub(crate) const PROPERTY: Property = Property {
     run,
 };
 
-const N: usize = 5;
-const LEN: usize = 700;
+pub(super) const N: usize = 5;
+pub(super) const LEN: usize = 700;
 
 /// The damage.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Harm {
+pub(super) enum Harm {
     /// Cut to nothing.
     Empty,
     /// Cut to 10 bytes.
@@ -64,7 +77,7 @@ impl Harm {
         }
     }
 
-    fn flip(self, len: u64) -> u64 {
+    pub(super) fn flip(self, len: u64) -> u64 {
         match self {
             Harm::FlipFirst => len / 8,
             Harm::FlipMiddle => len / 2,
@@ -102,7 +115,7 @@ fn store(lab: &Lab, model: CrashModel) -> Check<(Arc<dyn World>, Sets)> {
 }
 
 /// Damages one value for good. False: the damage changes nothing.
-fn harm(world: &dyn World, space: Space, name: &str, harm: Harm) -> Check<bool> {
+pub(super) fn harm(world: &dyn World, space: Space, name: &str, harm: Harm) -> Check<bool> {
     let Some(f) = world.faults() else {
         return Ok(false);
     };
@@ -158,10 +171,10 @@ fn harm(world: &dyn World, space: Space, name: &str, harm: Harm) -> Check<bool> 
 }
 
 /// Checks one open session.
-fn look(s: &dyn Session, sets: &Sets, how: &str) -> Check {
+pub(super) fn look(s: &dyn Session, number: usize, all: &[Vec<u8>], how: &str) -> Check {
     match s.head() {
         Ok(Some(_)) => {
-            if head_number(s)?.0 != 3 {
+            if head_number(s)?.0 != number {
                 return Err(format!("{how}: an older head came back"));
             }
         }
@@ -169,8 +182,7 @@ fn look(s: &dyn Session, sets: &Sets, how: &str) -> Check {
         Err(e) if e.kind == ErrorKind::Corrupt => {}
         Err(e) => return Err(format!("{how}: head gave {e}")),
     }
-    let all: Vec<Vec<u8>> = sets.concat();
-    for (i, id) in ids(&all).into_iter().enumerate() {
+    for (i, id) in ids(all).into_iter().enumerate() {
         let mut got = None;
         let read = s.get(&[id], Exec::Host, &mut |_, d| {
             got = Some(d.map(<[u8]>::to_vec));
@@ -215,7 +227,7 @@ fn one(lab: &Lab, model: CrashModel, space: Space, place: usize, what: Harm) -> 
     // The Writer comes last: it may change the store.
     for mode in [OpenMode::Reader, OpenMode::Writer, OpenMode::Reader] {
         match lab.candidate.open(&world, mode) {
-            Ok(s) => look(&*s, &sets, &format!("{mode:?}")).map_err(of)?,
+            Ok(s) => look(&*s, 3, &sets.concat(), &format!("{mode:?}")).map_err(of)?,
             Err(e) if e.kind == ErrorKind::Corrupt => {
                 weakness(
                     PROPERTY.name,
@@ -254,6 +266,7 @@ fn run(lab: &Lab, model: CrashModel) -> Outcome {
         };
         cases.add(&format!("{what:?}"), r);
     }
+    super::damaged_more::add(lab, model, &mut cases);
     cases.outcome()
 }
 
