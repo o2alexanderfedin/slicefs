@@ -106,6 +106,11 @@ pub trait RefStore: Send + Sync {
     fn cas(&self, ep: Epoch, expected: Option<&Version>, new: &[u8]) -> Result<Version>;
     /// After Ok every earlier change survives a crash.
     fn barrier(&self, ep: Epoch) -> Result<()>;
+    /// Notes for all sessions that a barrier of the blobs or of the ref
+    /// failed. The note need not survive a crash.
+    fn note_loss(&self, ep: Epoch) -> Result<()>;
+    /// Changes with each note. `None` where no barrier can fail.
+    fn losses(&self) -> Result<Option<Version>>;
 }
 
 /// The write log. It is a journal of the host (D2).

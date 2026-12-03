@@ -9,7 +9,7 @@
 use crate::contract::{BlobId, PACK};
 use lab_facade::{ErrorKind, HeadRecord, ObjId, Result, StoreError, Version};
 
-const MAGIC: &[u8; 4] = b"sBh2";
+const MAGIC: &[u8; 4] = b"sBh3";
 const HASH: usize = 32;
 /// The most epochs with a mark of their own.
 const MARKS: usize = 256;
@@ -25,6 +25,38 @@ pub struct LogPos {
     pub epoch: u64,
 }
 
+/// The marks of one epoch: ranges of pack numbers, in order. The end is not a
+/// part of a range.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Marks {
+    pub epoch: u32,
+    pub ranges: Vec<(u32, u32)>,
+}
+
+impl Marks {
+    /// Adds a range and joins the ones that touch.
+    fn add(&mut self, from: u32, to: u32) {
+        if from >= to {
+            return;
+        }
+        self.ranges.push((from, to));
+        self.ranges.sort_unstable();
+        let mut out: Vec<(u32, u32)> = Vec::with_capacity(self.ranges.len());
+        for (from, to) in self.ranges.drain(..) {
+            match out.last_mut().filter(|l| from <= l.1) {
+                Some(l) => l.1 = l.1.max(to),
+                None => out.push((from, to)),
+            }
+        }
+        self.ranges = out;
+    }
+
+    fn has(&self, seq: u32) -> bool {
+        let n = self.ranges.partition_point(|r| r.0 <= seq);
+        n > 0 && seq < self.ranges[n - 1].1
+    }
+}
+
 /// The value.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct HeadValue {
@@ -36,11 +68,13 @@ pub struct HeadValue {
     pub commits: u64,
     /// The logs. One host never looks at the entry of another one.
     pub logs: Vec<LogPos>,
-    /// An epoch and a number: each pack of this epoch below the number was
-    /// whole and synced, if it is there. So a shorter one is damaged. Of any
-    /// other pack no sync is known.
-    pub marks: Vec<(u32, u32)>,
-    /// The packs of the epochs below this one count as synced.
+    /// How often a GC changed the list of doomed packs. A Reader that loads
+    /// sees by this that packs went beside it.
+    pub moves: u64,
+    /// For each epoch the packs that were whole and synced, if they are there.
+    /// So a shorter one is damaged.
+    pub marks: Vec<Marks>,
+    /// The epochs below this one have no marks any more.
     pub floor: u32,
     /// Packs that do not count any more and that will be removed.
     pub doomed: Vec<BlobId>,
@@ -90,10 +124,15 @@ impl HeadValue {
         }
         b.extend(self.floor.to_le_bytes());
         b.extend((self.marks.len() as u32).to_le_bytes());
-        for (epoch, seq) in &self.marks {
-            b.extend(epoch.to_le_bytes());
-            b.extend(seq.to_le_bytes());
+        for m in &self.marks {
+            b.extend(m.epoch.to_le_bytes());
+            b.extend((m.ranges.len() as u32).to_le_bytes());
+            for (from, to) in &m.ranges {
+                b.extend(from.to_le_bytes());
+                b.extend(to.to_le_bytes());
+            }
         }
+        b.extend(self.moves.to_le_bytes());
         b.extend((self.doomed.len() as u32).to_le_bytes());
         for id in &self.doomed {
             b.extend(id.epoch.to_le_bytes());
@@ -141,8 +180,16 @@ impl HeadValue {
         }
         v.floor = f.u32()?;
         for _ in 0..f.u32()? {
-            v.marks.push((f.u32()?, f.u32()?));
+            let mut m = Marks {
+                epoch: f.u32()?,
+                ranges: Vec::new(),
+            };
+            for _ in 0..f.u32()? {
+                m.ranges.push((f.u32()?, f.u32()?));
+            }
+            v.marks.push(m);
         }
+        v.moves = f.u64()?;
         for _ in 0..f.u32()? {
             v.doomed.push(BlobId {
                 kind: PACK,
@@ -189,19 +236,32 @@ impl HeadValue {
 
     /// True when the pack was synced, if it is there.
     pub fn synced(&self, id: BlobId) -> bool {
-        let below = |m: &(u32, u32)| m.0 == id.epoch && id.seq < m.1;
-        id.epoch < self.floor || self.marks.iter().any(below)
+        let at = self.marks.binary_search_by_key(&id.epoch, |m| m.epoch);
+        at.is_ok_and(|at| self.marks[at].has(id.seq))
     }
 
-    /// The packs of this epoch below the number are synced.
-    pub fn mark(&mut self, epoch: u32, seq: u32) {
-        match self.marks.last_mut().filter(|m| m.0 == epoch) {
-            Some(m) => m.1 = m.1.max(seq),
-            None => self.marks.push((epoch, seq)),
+    /// True when a pack that is shorter can be a damaged one. With no marks
+    /// any more nobody can say, so it counts as damaged.
+    pub fn was_whole(&self, id: BlobId) -> bool {
+        id.epoch < self.floor || self.synced(id)
+    }
+
+    /// The packs of this epoch in the range are synced.
+    pub fn mark(&mut self, epoch: u32, (from, to): (u32, u32)) {
+        if epoch < self.floor || from >= to {
+            return;
         }
-        // Later writers synced the packs of the oldest epochs many times.
+        let at = match self.marks.binary_search_by_key(&epoch, |m| m.epoch) {
+            Ok(at) => at,
+            Err(at) => {
+                let ranges = Vec::new();
+                self.marks.insert(at, Marks { epoch, ranges });
+                at
+            }
+        };
+        self.marks[at].add(from, to);
         while self.marks.len() > MARKS {
-            self.floor = self.marks.remove(0).0 + 1;
+            self.floor = self.marks.remove(0).epoch + 1;
         }
     }
 
@@ -231,7 +291,17 @@ mod tests {
                     from: 11,
                     epoch: 6,
                 }],
-                marks: vec![(5, 9), (6, 3)],
+                marks: vec![
+                    Marks {
+                        epoch: 5,
+                        ranges: vec![(0, 9), (11, 12)],
+                    },
+                    Marks {
+                        epoch: 6,
+                        ranges: vec![(0, 3)],
+                    },
+                ],
+                moves: 12,
                 floor: 4,
                 doomed: vec![BlobId {
                     kind: PACK,
@@ -263,16 +333,22 @@ mod tests {
             epoch,
             seq,
         };
-        v.mark(2, 5);
-        v.mark(4, 1);
-        v.mark(4, 3);
-        assert!(v.synced(pack(2, 4)) && v.synced(pack(4, 2)));
-        // A late pack of an older writer.
+        v.mark(4, (0, 1));
+        v.mark(2, (6, 8));
+        v.mark(2, (0, 5));
+        v.mark(4, (0, 3));
+        v.mark(4, (3, 3));
+        assert!(v.synced(pack(2, 4)) && v.synced(pack(4, 2)) && v.synced(pack(2, 7)));
+        // A late pack of an older writer, or one that a stream had not ended.
         assert!(!v.synced(pack(2, 5)) && !v.synced(pack(3, 0)) && !v.synced(pack(4, 3)));
+        v.mark(2, (5, 6));
+        assert_eq!(v.marks[0].ranges, [(0, 8)]);
         for epoch in 5..5 + MARKS as u32 {
-            v.mark(epoch, 1);
+            v.mark(epoch, (0, 1));
         }
-        assert_eq!(v.marks.len(), MARKS);
-        assert!(v.synced(pack(2, 5)) && !v.synced(pack(5, 1)));
+        // No sync is known of them any more, but a cut one is not dropped.
+        assert_eq!((v.marks.len(), v.floor), (MARKS, 5));
+        assert!(!v.synced(pack(2, 4)) && v.was_whole(pack(2, 9)));
+        assert!(v.synced(pack(5, 0)) && !v.was_whole(pack(5, 1)));
     }
 }

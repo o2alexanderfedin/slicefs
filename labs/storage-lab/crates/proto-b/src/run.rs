@@ -184,6 +184,33 @@ impl Run {
     }
 }
 
+/// The ids of two runs of ids.
+fn join(scratch: &Arc<dyn Scratch>, a: &Run, b: &Run) -> Result<Run> {
+    const STEP: usize = 256;
+    let mut w = RunWriter::new(scratch, ID)?;
+    let mut after: Option<ObjId> = None;
+    loop {
+        let x = a.after(after.as_ref(), STEP)?;
+        let y = b.after(after.as_ref(), STEP)?;
+        // Up to the first end of a part that has more.
+        let full = [&x, &y].into_iter().filter(|p| p.len() == STEP);
+        let end = full.filter_map(|p| p.last().cloned()).min();
+        let mut all: BTreeSet<Vec<u8>> = x.into_iter().chain(y).collect();
+        if let Some(end) = &end {
+            all.retain(|r| r <= end);
+        }
+        for rec in &all {
+            w.push(rec)?;
+        }
+        match end {
+            Some(end) => after = end[..].try_into().ok().map(ObjId),
+            None => break,
+        }
+    }
+    w.finish()?;
+    Ok(w.done())
+}
+
 /// A set of ids that spills to runs.
 pub struct IdSet {
     scratch: Arc<dyn Scratch>,
@@ -211,6 +238,15 @@ impl IdSet {
             w.finish()?;
             self.runs.push(w.done());
             self.mem.clear();
+        }
+        // Each run is more than twice as long as the next one, so there are
+        // few. After an error the runs stay, and the next add tries again.
+        while let [.., a, b] = &self.runs[..]
+            && a.count <= 2 * b.count
+        {
+            let both = join(&self.scratch, a, b)?;
+            self.runs.truncate(self.runs.len() - 2);
+            self.runs.push(both);
         }
         self.mem.insert(*id);
         Ok(())
@@ -333,7 +369,9 @@ mod tests {
         for i in 0..95 {
             set.add(&id(i)).unwrap();
         }
-        assert_eq!(set.runs.len(), 9);
+        assert!(set.runs.len() <= 4);
+        // Some come again.
+        (20..60).for_each(|i| set.add(&id(i)).unwrap());
         assert!((0..95).all(|i| set.has(&id(i)).unwrap()));
         assert!((95..200).all(|i| !set.has(&id(i)).unwrap()));
     }

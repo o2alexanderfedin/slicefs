@@ -4,8 +4,8 @@ mod common;
 
 use common::{DirWorld, Dirs, NoPlace, new_world, wait_parked, world};
 use lab_facade::{
-    Candidate, CrashModel, ErrorKind, Exec, Fault, FaultRule, HeadRecord, ObjId, OpenMode, Rng,
-    SeededSource, Session, Source, Space, Version, World, WorldSpec, put_all,
+    Candidate, CrashModel, ErrorKind, Exec, Fault, FaultRule, HeadRecord, ObjId, OpenMode, PutCond,
+    Rng, SeededSource, Session, Source, Space, Version, World, WorldSpec, put_all,
 };
 use lab_proto_b::{ProtoB, Sizes};
 use std::sync::{Arc, Barrier};
@@ -112,8 +112,18 @@ fn a_hit_on_a_late_pack_is_durable_after_the_commit() {
         new.gc_begin().unwrap();
         assert_eq!(found(&*new, &late), 4, "the GC found the late pack");
         put(&*new, &late);
-        commit(&*new, 2);
+        // The note of the failed sync stops this session, so nothing counts as
+        // saved. The caller opens again.
+        let r = new.commit(version(&*new).as_ref(), &head(2));
         drop(new);
+        if model == CrashModel::DirtyWindow {
+            assert_eq!(r.unwrap_err().kind, ErrorKind::Io);
+            let s = open(&world);
+            put(&*s, &late);
+            commit(&*s, 2);
+        } else {
+            r.unwrap();
+        }
         world.crash();
         assert_eq!(found(&*open(&world), &late), 4, "{model:?}");
     }
@@ -433,4 +443,122 @@ fn a_commit_says_nothing_of_a_stream_that_ends_later() {
     let mut buf = vec![0; 1 << 20];
     let n = open(&world).read_stream(&stream, 0, &mut buf).unwrap();
     assert_eq!(n, 1 << 20);
+}
+
+/// Keeps the first half of each pack.
+fn cut_packs(world: &Arc<dyn World>) {
+    let blobs = world.blobs().unwrap();
+    for name in world.faults().unwrap().names(Space::Blob) {
+        let (len, _) = blobs.head(&name).unwrap().unwrap();
+        let mut half = vec![0; len as usize / 2];
+        blobs.get_range(&name, 0, &mut half).unwrap();
+        blobs.put(&name, &half, PutCond::Always).unwrap();
+    }
+    blobs.sync().unwrap();
+}
+
+/// N1, and a bit more: no head needs the object yet, only a log record.
+#[test]
+fn a_pack_that_a_barrier_saved_is_never_dropped() {
+    for model in MODELS {
+        let world = new_world(model);
+        let s = open(&world);
+        put(&*s, &objects(1, 3));
+        s.barrier().unwrap();
+        s.log_append(b"names the objects").unwrap();
+        s.fsync().unwrap();
+        drop(s);
+        world.crash();
+        cut_packs(&world);
+        // The open after the next one has the mark from the head.
+        for _ in 0..2 {
+            let s = open(&world);
+            let one = [ObjId::of(&objects(1, 1)[0])];
+            let e = s.get(&one, Exec::Auto, &mut |_, _| Ok(())).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Corrupt, "{model:?}");
+        }
+    }
+}
+
+/// N8. TimedOut changed nothing, so it stops no open.
+#[test]
+fn a_timeout_at_a_removal_does_not_stop_the_open() {
+    let world = new_world(CrashModel::AckDurable);
+    let s = open(&world);
+    put(&*s, &objects(1, 3));
+    put(&*s, &objects(2, 3));
+    commit(&*s, 1);
+    let t = s.gc_begin().unwrap();
+    s.gc_feed(t, &ids(&objects(1, 3))).unwrap();
+    fails(&world, Space::Blob, "delete", Fault::TimedOut, 2);
+    assert!(s.gc_finish(t, Exec::Auto).is_err());
+    drop(s);
+    let s = open(&world);
+    assert_eq!(found(&*s, &objects(1, 3)), 3);
+    for op in ["get_range", "list"] {
+        fails(&world, Space::Blob, op, Fault::TimedOut, 1);
+        assert_eq!(found(&*open(&world), &objects(1, 3)), 3);
+    }
+}
+
+/// N9. An old writer does not give an old list.
+#[test]
+fn a_scan_of_an_old_writer_gives_a_conflict() {
+    let world = new_world(CrashModel::AckDurable);
+    let old = open(&world);
+    assert!(old.scan(None, 10).unwrap().items.is_empty());
+    let new = open(&world);
+    put(&*new, &objects(1, 4));
+    commit(&*new, 1);
+    let e = old.scan(None, 10).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::CasConflict);
+}
+
+/// N5. Also when the next session asks for nothing.
+#[test]
+fn a_commit_saves_what_a_failed_sync_lost() {
+    let world = new_world(CrashModel::DirtyWindow);
+    let s = open(&world);
+    put(&*s, &objects(1, 4));
+    fails(&world, Space::Blob, "sync", Fault::SyncFails, 1);
+    s.barrier().unwrap_err();
+    drop(s);
+    let s = open(&world);
+    commit(&*s, 1);
+    // The copies are sound, and the old pack goes at a GC.
+    gc(&*s, &objects(1, 4));
+    assert_eq!(world.faults().unwrap().names(Space::Blob).len(), 1);
+    drop(s);
+    world.crash();
+    assert_eq!(found(&*open(&world), &objects(1, 4)), 4);
+}
+
+/// A failed sync of an older session stops the new one. The next one is good.
+#[test]
+fn a_note_of_a_failed_sync_stops_the_other_session() {
+    let world = new_world(CrashModel::DirtyWindow);
+    let old = open(&world);
+    put(&*old, &objects(1, 4));
+    let f = world.faults().unwrap();
+    f.hold(Space::Blob, "sync", true).unwrap();
+    let new = std::thread::scope(|sc| {
+        let b = sc.spawn(|| old.barrier());
+        wait_parked(f, Space::Blob, "sync", 1);
+        let new = open(&world);
+        put(&*new, &objects(2, 4));
+        fails(&world, Space::Blob, "sync", Fault::SyncFails, 1);
+        f.hold(Space::Blob, "sync", false).unwrap();
+        b.join().unwrap().unwrap_err();
+        f.clear();
+        new
+    });
+    assert_eq!(new.barrier().unwrap_err().kind, ErrorKind::Io);
+    assert_eq!(new.commit(None, &head(1)).unwrap_err().kind, ErrorKind::Io);
+    drop(new);
+    let s = open(&world);
+    put(&*s, &objects(2, 4));
+    commit(&*s, 1);
+    drop(s);
+    world.crash();
+    assert_eq!(found(&*open(&world), &objects(2, 4)), 4);
 }
