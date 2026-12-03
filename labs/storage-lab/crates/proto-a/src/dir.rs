@@ -6,7 +6,7 @@ use lab_facade::{ErrorKind, LocalSpace, Page, Result, StoreError, Version, World
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub struct DirHome {
@@ -27,10 +27,23 @@ fn no(op: &'static str) -> impl Fn(io::Error) -> StoreError {
     }
 }
 
+/// Makes a directory, and makes its name durable.
+fn make_dir(dir: &Path) -> Result<()> {
+    let op = "open";
+    if dir.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir).map_err(no(op))?;
+    let Some(up) = dir.parent() else {
+        return Ok(());
+    };
+    File::open(up).and_then(|d| d.sync_all()).map_err(no(op))
+}
+
 impl DirHome {
     /// Makes the directory when it is not there.
     pub fn new(world: Arc<dyn World>, dir: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&dir).map_err(no("open"))?;
+        make_dir(&dir)?;
         Ok(DirHome { world, dir })
     }
 
@@ -157,7 +170,7 @@ pub struct DirHead {
 
 impl DirHead {
     pub fn new(dir: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&dir).map_err(no("open"))?;
+        make_dir(&dir)?;
         Ok(DirHead { dir })
     }
 

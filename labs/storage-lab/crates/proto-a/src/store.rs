@@ -3,7 +3,7 @@
 
 use crate::files::{FileKey, FileStore, Ns, ReadReq, epoch_of, list_all};
 use crate::gc::{Gate, GcBox};
-use crate::index::{Index, Run};
+use crate::index::{Index, Run, all_of};
 use crate::journal::{Journal, Tail};
 use crate::pack::{self, MAX_OBJECT};
 use crate::root::{Head, Root, Seen};
@@ -311,7 +311,7 @@ impl Store {
                 }
                 continue;
             }
-            let file = match Sorted::open(fs, key, ENTRY) {
+            let file = match self.sealed_idx(key) {
                 Ok(Some(f)) => Some(f),
                 Ok(None) => None,
                 // The Idx file is damaged, and the pack has the same entries.
@@ -344,6 +344,22 @@ impl Store {
         }
         runs.reverse();
         Ok(runs)
+    }
+
+    /// The Idx file of a pack that the manifest does not have. A failed sync
+    /// can have lost its name, so a Writer writes it again. Its bytes were
+    /// synced before it had its name.
+    fn sealed_idx(&self, key: FileKey) -> Result<Option<Sorted>> {
+        let fs = &*self.fs;
+        let file = Sorted::open(fs, key, ENTRY)?;
+        if let Some(file) = &file
+            && self.writer
+            && fs.info(Ns::Idx).local
+        {
+            let d = encode_all(key, ENTRY, &all_of(fs, file)?.concat());
+            fs.put_durable(key, &d)?;
+        }
+        Ok(file)
     }
 
     /// The entries of a pack that the Dead file has, by their offset.

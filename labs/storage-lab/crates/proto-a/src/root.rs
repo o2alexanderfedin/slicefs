@@ -65,7 +65,7 @@ pub struct Root {
 }
 
 /// A number that does not come again in practice.
-fn nonce() -> u64 {
+pub fn nonce() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let mut h = blake3::Hasher::new();
@@ -201,9 +201,19 @@ pub struct Seen {
     pub at: Option<Version>,
 }
 
+/// What the sessions of a host tell each other about failed syncs. A failed
+/// sync loses what any session wrote before it.
+pub trait Note: Send + Sync {
+    /// This session had a failed sync.
+    fn leave(&self);
+    /// Gives Io when a session left a note since this one began.
+    fn check(&self) -> Result<()>;
+}
+
 /// The head of a store.
 pub struct Head {
     cell: Box<dyn HeadCell>,
+    note: Arc<dyn Note>,
     /// A sync failed, so this session promises nothing more.
     broken: AtomicBool,
 }
@@ -213,9 +223,10 @@ fn passing(kind: ErrorKind) -> bool {
 }
 
 impl Head {
-    pub fn new(cell: Box<dyn HeadCell>) -> Self {
+    pub fn new(cell: Box<dyn HeadCell>, note: Arc<dyn Note>) -> Self {
         Head {
             cell,
+            note,
             broken: AtomicBool::new(false),
         }
     }
@@ -253,8 +264,10 @@ impl Head {
         let r = again(|| self.cell.sync());
         if r.as_ref().is_err_and(|e| e.kind == ErrorKind::Io) {
             self.broken.store(true, Ordering::SeqCst);
+            self.note.leave();
         }
-        r
+        r?;
+        self.note.check()
     }
 
     /// Puts `new` in the place of `old`; it is not durable yet. CasConflict:
@@ -345,6 +358,13 @@ mod tests {
         lose: AtomicBool,
     }
 
+    impl Note for () {
+        fn leave(&self) {}
+        fn check(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
     impl HeadCell for Arc<Late> {
         fn get(&self) -> Result<Option<(Vec<u8>, Version)>> {
             Ok(self.value.lock().unwrap().clone())
@@ -374,7 +394,7 @@ mod tests {
     #[test]
     fn a_request_that_can_still_arrive_is_ambiguous() {
         let late = Arc::new(Late::default());
-        let head = Head::new(Box::new(late.clone()));
+        let head = Head::new(Box::new(late.clone()), Arc::new(()));
         let seen = head.take_over().unwrap();
         let next = seen.root.next();
         late.lose.store(true, Ordering::SeqCst);
@@ -395,7 +415,7 @@ mod tests {
     #[test]
     fn an_open_that_published_nothing_is_transient() {
         let late = Arc::new(Late::default());
-        let head = Head::new(Box::new(late.clone()));
+        let head = Head::new(Box::new(late.clone()), Arc::new(()));
         late.lose.store(true, Ordering::SeqCst);
         let e = head.take_over().err().unwrap();
         assert_eq!(e.kind, ErrorKind::Transient);
