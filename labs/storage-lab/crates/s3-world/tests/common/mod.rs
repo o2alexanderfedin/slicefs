@@ -330,7 +330,7 @@ pub fn check_stub(endpoint: &str) {
     };
     let all = lab_conformance::all();
     let p = all.iter().find(|p| p.name == "root_after_objects").unwrap();
-    for model in lab.models() {
+    for model in lab.models(p) {
         assert_eq!((p.run)(&lab, model), Outcome::Pass);
     }
 }
