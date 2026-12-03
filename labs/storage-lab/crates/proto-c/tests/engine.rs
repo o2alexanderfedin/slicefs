@@ -1,0 +1,469 @@
+//! Rules of this design that the suite does not look at.
+
+mod common;
+
+use common::{small, world, writer};
+use lab_conformance::BOTH;
+use lab_facade::{
+    Candidate, CrashModel, ErrorKind, Exec, Fault, FaultRule, HeadRecord, ObjId, OpenMode, Rng,
+    Session, Space, World, get_all, names, put_all,
+};
+use lab_proto_c::{ProtoC, Tuning};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+fn objects(seed: u64, n: usize, len: usize) -> Vec<Vec<u8>> {
+    let mut rng = Rng::new(seed);
+    (0..n)
+        .map(|i| {
+            let mut d = vec![0; len + i];
+            rng.fill(&mut d);
+            d
+        })
+        .collect()
+}
+
+fn put(s: &dyn Session, all: &[Vec<u8>]) -> Vec<ObjId> {
+    let items: Vec<&[u8]> = all.iter().map(Vec::as_slice).collect();
+    let mut ids = Vec::new();
+    put_all(s, &items, &mut ids).expect("put");
+    ids
+}
+
+/// How many of the objects are there with the right bytes.
+fn count(s: &dyn Session, all: &[Vec<u8>]) -> usize {
+    let ids: Vec<ObjId> = all.iter().map(|d| ObjId::of(d)).collect();
+    let mut n = 0;
+    get_all(s, &ids, Exec::Host, &mut |i, d| {
+        if let Some(d) = d {
+            assert_eq!(d, all[i], "wrong bytes");
+            n += 1;
+        }
+        Ok(())
+    })
+    .expect("get");
+    n
+}
+
+fn gc(s: &dyn Session, live: &[Vec<u8>]) -> lab_facade::GcReport {
+    let mut ids: Vec<ObjId> = live.iter().map(|d| ObjId::of(d)).collect();
+    ids.sort();
+    let t = s.gc_begin().expect("gc_begin");
+    for part in ids.chunks(100) {
+        s.gc_feed(t, part).expect("gc_feed");
+    }
+    s.gc_finish(t, Exec::Host).expect("gc_finish")
+}
+
+fn head(number: u64) -> HeadRecord {
+    HeadRecord {
+        number,
+        root: None,
+        payload: Vec::new(),
+    }
+}
+
+fn packs(w: &Arc<dyn World>) -> Vec<String> {
+    w.faults().unwrap().names(Space::Blob)
+}
+
+fn counter(w: &Arc<dyn World>, name: &str) -> u64 {
+    w.meter().snapshot().get(name).copied().unwrap_or(0)
+}
+
+/// An older session is inside its GC, after the last check of its epoch. A
+/// new Writer opens and uses an object that the old one calls dead. The old
+/// GC must remove no pack.
+#[test]
+fn a_gc_that_a_new_writer_passes_removes_nothing() {
+    for model in BOTH {
+        // The old GC parks at each of these calls.
+        for (space, op) in [(Space::Blob, "list"), (Space::Ref, "cas")] {
+            let w = world(*model);
+            let f = w.faults().unwrap();
+            let old = writer(&w, small());
+            let (live, dead) = (objects(1, 9, 500), objects(2, 9, 500));
+            put(&*old, &live);
+            put(&*old, &dead);
+            old.commit(None, &head(1)).expect("commit");
+            let t = old.gc_begin().expect("gc_begin");
+            f.hold(space, op, true).unwrap();
+            std::thread::scope(|sc| {
+                let g = sc.spawn(|| old.gc_finish(t, Exec::Host));
+                while f.parked(space, op) == 0 {
+                    std::thread::yield_now();
+                }
+                f.hold(space, op, false).unwrap();
+                let new = writer(&w, small());
+                assert_eq!(put(&*new, &dead).len(), dead.len());
+                new.barrier().expect("barrier");
+                // The old one ended first or came too late. Either way every
+                // object of the new session is there.
+                let _ = g.join().unwrap();
+                assert_eq!(count(&*new, &dead), dead.len(), "{model:?} {op}");
+                drop(new);
+                w.crash();
+                let new = writer(&w, small());
+                assert_eq!(count(&*new, &dead), dead.len(), "{model:?} {op}");
+            });
+        }
+    }
+}
+
+/// The same, with no race: a new Writer is open, and then the old GC comes to
+/// its removal.
+#[test]
+fn a_removal_after_a_new_writer_gives_cas_conflict() {
+    for model in BOTH {
+        let w = world(*model);
+        let f = w.faults().unwrap();
+        let tuning = Tuning {
+            index_in_ram: 1000,
+            ..small()
+        };
+        let old = writer(&w, tuning);
+        let (live, dead) = (objects(1, 9, 500), objects(2, 9, 500));
+        for (a, b) in live.iter().zip(&dead) {
+            put(&*old, std::slice::from_ref(a));
+            put(&*old, std::slice::from_ref(b));
+        }
+        old.commit(None, &head(1)).expect("commit");
+        let mut ids: Vec<ObjId> = live.iter().map(|d| ObjId::of(d)).collect();
+        ids.sort();
+        let t = old.gc_begin().expect("gc_begin");
+        old.gc_feed(t, &ids).expect("gc_feed");
+        // The old GC parks at its first copy. An open does not make this call.
+        f.hold(Space::Blob, "upload_begin", true).unwrap();
+        let new = std::thread::scope(|sc| {
+            let g = sc.spawn(|| old.gc_finish(t, Exec::Host));
+            while f.parked(Space::Blob, "upload_begin") == 0 {
+                assert!(!g.is_finished(), "the GC copied nothing");
+                std::thread::yield_now();
+            }
+            let new = writer(&w, tuning);
+            put(&*new, &dead);
+            new.barrier().expect("barrier");
+            f.hold(Space::Blob, "upload_begin", false).unwrap();
+            let e = g.join().unwrap().unwrap_err();
+            assert_eq!(e.kind, ErrorKind::CasConflict);
+            new
+        });
+        assert_eq!(count(&*new, &dead), dead.len());
+        assert_eq!(count(&*new, &live), live.len());
+        // The copies of the old GC go with the next GC.
+        gc(&*new, &live);
+        assert_eq!(count(&*new, &live), live.len());
+        assert_eq!(count(&*new, &dead), 0);
+    }
+}
+
+/// The old GC published its removal first. The new Writer sees that and does
+/// not use these packs.
+#[test]
+fn a_new_writer_does_not_use_doomed_packs() {
+    for model in BOTH {
+        let w = world(*model);
+        let f = w.faults().unwrap();
+        let old = writer(&w, small());
+        let dead = objects(2, 9, 500);
+        put(&*old, &dead);
+        old.commit(None, &head(1)).expect("commit");
+        let t = old.gc_begin().expect("gc_begin");
+        // The old GC removes packs here.
+        f.hold(Space::Blob, "delete", true).unwrap();
+        std::thread::scope(|sc| {
+            let g = sc.spawn(|| old.gc_finish(t, Exec::Host));
+            while f.parked(Space::Blob, "delete") == 0 {
+                assert!(!g.is_finished(), "the GC made no delete");
+                std::thread::yield_now();
+            }
+            // Here the packs are published as doomed. The new Writer sees
+            // that and does not use them.
+            let new = std::thread::scope(|s2| {
+                let o = s2.spawn(|| writer(&w, small()));
+                while f.parked(Space::Blob, "delete") < 2 && !o.is_finished() {
+                    std::thread::yield_now();
+                }
+                f.hold(Space::Blob, "delete", false).unwrap();
+                o.join().unwrap()
+            });
+            assert_eq!(count(&*new, &dead), 0);
+            put(&*new, &dead);
+            new.barrier().expect("barrier");
+            let _ = g.join().unwrap();
+            assert_eq!(count(&*new, &dead), dead.len());
+        });
+    }
+}
+
+/// A list that leaves packs out at the open hides objects until the next GC,
+/// which takes the packs in. It does not remove them.
+#[test]
+fn a_pack_that_the_list_of_an_open_left_out_comes_back() {
+    for model in BOTH {
+        let w = world(*model);
+        let f = w.faults().unwrap();
+        let s = writer(&w, small());
+        let live = objects(1, 40, 300);
+        put(&*s, &live);
+        s.commit(None, &head(1)).expect("commit");
+        drop(s);
+        let rule = f
+            .inject(FaultRule {
+                space: Space::Blob,
+                op: "list",
+                fault: Fault::ListSkips,
+                skip: 0,
+                times: 1,
+            })
+            .unwrap();
+        let s = writer(&w, small());
+        assert_eq!(f.fired(rule), 1);
+        assert!(count(&*s, &live) < live.len(), "nothing was left out");
+        gc(&*s, &live);
+        assert_eq!(count(&*s, &live), live.len());
+        drop(s);
+        w.crash();
+        assert_eq!(count(&*writer(&w, small()), &live), live.len());
+    }
+}
+
+/// The objects of a put that runs at `gc_begin` survive, also when they are
+/// not in the live set. `gc_begin` does not wait for the put.
+#[test]
+fn a_put_that_runs_at_gc_begin_is_pinned() {
+    for model in BOTH {
+        let w = world(*model);
+        let f = w.faults().unwrap();
+        let s = writer(&w, small());
+        let hit = objects(1, 9, 400);
+        put(&*s, &hit);
+        s.commit(None, &head(1)).expect("commit");
+        // A put reads the index here. A GC does not before its sweep.
+        f.hold(Space::Local, "read_at", true).unwrap();
+        std::thread::scope(|sc| {
+            let p = sc.spawn(|| put(&*s, &hit));
+            while f.parked(Space::Local, "read_at") == 0 {
+                assert!(!p.is_finished(), "the put did not park");
+                std::thread::yield_now();
+            }
+            let t = s.gc_begin().expect("gc_begin");
+            f.hold(Space::Local, "read_at", false).unwrap();
+            p.join().unwrap();
+            let r = s.gc_finish(t, Exec::Host).expect("gc_finish");
+            assert_eq!(r.removed_objects, 0);
+        });
+        assert_eq!(count(&*s, &hit), hit.len());
+    }
+}
+
+/// Puts, gets and GCs run beside each other.
+#[test]
+fn puts_and_gets_beside_gcs_lose_nothing() {
+    for (model, tuning) in [
+        (CrashModel::DirtyWindow, small()),
+        (CrashModel::AckDurable, small()),
+        (CrashModel::AckDurable, Tuning::default()),
+    ] {
+        let w = world(model);
+        let s = writer(&w, tuning);
+        let live = objects(1, 30, 400);
+        put(&*s, &live);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            for k in 0..3 {
+                let (s, live, stop) = (&s, &live, &stop);
+                sc.spawn(move || {
+                    let mut round = 0;
+                    while !stop.load(Ordering::SeqCst) {
+                        // Half of the objects are the same in each thread and
+                        // each round, so they are dead and put again often.
+                        let mut set = objects(50, 8, 300);
+                        set.extend(objects(1000 * (k + 1) + round % 5, 4, 300));
+                        put(&**s, &set);
+                        assert_eq!(count(&**s, live), live.len());
+                        round += 1;
+                    }
+                });
+            }
+            for n in 0..30 {
+                let t = s.gc_begin().expect("gc_begin");
+                let mine = objects(9000 + n, 6, 350);
+                put(&*s, &mine);
+                let again = objects(50, 8, 300);
+                put(&*s, &again);
+                let mut ids: Vec<ObjId> = live.iter().map(|d| ObjId::of(d)).collect();
+                ids.sort();
+                s.gc_feed(t, &ids).expect("gc_feed");
+                s.gc_finish(t, Exec::Host).expect("gc_finish");
+                assert_eq!(count(&*s, &live), live.len());
+                assert_eq!(count(&*s, &mine), mine.len());
+                assert_eq!(count(&*s, &again), again.len());
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        s.barrier().expect("barrier");
+        drop(s);
+        w.crash();
+        let s = writer(&w, tuning);
+        assert_eq!(count(&*s, &live), live.len());
+    }
+}
+
+/// A GC gives space back: dead packs go, and a pack with many dead bytes is
+/// copied. A GC with nothing to do copies nothing.
+#[test]
+fn a_gc_gives_space_back() {
+    let w = world(CrashModel::DirtyWindow);
+    let s = writer(&w, small());
+    let (live, dead) = (objects(1, 20, 400), objects(2, 20, 400));
+    for (a, b) in live.iter().zip(&dead) {
+        put(&*s, std::slice::from_ref(a));
+        put(&*s, std::slice::from_ref(b));
+    }
+    s.commit(None, &head(1)).expect("commit");
+    let before = packs(&w).len();
+    let r = gc(&*s, &live);
+    assert_eq!(r.removed_objects, 20);
+    assert_eq!(r.copied_bytes, live.iter().map(|d| d.len() as u64).sum());
+    assert_eq!(counter(&w, names::GC_COPY_BYTES), r.copied_bytes);
+    assert!(packs(&w).len() <= before / 2 + 1);
+    let r = gc(&*s, &live);
+    assert_eq!((r.removed_objects, r.copied_bytes), (0, 0));
+    let r = gc(&*s, &[]);
+    assert_eq!(r.removed_objects, 20);
+    assert_eq!(packs(&w), Vec::<String>::new());
+}
+
+/// Two wrong reads in a GC leave the pack where it is, and the next GC does
+/// the work.
+#[test]
+fn a_wrong_read_never_becomes_the_only_copy() {
+    let w = world(CrashModel::AckDurable);
+    let f = w.faults().unwrap();
+    let s = writer(&w, small());
+    let (live, dead) = (objects(1, 20, 400), objects(2, 20, 400));
+    for (a, b) in live.iter().zip(&dead) {
+        put(&*s, std::slice::from_ref(a));
+        put(&*s, std::slice::from_ref(b));
+    }
+    s.commit(None, &head(1)).expect("commit");
+    let rule = FaultRule {
+        space: Space::Blob,
+        op: "get_range",
+        fault: Fault::CorruptRead,
+        skip: 0,
+        times: u32::MAX,
+    };
+    let rule = f.inject(rule).unwrap();
+    gc(&*s, &live);
+    assert!(f.fired(rule) > 0);
+    f.clear();
+    assert_eq!(count(&*s, &live), live.len());
+    gc(&*s, &live);
+    assert_eq!(count(&*s, &live), live.len());
+}
+
+/// Many small puts are one write, and one put of many objects is one call of
+/// each kind.
+#[test]
+fn calls_do_not_grow_with_the_objects() {
+    let w = world(CrashModel::AckDurable);
+    let s = writer(&w, Tuning::default());
+    let all = objects(1, 1000, 100);
+    let puts = counter(&w, names::REQ_PUT);
+    for part in all.chunks(10) {
+        put(&*s, part);
+    }
+    s.barrier().expect("barrier");
+    assert_eq!(counter(&w, names::REQ_PUT) - puts, 1);
+    drop(s);
+    let s = writer(&w, Tuning::default());
+    let gets = counter(&w, names::REQ_GET);
+    assert_eq!(count(&*s, &all), all.len());
+    assert!(counter(&w, names::REQ_GET) - gets <= 2);
+}
+
+/// A commit with the version of the commit before is one swap and no read.
+#[test]
+fn a_commit_is_one_request() {
+    let w = world(CrashModel::AckDurable);
+    let s = writer(&w, Tuning::default());
+    let mut version = s.commit(None, &head(1)).expect("commit");
+    let reqs = || {
+        let m = w.meter().snapshot();
+        let of = m.iter().filter(|(k, _)| k.starts_with("req_"));
+        of.map(|(_, n)| n).sum::<u64>()
+    };
+    let before = reqs();
+    for n in 2..12 {
+        version = s.commit(Some(&version), &head(n)).expect("commit");
+    }
+    assert_eq!(reqs() - before, 10);
+    // An old version still gives CasConflict.
+    let e = s.commit(None, &head(99)).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::CasConflict);
+    assert_eq!(s.head().unwrap().unwrap().0, head(11));
+}
+
+/// A Reader changes nothing, and it finds its objects after a GC of a Writer
+/// moved them.
+#[test]
+fn a_reader_changes_nothing_and_follows_a_gc() {
+    let w = world(CrashModel::AckDurable);
+    let s = writer(&w, small());
+    let (live, dead) = (objects(1, 20, 400), objects(2, 20, 400));
+    for (a, b) in live.iter().zip(&dead) {
+        put(&*s, std::slice::from_ref(a));
+        put(&*s, std::slice::from_ref(b));
+    }
+    s.commit(None, &head(1)).expect("commit");
+    let steps = w.faults().unwrap().steps();
+    let r = ProtoC { tuning: small() }
+        .open(&w, OpenMode::Reader)
+        .expect("open as Reader");
+    assert_eq!(count(&*r, &live), live.len());
+    assert_eq!(w.faults().unwrap().steps(), steps);
+    gc(&*s, &live);
+    let steps = w.faults().unwrap().steps();
+    assert_eq!(count(&*r, &live), live.len());
+    assert_eq!(count(&*r, &dead), 0);
+    assert_eq!(w.faults().unwrap().steps(), steps);
+    let e = r.put(&[b"new"], &mut Vec::new()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unsupported);
+}
+
+/// The sizes of one backend do not matter: a store that one session wrote
+/// with small sizes opens with others.
+#[test]
+fn sizes_are_not_in_the_store() {
+    let w = world(CrashModel::AckDurable);
+    let s = writer(&w, small());
+    let all = objects(1, 50, 400);
+    put(&*s, &all);
+    s.barrier().expect("barrier");
+    drop(s);
+    let s = writer(&w, Tuning::default());
+    assert_eq!(count(&*s, &all), all.len());
+    gc(&*s, &all);
+    drop(s);
+    assert_eq!(count(&*writer(&w, small()), &all), all.len());
+}
+
+/// Scratch files end with their session, and a new Writer removes old ones.
+#[test]
+fn scratch_files_do_not_stay() {
+    let w = world(CrashModel::AckDurable);
+    let s = writer(&w, small());
+    put(&*s, &objects(1, 50, 100));
+    // The next put moves a full map of entries to a file.
+    put(&*s, &objects(2, 1, 100));
+    s.barrier().expect("barrier");
+    assert!(w.faults().unwrap().names(Space::Local).len() > 1);
+    drop(s);
+    assert_eq!(w.faults().unwrap().names(Space::Local), ["owner"]);
+    w.local().unwrap().create("run-left").unwrap();
+    let s = writer(&w, Tuning::default());
+    assert_eq!(w.faults().unwrap().names(Space::Local), ["owner"]);
+    drop(s);
+}

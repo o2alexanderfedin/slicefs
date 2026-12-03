@@ -284,7 +284,7 @@ impl HostEngine {
         let id = st.next_gc;
         let mut gc = GcState {
             id,
-            bound: st.open_pack(),
+            bound: st.bound(),
             touched: HashSet::new(),
             fresh: Vec::new(),
             job,

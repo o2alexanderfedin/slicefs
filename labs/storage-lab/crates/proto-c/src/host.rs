@@ -108,7 +108,12 @@ impl State {
     }
 
     /// Every later put goes to a pack with this number or a higher one.
-    pub fn open_pack(&self) -> u64 {
+    /// An empty open pack gets a new number first: a GC may have written
+    /// packs after it got the one that it has.
+    pub fn bound(&mut self) -> u64 {
+        if self.open.entries.is_empty() {
+            self.open.num = self.new_pack();
+        }
         self.open.num
     }
 
@@ -168,7 +173,8 @@ impl HostEngine {
     ) -> Result<Self> {
         // The number of a pack starts with the epoch, so no other session
         // makes the same one.
-        let first = ep.0 << 32;
+        // A Reader makes no pack, and its number is of no pack.
+        let first = if reader { u64::MAX - 1 } else { ep.0 << 32 };
         let e = HostEngine {
             packs: low.packs,
             roots: low.roots,
@@ -409,6 +415,17 @@ impl HostEngine {
                 st.spare = p.data;
             }
         }
+    }
+
+    /// A barrier with no check of the epoch. The caller's next swap is that
+    /// check.
+    pub fn flush(&self) -> Result<()> {
+        self.alive()?;
+        self.seal()?;
+        if self.packs.durable_on_return() {
+            return Ok(());
+        }
+        self.synced(self.packs.barrier())
     }
 
     /// Gives the stored bytes of objects, in any order. `None`: there is no
@@ -828,11 +845,7 @@ impl ObjectEngine for HostEngine {
 
     fn barrier(&self, ep: Epoch) -> Result<()> {
         self.check(ep)?;
-        self.seal()?;
-        if self.packs.durable_on_return() {
-            return Ok(());
-        }
-        self.synced(self.packs.barrier())
+        self.flush()
     }
 
     fn gc_begin(&self, ep: Epoch) -> Result<GcId> {

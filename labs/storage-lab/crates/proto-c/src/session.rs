@@ -12,7 +12,7 @@ use lab_facade::{
     Version, World, stream,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// A log record: length u32, a check of the length u32, hash 16, bytes. A cut
 /// record is shorter than its length says; a wrong one has a wrong hash.
@@ -33,6 +33,8 @@ pub struct CSession {
     log_end: AtomicU64,
     /// Counts the commits, so each head value is written once.
     commits: AtomicU64,
+    /// The head that this session published last.
+    last: Mutex<Option<(root::HeadValue, Version)>>,
     /// Held by a stream write. A GC starts when no stream is written.
     streams: RwLock<()>,
 }
@@ -81,6 +83,7 @@ pub fn open(world: &Arc<dyn World>, mode: OpenMode, t: Tuning) -> Result<Arc<dyn
         epoch,
         log_end: AtomicU64::new(end),
         commits: AtomicU64::new(0),
+        last: Mutex::new(None),
         streams: RwLock::new(()),
     }))
 }
@@ -270,11 +273,18 @@ impl Session for CSession {
         self.writer()?;
         self.engine.alive()?;
         let end = self.log_end.load(Ordering::SeqCst);
-        let (now, version) = root::check(&*self.roots, self.epoch)?;
+        // With the version that this session wrote last, the swap alone checks
+        // the epoch and the head, so no read is needed.
+        let known = self.last.lock().unwrap().take();
+        let known = known.filter(|(_, v)| Some(v) == expected);
+        let (now, version) = match known {
+            Some(k) => k,
+            None => root::check(&*self.roots, self.epoch)?,
+        };
         if now.head.as_ref().map(|_| &version) != expected {
             return err(ErrorKind::CasConflict, "commit");
         }
-        self.engine.barrier(self.epoch)?;
+        self.engine.flush()?;
         let new = root::HeadValue {
             epoch: self.epoch.0,
             covered: end.max(now.covered),
@@ -289,6 +299,7 @@ impl Session for CSession {
         }
         // The head hides these records also when this fails.
         let _ = self.journal.drop_before(Lsn(new.covered));
+        *self.last.lock().unwrap() = Some((new, published.clone()));
         Ok(published)
     }
 
