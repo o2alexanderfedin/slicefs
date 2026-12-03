@@ -12,8 +12,9 @@ macro_rules! passes {
         $(#[test]
         fn $name() {
             let lab = lab(StubBug::None);
-            for model in lab.models() {
-                let got = (property(stringify!($name)).run)(&lab, model);
+            let p = property(stringify!($name));
+            for model in lab.models(&p) {
+                let got = (p.run)(&lab, model);
                 assert_eq!(got, Outcome::Pass, "{model:?}");
             }
         })*
@@ -24,14 +25,20 @@ macro_rules! passes {
 passes! {
     round_trip_dedup
     root_after_objects
+    torn_writes
     fsync_promise
     head_cas_race
+    ambiguous_outcome
     epoch_replay
     gc_pin
+    gc_parked_writer
     removed_object_reads
     list_pages
+    fault_matrix
     batch_equivalence
+    sweep_tolerance
     fencing
+    abandoned_uploads
 }
 
 #[test]
@@ -54,7 +61,7 @@ fn whole_suite() {
     let mut bad = Vec::new();
     let mut lines = 0;
     for p in all() {
-        for model in lab.models() {
+        for model in lab.models(&p) {
             let got = (p.run)(&lab, model);
             let line = format!("{} FaultWorld {model:?} {got:?}", p.name);
             println!("{line}");
@@ -65,5 +72,6 @@ fn whole_suite() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
-    assert_eq!(lines, 2 * NAMES.len());
+    let wanted: usize = all().iter().map(|p| p.models.len()).sum();
+    assert_eq!(lines, wanted);
 }

@@ -7,7 +7,7 @@ use super::common::{
     Check, Say, Script, all_gone, all_there, feed, gc, head, head_number, ids, objects, outcome,
     put, scan, slices, sorted, writer, wrong,
 };
-use crate::{Backend, Lab, Outcome, Property};
+use crate::{BOTH, Backend, Lab, Outcome, Property};
 use lab_facade::{
     CrashModel, Exec, ObjId, ObjReader, Result, SeededSource, Session, Source, StreamRef, World,
     get_all, put_all,
@@ -19,6 +19,7 @@ pub(crate) const PROPERTY: Property = Property {
     name: "gc_pin",
     rule: "An object put, put again or read after gc_begin survives; dead objects go; a crash at any step of a GC loses no live object",
     backends: &[Backend::FaultWorld, Backend::LocalFs, Backend::S3],
+    models: BOTH,
     run,
 };
 
@@ -99,7 +100,7 @@ fn stream_there(s: &dyn Session, r: &StreamRef, what: &str) -> Check {
 
 /// The pins, with no crash.
 fn pins(lab: &Lab, model: CrashModel) -> Check {
-    let world = (lab.world)(model);
+    let world = lab.new_world(model);
     let s = writer(lab, &world)?;
     let live = objects(6, N, LEN);
     let dead = objects(7, N, LEN);

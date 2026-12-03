@@ -1,8 +1,8 @@
 //! After fsync and a crash every record is there. With no fsync the rest is a
 //! prefix: no gap, no other order.
 
-use super::common::{Check, Say, Script, outcome, record, replay, restart, writer};
-use crate::{Backend, Lab, Outcome, Property};
+use super::common::{Check, LATER, Say, Script, outcome, record, replay, restart, writer};
+use crate::{BOTH, Backend, Lab, Outcome, Property};
 use lab_facade::{CrashModel, Result, Session, World};
 use std::sync::Arc;
 
@@ -10,6 +10,7 @@ pub(crate) const PROPERTY: Property = Property {
     name: "fsync_promise",
     rule: "After fsync and a crash every record is there. With no fsync the rest is a prefix: no gap, no other order",
     backends: &[Backend::FaultWorld, Backend::LocalFs, Backend::S3],
+    models: BOTH,
     run,
 };
 
@@ -17,8 +18,6 @@ pub(crate) const PROPERTY: Property = Property {
 const ROUND: usize = 5;
 /// The last round has no fsync.
 const CALLS: usize = 3 * ROUND + 3;
-/// The number of a record after the crash.
-const LATER: usize = 1000;
 
 #[derive(Default)]
 struct Done {

@@ -8,7 +8,7 @@
 use super::common::{
     Check, Say, Script, head, head_number, outcome, record, replay, restart, writer, wrong,
 };
-use crate::{Backend, Lab, Outcome, Property};
+use crate::{BOTH, Backend, Lab, Outcome, Property};
 use lab_facade::{CrashModel, ErrorKind, OpenMode, Result, Session, Version, World};
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ pub(crate) const PROPERTY: Property = Property {
     name: "epoch_replay",
     rule: "After a crash between the head change and the log drop nothing is replayed twice and nothing is lost",
     backends: &[Backend::FaultWorld, Backend::LocalFs, Backend::S3],
+    models: BOTH,
     run,
 };
 

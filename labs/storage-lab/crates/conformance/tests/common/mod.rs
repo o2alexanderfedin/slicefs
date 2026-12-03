@@ -1,7 +1,7 @@
 //! The lab of the tests: the stub over the fault world.
 
 use lab_conformance::{Lab, Property, Scale, all};
-use lab_facade::{World, WorldSpec};
+use lab_facade::World;
 use lab_stub::{Stub, StubBug};
 use lab_world::FaultWorld;
 use std::sync::Arc;
@@ -9,13 +9,8 @@ use std::sync::Arc;
 pub fn lab(bug: StubBug) -> Lab {
     Lab {
         candidate: Box::new(Stub { bug }),
-        world: Box::new(|model| {
-            let spec = WorldSpec {
-                model,
-                payload_on_disk: false,
-                seed: 38,
-            };
-            let world: Arc<dyn World> = FaultWorld::new(spec, None, None);
+        world: Box::new(|spec| {
+            let world: Arc<dyn World> = FaultWorld::new(spec.clone(), None, None);
             world
         }),
         scale: Scale::Small,

@@ -2,30 +2,46 @@
 //! is no design under test. It proves that the suite, the world and the bench
 //! work.
 //!
-//! An object is one blob `o/<id>`. The head, the epoch and the covered log
-//! position are one value of the ref `head`. The log is the log space.
+//! An object is one blob `o/<id>` with one zstd frame. The head, the epoch and
+//! the covered log position are one value of the ref `head`. The log is the
+//! log space. `format` has the bytes of all of them.
 //!
-//! A GC deletes blobs. It copies nothing.
+//! A GC deletes blobs. It copies nothing. Its live set goes to the store with
+//! uploads, so the stub uses each kind of call of the blob space.
+//!
+//! After a failed sync the session is broken: each later changing call and
+//! each sync gives an error, because the bytes that the sync did not save
+//! still read well and a later sync would not save them. A new session cannot
+//! know them either. So a process must not go on with the same store after a
+//! failed sync. In a fault world that is a crash.
+//!
+//! [`Exec::Auto`] is the host.
 //!
 //! The epoch check of a changing call reads the ref before the change. It
 //! finds an older session in a test, but it cannot stop a call that passed
 //! the check just before a new session opened. Only `commit` is safe there,
 //! because it swaps the same ref.
 
+mod device_path;
+mod format;
 mod gc;
 mod head;
+mod retry;
 
+use device_path::{DevicePath, sample};
 use fastcdc::v2020;
+use format::Stored;
 use gc::Gc;
 use head::HeadValue;
 use lab_facade::{
-    BlobSpace, Candidate, ChunkParams, ChunkRef, CrashModel, Epoch, ErrorKind, Exec, GcReport,
-    GcTicket, HeadRecord, Info, LogSpace, Lsn, ObjId, ObjReader, OpSet, OpenMode, Page, PutCond,
-    RefSpace, Result, Session, Source, Space, StoreError, StreamRef, Verdict, Version, World,
-    stream,
+    BlobSpace, Candidate, ChunkParams, ChunkRef, CrashModel, Device, Epoch, ErrorKind, Exec,
+    GcReport, GcTicket, HeadRecord, Info, LogSpace, Lsn, ObjId, ObjReader, Op, OpenMode, Page,
+    PutCond, RefSpace, Result, Session, Source, Space, StoreError, StreamRef, Verdict, Version,
+    World, stream,
 };
+use retry::{Retry, TRIES};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 
 /// The bugs that a test can switch on. Each one must make a property fail.
@@ -54,6 +70,30 @@ pub enum StubBug {
     BatchDropsLast,
     /// A changing call does not check the epoch.
     EpochNotChecked,
+    /// `replay` gives a record with no check of its bytes.
+    LogNotChecked,
+    /// `put` takes a blob that is there for good and does not read it.
+    DedupTrustsBlob,
+    /// `commit` swaps again after Ambiguous and does not read first.
+    AmbiguousTriedAgain,
+    /// A pin ends with its call and not with the GC.
+    PinEndsWithCall,
+    /// `put` finds its dedup hits first, reads them, and pins them last.
+    PinComesLate,
+    /// A read does not check the bytes.
+    ReadNotChecked,
+    /// After a failed sync a second one makes it good.
+    SyncTriedAgain,
+    /// `write_stream` holds the whole stream in memory.
+    HoldsWholeStream,
+    /// A GC walks the list and the live set in step and trusts the list.
+    SweepTrustsList,
+    /// The device result of `verify` is one place off.
+    DeviceResultShifted,
+    /// The host does not check a device result.
+    TrustsDevice,
+    /// An open as Writer leaves old uploads there.
+    UploadsNotAborted,
 }
 
 /// The stub.
@@ -116,8 +156,11 @@ impl Candidate for Stub {
             mode,
             epoch: Epoch(0),
             log_next: AtomicU64::new(0),
-            gc: Gc::default(),
+            gc: Gc::new(self.bug == StubBug::PinEndsWithCall),
             streams: RwLock::new(()),
+            broken: AtomicBool::new(false),
+            device: DevicePath::default(),
+            samples: AtomicU64::new(0),
             me: Weak::new(),
         };
         let covered = match mode {
@@ -128,7 +171,11 @@ impl Candidate for Stub {
             }
             OpenMode::Writer => {
                 let covered = s.take_epoch()?;
+                if self.bug != StubBug::UploadsNotAborted {
+                    s.abort_uploads()?;
+                }
                 s.drop_live_sets()?;
+                s.device = DevicePath::open(world.device());
                 covered
             }
         };
@@ -155,22 +202,27 @@ struct StubSession {
     gc: Gc,
     /// A stream write holds this, and the start of a GC waits for it.
     streams: RwLock<()>,
+    /// A sync failed.
+    broken: AtomicBool,
+    device: DevicePath,
+    /// The count of the samples so far, as a seed.
+    samples: AtomicU64,
     /// This session, for the readers.
     me: Weak<StubSession>,
 }
 
 impl StubSession {
     // `open` checked that the three spaces are there.
-    fn blobs(&self) -> &dyn BlobSpace {
-        self.world.blobs().expect("the world has blobs")
+    fn blobs(&self) -> Retry<'_, dyn BlobSpace + '_> {
+        Retry(self.world.blobs().expect("the world has blobs"))
     }
 
-    fn refs(&self) -> &dyn RefSpace {
-        self.world.refs().expect("the world has refs")
+    fn refs(&self) -> Retry<'_, dyn RefSpace + '_> {
+        Retry(self.world.refs().expect("the world has refs"))
     }
 
-    fn log(&self) -> &dyn LogSpace {
-        self.world.log().expect("the world has a log")
+    fn log(&self) -> Retry<'_, dyn LogSpace + '_> {
+        Retry(self.world.log().expect("the world has a log"))
     }
 
     /// Counts a call of the contract.
@@ -180,13 +232,65 @@ impl StubSession {
 
     /// The value of the head ref.
     fn load(&self) -> Result<Option<(HeadValue, Version)>> {
-        match self.refs().get(HEAD)? {
-            None => Ok(None),
-            Some((data, v)) => match HeadValue::decode(&data) {
-                Some(h) => Ok(Some((h, v))),
-                None => err(ErrorKind::Corrupt, "stub.head"),
-            },
+        for _ in 0..TRIES {
+            let Some((data, v)) = self.refs().get(HEAD)? else {
+                return Ok(None);
+            };
+            if let Some(h) = HeadValue::decode(&data) {
+                return Ok(Some((h, v)));
+            }
         }
+        err(ErrorKind::Corrupt, "stub.head")
+    }
+
+    /// A sync. When it fails, the session is broken.
+    fn sync(&self, op: &'static str, sync: impl Fn() -> Result<()>) -> Result<()> {
+        self.not_broken(op)?;
+        match sync() {
+            Err(e) if !matches!(e.kind, ErrorKind::Transient | ErrorKind::TimedOut) => {
+                if self.bug == StubBug::SyncTriedAgain {
+                    return sync();
+                }
+                self.broken.store(true, Ordering::SeqCst);
+                Err(e)
+            }
+            r => r,
+        }
+    }
+
+    fn not_broken(&self, op: &'static str) -> Result<()> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(StoreError::with(
+                ErrorKind::Io,
+                op,
+                "a sync of this session failed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Swaps the head ref. After a lost answer it reads before it tries
+    /// again.
+    fn swap_head(&self, seen: &Version, value: &HeadValue) -> Result<Version> {
+        const OP: &str = "stub.commit";
+        let bytes = value.encode();
+        for _ in 0..TRIES {
+            match self.refs().cas(HEAD, Some(seen), &bytes) {
+                Err(e) if e.kind == ErrorKind::Ambiguous => {
+                    if self.bug == StubBug::AmbiguousTriedAgain {
+                        continue;
+                    }
+                    match self.load() {
+                        Ok(Some((now, v))) if now == *value => return Ok(v),
+                        Ok(Some((_, v))) if v == *seen => {}
+                        Ok(_) => return err(ErrorKind::CasConflict, OP),
+                        Err(_) => return err(ErrorKind::Ambiguous, OP),
+                    }
+                }
+                r => return r,
+            }
+        }
+        err(ErrorKind::Ambiguous, OP)
     }
 
     /// Starts a new epoch and gives the covered log position.
@@ -199,7 +303,10 @@ impl StubSession {
             value.epoch += 1;
             match self.refs().cas(HEAD, seen.as_ref(), &value.encode()) {
                 Ok(_) => {}
-                Err(e) if e.kind == ErrorKind::CasConflict => continue,
+                // After a lost answer one epoch is not used.
+                Err(e) if matches!(e.kind, ErrorKind::CasConflict | ErrorKind::Ambiguous) => {
+                    continue;
+                }
                 Err(e) => return Err(e),
             }
             self.refs().sync()?;
@@ -217,11 +324,32 @@ impl StubSession {
         if self.mode == OpenMode::Reader {
             return err(ErrorKind::Unsupported, op);
         }
+        self.not_broken(op)?;
         let now = self.load()?;
         match &now {
             Some((h, _)) if h.epoch == self.epoch.0 => Ok(now),
             Some(_) if self.bug == StubBug::EpochNotChecked => Ok(now),
             _ => err(ErrorKind::CasConflict, op),
+        }
+    }
+
+    /// Aborts the uploads of sessions that did not end them.
+    fn abort_uploads(&self) -> Result<()> {
+        loop {
+            let page = match self.blobs().uploads(None, MAX_ITEMS) {
+                // A world with no uploads has none to abort.
+                Err(e) if e.kind == ErrorKind::Unsupported => return Ok(()),
+                r => r?,
+            };
+            if page.items.is_empty() {
+                return Ok(());
+            }
+            for (_, u) in &page.items {
+                match self.blobs().upload_abort(u) {
+                    Err(e) if e.kind != ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -246,12 +374,22 @@ impl StubSession {
         }
     }
 
-    /// The host path is the only one.
-    fn host(&self, via: Exec, op: &'static str) -> Result<()> {
-        match via {
-            Exec::Auto | Exec::Host => Ok(()),
-            Exec::Device => err(ErrorKind::Unsupported, op),
+    /// The device, when the call must try it.
+    fn device(&self, via: Exec, op: Op, name: &'static str) -> Result<Option<&dyn Device>> {
+        match (via, self.world.device()) {
+            (Exec::Auto | Exec::Host, _) => Ok(None),
+            (Exec::Device, Some(d)) if self.device.ops.has(op) => Ok(Some(d)),
+            (Exec::Device, _) => err(ErrorKind::Unsupported, name),
         }
+    }
+
+    /// The items of `n` device results that the host checks.
+    fn sample(&self, n: usize) -> std::collections::HashSet<usize> {
+        if self.bug == StubBug::TrustsDevice {
+            return Default::default();
+        }
+        let count = self.samples.fetch_add(1, Ordering::SeqCst);
+        sample(n, self.epoch.0 << 32 | count)
     }
 
     fn check_batch(&self, items: usize, op: &'static str) -> Result<()> {
@@ -261,15 +399,249 @@ impl StubSession {
         Ok(())
     }
 
-    /// Reads one object into `buf` and gives its length, or `None`. `buf`
-    /// has one byte more than the largest object.
-    fn read(&self, id: &ObjId, buf: &mut [u8]) -> Result<Option<usize>> {
-        match self.blobs().get_range(&blob_name(id), 0, buf) {
-            Ok(n) => Ok(Some(n)),
-            Err(e) if e.kind == ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
+    /// Reads one object, with `frame` for its frame. A blob that a crash cut
+    /// is missing. Wrong bytes are read again.
+    fn look_with(
+        &self,
+        id: &ObjId,
+        frame: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<Found> {
+        let mut buf = vec![0; format::most_stored(MAX_OBJECT)];
+        for _ in 0..TRIES {
+            let n = match self.blobs().get_range(&blob_name(id), 0, &mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind == ErrorKind::NotFound => return Ok(Found::Missing),
+                Err(e) => return Err(e),
+            };
+            let stored = match format::unwrap(&buf[..n]) {
+                _ if self.bug == StubBug::ReadNotChecked => {
+                    Stored::Good(format::rest_unchecked(&buf[..n]))
+                }
+                stored => stored,
+            };
+            match stored {
+                Stored::Cut => return Ok(Found::Missing),
+                Stored::Bad => {}
+                Stored::Good(f) => match frame(f) {
+                    Some(d) if self.bug == StubBug::ReadNotChecked => return Ok(Found::Good(d)),
+                    Some(d) if ObjId::of(&d) == *id => return Ok(Found::Good(d)),
+                    // The frame is checked, so the object itself is wrong.
+                    _ => return Ok(Found::Bad),
+                },
+            }
+        }
+        Ok(Found::Bad)
+    }
+
+    /// Reads one object on the host.
+    fn look(&self, id: &ObjId) -> Result<Found> {
+        self.look_with(id, &mut |f| format::decompress(f, MAX_OBJECT))
+    }
+
+    /// Stores one object. A blob that is there is read, so a cut or a wrong
+    /// one is written again.
+    fn store(&self, id: &ObjId, data: &[u8]) -> Result<()> {
+        let io = |e: std::io::Error| StoreError::with(ErrorKind::Io, "stub.put", e);
+        let bytes = format::wrap(&format::compress(data).map_err(io)?);
+        let name = blob_name(id);
+        let cond = match self.bug {
+            StubBug::DoubleStore => PutCond::Always,
+            _ => PutCond::IfAbsent,
+        };
+        match self.blobs().put(&name, &bytes, cond) {
+            Err(e) if e.kind == ErrorKind::AlreadyExists => {
+                if self.bug == StubBug::DedupTrustsBlob || matches!(self.look(id)?, Found::Good(_))
+                {
+                    return Ok(());
+                }
+                self.blobs().put(&name, &bytes, PutCond::Always).map(drop)
+            }
+            r => r.map(drop),
         }
     }
+
+    /// Only for a bug of a test: looks at the names first, then reads, and
+    /// goes by what the names said.
+    fn all_there(&self, ids: &[ObjId]) -> Result<bool> {
+        let mut there = true;
+        for id in ids {
+            there &= self.blobs().head(&blob_name(id))?.is_some();
+        }
+        if there {
+            for id in ids {
+                self.look(id)?;
+            }
+        }
+        Ok(there)
+    }
+
+    /// Reads one log record again. `None`: its bytes are wrong each time.
+    fn read_again(&self, l: Lsn) -> Result<Option<Vec<u8>>> {
+        let mut out = None;
+        for _ in 1..TRIES {
+            self.log().read(l, &mut |at, rec| {
+                if let (true, Stored::Good(rec)) = (at == l, format::unwrap(rec)) {
+                    out = Some(rec.to_vec());
+                }
+                Ok(false)
+            })?;
+            if out.is_some() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The ids of all objects, when they are not too many for one command.
+    fn table(&self) -> Result<Option<Vec<ObjId>>> {
+        let mut ids = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        for _ in 0..4 {
+            let page = self.blobs().list(OBJECTS, after.as_deref(), MAX_ITEMS)?;
+            ids.extend(page.items.iter().filter_map(|(n, _)| name_id(n)));
+            match page.next {
+                Some(next) => after = Some(next),
+                None => {
+                    ids.sort();
+                    ids.dedup();
+                    return Ok(Some(ids));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// `exists` by the device, or `None` when the host must do it. The host
+    /// checks each id that was found.
+    fn exists_by(&self, dev: &dyn Device, ids: &[ObjId]) -> Result<Option<Vec<bool>>> {
+        let Some(table) = self.table()? else {
+            return Ok(None);
+        };
+        let Some(found) = self.device.exists(dev, &table, ids) else {
+            return Ok(None);
+        };
+        let sample = self.sample(ids.len());
+        for (i, id) in ids.iter().enumerate() {
+            if (found[i] && self.bug != StubBug::TrustsDevice) || sample.contains(&i) {
+                let there = !matches!(self.look(id)?, Found::Missing);
+                if there != found[i] {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(found))
+    }
+
+    /// `verify` by the device, or `None` when the host must do it. The host
+    /// checks each bad object and a sample of the good ones.
+    fn verify_by(&self, dev: &dyn Device, ids: &[ObjId]) -> Result<Option<Vec<Verdict>>> {
+        /// The objects of one command. Their bytes fit in one transfer, and
+        /// their ids in one parameter buffer.
+        const GROUP: usize = 32;
+        let mut out = Vec::new();
+        for ids in ids.chunks(GROUP) {
+            let mut objects = Vec::new();
+            for id in ids {
+                // The bytes as they are, also when they are wrong.
+                let mut raw = None;
+                let found = self.look_with(id, &mut |f| {
+                    raw = format::decompress(f, MAX_OBJECT);
+                    raw.clone()
+                })?;
+                objects.push(match (found, raw) {
+                    (Found::Missing, _) => None,
+                    (_, raw) => Some((*id, raw.unwrap_or_default())),
+                });
+            }
+            let there: Vec<(ObjId, Vec<u8>)> = objects.iter().flatten().cloned().collect();
+            let Some(good) = self.device.verify(dev, &there) else {
+                return Ok(None);
+            };
+            let sample = self.sample(there.len());
+            for (i, (id, data)) in there.iter().enumerate() {
+                let check = !good[i] && self.bug != StubBug::TrustsDevice;
+                if (check || sample.contains(&i)) && (ObjId::of(data) == *id) != good[i] {
+                    return Ok(None);
+                }
+            }
+            let mut good = good.into_iter();
+            out.extend(objects.iter().map(|o| match o {
+                None => Verdict::Missing,
+                Some(_) if good.next() == Some(true) => Verdict::Good,
+                Some(_) => Verdict::Bad,
+            }));
+        }
+        if self.bug == StubBug::DeviceResultShifted && !out.is_empty() {
+            out.rotate_right(1);
+        }
+        Ok(Some(out))
+    }
+
+    /// `chunk` by the device, or `None` when the host must do it. The host
+    /// cuts a sample of the chunks again.
+    fn chunk_by(&self, dev: &dyn Device, data: &[u8], p: ChunkParams) -> Option<Vec<ChunkRef>> {
+        let chunks = self.device.chunk(dev, data, p)?;
+        let good = self.sample(chunks.len()).into_iter().all(|i| {
+            let rest = &data[chunks[i].off as usize..];
+            // A cut depends only on the bytes after the cut before it.
+            let cut = v2020::FastCDC::new(rest, p.min, p.avg, p.max).next();
+            cut.is_some_and(|c| {
+                c.length == chunks[i].len as usize && ObjId::of(&rest[..c.length]) == chunks[i].id
+            })
+        });
+        good.then_some(chunks)
+    }
+
+    /// Tells for each id, which ascend, if it is live.
+    fn live_ids(
+        &self,
+        live: &mut gc::LiveSet,
+        ids: &[ObjId],
+        dev: Option<&dyn Device>,
+    ) -> Result<Vec<bool>> {
+        if let Some(dev) = dev
+            && let Some(said) = self.live_by(dev, live, ids)?
+        {
+            return Ok(said);
+        }
+        ids.iter().map(|id| live.has(&self.blobs(), id)).collect()
+    }
+
+    /// The same by the device, or `None` when the host must do it. The host
+    /// checks each dead id, and a sample of the live ones.
+    fn live_by(
+        &self,
+        dev: &dyn Device,
+        live: &mut gc::LiveSet,
+        ids: &[ObjId],
+    ) -> Result<Option<Vec<bool>>> {
+        /// The most live ids for one command.
+        const MOST: usize = 64 << 10;
+        let (Some(first), Some(last)) = (ids.first(), ids.last()) else {
+            return Ok(Some(Vec::new()));
+        };
+        let Some(near) = live.between(&self.blobs(), first, last, MOST)? else {
+            return Ok(None);
+        };
+        let Some(said) = self.device.live(dev, ids, &near) else {
+            return Ok(None);
+        };
+        let sample = self.sample(ids.len());
+        for (i, id) in ids.iter().enumerate() {
+            let check = !said[i] && self.bug != StubBug::TrustsDevice;
+            if (check || sample.contains(&i)) && live.has(&self.blobs(), id)? != said[i] {
+                return Ok(None);
+            }
+        }
+        Ok(Some(said))
+    }
+}
+
+/// What a read of one object gave.
+enum Found {
+    Missing,
+    Good(Vec<u8>),
+    Bad,
 }
 
 impl Session for StubSession {
@@ -280,7 +652,7 @@ impl Session for StubSession {
             max_object_bytes: MAX_OBJECT,
             durable_on_return: self.world.crash_model(Space::Blob) == CrashModel::AckDurable,
             reads_survive_removal: false,
-            ops: OpSet::default(),
+            ops: self.device.ops,
         }
     }
 
@@ -298,21 +670,17 @@ impl Session for StubSession {
         }
         self.may_change("stub.put")?;
         out.extend(items.iter().map(|d| ObjId::of(d)));
+        if self.bug == StubBug::PinComesLate && self.all_there(out)? {
+            let _late = self.gc.pin(out);
+            return Ok(());
+        }
         let _pin = self.gc.pin(out);
         let mut stored = items.len();
         if self.bug == StubBug::BatchDropsLast && stored > 1 {
             stored -= 1;
         }
-        let cond = match self.bug {
-            StubBug::DoubleStore => PutCond::Always,
-            _ => PutCond::IfAbsent,
-        };
         for (data, id) in items[..stored].iter().zip(out.iter()) {
-            match self.blobs().put(&blob_name(id), data, cond) {
-                Ok(_) => {}
-                Err(e) if e.kind == ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
+            self.store(id, data)?;
         }
         Ok(())
     }
@@ -325,14 +693,23 @@ impl Session for StubSession {
     ) -> Result<()> {
         self.count("call.get");
         self.check_batch(ids.len(), "stub.get")?;
-        self.host(via, "stub.get")?;
+        let dev = self.device(via, Op::Decompress, "stub.get")?;
         let _pin = self.gc.pin(ids);
-        let mut buf = vec![0; MAX_OBJECT + 1];
         for (i, id) in ids.iter().enumerate() {
-            match self.read(id, &mut buf)? {
-                Some(n) if ObjId::of(&buf[..n]) == *id => sink(i, Some(&buf[..n]))?,
-                Some(_) => return err(ErrorKind::Corrupt, "stub.get"),
-                None => sink(i, None)?,
+            let mut found = match dev {
+                None => self.look(id)?,
+                Some(dev) => self.look_with(id, &mut |f| {
+                    let d = self.device.decompress(dev, f, MAX_OBJECT)?;
+                    (self.bug == StubBug::TrustsDevice || ObjId::of(&d) == *id).then_some(d)
+                })?,
+            };
+            if matches!(found, Found::Bad) && dev.is_some() {
+                found = self.look(id)?;
+            }
+            match found {
+                Found::Good(d) => sink(i, Some(&d))?,
+                Found::Bad => return err(ErrorKind::Corrupt, "stub.get"),
+                Found::Missing => sink(i, None)?,
             }
         }
         Ok(())
@@ -342,9 +719,14 @@ impl Session for StubSession {
         self.count("call.exists");
         out.clear();
         self.check_batch(ids.len(), "stub.exists")?;
-        self.host(via, "stub.exists")?;
+        if let Some(dev) = self.device(via, Op::Exists, "stub.exists")?
+            && let Some(found) = self.exists_by(dev, ids)?
+        {
+            *out = found;
+            return Ok(());
+        }
         for id in ids {
-            out.push(self.blobs().head(&blob_name(id))?.is_some());
+            out.push(!matches!(self.look(id)?, Found::Missing));
         }
         Ok(())
     }
@@ -353,13 +735,17 @@ impl Session for StubSession {
         self.count("call.verify");
         out.clear();
         self.check_batch(ids.len(), "stub.verify")?;
-        self.host(via, "stub.verify")?;
-        let mut buf = vec![0; MAX_OBJECT + 1];
+        if let Some(dev) = self.device(via, Op::Verify, "stub.verify")?
+            && let Some(verdicts) = self.verify_by(dev, ids)?
+        {
+            *out = verdicts;
+            return Ok(());
+        }
         for id in ids {
-            out.push(match self.read(id, &mut buf)? {
-                Some(n) if ObjId::of(&buf[..n]) == *id => Verdict::Good,
-                Some(_) => Verdict::Bad,
-                None => Verdict::Missing,
+            out.push(match self.look(id)? {
+                Found::Good(_) => Verdict::Good,
+                Found::Bad => Verdict::Bad,
+                Found::Missing => Verdict::Missing,
             });
         }
         Ok(())
@@ -368,7 +754,7 @@ impl Session for StubSession {
     fn chunk(&self, data: &[u8], p: ChunkParams, via: Exec, out: &mut Vec<ChunkRef>) -> Result<()> {
         self.count("call.chunk");
         out.clear();
-        self.host(via, "stub.chunk")?;
+        let dev = self.device(via, Op::Chunk, "stub.chunk")?;
         // The cutter panics on sizes out of its limits.
         if !(v2020::MINIMUM_MIN..=v2020::MINIMUM_MAX).contains(&p.min)
             || !(v2020::AVERAGE_MIN..=v2020::AVERAGE_MAX).contains(&p.avg)
@@ -377,6 +763,10 @@ impl Session for StubSession {
             || p.avg > p.max
         {
             return err(ErrorKind::Unsupported, "stub.chunk");
+        }
+        if let Some(chunks) = dev.and_then(|dev| self.chunk_by(dev, data, p)) {
+            *out = chunks;
+            return Ok(());
         }
         for c in v2020::FastCDC::new(data, p.min, p.avg, p.max) {
             out.push(ChunkRef {
@@ -390,12 +780,19 @@ impl Session for StubSession {
 
     fn scan(&self, after: Option<&[u8]>, limit: usize) -> Result<Page<ObjId>> {
         self.count("call.scan");
-        let mut page = self.blobs().list(OBJECTS, after, limit)?;
+        let page = self.blobs().list(OBJECTS, after, limit)?;
+        let mut items = Vec::new();
+        for id in page.items.iter().filter_map(|(n, _)| name_id(n)) {
+            // A blob that a crash cut is no object.
+            if !matches!(self.look(&id)?, Found::Missing) {
+                items.push(id);
+            }
+        }
         if self.bug == StubBug::ScanLosesLastOfPage && page.next.is_some() {
-            page.items.pop();
+            items.pop();
         }
         Ok(Page {
-            items: page.items.iter().filter_map(|(n, _)| name_id(n)).collect(),
+            items,
             next: page.next,
         })
     }
@@ -403,8 +800,10 @@ impl Session for StubSession {
     fn open_reader(&self, id: &ObjId) -> Result<Option<Box<dyn ObjReader>>> {
         self.count("call.open_reader");
         let _pin = self.gc.pin(&[*id]);
-        let Some((len, _)) = self.blobs().head(&blob_name(id))? else {
-            return Ok(None);
+        let len = match self.look(id)? {
+            Found::Missing => return Ok(None),
+            Found::Bad => return err(ErrorKind::Corrupt, "stub.open_reader"),
+            Found::Good(d) => d.len() as u64,
         };
         Ok(Some(Box::new(StubReader {
             session: self.me.upgrade().expect("the caller holds the session"),
@@ -416,6 +815,15 @@ impl Session for StubSession {
     fn write_stream(&self, src: &mut dyn Source) -> Result<StreamRef> {
         self.count("call.write_stream");
         let _running = self.streams.read().unwrap();
+        if self.bug == StubBug::HoldsWholeStream {
+            let mut whole = vec![0; src.len() as usize];
+            src.read_at(0, &mut whole)?;
+            // The frames of all of it, too, before the first write.
+            let frames: Vec<_> = whole.chunks(stream::LEAF).map(format::compress).collect();
+            let r = stream::write_stream(self, src);
+            drop(frames);
+            return r;
+        }
         stream::write_stream(self, src)
     }
 
@@ -431,13 +839,13 @@ impl Session for StubSession {
 
     fn barrier(&self) -> Result<()> {
         self.count("call.barrier");
-        self.blobs().sync()
+        self.sync("stub.barrier", || self.blobs().sync())
     }
 
     fn log_append(&self, rec: &[u8]) -> Result<Lsn> {
         self.count("call.log_append");
         self.may_change("stub.log_append")?;
-        let at = self.log().append(rec)?;
+        let at = self.log().append(&format::wrap(rec))?;
         self.log_next.fetch_max(at.0 + 1, Ordering::SeqCst);
         Ok(at)
     }
@@ -447,7 +855,7 @@ impl Session for StubSession {
         if self.bug == StubBug::FsyncDoesNothing {
             return Ok(());
         }
-        self.log().sync()
+        self.sync("stub.fsync", || self.log().sync())
     }
 
     fn replay(&self, f: &mut dyn FnMut(Lsn, &[u8]) -> Result<()>) -> Result<()> {
@@ -457,7 +865,16 @@ impl Session for StubSession {
             covered = 0;
         }
         self.log().read(Lsn(covered), &mut |l, rec| {
-            f(l, rec)?;
+            match format::unwrap(rec) {
+                _ if self.bug == StubBug::LogNotChecked => f(l, format::rest_unchecked(rec))?,
+                Stored::Good(rec) => f(l, rec)?,
+                // It was never durable.
+                Stored::Cut => {}
+                Stored::Bad => match self.read_again(l)? {
+                    Some(rec) => f(l, &rec)?,
+                    None => return err(ErrorKind::Corrupt, "stub.replay"),
+                },
+            }
             Ok(true)
         })
     }
@@ -484,15 +901,14 @@ impl Session for StubSession {
             return err(ErrorKind::CasConflict, "stub.commit");
         }
         if self.bug != StubBug::HeadBeforeObjects {
-            self.blobs().sync()?;
+            self.sync("stub.commit", || self.blobs().sync())?;
         }
         let value = HeadValue {
             epoch: self.epoch.0,
             covered: covered.max(now.covered),
             record: Some(head.clone()),
         };
-        let value_bytes = value.encode();
-        let version = match self.refs().cas(HEAD, Some(&seen), &value_bytes) {
+        let version = match self.swap_head(&seen, &value) {
             // The bug: take the newest version and try again.
             Err(e)
                 if e.kind == ErrorKind::CasConflict && self.bug == StubBug::CasIgnoresVersion =>
@@ -501,7 +917,9 @@ impl Session for StubSession {
             }
             r => r?,
         };
-        self.refs().sync()?;
+        // The head changed, but it can get lost in a crash.
+        let synced = self.sync("stub.commit", || self.refs().sync());
+        synced.map_err(|e| StoreError::with(ErrorKind::Ambiguous, "stub.commit", e))?;
         // The head is durable, so the commit is done. A drop that fails only
         // costs space, and the next open or commit does it again.
         let _ = self.log().drop_before(Lsn(value.covered));
@@ -524,34 +942,47 @@ impl Session for StubSession {
         self.check_batch(sorted_live.len(), "stub.gc_feed")?;
         self.may_change("stub.gc_feed")?;
         let dir = format!("{}{}/{}", gc::PREFIX, self.epoch.0, t.0);
-        self.gc.feed(self.blobs(), &dir, t, sorted_live)
+        self.gc.feed(&self.blobs(), &dir, t, sorted_live)
     }
 
     fn gc_finish(&self, t: GcTicket, via: Exec) -> Result<GcReport> {
         const OP: &str = "stub.gc_finish";
         self.count("call.gc_finish");
         self.may_change(OP)?;
-        self.host(via, OP)?;
+        let dev = self.device(via, Op::Sweep, OP)?;
         let mut live = self.gc.live(t)?;
         // A removal is durable at once. So the head that the live set was
         // made from must be durable first, or a crash brings an older head
         // back.
-        self.blobs().sync()?;
-        self.refs().sync()?;
+        self.sync(OP, || self.blobs().sync())?;
+        self.sync(OP, || self.refs().sync())?;
         let mut report = GcReport::default();
         let mut after: Option<Vec<u8>> = None;
+        // Only for the bug: the live ids that the list did not reach.
+        let mut in_step = match self.bug {
+            StubBug::SweepTrustsList => live.all(&self.blobs())?.into(),
+            _ => std::collections::VecDeque::new(),
+        };
         loop {
             self.may_change(OP)?;
             let page = self.blobs().list(OBJECTS, after.as_deref(), MAX_ITEMS)?;
+            // A list can give names twice or in another order.
             let mut sizes = HashMap::new();
-            let mut dead = Vec::new();
             for (name, len) in &page.items {
-                let Some(id) = name_id(name) else { continue };
-                if !live.has(self.blobs(), &id)? {
+                if let Some(id) = name_id(name) {
                     sizes.insert(id, *len);
-                    dead.push(id);
                 }
             }
+            let mut ids: Vec<ObjId> = sizes.keys().copied().collect();
+            ids.sort();
+            let is_live = if self.bug == StubBug::SweepTrustsList {
+                let mut step = |id| in_step.pop_front_if(|l| l == id).is_some();
+                ids.iter().map(&mut step).collect()
+            } else {
+                self.live_ids(&mut live, &ids, dev)?
+            };
+            let dead = ids.iter().zip(is_live).filter(|(_, l)| !l);
+            let dead: Vec<ObjId> = dead.map(|(id, _)| *id).collect();
             let pins = self.bug != StubBug::GcIgnoresTouched;
             let dead = self.gc.take(t, dead, pins)?;
             if !dead.is_empty() {
@@ -598,15 +1029,14 @@ impl ObjReader for StubReader {
             return err(ErrorKind::Io, OP);
         }
         let _pin = self.session.gc.pin(&[self.id]);
-        let mut whole = vec![0; MAX_OBJECT + 1];
-        match self.session.read(&self.id, &mut whole)? {
-            None if self.session.bug == StubBug::ReaderGivesWrongBytes => Ok(()),
-            None => err(ErrorKind::NotFound, OP),
-            Some(n) if n as u64 == self.len && ObjId::of(&whole[..n]) == self.id => {
-                buf.copy_from_slice(&whole[off as usize..][..buf.len()]);
+        match self.session.look(&self.id)? {
+            Found::Missing if self.session.bug == StubBug::ReaderGivesWrongBytes => Ok(()),
+            Found::Missing => err(ErrorKind::NotFound, OP),
+            Found::Good(d) if d.len() as u64 == self.len => {
+                buf.copy_from_slice(&d[off as usize..][..buf.len()]);
                 Ok(())
             }
-            Some(_) => err(ErrorKind::Corrupt, OP),
+            _ => err(ErrorKind::Corrupt, OP),
         }
     }
 }

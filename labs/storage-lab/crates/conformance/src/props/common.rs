@@ -32,6 +32,18 @@ pub fn outcome(r: Check) -> Outcome {
     }
 }
 
+/// The outcome when a property can also not run, with the reason.
+pub fn outcome_or_not_run(r: Check<Option<String>>) -> Outcome {
+    match r {
+        Ok(None) => Outcome::Pass,
+        Ok(Some(why)) => Outcome::NotRun(why),
+        Err(why) => Outcome::Fail(why),
+    }
+}
+
+/// The number of a record after a crash.
+pub const LATER: usize = 1000;
+
 /// An error that a script makes when a call gives a wrong answer.
 pub fn wrong<T>(op: &'static str, what: &'static str) -> Result<T> {
     Err(StoreError::with(ErrorKind::Io, op, what))
@@ -273,7 +285,7 @@ impl<D: Default> Script<'_, D> {
     /// Crashes the script between its calls, and in a fault world at each
     /// step too.
     pub fn crash_everywhere(&self, lab: &Lab, model: CrashModel) -> Check {
-        let real = (lab.world)(model).faults().is_none();
+        let real = lab.new_world(model).faults().is_none();
         let first = if real && !self.between { self.calls } else { 0 };
         let mut steps = 0;
         for calls in first..=self.calls {
@@ -300,7 +312,7 @@ impl<D: Default> Script<'_, D> {
 
     /// One run on a new world. Gives the steps before the crash.
     fn one(&self, lab: &Lab, model: CrashModel, step: Option<u64>, calls: usize) -> Check<u64> {
-        let world = (lab.world)(model);
+        let world = lab.new_world(model);
         if let (Some(f), Some(_)) = (world.faults(), step) {
             f.crash_at_step(step);
         }

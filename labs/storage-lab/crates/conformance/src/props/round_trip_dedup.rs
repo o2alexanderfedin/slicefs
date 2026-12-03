@@ -9,13 +9,14 @@ use super::common::{
     Check, Say, all_there, data, get, head, ids, objects, outcome, put, restart, scan, sorted,
     writer,
 };
-use crate::{Backend, Lab, Outcome, Property};
+use crate::{BOTH, Backend, Lab, Outcome, Property};
 use lab_facade::{CrashModel, Exec, ObjId, Session, World, names};
 
 pub(crate) const PROPERTY: Property = Property {
     name: "round_trip_dedup",
     rule: "What was put can be read. The second put of the same bytes stores no second copy (write_bytes of the Meter)",
     backends: &[Backend::FaultWorld, Backend::LocalFs, Backend::S3],
+    models: BOTH,
     run,
 };
 
@@ -36,7 +37,7 @@ fn cost(world: &dyn World, s: &dyn Session, objects: &[Vec<u8>]) -> Check<u64> {
 }
 
 fn check(lab: &Lab, model: CrashModel) -> Check {
-    let world = (lab.world)(model);
+    let world = lab.new_world(model);
     let s = writer(lab, &world)?;
     let large = LARGE.min(s.info().max_object_bytes.saturating_sub(100));
     let mut all = vec![Vec::new(), vec![7], data(1, 17)];

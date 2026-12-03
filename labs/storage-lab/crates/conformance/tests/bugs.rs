@@ -9,6 +9,7 @@ use lab_stub::StubBug;
 use std::collections::BTreeSet;
 
 const BOTH: &[CrashModel] = &[DirtyWindow, AckDurable];
+const ACK: &[CrashModel] = &[AckDurable];
 
 /// Runs a property on the broken stub. The reason must have each text.
 fn fails(name: &str, bug: StubBug, models: &[CrashModel], texts: &[&str]) {
@@ -46,7 +47,43 @@ bugs! {
     removed_object_reads, ReaderGivesWrongBytes, BOTH, &["removed: reader 0 gave wrong bytes"];
     list_pages, ScanLosesLastOfPage, BOTH, &["pages of", "ids for"];
     batch_equivalence, BatchDropsLast, BOTH, &["batches of 2: get gave a wrong answer"];
+    torn_writes, LogNotChecked, BOTH, &["Log append", "crash at step", "wrong record"];
+    ambiguous_outcome, AmbiguousTriedAgain, BOTH, &["Ref cas", "CasConflict, but the head changed"];
+    gc_parked_writer, PinEndsWithCall, BOTH, &["object of the parked writer", "missing"];
+    fault_matrix, ReadNotChecked, BOTH, &["CorruptRead at Blob get_range", "wrong bytes"];
+    sweep_tolerance, SweepTrustsList, BOTH, &["[ListSkips]", "live: object", "missing"];
+    abandoned_uploads, UploadsNotAborted, ACK, &["uploads are there after the open"];
     fencing, EpochNotChecked, BOTH, &["first against second: put of an older epoch worked"];
+}
+
+/// A second bug for a rule with more than one promise.
+#[test]
+fn a_dedup_hit_on_a_cut_blob_is_found() {
+    let texts = &["Blob put", "put again after the crash", "missing"];
+    fails(
+        "torn_writes",
+        StubBug::DedupTrustsBlob,
+        &[DirtyWindow],
+        texts,
+    );
+}
+
+/// Only a writer that is parked inside its put shows this one.
+#[test]
+fn a_late_pin_is_found_by_a_hold() {
+    let texts = &["BeginThenPut, parked at Blob get_range", "missing"];
+    fails("gc_parked_writer", StubBug::PinComesLate, BOTH, texts);
+}
+
+#[test]
+fn a_second_sync_after_a_failed_one_is_found() {
+    let texts = &["SyncFails", "lost"];
+    fails(
+        "fault_matrix",
+        StubBug::SyncTriedAgain,
+        &[DirtyWindow],
+        texts,
+    );
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! every object of it can be read.
 
 use super::common::{Check, Say, Script, get, outcome, writer};
-use crate::{Backend, Lab, Outcome, Property};
+use crate::{BOTH, Backend, Lab, Outcome, Property};
 use lab_facade::{
     CrashModel, Exec, HeadRecord, ObjId, Result, Rng, Session, Version, World, put_all,
 };
@@ -12,6 +12,7 @@ pub(crate) const PROPERTY: Property = Property {
     name: "root_after_objects",
     rule: "After a crash at any step the head is the old one or the new one, and every object of it can be read",
     backends: &[Backend::FaultWorld, Backend::LocalFs, Backend::S3],
+    models: BOTH,
     run,
 };
 
