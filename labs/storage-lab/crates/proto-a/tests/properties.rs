@@ -78,6 +78,15 @@ passes! {
     offload_refusal
     fencing
     abandoned_uploads
+    old_writer
+    two_openers
+    two_hosts
+    killed_process
+    failed_sync
+    calls_at_once
+    damaged_store
+    stale_reads
+    conditional_faults
 }
 
 #[test]

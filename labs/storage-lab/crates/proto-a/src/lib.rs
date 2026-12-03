@@ -3,8 +3,8 @@
 //! - [`files`] is the contract: named files in a few namespaces.
 //! - `local` is the backend for one directory (`dir` is a real one), and
 //!   `blob` the one for S3.
-//! - `store`, `index`, `gc`, `root` and `journal` are the store over the
-//!   contract. They have no code for one backend.
+//! - `root` is the head.
+//! - `store`, `index`, `gc` and `journal` are the store over the contract. They have no code for one backend.
 //! - This file is the adapter to the facade.
 
 pub mod blob;
@@ -20,7 +20,7 @@ mod sorted;
 mod store;
 
 use blob::{BlobFiles, Routed};
-use dir::DirHome;
+use dir::{DirHead, DirHome};
 use fastcdc::v2020;
 use files::FileStore;
 use lab_facade::{
@@ -29,6 +29,7 @@ use lab_facade::{
     Source, Space, StoreError, StreamRef, Verdict, Version, World, stream,
 };
 use local::{LocalFiles, LocalHome, WorldHome};
+use root::{Head, HeadCell, RefHead};
 use std::sync::Arc;
 use store::{BATCH_BYTES, BATCH_ITEMS, Got, Store};
 
@@ -57,7 +58,8 @@ impl Candidate for ProtoA {
 
     fn open(&self, world: &Arc<dyn World>, mode: OpenMode) -> Result<Arc<dyn Session>> {
         let fs = self.backend(world)?;
-        let store = Store::open(world.clone(), fs, mode == OpenMode::Writer)?;
+        let head = Head::new(head_of(world)?);
+        let store = Store::open(world.clone(), fs, head, mode == OpenMode::Writer)?;
         Ok(Arc::new(SessionA(Arc::new(store))))
     }
 }
@@ -90,12 +92,24 @@ impl ProtoA {
     }
 }
 
+/// The head of a world.
+fn head_of(world: &Arc<dyn World>) -> Result<Box<dyn HeadCell>> {
+    if world.refs().is_some() {
+        return Ok(Box::new(RefHead(world.clone())));
+    }
+    match world.location() {
+        Location::Dir(dir) => Ok(Box::new(DirHead::new(dir.join("proto-a"))?)),
+        _ => Err(StoreError::new(ErrorKind::Unsupported, "open")),
+    }
+}
+
 struct SessionA(Arc<Store>);
 
 impl SessionA {
-    fn count(&self, name: &'static str) -> &Store {
+    /// Counts a call and runs it.
+    fn run<T>(&self, name: &'static str, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         self.0.meter().add(name, 1);
-        &self.0
+        self.0.mine(name, f(&self.0))
     }
 }
 
@@ -131,7 +145,7 @@ impl Session for SessionA {
     }
 
     fn put(&self, items: &[&[u8]], out: &mut Vec<ObjId>) -> Result<()> {
-        self.count("call.put").put(items, out)
+        self.run("call.put", |s| s.put(items, out))
     }
 
     fn get(
@@ -142,19 +156,20 @@ impl Session for SessionA {
     ) -> Result<()> {
         host("get", via)?;
         small("get", ids.len())?;
-        let s = self.count("call.get");
-        let call = s.call(ids);
-        s.read(Some(&call), ids, &mut |i, got| match got {
-            Got::Data(d) => sink(i, Some(d)),
-            Got::Missing => sink(i, None),
-            Got::Bad => Err(StoreError::new(ErrorKind::Corrupt, "get")),
+        self.run("call.get", |s| {
+            let call = s.call(ids, false)?;
+            s.read(Some(&call), ids, &mut |i, got| match got {
+                Got::Data(d) => sink(i, Some(d)),
+                Got::Missing => sink(i, None),
+                Got::Bad => Err(StoreError::new(ErrorKind::Corrupt, "get")),
+            })
         })
     }
 
     fn exists(&self, ids: &[ObjId], via: Exec, out: &mut Vec<bool>) -> Result<()> {
         host("exists", via)?;
         small("exists", ids.len())?;
-        *out = self.count("call.exists").exists(ids)?;
+        *out = self.run("call.exists", |s| s.exists(ids))?;
         Ok(())
     }
 
@@ -163,13 +178,15 @@ impl Session for SessionA {
         small("verify", ids.len())?;
         out.clear();
         out.resize(ids.len(), Verdict::Missing);
-        self.count("call.verify").read(None, ids, &mut |i, got| {
-            out[i] = match got {
-                Got::Data(_) => Verdict::Good,
-                Got::Missing => Verdict::Missing,
-                Got::Bad => Verdict::Bad,
-            };
-            Ok(())
+        self.run("call.verify", |s| {
+            s.read(None, ids, &mut |i, got| {
+                out[i] = match got {
+                    Got::Data(_) => Verdict::Good,
+                    Got::Missing => Verdict::Missing,
+                    Got::Bad => Verdict::Bad,
+                };
+                Ok(())
+            })
         })
     }
 
@@ -185,7 +202,7 @@ impl Session for SessionA {
         if !good {
             return Err(StoreError::new(ErrorKind::Unsupported, "chunk"));
         }
-        self.count("call.chunk");
+        self.0.meter().add("call.chunk", 1);
         for c in v2020::FastCDC::new(data, p.min, p.avg, p.max) {
             out.push(ChunkRef {
                 off: c.offset as u64,
@@ -197,11 +214,12 @@ impl Session for SessionA {
     }
 
     fn scan(&self, after: Option<&[u8]>, limit: usize) -> Result<Page<ObjId>> {
-        self.count("call.scan").scan(after, limit.min(BATCH_ITEMS))
+        let limit = limit.min(BATCH_ITEMS);
+        self.run("call.scan", |s| s.scan(after, limit))
     }
 
     fn open_reader(&self, id: &ObjId) -> Result<Option<Box<dyn ObjReader>>> {
-        let len = self.count("call.open_reader").len_of(id)?;
+        let len = self.run("call.open_reader", |s| s.len_of(id))?;
         Ok(len.map(|len| {
             let r: Box<dyn ObjReader> = Box::new(Reader {
                 store: self.0.clone(),
@@ -213,8 +231,10 @@ impl Session for SessionA {
     }
 
     fn write_stream(&self, src: &mut dyn Source) -> Result<StreamRef> {
-        let _on = self.0.streams.read().unwrap();
-        stream::write_stream(self, src)
+        self.run("call.write_stream", |s| {
+            let _pins = s.call(&[], true)?;
+            stream::write_stream(self, src)
+        })
     }
 
     fn read_stream(&self, s: &StreamRef, off: u64, buf: &mut [u8]) -> Result<usize> {
@@ -226,41 +246,41 @@ impl Session for SessionA {
     }
 
     fn barrier(&self) -> Result<()> {
-        self.count("call.barrier").barrier()
+        self.run("call.barrier", Store::barrier)
     }
 
     fn log_append(&self, rec: &[u8]) -> Result<Lsn> {
-        self.count("call.log_append").log_append(rec)
+        self.run("call.log_append", |s| s.log_append(rec))
     }
 
     fn fsync(&self) -> Result<()> {
-        self.count("call.fsync").fs.barrier(files::Ns::Segment)
+        self.run("call.fsync", |s| s.fs.barrier(files::Ns::Segment))
     }
 
     fn replay(&self, f: &mut dyn FnMut(Lsn, &[u8]) -> Result<()>) -> Result<()> {
-        self.count("call.replay").replay(f)
+        self.run("call.replay", |s| s.replay(f))
     }
 
     fn head(&self) -> Result<Option<(HeadRecord, Version)>> {
-        self.count("call.head").head()
+        self.run("call.head", Store::head)
     }
 
     fn commit(&self, expected: Option<&Version>, head: &HeadRecord) -> Result<Version> {
-        self.count("call.commit").commit(expected, head)
+        self.run("call.commit", |s| s.commit(expected, head))
     }
 
     fn gc_begin(&self) -> Result<GcTicket> {
-        self.count("call.gc_begin").gc_begin().map(GcTicket)
+        self.run("call.gc_begin", |s| s.gc_begin().map(GcTicket))
     }
 
     fn gc_feed(&self, t: GcTicket, sorted_live: &[ObjId]) -> Result<()> {
         small("gc_feed", sorted_live.len())?;
-        self.count("call.gc_feed").gc_feed(t.0, sorted_live)
+        self.run("call.gc_feed", |s| s.gc_feed(t.0, sorted_live))
     }
 
     fn gc_finish(&self, t: GcTicket, via: Exec) -> Result<GcReport> {
-        let s = self.count("call.gc_finish");
-        s.gc_finish(t.0, via == Exec::Device)
+        let device = via == Exec::Device;
+        self.run("call.gc_finish", |s| s.gc_finish(t.0, device))
     }
 
     fn close(&self) -> Result<()> {
@@ -289,16 +309,20 @@ impl ObjReader for Reader {
             return Err(StoreError::new(ErrorKind::Io, op));
         };
         let ids = [self.id];
-        let call = self.store.call(&ids);
-        self.store.read(Some(&call), &ids, &mut |_, got| match got {
-            Got::Data(d) => {
-                let part = d.get(off as usize..end as usize);
-                let part = part.ok_or(StoreError::new(ErrorKind::Corrupt, op))?;
-                buf.copy_from_slice(part);
-                Ok(())
-            }
-            Got::Missing => Err(StoreError::new(ErrorKind::NotFound, op)),
-            Got::Bad => Err(StoreError::new(ErrorKind::Corrupt, op)),
-        })
+        let mut read = || {
+            let call = self.store.call(&ids, false)?;
+            self.store.read(Some(&call), &ids, &mut |_, got| match got {
+                Got::Data(d) => {
+                    let part = d.get(off as usize..end as usize);
+                    let part = part.ok_or(StoreError::new(ErrorKind::Corrupt, op))?;
+                    buf.copy_from_slice(part);
+                    Ok(())
+                }
+                Got::Missing => Err(StoreError::new(ErrorKind::NotFound, op)),
+                Got::Bad => Err(StoreError::new(ErrorKind::Corrupt, op)),
+            })
+        };
+        let done = read();
+        self.store.mine(op, done)
     }
 }

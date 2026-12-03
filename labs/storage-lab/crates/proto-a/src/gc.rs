@@ -1,20 +1,26 @@
 //! The garbage collection.
 //!
-//! 1. `begin` seals the active pack. Later packs are never swept.
+//! 1. `begin` seals the active pack. Later packs are never swept. It looks for
+//!    packs that nobody knows, and notes the objects that no head has yet.
 //! 2. `feed` writes the live ids to a sorted file.
 //! 3. `finish` merges the runs with the live ids into one new run and a list
 //!    of dead entries. Other calls go on; what they use is pinned.
 //! 4. Under the gate, the new run and the pins take the place of the old
 //!    runs. This is the only moment that a call can wait for.
-//! 5. Then the packs are cleaned: a pack with no live object is removed, one
-//!    that is half dead is copied, and of the others the dead ranges are
-//!    punched where the backend can.
+//! 5. The live objects of a pack that is half dead are copied.
+//! 6. The dead places go to a new Dead file, and the head names it. This is
+//!    the retire step.
+//! 7. Only then the bytes go (the purge): a pack with no live object is
+//!    removed, and of the others the dead ranges are punched where the backend
+//!    can.
 //!
-//! A crash at any time is safe: an Idx file never lists a record that is
-//! gone, and an object is durable in its new pack before the old one goes.
-//! What a crash brings back is dead and goes in the next GC.
+//! A newer session does not use an entry that the Dead file has. So a purge of
+//! an older session that comes late takes nothing away that a newer one
+//! needs, and an older session that is fenced retires nothing. An Idx file
+//! never changes. A crash at any time is safe: an object is durable in its new
+//! pack before its old place is retired.
 
-use crate::files::{FileKey, FileStore, Ns, ReadReq, list_all};
+use crate::files::{FileKey, FileStore, Ns, ReadReq};
 use crate::index::{Run, all_of};
 use crate::pack;
 use crate::sorted::{ENTRY, ID, Loc, Merge, PLACE, Sorted, Writer, by_place, entry, parse, place};
@@ -28,6 +34,28 @@ use std::sync::atomic::Ordering;
 const IN_RAM: usize = 32 * 1024;
 /// The bytes that a copy reads at once.
 const COPY: usize = 4 << 20;
+/// More files than this of one set become one file.
+const SET_FILES: usize = 16;
+/// The packs that one call removes.
+const REMOVE: usize = 500;
+
+/// A set of ids of any size: what is in RAM has a limit.
+#[derive(Default)]
+struct IdSet {
+    ram: BTreeSet<ObjId>,
+    files: Vec<Sorted>,
+}
+
+/// The objects that were put and that no head has yet (S3-04). They are in
+/// groups. A commit starts a new group, and with Ok it ends the older ones.
+#[derive(Default)]
+pub struct Hold {
+    /// The number of the last group.
+    pub now: u64,
+    groups: Vec<(u64, IdSet)>,
+    /// The writing calls that run, and the group of their start.
+    pub writes: BTreeMap<u64, u64>,
+}
 
 /// What the calls of the session and a GC share.
 #[derive(Default)]
@@ -40,6 +68,11 @@ pub struct Gate {
     pins: BTreeMap<ObjId, Loc>,
     /// More pins, in sorted files that can be runs.
     more: Vec<Sorted>,
+    pub hold: Hold,
+    /// A `gc_begin` runs: the objects of every call are noted.
+    reads: Option<IdSet>,
+    /// Files that a GC can still read. They go when it ends.
+    trash: Vec<Sorted>,
 }
 
 /// The GC of the session.
@@ -57,6 +90,8 @@ struct Gc {
     last: Option<ObjId>,
     live: Writer,
     live_file: Option<Sorted>,
+    /// The objects that survive beside the live set.
+    hold: Vec<Sorted>,
     /// The entries are out of the index.
     swapped: bool,
 }
@@ -69,6 +104,16 @@ struct Cleanup {
     pins: Vec<Sorted>,
     report: GcReport,
     old: Vec<Arc<Run>>,
+    /// The new Dead file.
+    retired: Option<Retired>,
+}
+
+struct Retired {
+    /// `None`: no place is dead.
+    file: Option<Sorted>,
+    report: GcReport,
+    /// The packs that stay and that have new dead places.
+    punch: BTreeSet<u64>,
 }
 
 fn err<T>(kind: ErrorKind, op: &'static str) -> Result<T> {
@@ -117,6 +162,103 @@ impl Store {
         write_sorted(&*self.fs, key, recs)
     }
 
+    fn spool_ids(&self, ids: &BTreeSet<ObjId>) -> Result<Sorted> {
+        let key = FileKey::new(Ns::Spool, self.number());
+        let mut w = Writer::new(key, ID);
+        let all: Vec<u8> = ids.iter().flat_map(|id| id.0).collect();
+        for part in all.chunks(ID * 1024) {
+            w.push(&*self.fs, part)?;
+        }
+        w.finish(&*self.fs)
+    }
+
+    /// Adds ids to a set. What is in RAM goes to a file when it is much.
+    /// Gives the files that are not in use any more.
+    fn add_ids(&self, set: &mut IdSet, ids: &[ObjId], trash: &mut Vec<Sorted>) -> Result<()> {
+        set.ram.extend(ids.iter().copied());
+        if set.ram.len() >= IN_RAM {
+            self.spill_ids(set, trash)?;
+        }
+        Ok(())
+    }
+
+    fn spill_ids(&self, set: &mut IdSet, trash: &mut Vec<Sorted>) -> Result<()> {
+        if set.ram.is_empty() {
+            return Ok(());
+        }
+        set.files.push(self.spool_ids(&set.ram)?);
+        set.ram.clear();
+        if set.files.len() > SET_FILES {
+            let fs = &*self.fs;
+            let cursors = set.files.iter().map(|s| s.cursor(fs, None));
+            let mut all = Merge::new(cursors.collect::<Result<_>>()?, ID);
+            let mut w = Writer::new(FileKey::new(Ns::Spool, self.number()), ID);
+            let mut last = [0; ID];
+            while let Some(id) = all.peek() {
+                if *id != last {
+                    last.copy_from_slice(id);
+                    w.push(fs, id)?;
+                }
+                all.step()?;
+            }
+            let one = w.finish(fs)?;
+            trash.append(&mut std::mem::replace(&mut set.files, vec![one]));
+        }
+        Ok(())
+    }
+
+    /// Keeps objects until a commit that starts later.
+    pub fn hold(&self, g: &mut Gate, ids: &[ObjId]) -> Result<()> {
+        let now = g.hold.now;
+        let groups = &mut g.hold.groups;
+        if groups.last().is_none_or(|(n, _)| *n != now) {
+            groups.push((now, IdSet::default()));
+        }
+        match groups.last_mut() {
+            Some((_, set)) => self.add_ids(set, ids, &mut g.trash),
+            None => Ok(()),
+        }
+    }
+
+    /// Notes the objects of a call that runs beside a `gc_begin`.
+    pub fn note_read(&self, g: &mut Gate, ids: &[ObjId]) -> Result<()> {
+        match &mut g.reads {
+            Some(set) => self.add_ids(set, ids, &mut g.trash),
+            None => Ok(()),
+        }
+    }
+
+    /// A commit starts. Gives the first group that its Ok does not end: one
+    /// that a call which runs now can still add to.
+    pub fn hold_until(&self) -> Result<u64> {
+        let mut g = self.gate.lock().unwrap();
+        let Gate { hold: h, trash, .. } = &mut *g;
+        let limit = h.writes.values().min().copied().unwrap_or(h.now + 1);
+        h.now += 1;
+        // After many failed commits: two groups are one.
+        if h.groups.len() > SET_FILES {
+            let (_, mut old) = h.groups.remove(0);
+            h.groups[0].1.ram.append(&mut old.ram);
+            h.groups[0].1.files.append(&mut old.files);
+            self.add_ids(&mut h.groups[0].1, &[], trash)?;
+        }
+        Ok(limit)
+    }
+
+    /// The commit gave Ok.
+    pub fn release(&self, limit: u64) {
+        let mut g = self.gate.lock().unwrap();
+        let g = &mut *g;
+        while g.hold.groups.first().is_some_and(|(n, _)| *n < limit) {
+            let (_, mut set) = g.hold.groups.remove(0);
+            g.trash.append(&mut set.files);
+        }
+        if !self.gc_on.load(Ordering::SeqCst) {
+            let trash = std::mem::take(&mut g.trash);
+            self.drop_files(&trash);
+        }
+    }
+
     /// Notes objects that the GC must keep.
     pub fn pin_for_gc(&self, g: &mut Gate, hits: &[(ObjId, Loc)]) -> Result<()> {
         let Some(sweep) = g.sweep else {
@@ -143,33 +285,53 @@ impl Store {
     }
 
     pub fn gc_begin(&self) -> Result<u64> {
+        {
+            // From here on the objects of every call survive.
+            let mut g = self.gate.lock().unwrap();
+            let running: Vec<Vec<ObjId>> = g.running.values().cloned().collect();
+            g.reads = Some(IdSet::default());
+            for ids in running {
+                self.note_read(&mut g, &ids)?;
+            }
+        }
+        let done = self.begin();
+        if done.is_err() {
+            self.gate.lock().unwrap().reads = None;
+        }
+        done
+    }
+
+    fn begin(&self) -> Result<u64> {
         self.fence("gc_begin")?;
-        // The objects of a stream that runs now are pinned by no one, so the
-        // GC waits for its end.
-        let _no_stream = self.streams.write().unwrap();
         let mut b = self.gc.lock().unwrap();
         if let Some(old) = b.now.take() {
             self.drop_files(&old.live_file.map_or(Vec::new(), |f| vec![f]));
         }
         let boundary = self.seal_for_gc()?;
-        let (running, more) = {
+        self.find_late_packs()?;
+        let (hold, old) = {
             let mut g = self.gate.lock().unwrap();
-            let more = std::mem::take(&mut g.more);
+            let g = &mut *g;
+            // No GC reads these any more.
+            let mut old = std::mem::take(&mut g.trash);
+            old.append(&mut g.more);
             g.pins.clear();
             g.sweep = Some(boundary);
             // A call that looked before this looks again, and then it pins.
             self.index.swap();
-            let running: Vec<Vec<ObjId>> = g.running.values().cloned().collect();
-            (running, more)
+            let mut hold = Vec::new();
+            if let Some(mut set) = g.reads.take() {
+                self.spill_ids(&mut set, &mut g.trash)?;
+                hold.extend(set.files.iter().copied());
+                g.trash.append(&mut set.files);
+            }
+            for (_, set) in &mut g.hold.groups {
+                self.spill_ids(set, &mut g.trash)?;
+                hold.extend(set.files.iter().copied());
+            }
+            (hold, old)
         };
-        self.drop_files(&more);
-        for ids in running {
-            let mut locs = Vec::new();
-            self.index.find(&ids, &mut locs)?;
-            let hits = ids.into_iter().zip(locs);
-            let hits: Vec<_> = hits.filter_map(|(id, l)| Some((id, l?))).collect();
-            self.pin_for_gc(&mut self.gate.lock().unwrap(), &hits)?;
-        }
+        self.drop_files(&old);
         b.tickets += 1;
         let ticket = b.tickets;
         b.now = Some(Gc {
@@ -178,6 +340,7 @@ impl Store {
             last: None,
             live: Writer::new(FileKey::new(Ns::Spool, self.number()), ID),
             live_file: None,
+            hold,
             swapped: false,
         });
         Ok(ticket)
@@ -222,17 +385,18 @@ impl Store {
         }
         let mut report = GcReport::default();
         while let Some(c) = b.pending.first_mut() {
-            self.clean_packs(c)?;
-            report.removed_objects += c.report.removed_objects;
-            report.removed_bytes += c.report.removed_bytes;
-            report.copied_bytes += c.report.copied_bytes;
+            let done = self.clean_packs(c)?;
+            report.removed_objects += done.removed_objects;
+            report.removed_bytes += done.removed_bytes;
+            report.copied_bytes += done.copied_bytes;
             let c = b.pending.remove(0);
             self.drop_files(&c.dead);
         }
-        self.sweep_orphans(gc.boundary)?;
         let live = gc.live_file;
         b.now = None;
         self.drop_files(&live.map_or(Vec::new(), |f| vec![f]));
+        let trash = std::mem::take(&mut self.gate.lock().unwrap().trash);
+        self.drop_files(&trash);
         self.gc_on.store(false, Ordering::SeqCst);
         Ok(report)
     }
@@ -255,10 +419,18 @@ impl Store {
         let mut report = GcReport::default();
         // A merge join of two sorted lists: no lookup per object.
         let mut all = self.index.merged(&old)?;
-        let mut alive = live.cursor(fs, None)?;
+        let keep = gc.hold.iter().chain([&live]);
+        let keep = keep.map(|s| s.cursor(fs, None));
+        let mut alive = Merge::new(keep.collect::<Result<_>>()?, ID);
+        let gone = self.index.dead();
+        let raw = old.iter().any(|r| r.raw);
         let mut last: Option<(ObjId, Loc)> = None;
         while let Some(e) = all.peek() {
             let (id, loc) = parse(e);
+            if self.index.gone(raw, gone.as_ref(), e)? {
+                all.step()?;
+                continue;
+            }
             if let Some((l, l_loc)) = last
                 && l == id
             {
@@ -289,14 +461,15 @@ impl Store {
         let kept = Arc::new(Run {
             file,
             packs: packs.into_iter().collect(),
+            raw: false,
         });
         let mut new = Vec::new();
         let mut g = self.gate.lock().unwrap();
         self.spill(&mut g)?;
         let pins = std::mem::take(&mut g.more);
         for file in &pins {
-            let packs = Vec::new();
-            new.push(Arc::new(Run { file: *file, packs }));
+            let (file, packs, raw) = (*file, Vec::new(), false);
+            new.push(Arc::new(Run { file, packs, raw }));
         }
         if kept.file.count > 0 {
             new.push(kept);
@@ -308,36 +481,54 @@ impl Store {
             pins,
             report,
             old,
+            retired: None,
         })
     }
 
-    /// The dead entries without the pins, by pack and offset.
-    fn really_dead(
+    /// The dead places in order: the ones of the Dead file that counts now
+    /// (`Was`), and the ones of this GC. A place can come more than once.
+    fn each_dead(
         &self,
         c: &Cleanup,
         pins: &[Sorted],
-        f: &mut dyn FnMut(&[u8], bool) -> Result<()>,
+        f: &mut dyn FnMut(&[u8], Dying) -> Result<()>,
     ) -> Result<()> {
         let fs = &*self.fs;
         let open = |files: &[Sorted]| -> Result<Merge<'_>> {
             let cursors = files.iter().map(|s| s.cursor(fs, None));
             Ok(Merge::new(cursors.collect::<Result<_>>()?, PLACE))
         };
+        let was: Vec<Sorted> = self.index.dead().into_iter().collect();
+        let mut was = open(&was)?;
         let mut dead = open(&c.dead)?;
         let mut pins = open(pins)?;
-        while let Some(d) = dead.peek() {
-            while pins.peek().is_some_and(|p| p[..PLACE] < d[..PLACE]) {
-                pins.step()?;
+        loop {
+            let old = match (was.peek(), dead.peek()) {
+                (None, None) => return Ok(()),
+                (Some(a), Some(b)) => a[..PLACE] <= b[..PLACE],
+                (a, _) => a.is_some(),
+            };
+            if old {
+                if let Some(d) = was.peek() {
+                    f(d, Dying::Was)?;
+                }
+                was.step()?;
+                continue;
             }
-            let pinned = pins.peek() == Some(d);
-            f(d, pinned)?;
+            if let Some(d) = dead.peek() {
+                while pins.peek().is_some_and(|p| p[..PLACE] < d[..PLACE]) {
+                    pins.step()?;
+                }
+                let pinned = pins.peek() == Some(d);
+                f(d, if pinned { Dying::Pinned } else { Dying::New })?;
+            }
             dead.step()?;
         }
-        Ok(())
     }
 
-    /// Removes the bytes of dead objects. It can run again after an error.
-    fn clean_packs(&self, c: &mut Cleanup) -> Result<()> {
+    /// Writes the new Dead file, and before that the copies of what is live in
+    /// the packs that go. It can run again after an error.
+    fn retire(&self, c: &Cleanup) -> Result<Retired> {
         let fs = &*self.fs;
         let mut pins = Vec::new();
         for p in &c.pins {
@@ -346,135 +537,252 @@ impl Store {
             pins.push(self.spool(&recs)?);
         }
         let mut report = c.report;
-        let mut dirty = BTreeSet::new();
-        self.really_dead(c, &pins, &mut |d, pinned| {
-            if pinned {
-                report.removed_objects = report.removed_objects.saturating_sub(1);
-                let stored = u32::from_be_bytes(std::array::from_fn(|i| d[ENTRY - 8 + i]));
-                report.removed_bytes = report.removed_bytes.saturating_sub(stored.into());
-            } else {
-                dirty.insert(place(d).0);
-            }
-            Ok(())
-        })?;
-        self.index.save(&dirty)?;
-        // The old runs are out of the manifest.
-        self.index.forget(&c.old)?;
-        let mut group: (u64, HashSet<u64>) = (0, HashSet::new());
-        let mut copied = Copied::default();
-        self.really_dead(c, &pins, &mut |d, pinned| {
+        let mut moved = Dead {
+            store: self,
+            ram: Vec::new(),
+            files: Vec::new(),
+        };
+        let mut punch = BTreeSet::new();
+        let mut group = Group::default();
+        self.each_dead(c, &pins, &mut |d, how| {
             let (pack, off) = place(d);
-            if pack != group.0 {
-                let full = std::mem::replace(&mut group, (pack, HashSet::new()));
-                self.clean_pack(full.0, &full.1, &mut copied)?;
+            if pack != group.pack {
+                let full = std::mem::take(&mut group);
+                self.copy_pack(&full, &mut moved, &mut punch, &mut report)?;
+                group.pack = pack;
             }
-            if !pinned {
-                group.1.insert(off);
+            match how {
+                Dying::Pinned => {
+                    report.removed_objects = report.removed_objects.saturating_sub(1);
+                    let stored = u32::from_be_bytes(std::array::from_fn(|i| d[ENTRY - 8 + i]));
+                    report.removed_bytes = report.removed_bytes.saturating_sub(stored.into());
+                }
+                _ => {
+                    group.new |= how == Dying::New;
+                    group.dead.insert(off);
+                }
             }
             Ok(())
         })?;
-        self.clean_pack(group.0, &group.1, &mut copied)?;
-        if !copied.packs.is_empty() {
-            // The copies are durable before the first pack goes.
+        self.copy_pack(&group, &mut moved, &mut punch, &mut report)?;
+        moved.flush()?;
+        if !moved.files.is_empty() {
+            // The copies are durable before the first old place is retired.
             self.barrier()?;
-            for pack in &copied.packs {
-                self.remove_pack(*pack)?;
-            }
         }
-        report.copied_bytes += copied.bytes;
-        self.meter().add(names::GC_COPY_BYTES, copied.bytes);
-        self.index.save(&BTreeSet::new())?;
+        let known = self.packs_now();
+        let key = FileKey::new(Ns::Dead, self.number());
+        let mut w = Writer::new(key, ENTRY);
+        let mut last = [0; PLACE];
+        let mut add = |d: &[u8]| -> Result<()> {
+            if d[..PLACE] != last && known.contains(&place(d).0) {
+                last.copy_from_slice(&d[..PLACE]);
+                w.push(fs, d)?;
+            }
+            Ok(())
+        };
+        let cursors = moved.files.iter().map(|s| s.cursor(fs, None));
+        let mut moved_all = Merge::new(cursors.collect::<Result<_>>()?, PLACE);
+        self.each_dead(c, &pins, &mut |d, how| {
+            if how == Dying::Pinned {
+                return Ok(());
+            }
+            while let Some(m) = moved_all.peek().filter(|m| m[..PLACE] < d[..PLACE]) {
+                add(m)?;
+                moved_all.step()?;
+            }
+            add(d)
+        })?;
+        while let Some(m) = moved_all.peek() {
+            add(m)?;
+            moved_all.step()?;
+        }
+        let file = w.finish(fs)?;
+        let file = (file.count > 0).then_some(file);
+        if let Some(f) = &file {
+            fs.seal(f.key)?;
+        }
         self.drop_files(&pins);
-        c.report = report;
-        // A second run must not count again.
-        c.pins.clear();
+        self.drop_files(&moved.files);
+        Ok(Retired {
+            file,
+            report,
+            punch,
+        })
+    }
+
+    /// Retires the dead places and then removes their bytes. It can run again
+    /// after an error.
+    fn clean_packs(&self, c: &mut Cleanup) -> Result<GcReport> {
+        let r = match c.retired.take() {
+            Some(r) => r,
+            None => self.retire(c)?,
+        };
+        let done = self.purge(c, &r);
+        let report = r.report;
+        c.retired = Some(r);
+        done?;
+        self.meter().add(names::GC_COPY_BYTES, report.copied_bytes);
+        Ok(report)
+    }
+
+    fn purge(&self, c: &Cleanup, r: &Retired) -> Result<()> {
+        let fs = &*self.fs;
+        let (one, root) = self.publisher("gc_finish")?;
+        let num = r.file.map(|f| f.key.num);
+        if root.dead != num {
+            let mut next = root.next();
+            next.dead = num;
+            self.publish(&one, next)?;
+        }
+        drop(one);
+        let was = self.index.dead();
+        self.index.set_dead(r.file);
+        if let Some(f) = &r.file {
+            let mut group = Group::default();
+            let mut gone = Vec::new();
+            let mut all = f.cursor(fs, None)?;
+            loop {
+                let next = all.peek().map(place);
+                if next.is_none_or(|(pack, _)| pack != group.pack) {
+                    let full = std::mem::take(&mut group);
+                    self.purge_pack(&full, r, &mut gone)?;
+                    if gone.len() >= REMOVE {
+                        self.remove_packs(&mut gone)?;
+                    }
+                }
+                let Some((pack, off)) = next else { break };
+                group.pack = pack;
+                group.dead.insert(off);
+                all.step()?;
+            }
+            self.remove_packs(&mut gone)?;
+        }
+        let known = self.packs_now();
+        self.index.save(self.epoch, &known)?;
+        // The old runs are out of the manifest, and the old Dead file is out
+        // of the head.
+        self.index.forget(&c.old)?;
+        let was = was.filter(|w| Some(w.key.num) != num);
+        let _ = fs.remove(&was.map_or(Vec::new(), |w| vec![w.key]));
         Ok(())
     }
 
-    /// The Idx file goes first: a pack with an Idx file is whole.
-    fn remove_pack(&self, pack: u64) -> Result<()> {
-        self.fs.remove(&[FileKey::new(Ns::Idx, pack)])?;
-        self.fs.remove(&[FileKey::new(Ns::Pack, pack)])?;
-        self.known.lock().unwrap().remove(&pack);
+    /// The pack goes first: an Idx file with no pack counts for nothing.
+    fn remove_packs(&self, gone: &mut Vec<u64>) -> Result<()> {
+        for ns in [Ns::Pack, Ns::Idx] {
+            let keys: Vec<FileKey> = gone.iter().map(|n| FileKey::new(ns, *n)).collect();
+            self.fs.remove(&keys)?;
+        }
+        let mut known = self.known.lock().unwrap();
+        for num in gone.drain(..) {
+            known.remove(&num);
+        }
         Ok(())
     }
 
-    fn clean_pack(&self, pack: u64, dead: &HashSet<u64>, copied: &mut Copied) -> Result<()> {
-        if dead.is_empty() || !self.known.lock().unwrap().contains(&pack) {
+    /// The Idx file of a pack. `None`: there is none, or it is damaged.
+    fn idx_of(&self, pack: u64) -> Result<Option<Sorted>> {
+        match Sorted::open(&*self.fs, FileKey::new(Ns::Idx, pack), ENTRY) {
+            Err(e) if e.kind == ErrorKind::Corrupt => Ok(None),
+            r => r,
+        }
+    }
+
+    fn purge_pack(&self, g: &Group, r: &Retired, gone: &mut Vec<u64>) -> Result<()> {
+        if g.dead.is_empty() || !self.known.lock().unwrap().contains(&g.pack) {
             return Ok(());
         }
-        let key = FileKey::new(Ns::Idx, pack);
-        let Some(idx) = Sorted::open(&*self.fs, key, ENTRY)? else {
+        let Some(idx) = self.idx_of(g.pack)? else {
             return Ok(());
         };
-        let entries = all_of(&*self.fs, &idx)?;
-        let (mut live, mut gone) = (Vec::new(), Vec::new());
+        if idx.count == g.dead.len() as u64 {
+            gone.push(g.pack);
+            return Ok(());
+        }
+        let Some(block) = self.fs.info(Ns::Pack).punch else {
+            return Ok(());
+        };
+        if !r.punch.contains(&g.pack) {
+            return Ok(());
+        }
+        let mut dead = Vec::new();
+        for e in all_of(&*self.fs, &idx)? {
+            let l = parse(&e).1;
+            if g.dead.contains(&l.off) {
+                dead.push((l.off, u64::from(l.stored)));
+            }
+        }
+        dead.sort_unstable();
+        let ranges = holes(&dead, block);
+        self.fs.punch(FileKey::new(Ns::Pack, g.pack), &ranges)
+    }
+
+    /// Copies what is live in a pack that is half dead.
+    fn copy_pack(
+        &self,
+        g: &Group,
+        moved: &mut Dead<'_>,
+        punch: &mut BTreeSet<u64>,
+        report: &mut GcReport,
+    ) -> Result<()> {
+        if !g.new || !self.known.lock().unwrap().contains(&g.pack) {
+            return Ok(());
+        }
+        let Some(idx) = self.idx_of(g.pack)? else {
+            return Ok(());
+        };
+        let mut live = Vec::new();
         let mut bytes = [0u64; 2];
-        for e in entries {
+        for e in all_of(&*self.fs, &idx)? {
             let loc = parse(&e).1;
-            let is_dead = dead.contains(&loc.off);
+            let is_dead = g.dead.contains(&loc.off);
             bytes[usize::from(is_dead)] += u64::from(loc.stored);
-            if is_dead {
-                gone.push((loc.off, u64::from(loc.stored)));
-            } else {
+            if !is_dead {
                 live.push(e);
             }
         }
         if live.is_empty() {
-            return self.remove_pack(pack);
-        }
-        if gone.is_empty() {
             return Ok(());
         }
         // A pack that is half dead is worth a copy.
-        if bytes[1] >= bytes[0] && self.copy(&live, copied)? {
-            copied.packs.push(pack);
-            return Ok(());
+        if bytes[1] >= bytes[0] && self.copy(&live, report)? {
+            return live.iter().try_for_each(|e| moved.add(e));
         }
-        self.write_idx_only(pack, live)?;
-        if let Some(block) = self.fs.info(Ns::Pack).punch {
-            gone.sort_unstable();
-            let ranges = holes(&gone, block);
-            self.fs.punch(FileKey::new(Ns::Pack, pack), &ranges)?;
-        }
+        punch.insert(g.pack);
         Ok(())
     }
 
-    /// The new Idx file has no dead record. The index has no run of it.
-    fn write_idx_only(&self, pack: u64, live: Vec<[u8; ENTRY]>) -> Result<()> {
-        let key = FileKey::new(Ns::Idx, pack);
-        let d = crate::sorted::encode_all(key, ENTRY, &live.concat());
-        self.fs.put_durable(key, &d, false)
-    }
-
-    /// Copies live records to the active pack. False: a record is wrong, so
-    /// the pack stays.
-    fn copy(&self, live: &[[u8; ENTRY]], copied: &mut Copied) -> Result<bool> {
-        let mut at = 0;
+    /// Copies live records to the active pack. False: a record is wrong, or
+    /// the index does not know it, so the pack stays.
+    fn copy(&self, live: &[[u8; ENTRY]], report: &mut GcReport) -> Result<bool> {
         let mut list: Vec<(ObjId, Loc)> = live.iter().map(|e| parse(e)).collect();
         list.sort_unstable_by_key(|(_, l)| l.off);
-        while at < list.len() {
-            let mut to = at;
+        let mut rest = &list[..];
+        while !rest.is_empty() {
+            let mut n = 0;
             let mut bytes = 0;
-            while to < list.len() && (to == at || bytes < COPY) && to - at < 1024 {
-                bytes += list[to].1.stored as usize;
-                to += 1;
+            while n < rest.len() && (n == 0 || bytes < COPY) && n < 1024 {
+                bytes += rest[n].1.stored as usize;
+                n += 1;
             }
-            let part = &list[at..to];
-            at = to;
-            // An entry that the index does not have is a leftover.
+            let (part, after) = rest.split_at(n);
+            rest = after;
             let ids: Vec<ObjId> = part.iter().map(|(id, _)| *id).collect();
             let mut now = Vec::new();
             self.index.find(&ids, &mut now)?;
-            let part = part.iter().zip(now);
-            let part: Vec<_> = part.filter(|(p, n)| *n == Some(p.1)).collect();
-            let part: Vec<(ObjId, Loc)> = part.into_iter().map(|(p, _)| *p).collect();
+            if now.contains(&None) {
+                return Ok(false);
+            }
+            // One that is in another place already was copied before.
+            let part = part.iter().zip(now).filter(|(p, n)| *n == Some(p.1));
+            let part: Vec<(ObjId, Loc)> = part.map(|(p, _)| *p).collect();
             let Some((new, data)) = self.records(&part)? else {
                 return Ok(false);
             };
             if !new.is_empty() {
                 self.append(&new, &data)?;
-                copied.bytes += data.len() as u64;
+                report.copied_bytes += data.len() as u64;
             }
         }
         Ok(true)
@@ -512,24 +820,25 @@ impl Store {
         Ok(None)
     }
 
-    /// Removes packs that no Idx file knows: what a removal that failed left
-    /// behind. A list that leaves names out only leaves them for later; a
-    /// name that comes twice is removed twice.
-    fn sweep_orphans(&self, boundary: u64) -> Result<()> {
-        for num in list_all(&*self.fs, Ns::Pack)? {
-            let known = self.known.lock().unwrap().contains(&num);
-            if num < boundary && !known {
-                self.fs.remove(&[FileKey::new(Ns::Pack, num)])?;
-            }
-        }
-        Ok(())
-    }
 }
 
+/// How a place of a pack is dead.
+#[derive(Clone, Copy, PartialEq)]
+enum Dying {
+    /// Since an earlier GC.
+    Was,
+    New,
+    /// A call used it after the sweep began, so it is not dead.
+    Pinned,
+}
+
+/// The dead places of one pack.
 #[derive(Default)]
-struct Copied {
-    packs: Vec<u64>,
-    bytes: u64,
+struct Group {
+    pack: u64,
+    dead: HashSet<u64>,
+    /// This GC has some of them.
+    new: bool,
 }
 
 /// The whole blocks in dead records. Records that touch are one range.

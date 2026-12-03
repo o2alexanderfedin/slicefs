@@ -2,10 +2,11 @@
 //! a temporary list of a GC have this form.
 //!
 //! A file is a list of pages. A page is up to `per_page` records and a check
-//! of 16 bytes. Only the last page can be short. Nothing holds more than a
-//! few pages of a file in RAM.
+//! of 16 bytes. Only the last page can be short, and its check says that it
+//! is the last one: a file that was cut at a page is found. Nothing holds
+//! more than a few pages of a file in RAM.
 
-use crate::files::{FileKey, FileStore, read_one};
+use crate::files::{FileKey, FileStore, Ns, read_one};
 use lab_facade::{ErrorKind, ObjId, Result, StoreError};
 
 /// The most record bytes of a page.
@@ -20,29 +21,32 @@ fn per_page(rec: usize) -> usize {
     PAGE / rec
 }
 
-fn check(key: FileKey, page: u64, data: &[u8]) -> [u8; CHECK] {
+fn check(ns: Ns, page: u64, last: bool, data: &[u8]) -> [u8; CHECK] {
     let mut h = blake3::Hasher::new();
-    h.update(key.ns.name().as_bytes());
-    h.update(&key.num.to_le_bytes());
+    h.update(ns.name().as_bytes());
     h.update(&page.to_le_bytes());
+    h.update(&[u8::from(last)]);
     h.update(data);
     let mut out = [0; CHECK];
     out.copy_from_slice(&h.finalize().as_bytes()[..CHECK]);
     out
 }
 
-/// Adds pages to `out`. `first` is the number of the first page.
-fn encode(key: FileKey, first: u64, rec: usize, recs: &[u8], out: &mut Vec<u8>) {
-    for (i, page) in recs.chunks(per_page(rec) * rec).enumerate() {
+/// Adds pages to `out`. `first` is the number of the first page. With `end`
+/// the last one is the last page of the file.
+fn encode(ns: Ns, first: u64, rec: usize, recs: &[u8], end: bool, out: &mut Vec<u8>) {
+    let size = per_page(rec) * rec;
+    for (i, page) in recs.chunks(size).enumerate() {
+        let last = end && (i + 1) * size >= recs.len();
         out.extend_from_slice(page);
-        out.extend_from_slice(&check(key, first + i as u64, page));
+        out.extend_from_slice(&check(ns, first + i as u64, last, page));
     }
 }
 
 /// A whole file in memory, for a small list.
 pub fn encode_all(key: FileKey, rec: usize, recs: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(recs.len() + recs.len() / PAGE * CHECK + 2 * CHECK);
-    encode(key, 0, rec, recs, &mut out);
+    encode(key.ns, 0, rec, recs, true, &mut out);
     out
 }
 
@@ -73,8 +77,9 @@ impl Writer {
         self.tail.extend_from_slice(recs);
         let page = per_page(self.rec) * self.rec;
         if self.tail.len() >= OUT_PAGES * page {
-            let whole = self.tail.len() / page * page;
-            if let Err(e) = self.out(fs, whole) {
+            // One record at least is for the last page.
+            let whole = (self.tail.len() - 1) / page * page;
+            if let Err(e) = self.out(fs, whole, false) {
                 self.tail.truncate(old);
                 return Err(e);
             }
@@ -83,9 +88,10 @@ impl Writer {
         Ok(())
     }
 
-    fn out(&mut self, fs: &dyn FileStore, n: usize) -> Result<()> {
+    fn out(&mut self, fs: &dyn FileStore, n: usize, end: bool) -> Result<()> {
         let mut out = Vec::with_capacity(n + n / PAGE * CHECK + 2 * CHECK);
-        encode(self.key, self.pages, self.rec, &self.tail[..n], &mut out);
+        let recs = &self.tail[..n];
+        encode(self.key.ns, self.pages, self.rec, recs, end, &mut out);
         fs.append(self.key, &out)?;
         self.pages += n.div_ceil(per_page(self.rec) * self.rec) as u64;
         self.tail.drain(..n);
@@ -95,7 +101,7 @@ impl Writer {
     /// Ends the file. It is not durable yet.
     pub fn finish(&mut self, fs: &dyn FileStore) -> Result<Sorted> {
         if !self.tail.is_empty() {
-            self.out(fs, self.tail.len())?;
+            self.out(fs, self.tail.len(), true)?;
         }
         Ok(Sorted {
             key: self.key,
@@ -121,7 +127,7 @@ impl Sorted {
         };
         let full = (per_page(rec) * rec + CHECK) as u64;
         let rest = len % full;
-        let rest = if rest == 0 {
+        let rest = if rest == 0 && len > 0 {
             0
         } else {
             rest.checked_sub(CHECK as u64)
@@ -149,7 +155,8 @@ impl Sorted {
             let Some(mut d) = got else {
                 return Err(StoreError::new(ErrorKind::NotFound, "sorted.page"));
             };
-            if d[recs..] == check(self.key, i, &d[..recs]) {
+            let last = i + 1 == self.pages();
+            if d[recs..] == check(self.key.ns, i, last, &d[..recs]) {
                 d.truncate(recs);
                 return Ok(d);
             }

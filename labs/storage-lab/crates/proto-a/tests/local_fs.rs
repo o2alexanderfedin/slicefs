@@ -108,6 +108,10 @@ passes! {
     list_pages
     batch_equivalence
     fencing
+    old_writer
+    two_openers
+    calls_at_once
+    stale_reads
 }
 
 #[test]

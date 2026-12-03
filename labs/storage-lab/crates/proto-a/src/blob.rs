@@ -8,7 +8,8 @@
 //! Only this file knows about keys, uploads, parts and lost responses.
 
 use crate::files::{
-    FileKey, FileStore, Ns, NsInfo, ReadReq, Sink, again, again_idempotent, joined, read_one,
+    FileKey, FileStore, Ns, NsInfo, ReadReq, Sink, again, again_idempotent, epoch_of, joined,
+    read_one,
 };
 use lab_facade::{
     BlobSpace, CrashModel, ErrorKind, Page, PutCond, Result, Space, StoreError, UploadId, Version,
@@ -31,9 +32,9 @@ const TRIES: usize = 3;
 /// Every key of the store starts with this.
 const HOME: &str = "a/";
 
-/// A pack that takes appends.
-#[derive(Default)]
+/// A file that takes appends: a pack or a Dead file.
 struct Open {
+    key: FileKey,
     /// The staged bytes, and how many of them are in parts.
     len: u64,
     sent: u64,
@@ -45,6 +46,18 @@ struct Open {
 }
 
 impl Open {
+    fn new(key: FileKey) -> Self {
+        Open {
+            key,
+            len: 0,
+            sent: 0,
+            upload: None,
+            parts: Vec::new(),
+            blocks: Vec::new(),
+            tail: blake3::Hasher::new(),
+        }
+    }
+
     /// Notes bytes that were staged at `off`. A failed append can leave bytes
     /// in the staging file, and the next one writes over them.
     fn note(&mut self, off: u64, mut data: &[u8]) {
@@ -80,7 +93,9 @@ impl Open {
 pub struct BlobFiles {
     world: Arc<dyn World>,
     stage: Arc<dyn FileStore>,
-    open: Mutex<HashMap<u64, Arc<Mutex<Open>>>>,
+    /// No two files of a store have the same number, so a staging file has
+    /// the number of its file.
+    open: Mutex<HashMap<FileKey, Arc<Mutex<Open>>>>,
     /// The blobs need a sync to be durable (not so on S3).
     needs_sync: bool,
     /// The part that goes out. There is one at a time.
@@ -242,7 +257,7 @@ impl BlobFiles {
     /// Sends one part of the staging file.
     fn send(&self, num: u64, o: &mut Open, len: u64) -> Result<()> {
         if o.upload.is_none() {
-            let key = name(FileKey::new(Ns::Pack, num));
+            let key = name(o.key);
             o.upload = Some(again_idempotent(|| self.blobs().upload_begin(&key))?);
         }
         let Some(u) = &o.upload else {
@@ -261,11 +276,11 @@ impl BlobFiles {
     }
 
     /// Makes the parts one blob.
-    fn complete(&self, num: u64, o: &Open) -> Result<()> {
+    fn complete(&self, o: &mut Open) -> Result<()> {
         let Some(u) = &o.upload else {
             return Ok(());
         };
-        let key = name(FileKey::new(Ns::Pack, num));
+        let key = name(o.key);
         let mut n = 1;
         loop {
             let done = self.blobs().upload_complete(u, &o.parts, PutCond::IfAbsent);
@@ -278,12 +293,23 @@ impl BlobFiles {
                 if self.head(&key)? == Some(o.len) {
                     return Ok(());
                 }
+                if e.kind == ErrorKind::NotFound {
+                    // The upload is gone, so it starts again.
+                    (o.upload, o.sent) = (None, 0);
+                    o.parts.clear();
+                    return Err(StoreError::with(ErrorKind::Transient, "seal", e));
+                }
             } else if !passing(e.kind) {
                 return Err(e);
             }
             n += 1;
             if n > TRIES {
-                return Err(e);
+                // Nothing was compared: a file has only one writer.
+                let kind = match e.kind {
+                    k if passing(k) => k,
+                    _ => ErrorKind::Transient,
+                };
+                return Err(StoreError::with(kind, "seal", e));
             }
         }
     }
@@ -295,12 +321,12 @@ impl BlobFiles {
         if o.upload.is_none() && o.len <= ONE_PUT {
             let mut data = Vec::new();
             self.staged(num, o, 0, o.len, &mut data)?;
-            self.create(&name(FileKey::new(Ns::Pack, num)), &data)?;
+            self.create(&name(o.key), &data)?;
         } else {
             while o.sent < o.len {
                 self.send(num, o, PART.min(o.len - o.sent))?;
             }
-            self.complete(num, o)?;
+            self.complete(o)?;
         }
         self.sync()
     }
@@ -331,11 +357,9 @@ impl FileStore for BlobFiles {
     }
 
     fn len(&self, k: FileKey) -> Result<Option<u64>> {
-        if k.ns == Ns::Pack {
-            let open = self.open.lock().unwrap().get(&k.num).cloned();
-            if let Some(o) = open {
-                return Ok(Some(o.lock().unwrap().len));
-            }
+        let open = self.open.lock().unwrap().get(&k).cloned();
+        if let Some(o) = open {
+            return Ok(Some(o.lock().unwrap().len));
         }
         self.head(&name(k))
     }
@@ -344,7 +368,7 @@ impl FileStore for BlobFiles {
         joined(
             reqs,
             &mut |k, off, buf| {
-                if k.ns == Ns::Pack && self.open.lock().unwrap().contains_key(&k.num) {
+                if self.open.lock().unwrap().contains_key(&k) {
                     let part = read_one(&*self.stage, stage(k.num), off, buf.len() as u32)?;
                     // It is on the remote store when the stage is gone.
                     if let Some(d) = part {
@@ -366,7 +390,11 @@ impl FileStore for BlobFiles {
     fn append(&self, k: FileKey, data: &[u8]) -> Result<u64> {
         self.works("append")?;
         let off = self.stage.append(stage(k.num), data)?;
-        let open = self.open.lock().unwrap().entry(k.num).or_default().clone();
+        let open = {
+            let mut open = self.open.lock().unwrap();
+            let new = || Arc::new(Mutex::new(Open::new(k)));
+            open.entry(k).or_insert_with(new).clone()
+        };
         let mut o = open.lock().unwrap();
         o.note(off, data);
         if o.len > ONE_PUT && o.upload.is_none() {
@@ -379,13 +407,13 @@ impl FileStore for BlobFiles {
 
     fn seal(&self, k: FileKey) -> Result<()> {
         self.works("seal")?;
-        let open = self.open.lock().unwrap().get(&k.num).cloned();
+        let open = self.open.lock().unwrap().get(&k).cloned();
         let Some(o) = open else {
             // It is whole, or it is not there.
             return self.sync();
         };
         self.seal_pack(k.num, &mut o.lock().unwrap())?;
-        self.open.lock().unwrap().remove(&k.num);
+        self.open.lock().unwrap().remove(&k);
         // What stays goes at the next open.
         let _ = self.stage.remove(&[stage(k.num)]);
         Ok(())
@@ -393,27 +421,24 @@ impl FileStore for BlobFiles {
 
     fn barrier(&self, ns: Ns) -> Result<()> {
         self.works("barrier")?;
-        if ns == Ns::Pack {
-            let mut open: Vec<u64> = self.open.lock().unwrap().keys().copied().collect();
-            open.sort_unstable();
-            for num in open {
-                self.seal(FileKey::new(Ns::Pack, num))?;
-            }
+        let mut open: Vec<FileKey> = self.open.lock().unwrap().keys().copied().collect();
+        open.retain(|k| k.ns == ns);
+        open.sort_unstable();
+        for k in open {
+            self.seal(k)?;
         }
         self.sync()
     }
 
-    fn put_durable(&self, k: FileKey, data: &[u8], if_absent: bool) -> Result<()> {
+    fn put_durable(&self, k: FileKey, data: &[u8]) -> Result<()> {
         self.works("put_durable")?;
         let name = name(k);
-        if if_absent {
-            self.create(&name, data)?;
-        } else {
-            again_idempotent(|| self.blobs().put(&name, data, PutCond::Always))?;
-        }
-        // Every reader sees the blob now, but maybe not after a crash.
+        again_idempotent(|| self.blobs().put(&name, data, PutCond::Always))?;
         self.sync()
-            .map_err(|e| StoreError::with(ErrorKind::Ambiguous, "put_durable", e))
+    }
+
+    fn rename(&self, _: FileKey, _: FileKey) -> Result<bool> {
+        Err(StoreError::new(ErrorKind::Unsupported, "rename"))
     }
 
     fn remove(&self, keys: &[FileKey]) -> Result<()> {
@@ -429,7 +454,7 @@ impl FileStore for BlobFiles {
         Err(StoreError::new(ErrorKind::Unsupported, "punch"))
     }
 
-    fn clean(&self) -> Result<()> {
+    fn clean(&self, epoch: u64) -> Result<()> {
         let mut found = Vec::new();
         let mut after: Option<Vec<u8>> = None;
         loop {
@@ -440,7 +465,11 @@ impl FileStore for BlobFiles {
                 None => break,
             }
         }
-        for (key, u) in found.iter().filter(|(k, _)| k.starts_with(HOME)) {
+        let older = |k: &str| {
+            let num = k.strip_prefix(HOME)?.split_once('/')?.1;
+            Some(epoch_of(u64::from_str_radix(num, 16).ok()?) < epoch)
+        };
+        for (key, u) in found.iter().filter(|(k, _)| older(k) == Some(true)) {
             match again_idempotent(|| self.blobs().upload_abort(u)) {
                 // A second try after a lost response.
                 Err(e) if e.kind == ErrorKind::NotFound => {}
@@ -525,8 +554,12 @@ impl FileStore for Routed {
         self.of(ns).barrier(ns)
     }
 
-    fn put_durable(&self, k: FileKey, data: &[u8], if_absent: bool) -> Result<()> {
-        self.of(k.ns).put_durable(k, data, if_absent)
+    fn put_durable(&self, k: FileKey, data: &[u8]) -> Result<()> {
+        self.of(k.ns).put_durable(k, data)
+    }
+
+    fn rename(&self, from: FileKey, to: FileKey) -> Result<bool> {
+        self.of(from.ns).rename(from, to)
     }
 
     fn remove(&self, keys: &[FileKey]) -> Result<()> {
@@ -537,8 +570,8 @@ impl FileStore for Routed {
         self.of(k.ns).punch(k, ranges)
     }
 
-    fn clean(&self) -> Result<()> {
-        self.local.clean()?;
-        self.remote.clean()
+    fn clean(&self, epoch: u64) -> Result<()> {
+        self.local.clean(epoch)?;
+        self.remote.clean(epoch)
     }
 }
