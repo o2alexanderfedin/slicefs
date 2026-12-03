@@ -2,13 +2,18 @@
 gsd_state_version: "1.0"
 milestone: v2.5
 milestone_name: Storage backends
+current_phase: 37
+current_phase_name: Baseline and pre-registration
 status: planning
-last_updated: "2026-12-03T00:40:00.000Z"
+stopped_at: Roadmap for v2.5 written; Phase 37 not planned yet
+last_updated: "2026-12-03T03:05:21.067Z"
 last_activity: 2026-12-02
+last_activity_desc: Milestone v2.5 roadmap created (8 phases, 33 of 33 requirements mapped)
+state_head: ebe2f349508e45142683264ac88587b118687049
 progress:
   total_phases: 8
   completed_phases: 0
-  total_plans: 0
+  total_plans: 10
   completed_plans: 0
   percent: 0
 ---
@@ -24,12 +29,12 @@ See: .planning/PROJECT.md (updated 2026-12-02)
 
 ## Current Position
 
-Phase: 37 of 44 (Baseline and pre-registration)
+Phase: 37 (Baseline and pre-registration) — READY TO EXECUTE
 Plan: —
 Status: Not started (roadmap created, ready to plan)
 Last activity: 2026-12-02 — Milestone v2.5 roadmap created (8 phases, 33 of 33 requirements mapped)
 
-Progress: [..........] 0% (0 of 8 phases)
+Progress: [░░░░░░░░░░] 0% (0 of 8 phases)
 
 
 ## Performance Metrics

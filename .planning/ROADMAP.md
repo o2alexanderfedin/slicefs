@@ -255,15 +255,26 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
 **Plans**: 10 plans
 
 Plans:
+**Wave 1**
 - [ ] 37-01-PLAN.md — the tolerance rule as code (tolerance.py, self-test) and the phase check script with negative fixtures; C0 record
 - [ ] 37-02-PLAN.md — scripts/storage-inventory.sh and the committed generated listing (std::fs sites, MemIo switches, D8 cross-check)
+
+**Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 37-03-PLAN.md — the serial, resumable baseline driver with host-state probe, getrusage wrapper, cache drop and sync counter; tracer runs
 - [ ] 37-04-PLAN.md — INVENTORY.md, the reviewed inventory with every switch resolved to its tests
+
+**Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 37-05-PLAN.md — the Linux Boost mount run in Docker (boost.sh, boost-docker.sh), timed pilot, baseline workload
+
+**Wave 4** *(blocked on Wave 3 completion)*
 - [ ] 37-06-PLAN.md — pilot of all 11 cells, queue estimate, assumption checks, owner quiet-window checkpoint
 - [ ] 37-07-PLAN.md — PREREG.md draft with score formulas, gates, workloads, run counts, noise and tolerance rules
+
+**Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 37-08-PLAN.md — the full baseline runs (10 warm, 5 cold per cell) and the census
 - [ ] 37-09-PLAN.md — owner review of PREREG.md, freeze commit and PREREG.freeze record
+
+**Wave 6** *(blocked on Wave 5 completion)*
 - [ ] 37-10-PLAN.md — BASELINE.md with the generated A/A floor, host state and sync mode; full phase check
 
 ### Phase 38: Lab, mocks and conformance suite
