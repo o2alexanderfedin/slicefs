@@ -5,7 +5,12 @@
 //! - The index says where an object is. It is the only truth in a session;
 //!   the tables of the packs are the truth after an open.
 //! - A pin is an id. It is noted before the index is asked, so a GC never
-//!   drops an object between the answer and its use.
+//!   drops an object between the answer and its use. The pin of a put holds
+//!   until a commit that started after it has given Ok.
+//! - A pack that is not proven to be durable is copied at the open, also when
+//!   it reads well. A failed sync of an earlier session can have lost it.
+//! - A pack that does not read is damaged. While there is one, "does not
+//!   exist" is not certain, so the answer is Corrupt.
 //!
 //! After a failed sync the engine is broken: the bytes that the sync did not
 //! save still read well, and a later sync would not save them.
@@ -13,16 +18,17 @@
 use crate::engine::{EngineInfo, GcId, GcPace, Level, ObjectEngine, Put, Sink};
 use crate::gc::GcState;
 use crate::index::{self, Builder, Merge, Run, Runs};
-use crate::lower::{PackId, Packs, Roots, Scratch};
+use crate::lower::{Journal, PackId, Packs, Roots, Scratch};
 use crate::offload::Offload;
 use crate::pack::{self, ENTRY, Loc, OpenPack, SealedPack, check, compress, corrupt};
-use crate::root::{self, Doomed, err};
+use crate::pins::{self, Layers};
+use crate::root::{self, Doomed, HeadValue, Ranges, err};
 use fastcdc::v2020;
 use lab_facade::{
     ChunkParams, ChunkRef, Epoch, ErrorKind, Exec, GcReport, ObjId, Op, Page, Result, StoreError,
-    Verdict, World, names,
+    Verdict, Version, World, names,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -98,6 +104,33 @@ pub struct State {
     next_call: u64,
     pub gc: Option<GcState>,
     pub next_gc: u64,
+    /// The puts that no commit covers.
+    pub layers: Layers,
+    /// The commits that started.
+    commits: u64,
+    /// The pack that was open when a commit started. It is of the layer that
+    /// the commit ends, so later puts into it pin their ids.
+    cut_pack: Option<u64>,
+    /// Packs that were written and that no barrier came after.
+    pub written: Vec<u64>,
+    /// The packs that are durable for sure.
+    pub proven: Ranges,
+    /// Packs that do not read, and their lengths.
+    pub damaged: BTreeMap<u64, (PackId, u64)>,
+    /// What a Reader read the tables for.
+    seen: Seen,
+}
+
+/// The versions of the head and of the doomed list.
+type Seen = (Option<Version>, Option<Version>);
+
+/// How a pack list reads.
+#[derive(Default)]
+struct Loaded {
+    mem: BTreeMap<ObjId, Loc>,
+    runs: Runs,
+    packs: BTreeMap<u64, PackMeta>,
+    damaged: BTreeMap<u64, (PackId, u64)>,
 }
 
 impl State {
@@ -117,6 +150,12 @@ impl State {
         self.open.num
     }
 
+    /// The packs of puts that no commit covers.
+    pub fn uncommitted(&self) -> BTreeSet<u64> {
+        let packs = self.layers.all.iter().flat_map(|l| &l.packs);
+        packs.copied().collect()
+    }
+
     /// The ids of the calls that run now.
     pub fn running(&self) -> impl Iterator<Item = &ObjId> {
         self.calls.values().flat_map(|c| c.iter())
@@ -131,8 +170,17 @@ pub struct HostEngine {
     pub offload: Offload,
     pub t: Tuning,
     reader: bool,
+    pub ep: Epoch,
     broken: AtomicBool,
     state: Mutex<State>,
+    /// One sync of a space runs at a time. So a thread whose bytes a failed
+    /// sync lost sees that.
+    blob_turn: Mutex<()>,
+    root_turn: Mutex<()>,
+    log_turn: Mutex<()>,
+    /// A Reader reads the tables in one thread at a time.
+    load_turn: Mutex<()>,
+    pins_turn: Mutex<()>,
     /// One pack is written at a time.
     seal_turn: Mutex<()>,
     /// Held by what puts index runs together, and by a sweep.
@@ -145,11 +193,33 @@ pub struct HostEngine {
 type Stored<'a> = dyn FnMut(usize, Option<(&Loc, &[u8])>) -> Result<()> + 'a;
 
 /// Ends the note of a running call.
-struct Call<'a>(&'a HostEngine, u64);
+struct Call<'a> {
+    e: &'a HostEngine,
+    n: u64,
+    /// Of a put: its ids, and the commits that had started.
+    put: Option<(Arc<[ObjId]>, u64)>,
+    /// The ids that stay pinned until a commit.
+    hits: Vec<ObjId>,
+}
 
 impl Drop for Call<'_> {
     fn drop(&mut self) {
-        self.0.state().calls.remove(&self.1);
+        let mut st = self.e.state();
+        if let Some((ids, commits)) = &self.put {
+            let all = *commits != st.commits;
+            let keep = if all { &ids[..] } else { &self.hits };
+            st.layers.newest().pins.add(keep);
+        }
+        st.calls.remove(&self.n);
+    }
+}
+
+/// A stream that runs.
+pub struct Stream<'a>(&'a HostEngine);
+
+impl Drop for Stream<'_> {
+    fn drop(&mut self) {
+        self.0.state().layers.streams -= 1;
     }
 }
 
@@ -168,6 +238,7 @@ impl HostEngine {
         world: &Arc<dyn World>,
         t: Tuning,
         ep: Epoch,
+        head: &HeadValue,
         doomed: Doomed,
         reader: bool,
     ) -> Result<Self> {
@@ -194,6 +265,7 @@ impl HostEngine {
             },
             t,
             reader,
+            ep,
             broken: AtomicBool::new(false),
             state: Mutex::new(State {
                 mem: BTreeMap::new(),
@@ -208,12 +280,37 @@ impl HostEngine {
                 next_call: 0,
                 gc: None,
                 next_gc: 1,
+                layers: Layers::new(),
+                commits: 0,
+                cut_pack: None,
+                written: Vec::new(),
+                proven: Ranges::default(),
+                damaged: BTreeMap::new(),
+                seen: (None, None),
             }),
+            blob_turn: Mutex::new(()),
+            root_turn: Mutex::new(()),
+            log_turn: Mutex::new(()),
+            load_turn: Mutex::new(()),
+            pins_turn: Mutex::new(()),
             seal_turn: Mutex::new(()),
             index_turn: Mutex::new(()),
             doomed: Mutex::new(doomed),
         };
-        e.load()?;
+        let (proven, gone) = {
+            let doomed = e.doomed.lock().unwrap();
+            let mut proven = head.proven.clone();
+            proven.join(&doomed.proven);
+            (proven, doomed.packs.clone())
+        };
+        if !reader {
+            e.packs.remove(&gone)?;
+        }
+        e.load(&gone, proven, (None, None))?;
+        if !reader {
+            let all: Vec<PackMeta> = e.state().packs.values().copied().collect();
+            e.renew(all)?;
+        }
         Ok(e)
     }
 
@@ -221,50 +318,171 @@ impl HostEngine {
         self.state.lock().unwrap()
     }
 
-    /// Makes the index from the pack tables.
-    fn load(&self) -> Result<()> {
-        let gone: HashSet<PackId> = self.doomed.lock().unwrap().packs.iter().copied().collect();
-        let mut found: BTreeMap<u64, (PackId, u64)> = BTreeMap::new();
-        let mut remove = Vec::new();
-        self.packs.each(&mut |id, len| {
-            if gone.contains(&id) || (id.len != 0 && id.len != len) {
-                // A pack of a GC that a crash stopped, or a cut write. No
-                // barrier with Ok came after a cut write.
-                remove.push(id);
-            } else {
-                found.insert(id.num, (id, len));
+    /// Makes the index from the pack tables. `gone` are packs to leave out.
+    fn load(&self, gone: &[PackId], proven: Ranges, seen: Seen) -> Result<()> {
+        /// A pack can go away after the list. Then its objects are in a newer
+        /// pack, so the list is read again.
+        const TRIES: usize = 8;
+        let gone: HashSet<PackId> = gone.iter().copied().collect();
+        for n in 1..=TRIES {
+            let (new, vanished) = self.read_packs(&gone, &proven)?;
+            if vanished && n < TRIES {
+                continue;
             }
-            Ok(())
-        })?;
-        if !self.reader {
-            self.packs.remove(&remove)?;
-        }
-        for (id, len) in found.into_values() {
-            match self.adopt(id, len, true) {
-                // It went away after the list.
-                Err(e) if e.kind == ErrorKind::NotFound => {}
-                r => r?,
-            }
+            let mut st = self.state();
+            let old = std::mem::replace(&mut st.runs, new.runs);
+            st.mem = new.mem;
+            st.packs = new.packs;
+            st.damaged = new.damaged;
+            st.proven = proven;
+            st.seen = seen;
+            st.generation += 1;
+            drop(st);
+            drop(old);
+            break;
         }
         Ok(())
     }
 
-    /// Takes a pack in. `newer`: its entries win over the ones that are
-    /// there.
-    pub fn adopt(&self, id: PackId, len: u64, newer: bool) -> Result<()> {
-        let entries = pack::read_table(&*self.packs, id, len)?;
-        self.roll()?;
-        let mut keep = Vec::new();
-        for (id, loc) in &entries {
-            if newer || self.find(&[*id])?.0 == [None] {
-                keep.push((*id, *loc));
+    fn read_packs(&self, gone: &HashSet<PackId>, proven: &Ranges) -> Result<(Loaded, bool)> {
+        let mut found: BTreeMap<u64, (PackId, u64)> = BTreeMap::new();
+        self.packs.each(&mut |id, len| {
+            if !gone.contains(&id) {
+                found.insert(id.num, (id, len));
+            }
+            Ok(())
+        })?;
+        let mut new = Loaded::default();
+        let mut vanished = false;
+        for (id, len) in found.into_values() {
+            if is_cut(id, len) {
+                // A cut write, and no barrier with Ok came after it. But a
+                // proven pack was whole.
+                if proven.has(id.num) {
+                    new.damaged.insert(id.num, (id, len));
+                }
+                continue;
+            }
+            match read_table(&*self.packs, id, len) {
+                Ok(entries) => {
+                    new.packs.insert(id.num, meta(id, len, &entries));
+                    new.mem.extend(entries);
+                    if new.mem.len() >= self.t.index_in_ram {
+                        let full = std::mem::take(&mut new.mem);
+                        new.runs.push(Arc::new(Run::Mem(full)));
+                        index::settle(&self.scratch, &mut new.runs)?;
+                    }
+                }
+                Err(e) if matches!(e.kind, ErrorKind::Corrupt | ErrorKind::NotFound) => {
+                    vanished |= e.kind == ErrorKind::NotFound;
+                    new.damaged.insert(id.num, (id, len));
+                }
+                Err(e) => return Err(e),
             }
         }
-        let data = entries.iter().map(|(_, l)| u64::from(l.stored)).sum();
-        let mut st = self.state();
-        st.packs.insert(id.num, PackMeta { id, len, data });
-        st.mem.extend(keep);
-        Ok(())
+        Ok((new, vanished))
+    }
+
+    /// Takes a pack in. Entries that are there already win.
+    pub fn adopt(&self, id: PackId, len: u64) -> Result<PackMeta> {
+        let entries = read_table(&*self.packs, id, len)?;
+        let pack = meta(id, len, &entries);
+        for part in entries.chunks(self.t.max_batch_items) {
+            self.roll()?;
+            let ids: Vec<ObjId> = part.iter().map(|(id, _)| *id).collect();
+            loop {
+                let (found, generation) = self.find(&ids)?;
+                let mut st = self.state();
+                if st.generation != generation {
+                    continue;
+                }
+                st.packs.insert(id.num, pack);
+                for ((id, l), there) in part.iter().zip(found) {
+                    if there.is_none() {
+                        st.mem.entry(*id).or_insert(*l);
+                    }
+                }
+                break;
+            }
+        }
+        // A pack with no object.
+        self.state().packs.insert(id.num, pack);
+        Ok(pack)
+    }
+
+    /// Copies the objects of packs that are not proven to be durable.
+    pub fn renew(&self, packs: Vec<PackMeta>) -> Result<()> {
+        if self.packs.durable_on_return() {
+            return Ok(());
+        }
+        let unproven: Vec<PackMeta> = {
+            let st = self.state();
+            let old = packs.into_iter().filter(|p| !st.proven.has(p.id.num));
+            old.collect()
+        };
+        self.compact(&unproven, &mut Vec::new(), &mut 0)
+    }
+
+    /// Tries the damaged packs again. True: one of them reads now.
+    pub fn heal(&self) -> Result<bool> {
+        let damaged: Vec<(PackId, u64)> = self.state().damaged.values().copied().collect();
+        let mut healed = Vec::new();
+        for (id, len) in damaged {
+            if is_cut(id, len) {
+                continue;
+            }
+            match self.adopt(id, len) {
+                Ok(p) => {
+                    self.state().damaged.remove(&id.num);
+                    healed.push(p);
+                }
+                Err(e) if matches!(e.kind, ErrorKind::Corrupt | ErrorKind::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let any = !healed.is_empty();
+        if !self.reader {
+            self.renew(healed)?;
+        }
+        Ok(any)
+    }
+
+    /// An object was not found. True: look again. False: it does not exist.
+    /// An older Writer knows nothing of that, so it gets CasConflict.
+    fn absent(&self) -> Result<bool> {
+        let mut again = false;
+        if self.reader {
+            let _turn = self.load_turn.lock().unwrap();
+            let head = root::load(&*self.roots)?;
+            let doomed = Doomed::load(&*self.roots)?;
+            let (head, version) = head.map_or((HeadValue::default(), None), |(h, v)| (h, Some(v)));
+            let seen = (version, doomed.version.clone());
+            if self.state().seen != seen {
+                let mut proven = head.proven;
+                proven.join(&doomed.proven);
+                self.load(&doomed.packs, proven, seen)?;
+                again = true;
+            }
+        } else {
+            root::check(&*self.roots, self.ep)?;
+        }
+        if !self.state().damaged.is_empty() {
+            again |= self.heal()?;
+            if !again {
+                return Err(corrupt("a pack is damaged"));
+            }
+        }
+        Ok(again)
+    }
+
+    /// Like `find`, but `None` is certain.
+    fn find_sure(&self, ids: &[ObjId]) -> Result<Vec<Option<Loc>>> {
+        loop {
+            let (found, _) = self.find(ids)?;
+            if found.iter().all(Option::is_some) || !self.absent()? {
+                return Ok(found);
+            }
+        }
     }
 
     /// Fails after a failed sync.
@@ -273,7 +491,7 @@ impl HostEngine {
             return Err(StoreError::with(
                 ErrorKind::Io,
                 "engine",
-                "a sync failed; open again after a restart",
+                "a sync failed; open again",
             ));
         }
         Ok(())
@@ -287,6 +505,66 @@ impl HostEngine {
             self.broken.store(true, Ordering::SeqCst);
         }
         r
+    }
+
+    /// After Ok each pack that was written before is durable.
+    pub fn blob_barrier(&self) -> Result<()> {
+        let _turn = self.blob_turn.lock().unwrap();
+        self.alive()?;
+        let done = std::mem::take(&mut self.state().written);
+        let r = match self.packs.durable_on_return() {
+            true => Ok(()),
+            false => self.synced(self.packs.barrier()),
+        };
+        let mut st = self.state();
+        match &r {
+            Ok(()) => done.into_iter().for_each(|n| st.proven.add(n)),
+            Err(_) => st.written.extend(done),
+        }
+        r
+    }
+
+    /// After Ok each swap before is durable.
+    pub fn root_barrier(&self) -> Result<()> {
+        let _turn = self.root_turn.lock().unwrap();
+        self.alive()?;
+        self.synced(self.roots.barrier())
+    }
+
+    /// After Ok each log record before is durable.
+    pub fn log_sync(&self, journal: &dyn Journal) -> Result<()> {
+        let _turn = self.log_turn.lock().unwrap();
+        self.alive()?;
+        self.synced(journal.sync())
+    }
+
+    /// The packs that are durable for sure.
+    pub fn proven(&self) -> Ranges {
+        self.state().proven.clone()
+    }
+
+    /// A stream starts.
+    pub fn stream(&self) -> Stream<'_> {
+        self.state().layers.streams += 1;
+        Stream(self)
+    }
+
+    /// A commit starts. The puts that returned before it are the ones that
+    /// it ends the pins of.
+    pub fn commit_begins(&self) -> Option<u64> {
+        let mut st = self.state();
+        let open = (!st.open.entries.is_empty()).then_some(st.open.num);
+        if st.layers.streams == 0 {
+            st.layers.newest().packs.extend(open);
+            st.cut_pack = open;
+            st.commits += 1;
+        }
+        st.layers.cut()
+    }
+
+    /// A commit gave Ok.
+    pub fn commit_ended(&self, cut: Option<u64>) {
+        self.state().layers.end(cut);
     }
 
     /// The check of each changing call.
@@ -311,16 +589,49 @@ impl HostEngine {
     }
 
     /// Pins ids for a running GC, and for a GC that starts during the call.
-    fn pin(&self, ids: &[ObjId]) -> Call<'_> {
+    fn pin(&self, ids: &[ObjId], put: bool) -> Result<Call<'_>> {
         let ids: Arc<[ObjId]> = ids.into();
-        let mut st = self.state();
-        if let Some(gc) = &mut st.gc {
-            gc.touch(&ids);
+        let call = {
+            let mut st = self.state();
+            if let Some(gc) = &mut st.gc {
+                gc.touch(&ids);
+            }
+            let n = st.next_call;
+            st.next_call += 1;
+            st.calls.insert(n, ids.clone());
+            Call {
+                e: self,
+                n,
+                put: put.then_some((ids, st.commits)),
+                hits: Vec::new(),
+            }
+        };
+        self.spill()?;
+        Ok(call)
+    }
+
+    /// Moves many pins to a file.
+    fn spill(&self) -> Result<()> {
+        let Ok(_turn) = self.pins_turn.try_lock() else {
+            return Ok(());
+        };
+        loop {
+            let old = {
+                let st = self.state();
+                let mut sets = st.layers.all.iter().map(|l| &l.pins);
+                let gc = st.gc.as_ref().and_then(|g| g.touched.full());
+                sets.find_map(pins::Pins::full).or(gc)
+            };
+            let Some(old) = old else { return Ok(()) };
+            let new = pins::settle(&self.scratch, &old)?;
+            let mut st = self.state();
+            for l in &mut st.layers.all {
+                l.pins.settled(&old, new.clone());
+            }
+            if let Some(g) = &mut st.gc {
+                g.touched.settled(&old, new.clone());
+            }
         }
-        let n = st.next_call;
-        st.next_call += 1;
-        st.calls.insert(n, ids);
-        Call(self, n)
     }
 
     /// The places of objects, and the generation that they are of.
@@ -340,8 +651,8 @@ impl HostEngine {
 
     /// The length of an object, which this pins.
     pub fn look(&self, id: &ObjId) -> Result<Option<u64>> {
-        let _call = self.pin(&[*id]);
-        Ok(self.find(&[*id])?.0[0].map(|l| u64::from(l.raw)))
+        let _call = self.pin(&[*id], false)?;
+        Ok(self.find_sure(&[*id])?[0].map(|l| u64::from(l.raw)))
     }
 
     /// Moves a full map of new entries to a scratch file, and puts small
@@ -371,14 +682,9 @@ impl HostEngine {
             let (at, old) = {
                 let st = self.state();
                 let runs = &st.runs;
-                let n = runs.len();
-                let mem = runs.iter().position(|r| matches!(&**r, Run::Mem(_)));
-                // The sizes of the files at least halve from one to the next.
-                let pair = (1..n).find(|i| runs[i - 1].count() < 2 * runs[*i].count());
-                match (mem, pair) {
-                    (Some(i), _) => (i, runs[i..=i].to_vec()),
-                    (None, Some(i)) => (i - 1, runs[i - 1..=i].to_vec()),
-                    _ => return Ok(()),
+                match index::unsettled(runs) {
+                    Some(r) => (r.start, runs[r].to_vec()),
+                    None => return Ok(()),
                 }
             };
             let new = Arc::new(index::merged(&self.scratch, &old)?);
@@ -403,6 +709,10 @@ impl HostEngine {
                     let old = std::mem::take(&mut st.spare);
                     let new = OpenPack::new(num, old, self.t.pack_bytes);
                     let full = std::mem::replace(&mut st.open, new);
+                    if st.cut_pack != Some(full.num) {
+                        st.layers.newest().packs.insert(full.num);
+                    }
+                    st.cut_pack = None;
                     st.sealing = Some(Arc::new(full.seal()));
                 }
                 st.sealing.clone()
@@ -417,6 +727,7 @@ impl HostEngine {
                 data,
             };
             st.packs.insert(pack.id.num, meta);
+            st.written.push(pack.id.num);
             st.sealing = None;
             // Nobody else has it now.
             if let Some(p) = Arc::into_inner(pack) {
@@ -430,10 +741,7 @@ impl HostEngine {
     pub fn flush(&self) -> Result<()> {
         self.alive()?;
         self.seal()?;
-        if self.packs.durable_on_return() {
-            return Ok(());
-        }
-        self.synced(self.packs.barrier())
+        self.blob_barrier()
     }
 
     /// Gives the stored bytes of objects, in any order. `None`: there is no
@@ -469,6 +777,11 @@ impl HostEngine {
                     }
                 }
             }
+            let mut look: Vec<(usize, Option<Loc>)> = Vec::new();
+            if !gone.is_empty() && self.absent()? {
+                look.extend(gone.iter().map(|i| (*i, None)));
+                gone.clear();
+            }
             for i in gone {
                 f(i, None)?;
             }
@@ -497,8 +810,9 @@ impl HostEngine {
                 }
             }
             if !again.is_empty() {
-                self.forget(&mut again, &todo)?;
+                self.forget(&again, &todo)?;
             }
+            again.extend(look);
             todo = again;
         }
         Ok(())
@@ -508,7 +822,7 @@ impl HostEngine {
     /// can be behind, so it reads the tables again.
     fn forget(
         &self,
-        again: &mut [(usize, Option<Loc>)],
+        again: &[(usize, Option<Loc>)],
         before: &[(usize, Option<Loc>)],
     ) -> Result<()> {
         let old: HashMap<usize, Option<Loc>> = before.iter().copied().collect();
@@ -516,13 +830,13 @@ impl HostEngine {
             return Err(corrupt("pack is lost"));
         }
         if self.reader {
-            *self.doomed.lock().unwrap() = Doomed::load(&*self.roots)?;
-            {
-                let mut st = self.state();
-                st.packs.clear();
-                st.mem.clear();
-            }
-            self.load()?;
+            let _turn = self.load_turn.lock().unwrap();
+            let head = root::load(&*self.roots)?;
+            let doomed = Doomed::load(&*self.roots)?;
+            let (head, version) = head.map_or((HeadValue::default(), None), |(h, v)| (h, Some(v)));
+            let mut proven = head.proven;
+            proven.join(&doomed.proven);
+            self.load(&doomed.packs, proven, (version, doomed.version))?;
         }
         Ok(())
     }
@@ -561,6 +875,28 @@ impl HostEngine {
             }
         }
     }
+}
+
+/// The write of the pack was cut. The name of a pack in parts has no length,
+/// because it comes whole or not at all.
+pub fn is_cut(id: PackId, len: u64) -> bool {
+    id.len != 0 && id.len != len
+}
+
+fn meta(id: PackId, len: u64, entries: &[(ObjId, Loc)]) -> PackMeta {
+    let data = entries.iter().map(|(_, l)| u64::from(l.stored)).sum();
+    PackMeta { id, len, data }
+}
+
+/// Reads a table. One wrong read is no damage.
+pub fn read_table(packs: &dyn Packs, id: PackId, len: u64) -> Result<Vec<(ObjId, Loc)>> {
+    for _ in 0..2 {
+        match pack::read_table(packs, id, len) {
+            Err(e) if e.kind == ErrorKind::Corrupt => {}
+            r => return r,
+        }
+    }
+    pack::read_table(packs, id, len)
 }
 
 fn end_of(l: &Loc) -> u64 {
@@ -602,7 +938,7 @@ impl ObjectEngine for HostEngine {
             return err(ErrorKind::Unsupported, "put");
         }
         let hashed: Vec<ObjId> = items.iter().map(|d| ObjId::of(d)).collect();
-        let _call = self.pin(&hashed);
+        let mut call = self.pin(&hashed, true)?;
         self.check(ep)?;
         self.roll()?;
         let (found, mut generation) = self.find(&hashed)?;
@@ -614,6 +950,9 @@ impl ObjectEngine for HostEngine {
                 missing.push((i, compress(items[i])));
             }
             out.push(if new { Put::New } else { Put::Dup });
+            if l.is_some() {
+                call.hits.push(hashed[i]);
+            }
         }
         while !missing.is_empty() {
             let mut st = self.state();
@@ -628,6 +967,7 @@ impl ObjectEngine for HostEngine {
                     let there = now.next().flatten().is_some();
                     if there {
                         out[*i] = Put::Dup;
+                        call.hits.push(hashed[*i]);
                     }
                     !there
                 });
@@ -637,6 +977,7 @@ impl ObjectEngine for HostEngine {
                 let there = st.mem.contains_key(&hashed[*i]);
                 if there {
                     out[*i] = Put::Dup;
+                    call.hits.push(hashed[*i]);
                 }
                 !there
             });
@@ -659,6 +1000,9 @@ impl ObjectEngine for HostEngine {
                     None => (items[i], 0),
                 };
                 let loc = st.open.append(hashed[i], d, items[i].len(), kind);
+                if st.cut_pack == Some(loc.pack) {
+                    call.hits.push(hashed[i]);
+                }
                 st.mem.insert(hashed[i], loc);
             }
         }
@@ -669,7 +1013,7 @@ impl ObjectEngine for HostEngine {
     fn get_batch(&self, ids: &[ObjId], via: Exec, sink: &mut Sink<'_>) -> Result<()> {
         self.limit(ids.len())?;
         let device = self.offered(Op::Decompress, via)?;
-        let _call = self.pin(ids);
+        let _call = self.pin(ids, false)?;
         self.read_each(ids, &mut |i, found| {
             let Some((l, stored)) = found else {
                 return sink(i, None);
@@ -711,12 +1055,15 @@ impl ObjectEngine for HostEngine {
                 look.extend((0..got.len()).filter(|i| got[*i]));
                 look.into_iter().all(|i| got[i] == host(i))
             };
-            if let Some(got) = there.filter(right) {
+            // What is not there is looked at by the host.
+            if let Some(got) = there.filter(right)
+                && got.iter().all(|g| *g)
+            {
                 *out = got;
                 return Ok(());
             }
         }
-        let (found, _) = self.find(ids)?;
+        let found = self.find_sure(ids)?;
         out.extend(found.iter().map(Option::is_some));
         Ok(())
     }
@@ -768,6 +1115,19 @@ impl ObjectEngine for HostEngine {
         })?;
         if !wait.is_empty() {
             ask(&mut wait, &mut at, &mut verdicts);
+        }
+        // One wrong read is no damage.
+        let bad: Vec<usize> = (0..ids.len())
+            .filter(|i| verdicts[*i] == Verdict::Bad)
+            .collect();
+        if !bad.is_empty() {
+            let again: Vec<ObjId> = bad.iter().map(|i| ids[*i]).collect();
+            self.read_each(&again, &mut |n, found| {
+                if found.is_some_and(|(l, stored)| check(&again[n], l, stored).is_some()) {
+                    verdicts[bad[n]] = Verdict::Good;
+                }
+                Ok(())
+            })?;
         }
         *out = verdicts;
         Ok(())

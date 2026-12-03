@@ -368,6 +368,25 @@ impl Builder {
     }
 }
 
+/// Moves maps to files and puts small files together.
+pub fn settle(scratch: &Arc<dyn Scratch>, runs: &mut Runs) -> Result<()> {
+    while let Some(at) = unsettled(runs) {
+        let new = Arc::new(merged(scratch, &runs[at.clone()])?);
+        runs.splice(at, [new]);
+    }
+    Ok(())
+}
+
+/// The runs that become one run next.
+pub fn unsettled(runs: &[Arc<Run>]) -> Option<std::ops::Range<usize>> {
+    if let Some(i) = runs.iter().position(|r| matches!(&**r, Run::Mem(_))) {
+        return Some(i..i + 1);
+    }
+    // The sizes of the files at least halve from one to the next.
+    let pair = (1..runs.len()).find(|i| runs[i - 1].count() < 2 * runs[*i].count());
+    pair.map(|i| i - 1..i + 1)
+}
+
 /// Puts runs together. The newer ones are later in the list.
 pub fn merged(scratch: &Arc<dyn Scratch>, runs: &[Arc<Run>]) -> Result<Run> {
     let most = runs.iter().map(|r| r.count()).sum();
@@ -382,18 +401,18 @@ pub fn merged(scratch: &Arc<dyn Scratch>, runs: &[Arc<Run>]) -> Result<Run> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lower::Spaces;
     use lab_facade::{CrashModel, World, WorldSpec};
     use lab_world::FaultWorld;
 
-    fn scratch() -> Arc<dyn Scratch> {
+    fn scratch() -> (Arc<dyn World>, Arc<dyn Scratch>) {
         let spec = WorldSpec {
             model: CrashModel::DirtyWindow,
             payload_on_disk: false,
             seed: 1,
         };
         let world: Arc<dyn World> = FaultWorld::new(spec, None, None);
-        Arc::new(Spaces::new(&world).unwrap())
+        let s = crate::lower::scratch(&world, 1, false).unwrap();
+        (world, s)
     }
 
     fn entry(n: u64, pack: u64) -> (ObjId, Loc) {
@@ -411,7 +430,7 @@ mod tests {
     /// look.
     #[test]
     fn runs_in_ram_and_in_files_agree() {
-        let s = scratch();
+        let (world, s) = scratch();
         let mut want = BTreeMap::new();
         let mut runs: Runs = Vec::new();
         for (pack, range) in [(1, 0..500u64), (2, 300..431), (3, 900..901)] {
@@ -442,6 +461,7 @@ mod tests {
             }
         }
         drop(runs);
-        assert_eq!(s.names().unwrap(), Vec::<String>::new());
+        let names = world.faults().unwrap().names(lab_facade::Space::Local);
+        assert_eq!(names, Vec::<String>::new());
     }
 }
