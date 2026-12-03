@@ -21,6 +21,12 @@ const COUNTERS: [(&str, &str); 12] = [
     (names::MAX_CALL_BYTES, "max_call_bytes"),
 ];
 
+/// A counter that only a world on real storage has, and its metric. The
+/// metric is of the group info: `tolerance.py` reports it and does not judge
+/// it, so the verdict stays that of the metrics in PREREG.md. A world with no
+/// such counter gives no metric.
+const EXTRA: [(&str, &str); 1] = [("fs_syncs", "fs_syncs_info")];
+
 /// The counters of requests start with this.
 const REQ: &str = "req_";
 /// The counters of contract calls start with this.
@@ -117,6 +123,11 @@ impl Cost {
             }
             out.push(Metric::new(metric, self.count(counter) as f64));
         }
+        for (counter, metric) in EXTRA {
+            if self.counts.contains_key(counter) {
+                out.push(Metric::new(metric, self.count(counter) as f64));
+            }
+        }
         // The peak of the whole process, the set-up too.
         out.push(Metric::new("maxrss_bytes", usage().1 as f64));
         out.push(Metric::new("cpu_s", self.cpu_s));
@@ -160,6 +171,22 @@ mod tests {
         for m in Cost::default().metrics() {
             assert!(valid_name(&m.name), "{}", m.name);
         }
+    }
+
+    #[test]
+    fn a_counter_of_real_storage_is_a_metric_of_the_group_info() {
+        let mut cost = Cost::default();
+        let names = |c: &Cost| c.metrics().into_iter().map(|m| m.name).collect::<Vec<_>>();
+        assert!(!names(&cost).contains(&"fs_syncs_info".to_string()));
+        cost.counts.insert("fs_syncs", 7);
+        let metrics = cost.metrics();
+        let m = metrics.iter().find(|m| m.name == "fs_syncs_info").unwrap();
+        assert_eq!(m.value, 7.0);
+        assert!(valid_name(&m.name));
+        // The group info is the last in the table.
+        let table = crate::report::table(&metrics);
+        let last: Vec<&str> = table.lines().last().unwrap().split_whitespace().collect();
+        assert_eq!(last, ["fs_syncs_info", "7"]);
     }
 
     #[test]
