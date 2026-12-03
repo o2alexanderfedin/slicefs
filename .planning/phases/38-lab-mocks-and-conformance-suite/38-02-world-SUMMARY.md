@@ -154,7 +154,7 @@ With the payload kept in RAM on purpose, it failed as it must.
 ## For the coordinator
 
 - `labs/storage-lab/Cargo.lock` changed and is not committed. Its new packages
-  (tempfile, rustix, errno, linux-raw-sys, r-efi, a second getrandom) all have
+  (tempfile, rustix, errno, linux-raw-sys, r-efi, getrandom) all have
   a name that is in the root `Cargo.lock`.
 
 ## Known Stubs
