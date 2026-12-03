@@ -5,16 +5,16 @@ milestone_name: Storage backends
 current_phase: 37
 current_phase_name: Baseline and pre-registration
 status: executing
-stopped_at: Completed 37-04-PLAN.md
-last_updated: "2026-12-03T04:05:43.486Z"
+stopped_at: Completed 37-05-PLAN.md
+last_updated: "2026-12-03T04:22:47.269Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 37 execution started
-state_head: 5695e2e535adbae0397aebbec0eea73af214d212
+state_head: 96959dc7cbd59e0f6f75ee35bef90136e80a5049
 progress:
   total_phases: 8
   completed_phases: 0
   total_plans: 10
-  completed_plans: 4
+  completed_plans: 5
   percent: 0
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-12-02)
 ## Current Position
 
 Phase: 37 (Baseline and pre-registration) — EXECUTING
-Plan: 5 of 10
+Plan: 6 of 10
 Status: Ready to execute
 Last activity: 2026-12-02 — Phase 37 execution started
 
@@ -86,6 +86,7 @@ Progress: [░░░░░░░░░░] 0% (0 of 8 phases)
 | Phase 37 P02 | 40 min | 2 tasks | 2 files |
 | Phase 37 P03 | 25min | 2 tasks | 6 files |
 | Phase 37 P04 | not measured | 2 tasks | 1 files |
+| Phase 37 P05 | 15 min | 2 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -157,6 +158,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 37]: The dry-run temp directory of rehash (rehash.rs:481) is D8 yes, in the class of rehash-tmp
 - [Phase 37]: The D8 map uses lines read in the code, not first-hit lines of the check records
 - [Phase 37]: Pattern gaps of storage-inventory.sh (60 prod hits, scrub.rs) are recorded in INVENTORY.md; the script is not edited
+- [Phase 37]: Baseline Boost workload is the full run (tar and tree, skip_tree=0): the full pilot took 242 s wall, under the 1200 s limit
 
 ### Pending Todos
 
@@ -222,8 +224,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T04:05:43.444Z
-Stopped at: Completed 37-04-PLAN.md
+Last session: 2026-12-03T04:22:47.187Z
+Stopped at: Completed 37-05-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
