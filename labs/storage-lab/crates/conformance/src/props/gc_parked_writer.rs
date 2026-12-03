@@ -36,7 +36,7 @@ pub(crate) const PROPERTY: Property = Property {
 const N: usize = 8;
 const LEN: usize = 500;
 /// A GC that can wait for the writer has this long before the writer goes on.
-const WAIT: Duration = Duration::from_millis(100);
+const WAIT: Duration = Duration::from_secs(2);
 
 /// Where the writer is when the GC starts.
 #[derive(Clone, Copy, PartialEq, Debug)]

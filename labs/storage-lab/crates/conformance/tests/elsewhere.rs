@@ -62,7 +62,6 @@ fn a_fault_property_never_passes_when_no_fault_can_reach_the_candidate() {
         for model in lab.models(&p) {
             let got = (p.run)(&lab, model);
             assert_ne!(got, Outcome::Pass, "{name} {model:?}");
-            println!("{name} {model:?}: {got:?}");
         }
     }
 }
