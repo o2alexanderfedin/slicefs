@@ -5,16 +5,16 @@ milestone_name: Storage backends
 current_phase: 37
 current_phase_name: Baseline and pre-registration
 status: executing
-stopped_at: Completed 37-01-PLAN.md
-last_updated: "2026-12-03T03:19:01.560Z"
+stopped_at: Completed 37-02-PLAN.md
+last_updated: "2026-12-03T03:26:39.777Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 37 execution started
-state_head: 87843b82f55cf6a2f448f2157e44234aee3c561c
+state_head: 9cae7d1df6987039d503c1b92d52214d074b66e5
 progress:
   total_phases: 8
   completed_phases: 0
   total_plans: 10
-  completed_plans: 1
+  completed_plans: 2
   percent: 0
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-12-02)
 ## Current Position
 
 Phase: 37 (Baseline and pre-registration) — EXECUTING
-Plan: 2 of 10
+Plan: 3 of 10
 Status: Ready to execute
 Last activity: 2026-12-02 — Phase 37 execution started
 
@@ -83,6 +83,7 @@ Progress: [░░░░░░░░░░] 0% (0 of 8 phases)
 | Phase 35 P07 | 80min | 3 tasks | 10 files |
 | Phase 35 P08 | 70min | 4 tasks | 11 files |
 | Phase 37 P01 | 55 min | 2 tasks | 3 files |
+| Phase 37 P02 | 40 min | 2 tasks | 2 files |
 
 ## Accumulated Context
 
@@ -145,6 +146,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - v2.5 (owner decisions at definition, in .planning/REQUIREMENTS.md): the write log stays a local journal on each host (D1/D2); the S3 backend is a reference implementation on `aws-sdk-s3` in an optional crate, tested against an S3 emulator (D4); draft score weights bench 35%, crash 20%, NVMe 2.0 fit 20%, backend fit 15%, code impact 10%, frozen in Phase 37 (D7); the lab is `labs/storage-lab/` and winning traits are rewritten in the product (D12); NVMe 2.0 backend code is postponed. Track: 37 baseline and rule, 38 lab and suite, 39 three prototypes, 40 score and ADR, 41 chunk store onto the traits, 42 log, head, FORMAT and lock, 43 S3 backend (after 41, may run beside 42), 44 cleanup and docs.
 - [Phase 37]: 37-01: tolerance limit is the literal D11 rule (base, or 2 x N when N is larger); the max(base, 2N) variant is an owner item at the freeze
 - [Phase 37]: 37-01: census first_start uses all rows (warm-ups and failed attempts too); compare needs both cache classes complete
+- [Phase 37]: 37-02: test regions are found by brace depth after #[cfg(test)] for any item, not only mod blocks (wal/mod.rs has cfg(test) struct and impl)
+- [Phase 37]: 37-02: pack_io.rs hits are always class excluded-packio; hits that only look like storage keep the role not-storage and stay listed; MemIo name lists are closed (new or removed pub fn exits 1)
 
 ### Pending Todos
 
@@ -210,8 +213,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T03:19:01.473Z
-Stopped at: Completed 37-01-PLAN.md
+Last session: 2026-12-03T03:26:39.719Z
+Stopped at: Completed 37-02-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
