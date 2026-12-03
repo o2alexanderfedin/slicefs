@@ -18,7 +18,7 @@
 
 - [ ] **BASE-01**: The baseline of the unmodified code is recorded before any prototype code: `chunk-bench`, `index-bench`, the Boost mount run, `crash_load`, test wall times and coverage, cold and warm cache, with an A/A noise floor and the host state.
 - [ ] **BASE-02**: An inventory lists every storage call site outside `PackIo` (each `std::fs` use, by file) and every `MemIo` fault switch with the tests that use it.
-- [ ] **BASE-03**: A pre-registration document is frozen before the first measurement: criteria, weights, hard gates, workloads, run counts, noise rule, tie-break, and the remaining owner decisions (D3, D5, D6, D8-D11). A later change is a dated amendment.
+- [ ] **BASE-03**: A pre-registration document is frozen before the first prototype measurement (the baseline may run first; the noise rule is written as a procedure that uses its A/A floor): criteria, weights, hard gates, workloads, run counts, noise rule, tie-break, and the remaining owner decisions (D3, D5, D6, D8-D11). A later change is a dated amendment.
 
 ### Lab, mocks and conformance (LAB)
 
@@ -91,11 +91,48 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
+| BASE-01 | Phase 37 | Pending |
+| BASE-02 | Phase 37 | Pending |
+| BASE-03 | Phase 37 | Pending |
+| LAB-01 | Phase 38 | Pending |
+| LAB-02 | Phase 38 | Pending |
+| LAB-03 | Phase 38 | Pending |
+| LAB-04 | Phase 38 | Pending |
+| LAB-05 | Phase 38 | Pending |
+| LAB-06 | Phase 38 | Pending |
+| PROTO-01 | Phase 39 | Pending |
+| PROTO-02 | Phase 39 | Pending |
+| PROTO-03 | Phase 39 | Pending |
+| PROTO-04 | Phase 39 | Pending |
+| PROTO-05 | Phase 39 | Pending |
+| DEC-01 | Phase 40 | Pending |
+| DEC-02 | Phase 40 | Pending |
+| DEC-03 | Phase 40 | Pending |
+| INT-01 | Phase 41 | Pending |
+| INT-02 | Phase 41 | Pending |
+| INT-03 | Phase 41 | Pending |
+| INT-04 | Phase 42 | Pending |
+| INT-05 | Phase 42 | Pending |
+| INT-06 | Phase 41 | Pending |
+| INT-07 | Phase 41 | Pending |
+| S3-01 | Phase 43 | Pending |
+| S3-02 | Phase 43 | Pending |
+| S3-03 | Phase 43 | Pending |
+| S3-04 | Phase 43 | Pending |
+| QUAL-01 | Phase 44 | Pending |
+| QUAL-02 | Phase 44 | Pending |
+| QUAL-03 | Phase 44 | Pending |
+| QUAL-04 | Phase 44 | Pending |
+| QUAL-05 | Phase 44 | Pending |
+
+QUAL-01 and QUAL-03 hold at each merge of Phases 37-44. They are mapped to Phase 44 and checked on every PR.
+INT-06 and INT-07 are mapped to Phase 41, where the traits land. The same rules hold in Phases 42 and 43.
 
 **Coverage:**
 - v2.5 requirements: 33 total
-- Mapped to phases: 0 (filled by the roadmap)
+- Mapped to phases: 33
+- Unmapped: 0
 
 ---
 *Requirements defined: 2026-12-02*
-*Last updated: 2026-12-02 after research and owner decisions D1, D2, D4, D7, D12*
+*Last updated: 2026-12-02 after the roadmap (8 phases, 37-44; 33 of 33 requirements mapped)*
