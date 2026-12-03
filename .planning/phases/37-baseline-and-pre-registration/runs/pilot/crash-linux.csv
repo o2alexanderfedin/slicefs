@@ -1,0 +1,4 @@
+job,place,cache,seq,attempt,started_utc,rev,product_code,bin_sha256,host_load1_before,host_load1_after,vm_load1_before,vm_load1_after,foreign_before,foreign_after,driver_status,rc,log,crash_live_rounds_info,crash_rounds_info,crash_time_s,wall_s
+crash,linux,warmup,0,1,2026-12-03T04:41:15Z,830b8f288512fc17e981b0661086e1cc5299bfc2,ac05fbd2aec2d1ea3fe41ce5f61a2855760ec439,-,39.93,26.81,54.97,59.59,5,4,loaded,0,logs/crash-linux-warmup-0-a1.log.gz,3,10,497,546.532
+crash,linux,warm,1,1,2026-12-03T04:50:24Z,830b8f288512fc17e981b0661086e1cc5299bfc2,ac05fbd2aec2d1ea3fe41ce5f61a2855760ec439,-,26.81,3.62,59.59,64.46,4,4,loaded,0,logs/crash-linux-warm-1-a1.log.gz,1,10,489,537.779
+crash,linux,cold,1,1,2026-12-03T04:59:24Z,830b8f288512fc17e981b0661086e1cc5299bfc2,ac05fbd2aec2d1ea3fe41ce5f61a2855760ec439,-,3.62,4.03,64.46,57.75,4,4,loaded,0,logs/crash-linux-cold-1-a1.log.gz,3,10,492,539.743
