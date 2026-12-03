@@ -1,0 +1,88 @@
+//! One test per property and place. The official result is the one of
+//! `auto`: local files under DirtyWindow, blobs under AckDurable. The other
+//! two run each backend under both crash models.
+
+mod common;
+
+use common::run;
+use lab_conformance::{Outcome, all};
+use lab_proto_a::Place;
+
+/// Local files have no lost response, no wrong list and no upload, so these
+/// properties do not run there. That is never a pass.
+fn cannot_run(name: &str, place: Place, model: &str) -> bool {
+    let local = place == Place::Local || (place == Place::Auto && model == "DirtyWindow");
+    let names = ["ambiguous_outcome", "sweep_tolerance", "abandoned_uploads"];
+    local && names.contains(&name)
+}
+
+/// Blobs that are not durable at once can show a cut put after a crash, and
+/// there is no other way to write a blob as a whole. S3 does not cut a put.
+/// `auto` never uses blobs of this kind.
+fn known_fail(name: &str, place: Place, model: &str) -> bool {
+    place == Place::Remote && model == "DirtyWindow" && name == "torn_writes"
+}
+
+fn check(name: &str, place: Place) {
+    for (model, got) in run(name, place) {
+        if known_fail(name, place, &model) {
+            assert!(matches!(got, Outcome::Fail(_)), "{model}: {got:?}");
+        } else if cannot_run(name, place, &model) {
+            assert!(matches!(got, Outcome::NotRun(_)), "{model}: {got:?}");
+        } else {
+            assert_eq!(got, Outcome::Pass, "{model}");
+        }
+    }
+}
+
+macro_rules! passes {
+    ($($name:ident)*) => {
+        mod auto {
+            $(#[test]
+            fn $name() {
+                super::check(stringify!($name), super::Place::Auto);
+            })*
+        }
+        mod local {
+            $(#[test]
+            fn $name() {
+                super::check(stringify!($name), super::Place::Local);
+            })*
+        }
+        mod remote {
+            $(#[test]
+            fn $name() {
+                super::check(stringify!($name), super::Place::Remote);
+            })*
+        }
+        const NAMES: &[&str] = &[$(stringify!($name)),*];
+    };
+}
+
+passes! {
+    round_trip_dedup
+    root_after_objects
+    torn_writes
+    fsync_promise
+    head_cas_race
+    ambiguous_outcome
+    epoch_replay
+    gc_pin
+    gc_parked_writer
+    removed_object_reads
+    list_pages
+    fault_matrix
+    batch_equivalence
+    sweep_tolerance
+    offload_equivalence
+    offload_refusal
+    fencing
+    abandoned_uploads
+}
+
+#[test]
+fn each_property_has_a_test() {
+    let names: Vec<&str> = all().iter().map(|p| p.name).collect();
+    // bounded_memory has a test file of its own.
+    assert_eq!(names, [&["bounded_memory"], NAMES].concat());
+}
