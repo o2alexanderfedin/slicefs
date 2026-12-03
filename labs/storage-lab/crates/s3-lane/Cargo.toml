@@ -7,7 +7,8 @@ publish = false
 # The emulators listen on plain HTTP on 127.0.0.1, so no TLS feature is on.
 [dependencies]
 aws-sdk-s3 = { version = "=1.163.0", default-features = false, features = ["http-1x", "rt-tokio"] }
-aws-smithy-http-client = { version = "1.5", default-features = false, features = ["default-client"] }
+# Pinned because `build_http` is a hidden call.
+aws-smithy-http-client = { version = "=1.5.3",default-features = false, features = ["default-client"] }
 bytes = "1"
 http-body = "1"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "macros", "sync"] }
