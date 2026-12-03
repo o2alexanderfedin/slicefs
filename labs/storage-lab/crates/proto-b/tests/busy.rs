@@ -135,7 +135,13 @@ fn everything_at_one_time_loses_no_live_object() {
                     commit(s, n);
                     let again = s.write_stream(&mut source(7, LEN as u64)).unwrap();
                     assert_eq!(again, stream);
-                    s.write_stream(&mut source(100 + n, 40_000)).unwrap();
+                    // It ends beside a GC. No commit came after it, so it is there.
+                    let new = s.write_stream(&mut source(100 + n, 40_000)).unwrap();
+                    let (mut got, mut want) = (vec![0; 40_000], vec![0; 40_000]);
+                    std::thread::sleep(Duration::from_millis(3));
+                    assert_eq!(s.read_stream(&new, 0, &mut got).unwrap(), 40_000);
+                    source(100 + n, 40_000).read_at(0, &mut want).unwrap();
+                    assert!(got == want);
                 }
             });
             for _ in 0..15 {

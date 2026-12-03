@@ -37,6 +37,12 @@ pub struct Gc {
     /// Set when the live set is complete.
     done: Option<Arc<Run>>,
     pub pins: IdSet,
+    /// Pins of puts that a commit ended while this GC runs.
+    pub held: Vec<IdSet>,
+    /// The rounds of pins that this GC keeps.
+    pub hold_below: u64,
+    /// The last id before a `gc_feed` that failed. It can come again.
+    again: Option<Option<ObjId>>,
 }
 
 fn err(kind: ErrorKind, op: &'static str, what: &'static str) -> StoreError {
@@ -48,22 +54,51 @@ impl Core {
         let gc = self.gc.as_mut().filter(|gc| gc.ticket == t);
         gc.ok_or_else(|| err(ErrorKind::NotFound, op, "no such GC"))
     }
+
+    /// True when a GC must keep this object, also when no live set has it.
+    fn pinned(&mut self, t: GcTicket, id: &ObjId) -> Result<bool> {
+        if self.pins.has(id)? {
+            return Ok(true);
+        }
+        let gc = self.gc(t, "gc_finish")?;
+        for set in gc.held.iter().chain([&gc.pins]) {
+            if set.has(id)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 impl Store {
     pub fn gc_begin(&self) -> Result<GcTicket> {
         let ticket = GcTicket(1 + self.tickets.fetch_add(1, Ordering::SeqCst));
-        let gc = Gc {
+        let mut gc = Gc {
             ticket,
             live: RunWriter::new(&self.s.scratch, 33)?,
             last: None,
             done: None,
             pins: IdSet::new(&self.s.scratch, self.sizes.pin_entries),
+            held: Vec::new(),
+            hold_below: 0,
+            again: None,
         };
         // From here on every call pins what it uses. A call that started
         // before did not pin all, so it must end first.
-        self.core().gc = Some(gc);
+        {
+            let mut core = self.core();
+            // Puts that a commit covers while this GC runs stay pinned.
+            gc.hold_below = core.pins.hold();
+            core.gc = Some(gc);
+        }
         self.gate.wait_older();
+        // The caller walks its tree now, so each pack must be known.
+        self.heal()?;
+        let v = self.lock_head("gc_begin")?.value.clone();
+        self.load(&v, true)?;
+        // Uploads that this session could not drop. They only cost space.
+        let sending = |seq: u32| self.core().sending.contains(&seq);
+        let _ = self.s.blobs.abort_older(self.epoch, &sending);
         Ok(ticket)
     }
 
@@ -74,16 +109,20 @@ impl Store {
         if gc.done.is_some() {
             return Err(err(ErrorKind::Unsupported, op, "the live set is complete"));
         }
-        let first = gc.last.iter().chain(ids);
-        if !first.is_sorted() {
+        let before = gc.again.unwrap_or(gc.last);
+        if !before.iter().chain(ids).is_sorted() {
             return Err(err(ErrorKind::Unsupported, op, "the ids go down"));
         }
         for id in ids {
-            if gc.last != Some(*id) {
-                gc.live.push(&id.0)?;
+            if gc.last.is_none_or(|l| l < *id) {
+                if let Err(e) = gc.live.push(&id.0) {
+                    gc.again = Some(before);
+                    return Err(e);
+                }
                 gc.last = Some(*id);
             }
         }
+        gc.again = None;
         Ok(())
     }
 
@@ -93,7 +132,6 @@ impl Store {
         // What was put before can be dead, so it must be in a pack.
         self.seal(true)?;
         let doomed = self.doomed.lock().unwrap().clone();
-        self.load(&doomed, true)?;
         let packs: Vec<(BlobId, u64)> = {
             let core = self.core();
             let packs = core.packs.iter().map(|(id, len)| (*id, *len));
@@ -104,13 +142,19 @@ impl Store {
         let small = |len: u64| len < self.sizes.pack_bytes as u64 / 4;
         let merge = packs.iter().filter(|(_, len)| small(*len)).count() > SMALL_PACKS;
         for (id, len) in packs {
-            let empty = merge && small(len);
+            let suspect = self.core().suspect.contains(&id);
+            let empty = suspect || (merge && small(len));
             if self.sweep(t, &live, (id, len), empty, &mut report)? {
                 old.push(id);
             }
             if old.len() >= DOOM {
                 self.remove(&mut old)?;
             }
+        }
+        // When each live object is in a good pack, nobody needs the damaged
+        // ones.
+        if !self.core().bad.is_empty() && self.all_live(&live)? {
+            old.extend(self.core().bad.keys());
         }
         self.remove(&mut old)?;
         // Packs of an earlier try.
@@ -135,6 +179,23 @@ impl Store {
         Ok(run)
     }
 
+    fn all_live(&self, live: &Run) -> Result<bool> {
+        let mut after: Option<ObjId> = None;
+        loop {
+            let part = live.after(after.as_ref(), 256)?;
+            for rec in &part {
+                let id = ObjId(std::array::from_fn(|k| rec[k]));
+                if self.core().index.get(&id)?.is_none() {
+                    return Ok(false);
+                }
+                after = Some(id);
+            }
+            if part.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+
     /// Sweeps one pack. With `empty` its live records move in any case. True
     /// when nothing in the pack counts any more.
     fn sweep(
@@ -145,11 +206,15 @@ impl Store {
         empty: bool,
         report: &mut GcReport,
     ) -> Result<bool> {
-        let table = match pack::table(&*self.s.blobs, id, len)? {
-            Found::Table(table) => table,
-            Found::Cut | Found::Missing => {
-                return Err(err(ErrorKind::Corrupt, "gc_finish", "a pack is missing"));
+        let table = match pack::table(&*self.s.blobs, id, len) {
+            Ok(Found::Table(table)) => table,
+            // A damaged pack stays, and the rest of the GC goes on.
+            Ok(Found::Cut | Found::Missing) => {
+                self.fence("gc_finish")?;
+                return Ok(false);
             }
+            Err(e) if e.kind == ErrorKind::Corrupt => return Ok(false),
+            Err(e) => return Err(e),
         };
         let mut is_live = Vec::with_capacity(table.len());
         for (oid, _) in &table {
@@ -164,7 +229,8 @@ impl Store {
                     // Another copy of the object counts, or none.
                     continue;
                 }
-                if *is_live || core.gc(t, "gc_finish")?.pins.has(oid)? {
+                core.gc(t, "gc_finish")?;
+                if *is_live || core.pinned(t, oid)? {
                     keep.push((*oid, *loc));
                 } else {
                     core.index.set(oid, None);
@@ -234,12 +300,13 @@ impl Store {
         if old.is_empty() {
             return Ok(());
         }
-        self.barrier()?;
+        let mark = self.barrier()?;
         {
             let mut h = self.lock_head("gc_finish")?;
             let before = self.doomed.lock().unwrap().clone();
             self.doomed.lock().unwrap().extend(old.iter());
-            let new = h.value.clone();
+            let mut new = h.value.clone();
+            new.mark(self.epoch.0 as u32, mark);
             if let Err(e) = self.swap_head(&mut h, new) {
                 // The names must not stay in the list: with no durable head,
                 // the blobs may not go.

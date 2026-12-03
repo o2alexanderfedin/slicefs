@@ -4,9 +4,9 @@
 
 use crate::contract::{BlobId, Upload};
 use crate::pack::{self, Loc, MAX_ENTRIES};
-use crate::store::Store;
+use crate::store::{AGAIN, Store, undecided};
 use lab_facade::stream::{FAN, LEAF};
-use lab_facade::{ErrorKind, ObjId, Result, Source, StreamRef, Version};
+use lab_facade::{ErrorKind, ObjId, Result, Source, StoreError, StreamRef, Version};
 use std::collections::HashMap;
 
 /// The bytes that one read of the source takes.
@@ -33,13 +33,24 @@ struct Writing<'a> {
 
 impl Writing<'_> {
     fn begin(&self) -> Result<Sending> {
-        let id = self.s.core().new_pack(self.s.epoch);
+        let id = {
+            let mut core = self.s.core();
+            let id = core.new_pack(self.s.epoch);
+            core.sending.insert(id.seq);
+            id
+        };
         // One part and the last record. A growing buffer would be copied.
         let mut buf = Vec::with_capacity(self.part_bytes + LEAF);
         buf.extend(pack::header(0));
         Ok(Sending {
             id,
-            up: self.s.s.blobs.begin(self.s.epoch, id)?,
+            up: match self.s.s.blobs.begin(self.s.epoch, id) {
+                Ok(up) => up,
+                Err(e) => {
+                    self.s.core().sending.remove(&id.seq);
+                    return Err(e);
+                }
+            },
             buf,
             sent: 0,
             parts: Vec::new(),
@@ -51,7 +62,7 @@ impl Writing<'_> {
     fn put(&mut self, data: &[u8]) -> Result<ObjId> {
         let id = ObjId::of(data);
         let here = self.now.as_ref().is_some_and(|n| n.here.contains_key(&id));
-        if here || self.s.core().find(&id, true)?.is_some() {
+        if here || self.s.core().hit(&id)? {
             return Ok(id);
         }
         let now = match &mut self.now {
@@ -91,16 +102,12 @@ impl Writing<'_> {
         let at = now.sent + now.buf.len() as u64;
         pack::finish(&mut now.buf, at, &mut entries);
         send(s, now)?;
+        // From here on the blob can be there, also after an error.
+        s.core().unsure.insert(now.id.seq);
         complete(s, now)?;
-        s.note_blob(now.id, now.sent);
+        s.core().unsure.remove(&now.id.seq);
+        s.note_blob(now.id, now.sent, &entries)?;
         self.now = None;
-        let mut core = s.core();
-        for (id, loc) in entries {
-            if core.index.get(&id)?.is_none() {
-                core.index.set(&id, Some(loc));
-            }
-            core.pin(&id)?;
-        }
         Ok(())
     }
 }
@@ -114,20 +121,29 @@ fn send(s: &Store, now: &mut Sending) -> Result<()> {
     Ok(())
 }
 
+/// Only this session uses the key. So a blob that is there is one of an
+/// earlier try.
 fn complete(s: &Store, now: &Sending) -> Result<()> {
-    match s.s.blobs.complete(s.epoch, &now.up, &now.parts) {
-        // The key is of this session only, so an earlier try worked.
-        Err(e) if e.kind == ErrorKind::AlreadyExists => Ok(()),
-        Err(e) if e.kind == ErrorKind::Ambiguous => {
-            let mut lens = Vec::new();
-            s.s.blobs.lens(&[now.id], &mut lens)?;
-            match lens[..] {
-                [Some(n)] if n == now.sent => Ok(()),
-                _ => Err(e),
-            }
+    let op = "write_stream";
+    let mut last = None;
+    for _ in 0..AGAIN {
+        let e = match s.s.blobs.complete(s.epoch, &now.up, &now.parts) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        match e.kind {
+            ErrorKind::Ambiguous => last = Some(e),
+            ErrorKind::CasConflict | ErrorKind::AlreadyExists => {}
+            // A newer writer drops the uploads of older ones.
+            ErrorKind::NotFound => last = Some(StoreError::with(ErrorKind::Io, op, e)),
+            _ => return Err(e),
         }
-        r => r,
+        if s.stored(now.id, now.sent)? {
+            return Ok(());
+        }
+        s.fence(op)?;
     }
+    Err(last.unwrap_or_else(|| undecided(op)))
 }
 
 impl Store {
@@ -151,6 +167,7 @@ impl Store {
         if let Some(now) = &w.now {
             // It failed. The next open also drops what is left.
             let _ = self.s.blobs.abort(self.epoch, &now.up);
+            self.core().sending.remove(&now.id.seq);
         }
         Ok(StreamRef {
             root: got?,

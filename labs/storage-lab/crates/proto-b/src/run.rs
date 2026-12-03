@@ -261,14 +261,8 @@ mod tests {
         fn remove(&self, file: u64) {
             self.0.lock().unwrap().1.remove(&file);
         }
-        fn clean(&self) -> Result<()> {
+        fn start(&self, _: lab_facade::Epoch) -> Result<()> {
             Ok(())
-        }
-        fn claim(&self) -> Result<()> {
-            Ok(())
-        }
-        fn claimed(&self) -> Result<bool> {
-            Ok(true)
         }
     }
 

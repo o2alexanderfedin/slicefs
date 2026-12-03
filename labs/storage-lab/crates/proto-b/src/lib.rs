@@ -14,6 +14,7 @@ mod index;
 mod logrec;
 mod offload;
 mod pack;
+mod pins;
 mod run;
 mod store;
 mod stream;
@@ -100,6 +101,8 @@ impl BSession {
     }
 }
 
+const DAMAGED: &str = "not found, and a pack is damaged";
+
 /// The bytes that go to the device at one time.
 const DEVICE_BYTES: usize = 4 << 20;
 
@@ -125,6 +128,7 @@ impl BSession {
                 Got::Missing => out[i] = Verdict::Missing,
                 // Not even the stored form is right.
                 Got::Bad => out[i] = Verdict::Bad,
+                Got::Unknown => return Err(err(ErrorKind::Corrupt, "verify", DAMAGED)),
                 Got::Good(d) => {
                     if bytes + d.len() > DEVICE_BYTES {
                         ask(&mut wait, out);
@@ -169,7 +173,9 @@ impl Session for BSession {
             return Err(err(ErrorKind::Unsupported, op, "too many bytes"));
         }
         let _in = self.store.gate.enter();
-        self.change(op)?.put(items, out)
+        let _pins = self.store.write_call();
+        let r = self.change(op).and_then(|s| s.put(items, out));
+        self.store.mine(op, r)
     }
 
     fn get(
@@ -182,11 +188,22 @@ impl Session for BSession {
         check_items(ids.len(), op)?;
         self.offered(via, &[Op::Decompress], op)?;
         let _in = self.store.gate.enter();
-        self.store.read(ids, true, true, &mut |i, got| match got {
-            Got::Missing => sink(i, None),
-            Got::Good(d) => sink(i, Some(d)),
-            Got::Bad => Err(err(ErrorKind::Corrupt, op, "an object is wrong")),
-        })
+        // An error of the sink is the one of the caller.
+        let mut own = false;
+        let r = self.store.read(ids, true, true, &mut |i, got| {
+            let r = match got {
+                Got::Missing => sink(i, None),
+                Got::Good(d) => sink(i, Some(d)),
+                Got::Bad => return Err(err(ErrorKind::Corrupt, op, "an object is wrong")),
+                Got::Unknown => return Err(err(ErrorKind::Corrupt, op, DAMAGED)),
+            };
+            own |= r.is_err();
+            r
+        });
+        match own {
+            true => r,
+            false => self.store.mine(op, r),
+        }
     }
 
     fn exists(&self, ids: &[ObjId], via: Exec, out: &mut Vec<bool>) -> Result<()> {
@@ -194,11 +211,25 @@ impl Session for BSession {
         out.clear();
         check_items(ids.len(), op)?;
         self.offered(via, &[Op::Exists], op)?;
-        let mut core = self.store.core();
-        for id in ids {
-            out.push(core.find(id, false)?.is_some());
-        }
-        Ok(())
+        let s = &self.store;
+        let look = |out: &mut Vec<bool>| {
+            out.clear();
+            let mut core = s.core();
+            for id in ids {
+                out.push(core.find(id, false)?.is_some());
+            }
+            Ok(out.contains(&false))
+        };
+        let r = look(out).and_then(|missing| {
+            if missing && s.heal()? {
+                look(out)?;
+            }
+            match missing {
+                true => s.sure_missing(op),
+                false => Ok(()),
+            }
+        });
+        s.mine(op, r)
     }
 
     fn verify(&self, ids: &[ObjId], via: Exec, out: &mut Vec<Verdict>) -> Result<()> {
@@ -207,17 +238,19 @@ impl Session for BSession {
         check_items(ids.len(), op)?;
         self.offered(via, &[Op::Verify], op)?;
         out.resize(ids.len(), Verdict::Missing);
-        if via == Exec::Device {
-            return self.verify_by_device(ids, out);
-        }
-        self.store.read(ids, false, true, &mut |i, got| {
-            out[i] = match got {
-                Got::Missing => Verdict::Missing,
-                Got::Good(_) => Verdict::Good,
-                Got::Bad => Verdict::Bad,
-            };
-            Ok(())
-        })
+        let r = match via {
+            Exec::Device => self.verify_by_device(ids, out),
+            _ => self.store.read(ids, false, true, &mut |i, got| {
+                out[i] = match got {
+                    Got::Missing => Verdict::Missing,
+                    Got::Good(_) => Verdict::Good,
+                    Got::Bad => Verdict::Bad,
+                    Got::Unknown => return Err(err(ErrorKind::Corrupt, op, DAMAGED)),
+                };
+                Ok(())
+            }),
+        };
+        self.store.mine(op, r)
     }
 
     fn chunk(&self, data: &[u8], p: ChunkParams, via: Exec, out: &mut Vec<ChunkRef>) -> Result<()> {
@@ -251,15 +284,28 @@ impl Session for BSession {
             })?)),
         };
         let limit = limit.clamp(1, MAX_ITEMS);
-        let (items, more) = self.store.core().index.page(after.as_ref(), limit)?;
+        let s = &self.store;
+        if !s.core().bad.is_empty() {
+            s.heal()?;
+            s.sure_missing("scan")?;
+        }
+        let page = s.core().index.page(after.as_ref(), limit);
+        let (items, more) = s.mine("scan", page)?;
         let next = items.last().filter(|_| more).map(|id| id.0.to_vec());
         Ok(Page { items, next })
     }
 
     fn open_reader(&self, id: &ObjId) -> Result<Option<Box<dyn ObjReader>>> {
         let _in = self.store.gate.enter();
-        let Some(loc) = self.store.core().find(id, true)? else {
-            return Ok(None);
+        let s = &self.store;
+        let op = "open_reader";
+        let find = || s.mine(op, s.core().find(id, true));
+        let mut found = find()?;
+        if found.is_none() && s.heal()? {
+            found = find()?;
+        }
+        let Some(loc) = found else {
+            return s.sure_missing(op).map(|()| None);
         };
         Ok(Some(Box::new(Reader {
             store: self.store.clone(),
@@ -270,12 +316,14 @@ impl Session for BSession {
 
     fn write_stream(&self, src: &mut dyn Source) -> Result<StreamRef> {
         self.store.can_write("write_stream")?;
+        let op = "write_stream";
         let _in = self.store.gate.enter();
-        self.change("write_stream")?;
+        let _pins = self.store.write_call();
+        self.change(op)?;
         if src.len() <= self.store.sizes.small_stream {
             return tree::write_stream(self, src);
         }
-        self.store.write_stream(src)
+        self.store.mine(op, self.store.write_stream(src))
     }
 
     fn read_stream(&self, s: &StreamRef, off: u64, buf: &mut [u8]) -> Result<usize> {
@@ -295,7 +343,7 @@ impl Session for BSession {
         if self.store.has_staged() {
             self.store.fence(op)?;
         }
-        self.store.barrier()
+        self.store.barrier().map(drop)
     }
 
     fn log_append(&self, rec: &[u8]) -> Result<Lsn> {
@@ -312,8 +360,7 @@ impl Session for BSession {
     }
 
     fn replay(&self, f: &mut dyn FnMut(Lsn, &[u8]) -> Result<()>) -> Result<()> {
-        let from = self.store.read_head()?.map_or(0, |(v, _)| v.log_from);
-        self.store.read_log(from, f)
+        self.store.read_log(f)
     }
 
     fn head(&self) -> Result<Option<(HeadRecord, Version)>> {
@@ -328,43 +375,27 @@ impl Session for BSession {
         let op = "commit";
         let s = &self.store;
         s.can_write(op)?;
-        let covered = s.log_end()?;
-        let mut h = s.lock_head(op)?;
-        let now = h.value.head.as_ref().map(|_| h.value.version());
-        if now.as_ref() != expected {
-            return Err(err(ErrorKind::CasConflict, op, "the version is old"));
-        }
-        // With nothing to seal, the compare and swap alone is the check.
-        if s.has_staged() {
-            s.fence(op)?;
-        }
-        s.barrier()?;
-        let mut new = h.value.clone();
-        new.commits += 1;
-        new.log_from = new.log_from.max(covered);
-        new.head = Some(head.clone());
-        s.swap_head(&mut h, new)?;
-        let (version, from) = (h.value.version(), h.value.log_from);
-        drop(h);
-        // The head covers these records. When the drop fails, the next commit
-        // or the next open does it.
-        let _ = s.s.log.drop_before(s.epoch, Lsn(from));
-        Ok(version)
+        s.mine(op, s.commit(expected, head))
     }
 
     fn gc_begin(&self) -> Result<GcTicket> {
-        self.change("gc_begin")?.gc_begin()
+        let op = "gc_begin";
+        let r = self.change(op).and_then(Store::gc_begin);
+        self.store.mine(op, r)
     }
 
     fn gc_feed(&self, t: GcTicket, sorted_live: &[ObjId]) -> Result<()> {
-        check_items(sorted_live.len(), "gc_feed")?;
-        self.change("gc_feed")?.gc_feed(t, sorted_live)
+        let op = "gc_feed";
+        check_items(sorted_live.len(), op)?;
+        let r = self.change(op).and_then(|s| s.gc_feed(t, sorted_live));
+        self.store.mine(op, r)
     }
 
     fn gc_finish(&self, t: GcTicket, via: Exec) -> Result<GcReport> {
-        let s = self.change("gc_finish")?;
-        self.offered(via, &[Op::Sweep, Op::Compact], "gc_finish")?;
-        s.gc_finish(t)
+        let op = "gc_finish";
+        let s = self.change(op)?;
+        self.offered(via, &[Op::Sweep, Op::Compact], op)?;
+        s.mine(op, s.gc_finish(t))
     }
 
     fn close(&self) -> Result<()> {
@@ -387,8 +418,10 @@ impl ObjReader for Reader {
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<()> {
         let op = "read_at";
         let _in = self.store.gate.enter();
-        self.store
+        let r = self
+            .store
             .read(&[self.id], true, true, &mut |_, got| match got {
+                Got::Unknown => Err(err(ErrorKind::Corrupt, op, DAMAGED)),
                 Got::Missing => Err(err(ErrorKind::NotFound, op, "the object was removed")),
                 Got::Bad => Err(err(ErrorKind::Corrupt, op, "the object is wrong")),
                 Got::Good(d) => {
@@ -399,6 +432,7 @@ impl ObjReader for Reader {
                     }
                     Ok(())
                 }
-            })
+            });
+        self.store.mine(op, r)
     }
 }
