@@ -246,7 +246,7 @@ impl Session for SessionA {
     }
 
     fn barrier(&self) -> Result<()> {
-        self.run("call.barrier", Store::barrier)
+        self.run("call.barrier", |s| s.barrier().map(drop))
     }
 
     fn log_append(&self, rec: &[u8]) -> Result<Lsn> {

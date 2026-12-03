@@ -364,6 +364,15 @@ pub fn by_place(e: &[u8]) -> [u8; ENTRY] {
     out
 }
 
+/// The entry that `by_place` was made from.
+pub fn from_place(e: &[u8]) -> [u8; ENTRY] {
+    let mut out = [0; ENTRY];
+    out[..ID].copy_from_slice(&e[PLACE..PLACE + ID]);
+    out[ID..ID + PLACE].copy_from_slice(&e[..PLACE]);
+    out[ID + PLACE..].copy_from_slice(&e[ID + PLACE..]);
+    out
+}
+
 /// The pack and the offset of an entry that sorts by place.
 pub fn place(e: &[u8]) -> (u64, u64) {
     let mut a = [0; 8];

@@ -114,6 +114,8 @@ struct Retired {
     report: GcReport,
     /// The packs that stay and that have new dead places.
     punch: BTreeSet<u64>,
+    /// The mark of the copies.
+    mark: Option<(u64, u64)>,
 }
 
 fn err<T>(kind: ErrorKind, op: &'static str) -> Result<T> {
@@ -566,9 +568,10 @@ impl Store {
         })?;
         self.copy_pack(&group, &mut moved, &mut punch, &mut report)?;
         moved.flush()?;
+        let mut mark = None;
         if !moved.files.is_empty() {
             // The copies are durable before the first old place is retired.
-            self.barrier()?;
+            mark = self.barrier()?;
         }
         let known = self.packs_now();
         let key = FileKey::new(Ns::Dead, self.number());
@@ -608,6 +611,7 @@ impl Store {
             file,
             report,
             punch,
+            mark,
         })
     }
 
@@ -633,6 +637,7 @@ impl Store {
         if root.dead != num {
             let mut next = root.next();
             next.dead = num;
+            next.mark = next.mark.max(r.mark);
             next.gc = self.number();
             self.publish(&one, next)?;
         }
@@ -701,23 +706,23 @@ impl Store {
             }
             return Ok(());
         };
-        if idx.count == g.dead.len() as u64 {
+        // The places count, not their number.
+        let may_go = idx.count <= g.dead.len() as u64;
+        let block = self.fs.info(Ns::Pack).punch;
+        if !may_go && (block.is_none() || !r.punch.contains(&g.pack)) {
+            return Ok(());
+        }
+        let all = all_of(&*self.fs, &idx)?;
+        let locs = all.iter().map(|e| parse(e).1);
+        let dead = locs.filter(|l| g.dead.contains(&l.off));
+        let mut dead: Vec<_> = dead.map(|l| (l.off, u64::from(l.stored))).collect();
+        if dead.len() == all.len() {
             gone.push(g.pack);
             return Ok(());
         }
-        let Some(block) = self.fs.info(Ns::Pack).punch else {
+        let Some(block) = block else {
             return Ok(());
         };
-        if !r.punch.contains(&g.pack) {
-            return Ok(());
-        }
-        let mut dead = Vec::new();
-        for e in all_of(&*self.fs, &idx)? {
-            let l = parse(&e).1;
-            if g.dead.contains(&l.off) {
-                dead.push((l.off, u64::from(l.stored)));
-            }
-        }
         dead.sort_unstable();
         let ranges = holes(&dead, block);
         self.fs.punch(FileKey::new(Ns::Pack, g.pack), &ranges)

@@ -7,7 +7,7 @@ use crate::index::{Index, Run};
 use crate::journal::{Journal, Tail};
 use crate::pack::{self, MAX_OBJECT};
 use crate::root::{Head, Root, Seen};
-use crate::sorted::{ENTRY, ID, Loc, Sorted, Writer, encode_all, entry};
+use crate::sorted::{ENTRY, ID, Loc, Sorted, Writer, encode_all, entry, from_place, parse, place};
 use lab_facade::{ErrorKind, HeadRecord, Meter, ObjId, Page, Result, StoreError, Version, World};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -229,7 +229,7 @@ impl Store {
             known.extend(r.packs.iter().copied());
         }
         let mut mem = Vec::new();
-        let new = self.find_new(&mut known, dead.as_ref(), true, &mut mem)?;
+        let new = self.find_new(&mut known, root.mark, dead.as_ref(), true, &mut mem)?;
         runs.splice(0..0, new);
         *self.known.lock().unwrap() = known;
         self.index.set(mem.into_iter().collect(), runs, dead);
@@ -284,6 +284,7 @@ impl Store {
     fn find_new(
         &self,
         known: &mut BTreeSet<u64>,
+        mark: Option<(u64, u64)>,
         dead: Option<&Sorted>,
         own: bool,
         mem: &mut Vec<(ObjId, Loc)>,
@@ -302,6 +303,7 @@ impl Store {
             }
             let pack = FileKey::new(Ns::Pack, num);
             let key = FileKey::new(Ns::Idx, num);
+            let safe = mark.filter(|(p, _)| *p == num).map_or(0, |(_, len)| len);
             if !packs.contains(&num) && fs.len(pack)?.is_none() {
                 // The pack is gone for good: its Idx file came too late.
                 if self.writer {
@@ -314,7 +316,7 @@ impl Store {
                 Ok(None) => None,
                 // The Idx file is damaged, and the pack has the same entries.
                 Err(e) if e.kind == ErrorKind::Corrupt => {
-                    runs.extend(self.read_pack(num, true, dead, mem)?);
+                    runs.extend(self.read_pack(num, u64::MAX, dead, mem)?);
                     known.insert(num);
                     continue;
                 }
@@ -326,12 +328,17 @@ impl Store {
                 runs.push(Arc::new(Run { file, packs, raw }));
                 known.insert(num);
             } else if self.writer && fs.info(Ns::Pack).local {
-                if let Some((to, run)) = self.write_again(num)? {
+                let old = self.dead_of(num, dead)?;
+                if !old.is_empty() {
+                    // It was sealed once, so each byte of it counts.
+                    runs.extend(self.read_pack(num, u64::MAX, dead, mem)?);
+                    known.insert(num);
+                } else if let Some((to, run)) = self.write_again(num, safe)? {
                     runs.push(Arc::new(run));
                     known.insert(to);
                 }
             } else {
-                runs.extend(self.read_pack(num, false, dead, mem)?);
+                runs.extend(self.read_pack(num, safe, dead, mem)?);
                 known.insert(num);
             }
         }
@@ -339,21 +346,36 @@ impl Store {
         Ok(runs)
     }
 
-    /// Makes the entries of a pack that has no good Idx file. `whole`: each
-    /// byte of the pack must be in a record.
+    /// The entries of a pack that the Dead file has, by their offset.
+    fn dead_of(&self, num: u64, dead: Option<&Sorted>) -> Result<Vec<(ObjId, Loc)>> {
+        let mut out = Vec::new();
+        let Some(dead) = dead else {
+            return Ok(out);
+        };
+        let mut c = dead.cursor(&*self.fs, Some(&num.to_be_bytes()))?;
+        while let Some(e) = c.peek().filter(|e| place(e).0 == num) {
+            out.push(parse(&from_place(e)));
+            c.step()?;
+        }
+        Ok(out)
+    }
+
+    /// Makes the entries of a pack that has no good Idx file. `safe`: so many
+    /// bytes of the pack must be in records. Dead records are entries too, as
+    /// in each Idx file; their bytes can be gone.
     fn read_pack(
         &self,
         num: u64,
-        whole: bool,
+        safe: u64,
         dead: Option<&Sorted>,
         mem: &mut Vec<(ObjId, Loc)>,
     ) -> Result<Option<Arc<Run>>> {
         let fs = &*self.fs;
         let key = FileKey::new(Ns::Pack, num);
         let mut found = Vec::new();
-        let mut end = 0;
-        pack::scan(fs, key, &mut |off, stored, body| {
-            end = off + u64::from(stored);
+        let old = self.dead_of(num, dead)?;
+        let skip = old.iter().map(|(_, l)| (l.off, l.stored)).collect();
+        let end = pack::scan_from(fs, key, 0, &skip, &mut |off, stored, body| {
             if let Some((id, raw)) = pack::object_head(body) {
                 let pack = num;
                 let l = Loc {
@@ -362,31 +384,45 @@ impl Store {
                     stored,
                     raw,
                 };
-                if !self.index.gone(true, dead, &entry(&id, &l))? {
-                    found.push((id, l));
-                }
+                found.push((id, l));
             }
             Ok(())
         })?;
-        if whole && fs.len(key)? != Some(end) {
+        let (Some(end), Some(len)) = (end, fs.len(key)?) else {
+            return err(ErrorKind::NotFound, "pack");
+        };
+        if end < safe.min(len) || (safe != u64::MAX && end < safe) {
             return err(ErrorKind::Corrupt, "pack");
         }
         if !self.writer {
             mem.extend(found);
             return Ok(None);
         }
+        let raw = !old.is_empty();
+        found.extend(old);
         if found.is_empty() {
             return Ok(None);
         }
         let entries = found.iter().map(|(id, l)| entry(id, l)).collect();
-        Ok(Some(Arc::new(self.write_idx(num, entries)?)))
+        let mut run = self.write_idx(num, entries)?;
+        run.raw = raw;
+        Ok(Some(Arc::new(run)))
     }
 
     /// Writes the records of a pack that was not sealed to a new pack: a sync
     /// that failed can have lost them. First it takes the pack away from the
-    /// sessions that could still work with it.
-    fn write_again(&self, num: u64) -> Result<Option<(u64, Run)>> {
+    /// sessions that could still work with it. `safe`: so many bytes of it
+    /// are durable, so it stays when they are not all good.
+    fn write_again(&self, num: u64, safe: u64) -> Result<Option<(u64, Run)>> {
         let fs = &*self.fs;
+        if safe > 0 {
+            let key = FileKey::new(Ns::Pack, num);
+            match pack::scan(fs, key, &mut |_, _, _| Ok(()))? {
+                None => return err(ErrorKind::NotFound, "write_again"),
+                Some(end) if end < safe => return err(ErrorKind::Corrupt, "pack"),
+                Some(_) => {}
+            }
+        }
         let from = FileKey::new(Ns::Pack, self.number());
         if !fs.rename(FileKey::new(Ns::Pack, num), from)? {
             return err(ErrorKind::NotFound, "write_again");
@@ -395,7 +431,7 @@ impl Store {
         let mut buf = Vec::new();
         let mut len = 0;
         let mut entries = Vec::new();
-        pack::scan(fs, from, &mut |_, stored, body| {
+        let end = pack::scan(fs, from, &mut |_, stored, body| {
             let Some((id, raw)) = pack::object_head(body) else {
                 return Ok(());
             };
@@ -414,6 +450,9 @@ impl Store {
             }
             Ok(())
         })?;
+        if end.is_none_or(|end| end < safe) {
+            return err(ErrorKind::Corrupt, "pack");
+        }
         if entries.is_empty() {
             fs.remove(&[from])?;
             return Ok(None);
@@ -434,7 +473,8 @@ impl Store {
         let before = known.clone();
         let mut mem = Vec::new();
         let dead = self.index.dead();
-        let runs = self.find_new(&mut known, dead.as_ref(), false, &mut mem)?;
+        let mark = self.root_now().root.mark;
+        let runs = self.find_new(&mut known, mark, dead.as_ref(), false, &mut mem)?;
         self.index.adopt(runs);
         self.index.own_runs(&|| self.number())?;
         let new = known.difference(&before).copied();
@@ -562,8 +602,9 @@ impl Store {
         if now.as_ref() != expected {
             return err(ErrorKind::CasConflict, "commit");
         }
-        self.barrier()?;
-        let next = root.with_head(log, covered, head.clone());
+        let mark = self.barrier()?;
+        let mut next = root.with_head(log, covered, head.clone());
+        next.mark = next.mark.max(mark);
         let version = next.published().map(|(_, v)| v);
         self.publish(&one, next)?;
         self.release(limit);
@@ -643,13 +684,18 @@ impl Store {
         Ok(())
     }
 
-    /// After Ok every object that was put before is durable.
-    pub fn barrier(&self) -> Result<()> {
+    /// After Ok every object that was put before is durable. Gives the mark
+    /// for the head: a pack with no Idx file yet, and its durable bytes.
+    pub fn barrier(&self) -> Result<Option<(u64, u64)>> {
+        let mut active = self.packs.lock().unwrap();
         if self.fs.info(Ns::Pack).barrier_seals {
-            let mut active = self.packs.lock().unwrap();
-            return self.seal_active(&mut active);
+            self.seal_active(&mut active)?;
+            return Ok(None);
         }
-        self.fs.barrier(Ns::Pack)
+        let mark = active.as_ref().map(|a| (a.num, a.len));
+        drop(active);
+        self.fs.barrier(Ns::Pack)?;
+        Ok(mark.filter(|(_, len)| *len > 0))
     }
 
     // ----- objects -----
