@@ -63,8 +63,8 @@ pub use disk::FS_SYNCS;
 use disk::{Cx, Disk, io_err, make_dir};
 use files::Files;
 use lab_facade::{
-    BlobSpace, CrashModel, Device, ErrorKind, Faults, KvSpace, LocalSpace, Location, LogSpace,
-    Meter, RefSpace, Result, Space, StoreError, World, names,
+    BlobSpace, CrashModel, Device, DirMarks, ErrorKind, Faults, KvSpace, LocalSpace, Location,
+    LogSpace, Marks, Meter, RefSpace, Result, Space, StoreError, World, names,
 };
 use log::Log;
 use std::collections::BTreeMap;
@@ -153,6 +153,7 @@ pub struct LocalWorld {
     key: (u64, u64),
     shared: Arc<Shared>,
     meter: Meter,
+    marks: DirMarks,
 }
 
 impl LocalWorld {
@@ -204,6 +205,7 @@ impl LocalWorld {
             key,
             shared,
             meter,
+            marks: DirMarks::new(&root.join("marks")),
         }))
     }
 
@@ -275,6 +277,10 @@ impl World for LocalWorld {
 
     fn faults(&self) -> Option<&dyn Faults> {
         None
+    }
+
+    fn marks(&self) -> &dyn Marks {
+        &self.marks
     }
 
     fn meter(&self) -> &Meter {

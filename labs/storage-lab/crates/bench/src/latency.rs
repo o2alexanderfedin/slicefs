@@ -6,7 +6,7 @@
 
 use lab_facade::{
     BlobLimits, BlobSpace, CrashModel, Device, Faults, KvSpace, LocalSpace, Location, LogSpace,
-    Meter, Page, PutCond, RefSpace, Result, Space, UploadId, Version, World,
+    Marks, Meter, Page, PutCond, RefSpace, Result, Space, UploadId, Version, World,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -106,6 +106,10 @@ impl World for LatencyWorld {
 
     fn faults(&self) -> Option<&dyn Faults> {
         self.inner.faults()
+    }
+
+    fn marks(&self) -> &dyn Marks {
+        self.inner.marks()
     }
 
     fn meter(&self) -> &Meter {

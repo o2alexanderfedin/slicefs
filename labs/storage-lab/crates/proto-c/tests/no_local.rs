@@ -12,7 +12,7 @@ mod mini;
 
 use lab_conformance::{Backend, Lab, Outcome, Scale, all};
 use lab_facade::{
-    BlobSpace, CrashModel, Device, Faults, KvSpace, LocalSpace, Location, LogSpace, Meter,
+    BlobSpace, CrashModel, Device, Faults, KvSpace, LocalSpace, Location, LogSpace, Marks, Meter,
     RefSpace, S3Target, Space, World,
 };
 use lab_proto_c::{ProtoC, Tuning};
@@ -49,6 +49,9 @@ impl World for NoLocal {
     }
     fn faults(&self) -> Option<&dyn Faults> {
         self.0.faults()
+    }
+    fn marks(&self) -> &dyn Marks {
+        self.0.marks()
     }
     fn meter(&self) -> &Meter {
         self.0.meter()
