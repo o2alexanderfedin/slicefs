@@ -5,16 +5,16 @@ milestone_name: Storage backends
 current_phase: 37
 current_phase_name: Baseline and pre-registration
 status: executing
-stopped_at: Roadmap for v2.5 written; Phase 37 not planned yet
-last_updated: "2026-12-03T03:06:45.507Z"
+stopped_at: Completed 37-01-PLAN.md
+last_updated: "2026-12-03T03:19:01.560Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 37 execution started
-state_head: bd0679fe8f9ee9449ea183f94ed6cb56b01726bd
+state_head: 87843b82f55cf6a2f448f2157e44234aee3c561c
 progress:
   total_phases: 8
   completed_phases: 0
   total_plans: 10
-  completed_plans: 0
+  completed_plans: 1
   percent: 0
 ---
 
@@ -30,8 +30,8 @@ See: .planning/PROJECT.md (updated 2026-12-02)
 ## Current Position
 
 Phase: 37 (Baseline and pre-registration) — EXECUTING
-Plan: 1 of 10
-Status: Executing Phase 37
+Plan: 2 of 10
+Status: Ready to execute
 Last activity: 2026-12-02 — Phase 37 execution started
 
 Progress: [░░░░░░░░░░] 0% (0 of 8 phases)
@@ -82,6 +82,7 @@ Progress: [░░░░░░░░░░] 0% (0 of 8 phases)
 | Phase 35 P06 | 42min | 3 tasks | 9 files |
 | Phase 35 P07 | 80min | 3 tasks | 10 files |
 | Phase 35 P08 | 70min | 4 tasks | 11 files |
+| Phase 37 P01 | 55 min | 2 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -142,6 +143,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 35]: 35-08: each flock holder unlocks before it closes the handle (header::Flock); a child process that another thread spawns keeps a copy of the handle until its exec ends, and a close alone left the lock to it (the ctl_spool_tests flake)
 - [Phase 35]: 35-08: the GC matrix keeps the 10 s per-command bound; commands take 0.2 to 0.8 s on an idle host
 - v2.5 (owner decisions at definition, in .planning/REQUIREMENTS.md): the write log stays a local journal on each host (D1/D2); the S3 backend is a reference implementation on `aws-sdk-s3` in an optional crate, tested against an S3 emulator (D4); draft score weights bench 35%, crash 20%, NVMe 2.0 fit 20%, backend fit 15%, code impact 10%, frozen in Phase 37 (D7); the lab is `labs/storage-lab/` and winning traits are rewritten in the product (D12); NVMe 2.0 backend code is postponed. Track: 37 baseline and rule, 38 lab and suite, 39 three prototypes, 40 score and ADR, 41 chunk store onto the traits, 42 log, head, FORMAT and lock, 43 S3 backend (after 41, may run beside 42), 44 cleanup and docs.
+- [Phase 37]: 37-01: tolerance limit is the literal D11 rule (base, or 2 x N when N is larger); the max(base, 2N) variant is an owner item at the freeze
+- [Phase 37]: 37-01: census first_start uses all rows (warm-ups and failed attempts too); compare needs both cache classes complete
 
 ### Pending Todos
 
@@ -207,8 +210,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T00:40:00.000Z
-Stopped at: Roadmap for v2.5 written; Phase 37 not planned yet
+Last session: 2026-12-03T03:19:01.473Z
+Stopped at: Completed 37-01-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

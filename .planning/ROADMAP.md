@@ -252,11 +252,11 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
   3. A pre-registration document is committed and dated before the first prototype measurement (the git history shows the order). It holds the criteria, the weights, the hard gates, the workloads, the run counts, the noise rule, the "no bench loss" tolerance rule, the tie-break, and a decision for each of D3, D5, D6 and D8-D11
   4. After the freeze, a change to the pre-registration is a dated amendment that names its reason; no earlier text is rewritten
 
-**Plans**: 10 plans
+**Plans**: 1/10 plans executed
 
 Plans:
 **Wave 1**
-- [ ] 37-01-PLAN.md — the tolerance rule as code (tolerance.py, self-test) and the phase check script with negative fixtures; C0 record
+- [x] 37-01-PLAN.md — the tolerance rule as code (tolerance.py, self-test) and the phase check script with negative fixtures; C0 record
 - [ ] 37-02-PLAN.md — scripts/storage-inventory.sh and the committed generated listing (std::fs sites, MemIo switches, D8 cross-check)
 
 **Wave 2** *(blocked on Wave 1 completion)*
@@ -387,7 +387,7 @@ Plans:
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 37. Baseline and pre-registration | 0/TBD | Not started | - |
+| 37. Baseline and pre-registration | 1/10 | In Progress | - |
 | 38. Lab, mocks and conformance suite | 0/TBD | Not started | - |
 | 39. Three prototypes | 0/TBD | Not started | - |
 | 40. Bench, score and ADR | 0/TBD | Not started | - |
