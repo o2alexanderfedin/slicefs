@@ -1125,6 +1125,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lab-matrix"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "lab-conformance",
+ "lab-devices",
+ "lab-facade",
+ "lab-local-world",
+ "lab-proto-a",
+ "lab-proto-b",
+ "lab-proto-c",
+ "lab-s3-world",
+ "lab-world",
+ "tempfile",
+]
+
+[[package]]
 name = "lab-proto-a"
 version = "0.0.0"
 dependencies = [
