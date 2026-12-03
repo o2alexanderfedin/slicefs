@@ -44,6 +44,10 @@ passes! {
     list_pages
     batch_equivalence
     fencing
+    old_writer
+    two_openers
+    calls_at_once
+    stale_reads
 }
 
 /// The properties whose rule does not name a local file system. They need
@@ -56,6 +60,11 @@ const ELSEWHERE: &[&str] = &[
     "offload_equivalence",
     "offload_refusal",
     "abandoned_uploads",
+    "two_hosts",
+    "killed_process",
+    "failed_sync",
+    "damaged_store",
+    "conditional_faults",
 ];
 
 #[test]
@@ -71,6 +80,11 @@ fn every_property_is_in_one_list() {
     assert_eq!(names(&elsewhere), ELSEWHERE);
 }
 
+/// Two of them need no fault, so their cases run on a directory too and can
+/// pass. Their rule does not name a local file system, so a pass here does not
+/// count.
+const RUNS_ALL_THE_SAME: &[&str] = &["two_hosts", "killed_process"];
+
 /// What they say when they run here all the same.
 #[test]
 fn a_property_of_another_backend_is_never_a_pass() {
@@ -78,7 +92,9 @@ fn a_property_of_another_backend_is_never_a_pass() {
     for name in ELSEWHERE {
         let got = (property(name).run)(&lab, CrashModel::DirtyWindow);
         println!("{name} LocalFs {got:?}");
-        assert_ne!(got, Outcome::Pass, "{name}");
+        if !RUNS_ALL_THE_SAME.contains(name) {
+            assert_ne!(got, Outcome::Pass, "{name}");
+        }
     }
 }
 
