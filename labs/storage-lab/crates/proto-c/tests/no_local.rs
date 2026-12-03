@@ -87,6 +87,12 @@ fn run(lab: &Lab, backend: Backend) {
             let got = (p.run)(lab, model);
             let took = start.elapsed().as_secs_f32();
             println!("{} {backend:?} {model:?} {got:?} ({took:.1} s)", p.name);
+            // A crash between two calls leaves no upload of this design. Only
+            // the fault world crashes inside a call. This is no pass.
+            let no_crash = backend == Backend::S3 && p.name == "abandoned_uploads";
+            if no_crash && matches!(got, Outcome::NotRun(_)) {
+                continue;
+            }
             if got != Outcome::Pass {
                 bad.push((p.name, model, got));
             }

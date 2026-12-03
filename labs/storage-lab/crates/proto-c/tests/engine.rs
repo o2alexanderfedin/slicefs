@@ -520,6 +520,27 @@ fn a_reader_whose_reload_fails_still_finds_its_objects() {
     });
 }
 
+/// An older Writer does not know the objects of a newer one. "Does not exist"
+/// would be wrong, so it gives CasConflict.
+#[test]
+fn a_miss_of_an_older_writer_is_a_conflict() {
+    let w = world(CrashModel::AckDurable);
+    let old = writer(&w, small());
+    let new = writer(&w, small());
+    let ids = put(&*new, &objects(1, 3, 100));
+    let v = new.head().unwrap().map(|(_, v)| v);
+    new.commit(v.as_ref(), &head(1)).expect("commit");
+    let kinds = [
+        old.get(&ids, Exec::Host, &mut |_, _| Ok(())).err(),
+        old.exists(&ids, Exec::Host, &mut Vec::new()).err(),
+        old.verify(&ids, Exec::Host, &mut Vec::new()).err(),
+        old.open_reader(&ids[0]).err(),
+    ];
+    for e in kinds {
+        assert_eq!(e.expect("an error").kind, ErrorKind::CasConflict);
+    }
+}
+
 /// A pack that is lost does not stop a GC, and a wrong table does not stop
 /// an open. A GC with a whole live set removes the wrong pack.
 #[test]

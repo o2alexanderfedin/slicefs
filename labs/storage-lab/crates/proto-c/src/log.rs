@@ -456,6 +456,36 @@ mod tests {
         assert!(left(&head).is_empty());
     }
 
+    /// An opener that comes late to the log drops no frame that the newer
+    /// Writer needs.
+    #[test]
+    fn a_slow_opener_drops_nothing() {
+        use lab_facade::{CrashModel, World, WorldSpec};
+        let spec = WorldSpec {
+            model: CrashModel::AckDurable,
+            payload_on_disk: false,
+            seed: 1,
+        };
+        let world: Arc<dyn World> = lab_world::FaultWorld::new(spec, None, None);
+        let low = Arc::new(crate::lower::Spaces::new(&world).unwrap());
+        let epoch = || root::take_epoch(&*low).unwrap();
+        let open = |head: &HeadValue| Log::open(low.clone(), low.clone(), head);
+        open(&epoch()).unwrap().append(b"old").unwrap();
+        let (slow, fast) = (epoch(), epoch());
+        let log = open(&fast).unwrap();
+        log.append(b"new").unwrap();
+        let e = open(&slow).err().expect("the slow opener is too late");
+        assert_eq!(e.kind, ErrorKind::CasConflict);
+        let mut out = Vec::new();
+        replay(&*low, &fast, &mut |_, r| {
+            out.push(r.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out, [b"old", b"new"]);
+        log.append(b"more").unwrap();
+    }
+
     #[test]
     fn a_cut_frame_is_no_frame_and_a_wrong_one_is_corrupt() {
         for rec in [&b""[..], b"a", b"a longer record"] {
