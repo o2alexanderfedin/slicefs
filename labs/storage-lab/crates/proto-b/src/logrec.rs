@@ -1,5 +1,6 @@
 //! The form of a log record: the length of the data, the epoch, the kind, the
-//! name of the log, a hash of the data, a hash of all these, then the data.
+//! name of the log, what a barrier saved, a hash of the data, a hash of all
+//! these, then the data.
 //!
 //! A crash can leave a first part of the last record. Then the record is
 //! shorter than its head says, or shorter than a head. That is certain,
@@ -18,7 +19,7 @@ use lab_facade::{ErrorKind, Result, StoreError};
 
 const HASH: usize = 16;
 /// The bytes of the head that its hash covers.
-const COVERED: usize = 9 + 16 + HASH;
+const COVERED: usize = 9 + 16 + 8 + HASH;
 const HEAD: usize = COVERED + HASH;
 
 /// The kind of a record.
@@ -39,6 +40,9 @@ pub struct Rec<'a> {
     pub kind: Kind,
     /// The name of the log.
     pub log: [u8; 16],
+    /// A range of packs of this epoch that a barrier saved before. So a
+    /// shorter one is damaged, also when no head says so yet.
+    pub synced: (u32, u32),
     pub data: &'a [u8],
 }
 
@@ -62,6 +66,8 @@ pub fn encode(r: &Rec<'_>) -> Result<Vec<u8>> {
     b.extend((r.epoch as u32).to_le_bytes());
     b.push(r.kind as u8);
     b.extend(r.log);
+    b.extend(r.synced.0.to_le_bytes());
+    b.extend(r.synced.1.to_le_bytes());
     b.extend(sum(r.data));
     b.extend(sum(&b));
     b.extend(r.data);
@@ -96,6 +102,7 @@ pub fn decode(rec: &[u8]) -> Result<Option<Rec<'_>>> {
             _ => return Err(corrupt()),
         },
         log: std::array::from_fn(|k| head[9 + k]),
+        synced: (n(25), n(29)),
         data,
     }))
 }
@@ -132,6 +139,7 @@ mod tests {
             epoch,
             kind,
             log: [7; 16],
+            synced: (2, 9),
             data,
         }
     }
@@ -142,7 +150,7 @@ mod tests {
             let r = encode(&rec(3, Kind::Copy, data)).unwrap();
             let d = decode(&r).unwrap().unwrap();
             assert_eq!((d.epoch, d.kind, d.data), (3, Kind::Copy, data));
-            assert_eq!(d.log, [7; 16]);
+            assert_eq!((d.log, d.synced), ([7; 16], (2, 9)));
             for cut in 0..r.len() {
                 assert!(decode(&r[..cut]).unwrap().is_none());
             }

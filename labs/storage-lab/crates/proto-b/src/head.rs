@@ -248,7 +248,7 @@ impl HeadValue {
 
     /// The packs of this epoch in the range are synced.
     pub fn mark(&mut self, epoch: u32, (from, to): (u32, u32)) {
-        if epoch < self.floor {
+        if epoch < self.floor || from >= to {
             return;
         }
         let at = match self.marks.binary_search_by_key(&epoch, |m| m.epoch) {

@@ -344,6 +344,8 @@ pub struct Store {
     pub gate: Gate,
     /// A sync failed, so what it did not save is lost for good.
     broken: AtomicBool,
+    /// The last range of packs that a barrier of this session saved.
+    saved: Mutex<(u32, u32)>,
     /// The sync that failed was one of another session.
     lost_by_other: AtomicBool,
     /// The notes of failed syncs at the open.
@@ -407,6 +409,7 @@ impl Store {
             doomed: Mutex::default(),
             gate: Gate::default(),
             broken: AtomicBool::new(false),
+            saved: Mutex::default(),
             lost_by_other: AtomicBool::new(false),
             losses: None,
             saving: Mutex::default(),
@@ -435,7 +438,7 @@ impl Store {
         let mut value = self.head.get_mut().unwrap().value.clone();
         *self.doomed.get_mut().unwrap() = value.doomed.clone();
         self.s.scratch.start(self.epoch)?;
-        let moved = self.start_log(&value)?;
+        let moved = self.start_log(&mut value)?;
         self.s.blobs.abort_older(self.epoch, &|_| true)?;
         let cut = self.load(&self.core, &value, false)?;
         if moved.is_some() || !cut.is_empty() {
@@ -957,6 +960,7 @@ impl Store {
             epoch: self.epoch.0,
             kind,
             log: self.log_id,
+            synced: *self.saved.lock().unwrap(),
             data,
         })?;
         self.s.log.append(self.epoch, &bytes)
@@ -966,7 +970,8 @@ impl Store {
     /// does not count. The records that no head covers are written again and
     /// synced. Gives the position of the fence when there are such records:
     /// the head must name it.
-    fn start_log(&mut self, v: &HeadValue) -> Result<Option<u64>> {
+    fn start_log(&mut self, value: &mut HeadValue) -> Result<Option<u64>> {
+        let v = &value.clone();
         // An older writer can have named the log by now.
         let end = self.log_name()?;
         let from = v.log(&self.log_id).from;
@@ -983,9 +988,11 @@ impl Store {
             if l.0 >= fence {
                 return Ok(false);
             }
-            if let Some(r) = logrec::decode(rec)?
-                && filter.counts(v, l.0, &r)
-            {
+            let Some(r) = logrec::decode(rec)? else {
+                return Ok(true);
+            };
+            value.mark(r.epoch as u32, r.synced);
+            if filter.counts(v, l.0, &r) {
                 end = self.add_record(Kind::Copy, r.data)?.0 + 1;
                 any = true;
             }
@@ -1298,6 +1305,9 @@ impl Store {
         if *changed {
             self.blob_barrier()?;
             *changed = false;
+        }
+        if let Some(last) = synced.own.last() {
+            *self.saved.lock().unwrap() = *last;
         }
         Ok(synced)
     }
