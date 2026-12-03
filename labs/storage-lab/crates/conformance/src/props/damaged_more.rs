@@ -31,8 +31,11 @@ pub(crate) fn add(lab: &Lab, model: CrashModel, cases: &mut Cases) {
     cases.add("heals", heals(lab, model));
 }
 
+/// Values by their space and name.
+type Values = Vec<(Space, String)>;
+
 /// The values that can be damaged. A few of many are enough.
-fn places(world: &dyn World, most: usize) -> Check<Vec<(Space, String)>> {
+fn places(world: &dyn World, most: usize) -> Check<Values> {
     let f = world.faults().ok_or("no faults")?;
     let mut out = Vec::new();
     for space in [Space::Blob, Space::Local, Space::Ref] {
@@ -129,17 +132,26 @@ fn left(lab: &Lab, model: CrashModel, how: Left, at: usize) -> Check<Option<Stor
                 return Ok(None);
             };
             let f = faults(&world)?;
-            let rule = FaultRule {
-                space,
-                op,
-                fault: Fault::Transient,
-                skip: 0,
-                times: 1,
-            };
-            if f.inject(rule).is_err() || stream(&*s).is_ok() {
+            // One error, or so many that a design that tries again ends too.
+            let mut failed = false;
+            for (n, times) in [(4, 1), (5, 1000)] {
+                let rule = FaultRule {
+                    space,
+                    op,
+                    fault: Fault::Transient,
+                    skip: 0,
+                    times,
+                };
+                if failed || f.inject(rule).is_err() {
+                    break;
+                }
+                let mut source = SeededSource::new(n, STREAM);
+                failed = s.write_stream(&mut source).is_err();
+                f.clear();
+            }
+            if !failed {
                 return Ok(None);
             }
-            f.clear();
             put(&*s, &set)?;
             next_head(&*s, 1)?;
         }
@@ -383,7 +395,7 @@ fn same_size(n: usize) -> Vec<u8> {
 }
 
 /// A store with synced records that no head covers, and what can be damaged.
-fn recorded(lab: &Lab, model: CrashModel) -> Check<(Arc<dyn World>, Vec<(Space, String)>)> {
+fn recorded(lab: &Lab, model: CrashModel) -> Check<(Arc<dyn World>, Values)> {
     let world = lab.new_world(model);
     let s = writer(lab, &world)?;
     next_head(&*s, 1)?;

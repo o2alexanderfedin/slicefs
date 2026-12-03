@@ -1,14 +1,16 @@
 //! More cases of `failed_sync`. The top of that file says what they are.
 
 use super::common::{
-    Cases, Check, Say, all_there, feed, gc, get, head, head_number, ids, next_head, objects, put,
-    record, replay, restart, weakness, writer,
+    Cases, Check, Failures, Say, all_there, feed, gc, get, head, head_number, ids, next_head,
+    objects, put, record, replay, restart, weakness, writer,
 };
 use super::failed_sync::{Done, LEN, N, PROPERTY, script, sets};
 use super::workload::{Target, faults, targets_of};
 use crate::Lab;
 use crate::gate::{Beside, OTHER, View, beside, stops};
-use lab_facade::{CrashModel, Exec, Fault, GcTicket, OpenMode, Result, Session, Space, Version, World};
+use lab_facade::{
+    CrashModel, Exec, Fault, GcTicket, OpenMode, Result, Session, Space, Version, World,
+};
 use std::sync::Arc;
 
 pub(crate) fn add(lab: &Lab, model: CrashModel, cases: &mut Cases) -> Check {
@@ -26,7 +28,16 @@ pub(crate) fn add(lab: &Lab, model: CrashModel, cases: &mut Cases) -> Check {
     drop(s);
     let reads = targets_of(f, Fault::CorruptRead);
     let mut writes = targets_of(f, Fault::Transient);
-    let no_change = ["get", "get_range", "read_at", "read", "len", "list", "head", "uploads"];
+    let no_change = [
+        "get",
+        "get_range",
+        "read_at",
+        "read",
+        "len",
+        "list",
+        "head",
+        "uploads",
+    ];
     writes.retain(|t| !no_change.contains(&t.op) && !t.op.starts_with("sync"));
     for then in [
         Then::ReadAndCommit,
@@ -44,6 +55,10 @@ pub(crate) fn add(lab: &Lab, model: CrashModel, cases: &mut Cases) -> Check {
         let r = old_session(lab, model, call, &syncs);
         cases.add_some(&format!("old session, its {call:?} fails"), r);
         for (at, name) in [(Stops::InOpen, "an open"), (Stops::InSync, "a sync")] {
+            // The sync of a barrier is the first one of a commit.
+            if (at, call) == (Stops::InOpen, Call::Barrier) {
+                continue;
+            }
             let r = both_stop(lab, model, call, at, &syncs);
             cases.add_some(&format!("beside {name}, {call:?} fails"), r);
         }
@@ -302,13 +317,7 @@ fn gc_killed(lab: &Lab, model: CrashModel, syncs: &[Target]) -> Check<Option<boo
             gc(&*s, &ids(&live))?;
             return Ok(Some(view.calls().len()));
         };
-        let _ = beside(
-            &view,
-            at,
-            OTHER,
-            || gc(&*s, &ids(&live)),
-            || view.end(),
-        );
+        let _ = beside(&view, at, OTHER, || gc(&*s, &ids(&live)), || view.end());
         drop(s);
         write_back(&*world)?;
         let s = restart(lab, &world)?;
@@ -443,6 +452,8 @@ impl Old {
             put(&*s, &dead[i..=i])?;
         }
         let version = s.commit(None, &head(1)).say("commit")?;
+        s.log_append(&record(0)).say("log_append")?;
+        s.fsync().say("fsync")?;
         let ticket = s.gc_begin().say("gc_begin")?;
         feed(&*s, ticket, &ids(&live)).say("gc_feed")?;
         // Something for each sync to save.
@@ -467,27 +478,25 @@ impl Old {
         }
     }
 
-    /// The calls of a run with no fault.
-    fn calls(lab: &Lab, model: CrashModel, call: Call) -> Check<Vec<&'static str>> {
+    /// Where the old call stops, and the sync that fails then: before the call
+    /// each one, and at some of its syncs that one.
+    fn stops(lab: &Lab, model: CrashModel, call: Call, syncs: &[Target]) -> Check<Vec<At>> {
         let old = Old::new(lab, model)?;
         old.view.watch(None);
         old.call(call).say("the call")?;
-        Ok(old.view.calls().iter().map(|(_, op)| *op).collect())
-    }
-
-    /// Where the old call stops: before it, and at some of its syncs.
-    fn stops(lab: &Lab, model: CrashModel, call: Call) -> Check<Vec<u64>> {
-        let calls = Old::calls(lab, model, call)?;
-        let is_sync = |op: &&str| op.starts_with("sync");
-        let syncs = calls.iter().filter(|op| is_sync(op)).count();
-        let mut at = vec![0];
-        let all = calls.iter().enumerate().filter(|(_, op)| is_sync(op));
-        let all: Vec<u64> = all.map(|(n, _)| n as u64).collect();
-        at.extend(stops(syncs, 3).into_iter().map(|n| all[n as usize]));
-        at.dedup();
+        let calls = old.view.calls();
+        let of = |n: usize| syncs.iter().find(|t| (t.space, t.op) == calls[n]);
+        let all: Vec<At> = (0..calls.len())
+            .filter_map(|n| Some((n as u64, *of(n)?)))
+            .collect();
+        let mut at: Vec<At> = syncs.iter().map(|t| (0, *t)).collect();
+        at.extend(stops(all.len(), 3).into_iter().map(|n| all[n as usize]));
         Ok(at)
     }
 }
+
+/// A call of the old session, and the sync that fails.
+type At = (u64, Target);
 
 /// What the new writer gets an Ok for.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -564,11 +573,32 @@ fn kept(
     }
     all_there(&*s, &old.live, "live, after the crash")?;
     if ok && what != Promise::Fsync {
-        all_there(&*s, &new, &format!("lost after the {what:?} of the new writer"))?;
+        all_there(
+            &*s,
+            &new,
+            &format!("lost after the {what:?} of the new writer"),
+        )?;
     }
     if ok && what == Promise::Fsync && now != 5 && !replay(&*s)?.contains(&record(5)) {
         return Err("a record is lost after the fsync of the new writer".into());
     }
+    let record = match now {
+        1 if !replay(&*s)?.contains(&record(0)) => {
+            Err("a record of the old session is lost, its fsync gave Ok".to_string())
+        }
+        _ => Ok(()),
+    };
+    let last = last_writer(lab, old, s, ok && what != Promise::Fsync);
+    match (record, last) {
+        (Err(a), Err(b)) => Err(format!("{a} // {b}")),
+        (a, b) => a.and(b),
+    }
+}
+
+/// One more writer opens, commits and ends. `kept`: the objects of the new
+/// writer must stay.
+fn last_writer(lab: &Lab, old: &Old, s: Arc<dyn Session>, kept: bool) -> Check {
+    let new = objects(5, N, LEN);
     // Another writer, whose objects must not be taken for others.
     // They are few, so that nothing that the new writer stored looks like it.
     let last = objects(6, 2, LEN / 4);
@@ -582,7 +612,7 @@ fn kept(
         return Err("the last head is lost".into());
     }
     all_there(&*s, &last, "committed by the last writer")?;
-    if ok && what != Promise::Fsync {
+    if kept {
         all_there(&*s, &new, "the new writer, after the last one")?;
     }
     all_there(&*s, &old.live, "live, at the end")
@@ -592,12 +622,7 @@ const PROMISES: [Promise; 3] = [Promise::Fsync, Promise::Barrier, Promise::Commi
 
 /// The old call stops. A new writer opens and writes. Then the old call goes
 /// on, and its next sync fails. It ends before the new writer syncs.
-fn old_session(
-    lab: &Lab,
-    model: CrashModel,
-    call: Call,
-    syncs: &[Target],
-) -> Check<Option<bool>> {
+fn old_session(lab: &Lab, model: CrashModel, call: Call, syncs: &[Target]) -> Check<Option<bool>> {
     let one = |sync: Target, at: u64, what: Promise| -> Check<bool> {
         let old = Old::new(lab, model)?;
         let f = faults(&old.world)?;
@@ -625,24 +650,22 @@ fn old_session(
     let mut ran = false;
     let mut bad = Vec::new();
     let mut counts = Vec::new();
-    for sync in syncs {
-        for at in Old::stops(lab, model, call)? {
-            for what in PROMISES {
-                match one(*sync, at, what) {
-                    Ok(r) => ran |= r,
-                    Err(e) => bad.push(format!(
-                        "{:?} {} of the old session, stopped at call {at}: {e}",
-                        sync.space, sync.op
-                    )),
-                }
-                counts.push(at);
+    for (at, sync) in Old::stops(lab, model, call, syncs)? {
+        for what in PROMISES {
+            match one(sync, at, what) {
+                Ok(r) => ran |= r,
+                Err(e) => bad.push(format!(
+                    "{:?} {} of the old session, stopped at call {at}: {e}",
+                    sync.space, sync.op
+                )),
             }
         }
+        counts.push(at);
     }
     match bad.first() {
         Some(e) => Err(format!("{e} (and {} more)", bad.len() - 1)),
         // A call with no space call at all needs no sync.
-        None => Ok((ran || counts.len() > 3).then_some(true)),
+        None => Ok((ran || !counts.is_empty()).then_some(true)),
     }
 }
 
@@ -668,12 +691,7 @@ fn begin(lab: &Lab, view: &Arc<View>, at: Stops) -> Check<Option<Arc<dyn Session
 type New = (Arc<dyn Session>, Option<Result<()>>);
 
 /// The call that stops.
-fn act(
-    lab: &Lab,
-    view: &Arc<View>,
-    s: Option<Arc<dyn Session>>,
-    what: Promise,
-) -> Result<New> {
+fn act(lab: &Lab, view: &Arc<View>, s: Option<Arc<dyn Session>>, what: Promise) -> Result<New> {
     Ok(match s {
         None => (lab.candidate.open(&view.world(), OpenMode::Writer)?, None),
         Some(s) => {
@@ -762,9 +780,13 @@ fn both_stop(
     syncs: &[Target],
 ) -> Check<Option<bool>> {
     let mut ran = false;
-    let mut bad = Vec::new();
-    let old_at = Old::stops(lab, model, call)?;
-    for what in [Promise::Barrier, Promise::Commit] {
+    let mut bad = Failures::default();
+    let old_at = Old::stops(lab, model, call, syncs)?;
+    let promises: &[Promise] = match call {
+        Call::Fsync => &[Promise::Fsync],
+        _ => &[Promise::Barrier, Promise::Commit],
+    };
+    for what in promises.iter().copied() {
         let count = {
             let old = Old::new(lab, model)?;
             let view = View::of(&old.world);
@@ -773,25 +795,26 @@ fn both_stop(
             let _ = act(lab, &view, s, what);
             view.calls().len()
         };
-        let most = if call == Call::Commit { 24 } else { 6 };
+        let most = match call {
+            Call::Commit | Call::Fsync => 32,
+            _ => 8,
+        };
         for new_at in stops(count, most) {
-            for old_at in &old_at {
-                for target in syncs {
-                    let old = (call, *old_at);
-                    match both_stop_once(lab, model, old, (at, new_at), *target, what) {
-                        Ok(r) => ran |= r,
-                        Err(e) => bad.push(format!(
-                            "{:?} {} of the old session, stopped at call {old_at}, the new one at call {new_at} of {count}: {e}",
+            for (old_at, target) in &old_at {
+                let old = (call, *old_at);
+                match both_stop_once(lab, model, old, (at, new_at), *target, what) {
+                    Ok(r) => ran |= r,
+                    Err(e) => {
+                        let run = format!(
+                            "{:?} {} of the old session, stopped at call {old_at}, the new one at call {new_at} of {count}",
                             target.space, target.op
-                        )),
+                        );
+                        bad.add(&run, e);
                     }
                 }
             }
         }
     }
-    match bad.first() {
-        Some(e) => Err(format!("{e} (and {} more)", bad.len() - 1)),
-        // A design can refuse the sync, or the open, each time.
-        None => Ok(ran.then_some(true)),
-    }
+    // A design can refuse the sync, or the open, each time.
+    bad.done(ran.then_some(true))
 }

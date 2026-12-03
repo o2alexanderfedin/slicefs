@@ -35,6 +35,8 @@ struct State {
     thread: Option<ThreadId>,
     /// It stops at this call.
     at: u64,
+    /// Or at its first call with one of these names.
+    ops: &'static [&'static str],
     /// Its calls.
     calls: Vec<(Space, &'static str)>,
     stopped: bool,
@@ -80,9 +82,18 @@ impl View {
         let mut s = self.lock();
         s.thread = Some(std::thread::current().id());
         s.at = at.unwrap_or(u64::MAX);
+        s.ops = &[];
         s.calls.clear();
         s.stopped = false;
         s.released = false;
+    }
+
+    /// The same, and it stops at its first call with one of these names.
+    ///
+    /// A view of a view watches another thread, or stops the same one again.
+    pub fn watch_ops(&self, ops: &'static [&'static str]) {
+        self.watch(None);
+        self.lock().ops = ops;
     }
 
     /// The calls of the watched thread so far.
@@ -135,7 +146,8 @@ impl View {
         }
         let n = s.calls.len() as u64;
         s.calls.push((space, op));
-        if n != s.at || s.released {
+        let here = n == s.at || s.ops.contains(&op);
+        if !here || s.released || s.stopped {
             return Ok(());
         }
         s.stopped = true;
@@ -421,6 +433,32 @@ mod tests {
         assert_eq!(other.faults().unwrap().names(Space::Log).len(), 1);
         let (_, _, how) = beside(&view, 5, OTHER, || put(&*view, "d"), || ());
         assert_eq!(how, Beside::NotStopped);
+    }
+
+    #[test]
+    fn a_view_of_a_view_stops_another_thread_at_a_name() {
+        let w = world();
+        let first = View::of(&w);
+        let second = View::of(&first.world());
+        std::thread::scope(|sc| {
+            let a = sc.spawn(|| {
+                first.watch(Some(0));
+                put(&*second, "a")
+            });
+            assert!(first.wait(&|| a.is_finished()));
+            let b = sc.spawn(|| {
+                second.watch_ops(&["delete"]);
+                put(&*second, "b").unwrap();
+                BlobSpace::delete(&*second, &["b"])
+            });
+            assert!(second.wait(&|| b.is_finished()));
+            assert_eq!(w.faults().unwrap().names(Space::Blob), ["b"]);
+            first.release();
+            second.release();
+            a.join().unwrap().unwrap();
+            b.join().unwrap().unwrap();
+        });
+        assert_eq!(w.faults().unwrap().names(Space::Blob), ["a"]);
     }
 
     #[test]

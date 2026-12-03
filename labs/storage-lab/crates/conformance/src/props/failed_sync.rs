@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 pub(crate) const PROPERTY: Property = Property {
     name: "failed_sync",
-    rule: "After a failed sync with no crash, a new session and a thread beside it count no lost byte as saved: what they get an Ok for survives a crash",
+    rule: "After a failed sync with no crash, also one of an older session, a new session and a thread beside it count no lost byte as saved: what they get an Ok for survives a crash",
     backends: &[Backend::FaultWorld],
     models: BOTH,
     run,

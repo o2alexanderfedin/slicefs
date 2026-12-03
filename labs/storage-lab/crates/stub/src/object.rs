@@ -151,6 +151,9 @@ impl StubSession {
                 }
             }
         }
+        if self.bug == StubBug::StreamOwnsObjects && self.streams.try_write().is_err() {
+            self.buggy.known.lock().unwrap().insert(*id);
+        }
         self.note_change(Space::Blob);
         replace(&self.blobs(), &name, &bytes()?, PutCond::Always)?;
         if self.bug == StubBug::LocalListIsAll {
@@ -341,7 +344,10 @@ impl StubSession {
                 return Ok(Bytes::Good(data));
             }
             last = data;
-            if self.bug == StubBug::WrongReadIsSkipped {
+            if matches!(
+                self.bug,
+                StubBug::WrongReadIsSkipped | StubBug::WrongReadIsKept
+            ) {
                 break;
             }
         }
@@ -354,18 +360,30 @@ impl StubSession {
         let _ = self.blobs().put(&name, b"lost", PutCond::Always);
     }
 
-    /// The notes that syncs failed.
+    /// The notes that syncs failed. When the list does not work, the names are
+    /// tried, so that a commit whose head is there can end.
     pub(crate) fn lost_notes(&self) -> Result<Vec<String>> {
-        let page = self.blobs().list(LOST, None, MAX_ITEMS)?;
-        Ok(page.items.into_iter().map(|(name, _)| name).collect())
+        match self.blobs().list(LOST, None, MAX_ITEMS) {
+            Ok(page) => Ok(page.items.into_iter().map(|(name, _)| name).collect()),
+            Err(_) => {
+                let mut found = Vec::new();
+                for epoch in 0..=self.epoch.0 {
+                    let name = format!("{LOST}{epoch}");
+                    if self.blobs().head(&name)?.is_some() {
+                        found.push(name);
+                    }
+                }
+                Ok(found)
+            }
+        }
     }
 
     /// The open of a Writer after a failed sync with no crash: a later sync
-    /// saves only what is written again.
-    pub(crate) fn write_lost_again(&self) -> Result<()> {
+    /// saves only what is written again. True: there was one.
+    pub(crate) fn write_lost_again(&self) -> Result<bool> {
         let notes = self.lost_notes()?;
         if self.bug == StubBug::TrustsLostBytes || notes.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut after: Option<Vec<u8>> = None;
         loop {
@@ -377,6 +395,9 @@ impl StubSession {
                         replace(&self.blobs(), name, &data, PutCond::Always)?;
                     }
                     Bytes::Wrong(_) if self.bug == StubBug::WrongReadIsSkipped => {}
+                    Bytes::Wrong(data) if self.bug == StubBug::WrongReadIsKept => {
+                        replace(&self.blobs(), name, &data, PutCond::Always)?;
+                    }
                     // It can be good later, and then it would count as saved.
                     Bytes::Wrong(_) => return err(ErrorKind::Corrupt, "stub.open"),
                 }
@@ -388,7 +409,8 @@ impl StubSession {
         }
         self.blobs().sync()?;
         let names: Vec<&str> = notes.iter().map(String::as_str).collect();
-        self.blobs().delete(&names)
+        self.blobs().delete(&names)?;
+        Ok(true)
     }
 
     /// Serializes the syncs of a session and stops them after a failed one.
@@ -414,7 +436,7 @@ impl StubSession {
                 Err(e)
             }
             // A sync of another session can have lost what this one wrote.
-            Ok(()) if self.bug != StubBug::ForgetsOtherSyncs && !self.lost_notes()?.is_empty() => {
+            Ok(()) if !self.forgets_notes() && !self.lost_notes()?.is_empty() => {
                 self.broken.store(true, Ordering::SeqCst);
                 self.note_lost();
                 Err(StoreError::with(

@@ -33,7 +33,7 @@ use std::time::Duration;
 
 pub(crate) const PROPERTY: Property = Property {
     name: "stale_reads",
-    rule: "A Reader, and an older writer, never say that a live object does not exist or is damaged, also beside a GC that moves it and after a newer commit",
+    rule: "A Reader, and an older writer, never say that a live object does not exist or is damaged, also beside a GC that moves it and after a newer commit, and a Reader replays no part of the records for all of them",
     backends: &[Backend::FaultWorld, Backend::LocalFs, Backend::S3],
     models: BOTH,
     run,
@@ -227,7 +227,10 @@ fn run(lab: &Lab, model: CrashModel) -> Outcome {
         );
     }
     for at in [false, true] {
-        cases.add(&format!("stream, ends late {at}"), over_stream(lab, model, at));
+        cases.add(
+            &format!("stream, ends late {at}"),
+            over_stream(lab, model, at),
+        );
     }
     cases.outcome()
 }
@@ -260,7 +263,12 @@ fn listed(s: &dyn Session, objects: &[Vec<u8>], what: &str) -> Check {
 }
 
 /// Gives the calls when `at` is `None`.
-fn reader_stop(lab: &Lab, model: CrashModel, what: Stop, at: Option<u64>) -> Check<(Beside, usize)> {
+fn reader_stop(
+    lab: &Lab,
+    model: CrashModel,
+    what: Stop,
+    at: Option<u64>,
+) -> Check<(Beside, usize)> {
     let store = Store::new(lab, model)?;
     let view = View::of(&store.world);
     let world = view.world();

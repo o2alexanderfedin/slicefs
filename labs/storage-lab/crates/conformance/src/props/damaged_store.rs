@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 pub(crate) const PROPERTY: Property = Property {
     name: "damaged_store",
-    rule: "A committed blob, ref or local file that is shorter or has a wrong byte never makes a committed object or the head not exist; an open gives Corrupt or works",
+    rule: "A committed blob, ref or local file that is shorter or has a wrong byte never makes a committed object or the head not exist, or a synced record go, and a GC after it removes no live object; an open gives Corrupt or works",
     backends: &[Backend::FaultWorld],
     models: BOTH,
     run,
