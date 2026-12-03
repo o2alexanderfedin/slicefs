@@ -1,10 +1,10 @@
 //! After a crash at any step the head is the old one or the new one, and
 //! every object of it can be read.
 
+use super::common::{Check, Say, Script, get, outcome, writer};
 use crate::{Backend, Lab, Outcome, Property};
 use lab_facade::{
-    Candidate, CrashModel, Exec, HeadRecord, ObjId, OpenMode, Result, Rng, Session, StoreError,
-    Version, World, get_all, put_all,
+    CrashModel, Exec, HeadRecord, ObjId, Result, Rng, Session, Version, World, put_all,
 };
 use std::sync::Arc;
 
@@ -104,21 +104,10 @@ fn script(s: &dyn Session, wants: &[Want], calls: usize, done: &mut Done) -> Res
     Ok(())
 }
 
-fn text(what: &str, e: &StoreError) -> String {
-    format!("{what}: {e}")
-}
-
 /// Opens again and checks the head.
-fn check(
-    c: &dyn Candidate,
-    world: &Arc<dyn World>,
-    wants: &[Want],
-    done: &Done,
-) -> std::result::Result<(), String> {
-    let s = c
-        .open(world, OpenMode::Writer)
-        .map_err(|e| text("open after the crash", &e))?;
-    let head = s.head().map_err(|e| text("head after the crash", &e))?;
+fn check(lab: &Lab, world: &Arc<dyn World>, wants: &[Want], done: &Done) -> Check {
+    let s = writer(lab, world)?;
+    let head = s.head().say("head after the crash")?;
     let number = head.as_ref().map_or(0, |(h, _)| h.number as usize);
     if !(done.acked..=done.tried).contains(&number) {
         return Err(format!(
@@ -134,88 +123,23 @@ fn check(
         return Err(format!("head number {number} is not the one of its commit"));
     }
     let ids: Vec<ObjId> = want.objects.iter().map(|(id, _)| *id).collect();
-    let mut seen = vec![false; ids.len()];
-    let mut bad = None;
-    get_all(&*s, &ids, Exec::Auto, &mut |i, d| {
-        seen[i] = true;
-        if d != Some(want.objects[i].1.as_slice()) {
-            let what = if d.is_some() { "wrong" } else { "missing" };
-            bad.get_or_insert(format!("head {number}: object {i} is {what}"));
-        }
-        Ok(())
-    })
-    .map_err(|e| text("get after the crash", &e))?;
-    if let Some(bad) = bad {
-        return Err(bad);
-    }
-    match seen.iter().position(|s| !s) {
-        Some(i) => Err(format!("head {number}: get gave nothing for object {i}")),
-        None => Ok(()),
-    }
-}
-
-/// Runs the script on a new world with a crash at step `step`, or after
-/// `calls` calls, and checks. Gives the steps before the crash.
-fn one(
-    lab: &Lab,
-    model: CrashModel,
-    wants: &[Want],
-    step: Option<u64>,
-    calls: usize,
-) -> std::result::Result<u64, String> {
-    let world = (lab.world)(model);
-    if let (Some(f), Some(_)) = (world.faults(), step) {
-        f.crash_at_step(step);
-    }
-    let mut done = Done::default();
-    let ran = lab
-        .candidate
-        .open(&world, OpenMode::Writer)
-        .and_then(|s| script(&*s, wants, calls, &mut done));
-    if let (Err(e), None) = (&ran, step) {
-        return Err(text("a run with no crash", e));
-    }
-    let steps = world.faults().map_or(0, |f| f.steps());
-    world.crash();
-    check(&*lab.candidate, &world, wants, &done)?;
-    Ok(steps)
-}
-
-fn run(lab: &Lab) -> Outcome {
-    match run_all(lab) {
-        Ok(()) => Outcome::Pass,
-        Err(why) => Outcome::Fail(why),
-    }
-}
-
-fn run_all(lab: &Lab) -> std::result::Result<(), String> {
-    let wants = wants();
-    let total = ROUNDS * CALLS;
-    for model in [CrashModel::DirtyWindow, CrashModel::AckDurable] {
-        let at = |what: String, why: String| format!("{model:?}, crash at {what}: {why}");
-        // Between the calls: every backend can do this.
-        let mut steps = 0;
-        for calls in 0..=total {
-            steps = one(lab, model, &wants, None, calls)
-                .map_err(|e| at(format!("the end of call {calls}"), e))?;
-        }
-        if (lab.world)(model).faults().is_none() {
-            // Real storage has one model and no steps.
-            return Ok(());
-        }
-        if steps < ROUNDS as u64 {
-            return Err(format!("{model:?}: the run had only {steps} steps"));
-        }
-        for n in 0..steps {
-            let got = one(lab, model, &wants, Some(n), total)
-                .map_err(|e| at(format!("step {n} of {steps}"), e))?;
-            if got != n {
-                return Err(at(
-                    format!("step {n} of {steps}"),
-                    format!("the crash did not come; {got} steps were done"),
-                ));
-            }
+    let got = get(&*s, &ids, Exec::Auto)?;
+    for (i, (got, (_, data))) in got.iter().zip(&want.objects).enumerate() {
+        if got.as_ref() != Some(data) {
+            let what = if got.is_some() { "wrong" } else { "missing" };
+            return Err(format!("head {number}: object {i} is {what}"));
         }
     }
     Ok(())
+}
+
+fn run(lab: &Lab, model: CrashModel) -> Outcome {
+    let wants = wants();
+    let script = Script {
+        calls: ROUNDS * CALLS,
+        between: true,
+        run: &|s, calls, done| script(s, &wants, calls, done),
+        check: &|world, done| check(lab, world, &wants, done),
+    };
+    outcome(script.crash_everywhere(lab, model))
 }

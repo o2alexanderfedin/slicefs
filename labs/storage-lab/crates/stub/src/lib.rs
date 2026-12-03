@@ -36,6 +36,24 @@ pub enum StubBug {
     None,
     /// `commit` publishes the head with no sync of the objects before it.
     HeadBeforeObjects,
+    /// `put` writes an object again that is there.
+    DoubleStore,
+    /// `fsync` does nothing.
+    FsyncDoesNothing,
+    /// `commit` does not look at the expected version.
+    CasIgnoresVersion,
+    /// `replay` starts at the first record of the log.
+    ReplayIgnoresHead,
+    /// A GC removes objects that were used after its start.
+    GcIgnoresTouched,
+    /// An open reader of a removed object gives Ok and no bytes.
+    ReaderGivesWrongBytes,
+    /// `scan` loses the last id of a page that is not the last page.
+    ScanLosesLastOfPage,
+    /// `put` does not store the last item of a batch of more than one.
+    BatchDropsLast,
+    /// A changing call does not check the epoch.
+    EpochNotChecked,
 }
 
 /// The stub.
@@ -202,6 +220,7 @@ impl StubSession {
         let now = self.load()?;
         match &now {
             Some((h, _)) if h.epoch == self.epoch.0 => Ok(now),
+            Some(_) if self.bug == StubBug::EpochNotChecked => Ok(now),
             _ => err(ErrorKind::CasConflict, op),
         }
     }
@@ -280,8 +299,16 @@ impl Session for StubSession {
         self.may_change("stub.put")?;
         out.extend(items.iter().map(|d| ObjId::of(d)));
         let _pin = self.gc.pin(out);
-        for (data, id) in items.iter().zip(out.iter()) {
-            match self.blobs().put(&blob_name(id), data, PutCond::IfAbsent) {
+        let mut stored = items.len();
+        if self.bug == StubBug::BatchDropsLast && stored > 1 {
+            stored -= 1;
+        }
+        let cond = match self.bug {
+            StubBug::DoubleStore => PutCond::Always,
+            _ => PutCond::IfAbsent,
+        };
+        for (data, id) in items[..stored].iter().zip(out.iter()) {
+            match self.blobs().put(&blob_name(id), data, cond) {
                 Ok(_) => {}
                 Err(e) if e.kind == ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
@@ -363,7 +390,10 @@ impl Session for StubSession {
 
     fn scan(&self, after: Option<&[u8]>, limit: usize) -> Result<Page<ObjId>> {
         self.count("call.scan");
-        let page = self.blobs().list(OBJECTS, after, limit)?;
+        let mut page = self.blobs().list(OBJECTS, after, limit)?;
+        if self.bug == StubBug::ScanLosesLastOfPage && page.next.is_some() {
+            page.items.pop();
+        }
         Ok(Page {
             items: page.items.iter().filter_map(|(n, _)| name_id(n)).collect(),
             next: page.next,
@@ -414,12 +444,18 @@ impl Session for StubSession {
 
     fn fsync(&self) -> Result<()> {
         self.count("call.fsync");
+        if self.bug == StubBug::FsyncDoesNothing {
+            return Ok(());
+        }
         self.log().sync()
     }
 
     fn replay(&self, f: &mut dyn FnMut(Lsn, &[u8]) -> Result<()>) -> Result<()> {
         self.count("call.replay");
-        let covered = self.load()?.map_or(0, |(h, _)| h.covered);
+        let mut covered = self.load()?.map_or(0, |(h, _)| h.covered);
+        if self.bug == StubBug::ReplayIgnoresHead {
+            covered = 0;
+        }
         self.log().read(Lsn(covered), &mut |l, rec| {
             f(l, rec)?;
             Ok(true)
@@ -444,7 +480,7 @@ impl Session for StubSession {
             (Some(_), Some(v)) => *v == seen,
             _ => false,
         };
-        if !expects {
+        if !expects && self.bug != StubBug::CasIgnoresVersion {
             return err(ErrorKind::CasConflict, "stub.commit");
         }
         if self.bug != StubBug::HeadBeforeObjects {
@@ -455,7 +491,16 @@ impl Session for StubSession {
             covered: covered.max(now.covered),
             record: Some(head.clone()),
         };
-        let version = self.refs().cas(HEAD, Some(&seen), &value.encode())?;
+        let value_bytes = value.encode();
+        let version = match self.refs().cas(HEAD, Some(&seen), &value_bytes) {
+            // The bug: take the newest version and try again.
+            Err(e)
+                if e.kind == ErrorKind::CasConflict && self.bug == StubBug::CasIgnoresVersion =>
+            {
+                return self.commit(expected, head);
+            }
+            r => r?,
+        };
         self.refs().sync()?;
         // The head is durable, so the commit is done. A drop that fails only
         // costs space, and the next open or commit does it again.
@@ -507,7 +552,8 @@ impl Session for StubSession {
                     dead.push(id);
                 }
             }
-            let dead = self.gc.take(t, dead)?;
+            let pins = self.bug != StubBug::GcIgnoresTouched;
+            let dead = self.gc.take(t, dead, pins)?;
             if !dead.is_empty() {
                 let names: Vec<String> = dead.iter().map(blob_name).collect();
                 let names: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -554,6 +600,7 @@ impl ObjReader for StubReader {
         let _pin = self.session.gc.pin(&[self.id]);
         let mut whole = vec![0; MAX_OBJECT + 1];
         match self.session.read(&self.id, &mut whole)? {
+            None if self.session.bug == StubBug::ReaderGivesWrongBytes => Ok(()),
             None => err(ErrorKind::NotFound, OP),
             Some(n) if n as u64 == self.len && ObjId::of(&whole[..n]) == self.id => {
                 buf.copy_from_slice(&whole[off as usize..][..buf.len()]);

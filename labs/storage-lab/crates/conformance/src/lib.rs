@@ -1,9 +1,12 @@
 //! The conformance suite: named properties that every candidate must have.
-//! A property sees a candidate only through `Candidate` and `Session`.
+//! A property sees a candidate only through `Candidate` and `Session`. It
+//! also reads the byte counters of the `Meter` and uses the crash of the
+//! world. So a design that writes by another way than the spaces of the world
+//! must add its bytes to the `Meter` itself.
 
-mod root_after_objects;
+mod props;
 
-use lab_facade::{Candidate, CrashModel, World};
+use lab_facade::{Candidate, CrashModel, Space, World};
 use std::sync::Arc;
 
 /// Where a property applies. The rule of the property says this, not the
@@ -52,6 +55,19 @@ pub struct Lab {
     pub scale: Scale,
 }
 
+impl Lab {
+    /// The crash models that a property runs under: both in a fault world,
+    /// else the one of the storage.
+    pub fn models(&self) -> Vec<CrashModel> {
+        let both = [CrashModel::DirtyWindow, CrashModel::AckDurable];
+        let world = (self.world)(both[0]);
+        match world.faults() {
+            Some(_) => both.to_vec(),
+            None => vec![world.crash_model(Space::Blob)],
+        }
+    }
+}
+
 /// One property.
 pub struct Property {
     /// Its name.
@@ -60,11 +76,11 @@ pub struct Property {
     pub rule: &'static str,
     /// Where it applies.
     pub backends: &'static [Backend],
-    /// Runs it.
-    pub run: fn(&Lab) -> Outcome,
+    /// Runs it under one of [`Lab::models`].
+    pub run: fn(&Lab, CrashModel) -> Outcome,
 }
 
 /// Every property.
 pub fn all() -> Vec<Property> {
-    vec![root_after_objects::PROPERTY]
+    props::all()
 }
