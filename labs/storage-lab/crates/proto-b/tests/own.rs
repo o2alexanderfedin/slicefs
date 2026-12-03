@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::new_world;
+use common::{new_world, wait_parked};
 use lab_facade::{
     Candidate, CrashModel, ErrorKind, Exec, Fault, FaultRule, Faults, HeadRecord, ObjId, OpenMode,
     Rng, SeededSource, Session, Space, World, put_all,
@@ -73,12 +73,6 @@ fn faults(world: &Arc<dyn World>) -> &dyn Faults {
     world.faults().unwrap()
 }
 
-fn wait_parked(f: &dyn Faults, space: Space, op: &'static str) {
-    while f.parked(space, op) == 0 {
-        std::thread::yield_now();
-    }
-}
-
 /// An older writer is about to remove a pack. A new writer opens, and it puts
 /// an object that is in this pack. The object must not go.
 #[test]
@@ -94,12 +88,10 @@ fn a_gc_of_an_older_writer_takes_nothing_from_the_new_one() {
         f.hold(Space::Blob, "delete", true).unwrap();
         let new = std::thread::scope(|sc| {
             let g = sc.spawn(|| gc(&*old, &live));
-            wait_parked(f, Space::Blob, "delete");
+            wait_parked(f, Space::Blob, "delete", 1);
             // The new writer removes the doomed pack too, so it parks there.
             let o = sc.spawn(|| open(&world, OpenMode::Writer));
-            while f.parked(Space::Blob, "delete") < 2 {
-                std::thread::yield_now();
-            }
+            wait_parked(f, Space::Blob, "delete", 2);
             f.hold(Space::Blob, "delete", false).unwrap();
             let new = o.join().unwrap();
             // The old one removed what the durable head names. That is fine.
@@ -134,7 +126,7 @@ fn a_gc_that_lost_its_epoch_removes_nothing() {
         f.hold(Space::Blob, "put", true).unwrap();
         let new = std::thread::scope(|sc| {
             let g = sc.spawn(|| gc(&*old, &live));
-            wait_parked(f, Space::Blob, "put");
+            wait_parked(f, Space::Blob, "put", 1);
             let new = open(&world, OpenMode::Writer);
             assert_eq!(found(&*new, &dead), 5, "they are not doomed yet");
             f.hold(Space::Blob, "put", false).unwrap();
@@ -167,7 +159,7 @@ fn a_late_pack_changes_nothing_and_the_next_gc_removes_it() {
         f.hold(Space::Blob, "put", true).unwrap();
         let new = std::thread::scope(|sc| {
             let b = sc.spawn(|| old.barrier());
-            wait_parked(f, Space::Blob, "put");
+            wait_parked(f, Space::Blob, "put", 1);
             let new = open(&world, OpenMode::Writer);
             f.hold(Space::Blob, "put", false).unwrap();
             b.join().unwrap().unwrap();
@@ -282,7 +274,6 @@ fn a_gc_keeps_the_pack_of_a_wrong_record() {
 }
 
 /// A long stream goes out as parts and leaves no scratch file and no upload.
-/// `seq` numbers of packs are never used two times.
 #[test]
 fn a_stream_is_one_upload_for_each_pack() {
     let world = new_world(CrashModel::AckDurable);

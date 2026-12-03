@@ -14,7 +14,7 @@ use lab_world::FaultWorld;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A fault world with both device mocks.
 pub fn world(spec: &WorldSpec) -> Arc<dyn World> {
@@ -32,10 +32,33 @@ pub fn new_world(model: CrashModel) -> Arc<dyn World> {
     })
 }
 
+/// Waits until `n` callers are parked at an op. It fails after 5 s.
+pub fn wait_parked(f: &dyn Faults, space: Space, op: &'static str, n: usize) {
+    let start = Instant::now();
+    while f.parked(space, op) < n {
+        if start.elapsed() > Duration::from_secs(5) {
+            // The scope of the test must end, so the callers must go on.
+            f.clear();
+            panic!("less than {n} callers came to {op}");
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Runs properties at the small scale. See [`run_at`].
+pub fn run(
+    candidate: ProtoB,
+    world: impl Fn(&WorldSpec) -> Arc<dyn World> + Send + Sync + 'static,
+    wanted: impl Fn(&Property) -> bool,
+) {
+    run_at(Scale::Small, candidate, world, wanted);
+}
+
 /// Runs properties and prints one line for each crash model. A line that is
 /// not Pass fails, so a NotRun is never a pass. The variable `B_ONLY` picks
 /// the names that hold it.
-pub fn run(
+pub fn run_at(
+    scale: Scale,
     candidate: ProtoB,
     world: impl Fn(&WorldSpec) -> Arc<dyn World> + Send + Sync + 'static,
     wanted: impl Fn(&Property) -> bool,
@@ -43,7 +66,7 @@ pub fn run(
     let lab = Lab {
         candidate: Box::new(candidate),
         world: Box::new(world),
-        scale: Scale::Small,
+        scale,
     };
     let only = std::env::var("B_ONLY").unwrap_or_default();
     let mut bad = Vec::new();

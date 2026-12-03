@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::new_world;
+use common::{new_world, wait_parked};
 use lab_facade::{
     Candidate, CrashModel, Exec, HeadRecord, ObjId, OpenMode, Rng, SeededSource, Session, Source,
     Space, put_all,
@@ -80,9 +80,7 @@ fn gc_begin_waits_for_a_put_that_runs() {
     std::thread::scope(|sc| {
         // The new objects fill packs, so the put parks after it found the hit.
         let p = sc.spawn(|| put(&*s, &[hit.clone(), objects(2, 6)].concat()));
-        while f.parked(Space::Blob, "put") == 0 {
-            std::thread::yield_now();
-        }
+        wait_parked(f, Space::Blob, "put", 1);
         let g = sc.spawn(|| {
             s.gc_begin().unwrap();
             begun.store(true, Ordering::SeqCst);
