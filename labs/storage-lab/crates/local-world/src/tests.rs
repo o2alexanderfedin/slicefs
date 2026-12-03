@@ -2,7 +2,13 @@
 
 use super::*;
 use lab_facade::{Lsn, PutCond};
+use std::cell::Cell;
 use tempfile::TempDir;
+
+thread_local! {
+    /// The syncs that fail in the next open of this thread.
+    pub static FAIL_OPEN: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+}
 
 fn world() -> (Arc<LocalWorld>, TempDir) {
     let dir = TempDir::new().unwrap();
@@ -214,6 +220,19 @@ fn a_failure_at_the_end_of_a_segment_stops_the_log() {
     fails(l.append(b"1"));
     fails(l.append(b"1"));
     fails(l.sync());
+}
+
+/// The bytes of a tail that the open could not save stay lost.
+#[test]
+fn an_open_whose_sync_fails_is_not_ok_later() {
+    let (w, dir) = world();
+    w.append(b"1").unwrap();
+    drop(w);
+    FAIL_OPEN.set((0, 1));
+    let open = || LocalWorld::open_unsynced(dir.path()).map(drop);
+    fails(open());
+    FAIL_OPEN.set((0, 0));
+    fails(open());
 }
 
 #[test]

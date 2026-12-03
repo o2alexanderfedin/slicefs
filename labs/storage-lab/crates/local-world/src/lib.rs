@@ -103,7 +103,7 @@ impl Shared {
         match lock.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
-                let why = "another process has the directory";
+                let why = "another process has the directory, or a sync of an open failed";
                 return Err(StoreError::with(ErrorKind::Io, op, why));
             }
             Err(TryLockError::Error(e)) => return Err(io_err(op)(e)),
@@ -126,11 +126,18 @@ impl Shared {
         let [tmp, blobs, refs, uploads, log, local] = dirs;
         let disk = Disk::new(tmp, sync).map_err(&io)?;
         let cx = Cx { disk: &disk, meter };
+        let log = Log::open(cx, log).inspect_err(|_| {
+            if disk.poisoned.load(Ordering::SeqCst) {
+                // A second open could take the lost bytes for saved ones. So
+                // this process keeps the lock until it ends.
+                std::mem::forget(lock.try_clone());
+            }
+        })?;
         Ok(Shared {
             blobs: Values::new(blobs).map_err(&io)?,
             refs: Values::new(refs).map_err(&io)?,
             uploads: Uploads::new(uploads).map_err(&io)?,
-            log: Log::open(cx, log)?,
+            log,
             files: Files::new(local).map_err(&io)?,
             disk,
             lock,

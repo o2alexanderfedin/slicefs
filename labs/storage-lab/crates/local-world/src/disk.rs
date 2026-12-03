@@ -65,7 +65,7 @@ impl Disk {
             sync,
             poisoned: AtomicBool::new(false),
             #[cfg(test)]
-            fail: Mutex::new((0, 0)),
+            fail: Mutex::new(crate::tests::FAIL_OPEN.get()),
         })
     }
 

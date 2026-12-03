@@ -46,8 +46,8 @@ passes! {
     fencing
 }
 
-/// The properties of other backends. Their rule does not name a local file
-/// system, so they are NotRun here, and that is no pass.
+/// The properties whose rule does not name a local file system. They need
+/// faults, a device or S3 uploads. They do not count here in any way.
 const ELSEWHERE: &[&str] = &[
     "torn_writes",
     "ambiguous_outcome",
