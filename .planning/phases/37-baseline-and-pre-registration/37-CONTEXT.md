@@ -1,7 +1,7 @@
 # Phase 37: Baseline and pre-registration - Context
 
 **Gathered:** 2026-12-02
-**Status:** Ready for planning (owner review of the discussion log requested before the freeze)
+**Status:** Ready for planning (owner read the discussion log on 2026-12-02 and restarted the run; decisions stand)
 
 <domain>
 ## Phase Boundary
@@ -63,7 +63,7 @@ None.
 <specifics>
 ## Specific Ideas
 
-- The owner wants to read this discussion log before the freeze. Pause after the discussion step; do not plan or execute Phase 37 until the owner says to continue.
+- The owner read the discussion log on 2026-12-02 and restarted the autonomous run with no change to the decisions.
 - The D7 instruction "decide reasonably, mind performance" is the reason the bench has the largest weight and a hard gate.
 
 </specifics>
