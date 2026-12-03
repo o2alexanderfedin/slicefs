@@ -13,7 +13,7 @@ key-files:
   modified: []
 plan_head_before: d6bf38a
 started: 2026-12-03T10:01Z
-ended: 2026-12-03T11:05Z
+ended: 2026-12-03T11:01Z
 completed: 2026-12-03
 ---
 
@@ -133,7 +133,7 @@ that test and added one.
 
 1. Design C of the sketch has `gc_mark` and `ingest` as options. They are not
    built.
-2. The time box was about 2 hours. The work took about 1 hour and 5 minutes.
+2. The time box was about 2 hours. The work took about 1 hour.
 3. The first commit has the whole design and not the thin path only. The thin
    path (properties 1 and 2) passed first, but was not committed alone. The
    test files came after the code.
