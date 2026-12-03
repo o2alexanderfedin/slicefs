@@ -130,8 +130,13 @@ pub trait Scratch: Send + Sync {
     fn read(&self, file: u64, off: u64, buf: &mut [u8]) -> Result<()>;
     /// Removes a file. A file that stays only costs space.
     fn remove(&self, file: u64);
-    /// Removes the files that earlier writers left.
-    fn clean(&self);
+    /// Removes the files that earlier writers left, their claims too.
+    fn clean(&self) -> Result<()>;
+    /// Makes the claim of this writer on the log of this host. A later writer
+    /// on the host takes it away with `clean`.
+    fn claim(&self) -> Result<()>;
+    /// True while no later writer on the host took the claim.
+    fn claimed(&self) -> Result<bool>;
 }
 
 /// Work that a device can do. `None` means that the device gave no result, so
@@ -155,4 +160,6 @@ pub struct Stores {
     pub scratch: Arc<dyn Scratch>,
     /// The device.
     pub offload: Box<dyn Offload>,
+    /// Adds to a counter.
+    pub count: Box<dyn Fn(&'static str, u64) + Send + Sync>,
 }

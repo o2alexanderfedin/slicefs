@@ -2,7 +2,10 @@
 //!
 //! Who checks the epoch:
 //! - `RefStore::cas`: the version of the value, which holds the epoch.
-//! - The session reads the head at the start of every changing call.
+//! - The session reads the head at the start of every changing call, but not
+//!   of `log_append`. The log is a journal of the host (D2), so there the claim
+//!   of the host is enough, and no request goes out. `contract::Scratch` has
+//!   the claim.
 //! - A blob key has the epoch of its writer, so a late `put` of an older
 //!   writer takes no key of a newer one.
 //! - A removal is fenced by the list of doomed packs in the head.
@@ -57,6 +60,10 @@ pub fn stores(world: &Arc<dyn World>, writer: bool, unique: &str) -> Result<Stor
         log: Box::new(OnWorld(world.clone())),
         scratch,
         offload: Box::new(DeviceOffload::new(world)),
+        count: {
+            let world = world.clone();
+            Box::new(move |name, n| world.meter().add(name, n))
+        },
     })
 }
 
@@ -270,6 +277,8 @@ impl LogStore for OnWorld {
 /// remove them. It must not remove the files of a Reader.
 const WRITER_FILES: &str = "b-scratch-w-";
 const READER_FILES: &str = "b-scratch-r-";
+/// The end of the name of a claim.
+const CLAIM: &str = "claim";
 
 fn short() -> StoreError {
     StoreError::with(ErrorKind::Corrupt, "scratch", "a scratch file is short")
@@ -317,17 +326,33 @@ impl Scratch for LocalScratch {
         }
     }
 
-    fn clean(&self) {
-        let Some(l) = self.world.local() else { return };
+    fn clean(&self) -> Result<()> {
+        let l = self.local()?;
         let mut after: Option<Vec<u8>> = None;
-        while let Ok(page) = l.list(WRITER_FILES, after.as_deref(), ITEMS) {
+        loop {
+            let page = l.list(WRITER_FILES, after.as_deref(), ITEMS)?;
             for name in page.items.iter().filter(|n| !n.starts_with(&self.tag)) {
-                let _ = l.remove(name);
+                match l.remove(name) {
+                    Err(e) if e.kind == ErrorKind::NotFound => {}
+                    r => r?,
+                }
             }
             match page.next {
                 Some(t) => after = Some(t),
-                None => return,
+                None => return Ok(()),
             }
+        }
+    }
+
+    fn claim(&self) -> Result<()> {
+        self.local()?.create(&format!("{}{CLAIM}", self.tag))
+    }
+
+    fn claimed(&self) -> Result<bool> {
+        match self.local()?.len(&format!("{}{CLAIM}", self.tag)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
         }
     }
 }
@@ -387,16 +412,31 @@ impl Scratch for DirScratch {
         let _ = fs::remove_file(self.path(file));
     }
 
-    fn clean(&self) {
-        let Ok(dir) = fs::read_dir(&self.dir) else {
-            return;
-        };
-        for e in dir.flatten() {
+    fn clean(&self) -> Result<()> {
+        fs::create_dir_all(&self.dir).map_err(io)?;
+        for e in fs::read_dir(&self.dir).map_err(io)? {
+            let e = e.map_err(io)?;
             let name = e.file_name();
             let name = name.to_string_lossy();
             if name.starts_with(WRITER_FILES) && !name.starts_with(&self.tag) {
-                let _ = fs::remove_file(e.path());
+                match fs::remove_file(e.path()) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    r => r.map_err(io)?,
+                }
             }
         }
+        Ok(())
+    }
+
+    fn claim(&self) -> Result<()> {
+        fs::create_dir_all(&self.dir).map_err(io)?;
+        let path = self.dir.join(format!("{}{CLAIM}", self.tag));
+        fs::File::create_new(path).map_err(io)?;
+        Ok(())
+    }
+
+    fn claimed(&self) -> Result<bool> {
+        let path = self.dir.join(format!("{}{CLAIM}", self.tag));
+        path.try_exists().map_err(io)
     }
 }

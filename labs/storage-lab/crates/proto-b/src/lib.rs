@@ -22,7 +22,7 @@ pub use store::Sizes;
 
 use lab_facade::{
     Candidate, ChunkParams, ChunkRef, Epoch, ErrorKind, Exec, GcReport, GcTicket, HeadRecord, Info,
-    Lsn, ObjId, ObjReader, Op, OpSet, OpenMode, Page, Result, Session, Source, StoreError,
+    Lsn, ObjId, ObjReader, Op, OpSet, OpenMode, Page, Result, Rng, Session, Source, StoreError,
     StreamRef, Verdict, Version, World, stream as tree,
 };
 use std::hash::{BuildHasher, RandomState};
@@ -100,6 +100,47 @@ impl BSession {
     }
 }
 
+/// The bytes that go to the device at one time.
+const DEVICE_BYTES: usize = 4 << 20;
+
+impl BSession {
+    /// Reads objects with no check and lets the device check the hashes.
+    fn verify_by_device(&self, ids: &[ObjId], out: &mut [Verdict]) -> Result<()> {
+        let mut rng = Rng::new(RandomState::new().hash_one(0));
+        let mut wait: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut bytes = 0;
+        let mut ask = |wait: &mut Vec<(usize, Vec<u8>)>, out: &mut [Verdict]| {
+            if wait.is_empty() {
+                return;
+            }
+            let items: Vec<(ObjId, &[u8])> = wait.iter().map(|(i, d)| (ids[*i], &d[..])).collect();
+            let said = offload::check(&*self.store.s.offload, &mut rng, &items);
+            for ((i, _), v) in wait.iter().zip(said) {
+                out[*i] = v;
+            }
+            wait.clear();
+        };
+        self.store.read(ids, false, false, &mut |i, got| {
+            match got {
+                Got::Missing => out[i] = Verdict::Missing,
+                // Not even the stored form is right.
+                Got::Bad => out[i] = Verdict::Bad,
+                Got::Good(d) => {
+                    if bytes + d.len() > DEVICE_BYTES {
+                        ask(&mut wait, out);
+                        bytes = 0;
+                    }
+                    bytes += d.len();
+                    wait.push((i, d.to_vec()));
+                }
+            }
+            Ok(())
+        })?;
+        ask(&mut wait, out);
+        Ok(())
+    }
+}
+
 impl Session for BSession {
     fn info(&self) -> Info {
         Info {
@@ -108,7 +149,10 @@ impl Session for BSession {
             max_object_bytes: MAX_BYTES,
             durable_on_return: false,
             reads_survive_removal: false,
-            ops: OpSet::default(),
+            ops: match self.store.s.offload.can_verify() {
+                true => OpSet::default().with(Op::Verify),
+                false => OpSet::default(),
+            },
         }
     }
 
@@ -138,7 +182,7 @@ impl Session for BSession {
         check_items(ids.len(), op)?;
         self.offered(via, &[Op::Decompress], op)?;
         let _in = self.store.gate.enter();
-        self.store.read(ids, true, &mut |i, got| match got {
+        self.store.read(ids, true, true, &mut |i, got| match got {
             Got::Missing => sink(i, None),
             Got::Good(d) => sink(i, Some(d)),
             Got::Bad => Err(err(ErrorKind::Corrupt, op, "an object is wrong")),
@@ -163,7 +207,10 @@ impl Session for BSession {
         check_items(ids.len(), op)?;
         self.offered(via, &[Op::Verify], op)?;
         out.resize(ids.len(), Verdict::Missing);
-        self.store.read(ids, false, &mut |i, got| {
+        if via == Exec::Device {
+            return self.verify_by_device(ids, out);
+        }
+        self.store.read(ids, false, true, &mut |i, got| {
             out[i] = match got {
                 Got::Missing => Verdict::Missing,
                 Got::Good(_) => Verdict::Good,
@@ -252,7 +299,8 @@ impl Session for BSession {
     }
 
     fn log_append(&self, rec: &[u8]) -> Result<Lsn> {
-        self.change("log_append")?.log_append(rec)
+        self.store.can_write("log_append")?;
+        self.store.log_append(rec)
     }
 
     fn fsync(&self) -> Result<()> {
@@ -269,7 +317,7 @@ impl Session for BSession {
     }
 
     fn head(&self) -> Result<Option<(HeadRecord, Version)>> {
-        let Some((v, _)) = self.store.read_head()? else {
+        let Some((v, _)) = self.store.follow()? else {
             return Ok(None);
         };
         let version = v.version();
@@ -339,17 +387,18 @@ impl ObjReader for Reader {
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<()> {
         let op = "read_at";
         let _in = self.store.gate.enter();
-        self.store.read(&[self.id], true, &mut |_, got| match got {
-            Got::Missing => Err(err(ErrorKind::NotFound, op, "the object was removed")),
-            Got::Bad => Err(err(ErrorKind::Corrupt, op, "the object is wrong")),
-            Got::Good(d) => {
-                let from = usize::try_from(off).ok().and_then(|o| d.get(o..));
-                match from.and_then(|d| d.get(..buf.len())) {
-                    Some(d) => buf.copy_from_slice(d),
-                    None => return Err(err(ErrorKind::Io, op, "past the end")),
+        self.store
+            .read(&[self.id], true, true, &mut |_, got| match got {
+                Got::Missing => Err(err(ErrorKind::NotFound, op, "the object was removed")),
+                Got::Bad => Err(err(ErrorKind::Corrupt, op, "the object is wrong")),
+                Got::Good(d) => {
+                    let from = usize::try_from(off).ok().and_then(|o| d.get(o..));
+                    match from.and_then(|d| d.get(..buf.len())) {
+                        Some(d) => buf.copy_from_slice(d),
+                        None => return Err(err(ErrorKind::Io, op, "past the end")),
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-        })
+            })
     }
 }

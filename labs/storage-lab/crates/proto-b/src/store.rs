@@ -305,7 +305,9 @@ impl Store {
     pub fn open(&mut self) -> Result<()> {
         if self.writer {
             self.take_epoch()?;
-            self.s.scratch.clean();
+            // From here on no older writer of this host adds to the log.
+            self.s.scratch.clean()?;
+            self.s.scratch.claim()?;
             let from = self.head.get_mut().unwrap().value.log_from;
             if from > 0 {
                 // A crash can have taken records that the head covers. Then
@@ -365,9 +367,9 @@ impl Store {
         }
     }
 
-    /// Adds the packs of the store to the index. With `adopt` it takes only
-    /// packs of earlier epochs that it does not know, and an object that is
-    /// there stays where it is.
+    /// Adds the packs of the store that it does not know to the index, but not
+    /// the ones of this epoch. With `adopt` an object that is there stays where
+    /// it is.
     pub fn load(&self, doomed: &[BlobId], adopt: bool) -> Result<()> {
         let doomed: HashSet<BlobId> = doomed.iter().copied().collect();
         let mut cut = Vec::new();
@@ -406,14 +408,27 @@ impl Store {
         Ok(())
     }
 
-    /// A Reader looks for new packs, because the Writer moved an object.
+    /// A Reader reads the head. When it is a new one, the Reader also looks
+    /// for new packs.
+    pub fn follow(&self) -> Result<Option<(HeadValue, Version)>> {
+        let now = self.read_head()?;
+        if let Some((v, _)) = &now
+            && !self.writer
+        {
+            let mut h = self.head.lock().unwrap();
+            if h.value != *v {
+                self.load(&v.doomed, false)?;
+                h.value = v.clone();
+            }
+        }
+        Ok(now)
+    }
+
+    /// The Writer moved objects, so the packs of this Reader are old. It reads
+    /// the new ones. A location in a pack that is gone is hidden by the one in
+    /// the new pack.
     fn refresh(&self) -> Result<()> {
         let doomed = self.read_head()?.map_or(Vec::new(), |(v, _)| v.doomed);
-        {
-            let mut core = self.core();
-            core.packs.clear();
-            core.index = Index::new(&self.s.scratch, self.sizes.index_entries);
-        }
         self.load(&doomed, false)
     }
 
@@ -519,6 +534,10 @@ impl Store {
     pub fn log_append(&self, rec: &[u8]) -> Result<Lsn> {
         let bytes = logrec::encode(self.epoch.0, rec)?;
         let mut end = self.log.lock().unwrap();
+        if !self.s.scratch.claimed()? {
+            let op = "log_append";
+            return Err(err(ErrorKind::CasConflict, op, "there is a newer writer"));
+        }
         match self.s.log.append(self.epoch, &bytes) {
             Ok(l) => {
                 *end = end.map(|e| e.max(l.0 + 1));
@@ -681,11 +700,13 @@ impl Store {
 
     // ---- read ----
 
-    /// Reads objects. `f` gets each index once.
+    /// Reads objects. `f` gets each index once. With no `check` the bytes can
+    /// be wrong, and the caller checks them.
     pub fn read(
         &self,
         ids: &[ObjId],
         pin: bool,
+        check: bool,
         f: &mut dyn FnMut(usize, Got<'_>) -> Result<()>,
     ) -> Result<()> {
         let mut todo: Vec<usize> = (0..ids.len()).collect();
@@ -718,9 +739,9 @@ impl Store {
                     f(i, Got::Missing)?;
                 }
                 for (i, loc, rec) in staged {
-                    give(&ids[i], i, &loc, Some(&rec), f)?;
+                    give(check.then_some(&ids[i]), i, &loc, Some(&rec), f)?;
                 }
-                self.read_sealed(ids, sealed, &mut lost, f)?;
+                self.read_sealed(ids, sealed, check, &mut lost, f)?;
             }
             if lost.is_empty() {
                 return Ok(());
@@ -731,7 +752,11 @@ impl Store {
             }
             todo = lost;
         }
-        Err(err(ErrorKind::Corrupt, "get", "a pack is missing"))
+        if self.writer {
+            return Err(err(ErrorKind::Corrupt, "get", "a pack is missing"));
+        }
+        // No new pack has them, so the Writer removed them.
+        todo.into_iter().try_for_each(|i| f(i, Got::Missing))
     }
 
     /// Reads records of blobs. The ones whose blob is gone go to `lost`.
@@ -739,6 +764,7 @@ impl Store {
         &self,
         ids: &[ObjId],
         mut recs: Vec<(usize, Loc)>,
+        check: bool,
         lost: &mut Vec<usize>,
         f: &mut dyn FnMut(usize, Got<'_>) -> Result<()>,
     ) -> Result<()> {
@@ -775,7 +801,7 @@ impl Store {
                 };
                 let at = (u64::from(loc.off) - ranges[k].off) as usize;
                 let rec = data.get(at..at + loc.len as usize);
-                give(&ids[*i], *i, loc, rec, f)?;
+                give(check.then_some(&ids[*i]), *i, loc, rec, f)?;
             }
             Ok(())
         })
@@ -783,13 +809,14 @@ impl Store {
 }
 
 fn give(
-    id: &ObjId,
+    id: Option<&ObjId>,
     i: usize,
     loc: &Loc,
     rec: Option<&[u8]>,
     f: &mut dyn FnMut(usize, Got<'_>) -> Result<()>,
 ) -> Result<()> {
-    match rec.and_then(|r| pack::decode(id, loc, r)) {
+    let data = rec.and_then(|r| pack::unpack(loc, r));
+    match data.filter(|d| id.is_none_or(|id| ObjId::of(d) == *id)) {
         Some(d) => f(i, Got::Good(&d)),
         None => f(i, Got::Bad),
     }

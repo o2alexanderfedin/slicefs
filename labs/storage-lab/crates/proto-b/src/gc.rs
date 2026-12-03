@@ -9,6 +9,7 @@
 //! - A pack with a dead or an old record is emptied: its live records go to
 //!   the staging pack. When these are durable, the number of the old pack goes
 //!   into the head (one compare and swap). Only then its blob is removed.
+//! - Many small packs are emptied too, so that they become few.
 //! - The sweep needs no list of the blobs. A list is used only to find packs
 //!   that an older writer sent too late. A pack that the list does not show
 //!   stays until a later GC. A pack that it shows two times is known by then.
@@ -17,7 +18,7 @@ use crate::contract::BlobId;
 use crate::pack::{self, Found, Loc};
 use crate::run::{IdSet, Run, RunWriter};
 use crate::store::{Core, Got, Store};
-use lab_facade::{ErrorKind, GcReport, GcTicket, ObjId, Result, StoreError};
+use lab_facade::{ErrorKind, GcReport, GcTicket, ObjId, Result, StoreError, names};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -25,6 +26,8 @@ use std::sync::atomic::Ordering;
 const COPY: usize = 1 << 20;
 /// The old packs that wait for one change of the head.
 const DOOM: usize = 64;
+/// With more small packs than this, a GC merges them. Each commit makes one.
+const SMALL_PACKS: usize = 16;
 
 /// The state of a GC.
 pub struct Gc {
@@ -98,8 +101,11 @@ impl Store {
         };
         let mut report = GcReport::default();
         let mut old = Vec::new();
+        let small = |len: u64| len < self.sizes.pack_bytes as u64 / 4;
+        let merge = packs.iter().filter(|(_, len)| small(*len)).count() > SMALL_PACKS;
         for (id, len) in packs {
-            if self.sweep(t, &live, id, len, &mut report)? {
+            let empty = merge && small(len);
+            if self.sweep(t, &live, (id, len), empty, &mut report)? {
                 old.push(id);
             }
             if old.len() >= DOOM {
@@ -129,13 +135,14 @@ impl Store {
         Ok(run)
     }
 
-    /// Sweeps one pack. True when nothing in it counts any more.
+    /// Sweeps one pack. With `empty` its live records move in any case. True
+    /// when nothing in the pack counts any more.
     fn sweep(
         &self,
         t: GcTicket,
         live: &Run,
-        id: BlobId,
-        len: u64,
+        (id, len): (BlobId, u64),
+        empty: bool,
         report: &mut GcReport,
     ) -> Result<bool> {
         let table = match pack::table(&*self.s.blobs, id, len)? {
@@ -166,7 +173,7 @@ impl Store {
                 }
             }
         }
-        if keep.len() == table.len() {
+        if keep.len() == table.len() && !empty {
             return Ok(false);
         }
         keep.sort_by_key(|(_, l)| l.off);
@@ -194,7 +201,7 @@ impl Store {
         // The hash is checked here, so a wrong byte is never copied.
         let mut data: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
         for _ in 0..2 {
-            self.read(&ids, false, &mut |i, got| {
+            self.read(&ids, false, true, &mut |i, got| {
                 if let Got::Good(d) = got {
                     data[i] = Some(d.to_vec());
                 }
@@ -214,6 +221,7 @@ impl Store {
                 let form = (form, data.len());
                 core.stage(self.epoch, self.sizes.pack_bytes, oid, form, &stored);
                 report.copied_bytes += stored.len() as u64;
+                (self.s.count)(names::GC_COPY_BYTES, stored.len() as u64);
             }
         }
         self.room()?;

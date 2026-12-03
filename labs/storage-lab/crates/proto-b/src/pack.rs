@@ -223,7 +223,7 @@ pub fn encode(data: &[u8]) -> (u8, Vec<u8>) {
     }
 }
 
-/// The bytes of an object before any check of the hash.
+/// The bytes of an object. The caller checks the hash.
 pub fn unpack(loc: &Loc, stored: &[u8]) -> Option<Vec<u8>> {
     if stored.len() != loc.len as usize {
         return None;
@@ -234,9 +234,4 @@ pub fn unpack(loc: &Loc, stored: &[u8]) -> Option<Vec<u8>> {
         _ => return None,
     };
     (data.len() == loc.raw as usize).then_some(data)
-}
-
-/// The bytes of an object, when they are the ones of its id.
-pub fn decode(id: &ObjId, loc: &Loc, stored: &[u8]) -> Option<Vec<u8>> {
-    unpack(loc, stored).filter(|d| ObjId::of(d) == *id)
 }
