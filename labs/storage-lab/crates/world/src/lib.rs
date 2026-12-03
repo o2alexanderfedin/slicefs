@@ -1,9 +1,10 @@
-//! A world in memory with a crash and with faults.
+//! A world in memory, or with its payload in a temporary file, with a crash
+//! and with faults.
 //!
 //! Each value has its current and its durable state. Under `DirtyWindow` a
 //! sync copies the one to the other; under `AckDurable` a blob, upload or ref
-//! change is durable at once. The log is always `DirtyWindow`. A removal is
-//! durable at once. `crash()` goes back to the durable state. Versions and
+//! change is durable at once. The log and the local files are always
+//! `DirtyWindow`. A removal is durable at once. `crash()` goes back to the durable state. Versions and
 //! the step counter never go back.
 //!
 //! A failed sync acts as on Linux: the changes that it did not save count as
@@ -20,20 +21,26 @@ mod blob;
 mod extents;
 mod extra;
 mod faults;
+mod hold;
+mod local;
 mod log;
 mod refs;
+pub mod rss;
 mod table;
 
 use blob::Blobs;
 use extents::{Extents, Payload};
 use faults::{Cond, Rule};
+use hold::Holds;
 use lab_facade::{
     BlobSpace, CrashModel, Device, ErrorKind, Faults, KvSpace, LocalSpace, Location, LogSpace,
     Meter, RefSpace, Result, Rng, Space, StoreError, Version, World, WorldSpec, names,
 };
+use local::Local;
 use log::Log;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 use table::Table;
 
 /// A stored value.
@@ -48,11 +55,16 @@ struct State {
     blobs: Blobs,
     refs: Table<String, Value>,
     log: Log,
+    local: Local,
     last_version: u64,
     ops: BTreeMap<(Space, &'static str), u64>,
     steps: u64,
     crash_at: Option<u64>,
     crashed: bool,
+    crashes: u64,
+    holds: Holds,
+    /// The bytes that writes may still add.
+    space_left: Option<u64>,
     rules: Vec<Rule>,
     last_rule: u64,
     fired: BTreeMap<u64, u64>,
@@ -64,6 +76,16 @@ impl State {
     fn new_version(&mut self) -> u64 {
         self.last_version += 1;
         self.last_version
+    }
+
+    /// Takes space for a write, or gives NoSpace.
+    fn grow(&mut self, op: &'static str, by: u64) -> Result<()> {
+        if let Some(left) = &mut self.space_left {
+            *left = left
+                .checked_sub(by)
+                .ok_or(StoreError::new(ErrorKind::NoSpace, op))?;
+        }
+        Ok(())
     }
 
     /// An error when the world has crashed.
@@ -79,6 +101,9 @@ impl State {
 pub struct FaultWorld {
     spec: WorldSpec,
     state: Mutex<State>,
+    /// A hold changed.
+    wake: Condvar,
+    hold_max: Duration,
     meter: Meter,
     device: Option<Arc<dyn Device>>,
     kv: Option<Arc<dyn KvSpace>>,
@@ -94,26 +119,26 @@ impl FaultWorld {
     ///
     /// # Panics
     ///
-    /// With `payload_on_disk`, which this form does not have.
+    /// With `payload_on_disk`, when the temporary file cannot be made.
     pub fn new(
         spec: WorldSpec,
         device: Option<Arc<dyn Device>>,
         kv: Option<Arc<dyn KvSpace>>,
     ) -> Arc<FaultWorld> {
-        assert!(
-            !spec.payload_on_disk,
-            "payload_on_disk is not there yet (plan 02 of Phase 38 adds it)"
-        );
         let state = State {
-            payload: Payload,
+            payload: Payload::new(spec.payload_on_disk),
             blobs: Blobs::default(),
             refs: Table::default(),
             log: Log::default(),
+            local: Local::default(),
             last_version: 0,
             ops: BTreeMap::new(),
             steps: 0,
             crash_at: None,
             crashed: false,
+            crashes: 0,
+            holds: Holds::default(),
+            space_left: None,
             rules: Vec::new(),
             last_rule: 0,
             fired: BTreeMap::new(),
@@ -123,6 +148,8 @@ impl FaultWorld {
         Arc::new(FaultWorld {
             spec,
             state: Mutex::new(state),
+            wake: Condvar::new(),
+            hold_max: hold::HOLD_MAX,
             meter: Meter::default(),
             device,
             kv,
@@ -138,7 +165,7 @@ impl FaultWorld {
         let mut s = self.state();
         s.alive(op)?;
         *s.ops.entry((space, op)).or_default() += 1;
-        Ok(s)
+        self.park(s, space, op)
     }
 
     /// The start of a call that changes something: one step.
@@ -200,7 +227,7 @@ impl World for FaultWorld {
     }
 
     fn local(&self) -> Option<&dyn LocalSpace> {
-        None
+        Some(self)
     }
 
     fn device(&self) -> Option<&dyn Device> {
@@ -224,6 +251,8 @@ impl World for FaultWorld {
         s.blobs.crash();
         s.refs.crash();
         s.log.crash();
+        s.local.crash();
+        s.crashes += 1;
         s.crash_at = None;
         s.crashed = false;
         if let Some(d) = &self.device {

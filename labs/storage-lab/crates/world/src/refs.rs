@@ -15,7 +15,7 @@ impl RefSpace for FaultWorld {
             return Ok(None);
         };
         let v = version(r.version);
-        let mut data = s.payload.read_small(&r.data);
+        let mut data = s.payload.read_small(&r.data)?;
         s.corrupt(Space::Ref, op, &mut data);
         self.read(data.len());
         Ok(Some((data, v)))
@@ -33,8 +33,9 @@ impl RefSpace for FaultWorld {
         if s.refs.get(key).map(|r| version(r.version)).as_ref() != expected {
             return Err(StoreError::new(ErrorKind::CasConflict, op));
         }
+        s.grow(op, new.len() as u64)?;
+        let data = s.payload.keep(new)?;
         self.wrote(new.len());
-        let data = s.payload.keep(new);
         let v = s.new_version();
         let value = Value {
             data: Arc::new(data),

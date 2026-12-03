@@ -171,14 +171,3 @@ fn the_meter_counts_the_calls() {
         assert_eq!(m.get(name), Some(&n), "{name}");
     }
 }
-
-#[test]
-#[should_panic(expected = "payload_on_disk")]
-fn payload_on_disk_is_refused() {
-    let spec = WorldSpec {
-        model: CrashModel::AckDurable,
-        payload_on_disk: true,
-        seed: 1,
-    };
-    FaultWorld::new(spec, None, None);
-}

@@ -13,8 +13,10 @@
 //! Of two rules that could change the same call in the same way, the older
 //! one does.
 
-use crate::{FaultWorld, State};
+use crate::extents::past_end;
+use crate::{FaultWorld, State, Value};
 use lab_facade::{ErrorKind, Fault, FaultRule, Faults, PutCond, Result, RuleId, Space, StoreError};
+use std::sync::Arc;
 
 /// The condition of a call.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,7 +58,10 @@ fn ops(space: Space) -> &'static [&'static str] {
         ],
         Space::Ref => &["get", "cas", "sync"],
         Space::Log => &["append", "sync", "read", "drop_before"],
-        Space::Local => &[],
+        Space::Local => &[
+            "create", "write_at", "read_at", "len", "set_len", "sync", "rename", "remove", "punch",
+            "list", "sync_dir",
+        ],
         Space::Device => &[
             "activate",
             "zone_append",
@@ -91,12 +96,16 @@ fn fits(space: Space, op: &str, fault: Fault) -> bool {
             Space::Kv => matches!(op, "store" | "delete"),
             _ => false,
         },
-        Fault::TornWrite => matches!((space, op), (Space::Blob, "put") | (Space::Log, "append")),
+        Fault::TornWrite => matches!(
+            (space, op),
+            (Space::Blob, "put") | (Space::Log, "append") | (Space::Local, "write_at")
+        ),
         Fault::CorruptRead => matches!(
             (space, op),
             (Space::Blob, "get_range")
                 | (Space::Ref, "get")
                 | (Space::Log, "read")
+                | (Space::Local, "read_at")
                 | (Space::Device, "zone_read" | "slm_read")
                 | (Space::Kv, "retrieve")
         ),
@@ -107,12 +116,17 @@ fn fits(space: Space, op: &str, fault: Fault) -> bool {
                 "put" | "upload_part" | "upload_copy_part" | "upload_complete"
             ) | (Space::Ref, "cas")
                 | (Space::Log, "append")
+                | (Space::Local, "create" | "write_at" | "set_len")
                 | (Space::Device, "zone_append" | "copy_slm_to_zone")
                 | (Space::Kv, "store")
         ),
         // The world cannot make the flush of a device or of a key-value
         // store fail in this way.
-        Fault::SyncFails => matches!((space, op), (Space::Blob | Space::Ref | Space::Log, "sync")),
+        Fault::SyncFails => matches!(
+            (space, op),
+            (Space::Blob | Space::Ref | Space::Log | Space::Local, "sync")
+                | (Space::Local, "sync_dir")
+        ),
         Fault::ListSkips | Fault::ListRepeats => {
             matches!((space, op), (Space::Blob | Space::Kv, "list"))
         }
@@ -288,6 +302,9 @@ impl Faults for FaultWorld {
         let mut s = self.state();
         s.rules.clear();
         s.list_page = None;
+        s.space_left = None;
+        drop(s);
+        self.end_holds();
     }
 
     fn steps(&self) -> u64 {
@@ -298,16 +315,26 @@ impl Faults for FaultWorld {
         self.state().crash_at = step;
     }
 
-    fn hold(&self, _space: Space, op: &'static str, _on: bool) -> Result<()> {
-        Err(StoreError::new(ErrorKind::Unsupported, op))
+    /// A hold ends after 10 s at the latest. A caller that was parked when
+    /// the world crashed gets Crashed.
+    fn hold(&self, space: Space, op: &'static str, on: bool) -> Result<()> {
+        if !self.knows(space, op) {
+            return Err(StoreError::new(ErrorKind::Unsupported, "hold"));
+        }
+        self.set_hold(space, op, on);
+        Ok(())
     }
 
-    fn parked(&self, _space: Space, _op: &'static str) -> usize {
-        0
+    fn parked(&self, space: Space, op: &'static str) -> usize {
+        self.state().holds.parked(space, op)
     }
 
-    fn set_space_left(&self, _bytes: Option<u64>) -> Result<()> {
-        Err(StoreError::new(ErrorKind::Unsupported, "set_space_left"))
+    /// Counts the bytes of blob puts, parts, refs and log records, and the
+    /// growth of local files. A removal gives nothing back. A device and a
+    /// key-value store have limits of their own.
+    fn set_space_left(&self, bytes: Option<u64>) -> Result<()> {
+        self.state().space_left = bytes;
+        Ok(())
     }
 
     /// For the lists of blobs, of uploads and of local files. Zero counts
@@ -317,8 +344,52 @@ impl Faults for FaultWorld {
         Ok(())
     }
 
-    fn damage(&self, _space: Space, _name: &str, _off: u64) -> Result<()> {
-        Err(StoreError::new(ErrorKind::Unsupported, "damage"))
+    /// An offset past the end is an error of kind Io.
+    fn damage(&self, space: Space, name: &str, off: u64) -> Result<()> {
+        let op = "damage";
+        let mut s = self.state();
+        let State {
+            payload,
+            blobs,
+            refs,
+            log,
+            local,
+            ..
+        } = &mut *s;
+        let not_found = || StoreError::new(ErrorKind::NotFound, op);
+        let inside = |len: u64| if off < len { Ok(()) } else { Err(past_end(op)) };
+        match space {
+            Space::Blob | Space::Ref => {
+                let table = match space {
+                    Space::Blob => &mut blobs.table,
+                    _ => refs,
+                };
+                inside(table.get(name).ok_or_else(not_found)?.data.len())?;
+                table.change(name, |v| -> Result<Value> {
+                    Ok(Value {
+                        data: Arc::new(payload.flip(&v.data, off)?),
+                        version: v.version,
+                    })
+                })?;
+            }
+            Space::Log => {
+                let at: u64 = name.parse().map_err(|_| not_found())?;
+                let rec = log.records.get_mut(&at).ok_or_else(not_found)?;
+                inside(rec.len())?;
+                *rec = Arc::new(payload.flip(rec, off)?);
+            }
+            Space::Local => {
+                let file = local.names.get(name).ok_or_else(not_found)?;
+                let mut f = file.lock().unwrap();
+                inside(f.now.len())?;
+                f.now = payload.flip(&f.now, off)?;
+                f.durable = payload.flip(&f.durable, off)?;
+            }
+            Space::Device | Space::Kv => {
+                return Err(StoreError::new(ErrorKind::Unsupported, op));
+            }
+        }
+        Ok(())
     }
 
     /// A log record has its position as its name. A device and a key-value
@@ -340,7 +411,13 @@ impl Faults for FaultWorld {
                 .keys()
                 .map(|at| crate::log::name(*at))
                 .collect(),
-            Space::Local | Space::Device | Space::Kv => Vec::new(),
+            Space::Local => s
+                .local
+                .names
+                .range(Unbounded)
+                .map(|(k, _)| k.clone())
+                .collect(),
+            Space::Device | Space::Kv => Vec::new(),
         }
     }
 }

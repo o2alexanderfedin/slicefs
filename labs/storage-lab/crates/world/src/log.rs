@@ -58,9 +58,10 @@ impl LogSpace for FaultWorld {
         let op = "append";
         let mut s = self.step(Space::Log, op)?;
         s.fail(Space::Log, op, Cond::None)?;
+        s.grow(op, rec.len() as u64)?;
         let torn = !rec.is_empty() && s.take(Space::Log, op, Fault::TornWrite);
+        let data = s.payload.keep(rec)?;
         self.wrote(rec.len());
-        let data = s.payload.keep(rec);
         let cut = torn.then(|| s.rng.below(data.len()));
         let log = &mut s.log;
         let at = log.next;
@@ -104,7 +105,7 @@ impl LogSpace for FaultWorld {
                 let Some((at, data)) = log.records.range(from..).next() else {
                     return Ok(());
                 };
-                let (at, mut rec) = (*at, payload.read_small(data));
+                let (at, mut rec) = (*at, payload.read_small(data)?);
                 if whole {
                     whole = !s.corrupt(Space::Log, op, &mut rec);
                 }
@@ -133,7 +134,7 @@ impl LogSpace for FaultWorld {
     }
 }
 
-/// The name of a record, for [`lab_facade::Faults::names`].
+/// The name of a record, for `Faults::names` and `Faults::damage`.
 pub(crate) fn name(at: u64) -> String {
     format!("{at:020}")
 }

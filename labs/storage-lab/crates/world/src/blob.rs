@@ -140,8 +140,9 @@ impl BlobSpace for FaultWorld {
             // A put on S3 is whole or absent.
             return Err(StoreError::new(ErrorKind::Transient, op));
         }
+        s.grow(op, data.len() as u64)?;
+        let bytes = s.payload.keep(data)?;
         self.wrote(data.len());
-        let bytes = s.payload.keep(data);
         let shown = torn.then(|| Value {
             data: Arc::new(bytes.slice(0, s.rng.below(bytes.len()))),
             version: s.new_version(),
@@ -176,7 +177,7 @@ impl BlobSpace for FaultWorld {
         let Some(b) = s.blobs.table.get(key) else {
             return Err(StoreError::new(ErrorKind::NotFound, op));
         };
-        let n = s.payload.read(&b.data, off, buf);
+        let n = s.payload.read(&b.data, off, buf)?;
         s.corrupt(Space::Blob, op, &mut buf[..n]);
         self.read(n);
         Ok(n)
@@ -204,23 +205,8 @@ impl BlobSpace for FaultWorld {
         self.meter.add(names::REQ_LIST, 1);
         s.fail(Space::Blob, op, Cond::None)?;
         let limit = s.page(limit);
-        // The token is the last name of the page before.
-        let start = match after.map(String::from_utf8_lossy) {
-            Some(t) if t.as_ref() >= prefix => Bound::Excluded(t.into_owned()),
-            _ => Bound::Included(prefix.to_string()),
-        };
-        let mut found = s
-            .blobs
-            .table
-            .range(start)
-            .take_while(|(k, _)| k.starts_with(prefix));
-        let mut items: Vec<(String, u64)> = found
-            .by_ref()
-            .take(limit)
-            .map(|(k, b)| (k.clone(), b.data.len()))
-            .collect();
-        let more = found.next().is_some();
-        drop(found);
+        let table = &s.blobs.table;
+        let (mut items, more) = table.page(prefix, after, limit, |k, b| (k.clone(), b.data.len()));
         let mut last = items.last().filter(|_| more).map(|(k, _)| k.clone());
         if s.distort(Space::Blob, op, &mut items, limit) {
             last = items.last().map(|(k, _)| k.clone());
@@ -251,8 +237,9 @@ impl BlobSpace for FaultWorld {
         check_size(op, data.len() as u64)?;
         s.fail(Space::Blob, op, Cond::None)?;
         let (_, upload) = s.blobs.upload(op, u)?;
+        s.grow(op, data.len() as u64)?;
+        let bytes = s.payload.keep(data)?;
         self.wrote(data.len());
-        let bytes = s.payload.keep(data);
         self.set_part(&mut s, op, (upload, number), bytes)
     }
 
@@ -279,6 +266,7 @@ impl BlobSpace for FaultWorld {
             return Err(past_end(op));
         }
         let bytes = b.data.slice(off, len);
+        s.grow(op, len)?;
         self.set_part(&mut s, op, (upload, number), bytes)
     }
 
@@ -307,7 +295,7 @@ impl BlobSpace for FaultWorld {
             if i + 1 < parts.len() && part.data.len() < MIN_PART {
                 return Err(no(op, "a part that is not the last one is too small"));
             }
-            data.append(&part.data);
+            data.write(data.len(), &part.data);
         }
         s.blobs.check(op, &key, cond)?;
         let v = s.new_version();
