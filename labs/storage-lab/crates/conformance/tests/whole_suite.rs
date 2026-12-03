@@ -1,50 +1,15 @@
-//! The stub passes every property in the fault world.
+//! The stub passes the whole suite in the fault world with both device mocks.
+//!
+//! This file has one long-running test, so the peak RSS that bounded_memory
+//! reads is the one of this suite. `all()` gives bounded_memory first.
 
 mod common;
 
-use common::{lab, property};
+use common::lab;
 use lab_conformance::{Backend, Outcome, all};
+use lab_devices::{DEVICE_INFO, KV_INFO};
+use lab_facade::{CrashModel, WorldSpec};
 use lab_stub::StubBug;
-
-/// One test per property, and the list of their names.
-macro_rules! passes {
-    ($($name:ident)*) => {
-        $(#[test]
-        fn $name() {
-            let lab = lab(StubBug::None);
-            for model in lab.models() {
-                let got = (property(stringify!($name)).run)(&lab, model);
-                assert_eq!(got, Outcome::Pass, "{model:?}");
-            }
-        })*
-        const NAMES: &[&str] = &[$(stringify!($name)),*];
-    };
-}
-
-passes! {
-    round_trip_dedup
-    root_after_objects
-    fsync_promise
-    head_cas_race
-    epoch_replay
-    gc_pin
-    removed_object_reads
-    list_pages
-    batch_equivalence
-    fencing
-}
-
-#[test]
-fn each_property_has_a_test_and_a_rule() {
-    let names: Vec<&str> = all().iter().map(|p| p.name).collect();
-    assert_eq!(names, NAMES);
-    assert!(all().iter().all(|p| !p.rule.is_empty()));
-    assert!(
-        all()
-            .iter()
-            .all(|p| p.backends.contains(&Backend::FaultWorld))
-    );
-}
 
 /// Prints one line per property and crash model. A line that is not Pass
 /// fails, so a NotRun is never a pass.
@@ -54,7 +19,7 @@ fn whole_suite() {
     let mut bad = Vec::new();
     let mut lines = 0;
     for p in all() {
-        for model in lab.models() {
+        for model in lab.models(&p) {
             let got = (p.run)(&lab, model);
             let line = format!("{} FaultWorld {model:?} {got:?}", p.name);
             println!("{line}");
@@ -65,5 +30,63 @@ fn whole_suite() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
-    assert_eq!(lines, 2 * NAMES.len());
+    let wanted: usize = all().iter().map(|p| p.models.len()).sum();
+    assert_eq!(lines, wanted);
+}
+
+#[test]
+fn the_world_of_the_tests_has_both_mocks() {
+    let spec = WorldSpec {
+        model: CrashModel::DirtyWindow,
+        payload_on_disk: false,
+        seed: 1,
+    };
+    let world = (lab(StubBug::None).world)(&spec);
+    // DeviceMock and KvLowerMock, behind the world.
+    assert_eq!(
+        world.device().unwrap().info().slm_bytes,
+        DEVICE_INFO.slm_bytes
+    );
+    assert_eq!(
+        world.kv().unwrap().info().max_key_bytes,
+        KV_INFO.max_key_bytes
+    );
+}
+
+#[test]
+fn there_are_19_properties_for_the_fault_world() {
+    assert_eq!(all().len(), 19);
+    assert!(
+        all()
+            .iter()
+            .all(|p| p.backends.contains(&Backend::FaultWorld) && !p.models.is_empty())
+    );
+}
+
+/// `PROPERTIES.md` has one row per property, with its rule and where it
+/// applies.
+#[test]
+fn properties_md_has_the_same_names_rules_and_backends() {
+    let text = include_str!("../PROPERTIES.md");
+    let mut rows: Vec<Vec<&str>> = text
+        .lines()
+        .filter(|l| l.starts_with("| ") && l.contains('`'))
+        .map(|l| l.split('|').map(str::trim).collect())
+        .collect();
+    let backend = |b: &Backend| match b {
+        Backend::FaultWorld => "F",
+        Backend::LocalFs => "L",
+        Backend::S3 => "S",
+    };
+    for p in all() {
+        let name = format!("`{}`", p.name);
+        let Some(at) = rows.iter().position(|r| r[2] == name) else {
+            panic!("no row for {name}");
+        };
+        let row = rows.remove(at);
+        assert_eq!(row[3], p.rule, "{name}");
+        let where_: Vec<&str> = p.backends.iter().map(backend).collect();
+        assert_eq!(row[4], where_.join(" "), "{name}");
+    }
+    assert!(rows.is_empty(), "{rows:?}");
 }

@@ -4,7 +4,7 @@
 use super::common::{
     Check, Say, head, ids, objects, outcome, put, replay, restart, scan, sorted, writer,
 };
-use crate::{Backend, Lab, Outcome, Property};
+use crate::{BOTH, Backend, Lab, Outcome, Property};
 use lab_facade::{
     CrashModel, ErrorKind, Exec, GcTicket, HeadRecord, ObjId, OpenMode, Result, SeededSource,
     Session, Version, World,
@@ -15,6 +15,7 @@ pub(crate) const PROPERTY: Property = Property {
     name: "fencing",
     rule: "Every changing call of an older epoch gives CasConflict and changes nothing; after a crash the new epoch wins",
     backends: &[Backend::FaultWorld, Backend::LocalFs, Backend::S3],
+    models: BOTH,
     run,
 };
 
@@ -106,7 +107,7 @@ fn works(s: &dyn Session, number: usize) -> Check {
 }
 
 fn check(lab: &Lab, model: CrashModel) -> Check {
-    let world = (lab.world)(model);
+    let world = lab.new_world(model);
     let first = Old::open(lab, &world)?;
     works(&*first.session, 1)?;
     let second = Old::open(lab, &world)?;
@@ -127,7 +128,7 @@ fn check(lab: &Lab, model: CrashModel) -> Check {
 /// back.
 fn crash_in_open(lab: &Lab, model: CrashModel) -> Check {
     for n in 0.. {
-        let world = (lab.world)(model);
+        let world = lab.new_world(model);
         let Some(f) = world.faults() else {
             return Ok(());
         };

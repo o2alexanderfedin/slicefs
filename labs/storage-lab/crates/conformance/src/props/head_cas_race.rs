@@ -2,7 +2,7 @@
 //! the others get CasConflict; the head is the winner's.
 
 use super::common::{Check, head, head_number, outcome, restart, writer};
-use crate::{Backend, Lab, Outcome, Property, Scale};
+use crate::{BOTH, Backend, Lab, Outcome, Property, Scale};
 use lab_facade::{CrashModel, ErrorKind, Session, Version};
 use std::sync::Barrier;
 
@@ -10,6 +10,7 @@ pub(crate) const PROPERTY: Property = Property {
     name: "head_cas_race",
     rule: "Of 8 threads that commit with the same expected version exactly one wins; the others get CasConflict; the head is the winner's",
     backends: &[Backend::FaultWorld, Backend::LocalFs, Backend::S3],
+    models: BOTH,
     run,
 };
 
@@ -56,7 +57,7 @@ fn check(lab: &Lab, model: CrashModel) -> Check {
         Scale::Small => 8,
         Scale::Full => 200,
     };
-    let world = (lab.world)(model);
+    let world = lab.new_world(model);
     let s = writer(lab, &world)?;
     let mut version: Option<Version> = None;
     let mut number = 0;

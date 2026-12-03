@@ -2,13 +2,14 @@
 //! object at once after its put.
 
 use super::common::{Check, Say, head, ids, objects, outcome, put, restart, scan, sorted, writer};
-use crate::{Backend, Lab, Outcome, Property};
+use crate::{BOTH, Backend, Lab, Outcome, Property};
 use lab_facade::{CrashModel, Session};
 
 pub(crate) const PROPERTY: Property = Property {
     name: "list_pages",
     rule: "Pages give each id once, at every page size from 1 to 7, and show an object at once after its put",
     backends: &[Backend::FaultWorld, Backend::LocalFs, Backend::S3],
+    models: BOTH,
     run,
 };
 
@@ -29,7 +30,7 @@ fn listed(s: &dyn Session, limit: usize, objects: &[Vec<u8>]) -> Check {
 }
 
 fn check(lab: &Lab, model: CrashModel) -> Check {
-    let world = (lab.world)(model);
+    let world = lab.new_world(model);
     let s = writer(lab, &world)?;
     listed(&*s, 3, &[])?;
     let all = objects(1, N, 300);

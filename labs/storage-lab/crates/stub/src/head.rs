@@ -1,7 +1,8 @@
-//! The value of the head ref, in bytes (numbers are little endian): epoch
-//! u64, covered u64, flag u8 (1: a head follows), then number u64, flag u8
+//! The value of the head ref, in bytes (numbers are little endian). After the
+//! header of `format`: epoch u64, covered u64, flag u8 (1: a head follows), then number u64, flag u8
 //! (1: a root follows), root 33 B, and the payload to the end.
 
+use crate::format::{Stored, unwrap, wrap};
 use lab_facade::{HeadRecord, ObjId};
 
 /// The value of the head ref.
@@ -21,7 +22,7 @@ impl HeadValue {
         out.extend_from_slice(&self.covered.to_le_bytes());
         let Some(r) = &self.record else {
             out.push(0);
-            return out;
+            return wrap(&out);
         };
         out.push(1);
         out.extend_from_slice(&r.number.to_le_bytes());
@@ -33,10 +34,13 @@ impl HeadValue {
             }
         }
         out.extend_from_slice(&r.payload);
-        out
+        wrap(&out)
     }
 
-    pub fn decode(mut data: &[u8]) -> Option<Self> {
+    pub fn decode(data: &[u8]) -> Option<Self> {
+        let Stored::Good(mut data) = unwrap(data) else {
+            return None;
+        };
         fn take<const N: usize>(data: &mut &[u8]) -> Option<[u8; N]> {
             let (now, later) = data.split_first_chunk::<N>()?;
             *data = later;

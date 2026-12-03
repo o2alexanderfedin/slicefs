@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 fastcdc = "3.2"
 lab-facade = { path = "../facade" }
+zstd = "0.13"
 
 [dev-dependencies]
 lab-world = { path = "../world" }

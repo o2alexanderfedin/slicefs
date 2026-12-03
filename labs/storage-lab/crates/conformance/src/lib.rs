@@ -6,7 +6,7 @@
 
 mod props;
 
-use lab_facade::{Candidate, CrashModel, Space, World};
+use lab_facade::{Candidate, CrashModel, Space, World, WorldSpec};
 use std::sync::Arc;
 
 /// Where a property applies. The rule of the property says this, not the
@@ -41,30 +41,48 @@ pub enum Scale {
     Full,
 }
 
-/// Makes a new empty world.
-pub type WorldFactory = dyn Fn(CrashModel) -> Arc<dyn World> + Send + Sync;
+/// Makes a new empty world. A world on real storage has its own crash model
+/// and does not use the spec.
+pub type WorldFactory = dyn Fn(&WorldSpec) -> Arc<dyn World> + Send + Sync;
+
+/// Both crash models.
+pub const BOTH: &[CrashModel] = &[CrashModel::DirtyWindow, CrashModel::AckDurable];
+/// Only the model of S3.
+pub const ACK: &[CrashModel] = &[CrashModel::AckDurable];
 
 /// What a property runs on.
 pub struct Lab {
     /// The candidate.
     pub candidate: Box<dyn Candidate>,
-    /// Makes a new empty world of the crash model. A world on real storage
-    /// has its own model and does not use the argument.
+    /// Makes a new empty world.
     pub world: Box<WorldFactory>,
     /// The size of the run.
     pub scale: Scale,
 }
 
 impl Lab {
-    /// The crash models that a property runs under: both in a fault world,
-    /// else the one of the storage.
-    pub fn models(&self) -> Vec<CrashModel> {
-        let both = [CrashModel::DirtyWindow, CrashModel::AckDurable];
-        let world = (self.world)(both[0]);
+    /// The crash models that a property runs under: the ones of its rule in a
+    /// fault world, else the one of the storage.
+    pub fn models(&self, p: &Property) -> Vec<CrashModel> {
+        let world = self.new_world(CrashModel::DirtyWindow);
         match world.faults() {
-            Some(_) => both.to_vec(),
+            Some(_) => p.models.to_vec(),
             None => vec![world.crash_model(Space::Blob)],
         }
+    }
+
+    /// A new empty world.
+    pub(crate) fn new_world(&self, model: CrashModel) -> Arc<dyn World> {
+        self.seeded_world(model, 38)
+    }
+
+    /// A new empty world whose random choices have this seed.
+    pub(crate) fn seeded_world(&self, model: CrashModel, seed: u64) -> Arc<dyn World> {
+        (self.world)(&WorldSpec {
+            model,
+            payload_on_disk: false,
+            seed,
+        })
     }
 }
 
@@ -76,6 +94,8 @@ pub struct Property {
     pub rule: &'static str,
     /// Where it applies.
     pub backends: &'static [Backend],
+    /// The crash models of the fault world that it applies to.
+    pub models: &'static [CrashModel],
     /// Runs it under one of [`Lab::models`].
     pub run: fn(&Lab, CrashModel) -> Outcome,
 }

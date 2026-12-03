@@ -9,6 +9,7 @@
 //! `gc_feed`. The session holds only the first id of each, so its memory does
 //! not grow with the live set. An open as Writer removes such blobs.
 
+use crate::retry::TRIES;
 use lab_facade::{BlobSpace, ErrorKind, GcTicket, ObjId, PutCond, Result, StoreError};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -20,6 +21,8 @@ const ID: usize = 33;
 
 #[derive(Default)]
 pub(crate) struct Gc {
+    /// Only for a bug of a test.
+    pin_ends_with_call: bool,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -81,6 +84,13 @@ impl State {
 }
 
 impl Gc {
+    pub fn new(pin_ends_with_call: bool) -> Self {
+        Gc {
+            pin_ends_with_call,
+            ..Gc::default()
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
     }
@@ -93,7 +103,9 @@ impl Gc {
         for id in ids {
             *s.running.entry(*id).or_default() += 1;
         }
-        if let Some(a) = &mut s.active {
+        if let Some(a) = &mut s.active
+            && !self.pin_ends_with_call
+        {
             a.touched.extend(ids);
         }
         Pin {
@@ -138,7 +150,8 @@ impl Gc {
         };
         let data: Vec<u8> = ids.iter().flat_map(|id| id.0).collect();
         let name = format!("{dir}/{number}");
-        blobs.put(&name, &data, PutCond::Always)?;
+        let sum = ObjId::of(&data);
+        store_part(blobs, &name, &data, &sum)?;
         // Only a part that is stored counts, so a failed call can be made
         // again.
         let mut s = self.lock();
@@ -154,7 +167,7 @@ impl Gc {
         a.live.push(Arc::new(LivePart {
             first: *first,
             name,
-            sum: ObjId::of(&data),
+            sum,
             len: data.len(),
         }));
         Ok(())
@@ -177,6 +190,7 @@ impl Gc {
         let mut s = self.lock();
         let a = s.active(t, "stub.gc_finish")?;
         ids.retain(|id| !(pins && a.touched.contains(id)));
+        ids.retain(|id| !(pins && s.running.contains_key(id)));
         // A list can give an id twice.
         ids.retain(|id| s.leaving.insert(*id));
         Ok(ids)
@@ -200,6 +214,57 @@ impl Gc {
     }
 }
 
+/// Stores one part of a live set, as an upload.
+fn store_part(blobs: &dyn BlobSpace, name: &str, data: &[u8], sum: &ObjId) -> Result<()> {
+    let u = match blobs.upload_begin(name) {
+        // A world with no uploads.
+        Err(e) if e.kind == ErrorKind::Unsupported => {
+            return blobs.put(name, data, PutCond::Always).map(drop);
+        }
+        r => r?,
+    };
+    let done = blobs
+        .upload_part(&u, 1, data)
+        .and_then(|v| blobs.upload_complete(&u, &[(1, v)], PutCond::Always));
+    match done {
+        Ok(_) => Ok(()),
+        // The answer got lost: the blob is there as a whole or not at all.
+        Err(e)
+            if e.kind == ErrorKind::Ambiguous
+                && read_part(blobs, name, data.len(), sum)?.is_some() =>
+        {
+            Ok(())
+        }
+        Err(e) => {
+            // What stays goes at the next open.
+            let _ = blobs.upload_abort(&u);
+            Err(e)
+        }
+    }
+}
+
+/// Reads one part of a live set. `None`: the bytes are wrong each time.
+fn read_part(
+    blobs: &dyn BlobSpace,
+    name: &str,
+    len: usize,
+    sum: &ObjId,
+) -> Result<Option<Vec<ObjId>>> {
+    for _ in 0..TRIES {
+        let mut data = vec![0; len];
+        let n = match blobs.get_range(name, 0, &mut data) {
+            Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
+            r => r?,
+        };
+        if n == len && ObjId::of(&data) == *sum {
+            return Ok(Some(
+                data.as_chunks::<ID>().0.iter().map(|c| ObjId(*c)).collect(),
+            ));
+        }
+    }
+    Ok(None)
+}
+
 /// Answers if an id is live. It holds one part at a time. Ids that ascend
 /// load each part once.
 pub(crate) struct LiveSet {
@@ -217,20 +282,62 @@ impl LiveSet {
         else {
             return Ok(false);
         };
-        if self.loaded.as_ref().is_none_or(|(at, _)| *at != k) {
-            let p = &self.parts[k];
-            let mut data = vec![0; p.len];
-            let n = blobs.get_range(&p.name, 0, &mut data)?;
-            // A wrong live set would remove live objects.
-            if n != p.len || ObjId::of(&data) != p.sum {
-                return Err(StoreError::new(ErrorKind::Corrupt, "stub.gc_finish"));
-            }
-            let (ids, _) = data.as_chunks::<ID>();
-            self.loaded = Some((k, ids.iter().map(|c| ObjId(*c)).collect()));
-        }
+        self.load(blobs, k)?;
         Ok(self
             .loaded
             .as_ref()
             .is_some_and(|(_, ids)| ids.binary_search(id).is_ok()))
+    }
+
+    /// Loads part `k`.
+    fn load(&mut self, blobs: &dyn BlobSpace, k: usize) -> Result<()> {
+        if self.loaded.as_ref().is_some_and(|(at, _)| *at == k) {
+            return Ok(());
+        }
+        let p = &self.parts[k];
+        // A wrong live set would remove live objects.
+        let Some(ids) = read_part(blobs, &p.name, p.len, &p.sum)? else {
+            return Err(StoreError::new(ErrorKind::Corrupt, "stub.gc_finish"));
+        };
+        self.loaded = Some((k, ids));
+        Ok(())
+    }
+
+    /// The live ids from `first` to `last`, or `None` when they are more than
+    /// `most`.
+    pub fn between(
+        &mut self,
+        blobs: &dyn BlobSpace,
+        first: &ObjId,
+        last: &ObjId,
+        most: usize,
+    ) -> Result<Option<Vec<ObjId>>> {
+        let start = self.parts.partition_point(|p| p.first <= *first);
+        let end = self.parts.partition_point(|p| p.first <= *last);
+        let mut out: Vec<ObjId> = Vec::new();
+        for k in start.saturating_sub(1)..end {
+            self.load(blobs, k)?;
+            if let Some((_, ids)) = &self.loaded {
+                out.extend(ids.iter().filter(|id| (first..=last).contains(id)));
+            }
+            if out.len() > most {
+                return Ok(None);
+            }
+        }
+        // An id can be fed twice.
+        out.dedup();
+        Ok(Some(out))
+    }
+
+    /// All live ids. Only for a bug of a test: the memory grows.
+    pub fn all(&mut self, blobs: &dyn BlobSpace) -> Result<Vec<ObjId>> {
+        let mut out = Vec::new();
+        for k in 0..self.parts.len() {
+            self.load(blobs, k)?;
+            if let Some((_, ids)) = &self.loaded {
+                out.extend(ids);
+            }
+        }
+        Ok(out)
     }
 }

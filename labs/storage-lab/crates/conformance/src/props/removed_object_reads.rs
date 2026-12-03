@@ -5,7 +5,7 @@
 use super::common::{
     Check, Say, all_gone, all_there, data, gc, get, head, ids, objects, outcome, put, writer,
 };
-use crate::{Backend, Lab, Outcome, Property, Scale};
+use crate::{BOTH, Backend, Lab, Outcome, Property, Scale};
 use lab_facade::{CrashModel, ErrorKind, Exec, ObjReader, Session};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -13,6 +13,7 @@ pub(crate) const PROPERTY: Property = Property {
     name: "removed_object_reads",
     rule: "A reader that was open before the removal gives right bytes or a clean NotFound, as info() says; a get of a live object during a GC that moves it always works",
     backends: &[Backend::FaultWorld, Backend::LocalFs, Backend::S3],
+    models: BOTH,
     run,
 };
 
@@ -50,7 +51,7 @@ fn read(readers: &mut [Reader], objects: &[Vec<u8>], removed: bool, what: &str) 
 }
 
 fn open_readers(lab: &Lab, model: CrashModel) -> Check {
-    let world = (lab.world)(model);
+    let world = lab.new_world(model);
     let s = writer(lab, &world)?;
     let live = objects(1, N, LEN);
     let dead = objects(2, N, LEN);
@@ -103,7 +104,7 @@ fn during_a_gc(lab: &Lab, model: CrashModel) -> Check {
         Scale::Small => 10,
         Scale::Full => 200,
     };
-    let world = (lab.world)(model);
+    let world = lab.new_world(model);
     let s = writer(lab, &world)?;
     let live = objects(4, N, LEN);
     for (i, d) in live.iter().enumerate() {

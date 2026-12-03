@@ -122,8 +122,7 @@ fn verify_gives_good_bad_and_missing() {
     let (w, s) = fresh();
     let ids = put(&*s, 0..2);
     let name = format!("o/{}", ids[1]);
-    let blobs = w.blobs().unwrap();
-    blobs.put(&name, b"wrong", PutCond::Always).unwrap();
+    w.faults().unwrap().damage(Space::Blob, &name, 60).unwrap();
     let mut out = Vec::new();
     let all = [ids[0], ids[1], ObjId::of(b"no")];
     verify_all(&*s, &all, Exec::Auto, &mut out).unwrap();
@@ -241,8 +240,9 @@ fn a_gc_removes_only_dead_objects() {
     live.push(ObjId::of(b"never put"));
     let report = gc(&*s, &live);
     assert_eq!(report.removed_objects, 800);
+    // The stored bytes: each object has a header and a frame.
     let bytes: u64 = (700..1500).map(|i| 100 + i).sum();
-    assert_eq!(report.removed_bytes, bytes);
+    assert!((bytes..bytes + 800 * 64).contains(&report.removed_bytes));
     assert!(exists(&*s, &ids[..700]).iter().all(|e| *e));
     assert!(exists(&*s, &ids[700..]).iter().all(|e| !e));
     let names = w.faults().unwrap().names(Space::Blob);

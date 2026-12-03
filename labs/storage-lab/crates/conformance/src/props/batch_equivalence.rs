@@ -5,13 +5,14 @@
 //! batches of that size only, so that the memory of the test is bounded.
 
 use super::common::{Check, Got, Say, data, get, ids, outcome, slices, writer};
-use crate::{Backend, Lab, Outcome, Property};
+use crate::{BOTH, Backend, Lab, Outcome, Property};
 use lab_facade::{CrashModel, Exec, ObjId, Session, Verdict, exists_all, put_all, verify_all};
 
 pub(crate) const PROPERTY: Property = Property {
     name: "batch_equivalence",
     rule: "put, get, exists and verify give the same for batch sizes 1, 2, max_batch_items, and through the split helper over the limit",
     backends: &[Backend::FaultWorld, Backend::LocalFs, Backend::S3],
+    models: BOTH,
     run,
 };
 
@@ -128,10 +129,10 @@ fn split(s: &dyn Session, items: &[Vec<u8>]) -> Check {
 fn check(lab: &Lab, model: CrashModel) -> Check {
     // Each size gets a new store, so each put is a first put.
     let on_new = |what: String, f: &dyn Fn(&dyn Session) -> Check| {
-        let s = writer(lab, &(lab.world)(model))?;
+        let s = writer(lab, &lab.new_world(model))?;
         f(&*s).map_err(|e| format!("{what}: {e}"))
     };
-    let info = writer(lab, &(lab.world)(model))?.info();
+    let info = writer(lab, &lab.new_world(model))?.info();
     let max = info
         .max_batch_items
         .min(info.max_batch_bytes / ITEM)
