@@ -1,0 +1,7 @@
+2026-12-03T03:33:20Z cell chunk-macos: warm-up, 2 warm, 1 cold
+2026-12-03T03:33:20Z build macos (for chunk-macos)
+2026-12-03T03:33:31Z run chunk-macos warmup seq=0 attempt=1 status=loaded rc=0
+2026-12-03T03:33:40Z run chunk-macos warm seq=1 attempt=1 status=loaded rc=0
+2026-12-03T03:33:49Z run chunk-macos warm seq=2 attempt=1 status=loaded rc=0
+2026-12-03T03:35:09Z run chunk-macos cold seq=1 attempt=1 status=loaded rc=0
+2026-12-03T03:35:09Z done
