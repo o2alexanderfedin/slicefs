@@ -268,6 +268,37 @@ impl Cases {
     }
 }
 
+/// The different failures of the runs of one case. A wrong answer of one run
+/// must not hide a loss in another one.
+#[derive(Default)]
+pub struct Failures {
+    texts: Vec<String>,
+    kinds: BTreeSet<String>,
+}
+
+impl Failures {
+    /// The most texts of one case.
+    const MOST: usize = 6;
+
+    /// Two texts that differ only in numbers are one kind. The part before the
+    /// first colon says which run it was.
+    pub fn add(&mut self, run: &str, why: String) {
+        for why in why.split(" // ") {
+            let kind = why.chars().filter(|c| !c.is_ascii_digit()).collect();
+            if self.kinds.insert(kind) && self.texts.len() < Self::MOST {
+                self.texts.push(format!("{run}: {why}"));
+            }
+        }
+    }
+
+    pub fn done<T>(self, value: T) -> Check<T> {
+        match self.texts.is_empty() {
+            true => Ok(value),
+            false => Err(self.texts.join(" // ")),
+        }
+    }
+}
+
 /// The ids of all pages, in the order of the pages.
 pub fn scan(s: &dyn Session, limit: usize) -> Check<Vec<ObjId>> {
     let mut out = Vec::new();

@@ -9,8 +9,8 @@
 //! goes on, or a new open works.
 
 use super::common::{
-    Cases, Check, Say, all_there, gc, head_number, ids, next_head, objects, put, record, replay,
-    writer,
+    Cases, Check, Failures, Say, all_there, gc, head_number, ids, next_head, objects, put, record,
+    replay, writer,
 };
 use crate::gate::{Beside, OTHER, View, beside, stops};
 use crate::{BOTH, Backend, Lab, Outcome, Property};
@@ -241,12 +241,14 @@ fn each_stop(lab: &Lab, model: CrashModel, way: Way) -> Check<bool> {
     let calls = view.calls().len();
     drop(s);
     let mut stopped = 0;
+    let mut failures = Failures::default();
     for at in stops(calls, STOPS) {
-        let how = one(lab, model, way, at)
-            .map_err(|e| format!("stopped at call {at} of {calls}: {e}"))?;
-        stopped += usize::from(how != Beside::NotStopped);
+        match one(lab, model, way, at) {
+            Ok(how) => stopped += usize::from(how != Beside::NotStopped),
+            Err(e) => failures.add(&format!("stopped at call {at} of {calls}"), e),
+        }
     }
-    Ok(stopped > 0)
+    failures.done(stopped > 0)
 }
 
 fn run(lab: &Lab, model: CrashModel) -> Outcome {

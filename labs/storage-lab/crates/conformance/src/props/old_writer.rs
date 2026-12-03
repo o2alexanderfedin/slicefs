@@ -17,8 +17,8 @@
 //! and the refs. Two hosts need an S3 store, so they have only AckDurable.
 
 use super::common::{
-    Cases, Check, Say, all_there, feed, gc, head, head_number, ids, next_head, objects, put,
-    record, replay, slices, writer,
+    Cases, Check, Failures, Say, all_there, feed, gc, head, head_number, ids, next_head, objects,
+    put, record, replay, slices, writer,
 };
 use crate::gate::{Beside, OTHER, View, beside, stops};
 use crate::{BOTH, Backend, Lab, Outcome, Property};
@@ -335,8 +335,27 @@ fn look(r: &Run, s: &dyn Session, number: usize, records: &[usize], what: &str) 
     Ok(())
 }
 
-/// One run. Gives how the new writers ran beside the old call.
+/// One run. Gives how the new writers ran beside the old call. A wrong answer
+/// of the old writer does not stop the run: the loss is worse.
 fn one(lab: &Lab, model: CrashModel, call: Call, way: Way, at: u64) -> Check<Beside> {
+    let mut answers = Vec::new();
+    let r = run_one(lab, model, call, way, at, &mut answers);
+    let texts: Vec<String> = match r {
+        Ok(how) if answers.is_empty() => return Ok(how),
+        Ok(_) => answers,
+        Err(e) => answers.into_iter().chain([e]).collect(),
+    };
+    Err(texts.join(" // "))
+}
+
+fn run_one(
+    lab: &Lab,
+    model: CrashModel,
+    call: Call,
+    way: Way,
+    at: u64,
+    answers: &mut Vec<String>,
+) -> Check<Beside> {
     let r = Run::new(lab, model, call, way)?;
     let ticket = r.ticket()?;
     let lost = match call {
@@ -360,9 +379,10 @@ fn one(lab: &Lab, model: CrashModel, call: Call, way: Way, at: u64) -> Check<Bes
         return Ok(how);
     }
     let saw = saw?;
-    answer(&r, &saw, &got, lost)?;
+    if let Err(e) = answer(&r, &saw, &got, lost) {
+        answers.push(e);
+    }
     let third = saw.third;
-    fenced(&r, &*third)?;
     // What the newest writer sees now and later.
     let number = match way.commits {
         true => 11,
@@ -401,8 +421,16 @@ fn one(lab: &Lab, model: CrashModel, call: Call, way: Way, at: u64) -> Check<Bes
         &records,
         "after the GC of the newest writer",
     )?;
-    put(&*third, &r.sets.staged)?;
+    // When they are dead, only the writer after the crash puts them again. So
+    // nothing hides what the old call left behind.
+    let again = way.gc != NewGc::StagedDead;
+    if again {
+        put(&*third, &r.sets.staged)?;
+    }
     next_head(&*third, 12)?;
+    if let Err(e) = fenced(&r, &*third) {
+        answers.push(e);
+    }
     drop(third);
     let Run {
         sets,
@@ -432,11 +460,13 @@ fn one(lab: &Lab, model: CrashModel, call: Call, way: Way, at: u64) -> Check<Bes
         ));
     }
     all_there(&*s, &sets.live, &format!("{what}: live object"))?;
-    all_there(
-        &*s,
-        &sets.staged,
-        &format!("{what}: object that was staged"),
-    )?;
+    if again {
+        all_there(
+            &*s,
+            &sets.staged,
+            &format!("{what}: object that was staged"),
+        )?;
+    }
     if way.commits {
         all_there(&*s, &sets.hit, &format!("{what}: object that was hit"))?;
         all_there(&*s, &sets.new, &format!("{what}: new object"))?;
@@ -497,12 +527,14 @@ fn each_stop(lab: &Lab, model: CrashModel, call: Call, way: Way) -> Check<Option
         return Ok(None);
     }
     let mut stopped = 0;
+    let mut failures = Failures::default();
     for at in stops(calls, STOPS) {
-        let how = one(lab, model, call, way, at)
-            .map_err(|e| format!("stopped at call {at} of {calls}: {e}"))?;
-        stopped += usize::from(how != Beside::NotStopped);
+        match one(lab, model, call, way, at) {
+            Ok(how) => stopped += usize::from(how != Beside::NotStopped),
+            Err(e) => failures.add(&format!("stopped at call {at} of {calls}"), e),
+        }
     }
-    Ok(Some(stopped > 0))
+    failures.done(Some(stopped > 0))
 }
 
 fn run(lab: &Lab, model: CrashModel) -> Outcome {
