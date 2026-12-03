@@ -694,6 +694,10 @@ impl Store {
             return Ok(());
         }
         let Some(idx) = self.idx_of(g.pack)? else {
+            if self.fs.len(FileKey::new(Ns::Pack, g.pack))?.is_none() {
+                // An older session removed it late.
+                self.known.lock().unwrap().remove(&g.pack);
+            }
             return Ok(());
         };
         if idx.count == g.dead.len() as u64 {

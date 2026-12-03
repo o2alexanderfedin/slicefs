@@ -8,19 +8,29 @@ use common::run;
 use lab_conformance::{Outcome, all};
 use lab_proto_a::Place;
 
-/// Local files have no lost response, no wrong list and no upload, so these
-/// properties do not run there. That is never a pass.
+/// Local files have no wrong list and no upload, and a barrier on blobs that
+/// are durable at once makes no sync that can fail. So these properties do not
+/// run there. That is never a pass.
 fn cannot_run(name: &str, place: Place, model: &str) -> bool {
     let local = place == Place::Local || (place == Place::Auto && model == "DirtyWindow");
-    let names = ["ambiguous_outcome", "sweep_tolerance", "abandoned_uploads"];
-    local && names.contains(&name)
+    match name {
+        "sweep_tolerance" | "abandoned_uploads" => local,
+        "failed_sync" => !local && model == "AckDurable",
+        _ => false,
+    }
 }
 
-/// Blobs that are not durable at once can show a cut put after a crash, and
-/// there is no other way to write a blob as a whole. S3 does not cut a put.
-/// `auto` never uses blobs of this kind.
+/// The pairs that `auto` never uses. Two hosts cannot share local files. And
+/// blobs that are not durable at once are not written again after a failed
+/// sync: on S3 there is no such sync.
 fn known_fail(name: &str, place: Place, model: &str) -> bool {
-    place == Place::Remote && model == "DirtyWindow" && name == "torn_writes"
+    match (place, model) {
+        (Place::Local, "AckDurable") => {
+            ["old_writer", "two_openers", "two_hosts"].contains(&name)
+        }
+        (Place::Remote, "DirtyWindow") => name == "failed_sync",
+        _ => false,
+    }
 }
 
 fn check(name: &str, place: Place) {

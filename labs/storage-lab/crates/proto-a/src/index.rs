@@ -362,6 +362,20 @@ impl Index {
         self.forget(&old)
     }
 
+    /// Makes own runs of the ones that can have dead entries. An older session
+    /// whose GC is in the head can still remove the Idx files of these.
+    pub fn own_runs(&self, number: &dyn Fn() -> u64) -> Result<()> {
+        loop {
+            let runs = self.runs();
+            let raw = runs.iter().skip_while(|r| !r.raw).take_while(|r| r.raw);
+            let part: Vec<Arc<Run>> = raw.take(WIDE).cloned().collect();
+            if part.is_empty() {
+                return Ok(());
+            }
+            self.join(&part, number())?;
+        }
+    }
+
     /// Makes one run of some that are in a row.
     fn join(&self, old: &[Arc<Run>], num: u64) -> Result<()> {
         let mut out = Writer::new(FileKey::new(Ns::Run, num), ENTRY);

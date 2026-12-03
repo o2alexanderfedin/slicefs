@@ -232,6 +232,9 @@ impl Store {
         runs.splice(0..0, new);
         *self.known.lock().unwrap() = known;
         self.index.set(mem.into_iter().collect(), runs, dead);
+        if self.writer {
+            self.index.own_runs(&number)?;
+        }
         Ok(())
     }
 
@@ -437,6 +440,7 @@ impl Store {
         let dead = self.index.dead();
         let runs = self.find_new(&mut known, dead.as_ref(), false, &mut mem)?;
         self.index.adopt(runs);
+        self.index.own_runs(&|| self.number())?;
         let new = known.difference(&before).copied();
         self.known.lock().unwrap().extend(new);
         Ok(())

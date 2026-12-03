@@ -254,6 +254,14 @@ impl BlobFiles {
         Ok(())
     }
 
+    /// The upload is gone, so it starts again at the next try. The staging
+    /// file still has all bytes.
+    fn start_again(o: &mut Open, e: StoreError) -> StoreError {
+        (o.upload, o.sent) = (None, 0);
+        o.parts.clear();
+        StoreError::with(ErrorKind::Transient, "seal", e)
+    }
+
     /// Sends one part of the staging file.
     fn send(&self, num: u64, o: &mut Open, len: u64) -> Result<()> {
         if o.upload.is_none() {
@@ -269,7 +277,10 @@ impl BlobFiles {
         let mut data = self.part.lock().unwrap();
         self.staged(num, o, o.sent, len, &mut data)?;
         let number = o.parts.len() as u32 + 1;
-        let v = again_idempotent(|| self.blobs().upload_part(u, number, &data))?;
+        let v = match again_idempotent(|| self.blobs().upload_part(u, number, &data)) {
+            Err(e) if e.kind == ErrorKind::NotFound => return Err(Self::start_again(o, e)),
+            r => r?,
+        };
         o.parts.push((number, v));
         o.sent += len;
         Ok(())
@@ -294,10 +305,7 @@ impl BlobFiles {
                     return Ok(());
                 }
                 if e.kind == ErrorKind::NotFound {
-                    // The upload is gone, so it starts again.
-                    (o.upload, o.sent) = (None, 0);
-                    o.parts.clear();
-                    return Err(StoreError::with(ErrorKind::Transient, "seal", e));
+                    return Err(Self::start_again(o, e));
                 }
             } else if !passing(e.kind) {
                 return Err(e);

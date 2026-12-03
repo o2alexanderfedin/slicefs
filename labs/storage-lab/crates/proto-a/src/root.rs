@@ -311,3 +311,81 @@ impl Head {
         Err(StoreError::new(ErrorKind::Transient, "open"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A server whose answers get lost. The first request arrives late.
+    #[derive(Default)]
+    struct Late {
+        value: Mutex<Option<(Vec<u8>, Version)>>,
+        late: Mutex<Option<Vec<u8>>>,
+        lose: AtomicBool,
+    }
+
+    impl HeadCell for Arc<Late> {
+        fn get(&self) -> Result<Option<(Vec<u8>, Version)>> {
+            Ok(self.value.lock().unwrap().clone())
+        }
+
+        fn swap(&self, expected: Option<&Version>, new: &[u8]) -> Result<Version> {
+            if self.lose.load(Ordering::SeqCst) {
+                self.late.lock().unwrap().get_or_insert(new.to_vec());
+                return Err(StoreError::new(ErrorKind::Ambiguous, "swap"));
+            }
+            let mut v = self.value.lock().unwrap();
+            if v.as_ref().map(|(_, v)| v) != expected {
+                return Err(StoreError::new(ErrorKind::CasConflict, "swap"));
+            }
+            let version = Version(blake3::hash(new).as_bytes().to_vec());
+            *v = Some((new.to_vec(), version.clone()));
+            Ok(version)
+        }
+
+        fn sync(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A11: the head is still the old one, but the request can be on its way.
+    /// So the outcome is unknown, and a later read shows the new head.
+    #[test]
+    fn a_request_that_can_still_arrive_is_ambiguous() {
+        let late = Arc::new(Late::default());
+        let head = Head::new(Box::new(late.clone()));
+        let seen = head.take_over().unwrap();
+        let next = seen.root.next();
+        late.lose.store(true, Ordering::SeqCst);
+        let e = head.swap(seen.at.as_ref(), &next).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Ambiguous);
+        assert_eq!(head.read().unwrap().root, seen.root);
+        late.lose.store(false, Ordering::SeqCst);
+        let arrived = late.late.lock().unwrap().take().unwrap();
+        late.swap(seen.at.as_ref(), &arrived).unwrap();
+        assert_eq!(head.read().unwrap().root, next);
+        // The second try of the same change is no second change.
+        head.swap(seen.at.as_ref(), &next).unwrap();
+        assert_eq!(head.read().unwrap().root, next);
+    }
+
+    #[test]
+    fn a_root_comes_back_as_it_was_and_damage_is_found() {
+        let head = HeadRecord {
+            number: 7,
+            root: Some(ObjId::of(b"x")),
+            payload: vec![1, 2, 3],
+        };
+        let mut r = Root::none().with_head(4, 9, head);
+        r.dead = Some(0);
+        let d = r.encode();
+        assert_eq!(Root::decode(&d), Some(r));
+        for at in 0..d.len() {
+            let mut bad = d.clone();
+            bad[at] ^= 1;
+            assert_eq!(Root::decode(&bad), None);
+            assert_eq!(Root::decode(&d[..at]), None);
+        }
+    }
+}
