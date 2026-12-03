@@ -4,7 +4,7 @@
 use crate::files::{FileKey, FileStore, Ns, ReadReq, epoch_of, list_all};
 use crate::gc::{Gate, GcBox};
 use crate::index::{Index, Run};
-use crate::journal::{Journal, View};
+use crate::journal::{Journal, Tail};
 use crate::pack::{self, MAX_OBJECT};
 use crate::root::{Head, Root, Seen};
 use crate::sorted::{ENTRY, ID, Loc, Sorted, Writer, encode_all, entry};
@@ -849,8 +849,15 @@ impl Store {
     pub fn replay(&self, f: &mut dyn FnMut(lab_facade::Lsn, &[u8]) -> Result<()>) -> Result<()> {
         if !self.writer {
             // Another session can have written since the open.
-            let covers = self.head.read()?.root.covers;
-            return View::of_reader(&*self.fs, &covers)?.replay(&*self.fs, f);
+            let mut tail = Tail::default();
+            for _ in 0..RELOADS {
+                let seen = self.head.read()?;
+                let same = || Ok(self.head.read()?.at == seen.at);
+                if tail.step(&*self.fs, &seen.root.covers, &same, f)? {
+                    return Ok(());
+                }
+            }
+            return err(ErrorKind::Transient, "replay");
         }
         let (one, root) = self.publisher("replay")?;
         let view = self.log.lock().unwrap().view(&root.covers);
