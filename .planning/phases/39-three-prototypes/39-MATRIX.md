@@ -201,38 +201,38 @@ came to its limit.
 
 ## What did not run
 
-| What | Command, from the root of the repository |
+Run these from the root of the repository. `$DIR` is a directory on the disk to
+test.
+
+| What | Command |
 |---|---|
-| All 13 S3 properties (small scale), one server | the S3 block below |
-| All 13 S3 properties (full scale), one server | the S3 block below, with `--full` at the end of its `run` line |
-| Full scale in the fault world | `$RUN --place fault --full --limit-s 14400` |
-| Full scale on a real directory | `TMPDIR=$DIR $RUN --place local --full --limit-s 14400` |
-| 1 GiB (gate G2) in the fault world | `$RUN --place fault --full --property bounded_memory --limit-s 3600` |
-| 1 GiB on a real directory | `TMPDIR=$DIR $RUN --place local --full --property bounded_memory --limit-s 3600` |
-| 1 GiB on S3 | the S3 block below, with `--full --property bounded_memory` at the end of its `run` line |
+| Full scale, fault world | `cargo +1.100.0 run --release --manifest-path labs/storage-lab/Cargo.toml -p lab-matrix -- run --place fault --full --limit-s 14400` |
+| Full scale, real directory | `TMPDIR=$DIR cargo +1.100.0 run --release --manifest-path labs/storage-lab/Cargo.toml -p lab-matrix -- run --place local --full --limit-s 14400` |
+| 1 GiB (gate G2), fault world | `cargo +1.100.0 run --release --manifest-path labs/storage-lab/Cargo.toml -p lab-matrix -- run --place fault --full --property bounded_memory --limit-s 3600` |
+| 1 GiB, real directory | `TMPDIR=$DIR cargo +1.100.0 run --release --manifest-path labs/storage-lab/Cargo.toml -p lab-matrix -- run --place local --full --property bounded_memory --limit-s 3600` |
+| All 13 S3 properties, small scale | the S3 steps below with no `MORE` |
+| All 13 S3 properties, full scale | the S3 steps below with `MORE=--full` |
+| 1 GiB on S3 | the S3 steps below, with `--full --property bounded_memory` typed in the place of `$MORE` |
 
-`$DIR` is a directory on the disk to test. `$RUN` is:
-
-```sh
-RUN="cargo +1.100.0 run --release --manifest-path labs/storage-lab/Cargo.toml -p lab-matrix -- run"
-```
-
-In zsh, write `${=RUN}` where the table has `$RUN`.
-
-The S3 block, for `SERVER=versitygw` and then for `SERVER=rustfs`:
+The S3 steps, first with `SERVER=versitygw`, then with `SERVER=rustfs`:
 
 ```sh
 eval "$(labs/storage-lab/scripts/emulator.sh start "$SERVER")"
-cargo +1.100.0 run --release --manifest-path labs/storage-lab/Cargo.toml -p lab-matrix -- run --place s3 --limit-s 3600
+cargo +1.100.0 run --release --manifest-path labs/storage-lab/Cargo.toml -p lab-matrix -- run --place s3 --limit-s 3600 $MORE
 labs/storage-lab/scripts/emulator.sh stop "$SERVER"
 ```
 
-The same S3 runs at the small scale are also in the ignored test `s3_server`.
-That test is red now, because C does not open. The ignored test
-`directory_with_real_syncs` has the real-sync runs. Neither test was started:
-the runs above used the program.
+The time limits are guesses. The options were checked with `--limit-s 0`, which
+starts no row.
 
 Also NOT RUN: Linux, real S3, a power loss, the bench and the product tests.
+
+## The two tests by hand
+
+| Test | State | Command |
+|---|---|---|
+| `directory_with_real_syncs` | ran one time: ok | `cargo +1.100.0 test --manifest-path labs/storage-lab/Cargo.toml -p lab-matrix --test matrix -- --ignored --exact directory_with_real_syncs` |
+| `s3_server` | NOT RUN. It will fail, because C does not open on S3 | `cargo +1.100.0 test --manifest-path labs/storage-lab/Cargo.toml -p lab-matrix --test matrix -- --ignored --exact s3_server`, between the start and the stop of the S3 steps |
 
 ## The size and the time of each candidate
 
@@ -240,23 +240,22 @@ Also NOT RUN: Linux, real S3, a power loss, the bench and the product tests.
 |---|---|---|---|
 | Code lines in `src`, no unit tests | 3277 | 2619 | 2825 |
 | Code lines in `tests` | 681 | 611 | 539 |
-| Start, as each summary says | 10:01 UTC | 10:01 UTC | 10:01 UTC |
-| Last commit in the crate | 10:37 UTC | 10:58 UTC | 11:06 UTC |
-| Time from start to last commit | 36 minutes | 57 minutes | 65 minutes |
+| Time, from the common base commit to the last commit in the crate | 36 min | 58 min | 65 min |
 
-Git has no start time, so the start comes from the summaries. They also count
-the writing of the summary: A says 42 minutes, B 61 and C 65.
+The base is `d6bf38a` (10:00 UTC) for all three. The summaries of A and B also
+count the writing of the summary: A says 42 minutes, B says 61.
 
-Lines, for all three with one command. It leaves out empty lines, comment lines
-and the unit tests at the end of a source file. So the `tests` row does not
-have those unit tests (B and C have some, A has none).
+The lines, with one command. It leaves out empty lines, comment lines and the
+unit tests at the end of a source file. So no row has those unit tests. B and C
+have some, A has none.
 
 ```sh
 for p in a b c; do for d in src tests; do find labs/storage-lab/crates/proto-$p/$d -name '*.rs' -exec awk 'FNR==1{t=0} /^#\[cfg\(test\)\]/{t=1} !t&&!/^[[:space:]]*($|\/\/)/{n++} END{print n+0}' {} + | awk -v p="proto-$p $d" '{s+=$1}END{print p,s}'; done; done
 ```
 
-The last commit, with `a`, `b` or `c` for `X`:
+The time, with one command. The number is the time of the base commit, as
+`git log -1 --date=unix --format=%cd d6bf38a` prints it.
 
 ```sh
-git log -1 --format=%cI 6fa4ee5 -- labs/storage-lab/crates/proto-X
+git log --no-merges --date=unix --format="T %cd" --name-only d6bf38a..6fa4ee5 -- labs/storage-lab/crates/proto-a labs/storage-lab/crates/proto-b labs/storage-lab/crates/proto-c | awk -v start=1796292043 '/^T /{t=$2} /proto-[abc]/{split($0,f,"/"); p=f[4]; if(!(p in end)||t>end[p])end[p]=t} END{for(p in end)printf "%s %d min\n",p,(end[p]-start)/60}' | sort
 ```
