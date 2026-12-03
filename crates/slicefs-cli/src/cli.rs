@@ -5,14 +5,35 @@
 //! - `unmount`  — unmount a SliceFS volume
 //! - `seed`     — ingest files from a source directory into a store
 //! - `gc`       — run offline garbage collection
-//! - `snapshot` — create, list, and switch snapshots
+//! - `rehash`   — move every object of a store to another hash
 //! - `stats`    — show store statistics (dedup ratio, block counts, etc.)
-//! - `scrub`    — verify integrity of all stored blocks by re-hashing
+//! - `scrub`    — check every stored object and list the files that a bad
+//!   object damages
+//! - `root`     — `root list` shows the refs of a store (branches, tags,
+//!   pins); `root create` makes a branch at an empty commit
+//! - `pin`      — `pin add`, `pin list` and `pin rm` keep a commit alive
+//!   through GC
 
 use std::path::PathBuf;
 
 use chunk_store::ChunkProfile;
+use metadata::registry::RefKind;
+use crate::content::SaltOpt;
 use clap::{Parser, Subcommand};
+
+/// The default of `--compression`. A replay outside a mount (`root commit`)
+/// writes new data with it too.
+pub const DEFAULT_COMPRESSION: &str = "zstd:3";
+
+/// The exit status block of `slicefs scrub --help` (clap prints it as is,
+/// after the options). `docs/user/scrub.md` has the same block.
+pub const SCRUB_EXIT_HELP: &str = "\
+Exit status:
+  0    the store is clean
+  1    damage found: a bad object, or a metadata node that cannot be read
+  2    scrub could not run: no store, a legacy store, a refused header,
+       segments that do not load, or no temp folder in <store>/gc-tmp
+  101  an internal error (a panic); Rust prints the cause";
 
 /// SliceFS deduplicating filesystem
 #[derive(Parser, Debug)]
@@ -53,19 +74,14 @@ pub enum Cmd {
         /// - flush-on-fsync: keep up to 4 MiB of records in RAM; write them to
         ///   the log at fsync, at a commit, or when they pass 4 MiB
         /// - periodic: as flush-on-fsync, and also sync the log every 5 s
-        /// - no-wal: no write-ahead log (testing only; data loss on crash)
+        /// - no-wal: no request log; commits and ref changes are still written
+        ///   and synced, requests since the last commit are lost on a crash
         ///
         /// After a crash with no fsync, flush-on-fsync and periodic can lose up
         /// to the last 4 MiB of records, and a file can come back shorter: a
         /// correct first part of the data that was written.
-        #[arg(long, value_name = "STRATEGY")]
+        #[arg(long, value_name = "STRATEGY", value_parser = ["per-op", "flush-on-fsync", "periodic", "no-wal"])]
         wal_strategy: Option<String>,
-        /// Mount a specific snapshot read-only (by version number or name).
-        #[arg(long)]
-        snapshot: Option<String>,
-        /// Automatically create a snapshot on clean unmount.
-        #[arg(long, default_value_t = false)]
-        auto_snapshot: bool,
         /// FUSE-T backend (macOS): fskit, the default and only backend.
         /// Needs the FUSE-T extension enabled in System Settings.
         #[arg(long, value_name = "BACKEND")]
@@ -74,7 +90,11 @@ pub enum Cmd {
         #[arg(long, default_value_t = false)]
         force: bool,
         /// Commit metadata every SECS seconds while mounted, when something
-        /// changed (0 = only at unmount). A crash loses at most about this much.
+        /// changed (0 = only at unmount). A commit also syncs the write log.
+        /// With per-op (the default), a crash of the daemon loses no
+        /// completed request; a power loss can lose the changes of about the
+        /// last SECS seconds that no fsync synced. With no-wal, a crash of
+        /// the daemon can also lose that much.
         #[arg(long, value_name = "SECS", default_value_t = crate::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS)]
         commit_interval: u64,
         /// GC the stored objects while mounted: at most every SECS seconds,
@@ -88,9 +108,9 @@ pub enum Cmd {
         /// Compression of new file data in this mount: `zstd`, `zstd:LEVEL`
         /// (1-22) or `none`. Data already stored keeps its form, so this can
         /// change at each mount.
-        #[arg(long, value_name = "SPEC", default_value = "zstd:3", value_parser = crate::content::parse_compression)]
+        #[arg(long, value_name = "SPEC", default_value = DEFAULT_COMPRESSION, value_parser = crate::content::parse_compression)]
         compression: i32,
-        /// Hash of the IDs of new objects (`blake3-256`). Default: the hash
+        /// Hash of the IDs of new objects (`blake3-256` or `sha256`). Default: the hash
         /// that the store records (blake3-256 for a new store). A new hash is
         /// recorded; objects of the old hash stay readable.
         #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]
@@ -128,12 +148,35 @@ pub enum Cmd {
         /// kept under its limit by its own writer instead.
         #[arg(long, value_name = "SECS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..=u64::MAX / 1000))]
         dirty_expire: u64,
+        /// Byte cap of the metadata node cache (the decoded nodes of the
+        /// metadata trees). This is memory that the daemon may use, beside
+        /// --dirty-budget. SIZE is bytes, or a number with K, M or G
+        /// (1024-based). Default 64M. A small cap makes metadata reads
+        /// slower; it does not change any result.
+        #[arg(long, value_name = "SIZE", default_value = "64M", value_parser = crate::content::parse_meta_cache_bytes)]
+        meta_cache_size: usize,
         /// Request worker threads. Default on Linux: half the CPUs, at least
         /// 1 and at most 8; default on macOS: 1. With 1, each request runs
         /// on the FUSE reader thread. At least 1; an explicit value above 8
         /// is allowed.
         #[arg(long, value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         workers: Option<usize>,
+        /// The ref to mount: a branch mounts writable, a tag or a pin
+        /// read-only. A temporary branch is refused: keep it as a branch
+        /// first (root set ... kind branch). A full ID, a name, or an ID
+        /// prefix of at least 6 hex digits. Default: the default branch of
+        /// the store.
+        #[arg(long, value_name = "REF")]
+        root: Option<String>,
+        /// Mount the commit HASH (66 hex digits) through a new temporary
+        /// branch. Needs --temp.
+        #[arg(long, value_name = "HASH", requires = "temp", conflicts_with = "root")]
+        commit: Option<String>,
+        /// With --commit: make a temporary branch at the commit and mount it
+        /// writable. A clean unmount removes the temporary branch and prints
+        /// its final commit.
+        #[arg(long, requires = "commit")]
+        temp: bool,
     },
 
     /// Unmount a SliceFS filesystem mounted at the given path.
@@ -151,7 +194,7 @@ pub enum Cmd {
         store: PathBuf,
         /// Source directory to ingest.
         source_dir: PathBuf,
-        /// Hash of the IDs of new objects (`blake3-256`). Default: the hash
+        /// Hash of the IDs of new objects (`blake3-256` or `sha256`). Default: the hash
         /// that the store records (blake3-256 for a new store). A new hash is
         /// recorded; objects of the old hash stay readable.
         #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]
@@ -162,6 +205,13 @@ pub enum Cmd {
         /// with another profile is refused.
         #[arg(long, value_name = "MIN/AVG/MAX", value_parser = crate::content::parse_chunk_profile)]
         chunk_profile: Option<ChunkProfile>,
+        /// A per-store salt for the cut points of the metadata trees of a
+        /// new store: `random` (32 bytes from /dev/urandom) or 64 lowercase
+        /// hex digits. Default: no salt, so equal metadata gives equal tree
+        /// nodes in every store. The salt is fixed when the store is made;
+        /// an existing store refuses another salt.
+        #[arg(long, value_name = "random|HEX", value_parser = crate::content::parse_boundary_salt)]
+        boundary_salt: Option<SaltOpt>,
     },
 
     /// Run offline garbage collection on a SliceFS block store.
@@ -171,24 +221,26 @@ pub enum Cmd {
     Gc {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
-        /// Full GC: an exact mark (sorted temp files in the store) and no
+        /// Full GC: compact every pack with a dead record and punch no
         /// holes, so every dead object goes. Slower than the normal GC,
-        /// which can keep a few dead objects. RAM: in both modes the walk
-        /// of the mark is bounded (it sorts its keys in a 4 MiB buffer and
-        /// temp files); the normal GC also holds a Bloom filter of about
-        /// 1.25 bytes per stored object. Disk: no temp file while the keys
-        /// fit in the buffer; else about 33 bytes per key per root (about 3
-        /// keys per file), up to twice that at the last merge, and with
-        /// --full also the exact mark (about 33 bytes per object, up to
-        /// twice that). A GC that has not that much free space (plus a
-        /// reserve of 1 %, at least 64 MiB) does not start, and deletes
-        /// nothing.
+        /// which punches mostly live packs and can leave dead records that
+        /// no whole 4 KiB block holds. RAM: both modes have an exact mark
+        /// in sorted temp files in the store, so RAM does not grow with the
+        /// file or ref count. Disk: no temp file while the keys fit in
+        /// a 4 MiB buffer; else about 33 bytes per key per root (about 3
+        /// keys per file), up to twice that at the last merge, and the
+        /// exact mark (about 33 bytes per object, up to twice that). With
+        /// less free space than that (plus a reserve of 1 %, at least 64
+        /// MiB), the GC marks in RAM instead: no temp file, about 4.7 bits
+        /// per object (at most a quarter of the RAM, 64 MiB to 4 GiB; a
+        /// larger store runs in up to 64 passes). It frees space mostly by
+        /// punching holes.
         #[arg(long)]
         full: bool,
     },
 
     /// Convert an offline store to another hash: rewrite every live
-    /// object, switch the root and every snapshot in one step, record the
+    /// object, switch the head and every ref in one step, record the
     /// hash, and free the old objects with a full GC. The store must not be
     /// mounted.
     Rehash {
@@ -203,16 +255,7 @@ pub enum Cmd {
         store: PathBuf,
     },
 
-    /// Manage snapshots for a SliceFS block store.
-    ///
-    /// Snapshots capture an immutable point-in-time view of the filesystem.
-    /// The store must NOT be mounted when running snapshot commands.
-    Snapshot {
-        #[command(subcommand)]
-        action: SnapshotAction,
-    },
-
-    /// Show store statistics: dedup ratio, block counts, snapshot info, refcount distribution.
+    /// Show store statistics: dedup ratio, block counts, refcount distribution.
     ///
     /// Works on both mounted and unmounted stores (read-only scan).
     Stats {
@@ -220,13 +263,306 @@ pub enum Cmd {
         store: PathBuf,
     },
 
-    /// Verify integrity of all stored blocks by re-hashing content.
+    /// Check every stored object and list the files that a bad object damages.
     ///
-    /// Exits 0 on a clean store, non-zero if any corruption is detected.
+    /// It reads each object of the live root and of each ref once and
+    /// checks its CRC and its hash. When it finds damage, it walks the
+    /// directories again and prints the paths that use each bad object. On a
+    /// mounted store, writes that are not committed yet are not checked.
+    #[command(after_help = SCRUB_EXIT_HELP)]
     Scrub {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
     },
+
+    /// Branches, tags and pins of a store.
+    ///
+    /// `root list` reads a store that a mount holds: it asks the mount. On a
+    /// mounted store, the mount runs the commands that change refs.
+    Root {
+        #[command(subcommand)]
+        cmd: RootCmd,
+    },
+
+    /// Pins keep a commit alive through GC.
+    ///
+    /// `pin list` reads a store that a mount holds: it asks the mount. On a
+    /// mounted store, the mount runs `pin add` and `pin rm`.
+    Pin {
+        #[command(subcommand)]
+        cmd: PinCmd,
+    },
+}
+
+/// The kind of ref that `--kind` selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum KindArg {
+    Branch,
+    Tag,
+    Pin,
+    Temp,
+}
+
+impl KindArg {
+    /// The registry kind.
+    pub fn kind(self) -> RefKind {
+        match self {
+            KindArg::Branch => RefKind::Branch,
+            KindArg::Tag => RefKind::Tag,
+            KindArg::Pin => RefKind::Pin,
+            KindArg::Temp => RefKind::Temp,
+        }
+    }
+}
+
+/// The `slicefs root` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum RootCmd {
+    /// Make a branch at an empty commit and print its ID.
+    ///
+    /// The new branch holds an empty root directory and has no parent. On a
+    /// mounted store, the mount runs the command.
+    Create {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// A name for the branch (not empty, no leading `-`, no control
+        /// character, at most 255 bytes, not the text of an ID).
+        #[arg(long, allow_hyphen_values = true)]
+        name: Option<String>,
+    },
+
+    /// List the refs of a store: ID prefix, kind, name, target commit,
+    /// parent, creation time, expiry, default and mounted.
+    ///
+    /// Takes no lock. When a mount runs, it asks the mount for its refs;
+    /// else it reads the store. With `--json` it prints one object with
+    /// `schema`, full IDs and full commit hashes.
+    List {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// Show only refs of this kind (default: all kinds).
+        #[arg(long, value_enum)]
+        kind: Option<KindArg>,
+    },
+
+    /// Set one property of a ref (the target and every commit stay the same).
+    ///
+    /// Rename a ref with `set <store> <ref> name <new>`. `default` takes no
+    /// value: `set <store> <ref> default` makes a branch the default branch
+    /// and takes the property from the old default. `expires` is written by
+    /// `pin add --ttl`; remove it with `unset`. `kind branch` keeps a
+    /// temporary branch: it becomes a branch and loses its end time (no other
+    /// kind change is allowed). Any other key takes a value of free text. On
+    /// a mounted store, the mount runs the command.
+    Set {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The ref: a full ID, a name, or an ID prefix of at least 6 hex
+        /// digits.
+        #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: String,
+        /// The property: `name`, `default`, `kind` (only `kind branch`, to keep
+        /// a temporary branch), or a free key (at most 64 bytes).
+        key: String,
+        /// The value (none for `default`; `branch` for `kind`; at most 1024
+        /// bytes).
+        #[arg(allow_hyphen_values = true)]
+        value: Option<String>,
+    },
+
+    /// Remove one property of a ref (the target and every commit stay the
+    /// same).
+    ///
+    /// `unset <store> <ref> default` leaves the store with no default
+    /// branch. `unset ... expires` makes a ref that does not expire. A ref
+    /// that lacks the property is an error. `kind` is not a property and is
+    /// refused. On a mounted store, the mount runs the command.
+    Unset {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The ref: a full ID, a name, or an ID prefix of at least 6 hex
+        /// digits.
+        #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: String,
+        /// The property to remove.
+        key: String,
+    },
+
+    /// Make a new ref at the commit of another ref, in O(1).
+    ///
+    /// The new ref has the commit of SOURCE as target and as parent. No
+    /// object is copied. The source can be of any kind. No property of the
+    /// source is copied (so never `default` or `expires`), only `--name`. If a
+    /// crash left a write log for the source, the clone takes the last
+    /// committed state. On a mounted store, the mount runs the command. A
+    /// clone of the mounted ref takes its last commit.
+    Clone {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The ref to clone: a full ID, a name, or an ID prefix of at least
+        /// 6 hex digits.
+        #[arg(value_name = "SOURCE", allow_hyphen_values = true)]
+        source: String,
+        /// A name for the clone (not empty, no leading `-`, no control
+        /// character, at most 255 bytes, not the text of an ID).
+        #[arg(long, allow_hyphen_values = true)]
+        name: Option<String>,
+        /// The kind of the clone.
+        #[arg(long, value_enum, default_value_t = CloneKind::Branch)]
+        kind: CloneKind,
+    },
+
+    /// Delete a ref and print its last commit.
+    ///
+    /// A ref that a mount holds is refused, also with `--force`. The default
+    /// branch and the last branch need `--force`. The command frees no
+    /// object: the next GC does, or `--gc` runs a GC now (offline, it needs
+    /// an empty write log). A delete of the owner branch of the head also
+    /// needs an empty write log: mount the store once, so the log is
+    /// replayed, then try again. On a mounted store, the mount runs the
+    /// command; with --gc it then asks the mount for a GC.
+    Delete {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The ref to delete: a full ID, a name, or an ID prefix of at least
+        /// 6 hex digits.
+        #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: String,
+        /// Delete the default branch or the last branch.
+        #[arg(long)]
+        force: bool,
+        /// Run a GC after the delete: on a store that no mount holds, an
+        /// offline GC; on a mounted store, the GC of the mount.
+        #[arg(long)]
+        gc: bool,
+    },
+
+    /// Print the history of a ref: its first-parent chain, newest first.
+    ///
+    /// One line for each commit: the short hash, the time (UTC), the first 8
+    /// hex digits of the node and the message. The chain ends at the first
+    /// parent that is gone, in whole or in part (a GC frees such a parent
+    /// one object at a time); the last line is then `(pruned)` and the short
+    /// hash of that parent. A parent whose objects are all in the store and
+    /// do not read is an error, and so is a parent that is gone while a ref
+    /// or the head names it (every GC keeps those whole). With `--json`, the
+    /// command prints full 66 digit hashes. It takes no lock, so it also runs
+    /// while the store is mounted.
+    Log {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The ref: a full ID, a name, or an ID prefix of at least 6 hex
+        /// digits.
+        #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: String,
+    },
+
+    /// Commit the current state of a branch or a temporary branch now, and
+    /// print the commit hash.
+    ///
+    /// Without REF: the default branch (on a mounted store: the mounted ref).
+    /// If a crash left a write log, the command first replays it onto the
+    /// ref that owns it and commits it. With no change and no --snapshot, it
+    /// prints the hash that the ref has and writes nothing, except the
+    /// removals of the expiry pass when a ref has ended. With --snapshot, it
+    /// also makes a tag at the printed commit and prints the ID of the tag on
+    /// a second line. A tag or
+    /// a pin is refused. On a mounted store, the mount runs the command: it
+    /// commits the mounted ref, or prints the commit of another ref.
+    Commit {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The ref: a full ID, a name, or an ID prefix of at least 6 hex
+        /// digits (default: the default branch).
+        #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: Option<String>,
+        /// The commit message (at most 65536 bytes; an empty message is no
+        /// message).
+        #[arg(short = 'm', long = "message", value_name = "MSG", allow_hyphen_values = true)]
+        message: Option<String>,
+        /// Also make a tag at the commit that the command prints, also when
+        /// there was no change.
+        #[arg(long)]
+        snapshot: bool,
+        /// A name for the tag of --snapshot (the name rules of root create).
+        #[arg(long, value_name = "N", requires = "snapshot", allow_hyphen_values = true)]
+        name: Option<String>,
+    },
+}
+
+/// The `slicefs pin` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum PinCmd {
+    /// Pin a commit and print the ID of the pin.
+    ///
+    /// Give a full commit hash (66 hex digits) or `--ref`, the ref whose
+    /// commit is pinned. A hash is checked: the commit and all that it holds
+    /// must be in the store. `--ttl` sets the end time of the pin. On a
+    /// mounted store, the mount runs the command.
+    Add {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The full hash of the commit (66 hex digits). An object hash never
+        /// takes a prefix.
+        #[arg(value_name = "COMMIT", required_unless_present = "from_ref", conflicts_with = "from_ref")]
+        hash: Option<String>,
+        /// Pin the commit that this ref has now (a full ID, a name, or an ID
+        /// prefix of at least 6 hex digits).
+        #[arg(long = "ref", value_name = "REF", allow_hyphen_values = true)]
+        from_ref: Option<String>,
+        /// A name for the pin (not empty, no leading `-`, no control
+        /// character, at most 255 bytes, not the text of an ID).
+        #[arg(long, allow_hyphen_values = true)]
+        name: Option<String>,
+        /// How long the pin lasts: a number and one unit of s, m, h, d or w
+        /// (for example 30m, 24h, 7d), at most 3650 days. It is stored as an
+        /// end time.
+        #[arg(long, value_name = "TTL")]
+        ttl: Option<String>,
+    },
+
+    /// List the pins of a store (the same columns as `root list`).
+    ///
+    /// Takes no lock. When a mount runs, it asks the mount for its refs;
+    /// else it reads the store. With `--json` it prints one object with
+    /// `schema`, full IDs and full commit hashes.
+    List {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+    },
+
+    /// Remove a pin and print its commit.
+    ///
+    /// Only a pin is taken: a branch, a tag and a temp ref are refused (use
+    /// `root delete` for those). The command frees no object: the next GC
+    /// does. On a mounted store, the mount runs the command.
+    Rm {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The pin: a full ID, a name, or an ID prefix of at least 6 hex
+        /// digits.
+        #[arg(value_name = "PIN", allow_hyphen_values = true)]
+        target: String,
+    },
+}
+
+/// The kind of ref that `root clone --kind` makes (also in a request to a
+/// mount, so a request can ask for no other kind).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloneKind {
+    Branch,
+    Tag,
+}
+
+impl CloneKind {
+    /// The registry kind.
+    pub fn kind(self) -> RefKind {
+        match self {
+            CloneKind::Branch => RefKind::Branch,
+            CloneKind::Tag => RefKind::Tag,
+        }
+    }
 }
 
 impl Cmd {
@@ -247,36 +583,20 @@ impl Cmd {
     }
 }
 
-/// Snapshot subcommands.
-#[derive(Subcommand, Debug)]
-pub enum SnapshotAction {
-    /// Create a new snapshot of the current committed state.
-    Create {
-        /// Path to the SliceFS block store directory.
-        store: PathBuf,
-        /// Optional human-readable name/tag for the snapshot.
-        #[arg(long)]
-        name: Option<String>,
-    },
-    /// List all snapshots in the store.
-    List {
-        /// Path to the SliceFS block store directory.
-        store: PathBuf,
-    },
-    /// Switch the live filesystem root to a snapshot's root.
-    ///
-    /// Automatically saves the current state as an auto-snapshot before switching.
-    Switch {
-        /// Path to the SliceFS block store directory.
-        store: PathBuf,
-        /// Snapshot version number or name to switch to.
-        version_or_name: String,
-    },
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_mount_refuses_an_unknown_wal_strategy() {
+        for good in ["per-op", "flush-on-fsync", "periodic", "no-wal"] {
+            assert!(Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--wal-strategy", good]).is_ok(), "{good}");
+        }
+        for bad in ["perop", "FLUSH-ON-FSYNC", ""] {
+            let err = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--wal-strategy", bad]).map(|_| ()).expect_err(bad);
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue, "{bad}");
+        }
+    }
 
     #[test]
     fn test_mount_basic() {
@@ -288,6 +608,44 @@ mod tests {
             }
             _ => panic!("expected Mount"),
         }
+    }
+
+    #[test]
+    fn test_mount_root_parse() {
+        let cli = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--root", "dev"]).unwrap();
+        match cli.command {
+            Cmd::Mount { root, .. } => assert_eq!(root.as_deref(), Some("dev")),
+            _ => panic!("expected Mount"),
+        }
+        let cli = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data"]).unwrap();
+        match cli.command {
+            Cmd::Mount { root, .. } => assert_eq!(root, None),
+            _ => panic!("expected Mount"),
+        }
+    }
+
+    /// TMP-01: `--commit <H> --temp` parses; `--commit` needs `--temp`,
+    /// `--temp` needs `--commit`, and `--commit` does not go with `--root`.
+    #[test]
+    fn test_mount_commit_temp_parse() {
+        let h = "ab".repeat(33);
+        let cli = Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--commit", &h, "--temp"]).unwrap();
+        match cli.command {
+            Cmd::Mount { commit, temp, root, .. } => {
+                assert_eq!(commit.as_deref(), Some(h.as_str()));
+                assert!(temp);
+                assert_eq!(root, None);
+            }
+            _ => panic!("expected Mount"),
+        }
+        let kind = |args: &[&str]| {
+            let mut all = vec!["slicefs", "mount", "/mnt", "--store", "/data"];
+            all.extend_from_slice(args);
+            Cli::try_parse_from(all).map(|_| ()).expect_err("must be refused").kind()
+        };
+        assert_eq!(kind(&["--commit", &h]), clap::error::ErrorKind::MissingRequiredArgument);
+        assert_eq!(kind(&["--temp"]), clap::error::ErrorKind::MissingRequiredArgument);
+        assert_eq!(kind(&["--commit", &h, "--temp", "--root", "dev"]), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -319,11 +677,12 @@ mod tests {
     fn test_seed() {
         let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src"]).unwrap();
         match cli.command {
-            Cmd::Seed { store, source_dir, hash, chunk_profile } => {
+            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt } => {
                 assert_eq!(store, PathBuf::from("/data"));
                 assert_eq!(source_dir, PathBuf::from("/src"));
                 assert!(hash.is_none(), "no --hash: keep the store's recorded hash");
                 assert!(chunk_profile.is_none(), "no --chunk-profile: keep the store's recorded profile");
+                assert!(boundary_salt.is_none(), "no --boundary-salt: no salt for a new store, the recorded one otherwise");
             }
             _ => panic!("expected Seed"),
         }
@@ -350,6 +709,28 @@ mod tests {
             let err = Cli::try_parse_from(args).expect_err("an unknown hash is refused").to_string();
             assert!(err.contains("unknown hash \"md5\"") && err.contains("blake3-256"), "{err}");
         }
+    }
+
+    /// `--boundary-salt` takes `random` or 64 lowercase hex digits on seed
+    /// only; anything else is refused at parse.
+    #[test]
+    fn test_boundary_salt_flag() {
+        let salt = |v: &str| match Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--boundary-salt", v]).unwrap().command {
+            Cmd::Seed { boundary_salt, .. } => boundary_salt,
+            _ => panic!("expected Seed"),
+        };
+        assert_eq!(salt("random"), Some(SaltOpt::Random));
+        let hex = "0123456789abcdef".repeat(4);
+        assert_eq!(salt(&hex), Some(SaltOpt::Value([0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef].repeat(4).try_into().unwrap())));
+        assert_eq!(SaltOpt::Value([0xab; 32]).to_string(), "ab".repeat(32));
+        assert_eq!(SaltOpt::Random.to_string(), "random");
+        let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src"]).unwrap();
+        assert!(matches!(cli.command, Cmd::Seed { boundary_salt: None, .. }));
+        for bad in ["", &hex[..63], &(hex.clone() + "0"), &hex.to_uppercase(), &format!("g{}", &hex[1..]), "Random"] {
+            let err = Cli::try_parse_from(["slicefs", "seed", "/data", "/src", "--boundary-salt", bad]).expect_err(bad).to_string();
+            assert!(err.contains("invalid boundary salt"), "{bad:?}: {err}");
+        }
+        assert!(Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--boundary-salt", "random"]).is_err(), "mount has no --boundary-salt");
     }
 
     /// `--chunk-profile` takes MIN/AVG/MAX in KiB on seed and mount; a bad
@@ -455,6 +836,35 @@ mod tests {
         }
     }
 
+    /// The `--meta-cache-size` value of `slicefs mount ... extra`.
+    fn meta_cache_size(extra: &[&str]) -> Result<usize, String> {
+        let args: Vec<&str> = ["slicefs", "mount", "/mnt", "--store", "/data"].into_iter().chain(extra.iter().copied()).collect();
+        match Cli::try_parse_from(&args).map_err(|e| e.to_string())?.command {
+            Cmd::Mount { meta_cache_size, .. } => Ok(meta_cache_size),
+            _ => panic!("expected Mount"),
+        }
+    }
+
+    #[test]
+    fn meta_cache_size_default_is_64_mib() {
+        assert_eq!(meta_cache_size(&[]), Ok(64 << 20));
+        assert_eq!(meta_cache_size(&[]), Ok(metadata::store_io::NODE_CACHE_BYTES));
+    }
+
+    #[test]
+    fn meta_cache_size_option_parses() {
+        assert_eq!(meta_cache_size(&["--meta-cache-size", "1M"]), Ok(1 << 20));
+        assert_eq!(meta_cache_size(&["--meta-cache-size", "512"]), Ok(512));
+        assert_eq!(meta_cache_size(&["--meta-cache-size=2G"]), Ok(2 << 30));
+    }
+
+    #[test]
+    fn meta_cache_size_bad_values_are_usage_errors() {
+        for v in ["0", "-1", "1.5M", "64X", "", "M", "99999999999G"] {
+            assert!(meta_cache_size(&["--meta-cache-size", v]).is_err(), "{v:?} is refused");
+        }
+    }
+
     #[test]
     fn test_mount_extra_options() {
         let cli = Cli::try_parse_from([
@@ -479,102 +889,13 @@ mod tests {
         }
     }
 
-    // ── Snapshot CLI tests ───────────────────────────────────────────────────
+    // ── Removed snapshot surface ─────────────────────────────────────────────
 
     #[test]
-    fn test_snapshot_create_no_name() {
-        let cli = Cli::try_parse_from(["slicefs", "snapshot", "create", "/data"]).unwrap();
-        match cli.command {
-            Cmd::Snapshot { action: SnapshotAction::Create { store, name } } => {
-                assert_eq!(store, PathBuf::from("/data"));
-                assert!(name.is_none());
-            }
-            _ => panic!("expected Snapshot::Create"),
-        }
-    }
-
-    #[test]
-    fn test_snapshot_create_with_name() {
-        let cli = Cli::try_parse_from([
-            "slicefs", "snapshot", "create", "/data", "--name", "release-1.0",
-        ])
-        .unwrap();
-        match cli.command {
-            Cmd::Snapshot { action: SnapshotAction::Create { store, name } } => {
-                assert_eq!(store, PathBuf::from("/data"));
-                assert_eq!(name.as_deref(), Some("release-1.0"));
-            }
-            _ => panic!("expected Snapshot::Create with name"),
-        }
-    }
-
-    #[test]
-    fn test_snapshot_list() {
-        let cli = Cli::try_parse_from(["slicefs", "snapshot", "list", "/data"]).unwrap();
-        match cli.command {
-            Cmd::Snapshot { action: SnapshotAction::List { store } } => {
-                assert_eq!(store, PathBuf::from("/data"));
-            }
-            _ => panic!("expected Snapshot::List"),
-        }
-    }
-
-    #[test]
-    fn test_snapshot_switch_by_version() {
-        let cli =
-            Cli::try_parse_from(["slicefs", "snapshot", "switch", "/data", "3"]).unwrap();
-        match cli.command {
-            Cmd::Snapshot { action: SnapshotAction::Switch { store, version_or_name } } => {
-                assert_eq!(store, PathBuf::from("/data"));
-                assert_eq!(version_or_name, "3");
-            }
-            _ => panic!("expected Snapshot::Switch"),
-        }
-    }
-
-    #[test]
-    fn test_snapshot_switch_by_name() {
-        let cli = Cli::try_parse_from([
-            "slicefs", "snapshot", "switch", "/data", "release-1.0",
-        ])
-        .unwrap();
-        match cli.command {
-            Cmd::Snapshot { action: SnapshotAction::Switch { store, version_or_name } } => {
-                assert_eq!(store, PathBuf::from("/data"));
-                assert_eq!(version_or_name, "release-1.0");
-            }
-            _ => panic!("expected Snapshot::Switch by name"),
-        }
-    }
-
-    #[test]
-    fn test_mount_with_snapshot_flag() {
-        let cli = Cli::try_parse_from([
-            "slicefs", "mount", "/mnt", "--store", "/data", "--snapshot", "3",
-        ])
-        .unwrap();
-        match cli.command {
-            Cmd::Mount { snapshot, auto_snapshot, .. } => {
-                assert_eq!(snapshot.as_deref(), Some("3"));
-                assert!(!auto_snapshot);
-            }
-            _ => panic!("expected Mount with --snapshot"),
-        }
-    }
-
-    #[test]
-    fn test_mount_with_auto_snapshot_flag() {
-        let cli = Cli::try_parse_from([
-            "slicefs", "mount", "/mnt", "--store", "/data", "--auto-snapshot",
-        ])
-        .unwrap();
-        match cli.command {
-            Cmd::Mount { snapshot, auto_snapshot, .. } => {
-                assert!(snapshot.is_none());
-                assert!(auto_snapshot);
-            }
-            _ => panic!("expected Mount with --auto-snapshot"),
-        }
+    fn test_snapshot_command_and_mount_flags_are_rejected() {
+        assert!(Cli::try_parse_from(["slicefs", "snapshot", "list", "/data"]).is_err());
+        assert!(Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--snapshot", "3"]).is_err());
+        assert!(Cli::try_parse_from(["slicefs", "mount", "/mnt", "--store", "/data", "--auto-snapshot"]).is_err());
     }
 
     // ── Stats / Scrub / JSON CLI tests ───────────────────────────────────────
@@ -624,6 +945,173 @@ mod tests {
             }
             _ => panic!("expected Stats after --json"),
         }
+    }
+
+    #[test]
+    fn test_root_list_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "list", "S"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::List { store, kind } } => assert_eq!((store, kind), (PathBuf::from("S"), None)),
+            _ => panic!("expected Root List"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "list", "S", "--kind", "tag"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::List { kind, .. } } => assert_eq!(kind, Some(KindArg::Tag)),
+            _ => panic!("expected Root List"),
+        }
+        let cli = Cli::try_parse_from(["slicefs", "--json", "root", "list", "S"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(cli.command, Cmd::Root { cmd: RootCmd::List { .. } }));
+        Cli::try_parse_from(["slicefs", "root", "list", "S", "--kind", "bogus"]).expect_err("an unknown kind is refused");
+    }
+
+    #[test]
+    fn test_root_create_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "create", "S"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Create { store, name } } => assert_eq!((store, name), (PathBuf::from("S"), None)),
+            _ => panic!("expected Root Create"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "create", "S", "--name", "dev"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Create { name, .. } } => assert_eq!(name.as_deref(), Some("dev")),
+            _ => panic!("expected Root Create"),
+        }
+        // A name with a leading dash reaches the name check, not clap.
+        match Cli::try_parse_from(["slicefs", "root", "create", "S", "--name", "-x"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Create { name, .. } } => assert_eq!(name.as_deref(), Some("-x")),
+            _ => panic!("expected Root Create"),
+        }
+    }
+
+    #[test]
+    fn test_root_set_and_unset_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "set", "S", "R", "k", "v"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Set { store, target, key, value } } => {
+                assert_eq!((store, target.as_str(), key.as_str(), value.as_deref()), (PathBuf::from("S"), "R", "k", Some("v")));
+            }
+            _ => panic!("expected Root Set"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "set", "S", "R", "default"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Set { key, value, .. } } => assert_eq!((key.as_str(), value), ("default", None)),
+            _ => panic!("expected Root Set"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "unset", "S", "R", "k"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Unset { store, target, key } } => assert_eq!((store, target.as_str(), key.as_str()), (PathBuf::from("S"), "R", "k")),
+            _ => panic!("expected Root Unset"),
+        }
+        // A value with a leading dash reaches the name check, not clap.
+        let cli = Cli::try_parse_from(["slicefs", "--json", "root", "set", "S", "R", "name", "-x"]).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Cmd::Root { cmd: RootCmd::Set { key, value, .. } } => assert_eq!((key.as_str(), value.as_deref()), ("name", Some("-x"))),
+            _ => panic!("expected Root Set"),
+        }
+        Cli::try_parse_from(["slicefs", "root", "set", "S", "R"]).expect_err("a key is required");
+        Cli::try_parse_from(["slicefs", "root", "unset", "S", "R"]).expect_err("a key is required");
+    }
+
+    #[test]
+    fn test_root_clone_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "clone", "S", "SRC"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Clone { store, source, name, kind } } => {
+                assert_eq!((store, source.as_str(), name, kind), (PathBuf::from("S"), "SRC", None, CloneKind::Branch));
+            }
+            _ => panic!("expected Root Clone"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "clone", "S", "SRC", "--name", "-x", "--kind", "tag"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Clone { name, kind, .. } } => assert_eq!((name.as_deref(), kind), (Some("-x"), CloneKind::Tag)),
+            _ => panic!("expected Root Clone"),
+        }
+        Cli::try_parse_from(["slicefs", "root", "clone", "S", "SRC", "--kind", "pin"]).expect_err("a clone is a branch or a tag");
+        Cli::try_parse_from(["slicefs", "root", "clone", "S"]).expect_err("a source is required");
+    }
+
+    #[test]
+    fn test_root_delete_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "delete", "S", "R"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Delete { store, target, force, gc } } => {
+                assert_eq!((store, target.as_str(), force, gc), (PathBuf::from("S"), "R", false, false));
+            }
+            _ => panic!("expected Root Delete"),
+        }
+        match Cli::try_parse_from(["slicefs", "root", "delete", "S", "-x", "--force", "--gc"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Delete { target, force, gc, .. } } => assert_eq!((target.as_str(), force, gc), ("-x", true, true)),
+            _ => panic!("expected Root Delete"),
+        }
+        Cli::try_parse_from(["slicefs", "root", "delete", "S"]).expect_err("a ref is required");
+    }
+
+    #[test]
+    fn test_root_log_parse() {
+        match Cli::try_parse_from(["slicefs", "root", "log", "S", "R"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Log { store, target } } => assert_eq!((store, target.as_str()), (PathBuf::from("S"), "R")),
+            _ => panic!("expected Root Log"),
+        }
+        let cli = Cli::try_parse_from(["slicefs", "--json", "root", "log", "S", "-x"]).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Cmd::Root { cmd: RootCmd::Log { target, .. } } => assert_eq!(target, "-x"),
+            _ => panic!("expected Root Log"),
+        }
+        Cli::try_parse_from(["slicefs", "root", "log", "S"]).expect_err("a ref is required");
+    }
+
+    #[test]
+    fn test_root_commit_parse() {
+        let commit = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Commit { store, target, message, .. } } => (store, target, message),
+            _ => panic!("expected Root Commit"),
+        };
+        let snapshot = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Commit { target, snapshot, name, .. } } => (target, snapshot, name),
+            _ => panic!("expected Root Commit"),
+        };
+        assert_eq!(snapshot(&["slicefs", "root", "commit", "S"]), (None, false, None));
+        assert_eq!(snapshot(&["slicefs", "root", "commit", "S", "--snapshot"]), (None, true, None));
+        assert_eq!(snapshot(&["slicefs", "root", "commit", "S", "R", "--snapshot", "--name", "n"]), (Some("R".into()), true, Some("n".into())));
+        // A name can start with a hyphen: the name rules refuse it, the parser does not.
+        assert_eq!(snapshot(&["slicefs", "root", "commit", "S", "--snapshot", "--name", "-x"]), (None, true, Some("-x".into())));
+        // `--name` needs `--snapshot`.
+        let err = Cli::try_parse_from(["slicefs", "root", "commit", "S", "--name", "n"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument, "{err}");
+        assert_eq!(commit(&["slicefs", "root", "commit", "S"]), (PathBuf::from("S"), None, None));
+        assert_eq!(commit(&["slicefs", "root", "commit", "S", "R", "-m", "msg"]), (PathBuf::from("S"), Some("R".into()), Some("msg".into())));
+        assert_eq!(commit(&["slicefs", "root", "commit", "S", "--message=-x"]), (PathBuf::from("S"), None, Some("-x".into())));
+        // `-m` with no ref: the default branch.
+        assert_eq!(commit(&["slicefs", "root", "commit", "S", "-m", "msg"]), (PathBuf::from("S"), None, Some("msg".into())));
+        assert_eq!(commit(&["slicefs", "root", "commit", "S", "-m", "-x"]), (PathBuf::from("S"), None, Some("-x".into())));
+        assert_eq!(commit(&["slicefs", "root", "commit", "S", "-r", "-m", ""]), (PathBuf::from("S"), Some("-r".into()), Some(String::new())));
+    }
+
+    #[test]
+    fn test_pin_subcommands_parse() {
+        match Cli::try_parse_from(["slicefs", "pin", "add", "S", "HASH"]).unwrap().command {
+            Cmd::Pin { cmd: PinCmd::Add { store, hash, from_ref, name, ttl } } => {
+                assert_eq!((store, hash.as_deref(), from_ref, name, ttl), (PathBuf::from("S"), Some("HASH"), None, None, None));
+            }
+            _ => panic!("expected Pin Add"),
+        }
+        match Cli::try_parse_from(["slicefs", "pin", "add", "S", "--ref", "main", "--name", "n", "--ttl", "7d"]).unwrap().command {
+            Cmd::Pin { cmd: PinCmd::Add { hash, from_ref, name, ttl, .. } } => {
+                assert_eq!((hash, from_ref.as_deref(), name.as_deref(), ttl.as_deref()), (None, Some("main"), Some("n"), Some("7d")));
+            }
+            _ => panic!("expected Pin Add"),
+        }
+        // A ref and a name can start with a hyphen: the name rules refuse them, the parser does not.
+        match Cli::try_parse_from(["slicefs", "pin", "add", "S", "--ref", "-r", "--name", "-x"]).unwrap().command {
+            Cmd::Pin { cmd: PinCmd::Add { from_ref, name, .. } } => assert_eq!((from_ref.as_deref(), name.as_deref()), (Some("-r"), Some("-x"))),
+            _ => panic!("expected Pin Add"),
+        }
+        match Cli::try_parse_from(["slicefs", "pin", "list", "S"]).unwrap().command {
+            Cmd::Pin { cmd: PinCmd::List { store } } => assert_eq!(store, PathBuf::from("S")),
+            _ => panic!("expected Pin List"),
+        }
+        let cli = Cli::try_parse_from(["slicefs", "--json", "pin", "rm", "S", "-p"]).unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Cmd::Pin { cmd: PinCmd::Rm { store, target } } => assert_eq!((store, target.as_str()), (PathBuf::from("S"), "-p")),
+            _ => panic!("expected Pin Rm"),
+        }
+        Cli::try_parse_from(["slicefs", "pin", "rm", "S"]).expect_err("a pin is required");
+        Cli::try_parse_from(["slicefs", "pin", "add", "S"]).expect_err("a hash or --ref is required");
+        Cli::try_parse_from(["slicefs", "pin", "add", "S", "HASH", "--ref", "main"]).expect_err("a hash and --ref together are refused");
     }
 
     #[test]

@@ -1,0 +1,82 @@
+queue pid=3930 started 2026-12-03T07:23:35Z
+cell chunk-linux: warm-up, 10 warm, 5 cold
+build linux (for chunk-linux)
+run chunk-linux warmup seq=0 attempt=1 status=loaded rc=0
+run chunk-linux warm seq=1 attempt=1 status=loaded rc=0
+run chunk-linux warm seq=2 attempt=1 status=loaded rc=0
+run chunk-linux warm seq=3 attempt=1 status=loaded rc=0
+run chunk-linux warm seq=4 attempt=1 status=loaded rc=0
+run chunk-linux warm seq=5 attempt=1 status=loaded rc=0
+run chunk-linux warm seq=6 attempt=1 status=loaded rc=0
+run chunk-linux warm seq=7 attempt=1 status=loaded rc=0
+run chunk-linux warm seq=8 attempt=1 status=loaded rc=0
+run chunk-linux warm seq=9 attempt=1 status=loaded rc=0
+run chunk-linux warm seq=10 attempt=1 status=loaded rc=0
+run chunk-linux cold seq=1 attempt=1 status=loaded rc=0
+run chunk-linux cold seq=2 attempt=1 status=loaded rc=0
+run chunk-linux cold seq=3 attempt=1 status=loaded rc=0
+run chunk-linux cold seq=4 attempt=1 status=loaded rc=0
+run chunk-linux cold seq=5 attempt=1 status=loaded rc=0
+done
+cell index1m-macos: warm-up, 10 warm, 5 cold
+build macos (for index1m-macos)
+run index1m-macos warmup seq=0 attempt=1 status=loaded rc=0
+run index1m-macos warm seq=1 attempt=1 status=loaded rc=0
+run index1m-macos warm seq=2 attempt=1 status=loaded rc=0
+run index1m-macos warm seq=3 attempt=1 status=loaded rc=0
+run index1m-macos warm seq=4 attempt=1 status=loaded rc=0
+run index1m-macos warm seq=5 attempt=1 status=loaded rc=0
+run index1m-macos warm seq=6 attempt=1 status=loaded rc=0
+run index1m-macos warm seq=7 attempt=1 status=loaded rc=0
+run index1m-macos warm seq=8 attempt=1 status=loaded rc=0
+run index1m-macos warm seq=9 attempt=1 status=loaded rc=0
+run index1m-macos warm seq=10 attempt=1 status=loaded rc=0
+run index1m-macos cold seq=1 attempt=1 status=loaded rc=0
+run index1m-macos cold seq=2 attempt=1 status=loaded rc=0
+run index1m-macos cold seq=3 attempt=1 status=loaded rc=0
+run index1m-macos cold seq=4 attempt=1 status=loaded rc=0
+run index1m-macos cold seq=5 attempt=1 status=loaded rc=0
+done
+cell index1m-linux: warm-up, 10 warm, 5 cold
+build linux (for index1m-linux)
+run index1m-linux warmup seq=0 attempt=1 status=loaded rc=0
+run index1m-linux warm seq=1 attempt=1 status=loaded rc=0
+run index1m-linux warm seq=2 attempt=1 status=loaded rc=0
+run index1m-linux warm seq=3 attempt=1 status=loaded rc=0
+run index1m-linux warm seq=4 attempt=1 status=loaded rc=0
+run index1m-linux warm seq=5 attempt=1 status=loaded rc=0
+run index1m-linux warm seq=6 attempt=1 status=loaded rc=0
+run index1m-linux warm seq=7 attempt=1 status=loaded rc=0
+run index1m-linux warm seq=8 attempt=1 status=loaded rc=0
+run index1m-linux warm seq=9 attempt=1 status=loaded rc=0
+run index1m-linux warm seq=10 attempt=1 status=loaded rc=0
+run index1m-linux cold seq=1 attempt=1 status=loaded rc=0
+run index1m-linux cold seq=2 attempt=1 status=loaded rc=0
+run index1m-linux cold seq=3 attempt=1 status=loaded rc=0
+run index1m-linux cold seq=4 attempt=1 status=loaded rc=0
+run index1m-linux cold seq=5 attempt=1 status=loaded rc=0
+done
+cell index10m-macos: warm-up, 10 warm, 5 cold
+build macos (for index10m-macos)
+run index10m-macos warmup seq=0 attempt=1 status=loaded rc=0
+run index10m-macos warm seq=1 attempt=1 status=loaded rc=0
+run index10m-macos warm seq=2 attempt=1 status=loaded rc=0
+run index10m-macos warm seq=3 attempt=1 status=loaded rc=0
+run index10m-macos warm seq=4 attempt=1 status=loaded rc=0
+run index10m-macos warm seq=5 attempt=1 status=loaded rc=0
+run index10m-macos warm seq=6 attempt=1 status=loaded rc=0
+run index10m-macos warm seq=7 attempt=1 status=loaded rc=0
+run index10m-macos warm seq=8 attempt=1 status=loaded rc=0
+run index10m-macos warm seq=9 attempt=1 status=loaded rc=0
+run index10m-macos warm seq=10 attempt=1 status=loaded rc=0
+run index10m-macos cold seq=1 attempt=1 status=loaded rc=0
+run index10m-macos cold seq=2 attempt=1 status=loaded rc=0
+run index10m-macos cold seq=3 attempt=1 status=loaded rc=0
+run index10m-macos cold seq=4 attempt=1 status=loaded rc=0
+run index10m-macos cold seq=5 attempt=1 status=loaded rc=0
+done
+cell index10m-linux: warm-up, 10 warm, 5 cold
+build linux (for index10m-linux)
+run index10m-linux warmup seq=0 attempt=1 status=loaded rc=0
+run index10m-linux warm seq=1 attempt=1 status=loaded rc=0
+run index10m-linux warm seq=2 attempt=1 status=loaded rc=0

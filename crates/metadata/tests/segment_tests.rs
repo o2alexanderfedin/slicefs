@@ -1,4 +1,6 @@
 /// Tests for the segment file format: writer, reader, crash-tolerance.
+use metadata::registry::RefId;
+use metadata::segment::RootState;
 use metadata::segment::{
     SegmentEntry, SegmentReader, SegmentWriter, SEGMENT_MAGIC, SEGMENT_VERSION,
 };
@@ -16,9 +18,9 @@ fn test_round_trip_root_update_entries() {
     let path = dir.path().join("seg0.seg");
 
     let entries = vec![
-        SegmentEntry::RootUpdate { root: make_key(1) },
-        SegmentEntry::RootUpdate { root: make_key(2) },
-        SegmentEntry::RootUpdate { root: make_key(3) },
+        SegmentEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(108), make_key(1))),
+        SegmentEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(109), make_key(2))),
+        SegmentEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(110), make_key(3))),
     ];
 
     {
@@ -36,8 +38,8 @@ fn test_round_trip_root_update_entries() {
     for (expected, actual) in entries.iter().zip(read_back.iter()) {
         match (expected, actual) {
             (
-                SegmentEntry::RootUpdate { root: r1 },
-                SegmentEntry::RootUpdate { root: r2 },
+                SegmentEntry::RootUpdate(RootState { root: r1, .. }),
+                SegmentEntry::RootUpdate(RootState { root: r2, .. }),
             ) => {
                 assert_eq!(r1, r2);
             }
@@ -55,7 +57,7 @@ fn test_round_trip_root_update() {
 
     {
         let mut writer = SegmentWriter::new(&path, 1).unwrap();
-        writer.write_entry(&SegmentEntry::RootUpdate { root }).unwrap();
+        writer.write_entry(&SegmentEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(113), root))).unwrap();
         writer.close().unwrap();
     }
 
@@ -64,7 +66,7 @@ fn test_round_trip_root_update() {
 
     assert_eq!(entries.len(), 1);
     match &entries[0] {
-        SegmentEntry::RootUpdate { root: r } => assert_eq!(r, &root),
+        SegmentEntry::RootUpdate(RootState { root: r, .. }) => assert_eq!(r, &root),
         _ => panic!("expected RootUpdate"),
     }
 }
@@ -79,7 +81,7 @@ fn test_truncated_record_is_skipped() {
 
     {
         let mut writer = SegmentWriter::new(&path, 2).unwrap();
-        writer.write_entry(&SegmentEntry::RootUpdate { root: make_key(1) }).unwrap();
+        writer.write_entry(&SegmentEntry::RootUpdate(RootState::empty_registry(RefId::NIL, ObjectKey::example(114), make_key(1)))).unwrap();
         // Intentionally do NOT call close() — just drop; no EOF marker
     }
 
@@ -97,10 +99,10 @@ fn test_truncated_record_is_skipped() {
     assert_eq!(entries.len(), 1);
 }
 
-/// A record with an unknown type (good CRC and sequence) is skipped; the
-/// records after it are read.
+/// A record with an unknown type (good CRC and sequence) is returned as
+/// `Bad`, not skipped; the records after it are still read.
 #[test]
-fn test_unknown_record_type_skipped() {
+fn test_unknown_record_type_is_bad() {
     use std::io::Write;
     use metadata::segment::frame_record;
 
@@ -113,14 +115,15 @@ fn test_unknown_record_type_skipped() {
         file.write_all(&42u64.to_le_bytes()).unwrap();
         file.write_all(&frame_record(0xFE, 0, &[0xAA, 0xBB, 0xCC, 0xDD])).unwrap();
         let root = make_key(7);
-        let payload: Vec<u8> = root.0.to_vec();
+        let payload = RootState::empty_registry(RefId::NIL, ObjectKey::example(1), root).encode();
         file.write_all(&frame_record(0x02, 1, &payload)).unwrap();
     }
 
     let entries: Vec<SegmentEntry> = SegmentReader::open(&path).unwrap().collect();
-    assert_eq!(entries.len(), 1, "should skip unknown type and read valid entry");
-    match &entries[0] {
-        SegmentEntry::RootUpdate { root } => assert_eq!(root, &make_key(7)),
+    assert_eq!(entries.len(), 2, "the unknown type is a Bad entry, then the valid entry");
+    assert!(matches!(&entries[0], SegmentEntry::Bad { record_type: 0xFE, .. }));
+    match &entries[1] {
+        SegmentEntry::RootUpdate(RootState { root, .. }) => assert_eq!(root, &make_key(7)),
         _ => panic!("expected RootUpdate"),
     }
 }

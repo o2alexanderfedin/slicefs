@@ -455,8 +455,48 @@ fn a_put_that_waits_too_long_for_a_sync_gives_a_busy_error_and_the_store_goes_on
     assert!(!chunk_store::is_store_busy(&std::io::Error::other("x")));
     assert!(!chunk_store::is_store_busy(&chunk_store::Error::Corrupt("x".into())));
     mem.hold_syncs(false);
-    s.put(&random(MIB_PIECE, 2999)).expect("the store is not failed by a busy wait");
+    // The held sync now ends, but on a slow machine it can take more than
+    // `store_wait`; then the put is busy again. Only a busy error may come
+    // back, and the put must work before the deadline.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match s.put(&random(MIB_PIECE, 2999)) {
+            Ok(_) => break,
+            Err(e) if chunk_store::is_store_busy(&e) && std::time::Instant::now() < deadline => {}
+            Err(e) => panic!("the store is not failed by a busy wait: {e:?}"),
+        }
+    }
     s.sync().unwrap();
 }
 
 const MIB_PIECE: usize = 1 << 20;
+
+/// A short error of the durable `.idx` write of a pack seal and of the
+/// close is written again: every object stays readable after a crash. A
+/// lasting one is not hidden.
+#[test]
+fn a_short_error_of_a_durable_idx_write_is_written_again() {
+    let mem = MemIo::new();
+    let io = retrying(&mem);
+    assert!(!io.exists(1, Kind::Idx), "no .idx yet");
+    let o = Options { pack_limit: 256 * 1024, index_background_merge: false, ..Options::default() };
+    let s = ChunkStore::open_with(Arc::clone(&io), o).unwrap();
+    // Each seal writes its .idx: the first two writes fail once each.
+    mem.fail_next_write_durable(Kind::Idx, 2);
+    let objs = put_many(&s, 120, 3000);
+    s.sync().unwrap();
+    s.close().unwrap();
+    drop(s);
+    let sealed: Vec<u64> = mem.list().unwrap().into_iter().filter(|&n| io.exists(n, Kind::Idx)).collect();
+    assert!(sealed.len() >= 2, "sealed packs with an .idx: {sealed:?}");
+    mem.crash();
+    let s = open(&io);
+    for (id, d) in &objs {
+        assert_eq!(&s.get(id).unwrap(), d);
+    }
+    drop(s);
+
+    // More failures than the retries (3): the write error comes through.
+    mem.fail_next_write_durable(Kind::Idx, 10);
+    assert!(io.write_durable(99, Kind::Idx, b"x").is_err());
+}

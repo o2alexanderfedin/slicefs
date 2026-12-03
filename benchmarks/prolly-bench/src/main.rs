@@ -3,16 +3,20 @@
 //! in release mode; `cargo test` runs only its smoke test.
 //!
 //! Each mode runs in its own process, so the peak RSS of a mode is its own:
-//! `whole` commits on the real `DictMetadataStore`, `batches` extracts the
-//! `inode_data` change of each commit, and `flat` (a copy of today's map
-//! serializer) and `prolly` (the prototype) replay the changes, each in its
-//! own scratch store. `scale` compares the two on synthetic maps.
+//! `whole` commits on the real `DictMetadataStore`. `scale` compares a flat
+//! map and a prolly tree on synthetic maps, and `synth` replays commits into
+//! prolly trees of one layout (Phase 25) for synthetic maps of N inodes made
+//! on the fly. The modes that read the flat metadata maps of a product store
+//! (`batches`, `flat`, `prolly`, `maps`, `layout`) are retired; tag `v2.3.0`
+//! keeps them.
 //!
 //! Output: one line per record, the first word is the kind, then
 //! `key=value` fields. Progress goes to stderr. A bad argument exits 2,
 //! another failure exits 1.
 
+mod layout;
 mod replay;
+mod synth;
 mod whole;
 
 use std::collections::BTreeMap;
@@ -29,31 +33,27 @@ use slicefs_traits::key::ObjectKey;
 const USAGE: &str = "usage: prolly-bench gen tree --dir D --files N --seed S [--max-bytes M] [--change-every K]
        prolly-bench seed --tree DIR --store S
        prolly-bench whole --store S --roots FILE [--seed N] [--ks \"1 10 100 1000\"] [--commits N] [--patterns \"scatter cluster insdel\"] [--next-tree DIR]
-       prolly-bench batches --store S --roots FILE --out DIR
-       prolly-bench flat --batches DIR --store F
-       prolly-bench prolly --batches DIR --store P
-       prolly-bench scale --mode <flat|prolly> --n N --store DIR [--seed S]";
+       prolly-bench scale --mode <flat|prolly> --n N --store DIR [--seed S]
+       prolly-bench synth --n N --layout <a|b|c> --store P [--seed S] [--l L] [--node-max M] [--commits C] [--ks \"100 1000\"] [--patterns \"one mixed insdel\"]";
 
 // Root record layout: a copy of `root_rec` in crates/metadata/src/store.rs
 // (it is `pub(crate)`), with 33-byte keys.
 /// Size of the root record.
-pub(crate) const ROOT_REC_SIZE: usize = 230;
-/// Offset of the `inode_map` key.
-pub(crate) const RR_INODE_MAP: usize = 0;
+pub(crate) const ROOT_REC_SIZE: usize = 197;
 /// Offset of `next_ino` (u64 LE).
-pub(crate) const RR_NEXT_INO: usize = 41;
+pub(crate) const RR_NEXT_INO: usize = 8;
 /// Offset of the `inode_data` key.
-pub(crate) const RR_INODE_DATA: usize = 49;
+pub(crate) const RR_INODE_DATA: usize = 16;
 /// Offset of the `dir_data` key.
-pub(crate) const RR_DIR_DATA: usize = 82;
+pub(crate) const RR_DIR_DATA: usize = 49;
 /// Offset of the `manifest_data` key.
-pub(crate) const RR_MANIFEST_DATA: usize = 115;
+pub(crate) const RR_MANIFEST_DATA: usize = 82;
 /// Offset of the `xattr_data` key.
-pub(crate) const RR_XATTR_DATA: usize = 148;
+pub(crate) const RR_XATTR_DATA: usize = 115;
 /// Offset of the `refcounts` key.
-pub(crate) const RR_REFCOUNTS: usize = 181;
+pub(crate) const RR_REFCOUNTS: usize = 148;
 /// Offset of `inode_count` (u64 LE).
-pub(crate) const RR_INODE_COUNT: usize = 222;
+pub(crate) const RR_INODE_COUNT: usize = 189;
 /// Bytes of an `ObjectKey` (tag and digest).
 pub(crate) const KEY_LEN: usize = 33;
 /// One map entry: ino u64 LE and a key (`MAP_ENTRY` of store.rs).
@@ -73,6 +73,7 @@ pub(crate) const S_IFREG: u32 = 0o100_000;
 pub(crate) const S_IFDIR: u32 = 0o040_000;
 
 /// Why a subcommand stopped.
+#[derive(Debug)]
 pub(crate) enum Fail {
     /// A bad argument: print the usage, exit 2.
     Usage(String),
@@ -230,10 +231,8 @@ fn main() {
         Some("gen") => gen(rest),
         Some("seed") => seed(rest),
         Some("whole") => whole::run(rest),
-        Some("batches") => replay::batches(rest),
-        Some("flat") => replay::flat(rest),
-        Some("prolly") => replay::prolly(rest),
         Some("scale") => replay::scale(rest),
+        Some("synth") => synth::synth(rest),
         Some(s) => usage(format!("unknown subcommand {s}")),
         None => usage("no subcommand"),
     };
@@ -322,16 +321,16 @@ pub(crate) fn segment_root(store: &Path) -> Res<ObjectKey> {
 
 /// The fields of a root record that the bench reads.
 pub(crate) struct RootRec {
-    /// The keys of the six maps: inode_map, inode_data, dir_data,
-    /// manifest_data, xattr_data, refcounts.
-    pub(crate) maps: [ObjectKey; 6],
+    /// The keys of the five maps: inode_data, dir_data, manifest_data,
+    /// xattr_data, refcounts.
+    pub(crate) maps: [ObjectKey; 5],
     pub(crate) next_ino: u64,
     pub(crate) inode_count: u64,
 }
 
 impl RootRec {
     pub(crate) fn inode_data(&self) -> ObjectKey {
-        self.maps[1]
+        self.maps[0]
     }
 }
 
@@ -341,7 +340,7 @@ pub(crate) fn root_record(cs: &ChunkStore, root: &ObjectKey) -> Res<RootRec> {
         return run_fail(format!("root record of {} bytes, want {ROOT_REC_SIZE}", b.len()));
     }
     let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"));
-    let maps = [RR_INODE_MAP, RR_INODE_DATA, RR_DIR_DATA, RR_MANIFEST_DATA, RR_XATTR_DATA, RR_REFCOUNTS]
+    let maps = [RR_INODE_DATA, RR_DIR_DATA, RR_MANIFEST_DATA, RR_XATTR_DATA, RR_REFCOUNTS]
         .map(|at| ObjectKey::read(&b, at));
     Ok(RootRec { maps, next_ino: u64_at(RR_NEXT_INO), inode_count: u64_at(RR_INODE_COUNT) })
 }
@@ -351,11 +350,25 @@ pub(crate) fn map_len(cs: &ChunkStore, key: &ObjectKey) -> Res<u64> {
     Ok(FileReader::open(cs, to_id(key))?.len())
 }
 
-/// The serialized bytes of a commit: the six maps and the root record.
+/// The names of the root-record map fields, in the order of `RootRec::maps`.
+pub(crate) const MAP_NAMES: [&str; 5] = ["inode_data", "dir_data", "manifest_data", "xattr_data", "refcounts"];
+
+/// True when the map field `key` is a prolly tree: its object starts with
+/// `prolly::NODE_MAGIC` (one verified read). A flat map is a file value,
+/// which `map_len` opens; a tree root is one node.
+pub(crate) fn is_tree(cs: &ChunkStore, key: &ObjectKey) -> Res<bool> {
+    Ok(cs.read(&to_id(key))?.starts_with(&prolly::NODE_MAGIC))
+}
+
+/// The serialized bytes of the flat map fields of a commit. A tree field is
+/// not counted here: the bytes that a commit writes to its trees and the root
+/// record come from `DictMetadataStore::last_commit_stats().bytes_written`.
 pub(crate) fn serialized_bytes(cs: &ChunkStore, rr: &RootRec) -> Res<u64> {
-    let mut n = ROOT_REC_SIZE as u64;
+    let mut n = 0;
     for k in &rr.maps {
-        n += map_len(cs, k)?;
+        if !is_tree(cs, k)? {
+            n += map_len(cs, k)?;
+        }
     }
     Ok(n)
 }
@@ -373,20 +386,6 @@ pub(crate) fn stats_delta(before: &Stats, after: &Stats) -> String {
 /// Lowercase hex of bytes.
 pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-/// A key from its hex.
-pub(crate) fn key_of_hex(s: &str) -> Res<ObjectKey> {
-    let b = s.as_bytes();
-    if b.len() != 2 * KEY_LEN {
-        return run_fail(format!("bad key hex {s}"));
-    }
-    let mut k = [0u8; KEY_LEN];
-    for (i, out) in k.iter_mut().enumerate() {
-        let h = std::str::from_utf8(&b[2 * i..2 * i + 2]).ok().and_then(|p| u8::from_str_radix(p, 16).ok());
-        *out = h.ok_or_else(|| Fail::Run(format!("bad key hex {s}")))?;
-    }
-    Ok(ObjectKey(k))
 }
 
 // ── measurement helpers ──────────────────────────────────────────────────────

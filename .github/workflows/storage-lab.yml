@@ -1,0 +1,103 @@
+name: Storage lab
+
+# The storage lab (labs/storage-lab) is a workspace of its own, so ci.yml does
+# not test it.
+#
+# - lab: the tests with the fault mocks, on each pull request that changes the
+#   lab. It needs no Docker and no server.
+# - emulator: the S3 servers in Docker, started by hand only. D10 also wants it
+#   on a push to main. The coordinator adds that trigger after the first race by
+#   hand has passed, because a long test needs the permission of the owner.
+#
+# No job has a secret. The keys of the servers are test keys of a local
+# container.
+on:
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - "labs/storage-lab/**"
+      - ".github/workflows/storage-lab.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The same version as RUST_STABLE in safety.yml.
+  RUST_VERSION: "1.100.0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  lab:
+    name: Storage lab (tests with mocks, clippy)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+
+      - name: Restore the build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            labs/storage-lab/target
+          key: storage-lab-${{ hashFiles('labs/storage-lab/Cargo.toml', 'labs/storage-lab/crates/*/Cargo.toml') }}
+          restore-keys: storage-lab-
+
+      - name: The lab is not a part of the product
+        run: labs/storage-lab/scripts/check-isolation.sh
+
+      - name: Tests
+        run: cargo "+$RUST_VERSION" test --manifest-path labs/storage-lab/Cargo.toml
+
+      - name: Clippy
+        run: cargo "+$RUST_VERSION" clippy --manifest-path labs/storage-lab/Cargo.toml --all-targets -- -D warnings
+
+  emulator:
+    name: S3 emulator (${{ matrix.server }})
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [versitygw, rustfs]
+    steps:
+      - uses: actions/checkout@v4
+
+      # The script of the lane calls cargo with no version.
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+
+      - name: Restore the build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            labs/storage-lab/target
+          key: storage-lab-s3-${{ hashFiles('labs/storage-lab/Cargo.toml', 'labs/storage-lab/crates/*/Cargo.toml') }}
+          restore-keys: storage-lab-s3-
+
+      # These two start and stop the server themselves.
+      - name: Smoke of the client
+        run: labs/storage-lab/scripts/emulator.sh smoke "${{ matrix.server }}"
+
+      - name: Create race
+        run: labs/storage-lab/scripts/emulator.sh race "${{ matrix.server }}"
+
+      - name: Build the tests of the S3 world
+        run: cargo test --manifest-path labs/storage-lab/Cargo.toml -p lab-s3-world --test emulator --no-run
+
+      # The script stops the server by its name.
+      - name: The S3 world
+        run: |
+          settings=$(labs/storage-lab/scripts/emulator.sh start "${{ matrix.server }}")
+          trap 'labs/storage-lab/scripts/emulator.sh stop "${{ matrix.server }}"' EXIT
+          eval "$settings"
+          cargo test --manifest-path labs/storage-lab/Cargo.toml -p lab-s3-world --test emulator -- --ignored

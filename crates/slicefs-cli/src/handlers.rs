@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use fuser::FileAttr;
 
-use crate::filesystem::{clear_store_busy, inode_to_file_attr, take_store_busy, Admit, SliceFsFilesystem};
+use crate::filesystem::{clear_store_busy, inode_to_file_attr, take_store_busy, Admit, SliceFsFilesystem, XattrReply};
 use crate::util::ts;
 use metadata::wal::Lsn;
 use slicefs_traits::metadata::InodeMeta;
@@ -38,6 +38,10 @@ pub enum EntryResult {
 }
 
 /// Result for `readdir` — on success, a list of `(ino, FileType, name)` tuples.
+///
+/// For tests only (a whole listing in RAM): the FUSE callback streams
+/// through `SliceFsFilesystem::readdir_handle`.
+#[doc(hidden)]
 #[derive(Debug)]
 pub enum ReaddirResult {
     Ok(Vec<(u64, fuser::FileType, String)>),
@@ -155,6 +159,10 @@ pub fn handle_lookup(fs: &SliceFsFilesystem, parent: u64, name: &str) -> EntryRe
 }
 
 /// Handle `readdir`: list entries in directory `ino` starting at `offset`.
+///
+/// For tests only (a whole listing in RAM): the FUSE callback streams
+/// through `SliceFsFilesystem::readdir_handle`.
+#[doc(hidden)]
 pub fn handle_readdir(
     fs: &SliceFsFilesystem,
     ino: u64,
@@ -183,6 +191,11 @@ pub fn handle_read(
 /// A write open with `O_TRUNC` appends its `Truncate` record in the cell
 /// hold of the truncate (D-08); it is written out here, before the reply.
 pub fn handle_open(fs: &SliceFsFilesystem, ino: u64, flags: i32) -> OpenResult {
+    // A read-only file system opens for read only: a write access mode or
+    // `O_TRUNC` gets EROFS (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() && (flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0) {
+        return OpenResult::Error(libc::EROFS);
+    }
     let l = logged();
     let (r, lsn) = fs.open_logged(ino, flags, Some(l.time));
     fs.log_write_out(lsn);
@@ -209,7 +222,12 @@ pub fn handle_release(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult 
 /// without closing the handle (`flush_cell`).
 /// Only a flush that did work appends a `Flush` record, in the hold of its
 /// install; it is written out here.
-pub fn handle_flush(fs: &SliceFsFilesystem, _ino: u64, fh: u64) -> EmptyResult {
+pub fn handle_flush(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
+    busy_retrying(fs, "flush", || flush_once(fs, ino, fh))
+}
+
+/// One try of `handle_flush`.
+fn flush_once(fs: &SliceFsFilesystem, _ino: u64, fh: u64) -> EmptyResult {
     let l = logged();
     let (r, lsn) = fs.flush_logged(fh, Some(l.time));
     fs.log_write_out(lsn);
@@ -221,8 +239,9 @@ pub fn handle_flush(fs: &SliceFsFilesystem, _ino: u64, fh: u64) -> EmptyResult {
 
 /// Handle `fsync`: as `flush`, then sync the write log.
 pub fn handle_fsync(fs: &SliceFsFilesystem, ino: u64, fh: u64) -> EmptyResult {
-    // Write the manifest (logged as a flush), then make the log durable: the
-    // sync covers this file's records and the flush record itself (#20).
+    // Write the manifest (logged as a flush; it waits and tries again on a
+    // busy store, #170), then make the log durable: the sync covers this
+    // file's records and the flush record itself (#20).
     if let EmptyResult::Error(e) = handle_flush(fs, ino, fh) {
         return EmptyResult::Error(e);
     }
@@ -249,55 +268,68 @@ pub fn handle_statfs(fs: &SliceFsFilesystem) -> StatfsResult {
     StatfsResult::Ok(blocks, bfree, bavail, files, ffree, bsize)
 }
 
-/// Handle `getxattr`: retrieve extended attribute `name` for inode `ino`.
-/// When `size == 0` the caller asks for the attribute size only.
+/// Handle `getxattr`: the xattr `name` of `ino` (`getxattr_reply`).
+/// `size == 0` asks for the length (no value byte is read); a value above
+/// `size` is ERANGE before any value read; `position` reads the macOS
+/// resource fork in parts (EINVAL on another name). An absent name is
+/// ENODATA. Memory is bounded by the request, not by the value.
 pub fn handle_getxattr(
     fs: &SliceFsFilesystem,
     ino: u64,
     name: &str,
     size: u32,
+    position: u32,
 ) -> XattrResult {
-    match fs.test_getxattr(ino, name) {
-        Ok(value) => {
-            if size == 0 {
-                XattrResult::Size(value.len() as u32)
-            } else {
-                XattrResult::Data(value)
-            }
-        }
-        Err(_) => XattrResult::Error(libc::ENODATA),
-    }
+    xattr_result(fs.getxattr_reply(ino, name, size, position))
 }
 
-/// Handle `listxattr`: list all extended attribute names for inode `ino`.
-/// When `size == 0` the caller asks for the total buffer size only.
+/// Handle `listxattr`: the xattr names of `ino`, streamed from the store
+/// into the reply (`listxattr_reply`). `size == 0` asks for the total
+/// length; a list above `size` is ERANGE (the scan stops there).
 pub fn handle_listxattr(
     fs: &SliceFsFilesystem,
     ino: u64,
     size: u32,
 ) -> XattrResult {
-    match fs.test_listxattr(ino) {
-        Ok(buf) => {
-            if size == 0 {
-                XattrResult::Size(buf.len() as u32)
-            } else {
-                XattrResult::Data(buf)
-            }
-        }
-        Err(errno) => XattrResult::Error(errno),
+    xattr_result(fs.listxattr_reply(ino, size))
+}
+
+fn xattr_result(r: Result<XattrReply, i32>) -> XattrResult {
+    match r {
+        Ok(XattrReply::Size(n)) => XattrResult::Size(n),
+        Ok(XattrReply::Data(v)) => XattrResult::Data(v),
+        Err(e) => XattrResult::Error(e),
     }
 }
 
-/// Handle `setxattr`: set extended attribute `name` to `value` on inode `ino`.
+/// Handle `setxattr`: set extended attribute `name` to `value` on inode
+/// `ino`, with no setxattr flags (create or replace).
 pub fn handle_setxattr(
     fs: &SliceFsFilesystem,
     ino: u64,
     name: &str,
     value: &[u8],
 ) -> EmptyResult {
+    handle_setxattr_flags(fs, ino, name, value, 0)
+}
+
+/// Handle `setxattr` with the flags of the request: `XATTR_CREATE` on an
+/// existing name is EEXIST, `XATTR_REPLACE` on a missing name is ENODATA,
+/// both is EINVAL (`setxattr_logged`).
+pub fn handle_setxattr_flags(
+    fs: &SliceFsFilesystem,
+    ino: u64,
+    name: &str,
+    value: &[u8],
+    flags: i32,
+) -> EmptyResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EmptyResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
-    let r = fs.setxattr_logged(ino, name, value, &mut l.sink(fs, &mut lsn));
+    let r = fs.setxattr_logged(ino, name, value, flags, &mut l.sink(fs, &mut lsn));
     fs.log_write_out(lsn);
     empty(r)
 }
@@ -308,6 +340,10 @@ pub fn handle_removexattr(
     ino: u64,
     name: &str,
 ) -> EmptyResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EmptyResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.removexattr_logged(ino, name, &mut l.sink(fs, &mut lsn));
@@ -353,6 +389,10 @@ pub fn handle_write_admitted(
     flags: i32,
     admit: Admit,
 ) -> WriteResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return WriteResult::Error(libc::EROFS);
+    }
     fs.note_write();
     let l = logged();
     // The record is appended in the cell-lock hold of the apply (D-08); it
@@ -424,6 +464,43 @@ pub fn handle_write_retrying(fs: &SliceFsFilesystem, mut attempt: impl FnMut() -
     }
 }
 
+/// `attempt` again while it ends in EIO because the chunk store was busy
+/// (#170), as `handle_write_retrying` does for a write: the same time limit,
+/// pauses with no lock held, and shutdown check. A flush may try again: it
+/// ends a clone of the stream (Phase B of `flush_cell`), so a failed try
+/// leaves the stream and the manifest as they were. Any other result goes
+/// to the caller at once.
+fn busy_retrying(fs: &SliceFsFilesystem, what: &str, mut attempt: impl FnMut() -> EmptyResult) -> EmptyResult {
+    let start = Instant::now();
+    let limit = fs.store_busy_limit();
+    let mut pause = BUSY_PAUSE_MIN;
+    let mut tries = 0u32;
+    loop {
+        clear_store_busy();
+        let r = attempt();
+        if !matches!(r, EmptyResult::Error(libc::EIO)) || !take_store_busy() {
+            return r;
+        }
+        let waited = start.elapsed();
+        if waited >= limit || fs.is_shut_down() {
+            eprintln!("[{}][FUSE] {what}: the chunk store stayed busy for {:.1} s ({tries} new tries); it fails with EIO", ts(), waited.as_secs_f64());
+            return r;
+        }
+        tries += 1;
+        fs.count_store_busy_retry();
+        if tries == 1 {
+            eprintln!("[{}][FUSE] {what}: the chunk store is busy (a slow seal or sync); it waits and tries again for up to {:.0} s", ts(), limit.as_secs_f64());
+        }
+        debug_assert!(
+            chunk_store::sync::rank::held().is_empty(),
+            "a {what} pause with a lock held: {:?}",
+            chunk_store::sync::rank::held()
+        );
+        std::thread::sleep(pause.min(limit - waited));
+        pause = (pause * 2).min(BUSY_PAUSE_MAX);
+    }
+}
+
 /// Handle `create`: create a new file named `name` in `parent` and open it.
 #[allow(clippy::too_many_arguments, reason = "the fields of one FUSE request; a struct would only move them")]
 pub fn handle_create(
@@ -454,6 +531,10 @@ pub fn handle_create_at(
     flags: i32,
     ino: Option<u64>,
 ) -> CreateResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return CreateResult::Error(libc::EROFS);
+    }
     fs.note_write();
     let l = logged();
     let mut lsn = None;
@@ -491,6 +572,10 @@ pub fn handle_mkdir_at(
     gid: u32,
     ino: Option<u64>,
 ) -> EntryResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EntryResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.mkdir_logged(parent, name, mode, umask, uid, gid, ino, &mut l.sink(fs, &mut lsn));
@@ -526,6 +611,10 @@ pub fn handle_mknod_at(
     gid: u32,
     ino: Option<u64>,
 ) -> EntryResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EntryResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.mknod_logged(parent, name, mode, rdev, uid, gid, umask, ino, &mut l.sink(fs, &mut lsn));
@@ -555,6 +644,10 @@ pub fn handle_symlink_at(
     gid: u32,
     ino: Option<u64>,
 ) -> EntryResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EntryResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.symlink_logged(parent, link_name, target, uid, gid, ino, &mut l.sink(fs, &mut lsn));
@@ -593,6 +686,10 @@ pub fn handle_link(
     newparent: u64,
     newname: &str,
 ) -> EntryResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EntryResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.link_logged(ino, newparent, newname, &mut l.sink(fs, &mut lsn));
@@ -606,6 +703,10 @@ pub fn handle_unlink(
     parent: u64,
     name: &str,
 ) -> EmptyResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EmptyResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.unlink_logged(parent, name, &mut l.sink(fs, &mut lsn));
@@ -619,6 +720,10 @@ pub fn handle_rmdir(
     parent: u64,
     name: &str,
 ) -> EmptyResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EmptyResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.rmdir_logged(parent, name, &mut l.sink(fs, &mut lsn));
@@ -635,6 +740,10 @@ pub fn handle_rename(
     newname: &str,
     flags: u32,
 ) -> EmptyResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return EmptyResult::Error(libc::EROFS);
+    }
     let l = logged();
     let mut lsn = None;
     let r = fs.rename_logged(parent, name, newparent, newname, flags, &mut l.sink(fs, &mut lsn));
@@ -657,6 +766,10 @@ pub fn handle_setattr(
     atime: Option<(i64, u32)>,
     mtime: Option<(i64, u32)>,
 ) -> AttrResult {
+    // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
+    if fs.is_read_only() {
+        return AttrResult::Error(libc::EROFS);
+    }
     fs.note_write();
     let l = logged();
     let mut lsn = None;
@@ -695,6 +808,45 @@ mod tests {
         let meta = DictMetadataStore::new(io.clone());
         let fs = SliceFsFilesystem::new(meta, io, None);
         (fs, dir)
+    }
+
+    // ── busy_retrying (#170) ──────────────────────────────────────────────────
+
+    /// A flush or fsync that meets a busy store tries again and then
+    /// succeeds; an EIO with no busy mark goes to the caller at once; a store
+    /// that stays busy past the limit gives EIO.
+    #[test]
+    fn a_busy_store_makes_a_flush_try_again_and_a_real_error_does_not() {
+        let (fs, _dir) = fresh_fs();
+        let before = fs.store_busy_retries();
+        let mut n = 0;
+        let r = busy_retrying(&fs, "flush", || {
+            n += 1;
+            if n <= 2 {
+                crate::filesystem::mark_store_busy_for_test();
+                EmptyResult::Error(libc::EIO)
+            } else {
+                EmptyResult::Ok
+            }
+        });
+        assert!(matches!(r, EmptyResult::Ok));
+        assert_eq!(n, 3);
+        assert_eq!(fs.store_busy_retries() - before, 2);
+
+        let mut n = 0;
+        let r = busy_retrying(&fs, "flush", || {
+            n += 1;
+            EmptyResult::Error(libc::EIO)
+        });
+        assert!(matches!(r, EmptyResult::Error(libc::EIO)));
+        assert_eq!(n, 1, "a real error is not tried again");
+
+        fs.test_set_store_busy_limit(std::time::Duration::from_millis(30));
+        let r = busy_retrying(&fs, "fsync", || {
+            crate::filesystem::mark_store_busy_for_test();
+            EmptyResult::Error(libc::EIO)
+        });
+        assert!(matches!(r, EmptyResult::Error(libc::EIO)), "a store busy past the limit gives EIO");
     }
 
     // ── handle_getattr ────────────────────────────────────────────────────────
@@ -928,7 +1080,7 @@ mod tests {
     #[test]
     fn test_handle_getxattr_missing_returns_error() {
         let (fs, _dir) = fresh_fs();
-        let result = handle_getxattr(&fs, 1, "user.nosuchattr", 128);
+        let result = handle_getxattr(&fs, 1, "user.nosuchattr", 128, 0);
         assert!(matches!(result, XattrResult::Error(_)));
     }
 
@@ -938,7 +1090,7 @@ mod tests {
         let (ino, fh) = fs.test_create(1, "x.txt", 0o644, 0, 0, 0).unwrap();
         fs.test_release_full(ino, fh).unwrap();
         fs.test_setxattr(ino, "user.mykey", b"myvalue").unwrap();
-        match handle_getxattr(&fs, ino, "user.mykey", 128) {
+        match handle_getxattr(&fs, ino, "user.mykey", 128, 0) {
             XattrResult::Data(data) => assert_eq!(data, b"myvalue"),
             other => panic!("unexpected: {:?}", other),
         }
@@ -950,7 +1102,7 @@ mod tests {
         let (ino, fh) = fs.test_create(1, "xs.txt", 0o644, 0, 0, 0).unwrap();
         fs.test_release_full(ino, fh).unwrap();
         fs.test_setxattr(ino, "user.k", b"12345").unwrap();
-        match handle_getxattr(&fs, ino, "user.k", 0) {
+        match handle_getxattr(&fs, ino, "user.k", 0, 0) {
             XattrResult::Size(sz) => assert_eq!(sz, 5),
             other => panic!("unexpected: {:?}", other),
         }
@@ -999,6 +1151,137 @@ mod tests {
         }
     }
 
+    /// A file with no xattrs (closed, so its inode exists in the store).
+    fn xattr_file(fs: &SliceFsFilesystem, name: &str) -> u64 {
+        let (ino, fh) = fs.test_create(1, name, 0o644, 0, 0, 0).unwrap();
+        fs.test_release_full(ino, fh).unwrap();
+        ino
+    }
+
+    /// Bytes that differ at every offset of a large range.
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8 ^ (i / 251) as u8).collect()
+    }
+
+    #[test]
+    fn getxattr_size_query_gives_the_length() {
+        let (fs, _dir) = fresh_fs();
+        let ino = xattr_file(&fs, "big.txt");
+        let v = pattern(60_000);
+        fs.test_setxattr(ino, "user.big", &v).unwrap();
+        match handle_getxattr(&fs, ino, "user.big", 0, 0) {
+            XattrResult::Size(sz) => assert_eq!(sz, 60_000),
+            other => panic!("unexpected: {:?}", other),
+        }
+        match handle_getxattr(&fs, ino, "user.big", 65_536, 0) {
+            XattrResult::Data(data) => assert!(data == v, "value read back differs"),
+            other => panic!("unexpected: {:?}", other),
+        }
+        // Exactly the value length fits.
+        assert!(matches!(handle_getxattr(&fs, ino, "user.big", 60_000, 0), XattrResult::Data(d) if d.len() == 60_000));
+    }
+
+    #[test]
+    fn getxattr_too_small_buffer_is_erange() {
+        let (fs, _dir) = fresh_fs();
+        let ino = xattr_file(&fs, "small.txt");
+        fs.test_setxattr(ino, "user.k", b"12345").unwrap();
+        assert!(matches!(handle_getxattr(&fs, ino, "user.k", 3, 0), XattrResult::Error(e) if e == libc::ERANGE));
+        assert!(matches!(handle_getxattr(&fs, ino, "user.k", 4, 0), XattrResult::Error(e) if e == libc::ERANGE));
+        assert!(matches!(handle_getxattr(&fs, ino, "user.k", 5, 0), XattrResult::Data(d) if d == b"12345"));
+        assert!(matches!(handle_getxattr(&fs, ino, "user.absent", 3, 0), XattrResult::Error(e) if e == libc::ENODATA));
+        assert!(matches!(handle_getxattr(&fs, ino, "user.absent", 0, 0), XattrResult::Error(e) if e == libc::ENODATA));
+        // A spilled value too: ERANGE from its length.
+        fs.test_setxattr(ino, "user.big", &pattern(10_000)).unwrap();
+        assert!(matches!(handle_getxattr(&fs, ino, "user.big", 9_999, 0), XattrResult::Error(e) if e == libc::ERANGE));
+    }
+
+    #[test]
+    fn getxattr_name_errors() {
+        let (fs, _dir) = fresh_fs();
+        let ino = xattr_file(&fs, "names.txt");
+        let long = format!("user.{}", "n".repeat(300));
+        assert!(matches!(handle_getxattr(&fs, ino, &long, 16, 0), XattrResult::Error(e) if e == libc::ERANGE));
+        assert!(matches!(handle_getxattr(&fs, ino, "", 16, 0), XattrResult::Error(e) if e == libc::EINVAL));
+        // The same errno on set and remove (Linux: ERANGE on all three).
+        assert!(matches!(handle_setxattr(&fs, ino, &long, b"v"), EmptyResult::Error(e) if e == libc::ERANGE));
+        assert!(matches!(handle_removexattr(&fs, ino, &long), EmptyResult::Error(e) if e == libc::ERANGE));
+    }
+
+    #[test]
+    fn resource_fork_reads_by_position() {
+        let (fs, _dir) = fresh_fs();
+        let ino = xattr_file(&fs, "fork.txt");
+        let v = pattern(1 << 20);
+        fs.test_setxattr(ino, crate::filesystem::RESOURCE_FORK, &v).unwrap();
+        let rf = crate::filesystem::RESOURCE_FORK;
+        match handle_getxattr(&fs, ino, rf, 4_096, 524_288) {
+            XattrResult::Data(d) => assert!(d == v[524_288..524_288 + 4_096], "middle slice differs"),
+            other => panic!("unexpected: {:?}", other),
+        }
+        // Position 0 with a small buffer: the first part, no ERANGE.
+        match handle_getxattr(&fs, ino, rf, 4_096, 0) {
+            XattrResult::Data(d) => assert!(d == v[..4_096], "first slice differs"),
+            other => panic!("unexpected: {:?}", other),
+        }
+        // The last part is short; past the end is empty.
+        match handle_getxattr(&fs, ino, rf, 4_096, (1 << 20) - 100) {
+            XattrResult::Data(d) => assert!(d == v[(1 << 20) - 100..], "last slice differs"),
+            other => panic!("unexpected: {:?}", other),
+        }
+        assert!(matches!(handle_getxattr(&fs, ino, rf, 4_096, (1 << 20) + 1), XattrResult::Data(d) if d.is_empty()));
+        assert!(matches!(handle_getxattr(&fs, ino, rf, 0, 0), XattrResult::Size(n) if n == 1 << 20));
+    }
+
+    #[test]
+    fn a_position_on_another_name_is_einval() {
+        let (fs, _dir) = fresh_fs();
+        let ino = xattr_file(&fs, "pos.txt");
+        fs.test_setxattr(ino, "user.k", b"value").unwrap();
+        assert!(matches!(handle_getxattr(&fs, ino, "user.k", 128, 10), XattrResult::Error(e) if e == libc::EINVAL));
+        assert!(matches!(handle_getxattr(&fs, ino, "user.k", 0, 10), XattrResult::Error(e) if e == libc::EINVAL));
+    }
+
+    /// 300 names `user.n1` .. `user.n300` on a new file; their list in name
+    /// byte order (NUL-separated) and its length.
+    fn many_names(fs: &SliceFsFilesystem) -> (u64, Vec<u8>) {
+        let ino = xattr_file(fs, "many.txt");
+        let mut names: Vec<String> = (1..=300).map(|i| format!("user.n{i}")).collect();
+        for n in &names {
+            fs.test_setxattr(ino, n, b"v").unwrap();
+        }
+        names.sort();
+        let mut want = Vec::new();
+        for n in &names {
+            want.extend_from_slice(n.as_bytes());
+            want.push(0);
+        }
+        (ino, want)
+    }
+
+    #[test]
+    fn listxattr_size_query_sums_the_names() {
+        let (fs, _dir) = fresh_fs();
+        let (ino, want) = many_names(&fs);
+        match handle_listxattr(&fs, ino, 0) {
+            XattrResult::Size(sz) => assert_eq!(sz as usize, want.len()),
+            other => panic!("unexpected: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn listxattr_too_small_buffer_is_erange() {
+        let (fs, _dir) = fresh_fs();
+        let (ino, want) = many_names(&fs);
+        let n = want.len() as u32;
+        assert!(matches!(handle_listxattr(&fs, ino, n - 1), XattrResult::Error(e) if e == libc::ERANGE));
+        assert!(matches!(handle_listxattr(&fs, ino, 1), XattrResult::Error(e) if e == libc::ERANGE));
+        match handle_listxattr(&fs, ino, n) {
+            XattrResult::Data(buf) => assert!(buf == want, "list differs"),
+            other => panic!("unexpected: {:?}", other),
+        }
+    }
+
     // ── handle_setxattr ───────────────────────────────────────────────────────
 
     #[test]
@@ -1026,10 +1309,65 @@ mod tests {
             EmptyResult::Ok
         ));
         // Most-recent value wins
-        match handle_getxattr(&fs, ino, "user.key", 128) {
+        match handle_getxattr(&fs, ino, "user.key", 128, 0) {
             XattrResult::Data(data) => assert_eq!(data, b"second"),
             other => panic!("unexpected: {:?}", other),
         }
+    }
+
+    /// `XATTR_CREATE` on an existing name is EEXIST and keeps the value;
+    /// on a new name it sets it.
+    #[test]
+    fn test_handle_setxattr_create_flag() {
+        let (fs, _dir) = fresh_fs();
+        let (ino, fh) = fs.test_create(1, "sxc.txt", 0o644, 0, 0, 0).unwrap();
+        fs.test_release_full(ino, fh).unwrap();
+        assert!(matches!(handle_setxattr_flags(&fs, ino, "user.k", b"one", libc::XATTR_CREATE), EmptyResult::Ok));
+        assert!(matches!(
+            handle_setxattr_flags(&fs, ino, "user.k", b"two", libc::XATTR_CREATE),
+            EmptyResult::Error(e) if e == libc::EEXIST
+        ));
+        match handle_getxattr(&fs, ino, "user.k", 128, 0) {
+            XattrResult::Data(data) => assert_eq!(data, b"one", "the refused set kept the value"),
+            other => panic!("unexpected: {:?}", other),
+        }
+    }
+
+    /// `XATTR_REPLACE` on a missing name is ENODATA (the callback sends
+    /// ENOATTR on macOS) and sets nothing; on an existing name it replaces.
+    #[test]
+    fn test_handle_setxattr_replace_flag() {
+        let (fs, _dir) = fresh_fs();
+        let (ino, fh) = fs.test_create(1, "sxr.txt", 0o644, 0, 0, 0).unwrap();
+        fs.test_release_full(ino, fh).unwrap();
+        assert!(matches!(
+            handle_setxattr_flags(&fs, ino, "user.k", b"one", libc::XATTR_REPLACE),
+            EmptyResult::Error(e) if e == libc::ENODATA
+        ));
+        assert!(matches!(handle_getxattr(&fs, ino, "user.k", 0, 0), XattrResult::Error(e) if e == libc::ENODATA));
+        assert!(matches!(handle_setxattr(&fs, ino, "user.k", b"one"), EmptyResult::Ok));
+        assert!(matches!(handle_setxattr_flags(&fs, ino, "user.k", b"two", libc::XATTR_REPLACE), EmptyResult::Ok));
+        match handle_getxattr(&fs, ino, "user.k", 128, 0) {
+            XattrResult::Data(data) => assert_eq!(data, b"two"),
+            other => panic!("unexpected: {:?}", other),
+        }
+        // Both flags at once: EINVAL, as on Linux.
+        assert!(matches!(
+            handle_setxattr_flags(&fs, ino, "user.k", b"x", libc::XATTR_CREATE | libc::XATTR_REPLACE),
+            EmptyResult::Error(e) if e == libc::EINVAL
+        ));
+        // A missing inode stays ENOENT with a flag.
+        assert!(matches!(
+            handle_setxattr_flags(&fs, 999_999, "user.k", b"x", libc::XATTR_CREATE),
+            EmptyResult::Error(e) if e == libc::ENOENT
+        ));
+    }
+
+    /// A read of an inode that does not exist is an error, not data.
+    #[test]
+    fn test_handle_read_of_a_missing_inode_is_an_error() {
+        let (fs, _dir) = fresh_fs();
+        assert!(matches!(handle_read(&fs, 999_999, 0, 16), DataResult::Error(e) if e != 0));
     }
 
     // ── handle_removexattr ────────────────────────────────────────────────────
@@ -1334,6 +1672,97 @@ mod tests {
             }
             AttrResult::Error(e) => panic!("expected Ok, got error {}", e),
         }
+    }
+
+    // ── the read-only guard (Phase 34, MNT-01) ───────────────────────────────
+
+    /// A file system with a file `f` (10 bytes, write handle still open), a
+    /// directory `d`, a symlink `s` and an xattr on `f`, then switched to
+    /// read-only. Returns it with the inode of `f` and its write handle.
+    fn read_only_fixture() -> (SliceFsFilesystem, TempDir, u64, u64) {
+        let (mut fs, dir) = fresh_fs();
+        let (f, fh) = match handle_create(&fs, 1, "f", 0o644, 0, 0, 0, libc::O_WRONLY) {
+            CreateResult::Ok(ino, fh, _) => (ino, fh),
+            CreateResult::Error(e) => panic!("create f: {e}"),
+        };
+        assert!(matches!(handle_write(&fs, fh, 0, b"0123456789"), WriteResult::Ok(10)));
+        assert!(matches!(handle_mkdir(&fs, 1, "d", 0o755, 0, 0, 0), EntryResult::Ok(..)));
+        assert!(matches!(handle_symlink(&fs, 1, "s", "f", 0, 0), EntryResult::Ok(..)));
+        assert!(matches!(handle_setxattr(&fs, f, "user.k", b"v"), EmptyResult::Ok));
+        fs.set_read_only(true);
+        (fs, dir, f, fh)
+    }
+
+    /// On a read-only file system every request that changes the store gets
+    /// EROFS and changes nothing (a backend may not honour the kernel `RO`).
+    #[test]
+    fn read_only_refuses_every_change_with_erofs() {
+        let (fs, _dir, f, fh) = read_only_fixture();
+        let erofs = libc::EROFS;
+        assert!(matches!(handle_create(&fs, 1, "g", 0o644, 0, 0, 0, libc::O_WRONLY), CreateResult::Error(e) if e == erofs), "create");
+        assert!(matches!(handle_mkdir(&fs, 1, "e", 0o755, 0, 0, 0), EntryResult::Error(e) if e == erofs), "mkdir");
+        assert!(matches!(handle_mknod(&fs, 1, "n", 0o100644, 0, 0, 0, 0), EntryResult::Error(e) if e == erofs), "mknod");
+        assert!(matches!(handle_symlink(&fs, 1, "t", "f", 0, 0), EntryResult::Error(e) if e == erofs), "symlink");
+        assert!(matches!(handle_link(&fs, f, 1, "h"), EntryResult::Error(e) if e == erofs), "link");
+        assert!(matches!(handle_unlink(&fs, 1, "f"), EmptyResult::Error(e) if e == erofs), "unlink");
+        assert!(matches!(handle_rmdir(&fs, 1, "d"), EmptyResult::Error(e) if e == erofs), "rmdir");
+        assert!(matches!(handle_rename(&fs, 1, "f", 1, "r", 0), EmptyResult::Error(e) if e == erofs), "rename");
+        assert!(
+            matches!(handle_setattr(&fs, f, None, None, None, Some(0), None, None, None), AttrResult::Error(e) if e == erofs),
+            "setattr size"
+        );
+        assert!(
+            matches!(handle_setattr(&fs, f, Some(0o600), None, None, None, None, None, None), AttrResult::Error(e) if e == erofs),
+            "setattr mode"
+        );
+        assert!(matches!(handle_setxattr(&fs, f, "user.k2", b"w"), EmptyResult::Error(e) if e == erofs), "setxattr");
+        assert!(matches!(handle_removexattr(&fs, f, "user.k"), EmptyResult::Error(e) if e == erofs), "removexattr");
+        assert!(matches!(handle_write(&fs, fh, 0, b"XXXXXXXXXX"), WriteResult::Error(e) if e == erofs), "write");
+        assert!(matches!(handle_open(&fs, f, libc::O_WRONLY), OpenResult::Error(e) if e == erofs), "open O_WRONLY");
+        assert!(matches!(handle_open(&fs, f, libc::O_RDWR), OpenResult::Error(e) if e == erofs), "open O_RDWR");
+        assert!(
+            matches!(handle_open(&fs, f, libc::O_RDONLY | libc::O_TRUNC), OpenResult::Error(e) if e == erofs),
+            "open O_RDONLY|O_TRUNC"
+        );
+
+        for gone in ["g", "e", "n", "t", "h", "r"] {
+            assert!(matches!(handle_lookup(&fs, 1, gone), EntryResult::Error(e) if e == libc::ENOENT), "{gone} must not exist");
+        }
+        for kept in ["f", "d", "s"] {
+            assert!(matches!(handle_lookup(&fs, 1, kept), EntryResult::Ok(..)), "{kept} must still exist");
+        }
+        assert!(matches!(handle_release(&fs, f, fh), EmptyResult::Ok));
+        match handle_read(&fs, f, 0, 64) {
+            DataResult::Ok(d) => assert_eq!(d, b"0123456789", "f keeps its 10 bytes"),
+            DataResult::Error(e) => panic!("read f: {e}"),
+        }
+        assert!(matches!(handle_getxattr(&fs, f, "user.k", 16, 0), XattrResult::Data(d) if d == b"v"), "the xattr is unchanged");
+    }
+
+    /// Reads still work on a read-only file system.
+    #[test]
+    fn read_only_still_reads() {
+        let (fs, _dir, f, fh) = read_only_fixture();
+        assert!(matches!(handle_release(&fs, f, fh), EmptyResult::Ok));
+        assert!(matches!(handle_lookup(&fs, 1, "f"), EntryResult::Ok(ino, _) if ino == f));
+        assert!(matches!(handle_getattr(&fs, f), AttrResult::Ok(a) if a.size == 10));
+        let fh2 = match handle_open(&fs, f, libc::O_RDONLY) {
+            OpenResult::Ok(fh, is_write) => {
+                assert!(!is_write);
+                fh
+            }
+            OpenResult::Error(e) => panic!("open O_RDONLY: {e}"),
+        };
+        assert!(matches!(handle_read(&fs, f, 0, 64), DataResult::Ok(d) if d == b"0123456789"));
+        let names = match handle_readdir(&fs, 1, 0) {
+            ReaddirResult::Ok(v) => v.into_iter().map(|(_, _, n)| n).collect::<Vec<_>>(),
+            ReaddirResult::Error(e) => panic!("readdir: {e}"),
+        };
+        for n in ["f", "d", "s"] {
+            assert!(names.iter().any(|x| x == n), "readdir lists {n}");
+        }
+        assert!(matches!(handle_getxattr(&fs, f, "user.k", 16, 0), XattrResult::Data(d) if d == b"v"));
+        assert!(matches!(handle_release(&fs, f, fh2), EmptyResult::Ok));
     }
 
     // ── handle_getlk ─────────────────────────────────────────────────────────

@@ -154,7 +154,13 @@ impl BufferedLog {
         if r.is_err() {
             self.pending.lock().failed = true;
         }
+        let behind = r.is_ok().then(|| writer.write_behind()).flatten();
         drop(writer);
+        if let Some(step) = behind {
+            // Only the write-out of a request waits at `BEHIND_CAP` (an
+            // fsync, a cut or an install syncs the file anyway).
+            step.run(if force { std::time::Duration::ZERO } else { crate::segment::writer::BEHIND_WAIT });
+        }
         r.map(drop).map_err(WalError::from)
     }
 
@@ -186,7 +192,7 @@ impl BufferedLog {
         Ok(())
     }
 
-    /// Offline only (`snapshot switch`): holds `writer` across the sync of
+    /// Offline only (the rehash switch): holds `writer` across the sync of
     /// the new segment. It waits for no record write in flight first.
     pub(crate) fn rotate(&self, seed: &[WalEntry]) -> Result<(), WalError> {
         let mut writer = self.idle(Instant::now() + super::WRITE_WAIT)?;

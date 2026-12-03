@@ -61,27 +61,14 @@ impl MemDedupIndex {
         }
     }
 
-    /// Serialize the index state to `writer`.
+    /// Serialize the index state to `writer`, in the format that
+    /// `load_from_reader` reads.
     ///
-    /// Only the authoritative `HashSet` is persisted (not the bloom filter).
-    /// On `load_from_reader`, the bloom filter is rebuilt from the set.
-    ///
-    /// Format: `u64` count followed by `u32` length-prefixed bytes for each hash.
+    /// Only the authoritative `HashSet` is persisted (not the bloom filter),
+    /// with the bloom parameters; `load_from_reader` rebuilds the filter.
+    /// (Before, this wrote no parameters, so its output did not load.)
     pub fn save_to_writer(&self, writer: &mut impl Write) -> Result<(), CasError> {
-        let guard = self.present.read().map_err(|e| CasError::Index(e.to_string()))?;
-        let count = guard.len() as u64;
-        writer
-            .write_all(&count.to_le_bytes())
-            .map_err(CasError::Io)?;
-        for hash in guard.iter() {
-            let bytes = hash.as_bytes();
-            let len = bytes.len() as u32;
-            writer
-                .write_all(&len.to_le_bytes())
-                .map_err(CasError::Io)?;
-            writer.write_all(bytes).map_err(CasError::Io)?;
-        }
-        Ok(())
+        self.save_to_writer_with_header(writer)
     }
 
     /// Deserialize index state from `reader`.
@@ -456,6 +443,29 @@ mod tests {
                 "hash should be Present in restored index"
             );
         }
+    }
+
+    /// `save_to_writer` writes what `load_from_reader` reads, as its doc
+    /// says: the parameters, then the set.
+    #[test]
+    fn save_to_writer_round_trips() {
+        let idx = MemDedupIndex::new(500, 0.02);
+        let hashes: Vec<ChunkHash> = (0..20u32).map(|i| make_hash(&i.to_le_bytes())).collect();
+        for h in &hashes {
+            idx.insert(h).unwrap();
+        }
+        let mut buf = Vec::new();
+        idx.save_to_writer(&mut buf).unwrap();
+        let restored = MemDedupIndex::load_from_reader(&mut std::io::Cursor::new(&buf)).unwrap();
+        assert_eq!(restored.expected_items, 500);
+        assert_eq!(restored.false_positive_rate, 0.02);
+        for h in &hashes {
+            assert_eq!(restored.lookup(h).unwrap(), DedupResult::Present);
+        }
+        assert_ne!(restored.lookup(&make_hash(b"absent")).unwrap(), DedupResult::Present);
+        // A cut stream is an I/O error, not a short set.
+        let cut = &buf[..buf.len() - 1];
+        assert!(matches!(MemDedupIndex::load_from_reader(&mut std::io::Cursor::new(cut)), Err(CasError::Io(_))));
     }
 
     // -----------------------------------------------------------------------

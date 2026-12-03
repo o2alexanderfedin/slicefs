@@ -10,6 +10,13 @@ description = "SliceFS FUSE binary — mounts, seeds, and manages SliceFS volume
 name = "slicefs"
 path = "src/main.rs"
 
+# The load and oracle of the crash and soak tests (Phase 28). `test = true`
+# makes `cargo test --workspace` run its unit tests.
+[[example]]
+name = "crash_load"
+path = "examples/crash_load/main.rs"
+test = true
+
 [features]
 # Lock hold and wait times in the stress harness report.
 lock-stats = ["chunk-store/lock-stats", "metadata/lock-stats"]
@@ -45,6 +52,9 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(kani)'] }
 # Registers a second hasher (`chunk_store::hash::TestKeyedBlake3`) for tests
 # of a change of the write hash.
 chunk-store = { path = "../chunk-store", features = ["test-hasher"] }
+# The metadata trees are rebuilt in `boundary_salt_tests` to check their
+# cuts against the salt of the store.
+prolly = { path = "../prolly" }
 # Content hashes of the store tree in the read-only mount tracer.
 blake3 = { workspace = true }
 # Latency histograms of the stress harness (`tests/stress_harness.rs`).

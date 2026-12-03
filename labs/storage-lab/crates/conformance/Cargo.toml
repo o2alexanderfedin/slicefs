@@ -1,0 +1,13 @@
+[package]
+name = "lab-conformance"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+lab-facade = { path = "../facade" }
+lab-world = { path = "../world" }
+
+[dev-dependencies]
+lab-devices = { path = "../devices" }
+lab-stub = { path = "../stub" }

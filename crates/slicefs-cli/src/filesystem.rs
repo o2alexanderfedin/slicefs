@@ -6,7 +6,7 @@
 //! Write callbacks (create, write, release, setattr) are fully implemented in Phase 4.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::{Deref, DerefMut};
+use std::ops::{ControlFlow, Deref, DerefMut};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -60,6 +60,21 @@ pub const REORDER_WINDOW: usize = 64 << 20;
 /// it out after the call, before the reply; a `test_*` wrapper passes
 /// `&mut |_| {}`.
 pub(crate) type LogOp<'a> = &'a mut dyn FnMut(crate::oplog::Op);
+
+/// The file type of a directory entry type byte (the Linux `DT_*`
+/// number); `None` for 0 or an unknown byte.
+fn dt_file_type(kind: u8) -> Option<FileType> {
+    Some(match kind {
+        1 => FileType::NamedPipe,
+        2 => FileType::CharDevice,
+        4 => FileType::Directory,
+        6 => FileType::BlockDevice,
+        8 => FileType::RegularFile,
+        10 => FileType::Symlink,
+        12 => FileType::Socket,
+        _ => return None,
+    })
+}
 
 /// The `create_inode` of a create: at the logged inode number in replay
 /// (`Some`), else the next free one.
@@ -276,7 +291,7 @@ const STEP_TRIES: usize = 16;
 /// chunk store was busy (a wait of `STORE_WAIT` 10 s for a slow seal or
 /// background sync ended with a busy error, issue #170), then EIO. A new
 /// attempt starts only before this time has passed since the first one, so
-/// one request ends within this + 130.4 s (the sum that `pool::SUBMIT_WAIT` covers).
+/// one request ends within this + 132.4 s (the sum that `pool::SUBMIT_WAIT` covers).
 pub const STORE_BUSY_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// Unlocked attempts of the rebase step of a write over the dirty limit. If
@@ -332,6 +347,13 @@ fn note_store_busy(e: &(dyn std::error::Error + 'static)) {
     if chunk_store::is_store_busy(e) {
         STORE_BUSY.with(|b| b.set(true));
     }
+}
+
+/// Set the busy mark of this thread, as a busy store call does (tests of
+/// the retry loops).
+#[cfg(test)]
+pub(crate) fn mark_store_busy_for_test() {
+    STORE_BUSY.with(|b| b.set(true));
 }
 
 /// Clear the busy mark of this thread (see `note_store_busy`).
@@ -1132,6 +1154,15 @@ struct HandleTable {
     orphans: HashSet<u64>,
 }
 
+/// The resume cursor of an open directory handle: the offset and the name
+/// of each entry of its last readdir reply (bounded by the reply size). The
+/// kernel asks for the next reply at the offset of the last entry it used,
+/// which is in this page also when it did not use the whole reply.
+struct DirCursor {
+    ino: u64,
+    page: Vec<(u64, String)>,
+}
+
 /// A commit after its generation switch (`SliceFsFilesystem::commit_cut_begin`),
 /// to be finished with the commit gate released (#108).
 pub struct CommitCut<'a> {
@@ -1168,14 +1199,18 @@ pub struct SliceFsFilesystem {
     /// Every open handle (read-only too), the open count of each inode and
     /// the orphans: keeps an unlinked inode alive until its last handle closes.
     handles: sync::Mutex<HandleTable>,
+    /// The resume cursor of each open directory handle that has had a
+    /// readdir reply (see `readdir_handle`); `releasedir` drops it. Never
+    /// held across a store call.
+    dir_cursors: sync::Mutex<HashMap<u64, DirCursor>>,
     /// Namespace stripes and the rename mutex (D-04): the namespace changes
     /// of one inode, its open and last-close decisions, setattr and xattr.
     ns: NamespaceLocks,
     next_fh: AtomicU64,
     pub(crate) store_path: Option<PathBuf>,
-    pub(crate) auto_snapshot: bool,
     /// The read-only daemon mode of a mount of a store with an unknown
-    /// ro_compat flag: `destroy` writes nothing (see `test_destroy`).
+    /// ro_compat flag: `destroy` writes nothing (see `test_destroy`), and each
+    /// handler that changes the store gives EROFS (see `handlers.rs`).
     read_only: bool,
     /// Shared by FUSE callbacks, exclusive for a timed commit (see `commit_gate()`).
     commit_gate: Arc<raw::RwLock<()>>,
@@ -1239,12 +1274,26 @@ pub struct SliceFsFilesystem {
     /// Set at the start of `shutdown()`, never cleared: a timed commit
     /// that gets the gate later does no commit (`commit_unless_shut_down`).
     shut_down: AtomicBool,
+    /// The result of the final commit of the last `shutdown()` (WR-01): true
+    /// only when `test_destroy` committed. The stop of a temp mount reads it
+    /// as the clean-unmount flag.
+    final_commit_ok: AtomicBool,
     /// Threads that wait for the exclusive commit gate now (a test hook;
     /// see `ExclusiveWait`).
     gate_xwaiters: raw::atomic::AtomicUsize,
     /// The flusher thread of a mount (`start_flusher`); `stop_flusher`
     /// takes it and joins it. `Rank::Short`.
     flusher_thread: sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The request thread of a mount (`ctl::start_server`) and its stop
+    /// signal; `stop_ctl` takes them and joins the thread. `Rank::Short`.
+    ctl_thread: sync::Mutex<Option<(std::thread::JoinHandle<()>, Arc<crate::stop::StopSignal>)>>,
+    /// The head tree and the registry epoch when the last online GC took
+    /// its roots (see `take_gc_roots_at`). `Rank::Short`, a leaf.
+    gc_roots_at: sync::Mutex<Option<(Option<ObjectKey>, u64)>>,
+    /// Test hook (see `test_set_request_hook`). `Rank::Short`.
+    request_hook: sync::Mutex<Option<RebaseHook>>,
+    /// The head lock (see `hold_head`). `Rank::Head`, before the gate.
+    head_lock: sync::Mutex<()>,
 }
 
 impl SliceFsFilesystem {
@@ -1274,10 +1323,10 @@ impl SliceFsFilesystem {
             dirty_total: AtomicUsize::new(0),
             readers: sync::Mutex::new(Rank::Short, HashMap::new()).timed(Site::Readers),
             handles: sync::Mutex::new(Rank::Short, HandleTable::default()).timed(Site::Handles),
+            dir_cursors: sync::Mutex::new(Rank::Short, HashMap::new()),
             ns: NamespaceLocks::new(),
             next_fh: AtomicU64::new(0),
             store_path,
-            auto_snapshot: false,
             read_only: false,
             commit_gate: Arc::new(raw::RwLock::new(())),
             replaying: std::sync::atomic::AtomicBool::new(false),
@@ -1302,9 +1351,22 @@ impl SliceFsFilesystem {
             store_busy_retries: AtomicU64::new(0),
             flush_ctl: Arc::new(FlushCtl::new()),
             shut_down: AtomicBool::new(false),
+            final_commit_ok: AtomicBool::new(false),
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
             flusher_thread: sync::Mutex::new(Rank::Short, None),
+            ctl_thread: sync::Mutex::new(Rank::Short, None),
+            gc_roots_at: sync::Mutex::new(Rank::Short, None),
+            request_hook: sync::Mutex::new(Rank::Short, None),
+            head_lock: sync::Mutex::new(Rank::Head, ()),
         }
+    }
+
+    /// The head tree and the registry epoch when an online GC first took its
+    /// roots since the last take, once (`None` after that, or if no GC took
+    /// roots since). The GC thread takes it before and after each run and
+    /// records it for its skip (`online_gc::is_unchanged`).
+    pub fn take_gc_roots_at(&self) -> Option<(Option<ObjectKey>, u64)> {
+        self.gc_roots_at.lock().take()
     }
 
     /// Count a write request (for the GC pacing).
@@ -1543,6 +1605,38 @@ impl SliceFsFilesystem {
         self.flush_ctl.flags.lock().stop
     }
 
+    /// Hold the head lock (review WR-02 of Phase 35). Take it before the
+    /// gate, and with no other lock held. Each commit that moves the head of
+    /// a mount holds it to its end: the commit of the commit timer
+    /// (`commit_timer`), the commit at the start of an online GC
+    /// (`gc_start_with`, up to the release of the gate) and `root commit`
+    /// on the mount. The request thread (`ctl`) also holds it from the read
+    /// of a target of the mounted ref to the write of a ref at that target
+    /// (`root commit --snapshot`, `root clone`, `pin add --ref`). So no
+    /// commit moves the head between the read and the write: the target
+    /// stays the head or the target of a ref, and `put_ref` writes the ref
+    /// with no verify of the state, also while a GC runs. The final commit
+    /// of `shutdown` does not take it: the request thread ends before it.
+    pub fn hold_head(&self) -> sync::MutexGuard<'_, ()> {
+        self.head_lock.lock()
+    }
+
+    /// Test hook: run `hook` on the request thread of a mount (`ctl`) after
+    /// a request read the target of a ref and before it writes a ref at that
+    /// target (`None`: no hook).
+    pub fn test_set_request_hook(&self, hook: Option<RebaseHook>) {
+        *self.request_hook.lock() = hook;
+    }
+
+    /// Run the hook of `test_set_request_hook`, if any, with no lock of
+    /// the hook held.
+    pub(crate) fn run_request_hook(&self) {
+        let hook = self.request_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
     /// Test hook: commits (or GC starts) that wait for the exclusive gate now.
     pub fn test_gate_exclusive_waiters(&self) -> usize {
         self.gate_xwaiters.load(Ordering::Relaxed)
@@ -1614,11 +1708,6 @@ impl SliceFsFilesystem {
         if let Some(hook) = hook {
             hook();
         }
-    }
-
-    /// Enable auto-snapshot on clean unmount.
-    pub fn set_auto_snapshot(&mut self, enabled: bool) {
-        self.auto_snapshot = enabled;
     }
 
     /// Set the read-only daemon mode (a mount of a store with an unknown
@@ -1869,6 +1958,20 @@ impl SliceFsFilesystem {
         }
     }
 
+    /// True when an open file has bytes that its last stamp did not take: a
+    /// cell that is not retired and not clean ([`Self::is_clean`]: a stream
+    /// with pending writes or with writes since its last flush, or an
+    /// overlay with extents). A write through an open handle does not move
+    /// the change counter of the store (research F3), so `root commit` on a
+    /// mount reads this with `has_uncommitted_changes`. It locks each cell in
+    /// turn and holds no other lock.
+    pub fn has_open_writes(&self) -> bool {
+        self.cells.all().iter().any(|cell| {
+            let g = self.lock_cell(cell);
+            !g.retired && !Self::is_clean(&g.file)
+        })
+    }
+
     /// The empty-file rule of `finalize`: no bytes were written through the
     /// cell `g`. Only set an empty manifest if this is a genuinely new file
     /// (no existing manifest): FUSE-T on macOS may open existing files with
@@ -2053,6 +2156,17 @@ pub struct GateGuard<'a> {
     _rank: sync::rank::Marker,
 }
 
+/// The log line of a finished commit, after the time prefix:
+/// `[commit-cut] finish_ms=<ms> commit=<hash> parent=<hash>`. `commit` is
+/// the head commit after the commit; `parent` is the first parent of the
+/// commit object that the commit wrote, or `-` when it wrote none. The crash
+/// test reads these links (`crash_load refs-check --mount-log`): a parent
+/// that a GC freed is not in the store, but its link is in the log.
+pub(crate) fn commit_cut_line(finish_ms: u128, o: &metadata::store::CommitOutcome) -> String {
+    let parent = o.parent.map_or_else(|| "-".to_owned(), |p| p.to_hex());
+    format!("[commit-cut] finish_ms={finish_ms} commit={} parent={parent}", o.commit.to_hex())
+}
+
 /// Convert a `SystemTime` to `(seconds, nanoseconds)` since the epoch.
 /// Times before 1970 give negative seconds with a non-negative nanosecond part.
 pub fn system_time_to_pair(t: SystemTime) -> (i64, u32) {
@@ -2170,6 +2284,37 @@ pub fn meta_error_to_errno(e: &MetaError) -> i32 {
     }
 }
 
+/// The xattr name that macOS reads by position (the resource fork).
+pub const RESOURCE_FORK: &str = "com.apple.ResourceFork";
+
+/// The reply of `getxattr_reply` / `listxattr_reply`: a length (the
+/// request size was 0) or the bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum XattrReply {
+    Size(u32),
+    Data(Vec<u8>),
+}
+
+/// The errno of a getxattr store error: an absent name is ENODATA (the
+/// callback sends ENOATTR on macOS); the rest as `xattr_errno`.
+fn getxattr_errno(e: &MetaError) -> i32 {
+    match e {
+        MetaError::NotFound(_) => libc::ENODATA,
+        e => xattr_errno(e),
+    }
+}
+
+/// The errno of an xattr store error of getxattr, setxattr or removexattr:
+/// a name above 255 bytes is ERANGE on all three (the Linux errno; the
+/// kernel checks the length before FUSE, so this is the rare case); the
+/// rest as `meta_error_to_errno`.
+fn xattr_errno(e: &MetaError) -> i32 {
+    match e {
+        MetaError::NameTooLong(_) => libc::ERANGE,
+        e => meta_error_to_errno(e),
+    }
+}
+
 /// TTL for all fuser replies (1 second is appropriate for a write-capable snapshot).
 pub(crate) const TTL: Duration = Duration::from_secs(1);
 
@@ -2182,10 +2327,11 @@ pub(crate) const TTL: Duration = Duration::from_secs(1);
 impl SliceFsFilesystem {
     /// Allocate a unique, non-zero handle for an opened directory.
     ///
-    /// Directory handles carry no state (readdir/releasedir ignore them), but
-    /// FUSE-T's SMB backend treats handle 0 as invalid: with `fh=0` from
-    /// opendir, `mkdir` on an SMB mount fails with EIO. Share the file-handle
-    /// counter so every handle is unique.
+    /// A directory handle keeps the resume cursor of its readdir replies
+    /// (`readdir_handle`; `releasedir` drops it). FUSE-T's SMB backend
+    /// treats handle 0 as invalid: with `fh=0` from opendir, `mkdir` on an
+    /// SMB mount fails with EIO. Share the file-handle counter so every
+    /// handle is unique.
     pub(crate) fn alloc_dir_handle(&self) -> u64 {
         self.next_fh.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -2253,8 +2399,15 @@ impl SliceFsFilesystem {
         }
         let digest = self.meta.manifest_digest(ino);
         self.readers.lock().remove(&ino);
-        let _ = self.meta.delete_inode(ino);
-        digest
+        match self.meta.delete_inode(ino) {
+            Ok(()) | Err(MetaError::NotFound(_)) => digest,
+            Err(e) => {
+                eprintln!("[{}][FUSE] reclaim of inode {ino}: {e}", ts());
+                // The error came after the delete (leftover entries only):
+                // the content is released. Else the inode keeps it.
+                matches!(self.meta.get_inode(ino), Err(MetaError::NotFound(_))).then_some(digest).flatten()
+            }
+        }
     }
 
     /// Release the content of a reclaimed inode (see `reclaim_inode`): read
@@ -2300,6 +2453,7 @@ impl SliceFsFilesystem {
             .and_then(|_| st.finish(cs))
             .map_err(|e| {
                 eprintln!("[{}][FUSE] content store error: {e}", ts());
+                note_store_busy(&e);
                 libc::EIO
             })
     }
@@ -2316,24 +2470,37 @@ impl SliceFsFilesystem {
     /// RAM, so they need no root. An overlay base is in the manifest and is
     /// also a file root here. A rebase runs inside a callback that holds
     /// `commit_gate.read()`, so it never straddles `gc_begin`.
+    ///
+    /// Every GC has an exact mark (#207), so the start is
+    /// `ChunkStore::gc_begin_full`: the objects put or read during the GC go
+    /// to an exact set in temp files.
     pub fn gc_start(&self) -> Result<(metadata::gc::OnlineGc, u64), String> {
-        self.gc_start_mode(false)
+        self.gc_start_with(true, &mut None).map_err(|(_, e)| e)
     }
 
-    /// As [`SliceFsFilesystem::gc_start`], for a full GC
-    /// (`ChunkStore::gc_begin_full`: the objects put or read during the GC
-    /// go to an exact set in temp files).
-    pub fn gc_start_full(&self) -> Result<(metadata::gc::OnlineGc, u64), String> {
-        self.gc_start_mode(true)
-    }
-
-    fn gc_start_mode(&self, full: bool) -> Result<(metadata::gc::OnlineGc, u64), String> {
+    /// [`SliceFsFilesystem::gc_start`]; `exact` false: `ChunkStore::gc_begin`
+    /// (a partitioned GC, no temp files). The error says (`true`) when the
+    /// start failed for a full disk.
+    ///
+    /// `floor` is the registry copy of the first start of the run (GC-02):
+    /// this start fills it if it is empty, and roots it plus the registry and
+    /// the head copied now. A ref deleted during the run keeps its objects
+    /// until the run ends, and a ref or a head commit made between two parts
+    /// is rooted by the current copy.
+    fn gc_start_with(
+        &self,
+        exact: bool,
+        floor: &mut Option<metadata::registry::Registry>,
+    ) -> Result<(metadata::gc::OnlineGc, u64), (bool, String)> {
         if !Arc::ptr_eq(&self.io, self.meta.io()) {
-            return Err("file system and metadata do not share one StoreIo".into());
+            return Err((false, "file system and metadata do not share one StoreIo".into()));
         }
         if !Arc::ptr_eq(self.io.lock().unwrap().store(), &self.content) {
-            return Err("metadata and file content do not share one chunk store".into());
+            return Err((false, "metadata and file content do not share one chunk store".into()));
         }
+        // The head lock (`hold_head`) comes first: a commit of the timer
+        // holds it to its end, so the wait below finds no commit running.
+        let head = self.hold_head();
         // A timed commit may still be writing its root with the gate released
         // (#108). The commit below waits for it in any case; waiting here,
         // before the gate, keeps requests from waiting for it too.
@@ -2341,8 +2508,8 @@ impl SliceFsFilesystem {
         let gate = self.gate_exclusive();
         // From here the chunk store keeps each object put or read (nodes and
         // file content), and the GC changes only packs up to `boundary`.
-        let begin = if full { self.content.gc_begin_full() } else { self.content.gc_begin() };
-        let boundary = begin.map_err(|e| format!("GC start: chunk store error: {e}"))?;
+        let begin = if exact { self.content.gc_begin_full() } else { self.content.gc_begin() };
+        let boundary = begin.map_err(|e| (is_storage_full(&e), format!("GC start: chunk store error: {e}")))?;
         let mut file_roots = Vec::new();
         let mut states: Vec<Stream> = Vec::new();
         // One cell lock at a time (the exclusive gate is held).
@@ -2361,7 +2528,7 @@ impl SliceFsFilesystem {
                 Ok(k) => file_roots.push(k),
                 Err(e) => {
                     self.content.gc_abort();
-                    return Err(format!("GC start: chunk store error: {e}"));
+                    return Err((false, format!("GC start: chunk store error: {e}")));
                 }
             }
         }
@@ -2369,20 +2536,38 @@ impl SliceFsFilesystem {
             self.meta.flush_wal().map_err(|e| e.to_string())?;
             Ok(root)
         });
+        // The registry, the head and the epoch are copied here: after
+        // `commit_cut` (it takes `commit_lock`, so every `put_ref` that passed
+        // its GC recheck before `gc_begin*` is in this copy) and inside the
+        // gate hold. Only the copy is made under the gate; the commit objects
+        // are read after it is dropped (up to 16,384 reads must not block
+        // every request).
+        let committed = committed.map(|_| self.meta.gc_capture());
         drop(gate);
-        let root = match committed {
-            Ok(root) => root,
+        drop(head);
+        let capture = match committed {
+            Ok(capture) => capture,
             Err(e) => {
                 self.content.gc_abort();
-                return Err(format!("GC start: commit failed: {e}"));
+                return Err((false, format!("GC start: commit failed: {e}")));
             }
         };
-        let mut meta_roots = vec![root];
-        for r in self.meta.snapshot_roots() {
-            if !meta_roots.contains(&r) {
-                meta_roots.push(r);
+        // The roots come from the registry and the head, nowhere else
+        // (GC-01). A registry commit that cannot be read stops the GC.
+        let floor_reg = floor.get_or_insert_with(|| capture.registry.clone());
+        // The first take of a run is kept: a run can take roots again (the
+        // partitioned fallback), and a change between two takes must still
+        // count as a change.
+        self.gc_roots_at.lock().get_or_insert((capture.head.map(|(_, t)| t), capture.epoch));
+        let roots = match self.meta.gc_roots_from(floor_reg, &capture) {
+            Ok(r) => r,
+            Err(e) => {
+                self.content.gc_abort();
+                return Err((false, format!("GC start: registry roots: {e}")));
             }
-        }
+        };
+        let meta_roots = roots.meta_roots;
+        file_roots.extend(roots.file_roots);
         Ok((metadata::gc::OnlineGc::new(Arc::clone(&self.content), meta_roots, file_roots), boundary))
     }
 
@@ -2406,23 +2591,85 @@ impl SliceFsFilesystem {
         mark_pacer: &dyn chunk_store::GcPacer,
         sweep_pacer: &dyn chunk_store::GcPacer,
     ) -> Result<Option<chunk_store::GcStats>, String> {
-        let (gc, boundary) = self.gc_start_mode(full)?;
-        let cs = &self.content;
-        let r = if full {
-            gc.live_exact_paced(stop, mark_pacer)
-                .map(|m| m.map(|ids| cs.gc_finish_full_paced(ids, boundary, sweep_pacer)))
-        } else {
-            gc.live_paced(stop, mark_pacer).map(|m| m.map(|ids| cs.gc_finish_paced(&ids, boundary, sweep_pacer)))
+        let mut floor = None;
+        match self.gc_exact_paced(full, &mut floor, stop, mark_pacer, sweep_pacer) {
+            Err((true, e)) => {
+                tracing::warn!("GC: {e}; no room for the temp files of the exact mark, so a partitioned GC runs");
+                self.gc_partitioned(None, &mut floor, &mut || {}, stop, mark_pacer, sweep_pacer)
+            }
+            r => r.map_err(|(_, e)| e),
+        }
+    }
+
+    /// The partitioned GC of [`SliceFsFilesystem::gc_online_paced`]: `parts`
+    /// parts (`None`: as many as the store needs), each with its own start
+    /// under the gate and each rooting `floor` plus the current registry and
+    /// head. `before_part` runs before each start (a test hook).
+    fn gc_partitioned(
+        &self,
+        parts: Option<u32>,
+        floor: &mut Option<metadata::registry::Registry>,
+        before_part: &mut dyn FnMut(),
+        stop: &std::sync::atomic::AtomicBool,
+        mark_pacer: &dyn chunk_store::GcPacer,
+        sweep_pacer: &dyn chunk_store::GcPacer,
+    ) -> Result<Option<chunk_store::GcStats>, String> {
+        let mut start = || {
+            before_part();
+            let (gc, boundary) = self.gc_start_with(false, floor).map_err(|(_, e)| e)?;
+            let (meta, files) = gc.into_roots();
+            Ok((meta, files, boundary))
         };
+        match parts {
+            None => metadata::gc::run_partitioned(&self.content, &mut start, stop, mark_pacer, sweep_pacer),
+            Some(n) => metadata::gc::run_partitioned_with(&self.content, n, &mut start, stop, mark_pacer, sweep_pacer),
+        }
+    }
+
+    /// A partitioned GC of `parts` parts with `before_part` called before
+    /// each part (and so before the first), for tests that make ref changes
+    /// between parts.
+    #[doc(hidden)]
+    pub fn test_gc_partitioned(
+        &self,
+        parts: u32,
+        stop: &std::sync::atomic::AtomicBool,
+        before_part: &mut dyn FnMut(),
+    ) -> Result<Option<chunk_store::GcStats>, String> {
+        self.gc_partitioned(Some(parts), &mut None, before_part, stop, &chunk_store::NoPacer, &chunk_store::NoPacer)
+    }
+
+    /// The exact GC of [`SliceFsFilesystem::gc_online_paced`]. The error
+    /// says (`true`) when it failed for a full disk before it deleted
+    /// anything.
+    fn gc_exact_paced(
+        &self,
+        full: bool,
+        floor: &mut Option<metadata::registry::Registry>,
+        stop: &std::sync::atomic::AtomicBool,
+        mark_pacer: &dyn chunk_store::GcPacer,
+        sweep_pacer: &dyn chunk_store::GcPacer,
+    ) -> Result<Option<chunk_store::GcStats>, (bool, String)> {
+        let (gc, boundary) = self.gc_start_with(true, floor)?;
+        let cs = &self.content;
+        let r = gc.live_exact_paced(stop, mark_pacer).map(|m| {
+            m.map(|ids| {
+                if full {
+                    cs.gc_finish_full_paced(ids, boundary, sweep_pacer)
+                } else {
+                    cs.gc_finish_exact_paced(ids, boundary, sweep_pacer)
+                }
+            })
+        });
         match r {
-            Ok(Some(swept)) => swept.map(Some).map_err(|e| format!("GC failed: {e}")),
+            Ok(Some(swept)) => swept.map(Some).map_err(|e| (is_storage_full(&e), format!("GC failed: {e}"))),
             Ok(None) => {
                 cs.gc_abort();
                 Ok(None)
             }
             Err(e) => {
                 cs.gc_abort();
-                Err(format!("GC mark failed, nothing deleted: {e}"))
+                Err((metadata::gc::is_storage_full(&e), format!("GC mark failed, nothing deleted: {e}")))
             }
         }
     }
@@ -2434,7 +2681,7 @@ impl SliceFsFilesystem {
         &self,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<chunk_store::GcStats>, String> {
-        let (gc, boundary) = self.gc_start_full()?;
+        let (gc, boundary) = self.gc_start()?;
         let cs = &self.content;
         match gc.live_exact(stop) {
             Ok(Some(ids)) => cs.gc_finish_full(ids, boundary).map(Some).map_err(|e| format!("GC failed: {e}")),
@@ -2460,8 +2707,8 @@ impl SliceFsFilesystem {
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<chunk_store::GcStats>, String> {
         let cs = &self.content;
-        match gc.live(stop) {
-            Ok(Some(ids)) => cs.gc_finish(&ids, boundary).map(Some).map_err(|e| format!("GC failed: {e}")),
+        match gc.live_exact(stop) {
+            Ok(Some(ids)) => cs.gc_finish_exact(ids, boundary).map(Some).map_err(|e| format!("GC failed: {e}")),
             Ok(None) => {
                 cs.gc_abort();
                 Ok(None)
@@ -3159,7 +3406,9 @@ impl SliceFsFilesystem {
         let ns = self.ns.lock(&[parent, ino]);
         let linked = self.live_dir(parent).and_then(|()| self.meta.link(parent, name, ino).map_err(|e| meta_error_to_errno(&e)));
         if let Err(e) = linked {
-            let _ = self.meta.delete_inode(ino);
+            if let Err(d) = self.meta.delete_inode(ino) {
+                eprintln!("[{}][FUSE] undo of create {ino}: delete failed: {d}", ts());
+            }
             return Err(e);
         }
         let hook = self.mkdir_hook.lock().clone();
@@ -3637,8 +3886,42 @@ impl SliceFsFilesystem {
         }
     }
 
+    /// Keep the request thread of a mount and its stop signal
+    /// (`ctl::start_server`), for [`Self::stop_ctl`].
+    pub(crate) fn set_ctl_thread(&self, h: std::thread::JoinHandle<()>, stop: Arc<crate::stop::StopSignal>) {
+        let old = self.ctl_thread.lock().replace((h, stop));
+        debug_assert!(old.is_none(), "one request thread per file system");
+    }
+
+    /// Stop the request thread of `ctl::start_server`, if any, and join it.
+    /// The thread claims no request after the stop, and the join waits for
+    /// at most the one request in flight. The thread holds the server lock
+    /// (`ctl/server.lock`) to its end, so after the join no client sees a
+    /// server. Calling it again does nothing. It does not join when it runs
+    /// on the request thread. In a debug build it panics when the thread
+    /// holds any ranked lock (the gate too), as [`Self::stop_flusher`].
+    pub fn stop_ctl(&self) {
+        debug_assert!(
+            sync::rank::held().is_empty(),
+            "stop_ctl with a lock held: {:?}",
+            sync::rank::held()
+        );
+        // Take the handle, then stop and join with no lock held.
+        let Some((h, stop)) = self.ctl_thread.lock().take() else { return };
+        stop.stop();
+        if h.thread().id() == std::thread::current().id() {
+            return;
+        }
+        if h.join().is_err() {
+            eprintln!("[{}][CTL] the request thread ended with a panic", ts());
+        }
+    }
+
     /// The end of a mount (the FUSE `destroy` callback): stop and join the
-    /// flusher with no lock held, then take the gate shared and run
+    /// flusher, then the request thread (F2: no request runs after this
+    /// point, so none runs after the final commit; the join waits for at
+    /// most the one request in flight), with no lock held, then take the
+    /// gate shared and run
     /// `test_destroy` (it writes open files with locked steps, so no
     /// flusher step may run then). The join comes before the gate: under
     /// the gate it could wait for a flusher that waits for the gate behind
@@ -3646,17 +3929,27 @@ impl SliceFsFilesystem {
     /// marks the file system as shut down, so a timed commit that waits
     /// for the gate now does no commit after the destroy work (see
     /// `commit_timer::commit_unless_shut_down`). Returns the result of
-    /// `test_destroy` (true if the commit succeeded).
+    /// `test_destroy` (true if the commit succeeded), and keeps it for
+    /// [`Self::final_commit_ok`].
     pub fn shutdown(&self) -> bool {
         self.shut_down.store(true, Ordering::SeqCst);
         self.stop_flusher();
+        self.stop_ctl();
         let _op = self.gate_shared();
-        self.test_destroy()
+        let ok = self.test_destroy();
+        self.final_commit_ok.store(ok, Ordering::SeqCst);
+        ok
     }
 
     /// True after `shutdown()` started.
     pub fn is_shut_down(&self) -> bool {
         self.shut_down.load(Ordering::SeqCst)
+    }
+
+    /// True when the final commit of `shutdown()` worked. False before a
+    /// shutdown and after a shutdown whose commit failed (WR-01).
+    pub fn final_commit_ok(&self) -> bool {
+        self.final_commit_ok.load(Ordering::SeqCst)
     }
 
     /// The flush control block.
@@ -3939,10 +4232,18 @@ impl SliceFsFilesystem {
     /// log the root. Needs no gate: requests after the cut go to the next
     /// generation of the log and of the store.
     pub fn commit_cut_finish(&self, cut: CommitCut<'_>) -> Result<ObjectKey, MetaError> {
+        self.commit_cut_finish_outcome(cut).map(|o| o.root)
+    }
+
+    /// [`Self::commit_cut_finish`] that returns what the commit did: its
+    /// root, its head commit and whether it wrote a commit object.
+    /// Each commit of a mount goes through here, so its log line names the
+    /// commit and its parent ([`commit_cut_line`]).
+    pub fn commit_cut_finish_outcome(&self, cut: CommitCut<'_>) -> Result<metadata::store::CommitOutcome, MetaError> {
         let t = std::time::Instant::now();
-        let root = self.meta.finish_commit(cut.prepared)?;
-        eprintln!("[t={}][commit-cut] finish_ms={}", crate::util::epoch(), t.elapsed().as_millis());
-        Ok(root)
+        let outcome = self.meta.finish_commit_outcome(cut.prepared)?;
+        eprintln!("[t={}]{}", crate::util::epoch(), commit_cut_line(t.elapsed().as_millis(), &outcome));
+        Ok(outcome)
     }
 
     /// First half of [`Self::commit_cut`] (#108), under the exclusive commit
@@ -3952,6 +4253,12 @@ impl SliceFsFilesystem {
     /// generation of the log. No node of the root is written and nothing is
     /// synced here; [`Self::commit_cut_finish`] does that with the gate released.
     pub fn commit_cut_begin(&self) -> Result<CommitCut<'_>, MetaError> {
+        self.commit_cut_begin_with(None)
+    }
+
+    /// [`Self::commit_cut_begin`] with the message of the commit object
+    /// (`root commit -m`; `None` or an empty text: no message).
+    pub fn commit_cut_begin_with(&self, message: Option<String>) -> Result<CommitCut<'_>, MetaError> {
         use crate::oplog::{Op, Record};
         // The exclusive gate is held: lock the cells one at a time.
         let cells = self.cells.all();
@@ -4006,7 +4313,7 @@ impl SliceFsFilesystem {
             }
         }
         let t_commit = std::time::Instant::now();
-        let prepared = self.meta.begin_commit()?;
+        let prepared = self.meta.begin_commit_with(message)?;
         let commit_ms = t_commit.elapsed().as_millis();
         let t_relog = std::time::Instant::now();
         // These records go into the new generation of the log, after the cut
@@ -4015,58 +4322,65 @@ impl SliceFsFilesystem {
         // fsync may already have made durable: `finish_commit` syncs them
         // before it logs the root. A crash before that replays them on top
         // of the old root and the old log, where they change nothing.
-        let mut relog_bytes = 0u64;
-        for Item { ino, time, ctime, what } in items {
-            match what {
-                Relog::Pending(recs) => {
-                    for rec in recs {
-                        if let Op::Write { data, .. } = &rec.op {
-                            relog_bytes += data.len() as u64;
-                        }
-                        self.log_record(rec);
-                    }
-                }
-                Relog::Overlay { cell, base_len, visible, size, extents } => {
-                    // The base is the manifest root. Shrink first (the zeros
-                    // past `visible` come back), then the size, then the
-                    // extents in pieces of at most RELOG_PIECE, one at a time.
-                    let size_rec = |n: u64| Record { time, op: Op::Setattr {
-                        ino, mode: None, uid: None, gid: None, size: Some(n), atime: None, mtime: None,
-                    } };
-                    if visible < base_len {
-                        self.log_record(size_rec(visible));
-                    }
-                    if size != visible {
-                        self.log_record(size_rec(size));
-                    }
-                    for r in extents {
-                        let mut off = r.start;
-                        while off < r.end {
-                            let n = (r.end - off).min(RELOG_PIECE);
-                            let data = {
-                                let g = self.lock_cell(&cell);
-                                match &g.file.write_mode {
-                                    WriteMode::Overlay(ov) if !g.retired => ov.copy_out(off, n as usize),
-                                    _ => Vec::new(),
-                                }
-                            };
-                            if data.len() as u64 != n {
-                                // `prepared` drops: the commit is not made.
-                                return Err(MetaError::Corrupted(format!("cut: extent of open file {ino} changed during the cut")));
+        // No write-behind step under the exclusive gate (issue #170): no
+        // background sync starts and nothing waits here (a wait would stop
+        // every request); the next write-out after the commit starts the
+        // sync of these bytes. The bytes are at most the dirty budget.
+        let relog_bytes = metadata::segment::writer::unpaced(|| -> Result<u64, MetaError> {
+            let mut relog_bytes = 0u64;
+            for Item { ino, time, ctime, what } in items {
+                match what {
+                    Relog::Pending(recs) => {
+                        for rec in recs {
+                            if let Op::Write { data, .. } = &rec.op {
+                                relog_bytes += data.len() as u64;
                             }
-                            relog_bytes += n;
-                            self.log_record(Record { time, op: Op::Write { ino, offset: off, data } });
-                            off += n;
+                            self.log_record(rec);
+                        }
+                    }
+                    Relog::Overlay { cell, base_len, visible, size, extents } => {
+                        // The base is the manifest root. Shrink first (the zeros
+                        // past `visible` come back), then the size, then the
+                        // extents in pieces of at most RELOG_PIECE, one at a time.
+                        let size_rec = |n: u64| Record { time, op: Op::Setattr {
+                            ino, mode: None, uid: None, gid: None, size: Some(n), atime: None, mtime: None,
+                        } };
+                        if visible < base_len {
+                            self.log_record(size_rec(visible));
+                        }
+                        if size != visible {
+                            self.log_record(size_rec(size));
+                        }
+                        for r in extents {
+                            let mut off = r.start;
+                            while off < r.end {
+                                let n = (r.end - off).min(RELOG_PIECE);
+                                let data = {
+                                    let g = self.lock_cell(&cell);
+                                    match &g.file.write_mode {
+                                        WriteMode::Overlay(ov) if !g.retired => ov.copy_out(off, n as usize),
+                                        _ => Vec::new(),
+                                    }
+                                };
+                                if data.len() as u64 != n {
+                                    // `prepared` drops: the commit is not made.
+                                    return Err(MetaError::Corrupted(format!("cut: extent of open file {ino} changed during the cut")));
+                                }
+                                relog_bytes += n;
+                                self.log_record(Record { time, op: Op::Write { ino, offset: off, data } });
+                                off += n;
+                            }
                         }
                     }
                 }
+                if let Some(ctime) = ctime {
+                    self.log_record(Record { time: ctime, op: Op::Setattr {
+                        ino, mode: None, uid: None, gid: None, size: None, atime: None, mtime: Some(time),
+                    } });
+                }
             }
-            if let Some(ctime) = ctime {
-                self.log_record(Record { time: ctime, op: Op::Setattr {
-                    ino, mode: None, uid: None, gid: None, size: None, atime: None, mtime: Some(time),
-                } });
-            }
-        }
+            Ok(relog_bytes)
+        })?;
         self.last_relog_bytes.store(relog_bytes, Ordering::Relaxed);
         let relog_ms = t_relog.elapsed().as_millis();
         eprintln!("[t={}][commit-cut] begin_ms={commit_ms} relog_bytes={relog_bytes} relog_ms={relog_ms}",
@@ -4588,7 +4902,10 @@ impl SliceFsFilesystem {
                 Some(c) => c,
                 None => return (0, 0, 0, files, ffree, 4096),
             };
+            // SAFETY: `statvfs` is a plain C struct; all zero bytes is a valid value.
             let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `path_cstr` is a NUL-terminated path that lives for the
+            // call; `sv` is a valid, writable out pointer.
             let ret = unsafe { libc::statvfs(path_cstr.as_ptr(), &mut sv) };
             if ret == 0 {
                 let bsize = if sv.f_frsize > 0 { sv.f_frsize as u32 } else { 4096 };
@@ -4604,7 +4921,10 @@ impl SliceFsFilesystem {
             }
             // statvfs returned zeros or failed — try statfs(2) as fallback.
             // On macOS, statfs uses a different struct that handles exFAT correctly.
+            // SAFETY: `statfs` is a plain C struct; all zero bytes is a valid value.
             let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `path_cstr` is a NUL-terminated path that lives for the
+            // call; `sf` is a valid, writable out pointer.
             let ret2 = unsafe { libc::statfs(path_cstr.as_ptr(), &mut sf) };
             if ret2 == 0 && sf.f_blocks > 0 {
                 let bsize = if sf.f_bsize > 0 { sf.f_bsize as u32 } else { 4096 };
@@ -4696,14 +5016,9 @@ impl SliceFsFilesystem {
             return Err(libc::ENOTDIR);
         }
 
-        // Check emptiness: list_directory returns . and .. plus any real entries
-        let entries = self
-            .meta
-            .list_directory(ino)
-            .map_err(|e| meta_error_to_errno(&e))?;
-        // . and .. always present — anything beyond that is ENOTEMPTY
-        let real_entries = entries.iter().filter(|e| e.name != "." && e.name != "..").count();
-        if real_entries > 0 {
+        // Empty: no entry but `.` and `..` (the scan stops at the first
+        // other name; no listing).
+        if !self.meta.dir_is_empty(ino).map_err(|e| meta_error_to_errno(&e))? {
             return Err(libc::ENOTEMPTY);
         }
 
@@ -4950,11 +5265,8 @@ impl SliceFsFilesystem {
                 (false, true) => return Err(libc::EISDIR),
                 _ => {}
             }
-            if dst_is_dir {
-                let entries = self.meta.list_directory(dst_ino).map_err(|e| meta_error_to_errno(&e))?;
-                if entries.iter().any(|e| e.name != "." && e.name != "..") {
-                    return Err(libc::ENOTEMPTY);
-                }
+            if dst_is_dir && !self.meta.dir_is_empty(dst_ino).map_err(|e| meta_error_to_errno(&e))? {
+                return Err(libc::ENOTEMPTY);
             }
             self.meta
                 .unlink(newparent_ino, newname)
@@ -5119,17 +5431,107 @@ impl SliceFsFilesystem {
 
     /// List directory entries starting at `offset`.
     /// Returns `Vec<(ino, kind, name)>` tuples.
+    ///
+    /// For tests only (a whole listing in RAM): the FUSE callback streams
+    /// through `readdir_handle`.
+    #[doc(hidden)]
     pub fn test_readdir(&self, ino: u64, offset: u64) -> Result<Vec<(u64, FileType, String)>, i32> {
-        let entries = self.meta.list_directory(ino).map_err(|e| meta_error_to_errno(&e))?;
         let mut result = Vec::new();
-        for entry in entries.iter().skip(offset as usize) {
-            let kind = match self.meta.get_inode(entry.ino) {
-                Ok(m) => inode_to_file_attr(&m).kind,
-                Err(_) => FileType::RegularFile,
-            };
-            result.push((entry.ino, kind, entry.name.clone()));
-        }
+        self.readdir_entries(ino, offset, &mut |child, kind, name, _| {
+            result.push((child, kind, name.to_string()));
+            ControlFlow::Continue(())
+        })?;
         Ok(result)
+    }
+
+    /// Call `f` with each entry of directory `ino` from entry index
+    /// `offset` on (name byte order, `.` and `..` included): the child ino,
+    /// its file type, the name and the offset of the next entry. `Break`
+    /// stops it (a full reply buffer). Streamed from the store's directory
+    /// scan: no list of the directory is built; the entries before `offset`
+    /// are scanned and skipped. The type is the stored type byte of the
+    /// entry; for a byte of 0 (linked before its inode existed) the child
+    /// inode is read.
+    pub fn readdir_entries(
+        &self,
+        ino: u64,
+        offset: u64,
+        f: &mut dyn FnMut(u64, FileType, &str, u64) -> ControlFlow<()>,
+    ) -> Result<(), i32> {
+        self.dir_page(ino, None, 0, offset, f)
+    }
+
+    /// The scan of `readdir_entries` and `readdir_handle`: the entries
+    /// after the name `after` (`None`: from the start), numbered from
+    /// `first` + 1; the entries numbered up to `skip` are scanned, not given.
+    fn dir_page(
+        &self,
+        ino: u64,
+        after: Option<&str>,
+        first: u64,
+        skip: u64,
+        f: &mut dyn FnMut(u64, FileType, &str, u64) -> ControlFlow<()>,
+    ) -> Result<(), i32> {
+        let mut index = first;
+        self.meta
+            .for_each_dir_entry_after(ino, after, &mut |name, child, kind| {
+                index += 1;
+                if index <= skip {
+                    return ControlFlow::Continue(());
+                }
+                let kind = dt_file_type(kind).unwrap_or_else(|| match self.meta.get_inode(child) {
+                    Ok(m) => inode_to_file_attr(&m).kind,
+                    Err(_) => FileType::RegularFile,
+                });
+                f(child, kind, name, index)
+            })
+            .map_err(|e| meta_error_to_errno(&e))
+    }
+
+    /// `readdir_entries` for the open directory handle `fh`, with its
+    /// resume cursor (`DirCursor`): if `offset` is the offset of an entry of
+    /// the last reply of `fh`, the scan resumes after that entry's name, and
+    /// the offsets go on from `offset`. A name created or removed between
+    /// two replies then moves no other entry, and a sequential listing
+    /// reads each entry once. Offset 0 starts at the start; any other
+    /// offset (a seekdir to an older one) skips `offset` entries from the
+    /// start (`readdir_entries`).
+    pub fn readdir_handle(
+        &self,
+        ino: u64,
+        fh: u64,
+        offset: u64,
+        f: &mut dyn FnMut(u64, FileType, &str, u64) -> ControlFlow<()>,
+    ) -> Result<(), i32> {
+        let after = if offset == 0 {
+            None
+        } else {
+            self.dir_cursors.lock().get(&fh).filter(|c| c.ino == ino).and_then(|c| {
+                c.page.iter().find(|(o, _)| *o == offset).map(|(_, name)| name.clone())
+            })
+        };
+        let mut page = Vec::new();
+        let mut keep = |child: u64, kind: FileType, name: &str, next: u64| {
+            let r = f(child, kind, name, next);
+            if r.is_continue() {
+                page.push((next, name.to_string()));
+            }
+            r
+        };
+        match &after {
+            Some(name) => self.dir_page(ino, Some(name), offset, offset, &mut keep)?,
+            None => self.dir_page(ino, None, 0, offset, &mut keep)?,
+        }
+        // The end of the directory (an empty reply) keeps the cursor.
+        if !page.is_empty() {
+            self.dir_cursors.lock().insert(fh, DirCursor { ino, page });
+        }
+        Ok(())
+    }
+
+    /// The directory handle `fh` is closed: drop its resume cursor.
+    pub(crate) fn release_dir_handle(&self, fh: u64) {
+        self.dir_cursors.lock().remove(&fh);
     }
 
     /// Open a file. Returns `(fh, is_write)` on success.
@@ -5195,19 +5597,116 @@ impl SliceFsFilesystem {
         Ok(buf)
     }
 
+    /// The reply to a getxattr request (the FUSE path). Memory is bounded
+    /// by the request, never by the value (`xattr_len`, `read_xattr`):
+    /// - `size` 0 asks for the length: no value byte is read;
+    /// - `RESOURCE_FORK` is read by `position` (macOS): up to `size` bytes
+    ///   from there, only the chunks of that range, with no ERANGE;
+    /// - another name: a value above `size` is ERANGE before any value
+    ///   read, else the value is read whole (at most `size` bytes); a
+    ///   position above 0 is EINVAL.
+    ///
+    /// An absent name is ENODATA, a name above 255 bytes ERANGE (Linux).
+    pub fn getxattr_reply(&self, ino: u64, name: &str, size: u32, position: u32) -> Result<XattrReply, i32> {
+        let fork = name == RESOURCE_FORK;
+        if position > 0 && !fork {
+            return Err(libc::EINVAL);
+        }
+        if size == 0 {
+            let len = self.meta.xattr_len(ino, name).map_err(|e| getxattr_errno(&e))?;
+            return u32::try_from(len).map(XattrReply::Size).map_err(|_| libc::E2BIG);
+        }
+        if fork {
+            let v = self.meta.read_xattr(ino, name, u64::from(position), size as usize);
+            return v.map(XattrReply::Data).map_err(|e| getxattr_errno(&e));
+        }
+        let len = self.meta.xattr_len(ino, name).map_err(|e| getxattr_errno(&e))?;
+        if len > u64::from(size) {
+            return Err(libc::ERANGE);
+        }
+        // One byte more than the buffer: a value replaced since its length
+        // was read and now too long is ERANGE, never a cut value. The read
+        // allocates at most the value length.
+        let v = self.meta.read_xattr(ino, name, 0, size as usize + 1).map_err(|e| getxattr_errno(&e))?;
+        if v.len() > size as usize {
+            return Err(libc::ERANGE);
+        }
+        Ok(XattrReply::Data(v))
+    }
+
+    /// The reply to a listxattr request (the FUSE path), from a streamed
+    /// scan of the names (`for_each_xattr_name`, name byte order); no list
+    /// of all names is built. `size` 0 gives the sum of (name length + 1)
+    /// with no buffer; else the NUL-separated names, or ERANGE as soon as
+    /// the next name does not fit (the scan stops there).
+    pub fn listxattr_reply(&self, ino: u64, size: u32) -> Result<XattrReply, i32> {
+        let mut over = false;
+        if size == 0 {
+            let mut total: u64 = 0;
+            self.meta
+                .for_each_xattr_name(ino, &mut |n| {
+                    total += n.len() as u64 + 1;
+                    if total > u64::from(u32::MAX) {
+                        over = true;
+                        return ControlFlow::Break(());
+                    }
+                    ControlFlow::Continue(())
+                })
+                .map_err(|e| meta_error_to_errno(&e))?;
+            return if over { Err(libc::E2BIG) } else { Ok(XattrReply::Size(total as u32)) };
+        }
+        // The buffer grows with the names (no allocation of `size` up front).
+        let mut buf = Vec::new();
+        self.meta
+            .for_each_xattr_name(ino, &mut |n| {
+                if buf.len() + n.len() + 1 > size as usize {
+                    over = true;
+                    return ControlFlow::Break(());
+                }
+                buf.extend_from_slice(n.as_bytes());
+                buf.push(0);
+                ControlFlow::Continue(())
+            })
+            .map_err(|e| meta_error_to_errno(&e))?;
+        if over { Err(libc::ERANGE) } else { Ok(XattrReply::Data(buf)) }
+    }
+
     /// Set an extended attribute.
     /// Under `stripe(ino)` (then its cell): the inode must still exist, so
     /// a set that loses the race with the delete of the inode leaves no
     /// xattr entry behind.
     pub fn test_setxattr(&self, ino: u64, name: &str, value: &[u8]) -> Result<(), i32> {
-        self.setxattr_logged(ino, name, value, &mut |_| {})
+        self.setxattr_logged(ino, name, value, 0, &mut |_| {})
     }
 
     /// `test_setxattr` that logs its record in the stripe (and cell) hold.
-    pub(crate) fn setxattr_logged(&self, ino: u64, name: &str, value: &[u8], log: LogOp<'_>) -> Result<(), i32> {
+    /// `flags` are the setxattr flags of the request: `XATTR_CREATE` on a
+    /// name that exists is EEXIST, `XATTR_REPLACE` on a name that does not
+    /// is ENODATA (the callback sends ENOATTR on macOS), both at once is
+    /// EINVAL. The check and the set are in the same inode hold, so two
+    /// creates of one name cannot both succeed. Other flag bits are ignored.
+    pub(crate) fn setxattr_logged(&self, ino: u64, name: &str, value: &[u8], flags: i32, log: LogOp<'_>) -> Result<(), i32> {
+        let create = flags & libc::XATTR_CREATE != 0;
+        let replace = flags & libc::XATTR_REPLACE != 0;
+        if create && replace {
+            return Err(libc::EINVAL);
+        }
         self.with_inode_locked(ino, |_| {
             self.meta.get_inode(ino).map_err(|e| meta_error_to_errno(&e))?;
-            self.meta.set_xattr(ino, name, value).map_err(|e| meta_error_to_errno(&e))?;
+            if create || replace {
+                let exists = match self.meta.xattr_len(ino, name) {
+                    Ok(_) => true,
+                    Err(MetaError::NotFound(_)) => false,
+                    Err(e) => return Err(xattr_errno(&e)),
+                };
+                if create && exists {
+                    return Err(libc::EEXIST);
+                }
+                if replace && !exists {
+                    return Err(libc::ENODATA);
+                }
+            }
+            self.meta.set_xattr(ino, name, value).map_err(|e| xattr_errno(&e))?;
             log(crate::oplog::Op::Setxattr { ino, name: name.to_string(), value: value.to_vec() });
             Ok(())
         })
@@ -5222,7 +5721,7 @@ impl SliceFsFilesystem {
     pub(crate) fn removexattr_logged(&self, ino: u64, name: &str, log: LogOp<'_>) -> Result<(), i32> {
         self.with_inode_locked(ino, |_| {
             self.meta.get_inode(ino).map_err(|e| meta_error_to_errno(&e))?;
-            self.meta.remove_xattr(ino, name).map_err(|e| meta_error_to_errno(&e))?;
+            self.meta.remove_xattr(ino, name).map_err(|e| xattr_errno(&e))?;
             log(crate::oplog::Op::Removexattr { ino, name: name.to_string() });
             Ok(())
         })
@@ -5441,13 +5940,13 @@ impl SliceFsFilesystem {
         self.test_release(ino, fh)
     }
 
-    /// Destroy: commit, optionally snapshot, and shut down WAL.
+    /// Destroy: commit and shut down WAL.
     /// Returns true if commit succeeded.
     pub fn test_destroy(&self) -> bool {
         // The read-only daemon mode writes nothing. The kernel sends no
-        // write with the `RO` mount option; a write that reached the
-        // read-only chunk store failed. Nothing is committed, so the store
-        // does not change.
+        // write with the `RO` mount option, and each handler that changes
+        // the store gives EROFS, also when a backend ignores `RO`. Nothing is
+        // committed, so the store does not change.
         if self.read_only {
             return true;
         }
@@ -5467,9 +5966,6 @@ impl SliceFsFilesystem {
         // No handle survives unmount: unlinked-but-open inodes go away now.
         self.reclaim_all_orphans();
         if let Ok(_root) = self.meta.commit() {
-            if self.auto_snapshot {
-                let _ = self.meta.create_snapshot(Some("auto-unmount".to_string()));
-            }
             let _ = self.meta.shutdown_wal();
             // Seal the active pack (sync, index), so the next open needs no scan.
             if let Err(e) = self.content.close() {
@@ -5483,6 +5979,13 @@ impl SliceFsFilesystem {
 }
 
 
+
+/// True if `e` is an I/O error of kind `StorageFull` (a GC with no room for
+/// its temp files).
+fn is_storage_full(e: &chunk_store::Error) -> bool {
+    matches!(e, chunk_store::Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5493,6 +5996,17 @@ mod tests {
 
     const S_IFDIR_TEST: u32 = 0o040_000;
     const S_IFREG_TEST: u32 = 0o100_000;
+
+    /// Phase 36 review WR-01: the line of a commit names the commit and the
+    /// parent link of a new commit object; `crash_load` parses this form.
+    #[test]
+    fn the_commit_cut_line_names_the_commit_and_its_parent() {
+        let (c, p) = (ObjectKey::example(1), ObjectKey::example(2));
+        let o = metadata::store::CommitOutcome { root: ObjectKey::example(3), commit: c, new: true, parent: Some(p) };
+        assert_eq!(commit_cut_line(7, &o), format!("[commit-cut] finish_ms=7 commit={} parent={}", c.to_hex(), p.to_hex()));
+        let o = metadata::store::CommitOutcome { new: false, parent: None, ..o };
+        assert_eq!(commit_cut_line(0, &o), format!("[commit-cut] finish_ms=0 commit={} parent=-", c.to_hex()));
+    }
 
     fn fresh_fs() -> (SliceFsFilesystem, TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -5714,6 +6228,132 @@ mod tests {
         let all = fs.test_readdir(1, 0).unwrap();
         let skipped = fs.test_readdir(1, 1).unwrap();
         assert_eq!(skipped.len(), all.len() - 1);
+    }
+
+    // A readdir reply is filled from the streamed scan: from an entry
+    // index, in name byte order, each entry with the offset of the next,
+    // and the scan stops when the reply is full (`Break`).
+    #[test]
+    fn readdir_streams_from_an_offset_until_the_reply_is_full() {
+        let (fs, _dir) = fresh_fs();
+        for n in ["c", "a", "b", "d"] {
+            fs.test_create(1, n, 0o644, 0, 0, 0).unwrap();
+        }
+        let page = |offset: u64, room: usize| {
+            let mut got = Vec::new();
+            fs.readdir_entries(1, offset, &mut |_, _, name, next| {
+                if got.len() == room {
+                    return ControlFlow::Break(());
+                }
+                got.push((name.to_string(), next));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            got
+        };
+        let all = page(0, usize::MAX);
+        let names: Vec<&str> = all.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, [".", "..", "a", "b", "c", "d"]);
+        let offsets: Vec<u64> = all.iter().map(|(_, o)| *o).collect();
+        assert_eq!(offsets, [1, 2, 3, 4, 5, 6]);
+        // Pages of two, each resumed at the offset of its last entry.
+        let mut resumed = Vec::new();
+        let mut at = 0;
+        loop {
+            let p = page(at, 2);
+            let Some((_, last)) = p.last() else { break };
+            at = *last;
+            resumed.extend(p);
+        }
+        assert_eq!(resumed, all);
+        assert!(page(6, 2).is_empty(), "past the end");
+    }
+
+    // Review 26 B-WR-01: pages of one directory handle, with names removed
+    // and created between the pages (before the cursor, the cursor's own
+    // name, after it): every name that did not change comes exactly once.
+    #[test]
+    fn readdir_pages_give_each_unchanged_name_once_across_changes() {
+        let (fs, _dir) = fresh_fs();
+        let names: Vec<String> = (0..30).map(|i| format!("n{i:02}")).collect();
+        for n in &names {
+            fs.test_create(1, n, 0o644, 0, 0, 0).unwrap();
+        }
+        let fh = fs.alloc_dir_handle();
+        let page = |offset: u64| {
+            let mut got: Vec<(String, u64)> = Vec::new();
+            fs.readdir_handle(1, fh, offset, &mut |_, _, name, next| {
+                if got.len() == 4 {
+                    return ControlFlow::Break(());
+                }
+                got.push((name.to_string(), next));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            got
+        };
+        let (mut seen, mut removed) = (Vec::new(), HashSet::new());
+        let mut at = 0;
+        for round in 0.. {
+            let p = page(at);
+            let Some((last, next)) = p.last().cloned() else { break };
+            at = next;
+            seen.extend(p.into_iter().map(|(n, _)| n));
+            match round % 3 {
+                // A name before the cursor (seen already).
+                0 => {
+                    let n = seen.iter().find(|n| n.starts_with('n') && !removed.contains(*n) && **n != last).cloned();
+                    if let Some(n) = n {
+                        fs.simulate_unlink(1, &n).unwrap();
+                        removed.insert(n);
+                    }
+                }
+                // The cursor's own name.
+                1 if last.starts_with('n') => {
+                    fs.simulate_unlink(1, &last).unwrap();
+                    removed.insert(last);
+                }
+                // A new name before the cursor and one after it.
+                _ => {
+                    for n in [format!("a{round:02}"), format!("z{round:02}")] {
+                        fs.test_create(1, &n, 0o644, 0, 0, 0).unwrap();
+                    }
+                }
+            }
+        }
+        assert!(removed.len() >= 4, "the test removed names: {removed:?}");
+        for n in [".", ".."].into_iter().map(String::from).chain(names.into_iter().filter(|n| !removed.contains(n))) {
+            assert_eq!(seen.iter().filter(|s| **s == n).count(), 1, "{n} in {seen:?}");
+        }
+    }
+
+    // The kernel can use only a part of a reply and ask again at the offset
+    // of the last entry it used: the cursor resumes there too.
+    #[test]
+    fn readdir_resumes_inside_the_last_reply() {
+        let (fs, _dir) = fresh_fs();
+        for n in ["a", "b", "c", "d", "e", "f"] {
+            fs.test_create(1, n, 0o644, 0, 0, 0).unwrap();
+        }
+        let fh = fs.alloc_dir_handle();
+        let page = |offset: u64| {
+            let mut got: Vec<(String, u64)> = Vec::new();
+            fs.readdir_handle(1, fh, offset, &mut |_, _, name, next| {
+                if got.len() == 4 {
+                    return ControlFlow::Break(());
+                }
+                got.push((name.to_string(), next));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            got
+        };
+        let first = page(0);
+        assert_eq!(first.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), [".", "..", "a", "b"]);
+        // Only `.`, `..` and `a` were used; then `a` goes.
+        fs.simulate_unlink(1, "a").unwrap();
+        let next = page(first[2].1);
+        assert_eq!(next.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["b", "c", "d", "e"]);
     }
 
     #[test]
@@ -6633,16 +7273,7 @@ mod tests {
         assert_eq!(&data, b"data");
     }
 
-    // ── set_auto_snapshot / meta / io accessors ──────────────────────────────
-
-    #[test]
-    fn test_auto_snapshot_setter() {
-        let (mut fs, _dir) = fresh_fs();
-        fs.set_auto_snapshot(true);
-        assert!(fs.auto_snapshot);
-        fs.set_auto_snapshot(false);
-        assert!(!fs.auto_snapshot);
-    }
+    // ── meta / io accessors ──────────────────────────────────────────────────
 
     #[test]
     fn test_meta_accessor() {
@@ -6897,14 +7528,6 @@ mod tests {
         let (fs, _dir) = fresh_fs_with_store();
         let ok = fs.test_destroy();
         assert!(ok, "destroy should succeed on fresh fs");
-    }
-
-    #[test]
-    fn test_destroy_with_auto_snapshot() {
-        let (mut fs, _dir) = fresh_fs_with_store();
-        fs.set_auto_snapshot(true);
-        let ok = fs.test_destroy();
-        assert!(ok, "destroy with auto-snapshot should succeed");
     }
 
     // ── statfs with store path that has NUL byte ─────────────────────────────

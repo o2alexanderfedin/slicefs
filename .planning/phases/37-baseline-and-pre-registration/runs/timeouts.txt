@@ -1,0 +1,11 @@
+chunk-macos=900
+chunk-linux=900
+index1m-macos=900
+index1m-linux=900
+index10m-macos=900
+index10m-linux=900
+tests-macos=1617
+tests-linux=900
+coverage-linux=905
+crash-linux=1640
+boost-linux=900

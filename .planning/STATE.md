@@ -1,108 +1,172 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.2
-milestone_name: Concurrency & Store Evolution
-status: Awaiting next milestone
-stopped_at: Milestone v2.2 complete and archived
-last_updated: "2026-11-26T23:42:03.842Z"
-last_activity: 2026-11-26
-last_activity_desc: Milestone v2.2 completed and archived
-state_head: 8195e80c79d2924324b70bf46e2de7b4384b37d5
+milestone: v2.5
+milestone_name: Storage backends
+current_phase: 37
+current_phase_name: Baseline and pre-registration
+status: executing
+stopped_at: Completed 37-06-PLAN.md
+last_updated: "2026-12-03T07:09:10.031Z"
+last_activity: 2026-12-02
+last_activity_desc: Phase 37 execution started
+state_head: 7c7b58482d5a1fda490cc2c80e5261f026f94ee6
 progress:
-  total_phases: 9
-  completed_phases: 9
-  total_plans: 69
-  completed_plans: 69
-  percent: 100
-current_phase: 24
+  total_phases: 8
+  completed_phases: 0
+  total_plans: 10
+  completed_plans: 7
+  percent: 0
 ---
 
 # Project State
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-11-26)
+See: .planning/PROJECT.md (updated 2026-12-02)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Planning next milestone (v2.2 shipped; release tag `v2.3.0`)
+**Current focus:** Phase 37 — Baseline and pre-registration
 
 ## Current Position
 
-Phase: Milestone v2.2 complete
-Plan: —
-Status: Awaiting next milestone
-Last activity: 2026-11-26 — Milestone v2.2 completed and archived
+Phase: 37 (Baseline and pre-registration) — EXECUTING
+Plan: 7 of 10 complete (37-06 and 37-07 done; next is 37-08)
+Status: Ready to execute
+Last activity: 2026-12-03 — code of Phases 38 and 39 merged on the branch (neither phase is complete)
+
+Open before Phase 38 can close: the create race (LAB-06), 1 GiB tests and full-size runs. NOT RUN, long tests are postponed by the owner.
+Open before Phase 39 can close: full S3 suite, 1 GiB and full-size runs. The last fix round is done; quick results are in 39-FIX2-RESULTS.md. The owner asked for a quick speed run before the freeze: 39-QUICK-SPEED.md, not used in the score.
+Open before Phase 37 can close: the rest of the baseline queue, 37-08, the freeze by the owner (37-09), 37-10.
+
+Progress: [░░░░░░░░░░] 0% (0 of 8 phases)
+
 
 ## Performance Metrics
 
 **Velocity:**
-- Total plans completed: 69 (v2.2)
+- Plans completed in v2.5: 0
+- Plans completed in v2.4: 47 (per-plan rows below)
+- Plans completed in v2.3: 34 (per-plan rows are in the v2.3 archive)
+- Plans completed in v2.2: 69 (per-plan rows are in the v2.2 archive)
 
 *Updated after each plan completion*
 **Per-Plan Metrics:**
 
 | Plan | Duration | Tasks | Files |
 |------|----------|-------|-------|
-| Phase 18 P01 | 25min | 2 tasks | 6 files |
-| Phase 18 P04 | 45min | 2 tasks | 6 files |
-| Phase 18 P02 | 35min | 2 tasks | 7 files |
-| Phase 18 P03 | 45min | 3 tasks | 1 files |
-| Phase 18 P05 | 60min | 3 tasks | 7 files |
-| Phase 18 P06 | 75min | 3 tasks | 8 files |
-| Phase 18 P07 | 35 min | 2 tasks | 1 files |
-| Phase 19 P01 | 60min | 3 tasks | 23 files |
-| Phase 19 P02 | 52min | 3 tasks | 6 files |
-| Phase 19 P03 | 50min | 3 tasks | 7 files |
-| Phase 19 P04 | 45min | 3 tasks | 11 files |
-| Phase 19 P05 | 41min | 3 tasks | 5 files |
-| Phase 19 P06 | 25min | 2 tasks | 4 files |
-| Phase 19 P07 | 95min | 3 tasks | 4 files |
-| Phase 19 P08 | 45min | 3 tasks | 5 files |
-| Phase 19 P09 | 55min | 3 tasks | 11 files |
-| Phase 19 P10 | 55min | 3 tasks | 7 files |
-| Phase 19 P11 | 52min | 3 tasks | 4 files |
-| Phase 19 P12 | 70min | 3 tasks | 6 files |
-| Phase 19 P13 | 59min | 3 tasks | 10 files |
-| Phase 19 P14 | 320min | 2 tasks | 3 files |
-| Phase 19 P15 | 85 min | 4 tasks | 4 files |
-| Phase 19 P16 | 35 min | 3 tasks | 8 files |
-| Phase 20 P01 | 60min | 3 tasks | 7 files |
-| Phase 20 P02 | 50min | 2 tasks | 6 files |
-| Phase 20 P03 | 45 min | 2 tasks | 7 files |
-| Phase 20 P04 | 40 min | 2 tasks | 1 files |
-| Phase 20 P05 | 39 min | 2 tasks | 3 files |
-| Phase 20 P06 | 36 min | 2 tasks | 6 files |
-| Phase 20 P07 | 55 min | 3 tasks | 4 files |
-| Phase 20 P08 | 75min | 2 tasks | 7 files |
-| Phase 21 P01 | 70 min | 3 tasks | 10 files |
-| Phase 21 P02 | 55 min | 3 tasks | 5 files |
-| Phase 21 P03 | 66 min | 2 tasks | 7 files |
-| Phase 21 P04 | 46 min | 2 tasks | 3 files |
-| Phase 21 P05 | 40 min | 2 tasks | 11 files |
-| Phase 21 P06 | 45 min | 2 tasks | 2 files |
-| Phase 21 P07 | 75 min | 3 tasks | 10 files |
-| Phase 21 P08 | 50 min | 3 tasks | 12 files |
-| Phase 21 P09 | 60 min | 2 tasks | 8 files |
-| Phase 21.1 P01 | 74min | 3 tasks | 7 files |
-| Phase 21.1 P02 | 57min | 3 tasks | 16 files |
-| Phase 21.1 P03 | 50min | 3 tasks | 7 files |
-| Phase 21.1 P04 | 45min | 2 tasks | 6 files |
-| Phase 21.2 P01 | 11h (gates on a loaded host) | 3 tasks | 13 files |
-| Phase 21.2 P02 | about 2 h | 2 tasks | 5 files |
-| Phase 21.2 P03 | about 6 h | 3 tasks | 48 files |
-| Phase 21.2 P04 | about 3 h | 2 tasks | 5 files |
-| Phase 21.2 P05 | 3h35m | 3 tasks | 28 files |
-| Phase 21.2 P06 | about 2 h | 2 tasks | 6 files |
-| Phase 21.2 P07 | 25 min | 2 tasks | 6 files |
-| Phase 21.2 P09 | about 50 min | 2 tasks | 3 files |
-| Phase 21.2 P08 | about 2 h | 2 tasks | 7 files |
-| Phase 21.2 P10 | about 40 min | 3 tasks | 12 files |
+| Phase 32 P01 | 45min | 2 tasks | 5 files |
+| Phase 32 P02 | 60min | 2 tasks | 4 files |
+| Phase 32 P03 | 75min | 2 tasks | 5 files |
+| Phase 32 P04 | 70min | 3 tasks | 6 files |
+| Phase 32 P05 | 75min | 2 tasks | 4 files |
+| Phase 33 P01 | 150min | 3 tasks | 6 files |
+| Phase 33 P02 | 180min | 2 tasks | 4 files |
+| Phase 33 P03 | 90min | 2 tasks | 4 files |
+| Phase 33 P04 | ~1h | 2 tasks | 4 files |
+| Phase 33 P05 | ~1h | 2 tasks | 4 files |
+| Phase 33 P06 | ~3h | 2 tasks | 5 files |
+| Phase 33 P07 | ~40min | 2 tasks | 4 files |
+| Phase 33 P08 | ~2h | 2 tasks | 6 files |
+| Phase 33 P09 | 35min | 2 tasks | 5 files |
+| Phase 33 P10 | ~2h | 2 tasks | 8 files |
+| Phase 33 P11 | 35min | 2 tasks | 7 files |
+| Phase 34 P01 | ~1h | 2 tasks | 11 files |
+| Phase 34 P02 | ~2h | 3 tasks | 8 files |
+| Phase 34 P03 | ~3h | 3 tasks | 6 files |
+| Phase 34 P04 | 25min | 2 tasks | 5 files |
+| Phase 34 P05 | ~2h | 3 tasks | 11 files |
+| Phase 34 P06 | 42min | 2 tasks | 9 files |
+| Phase 34 P07 | 40min | 2 tasks | 8 files |
+| Phase 34 P08 | 40 min | 3 tasks | 8 files |
+| Phase 35 P01 | 38min | 3 tasks | 11 files |
+| Phase 35 P02 | 28min | 3 tasks | 8 files |
+| Phase 35 P03 | 39min | 3 tasks | 15 files |
+| Phase 35 P04 | 38min | 3 tasks | 8 files |
+| Phase 35 P05 | 35min | 3 tasks | 11 files |
+| Phase 35 P06 | 42min | 3 tasks | 9 files |
+| Phase 35 P07 | 80min | 3 tasks | 10 files |
+| Phase 35 P08 | 70min | 4 tasks | 11 files |
+| Phase 37 P01 | 55 min | 2 tasks | 3 files |
+| Phase 37 P02 | 40 min | 2 tasks | 2 files |
+| Phase 37 P03 | 25min | 2 tasks | 6 files |
+| Phase 37 P04 | not measured | 2 tasks | 1 files |
+| Phase 37 P05 | 15 min | 2 tasks | 5 files |
+| Phase 37 P07 | 30min | 2 tasks | 1 files |
+| Phase 37 P06 | not measured | 3 tasks | 3 files |
 
 ## Accumulated Context
 
 ### Decisions
 
-Full log: Key Decisions in .planning/PROJECT.md; per-phase detail in .planning/milestones/v2.2-phases/. Cleared at the v2.2 close.
+Full log: Key Decisions in .planning/PROJECT.md; per-phase detail in .planning/milestones/v2.2-phases/.
+Owner-approved order of work for v2.3: prolly maps (#215), migration (#155), crash and soak tests (#157), scrub report (#159), limits page (#158). Serial track; each phase depends on the one before it.
+Phase 25: layout a (one prolly tree per map), L=8192 / NODE_MAX=16384, integer boundary rule with a version byte, optional boundary salt (ro_compat), store format 8, 197-byte root record with one inode map.
+v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry checkpoint in each `RootUpdate`; store format 9, no compat work; pins on commits only; per-root flock now; `ctl/` spool for live operations; `--auto-snapshot` removed. Serial track: 31 registry and commits, 32 GC hardening, 33 offline root and pin commands, 34 mount and temporary branches, 35 root commit and live spool, 36 rehash, crash tests, docs.
+- [Phase 32]: Protocol C built: put_ref of a raw hash during a GC fails with GcRunning; gc_state takes only the store lock
+- [Phase 32]: put_ref verifies the closure of a raw-hash target with no lock, rechecks gc_state under commit_lock, one retry (TargetUnresolved, GcRunning)
+- [Phase 32]: [32-03] The first capture of an online GC run is a floor: each part roots the floor plus the current registry and head; the capture is a copy inside the gate hold after commit_cut
+- [Phase 32]: [32-04] The strict mark keeps a capped exact visited set of prolly nodes (leaves at most a quarter of 16 MiB as 64-byte entries); scrub never skips; temp-space estimate is the largest root plus 4,096 keys per other root
+- [Phase 32]: [32-05] Soft limit of 10,000 refs measured and kept: 10,000 refs = 768,900 B checkpoint, commit 95-104 ms, GC mark 11.24 s (3.95 s for 1 root); quadratic push_commit recorded, not fixed
+- [Phase 33]: [33-01] mounted is decided only by the flock on roots/<id>.lock; root list takes no store lock and retries a vanished segment 3 times
+- [Phase 33]: [33-02] Offline commit spike passed; an offline commit leaves a root segment and a Cut-only segment (2 files), and commits only when the write log is empty
+- [Phase 33]: [33-03] default and expires are reserved properties; CHECKPOINT_VERSION 2 carries a high-water time that only rises, also at the commit store-back
+- [Phase 33]: [33-05] root set refuses expires and unset removes it; unset of a missing key is an error; a clone copies no property; duplicate names are not refused (a selector reports them as ambiguous)
+- [Phase 33]: [33-06] root delete order: root lock, owner NIL commit, default cleared, RefDel, then optional commit and GC; --gc and owner delete refused with a pending write log
+- [Phase 33]: [33-06] A mount refuses a store that has refs and no default branch (check_default in both loaders); a store with no refs mounts as before
+- [Phase 33]: pin rm resolves with the pin kind filter; a refused pin add target check is in put_ref and can leave one empty segment, argument refusals are in decide and leave none (33-08)
+- [Phase 33]: 33-09: the clock-behind note prints on every changing command while the clock is behind; a refused second decide keeps the removals and closes with finish
+- [Phase 33]: 33-10: offline gc skips the expiry pass while the store has a write log that no mount replayed (note on stderr); the mount start runs it after the replay
+- [Phase 33]: 33-10: a read-only mount takes the ref lock (shared) only when roots/<id>.lock exists; root list shows it as mounted only then (known limit, tested)
+- [Phase 33]: 33-11: roots.md kept from 33-05..10 and checked against the code; raw-hash verify measured at 7142.1 ms on 1,000,000 files (head ref 19.9 ms)
+- [Phase 34]: [34-01] A5 holds: stop with no shutdown leaves the write log. A mount of another ref writes a switch RootUpdate before create_wal; a pending log of another ref is refused before any write (refuse_foreign_log). --root on a ro_compat store is refused (M21).
+- [Phase 34]: [34-02] The WR-02 rescue keeps a head that no ref names as a temp ref (24 h) after the log guard and before the switch, never on a store with no refs; root set <temp> kind branch promotes (kind and expires change in one RefPut); mount --root <temp> is refused with the promote command.
+- [Phase 34]: 34-03: recover_pending_log replays a pending write log onto its own owner and commits it before the target is resolved; a bad --root after a crash still writes that recovery
+- [Phase 34]: 34-03: open_at_head takes head and registry; RecoverOpts carries hash and header besides the mount settings
+- [Phase 34]: 34-04: EROFS guards are inline in the innermost handler forms, before the clock freeze and the log record; release/flush/fsync are not guarded
+- [Phase 34]: 34-05: a ro_compat mount without --root opens the default branch, not the head; a tag or pin mount records --hash and keeps mount.lock and the exclusive store lock
+- [Phase 34]: 34-06: mount --commit <hash> --temp makes a temp ref (parent = commit, no expires) with put_ref under the mount lock, after the WR-02 rescue and before the switch; the library also refuses --temp without --commit
+- [Phase 34]: 34-06: the --temp help and roots.md 'At the unmount' describe the interim unmount (temp ref kept); 34-07 must add the removal clause to the --temp help and replace that subsection
+- [Phase 34]: 34-07: the kept-ref note of a temp mount has a cause slot and no end-time clause; 34-08 adds the clause with its sweep
+- [Phase 34]: 34-07: a clean temp unmount writes one switch RootUpdate to the default branch with the temp ref left out (not del_ref, not a detach)
+- [Phase 34]: 34-08: the sweep at a writable mount start gives each unowned, unheld temp ref with no expires an end time of 24 h, after the replay and the expiry pass, with the same now; the owner check is a second guard behind is_held
+- [Phase 35]: begin_commit_with refuses a message over MAX_MESSAGE with Corrupted(commit refused: ...) before commit_lock; run_commit refuses it before any open
+- [Phase 35]: Offline root commit runs the expiry pass only when expiry::has_ended_ref is true, so a commit with nothing to do opens nothing
+- [Phase 35]: Offline recovery uses mount defaults: PerOp WAL, NODE_CACHE_BYTES, DEFAULT_COMPRESSION level, DirtyConfig::default(), recorded hash
+- [Phase 35]: root commit JSON is one line {ref, commit, new, tag} with no schema field
+- [Phase 35]: 35-02: root commit --snapshot makes a tag (target and parent = the printed commit) through run_locked, so the expiry pass always runs with --snapshot; the name is checked before the replay
+- [Phase 35]: 35-02: expiry::run_pass prints nothing; notes in PassReport.notes; a failed pass returns PassFailed { report, error } so the notes of durable removals are kept; callers print via expiry::notes
+- [Phase 35]: ctl spool: liveness of a mount is an exclusive flock on ctl/server.lock held by the request thread; clients probe it shared once, never mount.lock
+- [Phase 35]: ctl::prepare (dir 0700, cleanup, flock) runs right after the root lock before any thread; only the spawn of slicefs-ctl comes last; shutdown() joins it before the final commit
+- [Phase 35]: with_offline_store removed: ctl::mode does the checks and the lock; each changing command calls run_locked; on a mounted store it stops with ctl::not_online_yet until 35-04..35-07
+- [Phase 35]: 35-04: online root commit runs the expiry pass on the mount with --snapshot, else only when a ref has ended (the offline rule); not on a tag or pin mount
+- [Phase 35]: 35-04: a ctl handler returns (Result<Reply, String>, notes) so an error reply keeps the notes of the pass; texts shared by offline and online live in roots.rs as functions
+- [Phase 35]: 35-04: a file made and removed is not a change that cancels itself (unlink touches the folder times): it gives a new commit; the docs say so
+- [Phase 35]: Online registry changes go through ctl::change (read-only refusal, decide, expiry pass with notes, decide again, act); notes by &mut Vec so a refusal keeps them
+- [Phase 35]: update_ref (change of the registry entry at the write, under commit_lock) is the write path of root set and root unset in both modes (F12)
+- [Phase 35]: remove_temp checks the kind before the shutdown check: a temp ref promoted while mounted stays at a clean unmount and after a crash (TempEnd::Promoted, F13)
+- [Phase 35]: 35-06: root create on a mount works during a GC (Branch A): put_ref_fresh publishes only when gc_state equals the state read before the first put; one retry
+- [Phase 35]: 35-06: the scratch commit of root create uses its own StoreIo with the tree salt of the store (F14)
+- [Phase 35]: 35-07: online root delete refuses the mounted ref by its ID before every rule (also --force); act_delete keeps the offline crash order with a hook for the owner detach
+- [Phase 35]: 35-07: online root delete --gc: the client asks the GC thread of the mount through gc.request after the reply and prints GC: <outcome>; the request thread never runs a GC
+- [Phase 35]: 35-07: pin add on a mount stays on put_ref (protocol C): a raw hash that no ref names is refused with GcRunning during a GC
+- [Phase 35]: 35-07: GcChangedDuringVerify text is now 'the GC state changed before the write of the ref to target <hash>' (true for put_ref and put_ref_fresh)
+- [Phase 35]: 35-08: each flock holder unlocks before it closes the handle (header::Flock); a child process that another thread spawns keeps a copy of the handle until its exec ends, and a close alone left the lock to it (the ctl_spool_tests flake)
+- [Phase 35]: 35-08: the GC matrix keeps the 10 s per-command bound; commands take 0.2 to 0.8 s on an idle host
+- v2.5 (owner decisions at definition, in .planning/REQUIREMENTS.md): the write log stays a local journal on each host (D1/D2); the S3 backend is a reference implementation on `aws-sdk-s3` in an optional crate, tested against an S3 emulator (D4); draft score weights bench 35%, crash 20%, NVMe 2.0 fit 20%, backend fit 15%, code impact 10%, frozen in Phase 37 (D7); the lab is `labs/storage-lab/` and winning traits are rewritten in the product (D12); NVMe 2.0 backend code is postponed. Track: 37 baseline and rule, 38 lab and suite, 39 three prototypes, 40 score and ADR, 41 chunk store onto the traits, 42 log, head, FORMAT and lock, 43 S3 backend (after 41, may run beside 42), 44 cleanup and docs.
+- [Phase 37]: 37-01: tolerance limit is the literal D11 rule (base, or 2 x N when N is larger); the max(base, 2N) variant is an owner item at the freeze
+- [Phase 37]: 37-01: census first_start uses all rows (warm-ups and failed attempts too); compare needs both cache classes complete
+- [Phase 37]: 37-02: test regions are found by brace depth after #[cfg(test)] for any item, not only mod blocks (wal/mod.rs has cfg(test) struct and impl)
+- [Phase 37]: 37-02: pack_io.rs hits are always class excluded-packio; hits that only look like storage keep the role not-storage and stay listed; MemIo name lists are closed (new or removed pub fn exits 1)
+- [Phase 37]: 37-03: the cache label of an index-bench step is not part of a metric name; the CSV header grows when a run has a new name
+- [Phase 37]: 37-03: sync metrics always print the same 13 names (0 when a call did not happen); only the bench command gets LD_PRELOAD
+- [Phase 37]: The 31 not-storage prod hits stay in the listing with a reason per file; no later phase moves them
+- [Phase 37]: PackIo-handle hits get their own table; the one direct call, lib.rs:1703, is D8 yes
+- [Phase 37]: The dry-run temp directory of rehash (rehash.rs:481) is D8 yes, in the class of rehash-tmp
+- [Phase 37]: The D8 map uses lines read in the code, not first-hit lines of the check records
+- [Phase 37]: Pattern gaps of storage-inventory.sh (60 prod hits, scrub.rs) are recorded in INVENTORY.md; the script is not edited
+- [Phase 37]: Baseline Boost workload is the full run (tar and tree, skip_tree=0): the full pilot took 242 s wall, under the 1200 s limit
+- [Phase 37]: 37-07: PREREG.md is a draft with open items for the freeze review in its Status section; BASE-03 stays open until the freeze (37-09)
+- [Phase 37]: 37-06: owner accepted the loaded host (answer: Accept loaded host); baseline runs use --accept-loaded, no re-runs, queue about 8.9 h; BASELINE.md records the loaded host
 
 ### Pending Todos
 
@@ -110,14 +174,30 @@ None.
 
 ### Blockers/Concerns
 
+- Phase 34 (from Phase 33 review WR-02): closed by 34-02. A mount keeps a head that no ref names as a temp branch (24 h) before it switches; `root set <store> <id> kind branch` keeps it.
+- Phase 26: this interim build writes format 8 headers with flat maps (review IN-02); the Phase 26 root record check must refuse such stores cleanly. Also take IN-01 (read `next_ino` after `take_all()`) and IN-05 (bench `--l` default 4096) there.
+- Phase 26: the product writes no refcounts today, so only synthetic rows measured the refcounts map.
+- Phase 26: the flat-map store code goes away. The "1/5 of the flat time" check (PMAP-07) needs a flat baseline; measure it with release `v2.3.0`.
+- Phase 27 (migration, #155) deferred by the owner on 2026-11-28: no current users. Bring it back only when users have stores of a published release and a later release changes the store format. Open design point for then: snapshots are not carried over by the planned copy path.
+- Phase 29: with prolly maps, a bad metadata node can damage many files or a whole snapshot. The scrub report must handle a bad node, not only a bad chunk.
 - Idle index merge can rewrite GBs after a short pause and is not stopped by new writes (#141).
 - Writes do not scale past 2 workers (the single pack appender is the likely cause); see the Phase 21 deferred list.
 - Closeout of v2.2 was `override_closeout`: 22 deferred items acknowledged (table below); Phases 18-23 read as `stale` in the GSD tool because later phases changed covered source files (all reports say `passed`).
+- v2.4 Phase 31: not verified yet whether the `wal/buffered.rs` strategies sync non-`Op` records; registry records must be synced under every `--wal` strategy (REG-02). Add the registry lock and the per-root lock to the debug rank checker before first use.
+- v2.4 Phase 31: the write log has no root identity today (fixed in Phase 34); until then a crash on one root must not be followed by a mount of another.
+- v2.4 Phase 32: the GC race protocol for a ref made from a raw hash (GC-02) is the only open design choice; a spike decides it. The registry checkpoint is O(refs) per commit; REG-06 and GC-03 measure the breakpoint (soft limit about 10,000 refs).
+- v2.4 Phases 31-34: `snapshot` is removed in Phase 31 and tags cannot be mounted before Phase 34, so there is no way to mount a past state in between. No store is in use (no backward compatibility).
+- v2.5 Phase 37: the pre-registration must be committed before the first measurement; a later change is a dated amendment. D3, D5, D6 and D8-D11 are still open and are settled there.
+- v2.5 Phase 40: the NVMe 2.0 spec facts (KV, Computational Programs, Subsystem Local Memory) came from a lossy text decode of the ratified PDFs; re-check them against the ratified texts before the ADR (DEC-02).
+- v2.5 Phase 43: S3-02 needs the conformance suite on the product traits, but the suite is born in the excluded lab and no requirement names the port; the ADR decides how and Phase 43 plans it.
 
 ### Roadmap Evolution
 
 - Phase 21.1 inserted after Phase 21: Store header with compat, ro-compat and incompat feature flags, and a written format policy (#154); owner agreed #154 joins v2.2 after Phase 21
 - Phase 21.2 inserted after Phase 21.1: Thread-safety verification and CI gates (user asked for formal verification and static analysis on every build) (URGENT)
+- v2.3 roadmap: #215 is split into two phases (25 format and layout; 26 maps in the paths, GC, crash replay and the benchmark) instead of three, so the milestone has 6 phases and the benchmark (PMAP-07) is not a single-requirement phase
+- v2.4 roadmap: the research build order had seven steps; `root commit` (ROOT-06 only) is folded into the `ctl/` spool phase, so the milestone has six phases (31-36). MNT-02 (per-root flock) and PIN-02 (expiry) sit in Phase 33, where `root list`, `root delete` and `pin add --ttl` need them; REG-04 (selectors) sits there too; REG-06 (10,000-ref registry measurement) sits in Phase 32 with GC-03
+- v2.5 roadmap: the research suggested 7 phases; the owner added a reference S3 backend, which is its own phase (43) after the traits exist in the product. 8 phases (37-44) is above the standard band of 4-6: the milestone has three decision gates (37 freeze, 39 equal-effort prototypes, 40 ADR) and two high-risk integration steps (41, 42) that fold badly into neighbors. If fewer phases are wanted, the folds are 37+38 and 41+42. INT-04 (log-side fault mock) is mapped to Phase 42, where the log moves. QUAL-01 and QUAL-03 hold at each merge and are mapped to Phase 44.
 
 ## Deferred Items
 
@@ -125,6 +205,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 | Category | Item | Status | Deferred At | Milestone |
 |----------|------|--------|-------------|-----------|
+| debug_sessions | 170-eio-under-load: fix merged (PR #278); the owner check on a slow Linux disk is open | acknowledged | 2026-12-02 | v2.4 |
+| verification_gaps | 28/28-VERIFICATION.md: CRSH-02 nightly run needs crash.yml on main (next release) | acknowledged | 2026-11-29 | v2.3 |
 | deferred_items | 19/deferred-items.md: From 19-09 | acknowledged | 2026-11-26 | v2.2 |
 | deferred_items | 19/deferred-items.md: From 19-10 | acknowledged | 2026-11-26 | v2.2 |
 | deferred_items | 19/deferred-items.md: From 19-16 | acknowledged | 2026-11-26 | v2.2 |
@@ -150,10 +232,11 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-11-26T17:19:43.607Z
-Stopped at: Milestone v2.2 complete and archived
+Last session: 2026-12-03T07:09:09.961Z
+Stopped at: Completed 37-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
 
-- Start the next milestone with /gsd-new-milestone
+
+- Plan Phase 37 with /gsd-plan-phase 37 (or /gsd-discuss-phase 37 first)

@@ -1,0 +1,19 @@
+[package]
+name = "lab-s3-world"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# aws-sdk-s3 has the exact version of s3-lane, whose client is the only one.
+[dependencies]
+aws-sdk-s3 = { version = "=1.163.0", default-features = false, features = ["http-1x", "rt-tokio"] }
+crc32c = "0.6"
+lab-bench = { path = "../bench" }
+lab-facade = { path = "../facade" }
+lab-stub = { path = "../stub" }
+s3-lane = { path = "../s3-lane" }
+tokio = { version = "1", default-features = false, features = ["time"] }
+
+[dev-dependencies]
+lab-conformance = { path = "../conformance" }
+tempfile = "3"

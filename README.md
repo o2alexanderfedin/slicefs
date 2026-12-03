@@ -7,7 +7,7 @@ SliceFS splits files into variable-sized content-addressed blocks, stores each u
 - **Content-addressable storage** in the `chunk-store` crate: FastCDC content-defined chunking (average 8 KiB; boundaries come from the data, so a byte inserted or removed only changes the chunks near it), self-describing object IDs (a hash tag + the full 256-bit digest, BLAKE3 by default), and append-only pack files. File content and metadata nodes are both stored this way (`docs/design/chunk-store.md`).
 - **Full POSIX semantics** via [`fuser`](https://crates.io/crates/fuser) — FUSE-T on macOS, libfuse on Linux.
 - **Crash-safe**: write log with crash replay, scrub, and online and offline GC (it deletes, compacts, or punches holes in pack files).
-- **Snapshots**: point-in-time create / list / switch.
+- **Commits and refs**: every commit is an immutable, content-addressed object, and a ref registry (branches, tags, pins) is kept in the write log. `slicefs root` and `slicefs pin` make and remove branches, tags and pins, also on a mounted store ([docs/user/roots.md](docs/user/roots.md)). `slicefs mount --root <ref>` mounts a branch writable, or a tag or a pin read-only. The design: [docs/design/registry.md](docs/design/registry.md).
 - **Compression**: zstd per object (dedup works on the original bytes, before compression). `slicefs mount --compression zstd[:LEVEL]|none` sets it for the new data of a mount. 8 Boost releases (1.80 to 1.87, as tars) in one store: 6,222 MiB of data in 891 MiB (6.99x).
 - **Hash agility**: an object ID names its hash (a tag byte, then a 32-byte digest). The hashes are BLAKE3-256 (the default) and SHA-256 (`--hash sha256`). `slicefs mount --hash NAME` (or `seed --hash`) changes the hash of new objects and records it in the store; objects of the old hash stay readable and verifiable. `slicefs rehash --to <hash> <store>` converts a whole store to one hash: offline, crash-safe, with `--dry-run` (`docs/design/chunk-store.md`).
 - **Chunk profile**: `slicefs seed --chunk-profile 16/64/256 ./my-store DIR` fixes the FastCDC min/avg/max (KiB, powers of two, max at most 1024) of a new store; the default is 4/8/32. A `seed` or `mount` with another profile is refused (`docs/research/chunk-profiles.md`).
@@ -28,16 +28,14 @@ Example: 8 Boost releases (1.80 to 1.87, as tars), 6,222 MiB of data, take 891 M
 
 Best fit: many similar versions of data (source trees, build output, releases, archives), and machines where ZFS dedup costs too much RAM and reflink copies are not practical.
 
-Limits today:
-- SliceFS is a FUSE file system in user space. Each request has a cost, so it is slower than an in-kernel file system. Multithreaded request handling is in progress (#22).
-- Status is preview: the on-disk store format can still change between releases (see the store header and the format policy in [docs/design/store-format.md](docs/design/store-format.md)).
+## Status and limits
+
+- Status is preview: the store format can change until the format freeze (#156). This release opens only stores of format 9; see [docs/user/upgrade.md](docs/user/upgrade.md).
+- `fsync` makes every earlier change durable, metadata included. The crash tests (50 rounds of `kill -9` and 50 rounds of container stop, Linux in Docker) pass. They do not test a power loss.
+- A file can be at most 1 TiB (`EFBIG`). One mount per store at a time.
+- SliceFS is a FUSE file system in user space. Each request has a cost, so it is slower than an in-kernel file system. Request workers: on Linux up to 8 by default, on macOS 1.
 - It is not yet a good fit for databases or VM images with heavy random I/O.
-
-## Status
-
-- **v1.0 shipped** — all POSIX semantics, mount/unmount/seed/gc/snapshot/stats/scrub. CI runs `cargo test` and [pjdfstest](https://github.com/pjd/pjdfstest) on Linux, and `cargo test` on macOS.
-- **v2.0 complete** — streaming writes via the incremental push API, removal of write-path compression (dedup on raw content), refcount-overflow fix, realistic `statfs`, O(1) snapshot lookup.
-- **1287 tests** passing workspace-wide (last full run: 2026-04-03, end of Phase 12).
+- All guarantees, limits and known issues: [docs/user/limits.md](docs/user/limits.md).
 
 Planning artifacts live in `.planning/` (PROJECT.md, ROADMAP.md, phase plans).
 
@@ -49,7 +47,7 @@ Planning artifacts live in `.planning/` (PROJECT.md, ROADMAP.md, phase plans).
 | Linux | Supported | libfuse (`fuse`, `libfuse-dev`) |
 | Windows | Deferred (v2.x+) | — |
 
-Windows is deferred because `winfsp-rs` is GPL-3; native Projected FS or Dokan are the v2.x candidates.
+Windows is not supported yet.
 
 ## Repo layout
 
@@ -59,8 +57,9 @@ Windows is deferred because `winfsp-rs` is GPL-3; native Projected FS or Dokan a
 │   ├── slicefs-traits/        # Trait contracts (metadata, ContentHasher, Chunker, BlockStore, DedupIndex) + ObjectKey
 │   ├── cas-local/             # Reference/test impls of the CAS traits (Blake3 hasher, fixed chunker, stores) — not used by the binary
 │   ├── chunk-store/           # FastCDC + BLAKE3 objects in pack files: index, zstd, crash scan, GC
-│   ├── metadata/              # Inodes, directories, manifests, xattrs, WAL, segments, snapshots, GC mark
-│   └── slicefs-cli/           # `slicefs` binary — mount, unmount, seed, gc, rehash, snapshot, stats, scrub
+│   ├── prolly/                # Prolly trees of the metadata maps: node format, boundary rule, cursor, builder
+│   ├── metadata/              # Inodes, directories, manifests, xattrs, WAL, segments, commits, ref registry, GC mark
+│   └── slicefs-cli/           # `slicefs` binary — mount, unmount, seed, gc, rehash, stats, scrub, root
 ├── benchmarks/
 ├── .github/workflows/ci.yml   # CI: cargo test + pjdfstest (Linux), cargo test (macOS)
 └── .planning/                 # Design docs, roadmap, phase artifacts
@@ -111,7 +110,7 @@ cp file.bin /tmp/sfs/
 
 # Inspect
 slicefs stats ./my-store
-slicefs snapshot list ./my-store
+slicefs root list ./my-store
 
 # Unmount (returns when the daemon has exited and the store is free)
 slicefs unmount /tmp/sfs
@@ -138,6 +137,16 @@ Dirty data is written file data that is not stored yet. It is kept in memory. Fo
 - `--dirty-limit` applies to a file that is changed in place (an overlay). A file that is written from start to end (a stream) can also hold writes that come out of order. These writes can use up to 64 MiB (a fixed window), whatever the limit is.
 - With a `--dirty-budget` below 64M, a stream with out-of-order writes can become an overlay when the total reaches the budget. The file then does not go back to a stream.
 
+### Metadata cache (mount option)
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--meta-cache-size <SIZE>` | `64M` | The byte cap of the cache of metadata tree nodes. This is memory that the daemon may use for it, beside `--dirty-budget`. |
+
+- SIZE is bytes, or a number with K, M or G (1024-based). Any size above 0 is allowed, also below `4M`. A small cache makes metadata reads slower. It does not change any result.
+- The daemon's memory for metadata and dirty data is about `--dirty-budget` plus `--meta-cache-size`, plus small fixed buffers.
+- `--cache-size` is still accepted and has no effect.
+
 ### Request workers (mount option)
 
 | Option | Default | Meaning |
@@ -161,7 +170,7 @@ Linux users can also run the POSIX conformance suite (pjdfstest) — see `.githu
 
 ## Architecture (one paragraph)
 
-The `slicefs` binary is built from `slicefs-traits`, `metadata`, and `chunk-store`. The FUSE layer (`fuser`) maps VFS operations onto `DictMetadataStore`, which keeps inodes, directories, file manifests, xattrs, and refcounts in memory. On write, file bytes are cut into FastCDC chunks; each chunk is stored once, under its ID (the hash tag + BLAKE3-256 digest by default), in an append-only pack file, and a file is a manifest tree of chunk IDs. At a commit, the changed metadata nodes are stored in the same packs (in chunks too, so a large map costs only its changed chunks), the active pack is synced once, and a `RootUpdate` is appended to the write log in the segment files. A crash replays the log after the last root. A snapshot is a named, immutable pointer to a committed root.
+The `slicefs` binary is built from `slicefs-traits`, `metadata`, `prolly`, and `chunk-store`. The FUSE layer (`fuser`) maps VFS operations onto `DictMetadataStore`, which keeps inodes, directories, file manifests, xattrs, and refcounts in five prolly trees (store format 9); none is held whole in RAM. On write, file bytes are cut into FastCDC chunks; each chunk is stored once, under its ID (the hash tag + BLAKE3-256 digest by default), in an append-only pack file, and a file is a manifest tree of chunk IDs. At a commit, the changed tree nodes of the metadata maps are stored in the same packs (each node is stored as one value of the chunk store, so a large map costs only its changed nodes), the active pack is synced once, and a `RootUpdate` is appended to the write log in the segment files. A crash replays the log after the last root. Each commit is a content-addressed object that names its tree root; the registry of refs (branches, tags, pins) points at commits and decides what GC keeps.
 
 For deep detail, see `.planning/PROJECT.md` and the per-phase artifacts under `.planning/phases/`.
 

@@ -50,7 +50,8 @@ pub const KEEP_CAP: usize = 3 * KEEP_LIMIT;
 /// When true, each pack sync prints one line to stderr: the wall time (epoch
 /// seconds), the unsynced bytes it made durable and its duration, and each
 /// wait of a write for a background sync (#108: match slow writes to their
-/// cause). The mount turns it on.
+/// cause). Only the mount daemon turns it on (`run_mount`); an offline
+/// command that replays a write log leaves it off.
 pub static LOG_SYNCS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 const BACKOFF: [Duration; 3] = [Duration::from_millis(10), Duration::from_millis(100), Duration::from_millis(500)];
@@ -525,6 +526,9 @@ impl PackIo for RetryingIo {
     fn read(&self, num: u64, kind: Kind) -> io::Result<Vec<u8>> {
         self.inner.read(num, kind)
     }
+    fn read_part(&self, num: u64, kind: Kind, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.inner.read_part(num, kind, offset, len)
+    }
     fn file_len(&self, num: u64, kind: Kind) -> io::Result<u64> {
         self.inner.file_len(num, kind)
     }
@@ -536,6 +540,17 @@ impl PackIo for RetryingIo {
             }
             std::thread::sleep(*wait);
             r = self.inner.write_durable(num, kind, data);
+        }
+        r
+    }
+    fn write_durable_parts(&self, num: u64, kind: Kind, parts: &crate::pack_io::DurableParts<'_>) -> io::Result<()> {
+        let mut r = self.inner.write_durable_parts(num, kind, parts);
+        for wait in &self.backoff {
+            if r.is_ok() {
+                break;
+            }
+            std::thread::sleep(*wait);
+            r = self.inner.write_durable_parts(num, kind, parts);
         }
         r
     }

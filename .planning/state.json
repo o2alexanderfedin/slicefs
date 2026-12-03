@@ -1,48 +1,53 @@
 {
   "contract": "1.0.0",
   "flavor": "core",
-  "milestone": "v2.2 — Concurrency & Store Evolution",
+  "milestone": "v2.5 — Storage backends",
   "phases": [
     {
-      "number": "18",
-      "name": "Spikes, baseline and stress harness",
-      "status": "complete"
+      "number": "37",
+      "name": "Baseline and pre-registration",
+      "status": "in_progress"
     },
     {
-      "number": "19",
-      "name": "Fine-grained locks",
-      "status": "complete"
+      "number": "38",
+      "name": "Lab, mocks and conformance suite",
+      "status": "pending"
     },
     {
-      "number": "20",
-      "name": "Dirty budget and rebase flusher",
-      "status": "complete"
+      "number": "39",
+      "name": "Three prototypes",
+      "status": "pending"
     },
     {
-      "number": "21",
-      "name": "Worker pool",
-      "status": "complete"
+      "number": "40",
+      "name": "Bench, score and ADR",
+      "status": "pending"
     },
     {
-      "number": "22",
-      "name": "Chunk profiles",
-      "status": "complete"
+      "number": "41",
+      "name": "Chunk store onto the traits",
+      "status": "pending"
     },
     {
-      "number": "23",
-      "name": "Hashes and rehash",
-      "status": "complete"
+      "number": "42",
+      "name": "Log, head, FORMAT and mount lock onto the traits",
+      "status": "pending"
     },
     {
-      "number": "24",
-      "name": "Prolly evaluation",
-      "status": "complete"
+      "number": "43",
+      "name": "Reference S3 backend",
+      "status": "pending"
+    },
+    {
+      "number": "44",
+      "name": "Cleanup, docs and close-out",
+      "status": "pending"
     }
   ],
   "next": {
-    "command": "/gsd-progress",
-    "label": "Show progress",
-    "reason": "Unsure of state — showing progress"
+    "command": "/gsd-progress --next",
+    "label": "Advance to the next step",
+    "reason": "Phase 1 of 8 · 0% · executing"
   },
-  "updated_at": "2026-11-26T23:42:03.877Z"
+  "updated_at": "2026-12-03T07:09:07.920Z"
 }

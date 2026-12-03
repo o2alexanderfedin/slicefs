@@ -28,8 +28,8 @@ pub use crate::header::{marker, FORMAT, FORMAT_FILE};
 use crate::header::{self, Header, Line, Want};
 
 /// Refuse a path that is not an existing store (no `segments/` directory).
-/// The commands that write an existing store (gc, snapshot create and
-/// switch) call it before the header check, so that they make nothing on
+/// The commands that write an existing store (gc and rehash)
+/// call it before the header check, so that they make nothing on
 /// such a path. `seed` and `mount` make new stores and do not call it.
 pub fn require_store(store: &Path) -> Result<(), String> {
     if store.join("segments").is_dir() {
@@ -92,6 +92,73 @@ pub fn parse_chunk_profile(s: &str) -> Result<ChunkProfile, String> {
     ChunkProfile::new(min, avg, max).map_err(|reason| format!("chunk profile {s} KiB: {reason}"))
 }
 
+/// `--boundary-salt` of `seed`: the per-store key of the boundary hash of
+/// the metadata trees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaltOpt {
+    /// 32 new random bytes ([`random_salt`]).
+    Random,
+    /// This salt.
+    Value([u8; 32]),
+}
+
+impl std::fmt::Display for SaltOpt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SaltOpt::Random => f.write_str("random"),
+            SaltOpt::Value(v) => f.write_str(&header::salt_hex(v)),
+        }
+    }
+}
+
+/// Parse `--boundary-salt`: `random`, or exactly 64 lowercase hex digits.
+pub fn parse_boundary_salt(s: &str) -> Result<SaltOpt, String> {
+    if s == "random" {
+        return Ok(SaltOpt::Random);
+    }
+    header::parse_salt_hex(s).map(SaltOpt::Value).ok_or_else(|| format!("invalid boundary salt {s:?}; use random or 64 lowercase hex digits"))
+}
+
+/// `N` random bytes from `/dev/urandom`. A short read or any error is an
+/// error: there is no fallback to a weaker source.
+pub fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
+    let mut bytes = [0u8; N];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+        .map_err(|e| std::io::Error::other(format!("cannot read {N} random bytes from /dev/urandom: {e}")))?;
+    Ok(bytes)
+}
+
+/// 32 random bytes from `/dev/urandom` ([`random_bytes`]).
+pub fn random_salt() -> std::io::Result<[u8; 32]> {
+    random_bytes::<32>()
+}
+
+/// Check `want` (`--boundary-salt`) against the parsed header `h` of
+/// `store` (`None`: no header yet, so any salt is allowed). The salt of a
+/// store is fixed when the store is made: `random` is never the salt of an
+/// existing store, and a value must equal the recorded salt. Never a
+/// rewrite.
+fn check_salt(store: &Path, h: Option<&Header>, want: SaltOpt) -> std::io::Result<()> {
+    let Some(h) = h else { return Ok(()) };
+    let have = h.boundary_salt();
+    match want {
+        SaltOpt::Value(v) if have == Some(v) => Ok(()),
+        _ => Err(std::io::Error::other(header::msg_salt_differs(store, have.is_some(), &want.to_string()))),
+    }
+}
+
+/// The refusals of `seed` options on an existing store: another salt
+/// ([`check_salt`], M18) and another profile ([`check_profile`], M16), against
+/// the header of `store` (no header: nothing to differ from). Writes nothing.
+pub fn check_seed_options(store: &Path, profile: Option<ChunkProfile>, salt: Option<SaltOpt>) -> std::io::Result<()> {
+    let existing = header::read(store)?.map(|text| header::parse(store, &text)).transpose()?;
+    if let Some(want) = salt {
+        check_salt(store, existing.as_ref(), want)?;
+    }
+    check_profile(store, existing.as_ref(), profile)
+}
+
 /// Parse `--hash`: the name of a known hasher.
 pub fn parse_hash(s: &str) -> Result<String, String> {
     hasher_by_name(s)
@@ -136,14 +203,42 @@ pub fn check_write(store: &Path, name: Option<&str>) -> std::io::Result<Option<S
 /// before the first object of that hash. The flag stays when the hash
 /// changes back.
 pub fn check_write_with(store: &Path, name: Option<&str>, profile: Option<ChunkProfile>) -> std::io::Result<Option<String>> {
+    check_write_with_salt(store, name, profile, None)
+}
+
+/// [`check_write_with`] with `salt`, the boundary salt of
+/// `--boundary-salt` (`None`: keep the recorded one, no salt for a new
+/// store). A new store records it in its first header write. On an existing
+/// store any salt option is checked first and refused unless it is the
+/// recorded value ([`check_salt`], M18); nothing is written before that
+/// check.
+pub fn check_write_with_salt(store: &Path, name: Option<&str>, profile: Option<ChunkProfile>, salt: Option<SaltOpt>) -> std::io::Result<Option<String>> {
     // The name first, so that an unknown name makes nothing; a new store
     // gets the new hash and profile in its first header write.
     let new = match name {
         Some(n) => Some(hasher_by_name(n).ok_or_else(|| std::io::Error::other(parse_hash(n).unwrap_err()))?),
         None => None,
     };
-    let opened = header::check_with(store, Want::Write, new.unwrap_or(DEFAULT_HASHER), profile.unwrap_or(ChunkProfile::DEFAULT))?;
+    // The salt next: an existing header refuses another salt before any
+    // write; a new store gets random bytes now, so a failed read of the
+    // random source makes nothing.
+    let new_salt = match salt {
+        None => None,
+        Some(want) => {
+            let existing = header::read(store)?.map(|text| header::parse(store, &text)).transpose()?;
+            check_salt(store, existing.as_ref(), want)?;
+            Some(match want {
+                SaltOpt::Random => random_salt()?,
+                SaltOpt::Value(v) => v,
+            })
+        }
+    };
+    let opened = header::check_with(store, Want::Write, new.unwrap_or(DEFAULT_HASHER), profile.unwrap_or(ChunkProfile::DEFAULT), new_salt)?;
     check_profile(store, opened.header.as_ref(), profile)?;
+    // A header that a parallel create installed after the read above.
+    if let Some(v) = new_salt {
+        check_salt(store, opened.header.as_ref(), SaltOpt::Value(v))?;
+    }
     let Some(new) = new else { return Ok(None) };
     let mut h = opened.header.ok_or_else(|| std::io::Error::other(format!("{}/FORMAT is missing after its write", store.display())))?;
     let current = hasher_of(store, Some(&h))?;
@@ -190,6 +285,10 @@ pub fn ensure_hash_flag(store: &Path, hasher: &dyn ObjectHasher) -> std::io::Res
 /// crash left).
 pub const GC_TMP_DIR: &str = "gc-tmp";
 
+/// The folder of the sorted temp files of the `.idx` entries of the pack
+/// that a writer fills now (#207). A writable open removes it.
+pub const IDX_TMP_DIR: &str = "idx-tmp";
+
 /// The temp files of `slicefs rehash` (`<store>/rehash-tmp`): the
 /// old-to-new map and the refcount sort files. A writable open removes what
 /// a crash left. It is not under `gc-tmp`, which a second open in one
@@ -219,16 +318,27 @@ pub fn open_with_hasher(store: &Path, hasher: &'static dyn ObjectHasher) -> std:
     open_inner(store, Some(hasher))
 }
 
+/// [`open`], with the boundary salt of the header that the open parsed
+/// (no second header read).
+fn open_with_salt(store: &Path) -> std::io::Result<(Content, Option<[u8; 32]>)> {
+    open_parsed(store, None)
+}
+
 fn open_inner(store: &Path, hasher: Option<&'static dyn ObjectHasher>) -> std::io::Result<Content> {
+    open_parsed(store, hasher).map(|(cs, _)| cs)
+}
+
+fn open_parsed(store: &Path, hasher: Option<&'static dyn ObjectHasher>) -> std::io::Result<(Content, Option<[u8; 32]>)> {
     let opened = header::check(store, Want::Write)?;
+    let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = match hasher {
         Some(h) => h,
         None => hasher_of(store, opened.header.as_ref())?,
     };
     remove_rehash_tmp(store)?;
-    let opts = Options { hasher, profile: profile_of(opened.header.as_ref()), gc_tmp_dir: Some(store.join(GC_TMP_DIR)), gc_free_space: Some(crate::gc_pacing::fs_space), ..Options::default() };
+    let opts = Options { hasher, profile: profile_of(opened.header.as_ref()), gc_tmp_dir: Some(store.join(GC_TMP_DIR)), idx_tmp_dir: Some(store.join(IDX_TMP_DIR)), gc_free_space: Some(crate::gc_pacing::fs_space), ..Options::default() };
     let cs = ChunkStore::open_with(storage(store), opts).map_err(std::io::Error::other)?;
-    Ok(Arc::new(cs))
+    Ok((Arc::new(cs), salt))
 }
 
 /// The storage strategy of a store: chosen here, once, and injected into the
@@ -241,26 +351,46 @@ fn storage(store: &Path) -> Arc<dyn chunk_store::pack_io::PackIo> {
 
 /// The node store (metadata) of `store`, on the same chunk store as the
 /// file content.
+///
+/// The trees of the store are written with the boundary salt of its header
+/// (none if the header has no salt), so every writer cuts them the same way.
 pub fn store_io(store: &Path) -> std::io::Result<metadata::store_io::StoreIo> {
-    Ok(metadata::store_io::StoreIo::new(store, open(store)?))
+    let (cs, salt) = open_with_salt(store)?;
+    Ok(metadata::store_io::StoreIo::new(store, cs).with_tree_salt(salt))
 }
 
 /// The node store of `store` for reading only (see [`open_read_only`]).
 /// Load the root from the segments first, then open this: the open sees
 /// only the objects that are in the packs at that time.
 pub fn store_io_read_only(store: &Path) -> std::io::Result<metadata::store_io::StoreIo> {
-    Ok(metadata::store_io::StoreIo::new(store, open_read_only(store)?))
+    let (cs, salt) = open_read_only_with_salt(store)?;
+    Ok(metadata::store_io::StoreIo::new(store, cs).with_tree_salt(salt))
 }
 
-/// Open the content store of `store` for reading only: nothing on disk
-/// changes, also while a mount writes to it (for `scrub`). The header
-/// check comes first (`Want::Read`).
+/// Open the content store of `store` for reading only (for `scrub`): the
+/// open writes nothing, also while a mount writes to the store. The header
+/// check comes first (`Want::Read`). The GC sorters of scrub may make a
+/// temp directory `<store>/gc-tmp/<pid>-<n>` (only when their records pass
+/// the RAM part) and remove it when they end; a read-only open never
+/// removes `gc-tmp` (a writable open removes what a crash left).
 pub fn open_read_only(store: &Path) -> std::io::Result<Content> {
+    open_read_only_with_salt(store).map(|(cs, _)| cs)
+}
+
+/// [`open_read_only`], with the boundary salt of the header it parsed.
+fn open_read_only_with_salt(store: &Path) -> std::io::Result<(Content, Option<[u8; 32]>)> {
     let opened = header::check(store, Want::Read)?;
+    let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(store, opened.header.as_ref())?;
-    let opts = Options { read_only: true, hasher, profile: profile_of(opened.header.as_ref()), ..Options::default() };
+    let opts = Options {
+        read_only: true,
+        hasher,
+        profile: profile_of(opened.header.as_ref()),
+        gc_tmp_dir: Some(store.join(GC_TMP_DIR)),
+        ..Options::default()
+    };
     let cs = ChunkStore::open_with(storage(store), opts).map_err(std::io::Error::other)?;
-    Ok(Arc::new(cs))
+    Ok((Arc::new(cs), salt))
 }
 
 /// Parse `--compression`: `none`, `zstd` (level 3) or `zstd:LEVEL` (1-22).
@@ -283,13 +413,10 @@ pub fn parse_compression(s: &str) -> Result<i32, String> {
     }
 }
 
-/// Parse `--dirty-budget` and `--dirty-limit`: a whole number of bytes,
-/// with an optional binary suffix `K`, `M` or `G` (also `KiB`, `MiB`,
-/// `GiB`; any case; 1024-based). Refuses a sign, a fraction, another
-/// suffix, an overflow, and a value below `MIN_DIRTY_BYTES` (this also
-/// refuses 0).
-pub fn parse_dirty_bytes(s: &str) -> Result<usize, String> {
-    use crate::filesystem::MIN_DIRTY_BYTES;
+/// Parse a size: a whole number of bytes, with an optional binary suffix
+/// `K`, `M` or `G` (also `KiB`, `MiB`, `GiB`; any case; 1024-based).
+/// Refuses a sign, a fraction, another suffix and an overflow.
+fn parse_size(s: &str) -> Result<usize, String> {
     let bad = || format!("invalid size {s:?}; use bytes, or a whole number with K, M or G (1024-based)");
     let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (num, suffix) = s.split_at(digits);
@@ -303,15 +430,30 @@ pub fn parse_dirty_bytes(s: &str) -> Result<usize, String> {
         "g" | "gib" => 1 << 30,
         _ => return Err(bad()),
     };
-    let bytes = num
-        .parse::<usize>()
+    num.parse::<usize>()
         .ok()
         .and_then(|n| n.checked_mul(unit))
-        .ok_or_else(|| format!("size {s:?} is too large"))?;
+        .ok_or_else(|| format!("size {s:?} is too large"))
+}
+
+/// Parse `--dirty-budget` and `--dirty-limit`: a size (see `parse_size`)
+/// of at least `MIN_DIRTY_BYTES` (this also refuses 0).
+pub fn parse_dirty_bytes(s: &str) -> Result<usize, String> {
+    use crate::filesystem::MIN_DIRTY_BYTES;
+    let bytes = parse_size(s)?;
     if bytes < MIN_DIRTY_BYTES {
         return Err(format!("size {s:?} is below the minimum of {}M ({MIN_DIRTY_BYTES} bytes)", MIN_DIRTY_BYTES >> 20));
     }
     Ok(bytes)
+}
+
+/// Parse `--meta-cache-size`: the size syntax of `--dirty-budget`, but any
+/// size above 0 (a small cache only costs reads; 0 is refused).
+pub fn parse_meta_cache_bytes(s: &str) -> Result<usize, String> {
+    match parse_size(s)? {
+        0 => Err(format!("size {s:?} is 0; the cache needs at least 1 byte")),
+        bytes => Ok(bytes),
+    }
 }
 
 pub use metadata::store_io::{to_key, to_id};
@@ -449,6 +591,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn meta_cache_size_takes_any_size_above_zero() {
+        assert_eq!(parse_meta_cache_bytes("64M"), Ok(64 << 20));
+        assert_eq!(parse_meta_cache_bytes("1M"), Ok(1 << 20));
+        assert_eq!(parse_meta_cache_bytes("1"), Ok(1));
+        assert_eq!(parse_meta_cache_bytes("2gib"), Ok(2 << 30));
+        for v in ["0", "0K", "1.5M", "64X", "", "-1", "99999999999G"] {
+            assert!(parse_meta_cache_bytes(v).is_err(), "{v:?} is refused");
+        }
+    }
+
+    #[test]
     fn dirty_bytes_refuse_bad_values() {
         for v in ["3M", "4194303"] {
             let err = parse_dirty_bytes(v).expect_err(v);
@@ -556,7 +709,9 @@ pub(crate) mod tests {
         let k = put_all(&cs, b"hello").unwrap();
         assert_eq!(get_all(&cs, &k).unwrap(), b"hello");
         drop(cs);
-        assert_eq!(std::fs::read_to_string(d.path().join(FORMAT_FILE)).unwrap(), marker(DEFAULT_HASHER));
+        let text = std::fs::read_to_string(d.path().join(FORMAT_FILE)).unwrap();
+        let node = header::parse(d.path(), &text).unwrap().node().expect("a node line");
+        assert_eq!(text, marker(DEFAULT_HASHER, node));
         std::fs::remove_file(d.path().join(FORMAT_FILE)).unwrap();
         for err in [open(d.path()).err(), open_read_only(d.path()).err()] {
             let err = err.expect("refused").to_string();

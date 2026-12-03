@@ -13,7 +13,6 @@
 //!   5. Concurrent multi-file open/write/read
 //!   6. Edge cases (1-byte, max filename, deep nesting 20+, 500+ entries, rapid create/delete)
 //!   7. Error handling (read non-existent, write to closed handle, create in missing dir, double-close)
-//!   8. Snapshot E2E (multiple snapshots, point-in-time verification, unnamed snapshots)
 //!   9. _full wrappers (test_create_full, test_mkdir_full, test_setattr, test_destroy)
 //!  10. Large file (1 MB) round-trip
 //!  11. Open flags (O_RDWR, O_WRONLY, O_APPEND semantics)
@@ -787,99 +786,6 @@ fn test_error_mkdir_duplicate_name_fails() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// 8. Snapshot E2E (multiple snapshots, unnamed, point-in-time)
-// ════════════════════════════════════════════════════════════════════════════
-
-#[test]
-fn test_snapshot_multiple_preserves_each_point_in_time() {
-    let (fs, dir) = fresh_fs_with_wal();
-
-    // Version 1
-    let ino = create_file(&fs, 1, "evolving.txt", b"state_v1");
-    let snap1 = fs
-        .meta()
-        .create_snapshot(Some("v1".to_string()))
-        .unwrap();
-
-    // Version 2
-    let (fh, _) = fs.test_open(ino, libc::O_WRONLY | libc::O_TRUNC).unwrap();
-    fs.test_write(fh, 0, b"state_v2").unwrap();
-    fs.test_release(ino, fh).unwrap();
-    let snap2 = fs
-        .meta()
-        .create_snapshot(Some("v2".to_string()))
-        .unwrap();
-
-    // Version 3
-    let (fh, _) = fs.test_open(ino, libc::O_WRONLY | libc::O_TRUNC).unwrap();
-    fs.test_write(fh, 0, b"state_v3_final").unwrap();
-    fs.test_release(ino, fh).unwrap();
-
-    // Current state = v3
-    let current = fs.test_read(ino, 0, 1024).unwrap();
-    assert_eq!(current, b"state_v3_final");
-
-    // Verify snapshot v1
-    let io1 = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
-    let store1 = DictMetadataStore::load_from_root(io1, &snap1.root).unwrap();
-    let snap1_ino = store1.lookup(1, "evolving.txt").unwrap();
-    let snap1_manifest = store1.get_manifest(snap1_ino).unwrap();
-    let snap1_content = fs.read_content(&snap1_manifest[0]).unwrap();
-    assert_eq!(snap1_content, b"state_v1", "snapshot v1 must preserve v1 state");
-
-    // Verify snapshot v2
-    let io2 = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
-    let store2 = DictMetadataStore::load_from_root(io2, &snap2.root).unwrap();
-    let snap2_ino = store2.lookup(1, "evolving.txt").unwrap();
-    let snap2_manifest = store2.get_manifest(snap2_ino).unwrap();
-    let snap2_content = fs.read_content(&snap2_manifest[0]).unwrap();
-    assert_eq!(snap2_content, b"state_v2", "snapshot v2 must preserve v2 state");
-}
-
-#[test]
-fn test_snapshot_unnamed() {
-    let (fs, _dir) = fresh_fs_with_wal();
-    create_file(&fs, 1, "unnamed.txt", b"unnamed snapshot data");
-
-    let snap = fs.meta().create_snapshot(None).unwrap();
-    assert!(snap.name.is_none(), "unnamed snapshot must have no name");
-    assert!(snap.version > 0);
-
-    // Should appear in list
-    let snaps = fs.meta().list_snapshots();
-    assert!(!snaps.is_empty());
-}
-
-#[test]
-fn test_snapshot_preserves_directory_structure() {
-    let (fs, dir) = fresh_fs_with_wal();
-
-    let sub = fs
-        .simulate_mkdir(1, "snapdir", S_IFDIR | 0o755, 0, 0, 0)
-        .unwrap();
-    create_file(&fs, sub, "inner.txt", b"inner data");
-
-    let snap = fs
-        .meta()
-        .create_snapshot(Some("dir_snap".to_string()))
-        .unwrap();
-
-    // Delete the directory contents after snapshot
-    fs.simulate_unlink(sub, "inner.txt").unwrap();
-    fs.simulate_rmdir(1, "snapdir").unwrap();
-    assert!(fs.meta().lookup(1, "snapdir").is_err());
-
-    // Snapshot should still have the directory
-    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
-    let snap_store = DictMetadataStore::load_from_root(io, &snap.root).unwrap();
-    let snap_sub = snap_store.lookup(1, "snapdir").unwrap();
-    let snap_inner = snap_store.lookup(snap_sub, "inner.txt").unwrap();
-    let snap_manifest = snap_store.get_manifest(snap_inner).unwrap();
-    let content = fs.read_content(&snap_manifest[0]).unwrap();
-    assert_eq!(content, b"inner data");
-}
-
-// ════════════════════════════════════════════════════════════════════════════
 // 9. _full Wrappers
 // ════════════════════════════════════════════════════════════════════════════
 
@@ -1004,23 +910,6 @@ fn test_destroy_commits_and_returns_true() {
 
     let result = fs.test_destroy();
     assert!(result, "destroy must return true on successful commit");
-}
-
-#[test]
-fn test_destroy_with_auto_snapshot() {
-    let (mut fs, _dir) = fresh_fs_with_wal();
-    fs.set_auto_snapshot(true);
-    create_file(&fs, 1, "auto_snap.txt", b"auto snapshot data");
-
-    let result = fs.test_destroy();
-    assert!(result);
-
-    // Should have created an auto-unmount snapshot
-    let snaps = fs.meta().list_snapshots();
-    assert!(
-        snaps.iter().any(|s| s.name == Some("auto-unmount".to_string())),
-        "auto-unmount snapshot must be created"
-    );
 }
 
 // ════════════════════════════════════════════════════════════════════════════

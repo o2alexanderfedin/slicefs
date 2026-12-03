@@ -1,236 +1,220 @@
 # Project Research Summary
 
-**Project:** SliceFS, milestone v2.2 "Concurrency & Store Evolution" (issues #127, #21, #22, #62, #67, #19)
-**Domain:** Deduplicating POSIX FUSE filesystem in Rust (FastCDC + BLAKE3 chunk store, write log, online GC)
-**Researched:** 2026-11-20
-**Confidence:** MEDIUM-HIGH (code facts HIGH; macOS FUSE-T/FSKit concurrency LOW, no result exists)
-
-This file replaces the v2.0 summary. Detail is in STACK.md, FEATURES.md, ARCHITECTURE.md and PITFALLS.md in this folder.
+**Project:** SliceFS, milestone v2.5 "Storage backends"
+**Domain:** Storage-backend abstraction for a crash-safe, content-addressed dedup FUSE file system in Rust
+**Researched:** 2026-12-02
+**Confidence:** MEDIUM overall (HIGH on current code, crate versions and S3 server probes; MEDIUM on the three designs, which are untested proposals; LOW on NVMe CP/SLM/KV wire details)
 
 ## Executive Summary
 
-v2.2 is not a greenfield build. It changes a working single-dispatch-thread daemon in four independent ways: (1) make request handling correct and fast under N threads (#127 spikes, #21 fine-grained locks, #22 worker pool); (2) add an offline `slicefs rehash` that moves a store to another write hash (#62); (3) make the FastCDC min/avg/max a per-store profile (#67); (4) evaluate prolly trees for the metadata maps (#19). Experts build (1) the way the kernel and libfuse do: one lock rank (gate, rename, namespace, per-file, short maps, store internals), state that never leaves its map, log append inside the same locks as the apply, writers that pay by sleeping before they take locks, and a stress harness first. Comparable systems (git, restic, borg) do (2) and (3) by copy-and-switch with parameters fixed at creation. (4) is an evaluation, and its biggest finding is that half of it is already built (file manifests are content-cut trees).
+SliceFS already has one storage seam, `PackIo` in `crates/chunk-store`, and it covers only about half of the storage I/O. The other half is raw `std::fs`: write-log segments, the atomic head switch, the mount lock, the FORMAT header, the `ctl/` spool, GC request files, and temp files. The fault mock `MemIo` models `PackIo` only, so the log and head have no in-process fault injection today. Mature systems with an object-store backend (restic, kopia, git refdb, Delta, SlateDB, ZeroFS) all do the same three things. They use object-level verbs (put-once, ranged get, list, delete). They keep mutable pointers in a small, separate, compare-and-swap place. They use a few capability flags, not a matrix. None of them puts positional write, mmap or rename in the portable interface.
 
-Recommended approach: a serial lock track and two parallel tracks. Track A: stress harness and re-baselined spikes, then a dispatcher with N workers behind one global handler mutex (so S1 and S4 are measurable early), then narrow global locks, `FileCell` table, log-under-lock plus replay-by-logged-inode, namespace locks with a debug rank checker, rebase flusher with dirty budget, then remove the global mutex. Default N stays 1 everywhere and rises on Linux first. Track B: `ChunkProfile` plumbing and one marker change, then rehash (rebuild manifests bottom-up from chunk sequences, never node-for-node). Track C: a prolly prototype crate and benchmark, not wired into the root record. The stack delta is small: `parking_lot` 0.12 (one copy with fuser), `arc-swap` only at first use, `shuttle` and `hdrhistogram` dev/bench only. No `rayon`, `dashmap`, `crossbeam`, `tokio`, `criterion` or prolly crate.
+Recommended approach: build a comparison harness before any prototype, then three prototypes that differ in where the line between SliceFS and the backend is drawn. A is file-ish (widen `PackIo`). B is blob + ref (CAS) + log. C is a batch `ObjectEngine` that owns placement. The harness is a lab outside the product workspace, with one facade, a shared conformance suite, a fault world with one `crash()`, and counts-first bench metrics. The bench scoring rule is pre-registered, as in v2.3 Phase 25. The research hypothesis, which the prototypes must be able to disprove, is that **C in batch form over B** is the only stack whose contract can live on a device, and that B alone is the smallest local change. A scores lowest on NVMe fit because its contract is POSIX-shaped. The NVMe 2.0 criterion therefore decides between B alone and C over B. Weight it at 20% with knock-outs on N2 (no host-only assumptions) and N4 (fallback and verification).
 
-Key risks: (a) designing against a stale baseline, since #108 already landed the pack-fsync move and the gate generation switch and #21's text no longer matches the code; (b) deadlocks from lock inversion between the gate, the budget wait and a new flusher thread; (c) rehash correctness (cut points move with the hash, GC can sweep unreachable new objects, corruption can be laundered); (d) a process-wide `zero_chunk` static that makes any non-default chunk profile a data-corruption bug; (e) the pool enabled on macOS with no S1 result. Each has a concrete prevention in the phases below.
-
-## Decisions Needed From the Owner
-
-Each has a research recommendation; none is settled by research alone.
-
-1. **Second production hash for rehash (or test-only target).** A release build registers only `blake3-256`; `TestKeyedBlake3` (tag `0xf0`) exists only under `cfg(test)` or `test-hasher`. #62 puts the choice out of scope. Without a real second algorithm, `rehash` ships fully tested but has no user-visible target. This is a one-way door for IDs on disk. Recommendation: ship v2.2 rehash with the test hasher as the only target and raise the production-hash choice as its own decision. If the owner picks one now, it needs one `ObjectHasher` impl and at most one crate.
-2. **Worker-panic policy.** `filesystem.rs` has about 59 `lock().unwrap()` sites. Under N workers one panic poisons shared locks and cascades EIO over half-updated state. Recommendation: a worker panic aborts the process (panic hook calling abort, or `panic = "abort"` for the daemon), and write-log replay is the recovery path. The alternative in STACK.md (`parking_lot`, `catch_unwind`, EIO for one request) keeps the mount up but serves requests after a panic inside a critical section. This is hard to reverse once clients depend on it, so it needs owner confirmation.
-3. **Conflict on log append under the inode lock (#21 vs the research doc).** #21 says never hold a lock during disk I/O, and to append to the log first and then take the inode lock to publish the extent. The research doc and ARCHITECTURE.md say to apply, then append while the inode lock is held, so replay order equals apply order (replay checks `got == *ino` for creates). Both cannot be built. Recommendation: the research-doc rule, where the append under the lock is only a memory copy plus an LSN, with the disk write and sync on the flusher or group commit. Mark #21's table superseded, update the issue body, and confirm with the stress harness.
-4. **Chunk profile fixed at store creation.** Recommendation: `seed --chunk-size MIN:AVG:MAX`, persisted in the `FORMAT` marker (absent line means 4/8/32 KiB), and rejected on any change at mount. Changing it on a populated store breaks dedup and the splice "key equals full write" guarantee. That is a separate rechunk job, out of scope. The default stays 4/8/32 KiB; the owner decides any default change after the benchmark numbers.
-5. **Rehash offline-only in v2.2.** Refuse while mounted, and refuse with a write-log tail after the last root. Online rehash needs a GC protocol for unreachable new objects and depends on the per-inode state work. Deferred to v2.3+.
-6. **Prolly work is a prototype plus a written decision, no migration.** `crates/prolly` plus `benchmarks/prolly-bench`, not wired into `root_rec`, no format bump. Adopt, adopt later or drop is decided from the numbers. Any migration is its own milestone and needs #62-style tooling.
-
-Smaller items to raise: #22's wording ("configure fuser with more than one worker thread") should become "SliceFS worker pool, N by mount option", because the vendored fuser refuses `n_threads` outside Linux. A rebase onto fuser 0.19.0 (released 2026-11-20) belongs in a separate issue after #22.
+Main risks, in order: (1) a comparison that is biased by unequal effort, late criteria or noisy benches; (2) hidden whole-file reads and POSIX semantics (removed-but-readable files, rename, `sync_dir`) leaking into the trait; (3) wrong crash ordering ("root published before data is durable") on backends whose ack is already durable; (4) GC on object stores, which have no punch and where the touched-set protocol is in-process only; (5) a big-bang migration. Mitigations: pre-register criteria and gates, write the conformance suite first, use a mock with selectable ack models, keep the write log, `ctl/`, locks and scratch local-only in v2.5, and migrate in strangler steps, one PR each with the full suite green and the baseline checked.
 
 ## Key Findings
 
-### Recommended Stack (delta only)
+### Recommended Stack (see STACK.md)
 
-The existing stack is unchanged. v2.2 adds almost nothing, and most obvious crates are refused with reasons (STACK.md).
+S3 stays lab-only in v2.5. It must not add tokio, TLS or an async runtime to the default daemon build.
 
 **Core technologies:**
-- `parking_lot` 0.12 with `arc_lock`: no poisoning, `deadlock_detection` for stress builds, owned guards for two-inode locking. Use 0.12, not 0.13, so the tree keeps one copy shared with fuser and the toolchain stays put.
-- `arc-swap` 1.9: only at first use, for read-mostly immutable snapshots. The chunk-store read view is the strongest candidate, after S3 shows read-side wait.
-- `fastcdc` 3.2.1 kept: run-time min/avg/max is already supported. Validate in a `ChunkProfile::new` constructor (powers of two, `min <= avg <= max`, inside crate limits), use seed 0, and add a golden cut-point test before any upgrade.
-- `shuttle` 0.9 (dev-only, `cfg(shuttle)`) behind a thin `crate::sync` shim, for the gate + budget + flusher + durable_lsn protocol. `hdrhistogram` 7.6 in the new stress bench only.
-- Own code instead of crates: `ShardedTable` (no `dashmap`), a byte-bounded `RequestQueue` over Mutex + Condvar (no `crossbeam`), `std::thread::scope` over packs for rehash (no `rayon`), and a hand-written prolly prototype on chunk-store objects. `prolly-map` is refused because its SHA-256 node IDs conflict with tagged IDs, GC and rehash.
-- Do not use fuser `n_threads` or `clone_fd`; stay on vendored 0.18.0.
+- `object_store` 0.14.2 (feature `aws` only): S3 client shared by all three prototypes. It was the only candidate where conditional PUT (`PutMode::Create` and `Update`), ranged GET, multipart and retry were all checked in the published source. One client for all three keeps client choice out of the comparison.
+- Private multi-thread `tokio` runtime inside the S3 backend, with `rt.block_on` from plain `std::thread` workers. It must be multi-thread, because a current-thread runtime does not drive IO under `Handle::block_on`. Never call a backend method from inside a runtime task. Local FS never builds the runtime.
+- VersityGW 1.11.0 (posix mode, no `--sidecar`) as the main local S3 test server. RustFS 1.0.7 is the second one. Both gave exactly one winner in the concurrent create race with a 40 MB body.
+- `s3s-fs` 0.17.0 only for fast API smoke tests. It admitted 8 of 8 concurrent creates, so it must never back lock or CAS tests.
+- Do not use MinIO or LocalStack (both upstream repos archived), `rusoto`, `aws-sdk-s3` in the default build, or `sled`/`fjall`/`redb` as a "KV emulation".
+- No new crate for local FS, the mock or NVMe. `opendal` is reference reading only: copy the idea of its capability flags.
+- NVMe tooling is design input only. FEMU on `master` (pinned by commit; it has KV, Computational Programs and Subsystem Local Memory with eBPF) needs KVM and cannot run in OrbStack. NVMeVirt has no CP/SLM and non-standard KV opcodes. SPDK `kvmalloc` runs in Docker, for KV only. The v2.5 NVMe proof is an in-process device mock.
 
-The commit gate should be a small SliceFS type with an explicit admission rule, not a library `RwLock`, because writer-preferring fairness is exactly the deadlock path. S5 decides the final form.
+**Critical version/CI facts:** `object_store` needs MSRV 1.85 and the repo is on 1.100, so this is fine. `aws-lc-rs` needs a C compiler in the Docker image, with `ring` as the fallback. The S3 lane runs on `main` and by hand. PRs run only the fast in-process fault-mock lane (the repo's short-wait rule).
 
-### Expected Features
+### Expected Features (see FEATURES.md)
 
-**Must have (table stakes):**
-- Stress harness (N threads, mixed ops, latency histograms, lock-hold timers) and re-baselined spikes. Everything else depends on it.
-- #21: `FileCell` state that never leaves the map; lock rank plus debug checker; log under lock with replay by logged inode number; narrowed `readers`, WAL and store locks; read-while-write; rebase flusher with a global dirty budget (writer pays by sleeping, never waits while holding gate or inode lock).
-- #22: one reader plus a bounded worker pool, N by mount option, default 1, inline at N=1, drain before `destroy()`.
-- #62: offline rehash with a durable or bounded old-to-new mapping, manifest trees rebuilt from the `(ID, length)` list, directory-entry keys untouched, a crash-safe single switch, progress, `--dry-run`, and tests with the test hasher.
-- #67: store-wide profile in the marker, every `CHUNK_*` use reading it, benchmark scripts and a report for 4/8/32, 8/16/64, 8/32/128, 16/64/256 and 32/128/512 KiB, default kept.
-- #19: one-map prototype, benchmark against current code, written decision.
+**Must have (table stakes; the abstraction must express them):**
+- Immutable put with create-if-absent, durable on return, with streamed parts and no whole file in RAM.
+- Atomic publish of one small mutable pointer with an expected-old opaque `Version` token (head, MANIFEST, TRUST, FORMAT).
+- Ranged read plus length without a read, and list with a cursor (order never assumed; fixed-width hex names, sorted client-side).
+- Idempotent delete.
+- Durable log append with an explicit ack rule ("durable before visible"). On S3 the portable form is seal-as-object per group commit, because there is no append outside Express directory buckets.
+- An active-pack path that works with an unsealed, growing object (append + seal; positional writes stay a local extension).
+- Single-writer fence token. Today `mount_lock` is a racy exists-then-write.
+- Capability query that drives GC (punch vs rewrite) and lookups (mmap vs `read_at`).
+- Error kinds: NotFound, AlreadyExists, PreconditionFailed, Unsupported, Transient, Ambiguous, Permanent.
+- Coarse, batchable verbs (`exists_many`, `get_ranges`, `delete_many`). Cost is per request on S3 and per command on a device.
+- Host-only mechanisms (mmap, rename, host locks, positional write, directory sync, punch) are optional capabilities and never in the required contract.
+- Optional compute pushdown with a host fallback and a sampled host re-check.
+- A fault mock that runs the same trait, with two selectable crash models (dirty/durable window, and ack = durable) and S3 faults (412, 409/404, abandoned multipart, lost response, list page boundary).
 
-**Should have (conditional on spikes):**
-- macOS pool above N=1 (S1), WAL group commit (S6), per-worker packs (S3), `FUSE_WRITEBACK_CACHE` (S4), persistent extent map via `imbl` (S4). Rehash resume and verify-after-copy if the first long run needs them.
+**Should have (differentiators):**
+- Capability-driven behavior instead of backend `if`s (extend `can_punch`, restic `HasAtomicReplace`).
+- Opaque version token that also lays the ground for #92.
+- Streaming upload with bounded memory (multipart, 5 MiB parts, 10,000-part cap, so part size must be derived from pack size).
+- Read coalescing for object stores. Every S3 bench is unfair without it, although it is not a trait verb.
+- A backend-independent crash oracle.
+- Typed object kinds with a cacheable flag.
 
-**Defer (v2.3+):**
-- Online rehash with online GC, prolly metadata migration and snapshot diff, rechunk tool, real production second hash (if not decided now), `getlk`/`setlk` correctness (separate issue), fuser 0.19 rebase.
+**Defer (not v2.5):**
+- The NVMe backend and real offload programs.
+- S3 Express append.
+- Hot/cold tiers and warm-up.
+- Several mounts (#92).
+- A real-endpoint run for R2, GCS and MinIO.
+- A remote write log.
 
-### Architecture Approach
+**Anti-features (kept out of the portable trait):** mmap, rename, `write_at`/`set_len` on a live object, S3 words (ETag, multipart) in the trait, read-modify-write fake append, reliance on list order, clock-only leases, whole-object `read()` of big objects, correctness that depends on a pushdown result, stock-KV limits written into the trait.
 
-A thin FUSE shell hands copied args and the `Reply` to a `Dispatcher`. The worker (not the reader) takes the gate shared and runs the handler. The handler locks namespace stripes in ascending order, then the `FileCell`, applies, appends the log record, unlocks, and replies after all guards are dropped. Lock rank: gate, rename mutex, `NamespaceLocks` stripes, `FileCell`, short maps, metadata/WAL/chunk-store internals. Budget, durability and commit waits happen before any lock is taken. The exclusive-gate holders (commit cut, GC start) may lock every cell because every other holder has the gate shared.
+### Architecture Approach (see ARCHITECTURE.md)
 
-Rehash lives in `metadata`, because node-kind wire formats are private there. It shares one `node_graph.rs` enumeration with the GC mark and rewrites each file from its chunk sequence through the normal writer path. The `ChunkProfile` is a value on `Options`. Metadata nodes stay on the default profile, and manifest cut policy stays independent of it. Prolly is its own crate outside `root_rec`.
+All three designs are sync and object-safe. They stream parts and never take whole packs as `&[u8]`. They share one error type with kinds including `Ambiguous` and `CasConflict`. The designs stack: C over B over A, because `ChunkStore` already runs over any `PackIo`. The three prototypes need not be three full vertical stacks. Build `FilesOverBlobs` once as the shared S3 path for A and for C-on-A, and give B its own cheaper path.
+
+Rules R1 to R10 apply to every design. They are batch calls, self-contained request and response, no host-only assumptions, an `Epoch` fencing token on mutating calls, durability by `barrier`, `append -> offset` with the backend choosing the offset, the live set as ascending id batches, structured binary keys, a host fallback for every offloadable op, and limits from `info()`.
 
 **Major components:**
-1. `Dispatcher` (`dispatch.rs`) — byte-bounded queue, N workers, inline at N=1, drain-before-destroy.
-2. `FileCell` table + `NamespaceLocks` (`locks.rs`) + rank checker — per-open-file state and namespace consistency kept as two separate locks. This deviates from #21's single per-inode table; it is reversible and the harness decides.
-3. Rebase flusher (`flusher.rs`) and WAL group commit (leader/follower on the existing `file_for_sync`).
-4. `ChunkProfile` plumbing in `chunk-store` plus one structured `FORMAT` marker writer shared with rehash.
-5. Rehash engine (`node_graph.rs`, `metadata/rehash.rs`, `file.rs::rewrite_file`, CLI), and `crates/prolly` + `benchmarks/prolly-bench`.
+1. Facade (`Session`, `Candidate`, `World`) in a lab outside the product workspace. It is the comparison surface only and must never become the product trait.
+2. `FaultWorld` is one in-memory world (blob + ref + log + local) with one `crash()`, extending the `MemIo` model. Two small mocks sit on top: `DeviceMock` (SLM, zones, program registry, refuse/fail/wrong-result knobs, host-versus-device byte counters) and `KvLowerMock` (16-byte keys, unordered list that reorders on every write, `SINKE`/`SIKE`, prefix-only Retrieve, Flush as the durability point). About 600 lines, shared by all three prototypes, for conformance and counters only.
+3. Conformance suite of 14 properties, written before any prototype. It includes root-after-objects, torn writes, head CAS races, epoch/replay, GC pin protocol, bounded memory, batch equivalence, sweep tolerance, offload equivalence and refusal, and fencing.
+4. Bench driver. Counts first (syncs, requests by kind, bytes, GC copy bytes, peak RAM), wall time second with the A/A noise floor measured first. A baseline from the unmodified code is captured first.
+5. After integration: traits in `chunk-store` (avoids a new crate edge), local backend from `FileIo`, `mem.rs` as the fault world, `content.rs::storage()` as the only composition point. Machine-local scratch (gc-tmp, extsort, rehash-tmp), flock locks, `mount.lock`, `ctl/` and `gc.*` spool stay Local.
 
-### Critical Pitfalls
+Dead code to delete at integration: `slicefs-traits` `BlockStore`/`DedupIndex` and `cas-local`.
 
-1. **Stale baseline.** The research doc and #21 predate #108. Pack fsync is already off the store lock and the gate generation switch has landed. Re-measure first, then edit S2 and S5, and mark #21 superseded where it conflicts.
-2. **Lock inversion with a new thread (flusher, release, destroy).** Take the gate first for every thread type, use a debug rank checker that fails tests, and never wait on budget, durability or commit while holding gate or inode lock. Add a test with all workers parked while a commit waits.
-3. **`zero_chunk()` is a process-wide static built from `CHUNK_MAX`.** With a per-store profile the first store opened wins and the zero shortcut returns wrong bytes. That is corruption, not a perf issue. Make it per-profile and test two profiles in one process.
-4. **Rehash correctness.** `is_cut` reads digest bytes, so node-for-node mapping gives non-canonical trees. Rebuild from the chunk sequence and test `rehash(key) == fresh_write(bytes)` across sizes. Read through the verifying read so corruption is not laundered. Treat in-progress output as GC roots or exclude GC. Sum `refcounts` when keys collapse. Use a real OS file lock, not the exists-then-write `mount.lock`.
-5. **Head-of-line blocking and uncancellable waits.** Count only WRITE payload bytes against the queue bound, admit before dequeue, and keep a reserved lane for release and fsync. Give every wait a timeout. Shut down in order: stop the reader, reply to the queue, join workers, then destroy. `FUSE_INTERRUPT` is unhandled in the vendored fuser.
-6. **Pool on macOS without S1.** Default N=1 on macOS until S1 is recorded by hand with an in-flight counter.
+### Critical Pitfalls (see PITFALLS.md)
 
-Also: GC can sweep objects a lock-free reader still uses, so a reader must pin its root. The dirty-budget formula must include queue bytes, retry copies and `2 * max` writer buffers (1 MiB per open writer at 512 KiB max). #19's baseline is today's code, not "full re-serialization of everything".
+1. **Comparison bias** (unequal effort, criteria after data, one metric, warm cache, Docker/OrbStack noise). Pre-register criteria, weights, gates, workloads, run counts, noise and tie-break rules before any prototype code. Separate hard gates from scores. Use equal time boxes, one harness, and an independent reviewer. Decide on counts first. Inject fixed latency for S3 and call the numbers "shape, not S3 truth".
+2. **Hidden whole-file reads and POSIX leaks.** No trait default that allocates in proportion to file size. Add a memory test (1 GiB streamed write, 256 MiB read) on every backend. State the "removed file stays readable through an open handle" rule in the contract and test it, because S3 DELETE gives 404 mid-read.
+3. **Root published before data is durable.** Name the durable point per operation. The mock must model acknowledged-but-not-durable per backend flavour, and a PUT in flight at crash is wholly absent or wholly present. Keep the local order exactly as is during migration.
+4. **GC on object stores.** No punch, so compaction by rewrite, with write amplification as a pre-registered number. The touched set is in-process only. Use retire-then-purge with a grace bound, and test it by parking a writer between dedup hit and root publish. Multi-process S3 GC is explicitly out of scope.
+5. **Network I/O under ranked locks, and a big-bang migration.** No backend call under `Rank::Store` or above, and add a hold-time budget. Migrate in strangler order: adapter first, then Pack/Idx/Run/Manifest/Trust one kind at a time, port `MemIo` with every switch kept, then log and control files one component per PR, then delete the old seam. Add a log-side fault mock before moving the log.
+
+Also watch these items. `exists`/`list` must return `Result`. Conditional-write support differs by server, so probe at open. Multipart abort and a startup sweep are needed. Never use ETag as a content hash. The `MemIo` switch inventory must be preserved, each with a test that fails when the fault is removed.
+
+## Open Owner Decisions
+
+These are collected from ARCHITECTURE.md (D1 to D7) and from conflicts or gaps across the four files (D8 to D12). They override nothing the owner already decided. They set the crash-semantics and NVMe scores, so settle them before the scoring rule is pre-registered and before any prototype runs, except where marked reversible.
+
+| # | Decision | Research recommendation |
+|---|----------|-------------------------|
+| D1 | What `fsync` promises on S3: host-durable (local log) or store-durable (commit per fsync) | Host-durable by default, documented. After losing the host disk, the store rolls back to the last commit (30 s by default). Store-durable as an option (fsync = seal PUT + CAS, tens of ms, one small pack per fsync). The largest single term in the crash score of every design. |
+| D2 | Is the write log part of the store, or a per-host journal | Per-host journal. `LogStore` is always local in v2.5. Prototypes must still show the log role implemented on local FS and the mock, and score "could it be remote later" as a note, not a gate. |
+| D3 | Head record shape: registry checkpoint inside `head` (up to 32 MiB per ref change today) or a content key pointing to a checkpoint object | Content key if the scoring shows a ref change costing more than one request. Otherwise keep today's shape. Measure the CAS cost on S3 first. |
+| D4 | Does the S3 backend ship in the product, or stay lab code | Lab code for v2.5, archived as a tag if it loses. The product gets the local backend only. The abstraction must still carry S3 and the bench must run it. |
+| D5 | Local layout: byte-identical (A, C) or accept a head move (B) | Accept, with an `incompat` flag on FORMAT (no store backward compatibility is required). Only if the ADR picks a design that needs it. Do not change the format earlier for tidiness, because that would make migration failures impossible to bisect. |
+| D6 | Trust model for device-side work: may the host rely on a device saying "verified" or "chunked" | No. Integrity is checked by a sampled host re-verify, and a bit-exact host replay of a sample of ingest results. The device is never the only verifier of scrub. A wrong device result must be caught before any delete (criterion N4). |
+| D7 | Weight of the NVMe criterion, and whether v2.5 integrates the engine layer (C over B) or only what the local backend needs | Weight 20% of the total, with knock-outs on N2 and N4. Integrate the top trait over today's `PackIo` first. Integrate the lower traits only if the ADR picks C over B. Integrating both layers is the largest cost, and the R1 to R10 rules apply either way. |
+| D8 | Scope of "temp and control files" in the prototypes | Show the split, do not force everything through the object interface. gc-tmp, extsort, rehash-tmp, `ctl/`, `gc.*` spool, flock locks and the punch probe are Local by contract. `mount.lock` becomes the writer fence (and the exists-then-write race is fixed). FORMAT moves behind the trait because it is store identity. Score the split itself. |
+| D9 | Sync or async trait | Sync, with a private multi-thread runtime inside the S3 backend only. Local FS must not take a thread hop. Reversible, so the prototype can confirm it. A rusty-s3 + ureq sync client stays a fallback if the owner wants no async code in the daemon. |
+| D10 | S3 test server and CI lane | VersityGW 1.11.0 (main) and RustFS 1.0.7 (second). Gate the choice with a threaded in-process `object_store` create-race test as the first S3 task. Fault-mock lane on every PR. Server lane on `main` and by hand. Reversible, so the owner can delegate this one. |
+| D11 | Pre-registered numbers: "no bench loss" tolerance, hard-fail thresholds, per-criterion weights, run counts, noise rule, tie-break | Owner sets the weights. Research suggests the example of local benches within 2% median and 5% p99 of the baseline, cold and warm runs, an A/A noise floor, and counts before wall time. Gates (conformance on all three backends, memory bound, ordering contract, GC safe, coverage) are pass/fail. Scores decide among survivors. The document is frozen at the first measurement, and any change is a dated amendment. |
+| D12 | Where traits and the lab live | Lab in a separate excluded workspace (`labs/storage-lab/`), so prototype code never counts toward the 95% floor and S3 deps stay out of the product `Cargo.lock`. Product traits go in `chunk-store`, since `metadata` already depends on it. Decide a new crate in the ADR only if two crates need the traits without `chunk-store`. Losers are archived as tags and winning traits are rewritten, never promoted from lab code. |
+
+One open item is not an owner decision but needs a note in the ADR. PROJECT.md earlier named four backends and an NVMe simulator. Keep it aligned with the 2026-12-02 scope (local FS, S3, mock; NVMe code postponed).
 
 ## Implications for Roadmap
 
-Suggested structure is 7 phases. Phase numbers continue after v2.1 (which ended at Phase 17); the roadmapper assigns them.
+Seven suggested phases. Dependencies force the order: the baseline and scoring rule precede any measurement, and the harness and suite precede the prototypes. The three prototypes then run in parallel, and the ADR waits for all of them. Integration is split into steps that keep tests green.
 
-### Phase A: Spikes, baseline and stress harness
-**Rationale:** The concurrency track depends on it, and the research baseline is stale. Its red tests define "done" for later phases. Benchmark rules belong here because #67 and #19 reuse them.
-**Delivers:**
-- Re-measured S2/S5 baselines (cut hold time, `begin_commit` clone cost at 100k and 1M files).
-- `concurrency_tests.rs` N-thread in-process harness with a max-in-flight counter and replay-equality check.
-- `benchmarks/stress-bench` with `hdrhistogram`.
-- S3 and S6 (Linux) microbenches.
-- `--trace-fuse`, off by default.
-- One benchmark rule sheet.
-- A short design note recording owner decisions 2 and 3, and updated issue bodies.
-- The `parking_lot` swap as one mechanical commit.
+### Phase 1: Baseline, scoring rule and owner decisions
+**Rationale:** "No bench loss" cannot be checked without a baseline of the unmodified code, and a rule written after data is worthless (the v2.3 Phase 25 precedent).
+**Delivers:** Baseline of `chunk-bench`, `index-bench`, the Boost mount run, `crash_load`, test wall times and coverage. A `MemIo` switch inventory (uses per switch). A `std::fs` call-site inventory. The frozen pre-registration document with D1 to D12 settled.
+**Addresses:** Bench numbers criterion, code-impact baseline.
+**Avoids:** Comparison bias, bench noise (environment record: idle host, same sync mode, cold and warm), criteria edited after data.
 
-**Avoids:** Pitfalls 1, 10, 11 (counter), 24.
+### Phase 2: Lab, facade, fault world and conformance suite
+**Rationale:** The suite must exist before the prototypes, or it encodes the first prototype's accidents. The shared mocks are written once.
+**Delivers:** `lab-core`, `lab-world` (`FaultWorld` with ack-is-durable and dirty-window models, `DeviceMock`, `KvLowerMock`), `lab-conformance` (14 properties), `lab-s3` with the threaded create-race gate on VersityGW and RustFS, `lab-bench` with counters, and `FilesOverBlobs` (the shared S3 path).
+**Uses:** `object_store`, a private tokio runtime, VersityGW, RustFS, Docker network in OrbStack.
+**Implements:** Facade and the `Metered`/`Retrying`/`FaultInjecting` decorators.
+**Avoids:** Whole-file-read defaults (memory test), removed-file semantics (contract test), root-before-data (crash model flavours), wrong S3 test target (fault mock plus one real server), `MemIo` switch loss.
 
-### Phase B: Lock foundation (#21 core)
-**Rationale:** A2 to A4 rewrite the same few hundred lines of `filesystem.rs` and `handlers.rs`, so they stay serial. Correctness under concurrency pays off even at N=1.
-**Delivers:**
-- `readers` Arc-per-inode, and WAL sync outside the append mutex.
-- Sharded `Live` + `modify_inode`.
-- `FileCell` table with shared alias state.
-- Log under the lock, `create_inode_at`, and replay without `got == ino`.
-- `NamespaceLocks`, the rename mutex and the debug rank checker.
-- A revalidate-after-lock helper and a reader GC pin.
+### Phase 3: Three prototypes in parallel
+**Rationale:** Equal time boxes, the same suite, the same harness and the same backends. Each prototype runs on local FS, S3 and the mock. Each covers chunk/pack data, root and write log, and temp/control files (with the Local split of D8), and each follows R1 to R10. Use three worktrees, one per prototype.
+**Delivers:** A (file-ish `FileStore`), B (`BlobStoreBatch` + `RefStore` + `LogStore`, epoch rule), C (batch `ObjectEngine`, `HostEngine` over B or `PackIo`). Each has its facade impl, per-trait tests, and recorded lines of code and days.
+**Avoids:** Network I/O under ranked locks (hold-time budget), GC deleting on publish (retire-then-purge with grace), conditional-write drift (probe at open), unequal effort.
 
-**Uses:** `parking_lot` 0.12, own `ShardedTable`, the `crate::sync` shim, shuttle.
-**Avoids:** Pitfalls 2, 6, 7, 25, 29, and applies the Pitfall 8 policy to new locks.
+### Phase 4: Bench, score and ADR
+**Rationale:** Apply the frozen rule, with no edits.
+**Delivers:** W1 to W5 results for 3 designs x 3 backends (plus mock lower layers for conformance and counters only). N1 to N5 NVMe scores computed from call counts and the mocks. The ADR (decision, rejected options, D-decisions, which crash checks are not done per backend, S3 write-amplification number). Losers archived as tags. A named reviewer other than the prototype author reads each prototype against the criteria.
+**Avoids:** Bench noise deciding the winner, sunk-cost defence.
 
-### Phase C: Dirty budget and rebase flusher
-**Rationale:** It needs the per-inode atomics from Phase B. It carries the highest deadlock risk, so it gets its own phase and test.
-**Delivers:**
-- `flusher.rs` with soft and hard thresholds.
-- Writer-pays sleep with timeouts.
-- Removal of cross-file `keep_budget`.
-- Admission before gate and cell.
-- One worst-case memory formula, asserted in S7 with an RSS ceiling.
+### Phase 5: Integration step 1, chunk-store onto the chosen traits
+**Rationale:** Strangler order, because a big-bang change breaks 2,300 tests and the 95% floor.
+**Delivers:** Add traits to `chunk-store`. Implement them for `FileIo` as an adapter with no behavior change. Move Pack, Idx, Run, Manifest and Trust one kind at a time. Port `MemIo` with every switch kept (mutation check). `content.rs::storage()` builds the backend. Each step is its own PR.
+**Avoids:** Big-bang migration, lost mock switches, lock-rank bypass, reordered local durability.
 
-**Avoids:** Pitfalls 4, 5, 9. Includes the "every worker throttled while a commit waits" test. S5 decides the gate lock type.
+### Phase 6: Integration step 2, log, head, FORMAT and control files
+**Rationale:** This step has the most risk (the format change under B or C and the new epoch rule). It needs a log-side fault mock first, since the log has none today.
+**Delivers:** Segments, write log, head switch, FORMAT and mount lock behind the traits, one component per PR. Crash tests rewritten, Docker kill tests green. The `incompat` flag if D5 requires it.
+**Avoids:** Root-before-data and the epoch crash window, and the racy `mount.lock`.
 
-### Phase D: Worker pool (#22)
-**Rationale:** Safe only after B and C. The dispatcher skeleton with one global handler mutex can be pulled forward so S1 and S4 run early. This phase removes the mutex and ships the pool.
-**Delivers:**
-- `dispatch.rs` and `--threads N` (default 1, inline).
-- Drain-before-destroy, the panic policy, and reply-after-guards structure.
-- Queue lanes.
-- Linux CI at N=4 with pjdfstest.
-- S1/S4 results recorded by hand on macOS.
-- Optional WAL group commit if S6 supports it.
-
-**Avoids:** Pitfalls 3, 4, 5, 8, 11, 26.
-
-### Phase E: Chunk profiles (#67)
-**Rationale:** Independent of Track A files. It must land before rehash, since both edit `file.rs` and the `FORMAT` marker.
-**Delivers:**
-- `ChunkProfile` on `Options`, a per-store zero-chunk table, and all `CHUNK_*` uses converted.
-- One structured marker writer and parser (decision 4).
-- A golden cut-point test, `seed --chunk-size`, and refusal on mismatch.
-- Benchmark scripts and a report, with no default change.
-
-**Avoids:** Pitfalls 19, 20, 27, 28.
-
-### Phase F: Offline rehash (#62)
-**Rationale:** It needs the marker work from E, benefits from the Phase B `store.rs` refactor, and shares a traversal with GC.
-**Delivers:**
-- `node_graph.rs` (children + rewrite per node kind, shared with the GC mark) and `rewrite_file`.
-- A bounded memo (LRU, with an extsort sidecar only if the benchmark requires it).
-- Refcount summing and snapshot records.
-- The root segment switch as the single commit point.
-- An OS file lock, a clean-log precondition, `--dry-run`, progress, GC exclusion and verifying reads.
-- Crash failpoint tests and end-to-end tests with `TestKeyedBlake3`.
-
-**Avoids:** Pitfalls 12-18.
-
-### Phase G: Prolly evaluation (#19)
-**Rationale:** It is evaluation only. It needs a baseline and the profile plumbing for the combined benchmark, so it goes last. The baseline measurement can start earlier in parallel.
-**Delivers:**
-- The `crates/prolly` prototype: one map, key-based boundaries with a size-aware rule, and nodes as single chunk-store objects.
-- `benchmarks/prolly-bench`.
-- A baseline of today's per-commit CPU, memory, bytes and gate-hold clone time, and a combined run with the #67 profiles.
-- A written adopt/later/drop decision. The file-manifest half is reported as already built.
-
-**Avoids:** Pitfalls 21-23.
+### Phase 7: Cleanup, docs and close-out
+**Delivers:** Delete `BlockStore`/`DedupIndex` and `cas-local`. Adapt the benchmarks. Put `statfs` and size walks behind `capacity()`/`usage()`. Add `docs/design/storage-backends.md`. Update `store-format.md`, `write-log.md` and `chunk-store.md` (checkpoint table). Rename `PackIo` last. Gate: all tests green, no bench loss against the baseline, coverage at or above 95.00% (checked per PR, not only at the end), safety gates run once on the migration branch, `std::fs` grep shows only the local backend, Local scratch and tests.
 
 ### Phase Ordering Rationale
 
-- Track A (Phases A to D) is serial. Tracks B (E, F) and C (G) touch different files and can run beside it on separate branches.
-- E comes before F because both edit `file.rs` and the marker code, so the marker is changed once.
-- The dispatcher skeleton with a global handler mutex can be pulled forward so S1/S4 run long before the lock work finishes. If S1 shows no overlap on macOS, stop at N=1 there; the lock work still pays off in tail latency.
-- Every capability ships dark with a safe default (N=1, 4/8/32 KiB, rehash as a separate command, prolly outside the root).
+- Baseline and pre-registration first, because nothing measured earlier can be trusted.
+- The facade, world and suite before the prototypes, so all three are judged on the same properties.
+- The prototypes in parallel only after Phase 2. The ADR only after all three.
+- Phase 5 before Phase 6: chunk-store has a mock and 2,300 tests, while the log side has neither, so build the log mock first.
+- The NVMe criterion is computed from call counts and mocks, which is why the two small mocks live in Phase 2 and no simulator phase exists.
 
 ### Research Flags
 
-Phases likely needing `/gsd-plan-phase --research-phase <N>`:
-- **Phase A:** gate fairness (S5) on both platforms and macOS S1 by hand. Re-baselining depends on measurements not yet taken.
-- **Phase C:** the budget/flusher/gate deadlock protocol is the largest risk, and the shuttle model needs design.
-- **Phase D:** FUSE-T/FSKit overlap and out-of-order replies are unknown (LOW), as is reply-under-lock behaviour with a slow peer.
-- **Phase F:** the old-to-new map strategy (LRU vs sorted sidecar) depends on dedup ratio. GC interaction and snapshot record supersession ("latest record wins") are unverified.
-- **Phase G:** Dolt-style boundary rule details are LOW confidence, and node-size spread must be measured.
+Phases likely needing deeper research during planning (`/gsd-plan-phase --research-phase <N>`):
+- **Phase 2:** Conditional-write behavior of the chosen S3 servers under a threaded race. The multipart-lost-race case cannot be produced by a local server, so it needs the fault mock. The `MultipartStore` abort path in `object_store`. The `aws-lc-rs` build in the Docker image. The faithful device-mock requirements (program table, range sets, in-use refusals, volatile SLM).
+- **Phase 3:** B's epoch rule, which is a new correctness argument that needs the most crash testing. C's GC protocol (`gc_begin`/`gc_feed`/`gc_finish` and the touched-set rule) and its `Maintenance` surface (about 25 `ChunkStore` methods used by `scrub`, `stats` and `rehash`). Streaming upload sizing (pack size vs the 10,000-part cap).
+- **Phase 6:** The log and head crash window, registry-size CAS cost (D3), and how much of the segment code needs the fault mock.
 
 Phases with standard patterns (skip research-phase):
-- **Phase B:** established lock-rank and take-out-removal pattern, already mapped to code by the research doc.
-- **Phase E:** mechanical plumbing plus benchmarks with the existing `chunk-bench` and `index-bench`.
+- **Phase 1:** Baseline capture and pre-registration follow v2.3 Phase 25 practice.
+- **Phase 5:** Strangler migration with an adapter. The seam and mock already exist.
+- **Phase 7:** Deletion, renames and docs.
+- **Phase 4:** Mechanical application of the frozen rule. The only judgment is the owner's.
 
 ## Confidence Assessment
 
 | Area | Confidence | Notes |
 |------|------------|-------|
-| Stack | MEDIUM-HIGH | Versions and dates are from crates.io and local source (HIGH). Behaviour claims from doc pages are LOW (parking_lot 0.13 changes, RwLock policy); verify in S5 and with the golden cut test. |
-| Features | HIGH | Issue acceptance criteria and repo facts are primary. Comparable-system behaviour comes from vendor docs (MEDIUM); kopia details are LOW. |
-| Architecture | HIGH for current code, MEDIUM for new design, LOW for macOS overlap | Read directly from the repo. Stripes vs a per-inode table is a reversible choice for the harness to confirm. |
-| Pitfalls | MEDIUM-HIGH | Most items were read from code. FUSE-T behaviour, `std` RwLock fairness on macOS, fio buffer dedup and Dolt boundary details are unverified. |
+| Stack | HIGH | Crate versions from the crates.io API, `object_store` read from the published crate, three S3 servers probed in Docker (the small-body races are weak, only the 40 MB race is strong). NVMe tool facts are HIGH for FEMU and SPDK docs and MEDIUM for spec details. |
+| Features | MEDIUM | AWS, R2, GCS and the restic, kopia, libgit2 and Perkeep interfaces were fetched. MinIO, Delta and SNIA claims are second-hand. NVMe KV bit positions and CP program types were lost in text extraction. |
+| Architecture | MEDIUM | The code map is read directly (HIGH). The three designs are proposals. The trait sketches only passed `cargo check` for shape and object safety, and nothing is built or measured. |
+| Pitfalls | MEDIUM-HIGH | Code-derived pitfalls are HIGH. S3 limits and server differences are MEDIUM. Request-rate limits and the GCS/MinIO conditional behavior are LOW or unverified. |
 
-**Overall confidence:** MEDIUM-HIGH
+**Overall confidence:** MEDIUM
 
 ### Gaps to Address
 
-- **macOS FUSE-T/FSKit concurrency (S1):** no result exists. Run it by hand after the dispatcher skeleton and keep N=1 as the default.
-- **Gate lock fairness (S5):** `parking_lot` and `std` writer preference are unverified on macOS. Decide the gate type from measurement.
-- **Marker format-number bump:** ARCHITECTURE.md says a new optional `FORMAT` line needs no bump. PITFALLS.md says to bump it, because old parsers skip unknown lines and would chunk with defaults. Recommend the bump; decide in Phase E.
-- **Rehash memo strategy:** ARCHITECTURE.md recommends a bounded LRU with recompute. FEATURES.md and PITFALLS.md lean toward a durable sorted map (resume, high-dedup stores). Decide after a benchmark in Phase F. Both agree there should be no unbounded in-RAM map.
-- **Gate generation switch:** ARCHITECTURE.md shows it already landed (#133), while FEATURES.md and STACK.md still list it as conditional. Treat it as landed. S5 now decides only the lock type and the `begin_commit` clone cost.
-- **`inode_map` vs `inode_data` redundancy:** they look redundant. Verify before sharding.
-- **Reader GC pin:** verify whether the `ChunkStore::read` generation checks already cover the window before building a pin set.
-- **Snapshot record supersession:** confirm that load takes the latest record for a version before rehash relies on it.
-- **fastcdc bounds:** confirmed in the 3.2.1 source (min 64 B to 1 MiB, avg 256 B to 4 MiB, max 1 KiB to 16 MiB). Re-verify on any upgrade.
-- **Prolly baseline sizes:** the 3.2 MB per map at 78k entries is estimated, not measured.
+- **NVMe spec facts.** The NVMe PDFs could not be read as text. STACK.md cites the FEMU implementation of CP/SLM 1.2, while ARCHITECTURE.md cites ratified revisions KV 1.4, CP 1.3 and SLM 1.3, read through a lossy decode. Get the ratified PDFs before the ADR and re-check: Store durability vs Flush, a Retrieve offset, Execute Program parameter limits, and whether a program may touch an LBA namespace directly. No standard program exists (the PUID registry is a placeholder), and whether eBPF can host a store is not established. The contract needs only an operation with a host fallback, and this does not block the mocks.
+- **MinIO conflict.** ARCHITECTURE.md and PITFALLS.md plan on MinIO, while STACK.md found the upstream repo archived and recommends VersityGW and RustFS. Follow STACK.md and treat the MinIO references as superseded. Settle by the Phase 2 race gate.
+- **Lab placement vs a feature-gated crate.** ARCHITECTURE.md puts the S3 code in the excluded lab and STACK.md describes a feature-gated crate. Both agree that nothing S3-related enters the default daemon build in v2.5. Choose per D12.
+- **Format-change timing.** PITFALLS.md advises against a format change in the migration milestone, while ARCHITECTURE.md accepts B's head move. Resolved by D5: change the format only if the ADR picks a design that needs it, and then in its own PR.
+- **Hashing share `p` of write time** is not measured, and it decides whether `ingest` (level P) is worth a level. At today's scale the pushdown value is low for exists and index lookup, and high for compaction, scrub and sweep at the 1B-object goal.
+- **Cold-open cost** of a remote store (index rebuild) and an S3 read cache design are not measured or designed. The bench reports uncached numbers and counts requests.
+- **Unmeasured S3 numbers:** latency and PUT/LIST price. Do not quote them in the ADR before measuring. Inject fixed latency (for example 20 ms and 80 ms) and report per-request counts.
+- **Direct `std::fs` sites** outside `PackIo` were not audited line by line (`slicefs-cli` especially). Phase 1 produces the inventory.
+- **Real AWS S3, R2, GCS** are not in CI. A manual run is recorded once for the ADR.
 
 ## Sources
 
 ### Primary (HIGH confidence)
-- Repository code and docs: `docs/research/multithreaded-request-handling.md`, `docs/design/chunk-store.md`, `docs/design/write-log.md`, the `slicefs-cli`, `metadata` and `chunk-store` crates, `vendor/fuser` sources and PATCHES.md, `benchmarks/`, and git history for #108 (PRs #131, #133).
-- GitHub issues #19, #21, #22, #62, #67, #127.
-- crates.io API (versions, dates, MSRV) and the local fastcdc 3.2.1 source.
+- Repository code and docs read by the researchers: `crates/chunk-store/src/{pack_io,mem,retry,lib,index,run,locality,extsort,sync}.rs`, `crates/metadata/src/{wal,segment,mount_lock,store_io}`, `crates/slicefs-cli/src/{content,header,roots,ctl,online_gc,gc_pacing,mount}.rs`, `docs/design/{chunk-store,store-format,write-log}.md`, `docs/research/{nvme2,arena-spikes}.md`
+- crates.io API (2026-12-02) for `object_store`, `tokio`, `aws-sdk-s3`, `opendal`, `s3s-fs`, `rusty-s3`, `rbpf` and others. The `object_store`, `s3s-fs` and `opendal` crates unpacked and read.
+- Probe runs against VersityGW 1.11.0, RustFS 1.0.7 and s3s-fs 0.17.0 in OrbStack Docker, and the SPDK `kvmalloc` lane-B probe
+- AWS S3 User Guide pages on conditional writes, consistency, multipart limits, ListObjectsV2, and directory-bucket append
+- FEMU `master` docs (KV, CSD, CP/SLM modes), SPDK v26.09 changelog and headers, Cloudflare R2 S3 API docs, GCS request preconditions
+- restic, kopia, rustic, libgit2, go-datastore, Perkeep and desync interface sources
 
 ### Secondary (MEDIUM confidence)
-- restic, borg and git hash-transition documentation (parameters fixed at creation, copy-and-switch, resumable transfer).
-- Dolt prolly-tree articles; docs.rs pages for `prolly-map` and `prollytree`.
-- Kernel and filesystem design points as cited by the research doc (lock rank, ZFS and jbd2 wait rules).
+- AWS What's New posts (2024-08, 2024-11), the OVHcloud and R2 conditional-write docs, the `object_store` docs, JuiceFS, ZeroFS, SlateDB and borgstore overview pages
+- NVMe KV 1.0e text (partial extraction), SNIA KV Q&A, the SNIA slides on computational storage, the UNH-IOL Computational Programs conformance plan, libnvme headers
+- VersityGW and SeaweedFS issue titles, RustFS compatibility matrix
 
-### Tertiary (LOW confidence, needs validation)
-- fastcdc, parking_lot and fuser changelog pages (web fetch), `std::sync::RwLock` fairness on macOS, and `std::sync::mpmc` status.
-- FUSE-T and FSKit overlap and reply-order behaviour (no source; S1).
-- kopia splitter behaviour (forum posts), Dolt boundary-probability detail (issue text only), and fio default buffer fill and its dedup effect.
+### Tertiary (LOW confidence)
+- MinIO conditional-write blog and AIStor compatibility page (partly out of date; the community edition was not verified)
+- Ratified NVMe KV 1.4, CP 1.3 and SLM 1.3 PDFs read through a lossy text-stream decode. Re-read before the ADR.
+- S3 per-prefix request rates, batch-delete page sizes, GCS interop conditional behavior
 
 ---
-*Research completed: 2026-11-20*
-*Ready for roadmap: yes, after the six owner decisions above are recorded (decisions 1 and 2 are the only ones that change phase scope)*
+*Research completed: 2026-12-02*
+*Ready for roadmap: yes*

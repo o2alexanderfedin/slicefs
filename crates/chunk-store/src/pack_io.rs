@@ -154,6 +154,10 @@ impl SyncWait {
     }
 }
 
+/// The producer of a [`PackIo::write_durable_parts`]: it gives each piece of
+/// the file, in order, to the sink.
+pub type DurableParts<'a> = dyn Fn(&mut dyn FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> + 'a;
+
 /// The directory of pack files, and the files of the store index.
 pub trait PackIo: Send + Sync {
     /// Make the directories if needed. With `read_only`, make nothing and
@@ -164,6 +168,17 @@ pub trait PackIo: Send + Sync {
     fn exists(&self, num: u64, kind: Kind) -> bool;
     /// The whole file.
     fn read(&self, num: u64, kind: Kind) -> io::Result<Vec<u8>>;
+    /// `len` bytes of the file from `offset` (#207: a `.idx` read in
+    /// windows). An error if the file is shorter. A strategy that has no
+    /// cheaper way reads the whole file.
+    fn read_part(&self, num: u64, kind: Kind, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let b = self.read(num, kind)?;
+        let start = usize::try_from(offset).ok().filter(|&o| o.checked_add(len).is_some_and(|e| e <= b.len()));
+        match start {
+            Some(o) => Ok(b[o..o + len].to_vec()),
+            None => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read past the end of the file")),
+        }
+    }
     /// The length of the file, without a read of it (a strategy that has no
     /// cheaper way reads it).
     fn file_len(&self, num: u64, kind: Kind) -> io::Result<u64> {
@@ -171,6 +186,18 @@ pub trait PackIo: Send + Sync {
     }
     /// Replace the file atomically and durably (also syncs the directory).
     fn write_durable(&self, num: u64, kind: Kind, data: &[u8]) -> io::Result<()>;
+    /// [`PackIo::write_durable`] of the bytes that `parts` gives to its
+    /// sink, piece by piece (a `.idx` that is never whole in RAM, #207).
+    /// `parts` can run again (a retry starts the file again). A strategy
+    /// that has no cheaper way collects the pieces first.
+    fn write_durable_parts(&self, num: u64, kind: Kind, parts: &DurableParts<'_>) -> io::Result<()> {
+        let mut b = Vec::new();
+        parts(&mut |p: &[u8]| {
+            b.extend_from_slice(p);
+            Ok(())
+        })?;
+        self.write_durable(num, kind, &b)
+    }
     fn remove(&self, num: u64, kind: Kind) -> io::Result<()>;
     /// Make creations and removals durable (of packs and of index files).
     fn sync_dir(&self) -> io::Result<()>;
@@ -427,12 +454,34 @@ impl PackIo for FileIo {
         fs::read(self.path(num, kind))
     }
 
+    fn read_part(&self, num: u64, kind: Kind, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut b = vec![0; len];
+        File::open(self.path(num, kind))?.read_exact_at(&mut b, offset)?;
+        Ok(b)
+    }
+
     fn file_len(&self, num: u64, kind: Kind) -> io::Result<u64> {
         Ok(fs::metadata(self.path(num, kind))?.len())
     }
 
     fn write_durable(&self, num: u64, kind: Kind, data: &[u8]) -> io::Result<()> {
         write_durable(&self.path(num, kind), data, self.sync)
+    }
+
+    fn write_durable_parts(&self, num: u64, kind: Kind, parts: &DurableParts<'_>) -> io::Result<()> {
+        let path = self.path(num, kind);
+        let tmp = path.with_extension("tmp");
+        let mut w = io::BufWriter::with_capacity(64 << 10, File::create(&tmp)?);
+        parts(&mut |p: &[u8]| w.write_all(p))?;
+        let f = w.into_inner().map_err(|e| e.into_error())?;
+        if self.sync {
+            full_sync(&f)?;
+        }
+        fs::rename(&tmp, &path)?;
+        if self.sync {
+            sync_dir(path.parent().unwrap())?;
+        }
+        Ok(())
     }
 
     fn remove(&self, num: u64, kind: Kind) -> io::Result<()> {

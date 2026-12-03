@@ -168,6 +168,18 @@ next entry is the check for that.
 
 ## metadata
 
+### gc/mod.rs: `sysconf` in `partition_ram`
+
+- **File and item**: `crates/metadata/src/gc/mod.rs`, `partition_ram`, one
+  `unsafe` block with two calls.
+- **What it does**: reads the number of physical memory pages and the page
+  size, for the RAM limit of the mark of a partitioned GC (#207).
+- **Safety argument**: `sysconf` takes one integer name and touches no
+  memory of the caller. An error (`-1`) or an unknown value gives 0, and the
+  limit is then the floor of 64 MiB.
+- **How it is tested**: `gc::tests::the_part_count_comes_from_the_vector_size_and_has_a_cap`
+  in `cargo test` of the CI jobs `linux` and `macos`.
+
 ### store.rs: `getuid` and `getgid` in `DictMetadataStore::new`
 
 - **File and item**: `crates/metadata/src/store.rs`,
@@ -218,6 +230,19 @@ next entry is the check for that.
 - **Note**: the `SAFETY` comment is above the `zeroed` line, not above the
   call. A comment-only follow-up.
 
+### ctl.rs: `geteuid` in `euid`
+
+- **File and item**: `crates/slicefs-cli/src/ctl.rs`, `euid`.
+- **What it does**: reads the effective user ID of the process. A mount
+  start compares it with the owner of `<store>/ctl` and refuses a folder of
+  another user (review WR-03 of Phase 35).
+- **Safety argument**: `geteuid` takes no argument and touches no memory of
+  the caller. POSIX says that it always succeeds.
+- **How it is tested**: every test that starts a server on a `ctl/` that is
+  there already, for example
+  `ctl::tests::a_symlink_server_lock_is_removed_and_not_followed`, in
+  `cargo test` of the CI jobs `linux` and `macos`.
+
 ### fuset_watch.rs: `getfsstat` in `is_mounted`
 
 - **File and item**: `crates/slicefs-cli/src/fuset_watch.rs`,
@@ -234,20 +259,12 @@ next entry is the check for that.
 - **How it is tested**: `fuset_watch::tests::the_root_is_mounted_and_a_plain_directory_is_not`
   in the CI job `macos`.
 
-### fuset_watch.rs: `kill(pid, SIGKILL)` in `spawn_unmount_watcher`
+### fuset_watch.rs: the `kill` of `spawn_unmount_watcher`
 
 - **File and item**: `fuset_watch.rs`, `spawn_unmount_watcher`.
 - **What it does**: ends the `go-nfsv4` children of this process after the
-  mount is gone.
-- **Safety argument**: `kill` takes two integers and touches no memory.
-  The pids come from `pgrep -P <own pid> go-nfsv4`, so only children of
-  this process are signalled.
-- **How it is tested**: no automated test. It needs a FUSE-T mount, and
-  this project does not mount on macOS CI. It runs in the by-hand FUSE-T
-  runs.
-- **Note**: as in `unmount.rs` (below), the pid is parsed from tool text and
-  is not checked for `pid > 1`. The risk is lower here: `pgrep -P` prints
-  only the pids of real children.
+  mount is gone. It calls `unmount::signal_pid` (below), so this file has no
+  `unsafe` block for it (#196).
 
 ### gc_pacing.rs: `statvfs` in `fs_space`
 
@@ -261,44 +278,38 @@ next entry is the check for that.
 - **How it is tested**: `gc_pacing::tests::the_free_ratio_of_a_real_path_is_a_ratio_and_an_error_is_plenty`
   in the CI jobs `linux` and `macos`.
 
-### signals.rs: `write` in the handler `on_signal`
+### signals.rs: `errno` and `write` in the handler `on_signal`
 
-- **File and item**: `crates/slicefs-cli/src/signals.rs`, `on_signal`.
-- **What it does**: writes the signal number as one byte to the pipe.
-- **Safety argument**: The handler does only two things: an atomic load of
-  the fd and `write(2)`. Both are async-signal-safe. It does not allocate,
-  lock or print. The byte is on the handler stack and lives for the call.
-  The fd is `-1` (not used) until `install` stores it, and it is never
-  closed.
+- **File and item**: `crates/slicefs-cli/src/signals.rs`, `on_signal` and
+  `errno_ptr` (`__errno_location` on Linux, `__error` on macOS).
+- **What it does**: saves `errno`, writes the signal number as one byte to
+  the pipe, and restores `errno` (#197).
+- **Safety argument**: The handler does only async-signal-safe things: an
+  atomic load of the fd, the `errno` address call, two plain reads and
+  writes of `errno`, and `write(2)`. It does not allocate, lock or print.
+  The byte is on the handler stack and lives for the call. The fd is `-1`
+  (not used) until `install` stores it.
 - **How it is tested**: `signal_tests::a_signal_calls_the_stop_callback_and_ignored_signals_stay_ignored`
-  in the CI jobs `linux` and `macos`.
-- **Note**: the handler does not save and restore `errno`. `write` sets
-  `errno` only when it fails, for example on a closed fd. The fd is never
-  closed, so this does not occur. Saving `errno` is a small follow-up.
-  The pipe is blocking. A full pipe (64 KiB of signal bytes that the
-  thread did not read) would block the handler; it would not fail. That
-  many signals do not occur in practice.
+  and `signals::tests::the_handler_restores_errno` (a closed fd makes the
+  write fail; `errno` reads back as before) in the CI jobs `linux` and
+  `macos`.
+- **Note**: the pipe is blocking. A full pipe (64 KiB of signal bytes that
+  the thread did not read) would block the handler; it would not fail.
 
-### signals.rs: `pipe` in `install`
+### signals.rs: `cloexec_pipe`
 
-- **File and item**: `signals.rs`, `install`.
-- **What it does**: opens the pipe for the handler.
-- **Safety argument**: `fds` is an array of two `c_int`, which is the room
-  that `pipe(2)` needs. The result is checked.
-- **How it is tested**: the signal test above.
-
-### signals.rs: `fcntl(F_SETFD, FD_CLOEXEC)` in `install`
-
-- **File and item**: `signals.rs`, `install`, the loop over the two fds.
-- **What it does**: sets close-on-exec on each pipe fd.
-- **Safety argument**: Each fd is one that `pipe(2)` just opened. The call
-  has no pointer argument.
-- **How it is tested**: the signal test above (it does not check the flag).
-- **Note**: the flag is set after `pipe`, not in the same call, and the
-  result is not checked. A child that another thread starts between the
-  two calls gets the pipe fds. That is an fd leak in the child, not memory
-  damage. `pipe2(O_CLOEXEC)` exists on Linux but not on macOS. No
-  follow-up is proposed.
+- **File and item**: `signals.rs`, `cloexec_pipe` (used by `install`).
+- **What it does**: opens the pipe with both ends close-on-exec (#198).
+  Linux: `pipe2(O_CLOEXEC)`, one call. macOS (no `pipe2`): `pipe`, then
+  `fcntl(F_SETFD, FD_CLOEXEC)` on each end at once; a failed `fcntl` closes
+  both ends and returns the error.
+- **Safety argument**: `fds` is an array of two `c_int`, the room that the
+  calls need. Each result is checked. The `fcntl` and `close` calls get fds
+  that the `pipe` call just opened.
+- **How it is tested**: `signals::tests::both_pipe_ends_are_close_on_exec`
+  reads `F_GETFD` of both ends, in the CI jobs `linux` and `macos`.
+- **Note**: on macOS a child that another thread starts between `pipe` and
+  `fcntl` can still get the fds. macOS has no `pipe2`.
 
 ### signals.rs: the `sigaction` block in `install`
 
@@ -321,38 +332,20 @@ next entry is the check for that.
   `EINTR` is retried; end of file or an error ends the thread.
 - **How it is tested**: the signal test above.
 
-### unmount.rs: `kill(pid, SIGTERM)` in `kill_processes_at_mountpoint`
+### unmount.rs: `kill` in `signal_pid`
 
-- **File and item**: `crates/slicefs-cli/src/unmount.rs`,
-  `kill_processes_at_mountpoint`, the `lsof +D` loop.
-- **What it does**: sends SIGTERM to each process that has a file open under
-  the mount point.
+- **File and item**: `crates/slicefs-cli/src/unmount.rs`, `signal_pid`
+  (used by `kill_processes_at_mountpoint` for SIGTERM and SIGKILL, and by
+  `fuset_watch.rs`).
+- **What it does**: sends a signal to one process.
 - **Safety argument**: `kill` takes two integers and touches no memory. The
-  pid is column 2 of the `lsof` output, parsed with `parse::<i32>()`.
-- **How it is tested**: `unmount::tests::test_kill_processes_at_mountpoint_temp_dir_does_not_panic`
-  and `..._nonexistent_path_does_not_panic` in the CI jobs `linux` and
-  `macos` (no process is listed there, so `kill` is not called).
-- **Note (hardening, follow-up)**: the pid is not checked for `pid > 1`. A
-  pid of 0 would signal the process group of the caller, and -1 would
-  signal every process of the user. The risk is low because `lsof` and `ps`
-  print no such pid. The guard is one line (skip a pid that is not
-  `pid > 1`) plus a unit test on `fuse_t_servers_of`. It is a follow-up, not
-  done in this phase, because decision D-33 allows no behavior change
-  outside the two race fixes.
-
-### unmount.rs: `kill(pid, SIGKILL)` in `kill_processes_at_mountpoint`
-
-- **File and item**: `unmount.rs`, `kill_processes_at_mountpoint`, the
-  FUSE-T server loop.
-- **What it does**: sends SIGKILL to the `go-nfsv4` server of this mount
-  point only.
-- **Safety argument**: as above. The pids come from `fuse_t_servers_of`,
-  which parses `ps -axww -o pid=,command=` and keeps only `go-nfsv4` lines
-  whose last argument is this mount point.
-- **How it is tested**: `unmount::tests::only_the_server_of_the_mount_point_is_selected`
-  tests the parser in the CI jobs `linux` and `macos`. The `kill` itself
-  runs only in the by-hand FUSE-T runs.
-- **Note**: the same `pid > 1` follow-up as above.
+  pid must pass `is_single_other_pid`: more than 1 and not our own pid
+  (#196). So a pid of 0 (the process group), -1 (every process of the
+  user) or 1 (init) gets nothing. `fuse_t_servers_of` also drops such pids.
+- **How it is tested**: `unmount::tests::fuse_t_servers_of_skips_pids_that_are_not_one_other_process`,
+  `only_the_server_of_the_mount_point_is_selected` and the two
+  `test_kill_processes_at_mountpoint_*` tests, in the CI jobs `linux` and
+  `macos`.
 
 ### filesystem.rs: `statvfs` in `compute_statfs`
 
@@ -390,8 +383,27 @@ The `unsafe` in test code is listed here with one line per file.
   comment of the Miri test.
 - `crates/chunk-store/tests/gc_full_memory_tests.rs`: a counting
   `GlobalAlloc` that passes each call to `System`.
+- `crates/metadata/tests/gc_prolly_memory_tests.rs`: the same counting
+  allocator.
+- `crates/metadata/tests/xattr_memory_tests.rs`: the same counting
+  allocator.
+- `crates/metadata/tests/commit_bench.rs`: `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`
+  in `thread_cpu_ms`, for the ignored PMAP-07 benchmark. It writes one
+  `timespec` that is valid for the whole call, with a constant clock id, and
+  the test asserts that the return value is 0. The benchmark is run by hand
+  (`scripts/prolly-bench/pmap07.sh`), not by CI.
+- `crates/metadata/tests/wal_write_behind_tests.rs` (Linux only): the
+  `cachestat` system call on an open fd of the segment, with one range
+  struct and one out struct that live for the call; a zeroed `statfs` out
+  struct and `statfs` on a valid C string of the test folder.
 - `crates/slicefs-cli/tests/dirty_budget_tests.rs`: the same counting
   allocator.
+- `crates/slicefs-cli/tests/fuse_mount_tests.rs` (Linux only): libc calls
+  on the live test mount with valid C strings, buffers of the given length
+  and open fds (`setxattr`, `getxattr`, `listxattr`, `removexattr`,
+  `truncate`, `fallocate`, `fcntl` locks, `mkfifo`, `renameat2`, `statvfs`,
+  `access`, `sysconf`), zeroed `flock` and `statvfs` out structs, and one
+  `set_var` of the trace switch while the test holds the mount mutex.
 - `crates/slicefs-cli/tests/memory_bound_tests.rs`: the same counting
   allocator.
 - `crates/slicefs-cli/tests/replay_memory_tests.rs`: the same counting
@@ -658,12 +670,10 @@ These tools run by hand only. They are not part of the daemon.
 
 None of these is a memory-safety bug. This review changes no code.
 
-1. `unmount.rs` and `fuset_watch.rs`: skip a pid that is not `pid > 1`
-   before `kill`, with a unit test on `fuse_t_servers_of`.
-2. `signals.rs`: save and restore `errno` in `on_signal`.
-3. Comment-only: a `SAFETY` comment on the four `unsafe` blocks of
-   `filesystem.rs` `compute_statfs`, and the `alloc_tune.rs` macOS comment
-   on the call line.
+All done after the review: 1. the `pid > 1` guard (#196); 2. `errno` saved
+and restored in `on_signal` (#197); 3. the close-on-exec pipe (#198); 4. the
+`SAFETY` comments of `compute_statfs` and `alloc_tune.rs` and the lint reason
+of `lock_free_io.rs` (#199).
 
 ## Counts
 
@@ -676,14 +686,21 @@ compares these lines with the code.
 - count: benchmarks/prolly-bench/src/main.rs 2
 - count: crates/chunk-store/src/pack_io.rs 12
 - count: crates/chunk-store/tests/gc_full_memory_tests.rs 9
+- count: crates/metadata/src/gc/mod.rs 1
 - count: crates/metadata/src/store.rs 2
+- count: crates/metadata/tests/commit_bench.rs 1
+- count: crates/metadata/tests/gc_prolly_memory_tests.rs 9
+- count: crates/metadata/tests/wal_write_behind_tests.rs 3
+- count: crates/metadata/tests/xattr_memory_tests.rs 9
 - count: crates/slicefs-cli/src/alloc_tune.rs 4
+- count: crates/slicefs-cli/src/ctl.rs 1
 - count: crates/slicefs-cli/src/filesystem.rs 4
-- count: crates/slicefs-cli/src/fuset_watch.rs 2
+- count: crates/slicefs-cli/src/fuset_watch.rs 1
 - count: crates/slicefs-cli/src/gc_pacing.rs 2
-- count: crates/slicefs-cli/src/signals.rs 5
-- count: crates/slicefs-cli/src/unmount.rs 2
+- count: crates/slicefs-cli/src/signals.rs 16
+- count: crates/slicefs-cli/src/unmount.rs 1
 - count: crates/slicefs-cli/tests/dirty_budget_tests.rs 9
+- count: crates/slicefs-cli/tests/fuse_mount_tests.rs 12
 - count: crates/slicefs-cli/tests/memory_bound_tests.rs 9
 - count: crates/slicefs-cli/tests/no_take_out.rs 3
 - count: crates/slicefs-cli/tests/replay_memory_tests.rs 9

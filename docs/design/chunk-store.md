@@ -58,7 +58,7 @@ them.
 | Kind | Content | Made by |
 |---|---|---|
 | chunk | file data, one FastCDC chunk | file writes |
-| node | serialized metadata: manifest, directory, inode map, xattr, inode | commit |
+| node | serialized metadata: a tree node of a metadata map, a manifest node, a root record, a commit | commit |
 
 Both kinds are content-addressed by a tagged hash (33 bytes, type `ObjectId`).
 A chunk and a node with the same bytes are the same object; the kind is not
@@ -160,20 +160,19 @@ log, GC off, dirty limit 32 MiB. VmHWM is the peak RSS of the daemon in MiB.
   at 4 GiB and larger at 1 GiB), so the dirty limit stays 32 MiB. The cause is not
   checked (the load of the machine changed from run to run).
 
-The other metadata (directories, inode map, xattrs) keeps its current
-logical layout. Only the storage of its nodes moved from `State::push_all`
-into the chunk store (`metadata::store_io`, step 3). A node is stored like
-a file: FastCDC chunks under a manifest. The maps (inode, directory,
-manifest, xattr, refcount) are written whole at each commit, so the chunks
-matter: after a change of one file in 5,000, the next commit stored 12 KB,
-against 1.36 MB for the first commit (`tests/node_crash_tests.rs`). Roots and
-snapshots are 33-byte keys in the `RootUpdate` and `Snapshot` records.
+The five metadata maps (inode, directory, manifest, xattr, refcount) are
+prolly trees (see "Metadata maps (store format 9)" in
+`docs/design/store-format.md`). A tree node is one chunk-store object, and
+a commit writes only the changed nodes. The root record is stored like a
+file (`metadata::store_io`): FastCDC chunks under a manifest. Roots and
+commits are 33-byte keys in the `RootUpdate` record and the registry records.
 
 The metadata and the file content share one `ChunkStore` instance: a commit
 syncs the active pack once, then logs the root. A directory entry key is
-BLAKE3-256 of the name (no object is stored for it). The store format
-number and the store header are in `docs/design/store-format.md` (format 7;
-a store of an older format is refused).
+the directory inode number and the name (no object is stored for it). The
+store format number and the store header are in
+`docs/design/store-format.md` (format 9; a store of an older format is
+refused).
 
 ## Object IDs and the hash
 
@@ -216,8 +215,8 @@ ObjectId = tag (1 byte) | digest (32 bytes)
   hashes. `slicefs rehash` converts a whole store to one hash (see
   "Rehash (#62)" below).
 - Keys that are not content addresses do not change with the write hash: a
-  directory entry key is always BLAKE3-256 of the name, so lookups keep
-  working for the life of the store.
+  directory entry key is the directory inode number and the name, so
+  lookups keep working for the life of the store.
 - The cut of the manifest nodes (`is_cut`) looks at the last 4 digest bytes,
   never at the tag.
 
@@ -228,10 +227,19 @@ slicefs rehash --to <hash> [--dry-run] <store>
 ```
 
 The command writes every live object of a store again under the hash
-`<hash>`. It does this for the current root and for each snapshot root.
-After the run every live object has the tag of `<hash>`, the files and the
-snapshots (version, name, `created_at`, content) do not change, and the
-header records `hash <hash>`. The engine is `metadata::rehash`, and the
+`<hash>`. It does this for the head and for every ref target: the commit
+that each ref names and the tree of that commit. These are the live
+commits: the head commit and the ref targets. Each live commit is rewritten
+with its new tree, its time, node and message, and its parents. A parent
+that is a live commit gets its new hash: the rewrite does each live parent
+before its child (parents first). A parent that is not a live commit keeps
+its old hash; the GC of the run removes that object, so it reads as pruned.
+A commit whose tree and hash are already correct gets a new object when one
+of its parents got a new hash. The `parent` of a ref (the `PARENT` column of
+`root list`) follows the same rule: a live commit gets its new hash, another
+commit keeps its old hash. After the run every live object has the tag of
+`<hash>`, the files and the refs (kind, name, `created_at`, content) do not
+change, and the header records `hash <hash>`. The engine is `metadata::rehash`, and the
 command is `slicefs-cli/src/rehash.rs`.
 
 ### Offline only
@@ -258,7 +266,7 @@ every case, a second run of `rehash` finishes the job.
 | 2. Flag | the header flag of the target (SHA-256 only), before its first object | the old root; the flag alone is valid |
 | 3. Rewrite | new objects; temp files in `<store>/rehash-tmp/` | the old root; the new objects are garbage for the next GC; the next writable open removes `rehash-tmp` |
 | 4. Sync | the packs and the index of the new objects are durable | the old root |
-| 5. Switch | one new segment with the new root and one record per snapshot | the new root, maybe with the old hash line (a mixed store, which is valid) |
+| 5. Switch | one new segment with one `RootUpdate`: the new head commit, its tree and the registry with the new commit keys | the new root, maybe with the old hash line (a mixed store, which is valid) |
 | 6. Header | the line `hash <hash>` | the new root; the old objects are not freed yet |
 | 7. GC | a full GC on the open store, with the new roots | the new root; the GC is crash-safe by its own design |
 | 8. Report | `rehash-tmp` is removed; the report | done |
@@ -273,19 +281,23 @@ the next `slicefs gc` or rehash run.
 
 ### Conversion
 
-- Each value (a file content, and the inode, directory and xattr nodes) is
+- Each value (a file content, and a spilled xattr value) is
   read with verified reads and streamed, in windows of 1 MiB, into a
   `FileWriter` of the store. That store is open with the target hash and
   the chunk profile of the header. Thus a file gets the key of a fresh
   write of its bytes under the target hash and the store profile. The tree
   is not translated node by node, because the manifest node cuts depend on
   the IDs (`is_cut`).
-- The key-carrying nodes are rebuilt: the manifest lists, the `u64 -> key`
-  maps, the inode map, the refcount table and the root record. Each key is
-  replaced by its new key. These nodes are always rebuilt, also when they
-  have the target tag, because they can list keys of another tag.
-- Directory entry keys (BLAKE3-256 of the name) are not content addresses.
-  They are inside the copied bytes and do not change.
+- The key-carrying nodes are translated: the manifest lists and the root
+  record. Each key is replaced by its new key. These nodes are always
+  translated, also when they have the target tag, because they can list
+  keys of another tag.
+- The five map trees are rebuilt: each old tree is read in key order with
+  a cursor, each value is translated, and the entries go into a
+  `prolly::Builder` with the boundary salt of the store (see "Rehash" in
+  `docs/design/metadata-maps.md`).
+- Directory entry keys (the directory inode number and the name) and inode
+  records are not content addresses. They are copied and do not change.
 - A value whose own key and every object of its tree already have the
   target tag is kept as it is. Its nodes are read to check the tags; its
   chunks are not read.
@@ -301,9 +313,10 @@ the next `slicefs gc` or rehash run.
 
 ### Switch
 
-- The switch is one segment `segment-<N>.seg` with one `RootUpdate` and one
-  `SnapshotRecord` per snapshot. The snapshot records keep the version, the
-  name and `created_at`; only the root changes.
+- The switch is one segment `segment-<N>.seg` with one `RootUpdate`. It
+  holds the new head commit, its tree root and the whole registry, whose
+  ref targets are the new commit keys. The refs keep their ID, kind, name
+  and `created_at`; only the targets change.
 - The segment is written as `segment-<N>.seg.tmp`, synced, renamed to
   `.seg`, and the directory is synced. The rename is the one atomic step.
   Then the older segments are removed.
@@ -312,16 +325,16 @@ the next `slicefs gc` or rehash run.
 - When no root changes but more than one segment file is there (a crash
   after the rename, before the older segments went), the run writes the
   switch segment with the same roots. Thus the older segments are removed.
-  The write log is empty at that point, so the roots and the snapshot list
+  The write log is empty at that point, so the roots and the registry
   are all that the segments hold.
-- The loaders keep the last record of each snapshot version, in file
-  order. So old segments that a crash left after the rename change
-  nothing: the records of the switch segment win.
+- The loaders take the last `RootUpdate`, in file order. So old segments
+  that a crash left after the rename change nothing: the record of the
+  switch segment wins.
 
 ### Old-to-new map
 
 - The map gives the new key of a (node kind, old key) that the run already
-  did, so a value that many inodes, roots or snapshots share is done once.
+  did, so a value that many inodes, roots or refs share is done once.
   Its keys are files and nodes, not chunks: chunks dedup by themselves
   under the target hash.
 - A miss only costs a rewrite with the same result. So a map that a crash
@@ -340,6 +353,17 @@ the next `slicefs gc` or rehash run.
   content), with one 1 MiB read window, one reader and one writer each. In
   addition there are the map cache and the fixed buffers of the refcount
   sort. No value and no map is read into RAM whole.
+- The live commits (the head commit and each distinct ref target, at most
+  `MAX_REFS` + 1 = 16,385) are in RAM only as their key, their tree and the
+  indices of their live parents: about 100 bytes each, plus 4 bytes per
+  live parent (at most 255 parents). So at most about 20 MB at the
+  registry cap, about 3 MB with one parent each. The rewrite of the
+  commits reads each commit again, one at a time (up to 74,032 bytes), and
+  keeps only the old-to-new map of the commits (about 70 bytes each). The
+  parents-first walk keeps at most one stack frame of 16 bytes per live
+  commit, whatever the count of parents.
+  Before review IN-03 the run kept each commit whole, with its message:
+  up to about 1.2 GB at the cap.
 - Disk: the run writes the new objects next to the old ones. So it needs
   room for up to a second copy of the live data until the GC of step 7
   frees the old objects. The report shows the store disk usage before and
@@ -361,7 +385,7 @@ what a real run refuses. Then it reads and verifies the live tree through a
 read-only open and writes nothing in the store: no temp files, no flag,
 no header change, no pack. Its old-to-new map is the on-disk map of a real
 run, in a new directory of the system temp dir (`TMPDIR`, not the store),
-removed at the end. So a value that files, roots or snapshots share is
+removed at the end. So a value that files, roots or refs share is
 read and counted once, as in a real run. The map takes about 134 bytes per
 distinct key there. Where the temp dir is a RAM file system (tmpfs), the
 map is in RAM: for a large store, set `TMPDIR` to a directory on a disk.
@@ -377,7 +401,7 @@ passed`, `flag written`, `synced`, `switch` or `no switch needed`,
 (`rehash: rewrite: root i of n: ...`). The report on stdout has these
 lines:
 
-- `Rehash to <hash>: N roots (S snapshots).`
+- `Rehash to <hash>: N roots (M refs).`
 - `Read: ...`: the values and bytes read. Each object read was verified.
 - `Rewritten: ...; new objects: ...`: the values written again, and the
   new objects with their stored bytes. `Rewritten` also counts the
@@ -1436,9 +1460,24 @@ down next to the strategy.
 
 ## GC
 
-Mark (`metadata::gc::live_objects`): from the current root and each
-snapshot, through the metadata nodes and the manifests, into one set of live
-`ObjectId`s: the objects of every node and of every file content.
+Mark (`metadata::gc::live_objects_exact`): from the roots of the registry (the
+commit and the tree of every ref, and of the head), through the metadata
+nodes and the manifests, into one set of live `ObjectId`s: the objects of
+every node and of every file content. A commit's parents are not followed: a
+parent that no ref reaches is freed, and a later read of it is "pruned", not
+damage.
+
+The sweep frees dead objects one at a time, not dead values. A value (a file
+content, a metadata node, a commit object) is a manifest node and the chunks
+it names, and these are separate objects. The punch rule below can remove
+one object of a dead value and keep another: a dead chunk whose record
+overlaps a punched block goes, and the dead manifest node next to it stays
+when it holds no whole block of the gap. So a parent commit that no ref holds
+can be freed in part: its key (the manifest node) is still in the store, and
+its chunk is not. A reader of a parent must take "an object of the value is
+not in the store" as pruned, not only "the key is not in the store" (`root
+log` does, see `walk_log`). A value that a root reaches is marked whole (each
+manifest node and each chunk it names), so it is never freed in part.
 
 `gc_begin` seals the active pack, so every object so far is in a sealed
 pack. Sweep (`gc_finish`), for each sealed pack up to that point:
@@ -1551,7 +1590,10 @@ each manifest list, each file content key, and the file roots of open
 handles) to an external sort (`ChunkStore::gc_sorter`, the sorter of the
 full GC below) in `<store>/gc-tmp`, and reads the sorted keys without
 duplicates back one at a time. For each key it adds the objects of that
-value to the mark. A snapshot of the same tree gives the same keys again,
+value to the mark. The tree nodes go to the mark at once, not to the sort. A
+tree node that an earlier root of the same mark has walked is skipped (a
+visited set with a cap, see "Roots and refs" in `docs/design/limits.md`).
+Past the cap, a second root over the same tree gives the same keys again,
 but they go to disk, not to RAM. The map and manifest nodes are read in
 1 MiB windows of whole entries, never whole. RAM of the walk: one sort
 buffer (4 MiB), the merge buffers (32 x 64 KiB), and two read windows.
@@ -1561,12 +1603,39 @@ per root (a tiny file is 3 keys: inode node, manifest list, content). The
 peak is at the last merge, where its inputs and its output exist at the
 same time: up to twice that. The files are removed at the end, also
 after an error or a stop. An online GC, `slicefs gc`, `gc --full` and the
-GC of `slicefs rehash` share this walk. The RAM that stays (measured in
-`docs/research/gc-memory.md`): the mark of a normal GC, a Bloom filter of
-about 1.25 bytes per stored object (`ChunkStore::live_filter`; it grows
-with the object count, so with the file count); the per-pack `.idx`
-decode (bounded by the pack limit); and the Bloom filters of the index
-runs (about 2.5 bytes per object).
+GC of `slicefs rehash` share this walk. Every GC of SliceFS (a mount,
+`slicefs gc`, `gc --full`, rehash) has the exact mark of the full GC
+(below), also a normal GC (`ChunkStore::gc_finish_exact`: the exact mark
+with the punch and compact policy of `gc_finish`), so the mark holds no
+RAM that grows with the object count (#207). The RAM that stays
+(measured in `docs/research/gc-memory.md`): the per-pack `.idx` windows
+and the Bloom filters and fences of the index runs (about 2.5 bytes per
+object, #227).
+
+With no room for the temp files of the exact mark (the space check fails,
+or a write of a temp file finds the disk full: an I/O error of kind
+`StorageFull`, nothing deleted), the GC runs partitioned
+(`metadata::gc::run_partitioned`) with a mark in RAM and no temp file: a
+perfect hash vector (`chunk_store::phv`, the idea of the physical GC of
+Data Domain, FAST 2017). After the roots are taken, a minimal perfect hash
+function of the IDs in the index gives each its own bit (BBHash, gamma 2:
+about 3.3 bits for the function, 0.4 for its rank table, 1 for the live
+bit, about 4.7 in all; 1B objects: about 590 MB; measured at 10M IDs in a release build: 4.71 bits, 4 index reads, 8.2 s for the build, about 340 ns for a lookup). The build reads the index
+again for each level until about 1M keys are left (then they are in RAM):
+about 9 sequential reads of the index at 1B objects. The mark is exact, so
+the walk skips a file value that it marked already (no sort of the keys
+needed), and the sweep (`gc_finish`, the normal punch and compact policy)
+keeps no dead object for a false positive. An ID that the function does
+not know (an object put after it was made) counts as live; the touched set
+keeps it too. The RAM of the mark is at most a quarter of the RAM of the
+machine (from 64 MiB to 4 GiB, `partition_ram`). A store whose vector is
+larger runs in K parts by the first 8 bytes of the digest (uniform for
+BLAKE3), one whole GC for each part (`gc_begin`, new roots, a vector of
+the IDs of the part, a walk, `gc_finish` that keeps every object of the
+other parts); at most 64 parts, else the GC fails and asks for free disk
+space. In a part, a value of another part is opened for each root that
+has it. A full GC (`gc --full`) with no room runs the same GC (it punches,
+so some dead records stay).
 
 Before the walk, the mark checks the free space of the file system of
 `gc-tmp` (`ChunkStore::gc_temp_space_check`) against an estimate: the
@@ -1582,7 +1651,9 @@ for any failed GC. A stop (unmount) is asked before each root, every
 4096 keys of a walk, in the merge passes (before each merge and every
 16384 records) and before each value of the read-back.
 
-The mark (#113) is a Bloom filter of the live IDs, not a set of them:
+The filter mark (#113; the library still has it, `gc_finish` with a
+`LiveSet`, but SliceFS no longer uses it, see above) is a Bloom filter of
+the live IDs, not a set of them:
 10 bits (1.25 bytes) for each object of the store
 (`ChunkStore::live_filter`). A false positive only keeps a dead object; a
 Bloom filter has no false negatives, so no live object is removed. The
@@ -1663,8 +1734,8 @@ The growth flattens; an exact set of the live IDs alone would add 33 bytes
 for each live object (594 KB from 12,000 to 48,000 objects). The run
 filters and fences of the index grow by about 2.7 bytes for each object
 of the index (98 KB from 12,000 to 48,000), as without GC. The metadata walk
-(`metadata::gc::mark`) still holds one key for each node and file root
-(as the normal GC does).
+(`metadata::gc::mark`) adds its visited set of tree nodes, with a fixed
+cap (as the normal GC does).
 
 ### GC pacing
 

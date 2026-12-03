@@ -1,0 +1,54 @@
+crash-test mode=stop base_seed=3604000000000001 rounds=5 only=- procs=4 rate_kib=1024 kill_ms=3000-75000 plant=- build=release rev=47630d788908ebebf9bdbb555b6fc8f158f16522 code=0e34dcb5a199a15b500e624e8e29e859675ddad3 dirty=no
+env kernel=7.2.12-orbstack-00394-gbecdd6130068 cpus=32 workers=8(default) commit_interval=default gc_interval=default
+format: slicefs-store 9 (store header with feature flags, commits and refs)
+LOAD STARTED round=1 seed=bacde483b4c13edb kill_after_ms=25481
+check p0: pass k=328 lo=328 hi=328 ops=328
+check p1: pass k=450 lo=445 hi=450 ops=450
+check p2: pass k=427 lo=419 hi=427 ops=427
+check p3: pass k=493 lo=493 hi=493 ops=493
+refs-check: pass d=23 s=23 inflight=- refs=4 weak=0
+round 1/5 seed=bacde483b4c13edb kill_after_ms=25481 ops=328,450,427,493 fsynced=328,445,419,493 matched=328,450,427,493 refs=23/23 live=no ro=- commits=0 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=35 time=74s result=PASS
+LOAD STARTED round=2 seed=68db3ce25f84070d kill_after_ms=29857
+check p0: pass k=439 lo=436 hi=439 ops=439
+check p1: pass k=664 lo=649 hi=664 ops=664
+check p2: pass k=481 lo=464 hi=481 ops=481
+check p3: pass k=404 lo=404 hi=405 ops=405
+refs-check: pass d=28 s=28 inflight=- refs=14 weak=0
+round 2/5 seed=68db3ce25f84070d kill_after_ms=29857 ops=439,664,481,405 fsynced=436,649,464,404 matched=439,664,481,404 refs=28/28 live=no ro=ok commits=1 gcs=0 remount_s=1 scrub=clean stats=ok gc=ok store_mib=108 time=79s result=PASS
+LOAD STARTED round=3 seed=c51a0c04d1f3f72a kill_after_ms=20675
+check p0: pass k=591 lo=588 hi=591 ops=591
+check p1: pass k=481 lo=476 hi=481 ops=481
+check p2: pass k=630 lo=629 hi=630 ops=630
+check p3: pass k=329 lo=328 hi=329 ops=329
+refs-check: pass d=19 s=20 inflight=create refs=17 weak=0
+round 3/5 seed=c51a0c04d1f3f72a kill_after_ms=20675 ops=591,481,630,329 fsynced=588,476,629,328 matched=591,481,630,329 refs=19/20 live=no ro=ok commits=0 gcs=0 remount_s=1 scrub=clean stats=ok gc=ok store_mib=155 time=70s result=PASS
+LOAD STARTED round=4 seed=37d9f1a3d0031482 kill_after_ms=26505
+check p0: pass k=631 lo=628 hi=631 ops=631
+check p1: pass k=429 lo=428 hi=429 ops=429
+check p2: pass k=566 lo=562 hi=566 ops=566
+check p3: pass k=573 lo=572 hi=573 ops=573
+refs-check: pass d=23 s=23 inflight=- refs=17 weak=0
+round 4/5 seed=37d9f1a3d0031482 kill_after_ms=26505 ops=631,429,566,573 fsynced=628,428,562,572 matched=631,429,566,573 refs=23/23 live=no ro=ok commits=0 gcs=0 remount_s=1 scrub=clean stats=ok gc=ok store_mib=225 time=77s result=PASS
+LOAD STARTED round=5 seed=5e08d0d3452f353f kill_after_ms=24782
+check p0: pass k=377 lo=359 hi=377 ops=377
+check p1: pass k=554 lo=554 hi=554 ops=554
+check p2: pass k=444 lo=438 hi=444 ops=444
+check p3: pass k=638 lo=634 hi=638 ops=638
+refs-check: pass d=24 s=25 inflight=commit refs=15 weak=0
+round 5/5 seed=5e08d0d3452f353f kill_after_ms=24782 ops=377,554,444,638 fsynced=359,554,438,634 matched=377,554,444,638 refs=24/25 live=no ro=ok commits=0 gcs=0 remount_s=0 scrub=clean stats=ok gc=ok store_mib=240 time=74s result=PASS
+stats: SliceFS Store Statistics
+stats: ========================
+stats: Logical bytes    : 76.51 MiB (80225599 bytes)
+stats: Unique content   : 76.51 MiB (80225599 bytes) (each distinct file content once)
+stats: CAS bytes        : 449.09 MiB (470908809 bytes) (packs/, apparent size)
+stats: CAS on disk      : 333.73 MiB (349937664 bytes) (packs/, allocated blocks)
+stats: Host disk used   : 334.83 MiB (351096832 bytes) (whole store, allocated blocks)
+stats: File dedup ratio : 1.00x (logical / unique content; whole-file duplicates)
+stats: Overall ratio    : 0.17x (logical / CAS bytes; block dedup and format cost included)
+stats: Content sharing  : 99 unique, 0 shared by 2, 0 shared by 3+
+stats: Mounted          : no
+stats: Store format     : 9
+stats: Chunk profile    : 4/8/32 KiB
+stats: Feature flags    : incompat refs (needs SliceFS v2.5; known here)
+stats: Access           : read-write
+RESULT crash-stop: PASS rounds=5 time=374s

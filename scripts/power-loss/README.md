@@ -12,8 +12,8 @@ The store is on [LazyFS](https://github.com/dsrhaslab/lazyfs) (release
 that keeps written data in its own cache until `fsync`. Its `clear-cache`
 command drops all data that is not synced, as a power loss does.
 
-A small store is made first: a snapshot root and a current root, a value
-shared by two files and by both roots, about 0.6 MB in total. A clean
+A small store is made first: one current root and a value shared by two
+files, about 0.6 MB in total. A clean
 rehash under the shim `plshim.c` counts the sync-type calls of the run
 (`fsync`, `fdatasync`, `rename`, `renameat`, `renameat2`). With N calls
 there are N + 1 crash points: just before each call, and after the end.
@@ -26,14 +26,13 @@ For each point the script:
    the kill does not fire is a failure.
 3. Sends `lazyfs::clear-cache` (the power loss), then unmounts and mounts
    LazyFS again.
-4. Checks the store: `slicefs scrub` is clean, and the roots are the old
-   roots or the new roots of a clean run. The snapshot root and the count of
-   live objects of the old hash (from `rehash --dry-run`) decide. A mix is
-   a failure.
+4. Checks the store: `slicefs scrub` is clean, and the root is the old
+   root or the new root of a clean run. The count of live objects of the
+   old hash (from `rehash --dry-run`) decides. A mix is a failure.
 5. Mounts a copy of the store with slicefs and compares the current tree
-   and snapshot 1 byte for byte with the source files.
+   byte for byte with the source files.
 6. Runs rehash again with no fault. It must exit 0. Then: scrub is clean,
-   the roots are the new roots, no live object has the old hash, the GC
+   the root is the new root, no live object has the old hash, the GC
    keeps the same object count as a clean run, `FORMAT` records the target
    hash, and no `rehash-tmp` or segment temp file is left. The files are
    compared again.

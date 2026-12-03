@@ -11,7 +11,7 @@ use std::path::Path;
 
 use slicefs_cli::header::{self, FORMAT_FILE};
 use slicefs_cli::mount::{start, StartArgs};
-use slicefs_cli::{content, gc, rehash, scrub, seed, snapshot, stats};
+use slicefs_cli::{content, gc, rehash, scrub, seed, stats};
 use tempfile::TempDir;
 
 const INCOMPAT: &str = "incompat test-new-feature r-test\n";
@@ -73,8 +73,6 @@ fn write_commands(dir: &Path) -> Vec<(&'static str, Outcome)> {
     let io = |r: std::io::Result<content::Content>| r.map(drop).map_err(|e| e.to_string());
     vec![
         ("gc", gc::gc_report(store, false).map(drop).map_err(|e| e.to_string())),
-        ("snapshot create", s(snapshot::run_snapshot_create(store, None))),
-        ("snapshot switch", s(snapshot::run_snapshot_switch(store, "1"))),
         ("seed", s(seed::run_seed(store, src, None))),
         ("rehash", s(rehash::run_rehash(store, "blake3-256", false))),
         ("content::open", io(content::open(store))),
@@ -88,13 +86,14 @@ fn read_commands(dir: &Path) -> Vec<(&'static str, Outcome)> {
     vec![
         ("stats", s(stats::run_stats(store, false))),
         ("scrub", s(scrub::run_scrub(store, false))),
-        ("snapshot list", s(snapshot::run_snapshot_list(store))),
         ("content::open_read_only", content::open_read_only(store).map(drop).map_err(|e| e.to_string())),
     ]
 }
 
 fn mount(store: &Path, args: &StartArgs) -> Outcome {
-    start(store, args, None).map(|s| s.stop()).map_err(|e| e.to_string())
+    start(store, args, None).map(|s| {
+        s.stop();
+    }).map_err(|e| e.to_string())
 }
 
 /// Assert that each result is an error whose text has every part of `parts`.
@@ -151,17 +150,15 @@ fn ro_compat_flag_allows_read_commands() {
     assert_eq!(tree(&store), before, "the store tree does not change");
 }
 
-/// [Ro options]: a ro_compat mount refuses `--hash` and `--auto-snapshot`.
+/// [Ro options]: a ro_compat mount refuses `--hash`.
 #[test]
-fn ro_compat_mount_refuses_hash_and_auto_snapshot() {
+fn ro_compat_mount_refuses_hash() {
     let dir = seeded();
     let store = dir.path().join("store");
     append_line(&store, RO);
     let before = tree(&store);
     let hash = StartArgs { hash: Some("blake3-256".to_string()), ..Default::default() };
     assert_refused(&[("mount --hash", mount(&store, &hash))], &["--hash", "test-ro-feature"]);
-    let auto = StartArgs { auto_snapshot: true, ..Default::default() };
-    assert_refused(&[("mount --auto-snapshot", mount(&store, &auto))], &["--auto-snapshot", "test-ro-feature"]);
     assert_eq!(tree(&store), before, "the store tree does not change");
 }
 
@@ -195,13 +192,124 @@ fn a_format_6_store_is_refused() {
     assert_refused(&results, &["older SliceFS (store format 6, no feature flags)"]);
 }
 
+/// [Number]: a format-7 store (made by release v2.3.0) is refused by every
+/// command, with the message that names the upgrade page; no file changes
+/// and no lock file is left.
+#[test]
+fn a_format_7_store_is_refused() {
+    let dir = seeded();
+    let store = dir.path().join("store");
+    let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
+    let (_, rest) = text.split_once('\n').unwrap();
+    std::fs::write(store.join(FORMAT_FILE), format!("slicefs-store 7 (store header with feature flags)\n{rest}")).unwrap();
+    let before = tree(&store);
+    let mut all = write_commands(dir.path());
+    all.extend(read_commands(dir.path()));
+    all.push(("mount", mount(&store, &StartArgs::default())));
+    assert_refused(&all, &["store format 7, flat metadata maps", "docs/user/upgrade.md"]);
+    assert_eq!(tree(&store), before, "the store tree does not change");
+}
+
+/// REG-03, D9: a format-8 store (no commits, no refs) is refused by every
+/// command with a text that names its format; no file changes and no lock
+/// file is left. A format 9 header with no node line or no refs flag is
+/// refused too.
+#[test]
+fn a_format_8_store_is_refused() {
+    let dir = seeded();
+    let store = dir.path().join("store");
+    let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
+    let hash_line = text.lines().find(|l| l.starts_with("hash ")).unwrap();
+    std::fs::write(store.join(FORMAT_FILE), format!("slicefs-store 8 (store header with feature flags, prolly metadata maps)\n{hash_line}\n")).unwrap();
+    let before = tree(&store);
+    let mut all = write_commands(dir.path());
+    all.extend(read_commands(dir.path()));
+    all.push(("mount", mount(&store, &StartArgs::default())));
+    assert_refused(&all, &["store format 8"]);
+    assert_eq!(tree(&store), before, "the store tree does not change");
+
+    // A format 9 header without its node line, and one without the flag.
+    for drop_prefix in ["node ", "incompat refs"] {
+        let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with(drop_prefix)).collect();
+        std::fs::write(store.join(FORMAT_FILE), kept.join("\n") + "\n").unwrap();
+        let results = [("mount", mount(&store, &StartArgs::default())), ("stats", stats::run_stats(&store, false).map_err(|e| e.to_string()))];
+        assert_refused(&results, &["FORMAT line"]);
+    }
+}
+
+/// [IN-02]: a format 8 store whose root record fields are flat maps (a
+/// store of an interim build) is refused by the writable mount, the
+/// read-only mount and `start` with M19, which names the store; no file of
+/// the store changes and no lock file is left.
+#[test]
+fn an_interim_flat_map_store_is_refused_with_m19() {
+    use metadata::commit::{write_commit, Commit};
+    use metadata::segment::{scan_store, write_switch_segment, RootState};
+    use metadata::store_io::{put_value, NodeWriter};
+    use metadata::wal::WalConfig;
+    use slicefs_cli::mount::{load_store, load_store_read_only};
+
+    let dir = seeded();
+    let store = dir.path().join("store");
+    {
+        // A 197-byte root record whose five map fields are plain values,
+        // logged as the last root.
+        let (meta, io, _locks) = load_store(&store, WalConfig::PerOp, None).unwrap();
+        let cs = std::sync::Arc::clone(io.lock().unwrap().store());
+        let mut root = Vec::new();
+        root.extend_from_slice(&1u64.to_le_bytes());
+        root.extend_from_slice(&3u64.to_le_bytes());
+        for i in 0..5 {
+            root.extend_from_slice(&put_value(&cs, format!("flat map {i}").as_bytes()).unwrap().0);
+        }
+        root.extend_from_slice(&5u64.to_le_bytes());
+        root.extend_from_slice(&2u64.to_le_bytes());
+        assert_eq!(root.len(), 197);
+        let key = put_value(&cs, &root).unwrap();
+        // A commit object whose tree is the planted root, durable before the
+        // switch segment that names it as the head.
+        let commit = Commit { tree: key, parents: vec![], time: 0, node: [0; 16], message: None };
+        let mut w = NodeWriter::new(std::sync::Arc::clone(&cs));
+        let commit_key = write_commit(&mut w, &commit);
+        w.result().unwrap();
+        cs.sync().unwrap();
+        meta.shutdown_wal().unwrap();
+        drop(meta);
+        let segs = store.join("segments");
+        let state = scan_store(&segs).unwrap();
+        let owner = state.head.expect("a seeded head").owner;
+        let planted = RootState { owner, commit: commit_key, root: key, registry: state.registry.encode_checkpoint() };
+        write_switch_segment(&segs, &planted).unwrap();
+    }
+    assert!(!store.join("mount.lock").exists());
+    let before = tree(&store);
+    let m19 = header::msg_interim_flat_maps(&store);
+    assert!(m19.contains(&store.display().to_string()), "{m19}");
+
+    let flag = header::Flag {
+        class: header::Class::RoCompat,
+        name: "test-ro-feature".to_string(),
+        release: "r-test".to_string(),
+    };
+    let results = [
+        ("load_store", load_store(&store, WalConfig::PerOp, None).map(drop).map_err(|e| e.to_string())),
+        ("load_store_read_only", load_store_read_only(&store, &flag).map(drop).map_err(|e| e.to_string())),
+        ("mount", mount(&store, &StartArgs::default())),
+    ];
+    for (name, r) in &results {
+        assert_eq!(r.as_ref().err(), Some(&m19), "{name}");
+    }
+    assert_eq!(tree(&store), before, "the store tree does not change");
+}
+
 /// [Durable first]: seed into a new directory writes the header of a new
-/// store (format 7, the default hash, no flag line).
+/// store (format 9, a random node ID and the refs flag, the default hash).
 #[test]
 fn seed_writes_the_header_first() {
     let dir = seeded();
     let text = std::fs::read_to_string(dir.path().join("store").join(FORMAT_FILE)).unwrap();
-    assert_eq!(text, header::marker(chunk_store::DEFAULT_HASHER));
+    let node = header::parse(&dir.path().join("store"), &text).unwrap().node().expect("a node line");
+    assert_eq!(text, header::marker(chunk_store::DEFAULT_HASHER, node));
 }
 
 /// [Empty store reads]: stats of an empty store with no header writes
@@ -214,8 +322,7 @@ fn an_empty_store_read_writes_nothing() {
     assert!(!dir.path().join(FORMAT_FILE).exists(), "no header is written");
 }
 
-/// A command that writes an existing store (gc, snapshot create and
-/// switch, rehash) refuses a path with no store and makes nothing there.
+/// A command that writes an existing store (gc, rehash) refuses a path with no store and makes nothing there.
 #[test]
 fn a_write_command_on_no_store_makes_nothing() {
     let dir = TempDir::new().unwrap();
@@ -225,8 +332,6 @@ fn a_write_command_on_no_store_makes_nothing() {
         let s = |r: Result<(), Box<dyn std::error::Error>>| r.map_err(|e| e.to_string());
         let results = [
             ("gc", gc::gc_report(store, false).map(drop).map_err(|e| e.to_string())),
-            ("snapshot create", s(snapshot::run_snapshot_create(store, None))),
-            ("snapshot switch", s(snapshot::run_snapshot_switch(store, "1"))),
             ("rehash", s(rehash::run_rehash(store, "blake3-256", false))),
         ];
         assert_refused(&results, &["failed to load segments: store not found at"]);

@@ -1,9 +1,13 @@
 //! The store header: the text file `<store>/FORMAT`.
 //!
-//! The first line names the store format (`slicefs-store 7 ...`). Each
-//! later line is one item: the store setting `hash <name>` (the write
+//! The first line names the store format (`slicefs-store 9 ...`). Each
+//! later line is one item: the store setting `node <hex>` (the random ID of
+//! the store, 16 bytes, with the incompat flag `refs`), the store setting
+//! `hash <name>` (the write
 //! hash), the store setting `chunks <min> <avg> <max>` (the chunk profile,
-//! with the ro_compat flag `chunk-profile`), or a feature flag `<class> <name> <release>`, where the class is
+//! with the ro_compat flag `chunk-profile`), the store setting
+//! `boundary-salt <hex>` (the key of the boundary hash of the metadata
+//! trees, with the ro_compat flag `boundary-salt`), or a feature flag `<class> <name> <release>`, where the class is
 //! `compat`, `ro_compat` or `incompat` and the release is the lowest SliceFS
 //! release that knows the flag (shown in messages, never compared).
 //!
@@ -21,9 +25,9 @@ use chunk_store::{ChunkProfile, ObjectHasher, DEFAULT_HASHER};
 /// The header file in the store root.
 pub const FORMAT_FILE: &str = "FORMAT";
 /// The store format number that this build reads and writes.
-pub const FORMAT_NUMBER: u32 = 7;
+pub const FORMAT_NUMBER: u32 = 9;
 /// The first line that this build writes.
-pub const FORMAT: &str = "slicefs-store 7 (store header with feature flags)\n";
+pub const FORMAT: &str = "slicefs-store 9 (store header with feature flags, commits and refs)\n";
 /// The largest header that [`read`] accepts, in bytes.
 pub const MAX_HEADER: usize = 64 * 1024;
 /// The ro_compat flag of a store with a non-default chunk profile (the
@@ -40,10 +44,25 @@ pub const HASH_SHA256_FLAG: &str = "hash-sha256";
 /// The release word of the `hash-sha256` flag, as
 /// [`CHUNK_PROFILE_RELEASE`]. Tests use this constant, never its text.
 pub const HASH_SHA256_RELEASE: &str = "v2.3";
+/// The ro_compat flag of a store with a boundary salt (the line
+/// `boundary-salt <hex>`): a build that does not know the flag can read the
+/// metadata trees (reading does not use the salt), but must not write them,
+/// because it would cut them with another rule.
+pub const BOUNDARY_SALT_FLAG: &str = "boundary-salt";
+/// The release word of the `boundary-salt` flag: the first release that
+/// writes it. Tests use this constant, never its text.
+pub const BOUNDARY_SALT_RELEASE: &str = "v2.4";
+/// The incompat flag of a store with a ref registry (the line `node <hex>`
+/// goes with it): a build that does not know refs would not see them, and
+/// its GC would free what they keep alive, so it must not open the store.
+pub const REFS_FLAG: &str = "refs";
+/// The release word of the `refs` flag: the first release that writes it.
+/// Tests use this constant, never its text.
+pub const REFS_RELEASE: &str = "v2.5";
 /// The feature flags that this build knows (Phase 22: `chunk-profile`;
-/// Phase 23: `hash-sha256`). Add a name here with the rule of
-/// docs/design/store-format.md.
-pub const KNOWN_FLAGS: &[&str] = &[CHUNK_PROFILE_FLAG, HASH_SHA256_FLAG];
+/// Phase 23: `hash-sha256`; Phase 25: `boundary-salt`; Phase 31: `refs`). Add
+/// a name here with the rule of docs/design/store-format.md.
+pub const KNOWN_FLAGS: &[&str] = &[CHUNK_PROFILE_FLAG, HASH_SHA256_FLAG, BOUNDARY_SALT_FLAG, REFS_FLAG];
 
 /// The flag that a store needs before it holds objects of `hasher`
 /// (`None`: no flag). The one place that says which hash needs a flag.
@@ -55,20 +74,27 @@ pub fn hash_flag(hasher: &dyn ObjectHasher) -> Option<Flag> {
     })
 }
 
-/// The header of a new store whose new objects use `hasher` (the default
-/// chunk profile).
-pub fn marker(hasher: &dyn ObjectHasher) -> String {
-    marker_with(hasher, ChunkProfile::DEFAULT)
+/// The header of a new store with the node ID `node`, whose new objects use
+/// `hasher` (the default chunk profile).
+pub fn marker(hasher: &dyn ObjectHasher, node: [u8; 16]) -> String {
+    marker_with(hasher, ChunkProfile::DEFAULT, node)
 }
 
-/// The header of a new store with the write hash `hasher` and the chunk
-/// profile `profile`. A non-default profile adds the line `chunks <min>
-/// <avg> <max>` (bytes) and its ro_compat flag; the default profile adds
-/// nothing, so the header of a default store stays as in format 7. A hash
-/// that needs a flag ([`hash_flag`]: SHA-256) gets its flag line right
-/// after the hash line.
-pub fn marker_with(hasher: &dyn ObjectHasher, profile: ChunkProfile) -> String {
-    let mut s = format!("{FORMAT}hash {}\n", hasher.name());
+/// The header of a new store with the node ID `node`, the write hash
+/// `hasher` and the chunk profile `profile`. The first line is followed by
+/// the line `node <hex>` and the incompat flag `refs`. A non-default profile
+/// adds the line `chunks <min> <avg> <max>` (bytes) and its ro_compat flag;
+/// the default profile adds nothing. A hash that needs a flag
+/// ([`hash_flag`]: SHA-256) gets its flag line right after the hash line.
+pub fn marker_with(hasher: &dyn ObjectHasher, profile: ChunkProfile, node: [u8; 16]) -> String {
+    marker_with_salt(hasher, profile, None, node)
+}
+
+/// [`marker_with`] and, for `Some(salt)`, the line `boundary-salt <hex>`
+/// and its ro_compat flag after the chunks lines. `None` adds nothing: the
+/// default store has no salt.
+pub fn marker_with_salt(hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, node: [u8; 16]) -> String {
+    let mut s = format!("{FORMAT}node {}\nincompat {REFS_FLAG} {REFS_RELEASE}\nhash {}\n", node_hex(&node), hasher.name());
     if let Some(f) = hash_flag(hasher) {
         s.push_str(&format!("{} {} {}\n", f.class.word(), f.name, f.release));
     }
@@ -76,7 +102,67 @@ pub fn marker_with(hasher: &dyn ObjectHasher, profile: ChunkProfile) -> String {
         s.push_str(&format!("chunks {} {} {}\n", profile.min(), profile.avg(), profile.max()));
         s.push_str(&format!("ro_compat {CHUNK_PROFILE_FLAG} {CHUNK_PROFILE_RELEASE}\n"));
     }
+    if let Some(salt) = salt {
+        s.push_str(&format!("boundary-salt {}\n", salt_hex(&salt)));
+        s.push_str(&format!("ro_compat {BOUNDARY_SALT_FLAG} {BOUNDARY_SALT_RELEASE}\n"));
+    }
     s
+}
+
+/// The 64 lowercase hex digits of a boundary salt.
+pub fn salt_hex(salt: &[u8; 32]) -> String {
+    use std::fmt::Write;
+    salt.iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// The salt of a word of exactly 64 characters, each in `0-9` or `a-f`
+/// (`None` for anything else: uppercase, another length, other characters).
+pub fn parse_salt_hex(word: &str) -> Option<[u8; 32]> {
+    let b = word.as_bytes();
+    if b.len() != 64 {
+        return None;
+    }
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = digit(b[2 * i])? << 4 | digit(b[2 * i + 1])?;
+    }
+    Some(out)
+}
+
+/// The 32 lowercase hex digits of a node ID.
+pub fn node_hex(node: &[u8; 16]) -> String {
+    use std::fmt::Write;
+    node.iter().fold(String::with_capacity(32), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+/// The node ID of a word of exactly 32 characters, each in `0-9` or `a-f`
+/// (`None` for anything else).
+pub fn parse_node_hex(word: &str) -> Option<[u8; 16]> {
+    let b = word.as_bytes();
+    if b.len() != 32 {
+        return None;
+    }
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 16];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = digit(b[2 * i])? << 4 | digit(b[2 * i + 1])?;
+    }
+    Some(out)
 }
 
 /// The class of a feature flag: what a build that does not know the flag
@@ -129,12 +215,20 @@ pub struct Flag {
 /// One line of the header after the first line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Line {
+    /// `node <32 lowercase hex>`: the random ID of the store; every commit
+    /// object carries it (a setting; it always comes with the incompat flag
+    /// `refs`).
+    Node([u8; 16]),
     /// `hash <name>`: the write hash of the store (a setting, not a flag).
     Hash(String),
     /// `chunks <min> <avg> <max>`: the FastCDC profile of the store, in
     /// bytes (a setting; it always comes with the ro_compat flag
     /// `chunk-profile`).
     Chunks(ChunkProfile),
+    /// `boundary-salt <64 lowercase hex>`: the key of the boundary hash of
+    /// the metadata trees (a setting; it always comes with the ro_compat
+    /// flag `boundary-salt`).
+    BoundarySalt([u8; 32]),
     /// `<class> <name> <release>`.
     Flag(Flag),
     /// A line of a kind that this build does not know, as it is.
@@ -151,6 +245,14 @@ pub struct Header {
 }
 
 impl Header {
+    /// The node ID of the store (`None`: no `node` line).
+    pub fn node(&self) -> Option<[u8; 16]> {
+        self.lines.iter().find_map(|l| match l {
+            Line::Node(n) => Some(*n),
+            _ => None,
+        })
+    }
+
     /// The name of the write hash (`None`: no hash line).
     pub fn hash(&self) -> Option<&str> {
         self.lines.iter().find_map(|l| match l {
@@ -163,6 +265,14 @@ impl Header {
     pub fn chunk_profile(&self) -> Option<ChunkProfile> {
         self.lines.iter().find_map(|l| match l {
             Line::Chunks(p) => Some(*p),
+            _ => None,
+        })
+    }
+
+    /// The boundary salt (`None`: no `boundary-salt` line, no salt).
+    pub fn boundary_salt(&self) -> Option<[u8; 32]> {
+        self.lines.iter().find_map(|l| match l {
+            Line::BoundarySalt(s) => Some(*s),
             _ => None,
         })
     }
@@ -181,8 +291,10 @@ impl Header {
         let mut s = format!("{}\n", self.first);
         for l in &self.lines {
             match l {
+                Line::Node(n) => s.push_str(&format!("node {}\n", node_hex(n))),
                 Line::Hash(name) => s.push_str(&format!("hash {name}\n")),
                 Line::Chunks(p) => s.push_str(&format!("chunks {} {} {}\n", p.min(), p.avg(), p.max())),
+                Line::BoundarySalt(salt) => s.push_str(&format!("boundary-salt {}\n", salt_hex(salt))),
                 Line::Flag(f) => s.push_str(&format!("{} {} {}\n", f.class.word(), f.name, f.release)),
                 Line::Other(text) => s.push_str(&format!("{text}\n")),
             }
@@ -241,6 +353,18 @@ fn msg_older(store: &Path, what: &str) -> String {
     format!("{store} was made by an older SliceFS ({what}). The store format changed without a migration: copy the files out with the older version, then into a new store")
 }
 
+fn msg_flat_maps(store: &Path) -> String {
+    let store = store.display();
+    format!("{store} was made by SliceFS v2.3.0 (store format 7, flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.")
+}
+
+/// The refusal of a store of an interim build: a format 8 header, but the
+/// root record fields are flat maps, not prolly trees (M19).
+pub fn msg_interim_flat_maps(store: &Path) -> String {
+    let store = store.display();
+    format!("{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.")
+}
+
 fn msg_newer(store: &Path, n: u32) -> String {
     let (store, known) = (store.display(), FORMAT_NUMBER);
     format!("{store} was made by a newer SliceFS (store format {n}). This SliceFS reads store format {known} only.")
@@ -275,12 +399,6 @@ pub fn msg_ro_hash(store: &Path, flag: &Flag) -> String {
     format!("{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so --hash cannot change its write hash.")
 }
 
-/// `--auto-snapshot` on a ro_compat mount.
-pub fn msg_ro_auto_snapshot(store: &Path, flag: &Flag) -> String {
-    let (store, name, release) = (store.display(), &flag.name, &flag.release);
-    format!("{store} can only be mounted read-only (feature {name} needs SliceFS {release} or later to write), so --auto-snapshot cannot make a snapshot at unmount.")
-}
-
 /// A ro_compat mount of a store whose write log has `n` records to replay.
 pub fn msg_log_pending(store: &Path, n: usize, flag: &Flag) -> String {
     let (store, name, release) = (store.display(), &flag.name, &flag.release);
@@ -297,6 +415,14 @@ pub fn msg_lock_present(store: &Path, flag: &Flag) -> String {
 pub fn msg_profile_differs(store: &Path, have: ChunkProfile, want: ChunkProfile) -> String {
     let store = store.display();
     format!("{store} has the chunk profile {have}; --chunk-profile {want} is another profile. The chunk profile of a store is fixed when the store is made.")
+}
+
+/// `--boundary-salt want` on a store that has no salt (`has_salt` false) or
+/// another salt.
+pub fn msg_salt_differs(store: &Path, has_salt: bool, want: &str) -> String {
+    let store = store.display();
+    let have = if has_salt { "a boundary salt" } else { "no boundary salt" };
+    format!("{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.")
 }
 
 fn msg_bad_line(store: &Path, k: usize, reason: &str, line: &str) -> String {
@@ -351,7 +477,9 @@ pub fn read(store: &Path) -> std::io::Result<Option<String>> {
 /// read-only and keeps the `chunks` line as a line of its feature). A
 /// `hash sha256` line needs the flag [`HASH_SHA256_FLAG`], and that flag is
 /// incompat; the flag with no `hash sha256` line is valid (the store can
-/// still hold SHA-256 objects after the write hash went back).
+/// still hold SHA-256 objects after the write hash went back). The `node
+/// <32 lowercase hex>` line (at most one) and the flag [`REFS_FLAG`] come
+/// together, the flag is incompat, and a format 9 header has both.
 pub fn parse(store: &Path, text: &str) -> std::io::Result<Header> {
     let mut pieces: Vec<&str> = text.split('\n').collect();
     if text.ends_with('\n') {
@@ -361,12 +489,16 @@ pub fn parse(store: &Path, text: &str) -> std::io::Result<Header> {
     let format = first_line_number(first.as_bytes()).ok_or_else(|| refuse(msg_unknown_format(store, first)))?;
     match format {
         n if n < FORMAT_NUMBER => {
-            let what = match n {
-                0..=4 => "metadata in vt0/",
-                5 => "224-bit object IDs",
-                _ => "store format 6, no feature flags",
-            };
-            return Err(refuse(msg_older(store, what)));
+            // A new format number needs a new arm here, so the next bump
+            // cannot fall into the format 7 arm silently.
+            const _: () = assert!(FORMAT_NUMBER == 9);
+            return Err(refuse(match n {
+                0..=4 => msg_older(store, "metadata in vt0/"),
+                5 => msg_older(store, "224-bit object IDs"),
+                6 => msg_older(store, "store format 6, no feature flags"),
+                7 => msg_flat_maps(store),
+                _ => msg_older(store, "store format 8, no commits or refs"),
+            }));
         }
         n if n > FORMAT_NUMBER => return Err(refuse(msg_newer(store, n))),
         _ => {}
@@ -382,11 +514,25 @@ pub fn parse(store: &Path, text: &str) -> std::io::Result<Header> {
                 }
                 Line::Hash(words[1].to_string())
             }
+            ("node", _) => {
+                if lines.iter().any(|l| matches!(l, Line::Node(_))) {
+                    return Err(bad("two node lines"));
+                }
+                let node = if words.len() == 2 { parse_node_hex(words[1]) } else { None };
+                Line::Node(node.ok_or_else(|| bad("bad node line"))?)
+            }
             ("chunks", _) => {
                 if lines.iter().any(|l| matches!(l, Line::Chunks(_))) {
                     return Err(bad("two chunks lines"));
                 }
                 Line::Chunks(parse_chunks(&words).ok_or_else(|| bad("bad chunks line"))?)
+            }
+            ("boundary-salt", _) => {
+                if lines.iter().any(|l| matches!(l, Line::BoundarySalt(_))) {
+                    return Err(bad("two boundary-salt lines"));
+                }
+                let salt = if words.len() == 2 { parse_salt_hex(words[1]) } else { None };
+                Line::BoundarySalt(salt.ok_or_else(|| bad("bad boundary-salt line"))?)
             }
             (_, Some(class)) => {
                 if words.len() != 3 || !valid_name_bytes(words[1].as_bytes()) || !valid_release_bytes(words[2].as_bytes()) {
@@ -413,6 +559,32 @@ pub fn parse(store: &Path, text: &str) -> std::io::Result<Header> {
         (Some(_), Some(j)) if !matches!(&lines[j], Line::Flag(f) if f.class == Class::RoCompat) => {
             return Err(bad_at(j, "the feature chunk-profile must be ro_compat"));
         }
+        _ => {}
+    }
+    // The `boundary-salt` line and flag come as a pair too, and the flag is
+    // ro_compat.
+    let salt_at = lines.iter().position(|l| matches!(l, Line::BoundarySalt(_)));
+    let flag_at = lines.iter().position(|l| matches!(l, Line::Flag(f) if f.name == BOUNDARY_SALT_FLAG));
+    match (salt_at, flag_at) {
+        (Some(j), None) => return Err(bad_at(j, "boundary-salt line with no boundary-salt flag")),
+        (None, Some(j)) => return Err(bad_at(j, "boundary-salt flag with no boundary-salt line")),
+        (Some(_), Some(j)) if !matches!(&lines[j], Line::Flag(f) if f.class == Class::RoCompat) => {
+            return Err(bad_at(j, "the feature boundary-salt must be ro_compat"));
+        }
+        _ => {}
+    }
+    // The `node` line and the `refs` flag come as a pair, and the flag is
+    // incompat. A format 9 header has both: this build has no format 9 store
+    // without refs.
+    let node_at = lines.iter().position(|l| matches!(l, Line::Node(_)));
+    let flag_at = lines.iter().position(|l| matches!(l, Line::Flag(f) if f.name == REFS_FLAG));
+    match (node_at, flag_at) {
+        (Some(j), None) => return Err(bad_at(j, "node line with no refs flag")),
+        (None, Some(j)) => return Err(bad_at(j, "refs flag with no node line")),
+        (Some(_), Some(j)) if !matches!(&lines[j], Line::Flag(f) if f.class == Class::Incompat) => {
+            return Err(bad_at(j, "the feature refs must be incompat"));
+        }
+        (None, None) => return Err(refuse(msg_bad_line(store, 1, "a format 9 header needs a node line", first))),
         _ => {}
     }
     // A `hash sha256` line needs the `hash-sha256` flag, and the flag is
@@ -517,17 +689,18 @@ pub fn decide(store: &Path, header: &Header, want: Want) -> std::io::Result<Acce
 /// access is read and write (`header: None`; a mount needs `segments/`, and
 /// `load_store` refuses a store with no committed state).
 pub fn check(store: &Path, want: Want) -> std::io::Result<Opened> {
-    check_with(store, want, DEFAULT_HASHER, ChunkProfile::DEFAULT)
+    check_with(store, want, DEFAULT_HASHER, ChunkProfile::DEFAULT, None)
 }
 
 /// [`check`], where a new store gets the header of `hasher` (`--hash`) and
-/// `profile` (`--chunk-profile`).
-pub fn check_with(store: &Path, want: Want, hasher: &dyn ObjectHasher, profile: ChunkProfile) -> std::io::Result<Opened> {
+/// `profile` (`--chunk-profile`) and `salt` (`--boundary-salt`). The salt
+/// is used only for the header of a new store.
+pub fn check_with(store: &Path, want: Want, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>) -> std::io::Result<Opened> {
     let text = match read(store)? {
         Some(text) => text,
         None if has_data(store)? => return Err(refuse(msg_no_header(store))),
         None if want == Want::Write => {
-            match create_with(store, hasher, profile) {
+            match create_with(store, hasher, profile, salt) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
@@ -564,32 +737,47 @@ fn has_data(store: &Path) -> std::io::Result<bool> {
 /// mount holds it shared for its life (it writes nothing to the store, so
 /// it makes no `mount.lock`); a writable mount holds it exclusive for its
 /// life (taken before `mount.lock`, released after it); a command that
-/// needs no live mount (offline gc, snapshot create, snapshot switch)
+/// needs no live mount (offline gc, seed, rehash)
 /// holds it exclusive while it runs.
 /// The lock is on the directory and not on FORMAT, because a header
 /// rewrite replaces the FORMAT file. A file system with no `flock` gives no
 /// lock (the commands run as before).
 #[derive(Debug)]
 pub struct StoreLock {
-    _dir: Option<std::fs::File>,
+    _dir: Option<Flock>,
+}
+
+/// An open file for a `flock`. The drop unlocks the file before it closes
+/// it. A `flock` belongs to the open file handle, and a child process that
+/// another thread of this process starts gets a copy of each open handle.
+/// The child keeps that copy until its exec ends (on a busy host a spawn
+/// was seen to take 2 s). A close alone leaves the lock to that copy, so the
+/// next take of the lock fails with "in use". The unlock frees the lock at
+/// once, also while a copy of the handle lives. An unlock of a handle that
+/// holds no lock does nothing, so a failed take or a probe drops it safely.
+#[derive(Debug)]
+pub(crate) struct Flock(pub(crate) std::fs::File);
+
+impl Drop for Flock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// Take the store lock of `store`, shared or exclusive, without blocking.
 /// `Ok(None)` when another holder keeps it for more than `LOCK_RETRY`.
 ///
-/// The short retry is for a false "held": the lock belongs to the open
-/// directory handle, and a child process that another thread of this process
-/// starts at that moment holds a copy of the handle for a short time (seen on
-/// macOS: about 5% of immediate re-locks with 4 threads that spawn). A real
-/// holder, such as a live mount, keeps it, and the caller is refused after
-/// the retry.
+/// A real holder, such as a live mount, keeps the lock, and the caller is
+/// refused after the short retry. Each holder of this process releases its
+/// lock with an unlock ([`Flock`]), so a copy of a handle in a child process
+/// does not give a false "held".
 fn try_store_lock(store: &Path, shared: bool) -> std::io::Result<Option<StoreLock>> {
     const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
     const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);
-    let dir = std::fs::File::open(store)?;
+    let dir = Flock(std::fs::File::open(store)?);
     let start = std::time::Instant::now();
     loop {
-        let r = if shared { dir.try_lock_shared() } else { dir.try_lock() };
+        let r = if shared { dir.0.try_lock_shared() } else { dir.0.try_lock() };
         match r {
             Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < LOCK_RETRY => std::thread::sleep(LOCK_POLL),
             r => return lock_result(dir, r),
@@ -597,7 +785,7 @@ fn try_store_lock(store: &Path, shared: bool) -> std::io::Result<Option<StoreLoc
     }
 }
 
-fn lock_result(dir: std::fs::File, r: Result<(), std::fs::TryLockError>) -> std::io::Result<Option<StoreLock>> {
+fn lock_result(dir: Flock, r: Result<(), std::fs::TryLockError>) -> std::io::Result<Option<StoreLock>> {
     match r {
         Ok(()) => Ok(Some(StoreLock { _dir: Some(dir) })),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -607,11 +795,11 @@ fn lock_result(dir: std::fs::File, r: Result<(), std::fs::TryLockError>) -> std:
 }
 
 /// The shared store lock of a read-only mount. Refused while a writable
-/// mount or a command that writes (offline gc, snapshot create or switch)
+/// mount or a command that writes (offline gc, seed or rehash)
 /// holds it.
 pub fn lock_read_mount(store: &Path) -> std::io::Result<StoreLock> {
     try_store_lock(store, true)?.ok_or_else(|| {
-        refuse(format!("{} is in use: it is mounted to write, or a command that writes it (gc, seed, rehash, snapshot create or snapshot switch) runs now. Mount it when that mount or command ends.", store.display()))
+        refuse(format!("{} is in use: it is mounted to write, or a command that writes it (gc, seed or rehash) runs now. Mount it when that mount or command ends.", store.display()))
     })
 }
 
@@ -619,8 +807,15 @@ pub fn lock_read_mount(store: &Path) -> std::io::Result<StoreLock> {
 /// Refused while a mount (or another such command) holds it.
 pub fn lock_offline(store: &Path) -> std::io::Result<StoreLock> {
     try_store_lock(store, false)?.ok_or_else(|| {
-        refuse(format!("{} is in use: it is mounted, or another command (gc, seed, rehash, snapshot create or snapshot switch) runs now. Unmount it or let that command end first.", store.display()))
+        refuse(format!("{} is in use: it is mounted, or another command (gc, seed or rehash) runs now. Unmount it or let that command end first.", store.display()))
     })
+}
+
+/// The exclusive store lock of a root or pin command (`ctl::mode`), with
+/// the retry of [`lock_offline`]. `Ok(None)` when another holder keeps it:
+/// the caller then decides by the server lock of a mount, not by a text.
+pub(crate) fn try_lock_offline(store: &Path) -> std::io::Result<Option<StoreLock>> {
+    try_store_lock(store, false)
 }
 
 /// The exclusive store lock of a writable mount, held for the life of the
@@ -629,7 +824,7 @@ pub fn lock_offline(store: &Path) -> std::io::Result<StoreLock> {
 /// not touched.
 pub fn lock_write_mount(store: &Path) -> std::io::Result<StoreLock> {
     try_store_lock(store, false)?.ok_or_else(|| {
-        refuse(format!("{} is in use: it is mounted, or a command (gc, seed, rehash, snapshot create or snapshot switch) runs now. Unmount it or let that command end first.", store.display()))
+        refuse(format!("{} is in use: it is mounted, or a command (gc, seed or rehash) runs now. Unmount it or let that command end first.", store.display()))
     })
 }
 
@@ -643,24 +838,25 @@ pub fn store_lock_held(store: &Path) -> bool {
 
 /// Make the header of a new store: the first step of a new store, before
 /// `packs/` or `segments/` exist. Makes the store directory if needed and
-/// writes [`marker`]`(DEFAULT_HASHER)` durably. Refuses (`AlreadyExists`)
+/// writes [`marker`]`(DEFAULT_HASHER, node)` durably, with a new random node ID. Refuses (`AlreadyExists`)
 /// when FORMAT exists; the file stays as it is. Safe for parallel creates:
 /// the header is written to a temp file of its own, synced, and installed
 /// with a hard link, which never replaces a FORMAT that another create
 /// installed first. Tests that build a store with `StoreIo::open` or
 /// `ChunkStore::open` call it first.
 pub fn create(store: &Path) -> std::io::Result<()> {
-    create_with(store, DEFAULT_HASHER, ChunkProfile::DEFAULT)
+    create_with(store, DEFAULT_HASHER, ChunkProfile::DEFAULT, None)
 }
 
-/// [`create`] with the header [`marker_with`]`(hasher, profile)`.
-fn create_with(store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile) -> std::io::Result<()> {
+/// [`create`] with the header [`marker_with_salt`]`(hasher, profile, salt, node)`.
+fn create_with(store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>) -> std::io::Result<()> {
     std::fs::create_dir_all(store)?;
     let format = store.join(FORMAT_FILE);
     if format.exists() {
         return Err(already_exists(store));
     }
-    let tmp = write_tmp(store, &marker_with(hasher, profile))?;
+    let node = crate::content::random_bytes::<16>()?;
+    let tmp = write_tmp(store, &marker_with_salt(hasher, profile, salt, node))?;
     let linked = match std::fs::hard_link(&tmp, &format) {
         // A file system with no hard links: the rename of before (it can
         // replace a header that a parallel create wrote at the same time).
@@ -721,8 +917,32 @@ fn write_tmp(store: &Path, text: &str) -> std::io::Result<std::path::PathBuf> {
 mod tests {
     use super::*;
 
+    /// A copy of the handle of the store lock, as a child process that
+    /// another thread starts holds until its exec ends, does not keep the
+    /// lock after the drop: the next take works at once.
+    #[test]
+    fn a_copy_of_the_handle_does_not_keep_the_store_lock() {
+        let d = tempfile::TempDir::new().unwrap();
+        let lock = lock_offline(d.path()).unwrap();
+        let copy = lock._dir.as_ref().unwrap().0.try_clone().unwrap();
+        drop(lock);
+        let t = std::time::Instant::now();
+        lock_offline(d.path()).expect("the lock is free after the drop");
+        assert!(t.elapsed() < std::time::Duration::from_millis(100), "no retry: {:?}", t.elapsed());
+        drop(copy);
+    }
+
     /// A store path for the parse and decide tests (no file is read).
     const STORE: &str = "store";
+    /// The node of the test headers, and the lines that every format 9
+    /// header has after its first line.
+    const NODE: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    const NODE_HEX: &str = "000102030405060708090a0b0c0d0e0f";
+    const NODES: &str = "node 000102030405060708090a0b0c0d0e0f\nincompat refs v2.5\n";
+    /// The first line and [`NODES`]: the start of every test header (so
+    /// the line numbers in the messages are 2 more than the line of a
+    /// setting in the text after it).
+    const FORMAT: &str = "slicefs-store 9 (store header with feature flags, commits and refs)\nnode 000102030405060708090a0b0c0d0e0f\nincompat refs v2.5\n";
     const HASH: &str = "hash blake3-256\n";
     const RO: &str = "ro_compat test-ro-feature r-test\n";
     const COMPAT: &str = "compat test-compat-feature r-test\n";
@@ -735,8 +955,9 @@ mod tests {
     }
 
     /// A child process that another thread starts holds a copy of the lock's
-    /// directory handle for a moment, so an immediate re-lock can see a false
-    /// "held". The short retry in `try_store_lock` must hide it.
+    /// directory handle for a moment. The unlock at the drop ([`Flock`])
+    /// frees the lock also while that copy lives, so an immediate re-lock is
+    /// never refused.
     #[test]
     fn a_relock_is_not_refused_while_another_thread_spawns_processes() {
         let d = tempfile::tempdir().unwrap();
@@ -779,30 +1000,35 @@ mod tests {
             for t in threads {
                 assert_eq!(t.join().unwrap(), Ok(Access::ReadWrite));
             }
-            assert_eq!(read(&store).unwrap(), Some(marker(DEFAULT_HASHER)));
+            let text = read(&store).unwrap().unwrap();
+            assert_eq!(text, marker(DEFAULT_HASHER, parse(&store, &text).unwrap().node().unwrap()));
             let names: Vec<_> = std::fs::read_dir(&store).unwrap().map(|e| e.unwrap().file_name()).collect();
             assert_eq!(names, [FORMAT_FILE], "only FORMAT is in the store");
         }
     }
 
-    /// FMT-01, [Durable first]: a new store gets the format-7 header; `create`
-    /// makes the header only, and never writes over a header.
+    /// FMT-01, [Durable first]: a new store gets the format-9 header with a
+    /// random node ID; `create` makes the header only, and never writes over a
+    /// header.
     #[test]
     fn a_new_store_gets_a_header() {
         let d = tempfile::tempdir().unwrap();
         let store = d.path().join("store");
         crate::content::open(&store).unwrap();
         let text = read(&store).unwrap().expect("FORMAT exists");
-        assert_eq!(text, marker(DEFAULT_HASHER));
-        assert_eq!(text, format!("slicefs-store 7 (store header with feature flags)\n{HASH}"));
         let h = parse(&store, &text).unwrap();
-        assert_eq!((h.format, h.flags().count(), h.hash()), (7, 0, Some("blake3-256")));
+        let node = h.node().expect("a node line");
+        assert_eq!(text, marker(DEFAULT_HASHER, node));
+        assert_eq!(text, format!("slicefs-store 9 (store header with feature flags, commits and refs)\nnode {}\nincompat {REFS_FLAG} {REFS_RELEASE}\n{HASH}", node_hex(&node)));
+        assert_eq!((h.format, h.flags().count(), h.hash()), (9, 1, Some("blake3-256")));
 
         let other = d.path().join("other");
         create(&other).unwrap();
-        assert_eq!(read(&other).unwrap(), Some(marker(DEFAULT_HASHER)));
+        let other_text = read(&other).unwrap().unwrap();
+        assert_eq!(other_text, marker(DEFAULT_HASHER, parse(&other, &other_text).unwrap().node().unwrap()));
+        assert_ne!(other_text, text, "each store gets its own node ID");
         assert!(!other.join("packs").exists() && !other.join("segments").exists(), "create makes no packs/ and no segments/");
-        let kept = format!("{}{COMPAT}", marker(DEFAULT_HASHER));
+        let kept = format!("{other_text}{COMPAT}");
         std::fs::write(other.join(FORMAT_FILE), &kept).unwrap();
         let err = create(&other).expect_err("a second create is refused");
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
@@ -813,14 +1039,14 @@ mod tests {
     /// is not compared.
     #[test]
     fn the_number_is_parsed_not_the_line() {
-        let h = parse(Path::new(STORE), &format!("slicefs-store 7 other free text\n{HASH}")).unwrap();
-        assert_eq!(h.format, 7);
+        let h = parse(Path::new(STORE), &format!("slicefs-store 9 other free text\n{NODES}{HASH}")).unwrap();
+        assert_eq!(h.format, 9);
         assert_eq!(decide(Path::new(STORE), &h, Want::Write).unwrap(), Access::ReadWrite);
-        assert_eq!(parse(Path::new(STORE), "slicefs-store 7\n").unwrap().format, 7);
+        assert_eq!(parse(Path::new(STORE), &format!("slicefs-store 9\n{NODES}")).unwrap().format, 9);
         let err = parse(Path::new(STORE), &format!("slicefs-store x\n{HASH}")).expect_err("x").to_string();
         assert!(err.contains("unknown store format") && err.contains("slicefs-store x"), "{err}");
-        let err = parse(Path::new(STORE), &format!("slicefs-store 8 (x)\n{HASH}")).expect_err("8").to_string();
-        assert!(err.contains("newer SliceFS (store format 8)"), "{err}");
+        let err = parse(Path::new(STORE), &format!("slicefs-store 10 (x)\n{HASH}")).expect_err("10").to_string();
+        assert!(err.contains("newer SliceFS (store format 10)") && err.contains("reads store format 9 only"), "{err}");
     }
 
     /// [Flags]: an unknown ro_compat flag gives read-only access; a write is
@@ -862,7 +1088,7 @@ mod tests {
     fn an_unknown_line_needs_an_unknown_flag() {
         let line = "chunk-profile 16 64 256";
         let err = decide_text(&format!("{FORMAT}{line}\n"), Want::Read).expect_err("refused").to_string();
-        assert!(err.contains("FORMAT line 2: unknown setting") && err.contains(line), "{err}");
+        assert!(err.contains("FORMAT line 4: unknown setting") && err.contains(line), "{err}");
         let text = format!("{FORMAT}{line}\n{COMPAT}");
         assert_eq!(decide_text(&text, Want::Write).unwrap(), Access::ReadWrite);
         assert_eq!(parse(Path::new(STORE), &text).unwrap().to_text(), text, "the line stays in its place");
@@ -873,7 +1099,7 @@ mod tests {
     #[test]
     fn a_flag_line_has_three_words() {
         let err = parse(Path::new(STORE), &format!("{FORMAT}{HASH}ro_compat test-ro-feature\n")).expect_err("refused").to_string();
-        assert!(err.contains("line 3: bad feature flag line"), "{err}");
+        assert!(err.contains("line 5: bad feature flag line"), "{err}");
     }
 
     /// [New store]: data (an entry in `packs/` or `segments/`) and no header
@@ -899,10 +1125,12 @@ mod tests {
             assert!(!d.path().join(FORMAT_FILE).exists(), "{want:?} writes nothing");
         }
         assert!(check(d.path(), Want::Write).unwrap().header.is_some());
-        assert_eq!(read(d.path()).unwrap(), Some(marker(DEFAULT_HASHER)));
+        let text = read(d.path()).unwrap().unwrap();
+        assert_eq!(text, marker(DEFAULT_HASHER, parse(d.path(), &text).unwrap().node().unwrap()));
     }
 
-    /// [Number]: a format below 7 gets the older-SliceFS text, above 7 the
+    /// [Number]: a format below 7 gets the older-SliceFS text, 7 the flat-maps
+    /// text, 8 the older-SliceFS text with its format number, above 9 the
     /// newer-SliceFS text, another first line `unknown store format`. The
     /// lines after another number are not read.
     #[test]
@@ -911,7 +1139,9 @@ mod tests {
             ("slicefs-store 4 (file content in packs)", "older SliceFS (metadata in vt0/)"),
             ("slicefs-store 5 (metadata and file content in packs)", "older SliceFS (224-bit object IDs)"),
             ("slicefs-store 6 (metadata and file content in packs, tagged object IDs)", "older SliceFS (store format 6, no feature flags)"),
-            ("slicefs-store 8 (x)", "newer SliceFS (store format 8)"),
+            ("slicefs-store 7 (store header with feature flags)", "store format 7, flat metadata maps"),
+            ("slicefs-store 8 (store header with feature flags, prolly metadata maps)", "older SliceFS (store format 8, no commits or refs)"),
+            ("slicefs-store 10 (x)", "newer SliceFS (store format 10)"),
             ("slicefs-store", "unknown store format"),
             ("slicefs-store +7", "unknown store format"),
             ("hello", "unknown store format"),
@@ -920,6 +1150,8 @@ mod tests {
             let err = parse(Path::new(STORE), &format!("{first}\nany other layout\n")).expect_err(first).to_string();
             assert!(err.contains(want), "{first}: {err}");
         }
+        let err = parse(Path::new(STORE), "slicefs-store 7 (store header with feature flags)\n").expect_err("7").to_string();
+        assert!(err.contains("docs/user/upgrade.md") && !err.contains("store format 6"), "{err}");
     }
 
     /// [Flags]: a name is 1 to 64 of `a-z`, `0-9`, `-` (a letter or digit at
@@ -930,11 +1162,11 @@ mod tests {
         let long = "a".repeat(65);
         for name in ["Test-x", "-a", "a-", "a--b", "a_b", long.as_str()] {
             let err = flag(name, "r-test").expect_err(name).to_string();
-            assert!(err.contains("line 3: bad feature flag line"), "{name}: {err}");
+            assert!(err.contains("line 5: bad feature flag line"), "{name}: {err}");
         }
         for release in ["r".repeat(33), "r\u{1}t".to_string()] {
             let err = flag("test-x", &release).expect_err("release").to_string();
-            assert!(err.contains("line 3: bad feature flag line"), "{release:?}: {err}");
+            assert!(err.contains("line 5: bad feature flag line"), "{release:?}: {err}");
         }
         assert!(flag(&"a".repeat(64), &"r".repeat(32)).is_ok());
         assert!(flag("test-x2", "r-test").is_ok());
@@ -946,7 +1178,7 @@ mod tests {
         for class in ["compat", "ro_compat"] {
             let text = format!("{FORMAT}compat test-x r-test\n{class} test-x r-test\n");
             let err = parse(Path::new(STORE), &text).expect_err(class).to_string();
-            assert!(err.contains("line 3: the feature test-x is listed twice"), "{class}: {err}");
+            assert!(err.contains("line 5: the feature test-x is listed twice"), "{class}: {err}");
         }
     }
 
@@ -954,7 +1186,7 @@ mod tests {
     #[test]
     fn one_hash_line_at_most() {
         let err = parse(Path::new(STORE), &format!("{FORMAT}{HASH}{HASH}")).expect_err("refused").to_string();
-        assert!(err.contains("line 3: two hash lines"), "{err}");
+        assert!(err.contains("line 5: two hash lines"), "{err}");
     }
 
     /// The `chunk-profile` flag line of this build.
@@ -969,11 +1201,11 @@ mod tests {
         let chunks = "chunks 16384 65536 262144\n";
         let ro = profile_flag("ro_compat");
         let cases = [
-            (format!("{FORMAT}{HASH}{chunks}"), "line 3: chunks line with no chunk-profile flag"),
-            (format!("{FORMAT}{HASH}{ro}"), "line 3: chunk-profile flag with no chunks line"),
-            (format!("{FORMAT}{HASH}{chunks}{}", profile_flag("compat")), "line 4: the feature chunk-profile must be ro_compat"),
-            (format!("{FORMAT}{HASH}{}{chunks}", profile_flag("incompat")), "line 3: the feature chunk-profile must be ro_compat"),
-            (format!("{FORMAT}{HASH}{chunks}{ro}{chunks}"), "line 5: two chunks lines"),
+            (format!("{FORMAT}{HASH}{chunks}"), "line 5: chunks line with no chunk-profile flag"),
+            (format!("{FORMAT}{HASH}{ro}"), "line 5: chunk-profile flag with no chunks line"),
+            (format!("{FORMAT}{HASH}{chunks}{}", profile_flag("compat")), "line 6: the feature chunk-profile must be ro_compat"),
+            (format!("{FORMAT}{HASH}{}{chunks}", profile_flag("incompat")), "line 5: the feature chunk-profile must be ro_compat"),
+            (format!("{FORMAT}{HASH}{chunks}{ro}{chunks}"), "line 7: two chunks lines"),
         ];
         for (text, want) in cases {
             let err = parse(Path::new(STORE), &text).expect_err(want).to_string();
@@ -991,20 +1223,20 @@ mod tests {
     #[test]
     fn hash_sha256_needs_the_incompat_flag() {
         let err = parse(Path::new(STORE), &format!("{FORMAT}hash sha256\n")).expect_err("refused").to_string();
-        assert!(err.contains("line 2: hash sha256 with no hash-sha256 flag"), "{err}");
+        assert!(err.contains("line 4: hash sha256 with no hash-sha256 flag"), "{err}");
     }
 
     /// D-11: the `hash-sha256` flag is incompat (M9 at the flag line).
     #[test]
     fn the_hash_sha256_flag_must_be_incompat() {
-        for (class, k) in [("ro_compat", 3), ("compat", 3)] {
+        for (class, k) in [("ro_compat", 5), ("compat", 5)] {
             let text = format!("{FORMAT}hash sha256\n{}", sha256_flag(class));
             let err = parse(Path::new(STORE), &text).expect_err(class).to_string();
             assert!(err.contains(&format!("line {k}: the feature hash-sha256 must be incompat")), "{class}: {err}");
         }
         let text = format!("{FORMAT}{}{HASH}", sha256_flag("compat"));
         let err = parse(Path::new(STORE), &text).expect_err("compat flag, no sha256 line").to_string();
-        assert!(err.contains("line 2: the feature hash-sha256 must be incompat"), "{err}");
+        assert!(err.contains("line 4: the feature hash-sha256 must be incompat"), "{err}");
     }
 
     /// D-11: the flag with no `hash sha256` line is valid (the store may
@@ -1023,10 +1255,10 @@ mod tests {
     #[test]
     fn marker_of_sha256_has_the_flag() {
         let sha = chunk_store::hasher_by_name("sha256").unwrap();
-        assert_eq!(marker(sha), format!("{FORMAT}hash sha256\n{}", sha256_flag("incompat")));
-        assert_eq!(marker(DEFAULT_HASHER), format!("{FORMAT}{HASH}"));
-        let h = parse(Path::new(STORE), &marker(sha)).unwrap();
-        assert_eq!(h.flags().cloned().collect::<Vec<_>>(), [hash_flag(sha).unwrap()]);
+        assert_eq!(marker(sha, NODE), format!("{FORMAT}hash sha256\n{}", sha256_flag("incompat")));
+        assert_eq!(marker(DEFAULT_HASHER, NODE), format!("{FORMAT}{HASH}"));
+        let h = parse(Path::new(STORE), &marker(sha, NODE)).unwrap();
+        assert_eq!(h.flags().cloned().collect::<Vec<_>>(), [Flag { class: Class::Incompat, name: REFS_FLAG.to_string(), release: REFS_RELEASE.to_string() }, hash_flag(sha).unwrap()]);
     }
 
     /// [Chunks line]: a `chunks` line has three sizes in decimal digits
@@ -1047,7 +1279,7 @@ mod tests {
             "chunks 16384 65536 99999999999",
         ] {
             let err = parse(Path::new(STORE), &format!("{FORMAT}{HASH}{line}\n{ro}")).expect_err(line).to_string();
-            assert!(err.contains("line 3: bad chunks line"), "{line}: {err}");
+            assert!(err.contains("line 5: bad chunks line"), "{line}: {err}");
         }
     }
 
@@ -1068,19 +1300,182 @@ mod tests {
         assert_eq!(h.chunk_profile(), Some(ChunkProfile::DEFAULT));
     }
 
+    const SALT: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    /// The `boundary-salt` flag line of this build, of the class `class`.
+    fn salt_flag(class: &str) -> String {
+        format!("{class} {BOUNDARY_SALT_FLAG} {BOUNDARY_SALT_RELEASE}\n")
+    }
+
+    /// D-10: a salt line is two words, the second 64 lowercase hex digits;
+    /// anything else is M9 `bad boundary-salt line`, a second line is M9
+    /// `two boundary-salt lines`.
+    #[test]
+    fn boundary_salt_line_errors() {
+        let ro = salt_flag("ro_compat");
+        let short = &SALT[..63];
+        let long = format!("{SALT}0");
+        let upper = SALT.to_uppercase();
+        let non_hex = format!("g{}", &SALT[1..]);
+        let lines = [
+            "boundary-salt".to_string(),
+            "boundary-salt ".to_string(),
+            format!("boundary-salt {short}"),
+            format!("boundary-salt {long}"),
+            format!("boundary-salt {upper}"),
+            format!("boundary-salt {non_hex}"),
+            format!("boundary-salt {SALT} {SALT}"),
+            format!("boundary-salt {SALT} x"),
+        ];
+        for line in lines {
+            let err = parse(Path::new(STORE), &format!("{FORMAT}{HASH}{line}\n{ro}")).expect_err(&line).to_string();
+            assert!(err.contains("line 5: bad boundary-salt line"), "{line:?}: {err}");
+        }
+        let two = format!("{FORMAT}{HASH}boundary-salt {SALT}\n{ro}boundary-salt {SALT}\n");
+        let err = parse(Path::new(STORE), &two).expect_err("two lines").to_string();
+        assert!(err.contains("line 7: two boundary-salt lines"), "{err}");
+    }
+
+    /// D-10: the salt line and the `boundary-salt` flag come together or
+    /// not at all, and the flag is ro_compat (M9 with the line number); a
+    /// valid pair parses, opens read and write and writes back as it is.
+    #[test]
+    fn boundary_salt_pairing() {
+        let line = format!("boundary-salt {SALT}\n");
+        let cases = [
+            (format!("{FORMAT}{HASH}{line}"), "line 5: boundary-salt line with no boundary-salt flag"),
+            (format!("{FORMAT}{HASH}{}", salt_flag("ro_compat")), "line 5: boundary-salt flag with no boundary-salt line"),
+            (format!("{FORMAT}{HASH}{}", salt_flag("compat")), "line 5: boundary-salt flag with no boundary-salt line"),
+            (format!("{FORMAT}{HASH}{line}{}", salt_flag("compat")), "line 6: the feature boundary-salt must be ro_compat"),
+            (format!("{FORMAT}{HASH}{}{line}", salt_flag("incompat")), "line 5: the feature boundary-salt must be ro_compat"),
+        ];
+        for (text, want) in cases {
+            let err = parse(Path::new(STORE), &text).expect_err(want).to_string();
+            assert!(err.contains(want), "{text:?}: {err}");
+        }
+        let ro = salt_flag("ro_compat");
+        for text in [format!("{FORMAT}{HASH}{line}{ro}"), format!("{FORMAT}{HASH}{ro}{line}")] {
+            let h = parse(Path::new(STORE), &text).unwrap();
+            assert_eq!(h.boundary_salt().map(|s| salt_hex(&s)).as_deref(), Some(SALT));
+            for want in ALL {
+                assert_eq!(decide(Path::new(STORE), &h, want).unwrap(), Access::ReadWrite, "{want:?}");
+            }
+            assert_eq!(h.to_text(), text);
+        }
+        let none = parse(Path::new(STORE), &format!("{FORMAT}{HASH}")).unwrap();
+        assert_eq!(none.boundary_salt(), None);
+    }
+
+    /// D-10: `marker_with_salt` writes the salt line and its flag after the
+    /// chunks lines, and the default marker has neither.
+    #[test]
+    fn marker_with_salt_has_the_line_and_the_flag() {
+        let salt = parse_salt_hex(SALT).unwrap();
+        assert_eq!(salt_hex(&salt), SALT);
+        assert_eq!(marker_with_salt(DEFAULT_HASHER, ChunkProfile::DEFAULT, None, NODE), marker(DEFAULT_HASHER, NODE));
+        assert_eq!(
+            marker_with_salt(DEFAULT_HASHER, ChunkProfile::DEFAULT, Some(salt), NODE),
+            format!("{FORMAT}{HASH}boundary-salt {SALT}\n{}", salt_flag("ro_compat"))
+        );
+        let p = ChunkProfile::new(16384, 65536, 262144).unwrap();
+        let text = marker_with_salt(DEFAULT_HASHER, p, Some(salt), NODE);
+        let h = parse(Path::new(STORE), &text).unwrap();
+        assert_eq!((h.chunk_profile(), h.boundary_salt()), (Some(p), Some(salt)));
+        assert_eq!(h.to_text(), text);
+    }
+
+    const FIRST: &str = "slicefs-store 9 (x)\n";
+    const NODE_LINE: &str = "node 000102030405060708090a0b0c0d0e0f\n";
+
+    /// The `refs` flag line of this build, of the class `class`.
+    fn refs_flag(class: &str) -> String {
+        format!("{class} {REFS_FLAG} {REFS_RELEASE}\n")
+    }
+
+    /// REG-03: the node line and the incompat `refs` flag come together, and
+    /// a format 9 header has both (M9 with the line number).
+    #[test]
+    fn the_node_line_and_the_refs_flag_come_together() {
+        let cases = [
+            (format!("{FIRST}{HASH}"), "line 1: a format 9 header needs a node line"),
+            (format!("{FIRST}{NODE_LINE}{HASH}"), "line 2: node line with no refs flag"),
+            (format!("{FIRST}{}{HASH}", refs_flag("incompat")), "line 2: refs flag with no node line"),
+            (format!("{FIRST}{NODE_LINE}{}", refs_flag("ro_compat")), "line 3: the feature refs must be incompat"),
+            (format!("{FIRST}{NODE_LINE}{}", refs_flag("compat")), "line 3: the feature refs must be incompat"),
+            (format!("{FIRST}{NODE_LINE}{NODE_LINE}{}", refs_flag("incompat")), "line 3: two node lines"),
+        ];
+        for (text, want) in cases {
+            let err = parse(Path::new(STORE), &text).expect_err(want).to_string();
+            assert!(err.contains(want), "{text:?}: {err}");
+        }
+        let ok = format!("{FIRST}{NODE_LINE}{}{HASH}", refs_flag("incompat"));
+        let h = parse(Path::new(STORE), &ok).unwrap();
+        assert_eq!(h.node(), Some(NODE));
+        assert_eq!(h.to_text(), ok);
+        for want in ALL {
+            assert_eq!(decide(Path::new(STORE), &h, want).unwrap(), Access::ReadWrite, "{want:?}");
+        }
+    }
+
+    /// REG-03, T-31-17: a node line is two words, the second 32 lowercase hex
+    /// digits; anything else is M9 `bad node line`.
+    #[test]
+    fn a_bad_node_line_is_refused() {
+        let flag = refs_flag("incompat");
+        let lines = [
+            "node".to_string(),
+            "node ".to_string(),
+            format!("node {}", &NODE_HEX[..31]),
+            format!("node {NODE_HEX}0"),
+            format!("node {}", NODE_HEX.to_uppercase()),
+            format!("node g{}", &NODE_HEX[1..]),
+            format!("node {NODE_HEX} {NODE_HEX}"),
+            format!("node {NODE_HEX} x"),
+        ];
+        for line in lines {
+            let err = parse(Path::new(STORE), &format!("{FIRST}{line}\n{flag}{HASH}")).expect_err(&line).to_string();
+            assert!(err.contains("line 2: bad node line"), "{line:?}: {err}");
+        }
+        assert_eq!(parse_node_hex(NODE_HEX), Some(NODE));
+        assert_eq!(node_hex(&NODE), NODE_HEX);
+    }
+
+    /// REG-03: an older build (one that does not know `refs`) refuses the
+    /// store by the incompat flag, whatever the number says.
+    #[test]
+    fn an_unknown_refs_flag_is_refused_by_the_decision() {
+        let text = format!("{FORMAT}{HASH}{INCOMPAT}");
+        let err = decide_text(&text, Want::Read).expect_err("refused").to_string();
+        assert!(err.contains("test-new-feature") && err.contains("cannot open"), "{err}");
+        assert!(KNOWN_FLAGS.contains(&REFS_FLAG));
+    }
+
+    /// D-10, D-11: a rewrite of the header by a `--hash` change keeps the
+    /// salt line and its flag in their order.
+    #[test]
+    fn a_rewrite_keeps_the_boundary_salt_line() {
+        let d = tempfile::tempdir().unwrap();
+        let (line, ro) = (format!("boundary-salt {SALT}\n"), salt_flag("ro_compat"));
+        let old = format!("{FORMAT}{HASH}{line}{ro}");
+        std::fs::write(d.path().join(FORMAT_FILE), &old).unwrap();
+        crate::content::check_write_with(d.path(), Some("test-keyed-blake3"), None).unwrap();
+        assert_eq!(read(d.path()).unwrap().unwrap(), old.replace(HASH, "hash test-keyed-blake3\n"));
+    }
+
     /// [Compat], [Parse order]: a rewrite by `select_hash` keeps every flag
     /// line and every unknown line in its order; only the hash line changes.
     #[test]
     fn compat_flags_and_unknown_lines_are_kept_on_rewrite() {
         let d = tempfile::tempdir().unwrap();
         let (line, new) = ("chunk-profile 16 64 256\n", "hash test-keyed-blake3\n");
+        let first = FORMAT.lines().next().unwrap();
         let old = format!("{FORMAT}{COMPAT}{line}{HASH}");
         std::fs::write(d.path().join(FORMAT_FILE), &old).unwrap();
         crate::content::select_hash(d.path(), Some("test-keyed-blake3")).unwrap();
         assert_eq!(read(d.path()).unwrap().unwrap(), old.replace(HASH, new));
         std::fs::write(d.path().join(FORMAT_FILE), format!("{FORMAT}{COMPAT}{line}")).unwrap();
         crate::content::select_hash(d.path(), Some("test-keyed-blake3")).unwrap();
-        assert_eq!(read(d.path()).unwrap().unwrap(), format!("{FORMAT}{new}{COMPAT}{line}"), "the hash line is line 2");
+        assert_eq!(read(d.path()).unwrap().unwrap(), format!("{first}\n{new}{NODES}{COMPAT}{line}"), "the hash line is line 2");
     }
 
     /// T-21.1-01: the read is bounded to 64 KiB, and the header is UTF-8 text.
@@ -1094,7 +1489,7 @@ mod tests {
         std::fs::write(d.path().join(FORMAT_FILE), format!("{max}x")).unwrap();
         let err = read(d.path()).expect_err("refused").to_string();
         assert!(err.contains("larger than 64 KiB"), "{err}");
-        std::fs::write(d.path().join(FORMAT_FILE), b"slicefs-store 7 \xff\xfe\n").unwrap();
+        std::fs::write(d.path().join(FORMAT_FILE), b"slicefs-store 8 \xff\xfe\n").unwrap();
         let err = read(d.path()).expect_err("not UTF-8");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
     }

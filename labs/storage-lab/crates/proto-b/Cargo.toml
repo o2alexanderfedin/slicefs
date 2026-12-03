@@ -1,0 +1,17 @@
+[package]
+name = "lab-proto-b"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+blake3 = "1"
+fastcdc = "3.2"
+lab-facade = { path = "../facade" }
+zstd = "0.13"
+
+[dev-dependencies]
+lab-conformance = { path = "../conformance" }
+lab-devices = { path = "../devices" }
+lab-s3-world = { path = "../s3-world" }
+lab-world = { path = "../world" }

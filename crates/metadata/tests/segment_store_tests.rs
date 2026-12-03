@@ -60,7 +60,7 @@ fn test_wal_logs_root_update_on_commit() {
     let reader = SegmentReader::open(&seg_path).unwrap();
     let entries: Vec<_> = reader.collect();
 
-    let has_root_update = entries.iter().any(|e| matches!(e, SegmentEntry::RootUpdate { .. }));
+    let has_root_update = entries.iter().any(|e| matches!(e, SegmentEntry::RootUpdate(_)));
     assert!(has_root_update, "segment must contain a RootUpdate after commit(); entries: {}", entries.len());
 }
 

@@ -58,6 +58,8 @@ struct State {
     /// Per kind: reads made (whole-file reads and `read_at` calls), and
     /// their bytes.
     reads: HashMap<Kind, (u64, u64)>,
+    /// The files that `read` or `read_part` read since the last reset.
+    files_read: std::collections::HashSet<(Kind, u64)>,
 }
 
 impl State {
@@ -240,6 +242,12 @@ impl MemIo {
         self.s.lock().fail_read_once_after = Some(skip);
     }
 
+    /// End `fail_read_once_after`: the good reads still to come before the
+    /// failure, or `None` if the read already failed (or none was set).
+    pub fn take_fail_read_once_after(&self) -> Option<u32> {
+        self.s.lock().fail_read_once_after.take()
+    }
+
     /// End `fail_reads_after`.
     pub fn clear_fail_reads_after(&self) {
         self.s.lock().fail_reads_after = None;
@@ -371,7 +379,17 @@ impl MemIo {
 
     /// Set `reads` and `bytes_read` of every kind to zero.
     pub fn reset_read_counters(&self) {
-        self.s.lock().reads.clear();
+        let mut s = self.s.lock();
+        s.reads.clear();
+        s.files_read.clear();
+    }
+
+    /// The numbers of the files of `kind` that a whole-file read or a
+    /// `read_part` read since the last reset, in order.
+    pub fn files_read(&self, kind: Kind) -> Vec<u64> {
+        let mut v: Vec<u64> = self.s.lock().files_read.iter().filter(|(k, _)| *k == kind).map(|&(_, n)| n).collect();
+        v.sort_unstable();
+        v
     }
 
     /// Pack handles that are open now (the file descriptors a real store
@@ -603,7 +621,26 @@ impl PackIo for MemIo {
         }
         let data = s.files.get(&(num, kind)).map(|f| f.lock().data.clone()).ok_or_else(not_found)?;
         s.count_read(kind, data.len());
+        s.files_read.insert((kind, num));
         Ok(data)
+    }
+
+    fn read_part(&self, num: u64, kind: Kind, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut s = self.s.lock();
+        if s.read_fails() {
+            return Err(eio());
+        }
+        let part = {
+            let f = s.files.get(&(num, kind)).ok_or_else(not_found)?.lock();
+            let start = usize::try_from(offset).ok().filter(|&o| o.checked_add(len).is_some_and(|e| e <= f.data.len()));
+            match start {
+                Some(o) => f.data[o..o + len].to_vec(),
+                None => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read past the end of the file")),
+            }
+        };
+        s.count_read(kind, len);
+        s.files_read.insert((kind, num));
+        Ok(part)
     }
 
     fn file_len(&self, num: u64, kind: Kind) -> io::Result<u64> {

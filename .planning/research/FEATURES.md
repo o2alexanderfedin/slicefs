@@ -1,293 +1,334 @@
 # Feature Research
 
-**Domain:** Deduplicating POSIX FUSE filesystem, milestone v2.2 "Concurrency & Store Evolution" (multithreaded request handling, store rehash, configurable CDC profiles, prolly-tree evaluation)
-**Researched:** 2026-11-20
-**Confidence:** HIGH for what exists in the repo and for the issue acceptance criteria. MEDIUM for how comparable systems behave (vendor docs, cross-checked against the repo's own research note). LOW where marked (forum posts, inference).
+**Domain:** Storage-backend abstraction for a content-addressed, append-only-pack dedup file system (SliceFS)
+**Milestone:** v2.5 "Storage backends"
+**Researched:** 2026-12-02
+**Overall confidence:** MEDIUM. AWS, R2, GCS, restic, kopia, libgit2, go-datastore, Perkeep and desync claims come from pages fetched this session (tag P). MinIO, Delta, SNIA claims are second-hand (tag S). Some claims were not fetched and are tagged U: do not build on them without a check. Claims about our code come from files read this session (tag C).
 
-This file replaces the v2.0 version. It covers only the new v2.2 work. Existing features (streaming writes, write log, on-disk chunk index, online GC, snapshots) are inputs, not scope.
+## Scope (read first)
 
----
+Two owner decisions shape this file.
 
-## What Already Exists (and Changes the Picture)
+1. **Implementation scope.** NVMe 2.0 is postponed only as an *implementation*. v2.5 builds **local FS, S3 and the in-memory fault mock**. The NVMe KV and Computational Storage *semantics* are modeled now, so the trait does not need a redesign later. `.planning/PROJECT.md` still names four backends and the NVMe simulator; it was not edited here and needs a fix when the milestone is set up.
+2. **The stock KV limits are information, not constraints.** The NVMe KV command set has a 16-byte key, an unordered List and no ranged Retrieve (section 1d). The owner's position: with computational storage SliceFS can run its **own store logic on the device**, so these limits do not bind the abstraction. What NVMe adds to the trait is therefore: (a) the trait must be implementable **device-side** (coarse, batchable operations; host-only things such as mmap, host locks and rename are not in the contract or are optional), and (b) an **optional compute/pushdown capability with a host fallback**. Key-size mapping and "no ordered list" are **not** table stakes.
 
-Reading the repo before the issues showed that some issue text is older than the code. These facts shape every section below.
+**Confidence seam note:** `classify-confidence` returned LOW for the WebFetch and WebSearch providers, also with `--verified`, because it scores package provenance. So the tiers below are per claim, by source class: P = primary page fetched, S = secondary page or search snippet, U = not fetched, C = our code.
 
-| Fact (source) | Effect on v2.2 |
-|---------------|----------------|
-| File manifests are already a content-cut tree. A leaf holds up to 4,096 `(ObjectId, length)` entries, a cut falls after an entry whose ID matches a 1-in-512 pattern, an index node holds `(node ID, byte length)`, and a read does a binary search on the lengths (`docs/design/chunk-store.md`, "File manifest"; `crates/chunk-store/src/file.rs`). | The file-manifest half of #19 is largely built. It is a prolly tree in all but name. #19 is left with the metadata maps. |
-| The metadata maps (inode, directory, manifest, xattr, refcount) are written whole at each commit, but through the chunk store. One changed file in 5,000 cost 12 KB on the next commit, against 1.36 MB for the first (`docs/design/chunk-store.md`, "Objects"; `tests/node_crash_tests.rs`). | Byte savings from a prolly map are already partly captured by chunk dedup. The benchmark must measure CPU time, serialization time and peak memory, not only bytes written. |
-| Object IDs are tagged (1-byte tag + 32-byte digest). The store records its write hash in the `FORMAT` marker (`hash <name>`). `--hash` on `mount` and `seed` changes it. Each object is verified with the hasher of its own tag (`crates/chunk-store/src/hash.rs`, `crates/slicefs-cli/src/content.rs`). | The seams for #62 exist. Mixed-hash stores already read, scrub and GC. |
-| A release build registers only `blake3-256`. The second hasher, `TestKeyedBlake3` (tag `0xf0`), exists only under `cfg(test)` or the `test-hasher` feature (`crates/chunk-store/src/hash.rs`, `crates/*/Cargo.toml`). | `rehash` cannot be run by a user, or tested end to end in a release build, until a second real hasher is registered. #62 puts that choice out of scope. This is a roadmap decision (see Open Questions). |
-| The manifest node cut `is_cut` reads the last 4 digest bytes of each entry ID (`docs/design/chunk-store.md`, "Object IDs and the hash"). | A rehash changes every ID, so it moves every cut. Manifest trees must be rebuilt from the new `(ID, length)` list. Copying the old node shape with new IDs gives a non-canonical tree. |
-| Directory-entry keys are always BLAKE3-256 of the name, not a content address (same section). | Rehash must leave directory-entry keys alone. |
-| `CHUNK_MIN/AVG/MAX` are `pub const` (4/8/32 KiB) in `crates/chunk-store/src/lib.rs`. `CHUNK_MAX` is also used in `file.rs` for the exact-zero shortcut (a 32 KiB zero run), for the `2 * CHUNK_MAX` carry buffer, and in splice. | #67 touches more than `chunk_ranges()`. Every use of `CHUNK_MAX` must read the store's profile. |
-| Splice guarantees that the output key equals the key of a full `FileWriter` write of the same bytes, "whatever the write history" (`docs/design/chunk-store.md`, "Splice (#98)"). | A chunk profile must be fixed for the life of a store. Mixed profiles in one store break this guarantee (see #67). |
-| The FUSE session runs one thread. The vendored fuser refuses `n_threads != 1` and `clone_fd` outside Linux (`docs/research/multithreaded-request-handling.md`). Write, settle, setattr and `keep_budget` take `OpenFileState` out of `open_files` while they work. | #21 is not only "add locks". It must remove the take-out pattern first. |
+## 1. Capability matrix
 
----
+### 1a. Write side
 
-## Feature Landscape
+| Capability | POSIX Linux (ext4/xfs) | POSIX macOS (APFS) | S3 (AWS general purpose) | S3 variants: MinIO / R2 / GCS | Memory (`MemIo`, C) | NVMe 2.0 KV, stock command set (info) |
+|---|---|---|---|---|---|---|
+| Create if absent (atomic) | `O_CREAT\|O_EXCL`; our `create`/`create_run` use `create_new` (C). `renameat2 RENAME_NOREPLACE` on ext4 (3.15) and xfs (4.0) [P S16] | same open flag (C); `RENAME_NOREPLACE` equivalent not checked (U) | `If-None-Match: *` on PutObject, CompleteMultipartUpload, CopyObject; 412 if present; 409 if a delete races [P S1] | R2: conditional PutObject, at most one concurrent `If-None-Match:*` wins [P S8]. GCS: `ifGenerationMatch=0` [P S9]. MinIO: lists If-Match and If-None-Match on PutObject [S S10] | `create` must not exist (C) | Store has a Store Option field (bits 15:11 reserved, so bits 10:8 are defined; one is compress). Status **Key Exists (89h) is returned by Store only**, and **KV Key Does Not Exist (87h) by Exist, Retrieve and Store** [P S11]: so Store has a create-only and an update-only mode. Exact bit positions were lost in text extraction: MEDIUM (inferred from the status table) |
+| Atomic replace | tmp file + fsync + `rename` + dir fsync: our `write_durable` (C). Rename replaces atomically, no moment with no target [P S16] | same, with `F_FULLFSYNC` (C) | Plain PUT replaces the whole object; a reader sees old or new, never a mix (object_store documents PUT as atomic) [P S31]. Consistent for readers [P S2] | R2/GCS/MinIO: same whole-object PUT (not separately verified) | `write_durable` swaps the whole file (C) | Store and Delete are atomic per key; a Retrieve after power loss returns all of the old or all of the new value, never a mix [P S11, S12]. A value of size 0 is legal: the key exists with no value [P S11] |
+| Compare-and-swap | None native. Single writer under `flock`, or rename-based. Our ref and root changes rely on one writer plus a synced log (C) | same | `If-Match: <ETag>` on PutObject, CompleteMultipartUpload, CopyObject; 412 on mismatch; 404 if the object was deleted meanwhile [P S1]. `If-Match` also on DeleteObject (general purpose and directory buckets) [P S6] | R2 supports If-Match on PutObject [P S8]. GCS: generation numbers, `ifGenerationMatch=<n>` also guard deletes [P S9]. MinIO: listed [S S10] | none; add as a mode | No version token or ETag. Only create-only and update-only Store. Reservation opcodes exist (Register, Report, Acquire, Release) [P S13]; how they could serve as a lock: not read (U) |
+| Append | `O_APPEND` or positional write at the end; our packs and segments use `write_at` (C) | same | **None** on general purpose buckets. Only S3 Express One Zone directory buckets: `x-amz-write-offset-bytes`, max 10,000 appends, 5 GB per append [P S4] | not found for R2/MinIO/GCS (U). GCS has compose (U) | `write_at` on a growing file (C) | none (whole value only; a program on the device could add it, section 1e) |
+| Random write inside an object | `pwrite` (C) | same | **None.** Whole object or multipart parts | none | `write_at` (C) | none |
+| Partial (ranged) read | `pread` (C) | same | `Range` GET. R2 documents it [P S8]; AWS page for it not fetched (U) but restic and kopia both rely on it [P S19, S20] | R2 yes [P S8] | `read_at` (C) | Retrieve returns the part of the value that fits the host buffer **from its start**; the completion carries the full value size [P S11]. No offset field was found (MEDIUM). Retrieve Option: one compress-related bit, bits 15:9 reserved [P S11] |
+| List with prefix and order | `read_dir`: no order, no prefix; we sort by hex name (C) | same | ListObjectsV2: prefix, `start-after`, lexicographic order, 1,000 keys per page [P S5]. **Directory buckets: no lexicographic order, no `start-after`, prefix must end in `/`** [P S5] | R2: prefix, delimiter, start-after, token supported; order not stated [P S8]. object_store says list order is not guaranteed [P S31] | list of numbers (C) | List from a start key. If that key exists it is returned first; if not, the first key returned is vendor-specific. Order unspecified but constant while no Store, Delete, Format or Sanitize happens. Count = min(keys on device, whole keys that fit the host buffer). **No cursor token**: continue by re-issuing List with the last key (inclusive, so one duplicate) [P S11] |
+| Delete | `unlink`; whole file only. Packs: `remove` (C) | same | DeleteObject; bulk DeleteObjects (R2 lists it [P S8]) | same | `remove` (C) | Delete is atomic per key. Delete of a missing key: aborts with KV Key Does Not Exist or completes as if deleted, set by a bit of the Key Value Configuration feature (20h) [P S11] |
+| Durable flush and what "acknowledged" means | `fsync` on file; `fsync` on the directory for a new name or rename (we do it: `sync_dir`) (C). Ack of `write` is not durable | `fsync` is not enough: `F_FULLFSYNC` (C). Our segment writer notes 10-20 ms per sync (C) | No barrier verb. The 2xx reply is the acknowledgement of a stored object. How many copies exist: **not fetched** (U) | R2/GCS/MinIO: not fetched (U). ZeroFS says a successful fsync means data is committed to the object store [P S28] | Models two byte sets: current and durable. `sync` makes dirty ranges durable; new names need `sync_dir`; `crash()` drops the rest. A failed sync marks bytes clean, as on Linux (C) | Flush is a KV opcode, defined by the Base spec [P S11, S13]. The KV spec text we extracted has no statement on volatile cache or durability of a Store completion: controller-defined, **unverified** (Base spec Volatile Write Cache, U) |
+| Rename | `rename` atomic; the base of our durable publish | same | **None on general purpose buckets** (copy + delete, not atomic; object_store's default `rename` does exactly that) [P S31]. Directory buckets have RenameObject, priced like PUT [P S7] | R2: CopyObject only [P S8] | not present as a verb (replace is `write_durable`) | none (no key rename) |
 
-### Table Stakes (Users Expect These)
+### 1b. Read side, size, cost, space
 
-Each group lists what a user or a reviewer expects once the feature is named, based on the issue acceptance criteria and on how comparable systems behave.
+| Capability | POSIX Linux | POSIX macOS | S3 (AWS) | S3 variants | Memory | NVMe 2.0 KV, stock command set (info) |
+|---|---|---|---|---|---|---|
+| Consistency | Local: read-after-write on one host. NFS rename can succeed after a failure reply [P S16] | same | **Strong** read-after-write for PUT, overwrite, DELETE, and strong LIST [P S2] | MinIO and GCS: not fetched (U). R2: conditional ops evaluate against committed state [P S8] | exact | Each command is independent: **no ordering between a Store and a Retrieve of the same key** unless the host waits for completion first [P S11]. List stable only while no writes |
+| Max object / value size | file system limit (not fetched); SliceFS cap is 1 TiB (EFBIG) (C: PROJECT.md) | same | 48.8 TiB via multipart; 10,000 parts; part 5 MiB to 5 GiB, last part any size [P S3] | R2 limit not stated on the page fetched [P S8] | RAM | Set per namespace format from a matrix of KV formats: Key Max Length (**at most 16**, longer aborts with Invalid Field), Value Max Length (4-byte field), Max Num Keys (0 = no max indicated) [P S11]. Value up to 4 GB, bounded by MDTS [P S12] |
+| Min efficient size | 4 KiB block (`PUNCH_BLOCK`) (C) | 4 KiB (C) | Each request costs money and time: aim for MiB-size objects. Standard-IA bills 128 KB minimum [P S7]. Multipart parts at least 5 MiB [P S3] | similar | none | Small values; each KV format reports a Relative Performance class measured with 4 KiB value reads at queue depth 32 [P S11] |
+| Cost per op / latency class | local, microseconds to ms; sync 10-20 ms on macOS (C) | same | GET $0.0004 per 1,000 [P S7]. PUT/LIST price **not on the page fetched**; latency class not fetched (U). Do not quote numbers into the ADR before measuring | R2 pricing not fetched (U) | zero | Device-level; one command per key, so many keys need many commands in flight (no batch command in the spec) [P S11]. Latency not fetched (U) |
+| Hole punch / reclaim | `fallocate PUNCH_HOLE\|KEEP_SIZE`: xfs, ext4, btrfs, tmpfs; others fail with EOPNOTSUPP [P S17]; we probe (`can_punch`) (C) | `fcntl F_PUNCHHOLE` is what our code calls (C); which APFS conditions allow it: not checked | **None.** Reclaim = write new packs without dead records, delete old objects. CopyObject resets Express append part count [P S4] | same | `set_no_punch`, `set_fail_punch` knobs (C) | Delete per key frees that pair; no range punch |
+| mmap | yes: `map_run` (C) | yes (C) | no | no | `map_run` returns `None` (C) | no |
+| Page-size listing cost | n/a | n/a | 1,000 keys per request [P S5] | n/a | n/a | n/a |
 
-#### A. Multithreaded request handling (#127, #21, #22)
+### Memory column: the real fault knobs of `MemIo` (C, `crates/chunk-store/src/mem.rs`)
 
-Comparable systems: libfuse `fuse_session_loop_mt` (each worker reads, handles and replies; the server does its own per-inode locking), Linux VFS and XFS (per-inode lock with a fixed rank), jbd2/btrfs/ZFS (writers join a transaction, commit waits for the drain), Linux writeback and ZFS dirty-data throttling (the writer pays by sleeping).
+Fail reads (all, after N, once after N), fail syncs (all, next N, after N), fail `write_durable` per kind (next N, after N), fail removes, fail or disable punch, space limit (`set_space_left`), holds that park sync, create, durable write, open, pack read and pack write (`hold_*`, `parked`, `wait_parked`), `crash()` (drops non-durable bytes and names), `flip` (corrupt a byte), read counters and handle counters.
 
-| Feature | Why Expected | Complexity | Notes |
-|---------|--------------|------------|-------|
-| Stress harness: N client threads doing mixed write, read, fsync, open/close and rename on shared files, with per-op latency histograms and lock-hold timers | No multithreaded FUSE test exists. Without it, none of the races listed in the research note would be caught. #21 requires parallel reader/writer tests. | MEDIUM | Research-note step 0. Everything else depends on it. Keep CI runs short (test-time budget). |
-| Spike S2 first: pack fsync moved off the store lock | Needs no threads. Removes the measured 0.35-1.7 s tail. Decides whether #108 closes without threads. | MEDIUM | Touches `ChunkStore::put` / `RetryingPack::write_at` (`crates/chunk-store/src/lib.rs`, `retry.rs`). The retry layer's kept copies need a hard cap. |
-| Per-inode state stays in the map behind one shared lock (`Arc<Mutex<OpenFileState>>`), and alias handles share it | This replaces the take-out pattern that causes EBADF, stale reads, no-op fsync, duplicate alias state and skipped finalize under concurrency. | HIGH | `crates/slicefs-cli/src/filesystem.rs` (about 15 sites), `handlers.rs`. Per-file dirty cost mirrored in an atomic. |
-| Lock rank and a debug-build order checker: commit gate (shared), rename mutex, inode locks by increasing inode number, short map locks, store/WAL internals | Same rule as the VFS and XFS. Needed to meet "no deadlocks" in #21. | MEDIUM | Cross-directory rename also needs the "source is not an ancestor" check. |
-| Read while write on one file: the writer publishes its extent before it replies, the reader copies the extent list under a short read lock and then does its I/O without the lock | Core acceptance criterion of #21. Each write is all-or-nothing to a concurrent read. | HIGH | Extent overlay in `crates/slicefs-cli/src/overlay.rs`. |
-| No global lock in the read or write path; no lock held across disk I/O, hashing or a wait | Core acceptance criterion of #21. `read_root` holds the `readers` mutex across the whole read today, and `flush_wal` holds the `wal` mutex across `flush_and_sync`. | MEDIUM | Narrow `readers` to an `Arc<Reader>` clone. Move WAL sync outside the mutex. |
-| Log record appended while the inode lock is held, and replay with the logged inode number | Otherwise two creates can be logged out of allocation order, and replay refuses the mount (`got == *ino`). | MEDIUM | `handlers.rs`, `oplog.rs`. Format change is allowed (no deployments). A crash-replay test with N threads must run on every change to `handlers.rs`. |
-| Lost-update fixes: read-modify-write of inode and metadata under the inode lock; namespace check-then-act under directory locks | Correctness under any concurrency. | MEDIUM | `install_root`, inode helpers, unlink vs open. |
-| Dirty budget under N writers: one global atomic total, a rebase flusher thread under the shared gate, soft and hard thresholds, writer-pays sleep, no cross-file inline rebase | Bounded memory is a standing project rule. #127 S7 sets the thresholds. | HIGH | Removes `keep_budget` on another file's state. Fsync and release paths are never throttled. The throttle waits before the gate and inode lock are taken. |
-| Reader thread + bounded worker pool, N configurable, default 1 until measured | #22: "N workers configurable by a mount option". One code path on Linux and macOS. Drain workers before `destroy()`. | HIGH | Queue bounded in bytes (each queued WRITE costs one payload copy). |
-| Parallel I/O on different files scales with workers (measured); all tests pass with more than one worker on Linux and macOS FSKit | #22 acceptance criteria. | MEDIUM | S3 gives the numbers. |
-| A test with every worker throttled while a commit waits | Guards the gate / budget / flusher deadlock the research note names as the largest risk. | MEDIUM | Spike S5 decides the gate lock type. |
+**Gaps against S3 semantics (new knobs the mock needs):** a failed precondition (412), a delete racing a conditional put (409/404), an abandoned multipart upload, a list page boundary, a transient error with retry, "ack = durable" mode (no dirty set), a fence lost to another writer, and per-op latency. The current dirty/durable model does not fit S3, where there is no volatile window.
 
-#### B. Conditional features (a spike decides whether they exist)
+### 1c. Existence checks and batching (added rows)
 
-These are not table stakes. Each is built only if its spike says so.
+| Capability | POSIX | S3 (AWS) | S3 variants | Memory | NVMe KV stock command set |
+|---|---|---|---|---|---|
+| Exists (one key) | `stat` / `open` (C) | HEAD object (one request); `If-None-Match` on put also tests it [P S1] | same | `exists` (C) | Exist command; status 00h = key exists, KV Key Does Not Exist (87h) otherwise [P S11] |
+| Exists for many keys | N syscalls | No batch HEAD on the pages read (U). A prefix LIST is the bulk probe [P S5]. Bulk delete exists (R2 lists DeleteObjects [P S8]) | same | loop | One Exist per key; the host keeps many in flight (each command is independent, no ordering [P S11]); no batch command in the spec |
+| Bulk delete | N unlinks | DeleteObjects (see R2 [P S8]) | same | loop | One Delete per key |
+| Cost model | syscall, microseconds | per request, money and tens of ms (latency U) | same | zero | per command, queue depth matters; 4 KiB reads at QD32 define the performance class [P S11] |
 
-| Feature | Decided by | Build if | Complexity |
-|---------|-----------|----------|------------|
-| macOS worker pool above N=1 | S1 (FUSE-T/FSKit overlap and reply order, run by hand) | More than one request is in flight and out-of-order replies succeed. Otherwise leave macOS at N=1. | MEDIUM. Also needs a lock on `receive_framed` in the vendored fuser if more than one thread ever reads the stream socket. |
-| Per-worker pack files | S3 (store-lock hold and wait at N = 1, 2, 4, 8) | The single appender is the bottleneck at the chosen N. FastCDC + BLAKE3 run at 530-910 MB/s, so a few workers could saturate one appender. | HIGH |
-| Commit-gate generation switch (the old generation is written out with the gate released) | S5 (longest wait of a new shared holder while a commit waits) | Wait is long at 78k files (an exclusive hold is about 1.3 s today). | HIGH |
-| WAL group commit (one flusher thread, `durable_lsn` + condvar) | S6 (fsyncs per second and p99, per-op vs flusher, tar-like load) | Throughput gain is large, especially on macOS. | MEDIUM |
-| `FUSE_WRITEBACK_CACHE` trial | S4 (concurrent requests per inode) | Per-inode lock is contended in write-through mode. | LOW to try, HIGH to make correct |
-| Persistent per-inode extent map behind `ArcSwap` (#21 option B) | A profile that shows readers waiting | Reader waits show up in the lock-hold timers. The extent map must sit behind a small interface so this change stays local. | MEDIUM |
+Reading: on S3 and on a device, the cost is per request, not per byte, so **coarse and batchable verbs** (`exists_many`, `get_ranges`, `delete_many`) matter on both. This is why they are table stakes below, independent of NVMe.
 
-#### C. `slicefs rehash --to <algorithm>` (#62)
+### 1d. NVMe KV command set: facts kept as information
 
-Comparable systems: git SHA-1 to SHA-256 (new object format, a local bidirectional ID map, conversion cost is a full re-hash and re-encode, old Git versions fail on the new format); restic (chunker parameters are fixed at repository creation, `copy` to a new repository, `migrate` for repository version, `prune --repack-uncompressed` to rewrite old data); borg 2 (`borg transfer` copies archives into a new repository, re-chunks only when `--chunker-params` is given, `--dry-run`, an interrupted transfer is safe and resumes, nothing is deleted from the source). No comparable system rewrites object IDs in place. They copy to a new repository, or keep a translation map.
+| Fact | Value | Source |
+|---|---|---|
+| Commands | Store, Retrieve, List, Delete, Exist, Flush, plus reservation commands | [P S13] |
+| Key size | at most 16 bytes; set per KV format at namespace format time; longer aborts with Invalid Field; key travels in command dwords 2, 3, 14, 15 | [P S11] |
+| Our key | `ObjectKey` = tag byte + BLAKE3-256 digest = 33 bytes (C: `slicefs-traits/src/key.rs`) | C |
+| Value size | Key Max Length, Value Max Length (4-byte field), Max Num Keys per KV format; 4 GB class, bounded by MDTS | [P S11, S12] |
+| Atomicity | Store and Delete atomic per key; all-old-or-all-new after power loss | [P S11, S12] |
+| Ordering | No ordering between commands, also on the same key; host enforces it | [P S11] |
+| List | start key, no cursor, unspecified but stable order, count limited by host buffer | [P S11] |
+| Retrieve | value from its start up to the host buffer; completion returns the full size | [P S11] |
+| Flush | KV opcode; semantics from the Base spec; KV text has no cache statement | [P S11, S13] |
+| Compression | optional controller feature, outside the KV spec; Store and Retrieve have a bit for it | [P S11] |
+| Host access on Linux | passthrough only (io_uring `OP_URING_CMD`, `NVME_IOCTL_IO64_CMD`) | [P S14] |
+| Other | SNIA KV Storage API sits above the command set (U, PDF unreadable) | [S S15] |
 
-| Feature | Why Expected | Complexity | Notes |
-|---------|--------------|------------|-------|
-| Bottom-up rewrite with a durable old-ID to new-ID map | Every reference must change: manifest entries, manifest nodes, metadata nodes, roots, snapshots. A parent can only be written after its children are mapped. | HIGH | The map is large: 100M objects at 66 bytes per pair is 6.6 GB. It must be on disk and bounded in memory. Reuse the sorted-run machinery of the chunk index (`crates/chunk-store/src/index*`). |
-| Rebuild manifest trees from the new `(ID, length)` list, not by copying node shape | `is_cut` reads the digest bytes, so cuts move when IDs change. A copied shape would differ from what `FileWriter` makes, and splice's "same key as a full write" guarantee would fail. | HIGH | Oracle test: the rehashed key of a file equals the key of a fresh write of the same bytes under the new hash. |
-| Leave directory-entry keys alone | They are BLAKE3 of the name, not content addresses. | LOW | |
-| Crash safety: a crash at any point leaves a store that mounts with the old root or the new root | Stated requirement. Same shape as git's and borg's flow: write new objects, switch last. | HIGH | Write new objects (they are unreachable, so garbage if the run dies). One atomic switch: new roots/snapshots plus the `hash` marker line (the marker already uses temp-file + rename + dir sync, `write_marker`). Free old objects only after the switch. |
-| Refuse while the store is mounted (use the mount lock) and refuse with a non-empty write log | Simplest safe mode. Replay must finish first, because log records carry object keys. | LOW | `crates/metadata/src/mount_lock.rs`. |
-| Old objects freed by GC after the switch | Stated requirement. | LOW | Existing offline `slicefs gc` / online GC. |
-| Progress, bytes rewritten, bytes freed | Stated requirement. borg and restic both report progress. | LOW | Follow the `--json` style of existing CLI reports. |
-| `--dry-run` | borg's recommended flow is dry-run, transfer, dry-run again. | LOW | Count objects and bytes; no writes. |
-| Resume after an interrupted run, with no re-work of finished objects | borg transfer resumes; a rehash of a large store is long. | MEDIUM | Needs the durable map. Idempotent writes make it safe, since objects are content-addressed. |
-| Tests: a mixed-algorithm store ends with one algorithm, files and snapshots unchanged, scrub passes, crash injection at each step | Stated requirement. | MEDIUM | Needs a second hasher; the test hasher exists under `test-hasher`. |
+**Owner decision on how to use these facts:** they describe the *stock* device behavior. They do not limit the trait, because the device can run SliceFS's own store logic as a computational program (section 1e). So: no key mapping, no ordered-list workaround and no "device KV replaces our index" idea is built into the contract. If a stock-KV backend is ever built, it maps ids to keys and walks List itself behind the trait.
 
-#### D. Configurable FastCDC profiles (#67)
+### 1e. NVMe Computational Programs and Subsystem Local Memory
 
-Comparable systems: restic (parameters fixed at repository creation; matching them is needed for dedup when copying), kopia (splitter chosen at repository creation, forum posts only, LOW), borg (`--chunker-params` per archive, `borg recreate --chunker-params` re-chunks old archives at a space cost of at least the full deduplicated size, `borg transfer --chunker-params`), casync/desync (`--chunk-size min:avg:max`).
+**What the specs are.** Two I/O command sets, released January 2024 with NVMe 2.0 family updates: the **Computational Programs Command Set** (TP4091; Revision 1.0, listed in the 2.1 changes document) and the **Subsystem Local Memory (SLM) Command Set** (TP4131, renamed from "Controller Local Memory"; Revision 1.0a, August 2024; a later 1.1 is the target of the UNH test plan) [S S33, S34, S35]. I read the SLM 1.0a text itself; for Computational Programs I could not find the spec PDF, so its commands come from the UNH-IOL conformance plan for CP 1.0 and from SNIA slides. Treat the details as MEDIUM.
 
-| Feature | Why Expected | Complexity | Notes |
-|---------|--------------|------------|-------|
-| min/avg/max set per store at creation, recorded in the `FORMAT` marker, default 4/8/32 KiB when the line is absent | #67 and the "no silent change of parameters for existing content" rule. Every comparable tool fixes the profile when the repository is made. | MEDIUM | Marker handling in `crates/slicefs-cli/src/content.rs`. Pass the profile through `chunk_store::Options` (as `hasher` and `zstd_level` already are). |
-| Refuse a profile change on a non-empty store | Splice and the oracle tests assume that the same bytes always give the same chunks. Mixed profiles in one store give mixed chunk sizes within a file and break dedup against old data. | LOW | If a later milestone wants a change, it is a rechunk tool (borg `recreate` / restic `copy` shape), not a mount flag. |
-| Validation of min < avg < max and of the FastCDC crate's bounds | The crate rejects out-of-range values. A bad value must fail at creation, not at the first write. | LOW | Verify the exact bounds against the pinned `fastcdc` version. |
-| Every use of `CHUNK_*` reads the store profile: `chunk_ranges`, the zero-chunk shortcut, the `2 * CHUNK_MAX` carry buffer, splice, the reader's buffer sizing | A profile larger than 32 KiB makes a hard-coded 32 KiB zero run or buffer wrong. | MEDIUM | The `2 * max` carry buffer per open writer grows with the profile (512 KiB max gives 1 MiB per writer). Check it against the dirty budget. |
-| Reproducible benchmark scripts for 4/8/32, 8/16/64, 8/32/128, 16/64/256, 32/128/512 KiB on real datasets and successive tree versions | #67 acceptance criteria. | MEDIUM | Measure: physical bytes after dedup + zstd including pack and index overhead; object count, index RSS, cold-open; ingest MB/s and CPU; sequential and random read latency; rewrite bytes and objects after insert/delete/modify at start, middle and end. |
-| A recommendation based on the numbers, with 4/8/32 as the default unless the user decides otherwise | PROJECT.md decision. | LOW | The user decides a default change (one-way for new stores). |
-| File chunk size independent of manifest node policy | #67 design invariant. Already true: the manifest cut depends on entry IDs (1 in 512, 64-4,096 entries), not on chunk size. | LOW | State it in the benchmark write-up, and test that one profile does not change the manifest policy. |
+| Item | What it is | Source |
+|---|---|---|
+| Compute namespace | Namespace that uses the Computational Programs command set | [P S36] |
+| Memory namespace | Namespace that uses the SLM command set: **volatile**, byte-addressable memory inside the NVM subsystem | [P S36] |
+| SLM commands | Memory Read, Memory Write, Memory Fill, Memory Copy | [P S36] |
+| Who can touch SLM | SLM commands; programs of a compute namespace; the **Copy command of an I/O command set that has logical blocks** (so block namespaces move data in and out of SLM). The KV command set has keys, not logical blocks, so no Copy path to SLM was found for it (MEDIUM, inferred) | [P S36] |
+| Memory semantics | No atomicity or survival at power fail; Flush has no effect on memory namespaces; I/O command writes atomic at dword level, compute accesses at byte level; overlapping access from two namespaces at once is indeterminate and the host must prevent it | [P S36] |
+| CP commands | **Execute Program** (program chosen by Program Index PIND, runs on data in given Memory Range Sets with parameters); **Memory Range Set Management** (create and delete sets of ranges in memory namespaces; limits on ranges, sets and overlaps); **Program Activation Management** (activate or deactivate by PIND; mandatory; activation state is not kept over a power cycle; a limit on active programs); **Load Program** (downloadable programs; unload) | [S S37] |
+| CP discovery | Log pages: Program List (82h), Downloadable Program Types List (83h; may report no types), Memory Range Set List (84h) | [S S37] |
+| Program kinds | **Device-defined** (set at manufacture; slides name compression and encryption as examples) and **downloadable** (a type from the Downloadable Program Types list). Sanitize removes downloaded programs, not device-defined ones. Whether eBPF, hash or KV program types are defined: **not found** | [S S37, S38] |
+| Flush on compute namespace | no effect | [S S37] |
 
-#### E. Prolly-tree evaluation (#19)
+**Consequences for the abstraction (design judgment, not spec text):**
 
-Comparable systems: Noms (prolly trees for blobs and maps), Dolt (key-only chunking, target size about 4 KB, boundary probability from a distribution function and the current chunk size so node sizes cluster, history independence, structural sharing, root-hash diff that skips equal subtrees; a single-row update rewrites one leaf and the path to the root, roughly node size times depth; inserts and deletes can move a boundary with small probability).
+- A program is a vendor-specific, runtime-discovered black box: there is no portable catalogue of programs. So offload can only be an **optional capability probed at runtime**, with the existing host code as the fallback.
+- A device that runs our own store logic would present the same trait; the contract must therefore be **coarse and batchable**, and must not require host-only mechanisms.
+- Data for a program has to sit in SLM, which is volatile: results and live sets are scratch, never the source of truth. Durable state stays in the namespace; the host (or the device store logic) publishes it.
 
-| Feature | Why Expected | Complexity | Notes |
-|---------|--------------|------------|-------|
-| Prototype of one map (the directory map) as a prolly tree on the existing chunk store, with the same `ObjectId` and `ObjectHasher` | #19 deliverable. Nodes must be ordinary chunk-store objects so GC, scrub and pack storage need no change. | MEDIUM | Prototype, off the commit path, behind a feature or an example binary. |
-| Benchmark against current full serialization on the Boost trees (about 78,000 files per version) | #19 acceptance criteria. | MEDIUM | Report commit time, bytes written per commit, and on-disk size after several small-change commits. Add commit CPU and peak memory, because bytes are already low (12 KB for one change in 5,000). |
-| Node-size policy that uses the current node size when it decides a boundary | Dolt does this to avoid wide node-size spread. Plain hash cuts give a geometric distribution. | MEDIUM | Part of the prototype. |
-| Written decision (adopt, adopt later, or drop) with the numbers | The issue is an evaluation; it feeds #15 and #18. | LOW | |
+**What SliceFS work a program could take** (fit is a judgment from our code; none of it is in a spec):
 
-### Differentiators (Competitive Advantage)
+| SliceFS work | Offload shape | Data moved | Value | Host fallback (today) |
+|---|---|---|---|---|
+| **Batch exists** (ingest dedup lookup, `exists_many`) | one command, N ids in, bitmap out; with a device-side index also removes the host lookup | ids in (33 B each), bitmap out | HIGH. Also useful on S3 (fewer requests) | `index.rs` lookups through runs (`map_run`/`read_at`) |
+| **GC scan and filter** (find dead records per pack) | device reads `.idx`, tests each id against the mark set, returns dead ranges | mark set into SLM (exact-mark vector or bloom, size limit applies), ranges out | HIGH for large stores (GC reads every `.idx`) | `gc/` and `mark.rs` host scan |
+| **Compaction copy** (move live records into a new pack) | device-internal copy of ranges from old packs into a new object; no bytes cross the host link | list of ranges in | HIGH. S3 analogue: copy of byte ranges inside the store (UploadPartCopy supports ranges, R2 notes it [P S8]; AWS page not read, U; parts must be at least 5 MiB [P S3]) | read old pack ranges, write new pack |
+| **Hash verify** (scrub, rehash check) | device reads objects, computes BLAKE3-256, returns ids that do not match | object ranges stay on device | MEDIUM-HIGH: scrub reads the whole store. Needs a BLAKE3 program; device-defined examples are compression and encryption, so a downloadable program is likely required | `scrub.rs` reads and hashes on the host |
+| **Decompress** (zstd per stored object) | device returns plain bytes | plain bytes are larger than stored bytes | LOW for reads (more bytes cross the link). Compaction copies do not need it. Needs a zstd program | host zstd |
+| **Chunking** (FastCDC) | device cuts and hashes incoming data | data comes from the host anyway | LOW: dedup is best when the host hashes first and sends only new chunks | host FastCDC + BLAKE3 |
+| **Index lookup, own store logic on device** | the whole object/index/list logic as a downloadable program | per call | Owner's direction; implementation deferred | the host backends |
 
-| Feature | Value Proposition | Complexity | Notes |
-|---------|-------------------|------------|-------|
-| Online rehash cooperating with online GC | The store stays mounted during a long conversion. | HIGH | Needs a GC-safe way to keep the new, still-unreachable objects (they sit outside every root until the switch, so a mark and sweep would free them). The offline run is the table-stakes version. Defer. |
-| Rehash with verify-after-copy (read each new object back, check its ID, check the content hash of the old and new copies) | Catches a bad rewrite before the switch. borg's recommended second `--dry-run` serves the same purpose. | MEDIUM | Cheap to add because scrub code already verifies by tag. |
-| Rehash `--dry-run` that reports the map size and the expected freed bytes | Lets a user plan disk space (the old and the new objects coexist until GC). | LOW | |
-| Lock-hold histograms kept as a permanent debug-build feature | Turns S3/S5/S7 into repeatable tests, not one-off spikes. | LOW | |
-| Persistent (structurally shared) extent map per inode | Readers never take a lock. | MEDIUM | Only if profiles show waiting (conditional list above). |
-| Prolly-tree diff between two snapshot roots | Gives a cheap "what changed" for sync and incremental backup, which fits the decentralized goal. | HIGH | Evaluate, do not build in v2.2. |
-| Per-store chunk profile choice per workload (for example a media store with large chunks) | Fewer objects for large immutable files. | LOW once D exists | Per store, not per file. |
+**Trait implication:** one capability set, for example `{exists_many, scan_filter, copy_ranges, verify_hash}`, each with the same result shape as the host code, a size limit (SLM size, max ranges), and an error `Unsupported`/`Failed` that makes the caller run the host path. The mock backend implements the same ops in memory so the fallback and mismatch paths are tested in CI. A sampled host re-check of device results is advised (a device bug must not delete live data in GC).
 
-### Anti-Features (Commonly Requested, Often Problematic)
+## 2. How other systems shape the interface
 
-| Feature | Why Requested | Why Problematic | Alternative |
-|---------|---------------|-----------------|-------------|
-| Range locks for writes inside one file | Looks like the way to parallelize writes to one file. | The kernel has no mainline range lock that performs; a 2019 XFS benchmark showed it slower than a shared rwsem. The overlay already absorbs reordered writes. | A per-inode lock, and S4 to see if it is contended. |
-| Async runtime (tokio) for request handling | "Modern" concurrency. | The work is CPU-bound (FastCDC, BLAKE3, zstd) and the callbacks are synchronous. `tokio::fs` runs blocking calls on a thread pool anyway. | OS threads, bounded channels, `parking_lot`. |
-| Waiting for a commit, a budget or a durable LSN while holding the gate or an inode lock | Simple to write. | Deadlock: the flusher that frees budget cannot take the gate. ZFS returns ERESTART and the caller drops all locks first. | Admit before taking locks; fsync releases locks before it waits. |
-| A writer that does rebase work for another file | Cheap way to cap memory. | The 2011 Linux writeback mistake. It is also the most thread-unsafe code today. | The rebase flusher thread plus writer-pays sleep. |
-| Several reader threads on the FUSE-T stream socket | Linux `clone_fd` does this. | `receive_framed` has no lock. Two readers can split one frame. | One reader, N workers. |
-| FUSE passthrough or io_uring | Throughput. | They do not change which requests overlap. A chunk store has no single backing file for passthrough. fuser has no io_uring transport. | Skip. |
-| In-place rehash that rewrites objects where they sit | Saves disk. | A crash leaves a mix of IDs with no safe root. Content-addressed packs are append-only by design. | Write new objects, switch the root, GC the old (the borg and git shape). |
-| Rehash that copies old manifest-node shapes with new IDs | Looks faster. | The cut depends on digest bytes, so the result is not canonical. | Rebuild the manifest from the `(ID, length)` list. |
-| Choosing the second hash algorithm in this milestone | Makes `rehash` testable in release. | #62 puts the choice out of scope. It is a decision for the user, not a research default. | Test hasher for tests. Raise the decision at roadmap time. |
-| Changing the FastCDC profile of a store that has data | "I want bigger chunks now." | Old and new content stop deduplicating, splice's oracle guarantee fails, and old files keep the old chunks. restic cannot do it; borg needs a full `recreate`. | Choose at creation. A rechunk tool is a separate, later issue. |
-| Per-file or size-class chunk profiles | Large media vs small edits. | Parked by the user (see "Chunk size deferred" decision). Adds profile metadata per file and breaks cross-file dedup. | Benchmark the five store-wide profiles first. |
-| Changing the default from 4/8/32 KiB inside the benchmark issue | A faster path to "better". | The user decides the default after the numbers. The v2.1 index (2.2-3.3 B of RAM per object) already removed most of the memory motivation. | Report, recommend, wait. |
-| Migrating the store to prolly-tree metadata in v2.2 | The natural next step after a good benchmark. | #19 asks only for a prototype and a benchmark. A format migration also needs #62-style tooling. | Decide first; schedule a migration as its own milestone if the numbers justify it. |
-| Using the `prolly-map` crate for the metadata maps | Saves 1,000-2,000 lines. | It is pre-1.0 (0.7.x, first released July 2026) with breaking changes in minor versions, and it fixes node IDs to SHA-256. It cannot produce SliceFS `ObjectId`s with the `ObjectHasher` abstraction. | A small in-tree prototype that reuses the manifest `is_cut` idea and the chunk store. Use the crate only as a design reference. |
-| Making `getlk`/`setlk` correct inside #21 | It appears in the single-thread dependency list. | Wrong even with one thread. Needs separate work. | Open a separate issue. |
+| System | Interface shape | Level | Refs, locks, control | Lesson for SliceFS |
+|---|---|---|---|---|
+| **restic** (P S18, S19) | `Save`, `Load(length, offset)`, `Stat`, `List(type)`, `Remove`; `Properties{Connections, HasAtomicReplace, HasFlakyErrors}`; typed namespaces config, data, index, keys, locks, snapshots | Object | Locks are ordinary files in `locks/`; stale after 30 min; no CAS used. Files are write-once, never modified; write order pack, then index, then snapshot | Capability flags are a few booleans, not a matrix. Write-once objects plus ordering rules need no append or CAS. The tiny `HasAtomicReplace` flag is the model for our capability query |
+| **rustic** (P S21) | `ReadBackend`: `list_with_size`, `read_full`, `read_partial`, `warm_up`; `WriteBackend`: `create`, `write_bytes`, `remove`; `FileType` of 5 kinds with a `cacheable` flag; `RepositoryBackends` with an optional hot repo; built on OpenDAL, local, REST, rclone | Object | Same layout as restic | Typed file kinds let the cache and hot/cold split decide by kind. Cold-storage warm-up is part of the read side |
+| **kopia** (P S20) | `PutBlob`, `GetBlob(offset, length)`, `GetMetadata`, `DeleteBlob`, `ListBlobs(prefix)`, `FlushCaches`, `GetCapacity`; `PutOptions{DoNotRecreate, retention, set mod time}` | Blob | Format and manifests are blobs. **Doc comment states the demands:** read-after-write for `GetBlob` and `ListBlobs`, `PutBlob` atomic, timestamps never move back | The best precedent: write the consistency demands into the trait doc, then each backend must prove them. `DoNotRecreate` is create-if-absent |
+| **borg / borgstore** (P S22) | borgstore: string keys with a namespace (`data/...`), store, load (partial loads), delete, list, move, soft delete, defrag; backends posixfs, sftp, REST, S3/B2, rclone. README: API unstable | Object (KV) | Quotas and permissions only on posixfs (REST server enforces its own) | Borg left its own segment-file repository for a key/value store: same direction as this milestone. Classic borg internals and bupstash: **not researched** (U) |
+| **casync / desync** (P S30 for desync) | `GetChunk`, `HasChunk`; `WriteStore.StoreChunk`; `PruneStore.Prune(set of ids)`; separate `IndexStore` for named indexes. casync itself not fetched | Chunk | Index files (`.caibx`) live apart from chunks | The smallest possible chunk interface. GC by passing the live set is how our mark-and-sweep would call a remote store |
+| **git, libgit2** (P S23, S24) | Two plug-in points. ODB backend: `read`, `read_prefix`, `read_header`, `write`, `writestream`, `readstream`, `exists`, `refresh`, `foreach`, `writepack`, `freshen`. Refdb backend: `exists`, `lookup`, `iterator`, `write(ref, force, old, old_target)`, `rename`, `del`, `lock`, `unlock`, `compress`, reflog calls | Object **and** separate ref store | `write` carries the expected old value (CAS built into the call). `lock`/`unlock` optional. `freshen` touches an existing object so GC grace works | **The strongest precedent: split chunk/pack store from root/ref store.** Put the expected-old value into the publish call itself. `refresh` is the cache-reload hook for stores that change under you |
+| **Perkeep** (P S26) | `Fetch`, `ReceiveBlob`, `StatBlobs`, `EnumerateBlobs(after, limit)` sorted, `RemoveBlobs`; extras `BlobStreamer`, `WholeRefFetcher`, `Generationer` | Blob | Index is separate and rebuildable. Rule: no blob visible to Stat, Enumerate or Fetch before it is durable | Cursor-style list (`after`, `limit`) fits S3 `start-after`. "Durable before visible" is the exact S3 ack rule; state it in our trait |
+| **IPFS go-datastore** (P S25) | `Put`, `Get`, `Has`, `GetSize`, `Query`, `Delete` (missing key is no error), **`Sync(prefix)`**, `Batch`, `Txn`, `PersistentDatastore.DiskUsage` | KV | none | A scoped, explicit barrier verb exists in this API. `Has` and `GetSize` are named cheaper than `Get`: keep `exists` and `len` as verbs. The blockstore layer on top: not fetched (U) |
+| **ZeroFS** (P S28) | 32 KiB extents, compressed and encrypted, packed into immutable segments up to 256 MiB; metadata as an LSM with SSTs and a manifest in the same bucket; fsync over 9P returns after commit to the object store; needs conditional put for writer fencing (Redis fallback) | Segment objects | Fencing by writer epoch with conditional writes | Big immutable segments plus one small fenced manifest. Whether SlateDB is the engine: **not confirmed** by the README or site |
+| **SlateDB** (P S27) | LSM on object storage: WAL, SSTs, a manifest that records SST locations and the WAL start; manifest changes written atomically | Object | Manifest CAS and fencing: **not confirmed** (RFC 0001 not fetched) | Same shape: immutable data, tiny atomically changed manifest |
+| **JuiceFS** (P S29) | Files split into 64 MiB chunks, slices, blocks up to 4 MiB; blocks are objects under `chunks/`; metadata is in Redis/TiKV/SQL engines | Block objects plus separate metadata engine | Metadata engine holds locks and sessions | Data blocks are plain objects; all mutable state sits in a separate transactional store. The object interface it needs is not listed on the page |
+| **Delta Lake** (S S32) | Commit = new numbered log object created only if absent. S3 lacked put-if-absent, so a DynamoDB LogStore was used; conditional writes now replace it (blog report, unverified) | Object plus log store | Log store is the one component with atomic create | Maps to our root log on S3: the commit is `create-if-absent` of the next sequence-numbered object |
+| **object_store (Rust)** (P S31) | `put_opts` (atomic), `put_multipart_opts`, `get_opts` and ranges, `delete_stream`, `list` (order not guaranteed), `list_with_offset`, `list_with_delimiter`, `copy_opts`, `rename_opts` (default copy then delete) | Object | none | A ready Rust S3 client that covers the object-level half. It has no append, no positional write, no fsync, no hole punch. OpenDAL's capability struct: page failed to load (U) |
 
----
+**Pattern across the survey:** every mature system with an S3 backend uses object-level verbs (put, ranged get, list by prefix or after, delete), keeps mutable pointers in a small separate place (git refdb, Delta log, SlateDB manifest, JuiceFS metadata engine), and gets by with a few capability flags. None puts positional write, mmap or rename in the portable interface.
+
+## 3. Feature Landscape for the SliceFS abstraction
+
+### Table Stakes (the abstraction MUST express)
+
+| Feature | Why needed | Complexity | Dependencies on existing code |
+|---|---|---|---|
+| **Immutable object put, create-if-absent, durable on return** (sealed pack, `.idx`, `.run`, commit objects) | Content-addressed data is write-once; restic and kopia work on exactly this | MEDIUM | `PackIo::write_durable`, `write_durable_parts` (streaming source, no whole file in RAM), `create`, `create_run` |
+| **Durable atomic publish of one small mutable pointer with an expected-old version** (root head, `MANIFEST`, `TRUST`, store header) | Heart of crash safety. Local: tmp + fsync + rename + dir fsync. S3: `If-Match` PutObject, or create-if-absent of the next numbered object. The trait must return an opaque version token (never ETag or inode) | HIGH | `write_durable(Manifest/Trust)`; `segment/switch.rs` (tmp, rename, dir sync, leftover `.seg.tmp` cleanup) (C); git refdb `write(old)` is the model |
+| **Ranged read of an object, and its length without a read** | Every chunk read is `read_at`; `.idx` is read in windows (#207) | LOW | `PackRead::read_at`, `read_part`, `file_len`. Keep `read` (whole file) only for small control objects with a size bound, so no whole file in RAM |
+| **List by prefix, with a cursor, order not assumed** | GC, recovery, `list` of packs and runs, segment replay | LOW | `list`, `list_runs`; segment loaders sort by id. Keep fixed-width hex names (`{num:016x}`) so lexicographic order equals numeric order; sort client-side anyway (directory buckets are unordered) |
+| **Idempotent delete; delete after durable replacement** | GC removes whole packs; restic order "index first, then pack" | LOW | `remove`; online GC; trait doc: missing object is not an error |
+| **Durable log append with a clear ack** | The write log gives `fsync` its meaning. Local: positional write + sync on the live segment. S3 has no append outside Express directory buckets [P S4], so the portable form is "an open log segment that is sealed as one object per group commit" | HIGH | `metadata/src/segment/writer.rs` (write-behind second handle, `sync_data`/`sync_all`), `wal/mod.rs` (`sync_all` on file and dir), #170 bounded unsynced amount. This is where the three prototypes will differ most |
+| **Active-pack write path that works with a growing, unsealed object** | Reads of fresh chunks must hit data not yet published; a pack is sealed before it is a remote object | HIGH | `PackFile` (`write_at`, `set_len`, `sync`, `sync_handle`, `writer`, `note_written`, `sync_soon`, `write_wait`), multi-writer positional writes from v2.2. Portable form: append to a pack stream, `seal()` publishes; read-your-writes from a local buffer |
+| **Single-writer exclusion with a fence token** | One writer per store/root; a stale writer must not publish | HIGH | `metadata/src/mount_lock.rs` (C: exists-check then write, not `O_EXCL`; dirty-mount detection triggers replay), root lock per root, `ctl/server.lock` `flock`. S3: conditional put of a lease/epoch object (ZeroFS fences this way [P S28]) |
+| **Capability query** | GC picks punch or rewrite; lookups pick mmap or `read_at`; publish picks rename or CAS | LOW | `can_punch`, `map_run -> Option<RunMap>` already return optional answers. Add: atomic-replace, conditional-put, append, ordered-list, max object size, min efficient size |
+| **Error kinds** | NotFound, AlreadyExists, PreconditionFailed, Unsupported, Transient (retry), Permanent | LOW-MEDIUM | `retry.rs` exists; `Unsupported` already used for punch |
+| **Fault mock runs the same trait, with a crash model per backend class** | The project is crash-tested; the mock is the proof for S3 semantics too | MEDIUM | `MemIo` (751 lines, C). Add S3-like modes (see section 1 gap list). Needs "ack = durable" and "dirty window" as two selectable models |
+| **Exists / size as separate cheap verbs** | HEAD is cheaper than GET (go-datastore `Has`, `GetSize`) | LOW | `exists`, `file_len` |
+| **Coarse, batchable verbs: `exists_many`, `get_ranges`, `delete_many`, list with cursor** | Cost per request on S3 and per command on a device; a per-chunk call loop is the slow path on both | MEDIUM | Today: one `read_at` per chunk, one `remove` per pack; ingest and GC call per id. Needs a batch shape that a local backend can loop over |
+| **Contract states observable semantics only; host-only mechanisms are optional capabilities** | A device-side store (computational storage) must be able to implement the trait. Required: atomic publish, ack = durable, ranged read, list, delete. Optional: mmap, positional write, host lock/`flock`, rename, directory sync, hole punch | MEDIUM | `map_run`, `can_punch`, `PackFile` extras, `sync_dir`, `flock` in `ctl.rs` are the existing host-only items; each becomes an optional capability with a portable fallback |
+| **Optional compute/pushdown capability with a host fallback** | Same ops, same result, run near the data when the backend offers them (see section 1e). Never needed for correctness | MEDIUM | Capability probe at open; `Unsupported`/`Failed` falls back to `index.rs`, `gc/`, `scrub.rs` host code; the mock implements the ops so fallback is tested |
+
+### Differentiators (v2.5 scope)
+
+| Feature | Value | Complexity | Notes |
+|---|---|---|---|
+| **Capability-driven behavior instead of backend `if`s** | One GC and one index path run on every backend | MEDIUM | Extends `can_punch`; restic `HasAtomicReplace` is the precedent |
+| **Opaque version token in publish and in fence** | CAS root head on S3; lays the ground for #92 several mounts | MEDIUM | Local version can be (inode generation, mtime, len) or a counter in the log |
+| **Streaming upload with bounded memory** | Keeps "no whole file in RAM" on S3: multipart with 5 MiB or larger parts, 10,000 part cap [P S3] | MEDIUM-HIGH | At 10,000 parts, pack size or part size sets the max pack. Decide part size from the pack size |
+| **Read coalescing and a local block cache for object stores** | A ranged GET per 8 KiB chunk costs one request each (GET $0.0004 per 1,000 [P S7]); neighbours in one pack are read together | MEDIUM-HIGH | rustic `cacheable` flag and ZeroFS tiers are the precedent. Needed for any S3 bench to look sane; not a trait verb, but the trait must allow batch ranged reads |
+| **Backend-independent crash oracle** | Same crash tests prove S3-style semantics on the mock | MEDIUM | Extends the existing ref-actor crash tests |
+| **Typed object kinds with a cacheable flag** | Cache and hot/cold policy by kind (pack vs idx vs run vs log) | LOW | `Kind` enum already exists (`Pack`, `Idx`, `Run`, `Manifest`, `Trust`) |
+
+### Deferred (not in v2.5; recorded so they are not lost)
+
+| Item | Why deferred |
+|---|---|
+| NVMe **implementation**: simulator choice, the NVMe backend, device-side store logic as downloadable programs, real offload programs (hash, scan/filter, copy) | Owner postponed the implementation. The trait hooks for it (batchable verbs, optional host-only items, optional pushdown with fallback) are table stakes now. Stock KV key/list limits are information only |
+| S3 Express append for the write log | Directory buckets only, 10,000 append cap, unordered list [P S4, S5]; a later optimisation on top of the portable log form |
+| Hot/cold repositories and warm-up (rustic) | No cold tier in scope |
+| Several mounts of one store (#92) | Needs the fence token first |
+| R2, MinIO, GCS verification run | Check on a real endpoint in the S3 prototype; docs are second-hand for MinIO |
+
+### Anti-Features and non-portable features
+
+mmap, rename and positional write are all in use today and the milestone gate is "no bench loss". They are therefore **not in the portable trait, but kept as optional local capabilities**, not forbidden.
+
+| Item | Status | Reason | What to do |
+|---|---|---|---|
+| mmap of runs (`map_run`) | Optional local capability; `Option` stays | Measured gain on local FS (17-05 spike, per `pack_io.rs`); S3 has no mmap | Keep returning `None` on memory and S3; lookups fall back to `read_at` |
+| `rename` | Not a trait verb | S3 general purpose has none; copy + delete is not atomic [P S31] | Expose "publish" (atomic replace with expected version); the local backend does tmp + rename inside |
+| `write_at` / `set_len` into a live object | Local capability only | S3 cannot do it; the portable form is append + seal | Keep positional writers (`PackWrite`, `writer`) on the local active-pack extension so write scaling from v2.2 is not lost |
+| Exposing S3 words (ETag, multipart, storage class) in the trait | No | Leaks; MinIO/R2/GCS differ (GCS has generation, not ETag [P S9]) | Opaque `Version`; backend hides multipart |
+| Read-modify-write PUT to fake append | No | O(object) cost per append; breaks bounded memory | Group commit into sealed objects |
+| Relying on list order | No | Directory buckets are unordered [P S5]; object_store warns too [P S31] | Sort client-side; fixed-width names |
+| Clock-only leases | No | Stale writer can still publish | Lease plus fence token on every publish |
+| Whole-object `read()` for big objects | No | Violates "no whole file in RAM" | `read_part` windows; whole read only for small control files |
+| Correctness that depends on a pushdown program | No | Programs are vendor-specific, runtime-discovered, volatile SLM scratch; a device bug could mark live data dead | Pushdown is advice with a host fallback and a sampled host re-check |
+| Stock-KV limits (16-byte key, unordered list) written into the trait | No | Owner decision: the device can run our own store logic, so these are not contract limits | A stock-KV backend, if ever built, hides them behind the trait |
+
+### Scratch, temp and control files: keep out of the remote trait
+
+| File family | Recommendation | Reason |
+|---|---|---|
+| `gc-tmp`, `extsort` temp dirs (`extsort.rs`, `gc/mod.rs`) | Local scratch seam, not the storage trait | Machine-local, never needs durability, may be large; remote round-trips would add cost for no gain. Give the mock a way to fail them |
+| `ctl/` request spool and `server.lock` (`ctl.rs`: rename claim, `flock`) | Host-local always | It is IPC to the mount daemon on this host; even with an S3 store the mount runs here |
+| `mount.lock` | Becomes the writer exclusion (above) | Across hosts it needs a fence; locally it can stay a file. Today it is an exists-check then write, which is racy: fix with `create_new` or a fence |
+| Punch probe file | Local capability probe | Only for backends with `punch` |
+
+The milestone text says the prototypes cover "temp and control files". Research advice: the prototypes should show the **split** (storage trait vs local host seam) and score it, rather than force these through the object interface.
 
 ## Feature Dependencies
 
 ```
-Stress harness (step 0)
-    └──required by──> every locking change below
-
-S2: pack fsync off store lock ──decides──> #108 closes without threads
-S1: FUSE-T overlap and reply order ──decides──> macOS pool above N=1
-
-Per-inode state stays in map (shared lock)
-    ├──requires──> stress harness
-    ├──enables──> log append under inode lock + replay by logged inode
-    ├──enables──> lock rank + order checker
-    └──enables──> read while write (#21)
-                      └──requires──> narrowed `readers` lock, WAL sync outside mutex
-
-Rebase flusher + writer-pays budget (S7)
-    └──requires──> per-inode state in map, global atomic dirty total
-
-Worker pool (#22)
-    ├──requires──> all of the above (steps 0, 2-5)
-    ├──requires──> drain-before-destroy
-    └──enhanced by──> WAL group commit (S6), gate generation switch (S5)
-
-Chunk profile in marker (#67)
-    ├──requires──> every `CHUNK_*` use reads the profile
-    └──independent of──> prolly work (manifest cut is by entry ID)
-
-Rehash (#62)
-    ├──requires──> tagged IDs (exists), second registered hasher (decision)
-    ├──requires──> durable old->new ID map, bottom-up rewrite, manifest rebuild
-    ├──requires──> mount lock + clean write log
-    └──followed by──> GC of old objects
-Rehash ──conflicts with──> concurrent mount (offline version)
-
-Prolly prototype (#19)
-    ├──requires──> chunk-store objects + ObjectHasher (exists)
-    └──benchmark shares──> Boost-tree dataset and scripts with #67
+Capability query ──requires──> error kinds (Unsupported)
+Pushdown op ──requires──> Capability query + host fallback + batchable verbs
+Device-implementable trait ──requires──> host-only items marked optional
+Atomic publish with version ──requires──> opaque Version token
+Writer fence ──requires──> Atomic publish with version (S3: conditional put)
+Durable log append ──requires──> Atomic publish (seal) + ack rule ("durable before visible")
+Active-pack path ──requires──> Immutable object put + streaming upload
+Streaming upload ──requires──> capability: max object size, min part size
+GC on object store ──requires──> list + delete + Ranged read; replaces punch with pack rewrite
+Read coalescing ──enhances──> Ranged read
+Crash oracle on mock ──requires──> mock ack model per backend class
+Several mounts (#92, later) ──requires──> Writer fence
 ```
 
-### Dependency Notes
+### Dependency notes
 
-- **#22 requires #21:** The worker pool is safe only after the take-out pattern is gone and no global lock serializes callbacks. Research-note steps 1-5 make the daemon correct under any concurrency even at N=1, so they are worth doing whatever S1 says.
-- **Log order requires the inode lock:** replay refuses the mount if two creates were logged out of allocation order.
-- **#62 and #67 touch the same marker:** both add a line to the `FORMAT` marker (`hash`, and a chunker line). Plan one marker-parsing change, not two, and keep the temp-file + rename + dir-sync write.
-- **#62 and #19 interact:** a prolly-tree store would hold node IDs inside nodes, so a later rehash must rebuild trees as it does for manifests. Decide #19 before an adoption, not before the prototype.
-- **#67 does not need #19:** The issue says not to block on the tree migration. File manifests already cut by entry ID, so the "tree fixed, chunk size varied" benchmark axis is true by construction.
-- **#62 conflicts with a mounted store (offline version):** The mount lock gives a clear refusal.
-- **Benchmark harness is shared:** #19 and #67 both use the Boost trees and successive versions. Build one dataset runner.
+- Publish before log: the log's seal on S3 is the same primitive as the root publish, so build and measure publish first.
+- GC without punch: `can_punch() == false` already makes GC keep dead records and compact; on S3 this becomes the only path, so compaction cost and pack size matter earlier than on local FS.
+- Direct `std::fs` use outside `PackIo` (C): `metadata/src/segment/{writer,reader,switch}.rs`, `metadata/src/wal/*`, `metadata/src/mount_lock.rs`, `metadata/src/gc/mod.rs` (gc-tmp), `chunk-store/src/extsort.rs`, `slicefs-cli/src/{ctl,header,seed,gc,scrub,stats,roots,...}.rs` (not audited line by line). Metadata nodes already go through `ChunkStore` (`metadata/src/store_io.rs`), so the prolly maps are already behind `PackIo`. `cas-local` is dead v1 code.
 
----
+## MVP Definition (for the prototypes and the ADR)
 
-## Conflicts Between Sources (Flag, Do Not Resolve Here)
+### Every prototype must show
 
-| Topic | Issue text says | Research note / code says | Needs |
-|-------|-----------------|---------------------------|-------|
-| Log append and locks (#21) | "Never hold a lock during disk I/O"; the log append takes a short mutex only to get the LSN and position, and data is copied outside the lock. | Append each record while the inode lock is held, right after the apply, so that replay order equals apply order. | Decide that the append under the inode lock is a memory copy plus an LSN, with the disk write and the sync on the flusher. Confirm it with the harness. |
-| Mechanism of #22 | "Configure `fuser` with more than one worker thread (a mount option)." | The vendored fuser refuses `n_threads != 1` and `clone_fd` outside Linux. The note recommends one fuser reader thread and a SliceFS-owned worker pool, the same on both platforms. Linux `n_threads` stays a later option. | Treat #22 as the worker pool, not a fuser option. Update the issue text at roadmap time. |
-| #19 file manifests | Lists offset-indexed file manifests as new work. | Already built (content-cut tree with byte lengths). | Reduce #19 to the metadata maps. |
-| #62 and release builds | Needs a second algorithm for tests only. | Only `blake3-256` is registered in release builds. | Decision on a real second hasher (see Open Questions). |
+- [ ] Immutable put, ranged read, list with cursor, delete on local FS, S3 and the mock
+- [ ] Atomic publish with expected version, on all three (rename on local, `If-Match` or create-if-absent on S3)
+- [ ] Log append with an explicit ack rule and seal, on all three
+- [ ] Writer fence on S3 and locally
+- [ ] Capability query that drives GC (punch vs rewrite) and the lookup path (mmap vs `read_at`)
+- [ ] Batch verbs (`exists_many`, `get_ranges`) on all three backends
+- [ ] One pushdown op (suggest `exists_many` or `copy_ranges`) done by the mock with a host fallback path, to prove the hook
+- [ ] Mock with a dirty/durable model and an ack = durable model, plus 412/409 faults
 
----
+### Score on (from the milestone gate)
 
-## MVP Definition
+- Bench numbers (local FS no loss; S3 requests per commit and per GB read)
+- Backend fit (how many `Unsupported` or emulations per backend)
+- Crash semantics (can the mock prove what S3 promises)
+- Code impact (lines moved; direct `std::fs` sites removed)
 
-### Launch With (v2.2 core)
+### Defer
 
-- [ ] Spikes S2 then S1, then S3-S7, with the stress harness — their results decide the conditional rows
-- [ ] #21: shared per-inode state, lock rank + checker, log append under the lock, narrowed global locks, read while write, rebase flusher and dirty budget
-- [ ] #22: reader + worker pool, N configurable, default 1; default raised on Linux first
-- [ ] #62: offline `slicefs rehash` with durable map, manifest rebuild, atomic switch, progress, `--dry-run`, tests with the test hasher
-- [ ] #67: store-wide profile in the marker, all `CHUNK_*` uses converted, benchmark scripts and report, default kept
-- [ ] #19: one-map prototype and benchmark, written decision
-
-### Add After Validation (v2.2.x)
-
-- [ ] macOS pool above N=1 — after S1 shows overlap and out-of-order replies work
-- [ ] WAL group commit — after S6 shows a large gain
-- [ ] Gate generation switch — after S5 shows long waits
-- [ ] Rehash resume and verify-after-copy — if the first long run needs them
-- [ ] Per-worker packs — only if S3 shows the single appender is the limit
-
-### Future Consideration (v2.3+)
-
-- [ ] Online rehash with online GC
-- [ ] Prolly-tree metadata migration and snapshot diff for sync
-- [ ] Rechunk tool for an existing store (a new profile applied to old data)
-- [ ] Real second hash algorithm in release builds (if the user decides it)
-- [ ] Idle-merge control (#141), several roots and refs (#86-#92), index layout (#110), GC tuning (#121)
-
----
+- Read cache tuning, hot/cold, Express append, the NVMe backend and real offload programs.
 
 ## Feature Prioritization Matrix
 
-| Feature | User Value | Implementation Cost | Priority |
-|---------|------------|---------------------|----------|
-| Stress harness | HIGH | MEDIUM | P1 |
-| S2 pack fsync off the store lock | HIGH | MEDIUM | P1 |
-| Per-inode shared state, lock rank, log order | HIGH | HIGH | P1 |
-| Read while write | HIGH | HIGH | P1 |
-| Rebase flusher + dirty budget | HIGH | HIGH | P1 |
-| Worker pool (Linux) | HIGH | HIGH | P1 |
-| Offline `rehash` | MEDIUM | HIGH | P1 (the user chose #62 for this milestone) |
-| Store-wide chunk profile + benchmark | MEDIUM | MEDIUM | P1 |
-| Prolly prototype + benchmark | MEDIUM | MEDIUM | P2 |
-| macOS pool above N=1 | MEDIUM | MEDIUM | P2 (S1) |
-| WAL group commit | MEDIUM | MEDIUM | P2 (S6) |
-| Gate generation switch | MEDIUM | HIGH | P2 (S5) |
-| Rehash resume + verify | MEDIUM | MEDIUM | P2 |
-| Online rehash | LOW | HIGH | P3 |
-| Per-worker packs, writeback cache, persistent extent map | LOW | HIGH | P3 (spike-driven) |
+| Feature | Value | Cost | Priority |
+|---|---|---|---|
+| Immutable put / ranged read / list / delete | HIGH | LOW | P1 |
+| Atomic publish with version | HIGH | HIGH | P1 |
+| Durable log append and seal | HIGH | HIGH | P1 |
+| Writer fence | HIGH | HIGH | P1 |
+| Capability query, error kinds | HIGH | LOW | P1 |
+| Batchable verbs (`exists_many`, `get_ranges`, `delete_many`) | HIGH | MEDIUM | P1 |
+| Host-only items optional in the contract (device-implementable trait) | HIGH | MEDIUM | P1 |
+| Optional pushdown capability with host fallback (trait hooks and mock) | MEDIUM | MEDIUM | P1 (hooks), P3 (real programs) |
+| Mock with S3 fault modes | HIGH | MEDIUM | P1 |
+| Active-pack path (append + seal, local positional extension) | HIGH | HIGH | P1 |
+| Streaming upload, bounded memory | MEDIUM | MEDIUM | P2 |
+| Read coalescing and cache | MEDIUM | MEDIUM | P2 |
+| Typed kinds with cache flag | LOW | LOW | P2 |
+| Express append, hot/cold, NVMe backend, real offload programs | LOW now | HIGH | P3 |
 
----
+## Open points (flag for phase research)
 
-## Comparable Systems
-
-| Capability | Comparable systems | Our approach |
-|------------|--------------------|--------------|
-| Parallel request handling | libfuse `fuse_session_loop_mt`: each worker reads, handles and replies; the server does its own locking. Kernel file systems: per-inode lock with a fixed rank. | One reader, a SliceFS worker pool, per-inode locks by inode number. Same model on both platforms because FUSE-T gives no safe multi-reader stream. |
-| Commit vs writers | jbd2, btrfs, ZFS: writers join the open transaction, the commit waits for the drain, a new transaction opens at once. | Keep the shared/exclusive gate for now. Generation switch only if S5 shows stalls. |
-| Dirty-data control | Linux writeback and ZFS: soft threshold wakes a flusher, then a smooth sleep for the writer, a hard wait at the cap. | Same shape, with a SliceFS rebase flusher. |
-| Hash change | git: new object format plus a local ID map and full re-hash; old clients fail. restic and borg: copy into a new repository; borg `transfer` is resumable, with `--dry-run`. | Rewrite into the same store, then switch the root. Durable ID map. Offline first. |
-| Chunk parameters | restic, kopia: fixed at creation. borg: per archive, `recreate`/`transfer` to change at a space cost. casync/desync: `min:avg:max` option. | Fixed per store at creation, recorded in the marker. |
-| Prolly trees | Noms, Dolt: history-independent, structural sharing, diff by root hash. Node size aims at about 4 KB, boundary probability depends on the current node size. | Prototype for one map. The file manifest already uses the idea. |
-
----
-
-## Open Questions for the Roadmap
-
-1. Which second hash algorithm gets registered in release builds, if any? Without one, `rehash` has no user-visible target. This is the user's decision (one-way for new IDs on disk).
-2. Does rehash stay offline-only in v2.2? The research says yes. Online needs a GC protocol for unreachable new objects.
-3. #21 vs the research note on the log append lock (see Conflicts).
-4. #22 mechanism: worker pool vs fuser threads (see Conflicts).
-5. Exact `fastcdc` bounds for min, avg and max in the pinned version. Check before the validation rules are fixed.
-6. Where the chunk profile is set: `seed` only, or also `mount` on an empty store. Recommend creation time only.
+- Latency and PUT/LIST price of S3: not fetched; measure in the S3 prototype.
+- Directory fsync rules on Linux for the exact crash order we rely on: our code does it; no man page fetched for it.
+- APFS conditions for `F_PUNCHHOLE`: our code calls it with a probe; no vendor page read.
+- MinIO and GCS consistency statements, R2 list order and size limits.
+- SlateDB manifest CAS and fencing details (RFC 0001), whether ZeroFS uses SlateDB.
+- NVMe KV Store option bit positions, Retrieve offset, durability of a Store completion without Flush: re-read spec 1.0e (tables were lost in text extraction) when the milestone opens.
+- Computational Programs 1.0 spec PDF itself (command fields, program types such as eBPF, limits, `MAXACT`): not found; the details here come from the UNH-IOL conformance plan and SNIA slides. Read the spec before any program design.
+- Whether any vendor ships downloadable program types, and which simulator can run CP/SLM: not researched (implementation is postponed).
+- AWS UploadPartCopy ranges and a batch-HEAD equivalent: not fetched.
+- Classic borg, bupstash, casync, IPFS blockstore, and OpenDAL `Capability` fields: not covered.
 
 ## Sources
 
-Repository (HIGH, primary):
-- `.planning/PROJECT.md`; GitHub issues #19, #21, #22, #62, #67, #127
-- `docs/research/multithreaded-request-handling.md` (itself cites kernel docs: FUSE, locking, directory-locking, journalling, writeback)
-- `docs/design/chunk-store.md` (file manifest, object IDs and hash, splice)
-- `crates/chunk-store/src/hash.rs`, `crates/chunk-store/src/file.rs`, `crates/chunk-store/src/lib.rs` (`CHUNK_*`, `Options`), `crates/slicefs-cli/src/content.rs` (marker, `--hash`)
+Tags: P = fetched this session, S = search snippet or second-hand, C = SliceFS code.
 
-External (tiers from the confidence seam: fetched docs LOW, cross-checked search MEDIUM; used for expected behavior only, not for decisions):
-- Git hash function transition design, git-scm.com docs, `hash-function-transition` (fetched; MEDIUM after cross-check with prior knowledge)
-- restic docs, "Working with repositories" (chunker parameters fixed at creation, `copy`, `migrate`, `prune --repack-uncompressed`) (fetched; MEDIUM)
-- borg docs, `borg transfer` (latest) and `borg recreate` (fetched; MEDIUM); a web search summary of the Borg 2 man pages agrees
-- Dolt, "How to Chunk Your Database into a Merkle Tree" (2022 blog) and the Dolt prolly-tree architecture page (fetched; MEDIUM). Note: the "Weibull" claim in a 2025 Dolt post was found only through a search summary and is LOW. The pages fetched say the target distribution is chosen by the implementer and "pseudo-Gaussian" in the figure.
-- docs.rs `prolly-map` 0.7.2 (fetched; maturity and SHA-256 node IDs; MEDIUM)
-- kopia splitter behavior: community forum posts only (LOW). The 16:64:256 `--chunk-size` default is from desync (a casync-compatible tool), not casync (LOW).
+- S1 AWS, conditional writes: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html (P)
+- S2 AWS, S3 strong consistency: https://aws.amazon.com/s3/consistency/ (P)
+- S3 AWS, multipart limits: https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html (P)
+- S4 AWS, append to objects in directory buckets: https://docs.aws.amazon.com/AmazonS3/latest/userguide/directory-buckets-objects-append.html (P)
+- S5 AWS, ListObjectsV2: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html (P)
+- S6 AWS, DeleteObject: https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html (P)
+- S7 AWS, S3 pricing (partial: GET price, 128 KB IA minimum, RenameObject exists): https://aws.amazon.com/s3/pricing/ (P)
+- S8 Cloudflare R2, S3 API support: https://developers.cloudflare.com/r2/api/s3/api/ (P)
+- S9 Google Cloud Storage, request preconditions: https://docs.cloud.google.com/storage/docs/request-preconditions (P)
+- S10 MinIO conditional writes: https://www.min.io/blog/leading-the-way-minios-conditional-write-feature-for-modern-data-workloads and https://docs.min.io/aistor/developers/s3-api-compatibility/ (S; the blog claim that AWS lacks If-Match is wrong, see S1)
+- S11 NVMe Key Value Command Set Specification 1.0e (2024-07-01), text extracted locally (key size 16 B, atomic Store and Delete, List order, Retrieve): https://nvmexpress.org/wp-content/uploads/NVM-Express-Key-Value-Command-Set-Specification-1.0e-2024.07.01-Ratified.pdf (P, partial: tables lost)
+- S12 SNIA, NVMe KV standard Q&A: https://snia.org/blog/2020/nvme-key-value-standard-qa (P)
+- S13 libnvme KV opcodes: https://man.archlinux.org/man/nvme_kv_opcode-libnvme3.2.en (P)
+- S14 linux-nvme list, KV via passthrough: https://lists.infradead.org/pipermail/linux-nvme/2023-August/041702.html (P)
+- S15 SNIA Key Value Storage API v1.0/1.1 and standard (List returns keys from a start key in no sorted order): https://www.snia.org/sites/default/files/technical-work/kvsapi/release/SNIA-Key-Value-Storage-API-v1.0.pdf (S, PDF not readable)
+- S16 man7 rename(2): https://man7.org/linux/man-pages/man2/rename.2.html (P)
+- S17 man7 fallocate(2): https://man7.org/linux/man-pages/man2/fallocate.2.html (P)
+- S18 restic, repository design: https://restic.readthedocs.io/en/stable/100_references.html (P)
+- S19 restic `Backend` interface: https://raw.githubusercontent.com/restic/restic/master/internal/backend/backend.go (P)
+- S20 kopia `blob.Storage`: https://raw.githubusercontent.com/kopia/kopia/master/repo/blob/storage.go (P)
+- S21 rustic_core backend traits: https://raw.githubusercontent.com/rustic-rs/rustic_core/main/crates/core/src/backend.rs and https://raw.githubusercontent.com/rustic-rs/rustic_core/main/crates/backend/src/lib.rs (P)
+- S22 borgstore: https://github.com/borgbackup/borgstore (P, README only)
+- S23 libgit2 ODB backend: https://raw.githubusercontent.com/libgit2/libgit2/main/include/git2/sys/odb_backend.h (P)
+- S24 libgit2 refdb backend: https://raw.githubusercontent.com/libgit2/libgit2/main/include/git2/sys/refdb_backend.h (P)
+- S25 go-datastore: https://raw.githubusercontent.com/ipfs/go-datastore/master/datastore.go (P)
+- S26 Perkeep blobserver: https://raw.githubusercontent.com/perkeep/perkeep/master/pkg/blobserver/interface.go (P)
+- S27 SlateDB design overview: https://slatedb.io/docs/design/overview/ (P, partial)
+- S28 ZeroFS: https://www.zerofs.net/ and https://github.com/Barre/ZeroFS (P)
+- S29 JuiceFS architecture: https://juicefs.com/docs/community/architecture/ (P)
+- S30 desync store interfaces: https://raw.githubusercontent.com/folbricht/desync/master/store.go (P)
+- S31 Rust `object_store` trait: https://docs.rs/object_store/latest/object_store/trait.ObjectStore.html (P)
+- S32 Delta Lake on S3 (LogStore, put-if-absent): https://delta.io/blog/2022-05-18-multi-cluster-writes-to-delta-lake-storage-in-s3/ and https://docs.delta.io/delta-storage/ (S)
+- S33 NVMe computational storage release (Computational Programs and SLM command sets, 2024-01-16): https://nvmexpress.org/?p=19435 (P, press release; details thin)
+- S34 NVMe 2.1 changes (lists Computational Programs Command Set Specification 1.0): https://nvmexpress.org/wp-content/uploads/NVM-Express-Revision-2.1-Changes-09_05_24.pdf (S, via search)
+- S35 SNIA, NVMe computational storage standards (TP4091, TP4131, device-defined vs downloadable, command list): https://snia.org/sites/default/files/2025-05/SNIA-SDC23-Malone-Martin-NVMe-Computational-Storage-Standards.pdf and https://www.snia.org/sites/default/files/PM-Summit/2022/PMCS22-Bates-Malone-NVMe-Computational-Storage-Update-on-Standard.pdf (S, snippets; the first PDF is encrypted)
+- S36 NVMe Subsystem Local Memory Specification 1.0a (2024-08-01), text extracted locally: https://nvmexpress.org/wp-content/uploads/NVM-Express-Subsystem-Local-Memory-Specification-1.0a-2024.08.01-Ratified.pdf (P)
+- S37 UNH-IOL Computational Programs conformance plan v24.0, target spec CP 1.0 (command and log page names, activation and sanitize behavior), text extracted locally: https://www.iol.unh.edu/sites/default/files/testsuites/nvme/v24/UNH-IOL_Computational_Programs_Conformance_v24.0_2025.07.29.pdf (S, a test plan, not the spec)
+- S38 The Register and Computer Weekly on the release: https://www.theregister.com/2024/01/17/nvme_specs_get_an_update/ and https://www.computerweekly.com/news/366567258/NVM-Express-boosts-computational-storage-standards (S)
+- C: `crates/chunk-store/src/pack_io.rs`, `crates/chunk-store/src/mem.rs`, `crates/chunk-store/src/extsort.rs`, `crates/metadata/src/{mount_lock.rs, store_io.rs}`, `crates/metadata/src/segment/{writer,switch}.rs`, `crates/metadata/src/wal/mod.rs`, `crates/slicefs-cli/src/ctl.rs`, `crates/slicefs-traits/src/key.rs`
+
+---
+*Feature research for: storage-backend abstraction, SliceFS v2.5*
+*Researched: 2026-12-02*

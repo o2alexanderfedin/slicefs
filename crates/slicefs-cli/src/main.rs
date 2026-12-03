@@ -2,9 +2,15 @@
 //!
 //! Parses the CLI arguments and dispatches to the appropriate subcommand.
 
-use slicefs_cli::{cli, gc, mount, rehash, scrub, seed, snapshot, stats, unmount};
+use slicefs_cli::{cli, gc, mount, pins, rehash, roots, scrub, seed, stats, unmount};
 use clap::Parser;
 use cli::{Cli, Cmd};
+
+/// The `--json` error line: one JSON object, with the message escaped
+/// (quotes, backslashes, newlines and control characters).
+fn json_error(e: &dyn std::error::Error) -> String {
+    serde_json::json!({ "error": e.to_string() }).to_string()
+}
 
 fn main() {
     // The allocator first, before any thread starts, for every command:
@@ -16,7 +22,7 @@ fn main() {
 
     let dirty = cli.command.dirty_config();
     match cli.command {
-        Cmd::Mount { mountpoint, store, noatime, allow_other, cache_size, wal_strategy, snapshot, auto_snapshot, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, workers, .. } => {
+        Cmd::Mount { mountpoint, store, noatime, allow_other, cache_size, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, workers, meta_cache_size, root, commit, temp, .. } => {
             let dirty = dirty.expect("mount has dirty values");
             if let Err(e) = mount::run_mount(
                 &store,
@@ -25,8 +31,6 @@ fn main() {
                 allow_other,
                 cache_size,
                 wal_strategy.as_deref(),
-                snapshot.as_deref(),
-                auto_snapshot,
                 backend.as_deref(),
                 force,
                 commit_interval,
@@ -36,9 +40,14 @@ fn main() {
                 chunk_profile,
                 dirty,
                 workers,
+                meta_cache_size,
+                root.as_deref(),
+                commit.as_deref(),
+                temp,
+                json,
             ) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs mount error: {e}");
                 }
@@ -48,17 +57,17 @@ fn main() {
         Cmd::Unmount { mountpoint, store } => {
             if let Err(e) = unmount::run_unmount(&mountpoint, store.as_deref()) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs unmount error: {e}");
                 }
                 std::process::exit(1);
             }
         }
-        Cmd::Seed { store, source_dir, hash, chunk_profile } => {
-            if let Err(e) = seed::run_seed_with(&store, &source_dir, hash.as_deref(), chunk_profile) {
+        Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt } => {
+            if let Err(e) = seed::run_seed_with_salt(&store, &source_dir, hash.as_deref(), chunk_profile, boundary_salt) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs seed error: {e}");
                 }
@@ -68,7 +77,7 @@ fn main() {
         Cmd::Gc { store, full } => {
             if let Err(e) = gc::run_gc_mode(&store, full) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs gc error: {e}");
                 }
@@ -78,19 +87,9 @@ fn main() {
         Cmd::Rehash { to, dry_run, store } => {
             if let Err(e) = rehash::run_rehash(&store, &to, dry_run) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs rehash error: {e}");
-                }
-                std::process::exit(1);
-            }
-        }
-        Cmd::Snapshot { action } => {
-            if let Err(e) = snapshot::run_snapshot(action) {
-                if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
-                } else {
-                    eprintln!("slicefs snapshot error: {e}");
                 }
                 std::process::exit(1);
             }
@@ -98,7 +97,7 @@ fn main() {
         Cmd::Stats { store } => {
             if let Err(e) = stats::run_stats(&store, json) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs stats error: {e}");
                 }
@@ -108,9 +107,43 @@ fn main() {
         Cmd::Scrub { store } => {
             if let Err(e) = scrub::run_scrub(&store, json) {
                 if json {
-                    eprintln!("{{\"error\": \"{e}\"}}");
+                    eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs scrub error: {e}");
+                }
+                // 1: damage found; 2: scrub could not run (no store, a
+                // refused store or header, segments that do not load, a
+                // temp file error of a sorter).
+                let code = if e.downcast_ref::<scrub::DamageFound>().is_some() { 1 } else { 2 };
+                std::process::exit(code);
+            }
+        }
+        Cmd::Root { cmd } => {
+            if let Err(e) = roots::run_root(cmd, json) {
+                // A closed stdout (`| head -1`): the reader wants no more
+                // output. Not an error of the command (exit 0, no message).
+                if roots::is_broken_pipe(&*e) {
+                    std::process::exit(0);
+                }
+                if json {
+                    eprintln!("{}", json_error(&*e));
+                } else {
+                    eprintln!("slicefs root error: {e}");
+                }
+                std::process::exit(1);
+            }
+        }
+        Cmd::Pin { cmd } => {
+            if let Err(e) = pins::run_pin(cmd, json) {
+                // A closed stdout (`| head -1`): the reader wants no more
+                // output. Not an error of the command (exit 0, no message).
+                if roots::is_broken_pipe(&*e) {
+                    std::process::exit(0);
+                }
+                if json {
+                    eprintln!("{}", json_error(&*e));
+                } else {
+                    eprintln!("slicefs pin error: {e}");
                 }
                 std::process::exit(1);
             }

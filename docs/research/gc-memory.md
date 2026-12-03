@@ -288,13 +288,195 @@ for the sort.
 
 ### Not done
 
-- `.idx` decode in windows (item 3 of the sketch): not done (see above),
-  so #207 is only partly done; keep it open or split this part out.
+- `.idx` decode in windows (item 3 of the sketch): done later, see "After
+  the `.idx` read in windows" and "The writer and the full GC with no
+  per-pack list" below.
 - A `ChunkStore` opened with `open_with` and the default options has no
   `gc_tmp_dir`, so every GC on it (now also a normal GC) fails; no caller
   in the tree does this.
 - A writable open removes all of `gc-tmp`; on a file system without
   `flock`, an offline command can remove the temp files of a running GC
   of a mount, which then fails (safely, nothing deleted).
-- `slicefs scrub` still keeps all content keys of all roots in RAM
-  (`collect_content_keys`), O(files x roots); a follow-up issue is needed.
+- `slicefs scrub` kept all content keys of all roots in RAM
+  (`collect_content_keys`), O(files x roots). Fixed by phase 29: scrub now
+  uses the streaming walk of the mark. See "Scrub (#210)" below.
+
+## Scrub (#210)
+
+Phase 29 changed `slicefs scrub`. It now uses the walk of the GC mark: the
+keys and the object IDs go through two external sorters, and each object
+is read one time. The path pass (only after damage) walks the directories
+of each root and keeps one path of the walk in RAM.
+
+### How it was measured
+
+`GCMEM_SCRUB_ONLY=1 scripts/gc-memory/run.sh 30000 300000`, same machine
+as above (OrbStack Linux VM, 32 CPUs, 16 GiB RAM). For each N, the script
+makes the store with `slicefs seed`, makes 1 snapshot, and then:
+
+1. It runs a clean `slicefs scrub` (exit 0).
+2. It changes the last digit of the stored content of file N/2 in its
+   `.pack` file (the tiny content is stored as-is, so the script finds it
+   by its text).
+3. It runs scrub again. This scrub must exit 1 and print the path of file
+   N/2 under `live:` and under `snapshot 1:`. So the path pass walked both
+   roots to that file.
+
+The steps gc, gc --full and rehash do not run in this mode. Rev of the
+measured code: 5fc1a20. The log is
+`.planning/phases/29-scrub-damage-report/runs/gc-memory-scrub.log`.
+
+### Results
+
+Peak RSS in MiB, anon in parentheses. MB/s is the store size in MB
+(10^6 bytes) divided by the wall time of the clean scrub.
+
+| N files | snapshots | store MiB | objects verified | scrub RSS (anon) MiB / wall s | scrub MB/s | damaged scrub RSS (anon) MiB / wall s | bad objects |
+|---|---|---|---|---|---|---|---|
+| 30,000 | 1 | 16.4 | 120,002 | 29.0 (22.1) / 0.46 | 37.5 | 29.3 (22.2) / 0.94 | 1 |
+| 300,000 | 1 | 205.6 | 1,200,002 | 97.0 (45.4) / 6.39 | 33.7 | 96.7 (44.8) / 11.88 | 1 |
+
+A second run at 300,000 files (with `GCMEM_HEAPTRACK=1`, a store of the
+same size) gave anon 37.3 MiB for the clean scrub (wall 5.94 s) and
+55.0 MiB for the damaged scrub (wall 10.86 s).
+
+### The pass rule and its result
+
+The rule was set before the run: the anon peak at 300,000 files is at most
+1.25 x the anon peak at 30,000 files + 8 MiB, for the clean and for the
+damaged scrub. Anon is the memory of the whole process.
+
+| Scrub | anon 30k | limit | anon 300k (first run) | anon 300k (second run) | Result |
+|---|---|---|---|---|---|
+| clean | 22.1 MiB | 35.6 MiB | 45.4 MiB | 37.3 MiB | FAIL |
+| damaged | 22.2 MiB | 35.75 MiB | 44.8 MiB | 55.0 MiB | FAIL |
+
+The whole-process rule fails. The heap sites below show where the growth
+comes from.
+
+### Where the memory comes from
+
+Heaptrack, clean scrub at 300,000 files: peak heap 60.22 MB.
+
+- 34.7 MB: the decoded `.idx` entries of one pack, at the open of the
+  store (`decode_index` in `ChunkStore::load`, `lib.rs:1579`).
+- 24.1 MB: the bytes of that `.idx` file (`pack_io.rs:427`).
+- 1.3 MB: the Bloom filter of an index run (`run.rs:769`).
+- No site of `scrub.rs`, of `scrub_objects` or of a sorter is at the peak.
+
+So about 58.8 MB of the 60.2 MB peak is the open of the store. This is
+item 3 of the sketch above ("Decode `.idx` files in windows"): about
+120 bytes per object of the pack, bounded by the pack limit (64 MiB). It
+is open (see "Not done" of #207). A store of more files does not make this
+part larger once the pack is at the pack limit; this was not measured
+here.
+
+Limits of the instrument:
+
+- The anon value is a sample every 50 ms, so it can miss a short peak. On
+  the same clean scrub, heaptrack saw a 60.22 MB heap peak while the
+  sampler read 37.3 MiB anon.
+- Two runs at 300,000 files gave values that differ by up to 10 MiB. This
+  is more than the 8 MiB of the rule.
+- The clean scrub at 30,000 files ran 0.46 s, so its anon value is a lower
+  limit too.
+- All four values at 300,000 files are above the limit, so these limits do
+  not change the FAIL.
+
+### Conclusion
+
+- The state of scrub itself does not grow with the object count: the
+  walk, the sorters and the report are not at the heap peak (SCRB-01
+  holds for scrub).
+- The peak of the whole process grows with the objects of one pack, up to
+  the pack limit. That is the open item 3 of #207. It is not fixed in
+  phase 29.
+- Run time: 33.7 to 37.5 MB/s on these stores of tiny files.
+- The 1,000,000-file row is not measured. It is left for a later run by
+  hand.
+
+### After the `.idx` read in windows (#207 item 3)
+
+The open of the store now reads a `.idx` in windows of 16,384 entries
+(about 0.8 MB of file bytes, 1.2 MB decoded): pass 1 checks the magic,
+the CRC, the version and the count; pass 2 decodes each window and
+replays it into the memtable. For the pack at the high-water mark it also
+keeps the `(offset, end)` of each record below the mark (16 bytes per
+record) for the gap check. The whole file and the whole decoded list are
+no longer in RAM at the same time.
+
+Same command (`GCMEM_SCRUB_ONLY=1 scripts/gc-memory/run.sh 30000 300000`),
+same machine, rev b7d8ea6 plus the working tree of the fix. The log is
+`.planning/debt-v2.3/gc-memory-scrub-idx-windows.log`.
+
+| N files | scrub RSS (anon) MiB / wall s | damaged scrub RSS (anon) MiB / wall s |
+|---|---|---|
+| 30,000 | 28.8 (21.1) / 0.47 | 28.7 (22.5) / 0.92 |
+| 300,000 | 71.6 (27.7) / 5.63 | 72.5 (28.9) / 20.50 |
+
+| Scrub | anon 30k | limit (1.25 x + 8 MiB) | anon 300k | before the fix | Result |
+|---|---|---|---|---|---|
+| clean | 21.1 MiB | 34.4 MiB | 27.7 MiB | 45.4 MiB | PASS |
+| damaged | 22.5 MiB | 36.1 MiB | 28.9 MiB | 44.8 MiB | PASS |
+
+Heaptrack, clean scrub at 300,000 files (`GCMEM_HEAPTRACK=1`, log
+`.planning/debt-v2.3/gc-memory-scrub-heaptrack.log`): peak heap 30.57 MB,
+before the fix 60.22 MB.
+
+- 21.4 MB: the memtable of the index, with the records above the
+  high-water mark (`index.rs:654`, from the replay). A read-only open
+  cannot flush it to a run. It grows with the records that the last
+  writer did not flush.
+- 5.6 MB: the `(offset, end)` spans of the pack at the high-water mark, for
+  the gap check (16 bytes per record).
+- 1.3 MB: the Bloom filter of an index run.
+- 0.8 MB: one window of the `.idx` read.
+
+The `.idx` file bytes and the decoded list of a whole pack are no longer at
+the peak. The locality cache fill still reads a `.idx` whole, but only one
+of at most 65,536 entries (`locality::MAX_ENTRIES`, about 3.6 MB).
+
+### GC and rehash after the windowed read
+
+A GC that compacts or punches a pack now reads its `.idx` in windows too,
+and puts each current entry at once into the tombstones (a victim) or the
+copies. Before, it held the decoded entries, then the victims and the
+copies, then the tombstones of the same pack. A punch still keeps the
+current entries of its pack (it needs the records between kept ones).
+
+`GCMEM_HEAPTRACK=1 scripts/gc-memory/run.sh 300000`, same machine, one
+store made by each run. Before: develop 938bea4. Logs:
+`.planning/debt-v2.3/gc-memory-gc-before.log` and `-after.log`.
+
+| Heap peak (heaptrack) | before | after |
+|---|---|---|
+| `gc` | 26.9 MB | 38.1 MB (1) |
+| `gc --full` | 92.0 MB | 13.8 MB |
+| `rehash --to sha256` | 221.3 MB | 147.1 MB (2) |
+
+(1) `gc` compacts no pack here. Its peak site is the read of index run
+pages (`run.rs:526`, 5.2 MB before, 25.3 MB after). It depends on the run
+layout of each new store (background merges), not on this change.
+
+(2) At that point the peak site of the rehash was the entry list of the
+active pack (75.5 MB). The next change removed it, see below.
+
+### The writer and the full GC with no per-pack list
+
+- A writer (a mount, `seed`, `rehash`) puts the `.idx` entries of the pack
+  that it fills now into an external sort: 4 MiB in RAM, then sorted temp
+  files in `<store>/idx-tmp/`. The seal streams them into the `.idx`.
+  Without a temp folder (a store in RAM, the tests) they stay in a list.
+- Clearing the exact bit of a `.idx` (`gc_distrust`) reads and writes the
+  file in windows.
+- A full GC asks "is this ID of this pack dead?" with a merge join of the
+  pack's entries (ID order) and the sorted dead records, not with a set of
+  the dead IDs of the pack.
+
+Same run, log `.planning/debt-v2.3/gc-memory-writer-spill.log`:
+
+| Heap peak (heaptrack) | develop 938bea4 | after #223 | now |
+|---|---|---|---|
+| `gc --full` | 92.0 MB | 13.8 MB | 13.8 MB |
+| `rehash --to sha256` | 221.3 MB | 147.1 MB | 101.8 MB |
+| `seed` peak RSS (no heaptrack) | 171.6 MiB | 171.6 MiB | 119.2 MiB |

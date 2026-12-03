@@ -133,10 +133,9 @@ fn write_and_crash(store: &Path, config: WalConfig, pieces: usize) {
 /// check of the content.
 fn reload_and_replay(store: &Path, pieces: usize) -> usize {
     let segs = store.join("segments");
-    let (root, snaps) = load_store_from_segments(&segs).unwrap();
+    let (root, _registry) = load_store_from_segments(&segs).unwrap();
     let io = open_io(store);
     let mut meta = DictMetadataStore::load_from_root(io.clone(), &root.unwrap()).unwrap();
-    meta.set_snapshots(snaps);
     meta.set_wal(create_wal(WalConfig::PerOp, store, 99).unwrap());
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
 
