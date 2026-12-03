@@ -100,11 +100,12 @@ fn a_hit_on_a_late_pack_is_durable_after_the_commit() {
             wait_parked(f, Space::Blob, "put", 1);
             let new = open(&world);
             commit(&*new, 1);
-            f.hold(Space::Blob, "put", false).unwrap();
-            // Its own sync fails, so the pack is lost at the crash.
+            // Its own sync fails, so the pack is lost at the crash. The fault
+            // is there before the put goes on.
             if model == CrashModel::DirtyWindow {
                 fails(&world, Space::Blob, "sync", Fault::SyncFails, 1);
             }
+            f.hold(Space::Blob, "put", false).unwrap();
             let _ = b.join().unwrap();
             f.clear();
             new
@@ -144,8 +145,8 @@ fn a_late_pack_of_an_older_epoch_gives_no_hit_to_the_session_after() {
         wait_parked(f, Space::Blob, "put", 1);
         let new = open(&world);
         commit(&*new, 1);
-        f.hold(Space::Blob, "put", false).unwrap();
         fails(&world, Space::Blob, "sync", Fault::SyncFails, 1);
+        f.hold(Space::Blob, "put", false).unwrap();
         b.join().unwrap().unwrap_err();
         f.clear();
     });
