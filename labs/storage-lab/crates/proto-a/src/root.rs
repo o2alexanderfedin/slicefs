@@ -53,6 +53,9 @@ pub struct Root {
     pub covers: BTreeMap<u64, u64>,
     /// The number of the Dead file.
     pub dead: Option<u64>,
+    /// The last GC that changed `dead`. A number never comes again, also when
+    /// `dead` is empty again.
+    pub gc: u64,
     /// The version of the published head.
     pub version: u64,
     pub head: Option<HeadRecord>,
@@ -79,6 +82,7 @@ impl Root {
             nonce: 0,
             covers: BTreeMap::new(),
             dead: None,
+            gc: 0,
             version: 0,
             head: None,
         }
@@ -115,6 +119,7 @@ impl Root {
         long(self.nonce);
         long(self.version);
         long(self.dead.map_or(0, |n| n + 1));
+        long(self.gc);
         long(self.covers.len() as u64);
         for (log, at) in &self.covers {
             long(*log);
@@ -145,6 +150,7 @@ impl Root {
             Some(u64::from_le_bytes(*a))
         };
         let (epoch, nonce, version, dead) = (long()?, long()?, long()?, long()?);
+        let gc = long()?;
         let mut covers = BTreeMap::new();
         for _ in 0..long()? {
             covers.insert(long()?, long()?);
@@ -172,6 +178,7 @@ impl Root {
             nonce,
             covers,
             dead: dead.checked_sub(1),
+            gc,
             version,
             head,
         })

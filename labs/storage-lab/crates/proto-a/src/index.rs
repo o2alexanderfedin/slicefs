@@ -59,13 +59,13 @@ impl Index {
     }
 
     /// The runs of the newest manifest of an epoch below `before`. `None`:
-    /// there is no good one for this Dead file, and the index is made from
+    /// there is no good one for this GC, and the index is made from
     /// the Idx files. With `claim` the runs get new names, so no older
     /// session can remove them.
     pub fn load(
         fs: &dyn FileStore,
         before: u64,
-        dead: Option<u64>,
+        gc: u64,
         claim: Option<&dyn Fn() -> u64>,
     ) -> Result<Option<Vec<Arc<Run>>>> {
         let nums = list_all(fs, Ns::Manifest)?;
@@ -79,7 +79,7 @@ impl Index {
             let Some((of, list)) = decode(&d) else {
                 continue;
             };
-            if of != dead {
+            if of != gc {
                 // A GC came after it, maybe one of another host.
                 return Ok(None);
             }
@@ -110,13 +110,9 @@ impl Index {
 
     /// Writes the manifest, with only the packs that exist. No GC may be
     /// between its swap and its publish.
-    pub fn save(&self, epoch: u64, known: &BTreeSet<u64>) -> Result<()> {
+    pub fn save(&self, epoch: u64, gc: u64, known: &BTreeSet<u64>) -> Result<()> {
         self.fs.barrier(Ns::Run)?;
-        let (runs, dead) = {
-            let s = self.state.read().unwrap();
-            (s.runs.clone(), s.dead.map(|d| d.key.num))
-        };
-        let d = encode(&runs, dead, known);
+        let d = encode(&self.runs(), gc, known);
         self.fs.put_durable(manifest(epoch), &d)
     }
 
@@ -333,6 +329,7 @@ impl Index {
         &self,
         number: &dyn Fn() -> u64,
         epoch: u64,
+        gc: u64,
         known: &BTreeSet<u64>,
     ) -> Result<()> {
         let mut old = Vec::new();
@@ -358,7 +355,7 @@ impl Index {
         if old.is_empty() {
             return Ok(());
         }
-        self.save(epoch, known)?;
+        self.save(epoch, gc, known)?;
         self.forget(&old)
     }
 
@@ -425,10 +422,10 @@ pub fn all_of(fs: &dyn FileStore, file: &Sorted) -> Result<Vec<[u8; ENTRY]>> {
     Ok(out)
 }
 
-fn encode(runs: &[Arc<Run>], dead: Option<u64>, known: &BTreeSet<u64>) -> Vec<u8> {
+fn encode(runs: &[Arc<Run>], gc: u64, known: &BTreeSet<u64>) -> Vec<u8> {
     let mut d = MAGIC.to_vec();
     let mut long = |n: u64| d.extend_from_slice(&n.to_le_bytes());
-    long(dead.map_or(0, |n| n + 1));
+    long(gc);
     long(runs.len() as u64);
     for r in runs {
         long(u64::from(r.file.key.ns == Ns::Idx) + 2 * u64::from(r.raw));
@@ -451,8 +448,8 @@ struct Listed {
     raw: bool,
 }
 
-/// The Dead file and the runs.
-fn decode(d: &[u8]) -> Option<(Option<u64>, Vec<Listed>)> {
+/// The GC and the runs.
+fn decode(d: &[u8]) -> Option<(u64, Vec<Listed>)> {
     let (d, sum) = d.split_at_checked(d.len().checked_sub(32)?)?;
     if blake3::hash(d).as_bytes() != sum {
         return None;
@@ -464,7 +461,7 @@ fn decode(d: &[u8]) -> Option<(Option<u64>, Vec<Listed>)> {
         Some(u64::from_le_bytes(*a))
     };
     let mut out = Vec::new();
-    let dead = long()?.checked_sub(1);
+    let gc = long()?;
     for _ in 0..long()? {
         let kind = long()?;
         let ns = if kind & 1 == 1 { Ns::Idx } else { Ns::Run };
@@ -477,5 +474,5 @@ fn decode(d: &[u8]) -> Option<(Option<u64>, Vec<Listed>)> {
             raw: kind & 2 != 0,
         });
     }
-    Some((dead, out))
+    Some((gc, out))
 }

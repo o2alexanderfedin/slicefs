@@ -633,6 +633,7 @@ impl Store {
         if root.dead != num {
             let mut next = root.next();
             next.dead = num;
+            next.gc = self.number();
             self.publish(&one, next)?;
         }
         drop(one);
@@ -659,7 +660,7 @@ impl Store {
             self.remove_packs(&mut gone)?;
         }
         let known = self.packs_now();
-        self.index.save(self.epoch, &known)?;
+        self.index.save(self.epoch, self.last_gc(), &known)?;
         // The old runs are out of the manifest, and the old Dead file is out
         // of the head.
         self.index.forget(&c.old)?;

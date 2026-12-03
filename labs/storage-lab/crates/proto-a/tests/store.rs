@@ -468,3 +468,50 @@ fn an_upload_that_is_gone_starts_again() {
     w.crash();
     all_there(&*open(&w, OpenMode::Writer), &all);
 }
+
+/// A4: the disk of host 0 is from before any GC. Host 1 ran GCs until no place
+/// is dead any more. What host 0 has must not be trusted.
+#[test]
+fn a_manifest_from_before_many_gcs_is_not_trusted() {
+    let w = world(CrashModel::AckDurable);
+    let s = open(&w, OpenMode::Writer);
+    let live = objects(1, 10, 500);
+    let gone = objects(2, 10, 500);
+    put(&*s, &live);
+    s.barrier().unwrap();
+    put(&*s, &gone);
+    commit(&*s, 1);
+    // Nothing is dead, so this only makes a local copy of the whole index.
+    gc(&*s, &[live.clone(), gone.clone()].concat()).unwrap();
+    drop(s);
+    let local = w.local().unwrap();
+    let names = || w.faults().unwrap().names(Space::Local);
+    let mut disk = Vec::new();
+    for name in names() {
+        let mut d = vec![0; local.len(&name).unwrap() as usize];
+        local.read_at(&name, 0, &mut d).unwrap();
+        local.remove(&name).unwrap();
+        disk.push((name, d));
+    }
+    // Host 1 has an empty disk.
+    let s = open(&w, OpenMode::Writer);
+    for _ in 0..4 {
+        gc(&*s, &live).unwrap();
+    }
+    none_there(&*s, &gone);
+    commit(&*s, 2);
+    drop(s);
+    for name in names() {
+        local.remove(&name).unwrap();
+    }
+    for (name, d) in disk {
+        local.create(&name).unwrap();
+        local.write_at(&name, 0, &d).unwrap();
+    }
+    let s = open(&w, OpenMode::Writer);
+    none_there(&*s, &gone);
+    put(&*s, &gone);
+    commit(&*s, 3);
+    all_there(&*s, &gone);
+    all_there(&*s, &live);
+}

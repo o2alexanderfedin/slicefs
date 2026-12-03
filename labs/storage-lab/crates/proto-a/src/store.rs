@@ -161,8 +161,9 @@ impl Store {
             n += 1;
         }
         let known = self.packs_now();
-        self.index.maintain(&number, self.epoch, &known)?;
-        self.index.save(self.epoch, &known)?;
+        self.index
+            .maintain(&number, self.epoch, self.last_gc(), &known)?;
+        self.index.save(self.epoch, self.last_gc(), &known)?;
         self.forget_old(&root)
     }
 
@@ -222,7 +223,7 @@ impl Store {
             true => (self.epoch, Some(claim)),
             false => (u64::MAX, None),
         };
-        let mut runs = Index::load(fs, before, root.dead, claim)?.unwrap_or_default();
+        let mut runs = Index::load(fs, before, root.gc, claim)?.unwrap_or_default();
         let mut known = BTreeSet::new();
         for r in &runs {
             known.extend(r.packs.iter().copied());
@@ -499,6 +500,12 @@ impl Store {
         Ok(self.head.read()?.root.published())
     }
 
+    /// The GC that the index is for, when no GC is between its swap and its
+    /// publish.
+    pub fn last_gc(&self) -> u64 {
+        self.root.lock().unwrap().seen.root.gc
+    }
+
     fn root_now(&self) -> Seen {
         self.root.lock().unwrap().seen.clone()
     }
@@ -585,7 +592,8 @@ impl Store {
         *active = None;
         if !self.gc_on.load(Ordering::SeqCst) {
             let known = self.packs_now();
-            self.index.maintain(&|| self.number(), self.epoch, &known)?;
+            self.index
+                .maintain(&|| self.number(), self.epoch, self.last_gc(), &known)?;
         }
         Ok(())
     }
