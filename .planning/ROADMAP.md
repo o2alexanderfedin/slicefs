@@ -289,7 +289,21 @@ Plans:
   4. VersityGW (main) and RustFS (second) run in Docker, and a threaded create-if-absent race test shows exactly one winner on each; the race result gates the choice of emulator
   5. A bench driver defines the same workloads (seed of a tree, random reads, GC, commit) once and reports counts first (syncs, requests by kind, bytes, GC copy bytes, peak RAM), then wall time; its S3 runs use a fixed injected latency. A run against the stub candidate shows the report
 
-**Plans**: TBD
+**Plans:** 5 plans
+
+Plans:
+**Wave 1**
+- [ ] 38-01-PLAN.md — tracer: the workspace, the whole facade, a first fault world, the stub candidate and the property root_after_objects; isolation check (LAB-01)
+
+**Wave 2** *(after 38-01 Task 2; no shared files)*
+- [ ] 38-02-PLAN.md — crates `world` and `devices`: the whole fault world, the NVMe 2.0 device mock, the stock KV mock (LAB-02, LAB-03)
+- [ ] 38-04-PLAN.md — crate `bench`: workloads W1 to W5, counts first, injected latency, CSV for tolerance.py (LAB-05)
+
+**Wave 3**
+- [ ] 38-03-PLAN.md — crates `conformance` and `stub`: 19 properties, each with a broken stub that fails it (LAB-04); Task 1 can start in wave 2
+- [ ] 38-05-PLAN.md — crate `s3-world`, CI lanes, the list of long tests and the LAB-06 record (the crate `s3-lane` is built outside the plans)
+
+Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 stays open), the 1 GiB memory tests (part of criterion 3), the full-size bench runs.
 
 ### Phase 39: Three prototypes
 
