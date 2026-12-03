@@ -35,7 +35,7 @@ Status: Ready to execute
 Last activity: 2026-12-03 — code of Phases 38 and 39 merged on the branch (neither phase is complete)
 
 Open before Phase 38 can close: the create race (LAB-06), 1 GiB tests and full-size runs. NOT RUN, long tests are postponed by the owner.
-Open before Phase 39 can close: second code review, full S3 suite, 1 GiB and full-size runs. Quick results are in 39-FIX-RESULTS.md.
+Open before Phase 39 can close: full S3 suite, 1 GiB and full-size runs. The last fix round is done; quick results are in 39-FIX2-RESULTS.md.
 Open before Phase 37 can close: the rest of the baseline queue, 37-08, the freeze by the owner (37-09), 37-10.
 
 Progress: [░░░░░░░░░░] 0% (0 of 8 phases)
