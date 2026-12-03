@@ -38,6 +38,9 @@ The facade did not change. Commit: `15a8529`.
   moves a cut by one byte, and the ids fit the moved cut. Decompress and
   CompactCopy change one byte. The count of Decompress, CompactCopy and Chunk
   can be the right one, so a check of the count alone finds nothing.
+- Range 0 of Decompress is the frame and nothing more. One byte after the
+  frame gives ProgramFailed.
+- A command keeps the knob that was set when it was submitted.
 - The parameters of a command count as host to device bytes.
 - The table at the top of `nvme.rs` says which error comes when. In short: a
   limit of the host calls gives Err Unsupported, an address that does not
@@ -78,6 +81,10 @@ least one test failed.
    (zstd 0.13.6 with zstd 1.6.0; the product has 0.13.3 with 1.5.7).
 3. **The test limit of the KV mock**: a full store gives NoSpace and an empty
    key gives Unsupported. The plan does not name these two.
+4. **`Wrong` keeps the right count for three programs.** For Decompress,
+   CompactCopy and Chunk the output bytes are wrong and the number in the
+   completion is right. A caller finds this lie only when it checks the
+   bytes. A strict reader of the plan can want a wrong number too.
 
 ## Not there yet
 
