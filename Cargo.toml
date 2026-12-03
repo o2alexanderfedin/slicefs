@@ -10,7 +10,7 @@ members = [
     "benchmarks/index-bench",
     "benchmarks/prolly-bench",
 ]
-exclude = ["vendor/fuser"]
+exclude = ["vendor/fuser", "labs/storage-lab"]
 resolver = "2"
 
 [workspace.dependencies]
