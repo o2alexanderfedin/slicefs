@@ -1,49 +1,29 @@
 //! The local backend: files of one directory.
 //!
-//! Only this file knows about temporary files, renames and the publish lock.
+//! Only this file knows about temporary files.
 
-use crate::files::{FileKey, FileStore, Ns, NsInfo, ReadReq, Sink, again, joined};
+use crate::files::{FileKey, FileStore, Ns, NsInfo, ReadReq, Sink, again, epoch_of, joined};
 use lab_facade::{ErrorKind, LocalSpace, Page, Result, StoreError, World};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 /// Where the local files are.
 pub trait LocalHome: Send + Sync {
     fn space(&self) -> &dyn LocalSpace;
-    /// Renames, and gives AlreadyExists when the new name is taken. After an
-    /// error nothing changed.
-    fn name_new(&self, from: &str, to: &str) -> Result<()>;
     /// The space can free ranges of a file.
     fn punches(&self) -> bool;
 }
 
-type Lock = Mutex<()>;
-
-/// The locks of the worlds that are in use, by address.
-static NAMING: Mutex<Vec<(usize, Weak<Lock>)>> = Mutex::new(Vec::new());
-
-/// The local space of a world. It has only a rename that replaces. So the
-/// check and the rename are under a lock that all sessions of the world
-/// share. It stands for the flock of the store.
+/// The local space of a world.
 pub struct WorldHome {
     world: Arc<dyn World>,
-    naming: Arc<Lock>,
 }
 
 impl WorldHome {
     /// The caller checked that the world has a local space.
     pub fn new(world: Arc<dyn World>) -> Self {
-        let place = Arc::as_ptr(&world).cast::<()>() as usize;
-        let mut locks = NAMING.lock().unwrap();
-        locks.retain(|(_, l)| l.strong_count() > 0);
-        let known = locks.iter().find(|(p, _)| *p == place);
-        let naming = known.and_then(|(_, l)| l.upgrade()).unwrap_or_else(|| {
-            let l = Arc::new(Lock::new(()));
-            locks.push((place, Arc::downgrade(&l)));
-            l
-        });
-        WorldHome { world, naming }
+        WorldHome { world }
     }
 }
 
@@ -52,14 +32,6 @@ impl LocalHome for WorldHome {
         self.world
             .local()
             .expect("the open checked that it is there")
-    }
-
-    fn name_new(&self, from: &str, to: &str) -> Result<()> {
-        let _one = self.naming.lock().unwrap();
-        if found(again(|| self.space().len(to)))?.is_some() {
-            return Err(StoreError::new(ErrorKind::AlreadyExists, "put_durable"));
-        }
-        again(|| self.space().rename(from, to))
     }
 
     fn punches(&self) -> bool {
@@ -79,6 +51,10 @@ pub struct LocalFiles {
     open: Mutex<HashMap<FileKey, Arc<Mutex<Open>>>>,
     /// A name changed since the last `sync_dir`.
     dir_dirty: AtomicBool,
+    /// One sync at a time: the one that waits sees that an earlier one
+    /// failed, and that what it needs is saved.
+    syncs: Mutex<()>,
+    epoch: AtomicU64,
     /// A sync failed. What it did not save is lost for good, so this session
     /// promises nothing more.
     broken: AtomicBool,
@@ -107,6 +83,8 @@ impl LocalFiles {
             open: Mutex::default(),
             // An earlier session can have left a name that is not durable.
             dir_dirty: AtomicBool::new(true),
+            syncs: Mutex::new(()),
+            epoch: AtomicU64::new(0),
             broken: AtomicBool::new(false),
             temps: AtomicU64::new(0),
         }
@@ -127,8 +105,16 @@ impl LocalFiles {
         Ok(())
     }
 
-    /// Runs a sync. A failure breaks the session.
+    /// Runs a sync. A failure breaks the session: it can have hit the bytes
+    /// or the names of any other call.
     fn synced(&self, f: impl Fn() -> Result<()>) -> Result<()> {
+        let _one = self.syncs.lock().unwrap();
+        self.synced_alone(f)
+    }
+
+    /// The caller holds `syncs`.
+    fn synced_alone(&self, f: impl Fn() -> Result<()>) -> Result<()> {
+        self.works("sync")?;
         let r = again(f);
         if r.as_ref().is_err_and(|e| e.kind == ErrorKind::Io) {
             self.broken.store(true, Ordering::SeqCst);
@@ -137,10 +123,14 @@ impl LocalFiles {
     }
 
     fn sync_names(&self) -> Result<()> {
+        // The flag and the sync are one step for the others: who sees a clear
+        // flag knows that the sync is done.
+        let _one = self.syncs.lock().unwrap();
+        self.works("sync_dir")?;
         if !self.dir_dirty.swap(false, Ordering::SeqCst) {
             return Ok(());
         }
-        let r = self.synced(|| self.fs().sync_dir());
+        let r = self.synced_alone(|| self.fs().sync_dir());
         if r.is_err() {
             self.dir_dirty.store(true, Ordering::SeqCst);
         }
@@ -164,12 +154,23 @@ impl LocalFiles {
         self.synced(|| self.fs().sync(temp))
     }
 
-    /// Gives the temporary file its name. After an error nothing changed.
-    fn publish(&self, temp: &str, k: FileKey, if_absent: bool) -> Result<()> {
-        if if_absent {
-            return again(|| self.home.name_new(temp, &name(k)));
+    /// The local files of a kind, with the epoch that each one is from.
+    fn of_epochs(&self, prefix: &str) -> Result<Vec<(u64, String)>> {
+        let mut out = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let page = again(|| self.fs().list(prefix, after.as_deref(), 1000))?;
+            for n in page.items {
+                let hex = n[prefix.len()..].split('-').next().unwrap_or("");
+                if let Ok(num) = u64::from_str_radix(hex, 16) {
+                    out.push((epoch_of(num), n));
+                }
+            }
+            match page.next {
+                Some(t) => after = Some(t),
+                None => return Ok(out),
+            }
         }
-        again(|| self.fs().rename(temp, &name(k)))
     }
 }
 
@@ -265,25 +266,30 @@ impl FileStore for LocalFiles {
         self.sync_names()
     }
 
-    fn put_durable(&self, k: FileKey, data: &[u8], if_absent: bool) -> Result<()> {
+    fn put_durable(&self, k: FileKey, data: &[u8]) -> Result<()> {
         self.works("put_durable")?;
         let n = self.temps.fetch_add(1, Ordering::SeqCst);
-        // The process and the address make the name differ between the
-        // sessions that live.
-        let own = std::ptr::from_ref(self) as usize;
-        let temp = format!("{TEMP}{:x}-{own:x}-{n:x}", std::process::id());
+        let epoch = self.epoch.load(Ordering::SeqCst) << 32;
+        let temp = format!("{TEMP}{epoch:016x}-{n:x}");
         let made = self
             .write_temp(&temp, data)
-            .and_then(|()| self.publish(&temp, k, if_absent));
+            .and_then(|()| again(|| self.fs().rename(&temp, &name(k))));
         if let Err(e) = made {
             // What stays behind goes at an open.
             let _ = self.fs().remove(&temp);
             return Err(e);
         }
         self.dir_dirty.store(true, Ordering::SeqCst);
-        // Every reader sees the file now, but maybe not after a crash.
+        // No head says yet that the file is there, so a caller that gets an
+        // error here changed nothing that counts.
         self.sync_names()
-            .map_err(|e| StoreError::with(ErrorKind::Ambiguous, "put_durable", e))
+    }
+
+    fn rename(&self, from: FileKey, to: FileKey) -> Result<bool> {
+        self.open.lock().unwrap().remove(&from);
+        let done = found(again(|| self.fs().rename(&name(from), &name(to))))?;
+        self.dir_dirty.store(true, Ordering::SeqCst);
+        Ok(done.is_some())
     }
 
     fn remove(&self, keys: &[FileKey]) -> Result<()> {
@@ -301,14 +307,11 @@ impl FileStore for LocalFiles {
         Ok(())
     }
 
-    fn clean(&self) -> Result<()> {
+    fn clean(&self, epoch: u64) -> Result<()> {
+        self.epoch.store(epoch, Ordering::SeqCst);
         for prefix in [TEMP, "spool-", "stage-"] {
-            loop {
-                let page = again(|| self.fs().list(prefix, None, 1000))?;
-                if page.items.is_empty() {
-                    break;
-                }
-                for n in page.items {
+            for (of, n) in self.of_epochs(prefix)? {
+                if of < epoch {
                     found(again(|| self.fs().remove(&n)))?;
                 }
             }

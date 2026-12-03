@@ -1,17 +1,17 @@
-//! The store over a [`FileStore`]: packs, index, root log, write log. It has
-//! no code for one backend.
+//! The store over a [`FileStore`]: packs, index, head, write log. It has no
+//! code for one backend.
 
-use crate::files::{FileKey, FileStore, Ns, ReadReq, list_all};
+use crate::files::{FileKey, FileStore, Ns, ReadReq, epoch_of, list_all};
 use crate::gc::{Gate, GcBox};
 use crate::index::{Index, Run};
-use crate::journal::Journal;
+use crate::journal::{Journal, View};
 use crate::pack::{self, MAX_OBJECT};
-use crate::root::{self, Root};
+use crate::root::{Head, Root, Seen};
 use crate::sorted::{ENTRY, ID, Loc, Sorted, Writer, encode_all, entry};
 use lab_facade::{ErrorKind, HeadRecord, Meter, ObjId, Page, Result, StoreError, Version, World};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// The most items and bytes of one batch.
 pub const BATCH_ITEMS: usize = 1024;
@@ -21,7 +21,11 @@ const PACK_ENTRIES: usize = 32 * 1024;
 /// How often an object is looked up again when its bytes are not right.
 const READS: usize = 3;
 /// How often a Reader loads the index again for one look.
-const RELOADS: usize = 5;
+const RELOADS: usize = 20;
+/// How often an open looks again when a file went away under it.
+const LOADS: usize = 5;
+/// The bytes of one write when an open copies a pack.
+const COPY: usize = 4 << 20;
 
 fn err<T>(kind: ErrorKind, op: &'static str) -> Result<T> {
     Err(StoreError::new(kind, op))
@@ -37,8 +41,9 @@ struct Active {
 }
 
 struct RootState {
-    root: Root,
-    /// The end of a publish is not known: read the root log first.
+    /// For a Reader: what its index is for.
+    seen: Seen,
+    /// The end of a publish is not known: read the head first.
     unknown: bool,
 }
 
@@ -47,8 +52,9 @@ pub struct Store {
     pub fs: Arc<dyn FileStore>,
     pub writer: bool,
     pub epoch: u64,
+    head: Head,
     root: Mutex<RootState>,
-    /// One commit at a time.
+    /// One publish at a time.
     commits: Mutex<()>,
     pub index: Index,
     packs: Mutex<Option<Active>>,
@@ -62,13 +68,12 @@ pub struct Store {
     pub gc: Mutex<GcBox>,
     /// A GC is on, so no runs are merged.
     pub gc_on: AtomicBool,
-    /// Held for the time of a stream write; a GC starts when none runs.
-    pub streams: RwLock<()>,
     /// The records of the last put. It has at most one batch.
     buffer: Mutex<Vec<u8>>,
 }
 
-/// A running call. Its objects survive a GC that starts beside it.
+/// A running call. Its objects survive a GC that starts beside it. The ones
+/// of a writing call survive until a commit that starts after it.
 pub struct Call<'a> {
     store: &'a Store,
     id: u64,
@@ -78,6 +83,7 @@ impl Drop for Call<'_> {
     fn drop(&mut self) {
         let mut g = self.store.gate.lock().unwrap();
         g.running.remove(&self.id);
+        g.hold.writes.remove(&self.id);
     }
 }
 
@@ -96,48 +102,98 @@ pub struct NewRecord {
 }
 
 impl Store {
-    pub fn open(world: Arc<dyn World>, fs: Arc<dyn FileStore>, writer: bool) -> Result<Store> {
-        let root = if writer {
-            take_over(&*fs)?
+    pub fn open(
+        world: Arc<dyn World>,
+        fs: Arc<dyn FileStore>,
+        head: Head,
+        writer: bool,
+    ) -> Result<Store> {
+        let seen = if writer {
+            head.take_over()?
         } else {
-            root::newest(&*fs)?.0
+            head.read()?
         };
-        let own = root.epoch << 32;
-        let log = Journal::open(&*fs, root.covered, own, writer)?;
+        let epoch = seen.root.epoch;
         let store = Store {
             index: Index::new(fs.clone()),
             world,
             fs,
             writer,
-            epoch: root.epoch,
+            epoch,
             packs: Mutex::new(None),
             known: Mutex::default(),
-            seq: AtomicU64::new(own),
-            log: Mutex::new(log),
+            seq: AtomicU64::new(epoch << 32),
+            log: Mutex::new(Journal::none()),
+            head,
             root: Mutex::new(RootState {
-                root,
+                seen,
                 unknown: false,
             }),
             commits: Mutex::new(()),
             gate: Mutex::default(),
             gc: Mutex::default(),
             gc_on: AtomicBool::new(false),
-            streams: RwLock::new(()),
             buffer: Mutex::default(),
         };
-        if writer {
-            store.fs.clean()?;
-        }
-        store.load()?;
-        if writer {
-            store.forget_old_runs()?;
-            store.index.maintain(store.number())?;
-        }
+        let ready = if writer {
+            store.start()
+        } else {
+            store.load_for_reader()
+        };
+        store.mine("open", ready)?;
         Ok(store)
+    }
+
+    /// The open of a Writer. It takes away what an older session could still
+    /// change, and nothing of a newer one.
+    fn start(&self) -> Result<()> {
+        let root = self.root_now().root;
+        self.fs.clean(self.epoch)?;
+        let number = || self.number();
+        let log = Journal::open(&*self.fs, self.epoch, &root.covers, &number)?;
+        *self.log.lock().unwrap() = log;
+        let mut n = 1;
+        while let Err(e) = self.load(&root) {
+            if e.kind != ErrorKind::NotFound || n == LOADS {
+                return Err(e);
+            }
+            // A file went away: an older session still removes.
+            n += 1;
+        }
+        let known = self.packs_now();
+        self.index
+            .maintain(&number, self.epoch, self.last_gc(), &known)?;
+        self.index.save(self.epoch, self.last_gc(), &known)?;
+        self.forget_old(&root)
+    }
+
+    /// Turns an error into the right one when a newer session took over: the
+    /// files of this one are gone then.
+    pub fn mine<T>(&self, op: &'static str, r: Result<T>) -> Result<T> {
+        match r {
+            Err(e)
+                if self.writer
+                    && !matches!(
+                        e.kind,
+                        ErrorKind::CasConflict | ErrorKind::Unsupported | ErrorKind::Ambiguous
+                    ) =>
+            {
+                match self.fence(op) {
+                    Err(f) if f.kind == ErrorKind::CasConflict => Err(f),
+                    _ => Err(e),
+                }
+            }
+            r => r,
+        }
     }
 
     pub fn meter(&self) -> &Meter {
         self.world.meter()
+    }
+
+    /// The packs that this session knows.
+    pub fn packs_now(&self) -> BTreeSet<u64> {
+        self.known.lock().unwrap().clone()
     }
 
     /// A number for a new file.
@@ -152,72 +208,250 @@ impl Store {
 
     /// Makes the index from the manifest, the Idx files of the packs that it
     /// does not have, and the packs with no Idx file.
-    fn load(&self) -> Result<()> {
+    fn load(&self, root: &Root) -> Result<()> {
         let fs = &*self.fs;
-        let mut runs = Index::load(fs)?.unwrap_or_default();
-        let mut covered = BTreeSet::new();
+        let dead = match root.dead {
+            None => None,
+            Some(n) => {
+                let file = Sorted::open(fs, FileKey::new(Ns::Dead, n), ENTRY)?;
+                Some(file.ok_or(StoreError::new(ErrorKind::NotFound, "load"))?)
+            }
+        };
+        let number = || self.number();
+        let claim: &dyn Fn() -> u64 = &number;
+        let (before, claim) = match self.writer {
+            true => (self.epoch, Some(claim)),
+            false => (u64::MAX, None),
+        };
+        let mut runs = Index::load(fs, before, root.gc, claim)?.unwrap_or_default();
+        let mut known = BTreeSet::new();
         for r in &runs {
-            covered.extend(r.packs.iter().copied());
+            known.extend(r.packs.iter().copied());
         }
-        let idx = list_all(fs, Ns::Idx)?;
-        let mut mem = BTreeMap::new();
-        let mut known: BTreeSet<u64> = idx.iter().copied().collect();
-        for num in &idx {
-            if !covered.contains(num) {
-                let key = FileKey::new(Ns::Idx, *num);
-                if let Some(file) = Sorted::open(fs, key, ENTRY)? {
-                    let packs = vec![*num];
-                    runs.insert(0, Arc::new(Run { file, packs }));
-                }
-            }
-        }
-        for num in list_all(fs, Ns::Pack)? {
-            if known.contains(&num) {
-                continue;
-            }
-            // A crash came before its Idx file, or a Reader looks while a
-            // Writer works.
-            if self.writer {
-                fs.seal(FileKey::new(Ns::Pack, num))?;
-            }
-            let mut found = Vec::new();
-            pack::scan(fs, FileKey::new(Ns::Pack, num), &mut |off, stored, body| {
-                if let Some((id, raw)) = pack::object_head(body) {
-                    let pack = num;
-                    found.push((
-                        id,
-                        Loc {
-                            pack,
-                            off,
-                            stored,
-                            raw,
-                        },
-                    ));
-                }
-                Ok(())
-            })?;
-            if !self.writer {
-                mem.extend(found);
-            } else if found.is_empty() {
-                fs.remove(&[FileKey::new(Ns::Pack, num)])?;
-            } else {
-                let entries = found.iter().map(|(id, l)| entry(id, l)).collect();
-                runs.insert(0, Arc::new(self.write_idx(num, entries)?));
-                known.insert(num);
-            }
-        }
+        let mut mem = Vec::new();
+        let new = self.find_new(&mut known, dead.as_ref(), true, &mut mem)?;
+        runs.splice(0..0, new);
         *self.known.lock().unwrap() = known;
-        self.index.set(mem, runs);
+        self.index.set(mem.into_iter().collect(), runs, dead);
+        if self.writer {
+            self.index.own_runs(&number)?;
+        }
         Ok(())
     }
 
-    /// Removes the runs that a crash left out of the manifest.
-    fn forget_old_runs(&self) -> Result<()> {
-        let used: Vec<FileKey> = self.index.runs().iter().map(|r| r.file.key).collect();
-        let nums = list_all(&*self.fs, Ns::Run)?.into_iter();
-        let keys = nums.map(|n| FileKey::new(Ns::Run, n));
-        let old: Vec<FileKey> = keys.filter(|k| !used.contains(k)).collect();
-        self.fs.remove(&old)
+    /// Loads, so that the index is the one of a head that is still there.
+    fn load_for_reader(&self) -> Result<()> {
+        let mut seen = self.head.read()?;
+        for _ in 0..RELOADS {
+            let done = self.load(&seen.root);
+            let now = self.head.read()?;
+            let same = now.at == seen.at;
+            match done {
+                Ok(()) if same => {
+                    self.root.lock().unwrap().seen = now;
+                    return Ok(());
+                }
+                Err(e) if same && e.kind != ErrorKind::NotFound => return Err(e),
+                _ => seen = now,
+            }
+        }
+        err(ErrorKind::Transient, "open")
+    }
+
+    /// True when the index of a Reader is the one of the newest head. Else it
+    /// loads it.
+    fn fresh(&self) -> Result<bool> {
+        let now = self.head.read()?;
+        if now.at == self.root.lock().unwrap().seen.at {
+            return Ok(true);
+        }
+        self.load_for_reader()?;
+        Ok(false)
+    }
+
+    /// "Missing" and "Bad" of a Writer are only certain when no newer one
+    /// took over.
+    fn certain(&self) -> Result<()> {
+        if self.writer {
+            return self.fence("read");
+        }
+        Ok(())
+    }
+
+    /// Finds packs that are not in `known` and gives their runs. A list that
+    /// leaves names out only leaves them for later. `own`: packs of this
+    /// session too.
+    fn find_new(
+        &self,
+        known: &mut BTreeSet<u64>,
+        dead: Option<&Sorted>,
+        own: bool,
+        mem: &mut Vec<(ObjId, Loc)>,
+    ) -> Result<Vec<Arc<Run>>> {
+        let fs = &*self.fs;
+        let idx = list_all(fs, Ns::Idx)?;
+        let packs: BTreeSet<u64> = list_all(fs, Ns::Pack)?.into_iter().collect();
+        let mut all: BTreeSet<u64> = idx.iter().copied().collect();
+        all.extend(&packs);
+        let mut runs = Vec::new();
+        for num in all {
+            let late = self.writer && (epoch_of(num) > self.epoch);
+            let skip = self.writer && !own && epoch_of(num) == self.epoch;
+            if late || skip || known.contains(&num) {
+                continue;
+            }
+            let pack = FileKey::new(Ns::Pack, num);
+            let key = FileKey::new(Ns::Idx, num);
+            if !packs.contains(&num) && fs.len(pack)?.is_none() {
+                // The pack is gone for good: its Idx file came too late.
+                if self.writer {
+                    fs.remove(&[key])?;
+                }
+                continue;
+            }
+            let file = match Sorted::open(fs, key, ENTRY) {
+                Ok(Some(f)) => Some(f),
+                Ok(None) => None,
+                // The Idx file is damaged, and the pack has the same entries.
+                Err(e) if e.kind == ErrorKind::Corrupt => {
+                    runs.extend(self.read_pack(num, true, dead, mem)?);
+                    known.insert(num);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(file) = file {
+                let raw = dead.is_some();
+                let packs = vec![num];
+                runs.push(Arc::new(Run { file, packs, raw }));
+                known.insert(num);
+            } else if self.writer && fs.info(Ns::Pack).local {
+                if let Some((to, run)) = self.write_again(num)? {
+                    runs.push(Arc::new(run));
+                    known.insert(to);
+                }
+            } else {
+                runs.extend(self.read_pack(num, false, dead, mem)?);
+                known.insert(num);
+            }
+        }
+        runs.reverse();
+        Ok(runs)
+    }
+
+    /// Makes the entries of a pack that has no good Idx file. `whole`: each
+    /// byte of the pack must be in a record.
+    fn read_pack(
+        &self,
+        num: u64,
+        whole: bool,
+        dead: Option<&Sorted>,
+        mem: &mut Vec<(ObjId, Loc)>,
+    ) -> Result<Option<Arc<Run>>> {
+        let fs = &*self.fs;
+        let key = FileKey::new(Ns::Pack, num);
+        let mut found = Vec::new();
+        let mut end = 0;
+        pack::scan(fs, key, &mut |off, stored, body| {
+            end = off + u64::from(stored);
+            if let Some((id, raw)) = pack::object_head(body) {
+                let pack = num;
+                let l = Loc {
+                    pack,
+                    off,
+                    stored,
+                    raw,
+                };
+                if !self.index.gone(true, dead, &entry(&id, &l))? {
+                    found.push((id, l));
+                }
+            }
+            Ok(())
+        })?;
+        if whole && fs.len(key)? != Some(end) {
+            return err(ErrorKind::Corrupt, "pack");
+        }
+        if !self.writer {
+            mem.extend(found);
+            return Ok(None);
+        }
+        if found.is_empty() {
+            return Ok(None);
+        }
+        let entries = found.iter().map(|(id, l)| entry(id, l)).collect();
+        Ok(Some(Arc::new(self.write_idx(num, entries)?)))
+    }
+
+    /// Writes the records of a pack that was not sealed to a new pack: a sync
+    /// that failed can have lost them. First it takes the pack away from the
+    /// sessions that could still work with it.
+    fn write_again(&self, num: u64) -> Result<Option<(u64, Run)>> {
+        let fs = &*self.fs;
+        let from = FileKey::new(Ns::Pack, self.number());
+        if !fs.rename(FileKey::new(Ns::Pack, num), from)? {
+            return err(ErrorKind::NotFound, "write_again");
+        }
+        let to = FileKey::new(Ns::Pack, self.number());
+        let mut buf = Vec::new();
+        let mut len = 0;
+        let mut entries = Vec::new();
+        pack::scan(fs, from, &mut |_, stored, body| {
+            let Some((id, raw)) = pack::object_head(body) else {
+                return Ok(());
+            };
+            let l = Loc {
+                pack: to.num,
+                off: len,
+                stored,
+                raw,
+            };
+            entries.push(entry(&id, &l));
+            len += u64::from(stored);
+            pack::frame(&[body], &mut buf);
+            if buf.len() >= COPY {
+                fs.append(to, &buf)?;
+                buf.clear();
+            }
+            Ok(())
+        })?;
+        if entries.is_empty() {
+            fs.remove(&[from])?;
+            return Ok(None);
+        }
+        if !buf.is_empty() {
+            fs.append(to, &buf)?;
+        }
+        fs.seal(to)?;
+        let run = self.write_idx(to.num, entries)?;
+        fs.remove(&[from])?;
+        Ok(Some((to.num, run)))
+    }
+
+    /// Looks for packs that the open did not see, or that an older session
+    /// made after it.
+    pub fn find_late_packs(&self) -> Result<()> {
+        let mut known = self.packs_now();
+        let before = known.clone();
+        let mut mem = Vec::new();
+        let dead = self.index.dead();
+        let runs = self.find_new(&mut known, dead.as_ref(), false, &mut mem)?;
+        self.index.adopt(runs);
+        self.index.own_runs(&|| self.number())?;
+        let new = known.difference(&before).copied();
+        self.known.lock().unwrap().extend(new);
+        Ok(())
+    }
+
+    /// Removes the runs, the manifests and the Dead files of older sessions.
+    /// What this one uses of them has a new name, or is in the head.
+    fn forget_old(&self, root: &Root) -> Result<()> {
+        for ns in [Ns::Run, Ns::Manifest, Ns::Dead] {
+            let nums = list_all(&*self.fs, ns)?.into_iter();
+            let old = nums.filter(|n| epoch_of(*n) < self.epoch && Some(*n) != root.dead);
+            let old: Vec<FileKey> = old.map(|n| FileKey::new(ns, n)).collect();
+            self.fs.remove(&old)?;
+        }
+        Ok(())
     }
 
     /// Writes the Idx file of a pack. Gives the run of its entries.
@@ -227,7 +461,7 @@ impl Store {
         let key = FileKey::new(Ns::Idx, num);
         let recs = entries.concat();
         let d = encode_all(key, ENTRY, &recs);
-        self.fs.put_durable(key, &d, false)?;
+        self.fs.put_durable(key, &d)?;
         let file = if self.fs.info(Ns::Idx).local {
             Sorted::open(&*self.fs, key, ENTRY)?
         } else {
@@ -243,6 +477,7 @@ impl Store {
             Some(file) => Ok(Run {
                 file,
                 packs: vec![num],
+                raw: false,
             }),
             None => err(ErrorKind::Corrupt, "write_idx"),
         }
@@ -250,84 +485,92 @@ impl Store {
 
     // ----- fence and root -----
 
-    /// Fails for a Reader, and for a Writer that a newer one took over from:
-    /// the newer one removed the root file of this session.
+    /// Fails for a Reader, and for a Writer that a newer one took over from.
     pub fn fence(&self, op: &'static str) -> Result<()> {
         if !self.writer {
             return err(ErrorKind::Unsupported, op);
         }
-        loop {
-            let num = self.root.lock().unwrap().root.num;
-            if self.fs.len(root::key(num))?.is_some() {
-                return Ok(());
-            }
-            // A commit of this session takes the older file away too.
-            if self.root.lock().unwrap().root.num == num {
-                return err(ErrorKind::CasConflict, op);
-            }
+        if self.head.read()?.root.epoch != self.epoch {
+            return err(ErrorKind::CasConflict, op);
         }
+        Ok(())
     }
 
     pub fn head(&self) -> Result<Option<(HeadRecord, Version)>> {
-        if self.writer {
-            let (root, unknown) = self.root_now();
-            if !unknown && self.fs.len(root::key(root.num))?.is_some() {
-                return Ok(root.published());
+        Ok(self.head.read()?.root.published())
+    }
+
+    /// The GC that the index is for, when no GC is between its swap and its
+    /// publish.
+    pub fn last_gc(&self) -> u64 {
+        self.root.lock().unwrap().seen.root.gc
+    }
+
+    fn root_now(&self) -> Seen {
+        self.root.lock().unwrap().seen.clone()
+    }
+
+    /// Only one publish runs at a time. Gives the root of this session. After
+    /// an unknown outcome the head says what is true.
+    pub fn publisher(&self, op: &'static str) -> Result<(MutexGuard<'_, ()>, Root)> {
+        let one = self.commits.lock().unwrap();
+        if self.root.lock().unwrap().unknown {
+            let now = self.head.read()?;
+            if now.root.epoch != self.epoch {
+                return err(ErrorKind::CasConflict, op);
             }
+            // The root can be there and not durable yet.
+            self.head.sync()?;
+            let mut s = self.root.lock().unwrap();
+            s.seen = now;
+            s.unknown = false;
         }
-        Ok(root::newest(&*self.fs)?.0.published())
+        Ok((one, self.root_now().root))
     }
 
-    fn root_now(&self) -> (Root, bool) {
-        let s = self.root.lock().unwrap();
-        (s.root.clone(), s.unknown)
-    }
-
-    /// The root of this session. After an unknown outcome the root log says
-    /// what is true.
-    fn settled(&self) -> Result<Root> {
-        let (root, unknown) = self.root_now();
-        if !unknown {
-            return Ok(root);
-        }
-        let (now, _) = root::newest(&*self.fs)?;
-        if now.epoch != self.epoch {
-            return err(ErrorKind::CasConflict, "commit");
-        }
-        // The root can be there and not durable yet.
-        self.fs.barrier(Ns::Root)?;
-        let mut s = self.root.lock().unwrap();
-        s.root = now.clone();
-        s.unknown = false;
-        Ok(now)
+    /// Publishes a root. The caller has the guard of `publisher`.
+    pub fn publish(&self, _one: &MutexGuard<'_, ()>, next: Root) -> Result<()> {
+        let old = self.root_now().at;
+        let at = match self.head.swap(old.as_ref(), &next) {
+            Ok(v) => v,
+            Err(e) => {
+                let odd = [ErrorKind::Ambiguous, ErrorKind::CasConflict].contains(&e.kind);
+                self.root.lock().unwrap().unknown |= odd;
+                return Err(e);
+            }
+        };
+        self.root.lock().unwrap().seen = Seen {
+            root: next,
+            at: Some(at),
+        };
+        // Every reader sees it now, but maybe not after a crash.
+        self.head.sync().map_err(|e| {
+            self.root.lock().unwrap().unknown = true;
+            StoreError::with(ErrorKind::Ambiguous, "head.sync", e)
+        })
     }
 
     pub fn commit(&self, expected: Option<&Version>, head: &HeadRecord) -> Result<Version> {
         self.fence("commit")?;
-        let covered = self.log.lock().unwrap().next;
-        let _one = self.commits.lock().unwrap();
-        let root = self.settled()?;
-        let now = root.head.as_ref().map(|_| root.version());
+        let limit = self.hold_until()?;
+        let (log, covered) = {
+            let log = self.log.lock().unwrap();
+            (log.log, log.next)
+        };
+        let (one, root) = self.publisher("commit")?;
+        let now = root.published().map(|(_, v)| v);
         if now.as_ref() != expected {
             return err(ErrorKind::CasConflict, "commit");
         }
         self.barrier()?;
-        let covered = covered.max(root.covered);
-        let next = root.next(self.epoch, covered, Some(head.clone()));
-        if let Err(e) = next.publish(&*self.fs) {
-            self.root.lock().unwrap().unknown = e.kind == ErrorKind::Ambiguous;
-            return Err(e);
-        }
-        let old = root.num;
-        let version = next.version();
-        self.root.lock().unwrap().root = next;
+        let next = root.with_head(log, covered, head.clone());
+        let version = next.published().map(|(_, v)| v);
+        self.publish(&one, next)?;
+        self.release(limit);
         // The head is published. What stays behind is removed later.
-        let _ = self.fs.remove(&[root::key(old)]);
         let old = self.log.lock().unwrap().drop_before(covered);
-        if !old.is_empty() {
-            let _ = self.fs.remove(&old);
-        }
-        Ok(version)
+        let _ = self.fs.remove(&old);
+        version.ok_or(StoreError::new(ErrorKind::Corrupt, "commit"))
     }
 
     // ----- packs -----
@@ -348,7 +591,9 @@ impl Store {
         self.index.sealed(a.num, run);
         *active = None;
         if !self.gc_on.load(Ordering::SeqCst) {
-            self.index.maintain(self.number())?;
+            let known = self.packs_now();
+            self.index
+                .maintain(&|| self.number(), self.epoch, self.last_gc(), &known)?;
         }
         Ok(())
     }
@@ -409,13 +654,20 @@ impl Store {
 
     // ----- objects -----
 
-    /// Starts a call that uses these objects.
-    pub fn call(&self, ids: &[ObjId]) -> Call<'_> {
+    /// Starts a call that uses these objects. `write`: what the call does is
+    /// in no head yet.
+    pub fn call(&self, ids: &[ObjId], write: bool) -> Result<Call<'_>> {
         let mut g = self.gate.lock().unwrap();
         g.calls += 1;
         let id = g.calls;
+        if write {
+            self.hold(&mut g, ids)?;
+            let now = g.hold.now;
+            g.hold.writes.insert(id, now);
+        }
+        self.note_read(&mut g, ids)?;
         g.running.insert(id, ids.to_vec());
-        Call { store: self, id }
+        Ok(Call { store: self, id })
     }
 
     /// Runs a look in the index. A Writer can take files away from a Reader,
@@ -430,7 +682,7 @@ impl Store {
                         && matches!(e.kind, ErrorKind::NotFound | ErrorKind::Corrupt) =>
                 {
                     n += 1;
-                    self.load()?;
+                    self.load_for_reader()?;
                 }
                 r => return r,
             }
@@ -445,8 +697,17 @@ impl Store {
     /// took entries away after the look makes it look again.
     fn find(&self, call: Option<&Call<'_>>, ids: &[ObjId]) -> Result<Vec<Option<Loc>>> {
         let mut out = Vec::new();
+        let mut n = 0;
         loop {
             let swaps = self.look(|| self.index.find(ids, &mut out))?;
+            if !self.writer && out.contains(&None) && !self.fresh()? {
+                // A Writer can have moved it.
+                n += 1;
+                if n > RELOADS {
+                    return err(ErrorKind::Transient, "find");
+                }
+                continue;
+            }
             if call.is_none() {
                 return Ok(out);
             }
@@ -469,7 +730,7 @@ impl Store {
         }
         out.extend(items.iter().map(|d| ObjId::of(d)));
         // From here on a GC that starts keeps these objects.
-        let call = self.call(out);
+        let call = self.call(out, true)?;
         self.fence("put")?;
         let mut first: HashMap<ObjId, &[u8]> = HashMap::new();
         let mut ids = Vec::new();
@@ -517,7 +778,7 @@ impl Store {
         while !todo.is_empty() {
             if again && !self.writer {
                 // A Writer can have moved the objects.
-                self.load()?;
+                self.load_for_reader()?;
             }
             again = true;
             let want: Vec<ObjId> = todo.iter().map(|(i, _, _)| ids[*i]).collect();
@@ -526,12 +787,14 @@ impl Store {
             let mut of = Vec::new();
             for (t, loc) in todo.iter_mut().zip(found) {
                 let Some(l) = loc else {
+                    self.certain()?;
                     sink(t.0, Got::Missing)?;
                     continue;
                 };
                 t.2 = if t.1 == Some(l) { t.2 + 1 } else { 1 };
                 t.1 = Some(l);
                 if t.2 > READS {
+                    self.certain()?;
                     sink(t.0, Got::Bad)?;
                     continue;
                 }
@@ -558,52 +821,40 @@ impl Store {
     }
 
     pub fn exists(&self, ids: &[ObjId]) -> Result<Vec<bool>> {
-        Ok(self.find(None, ids)?.iter().map(Option::is_some).collect())
+        let found = self.find(None, ids)?;
+        if found.contains(&None) {
+            self.certain()?;
+        }
+        Ok(found.iter().map(Option::is_some).collect())
     }
 
     /// The length of an object, which is pinned.
     pub fn len_of(&self, id: &ObjId) -> Result<Option<u32>> {
-        let call = self.call(&[*id]);
+        let call = self.call(&[*id], false)?;
         let found = self.find(Some(&call), &[*id])?;
+        if found[0].is_none() {
+            self.certain()?;
+        }
         Ok(found[0].map(|l| l.raw))
     }
 
     // ----- log -----
 
     pub fn log_append(&self, rec: &[u8]) -> Result<lab_facade::Lsn> {
-        self.fence("log_append")?;
-        self.log.lock().unwrap().append(&*self.fs, rec)
+        let op = "log_append";
+        let mut log = self.log.lock().unwrap();
+        log.append(&*self.fs, rec, &|| self.number(), &|| self.fence(op))
     }
 
     pub fn replay(&self, f: &mut dyn FnMut(lab_facade::Lsn, &[u8]) -> Result<()>) -> Result<()> {
         if !self.writer {
             // Another session can have written since the open.
-            let covered = root::newest(&*self.fs)?.0.covered;
-            let view = Journal::open(&*self.fs, covered, 0, false)?.view();
-            return view.replay(&*self.fs, covered, f);
+            let covers = self.head.read()?.root.covers;
+            return View::of_reader(&*self.fs, &covers)?.replay(&*self.fs, f);
         }
-        let _one = self.commits.lock().unwrap();
-        let covered = self.settled()?.covered;
-        let view = self.log.lock().unwrap().view();
-        drop(_one);
-        view.replay(&*self.fs, covered, f)
-    }
-}
-
-/// Starts a new epoch: the next root. After this no older session can
-/// publish, and after the removal of the older roots none can change
-/// anything.
-fn take_over(fs: &dyn FileStore) -> Result<Root> {
-    loop {
-        let (now, nums) = root::newest(fs)?;
-        let next = now.next(now.epoch + 1, now.covered, now.head.clone());
-        match next.publish(fs) {
-            Ok(()) => {}
-            // Another session was faster.
-            Err(e) if e.kind == ErrorKind::CasConflict => continue,
-            Err(e) => return Err(e),
-        }
-        root::remove_below(fs, &nums, next.num)?;
-        return Ok(next);
+        let (one, root) = self.publisher("replay")?;
+        let view = self.log.lock().unwrap().view(&root.covers);
+        drop(one);
+        view.replay(&*self.fs, f)
     }
 }

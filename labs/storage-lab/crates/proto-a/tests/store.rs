@@ -5,8 +5,9 @@
 mod common;
 
 use lab_facade::{
-    CrashModel, ErrorKind, Exec, Faults, HeadRecord, ObjId, OpenMode, Result, Rng, Session, Space,
-    Verdict, World, WorldSpec, exists_all, get_all, names, put_all, verify_all,
+    CrashModel, ErrorKind, Exec, Fault, FaultRule, Faults, HeadRecord, ObjId, OpenMode, Result,
+    Rng, Session, Space, Verdict, World, WorldSpec, exists_all, get_all, names, put_all,
+    verify_all,
 };
 use lab_proto_a::{Place, ProtoA};
 use std::sync::Arc;
@@ -76,6 +77,12 @@ fn head(number: u64) -> HeadRecord {
         root: None,
         payload: Vec::new(),
     }
+}
+
+/// Without a commit a put is pinned (S3-04).
+fn commit(s: &dyn Session, number: u64) {
+    let version = s.head().unwrap().map(|(_, v)| v);
+    s.commit(version.as_ref(), &head(number)).unwrap();
 }
 
 fn gc(s: &dyn Session, live: &[Vec<u8>]) -> Result<lab_facade::GcReport> {
@@ -177,6 +184,7 @@ fn a_half_dead_pack_is_copied() {
                 put(&*s, std::slice::from_ref(l));
             }
         }
+        commit(&*s, 1);
         let mut readers: Vec<_> = ids(&live)
             .iter()
             .map(|id| s.open_reader(id).unwrap().unwrap())
@@ -227,6 +235,7 @@ fn a_mostly_live_pack_stays() {
                 put(&*s, std::slice::from_ref(d));
             }
         }
+        commit(&*s, 1);
         let r = gc(&*s, &live).unwrap();
         assert_eq!((r.removed_objects, r.copied_bytes), (10, 0));
         let seen = w.faults().unwrap().ops_seen();
@@ -250,16 +259,17 @@ fn a_mostly_live_pack_stays() {
     }
 }
 
-/// Only Pack, Idx and Root are remote, and they are enough.
+/// Only Pack, Idx, Dead and the head are remote, and they are enough.
 #[test]
 fn the_store_comes_back_when_the_host_disk_is_lost() {
     let w = world(CrashModel::AckDurable);
     let s = open(&w, OpenMode::Writer);
     let all = objects(1, 300, 700);
     put(&*s, &all);
+    commit(&*s, 1);
     gc(&*s, &all[..200]).unwrap();
     s.log_append(b"covered").unwrap();
-    s.commit(None, &head(7)).unwrap();
+    commit(&*s, 7);
     s.log_append(b"host only").unwrap();
     s.fsync().unwrap();
     drop(s);
@@ -284,11 +294,12 @@ fn local_only_files_never_reach_the_remote_store() {
     put(&*s, &all);
     s.log_append(b"x").unwrap();
     s.fsync().unwrap();
+    commit(&*s, 1);
     gc(&*s, &all[..10]).unwrap();
-    s.commit(None, &head(1)).unwrap();
+    commit(&*s, 2);
     let f = w.faults().unwrap();
     for name in f.names(Space::Blob) {
-        let remote = ["a/pack/", "a/idx/", "a/root/"];
+        let remote = ["a/pack/", "a/idx/", "a/dead/"];
         assert!(remote.iter().any(|p| name.starts_with(p)), "{name}");
     }
     for name in f.names(Space::Local) {
@@ -385,4 +396,122 @@ fn r10_the_limits_hold() {
     let max = data(1, info.max_object_bytes);
     put(&*s, std::slice::from_ref(&max));
     all_there(&*s, &[max]);
+}
+
+/// A10: after a lost host disk there is one Idx file for each pack. The open
+/// makes a few runs of them, and it does not read them all at once.
+#[test]
+fn many_idx_files_become_a_few_runs() {
+    let w = world(CrashModel::AckDurable);
+    let s = open(&w, OpenMode::Writer);
+    let all = objects(1, 300, 50);
+    for one in all.chunks(1) {
+        put(&*s, one);
+        s.barrier().unwrap();
+    }
+    commit(&*s, 1);
+    drop(s);
+    let local = w.local().unwrap();
+    for name in w.faults().unwrap().names(Space::Local) {
+        local.remove(&name).unwrap();
+    }
+    assert_eq!(files(&w, Space::Blob, "idx"), 300);
+    let s = open(&w, OpenMode::Writer);
+    exactly(&*s, &all);
+    all_there(&*s, &all);
+    assert!(files(&w, Space::Local, "run-") <= 12);
+}
+
+/// A12: a server that answers 409 to the end of an upload did not compare
+/// anything. The caller gets Transient, and the next try works.
+#[test]
+fn a_409_at_the_end_of_an_upload_is_no_lost_race() {
+    let w = world(CrashModel::AckDurable);
+    let s = open(&w, OpenMode::Writer);
+    let all = objects(1, 8, 100_000);
+    put(&*s, &all);
+    let f = w.faults().unwrap();
+    let rule = f
+        .inject(FaultRule {
+            space: Space::Blob,
+            op: "upload_complete",
+            fault: Fault::Conflict409,
+            skip: 0,
+            times: u32::MAX,
+        })
+        .unwrap();
+    let e = s.commit(None, &head(1)).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Transient);
+    assert!((1..10).contains(&f.fired(rule)), "the retry has an end");
+    f.clear();
+    commit(&*s, 1);
+    drop(s);
+    w.crash();
+    all_there(&*open(&w, OpenMode::Writer), &all);
+}
+
+/// A12: the upload is gone. It starts again.
+#[test]
+fn an_upload_that_is_gone_starts_again() {
+    let w = world(CrashModel::AckDurable);
+    let s = open(&w, OpenMode::Writer);
+    let all = objects(1, 8, 100_000);
+    put(&*s, &all);
+    let blobs = w.blobs().unwrap();
+    for (_, u) in blobs.uploads(None, 10).unwrap().items {
+        blobs.upload_abort(&u).unwrap();
+    }
+    let e = s.commit(None, &head(1)).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Transient);
+    commit(&*s, 1);
+    drop(s);
+    w.crash();
+    all_there(&*open(&w, OpenMode::Writer), &all);
+}
+
+/// A4: the disk of host 0 is from before any GC. Host 1 ran GCs until no place
+/// is dead any more. What host 0 has must not be trusted.
+#[test]
+fn a_manifest_from_before_many_gcs_is_not_trusted() {
+    let w = world(CrashModel::AckDurable);
+    let s = open(&w, OpenMode::Writer);
+    let live = objects(1, 10, 500);
+    let gone = objects(2, 10, 500);
+    put(&*s, &live);
+    s.barrier().unwrap();
+    put(&*s, &gone);
+    commit(&*s, 1);
+    // Nothing is dead, so this only makes a local copy of the whole index.
+    gc(&*s, &[live.clone(), gone.clone()].concat()).unwrap();
+    drop(s);
+    let local = w.local().unwrap();
+    let names = || w.faults().unwrap().names(Space::Local);
+    let mut disk = Vec::new();
+    for name in names() {
+        let mut d = vec![0; local.len(&name).unwrap() as usize];
+        local.read_at(&name, 0, &mut d).unwrap();
+        local.remove(&name).unwrap();
+        disk.push((name, d));
+    }
+    // Host 1 has an empty disk.
+    let s = open(&w, OpenMode::Writer);
+    for _ in 0..4 {
+        gc(&*s, &live).unwrap();
+    }
+    none_there(&*s, &gone);
+    commit(&*s, 2);
+    drop(s);
+    for name in names() {
+        local.remove(&name).unwrap();
+    }
+    for (name, d) in disk {
+        local.create(&name).unwrap();
+        local.write_at(&name, 0, &d).unwrap();
+    }
+    let s = open(&w, OpenMode::Writer);
+    none_there(&*s, &gone);
+    put(&*s, &gone);
+    commit(&*s, 3);
+    all_there(&*s, &gone);
+    all_there(&*s, &live);
 }

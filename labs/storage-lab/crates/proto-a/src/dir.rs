@@ -1,7 +1,8 @@
 //! A real directory, for a world that has a path and no local space.
 
 use crate::local::LocalHome;
-use lab_facade::{ErrorKind, LocalSpace, Page, Result, StoreError, World, names};
+use crate::root::HeadCell;
+use lab_facade::{ErrorKind, LocalSpace, Page, Result, StoreError, Version, World, names};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -48,15 +49,6 @@ impl LocalHome for DirHome {
         self
     }
 
-    /// `link` fails when the name is taken, also against another process.
-    fn name_new(&self, from: &str, to: &str) -> Result<()> {
-        let op = "put_durable";
-        fs::hard_link(self.path(from), self.path(to)).map_err(no(op))?;
-        // The file has its name; a temporary name that stays goes at an open.
-        let _ = fs::remove_file(self.path(from));
-        Ok(())
-    }
-
     fn punches(&self) -> bool {
         // The standard library has no call for it.
         false
@@ -73,6 +65,11 @@ impl LocalSpace for DirHome {
         let op = "write_at";
         let f = self.writable(op, name)?;
         f.write_all_at(data, off).map_err(no(op))?;
+        // A newer session can have taken the file by a rename while the
+        // bytes went out. Then nobody knows if it has seen them.
+        if !self.path(name).exists() {
+            return Err(StoreError::new(ErrorKind::Ambiguous, op));
+        }
         let m = self.world.meter();
         m.add(names::WRITE_BYTES, data.len() as u64);
         m.max(names::MAX_CALL_BYTES, data.len() as u64);
@@ -147,6 +144,66 @@ impl LocalSpace for DirHome {
     fn sync_dir(&self) -> Result<()> {
         let op = "sync_dir";
         self.world.meter().add(names::SYNCS, 1);
+        let dir = File::open(&self.dir).map_err(no(op))?;
+        dir.sync_all().map_err(no(op))
+    }
+}
+
+/// The head in a real directory. A file lock makes the compare and the
+/// rename one step, also for another process.
+pub struct DirHead {
+    dir: PathBuf,
+}
+
+impl DirHead {
+    pub fn new(dir: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&dir).map_err(no("open"))?;
+        Ok(DirHead { dir })
+    }
+
+    /// The lock ends when the value is dropped.
+    fn lock(&self, op: &'static str) -> Result<File> {
+        let mut o = OpenOptions::new();
+        let o = o.write(true).create(true).truncate(false);
+        let f = o.open(self.dir.join("head.lock")).map_err(no(op))?;
+        f.lock().map_err(no(op))?;
+        Ok(f)
+    }
+}
+
+fn version(d: &[u8]) -> Version {
+    Version(blake3::hash(d).as_bytes().to_vec())
+}
+
+/// Each value has a nonce, so the hash of a value is a version.
+impl HeadCell for DirHead {
+    fn get(&self) -> Result<Option<(Vec<u8>, Version)>> {
+        match fs::read(self.dir.join("head")) {
+            Ok(d) => {
+                let v = version(&d);
+                Ok(Some((d, v)))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(no("head")(e)),
+        }
+    }
+
+    fn swap(&self, expected: Option<&Version>, new: &[u8]) -> Result<Version> {
+        let op = "head_swap";
+        let _lock = self.lock(op)?;
+        if self.get()?.map(|(_, v)| v).as_ref() != expected {
+            return Err(StoreError::new(ErrorKind::CasConflict, op));
+        }
+        let temp = self.dir.join("head.new");
+        fs::write(&temp, new).map_err(no(op))?;
+        let f = File::open(&temp).map_err(no(op))?;
+        f.sync_all().map_err(no(op))?;
+        fs::rename(&temp, self.dir.join("head")).map_err(no(op))?;
+        Ok(version(new))
+    }
+
+    fn sync(&self) -> Result<()> {
+        let op = "sync_dir";
         let dir = File::open(&self.dir).map_err(no(op))?;
         dir.sync_all().map_err(no(op))
     }

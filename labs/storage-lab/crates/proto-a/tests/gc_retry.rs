@@ -4,8 +4,8 @@
 mod common;
 
 use lab_facade::{
-    Candidate, CrashModel, Exec, Fault, FaultRule, ObjId, OpenMode, Rng, Session, Space, WorldSpec,
-    exists_all, get_all, put_all,
+    Candidate, CrashModel, Exec, Fault, FaultRule, HeadRecord, ObjId, OpenMode, Rng, Session,
+    Space, WorldSpec, exists_all, get_all, put_all,
 };
 use lab_proto_a::{Place, ProtoA};
 use std::sync::Arc;
@@ -47,6 +47,13 @@ fn one(model: CrashModel, half_dead: bool, at: (Space, &'static str, u32)) -> (u
     put(&*s, &live);
     put(&*s, &dead);
     put(&*s, &pinned);
+    // Without a commit a put is pinned (S3-04).
+    let head = HeadRecord {
+        number: 1,
+        root: None,
+        payload: Vec::new(),
+    };
+    s.commit(None, &head).unwrap();
     let mut ids: Vec<ObjId> = live.iter().map(|d| ObjId::of(d)).collect();
     ids.sort();
     let t = s.gc_begin().unwrap();
@@ -102,6 +109,8 @@ fn a_failed_gc_finish_ends_at_the_next_try() {
             let blob = blob.iter().chain(&["upload_begin", "upload_complete"]);
             let calls = local.map(|op| (Space::Local, *op));
             let calls = calls.chain(blob.map(|op| (Space::Blob, *op)));
+            let refs = ["get", "cas", "sync"].iter();
+            let calls = calls.chain(refs.map(|op| (Space::Ref, *op)));
             for (space, op) in calls {
                 for skip in 0..60 {
                     let (fired, bad) = one(model, half_dead, (space, op, skip));

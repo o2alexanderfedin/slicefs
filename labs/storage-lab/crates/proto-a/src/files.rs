@@ -15,11 +15,12 @@ pub enum Ns {
     Pack,
     /// The sorted list of the objects of a sealed pack.
     Idx,
-    /// The root log. The file with the highest number is the head.
-    Root,
+    /// The places of the packs that are dead. The head names the one that
+    /// counts. Nothing of a pack goes before its place is in that file.
+    Dead,
     /// A sorted part of the store index.
     Run,
-    /// The list of the runs. There is one, with the number 0.
+    /// The list of the runs. Each epoch has its own.
     Manifest,
     /// The write log.
     Segment,
@@ -35,7 +36,7 @@ impl Ns {
         match self {
             Ns::Pack => "pack",
             Ns::Idx => "idx",
-            Ns::Root => "root",
+            Ns::Dead => "dead",
             Ns::Run => "run",
             Ns::Manifest => "manifest",
             Ns::Segment => "segment",
@@ -58,7 +59,7 @@ impl Ns {
     /// namespace; only the local backend has them.
     pub fn local_only(self) -> bool {
         match self {
-            Ns::Pack | Ns::Idx | Ns::Root => false,
+            Ns::Pack | Ns::Idx | Ns::Dead => false,
             Ns::Run | Ns::Manifest | Ns::Segment | Ns::Spool | Ns::Stage => true,
         }
     }
@@ -75,6 +76,12 @@ impl FileKey {
     pub fn new(ns: Ns, num: u64) -> Self {
         FileKey { ns, num }
     }
+}
+
+/// The epoch of the session that made a file: each file number starts with
+/// it.
+pub fn epoch_of(num: u64) -> u64 {
+    num >> 32
 }
 
 /// What a backend can do with a namespace.
@@ -126,17 +133,21 @@ pub trait FileStore: Send + Sync {
     fn seal(&self, k: FileKey) -> Result<()>;
     /// After Ok, every earlier append of the namespace is durable.
     fn barrier(&self, ns: Ns) -> Result<()>;
-    /// Writes a whole small file: atomic, and durable when it returns. With
-    /// `if_absent` a taken name is AlreadyExists; else it replaces. An error
-    /// other than Ambiguous means that nothing changed.
-    fn put_durable(&self, k: FileKey, data: &[u8], if_absent: bool) -> Result<()>;
+    /// Writes a whole small file, and replaces an older one: atomic, and
+    /// durable when it returns.
+    fn put_durable(&self, k: FileKey, data: &[u8]) -> Result<()>;
+    /// Gives a file of the host disk a new name. False: it does not exist.
+    /// A session that still writes or removes by the old name gets NotFound
+    /// from then on. So a new epoch takes files away from an older one.
+    fn rename(&self, from: FileKey, to: FileKey) -> Result<bool>;
     /// Removes files. A name that does not exist is no error.
     fn remove(&self, keys: &[FileKey]) -> Result<()>;
     /// Frees ranges of a file. They read as zeros or as the old bytes.
     fn punch(&self, k: FileKey, ranges: &[(u64, u64)]) -> Result<()>;
-    /// Removes what a crash left and no file needs: temporary files, staged
-    /// bytes, uploads. Only the one writer calls it, at open.
-    fn clean(&self) -> Result<()>;
+    /// Removes what sessions older than `epoch` left and no file needs:
+    /// temporary files, staged bytes, uploads. The writer of that epoch calls
+    /// it at its open.
+    fn clean(&self, epoch: u64) -> Result<()>;
 }
 
 /// How often a call is tried.
