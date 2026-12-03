@@ -9,6 +9,7 @@ mod common;
 mod damaged_more;
 mod damaged_store;
 mod epoch_replay;
+mod failed_more;
 mod failed_sync;
 mod fault_matrix;
 mod fencing;

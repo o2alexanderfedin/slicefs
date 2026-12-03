@@ -9,6 +9,16 @@
 //! - `two threads`: two calls that sync run at the same time in one session,
 //!   and the sync of one of them fails. What has an Ok must survive a crash.
 //!
+//! - `later session`: the new session reads what it finds and commits with no
+//!   put, or a read of its open is wrong, or a get meets an error.
+//! - `a GC that is killed`: after a failed sync in a GC. What the system could
+//!   save by then is saved.
+//! - `old session`: the sync of an older session fails after a new writer
+//!   opened and wrote. It ends before the new writer syncs, so a note that it
+//!   leaves comes in time.
+//! - `beside an open`, `beside a sync`: the same, and the new writer is inside
+//!   its open, or inside the call that syncs.
+//!
 //! An open that gives an error until the crash is a weakness and no Fail.
 
 use super::common::{
@@ -29,13 +39,13 @@ pub(crate) const PROPERTY: Property = Property {
     run,
 };
 
-const N: usize = 4;
-const LEN: usize = 400;
+pub(super) const N: usize = 4;
+pub(super) const LEN: usize = 400;
 /// The most syncs of one kind that fail, one at a time.
 const SYNCS: usize = 6;
 
 /// The sets of objects of the script.
-fn sets() -> [Vec<Vec<u8>>; 3] {
+pub(super) fn sets() -> [Vec<Vec<u8>>; 3] {
     [1, 2, 3].map(|k| objects(k, N, LEN))
 }
 
@@ -43,11 +53,11 @@ fn sets() -> [Vec<Vec<u8>>; 3] {
 const RECORDS: usize = 4;
 
 #[derive(Default)]
-struct Done {
+pub(super) struct Done {
     /// The commits with Ok.
     heads: usize,
     /// The sets that a barrier or a commit with Ok came after.
-    sets: usize,
+    pub(super) sets: usize,
     /// The records that an fsync or a commit with Ok came after.
     records: usize,
     /// The records that the head covers.
@@ -57,7 +67,7 @@ struct Done {
 }
 
 /// Runs until the first error.
-fn script(s: &dyn Session, done: &mut Done) -> Result<()> {
+pub(super) fn script(s: &dyn Session, done: &mut Done) -> Result<()> {
     let [first, second, third] = sets();
     let put = |set: &[Vec<u8>]| put_all(s, &slices(set), &mut Vec::new());
     let append = |done: &mut Done| {
@@ -412,7 +422,8 @@ fn run(lab: &Lab, model: CrashModel) -> Outcome {
         return Outcome::NotRun("the world has no faults".into());
     }
     let all = new_session_cases(lab, model, &mut cases)
-        .and_then(|()| two_thread_cases(lab, model, &mut cases));
+        .and_then(|()| two_thread_cases(lab, model, &mut cases))
+        .and_then(|()| super::failed_more::add(lab, model, &mut cases));
     if let Err(e) = all {
         return Outcome::Fail(e);
     }

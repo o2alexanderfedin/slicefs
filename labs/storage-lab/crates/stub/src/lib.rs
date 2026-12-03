@@ -17,10 +17,13 @@
 //!
 //! After a failed sync the session is broken: each later changing call and
 //! each sync gives an error, because the bytes that the sync did not save
-//! still read well and a later sync would not save them. The next Writer
-//! writes them again: the objects when it finds the blob `lost`, and the
-//! records of the log always. A process that is killed after the failed sync
-//! and before it wrote `lost` is not covered.
+//! still read well and a later sync would not save them. It leaves a note, the
+//! blob `lost/<epoch>`. The next Writer writes the bytes again: the objects
+//! when it finds a note, and the records of the log always. A session that
+//! finds a note after its own sync is broken too, because a sync of an older
+//! session loses the bytes of both. A process that is killed after the failed
+//! sync and before its note is not covered, and no other process that syncs
+//! between the two.
 //!
 //! [`Exec::Auto`] is the host.
 //!
@@ -185,6 +188,19 @@ pub enum StubBug {
     /// A host trusts its own list of the stored objects, also after another
     /// host changed the store.
     LocalListIsTrusted,
+    /// A sync does not look if a sync of another session failed.
+    ForgetsOtherSyncs,
+    /// After a failed sync an object that reads wrong once is not written
+    /// again.
+    WrongReadIsSkipped,
+    /// The session that finds lost bytes writes them again only at a put.
+    LostOnlyAtPut,
+    /// A GC removes a live object that is damaged.
+    GcDropsDamaged,
+    /// A wrong log record is the end of the log.
+    BadRecordEndsLog,
+    /// A damaged object is moved out of the way at an open.
+    OpenDropsDamaged,
 }
 
 /// The stub.
@@ -267,14 +283,28 @@ impl Candidate for Stub {
                 s.epoch = Epoch(seen.epoch);
             }
             OpenMode::Writer => {
-                s.take_epoch()?;
-                s.take_retired()?;
-                if self.bug != StubBug::UploadsNotAborted {
-                    s.abort_uploads()?;
+                // A sync of an older session that fails in between can lose
+                // what the open wrote, so it starts again.
+                for n in 0.. {
+                    s.take_epoch()?;
+                    s.take_retired()?;
+                    if self.bug != StubBug::UploadsNotAborted {
+                        s.abort_uploads()?;
+                    }
+                    s.write_lost_again()?;
+                    s.drop_live_sets()?;
+                    s.open_log()?;
+                    if matches!(
+                        self.bug,
+                        StubBug::ForgetsOtherSyncs | StubBug::TrustsLostBytes
+                    ) || s.lost_notes()?.is_empty()
+                    {
+                        break;
+                    }
+                    if n == OPEN_TRIES {
+                        return err(ErrorKind::Io, "stub.open");
+                    }
                 }
-                s.write_lost_again()?;
-                s.drop_live_sets()?;
-                s.open_log()?;
                 s.device = DevicePath::open(world.device());
             }
         }
