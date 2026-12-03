@@ -16,7 +16,13 @@
 #                 HOST_WORK   a work directory on the host, outside the repo
 #                 BOOST_DIR   the host directory with boost_1_85_0.tar and x/boost_1_85_0/
 #                 C0_FILE     runs/c0.txt (c0_rev= and product_code=)
-# Env (optional): TIMEOUTS_FILE  lines `cell=seconds`
+# Env (optional): SLICEFS_TARGET_VOL (default slicefs-target-p37)  the cargo target volume of the Linux cells
+#                 SLICEFS_CARGO_VOL (default slicefs-cargo)    the cargo registry volume
+#                 BOOST_VOL (default slicefs-boost-data)       the Boost data volume (read only in the jobs)
+#                 INDEX_VOL (default slicefs-index-p37)        the index stores of the Linux index cells
+#                 CRASH_WORK_VOL (default slicefs-crash-work-p37), CRASH_SEED (default 3737373737373737)
+#                 TIMEOUTS_FILE  lines `cell=seconds`
+#                 BOOST_WORKLOAD_FILE  a line `skip_tree=0|1` (default 0)
 # Files: $OUT/<cell>.csv, $OUT/<cell>.extra, $OUT/logs/<cell>-<cache>-<seq>-a<attempt>.log.gz,
 #        $OUT/logs/<cell>-build.log.gz, $OUT/machine.txt, $OUT/driver.log, $OUT/driver.pid
 # Exit status: 0 every run finished; 1 a run stayed failed after MAX_RERUNS re-runs
@@ -33,7 +39,14 @@ DTREE=$(cd "$HERE/../.." && pwd)
 TOL=$HERE/tolerance.py
 PARSE=$HERE/parsejob.py
 
-ALL_CELLS="chunk-macos"
+ALL_CELLS="chunk-macos chunk-linux index1m-macos index1m-linux index10m-macos index10m-linux crash-linux boost-linux tests-linux coverage-linux tests-macos"
+IMG=slicefs-fusetest
+TARGET_VOL=${SLICEFS_TARGET_VOL:-slicefs-target-p37}
+CARGO_VOL=${SLICEFS_CARGO_VOL:-slicefs-cargo}
+BOOST_VOL=${BOOST_VOL:-slicefs-boost-data}
+INDEX_VOL=${INDEX_VOL:-slicefs-index-p37}
+CRASH_WORK_VOL=${CRASH_WORK_VOL:-slicefs-crash-work-p37}
+CRASH_SEED=${CRASH_SEED:-3737373737373737}
 
 die(){ echo "run-all.sh: $*" >&2; exit 2; }
 tol_const(){ sed -n "s/^$1 = \([0-9][0-9]*\).*/\1/p" "$TOL" | head -n 1; }
@@ -117,13 +130,51 @@ cell_timeout(){
 }
 
 # --- the commands of each cell, as text (the dry run prints them)
-FUSE_SPEC=fastcdc:4:8:32
+CHUNK_SPEC=fastcdc:4:8:32
+# The options of RUN in scripts/docker-linux-test/run.sh (a container that can mount). Change both together.
+FUSE_OPTS="--device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined"
+TEST_CMD='cargo test -q --workspace && rm -rf /tmp/fuser && cp -r vendor/fuser /tmp/fuser && cd /tmp/fuser && cargo test -q --lib'
+LINUX_BUILD_CMD='cargo build -q --release --locked -p chunk-bench -p index-bench -p slicefs-cli'
 cell_commands(){
-  case "$1" in
+  local c=$1 n
+  case "$c" in
     chunk-macos)
       echo "build: cargo build --release --locked -p chunk-bench -p index-bench   (in <src>, target <src>/target)"
-      echo "job:   python3 maxrss.py <work>/bin/chunk-bench $FUSE_SPEC tar-1.85=<boost>/boost_1_85_0.tar tree-1.85=<boost>/x/boost_1_85_0"
-      echo "cold:  the same on a copy of the input in <work>/fresh/<seq> (label fresh-dir, not a cold cache)" ;;
+      echo "job:   python3 maxrss.py <work>/bin/chunk-bench $CHUNK_SPEC tar-1.85=<boost>/boost_1_85_0.tar tree-1.85=<boost>/x/boost_1_85_0"
+      echo "cold:  the same on a copy of the input in <work>/fresh/<seq> (label fresh-dir, not a cold page cache)" ;;
+    chunk-linux)
+      echo "build: docker run --name slicefs-baseline-build-linux -v <src>:/src:ro -v $TARGET_VOL:/target ... $LINUX_BUILD_CMD"
+      echo "job:   docker run --name slicefs-baseline-chunk-linux-<cache>-<seq>-a<n> -v $TARGET_VOL:/target:ro -v $BOOST_VOL:/data:ro $IMG python3 /p37/maxrss.py /target/p37-bin/chunk-bench $CHUNK_SPEC tar-1.85=/data/boost_1_85_0.tar tree-1.85=/data/x/boost_1_85_0"
+      echo "cold:  dropcaches.sh (a privileged container, no mount) right before the job" ;;
+    index1m-macos | index10m-macos)
+      n=1000000; [ "$c" = index10m-macos ] && n=10000000
+      echo "build: as chunk-macos"
+      echo "job:   python3 maxrss.py <work>/bin/index-bench run --dir <work>/index/$n --objects $n   (warm-up: the store is made again)"
+      echo "cold:  the same on a new dir <work>/index-cold/$n-<seq>, removed after (label fresh-dir, not a cold page cache)" ;;
+    index1m-linux | index10m-linux)
+      n=1000000; [ "$c" = index10m-linux ] && n=10000000
+      echo "build: as chunk-linux"
+      echo "job:   docker run --name slicefs-baseline-$c-<cache>-<seq>-a<n> -v $TARGET_VOL:/target:ro -v $INDEX_VOL:/bench ...: python3 /p37/maxrss.py env LD_PRELOAD=/tmp/syncshim.so SYNCSHIM_LOG=/tmp/syncs.log /target/p37-bin/index-bench run --dir /bench/$n --objects $n"
+      echo "cold:  --privileged container (no source mount), a new dir /bench/cold-$n-<seq>, index-bench run --drop-caches, dir removed after" ;;
+    crash-linux)
+      echo "job:   CRASH_SEED=$CRASH_SEED CRASH_ROUNDS=10 CRASH_OUT=<work>/crash-<cache>-<seq> CRASH_WORK_VOL=$CRASH_WORK_VOL python3 maxrss.py bash <tree>/scripts/docker-linux-test/run.sh crash kill"
+      echo "stop:  docker kill slicefs-crash-$CRASH_SEED-kill"
+      echo "cold:  dropcaches.sh right before the job" ;;
+    boost-linux)
+      echo "build: as chunk-linux (the slicefs binary is /target/p37-bin/slicefs)"
+      echo "job:   BOOST_NAME=slicefs-baseline-boost-linux-<cache>-<seq>-a<n> BOOST_OUT=<work>/boost-<cache>-<seq> BOOST_BIN=/target/p37-bin/slicefs BOOST_SYNC_SHIM=1 BOOST_SKIP_TREE=<skip_tree> python3 maxrss.py bash <tree>/scripts/docker-linux-test/boost-docker.sh run 1_85_0"
+      echo "cold:  dropcaches.sh right before the job" ;;
+    tests-linux)
+      echo "build: docker run --name slicefs-baseline-build-linux ... cargo test -q --workspace --locked --no-run"
+      echo "job:   docker run --name slicefs-baseline-tests-linux-<cache>-<seq>-a<n> $FUSE_OPTS -v <src>:/src:ro -v $TARGET_VOL:/target ... $IMG unshare -m --propagation private python3 /p37/maxrss.py bash -c '$TEST_CMD'"
+      echo "cold:  dropcaches.sh right before the job" ;;
+    coverage-linux)
+      echo "job:   docker run --name slicefs-baseline-coverage-linux-<cache>-<seq>-a<n> $FUSE_OPTS -e COVERAGE_FLOOR=<floor> ... $IMG unshare -m --propagation private python3 /p37/maxrss.py bash /dk/coverage.sh"
+      echo "cold:  dropcaches.sh right before the job" ;;
+    tests-macos)
+      echo "build: cargo test --workspace --locked --no-run   (in <src>, target <src>/target)"
+      echo "job:   python3 maxrss.py cargo test --workspace --locked   (in <src>)"
+      echo "cold:  TMPDIR is a new empty dir <work>/tmp-<seq> (label fresh-tmp, not a cold page cache)" ;;
   esac
 }
 
@@ -225,8 +276,16 @@ write_machine(){
 
 # --- builds (once for each driver start, before the first run that needs them)
 BUILT_MACOS=
+BUILT_LINUX=
+BUILT_TESTS_MACOS=
+BUILT_TESTS_LINUX=
+BOOST_VOL_OK=
 SHA_CHUNK_MACOS=-
 SHA_INDEX_MACOS=-
+SHA_CHUNK_LINUX=-
+SHA_INDEX_LINUX=-
+SHA_SLICEFS_LINUX=-
+
 build_macos(){
   [ -z "$BUILT_MACOS" ] || return 0
   local out=$SCR/build-macos.out rc=0
@@ -240,21 +299,112 @@ build_macos(){
   BUILT_MACOS=1
 }
 
+build_tests_macos(){
+  [ -z "$BUILT_TESTS_MACOS" ] || return 0
+  local out=$SCR/build-tests-macos.out rc=0
+  log "build tests macos (for $1)"
+  ( cd "$SRC" && CARGO_TARGET_DIR="$SRC/target" cargo test --workspace --locked --no-run ) > "$out" 2>&1 < /dev/null || rc=$?
+  keep_log "$out" "$1-build"
+  [ "$rc" = 0 ] || die "the macOS test build failed (see $OUT/logs/$1-build.log.gz)"
+  BUILT_TESTS_MACOS=1
+}
+
+# A build in a named container (no FUSE). Output goes to the log of the cell.
+linux_build_container(){ # linux_build_container <cell> <logname> <script>
+  local out=$SCR/build-linux.out name=slicefs-baseline-build-linux
+  docker image inspect "$IMG" > /dev/null 2>&1 < /dev/null || docker build -q -t "$IMG" "$DTREE/scripts/docker-linux-test" > /dev/null
+  docker rm -f "$name" > /dev/null 2>&1 < /dev/null || true
+  CUR_CONTAINER=$name
+  run_limited 3600 "$out" docker run --rm --name "$name" \
+    -v "$SRC":/src:ro -v "$TARGET_VOL":/target -v "$CARGO_VOL":/usr/local/cargo/registry \
+    -e CARGO_TARGET_DIR=/target "$IMG" bash -c "$3"
+  CUR_CONTAINER=
+  keep_log "$out" "$2"
+  [ "$RUN_RC" = 0 ] || die "the Linux build failed (see $OUT/logs/$2.log.gz)"
+  LINUX_BUILD_OUT=$out
+}
+
+build_linux(){
+  [ -z "$BUILT_LINUX" ] || return 0
+  log "build linux (for $1)"
+  linux_build_container "$1" "$1-build" "set -e; cd /src; $LINUX_BUILD_CMD; mkdir -p /target/p37-bin
+for b in chunk-bench index-bench slicefs; do cp /target/release/\$b /target/p37-bin/\$b; done
+cd /target/p37-bin && sha256sum chunk-bench index-bench slicefs"
+  SHA_CHUNK_LINUX=$(awk '$2 == "chunk-bench" {print $1}' "$LINUX_BUILD_OUT")
+  SHA_INDEX_LINUX=$(awk '$2 == "index-bench" {print $1}' "$LINUX_BUILD_OUT")
+  SHA_SLICEFS_LINUX=$(awk '$2 == "slicefs" {print $1}' "$LINUX_BUILD_OUT")
+  BUILT_LINUX=1
+}
+
+build_tests_linux(){
+  [ -z "$BUILT_TESTS_LINUX" ] || return 0
+  log "build tests linux (for $1)"
+  linux_build_container "$1" "$1-build" "set -e; cd /src; cargo test -q --workspace --locked --no-run; echo ok"
+  BUILT_TESTS_LINUX=1
+}
+
+# The Boost data volume: made from BOOST_DIR when it has no input yet.
+ensure_boost_volume(){
+  [ -z "$BOOST_VOL_OK" ] || return 0
+  local out=$SCR/boostvol.out name=slicefs-baseline-boostvol
+  docker rm -f "$name" > /dev/null 2>&1 < /dev/null || true
+  CUR_CONTAINER=$name
+  run_limited 600 "$out" docker run --rm --name "$name" -v "$BOOST_VOL":/data:ro "$IMG" \
+    sh -c 'test -f /data/boost_1_85_0.tar && test -d /data/x/boost_1_85_0'
+  if [ "$RUN_RC" != 0 ]; then
+    log "copy the Boost input into the volume $BOOST_VOL"
+    run_limited 3600 "$out" docker run --rm --name "$name" -v "$BOOST_DIR":/in:ro -v "$BOOST_VOL":/data "$IMG" \
+      sh -c 'cp -a /in/boost_1_85_0.tar /data/ && mkdir -p /data/x && cp -a /in/x/boost_1_85_0 /data/x/'
+    [ "$RUN_RC" = 0 ] || die "cannot fill the volume $BOOST_VOL"
+  fi
+  CUR_CONTAINER=
+  BOOST_VOL_OK=1
+}
+
 ensure_build(){
   case "$1" in
-    chunk-macos) build_macos "$1" ;;
+    chunk-macos | index1m-macos | index10m-macos) build_macos "$1" ;;
+    tests-macos) build_tests_macos "$1" ;;
+    chunk-linux) build_linux "$1"; ensure_boost_volume ;;
+    index1m-linux | index10m-linux | boost-linux) build_linux "$1" ;;
+    tests-linux) build_tests_linux "$1" ;;
   esac
 }
 
 bin_sha_of(){
   case "$1" in
     chunk-macos) echo "$SHA_CHUNK_MACOS" ;;
+    index1m-macos | index10m-macos) echo "$SHA_INDEX_MACOS" ;;
+    chunk-linux) echo "$SHA_CHUNK_LINUX" ;;
+    index1m-linux | index10m-linux) echo "$SHA_INDEX_LINUX" ;;
+    boost-linux) echo "$SHA_SLICEFS_LINUX" ;;
     *) echo "-" ;;
   esac
 }
 
 # --- the jobs. Each one writes $RD/job.out and $RD/metrics.txt and sets RUN_RC.
 RD=$SCR/run
+
+wrapper_metrics(){ python3 "$PARSE" wrapper "$RD/job.out" "$@"; }
+
+# On Linux a cold run follows a drop of the page cache of the whole VM.
+linux_cold(){ # linux_cold <cache>   returns 1 when the drop failed
+  [ "$1" = cold ] || return 0
+  if ! bash "$HERE/dropcaches.sh" >> "$RD/job.out" 2>&1 < /dev/null; then RUN_RC=1; return 1; fi
+  return 0
+}
+
+dk_name(){ echo "slicefs-baseline-$1-$2-$3-a$4"; } # cell cache seq attempt
+
+# Start a named container under the time limit. Output goes to $RD/job.out.
+docker_job(){ # docker_job <cell> <name> <docker run options and command...>
+  local cell=$1 name=$2; shift 2
+  docker rm -f "$name" > /dev/null 2>&1 < /dev/null || true
+  CUR_CONTAINER=$name
+  run_limited "$(cell_timeout "$cell")" "$RD/job.out.part" docker run --rm --name "$name" "$@"
+  cat "$RD/job.out.part" >> "$RD/job.out"; rm -f "$RD/job.out.part"
+  CUR_CONTAINER=
+}
 
 job_chunk_macos(){ # job_chunk_macos <cache> <seq>
   local cache=$1 seq=$2 tar=$BOOST_DIR/boost_1_85_0.tar tree=$BOOST_DIR/x/boost_1_85_0 fresh=
@@ -266,14 +416,148 @@ job_chunk_macos(){ # job_chunk_macos <cache> <seq>
     tar=$fresh/boost_1_85_0.tar; tree=$fresh/tree
   fi
   run_limited "$(cell_timeout chunk-macos)" "$RD/job.out" \
-    python3 "$HERE/maxrss.py" "$HOST_WORK/bin/chunk-bench" "$FUSE_SPEC" "tar-1.85=$tar" "tree-1.85=$tree"
+    python3 "$HERE/maxrss.py" "$HOST_WORK/bin/chunk-bench" "$CHUNK_SPEC" "tar-1.85=$tar" "tree-1.85=$tree"
   [ -z "$fresh" ] || rm -rf "$fresh"
-  { python3 "$PARSE" wrapper "$RD/job.out"; python3 "$PARSE" chunk "$RD/job.out"; } > "$RD/metrics.txt"
+  { wrapper_metrics; python3 "$PARSE" chunk "$RD/job.out"; } > "$RD/metrics.txt"
+}
+
+job_chunk_linux(){ # job_chunk_linux <cache> <seq> <attempt>
+  local name; name=$(dk_name chunk-linux "$1" "$2" "$3")
+  linux_cold "$1" || return 0
+  docker_job chunk-linux "$name" -v "$HERE":/p37:ro -v "$TARGET_VOL":/target:ro -v "$BOOST_VOL":/data:ro "$IMG" \
+    python3 /p37/maxrss.py /target/p37-bin/chunk-bench "$CHUNK_SPEC" tar-1.85=/data/boost_1_85_0.tar tree-1.85=/data/x/boost_1_85_0
+  { wrapper_metrics; python3 "$PARSE" chunk "$RD/job.out"; } > "$RD/metrics.txt"
+}
+
+index_objects(){ case "$1" in index1m-*) echo 1000000 ;; index10m-*) echo 10000000 ;; esac; }
+
+job_index_macos(){ # job_index_macos <cell> <cache> <seq>
+  local cell=$1 cache=$2 seq=$3 n dir
+  n=$(index_objects "$cell")
+  dir=$HOST_WORK/index/$n
+  [ "$cache" != warmup ] || rm -rf "$dir"
+  if [ "$cache" = cold ]; then dir=$HOST_WORK/index-cold/$n-$seq; rm -rf "$dir"; mkdir -p "$(dirname "$dir")"; fi
+  run_limited "$(cell_timeout "$cell")" "$RD/job.out" \
+    python3 "$HERE/maxrss.py" "$HOST_WORK/bin/index-bench" run --dir "$dir" --objects "$n"
+  [ "$cache" != cold ] || rm -rf "$dir"
+  { wrapper_metrics; python3 "$PARSE" index "$RD/job.out"; } > "$RD/metrics.txt"
+}
+
+# The shell text that a Linux index container runs. Arguments: dir, objects,
+# 1 when the store is made again, extra index-bench flags, 1 when the dir is
+# removed after. The shim is built first, outside the wrapper; only the bench
+# gets LD_PRELOAD.
+LINUX_INDEX_SCRIPT='set -u
+gcc -O2 -shared -fPIC -o /tmp/syncshim.so /p37/syncshim.c -ldl || { echo "shim build failed"; exit 97; }
+[ "$3" != 1 ] || rm -rf "$1"
+: > /tmp/syncs.log
+python3 /p37/maxrss.py env LD_PRELOAD=/tmp/syncshim.so SYNCSHIM_LOG=/tmp/syncs.log /target/p37-bin/index-bench run --dir "$1" --objects "$2" $4
+rc=$?
+sort /tmp/syncs.log | uniq -c | awk "{print \"SYNC\", \$2, \$3, \$1}"
+[ "$5" != 1 ] || rm -rf "$1"
+exit $rc'
+
+job_index_linux(){ # job_index_linux <cell> <cache> <seq> <attempt>
+  local cell=$1 cache=$2 seq=$3 n name
+  n=$(index_objects "$cell")
+  name=$(dk_name "$cell" "$cache" "$seq" "$4")
+  if [ "$cache" = cold ]; then
+    # Cold: a privileged container, no source mount, a new dir, the drop inside index-bench.
+    docker_job "$cell" "$name" --privileged -v "$HERE":/p37:ro -v "$TARGET_VOL":/target:ro -v "$INDEX_VOL":/bench "$IMG" \
+      bash -c "$LINUX_INDEX_SCRIPT" _ "/bench/cold-$n-$seq" "$n" 1 --drop-caches 1
+  else
+    local fresh=0; [ "$cache" != warmup ] || fresh=1
+    docker_job "$cell" "$name" -v "$HERE":/p37:ro -v "$TARGET_VOL":/target:ro -v "$INDEX_VOL":/bench "$IMG" \
+      bash -c "$LINUX_INDEX_SCRIPT" _ "/bench/$n" "$n" "$fresh" "" 0
+  fi
+  { wrapper_metrics; python3 "$PARSE" index "$RD/job.out"; python3 "$PARSE" syncs "$RD/job.out"; } > "$RD/metrics.txt"
+}
+
+job_tests_macos(){ # job_tests_macos <cache> <seq>
+  local cache=$1 seq=$2 tmp= deps
+  if [ "$cache" = cold ]; then tmp=$HOST_WORK/tmp-$seq; rm -rf "$tmp"; mkdir -p "$tmp"; fi
+  deps=$(ls "$SRC/target/debug/deps" 2> /dev/null | wc -l | tr -d ' ')
+  run_limited "$(cell_timeout tests-macos)" "$RD/job.out" \
+    bash -c 'cd "$1" && shift && exec "$@"' _ "$SRC" env CARGO_TARGET_DIR="$SRC/target" ${tmp:+"TMPDIR=$tmp"} \
+    python3 "$HERE/maxrss.py" cargo test --workspace --locked
+  [ -z "$tmp" ] || rm -rf "$tmp"
+  { wrapper_metrics; python3 "$PARSE" tests "$RD/job.out"; echo "deps_entries_info=$deps"; } > "$RD/metrics.txt"
+}
+
+# The options of RUN in run.sh, with the source of the pinned tree.
+fuse_container(){ # fuse_container <cell> <name> <command...>
+  local cell=$1 name=$2; shift 2
+  # shellcheck disable=SC2086 # FUSE_OPTS is a list of words
+  docker_job "$cell" "$name" $FUSE_OPTS -v "$SRC":/src:ro -v "$TARGET_VOL":/target -v "$CARGO_VOL":/usr/local/cargo/registry \
+    -v "$SRC/scripts/docker-linux-test":/dk:ro -v "$HERE":/p37:ro -e CARGO_TARGET_DIR=/target "$@"
+}
+
+job_tests_linux(){ # job_tests_linux <cache> <seq> <attempt>
+  linux_cold "$1" || return 0
+  fuse_container tests-linux "$(dk_name tests-linux "$1" "$2" "$3")" "$IMG" unshare -m --propagation private \
+    python3 /p37/maxrss.py bash -c "$TEST_CMD"
+  { wrapper_metrics; python3 "$PARSE" tests "$RD/job.out"; } > "$RD/metrics.txt"
+}
+
+coverage_floor(){
+  local f
+  f=$(grep -v '^#' "$SRC/scripts/safety/coverage-floor.txt" 2> /dev/null | head -n 1 | tr -d ' ')
+  echo "${f:-95.00}"
+}
+
+job_coverage_linux(){ # job_coverage_linux <cache> <seq> <attempt>
+  linux_cold "$1" || return 0
+  fuse_container coverage-linux "$(dk_name coverage-linux "$1" "$2" "$3")" -e "COVERAGE_FLOOR=$(coverage_floor)" "$IMG" \
+    unshare -m --propagation private python3 /p37/maxrss.py bash /dk/coverage.sh
+  { wrapper_metrics; python3 "$PARSE" coverage "$RD/job.out"; } > "$RD/metrics.txt"
+}
+
+job_crash_linux(){ # job_crash_linux <cache> <seq>
+  local out=$HOST_WORK/crash-$1-$2
+  linux_cold "$1" || return 0
+  rm -rf "$out"; mkdir -p "$out"
+  CUR_CONTAINER=slicefs-crash-$CRASH_SEED-kill
+  run_limited "$(cell_timeout crash-linux)" "$RD/job.out.part" \
+    env CRASH_SEED="$CRASH_SEED" CRASH_ROUNDS=10 CRASH_OUT="$out" CRASH_WORK_VOL="$CRASH_WORK_VOL" SLICEFS_TARGET_VOL="$TARGET_VOL" \
+    python3 "$HERE/maxrss.py" bash "$DTREE/scripts/docker-linux-test/run.sh" crash kill
+  cat "$RD/job.out.part" >> "$RD/job.out"; rm -f "$RD/job.out.part"
+  CUR_CONTAINER=
+  [ "$RUN_RC" = 0 ] && rm -rf "$out"
+  # The wrapper numbers are those of the docker client, so only the wall time is kept.
+  { wrapper_metrics wall_s; python3 "$PARSE" crash "$RD/job.out"; } > "$RD/metrics.txt"
+}
+
+job_boost_linux(){ # job_boost_linux <cache> <seq> <attempt>
+  local out=$HOST_WORK/boost-$1-$2 name skip=0
+  name=$(dk_name boost-linux "$1" "$2" "$3")
+  if [ -n "${BOOST_WORKLOAD_FILE:-}" ] && [ -f "$BOOST_WORKLOAD_FILE" ]; then
+    skip=$(kv skip_tree "$BOOST_WORKLOAD_FILE"); skip=${skip:-0}
+  fi
+  linux_cold "$1" || return 0
+  rm -rf "$out"; mkdir -p "$out"
+  CUR_CONTAINER=$name
+  run_limited "$(cell_timeout boost-linux)" "$RD/job.out.part" \
+    env BOOST_NAME="$name" BOOST_OUT="$out" BOOST_BIN=/target/p37-bin/slicefs BOOST_SYNC_SHIM=1 BOOST_SKIP_TREE="$skip" \
+    BOOST_VOL="$BOOST_VOL" SLICEFS_TARGET_VOL="$TARGET_VOL" SLICEFS_CARGO_VOL="$CARGO_VOL" \
+    python3 "$HERE/maxrss.py" bash "$DTREE/scripts/docker-linux-test/boost-docker.sh" run 1_85_0
+  cat "$RD/job.out.part" >> "$RD/job.out"; rm -f "$RD/job.out.part"
+  CUR_CONTAINER=
+  { wrapper_metrics wall_s; [ ! -f "$out/metrics.txt" ] || cat "$out/metrics.txt"; python3 "$PARSE" syncs "$out/syncs.log"; } > "$RD/metrics.txt"
+  [ -f "$out/metrics.txt" ] && { echo "== boost metrics.txt"; cat "$out/metrics.txt"; } >> "$RD/job.out"
+  rm -rf "$out"
 }
 
 run_job(){ # run_job <cell> <cache> <seq> <attempt>
   case "$1" in
     chunk-macos) job_chunk_macos "$2" "$3" ;;
+    chunk-linux) job_chunk_linux "$2" "$3" "$4" ;;
+    index1m-macos | index10m-macos) job_index_macos "$1" "$2" "$3" ;;
+    index1m-linux | index10m-linux) job_index_linux "$1" "$2" "$3" "$4" ;;
+    tests-macos) job_tests_macos "$2" "$3" ;;
+    tests-linux) job_tests_linux "$2" "$3" "$4" ;;
+    coverage-linux) job_coverage_linux "$2" "$3" "$4" ;;
+    crash-linux) job_crash_linux "$2" "$3" ;;
+    boost-linux) job_boost_linux "$2" "$3" "$4" ;;
     *) die "no job for the cell $1" ;;
   esac
 }

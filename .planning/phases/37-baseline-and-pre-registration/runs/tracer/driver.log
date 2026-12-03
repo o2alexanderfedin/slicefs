@@ -5,3 +5,9 @@
 2026-12-03T03:33:49Z run chunk-macos warm seq=2 attempt=1 status=loaded rc=0
 2026-12-03T03:35:09Z run chunk-macos cold seq=1 attempt=1 status=loaded rc=0
 2026-12-03T03:35:09Z done
+2026-12-03T03:42:54Z cell index1m-linux: warm-up, 1 warm, 1 cold
+2026-12-03T03:42:54Z build linux (for index1m-linux)
+2026-12-03T03:44:02Z run index1m-linux warmup seq=0 attempt=1 status=loaded rc=0
+2026-12-03T03:44:24Z run index1m-linux warm seq=1 attempt=1 status=loaded rc=0
+2026-12-03T03:45:01Z run index1m-linux cold seq=1 attempt=1 status=loaded rc=0
+2026-12-03T03:45:01Z done
