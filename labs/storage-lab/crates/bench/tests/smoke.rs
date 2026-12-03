@@ -197,8 +197,9 @@ fn n1_counts_the_calls_of_each_operation() {
 #[test]
 fn d3_counts_the_requests_of_a_ref_change() {
     let text = good("d3", &["--model", "ack"]);
-    // The stub reads its ref and swaps it.
-    assert_eq!(value(&text, "req_per_ref_change_count"), 2.0);
+    // The stub reads its ref, swaps it, and lists its notes of failed syncs twice.
+    assert_eq!(value(&text, "req_per_ref_change_count"), 4.0);
+    assert_eq!(value(&text, "req_list_count"), 10.0);
     assert!(value(&text, "write_bytes") >= 4_000_000.0);
 }
 
@@ -212,7 +213,7 @@ fn a_latency_changes_the_place_and_not_the_counts() {
     for name in ["req_all_count", "write_bytes", "syncs_count"] {
         assert_eq!(value(&fast, name), value(&slow, name));
     }
-    // 5 changes of 2 requests.
+    // 5 changes of 4 requests.
     assert!(value(&slow, "wall_s") >= 0.02);
     let rows = csv(&file);
     assert_eq!(rows[1][1], "mem");
