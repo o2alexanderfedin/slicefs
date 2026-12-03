@@ -315,6 +315,23 @@ mod tests {
     }
 
     #[test]
+    fn a_wrong_byte_of_a_page_is_found() {
+        let mem = Arc::new(Mem::default());
+        let scratch: Arc<dyn Scratch> = mem.clone();
+        let mut w = RunWriter::new(&scratch, ID).unwrap();
+        let mut ids: Vec<ObjId> = (0..100u32).map(|i| ObjId::of(&i.to_le_bytes())).collect();
+        ids.sort();
+        for id in &ids {
+            w.push(&id.0).unwrap();
+        }
+        w.finish().unwrap();
+        let run = w.done();
+        let file = run.file;
+        mem.0.lock().unwrap().1.get_mut(&file).unwrap()[40] ^= 1;
+        assert_eq!(run.get(&ids[0]).unwrap_err().kind, ErrorKind::Corrupt);
+    }
+
+    #[test]
     fn a_set_with_runs_has_what_was_added() {
         let scratch: Arc<dyn Scratch> = Arc::new(Mem::default());
         let mut set = IdSet::new(&scratch, 10);
