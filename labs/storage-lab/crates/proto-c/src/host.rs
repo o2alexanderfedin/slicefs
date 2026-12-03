@@ -518,6 +518,10 @@ impl HostEngine {
     /// The same beside calls. While a GC looks at the packs, no pack comes
     /// back. Then the caller tries again later.
     fn heal_now(&self) -> Result<bool> {
+        if self.reader {
+            // It has no GC. Another thread may try the packs now.
+            return self.heal(&self.doomed.lock().unwrap());
+        }
         match self.doomed.try_lock() {
             Ok(gc) => self.heal(&gc),
             Err(_) => err(ErrorKind::Transient, "heal"),

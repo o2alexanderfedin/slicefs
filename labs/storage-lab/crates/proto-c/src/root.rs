@@ -488,6 +488,33 @@ mod tests {
         }
     }
 
+    /// A late request of this session is no newer Writer.
+    #[test]
+    fn a_late_list_does_not_stop_the_next_one() {
+        use lab_facade::{CrashModel, World, WorldSpec};
+        let spec = WorldSpec {
+            model: CrashModel::AckDurable,
+            payload_on_disk: false,
+            seed: 1,
+        };
+        let world: std::sync::Arc<dyn World> = lab_world::FaultWorld::new(spec, None, None);
+        let low = crate::lower::Spaces::new(&world).unwrap();
+        let mut d = take_doomed(&low, Epoch(3)).unwrap();
+        let pack = |num| vec![PackId { num, len: 9 }];
+        let mut late = Doomed::load(&low).unwrap();
+        let none = Ranges::default;
+        late.publish(&low, Epoch(3), pack(1), none()).unwrap();
+        let e = d.publish(&low, Epoch(3), pack(2), none()).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Transient);
+        d.refresh(&low, Epoch(3)).unwrap();
+        assert_eq!(d.packs, pack(1));
+        d.publish(&low, Epoch(3), pack(2), none()).unwrap();
+        // A newer Writer is a conflict.
+        take_doomed(&low, Epoch(4)).unwrap();
+        let e = d.publish(&low, Epoch(3), pack(5), none()).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::CasConflict);
+    }
+
     #[test]
     fn ranges_join() {
         let mut r = Ranges::default();

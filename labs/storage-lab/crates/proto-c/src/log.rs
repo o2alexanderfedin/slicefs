@@ -593,6 +593,43 @@ mod tests {
         log.append(b"more").unwrap();
     }
 
+    /// The record is there when the look at the frames before it fails. So
+    /// the caller must not learn that nothing changed.
+    #[test]
+    fn an_append_with_no_look_is_ambiguous() {
+        use lab_facade::{CrashModel, Fault, FaultRule, Space, World, WorldSpec};
+        let spec = WorldSpec {
+            model: CrashModel::AckDurable,
+            payload_on_disk: false,
+            seed: 1,
+        };
+        let world: Arc<dyn World> = lab_world::FaultWorld::new(spec, None, None);
+        let low = Arc::new(crate::lower::Spaces::new(&world).unwrap());
+        let head = root::take_epoch(&*low).unwrap();
+        let log = Log::open(low.clone(), low.clone(), &head).unwrap();
+        // So the next append looks at a frame.
+        low.append(&framed(RECORD, log.id, log.epoch, b"first"))
+            .unwrap();
+        let f = world.faults().unwrap();
+        let rule = FaultRule {
+            space: Space::Log,
+            op: "read",
+            fault: Fault::Transient,
+            skip: 0,
+            times: 3,
+        };
+        f.inject(rule).unwrap();
+        let e = log.append(b"second").expect_err("no look");
+        assert_eq!(e.kind, ErrorKind::Ambiguous);
+        let mut out = Vec::new();
+        replay(&*low, &|| Ok(head.clone()), &mut |_, r| {
+            out.push(r.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out, [&b"first"[..], b"second"]);
+    }
+
     #[test]
     fn a_cut_frame_is_no_frame_and_a_wrong_one_is_corrupt() {
         for rec in [&b""[..], b"a", b"a longer record"] {
