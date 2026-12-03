@@ -2,7 +2,7 @@
 
 The suite now has 28 properties (19 before). The good stub passes all of them
 in the fault world. The stub also passes the 16 properties for a local file
-system over the local world (seen at commit 19b3ca7; that run is not in the
+system over the local world (seen at commit 1538b7f; that run is not in the
 gate).
 
 The suite was run on the prototypes at commit 1538b7f, small scale, fault
