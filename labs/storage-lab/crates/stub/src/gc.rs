@@ -171,11 +171,12 @@ impl Gc {
     }
 
     /// Takes the objects that are not pinned from the candidates of a
-    /// removal. They are leaving until [`Gc::left`].
-    pub fn take(&self, t: GcTicket, mut ids: Vec<ObjId>) -> Result<Vec<ObjId>> {
+    /// removal. They are leaving until [`Gc::left`]. `pins` is false for a
+    /// bug of a test: then the pins do not count.
+    pub fn take(&self, t: GcTicket, mut ids: Vec<ObjId>, pins: bool) -> Result<Vec<ObjId>> {
         let mut s = self.lock();
         let a = s.active(t, "stub.gc_finish")?;
-        ids.retain(|id| !a.touched.contains(id));
+        ids.retain(|id| !(pins && a.touched.contains(id)));
         // A list can give an id twice.
         ids.retain(|id| s.leaving.insert(*id));
         Ok(ids)
