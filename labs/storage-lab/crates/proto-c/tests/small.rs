@@ -29,5 +29,5 @@ fn suite_with_small_sizes() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
-    assert_eq!(lines, 35);
+    assert_eq!(lines, 52);
 }

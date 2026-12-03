@@ -162,6 +162,31 @@ mod tests {
             l.cut();
         }
         assert!(l.all.len() <= LAYERS);
-        assert_eq!(l.all[0].pins.ids().len(), 17);
+        assert_eq!(l.all[0].pins.ids().len(), 18);
+    }
+
+    #[test]
+    fn many_pins_go_to_files() {
+        use lab_facade::{CrashModel, World, WorldSpec};
+        let spec = WorldSpec {
+            model: CrashModel::AckDurable,
+            payload_on_disk: false,
+            seed: 1,
+        };
+        let world: Arc<dyn World> = lab_world::FaultWorld::new(spec, None, None);
+        let s = crate::lower::scratch(&world, 1, false).unwrap();
+        let mut p = Pins::default();
+        let n = 3 * IN_RAM as u64 + 5;
+        for i in 0..n {
+            p.add(&[ObjId::of(&i.to_le_bytes())]);
+            if let Some(old) = p.full() {
+                let new = settle(&s, &old).unwrap();
+                p.settled(&old, new);
+            }
+        }
+        assert!(p.full().is_none());
+        assert!(p.ids().len() < IN_RAM);
+        let runs: u64 = p.runs.iter().map(|r| r.count()).sum();
+        assert_eq!(runs + p.ids().len() as u64, n);
     }
 }

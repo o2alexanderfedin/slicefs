@@ -301,9 +301,6 @@ impl Packs for Spaces {
     }
 
     fn barrier(&self) -> Result<()> {
-        if self.durable {
-            return Ok(());
-        }
         again(unchanged, || self.blobs().sync())
     }
 }
@@ -325,9 +322,6 @@ impl Roots for Spaces {
     }
 
     fn barrier(&self) -> Result<()> {
-        if self.durable {
-            return Ok(());
-        }
         again(unchanged, || self.refs().sync())
     }
 }
@@ -400,7 +394,9 @@ impl LocalScratch {
         loop {
             let page = again(unchanged, || self.local().list("s", after.as_deref(), 1000))?;
             for name in page.items {
-                let epoch = name.get(1..17).and_then(|e| u64::from_str_radix(e, 16).ok());
+                let epoch = name
+                    .get(1..17)
+                    .and_then(|e| u64::from_str_radix(e, 16).ok());
                 if epoch.is_some_and(|e| e < self.epoch) {
                     old.push(name);
                 }

@@ -458,12 +458,7 @@ impl HostEngine {
 
     /// Puts an index of the live and the pinned objects in place. Gives the
     /// live bytes of the swept packs, and if a live object is missing.
-    fn sweep(
-        &self,
-        job: &mut Job,
-        bound: u64,
-        device: bool,
-    ) -> Result<(HashMap<u64, u64>, bool)> {
+    fn sweep(&self, job: &mut Job, bound: u64, device: bool) -> Result<(HashMap<u64, u64>, bool)> {
         let _turn = self.index_turn.lock().unwrap();
         // The set of all pins stays, so a second try after an error looks at
         // all of them again.
@@ -491,7 +486,13 @@ impl HostEngine {
             mut dead,
             mut dead_bytes,
             missing,
-        } = self.survivors(job, &runs, &old, &|p| p < bound && !uncommitted.contains(&p), device)?;
+        } = self.survivors(
+            job,
+            &runs,
+            &old,
+            &|p| p < bound && !uncommitted.contains(&p),
+            device,
+        )?;
         let base = Arc::new(base);
         let mut pinned: HashMap<ObjId, Loc> = HashMap::new();
         let mut keep = |ids: &[ObjId]| -> Result<()> {

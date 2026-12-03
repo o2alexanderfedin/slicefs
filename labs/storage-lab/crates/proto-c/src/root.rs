@@ -92,10 +92,7 @@ struct Parts<'a>(&'a [u8]);
 
 impl<'a> Parts<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let (a, b) = self
-            .0
-            .split_at_checked(n)
-            .ok_or_else(|| corrupt("root"))?;
+        let (a, b) = self.0.split_at_checked(n).ok_or_else(|| corrupt("root"))?;
         self.0 = b;
         Ok(a)
     }
@@ -254,6 +251,9 @@ pub fn check(roots: &dyn Roots, ep: Epoch) -> Result<(HeadValue, Version)> {
     }
 }
 
+/// Decides about a value that changed. True: an earlier try can have worked.
+type Other<'a> = dyn Fn(Option<(Vec<u8>, Version)>, bool) -> Result<Version> + 'a;
+
 /// Swaps a value. After an answer that says nothing for sure it reads again.
 /// A server that could not decide gives CasConflict too, so a conflict counts
 /// only when the value changed. `other` decides then: it gets the value, and
@@ -263,7 +263,7 @@ fn swap(
     key: RootKey,
     expected: Option<&Version>,
     new: &[u8],
-    other: &dyn Fn(Option<(Vec<u8>, Version)>, bool) -> Result<Version>,
+    other: &Other<'_>,
 ) -> Result<Version> {
     let mut unsure = false;
     let unknown = |e| StoreError::with(ErrorKind::Ambiguous, "root.swap", e);

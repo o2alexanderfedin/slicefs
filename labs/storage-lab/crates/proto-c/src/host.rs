@@ -413,6 +413,9 @@ impl HostEngine {
     /// Copies the objects of packs that are not proven to be durable.
     pub fn renew(&self, packs: Vec<PackMeta>) -> Result<()> {
         if self.packs.durable_on_return() {
+            // A pack that is there is durable.
+            let mut st = self.state();
+            packs.iter().for_each(|p| st.proven.add(p.id.num));
             return Ok(());
         }
         let unproven: Vec<PackMeta> = {
@@ -449,10 +452,15 @@ impl HostEngine {
 
     /// An object was not found. True: look again. False: it does not exist.
     /// An older Writer knows nothing of that, so it gets CasConflict.
-    fn absent(&self) -> Result<bool> {
+    /// `generation` is the one that the caller looked at.
+    fn absent(&self, generation: u64) -> Result<bool> {
         let mut again = false;
         if self.reader {
             let _turn = self.load_turn.lock().unwrap();
+            if self.state().generation != generation {
+                // Another thread read the tables again.
+                return Ok(true);
+            }
             let head = root::load(&*self.roots)?;
             let doomed = Doomed::load(&*self.roots)?;
             let (head, version) = head.map_or((HeadValue::default(), None), |(h, v)| (h, Some(v)));
@@ -478,8 +486,8 @@ impl HostEngine {
     /// Like `find`, but `None` is certain.
     fn find_sure(&self, ids: &[ObjId]) -> Result<Vec<Option<Loc>>> {
         loop {
-            let (found, _) = self.find(ids)?;
-            if found.iter().all(Option::is_some) || !self.absent()? {
+            let (found, generation) = self.find(ids)?;
+            if found.iter().all(Option::is_some) || !self.absent(generation)? {
                 return Ok(found);
             }
         }
@@ -512,10 +520,8 @@ impl HostEngine {
         let _turn = self.blob_turn.lock().unwrap();
         self.alive()?;
         let done = std::mem::take(&mut self.state().written);
-        let r = match self.packs.durable_on_return() {
-            true => Ok(()),
-            false => self.synced(self.packs.barrier()),
-        };
+        // A space that needs no sync makes nothing of it.
+        let r = self.synced(self.packs.barrier());
         let mut st = self.state();
         match &r {
             Ok(()) => done.into_iter().for_each(|n| st.proven.add(n)),
@@ -750,7 +756,7 @@ impl HostEngine {
         let mut todo: Vec<(usize, Option<Loc>)> = (0..ids.len()).map(|i| (i, None)).collect();
         while !todo.is_empty() {
             let asked: Vec<ObjId> = todo.iter().map(|(i, _)| ids[*i]).collect();
-            let (found, _) = self.find(&asked)?;
+            let (found, generation) = self.find(&asked)?;
             let mut staged: Vec<(usize, Loc, Vec<u8>)> = Vec::new();
             let mut stored: Vec<(PackId, Loc, usize)> = Vec::new();
             let mut again = Vec::new();
@@ -778,7 +784,7 @@ impl HostEngine {
                 }
             }
             let mut look: Vec<(usize, Option<Loc>)> = Vec::new();
-            if !gone.is_empty() && self.absent()? {
+            if !gone.is_empty() && self.absent(generation)? {
                 look.extend(gone.iter().map(|i| (*i, None)));
                 gone.clear();
             }
@@ -1186,6 +1192,12 @@ impl ObjectEngine for HostEngine {
             },
         };
         let limit = limit.clamp(1, self.t.max_batch_items);
+        // A damaged pack hides ids, so the list is not right.
+        while !self.state().damaged.is_empty() {
+            if !self.heal()? {
+                return Err(corrupt("a pack is damaged"));
+            }
+        }
         let runs = {
             let st = self.state();
             // One page needs no more than this of the map.

@@ -137,12 +137,7 @@ impl CSession {
         }
     }
 
-    fn publish(
-        &self,
-        log: &Log,
-        expected: Option<&Version>,
-        head: &HeadRecord,
-    ) -> Result<Version> {
+    fn publish(&self, log: &Log, expected: Option<&Version>, head: &HeadRecord) -> Result<Version> {
         self.engine.alive()?;
         let cover = log.cover();
         // With the version that this session wrote last, the swap alone checks

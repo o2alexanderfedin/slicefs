@@ -86,10 +86,12 @@ fn a_gc_that_a_new_writer_passes_removes_nothing() {
             put(&*old, &live);
             put(&*old, &dead);
             old.commit(None, &head(1)).expect("commit");
-            let t = old.gc_begin().expect("gc_begin");
             f.hold(space, op, true).unwrap();
             std::thread::scope(|sc| {
-                let g = sc.spawn(|| old.gc_finish(t, Exec::Host));
+                let g = sc.spawn(|| {
+                    let t = old.gc_begin()?;
+                    old.gc_finish(t, Exec::Host)
+                });
                 while f.parked(space, op) == 0 {
                     std::thread::yield_now();
                 }
@@ -150,6 +152,9 @@ fn a_removal_after_a_new_writer_gives_cas_conflict() {
         });
         assert_eq!(count(&*new, &dead), dead.len());
         assert_eq!(count(&*new, &live), live.len());
+        // A commit ends the pins of the put.
+        let v = new.head().unwrap().map(|(_, v)| v);
+        new.commit(v.as_ref(), &head(2)).expect("commit");
         // The copies of the old GC go with the next GC.
         gc(&*new, &live);
         assert_eq!(count(&*new, &live), live.len());
@@ -475,6 +480,101 @@ fn a_reader_changes_nothing_and_follows_a_gc() {
     assert_eq!(e.kind, ErrorKind::Unsupported);
 }
 
+/// A reload of a Reader that fails loses nothing of what it knew.
+#[test]
+fn a_reader_whose_reload_fails_still_finds_its_objects() {
+    let w = world(CrashModel::AckDurable);
+    let f = w.faults().unwrap();
+    let s = writer(&w, small());
+    let (live, dead, new) = (objects(1, 9, 400), objects(2, 9, 400), objects(3, 9, 400));
+    put(&*s, &live);
+    put(&*s, &dead);
+    let v = s.commit(None, &head(1)).expect("commit");
+    let r = ProtoC { tuning: small() }
+        .open(&w, OpenMode::Reader)
+        .expect("open as Reader");
+    put(&*s, &new);
+    s.commit(Some(&v), &head(2)).expect("commit");
+    let rule = FaultRule {
+        space: Space::Blob,
+        op: "get_range",
+        fault: Fault::Transient,
+        skip: 1,
+        times: 1000,
+    };
+    f.inject(rule).unwrap();
+    let ids: Vec<ObjId> = new.iter().map(|d| ObjId::of(d)).collect();
+    let e = r.get(&ids, Exec::Host, &mut |_, _| Ok(())).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Transient);
+    f.clear();
+    assert_eq!(count(&*r, &live), live.len());
+    // Many threads, and each of them can reload.
+    std::thread::scope(|sc| {
+        for _ in 0..4 {
+            sc.spawn(|| {
+                for set in [&live, &new, &live] {
+                    assert_eq!(count(&*r, set), set.len());
+                }
+            });
+        }
+    });
+}
+
+/// A pack that is lost does not stop a GC, and a wrong table does not stop
+/// an open. A GC with a whole live set removes the wrong pack.
+#[test]
+fn a_lost_or_damaged_pack_does_not_stop_the_rest() {
+    for model in BOTH {
+        let w = world(*model);
+        let f = w.faults().unwrap();
+        let tuning = Tuning {
+            gc_pack_bytes: 1,
+            ..small()
+        };
+        let s = writer(&w, tuning);
+        let (live, dead, bad) = (objects(1, 14, 400), objects(2, 14, 400), objects(3, 7, 400));
+        for (a, b) in live.iter().zip(&dead) {
+            put(&*s, std::slice::from_ref(a));
+            put(&*s, std::slice::from_ref(b));
+        }
+        s.barrier().expect("barrier");
+        let before = packs(&w);
+        put(&*s, &bad);
+        let v = s.commit(None, &head(1)).expect("commit");
+        let last = packs(&w)
+            .into_iter()
+            .rfind(|p| !before.contains(p))
+            .unwrap();
+        drop(s);
+        let len = w.blobs().unwrap().head(&last).unwrap().unwrap().0;
+        f.damage(Space::Blob, &last, len - 1).unwrap();
+        // The first pack goes away for good.
+        let s = writer(&w, tuning);
+        assert_eq!(count(&*s, &live), live.len());
+        // What is gone is Corrupt, and a wrong pack stays.
+        let id = [ObjId::of(bad.last().unwrap())];
+        let e = s.get(&id, Exec::Host, &mut |_, _| Ok(())).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Corrupt);
+        let mut all = live.clone();
+        all.extend(bad.clone());
+        gc(&*s, &all);
+        assert!(packs(&w).contains(&last));
+        // With no live object in it, it goes.
+        let v2 = s.head().unwrap().map(|(_, v)| v);
+        assert_ne!(v2, Some(v));
+        s.commit(v2.as_ref(), &head(2)).expect("commit");
+        gc(&*s, &live);
+        assert!(!packs(&w).contains(&last));
+        assert_eq!(count(&*s, &live), live.len());
+        assert_eq!(count(&*s, &bad[6..]), 0);
+        // A lost pack: the GC goes on.
+        let first = packs(&w).remove(0);
+        w.blobs().unwrap().delete(&[&first]).unwrap();
+        gc(&*s, &live);
+        drop(s);
+    }
+}
+
 /// The sizes of one backend do not matter: a store that one session wrote
 /// with small sizes opens with others.
 #[test]
@@ -501,11 +601,15 @@ fn scratch_files_do_not_stay() {
     // The next put moves a full map of entries to a file.
     put(&*s, &objects(2, 1, 100));
     s.barrier().expect("barrier");
-    assert!(w.faults().unwrap().names(Space::Local).len() > 1);
+    let names = || w.faults().unwrap().names(Space::Local);
+    assert!(!names().is_empty());
     drop(s);
-    assert_eq!(w.faults().unwrap().names(Space::Local), ["owner"]);
-    w.local().unwrap().create("run-left").unwrap();
+    assert!(names().is_empty());
+    // A file of an older epoch, and one of a newer epoch.
+    let local = w.local().unwrap();
+    local.create("s0000000000000001-run-left").unwrap();
+    local.create("s00000000000000ff-run-left").unwrap();
     let s = writer(&w, Tuning::default());
-    assert_eq!(w.faults().unwrap().names(Space::Local), ["owner"]);
+    assert_eq!(names(), ["s00000000000000ff-run-left"]);
     drop(s);
 }

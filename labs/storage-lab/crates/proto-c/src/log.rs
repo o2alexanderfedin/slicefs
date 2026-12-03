@@ -378,6 +378,54 @@ impl Log {
 mod tests {
     use super::*;
 
+    /// A commit while an append runs does not cover its record. The record
+    /// is there after an open too, once.
+    #[test]
+    fn an_append_that_runs_is_not_covered() {
+        use lab_facade::{CrashModel, World, WorldSpec};
+        let spec = WorldSpec {
+            model: CrashModel::AckDurable,
+            payload_on_disk: false,
+            seed: 1,
+        };
+        let world: Arc<dyn World> = lab_world::FaultWorld::new(spec, None, None);
+        let low = Arc::new(crate::lower::Spaces::new(&world).unwrap());
+        let open = || {
+            let head = root::take_epoch(&*low).unwrap();
+            let log = Log::open(low.clone(), low.clone(), &head).unwrap();
+            (head, log)
+        };
+        let (mut head, log) = open();
+        let first = log.append(b"runs").unwrap();
+        log.append(b"returned").unwrap();
+        // The first append has its place, but it has not returned.
+        let run = Arc::new(AtomicU64::new(first.0 + 1));
+        log.state.lock().unwrap().running.insert(99, run);
+        let cover = log.cover();
+        head.set_cover(cover.clone());
+        let (old, version) = root::load(&*low).unwrap().unwrap();
+        root::publish(&*low, &version, &old, &head).unwrap();
+        log.drop_covered(&cover).unwrap();
+        let left = |head: &HeadValue| {
+            let mut out = Vec::new();
+            replay(&*low, head, &mut |_, r| {
+                out.push(r.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+        assert_eq!(left(&head), [b"runs"]);
+        for _ in 0..3 {
+            let (head, _) = open();
+            assert_eq!(left(&head), [b"runs"]);
+        }
+        // When it has returned, the next commit covers it.
+        let (mut head, log) = open();
+        head.set_cover(log.cover());
+        assert!(left(&head).is_empty());
+    }
+
     #[test]
     fn a_cut_frame_is_no_frame_and_a_wrong_one_is_corrupt() {
         for rec in [&b""[..], b"a", b"a longer record"] {
