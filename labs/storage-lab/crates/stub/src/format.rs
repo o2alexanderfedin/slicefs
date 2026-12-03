@@ -9,6 +9,9 @@
 //!   write was never durable, so the thing does not exist.
 //! - Bad: anything else that does not fit.
 //!
+//! An object is stored with an upload, so a crash never cuts it: a cut object
+//! is damage. In the place of a removed object there is [`GONE`].
+//!
 //! The head has the check of its bytes in front. A ref is never cut.
 
 use lab_facade::ObjId;
@@ -16,6 +19,10 @@ use lab_facade::ObjId;
 /// The bytes of a header.
 const HEAD: usize = 4 + CHECK + CHECK;
 const CHECK: usize = 8;
+
+/// The bytes in the place of a removed object. No cut object looks like this:
+/// as a length it is over every limit.
+pub(crate) const GONE: &[u8] = b"gone";
 
 /// What the stored bytes are.
 pub(crate) enum Stored<'a> {

@@ -12,7 +12,7 @@
 //!
 //! A design with no op passes when every host path works (the rule of N4).
 
-use super::common::{Check, Say, all_gone, all_there, feed, gc, ids, outcome_or_not_run};
+use super::common::{Check, Say, all_go, all_there, feed, gc, ids, outcome_or_not_run};
 use super::offload::{
     CHUNKS, ONE_CHUNK, Store, chunk, covers, device, exists, get, host_paths, of_gc, program,
     verify,
@@ -105,13 +105,14 @@ fn removal(store: &Store, knob: Knob, group: &[Op]) -> Check {
     }
     all_there(s, &store.live, "live after a GC")?;
     if knob != Knob::Wrong {
-        all_gone(s, &store.dead, "dead")?;
+        all_go(s, &ids(&store.live), &store.dead, "dead")?;
     }
     for op in group {
         device(&store.world)?.set_knob(program(*op), Knob::Normal);
     }
     gc(s, &ids(&store.live))?;
-    all_gone(s, &store.dead, "dead after the next GC")?;
+    let live = ids(&store.live);
+    all_go(s, &live, &store.dead, "dead after the next GC")?;
     all_there(s, &store.live, "live after the next GC")
 }
 

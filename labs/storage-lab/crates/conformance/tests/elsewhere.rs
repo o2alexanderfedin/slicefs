@@ -53,6 +53,15 @@ fn a_fault_property_never_passes_when_no_fault_can_reach_the_candidate() {
         "fault_matrix",
         "sweep_tolerance",
         "abandoned_uploads",
+        "old_writer",
+        "two_openers",
+        "two_hosts",
+        "killed_process",
+        "failed_sync",
+        "calls_at_once",
+        "damaged_store",
+        "stale_reads",
+        "conditional_faults",
     ] {
         let lab = Lab {
             candidate: Box::new(Elsewhere::default()),

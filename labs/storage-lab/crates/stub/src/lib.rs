@@ -2,47 +2,59 @@
 //! is no design under test. It proves that the suite, the world and the bench
 //! work.
 //!
-//! An object is one blob `o/<id>` with one zstd frame. The head, the epoch and
-//! the covered log position are one value of the ref `head`. The log is the
-//! log space. `format` has the bytes of all of them.
+//! An object is one blob `o/<id>` with one zstd frame, written by an upload.
+//! The head, the epoch and the covered log positions are one value of the ref
+//! `head`. The log is the log space. `format` has the bytes of all of them,
+//! and `journal` says which records of the log count.
 //!
-//! A GC deletes blobs. It copies nothing. Its live set goes to the store with
-//! uploads, so the stub uses each kind of call of the blob space.
+//! A GC puts a small mark in the place of each dead blob. It copies nothing.
+//! The marks stay, so the number of blobs never goes down. `retired` says why
+//! a late removal of an older session does nothing. The live set goes to the
+//! store too.
+//!
+//! The pin of a put holds until a later commit of the session works. So an
+//! object that a head will need survives each GC before that commit.
 //!
 //! After a failed sync the session is broken: each later changing call and
 //! each sync gives an error, because the bytes that the sync did not save
-//! still read well and a later sync would not save them. A new session cannot
-//! know them either. So a process must not go on with the same store after a
-//! failed sync. In a fault world that is a crash.
+//! still read well and a later sync would not save them. The next Writer
+//! writes them again: the objects when it finds the blob `lost`, and the
+//! records of the log always. A process that is killed after the failed sync
+//! and before it wrote `lost` is not covered.
 //!
 //! [`Exec::Auto`] is the host.
 //!
-//! The epoch check of a changing call reads the ref before the change. It
-//! finds an older session in a test, but it cannot stop a call that passed
-//! the check just before a new session opened. Only `commit` is safe there,
-//! because it swaps the same ref.
+//! The epoch check of a changing call reads the ref before the change, so it
+//! cannot stop a put that passed the check just before a new session opened.
+//! Such a put stores a good object that nobody needs. `commit`, `log_append`
+//! and the removals of a GC have a check at the change itself.
 
+mod buggy;
 mod device_path;
 mod format;
 mod gc;
 mod head;
+mod journal;
+mod object;
+mod retired;
 mod retry;
 
+use buggy::Buggy;
 use device_path::{DevicePath, sample};
 use fastcdc::v2020;
-use format::Stored;
 use gc::Gc;
 use head::HeadValue;
 use lab_facade::{
     BlobSpace, Candidate, ChunkParams, ChunkRef, CrashModel, Device, Epoch, ErrorKind, Exec,
     GcReport, GcTicket, HeadRecord, Info, LogSpace, Lsn, ObjId, ObjReader, Op, OpenMode, Page,
-    PutCond, RefSpace, Result, Session, Source, Space, StoreError, StreamRef, Verdict, Version,
-    World, stream,
+    RefSpace, Result, Session, Source, Space, StoreError, StreamRef, Verdict, Version, World,
+    stream,
 };
+use retired::Retired;
 use retry::{Retry, TRIES};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 /// The bugs that a test can switch on. Each one must make a property fail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -94,6 +106,75 @@ pub enum StubBug {
     TrustsDevice(Op),
     /// An open as Writer leaves old uploads there.
     UploadsNotAborted,
+    /// A pin of a put holds only for a GC that started before it.
+    PinsStartAtBegin,
+    /// A call that runs at `gc_begin` has no pin.
+    RunningNotPinned,
+    /// A GC of an older session goes on, and it deletes with no condition.
+    OldGcGoesOn,
+    /// A GC that another one replaced goes on with the pins of the other one.
+    DroppedGcGoesOn,
+    /// A log record of an older session that comes late counts.
+    LateRecordCounts,
+    /// The head has one covered position for the logs of all hosts.
+    OneCover,
+    /// `log_append` looks only at the log of its host.
+    AppendLooksAtLogOnly,
+    /// A commit that lost the compare and swap takes the newest version and
+    /// tries again, in an older session too.
+    OldCommitWins,
+    /// An open that lost the swap of the epoch goes on with the number.
+    EpochTwice,
+    /// A commit with a lost answer says CasConflict when it finds another
+    /// head.
+    LostAnswerIsConflict,
+    /// A new session trusts bytes that a failed sync did not save.
+    TrustsLostBytes,
+    /// Two syncs at one time do not see that the other one failed.
+    SyncsAtOnce,
+    /// `fsync` of a thread says Ok while the sync of another one runs.
+    FsyncJoinsTooLate,
+    /// The open takes one list as all that there is, and a put of an object
+    /// that is not in it stays in memory until a sync. A GC takes that copy
+    /// for the good one.
+    OpenTrustsList,
+    /// An object whose blob is cut does not exist.
+    CutIsMissing,
+    /// `verify` says Bad after one wrong read.
+    BadAtOnce,
+    /// A read error has the kind Ambiguous.
+    ReadIsAmbiguous,
+    /// After an error the next call fails too.
+    FailsOnceMore,
+    /// 409 is a lost race.
+    ConflictIsLostRace,
+    /// 409 is tried again with no end.
+    ConflictForever,
+    /// A slow open goes on when a newer Writer is there, and removes what the
+    /// newer one needs.
+    SlowOpenGoesOn,
+    /// A GC moves the live objects. After a killed process the next GC takes
+    /// a copy for good that was never synced, and removes the original.
+    CopyWins,
+    /// A Reader knows only the objects of its open.
+    ReaderIsStale,
+    /// After a failed sync the objects of the session are gone for it.
+    GoneAfterFailedSync,
+    /// A sync does nothing when this session changed nothing since its last
+    /// one. The note goes away before the sync is done.
+    SyncOnlyWhenChanged,
+    /// A barrier and a commit write a list of the objects. A later session
+    /// trusts it, also when the objects went.
+    ListOutlivesObjects,
+    /// An open drops the old log records before the head covers the copies.
+    OpenDropsEarly,
+    /// A head with wrong bytes is no head.
+    BadHeadIsNoHead,
+    /// An older writer finds no object.
+    OldWriterFindsNothing,
+    /// A host trusts its own list of the stored objects, also after another
+    /// host changed the store.
+    LocalListIsTrusted,
 }
 
 /// The stub.
@@ -155,36 +236,38 @@ impl Candidate for Stub {
             bug: self.bug,
             mode,
             epoch: Epoch(0),
+            log_name: 0,
+            markers: Vec::new(),
             log_next: AtomicU64::new(0),
-            gc: Gc::new(self.bug == StubBug::PinEndsWithCall),
+            void: Mutex::default(),
+            gc: Gc::new(self.bug),
+            retired: Mutex::default(),
             streams: RwLock::new(()),
+            syncs: Mutex::default(),
             broken: AtomicBool::new(false),
             device: DevicePath::default(),
             samples: AtomicU64::new(0),
+            buggy: Buggy::default(),
             me: Weak::new(),
         };
-        let covered = match mode {
+        s.open_buggy()?;
+        match mode {
             OpenMode::Reader => {
                 let seen = s.load()?.map(|(v, _)| v).unwrap_or_default();
                 s.epoch = Epoch(seen.epoch);
-                seen.covered
             }
             OpenMode::Writer => {
-                let covered = s.take_epoch()?;
+                s.take_epoch()?;
+                s.take_retired()?;
                 if self.bug != StubBug::UploadsNotAborted {
                     s.abort_uploads()?;
                 }
+                s.write_lost_again()?;
                 s.drop_live_sets()?;
+                s.open_log()?;
                 s.device = DevicePath::open(world.device());
-                covered
             }
-        };
-        let mut next = covered;
-        s.log().read(Lsn(covered), &mut |l, _| {
-            next = l.0 + 1;
-            Ok(true)
-        })?;
-        s.log_next = AtomicU64::new(next);
+        }
         Ok(Arc::new_cyclic(|me| {
             s.me = me.clone();
             s
@@ -197,16 +280,27 @@ struct StubSession {
     bug: StubBug,
     mode: OpenMode,
     epoch: Epoch,
+    /// The name of the log of this host.
+    log_name: u64,
+    /// The markers of the log up to the one of this session.
+    markers: Vec<(u64, u64)>,
     /// The position after the last record that this session knows.
     log_next: AtomicU64,
+    /// Records that must not count, and whose void is not in the log yet.
+    void: Mutex<Vec<u64>>,
     gc: Gc,
+    retired: Mutex<Retired>,
     /// A stream write holds this, and the start of a GC waits for it.
     streams: RwLock<()>,
+    /// One sync at a time.
+    syncs: Mutex<()>,
     /// A sync failed.
     broken: AtomicBool,
     device: DevicePath,
     /// The count of the samples so far, as a seed.
     samples: AtomicU64,
+    /// Only for the bugs of a test.
+    buggy: Buggy,
     /// This session, for the readers.
     me: Weak<StubSession>,
 }
@@ -239,23 +333,11 @@ impl StubSession {
             if let Some(h) = HeadValue::decode(&data) {
                 return Ok(Some((h, v)));
             }
+            if self.bug == StubBug::BadHeadIsNoHead {
+                return Ok(None);
+            }
         }
         err(ErrorKind::Corrupt, "stub.head")
-    }
-
-    /// A sync. When it fails, the session is broken.
-    fn sync(&self, op: &'static str, sync: impl Fn() -> Result<()>) -> Result<()> {
-        self.not_broken(op)?;
-        match sync() {
-            Err(e) if !matches!(e.kind, ErrorKind::Transient | ErrorKind::TimedOut) => {
-                if self.bug == StubBug::SyncTriedAgain {
-                    return sync();
-                }
-                self.broken.store(true, Ordering::SeqCst);
-                Err(e)
-            }
-            r => r,
-        }
     }
 
     fn not_broken(&self, op: &'static str) -> Result<()> {
@@ -269,32 +351,57 @@ impl StubSession {
         Ok(())
     }
 
-    /// Swaps the head ref. After a lost answer it reads before it tries
-    /// again.
+    /// Swaps the head ref. After a lost answer, or when the compare failed, it
+    /// reads before it tries again.
     fn swap_head(&self, seen: &Version, value: &HeadValue) -> Result<Version> {
         const OP: &str = "stub.commit";
         let bytes = value.encode();
-        for _ in 0..TRIES {
-            match self.refs().cas(HEAD, Some(seen), &bytes) {
-                Err(e) if e.kind == ErrorKind::Ambiguous => {
-                    if self.bug == StubBug::AmbiguousTriedAgain {
-                        continue;
-                    }
-                    match self.load() {
-                        Ok(Some((now, v))) if now == *value => return Ok(v),
-                        Ok(Some((_, v))) if v == *seen => {}
-                        Ok(_) => return err(ErrorKind::CasConflict, OP),
-                        Err(_) => return err(ErrorKind::Ambiguous, OP),
-                    }
-                }
+        let mut seen = seen.clone();
+        let mut lost = false;
+        let mut n = 0;
+        while n < TRIES || self.bug == StubBug::ConflictForever {
+            n += 1;
+            let e = match self.refs().cas(HEAD, Some(&seen), &bytes) {
+                Err(e) if matches!(e.kind, ErrorKind::Ambiguous | ErrorKind::CasConflict) => e,
                 r => return r,
+            };
+            if e.kind == ErrorKind::CasConflict && self.bug == StubBug::ConflictIsLostRace {
+                return Err(e);
+            }
+            lost |= e.kind == ErrorKind::Ambiguous;
+            if self.bug == StubBug::AmbiguousTriedAgain {
+                if e.kind == ErrorKind::CasConflict {
+                    return Err(e);
+                }
+                continue;
+            }
+            match self.load() {
+                // The value names the epoch, so it is our own.
+                Ok(Some((now, v))) if lost && now == *value => return Ok(v),
+                // The server refused it, but nothing changed.
+                Ok(Some((_, v))) if v == seen => {}
+                Ok(Some((_, v))) if self.bug == StubBug::OldCommitWins => seen = v,
+                // After a lost answer our head can have been there.
+                Ok(_) if lost && self.bug != StubBug::LostAnswerIsConflict => {
+                    return err(ErrorKind::Ambiguous, OP);
+                }
+                Ok(_) => return err(ErrorKind::CasConflict, OP),
+                Err(_) if lost => return err(ErrorKind::Ambiguous, OP),
+                Err(e) => return Err(e),
             }
         }
-        err(ErrorKind::Ambiguous, OP)
+        err(
+            if lost {
+                ErrorKind::Ambiguous
+            } else {
+                ErrorKind::Transient
+            },
+            OP,
+        )
     }
 
-    /// Starts a new epoch and gives the covered log position.
-    fn take_epoch(&mut self) -> Result<u64> {
+    /// Starts a new epoch.
+    fn take_epoch(&mut self) -> Result<()> {
         for _ in 0..OPEN_TRIES {
             let (mut value, seen) = match self.load()? {
                 Some((h, v)) => (h, Some(v)),
@@ -303,6 +410,13 @@ impl StubSession {
             value.epoch += 1;
             match self.refs().cas(HEAD, seen.as_ref(), &value.encode()) {
                 Ok(_) => {}
+                Err(e)
+                    if e.kind == ErrorKind::CasConflict
+                        && self.bug == StubBug::ConflictIsLostRace =>
+                {
+                    return Err(e);
+                }
+                Err(e) if e.kind == ErrorKind::CasConflict && self.bug == StubBug::EpochTwice => {}
                 // After a lost answer one epoch is not used.
                 Err(e) if matches!(e.kind, ErrorKind::CasConflict | ErrorKind::Ambiguous) => {
                     continue;
@@ -310,13 +424,10 @@ impl StubSession {
                 Err(e) => return Err(e),
             }
             self.refs().sync()?;
-            // A crash can come between a commit and its drop. This also
-            // makes sure that no covered position is given again.
-            self.log().drop_before(Lsn(value.covered))?;
             self.epoch = Epoch(value.epoch);
-            return Ok(value.covered);
+            return Ok(());
         }
-        err(ErrorKind::CasConflict, "stub.open")
+        err(ErrorKind::Transient, "stub.open")
     }
 
     /// Stops a changing call of a Reader or of an older epoch.
@@ -330,6 +441,19 @@ impl StubSession {
             Some((h, _)) if h.epoch == self.epoch.0 => Ok(now),
             Some(_) if self.bug == StubBug::EpochNotChecked => Ok(now),
             _ => err(ErrorKind::CasConflict, op),
+        }
+    }
+
+    /// A call that failed because a newer Writer is there says so.
+    fn fenced<T>(&self, op: &'static str, r: Result<T>) -> Result<T> {
+        match r {
+            Err(e) if matches!(e.kind, ErrorKind::NotFound | ErrorKind::Corrupt) => {
+                match self.load() {
+                    Ok(Some((h, _))) if h.epoch > self.epoch.0 => err(ErrorKind::CasConflict, op),
+                    _ => Err(e),
+                }
+            }
+            r => r,
         }
     }
 
@@ -353,15 +477,24 @@ impl StubSession {
         }
     }
 
-    /// Removes the live sets of GCs that did not end.
+    /// Removes the live sets of GCs of older sessions.
     fn drop_live_sets(&self) -> Result<()> {
+        let mut after: Option<Vec<u8>> = None;
         loop {
-            let page = self.blobs().list(gc::PREFIX, None, MAX_ITEMS)?;
-            let names: Vec<&str> = page.items.iter().map(|(n, _)| n.as_str()).collect();
-            if names.is_empty() {
-                return Ok(());
+            let page = self.blobs().list(gc::PREFIX, after.as_deref(), MAX_ITEMS)?;
+            let old = |name: &&str| {
+                let epoch = gc::epoch_of(name);
+                epoch < self.epoch.0 || self.bug == StubBug::SlowOpenGoesOn
+            };
+            let names = page.items.iter().map(|(n, _)| n.as_str());
+            let names: Vec<&str> = names.filter(old).collect();
+            if !names.is_empty() {
+                self.blobs().delete(&names)?;
             }
-            self.blobs().delete(&names)?;
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return Ok(()),
+            }
         }
     }
 
@@ -397,104 +530,6 @@ impl StubSession {
             return err(ErrorKind::Unsupported, op);
         }
         Ok(())
-    }
-
-    /// Reads one object, with `frame` for its frame. A blob that a crash cut
-    /// is missing. Wrong bytes are read again.
-    fn look_with(
-        &self,
-        id: &ObjId,
-        frame: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
-    ) -> Result<Found> {
-        let mut buf = vec![0; format::most_stored(MAX_OBJECT)];
-        for _ in 0..TRIES {
-            let n = match self.blobs().get_range(&blob_name(id), 0, &mut buf) {
-                Ok(n) => n,
-                Err(e) if e.kind == ErrorKind::NotFound => return Ok(Found::Missing),
-                Err(e) => return Err(e),
-            };
-            let stored = match format::unwrap(&buf[..n]) {
-                _ if self.bug == StubBug::ReadNotChecked => {
-                    Stored::Good(format::rest_unchecked(&buf[..n]))
-                }
-                stored => stored,
-            };
-            match stored {
-                Stored::Cut => return Ok(Found::Missing),
-                Stored::Bad => {}
-                Stored::Good(f) => match frame(f) {
-                    Some(d) if self.trusts_bytes() => return Ok(Found::Good(d)),
-                    Some(d) if ObjId::of(&d) == *id => return Ok(Found::Good(d)),
-                    // The frame is checked, so the object itself is wrong.
-                    _ => return Ok(Found::Bad),
-                },
-            }
-        }
-        Ok(Found::Bad)
-    }
-
-    /// Only for two bugs of a test.
-    fn trusts_bytes(&self) -> bool {
-        self.bug == StubBug::ReadNotChecked || self.bug == StubBug::TrustsDevice(Op::Decompress)
-    }
-
-    /// Reads one object on the host.
-    fn look(&self, id: &ObjId) -> Result<Found> {
-        self.look_with(id, &mut |f| format::decompress(f, MAX_OBJECT))
-    }
-
-    /// Stores one object. A blob that is there is read, so a cut or a wrong
-    /// one is written again.
-    fn store(&self, id: &ObjId, data: &[u8]) -> Result<()> {
-        let io = |e: std::io::Error| StoreError::with(ErrorKind::Io, "stub.put", e);
-        let bytes = format::wrap(&format::compress(data).map_err(io)?);
-        let name = blob_name(id);
-        let cond = match self.bug {
-            StubBug::DoubleStore => PutCond::Always,
-            _ => PutCond::IfAbsent,
-        };
-        match self.blobs().put(&name, &bytes, cond) {
-            Err(e) if e.kind == ErrorKind::AlreadyExists => {
-                if self.bug == StubBug::DedupTrustsBlob || matches!(self.look(id)?, Found::Good(_))
-                {
-                    return Ok(());
-                }
-                self.blobs().put(&name, &bytes, PutCond::Always).map(drop)
-            }
-            r => r.map(drop),
-        }
-    }
-
-    /// Only for a bug of a test: looks at the names first, then reads, and
-    /// goes by what the names said.
-    fn all_there(&self, ids: &[ObjId]) -> Result<bool> {
-        let mut there = true;
-        for id in ids {
-            there &= self.blobs().head(&blob_name(id))?.is_some();
-        }
-        if there {
-            for id in ids {
-                self.look(id)?;
-            }
-        }
-        Ok(there)
-    }
-
-    /// Reads one log record again. `None`: its bytes are wrong each time.
-    fn read_again(&self, l: Lsn) -> Result<Option<Vec<u8>>> {
-        let mut out = None;
-        for _ in 1..TRIES {
-            self.log().read(l, &mut |at, rec| {
-                if let (true, Stored::Good(rec)) = (at == l, format::unwrap(rec)) {
-                    out = Some(rec.to_vec());
-                }
-                Ok(false)
-            })?;
-            if out.is_some() {
-                break;
-            }
-        }
-        Ok(out)
     }
 
     /// The ids of all objects, when they are not too many for one command.
@@ -642,6 +677,120 @@ impl StubSession {
     }
 }
 
+impl StubSession {
+    fn publish(&self, expected: Option<&Version>, head: &HeadRecord) -> Result<Version> {
+        const OP: &str = "stub.commit";
+        self.write_voids()?;
+        let covered = self.log_next.load(Ordering::SeqCst);
+        let Some((now, seen)) = self.may_change(OP)? else {
+            return err(ErrorKind::CasConflict, OP);
+        };
+        // The open wrote the ref, so it has a version before the first
+        // commit too. The caller does not know that one.
+        let expects = match (&now.record, expected) {
+            (None, None) => true,
+            (Some(_), Some(v)) => *v == seen,
+            _ => false,
+        };
+        if !expects && self.bug != StubBug::CasIgnoresVersion {
+            return err(ErrorKind::CasConflict, OP);
+        }
+        if self.bug != StubBug::HeadBeforeObjects && self.must_sync(Space::Blob) {
+            self.sync(OP, || {
+                self.write_staged()?;
+                self.blobs().sync()
+            })?;
+        }
+        let mut value = HeadValue {
+            record: Some(head.clone()),
+            ..now
+        };
+        let cover = self.cover_of(&value, covered);
+        let covered = cover.pos;
+        value.set_cover(cover);
+        let version = match self.swap_head(&seen, &value) {
+            // The bug: take the newest version and try again.
+            Err(e)
+                if e.kind == ErrorKind::CasConflict && self.bug == StubBug::CasIgnoresVersion =>
+            {
+                return self.publish(expected, head);
+            }
+            r => r?,
+        };
+        // The head changed, but it can get lost in a crash.
+        let synced = self.sync(OP, || self.refs().sync());
+        synced.map_err(|e| StoreError::with(ErrorKind::Ambiguous, OP, e))?;
+        // The head is durable, so the commit is done. A drop that fails only
+        // costs space, and the next open or commit does it again. The last
+        // covered frame stays: it has the name of the log.
+        let _ = self.log().drop_before(Lsn(covered.saturating_sub(1)));
+        self.note_list()?;
+        Ok(version)
+    }
+
+    fn sweep(&self, t: GcTicket, via: Exec) -> Result<GcReport> {
+        const OP: &str = "stub.gc_finish";
+        self.may_change(OP)?;
+        let dev = self.device(via, Op::Sweep, OP)?;
+        let mut live = self.gc.live(t)?;
+        // The head that the live set was made from must be durable first, or
+        // a crash brings an older head back.
+        if self.bug == StubBug::CopyWins {
+            self.move_live(&mut live)?;
+        } else {
+            self.sync(OP, || self.blobs().sync())?;
+        }
+        self.sync(OP, || self.refs().sync())?;
+        let mut report = GcReport::default();
+        let mut after: Option<Vec<u8>> = None;
+        // Only for the bug: the live ids that the list did not reach.
+        let mut in_step = match self.bug {
+            StubBug::SweepTrustsList => live.all(&self.blobs())?.into(),
+            _ => std::collections::VecDeque::new(),
+        };
+        loop {
+            self.may_change(OP)?;
+            let page = self.blobs().list(OBJECTS, after.as_deref(), MAX_ITEMS)?;
+            // A list can give names twice or in another order.
+            let mut sizes = HashMap::new();
+            for (name, len) in &page.items {
+                if let Some(id) = name_id(name)
+                    && *len != format::GONE.len() as u64
+                {
+                    sizes.insert(id, *len);
+                }
+            }
+            let mut ids: Vec<ObjId> = sizes.keys().copied().collect();
+            ids.sort();
+            let is_live = if self.bug == StubBug::SweepTrustsList {
+                let mut step = |id| in_step.pop_front_if(|l| l == id).is_some();
+                ids.iter().map(&mut step).collect()
+            } else {
+                self.live_ids(&mut live, &ids, dev)?
+            };
+            let dead = ids.iter().zip(is_live).filter(|(_, l)| !l);
+            let dead: Vec<ObjId> = dead.map(|(id, _)| *id).collect();
+            let pins = self.bug != StubBug::GcIgnoresTouched;
+            let mut dead = self.gc.take(t, dead, pins)?;
+            if self.bug == StubBug::OpenTrustsList {
+                let staged = self.buggy.staged.lock().unwrap();
+                dead.extend(ids.iter().filter(|id| staged.contains_key(id)));
+            }
+            let gone = self.remove(&dead);
+            self.gc.left(&dead);
+            report.removed_objects += gone?;
+            report.removed_bytes += dead.iter().map(|id| sizes[id]).sum::<u64>();
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        self.gc.end(t)?;
+        self.drop_parts(&live.parts);
+        Ok(report)
+    }
+}
+
 /// What a read of one object gave.
 enum Found {
     Missing,
@@ -675,17 +824,20 @@ impl Session for StubSession {
         }
         self.may_change("stub.put")?;
         out.extend(items.iter().map(|d| ObjId::of(d)));
-        if self.bug == StubBug::PinComesLate && self.all_there(out)? {
-            let _late = self.gc.pin(out);
+        self.fails_once_more("stub.put")?;
+        if self.bug == StubBug::PinComesLate && self.names_there(out)? {
+            let _late = self.gc.pin_put(out);
             return Ok(());
         }
-        let _pin = self.gc.pin(out);
+        let _pin = self.gc.pin_put(out);
         let mut stored = items.len();
         if self.bug == StubBug::BatchDropsLast && stored > 1 {
             stored -= 1;
         }
         for (data, id) in items[..stored].iter().zip(out.iter()) {
-            self.store(id, data)?;
+            let stored = self.store(id, data);
+            let stored = self.note_error(stored);
+            self.fenced("stub.put", stored)?;
         }
         Ok(())
     }
@@ -714,6 +866,9 @@ impl Session for StubSession {
             }
             match found {
                 Found::Good(d) => sink(i, Some(&d))?,
+                Found::Bad if self.bug == StubBug::ReadIsAmbiguous => {
+                    return err(ErrorKind::Ambiguous, "stub.get");
+                }
                 Found::Bad => return err(ErrorKind::Corrupt, "stub.get"),
                 Found::Missing => sink(i, None)?,
             }
@@ -845,15 +1000,29 @@ impl Session for StubSession {
 
     fn barrier(&self) -> Result<()> {
         self.count("call.barrier");
-        self.sync("stub.barrier", || self.blobs().sync())
+        self.fails_once_more("stub.barrier")?;
+        if !self.must_sync(Space::Blob) {
+            return Ok(());
+        }
+        let done = self.sync("stub.barrier", || {
+            self.write_staged()?;
+            self.blobs().sync()
+        });
+        self.note_list()?;
+        self.note_error(done)
     }
 
     fn log_append(&self, rec: &[u8]) -> Result<Lsn> {
         self.count("call.log_append");
-        self.may_change("stub.log_append")?;
-        let at = self.log().append(&format::wrap(rec))?;
-        self.log_next.fetch_max(at.0 + 1, Ordering::SeqCst);
-        Ok(at)
+        if self.bug == StubBug::AppendLooksAtLogOnly {
+            self.not_broken("stub.log_append")?;
+        } else {
+            self.may_change("stub.log_append")?;
+        }
+        self.fails_once_more("stub.log_append")?;
+        self.log_gets_dirty();
+        let done = self.append(rec);
+        self.note_error(done)
     }
 
     fn fsync(&self) -> Result<()> {
@@ -861,28 +1030,21 @@ impl Session for StubSession {
         if self.bug == StubBug::FsyncDoesNothing {
             return Ok(());
         }
-        self.sync("stub.fsync", || self.log().sync())
+        if self.bug == StubBug::FsyncJoinsTooLate && !self.log_is_dirty() {
+            return Ok(());
+        }
+        if !self.must_sync(Space::Log) {
+            return Ok(());
+        }
+        self.sync("stub.fsync", || {
+            self.write_voids()?;
+            self.log().sync()
+        })
     }
 
     fn replay(&self, f: &mut dyn FnMut(Lsn, &[u8]) -> Result<()>) -> Result<()> {
         self.count("call.replay");
-        let mut covered = self.load()?.map_or(0, |(h, _)| h.covered);
-        if self.bug == StubBug::ReplayIgnoresHead {
-            covered = 0;
-        }
-        self.log().read(Lsn(covered), &mut |l, rec| {
-            match format::unwrap(rec) {
-                _ if self.bug == StubBug::LogNotChecked => f(l, format::rest_unchecked(rec))?,
-                Stored::Good(rec) => f(l, rec)?,
-                // It was never durable.
-                Stored::Cut => {}
-                Stored::Bad => match self.read_again(l)? {
-                    Some(rec) => f(l, &rec)?,
-                    None => return err(ErrorKind::Corrupt, "stub.replay"),
-                },
-            }
-            Ok(true)
-        })
+        self.uncovered(f)
     }
 
     fn head(&self) -> Result<Option<(HeadRecord, Version)>> {
@@ -892,44 +1054,10 @@ impl Session for StubSession {
 
     fn commit(&self, expected: Option<&Version>, head: &HeadRecord) -> Result<Version> {
         self.count("call.commit");
-        let covered = self.log_next.load(Ordering::SeqCst);
-        let Some((now, seen)) = self.may_change("stub.commit")? else {
-            return err(ErrorKind::CasConflict, "stub.commit");
-        };
-        // The open wrote the ref, so it has a version before the first
-        // commit too. The caller does not know that one.
-        let expects = match (&now.record, expected) {
-            (None, None) => true,
-            (Some(_), Some(v)) => *v == seen,
-            _ => false,
-        };
-        if !expects && self.bug != StubBug::CasIgnoresVersion {
-            return err(ErrorKind::CasConflict, "stub.commit");
-        }
-        if self.bug != StubBug::HeadBeforeObjects {
-            self.sync("stub.commit", || self.blobs().sync())?;
-        }
-        let value = HeadValue {
-            epoch: self.epoch.0,
-            covered: covered.max(now.covered),
-            record: Some(head.clone()),
-        };
-        let version = match self.swap_head(&seen, &value) {
-            // The bug: take the newest version and try again.
-            Err(e)
-                if e.kind == ErrorKind::CasConflict && self.bug == StubBug::CasIgnoresVersion =>
-            {
-                return self.commit(expected, head);
-            }
-            r => r?,
-        };
-        // The head changed, but it can get lost in a crash.
-        let synced = self.sync("stub.commit", || self.refs().sync());
-        synced.map_err(|e| StoreError::with(ErrorKind::Ambiguous, "stub.commit", e))?;
-        // The head is durable, so the commit is done. A drop that fails only
-        // costs space, and the next open or commit does it again.
-        let _ = self.log().drop_before(Lsn(value.covered));
-        Ok(version)
+        let number = self.gc.commit_begin();
+        let done = self.publish(expected, head);
+        self.gc.commit_end(number, done.is_ok());
+        done
     }
 
     fn gc_begin(&self) -> Result<GcTicket> {
@@ -939,7 +1067,9 @@ impl Session for StubSession {
             let _no_stream = self.streams.write().unwrap();
             self.gc.begin()
         };
-        self.drop_parts(&old);
+        if self.bug != StubBug::DroppedGcGoesOn {
+            self.drop_parts(&old);
+        }
         Ok(ticket)
     }
 
@@ -948,66 +1078,20 @@ impl Session for StubSession {
         self.check_batch(sorted_live.len(), "stub.gc_feed")?;
         self.may_change("stub.gc_feed")?;
         let dir = format!("{}{}/{}", gc::PREFIX, self.epoch.0, t.0);
-        self.gc.feed(&self.blobs(), &dir, t, sorted_live)
+        let fed = self.gc.feed(&self.blobs(), &dir, t, sorted_live);
+        self.fenced("stub.gc_feed", fed)
     }
 
     fn gc_finish(&self, t: GcTicket, via: Exec) -> Result<GcReport> {
-        const OP: &str = "stub.gc_finish";
         self.count("call.gc_finish");
-        self.may_change(OP)?;
-        let dev = self.device(via, Op::Sweep, OP)?;
-        let mut live = self.gc.live(t)?;
-        // A removal is durable at once. So the head that the live set was
-        // made from must be durable first, or a crash brings an older head
-        // back.
-        self.sync(OP, || self.blobs().sync())?;
-        self.sync(OP, || self.refs().sync())?;
-        let mut report = GcReport::default();
-        let mut after: Option<Vec<u8>> = None;
-        // Only for the bug: the live ids that the list did not reach.
-        let mut in_step = match self.bug {
-            StubBug::SweepTrustsList => live.all(&self.blobs())?.into(),
-            _ => std::collections::VecDeque::new(),
-        };
-        loop {
-            self.may_change(OP)?;
-            let page = self.blobs().list(OBJECTS, after.as_deref(), MAX_ITEMS)?;
-            // A list can give names twice or in another order.
-            let mut sizes = HashMap::new();
-            for (name, len) in &page.items {
-                if let Some(id) = name_id(name) {
-                    sizes.insert(id, *len);
-                }
+        let done = self.sweep(t, via);
+        match self.fenced("stub.gc_finish", done) {
+            // Another gc_begin dropped the GC, and its live set.
+            Err(e) if e.kind == ErrorKind::Corrupt && !self.gc.is_active(t) => {
+                err(ErrorKind::NotFound, "stub.gc_finish")
             }
-            let mut ids: Vec<ObjId> = sizes.keys().copied().collect();
-            ids.sort();
-            let is_live = if self.bug == StubBug::SweepTrustsList {
-                let mut step = |id| in_step.pop_front_if(|l| l == id).is_some();
-                ids.iter().map(&mut step).collect()
-            } else {
-                self.live_ids(&mut live, &ids, dev)?
-            };
-            let dead = ids.iter().zip(is_live).filter(|(_, l)| !l);
-            let dead: Vec<ObjId> = dead.map(|(id, _)| *id).collect();
-            let pins = self.bug != StubBug::GcIgnoresTouched;
-            let dead = self.gc.take(t, dead, pins)?;
-            if !dead.is_empty() {
-                let names: Vec<String> = dead.iter().map(blob_name).collect();
-                let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                let gone = self.blobs().delete(&names);
-                self.gc.left(&dead);
-                gone?;
-            }
-            report.removed_objects += dead.len() as u64;
-            report.removed_bytes += dead.iter().map(|id| sizes[id]).sum::<u64>();
-            match page.next {
-                Some(next) => after = Some(next),
-                None => break,
-            }
+            r => r,
         }
-        self.gc.end(t)?;
-        self.drop_parts(&live.parts);
-        Ok(report)
     }
 
     fn close(&self) -> Result<()> {

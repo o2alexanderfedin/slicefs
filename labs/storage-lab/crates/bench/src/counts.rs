@@ -7,7 +7,7 @@ use crate::scratch::Sorter;
 use crate::workloads::{Ctx, Head, Outcome, feed, feed_and_finish, outcome};
 use crate::{Run, check};
 use lab_facade::{
-    Exec, ObjId, Rng, SeededSource, Session, Source, Verdict, World, get_all, put_all,
+    Exec, HeadRecord, ObjId, Rng, SeededSource, Session, Source, Verdict, World, get_all, put_all,
 };
 use std::collections::BTreeMap;
 
@@ -51,11 +51,26 @@ fn fill(s: &dyn Session, seed: u64, tag: u64, count: u64, bytes: u64) -> Run<Sor
         }
         at = end;
     }
+    publish(s)?;
     Ok(live)
+}
+
+/// Publishes a head, so that a GC can remove the objects that were put. Until
+/// a commit, each put pins its objects. This is set-up and is not counted.
+fn publish(s: &dyn Session) -> Run<()> {
+    let version = s.head()?.map(|(_, v)| v);
+    let head = HeadRecord {
+        number: 1,
+        root: None,
+        payload: Vec::new(),
+    };
+    s.commit(version.as_ref(), &head)?;
+    Ok(())
 }
 
 /// Removes every object.
 fn clear(s: &dyn Session) -> Run<()> {
+    publish(s)?;
     let t = s.gc_begin()?;
     feed_and_finish(s, t, Sorter::new()?).map(|_| ())
 }

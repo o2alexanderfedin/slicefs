@@ -54,8 +54,8 @@ fn the_world_of_the_tests_has_both_mocks() {
 }
 
 #[test]
-fn there_are_19_properties_for_the_fault_world() {
-    assert_eq!(all().len(), 19);
+fn there_are_28_properties_for_the_fault_world() {
+    assert_eq!(all().len(), 28);
     assert!(
         all()
             .iter()
