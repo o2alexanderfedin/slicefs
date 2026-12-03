@@ -14,6 +14,8 @@ fn cannot_run(name: &str, place: Place, model: &str) -> bool {
     let local = place == Place::Local || (place == Place::Auto && model == "DirtyWindow");
     match name {
         "sweep_tolerance" | "abandoned_uploads" => local,
+        // Its case with a new host: a store on one local disk has no second host.
+        "damaged_store" => place == Place::Local && model == "AckDurable",
         _ => false,
     }
 }

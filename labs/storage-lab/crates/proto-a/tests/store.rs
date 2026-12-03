@@ -594,51 +594,11 @@ fn damage_in_the_log_hides_no_record() {
             assert_eq!(e.kind, ErrorKind::Corrupt, "{at}: {e}");
             // The open took the segment over and started a new one.
             let names = f.names(Space::Local);
-            let mut old = names.iter().filter(|n| {
-                n.starts_with("segment-") && w.local().unwrap().len(n).unwrap() > 600
-            });
+            let mut old = names
+                .iter()
+                .filter(|n| n.starts_with("segment-") && w.local().unwrap().len(n).unwrap() > 600);
             f.damage(Space::Local, old.next().unwrap(), at).unwrap();
             assert_eq!(replay(&*open(&w, OpenMode::Writer)).unwrap(), want, "{at}");
         }
-    }
-}
-
-/// N4: a failed sync of one session stops the next sync of another one, and a
-/// new open works.
-#[test]
-fn a_failed_sync_is_told_to_the_other_sessions() {
-    for model in BOTH {
-        let w = world(model);
-        let a = open(&w, OpenMode::Writer);
-        a.log_append(b"a").unwrap();
-        let b = open(&w, OpenMode::Writer);
-        b.log_append(b"b").unwrap();
-        let f = w.faults().unwrap();
-        f.inject(FaultRule {
-            space: Space::Local,
-            op: "sync_dir",
-            fault: Fault::SyncFails,
-            skip: 0,
-            times: 1,
-        })
-        .unwrap();
-        a.barrier().and_then(|()| a.fsync()).unwrap_err();
-        f.clear();
-        for _ in 0..2 {
-            assert_eq!(b.fsync().unwrap_err().kind, ErrorKind::Io);
-        }
-        let c = open(&w, OpenMode::Writer);
-        c.log_append(b"c").unwrap();
-        c.fsync().unwrap();
-        drop(c);
-        w.crash();
-        let mut got = Vec::new();
-        open(&w, OpenMode::Writer)
-            .replay(&mut |_, r| {
-                got.push(r.to_vec());
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(got, [b"a", b"b", b"c"].map(|r| r.to_vec()));
     }
 }

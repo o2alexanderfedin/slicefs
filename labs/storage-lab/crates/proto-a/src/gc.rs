@@ -607,8 +607,7 @@ impl Store {
         let mut pack = (0, false);
         let mut there = |num: u64| -> Result<bool> {
             if pack.0 != num {
-                let there =
-                    known.contains(&num) || fs.len(FileKey::new(Ns::Pack, num))?.is_some();
+                let there = known.contains(&num) || fs.len(FileKey::new(Ns::Pack, num))?.is_some();
                 pack = (num, there);
             }
             Ok(pack.1)
