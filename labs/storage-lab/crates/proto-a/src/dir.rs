@@ -27,12 +27,10 @@ fn no(op: &'static str) -> impl Fn(io::Error) -> StoreError {
     }
 }
 
-/// Makes a directory, and makes its name durable.
+/// Makes a directory, and makes its name durable: an earlier open can have
+/// ended before that.
 fn make_dir(dir: &Path) -> Result<()> {
     let op = "open";
-    if dir.is_dir() {
-        return Ok(());
-    }
     fs::create_dir_all(dir).map_err(no(op))?;
     let Some(up) = dir.parent() else {
         return Ok(());

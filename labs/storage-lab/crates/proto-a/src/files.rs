@@ -56,7 +56,8 @@ impl Ns {
     /// | Stage | Not durable before `barrier`. | Nothing that was promised is lost. |
     ///
     /// Temporary files of `put_durable` are a fifth kind. They have no
-    /// namespace; only the local backend has them.
+    /// namespace; only the local backend has them. The note about a failed
+    /// sync is a sixth kind: it counts only until a crash.
     pub fn local_only(self) -> bool {
         match self {
             Ns::Pack | Ns::Idx | Ns::Dead => false,
