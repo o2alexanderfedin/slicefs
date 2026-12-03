@@ -125,6 +125,15 @@ impl Cost {
     }
 }
 
+/// The median, or 0 of nothing.
+pub fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(f64::total_cmp);
+    match v.len() {
+        0 => 0.0,
+        n => (v[(n - 1) / 2] + v[n / 2]) / 2.0,
+    }
+}
+
 /// The CPU seconds and the peak RSS in bytes of this process.
 fn usage() -> (f64, u64) {
     // SAFETY: rusage is plain data, so zero is a value of it.
@@ -151,6 +160,13 @@ mod tests {
         for m in Cost::default().metrics() {
             assert!(valid_name(&m.name), "{}", m.name);
         }
+    }
+
+    #[test]
+    fn the_median_of_an_even_list_is_between_its_middle_values() {
+        assert_eq!(median(&mut [3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(median(&mut [4.0, 1.0, 2.0, 3.0]), 2.5);
+        assert_eq!(median(&mut []), 0.0);
     }
 
     #[test]

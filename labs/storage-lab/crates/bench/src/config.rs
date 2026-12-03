@@ -67,6 +67,9 @@ sizes! {
     pack_bytes: 4 << 20, 4 << 20, "N1: the bytes of a pack";
     ref_changes: 100, 5, "D3: the ref changes";
     payload_bytes: 800_000, 800_000, "D3: the bytes of a head payload";
+    rounds: 50, 3, "W5: the rounds";
+    crash_seed: 3_737_373_737_373_737, 3_737_373_737_373_737, "W5: the seed";
+    kill_ms: 2_000, 200, "W5: the most milliseconds before the kill of a child";
 }
 
 /// The sizes that a run may have. A larger buffer would break the bound of

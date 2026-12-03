@@ -9,22 +9,33 @@ use lab_facade::{
     Meter, Page, PutCond, RefSpace, Result, Space, UploadId, Version, World,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 /// The world.
 pub struct LatencyWorld {
     inner: Arc<dyn World>,
     latency: Duration,
+    on: Arc<AtomicBool>,
     waits: AtomicU64,
 }
 
 impl LatencyWorld {
     /// Adds a latency to a world.
     pub fn new(inner: Arc<dyn World>, latency: Duration) -> Arc<LatencyWorld> {
+        LatencyWorld::switched(inner, latency, Arc::new(AtomicBool::new(true)))
+    }
+
+    /// Adds a latency that holds only while the switch is on.
+    pub fn switched(
+        inner: Arc<dyn World>,
+        latency: Duration,
+        on: Arc<AtomicBool>,
+    ) -> Arc<LatencyWorld> {
         Arc::new(LatencyWorld {
             inner,
             latency,
+            on,
             waits: AtomicU64::new(0),
         })
     }
@@ -35,6 +46,9 @@ impl LatencyWorld {
     }
 
     fn wait(&self) {
+        if !self.on.load(Ordering::SeqCst) {
+            return;
+        }
         self.waits.fetch_add(1, Ordering::SeqCst);
         std::thread::sleep(self.latency);
     }

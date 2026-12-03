@@ -218,3 +218,24 @@ fn a_latency_changes_the_place_and_not_the_counts() {
     assert_eq!(rows[1][1], "mem");
     assert_eq!(rows[2][1], "mem-2ms");
 }
+
+#[test]
+fn w5_passes_its_rounds() {
+    for model in ["ack", "dirty"] {
+        let text = good("w5", &["--model", model]);
+        assert_eq!(value(&text, "rounds_ok_count_info"), 3.0);
+        assert!(value(&text, "reopen_read_bytes") > 0.0);
+        assert!(value(&text, "reopen_wall_s") > 0.0);
+    }
+}
+
+#[test]
+fn w5_child_prints_what_is_acknowledged() {
+    let out = bench("w5", &["--model", "ack", "--child-round", "0"]);
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let words: Vec<&str> = text.lines().map(|l| l.split(' ').next().unwrap()).collect();
+    assert_eq!(words.first(), Some(&"open"));
+    assert_eq!(words.last(), Some(&"done"));
+    assert!(words.contains(&"commit") && words.contains(&"fsync"));
+}

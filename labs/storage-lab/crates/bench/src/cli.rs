@@ -8,7 +8,7 @@ use crate::config::{Scale, SizeArgs};
 use crate::latency::LatencyWorld;
 use crate::report::{self, Row, Status};
 use crate::workloads::{self, Ctx, Workload};
-use crate::{Failure, Run};
+use crate::{Failure, Run, crash_loop};
 use clap::{Parser, ValueEnum};
 use lab_facade::{Candidate, CrashModel, ErrorKind, World, WorldSpec};
 use lab_world::FaultWorld;
@@ -16,8 +16,9 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// What a backend gets to make its world.
@@ -130,6 +131,10 @@ struct RunArgs {
     /// The payload of a world in memory goes to a temporary file
     #[arg(long)]
     payload_on_disk: bool,
+    /// Runs the script of one W5 round and ends. The driver starts itself
+    /// with this
+    #[arg(long, hide = true, value_name = "N")]
+    child_round: Option<u64>,
     #[command(flatten)]
     sizes: SizeArgs,
 }
@@ -160,7 +165,7 @@ pub fn run_from(
             return if e.use_stderr() { 2 } else { 0 };
         }
     };
-    match run(&a, candidates, worlds, out) {
+    match run(&a, &args, candidates, worlds, out) {
         Ok(status) => status.code(),
         Err(e) => {
             eprintln!("error: {e}");
@@ -195,6 +200,7 @@ fn find<'a, T: ?Sized + 'a>(
 /// Runs and reports. An error is a wrong argument.
 fn run(
     a: &RunArgs,
+    args: &[OsString],
     candidates: &[Box<dyn Candidate>],
     worlds: &[Backend],
     out: &mut dyn Write,
@@ -220,6 +226,27 @@ fn run(
         payload_on_disk: a.payload_on_disk,
         opts,
     };
+    let latency_on = Arc::new(AtomicBool::new(true));
+    let make = || -> Run<Arc<dyn World>> {
+        let world = (backend.make)(&world).map_err(Failure::Usage)?;
+        Ok(match a.latency_ms {
+            0 => world,
+            ms => LatencyWorld::switched(world, Duration::from_millis(ms), latency_on.clone()),
+        })
+    };
+    if let Some(round) = a.child_round {
+        crash_loop::child(candidate, &make()?, sizes.crash_seed, round, out)?;
+        return Ok(Status::Ok);
+    }
+    // The child of a W5 round is this program with the same arguments.
+    let spawn = |round: u64| -> Run<Command> {
+        let program = std::env::current_exe().map_err(crate::io("this program"))?;
+        let mut c = Command::new(program);
+        c.args(&args[1..])
+            .arg("--child-round")
+            .arg(round.to_string());
+        Ok(c)
+    };
     let row = row(a, backend);
     if ![&row.log, &row.rev, &row.place]
         .iter()
@@ -232,16 +259,12 @@ fn run(
     }
     let ctx = Ctx {
         candidate,
-        make: &|| {
-            let world = (backend.make)(&world).map_err(Failure::Usage)?;
-            Ok(match a.latency_ms {
-                0 => world,
-                ms => LatencyWorld::new(world, Duration::from_millis(ms)),
-            })
-        },
+        make: &make,
+        latency_on: latency_on.clone(),
         sizes,
         tree: a.tree.clone(),
         after_setup: a.after_setup.clone(),
+        spawn: &spawn,
     };
     let (status, metrics, why) = match workloads::run(&ctx, a.workload) {
         Ok(o) => match o.bad {

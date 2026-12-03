@@ -9,7 +9,7 @@ use crate::config::Sizes;
 use crate::measure::Mark;
 use crate::report::Metric;
 use crate::scratch::{FileRec, ID, Origin, Sorter, Table, source, walk};
-use crate::{Failure, Run, check, counts, io};
+use crate::{Failure, Run, check, counts, crash_loop, io};
 use clap::ValueEnum;
 use lab_facade::{
     Candidate, ErrorKind, Exec, GcReport, GcTicket, HeadRecord, ObjId, OpenMode, Rng, SeededSource,
@@ -17,7 +17,9 @@ use lab_facade::{
 };
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The workloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -36,6 +38,8 @@ pub enum Workload {
     N1,
     /// The requests of a ref change.
     D3,
+    /// The crash loop.
+    W5,
 }
 
 impl Workload {
@@ -49,6 +53,7 @@ impl Workload {
             Workload::W4Online => "w4-online",
             Workload::N1 => "n1",
             Workload::D3 => "d3",
+            Workload::W5 => "w5",
         }
     }
 }
@@ -63,6 +68,9 @@ pub struct Ctx<'a> {
     pub candidate: &'a dyn Candidate,
     /// Makes the world.
     pub make: &'a MakeWorld<'a>,
+    /// The switch of an injected latency. The set-up and the checks do not
+    /// wait.
+    pub latency_on: Arc<AtomicBool>,
     /// The sizes.
     pub sizes: Sizes,
     /// A tree for W1.
@@ -70,6 +78,8 @@ pub struct Ctx<'a> {
     /// A shell command that runs between the set-up and the measured part,
     /// for example to drop the caches of the system.
     pub after_setup: Option<String>,
+    /// Gives the command of the child of a W5 round.
+    pub spawn: &'a dyn Fn(u64) -> Run<Command>,
 }
 
 /// What a run gives.
@@ -90,6 +100,7 @@ pub fn run(ctx: &Ctx<'_>, workload: Workload) -> Run<Outcome> {
         Workload::W4Online => w4_online(ctx),
         Workload::N1 => counts::n1(ctx),
         Workload::D3 => counts::d3(ctx),
+        Workload::W5 => w5(ctx),
     }
 }
 
@@ -117,14 +128,24 @@ impl Ctx<'_> {
         Ok(s)
     }
 
+    /// Does a part that is not measured, with no injected latency.
+    pub(crate) fn quiet<T>(&self, part: impl FnOnce() -> Run<T>) -> Run<T> {
+        self.latency_on.store(false, Ordering::SeqCst);
+        let got = part();
+        self.latency_on.store(true, Ordering::SeqCst);
+        got
+    }
+
     /// Seeds the W1 files, then opens the store again.
     pub(crate) fn seeded(&self, world: &Arc<dyn World>) -> Run<(Arc<dyn Session>, Files)> {
-        let s = self.open_new(world)?;
-        let files = seed(self, &*s)?;
-        s.close()?;
-        drop(s);
-        self.between()?;
-        Ok((self.open(world)?, files))
+        self.quiet(|| {
+            let s = self.open_new(world)?;
+            let files = seed(self, &*s)?;
+            s.close()?;
+            drop(s);
+            self.between()?;
+            Ok((self.open(world)?, files))
+        })
     }
 
     /// Runs the command between the set-up and the measured part.
@@ -132,7 +153,7 @@ impl Ctx<'_> {
         let Some(command) = &self.after_setup else {
             return Ok(());
         };
-        let status = std::process::Command::new("sh")
+        let status = Command::new("sh")
             .args(["-c", command])
             .stdin(std::process::Stdio::null())
             .status()
@@ -387,7 +408,7 @@ fn w1(ctx: &Ctx<'_>) -> Run<Outcome> {
         (0..files.table.len())
             .try_for_each(|i| check_file(&*s, &files.table.get(i)?, ctx.tree.as_deref()))
     };
-    outcome(cost.metrics(), checks())
+    outcome(cost.metrics(), ctx.quiet(checks))
 }
 
 /// The bytes of a read that are compared. More would be in the CPU time.
@@ -534,6 +555,19 @@ fn check_log(z: &Sizes, s: &dyn Session, mut next: u64) -> Run<()> {
     }
 }
 
+fn w5(ctx: &Ctx<'_>) -> Run<Outcome> {
+    let report = crash_loop::run(&crash_loop::Plan {
+        candidate: ctx.candidate,
+        make: ctx.make,
+        seed: ctx.sizes.crash_seed,
+        rounds: ctx.sizes.rounds,
+        kill_ms: ctx.sizes.kill_ms,
+        spawn: ctx.spawn,
+    })?;
+    let bad = report.bad.join("; ");
+    outcome(report.metrics(), check(report.bad.is_empty(), || bad))
+}
+
 fn w3(ctx: &Ctx<'_>) -> Run<Outcome> {
     let world = (ctx.make)()?;
     let s = ctx.open_new(&world)?;
@@ -541,7 +575,8 @@ fn w3(ctx: &Ctx<'_>) -> Run<Outcome> {
     let mark = Mark::new(&*world);
     write_part(&ctx.sizes, &*s, &mut head, b"w3")?;
     let cost = mark.cost(&*world);
-    outcome(cost.metrics(), check_writes(&ctx.sizes, &*s, b"w3"))
+    let checks = || check_writes(&ctx.sizes, &*s, b"w3");
+    outcome(cost.metrics(), ctx.quiet(checks))
 }
 
 /// The list of files with no file of an odd index, as new objects and
@@ -666,7 +701,7 @@ fn w4_full(ctx: &Ctx<'_>) -> Run<Outcome> {
         check_head(&*s, pages.last)?;
         check_collected(ctx, &*s, &files, pages.last, report, copied)
     };
-    outcome(cost.metrics(), checks())
+    outcome(cost.metrics(), ctx.quiet(checks))
 }
 
 fn w4_online(ctx: &Ctx<'_>) -> Run<Outcome> {
@@ -693,5 +728,44 @@ fn w4_online(ctx: &Ctx<'_>) -> Run<Outcome> {
         check_writes(&ctx.sizes, &*s, &payload)?;
         check_collected(ctx, &*s, &files, pages.last, report, copied)
     };
-    outcome(cost.metrics(), checks())
+    outcome(cost.metrics(), ctx.quiet(checks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Scale, SizeArgs};
+    use crate::latency::LatencyWorld;
+    use lab_facade::{CrashModel, WorldSpec};
+    use lab_stub::Stub;
+    use std::time::Duration;
+
+    #[test]
+    fn the_set_up_and_the_checks_do_not_wait() {
+        let on = Arc::new(AtomicBool::new(true));
+        let spec = WorldSpec {
+            model: CrashModel::AckDurable,
+            payload_on_disk: false,
+            seed: 1,
+        };
+        let mem = lab_world::FaultWorld::new(spec, None, None);
+        let world = LatencyWorld::switched(mem, Duration::ZERO, on.clone());
+        let made = world.clone();
+        let mut sizes = SizeArgs::default().sizes(Scale::Smoke);
+        sizes.reads = 1;
+        sizes.read_max = sizes.read_min;
+        let ctx = Ctx {
+            candidate: &Stub::default(),
+            make: &move || Ok(made.clone()),
+            latency_on: on.clone(),
+            sizes,
+            tree: None,
+            after_setup: None,
+            spawn: &|_| unreachable!("no child"),
+        };
+        assert!(w2(&ctx).unwrap().bad.is_none());
+        // One read: some nodes and a leaf or two.
+        assert!((1..10).contains(&world.waits()), "{}", world.waits());
+        assert!(on.load(Ordering::SeqCst));
+    }
 }

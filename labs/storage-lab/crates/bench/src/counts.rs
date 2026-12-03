@@ -1,7 +1,7 @@
 //! The workloads that only count: N1 (calls of the contract) and D3 (requests
 //! of a ref change).
 
-use crate::measure::{Cost, Mark};
+use crate::measure::{Cost, Mark, median};
 use crate::report::Metric;
 use crate::scratch::Sorter;
 use crate::workloads::{Ctx, Head, Outcome, feed, feed_and_finish, outcome};
@@ -68,12 +68,12 @@ pub(crate) fn n1(ctx: &Ctx<'_>) -> Run<Outcome> {
     let (s, world) = (&*s, &*world);
     let mut parts = vec![verify(s, world)?];
     parts.extend(put_and_read(ctx, s, world)?);
-    clear(s)?;
+    ctx.quiet(|| clear(s))?;
 
     // Compact: the candidate does it in `gc_finish`, so only that call
     // counts. Every second object of each pack is dead.
     let objects = z.packs * (z.pack_bytes / z.chunk_bytes);
-    let live = fill(s, z.seed, 2, objects, z.chunk_bytes)?;
+    let live = ctx.quiet(|| fill(s, z.seed, 2, objects, z.chunk_bytes))?;
     let ticket = s.gc_begin()?;
     feed(s, ticket, live)?;
     let mark = Mark::new(world);
@@ -86,9 +86,9 @@ pub(crate) fn n1(ctx: &Ctx<'_>) -> Run<Outcome> {
     let mut checks = check(report.removed_objects == objects / 2, || {
         format!("compact removed {} objects", report.removed_objects)
     });
-    clear(s)?;
+    ctx.quiet(|| clear(s))?;
 
-    let live = fill(s, z.seed, 3, z.objects, SMALL)?;
+    let live = ctx.quiet(|| fill(s, z.seed, 3, z.objects, SMALL))?;
     let mark = Mark::new(world);
     let ticket = s.gc_begin()?;
     let report = feed_and_finish(s, ticket, live)?;
@@ -221,7 +221,7 @@ pub(crate) fn d3(ctx: &Ctx<'_>) -> Run<Outcome> {
         payload[at..at + 8].copy_from_slice(&i.to_le_bytes());
         let mark = Mark::new(&*world);
         head.commit(&*s, None, payload.clone())?;
-        requests.push(mark.cost(&*world).requests());
+        requests.push(mark.cost(&*world).requests() as f64);
     }
     let cost = start.cost(&*world);
     let mut metrics = cost.metrics();
@@ -235,15 +235,6 @@ pub(crate) fn d3(ctx: &Ctx<'_>) -> Run<Outcome> {
         || "the head is not the last ref change".into(),
     );
     outcome(metrics, checks)
-}
-
-/// The median, or 0 of nothing.
-fn median(v: &mut [u64]) -> f64 {
-    v.sort_unstable();
-    match v.len() {
-        0 => 0.0,
-        n => (v[(n - 1) / 2] + v[n / 2]) as f64 / 2.0,
-    }
 }
 
 #[cfg(test)]
@@ -266,12 +257,5 @@ mod tests {
             assert!(valid_name(&call_metric(call)), "{call}");
         }
         assert!(valid_name("req_per_ref_change_count"));
-    }
-
-    #[test]
-    fn the_median_of_an_even_list_is_between_its_middle_values() {
-        assert_eq!(median(&mut [3, 1, 2]), 2.0);
-        assert_eq!(median(&mut [4, 1, 2, 3]), 2.5);
-        assert_eq!(median(&mut []), 0.0);
     }
 }

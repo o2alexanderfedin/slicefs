@@ -94,7 +94,7 @@ impl Candidate for NoWriter {
 
 #[test]
 fn a_workload_that_meets_unsupported_says_so() {
-    for workload in ["w1", "w2", "w3", "w4-full", "w4-online", "n1", "d3"] {
+    for workload in ["w1", "w2", "w3", "w4-full", "w4-online", "n1", "d3", "w5"] {
         let line = format!(
             "lab-bench run --candidate no-writer --backend mem --model ack --scale smoke --workload {workload}"
         );
