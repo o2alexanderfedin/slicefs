@@ -1112,6 +1112,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lab-local-world"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "lab-conformance",
+ "lab-facade",
+ "lab-stub",
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "lab-s3-world"
 version = "0.0.0"
 dependencies = [
