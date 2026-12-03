@@ -5,16 +5,16 @@ milestone_name: Storage backends
 current_phase: 37
 current_phase_name: Baseline and pre-registration
 status: executing
-stopped_at: Completed 37-07-PLAN.md (37-06 paused at owner checkpoint)
-last_updated: "2026-12-03T06:21:04.659Z"
+stopped_at: Completed 37-06-PLAN.md
+last_updated: "2026-12-03T07:09:10.031Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 37 execution started
-state_head: 82db49cb0ca0ea1e92e72653e61d40d251957bf5
+state_head: 7c7b58482d5a1fda490cc2c80e5261f026f94ee6
 progress:
   total_phases: 8
   completed_phases: 0
   total_plans: 10
-  completed_plans: 6
+  completed_plans: 7
   percent: 0
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-12-02)
 ## Current Position
 
 Phase: 37 (Baseline and pre-registration) — EXECUTING
-Plan: 6 of 10 (37-06 paused at the owner checkpoint; 37-07 done)
+Plan: 7 of 10 complete (37-06 and 37-07 done; next is 37-08)
 Status: Ready to execute
 Last activity: 2026-12-02 — Phase 37 execution started
 
@@ -88,6 +88,7 @@ Progress: [░░░░░░░░░░] 0% (0 of 8 phases)
 | Phase 37 P04 | not measured | 2 tasks | 1 files |
 | Phase 37 P05 | 15 min | 2 tasks | 5 files |
 | Phase 37 P07 | 30min | 2 tasks | 1 files |
+| Phase 37 P06 | not measured | 3 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -161,6 +162,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 37]: Pattern gaps of storage-inventory.sh (60 prod hits, scrub.rs) are recorded in INVENTORY.md; the script is not edited
 - [Phase 37]: Baseline Boost workload is the full run (tar and tree, skip_tree=0): the full pilot took 242 s wall, under the 1200 s limit
 - [Phase 37]: 37-07: PREREG.md is a draft with open items for the freeze review in its Status section; BASE-03 stays open until the freeze (37-09)
+- [Phase 37]: 37-06: owner accepted the loaded host (answer: Accept loaded host); baseline runs use --accept-loaded, no re-runs, queue about 8.9 h; BASELINE.md records the loaded host
 
 ### Pending Todos
 
@@ -226,8 +228,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T06:21:04.590Z
-Stopped at: Completed 37-07-PLAN.md (37-06 paused at owner checkpoint)
+Last session: 2026-12-03T07:09:09.961Z
+Stopped at: Completed 37-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
