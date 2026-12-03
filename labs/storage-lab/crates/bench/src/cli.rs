@@ -5,6 +5,7 @@
 //! failed; 2 wrong arguments; 3 the candidate does not offer a call.
 
 use crate::config::{Scale, SizeArgs};
+use crate::latency::LatencyWorld;
 use crate::report::{self, Row, Status};
 use crate::workloads::{self, Ctx, Workload};
 use crate::{Failure, Run};
@@ -17,6 +18,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// What a backend gets to make its world.
 #[derive(Clone, Debug)]
@@ -103,6 +105,9 @@ struct RunArgs {
     /// A tree of files that W1 seeds too
     #[arg(long, value_name = "DIR")]
     tree: Option<PathBuf>,
+    /// Extra milliseconds for each blob and ref request
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    latency_ms: u64,
     /// The number of the run in its cache class
     #[arg(long, default_value_t = 1)]
     seq: u32,
@@ -227,7 +232,13 @@ fn run(
     }
     let ctx = Ctx {
         candidate,
-        make: &|| (backend.make)(&world).map_err(Failure::Usage),
+        make: &|| {
+            let world = (backend.make)(&world).map_err(Failure::Usage)?;
+            Ok(match a.latency_ms {
+                0 => world,
+                ms => LatencyWorld::new(world, Duration::from_millis(ms)),
+            })
+        },
         sizes,
         tree: a.tree.clone(),
         after_setup: a.after_setup.clone(),
@@ -272,7 +283,10 @@ fn row(a: &RunArgs, backend: &Backend) -> Row {
     let tree = if a.tree.is_some() { "yes" } else { "no" };
     Row {
         job: format!("lab-{}", a.workload.name()),
-        place: backend.name.to_string(),
+        place: match a.latency_ms {
+            0 => backend.name.to_string(),
+            ms => format!("{}-{ms}ms", backend.name),
+        },
         cache: match a.cache {
             Cache::Warm => "warm",
             Cache::Cold => "cold",

@@ -146,3 +146,75 @@ fn a_name_that_is_not_known_is_a_usage_error() {
         assert_eq!(out.status.code(), Some(2));
     }
 }
+
+#[test]
+fn w3_has_a_sync_for_each_write() {
+    let text = good("w3", &["--model", "dirty"]);
+    assert!(value(&text, "syncs_count") >= 100.0);
+    assert!(value(&text, "write_bytes") >= (100 * 4096) as f64);
+}
+
+#[test]
+fn w3_with_writes_after_the_last_commit() {
+    good("w3", &["--model", "ack", "--writes", "73"]);
+}
+
+#[test]
+fn w4_full_removes_the_dead_files() {
+    for model in ["ack", "dirty"] {
+        let text = good("w4-full", &["--model", model]);
+        assert!(value(&text, "req_delete_count") >= 1.0);
+        assert_eq!(value(&text, "gc_copy_bytes"), 0.0);
+    }
+}
+
+#[test]
+fn w4_online_loses_no_write() {
+    for model in ["ack", "dirty"] {
+        let text = good("w4-online", &["--model", model]);
+        assert!(value(&text, "req_delete_count") >= 1.0);
+        assert!(value(&text, "syncs_count") >= 100.0);
+    }
+}
+
+#[test]
+fn n1_counts_the_calls_of_each_operation() {
+    let text = good("n1", &["--model", "ack"]);
+    // 1,000 chunks of 8 KiB are two batches of the stub.
+    assert_eq!(value(&text, "n1_put_calls_count"), 2.0);
+    assert_eq!(value(&text, "n1_read_calls_count"), 1.0);
+    // Begin, one batch of live ids, finish.
+    assert_eq!(value(&text, "n1_sweep_calls_count"), 3.0);
+    assert_eq!(value(&text, "n1_compact_calls_count"), 1.0);
+    assert_eq!(value(&text, "n1_verify_calls_count"), 1.0);
+    assert_eq!(value(&text, "n1_sweep_items_info"), 2000.0);
+    assert_eq!(value(&text, "call_put_count"), 2.0);
+    assert_eq!(value(&text, "call_get_count"), 1.0);
+    assert_eq!(value(&text, "call_gc_feed_count"), 1.0);
+    assert_eq!(value(&text, "call_gc_finish_count"), 2.0);
+}
+
+#[test]
+fn d3_counts_the_requests_of_a_ref_change() {
+    let text = good("d3", &["--model", "ack"]);
+    // The stub reads its ref and swaps it.
+    assert_eq!(value(&text, "req_per_ref_change_count"), 2.0);
+    assert!(value(&text, "write_bytes") >= 4_000_000.0);
+}
+
+#[test]
+fn a_latency_changes_the_place_and_not_the_counts() {
+    let t = Temp::new("latency");
+    let file = t.0.join("a.csv");
+    let args = ["--model", "ack", "--csv", file.to_str().unwrap()];
+    let fast = good("d3", &args);
+    let slow = good("d3", &[&args[..], &["--latency-ms", "2"]].concat());
+    for name in ["req_all_count", "write_bytes", "syncs_count"] {
+        assert_eq!(value(&fast, name), value(&slow, name));
+    }
+    // 5 changes of 2 requests.
+    assert!(value(&slow, "wall_s") >= 0.02);
+    let rows = csv(&file);
+    assert_eq!(rows[1][1], "mem");
+    assert_eq!(rows[2][1], "mem-2ms");
+}

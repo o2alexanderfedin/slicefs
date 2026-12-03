@@ -57,6 +57,16 @@ sizes! {
     reads: 20_000, 200, "W2: the reads";
     read_min: 4 << 10, 4 << 10, "W2: the smallest range";
     read_max: 128 << 10, 128 << 10, "W2: the largest range";
+    writes: 5_000, 100, "W3: the writes";
+    write_bytes: 4 << 10, 4 << 10, "W3: the bytes of a write";
+    commit_every: 50, 50, "W3: the writes of a commit";
+    chunks: 1_000, 1_000, "N1: the chunks of put and read";
+    chunk_bytes: 8 << 10, 8 << 10, "N1: the bytes of a chunk";
+    objects: 1_000_000, 2_000, "N1: the objects of the sweep";
+    packs: 100, 1, "N1: the packs of the compaction";
+    pack_bytes: 4 << 20, 4 << 20, "N1: the bytes of a pack";
+    ref_changes: 100, 5, "D3: the ref changes";
+    payload_bytes: 800_000, 800_000, "D3: the bytes of a head payload";
 }
 
 /// The sizes that a run may have. A larger buffer would break the bound of
@@ -74,6 +84,22 @@ impl Sizes {
             (
                 self.read_min <= self.read_max && self.read_max <= BUFFER_MAX,
                 "read-min <= read-max <= 16 MiB",
+            ),
+            (
+                (8..=BUFFER_MAX).contains(&self.write_bytes)
+                    && self.commit_every > 0
+                    && self.commit_every <= BUFFER_MAX / self.write_bytes,
+                "8 <= write-bytes, 0 < commit-every, and a commit is at most 16 MiB",
+            ),
+            (
+                (16..=BUFFER_MAX / 256).contains(&self.chunk_bytes)
+                    && self.chunks <= BUFFER_MAX / self.chunk_bytes
+                    && self.chunk_bytes <= self.pack_bytes,
+                "16 <= chunk-bytes <= 64 KiB, at most pack-bytes, and all chunks are at most 16 MiB",
+            ),
+            (
+                (8..=BUFFER_MAX).contains(&self.payload_bytes),
+                "8 <= payload-bytes <= 16 MiB",
             ),
         ];
         match rules.iter().find(|(holds, _)| !holds) {

@@ -1,11 +1,14 @@
 //! What the driver keeps on the local disk of the host, so its RAM does not
-//! grow with the tree: the table of the files. The candidate never sees it.
+//! grow with the tree: the table of the files, and the live set of a GC while
+//! it is sorted. The candidate never sees it.
 
 use crate::{Run, io};
 use lab_facade::{ErrorKind, ObjId, Result, SeededSource, Source, StoreError, StreamRef};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -249,9 +252,144 @@ pub fn walk(dir: &Path, f: &mut dyn FnMut(&Path) -> Run<()>) -> Run<()> {
     below(dir, Path::new(""), f)
 }
 
+/// The ids of one sorted part (2 MiB).
+const PART_IDS: usize = 64 << 10;
+/// The parts of one merge.
+const PARTS: usize = 64;
+
+/// Sorts ids with a bounded amount of RAM: it writes sorted parts to a
+/// temporary directory and merges them.
+pub struct Sorter {
+    dir: TempDir,
+    held: Vec<ObjId>,
+    parts: Vec<PathBuf>,
+    made: u64,
+    part_ids: usize,
+    max_parts: usize,
+}
+
+impl Sorter {
+    pub fn new() -> Run<Sorter> {
+        Sorter::with_limits(PART_IDS, PARTS)
+    }
+
+    fn with_limits(part_ids: usize, max_parts: usize) -> Run<Sorter> {
+        Ok(Sorter {
+            dir: TempDir::new()?,
+            held: Vec::new(),
+            parts: Vec::new(),
+            made: 0,
+            part_ids,
+            max_parts,
+        })
+    }
+
+    /// Adds an id. The same id can come again.
+    pub fn push(&mut self, id: &ObjId) -> Run<()> {
+        self.held.push(*id);
+        if self.held.len() == self.part_ids {
+            self.spill()?;
+        }
+        Ok(())
+    }
+
+    /// The path of a new part.
+    fn new_part(&mut self) -> PathBuf {
+        self.made += 1;
+        self.dir.path().join(self.made.to_string())
+    }
+
+    fn spill(&mut self) -> Run<()> {
+        self.held.sort_unstable();
+        self.held.dedup();
+        let path = self.new_part();
+        let file = File::create_new(&path).map_err(io("a sorted part"))?;
+        let mut out = BufWriter::new(file);
+        for id in self.held.drain(..) {
+            out.write_all(&id.0).map_err(io("a sorted part"))?;
+        }
+        out.flush().map_err(io("a sorted part"))?;
+        self.parts.push(path);
+        if self.parts.len() == self.max_parts {
+            let old = std::mem::take(&mut self.parts);
+            let path = self.new_part();
+            let file = File::create_new(&path).map_err(io("a sorted part"))?;
+            let mut out = BufWriter::new(file);
+            merge(&old, &mut |id| {
+                out.write_all(&id.0).map_err(io("a sorted part"))
+            })?;
+            out.flush().map_err(io("a sorted part"))?;
+            for p in old {
+                fs::remove_file(p).map_err(io("a sorted part"))?;
+            }
+            self.parts.push(path);
+        }
+        Ok(())
+    }
+
+    /// Gives each id once, in order.
+    pub fn finish(mut self, f: &mut dyn FnMut(&ObjId) -> Run<()>) -> Run<()> {
+        if !self.held.is_empty() {
+            self.spill()?;
+        }
+        merge(&self.parts, f)
+    }
+}
+
+/// Merges sorted parts and gives each id once.
+fn merge(parts: &[PathBuf], f: &mut dyn FnMut(&ObjId) -> Run<()>) -> Run<()> {
+    fn next(part: &mut BufReader<File>) -> Run<Option<ObjId>> {
+        if part.fill_buf().map_err(io("a sorted part"))?.is_empty() {
+            return Ok(None);
+        }
+        let mut id = [0; ID];
+        part.read_exact(&mut id).map_err(io("a sorted part"))?;
+        Ok(Some(ObjId(id)))
+    }
+    let mut files = Vec::new();
+    let mut heap = BinaryHeap::new();
+    for (k, p) in parts.iter().enumerate() {
+        let mut part = BufReader::new(File::open(p).map_err(io("a sorted part"))?);
+        heap.extend(next(&mut part)?.map(|id| Reverse((id, k))));
+        files.push(part);
+    }
+    let mut last = None;
+    while let Some(Reverse((id, k))) = heap.pop() {
+        if last != Some(id) {
+            f(&id)?;
+            last = Some(id);
+        }
+        heap.extend(next(&mut files[k])?.map(|id| Reverse((id, k))));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sorter_gives_each_id_once_and_in_order() {
+        for count in [0u64, 1, 9, 10, 11, 1000] {
+            // Parts of 10 ids, so 1000 ids need more than one merge.
+            let mut s = Sorter::with_limits(10, 4).unwrap();
+            let id = |i: u64| ObjId::of(&(i / 2).to_le_bytes());
+            let mut want: Vec<ObjId> = (0..count).map(id).collect();
+            for id in &want {
+                s.push(id).unwrap();
+            }
+            assert!(s.parts.len() < 4 && s.held.len() < 10);
+            want.sort();
+            want.dedup();
+            let mut got = Vec::new();
+            s.finish(&mut |id| {
+                got.push(*id);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(got, want);
+        }
+    }
 
     #[test]
     fn a_table_gives_back_its_files() {

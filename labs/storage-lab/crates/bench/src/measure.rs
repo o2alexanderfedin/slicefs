@@ -75,6 +75,20 @@ impl Mark {
 }
 
 impl Cost {
+    /// Adds the cost of one more part.
+    pub fn add(&mut self, other: &Cost) {
+        for (name, n) in &other.counts {
+            let sum = self.counts.entry(name).or_default();
+            if *name == names::MAX_CALL_BYTES {
+                *sum = (*sum).max(*n);
+            } else {
+                *sum += n;
+            }
+        }
+        self.cpu_s += other.cpu_s;
+        self.wall_s += other.wall_s;
+    }
+
     /// One counter.
     pub fn count(&self, name: &str) -> u64 {
         self.counts.get(name).copied().unwrap_or(0)

@@ -9,6 +9,8 @@
 
 pub mod cli;
 pub mod config;
+mod counts;
+pub mod latency;
 pub mod measure;
 pub mod report;
 mod scratch;

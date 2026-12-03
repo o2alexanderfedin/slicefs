@@ -1,19 +1,19 @@
 //! The workloads. Each one is defined here once and sees a candidate only
 //! through the facade.
 //!
-//! Every run starts on an empty store. W2 and W4 seed the W1 files first;
+//! Every run starts on an empty store. W2, W4 and N1 seed the W1 files first;
 //! that part is not measured. The session is opened again between the two
 //! parts.
 
 use crate::config::Sizes;
 use crate::measure::Mark;
 use crate::report::Metric;
-use crate::scratch::{FileRec, ID, Origin, Table, source, walk};
-use crate::{Failure, Run, check, io};
+use crate::scratch::{FileRec, ID, Origin, Sorter, Table, source, walk};
+use crate::{Failure, Run, check, counts, io};
 use clap::ValueEnum;
 use lab_facade::{
-    Candidate, HeadRecord, ObjId, OpenMode, Rng, SeededSource, Session, Source, StreamRef, Version,
-    World,
+    Candidate, ErrorKind, Exec, GcReport, GcTicket, HeadRecord, ObjId, OpenMode, Rng, SeededSource,
+    Session, Source, StoreError, StreamRef, Version, World, exists_all, get_all, names, put_all,
 };
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -26,6 +26,16 @@ pub enum Workload {
     W1,
     /// Random reads.
     W2,
+    /// Small writes, each with an fsync.
+    W3,
+    /// Removes half of the files, then a full GC.
+    W4Full,
+    /// Removes half of the files, then a GC with W3 beside it.
+    W4Online,
+    /// The call counts of five operations.
+    N1,
+    /// The requests of a ref change.
+    D3,
 }
 
 impl Workload {
@@ -34,6 +44,11 @@ impl Workload {
         match self {
             Workload::W1 => "w1",
             Workload::W2 => "w2",
+            Workload::W3 => "w3",
+            Workload::W4Full => "w4-full",
+            Workload::W4Online => "w4-online",
+            Workload::N1 => "n1",
+            Workload::D3 => "d3",
         }
     }
 }
@@ -70,11 +85,16 @@ pub fn run(ctx: &Ctx<'_>, workload: Workload) -> Run<Outcome> {
     match workload {
         Workload::W1 => w1(ctx),
         Workload::W2 => w2(ctx),
+        Workload::W3 => w3(ctx),
+        Workload::W4Full => w4_full(ctx),
+        Workload::W4Online => w4_online(ctx),
+        Workload::N1 => counts::n1(ctx),
+        Workload::D3 => counts::d3(ctx),
     }
 }
 
 /// The checks after the measured part do not stop the report.
-fn outcome(metrics: Vec<Metric>, checks: Run<()>) -> Run<Outcome> {
+pub(crate) fn outcome(metrics: Vec<Metric>, checks: Run<()>) -> Run<Outcome> {
     let bad = match checks {
         Ok(()) => None,
         Err(Failure::Check(why)) => Some(why),
@@ -89,7 +109,7 @@ impl Ctx<'_> {
     }
 
     /// Opens the store, which must be empty.
-    fn open_new(&self, world: &Arc<dyn World>) -> Run<Arc<dyn Session>> {
+    pub(crate) fn open_new(&self, world: &Arc<dyn World>) -> Run<Arc<dyn Session>> {
         let s = self.open(world)?;
         if s.head()?.is_some() {
             return Err(Failure::Usage("the store is not empty".into()));
@@ -98,7 +118,7 @@ impl Ctx<'_> {
     }
 
     /// Seeds the W1 files, then opens the store again.
-    fn seeded(&self, world: &Arc<dyn World>) -> Run<(Arc<dyn Session>, Files)> {
+    pub(crate) fn seeded(&self, world: &Arc<dyn World>) -> Run<(Arc<dyn Session>, Files)> {
         let s = self.open_new(world)?;
         let files = seed(self, &*s)?;
         s.close()?;
@@ -128,13 +148,13 @@ impl Ctx<'_> {
 }
 
 /// Publishes heads. One thread uses it.
-struct Head {
+pub(crate) struct Head {
     number: u64,
     version: Option<Version>,
 }
 
 impl Head {
-    fn of(s: &dyn Session) -> Run<Head> {
+    pub(crate) fn of(s: &dyn Session) -> Run<Head> {
         Ok(match s.head()? {
             Some((h, v)) => Head {
                 number: h.number,
@@ -147,7 +167,12 @@ impl Head {
         })
     }
 
-    fn commit(&mut self, s: &dyn Session, root: Option<ObjId>, payload: Vec<u8>) -> Run<()> {
+    pub(crate) fn commit(
+        &mut self,
+        s: &dyn Session,
+        root: Option<ObjId>,
+        payload: Vec<u8>,
+    ) -> Run<()> {
         let head = HeadRecord {
             number: self.number + 1,
             root,
@@ -161,6 +186,14 @@ impl Head {
 
 /// The most names in one object of the list of files.
 const PAGE_NAMES: usize = 1000;
+
+/// One file in an object of the list.
+fn entry(f: &FileRec, out: &mut Vec<u8>) {
+    out.extend_from_slice(&(f.name.len() as u32).to_le_bytes());
+    out.extend_from_slice(&f.name);
+    out.extend_from_slice(&f.stream.root.0);
+    out.extend_from_slice(&f.stream.len.to_le_bytes());
+}
 
 /// Writes the list of files as objects. Each object starts with the id of
 /// the one before it (zeros in the first one), so the last one is the root
@@ -194,11 +227,7 @@ impl Pages {
             let before = self.last.map_or([0; ID], |id| id.0);
             self.buf.extend_from_slice(&before);
         }
-        self.buf
-            .extend_from_slice(&(f.name.len() as u32).to_le_bytes());
-        self.buf.extend_from_slice(&f.name);
-        self.buf.extend_from_slice(&f.stream.root.0);
-        self.buf.extend_from_slice(&f.stream.len.to_le_bytes());
+        entry(f, &mut self.buf);
         self.names += 1;
         Ok(())
     }
@@ -226,7 +255,7 @@ impl Pages {
 }
 
 /// The files of W1 and the root of their list.
-struct Files {
+pub(crate) struct Files {
     table: Table,
     root: Option<ObjId>,
 }
@@ -308,6 +337,38 @@ fn check_file(s: &dyn Session, f: &FileRec, tree: Option<&Path>) -> Run<()> {
     Ok(())
 }
 
+/// The list of files can be read from its last object back and holds every
+/// `step`-th file of the table.
+fn check_list(s: &dyn Session, root: Option<ObjId>, table: &Table, step: u64) -> Run<()> {
+    let wrong = || "the list of files is wrong".to_string();
+    let mut left = table.len().div_ceil(step);
+    let mut at = root;
+    while let Some(id) = at {
+        let mut page = Vec::new();
+        get_all(s, &[id], Exec::Auto, &mut |_, d| {
+            page.extend_from_slice(d.unwrap_or(&[]));
+            Ok(())
+        })?;
+        let Some((before, names)) = page.split_first_chunk::<ID>() else {
+            return Err(Failure::Check(wrong()));
+        };
+        // From the last name back, each one must be the end of the rest.
+        let mut rest = names;
+        while !rest.is_empty() {
+            check(left > 0, wrong)?;
+            left -= 1;
+            let mut want = Vec::new();
+            entry(&table.get(left * step)?, &mut want);
+            match rest.strip_suffix(want.as_slice()) {
+                Some(front) => rest = front,
+                None => return Err(Failure::Check(wrong())),
+            }
+        }
+        at = (*before != [0; ID]).then_some(ObjId(*before));
+    }
+    check(left == 0, wrong)
+}
+
 /// The head is the one of the last commit.
 fn check_head(s: &dyn Session, root: Option<ObjId>) -> Run<()> {
     let head = s.head()?.map(|(h, _)| h.root);
@@ -322,6 +383,7 @@ fn w1(ctx: &Ctx<'_>) -> Run<Outcome> {
     let cost = mark.cost(&*world);
     let checks = || {
         check_head(&*s, files.root)?;
+        check_list(&*s, files.root, &files.table, 1)?;
         (0..files.table.len())
             .try_for_each(|i| check_file(&*s, &files.table.get(i)?, ctx.tree.as_deref()))
     };
@@ -359,4 +421,277 @@ fn w2(ctx: &Ctx<'_>) -> Run<Outcome> {
     }
     let cost = mark.cost(&*world);
     outcome(cost.metrics(), Ok(()))
+}
+
+/// The bytes of one W3 write. The first 8 are its number.
+fn write_data(z: &Sizes, i: u64) -> Run<Vec<u8>> {
+    let mut data = vec![0; z.write_bytes as usize];
+    SeededSource::new(z.seed ^ 3 ^ i.rotate_left(32), z.write_bytes).read_at(0, &mut data)?;
+    data[..8].copy_from_slice(&i.to_le_bytes());
+    Ok(data)
+}
+
+/// Makes the writes of W3. Each one is a log record with an fsync. A commit
+/// stores the data of its writes as objects, and a root: the id of the root
+/// before it (zeros in the first one) and the ids of the data. So every
+/// committed write can be reached from the head.
+fn write_part(z: &Sizes, s: &dyn Session, head: &mut Head, payload: &[u8]) -> Run<()> {
+    let root_bytes = (z.commit_every + 1) * ID as u64;
+    if root_bytes > s.info().max_object_bytes as u64 {
+        return Err(Failure::Usage(
+            "commit-every is too large for one root object".into(),
+        ));
+    }
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    let mut before = [0; ID];
+    let mut ids = Vec::new();
+    for i in 0..z.writes {
+        let data = write_data(z, i)?;
+        s.log_append(&data)?;
+        s.fsync()?;
+        held.push(data);
+        if held.len() as u64 == z.commit_every {
+            let items: Vec<&[u8]> = held.iter().map(Vec::as_slice).collect();
+            put_all(s, &items, &mut ids)?;
+            let mut root = before.to_vec();
+            root.extend(ids.iter().flat_map(|id| id.0));
+            put_all(s, &[&root], &mut ids)?;
+            check(ids.len() == 1, || "a put gave no id".into())?;
+            before = ids[0].0;
+            head.commit(s, Some(ids[0]), payload.to_vec())?;
+            held.clear();
+        }
+    }
+    Ok(())
+}
+
+/// Every write of W3 is there: the committed ones from the head back, the
+/// later ones in the log, each once.
+fn check_writes(z: &Sizes, s: &dyn Session, payload: &[u8]) -> Run<()> {
+    let commits = z.writes / z.commit_every;
+    let head = s.head()?.map(|(h, _)| h);
+    let mut at = head.as_ref().and_then(|h| h.root);
+    if commits > 0 {
+        check(head.is_some_and(|h| h.payload == payload), || {
+            "the head is not the last one".into()
+        })?;
+    }
+    for c in (0..commits).rev() {
+        let lost = || format!("commit {c} of the writes cannot be read");
+        let mut root = Vec::new();
+        if let Some(id) = at {
+            get_all(s, &[id], Exec::Auto, &mut |_, d| {
+                root.extend_from_slice(d.unwrap_or(&[]));
+                Ok(())
+            })?;
+        }
+        let (ids, rest) = root.as_chunks::<ID>();
+        check(
+            rest.is_empty() && ids.len() as u64 == z.commit_every + 1,
+            lost,
+        )?;
+        let data: Vec<ObjId> = ids[1..].iter().map(|c| ObjId(*c)).collect();
+        let mut good = 0;
+        let mut first_error = None;
+        get_all(s, &data, Exec::Auto, &mut |k, d| {
+            match write_data(z, c * z.commit_every + k as u64) {
+                Ok(want) if d == Some(want.as_slice()) => good += 1,
+                Ok(_) => {}
+                Err(e) => first_error = Some(e),
+            }
+            Ok(())
+        })?;
+        if let Some(e) = first_error {
+            return Err(e);
+        }
+        check(good == z.commit_every, lost)?;
+        at = Some(ObjId(ids[0]));
+    }
+    check_log(z, s, commits * z.commit_every)
+}
+
+/// The log has the writes from `next` on, each once and in order.
+fn check_log(z: &Sizes, s: &dyn Session, mut next: u64) -> Run<()> {
+    let mut bad = None;
+    s.replay(&mut |_, rec| {
+        match write_data(z, next) {
+            Ok(want) if want == rec => {}
+            Ok(_) => {
+                bad.get_or_insert(Failure::Check(format!("the log record of write {next}")));
+            }
+            Err(e) => {
+                bad.get_or_insert(e);
+            }
+        }
+        next += 1;
+        Ok(())
+    })?;
+    match bad {
+        Some(e) => Err(e),
+        None => check(next == z.writes, || {
+            format!("the log ends at write {next}, not {}", z.writes)
+        }),
+    }
+}
+
+fn w3(ctx: &Ctx<'_>) -> Run<Outcome> {
+    let world = (ctx.make)()?;
+    let s = ctx.open_new(&world)?;
+    let mut head = Head::of(&*s)?;
+    let mark = Mark::new(&*world);
+    write_part(&ctx.sizes, &*s, &mut head, b"w3")?;
+    let cost = mark.cost(&*world);
+    outcome(cost.metrics(), check_writes(&ctx.sizes, &*s, b"w3"))
+}
+
+/// The list of files with no file of an odd index, as new objects and
+/// commits. `live` gets the ids of these objects.
+fn remove_half(s: &dyn Session, files: &Files, live: &mut Sorter) -> Run<Pages> {
+    let mut pages = Pages::new(s)?;
+    for i in (0..files.table.len()).step_by(2) {
+        pages.add(s, &files.table.get(i)?)?;
+    }
+    pages.end(s)?;
+    // From the last object back, as a mark of the caller does it.
+    let mut at = pages.last;
+    while let Some(id) = at {
+        live.push(&id)?;
+        let mut before = [0; ID];
+        get_all(s, &[id], Exec::Auto, &mut |_, d| {
+            if let Some(b) = d.and_then(|d| d.first_chunk::<ID>()) {
+                before = *b;
+            }
+            Ok(())
+        })?;
+        at = (before != [0; ID]).then_some(ObjId(before));
+    }
+    Ok(pages)
+}
+
+/// The most ids of one `gc_feed`.
+const FEED: usize = 1024;
+
+/// Feeds the live set and ends the GC.
+pub(crate) fn feed_and_finish(s: &dyn Session, t: GcTicket, live: Sorter) -> Run<GcReport> {
+    feed(s, t, live)?;
+    Ok(s.gc_finish(t, Exec::Auto)?)
+}
+
+/// Feeds the live set in ascending batches.
+pub(crate) fn feed(s: &dyn Session, t: GcTicket, live: Sorter) -> Run<()> {
+    let n = s.info().max_batch_items.clamp(1, FEED);
+    let mut batch = Vec::with_capacity(n);
+    live.finish(&mut |id| {
+        batch.push(*id);
+        if batch.len() == n {
+            s.gc_feed(t, &batch)?;
+            batch.clear();
+        }
+        Ok(())
+    })?;
+    if !batch.is_empty() {
+        s.gc_feed(t, &batch)?;
+    }
+    Ok(())
+}
+
+/// Marks the live files, then feeds and ends the GC.
+fn collect(s: &dyn Session, files: &Files, t: GcTicket, mut live: Sorter) -> Run<GcReport> {
+    for i in (0..files.table.len()).step_by(2) {
+        let mut bad = None;
+        s.stream_objects(&files.table.get(i)?.stream, &mut |id| {
+            live.push(id).map_err(|e| {
+                bad = Some(e);
+                StoreError::new(ErrorKind::Io, "live set")
+            })
+        })
+        .map_err(|e| bad.take().unwrap_or(e.into()))?;
+    }
+    feed_and_finish(s, t, live)
+}
+
+/// The live files can be read and the dead ones are gone.
+fn check_collected(
+    ctx: &Ctx<'_>,
+    s: &dyn Session,
+    files: &Files,
+    list: Option<ObjId>,
+    report: GcReport,
+    copied: u64,
+) -> Run<()> {
+    check_list(s, list, &files.table, 2)?;
+    for i in (0..files.table.len()).step_by(2) {
+        check_file(s, &files.table.get(i)?, ctx.tree.as_deref())?;
+    }
+    let mut dead = Vec::new();
+    let mut found = Vec::new();
+    let mut any = false;
+    for i in (1..files.table.len()).step_by(2) {
+        let f = files.table.get(i)?;
+        // Two files of the tree can have the same bytes.
+        if f.origin != Origin::Tree {
+            dead.push(f.stream.root);
+            any = true;
+        }
+        if dead.len() == FEED || i + 2 >= files.table.len() {
+            exists_all(s, &dead, Exec::Auto, &mut found)?;
+            check(!found.contains(&true), || {
+                "a removed file is still there".into()
+            })?;
+            dead.clear();
+        }
+    }
+    check(!any || report.removed_objects > 0, || {
+        "the GC removed nothing".into()
+    })?;
+    check(report.copied_bytes <= copied, || {
+        format!(
+            "the GC copied {} bytes but counted {copied}",
+            report.copied_bytes
+        )
+    })
+}
+
+fn w4_full(ctx: &Ctx<'_>) -> Run<Outcome> {
+    let world = (ctx.make)()?;
+    let (s, files) = ctx.seeded(&world)?;
+    let mut live = Sorter::new()?;
+    let mark = Mark::new(&*world);
+    let pages = remove_half(&*s, &files, &mut live)?;
+    let ticket = s.gc_begin()?;
+    let report = collect(&*s, &files, ticket, live)?;
+    let cost = mark.cost(&*world);
+    let copied = cost.count(names::GC_COPY_BYTES);
+    let checks = || {
+        check_head(&*s, pages.last)?;
+        check_collected(ctx, &*s, &files, pages.last, report, copied)
+    };
+    outcome(cost.metrics(), checks())
+}
+
+fn w4_online(ctx: &Ctx<'_>) -> Run<Outcome> {
+    let world = (ctx.make)()?;
+    let (s, files) = ctx.seeded(&world)?;
+    let mut live = Sorter::new()?;
+    let mark = Mark::new(&*world);
+    let mut pages = remove_half(&*s, &files, &mut live)?;
+    // The head of a W3 commit still names the list of the files.
+    let payload = pages.last.map_or(Vec::new(), |id| id.0.to_vec());
+    // Before the first write: an object that is put later is pinned.
+    let ticket = s.gc_begin()?;
+    let report = std::thread::scope(|scope| {
+        let gc = scope.spawn(|| collect(&*s, &files, ticket, live));
+        let wrote = write_part(&ctx.sizes, &*s, &mut pages.head, &payload);
+        let report = gc
+            .join()
+            .map_err(|_| Failure::Check("the GC thread panicked".into()))?;
+        wrote.and(report)
+    })?;
+    let cost = mark.cost(&*world);
+    let copied = cost.count(names::GC_COPY_BYTES);
+    let checks = || {
+        check_writes(&ctx.sizes, &*s, &payload)?;
+        check_collected(ctx, &*s, &files, pages.last, report, copied)
+    };
+    outcome(cost.metrics(), checks())
 }
