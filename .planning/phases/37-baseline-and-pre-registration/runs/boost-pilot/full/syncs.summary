@@ -1,0 +1,9 @@
+fallocate pack 27
+fdatasync segment 190
+fsync index 33
+fsync other 94
+fsync pack 96
+fsync segment 23
+rename index 8
+rename other 314
+rename pack 26

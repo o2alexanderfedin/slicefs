@@ -10,7 +10,9 @@
 #        WORK          work dir (default /work); the run dir is $WORK/bt-linux
 #        STEP_TIMEOUT  seconds for one step (default 3600)
 #        SKIP_TAR=1, SKIP_TREE=1   leave out the tar part or the tree part
-# files in the run dir: perf.csv dedup.csv metrics.txt top.log mount.log mount.err
+#        SYNC_SHIM     path of a compiled syncshim.so; only the daemon gets LD_PRELOAD and
+#                      SYNCSHIM_LOG=$R/syncs.log (the sync counter of Phase 37)
+# files in the run dir: perf.csv dedup.csv metrics.txt top.log mount.log mount.err syncs.log
 # The last line is "RESULT boost-linux: <n> failure(s)". The exit status is 0 with 0 failures.
 B=$1; shift; VERS=("$@")
 [ -x "$B" ] && [ ${#VERS[@]} -gt 0 ] || { echo "usage: $0 <slicefs-binary> <version>..." >&2; exit 2; }
@@ -47,6 +49,7 @@ finish() {
     [ -n "${CAS_GC:-}" ] && echo "cas_after_gc_bytes=$CAS_GC"
     [ -n "${NF_ALL:-}" ] && { echo "store_files_count=$NF_ALL"; echo "pack_files_count=$NF_PACKS"
       echo "index_files_count=$NF_INDEX"; echo "segment_files_count=$NF_SEGS"; }
+    [ "$HWM" -gt 0 ] && echo "daemon_hwm_bytes=$HWM"
     echo "failures_count=$FAILS"
     echo "skip_tree_info=${SKIP_TREE_ON:-0}"
     [ -n "${TAR_BYTES:-}" ] && echo "boost_tar_bytes_info=$TAR_BYTES"
@@ -58,13 +61,28 @@ finish() {
 }
 
 mount_fs() {
-  $B mount --store $R/store $R/mnt </dev/null >>$R/mount.log 2>>$R/mount.err &
+  # With SYNC_SHIM set, only the daemon gets the preload (scripts/baseline/syncshim.c):
+  # the copy, compare and GC commands run without it. The log is outside the mount.
+  if [ -n "${SYNC_SHIM:-}" ]; then
+    LD_PRELOAD=$SYNC_SHIM SYNCSHIM_LOG=$R/syncs.log $B mount --store $R/store $R/mnt </dev/null >>$R/mount.log 2>>$R/mount.err &
+  else
+    $B mount --store $R/store $R/mnt </dev/null >>$R/mount.log 2>>$R/mount.err &
+  fi
   MP=$!
   for i in $(seq 1 60); do mountpoint -q $R/mnt && { echo "  workers: $(grep '^Workers:' $R/mount.log | tail -1)"; return 0; }; sleep 1; done
   echo "MOUNT FAILED"; tail -5 $R/mount.log $R/mount.err
   FAILS=$((FAILS+1)); kill -9 $MP 2>/dev/null; finish
 }
+# read_hwm: the peak RSS (VmHWM) of the daemon, in bytes. daemon_hwm_bytes is the larger
+# value of the two mount sessions.
+HWM=0
+read_hwm() {
+  local kb; kb=$(awk '/^VmHWM:/{print $2}' /proc/$MP/status 2>/dev/null)
+  [ -n "$kb" ] && [ $(( kb * 1024 )) -gt $HWM ] && HWM=$(( kb * 1024 ))
+  return 0
+}
 unmount_fs() {
+  read_hwm
   step unmount 60 $B unmount $R/mnt
   for i in $(seq 1 40); do kill -0 $MP 2>/dev/null || break; sleep 0.5; done
   if kill -0 $MP 2>/dev/null; then echo "  daemon-exit: FAIL"; FAILS=$((FAILS+1)); kill -9 $MP; else echo "  daemon-exit: ok"; fi
