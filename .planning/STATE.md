@@ -5,16 +5,16 @@ milestone_name: Storage backends
 current_phase: 37
 current_phase_name: Baseline and pre-registration
 status: executing
-stopped_at: Completed 37-02-PLAN.md
-last_updated: "2026-12-03T03:26:39.777Z"
+stopped_at: Completed 37-03-PLAN.md
+last_updated: "2026-12-03T03:48:39.987Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 37 execution started
-state_head: 9cae7d1df6987039d503c1b92d52214d074b66e5
+state_head: a569c37703085667b33dc42b67edb8e3e922a524
 progress:
   total_phases: 8
   completed_phases: 0
   total_plans: 10
-  completed_plans: 2
+  completed_plans: 3
   percent: 0
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-12-02)
 ## Current Position
 
 Phase: 37 (Baseline and pre-registration) — EXECUTING
-Plan: 3 of 10
+Plan: 4 of 10
 Status: Ready to execute
 Last activity: 2026-12-02 — Phase 37 execution started
 
@@ -84,6 +84,7 @@ Progress: [░░░░░░░░░░] 0% (0 of 8 phases)
 | Phase 35 P08 | 70min | 4 tasks | 11 files |
 | Phase 37 P01 | 55 min | 2 tasks | 3 files |
 | Phase 37 P02 | 40 min | 2 tasks | 2 files |
+| Phase 37 P03 | 25min | 2 tasks | 6 files |
 
 ## Accumulated Context
 
@@ -148,6 +149,8 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 37]: 37-01: census first_start uses all rows (warm-ups and failed attempts too); compare needs both cache classes complete
 - [Phase 37]: 37-02: test regions are found by brace depth after #[cfg(test)] for any item, not only mod blocks (wal/mod.rs has cfg(test) struct and impl)
 - [Phase 37]: 37-02: pack_io.rs hits are always class excluded-packio; hits that only look like storage keep the role not-storage and stay listed; MemIo name lists are closed (new or removed pub fn exits 1)
+- [Phase 37]: 37-03: the cache label of an index-bench step is not part of a metric name; the CSV header grows when a run has a new name
+- [Phase 37]: 37-03: sync metrics always print the same 13 names (0 when a call did not happen); only the bench command gets LD_PRELOAD
 
 ### Pending Todos
 
@@ -213,8 +216,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T03:26:39.719Z
-Stopped at: Completed 37-02-PLAN.md
+Last session: 2026-12-03T03:48:39.935Z
+Stopped at: Completed 37-03-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
