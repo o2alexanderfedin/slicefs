@@ -26,7 +26,7 @@ TAB=$(printf '\t')
 
 # The storage call pattern. awk reads it from the environment (not from -v),
 # because BSD awk changes the escapes in a -v value.
-PATTERN='std::fs|[^a-z_]fs::|File::(open|create|options)|OpenOptions|sync_all|sync_data|set_len|FileExt|read_at|write_at|fcntl|statvfs|statfs|tempfile|TryLockError|try_lock|flock|libc::(open|fsync|fdatasync|rename|unlink|mkdir|fallocate|ftruncate|pwrite|pread)|memmap2|Mmap'
+PATTERN='std::fs|[^a-z_]fs::|File::(open|create|options)|OpenOptions|sync_all|sync_data|set_len|FileExt|read_at|write_at|fcntl|statvfs|statfs|tempfile|TryLockError|try_lock|flock|libc::(open|fsync|fdatasync|rename|unlink|mkdir|fallocate|ftruncate|pwrite|pread)|memmap2|Mmap|write_all_at|read_exact_at|[.]exists[(][)]|[.]is_dir[(][)]|BufReader'
 export PATTERN
 
 # The switches of MemIo, the ones that change its behavior (22 names).
@@ -93,7 +93,8 @@ RC=0
 
 # One awk program for each file. It finds the test regions, prints the hits
 # and the call sites of the switches. A test region is the item after a
-# #[cfg(test)] line (a "mod name {" block, or a single line item).
+# #[cfg(test)] or #[cfg(all(test, ...))] line (a "mod name {" block, or a
+# single line item). cfg(any(test, ...)) and cfg(not(test)) are not test-only.
 read -r -d '' AWKPROG <<'AWK_END'
 function strip(s) {
   sub(/[ \t]\/\/.*$/, "", s)
@@ -128,7 +129,7 @@ END {
     cmt = (line ~ /^[ \t]*\/\//)
     s = strip(line)
     if (!cmt && s ~ /^[ \t]*#\[/) {
-      if (s ~ /#\[cfg\(test\)\]/ && !intest) armed = 1
+      if (s ~ /#\[cfg\((all\()?test[,)]/ && !intest) armed = 1
       if (s ~ /#\[([a-z_]+::)*test(\(.*\))?\]/) lasttest = i
     } else if (!cmt && armed && s !~ /^[ \t]*$/) {
       armed = 0; intest = 1; tstart = depth; sawopen = 0
@@ -278,10 +279,25 @@ for name in $(printf '%s\n' $SWITCHES | sort); do
 done
 
 # D8 cross-check: each name must be found in crates/*/src. The first hit in
-# sorted order is printed.
+# sorted order is printed. A hit in a comment does not count, and a name that
+# starts or ends with a letter, digit or _ must not touch another such
+# character (so FORMAT does not match FORMAT_VERSION).
+CODE_HIT='{
+  t = $0; sub(/^[^:]*:[^:]*:/, "", t)
+  if (t ~ /^[ \t]*\/\//) next
+  sub(/[ \t]\/\/.*$/, "", t)
+  n = ENVIRON["D8_NAME"]; len = length(n); st = 1
+  while ((p = index(substr(t, st), n)) > 0) {
+    at = st + p - 1
+    b = (at > 1) ? substr(t, at - 1, 1) : ""
+    a = substr(t, at + len, 1)
+    if (!(b ~ /[A-Za-z0-9_]/ && n ~ /^[A-Za-z0-9_]/) && !(a ~ /[A-Za-z0-9_]/ && n ~ /[A-Za-z0-9_]$/)) { print; next }
+    st = at + 1
+  }
+}'
 for name in "${D8_NAMES[@]}"; do
   hit=$(grep -rnF --include='*.rs' -- "$name" crates/*/src 2> /dev/null \
-    | sort -t: -k1,1 -k2,2n | sed -n 1p | cut -d: -f1,2)
+    | sort -t: -k1,1 -k2,2n | D8_NAME="$name" awk "$CODE_HIT" | sed -n 1p | cut -d: -f1,2)
   if [ -n "$hit" ]; then
     printf 'check\t%s\tfound\t%s\n' "$name" "$hit"
   else
