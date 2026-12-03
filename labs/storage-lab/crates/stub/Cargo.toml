@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+fastcdc = "3.2"
 lab-facade = { path = "../facade" }
 
 [dev-dependencies]

@@ -304,9 +304,10 @@ pub trait Session: Send + Sync {
     /// dropped, and its ticket then gives NotFound.
     ///
     /// These objects survive the GC: each object of the live set; each
-    /// object that was put (a dedup hit too) or read after `gc_begin`; and
-    /// each object of a `put`, `get` or `write_stream` that was running at
-    /// `gc_begin` (the call may wait for them). All other objects can go.
+    /// object that was put (a dedup hit too) or read through this session
+    /// after `gc_begin`, by an open reader too; and each object of a `put`,
+    /// `get` or `write_stream` of this session that was running at
+    /// `gc_begin` (the call may wait for them). All other objects go.
     /// So the live set must hold the objects that the caller put earlier and
     /// has not committed yet.
     fn gc_begin(&self) -> Result<GcTicket>;

@@ -5,21 +5,28 @@
 //! An object is one blob `o/<id>`. The head, the epoch and the covered log
 //! position are one value of the ref `head`. The log is the log space.
 //!
+//! A GC deletes blobs. It copies nothing.
+//!
 //! The epoch check of a changing call reads the ref before the change. It
 //! finds an older session in a test, but it cannot stop a call that passed
 //! the check just before a new session opened. Only `commit` is safe there,
 //! because it swaps the same ref.
 
+mod gc;
 mod head;
 
+use fastcdc::v2020;
+use gc::Gc;
 use head::HeadValue;
 use lab_facade::{
     BlobSpace, Candidate, ChunkParams, ChunkRef, CrashModel, Epoch, ErrorKind, Exec, GcReport,
     GcTicket, HeadRecord, Info, LogSpace, Lsn, ObjId, ObjReader, OpSet, OpenMode, Page, PutCond,
     RefSpace, Result, Session, Source, Space, StoreError, StreamRef, Verdict, Version, World,
+    stream,
 };
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, Weak};
 
 /// The bugs that a test can switch on. Each one must make a property fail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,8 +60,27 @@ fn err<T>(kind: ErrorKind, op: &'static str) -> Result<T> {
     Err(StoreError::new(kind, op))
 }
 
+/// The blobs of the objects.
+const OBJECTS: &str = "o/";
+
 fn blob_name(id: &ObjId) -> String {
-    format!("o/{id}")
+    format!("{OBJECTS}{id}")
+}
+
+/// The id in a blob name.
+fn name_id(name: &str) -> Option<ObjId> {
+    let hex = name.strip_prefix(OBJECTS)?.as_bytes();
+    let (pairs, []) = hex.as_chunks::<2>() else {
+        return None;
+    };
+    let mut id = [0; 33];
+    if pairs.len() != id.len() {
+        return None;
+    }
+    for (b, p) in id.iter_mut().zip(pairs) {
+        *b = u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok()?;
+    }
+    Some(ObjId(id))
 }
 
 impl Candidate for Stub {
@@ -72,6 +98,9 @@ impl Candidate for Stub {
             mode,
             epoch: Epoch(0),
             log_next: AtomicU64::new(0),
+            gc: Gc::default(),
+            streams: RwLock::new(()),
+            me: Weak::new(),
         };
         let covered = match mode {
             OpenMode::Reader => {
@@ -79,7 +108,11 @@ impl Candidate for Stub {
                 s.epoch = Epoch(seen.epoch);
                 seen.covered
             }
-            OpenMode::Writer => s.take_epoch()?,
+            OpenMode::Writer => {
+                let covered = s.take_epoch()?;
+                s.drop_live_sets()?;
+                covered
+            }
         };
         let mut next = covered;
         s.log().read(Lsn(covered), &mut |l, _| {
@@ -87,7 +120,10 @@ impl Candidate for Stub {
             Ok(true)
         })?;
         s.log_next = AtomicU64::new(next);
-        Ok(Arc::new(s))
+        Ok(Arc::new_cyclic(|me| {
+            s.me = me.clone();
+            s
+        }))
     }
 }
 
@@ -98,6 +134,11 @@ struct StubSession {
     epoch: Epoch,
     /// The position after the last record that this session knows.
     log_next: AtomicU64,
+    gc: Gc,
+    /// A stream write holds this, and the start of a GC waits for it.
+    streams: RwLock<()>,
+    /// This session, for the readers.
+    me: Weak<StubSession>,
 }
 
 impl StubSession {
@@ -165,6 +206,27 @@ impl StubSession {
         }
     }
 
+    /// Removes the live sets of GCs that did not end.
+    fn drop_live_sets(&self) -> Result<()> {
+        loop {
+            let page = self.blobs().list(gc::PREFIX, None, MAX_ITEMS)?;
+            let names: Vec<&str> = page.items.iter().map(|(n, _)| n.as_str()).collect();
+            if names.is_empty() {
+                return Ok(());
+            }
+            self.blobs().delete(&names)?;
+        }
+    }
+
+    /// Removes the blobs of a live set that is not needed. What stays goes
+    /// at the next open.
+    fn drop_parts(&self, parts: &[Arc<gc::LivePart>]) {
+        for names in parts.chunks(MAX_ITEMS) {
+            let names: Vec<&str> = names.iter().map(|p| p.name.as_str()).collect();
+            let _ = self.blobs().delete(&names);
+        }
+    }
+
     /// The host path is the only one.
     fn host(&self, via: Exec, op: &'static str) -> Result<()> {
         match via {
@@ -217,6 +279,7 @@ impl Session for StubSession {
         }
         self.may_change("stub.put")?;
         out.extend(items.iter().map(|d| ObjId::of(d)));
+        let _pin = self.gc.pin(out);
         for (data, id) in items.iter().zip(out.iter()) {
             match self.blobs().put(&blob_name(id), data, PutCond::IfAbsent) {
                 Ok(_) => {}
@@ -236,6 +299,7 @@ impl Session for StubSession {
         self.count("call.get");
         self.check_batch(ids.len(), "stub.get")?;
         self.host(via, "stub.get")?;
+        let _pin = self.gc.pin(ids);
         let mut buf = vec![0; MAX_OBJECT + 1];
         for (i, id) in ids.iter().enumerate() {
             match self.read(id, &mut buf)? {
@@ -258,42 +322,81 @@ impl Session for StubSession {
         Ok(())
     }
 
-    fn verify(&self, _ids: &[ObjId], _via: Exec, _out: &mut Vec<Verdict>) -> Result<()> {
-        err(ErrorKind::Unsupported, "stub.verify")
+    fn verify(&self, ids: &[ObjId], via: Exec, out: &mut Vec<Verdict>) -> Result<()> {
+        self.count("call.verify");
+        out.clear();
+        self.check_batch(ids.len(), "stub.verify")?;
+        self.host(via, "stub.verify")?;
+        let mut buf = vec![0; MAX_OBJECT + 1];
+        for id in ids {
+            out.push(match self.read(id, &mut buf)? {
+                Some(n) if ObjId::of(&buf[..n]) == *id => Verdict::Good,
+                Some(_) => Verdict::Bad,
+                None => Verdict::Missing,
+            });
+        }
+        Ok(())
     }
 
-    fn chunk(
-        &self,
-        _data: &[u8],
-        _p: ChunkParams,
-        _via: Exec,
-        _out: &mut Vec<ChunkRef>,
-    ) -> Result<()> {
-        err(ErrorKind::Unsupported, "stub.chunk")
+    fn chunk(&self, data: &[u8], p: ChunkParams, via: Exec, out: &mut Vec<ChunkRef>) -> Result<()> {
+        self.count("call.chunk");
+        out.clear();
+        self.host(via, "stub.chunk")?;
+        // The cutter panics on sizes out of its limits.
+        if !(v2020::MINIMUM_MIN..=v2020::MINIMUM_MAX).contains(&p.min)
+            || !(v2020::AVERAGE_MIN..=v2020::AVERAGE_MAX).contains(&p.avg)
+            || !(v2020::MAXIMUM_MIN..=v2020::MAXIMUM_MAX).contains(&p.max)
+            || p.min > p.avg
+            || p.avg > p.max
+        {
+            return err(ErrorKind::Unsupported, "stub.chunk");
+        }
+        for c in v2020::FastCDC::new(data, p.min, p.avg, p.max) {
+            out.push(ChunkRef {
+                off: c.offset as u64,
+                len: c.length as u32,
+                id: ObjId::of(&data[c.offset..c.offset + c.length]),
+            });
+        }
+        Ok(())
     }
 
-    fn scan(&self, _after: Option<&[u8]>, _limit: usize) -> Result<Page<ObjId>> {
-        err(ErrorKind::Unsupported, "stub.scan")
+    fn scan(&self, after: Option<&[u8]>, limit: usize) -> Result<Page<ObjId>> {
+        self.count("call.scan");
+        let page = self.blobs().list(OBJECTS, after, limit)?;
+        Ok(Page {
+            items: page.items.iter().filter_map(|(n, _)| name_id(n)).collect(),
+            next: page.next,
+        })
     }
 
-    fn open_reader(&self, _id: &ObjId) -> Result<Option<Box<dyn ObjReader>>> {
-        err(ErrorKind::Unsupported, "stub.open_reader")
+    fn open_reader(&self, id: &ObjId) -> Result<Option<Box<dyn ObjReader>>> {
+        self.count("call.open_reader");
+        let _pin = self.gc.pin(&[*id]);
+        let Some((len, _)) = self.blobs().head(&blob_name(id))? else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(StubReader {
+            session: self.me.upgrade().expect("the caller holds the session"),
+            id: *id,
+            len,
+        })))
     }
 
-    fn write_stream(&self, _src: &mut dyn Source) -> Result<StreamRef> {
-        err(ErrorKind::Unsupported, "stub.write_stream")
+    fn write_stream(&self, src: &mut dyn Source) -> Result<StreamRef> {
+        self.count("call.write_stream");
+        let _running = self.streams.read().unwrap();
+        stream::write_stream(self, src)
     }
 
-    fn read_stream(&self, _s: &StreamRef, _off: u64, _buf: &mut [u8]) -> Result<usize> {
-        err(ErrorKind::Unsupported, "stub.read_stream")
+    fn read_stream(&self, s: &StreamRef, off: u64, buf: &mut [u8]) -> Result<usize> {
+        self.count("call.read_stream");
+        stream::read_stream(self, s, off, buf)
     }
 
-    fn stream_objects(
-        &self,
-        _s: &StreamRef,
-        _f: &mut dyn FnMut(&ObjId) -> Result<()>,
-    ) -> Result<()> {
-        err(ErrorKind::Unsupported, "stub.stream_objects")
+    fn stream_objects(&self, s: &StreamRef, f: &mut dyn FnMut(&ObjId) -> Result<()>) -> Result<()> {
+        self.count("call.stream_objects");
+        stream::stream_objects(self, s, f)
     }
 
     fn barrier(&self) -> Result<()> {
@@ -361,19 +464,102 @@ impl Session for StubSession {
     }
 
     fn gc_begin(&self) -> Result<GcTicket> {
-        err(ErrorKind::Unsupported, "stub.gc_begin")
+        self.count("call.gc_begin");
+        self.may_change("stub.gc_begin")?;
+        let (ticket, old) = {
+            let _no_stream = self.streams.write().unwrap();
+            self.gc.begin()
+        };
+        self.drop_parts(&old);
+        Ok(ticket)
     }
 
-    fn gc_feed(&self, _t: GcTicket, _sorted_live: &[ObjId]) -> Result<()> {
-        err(ErrorKind::Unsupported, "stub.gc_feed")
+    fn gc_feed(&self, t: GcTicket, sorted_live: &[ObjId]) -> Result<()> {
+        self.count("call.gc_feed");
+        self.check_batch(sorted_live.len(), "stub.gc_feed")?;
+        self.may_change("stub.gc_feed")?;
+        let dir = format!("{}{}/{}", gc::PREFIX, self.epoch.0, t.0);
+        self.gc.feed(self.blobs(), &dir, t, sorted_live)
     }
 
-    fn gc_finish(&self, _t: GcTicket, _via: Exec) -> Result<GcReport> {
-        err(ErrorKind::Unsupported, "stub.gc_finish")
+    fn gc_finish(&self, t: GcTicket, via: Exec) -> Result<GcReport> {
+        const OP: &str = "stub.gc_finish";
+        self.count("call.gc_finish");
+        self.may_change(OP)?;
+        self.host(via, OP)?;
+        let mut live = self.gc.live(t)?;
+        // A removal is durable at once. So the head that the live set was
+        // made from must be durable first, or a crash brings an older head
+        // back.
+        self.blobs().sync()?;
+        self.refs().sync()?;
+        let mut report = GcReport::default();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            self.may_change(OP)?;
+            let page = self.blobs().list(OBJECTS, after.as_deref(), MAX_ITEMS)?;
+            let mut sizes = HashMap::new();
+            let mut dead = Vec::new();
+            for (name, len) in &page.items {
+                let Some(id) = name_id(name) else { continue };
+                if !live.has(self.blobs(), &id)? {
+                    sizes.insert(id, *len);
+                    dead.push(id);
+                }
+            }
+            let dead = self.gc.take(t, dead)?;
+            if !dead.is_empty() {
+                let names: Vec<String> = dead.iter().map(blob_name).collect();
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                let gone = self.blobs().delete(&names);
+                self.gc.left(&dead);
+                gone?;
+            }
+            report.removed_objects += dead.len() as u64;
+            report.removed_bytes += dead.iter().map(|id| sizes[id]).sum::<u64>();
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        self.gc.end(t)?;
+        self.drop_parts(&live.parts);
+        Ok(report)
     }
 
     fn close(&self) -> Result<()> {
         self.count("call.close");
         Ok(())
+    }
+}
+
+/// Reads the whole object each time (64 KiB at the most), so it can check it.
+struct StubReader {
+    session: Arc<StubSession>,
+    id: ObjId,
+    len: u64,
+}
+
+impl ObjReader for StubReader {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> Result<()> {
+        const OP: &str = "stub.reader.read_at";
+        let end = off.checked_add(buf.len() as u64);
+        if end.is_none_or(|e| e > self.len) {
+            return err(ErrorKind::Io, OP);
+        }
+        let _pin = self.session.gc.pin(&[self.id]);
+        let mut whole = vec![0; MAX_OBJECT + 1];
+        match self.session.read(&self.id, &mut whole)? {
+            None => err(ErrorKind::NotFound, OP),
+            Some(n) if n as u64 == self.len && ObjId::of(&whole[..n]) == self.id => {
+                buf.copy_from_slice(&whole[off as usize..][..buf.len()]);
+                Ok(())
+            }
+            Some(_) => err(ErrorKind::Corrupt, OP),
+        }
     }
 }
