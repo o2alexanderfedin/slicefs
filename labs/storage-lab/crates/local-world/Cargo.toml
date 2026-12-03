@@ -1,0 +1,15 @@
+[package]
+name = "lab-local-world"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+blake3 = "1"
+lab-facade = { path = "../facade" }
+libc = "0.2"
+
+[dev-dependencies]
+lab-conformance = { path = "../conformance" }
+lab-stub = { path = "../stub" }
+tempfile = "3"
