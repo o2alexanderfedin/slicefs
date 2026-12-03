@@ -1124,6 +1124,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lab-proto-a"
+version = "0.0.0"
+dependencies = [
+ "blake3",
+ "fastcdc",
+ "lab-conformance",
+ "lab-devices",
+ "lab-facade",
+ "lab-world",
+ "zstd",
+]
+
+[[package]]
 name = "lab-s3-world"
 version = "0.0.0"
 dependencies = [
