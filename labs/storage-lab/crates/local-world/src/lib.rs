@@ -45,6 +45,7 @@
 //! [`World::faults`] is `None`, as the facade says for real storage; the
 //! conformance suite takes a world with `Some` for a fault world.
 
+mod backend;
 mod blobs;
 mod disk;
 mod files;
@@ -56,6 +57,7 @@ mod tests;
 mod uploads;
 mod values;
 
+pub use backend::local_backend;
 pub use disk::FS_SYNCS;
 
 use disk::{Cx, Disk, io_err, make_dir};

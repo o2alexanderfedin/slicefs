@@ -6,10 +6,11 @@ publish = false
 
 [dependencies]
 blake3 = "1"
+lab-bench = { path = "../bench" }
 lab-facade = { path = "../facade" }
+lab-stub = { path = "../stub" }
 libc = "0.2"
 
 [dev-dependencies]
 lab-conformance = { path = "../conformance" }
-lab-stub = { path = "../stub" }
 tempfile = "3"
