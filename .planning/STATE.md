@@ -1,21 +1,16 @@
 ---
 gsd_state_version: "1.0"
-milestone: v2.4
-milestone_name: Commits and refs
-status: Awaiting next milestone
-stopped_at: Phase 36 complete — all phases complete
-last_updated: "2026-12-02T09:51:44.764Z"
+milestone: v2.5
+milestone_name: Storage backends
+status: planning
+last_updated: "2026-12-03T00:40:00.000Z"
 last_activity: 2026-12-02
-last_activity_desc: Milestone v2.4 completed and archived
-state_head: 5d93807ff3aff2938f68c8002f249f40df582e47
 progress:
-  total_phases: 6
-  completed_phases: 6
-  total_plans: 47
-  completed_plans: 47
-  percent: 100
-current_phase: 36
-current_phase_name: Rehash, crash tests and docs
+  total_phases: 8
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
 ---
 
 # Project State
@@ -25,18 +20,22 @@ current_phase_name: Rehash, crash tests and docs
 See: .planning/PROJECT.md (updated 2026-12-02)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Planning the next milestone (v2.4 Commits and refs is archived; the owner chooses the next scope)
+**Current focus:** Phase 37, Baseline and pre-registration (milestone v2.5 Storage backends)
 
 ## Current Position
 
-Phase: Milestone v2.4 complete
+Phase: 37 of 44 (Baseline and pre-registration)
 Plan: —
-Status: Awaiting next milestone
-Last activity: 2026-12-02 — Milestone v2.4 completed and archived
+Status: Not started (roadmap created, ready to plan)
+Last activity: 2026-12-02 — Milestone v2.5 roadmap created (8 phases, 33 of 33 requirements mapped)
+
+Progress: [..........] 0% (0 of 8 phases)
+
 
 ## Performance Metrics
 
 **Velocity:**
+- Plans completed in v2.5: 0
 - Plans completed in v2.4: 47 (per-plan rows below)
 - Plans completed in v2.3: 34 (per-plan rows are in the v2.3 archive)
 - Plans completed in v2.2: 69 (per-plan rows are in the v2.2 archive)
@@ -137,6 +136,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 35]: 35-07: GcChangedDuringVerify text is now 'the GC state changed before the write of the ref to target <hash>' (true for put_ref and put_ref_fresh)
 - [Phase 35]: 35-08: each flock holder unlocks before it closes the handle (header::Flock); a child process that another thread spawns keeps a copy of the handle until its exec ends, and a close alone left the lock to it (the ctl_spool_tests flake)
 - [Phase 35]: 35-08: the GC matrix keeps the 10 s per-command bound; commands take 0.2 to 0.8 s on an idle host
+- v2.5 (owner decisions at definition, in .planning/REQUIREMENTS.md): the write log stays a local journal on each host (D1/D2); the S3 backend is a reference implementation on `aws-sdk-s3` in an optional crate, tested against an S3 emulator (D4); draft score weights bench 35%, crash 20%, NVMe 2.0 fit 20%, backend fit 15%, code impact 10%, frozen in Phase 37 (D7); the lab is `labs/storage-lab/` and winning traits are rewritten in the product (D12); NVMe 2.0 backend code is postponed. Track: 37 baseline and rule, 38 lab and suite, 39 three prototypes, 40 score and ADR, 41 chunk store onto the traits, 42 log, head, FORMAT and lock, 43 S3 backend (after 41, may run beside 42), 44 cleanup and docs.
 
 ### Pending Todos
 
@@ -157,6 +157,9 @@ None.
 - v2.4 Phase 31: the write log has no root identity today (fixed in Phase 34); until then a crash on one root must not be followed by a mount of another.
 - v2.4 Phase 32: the GC race protocol for a ref made from a raw hash (GC-02) is the only open design choice; a spike decides it. The registry checkpoint is O(refs) per commit; REG-06 and GC-03 measure the breakpoint (soft limit about 10,000 refs).
 - v2.4 Phases 31-34: `snapshot` is removed in Phase 31 and tags cannot be mounted before Phase 34, so there is no way to mount a past state in between. No store is in use (no backward compatibility).
+- v2.5 Phase 37: the pre-registration must be committed before the first measurement; a later change is a dated amendment. D3, D5, D6 and D8-D11 are still open and are settled there.
+- v2.5 Phase 40: the NVMe 2.0 spec facts (KV, Computational Programs, Subsystem Local Memory) came from a lossy text decode of the ratified PDFs; re-check them against the ratified texts before the ADR (DEC-02).
+- v2.5 Phase 43: S3-02 needs the conformance suite on the product traits, but the suite is born in the excluded lab and no requirement names the port; the ADR decides how and Phase 43 plans it.
 
 ### Roadmap Evolution
 
@@ -164,6 +167,7 @@ None.
 - Phase 21.2 inserted after Phase 21.1: Thread-safety verification and CI gates (user asked for formal verification and static analysis on every build) (URGENT)
 - v2.3 roadmap: #215 is split into two phases (25 format and layout; 26 maps in the paths, GC, crash replay and the benchmark) instead of three, so the milestone has 6 phases and the benchmark (PMAP-07) is not a single-requirement phase
 - v2.4 roadmap: the research build order had seven steps; `root commit` (ROOT-06 only) is folded into the `ctl/` spool phase, so the milestone has six phases (31-36). MNT-02 (per-root flock) and PIN-02 (expiry) sit in Phase 33, where `root list`, `root delete` and `pin add --ttl` need them; REG-04 (selectors) sits there too; REG-06 (10,000-ref registry measurement) sits in Phase 32 with GC-03
+- v2.5 roadmap: the research suggested 7 phases; the owner added a reference S3 backend, which is its own phase (43) after the traits exist in the product. 8 phases (37-44) is above the standard band of 4-6: the milestone has three decision gates (37 freeze, 39 equal-effort prototypes, 40 ADR) and two high-risk integration steps (41, 42) that fold badly into neighbors. If fewer phases are wanted, the folds are 37+38 and 41+42. INT-04 (log-side fault mock) is mapped to Phase 42, where the log moves. QUAL-01 and QUAL-03 hold at each merge and are mapped to Phase 44.
 
 ## Deferred Items
 
@@ -198,11 +202,11 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-01T20:46:13.221Z
-Stopped at: Phase 36 complete — all phases complete
+Last session: 2026-12-03T00:40:00.000Z
+Stopped at: Roadmap for v2.5 written; Phase 37 not planned yet
 Resume file: None
 
 ## Operator Next Steps
 
 
-- Start the next milestone with /gsd-new-milestone
+- Plan Phase 37 with /gsd-plan-phase 37 (or /gsd-discuss-phase 37 first)

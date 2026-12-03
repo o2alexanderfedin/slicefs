@@ -21,9 +21,21 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - Workspace line coverage 95.45% (CI floor 95.00%).
 - User docs: `docs/user/roots.md`, `limits.md`, `scrub.md`, `upgrade.md`; design: `docs/design/registry.md`, `store-format.md`, `write-log.md`.
 
+## Current Milestone: v2.5 Storage backends
+
+**Goal:** Choose, by a measured comparison of 3 prototypes, one set of traits and data types that lets SliceFS run on more than one kind of storage, then move SliceFS onto it with the local file-system backend.
+
+**Target features:**
+- Research of storage abstractions in other systems and of the target backends: local FS, S3 / object store, and an in-memory fault mock. The NVMe 2.0 backend code is postponed to a later milestone (owner, 2026-12-02), but NVMe 2.0 must shape the designs now and is scored: with computational storage SliceFS can run its own store logic (keys, index, packing, GC, verify) on the device, so the stock KV command set limits are information, not constraints; the trait must be implementable device-side.
+- Three different prototype designs of the abstraction. Each covers chunk and pack data, the root log / write log, and temp and control files, and each runs on all three backends.
+- A scored comparison by bench numbers, backend fit, crash semantics, code impact and NVMe 2.0 fit (could the store run device-side as a computational program; shown with a mock), and a written decision (ADR).
+- SliceFS moved onto the chosen abstraction with the local FS backend: same tests green, no bench loss, coverage at or above 95%.
+
+**Key context:** The live seam today is `PackIo` (chunk-store); the write log, segments, gc-tmp, extsort, mount lock and `ctl/` spool use `std::fs` directly; `BlockStore`/`cas-local` is dead v1 code. Rules that stay: online GC, no whole file in RAM, FastCDC 4/8/32 KiB, BLAKE3-256, the 1 TiB EFBIG cap, no store backward compatibility.
+
 ## Next Milestone Goals
 
-- Not chosen yet (owner decides). Open from v2.4: the control channel (#87) and several mounts of one store (#92); the tech-debt items in `.planning/milestones/v2.4-MILESTONE-AUDIT.md` (fixed after the audit in PR #288: the index read error in the raw-hash verify, the shared leaf quota of the temp-space estimate, the raw-hash verify bench; in PR #289: `root log` during an online GC, the `root list` peak; the Phase 32 WR-03 remainder is still open); the #170 check on a slow Linux disk. Decided in PR #289: a failed final commit makes the mount exit 1; only the mount daemon prints the `[pack] sync` lines.
+- After v2.5. Open from v2.4: the control channel (#87) and several mounts of one store (#92); the tech-debt items in `.planning/milestones/v2.4-MILESTONE-AUDIT.md` (fixed after the audit in PR #288: the index read error in the raw-hash verify, the shared leaf quota of the temp-space estimate, the raw-hash verify bench; in PR #289: `root log` during an online GC, the `root list` peak; the Phase 32 WR-03 remainder is still open); the #170 check on a slow Linux disk. Decided in PR #289: a failed final commit makes the mount exit 1; only the mount daemon prints the `[pack] sync` lines.
 - Carried forward: release publishing (#178, #179-#195), refcount removal (#165), the store migration script (#155, deferred until users need it), the v2.2 audit warnings G1-G3, the Phase 19-21.2 deferred items (see STATE.md), idle-merge control (#141), index layout (#110), GC tuning (#121), adaptive control (#152).
 
 <details>
@@ -105,6 +117,8 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 
 ### Active
 
+- [ ] Storage abstraction chosen from 3 measured prototypes (local FS, S3, memory mock) — v2.5
+- [ ] SliceFS runs on the chosen abstraction with the local FS backend, no test or bench loss — v2.5
 - [ ] Migration path between store formats (#155) — deferred until users need it
 
 ### Out of Scope
@@ -114,6 +128,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 - Network protocol design — depends on distributed topology decisions
 - GUI or management UI — CLI-first
 - Windows support — winfsp-rs GPL-3 license issue, deferred
+- NVMe 2.0 KV / computational-storage backend code and its simulator — postponed by the owner (2026-12-02); the simulators (NVMeVirt, FEMU) need a kernel module or a VM, which OrbStack Docker cannot host. The v2.5 design still models its semantics.
 - Segment-level compression (Option C) — not needed: zstd per stored object covers it
 
 ## Context
@@ -139,7 +154,7 @@ High-ratio data deduplication that works transparently as a real, daily-driver f
 | Rust as implementation language | Memory safety, perf, fuser crate ecosystem | ✓ Good |
 | FUSE-T + fuser for filesystem frontend | Cross-platform FUSE support, kext-free on macOS | ✓ Good, with a vendored patched fuser; FSKit is the only macOS backend |
 | Pluggable hash functions | Future flexibility, no premature lock-in | ✓ Good; SHA-256 is a second production hash and `rehash` converts a store (v2.2) |
-| Pluggable storage backend | Enables future distributed backends without core changes | — Pending |
+| Pluggable storage backend | Enables future distributed backends without core changes | — Pending; v2.5 chooses the abstraction from 3 prototypes |
 | Block-level CAS deduplication | Proven approach, works across file types and workloads | ✓ Good; content-defined chunks (FastCDC) with full BLAKE3-256 IDs |
 | Defer distributed/decentralized to future milestone | Focus on solid local foundation first | — Pending |
 | Custom sorted-run chunk index, not fjall (v2.1) | 1.37 vs 2.12 B/object, 9 ms vs 0.65 s open at 10M; fjall refuses a second-process open | ✓ Good |
@@ -185,4 +200,4 @@ This document evolves at phase transitions and milestone boundaries.
 
 ---
 
-*Last updated: 2026-12-02 after the v2.4 milestone*
+*Last updated: 2026-12-02 at the start of milestone v2.5*
