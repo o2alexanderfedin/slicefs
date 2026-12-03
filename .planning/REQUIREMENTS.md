@@ -16,8 +16,8 @@
 
 ### Baseline and pre-registration (BASE)
 
-- [ ] **BASE-01**: The baseline of the unmodified code is recorded before any prototype code: `chunk-bench`, `index-bench`, the Boost mount run, `crash_load`, test wall times and coverage, cold and warm cache, with an A/A noise floor and the host state.
-- [ ] **BASE-02**: An inventory lists every storage call site outside `PackIo` (each `std::fs` use, by file) and every `MemIo` fault switch with the tests that use it.
+- [x] **BASE-01**: The baseline of the unmodified code is recorded before any prototype code: `chunk-bench`, `index-bench`, the Boost mount run, `crash_load`, test wall times and coverage, cold and warm cache, with an A/A noise floor and the host state.
+- [x] **BASE-02**: An inventory lists every storage call site outside `PackIo` (each `std::fs` use, by file) and every `MemIo` fault switch with the tests that use it.
 - [ ] **BASE-03**: A pre-registration document is frozen before the first prototype measurement (the baseline may run first; the noise rule is written as a procedure that uses its A/A floor): criteria, weights, hard gates, workloads, run counts, noise rule, tie-break, and the remaining owner decisions (D3, D5, D6, D8-D11). A later change is a dated amendment.
 
 ### Lab, mocks and conformance (LAB)
@@ -91,8 +91,8 @@
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| BASE-01 | Phase 37 | Pending |
-| BASE-02 | Phase 37 | Pending |
+| BASE-01 | Phase 37 | Complete |
+| BASE-02 | Phase 37 | Complete |
 | BASE-03 | Phase 37 | Pending |
 | LAB-01 | Phase 38 | Pending |
 | LAB-02 | Phase 38 | Pending |

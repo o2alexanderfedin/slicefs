@@ -2,14 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v2.5
 milestone_name: Storage backends
-status: planning
-last_updated: "2026-12-03T00:40:00.000Z"
+current_phase: 37
+current_phase_name: Baseline and pre-registration
+status: executing
+stopped_at: Completed 37-06-PLAN.md
+last_updated: "2026-12-03T07:09:10.031Z"
 last_activity: 2026-12-02
+last_activity_desc: Phase 37 execution started
+state_head: 7c7b58482d5a1fda490cc2c80e5261f026f94ee6
 progress:
   total_phases: 8
   completed_phases: 0
-  total_plans: 0
-  completed_plans: 0
+  total_plans: 10
+  completed_plans: 7
   percent: 0
 ---
 
@@ -20,16 +25,16 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-02)
 
 **Core value:** High-ratio data deduplication that works transparently as a real, daily-driver POSIX filesystem
-**Current focus:** Phase 37, Baseline and pre-registration (milestone v2.5 Storage backends)
+**Current focus:** Phase 37 — Baseline and pre-registration
 
 ## Current Position
 
-Phase: 37 of 44 (Baseline and pre-registration)
-Plan: —
-Status: Not started (roadmap created, ready to plan)
-Last activity: 2026-12-02 — Milestone v2.5 roadmap created (8 phases, 33 of 33 requirements mapped)
+Phase: 37 (Baseline and pre-registration) — EXECUTING
+Plan: 7 of 10 complete (37-06 and 37-07 done; next is 37-08)
+Status: Ready to execute
+Last activity: 2026-12-02 — Phase 37 execution started
 
-Progress: [..........] 0% (0 of 8 phases)
+Progress: [░░░░░░░░░░] 0% (0 of 8 phases)
 
 
 ## Performance Metrics
@@ -77,6 +82,13 @@ Progress: [..........] 0% (0 of 8 phases)
 | Phase 35 P06 | 42min | 3 tasks | 9 files |
 | Phase 35 P07 | 80min | 3 tasks | 10 files |
 | Phase 35 P08 | 70min | 4 tasks | 11 files |
+| Phase 37 P01 | 55 min | 2 tasks | 3 files |
+| Phase 37 P02 | 40 min | 2 tasks | 2 files |
+| Phase 37 P03 | 25min | 2 tasks | 6 files |
+| Phase 37 P04 | not measured | 2 tasks | 1 files |
+| Phase 37 P05 | 15 min | 2 tasks | 5 files |
+| Phase 37 P07 | 30min | 2 tasks | 1 files |
+| Phase 37 P06 | not measured | 3 tasks | 3 files |
 
 ## Accumulated Context
 
@@ -137,6 +149,20 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 35]: 35-08: each flock holder unlocks before it closes the handle (header::Flock); a child process that another thread spawns keeps a copy of the handle until its exec ends, and a close alone left the lock to it (the ctl_spool_tests flake)
 - [Phase 35]: 35-08: the GC matrix keeps the 10 s per-command bound; commands take 0.2 to 0.8 s on an idle host
 - v2.5 (owner decisions at definition, in .planning/REQUIREMENTS.md): the write log stays a local journal on each host (D1/D2); the S3 backend is a reference implementation on `aws-sdk-s3` in an optional crate, tested against an S3 emulator (D4); draft score weights bench 35%, crash 20%, NVMe 2.0 fit 20%, backend fit 15%, code impact 10%, frozen in Phase 37 (D7); the lab is `labs/storage-lab/` and winning traits are rewritten in the product (D12); NVMe 2.0 backend code is postponed. Track: 37 baseline and rule, 38 lab and suite, 39 three prototypes, 40 score and ADR, 41 chunk store onto the traits, 42 log, head, FORMAT and lock, 43 S3 backend (after 41, may run beside 42), 44 cleanup and docs.
+- [Phase 37]: 37-01: tolerance limit is the literal D11 rule (base, or 2 x N when N is larger); the max(base, 2N) variant is an owner item at the freeze
+- [Phase 37]: 37-01: census first_start uses all rows (warm-ups and failed attempts too); compare needs both cache classes complete
+- [Phase 37]: 37-02: test regions are found by brace depth after #[cfg(test)] for any item, not only mod blocks (wal/mod.rs has cfg(test) struct and impl)
+- [Phase 37]: 37-02: pack_io.rs hits are always class excluded-packio; hits that only look like storage keep the role not-storage and stay listed; MemIo name lists are closed (new or removed pub fn exits 1)
+- [Phase 37]: 37-03: the cache label of an index-bench step is not part of a metric name; the CSV header grows when a run has a new name
+- [Phase 37]: 37-03: sync metrics always print the same 13 names (0 when a call did not happen); only the bench command gets LD_PRELOAD
+- [Phase 37]: The 31 not-storage prod hits stay in the listing with a reason per file; no later phase moves them
+- [Phase 37]: PackIo-handle hits get their own table; the one direct call, lib.rs:1703, is D8 yes
+- [Phase 37]: The dry-run temp directory of rehash (rehash.rs:481) is D8 yes, in the class of rehash-tmp
+- [Phase 37]: The D8 map uses lines read in the code, not first-hit lines of the check records
+- [Phase 37]: Pattern gaps of storage-inventory.sh (60 prod hits, scrub.rs) are recorded in INVENTORY.md; the script is not edited
+- [Phase 37]: Baseline Boost workload is the full run (tar and tree, skip_tree=0): the full pilot took 242 s wall, under the 1200 s limit
+- [Phase 37]: 37-07: PREREG.md is a draft with open items for the freeze review in its Status section; BASE-03 stays open until the freeze (37-09)
+- [Phase 37]: 37-06: owner accepted the loaded host (answer: Accept loaded host); baseline runs use --accept-loaded, no re-runs, queue about 8.9 h; BASELINE.md records the loaded host
 
 ### Pending Todos
 
@@ -202,8 +228,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T00:40:00.000Z
-Stopped at: Roadmap for v2.5 written; Phase 37 not planned yet
+Last session: 2026-12-03T07:09:09.961Z
+Stopped at: Completed 37-06-PLAN.md
 Resume file: None
 
 ## Operator Next Steps

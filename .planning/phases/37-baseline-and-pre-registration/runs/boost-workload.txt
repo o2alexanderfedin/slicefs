@@ -1,0 +1,15 @@
+# The Boost workload of the Phase 37 baseline (plan 37-05).
+# The driver reads skip_tree= from this file (BOOST_WORKLOAD_FILE).
+version=1_85_0
+skip_tree=0
+pilot_full_wall_s=242
+pilot_tar_only_wall_s=not_run
+rule=full when the full pilot takes at most 1200 s, else tar only
+boost_tar_sha256=fda716c965911f8609aa52764c940469020e30ceeb79311ddf65f8c69d67ff71
+# Notes on the pilot:
+# - The pilot ran with the sync counter on (BOOST_SYNC_SHIM=1) and the release build of slicefs-cli from the checkout; the build was cached.
+# - The wall time is the whole boost-docker.sh run: the 45 s wait before the first mount, the build check, and the Boost steps.
+# - The Boost steps alone took about 190 s (tar-to 20 s, tree-to 62 s, tree-from 56 s).
+# - The host was loaded by other containers: load average about 31 before the run and about 33 after it (the VM view, from /proc/loadavg).
+# - The baseline needs 16 Boost runs (warm-up, 10 warm, 5 cold). At this time the full run takes about 65 min in all, so the tar-only fall-back is not needed.
+# - The tar-only pilot was not run, because the rule picks the full run.

@@ -1,0 +1,19 @@
+2026-12-03T07:10:55Z cell chunk-macos: warm-up, 10 warm, 5 cold
+2026-12-03T07:10:55Z build macos (for chunk-macos)
+2026-12-03T07:11:22Z run chunk-macos warmup seq=0 attempt=1 status=loaded rc=0
+2026-12-03T07:11:37Z run chunk-macos warm seq=1 attempt=1 status=loaded rc=0
+2026-12-03T07:11:51Z run chunk-macos warm seq=2 attempt=1 status=loaded rc=0
+2026-12-03T07:12:05Z run chunk-macos warm seq=3 attempt=1 status=loaded rc=0
+2026-12-03T07:12:20Z run chunk-macos warm seq=4 attempt=1 status=loaded rc=0
+2026-12-03T07:12:34Z run chunk-macos warm seq=5 attempt=1 status=loaded rc=0
+2026-12-03T07:12:48Z run chunk-macos warm seq=6 attempt=1 status=loaded rc=0
+2026-12-03T07:13:03Z run chunk-macos warm seq=7 attempt=1 status=loaded rc=0
+2026-12-03T07:13:17Z run chunk-macos warm seq=8 attempt=1 status=loaded rc=0
+2026-12-03T07:13:31Z run chunk-macos warm seq=9 attempt=1 status=loaded rc=0
+2026-12-03T07:13:45Z run chunk-macos warm seq=10 attempt=1 status=loaded rc=0
+2026-12-03T07:15:34Z run chunk-macos cold seq=1 attempt=1 status=loaded rc=0
+2026-12-03T07:17:22Z run chunk-macos cold seq=2 attempt=1 status=loaded rc=0
+2026-12-03T07:19:19Z run chunk-macos cold seq=3 attempt=1 status=loaded rc=0
+2026-12-03T07:21:04Z run chunk-macos cold seq=4 attempt=1 status=loaded rc=0
+2026-12-03T07:22:55Z run chunk-macos cold seq=5 attempt=1 status=loaded rc=0
+2026-12-03T07:22:55Z done

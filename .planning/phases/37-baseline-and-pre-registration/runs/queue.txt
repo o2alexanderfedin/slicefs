@@ -1,0 +1,16 @@
+cell=chunk-macos build_s=3 warmup_s=22 warm_s=9 cold_s=22 est_s=220
+cell=chunk-linux build_s=51 warmup_s=10 warm_s=4 cold_s=7 est_s=88
+cell=index1m-macos build_s=0 warmup_s=39 warm_s=39 cold_s=53 est_s=699
+cell=index1m-linux build_s=0 warmup_s=33 warm_s=18 cold_s=36 est_s=391
+cell=index10m-macos build_s=0 warmup_s=196 warm_s=12 cold_s=163 est_s=1131
+cell=index10m-linux build_s=0 warmup_s=72 warm_s=12 cold_s=71 est_s=551
+cell=tests-macos build_s=55 warmup_s=539 warm_s=520 cold_s=535 est_s=8409
+cell=tests-linux build_s=40 warmup_s=245 warm_s=273 cold_s=294 est_s=4449
+cell=coverage-linux build_s=0 warmup_s=302 warm_s=302 cold_s=301 est_s=4823
+cell=crash-linux build_s=0 warmup_s=547 warm_s=538 cold_s=540 est_s=8623
+cell=boost-linux build_s=0 warmup_s=167 warm_s=166 cold_s=171 est_s=2684
+note=coverage-linux warm_s uses the successful warm-up time: all 3 warm attempts failed (product test lock_tail_tests::put_and_read_pass_a_held_keep_cap_wait) and stopped after about 43 s, so their wall time does not show a full run
+note=build_s is the build step before the first warm-up of a cell; 0 means the cell uses the build of an earlier cell or has none
+note=est_s = warmup_s + 10 x warm_s + 5 x cold_s (the D11 counts); build_s is not in est_s
+note=re-runs of loaded runs add time; the estimate has none
+total_hours=8.9

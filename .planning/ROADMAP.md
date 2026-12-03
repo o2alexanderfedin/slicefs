@@ -252,7 +252,30 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
   3. A pre-registration document is committed and dated before the first prototype measurement (the git history shows the order). It holds the criteria, the weights, the hard gates, the workloads, the run counts, the noise rule, the "no bench loss" tolerance rule, the tie-break, and a decision for each of D3, D5, D6 and D8-D11
   4. After the freeze, a change to the pre-registration is a dated amendment that names its reason; no earlier text is rewritten
 
-**Plans**: TBD
+**Plans**: 7/10 plans executed
+
+Plans:
+**Wave 1**
+- [x] 37-01-PLAN.md — the tolerance rule as code (tolerance.py, self-test) and the phase check script with negative fixtures; C0 record
+- [x] 37-02-PLAN.md — scripts/storage-inventory.sh and the committed generated listing (std::fs sites, MemIo switches, D8 cross-check)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [x] 37-03-PLAN.md — the serial, resumable baseline driver with host-state probe, getrusage wrapper, cache drop and sync counter; tracer runs
+- [x] 37-04-PLAN.md — INVENTORY.md, the reviewed inventory with every switch resolved to its tests
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [x] 37-05-PLAN.md — the Linux Boost mount run in Docker (boost.sh, boost-docker.sh), timed pilot, baseline workload
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [x] 37-06-PLAN.md — pilot of all 11 cells, queue estimate, assumption checks, owner quiet-window checkpoint
+- [x] 37-07-PLAN.md — PREREG.md draft with score formulas, gates, workloads, run counts, noise and tolerance rules
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 37-08-PLAN.md — the full baseline runs (10 warm, 5 cold per cell) and the census
+- [ ] 37-09-PLAN.md — owner review of PREREG.md, freeze commit and PREREG.freeze record
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 37-10-PLAN.md — BASELINE.md with the generated A/A floor, host state and sync mode; full phase check
 
 ### Phase 38: Lab, mocks and conformance suite
 
@@ -364,7 +387,7 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 37. Baseline and pre-registration | 0/TBD | Not started | - |
+| 37. Baseline and pre-registration | 7/10 | In Progress | - |
 | 38. Lab, mocks and conformance suite | 0/TBD | Not started | - |
 | 39. Three prototypes | 0/TBD | Not started | - |
 | 40. Bench, score and ADR | 0/TBD | Not started | - |
