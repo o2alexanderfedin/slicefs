@@ -90,8 +90,8 @@ pub enum StubBug {
     SweepTrustsList,
     /// The device result of `verify` is one place off.
     DeviceResultShifted,
-    /// The host does not check a device result.
-    TrustsDevice,
+    /// The host does not check the device result of this operation.
+    TrustsDevice(Op),
     /// An open as Writer leaves old uploads there.
     UploadsNotAborted,
 }
@@ -384,8 +384,8 @@ impl StubSession {
     }
 
     /// The items of `n` device results that the host checks.
-    fn sample(&self, n: usize) -> std::collections::HashSet<usize> {
-        if self.bug == StubBug::TrustsDevice {
+    fn sample(&self, n: usize, op: Op) -> std::collections::HashSet<usize> {
+        if self.bug == StubBug::TrustsDevice(op) {
             return Default::default();
         }
         let count = self.samples.fetch_add(1, Ordering::SeqCst);
@@ -423,7 +423,7 @@ impl StubSession {
                 Stored::Cut => return Ok(Found::Missing),
                 Stored::Bad => {}
                 Stored::Good(f) => match frame(f) {
-                    Some(d) if self.bug == StubBug::ReadNotChecked => return Ok(Found::Good(d)),
+                    Some(d) if self.trusts_bytes() => return Ok(Found::Good(d)),
                     Some(d) if ObjId::of(&d) == *id => return Ok(Found::Good(d)),
                     // The frame is checked, so the object itself is wrong.
                     _ => return Ok(Found::Bad),
@@ -431,6 +431,11 @@ impl StubSession {
             }
         }
         Ok(Found::Bad)
+    }
+
+    /// Only for two bugs of a test.
+    fn trusts_bytes(&self) -> bool {
+        self.bug == StubBug::ReadNotChecked || self.bug == StubBug::TrustsDevice(Op::Decompress)
     }
 
     /// Reads one object on the host.
@@ -520,9 +525,9 @@ impl StubSession {
         let Some(found) = self.device.exists(dev, &table, ids) else {
             return Ok(None);
         };
-        let sample = self.sample(ids.len());
+        let sample = self.sample(ids.len(), Op::Exists);
         for (i, id) in ids.iter().enumerate() {
-            if (found[i] && self.bug != StubBug::TrustsDevice) || sample.contains(&i) {
+            if (found[i] && self.bug != StubBug::TrustsDevice(Op::Exists)) || sample.contains(&i) {
                 let there = !matches!(self.look(id)?, Found::Missing);
                 if there != found[i] {
                     return Ok(None);
@@ -557,9 +562,9 @@ impl StubSession {
             let Some(good) = self.device.verify(dev, &there) else {
                 return Ok(None);
             };
-            let sample = self.sample(there.len());
+            let sample = self.sample(there.len(), Op::Verify);
             for (i, (id, data)) in there.iter().enumerate() {
-                let check = !good[i] && self.bug != StubBug::TrustsDevice;
+                let check = !good[i] && self.bug != StubBug::TrustsDevice(Op::Verify);
                 if (check || sample.contains(&i)) && (ObjId::of(data) == *id) != good[i] {
                     return Ok(None);
                 }
@@ -581,7 +586,7 @@ impl StubSession {
     /// cuts a sample of the chunks again.
     fn chunk_by(&self, dev: &dyn Device, data: &[u8], p: ChunkParams) -> Option<Vec<ChunkRef>> {
         let chunks = self.device.chunk(dev, data, p)?;
-        let good = self.sample(chunks.len()).into_iter().all(|i| {
+        let good = self.sample(chunks.len(), Op::Chunk).into_iter().all(|i| {
             let rest = &data[chunks[i].off as usize..];
             // A cut depends only on the bytes after the cut before it.
             let cut = v2020::FastCDC::new(rest, p.min, p.avg, p.max).next();
@@ -626,9 +631,9 @@ impl StubSession {
         let Some(said) = self.device.live(dev, ids, &near) else {
             return Ok(None);
         };
-        let sample = self.sample(ids.len());
+        let sample = self.sample(ids.len(), Op::Sweep);
         for (i, id) in ids.iter().enumerate() {
-            let check = !said[i] && self.bug != StubBug::TrustsDevice;
+            let check = !said[i] && self.bug != StubBug::TrustsDevice(Op::Sweep);
             if (check || sample.contains(&i)) && live.has(&self.blobs(), id)? != said[i] {
                 return Ok(None);
             }
@@ -700,7 +705,8 @@ impl Session for StubSession {
                 None => self.look(id)?,
                 Some(dev) => self.look_with(id, &mut |f| {
                     let d = self.device.decompress(dev, f, MAX_OBJECT)?;
-                    (self.bug == StubBug::TrustsDevice || ObjId::of(&d) == *id).then_some(d)
+                    (self.bug == StubBug::TrustsDevice(Op::Decompress) || ObjId::of(&d) == *id)
+                        .then_some(d)
                 })?,
             };
             if matches!(found, Found::Bad) && dev.is_some() {

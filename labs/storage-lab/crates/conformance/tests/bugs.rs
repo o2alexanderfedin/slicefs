@@ -5,7 +5,8 @@ mod common;
 use common::{lab, property};
 use lab_conformance::{Outcome, all};
 use lab_facade::CrashModel::{self, AckDurable, DirtyWindow};
-use lab_stub::StubBug;
+use lab_facade::Op;
+use lab_stub::StubBug::{self, *};
 use std::collections::BTreeSet;
 
 const BOTH: &[CrashModel] = &[DirtyWindow, AckDurable];
@@ -26,10 +27,10 @@ fn fails(name: &str, bug: StubBug, models: &[CrashModel], texts: &[&str]) {
 
 /// One test per line: property, bug, crash models, texts of the reason.
 macro_rules! bugs {
-    ($($name:ident, $bug:ident, $models:expr, $texts:expr;)*) => {
+    ($($name:ident, $bug:expr, $models:expr, $texts:expr;)*) => {
         $(#[test]
         fn $name() {
-            fails(stringify!($name), StubBug::$bug, $models, $texts);
+            fails(stringify!($name), $bug, $models, $texts);
         })*
         const NAMES: &[&str] = &[$(stringify!($name)),*];
     };
@@ -53,6 +54,8 @@ bugs! {
     fault_matrix, ReadNotChecked, BOTH, &["CorruptRead at Blob get_range", "wrong bytes"];
     sweep_tolerance, SweepTrustsList, BOTH, &["[ListSkips]", "live: object", "missing"];
     abandoned_uploads, UploadsNotAborted, ACK, &["uploads are there after the open"];
+    offload_equivalence, DeviceResultShifted, BOTH, &["verify: the device result is not"];
+    offload_refusal, TrustsDevice(Op::Sweep), BOTH, &["Wrong for [Sweep]", "live after a GC", "missing"];
     fencing, EpochNotChecked, BOTH, &["first against second: put of an older epoch worked"];
 }
 
@@ -68,11 +71,36 @@ fn a_dedup_hit_on_a_cut_blob_is_found() {
     );
 }
 
+/// The sweep is in the table above. The other operations are here.
+#[test]
+fn a_host_that_trusts_the_device_is_found_for_each_operation() {
+    for (op, texts) in [
+        (
+            Op::Verify,
+            ["Wrong for [Verify]", "verify of one gave a wrong"],
+        ),
+        (
+            Op::Exists,
+            ["Wrong for [Exists]", "exists of one gave a wrong"],
+        ),
+        (
+            Op::Decompress,
+            ["Wrong for [Decompress]", "get gave a wrong"],
+        ),
+        (
+            Op::Chunk,
+            ["Wrong for [Chunk]", "chunk of one gave a wrong"],
+        ),
+    ] {
+        fails("offload_refusal", TrustsDevice(op), BOTH, &texts);
+    }
+}
+
 /// Only a writer that is parked inside its put shows this one.
 #[test]
 fn a_late_pin_is_found_by_a_hold() {
     let texts = &["BeginThenPut, parked at Blob get_range", "missing"];
-    fails("gc_parked_writer", StubBug::PinComesLate, BOTH, texts);
+    fails("gc_parked_writer", PinComesLate, BOTH, texts);
 }
 
 #[test]
@@ -88,6 +116,8 @@ fn a_second_sync_after_a_failed_one_is_found() {
 
 #[test]
 fn each_property_has_a_bug_test() {
-    let names: BTreeSet<&str> = all().iter().map(|p| p.name).collect();
+    let mut names: BTreeSet<&str> = all().iter().map(|p| p.name).collect();
+    // It has a test file of its own.
+    assert!(names.remove("bounded_memory"));
     assert_eq!(names, NAMES.iter().copied().collect());
 }
