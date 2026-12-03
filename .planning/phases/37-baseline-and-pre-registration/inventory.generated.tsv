@@ -1,0 +1,1044 @@
+hit	bench	benchmarks/chunk-bench/src/main.rs:33	bench	let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
+hit	bench	benchmarks/chunk-bench/src/main.rs:35	bench	if let Ok(rd) = std::fs::read_dir(&p) {
+hit	bench	benchmarks/chunk-bench/src/main.rs:125	bench	let Ok(data) = std::fs::read(f) else { continue };
+hit	bench	benchmarks/index-bench/src/backend.rs:212	bench	let rd = std::fs::read_dir(packs).map_err(|e| format!("cannot list the packs: {e}"))?;
+hit	bench	benchmarks/index-bench/src/backend.rs:228	bench	std::fs::File::open(path)
+hit	bench	benchmarks/index-bench/src/backend.rs:281	bench	if let Ok(mut rd) = std::fs::read_dir(&saved) {
+hit	bench	benchmarks/index-bench/src/backend.rs:297	bench	let pack_bytes = std::fs::metadata(packs.join(pack_name(num, Kind::Pack)))
+hit	bench	benchmarks/index-bench/src/backend.rs:303	bench	std::fs::create_dir_all(&saved).map_err(|e| format!("cannot make {}: {e}", saved.display()))?;
+hit	bench	benchmarks/index-bench/src/backend.rs:307	bench	if let Err(e) = std::fs::rename(&live, &keep) {
+hit	bench	benchmarks/index-bench/src/backend.rs:311	bench	let _ = std::fs::rename(keep, live);
+hit	bench	benchmarks/index-bench/src/backend.rs:313	bench	let _ = std::fs::remove_dir(&saved);
+hit	bench	benchmarks/index-bench/src/backend.rs:332	bench	let same = match (std::fs::read(&live), std::fs::read(&keep)) {
+hit	bench	benchmarks/index-bench/src/backend.rs:343	bench	if let Err(e) = std::fs::rename(&keep, &live) {
+hit	bench	benchmarks/index-bench/src/backend.rs:348	bench	} else if let Err(e) = std::fs::rename(&keep, &live) {
+hit	bench	benchmarks/index-bench/src/backend.rs:353	bench	if let Err(e) = std::fs::remove_dir(&saved) {
+hit	bench	benchmarks/index-bench/src/main.rs:266	bench	let status = std::fs::read_to_string("/proc/self/status").ok()?;
+hit	bench	benchmarks/index-bench/src/main.rs:278	bench	let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+hit	bench	benchmarks/index-bench/src/main.rs:290	bench	std::fs::write("/proc/sys/vm/drop_caches", "3").map_err(|e| {
+hit	bench	benchmarks/index-bench/src/main.rs:310	bench	let io = std::fs::read_to_string("/proc/self/io").ok()?;
+hit	bench	benchmarks/index-bench/src/main.rs:406	bench	let text = std::fs::read_to_string(dir.join(MARKER)).map_err(|_| not_a_store())?;
+hit	bench	benchmarks/index-bench/src/main.rs:437	bench	let rd = match std::fs::read_dir(dir) {
+hit	bench	benchmarks/index-bench/src/main.rs:471	bench	if let Ok(mut rd) = std::fs::read_dir(&dir) {
+hit	bench	benchmarks/index-bench/src/main.rs:476	bench	std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make the directory: {e}"))?;
+hit	bench	benchmarks/index-bench/src/main.rs:522	bench	std::fs::write(dir.join(MARKER), &text).map_err(|e| format!("cannot write the marker file: {e}"))?;
+hit	bench	benchmarks/index-bench/src/main.rs:842	bench	if let Ok(mut rd) = std::fs::read_dir(&dir) {
+hit	bench	benchmarks/index-bench/src/main.rs:847	bench	std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make the directory: {e}"))?;
+hit	bench	benchmarks/index-bench/src/main.rs:1039	bench	let marker = std::fs::read_to_string(dir.join(MARKER)).map_err(|e| format!("cannot read the marker file: {e}"))?;
+hit	bench	benchmarks/index-bench/src/main.rs:1040	bench	std::fs::write(dir.join(MARKER), format!("{marker}{GC_DONE}=1\n"))
+hit	bench	benchmarks/index-bench/src/main.rs:1156	bench	print!("{}", std::fs::read_to_string(dir.join(MARKER)).map_err(|e| e.to_string())?);
+hit	bench	benchmarks/index-bench/tests/cli_tests.rs:76	bench	let mut v: Vec<(String, u64)> = std::fs::read_dir(d.join("packs"))
+hit	bench	benchmarks/index-bench/tests/cli_tests.rs:290	bench	std::fs::create_dir(d.join("bench-saved")).unwrap();
+hit	bench	benchmarks/index-bench/tests/cli_tests.rs:291	bench	std::fs::write(d.join("bench-saved").join("0000000000000001.idx"), b"x").unwrap();
+hit	bench	benchmarks/index-bench/tests/cli_tests.rs:301	bench	std::fs::write(t.path().join("other-file"), b"x").unwrap();
+hit	bench	benchmarks/index-bench/tests/cli_tests.rs:320	bench	for e in std::fs::read_dir(d).unwrap() {
+hit	bench	benchmarks/prolly-bench/src/main.rs:23	bench	use std::fs;
+hit	bench	benchmarks/prolly-bench/src/main.rs:24	bench	use std::os::unix::fs::MetadataExt;
+hit	bench	benchmarks/prolly-bench/src/main.rs:281	bench	fs::create_dir_all(&sub)?;
+hit	bench	benchmarks/prolly-bench/src/main.rs:289	bench	fs::write(sub.join(format!("f{i:06}.bin")), &data)?;
+hit	bench	benchmarks/prolly-bench/src/main.rs:427	bench	let md = fs::symlink_metadata(&p)?;
+hit	bench	benchmarks/prolly-bench/src/main.rs:429	bench	for e in fs::read_dir(&p)? {
+hit	bench	benchmarks/prolly-bench/src/main.rs:445	bench	let md = fs::symlink_metadata(&p)?;
+hit	bench	benchmarks/prolly-bench/src/whole.rs:7	bench	use std::fs;
+hit	bench	benchmarks/prolly-bench/src/whole.rs:53	bench	roots: fs::File,
+hit	bench	benchmarks/prolly-bench/src/whole.rs:132	bench	let roots = fs::File::create(&roots_path)?;
+hit	bench	benchmarks/prolly-bench/src/whole.rs:418	bench	for e in fs::read_dir(path)? {
+hit	bench	benchmarks/prolly-bench/src/whole.rs:425	bench	let md = fs::metadata(&p)?;
+hit	bench	benchmarks/prolly-bench/src/whole.rs:436	bench	let (key, size) = put_reader(&self.cs, &mut fs::File::open(&p)?)?;
+hit	bench	benchmarks/prolly-bench/src/whole.rs:461	bench	let (key, size) = put_reader(&self.cs, &mut fs::File::open(&p)?)?;
+hit	bench	benchmarks/prolly-bench/src/whole.rs:500	bench	fn file_inode_meta(md: &fs::Metadata, size: u64) -> InodeMeta {
+hit	bench	benchmarks/prolly-bench/src/whole.rs:501	bench	use std::os::unix::fs::{MetadataExt, PermissionsExt};
+hit	bench	benchmarks/prolly-bench/src/whole.rs:511	bench	fn dir_inode_meta(md: &fs::Metadata) -> InodeMeta {
+hit	bench	benchmarks/prolly-bench/src/whole.rs:512	bench	use std::os::unix::fs::{MetadataExt, PermissionsExt};
+hit	prod	crates/cas-local/src/disk_block_store.rs:46	unclassified	fs::create_dir_all(&root)?;
+hit	prod	crates/cas-local/src/disk_block_store.rs:91	unclassified	fs::create_dir_all(parent)?;
+hit	prod	crates/cas-local/src/disk_block_store.rs:96	unclassified	fs::write(&tmp_path, data)?;
+hit	prod	crates/cas-local/src/disk_block_store.rs:97	unclassified	fs::rename(&tmp_path, &path)?;
+hit	prod	crates/cas-local/src/disk_block_store.rs:109	unclassified	let data = fs::read(&path)?;
+hit	prod	crates/cas-local/src/disk_block_store.rs:131	unclassified	fs::remove_file(&path)?;
+hit	test	crates/cas-local/src/disk_block_store.rs:278	unclassified	fs::write(&path, b"corrupted garbage bytes!!!").unwrap();
+hit	test	crates/cas-local/src/disk_block_store.rs:300	unclassified	fs::write(&path, corrupted).unwrap();
+hit	test	crates/chunk-store/examples/chunk_profile_bench.rs:22	test-code	use std::fs;
+hit	test	crates/chunk-store/examples/chunk_profile_bench.rs:25	test-code	use std::os::unix::fs::MetadataExt;
+hit	test	crates/chunk-store/examples/chunk_profile_bench.rs:211	test-code	fn write_random(f: &mut fs::File, rng: &mut Rng, mut n: u64) -> Res<()> {
+hit	test	crates/chunk-store/examples/chunk_profile_bench.rs:238	test-code	fs::create_dir_all(&sub)?;
+hit	test	crates/chunk-store/examples/chunk_profile_bench.rs:246	test-code	fs::write(sub.join(format!("f{i:06}.bin")), &data)?;
+hit	test	crates/chunk-store/examples/chunk_profile_bench.rs:261	test-code	fs::create_dir_all(p)?;
+hit	test	crates/chunk-store/examples/chunk_profile_bench.rs:263	test-code	let mut f = fs::File::create(&path)?;
+hit	test	crates/chunk-store/examples/chunk_profile_bench.rs:289	test-code	let md = fs::symlink_metadata(&p)?;
+hit	test	crates/chunk-store/examples/chunk_profile_bench.rs:291	test-code	for e in fs::read_dir(&p)? {
+hit	test	crates/chunk-store/examples/chunk_profile_bench.rs:335	test-code	let mut f = fs::File::open(&p)?;
+hit	test	crates/chunk-store/examples/chunk_profile_bench.rs:388	test-code	let md = fs::symlink_metadata(&p)?;
+hit	prod	crates/chunk-store/src/extsort.rs:20	unclassified	use std::fs::File;
+hit	prod	crates/chunk-store/src/extsort.rs:22	unclassified	use std::os::unix::fs::FileExt;
+hit	prod	crates/chunk-store/src/extsort.rs:74	unclassified	std::fs::create_dir_all(parent)?;
+hit	prod	crates/chunk-store/src/extsort.rs:76	unclassified	let _ = std::fs::remove_dir_all(&self.path);
+hit	prod	crates/chunk-store/src/extsort.rs:77	unclassified	std::fs::create_dir(&self.path)?;
+hit	prod	crates/chunk-store/src/extsort.rs:87	unclassified	let _ = std::fs::remove_dir_all(&self.path);
+hit	prod	crates/chunk-store/src/extsort.rs:147	unclassified	let mut w = BufWriter::with_capacity(READ_BUF, File::create(&path)?);
+hit	prod	crates/chunk-store/src/extsort.rs:204	unclassified	bytes += std::fs::metadata(p)?.len();
+hit	prod	crates/chunk-store/src/extsort.rs:212	unclassified	let _ = std::fs::remove_file(p);
+hit	prod	crates/chunk-store/src/extsort.rs:221	unclassified	let len = std::fs::metadata(&path)?.len() / N as u64;
+hit	prod	crates/chunk-store/src/extsort.rs:222	unclassified	Ok(Some(SortedFile { src: Backing::Disk { file: File::open(&path)?, path }, len, passes, _dirs: keep }))
+hit	prod	crates/chunk-store/src/extsort.rs:231	unclassified	let f = File::open(p)?;
+hit	prod	crates/chunk-store/src/extsort.rs:241	unclassified	let mut w = BufWriter::with_capacity(READ_BUF, File::create(out)?);
+hit	prod	crates/chunk-store/src/extsort.rs:292	unclassified	Backing::Disk { path, .. } => Src::File(BufReader::with_capacity(READ_BUF, File::open(path)?)),
+hit	test	crates/chunk-store/src/extsort.rs:419	unclassified	let tmp = std::fs::read_dir(parent.path()).unwrap().next().unwrap().unwrap().path();
+hit	test	crates/chunk-store/src/extsort.rs:420	unclassified	assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 1);
+hit	test	crates/chunk-store/src/extsort.rs:422	unclassified	assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0, "the temp dir is removed");
+hit	test	crates/chunk-store/src/extsort.rs:471	unclassified	assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0, "no file was written");
+hit	test	crates/chunk-store/src/extsort.rs:490	unclassified	assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0, "files left after a stop at {at}");
+hit	test	crates/chunk-store/src/extsort.rs:504	unclassified	assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+hit	test	crates/chunk-store/src/extsort.rs:527	unclassified	assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+hit	prod	crates/chunk-store/src/lib.rs:1703	unclassified	match std::fs::remove_dir_all(d) {
+hit	test	crates/chunk-store/src/lib.rs:4323	unclassified	let left = std::fs::read_dir(dir.path().join("idx-tmp")).map(|d| d.count()).unwrap_or(0);
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:11	unclassified	use std::fs::{self, File, OpenOptions};
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:13	unclassified	use std::os::unix::fs::FileExt;
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:364	unclassified	let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:369	unclassified	let _ = fs::remove_file(&path);
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:433	unclassified	fs::create_dir_all(&self.dir)?;
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:434	unclassified	fs::create_dir_all(&self.index)?;
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:439	unclassified	Ok(fs::read_dir(&self.dir)?
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:454	unclassified	fs::read(self.path(num, kind))
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:459	unclassified	File::open(self.path(num, kind))?.read_exact_at(&mut b, offset)?;
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:464	unclassified	Ok(fs::metadata(self.path(num, kind))?.len())
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:474	unclassified	let mut w = io::BufWriter::with_capacity(64 << 10, File::create(&tmp)?);
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:480	unclassified	fs::rename(&tmp, &path)?;
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:488	unclassified	fs::remove_file(self.path(num, kind))
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:503	unclassified	let f = OpenOptions::new().read(true).write(true).create_new(true).open(self.path(num, Kind::Pack))?;
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:508	unclassified	let f = OpenOptions::new().read(true).write(true).open(self.path(num, Kind::Pack))?;
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:513	unclassified	Ok(Arc::new(FilePack(File::open(self.path(num, Kind::Pack))?, self.sync)))
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:521	unclassified	let f = OpenOptions::new().write(true).open(self.path(num, Kind::Pack))?;
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:529	unclassified	let dir = match fs::read_dir(&self.index) {
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:545	unclassified	let f = OpenOptions::new().read(true).write(true).create_new(true).open(self.path(num, Kind::Run))?;
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:550	unclassified	Ok(Arc::new(FilePack(File::open(self.path(num, Kind::Run))?, self.sync)))
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:554	unclassified	RunMap::new(&File::open(self.path(num, Kind::Run))?).map(Some)
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:608	unclassified	full_sync(&File::open(dir)?)
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:614	unclassified	let mut f = File::create(&tmp)?;
+hit	excluded-packio	crates/chunk-store/src/pack_io.rs:619	unclassified	fs::rename(&tmp, path)?;
+hit	test	crates/chunk-store/tests/gc_full_tests.rs:98	test-code	assert_eq!(std::fs::read_dir(tmp.path()).map(|d| d.count()).unwrap_or(0), 0, "temp files left");
+hit	test	crates/chunk-store/tests/gc_full_tests.rs:145	test-code	assert_eq!(std::fs::read_dir(tmp.path()).map(|d| d.count()).unwrap_or(0), 0, "temp files left");
+hit	test	crates/chunk-store/tests/gc_full_tests.rs:195	test-code	assert_eq!(std::fs::read_dir(tmp.path()).map(|d| d.count()).unwrap_or(0), 0, "temp files left after an error");
+hit	test	crates/chunk-store/tests/gc_full_tests.rs:212	test-code	std::fs::create_dir_all(tmp.join("123-0")).unwrap();
+hit	test	crates/chunk-store/tests/gc_full_tests.rs:213	test-code	std::fs::write(tmp.join("123-0").join("live-000001"), [0u8; 66]).unwrap();
+hit	test	crates/chunk-store/tests/gc_full_tests.rs:226	test-code	assert_eq!(std::fs::read_dir(&tmp).map(|d| d.count()).unwrap_or(0), 0);
+hit	test	crates/chunk-store/tests/gc_full_tests.rs:272	test-code	assert_eq!(std::fs::read_dir(tmp.path()).map(|d| d.count()).unwrap_or(0), 0, "temp files left");
+hit	test	crates/chunk-store/tests/gc_tests.rs:24	test-code	std::fs::read_dir(dir.join("packs")).unwrap().filter(|e| {
+hit	test	crates/chunk-store/tests/gc_tests.rs:114	test-code	let last = std::fs::read_dir(dir.path().join("packs")).unwrap()
+hit	test	crates/chunk-store/tests/gc_tests.rs:119	test-code	std::fs::write(dir.path().join("packs").join(format!("{next:016}.pack")), b"").unwrap();
+hit	test	crates/chunk-store/tests/gc_tests.rs:465	test-code	std::fs::create_dir_all(&tmp).unwrap();
+hit	test	crates/chunk-store/tests/gc_tests.rs:504	test-code	std::fs::create_dir_all(&tmp).unwrap();
+hit	test	crates/chunk-store/tests/mapped_run_tests.rs:15	test-code	use std::fs::OpenOptions;
+hit	test	crates/chunk-store/tests/mapped_run_tests.rs:228	test-code	let bytes = std::fs::read(dir.path().join("index").join(format!("{n:016x}.run"))).unwrap();
+hit	test	crates/chunk-store/tests/mapped_run_tests.rs:342	test-code	let len = std::fs::metadata(&path).unwrap().len();
+hit	test	crates/chunk-store/tests/mapped_run_tests.rs:345	test-code	OpenOptions::new().write(true).open(&path).unwrap().set_len(new_len).unwrap();
+hit	test	crates/chunk-store/tests/mapped_run_tests.rs:361	test-code	assert_eq!(std::fs::metadata(&path).unwrap().len(), new_len);
+hit	test	crates/chunk-store/tests/punch_tests.rs:230	test-code	use std::os::unix::fs::MetadataExt;
+hit	test	crates/chunk-store/tests/punch_tests.rs:233	test-code	std::fs::read_dir(dir.path().join("packs")).unwrap()
+hit	test	crates/chunk-store/tests/store_tests.rs:4	test-code	use std::fs;
+hit	test	crates/chunk-store/tests/store_tests.rs:25	test-code	let mut v: Vec<String> = fs::read_dir(dir.join("packs"))
+hit	test	crates/chunk-store/tests/store_tests.rs:101	test-code	fs::remove_file(dir.path().join("packs").join(idx)).unwrap();
+hit	test	crates/chunk-store/tests/store_tests.rs:119	test-code	let mut b = fs::read(&idx).unwrap();
+hit	test	crates/chunk-store/tests/store_tests.rs:122	test-code	fs::write(&idx, b).unwrap();
+hit	test	crates/chunk-store/tests/store_tests.rs:141	test-code	let len = fs::metadata(&pack).unwrap().len();
+hit	test	crates/chunk-store/tests/store_tests.rs:142	test-code	fs::OpenOptions::new().write(true).open(&pack).unwrap().set_len(len - 10).unwrap();
+hit	test	crates/chunk-store/tests/store_tests.rs:167	test-code	let mut b = fs::read(&pack).unwrap();
+hit	test	crates/chunk-store/tests/store_tests.rs:170	test-code	fs::write(&pack, b).unwrap();
+hit	test	crates/metadata/src/gc/mod.rs:843	unclassified	std::fs::read_dir(dir.join("gc-tmp")).map(|d| d.count()).unwrap_or(0)
+hit	test	crates/metadata/src/gc/mod.rs:1158	unclassified	for e in std::fs::read_dir(dir.join("packs")).unwrap() {
+hit	test	crates/metadata/src/gc/mod.rs:1163	unclassified	let bytes = std::fs::read(&path).unwrap();
+hit	test	crates/metadata/src/gc/mod.rs:1169	unclassified	let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+hit	test	crates/metadata/src/gc/mod.rs:1446	unclassified	std::fs::write(&file, b"x").unwrap();
+hit	prod	crates/metadata/src/mount_lock.rs:30	unclassified	let _ = std::fs::remove_file(&self.lock_path);
+hit	prod	crates/metadata/src/mount_lock.rs:48	unclassified	std::fs::write(&lock_path, b"")?;
+hit	prod	crates/metadata/src/rehash/map.rs:20	unclassified	use std::fs::{File, OpenOptions};
+hit	prod	crates/metadata/src/rehash/map.rs:22	unclassified	use std::os::unix::fs::FileExt;
+hit	prod	crates/metadata/src/rehash/map.rs:148	unclassified	std::fs::rename(&tmp, self.dir.join(MAP_FILE))?;
+hit	prod	crates/metadata/src/rehash/map.rs:157	unclassified	let f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(path)?;
+hit	prod	crates/metadata/src/rehash/map.rs:190	unclassified	std::fs::create_dir_all(dir)?;
+hit	test	crates/metadata/src/rehash/map.rs:286	unclassified	std::fs::metadata(dir.join(MAP_FILE)).unwrap().len()
+hit	prod	crates/metadata/src/segment/mod.rs:353	unclassified	let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(segments_dir)?
+hit	prod	crates/metadata/src/segment/mod.rs:360	unclassified	.filter(|p| std::fs::metadata(p).map(|m| m.len() >= 16).unwrap_or(false))
+hit	prod	crates/metadata/src/segment/reader.rs:3	unclassified	use std::fs::File;
+hit	prod	crates/metadata/src/segment/reader.rs:28	unclassified	let file = File::open(path)?;
+hit	prod	crates/metadata/src/segment/switch.rs:24	unclassified	for e in std::fs::read_dir(dir)?.filter_map(|e| e.ok()) {
+hit	prod	crates/metadata/src/segment/switch.rs:27	unclassified	std::fs::remove_file(e.path())?;
+hit	prod	crates/metadata/src/segment/switch.rs:37	unclassified	for e in std::fs::read_dir(dir)?.filter_map(|e| e.ok()) {
+hit	prod	crates/metadata/src/segment/switch.rs:78	unclassified	std::fs::rename(&tmp, &fin)?;
+hit	prod	crates/metadata/src/segment/switch.rs:84	unclassified	let _ = std::fs::remove_file(&tmp);
+hit	prod	crates/metadata/src/segment/switch.rs:87	unclassified	std::fs::File::open(dir)?.sync_all()?;
+hit	prod	crates/metadata/src/segment/switch.rs:89	unclassified	std::fs::File::open(dir)?.sync_all()?;
+hit	test	crates/metadata/src/segment/switch.rs:133	unclassified	std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+hit	test	crates/metadata/src/segment/switch.rs:147	unclassified	[1, 2].iter().map(|&i| (seg(dir, i), std::fs::read(seg(dir, i)).unwrap())).collect()
+hit	test	crates/metadata/src/segment/switch.rs:152	unclassified	std::fs::write(p, b).unwrap();
+hit	test	crates/metadata/src/segment/switch.rs:184	unclassified	std::fs::rename(seg(d.path(), 3), &tmp).unwrap();
+hit	test	crates/metadata/src/segment/switch.rs:187	unclassified	std::fs::OpenOptions::new().write(true).open(&tmp).unwrap().set_len(20).unwrap();
+hit	test	crates/metadata/src/segment/switch.rs:201	unclassified	std::fs::remove_file(seg(d.path(), 1)).unwrap();
+hit	test	crates/metadata/src/segment/switch.rs:209	unclassified	std::fs::write(&junk, b"junk").unwrap();
+hit	test	crates/metadata/src/segment/switch.rs:210	unclassified	std::fs::write(d.path().join("other.tmp"), b"kept").unwrap();
+hit	test	crates/metadata/src/segment/switch.rs:217	unclassified	std::fs::write(d.path().join("segment-000077.seg.tmp"), b"junk").unwrap();
+hit	test	crates/metadata/src/segment/switch.rs:226	unclassified	std::fs::write(seg(d.path(), 9), b"").unwrap();
+hit	test	crates/metadata/src/segment/switch.rs:235	unclassified	std::fs::write(d.path().join(format!("segment-{}.seg", u64::MAX)), b"").unwrap();
+hit	prod	crates/metadata/src/segment/writer.rs:5	unclassified	use std::fs::{File, OpenOptions};
+hit	prod	crates/metadata/src/segment/writer.rs:7	unclassified	use std::os::unix::fs::FileExt;
+hit	prod	crates/metadata/src/segment/writer.rs:224	unclassified	let file = OpenOptions::new()
+hit	prod	crates/metadata/src/segment/writer.rs:234	unclassified	.then(|| File::open(path).ok())
+hit	prod	crates/metadata/src/wal/buffered.rs:233	wal	let _ = std::fs::remove_file(&new_path);
+hit	prod	crates/metadata/src/wal/buffered.rs:241	wal	let _ = std::fs::remove_file(&new_path);
+hit	test	crates/metadata/src/wal/flush_on_fsync.rs:136	wal	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/src/wal/flush_on_fsync.rs:166	wal	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	prod	crates/metadata/src/wal/mod.rs:275	wal	std::fs::File::open(dir)?.sync_all()?;
+hit	prod	crates/metadata/src/wal/mod.rs:348	wal	let _ = std::fs::remove_file(&new_loc.0);
+hit	prod	crates/metadata/src/wal/mod.rs:409	wal	std::fs::File::open(dir)?.sync_all()?;
+hit	prod	crates/metadata/src/wal/mod.rs:411	wal	std::fs::File::open(dir)?.sync_all()?;
+hit	prod	crates/metadata/src/wal/mod.rs:418	wal	for e in std::fs::read_dir(dir)?.filter_map(|e| e.ok()) {
+hit	prod	crates/metadata/src/wal/mod.rs:422	wal	std::fs::remove_file(e.path())?;
+hit	prod	crates/metadata/src/wal/mod.rs:452	wal	std::fs::File::open(dir)?.sync_all()?;
+hit	prod	crates/metadata/src/wal/mod.rs:454	wal	std::fs::File::open(dir)?.sync_all()?;
+hit	test	crates/metadata/src/wal/mod.rs:690	wal	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	prod	crates/metadata/src/wal/per_op.rs:254	wal	let _ = std::fs::remove_file(&new_path);
+hit	test	crates/metadata/src/wal/per_op.rs:674	wal	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/src/wal/per_op.rs:703	wal	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/tests/commit_tests.rs:19	test-code	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/tests/commit_tests.rs:252	test-code	std::fs::create_dir_all(&segs).unwrap();
+hit	test	crates/metadata/tests/gc_prolly_tests.rs:249	test-code	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/tests/gc_tests.rs:41	test-code	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/tests/ref_race_tests.rs:33	test-code	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/tests/ref_race_tests.rs:74	test-code	std::fs::read_dir(dir.join("segments"))
+hit	test	crates/metadata/tests/ref_scale_bench.rs:110	test-code	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/tests/segment_frame_tests.rs:24	test-code	ends.push(std::fs::metadata(path).unwrap().len());
+hit	test	crates/metadata/tests/segment_frame_tests.rs:46	test-code	let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+hit	test	crates/metadata/tests/segment_frame_tests.rs:56	test-code	let mut bytes = std::fs::read(&p).unwrap();
+hit	test	crates/metadata/tests/segment_frame_tests.rs:60	test-code	std::fs::write(&p, &bytes).unwrap();
+hit	test	crates/metadata/tests/segment_frame_tests.rs:70	test-code	let bytes = std::fs::read(&p).unwrap();
+hit	test	crates/metadata/tests/segment_frame_tests.rs:74	test-code	std::fs::write(&p, &all).unwrap();
+hit	test	crates/metadata/tests/segment_registry_tests.rs:84	test-code	let mut f = std::fs::File::create(seg_path(dir, n)).unwrap();
+hit	test	crates/metadata/tests/segment_registry_tests.rs:211	test-code	let whole = std::fs::metadata(&path).unwrap().len();
+hit	test	crates/metadata/tests/segment_registry_tests.rs:214	test-code	let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+hit	test	crates/metadata/tests/segment_registry_tests.rs:217	test-code	let full = std::fs::metadata(&path).unwrap().len();
+hit	test	crates/metadata/tests/segment_registry_tests.rs:218	test-code	let bytes = std::fs::read(&path).unwrap();
+hit	test	crates/metadata/tests/segment_registry_tests.rs:220	test-code	std::fs::write(&path, &bytes[..len as usize]).unwrap();
+hit	test	crates/metadata/tests/segment_registry_tests.rs:225	test-code	std::fs::write(&path, &bytes).unwrap();
+hit	test	crates/metadata/tests/segment_registry_tests.rs:245	test-code	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/tests/segment_registry_tests.rs:665	test-code	let next = std::fs::read_dir(segs(&dir)).unwrap().count() as u64 + 100;
+hit	test	crates/metadata/tests/segment_registry_tests.rs:711	test-code	std::fs::create_dir_all(segs(&dir)).unwrap();
+hit	test	crates/metadata/tests/segment_registry_tests.rs:717	test-code	let mut v: Vec<String> = std::fs::read_dir(segs(&dir)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+hit	test	crates/metadata/tests/segment_store_tests.rs:35	test-code	std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/tests/segment_store_tests.rs:53	test-code	let mut segs: Vec<_> = std::fs::read_dir(store_dir.path().join("segments")).unwrap()
+hit	test	crates/metadata/tests/segment_store_tests.rs:74	test-code	std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/tests/segment_store_tests.rs:124	test-code	std::fs::write(&lock_path, b"").unwrap();
+hit	test	crates/metadata/tests/segment_tests.rs:90	test-code	let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+hit	test	crates/metadata/tests/segment_tests.rs:112	test-code	let mut file = std::fs::File::create(&path).unwrap();
+hit	test	crates/metadata/tests/segment_tests.rs:160	test-code	let mut file = std::fs::File::open(&path).unwrap();
+hit	test	crates/metadata/tests/wal_tests.rs:157	test-code	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/tests/wal_tests.rs:178	test-code	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/tests/wal_write_behind_tests.rs:47	test-code	fn unsynced_pages(f: &std::fs::File) -> Result<u64, i32> {
+hit	test	crates/metadata/tests/wal_write_behind_tests.rs:86	test-code	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/tests/wal_write_behind_tests.rs:88	test-code	let seg = std::fs::File::open(dir.path().join("segments").join("segment-000001.seg")).unwrap();
+hit	test	crates/metadata/tests/write_log_tests.rs:14	test-code	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/metadata/tests/write_log_tests.rs:49	test-code	let mut v: Vec<String> = std::fs::read_dir(dir.path().join("segments")).unwrap()
+hit	test	crates/metadata/tests/write_log_tests.rs:114	test-code	let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+hit	test	crates/metadata/tests/write_log_tests.rs:168	test-code	std::fs::OpenOptions::new().append(true).open(path).unwrap().write_all(bytes).unwrap();
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:7	test-code	use std::fs::File;
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:9	test-code	use std::os::unix::fs::FileExt;
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:54	test-code	let mut f = File::open(p)?;
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:75	test-code	for e in std::fs::read_dir(&dir)? {
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:79	test-code	let t = std::fs::symlink_metadata(e.path())?.file_type();
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:122	test-code	let mut r = File::open(p)?;
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:300	test-code	let f = File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:333	test-code	use std::fs::OpenOptions;
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:387	test-code	std::fs::create_dir_all(root.join(d)).unwrap();
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:390	test-code	let mut file = File::create(root.join(p)).unwrap();
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:411	test-code	let f = OpenOptions::new().write(true).open(root.join(p)).unwrap();
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:463	test-code	std::fs::write(d.path().join("planted"), b"x").unwrap();
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:473	test-code	let mut f = OpenOptions::new().read(true).write(true).open(d.path().join("f1")).unwrap();
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:486	test-code	OpenOptions::new().write(true).open(d.path().join("f1")).unwrap().set_len(5001).unwrap();
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:493	test-code	std::fs::remove_file(d.path().join("d2/f3")).unwrap();
+hit	test	crates/slicefs-cli/examples/crash_load/check.rs:494	test-code	std::fs::create_dir(d.path().join("d2/f3")).unwrap();
+hit	test	crates/slicefs-cli/examples/crash_load/journal.rs:14	test-code	use std::fs::{File, OpenOptions};
+hit	test	crates/slicefs-cli/examples/crash_load/journal.rs:26	test-code	let f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
+hit	test	crates/slicefs-cli/examples/crash_load/journal.rs:184	test-code	let j = parse(&std::fs::read_to_string(&p).unwrap()).unwrap();
+hit	test	crates/slicefs-cli/examples/crash_load/journal.rs:185	test-code	assert!(std::fs::read_to_string(&p).unwrap().starts_with("H 1 proc=1 seed=0000000000000007 model=abc\n"));
+hit	test	crates/slicefs-cli/examples/crash_load/load.rs:7	test-code	use std::fs::{File, OpenOptions};
+hit	test	crates/slicefs-cli/examples/crash_load/load.rs:9	test-code	use std::os::unix::fs::{FileExt, OpenOptionsExt};
+hit	test	crates/slicefs-cli/examples/crash_load/load.rs:216	test-code	OpenOptions::new().write(true).create_new(true).mode(0o644).open(at(p))?;
+hit	test	crates/slicefs-cli/examples/crash_load/load.rs:219	test-code	let f = OpenOptions::new().write(true).open(at(path))?;
+hit	test	crates/slicefs-cli/examples/crash_load/load.rs:224	test-code	Op::Truncate { path, size } => OpenOptions::new().write(true).open(at(path))?.set_len(*size)?,
+hit	test	crates/slicefs-cli/examples/crash_load/load.rs:225	test-code	Op::Rename { from, to } => std::fs::rename(at(from), at(to))?,
+hit	test	crates/slicefs-cli/examples/crash_load/load.rs:226	test-code	Op::Unlink(p) => std::fs::remove_file(at(p))?,
+hit	test	crates/slicefs-cli/examples/crash_load/load.rs:227	test-code	Op::Mkdir(p) => std::fs::create_dir(at(p))?,
+hit	test	crates/slicefs-cli/examples/crash_load/load.rs:228	test-code	Op::Rmdir(p) => std::fs::remove_dir(at(p))?,
+hit	test	crates/slicefs-cli/examples/crash_load/load.rs:229	test-code	Op::Fsync(p) | Op::Fsyncdir(p) => File::open(at(p))?.sync_all()?,
+hit	test	crates/slicefs-cli/examples/crash_load/main.rs:34	test-code	use std::os::unix::fs::MetadataExt;
+hit	test	crates/slicefs-cli/examples/crash_load/main.rs:209	test-code	let bytes = std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
+hit	test	crates/slicefs-cli/examples/crash_load/main.rs:235	test-code	std::fs::write(p, s).map_err(|e| format!("{}: {e}", p.display()))
+hit	test	crates/slicefs-cli/examples/crash_load/main.rs:243	test-code	let dm = std::fs::metadata(mnt).map_err(|e| format!("{}: {e}", mnt.display()))?.dev();
+hit	test	crates/slicefs-cli/examples/crash_load/main.rs:244	test-code	let du = std::fs::metadata(up).map_err(|e| format!("{}: {e}", up.display()))?.dev();
+hit	test	crates/slicefs-cli/examples/crash_load/main.rs:250	test-code	let text = std::fs::read_to_string(journal).map_err(|e| format!("{}: {e}", journal.display()))?;
+hit	test	crates/slicefs-cli/examples/crash_load/main.rs:251	test-code	let bytes = std::fs::read(model_in).map_err(|e| format!("{}: {e}", model_in.display()))?;
+hit	test	crates/slicefs-cli/examples/crash_load/refs.rs:32	test-code	use std::fs::{File, OpenOptions};
+hit	test	crates/slicefs-cli/examples/crash_load/refs.rs:195	test-code	let f = OpenOptions::new().write(true).create(true).truncate(true).open(path)?;
+hit	test	crates/slicefs-cli/examples/crash_load/refs.rs:675	test-code	let Ok(entries) = std::fs::read_dir(ctl) else { return Vec::new() };
+hit	test	crates/slicefs-cli/examples/crash_load/refs.rs:681	test-code	.filter_map(|p| std::fs::read_to_string(p).ok())
+hit	test	crates/slicefs-cli/examples/crash_load/refs.rs:713	test-code	match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+hit	test	crates/slicefs-cli/examples/crash_load/refs.rs:796	test-code	let text = std::fs::read_to_string(a.model_in).map_err(|e| format!("{}: {e}", a.model_in.display()))?;
+hit	test	crates/slicefs-cli/examples/crash_load/refs.rs:880	test-code	let steps = match std::fs::read_to_string(a.journal) {
+hit	test	crates/slicefs-cli/examples/crash_load/refs.rs:885	test-code	let text = std::fs::read_to_string(a.model_in).map_err(|e| format!("{}: {e}", a.model_in.display()))?;
+hit	test	crates/slicefs-cli/examples/crash_load/refs.rs:904	test-code	Some(p) => File::open(p).and_then(|f| parse_links(io::BufReader::new(f))).map_err(|e| format!("{}: {e}", p.display()))?,
+hit	test	crates/slicefs-cli/examples/crash_load/refs.rs:922	test-code	std::fs::write(a.model_out, model_text(&o.model_out)).map_err(|e| format!("{}: {e}", a.model_out.display()))?;
+hit	test	crates/slicefs-cli/examples/crash_load/refs.rs:1522	test-code	std::fs::write(ctl.join("server.lock"), "").unwrap();
+hit	test	crates/slicefs-cli/examples/crash_load/refs.rs:1523	test-code	std::fs::write(ctl.join(format!("{B}.req")), r#"{"schema":1,"id":"b","op":{"pin_rm":{"sel":"x"}}}"#).unwrap();
+hit	test	crates/slicefs-cli/examples/crash_load/refs.rs:1524	test-code	std::fs::write(ctl.join(format!("{A}.running")), r#"{"schema":1,"id":"a","op":{"pin_add":{"hash":"a0","from_ref":null,"name":"r1-1","ttl":null}}}"#)
+hit	test	crates/slicefs-cli/examples/crash_load/refs.rs:1530	test-code	std::fs::write(ctl.join(format!("{C}.running")), "cut").unwrap();
+hit	prod	crates/slicefs-cli/src/backend.rs:15	unclassified	use std::fs;
+hit	prod	crates/slicefs-cli/src/backend.rs:73	unclassified	let dir = fs::read_dir(lib_dir).ok()?;
+hit	test	crates/slicefs-cli/src/backend.rs:189	unclassified	std::fs::write(&path, b"").unwrap();
+hit	test	crates/slicefs-cli/src/commit_timer.rs:218	unclassified	std::fs::create_dir_all(dir.join("segments")).unwrap();
+hit	prod	crates/slicefs-cli/src/content.rs:126	unclassified	std::fs::File::open("/dev/urandom")
+hit	prod	crates/slicefs-cli/src/content.rs:301	unclassified	match std::fs::remove_dir_all(store.join(REHASH_TMP_DIR)) {
+hit	test	crates/slicefs-cli/src/content.rs:712	unclassified	let text = std::fs::read_to_string(d.path().join(FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/src/content.rs:715	unclassified	std::fs::remove_file(d.path().join(FORMAT_FILE)).unwrap();
+hit	prod	crates/slicefs-cli/src/ctl.rs:45	unclassified	use std::fs::{File, OpenOptions};
+hit	prod	crates/slicefs-cli/src/ctl.rs:47	unclassified	use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+hit	prod	crates/slicefs-cli/src/ctl.rs:182	unclassified	match std::fs::symlink_metadata(&dir) {
+hit	prod	crates/slicefs-cli/src/ctl.rs:185	unclassified	std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+hit	prod	crates/slicefs-cli/src/ctl.rs:188	unclassified	Err(e) if e.kind() == ErrorKind::NotFound => std::fs::DirBuilder::new().mode(0o700).create(&dir)?,
+hit	prod	crates/slicefs-cli/src/ctl.rs:191	unclassified	for entry in std::fs::read_dir(&dir)? {
+hit	prod	crates/slicefs-cli/src/ctl.rs:199	unclassified	Ok(t) if t.is_dir() => std::fs::remove_dir_all(&path),
+hit	prod	crates/slicefs-cli/src/ctl.rs:200	unclassified	_ => std::fs::remove_file(&path),
+hit	prod	crates/slicefs-cli/src/ctl.rs:209	unclassified	let file = OpenOptions::new()
+hit	prod	crates/slicefs-cli/src/ctl.rs:222	unclassified	Err(std::fs::TryLockError::WouldBlock) if t.elapsed() < LOCK_RETRY => std::thread::sleep(LOCK_STEP),
+hit	prod	crates/slicefs-cli/src/ctl.rs:223	unclassified	Err(std::fs::TryLockError::WouldBlock) => {
+hit	prod	crates/slicefs-cli/src/ctl.rs:226	unclassified	Err(std::fs::TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => return Ok(Prepared { lock: None }),
+hit	prod	crates/slicefs-cli/src/ctl.rs:227	unclassified	Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+hit	prod	crates/slicefs-cli/src/ctl.rs:552	unclassified	let Ok(entries) = std::fs::read_dir(dir) else { return };
+hit	prod	crates/slicefs-cli/src/ctl.rs:560	unclassified	if !std::fs::symlink_metadata(&req).is_ok_and(|m| m.file_type().is_file()) {
+hit	prod	crates/slicefs-cli/src/ctl.rs:567	unclassified	if std::fs::rename(&req, &running).is_err() {
+hit	prod	crates/slicefs-cli/src/ctl.rs:592	unclassified	let _ = std::fs::remove_file(&bin);
+hit	prod	crates/slicefs-cli/src/ctl.rs:594	unclassified	let _ = std::fs::remove_file(&running);
+hit	prod	crates/slicefs-cli/src/ctl.rs:606	unclassified	match std::fs::remove_file(&tmp) {
+hit	prod	crates/slicefs-cli/src/ctl.rs:611	unclassified	OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(body)?;
+hit	prod	crates/slicefs-cli/src/ctl.rs:612	unclassified	std::fs::rename(&tmp, dir.join(name))
+hit	prod	crates/slicefs-cli/src/ctl.rs:617	unclassified	let file = OpenOptions::new()
+hit	prod	crates/slicefs-cli/src/ctl.rs:698	unclassified	let file = match File::open(server_lock_path(store)) {
+hit	prod	crates/slicefs-cli/src/ctl.rs:704	unclassified	Err(std::fs::TryLockError::WouldBlock) => Server::Live,
+hit	prod	crates/slicefs-cli/src/ctl.rs:706	unclassified	Err(std::fs::TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => Server::Absent,
+hit	prod	crates/slicefs-cli/src/ctl.rs:707	unclassified	Err(std::fs::TryLockError::Error(e)) => Server::Unknown(e),
+hit	prod	crates/slicefs-cli/src/ctl.rs:748	unclassified	let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+hit	prod	crates/slicefs-cli/src/ctl.rs:751	unclassified	std::fs::rename(&tmp, &req)?;
+hit	prod	crates/slicefs-cli/src/ctl.rs:796	unclassified	let body = match std::fs::read(path) {
+hit	prod	crates/slicefs-cli/src/ctl.rs:801	unclassified	let _ = std::fs::remove_file(path);
+hit	prod	crates/slicefs-cli/src/ctl.rs:809	unclassified	let _ = std::fs::remove_file(&bin);
+hit	prod	crates/slicefs-cli/src/ctl.rs:840	unclassified	let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
+hit	test	crates/slicefs-cli/src/ctl.rs:906	unclassified	use std::os::unix::fs::symlink;
+hit	test	crates/slicefs-cli/src/ctl.rs:919	unclassified	let mut v: Vec<(String, bool)> = std::fs::read_dir(dir)
+hit	test	crates/slicefs-cli/src/ctl.rs:931	unclassified	let r: Response = serde_json::from_slice(&std::fs::read(dir.join(format!("{id}.res"))).unwrap()).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:950	unclassified	std::fs::create_dir(&dir).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:952	unclassified	std::fs::write(&outside, body(&id(9))).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:958	unclassified	std::fs::write(dir.join(name), body(&a)).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:964	unclassified	assert_eq!(std::fs::read_to_string(&outside).unwrap(), body(&id(9)), "the target of the link is unchanged");
+hit	test	crates/slicefs-cli/src/ctl.rs:974	unclassified	File::create(dir.join(format!("{big}.req"))).unwrap().set_len(MAX_BODY + 1).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:975	unclassified	std::fs::write(dir.join(format!("{bad}.req")), b"{not json").unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:976	unclassified	std::fs::write(dir.join(format!("{schema}.req")), format!(r#"{{"schema":2,"id":"{schema}","op":"list"}}"#)).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:995	unclassified	std::fs::write(dir.join(format!("{r}.req")), body(r)).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1020	unclassified	std::fs::write(dir.join(format!("{r}.req")), body(r)).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1041	unclassified	std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1052	unclassified	std::fs::create_dir(store.join(CTL_DIR)).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1070	unclassified	std::fs::create_dir(&ctl).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1072	unclassified	let lock = File::create(ctl.join(SERVER_LOCK)).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1081	unclassified	let req = std::fs::read_dir(&ctl).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|x| x == "req"));
+hit	test	crates/slicefs-cli/src/ctl.rs:1084	unclassified	std::fs::remove_file(req).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1131	unclassified	std::fs::DirBuilder::new().mode(0o700).create(&ctl).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1136	unclassified	assert!(std::fs::symlink_metadata(ctl.join(SERVER_LOCK)).unwrap().file_type().is_file(), "server.lock is a regular file now");
+hit	test	crates/slicefs-cli/src/ctl.rs:1146	unclassified	std::fs::create_dir_all(ctl.join(SERVER_LOCK).join("x")).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1148	unclassified	assert!(std::fs::symlink_metadata(ctl.join(SERVER_LOCK)).unwrap().file_type().is_file());
+hit	test	crates/slicefs-cli/src/ctl.rs:1158	unclassified	std::fs::create_dir(&dir).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1160	unclassified	std::fs::write(&outside, b"keep").unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1162	unclassified	std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1165	unclassified	assert_eq!(std::fs::read(&outside).unwrap(), b"keep", "the target of the link is unchanged");
+hit	test	crates/slicefs-cli/src/ctl.rs:1166	unclassified	assert!(std::fs::symlink_metadata(dir.join(format!("{a}.res"))).unwrap().file_type().is_file());
+hit	test	crates/slicefs-cli/src/ctl.rs:1181	unclassified	std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1185	unclassified	assert_eq!(std::fs::read(&bin).unwrap(), bytes);
+hit	test	crates/slicefs-cli/src/ctl.rs:1186	unclassified	assert_eq!(std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777, 0o600);
+hit	test	crates/slicefs-cli/src/ctl.rs:1187	unclassified	let json = std::fs::read_to_string(dir.join(format!("{a}.res"))).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1199	unclassified	std::fs::write(&res, format!(r#"{{"schema":1,"id":"{a}","result":{{"ok":{{"registry":{{"len":{len}}}}}}},"notes":[]}}"#)).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1210	unclassified	std::fs::create_dir(&ctl).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1221	unclassified	std::fs::write(&outside, b"abc").unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1225	unclassified	assert_eq!(std::fs::read(&outside).unwrap(), b"abc");
+hit	test	crates/slicefs-cli/src/ctl.rs:1226	unclassified	std::fs::remove_file(&outside).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1229	unclassified	std::fs::write(&bin, b"abcd").unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1234	unclassified	std::fs::write(&bin, b"").unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1239	unclassified	std::fs::write(&bin, b"x").unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1240	unclassified	std::fs::write(dir.join(format!("{a}.res")), format!(r#"{{"schema":1,"id":"{a}","result":{{"error":"no"}},"notes":[]}}"#)).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1253	unclassified	std::fs::create_dir(&dir).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1255	unclassified	std::fs::write(&outside, b"keep").unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1258	unclassified	std::fs::write(dir.join(format!("{r}.req")), body(r)).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1261	unclassified	std::fs::create_dir_all(dir.join(format!("{b}.res.bin.tmp")).join("x")).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1263	unclassified	assert_eq!(std::fs::read(&outside).unwrap(), b"keep", "the target of the link is unchanged");
+hit	test	crates/slicefs-cli/src/ctl.rs:1264	unclassified	assert_eq!(std::fs::read(dir.join(format!("{a}.res.bin"))).unwrap(), b"new");
+hit	test	crates/slicefs-cli/src/ctl.rs:1277	unclassified	std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1278	unclassified	std::fs::create_dir_all(dir.join(format!("{a}.res.tmp")).join("x")).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1290	unclassified	std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
+hit	test	crates/slicefs-cli/src/ctl.rs:1291	unclassified	std::fs::create_dir_all(dir.join(format!("{a}.res.tmp")).join("x")).unwrap();
+hit	test	crates/slicefs-cli/src/expiry.rs:187	unclassified	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/src/filesystem.rs:7555	unclassified	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/slicefs-cli/src/fuse_callbacks.rs:1131	unclassified	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	prod	crates/slicefs-cli/src/fuset_watch.rs:78	unclassified	let path: PathBuf = std::fs::canonicalize(mountpoint).unwrap_or_else(|_| mountpoint.to_path_buf());
+hit	test	crates/slicefs-cli/src/fuset_watch.rs:119	unclassified	let p = std::fs::canonicalize(dir.path()).unwrap();
+hit	prod	crates/slicefs-cli/src/gc.rs:48	unclassified	use std::os::unix::fs::MetadataExt;
+hit	prod	crates/slicefs-cli/src/gc.rs:52	unclassified	let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+hit	prod	crates/slicefs-cli/src/gc.rs:54	unclassified	let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
+hit	test	crates/slicefs-cli/src/gc.rs:294	unclassified	std::fs::write(&tmp, b"not a directory").unwrap();
+hit	test	crates/slicefs-cli/src/gc.rs:300	unclassified	std::fs::remove_file(&tmp).unwrap();
+hit	prod	crates/slicefs-cli/src/header.rs:453	unclassified	let f = match std::fs::File::open(store.join(FORMAT_FILE)) {
+hit	prod	crates/slicefs-cli/src/header.rs:721	unclassified	match std::fs::read_dir(store.join(dir)) {
+hit	prod	crates/slicefs-cli/src/header.rs:759	unclassified	pub(crate) struct Flock(pub(crate) std::fs::File);
+hit	prod	crates/slicefs-cli/src/header.rs:777	unclassified	let dir = Flock(std::fs::File::open(store)?);
+hit	prod	crates/slicefs-cli/src/header.rs:782	unclassified	Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < LOCK_RETRY => std::thread::sleep(LOCK_POLL),
+hit	prod	crates/slicefs-cli/src/header.rs:788	unclassified	fn lock_result(dir: Flock, r: Result<(), std::fs::TryLockError>) -> std::io::Result<Option<StoreLock>> {
+hit	prod	crates/slicefs-cli/src/header.rs:791	unclassified	Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+hit	prod	crates/slicefs-cli/src/header.rs:792	unclassified	Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => Ok(Some(StoreLock { _dir: None })),
+hit	prod	crates/slicefs-cli/src/header.rs:793	unclassified	Err(std::fs::TryLockError::Error(e)) => Err(e),
+hit	prod	crates/slicefs-cli/src/header.rs:853	unclassified	std::fs::create_dir_all(store)?;
+hit	prod	crates/slicefs-cli/src/header.rs:860	unclassified	let linked = match std::fs::hard_link(&tmp, &format) {
+hit	prod	crates/slicefs-cli/src/header.rs:863	unclassified	Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists && !format.exists() => std::fs::rename(&tmp, &format),
+hit	prod	crates/slicefs-cli/src/header.rs:866	unclassified	let _ = std::fs::remove_file(&tmp);
+hit	prod	crates/slicefs-cli/src/header.rs:870	unclassified	Ok(()) => std::fs::File::open(store)?.sync_all(),
+hit	prod	crates/slicefs-cli/src/header.rs:888	unclassified	if let Err(e) = std::fs::rename(&tmp, store.join(FORMAT_FILE)) {
+hit	prod	crates/slicefs-cli/src/header.rs:889	unclassified	let _ = std::fs::remove_file(&tmp);
+hit	prod	crates/slicefs-cli/src/header.rs:892	unclassified	std::fs::File::open(store)?.sync_all()
+hit	prod	crates/slicefs-cli/src/header.rs:903	unclassified	let written = std::fs::File::options().write(true).create_new(true).open(&tmp).and_then(|mut f| {
+hit	prod	crates/slicefs-cli/src/header.rs:910	unclassified	let _ = std::fs::remove_file(&tmp);
+hit	test	crates/slicefs-cli/src/header.rs:1005	unclassified	let names: Vec<_> = std::fs::read_dir(&store).unwrap().map(|e| e.unwrap().file_name()).collect();
+hit	test	crates/slicefs-cli/src/header.rs:1032	unclassified	std::fs::write(other.join(FORMAT_FILE), &kept).unwrap();
+hit	test	crates/slicefs-cli/src/header.rs:1112	unclassified	std::fs::create_dir_all(d.path().join(dir)).unwrap();
+hit	test	crates/slicefs-cli/src/header.rs:1113	unclassified	std::fs::write(d.path().join(dir).join("x"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/header.rs:1121	unclassified	std::fs::create_dir_all(d.path().join("packs")).unwrap();
+hit	test	crates/slicefs-cli/src/header.rs:1122	unclassified	std::fs::create_dir_all(d.path().join("segments")).unwrap();
+hit	test	crates/slicefs-cli/src/header.rs:1460	unclassified	std::fs::write(d.path().join(FORMAT_FILE), &old).unwrap();
+hit	test	crates/slicefs-cli/src/header.rs:1473	unclassified	std::fs::write(d.path().join(FORMAT_FILE), &old).unwrap();
+hit	test	crates/slicefs-cli/src/header.rs:1476	unclassified	std::fs::write(d.path().join(FORMAT_FILE), format!("{FORMAT}{COMPAT}{line}")).unwrap();
+hit	test	crates/slicefs-cli/src/header.rs:1487	unclassified	std::fs::write(d.path().join(FORMAT_FILE), &max).unwrap();
+hit	test	crates/slicefs-cli/src/header.rs:1489	unclassified	std::fs::write(d.path().join(FORMAT_FILE), format!("{max}x")).unwrap();
+hit	test	crates/slicefs-cli/src/header.rs:1492	unclassified	std::fs::write(d.path().join(FORMAT_FILE), b"slicefs-store 8 \xff\xfe\n").unwrap();
+hit	prod	crates/slicefs-cli/src/mount.rs:145	unclassified	let _ = std::fs::remove_file(store_path.join("mount.lock"));
+hit	prod	crates/slicefs-cli/src/mount.rs:206	unclassified	std::fs::create_dir_all(&segs_dir)?;
+hit	prod	crates/slicefs-cli/src/mount.rs:211	unclassified	std::fs::File::open(&segs_dir)?.sync_all()?;
+hit	prod	crates/slicefs-cli/src/mount.rs:418	unclassified	let max_id = std::fs::read_dir(segs_dir)
+hit	prod	crates/slicefs-cli/src/mount.rs:1161	unclassified	std::fs::create_dir_all(mountpoint)
+hit	test	crates/slicefs-cli/src/mount.rs:1346	unclassified	std::fs::create_dir_all(&segs_dir).unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1437	unclassified	std::fs::write(store_dir.path().join("dictionary.bin"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1615	unclassified	std::fs::write(dir.path().join("segment-000005.seg"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1623	unclassified	std::fs::write(dir.path().join("segment-000001.seg"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1624	unclassified	std::fs::write(dir.path().join("segment-000002.seg"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1625	unclassified	std::fs::write(dir.path().join("segment-000042.seg"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1633	unclassified	std::fs::write(dir.path().join("mount.lock"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1634	unclassified	std::fs::write(dir.path().join("dictionary.bin"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1635	unclassified	std::fs::write(dir.path().join("segment-000003.seg"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1650	unclassified	std::fs::write(dir.path().join("segment-abc.seg"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1651	unclassified	std::fs::write(dir.path().join("segment-.seg"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1652	unclassified	std::fs::write(dir.path().join("notsegment-000001.seg"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1668	unclassified	std::fs::write(&lock_path, b"stale").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1742	unclassified	for e in std::fs::read_dir(&d).unwrap() {
+hit	test	crates/slicefs-cli/src/mount.rs:1745	unclassified	let m = std::fs::symlink_metadata(&p).unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1751	unclassified	let mut f = std::fs::File::open(&p).unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1798	unclassified	std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1799	unclassified	std::fs::write(p, data).unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1806	unclassified	std::fs::create_dir_all(store.join("gc-tmp")).unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1807	unclassified	std::fs::write(store.join("gc-tmp").join("bait"), b"x").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1814	unclassified	let mut f = std::fs::OpenOptions::new().append(true).open(store.join(header::FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1948	unclassified	std::fs::create_dir_all(store.join("gc-tmp")).unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:1949	unclassified	std::fs::write(store.join("gc-tmp").join("bait"), b"x").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:2034	unclassified	std::fs::write(store.join("mount.lock"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:2066	unclassified	std::fs::create_dir_all(store.join("roots")).unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:2068	unclassified	std::fs::write(&file, b"").unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:2087	unclassified	std::fs::write(store.join(header::FORMAT_FILE), header::marker(chunk_store::DEFAULT_HASHER, node)).unwrap();
+hit	test	crates/slicefs-cli/src/mount.rs:2188	unclassified	std::fs::write(store.join("mount.lock"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/mount_target.rs:577	unclassified	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/src/mount_target.rs:578	unclassified	std::fs::write(src.join("a.txt"), b"hello").unwrap();
+hit	test	crates/slicefs-cli/src/mount_target.rs:596	unclassified	let mut v: Vec<(String, u64)> = std::fs::read_dir(p.join("segments"))
+hit	prod	crates/slicefs-cli/src/online_gc.rs:81	unclassified	let _ = std::fs::write(active, b"");
+hit	prod	crates/slicefs-cli/src/online_gc.rs:93	unclassified	let _ = std::fs::remove_file(active);
+hit	prod	crates/slicefs-cli/src/online_gc.rs:99	unclassified	std::fs::metadata(active)
+hit	prod	crates/slicefs-cli/src/online_gc.rs:279	unclassified	let _ = std::fs::remove_file(store.join(ACTIVE_FILE));
+hit	prod	crates/slicefs-cli/src/online_gc.rs:280	unclassified	let _ = std::fs::remove_file(store.join(RUNNING_FILE));
+hit	prod	crates/slicefs-cli/src/online_gc.rs:285	unclassified	let requested = std::fs::rename(store.join(REQUEST_FILE), store.join(RUNNING_FILE)).is_ok();
+hit	prod	crates/slicefs-cli/src/online_gc.rs:287	unclassified	&& std::fs::read_to_string(store.join(RUNNING_FILE)).is_ok_and(|t| t.trim() == FULL);
+hit	prod	crates/slicefs-cli/src/online_gc.rs:326	unclassified	let _ = std::fs::write(store.join(RESULT_FILE), format!("{outcome}\n"));
+hit	prod	crates/slicefs-cli/src/online_gc.rs:327	unclassified	let _ = std::fs::remove_file(store.join(RUNNING_FILE));
+hit	prod	crates/slicefs-cli/src/online_gc.rs:343	unclassified	let _ = std::fs::remove_file(&result);
+hit	prod	crates/slicefs-cli/src/online_gc.rs:344	unclassified	std::fs::write(&request, if full { FULL } else { "" }).map_err(|e| format!("cannot write {}: {e}", request.display()))?;
+hit	prod	crates/slicefs-cli/src/online_gc.rs:351	unclassified	let _ = std::fs::remove_file(&request);
+hit	prod	crates/slicefs-cli/src/online_gc.rs:360	unclassified	if let Ok(text) = std::fs::read_to_string(&result)
+hit	prod	crates/slicefs-cli/src/online_gc.rs:363	unclassified	let _ = std::fs::remove_file(&result);
+hit	test	crates/slicefs-cli/src/online_gc.rs:480	unclassified	while std::fs::rename(d.join(REQUEST_FILE), d.join(RUNNING_FILE)).is_err() {
+hit	test	crates/slicefs-cli/src/online_gc.rs:483	unclassified	std::fs::write(d.join(RESULT_FILE), "ok: test\n").unwrap();
+hit	test	crates/slicefs-cli/src/online_gc.rs:484	unclassified	std::fs::remove_file(d.join(RUNNING_FILE)).unwrap();
+hit	test	crates/slicefs-cli/src/online_gc.rs:486	unclassified	std::fs::write(store.join("mount.lock"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/online_gc.rs:499	unclassified	std::fs::write(&active, b"").unwrap();
+hit	test	crates/slicefs-cli/src/online_gc.rs:501	unclassified	std::fs::File::options().write(true).open(&active).unwrap().set_modified(old).unwrap();
+hit	prod	crates/slicefs-cli/src/roots.rs:16	unclassified	use std::fs::{File, OpenOptions};
+hit	prod	crates/slicefs-cli/src/roots.rs:60	unclassified	fn try_with_retry(file: &File, shared: bool) -> Result<(), std::fs::TryLockError> {
+hit	prod	crates/slicefs-cli/src/roots.rs:65	unclassified	Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < LOCK_RETRY => std::thread::sleep(LOCK_POLL),
+hit	prod	crates/slicefs-cli/src/roots.rs:82	unclassified	std::fs::create_dir_all(store.join("roots"))?;
+hit	prod	crates/slicefs-cli/src/roots.rs:84	unclassified	let file = header::Flock(OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?);
+hit	prod	crates/slicefs-cli/src/roots.rs:87	unclassified	Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+hit	prod	crates/slicefs-cli/src/roots.rs:88	unclassified	Err(std::fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => Ok(Some(RootLock { _file: None, path })),
+hit	prod	crates/slicefs-cli/src/roots.rs:89	unclassified	Err(std::fs::TryLockError::Error(e)) => Err(e),
+hit	prod	crates/slicefs-cli/src/roots.rs:100	unclassified	let Ok(file) = File::open(&path).map(header::Flock) else {
+hit	prod	crates/slicefs-cli/src/roots.rs:105	unclassified	Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+hit	prod	crates/slicefs-cli/src/roots.rs:106	unclassified	Err(std::fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => Ok(Some(RootLock { _file: None, path })),
+hit	prod	crates/slicefs-cli/src/roots.rs:107	unclassified	Err(std::fs::TryLockError::Error(e)) => Err(e),
+hit	prod	crates/slicefs-cli/src/roots.rs:115	unclassified	let Ok(file) = File::open(Self::path(store, id)).map(header::Flock) else {
+hit	prod	crates/slicefs-cli/src/roots.rs:118	unclassified	matches!(try_with_retry(&file.0, false), Err(std::fs::TryLockError::WouldBlock))
+hit	prod	crates/slicefs-cli/src/roots.rs:124	unclassified	let _ = std::fs::remove_file(&self.path);
+hit	prod	crates/slicefs-cli/src/roots.rs:397	unclassified	File::open(&segs_dir)?.sync_all()?;
+hit	test	crates/slicefs-cli/src/roots.rs:1467	unclassified	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/src/roots.rs:1468	unclassified	std::fs::write(src.join("a.txt"), b"hello").unwrap();
+hit	test	crates/slicefs-cli/src/roots.rs:1551	unclassified	std::fs::create_dir_all(store.join("roots")).unwrap();
+hit	test	crates/slicefs-cli/src/roots.rs:1558	unclassified	std::fs::write(RootLock::path(store, &id), b"").unwrap();
+hit	test	crates/slicefs-cli/src/roots.rs:1579	unclassified	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/src/scrub.rs:906	unclassified	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/slicefs-cli/src/scrub.rs:915	unclassified	std::fs::create_dir_all(&segs_dir).unwrap();
+hit	test	crates/slicefs-cli/src/scrub.rs:954	unclassified	std::fs::write(dir.path().join("dictionary.bin"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/scrub.rs:1018	unclassified	std::fs::write(dir.path().join("mount.lock"), b"locked").unwrap();
+hit	test	crates/slicefs-cli/src/scrub.rs:1030	unclassified	std::fs::write(dir.path().join("mount.lock"), b"locked").unwrap();
+hit	test	crates/slicefs-cli/src/scrub.rs:1074	unclassified	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/slicefs-cli/src/scrub.rs:1123	unclassified	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/slicefs-cli/src/scrub.rs:1159	unclassified	let mut packs: Vec<_> = std::fs::read_dir(store.join("packs"))
+hit	test	crates/slicefs-cli/src/scrub.rs:1166	unclassified	let mut bytes = std::fs::read(&pack).unwrap();
+hit	test	crates/slicefs-cli/src/scrub.rs:1175	unclassified	std::fs::write(&pack, &bytes).unwrap();
+hit	test	crates/slicefs-cli/src/scrub.rs:1182	unclassified	std::fs::write(&pack, &bytes).unwrap();
+hit	test	crates/slicefs-cli/src/scrub.rs:1522	unclassified	std::fs::create_dir_all(store.join("segments")).unwrap();
+hit	test	crates/slicefs-cli/src/scrub.rs:1531	unclassified	let marker = std::fs::read_to_string(store.join(crate::content::FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/src/scrub.rs:1532	unclassified	std::fs::write(store.join(crate::content::FORMAT_FILE), marker.replace("test-keyed-blake3", "no-such-hash")).unwrap();
+hit	prod	crates/slicefs-cli/src/seed.rs:23	unclassified	use std::os::unix::fs::PermissionsExt;
+hit	prod	crates/slicefs-cli/src/seed.rs:76	unclassified	std::fs::create_dir_all(store_path)?;
+hit	prod	crates/slicefs-cli/src/seed.rs:81	unclassified	let source_meta = std::fs::metadata(source_dir).map_err(|e| format!("source {}: {e}", source_dir.display()))?;
+hit	prod	crates/slicefs-cli/src/seed.rs:85	unclassified	std::fs::read_dir(source_dir).map_err(|e| format!("source {}: {e}", source_dir.display()))?;
+hit	prod	crates/slicefs-cli/src/seed.rs:139	unclassified	std::fs::create_dir_all(&segs_dir)?;
+hit	prod	crates/slicefs-cli/src/seed.rs:166	unclassified	for entry in std::fs::read_dir(dir_path)? {
+hit	prod	crates/slicefs-cli/src/seed.rs:177	unclassified	let fs_meta = std::fs::metadata(&path)?;
+hit	prod	crates/slicefs-cli/src/seed.rs:197	unclassified	fs_meta: &std::fs::Metadata,
+hit	prod	crates/slicefs-cli/src/seed.rs:203	unclassified	let mut file = std::fs::File::open(path)?;
+hit	prod	crates/slicefs-cli/src/seed.rs:213	unclassified	fn file_inode_meta(fs_meta: &std::fs::Metadata, size: u64) -> InodeMeta {
+hit	prod	crates/slicefs-cli/src/seed.rs:216	unclassified	use std::os::unix::fs::MetadataExt;
+hit	prod	crates/slicefs-cli/src/seed.rs:236	unclassified	fn dir_inode_meta(fs_meta: &std::fs::Metadata) -> InodeMeta {
+hit	prod	crates/slicefs-cli/src/seed.rs:239	unclassified	use std::os::unix::fs::MetadataExt;
+hit	test	crates/slicefs-cli/src/seed.rs:309	unclassified	std::fs::write(source_dir.path().join("hello.txt"), content).unwrap();
+hit	test	crates/slicefs-cli/src/seed.rs:346	unclassified	std::fs::create_dir_all(source_dir.path().join("a").join("b")).unwrap();
+hit	test	crates/slicefs-cli/src/seed.rs:347	unclassified	std::fs::write(source_dir.path().join("top.txt"), b"top level").unwrap();
+hit	test	crates/slicefs-cli/src/seed.rs:348	unclassified	std::fs::write(source_dir.path().join("a").join("b").join("deep.txt"), b"deep file").unwrap();
+hit	test	crates/slicefs-cli/src/seed.rs:381	unclassified	std::fs::write(source_dir.path().join("big.bin"), &data).unwrap();
+hit	test	crates/slicefs-cli/src/seed.rs:406	unclassified	std::fs::write(source_dir.path().join("sized.bin"), &content).unwrap();
+hit	prod	crates/slicefs-cli/src/stats.rs:179	unclassified	use std::os::unix::fs::MetadataExt;
+hit	prod	crates/slicefs-cli/src/stats.rs:181	unclassified	if let Ok(entries) = std::fs::read_dir(dir) {
+hit	test	crates/slicefs-cli/src/stats.rs:366	unclassified	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/slicefs-cli/src/stats.rs:375	unclassified	std::fs::create_dir_all(&segs_dir).unwrap();
+hit	test	crates/slicefs-cli/src/stats.rs:436	unclassified	std::fs::write(dir.path().join("dictionary.bin"), b"").unwrap();
+hit	test	crates/slicefs-cli/src/stats.rs:516	unclassified	std::fs::write(dir.path().join("mount.lock"), b"locked").unwrap();
+hit	test	crates/slicefs-cli/src/stats.rs:527	unclassified	std::fs::write(dir.path().join("mount.lock"), b"locked").unwrap();
+hit	test	crates/slicefs-cli/src/stats.rs:566	unclassified	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/src/stats.rs:567	unclassified	std::fs::write(src.join("a.txt"), b"hello").unwrap();
+hit	test	crates/slicefs-cli/src/stats.rs:570	unclassified	let mut f = std::fs::OpenOptions::new().append(true).open(store.join("FORMAT")).unwrap();
+hit	test	crates/slicefs-cli/src/stats.rs:609	unclassified	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/src/stats.rs:610	unclassified	std::fs::write(src.join("a.txt"), b"hello").unwrap();
+hit	prod	crates/slicefs-cli/src/unmount.rs:119	unclassified	if let Ok(c) = std::fs::canonicalize(mountpoint) {
+hit	prod	crates/slicefs-cli/src/unmount.rs:235	unclassified	if let Ok(c) = std::fs::canonicalize(mountpoint) {
+hit	prod	crates/slicefs-cli/src/unmount.rs:358	unclassified	let _ = std::fs::remove_file(lock);
+hit	test	crates/slicefs-cli/src/unmount.rs:412	unclassified	std::fs::write(&lock_path, b"locked").unwrap();
+hit	test	crates/slicefs-cli/tests/boundary_salt_tests.rs:28	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/boundary_salt_tests.rs:29	test-code	std::fs::write(src.join("f"), b"ten bytes!").unwrap();
+hit	test	crates/slicefs-cli/tests/boundary_salt_tests.rs:34	test-code	std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap()
+hit	test	crates/slicefs-cli/tests/boundary_salt_tests.rs:98	test-code	let before = std::fs::read(store.join(FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/tests/boundary_salt_tests.rs:104	test-code	assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before);
+hit	test	crates/slicefs-cli/tests/boundary_salt_tests.rs:111	test-code	assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before, "{text}");
+hit	test	crates/slicefs-cli/tests/boundary_salt_tests.rs:117	test-code	assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before);
+hit	test	crates/slicefs-cli/tests/boundary_salt_tests.rs:127	test-code	let before = std::fs::read(store.join(FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/tests/boundary_salt_tests.rs:132	test-code	assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before, "{text}");
+hit	test	crates/slicefs-cli/tests/boundary_salt_tests.rs:184	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/boundary_salt_tests.rs:186	test-code	std::fs::write(src.join(format!("f{i:04}")), format!("file {i}")).unwrap();
+hit	test	crates/slicefs-cli/tests/chunk_profile_tests.rs:42	test-code	std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap()
+hit	test	crates/slicefs-cli/tests/chunk_profile_tests.rs:58	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/chunk_profile_tests.rs:60	test-code	std::fs::write(src.join("big"), &data).unwrap();
+hit	test	crates/slicefs-cli/tests/chunk_profile_tests.rs:61	test-code	std::fs::write(src.join("small"), b"ten bytes!").unwrap();
+hit	test	crates/slicefs-cli/tests/chunk_profile_tests.rs:121	test-code	for e in std::fs::read_dir(&d).unwrap() {
+hit	test	crates/slicefs-cli/tests/chunk_profile_tests.rs:124	test-code	if std::fs::symlink_metadata(&p).unwrap().is_dir() {
+hit	test	crates/slicefs-cli/tests/chunk_profile_tests.rs:129	test-code	let mut f = std::fs::File::open(&p).unwrap();
+hit	test	crates/slicefs-cli/tests/chunk_profile_tests.rs:148	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/chunk_profile_tests.rs:149	test-code	std::fs::write(src.join("one"), random_bytes(1 << 20, 0x5eed_0202)).unwrap();
+hit	test	crates/slicefs-cli/tests/chunk_profile_tests.rs:204	test-code	std::fs::write(&file, b"not a dir").unwrap();
+hit	test	crates/slicefs-cli/tests/chunk_profile_tests.rs:260	test-code	let mut f = std::fs::OpenOptions::new().append(true).open(store.join(FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/tests/commit_object_tests.rs:33	test-code	for e in std::fs::read_dir(&d).unwrap() {
+hit	test	crates/slicefs-cli/tests/commit_object_tests.rs:36	test-code	let m = std::fs::symlink_metadata(&p).unwrap();
+hit	test	crates/slicefs-cli/tests/commit_object_tests.rs:42	test-code	let mut f = std::fs::File::open(&p).unwrap();
+hit	test	crates/slicefs-cli/tests/commit_object_tests.rs:60	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/commit_object_tests.rs:61	test-code	std::fs::write(src.join("a.txt"), b"hello").unwrap();
+hit	test	crates/slicefs-cli/tests/commit_object_tests.rs:67	test-code	let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/tests/commit_object_tests.rs:101	test-code	let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/tests/commit_object_tests.rs:202	test-code	std::fs::write(source.path().join("a.txt"), b"alpha").unwrap();
+hit	test	crates/slicefs-cli/tests/commit_object_tests.rs:203	test-code	std::fs::write(source.path().join("b.txt"), b"beta").unwrap();
+hit	test	crates/slicefs-cli/tests/commit_object_tests.rs:242	test-code	std::fs::write(source.path().join("a.txt"), b"alpha").unwrap();
+hit	test	crates/slicefs-cli/tests/commit_object_tests.rs:249	test-code	std::fs::remove_file(&path).unwrap();
+hit	test	crates/slicefs-cli/tests/commit_object_tests.rs:256	test-code	let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+hit	test	crates/slicefs-cli/tests/common/mod.rs:32	test-code	std::fs::create_dir_all(store.join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/common/mod.rs:85	test-code	let mut v: Vec<(u64, PathBuf)> = std::fs::read_dir(store.join("segments")).unwrap()
+hit	test	crates/slicefs-cli/tests/crash_recovery_tests.rs:29	test-code	std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/crash_recovery_tests.rs:273	test-code	std::fs::write(store_dir.path().join("mount.lock"), b"stale pid").unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:15	test-code	use std::fs::File;
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:16	test-code	use std::os::unix::fs::PermissionsExt;
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:36	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:37	test-code	std::fs::write(src.join("a.txt"), b"hello").unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:48	test-code	.map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:85	test-code	.stdout(File::create(&out).unwrap())
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:86	test-code	.stderr(File::create(&err).unwrap())
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:102	test-code	panic!("the client ran for more than {limit:?}; stderr: {}", std::fs::read_to_string(err).unwrap_or_default());
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:106	test-code	Run { code: status.code(), stdout: std::fs::read_to_string(out).unwrap(), stderr: std::fs::read_to_string(err).unwrap() }
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:138	test-code	let mut names: Vec<String> = std::fs::read_dir(store.join("ctl"))
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:168	test-code	let file = File::open(server_lock(store)).unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:173	test-code	Err(std::fs::TryLockError::WouldBlock) if t.elapsed() < Duration::from_millis(250) => std::thread::sleep(Duration::from_millis(10)),
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:174	test-code	Err(std::fs::TryLockError::WouldBlock) => return None,
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:194	test-code	let m = std::fs::symlink_metadata(&ctl).expect("ctl/ exists");
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:228	test-code	panic!("the client ended ({s}) before it wrote a request: {}", std::fs::read_to_string(&err).unwrap_or_default());
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:279	test-code	std::fs::create_dir_all(&ctl).unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:281	test-code	std::fs::write(ctl.join(format!("{id}.req")), format!(r#"{{"schema":1,"id":"{id}","op":"list"}}"#)).unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:282	test-code	std::fs::write(ctl.join(format!("{}.running", v7(2))), b"{}").unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:283	test-code	std::fs::write(ctl.join(format!("{}.res", v7(3))), b"{}").unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:284	test-code	std::fs::write(ctl.join(format!("{}.req.tmp", v7(4))), b"{").unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:286	test-code	std::fs::write(ctl.join(format!("{}.res.bin", v7(5))), b"\x02").unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:287	test-code	std::fs::write(ctl.join(format!("{}.res.bin.tmp", v7(6))), b"\x02").unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:288	test-code	std::fs::write(ctl.join("junk"), b"x").unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:345	test-code	std::fs::write(ctl.join(format!("{first}.req")), format!(r#"{{"schema":1,"id":"{first}","op":{{"commit":{{"sel":null,"message":null,"snapshot":false,"name":null}}}}}}"#)).unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:346	test-code	std::fs::write(ctl.join(format!("{second}.req")), format!(r#"{{"schema":1,"id":"{second}","op":"list"}}"#)).unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:366	test-code	std::fs::write(store.join("ctl"), b"not a directory").unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:380	test-code	assert!(std::fs::symlink_metadata(store.join("ctl")).unwrap().is_file(), "the ctl file stays");
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:391	test-code	assert!(std::fs::symlink_metadata(store.join("ctl")).is_err(), "no ctl entry");
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:424	test-code	std::fs::write(store.join("ctl"), b"not a directory").unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:446	test-code	std::fs::write(store.join("mount.lock"), b"").unwrap();
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:1351	test-code	panic!("{tag}: the client ran for more than {GC_DEADLINE:?}; stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
+hit	test	crates/slicefs-cli/tests/ctl_spool_tests.rs:1356	test-code	Run { code: status.code(), stdout: std::fs::read_to_string(&out).unwrap(), stderr: std::fs::read_to_string(&err).unwrap() }
+hit	test	crates/slicefs-cli/tests/dirty_budget_tests.rs:105	test-code	std::fs::create_dir_all(store.join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/e2e_filesystem_tests.rs:46	test-code	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/e2e_filesystem_tests.rs:1165	test-code	std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/e2e_filesystem_tests.rs:1199	test-code	std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/e2e_filesystem_tests.rs:1327	test-code	std::fs::write(source_dir.path().join("target.txt"), b"target content").unwrap();
+hit	test	crates/slicefs-cli/tests/e2e_filesystem_tests.rs:1329	test-code	std::os::unix::fs::symlink("target.txt", source_dir.path().join("link.txt")).unwrap();
+hit	test	crates/slicefs-cli/tests/fsync_tests.rs:22	test-code	std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:22	test-code	use std::fs::{self, File, OpenOptions};
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:25	test-code	use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:64	test-code	let Ok(stat) = fs::read_to_string("/proc/1/stat") else { return };
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:65	test-code	let Ok(uptime) = fs::read_to_string("/proc/uptime") else { return };
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:84	test-code	fs::read("/proc/self/mountinfo").is_ok_and(|t| {
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:100	test-code	fs::create_dir_all(mp).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:199	test-code	fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:200	test-code	fs::write(src.join("seed.txt"), b"seed-file\n").unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:216	test-code	let mut f = File::create(path).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:229	test-code	let mut f = File::open(path).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:289	test-code	assert_eq!(fs::read(m.join("seed.txt")).unwrap(), b"seed-file\n");
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:290	test-code	assert!(fs::metadata(m).unwrap().is_dir());
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:294	test-code	fs::write(&small, b"hello").unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:295	test-code	assert_eq!(fs::read(&small).unwrap(), b"hello");
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:298	test-code	let mut f = OpenOptions::new().append(true).open(&small).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:304	test-code	let mut f = OpenOptions::new().read(true).write(true).open(&small).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:313	test-code	let e = OpenOptions::new().write(true).create_new(true).open(&small).unwrap_err();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:321	test-code	fs::set_permissions(&small, fs::Permissions::from_mode(0o600)).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:322	test-code	assert_eq!(fs::metadata(&small).unwrap().mode() & 0o777, 0o600);
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:324	test-code	let f = OpenOptions::new().write(true).open(&small).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:328	test-code	f.set_times(fs::FileTimes::new().set_accessed(t).set_modified(t)).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:331	test-code	let md = fs::metadata(&small).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:334	test-code	assert_eq!(fs::read(&small).unwrap(), b"Jello\0\0\0");
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:338	test-code	assert_eq!(fs::read(&small).unwrap(), b"Jel");
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:342	test-code	let f = OpenOptions::new().write(true).open(&small).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:361	test-code	fs::create_dir(&d).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:362	test-code	assert_eq!(fs::create_dir(&d).unwrap_err().kind(), ErrorKind::AlreadyExists);
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:364	test-code	File::create(d.join(format!("f{i:03}-{}", "x".repeat(100)))).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:366	test-code	assert_eq!(fs::read_dir(&d).unwrap().count(), 150);
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:367	test-code	File::open(&d).unwrap().sync_all().unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:368	test-code	let e = fs::remove_dir(&d).unwrap_err();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:370	test-code	for entry in fs::read_dir(&d).unwrap() {
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:371	test-code	fs::remove_file(entry.unwrap().path()).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:373	test-code	fs::remove_dir(&d).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:374	test-code	assert_eq!(fs::metadata(&d).unwrap_err().kind(), ErrorKind::NotFound);
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:377	test-code	assert_eq!(File::open(m.join("missing")).unwrap_err().kind(), ErrorKind::NotFound);
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:378	test-code	assert_eq!(fs::remove_file(m.join("missing")).unwrap_err().kind(), ErrorKind::NotFound);
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:379	test-code	assert_eq!(fs::remove_dir(m.join("missing")).unwrap_err().kind(), ErrorKind::NotFound);
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:381	test-code	assert_eq!(fs::remove_dir(&small).unwrap_err().raw_os_error(), Some(libc::ENOTDIR));
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:385	test-code	std::os::unix::fs::symlink("small.txt", &ln).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:386	test-code	assert_eq!(fs::read_link(&ln).unwrap(), Path::new("small.txt"));
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:387	test-code	assert!(fs::symlink_metadata(&ln).unwrap().file_type().is_symlink());
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:388	test-code	assert_eq!(fs::read(&ln).unwrap(), b"Jel");
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:392	test-code	fs::hard_link(&small, &hl).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:393	test-code	assert_eq!(fs::metadata(&small).unwrap().nlink(), 2);
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:394	test-code	assert_eq!(fs::read(&hl).unwrap(), b"Jel");
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:395	test-code	fs::remove_file(&hl).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:396	test-code	assert_eq!(fs::metadata(&small).unwrap().nlink(), 1);
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:402	test-code	assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:403	test-code	fs::remove_file(&fifo).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:408	test-code	fs::write(&a, b"A").unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:409	test-code	fs::rename(&a, &b).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:410	test-code	assert_eq!(fs::read(&b).unwrap(), b"A");
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:411	test-code	fs::write(&a, b"A2").unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:412	test-code	fs::rename(&a, &b).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:413	test-code	assert_eq!(fs::read(&b).unwrap(), b"A2");
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:415	test-code	fs::create_dir(&sub).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:416	test-code	fs::rename(&b, sub.join("b.txt")).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:417	test-code	fs::rename(sub.join("b.txt"), &b).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:418	test-code	fs::write(&a, b"A3").unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:430	test-code	assert_eq!(fs::read(&a).unwrap(), b"A3");
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:432	test-code	assert_eq!(fs::rename(m.join("missing"), m.join("x")).unwrap_err().kind(), ErrorKind::NotFound);
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:433	test-code	fs::remove_dir(&sub).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:447	test-code	fs::remove_file(&a).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:448	test-code	fs::remove_file(&ln).unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:467	test-code	assert_eq!(fs::read(mp.join("small.txt")).unwrap(), b"Jel");
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:468	test-code	assert_eq!(fs::read(mp.join("b.txt")).unwrap(), b"A2");
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:516	test-code	fs::write(mp.join("kept.txt"), b"kept").unwrap();
+hit	test	crates/slicefs-cli/tests/fuse_mount_tests.rs:522	test-code	assert_eq!(fs::read(mp.join("kept.txt")).unwrap(), b"kept");
+hit	test	crates/slicefs-cli/tests/gc_cli_tests.rs:28	test-code	std::fs::create_dir_all(&segs_dir).unwrap();
+hit	test	crates/slicefs-cli/tests/gc_cli_tests.rs:48	test-code	std::fs::create_dir_all(&segs_dir).unwrap();
+hit	test	crates/slicefs-cli/tests/gc_cli_tests.rs:94	test-code	std::fs::write(store_dir.path().join("mount.lock"), b"pid").unwrap();
+hit	test	crates/slicefs-cli/tests/gc_cli_tests.rs:169	test-code	assert!(!store_dir.path().join("gc-tmp").exists() || std::fs::read_dir(store_dir.path().join("gc-tmp")).unwrap().count() == 0);
+hit	test	crates/slicefs-cli/tests/gc_online_tests.rs:20	test-code	std::fs::create_dir_all(store.join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/gc_online_tests.rs:396	test-code	assert_eq!(std::fs::read_dir(dir.path().join("gc-tmp")).map(|d| d.count()).unwrap_or(0), 0, "temp files left");
+hit	test	crates/slicefs-cli/tests/gc_online_tests.rs:435	test-code	std::fs::write(dir.path().join("mount.lock"), b"").unwrap();
+hit	test	crates/slicefs-cli/tests/gc_online_tests.rs:450	test-code	std::fs::remove_file(dir.path().join("mount.lock")).unwrap();
+hit	test	crates/slicefs-cli/tests/gc_online_tests.rs:654	test-code	std::fs::create_dir_all(store.join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/gc_online_tests.rs:660	test-code	std::fs::create_dir_all(store.join("gc-tmp")).unwrap();
+hit	test	crates/slicefs-cli/tests/gc_online_tests.rs:685	test-code	assert!(!gc_tmp.exists() || std::fs::read_dir(&gc_tmp).unwrap().count() == 0, "temp files left");
+hit	test	crates/slicefs-cli/tests/gc_sweep_tests.rs:19	test-code	std::fs::create_dir_all(store.join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/gc_sweep_tests.rs:29	test-code	let vt0 = std::fs::read_dir(store.join("vt0")).map(|d| d.count()).unwrap_or(0);
+hit	test	crates/slicefs-cli/tests/hash_change_tests.rs:27	test-code	std::fs::read_dir(store.join("segments"))
+hit	test	crates/slicefs-cli/tests/hash_change_tests.rs:42	test-code	std::fs::create_dir_all(&segs).unwrap();
+hit	test	crates/slicefs-cli/tests/hash_change_tests.rs:82	test-code	std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap()
+hit	test	crates/slicefs-cli/tests/hash_change_tests.rs:93	test-code	let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/tests/hash_change_tests.rs:198	test-code	std::fs::write(src.path().join("a.txt"), b"hello").unwrap();
+hit	test	crates/slicefs-cli/tests/hash_change_tests.rs:218	test-code	std::fs::write(plain.path().join(FORMAT_FILE), plain_header()).unwrap();
+hit	test	crates/slicefs-cli/tests/hash_change_tests.rs:225	test-code	std::fs::write(old.path().join(FORMAT_FILE), five).unwrap();
+hit	test	crates/slicefs-cli/tests/hash_change_tests.rs:231	test-code	std::fs::write(plain.path().join(FORMAT_FILE), format!("{}hash sha3-1024\n", plain_header())).unwrap();
+hit	test	crates/slicefs-cli/tests/hash_change_tests.rs:269	test-code	std::fs::write(src.path().join(name), bytes).unwrap();
+hit	test	crates/slicefs-cli/tests/hash_change_tests.rs:294	test-code	std::fs::write(src.path().join("old.bin"), data(1, 100_000)).unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:77	test-code	std::fs::write(source_dir.path().join("empty.txt"), b"").unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:80	test-code	std::fs::write(source_dir.path().join("small.txt"), b"hello world").unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:84	test-code	std::fs::write(source_dir.path().join("large.bin"), &large_content).unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:88	test-code	std::fs::write(source_dir.path().join("binary.bin"), &binary_content).unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:91	test-code	std::fs::create_dir_all(source_dir.path().join("subdir/nested")).unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:92	test-code	std::fs::write(
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:97	test-code	std::fs::write(source_dir.path().join("subdir/inner.txt"), b"inner content").unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:169	test-code	std::fs::create_dir_all(source_dir.path().join("a/b/c")).unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:170	test-code	std::fs::write(source_dir.path().join("a/file_a.txt"), b"in a").unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:171	test-code	std::fs::write(source_dir.path().join("a/b/file_b.txt"), b"in b").unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:172	test-code	std::fs::write(source_dir.path().join("a/b/c/file_c.txt"), b"in c").unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:731	test-code	std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:773	test-code	std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:1250	test-code	std::fs::write(source_dir.path().join("readme.txt"), b"original readme").unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:1251	test-code	std::fs::create_dir(source_dir.path().join("docs")).unwrap();
+hit	test	crates/slicefs-cli/tests/integration_tests.rs:1252	test-code	std::fs::write(
+hit	test	crates/slicefs-cli/tests/lock_stats_report.rs:25	test-code	std::fs::create_dir_all(store.join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/memory_bound_tests.rs:140	test-code	std::fs::create_dir_all(store.join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:30	test-code	std::fs::create_dir_all(&segs_dir).unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:58	test-code	std::fs::create_dir_all(&nested).unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:68	test-code	std::fs::create_dir_all(&mount).unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:70	test-code	std::fs::create_dir_all(&mount).unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:114	test-code	std::fs::write(store_dir.path().join("dictionary.bin"), b"legacy data").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:134	test-code	std::fs::write(store_dir.path().join("mount.lock"), b"stale-pid").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:153	test-code	std::fs::write(segs_dir.join("segment-000099.seg"), b"").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:171	test-code	std::fs::write(segs_dir.join("segment-000098.seg"), b"short").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:188	test-code	std::fs::create_dir_all(&segs_dir).unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:191	test-code	std::fs::write(segs_dir.join("segment-000001.seg"), b"").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:192	test-code	std::fs::write(segs_dir.join("segment-000002.seg"), b"tiny").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:211	test-code	std::fs::create_dir_all(&segs_dir).unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:213	test-code	std::fs::write(segs_dir.join("segment-000001.seg"), b"").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:214	test-code	std::fs::write(segs_dir.join("segment-000002.seg"), [0u8; 10]).unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:488	test-code	std::fs::create_dir_all(&segs_dir).unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:534	test-code	std::fs::write(segs_dir.join("notes.txt"), b"junk").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:535	test-code	std::fs::write(segs_dir.join(".DS_Store"), b"mac junk").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:536	test-code	std::fs::write(segs_dir.join("segment-abc.seg"), b"malformed name").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:584	test-code	std::fs::write(store_dir.path().join("dictionary.bin"), b"").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:647	test-code	std::fs::write(&lock_path, b"live daemon").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_lifecycle_tests.rs:655	test-code	assert_eq!(std::fs::read(&lock_path).unwrap(), b"live daemon", "mount.lock is left in place");
+hit	test	crates/slicefs-cli/tests/mount_roots_tests.rs:30	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/mount_roots_tests.rs:31	test-code	std::fs::write(src.join("a.txt"), b"hello").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_roots_tests.rs:52	test-code	.map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
+hit	test	crates/slicefs-cli/tests/mount_roots_tests.rs:446	test-code	std::fs::write(t, b"junk bytes of a switch that did not end").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_roots_tests.rs:625	test-code	std::fs::create_dir_all(store.join("roots")).unwrap();
+hit	test	crates/slicefs-cli/tests/mount_roots_tests.rs:627	test-code	std::fs::write(&file, b"").unwrap();
+hit	test	crates/slicefs-cli/tests/mount_roots_tests.rs:865	test-code	std::fs::read_dir(store.join("segments"))
+hit	test	crates/slicefs-cli/tests/pin_expiry_tests.rs:38	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/pin_expiry_tests.rs:40	test-code	std::fs::write(src.join("a.bin"), &bytes).unwrap();
+hit	test	crates/slicefs-cli/tests/pin_expiry_tests.rs:111	test-code	std::fs::read_dir(store.join("segments"))
+hit	test	crates/slicefs-cli/tests/pin_expiry_tests.rs:355	test-code	.map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
+hit	test	crates/slicefs-cli/tests/pin_expiry_tests.rs:925	test-code	std::fs::remove_dir_all(&roots).unwrap();
+hit	test	crates/slicefs-cli/tests/pin_expiry_tests.rs:927	test-code	std::fs::write(&roots, b"not a folder").unwrap();
+hit	test	crates/slicefs-cli/tests/pin_expiry_tests.rs:940	test-code	std::fs::remove_file(&roots).unwrap();
+hit	test	crates/slicefs-cli/tests/pool_panic_tests.rs:12	test-code	use std::fs::File;
+hit	test	crates/slicefs-cli/tests/pool_panic_tests.rs:83	test-code	.stdout(File::create(&out).unwrap())
+hit	test	crates/slicefs-cli/tests/pool_panic_tests.rs:84	test-code	.stderr(File::create(&err).unwrap())
+hit	test	crates/slicefs-cli/tests/pool_panic_tests.rs:96	test-code	std::fs::read_to_string(&out).unwrap_or_default(),
+hit	test	crates/slicefs-cli/tests/pool_panic_tests.rs:97	test-code	std::fs::read_to_string(&err).unwrap_or_default()
+hit	test	crates/slicefs-cli/tests/pool_panic_tests.rs:104	test-code	stdout: std::fs::read_to_string(&out).unwrap(),
+hit	test	crates/slicefs-cli/tests/pool_panic_tests.rs:105	test-code	stderr: std::fs::read_to_string(&err).unwrap(),
+hit	test	crates/slicefs-cli/tests/registry_gc_tests.rs:34	test-code	std::fs::read_dir(store.join("segments"))
+hit	test	crates/slicefs-cli/tests/registry_gc_tests.rs:106	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/registry_gc_tests.rs:107	test-code	std::fs::write(src.join("seed.txt"), b"seed bytes").unwrap();
+hit	test	crates/slicefs-cli/tests/registry_gc_tests.rs:468	test-code	for e in std::fs::read_dir(&d).unwrap() {
+hit	test	crates/slicefs-cli/tests/registry_gc_tests.rs:470	test-code	let m = std::fs::metadata(&p).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:33	test-code	std::fs::read_dir(store.join("segments"))
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:65	test-code	std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap()
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:76	test-code	let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:86	test-code	for e in std::fs::read_dir(&d).unwrap() {
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:89	test-code	let m = std::fs::symlink_metadata(&p).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:95	test-code	let mut f = std::fs::File::open(&p).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:115	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:116	test-code	std::fs::write(src.join("big.bin"), data(1, 300 << 10)).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:117	test-code	std::fs::write(src.join("small.txt"), b"ten bytes!").unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:118	test-code	std::fs::write(src.join("empty"), b"").unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:122	test-code	std::fs::write(src.join("sparse.bin"), sparse).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:228	test-code	std::fs::create_dir_all(&tmp).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:229	test-code	std::fs::write(tmp.join("x"), b"left by a crash").unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:240	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:241	test-code	std::fs::write(src.join("a.bin"), data(7, 20 << 10)).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:288	test-code	std::fs::write(store.join("mount.lock"), b"").unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:334	test-code	std::fs::write(store.join(FORMAT_FILE), m.replace("hash blake3-256\n", "hash foo\n")).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:345	test-code	std::fs::create_dir_all(&empty).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:351	test-code	assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0, "nothing is made");
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:356	test-code	std::fs::read_dir(store.join("segments")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect()
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:388	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:390	test-code	std::fs::write(src.join(format!("f{i}")), data(100 + i, 600)).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:393	test-code	std::fs::write(src.join(format!("same{i}")), data(99, 40 << 10)).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:412	test-code	std::fs::write(store.join("mount.lock"), b"").unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:414	test-code	std::fs::remove_file(store.join("mount.lock")).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:470	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:471	test-code	std::fs::write(src.join("a.bin"), data(9, 50 << 10)).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:503	test-code	std::fs::create_dir_all(src.join("sub")).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:504	test-code	std::fs::write(src.join("big.bin"), data(11, 400 << 10)).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:505	test-code	std::fs::write(src.join("small.txt"), b"ten bytes!").unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:506	test-code	std::fs::write(src.join("empty"), b"").unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:509	test-code	let mut f = std::fs::File::create(src.join("sparse.bin")).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:514	test-code	std::fs::write(src.join("sub/a.bin"), data(13, 30 << 10)).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:515	test-code	std::fs::write(src.join("sub/b.bin"), data(13, 30 << 10)).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:628	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:629	test-code	std::fs::write(src.join("old.bin"), data(21, 1 << 20)).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:630	test-code	std::fs::write(src.join("keep.bin"), data(22, 60 << 10)).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:660	test-code	std::fs::create_dir_all(to).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:661	test-code	for e in std::fs::read_dir(from).unwrap() {
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:666	test-code	std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:793	test-code	std::fs::write(&junk, b"a switch segment cut by a crash").unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:810	test-code	segment_names(&store).into_iter().map(|n| { let b = std::fs::read(segs.join(&n)).unwrap(); (n, b) }).collect();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:814	test-code	std::fs::write(segs.join(n), b).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:826	test-code	segment_names(store).into_iter().map(|n| { let b = std::fs::read(store.join("segments").join(&n)).unwrap(); (n, b) }).collect()
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:847	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:849	test-code	std::fs::write(src.join("data"), &bytes).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:859	test-code	let pack = std::fs::read_dir(store.join("packs"))
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:863	test-code	.max_by_key(|p| std::fs::metadata(p).unwrap().len())
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:865	test-code	let mut p = std::fs::read(&pack).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:868	test-code	std::fs::write(&pack, &p).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:895	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:896	test-code	std::fs::write(src.join("a.bin"), data(1, 50 << 10)).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:914	test-code	std::fs::remove_file(&path).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:973	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:974	test-code	std::fs::write(src.join("big.bin"), data(1, 300 << 10)).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:975	test-code	std::fs::write(src.join("small.txt"), b"ten bytes!").unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:976	test-code	std::fs::write(src.join("empty"), b"").unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:1130	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:1131	test-code	std::fs::write(src.join("a.bin"), data(41, 60 << 10)).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:1132	test-code	std::fs::write(src.join("a.txt"), b"first").unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:1265	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:1266	test-code	std::fs::write(src.join("small.txt"), b"ten bytes!").unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:1324	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/rehash_tests.rs:1325	test-code	std::fs::write(src.join("a.bin"), data(51, 40 << 10)).unwrap();
+hit	test	crates/slicefs-cli/tests/replay_memory_tests.rs:108	test-code	std::fs::create_dir_all(store.join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/root_commands_tests.rs:25	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/root_commands_tests.rs:26	test-code	std::fs::write(src.join("a.txt"), b"hello").unwrap();
+hit	test	crates/slicefs-cli/tests/root_commands_tests.rs:83	test-code	std::fs::read_dir(store.join("segments"))
+hit	test	crates/slicefs-cli/tests/root_commands_tests.rs:160	test-code	std::fs::remove_file(RootLock::path(&store, &main)).unwrap();
+hit	test	crates/slicefs-cli/tests/root_commands_tests.rs:161	test-code	std::fs::write(store.join("mount.lock"), b"12345").unwrap();
+hit	test	crates/slicefs-cli/tests/root_commands_tests.rs:405	test-code	.map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
+hit	test	crates/slicefs-cli/tests/root_commands_tests.rs:1089	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/root_commands_tests.rs:1091	test-code	std::fs::write(src.join("a.bin"), &bytes).unwrap();
+hit	test	crates/slicefs-cli/tests/root_commit_tests.rs:13	test-code	use std::fs::File;
+hit	test	crates/slicefs-cli/tests/root_commit_tests.rs:34	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/root_commit_tests.rs:35	test-code	std::fs::write(src.join("a.txt"), b"hello").unwrap();
+hit	test	crates/slicefs-cli/tests/root_commit_tests.rs:182	test-code	for e in std::fs::read_dir(dir).unwrap() {
+hit	test	crates/slicefs-cli/tests/root_commit_tests.rs:189	test-code	out.push((rel, std::fs::metadata(&p).unwrap().len()));
+hit	test	crates/slicefs-cli/tests/root_commit_tests.rs:203	test-code	.map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
+hit	test	crates/slicefs-cli/tests/root_commit_tests.rs:512	test-code	.stdout(File::create(&out).unwrap())
+hit	test	crates/slicefs-cli/tests/root_commit_tests.rs:513	test-code	.stderr(File::create(&err).unwrap())
+hit	test	crates/slicefs-cli/tests/root_commit_tests.rs:524	test-code	panic!("the client ran for more than {DEADLINE:?}; stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
+hit	test	crates/slicefs-cli/tests/root_commit_tests.rs:528	test-code	Run { code: status.code(), stdout: std::fs::read_to_string(&out).unwrap(), stderr: std::fs::read_to_string(&err).unwrap() }
+hit	test	crates/slicefs-cli/tests/scrub_report_tests.rs:57	test-code	let pack = std::fs::read_dir(store.join("packs"))
+hit	test	crates/slicefs-cli/tests/scrub_report_tests.rs:61	test-code	.max_by_key(|p| std::fs::metadata(p).unwrap().len())
+hit	test	crates/slicefs-cli/tests/scrub_report_tests.rs:63	test-code	let mut p = std::fs::read(&pack).unwrap();
+hit	test	crates/slicefs-cli/tests/scrub_report_tests.rs:66	test-code	std::fs::write(&pack, &p).unwrap();
+hit	test	crates/slicefs-cli/tests/scrub_report_tests.rs:78	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/scrub_report_tests.rs:80	test-code	std::fs::write(src.join("a.bin"), &bytes).unwrap();
+hit	test	crates/slicefs-cli/tests/scrub_report_tests.rs:81	test-code	std::fs::write(src.join("b.bin"), &bytes).unwrap();
+hit	test	crates/slicefs-cli/tests/scrub_report_tests.rs:149	test-code	std::fs::create_dir(&odd).unwrap();
+hit	test	crates/slicefs-cli/tests/scrub_report_tests.rs:163	test-code	std::fs::write(dir.path().join("dictionary.bin"), b"").unwrap();
+hit	test	crates/slicefs-cli/tests/scrub_report_tests.rs:175	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/scrub_report_tests.rs:176	test-code	std::fs::write(src.join("a.bin"), data(41, 64 << 10)).unwrap();
+hit	test	crates/slicefs-cli/tests/scrub_report_tests.rs:219	test-code	let next = std::fs::read_dir(store.join("segments"))
+hit	test	crates/slicefs-cli/tests/scrub_report_tests.rs:250	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/scrub_report_tests.rs:251	test-code	std::fs::write(src.join("big.bin"), big).unwrap();
+hit	test	crates/slicefs-cli/tests/statfs_tests.rs:187	test-code	std::fs::read_dir(&vt0_path)
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:27	test-code	for e in std::fs::read_dir(&d).unwrap() {
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:30	test-code	let m = std::fs::symlink_metadata(&p).unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:36	test-code	let mut f = std::fs::File::open(&p).unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:56	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:57	test-code	std::fs::write(src.join("a.txt"), b"hello").unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:63	test-code	let mut f = std::fs::OpenOptions::new().append(true).open(store.join(FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:133	test-code	std::fs::write(store.join("mount.lock"), b"").unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:171	test-code	std::fs::remove_file(store.join(FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:185	test-code	let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:187	test-code	std::fs::write(store.join(FORMAT_FILE), format!("slicefs-store 6 (metadata and file content in packs, tagged object IDs)\n{rest}")).unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:202	test-code	let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:204	test-code	std::fs::write(store.join(FORMAT_FILE), format!("slicefs-store 7 (store header with feature flags)\n{rest}")).unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:221	test-code	let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:223	test-code	std::fs::write(store.join(FORMAT_FILE), format!("slicefs-store 8 (store header with feature flags, prolly metadata maps)\n{hash_line}\n")).unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:234	test-code	std::fs::write(store.join(FORMAT_FILE), kept.join("\n") + "\n").unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:310	test-code	let text = std::fs::read_to_string(dir.path().join("store").join(FORMAT_FILE)).unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:320	test-code	std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:330	test-code	std::fs::create_dir_all(&empty).unwrap();
+hit	test	crates/slicefs-cli/tests/store_header_tests.rs:340	test-code	assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0, "nothing is made");
+hit	test	crates/slicefs-cli/tests/stress_harness.rs:1573	test-code	let status = std::fs::read_to_string("/proc/self/status").ok()?;
+hit	test	crates/slicefs-cli/tests/stress_harness.rs:1602	test-code	let st = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+hit	test	crates/slicefs-cli/tests/temp_branch_tests.rs:37	test-code	std::fs::create_dir_all(&src).unwrap();
+hit	test	crates/slicefs-cli/tests/temp_branch_tests.rs:38	test-code	std::fs::write(src.join("a.txt"), b"hello").unwrap();
+hit	test	crates/slicefs-cli/tests/temp_branch_tests.rs:63	test-code	.map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
+hit	test	crates/slicefs-cli/tests/temp_branch_tests.rs:105	test-code	std::fs::read_dir(store.join("segments"))
+hit	test	crates/slicefs-cli/tests/temp_branch_tests.rs:933	test-code	.stdout(std::fs::File::create(&out).unwrap())
+hit	test	crates/slicefs-cli/tests/temp_branch_tests.rs:934	test-code	.stderr(std::fs::File::create(&err).unwrap())
+hit	test	crates/slicefs-cli/tests/temp_branch_tests.rs:945	test-code	panic!("the client ran for more than 30 s; stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
+hit	test	crates/slicefs-cli/tests/temp_branch_tests.rs:949	test-code	(status.code(), std::fs::read_to_string(&out).unwrap(), std::fs::read_to_string(&err).unwrap())
+hit	test	crates/slicefs-cli/tests/write_log_replay_tests.rs:358	test-code	std::fs::read_dir(store.join("segments")).unwrap()
+hit	test	crates/slicefs-cli/tests/write_log_replay_tests.rs:397	test-code	let f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
+hit	test	crates/slicefs-cli/tests/write_log_replay_tests.rs:1048	test-code	.map(|p| { let b = std::fs::read(&p).unwrap(); (p, b) }).collect();
+hit	test	crates/slicefs-cli/tests/write_log_replay_tests.rs:1055	test-code	std::fs::write(&p, b).unwrap();
+hit	test	crates/slicefs-cli/tests/write_log_replay_tests.rs:1058	test-code	let f = std::fs::OpenOptions::new().write(true).open(&root_seg).unwrap();
+hit	test	crates/slicefs-cli/tests/write_log_replay_tests.rs:1185	test-code	let f = std::fs::OpenOptions::new().write(true).open(old).unwrap();
+hit	test	crates/slicefs-cli/tests/write_log_replay_tests.rs:1213	test-code	let f = std::fs::OpenOptions::new().write(true).open(old).unwrap();
+file	benchmarks/chunk-bench/src/main.rs	bench	0	0	3	0
+file	benchmarks/index-bench/src/backend.rs	bench	0	0	12	0
+file	benchmarks/index-bench/src/main.rs	bench	0	0	14	0
+file	benchmarks/index-bench/tests/cli_tests.rs	bench	0	0	5	0
+file	benchmarks/prolly-bench/src/main.rs	bench	0	0	7	0
+file	benchmarks/prolly-bench/src/whole.rs	bench	0	0	11	0
+file	crates/cas-local/src/disk_block_store.rs	unclassified	6	2	0	0
+file	crates/chunk-store/examples/chunk_profile_bench.rs	test-code	0	11	0	0
+file	crates/chunk-store/src/extsort.rs	unclassified	14	7	0	0
+file	crates/chunk-store/src/lib.rs	unclassified	1	1	0	0
+file	crates/chunk-store/src/pack_io.rs	unclassified	0	0	0	24
+file	crates/chunk-store/tests/gc_full_tests.rs	test-code	0	7	0	0
+file	crates/chunk-store/tests/gc_tests.rs	test-code	0	5	0	0
+file	crates/chunk-store/tests/mapped_run_tests.rs	test-code	0	5	0	0
+file	crates/chunk-store/tests/punch_tests.rs	test-code	0	2	0	0
+file	crates/chunk-store/tests/store_tests.rs	test-code	0	9	0	0
+file	crates/metadata/src/gc/mod.rs	unclassified	0	5	0	0
+file	crates/metadata/src/mount_lock.rs	unclassified	2	0	0	0
+file	crates/metadata/src/rehash/map.rs	unclassified	5	1	0	0
+file	crates/metadata/src/segment/mod.rs	unclassified	2	0	0	0
+file	crates/metadata/src/segment/reader.rs	unclassified	2	0	0	0
+file	crates/metadata/src/segment/switch.rs	unclassified	7	11	0	0
+file	crates/metadata/src/segment/writer.rs	unclassified	4	0	0	0
+file	crates/metadata/src/wal/buffered.rs	wal	2	0	0	0
+file	crates/metadata/src/wal/flush_on_fsync.rs	wal	0	2	0	0
+file	crates/metadata/src/wal/mod.rs	wal	8	1	0	0
+file	crates/metadata/src/wal/per_op.rs	wal	1	2	0	0
+file	crates/metadata/tests/commit_tests.rs	test-code	0	2	0	0
+file	crates/metadata/tests/gc_prolly_tests.rs	test-code	0	1	0	0
+file	crates/metadata/tests/gc_tests.rs	test-code	0	1	0	0
+file	crates/metadata/tests/ref_race_tests.rs	test-code	0	2	0	0
+file	crates/metadata/tests/ref_scale_bench.rs	test-code	0	1	0	0
+file	crates/metadata/tests/segment_frame_tests.rs	test-code	0	6	0	0
+file	crates/metadata/tests/segment_registry_tests.rs	test-code	0	11	0	0
+file	crates/metadata/tests/segment_store_tests.rs	test-code	0	4	0	0
+file	crates/metadata/tests/segment_tests.rs	test-code	0	3	0	0
+file	crates/metadata/tests/wal_tests.rs	test-code	0	2	0	0
+file	crates/metadata/tests/wal_write_behind_tests.rs	test-code	0	3	0	0
+file	crates/metadata/tests/write_log_tests.rs	test-code	0	4	0	0
+file	crates/slicefs-cli/examples/crash_load/check.rs	test-code	0	16	0	0
+file	crates/slicefs-cli/examples/crash_load/journal.rs	test-code	0	4	0	0
+file	crates/slicefs-cli/examples/crash_load/load.rs	test-code	0	10	0	0
+file	crates/slicefs-cli/examples/crash_load/main.rs	test-code	0	7	0	0
+file	crates/slicefs-cli/examples/crash_load/refs.rs	test-code	0	14	0	0
+file	crates/slicefs-cli/src/backend.rs	unclassified	2	1	0	0
+file	crates/slicefs-cli/src/commit_timer.rs	unclassified	0	1	0	0
+file	crates/slicefs-cli/src/content.rs	unclassified	2	2	0	0
+file	crates/slicefs-cli/src/ctl.rs	unclassified	32	50	0	0
+file	crates/slicefs-cli/src/expiry.rs	unclassified	0	1	0	0
+file	crates/slicefs-cli/src/filesystem.rs	unclassified	0	1	0	0
+file	crates/slicefs-cli/src/fuse_callbacks.rs	unclassified	0	1	0	0
+file	crates/slicefs-cli/src/fuset_watch.rs	unclassified	1	1	0	0
+file	crates/slicefs-cli/src/gc.rs	unclassified	3	2	0	0
+file	crates/slicefs-cli/src/header.rs	unclassified	19	12	0	0
+file	crates/slicefs-cli/src/mount.rs	unclassified	5	28	0	0
+file	crates/slicefs-cli/src/mount_target.rs	unclassified	0	3	0	0
+file	crates/slicefs-cli/src/online_gc.rs	unclassified	14	6	0	0
+file	crates/slicefs-cli/src/roots.rs	unclassified	16	5	0	0
+file	crates/slicefs-cli/src/scrub.rs	unclassified	0	14	0	0
+file	crates/slicefs-cli/src/seed.rs	unclassified	13	6	0	0
+file	crates/slicefs-cli/src/stats.rs	unclassified	2	10	0	0
+file	crates/slicefs-cli/src/unmount.rs	unclassified	3	1	0	0
+file	crates/slicefs-cli/tests/boundary_salt_tests.rs	test-code	0	11	0	0
+file	crates/slicefs-cli/tests/chunk_profile_tests.rs	test-code	0	11	0	0
+file	crates/slicefs-cli/tests/commit_object_tests.rs	test-code	0	12	0	0
+file	crates/slicefs-cli/tests/common/mod.rs	test-code	0	2	0	0
+file	crates/slicefs-cli/tests/crash_recovery_tests.rs	test-code	0	2	0	0
+file	crates/slicefs-cli/tests/ctl_spool_tests.rs	test-code	0	32	0	0
+file	crates/slicefs-cli/tests/dirty_budget_tests.rs	test-code	0	1	0	0
+file	crates/slicefs-cli/tests/e2e_filesystem_tests.rs	test-code	0	5	0	0
+file	crates/slicefs-cli/tests/fsync_tests.rs	test-code	0	1	0	0
+file	crates/slicefs-cli/tests/fuse_mount_tests.rs	test-code	0	69	0	0
+file	crates/slicefs-cli/tests/gc_cli_tests.rs	test-code	0	4	0	0
+file	crates/slicefs-cli/tests/gc_online_tests.rs	test-code	0	7	0	0
+file	crates/slicefs-cli/tests/gc_sweep_tests.rs	test-code	0	2	0	0
+file	crates/slicefs-cli/tests/hash_change_tests.rs	test-code	0	10	0	0
+file	crates/slicefs-cli/tests/integration_tests.rs	test-code	0	16	0	0
+file	crates/slicefs-cli/tests/lock_stats_report.rs	test-code	0	1	0	0
+file	crates/slicefs-cli/tests/memory_bound_tests.rs	test-code	0	1	0	0
+file	crates/slicefs-cli/tests/mount_lifecycle_tests.rs	test-code	0	21	0	0
+file	crates/slicefs-cli/tests/mount_roots_tests.rs	test-code	0	7	0	0
+file	crates/slicefs-cli/tests/pin_expiry_tests.rs	test-code	0	7	0	0
+file	crates/slicefs-cli/tests/pool_panic_tests.rs	test-code	0	7	0	0
+file	crates/slicefs-cli/tests/registry_gc_tests.rs	test-code	0	5	0	0
+file	crates/slicefs-cli/tests/rehash_tests.rs	test-code	0	64	0	0
+file	crates/slicefs-cli/tests/replay_memory_tests.rs	test-code	0	1	0	0
+file	crates/slicefs-cli/tests/root_commands_tests.rs	test-code	0	8	0	0
+file	crates/slicefs-cli/tests/root_commit_tests.rs	test-code	0	10	0	0
+file	crates/slicefs-cli/tests/scrub_report_tests.rs	test-code	0	14	0	0
+file	crates/slicefs-cli/tests/statfs_tests.rs	test-code	0	1	0	0
+file	crates/slicefs-cli/tests/store_header_tests.rs	test-code	0	19	0	0
+file	crates/slicefs-cli/tests/stress_harness.rs	test-code	0	2	0	0
+file	crates/slicefs-cli/tests/temp_branch_tests.rs	test-code	0	8	0	0
+file	crates/slicefs-cli/tests/write_log_replay_tests.rs	test-code	0	7	0	0
+switch	hold_syncs	287	crates/chunk-store/src/lock_tail_tests.rs:68	put_and_read_pass_a_held_seal_join	test	-
+switch	hold_syncs	287	crates/chunk-store/src/lock_tail_tests.rs:85	put_and_read_pass_a_held_seal_join	test	-
+switch	hold_syncs	287	crates/chunk-store/src/lock_tail_tests.rs:139	put_and_read_pass_a_held_keep_cap_wait	test	-
+switch	hold_syncs	287	crates/chunk-store/src/lock_tail_tests.rs:151	put_and_read_pass_a_held_keep_cap_wait	test	-
+switch	hold_syncs	287	crates/chunk-store/src/lock_tail_tests.rs:286	phase_two_sync	helper	-
+switch	hold_syncs	287	crates/chunk-store/src/lock_tail_tests.rs:294	phase_two_sync	helper	-
+switch	hold_syncs	287	crates/chunk-store/src/lock_tail_tests.rs:330	put_and_read_pass_a_held_index_flush_sync	test	-
+switch	hold_syncs	287	crates/chunk-store/src/lock_tail_tests.rs:342	put_and_read_pass_a_held_index_flush_sync	test	-
+switch	hold_syncs	287	crates/chunk-store/src/retry.rs:622	a_handle_sync_drops_the_copies_made_before_it	test	-
+switch	hold_syncs	287	crates/chunk-store/src/retry.rs:626	a_handle_sync_drops_the_copies_made_before_it	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:172	a_write_does_not_wait_for_a_slow_background_sync	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:182	a_write_does_not_wait_for_a_slow_background_sync	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:193	a_write_waits_for_the_sync_at_the_cap	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:204	a_write_waits_for_the_sync_at_the_cap	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:236	sync_waits_for_the_background_sync_and_the_rest	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:251	sync_waits_for_the_background_sync_and_the_rest	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:265	writes_after_the_start_of_a_background_sync_are_kept_until_synced	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:275	writes_after_the_start_of_a_background_sync_are_kept_until_synced	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:288	a_put_that_fills_a_pack_does_not_wait_for_its_seal	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:308	a_put_that_fills_a_pack_does_not_wait_for_its_seal	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:324	puts_go_on_while_a_store_sync_waits_for_the_disk	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:342	puts_go_on_while_a_store_sync_waits_for_the_disk	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:361	puts_go_on_while_a_store_sync_waits_for_a_seal	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:380	puts_go_on_while_a_store_sync_waits_for_a_seal	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:436	a_put_that_waits_too_long_for_a_sync_gives_a_busy_error_and_the_store_goes_on	test	-
+switch	hold_syncs	287	crates/chunk-store/tests/retry_tests.rs:457	a_put_that_waits_too_long_for_a_sync_gives_a_busy_error_and_the_store_goes_on	test	-
+switch	hold_syncs	287	crates/slicefs-cli/tests/store_busy_tests.rs:114	with_slow_disk	helper	-
+switch	hold_syncs	287	crates/slicefs-cli/tests/store_busy_tests.rs:122	with_slow_disk	helper	-
+switch	hold_syncs	287	crates/slicefs-cli/tests/store_busy_tests.rs:190	a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit	test	-
+switch	hold_syncs	287	crates/slicefs-cli/tests/store_busy_tests.rs:200	a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit	test	-
+switch	hold_syncs	287	crates/slicefs-cli/tests/store_busy_tests.rs:247	a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again	test	-
+switch	hold_syncs	287	crates/slicefs-cli/tests/store_busy_tests.rs:268	a_flusher_step_that_meets_a_busy_store_is_not_an_error_and_goes_again	test	-
+total	prod=166	test=675	bench=52	excluded=24	files=94	switches=1	sites=32
