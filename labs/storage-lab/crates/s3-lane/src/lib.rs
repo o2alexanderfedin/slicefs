@@ -12,6 +12,7 @@
 pub mod race;
 
 use std::fmt;
+use std::future::Future;
 use std::io::{Read, Write};
 use std::pin::{pin, Pin};
 use std::task::{Context, Poll};
@@ -160,6 +161,23 @@ impl S3Lane {
             client: Client::from_conf(config),
             bucket: ep.bucket.clone(),
         })
+    }
+
+    /// The client, for a call that this type does not have. Its settings are
+    /// those of this type: no retry, and no server but the local one.
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// Runs a future of [`Self::client`] to its end, on the private runtime.
+    /// Never call it from a tokio worker.
+    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.rt.block_on(future)
+    }
+
+    /// The bucket of this lane.
+    pub fn bucket(&self) -> &str {
+        &self.bucket
     }
 
     /// Creates the bucket of this lane. A bucket that we already own is fine.
