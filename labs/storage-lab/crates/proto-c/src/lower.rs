@@ -11,6 +11,10 @@
 //! A pack is written once, in one call or in parts. Nobody writes a pack at
 //! an offset that the caller picks.
 //!
+//! A failed sync loses the changes of all sessions, and only the caller sees
+//! the error. So it leaves a note, and each sync looks for a new note after it
+//! gave Ok. The note of a failed sync of the log is in the log.
+//!
 //! A call that gave Transient or TimedOut changed nothing and is made again.
 //! A call that gave Ambiguous is made again only when that does no harm.
 
@@ -82,6 +86,8 @@ pub enum RootKey {
     Head,
     /// The packs that a GC removes.
     Doomed,
+    /// Changes when a sync of blobs or refs failed. Only its version counts.
+    Lost,
 }
 
 /// Small values with compare and swap.
@@ -121,7 +127,7 @@ pub trait Scratch: Send + Sync {
 /// The tries of one call.
 const TRIES: usize = 3;
 
-fn unchanged(k: ErrorKind) -> bool {
+pub fn unchanged(k: ErrorKind) -> bool {
     matches!(k, ErrorKind::Transient | ErrorKind::TimedOut)
 }
 
@@ -143,6 +149,17 @@ fn again<T>(when: fn(ErrorKind) -> bool, mut f: impl FnMut() -> Result<T>) -> Re
 pub struct Spaces {
     world: Arc<dyn World>,
     durable: bool,
+    refs_durable: bool,
+    /// The note that was there before this session did anything.
+    note: Option<Version>,
+}
+
+/// The `op` of the error after a failed sync of another session.
+pub const OTHER_SYNC: &str = "sync of another session";
+
+/// The bytes that another session wrote or that this one wrote can be lost.
+pub fn other_sync() -> StoreError {
+    StoreError::with(ErrorKind::Io, OTHER_SYNC, "it failed; open again")
 }
 
 impl Spaces {
@@ -151,10 +168,43 @@ impl Spaces {
         if world.blobs().is_none() || world.refs().is_none() || world.log().is_none() {
             return Err(StoreError::new(ErrorKind::Unsupported, "open"));
         }
-        Ok(Spaces {
+        let durable = |s| world.crash_model(s) == CrashModel::AckDurable;
+        let mut s = Spaces {
             world: world.clone(),
-            durable: world.crash_model(Space::Blob) == CrashModel::AckDurable,
-        })
+            durable: durable(Space::Blob),
+            refs_durable: durable(Space::Ref),
+            note: None,
+        };
+        s.note = s.last_note()?;
+        Ok(s)
+    }
+
+    fn last_note(&self) -> Result<Option<Version>> {
+        Ok(Roots::get(self, RootKey::Lost)?.map(|(_, v)| v))
+    }
+
+    /// Ends a sync. After Ok nobody has lost what this session wrote.
+    fn synced(&self, r: Result<()>) -> Result<()> {
+        match r {
+            Ok(()) if self.last_note()? != self.note => Err(other_sync()),
+            Err(e) if !unchanged(e.kind) => {
+                // This session is broken in any case.
+                let _ = self.leave_note();
+                Err(e)
+            }
+            r => r,
+        }
+    }
+
+    fn leave_note(&self) -> Result<()> {
+        let old = self.last_note()?;
+        for _ in 0..TRIES {
+            // After an error a note can be there all the same.
+            if self.swap(RootKey::Lost, old.as_ref(), b"lost").is_ok() || self.last_note()? != old {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn blobs(&self) -> &dyn BlobSpace {
@@ -304,7 +354,7 @@ impl Packs for Spaces {
         if self.durable {
             return Ok(());
         }
-        again(unchanged, || self.blobs().sync())
+        self.synced(again(unchanged, || self.blobs().sync()))
     }
 }
 
@@ -312,6 +362,7 @@ fn ref_name(key: RootKey) -> &'static str {
     match key {
         RootKey::Head => "head",
         RootKey::Doomed => "doomed",
+        RootKey::Lost => "lost",
     }
 }
 
@@ -325,10 +376,10 @@ impl Roots for Spaces {
     }
 
     fn barrier(&self) -> Result<()> {
-        if self.durable {
+        if self.refs_durable {
             return Ok(());
         }
-        again(unchanged, || self.refs().sync())
+        self.synced(again(unchanged, || self.refs().sync()))
     }
 }
 
@@ -461,7 +512,9 @@ impl TempScratch {
     pub fn new(world: &Arc<dyn World>) -> Self {
         let dir = match world.location() {
             Location::S3 { local, .. } => local,
-            Location::Memory | Location::Dir(_) => std::env::temp_dir(),
+            // The system folder for such files can be in RAM.
+            Location::Dir(dir) => dir,
+            Location::Memory => std::env::temp_dir(),
         };
         TempScratch {
             dir,

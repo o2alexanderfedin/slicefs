@@ -302,7 +302,11 @@ pub fn publish(
     let passed = std::cell::Cell::new(false);
     let other = |now: Option<(Vec<u8>, Version)>, unsure: bool| {
         if let (Some((v, version)), true) = (now, unsure) {
-            let by = HeadValue::from_bytes(&v)?.by;
+            let now = HeadValue::from_bytes(&v);
+            // The swap can have worked.
+            let by = now
+                .map_err(|e| StoreError::with(ErrorKind::Ambiguous, "root.swap", e))?
+                .by;
             if by == new.by {
                 passed.set(true);
                 return Ok(version);
@@ -404,11 +408,21 @@ impl Doomed {
         let list: Vec<(u64, u64)> = packs.iter().map(|p| (p.num, p.len)).collect();
         pairs(&list, &mut v);
         proven.write(&mut v);
-        // Only a newer Writer swaps it beside this one.
-        let other = |_, _| err(ErrorKind::CasConflict, "epoch");
+        // A newer Writer swaps it beside this one. Or an earlier request of
+        // this session came late: then the value is read again.
+        let late = std::cell::Cell::new(false);
+        let other = |now: Option<(Vec<u8>, Version)>, _| {
+            let epoch = now.and_then(|(v, _)| Some(u64_at(open(&v, DOOM_MAGIC, 8).ok()?, 0)));
+            late.set(epoch == Some(ep.0));
+            err(ErrorKind::CasConflict, "epoch")
+        };
         let expected = self.version.as_ref();
         let new = swap(roots, RootKey::Doomed, expected, &seal(v), &other);
-        self.unsure = matches!(&new, Err(e) if e.kind == ErrorKind::Ambiguous);
+        let late = late.get();
+        self.unsure = late || matches!(&new, Err(e) if e.kind == ErrorKind::Ambiguous);
+        if late {
+            return err(ErrorKind::Transient, "root.swap");
+        }
         let new = new?;
         self.epoch = ep.0;
         self.version = Some(new);

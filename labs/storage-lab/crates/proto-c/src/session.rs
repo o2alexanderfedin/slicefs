@@ -4,7 +4,7 @@
 use crate::engine::{GcId, GcPace, ObjectEngine};
 use crate::host::{HostEngine, Lower, Tuning};
 use crate::log::{self, Log};
-use crate::lower::{Journal, Packs, Roots, Spaces, scratch};
+use crate::lower::{Journal, OTHER_SYNC, Packs, Roots, Spaces, scratch};
 use crate::pack::corrupt;
 use crate::root::{self, Doomed, err};
 use lab_facade::{
@@ -33,26 +33,45 @@ pub struct CSession {
 
 /// Opens the store.
 pub fn open(world: &Arc<dyn World>, mode: OpenMode, t: Tuning) -> Result<Arc<dyn Session>> {
-    let low = Arc::new(Spaces::new(world)?);
     let s = match mode {
         OpenMode::Reader => {
+            let low = Arc::new(Spaces::new(world)?);
             let head = root::load(&*low)?.map(|(v, _)| v).unwrap_or_default();
             let doomed = Doomed::load(&*low)?;
             session(world, &low, mode, head, doomed, None, t)
         }
         OpenMode::Writer => {
-            let head = root::take_epoch(&*low)?;
-            let epoch = Epoch(head.epoch);
-            // A newer Writer can open beside this one. Then this one fails,
-            // and it changes nothing that the newer one needs.
-            fenced(&*low, epoch, writer(world, &low, head, t)).map_err(|e| match e.kind {
-                // Nothing that a caller can see was published.
-                ErrorKind::Ambiguous => StoreError::with(ErrorKind::Transient, "open", e),
-                _ => e,
-            })
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                // Each try looks for the notes of failed syncs from its start.
+                let low = Arc::new(Spaces::new(world)?);
+                let head = root::take_epoch(&*low)?;
+                let epoch = Epoch(head.epoch);
+                // A newer Writer can open beside this one. Then this one
+                // fails, and it changes nothing that the newer one needs.
+                match fenced(&*low, epoch, writer(world, &low, head, t)) {
+                    Err(e) if tries < TRIES && once_more(&*low, epoch, &e) => {}
+                    Err(e) if e.kind == ErrorKind::Ambiguous => {
+                        // Nothing that a caller can see was published.
+                        break Err(StoreError::with(ErrorKind::Transient, "open", e));
+                    }
+                    r => break r,
+                }
+            }
         }
     };
     Ok(Arc::new(s?))
+}
+
+/// The tries of an open.
+const TRIES: usize = 8;
+
+/// An open starts again when a sync of another session failed beside it, or
+/// when a crash after a failed sync took its epoch back and an older session
+/// used the same one.
+fn once_more(roots: &dyn Roots, epoch: Epoch, e: &StoreError) -> bool {
+    (e.op == OTHER_SYNC || e.kind == ErrorKind::CasConflict) && root::check(roots, epoch).is_ok()
 }
 
 fn writer(
@@ -280,17 +299,16 @@ impl Session for CSession {
         let Some(log) = &self.log else {
             return Ok(());
         };
-        let end = log.before_sync();
-        self.engine.log_sync(&*self.journal)?;
-        log.after_sync(end);
-        Ok(())
+        self.engine.log_sync(log)
     }
 
     fn replay(&self, f: &mut dyn FnMut(Lsn, &[u8]) -> Result<()>) -> Result<()> {
         self.count("call.replay");
-        let head = root::load(&*self.roots)?
-            .map(|(v, _)| v)
-            .unwrap_or_default();
+        let head = || {
+            Ok(root::load(&*self.roots)?
+                .map(|(v, _)| v)
+                .unwrap_or_default())
+        };
         log::replay(&*self.journal, &head, f)
     }
 

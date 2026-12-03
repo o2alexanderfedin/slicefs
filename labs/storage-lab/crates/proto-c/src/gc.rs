@@ -316,7 +316,7 @@ impl HostEngine {
         self.check(ep)?;
         // A GC that ends now keeps its pins until then.
         let doomed = self.doomed.lock().unwrap();
-        self.heal()?;
+        self.heal(&doomed)?;
         let left = self.take_in(&doomed.packs)?;
         self.seal()?;
         let job = Arc::new(Mutex::new(Job {
@@ -377,12 +377,23 @@ impl HostEngine {
         let mut remove = victims.remove;
         if !missing {
             remove.extend(&job.left);
-            remove.extend(self.state().damaged.values().map(|(id, _)| *id));
+            // A part of a pack can be in the index, and a live object too.
+            let st = self.state();
+            let lost = st.damaged.iter().filter(|(n, _)| !st.packs.contains_key(n));
+            remove.extend(
+                lost.map(|(_, (id, _))| *id)
+                    .filter(|_| st.suspect.is_empty()),
+            );
         }
         self.compact(&victims.copy, &mut remove, &mut job.report.copied_bytes)?;
         if !remove.is_empty() {
             // A newer copy of an object can be in the open pack.
-            self.flush()?;
+            self.flush_in(&doomed)?;
+            if !self.state().suspect.is_empty() {
+                // The place of an object can be in a pack that is lost. Then
+                // an older copy is the only one.
+                remove.clear();
+            }
         }
         for part in remove.chunks(DOOMED) {
             doomed.publish(&*self.roots, ep, part.to_vec(), self.proven())?;
@@ -392,6 +403,7 @@ impl HostEngine {
             for p in part {
                 st.packs.remove(&p.num);
                 st.damaged.remove(&p.num);
+                st.suspect.remove(&p.num);
             }
         }
         {
@@ -429,8 +441,9 @@ impl HostEngine {
             Ok(())
         })?;
         let mut cut = Vec::new();
-        let mut unproven = Vec::new();
         for (id, len) in new {
+            // Until all its entries are in the index.
+            self.state().damaged.insert(id.num, (id, len));
             let damaged = match is_cut(id, len) {
                 true if !self.state().proven.has(id.num) => {
                     cut.push(id);
@@ -438,20 +451,17 @@ impl HostEngine {
                 }
                 true => true,
                 false => match self.adopt(id, len) {
-                    Ok(p) => {
-                        unproven.push(p);
-                        false
-                    }
+                    Ok(_) => false,
                     Err(e) if e.kind == ErrorKind::Corrupt => true,
                     Err(e) if e.kind == ErrorKind::NotFound => false,
                     Err(e) => return Err(e),
                 },
             };
-            if damaged {
-                self.state().damaged.insert(id.num, (id, len));
+            if !damaged {
+                self.state().damaged.remove(&id.num);
             }
         }
-        self.renew(unproven)?;
+        self.renew()?;
         cut.sort();
         Ok(cut)
     }
@@ -616,7 +626,8 @@ impl HostEngine {
             let st = self.state();
             let mine = st.gc.as_ref().map(|g| &g.uncommitted);
             let all = st.packs.range(..bound);
-            all.filter(|(n, _)| mine.is_none_or(|m| !m.contains(n)))
+            let whole = |n: &u64| !st.damaged.contains_key(n);
+            all.filter(|(n, _)| mine.is_none_or(|m| !m.contains(n)) && whole(n))
                 .map(|(_, p)| *p)
                 .collect()
         };
@@ -662,6 +673,21 @@ impl HostEngine {
         Ok(())
     }
 
+    /// The stored bytes after a wrong read. One wrong read is no damage.
+    fn read_again(&self, pack: PackId, id: &ObjId, l: &Loc) -> Result<Option<Vec<u8>>> {
+        let mut buf = vec![0; l.stored as usize];
+        for _ in 0..2 {
+            match self.packs.read(pack, u64::from(l.off), &mut buf) {
+                Ok(n) if n == buf.len() && check(id, l, &buf).is_some() => return Ok(Some(buf)),
+                Err(e) if !matches!(e.kind, ErrorKind::Corrupt | ErrorKind::NotFound) => {
+                    return Err(e);
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
     /// False: an object or the table reads wrong, so the pack must stay.
     fn copy_pack<'a>(
         &'a self,
@@ -705,8 +731,13 @@ impl HostEngine {
                 for (id, l) in &live[at..to] {
                     let from = (u64::from(l.off) - first) as usize;
                     let stored = buf[..n].get(from..from + l.stored as usize);
+                    let stored = stored.filter(|d| check(id, l, d).is_some());
                     // A wrong read must not become the only copy.
-                    let Some(stored) = stored.filter(|d| check(id, l, d).is_some()) else {
+                    let second = match stored {
+                        Some(_) => None,
+                        None => self.read_again(p.id, id, l)?,
+                    };
+                    let Some(stored) = stored.or(second.as_deref()) else {
                         whole = false;
                         continue;
                     };
