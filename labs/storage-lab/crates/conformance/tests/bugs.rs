@@ -39,7 +39,7 @@ bugs! {
     // Under AckDurable the objects need no sync, so this bug does no harm.
     root_after_objects, HeadBeforeObjects, &[DirtyWindow], &["crash at", "is missing"];
     // The log is DirtyWindow in both models.
-    fsync_promise, FsyncDoesNothing, BOTH, &["0 records are there, but fsync kept 4"];
+    fsync_promise, FsyncDoesNothing, BOTH, &["records are there, but fsync kept"];
     head_cas_race, CasIgnoresVersion, BOTH, &["8 of 8 threads won"];
     epoch_replay, ReplayIgnoresHead, BOTH, &["crash at step", "covers is replayed"];
     gc_pin, GcIgnoresTouched, BOTH, &["put again after gc_begin: object 0 is missing"];

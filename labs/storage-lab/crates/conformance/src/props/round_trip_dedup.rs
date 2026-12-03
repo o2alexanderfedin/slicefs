@@ -1,5 +1,5 @@
 //! What was put can be read. The second put of the same bytes stores no
-//! second copy.
+//! second copy (write_bytes of the Meter).
 //!
 //! The bytes that a put stores are the growth of `write_bytes` up to the end
 //! of a barrier. A second put may write a small record, so the limit is a
@@ -14,7 +14,7 @@ use lab_facade::{CrashModel, Exec, ObjId, Session, World, names};
 
 pub(crate) const PROPERTY: Property = Property {
     name: "round_trip_dedup",
-    rule: "What was put can be read. The second put of the same bytes stores no second copy",
+    rule: "What was put can be read. The second put of the same bytes stores no second copy (write_bytes of the Meter)",
     backends: &[Backend::FaultWorld, Backend::LocalFs, Backend::S3],
     run,
 };
