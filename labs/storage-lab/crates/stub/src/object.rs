@@ -10,9 +10,10 @@ use lab_facade::{
 };
 use std::sync::atomic::Ordering;
 
-/// A blob with this name: a sync of the blobs failed. It is not synced, so a
-/// crash removes it together with the changes that the sync did not save.
-const LOST: &str = "lost";
+/// A blob with this prefix: a sync of a session failed. The rest of the name is
+/// the epoch of it, and it puts the blob once. It is not synced, so a crash
+/// removes it together with the changes that the sync did not save.
+const LOST: &str = "lost/";
 
 /// Writes a whole blob with an upload, so a crash never cuts it.
 pub(crate) fn replace(
@@ -150,6 +151,9 @@ impl StubSession {
                 }
             }
         }
+        if self.bug == StubBug::StreamOwnsObjects && self.streams.try_write().is_err() {
+            self.buggy.known.lock().unwrap().insert(*id);
+        }
         self.note_change(Space::Blob);
         replace(&self.blobs(), &name, &bytes()?, PutCond::Always)?;
         if self.bug == StubBug::LocalListIsAll {
@@ -216,15 +220,14 @@ impl StubSession {
             let Some((len, v)) = self.blobs().head(&name)? else {
                 return Ok(());
             };
-            let mut data = vec![0; len as usize];
-            let n = match self.blobs().get_range(&name, 0, &mut data) {
-                Err(e) if e.kind == ErrorKind::NotFound => return Ok(()),
-                r => r?,
+            let data = match self.stored(&name, len)? {
+                Bytes::None => return Ok(()),
+                Bytes::Good(data) | Bytes::Wrong(data) => data,
             };
             if data == GONE {
                 return Ok(());
             }
-            if n as u64 != len {
+            if data.len() as u64 != len {
                 continue;
             }
             match replace(&self.blobs(), &name, &data, PutCond::IfMatch(&v)) {
@@ -326,27 +329,78 @@ impl StubSession {
         err(ErrorKind::Transient, "stub.gc_finish")
     }
 
-    /// A sync of the blobs failed. The next session must know it.
+    /// The bytes of a blob as they are stored. Wrong bytes are read again, so
+    /// that a wrong read does not become the only copy.
+    fn stored(&self, name: &str, len: u64) -> Result<Bytes> {
+        let mut last = Vec::new();
+        for _ in 0..TRIES {
+            let mut data = vec![0; len as usize];
+            match self.blobs().get_range(name, 0, &mut data) {
+                Err(e) if e.kind == ErrorKind::NotFound => return Ok(Bytes::None),
+                r => data.truncate(r?),
+            }
+            let good = matches!(format::unwrap(&data), Stored::Good(_));
+            if good || data == GONE {
+                return Ok(Bytes::Good(data));
+            }
+            last = data;
+            if matches!(
+                self.bug,
+                StubBug::WrongReadIsSkipped | StubBug::WrongReadIsKept
+            ) {
+                break;
+            }
+        }
+        Ok(Bytes::Wrong(last))
+    }
+
+    /// A sync of this session failed. The other sessions must know it.
     pub(crate) fn note_lost(&self) {
-        let _ = self.blobs().put(LOST, b"lost", PutCond::Always);
+        let name = format!("{LOST}{}", self.epoch.0);
+        let _ = self.blobs().put(&name, b"lost", PutCond::Always);
+    }
+
+    /// The notes that syncs failed. When the list does not work, the names are
+    /// tried, so that a commit whose head is there can end.
+    pub(crate) fn lost_notes(&self) -> Result<Vec<String>> {
+        match self.blobs().list(LOST, None, MAX_ITEMS) {
+            Ok(page) => Ok(page.items.into_iter().map(|(name, _)| name).collect()),
+            Err(_) => {
+                let mut found = Vec::new();
+                for epoch in 0..=self.epoch.0 {
+                    let name = format!("{LOST}{epoch}");
+                    if self.blobs().head(&name)?.is_some() {
+                        found.push(name);
+                    }
+                }
+                Ok(found)
+            }
+        }
     }
 
     /// The open of a Writer after a failed sync with no crash: a later sync
-    /// saves only what is written again.
-    pub(crate) fn write_lost_again(&self) -> Result<()> {
-        if self.bug == StubBug::TrustsLostBytes || self.blobs().head(LOST)?.is_none() {
-            return Ok(());
+    /// saves only what is written again. True: there was one.
+    pub(crate) fn write_lost_again(&self) -> Result<bool> {
+        let notes = self.lost_notes()?;
+        if self.bug == StubBug::TrustsLostBytes || notes.is_empty() {
+            return Ok(false);
         }
         let mut after: Option<Vec<u8>> = None;
         loop {
             let page = self.blobs().list(OBJECTS, after.as_deref(), MAX_ITEMS)?;
             for (name, len) in &page.items {
-                let mut data = vec![0; *len as usize];
-                let n = match self.blobs().get_range(name, 0, &mut data) {
-                    Err(e) if e.kind == ErrorKind::NotFound => continue,
-                    r => r?,
-                };
-                replace(&self.blobs(), name, &data[..n], PutCond::Always)?;
+                match self.stored(name, *len)? {
+                    Bytes::None => {}
+                    Bytes::Good(data) => {
+                        replace(&self.blobs(), name, &data, PutCond::Always)?;
+                    }
+                    Bytes::Wrong(_) if self.bug == StubBug::WrongReadIsSkipped => {}
+                    Bytes::Wrong(data) if self.bug == StubBug::WrongReadIsKept => {
+                        replace(&self.blobs(), name, &data, PutCond::Always)?;
+                    }
+                    // It can be good later, and then it would count as saved.
+                    Bytes::Wrong(_) => return err(ErrorKind::Corrupt, "stub.open"),
+                }
             }
             match page.next {
                 Some(next) => after = Some(next),
@@ -354,7 +408,9 @@ impl StubSession {
             }
         }
         self.blobs().sync()?;
-        self.blobs().delete(&[LOST])
+        let names: Vec<&str> = notes.iter().map(String::as_str).collect();
+        self.blobs().delete(&names)?;
+        Ok(true)
     }
 
     /// Serializes the syncs of a session and stops them after a failed one.
@@ -379,7 +435,24 @@ impl StubSession {
                 self.note_lost();
                 Err(e)
             }
+            // A sync of another session can have lost what this one wrote.
+            Ok(()) if !self.forgets_notes() && !self.lost_notes()?.is_empty() => {
+                self.broken.store(true, Ordering::SeqCst);
+                self.note_lost();
+                Err(StoreError::with(
+                    ErrorKind::Io,
+                    op,
+                    "a sync of another session failed",
+                ))
+            }
             r => r,
         }
     }
+}
+
+/// What [`StubSession::stored`] read.
+enum Bytes {
+    None,
+    Good(Vec<u8>),
+    Wrong(Vec<u8>),
 }

@@ -38,7 +38,7 @@ impl StubSession {
         let known = match self.bug {
             StubBug::OpenTrustsList | StubBug::UnknownIsDead => self.list_once()?,
             StubBug::ReaderIsStale if reader => self.list_once()?,
-            StubBug::ListOutlivesObjects => {
+            StubBug::ListOutlivesObjects | StubBug::EpochNamesList => {
                 let mut ids = HashSet::new();
                 for (name, len) in self.blobs().list(LISTS, None, MAX_ITEMS)?.items {
                     let mut data = vec![0; len as usize];
@@ -56,6 +56,12 @@ impl StubSession {
                     local.read_at(LIST, 0, &mut data)?;
                 }
                 ids_of(&data).collect()
+            }
+            StubBug::ReaderKnowsPlaces if reader => {
+                let page = self.blobs().list(COPIES, None, MAX_ITEMS)?;
+                let ids = page.items.iter();
+                ids.filter_map(|(n, _)| name_id(&n.replacen(COPIES, OBJECTS, 1)))
+                    .collect()
             }
             _ => return Ok(()),
         };
@@ -78,7 +84,9 @@ impl StubSession {
         let writer = self.mode == OpenMode::Writer;
         Ok(match self.bug {
             StubBug::ReaderIsStale => !writer && !self.is_known(id),
-            StubBug::OpenTrustsList | StubBug::LocalListIsAll => !self.is_known(id),
+            StubBug::OpenTrustsList | StubBug::LocalListIsAll | StubBug::EpochNamesList => {
+                !self.is_known(id)
+            }
             StubBug::GoneAfterFailedSync => self.broken.load(Ordering::SeqCst),
             StubBug::OldWriterFindsNothing => {
                 writer && self.load()?.is_some_and(|(h, _)| h.epoch > self.epoch.0)
@@ -101,6 +109,15 @@ impl StubSession {
     /// LocalListIsTrusted: a commit writes the list of the host.
     /// ListOutlivesObjects: the session writes a list.
     pub(crate) fn note_list(&self) -> Result<()> {
+        if self.bug == StubBug::EpochNamesList {
+            let data: Vec<u8> = self.list_once()?.iter().flat_map(|id| id.0).collect();
+            let number = self.buggy.calls.fetch_add(1, Ordering::SeqCst);
+            let name = format!("{LISTS}{}/{number}", self.epoch.0);
+            return match self.blobs().put(&name, &data, PutCond::IfAbsent) {
+                Err(e) if e.kind == ErrorKind::AlreadyExists => Ok(()),
+                r => r.and_then(|_| self.blobs().sync()),
+            };
+        }
         if self.bug == StubBug::ListOutlivesObjects {
             let data: Vec<u8> = self.list_once()?.iter().flat_map(|id| id.0).collect();
             let name = format!("{LISTS}{}", self.epoch.0);
@@ -184,10 +201,35 @@ impl StubSession {
         self.buggy.clean.store(false, Ordering::SeqCst);
     }
 
+    /// The notes of other sessions say nothing to these.
+    pub(crate) fn forgets_notes(&self) -> bool {
+        matches!(
+            self.bug,
+            StubBug::ForgetsOtherSyncs
+                | StubBug::TrustsLostBytes
+                | StubBug::EpochNamesList
+                | StubBug::SyncsAtOnce
+        )
+    }
+
+    /// A GC moves the live objects.
+    pub(crate) fn moves(&self) -> bool {
+        matches!(
+            self.bug,
+            StubBug::CopyWins | StubBug::MovesWithNoSync | StubBug::ReaderKnowsPlaces
+        )
+    }
+
     /// CopyWins: the name of the blob to read.
     pub(crate) fn name_of(&self, id: &ObjId) -> Result<String> {
         let copy = copy_name(id);
-        let copies = matches!(self.bug, StubBug::CopyWins | StubBug::MovesWithNoSync);
+        if self.bug == StubBug::ReaderKnowsPlaces && self.mode == OpenMode::Reader {
+            return Ok(match self.is_known(id) {
+                true => copy,
+                false => blob_name(id),
+            });
+        }
+        let copies = self.moves();
         if copies && self.blobs().head(&copy)?.is_some() {
             return Ok(copy);
         }

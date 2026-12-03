@@ -7,16 +7,31 @@ use lab_conformance::{Outcome, all};
 use lab_facade::CrashModel::{self, AckDurable, DirtyWindow};
 use lab_facade::Op;
 use lab_stub::StubBug::{self, *};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const BOTH: &[CrashModel] = &[DirtyWindow, AckDurable];
 const ACK: &[CrashModel] = &[AckDurable];
 
+/// The results so far. More than one test looks at some of them.
+type Results = HashMap<(String, String), Arc<OnceLock<Outcome>>>;
+
+fn outcome(name: &str, bug: StubBug, model: CrashModel) -> Outcome {
+    static RESULTS: Mutex<Option<Results>> = Mutex::new(Option::None);
+    let key = (name.to_string(), format!("{bug:?} {model:?}"));
+    let one = {
+        let mut all = RESULTS.lock().unwrap();
+        let all = all.get_or_insert_default();
+        all.entry(key).or_default().clone()
+    };
+    one.get_or_init(|| (property(name).run)(&lab(bug), model))
+        .clone()
+}
+
 /// Runs a property on the broken stub. The reason must have each text.
 fn fails(name: &str, bug: StubBug, models: &[CrashModel], texts: &[&str]) {
-    let lab = lab(bug);
     for model in models {
-        let got = (property(name).run)(&lab, *model);
+        let got = outcome(name, bug, *model);
         let Outcome::Fail(why) = got else {
             panic!("{bug:?}, {model:?}: {name} gave {got:?}");
         };
@@ -120,6 +135,25 @@ more! {
     fault_matrix_read_is_ambiguous: "fault_matrix", ReadIsAmbiguous, BOTH, &["CorruptRead at Blob get_range", "gave Ambiguous"];
     fault_matrix_bad_at_once: "fault_matrix", BadAtOnce, BOTH, &["CorruptRead at Blob get_range", "verify says [Bad] for a good object after one wrong read"];
     fault_matrix_fails_once_more: "fault_matrix", FailsOnceMore, BOTH, &["after the fault ended"];
+    damaged_store_after_cut_is_missing: "damaged_store", CutIsMissing, BOTH, &["[after Ended]", "[after Crashed]", "[after InStream]", "[after AfterStreamError]", "[after AfterBarrier]", "does not exist, with no error"];
+    damaged_store_gc_drops_damaged: "damaged_store", GcDropsDamaged, BOTH, &["[then a GC, same host]", "after its GCs: live object", "[heals]"];
+    damaged_store_gc_drops_damaged_2: "damaged_store", GcDropsDamaged, ACK, &["[then a GC, new host]"];
+    damaged_store_bad_record_ends_log: "damaged_store", BadRecordEndsLog, BOTH, &["[records] byte", "replay gave Ok with"];
+    failed_sync_later_session: "failed_sync", TrustsLostBytes, &[DirtyWindow], &["[later session, ReadAndCommit]", "lost, read and then committed", "[later session, WrongReadThenPut]", "[later session, ErrorInGet]"];
+    failed_sync_wrong_read_is_kept: "failed_sync", WrongReadIsKept, &[DirtyWindow], &["[later session, WrongReadThenGc]", "after the crash: lost, durable before: verify says Bad"];
+    failed_sync_wrong_read: "failed_sync", WrongReadIsSkipped, &[DirtyWindow], &["[later session, WrongReadThenPut]", "lost, put again"];
+    failed_sync_old_session: "failed_sync", ForgetsOtherSyncs, BOTH, &["[old session, its Fsync fails]", "lost after the fsync of the new writer"];
+    failed_sync_old_session_2: "failed_sync", ForgetsOtherSyncs, &[DirtyWindow], &["[old session, its Barrier fails]", "[old session, its Commit fails]", "[old session, its Gc fails]", "[beside a sync, Barrier fails]", "[beside a sync, Commit fails]", "[beside a sync, Gc fails]"];
+    failed_sync_beside_open: "failed_sync", ForgetsOtherSyncs, BOTH, &["[beside an open, Fsync fails]", "a record of the old session is lost", "[beside a sync, Fsync fails]"];
+    failed_sync_beside_open_2: "failed_sync", ForgetsOtherSyncs, &[DirtyWindow], &["[beside an open, Commit fails]"];
+    failed_sync_epoch_names_list: "failed_sync", EpochNamesList, &[DirtyWindow], &["[beside an open, Commit fails]", "committed by the last writer", "[beside an open, Gc fails]"];
+    failed_sync_gc: "failed_sync", CopyWins, &[DirtyWindow], &["[a GC that is killed]", "[a GC, then a wrong read]", "live, after the crash"];
+    stale_reads_replay: "stale_reads", ReplayKeepsCover, BOTH, &["[replay, commits false]", "[replay, commits true]", "replay gave Ok with"];
+    stale_reads_reader_is_stale_2: "stale_reads", ReaderIsStale, BOTH, &["[in head]", "of the newer head: live object 0 does not exist"];
+    stale_reads_reader_knows_places: "stale_reads", ReaderKnowsPlaces, BOTH, &["[open, reads first]", "the Reader: live object 0 does not exist", "[scan]"];
+    stale_reads_stream_owns_objects: "stale_reads", StreamOwnsObjects, BOTH, &["[stream, ends late false]", "[stream, ends late true]", "after a GC: live object 0 does not exist"];
+    calls_at_once_two_gcs: "calls_at_once", OldGcGoesOn, BOTH, &["[two GCs and a new writer]", "committed by the new writer"];
+    ambiguous_outcome_gc_trusts_head: "ambiguous_outcome", GcTrustsHead, &[DirtyWindow], &["then 3 GCs", "the head 1 needs it"];
     conditional_faults_conflict_forever: "conditional_faults", ConflictForever, BOTH, &["Conflict409 at Ref cas", "with no end"];
 }
 

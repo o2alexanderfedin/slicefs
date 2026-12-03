@@ -17,10 +17,13 @@
 //!
 //! After a failed sync the session is broken: each later changing call and
 //! each sync gives an error, because the bytes that the sync did not save
-//! still read well and a later sync would not save them. The next Writer
-//! writes them again: the objects when it finds the blob `lost`, and the
-//! records of the log always. A process that is killed after the failed sync
-//! and before it wrote `lost` is not covered.
+//! still read well and a later sync would not save them. It leaves a note, the
+//! blob `lost/<epoch>`. The next Writer writes the bytes again: the objects
+//! when it finds a note, and the records of the log always. A session that
+//! finds a note after its own sync is broken too, because a sync of an older
+//! session loses the bytes of both. A process that is killed after the failed
+//! sync and before its note is not covered, and no other process that syncs
+//! between the two.
 //!
 //! [`Exec::Auto`] is the host.
 //!
@@ -185,6 +188,29 @@ pub enum StubBug {
     /// A host trusts its own list of the stored objects, also after another
     /// host changed the store.
     LocalListIsTrusted,
+    /// A sync does not look if a sync of another session failed.
+    ForgetsOtherSyncs,
+    /// After a failed sync an object that reads wrong once is not written
+    /// again.
+    WrongReadIsSkipped,
+    /// `replay` goes by the head that it read first.
+    ReplayKeepsCover,
+    /// A GC moves the live objects, and a Reader goes by the places that it
+    /// found at its open. `scan` gives only what was not moved.
+    ReaderKnowsPlaces,
+    /// What was put while a stream ran goes with the stream.
+    StreamOwnsObjects,
+    /// The lists of the stored objects are named by the epoch. A list that is
+    /// there is not written again.
+    EpochNamesList,
+    /// A GC does not make the head durable first.
+    GcTrustsHead,
+    /// After a failed sync the bytes of one wrong read are written again.
+    WrongReadIsKept,
+    /// A GC removes a live object that is damaged.
+    GcDropsDamaged,
+    /// A wrong log record is the end of the log.
+    BadRecordEndsLog,
 }
 
 /// The stub.
@@ -267,14 +293,27 @@ impl Candidate for Stub {
                 s.epoch = Epoch(seen.epoch);
             }
             OpenMode::Writer => {
-                s.take_epoch()?;
-                s.take_retired()?;
-                if self.bug != StubBug::UploadsNotAborted {
-                    s.abort_uploads()?;
+                // A sync of an older session that fails in between can lose
+                // what the open wrote, so it starts again.
+                for n in 0.. {
+                    if n == OPEN_TRIES {
+                        return err(ErrorKind::Io, "stub.open");
+                    }
+                    s.take_epoch()?;
+                    s.take_retired()?;
+                    // The head must be durable before the log is cut.
+                    if s.write_lost_again()? && !s.forgets_notes() {
+                        continue;
+                    }
+                    if self.bug != StubBug::UploadsNotAborted {
+                        s.abort_uploads()?;
+                    }
+                    s.drop_live_sets()?;
+                    s.open_log()?;
+                    if s.forgets_notes() || s.lost_notes()?.is_empty() {
+                        break;
+                    }
                 }
-                s.write_lost_again()?;
-                s.drop_live_sets()?;
-                s.open_log()?;
                 s.device = DevicePath::open(world.device());
             }
         }
@@ -745,12 +784,14 @@ impl StubSession {
         let mut live = self.gc.live(t)?;
         // The head that the live set was made from must be durable first, or
         // a crash brings an older head back.
-        if matches!(self.bug, StubBug::CopyWins | StubBug::MovesWithNoSync) {
+        if self.moves() {
             self.move_live(&mut live)?;
         } else {
             self.sync(OP, || self.blobs().sync())?;
         }
-        self.sync(OP, || self.refs().sync())?;
+        if self.bug != StubBug::GcTrustsHead {
+            self.sync(OP, || self.refs().sync())?;
+        }
         let mut report = GcReport::default();
         let mut after: Option<Vec<u8>> = None;
         // Only for the bug: the live ids that the list did not reach.
@@ -785,6 +826,20 @@ impl StubSession {
             if self.bug == StubBug::OpenTrustsList {
                 let staged = self.buggy.staged.lock().unwrap();
                 dead.extend(ids.iter().filter(|id| staged.contains_key(id)));
+            }
+            if self.bug == StubBug::GcDropsDamaged {
+                for id in &ids {
+                    if matches!(self.look(id)?, Found::Bad) {
+                        dead.push(*id);
+                    }
+                }
+                dead.sort();
+                dead.dedup();
+            }
+            if self.bug == StubBug::StreamOwnsObjects {
+                dead.extend(ids.iter().filter(|id| self.is_known(id)));
+                dead.sort();
+                dead.dedup();
             }
             if self.bug == StubBug::UnknownIsDead {
                 dead.extend(ids.iter().filter(|id| !self.is_known(id)));

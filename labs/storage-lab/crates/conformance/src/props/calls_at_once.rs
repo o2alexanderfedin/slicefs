@@ -6,6 +6,11 @@
 //! - `gc_begin during gc_finish`: the GC that ends stops at each space call.
 //!   Another GC starts, and the first one is dropped. No object that the first
 //!   GC had to keep may go, and the second GC works.
+//! - `two GCs and a new writer`: the first GC stops, a second one of the same
+//!   session replaces it and goes on as far as it can. The first one goes on to
+//!   a change, and stops again. The removal of the second one is on its way.
+//!   Now a new writer opens, hits the dead objects and commits. Then the rest
+//!   goes on. The new writer loses nothing.
 
 use super::common::{
     Cases, Check, Say, all_go, all_there, feed, head, head_number, ids, next_head, objects, put,
@@ -17,7 +22,7 @@ use lab_facade::{CrashModel, ErrorKind, Exec, Result, Session, get_all};
 
 pub(crate) const PROPERTY: Property = Property {
     name: "calls_at_once",
-    rule: "A sync that returns Ok beside a sync that still runs has saved its own data; a GC that another gc_begin dropped removes nothing that it had to keep",
+    rule: "A sync that returns Ok beside a sync that still runs has saved its own data; a GC that another gc_begin dropped removes nothing that it had to keep, and two GCs take nothing from a newer writer",
     backends: &[Backend::FaultWorld, Backend::LocalFs, Backend::S3],
     models: BOTH,
     run,
@@ -244,5 +249,114 @@ fn run(lab: &Lab, model: CrashModel) -> Outcome {
             run(),
         );
     }
+    cases.add("two GCs and a new writer", gcs_and_writer(lab, model));
     cases.outcome()
+}
+
+/// What can publish something or take something away.
+const CHANGES: [&str; 5] = ["cas", "rename", "put", "upload_complete", "create"];
+/// What takes something away.
+const REMOVES: &[&str] = &["delete", "remove", "punch"];
+
+/// One run. Gives if the first GC stopped. `None` for `at`: the count of its
+/// calls.
+fn gcs_then_writer(
+    lab: &Lab,
+    model: CrashModel,
+    at: Option<u64>,
+    again: &'static [&'static str],
+) -> Check<(bool, usize)> {
+    let world = lab.new_world(model);
+    let first = View::of(&world);
+    let twice = View::of(&first.world());
+    let second = View::of(&twice.world());
+    let s = writer(lab, &second.world())?;
+    let [live, dead] = [1, 2].map(|k| objects(k, N, LEN));
+    for set in [&live, &dead] {
+        for d in set.chunks(1) {
+            put(&*s, d)?;
+        }
+    }
+    next_head(&*s, 1)?;
+    let old = s.gc_begin().say("gc_begin")?;
+    feed(&*s, old, &ids(&live)).say("gc_feed")?;
+    let Some(at) = at else {
+        first.watch(None);
+        s.gc_finish(old, Exec::Auto).say("gc_finish")?;
+        return Ok((false, first.calls().len()));
+    };
+    let new = std::thread::scope(|sc| -> Check<Option<_>> {
+        let a = sc.spawn(|| {
+            first.watch(Some(at));
+            twice.watch_ops(again);
+            s.gc_finish(old, Exec::Auto).map(drop)
+        });
+        // It can meet the second stop first.
+        let start = std::time::Instant::now();
+        let stopped = first.wait(&|| a.is_finished() || start.elapsed() > SAME);
+        let b = sc.spawn(|| -> Result<()> {
+            let t = s.gc_begin()?;
+            feed(&*s, t, &ids(&live))?;
+            second.watch_ops(REMOVES);
+            s.gc_finish(t, Exec::Auto).map(drop)
+        });
+        let wait = |view: &View, ended: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            view.wait(&|| ended() || start.elapsed() > SAME / 2)
+        };
+        wait(&second, &|| b.is_finished());
+        first.release();
+        wait(&twice, &|| a.is_finished());
+        wait(&second, &|| b.is_finished());
+        let new = writer(lab, &world).and_then(|n| {
+            put(&*n, &dead)?;
+            next_head(&*n, 2)?;
+            Ok(n)
+        });
+        second.release();
+        // It lands now, or it waits for the first one.
+        wait(&second, &|| b.is_finished());
+        twice.release();
+        // The older calls can give any error now.
+        let _ = b.join().expect("the second GC ends");
+        let _ = a.join().expect("the first GC ends");
+        Ok(stopped.then_some(new?))
+    })?;
+    let Some(new) = new else {
+        return Ok((false, 0));
+    };
+    all_there(&*new, &live, "live, for the new writer")?;
+    all_there(&*new, &dead, "committed by the new writer")?;
+    drop((new, s));
+    let s = restart(lab, &world)?;
+    all_there(&*s, &live, "live, after a crash")?;
+    all_there(&*s, &dead, "committed by the new writer, after a crash")?;
+    Ok((true, 0))
+}
+
+fn gcs_and_writer(lab: &Lab, model: CrashModel) -> Check<bool> {
+    let (_, calls) = gcs_then_writer(lab, model, None, &[])?;
+    let mut ran = false;
+    let mut bad = Vec::new();
+    for at in stops(calls, 6) {
+        for op in CHANGES.chunks(1) {
+            let op: &'static [&'static str] = match op[0] {
+                "cas" => &["cas"],
+                "rename" => &["rename"],
+                "put" => &["put"],
+                "upload_complete" => &["upload_complete"],
+                _ => &["create"],
+            };
+            match gcs_then_writer(lab, model, Some(at), op) {
+                Ok((stopped, _)) => ran |= stopped,
+                Err(e) => bad.push(format!(
+                    "stopped at call {at} of {calls}, then at {op:?}: {e}"
+                )),
+            }
+        }
+    }
+    match bad.first() {
+        Some(e) => Err(format!("{e} (and {} more)", bad.len() - 1)),
+        None => Ok(ran),
+    }
 }

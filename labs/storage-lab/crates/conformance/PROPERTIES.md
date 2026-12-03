@@ -16,7 +16,7 @@ A test compares the names, the rules and the column "Where" with the code.
 | 3 | `torn_writes` | A write cut at any byte never shows half an object, half a head or half a log record | F | both |
 | 4 | `fsync_promise` | After fsync and a crash every record is there. With no fsync the rest is a prefix: no gap, no other order | F L S | both |
 | 5 | `head_cas_race` | Of 8 threads that commit with the same expected version exactly one wins; the others get CasConflict; the head is the winner's | F L S | both |
-| 6 | `ambiguous_outcome` | After a lost response the caller reads again and finds the whole old or the whole new head; a second try makes no second change | F | both |
+| 6 | `ambiguous_outcome` | After a lost response the caller reads again and finds the whole old or the whole new head; a second try makes no second change; after GCs for the head that was seen each object of the head survives a crash | F | both |
 | 7 | `epoch_replay` | After a crash between the head change and the log drop nothing is replayed twice and nothing is lost | F L S | both |
 | 8 | `gc_pin` | An object put, put again or read after gc_begin survives; dead objects go; a crash at any step of a GC loses no live object | F L S | both |
 | 9 | `gc_parked_writer` | A writer that is parked between a dedup hit and the head change, or in a put, a stream or a commit, loses no object to a GC that runs beside it or starts after the hit (gate G3, S3-04) | F L S | both |
@@ -34,10 +34,10 @@ A test compares the names, the rules and the column "Where" with the code.
 | 21 | `two_openers` | When two writers open at the same time, one is the newest and can make every call, the other one is fenced, the epochs differ, and nothing that has an Ok is lost | F L S | both |
 | 22 | `two_hosts` | A host never deletes, replays or trusts the log position of the log of another host; an older writer on another host changes nothing; what a host keeps for itself is not trusted after another host changed the store | F S | AckDurable |
 | 23 | `killed_process` | A process that is killed at any space call, then a new writer with no crash, its GC or its dedup hits, then a crash: nothing that has an Ok is lost | F | both |
-| 24 | `failed_sync` | After a failed sync with no crash, a new session and a thread beside it count no lost byte as saved: what they get an Ok for survives a crash | F | both |
-| 25 | `calls_at_once` | A sync that returns Ok beside a sync that still runs has saved its own data; a GC that another gc_begin dropped removes nothing that it had to keep | F L S | both |
-| 26 | `damaged_store` | A committed blob, ref or local file that is shorter or has a wrong byte never makes a committed object or the head not exist; an open gives Corrupt or works | F | both |
-| 27 | `stale_reads` | A Reader, and an older writer, never say that a live object does not exist or is damaged, also beside a GC that moves it and after a newer commit | F L S | both |
+| 24 | `failed_sync` | After a failed sync with no crash, also one of an older session, a new session and a thread beside it count no lost byte as saved: what they get an Ok for survives a crash | F | both |
+| 25 | `calls_at_once` | A sync that returns Ok beside a sync that still runs has saved its own data; a GC that another gc_begin dropped removes nothing that it had to keep, and two GCs take nothing from a newer writer | F L S | both |
+| 26 | `damaged_store` | A committed blob, ref or local file that is shorter or has a wrong byte never makes a committed object or the head not exist, or a synced record go, and a GC after it removes no live object; an open gives Corrupt or works | F | both |
+| 27 | `stale_reads` | A Reader, and an older writer, never say that a live object does not exist or is damaged, also beside a GC that moves it and after a newer commit, and a Reader replays no part of the records for all of them | F L S | both |
 | 28 | `conditional_faults` | A server that answers 409, 412 or 404 to a call with a condition, and changes nothing, gives a retry with an end, or Transient; CasConflict only for 412 and 404 of a commit or an open; the store works after the fault ends | F | both |
 
 ## Results
@@ -93,8 +93,25 @@ file is damaged, or because a sync failed, or because another host committed.
   is still there.
 - 24: a new session after a failed sync writes the lost bytes again, or it does
   not open before a crash (a weakness).
-- 26: the damage comes when no session is open. Log records are not damaged: a
-  record at the end that is cut cannot be told from one that a crash cut.
+- 26: the damage comes when no session is open. It can also come after a
+  process that ended with no close. A byte of a log record is damaged only when
+  more whole records come after it. The last record stays good: one that is cut
+  or has a wrong end cannot be told from one that a crash cut.
+- 26: an object that a session could read before a GC, and that is live, can be
+  read after the GC. An object that was Corrupt can stay Corrupt. When the
+  damage goes away during a GC, "does not exist" is still wrong.
+- 24: the failed call of an older session ends before the new writer ends its
+  own sync. So a note that the older one leaves comes in time. A window inside
+  the older call is not asked for. A new writer that gives an error is a
+  weakness. "The system saves what it can" is a sync by somebody else: what a
+  failed sync lost stays lost.
+- 24: an epoch that comes again after a crash is a weakness. A loss that comes
+  from it is a Fail.
+- 27: `scan` beside a running GC has no rule for its content. A scan that
+  starts after the GC gives each live object. `replay` beside an opening writer
+  may give Transient.
+- 6: a head that was seen after Ambiguous and that a crash takes back is a
+  weakness.
 - 12: after a failed sync the session that saw it need not go on, but a read
   never loses an object. While each read is wrong, `Bad` is a right answer of
   `verify`. After one wrong read it is not. Ambiguous is right only for a
