@@ -8,7 +8,7 @@ use crate::journal::Journal;
 use crate::pack::{self, MAX_OBJECT};
 use crate::root::{self, Root};
 use crate::sorted::{ENTRY, ID, Loc, Sorted, Writer, encode_all, entry};
-use lab_facade::{ErrorKind, HeadRecord, Meter, ObjId, Result, StoreError, Version, World};
+use lab_facade::{ErrorKind, HeadRecord, Meter, ObjId, Page, Result, StoreError, Version, World};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -20,6 +20,8 @@ pub const BATCH_BYTES: usize = 4 << 20;
 const PACK_ENTRIES: usize = 32 * 1024;
 /// How often an object is looked up again when its bytes are not right.
 const READS: usize = 3;
+/// How often a Reader loads the index again for one look.
+const RELOADS: usize = 5;
 
 fn err<T>(kind: ErrorKind, op: &'static str) -> Result<T> {
     Err(StoreError::new(kind, op))
@@ -416,12 +418,35 @@ impl Store {
         Call { store: self, id }
     }
 
+    /// Runs a look in the index. A Writer can take files away from a Reader,
+    /// which then loads the index again.
+    fn look<T>(&self, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut n = 0;
+        loop {
+            match f() {
+                Err(e)
+                    if !self.writer
+                        && n < RELOADS
+                        && matches!(e.kind, ErrorKind::NotFound | ErrorKind::Corrupt) =>
+                {
+                    n += 1;
+                    self.load()?;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    pub fn scan(&self, after: Option<&[u8]>, limit: usize) -> Result<Page<ObjId>> {
+        self.look(|| self.index.scan(after, limit))
+    }
+
     /// Finds objects. In a call it pins them for the GC that is on. A GC that
     /// took entries away after the look makes it look again.
     fn find(&self, call: Option<&Call<'_>>, ids: &[ObjId]) -> Result<Vec<Option<Loc>>> {
         let mut out = Vec::new();
         loop {
-            let swaps = self.index.find(ids, &mut out)?;
+            let swaps = self.look(|| self.index.find(ids, &mut out))?;
             if call.is_none() {
                 return Ok(out);
             }

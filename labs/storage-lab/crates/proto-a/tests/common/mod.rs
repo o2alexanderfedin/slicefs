@@ -21,6 +21,8 @@ pub fn lab(place: Place) -> Lab {
     }
 }
 
+// Not every test file uses it.
+#[allow(dead_code)]
 /// Runs a property under each crash model of its rule, prints each outcome,
 /// and gives the outcomes.
 pub fn run(name: &str, place: Place) -> Vec<(String, Outcome)> {

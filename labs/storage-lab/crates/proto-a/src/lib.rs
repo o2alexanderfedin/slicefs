@@ -197,9 +197,7 @@ impl Session for SessionA {
     }
 
     fn scan(&self, after: Option<&[u8]>, limit: usize) -> Result<Page<ObjId>> {
-        self.count("call.scan")
-            .index
-            .scan(after, limit.min(BATCH_ITEMS))
+        self.count("call.scan").scan(after, limit.min(BATCH_ITEMS))
     }
 
     fn open_reader(&self, id: &ObjId) -> Result<Option<Box<dyn ObjReader>>> {
