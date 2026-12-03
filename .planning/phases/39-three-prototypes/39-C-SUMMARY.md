@@ -12,8 +12,9 @@ key-files:
     - labs/storage-lab/crates/proto-c/
   modified: []
 plan_head_before: d6bf38a
+commits: 5
 started: 2026-12-03T10:01Z
-ended: 2026-12-03T11:01Z
+ended: 2026-12-03T11:06Z
 completed: 2026-12-03
 ---
 
@@ -95,7 +96,7 @@ that test and added one.
 
 | What | Lines |
 |---|---|
-| Source, with unit tests in the files (10 files) | 3,647 |
+| Source, with unit tests in the files (10 files) | 3,654 |
 | Tests (4 files) | 635 |
 | `RULES.md` | 38 |
 
@@ -128,18 +129,29 @@ that test and added one.
    moves inside the device, and `Compact` is not offered. Criterion N5 gets
    little from this.
 10. Each put makes one read of the ref `head`, also on S3.
+11. `bounded_memory` at the small scale has a thin margin. Only the full scale
+    shows if memory grows with the stream.
 
 ## Deviations
 
 1. Design C of the sketch has `gc_mark` and `ingest` as options. They are not
    built.
-2. The time box was about 2 hours. The work took about 1 hour.
+2. The time box was about 2 hours. The work took 1 hour and 5 minutes.
 3. The first commit has the whole design and not the thin path only. The thin
    path (properties 1 and 2) passed first, but was not committed alone. The
    test files came after the code.
 4. Two scratch files were first outside of the folder `proto-c` of the scratch
    directory. They are in it now.
-5. The advisor did not answer before the work started (time out).
+5. The advisor did not answer before the work started (time out). It answered
+   at the end.
+
+6. The brief says: do not copy the stub. I read `device_path.rs` and `retry.rs`
+   of the stub before I wrote mine. Three parts have the same shape: the one
+   device call in `offload.rs`, the sample of one in eight, and the three tries
+   in `lower.rs`. The text was written new. The facade rules lead to the
+   "broken after a failed sync" mark in the stub and here. Please judge this.
+7. I read D3 to D9 in PREREG.md only at the end. They fit the code, except
+   for D8: this design has no FORMAT value (store identity).
 
 ## Not run
 
@@ -152,6 +164,20 @@ that test and added one.
 
 `labs/storage-lab/Cargo.lock` changed and is not committed.
 
+## Commits
+
+| Commit | What |
+|---|---|
+| `3d3df6b` | the engine; the suite passes |
+| `299b3a0` | tests of the engine rules, two fixes, commit with no read |
+| `b419525` | rules, summary, one more test |
+| `966d27c` | the end time in this file |
+| the last one | limits of the lower layer, decisions D3 to D9, this table |
+
 ## Known Stubs
 
 None.
+
+## Self-Check: PASSED
+
+The crate, `RULES.md` and this file exist. The commits are on the branch.

@@ -175,6 +175,14 @@ impl HostEngine {
         // makes the same one.
         // A Reader makes no pack, and its number is of no pack.
         let first = if reader { u64::MAX - 1 } else { ep.0 << 32 };
+        // The lower layer has limits too.
+        let mut t = t;
+        let most = usize::try_from(low.packs.max_write()).unwrap_or(usize::MAX);
+        t.pack_bytes = t.pack_bytes.min(most);
+        t.part_bytes = t.part_bytes.max(low.packs.min_part()).max(
+            t.gc_pack_bytes
+                .div_ceil(u64::from(low.packs.max_parts().max(1))),
+        );
         let e = HostEngine {
             packs: low.packs,
             roots: low.roots,

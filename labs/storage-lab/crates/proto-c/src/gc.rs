@@ -212,8 +212,7 @@ impl<'a> Out<'a> {
         };
         self.buf.extend_from_slice(stored);
         self.entries.push((id, loc));
-        let part = self.e.t.part_bytes.max(self.e.packs.min_part());
-        if self.buf.len() as u64 >= part {
+        if self.buf.len() as u64 >= self.e.t.part_bytes {
             self.write()?;
         }
         Ok(())

@@ -15,7 +15,17 @@ conformance suite.
 | R7: live ids come in ascending batches | Met | `gc_feed`. The sweep is a merge of sorted ids with sorted index runs. Property `gc_pin`. |
 | R8: binary keys, no trust in lists | Met | `PackId` is two numbers; only `lower.rs` makes a name of it. A list may skip and repeat: property `sweep_tolerance`, test `a_pack_that_the_list_of_an_open_left_out_comes_back`. Limit: an open does believe its list until the next GC. |
 | R9: host path for each operation, results can be checked | Met | Properties `offload_equivalence` and `offload_refusal`. The host checks each id that the device calls dead, each found id, each bad object, all bytes of a get, and a sample of the rest. `Auto` is the host. `Compact` is not offered. |
-| R10: limits from `info()` | Met | All sizes are in `Tuning`. The part size is also at least `Packs::min_part()`. Test `sizes_are_not_in_the_store`; the whole suite also runs with very small sizes (`tests/small.rs`). |
+| R10: limits from `info()` | Met | All sizes are in `Tuning`. The open also applies the limits of the lower layer: the most bytes of a write, the least bytes of a part, and the most parts. Test `sizes_are_not_in_the_store`; the whole suite also runs with very small sizes (`tests/small.rs`). |
+
+## Owner decisions
+
+| Decision | State | Why |
+|---|---|---|
+| D3: the head keeps today's shape until the bench decides | Kept | The caller's bytes are inside the head. A commit of a known version with no new objects is one swap (test `a_commit_is_one_request`). The measurement is for Phase 40. |
+| D5: a format change only when the design needs it | Not decided here | This design has its own lab format. |
+| D6: the host never trusts a device alone | Met | See R9. The host does a sample of the cut chunks again. |
+| D8: the local list, the fence and FORMAT | Partly | GC spool and index files are local. The epoch is the writer fence. A commit and a pack removal cannot pass it; R4 names the two calls that can. There is no FORMAT value: the first bytes of each stored thing name its format, but a store has no identity. `ctl/`, the rehash files and the punch probe have no use here. |
+| D9: sync traits | Met | All traits are sync. No thread is made. |
 
 ## What is where (D8)
 
