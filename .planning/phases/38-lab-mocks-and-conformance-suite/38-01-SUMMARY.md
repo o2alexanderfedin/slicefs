@@ -27,9 +27,9 @@ decisions:
 actuals:
   tokens: 38600
   tasks: 3
-  commits: 3
+  commits: 5
 plan_head_before: de3ec877cdb1fa75c8a6ee9244529c1a1cc1290e
-plan_head_after: fb3a6a181d6a87461a6d1221ddd9959859762306
+plan_head_after: 12582ef961220d6f0aa60a774545e51ef3db6228
 completed: 2026-12-03
 ---
 
@@ -46,6 +46,9 @@ passes on the stub and fails on a stub that publishes the head too early.
 | 1 | `e1adf1b` | facade, first fault world, stub core, the property |
 | 2 | `aa4562a` | every method of the stub; the facade is closed from here |
 | 3 | `fb3a6a1` | `check-isolation.sh` (no root `Cargo.toml` commit) |
+| fix | `12582ef` | the script finds cargo; one GC test always runs a round |
+
+The first summary commit `24590ef` is between the last two.
 
 Plans 02 and 04 can start from `aa4562a`.
 
@@ -111,23 +114,30 @@ They are in the doc comments of the facade.
 3. **Facade additions**: see above.
 4. **Formatting**: rustfmt is not installed for 1.100.0 or for the default
    nightly. The check used the rustfmt of the installed 1.85 toolchain.
-5. **Order of work in Task 1**: the test and the code were written together.
-   The broken stub shows that the test can fail.
+5. **Not test first.** In Tasks 1 and 2 the tests and the code were written
+   together. For the property, the broken stub shows that the test can fail.
+   For the stub tests of Task 2 no failing run was seen.
+6. **Check (a) does not find a missing exclude line.** It only prints it.
 
 ## Gates as observed
 
-| Gate | Task 1 | Task 2 |
-|---|---|---|
-| `cargo +1.100.0 test` (lab) | rc 0, 19 ok | rc 0, 37 ok |
-| `cargo +1.100.0 clippy --all-targets -- -D warnings` | clean | clean |
-| `cargo +1.85 fmt --check` | clean | clean |
+| Gate | Task 1 | Task 2 | Fix `12582ef` |
+|---|---|---|---|
+| `cargo +1.100.0 test` (lab) | rc 0, 19 ok | rc 0, 37 ok | rc 0, 37 ok |
+| `cargo +1.100.0 clippy --all-targets -- -D warnings` | clean | clean | clean |
+| `cargo +1.85 fmt --check` | clean | clean | clean |
 
 `check-phase37.sh order`: PASS. `check-isolation.sh`: 5 PASS, rc 0.
-Self-test: 24 ok, rc 0. `git diff de3ec87 -- Cargo.toml Cargo.lock`: empty.
+Self-test: ok, rc 0.
+Dependencies: only the four `lab-*` names are not in the root `Cargo.lock`.
+The lab uses blake3 1.8.9; the product lock has 1.8.3.
+ `git diff de3ec87 -- Cargo.toml Cargo.lock`: empty.
 
 ## Not run
 
 - Product test run (`cargo test --workspace` at the root): NOT RUN.
+- rustfmt of 1.100.0: NOT RUN, it is not installed.
+- The checks of `check-phase37.sh` other than `order`: NOT RUN.
 - Measurements: none. This plan has no long test.
 
 ## Open points for the coordinator
@@ -143,3 +153,8 @@ Self-test: 24 ok, rc 0. `git diff de3ec87 -- Cargo.toml Cargo.lock`: empty.
 None that stops the goal of this plan. The parts of the first world that give
 Unsupported are listed above; plan 02 adds them. The device path of the stub
 gives Unsupported; plan 03 adds it.
+
+## Self-Check: PASSED
+
+The created files exist. The commits `e1adf1b`, `aa4562a`, `fb3a6a1`,
+`24590ef` and `12582ef` are on the branch.
