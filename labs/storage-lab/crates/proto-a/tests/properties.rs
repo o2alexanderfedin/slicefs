@@ -25,9 +25,7 @@ fn cannot_run(name: &str, place: Place, model: &str) -> bool {
 /// sync: on S3 there is no such sync.
 fn known_fail(name: &str, place: Place, model: &str) -> bool {
     match (place, model) {
-        (Place::Local, "AckDurable") => {
-            ["old_writer", "two_openers", "two_hosts"].contains(&name)
-        }
+        (Place::Local, "AckDurable") => ["old_writer", "two_openers", "two_hosts"].contains(&name),
         (Place::Remote, "DirtyWindow") => name == "failed_sync",
         _ => false,
     }

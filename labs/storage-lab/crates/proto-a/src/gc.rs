@@ -823,7 +823,6 @@ impl Store {
         }
         Ok(None)
     }
-
 }
 
 /// How a place of a pack is dead.

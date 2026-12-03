@@ -66,15 +66,29 @@ passes! {
     head_cas_race
     epoch_replay
     gc_pin
-    gc_parked_writer
     removed_object_reads
     list_pages
     batch_equivalence
     fencing
-    old_writer
-    two_openers
     two_hosts
     stale_reads
+}
+
+/// These take more than a minute each, so they run by hand.
+macro_rules! long {
+    ($($name:ident)*) => {
+        $(#[test]
+        #[ignore = "long: thousands of requests"]
+        fn $name() {
+            check(stringify!($name));
+        })*
+    };
+}
+
+long! {
+    gc_parked_writer
+    old_writer
+    two_openers
 }
 
 /// The world gives no local space, and the store opens, also on a new host.

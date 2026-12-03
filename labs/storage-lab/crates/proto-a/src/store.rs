@@ -250,12 +250,7 @@ impl Store {
                     self.root.lock().unwrap().seen = now;
                     return Ok(());
                 }
-                Err(e)
-                    if same && !matches!(e.kind, ErrorKind::NotFound | ErrorKind::Corrupt) =>
-                {
-                    return Err(e);
-                }
-                Err(e) if same && e.kind == ErrorKind::Corrupt => return Err(e),
+                Err(e) if same && e.kind != ErrorKind::NotFound => return Err(e),
                 _ => seen = now,
             }
         }

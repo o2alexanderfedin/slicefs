@@ -305,6 +305,10 @@ impl Head {
                 // try is at most an epoch that nobody uses.
                 Err(e) if e.kind == ErrorKind::CasConflict => {}
                 Err(e) if e.kind == ErrorKind::Ambiguous && self.read()?.at != now.at => {}
+                // The head is still the old one: nothing was published.
+                Err(e) if e.kind == ErrorKind::Ambiguous => {
+                    return Err(StoreError::with(ErrorKind::Transient, "open", e));
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -368,6 +372,17 @@ mod tests {
         // The second try of the same change is no second change.
         head.swap(seen.at.as_ref(), &next).unwrap();
         assert_eq!(head.read().unwrap().root, next);
+    }
+
+    /// An open whose answers get lost, with nothing published, is not
+    /// Ambiguous.
+    #[test]
+    fn an_open_that_published_nothing_is_transient() {
+        let late = Arc::new(Late::default());
+        let head = Head::new(Box::new(late.clone()));
+        late.lose.store(true, Ordering::SeqCst);
+        let e = head.take_over().err().unwrap();
+        assert_eq!(e.kind, ErrorKind::Transient);
     }
 
     #[test]

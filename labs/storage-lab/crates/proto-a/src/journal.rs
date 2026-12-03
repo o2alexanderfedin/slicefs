@@ -112,14 +112,12 @@ fn order(fs: &dyn FileStore, nums: impl Iterator<Item = u64>) -> Result<Option<(
     Ok(Some((log, found.into_iter().map(|f| f.1).collect())))
 }
 
+/// Gets the position of a record, the record, and the body of its frame.
+type RecordSink<'a> = dyn FnMut(u64, &[u8], &[u8]) -> Result<()> + 'a;
+
 /// Gives the records from `next` on. A record can be in two segments, when a
 /// crash came while an open copied it.
-fn records(
-    fs: &dyn FileStore,
-    nums: &[u64],
-    mut next: u64,
-    f: &mut dyn FnMut(u64, &[u8], &[u8]) -> Result<()>,
-) -> Result<u64> {
+fn records(fs: &dyn FileStore, nums: &[u64], mut next: u64, f: &mut RecordSink<'_>) -> Result<u64> {
     for num in nums {
         scan(fs, key(*num), &mut |_, _, body| {
             let (kind, pos, rec) = split(body)?;

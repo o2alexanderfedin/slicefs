@@ -5,8 +5,9 @@
 mod common;
 
 use lab_facade::{
-    CrashModel, ErrorKind, Exec, Fault, FaultRule, Faults, HeadRecord, ObjId, OpenMode, Result, Rng, Session, Space,
-    Verdict, World, WorldSpec, exists_all, get_all, names, put_all, verify_all,
+    CrashModel, ErrorKind, Exec, Fault, FaultRule, Faults, HeadRecord, ObjId, OpenMode, Result,
+    Rng, Session, Space, Verdict, World, WorldSpec, exists_all, get_all, names, put_all,
+    verify_all,
 };
 use lab_proto_a::{Place, ProtoA};
 use std::sync::Arc;
