@@ -64,9 +64,16 @@ world, or in a temporary directory of the session.
   covers again and syncs them, because an earlier sync can have failed.
 - `log_append` reads the head first. When its record is not at the expected
   position, it looks for the fence of a newer writer before it.
-- The head says for each epoch which packs are synced. Any other pack of an
-  earlier session can be read, but a put does not hit it, and a GC writes its
-  live objects again.
+- The head says for each epoch exactly which packs are synced. A log record
+  says what the last barrier before it saved, until a head says it. Any other
+  pack of an earlier session can be read, but a put does not hit it. The next
+  barrier, commit or GC writes its objects again.
+- A failed sync leaves a note: a ref for blobs and refs, a record for the log.
+  Each sync looks for a new note before it counts. An open that finds one starts
+  again. A session that finds one gives Io, and the caller opens again.
+- A Reader loads until no GC moved packs beside it. It says "does not exist"
+  only for the newest head. When a pack of it is gone, it loads all again.
+- `replay` gives Transient when the head covered more of the log beside it.
 - A shorter or wrong pack that was synced is set aside. While there is one, an
   object that is not found gives Corrupt and not "does not exist". A GC removes
   it when each live object is in a good pack.
@@ -89,9 +96,17 @@ world, or in a temporary directory of the session.
   space grow with them. With no space left, the open gives NoSpace.
 - The head has one entry per log name. A log that a crash empties gets a new
   name, and the old entry stays. Nothing removes it.
-- The head has the marks of 256 epochs. Packs of older epochs count as synced.
-- After a crash, packs that were synced but not committed are written again
-  when they are put again.
+- The head has the marks of 256 epochs. In a store with a write window, packs
+  of older epochs are written again by the next session.
+- After a crash, packs with no mark are written again by the first barrier or
+  commit. Its time and its space grow with them.
+- With a write window, each barrier and each change of the head reads one more
+  small ref. On S3 (no window) it does not.
+- A Reader that finds nothing reads the head once. After a GC took a pack of it,
+  it reads the tables of all packs.
+- With a barrier but no commit and no log record after it, a pack that gets
+  shorter cannot be told from a torn one. It is dropped.
+- A pack file that is gone gives "does not exist".
 - While a damaged pack is there, each lookup that finds nothing reads its table
   again.
 - A GC empties each pack that has one dead record. There is no minimum share of

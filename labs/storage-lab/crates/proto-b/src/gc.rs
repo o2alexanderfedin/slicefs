@@ -161,6 +161,9 @@ impl Store {
             old.extend(bad.keys());
         }
         if let Err(e) = self.remove(&mut old) {
+            // The doomed ones go, so no read may use them again.
+            let doomed = self.doomed.lock().unwrap().clone();
+            bad.retain(|id, _| !doomed.contains(id));
             self.core().bad.append(&mut bad);
             return Err(e);
         }
