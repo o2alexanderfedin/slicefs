@@ -1,0 +1,13 @@
+[package]
+name = "lab-stub"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fastcdc = "3.2"
+lab-facade = { path = "../facade" }
+zstd = "0.13"
+
+[dev-dependencies]
+lab-world = { path = "../world" }
