@@ -3,9 +3,11 @@ name = "lab-matrix"
 version = "0.0.0"
 edition = "2024"
 publish = false
+default-run = "lab-matrix"
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
+lab-bench = { path = "../bench" }
 lab-conformance = { path = "../conformance" }
 lab-devices = { path = "../devices" }
 lab-facade = { path = "../facade" }

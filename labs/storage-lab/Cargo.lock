@@ -1129,6 +1129,7 @@ name = "lab-matrix"
 version = "0.0.0"
 dependencies = [
  "clap",
+ "lab-bench",
  "lab-conformance",
  "lab-devices",
  "lab-facade",
