@@ -78,8 +78,20 @@ fn bytes(s: &dyn Session, id: ObjId) -> Option<Vec<u8>> {
     out
 }
 
+/// Ends the pins of all puts so far.
+fn commit(s: &dyn Session) {
+    let version = s.head().unwrap().map(|(_, v)| v);
+    let head = HeadRecord {
+        number: 1,
+        root: None,
+        payload: Vec::new(),
+    };
+    s.commit(version.as_ref(), &head).unwrap();
+}
+
 /// A whole GC with this live set.
 fn gc(s: &dyn Session, live: &[ObjId]) -> GcReport {
+    commit(s);
     let mut live = live.to_vec();
     live.sort();
     let t = s.gc_begin().unwrap();
@@ -256,6 +268,7 @@ fn a_gc_removes_only_dead_objects() {
 fn objects_put_or_read_after_gc_begin_survive() {
     let (_w, s) = fresh();
     let ids = put(&*s, 0..6);
+    commit(&*s);
     let mut reader = s.open_reader(&ids[3]).unwrap().unwrap();
     let t = s.gc_begin().unwrap();
     let new = put(&*s, 100..101);
@@ -281,6 +294,7 @@ fn the_rules_of_a_gc_ticket() {
     let (_w, s) = fresh();
     let mut ids = put(&*s, 0..4);
     ids.sort();
+    commit(&*s);
     let old = s.gc_begin().unwrap();
     s.gc_feed(old, &ids[..1]).unwrap();
     let t = s.gc_begin().unwrap();
@@ -306,7 +320,7 @@ fn a_crash_in_a_gc_loses_no_live_object_and_leaves_no_rest() {
     loop {
         let (w, s) = fresh();
         let ids = put(&*s, 0..30);
-        s.barrier().unwrap();
+        commit(&*s);
         let f = w.faults().unwrap();
         f.crash_at_step(Some(f.steps() + n));
         let mut live = ids[..20].to_vec();
@@ -324,7 +338,8 @@ fn a_crash_in_a_gc_loses_no_live_object_and_leaves_no_rest() {
         assert!(exists(&*s, &live).iter().all(|e| *e), "step {n}");
         let names = f.names(Space::Blob);
         assert!(names.iter().all(|n| n.starts_with("o/")), "step {n}");
-        assert_eq!(gc(&*s, &live).removed_objects, names.len() as u64 - 20);
+        let there = scan(&*s, 100).len() as u64;
+        assert_eq!(gc(&*s, &live).removed_objects, there - 20);
         if done.is_ok() {
             break;
         }
@@ -380,6 +395,28 @@ fn an_open_reader_gives_the_bytes_or_not_found() {
     assert_eq!(kind(r.read_at(71, &mut buf)), ErrorKind::Io);
     assert_eq!(gc(&*s, &[]).removed_objects, 1);
     assert_eq!(kind(r.read_at(0, &mut buf)), ErrorKind::NotFound);
+}
+
+#[test]
+fn a_put_is_pinned_until_a_later_commit_works() {
+    let (_w, s) = fresh();
+    let ids = put(&*s, 0..4);
+    commit(&*s);
+    // A dedup hit, and then a GC that starts after it.
+    put(&*s, 0..1);
+    let t = s.gc_begin().unwrap();
+    assert_eq!(s.gc_finish(t, Exec::Host).unwrap().removed_objects, 3);
+    assert_eq!(exists(&*s, &ids), [true, false, false, false]);
+    // A commit that does not work ends no pin.
+    let head = HeadRecord {
+        number: 9,
+        root: None,
+        payload: Vec::new(),
+    };
+    assert_eq!(kind(s.commit(None, &head)), ErrorKind::CasConflict);
+    let t = s.gc_begin().unwrap();
+    assert_eq!(s.gc_finish(t, Exec::Host).unwrap().removed_objects, 0);
+    assert_eq!(gc(&*s, &[]).removed_objects, 1);
 }
 
 /// Everything that is stored.

@@ -4,6 +4,7 @@
 //! world. So a design that writes by another way than the spaces of the world
 //! must add its bytes to the `Meter` itself.
 
+mod gate;
 mod props;
 
 use lab_facade::{Candidate, CrashModel, Space, World, WorldSpec};

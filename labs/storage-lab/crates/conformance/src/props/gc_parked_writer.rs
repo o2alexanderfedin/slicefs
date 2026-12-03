@@ -1,33 +1,40 @@
 //! A writer that is parked between a dedup hit and the head change loses no
-//! object to a GC that runs beside it (gate G3).
+//! object to a GC that runs beside it (gate G3, S3-04).
 //!
-//! The writer puts objects that are there already and that no live set has.
-//! Then it publishes a head that needs them. It stops in one of two ways:
+//! The writer puts objects that are there already and that no live set has,
+//! and writes a new stream. Then it publishes a head that needs them. The GC
+//! comes in each of these orders:
 //!
-//! - Between its calls, on a channel. Every backend can do this.
-//! - Inside a call, at each space call that the put or the commit makes. Only
-//!   a world with holds can do this. The GC can be parked at the same space
-//!   call, so the hold ends when the GC is done, is parked too, or waits for
-//!   the writer. There is no sleep.
+//! - `HitThenGc`: the put has returned, then the whole GC runs, then the writer
+//!   commits. This is the order of S3-04.
+//! - `BeginHitThenFinish`: the GC starts, the put returns, the GC ends, then
+//!   the writer commits.
+//! - `BeginThenWrite`: the GC starts. Then the writer stops inside its put, its
+//!   stream or its commit, at each space call, and the GC ends beside it.
+//! - `WriteThenGc`: the writer stops inside its put, its stream or its commit,
+//!   at each space call, and the whole GC runs beside it.
 //!
-//! The case "the put runs at `gc_begin`" counts only when `gc_begin` returned
-//! while the writer was parked. When `gc_begin` waits and the put ends first,
-//! the put came before the GC, and the live set is the job of the caller.
+//! A writer that stopped before its commit also waits with the commit until
+//! the GC has ended. So a GC that waits for a put cannot say that the commit
+//! came first. The objects are checked in each run, also when the GC waited
+//! for the writer. An order in which the writer never stopped is a NotRun.
 
 use super::common::{
-    Check, Say, all_gone, all_there, feed, head, head_number, ids, objects, outcome_or_not_run,
-    put, restart, writer,
+    Cases, Check, Say, all_go, all_there, feed, head, head_number, ids, objects, put, restart,
+    writer,
 };
+use crate::gate::{Beside, SAME, View, beside, stops};
 use crate::{BOTH, Backend, Lab, Outcome, Property};
-use lab_facade::{CrashModel, Exec, Faults, ObjId, Session, Space, Version, World};
+use lab_facade::{
+    CrashModel, Exec, GcTicket, ObjId, SeededSource, Session, Source, StreamRef, Version, World,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const PROPERTY: Property = Property {
     name: "gc_parked_writer",
-    rule: "A writer that is parked between a dedup hit and the head change loses no object to a GC that runs beside it (gate G3)",
+    rule: "A writer that is parked between a dedup hit and the head change, or in a put, a stream or a commit, loses no object to a GC that runs beside it or starts after the hit (gate G3, S3-04)",
     backends: &[Backend::FaultWorld, Backend::LocalFs, Backend::S3],
     models: BOTH,
     run,
@@ -35,48 +42,79 @@ pub(crate) const PROPERTY: Property = Property {
 
 const N: usize = 8;
 const LEN: usize = 500;
-/// A GC that can wait for the writer has this long before the writer goes on.
-const WAIT: Duration = Duration::from_secs(2);
+/// The seed and the length of the stream.
+const STREAM: u64 = 21;
+const STREAM_LEN: u64 = 100_000;
+/// The most stops of one order of a put, and of a stream.
+const STOPS: [usize; 2] = [40, 12];
+/// The writer waits at most this long for the end of the GC.
+const LATE: Duration = Duration::from_secs(3);
 
-/// Where the writer is when the GC starts.
+/// What the writer does before its commit.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum What {
+    /// It puts objects that are there.
+    Put,
+    /// It writes a stream that is new.
+    Stream,
+    /// It writes a stream that is there, and that no live set has.
+    StreamAgain,
+}
+
+/// When the GC comes.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Order {
-    /// The GC starts while the writer is parked in its put.
-    PutThenBegin,
-    /// The GC starts, then the writer parks in its put.
-    BeginThenPut,
-    /// The GC starts, the put returns, then the writer parks in its commit.
-    BeginThenCommit,
+    HitThenGc,
+    BeginHitThenFinish,
+    BeginThenWrite,
+    WriteThenGc,
 }
 
 /// A store with live objects, with objects that the writer will hit, and with
 /// dead objects.
 struct Store {
     world: Arc<dyn World>,
+    view: Arc<View>,
     s: Arc<dyn Session>,
     version: Version,
     live: Vec<Vec<u8>>,
     hit: Vec<Vec<u8>>,
     dead: Vec<Vec<u8>>,
+    what: What,
 }
 
 impl Store {
-    fn new(lab: &Lab, model: CrashModel) -> Check<Self> {
+    fn new(lab: &Lab, model: CrashModel, what: What) -> Check<Self> {
         let world = lab.new_world(model);
-        let s = writer(lab, &world)?;
+        let view = View::of(&world);
+        let s = writer(lab, &view.world())?;
         let [live, hit, dead] = [1, 2, 3].map(|k| objects(k, N, LEN));
         for set in [&live, &hit, &dead] {
             put(&*s, set)?;
         }
+        if what == What::StreamAgain {
+            s.write_stream(&mut SeededSource::new(STREAM, STREAM_LEN))
+                .say("write_stream")?;
+        }
         let version = s.commit(None, &head(1)).say("commit")?;
         Ok(Store {
             world,
+            view,
             s,
             version,
             live,
             hit,
             dead,
+            what,
         })
+    }
+
+    /// The call of the writer before its commit.
+    fn write(&self) -> Check<Option<StreamRef>> {
+        if self.what == What::Put {
+            return put(&*self.s, &self.hit).map(|()| None);
+        }
+        self.stream(&self.s).map(Some)
     }
 
     fn commit(&self) -> Check {
@@ -86,192 +124,203 @@ impl Store {
         Ok(())
     }
 
-    fn sweep(&self, t: lab_facade::GcTicket, live: &[ObjId]) -> Check {
-        feed(&*self.s, t, live).say("gc_feed")?;
+    fn begin(&self) -> Check<GcTicket> {
+        self.s.gc_begin().say("gc_begin")
+    }
+
+    /// The GC after `gc_begin`. When the head of the writer was published
+    /// before `gc_begin` returned, the live set has its objects.
+    fn sweep(&self, t: GcTicket, live: &[ObjId]) -> Check {
+        let mut live = live.to_vec();
+        if head_number(&*self.s)?.0 == 2 {
+            self.keep(&self.s, &mut live)?;
+        }
+        feed(&*self.s, t, &live).say("gc_feed")?;
         self.s.gc_finish(t, Exec::Auto).say("gc_finish")?;
         Ok(())
     }
 
+    /// Adds the objects that the head of the writer needs.
+    fn keep(&self, s: &Arc<dyn Session>, live: &mut Vec<ObjId>) -> Check {
+        if self.what == What::Put {
+            live.extend(ids(&self.hit));
+            return Ok(());
+        }
+        // The same stream has the same name, so this writes nothing new.
+        let r = self.stream(s)?;
+        s.stream_objects(&r, &mut |id| {
+            live.push(*id);
+            Ok(())
+        })
+        .say("stream_objects")
+    }
+
+    fn stream(&self, s: &Arc<dyn Session>) -> Check<StreamRef> {
+        s.write_stream(&mut SeededSource::new(STREAM, STREAM_LEN))
+            .say("write_stream")
+    }
+
     /// After both are done: the head is there with its objects, also after a
-    /// crash.
-    fn check(self, lab: &Lab, with_live: bool) -> Check {
-        let Store {
-            world,
-            s,
-            live,
-            hit,
-            dead,
-            ..
-        } = self;
+    /// crash, and the dead objects go.
+    fn check(self, lab: &Lab, with_live: bool, stream: Option<StreamRef>) -> Check {
         let there = |s: &dyn Session, what: &str| {
             if head_number(s)?.0 != 2 {
                 return Err(format!("{what}: the head is not the one of the writer"));
             }
-            all_there(s, &hit, what)?;
+            match &stream {
+                None => all_there(s, &self.hit, what)?,
+                Some(r) => stream_there(s, r, what)?,
+            }
             if with_live {
-                all_there(s, &live, &format!("{what} (live)"))?;
+                all_there(s, &self.live, &format!("{what} (live)"))?;
             }
             Ok(())
         };
-        there(&*s, "object of the parked writer")?;
-        all_gone(&*s, &dead, "dead")?;
-        drop(s);
-        there(
-            &*restart(lab, &world)?,
-            "object of the writer, after a crash",
-        )
+        there(&*self.s, "object of the parked writer")?;
+        let Store { world, s, view, .. } = self;
+        drop((s, view));
+        let s = restart(lab, &world)?;
+        there(&*s, "object of the writer, after a crash")?;
+        let mut keep = match with_live {
+            true => ids(&self.live),
+            false => Vec::new(),
+        };
+        match &stream {
+            None => keep.extend(ids(&self.hit)),
+            Some(r) => {
+                s.stream_objects(r, &mut |id| {
+                    keep.push(*id);
+                    Ok(())
+                })
+                .say("stream_objects")?;
+            }
+        }
+        super::common::gc(&*s, &keep)?;
+        all_go(&*s, &keep, &self.dead, "dead")?;
+        there(&*s, "object of the writer, after the next GC")
     }
 }
 
-/// The writer stops between its calls.
-fn between_calls(lab: &Lab, model: CrashModel) -> Check {
-    let store = Store::new(lab, model)?;
-    let (to_writer, from_gc) = mpsc::channel::<()>();
-    let (to_gc, from_writer) = mpsc::channel::<()>();
-    let t = store.s.gc_begin().say("gc_begin")?;
-    let store_ref = &store;
-    std::thread::scope(|sc| {
-        let w = sc.spawn(move || {
-            let store = store_ref;
-            let hit = put(&*store.s, &store.hit);
-            // A closed channel means that the other side failed.
-            let _ = to_gc.send(());
-            let _ = from_gc.recv();
-            hit.and_then(|()| store.commit())
-        });
-        let _ = from_writer.recv();
-        let swept = store.sweep(t, &ids(&store.live));
-        let _ = to_writer.send(());
-        w.join().expect("the writer ends").and(swept)
-    })?;
-    store.check(lab, true)
+fn stream_there(s: &dyn Session, r: &StreamRef, what: &str) -> Check {
+    let mut want = vec![0; STREAM_LEN as usize];
+    SeededSource::new(STREAM, STREAM_LEN)
+        .read_at(0, &mut want)
+        .say("source")?;
+    let mut got = vec![0; want.len()];
+    let n = s
+        .read_stream(r, 0, &mut got)
+        .say(&format!("{what}: missing, read_stream"))?;
+    if n != want.len() || got != want {
+        return Err(format!("{what}: the stream has wrong bytes"));
+    }
+    Ok(())
 }
 
-/// The space calls of a put of objects that are there, and of a commit.
-fn calls(lab: &Lab, model: CrashModel) -> Check<[Vec<(Space, &'static str)>; 2]> {
-    let store = Store::new(lab, model)?;
-    let seen = || {
-        store
-            .world
-            .faults()
-            .map(Faults::ops_seen)
-            .unwrap_or_default()
-    };
-    let new = |before: Vec<(Space, &'static str, u64)>| {
-        seen()
-            .into_iter()
-            .filter(|c| !before.contains(c))
-            .map(|(space, op, _)| (space, op))
-            .collect::<Vec<_>>()
-    };
-    let before = seen();
-    put(&*store.s, &store.hit)?;
-    let of_put = new(before);
-    let before = seen();
-    store.commit()?;
-    Ok([of_put, new(before)])
-}
-
-/// The writer stops inside a call. Gives true when it was parked.
-fn inside_a_call(
+/// One run. Gives how the GC ran beside the writer.
+fn one(
     lab: &Lab,
     model: CrashModel,
-    (space, op): (Space, &'static str),
+    what: What,
     order: Order,
+    at: u64,
     with_live: bool,
-) -> Check<bool> {
-    let store = Store::new(lab, model)?;
-    let Some(f) = store.world.faults() else {
-        return Ok(false);
+) -> Check<Beside> {
+    let store = Store::new(lab, model, what)?;
+    let live = match with_live {
+        true => ids(&store.live),
+        false => Vec::new(),
     };
-    let live = if with_live {
-        ids(&store.live)
-    } else {
-        Vec::new()
-    };
-    let begin = || store.s.gc_begin().say("gc_begin");
-    let early = match order {
-        Order::PutThenBegin => None,
-        Order::BeginThenPut | Order::BeginThenCommit => Some(begin()?),
-    };
-    if order == Order::BeginThenCommit {
-        put(&*store.s, &store.hit)?;
-    }
-    f.hold(space, op, true).say("hold")?;
-    let begun = AtomicBool::new(false);
-    let (parked, beside) = std::thread::scope(|sc| {
-        let w = sc.spawn(|| {
-            if order != Order::BeginThenCommit {
-                put(&*store.s, &store.hit)?;
-            }
-            store.commit()
-        });
-        while f.parked(space, op) == 0 && !w.is_finished() {
-            std::thread::yield_now();
-        }
-        let parked = f.parked(space, op) > 0;
-        let (done, gc_done) = mpsc::channel();
-        let (store, live, begin, begun) = (&store, &live, &begin, &begun);
-        let g = sc.spawn(move || {
-            let t = match early {
-                Some(t) => Ok(t),
-                None => begin(),
+    let (stream, how) = match order {
+        Order::HitThenGc | Order::BeginHitThenFinish => {
+            let early = match order {
+                Order::HitThenGc => None,
+                _ => Some(store.begin()?),
             };
-            begun.store(true, Ordering::SeqCst);
-            let swept = t.and_then(|t| store.sweep(t, live));
-            // A closed channel means that nobody waits.
-            let _ = done.send(());
-            swept
-        });
-        // The GC is done, or it is parked too, or it waits for the writer.
-        let start = std::time::Instant::now();
-        while f.parked(space, op) < 2 && start.elapsed() < WAIT {
-            match gc_done.recv_timeout(Duration::from_millis(1)) {
-                Err(RecvTimeoutError::Timeout) => {}
-                _ => break,
-            }
+            let stream = store.write()?;
+            let t = match early {
+                Some(t) => t,
+                None => store.begin()?,
+            };
+            store.sweep(t, &live)?;
+            store.commit()?;
+            (stream, Beside::Whole)
         }
-        let beside = parked && begun.load(Ordering::SeqCst);
-        let released = f.hold(space, op, false).say("hold");
-        let written = w.join().expect("the writer ends");
-        let swept = g.join().expect("the GC ends");
-        released.and(written).and(swept).map(|()| (parked, beside))
-    })?;
-    if order == Order::PutThenBegin && !beside {
-        return Ok(false);
-    }
-    store.check(lab, with_live)?;
-    Ok(parked)
+        Order::BeginThenWrite | Order::WriteThenGc => {
+            let early = match order {
+                Order::BeginThenWrite => Some(store.begin()?),
+                _ => None,
+            };
+            let ended = AtomicBool::new(false);
+            let (written, swept, how) = beside(
+                &store.view,
+                at,
+                SAME,
+                || {
+                    let stream = store.write()?;
+                    let start = Instant::now();
+                    let stopped = store.view.calls().len() as u64 > at;
+                    while stopped && !ended.load(Ordering::SeqCst) && start.elapsed() < LATE {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    store.commit().map(|()| stream)
+                },
+                || {
+                    let swept = match early {
+                        Some(t) => store.sweep(t, &live),
+                        None => store.begin().and_then(|t| store.sweep(t, &live)),
+                    };
+                    ended.store(true, Ordering::SeqCst);
+                    swept
+                },
+            );
+            swept?;
+            (written?, how)
+        }
+    };
+    store.check(lab, with_live, stream)?;
+    Ok(how)
 }
 
-fn check(lab: &Lab, model: CrashModel) -> Check<Option<String>> {
-    between_calls(lab, model).map_err(|e| format!("parked between the calls: {e}"))?;
-    if lab.new_world(model).faults().is_none() {
-        return Ok(None);
-    }
-    let [of_put, of_commit] = calls(lab, model)?;
-    let mut counts = [0; 2];
-    for (order, of, count) in [
-        (Order::BeginThenPut, &of_put, 0),
-        (Order::BeginThenCommit, &of_commit, 1),
-        (Order::PutThenBegin, &of_put, 0),
-    ] {
-        for call in of {
-            for with_live in [true, false] {
-                let parked = inside_a_call(lab, model, *call, order, with_live)
-                    .map_err(|e| format!("{order:?}, parked at {:?} {}: {e}", call.0, call.1))?;
-                counts[count] += usize::from(parked);
-            }
+/// The space calls of the writer.
+fn count(lab: &Lab, model: CrashModel, what: What) -> Check<usize> {
+    let store = Store::new(lab, model, what)?;
+    store.view.watch(None);
+    store.write()?;
+    store.commit()?;
+    Ok(store.view.calls().len())
+}
+
+/// Each stop of one order. Gives true when the order came.
+fn each_stop(lab: &Lab, model: CrashModel, what: What, order: Order) -> Check<bool> {
+    let calls = count(lab, model, what)?;
+    let mut stopped = 0;
+    let (most, lives) = match what {
+        What::Put => (STOPS[0], &[true, false][..]),
+        _ => (STOPS[1], &[true][..]),
+    };
+    for at in stops(calls, most) {
+        for with_live in lives.iter().copied() {
+            let how = one(lab, model, what, order, at, with_live)
+                .map_err(|e| format!("stopped at call {at} of {calls}: {e}"))?;
+            stopped += usize::from(how != Beside::NotStopped);
         }
     }
-    if counts.contains(&0) {
-        return Ok(Some(
-            "no call of a put or of a commit can park the writer".into(),
-        ));
-    }
-    Ok(None)
+    Ok(stopped > 0)
 }
 
 fn run(lab: &Lab, model: CrashModel) -> Outcome {
-    outcome_or_not_run(check(lab, model))
+    let mut cases = Cases::default();
+    for what in [What::Put, What::Stream, What::StreamAgain] {
+        for order in [Order::HitThenGc, Order::BeginHitThenFinish] {
+            for with_live in [true, false] {
+                let r = one(lab, model, what, order, 0, with_live).map(|_| true);
+                cases.add(&format!("{order:?} {what:?}, live {with_live}"), r);
+            }
+        }
+        for order in [Order::BeginThenWrite, Order::WriteThenGc] {
+            let r = each_stop(lab, model, what, order);
+            cases.add(&format!("{order:?} {what:?}"), r);
+        }
+    }
+    cases.outcome()
 }

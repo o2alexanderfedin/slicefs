@@ -43,7 +43,7 @@ bugs! {
     // The log is DirtyWindow in both models.
     fsync_promise, FsyncDoesNothing, BOTH, &["records are there, but fsync kept"];
     head_cas_race, CasIgnoresVersion, BOTH, &["8 of 8 threads won"];
-    epoch_replay, ReplayIgnoresHead, BOTH, &["crash at step", "covers is replayed"];
+    epoch_replay, ReplayIgnoresHead, BOTH, &["crash at", "covers is replayed"];
     gc_pin, GcIgnoresTouched, BOTH, &["put again after gc_begin: object 0 is missing"];
     removed_object_reads, ReaderGivesWrongBytes, BOTH, &["removed: reader 0 gave wrong bytes"];
     list_pages, ScanLosesLastOfPage, BOTH, &["pages of", "ids for"];
@@ -52,14 +52,77 @@ bugs! {
     ambiguous_outcome, AmbiguousTriedAgain, BOTH, &["Ref cas", "CasConflict, but the head changed"];
     gc_parked_writer, PinEndsWithCall, BOTH, &["object of the parked writer", "missing"];
     fault_matrix, ReadNotChecked, BOTH, &["CorruptRead at Blob get_range", "wrong bytes"];
-    sweep_tolerance, SweepTrustsList, BOTH, &["[ListSkips]", "live: object", "missing"];
+    sweep_tolerance, SweepTrustsList, BOTH, &["[list of a GC] [ListSkips]", "live: object", "missing"];
     abandoned_uploads, UploadsNotAborted, ACK, &["uploads are there after the open"];
     offload_equivalence, DeviceResultShifted, BOTH, &["verify: the device result is not"];
     offload_refusal, TrustsDevice(Op::Sweep), BOTH, &["Wrong for [Sweep]", "live after a GC", "missing"];
     fencing, EpochNotChecked, BOTH, &["first against second: put of an older epoch worked"];
+    old_writer, OldGcGoesOn, BOTH, &["[GcFinish, one host, commit] stopped at call", "object of a newer writer"];
+    two_openers, EpochTwice, BOTH, &["one host, 1 openers", "both have the epoch"];
+    two_hosts, OneCover, ACK, &["log moves, 0 covered, 20 on host 1", "host 0 replays 0 records, but 4"];
+    // Only a copy that is not synced shows this one.
+    killed_process, CopyWins, &[DirtyWindow], &["[Gc, then Gc] killed at call", "after the crash: live", "missing"];
+    failed_sync, TrustsLostBytes, &[DirtyWindow], &["new session, Blob sync failed, then PutAndCommit", "after the crash: lost"];
+    calls_at_once, FsyncJoinsTooLate, BOTH, &["Fsync beside Fsync", "the record is lost after its fsync"];
+    damaged_store, CutIsMissing, BOTH, &["[Half] Blob o/", "does not exist, with no error"];
+    stale_reads, ReaderIsStale, BOTH, &["[newer head]", "of the newer head: live object 0 does not exist"];
+    conditional_faults, ConflictIsLostRace, BOTH, &["Conflict409 at Ref cas", "gave CasConflict"];
 }
 
-/// A second bug for a rule with more than one promise.
+/// More bugs, for a rule with more than one promise. One test per line.
+macro_rules! more {
+    ($($test:ident: $name:expr, $bug:expr, $models:expr, $texts:expr;)*) => {
+        $(#[test]
+        fn $test() {
+            fails($name, $bug, $models, $texts);
+        })*
+    };
+}
+
+more! {
+    old_writer_epoch_not_checked: "old_writer", EpochNotChecked, BOTH, &["then put of the old writer worked"];
+    killed_process_head_before_objects: "killed_process", HeadBeforeObjects, &[DirtyWindow], &["[PutAndCommit, then Nothing]", "[Gc, then Both]", "after the crash"];
+    killed_process_moves_with_no_sync: "killed_process", MovesWithNoSync, &[DirtyWindow], &["[Gc, then Nothing]", "after the crash: live"];
+    failed_sync_fsync_does_nothing: "failed_sync", FsyncDoesNothing, BOTH, &["Blob sync failed, then Fsync", "records are replayed, fsync kept"];
+    failed_sync_barrier_does_nothing: "failed_sync", BarrierDoesNothing, &[DirtyWindow], &["Log sync failed, then PutAndBarrier", "after the crash: lost"];
+    failed_sync_head_before_objects: "failed_sync", HeadBeforeObjects, &[DirtyWindow], &["Log sync failed, then PutAndCommit", "after the crash: lost"];
+    failed_sync_moves_with_no_sync: "failed_sync", MovesWithNoSync, &[DirtyWindow], &["Log sync failed, then Gc", "after the crash: lost"];
+    failed_sync_joins_running_sync: "failed_sync", JoinsRunningSync, &[DirtyWindow], &["two threads, Barrier beside Commit"];
+    calls_at_once_joins_running_sync: "calls_at_once", JoinsRunningSync, BOTH, &["[Fsync beside Fsync, writes late true]", "the record is lost after its fsync"];
+    calls_at_once_commit_joins_running_sync: "calls_at_once", JoinsRunningSync, &[DirtyWindow], &["[Commit beside Barrier, writes late true]", "lost after its commit"];
+    sweep_tolerance_unknown_is_dead: "sweep_tolerance", UnknownIsDead, BOTH, &["ListSkips at an open, then Gc", "committed"];
+    old_writer_old_commit_wins: "old_writer", OldCommitWins, BOTH, &["[Commit, one host, commit]", "gave Ok, but its head was never published"];
+    old_writer_lost_answer_is_conflict: "old_writer", LostAnswerIsConflict, BOTH, &["[CommitLost, one host", "gave CasConflict, but its head was published"];
+    old_writer_late_record_counts: "old_writer", LateRecordCounts, BOTH, &["[Append, one host, commit]", "gave Ok, but the new writer does not replay"];
+    old_writer_sync_only_when_changed: "old_writer", SyncOnlyWhenChanged, &[DirtyWindow], &["[Put, one host, commit, no GC]", "object that was staged"];
+    old_writer_list_outlives_objects: "old_writer", ListOutlivesObjects, BOTH, &["[Barrier, one host, commit]", "put again and committed, after a crash"];
+    stale_reads_old_writer_finds_nothing: "stale_reads", OldWriterFindsNothing, BOTH, &["[old writer] the old writer: live object 0 does not exist"];
+    stale_reads_reader_is_stale: "stale_reads", ReaderIsStale, BOTH, &["[open] stopped", "[reads] stopped"];
+    two_openers_slow_open_goes_on: "two_openers", SlowOpenGoesOn, BOTH, &["one host", "the fast writer is the newest: gc_finish"];
+    two_hosts_append_looks_at_log_only: "two_hosts", AppendLooksAtLogOnly, ACK, &["log_append of the old writer on host 0 worked"];
+    two_hosts_one_cover: "two_hosts", OneCover, ACK, &["log moves, 5 covered, 1 on host 1", "host 0 replays"];
+    two_hosts_local_list_is_trusted: "two_hosts", LocalListIsTrusted, ACK, &["stale local space", "host 0: put again"];
+    failed_sync_syncs_at_once: "failed_sync", SyncsAtOnce, &[DirtyWindow], &["two threads, Barrier beside Barrier", "lost after the barrier of a thread"];
+    failed_sync_syncs_at_once_2: "failed_sync", SyncsAtOnce, BOTH, &["two threads, Fsync beside Fsync", "is lost after its fsync"];
+    failed_sync_trusts_lost_bytes: "failed_sync", TrustsLostBytes, BOTH, &["new session, Log sync failed, then Fsync", "records are replayed, fsync kept"];
+    killed_process_sync_only_when_changed: "killed_process", SyncOnlyWhenChanged, BOTH, &["[AppendAndFsync, then Nothing] killed at call", "records are replayed"];
+    killed_process_sync_only_when_changed_2: "killed_process", SyncOnlyWhenChanged, &[DirtyWindow], &["[PutAndCommit, then PutAndCommit] killed at call", "after the crash: put again"];
+    killed_process_open_drops_early: "killed_process", OpenDropsEarly, BOTH, &["[Open, then", "the replay of the next writer is wrong"];
+    failed_sync_copy_wins: "failed_sync", CopyWins, &[DirtyWindow], &["new session, Blob sync failed, then Gc", "two threads, Commit beside Gc", "live, after a crash"];
+    calls_at_once_sync_only_when_changed: "calls_at_once", SyncOnlyWhenChanged, &[DirtyWindow], &["Barrier beside Barrier", "lost after its barrier", "Barrier beside Commit"];
+    damaged_store_read_not_checked: "damaged_store", ReadNotChecked, BOTH, &["[FlipLast] Blob o/", "has wrong bytes"];
+    damaged_store_local_list_is_all: "damaged_store", LocalListIsAll, BOTH, &["[Half] Local list: Reader: committed object", "does not exist, with no error"];
+    damaged_store_bad_head_is_no_head: "damaged_store", BadHeadIsNoHead, BOTH, &["[FlipMiddle] Ref head", "the head is gone with no error"];
+    sweep_tolerance_open_trusts_list: "sweep_tolerance", OpenTrustsList, BOTH, &["ListSkips at an open, then Walk", "does not exist"];
+    fault_matrix_gone_after_failed_sync: "fault_matrix", GoneAfterFailedSync, BOTH, &["SyncFails", "is gone or wrong in the session"];
+    calls_at_once_dropped_gc_goes_on: "calls_at_once", DroppedGcGoesOn, BOTH, &["gc_begin during gc_finish", "kept by the first GC"];
+    sweep_tolerance_open_trusts_list_2: "sweep_tolerance", OpenTrustsList, BOTH, &["ListSkips at an open, then BeginThenPut", "committed, after a crash"];
+    fault_matrix_read_is_ambiguous: "fault_matrix", ReadIsAmbiguous, BOTH, &["CorruptRead at Blob get_range", "gave Ambiguous"];
+    fault_matrix_bad_at_once: "fault_matrix", BadAtOnce, BOTH, &["CorruptRead at Blob get_range", "verify says [Bad] for a good object after one wrong read"];
+    fault_matrix_fails_once_more: "fault_matrix", FailsOnceMore, BOTH, &["after the fault ended"];
+    conditional_faults_conflict_forever: "conditional_faults", ConflictForever, BOTH, &["Conflict409 at Ref cas", "with no end"];
+}
+
 #[test]
 fn a_dedup_hit_on_a_cut_blob_is_found() {
     let texts = &["Blob put", "put again after the crash", "missing"];
@@ -98,9 +161,21 @@ fn a_host_that_trusts_the_device_is_found_for_each_operation() {
 
 /// Only a writer that is parked inside its put shows this one.
 #[test]
-fn a_late_pin_is_found_by_a_hold() {
-    let texts = &["BeginThenPut, parked at Blob get_range", "missing"];
+fn a_late_pin_is_found_by_a_stop() {
+    let texts = &["[BeginThenWrite Put] stopped at call", "missing"];
     fails("gc_parked_writer", PinComesLate, BOTH, texts);
+}
+
+#[test]
+fn a_gc_that_starts_after_the_hit_is_found() {
+    let texts = &["[HitThenGc Put", "object of the parked writer", "missing"];
+    fails("gc_parked_writer", PinsStartAtBegin, BOTH, texts);
+}
+
+#[test]
+fn a_put_that_runs_at_gc_begin_is_found() {
+    let texts = &["[WriteThenGc Put] stopped at call", "missing"];
+    fails("gc_parked_writer", RunningNotPinned, BOTH, texts);
 }
 
 #[test]

@@ -210,6 +210,25 @@ pub trait Candidate: Send + Sync {
     /// Opens the store of a world and makes it when there is none. A Writer
     /// starts a new epoch, and the sessions of older epochs can change
     /// nothing from then on. A Reader changes nothing.
+    ///
+    /// This holds at each removal and at each publish of an older session,
+    /// not only at the start of a call. A call of an older session that has
+    /// passed its check publishes no head, takes no object away that a newer
+    /// session needs, and adds no log record that a newer session does not
+    /// replay. A new object that such a call stores and that nobody needs is
+    /// no change.
+    ///
+    /// A log belongs to one host. A Writer never drops or replays the log of
+    /// another host, and a covered position of one log says nothing about
+    /// another log.
+    ///
+    /// Bytes that a failed sync did not save are not saved for a later
+    /// session either, when no crash came in between. It writes them again,
+    /// or it does not open.
+    ///
+    /// Damage never shows as "does not exist". A session gives Corrupt for a
+    /// damaged object. A design that cannot open a damaged store gives
+    /// Corrupt at the open.
     fn open(&self, world: &Arc<dyn World>, mode: OpenMode) -> Result<Arc<dyn Session>>;
 }
 
@@ -273,14 +292,15 @@ pub trait Session: Send + Sync {
     /// After Ok, every object that was put before the call survives a crash.
     fn barrier(&self) -> Result<()>;
 
-    /// Adds a record to the log.
+    /// Adds a record to the log of this host.
     fn log_append(&self, rec: &[u8]) -> Result<Lsn>;
 
     /// After Ok, a crash keeps every record that was appended before the
     /// call. With no `fsync` a crash keeps a prefix of the records.
     fn fsync(&self) -> Result<()>;
 
-    /// Gives the records that no commit covers, in order.
+    /// Gives the records of the log of this host that no commit covers, in
+    /// order.
     fn replay(&self, f: &mut dyn FnMut(Lsn, &[u8]) -> Result<()>) -> Result<()>;
 
     /// The published head and its version, or `None` before the first
@@ -292,7 +312,9 @@ pub trait Session: Send + Sync {
     /// of the head that this caller saw (`None`: there was no head). Else it
     /// gives CasConflict and changes nothing. After Ok the new head survives
     /// a crash. A new epoch makes older versions old, so a new session reads
-    /// the head first.
+    /// the head first. CasConflict is only for a compare that failed and for an
+    /// older epoch, never for a server that could not decide. `Ambiguous` is
+    /// only for a change whose answer got lost, or whose sync failed.
     ///
     /// It covers every log record that this session appended before the
     /// call: `replay` never gives those records again. The cover is one
@@ -303,13 +325,23 @@ pub trait Session: Send + Sync {
     /// Starts a GC. An earlier GC of the session that has not ended is
     /// dropped, and its ticket then gives NotFound.
     ///
-    /// These objects survive the GC: each object of the live set; each
-    /// object that was put (a dedup hit too) or read through this session
-    /// after `gc_begin`, by an open reader too; and each object of a `put`,
-    /// `get` or `write_stream` of this session that was running at
-    /// `gc_begin` (the call may wait for them). All other objects go.
-    /// So the live set must hold the objects that the caller put earlier and
-    /// has not committed yet.
+    /// These objects survive the GC:
+    ///
+    /// - Each object of the live set.
+    /// - Each object that was put (a dedup hit too) or read through this
+    ///   session after `gc_begin`, by an open reader too.
+    /// - Each object of a `put`, `get` or `write_stream` of this session that
+    ///   was running at `gc_begin` (the call may wait for them).
+    /// - Each object that a `put` or `write_stream` of this session stored or
+    ///   found before `gc_begin`, until a commit that started after that call
+    ///   returned has given Ok. So a writer that is parked between a dedup
+    ///   hit and the publish of its head loses no object, also when the GC
+    ///   starts after the hit (S3-04).
+    ///
+    /// So the live set holds at least the objects of the head that is
+    /// published when `gc_begin` returns. All other objects go. A design may
+    /// keep a dead object for a grace bound, counted in GCs: after three
+    /// whole GCs with no call that uses the object it is gone.
     fn gc_begin(&self) -> Result<GcTicket>;
 
     /// Adds ids to the live set. The ids ascend inside a call and over all

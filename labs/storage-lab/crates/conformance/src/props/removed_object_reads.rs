@@ -3,7 +3,8 @@
 //! always works.
 
 use super::common::{
-    Check, Say, all_gone, all_there, data, gc, get, head, ids, objects, outcome, put, writer,
+    Check, Say, all_go, all_there, data, gc, get, head, ids, next_head, objects, outcome, put,
+    writer,
 };
 use crate::{BOTH, Backend, Lab, Outcome, Property, Scale};
 use lab_facade::{CrashModel, ErrorKind, Exec, ObjReader, Session};
@@ -70,7 +71,7 @@ fn open_readers(lab: &Lab, model: CrashModel) -> Check {
     let removed = !s.info().reads_survive_removal;
     read(&mut dead_readers, &dead, removed, "removed")?;
     read(&mut live_readers, &live, false, "live after the GC")?;
-    all_gone(&*s, &dead, "dead")?;
+    all_go(&*s, &ids(&live), &dead, "dead")?;
     // New objects of the same size can take the free space.
     let new = objects(3, N, LEN);
     put(&*s, &new)?;
@@ -120,6 +121,8 @@ fn during_a_gc(lab: &Lab, model: CrashModel) -> Check {
             // That many rounds of reads must end while the GCs run.
             while n < want || (rounds.load(Ordering::SeqCst) < want && !reader.is_finished()) {
                 put(&*s, &objects(100 + n as u64, 4, LEN))?;
+                // A commit ends the pins of the puts, so they can go.
+                next_head(&*s, n + 2)?;
                 gc(&*s, &ids(&live))?;
                 n += 1;
             }

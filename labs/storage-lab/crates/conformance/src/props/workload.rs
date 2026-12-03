@@ -87,6 +87,8 @@ pub struct Work {
     version: Option<Version>,
     /// The next step of the script.
     pub at: usize,
+    /// At most one read is wrong, so `Bad` is a wrong answer of `verify`.
+    pub one_wrong_read: bool,
 }
 
 /// Gives the error of a call to the caller, and goes on with its value.
@@ -116,6 +118,7 @@ impl Work {
             seen: 0,
             version: None,
             at: 0,
+            one_wrong_read: false,
         }
     }
 
@@ -287,6 +290,9 @@ impl Work {
         let mut verdicts = Vec::new();
         call!(verify_all(s, &all, Exec::Auto, &mut verdicts));
         if self.stored.iter().any(|i| verdicts[*i] == Verdict::Bad) {
+            if self.one_wrong_read {
+                return Err("verify says Bad for a good object after one wrong read".into());
+            }
             // With a fault in the read this is a right answer.
             return Ok(Err(StoreError::new(ErrorKind::Corrupt, "verify says Bad")));
         }
@@ -342,6 +348,29 @@ impl Work {
             }
         }
         Ok(Ok(()))
+    }
+
+    /// The session can have stopped after a failed sync. A read works, or it
+    /// gives Io, but it never loses an object and never gives wrong bytes.
+    pub fn reads_lose_nothing(&self, s: &dyn Session) -> Check {
+        for i in &self.stored {
+            let mut got = None;
+            let read = s.get(&[ObjId::of(&self.objects[*i])], Exec::Host, &mut |_, d| {
+                got = d.map(<[u8]>::to_vec);
+                Ok(())
+            });
+            match read {
+                Err(e) if e.kind == ErrorKind::Io => {}
+                Err(e) => return Err(format!("after a failed sync: get gave {e}")),
+                Ok(()) if got.as_ref() == Some(&self.objects[*i]) => {}
+                Ok(()) => {
+                    return Err(format!(
+                        "after a failed sync: object {i} is gone or wrong in the session"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Checks the store after a crash. Every session was dropped.

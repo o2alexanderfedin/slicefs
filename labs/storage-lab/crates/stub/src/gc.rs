@@ -1,14 +1,17 @@
 //! The pins and the live set of a GC.
 //!
 //! A pin marks an object as used: for the time of a call, and when a GC is
-//! active until that GC ends. A GC takes its dead objects under the lock and
-//! deletes them outside of it. A call that needs one of them waits until the
-//! delete is done, so it never finds an object that is about to go.
+//! active until that GC ends. The pin of a put also holds for each GC that
+//! starts before a later commit works. A GC takes its dead objects under the lock and
+//! removes them outside of it. A call that needs one of them waits until the
+//! removal is done, so it never finds an object that is about to go.
 //!
 //! The live ids are in blobs `g/<epoch>/<ticket>/<number>`, one per
 //! `gc_feed`. The session holds only the first id of each, so its memory does
 //! not grow with the live set. An open as Writer removes such blobs.
 
+use crate::StubBug;
+use crate::object::replace;
 use crate::retry::TRIES;
 use lab_facade::{BlobSpace, ErrorKind, GcTicket, ObjId, PutCond, Result, StoreError};
 use std::collections::{HashMap, HashSet};
@@ -19,10 +22,17 @@ pub(crate) const PREFIX: &str = "g/";
 /// The bytes of an id.
 const ID: usize = 33;
 
+/// The epoch in the name of a part of a live set.
+pub(crate) fn epoch_of(name: &str) -> u64 {
+    let rest = name.strip_prefix(PREFIX).unwrap_or(name);
+    let epoch = rest.split('/').next().and_then(|e| e.parse().ok());
+    epoch.unwrap_or(0)
+}
+
 #[derive(Default)]
 pub(crate) struct Gc {
-    /// Only for a bug of a test.
-    pin_ends_with_call: bool,
+    /// Only for the bugs of a test.
+    bug: StubBug,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -33,8 +43,13 @@ struct State {
     active: Option<Active>,
     /// The objects of the calls that run now, with the count of the calls.
     running: HashMap<ObjId, u32>,
-    /// The objects that a GC deletes now.
+    /// The objects that a GC removes now.
     leaving: HashSet<ObjId>,
+    /// The objects of puts that no commit was called for yet.
+    uncommitted: HashSet<ObjId>,
+    /// The objects of puts before a commit that runs now.
+    committing: HashMap<u64, HashSet<ObjId>>,
+    last_commit: u64,
 }
 
 struct Active {
@@ -57,11 +72,16 @@ pub(crate) struct LivePart {
 pub(crate) struct Pin<'a> {
     gc: &'a Gc,
     ids: Vec<ObjId>,
+    put: bool,
 }
 
 impl Drop for Pin<'_> {
     fn drop(&mut self) {
         let mut s = self.gc.lock();
+        if self.put {
+            // A commit that came in between does not count for this put.
+            s.uncommitted.extend(&self.ids);
+        }
         for id in &self.ids {
             if let Some(n) = s.running.get_mut(id) {
                 *n -= 1;
@@ -84,9 +104,9 @@ impl State {
 }
 
 impl Gc {
-    pub fn new(pin_ends_with_call: bool) -> Self {
+    pub fn new(bug: StubBug) -> Self {
         Gc {
-            pin_ends_with_call,
+            bug,
             ..Gc::default()
         }
     }
@@ -95,7 +115,17 @@ impl Gc {
         self.state.lock().unwrap()
     }
 
+    /// The pin of a read.
     pub fn pin(&self, ids: &[ObjId]) -> Pin<'_> {
+        self.pin_for(ids, false)
+    }
+
+    /// The pin of a put.
+    pub fn pin_put(&self, ids: &[ObjId]) -> Pin<'_> {
+        self.pin_for(ids, true)
+    }
+
+    fn pin_for(&self, ids: &[ObjId], put: bool) -> Pin<'_> {
         let mut s = self.lock();
         while ids.iter().any(|id| s.leaving.contains(id)) {
             s = self.changed.wait(s).unwrap();
@@ -104,13 +134,33 @@ impl Gc {
             *s.running.entry(*id).or_default() += 1;
         }
         if let Some(a) = &mut s.active
-            && !self.pin_ends_with_call
+            && self.bug != StubBug::PinEndsWithCall
         {
             a.touched.extend(ids);
         }
         Pin {
             gc: self,
             ids: ids.to_vec(),
+            put,
+        }
+    }
+
+    /// A commit starts. It covers the puts that have returned.
+    pub fn commit_begin(&self) -> u64 {
+        let mut s = self.lock();
+        s.last_commit += 1;
+        let number = s.last_commit;
+        let ids = std::mem::take(&mut s.uncommitted);
+        s.committing.insert(number, ids);
+        number
+    }
+
+    /// The commit ended. When it did not work, the puts count as before.
+    pub fn commit_end(&self, number: u64, worked: bool) {
+        let mut s = self.lock();
+        let ids = s.committing.remove(&number);
+        if !worked {
+            s.uncommitted.extend(ids.into_iter().flatten());
         }
     }
 
@@ -120,7 +170,17 @@ impl Gc {
         let mut s = self.lock();
         s.last_ticket += 1;
         let ticket = GcTicket(s.last_ticket);
-        let touched = s.running.keys().copied().collect();
+        let mut touched = HashSet::new();
+        if self.bug != StubBug::RunningNotPinned {
+            touched.extend(s.running.keys());
+        }
+        if !matches!(
+            self.bug,
+            StubBug::PinsStartAtBegin | StubBug::RunningNotPinned | StubBug::PinEndsWithCall
+        ) {
+            touched.extend(&s.uncommitted);
+            touched.extend(s.committing.values().flatten());
+        }
         let old = s.active.replace(Active {
             ticket,
             touched,
@@ -188,9 +248,17 @@ impl Gc {
     /// bug of a test: then the pins do not count.
     pub fn take(&self, t: GcTicket, mut ids: Vec<ObjId>, pins: bool) -> Result<Vec<ObjId>> {
         let mut s = self.lock();
-        let a = s.active(t, "stub.gc_finish")?;
-        ids.retain(|id| !(pins && a.touched.contains(id)));
-        ids.retain(|id| !(pins && s.running.contains_key(id)));
+        if self.bug == StubBug::DroppedGcGoesOn {
+            // The pins of whatever GC is active.
+            if let Some(a) = &s.active {
+                ids.retain(|id| !a.touched.contains(id));
+            }
+        } else {
+            let a = s.active(t, "stub.gc_finish")?;
+            ids.retain(|id| !(pins && a.touched.contains(id)));
+        }
+        let running = pins && self.bug != StubBug::RunningNotPinned;
+        ids.retain(|id| !(running && s.running.contains_key(id)));
         // A list can give an id twice.
         ids.retain(|id| s.leaving.insert(*id));
         Ok(ids)
@@ -205,6 +273,10 @@ impl Gc {
         self.changed.notify_all();
     }
 
+    pub fn is_active(&self, t: GcTicket) -> bool {
+        self.lock().active.as_ref().is_some_and(|a| a.ticket == t)
+    }
+
     /// Ends the GC.
     pub fn end(&self, t: GcTicket) -> Result<()> {
         let mut s = self.lock();
@@ -214,20 +286,9 @@ impl Gc {
     }
 }
 
-/// Stores one part of a live set, as an upload.
+/// Stores one part of a live set.
 fn store_part(blobs: &dyn BlobSpace, name: &str, data: &[u8], sum: &ObjId) -> Result<()> {
-    let u = match blobs.upload_begin(name) {
-        // A world with no uploads.
-        Err(e) if e.kind == ErrorKind::Unsupported => {
-            return blobs.put(name, data, PutCond::Always).map(drop);
-        }
-        r => r?,
-    };
-    let done = blobs
-        .upload_part(&u, 1, data)
-        .and_then(|v| blobs.upload_complete(&u, &[(1, v)], PutCond::Always));
-    match done {
-        Ok(_) => Ok(()),
+    match replace(blobs, name, data, PutCond::Always) {
         // The answer got lost: the blob is there as a whole or not at all.
         Err(e)
             if e.kind == ErrorKind::Ambiguous
@@ -235,11 +296,7 @@ fn store_part(blobs: &dyn BlobSpace, name: &str, data: &[u8], sum: &ObjId) -> Re
         {
             Ok(())
         }
-        Err(e) => {
-            // What stays goes at the next open.
-            let _ = blobs.upload_abort(&u);
-            Err(e)
-        }
+        r => r,
     }
 }
 

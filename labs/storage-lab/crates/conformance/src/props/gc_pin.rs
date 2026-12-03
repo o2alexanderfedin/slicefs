@@ -4,8 +4,8 @@
 //! Real storage has no crash inside a GC, only after it.
 
 use super::common::{
-    Check, Say, Script, all_gone, all_there, feed, gc, head, head_number, ids, objects, outcome,
-    put, scan, slices, sorted, writer, wrong,
+    Check, Say, Script, all_go, all_there, feed, gc, head, head_number, ids, next_head, objects,
+    outcome, put, scan, slices, sorted, writer, wrong,
 };
 use crate::{BOTH, Backend, Lab, Outcome, Property};
 use lab_facade::{
@@ -133,19 +133,29 @@ fn pins(lab: &Lab, model: CrashModel) -> Check {
     all_there(&*s, &live, "live")?;
     used.all_there(&*s)?;
     stream_there(&*s, &new_stream, "a stream written after gc_begin")?;
-    all_gone(&*s, &dead, "dead")?;
-
-    // A pin ends with its GC.
+    all_go(&*s, &ids(&live), &dead, "dead")?;
+    // The pin of a put holds until a commit. The pin of a read ends with its
+    // GC.
     drop(readers);
     gc(&*s, &ids(&live))?;
-    all_gone(&*s, &used.again, "put again before this GC")?;
-    all_gone(&*s, &used.new, "put before this GC")?;
+    all_there(&*s, &used.again, "put again, no commit yet")?;
+    all_there(&*s, &used.new, "put, no commit yet")?;
+    stream_there(&*s, &new_stream, "a stream, no commit yet")?;
+    for (set, what) in [(&used.got, "got"), (&used.opened, "opened")] {
+        all_go(&*s, &ids(&live), set, &format!("{what} before this GC"))?;
+    }
+    next_head(&*s, 2)?;
+    gc(&*s, &ids(&live))?;
+    for set in [&used.again, &used.new, &used.read] {
+        all_go(&*s, &ids(&live), set, "used before the commit")?;
+    }
     if sorted(scan(&*s, 100)?) != sorted(ids(&live)) {
         return Err("the next GC did not leave exactly the live set".into());
     }
 
     // A stream lives by the ids that the session gives for it.
     let old_stream = stream(&*s)?;
+    next_head(&*s, 3)?;
     let mut keep = ids(&live);
     s.stream_objects(&old_stream, &mut |id| {
         keep.push(*id);
@@ -222,13 +232,14 @@ fn check(lab: &Lab, world: &Arc<dyn World>, sets: &Sets, done: &Done) -> Check {
     }
     // A GC that a crash stopped does no harm to the next one.
     gc(&*s, &keep)?;
+    all_go(&*s, &keep, &sets.dead, "dead after the next GC")?;
     if sorted(scan(&*s, 100)?) != sorted(keep) {
         return Err("the GC after the crash did not leave exactly its live set".into());
     }
     if number == 1 {
         all_there(&*s, &sets.live, "live after the next GC")?;
     }
-    all_gone(&*s, &sets.dead, "dead after the next GC")
+    Ok(())
 }
 
 fn run(lab: &Lab, model: CrashModel) -> Outcome {

@@ -5,7 +5,8 @@ use lab_facade::{
     CrashModel, ErrorKind, Exec, GcTicket, HeadRecord, Lsn, ObjId, OpenMode, Result, Rng, Session,
     StoreError, Verdict, Version, World, exists_all, get_all, put_all, verify_all,
 };
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 /// The result of a check. The text says what is wrong.
 pub type Check<T = ()> = std::result::Result<T, String>;
@@ -182,6 +183,120 @@ pub fn all_gone(s: &dyn Session, objects: &[Vec<u8>], what: &str) -> Check {
         return Err(format!("{what}: scan still gives an object"));
     }
     Ok(())
+}
+
+/// The most whole GCs that a dead object may stay for.
+pub const GRACE: usize = 3;
+
+/// Runs GCs until the objects are gone. `live` is the live set of each.
+/// The first GC is done by the caller already.
+pub fn all_go(s: &dyn Session, live: &[ObjId], objects: &[Vec<u8>], what: &str) -> Check {
+    for _ in 1..GRACE {
+        if all_gone(s, objects, what).is_ok() {
+            return Ok(());
+        }
+        gc(s, live)?;
+    }
+    all_gone(s, objects, what)
+}
+
+/// The same, with the first GC.
+pub fn all_go_after_gcs(s: &dyn Session, live: &[ObjId], objects: &[Vec<u8>], what: &str) -> Check {
+    gc(s, live)?;
+    all_go(s, live, objects, what)
+}
+
+/// Prints a weakness: the rule permits it, but a person must know it. Each
+/// line comes once in a process.
+pub fn weakness(property: &str, text: &str) {
+    static SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let line = format!("WEAKNESS {property}: {text}");
+    if SEEN.lock().unwrap().insert(line.clone()) {
+        println!("{line}");
+    }
+}
+
+/// Publishes the next head. It ends the pins of the puts so far.
+pub fn next_head(s: &dyn Session, number: usize) -> Check<Version> {
+    let version = s.head().say("head")?.map(|(_, v)| v);
+    s.commit(version.as_ref(), &head(number)).say("commit")
+}
+
+/// Runs each case and collects what fails, so that one bug does not hide
+/// another one. A case that did not run makes the property a NotRun.
+#[derive(Default)]
+pub struct Cases {
+    failed: Vec<String>,
+    not_run: Vec<String>,
+    ran: usize,
+}
+
+impl Cases {
+    /// `ran` is false when the order that the case needs never came.
+    pub fn add(&mut self, name: &str, r: Check<bool>) {
+        // For a person who looks at a run.
+        if std::env::var_os("LAB_CASES").is_some() {
+            println!("CASE [{name}] {r:?}");
+        }
+        match r {
+            Ok(true) => self.ran += 1,
+            Ok(false) => self.not_run.push(name.into()),
+            Err(why) => self.failed.push(format!("[{name}] {why}")),
+        }
+    }
+
+    /// The same for a case that can be without meaning for a design. Then it
+    /// is `None` and does not count in any way.
+    pub fn add_some(&mut self, name: &str, r: Check<Option<bool>>) {
+        if let Some(r) = r.transpose() {
+            self.add(name, r);
+        }
+    }
+
+    pub fn outcome(self) -> Outcome {
+        if !self.failed.is_empty() {
+            let mut text = self.failed.join("; ");
+            if !self.not_run.is_empty() {
+                text += &format!("; did not run: {}", self.not_run.join(", "));
+            }
+            return Outcome::Fail(text);
+        }
+        if self.ran == 0 || !self.not_run.is_empty() {
+            return Outcome::NotRun(format!("no stop came in {:?}", self.not_run));
+        }
+        Outcome::Pass
+    }
+}
+
+/// The different failures of the runs of one case. A wrong answer of one run
+/// must not hide a loss in another one.
+#[derive(Default)]
+pub struct Failures {
+    texts: Vec<String>,
+    kinds: BTreeSet<String>,
+}
+
+impl Failures {
+    /// The most texts of one case.
+    const MOST: usize = 6;
+
+    /// Two texts that differ only in numbers are one kind. The part before the
+    /// first colon says which run it was.
+    pub fn add(&mut self, run: &str, why: String) {
+        for why in why.split(" // ") {
+            let kind = why.chars().filter(|c| !c.is_ascii_digit()).collect();
+            if self.kinds.insert(kind) && self.texts.len() < Self::MOST {
+                self.texts.push(format!("{run}: {why}"));
+            }
+        }
+    }
+
+    pub fn done<T>(self, value: T) -> Check<T> {
+        match self.texts.is_empty() {
+            true => Ok(value),
+            false => Err(self.texts.join(" // ")),
+        }
+    }
 }
 
 /// The ids of all pages, in the order of the pages.
