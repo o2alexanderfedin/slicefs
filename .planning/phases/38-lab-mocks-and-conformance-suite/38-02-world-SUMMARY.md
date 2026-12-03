@@ -100,12 +100,16 @@ the plan. With no SyncFails fault, the facade rule holds.
   calls on. So these calls are in `ops_seen`, the changing ones are steps,
   they return Crashed after a crash, and rules and holds work.
 - `poll` is in `ops_seen` but is no step. After a crash it returns `None`.
+  It gives no error, so a loop of polls needs an end of its own.
 - A test that keeps its own `Arc` of the mock goes around all of this.
 - SyncFails does not exist for the two `flush` calls: the world cannot drop
   changes inside the mock.
 - Device bytes are not in write_bytes and read_bytes, only in max_call_bytes.
 
 **Other**
+- After `remove` returns Ok, that name is gone for good. This is also so when
+  a rename that is not durable put the file there: a crash brings
+  back neither the older file of that name nor the renamed one.
 - `damage` on a log record takes the name from `names(Space::Log)`.
 - The log op `read` counts once per call now. It was once per record.
 - `set_space_left` counts whole blob, part, ref and log writes, and the growth
@@ -156,6 +160,8 @@ With the payload kept in RAM on purpose, it failed as it must.
 - `labs/storage-lab/Cargo.lock` changed and is not committed. Its new packages
   (tempfile, rustix, errno, linux-raw-sys, r-efi, getrandom) all have
   a name that is in the root `Cargo.lock`.
+  Three have a newer version in the lab: errno 0.3.15 (root 0.3.14),
+  getrandom 0.4.3 (root 0.4.2), rustix 1.1.6 (root 1.1.4).
 
 ## Known Stubs
 
