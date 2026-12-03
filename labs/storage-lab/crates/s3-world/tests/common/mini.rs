@@ -1,13 +1,131 @@
 //! A tiny S3 server in this process, for the gate. It knows only what the
 //! world sends. An ETag comes from the bytes, as on S3.
+//!
+//! The bytes are on disk, in one file with no name. It only grows, so a span
+//! of it never changes. The memory has one small buffer for each request.
 
 use std::collections::BTreeMap;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::FileExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-const MIN_PART: usize = 5 << 20;
+const MIN_PART: u64 = 5 << 20;
+/// The bytes that are in memory at a time.
+const CHUNK: usize = 64 << 10;
+
+/// Bytes in the file.
+#[derive(Clone, Copy, Default)]
+struct Span {
+    off: u64,
+    len: u64,
+}
+
+impl Span {
+    /// The bytes from `a`, before `b`.
+    fn part(self, a: u64, b: u64) -> Span {
+        assert!(a <= b && b <= self.len);
+        Span {
+            off: self.off + a,
+            len: b - a,
+        }
+    }
+}
+
+struct Blob {
+    span: Span,
+    etag: String,
+}
+
+/// The file with all bytes.
+struct Disk {
+    file: File,
+    end: AtomicU64,
+}
+
+impl Disk {
+    fn new() -> Disk {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("mini-{}-{n}", std::process::id());
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let mut how = File::options();
+        // A process that was killed here can leave the name.
+        let how = how.read(true).write(true).create(true).truncate(true);
+        let file = how.open(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        Disk {
+            file,
+            end: AtomicU64::new(0),
+        }
+    }
+
+    /// Copies `len` bytes of `from` to a new span.
+    fn write(&self, from: &mut impl Read, len: u64) -> io::Result<Span> {
+        let off = self.end.fetch_add(len, Ordering::Relaxed);
+        let mut buf = vec![0; len.min(CHUNK as u64) as usize];
+        let mut at = 0;
+        while at < len {
+            let n = (len - at).min(CHUNK as u64) as usize;
+            from.read_exact(&mut buf[..n])?;
+            self.file.write_all_at(&buf[..n], off + at)?;
+            at += n as u64;
+        }
+        Ok(Span { off, len })
+    }
+
+    /// Gives the bytes of a span to `each`, in order.
+    fn read(&self, s: Span, mut each: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+        let mut buf = vec![0; s.len.min(CHUNK as u64) as usize];
+        let mut at = 0;
+        while at < s.len {
+            let n = (s.len - at).min(CHUNK as u64) as usize;
+            self.file.read_exact_at(&mut buf[..n], s.off + at)?;
+            each(&buf[..n])?;
+            at += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Copies the spans to one new span.
+    fn join(&self, spans: &[Span]) -> Span {
+        let len = spans.iter().map(|s| s.len).sum();
+        let off = self.end.fetch_add(len, Ordering::Relaxed);
+        let mut at = off;
+        for s in spans {
+            self.read(*s, |piece| {
+                self.file.write_all_at(piece, at)?;
+                at += piece.len() as u64;
+                Ok(())
+            })
+            .unwrap();
+        }
+        Span { off, len }
+    }
+
+    /// The blob of these bytes.
+    fn blob(&self, span: Span) -> Blob {
+        let mut h = DefaultHasher::new();
+        self.read(span, |piece| {
+            h.write(piece);
+            Ok(())
+        })
+        .unwrap();
+        let etag = format!("\"{:032x}\"", h.finish());
+        Blob { span, etag }
+    }
+
+    /// A list that a request sent.
+    fn text(&self, s: Span) -> String {
+        let mut out = Vec::new();
+        self.read(s, |piece| out.write_all(piece)).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+}
 
 /// What goes wrong with one request.
 #[derive(Clone, Copy)]
@@ -19,11 +137,11 @@ pub enum Fault {
 }
 
 /// The key, the number of the upload, and the parts.
-type Uploads = BTreeMap<(String, String), BTreeMap<u32, Vec<u8>>>;
+type Uploads = BTreeMap<(String, String), BTreeMap<u32, Blob>>;
 
-#[derive(Default)]
 struct Store {
-    blobs: BTreeMap<String, Vec<u8>>,
+    disk: Arc<Disk>,
+    blobs: BTreeMap<String, Blob>,
     uploads: Uploads,
     next_upload: u32,
     fault: Option<Fault>,
@@ -42,15 +160,15 @@ struct Request {
     key: String,
     query: BTreeMap<String, String>,
     headers: BTreeMap<String, String>,
-    body: Vec<u8>,
+    body: Span,
 }
 
 struct Reply {
     status: &'static str,
     headers: Vec<(&'static str, String)>,
     body: Vec<u8>,
-    /// The length of a HEAD reply.
-    len: Option<usize>,
+    /// The bytes of a blob, after the body.
+    span: Span,
 }
 
 fn reply(status: &'static str) -> Reply {
@@ -58,7 +176,7 @@ fn reply(status: &'static str) -> Reply {
         status,
         headers: Vec::new(),
         body: Vec::new(),
-        len: None,
+        span: Span::default(),
     }
 }
 
@@ -74,12 +192,6 @@ fn error(status: &'static str, code: &str) -> Reply {
         body: format!("<Error><Code>{code}</Code></Error>").into_bytes(),
         ..reply(status)
     }
-}
-
-fn etag(data: &[u8]) -> String {
-    let mut h = DefaultHasher::new();
-    data.hash(&mut h);
-    format!("\"{:032x}\"", h.finish())
 }
 
 fn decode(text: &str) -> String {
@@ -115,7 +227,7 @@ fn tags(xml: &str, tag: &str) -> Vec<String> {
         .collect()
 }
 
-fn read_request(input: &mut BufReader<TcpStream>) -> Option<Request> {
+fn read_request(input: &mut BufReader<TcpStream>, disk: &Disk) -> Option<Request> {
     let mut line = String::new();
     input.read_line(&mut line).ok().filter(|n| *n > 0)?;
     let mut words = line.split(' ');
@@ -136,8 +248,7 @@ fn read_request(input: &mut BufReader<TcpStream>) -> Option<Request> {
     let len = headers
         .get("content-length")
         .map_or(0, |n| n.parse().unwrap());
-    let mut body = vec![0; len];
-    input.read_exact(&mut body).ok()?;
+    let body = disk.write(input, len).ok()?;
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
     let query = query
         .split('&')
@@ -158,45 +269,40 @@ fn read_request(input: &mut BufReader<TcpStream>) -> Option<Request> {
 
 impl Store {
     fn condition(&self, r: &Request) -> Option<Reply> {
-        let now = self.blobs.get(&r.key).map(|d| etag(d));
+        let now = self.blobs.get(&r.key).map(|b| &b.etag);
         let failed = || error("412 Precondition Failed", "PreconditionFailed");
         match (r.headers.get("if-none-match"), r.headers.get("if-match")) {
             (Some(_), _) if now.is_some() => Some(failed()),
             (_, Some(_)) if now.is_none() => Some(error("404 Not Found", "NoSuchKey")),
-            (_, Some(v)) if now.as_ref() != Some(v) => Some(failed()),
+            (_, Some(v)) if now != Some(v) => Some(failed()),
             _ => None,
         }
     }
 
     fn get(&self, r: &Request) -> Reply {
-        let Some(data) = self.blobs.get(&r.key) else {
+        let Some(blob) = self.blobs.get(&r.key) else {
             return error("404 Not Found", "NoSuchKey");
         };
-        let tag = ("etag", etag(data));
-        if r.method == "HEAD" {
+        let tag = ("etag", blob.etag.clone());
+        let len = blob.span.len;
+        let range = r.headers.get("range").filter(|_| r.method != "HEAD");
+        let Some(range) = range else {
             return Reply {
                 headers: vec![tag],
-                len: Some(data.len()),
-                ..reply("200 OK")
-            };
-        }
-        let Some(range) = r.headers.get("range") else {
-            return Reply {
-                headers: vec![tag],
-                body: data.clone(),
+                span: blob.span,
                 ..reply("200 OK")
             };
         };
         let (a, b) = range["bytes=".len()..].split_once('-').unwrap();
-        let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
-        if a >= data.len() {
+        let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap());
+        if a >= len {
             return error("416 Range Not Satisfiable", "InvalidRange");
         }
-        let end = data.len().min(b + 1);
-        let span = format!("bytes {a}-{}/{}", end - 1, data.len());
+        let end = len.min(b + 1);
+        let span = format!("bytes {a}-{}/{}", end - 1, len);
         Reply {
             headers: vec![tag, ("content-range", span)],
-            body: data[a..end].to_vec(),
+            span: blob.span.part(a, end),
             ..reply("206 Partial Content")
         }
     }
@@ -212,7 +318,7 @@ impl Store {
             .by_ref()
             .take(max)
             .map(|(k, d)| {
-                let (k, n) = (escape(k), d.len());
+                let (k, n) = (escape(k), d.span.len);
                 format!("<Contents><Key>{k}</Key><Size>{n}</Size></Contents>")
             })
             .collect();
@@ -257,7 +363,7 @@ impl Store {
             "PUT" => {
                 let copy = r.headers.get("x-amz-copy-source");
                 let data = match copy {
-                    None => r.body.clone(),
+                    None => r.body,
                     Some(src) => {
                         let src = decode(src);
                         let (_, key) = src.split_once('/').unwrap();
@@ -266,12 +372,13 @@ impl Store {
                         };
                         let range = &r.headers["x-amz-copy-source-range"]["bytes=".len()..];
                         let (a, b) = range.split_once('-').unwrap();
-                        let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
-                        d[a..b + 1].to_vec()
+                        let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap());
+                        d.span.part(a, b + 1)
                     }
                 };
-                let tag = etag(&data);
-                parts.insert(r.query["partNumber"].parse().unwrap(), data);
+                let part = self.disk.blob(data);
+                let tag = part.etag.clone();
+                parts.insert(r.query["partNumber"].parse().unwrap(), part);
                 match copy {
                     None => Reply {
                         headers: vec![("etag", tag)],
@@ -283,27 +390,28 @@ impl Store {
                 }
             }
             _ => {
-                let xml = String::from_utf8(r.body.clone()).unwrap();
+                let xml = self.disk.text(r.body);
                 let numbers = tags(&xml, "PartNumber");
-                let mut data = Vec::new();
+                let mut used = Vec::new();
                 for (i, (n, tag)) in numbers.iter().zip(tags(&xml, "ETag")).enumerate() {
                     let tag = tag.replace("&quot;", "\"");
                     match parts.get(&n.parse().unwrap()) {
-                        Some(p) if etag(p) != tag => {
+                        Some(p) if p.etag != tag => {
                             return error("400 Bad Request", "InvalidPart");
                         }
                         None => return error("400 Bad Request", "InvalidPart"),
-                        Some(p) if i + 1 < numbers.len() && p.len() < MIN_PART => {
+                        Some(p) if i + 1 < numbers.len() && p.span.len < MIN_PART => {
                             return error("400 Bad Request", "EntityTooSmall");
                         }
-                        Some(p) => data.extend_from_slice(p),
+                        Some(p) => used.push(p.span),
                     }
                 }
                 if let Some(bad) = self.condition(r) {
                     return bad;
                 }
-                let tag = etag(&data);
-                self.blobs.insert(r.key.clone(), data);
+                let blob = self.disk.blob(self.disk.join(&used));
+                let tag = blob.etag.clone();
+                self.blobs.insert(r.key.clone(), blob);
                 self.uploads.remove(&at);
                 ok(format!(
                     "<CompleteMultipartUploadResult><ETag>{tag}</ETag></CompleteMultipartUploadResult>"
@@ -320,7 +428,7 @@ impl Store {
         match (r.method.as_str(), r.key.is_empty()) {
             ("PUT", true) => reply("200 OK"),
             ("POST", true) if has("delete") => {
-                for key in tags(&String::from_utf8(r.body.clone()).unwrap(), "Key") {
+                for key in tags(&self.disk.text(r.body), "Key") {
                     self.blobs.remove(&key);
                 }
                 ok("<DeleteResult></DeleteResult>".into())
@@ -339,8 +447,9 @@ impl Store {
             ("PUT", false) => match self.condition(r) {
                 Some(bad) => bad,
                 None => {
-                    let tag = etag(&r.body);
-                    self.blobs.insert(r.key.clone(), r.body.clone());
+                    let blob = self.disk.blob(r.body);
+                    let tag = blob.etag.clone();
+                    self.blobs.insert(r.key.clone(), blob);
                     Reply {
                         headers: vec![("etag", tag)],
                         ..reply("200 OK")
@@ -353,9 +462,9 @@ impl Store {
     }
 }
 
-fn serve(conn: TcpStream, store: &Mutex<Store>) {
+fn serve(conn: TcpStream, store: &Mutex<Store>, disk: &Disk) {
     let mut input = BufReader::new(conn);
-    let Some(r) = read_request(&mut input) else {
+    let Some(r) = read_request(&mut input, disk) else {
         return;
     };
     let answer = {
@@ -370,7 +479,7 @@ fn serve(conn: TcpStream, store: &Mutex<Store>) {
             }
         }
     };
-    let len = answer.len.unwrap_or(answer.body.len());
+    let len = answer.body.len() as u64 + answer.span.len;
     let mut head = format!(
         "HTTP/1.1 {}\r\ncontent-length: {len}\r\nconnection: close\r\n",
         answer.status
@@ -382,6 +491,8 @@ fn serve(conn: TcpStream, store: &Mutex<Store>) {
     let _ = out.write_all(format!("{head}\r\n").as_bytes());
     if r.method != "HEAD" {
         let _ = out.write_all(&answer.body);
+        // The client can go away.
+        let _ = disk.read(answer.span, |piece| out.write_all(piece));
     }
 }
 
@@ -389,12 +500,20 @@ impl Mini {
     pub fn start() -> Mini {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let store = Arc::<Mutex<Store>>::default();
+        let disk = Arc::new(Disk::new());
+        let store = Arc::new(Mutex::new(Store {
+            disk: disk.clone(),
+            blobs: BTreeMap::new(),
+            uploads: Uploads::new(),
+            next_upload: 0,
+            fault: None,
+            seen: Vec::new(),
+        }));
         let shared = store.clone();
         std::thread::spawn(move || {
             for conn in listener.incoming() {
-                let store = shared.clone();
-                std::thread::spawn(move || serve(conn.unwrap(), &store));
+                let (store, disk) = (shared.clone(), disk.clone());
+                std::thread::spawn(move || serve(conn.unwrap(), &store, &disk));
             }
         });
         Mini { url, store }
