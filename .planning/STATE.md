@@ -5,16 +5,16 @@ milestone_name: Storage backends
 current_phase: 37
 current_phase_name: Baseline and pre-registration
 status: executing
-stopped_at: Completed 37-03-PLAN.md
-last_updated: "2026-12-03T03:48:39.987Z"
+stopped_at: Completed 37-04-PLAN.md
+last_updated: "2026-12-03T04:05:43.486Z"
 last_activity: 2026-12-02
 last_activity_desc: Phase 37 execution started
-state_head: a569c37703085667b33dc42b67edb8e3e922a524
+state_head: 5695e2e535adbae0397aebbec0eea73af214d212
 progress:
   total_phases: 8
   completed_phases: 0
   total_plans: 10
-  completed_plans: 3
+  completed_plans: 4
   percent: 0
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-12-02)
 ## Current Position
 
 Phase: 37 (Baseline and pre-registration) — EXECUTING
-Plan: 4 of 10
+Plan: 5 of 10
 Status: Ready to execute
 Last activity: 2026-12-02 — Phase 37 execution started
 
@@ -85,6 +85,7 @@ Progress: [░░░░░░░░░░] 0% (0 of 8 phases)
 | Phase 37 P01 | 55 min | 2 tasks | 3 files |
 | Phase 37 P02 | 40 min | 2 tasks | 2 files |
 | Phase 37 P03 | 25min | 2 tasks | 6 files |
+| Phase 37 P04 | not measured | 2 tasks | 1 files |
 
 ## Accumulated Context
 
@@ -151,6 +152,11 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 37]: 37-02: pack_io.rs hits are always class excluded-packio; hits that only look like storage keep the role not-storage and stay listed; MemIo name lists are closed (new or removed pub fn exits 1)
 - [Phase 37]: 37-03: the cache label of an index-bench step is not part of a metric name; the CSV header grows when a run has a new name
 - [Phase 37]: 37-03: sync metrics always print the same 13 names (0 when a call did not happen); only the bench command gets LD_PRELOAD
+- [Phase 37]: The 31 not-storage prod hits stay in the listing with a reason per file; no later phase moves them
+- [Phase 37]: PackIo-handle hits get their own table; the one direct call, lib.rs:1703, is D8 yes
+- [Phase 37]: The dry-run temp directory of rehash (rehash.rs:481) is D8 yes, in the class of rehash-tmp
+- [Phase 37]: The D8 map uses lines read in the code, not first-hit lines of the check records
+- [Phase 37]: Pattern gaps of storage-inventory.sh (60 prod hits, scrub.rs) are recorded in INVENTORY.md; the script is not edited
 
 ### Pending Todos
 
@@ -216,8 +222,8 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 ## Session Continuity
 
-Last session: 2026-12-03T03:48:39.935Z
-Stopped at: Completed 37-03-PLAN.md
+Last session: 2026-12-03T04:05:43.444Z
+Stopped at: Completed 37-04-PLAN.md
 Resume file: None
 
 ## Operator Next Steps
