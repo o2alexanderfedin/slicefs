@@ -88,7 +88,9 @@ pub trait BlobSpace: Send + Sync {
     fn upload_abort(&self, u: &UploadId) -> Result<()>;
     /// Lists the uploads that are not complete.
     fn uploads(&self, after: Option<&[u8]>, limit: usize) -> Result<Page<(String, UploadId)>>;
-    /// After Ok, every earlier change of the space survives a crash.
+    /// After Ok, every earlier change of the space survives a crash. Only the
+    /// changes that an earlier failed sync did not save stay lost, also when a
+    /// later sync works. Such a change is saved when it is written again.
     fn sync(&self) -> Result<()>;
 }
 
@@ -100,7 +102,8 @@ pub trait RefSpace: Send + Sync {
     /// is free). Else it gives CasConflict and changes nothing. A version is
     /// never used again for a different write.
     fn cas(&self, key: &str, expected: Option<&Version>, new: &[u8]) -> Result<Version>;
-    /// After Ok, every earlier change of the space survives a crash.
+    /// After Ok, every earlier change of the space survives a crash. A change
+    /// that a failed sync did not save stays lost, as for [`BlobSpace::sync`].
     fn sync(&self) -> Result<()>;
 }
 
@@ -108,7 +111,9 @@ pub trait RefSpace: Send + Sync {
 pub trait LogSpace: Send + Sync {
     /// Adds a record at the end and gives its position.
     fn append(&self, rec: &[u8]) -> Result<Lsn>;
-    /// After Ok, every earlier record survives a crash.
+    /// After Ok, every earlier record survives a crash. A record that a failed
+    /// sync did not save stays lost, also when a later sync works. It must be
+    /// appended again.
     fn sync(&self) -> Result<()>;
     /// Gives the records from position `from` on, in order, until `f` gives
     /// false. `f` may call the space.
@@ -134,7 +139,8 @@ pub trait LocalSpace: Send + Sync {
     /// Cuts or grows the file.
     fn set_len(&self, name: &str, len: u64) -> Result<()>;
     /// After Ok, the bytes of the file survive a crash. The name of a new
-    /// file needs `sync_dir`.
+    /// file needs `sync_dir`. Bytes that a failed sync did not save stay lost,
+    /// as for [`BlobSpace::sync`].
     fn sync(&self, name: &str) -> Result<()>;
     /// Renames and replaces. Durable after `sync_dir`.
     fn rename(&self, from: &str, to: &str) -> Result<()>;
@@ -144,6 +150,8 @@ pub trait LocalSpace: Send + Sync {
     fn punch(&self, name: &str, off: u64, len: u64) -> Result<()>;
     /// Lists names.
     fn list(&self, prefix: &str, after: Option<&[u8]>, limit: usize) -> Result<Page<String>>;
-    /// After Ok, the names of new files and the renames survive a crash.
+    /// After Ok, the names of new files and the renames survive a crash. A
+    /// name that a failed sync did not save stays lost, as for
+    /// [`BlobSpace::sync`].
     fn sync_dir(&self) -> Result<()>;
 }
