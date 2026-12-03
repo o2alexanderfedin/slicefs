@@ -10,10 +10,10 @@ Pass, so the goal "all 28 Pass" is not met.
 |---|---|
 | Base | `91b4fdb` |
 | Start | 2026-12-03 05:08 PST |
-| End | @END@ |
-| Source, with comments | 4030 lines before, @SRC@ after |
-| Source, code only | 3277 lines before, @CODE@ after |
-| Tests, code only | 681 lines before, @TESTS@ after |
+| End | 2026-12-03 06:13 PST, 65 of the 120 minutes |
+| Source, with comments | 4030 lines before, 5237 after |
+| Source, code only | 3277 lines before, 4271 (75 of them are unit tests) after |
+| Tests, code only | 681 lines before, 962 after |
 
 "Code only" leaves out empty lines and lines that are only a comment. The new
 tests also use one file of `s3-world` (its tiny server). It is not counted.
@@ -84,7 +84,7 @@ I did not add a blob list or a useless sync only to get a Pass.
 |---|---|
 | Real directory, world with spaces | all 15 of its small properties Pass, with no real sync |
 | Real directory, world with no spaces | 10 Pass, 5 NotRun: nothing can stop a call there |
-| S3 requests to a tiny server in the process, no local space | @S3@ |
+| S3 requests to a tiny server in the process, no local space | 15 of 15 Pass, and the store opens on a second host. 3 of them (`old_writer`, `two_openers`, `gc_parked_writer`) are ignored in the gate because they are long; I ran them by hand |
 | Local files, AckDurable | Fail: `old_writer`, `two_openers`, `two_hosts`. Two hosts cannot share one local disk |
 | Blobs, DirtyWindow | Fail: `failed_sync`. Blobs are not written again after a failed sync. S3 has no such sync |
 
@@ -97,7 +97,7 @@ The default never picks the last two.
 | A1 old GC deletes needed packs | fixed | `old_writer` GcFinish, WholeGc |
 | A2 a root number comes twice | fixed | `old_writer` Commit, `two_openers` |
 | A3 Idx file with no pack | fixed | `old_writer` Barrier, Commit, CommitLost |
-| A4 old local manifest | fixed | `two_hosts` stale local space |
+| A4 old local manifest | fixed | `two_hosts` stale local space, `a_manifest_from_before_many_gcs_is_not_trusted` |
 | A5 two fsyncs at once | fixed | `calls_at_once`, `failed_sync` two threads |
 | A6 reopen after a failed sync | fixed | `failed_sync` new session |
 | A7 late log record | fixed | `old_writer` Append |
@@ -106,9 +106,18 @@ The default never picks the last two.
 | A10 RAM grows with packs | part, see below | `many_idx_files_become_a_few_runs` |
 | A11 "nothing changed" too early | fixed for the head | `a_request_that_can_still_arrive_is_ambiguous` |
 | A12 409 and a lost upload | fixed | `a_409_at_the_end_of_an_upload_is_no_lost_race`, `an_upload_that_is_gone_starts_again` |
-| P1 to P4, F1 to F5 | no work here: they are about the suite | |
+| P1 to P4 GC test was too weak | suite, closed to me; the bugs of A behind it are fixed (A9, A1) | `gc_parked_writer`, `old_writer` |
+| F1 to F5 fault test was too weak | suite, closed to me; the bugs of A behind it are fixed (A6, A12) | `fault_matrix`, `failed_sync`, `conditional_faults` |
 
 No finding is refuted.
+
+A last check near the end found one more loss of the A4 kind in my new
+code. No property showed it: the number of the Dead file could become empty
+again, and then a very old local manifest looked right. I wrote the failing
+test first (see A4). Now the head has a GC number that never comes again.
+
+My test of A12 found one more bug: an upload that was gone while a part was
+sent never started again. It is fixed.
 
 A10: an open now merges at most 64 index files at once, and the manifest lists
 only packs that exist. Open: the pack numbers stay in RAM (about 16 bytes each,
@@ -128,6 +137,18 @@ first one.
 6. On a real directory, a log write that meets a takeover can give Ambiguous.
 7. The calls of `FileStore` still carry no epoch (R4 is "part").
 8. `Location::Memory` with no local space still gives Unsupported.
+
+## Deviations
+
+1. The head is a ref of the world when the world has refs. So with the default
+   on local files, design A is not only files any more.
+2. `rename` is on the `FileStore` trait, and the namespace `Root` became `Dead`.
+3. Three new dev-dependencies: `lab-local-world`, `lab-s3-world` and `tempfile`.
+   So `Cargo.lock` changed. It is not committed, as ordered.
+4. One test file includes `mini.rs` of `s3-world`.
+5. Not every fix had its own failing test first: the suite had most cases. The
+   tests for A10, A11 and A12 came after the main change.
+6. The main change is one large commit, not small steps.
 
 ## My own tests that changed
 
@@ -155,4 +176,15 @@ tests of the whole workspace.
 
 ## Gates
 
-@GATES@
+All on the last code, commit `a6be2df`.
+
+| Gate | Result |
+|---|---|
+| `cargo +1.100.0 test -p lab-proto-a --no-fail-fast` | 145 passed, 0 failed, 4 ignored |
+| `cargo +1.100.0 clippy -p lab-proto-a --all-targets -- -D warnings` | clean |
+| rustfmt of toolchain 1.85 | clean |
+| each property alone | as in the table |
+| `old_writer`, `two_openers`, `failed_sync`, `calls_at_once`, `gc_parked_writer` alone, a second time | the same results |
+
+A green test run does not mean 28 Pass: some tests expect NotRun or Fail, as
+the tables above say.
