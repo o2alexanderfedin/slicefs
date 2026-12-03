@@ -10,5 +10,5 @@ use lab_proto_b::ProtoB;
 
 #[test]
 fn whole_suite() {
-    common::run(ProtoB::default(), |_| true);
+    common::run(ProtoB::default(), common::world, |_| true);
 }
