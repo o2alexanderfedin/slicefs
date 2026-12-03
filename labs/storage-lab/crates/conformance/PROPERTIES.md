@@ -53,6 +53,8 @@ A property with more than one case runs all of them. The text of a Fail names
 each case that failed in brackets, with the first bad run of the case. A case
 whose order never came makes a NotRun.
 
+With the variable `LAB_CASES` each case is printed with its result.
+
 A line that starts with `WEAKNESS` in the output is for a person. The rule
 permits what it says, so it is no Fail: a store that does not open because one
 file is damaged, or because a sync failed, or because another host committed.
@@ -80,6 +82,10 @@ file is damaged, or because a sync failed, or because another host committed.
   It must not take an object away, and nobody may trust it before a sync.
 - 20: a `log_append` that was running when a newer writer opened gives Ok only
   when the newer writer of the same host replays the record.
+- 21: a slow open that fails gives CasConflict, Transient or Io. The store is
+  good, so Corrupt and NotFound are not true.
+- 27: a Reader can see the newest head or the one of its open. The objects of
+  the head that it sees are there.
 - 22: a host that comes back replays all its own records that no head covers,
   or it does not open (a weakness). An append that was running when a writer of
   another host opened may give Ok: that host does not see the record.

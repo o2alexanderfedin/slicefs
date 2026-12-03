@@ -4,8 +4,9 @@
 //!
 //! After that one of them is the newest by its epoch. The newest one can make
 //! every call. The other one is fenced. Nothing that the fast one got an Ok
-//! for is lost. When the slow open gives an error, it is CasConflict, and the
-//! fast writer goes on or a new open works.
+//! for is lost. When the slow open gives an error, the kind must be true: not
+//! Corrupt and not NotFound, because the store is good. Then the fast writer
+//! goes on, or a new open works.
 
 use super::common::{
     Cases, Check, Say, all_there, gc, head_number, ids, next_head, objects, put, record, replay,
@@ -155,7 +156,12 @@ fn one(lab: &Lab, model: CrashModel, way: Way, at: u64) -> Check<Beside> {
     };
     let left: Vec<Vec<u8>> = left.into_iter().map(record).collect();
     let newest = match slow {
-        Err(e) if e.kind != ErrorKind::CasConflict => {
+        Err(e)
+            if !matches!(
+                e.kind,
+                ErrorKind::CasConflict | ErrorKind::Transient | ErrorKind::Io
+            ) =>
+        {
             return Err(format!("the slow open gave {e}"));
         }
         Err(_) => match can_work(&*fast, 30, "the fast writer") {

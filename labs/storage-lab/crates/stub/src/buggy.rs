@@ -36,7 +36,7 @@ impl StubSession {
     pub(crate) fn open_buggy(&mut self) -> Result<()> {
         let reader = self.mode == OpenMode::Reader;
         let known = match self.bug {
-            StubBug::OpenTrustsList => self.list_once()?,
+            StubBug::OpenTrustsList | StubBug::UnknownIsDead => self.list_once()?,
             StubBug::ReaderIsStale if reader => self.list_once()?,
             StubBug::ListOutlivesObjects => {
                 let mut ids = HashSet::new();
@@ -47,7 +47,7 @@ impl StubSession {
                 }
                 ids
             }
-            StubBug::LocalListIsTrusted => {
+            StubBug::LocalListIsTrusted | StubBug::LocalListIsAll => {
                 let mut data = Vec::new();
                 if let Some(local) = self.world.local()
                     && let Ok(len) = local.len(LIST)
@@ -78,7 +78,7 @@ impl StubSession {
         let writer = self.mode == OpenMode::Writer;
         Ok(match self.bug {
             StubBug::ReaderIsStale => !writer && !self.is_known(id),
-            StubBug::OpenTrustsList => !self.is_known(id),
+            StubBug::OpenTrustsList | StubBug::LocalListIsAll => !self.is_known(id),
             StubBug::GoneAfterFailedSync => self.broken.load(Ordering::SeqCst),
             StubBug::OldWriterFindsNothing => {
                 writer && self.load()?.is_some_and(|(h, _)| h.epoch > self.epoch.0)
@@ -106,7 +106,10 @@ impl StubSession {
             let name = format!("{LISTS}{}", self.epoch.0);
             return self.blobs().put(&name, &data, PutCond::Always).map(drop);
         }
-        if self.bug != StubBug::LocalListIsTrusted {
+        if !matches!(
+            self.bug,
+            StubBug::LocalListIsTrusted | StubBug::LocalListIsAll
+        ) {
             return Ok(());
         }
         let Some(local) = self.world.local() else {
@@ -118,7 +121,9 @@ impl StubSession {
             _ => {}
         }
         local.set_len(LIST, 0)?;
-        local.write_at(LIST, 0, &data)
+        local.write_at(LIST, 0, &data)?;
+        local.sync(LIST)?;
+        local.sync_dir()
     }
 
     /// OpenTrustsList: writes what is only in memory.
@@ -182,7 +187,8 @@ impl StubSession {
     /// CopyWins: the name of the blob to read.
     pub(crate) fn name_of(&self, id: &ObjId) -> Result<String> {
         let copy = copy_name(id);
-        if self.bug == StubBug::CopyWins && self.blobs().head(&copy)?.is_some() {
+        let copies = matches!(self.bug, StubBug::CopyWins | StubBug::MovesWithNoSync);
+        if copies && self.blobs().head(&copy)?.is_some() {
             return Ok(copy);
         }
         Ok(blob_name(id))
@@ -200,7 +206,11 @@ impl StubSession {
                 let mut data = vec![0; format::most_stored(MAX_OBJECT)];
                 let n = self.blobs().get_range(&old, 0, &mut data)?;
                 replace(&self.blobs(), &copy, &data[..n], PutCond::Always)?;
-                moved.push(old);
+                if self.bug == StubBug::MovesWithNoSync {
+                    self.blobs().delete(&[&old])?;
+                } else {
+                    moved.push(old);
+                }
             }
         }
         if !moved.is_empty() {

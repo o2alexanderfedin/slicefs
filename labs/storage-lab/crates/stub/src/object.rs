@@ -151,7 +151,11 @@ impl StubSession {
             }
         }
         self.note_change(Space::Blob);
-        replace(&self.blobs(), &name, &bytes()?, PutCond::Always)
+        replace(&self.blobs(), &name, &bytes()?, PutCond::Always)?;
+        if self.bug == StubBug::LocalListIsAll {
+            self.buggy.known.lock().unwrap().insert(*id);
+        }
+        Ok(())
     }
 
     fn load_retired(&self) -> Result<Option<(RetiredValue, Version)>> {
@@ -289,7 +293,7 @@ impl StubSession {
             self.retire(ids)?;
             for (id, v) in seen {
                 let done = match self.bug {
-                    StubBug::OldGcGoesOn | StubBug::OpenTrustsList => {
+                    StubBug::OldGcGoesOn | StubBug::OpenTrustsList | StubBug::UnknownIsDead => {
                         self.blobs().delete(&[&blob_name(&id)])?;
                         true
                     }
@@ -355,6 +359,9 @@ impl StubSession {
 
     /// Serializes the syncs of a session and stops them after a failed one.
     pub(crate) fn sync(&self, op: &'static str, sync: impl Fn() -> Result<()>) -> Result<()> {
+        if self.bug == StubBug::JoinsRunningSync && self.syncs.try_lock().is_err() {
+            return Ok(());
+        }
         let both = self.bug == StubBug::SyncsAtOnce;
         if both {
             self.not_broken(op)?;

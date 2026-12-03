@@ -234,6 +234,10 @@ pub struct Cases {
 impl Cases {
     /// `ran` is false when the order that the case needs never came.
     pub fn add(&mut self, name: &str, r: Check<bool>) {
+        // For a person who looks at a run.
+        if std::env::var_os("LAB_CASES").is_some() {
+            println!("CASE [{name}] {r:?}");
+        }
         match r {
             Ok(true) => self.ran += 1,
             Ok(false) => self.not_run.push(name.into()),

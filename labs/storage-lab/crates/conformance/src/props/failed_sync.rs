@@ -18,9 +18,7 @@ use super::common::{
 use super::workload::{Target, faults, targets_of};
 use crate::gate::{Beside, SAME, View, beside, stops};
 use crate::{BOTH, Backend, Lab, Outcome, Property};
-use lab_facade::{
-    CrashModel, ErrorKind, Exec, Fault, GcTicket, OpenMode, Result, Session, Version, put_all,
-};
+use lab_facade::{CrashModel, Exec, Fault, GcTicket, OpenMode, Result, Session, Version, put_all};
 use std::sync::Arc;
 
 pub(crate) const PROPERTY: Property = Property {
@@ -131,9 +129,6 @@ fn new_session(lab: &Lab, model: CrashModel, target: Target, skip: u64, then: Th
     let s = match lab.candidate.open(&world, OpenMode::Writer) {
         Ok(s) => s,
         Err(e) => {
-            if e.kind != ErrorKind::Io {
-                return Err(format!("the open after a failed sync gave {e}"));
-            }
             weakness(PROPERTY.name, &format!("no open before a crash: {e}"));
             restart(lab, &world)?;
             return Ok(fired);

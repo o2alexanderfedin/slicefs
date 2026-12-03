@@ -53,7 +53,8 @@ fn sync(s: &dyn Session, call: Call, i: usize) -> Result<()> {
     }
 }
 
-/// `covered`: a commit that covers the whole log came before.
+/// `late`: the second thread writes when the first one is stopped. A commit
+/// that covers the whole log came before.
 fn two_syncs(
     lab: &Lab,
     model: CrashModel,
@@ -76,7 +77,7 @@ fn two_syncs(
         sync(&*s, a, 0).say("the call")?;
         return Ok((Beside::NotStopped, view.calls().len()));
     };
-    let (_, got, how) = beside(
+    let (first, second, how) = beside(
         &view,
         at,
         SAME,
@@ -88,33 +89,41 @@ fn two_syncs(
                 false => Ok(()),
             };
             let got = first.and_then(|()| sync(&*s, b, 1).say("the second call"));
-            // The power fails now, when the first one is still stopped.
+            // The power fails now. The first one is still stopped, or the
+            // second one has waited for it.
             view.end();
             got
         },
     );
     drop(s);
     let s = restart(lab, &world)?;
-    if how != Beside::Whole {
-        return Ok((how, 0));
+    let (number, _) = head_number(&*s)?;
+    let ok = [(a, first.is_ok()), (b, second.is_ok())];
+    // Of two commits one can lose, and the other one can be stopped.
+    if (a, b) != (Call::Commit, Call::Commit) {
+        second?;
     }
-    match (b, got) {
-        // Two commits: the second one can be the one that lost.
-        (Call::Commit, Err(_)) if a == Call::Commit => {}
-        (_, Err(e)) => return Err(e),
-        (Call::Fsync, Ok(())) => {
-            // A record that a commit covers is not replayed.
-            let covered = head_number(&*s)?.0 > 1;
-            if !covered && !replay(&*s)?.contains(&record(1)) {
-                return Err("the record is lost after its fsync".into());
-            }
+    // An Ok is a promise in each run, also when the second call waited.
+    for (i, (call, ok)) in ok.into_iter().enumerate() {
+        if !ok {
+            continue;
         }
-        (Call::Barrier, Ok(())) => all_there(&*s, &objects(11, N, LEN), "lost after its barrier")?,
-        (Call::Commit, Ok(())) => {
-            if head_number(&*s)?.0 != 3 {
-                return Err("the head is lost after its commit".into());
+        let own = objects(10 + i as u64, N, LEN);
+        match call {
+            Call::Fsync => {
+                // A record that a commit covers is not replayed.
+                if number == 1 && !replay(&*s)?.contains(&record(i)) {
+                    return Err(format!("call {i}: the record is lost after its fsync"));
+                }
             }
-            all_there(&*s, &objects(11, N, LEN), "lost after its commit")?;
+            Call::Barrier => all_there(&*s, &own, &format!("call {i}: lost after its barrier"))?,
+            Call::Commit => {
+                let other = i == 0 && number == 3 && b == Call::Commit;
+                if number != 2 + i && !other {
+                    return Err(format!("call {i}: the head is lost after its commit"));
+                }
+                all_there(&*s, &own, &format!("call {i}: lost after its commit"))?;
+            }
         }
     }
     all_there(&*s, &objects(1, N, LEN), "committed before")?;

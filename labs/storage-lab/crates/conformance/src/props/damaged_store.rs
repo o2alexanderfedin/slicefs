@@ -200,23 +200,29 @@ fn look(s: &dyn Session, sets: &Sets, how: &str) -> Check {
     Ok(())
 }
 
-/// One damage of one value. Gives false when it changes nothing.
-fn one(lab: &Lab, model: CrashModel, space: Space, name: &str, what: Harm) -> Check<bool> {
+/// The value is the one at this place of the list of its own store: names can
+/// differ from store to store. Gives false when the damage changes nothing.
+fn one(lab: &Lab, model: CrashModel, space: Space, place: usize, what: Harm) -> Check<bool> {
     let (world, sets) = store(lab, model)?;
+    let names = world.faults().map_or(Vec::new(), |f| f.names(space));
+    let Some(name) = names.get(place) else {
+        return Ok(false);
+    };
     if !harm(&*world, space, name, what)? {
         return Ok(false);
     }
+    let of = |e: String| format!("{space:?} {name}: {e}");
     // The Writer comes last: it may change the store.
     for mode in [OpenMode::Reader, OpenMode::Writer, OpenMode::Reader] {
         match lab.candidate.open(&world, mode) {
-            Ok(s) => look(&*s, &sets, &format!("{mode:?}"))?,
+            Ok(s) => look(&*s, &sets, &format!("{mode:?}")).map_err(of)?,
             Err(e) if e.kind == ErrorKind::Corrupt => {
                 weakness(
                     PROPERTY.name,
                     &format!("{what:?} of {space:?} {name} stops the open as {mode:?}: {e}"),
                 );
             }
-            Err(e) => return Err(format!("open as {mode:?} gave {e}, not Corrupt")),
+            Err(e) => return Err(of(format!("open as {mode:?} gave {e}, not Corrupt"))),
         }
     }
     Ok(true)
@@ -235,11 +241,10 @@ fn run(lab: &Lab, model: CrashModel) -> Outcome {
         let mut ran = false;
         let mut bad = Vec::new();
         for space in [Space::Blob, Space::Local, Space::Ref] {
-            let names = f.names(space);
-            for name in some(&names) {
-                match one(lab, model, space, name, what) {
+            for place in some(f.names(space).len()) {
+                match one(lab, model, space, place, what) {
                     Ok(r) => ran |= r,
-                    Err(e) => bad.push(format!("{space:?} {name}: {e}")),
+                    Err(e) => bad.push(e),
                 }
             }
         }
@@ -252,10 +257,9 @@ fn run(lab: &Lab, model: CrashModel) -> Outcome {
     cases.outcome()
 }
 
-/// The names to damage. Names that differ only in digits and hex are of one
-/// kind, so a few of many are enough.
-fn some(names: &[String]) -> Vec<&String> {
+/// The places to damage. A few of many are enough: names next to each other
+/// are of one kind.
+fn some(count: usize) -> impl Iterator<Item = usize> {
     const MOST: usize = 16;
-    let step = names.len().div_ceil(MOST).max(1);
-    names.iter().step_by(step).collect()
+    (0..count).step_by(count.div_ceil(MOST).max(1))
 }

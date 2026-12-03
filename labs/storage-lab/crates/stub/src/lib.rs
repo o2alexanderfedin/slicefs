@@ -160,6 +160,14 @@ pub enum StubBug {
     ReaderIsStale,
     /// After a failed sync the objects of the session are gone for it.
     GoneAfterFailedSync,
+    /// A sync says Ok when another sync of the session runs.
+    JoinsRunningSync,
+    /// `barrier` does nothing.
+    BarrierDoesNothing,
+    /// A GC moves the live objects and removes each original before a sync.
+    MovesWithNoSync,
+    /// A GC removes the objects that the open did not find in its list.
+    UnknownIsDead,
     /// A sync does nothing when this session changed nothing since its last
     /// one. The note goes away before the sync is done.
     SyncOnlyWhenChanged,
@@ -172,6 +180,8 @@ pub enum StubBug {
     BadHeadIsNoHead,
     /// An older writer finds no object.
     OldWriterFindsNothing,
+    /// An object that is not in the list of the host does not exist.
+    LocalListIsAll,
     /// A host trusts its own list of the stored objects, also after another
     /// host changed the store.
     LocalListIsTrusted,
@@ -735,7 +745,7 @@ impl StubSession {
         let mut live = self.gc.live(t)?;
         // The head that the live set was made from must be durable first, or
         // a crash brings an older head back.
-        if self.bug == StubBug::CopyWins {
+        if matches!(self.bug, StubBug::CopyWins | StubBug::MovesWithNoSync) {
             self.move_live(&mut live)?;
         } else {
             self.sync(OP, || self.blobs().sync())?;
@@ -775,6 +785,11 @@ impl StubSession {
             if self.bug == StubBug::OpenTrustsList {
                 let staged = self.buggy.staged.lock().unwrap();
                 dead.extend(ids.iter().filter(|id| staged.contains_key(id)));
+            }
+            if self.bug == StubBug::UnknownIsDead {
+                dead.extend(ids.iter().filter(|id| !self.is_known(id)));
+                dead.sort();
+                dead.dedup();
             }
             let gone = self.remove(&dead);
             self.gc.left(&dead);
@@ -1001,7 +1016,7 @@ impl Session for StubSession {
     fn barrier(&self) -> Result<()> {
         self.count("call.barrier");
         self.fails_once_more("stub.barrier")?;
-        if !self.must_sync(Space::Blob) {
+        if !self.must_sync(Space::Blob) || self.bug == StubBug::BarrierDoesNothing {
             return Ok(());
         }
         let done = self.sync("stub.barrier", || {

@@ -80,6 +80,17 @@ macro_rules! more {
 }
 
 more! {
+    old_writer_epoch_not_checked: "old_writer", EpochNotChecked, BOTH, &["then put of the old writer worked"];
+    killed_process_head_before_objects: "killed_process", HeadBeforeObjects, &[DirtyWindow], &["[PutAndCommit, then Nothing]", "[Gc, then Both]", "after the crash"];
+    killed_process_moves_with_no_sync: "killed_process", MovesWithNoSync, &[DirtyWindow], &["[Gc, then Nothing]", "after the crash: live"];
+    failed_sync_fsync_does_nothing: "failed_sync", FsyncDoesNothing, BOTH, &["Blob sync failed, then Fsync", "records are replayed, fsync kept"];
+    failed_sync_barrier_does_nothing: "failed_sync", BarrierDoesNothing, &[DirtyWindow], &["Log sync failed, then PutAndBarrier", "after the crash: lost"];
+    failed_sync_head_before_objects: "failed_sync", HeadBeforeObjects, &[DirtyWindow], &["Log sync failed, then PutAndCommit", "after the crash: lost"];
+    failed_sync_moves_with_no_sync: "failed_sync", MovesWithNoSync, &[DirtyWindow], &["Log sync failed, then Gc", "after the crash: lost"];
+    failed_sync_joins_running_sync: "failed_sync", JoinsRunningSync, &[DirtyWindow], &["two threads, Barrier beside Commit"];
+    calls_at_once_joins_running_sync: "calls_at_once", JoinsRunningSync, BOTH, &["[Fsync beside Fsync, writes late true]", "the record is lost after its fsync"];
+    calls_at_once_commit_joins_running_sync: "calls_at_once", JoinsRunningSync, &[DirtyWindow], &["[Commit beside Barrier, writes late true]", "lost after its commit"];
+    sweep_tolerance_unknown_is_dead: "sweep_tolerance", UnknownIsDead, BOTH, &["ListSkips at an open, then Gc", "committed"];
     old_writer_old_commit_wins: "old_writer", OldCommitWins, BOTH, &["[Commit, one host, commit]", "gave Ok, but its head was never published"];
     old_writer_lost_answer_is_conflict: "old_writer", LostAnswerIsConflict, BOTH, &["[CommitLost, one host", "gave CasConflict, but its head was published"];
     old_writer_late_record_counts: "old_writer", LateRecordCounts, BOTH, &["[Append, one host, commit]", "gave Ok, but the new writer does not replay"];
@@ -100,6 +111,7 @@ more! {
     failed_sync_copy_wins: "failed_sync", CopyWins, &[DirtyWindow], &["new session, Blob sync failed, then Gc", "two threads, Commit beside Gc", "live, after a crash"];
     calls_at_once_sync_only_when_changed: "calls_at_once", SyncOnlyWhenChanged, &[DirtyWindow], &["Barrier beside Barrier", "lost after its barrier", "Barrier beside Commit"];
     damaged_store_read_not_checked: "damaged_store", ReadNotChecked, BOTH, &["[FlipLast] Blob o/", "has wrong bytes"];
+    damaged_store_local_list_is_all: "damaged_store", LocalListIsAll, BOTH, &["[Half] Local list: Reader: committed object", "does not exist, with no error"];
     damaged_store_bad_head_is_no_head: "damaged_store", BadHeadIsNoHead, BOTH, &["[FlipMiddle] Ref head", "the head is gone with no error"];
     sweep_tolerance_open_trusts_list: "sweep_tolerance", OpenTrustsList, BOTH, &["ListSkips at an open, then Walk", "does not exist"];
     fault_matrix_gone_after_failed_sync: "fault_matrix", GoneAfterFailedSync, BOTH, &["SyncFails", "is gone or wrong in the session"];
