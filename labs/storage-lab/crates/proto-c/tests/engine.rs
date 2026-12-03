@@ -257,6 +257,48 @@ fn a_put_that_runs_at_gc_begin_is_pinned() {
     }
 }
 
+/// Stops the threads of a test, also when the test fails.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A put waits for a pack. Then another put stores the same object, and its
+/// index entry moves to a file. The first put must find it there.
+#[test]
+fn an_object_that_two_puts_bring_is_stored_once() {
+    let w = world(CrashModel::AckDurable);
+    let f = w.faults().unwrap();
+    let tuning = Tuning {
+        index_in_ram: 1,
+        pack_objects: 100,
+        ..small()
+    };
+    let s = writer(&w, tuning);
+    let (filler, x) = (objects(1, 1, 2000), objects(2, 1, 2000));
+    put(&*s, &filler);
+    f.hold(Space::Blob, "put", true).unwrap();
+    std::thread::scope(|sc| {
+        // No room in the open pack, so this put writes it.
+        let a = sc.spawn(|| put(&*s, &x));
+        while f.parked(Space::Blob, "put") == 0 {
+            assert!(!a.is_finished(), "the put did not park");
+            std::thread::yield_now();
+        }
+        put(&*s, &x);
+        put(&*s, &objects(3, 1, 100));
+        f.hold(Space::Blob, "put", false).unwrap();
+        a.join().unwrap();
+    });
+    s.barrier().expect("barrier");
+    let page = w.blobs().unwrap().list("", None, 100).unwrap();
+    let bytes: u64 = page.items.iter().map(|(_, len)| len).sum();
+    assert!(bytes < 5000, "{bytes} bytes are stored");
+}
+
 /// Puts, gets and GCs run beside each other.
 #[test]
 fn puts_and_gets_beside_gcs_lose_nothing() {
@@ -286,6 +328,7 @@ fn puts_and_gets_beside_gcs_lose_nothing() {
                     }
                 });
             }
+            let _stop = Stop(&stop);
             for n in 0..30 {
                 let t = s.gc_begin().expect("gc_begin");
                 let mine = objects(9000 + n, 6, 350);
@@ -300,7 +343,6 @@ fn puts_and_gets_beside_gcs_lose_nothing() {
                 assert_eq!(count(&*s, &mine), mine.len());
                 assert_eq!(count(&*s, &again), again.len());
             }
-            stop.store(true, Ordering::SeqCst);
         });
         s.barrier().expect("barrier");
         drop(s);
