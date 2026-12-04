@@ -6,7 +6,7 @@
 use lab_conformance::{Lab, Outcome, Property, Scale, all};
 use lab_devices::{DEVICE_INFO, DeviceMock, KV_INFO, KvLowerMock};
 use lab_facade::{
-    BlobSpace, CrashModel, Device, Faults, KvSpace, LocalSpace, Location, LogSpace, Meter,
+    BlobSpace, CrashModel, Device, Faults, KvSpace, LocalSpace, Location, LogSpace, Marks, Meter,
     RefSpace, Space, World, WorldSpec,
 };
 use lab_proto_b::ProtoB;
@@ -179,6 +179,9 @@ impl World for DirWorld {
     fn faults(&self) -> Option<&dyn Faults> {
         self.under.faults()
     }
+    fn marks(&self) -> &dyn Marks {
+        self.under.marks()
+    }
     fn meter(&self) -> &Meter {
         self.under.meter()
     }
@@ -217,6 +220,9 @@ impl World for NoPlace {
     }
     fn faults(&self) -> Option<&dyn Faults> {
         self.0.faults()
+    }
+    fn marks(&self) -> &dyn Marks {
+        self.0.marks()
     }
     fn meter(&self) -> &Meter {
         self.0.meter()

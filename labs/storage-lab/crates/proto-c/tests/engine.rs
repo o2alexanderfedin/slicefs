@@ -740,3 +740,225 @@ fn scratch_files_do_not_stay() {
     assert_eq!(names(), ["s00000000000000ff-run-left"]);
     drop(s);
 }
+
+/// A get of one object gives Corrupt.
+fn corrupt(s: &dyn Session, d: &[u8]) {
+    let e = s.get(&[ObjId::of(d)], Exec::Host, &mut |_, _| Ok(()));
+    assert_eq!(e.expect_err("a damaged object").kind, ErrorKind::Corrupt);
+}
+
+/// The packs that a step wrote.
+fn new_packs(w: &Arc<dyn World>, before: &[String]) -> Vec<String> {
+    let mut now = packs(w);
+    now.retain(|p| !before.contains(p));
+    now
+}
+
+/// A pack that a failed sync can have lost, and that does not read, keeps
+/// only itself. A GC frees the dead packs beside it.
+#[test]
+fn a_gc_frees_space_beside_a_pack_that_does_not_read() {
+    let w = world(CrashModel::DirtyWindow);
+    let f = w.faults().unwrap();
+    let s = writer(&w, small());
+    let (live, dead, bad) = (objects(1, 7, 400), objects(2, 7, 400), objects(3, 5, 300));
+    put(&*s, &dead);
+    s.barrier().expect("barrier");
+    let dead_packs = packs(&w);
+    put(&*s, &live);
+    s.commit(None, &head(1)).expect("commit");
+    let before = packs(&w);
+    put(&*s, &bad);
+    f.inject(fault(Space::Blob, "sync", Fault::SyncFails))
+        .unwrap();
+    s.barrier().expect_err("the sync fails");
+    drop(s);
+    let bad_pack = new_packs(&w, &before).remove(0);
+    f.damage(Space::Blob, &bad_pack, 0).unwrap();
+    let s = writer(&w, small());
+    let mut all = live.clone();
+    all.extend(bad.clone());
+    let r = gc(&*s, &all);
+    assert_eq!(r.removed_objects, 7);
+    assert!(packs(&w).iter().all(|p| !dead_packs.contains(p)));
+    assert!(packs(&w).contains(&bad_pack));
+    corrupt(&*s, &bad[0]);
+    assert_eq!(count(&*s, &bad[1..]), 4);
+    assert_eq!(count(&*s, &live), 7);
+    let v = s.head().unwrap().map(|(_, v)| v);
+    s.commit(v.as_ref(), &head(2)).expect("commit");
+    // When its objects are dead, it goes too.
+    gc(&*s, &live);
+    assert!(!packs(&w).contains(&bad_pack));
+    drop(s);
+    w.crash();
+    let s = writer(&w, small());
+    assert_eq!(count(&*s, &live), 7);
+    assert_eq!(s.head().unwrap().unwrap().0, head(2));
+}
+
+/// A store where a GC copied live objects, and the sync of the copies failed.
+/// Gives the live objects, the old packs and the copies.
+fn failed_copies(w: &Arc<dyn World>) -> (Vec<Vec<u8>>, Vec<String>, Vec<String>) {
+    let s = writer(w, small());
+    let (live, dead) = (objects(1, 6, 400), objects(2, 6, 400));
+    for (a, b) in live.iter().zip(&dead) {
+        put(&*s, std::slice::from_ref(a));
+        put(&*s, std::slice::from_ref(b));
+    }
+    s.commit(None, &head(1)).expect("commit");
+    let before = packs(w);
+    let mut ids: Vec<ObjId> = live.iter().map(|d| ObjId::of(d)).collect();
+    ids.sort();
+    let t = s.gc_begin().expect("gc_begin");
+    s.gc_feed(t, &ids).expect("gc_feed");
+    let f = w.faults().unwrap();
+    f.inject(fault(Space::Blob, "sync", Fault::SyncFails))
+        .unwrap();
+    s.gc_finish(t, Exec::Host).expect_err("the sync fails");
+    let copies = new_packs(w, &before);
+    assert!(!copies.is_empty());
+    (live, before, copies)
+}
+
+fn damage(w: &Arc<dyn World>, names: &[String]) {
+    for n in names {
+        w.faults().unwrap().damage(Space::Blob, n, 0).unwrap();
+    }
+}
+
+/// An older copy in a proven pack wins over a newer copy that can be lost.
+#[test]
+fn the_proven_copy_wins_at_an_open() {
+    let w = world(CrashModel::DirtyWindow);
+    let (live, _, copies) = failed_copies(&w);
+    damage(&w, &copies);
+    let s = writer(&w, small());
+    assert_eq!(count(&*s, &live), live.len());
+    gc(&*s, &live);
+    assert_eq!(count(&*s, &live), live.len());
+    drop(s);
+    w.crash();
+    assert_eq!(count(&*writer(&w, small()), &live), live.len());
+}
+
+/// The same for proven packs that the list of the open left out.
+#[test]
+fn the_proven_copy_wins_when_it_comes_late() {
+    let w = world(CrashModel::DirtyWindow);
+    let (live, old, copies) = failed_copies(&w);
+    damage(&w, &copies);
+    let blobs = w.blobs().unwrap();
+    let names: Vec<&str> = old.iter().map(String::as_str).collect();
+    let bytes: Vec<Vec<u8>> = old
+        .iter()
+        .map(|n| {
+            let mut b = vec![0; blobs.head(n).unwrap().unwrap().0 as usize];
+            blobs.get_range(n, 0, &mut b).unwrap();
+            b
+        })
+        .collect();
+    blobs.delete(&names).unwrap();
+    let s = writer(&w, small());
+    corrupt(&*s, &live[0]);
+    for (n, b) in old.iter().zip(&bytes) {
+        blobs.put(n, b, lab_facade::PutCond::Always).unwrap();
+    }
+    blobs.sync().unwrap();
+    gc(&*s, &live);
+    assert_eq!(count(&*s, &live), live.len());
+    drop(s);
+    w.crash();
+    assert_eq!(count(&*writer(&w, small()), &live), live.len());
+}
+
+/// No pack is known to be durable, and the newest copy does not read. A GC
+/// must keep the pack with the older copy.
+#[test]
+fn a_gc_keeps_an_older_copy_of_what_does_not_read() {
+    let w = world(CrashModel::DirtyWindow);
+    let f = w.faults().unwrap();
+    let (all, dead) = (objects(1, 3, 400), objects(2, 7, 300));
+    let s = writer(&w, small());
+    put(&*s, &all);
+    f.inject(fault(Space::Blob, "sync", Fault::SyncFails))
+        .unwrap();
+    s.barrier().expect_err("the sync fails");
+    drop(s);
+    let older = packs(&w);
+    f.inject(fault(Space::Blob, "sync", Fault::SyncFails))
+        .unwrap();
+    let c = ProtoC { tuning: small() };
+    assert!(c.open(&w, OpenMode::Writer).is_err(), "the copy fails");
+    let newer = new_packs(&w, &older);
+    damage(&w, &newer);
+    let s = writer(&w, small());
+    corrupt(&*s, &all[0]);
+    put(&*s, &dead);
+    let v = s.commit(None, &head(1)).expect("commit");
+    let before = packs(&w);
+    gc(&*s, &all);
+    // The dead pack went, and the older copy did not.
+    assert!(packs(&w).len() < before.len());
+    assert!(older.iter().all(|p| packs(&w).contains(p)));
+    s.commit(Some(&v), &head(2)).expect("commit");
+    drop(s);
+    let newer: Vec<&str> = newer.iter().map(String::as_str).collect();
+    w.blobs().unwrap().delete(&newer).unwrap();
+    assert_eq!(count(&*writer(&w, small()), &all), all.len());
+}
+
+/// The table of the older pack does not read now, so nobody knows what is in
+/// it. A GC must keep it while a newer copy does not read.
+#[test]
+fn a_gc_keeps_a_damaged_pack_that_can_have_an_older_copy() {
+    let w = world(CrashModel::DirtyWindow);
+    let f = w.faults().unwrap();
+    let (live, old, copies) = failed_copies(&w);
+    damage(&w, &copies);
+    let flip = || {
+        for n in &old {
+            let len = w.blobs().unwrap().head(n).unwrap().unwrap().0;
+            f.damage(Space::Blob, n, len - 1).unwrap();
+        }
+    };
+    flip();
+    let s = writer(&w, small());
+    corrupt(&*s, &live[0]);
+    gc(&*s, &live);
+    assert!(old.iter().all(|n| packs(&w).contains(n)));
+    // It reads again.
+    flip();
+    gc(&*s, &live);
+    assert_eq!(count(&*s, &live), live.len());
+    drop(s);
+    w.crash();
+    assert_eq!(count(&*writer(&w, small()), &live), live.len());
+}
+
+/// One wrong read of an open changes nothing: the objects are copied, and a
+/// put of them is a hit.
+#[test]
+fn the_copy_of_an_open_reads_again() {
+    let w = world(CrashModel::DirtyWindow);
+    let f = w.faults().unwrap();
+    let all = objects(1, 5, 300);
+    let s = writer(&w, small());
+    put(&*s, &all);
+    f.inject(fault(Space::Blob, "sync", Fault::SyncFails))
+        .unwrap();
+    s.barrier().expect_err("the sync fails");
+    drop(s);
+    // The open reads the table two times, and then the objects.
+    let rule = FaultRule {
+        skip: 2,
+        ..fault(Space::Blob, "get_range", Fault::CorruptRead)
+    };
+    let rule = f.inject(rule).unwrap();
+    let s = writer(&w, small());
+    assert_eq!(f.fired(rule), 1);
+    let before = packs(&w);
+    put(&*s, &all);
+    s.barrier().expect("barrier");
+    assert_eq!(packs(&w), before);
+}

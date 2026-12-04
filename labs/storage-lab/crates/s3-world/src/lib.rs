@@ -21,8 +21,8 @@ pub use backend::s3_backend;
 
 use keys::Keys;
 use lab_facade::{
-    BlobSpace, CrashModel, Device, ErrorKind, Faults, KvSpace, LocalSpace, Location, LogSpace,
-    Meter, RefSpace, Result, S3Target, Space, StoreError, World, names,
+    BlobSpace, CrashModel, Device, DirMarks, ErrorKind, Faults, KvSpace, LocalSpace, Location,
+    LogSpace, Marks, Meter, RefSpace, Result, S3Target, Space, StoreError, World, names,
 };
 use log::Log;
 use s3_lane::{Endpoint, S3Lane};
@@ -46,6 +46,7 @@ pub struct S3World {
     keys: Keys,
     log: Log,
     meter: Meter,
+    marks: DirMarks,
     /// Random bytes of this world, for the refs.
     world_id: [u8; 16],
     /// The number of the next ref write.
@@ -93,6 +94,7 @@ impl S3World {
             lane,
             keys,
             meter: Meter::default(),
+            marks: DirMarks::new(&local.join("marks")),
             world_id,
             ref_writes: AtomicU64::new(0),
         }))
@@ -155,6 +157,10 @@ impl World for S3World {
 
     fn faults(&self) -> Option<&dyn Faults> {
         None
+    }
+
+    fn marks(&self) -> &dyn Marks {
+        &self.marks
     }
 
     fn meter(&self) -> &Meter {

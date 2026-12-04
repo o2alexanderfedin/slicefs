@@ -28,6 +28,7 @@ mod pack;
 mod pins;
 mod root;
 mod session;
+mod syncs;
 
 pub use host::Tuning;
 

@@ -34,7 +34,8 @@ use faults::{Cond, Rule};
 use hold::Holds;
 use lab_facade::{
     BlobSpace, CrashModel, Device, ErrorKind, Faults, KvSpace, LocalSpace, Location, LogSpace,
-    Meter, RefSpace, Result, Rng, Space, StoreError, Version, World, WorldSpec, names,
+    Marks, MemMarks, Meter, RefSpace, Result, Rng, Space, StoreError, Version, World, WorldSpec,
+    names,
 };
 use local::Local;
 use log::Log;
@@ -105,6 +106,7 @@ pub struct FaultWorld {
     wake: Condvar,
     hold_max: Duration,
     meter: Meter,
+    marks: MemMarks,
     device: Option<Arc<dyn Device>>,
     kv: Option<Arc<dyn KvSpace>>,
 }
@@ -151,6 +153,7 @@ impl FaultWorld {
             wake: Condvar::new(),
             hold_max: hold::HOLD_MAX,
             meter: Meter::default(),
+            marks: MemMarks::default(),
             device,
             kv,
         })
@@ -242,6 +245,10 @@ impl World for FaultWorld {
         Some(self)
     }
 
+    fn marks(&self) -> &dyn Marks {
+        &self.marks
+    }
+
     fn meter(&self) -> &Meter {
         &self.meter
     }
@@ -252,6 +259,7 @@ impl World for FaultWorld {
         s.refs.crash();
         s.log.crash();
         s.local.crash();
+        self.marks.clear();
         s.crashes += 1;
         s.crash_at = None;
         s.crashed = false;

@@ -4,7 +4,7 @@ use lab_bench::Run;
 use lab_bench::crash_loop::{self, Call, Plan, Report};
 use lab_facade::{
     BlobSpace, Candidate, CrashModel, Device, Faults, KvSpace, LocalSpace, Location, LogSpace, Lsn,
-    Meter, RefSpace, Space, World, WorldSpec,
+    Marks, Meter, RefSpace, Space, World, WorldSpec,
 };
 use lab_stub::{Stub, StubBug};
 use lab_world::FaultWorld;
@@ -100,6 +100,9 @@ impl World for Real {
     }
     fn faults(&self) -> Option<&dyn Faults> {
         None
+    }
+    fn marks(&self) -> &dyn Marks {
+        self.0.marks()
     }
     fn meter(&self) -> &Meter {
         self.0.meter()

@@ -14,8 +14,8 @@
 use lab_facade::{
     BlobLimits, BlobSpace, CmdId, CmdStatus, Completion, CrashModel, DevOp, Device, DeviceCounters,
     DeviceInfo, ErrorKind, Faults, Knob, KvCond, KvInfo, KvSpace, LocalSpace, Location, LogSpace,
-    Lsn, Meter, Page, PutCond, RangeSet, RefSpace, Result, SlmRange, Space, StoreError, UploadId,
-    Version, World,
+    Lsn, Marks, Meter, Page, PutCond, RangeSet, RefSpace, Result, SlmRange, Space, StoreError,
+    UploadId, Version, World,
 };
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::ThreadId;
@@ -246,6 +246,9 @@ impl World for View {
     }
     fn faults(&self) -> Option<&dyn Faults> {
         self.shared.faults()
+    }
+    fn marks(&self) -> &dyn Marks {
+        self.own.marks()
     }
     fn meter(&self) -> &Meter {
         self.shared.meter()

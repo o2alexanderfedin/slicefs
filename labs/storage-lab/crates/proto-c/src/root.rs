@@ -498,7 +498,7 @@ mod tests {
             seed: 1,
         };
         let world: std::sync::Arc<dyn World> = lab_world::FaultWorld::new(spec, None, None);
-        let low = crate::lower::Spaces::new(&world).unwrap();
+        let low = crate::lower::Spaces::new(&world, lab_facade::OpenMode::Writer).unwrap();
         let mut d = take_doomed(&low, Epoch(3)).unwrap();
         let pack = |num| vec![PackId { num, len: 9 }];
         let mut late = Doomed::load(&low).unwrap();
