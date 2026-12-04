@@ -7,6 +7,7 @@ members = [
     "crates/chunk-store",
     "crates/prolly",
     "crates/storage",
+    "crates/storage-s3",
     "benchmarks/chunk-bench",
     "benchmarks/index-bench",
     "benchmarks/prolly-bench",
