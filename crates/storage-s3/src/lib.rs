@@ -360,7 +360,8 @@ impl Packs for S3Store {
         settle(op, ErrorKind::AlreadyExists, send, look)
     }
 
-    /// A lost answer leaves an upload that the next `abort_below` drops.
+    /// A lost answer, or a killed process, leaves an upload. The lifecycle rule
+    /// of the bucket removes it, see `docs/design/storage-backends.md`.
     fn begin(&self, id: PackId) -> Result<PartWriter> {
         let op = "begin";
         let mut w = PartWriter::start(id, String::new())?;
@@ -413,46 +414,15 @@ impl Packs for S3Store {
     }
 
     fn abort(&self, w: &PartWriter) -> Result<()> {
-        self.abort_upload("abort", &self.pack(w.id), upload(w).1)
-            .map(drop)
-    }
-
-    /// Lists until a whole list has no old upload. A page starts after a key,
-    /// not after an upload: a server can refuse the name of an upload that is
-    /// gone, and two uploads of one key can be on two pages.
-    fn abort_below(&self, epoch: u64) -> Result<()> {
-        let op = "abort_below";
-        let mut after: Option<String> = None;
-        let mut dropped = false;
-        loop {
-            let key = after.take();
-            let list = || {
-                let list = self.client.list_multipart_uploads();
-                let list = list.bucket(&self.bucket).prefix(self.packs());
-                let list = list.max_uploads(self.page.into());
-                let list = list.set_key_marker(key.clone());
-                self.rt.block_on(list.send()).map_err(failed)
-            };
-            let out = again(list).map_err(|e| e.of_read(op))?;
-            for u in out.uploads() {
-                let (Some(key), Some(id)) = (u.key(), u.upload_id()) else {
-                    return Err(Failed::strange("an upload with no name").of_read(op));
-                };
-                after = Some(key.to_string());
-                // A newer writer needs its own parts.
-                if self.parse(u.key()).is_some_and(|p| p.epoch() < epoch) {
-                    dropped |= self.abort_upload(op, key, id)?;
-                }
-            }
-            if out.is_truncated() == Some(true) {
-                if after.is_none() {
-                    return Err(Failed::strange("an empty page that goes on").of_read(op));
-                }
-            } else if dropped {
-                (after, dropped) = (None, false);
-            } else {
-                return Ok(());
-            }
+        let abort = || {
+            let abort = self.client.abort_multipart_upload();
+            let abort = abort.bucket(&self.bucket).key(self.pack(w.id));
+            let sent = self.rt.block_on(abort.upload_id(upload(w).1).send());
+            sent.map(drop).map_err(failed)
+        };
+        match again(abort) {
+            Err(e) if e.why == Why::NoUpload => Ok(()),
+            r => r.map_err(|e| e.of_change("abort")),
         }
     }
 
@@ -551,21 +521,6 @@ impl Packs for S3Store {
     /// Does nothing: a pack is durable when its call returns.
     fn barrier(&self) -> Result<()> {
         Ok(())
-    }
-}
-
-impl S3Store {
-    /// Drops an upload. False when it was gone, which is no error.
-    fn abort_upload(&self, op: &'static str, key: &str, id: &str) -> Result<bool> {
-        let abort = || {
-            let abort = self.client.abort_multipart_upload();
-            let abort = abort.bucket(&self.bucket).key(key).upload_id(id);
-            self.rt.block_on(abort.send()).map_err(failed)
-        };
-        match again(abort) {
-            Err(e) if e.why == Why::NoUpload => Ok(false),
-            r => r.map(|_| true).map_err(|e| e.of_change(op)),
-        }
     }
 }
 

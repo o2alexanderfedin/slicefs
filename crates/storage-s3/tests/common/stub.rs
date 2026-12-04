@@ -160,25 +160,6 @@ impl Store {
         ))
     }
 
-    fn list_uploads(&self, r: &Request) -> Reply {
-        let text = |name: &str| r.query.get(name).cloned().unwrap_or_default();
-        let max: usize = text("max-uploads").parse().unwrap();
-        let after = text("key-marker");
-        let mut found = self
-            .uploads
-            .keys()
-            .filter(|u| u.0.starts_with(&text("prefix")) && u.0 > after);
-        let items: String = found
-            .by_ref()
-            .take(max)
-            .map(|(k, id)| format!("<Upload><Key>{k}</Key><UploadId>{id}</UploadId></Upload>"))
-            .collect();
-        let more = found.next().is_some();
-        ok(&format!(
-            "<ListMultipartUploadsResult>{items}<IsTruncated>{more}</IsTruncated></ListMultipartUploadsResult>"
-        ))
-    }
-
     fn complete(&mut self, r: &Request, at: &(String, String)) -> Reply {
         let xml = String::from_utf8(r.body.clone()).unwrap();
         let numbers = tags(&xml, "PartNumber");
@@ -238,7 +219,6 @@ impl Store {
                 }
                 ok("<DeleteResult></DeleteResult>")
             }
-            ("GET", true) if r.query.contains_key("uploads") => self.list_uploads(r),
             ("GET", true) => self.list(r),
             ("POST", false) => {
                 self.next += 1;

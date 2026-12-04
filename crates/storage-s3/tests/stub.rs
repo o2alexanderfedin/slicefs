@@ -298,8 +298,6 @@ fn parts_that_are_gone() {
     s.abort(&w).unwrap();
     s.write(id(3, 1), b"a").unwrap();
     s.remove(&[id(3, 1)]).unwrap();
-    // The first begin left its upload.
-    s.abort_below(1).unwrap();
     assert_eq!(stub.faults_left(), 0);
 }
 
@@ -340,18 +338,6 @@ fn strange_answers() {
     };
     stub.fault("GET ", move |_, _| Some(more()));
     fails(s.each(&mut |_, _| Ok(())), ErrorKind::Transient);
-    let uploads = [
-        "<IsTruncated>true</IsTruncated>",
-        "<Upload><Key>k</Key></Upload>",
-    ];
-    for x in uploads {
-        stub.fault("GET ", move |_, _| {
-            Some(ok(&format!(
-                "<ListMultipartUploadsResult>{x}</ListMultipartUploadsResult>"
-            )))
-        });
-        fails(s.abort_below(9), ErrorKind::Transient);
-    }
     four(&stub, "POST ", || {
         ok("<DeleteResult><Error><Key>k</Key><Code>InternalError</Code></Error></DeleteResult>")
     });
@@ -389,6 +375,29 @@ fn strange_answers() {
     });
     let w = s.begin(id(6, 0)).unwrap();
     fails(s.abort(&w), ErrorKind::Io);
+    assert_eq!(stub.faults_left(), 0);
+}
+
+/// The lifecycle rule of the bucket removed the parts of a live writer. It
+/// publishes nothing, and it can start the pack again.
+#[test]
+fn parts_that_the_bucket_removed() {
+    let (stub, s) = setup();
+    let gone = |stub: &Stub, what: &str| {
+        stub.fault(what, |_, _| Some(error("404 Not Found", "NoSuchUpload")));
+    };
+    let mut w = s.begin(id(1, 0)).unwrap();
+    gone(&stub, "PUT ");
+    fails(s.part(&mut w, b"abc"), ErrorKind::NotFound);
+    let mut w = s.begin(id(1, 0)).unwrap();
+    s.part(&mut w, b"abc").unwrap();
+    gone(&stub, "POST ");
+    fails(s.finish(&w), ErrorKind::NotFound);
+    fails(s.read(id(1, 0), 0, &mut [0]), ErrorKind::NotFound);
+    let mut w = s.begin(id(1, 0)).unwrap();
+    s.part(&mut w, b"abc").unwrap();
+    s.finish(&w).unwrap();
+    assert_eq!(read(&s, id(1, 0)), b"abc");
     assert_eq!(stub.faults_left(), 0);
 }
 

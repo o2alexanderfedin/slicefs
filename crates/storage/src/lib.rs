@@ -21,12 +21,19 @@ mod local;
 pub mod mem;
 mod retire;
 mod scratch;
+mod shared;
+mod shared_dir;
 
 pub use error::{ErrorKind, Result, StoreError};
 pub use journal::FileJournal;
 pub use local::{LocalPacks, LocalRoots};
 pub use retire::RetireList;
 pub use scratch::TempScratch;
+pub use shared::{
+    check_key, check_pack, check_value, decode, encode, swap_sure, Listed, PackName, SharedPacks,
+    Space, Values, WriterId, MAX_KEY,
+};
+pub use shared_dir::SharedDir;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -164,14 +171,14 @@ pub trait Packs: Send + Sync {
     /// Starts a pack in parts. Nothing is visible before `finish`.
     fn begin(&self, id: PackId) -> Result<PartWriter>;
     /// Adds the next part. After an error the same part can be given again.
+    /// NotFound when somebody removed the parts: then the pack starts again.
     fn part(&self, w: &mut PartWriter, data: &[u8]) -> Result<()>;
     /// Makes the pack visible as a whole. AlreadyExists as for `write`.
     /// NotFound when the parts are gone.
     fn finish(&self, w: &PartWriter) -> Result<()>;
-    /// Drops the parts. Parts that are gone are no error.
+    /// Drops the parts of this writer, after an error. Parts that are gone are
+    /// no error. Nobody looks for parts that a killed process left.
     fn abort(&self, w: &PartWriter) -> Result<()>;
-    /// Drops the parts of every pack of an older epoch that is not finished.
-    fn abort_below(&self, epoch: u64) -> Result<()>;
     /// Fills the buffer from `off`, or gives fewer bytes at the end.
     fn read(&self, id: PackId, off: u64, buf: &mut [u8]) -> Result<usize>;
     /// Removes packs. One that is not there is no error.
@@ -254,21 +261,13 @@ pub struct Backend {
     pub scratch: Arc<dyn Scratch>,
 }
 
-/// Opens a store for the writer of `epoch`, which it took with a swap of the
-/// head before. Drops the parts that writers of older epochs left, and opens
-/// the journal and the scratch files in the directory `local` of this host.
-pub fn open_writer(
-    packs: Arc<dyn Packs>,
-    roots: Arc<dyn Roots>,
-    local: &Path,
-    epoch: u64,
-) -> Result<Backend> {
-    let journal = Arc::new(FileJournal::open(local)?);
-    packs.abort_below(epoch)?;
+/// Opens the parts of a writer. The journal and the scratch files are in the
+/// directory `local` of this host.
+pub fn open_writer(packs: Arc<dyn Packs>, roots: Arc<dyn Roots>, local: &Path) -> Result<Backend> {
     Ok(Backend {
         packs,
         roots,
-        journal,
+        journal: Arc::new(FileJournal::open(local)?),
         scratch: Arc::new(TempScratch::new(local)),
     })
 }

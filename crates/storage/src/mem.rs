@@ -37,7 +37,6 @@ pub enum Op {
     Part,
     Finish,
     Abort,
-    AbortBelow,
     Read,
     Remove,
     Each,
@@ -84,7 +83,6 @@ struct Root {
 }
 
 struct Upload {
-    id: PackId,
     extents: Extents,
 }
 
@@ -237,7 +235,7 @@ impl Packs for MemStore {
         self.run(Op::Begin, "begin", |s| {
             let n = s.count();
             let extents = Vec::new();
-            s.uploads.insert(n, Upload { id, extents });
+            s.uploads.insert(n, Upload { extents });
             w.upload = n.to_string();
             Ok(w)
         })
@@ -274,13 +272,6 @@ impl Packs for MemStore {
     fn abort(&self, w: &PartWriter) -> Result<()> {
         self.run(Op::Abort, "abort", |s| {
             s.uploads.remove(&upload(w));
-            Ok(())
-        })
-    }
-
-    fn abort_below(&self, epoch: u64) -> Result<()> {
-        self.run(Op::AbortBelow, "abort_below", |s| {
-            s.uploads.retain(|_, u| u.id.epoch() >= epoch);
             Ok(())
         })
     }

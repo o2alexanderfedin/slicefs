@@ -13,7 +13,7 @@ Nothing in the daemon or in `chunk-store` uses them yet.
 | `Journal` | the write log | always on this host |
 | `Scratch` | files that can be lost | always on this host |
 
-All calls block (D9). `open_writer` opens all four for one writer epoch.
+All calls block (D9). `open_writer` opens all four.
 
 ## The guarantees
 
@@ -32,8 +32,10 @@ All calls block (D9). `open_writer` opens all four for one writer epoch.
 - **Durability.** A pack or a root is durable after `barrier`. On S3 it is
   durable when its call returns. A journal record is durable after `sync`. After
   a failed sync, each later sync of the same handle fails.
-- **Old parts go.** `open_writer` drops the unfinished packs of older epochs. It
-  keeps those of its own epoch and of newer ones.
+- **Unfinished uploads are left alone** (owner decision, 2026-12-03). A writer
+  drops its own parts after an error, as well as it can. Nobody looks for the parts
+  of others. On S3 the bucket needs a lifecycle rule, see below. In a directory an
+  open removes the part files of dead processes: a file lock shows who is dead.
 
 ## The backends
 
@@ -56,6 +58,17 @@ and the scratch files stay on the host (D1, D2).
   or a 412, the backend reads the object. Its own mark means that the write
   worked. Another value after an unclear answer gives `Ambiguous` for a root.
 - The tokio runtime is private. Do not call the backend from a tokio worker.
+
+**The lifecycle rule.** A killed process can leave parts of an upload in the
+bucket, and they cost money. Set the rule `AbortIncompleteMultipartUpload` for the
+bucket, longer than your longest upload (7 days is a good value). SliceFS does not
+set it. When the rule removes the parts of a live writer, the next part or the end
+gives NotFound and nothing is published. The writer can start that pack again.
+
+```json
+{"Rules": [{"ID": "unfinished-uploads", "Status": "Enabled", "Filter": {"Prefix": ""},
+  "AbortIncompleteMultipartUpload": {"DaysAfterInitiation": 7}}]}
+```
 
 The daemon must not depend on `storage-s3` (S3-01).
 `scripts/storage-s3/check-daemon.sh` checks that.
