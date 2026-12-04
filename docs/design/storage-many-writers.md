@@ -196,6 +196,29 @@ it writes its own new id into the journal and syncs it.
 - It is not: another machine took over. The records must not go onto the branch.
   The journal is set aside under another name, and the caller is told where.
 
+### Takeover of the own branch after a crash
+
+A machine that was killed leaves its lease in the record. It would wait for
+`expire` to take its own branch again. The rule is shorter when all four hold:
+
+1. The old lease id is in the writer list of this journal.
+2. This process holds the lock of the journal. The kernel frees a lock when its
+   process ends, so no process of this machine is the old writer.
+3. The id of the machine in the note of the journal is the id of this machine.
+   The id is a random value that is made one time and kept in the file `HOST`
+   of the journal directory.
+4. The record of the branch did not change for `renew` and one poll.
+
+Same host: all four hold, so the new writer takes over after about `renew` plus
+one poll (34 s with the default values). Else it waits for `expire`, or it gets
+BranchBusy at once when the lock is held. While it waits, it tells the holder,
+the time waited and the most time after each poll.
+
+Force: the caller takes over with no wait. It is a flag of one open, not a value
+of the store, so the collector still uses the same `expire`. The old writer gets
+LeaseLost at its next renew or commit, and loses only data that no commit has.
+The swap of the branch stays a compare-and-swap, so there is no second commit.
+
 ## Collect
 
 One collector at a time. `gc/state` has its id and a counter that it raises.
@@ -303,6 +326,8 @@ So there is no such P.
 | B12 | Two writers of one branch race to open it. | One swap wins. The other one sees a live writer. |
 | B13 | A branch is deleted and made again. | A deleted branch leaves a tombstone, as a tag does, and is free again after the grace. |
 | B14 | A tombstone is removed while a create runs. | The removal is of its version only, so the create wins. |
+| B15 | A journal directory, with its `HOST` file, is copied to a second host while its writer lives. | The copy fits rules 1 to 3. The watch of rule 4 sees the renewal and gives BranchBusy. Force evicts the live writer, whose next swap fails (LeaseLost); no double commit. |
+| B16 | A journal is copied to a second host with no `HOST` file. | The second host makes its own id, so rule 3 fails and the open waits for `expire`. |
 
 ## A local directory
 
@@ -391,6 +416,8 @@ all live, and one `expire` when one is dead.
 | `storage-engine/tests/each_step.rs` | one fault at each single call of one actor: killed before, killed after, killed while the request is on its way, no answer, late, short sleep, long sleep |
 | `storage-engine/tests/model.rs` | 4 tag writers, 3 branch writers, 2 collectors, 2 readers, 1 deleter, faults from a seed |
 | `storage-cli/tests/processes.rs` | real processes, and some are killed |
+| `storage-engine/tests/takeover.rs` | the four rules of the takeover of the own branch, force, and the progress of a wait, on a clock that no test waits for |
+| `storage-engine/tests/branch_log_faults.rs` | faults of the journal (torn tail, failed sync, another machine had the branch) on a journal in RAM |
 
 After each run a checker looks at the store: each tag and each head reads back
 whole, each tag has one winner, no commit with Ok is lost, and in the end only

@@ -22,12 +22,12 @@ mod writer;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 
-pub use branch_log::{BranchLog, read_aside};
-pub use object_core::ObjectId;
+pub use branch_log::{BranchLog, DirHome, LogHome, OnWait, OpenOptions, WaitInfo, read_aside};
 pub use collect::{CollectOptions, Collected, collect};
 pub use error::{Error, Result};
+pub use object_core::ObjectId;
 pub use pack::object_id;
 pub use reader::{Reader, walk};
 pub use record::Commit;
 pub use store::{Clock, Refs, Store, SystemClock, Tuning};
-pub use writer::{Stream, Writer};
+pub use writer::{Stream, Take, Writer};
