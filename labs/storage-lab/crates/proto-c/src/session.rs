@@ -4,9 +4,10 @@
 use crate::engine::{GcId, GcPace, ObjectEngine};
 use crate::host::{HostEngine, Lower, Tuning};
 use crate::log::{self, Log};
-use crate::lower::{Journal, OTHER_SYNC, Packs, Roots, Spaces, scratch};
+use crate::lower::{Journal, Packs, Roots, Spaces, scratch};
 use crate::pack::corrupt;
 use crate::root::{self, Doomed, err};
+use crate::syncs::OTHER_SYNC;
 use lab_facade::{
     ChunkParams, ChunkRef, Epoch, ErrorKind, Exec, GcReport, GcTicket, HeadRecord, Info, Lsn,
     ObjId, ObjReader, OpenMode, Page, Result, Session, Source, StoreError, StreamRef, Verdict,
@@ -35,7 +36,7 @@ pub struct CSession {
 pub fn open(world: &Arc<dyn World>, mode: OpenMode, t: Tuning) -> Result<Arc<dyn Session>> {
     let s = match mode {
         OpenMode::Reader => {
-            let low = Arc::new(Spaces::new(world)?);
+            let low = Arc::new(Spaces::new(world, mode)?);
             let head = root::load(&*low)?.map(|(v, _)| v).unwrap_or_default();
             let doomed = Doomed::load(&*low)?;
             session(world, &low, mode, head, doomed, None, t)
@@ -44,8 +45,8 @@ pub fn open(world: &Arc<dyn World>, mode: OpenMode, t: Tuning) -> Result<Arc<dyn
             let mut tries = 0;
             loop {
                 tries += 1;
-                // Each try looks for the notes of failed syncs from its start.
-                let low = Arc::new(Spaces::new(world)?);
+                // Each try looks for failed syncs from its start.
+                let low = Arc::new(Spaces::new(world, mode)?);
                 let head = root::take_epoch(&*low)?;
                 let epoch = Epoch(head.epoch);
                 // A newer Writer can open beside this one. Then this one
@@ -83,11 +84,14 @@ fn writer(
     let epoch = Epoch(head.epoch);
     // From here on an older session removes no pack.
     let doomed = root::take_doomed(&**low, epoch)?;
-    Roots::barrier(&**low)?;
+    // When this is not sure, a crash can take the epoch back. An open uses no
+    // epoch that a pack has.
+    let _ = Roots::barrier(&**low)?;
     low.abort_below(head.epoch)?;
     let log = Log::open(low.clone(), low.clone(), &head)?;
     let s = session(world, low, OpenMode::Writer, head, doomed, Some(log), t)?;
     root::check(&**low, epoch)?;
+    low.opened();
     Ok(s)
 }
 

@@ -16,6 +16,7 @@ pub mod device;
 pub mod error;
 pub mod faults;
 pub mod kv;
+pub mod marks;
 pub mod meter;
 pub mod rng;
 pub mod session;
@@ -32,6 +33,7 @@ pub use device::{
 pub use error::{ErrorKind, Result, StoreError};
 pub use faults::{Fault, FaultRule, Faults, RuleId};
 pub use kv::{KvCond, KvInfo, KvSpace};
+pub use marks::{DirMarks, Mark, MarkState, Marks, MemMarks, Words};
 pub use meter::{Meter, names};
 pub use rng::{Rng, SeededSource};
 pub use session::{

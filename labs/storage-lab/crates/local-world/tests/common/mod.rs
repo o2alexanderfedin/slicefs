@@ -112,6 +112,9 @@ impl World for TempWorld {
         self.world.faults()
     }
 
+    fn marks(&self) -> &dyn Marks {
+        self.world.marks()
+    }
     fn meter(&self) -> &Meter {
         self.world.meter()
     }
