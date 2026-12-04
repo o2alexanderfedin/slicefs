@@ -207,6 +207,10 @@ Items acknowledged and deferred at milestone close, most recent first:
 
 | Category | Item | Status | Deferred At | Milestone |
 |----------|------|--------|-------------|-----------|
+| phase_37 | BASE-01 baseline: 5 of 11 cells done (chunk macOS/Linux, index1m macOS/Linux, index10m macOS); left: index10m-linux (stopped at warm seq 2), tests macOS/Linux, coverage-linux, crash-linux, boost-linux; then 37-10 BASELINE.md. Needs a quiet machine; run before Phase 43 (QUAL-02) | deferred by owner | 2026-12-04 | v2.5 |
+| phase_37 | BASE-03 / 37-09 freeze: replaced by the owner decision "design C now" (2026-12-03). QUAL-02 tolerance kept by owner: median within 2%, p99 within 5%, or 2 x the A/A spread if larger | superseded | 2026-12-04 | v2.5 |
+| phase_38 | LAB-06 create race in CI, 1 GiB tests and full-size runs: not run (long tests postponed by owner) | deferred by owner | 2026-12-04 | v2.5 |
+| phase_39_40 | Prototypes A, B, C built and measured outside GSD plans (39-*.md files); DEC-01 score not computed (replaced by "design C now"); the 1 GiB and full-size S3 runs not done. Not marked complete | superseded | 2026-12-04 | v2.5 |
 | debug_sessions | 170-eio-under-load: fix merged (PR #278); the owner check on a slow Linux disk is open | acknowledged | 2026-12-02 | v2.4 |
 | verification_gaps | 28/28-VERIFICATION.md: CRSH-02 nightly run needs crash.yml on main (next release) | acknowledged | 2026-11-29 | v2.3 |
 | deferred_items | 19/deferred-items.md: From 19-09 | acknowledged | 2026-11-26 | v2.2 |
