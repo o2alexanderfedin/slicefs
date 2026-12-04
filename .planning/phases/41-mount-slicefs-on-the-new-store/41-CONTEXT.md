@@ -1,0 +1,90 @@
+# Phase 41: Mount SliceFS on the new store - Context
+
+**Gathered:** 2026-12-04
+**Status:** Ready for planning
+
+<domain>
+## Phase Boundary
+
+SliceFS keeps all its data and metadata in `storage-engine` (design C, `docs/design/adr/0001-storage-design-c.md`), on the local disk (`SharedDir`) and on S3 (`storage-s3`, only the S3 emulators VersityGW and RustFS; no AWS account). Each machine writes its own branch under a writer lease; other machines mount that branch read-only. The write log stays a local journal per host (D1/D2). Requirements: INT-01 to INT-07. Out of scope: real AWS runs, the remote write log, a local index cache (unless the limits below fail), the baseline runs of Phase 37 (deferred to before Phase 43).
+
+</domain>
+
+<decisions>
+## Implementation Decisions
+
+### Store format
+- One engine format for the local disk and for S3. FORMAT gets a new number (10) and an `incompat` flag; the chunk-store pack, `.idx`, `.run`, MANIFEST and TRUST files and the `segments/` head log leave the store. — **Reversibility:** one-way — the on-disk layout and the crash tests change; old stores cannot be read by the new code.
+- No migration tool. A store with an older FORMAT is refused at open with a clear message that names the format number. — **Reversibility:** one-way — no users exist (owner: no store backward compat); a copy tool can still be added later if needed, but old stores are not readable in place.
+
+### Where the code joins
+- The `ChunkStore` public API stays and becomes a front over the engine `Writer` and `Reader`, so `metadata`, `prolly` and the FUSE code change little. — **Reversibility:** costly — many call sites in metadata and slicefs-cli depend on the shape of this API.
+- SliceFS keeps its own trees: SFM1 file manifests, prolly nodes and `slicefs-commit-v1` objects are stored as engine objects (`put_node` with typed refs). A SliceFS `Refs` implementation tells the engine collector which links to follow; commit parents are weak links and are not followed. — **Reversibility:** costly — the object kinds and their ref lists are persisted in packs.
+- Cleanup uses only the engine collector (`storage_engine::collect`), which is safe with many machines. The old metadata mark and the chunk-store sweep (`gc_begin`, `gc_finish*`, punch, compaction, `OnlineGc`) are deleted. — **Reversibility:** costly — the GC protocol records (gc/, tombstones) are persisted and shared between machines.
+
+### Refs and build
+- A SliceFS branch is an engine branch; a SliceFS tag is an engine tag (create-once, delete leaves a tombstone, 24 h grace). Pins and temp refs are engine tags with the reserved prefixes `pin/` and `tmp/`; SliceFS keeps their `expires` and deletes them when they expire. The old registry checkpoint inside the segment `RootUpdate` goes away. — **Reversibility:** costly — ref names and records are persisted in the `name/` and `branch/` spaces and read by other machines.
+- S3 support comes in through a cargo feature `s3` on `slicefs-cli`, off by default. `scripts/storage-s3/check-daemon.sh` keeps checking the default build (no aws, tokio, rustls or hyper); a second CI build checks that the `s3` build compiles and passes its tests. — **Reversibility:** costly — release builds and the daemon dependency rule depend on it.
+
+### Mount behavior
+- A writable mount writes the branch named after the host name by default; `--branch NAME` overrides it. If another live writer holds the branch, the lease refuses the mount with a clear error (BranchBusy).
+- A read-only mount of another machine's branch follows new commits: it checks the branch head every N seconds and shows new commits. The interval is a mount option with a default chosen in planning. An open file handle keeps reading the commit it was opened on (the reader holds that commit), so a reader never sees a file change under an open handle.
+
+### Decided autonomously
+- [Locks] Q: "How do engine locks fit the lock ranks?" → Selected: "Engine locks rank below Rank::Store; no engine call runs while a Rank::Store lock is held; a debug check enforces it" — internal code, no persisted state.
+- [Order of PRs] Q: "In which order does the work go?" → Selected: "1 chunk-store over the engine, 2 metadata objects, 3 head and segments become branch commits, 4 mount lock becomes the writer lease, 5 S3 in the mount, 6 two-machine Docker test; one component per PR" — only the order of work.
+- [Faults] Q: "How do the MemIo fault tests move?" → Selected: "Each MemIo fault switch of the Phase 37 inventory moves to the in-memory backend of crates/storage, each with a test that fails when the fault is removed" — test code only.
+- [Two-machine test] Q: "How is it built?" → Selected: "Docker Compose: two SliceFS containers plus VersityGW, then again with RustFS; runs on main and by hand" — a test script.
+- [Open time and memory] Q: "Add a local index cache now?" → Selected: "No; measure open time and peak memory first, add a cache only if the Phase 41 limits fail" — can be added later with no format change.
+- [Write log] Q: "Which write log?" → Selected: "storage_engine::BranchLog (a local FileJournal per branch, set aside when another writer superseded it)" — matches D1/D2 and exists already.
+
+### Claude's Discretion
+- The default poll interval of a read-only mount that follows new commits.
+
+</decisions>
+
+<code_context>
+## Existing Code Insights
+
+### Reusable Assets
+- `crates/storage-engine`: `Store::new(Arc<dyn SharedPacks>, Arc<dyn Values>, scratch)`, `Writer::open_branch` (lease, BranchBusy), `put`, `put_node`, `commit` (branch CAS), `publish` (create-once tag), `Reader::open_branch`/`open_tag`, `get`, `get_many`, `walk`, `BranchLog` (local journal, `replay`, `set_aside`), `collect` with `CollectOptions` (grace, tombstone_grace 24 h), trait `Refs`.
+- `crates/storage`: `SharedDir` (local) and `MemStore`; `crates/storage-s3`: `S3Store::connect` for `s3://BUCKET/PREFIX` (private tokio runtime, blocking API).
+- `crates/storage-cli/src/main.rs:128-160`: the backend choice (`s3://` vs a directory) to copy into the mount.
+- `scripts/storage-s3/emulator.sh` and `.github/workflows/storage-s3.yml`: the emulator lane.
+
+### Established Patterns
+- Leaf chunk IDs already match: the engine uses `Blake3_256` and chunk-store's `ChunkProfile` 4/8/32 KiB (`storage-engine/src/pack.rs:45`, `build.rs:15`). SHA-256 stores and non-default chunk profiles are not supported by the engine (`docs/design/storage-backends.md:124`).
+- Lock ranks: `crates/chunk-store/src/sync.rs:205-265` (`Rank::Store = 6`, debug checker); LOCK-01: no fsync under the store lock on put and read paths.
+- Metadata nodes are chunk-store objects named by manifest-root `ObjectId` (`crates/metadata/src/store_io.rs`); commits are `slicefs-commit-v1` with weak parent links (`commit.rs`).
+- Benchmarks and mounts run only in Docker (OrbStack); never mount on the macOS host.
+
+### Integration Points
+- `ChunkStore::open` (`crates/chunk-store/src/lib.rs:1673`), called from `crates/metadata/src/store_io.rs:194`.
+- Head and registry: `crates/metadata/src/segment/`, `registry.rs`, `wal/`; mount lock: `crates/metadata/src/mount_lock.rs`, used in `crates/slicefs-cli/src/mount.rs:141`.
+- FORMAT: `crates/slicefs-cli/src/header.rs` (`FORMAT_NUMBER = 9`), spec in `docs/design/store-format.md`.
+- GC entry points to replace: `crates/metadata/src/gc/mod.rs`, `crates/chunk-store/src/lib.rs:2278-2564`.
+
+### Known constraints (from the advisor review and the scout)
+- `slicefs-cli` must still pass `check-daemon.sh` in its default build.
+- `Writer::seal` uploads a whole pack (up to 32 MiB) while it holds the writer's `open` mutex (`storage-engine/src/writer.rs:493-560`); integration must never call the engine under a Rank::Store lock, and may need to move the upload out of that mutex.
+- Design C peaked at about 415 MB RSS in the S3 w1 bench; every writer holds a pack buffer up to 32 MiB; `Writer::open` and `refresh` read every pack table (about 1 min at 1 TB); `Commit.packs` is an unbounded list in the branch record. These must be checked against criterion 4 (bounded memory) and QUAL-02 (no local speed loss, median 2%, p99 5%).
+
+</code_context>
+
+<specifics>
+## Specific Ideas
+
+- All S3 work and tests use the AWS SDK against the emulators only; the owner has no AWS account (2026-12-04).
+- Clients see only complete commits; a missing pack is Corrupt, never "not found" or empty data; content-addressed objects need no locks (owner decisions, 2026-12-03).
+- Unfinished multipart uploads are left to a bucket lifecycle rule (S3-03).
+
+</specifics>
+
+<deferred>
+## Deferred Ideas
+
+- A local index cache for faster open on large stores (only if the limits fail).
+- A remote write log (store-durable fsync on S3).
+- Runs against real AWS S3.
+
+</deferred>
