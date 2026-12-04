@@ -347,6 +347,20 @@ impl Values for SharedDir {
         }
     }
 
+    fn remove_if(&self, space: Space, key: &str, version: &Version) -> Result<()> {
+        let op = "remove_if";
+        check_key(op, key)?;
+        let _lock = self.lock(space.dir()).map_err(io_err(op))?;
+        match self.get(space, key)? {
+            None => Ok(()),
+            Some((_, v)) if v != *version => Err(StoreError::new(ErrorKind::CasConflict, op)),
+            Some(_) => match fs::remove_file(self.value(space, key)) {
+                Err(e) if missing(&e) => Ok(()),
+                r => r.map_err(io_err(op)),
+            },
+        }
+    }
+
     /// Holds one page in RAM. Each page reads the whole directory.
     fn list(
         &self,

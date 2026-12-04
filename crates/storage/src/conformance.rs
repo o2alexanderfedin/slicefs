@@ -444,6 +444,14 @@ fn values(v: &dyn Values) {
         fails(v.swap(space, "a", Some(&v1), b"x"), ErrorKind::CasConflict);
         v.swap(space, "a", Some(&v2), b"").unwrap();
         assert_eq!(v.get(space, "a").unwrap().unwrap().0, b"");
+        // A removal of an old version changes nothing.
+        let now = v.get(space, "a").unwrap().unwrap().1;
+        fails(v.remove_if(space, "a", &v1), ErrorKind::CasConflict);
+        assert!(v.get(space, "a").unwrap().is_some());
+        v.remove_if(space, "a", &now).unwrap();
+        assert_eq!(v.get(space, "a").unwrap(), None);
+        v.remove_if(space, "a", &now).unwrap();
+        v.swap(space, "a", None, b"again").unwrap();
         v.remove(space, "a").unwrap();
         v.remove(space, "a").unwrap();
         assert_eq!(v.get(space, "a").unwrap(), None);

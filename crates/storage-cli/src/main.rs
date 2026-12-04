@@ -30,7 +30,9 @@ uploads. Set the lifecycle rule AbortIncompleteMultipartUpload for the bucket,
 longer than your longest upload (7 days is a good value). This tool sends each
 pack with one request, and it does not set the rule.
 
-A name is made one time. After a delete it is never free again.";
+A name is made one time. After a delete it is free again when a collector that
+runs for the time of --name-grace (24 hours by default) has seen its tombstone,
+and each writer of that time has ended. Use gc --for to run that long.";
 
 #[derive(Parser)]
 #[command(name = "slicefs-store", version, about = "A shared store of named builds", after_help = HELP)]
@@ -102,6 +104,13 @@ enum Command {
         /// Seconds between the choice and the delete
         #[arg(long, default_value_t = 0)]
         grace: u64,
+        /// Seconds before a deleted name is free again, on the clock of this
+        /// process
+        #[arg(long, default_value_t = 24 * 60 * 60)]
+        name_grace: u64,
+        /// Go on with rounds for so many seconds
+        #[arg(long, default_value_t = 0)]
+        r#for: u64,
     },
 }
 
@@ -243,28 +252,40 @@ fn list(store: &Store, prefix: &str, after: Option<&str>, limit: Option<usize>) 
     Ok(out.flush()?)
 }
 
-fn gc(store: &Store, grace: u64) -> Result<()> {
+fn gc(store: &Store, grace: u64, name_grace: u64, stay: u64) -> Result<()> {
     const ROUNDS: usize = 8;
     let o = CollectOptions {
         grace: Duration::from_secs(grace),
+        tombstone_grace: Duration::from_secs(name_grace),
         ..CollectOptions::default()
     };
     let mut all = Collected::default();
-    for _ in 0..ROUNDS {
+    let start = store.clock.now();
+    let mut round = 0;
+    loop {
+        round += 1;
+        let more = round < ROUNDS || store.clock.now() - start < Duration::from_secs(stay);
+        if !more {
+            break;
+        }
         let c = collect(store, &BuildRefs, &o)?;
         all.packs += c.packs;
         all.bytes += c.bytes;
         all.copied += c.copied;
         all.expired += c.expired;
+        all.tombstones += c.tombstones;
         (all.damaged, all.missing) = (c.damaged, c.missing);
         // A copy or a delete can make more to do.
         if c.packs == 0 && c.expired == 0 {
-            break;
+            match store.clock.now() - start < Duration::from_secs(stay) {
+                true => store.clock.sleep(store.t.poll),
+                false => break,
+            }
         }
     }
     println!(
-        "{} packs with {} bytes deleted, {} bytes copied, {} dead processes",
-        all.packs, all.bytes, all.copied, all.expired
+        "{} packs with {} bytes deleted, {} bytes copied, {} dead processes, {} names free again",
+        all.packs, all.bytes, all.copied, all.expired, all.tombstones
     );
     if all.damaged > 0 || all.missing > 0 {
         let what = format!("{} packs, {} objects are missing", all.damaged, all.missing);
@@ -288,7 +309,11 @@ fn run(cli: &Cli) -> Result<()> {
             limit,
         } => list(&store, prefix, after.as_deref(), *limit),
         Command::Delete { name } => store.delete_tag(name),
-        Command::Gc { grace } => gc(&store, *grace),
+        Command::Gc {
+            grace,
+            name_grace,
+            r#for,
+        } => gc(&store, *grace, *name_grace, *r#for),
     }
 }
 

@@ -1021,6 +1021,9 @@ mod tests {
         fn remove(&self, space: Space, key: &str) -> storage::Result<()> {
             Values::remove(&*self.inner, space, key)
         }
+        fn remove_if(&self, space: Space, key: &str, v: &Version) -> storage::Result<()> {
+            self.inner.remove_if(space, key, v)
+        }
         fn list(
             &self,
             space: Space,

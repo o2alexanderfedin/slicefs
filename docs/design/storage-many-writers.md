@@ -8,7 +8,8 @@ This replaces the one-writer contract (one epoch, one head) for publishing.
 
 Two kinds of entries point to content:
 
-- A **tag** is made one time and never changes. A deleted tag is never free again.
+- A **tag** is made one time and never changes. A deleted tag leaves a
+  tombstone; its name is free again after a grace time.
 - A **branch** changes with each commit. It has one writer at a time.
 
 ## The one rule of coordination
@@ -94,9 +95,23 @@ No rule here says how long a request can take.
 
 - `create_once(name, value)`: the value has a random 128-bit mark. When the name
   is there, the mark says who made it.
-- A name is **never free again**. A delete swaps in a tombstone, which keeps the
-  mark. So a late create can never bring a deleted name back, and a writer that
-  wakes up late still learns that its publish did work.
+- A delete swaps in a **tombstone**, which keeps the mark. While it is there a
+  late create cannot bring the deleted name back, and a writer that wakes up late
+  still learns that its publish did work.
+- **The collector removes a tombstone** (owner decision, 2026-12-03) when:
+  1. each writer whose lease was there when a collector first saw the tombstone
+     has ended or was expired, and
+  2. a grace time has passed since then, on the clock of one collector process
+     (default 24 hours). A collector in another process starts to count again.
+     So a short `gc` never frees a name; `gc --for` runs long enough.
+  3. The removal is of the version of the tombstone only. A create in between
+     wins, and nothing is removed.
+- Then the name is free again. A writer that stalled before the delete cannot
+  make it: its lease ended, so its swap to `Committing` fails.
+- **The risk that stays:** a create request that left before the delete and lands
+  after the grace brings the old tag back, and its data can be gone. Then a read
+  of it says "damaged". The grace bounds how late a request can be; 24 hours is
+  far longer than the 2 minutes that the client gives one request.
 - A list shows live names only. A tombstone is shorter than each live value, and
   a list gives the lengths. Cost: one small object for each deleted name.
 
@@ -283,7 +298,8 @@ So there is no such P.
 | B10 | Machine 1 takes its own branch and dies before it writes anything to its journal. | Its new id is in the journal before the swap, so the journal still fits. |
 | B11 | A takeover drops a tag that was `Committing` in the record. | **Hole.** Fixed: the new writer finishes it first. |
 | B12 | Two writers of one branch race to open it. | One swap wins. The other one sees a live writer. |
-| B13 | A branch is deleted and made again. | A deleted branch leaves a tombstone, as a tag does. |
+| B13 | A branch is deleted and made again. | A deleted branch leaves a tombstone, as a tag does, and is free again after the grace. |
+| B14 | A tombstone is removed while a create runs. | The removal is of its version only, so the create wins. |
 
 ## A local directory
 

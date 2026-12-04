@@ -373,7 +373,15 @@ fn the_commands() {
     assert_eq!(code(&["put", "c", &p("none")]), Some(1));
     place.good(&["delete", "b"]);
     assert_eq!(code(&["get", "b", &p("x")]), Some(4));
-    assert_eq!(code(&["put", "b", &p("file")]), Some(3), "never free again");
+    assert_eq!(
+        code(&["put", "b", &p("file")]),
+        Some(3),
+        "not free before the grace"
+    );
+    let freed = place.good(&["gc", "--name-grace", "0"]);
+    assert!(freed.contains("1 names free again"), "{freed}");
+    place.good(&["put", "b", &p("file")]);
+    assert_eq!(place.run(&["get", "b", "-"]).stdout, data);
     place.good(&["gc"]);
     assert_eq!(place.run(&["get", "piped", "-"]).stdout, data);
     for bad in ["s3://", "s3://bucket", "ftp://x/y"] {

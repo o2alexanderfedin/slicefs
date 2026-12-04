@@ -87,6 +87,24 @@ pub struct Gc {
     pub round: u64,
     pub condemned: Vec<PackName>,
     pub doomed: Vec<PackName>,
+    /// The tombstones that the collector watches.
+    pub tombs: Vec<Tomb>,
+}
+
+/// A tombstone that a collector watches before it removes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tomb {
+    /// 0: a tag. 1: a branch.
+    pub space: u8,
+    pub key: String,
+    /// The version of the tombstone.
+    pub version: Vec<u8>,
+    /// The writers that lived when a collector first saw it.
+    pub writers: Vec<u128>,
+    /// The collector process that counts the time, and when it saw it first on
+    /// its own clock, in milliseconds.
+    pub by: u128,
+    pub since: u64,
 }
 
 /// Puts the parts of a value one after the other.
@@ -389,6 +407,16 @@ impl Gc {
         o.u64(self.round);
         o.packs(&self.condemned);
         o.packs(&self.doomed);
+        o.short(self.tombs.len() as u64);
+        for t in &self.tombs {
+            o.0.push(t.space);
+            o.bytes(t.key.as_bytes());
+            o.bytes(&t.version);
+            o.short(t.writers.len() as u64);
+            t.writers.iter().for_each(|w| o.u128(*w));
+            o.u128(t.by);
+            o.u64(t.since);
+        }
         o.done()
     }
 
@@ -400,7 +428,21 @@ impl Gc {
             round: i.u64()?,
             condemned: i.packs()?,
             doomed: i.packs()?,
+            tombs: Vec::new(),
         };
+        let mut g = g;
+        for _ in 0..i.short()? {
+            let space = i.u8()?;
+            let key = String::from_utf8(i.bytes()?).map_err(|_| corrupt(i.what))?;
+            g.tombs.push(Tomb {
+                space,
+                key,
+                version: i.bytes()?,
+                writers: (0..i.short()?).map(|_| i.u128()).collect::<Result<_>>()?,
+                by: i.u128()?,
+                since: i.u64()?,
+            });
+        }
         i.end()?;
         Ok(g)
     }
@@ -482,6 +524,14 @@ mod tests {
             round: 3,
             condemned: vec![pack(1, 1)],
             doomed: vec![pack(3, 1), pack(3, 2)],
+            tombs: vec![Tomb {
+                space: 1,
+                key: "k".into(),
+                version: vec![1, 2],
+                writers: vec![3],
+                by: 4,
+                since: 5,
+            }],
         };
         let tag = Tag::Live(commit());
         assert_eq!(Tag::from_bytes(&tag.to_bytes()).unwrap(), tag);

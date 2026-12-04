@@ -56,6 +56,8 @@ enum Work {
     Remove(Vec<PackName>),
     Swap(Space, String, Option<u64>, Vec<u8>),
     Clear(Space, String),
+    /// Removes a value of this version.
+    ClearIf(Space, String, u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -126,6 +128,15 @@ impl State {
                 self.values.insert(at, (new, self.versions));
             }
             Work::Clear(space, key) => drop(self.values.remove(&(space, key))),
+            Work::ClearIf(space, key, v) => {
+                let at = (space, key);
+                match self.values.get(&at).map(|x| x.1) {
+                    Some(now) if now != v => {
+                        return Err(StoreError::new(ErrorKind::CasConflict, "remove_if"));
+                    }
+                    _ => drop(self.values.remove(&at)),
+                }
+            }
         }
         Ok(version(self.versions))
     }
@@ -515,6 +526,14 @@ impl Values for Host {
         let text = format!("{}/{key}", space.dir());
         self.change("remove", &text, |_| Work::Clear(space, key.to_string()))
             .map(drop)
+    }
+
+    fn remove_if(&self, space: Space, key: &str, version: &Version) -> Result<()> {
+        check_key("remove_if", key)?;
+        let n = version.0.clone().try_into().map_or(0, u64::from_le_bytes);
+        let text = format!("{}/{key}", space.dir());
+        let work = Work::ClearIf(space, key.to_string(), n);
+        self.change("remove", &text, |_| work).map(drop)
     }
 
     fn list(

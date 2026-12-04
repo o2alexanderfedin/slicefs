@@ -4,7 +4,9 @@
 use crate::error::{Error, Result, corrupt};
 use crate::index::Index;
 use crate::pack::{ENTRY, ID, Loc, TAIL, check, u32_at};
-use crate::record::{Branch, Commit, Gc, Lease, TOMBSTONE, Tag, moved_from_bytes, moved_to_bytes};
+use crate::record::{
+    Branch, Commit, Gc, Lease, TOMBSTONE, Tag, Tomb, moved_from_bytes, moved_to_bytes,
+};
 use crate::store::{GC_KEY, Refs, Store};
 use crate::writer::{Writer, finish_tag};
 use chunk_store::ObjectId;
@@ -30,6 +32,9 @@ pub struct CollectOptions {
     pub small_packs: usize,
     /// The most packs of one round.
     pub max_packs: usize,
+    /// How long a tombstone of a tag or a branch stays before its name is
+    /// free again, on the clock of one collector process.
+    pub tombstone_grace: Duration,
 }
 
 impl Default for CollectOptions {
@@ -39,6 +44,7 @@ impl Default for CollectOptions {
             dead_one_of: 5,
             small_packs: 8,
             max_packs: 4096,
+            tombstone_grace: Duration::from_secs(24 * 60 * 60),
         }
     }
 }
@@ -53,6 +59,8 @@ pub struct Collected {
     pub copied: u64,
     /// Dead writers and readers.
     pub expired: u64,
+    /// Tombstones that were removed: their names are free again.
+    pub tombstones: u64,
     /// Packs that do not read.
     pub damaged: u64,
     /// Live objects that no pack has.
@@ -168,6 +176,7 @@ fn acquire(store: &Store) -> Result<(Gc, Version)> {
         round: gc.round,
         condemned: Vec::new(),
         doomed: gc.doomed,
+        tombs: gc.tombs,
     };
     let bytes = new.to_bytes();
     match swap_sure(&*store.values, Space::Gc, GC_KEY, version.as_ref(), &bytes) {
@@ -223,6 +232,7 @@ impl Collector<'_> {
     fn run(&mut self) -> Result<()> {
         self.delete_doomed()?;
         self.expire()?;
+        self.tombstones()?;
         self.clean_moved()?;
         // Step 3: the packs, and then the leases.
         let (mut packs, index, mut places) = self.packs()?;
@@ -484,6 +494,98 @@ impl Collector<'_> {
             self.store.again(|| values.remove(f.space, &f.key))?;
         }
         self.out.expired += 1;
+        Ok(true)
+    }
+
+    /// Removes the tombstones whose names can be free again: (a) each writer
+    /// that lived when a collector first saw one has ended, and (b) the grace
+    /// time has passed on the clock of one collector process. The removal is of
+    /// that version only, so a create in between wins.
+    fn tombstones(&mut self) -> Result<()> {
+        const MOST: usize = 4096;
+        let by = process_id(self.store)?;
+        let now = self.store.clock.now().as_millis() as u64;
+        let mut old: HashMap<(u8, String), Tomb> = std::mem::take(&mut self.gc.tombs)
+            .into_iter()
+            .map(|t| ((t.space, t.key.clone()), t))
+            .collect();
+        let mut writers: Option<Vec<u128>> = None;
+        let mut kept = Vec::new();
+        for (n, space) in [(0u8, Space::Name), (1, Space::Branch)] {
+            let mut dead = Vec::new();
+            self.store.keys(space, "", &mut |key, len| {
+                if len <= TOMBSTONE && dead.len() + kept.len() < MOST {
+                    dead.push(key);
+                }
+                Ok(())
+            })?;
+            for key in dead {
+                // A read says what it is now.
+                let Some((v, version)) = self.store.get(space, &key)? else {
+                    continue;
+                };
+                let is_dead = match space {
+                    Space::Name => matches!(Tag::from_bytes(&v)?, Tag::Dead(_)),
+                    _ => Branch::from_bytes(&v)?.is_none(),
+                };
+                if !is_dead {
+                    continue;
+                }
+                let t = match old.remove(&(n, key.clone())) {
+                    Some(t) if t.version == version.0 && t.by == by => t,
+                    // Another process counted: this one starts again.
+                    Some(t) if t.version == version.0 => Tomb {
+                        by,
+                        since: now,
+                        ..t
+                    },
+                    _ => {
+                        if writers.is_none() {
+                            let all = self.leases()?;
+                            // Its own writer ends with this round.
+                            let me = self.writer.id();
+                            let w = all.iter().filter(|f| !f.lease.reader && f.lease.id != me);
+                            writers = Some(w.map(|f| f.lease.id.0).collect());
+                        }
+                        Tomb {
+                            space: n,
+                            key: key.clone(),
+                            version: version.0.clone(),
+                            writers: writers.clone().unwrap_or_default(),
+                            by,
+                            since: now,
+                        }
+                    }
+                };
+                let grace = self.o.tombstone_grace.as_millis() as u64;
+                if now.saturating_sub(t.since) >= grace && self.all_ended(&t.writers)? {
+                    match self.store.values.remove_if(space, &key, &version) {
+                        Ok(()) => self.out.tombstones += 1,
+                        // It was made again.
+                        Err(e) if e.kind == ErrorKind::CasConflict => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    continue;
+                }
+                kept.push(t);
+            }
+            self.beat()?;
+        }
+        self.gc.tombs = kept;
+        self.swap()
+    }
+
+    /// Each of these writers has ended. A read of its lease is sure; a list is
+    /// not needed.
+    fn all_ended(&self, writers: &[u128]) -> Result<bool> {
+        for w in writers {
+            let id = WriterId(*w);
+            if let Some(f) = self.lease(Space::Lease, id.to_string())?
+                && f.lease.id == id
+            {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 
@@ -1079,6 +1181,16 @@ impl Nodes<'_> {
         self.late = Some((packs, index));
         found.ok_or_else(|| unreadable(id))
     }
+}
+
+/// The id of this collector process: the times of tombstones are of its clock.
+fn process_id(store: &Store) -> Result<u128> {
+    static ID: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+    if let Some(id) = ID.get() {
+        return Ok(*id);
+    }
+    let id = store.random()?;
+    Ok(*ID.get_or_init(|| id))
 }
 
 /// With an unknown part of the live set nothing can be deleted: the next round
