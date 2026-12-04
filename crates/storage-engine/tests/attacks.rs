@@ -786,3 +786,31 @@ fn a_writer_that_comes_inside_a_collection() {
         good(&sim, "t", &blob(700));
     }
 }
+
+/// A writer sleeps between its lease and the create of its tag. All of a
+/// collection comes there. It needs an object that nobody else does (A4).
+#[test]
+fn a_tag_that_is_being_published_is_alive() {
+    let sim = Sim::new(1, |c, _| match (c.actor, c.op, c.key) {
+        (0, "swap", "name/t") => Fate::Stall(40 * S),
+        _ => Fate::Go,
+    });
+    dead_objects(&sim, 8);
+    sim.run(vec![
+        Box::new(|h: Arc<Host>| {
+            let s = store(&h);
+            let w = Writer::open(&s).unwrap();
+            let root = w.put(&blob(3)).unwrap();
+            w.publish("t", root, 0, b"").unwrap();
+            let _ = w.close();
+        }),
+        Box::new(|h| {
+            let s = store(&h);
+            s.clock.sleep(5 * S);
+            for _ in 0..2 {
+                collect(&s, &TestRefs, &options()).unwrap();
+            }
+        }),
+    ]);
+    good(&sim, "t", &blob(3));
+}
