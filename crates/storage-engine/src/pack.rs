@@ -8,7 +8,8 @@
 //!
 //! An object is stored as it is, or as one zstd frame when that is smaller.
 
-use chunk_store::{Blake3_256, ObjectHasher, ObjectId};
+use object_core::hash::{Blake3_256, ObjectHasher};
+use object_core::ObjectId;
 use storage::{ErrorKind, PackName, Result, SharedPacks, StoreError};
 
 pub const ID: usize = 33;

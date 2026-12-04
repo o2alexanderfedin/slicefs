@@ -353,7 +353,7 @@ impl<const N: usize> RecReader<N> {
 
 /// A position in a sorted stream, for a merge join with another sorted
 /// stream.
-pub(crate) struct Cursor<const N: usize> {
+pub struct Cursor<const N: usize> {
     r: RecReader<N>,
     cur: Option<[u8; N]>,
 }

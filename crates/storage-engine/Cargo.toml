@@ -7,7 +7,7 @@ description = "A store of objects that many writers on many hosts share: tags, b
 
 [dependencies]
 blake3.workspace = true
-chunk-store = { path = "../chunk-store" }
+object-core = { path = "../object-core" }
 storage = { path = "../storage" }
 zstd.workspace = true
 

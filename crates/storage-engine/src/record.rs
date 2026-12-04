@@ -2,7 +2,7 @@
 
 use crate::error::{Result, corrupt};
 use crate::pack::{ID, id_at, short_hash, u64_at};
-use chunk_store::ObjectId;
+use object_core::ObjectId;
 use storage::{PackName, WriterId};
 
 const TAG: &[u8; 8] = b"slfstag1";

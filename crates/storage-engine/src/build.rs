@@ -12,7 +12,7 @@
 
 use crate::error::{Error, Result, bad, corrupt};
 use crate::{ObjectId, Reader, Refs, Writer};
-use chunk_store::{CHUNK_MAX, ChunkProfile, ID_LEN};
+use object_core::{CHUNK_MAX, ChunkProfile, ID_LEN};
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{Read, Write};

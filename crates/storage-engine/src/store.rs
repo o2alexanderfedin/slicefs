@@ -3,7 +3,7 @@
 use crate::error::{Error, Result, bad, corrupt};
 use crate::pack::{self, Loc};
 use crate::record::{Branch, Commit, Gc, TOMBSTONE, Tag, moved_from_bytes};
-use chunk_store::ObjectId;
+use object_core::ObjectId;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

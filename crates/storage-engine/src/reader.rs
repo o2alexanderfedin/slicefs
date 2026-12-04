@@ -7,7 +7,7 @@ use crate::index::Index;
 use crate::pack::{Loc, check};
 use crate::record::{Commit, Lease};
 use crate::store::Store;
-use chunk_store::ObjectId;
+use object_core::ObjectId;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use storage::{ErrorKind, PackName, Space, TempScratch, Version, WriterId, swap_sure};

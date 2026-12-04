@@ -718,12 +718,11 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "crc32c",
- "fastcdc",
  "hdrhistogram",
  "libc",
  "loom",
+ "object-core",
  "parking_lot",
- "sha2",
  "tempfile",
  "thiserror",
  "tracing",
@@ -1696,6 +1695,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "object-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "fastcdc",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2373,7 +2382,7 @@ name = "storage-engine"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "chunk-store",
+ "object-core",
  "storage",
  "storage-engine",
  "tempfile",
