@@ -1,10 +1,15 @@
 //! A branch that starts at a commit of another writer (fork), and a tag that
 //! names such a commit (adopt).
 
-use storage_engine::conformance::model::store;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use storage_engine::conformance::model::{options, store};
 use storage_engine::conformance::sim::{Fate, Sim};
-use storage_engine::conformance::{Rng, put_tree, read_all, shape};
-use storage_engine::{Commit, Error, Reader, Store, Take, Writer, object_id};
+use storage_engine::conformance::{Rng, TestRefs, blob, put_tree, read_all, shape};
+use storage_engine::{Collected, Commit, Error, Reader, Store, Take, Writer, collect, object_id};
+
+const S: Duration = Duration::from_secs(1);
 
 fn world() -> Store {
     store(&Sim::new(1, |_, _| Fate::Go).outside())
@@ -20,7 +25,16 @@ fn no_wait() -> Take<'static> {
 
 /// A branch `name` with one commit of a tree.
 fn source(s: &Store, name: &str, seed: u64) -> Commit {
+    source_with(s, name, seed, 0)
+}
+
+/// The same, with `dead` objects in the packs that no tree has: a collector
+/// copies the live objects of these packs and deletes the packs.
+fn source_with(s: &Store, name: &str, seed: u64, dead: u64) -> Commit {
     let w = Writer::open_branch(s, name, &mut |_, _| Ok(())).unwrap();
+    for n in 0..dead {
+        w.put(&blob(1000 + n)).unwrap();
+    }
     let root = put_tree(&w, &shape(&mut Rng::new(seed), 40), &mut || Ok(())).unwrap();
     let c = w.commit(root, 2, b"source").unwrap();
     w.close().unwrap();
@@ -142,4 +156,70 @@ fn an_adopted_tag_is_create_once() {
     let first = adopt(&w, &reader, "pin/x").unwrap();
     assert!(matches!(adopt(&w, &reader, "pin/x"), Err(Error::NameTaken)));
     assert_eq!(s.tag("pin/x").unwrap(), first);
+}
+
+#[test]
+fn collect_keeps_a_fork_and_an_adopted_tag_after_the_source_is_deleted() {
+    let s = world();
+    source_with(&s, "a", 14, 30);
+    let reader = Reader::open_branch(&s, "a", true).unwrap();
+    fork(&s, &reader, "b").unwrap().close().unwrap();
+    let w = Writer::open(&s).unwrap();
+    adopt(&w, &reader, "pin/x").unwrap();
+    w.close().unwrap();
+    reader.close().unwrap();
+    s.delete_branch("a").unwrap();
+    let done = collect(&s, &TestRefs, &options()).unwrap();
+    // The packs of the source had dead objects: they were copied and deleted.
+    assert!(done.packs > 0, "{done:?}");
+    for r in [
+        Reader::open_branch(&s, "b", false).unwrap(),
+        Reader::open_tag(&s, "pin/x", false).unwrap(),
+    ] {
+        assert!(read_all(&r).unwrap() > 0);
+    }
+}
+
+/// The collector stops before it dooms the packs, and the fork lands then.
+/// The reader holds the commit through the round, and the source is gone.
+#[test]
+fn a_collect_between_hold_and_fork_keeps_the_packs() {
+    let swaps = Arc::new(AtomicBool::new(false));
+    let mut seen = 0;
+    let flag = swaps.clone();
+    // Swap 1 of the state takes the collector, 2 condemns, 3 dooms.
+    let sim = Sim::new(1, move |c, _| {
+        if c.actor == 1 && c.op == "swap" && c.key == "gc/state" {
+            seen += 1;
+            if seen == 3 {
+                flag.store(true, Ordering::SeqCst);
+                return Fate::Stall(30 * S);
+            }
+        }
+        Fate::Go
+    });
+    let s = store(&sim.outside());
+    source_with(&s, "a", 15, 30);
+    let done = Arc::new(Mutex::new(Collected::default()));
+    let got = done.clone();
+    sim.run(vec![
+        Box::new(move |h| {
+            let s = store(&h);
+            let reader = Reader::open_branch(&s, "a", true).unwrap();
+            s.delete_branch("a").unwrap();
+            // The reader lives through the round: it renews until the stall.
+            while !swaps.load(Ordering::SeqCst) {
+                reader.renew().unwrap();
+                s.clock.sleep(S);
+            }
+            fork(&s, &reader, "b").unwrap().close().unwrap();
+            reader.close().unwrap();
+        }),
+        Box::new(move |h| {
+            *got.lock().unwrap() = collect(&store(&h), &TestRefs, &options()).unwrap();
+        }),
+    ]);
+    assert!(done.lock().unwrap().packs > 0, "{:?}", done.lock().unwrap());
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    assert!(read_all(&r).unwrap() > 0);
 }
