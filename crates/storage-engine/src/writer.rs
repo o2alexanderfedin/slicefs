@@ -56,6 +56,9 @@ struct State {
     generation: u64,
     /// The packs of hits, by generation.
     hits: BTreeMap<u64, BTreeSet<PackName>>,
+    /// The first generation that the lease protects for sure. A commit that is
+    /// on its way protects no older one any more.
+    keep: u64,
     /// The own packs that can have unpublished data, and their generation.
     own: BTreeMap<u64, (u64, PackName)>,
     /// The generations of streams that run.
@@ -166,8 +169,9 @@ impl State {
 
     /// The pack has data of this writer that no commit covers.
     fn noted(&self, pack: &PackName) -> bool {
-        let own = |o: &(u64, PackName)| o.1 == *pack;
-        self.hits.values().any(|h| h.contains(pack)) || self.own.get(&pack.num).is_some_and(own)
+        let own = |o: &(u64, PackName)| o.1 == *pack && o.0 >= self.keep;
+        let hits = self.hits.range(self.keep..);
+        hits.into_iter().any(|(_, h)| h.contains(pack)) || self.own.get(&pack.num).is_some_and(own)
     }
 
     /// Adds a pack to the index.
@@ -298,6 +302,7 @@ impl Writer {
                 condemned: HashSet::new(),
                 generation: 1,
                 hits: BTreeMap::new(),
+                keep: 0,
                 own: BTreeMap::new(),
                 streams: BTreeMap::new(),
                 next: 0,
@@ -827,12 +832,14 @@ impl Writer {
         marks.push(mark);
         marks.drain(..marks.len().saturating_sub(MARKS));
         let lease = held.lease.clone();
-        {
-            let st = self.state();
+        let before = {
+            let mut st = self.state();
             let keep = st.keep_from(cut);
             held.lease.saved = st.saved(self.id, keep);
             held.lease.floor = st.floor(keep);
-        }
+            // From now on a hit counts only when this lease saves its pack.
+            std::mem::replace(&mut st.keep, keep)
+        };
         held.place = Place::Branch(Branch {
             head: Some(commit.clone()),
             marks,
@@ -845,6 +852,10 @@ impl Writer {
                 Ok(commit)
             }
             Err(e) => {
+                // A swap that can still land keeps the stricter rule.
+                if !held.unsure {
+                    self.state().keep = before;
+                }
                 held.place = Place::Branch(old);
                 held.lease = lease;
                 match e {
