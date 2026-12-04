@@ -164,7 +164,7 @@ fn mounted_comes_from_the_root_flock_only() {
 }
 
 /// ROOT-02, offline scope: `root list` takes no store lock, so it runs
-/// while a mount (or `gc`, `seed`, `rehash`) holds the store.
+/// while a mount (or `gc`, `seed`) holds the store.
 #[test]
 fn list_runs_while_the_store_is_in_use() {
     let (_dir, store, main) = seeded();
@@ -503,7 +503,7 @@ fn mutating_commands_are_refused_while_the_store_is_in_use() {
     let out = create(&store, &["--name", "dev"]);
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("is in use: another command (gc, seed, rehash, root or pin) runs now"), "{err}");
+    assert!(err.contains("is in use: another command (gc, seed, root or pin) runs now"), "{err}");
     assert_eq!(segment_listing(&store), before);
 }
 
@@ -1428,7 +1428,7 @@ fn log_of_a_new_branch_has_one_commit() {
 }
 
 /// ROOT-07, offline scope: `root log` takes no lock, so it runs while a mount
-/// (or `gc`, `seed`, `rehash`) holds the store.
+/// (or `gc`, `seed`) holds the store.
 #[test]
 fn log_runs_while_the_store_is_in_use() {
     let (_dir, store, _main) = seeded();

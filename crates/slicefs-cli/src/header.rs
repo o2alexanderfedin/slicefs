@@ -737,7 +737,7 @@ fn has_data(store: &Path) -> std::io::Result<bool> {
 /// mount holds it shared for its life (it writes nothing to the store, so
 /// it makes no `mount.lock`); a writable mount holds it exclusive for its
 /// life (taken before `mount.lock`, released after it); a command that
-/// needs no live mount (offline gc, seed, rehash)
+/// needs no live mount (offline gc, seed)
 /// holds it exclusive while it runs.
 /// The lock is on the directory and not on FORMAT, because a header
 /// rewrite replaces the FORMAT file. A file system with no `flock` gives no
@@ -795,11 +795,11 @@ fn lock_result(dir: Flock, r: Result<(), std::fs::TryLockError>) -> std::io::Res
 }
 
 /// The shared store lock of a read-only mount. Refused while a writable
-/// mount or a command that writes (offline gc, seed or rehash)
+/// mount or a command that writes (offline gc or seed)
 /// holds it.
 pub fn lock_read_mount(store: &Path) -> std::io::Result<StoreLock> {
     try_store_lock(store, true)?.ok_or_else(|| {
-        refuse(format!("{} is in use: it is mounted to write, or a command that writes it (gc, seed or rehash) runs now. Mount it when that mount or command ends.", store.display()))
+        refuse(format!("{} is in use: it is mounted to write, or a command that writes it (gc or seed) runs now. Mount it when that mount or command ends.", store.display()))
     })
 }
 
@@ -807,7 +807,7 @@ pub fn lock_read_mount(store: &Path) -> std::io::Result<StoreLock> {
 /// Refused while a mount (or another such command) holds it.
 pub fn lock_offline(store: &Path) -> std::io::Result<StoreLock> {
     try_store_lock(store, false)?.ok_or_else(|| {
-        refuse(format!("{} is in use: it is mounted, or another command (gc, seed or rehash) runs now. Unmount it or let that command end first.", store.display()))
+        refuse(format!("{} is in use: it is mounted, or another command (gc or seed) runs now. Unmount it or let that command end first.", store.display()))
     })
 }
 
@@ -824,7 +824,7 @@ pub(crate) fn try_lock_offline(store: &Path) -> std::io::Result<Option<StoreLock
 /// not touched.
 pub fn lock_write_mount(store: &Path) -> std::io::Result<StoreLock> {
     try_store_lock(store, false)?.ok_or_else(|| {
-        refuse(format!("{} is in use: it is mounted, or a command (gc, seed or rehash) runs now. Unmount it or let that command end first.", store.display()))
+        refuse(format!("{} is in use: it is mounted, or a command (gc or seed) runs now. Unmount it or let that command end first.", store.display()))
     })
 }
 

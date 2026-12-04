@@ -28,7 +28,7 @@ pub use crate::header::{marker, FORMAT, FORMAT_FILE};
 use crate::header::{self, Header, Line, Want};
 
 /// Refuse a path that is not an existing store (no `segments/` directory).
-/// The commands that write an existing store (gc and rehash)
+/// The commands that write an existing store (gc)
 /// call it before the header check, so that they make nothing on
 /// such a path. `seed` and `mount` make new stores and do not call it.
 pub fn require_store(store: &Path) -> Result<(), String> {
@@ -267,19 +267,6 @@ fn add_hash_flag(h: &mut Header, hasher: &dyn ObjectHasher) -> bool {
     }
 }
 
-/// Write the flag that `hasher` needs (only the flag line; the hash line
-/// does not change). True when it wrote. Step 2 of `slicefs rehash`: the
-/// flag is on disk before the first object of `hasher`.
-pub fn ensure_hash_flag(store: &Path, hasher: &dyn ObjectHasher) -> std::io::Result<bool> {
-    let opened = header::check(store, Want::Write)?;
-    let mut h = opened.header.ok_or_else(|| std::io::Error::other(format!("{}/FORMAT is missing after its write", store.display())))?;
-    if !add_hash_flag(&mut h, hasher) {
-        return Ok(false);
-    }
-    header::write_header(store, &h)?;
-    Ok(true)
-}
-
 /// The temp files of a GC (`<store>/gc-tmp`: the sorted keys of the mark
 /// walk, and the exact mark of a full GC; a writable open removes what a
 /// crash left).
@@ -289,33 +276,12 @@ pub const GC_TMP_DIR: &str = "gc-tmp";
 /// that a writer fills now (#207). A writable open removes it.
 pub const IDX_TMP_DIR: &str = "idx-tmp";
 
-/// The temp files of `slicefs rehash` (`<store>/rehash-tmp`): the
-/// old-to-new map and the refcount sort files. A writable open removes what
-/// a crash left. It is not under `gc-tmp`, which a second open in one
-/// process would remove.
-pub const REHASH_TMP_DIR: &str = "rehash-tmp";
-
-/// Remove `<store>/rehash-tmp` with all its files; no such directory is no
-/// error.
-pub fn remove_rehash_tmp(store: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(store.join(REHASH_TMP_DIR)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
-}
-
 /// Open the content store of `store` to write. The header check comes
 /// first (`Want::Write`): a new store gets its header durably before the
 /// chunk store makes `packs/`; a store that this build may not write is
-/// refused. The temp files of a crashed rehash are removed.
+/// refused.
 pub fn open(store: &Path) -> std::io::Result<Content> {
     open_inner(store, None)
-}
-
-/// [`open`], but new objects use `hasher`, not the write hash of the
-/// header (step 3 of `slicefs rehash`). The header does not change.
-pub fn open_with_hasher(store: &Path, hasher: &'static dyn ObjectHasher) -> std::io::Result<Content> {
-    open_inner(store, Some(hasher))
 }
 
 /// [`open`], with the boundary salt of the header that the open parsed
@@ -335,7 +301,6 @@ fn open_parsed(store: &Path, hasher: Option<&'static dyn ObjectHasher>) -> std::
         Some(h) => h,
         None => hasher_of(store, opened.header.as_ref())?,
     };
-    remove_rehash_tmp(store)?;
     let opts = Options { hasher, profile: profile_of(opened.header.as_ref()), gc_tmp_dir: Some(store.join(GC_TMP_DIR)), idx_tmp_dir: Some(store.join(IDX_TMP_DIR)), gc_free_space: Some(crate::gc_pacing::fs_space), ..Options::default() };
     let cs = ChunkStore::open_with(storage(store), opts).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), salt))

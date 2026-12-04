@@ -2,7 +2,7 @@
 //!
 //! Parses the CLI arguments and dispatches to the appropriate subcommand.
 
-use slicefs_cli::{cli, gc, mount, pins, rehash, roots, scrub, seed, stats, unmount};
+use slicefs_cli::{cli, gc, mount, pins, roots, scrub, seed, stats, unmount};
 use clap::Parser;
 use cli::{Cli, Cmd};
 
@@ -14,7 +14,7 @@ fn json_error(e: &dyn std::error::Error) -> String {
 
 fn main() {
     // The allocator first, before any thread starts, for every command:
-    // the offline ones (seed, gc, rehash, scrub, ...) free large blocks
+    // the offline ones (seed, gc, scrub, ...) free large blocks
     // too (#207). `mount` sets it again and logs the value.
     slicefs_cli::alloc_tune::tune_at_start();
     let cli = Cli::parse();
@@ -80,16 +80,6 @@ fn main() {
                     eprintln!("{}", json_error(&*e));
                 } else {
                     eprintln!("slicefs gc error: {e}");
-                }
-                std::process::exit(1);
-            }
-        }
-        Cmd::Rehash { to, dry_run, store } => {
-            if let Err(e) = rehash::run_rehash(&store, &to, dry_run) {
-                if json {
-                    eprintln!("{}", json_error(&*e));
-                } else {
-                    eprintln!("slicefs rehash error: {e}");
                 }
                 std::process::exit(1);
             }

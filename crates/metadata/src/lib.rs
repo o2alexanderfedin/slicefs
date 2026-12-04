@@ -17,7 +17,6 @@ pub mod segment;
 pub mod wal;
 pub mod mount_lock;
 pub mod gc;
-pub mod rehash;
 pub mod registry;
 mod pmap;
 #[doc(hidden)]

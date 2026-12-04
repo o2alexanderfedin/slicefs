@@ -36,8 +36,6 @@ tracing        = { workspace = true }
 serde          = { workspace = true }
 serde_json     = { workspace = true }
 parking_lot    = { workspace = true }
-# The old-to-new map of `rehash --dry-run`, in the system temp dir (not in
-# the store, which a dry-run does not write).
 tempfile       = { workspace = true }
 
 # Models of the lock protocol: built only with `--cfg loom`, never in a normal build.

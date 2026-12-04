@@ -2075,7 +2075,7 @@ mod tests {
 
     /// WR-02: a read-only mount holds a shared lock on the store directory
     /// while it runs. A SliceFS that knows the flag (here: the header with
-    /// no flag line) sees it: offline gc, seed and rehash
+    /// no flag line) sees it: offline gc and seed
     /// refuse, and stats shows the store as mounted. After `stop`, gc
     /// runs.
     #[test]
