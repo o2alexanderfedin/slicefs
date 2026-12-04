@@ -114,6 +114,20 @@ struct Job {
     entries: Arc<Vec<(ObjectId, Loc)>>,
 }
 
+/// How [`Writer::open_branch_with`] gets a branch that has a lease.
+pub struct Take<'a> {
+    /// Says that the owner of the lease is a dead process of this host. Then
+    /// the open watches the branch for one `renew` and does not wait for
+    /// `expire`.
+    pub own: &'a dyn Fn(WriterId) -> bool,
+    /// Takes the branch at once. The old writer gets `LeaseLost`, and loses
+    /// the data that no commit has. This holds for this call only: no other
+    /// value of the store changes.
+    pub force: bool,
+    /// Gets the holder, the time waited and the most time, after each look.
+    pub on_wait: &'a dyn Fn(WriterId, Duration, Duration),
+}
+
 /// A writer.
 pub struct Writer {
     store: Store,
@@ -287,6 +301,22 @@ impl Writer {
         name: &str,
         before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
     ) -> Result<Writer> {
+        let take = Take {
+            own: &|_| false,
+            force: false,
+            on_wait: &|_, _, _| {},
+        };
+        Self::open_branch_with(store, name, before, &take)
+    }
+
+    /// Like [`Writer::open_branch`], with the rules of `take` for a branch that
+    /// has a lease.
+    pub fn open_branch_with(
+        store: &Store,
+        name: &str,
+        before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
+        take: &Take,
+    ) -> Result<Writer> {
         let key = key_of(name)?;
         let id = WriterId(store.random()?);
         // A marker under the own id: a collector that reads the lease of a
@@ -304,7 +334,7 @@ impl Writer {
             None,
             &marker.to_bytes(),
         )?;
-        let taken = Self::take_branch(store, &key, id, before);
+        let taken = Self::take_branch(store, &key, id, before, take);
         if taken.is_err() {
             // It ends by itself when this fails too.
             let _ = store.again(|| values.remove(Space::Lease, &id.to_string()));
@@ -324,6 +354,7 @@ impl Writer {
         key: &str,
         id: WriterId,
         before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
+        take: &Take,
     ) -> Result<(Branch, Version)> {
         let key = key.to_string();
         let taken = loop {
@@ -334,8 +365,18 @@ impl Writer {
             };
             if let Some(l) = &old.lease {
                 let v = version.as_ref().expect("a lease has a version");
-                if !dead(store, Space::Branch, &key, v)? {
-                    return Err(Error::BranchBusy);
+                if !take.force {
+                    // The owner is a process of this host and journal, so
+                    // only a live one can renew: watch for one renew.
+                    let most = match (take.own)(l.id) {
+                        true => store.t.renew + store.t.poll,
+                        false => store.t.expire,
+                    };
+                    if !dead(store, Space::Branch, &key, v, most, &|waited| {
+                        (take.on_wait)(l.id, waited, most);
+                    })? {
+                        return Err(Error::BranchBusy);
+                    }
                 }
                 finish_tag(store, l)?;
             }
@@ -1205,13 +1246,21 @@ fn unclear(k: ErrorKind) -> bool {
     )
 }
 
-/// Waits until a value changes, or until its owner counts as dead.
-fn dead(store: &Store, space: Space, key: &str, version: &Version) -> Result<bool> {
+/// Waits until a value changes (false), or until `most` has passed with no
+/// change (true). `progress` gets the time that was waited after each look.
+fn dead(
+    store: &Store,
+    space: Space,
+    key: &str,
+    version: &Version,
+    most: Duration,
+    progress: &dyn Fn(Duration),
+) -> Result<bool> {
     let start = store.clock.now();
-    while store.clock.now() - start < store.t.expire {
+    while store.clock.now() - start < most {
         store.clock.sleep(store.t.poll);
         match store.get(space, key)? {
-            Some((_, v)) if v == *version => {}
+            Some((_, v)) if v == *version => progress(store.clock.now() - start),
             _ => return Ok(false),
         }
     }
