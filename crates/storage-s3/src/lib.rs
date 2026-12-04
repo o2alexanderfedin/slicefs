@@ -26,11 +26,13 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier};
 use aws_sdk_s3::Client;
 use aws_smithy_http_client::tls::{rustls_provider::CryptoMode, Provider, TlsContext, TrustStore};
+use rustls::pki_types::{pem::PemObject, CertificateDer};
 use std::fs::File;
 use std::future::Future;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use storage::{
     check_write, ErrorKind, PackId, PackLimits, Packs, PartWriter, Result, RootKey, Roots,
@@ -102,19 +104,77 @@ pub struct S3Store {
     marks: AtomicU64,
 }
 
-/// HTTP and TLS. One client for the store and for the login chain.
-fn http_client(ca_file: Option<&std::path::Path>) -> Result<SharedHttpClient> {
+/// HTTP and TLS: one client for the store and for the login chain, and if it
+/// has TLS. A machine with no certificates can still use plain HTTP.
+fn http_client(ca_file: Option<&std::path::Path>) -> Result<(SharedHttpClient, bool)> {
     let op = "s3.connect";
-    let mut trust = TrustStore::default().with_native_roots(true);
+    // The SDK panics with a wrong certificate and with none, so they are
+    // looked at here.
+    let (mut good, mut pem) = system_certs();
     if let Some(path) = ca_file {
-        trust = trust.with_pem_certificate(std::fs::read(path).map_err(io(op))?);
+        let text = std::fs::read(path).map_err(io(op))?;
+        let bad = || StoreError::unsupported(op, "the file has a wrong certificate, or none");
+        let mut any = false;
+        for der in CertificateDer::pem_slice_iter(&text) {
+            let der = der.map_err(|_| bad())?;
+            good.add(der.clone()).map_err(|_| bad())?;
+            pem.push_str(&to_pem(&der));
+            any = true;
+        }
+        if !any {
+            return Err(bad());
+        }
     }
+    let builder = aws_smithy_http_client::Builder::new();
+    if good.is_empty() {
+        return Ok((builder.build_http(), false));
+    }
+    let trust = TrustStore::empty().with_pem_certificate(pem);
     let tls = TlsContext::builder().with_trust_store(trust).build();
     let tls = tls.map_err(|e| StoreError::with(ErrorKind::Io, op, e))?;
-    Ok(aws_smithy_http_client::Builder::new()
-        .tls_provider(Provider::rustls(CryptoMode::Ring))
-        .tls_context(tls)
-        .build_https())
+    let builder = builder.tls_provider(Provider::rustls(CryptoMode::Ring));
+    Ok((builder.tls_context(tls).build_https(), true))
+}
+
+/// The certificates of the system. To load them can take a second, so they are
+/// kept, but only when there are some.
+fn system_certs() -> (rustls::RootCertStore, String) {
+    static KEPT: Mutex<Option<(rustls::RootCertStore, String)>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(all) = &*kept {
+        return all.clone();
+    }
+    let mut all = (rustls::RootCertStore::empty(), String::new());
+    for der in rustls_native_certs::load_native_certs().certs {
+        if all.0.add(der.clone()).is_ok() {
+            all.1.push_str(&to_pem(&der));
+        }
+    }
+    if !all.0.is_empty() {
+        *kept = Some(all.clone());
+    }
+    all
+}
+
+/// The text form of a certificate.
+fn to_pem(der: &[u8]) -> String {
+    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in der.chunks(48) {
+        for three in line.chunks(3) {
+            let n = three.iter().fold(0u32, |n, b| n << 8 | u32::from(*b));
+            let n = n << (8 * (3 - three.len()));
+            for i in 0..4 {
+                out.push(match i <= three.len() {
+                    true => CHARS[(n >> (18 - 6 * i)) as usize & 63] as char,
+                    false => '=',
+                });
+            }
+        }
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
 }
 
 /// Plain HTTP only to this host, or when the caller asks for it.
@@ -247,7 +307,7 @@ impl S3Store {
             .enable_all()
             .build()
             .map_err(io(op))?;
-        let http = http_client(c.ca_file.as_deref())?;
+        let (http, tls) = http_client(c.ca_file.as_deref())?;
         let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
         let mut region = c.region.map(Region::new);
         let mut endpoint = c.endpoint;
@@ -274,6 +334,12 @@ impl S3Store {
                     .or_else(|| found.endpoint_url().map(str::to_string));
                 config.set_credentials_provider(found.credentials_provider());
             }
+        }
+        if !tls && !endpoint.as_ref().is_some_and(|u| u.starts_with("http://")) {
+            return Err(StoreError::unsupported(
+                op,
+                "this machine has no certificates to trust; give a file of them",
+            ));
         }
         if let Some(url) = &endpoint {
             check_url(op, url, c.allow_http)?;
@@ -678,6 +744,17 @@ impl Roots for S3Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificates_as_text() {
+        for len in [0usize, 1, 2, 3, 47, 48, 49, 500] {
+            let der: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
+            let text = to_pem(&der);
+            let back = CertificateDer::pem_slice_iter(text.as_bytes());
+            let back: Vec<_> = back.map(|c| c.unwrap().to_vec()).collect();
+            assert_eq!(back, [der]);
+        }
+    }
 
     #[test]
     fn ranges() {

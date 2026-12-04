@@ -268,8 +268,8 @@ impl Store {
             Err(e) if e.kind == ErrorKind::CasConflict => {}
             Err(e) => return Err(e.into()),
         }
+        // A tag with the bytes of this commit is no conflict.
         match self.get_tag(key)? {
-            Some((Tag::Live(c), _)) if c.mark == commit.mark => Ok(()),
             // It was made, and somebody deleted it after that.
             Some((Tag::Dead(mark), _)) if mark == commit.mark => Ok(()),
             Some(_) => Err(Error::NameTaken),

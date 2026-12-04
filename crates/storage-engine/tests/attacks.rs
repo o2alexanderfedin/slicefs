@@ -441,3 +441,99 @@ fn a_new_tag_beside_a_collection_is_not_missing() {
         good(&sim, "t", &blob(77));
     }
 }
+
+/// The store gives no clear answer for a long time, and the requests land
+/// later. A publish or a commit then is never called done, and the next call
+/// finishes it (A13, A24, B3).
+#[test]
+fn no_answer_is_not_done() {
+    for key in ["branch/b", "name/t", "lease/"] {
+        for fate in [Fate::Late(100 * S), Fate::Late(S / 100), Fate::Lost] {
+            for skip in 0..4 {
+                let mut seen = 0;
+                let sim = Sim::new(1, move |c, _| {
+                    if c.actor == 0 && c.op == "swap" && c.key.starts_with(key) {
+                        seen += 1;
+                        // More than all tries of one call.
+                        if seen > skip && seen <= skip + 9 {
+                            return fate;
+                        }
+                    }
+                    Fate::Go
+                });
+                let log = Shared::default();
+                let l = log.clone();
+                sim.run(vec![Box::new(move |h: Arc<Host>| {
+                    let s = store(&h);
+                    let Ok(w) = (match key {
+                        "branch/b" => Writer::open_branch(&s, "b", &mut |_, _| Ok(())),
+                        _ => Writer::open(&s),
+                    }) else {
+                        return;
+                    };
+                    for n in 0..6u8 {
+                        let root = w.put(&[n]).unwrap();
+                        let name = format!("t{n}");
+                        for _ in 0..4 {
+                            let done = match key {
+                                "branch/b" => w.commit(root, 0, b""),
+                                _ => w.publish(&name, root, 0, b""),
+                            };
+                            match done {
+                                Ok(c) => {
+                                    // Who got an Ok sees it at once.
+                                    let now = match key {
+                                        "branch/b" => s.branch("b").unwrap(),
+                                        _ => s.tag(&name).unwrap(),
+                                    };
+                                    assert_eq!(now.mark, c.mark, "{key} {fate:?} {skip}");
+                                    let mut l = l.lock().unwrap();
+                                    match key {
+                                        "branch/b" => {
+                                            l.commits.insert(("b".into(), c.number), c.mark);
+                                        }
+                                        _ => {
+                                            l.tags.insert(name, c.mark);
+                                        }
+                                    }
+                                    break;
+                                }
+                                Err(Error::Unfinished(_)) => {}
+                                Err(e) => panic!("{e}"),
+                            }
+                        }
+                    }
+                    s.clock.sleep(5 * S);
+                })]);
+                let wrong = check_end(&sim, &log);
+                assert!(wrong.is_empty(), "{key} {fate:?} {skip}: {wrong:#?}");
+            }
+        }
+    }
+}
+
+/// A writer of a branch dies while it publishes a tag. The next writer takes
+/// the branch, and the tag is there (B11).
+#[test]
+fn a_takeover_finishes_the_tag() {
+    let sim = Sim::new(1, |c, _| match (c.actor, c.op, c.key) {
+        (0, "swap", "name/t") => Fate::Kill,
+        _ => Fate::Go,
+    });
+    sim.run(vec![
+        Box::new(|h: Arc<Host>| {
+            let s = store(&h);
+            let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+            let root = w.put(&blob(3)).unwrap();
+            w.publish("t", root, 0, b"").unwrap_err();
+        }),
+        Box::new(|h| {
+            let s = store(&h);
+            s.clock.sleep(S);
+            let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+            assert!(s.tag("t").is_ok());
+            w.close().unwrap();
+        }),
+    ]);
+    good(&sim, "t", &blob(3));
+}

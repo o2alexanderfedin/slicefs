@@ -2389,6 +2389,7 @@ dependencies = [
  "aws-smithy-http-client",
  "rcgen",
  "rustls",
+ "rustls-native-certs",
  "storage",
  "storage-engine",
  "tempfile",

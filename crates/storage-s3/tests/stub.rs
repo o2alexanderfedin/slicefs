@@ -159,7 +159,18 @@ fn wrong_settings() {
     }
     let mut c = good.clone();
     c.ca_file = Some("Cargo.toml/x".into());
-    fails(S3Store::connect(c), ErrorKind::Io);
+    fails(S3Store::connect(c.clone()), ErrorKind::Io);
+    // A file with no certificate, and one with a wrong one.
+    for text in [
+        "",
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca");
+        std::fs::write(&ca, text).unwrap();
+        c.ca_file = Some(ca);
+        fails(S3Store::connect(c.clone()), ErrorKind::Unsupported);
+    }
     let mut c = good.clone();
     c.prefix = "a/b.c/d-e".into();
     S3Store::connect(c).unwrap();
