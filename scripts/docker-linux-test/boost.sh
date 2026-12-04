@@ -179,7 +179,7 @@ done
 stats
 step "rm-all" $T rm -rf $R/mnt/trees $R/mnt/boost_*.tar
 step "empty-after-rm" 30 bash -c "[ \$(ls -A $R/mnt | grep -v -e '^s.txt\$' | wc -l) -eq 0 ]"
-# The GC steps (gc-mounted, gc-offline-check, gc-freed) are off: object
-# collection is off until the store engine collector is on (phase 41).
+# The GC steps are off: object collection is off until the store engine
+# collector is on (phase 41).
 unmount_fs
 finish
