@@ -757,3 +757,32 @@ fn a_silent_store() {
         }
     }
 }
+
+/// A writer opens and writes a pack while a collection sleeps at each of its
+/// calls in turn. It publishes much later (A6).
+#[test]
+fn a_writer_that_comes_inside_a_collection() {
+    for stall in 0..60 {
+        let sim = Sim::new(1, move |c, _| match c.actor {
+            1 if c.number == stall => Fate::Stall(20 * S),
+            _ => Fate::Go,
+        });
+        dead_objects(&sim, 8);
+        sim.run(vec![
+            Box::new(|h: Arc<Host>| {
+                let s = store(&h);
+                s.clock.sleep(5 * S);
+                let w = Writer::open(&s).unwrap();
+                let root = w.put(&blob(700)).unwrap();
+                w.flush().unwrap();
+                sleep_and_renew(&s, &w, 120).unwrap();
+                w.publish("t", root, 0, b"").unwrap();
+                w.close().unwrap();
+            }),
+            Box::new(|h| {
+                collect(&store(&h), &TestRefs, &options()).unwrap();
+            }),
+        ]);
+        good(&sim, "t", &blob(700));
+    }
+}
