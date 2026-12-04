@@ -1,0 +1,39 @@
+name: Storage S3
+
+# The S3 backend (crates/storage-s3) on real S3 servers in Docker (S3-02).
+# ci.yml runs its other tests, which need no server. No job has a secret: the
+# keys of the servers are test keys of a local container.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  emulator:
+    name: S3 backend (${{ matrix.server }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [versitygw, rustfs]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore the build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: storage-s3-${{ hashFiles('Cargo.lock') }}
+          restore-keys: storage-s3-
+
+      - name: Tests on the server
+        run: scripts/storage-s3/emulator.sh test ${{ matrix.server }}
