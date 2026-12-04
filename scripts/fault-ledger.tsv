@@ -1,0 +1,52 @@
+# Fault-switch ledger of INT-03 (phase 41, plan 41-02).
+#
+# One row per MemIo fault switch of the Phase 37 inventory (22 rows). Each row
+# says what happens to the switch: direct (same behavior, new backend),
+# re-targeted (the behavior moves to the shared traits or to the journal) or
+# retired (the feature is deleted; the owner agreed on 2026-12-04).
+#
+# Columns, separated by one tab. A cell with no value holds "-".
+#   row            the number of the row, 1 to 22
+#   switch         the name of the switch in MemIo
+#   class          direct, re-targeted or retired
+#   home           the method of MemShared (or MemStore) that now has it
+#   backend_tests  <file>::<fn> items, separated by commas; every one must be a
+#                  fn in that file. These test the MemShared switch itself and
+#                  assert fired(switch) > 0.
+#   product_tests  <file>::<fn> items, or pending:<plan> while a plan has not
+#                  yet ported the product test (41-28 ports them; 41-08 adds
+#                  the journal test of row 7). scripts/fault-ledger.sh --strict
+#                  fails while any row is pending.
+#   note           free text
+#
+# Model rules of MemShared (they replace the three rules of MemIo):
+#   1. A failed journal sync makes no record durable (MemStore Sync::Lost;
+#      unchanged).
+#   2. A pack is durable when SharedPacks::write returns Ok. A pack whose write
+#      failed may be absent, but it is never partial. (It replaces "a new file
+#      is durable in its directory only after sync_dir".)
+#   3. The remove of a pack is durable when remove returns Ok (unchanged in
+#      effect).
+row	switch	class	home	backend_tests	product_tests	note
+1	set_space_left	direct	MemShared::set_space_left	crates/storage/tests/mem_shared.rs::space_left_fails_a_pack_write_and_writes_nothing	pending:41-28	-
+2	set_fail_reads	direct	MemShared::fail_reads	crates/storage/tests/mem_shared.rs::fail_reads_fails_every_pack_read	pending:41-28	-
+3	fail_reads_after	direct	MemShared::fail_reads_after	crates/storage/tests/mem_shared.rs::fail_reads_after_lets_n_reads_pass_then_fails_until_cleared	pending:41-28	-
+4	clear_fail_reads_after	direct	MemShared::clear_fail_reads_after	crates/storage/tests/mem_shared.rs::fail_reads_after_lets_n_reads_pass_then_fails_until_cleared	pending:41-28	tested with row 3
+5	fail_read_once_after	direct	MemShared::fail_read_once_after	crates/storage/tests/mem_shared.rs::fail_read_once_after_fails_one_read_then_reads_work	pending:41-28	-
+6	take_fail_read_once_after	direct	MemShared::take_fail_read_once_after	crates/storage/tests/mem_shared.rs::fail_read_once_after_fails_one_read_then_reads_work	pending:41-28	tested with row 5
+7	set_fail_syncs	re-targeted	MemShared::fail_writes + MemStore Op::JournalSync	crates/storage/tests/mem_shared.rs::fail_writes_makes_no_pack_appear	pending:41-08,pending:41-28	pack half: a failed pack write; journal half: a failed journal sync (41-08)
+8	fail_next_syncs	re-targeted	MemShared::fail_next_writes + MemStore Op::JournalSync	crates/storage/tests/mem_shared.rs::fail_next_writes_fails_the_next_n_writes	pending:41-28	-
+9	fail_sync_after	re-targeted	MemShared::fail_write_after + MemStore Op::JournalSync	crates/storage/tests/mem_shared.rs::fail_write_after_skips_then_fails	pending:41-28	-
+10	fail_next_write_durable	re-targeted	MemShared::fail_next_writes (Pack) + MemShared::fail_next_swaps (branch commit)	crates/storage/tests/mem_shared.rs::fail_next_writes_fails_the_next_n_writes,crates/storage/tests/mem_shared.rs::fail_next_swaps_keeps_the_old_value	pending:41-28	Idx, Run, Manifest, Trust files leave the store
+11	fail_write_durable_after	re-targeted	MemShared::fail_write_after (Pack) + MemShared::fail_swap_after (branch commit)	crates/storage/tests/mem_shared.rs::fail_write_after_skips_then_fails,crates/storage/tests/mem_shared.rs::fail_swap_after_skips_then_fails	pending:41-28	Idx, Run, Manifest, Trust files leave the store
+12	hold_syncs	re-targeted	MemShared::hold_writes	crates/storage/tests/mem_shared.rs::hold_writes_parks_pack_writes_until_released	pending:41-28	-
+13	hold_creates	re-targeted	MemShared::hold_writes	crates/storage/tests/mem_shared.rs::hold_writes_parks_pack_writes_until_released	pending:41-28	merged into row 12
+14	hold_durable	re-targeted	MemShared::hold_swaps	crates/storage/tests/mem_shared.rs::hold_swaps_parks_swaps_until_released	pending:41-28	-
+15	hold_opens	re-targeted	MemShared::hold_reads	crates/storage/tests/mem_shared.rs::hold_reads_parks_pack_reads_until_released	pending:41-28	-
+16	hold_pack_reads	re-targeted	MemShared::hold_reads	crates/storage/tests/mem_shared.rs::hold_reads_parks_pack_reads_until_released	pending:41-28	-
+17	hold_pack_writes	re-targeted	MemShared::hold_writes	crates/storage/tests/mem_shared.rs::hold_writes_parks_pack_writes_until_released	pending:41-28	merged into row 12 (a pack is one write)
+18	set_fail_removes	direct	MemShared::fail_removes	crates/storage/tests/mem_shared.rs::fail_removes_keeps_every_pack	pending:41-28	-
+19	set_fail_punch	retired	-	-	-	retired with punch (owner, 2026-12-04)
+20	set_no_punch	retired	-	-	-	retired with punch (owner, 2026-12-04)
+21	crash	direct	MemShared::crash + MemStore::crash	crates/storage/tests/mem_shared.rs::crash_drops_writes_in_flight_and_keeps_written_packs	pending:41-28	journal half: MemStore::crash(torn), plan 41-08
+22	flip	direct	MemShared::damage	crates/storage/tests/mem_shared.rs::damage_changes_one_byte_and_counts,crates/storage-engine/tests/mem_shared.rs::damaged_pack_reads_as_corrupt_never_wrong_data	pending:41-28	Idx, Run, Manifest, Trust files leave the store
