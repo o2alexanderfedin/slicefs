@@ -9,17 +9,17 @@
 //! - Then the Writer writes each record that no head covers once more, and an
 //!   `End` frame. So a record that a failed sync lost is saved by the next
 //!   sync. Without the `End` the copies do not count.
+//!   The `End` has their number: when a failed sync of another session lost one
+//!   of them, the copies do not count either.
 //! - The head has one covered position for each log. A position of one log
 //!   says nothing about another log.
-//! - After the `End` the frames before the `Start` go.
-//! - A failed sync loses frames of each session of this host, and only its
-//!   caller sees the error. So it adds a `LOST` frame. Each sync looks for one
-//!   after it gave Ok. A session that finds one cannot go on.
+//! - After the `End` the frames before the `Start` go, when its sync is sure.
 //! - One durable frame always stays, so the log keeps its name.
 
-use crate::lower::{Journal, Roots, other_sync, unchanged};
+use crate::lower::{Journal, Roots};
 use crate::pack::{corrupt, short_hash, u32_at, u64_at};
 use crate::root::{self, Cover, HeadValue, err};
+use crate::syncs::Sure;
 use lab_facade::{Epoch, ErrorKind, Lsn, Result, StoreError};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,7 +41,6 @@ const RECORD: u8 = 0;
 const START: u8 = 1;
 const COPY: u8 = 2;
 const END: u8 = 3;
-const LOST: u8 = 4;
 
 struct Frame<'a> {
     kind: u8,
@@ -154,10 +153,17 @@ struct Plan {
 
 fn plan(j: &dyn Journal, c: &Cover, to: u64, walk: &mut Walk) -> Result<Plan> {
     let mut p = Plan::default();
+    let mut copies = 0u64;
     frames(j, c, to, walk, &mut |l, f| {
         match (f.kind, p.starts.last()) {
-            (START, _) => p.starts.push((f.epoch, l)),
-            (END, Some((e, start))) if *e == f.epoch => p.done = Some((*e, *start, l)),
+            (START, _) => {
+                p.starts.push((f.epoch, l));
+                copies = 0;
+            }
+            (COPY, Some((e, _))) if *e == f.epoch => copies += 1,
+            (END, Some((e, start))) if *e == f.epoch && f.rec == copies.to_le_bytes() => {
+                p.done = Some((*e, *start, l));
+            }
             _ => {}
         }
         Ok(())
@@ -242,27 +248,6 @@ pub fn replay(
     err(ErrorKind::Transient, "replay")
 }
 
-/// Syncs the log. A failed sync leaves a `LOST` frame, and one at `from` or
-/// later gives an error.
-fn sync(j: &dyn Journal, log: u64, epoch: u64, from: u64) -> Result<()> {
-    if let Err(e) = j.sync() {
-        if !unchanged(e.kind) {
-            // This session is broken in any case.
-            let _ = j.append(&framed(LOST, log, epoch, &[]));
-        }
-        return Err(e);
-    }
-    let mut lost = false;
-    j.read(Lsn(from), &mut |_, f| {
-        lost = parse(f)?.is_some_and(|f| f.kind == LOST);
-        Ok(!lost)
-    })?;
-    match lost {
-        true => Err(other_sync()),
-        false => Ok(()),
-    }
-}
-
 /// An append that runs: 0, then the position and 1, or `GONE`.
 type Running = Arc<AtomicU64>;
 const GONE: u64 = u64::MAX;
@@ -274,8 +259,6 @@ struct State {
     durable: u64,
     running: BTreeMap<u64, Running>,
     next: u64,
-    /// There is a `LOST` frame below `end`.
-    lost: bool,
 }
 
 /// The log of a Writer.
@@ -317,15 +300,15 @@ impl Log {
         };
         let p = plan(j, &c, start, &mut Walk::default())?;
         let mut last = start;
-        let mut copied = false;
+        let mut copies = 0u64;
         records(j, &c, &p, start, &mut Walk::default(), &mut |_, rec| {
-            copied = true;
+            copies += 1;
             j.append(&framed(COPY, id, epoch, rec)).map(drop)
         })?;
-        if copied {
-            last = j.append(&framed(END, id, epoch, &[]))?.0;
+        if copies > 0 {
+            last = j.append(&framed(END, id, epoch, &copies.to_le_bytes()))?.0;
         }
-        sync(j, id, epoch, start)?;
+        let sure = j.sync()? == Sure::Yes;
         // The frames before the start have no use now. When a newer Writer
         // took the log over before the end, it needs them.
         let mut passed = false;
@@ -337,7 +320,9 @@ impl Log {
         if passed {
             return err(ErrorKind::CasConflict, "open");
         }
-        j.drop_before(Lsn(start))?;
+        if sure {
+            j.drop_before(Lsn(start))?;
+        }
         let mut starts = c.starts;
         starts.extend(p.starts);
         starts.push((epoch, start));
@@ -352,10 +337,10 @@ impl Log {
             starts,
             state: Mutex::new(State {
                 end: last + 1,
-                durable: last,
+                // The frames before the start stay until a sync is sure.
+                durable: if sure { last } else { 0 },
                 running: BTreeMap::new(),
                 next: 0,
-                lost: false,
             }),
             placed: Condvar::new(),
         })
@@ -398,19 +383,11 @@ impl Log {
 
     /// After Ok each record before is durable.
     pub fn sync(&self) -> Result<()> {
-        let end = {
-            let st = self.state.lock().unwrap();
-            if st.lost {
-                return Err(other_sync());
-            }
-            st.end
-        };
-        sync(&*self.journal, self.id, self.epoch, end)?;
-        let mut st = self.state.lock().unwrap();
-        if st.lost {
-            return Err(other_sync());
+        let end = self.state.lock().unwrap().end;
+        if self.journal.sync()? == Sure::Yes {
+            let mut st = self.state.lock().unwrap();
+            st.durable = st.durable.max(end.saturating_sub(1));
         }
-        st.durable = st.durable.max(end.saturating_sub(1));
         Ok(())
     }
 
@@ -428,9 +405,6 @@ impl Log {
                 gap |= l.0 != next;
                 next = l.0 + 1;
                 if let Some(f) = parse(f)? {
-                    if f.kind == LOST {
-                        self.state.lock().unwrap().lost = true;
-                    }
                     late |= f.kind == START && f.log == self.id && f.epoch > self.epoch;
                 }
                 Ok(true)
@@ -513,7 +487,8 @@ mod tests {
             seed: 1,
         };
         let world: Arc<dyn World> = lab_world::FaultWorld::new(spec, None, None);
-        let low = Arc::new(crate::lower::Spaces::new(&world).unwrap());
+        let low =
+            Arc::new(crate::lower::Spaces::new(&world, lab_facade::OpenMode::Writer).unwrap());
         let open = || {
             let head = root::take_epoch(&*low).unwrap();
             let log = Log::open(low.clone(), low.clone(), &head).unwrap();
@@ -563,6 +538,43 @@ mod tests {
         assert!(left(&head).is_empty());
     }
 
+    /// A failed sync of another session can lose a copy and not the `End`.
+    /// Then the records before the takeover count.
+    #[test]
+    fn an_end_with_a_lost_copy_does_not_count() {
+        use lab_facade::{CrashModel, World, WorldSpec};
+        let spec = WorldSpec {
+            model: CrashModel::AckDurable,
+            payload_on_disk: false,
+            seed: 1,
+        };
+        let world: Arc<dyn World> = lab_world::FaultWorld::new(spec, None, None);
+        let low =
+            Arc::new(crate::lower::Spaces::new(&world, lab_facade::OpenMode::Writer).unwrap());
+        let head = root::take_epoch(&*low).unwrap();
+        let log = Log::open(low.clone(), low.clone(), &head).unwrap();
+        log.append(b"first").unwrap();
+        log.append(b"second").unwrap();
+        let next = root::take_epoch(&*low).unwrap();
+        let add = |kind, rec: &[u8]| low.append(&framed(kind, log.id, next.epoch, rec)).unwrap();
+        let left = || {
+            let mut out = Vec::new();
+            replay(&*low, &|| Ok(next.clone()), &mut |_, r| {
+                out.push(r.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            out
+        };
+        add(START, &[]);
+        add(COPY, b"second");
+        add(END, &2u64.to_le_bytes());
+        assert_eq!(left(), [&b"first"[..], b"second"]);
+        add(COPY, b"more");
+        add(END, &2u64.to_le_bytes());
+        assert_eq!(left(), [&b"second"[..], b"more"]);
+    }
+
     /// An opener that comes late to the log drops no frame that the newer
     /// Writer needs.
     #[test]
@@ -574,7 +586,8 @@ mod tests {
             seed: 1,
         };
         let world: Arc<dyn World> = lab_world::FaultWorld::new(spec, None, None);
-        let low = Arc::new(crate::lower::Spaces::new(&world).unwrap());
+        let low =
+            Arc::new(crate::lower::Spaces::new(&world, lab_facade::OpenMode::Writer).unwrap());
         let epoch = || root::take_epoch(&*low).unwrap();
         let open = |head: &HeadValue| Log::open(low.clone(), low.clone(), head);
         open(&epoch()).unwrap().append(b"old").unwrap();
@@ -604,7 +617,8 @@ mod tests {
             seed: 1,
         };
         let world: Arc<dyn World> = lab_world::FaultWorld::new(spec, None, None);
-        let low = Arc::new(crate::lower::Spaces::new(&world).unwrap());
+        let low =
+            Arc::new(crate::lower::Spaces::new(&world, lab_facade::OpenMode::Writer).unwrap());
         let head = root::take_epoch(&*low).unwrap();
         let log = Log::open(low.clone(), low.clone(), &head).unwrap();
         // So the next append looks at a frame.

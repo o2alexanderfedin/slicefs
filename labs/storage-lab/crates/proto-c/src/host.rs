@@ -24,6 +24,7 @@ use crate::offload::Offload;
 use crate::pack::{self, ENTRY, Loc, OpenPack, SealedPack, check, compress, corrupt};
 use crate::pins::{self, Layers};
 use crate::root::{self, Doomed, HeadValue, Ranges, err};
+use crate::syncs::Sure;
 use fastcdc::v2020;
 use lab_facade::{
     ChunkParams, ChunkRef, Epoch, ErrorKind, Exec, GcReport, ObjId, Op, Page, Result, StoreError,
@@ -626,7 +627,8 @@ impl HostEngine {
         r
     }
 
-    /// After Ok each pack that was written before is durable.
+    /// After Ok each pack that was written before is durable. In an open it
+    /// can be not sure: then no pack counts as proven.
     pub fn blob_barrier(&self) -> Result<()> {
         let _turn = self.blob_turn.lock().unwrap();
         self.alive()?;
@@ -635,17 +637,17 @@ impl HostEngine {
         let r = self.synced(self.packs.barrier());
         let mut st = self.state();
         match &r {
-            Ok(()) => done.into_iter().for_each(|n| st.proven.add(n)),
-            Err(_) => st.written.extend(done),
+            Ok(Sure::Yes) => done.into_iter().for_each(|n| st.proven.add(n)),
+            _ => st.written.extend(done),
         }
-        r
+        r.map(drop)
     }
 
     /// After Ok each swap before is durable.
     pub fn root_barrier(&self) -> Result<()> {
         let _turn = self.root_turn.lock().unwrap();
         self.alive()?;
-        self.synced(self.roots.barrier())
+        self.synced(self.roots.barrier()).map(drop)
     }
 
     /// After Ok each log record before is durable.

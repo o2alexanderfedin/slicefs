@@ -15,7 +15,7 @@ conformance suite.
 | R7: live ids come in ascending batches | Met | `gc_feed`. The sweep is a merge of sorted ids with sorted index runs. Property `gc_pin`. |
 | R8: binary keys, no trust in lists | Met, with a limit | `PackId` is two numbers; only `lower.rs` makes a name of it. `gc_begin` takes in the packs that an open did not see. A GC removes only packs that the index knew at `gc_begin`. Property `sweep_tolerance`, test `a_pack_that_the_list_of_an_open_left_out_comes_back`. Limit: between the open and the next `gc_begin` such objects give "does not exist". |
 | R9: host path for each operation, results can be checked | Met | Properties `offload_equivalence` and `offload_refusal`. The host checks each id that the device calls dead, each found id, each bad object, all bytes of a get, and a sample of the rest. `Auto` is the host. `Compact` is not offered. |
-| R10: limits from `info()` | Met | All sizes are in `Tuning`. The open also applies the limits of the lower layer: the most bytes of a write, the least bytes of a part, and the most parts. Test `sizes_are_not_in_the_store`; the whole suite also runs with very small sizes (`tests/small.rs`). |
+| R10: limits from `info()` | Met | All sizes are in `Tuning`. The open also applies the limits of the lower layer: the most bytes of a write, the least bytes of a part, and the most parts. Test `sizes_are_not_in_the_store`; the whole suite also runs with very small sizes (`tests/suite.rs`). |
 
 ## Owner decisions
 
@@ -34,7 +34,7 @@ conformance suite.
 | packs | blob space | yes |
 | head, epoch, covered position of each log, proven packs | ref `head` | yes |
 | packs that a GC removes, proven packs | ref `doomed` | yes |
-| note of a failed sync of blobs or refs | ref `lost` | no, a new session looks only for a change |
+| marks of the syncs of each session | marks of the host (`World::marks`) | a killed process: yes. A power loss: no |
 | write log | log space, this host only | yes |
 | index runs (`run-*`) | local space or temporary files | no, made again at each open |
 | live set of a GC (`live-*`) | local space or temporary files | no, the GC ends with the process |
