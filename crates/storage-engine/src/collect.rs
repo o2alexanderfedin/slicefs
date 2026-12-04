@@ -193,18 +193,21 @@ struct Collector<'a> {
     out: Collected,
 }
 
-/// The commits that must stay.
-#[derive(Default)]
-struct Roots {
-    /// Tags, heads, and tags that are being published. All of it is there.
-    sure: Vec<Commit>,
-    /// Holds. One that is not checked by its owner yet can be gone.
-    held: Vec<Commit>,
+/// The roots of a walk, in sort files: those that must read, and holds.
+struct Seeds {
+    sure: (Sorter<ID>, Sorter<NODE>),
+    held: (Sorter<ID>, Sorter<NODE>),
 }
 
-impl Roots {
-    fn packs(&self) -> impl Iterator<Item = &PackName> {
-        self.sure.iter().chain(&self.held).flat_map(|c| &c.packs)
+impl Seeds {
+    fn add(&mut self, c: &Commit, sure: bool) -> Result<()> {
+        let (ids, nodes) = match sure {
+            true => &mut self.sure,
+            false => &mut self.held,
+        };
+        ids.push(c.root.0)?;
+        nodes.push(node(&c.root, c.kind))?;
+        Ok(())
     }
 }
 
@@ -228,13 +231,30 @@ impl Collector<'_> {
             ids: Vec::new(),
             nodes: Vec::new(),
         };
-        let roots = self.roots(None)?;
-        let mut named = damaged_in(&packs, &roots);
-        self.late_packs(&mut packs, &mut places, &roots)?;
-        self.mark(&mut live, &roots.sure, &packs, &index, true)?;
+        let known: HashSet<PackName> = packs.iter().map(|p| p.name).collect();
+        let damaged: HashSet<PackName> = packs
+            .iter()
+            .filter(|p| p.look == Look::Damaged)
+            .map(|p| p.name)
+            .collect();
+        // The damaged packs that live commits name. Nobody knows what is in
+        // them, so there can be no record of where it is now.
+        let mut named = HashSet::new();
+        let mut late = BTreeSet::new();
+        let mut seeds = self.seeds()?;
+        self.roots(None, &mut seeds, &mut |p| {
+            if damaged.contains(p) {
+                named.insert(*p);
+            }
+            if !known.contains(p) {
+                late.insert(*p);
+            }
+        })?;
+        self.late_packs(&mut packs, &mut places, late)?;
+        self.mark(&mut live, seeds.sure, &packs, &index, true)?;
         let mut sorted = places.finish()?;
         let (_, missing) = self.count(&packs, &sorted, &live)?;
-        self.mark(&mut live, &roots.held, &packs, &index, false)?;
+        self.mark(&mut live, seeds.held, &packs, &index, false)?;
         // Step 5.
         let (bytes, _) = self.count(&packs, &sorted, &live)?;
         self.out.missing = missing;
@@ -276,11 +296,15 @@ impl Collector<'_> {
         }
         // Step 8.
         let mut saved = BTreeSet::new();
-        let roots = self.roots(Some(&mut saved))?;
-        named.extend(damaged_in(&packs, &roots));
+        let mut seeds = self.seeds()?;
+        self.roots(Some(&mut saved), &mut seeds, &mut |p| {
+            if damaged.contains(p) {
+                named.insert(*p);
+            }
+        })?;
         saved.extend(named);
-        self.mark(&mut live, &roots.sure, &packs, &index, true)?;
-        self.mark(&mut live, &roots.held, &packs, &index, false)?;
+        self.mark(&mut live, seeds.sure, &packs, &index, true)?;
+        self.mark(&mut live, seeds.held, &packs, &index, false)?;
         // Step 9.
         let (doomed, moved) = self.decide(&packs, &condemned, &saved, &sorted, &live)?;
         for (name, to) in moved {
@@ -515,49 +539,81 @@ impl Collector<'_> {
         }
     }
 
+    fn seeds(&self) -> Result<Seeds> {
+        Ok(Seeds {
+            sure: (self.sorter("live")?, self.sorter("nodes")?),
+            held: (self.sorter("live")?, self.sorter("nodes")?),
+        })
+    }
+
     /// The commits that must stay: first those of leases, then the tags and
     /// the branches, then those of leases again. The saved packs come first.
-    fn roots(&mut self, saved: Option<&mut BTreeSet<PackName>>) -> Result<Roots> {
-        let mut out = Roots::default();
-        let of_leases = |all: &[Found], out: &mut Roots| {
-            for f in all {
-                out.sure
-                    .extend(f.lease.committing.iter().map(|(_, c)| c.clone()));
-                out.held.extend(f.lease.holds.iter().cloned());
-            }
+    /// The roots go to sort files and each pack that a commit names to
+    /// `on_pack`, so no commit stays in RAM. Names come one page at a time.
+    fn roots(
+        &mut self,
+        saved: Option<&mut BTreeSet<PackName>>,
+        seeds: &mut Seeds,
+        on_pack: &mut dyn FnMut(&PackName),
+    ) -> Result<()> {
+        let mut add = |c: &Commit, sure: bool, seeds: &mut Seeds| -> Result<()> {
+            c.packs.iter().for_each(&mut *on_pack);
+            seeds.add(c, sure)
         };
+        type Add<'a> = dyn FnMut(&Commit, bool, &mut Seeds) -> Result<()> + 'a;
+        fn of_leases(all: &[Found], seeds: &mut Seeds, add: &mut Add<'_>) -> Result<()> {
+            for f in all {
+                for (_, c) in &f.lease.committing {
+                    add(c, true, seeds)?;
+                }
+                for c in &f.lease.holds {
+                    add(c, false, seeds)?;
+                }
+            }
+            Ok(())
+        }
         let leases = self.leases()?;
         if let Some(saved) = saved {
             for f in &leases {
                 saved.extend(f.lease.saved.iter().copied());
             }
         }
-        of_leases(&leases, &mut out);
+        of_leases(&leases, seeds, &mut add)?;
         drop(leases);
+        let page = self.store.t.page.max(1);
         for space in [Space::Name, Space::Branch] {
-            let mut keys = Vec::new();
-            self.store.keys(space, "", &mut |key, len| {
-                if len > TOMBSTONE {
-                    keys.push(key);
+            let mut after: Option<String> = None;
+            loop {
+                let list = || self.store.values.list(space, "", after.as_deref(), page);
+                let keys = self.store.again(list)?;
+                let end = keys.len() < page;
+                after = keys.last().map(|k| k.0.clone());
+                for (key, len) in keys {
+                    // A deleted one has the length of a tombstone.
+                    if len <= TOMBSTONE {
+                        continue;
+                    }
+                    let c = match space {
+                        Space::Name => match self.store.get_tag(&key)? {
+                            Some((Tag::Live(c), _)) => Some(c),
+                            _ => None,
+                        },
+                        _ => match self.store.get_branch(&key)? {
+                            Some((Some(b), _)) => b.head,
+                            _ => None,
+                        },
+                    };
+                    if let Some(c) = c {
+                        add(&c, true, seeds)?;
+                    }
                 }
-                Ok(())
-            })?;
-            for key in keys {
-                out.sure.extend(match space {
-                    Space::Name => match self.store.get_tag(&key)? {
-                        Some((Tag::Live(c), _)) => Some(c),
-                        _ => None,
-                    },
-                    _ => match self.store.get_branch(&key)? {
-                        Some((Some(b), _)) => b.head,
-                        _ => None,
-                    },
-                });
                 self.beat()?;
+                if end {
+                    break;
+                }
             }
         }
-        of_leases(&self.leases()?, &mut out);
-        Ok(out)
+        of_leases(&self.leases()?, seeds, &mut add)
     }
 
     /// Step 3: the packs, the places of all objects, and an index of them.
@@ -630,11 +686,9 @@ impl Collector<'_> {
         &mut self,
         packs: &mut Vec<Pack>,
         places: &mut Sorter<PLACE>,
-        roots: &Roots,
+        late: BTreeSet<PackName>,
     ) -> Result<()> {
-        let known: HashSet<PackName> = packs.iter().map(|p| p.name).collect();
-        let named: BTreeSet<PackName> = roots.packs().copied().collect();
-        let late: Vec<PackName> = named.into_iter().filter(|p| !known.contains(p)).collect();
+        let late: Vec<PackName> = late.into_iter().collect();
         for part in late.chunks(64) {
             self.store.tables(part, &mut |name, table| {
                 // One that is gone was moved.
@@ -658,23 +712,18 @@ impl Collector<'_> {
     fn mark(
         &mut self,
         live: &mut Live,
-        roots: &[Commit],
+        seeds: (Sorter<ID>, Sorter<NODE>),
         packs: &[Pack],
         index: &Index,
         strict: bool,
     ) -> Result<()> {
-        let mut ids = self.sorter::<ID>("live")?;
-        let mut found = self.sorter::<NODE>("nodes")?;
+        let (mut ids, mut found) = seeds;
         let mut reader = Nodes {
             store: self.store,
             packs: packs.iter().map(|p| p.name).collect(),
             index,
             late: None,
         };
-        for c in roots {
-            ids.push(c.root.0)?;
-            found.push(node(&c.root, c.kind))?;
-        }
         loop {
             // The nodes that were not read before.
             let next = found.finish()?;
@@ -951,8 +1000,12 @@ impl Collector<'_> {
         })?;
         let mut need: BTreeSet<PackName> = BTreeSet::new();
         let mut todo: Vec<PackName> = Vec::new();
-        let roots = self.roots(None)?;
-        todo.extend(roots.packs().filter(|p| moved.contains_key(p)));
+        let mut seeds = self.seeds()?;
+        self.roots(None, &mut seeds, &mut |p| {
+            if moved.contains_key(p) {
+                todo.push(*p);
+            }
+        })?;
         while let Some(p) = todo.pop() {
             if need.insert(p) {
                 todo.extend(moved[&p].iter().filter(|t| moved.contains_key(t)));
@@ -968,18 +1021,6 @@ impl Collector<'_> {
         }
         Ok(())
     }
-}
-
-/// The damaged packs that live commits name. Nobody knows what is in them, so
-/// there can be no record of where it is now.
-fn damaged_in(packs: &[Pack], roots: &Roots) -> HashSet<PackName> {
-    let damaged = packs.iter().filter(|p| p.look == Look::Damaged);
-    let damaged: HashSet<PackName> = damaged.map(|p| p.name).collect();
-    roots
-        .packs()
-        .filter(|p| damaged.contains(p))
-        .copied()
-        .collect()
 }
 
 /// Reads nodes for the walk.

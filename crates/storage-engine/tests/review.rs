@@ -240,3 +240,24 @@ fn a_tag_that_one_list_leaves_out() {
         assert_eq!(got.unwrap(), blob(3));
     }
 }
+
+/// Finding 4. Many tags, read two at a time: each one stays, and the dead data
+/// goes.
+#[test]
+fn many_tags_page_by_page() {
+    let sim = Sim::new(1, |_, _| Fate::Go);
+    dead_objects(&sim, 8);
+    let s = store(&sim.outside());
+    let w = Writer::open(&s).unwrap();
+    for n in 0..300 {
+        let root = w.put(&blob(2000 + n)).unwrap();
+        w.publish(&format!("t{n}"), root, 0, b"").unwrap();
+    }
+    w.close().unwrap();
+    for _ in 0..2 {
+        collect(&s, &TestRefs, &options()).unwrap();
+    }
+    assert!(check_end(&sim, &Shared::default()).is_empty());
+    let r = Reader::open_tag(&s, "t299", false).unwrap();
+    assert_eq!(r.get(&r.commit().root).unwrap(), blob(2299));
+}
