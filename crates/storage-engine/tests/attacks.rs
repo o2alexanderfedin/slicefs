@@ -649,3 +649,110 @@ fn a_hold_that_comes_too_late() {
         assert!(check_end(&sim, &Shared::default()).is_empty());
     }
 }
+
+/// A pack is written, and its data is published much later. Many rounds come in
+/// between. The same with a branch, where an older commit raised the floor.
+#[test]
+fn unpublished_packs_of_a_live_writer_stay() {
+    for branch in [false, true] {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        dead_objects(&sim, 8);
+        sim.run(vec![
+            Box::new(move |h: Arc<Host>| {
+                let s = store(&h);
+                let w = match branch {
+                    true => Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap(),
+                    false => Writer::open(&s).unwrap(),
+                };
+                for n in 0..3u64 {
+                    let root = w.put(&blob(500 + n)).unwrap();
+                    w.flush().unwrap();
+                    sleep_and_renew(&s, &w, 60).unwrap();
+                    match branch {
+                        true => drop(w.commit(root, 0, b"").unwrap()),
+                        false => drop(w.publish(&format!("t{n}"), root, 0, b"").unwrap()),
+                    }
+                    sleep_and_renew(&s, &w, 10).unwrap();
+                    if branch {
+                        let r = Reader::open_branch(&s, "b", false).unwrap();
+                        assert_eq!(r.get(&root).unwrap(), blob(500 + n));
+                    }
+                }
+                w.close().unwrap();
+            }),
+            Box::new(|h| {
+                let s = store(&h);
+                for _ in 0..30 {
+                    s.clock.sleep(3 * S);
+                    collect(&s, &TestRefs, &options()).unwrap();
+                }
+            }),
+        ]);
+        let wrong = check_end(&sim, &Shared::default());
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}
+
+/// The store does what a writer asks, but it does not answer for a while. The
+/// writer then reads what happened, and goes on.
+#[test]
+fn a_silent_store() {
+    for key in ["branch/b", "lease/"] {
+        for skip in 0..12 {
+            let mut seen = 0;
+            let sim = Sim::new(1, move |c, _| {
+                if c.actor == 0 && c.key.starts_with(key) {
+                    seen += 1;
+                    if seen > skip && seen <= skip + 60 {
+                        return match c.change {
+                            true => Fate::Lost,
+                            false => Fate::Transient,
+                        };
+                    }
+                }
+                Fate::Go
+            });
+            let log = Shared::default();
+            let l = log.clone();
+            sim.run(vec![Box::new(move |h: Arc<Host>| {
+                let s = store(&h);
+                let opened = match key {
+                    "branch/b" => Writer::open_branch(&s, "b", &mut |_, _| Ok(())),
+                    _ => Writer::open(&s),
+                };
+                let Ok(w) = opened else { return };
+                for n in 0..5u8 {
+                    let root = w.put(&[n]).unwrap();
+                    let name = format!("t{n}");
+                    let mut done = false;
+                    for _ in 0..20 {
+                        let r = match key {
+                            "branch/b" => w.commit(root, 0, b""),
+                            _ => w.publish(&name, root, 0, b""),
+                        };
+                        match r {
+                            Ok(c) => {
+                                let mut l = l.lock().unwrap();
+                                match key {
+                                    "branch/b" => l.commits.insert(("b".into(), c.number), c.mark),
+                                    _ => l.tags.insert(name.clone(), c.mark),
+                                };
+                                done = true;
+                                break;
+                            }
+                            Err(Error::Unfinished(_) | Error::Store(_)) => {}
+                            Err(e) => panic!("{key} {skip}: {e}"),
+                        }
+                    }
+                    assert!(done, "{key} {skip}");
+                }
+                while let Err(e) = w.renew() {
+                    assert!(matches!(e, Error::Store(_)), "{key} {skip}: {e}");
+                }
+                w.close().unwrap();
+            })]);
+            let wrong = check_end(&sim, &log);
+            assert!(wrong.is_empty(), "{key} {skip}: {wrong:#?}");
+        }
+    }
+}
