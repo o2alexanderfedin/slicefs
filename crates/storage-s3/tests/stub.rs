@@ -64,7 +64,7 @@ fn conformance() {
 fn shared_conformance() {
     let stub = Stub::start();
     let cfg = config(&stub.url, "a", "b");
-    c::shared(&|| shared(&cfg));
+    c::shared(&|| shared(&cfg), true);
 }
 
 /// A pack name is sent one time, whatever the answer is.

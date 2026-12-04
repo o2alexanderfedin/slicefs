@@ -563,6 +563,10 @@ impl Collector<'_> {
                         Ok(()) => self.out.tombstones += 1,
                         // It was made again.
                         Err(e) if e.kind == ErrorKind::CasConflict => {}
+                        // The server cannot remove it safely, so it stays.
+                        Err(e) if e.kind == ErrorKind::Unsupported => {
+                            kept.push(t);
+                        }
                         Err(e) => return Err(e.into()),
                     }
                     continue;

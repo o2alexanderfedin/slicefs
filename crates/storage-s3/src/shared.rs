@@ -169,6 +169,7 @@ impl Values for S3Store {
         let tag = String::from_utf8(version.0.clone())
             .map_err(|_| StoreError::new(ErrorKind::CasConflict, op))?;
         let mut unsure = false;
+        let mut tag = tag;
         for tried in 0..4u32 {
             let delete = self.client.delete_object().bucket(&self.bucket).key(&key);
             let sent = self.rt.block_on(delete.if_match(&tag).send());
@@ -178,8 +179,20 @@ impl Values for S3Store {
             };
             match e.why {
                 Why::Missing => return Ok(()),
+                // Some servers compare a delete with the tag with no quotes.
+                Why::Condition if tag.starts_with('"') => {
+                    tag = tag.trim_matches('"').to_string();
+                    continue;
+                }
                 Why::Condition if !unsure => {
-                    return Err(StoreError::with(ErrorKind::CasConflict, op, e.text));
+                    // A server that refuses a condition that holds does not
+                    // know conditional deletes.
+                    let now = self.get_value(&key)?.map(|(_, v)| v);
+                    let kind = match now.as_ref() == Some(version) {
+                        true => ErrorKind::Unsupported,
+                        false => ErrorKind::CasConflict,
+                    };
+                    return Err(StoreError::with(kind, op, e.text));
                 }
                 Why::Fatal(k) => return Err(StoreError::with(k, op, e.text)),
                 Why::Busy | Why::Conflict => {}

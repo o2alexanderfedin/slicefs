@@ -366,10 +366,11 @@ pub type Shared = (Arc<dyn SharedPacks>, Arc<dyn Values>);
 
 /// All tests of a shared store, which must be empty. `handle` gives a new
 /// handle of one and the same store.
-pub fn shared(handle: &(dyn Fn() -> Shared + Sync)) {
+/// `conditional_delete`: the backend can remove a value of one version.
+pub fn shared(handle: &(dyn Fn() -> Shared + Sync), conditional_delete: bool) {
     let (p, v) = handle();
     shared_packs(&*p);
-    values(&*v);
+    values(&*v, conditional_delete);
     value_race(handle);
 }
 
@@ -418,7 +419,7 @@ fn shared_packs(p: &dyn SharedPacks) {
     fails(p.read(a, 0, &mut [0; 4]), ErrorKind::NotFound);
 }
 
-fn values(v: &dyn Values) {
+fn values(v: &dyn Values, conditional_delete: bool) {
     for space in [
         Space::Name,
         Space::Lease,
@@ -448,7 +449,14 @@ fn values(v: &dyn Values) {
         let now = v.get(space, "a").unwrap().unwrap().1;
         fails(v.remove_if(space, "a", &v1), ErrorKind::CasConflict);
         assert!(v.get(space, "a").unwrap().is_some());
-        v.remove_if(space, "a", &now).unwrap();
+        if !conditional_delete {
+            // It says so, and it changes nothing.
+            fails(v.remove_if(space, "a", &now), ErrorKind::Unsupported);
+            assert!(v.get(space, "a").unwrap().is_some());
+            v.remove(space, "a").unwrap();
+        } else {
+            v.remove_if(space, "a", &now).unwrap();
+        }
         assert_eq!(v.get(space, "a").unwrap(), None);
         v.remove_if(space, "a", &now).unwrap();
         v.swap(space, "a", None, b"again").unwrap();
