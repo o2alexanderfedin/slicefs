@@ -10,7 +10,7 @@
 
 use crate::error::{Error, Result, bad};
 use crate::store::{Store, key_of};
-use crate::{Commit, ObjectId, Writer};
+use crate::{Commit, ObjectId, Take, Writer};
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use storage::{FileJournal, Journal, Lsn};
@@ -78,40 +78,54 @@ impl BranchLog {
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
         let dir = local.join(format!("{key}.journal"));
-        let mut open: Option<Found> = Some(read(&dir)?);
+        let first = read(&dir)?;
+        // The lock is held, so a writer of this journal is a dead process of
+        // this host.
+        let ours = first.writers.clone();
+        let take = Take {
+            own: &|w| ours.contains(&w.0),
+            force: false,
+            on_wait: &|_, _, _| {},
+        };
+        let mut open: Option<Found> = Some(first);
         let mut aside = None;
         let mut id = 0;
-        let writer = Writer::open_branch(store, branch, &mut |last, new| {
-            let mut f = match open.take() {
-                Some(f) => f,
-                None => read(&dir)?,
-            };
-            // Nobody wrote the branch before, or this journal was there.
-            let fits = match last.0 {
-                0 => !f.records,
-                last => f.writers.contains(&last),
-            };
-            if !fits {
-                if f.records {
-                    drop(f);
-                    aside = Some(put_aside(local, &key, &dir)?);
-                    f = read(&dir)?;
+        let writer = Writer::open_branch_with(
+            store,
+            branch,
+            &mut |last, new| {
+                let mut f = match open.take() {
+                    Some(f) => f,
+                    None => read(&dir)?,
+                };
+                // Nobody wrote the branch before, or this journal was there.
+                let fits = match last.0 {
+                    0 => !f.records,
+                    last => f.writers.contains(&last),
+                };
+                if !fits {
+                    if f.records {
+                        drop(f);
+                        aside = Some(put_aside(local, &key, &dir)?);
+                        f = read(&dir)?;
+                    }
+                    f.id = None;
+                    f.writers.clear();
                 }
-                f.id = None;
-                f.writers.clear();
-            }
-            id = match f.id {
-                Some(id) => id,
-                None => store.random()?,
-            };
-            f.writers.push(new.0);
-            let drop = f.writers.len().saturating_sub(WRITERS);
-            f.writers.drain(..drop);
-            f.journal.append(&note(id, &f.writers))?;
-            f.journal.sync()?;
-            open = Some(f);
-            Ok(())
-        })?;
+                id = match f.id {
+                    Some(id) => id,
+                    None => store.random()?,
+                };
+                f.writers.push(new.0);
+                let drop = f.writers.len().saturating_sub(WRITERS);
+                f.writers.drain(..drop);
+                f.journal.append(&note(id, &f.writers))?;
+                f.journal.sync()?;
+                open = Some(f);
+                Ok(())
+            },
+            &take,
+        )?;
         let f = open.ok_or_else(|| bad("the branch was opened with no journal"))?;
         let covered = match writer.head().and_then(|h| h.cover) {
             Some((of, lsn)) if of == id => Lsn(lsn),
