@@ -19,6 +19,7 @@ mod error;
 mod journal;
 mod local;
 pub mod mem;
+pub mod mem_shared;
 mod retire;
 mod scratch;
 mod shared;
