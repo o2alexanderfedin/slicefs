@@ -341,7 +341,83 @@ Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 
   4. Every `MemIo` fault switch of the Phase 37 inventory is kept or re-targeted to the engine fault backend (the 2 punch switches are retired), and each has a test that fails when the fault is removed; peak RSS stays below 512 MiB and the open of a 10 GB store takes below 10 s; a crashed machine remounts its own branch without the 15 min wait (#313); the crash tests and the Docker kill tests pass; no backend call runs under `Rank::Store` or a higher lock rank; no trait method reads or writes a whole file in RAM, and the bounded-memory test passes on the local backend and on the emulator
   5. Each PR passed the full tests, clippy and the 95.00% coverage floor
 
-**Plans**: TBD
+**Plans**: 29 plans
+
+Plans:
+**Wave 1**
+- [ ] 41-01-PLAN.md — object-core crate: ObjectId, hashers, chunk profile, extsort leave chunk-store (breaks the cargo cycle)
+- [ ] 41-02-PLAN.md — MemShared fault backend of the shared traits, engine run on it, fault-switch ledger and its check
+- [ ] 41-03-PLAN.md — Wave 0 harness: two-machine Compose probe, slicefs-store make-bucket, coverage baseline and predictions
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 41-04-PLAN.md — engine Writer::get/get_many/contains and Reader::open_all
+- [ ] 41-05-PLAN.md — remove SHA-256 stores, the test hasher, rehash and non-default chunk profiles
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 41-06-PLAN.md — pack upload outside the writer lock, SharedDir file cache, zstd level in Tuning
+- [ ] 41-07-PLAN.md — old GC off on the SliceFS side (online GC, pacing, spool, metadata mark)
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 41-08-PLAN.md — BranchLog over any journal (INT-04) and same-host takeover, progress, per-call force (#313)
+- [ ] 41-09-PLAN.md — EngineStore front beside the old store, parity suite, error mapping
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 41-10-PLAN.md — INT-06 debug check at the front, front bounded-memory test, early limits
+- [ ] 41-11-PLAN.md — engine fork (branch from a held commit) and adopt (tag of a held commit)
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 41-12-PLAN.md — switch part 1: production code on the engine front, FORMAT 10, Rank::Apply (PR branch shared with 41-28)
+
+**Wave 7** *(blocked on Wave 6 completion)*
+- [ ] 41-28-PLAN.md — switch part 2: MemIo tests on MemShared, INT-06 over the suite, ledger tests, gates (one PR for 41-12 and 41-28)
+
+**Wave 8** *(blocked on Wave 7 completion)*
+- [ ] 41-13-PLAN.md — delete the old chunk store and its tests; safety scripts and unsafe table
+
+**Wave 9** *(blocked on Wave 8 completion)*
+- [ ] 41-14-PLAN.md — object kinds, SliceRefs, put_kind; typed SFM1 and prolly nodes
+
+**Wave 10** *(blocked on Wave 9 completion)*
+- [ ] 41-15-PLAN.md — root record and commit as single objects; paged manifest lists
+
+**Wave 11** *(blocked on Wave 10 completion)*
+- [ ] 41-16-PLAN.md — FORMAT in the create-once tag sys/format
+
+**Wave 12** *(blocked on Wave 11 completion)*
+- [ ] 41-17-PLAN.md — head part 1: K_HEAD head on the branch of this host, write log on the BranchLog journal (PR branch shared with 41-29)
+
+**Wave 13** *(blocked on Wave 12 completion)*
+- [ ] 41-29-PLAN.md — head part 2: segments deleted, crash matrix on the journal, offline writers, scripts (one PR for 41-17 and 41-29)
+
+**Wave 14** *(blocked on Wave 13 completion)*
+- [ ] 41-18-PLAN.md — mount lease lifecycle: renew, lost lease, busy and wait messages, --force-takeover
+
+**Wave 15** *(blocked on Wave 14 completion)*
+- [ ] 41-19-PLAN.md — refs on engine names: core ref CLI, refusals, expiry sweep (PR branch shared with 41-20)
+
+**Wave 16** *(blocked on Wave 15 completion)*
+- [ ] 41-20-PLAN.md — mounts of tags, pins and temp branches; crash actor and smoke on the new refs (one PR for 41-19 and 41-20)
+
+**Wave 17** *(blocked on Wave 16 completion)*
+- [ ] 41-21-PLAN.md — GC on the engine collector: slicefs gc and the mount thread; strict ledger
+
+**Wave 18** *(blocked on Wave 17 completion)*
+- [ ] 41-22-PLAN.md — scrub, stats and statfs on the engine; old metadata mark deleted
+
+**Wave 19** *(blocked on Wave 18 completion)*
+- [ ] 41-23-PLAN.md — the branch lease is the only writer fence: mount.lock and the writer flock deleted
+
+**Wave 20** *(blocked on Wave 19 completion)*
+- [ ] 41-24-PLAN.md — read-only mounts follow another branch; open handles keep their commit
+
+**Wave 21** *(blocked on Wave 20 completion)*
+- [ ] 41-25-PLAN.md — S3 stores behind the s3 feature; emulator tests and bounded memory on S3
+
+**Wave 22** *(blocked on Wave 21 completion)*
+- [ ] 41-26-PLAN.md — two-machine Docker test on VersityGW and RustFS (Boost, kill-and-remount, follow)
+
+**Wave 23** *(blocked on Wave 22 completion)*
+- [ ] 41-27-PLAN.md — owner limits on the real mount (peak RSS, open of a 10 GB store); a failed limit requires a local index cache plan
 
 ### Phase 42: Reference S3 backend
 

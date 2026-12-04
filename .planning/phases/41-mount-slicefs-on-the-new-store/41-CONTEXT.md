@@ -36,6 +36,7 @@ SliceFS keeps all its data and metadata in `storage-engine` (design C, `docs/des
 - A `--force-takeover` mount option exists. It is a per-call flag of `open_branch`, never a store-wide `expire` of 0. It prints a clear warning; the old writer loses only its unpublished data. — **Reversibility:** costly — a user-visible option.
 - Limits: peak RSS below 512 MiB (the Linux cap of the crash runs) and the open of a 10 GB store below 10 s. If either fails, a local index cache comes into this phase. A fixed, bounded 32 MiB pack buffer is allowed under INT-07 (the rule is about memory of O(file size)).
 - The requirement texts that the locked decisions made impossible are amended (INT-01, INT-02, INT-03, INT-05; ROADMAP Phase 41 criteria 1, 2, 4): the 2 punch fault switches are retired, 11 switches are re-targeted to the engine fault backend, tests of deleted features are listed, and Idx, Run, Manifest and Trust files leave the store.
+- Amendment (2026-12-04, planning, technical necessity): temp refs (`tmp/`) are engine **branches**, not tags, because an engine tag is create-once and a temp mount takes writes. Pins stay tags under `pin/`. — **Reversibility:** costly — ref names are persisted; no store exists yet.
 - Issue #313 (a crashed machine waits up to 15 min to remount its own branch) is fixed in this phase: same-host takeover without a wait (lease id in the local journal's writer list, the BranchLog flock held, a host id, and no lease renew within the last `renew` seconds), a progress message while it waits, and tests.
 
 ### Decided autonomously

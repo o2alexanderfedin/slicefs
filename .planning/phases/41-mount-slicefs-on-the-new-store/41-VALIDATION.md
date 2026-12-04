@@ -26,11 +26,11 @@ created: "2026-12-04"
 |--------|----------|-----------|-------------------|-------------|
 | INT-01 | the front passes the parity suite on the engine | unit/integration | `cargo test -p chunk-store --test front_parity` | Wave 0 (new) |
 | INT-02 | no old file kind in a store; FORMAT 9 refused | integration | `cargo test -p slicefs-cli --test store_header_tests` and new `engine_layout_tests` | partly (header tests exist) |
-| INT-03 | each ledger row has a test with `fired > 0` | unit | `cargo test -p chunk-store -p metadata -p storage -- fault_ledger` and `bash scripts/baseline/check-phase37.sh inventory` style name check | Wave 0 |
-| INT-04 | journal faults before the log moves | unit | `cargo test -p storage-engine branch_log_faults` | Wave 0 |
-| INT-05 | replay, cover, takeover, lease, crash rounds | unit + Docker | `cargo test -p metadata --test commit_crash_tests`; `cargo test -p storage-engine takeover`; `scripts/docker-linux-test/run.sh crash kill` (CRASH_ROUNDS small by hand) ; `run.sh verify` | partly |
+| INT-03 | each ledger row has a test with `fired > 0` | unit | `bash scripts/fault-ledger.sh` (name check; `--strict` in CI after plan 41-21) and `cargo test -p storage --test mem_shared` | Wave 0 |
+| INT-04 | journal faults before the log moves | unit | `cargo test -p storage-engine --test branch_log_faults` | Wave 0 |
+| INT-05 | replay, cover, takeover, lease, crash rounds | unit + Docker | `cargo test -p metadata --test commit_crash_tests`; `cargo test -p storage-engine --test takeover`; `scripts/docker-linux-test/run.sh crash kill` (CRASH_ROUNDS small by hand) ; `run.sh verify` | partly |
 | INT-06 | no engine call under a `Store` lock | debug-build check over the full suite | `cargo test --workspace` (debug) with the check on; plus a unit test that violates it and expects the panic | Wave 0 |
-| INT-07 | bounded memory on local and emulator | integration | `cargo test -p chunk-store --test bounded_memory --release` (local); `scripts/storage-s3/emulator.sh test versitygw` (emulator, new test `front_bounded_memory`) | Wave 0 |
+| INT-07 | bounded memory on local and emulator | integration | `cargo test -p chunk-store --test front_bounded_memory --release` (local); `scripts/storage-s3/emulator.sh test versitygw` (emulator, new test `front_bounded_memory`) | Wave 0 |
 | criterion 3 | two machines on VersityGW and RustFS | Docker | `scripts/docker-linux-test/two-machine.sh versitygw` and `... rustfs` | Wave 0 |
 | criterion 5 | per PR gates | CI | `scripts/safety/clippy.sh`; `scripts/docker-linux-test/run.sh coverage` with `COVERAGE_FLOOR=95.00`; `scripts/storage-s3/check-daemon.sh`; `cargo build -p slicefs-cli --features s3` | exist |
 
