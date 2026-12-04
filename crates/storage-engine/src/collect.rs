@@ -211,12 +211,15 @@ impl Collector<'_> {
             nodes: Vec::new(),
         };
         let roots = self.roots(None)?;
+        let mut named = damaged_in(&packs, &roots);
+        self.late_packs(&mut packs, &mut places, &roots)?;
         self.mark(&mut live, roots, &packs, &index)?;
         // Step 5.
         let mut sorted = places.finish()?;
         let (bytes, missing) = self.count(&packs, &sorted, &live)?;
         self.out.missing = missing;
         let mut condemned = self.pick(&packs, &bytes, missing);
+        condemned.retain(|n| !named.contains(&packs[*n].name));
         if condemned.is_empty() {
             return Ok(());
         }
@@ -254,6 +257,8 @@ impl Collector<'_> {
         // Step 8.
         let mut saved = BTreeSet::new();
         let roots = self.roots(Some(&mut saved))?;
+        named.extend(damaged_in(&packs, &roots));
+        saved.extend(named);
         self.mark(&mut live, roots, &packs, &index)?;
         // Step 9.
         let (doomed, moved) = self.decide(&packs, &condemned, &saved, &sorted, &live)?;
@@ -571,6 +576,36 @@ impl Collector<'_> {
         Ok((packs, index, places))
     }
 
+    /// Commits can have come after the list of packs. Their packs stay, and
+    /// their objects are not missing.
+    fn late_packs(
+        &mut self,
+        packs: &mut Vec<Pack>,
+        places: &mut Sorter<PLACE>,
+        roots: &[Commit],
+    ) -> Result<()> {
+        let known: HashSet<PackName> = packs.iter().map(|p| p.name).collect();
+        let named: BTreeSet<PackName> = roots.iter().flat_map(|c| &c.packs).copied().collect();
+        let late: Vec<PackName> = named.into_iter().filter(|p| !known.contains(p)).collect();
+        for part in late.chunks(64) {
+            self.store.tables(part, &mut |name, table| {
+                // One that is gone was moved.
+                let Some(entries) = table else { return Ok(()) };
+                let n = packs.len();
+                packs.push(Pack {
+                    name,
+                    look: Look::OfWriter,
+                });
+                for (id, l) in entries {
+                    places.push(place(&id, OF_WRITER, n, l.stored))?;
+                }
+                Ok(())
+            })?;
+            self.beat()?;
+        }
+        Ok(())
+    }
+
     /// Steps 4 and 8: adds what the roots reach to the live set.
     fn mark(
         &mut self,
@@ -879,6 +914,15 @@ impl Collector<'_> {
         }
         Ok(())
     }
+}
+
+/// The damaged packs that live commits name. Nobody knows what is in them, so
+/// there can be no record of where it is now.
+fn damaged_in(packs: &[Pack], roots: &[Commit]) -> HashSet<PackName> {
+    let damaged = packs.iter().filter(|p| p.look == Look::Damaged);
+    let damaged: HashSet<PackName> = damaged.map(|p| p.name).collect();
+    let named = roots.iter().flat_map(|c| &c.packs);
+    named.filter(|p| damaged.contains(p)).copied().collect()
 }
 
 /// Reads nodes for the walk.

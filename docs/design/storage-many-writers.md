@@ -176,7 +176,7 @@ time. A new collector drops the condemned list and deletes the doomed packs.
 11. Delete the doomed packs. Then swap the doomed list to empty.
 
 A pack whose table does not read is damaged. It goes only when no live object is
-missing. Damage never stops the deletion of packs that read well.
+missing and no live commit names it. Damage never stops the deletion of packs that read well.
 
 **A writer that sees a round** (in its renewal, under its own lock):
 
@@ -286,3 +286,44 @@ small packs together, so many small builds do not make the open slow for ever.
 
 RAM: two packs, a fixed number of index entries, 10 bits per object, and
 about 100 bytes per pack. The rest of the index is in temporary files.
+
+## Where objects are found
+
+A reader never lists the store. A commit names all packs that have its objects. A
+pack that the collector deletes after it copied its live objects leaves a record
+`moved/<pack>` with the packs that have them now. The collector removes the record
+when no live commit leads to it.
+
+Order of a publish: packs with their tables, then the proof that each referenced
+object is there (`put_node` and `pin` look for each one), then the one swap. Only
+the swap makes anything visible. A reader stays at its commit. An object of a
+commit that cannot be read is an error "damaged", never "does not exist".
+
+## Times
+
+| Setting | Value | Why |
+|---|---|---|
+| `renew` | 30 s | a renewal also answers the collector |
+| `expire` | 15 min | must be longer than a request can take (2 min, and 4 tries) |
+| `grace` | 0 | more than 0 only helps readers with no hold |
+
+All users of a store take the same `expire`. A collector that takes a shorter one
+ends writers that are only slow. They get a clear error, and no data is lost.
+
+A collection waits for a sign of life of each writer. So it takes one `renew` when
+all live, and one `expire` when one is dead.
+
+## Tests
+
+| Test | What it does |
+|---|---|
+| `storage-engine/tests/each_step.rs` | one fault at each single call of one actor: killed before, killed after, killed while the request is on its way, no answer, late, short sleep, long sleep |
+| `storage-engine/tests/model.rs` | 4 tag writers, 3 branch writers, 2 collectors, 2 readers, 1 deleter, faults from a seed |
+| `storage-cli/tests/processes.rs` | real processes, and some are killed |
+
+After each run a checker looks at the store: each tag and each head reads back
+whole, each tag has one winner, no commit with Ok is lost, and in the end only
+live objects are left.
+
+By hand, longer: `MODEL_RUNS=2000`, `EACH_STEP_SEEDS=4`, `PROCESS_SECONDS=120`.
+`MODEL_SEED=n` runs one seed again and prints each call.

@@ -1,10 +1,29 @@
 # Storage backends
 
-The storage layer of design C. The crate `storage` has the traits, a local
-backend and a memory backend. The crate `storage-s3` has the S3 backend.
-Nothing in the daemon or in `chunk-store` uses them yet.
+| Crate | What it has |
+|---|---|
+| `storage` | the traits, and the backends for a directory and for memory |
+| `storage-s3` | the S3 backend, on `aws-sdk-s3` |
+| `storage-engine` | tags, branches, leases, readers, the collector, builds |
+| `storage-cli` | the tool `slicefs-store` |
 
-## The traits
+The daemon and `chunk-store` use none of them yet.
+
+## Many writers
+
+`SharedPacks` and `Values` are the traits for many writers in one store. Their
+backends are `SharedDir` and `S3Store`. The engine uses only these two. The
+protocol is in [storage-many-writers.md](storage-many-writers.md).
+
+| Trait | What it holds |
+|---|---|
+| `SharedPacks` | packs by writer and number; a name is sent one time only |
+| `Values` | small values by kind and key, with compare and swap and lists |
+
+The traits `Packs`, `Roots` and `RetireList` below are of the one-writer contract.
+The engine does not use them.
+
+## The traits for one writer
 
 | Trait | What it holds | Where |
 |---|---|---|
@@ -58,6 +77,8 @@ and the scratch files stay on the host (D1, D2).
   or a 412, the backend reads the object. Its own mark means that the write
   worked. Another value after an unclear answer gives `Ambiguous` for a root.
 - The tokio runtime is private. Do not call the backend from a tokio worker.
+- TLS is rustls. Plain HTTP is only for this host, or with `allow_http`.
+- The login is the standard chain of AWS. No error text has a key.
 
 **The lifecycle rule.** A killed process can leave parts of an upload in the
 bucket, and they cost money. Set the rule `AbortIncompleteMultipartUpload` for the
@@ -90,6 +111,8 @@ time, and all callers must use one clock.
 
 ## Tests
 
+- `storage-engine` has a backend that plays faults from a seed: see
+  storage-many-writers.md, part "Tests".
 - `storage::conformance` is one set of tests. It runs on memory, on a directory,
   on a small S3 server in the test process, and on real S3 servers.
 - `scripts/storage-s3/emulator.sh test` runs it on VersityGW and RustFS in Docker.
@@ -97,12 +120,10 @@ time, and all callers must use one clock.
 
 ## What is not done
 
-- The engine is not ported, and `chunk-store` and the daemon use none of this.
-- S3-04 is open. The test that parks a writer between a dedup hit and the root
-  publish needs the engine. Only the primitive is here.
-- There is no TLS. The S3 backend accepts only plain HTTP to this host, so it
-  cannot reach a real S3 account.
-- A failed sync leaves no note for other sessions. The key `RootKey::Lost` is
-  for that.
+- The mount does not use the engine. That is the next task.
+- No test has run against Amazon S3 itself. The bucket in the name of the host,
+  and the logins other than by variables, are code of the SDK with no test here.
+- Objects are named with BLAKE3 only. A store with SHA-256 ids needs more code.
+- There is no local cache of the index: each open reads the tables again.
 - Parts of one pack go up one after the other, not at the same time.
 - There is no NVMe backend.

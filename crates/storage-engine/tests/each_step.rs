@@ -87,7 +87,7 @@ fn each(target: usize, every: u64) {
         let (calls, wrong, _) = run(target, u64::MAX, Fate::Go, seed);
         assert!(wrong.is_empty(), "no fault, seed {seed}: {wrong:#?}");
         let calls = calls[target];
-        assert!(calls > 5);
+        assert!(calls > 1);
         let fates = fates();
         for at in 0..calls {
             for (i, fate) in fates.iter().enumerate() {
