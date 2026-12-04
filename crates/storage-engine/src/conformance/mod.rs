@@ -1,7 +1,10 @@
 //! For tests: a store with faults, and a model with a checker.
 
+pub mod log_home;
 pub mod model;
 pub mod sim;
+
+pub use log_home::{MemHome, VirtualClock};
 
 use crate::error::Result;
 use crate::{ObjectId, Reader, Refs, Writer, object_id};
