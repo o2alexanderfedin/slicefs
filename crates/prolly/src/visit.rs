@@ -1,5 +1,5 @@
 //! A depth-first walk over the nodes of a tree with their IDs: the GC mark
-//! (which nodes are live) and a rehash read the tree through this.
+//! (which nodes are live) reads the tree through this.
 
 use crate::cache::Ctx;
 use crate::node::{self, Node};

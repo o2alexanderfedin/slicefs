@@ -1,5 +1,5 @@
 //! The switch: the one atomic step that makes a new head commit, tree root
-//! and registry current (step 4 of `slicefs rehash`).
+//! and registry current.
 //!
 //! The switch writes one segment with one `RootUpdate`, which holds the head
 //! commit, the tree root and the whole registry. It writes the segment under
@@ -46,12 +46,6 @@ fn segment_ids(dir: &Path) -> std::io::Result<Vec<u64>> {
 /// `next_segment_id` of the mount), or 0.
 fn max_segment_id(dir: &Path) -> std::io::Result<u64> {
     Ok(segment_ids(dir)?.into_iter().max().unwrap_or(0))
-}
-
-/// The number of `segment-<n>.seg` files of `dir`. More than one after a
-/// switch: a crash came before the older segments were removed.
-pub fn segment_file_count(dir: &Path) -> std::io::Result<usize> {
-    Ok(segment_ids(dir)?.len())
 }
 
 /// Make `state` current in one atomic step; return the id of the new segment.

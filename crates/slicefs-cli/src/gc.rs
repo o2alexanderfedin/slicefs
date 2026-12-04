@@ -103,8 +103,8 @@ pub fn run_gc_mode(store_path: &Path, full: bool) -> Result<(), Box<dyn std::err
 }
 
 /// The GC of the chunk store (mark and sweep, a full GC if `full`) on a
-/// store that the caller has open and holds the store lock for (`gc_report`,
-/// rehash). It takes no lock, opens nothing and does not touch the segments.
+/// store that the caller has open and holds the store lock for (`gc_report`).
+/// It takes no lock, opens nothing and does not touch the segments.
 /// `roots` must be every live root (`StoreState::gc_roots`: the one root
 /// function): an object that no root reaches is deleted. A failed mark stops
 /// before anything is deleted.

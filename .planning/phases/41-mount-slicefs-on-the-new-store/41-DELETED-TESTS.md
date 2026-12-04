@@ -7,6 +7,21 @@ same file in the base branch.
 
 | plan | file | test | removed feature |
 |------|------|------|-----------------|
+| 41-05 | crates/chunk-store/src/file.rs | a_splice_over_zeros_gives_the_key_of_a_full_write_for_each_profile | non-default chunk profiles (kept as a_splice_over_zeros_gives_the_key_of_a_full_write for the default profile) |
+| 41-05 | crates/chunk-store/src/file.rs | zero_runs_cut_at_max_for_each_profile | non-default chunk profiles (kept as zero_runs_cut_at_max for the default profile) |
+| 41-05 | crates/chunk-store/src/hash_tests.rs | a_new_write_hash_keeps_old_objects_readable | hash change (--hash, second hasher) |
+| 41-05 | crates/chunk-store/src/hash_tests.rs | an_older_pack_format_is_refused | hash change (--hash, second hasher) |
+| 41-05 | crates/chunk-store/src/hash_tests.rs | an_unknown_hash_tag_is_an_error | hash change (--hash, second hasher) |
+| 41-05 | crates/chunk-store/src/hash_tests.rs | every_known_hasher_round_trips | hash change (--hash, second hasher) |
+| 41-05 | crates/chunk-store/src/hash_tests.rs | gc_keeps_live_objects_of_both_hashes | hash change (--hash, second hasher) |
+| 41-05 | crates/chunk-store/tests/profile_tests.rs | an_old_reader_reads_a_store_of_another_profile | non-default chunk profile |
+| 41-05 | crates/chunk-store/tests/profile_tests.rs | bad_profiles_are_refused | non-default chunk profile |
+| 41-05 | crates/chunk-store/tests/profile_tests.rs | golden_cut_points | non-default chunk profile |
+| 41-05 | crates/chunk-store/tests/profile_tests.rs | the_five_profiles_and_the_limits_are_accepted | non-default chunk profile |
+| 41-05 | crates/chunk-store/tests/profile_tests.rs | the_max_is_at_most_1_mib | non-default chunk profile |
+| 41-05 | crates/chunk-store/tests/profile_tests.rs | two_profiles_in_one_process_read_back_byte_for_byte | non-default chunk profile |
+| 41-05 | crates/chunk-store/tests/profile_tests.rs | zero_chunks_of_each_store_need_no_store_read | non-default chunk profile |
+| 41-05 | crates/metadata/src/registry.rs | remap_targets_maps_the_parent_too | hash change (--hash) |
 | 41-05 | crates/metadata/src/rehash/map.rs | a_missing_key_is_none_and_an_inserted_key_is_found | rehash |
 | 41-05 | crates/metadata/src/rehash/map.rs | cache_only_forgets_but_never_lies | rehash |
 | 41-05 | crates/metadata/src/rehash/map.rs | entries_survive_growth | rehash |
@@ -26,6 +41,8 @@ same file in the base branch.
 | 41-05 | crates/metadata/src/rehash/mod.rs | shared_values_are_rewritten_once | rehash |
 | 41-05 | crates/metadata/src/rehash/mod.rs | stop_after_values_stops_the_run | rehash |
 | 41-05 | crates/metadata/src/rehash/mod.rs | two_old_keys_of_one_content_merge_their_counts | rehash |
+| 41-05 | crates/object-core/src/hash.rs | sha256_golden_vectors | SHA-256 hash |
+| 41-05 | crates/object-core/src/hash.rs | sha256_speed | SHA-256 hash |
 | 41-05 | crates/slicefs-cli/src/cli.rs | rehash_parses_to_and_dry_run | rehash |
 | 41-05 | crates/slicefs-cli/src/cli.rs | rehash_refuses_an_unknown_hash | rehash |
 | 41-05 | crates/slicefs-cli/src/cli.rs | test_chunk_profile_flag | non-default chunk profile |

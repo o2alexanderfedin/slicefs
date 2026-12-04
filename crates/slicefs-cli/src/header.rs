@@ -21,7 +21,7 @@
 use std::io::Read;
 use std::path::Path;
 
-use chunk_store::ChunkProfile;
+use chunk_store::{hasher_by_name, ChunkProfile, DEFAULT_HASHER};
 
 /// The header file in the store root.
 pub const FORMAT_FILE: &str = "FORMAT";
@@ -35,8 +35,6 @@ pub const MAX_HEADER: usize = 64 * 1024;
 /// objects with SHA-256 IDs. This build reads no such store: it refuses the
 /// flag with a message that names the hash.
 const OLD_HASH_SHA256_FLAG: &str = "hash-sha256";
-/// The only write hash of a store (the name of the line `hash <name>`).
-const ONLY_HASH: &str = "blake3-256";
 /// The ro_compat flag of a store with a boundary salt (the line
 /// `boundary-salt <hex>`): a build that does not know the flag can read the
 /// metadata trees (reading does not use the salt), but must not write them,
@@ -67,7 +65,7 @@ pub fn marker(node: [u8; 16]) -> String {
 /// [`marker`] and, for `Some(salt)`, the line `boundary-salt <hex>` and its
 /// ro_compat flag. `None` adds nothing: the default store has no salt.
 pub fn marker_with_salt(salt: Option<[u8; 32]>, node: [u8; 16]) -> String {
-    let mut s = format!("{FORMAT}node {}\nincompat {REFS_FLAG} {REFS_RELEASE}\nhash {ONLY_HASH}\n", node_hex(&node));
+    let mut s = format!("{FORMAT}node {}\nincompat {REFS_FLAG} {REFS_RELEASE}\nhash {}\n", node_hex(&node), DEFAULT_HASHER.name());
     if let Some(salt) = salt {
         s.push_str(&format!("boundary-salt {}\n", salt_hex(&salt)));
         s.push_str(&format!("ro_compat {BOUNDARY_SALT_FLAG} {BOUNDARY_SALT_RELEASE}\n"));
@@ -463,7 +461,9 @@ pub fn parse(store: &Path, text: &str) -> std::io::Result<Header> {
                 if lines.iter().any(|l| matches!(l, Line::Hash(_))) {
                     return Err(bad("two hash lines"));
                 }
-                if words[1] != ONLY_HASH {
+                // The registry of hashers holds BLAKE3-256 only: a name that it
+                // does not know is refused, never read as the default.
+                if hasher_by_name(words[1]).is_none() {
                     return Err(refuse(msg_hash_unsupported(store, words[1])));
                 }
                 Line::Hash(words[1].to_string())
