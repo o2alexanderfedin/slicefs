@@ -7,8 +7,8 @@
 
 use lab_conformance::{Backend, Lab, Outcome, Scale, all};
 use lab_facade::{
-    BlobSpace, CrashModel, Device, Faults, KvSpace, LocalSpace, Location, LogSpace, Meter,
-    RefSpace, Space, World,
+    BlobSpace, CrashModel, Device, DirMarks, Faults, KvSpace, LocalSpace, Location, LogSpace,
+    Marks, Meter, RefSpace, Space, World,
 };
 use lab_local_world::LocalWorld;
 use lab_proto_a::ProtoA;
@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 struct DirWorld {
     dir: PathBuf,
     meter: Meter,
+    marks: DirMarks,
 }
 
 impl DirWorld {
@@ -30,6 +31,7 @@ impl DirWorld {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         std::fs::create_dir_all(&dir).unwrap();
         DirWorld {
+            marks: DirMarks::new(&dir.join("marks")),
             dir,
             meter: Meter::default(),
         }
@@ -69,6 +71,9 @@ impl World for DirWorld {
     }
     fn faults(&self) -> Option<&dyn Faults> {
         None
+    }
+    fn marks(&self) -> &dyn Marks {
+        &self.marks
     }
     fn meter(&self) -> &Meter {
         &self.meter

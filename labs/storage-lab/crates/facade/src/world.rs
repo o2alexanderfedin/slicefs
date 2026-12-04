@@ -3,6 +3,7 @@
 use crate::device::Device;
 use crate::faults::Faults;
 use crate::kv::KvSpace;
+use crate::marks::Marks;
 use crate::meter::Meter;
 use crate::spaces::{BlobSpace, LocalSpace, LogSpace, RefSpace, Space};
 use std::fmt;
@@ -97,6 +98,9 @@ pub trait World: Send + Sync {
     fn kv(&self) -> Option<&dyn KvSpace>;
     /// The fault switches. A world on real storage has none.
     fn faults(&self) -> Option<&dyn Faults>;
+    /// The marks of the sessions of this host. They are no space: a call is no
+    /// step and has no fault, and it syncs nothing.
+    fn marks(&self) -> &dyn Marks;
     /// The counters.
     fn meter(&self) -> &Meter;
     /// Drops all that is not durable, in every space, in the device and in

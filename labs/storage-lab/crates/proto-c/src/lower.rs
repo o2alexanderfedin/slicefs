@@ -11,16 +11,16 @@
 //! A pack is written once, in one call or in parts. Nobody writes a pack at
 //! an offset that the caller picks.
 //!
-//! A failed sync loses the changes of all sessions, and only the caller sees
-//! the error. So it leaves a note, and each sync looks for a new note after it
-//! gave Ok. The note of a failed sync of the log is in the log.
+//! A failed sync loses the changes of all sessions of the host, and only the
+//! caller sees the error. The module `syncs` tells the others.
 //!
 //! A call that gave Transient or TimedOut changed nothing and is made again.
 //! A call that gave Ambiguous is made again only when that does no harm.
 
+use crate::syncs::{Slot, Sure, Syncs};
 use lab_facade::{
-    BlobSpace, CrashModel, ErrorKind, LocalSpace, Location, LogSpace, Lsn, PutCond, RefSpace,
-    Result, Space, StoreError, UploadId, Version, World,
+    BlobSpace, CrashModel, ErrorKind, LocalSpace, Location, LogSpace, Lsn, OpenMode, PutCond,
+    RefSpace, Result, Space, StoreError, UploadId, Version, World,
 };
 use std::collections::HashMap;
 use std::fs::File;
@@ -68,8 +68,8 @@ pub trait Packs: Send + Sync {
     /// Gives packs and their lengths. The list can leave packs out and can
     /// give one twice.
     fn each(&self, f: &mut dyn FnMut(PackId, u64) -> Result<()>) -> Result<()>;
-    /// After Ok all writes before it are durable.
-    fn barrier(&self) -> Result<()>;
+    /// After `Sure::Yes` all writes before it are durable.
+    fn barrier(&self) -> Result<Sure>;
 }
 
 /// A pack that is written in parts.
@@ -86,8 +86,6 @@ pub enum RootKey {
     Head,
     /// The packs that a GC removes.
     Doomed,
-    /// Changes when a sync of blobs or refs failed. Only its version counts.
-    Lost,
 }
 
 /// Small values with compare and swap.
@@ -96,16 +94,16 @@ pub trait Roots: Send + Sync {
     fn get(&self, key: RootKey) -> Result<Option<(Vec<u8>, Version)>>;
     /// Ambiguous goes to the caller, who reads again.
     fn swap(&self, key: RootKey, expected: Option<&Version>, new: &[u8]) -> Result<Version>;
-    /// After Ok all swaps before it are durable.
-    fn barrier(&self) -> Result<()>;
+    /// After `Sure::Yes` all swaps before it are durable.
+    fn barrier(&self) -> Result<Sure>;
 }
 
 /// The write log of this host.
 pub trait Journal: Send + Sync {
     /// Adds a record.
     fn append(&self, rec: &[u8]) -> Result<Lsn>;
-    /// After Ok all records before it are durable.
-    fn sync(&self) -> Result<()>;
+    /// After `Sure::Yes` all records before it are durable.
+    fn sync(&self) -> Result<Sure>;
     /// Gives the records from a position on.
     fn read(&self, from: Lsn, f: &mut dyn FnMut(Lsn, &[u8]) -> Result<bool>) -> Result<()>;
     /// Drops the records below a position.
@@ -150,61 +148,43 @@ pub struct Spaces {
     world: Arc<dyn World>,
     durable: bool,
     refs_durable: bool,
-    /// The note that was there before this session did anything.
-    note: Option<Version>,
-}
-
-/// The `op` of the error after a failed sync of another session.
-pub const OTHER_SYNC: &str = "sync of another session";
-
-/// The bytes that another session wrote or that this one wrote can be lost.
-pub fn other_sync() -> StoreError {
-    StoreError::with(ErrorKind::Io, OTHER_SYNC, "it failed; open again")
+    /// A Reader syncs nothing.
+    syncs: Option<Syncs>,
 }
 
 impl Spaces {
-    /// Unsupported when a space is missing.
-    pub fn new(world: &Arc<dyn World>) -> Result<Self> {
+    /// Unsupported when a space is missing. A Writer makes it before it reads
+    /// or writes anything: a sync that failed before that harms nothing that
+    /// it writes.
+    pub fn new(world: &Arc<dyn World>, mode: OpenMode) -> Result<Self> {
         if world.blobs().is_none() || world.refs().is_none() || world.log().is_none() {
             return Err(StoreError::new(ErrorKind::Unsupported, "open"));
         }
         let durable = |s| world.crash_model(s) == CrashModel::AckDurable;
-        let mut s = Spaces {
-            world: world.clone(),
+        Ok(Spaces {
             durable: durable(Space::Blob),
             refs_durable: durable(Space::Ref),
-            note: None,
-        };
-        s.note = s.last_note()?;
-        Ok(s)
+            syncs: match mode {
+                OpenMode::Writer => Some(Syncs::new(world)?),
+                OpenMode::Reader => None,
+            },
+            world: world.clone(),
+        })
     }
 
-    fn last_note(&self) -> Result<Option<Version>> {
-        Ok(Roots::get(self, RootKey::Lost)?.map(|(_, v)| v))
-    }
-
-    /// Ends a sync. After Ok nobody has lost what this session wrote.
-    fn synced(&self, r: Result<()>) -> Result<()> {
-        match r {
-            Ok(()) if self.last_note()? != self.note => Err(other_sync()),
-            Err(e) if !unchanged(e.kind) => {
-                // This session is broken in any case.
-                let _ = self.leave_note();
-                Err(e)
-            }
-            r => r,
+    /// The open ends. Until now nobody had an Ok from this session.
+    pub fn opened(&self) {
+        if let Some(s) = &self.syncs {
+            s.opened();
         }
     }
 
-    fn leave_note(&self) -> Result<()> {
-        let old = self.last_note()?;
-        for _ in 0..TRIES {
-            // After an error a note can be there all the same.
-            if self.swap(RootKey::Lost, old.as_ref(), b"lost").is_ok() || self.last_note()? != old {
-                break;
-            }
+    fn sync(&self, slot: Slot, mut f: impl FnMut() -> Result<()>) -> Result<Sure> {
+        let sync = || again(unchanged, &mut f);
+        match &self.syncs {
+            Some(s) => s.run(slot, sync),
+            None => Err(StoreError::new(ErrorKind::Unsupported, "reader")),
         }
-        Ok(())
     }
 
     fn blobs(&self) -> &dyn BlobSpace {
@@ -350,11 +330,11 @@ impl Packs for Spaces {
         }
     }
 
-    fn barrier(&self) -> Result<()> {
+    fn barrier(&self) -> Result<Sure> {
         if self.durable {
-            return Ok(());
+            return Ok(Sure::Yes);
         }
-        self.synced(again(unchanged, || self.blobs().sync()))
+        self.sync(Slot::Blob, || self.blobs().sync())
     }
 }
 
@@ -362,7 +342,6 @@ fn ref_name(key: RootKey) -> &'static str {
     match key {
         RootKey::Head => "head",
         RootKey::Doomed => "doomed",
-        RootKey::Lost => "lost",
     }
 }
 
@@ -375,11 +354,11 @@ impl Roots for Spaces {
         again(unchanged, || self.refs().cas(ref_name(key), expected, new))
     }
 
-    fn barrier(&self) -> Result<()> {
+    fn barrier(&self) -> Result<Sure> {
         if self.refs_durable {
-            return Ok(());
+            return Ok(Sure::Yes);
         }
-        self.synced(again(unchanged, || self.refs().sync()))
+        self.sync(Slot::Ref, || self.refs().sync())
     }
 }
 
@@ -388,8 +367,8 @@ impl Journal for Spaces {
         again(unchanged, || self.log().append(rec))
     }
 
-    fn sync(&self) -> Result<()> {
-        again(unchanged, || self.log().sync())
+    fn sync(&self) -> Result<Sure> {
+        Spaces::sync(self, Slot::Log, || self.log().sync())
     }
 
     /// Only a read that gave no record yet is made again.
