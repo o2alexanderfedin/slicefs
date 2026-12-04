@@ -43,8 +43,7 @@ DELTA workspace_now=95.41 workspace_after=95.32 removed_lines=5839
 No predicted line is below 95.00, so no plan must add tests only to stay above the floor
 after its deletion. The margin after plan 41-13 is 0.32 points. Each plan still has to
 keep 95.00 with its own new code: new lines that the tests do not run lower the number
-at once, and the new engine front (plans 41-NN that mount the new store) adds the most
-new lines. Run `scripts/safety/coverage.sh` on each PR; do not rely on this table.
+at once, and the plans that mount the new store add the most new lines. Run `scripts/safety/coverage.sh` on each PR; do not rely on this table.
 
 Two crates are far below the others: `storage-cli` (74.05) and `storage-s3` (92.11).
 Their lines are small in number, but a plan that adds code there should add the test in the same PR.
@@ -54,5 +53,5 @@ Their lines are small in number, but a plan that adds code there should add the 
 Two tests failed in coverage runs while other Docker jobs ran on the same host, and passed on the next run:
 `commit_timer::tests::timer_commits_changes_and_waits_for_the_gate` (slicefs-cli) and
 `lock_tail_tests::put_and_read_pass_a_held_keep_cap_wait` (chunk-store). Both depend on timing.
-Both files are in the list of plan 41-13 or are old code that this phase does not change.
+This plan did not change either test.
 A failed `cargo test --workspace` stops the coverage run before the report, so run it again when it happens.
