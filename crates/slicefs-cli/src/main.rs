@@ -72,8 +72,8 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Cmd::Gc { store, full } => {
-            if let Err(e) = gc::run_gc_mode(&store, full) {
+        Cmd::Gc { store, .. } => {
+            if let Err(e) = gc::run_gc(&store) {
                 if json {
                     eprintln!("{}", json_error(&*e));
                 } else {

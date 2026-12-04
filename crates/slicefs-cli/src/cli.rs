@@ -4,7 +4,7 @@
 //! - `mount`    — mount a SliceFS volume at a mountpoint
 //! - `unmount`  — unmount a SliceFS volume
 //! - `seed`     — ingest files from a source directory into a store
-//! - `gc`       — run offline garbage collection
+//! - `gc`       — run the ref expiry pass (object collection is off)
 //! - `stats`    — show store statistics (dedup ratio, block counts, etc.)
 //! - `scrub`    — check every stored object and list the files that a bad
 //!   object damages
@@ -95,13 +95,10 @@ pub enum Cmd {
         /// the daemon can also lose that much.
         #[arg(long, value_name = "SECS", default_value_t = crate::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS)]
         commit_interval: u64,
-        /// GC the stored objects while mounted: at most every SECS seconds,
-        /// only when something was committed since the last GC, and with a
-        /// gap of at least 10 times the last GC's duration
-        /// (0 = only when `slicefs gc` asks for one). With less than 5 % free
-        /// disk space, a GC starts at once, without this wait, while GCs free
-        /// at least 1 MiB. A failed GC backs off (1 s, 2 s, 4 s, ... up to SECS).
-        #[arg(long, value_name = "SECS", default_value_t = crate::online_gc::DEFAULT_GC_INTERVAL_SECS)]
+        /// Accepted, with no effect: object collection is off in this build
+        /// (a value other than 0 prints a note). It gets its meaning back
+        /// with the store engine collector.
+        #[arg(long, value_name = "SECS", default_value_t = 0)]
         gc_interval: u64,
         /// Compression of new file data in this mount: `zstd`, `zstd:LEVEL`
         /// (1-22) or `none`. Data already stored keeps its form, so this can
@@ -190,27 +187,15 @@ pub enum Cmd {
         boundary_salt: Option<SaltOpt>,
     },
 
-    /// Run offline garbage collection on a SliceFS block store.
+    /// Run the ref expiry pass on a SliceFS block store.
     ///
-    /// On a mounted store, this asks the GC thread of the mount to run the
-    /// GC and waits for the result.
+    /// Object collection is off until the store engine collector is on: the
+    /// command deletes no object and says so. It removes each ref whose
+    /// `expires` time has passed. A store that a mount holds is refused.
     Gc {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
-        /// Full GC: compact every pack with a dead record and punch no
-        /// holes, so every dead object goes. Slower than the normal GC,
-        /// which punches mostly live packs and can leave dead records that
-        /// no whole 4 KiB block holds. RAM: both modes have an exact mark
-        /// in sorted temp files in the store, so RAM does not grow with the
-        /// file or ref count. Disk: no temp file while the keys fit in
-        /// a 4 MiB buffer; else about 33 bytes per key per root (about 3
-        /// keys per file), up to twice that at the last merge, and the
-        /// exact mark (about 33 bytes per object, up to twice that). With
-        /// less free space than that (plus a reserve of 1 %, at least 64
-        /// MiB), the GC marks in RAM instead: no temp file, about 4.7 bits
-        /// per object (at most a quarter of the RAM, 64 MiB to 4 GiB; a
-        /// larger store runs in up to 64 passes). It frees space mostly by
-        /// punching holes.
+        /// Accepted, with no effect while object collection is off.
         #[arg(long)]
         full: bool,
     },
@@ -376,11 +361,10 @@ pub enum RootCmd {
     ///
     /// A ref that a mount holds is refused, also with `--force`. The default
     /// branch and the last branch need `--force`. The command frees no
-    /// object: the next GC does, or `--gc` runs a GC now (offline, it needs
-    /// an empty write log). A delete of the owner branch of the head also
-    /// needs an empty write log: mount the store once, so the log is
-    /// replayed, then try again. On a mounted store, the mount runs the
-    /// command; with --gc it then asks the mount for a GC.
+    /// object: object collection is off for now. A delete of the owner
+    /// branch of the head needs an empty write log: mount the store once, so
+    /// the log is replayed, then try again. On a mounted store, the mount
+    /// runs the command.
     Delete {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -391,10 +375,6 @@ pub enum RootCmd {
         /// Delete the default branch or the last branch.
         #[arg(long)]
         force: bool,
-        /// Run a GC after the delete: on a store that no mount holds, an
-        /// offline GC; on a mounted store, the GC of the mount.
-        #[arg(long)]
-        gc: bool,
     },
 
     /// Print the history of a ref: its first-parent chain, newest first.
@@ -943,16 +923,17 @@ mod tests {
     #[test]
     fn test_root_delete_parse() {
         match Cli::try_parse_from(["slicefs", "root", "delete", "S", "R"]).unwrap().command {
-            Cmd::Root { cmd: RootCmd::Delete { store, target, force, gc } } => {
-                assert_eq!((store, target.as_str(), force, gc), (PathBuf::from("S"), "R", false, false));
+            Cmd::Root { cmd: RootCmd::Delete { store, target, force } } => {
+                assert_eq!((store, target.as_str(), force), (PathBuf::from("S"), "R", false));
             }
             _ => panic!("expected Root Delete"),
         }
-        match Cli::try_parse_from(["slicefs", "root", "delete", "S", "-x", "--force", "--gc"]).unwrap().command {
-            Cmd::Root { cmd: RootCmd::Delete { target, force, gc, .. } } => assert_eq!((target.as_str(), force, gc), ("-x", true, true)),
+        match Cli::try_parse_from(["slicefs", "root", "delete", "S", "-x", "--force"]).unwrap().command {
+            Cmd::Root { cmd: RootCmd::Delete { target, force, .. } } => assert_eq!((target.as_str(), force), ("-x", true)),
             _ => panic!("expected Root Delete"),
         }
         Cli::try_parse_from(["slicefs", "root", "delete", "S"]).expect_err("a ref is required");
+        Cli::try_parse_from(["slicefs", "root", "delete", "S", "R", "--gc"]).expect_err("--gc is gone");
     }
 
     #[test]

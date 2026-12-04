@@ -1,12 +1,14 @@
-//! Integration tests for the `slicefs gc` offline GC command.
+//! Integration tests for the `slicefs gc` command (object collection is off).
 //!
 //! Covers:
-//! - `run_gc` on a store with dead entries compacts segments and reports stats
-//! - `run_gc` on a clean store (no dead entries) reports 0 removed
-//! - `run_gc` on a locked store with no running mount fails (no mount takes the request)
+//! - `slicefs gc` deletes no object and says so (T-41-10)
+//! - `run_gc` on a clean store and on a store with dead entries succeeds
+//! - `run_gc` on a store that a mount holds fails
 //! - CLI parses `gc` subcommand with store path argument
 
-use std::path::PathBuf;
+mod common;
+
+use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use metadata::segment::load_store_from_segments;
@@ -81,26 +83,21 @@ fn test_run_gc_clean_store_reports_zero_removed() {
     assert!(result.is_ok(), "run_gc should succeed on clean store: {:?}", result.err());
 }
 
-// ── Test 2: run_gc on a locked store with no mount fails ─────────────────────
+// ── Test 2: run_gc on a store that a mount holds fails ───────────────────────
 
-/// If mount.lock is present, run_gc asks the mount to run the GC. With no
-/// mount to take the request, it returns an error.
+/// A mount holds the store lock. `run_gc` is refused and names the cause.
 #[test]
 fn test_run_gc_locked_store_refuses() {
     let store_dir = TempDir::new().unwrap();
     make_seeded_store(&store_dir);
 
-    // Simulate a mounted store by creating mount.lock
-    std::fs::write(store_dir.path().join("mount.lock"), b"pid").unwrap();
+    // Simulate a mount: the store lock is held.
+    let _held = slicefs_cli::header::lock_offline(store_dir.path()).unwrap();
 
     let result = run_gc(store_dir.path());
-    assert!(result.is_err(), "run_gc should fail on locked store");
+    assert!(result.is_err(), "run_gc should fail on a locked store");
     let msg = result.unwrap_err().to_string();
-    assert!(
-        msg.contains("mounted") || msg.contains("lock") || msg.contains("Unmount"),
-        "error message should mention mounted state, got: {}",
-        msg
-    );
+    assert!(msg.contains("is in use") && msg.contains("Unmount"), "error message should mention the mount, got: {msg}");
 }
 
 // ── Test 3: run_gc on store with dead entries compacts segments ──────────────
@@ -148,23 +145,86 @@ fn test_cli_parses_gc_subcommand() {
     assert!(matches!(cli.command, Cmd::Gc { full: true, .. }));
 }
 
-// ── Test 5: the report has the disk usage before and after ─────────────────
+// ── Test 5: the report says that no object was deleted ─────────────────────
 
-/// Both modes print the store size before and after and the dead objects
-/// they left (none here), and leave no temp files.
+/// The report has the expiry line, the off line and the store size before
+/// and after.
 #[test]
-fn test_gc_report_has_the_store_size_before_and_after() {
+fn test_gc_report_has_the_off_line_and_the_store_size_before_and_after() {
     let store_dir = TempDir::new().unwrap();
     make_store_with_dead_entries(&store_dir);
-    for full in [false, true] {
-        let report = slicefs_cli::gc::gc_report(store_dir.path(), full).unwrap();
-        println!("{report}");
-        let line = report.lines().find(|l| l.starts_with("store disk usage: before ")).unwrap_or_else(|| panic!("{report}"));
-        assert!(line.contains(" allocated), after ") && line.ends_with(" allocated)"), "{line}");
-        assert!(report.contains("packs: deleted "), "{report}");
-        // Both modes have an exact mark (#207), so both count the dead left.
-        assert!(report.contains("dead left: 0"), "{report}");
-        assert_eq!(report.starts_with("GC (full): "), full, "{report}");
-    }
+    let report = slicefs_cli::gc::gc_report(store_dir.path()).unwrap();
+    println!("{report}");
+    assert!(report.starts_with("expiry: no ended ref\n"), "{report}");
+    assert!(report.contains(slicefs_cli::gc::OFF_LINE), "{report}");
+    let line = report.lines().find(|l| l.starts_with("store disk usage: before ")).unwrap_or_else(|| panic!("{report}"));
+    assert!(line.contains(" allocated), after ") && line.ends_with(" allocated)"), "{line}");
     assert!(!store_dir.path().join("gc-tmp").exists() || std::fs::read_dir(store_dir.path().join("gc-tmp")).unwrap().count() == 0);
+}
+
+// ── Test 6: T-41-10, no object is deleted and the command says so ──────────
+
+/// Name and size of every file under `<store>/packs`, sorted.
+fn pack_files(store: &Path) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = std::fs::read_dir(store.join("packs"))
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().len())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// A store with a 300 KiB file that was written and then deleted: its
+/// objects are garbage that the old GC freed.
+fn store_with_garbage() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("keep.txt"), b"keep this").unwrap();
+    // Bytes that do not repeat, so they neither compress nor dedup.
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let bytes: Vec<u8> = (0..300 << 10)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    std::fs::write(src.join("gone.bin"), bytes).unwrap();
+    let store = dir.path().join("store");
+    slicefs_cli::seed::run_seed(&store, &src).unwrap();
+    let io = Arc::new(Mutex::new(slicefs_cli::content::store_io(&store).unwrap()));
+    let mut meta = common::load_attached(&store, io.clone());
+    meta.set_wal(create_wal(WalConfig::PerOp, &store, 100).unwrap());
+    let fs = slicefs_cli::filesystem::SliceFsFilesystem::new(meta, io, Some(store.clone()));
+    fs.simulate_unlink(1, "gone.bin").unwrap();
+    fs.meta().commit().unwrap();
+    fs.meta().shutdown_wal().unwrap();
+    fs.content().close().unwrap();
+    dir
+}
+
+/// `slicefs gc` after files were deleted: exit 0, the line of the off
+/// message, and every pack file is as it was (no object, no byte freed).
+#[test]
+fn gc_deletes_no_object_and_says_so() {
+    let dir = store_with_garbage();
+    let store = dir.path().join("store");
+    let before = pack_files(&store);
+    assert!(before.iter().map(|(_, n)| n).sum::<u64>() > 300 << 10, "the garbage is in the packs: {before:?}");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).args(["gc"]).arg(&store).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains(slicefs_cli::gc::OFF_LINE), "{text}");
+    assert!(text.contains("object collection is off"), "{text}");
+    assert_eq!(pack_files(&store), before, "the pack files changed");
+    // `--full` is accepted and does the same.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).args(["gc", "--full"]).arg(&store).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(pack_files(&store), before, "the pack files changed after gc --full");
 }

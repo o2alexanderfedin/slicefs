@@ -118,3 +118,5 @@ same file in the base branch.
 | 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | round_trip_sha256_to_blake3_and_back | rehash |
 | 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | verify_a_damaged_object_stops_before_the_switch | rehash |
 | 41-05 | crates/slicefs-cli/tests/store_header_tests.rs | ro_compat_mount_refuses_hash | hash change (--hash, second hasher) |
+| 41-07 | crates/slicefs-cli/src/gc.rs | a_sorter_io_error_in_the_mark_fails_the_gc_and_deletes_nothing | old GC mark and sweep of `slicefs gc` |
+| 41-07 | crates/slicefs-cli/tests/pin_expiry_tests.rs | pin_add_refuses_a_commit_that_is_not_whole | old GC sweep (space freed by `slicefs gc`) |
