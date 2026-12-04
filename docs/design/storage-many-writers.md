@@ -105,9 +105,10 @@ No rule here says how long a request can take.
      (default 24 hours). A collector in another process starts to count again.
      So a short `gc` never frees a name; `gc --for` runs long enough.
   3. The removal is of the version of the tombstone only. A create in between
-     wins, and nothing is removed. A server that cannot delete with a condition
-     (RustFS 1.0.7 refuses `If-Match` on a delete) keeps its tombstones: there a
-     deleted name stays taken.
+     wins, and nothing is removed. RustFS 1.0.7 takes the version of a delete
+     only with no quotes, so a refusal is tried again with no quotes. A server
+     that refuses a condition that holds keeps its tombstones: there a deleted
+     name stays taken.
 - Then the name is free again. A writer that stalled before the delete cannot
   make it: its lease ended, so its swap to `Committing` fails.
 - **The risk that stays:** a create request that left before the delete and lands

@@ -54,7 +54,5 @@ fn full_pages() {
 #[ignore = "needs an S3 server"]
 fn shared_store() {
     let s = server();
-    // RustFS 1.0.7 refuses a delete with If-Match also when it holds.
-    let conditional = std::env::var("S3_LANE_COND_DELETE").as_deref() != Ok("no");
-    c::shared(&|| shared(&s), conditional);
+    c::shared(&|| shared(&s), true);
 }

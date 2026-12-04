@@ -40,8 +40,6 @@ run() {
   port=$(docker port "$name" | sed -n 's/.*127\.0\.0\.1://p' | head -n 1)
   export S3_LANE_ENDPOINT="http://127.0.0.1:$port"
   export S3_LANE_ACCESS_KEY="$access" S3_LANE_SECRET_KEY="$secret"
-  # RustFS refuses a conditional delete: the tests check that it says so.
-  case "$1" in rustfs) export S3_LANE_COND_DELETE=no ;; *) export S3_LANE_COND_DELETE=yes ;; esac
   for ((i = 0; i < 60; i++)); do
     curl -s -o /dev/null --noproxy '*' --max-time 2 "$S3_LANE_ENDPOINT/" && break
     sleep 0.5
