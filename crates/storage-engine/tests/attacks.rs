@@ -749,7 +749,8 @@ fn a_silent_store() {
                 while let Err(e) = w.renew() {
                     assert!(matches!(e, Error::Store(_)), "{key} {skip}: {e}");
                 }
-                w.close().unwrap();
+                // Its answer can be lost too.
+                let _ = w.close();
             })]);
             let wrong = check_end(&sim, &log);
             assert!(wrong.is_empty(), "{key} {skip}: {wrong:#?}");
