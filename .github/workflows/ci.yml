@@ -91,3 +91,6 @@ jobs:
       # The build finds FUSE-T through .pkgconfig/fuse.pc (.cargo/config.toml).
       - name: cargo test --workspace
         run: cargo test --workspace
+
+      - name: The daemon has no S3, async or TLS crate
+        run: scripts/storage-s3/check-daemon.sh
