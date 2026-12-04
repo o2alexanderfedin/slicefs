@@ -1,6 +1,6 @@
 //! The error type of the engine.
 
-use chunk_store::ObjectId;
+use object_core::ObjectId;
 use std::fmt;
 use storage::{ErrorKind, StoreError};
 

@@ -16,7 +16,7 @@ use crate::index::Index;
 use crate::pack::{self, ENTRY, Loc, TAIL, object_id};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::store::{Store, key_of};
-use chunk_store::ObjectId;
+use object_core::ObjectId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;

@@ -23,7 +23,7 @@ mod writer;
 pub mod conformance;
 
 pub use branch_log::{BranchLog, read_aside};
-pub use chunk_store::ObjectId;
+pub use object_core::ObjectId;
 pub use collect::{CollectOptions, Collected, collect};
 pub use error::{Error, Result};
 pub use pack::object_id;

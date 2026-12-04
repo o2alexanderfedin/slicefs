@@ -6,7 +6,7 @@
 //! block of [`BLOCK`] entries.
 
 use crate::pack::{ID, Loc, corrupt, id_at, short_hash, u32_at, u64_at};
-use chunk_store::ObjectId;
+use object_core::ObjectId;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::sync::Arc;

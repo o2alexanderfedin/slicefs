@@ -5,6 +5,7 @@ members = [
     "crates/metadata",
     "crates/slicefs-cli",
     "crates/chunk-store",
+    "crates/object-core",
     "crates/prolly",
     "crates/storage",
     "crates/storage-s3",

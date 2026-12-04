@@ -9,8 +9,8 @@ use crate::record::{
 };
 use crate::store::{GC_KEY, Refs, Store};
 use crate::writer::{Writer, finish_tag};
-use chunk_store::ObjectId;
-use chunk_store::extsort::{
+use object_core::ObjectId;
+use object_core::extsort::{
     MERGE_FAN_IN, RecReader, SORT_CHUNK_BYTES, SortCfg, SortedFile, Sorter, TmpDir,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
