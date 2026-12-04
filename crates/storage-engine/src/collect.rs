@@ -669,7 +669,7 @@ impl Collector<'_> {
         type Add<'a> = dyn FnMut(&Commit, bool, &mut Seeds) -> Result<()> + 'a;
         fn of_leases(all: &[Found], seeds: &mut Seeds, add: &mut Add<'_>) -> Result<()> {
             for f in all {
-                for (_, c) in &f.lease.committing {
+                if let Some((_, c)) = &f.lease.committing {
                     add(c, true, seeds)?;
                 }
                 for c in &f.lease.holds {

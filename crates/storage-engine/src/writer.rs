@@ -1078,6 +1078,7 @@ mod tests {
             round,
             condemned: vec![p],
             doomed: Vec::new(),
+            tombs: Vec::new(),
         };
         set_gc(&s, &state(5, 1, packs[0]));
         let (read, wait) = channel();
