@@ -4,8 +4,8 @@
 //! for each ref one file is edited, the state is committed, and a tag is made
 //! at that commit, so N tags name N distinct commits that share the rest of
 //! the state. At each size in `REFS` the bench prints the registry size, the
-//! cost of a commit, the cost of `gc_roots` and the cost of the GC mark. The
-//! mark runs to the end and is then aborted: nothing is deleted.
+//! cost of a commit and the cost of `gc_roots`. (The old GC mark was timed
+//! here too; it is gone, see phase 41.)
 //!
 //! Run by hand, in release mode (the recorded full run took about 20
 //! minutes on its host):
@@ -32,11 +32,10 @@
 //! printed.
 
 use std::io::Write as _;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use metadata::gc::{live_objects_exact, GcRoots};
+use metadata::gc::GcRoots;
 use metadata::registry::{RefEntry, RefId, RefKind, Registry};
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::{put_value, StoreIo};
@@ -133,13 +132,11 @@ fn ref_scale() {
         build.as_secs_f64()
     ));
     say("");
-    say("| refs | checkpoint B | B per ref | put_ref ms | commit ms (min-max) | gc_roots ms | meta roots | mark s | marked objects | mark s per extra root |");
-    say("|---|---|---|---|---|---|---|---|---|---|");
+    say("| refs | checkpoint B | B per ref | put_ref ms | commit ms (min-max) | gc_roots ms | meta roots |");
+    say("|---|---|---|---|---|---|---|");
 
-    let stop = AtomicBool::new(false);
     let mut put_total = Duration::ZERO;
     let mut put_count = 0u64;
-    let mut first_mark: Option<(u64, f64)> = None;
     let mut next = 0usize;
     for i in 1..=top {
         let (commit, _) = edit_and_commit(&cs, &spec, &store, files, i);
@@ -164,21 +161,6 @@ fn ref_scale() {
         let roots = store.gc_roots().unwrap();
         let roots_ms = ms(t.elapsed());
 
-        let _boundary = cs.gc_begin_full().unwrap();
-        let t = Instant::now();
-        let mark = live_objects_exact(&cs, &roots.meta_roots, &roots.file_roots, &stop).unwrap().unwrap();
-        let mark_s = t.elapsed().as_secs_f64();
-        let marked = mark.inserted();
-        drop(mark);
-        cs.gc_abort();
-        let per_extra = match first_mark {
-            None => {
-                first_mark = Some((i, mark_s));
-                String::new()
-            }
-            Some((n0, s0)) => format!("{:.5}", (mark_s - s0) / (i - n0) as f64),
-        };
-
         // Commit time with i refs: three commits after one more edit each.
         // They move the head and are not tagged.
         let mut commits = Vec::new();
@@ -188,7 +170,7 @@ fn ref_scale() {
         }
         let (lo, hi) = commits.iter().fold((f64::MAX, 0f64), |(lo, hi), &c| (lo.min(c), hi.max(c)));
         say(&format!(
-            "| {i} | {checkpoint} | {:.1} | {put_ms:.1} | {lo:.0}-{hi:.0} | {roots_ms:.1} | {} | {mark_s:.2} | {marked} | {per_extra} |",
+            "| {i} | {checkpoint} | {:.1} | {put_ms:.1} | {lo:.0}-{hi:.0} | {roots_ms:.1} | {} |",
             checkpoint as f64 / i as f64,
             roots.meta_roots.len(),
         ));

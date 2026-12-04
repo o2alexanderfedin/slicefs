@@ -70,9 +70,8 @@ role_of() {
     crates/slicefs-cli/src/header.rs) echo header-format ;;
     crates/slicefs-cli/src/roots.rs) echo roots-lock ;;
     crates/slicefs-cli/src/ctl.rs) echo ctl ;;
-    crates/slicefs-cli/src/online_gc.rs) echo gc-spool ;;
     crates/slicefs-cli/src/gc.rs) echo gc ;;
-    crates/slicefs-cli/src/gc_pacing.rs | crates/slicefs-cli/src/filesystem.rs) echo statfs-space ;;
+    crates/slicefs-cli/src/filesystem.rs) echo statfs-space ;;
     crates/slicefs-cli/src/content.rs) echo scratch ;;
     crates/slicefs-cli/src/rehash.rs) echo rehash ;;
     crates/slicefs-cli/src/mount.rs | crates/slicefs-cli/src/unmount.rs) echo mount ;;

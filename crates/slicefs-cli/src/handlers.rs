@@ -393,7 +393,6 @@ pub fn handle_write_admitted(
     if fs.is_read_only() {
         return WriteResult::Error(libc::EROFS);
     }
-    fs.note_write();
     let l = logged();
     // The record is appended in the cell-lock hold of the apply (D-08); it
     // is written out here, with no cell lock held, before the reply.
@@ -535,7 +534,6 @@ pub fn handle_create_at(
     if fs.is_read_only() {
         return CreateResult::Error(libc::EROFS);
     }
-    fs.note_write();
     let l = logged();
     let mut lsn = None;
     let r = fs.create_full_logged(parent, name, mode, umask, uid, gid, flags, ino, &mut l.sink(fs, &mut lsn));
@@ -770,7 +768,6 @@ pub fn handle_setattr(
     if fs.is_read_only() {
         return AttrResult::Error(libc::EROFS);
     }
-    fs.note_write();
     let l = logged();
     let mut lsn = None;
     // A size change logs its own record in its cell hold (see `setattr_logged`).

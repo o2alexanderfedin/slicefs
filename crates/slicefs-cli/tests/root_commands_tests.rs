@@ -883,7 +883,6 @@ fn delete_prints_the_last_commit_and_frees_nothing() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!((v["deleted"].as_str(), v["last_commit"].as_str()), (Some(anon.to_string().as_str()), Some(target.as_str())), "{v}");
-    assert!(v["gc"].is_null(), "{v}");
     assert_eq!(registry_of(&store).len(), 1);
 }
 
@@ -1046,11 +1045,11 @@ fn leave_a_crash_log(store: &Path) {
     assert!(!metadata::segment::scan_store(&store.join("segments")).unwrap().log.is_empty(), "the crash left a log");
 }
 
-/// T-33-21: a crash left a write log. A delete of the owner branch and `--gc`
-/// are refused and write nothing, because a commit would drop the log. A
+/// T-33-21: a crash left a write log. A delete of the owner branch is
+/// refused and writes nothing, because a commit would drop the log. A
 /// delete of another ref works and commits nothing; the log still replays.
 #[test]
-fn owner_delete_and_gc_are_refused_with_a_pending_log() {
+fn owner_delete_is_refused_with_a_pending_log() {
     let (_dir, store, main) = seeded();
     leave_a_crash_log(&store);
     let old = common::segment_paths(&store);
@@ -1061,10 +1060,6 @@ fn owner_delete_and_gc_are_refused_with_a_pending_log() {
     assert_eq!(segment_listing(&store), listing, "a refusal writes nothing");
 
     let dev = create_named(&store, "dev");
-    let listing = segment_listing(&store);
-    let err = failed(&root("delete", &store, &["dev", "--gc"]), 1);
-    assert!(err.contains("--gc") && err.contains("mount the store once"), "{err}");
-    assert_eq!(segment_listing(&store), listing, "a refusal writes nothing");
     assert!(registry_of(&store).get(&dev).is_some());
 
     let out = root("delete", &store, &["dev"]);
@@ -1080,122 +1075,6 @@ fn owner_delete_and_gc_are_refused_with_a_pending_log() {
     let fs = common::reload_and_replay(&store);
     assert!(common::dump(&fs).contains_key("/pending.txt"), "the write was lost");
     assert!(fs.meta().registry().get(&dev).is_none(), "the delete was lost");
-}
-
-/// A seeded store with the file `a.bin` (300 KiB, distinct bytes) in its tree.
-fn seeded_with_a_bin() -> (TempDir, PathBuf, Vec<u8>) {
-    let dir = TempDir::new().unwrap();
-    let src = dir.path().join("src");
-    std::fs::create_dir_all(&src).unwrap();
-    let bytes = data(7, 300 << 10);
-    std::fs::write(src.join("a.bin"), &bytes).unwrap();
-    let store = dir.path().join("store");
-    run_seed(&store, &src).unwrap();
-    (dir, store, bytes)
-}
-
-/// Pseudo random bytes that depend on `seed`.
-fn data(seed: u64, n: usize) -> Vec<u8> {
-    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    (0..n)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x as u8
-        })
-        .collect()
-}
-
-/// The tree of the commit `commit`, as a read-only metadata store.
-fn tree_of(cs: &Arc<chunk_store::ChunkStore>, store: &Path, commit: &slicefs_traits::key::ObjectKey) -> metadata::store::DictMetadataStore {
-    let mut io = metadata::store_io::NodeReader(Arc::clone(cs));
-    let tree = metadata::commit::read_commit(&mut io, commit).unwrap_or_else(|e| panic!("commit {}: {e}", commit.to_hex())).tree;
-    let sio = Arc::new(Mutex::new(metadata::store_io::StoreIo::new(store, Arc::clone(cs))));
-    metadata::store::DictMetadataStore::load_from_root(sio, &tree).unwrap()
-}
-
-/// The bytes of the file `name` in the tree of the commit `commit`, read from
-/// disk (`None` when the file or its content is gone).
-fn file_in(store: &Path, commit: &slicefs_traits::key::ObjectKey, name: &str) -> Option<Vec<u8>> {
-    let cs = content::open_read_only(store).unwrap();
-    let meta = tree_of(&cs, store, commit);
-    let ino = meta.lookup(1, name).ok()?;
-    let manifest = meta.get_manifest(ino).ok()?;
-    content::get_all(&cs, &manifest[0])
-}
-
-/// The objects of the file `name` in the tree of the commit `commit`.
-fn objects_of(store: &Path, commit: &slicefs_traits::key::ObjectKey, name: &str) -> Vec<chunk_store::ObjectId> {
-    let cs = content::open_read_only(store).unwrap();
-    let meta = tree_of(&cs, store, commit);
-    let ino = meta.lookup(1, name).unwrap();
-    let manifest = meta.get_manifest(ino).unwrap();
-    chunk_store::file::file_objects(&cs, content::to_id(&manifest[0])).unwrap()
-}
-
-/// ROOT-04, T-33-22: a clone of a clone keeps its data after the ref it was
-/// made from is deleted and a GC runs. The data goes when the last ref that
-/// holds it goes.
-#[test]
-fn a_clone_keeps_its_data_after_the_source_is_deleted_and_gc_runs() {
-    let (_dir, store, a_bytes) = seeded_with_a_bin();
-    let out = root("clone", &store, &["main", "--name", "src"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let src = RefId::parse(String::from_utf8(out.stdout).unwrap().trim_end()).unwrap();
-    let old = registry_of(&store).get(&src).unwrap().target;
-
-    // The owner branch moves on: a.bin goes, b.bin comes.
-    let b_bytes = data(8, 300 << 10);
-    {
-        let io = Arc::new(Mutex::new(content::store_io(&store).unwrap()));
-        let mut meta = common::load_attached(&store, io.clone());
-        meta.set_wal(create_wal(WalConfig::PerOp, &store, next_segment(&store)).unwrap());
-        let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
-        fs.simulate_unlink(1, "a.bin").unwrap();
-        let (ino, fh) = fs.test_create(1, "b.bin", 0o644, 0, 0, 0).unwrap();
-        fs.test_write(fh, 0, &b_bytes).unwrap();
-        fs.test_release(ino, fh).unwrap();
-        fs.meta().commit().unwrap();
-        fs.meta().shutdown_wal().unwrap();
-        fs.content().close().unwrap();
-    }
-    let new = head(&store).commit;
-    assert_ne!(new, old);
-    assert!(file_in(&store, &new, "a.bin").is_none(), "main no longer has a.bin");
-
-    // keep is cloned from src, after the owner branch moved on.
-    let out = root("clone", &store, &["src", "--name", "keep"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let keep = RefId::parse(String::from_utf8(out.stdout).unwrap().trim_end()).unwrap();
-    let a_objects = objects_of(&store, &old, "a.bin");
-    assert!(a_objects.len() > 10, "{}", a_objects.len());
-
-    // Delete the source and collect: keep still holds a.bin whole.
-    let out = root("delete", &store, &["src", "--gc"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("deleted") && text.contains("GC: kept"), "{text}");
-    let registry = registry_of(&store);
-    assert!(registry.get(&src).is_none());
-    let keep_target = registry.get(&keep).unwrap().target;
-    assert_eq!(keep_target, old);
-    assert!(file_in(&store, &keep_target, "a.bin").as_deref() == Some(a_bytes.as_slice()), "a.bin of keep is damaged");
-    assert!(file_in(&store, &new, "b.bin").as_deref() == Some(b_bytes.as_slice()), "b.bin of main is damaged");
-    {
-        let cs = content::open_read_only(&store).unwrap();
-        assert!(a_objects.iter().all(|id| cs.read(id).is_ok()), "an object of a.bin is gone while keep holds it");
-    }
-
-    // Delete the last holder and collect: a.bin is freed, b.bin stays.
-    let out = root("delete", &store, &["keep", "--gc"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    {
-        let cs = content::open_read_only(&store).unwrap();
-        assert!(a_objects.iter().all(|id| cs.read(id).is_err()), "an object of a.bin is still in the store");
-    }
-    assert!(file_in(&store, &new, "b.bin").as_deref() == Some(b_bytes.as_slice()), "b.bin of main is damaged by the GC");
-    assert_eq!(registry_of(&store).len(), 1);
 }
 
 /// T-33-20: each crash state inside a forced owner delete. The library builds
@@ -1382,33 +1261,6 @@ fn log_lists_the_chain_newest_first() {
     assert!(commits.iter().all(|c| c["node"].as_str().unwrap().len() == 32 && c["time"].is_u64() && c.get("message").is_some()), "{v}");
     assert!(v["pruned"].is_null(), "{v}");
     assert_eq!((v["schema"].as_u64(), v["ref"].as_str().map(str::to_owned)), (Some(1), Some(head(&store).owner.to_string())));
-}
-
-/// ROOT-07, CMT-03: a GC frees a parent that no ref holds. The chain then
-/// ends with `(pruned)` and the short hash of that parent.
-#[test]
-fn log_stops_at_a_pruned_parent() {
-    let (_dir, store, _main) = seeded();
-    let c1 = head(&store).commit;
-    move_main(&store, "b.txt");
-    let c2 = head(&store).commit;
-    let cs = content::open_read_only(&store).unwrap();
-    assert!(cs.contains(&metadata::store_io::to_id(&c1)), "the parent is in the store before the GC");
-    drop(cs);
-    slicefs_cli::gc::gc_report(&store, false).expect("offline gc");
-    let cs = content::open_read_only(&store).unwrap();
-    assert!(!cs.contains(&metadata::store_io::to_id(&c1)), "the GC freed the parent");
-    drop(cs);
-
-    let lines = log_lines(&store, "main");
-    assert_eq!(lines.len(), 2, "{lines:?}");
-    assert!(lines[0].starts_with(&short(&c2)), "{lines:?}");
-    assert_eq!(lines[1], format!("(pruned) {}", short(&c1)));
-
-    let v = log_json(&store, "main");
-    assert_eq!(v["commits"].as_array().unwrap().len(), 1, "{v}");
-    assert_eq!(v["commits"][0]["commit"], c2.to_hex());
-    assert_eq!(v["pruned"], c1.to_hex(), "{v}");
 }
 
 /// ROOT-07: the branch of `root create` has one commit, with no parent.

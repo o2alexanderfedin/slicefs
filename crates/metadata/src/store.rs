@@ -1635,7 +1635,7 @@ impl DictMetadataStore {
         // Protocol C. A target that the head or a ref names is safe: it is
         // published as it is. Any other target is verified with no lock held
         // and published only if no GC began or ran since (`gc_state` equal to
-        // the state read before the verify). `gc_begin*` comes before the
+        // the state read before the verify). The start of a GC comes before the
         // `commit_cut` of that GC, which takes `commit_lock`; so a recheck
         // under `commit_lock` that sees the same state either publishes
         // before the capture of that GC or sees the GC. A changed state
@@ -1692,13 +1692,13 @@ impl DictMetadataStore {
     /// or the target of a ref (as `put_ref`), or when `gc_state()` still
     /// equals `s0`. This is safe:
     /// - A GC ran at `s0`, and it is the same run now (`begun` did not
-    ///   change). Each object of the target was put after the `gc_begin*` of
+    ///   change). Each object of the target was put after the start of
     ///   that run, and a put (also a dedup hit) goes to its touched set, so
     ///   its sweep keeps the object. The next GC sees the ref (below).
-    /// - No GC ran at `s0`, and none began. A later `gc_begin*` comes after
+    /// - No GC ran at `s0`, and none began. A later GC start comes after
     ///   this check, and the `commit_cut` of that GC waits for
     ///   `commit_lock`; its capture of the registry then has the ref.
-    /// - A partitioned GC calls `gc_begin` once for each part, so a part
+    /// - A partitioned GC starts once for each part, so a part
     ///   that begins after `s0` changes `begun`, and the publish is refused.
     ///
     /// Else nothing changes, and the error is `GcRunning` when a GC runs now,
@@ -2390,7 +2390,7 @@ pub fn tree_nodes(io: &mut impl crate::store_io::NodeRead, root: &ObjectKey) -> 
         ("inode_data", root_rec::INODE_DATA),
         ("dir_data", root_rec::DIR_DATA),
     ] {
-        walk_tree(cs, name, &at(o), None, 0, &mut |id| {
+        walk_tree(cs, name, &at(o), &mut |id| {
             out.push(id);
             Ok(())
         }, &mut |_, _| Ok(()))?;
@@ -2406,43 +2406,26 @@ type LeafFn<'a> = dyn FnMut(&[u8], &[u8]) -> Result<(), MetaError> + 'a;
 /// parent first; `leaf` each entry of each leaf. An error of a callback
 /// stops the walk and is returned.
 ///
-/// With `seen` (the strict mark walks only; `map` is the index of the map in
-/// it), a node that an earlier walk of the same call visited is skipped
-/// before it is loaded, and each node visited here is recorded once it has
-/// loaded, before its entries go to the callbacks. A skipped node's keys
-/// were given to the callbacks by its first visit. Without it every node is
-/// visited (scrub and the test helpers never skip).
+/// Every node is visited (scrub and the test helpers never skip).
 fn walk_tree(
     cs: &ChunkStore,
     name: &str,
     root: &ObjectKey,
-    seen: Option<&mut crate::gc::Seen>,
-    map: usize,
     node: &mut dyn FnMut(ObjectKey) -> Result<(), MetaError>,
     leaf: &mut LeafFn<'_>,
 ) -> Result<(), MetaError> {
     let mut failed = None;
     let ctx = prolly::Ctx::uncached(cs);
-    let seen = seen.map(std::cell::RefCell::new);
-    let done = prolly::visit_skipping(
-        &ctx,
-        &crate::store_io::to_id(root),
-        &mut |id| seen.as_ref().is_some_and(|s| s.borrow().contains(map, id)),
-        &mut |v| {
-            if let Some(s) = &seen {
-                s.borrow_mut().insert(map, v.id, v.level == 0);
+    let done = prolly::visit(&ctx, &crate::store_io::to_id(root), &mut |v| {
+        let r = node(crate::store_io::to_key(v.id)).and_then(|()| v.entries.iter().try_for_each(|(k, val)| leaf(k, val)));
+        match r {
+            Ok(()) => true,
+            Err(e) => {
+                failed = Some(e);
+                false
             }
-            let r = node(crate::store_io::to_key(v.id))
-                .and_then(|()| v.entries.iter().try_for_each(|(k, val)| leaf(k, val)));
-            match r {
-                Ok(()) => true,
-                Err(e) => {
-                    failed = Some(e);
-                    false
-                }
-            }
-        },
-    )
+        }
+    })
     .map_err(|e| crate::pmap::tree_err(name, e))?;
     match failed {
         Some(e) => Err(e),
@@ -2519,26 +2502,13 @@ fn xattr_leaf(k: &[u8], v: &[u8]) -> Result<Option<ObjectKey>, MetaError> {
 /// Strict: the first error ends the walk and is returned (the GC must
 /// not go on after a missing object). This is
 /// [`for_each_referenced_lenient`] with a `bad` that returns the error. It
-/// visits every node of every tree; the GC mark uses
-/// [`for_each_referenced_skipping`].
+/// visits every node of every tree.
 pub(crate) fn for_each_referenced(
     io: &mut impl crate::store_io::NodeRead,
     root: &ObjectKey,
     f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
 ) -> Result<(), MetaError> {
-    for_each_referenced_with(io, root, f, &mut Err, None)
-}
-
-/// [`for_each_referenced`] with a visited set of prolly nodes (the strict
-/// GC mark walks): a node that an earlier walk with the same `seen` visited
-/// is not loaded again and gives no key again. Make one `Seen` per mark.
-pub(crate) fn for_each_referenced_skipping(
-    io: &mut impl crate::store_io::NodeRead,
-    root: &ObjectKey,
-    seen: &mut crate::gc::Seen,
-    f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
-) -> Result<(), MetaError> {
-    for_each_referenced_with(io, root, f, &mut Err, Some(seen))
+    for_each_referenced_with(io, root, f, &mut Err)
 }
 
 /// [`for_each_referenced`] for scrub: the walk goes on after bad data.
@@ -2559,17 +2529,15 @@ pub(crate) fn for_each_referenced_lenient(
     f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
     bad: &mut dyn FnMut(MetaError) -> Result<(), MetaError>,
 ) -> Result<(), MetaError> {
-    for_each_referenced_with(io, root, f, bad, None)
+    for_each_referenced_with(io, root, f, bad)
 }
 
-/// The walk of [`for_each_referenced`], [`for_each_referenced_skipping`] and
-/// [`for_each_referenced_lenient`]; `seen` is only for the strict mark.
+/// The walk of [`for_each_referenced`] and [`for_each_referenced_lenient`].
 fn for_each_referenced_with(
     io: &mut impl crate::store_io::NodeRead,
     root: &ObjectKey,
     f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
     bad: &mut dyn FnMut(MetaError) -> Result<(), MetaError>,
-    mut seen: Option<&mut crate::gc::Seen>,
 ) -> Result<(), MetaError> {
     let cs = io.chunk_store();
     let bytes = read_root(cs, root)?;
@@ -2582,7 +2550,7 @@ fn for_each_referenced_with(
     let f = std::cell::RefCell::new(f);
     let bad = std::cell::RefCell::new(bad);
     let map = |r: Result<(), MetaError>| r.or_else(|e| (bad.borrow_mut())(e));
-    map(walk_tree(cs, "manifest_data", &manifests, seen.as_deref_mut(), 0, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
+    map(walk_tree(cs, "manifest_data", &manifests, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
         let manifest = manifest_leaf(k, v)?;
         let mut f = f.borrow_mut();
         f(Ref::Node, manifest)?;
@@ -2590,39 +2558,18 @@ fn for_each_referenced_with(
     }))?;
     // The refcount tree: its nodes only (a counted content key is not a
     // reference; the manifests give the live content).
-    map(walk_tree(cs, "refcounts", &at(root_rec::REFCOUNTS), seen.as_deref_mut(), 1, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut refcount_leaf))?;
+    map(walk_tree(cs, "refcounts", &at(root_rec::REFCOUNTS), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut refcount_leaf))?;
     // The xattr tree: its nodes, and each spilled value.
-    map(walk_tree(cs, "xattr_data", &at(root_rec::XATTR_DATA), seen.as_deref_mut(), 2, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
+    map(walk_tree(cs, "xattr_data", &at(root_rec::XATTR_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
         match xattr_leaf(k, v)? {
             Some(key) => (f.borrow_mut())(Ref::Node, key),
             None => Ok(()),
         }
     }))?;
     // The inode tree: its nodes only (the records are inline and hold no key).
-    map(walk_tree(cs, "inode_data", &at(root_rec::INODE_DATA), seen.as_deref_mut(), 3, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut inode_leaf))?;
+    map(walk_tree(cs, "inode_data", &at(root_rec::INODE_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut inode_leaf))?;
     // The directory tree: its nodes only (an entry holds an ino, no key).
-    map(walk_tree(cs, "dir_data", &at(root_rec::DIR_DATA), seen, 4, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut dir_leaf))
-}
-
-/// About how many keys [`for_each_referenced`] gives to the sorter for
-/// `root` (tree nodes go straight to the live set), from the sizes of its
-/// maps (no map is read whole): the root record (the one file-value node of
-/// the root), nothing for the inode and directory trees (their nodes are
-/// not sorted), for each entry
-/// of the manifest tree (`prolly::count`, the root node only) its manifest
-/// and one content key (a file with more extents gives more), and at most
-/// one spilled value per entry of the xattr tree. For the temp space check
-/// of the GC mark.
-pub(crate) fn referenced_estimate(io: &mut impl crate::store_io::NodeRead, root: &ObjectKey) -> Result<u64, MetaError> {
-    let cs = io.chunk_store();
-    let bytes = read_root(cs, root)?;
-    let at = |o: usize| parse_key(&bytes[o..o + KEY_BYTES]);
-    let keys = 1u64;
-    let manifests = prolly::count(&prolly::Ctx::uncached(cs), &crate::store_io::to_id(&at(root_rec::MANIFEST_DATA)))
-        .map_err(|e| crate::pmap::tree_err("manifest_data", e))?;
-    let xattrs = prolly::count(&prolly::Ctx::uncached(cs), &crate::store_io::to_id(&at(root_rec::XATTR_DATA)))
-        .map_err(|e| crate::pmap::tree_err("xattr_data", e))?;
-    Ok(keys.saturating_add(manifests.saturating_mul(2)).saturating_add(xattrs))
+    map(walk_tree(cs, "dir_data", &at(root_rec::DIR_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut dir_leaf))
 }
 
 /// Bytes of a manifest node that [`for_each_referenced`] reads at a

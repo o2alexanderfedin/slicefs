@@ -1250,9 +1250,6 @@ pub struct SliceFsFilesystem {
     /// Run at each `Pause` point (for tests: a request parked at a known
     /// step of a race).
     pause_hook: sync::Mutex<Option<PauseHook>>,
-    /// Write requests so far (write, create, setattr): the online GC gives
-    /// way to writes by it (`gc_pacing`).
-    write_activity: Arc<AtomicU64>,
     /// Test hooks (see `test_drop_steps`, `test_drop_every`): results of
     /// unlocked steps to drop, and the step count they use.
     drop_steps: AtomicUsize,
@@ -1287,9 +1284,6 @@ pub struct SliceFsFilesystem {
     /// The request thread of a mount (`ctl::start_server`) and its stop
     /// signal; `stop_ctl` takes them and joins the thread. `Rank::Short`.
     ctl_thread: sync::Mutex<Option<(std::thread::JoinHandle<()>, Arc<crate::stop::StopSignal>)>>,
-    /// The head tree and the registry epoch when the last online GC took
-    /// its roots (see `take_gc_roots_at`). `Rank::Short`, a leaf.
-    gc_roots_at: sync::Mutex<Option<(Option<ObjectKey>, u64)>>,
     /// Test hook (see `test_set_request_hook`). `Rank::Short`.
     request_hook: sync::Mutex<Option<RebaseHook>>,
     /// The head lock (see `hold_head`). `Rank::Head`, before the gate.
@@ -1341,7 +1335,6 @@ impl SliceFsFilesystem {
             mkdir_hook: sync::Mutex::new(Rank::Short, None),
             reclaim_hook: sync::Mutex::new(Rank::Short, None),
             pause_hook: sync::Mutex::new(Rank::Short, None),
-            write_activity: Arc::new(AtomicU64::new(0)),
             drop_steps: AtomicUsize::new(0),
             drop_every: AtomicUsize::new(0),
             steps_seen: AtomicUsize::new(0),
@@ -1355,28 +1348,9 @@ impl SliceFsFilesystem {
             gate_xwaiters: raw::atomic::AtomicUsize::new(0),
             flusher_thread: sync::Mutex::new(Rank::Short, None),
             ctl_thread: sync::Mutex::new(Rank::Short, None),
-            gc_roots_at: sync::Mutex::new(Rank::Short, None),
             request_hook: sync::Mutex::new(Rank::Short, None),
             head_lock: sync::Mutex::new(Rank::Head, ()),
         }
-    }
-
-    /// The head tree and the registry epoch when an online GC first took its
-    /// roots since the last take, once (`None` after that, or if no GC took
-    /// roots since). The GC thread takes it before and after each run and
-    /// records it for its skip (`online_gc::is_unchanged`).
-    pub fn take_gc_roots_at(&self) -> Option<(Option<ObjectKey>, u64)> {
-        self.gc_roots_at.lock().take()
-    }
-
-    /// Count a write request (for the GC pacing).
-    pub fn note_write(&self) {
-        self.write_activity.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The counter of write requests (see `note_write`).
-    pub fn write_activity(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.write_activity)
     }
 
     /// Test hook: set the dirty limit of each overlay to `bytes`.
@@ -1608,9 +1582,7 @@ impl SliceFsFilesystem {
     /// Hold the head lock (review WR-02 of Phase 35). Take it before the
     /// gate, and with no other lock held. Each commit that moves the head of
     /// a mount holds it to its end: the commit of the commit timer
-    /// (`commit_timer`), the commit at the start of an online GC
-    /// (`gc_start_with`, up to the release of the gate) and `root commit`
-    /// on the mount. The request thread (`ctl`) also holds it from the read
+    /// (`commit_timer`) and `root commit` on the mount. The request thread (`ctl`) also holds it from the read
     /// of a target of the mounted ref to the write of a ref at that target
     /// (`root commit --snapshot`, `root clone`, `pin add --ref`). So no
     /// commit moves the head between the read and the write: the target
@@ -2456,268 +2428,6 @@ impl SliceFsFilesystem {
                 note_store_busy(&e);
                 libc::EIO
             })
-    }
-
-    /// Start an online GC (#25). Turns on object tracking in the store, then
-    /// takes the GC roots under the commit gate: a root for each open
-    /// streaming handle, the base of each overlay, and a commit that is made
-    /// durable before the sweep can delete anything. The gate is held only
-    /// for that.
-    ///
-    /// A streaming handle holds subtrees that are on disk but that no commit
-    /// refers to yet; a clone of its state, ended, gives a root that covers
-    /// them. Pending (out-of-order) writes and overlay extents are only in
-    /// RAM, so they need no root. An overlay base is in the manifest and is
-    /// also a file root here. A rebase runs inside a callback that holds
-    /// `commit_gate.read()`, so it never straddles `gc_begin`.
-    ///
-    /// Every GC has an exact mark (#207), so the start is
-    /// `ChunkStore::gc_begin_full`: the objects put or read during the GC go
-    /// to an exact set in temp files.
-    pub fn gc_start(&self) -> Result<(metadata::gc::OnlineGc, u64), String> {
-        self.gc_start_with(true, &mut None).map_err(|(_, e)| e)
-    }
-
-    /// [`SliceFsFilesystem::gc_start`]; `exact` false: `ChunkStore::gc_begin`
-    /// (a partitioned GC, no temp files). The error says (`true`) when the
-    /// start failed for a full disk.
-    ///
-    /// `floor` is the registry copy of the first start of the run (GC-02):
-    /// this start fills it if it is empty, and roots it plus the registry and
-    /// the head copied now. A ref deleted during the run keeps its objects
-    /// until the run ends, and a ref or a head commit made between two parts
-    /// is rooted by the current copy.
-    fn gc_start_with(
-        &self,
-        exact: bool,
-        floor: &mut Option<metadata::registry::Registry>,
-    ) -> Result<(metadata::gc::OnlineGc, u64), (bool, String)> {
-        if !Arc::ptr_eq(&self.io, self.meta.io()) {
-            return Err((false, "file system and metadata do not share one StoreIo".into()));
-        }
-        if !Arc::ptr_eq(self.io.lock().unwrap().store(), &self.content) {
-            return Err((false, "metadata and file content do not share one chunk store".into()));
-        }
-        // The head lock (`hold_head`) comes first: a commit of the timer
-        // holds it to its end, so the wait below finds no commit running.
-        let head = self.hold_head();
-        // A timed commit may still be writing its root with the gate released
-        // (#108). The commit below waits for it in any case; waiting here,
-        // before the gate, keeps requests from waiting for it too.
-        self.meta.wait_for_commit();
-        let gate = self.gate_exclusive();
-        // From here the chunk store keeps each object put or read (nodes and
-        // file content), and the GC changes only packs up to `boundary`.
-        let begin = if exact { self.content.gc_begin_full() } else { self.content.gc_begin() };
-        let boundary = begin.map_err(|e| (is_storage_full(&e), format!("GC start: chunk store error: {e}")))?;
-        let mut file_roots = Vec::new();
-        let mut states: Vec<Stream> = Vec::new();
-        // One cell lock at a time (the exclusive gate is held).
-        for cell in self.cells.all() {
-            let g = self.lock_cell(&cell);
-            if g.retired {
-                continue;
-            }
-            match &g.file.write_mode {
-                WriteMode::Streaming { state, .. } => states.push(state.clone()),
-                WriteMode::Overlay(ov) => file_roots.extend(ov.base),
-            }
-        }
-        for state in states {
-            match state.finish(&self.content) {
-                Ok(k) => file_roots.push(k),
-                Err(e) => {
-                    self.content.gc_abort();
-                    return Err((false, format!("GC start: chunk store error: {e}")));
-                }
-            }
-        }
-        let committed = self.commit_cut().map_err(|e| e.to_string()).and_then(|root| {
-            self.meta.flush_wal().map_err(|e| e.to_string())?;
-            Ok(root)
-        });
-        // The registry, the head and the epoch are copied here: after
-        // `commit_cut` (it takes `commit_lock`, so every `put_ref` that passed
-        // its GC recheck before `gc_begin*` is in this copy) and inside the
-        // gate hold. Only the copy is made under the gate; the commit objects
-        // are read after it is dropped (up to 16,384 reads must not block
-        // every request).
-        let committed = committed.map(|_| self.meta.gc_capture());
-        drop(gate);
-        drop(head);
-        let capture = match committed {
-            Ok(capture) => capture,
-            Err(e) => {
-                self.content.gc_abort();
-                return Err((false, format!("GC start: commit failed: {e}")));
-            }
-        };
-        // The roots come from the registry and the head, nowhere else
-        // (GC-01). A registry commit that cannot be read stops the GC.
-        let floor_reg = floor.get_or_insert_with(|| capture.registry.clone());
-        // The first take of a run is kept: a run can take roots again (the
-        // partitioned fallback), and a change between two takes must still
-        // count as a change.
-        self.gc_roots_at.lock().get_or_insert((capture.head.map(|(_, t)| t), capture.epoch));
-        let roots = match self.meta.gc_roots_from(floor_reg, &capture) {
-            Ok(r) => r,
-            Err(e) => {
-                self.content.gc_abort();
-                return Err((false, format!("GC start: registry roots: {e}")));
-            }
-        };
-        let meta_roots = roots.meta_roots;
-        file_roots.extend(roots.file_roots);
-        Ok((metadata::gc::OnlineGc::new(Arc::clone(&self.content), meta_roots, file_roots), boundary))
-    }
-
-    /// Run a full online GC: start, mark, sweep. `Ok(None)` if `stop` was set
-    /// before the GC completed (then nothing is deleted).
-    pub fn gc_online(
-        &self,
-        stop: &std::sync::atomic::AtomicBool,
-    ) -> Result<Option<chunk_store::GcStats>, String> {
-        let (gc, boundary) = self.gc_start()?;
-        self.gc_content(&gc, boundary, stop)
-    }
-
-    /// An online GC (a full one if `full`) whose mark calls `mark_pacer` and
-    /// whose sweep calls `sweep_pacer` at their safe points (see
-    /// `gc_pacing`). `Ok(None)` if `stop` was set first.
-    pub fn gc_online_paced(
-        &self,
-        full: bool,
-        stop: &std::sync::atomic::AtomicBool,
-        mark_pacer: &dyn chunk_store::GcPacer,
-        sweep_pacer: &dyn chunk_store::GcPacer,
-    ) -> Result<Option<chunk_store::GcStats>, String> {
-        let mut floor = None;
-        match self.gc_exact_paced(full, &mut floor, stop, mark_pacer, sweep_pacer) {
-            Err((true, e)) => {
-                tracing::warn!("GC: {e}; no room for the temp files of the exact mark, so a partitioned GC runs");
-                self.gc_partitioned(None, &mut floor, &mut || {}, stop, mark_pacer, sweep_pacer)
-            }
-            r => r.map_err(|(_, e)| e),
-        }
-    }
-
-    /// The partitioned GC of [`SliceFsFilesystem::gc_online_paced`]: `parts`
-    /// parts (`None`: as many as the store needs), each with its own start
-    /// under the gate and each rooting `floor` plus the current registry and
-    /// head. `before_part` runs before each start (a test hook).
-    fn gc_partitioned(
-        &self,
-        parts: Option<u32>,
-        floor: &mut Option<metadata::registry::Registry>,
-        before_part: &mut dyn FnMut(),
-        stop: &std::sync::atomic::AtomicBool,
-        mark_pacer: &dyn chunk_store::GcPacer,
-        sweep_pacer: &dyn chunk_store::GcPacer,
-    ) -> Result<Option<chunk_store::GcStats>, String> {
-        let mut start = || {
-            before_part();
-            let (gc, boundary) = self.gc_start_with(false, floor).map_err(|(_, e)| e)?;
-            let (meta, files) = gc.into_roots();
-            Ok((meta, files, boundary))
-        };
-        match parts {
-            None => metadata::gc::run_partitioned(&self.content, &mut start, stop, mark_pacer, sweep_pacer),
-            Some(n) => metadata::gc::run_partitioned_with(&self.content, n, &mut start, stop, mark_pacer, sweep_pacer),
-        }
-    }
-
-    /// A partitioned GC of `parts` parts with `before_part` called before
-    /// each part (and so before the first), for tests that make ref changes
-    /// between parts.
-    #[doc(hidden)]
-    pub fn test_gc_partitioned(
-        &self,
-        parts: u32,
-        stop: &std::sync::atomic::AtomicBool,
-        before_part: &mut dyn FnMut(),
-    ) -> Result<Option<chunk_store::GcStats>, String> {
-        self.gc_partitioned(Some(parts), &mut None, before_part, stop, &chunk_store::NoPacer, &chunk_store::NoPacer)
-    }
-
-    /// The exact GC of [`SliceFsFilesystem::gc_online_paced`]. The error
-    /// says (`true`) when it failed for a full disk before it deleted
-    /// anything.
-    fn gc_exact_paced(
-        &self,
-        full: bool,
-        floor: &mut Option<metadata::registry::Registry>,
-        stop: &std::sync::atomic::AtomicBool,
-        mark_pacer: &dyn chunk_store::GcPacer,
-        sweep_pacer: &dyn chunk_store::GcPacer,
-    ) -> Result<Option<chunk_store::GcStats>, (bool, String)> {
-        let (gc, boundary) = self.gc_start_with(true, floor)?;
-        let cs = &self.content;
-        let r = gc.live_exact_paced(stop, mark_pacer).map(|m| {
-            m.map(|ids| {
-                if full {
-                    cs.gc_finish_full_paced(ids, boundary, sweep_pacer)
-                } else {
-                    cs.gc_finish_exact_paced(ids, boundary, sweep_pacer)
-                }
-            })
-        });
-        match r {
-            Ok(Some(swept)) => swept.map(Some).map_err(|e| (is_storage_full(&e), format!("GC failed: {e}"))),
-            Ok(None) => {
-                cs.gc_abort();
-                Ok(None)
-            }
-            Err(e) => {
-                cs.gc_abort();
-                Err((metadata::gc::is_storage_full(&e), format!("GC mark failed, nothing deleted: {e}")))
-            }
-        }
-    }
-
-    /// Run a full online GC (exact mark, no holes: every dead object of the
-    /// packs up to the boundary goes; see `ChunkStore::gc_finish_full`).
-    /// `Ok(None)` if `stop` was set first (then nothing is deleted).
-    pub fn gc_online_full(
-        &self,
-        stop: &std::sync::atomic::AtomicBool,
-    ) -> Result<Option<chunk_store::GcStats>, String> {
-        let (gc, boundary) = self.gc_start()?;
-        let cs = &self.content;
-        match gc.live_exact(stop) {
-            Ok(Some(ids)) => cs.gc_finish_full(ids, boundary).map(Some).map_err(|e| format!("GC failed: {e}")),
-            Ok(None) => {
-                cs.gc_abort();
-                Ok(None)
-            }
-            Err(e) => {
-                cs.gc_abort();
-                Err(format!("GC mark failed, nothing deleted: {e}"))
-            }
-        }
-    }
-
-    /// The mark and sweep of an online GC: mark the objects of `gc` (metadata
-    /// nodes and file content), then delete and compact the packs up to
-    /// `boundary` (from `gc_start`). `Ok(None)` if `stop` was set first. On
-    /// an error or a stop, nothing is deleted.
-    pub fn gc_content(
-        &self,
-        gc: &metadata::gc::OnlineGc,
-        boundary: u64,
-        stop: &std::sync::atomic::AtomicBool,
-    ) -> Result<Option<chunk_store::GcStats>, String> {
-        let cs = &self.content;
-        match gc.live_exact(stop) {
-            Ok(Some(ids)) => cs.gc_finish_exact(ids, boundary).map(Some).map_err(|e| format!("GC failed: {e}")),
-            Ok(None) => {
-                cs.gc_abort();
-                Ok(None)
-            }
-            Err(e) => {
-                cs.gc_abort();
-                Err(format!("GC mark failed, nothing deleted: {e}"))
-            }
-        }
     }
 
     /// True if the committed file has bytes (so a fresh stream would lose them).
@@ -5979,12 +5689,6 @@ impl SliceFsFilesystem {
 }
 
 
-
-/// True if `e` is an I/O error of kind `StorageFull` (a GC with no room for
-/// its temp files).
-fn is_storage_full(e: &chunk_store::Error) -> bool {
-    matches!(e, chunk_store::Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull)
-}
 
 #[cfg(test)]
 mod tests {

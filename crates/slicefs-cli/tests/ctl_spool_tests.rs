@@ -821,264 +821,6 @@ fn create_on_a_tag_mount_is_refused() {
     unmount(started);
 }
 
-// ── root create during a GC (35-06, research F1) ──────────────────────────────
-
-/// How long a create during a GC may run (CONTEXT [Server thread]: no
-/// request waits for a whole GC).
-const GC_DEADLINE: Duration = Duration::from_secs(10);
-
-/// A GC pacer that parks its GC at the first safe point: it signals
-/// `parked`, then waits for `go` (or for the drop of its sender).
-struct Park {
-    parked: std::sync::Mutex<std::sync::mpsc::Sender<()>>,
-    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-    once: std::sync::atomic::AtomicBool,
-}
-
-impl chunk_store::GcPacer for Park {
-    fn at_safe_point(&self) {
-        if !self.once.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            let _ = self.parked.lock().unwrap().send(());
-            let _ = self.go.lock().unwrap().recv();
-        }
-    }
-}
-
-/// The objects of the commit of the ref `id` in the registry of the mount:
-/// the tree nodes (one object each), and the values (the commit object, the
-/// root record and the values it refers to).
-struct Objects {
-    nodes: Vec<slicefs_traits::key::ObjectKey>,
-    values: Vec<slicefs_traits::key::ObjectKey>,
-}
-
-/// The [`Objects`] of the ref `id`, read from the chunk store of the mount.
-fn objects_of(started: &Started, id: &RefId) -> Objects {
-    let target = started.fs.meta().registry().get(id).expect("the ref is in the registry").target;
-    let mut io = metadata::store_io::NodeReader(std::sync::Arc::clone(started.fs.content()));
-    let tree = metadata::commit::read_commit(&mut io, &target).unwrap_or_else(|e| panic!("the commit of the ref reads: {e}")).tree;
-    let nodes = metadata::store::tree_nodes(&mut io, &tree).unwrap_or_else(|e| panic!("the tree of the ref reads: {e}"));
-    let mut values = metadata::store::referenced_roots(&mut io, &tree).unwrap_or_else(|e| panic!("the values of the tree read: {e}"));
-    values.extend([target, tree]);
-    Objects { nodes, values }
-}
-
-/// Assert that every node of `objects` reads, and every value of it reads
-/// whole, from the chunk store of the mount.
-fn assert_whole(started: &Started, objects: &Objects, when: &str) {
-    let cs = started.fs.content();
-    for k in &objects.nodes {
-        cs.read(&metadata::store_io::to_id(k)).unwrap_or_else(|e| panic!("{when}: node {k:?}: {e}"));
-    }
-    for k in &objects.values {
-        metadata::store_io::get_value(cs, k).unwrap_or_else(|e| panic!("{when}: value {k:?}: {e}"));
-    }
-}
-
-/// One full online GC of the mount, to the end.
-fn gc_once(started: &Started) {
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    started.fs.gc_online_paced(true, &stop, &chunk_store::NoPacer, &chunk_store::NoPacer).unwrap().expect("not stopped");
-}
-
-/// The args of `root create <store> --name <name>`.
-fn create_args<'a>(store: &'a Path, name: &'a str) -> [&'a OsStr; 5] {
-    [OsStr::new("root"), OsStr::new("create"), store.as_os_str(), OsStr::new("--name"), OsStr::new(name)]
-}
-
-/// `root create <store> --name g1` while a GC of the mount is parked in its
-/// mark (`in_sweep` false) or at the start of its sweep. The create returns
-/// within [`GC_DEADLINE`] while the GC still runs, and makes the branch.
-/// The GC is released on every path (the drop of `go` ends the wait of the
-/// pacer) and joined. Every object of the branch reads after that GC and
-/// after the next one, and the branch mounts with an empty root folder.
-fn create_during_a_parked_gc(in_sweep: bool) {
-    let (dir, store, _main) = seeded();
-    let started = mount(&store);
-    let (parked_tx, parked_rx) = std::sync::mpsc::channel();
-    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-    let park = Park { parked: std::sync::Mutex::new(parked_tx), go: std::sync::Mutex::new(go_rx), once: false.into() };
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let fs = &started.fs;
-    let (run, gc) = std::thread::scope(|s| {
-        let gc = s.spawn(|| {
-            let none = chunk_store::NoPacer;
-            if in_sweep {
-                fs.gc_online_paced(false, &stop, &none, &park)
-            } else {
-                fs.gc_online_paced(false, &stop, &park, &none)
-            }
-        });
-        // The GC goes on at the drop of `go`, also when an assert fails.
-        let go = go_tx;
-        parked_rx.recv_timeout(Duration::from_secs(5)).expect("the GC parked");
-        assert!(fs.content().gc_state().active, "a GC runs");
-        let (child, out, err) = spawn(dir.path(), "create-gc", &create_args(&store, "g1"));
-        let run = wait(child, &out, &err, GC_DEADLINE);
-        assert!(fs.content().gc_state().active, "the GC still runs after the create");
-        drop(go);
-        (run, gc.join().expect("the GC thread"))
-    });
-    let g1 = printed_id(&run);
-    assert!(gc.expect("the GC works").is_some(), "the GC was not stopped");
-    let objects = objects_of(&started, &g1);
-    assert_whole(&started, &objects, "after the GC");
-    gc_once(&started);
-    assert_whole(&started, &objects, "after the next GC");
-    unmount(started);
-    let started = mount_ref(&store, "g1");
-    assert_eq!(root_names(&started), Vec::<String>::new(), "the branch has an empty root folder");
-    unmount(started);
-}
-
-/// Review WR-02: the head lock is not held for the mark of a GC. While a GC
-/// of the mount is parked in its mark, `root commit --snapshot` (with a
-/// change), `root clone` and `pin add --ref` of the mounted ref return
-/// within [`GC_DEADLINE`] and work, and the GC still runs after them. The
-/// GC is released on every path and joined; then the commit timer commits.
-#[test]
-fn head_requests_return_during_a_gc_parked_in_the_mark() {
-    let (dir, store, _main) = seeded();
-    let started = mount(&store);
-    write_file(&started.fs, "change.txt", b"change");
-    let (parked_tx, parked_rx) = std::sync::mpsc::channel();
-    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-    let park = Park { parked: std::sync::Mutex::new(parked_tx), go: std::sync::Mutex::new(go_rx), once: false.into() };
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let fs = &started.fs;
-    let (runs, gc) = std::thread::scope(|s| {
-        let gc = s.spawn(|| fs.gc_online_paced(false, &stop, &park, &chunk_store::NoPacer));
-        let go = go_tx;
-        parked_rx.recv_timeout(Duration::from_secs(5)).expect("the GC parked");
-        let mut runs = Vec::new();
-        for (tag, group, sub, extra) in [
-            ("snap-gc", "root", "commit", &["--snapshot"][..]),
-            ("clone-gc", "root", "clone", &["main", "--name", "c"][..]),
-            ("pin-gc", "pin", "add", &["--ref", "main"][..]),
-        ] {
-            let mut args: Vec<&OsStr> = vec![OsStr::new(group), OsStr::new(sub), store.as_os_str()];
-            args.extend(extra.iter().map(OsStr::new));
-            let (child, out, err) = spawn(dir.path(), tag, &args);
-            runs.push(wait(child, &out, &err, GC_DEADLINE));
-            assert!(fs.content().gc_state().active, "the GC still runs after {tag}");
-        }
-        drop(go);
-        (runs, gc.join().expect("the GC thread"))
-    });
-    for run in &runs {
-        assert_eq!(run.code, Some(0), "the command failed: {}", run.stderr);
-    }
-    assert!(gc.expect("the GC works").is_some(), "the GC was not stopped");
-    write_file(&started.fs, "after.txt", b"after");
-    slicefs_cli::commit_timer::timed_commit(&started.fs, &started.fs.commit_gate()).expect("a timer commit after the GC");
-    unmount(started);
-}
-
-/// SC3, F1: `root create` during a GC parked in its mark.
-#[test]
-fn create_during_a_gc_parked_in_the_mark() {
-    create_during_a_parked_gc(false);
-}
-
-/// SC3, F1: `root create` during a GC parked at the start of its sweep.
-#[test]
-fn create_during_a_gc_parked_in_the_sweep() {
-    create_during_a_parked_gc(true);
-}
-
-/// F1, research A1: `root create` between two parts of a partitioned GC.
-/// The part after it takes its roots after the publish (its `commit_cut`
-/// waits for `commit_lock`), so it roots the branch; the objects of the
-/// branch were put before the start of that part, so they are in its packs
-/// (`gc_begin` seals the active pack).
-#[test]
-fn create_between_two_parts_of_a_partitioned_gc() {
-    let (dir, store, _main) = seeded();
-    let started = mount(&store);
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let mut calls = 0;
-    let mut runs = None;
-    let mut before_part = || {
-        if calls == 1 {
-            let (child, out, err) = spawn(dir.path(), "create-gp", &create_args(&store, "gp"));
-            let create = wait(child, &out, &err, GC_DEADLINE);
-            // A commit and a pin between two parts wait for one commit only.
-            write_file(&started.fs, "gp.txt", b"between two parts");
-            let commit = gc_client(dir.path(), "commit-gp", &[OsStr::new("root"), OsStr::new("commit"), store.as_os_str()]);
-            let pin = gc_client(dir.path(), "pin-gp", &[OsStr::new("pin"), OsStr::new("add"), store.as_os_str(), OsStr::new("--ref"), OsStr::new("main")]);
-            runs = Some((create, commit, pin));
-        }
-        calls += 1;
-    };
-    started.fs.test_gc_partitioned(3, &stop, &mut before_part).unwrap().expect("not stopped");
-    assert_eq!(calls, 3, "one start for each part");
-    let (create, commit, pin) = runs.expect("the commands ran before the second part");
-    let gp = printed_id(&create);
-    let pin = printed_id(&pin);
-    let hash = commit_hash(&commit, "root commit");
-    assert_eq!(started.fs.meta().registry().get(&pin).map(|e| e.target), Some(hash), "the pin is at the new commit");
-    let objects = [objects_of(&started, &gp), objects_of(&started, &pin)];
-    for o in &objects {
-        assert_whole(&started, o, "after the partitioned GC");
-    }
-    gc_once(&started);
-    for o in &objects {
-        assert_whole(&started, o, "after the next GC");
-    }
-    unmount(started);
-}
-
-/// Set the verify hook of the mount to run `f` on its first call only; the
-/// counter of the calls is returned. The hook holds the file system weakly,
-/// so the mount can end.
-fn hook_once(started: &Started, f: impl Fn(&slicefs_cli::filesystem::SliceFsFilesystem) + Send + Sync + 'static) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let calls = std::sync::Arc::new(AtomicUsize::new(0));
-    let seen = std::sync::Arc::clone(&calls);
-    let weak = std::sync::Arc::downgrade(&started.fs);
-    started.fs.meta().test_set_ref_verify_hook(Some(std::sync::Arc::new(move || {
-        if seen.fetch_add(1, Ordering::SeqCst) == 0
-            && let Some(fs) = weak.upgrade()
-        {
-            f(&fs);
-        }
-    })));
-    calls
-}
-
-/// F1: a GC between the puts of the create and its publish refuses the
-/// publish, and the create makes the commit again once. Case 1: a whole GC
-/// (it sweeps the first commit; no GC runs at the publish). Case 2: a GC
-/// that begins and still runs at the publish (`GcRunning`); the second try
-/// is made during it.
-#[test]
-fn create_retries_when_a_gc_runs_between_its_puts_and_its_publish() {
-    use std::sync::atomic::Ordering;
-    let (dir, store, _main) = seeded();
-    let started = mount(&store);
-
-    let calls = hook_once(&started, |fs| {
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        fs.gc_online_paced(true, &stop, &chunk_store::NoPacer, &chunk_store::NoPacer).unwrap().expect("not stopped");
-    });
-    let g3 = printed_id(&client(dir.path(), "create-g3", &create_args(&store, "g3")));
-    gc_once(&started);
-    assert_whole(&started, &objects_of(&started, &g3), "after a GC");
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "the create made its commit twice");
-
-    let calls = hook_once(&started, |fs| {
-        fs.content().gc_begin_full().unwrap();
-    });
-    let g4 = printed_id(&client(dir.path(), "create-g4", &create_args(&store, "g4")));
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "the create made its commit twice");
-    assert!(started.fs.content().gc_state().active, "the GC of the hook still runs");
-    started.fs.content().gc_abort();
-    started.fs.meta().test_set_ref_verify_hook(None);
-    gc_once(&started);
-    assert_whole(&started, &objects_of(&started, &g4), "after a GC");
-    unmount(started);
-}
-
 // ── root delete on a mounted store (35-07) ────────────────────────────────────
 
 /// The ID of a new clone of `main` named `name` (`kind`: `branch` or `tag`).
@@ -1114,15 +856,14 @@ fn delete_outputs(dir: &Path, store: &Path, started: Option<&Started>) -> Vec<St
 }
 
 /// SC3: on a mounted store `root delete` goes to the mount, and its output
-/// is the output of the offline command (the ID and the hash masked; the
-/// JSON with `gc` null).
+/// is the output of the offline command (the ID and the hash masked).
 #[test]
 fn delete_on_a_mounted_store_goes_to_the_mount() {
     let (dir, store, _main) = seeded();
     let started = mount(&store);
     let online = delete_outputs(dir.path(), &store, Some(&started));
     assert_eq!(online[0], "deleted <id> (c); last commit <hash>\n");
-    assert_eq!(online[1], "{\"deleted\":\"<id>\",\"last_commit\":\"<hash>\",\"gc\":null}\n");
+    assert_eq!(online[1], "{\"deleted\":\"<id>\",\"last_commit\":\"<hash>\"}\n");
     assert_eq!(spool_files(&store), Vec::<String>::new(), "no spool file stays");
     unmount(started);
 
@@ -1145,30 +886,6 @@ fn delete_of_the_mounted_ref_is_refused_also_with_force() {
     }
     assert_eq!(segment_listing(&store), before, "nothing was written");
     assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
-    unmount(started);
-}
-
-/// Research F9: `root delete --gc` on a mounted store deletes in the mount,
-/// then asks the GC thread of the mount for a GC and prints its outcome.
-#[test]
-fn delete_with_gc_on_a_mounted_store_asks_the_mount() {
-    let (dir, store, _main) = seeded();
-    let started = mount(&store);
-    let c = clone_of_main(dir.path(), &store, "c", "branch");
-    let run = command(dir.path(), "delete-gc", false, "root", "delete", &store, &["c", "--gc"]);
-    assert_eq!(run.code, Some(0), "{}", run.stderr);
-    let lines: Vec<&str> = run.stdout.lines().collect();
-    assert_eq!(lines.len(), 2, "{}", run.stdout);
-    assert!(lines[0].starts_with(&format!("deleted {c} (c); last commit ")), "{}", run.stdout);
-    assert!(lines[1].starts_with("GC: ok"), "{}", run.stdout);
-    assert!(started.fs.meta().registry().get(&c).is_none(), "the mount removed the ref");
-
-    let c2 = clone_of_main(dir.path(), &store, "c2", "branch");
-    let run = command(dir.path(), "delete-gc-json", true, "root", "delete", &store, &["c2", "--gc"]);
-    assert_eq!(run.code, Some(0), "{}", run.stderr);
-    let v: serde_json::Value = serde_json::from_str(&run.stdout).unwrap_or_else(|e| panic!("{e}: {}", run.stdout));
-    assert_eq!(v["deleted"], c2.to_string());
-    assert!(v["gc"].as_str().is_some_and(|g| g.starts_with("ok")), "{}", run.stdout);
     unmount(started);
 }
 
@@ -1274,47 +991,6 @@ fn pin_add_of_a_hash_that_no_ref_names_on_a_mounted_store() {
     unmount(started);
 }
 
-/// T-35-31, protocol C: during a GC of the mount, `pin add` of a hash that
-/// no ref names is refused with the `GcRunning` text and changes nothing;
-/// `pin add --ref main` in the same GC works (the target is named). Both
-/// return within [`GC_DEADLINE`] while the GC still runs.
-#[test]
-fn pin_add_of_a_hash_that_no_ref_names_during_a_gc_is_refused() {
-    let (dir, store, main) = seeded();
-    let started = mount(&store);
-    let h0 = move_main(dir.path(), &store, &started, main);
-    let (parked_tx, parked_rx) = std::sync::mpsc::channel();
-    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-    let park = Park { parked: std::sync::Mutex::new(parked_tx), go: std::sync::Mutex::new(go_rx), once: false.into() };
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let fs = &started.fs;
-    let (raw, named, registry_before, registry_after, gc) = std::thread::scope(|s| {
-        let gc = s.spawn(|| fs.gc_online_paced(false, &stop, &park, &chunk_store::NoPacer));
-        // The GC goes on at the drop of `go`, also when an assert fails.
-        let go = go_tx;
-        parked_rx.recv_timeout(Duration::from_secs(5)).expect("the GC parked");
-        // The refs only: the pass of the command moves the high-water time.
-        let refs = || fs.meta().registry().iter().cloned().collect::<Vec<_>>();
-        let registry_before = refs();
-        let h0_hex = h0.to_hex();
-        let (child, out, err) = spawn(dir.path(), "pin-h0-gc", &[OsStr::new("pin"), OsStr::new("add"), store.as_os_str(), OsStr::new(&h0_hex)]);
-        let raw = wait(child, &out, &err, GC_DEADLINE);
-        let registry_after = refs();
-        let (child, out, err) = spawn(dir.path(), "pin-ref-gc", &[OsStr::new("pin"), OsStr::new("add"), store.as_os_str(), OsStr::new("--ref"), OsStr::new("main")]);
-        let named = wait(child, &out, &err, GC_DEADLINE);
-        assert!(fs.content().gc_state().active, "the GC still runs after both commands");
-        drop(go);
-        (raw, named, registry_before, registry_after, gc.join().expect("the GC thread"))
-    });
-    let want = format!("a GC is running and target {} is not the head and no ref names it; retry after the GC", h0.to_hex());
-    assert!(refused(&raw).contains(&want), "{}", raw.stderr);
-    assert_eq!(registry_after, registry_before, "the refused pin changed no ref");
-    let p = printed_id(&named);
-    assert!(gc.expect("the GC works").is_some(), "the GC was not stopped");
-    assert_eq!(started.fs.meta().registry().get(&p).map(|e| e.target), Some(started.fs.meta().registry().get(&main).unwrap().target));
-    unmount(started);
-}
-
 /// LIVE-02: a tag mount refuses `pin add` and `pin rm` with the read-only
 /// text and writes nothing.
 #[test]
@@ -1334,157 +1010,6 @@ fn pin_add_and_rm_on_a_tag_mount_are_refused() {
     unmount(started);
 }
 
-// ── Every root and pin command during a GC (35-08, SC3) ───────────────────────
-
-/// A client run that must end within [`GC_DEADLINE`]. The tag names the
-/// command in each failure.
-fn gc_client(dir: &Path, tag: &str, args: &[&OsStr]) -> Run {
-    let (mut child, out, err) = spawn(dir, tag, args);
-    let t = Instant::now();
-    let status = loop {
-        if let Some(s) = child.try_wait().unwrap() {
-            break s;
-        }
-        if t.elapsed() > GC_DEADLINE {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("{tag}: the client ran for more than {GC_DEADLINE:?}; stderr: {}", std::fs::read_to_string(&err).unwrap_or_default());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    eprintln!("{tag}: {} ms", t.elapsed().as_millis());
-    Run { code: status.code(), stdout: std::fs::read_to_string(&out).unwrap(), stderr: std::fs::read_to_string(&err).unwrap() }
-}
-
-/// The commit hash on the first line of a `root commit` run that must
-/// succeed.
-fn commit_hash(run: &Run, tag: &str) -> slicefs_traits::key::ObjectKey {
-    assert_eq!(run.code, Some(0), "{tag}: {}", run.stderr);
-    let line = run.stdout.lines().next().unwrap_or_default();
-    assert_eq!(line.len(), 66, "{tag}: a hash of 66 hex digits: {}", run.stdout);
-    slicefs_traits::key::ObjectKey::from_hex(line).unwrap_or_else(|| panic!("{tag}: a hash: {}", run.stdout))
-}
-
-/// Where the GC of [`matrix`] parks.
-#[derive(Clone, Copy, Debug)]
-enum Phase {
-    Mark,
-    Sweep,
-}
-
-/// SC3, LIVE-01: every root and pin command against a GC of the mount that
-/// is parked in its mark or at the start of its sweep. Before the GC, `main`
-/// moves off its first commit `h_raw` (a write and `root commit`), so no ref
-/// names `h_raw`; then the clone `c1` and the pin `p1`. While the GC is
-/// parked, each command returns within [`GC_DEADLINE`] with its exact
-/// outcome: `pin add <h_raw>` is refused with the `GcRunning` text
-/// (protocol C), every other command works. The GC is released on every
-/// path (the drop of `go`) and joined. Each new ref reads whole after that
-/// GC and after one more, and `slicefs scrub` finds no damage after the
-/// unmount.
-fn matrix(phase: Phase) {
-    let (dir, store, main) = seeded();
-    let d = dir.path();
-    let started = mount(&store);
-    let h_raw = move_main(d, &store, &started, main);
-    let c1 = clone_of_main(d, &store, "c1", "branch");
-    let p1 = printed_id(&command(d, "pin-p1", false, "pin", "add", &store, &["--ref", "main", "--name", "p1"]));
-    assert!(started.fs.meta().registry().iter().all(|e| e.target != h_raw), "no ref names h_raw");
-    let h1 = started.fs.meta().registry().get(&main).unwrap().target;
-
-    let (parked_tx, parked_rx) = std::sync::mpsc::channel();
-    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
-    let park = Park { parked: std::sync::Mutex::new(parked_tx), go: std::sync::Mutex::new(go_rx), once: false.into() };
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let fs = &started.fs;
-    let h_raw_hex = h_raw.to_hex();
-    let (runs, gc) = std::thread::scope(|s| {
-        let gc = s.spawn(|| {
-            let none = chunk_store::NoPacer;
-            match phase {
-                Phase::Mark => fs.gc_online_paced(false, &stop, &park, &none),
-                Phase::Sweep => fs.gc_online_paced(false, &stop, &none, &park),
-            }
-        });
-        // The GC goes on at the drop of `go`, also when an assert fails.
-        let go = go_tx;
-        parked_rx.recv_timeout(Duration::from_secs(5)).expect("the GC parked");
-        assert!(fs.content().gc_state().active, "a GC runs");
-        let st = store.as_os_str();
-        let o = OsStr::new;
-        let mut runs = std::collections::BTreeMap::new();
-        let mut run = |tag: &'static str, args: &[&OsStr]| {
-            runs.insert(tag, gc_client(d, tag, args));
-        };
-        run("root list", &[o("root"), o("list"), st]);
-        run("pin list", &[o("pin"), o("list"), st]);
-        run("root create g1", &[o("root"), o("create"), st, o("--name"), o("g1")]);
-        run("root set", &[o("root"), o("set"), st, o("main"), o("color"), o("blue")]);
-        run("root unset", &[o("root"), o("unset"), st, o("main"), o("color")]);
-        run("root clone g2", &[o("root"), o("clone"), st, o("main"), o("--name"), o("g2")]);
-        run("root delete c1", &[o("root"), o("delete"), st, o("c1")]);
-        write_file(fs, "during.txt", b"a write during the GC");
-        run("root commit -m", &[o("root"), o("commit"), st, o("-m"), o("during")]);
-        run("root commit --snapshot g3", &[o("root"), o("commit"), st, o("--snapshot"), o("--name"), o("g3")]);
-        run("pin add --ref g4", &[o("pin"), o("add"), st, o("--ref"), o("main"), o("--name"), o("g4")]);
-        run("pin add h_raw", &[o("pin"), o("add"), st, o(&h_raw_hex)]);
-        run("pin rm p1", &[o("pin"), o("rm"), st, o("p1")]);
-        assert!(fs.content().gc_state().active, "the GC still runs after every command");
-        drop(go);
-        (runs, gc.join().expect("the GC thread"))
-    });
-    assert!(gc.expect("the GC works").is_some(), "the GC was not stopped");
-
-    for tag in ["root list", "pin list", "root set", "root unset", "root delete c1", "pin rm p1"] {
-        assert_eq!(runs[tag].code, Some(0), "{tag}: {}", runs[tag].stderr);
-    }
-    let g1 = printed_id(&runs["root create g1"]);
-    let g2 = printed_id(&runs["root clone g2"]);
-    let g4 = printed_id(&runs["pin add --ref g4"]);
-    let during = commit_hash(&runs["root commit -m"], "root commit -m");
-    let snap = &runs["root commit --snapshot g3"];
-    assert_eq!(commit_hash(snap, "root commit --snapshot"), during, "no change after the commit: the same hash");
-    let g3 = RefId::parse(snap.stdout.lines().nth(1).unwrap_or_default()).unwrap_or_else(|| panic!("a tag ID: {}", snap.stdout));
-    let raw = &runs["pin add h_raw"];
-    let want = format!("a GC is running and target {h_raw_hex} is not the head and no ref names it; retry after the GC");
-    assert!(refused(raw).contains(&want), "pin add h_raw: {}", raw.stderr);
-
-    let registry = started.fs.meta().registry();
-    assert_eq!(registry.get(&main).map(|e| e.target), Some(during), "main is at the commit of the GC time");
-    assert!(registry.get(&main).is_some_and(|e| !e.props.contains_key("color")), "set, then unset");
-    assert!(registry.get(&c1).is_none() && registry.get(&p1).is_none(), "c1 and p1 are gone");
-    assert!(registry.iter().all(|e| e.target != h_raw), "the refused pin made no ref");
-    for (id, target, what) in [(g2, h1, "g2"), (g3, during, "g3"), (g4, during, "g4")] {
-        assert_eq!(registry.get(&id).map(|e| e.target), Some(target), "{what} is at the commit of main at its time");
-    }
-    let objects: Vec<Objects> = [g1, g2, g3, g4].iter().map(|id| objects_of(&started, id)).collect();
-    for o in &objects {
-        assert_whole(&started, o, "after the GC");
-    }
-    gc_once(&started);
-    for o in &objects {
-        assert_whole(&started, o, "after the next GC");
-    }
-    unmount(started);
-    let scrub = client(d, "scrub", &[OsStr::new("scrub"), store.as_os_str()]);
-    assert_eq!(scrub.code, Some(0), "scrub finds no damage: {} {}", scrub.stdout, scrub.stderr);
-}
-
-/// SC3: every root and pin command returns while a GC of the mount is
-/// parked in its mark.
-#[test]
-fn every_command_returns_while_a_gc_is_parked_in_the_mark() {
-    matrix(Phase::Mark);
-}
-
-/// SC3: every root and pin command returns while a GC of the mount is
-/// parked at the start of its sweep (it holds the GC lock of the chunk
-/// store then).
-#[test]
-fn every_command_returns_while_a_gc_is_parked_in_the_sweep() {
-    matrix(Phase::Sweep);
-}
-
 // ── A commit between the read of a target and the write of a ref (WR-02) ────
 
 /// The result of [`with_a_commit_in_the_gap`].
@@ -1497,27 +1022,13 @@ struct Gap {
     main: RefId,
 }
 
-/// What moves the head in the gap of [`with_a_commit_in_the_gap`].
-#[derive(Clone, Copy)]
-enum Mover {
-    /// A commit of the commit timer.
-    Timer,
-    /// A full online GC: its start makes a commit.
-    Gc,
-}
-
 /// Run `slicefs <group> <sub> <store> <extra...>` on a mount with a change.
 /// The request reads a target of the mounted ref, then writes a ref at it.
-/// Between the two, the request hook starts `mover` (with one more change)
-/// on another thread and waits for it for up to 500 ms. The command must
+/// Between the two, the request hook starts a timer commit (with one more
+/// change) on another thread and waits for it for up to 500 ms. The command must
 /// work, and its ref must go in with no verify of the state: no commit moves
 /// the head between the read and the write.
 fn with_a_commit_in_the_gap(tag: &str, group: &str, sub: &str, extra: &[&str]) -> Gap {
-    with_a_mover_in_the_gap(Mover::Timer, tag, group, sub, extra)
-}
-
-/// [`with_a_commit_in_the_gap`] with the mover `mover`.
-fn with_a_mover_in_the_gap(mover: Mover, tag: &str, group: &str, sub: &str, extra: &[&str]) -> Gap {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     let (dir, store, main) = seeded();
@@ -1540,16 +1051,7 @@ fn with_a_mover_in_the_gap(mover: Mover, tag: &str, group: &str, sub: &str, extr
         let (tx, rx) = std::sync::mpsc::channel();
         *slot = Some(std::thread::spawn(move || {
             write_file(&fs, "later.txt", b"later");
-            match mover {
-                Mover::Timer => {
-                    slicefs_cli::commit_timer::timed_commit(&fs, &fs.commit_gate()).expect("the timer commit");
-                }
-                Mover::Gc => {
-                    let stop = std::sync::atomic::AtomicBool::new(false);
-                    let gc = fs.gc_online_paced(true, &stop, &chunk_store::NoPacer, &chunk_store::NoPacer);
-                    assert!(gc.expect("the GC works").is_some(), "the GC was not stopped");
-                }
-            }
+            slicefs_cli::commit_timer::timed_commit(&fs, &fs.commit_gate()).expect("the timer commit");
             let _ = tx.send(());
         }));
         // With no head lock, the commit ends in this wait.
@@ -1583,28 +1085,6 @@ fn snapshot_tags_its_commit_with_a_timer_commit_in_the_gap() {
     let tag = RefId::parse(lines.next().expect("the tag line")).expect("a tag ID");
     assert_eq!(gap_target(&gap, &tag).to_hex(), commit, "the tag is at the printed commit");
     assert_ne!(commit, gap.before.to_hex(), "the request made a new commit");
-    crash(gap.started);
-}
-
-/// Review WR-02: `root commit --snapshot` with a GC in the gap. The start
-/// of the GC waits for the head lock, so the tag is at the printed commit,
-/// and the GC runs to its end after the request.
-#[test]
-fn snapshot_tags_its_commit_with_a_gc_start_in_the_gap() {
-    let gap = with_a_mover_in_the_gap(Mover::Gc, "snap-gc-gap", "root", "commit", &["--snapshot"]);
-    let mut lines = gap.run.stdout.lines();
-    let commit = lines.next().expect("the commit line");
-    let tag = RefId::parse(lines.next().expect("the tag line")).expect("a tag ID");
-    assert_eq!(gap_target(&gap, &tag).to_hex(), commit, "the tag is at the printed commit");
-    crash(gap.started);
-}
-
-/// Review WR-02: `root clone` of the mounted ref with a GC in the gap.
-#[test]
-fn clone_of_the_mounted_ref_with_a_gc_start_in_the_gap() {
-    let gap = with_a_mover_in_the_gap(Mover::Gc, "clone-gc-gap", "root", "clone", &["main", "--name", "c"]);
-    let id = printed_id(&gap.run);
-    assert_eq!(gap_target(&gap, &id), gap.before, "the clone is at the target that the request read");
     crash(gap.started);
 }
 

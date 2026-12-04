@@ -1459,7 +1459,7 @@ mod tests {
         assert_eq!(printed(&create, &format!(r#"{{"id":"{A}","target":"bb"}}"#)), Some(vec![A.into(), "bb".into()]));
         assert_eq!(printed(&create, "not json"), None);
         let del = RefOp::Delete { id: A.into() };
-        assert_eq!(printed(&del, &format!(r#"{{"deleted":"{A}","last_commit":"bb","gc":null}}"#)), Some(vec![A.into()]));
+        assert_eq!(printed(&del, &format!(r#"{{"deleted":"{A}","last_commit":"bb"}}"#)), Some(vec![A.into()]));
         let commit = RefOp::Commit { before: "aa".into() };
         assert_eq!(printed(&commit, &format!(r#"{{"ref":"{MAIN}","commit":"h1","new":true,"tag":null}}"#)), Some(vec!["h1".into()]));
         let snap = RefOp::Snapshot { name: "c1-1".into(), before: "aa".into() };

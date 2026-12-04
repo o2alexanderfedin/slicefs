@@ -16,8 +16,7 @@
 //! The body is JSON with `schema` 1. Both sides look every [`POLL`]. No
 //! reply is synced: a reply is not durable state.
 //!
-//! One thread (`slicefs-ctl`) serves the requests, one at a time. It is not
-//! the GC thread: `gc.request` stays for GC only. The thread holds an
+//! One thread (`slicefs-ctl`) serves the requests, one at a time. The thread holds an
 //! exclusive `flock` on `ctl/server.lock` for its whole life; that lock is
 //! the sign of a live server. The kernel frees it when the process ends,
 //! also at a crash. A client sends only when the lock is held, and on each
@@ -25,7 +24,7 @@
 //!
 //! A mount start (a writable mount, and a tag or pin mount of a writable
 //! store) does three steps in this order, after the root lock and before
-//! the flusher, the online GC and the commit timer start ([`prepare`]):
+//! the flusher and the commit timer start ([`prepare`]):
 //! make `ctl/` with mode 0700 (or set that mode; a `ctl/` of another user
 //! refuses the mount), remove every file in it except a regular
 //! `server.lock`, then take the lock. The thread starts last
@@ -104,9 +103,7 @@ pub(crate) enum Op {
     /// `root create`: a branch named `name` at a new commit of an empty
     /// tree.
     Create { name: Option<String> },
-    /// `root delete` of the ref that `sel` names. No `gc`: the request
-    /// thread never runs a GC (research F9); the client asks the GC thread
-    /// of the mount after the reply.
+    /// `root delete` of the ref that `sel` names.
     Delete { sel: String, force: bool },
     /// `pin add`: a pin at the commit `hash` or at the target of the ref
     /// `from_ref`, with `name` and the TTL `ttl`.
@@ -337,7 +334,7 @@ fn handle(fs: &SliceFsFilesystem, store: &Path, node_id: [u8; 16], op: Op) -> (R
                 fs,
                 store,
                 &mut notes,
-                |view| crate::roots::decide_delete(view, store, &sel, force, false),
+                |view| crate::roots::decide_delete(view, store, &sel, force),
                 |meta, plan| crate::roots::act_delete(&crate::roots::Ctx { meta, store, node_id }, &plan, |_| Ok(())),
             );
             (r.map(Reply::Deleted).map_err(|e| e.to_string()), notes)

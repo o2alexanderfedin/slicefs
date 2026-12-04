@@ -714,11 +714,11 @@ commit <store>` first, then the clone.
 
 With `--json`, the command prints `{"id": ..., "target": ...}`.
 
-## `slicefs root delete <store> <ref> [--force] [--gc]`
+## `slicefs root delete <store> <ref> [--force]`
 
-Deletes one ref and prints its last commit. The command frees no object. The
-next GC frees the objects that no other ref holds. With `--gc`, the command
-runs a GC after the delete. An exception is the branch that the head of the
+Deletes one ref and prints its last commit. The command frees no object.
+Object collection is off for now (see [Space and GC](#space-and-gc)), so the
+objects that no other ref holds stay in the store. An exception is the branch that the head of the
 store belongs to (on a store that no mount holds): its last commit
 stays the head, and a GC keeps the head. The next mount keeps that state as a
 temporary branch (see [A head that no ref names](#a-head-that-no-ref-names)).
@@ -729,10 +729,8 @@ On success, the command prints one line:
 deleted <id> (<name>); last commit <66 hex digits>
 ```
 
-A ref with no name has no `(<name>)` part. With `--gc`, a second line follows
-with `GC: ` and the counts of the GC. With `--json`, the command prints
-`{"deleted": ..., "last_commit": ..., "gc": ...}`. The value of `gc` is the
-text of the GC counts with `--gc`, and `null` without it.
+A ref with no name has no `(<name>)` part. With `--json`, the command prints
+`{"deleted": ..., "last_commit": ...}`. The option `--gc` is gone.
 
 The command stops and deletes nothing in these cases (see
 [What a refused command writes](#what-a-refused-command-writes)):
@@ -745,11 +743,10 @@ The command stops and deletes nothing in these cases (see
 | The ref is the only branch | `ref <id> is the last branch; add --force to delete it` |
 | Both | `ref <id> is the default branch and the last branch; add --force to delete it` |
 | The ref is the owner branch and a crash left a write log | `ref <id> is the branch that the store head belongs to, and the store has a write log that a crash left; mount the store once so the log is replayed, then retry` |
-| `--gc` and a crash left a write log | `--gc is refused: the store has a write log that a crash left; mount the store once so the log is replayed, then retry` |
 
 A tag, a pin and a temp ref are never the last branch. `--force` removes the
 three refusals about the default branch and the last branch. The other
-refusals stay. The two refusals about a write log come only from the
+refusals stay. The refusal about a write log comes only from the
 command on a store that no mount holds: on a mounted store, the write log is
 the live log of the mount.
 
@@ -767,19 +764,6 @@ of the ref with the ID of the mounted ref first, and it also checks the lock
 of the ref. A tag or a pin mount refuses the command (see the section on a
 mounted store).
 
-With `--gc` on a mounted store, the mount runs only the delete. Then the
-command asks the GC thread of the mount for a GC (as `slicefs gc` does on a
-mounted store) and waits for the end of that GC. The second line is:
-
-```
-GC: <outcome>
-```
-
-`<outcome>` is the outcome line of the GC of the mount. It starts with `ok`.
-With `--json`, the value of `gc` is that outcome line. When the outcome does
-not start with `ok`, or the request to the GC thread fails, the command
-stops with the message below. `<reason>` is that outcome or the error of the
-request. The ref is gone.
 
 ### The owner branch and the default branch
 
@@ -1498,9 +1482,6 @@ for the requests before it. The server and the command look for files every
   and still runs at its end, the command stops after the read with the same
   message (see the errors of `pin add`).
 - `root create` works during a GC (see "root create during a GC").
-- `root delete --gc`: the mount answers the delete first. Then the command
-  asks the GC thread of the mount for a GC, and waits for that GC. When a GC
-  runs at that time, the command waits for it first.
 - `root list` and `pin list` wait for no commit and no GC: the mount
   copies the refs that it holds in RAM.
 - An unmount waits for the request that runs at that time, then makes its
@@ -1677,9 +1658,11 @@ records too, and the next commit of the mount saves them.
 ## Space and GC
 
 A command that deletes a ref (`root delete`, `pin rm`, the expiry pass) frees
-no object. The next GC frees them. `root delete --gc` runs a GC right after
-the delete: an offline GC, or on a mounted store the GC of the mount. A GC
-frees an object only when no ref and no head commit holds it.
+no object. Object collection is off until the store engine collector is on
+(phase 41): `slicefs gc` runs the expiry pass only and deletes no object, and
+a mount runs no GC. A store keeps the objects of deleted refs for now. The
+option `root delete --gc` is gone. `mount --gc-interval` is still accepted,
+has no effect, and prints a note when its value is not 0.
 
 A pin keeps all files of its commit through every GC, also when the branch that
 made the commit has new commits.
@@ -1695,7 +1678,7 @@ commit. The next mount, of any ref, replays the log onto the ref that owns it an
 commits it, then opens the ref that was asked for (see the section on the write
 log of a mount). `slicefs root commit <store>` replays the log without a mount
 (see the section on `root commit`). Two commands need a replay of the log first,
-by one mount or by `root commit`: `root delete --gc`, and `root delete` of the
+by one mount or by `root commit`: `root delete` of the
 owner branch of the head. `root list`, `root log` and `pin list` read the last committed state.
 
 After a crash of a temp mount, the next mount replays the log onto the temp ref

@@ -858,8 +858,6 @@ enum Window {
     RootEmpty,
     /// The commit is done.
     Done,
-    /// The commit is done, and an online GC ran beside its finish.
-    GcDuringFinish,
 }
 
 /// The `cutmap-` objects of one generation of `cut_window_scenario`.
@@ -1102,17 +1100,6 @@ fn cut_window_scenario(fs: &SliceFsFilesystem, store: &Path, w: Window) {
             assert!(at_cut.get_inode(late).is_err() && at_cut.get_manifest(late).is_err(),
                 "late.bin is not in the committed root");
         }
-        Window::GcDuringFinish => {
-            // An online GC starts while the commit finishes: it waits for
-            // the root, then marks and sweeps beside the requests.
-            let stop = std::sync::atomic::AtomicBool::new(false);
-            std::thread::scope(|s| {
-                let gc = s.spawn(|| fs.gc_online(&stop));
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                fs.commit_cut_finish(cut).unwrap();
-                assert!(matches!(gc.join().unwrap(), Ok(Some(_))), "the GC completes");
-            });
-        }
     }
     // One more request on each open handle after the stop.
     put(fs, fh, &mut model, 3000, &[0x33; 100]);
@@ -1129,8 +1116,7 @@ fn a_crash_between_the_cut_and_the_root_replays() {
     for config in [WalConfig::PerOp, WalConfig::FlushOnFsync, WalConfig::Periodic { interval_secs: 1 }] {
         for w in [Window::AfterCut, Window::AfterApply, Window::AfterNodes, Window::AfterInstall,
                   Window::BeforePreRootSync, Window::AfterSyncs, Window::AfterRoot,
-                  Window::RootTorn, Window::RootHeaderOnly, Window::RootEmpty, Window::Done,
-                  Window::GcDuringFinish] {
+                  Window::RootTorn, Window::RootHeaderOnly, Window::RootEmpty, Window::Done] {
             // One thread per run, and the crashed mount on a thread of its
             // own: a window that forgets the cut keeps its lock (a crash
             // does), and so its entry in the thread's lock-order stack, which

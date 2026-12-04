@@ -145,6 +145,23 @@ pub const GC_TMP_DIR: &str = "gc-tmp";
 /// that a writer fills now (#207). A writable open removes it.
 pub const IDX_TMP_DIR: &str = "idx-tmp";
 
+/// The available and total bytes of the file system that holds `path`
+/// (`statvfs`); `None` on an error or a file system that reports no blocks
+/// (some do on macOS). The temp space check of the sorters of the chunk
+/// store (`chunk_store::Options::gc_free_space`), which `slicefs scrub` uses.
+pub fn fs_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid C string and `sv` a valid out buffer.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut sv) } != 0 || sv.f_blocks == 0 {
+        return None;
+    }
+    // (f64: the field types differ between macOS and Linux; exact up to 2^53.)
+    let unit = sv.f_frsize as f64;
+    Some(((sv.f_bavail as f64 * unit) as u64, (sv.f_blocks as f64 * unit) as u64))
+}
+
 /// Open the content store of `store` to write. The header check comes
 /// first (`Want::Write`): a new store gets its header durably before the
 /// chunk store makes `packs/`; a store that this build may not write is
@@ -158,7 +175,7 @@ pub fn open(store: &Path) -> std::io::Result<Content> {
 fn open_with_salt(store: &Path) -> std::io::Result<(Content, Option<[u8; 32]>)> {
     let opened = header::check(store, Want::Write)?;
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
-    let opts = Options { gc_tmp_dir: Some(store.join(GC_TMP_DIR)), idx_tmp_dir: Some(store.join(IDX_TMP_DIR)), gc_free_space: Some(crate::gc_pacing::fs_space), ..Options::default() };
+    let opts = Options { gc_tmp_dir: Some(store.join(GC_TMP_DIR)), idx_tmp_dir: Some(store.join(IDX_TMP_DIR)), gc_free_space: Some(fs_space), ..Options::default() };
     let cs = ChunkStore::open_with(storage(store), opts).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), salt))
 }
@@ -490,5 +507,15 @@ pub(crate) mod tests {
             assert!(err.contains("FORMAT is missing"), "{err}");
         }
         assert!(!d.path().join(FORMAT_FILE).exists(), "no header is written");
+    }
+
+    /// The free-space reader gives (available, total) for a real folder and
+    /// `None` for a path that does not exist.
+    #[test]
+    fn fs_space_reads_a_folder_and_not_a_missing_path() {
+        let d = tempfile::TempDir::new().unwrap();
+        let (avail, total) = fs_space(d.path()).expect("a folder has a size");
+        assert!(total > 0 && avail <= total, "{avail} of {total}");
+        assert_eq!(fs_space(&d.path().join("missing")), None);
     }
 }
