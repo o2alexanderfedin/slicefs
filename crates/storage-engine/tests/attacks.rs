@@ -537,3 +537,73 @@ fn a_takeover_finishes_the_tag() {
     ]);
     good(&sim, "t", &blob(3));
 }
+
+/// The first collector sleeps in its delete. The second one takes over and
+/// dies at once. A writer then finds a whole store, and stores an object that
+/// the first one is about to delete (A2).
+#[test]
+fn a_delete_that_comes_late_hurts_nobody() {
+    let mut swaps = 0;
+    let sim = Sim::new(1, move |c, _| match (c.actor, c.op, c.key) {
+        (1, "delete", _) => Fate::Stall(300 * S),
+        (2, "swap", "gc/state") => {
+            swaps += 1;
+            match swaps {
+                1 => Fate::KillAfter,
+                _ => Fate::Go,
+            }
+        }
+        _ => Fate::Go,
+    });
+    dead_objects(&sim, 8);
+    sim.run(vec![
+        Box::new(|h: Arc<Host>| {
+            let s = store(&h);
+            s.clock.sleep(150 * S);
+            let w = Writer::open(&s).unwrap();
+            let root = w.put(&blob(3)).unwrap();
+            w.publish("t", root, 0, b"").unwrap();
+            w.close().unwrap();
+        }),
+        Box::new(|h| {
+            let _ = collect(&store(&h), &TestRefs, &options());
+        }),
+        Box::new(|h| {
+            let s = store(&h);
+            s.clock.sleep(5 * S);
+            collect(&s, &TestRefs, &options()).unwrap_err();
+        }),
+    ]);
+    good(&sim, "t", &blob(3));
+}
+
+/// A collector that works is not replaced.
+#[test]
+fn a_live_collector_is_not_replaced() {
+    let sim = Sim::new(1, |_, _| Fate::Go);
+    dead_objects(&sim, 8);
+    sim.run(vec![
+        Box::new(|h: Arc<Host>| {
+            // It answers slowly, so the collection takes long.
+            let s = store(&h);
+            let w = Writer::open(&s).unwrap();
+            for _ in 0..4 {
+                s.clock.sleep(40 * S);
+                w.renew().unwrap();
+            }
+            w.close().unwrap();
+        }),
+        Box::new(|h| {
+            let s = store(&h);
+            s.clock.sleep(S);
+            collect(&s, &TestRefs, &options()).unwrap();
+        }),
+        Box::new(|h| {
+            let s = store(&h);
+            s.clock.sleep(10 * S);
+            let e = collect(&s, &TestRefs, &options()).unwrap_err();
+            assert!(matches!(e, Error::CollectorBusy), "{e}");
+        }),
+    ]);
+    assert!(check_end(&sim, &Shared::default()).is_empty());
+}

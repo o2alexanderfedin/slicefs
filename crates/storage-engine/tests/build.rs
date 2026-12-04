@@ -410,3 +410,24 @@ fn branches() {
     assert_eq!(s.list_branches("", None, 9).unwrap(), ["b"]);
     assert!(s.values.list(Space::Branch, "", None, 9).unwrap().len() == 2);
 }
+
+/// The process is killed after its commit and before the journal drops what
+/// the commit has. Nothing is replayed twice.
+#[test]
+fn a_commit_hides_its_records_also_when_they_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path());
+    let one = dir.path().join("one");
+    let (w, mut log) = BranchLog::open(&s, "main", &one).unwrap();
+    let a = log.append(b"a").unwrap();
+    log.append(b"b").unwrap();
+    log.sync().unwrap();
+    let file = one.join("main.journal/journal");
+    let before = fs::read(&file).unwrap();
+    let root = w.put(b"has a").unwrap();
+    log.commit(&w, root, 0, b"", Some(a)).unwrap();
+    drop((w, log));
+    fs::write(&file, before).unwrap();
+    let (_w, log) = BranchLog::open(&s, "main", &one).unwrap();
+    assert_eq!(records(&log), [b"b"]);
+}
