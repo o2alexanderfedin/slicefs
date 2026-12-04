@@ -100,6 +100,11 @@ struct Flight {
     /// The number of the next sealed pack.
     next: u64,
     packs: Vec<Sealed>,
+    /// The buffer of the last pack that went out, empty. The next open pack
+    /// uses it, so the memory of a pack is made once and not for each pack.
+    /// Packs in flight and the spare are at most `seals_in_flight`, so with
+    /// the open pack they are at most `1 + seals_in_flight` buffers.
+    spare: Vec<u8>,
 }
 
 /// A sealed pack that one thread uploads.
@@ -638,7 +643,7 @@ impl Writer {
     /// Moves the open pack to the list of sealed packs. The caller holds both
     /// locks and has checked that there is a free slot.
     fn detach(&self, open: &mut Open, fl: &mut Flight) -> Job {
-        let mut data = std::mem::take(&mut open.data);
+        let mut data = std::mem::replace(&mut open.data, std::mem::take(&mut fl.spare));
         let entries = std::mem::take(&mut open.entries);
         pack::seal(&mut data, &entries);
         let job = Job {
@@ -686,7 +691,14 @@ impl Writer {
         {
             let mut fl = lock(&self.flight);
             match &done {
-                Ok(()) => fl.packs.retain(|s| s.seq != job.seq),
+                Ok(()) => {
+                    fl.packs.retain(|s| s.seq != job.seq);
+                    // Nobody else reads this buffer now: it serves the next pack.
+                    if let Ok(mut buf) = Arc::try_unwrap(job.data) {
+                        buf.clear();
+                        fl.spare = buf;
+                    }
+                }
                 Err(_) => {
                     if let Some(s) = fl.packs.iter_mut().find(|s| s.seq == job.seq) {
                         s.busy = false;
