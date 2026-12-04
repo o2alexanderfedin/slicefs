@@ -1,0 +1,76 @@
+#!/bin/bash
+# The tests of crates/storage-s3 on real S3 servers in Docker (S3-02). The
+# servers listen on 127.0.0.1 only, on a free port, with test keys.
+#
+#   emulator.sh test [server...]   run the ignored tests (default: both servers)
+#
+# <server> is versitygw or rustfs. The script makes one container for each, with
+# a name of its own, and removes it by that name at the end, also after a failure.
+# Env: RUST_STABLE  the toolchain (default: the pin in safety.yml)
+set -euo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
+access=storage-access-key
+secret=storage-secret-key
+
+# VersityGW 1.11.0 and RustFS 1.0.7, by the digest of the multi-platform index.
+versitygw_image=versity/versitygw@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
+rustfs_image=rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+
+usage() { sed -n '2,10p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+
+create() {
+  case "$1" in
+    versitygw) docker create --name "$name" -p 127.0.0.1::7070 -v /data \
+      -e ROOT_ACCESS_KEY="$access" -e ROOT_SECRET_KEY="$secret" \
+      "$versitygw_image" --port :7070 posix /data ;;
+    rustfs) docker create --name "$name" -p 127.0.0.1::9000 -v /data \
+      -e RUSTFS_ACCESS_KEY="$access" -e RUSTFS_SECRET_KEY="$secret" \
+      -e RUSTFS_CONSOLE_ENABLE=false "$rustfs_image" /data ;;
+  esac
+}
+
+run() {
+  local name="slicefs-storage-s3-$1-$$" port i
+  create "$1" </dev/null >/dev/null
+  # shellcheck disable=SC2064
+  trap "docker rm -f -v $name >/dev/null" EXIT
+  trap 'exit 130' INT TERM HUP
+  docker start "$name" >/dev/null
+  port=$(docker port "$name" | sed -n 's/.*127\.0\.0\.1://p' | head -n 1)
+  export S3_LANE_ENDPOINT="http://127.0.0.1:$port"
+  export S3_LANE_ACCESS_KEY="$access" S3_LANE_SECRET_KEY="$secret"
+  for ((i = 0; i < 60; i++)); do
+    curl -s -o /dev/null --noproxy '*' --max-time 2 "$S3_LANE_ENDPOINT/" && break
+    sleep 0.5
+  done
+  cargo +"$RUST_STABLE" test --locked -p storage-s3 --test emulator --test emulator_memory \
+    --no-fail-fast -- --ignored --nocapture --test-threads 1 </dev/null
+}
+
+[ "${1:-}" = test ] || usage
+shift
+servers=("$@")
+[ $# -gt 0 ] || servers=(versitygw rustfs)
+for s in "${servers[@]}"; do
+  case "$s" in versitygw | rustfs) ;; *) usage ;; esac
+done
+source "$REPO/scripts/safety/toolchains.sh"
+need_toolchain "$RUST_STABLE"
+cd "$REPO"
+# Build first, so no server waits for the compiler.
+cargo +"$RUST_STABLE" test --locked -p storage-s3 --no-run </dev/null
+failed=0
+for s in "${servers[@]}"; do
+  # Not in an `if`: that would switch off `set -e` in the subshell.
+  set +e
+  (set -e; run "$s")
+  status=$?
+  set -e
+  if [ "$status" -eq 0 ]; then
+    echo "S3 $s: PASS"
+  else
+    echo "S3 $s: FAIL ($status)"
+    failed=1
+  fi
+done
+exit "$failed"

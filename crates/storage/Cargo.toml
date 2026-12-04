@@ -1,0 +1,17 @@
+[package]
+name = "storage"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Storage traits (packs, roots, journal, scratch) with a local and an in-memory backend"
+
+[dependencies]
+crc32c = "0.6"
+
+[features]
+# The tests that every backend must pass, for the test code of the backends.
+conformance = []
+
+[dev-dependencies]
+storage = { path = ".", features = ["conformance"] }
+tempfile.workspace = true
