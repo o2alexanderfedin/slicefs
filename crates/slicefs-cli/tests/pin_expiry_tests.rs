@@ -180,10 +180,10 @@ fn objects_of(store: &Path, commit: &ObjectKey, name: &str) -> Vec<chunk_store::
     chunk_store::file::file_objects(&cs, content::to_id(&manifest[0])).unwrap()
 }
 
-/// PIN-01, success criterion 4: a pin keeps its commit, and so the files of
-/// its tree, through a GC after the owner branch moved on.
+/// PIN-01: `pin add --ref` makes a pin at the commit of the ref, and the pin
+/// stays a root of the registry after the owner branch moved on.
 #[test]
-fn a_pin_keeps_its_commit_through_gc() {
+fn a_pin_at_a_ref_keeps_its_commit_after_the_owner_branch_moved_on() {
     let (_dir, store, a_bytes) = seeded();
     let old = head(&store).commit;
     let out = pin("add", &store, &["--ref", "main", "--name", "keep"]);
@@ -199,8 +199,6 @@ fn a_pin_keeps_its_commit_through_gc() {
     assert_ne!(new, old);
     assert!(file_in(&store, &new, "a.bin").is_none(), "main no longer has a.bin");
 
-    let out = run(&["gc", store.to_str().unwrap()]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let target = registry_of(&store).get(&id).unwrap().target;
     assert_eq!(target, old);
     assert!(file_in(&store, &target, "a.bin").as_deref() == Some(a_bytes.as_slice()), "a.bin of the pin is damaged");
@@ -240,23 +238,16 @@ fn pin_list_shows_pins_only() {
     assert!(!text.contains("main"), "{text}");
 }
 
-/// PIN-01, MNT-02: `pin rm` removes the pin; the next GC frees what only the
-/// pin kept. It prints the commit of the pin and removes the lock file.
+/// PIN-01, MNT-02: `pin rm` removes the pin. It prints the commit of the pin
+/// and removes the lock file, and frees no object.
 #[test]
-fn pin_rm_then_gc_frees_the_pinned_data() {
+fn pin_rm_removes_the_pin_and_its_lock_file() {
     let (_dir, store, a_bytes) = seeded();
     let old = head(&store).commit;
     let id = pin_main(&store, "keep");
     move_on(&store);
     let a_objects = objects_of(&store, &old, "a.bin");
     assert!(a_objects.len() > 10, "{}", a_objects.len());
-
-    // GC with the pin: every object of a.bin stays.
-    assert!(run(&["gc", store.to_str().unwrap()]).status.success());
-    {
-        let cs = content::open_read_only(&store).unwrap();
-        assert!(a_objects.iter().all(|o| cs.read(o).is_ok()), "an object of a.bin is gone while the pin holds it");
-    }
     assert!(file_in(&store, &old, "a.bin").as_deref() == Some(a_bytes.as_slice()));
 
     let out = pin("rm", &store, &["keep"]);
@@ -265,14 +256,8 @@ fn pin_rm_then_gc_frees_the_pinned_data() {
     assert!(registry_of(&store).get(&id).is_none());
     assert!(!slicefs_cli::roots::RootLock::path(&store, &id).exists(), "the lock file is removed");
     // `pin rm` frees nothing itself.
-    {
-        let cs = content::open_read_only(&store).unwrap();
-        assert!(a_objects.iter().all(|o| cs.read(o).is_ok()), "pin rm freed an object");
-    }
-
-    assert!(run(&["gc", store.to_str().unwrap()]).status.success());
     let cs = content::open_read_only(&store).unwrap();
-    assert!(a_objects.iter().all(|o| cs.read(o).is_err()), "an object of a.bin is still in the store");
+    assert!(a_objects.iter().all(|o| cs.read(o).is_ok()), "pin rm freed an object");
 }
 
 /// T-33-27: `pin rm` takes pins only. A branch that is not the default (the
@@ -376,10 +361,10 @@ fn state_of(store: &Path) -> (Vec<u8>, ObjectKey, usize, u64) {
 /// PIN-01: a full commit hash (66 hex digits) makes a pin, in lower or upper
 /// case. The commit is named by no ref at that time (the owner branch moved
 /// on, and no GC ran), so the first add is the raw-hash path of protocol C:
-/// the closure is verified. The pin then keeps the old files through a GC.
+/// the closure is verified.
 #[test]
 fn pin_add_takes_a_full_commit_hash() {
-    let (_dir, store, a_bytes) = seeded();
+    let (_dir, store, _) = seeded();
     let old = head(&store).commit;
     move_on(&store);
     assert!(registry_of(&store).iter().all(|e| e.target != old), "no ref names the old commit");
@@ -402,9 +387,6 @@ fn pin_add_takes_a_full_commit_hash() {
     assert_eq!(j["target"], hex);
     assert!(j["expires_at"].is_null(), "{j}");
     assert_eq!(j["id"].as_str().unwrap().len(), 36);
-
-    assert!(run(&["gc", store.to_str().unwrap()]).status.success());
-    assert!(file_in(&store, &old, "a.bin").as_deref() == Some(a_bytes.as_slice()), "a.bin of the pinned hash is damaged");
 }
 
 /// T-33-25: a hash that is not 66 hex digits, a key that is not a commit and
@@ -874,10 +856,10 @@ fn mount_start_removes_ended_refs() {
 
 // ── Offline gc and the pass (PIN-02) ─────────────────────────────────────────
 
-/// T-33-33: offline `gc` removes an ended pin before it takes its roots, so
-/// the data that only the pin held is freed in the same run.
+/// T-33-33: offline `gc` removes an ended pin and says that no object was
+/// deleted (object collection is off).
 #[test]
-fn offline_gc_runs_the_expiry_pass_first() {
+fn offline_gc_runs_the_expiry_pass() {
     let (_dir, store, _) = seeded();
     let old = head(&store).commit;
     let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
@@ -894,31 +876,23 @@ fn offline_gc_runs_the_expiry_pass_first() {
     let out = run(&["gc", store.to_str().unwrap()]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("removed expired ref {id}")), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("expiry: removed 1 ended ref(s)") && text.contains(slicefs_cli::gc::OFF_LINE), "{text}");
     assert!(registry_of(&store).get(&id).is_none(), "the ended pin is gone");
     let cs = content::open_read_only(&store).unwrap();
-    assert!(a_objects.iter().all(|o| cs.read(o).is_err()), "an object of a.bin is still in the store");
+    assert!(a_objects.iter().all(|o| cs.read(o).is_ok()), "gc deleted an object of a.bin");
 }
 
 /// WR-03: the expiry pass of offline `gc` fails (here `roots` is a file, so
 /// the lock of the ended pin cannot be made; a full disk fails the same way).
-/// The GC does not stop: it prints a note and frees the garbage with the
-/// refs that the store has. The pin stays, and the next `gc` removes it.
+/// The command does not fail: it prints a note and the off line. The pin
+/// stays, and the next `gc` removes it.
 #[test]
 fn offline_gc_goes_on_when_the_expiry_pass_fails() {
     let (_dir, store, _) = seeded();
-    let old = head(&store).commit;
     let ended = ref_at(&store, RefKind::Pin, "old", 1, base(), &[("expires", "1")]);
     let id = ended.id;
     plant(&store, vec![ended]);
-    move_on(&store);
-    // The second move makes `b.bin` garbage: no ref holds the commit that has it.
-    let mid = head(&store).commit;
-    let b_objects = objects_of(&store, &mid, "b.bin");
-    let fs = open_fs(&store);
-    fs.simulate_unlink(1, "b.bin").unwrap();
-    write_file(&fs, "c.bin", &data(9, 300 << 10));
-    close_fs(fs);
-    let a_objects = objects_of(&store, &old, "a.bin");
 
     let roots = store.join("roots");
     if roots.is_dir() {
@@ -929,21 +903,15 @@ fn offline_gc_goes_on_when_the_expiry_pass_fails() {
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "{err}");
     assert!(err.contains("note: expiry skipped: "), "{err}");
-    assert!(String::from_utf8_lossy(&out.stdout).starts_with("GC"), "{}", String::from_utf8_lossy(&out.stdout));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("expiry: skipped") && text.contains(slicefs_cli::gc::OFF_LINE), "{text}");
     assert!(registry_of(&store).get(&id).is_some(), "the pin stays");
-    {
-        let cs = content::open_read_only(&store).unwrap();
-        assert!(b_objects.iter().all(|o| cs.read(o).is_err()), "the GC did not free b.bin");
-        assert!(a_objects.iter().all(|o| cs.read(o).is_ok()), "the pin holds a.bin");
-    }
 
     std::fs::remove_file(&roots).unwrap();
     let out = run(&["gc", store.to_str().unwrap()]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stderr).contains(&format!("removed expired ref {id}")), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(registry_of(&store).get(&id).is_none());
-    let cs = content::open_read_only(&store).unwrap();
-    assert!(a_objects.iter().all(|o| cs.read(o).is_err()), "an object of a.bin is still in the store");
 }
 
 /// With no ended ref, offline `gc` opens nothing for the pass: no segment is
@@ -966,6 +934,7 @@ fn offline_gc_with_nothing_ended_writes_no_segment() {
     let out = run(&["gc", store.to_str().unwrap()]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("expired"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("expiry: no ended ref"), "{}", String::from_utf8_lossy(&out.stdout));
     assert_eq!(segment_listing(&store), listing, "gc made or changed a segment");
     assert_eq!(state_of(&store), state);
     let reg = registry_of(&store);
@@ -1128,42 +1097,4 @@ fn a_command_removes_an_ended_pin_beside_a_pending_log() {
     started.stop();
     let reg = registry_of(&store);
     assert!(reg.get(&id).is_none() && reg.get(&new_id).is_some(), "the commit of the mount kept the removal and the branch");
-}
-
-/// IN-11 (a): protocol C offline. A GC that roots only the head and reads the
-/// commit object of an old state keeps that object and frees the rest of the
-/// state. `pin add <old hash>` then finds a commit that is not whole: exit 1,
-/// the text "is not whole in the store", and no change.
-#[test]
-fn pin_add_refuses_a_commit_that_is_not_whole() {
-    use std::sync::atomic::AtomicBool;
-    let (_dir, store, _) = seeded();
-    let old = head(&store).commit;
-    move_on(&store);
-    let a_objects = objects_of(&store, &old, "a.bin");
-    {
-        let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
-        let mut io = content::store_io(&store).unwrap();
-        let cs = Arc::clone(io.store());
-        let boundary = cs.gc_begin_full().unwrap();
-        let roots = state.gc_roots(&mut io).unwrap();
-        for o in chunk_store::file::file_objects(&cs, content::to_id(&old)).unwrap() {
-            cs.read(&o).unwrap();
-        }
-        let live = metadata::gc::live_objects_exact(&cs, &roots.meta_roots, &roots.file_roots, &AtomicBool::new(false)).unwrap().unwrap();
-        cs.gc_finish_full(live, boundary).unwrap();
-        drop(io);
-        cs.close().unwrap();
-    }
-    {
-        let cs = content::open_read_only(&store).unwrap();
-        assert!(metadata::commit::read_commit(&mut metadata::store_io::NodeReader(Arc::clone(&cs)), &old).is_ok(), "the commit object is there");
-        assert!(a_objects.iter().any(|o| !cs.contains(o)), "an object of a.bin was freed");
-    }
-    let state = state_of(&store);
-
-    let hex = old.to_hex();
-    let err = failed(&pin("add", &store, &[&hex, "--name", "late"]), 1);
-    assert!(err.contains("is not whole in the store") && err.contains("(late)") && err.contains(&hex), "{err}");
-    assert_eq!(state_of(&store), state, "a refusal changes nothing");
 }

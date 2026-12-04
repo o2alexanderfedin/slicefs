@@ -19,8 +19,6 @@ pub mod overlay;
 pub mod pins;
 pub mod pool;
 pub mod gc;
-pub mod gc_pacing;
-pub mod online_gc;
 #[cfg(target_os = "macos")]
 pub mod fuset_watch;
 pub mod mount;

@@ -151,8 +151,7 @@ fn test_sc2_fsync_guarantees_durability() {
 
 /// (SC3) Create file A (blocks committed to CAS), delete file A (blocks orphaned),
 /// commit (root no longer references A's data). The segment compactor that this
-/// test also drove is gone (phase 31, OQ8); the chunk-store GC is tested in
-/// `gc_sweep_tests` and `gc_online_tests`.
+/// test also drove is gone (phase 31, OQ8); the old GC is off (phase 41).
 ///
 /// We verify the store is still loadable and live.txt is present, dead.txt is not.
 #[test]

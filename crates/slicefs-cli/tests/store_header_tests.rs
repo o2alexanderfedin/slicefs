@@ -72,7 +72,7 @@ fn write_commands(dir: &Path) -> Vec<(&'static str, Outcome)> {
     let s = |r: Result<(), Box<dyn std::error::Error>>| r.map_err(|e| e.to_string());
     let io = |r: std::io::Result<content::Content>| r.map(drop).map_err(|e| e.to_string());
     vec![
-        ("gc", gc::gc_report(store, false).map(drop).map_err(|e| e.to_string())),
+        ("gc", gc::gc_report(store).map(drop).map_err(|e| e.to_string())),
         ("seed", s(seed::run_seed(store, src))),
         ("content::open", io(content::open(store))),
     ]
@@ -131,7 +131,7 @@ fn ro_compat_flag_refuses_write_commands() {
 
     std::fs::write(store.join("mount.lock"), b"").unwrap();
     let locked = tree(&store);
-    assert_refused(&[("gc of a mounted store", gc::gc_report(&store, false).map(drop).map_err(|e| e.to_string()))], &["test-ro-feature"]);
+    assert_refused(&[("gc of a mounted store", gc::gc_report(&store).map(drop).map_err(|e| e.to_string()))], &["test-ro-feature"]);
     assert_eq!(tree(&store), locked, "no gc.request is written");
 }
 
@@ -376,7 +376,7 @@ fn a_write_command_on_no_store_makes_nothing() {
     let (missing, empty) = (dir.path().join("missing"), dir.path().join("empty"));
     std::fs::create_dir_all(&empty).unwrap();
     for store in [&missing, &empty] {
-        let results = [("gc", gc::gc_report(store, false).map(drop).map_err(|e| e.to_string()))];
+        let results = [("gc", gc::gc_report(store).map(drop).map_err(|e| e.to_string()))];
         assert_refused(&results, &["failed to load segments: store not found at"]);
     }
     assert!(!missing.exists(), "no directory is made");

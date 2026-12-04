@@ -557,7 +557,8 @@ pub struct StartArgs {
     pub wal_strategy: Option<String>,
     /// The interval of the commit timer in seconds (0: no commit timer).
     pub commit_interval_secs: u64,
-    /// The interval of the online GC in seconds.
+    /// `--gc-interval` in seconds. Object collection is off, so a value
+    /// other than 0 only prints a note.
     pub gc_interval_secs: u64,
     /// The zstd level of new data (0: no compression).
     pub zstd_level: i32,
@@ -587,9 +588,6 @@ pub struct Started {
     pub access: header::Access,
     /// The clone of `fs` that stops the flusher (`None`: no flusher started).
     flusher_fs: Option<Arc<SliceFsFilesystem>>,
-    /// The online GC thread (`None`: not started) and its stop flag.
-    online_gc: Option<std::thread::JoinHandle<()>>,
-    online_gc_shutdown: Arc<crate::stop::StopSignal>,
     /// The commit timer thread (`None`: not started) and its stop flag.
     commit_timer: Option<std::thread::JoinHandle<()>>,
     commit_shutdown: Arc<crate::stop::StopSignal>,
@@ -697,7 +695,7 @@ pub fn temp_end_line(end: &TempEnd, json: bool) -> Option<String> {
 /// owner and commit it (`recover_pending_log`, before the ref is resolved);
 /// resolve the ref to open. A branch: keep a head that no ref names, write the
 /// switch record, load the store, make the file system, and start the
-/// flusher, the online GC, the commit timer and, last, the request thread
+/// flusher, the commit timer and, last, the request thread
 /// of the root and pin commands (`ctl`). A tag or a pin: no switch, a
 /// read-only chunk store, the tree of its commit, no write log, and only the
 /// request thread, which serves `root list` and `pin list` (a change is
@@ -891,7 +889,7 @@ pub fn start(
         header::Access::ReadOnly(_) => None,
     };
 
-    // Expiry pass, sweep, flusher, online GC and commit timer: only a writable mount.
+    // Expiry pass, sweep, flusher and commit timer: only a writable mount.
 
     let mut config = build_mount_options(args.noatime, args.allow_other, backend);
     if !mount_writable {
@@ -904,13 +902,12 @@ pub fn start(
         Some(store_path.to_path_buf()),
     );
     fs.set_read_only(!mount_writable);
-    // A read-only mount runs no GC, and its store does no punch probe.
+    // No mount runs a GC while object collection is off.
     if !mount_writable {
         println!("Chunk store: read-only.");
-    } else if fs.content().punches_holes() {
-        println!("Chunk store: GC frees space with hole punching and compaction.");
-    } else {
-        println!("Chunk store: this file system cannot punch holes; GC frees space by compaction only.");
+    }
+    if args.gc_interval_secs != 0 {
+        eprintln!("--gc-interval: object collection is off in this build");
     }
     fs.content().set_zstd_level(args.zstd_level);
     if args.zstd_level > 0 {
@@ -952,17 +949,6 @@ pub fn start(
         Arc::clone(&fs)
     });
 
-    // GC of the stored objects while mounted (#25). Not on a read-only mount.
-    let online_gc_shutdown = crate::stop::StopSignal::new();
-    let online_gc = mount_writable.then(|| {
-        crate::online_gc::spawn_online_gc(
-            Arc::downgrade(&fs),
-            store_path.to_path_buf(),
-            Duration::from_secs(args.gc_interval_secs),
-            Arc::clone(&online_gc_shutdown),
-        )
-    });
-
     // Commit metadata periodically, so a crash does not lose everything since mount (#18).
     let commit_shutdown = crate::stop::StopSignal::new();
     let commit_timer = (mount_writable && args.commit_interval_secs > 0).then(|| {
@@ -979,8 +965,6 @@ pub fn start(
         config,
         access,
         flusher_fs,
-        online_gc,
-        online_gc_shutdown,
         commit_timer,
         commit_shutdown,
         store: store_path.to_path_buf(),
@@ -1002,7 +986,7 @@ pub fn start(
 
 impl Started {
     /// Stop what [`start`] started, in this order: the request thread, the
-    /// flusher, the online GC, the commit timer; then drop the file system; for a temp mount, end
+    /// flusher, the commit timer; then drop the file system; for a temp mount, end
     /// the temp ref ([`crate::mount_target::finish_temp`]); then the root
     /// lock of the ref (a removed temp ref also loses its lock file), then
     /// the mount lock (its drop removes `mount.lock`) and, last, the store
@@ -1017,8 +1001,6 @@ impl Started {
             config: _,
             access: _,
             flusher_fs,
-            online_gc,
-            online_gc_shutdown,
             commit_timer,
             commit_shutdown,
             store,
@@ -1034,11 +1016,6 @@ impl Started {
         fs.stop_ctl();
         if let Some(fs) = flusher_fs {
             fs.stop_flusher();
-        }
-        // Stop the GC thread before mount.lock is released.
-        online_gc_shutdown.stop();
-        if let Some(h) = online_gc {
-            let _ = h.join();
         }
         commit_shutdown.stop();
         if let Some(h) = commit_timer {
@@ -1781,10 +1758,10 @@ mod tests {
         f.write_all(line.as_bytes()).unwrap();
     }
 
-    /// The start values of these tests: the commit timer and the online GC
-    /// with a short interval, so a mount that starts them does so.
+    /// The start values of these tests: the commit timer with a short
+    /// interval, so a mount that starts it does so.
     fn ro_args() -> StartArgs {
-        StartArgs { commit_interval_secs: 1, gc_interval_secs: 1, ..Default::default() }
+        StartArgs { commit_interval_secs: 1, ..Default::default() }
     }
 
     /// The test-only flag as the access of a ro_compat store.
@@ -1846,7 +1823,7 @@ mod tests {
         assert_eq!(s.access, ro_access(), "the access is read-only, by the test flag");
         assert!(s.config.mount_options.contains(&MountOption::RO), "the mount options have RO");
         // Record now, assert after the tree checks.
-        let threads = [s.flusher_fs.is_some(), s.online_gc.is_some(), s.commit_timer.is_some()];
+        let threads = [s.flusher_fs.is_some(), s.commit_timer.is_some()];
         let lock = s.lock.is_some();
         let mut got = Vec::new();
         read_all(&s.fs, 1, "", &mut got);
@@ -1873,7 +1850,7 @@ mod tests {
         s.stop();
         let t2 = tree(&store);
         assert!(t2 == t0, "destroy and stop changed the store tree:\n{}", diff(&t0, &t2));
-        assert_eq!(threads, [false; 3], "no thread started (flusher, online GC, commit timer)");
+        assert_eq!(threads, [false; 2], "no thread started (flusher, commit timer)");
         assert!(!lock, "no mount lock held");
         assert!(!store.join("ctl").exists(), "no ctl/ and no request thread (F7)");
     }
@@ -1900,8 +1877,8 @@ mod tests {
 
     /// 34-05: a tag mount of a writable store keeps the locks of a writable
     /// mount (the exclusive store lock and `mount.lock`, both taken before the
-    /// target is known), and starts no flusher, no online GC and no commit
-    /// timer. The start values would start all three on a branch. 35-03: it
+    /// target is known), and starts no flusher and no commit
+    /// timer. The start values would start both on a branch. 35-03: it
     /// starts only the request thread, which holds `ctl/server.lock` until
     /// the stop; `ctl/` is the one change of the store tree.
     #[test]
@@ -1920,7 +1897,6 @@ mod tests {
         assert!(s.fs.is_read_only(), "the tag mount is read-only");
         assert!(s.config.mount_options.contains(&MountOption::RO), "the mount options have RO");
         assert!(s.flusher_fs.is_none(), "no flusher");
-        assert!(s.online_gc.is_none(), "no online GC");
         assert!(s.commit_timer.is_none(), "no commit timer");
         assert!(s.lock.is_some(), "mount.lock is held for the whole mount");
         assert!(store.join("mount.lock").exists());
@@ -1968,7 +1944,7 @@ mod tests {
         assert_eq!(s.access, ro_access());
         assert!(s.fs.is_read_only());
         assert!(s.config.mount_options.contains(&MountOption::RO));
-        assert!(s.lock.is_none() && s.flusher_fs.is_none() && s.online_gc.is_none() && s.commit_timer.is_none());
+        assert!(s.lock.is_none() && s.flusher_fs.is_none() && s.commit_timer.is_none());
         let mut got = Vec::new();
         read_all(&s.fs, 1, "", &mut got);
         got.sort();
@@ -2052,7 +2028,7 @@ mod tests {
         let node = header::parse(&store, &header::read(&store).unwrap().unwrap()).unwrap().node().unwrap();
         std::fs::write(store.join(header::FORMAT_FILE), header::marker(node)).unwrap();
         let results = [
-            ("gc", crate::gc::gc_report(&store, false).map(drop).map_err(|e| e.to_string())),
+            ("gc", crate::gc::gc_report(&store).map(drop).map_err(|e| e.to_string())),
         ];
         for (name, r) in results {
             let err = r.err().unwrap_or_else(|| panic!("{name} is refused while a read-only mount runs"));
@@ -2062,7 +2038,7 @@ mod tests {
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         s.stop();
         assert!(!crate::stats::store_stats(&store).unwrap().mounted, "not mounted after stop");
-        crate::gc::gc_report(&store, false).expect("gc runs after the unmount");
+        crate::gc::gc_report(&store).expect("gc runs after the unmount");
         // A read-only mount is refused while such a command runs.
         append_line(&store, RO_FLAG_LINE);
         let held = header::lock_offline(&store).unwrap();
@@ -2096,15 +2072,36 @@ mod tests {
         drop(header::lock_offline(&store).expect("the store is free after stop"));
     }
 
+    /// Object collection is off: a writable mount with `--gc-interval 1`
+    /// starts no GC thread and writes no `gc.*` file, in the store or in
+    /// `ctl/`.
+    #[test]
+    fn a_mount_starts_no_gc_and_writes_no_gc_file() {
+        let dir = ro_fixture(false);
+        let store = dir.path().join("store");
+        let args = StartArgs { gc_interval_secs: 1, ..ro_args() };
+        let s = start(&store, &args, None).expect("start");
+        assert_eq!(s.access, header::Access::ReadWrite);
+        std::thread::sleep(Duration::from_millis(1200));
+        let names = |p: &Path| -> Vec<String> {
+            std::fs::read_dir(p).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default()
+        };
+        for name in ["gc.request", "gc.running", "gc.result", "gc.active"] {
+            assert!(!store.join(name).exists(), "{name} in the store");
+            assert!(!names(&store.join("ctl")).iter().any(|n| n == name), "{name} in ctl/");
+        }
+        fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
+        s.stop();
+    }
+
     /// A stop with nothing to write does not wait for a tick of a thread
-    /// (the online GC polls every 500 ms, the commit timer every 100 ms):
-    /// each thread wakes at once. The bound has a wide slack; the stop
+    /// (the commit timer polls every 100 ms): the thread wakes at once. The bound has a wide slack; the stop
     /// takes a few ms.
     #[test]
     fn a_stop_does_not_wait_for_a_thread_tick() {
         let dir = ro_fixture(false);
         let store = dir.path().join("store");
-        let args = StartArgs { commit_interval_secs: 30, gc_interval_secs: 60, ..Default::default() };
+        let args = StartArgs { commit_interval_secs: 30, ..Default::default() };
         let s = start(&store, &args, None).expect("start");
         // The threads are now in their waits.
         std::thread::sleep(Duration::from_millis(50));

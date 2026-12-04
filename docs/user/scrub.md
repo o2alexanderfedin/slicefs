@@ -208,8 +208,9 @@ Exit status:
      If you do not need the state of the ref, delete the ref with
      `slicefs root delete <store> <ref>`. See [Branches, tags and
      pins](roots.md).
-2. Unmount the store. Run `slicefs gc <store>`.
-3. Run `slicefs scrub <store>` again.
+2. Unmount the store. Run `slicefs scrub <store>` again. (Object
+   collection is off for now: `slicefs gc` deletes no object, so it does not
+   remove a bad object.)
 
 GC removes a bad object only when no file and no ref uses it:
 
