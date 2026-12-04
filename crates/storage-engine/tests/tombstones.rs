@@ -194,8 +194,15 @@ fn a_removal_that_comes_late() {
         Box::new(|h| {
             let s = store(&h);
             s.clock.sleep(110 * S);
-            collect_for(&s, 200);
-            publish(&s, "t", 3).unwrap();
+            // This collector counts the grace again on its own clock. It makes
+            // the name again before the stalled removal lands.
+            let start = s.clock.now();
+            while matches!(publish(&s, "t", 3), Err(Error::NameTaken)) {
+                assert!(s.clock.now() - start < 350 * S, "never free");
+                collect_for(&s, 10);
+            }
+            assert!(s.clock.now() < 450 * S, "the removal landed first");
+            s.clock.sleep(200 * S);
         }),
     ]);
     let s = store(&sim.outside());

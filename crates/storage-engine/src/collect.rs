@@ -1187,14 +1187,32 @@ impl Nodes<'_> {
     }
 }
 
-/// The id of this collector process: the times of tombstones are of its clock.
+/// The id of the clock of this collector: the times of tombstones are of that
+/// clock. Each clock counts from its own start, so each clock gets its own id.
 fn process_id(store: &Store) -> Result<u128> {
-    static ID: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
-    if let Some(id) = ID.get() {
-        return Ok(*id);
+    type Ids = std::sync::Mutex<Vec<(std::sync::Weak<dyn crate::store::Clock>, u128)>>;
+    static IDS: Ids = std::sync::Mutex::new(Vec::new());
+    let same = |w: &std::sync::Weak<dyn crate::store::Clock>| {
+        std::ptr::addr_eq(w.as_ptr(), Arc::as_ptr(&store.clock))
+    };
+    let known = |ids: &mut Vec<(std::sync::Weak<dyn crate::store::Clock>, u128)>| {
+        // A dropped clock frees its place, and a new clock there is new.
+        ids.retain(|(w, _)| w.strong_count() > 0);
+        ids.iter().find(|(w, _)| same(w)).map(|(_, id)| *id)
+    };
+    if let Some(id) = known(&mut IDS.lock().unwrap()) {
+        return Ok(id);
     }
+    // Not under the lock: a random number can wait for other threads.
     let id = store.random()?;
-    Ok(*ID.get_or_init(|| id))
+    let mut ids = IDS.lock().unwrap();
+    match known(&mut ids) {
+        Some(id) => Ok(id),
+        None => {
+            ids.push((Arc::downgrade(&store.clock), id));
+            Ok(id)
+        }
+    }
 }
 
 /// With an unknown part of the live set nothing can be deleted: the next round
