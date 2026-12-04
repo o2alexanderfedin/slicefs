@@ -695,7 +695,7 @@ impl Collector<'_> {
             if kind == 0 {
                 continue;
             }
-            let data = match reader.get(&id) {
+            let data = match reader.get(&id, &mut || self.beat()) {
                 // A hold can name a commit that went just before it: then its
                 // owner finds that out, and reads nothing.
                 Err(Error::Corrupt(_)) if !strict => continue,
@@ -963,7 +963,8 @@ struct Nodes<'a> {
 }
 
 impl Nodes<'_> {
-    fn get(&mut self, id: &ObjectId) -> Result<Vec<u8>> {
+    /// `beat` shows that the collector lives.
+    fn get(&mut self, id: &ObjectId, beat: &mut dyn FnMut() -> Result<()>) -> Result<Vec<u8>> {
         let one = |packs: &[PackName], index: &Index| -> Result<Option<Vec<u8>>> {
             let Some(l) = index.find(id)? else {
                 return Ok(None);
@@ -975,10 +976,13 @@ impl Nodes<'_> {
         if let Some(d) = one(&self.packs, self.index)? {
             return Ok(d);
         }
-        if let Some((packs, index)) = &self.late
-            && let Some(d) = one(packs, index)?
-        {
-            return Ok(d);
+        if let Some((packs, index)) = &self.late {
+            if let Some(d) = one(packs, index)? {
+                return Ok(d);
+            }
+            // One new list in a walk is enough: packs of commits that came
+            // after it are in the next round.
+            return Err(unreadable(id));
         }
         // A commit that came after the list, or one wrong copy.
         let scratch = Arc::new(TempScratch::new(&self.store.scratch));
@@ -1000,12 +1004,21 @@ impl Nodes<'_> {
                 }
             }
             packs.push(name);
-            Ok(())
+            beat()
         })?;
         self.late = Some((packs, index));
-        // With an unknown part of the live set nothing can be deleted.
-        found.ok_or_else(|| corrupt(format_args!("object {} cannot be read", id.to_hex())))
+        found.ok_or_else(|| unreadable(id))
     }
+}
+
+/// With an unknown part of the live set nothing can be deleted: the next round
+/// tries again.
+fn unreadable(id: &ObjectId) -> Error {
+    corrupt(format_args!(
+        "object {} of a live tag or branch cannot be read; nothing is deleted until \
+         it reads again or its name is deleted",
+        id.to_hex()
+    ))
 }
 
 /// The stored bytes of an object, when they are right.
@@ -1087,4 +1100,73 @@ fn join(places: &SortedFile<PLACE>, live: &Live, f: &mut OnPlaces<'_>) -> Result
         f(&id, &at)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conformance::model::{options, store};
+    use crate::conformance::sim::{Fate, Sim};
+    use crate::conformance::{TestRefs, blob};
+    use crate::pack::object_id;
+
+    /// Finding 5. Holds of commits that are gone: the collector lists the
+    /// packs one time in a walk, not one time for each of them.
+    #[test]
+    fn misses_list_the_packs_one_time() {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        let s = store(&sim.outside());
+        let w = Writer::open(&s).unwrap();
+        for n in 0..5 {
+            w.put(&blob(n)).unwrap();
+        }
+        w.flush().unwrap();
+        w.close().unwrap();
+        let gone = |n: u64| Commit {
+            mark: u128::from(n),
+            number: 1,
+            root: object_id(&blob(100 + n)),
+            kind: 1,
+            note: Vec::new(),
+            cover: None,
+            packs: Vec::new(),
+        };
+        let lease = Lease {
+            id: WriterId(77),
+            reader: true,
+            holds: (0..20).map(gone).collect(),
+            ..Lease::default()
+        };
+        let key = lease.id.to_string();
+        swap_sure(&*s.values, Space::Lease, &key, None, &lease.to_bytes()).unwrap();
+        let lists = || sim.trace().iter().filter(|l| l.contains(" each ")).count();
+        let before = lists();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        sim.run(vec![
+            Box::new(|h| {
+                let s = store(&h);
+                collect(&s, &TestRefs, &options()).unwrap();
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+            // The owner of the lease renews it.
+            Box::new(|h| {
+                let s = store(&h);
+                let mut lease = lease.clone();
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    s.clock.sleep(Duration::from_secs(1));
+                    let (_, v) = s.get(Space::Lease, &key).unwrap().unwrap();
+                    lease.seq += 1;
+                    let new = lease.to_bytes();
+                    swap_sure(&*s.values, Space::Lease, &key, Some(&v), &new).unwrap();
+                }
+            }),
+        ]);
+        // Each list is one call for each pack, and there are a few lists.
+        let packs = sim.pack_names().len().max(1);
+        let calls = lists() - before;
+        assert!(
+            calls <= 6 * (packs + 1),
+            "{calls} calls of a list of {packs} packs"
+        );
+    }
 }

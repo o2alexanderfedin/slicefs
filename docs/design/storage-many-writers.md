@@ -204,6 +204,12 @@ time. A new collector drops the condemned list and deletes the doomed packs.
 10. **Doom** the rest: swap. From here there is no way back.
 11. Delete the doomed packs. Then swap the doomed list to empty.
 
+An object of a live tag, branch head or tag that is being published that does not
+read stops all deletes: nobody knows what it points to. The collector says which
+object it is, and tries again in each round. It goes on when the object reads
+again, or when its name is deleted. A hold of a reader that points to a commit
+that is gone stops nothing: its owner finds that out by itself.
+
 A pack whose table does not read is damaged. It goes only when no live object is
 missing and no live commit names it. Damage never stops the deletion of packs that read well.
 
