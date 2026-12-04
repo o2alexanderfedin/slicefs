@@ -2358,6 +2358,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "storage-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "storage",
+ "storage-engine",
+ "storage-s3",
+ "tempfile",
+]
+
+[[package]]
 name = "storage-engine"
 version = "0.1.0"
 dependencies = [

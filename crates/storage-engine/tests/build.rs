@@ -3,27 +3,62 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::{SharedDir, Space};
-use storage_engine::build::{
-    BuildRefs, DIR, FILE, get_dir, keep_alive, put_dir, put_stream, read_stream,
-};
+use storage_engine::build::{BuildRefs, DIR, FILE, get_dir, put_dir, put_stream, read_stream};
 use storage_engine::conformance::Rng;
 use storage_engine::{
-    BranchLog, CollectOptions, Error, Reader, Store, Tuning, Writer, collect, read_aside,
+    BranchLog, Clock, CollectOptions, Error, Reader, Store, Tuning, Writer, collect, read_aside,
 };
 
+/// Time that only sleeps move, so no test waits. Each sleep gives the live
+/// ones the time to renew.
+#[derive(Default)]
+struct TestClock {
+    now: Mutex<Duration>,
+    #[allow(clippy::type_complexity, reason = "a hook of a test")]
+    live: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl Clock for TestClock {
+    fn now(&self) -> Duration {
+        *self.now.lock().unwrap()
+    }
+
+    fn sleep(&self, d: Duration) {
+        *self.now.lock().unwrap() += d;
+        let live = self.live.lock().unwrap().clone();
+        if let Some(renew) = live {
+            renew();
+        }
+    }
+}
+
+impl TestClock {
+    /// Runs `f` while these renew.
+    fn beside<T>(&self, renew: impl Fn() + Send + Sync + 'static, f: impl FnOnce() -> T) -> T {
+        *self.live.lock().unwrap() = Some(Arc::new(renew));
+        let out = f();
+        *self.live.lock().unwrap() = None;
+        out
+    }
+}
+
 fn store(dir: &Path) -> Store {
+    timed(dir).0
+}
+
+fn timed(dir: &Path) -> (Store, Arc<TestClock>) {
     let d = Arc::new(SharedDir::open(&dir.join("store")).unwrap());
     let mut s = Store::new(d.clone(), d, dir.join("scratch"));
+    let clock = Arc::new(TestClock::default());
+    s.clock = clock.clone();
     s.t = Tuning {
         pack_bytes: 1 << 20,
-        expire: Duration::from_millis(300),
-        poll: Duration::from_millis(5),
         ..Tuning::default()
     };
-    s
+    (s, clock)
 }
 
 /// The paths, modes and bytes of a directory.
@@ -268,7 +303,7 @@ fn records(log: &BranchLog) -> Vec<Vec<u8>> {
 #[test]
 fn a_journal_of_a_machine_is_replayed_or_set_aside() {
     let dir = tempfile::tempdir().unwrap();
-    let s = store(dir.path());
+    let (s, clock) = timed(dir.path());
     let (one, two) = (dir.path().join("one"), dir.path().join("two"));
     // Machine 1 commits a record, and has two more that are not committed.
     let (w, mut log) = BranchLog::open(&s, "main", &one).unwrap();
@@ -283,14 +318,13 @@ fn a_journal_of_a_machine_is_replayed_or_set_aside() {
         BranchLog::open(&s, "main", &one),
         Err(Error::BranchBusy)
     ));
-    assert!(matches!(
-        keep_alive(
-            Duration::from_millis(20),
-            &|| w.renew(),
-            || BranchLog::open(&s, "main", &two)
-        ),
-        Err(Error::BranchBusy)
-    ));
+    let w = Arc::new(w);
+    let renew = {
+        let w = w.clone();
+        move || w.renew().unwrap()
+    };
+    let other = clock.beside(renew, || BranchLog::open(&s, "main", &two));
+    assert!(matches!(other, Err(Error::BranchBusy)));
     // It is killed, and comes back. Also when it dies after it took the branch.
     drop((w, log));
     for _ in 0..3 {
@@ -340,7 +374,7 @@ fn a_journal_of_a_machine_is_replayed_or_set_aside() {
 #[test]
 fn branches() {
     let dir = tempfile::tempdir().unwrap();
-    let s = store(dir.path());
+    let (s, clock) = timed(dir.path());
     let open = |name: &str| Writer::open_branch(&s, name, &mut |_, _| Ok(()));
     let (a, b) = (open("a").unwrap(), open("b").unwrap());
     assert!(matches!(s.branch("a"), Err(Error::NotFound)));
@@ -352,19 +386,19 @@ fn branches() {
     }
     assert!(matches!(s.delete_branch("a"), Err(Error::BranchBusy)));
     // A reader stays at its commit.
-    let r = Reader::open_branch(&s, "a", true).unwrap();
+    let r = Arc::new(Reader::open_branch(&s, "a", true).unwrap());
     let root = a.put(b"next").unwrap();
     a.commit(root, 0, b"").unwrap();
+    let (a, b) = (Arc::new(a), Arc::new(b));
     for _ in 0..2 {
-        a.renew().unwrap();
-        keep_alive(
-            Duration::from_millis(30),
-            &|| a.renew().and(b.renew()).and(r.renew()),
-            || collect(&s, &BuildRefs, &CollectOptions::default()).unwrap(),
-        );
+        let (a, b, r) = (a.clone(), b.clone(), r.clone());
+        let renew = move || a.renew().and(b.renew()).and(r.renew()).unwrap();
+        clock.beside(renew, || {
+            collect(&s, &BuildRefs, &CollectOptions::default()).unwrap()
+        });
     }
     assert_eq!(r.get(&r.commit().root).unwrap(), [3]);
-    r.close().unwrap();
+    Arc::into_inner(r).unwrap().close().unwrap();
     // A takeover after the set time: the old one can do nothing.
     let c = open("a").unwrap();
     assert!(matches!(a.commit(root, 0, b""), Err(Error::LeaseLost)));

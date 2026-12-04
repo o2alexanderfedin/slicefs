@@ -27,13 +27,13 @@ pub fn config(endpoint: &str, access_key: &str, secret_key: &str) -> S3Config {
 }
 
 /// A new handle.
+#[allow(dead_code, reason = "not each test file uses it")]
 pub fn handle(c: &S3Config) -> Handle {
     let s = Arc::new(S3Store::connect(c.clone()).unwrap());
     (s.clone(), s)
 }
 
 /// A new handle of a shared store.
-// Not each test file uses it.
 #[allow(dead_code, reason = "not each test file uses it")]
 pub fn shared(c: &S3Config) -> storage::conformance::Shared {
     let s = Arc::new(S3Store::connect(c.clone()).unwrap());
