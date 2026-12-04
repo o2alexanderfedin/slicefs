@@ -19,8 +19,6 @@ pub const TAIL: usize = 32;
 const MAGIC: &[u8; 8] = b"slfspak1";
 /// The bytes that the first read of a table takes.
 const FIRST_READ: u64 = 64 << 10;
-/// Compression that the product uses for speed.
-const ZSTD_LEVEL: i32 = 1;
 
 /// Where an object is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,8 +69,8 @@ pub fn id_at(b: &[u8], at: usize) -> ObjectId {
 }
 
 /// The stored form of an object, or `None` when it is stored as it is.
-pub fn compress(data: &[u8]) -> Option<Vec<u8>> {
-    let z = zstd::bulk::compress(data, ZSTD_LEVEL).ok()?;
+pub fn compress(data: &[u8], level: i32) -> Option<Vec<u8>> {
+    let z = zstd::bulk::compress(data, level).ok()?;
     (z.len() + data.len() / 16 < data.len()).then_some(z)
 }
 
@@ -159,7 +157,7 @@ mod tests {
     #[test]
     fn stored_forms() {
         let same = vec![7u8; 5000];
-        let z = compress(&same).expect("it is smaller");
+        let z = compress(&same, 1).expect("it is smaller");
         let loc = Loc {
             pack: 1,
             off: 0,
@@ -168,7 +166,7 @@ mod tests {
             kind: 1,
         };
         assert_eq!(check(&object_id(&same), &loc, &z), Some(same));
-        assert_eq!(compress(b"short"), None);
+        assert_eq!(compress(b"short", 1), None);
         for (kind, stored) in [(0, &b"y"[..]), (1, b"no frame"), (2, b"x")] {
             let l = Loc {
                 kind,

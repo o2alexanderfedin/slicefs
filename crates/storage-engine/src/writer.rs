@@ -3,6 +3,9 @@
 //! - A put adds an object to the open pack in RAM, or it is a hit: the object
 //!   is in a pack that is there. A hit notes its pack, under the lock that also
 //!   answers a round of the collector.
+//! - A full pack is uploaded by the thread that filled it, with no lock held.
+//!   Until it is durable, its objects are read from RAM. At most
+//!   [`crate::Tuning::seals_in_flight`] packs are in this state.
 //! - A pack name is sent one time. After an unclear answer the pack gets a new
 //!   number.
 //! - Each put belongs to a generation. A commit starts a new one, and when it
@@ -19,7 +22,7 @@ use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::store::{Store, key_of};
 use object_core::ObjectId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 use storage::{ErrorKind, Listed, PackName, Space, TempScratch, Version, WriterId, swap_sure};
 
@@ -82,14 +85,42 @@ struct Open {
     entries: Vec<(ObjectId, Loc)>,
 }
 
+/// A full pack, with its table, that waits for its upload or is in it.
+struct Sealed {
+    seq: u64,
+    data: Arc<Vec<u8>>,
+    entries: Arc<Vec<(ObjectId, Loc)>>,
+    /// A thread uploads it now. When it is false, the last upload failed.
+    busy: bool,
+}
+
+/// The full packs that are not durable yet.
+#[derive(Default)]
+struct Flight {
+    /// The number of the next sealed pack.
+    next: u64,
+    packs: Vec<Sealed>,
+}
+
+/// A sealed pack that one thread uploads.
+struct Job {
+    seq: u64,
+    data: Arc<Vec<u8>>,
+    entries: Arc<Vec<(ObjectId, Loc)>>,
+}
+
 /// A writer.
 pub struct Writer {
     store: Store,
     id: WriterId,
     /// The key of the lease or of the branch.
     key: String,
-    /// Lock order: `open`, then `held`, then `state`.
+    /// Lock order: `open`, then `flight`, then `held`, then `state`. A backend
+    /// call runs with none of them held.
     open: Mutex<Open>,
+    flight: Mutex<Flight>,
+    /// Tells that a sealed pack ended its upload, or failed.
+    slot: Condvar,
     held: Mutex<Held>,
     state: Mutex<State>,
 }
@@ -342,6 +373,8 @@ impl Writer {
             id,
             key,
             open: Mutex::default(),
+            flight: Mutex::default(),
+            slot: Condvar::new(),
             held: Mutex::new(Held {
                 lease,
                 place,
@@ -465,7 +498,11 @@ impl Writer {
         if self.state().hit(&id)? {
             return Ok(id);
         }
-        let z = pack::compress(data);
+        let level = self.store.t.zstd_level;
+        if !zstd::compression_level_range().contains(&level) {
+            return Err(bad("the zstd level is out of range"));
+        }
+        let z = pack::compress(data, level);
         let (stored, kind) = match &z {
             Some(z) => (z.as_slice(), 1),
             None => (data, 0),
@@ -513,24 +550,23 @@ impl Writer {
     pub fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
         let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
         // The open pack first, and under its lock only. An object that is not
-        // in it was sealed before this look, so the index has it.
+        // in it is in a pack that waits for its upload, or the index has it.
         {
             let open = lock(&self.open);
-            if !open.entries.is_empty() {
-                let mut want: HashMap<&ObjectId, Vec<usize>> = HashMap::new();
-                for (i, id) in ids.iter().enumerate() {
-                    want.entry(id).or_default().push(i);
-                }
-                for (id, l) in &open.entries {
-                    let Some(at) = want.get(id) else { continue };
-                    let from = l.off as usize;
-                    let stored = open.data.get(from..from + l.stored as usize);
-                    let data = stored.and_then(|s| pack::check(id, l, s));
-                    let data = data.ok_or_else(|| corrupt(format_args!("object {}", id.to_hex())))?;
-                    for i in at {
-                        out[*i] = Some(data.clone());
-                    }
-                }
+            from_buffer(&open.data, &open.entries, ids, &mut out)?;
+        }
+        // The sealed packs: the object is in one of them or in the index,
+        // because an upload adds to the index before it leaves the list.
+        if out.iter().any(Option::is_none) {
+            let sealed: Vec<_> = {
+                let fl = lock(&self.flight);
+                fl.packs
+                    .iter()
+                    .map(|s| (s.data.clone(), s.entries.clone()))
+                    .collect()
+            };
+            for (data, entries) in sealed {
+                from_buffer(&data, &entries, ids, &mut out)?;
             }
         }
         let rest: Vec<usize> = (0..ids.len()).filter(|i| out[*i].is_none()).collect();
@@ -551,7 +587,9 @@ impl Writer {
         Ok(st.fresh.contains(id) || st.index.find(id)?.is_some())
     }
 
-    /// Adds stored bytes to the open pack.
+    /// Adds stored bytes to the open pack. A full pack is uploaded here, with
+    /// no lock held. The error of that upload is the error of this call, but
+    /// the object stays and the pack waits for the next `flush`.
     pub(crate) fn store_new(
         &self,
         id: ObjectId,
@@ -560,39 +598,110 @@ impl Writer {
         kind: u8,
         dedup: bool,
     ) -> Result<()> {
-        let mut open = lock(&self.open);
-        // Another thread can have put it.
-        if dedup && self.state().hit(&id)? {
-            return Ok(());
-        }
         let t = &self.store.t;
         let most = (t.pack_bytes as u64).min(self.store.packs.max_pack()) as usize;
-        let with = |o: &Open| o.data.len() + stored.len() + (o.entries.len() + 1) * ENTRY + TAIL;
-        if !open.entries.is_empty() && (with(&open) > most || open.entries.len() >= t.pack_objects)
-        {
-            self.seal(&mut open)?;
+        loop {
+            let mut open = lock(&self.open);
+            // Another thread can have put it.
+            if dedup && self.state().hit(&id)? {
+                return Ok(());
+            }
+            let with =
+                |o: &Open| o.data.len() + stored.len() + (o.entries.len() + 1) * ENTRY + TAIL;
+            let full = !open.entries.is_empty()
+                && (with(&open) > most || open.entries.len() >= t.pack_objects);
+            let mut job = None;
+            if full {
+                let mut fl = lock(&self.flight);
+                if fl.packs.len() >= t.seals_in_flight.max(1) {
+                    drop(open);
+                    self.wait_slot(fl)?;
+                    continue;
+                }
+                job = Some(self.detach(&mut open, &mut fl));
+            }
+            let loc = Loc {
+                pack: 0,
+                off: open.data.len() as u32,
+                stored: stored.len() as u32,
+                raw,
+                kind,
+            };
+            open.data.extend_from_slice(stored);
+            open.entries.push((id, loc));
+            self.state().fresh.insert(id);
+            drop(open);
+            return job.map_or(Ok(()), |j| self.upload(j));
         }
-        let loc = Loc {
-            pack: 0,
-            off: open.data.len() as u32,
-            stored: stored.len() as u32,
-            raw,
-            kind,
+    }
+
+    /// Moves the open pack to the list of sealed packs. The caller holds both
+    /// locks and has checked that there is a free slot.
+    fn detach(&self, open: &mut Open, fl: &mut Flight) -> Job {
+        let mut data = std::mem::take(&mut open.data);
+        let entries = std::mem::take(&mut open.entries);
+        pack::seal(&mut data, &entries);
+        let job = Job {
+            seq: fl.next,
+            data: Arc::new(data),
+            entries: Arc::new(entries),
         };
-        open.data.extend_from_slice(stored);
-        open.entries.push((id, loc));
-        self.state().fresh.insert(id);
+        fl.next += 1;
+        fl.packs.push(Sealed {
+            seq: job.seq,
+            data: job.data.clone(),
+            entries: job.entries.clone(),
+            busy: true,
+        });
+        job
+    }
+
+    /// Takes the sealed pack that failed its upload, if there is one that
+    /// `want` accepts.
+    fn claim(fl: &mut Flight, want: impl Fn(&Sealed) -> bool) -> Option<Job> {
+        let s = fl.packs.iter_mut().find(|s| !s.busy && want(s))?;
+        s.busy = true;
+        Some(Job {
+            seq: s.seq,
+            data: s.data.clone(),
+            entries: s.entries.clone(),
+        })
+    }
+
+    /// All slots are taken. Uploads again a pack that failed, or waits until
+    /// an upload ends. The caller tests the slots again after it.
+    fn wait_slot(&self, mut fl: MutexGuard<'_, Flight>) -> Result<()> {
+        if let Some(job) = Self::claim(&mut fl, |_| true) {
+            drop(fl);
+            return self.upload(job);
+        }
+        drop(self.slot.wait(fl).unwrap_or_else(|e| e.into_inner()));
         Ok(())
     }
 
-    /// Writes the open pack. After an error it stays, with no table.
-    fn seal(&self, open: &mut Open) -> Result<()> {
-        if open.entries.is_empty() {
-            return Ok(());
+    /// Uploads a sealed pack, with no lock held. After an error the pack stays
+    /// in the list, with its objects, for the next try.
+    fn upload(&self, job: Job) -> Result<()> {
+        let done = self.write_pack(&job);
+        {
+            let mut fl = lock(&self.flight);
+            match &done {
+                Ok(()) => fl.packs.retain(|s| s.seq != job.seq),
+                Err(_) => {
+                    if let Some(s) = fl.packs.iter_mut().find(|s| s.seq == job.seq) {
+                        s.busy = false;
+                    }
+                }
+            }
         }
-        let objects = open.data.len();
-        pack::seal(&mut open.data, &open.entries);
-        let len = open.data.len() as u64;
+        self.slot.notify_all();
+        done
+    }
+
+    /// Writes the bytes of a sealed pack. The pack is the own one of this
+    /// writer only after the backend said Ok.
+    fn write_pack(&self, job: &Job) -> Result<()> {
+        let len = job.data.len() as u64;
         let mut done = Err(Error::LeaseLost);
         // After an unclear answer the same bytes go out under a new number.
         for _ in 0..4 {
@@ -608,19 +717,17 @@ impl Writer {
                 num,
                 len,
             };
-            let wrote = self.store.packs.write(name, &open.data);
+            let wrote = self.store.packs.write(name, &job.data);
             let mut st = self.state();
             st.writing.remove(&num);
             match wrote {
                 Ok(()) => {
                     let generation = st.generation;
                     st.own.insert(num, (generation, name));
-                    st.add(name, &open.entries)?;
-                    for (id, _) in &open.entries {
+                    st.add(name, &job.entries)?;
+                    for (id, _) in job.entries.iter() {
                         st.fresh.remove(id);
                     }
-                    open.data.clear();
-                    open.entries.clear();
                     return Ok(());
                 }
                 Err(e) if unclear(e.kind) => done = Err(e.into()),
@@ -632,7 +739,6 @@ impl Writer {
             drop(st);
             self.store.clock.sleep(Duration::from_millis(20));
         }
-        open.data.truncate(objects);
         done
     }
 
@@ -641,9 +747,39 @@ impl Writer {
         self.state().own.values().map(|o| o.1).collect()
     }
 
-    /// After Ok each earlier put is in a durable pack.
+    /// After Ok each earlier put is in a durable pack. It waits for uploads
+    /// of other threads, and it makes again an upload that failed.
     pub fn flush(&self) -> Result<()> {
-        self.seal(&mut lock(&self.open))
+        let limit = self.store.t.seals_in_flight.max(1);
+        let upto = loop {
+            let mut open = lock(&self.open);
+            let mut fl = lock(&self.flight);
+            if open.entries.is_empty() {
+                break fl.next;
+            }
+            if fl.packs.len() >= limit {
+                drop(open);
+                self.wait_slot(fl)?;
+                continue;
+            }
+            let job = self.detach(&mut open, &mut fl);
+            let upto = fl.next;
+            drop(fl);
+            drop(open);
+            self.upload(job)?;
+            break upto;
+        };
+        let mut fl = lock(&self.flight);
+        while fl.packs.iter().any(|s| s.seq < upto) {
+            if let Some(job) = Self::claim(&mut fl, |s| s.seq < upto) {
+                drop(fl);
+                self.upload(job)?;
+                fl = lock(&self.flight);
+            } else {
+                fl = self.slot.wait(fl).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        Ok(())
     }
 
     /// Renews the lease, and answers the collector.
@@ -1018,6 +1154,35 @@ fn held_key(held: &Held) -> &str {
 fn new_index(store: &Store) -> Index {
     let scratch = Arc::new(TempScratch::new(&store.scratch));
     Index::new(scratch, store.t.index_in_ram)
+}
+
+/// Fills `out` with the objects of `ids` that the entries of a pack buffer have.
+fn from_buffer(
+    data: &[u8],
+    entries: &[(ObjectId, Loc)],
+    ids: &[ObjectId],
+    out: &mut [Option<Vec<u8>>],
+) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut want: HashMap<&ObjectId, Vec<usize>> = HashMap::new();
+    for (i, id) in ids.iter().enumerate() {
+        if out[i].is_none() {
+            want.entry(id).or_default().push(i);
+        }
+    }
+    for (id, l) in entries {
+        let Some(at) = want.get(id) else { continue };
+        let from = l.off as usize;
+        let stored = data.get(from..from + l.stored as usize);
+        let found = stored.and_then(|s| pack::check(id, l, s));
+        let found = found.ok_or_else(|| corrupt(format_args!("object {}", id.to_hex())))?;
+        for i in at {
+            out[*i] = Some(found.clone());
+        }
+    }
+    Ok(())
 }
 
 /// The request can have worked, or can work later.
