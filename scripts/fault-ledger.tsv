@@ -39,12 +39,12 @@ row	switch	class	home	backend_tests	product_tests	note
 9	fail_sync_after	re-targeted	MemShared::fail_write_after + MemStore Op::JournalSync	crates/storage/tests/mem_shared.rs::fail_write_after_skips_then_fails	pending:41-28	-
 10	fail_next_write_durable	re-targeted	MemShared::fail_next_writes (Pack) + MemShared::fail_next_swaps (branch commit)	crates/storage/tests/mem_shared.rs::fail_next_writes_fails_the_next_n_writes,crates/storage/tests/mem_shared.rs::fail_next_swaps_keeps_the_old_value	pending:41-28	Idx, Run, Manifest, Trust files leave the store
 11	fail_write_durable_after	re-targeted	MemShared::fail_write_after (Pack) + MemShared::fail_swap_after (branch commit)	crates/storage/tests/mem_shared.rs::fail_write_after_skips_then_fails,crates/storage/tests/mem_shared.rs::fail_swap_after_skips_then_fails	pending:41-28	Idx, Run, Manifest, Trust files leave the store
-12	hold_syncs	re-targeted	MemShared::hold_writes	crates/storage/tests/mem_shared.rs::hold_writes_parks_pack_writes_until_released	pending:41-28	-
-13	hold_creates	re-targeted	MemShared::hold_writes	crates/storage/tests/mem_shared.rs::hold_writes_parks_pack_writes_until_released	pending:41-28	merged into row 12
+12	hold_syncs	re-targeted	MemShared::hold_writes	crates/storage/tests/mem_shared.rs::hold_writes_parks_pack_writes_until_released,crates/storage-engine/tests/seal.rs::put_passes_a_held_seal	pending:41-28	-
+13	hold_creates	re-targeted	MemShared::hold_writes	crates/storage/tests/mem_shared.rs::hold_writes_parks_pack_writes_until_released,crates/storage-engine/tests/seal.rs::put_passes_a_held_seal	pending:41-28	merged into row 12
 14	hold_durable	re-targeted	MemShared::hold_swaps	crates/storage/tests/mem_shared.rs::hold_swaps_parks_swaps_until_released	pending:41-28	-
 15	hold_opens	re-targeted	MemShared::hold_reads	crates/storage/tests/mem_shared.rs::hold_reads_parks_pack_reads_until_released	pending:41-28	-
 16	hold_pack_reads	re-targeted	MemShared::hold_reads	crates/storage/tests/mem_shared.rs::hold_reads_parks_pack_reads_until_released	pending:41-28	-
-17	hold_pack_writes	re-targeted	MemShared::hold_writes	crates/storage/tests/mem_shared.rs::hold_writes_parks_pack_writes_until_released	pending:41-28	merged into row 12 (a pack is one write)
+17	hold_pack_writes	re-targeted	MemShared::hold_writes	crates/storage/tests/mem_shared.rs::hold_writes_parks_pack_writes_until_released,crates/storage-engine/tests/seal.rs::put_passes_a_held_seal	pending:41-28	merged into row 12 (a pack is one write)
 18	set_fail_removes	direct	MemShared::fail_removes	crates/storage/tests/mem_shared.rs::fail_removes_keeps_every_pack	pending:41-28	-
 19	set_fail_punch	retired	-	-	-	retired with punch (owner, 2026-12-04)
 20	set_no_punch	retired	-	-	-	retired with punch (owner, 2026-12-04)
