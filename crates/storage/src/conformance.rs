@@ -325,8 +325,8 @@ fn abandoned_parts(handle: &dyn Fn() -> Handle, local: &Path, page: u64) {
     };
     let mut old: Vec<PartWriter> = (0..2 * page + 1).map(|n| start(10, n)).collect();
     let mut empty = p.begin(id(10, 99, 0)).unwrap();
-    // Two uploads of one pack.
-    old.push(start(10, 0));
+    // Two uploads of one pack, over the end of a page.
+    old.push(start(10, page - 1));
     let mut own = start(11, 1);
     let newer = start(12, 1);
     open_writer(p.clone(), r, local, 11).unwrap();
