@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use storage_engine::conformance::model::{Shared, check_end, options, store};
 use storage_engine::conformance::sim::{Fate, Host, Sim};
-use storage_engine::conformance::{TestRefs, blob};
+use storage_engine::conformance::{TestRefs, blob, put_tree};
 use storage_engine::{Error, Reader, Result, Store, Writer, collect};
 
 const S: Duration = Duration::from_secs(1);
@@ -606,4 +606,46 @@ fn a_live_collector_is_not_replaced() {
         }),
     ]);
     assert!(check_end(&sim, &Shared::default()).is_empty());
+}
+
+/// A hold of a tag that went just before it stops no collector.
+#[test]
+fn a_hold_that_comes_too_late() {
+    for stall in 0..50 {
+        let sim = Sim::new(1, move |c, _| match (c.actor, c.op, c.key) {
+            // The reader has the tag, and its hold comes much later. Then it
+            // sleeps before it looks at the tag again.
+            (0, "swap", _) => Fate::Stall(100 * S),
+            (0, "get", "name/t") if c.number > 0 => Fate::Stall(20 * S),
+            // The hold comes at each call of a collection.
+            (2, _, _) if c.number == stall => Fate::Stall(2 * S),
+            _ => Fate::Go,
+        });
+        let s = store(&sim.outside());
+        let w = Writer::open(&s).unwrap();
+        let root = put_tree(&w, &vec![vec![1, 2], vec![3]], &mut || Ok(())).unwrap();
+        w.publish("t", root, 2, b"").unwrap();
+        w.close().unwrap();
+        sim.run(vec![
+            Box::new(|h: Arc<Host>| {
+                let r = Reader::open_tag(&store(&h), "t", true).map(drop);
+                assert!(matches!(r, Err(Error::NotFound)));
+            }),
+            Box::new(|h| {
+                let s = store(&h);
+                s.clock.sleep(S);
+                s.delete_tag("t").unwrap();
+                for _ in 0..3 {
+                    collect(&s, &TestRefs, &options()).unwrap();
+                }
+            }),
+            Box::new(|h| {
+                let s = store(&h);
+                s.clock.sleep(99 * S);
+                let c = collect(&s, &TestRefs, &options());
+                assert_eq!(c.unwrap().missing, 0, "call {stall}");
+            }),
+        ]);
+        assert!(check_end(&sim, &Shared::default()).is_empty());
+    }
 }

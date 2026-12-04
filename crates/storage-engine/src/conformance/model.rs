@@ -50,6 +50,10 @@ pub fn store(host: &Arc<Host>) -> Store {
         values,
         scratch: std::env::temp_dir(),
         clock,
+        ids: {
+            let host = host.clone();
+            Arc::new(move || Ok(host.number()))
+        },
         t: tuning(),
     }
 }

@@ -9,7 +9,7 @@
 //!   the journal is set aside, and [`BranchLog::set_aside`] says where.
 
 use crate::error::{Error, Result, bad};
-use crate::store::{Store, key_of, random};
+use crate::store::{Store, key_of};
 use crate::{Commit, ObjectId, Writer};
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
@@ -102,7 +102,7 @@ impl BranchLog {
             }
             id = match f.id {
                 Some(id) => id,
-                None => random()?,
+                None => store.random()?,
             };
             f.writers.push(new.0);
             let drop = f.writers.len().saturating_sub(WRITERS);

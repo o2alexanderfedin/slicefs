@@ -6,7 +6,7 @@ use crate::error::{Error, Result, corrupt};
 use crate::index::Index;
 use crate::pack::{Loc, check};
 use crate::record::{Commit, Lease};
-use crate::store::{Store, random};
+use crate::store::Store;
 use chunk_store::ObjectId;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -60,7 +60,7 @@ impl Reader {
         if !hold {
             return Self::at(store, commit, None);
         }
-        let id = WriterId(random()?);
+        let id = WriterId(store.random()?);
         let mut lease = Lease {
             id,
             reader: true,

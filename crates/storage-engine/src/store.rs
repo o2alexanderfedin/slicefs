@@ -99,6 +99,8 @@ pub struct Store {
     /// A directory of this machine for temporary files.
     pub scratch: PathBuf,
     pub clock: Arc<dyn Clock>,
+    /// Gives random numbers that nobody ever got before.
+    pub ids: Arc<dyn Fn() -> storage::Result<u128> + Send + Sync>,
     pub t: Tuning,
 }
 
@@ -116,6 +118,7 @@ impl Store {
             values,
             scratch,
             clock: Arc::new(SystemClock::default()),
+            ids: Arc::new(|| Ok(WriterId::random()?.0)),
             t: Tuning::default(),
         }
     }
@@ -131,6 +134,10 @@ impl Store {
             }
         }
         f()
+    }
+
+    pub(crate) fn random(&self) -> Result<u128> {
+        Ok((self.ids)()?)
     }
 
     pub(crate) fn get(&self, space: Space, key: &str) -> Result<Option<(Vec<u8>, Version)>> {
@@ -375,8 +382,4 @@ pub(crate) fn key_of(name: &str) -> Result<String> {
         ));
     }
     Ok(key)
-}
-
-pub(crate) fn random() -> Result<u128> {
-    Ok(WriterId::random()?.0)
 }

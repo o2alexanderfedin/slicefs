@@ -301,6 +301,12 @@ fn killed() -> StoreError {
 }
 
 impl Host {
+    /// A random number from the seed.
+    pub fn number(&self) -> u128 {
+        let mut s = self.sim.lock();
+        u128::from(s.rng.number()) << 64 | u128::from(s.rng.number())
+    }
+
     /// The process of this actor has ended.
     pub fn is_killed(&self) -> bool {
         let s = self.sim.lock();

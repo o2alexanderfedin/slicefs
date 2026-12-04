@@ -15,7 +15,7 @@ use crate::error::{Error, Result, bad};
 use crate::index::Index;
 use crate::pack::{self, ENTRY, Loc, TAIL, object_id};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
-use crate::store::{Store, key_of, random};
+use crate::store::{Store, key_of};
 use chunk_store::ObjectId;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -184,7 +184,7 @@ impl State {
 impl Writer {
     /// A writer of tags. It reads the tables of all packs, to find hits.
     pub fn open(store: &Store) -> Result<Writer> {
-        let id = WriterId(random()?);
+        let id = WriterId(store.random()?);
         let lease = Lease {
             id,
             ..Lease::default()
@@ -199,7 +199,7 @@ impl Writer {
 
     /// A writer that looks for no hits.
     pub(crate) fn open_bare(store: &Store) -> Result<Writer> {
-        let id = WriterId(random()?);
+        let id = WriterId(store.random()?);
         let lease = Lease {
             id,
             ..Lease::default()
@@ -222,7 +222,7 @@ impl Writer {
         before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
     ) -> Result<Writer> {
         let key = key_of(name)?;
-        let id = WriterId(random()?);
+        let id = WriterId(store.random()?);
         let (record, version) = loop {
             let (old, version) = match store.get_branch(&key)? {
                 None => (Branch::default(), None),
@@ -693,7 +693,7 @@ impl Writer {
         }
         let (cut, packs) = self.prepare(&root)?;
         let commit = Commit {
-            mark: random()?,
+            mark: self.store.random()?,
             number: 1,
             root,
             kind,
@@ -809,7 +809,7 @@ impl Writer {
                 return Ok(h);
             }
         }
-        let mark = random()?;
+        let mark = self.store.random()?;
         let old = match &held.place {
             Place::Branch(b) => b.clone(),
             Place::Lease => return Err(bad("this writer has no branch")),
