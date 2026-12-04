@@ -25,6 +25,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 mod bloom;
+pub mod engine;
 pub mod file;
 mod index;
 mod locality;
@@ -3307,7 +3308,7 @@ impl ChunkStore {
     /// hash. Readers and `splice` use this one zero buffer of the store and
     /// its IDs: no lookup, no I/O, no decompression (a flyweight for sparse
     /// files).
-    pub(crate) fn zero_chunk(&self) -> &(Vec<ObjectId>, Vec<u8>) {
+    pub fn zero_chunk(&self) -> &(Vec<ObjectId>, Vec<u8>) {
         self.zero.get_or_init(|| {
             let z = vec![0u8; ChunkProfile::DEFAULT.max() as usize];
             (hashers().iter().map(|h| h.id(&z)).collect(), z)
