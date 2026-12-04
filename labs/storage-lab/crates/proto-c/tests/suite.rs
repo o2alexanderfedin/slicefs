@@ -1,36 +1,44 @@
 //! The conformance suite over this design, in the fault world with both
-//! device mocks.
+//! device mocks: with the normal sizes, and with very small ones. Then each
+//! put fills packs, the index is in scratch files, and a GC writes many packs.
 //!
-//! This file has one test, so the peak RSS that bounded_memory reads is the
-//! one of the suite. `all()` gives bounded_memory first.
+//! bounded_memory runs first and alone, so the peak RSS that it reads is its
+//! own. It has its meaning with the normal sizes only.
 //!
-//! `PROTO_C_ONLY=name` runs one property.
+//! The two tests are in one file, so that they run at the same time: both wait
+//! long for the syncs that the suite holds.
+//!
+//! `PROTO_C_ONLY=name` runs one property of the first test.
 
 mod common;
 
-use common::lab;
-use lab_conformance::{Outcome, all};
+use common::{Line, passed, property, small, suite};
 use lab_proto_c::Tuning;
+use std::sync::OnceLock;
+
+const FIRST: &str = "bounded_memory";
+
+fn first() -> &'static [Line] {
+    static LINES: OnceLock<Vec<Line>> = OnceLock::new();
+    LINES.get_or_init(|| property(Tuning::default(), FIRST))
+}
 
 #[test]
 fn whole_suite() {
     let only = std::env::var("PROTO_C_ONLY").ok();
-    let lab = lab(Tuning::default());
-    let mut bad = Vec::new();
-    for p in all() {
-        if only.as_ref().is_some_and(|o| o != p.name) {
-            continue;
-        }
-        for model in lab.models(&p) {
-            let start = std::time::Instant::now();
-            let got = (p.run)(&lab, model);
-            let took = start.elapsed().as_secs_f32();
-            let line = format!("{} FaultWorld {model:?} {got:?}", p.name);
-            println!("{line} ({took:.1} s)");
-            if got != Outcome::Pass {
-                bad.push(line);
-            }
-        }
+    let want = |name: &str| only.as_ref().is_none_or(|o| o == name);
+    let mut lines = Vec::new();
+    if want(FIRST) {
+        lines.extend_from_slice(first());
     }
-    assert!(bad.is_empty(), "{bad:#?}");
+    lines.extend(suite(Tuning::default(), &want));
+    let lines = passed(&lines);
+    assert!(only.is_some() || lines == 54);
+}
+
+#[test]
+fn suite_with_small_sizes() {
+    // It must not start beside the first one.
+    first();
+    assert_eq!(passed(&suite(small(), &|_| true)), 52);
 }
