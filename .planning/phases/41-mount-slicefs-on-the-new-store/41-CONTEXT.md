@@ -30,12 +30,22 @@ SliceFS keeps all its data and metadata in `storage-engine` (design C, `docs/des
 - A writable mount writes the branch named after the host name by default; `--branch NAME` overrides it. If another live writer holds the branch, the lease refuses the mount with a clear error (BranchBusy).
 - A read-only mount of another machine's branch follows new commits: it checks the branch head every N seconds and shows new commits. The interval is a mount option with a default chosen in planning. An open file handle keeps reading the commit it was opened on (the reader holds that commit), so a reader never sees a file change under an open handle.
 
+### Owner decisions after research (2026-12-04)
+- Ref CLI on the new store: the core set works (root create, list, delete, log, commit, pin add/rm, clone through a new engine fork/adopt API). Properties are written once at creation into `Commit.note`. `root set/unset` and changing `default` are refused on the new store until someone needs them. — **Reversibility:** costly — the ref records are persisted and read by other machines.
+- FORMAT lives in a create-once tag `sys/format` (no engine change). — **Reversibility:** one-way — store identity; a store made with it is read this way.
+- A `--force-takeover` mount option exists. It is a per-call flag of `open_branch`, never a store-wide `expire` of 0. It prints a clear warning; the old writer loses only its unpublished data. — **Reversibility:** costly — a user-visible option.
+- Limits: peak RSS below 512 MiB (the Linux cap of the crash runs) and the open of a 10 GB store below 10 s. If either fails, a local index cache comes into this phase. A fixed, bounded 32 MiB pack buffer is allowed under INT-07 (the rule is about memory of O(file size)).
+- The requirement texts that the locked decisions made impossible are amended (INT-01, INT-02, INT-03, INT-05; ROADMAP Phase 41 criteria 1, 2, 4): the 2 punch fault switches are retired, 11 switches are re-targeted to the engine fault backend, tests of deleted features are listed, and Idx, Run, Manifest and Trust files leave the store.
+- Amendment (2026-12-04, planning, technical necessity): temp refs (`tmp/`) are engine **branches**, not tags, because an engine tag is create-once and a temp mount takes writes. Pins stay tags under `pin/`. — **Reversibility:** costly — ref names are persisted; no store exists yet.
+- Issue #313 (a crashed machine waits up to 15 min to remount its own branch) is fixed in this phase: same-host takeover without a wait (lease id in the local journal's writer list, the BranchLog flock held, a host id, and no lease renew within the last `renew` seconds), a progress message while it waits, and tests.
+
 ### Decided autonomously
 - [Locks] Q: "How do engine locks fit the lock ranks?" → Selected: "Engine locks rank below Rank::Store; no engine call runs while a Rank::Store lock is held; a debug check enforces it" — internal code, no persisted state.
 - [Order of PRs] Q: "In which order does the work go?" → Selected: "1 chunk-store over the engine, 2 metadata objects, 3 head and segments become branch commits, 4 mount lock becomes the writer lease, 5 S3 in the mount, 6 two-machine Docker test; one component per PR" — only the order of work.
 - [Faults] Q: "How do the MemIo fault tests move?" → Selected: "Each MemIo fault switch of the Phase 37 inventory moves to the in-memory backend of crates/storage, each with a test that fails when the fault is removed" — test code only.
 - [Two-machine test] Q: "How is it built?" → Selected: "Docker Compose: two SliceFS containers plus VersityGW, then again with RustFS; runs on main and by hand" — a test script.
 - [Open time and memory] Q: "Add a local index cache now?" → Selected: "No; measure open time and peak memory first, add a cache only if the Phase 41 limits fail" — can be added later with no format change.
+- [Options] Q: "What happens to `--compression` and `--cache-size`?" → Selected: "`--compression` maps to the engine zstd setting (a Tuning field); `--cache-size` stays accepted with a warning that it has no effect until a cache exists" — CLI options of an unreleased format, cheap to change.
 - [Write log] Q: "Which write log?" → Selected: "storage_engine::BranchLog (a local FileJournal per branch, set aside when another writer superseded it)" — matches D1/D2 and exists already.
 
 ### Claude's Discretion

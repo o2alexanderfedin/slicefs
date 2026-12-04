@@ -32,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-12-02)
 Phase: 37 (Baseline and pre-registration) — EXECUTING
 Plan: 7 of 10 complete (37-06 and 37-07 done; next is 37-08)
 Status: Ready to execute
-Last activity: 2026-12-03 — code of Phases 38 and 39 merged on the branch (neither phase is complete)
+Last activity: 2026-12-04 — Phase 41 planned: 29 plans in 23 waves, plan check passed (2 rounds)
 
 Open before Phase 38 can close: the create race (LAB-06), 1 GiB tests and full-size runs. NOT RUN, long tests are postponed by the owner.
 Open before Phase 39 can close: full S3 suite, 1 GiB and full-size runs. The last fix round is done; quick results are in 39-FIX2-RESULTS.md. The owner asked for a quick speed run before the freeze: 39-QUICK-SPEED.md, not used in the score.
@@ -239,7 +239,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-03T07:09:09.961Z
-Stopped at: Completed 37-06-PLAN.md
+Stopped at: Phase 41 planned; next execute-phase 41
 Resume file: None
 
 ## Operator Next Steps
