@@ -116,3 +116,35 @@ fn a_reader_whose_hold_ended() {
     ]);
     assert!(check_end(&sim, &Shared::default()).is_empty());
 }
+
+/// Finding 4. A branch names no pack that the collector deleted, so its head
+/// does not grow with each round.
+#[test]
+fn a_branch_names_no_deleted_pack() {
+    let sim = Sim::new(1, |_, _| Fate::Go);
+    sim.run(vec![
+        Box::new(|h: Arc<Host>| {
+            let s = store(&h);
+            let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+            for n in 0..40 {
+                let root = w.put(&blob(1000 + n)).unwrap();
+                w.commit(root, 0, b"").unwrap();
+                for _ in 0..10 {
+                    s.clock.sleep(S);
+                    w.renew().unwrap();
+                }
+            }
+            let head = w.head().unwrap();
+            assert!(head.packs.len() <= 3, "{} packs", head.packs.len());
+            w.close().unwrap();
+        }),
+        Box::new(|h| {
+            let s = store(&h);
+            for _ in 0..60 {
+                s.clock.sleep(5 * S);
+                collect(&s, &TestRefs, &options()).unwrap();
+            }
+        }),
+    ]);
+    assert!(check_end(&sim, &Shared::default()).is_empty());
+}

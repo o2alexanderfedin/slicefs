@@ -662,16 +662,23 @@ impl Writer {
             (all, old)
         };
         for p in old {
-            let Some(to) = self.store.moved(p)? else {
+            // The collector knows nothing of hits that are not published, so a
+            // pack that this writer still needs stays.
+            if self.state().noted(&p) {
                 continue;
-            };
-            packs.extend(to);
-            // All that the last commit needs of it is in the others. But the
-            // collector knows nothing of hits that are not published.
-            let st = self.state();
-            let mine = st.hits.values().any(|h| h.contains(&p)) || p.writer == self.id;
-            if !mine {
-                packs.remove(&p);
+            }
+            match self.store.moved(p)? {
+                // All that the last commit needs of it is in the others.
+                Some(to) => {
+                    packs.extend(to);
+                    packs.remove(&p);
+                }
+                // A pack with no live object goes with no record. A read is
+                // sure that it is gone, a list is not.
+                None if self.store.table(p)?.is_none() => {
+                    packs.remove(&p);
+                }
+                None => {}
             }
         }
         Ok((cut, packs.into_iter().collect()))
