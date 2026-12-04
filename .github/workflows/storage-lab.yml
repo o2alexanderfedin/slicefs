@@ -32,7 +32,7 @@ jobs:
     name: Storage lab (tests with mocks, clippy)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
 
