@@ -141,12 +141,9 @@ pub(crate) fn refuse_foreign_log(store: &Path, state: &StoreState, target: &Targ
 
 /// The settings of the mount that the recovery of a write log uses. The
 /// replay writes chunks and metadata, so it must write them as the mount
-/// does (T-34-10): the same write hash, compression level, dirty-data limits
-/// and write-log mode.
+/// does (T-34-10): the same compression level, dirty-data limits and
+/// write-log mode.
 pub(crate) struct RecoverOpts<'a> {
-    /// `--hash`: the write hash to record before the store opens (`None`:
-    /// keep the recorded one). `start` skips its own record when it ran here.
-    pub(crate) hash: Option<&'a str>,
     /// The write-log mode of the mount.
     pub(crate) wal_config: WalConfig,
     /// The byte cap of the metadata node cache.
@@ -223,7 +220,7 @@ pub(crate) fn recover_pending_log(
         return Ok(None);
     }
     let head = state.head.ok_or("no committed state found in the segments")?;
-    let io = crate::mount::open_node_store(store, opts.hash, opts.meta_cache_size)?;
+    let io = crate::mount::open_node_store(store, opts.meta_cache_size)?;
     let meta = crate::mount::open_at_head(store, &io, head, state.registry.clone(), opts.header, opts.wal_config.clone())?;
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
     fs.content().set_zstd_level(opts.zstd_level);
@@ -577,7 +574,7 @@ mod tests {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.txt"), b"hello").unwrap();
         let store = dir.path().join("store");
-        crate::seed::run_seed(&store, &src, None).unwrap();
+        crate::seed::run_seed(&store, &src).unwrap();
 
         let started = crate::mount::start(&store, &crate::mount::StartArgs::default(), None).unwrap();
         let fs = &started.fs;

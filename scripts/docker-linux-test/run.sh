@@ -20,7 +20,6 @@
 #        scripts/docker-linux-test/run.sh soak   (CRSH-03: the long run with unmount and mount and a memory cap; by hand; see crash-host.sh)
 #        scripts/docker-linux-test/run.sh index-bench [SIZES...]   (default sizes: 1000000 10000000)
 #        scripts/docker-linux-test/run.sh index-bench-cold [SIZES...]   (cold page cache; privileged; by hand)
-#        scripts/docker-linux-test/run.sh chunk-profiles-smoke   (chunk profile benchmark, SMOKE=1, no FUSE; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh prolly-bench-smoke   (prolly prototype smoke, SMOKE=1, no FUSE; by hand, not in CI)
 #        OUT=<result dir> scripts/docker-linux-test/run.sh prolly-layout   (Phase 25 layout and constants matrix, synthetic rows only, no FUSE; env LAYOUT_SMOKE CONFIGS LAYOUTS SYNTH_NS SYNTH_KS COMMITS SEED ROW_TIMEOUT RESUME; stores on the volume slicefs-prolly-work; by hand, not in CI)
 # SLICEFS_WORKERS (for example 4) passes --workers to the mounts of the scripts.
@@ -88,19 +87,6 @@ case "${1:-all}" in
           /target/release/index-bench run --dir /bench/$n --objects $n || exit 1
           echo "# size $n, load after: $(cat /proc/loadavg)"
         done' index-bench ${*:-1000000 10000000} ;;
-  chunk-profiles-smoke)
-    # The smoke mode of the chunk profile benchmark (#67, PROF-03). It mounts
-    # nothing: no FUSE device, no SYS_ADMIN and no unshare, so it does not use RUN.
-    docker run --rm -v "$REPO":/src:ro -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry \
-      -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL slicefs-fusetest bash -c '
-        rustc -V
-        timeout 1200 cargo build -q --release --locked -j 1 -p chunk-store --example chunk_profile_bench || exit 1
-        echo "# load before: $(cat /proc/loadavg)"
-        SMOKE=1 RUNS=1 PROFILES="4/8/32 16/64/256" WORK=/tmp/cp BIN=/target/release/examples/chunk_profile_bench \
-          timeout 600 bash /src/scripts/chunk-profiles/bench.sh || exit 1
-        echo "# load after: $(cat /proc/loadavg)"
-        echo "# edits.csv rows: $(($(wc -l < /tmp/cp/edits.csv) - 1))"
-        cat /tmp/cp/machine.txt' ;;
   prolly-bench-smoke)
     # The prolly tests (the golden root on Linux) and the smoke of the prolly
     # benchmark (#19, PROLLY-02). It mounts nothing: no FUSE device, no SYS_ADMIN

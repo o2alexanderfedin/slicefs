@@ -46,12 +46,9 @@ ambiguous; it matches:`, and one line for each candidate (see the section on the
 `<ref>` argument). Use the ID of the ref to mount it. A refused mount writes
 nothing. One case is the exception: a write log that a crash left is replayed
 first (see the section on the write log of a mount), also when the mount is
-refused after that. The replay also records `--hash` in the store header, so
-that the replayed data uses the hash of the mount. So a refused mount with
-`--hash` and a write log can change the hash of the store. On a damaged store,
-a refusal can also come after the record of `--hash`. An example is a commit of
-the ref that the mount cannot read, with the text `the commit <hash> of ref
-<id> cannot be read: <error>`.
+refused after that. On a damaged store, a refusal can also come after the
+replay. An example is a commit of the ref that the mount cannot read, with the
+text `the commit <hash> of ref <id> cannot be read: <error>`.
 
 Without `--root`, the mount opens the default branch. A store that has no refs
 mounts its head, as before. A store that has refs and no default branch is
@@ -72,7 +69,7 @@ A store has one mount at a time, also for two different refs. A second mount of
 the same store is refused with this message:
 
 ```
-<store> is in use: it is mounted, or a command (gc, seed or rehash) runs now. Unmount it or let that command end first.
+<store> is in use: it is mounted, or a command (gc or seed) runs now. Unmount it or let that command end first.
 ```
 
 A store that this release can only read (an unknown `ro_compat` feature flag)
@@ -81,7 +78,7 @@ such a store, read-only, and its line is `Ref: <id> (<name>), branch,
 read-only.` (or `tag`, or `pin`). Without `--root`, the mount opens the default
 branch. A temp ref is refused as above. This release cannot replay a write log,
 so a store of this kind that has a write log with records, or a `mount.lock`,
-is refused whichever ref `--root` names. `--hash` is refused for it too.
+is refused whichever ref `--root` names.
 
 ### A tag or a pin mount
 
@@ -107,7 +104,6 @@ A tag or a pin names a commit that must not change, so its mount is read-only:
   owns it and commits it, as every mount does (see the section on the write log
   of a mount). So the start of a tag or pin mount can move the target of that
   ref. The mount then opens the tag. It is never refused for a write log.
-- `--hash` is recorded as for a writable mount.
 
 To change the state that a tag names, make a branch at it with `slicefs root
 clone <store> <tag> --name <name>`, and mount the branch.
@@ -491,7 +487,7 @@ on a mounted store). If another command holds the store, or a mount starts
 or stops at that time, the command stops with this message:
 
 ```
-<store> is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends
+<store> is in use: another command (gc, seed, root or pin) runs now, or a mount starts or stops now; retry when it ends
 ```
 
 If a crash left a write log that was not replayed, the command keeps the
@@ -1344,7 +1340,7 @@ A command that changes the store first tries the store lock (an exclusive
   command stops with this message:
 
   ```
-  <store> is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends
+  <store> is in use: another command (gc, seed, root or pin) runs now, or a mount starts or stops now; retry when it ends
   ```
 
 A `mount.lock` file alone never decides: a crash leaves it.

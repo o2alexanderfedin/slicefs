@@ -106,7 +106,7 @@ fn build() -> (Fixture, SliceFsFilesystem) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed bytes").unwrap();
     let store = dir.path().join("store");
-    seed::run_seed(&store, &src, None).unwrap();
+    seed::run_seed(&store, &src).unwrap();
     let seed_commit = scan_store(&store.join("segments")).unwrap().head.unwrap().commit;
 
     let fs = open_fs(&store);
@@ -227,52 +227,6 @@ fn every_gc_path_keeps_every_ref() {
     // Scrub finds nothing, and verifies the commit objects too.
     let report = scrub::scrub(&fx.store, false).unwrap();
     assert!(report.is_clean(), "{:?}", report.errors);
-}
-
-/// GC-01: rehash rewrites the tree and the commit of a branch, a tag, a pin
-/// and a temp ref; every ref is intact and every live object has the target
-/// hash.
-#[test]
-fn rehash_keeps_every_ref() {
-    let (fx, fs) = build();
-    close_fs(fs);
-    let state = scan_store(&fx.store.join("segments")).unwrap();
-    let old_targets: Vec<ObjectKey> = state.registry.iter().map(|e| e.target).collect();
-    let tags = |store: &Path| -> std::collections::BTreeSet<u8> {
-        let mut io = content::store_io_read_only(store).unwrap();
-        let cs = Arc::clone(io.store());
-        let roots = scan_store(&store.join("segments")).unwrap().gc_roots(&mut io).unwrap();
-        let mut ids = Vec::new();
-        for c in &roots.file_roots {
-            ids.extend(chunk_store::file::file_objects(&cs, content::to_id(c)).unwrap());
-        }
-        for r in &roots.meta_roots {
-            let mut keys = metadata::store::referenced_roots(&mut io, r).unwrap();
-            keys.extend(metadata::store::content_keys(&mut io, r).unwrap());
-            for k in keys.iter().filter(|k| **k != ObjectKey::ZERO) {
-                ids.extend(chunk_store::file::file_objects(&cs, content::to_id(k)).unwrap());
-            }
-            ids.extend(metadata::store::tree_nodes(&mut io, r).unwrap().iter().map(content::to_id));
-        }
-        ids.iter().map(ObjectId::tag).collect()
-    };
-    assert_eq!(tags(&fx.store), std::collections::BTreeSet::from([0x1e]));
-
-    slicefs_cli::rehash::rehash_report_with(&slicefs_cli::rehash::RehashArgs::new(&fx.store, "sha256", false), &mut |_| {}).unwrap();
-
-    assert_eq!(tags(&fx.store), std::collections::BTreeSet::from([0x12]), "every live object has the target hash");
-    let after = scan_store(&fx.store.join("segments")).unwrap();
-    assert_eq!(after.registry.len(), 4);
-    assert_eq!(after.registry.default_ref(), state.registry.default_ref());
-    for e in after.registry.iter() {
-        let old = state.registry.get(&e.id).expect("the same refs");
-        assert_eq!((e.kind, &e.props), (old.kind, &old.props));
-        assert!(!old_targets.contains(&e.target), "ref {} names a new commit", e.id);
-    }
-    assert_intact_offline(&fx);
-    let report = scrub::scrub(&fx.store, false).unwrap();
-    assert!(report.is_clean(), "{:?}", report.errors);
-    drop(mount::load_store(&fx.store, WalConfig::PerOp, None).expect("a mount accepts the store"));
 }
 
 /// The objects of the value of `name` in the tree of the commit of `id`.
@@ -499,7 +453,7 @@ fn a_bad_registry_refuses_every_reader() {
     w.close().unwrap();
 
     let (packs, segs) = (listing(&fx.store.join("packs")), listing(&fx.store.join("segments")));
-    assert!(mount::load_store(&fx.store, WalConfig::PerOp, None).is_err(), "mount");
+    assert!(mount::load_store(&fx.store, WalConfig::PerOp).is_err(), "mount");
     assert!(gc::gc_report(&fx.store, false).is_err(), "gc");
     assert!(gc::gc_report(&fx.store, true).is_err(), "gc --full");
     assert!(scrub::scrub(&fx.store, false).is_err(), "scrub");
@@ -579,7 +533,7 @@ fn a_pruned_parent_mounts_and_scrubs_clean() {
     assert!(get_value(&cs, &fx.unreferenced_parent).is_err());
     drop(cs);
 
-    let loaded = mount::load_store(&fx.store, WalConfig::PerOp, None);
+    let loaded = mount::load_store(&fx.store, WalConfig::PerOp);
     assert!(loaded.is_ok(), "mount: {:?}", loaded.err().map(|e| e.to_string()));
     drop(loaded);
     let report = scrub::scrub(&fx.store, false).unwrap();
@@ -603,7 +557,7 @@ fn refuse_head(change: impl FnOnce(&mut RootState, &Fixture), want: &[&str]) {
     w.write_entry(&SegmentEntry::RootUpdate(root)).unwrap();
     w.close().unwrap();
 
-    let err = match mount::load_store(&fx.store, WalConfig::PerOp, None) {
+    let err = match mount::load_store(&fx.store, WalConfig::PerOp) {
         Ok(_) => panic!("the head check must refuse this store"),
         Err(e) => e.to_string(),
     };

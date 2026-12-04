@@ -39,7 +39,7 @@ fn seeded() -> (TempDir, PathBuf, Vec<u8>) {
     let bytes = data(7, 300 << 10);
     std::fs::write(src.join("a.bin"), &bytes).unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&store, &src).unwrap();
     (dir, store, bytes)
 }
 

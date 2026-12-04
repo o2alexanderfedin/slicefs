@@ -33,7 +33,6 @@ use slicefs_traits::metadata::MetaError;
 use crate::filesystem::{DirtyConfig, SliceFsFilesystem};
 use crate::header;
 use crate::util::ts;
-use chunk_store::ChunkProfile;
 
 // ── Store loading ─────────────────────────────────────────────────────────────
 
@@ -69,14 +68,11 @@ type LoadedStore = (DictMetadataStore, Arc<Mutex<StoreIo>>, WriteLocks);
 /// 5. Reconstruct `DictMetadataStore` via `load_from_root`.
 /// 6. Create WAL with `wal_config` and attach it to the store.
 ///
-/// `hash` is `--hash`: a new write hash, recorded under the mount lock
-/// before the store opens (`None` keeps the recorded one).
 pub fn load_store(
     store_path: &Path,
     wal_config: WalConfig,
-    hash: Option<&str>,
 ) -> Result<LoadedStore, Box<dyn std::error::Error>> {
-    load_store_with(store_path, wal_config, hash, NODE_CACHE_BYTES)
+    load_store_with(store_path, wal_config, NODE_CACHE_BYTES)
 }
 
 /// [`load_store`] with the byte cap of the metadata node cache
@@ -85,13 +81,12 @@ pub fn load_store(
 pub fn load_store_with(
     store_path: &Path,
     wal_config: WalConfig,
-    hash: Option<&str>,
     meta_cache_size: usize,
 ) -> Result<LoadedStore, Box<dyn std::error::Error>> {
     let (locks, opened) = lock_for_write(store_path)?;
     let state = scan_for_mount(store_path)?;
     check_default(store_path, &state.registry)?;
-    let io = open_node_store(store_path, hash, meta_cache_size)?;
+    let io = open_node_store(store_path, meta_cache_size)?;
     let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", store_path.join("segments").display()))?;
     let meta = open_at_head(store_path, &io, head, state.registry, opened.header.as_ref(), wal_config)?;
     Ok((meta, io, locks))
@@ -163,16 +158,13 @@ fn scan_for_mount(store_path: &Path) -> Result<metadata::segment::StoreState, Bo
     Ok(state)
 }
 
-/// The node store (the chunk store with the node cache) of a writable mount,
-/// with the write hash of `--hash` (recorded now, under the lock; `None`
-/// keeps the recorded one). The cache cap is set before the store loads: the
-/// store keeps the cache it is given.
+/// The node store (the chunk store with the node cache) of a writable mount.
+/// The cache cap is set before the store loads: the store keeps the cache it
+/// is given.
 pub(crate) fn open_node_store(
     store_path: &Path,
-    hash: Option<&str>,
     meta_cache_size: usize,
 ) -> Result<Arc<Mutex<StoreIo>>, Box<dyn std::error::Error>> {
-    crate::content::select_hash(store_path, hash)?;
     let mut node_io = crate::content::store_io(store_path)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     Ok(Arc::new(Mutex::new(node_io)))
@@ -569,11 +561,6 @@ pub struct StartArgs {
     pub gc_interval_secs: u64,
     /// The zstd level of new data (0: no compression).
     pub zstd_level: i32,
-    /// `--hash`: a new write hash (`None` keeps the recorded one).
-    pub hash: Option<String>,
-    /// `--chunk-profile`: the profile the store must have (`None` takes
-    /// the recorded one).
-    pub chunk_profile: Option<ChunkProfile>,
     /// The dirty-data values (checked by the caller before any side effect).
     pub dirty: DirtyConfig,
     /// `--meta-cache-size`: the byte cap of the metadata node cache (`None`:
@@ -743,24 +730,14 @@ pub fn start(
             )
         })?),
     };
-    // The store header first, before anything writes to the store. Then
-    // `--chunk-profile` against the recorded profile, before the read-only
-    // option refusals and before any load. With no header (no store yet; a
-    // mount does not make one) there is nothing to compare: `load_store`
-    // refuses the path.
+    // The store header first, before anything writes to the store. A store
+    // that records another hash or chunk profile is refused here. With no
+    // header (no store yet; a mount does not make one) `load_store` refuses
+    // the path.
     let opened = header::check(store_path, header::Want::Mount)?;
-    if opened.header.is_some() {
-        crate::content::check_profile(store_path, opened.header.as_ref(), args.chunk_profile)?;
-    }
     let access = opened.access;
     if temp_commit.is_some() && matches!(access, header::Access::ReadOnly(_)) {
         return Err("a temporary branch needs a store that this release can write".into());
-    }
-    // A read-only mount writes nothing: refuse the options that write.
-    if let header::Access::ReadOnly(flag) = &access
-        && args.hash.is_some()
-    {
-        return Err(header::msg_ro_hash(store_path, flag).into());
     }
     let wal_config = parse_wal_config(args.wal_strategy.as_deref());
 
@@ -800,12 +777,8 @@ pub fn start(
             // committed before the target is resolved and before any switch,
             // so no write is lost or applied to the ref that this mount opens.
             // The commit cuts the log; the scan after it shows the new heads.
-            // The recovery records `--hash` (T-34-10), so the node store below
-            // must not record it again.
-            let mut hash = args.hash.as_deref();
             if !state.log.is_empty() {
                 let opts = crate::mount_target::RecoverOpts {
-                    hash,
                     wal_config: wal_config.clone(),
                     meta_cache_size,
                     zstd_level: args.zstd_level,
@@ -816,7 +789,6 @@ pub fn start(
                 if let Some(recovered) = crate::mount_target::recover_pending_log(store_path, &locks.store, &state, &opts)? {
                     println!("{}", recovered.line);
                 }
-                hash = None;
                 state = scan_for_mount(store_path)?;
             }
             // A temp mount: the temp ref is made below, after the rescue, and
@@ -849,7 +821,7 @@ pub fn start(
                     target.id = crate::mount_target::make_temp_ref(store_path, &locks.store, &state, commit, crate::roots::Now::read())?;
                     state = scan_for_mount(store_path)?;
                 }
-                let io = open_node_store(store_path, hash, meta_cache_size)?;
+                let io = open_node_store(store_path, meta_cache_size)?;
                 if crate::mount_target::switch_head(store_path, &io, &state, &target)? {
                     state = scan_for_mount(store_path)?;
                 }
@@ -862,9 +834,7 @@ pub fn start(
                 // log; a read-only chunk store; the tree of the target commit.
                 // The store lock and `mount.lock` stay held for the whole
                 // mount: both were taken before the target was known, and the
-                // recovery above may have written. `--hash` is recorded as for
-                // a writable mount (the recovery did it already when it ran).
-                crate::content::select_hash(store_path, hash)?;
+                // recovery above may have written.
                 load_read_only_at(store_path, &state, &target, meta_cache_size)?
             };
             if let Some(line) = target.line(mount_writable) {
@@ -1127,8 +1097,6 @@ pub fn run_mount(
     commit_interval_secs: u64,
     gc_interval_secs: u64,
     zstd_level: i32,
-    hash: Option<&str>,
-    chunk_profile: Option<ChunkProfile>,
     dirty: DirtyConfig,
     workers: Option<usize>,
     meta_cache_size: usize,
@@ -1197,8 +1165,6 @@ pub fn run_mount(
         commit_interval_secs,
         gc_interval_secs,
         zstd_level,
-        hash: hash.map(str::to_string),
-        chunk_profile,
         dirty,
         meta_cache_size: Some(meta_cache_size),
         root: root.map(str::to_string),
@@ -1384,7 +1350,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mnt = dir.path().join("mnt");
         let cfg = DirtyConfig { budget: 8 << 20, limit: 16 << 20, ..DirtyConfig::default() };
-        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES, None, None, false, false);
+        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, cfg, None, NODE_CACHE_BYTES, None, None, false, false);
         let err = r.expect_err("run_mount refuses the dirty values").to_string();
         assert!(!mnt.exists(), "the mount point was not made ({err})");
         assert!(err.contains("16777216") && err.contains("8388608"), "{err}");
@@ -1398,10 +1364,10 @@ mod tests {
         write_seeded_store_segments(&store_dir);
         let cap = |io: &Arc<Mutex<StoreIo>>| io.lock().unwrap().node_cache().stats().cap;
         {
-            let (_meta, io, _lock) = load_store_with(store_dir.path(), WalConfig::NoWal, None, 1 << 20).unwrap();
+            let (_meta, io, _lock) = load_store_with(store_dir.path(), WalConfig::NoWal, 1 << 20).unwrap();
             assert_eq!(cap(&io), 1 << 20);
         }
-        let (_meta, io, _lock) = load_store(store_dir.path(), WalConfig::NoWal, None).unwrap();
+        let (_meta, io, _lock) = load_store(store_dir.path(), WalConfig::NoWal).unwrap();
         assert_eq!(cap(&io), NODE_CACHE_BYTES);
     }
 
@@ -1410,7 +1376,7 @@ mod tests {
         let store_dir = tempfile::tempdir().unwrap();
         write_seeded_store_segments(&store_dir);
 
-        let (meta, _io, _lock) = load_store(store_dir.path(), WalConfig::NoWal, None).expect("load_store failed");
+        let (meta, _io, _lock) = load_store(store_dir.path(), WalConfig::NoWal).expect("load_store failed");
 
         // Inode 1 must exist and be a directory (root)
         let root_meta = meta.get_inode(1).expect("root inode missing");
@@ -1423,7 +1389,7 @@ mod tests {
         let store_dir = tempfile::tempdir().unwrap();
         write_seeded_store_segments(&store_dir);
 
-        let (meta, _io, _lock) = load_store(store_dir.path(), WalConfig::NoWal, None).expect("load_store failed");
+        let (meta, _io, _lock) = load_store(store_dir.path(), WalConfig::NoWal).expect("load_store failed");
 
         // hello.txt was seeded
         let ino = meta.lookup(1, "hello.txt").expect("hello.txt not found");
@@ -1436,7 +1402,7 @@ mod tests {
         // Write a dictionary.bin to simulate legacy format
         std::fs::write(store_dir.path().join("dictionary.bin"), b"").unwrap();
 
-        let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+        let result = load_store(store_dir.path(), WalConfig::NoWal);
         assert!(result.is_err(), "should reject legacy format");
         let msg = result.err().unwrap().to_string();
         assert!(
@@ -1450,7 +1416,7 @@ mod tests {
     fn test_load_store_rejects_missing_store() {
         let store_dir = tempfile::tempdir().unwrap();
         // No dictionary.bin, no segments/ — should fail.
-        let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+        let result = load_store(store_dir.path(), WalConfig::NoWal);
         assert!(result.is_err(), "should fail with missing store");
         let msg = result.err().unwrap().to_string();
         assert!(
@@ -1465,7 +1431,7 @@ mod tests {
         let store_dir = tempfile::tempdir().unwrap();
         write_seeded_store_segments(&store_dir);
 
-        let (meta, _io, _lock) = load_store(store_dir.path(), WalConfig::NoWal, None)
+        let (meta, _io, _lock) = load_store(store_dir.path(), WalConfig::NoWal)
             .expect("load_store from segments failed");
 
         // hello.txt was seeded
@@ -1668,7 +1634,7 @@ mod tests {
         std::fs::write(&lock_path, b"stale").unwrap();
 
         // load_store should detect DirtyMount, remove the stale lock, and recover.
-        let result = load_store(store_dir.path(), WalConfig::NoWal, None);
+        let result = load_store(store_dir.path(), WalConfig::NoWal);
         assert!(result.is_ok(), "dirty mount recovery should succeed");
 
         // The store should be loadable — hello.txt was seeded.
@@ -1799,7 +1765,7 @@ mod tests {
             std::fs::write(p, data).unwrap();
         }
         let store = dir.path().join("store");
-        crate::seed::run_seed(&store, &src, None).unwrap();
+        crate::seed::run_seed(&store, &src).unwrap();
         if flag {
             append_line(&store, RO_FLAG_LINE);
         }
@@ -2075,7 +2041,7 @@ mod tests {
 
     /// WR-02: a read-only mount holds a shared lock on the store directory
     /// while it runs. A SliceFS that knows the flag (here: the header with
-    /// no flag line) sees it: offline gc, seed and rehash
+    /// no flag line) sees it: offline gc and seed
     /// refuse, and stats shows the store as mounted. After `stop`, gc
     /// runs.
     #[test]
@@ -2084,7 +2050,7 @@ mod tests {
         let store = dir.path().join("store");
         let s = start(&store, &ro_args(), None).expect("start");
         let node = header::parse(&store, &header::read(&store).unwrap().unwrap()).unwrap().node().unwrap();
-        std::fs::write(store.join(header::FORMAT_FILE), header::marker(chunk_store::DEFAULT_HASHER, node)).unwrap();
+        std::fs::write(store.join(header::FORMAT_FILE), header::marker(node)).unwrap();
         let results = [
             ("gc", crate::gc::gc_report(&store, false).map(drop).map_err(|e| e.to_string())),
         ];
@@ -2120,7 +2086,7 @@ mod tests {
         assert!(store.join("mount.lock").exists(), "the second mount leaves mount.lock in place");
         assert!(header::lock_offline(&store).is_err(), "offline commands see the mount");
         let t0 = tree(&store);
-        let seed = crate::seed::run_seed(&store, &dir.path().join("src"), None).expect_err("seed is refused");
+        let seed = crate::seed::run_seed(&store, &dir.path().join("src")).expect_err("seed is refused");
         assert!(seed.to_string().contains("in use"), "{seed}");
         assert!(tree(&store) == t0, "the refused seed wrote nothing");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
@@ -2203,7 +2169,7 @@ mod tests {
         let dir = ro_fixture(false);
         let store = dir.path().join("store");
         {
-            let (meta, io, lock) = load_store(&store, WalConfig::PerOp, None).unwrap();
+            let (meta, io, lock) = load_store(&store, WalConfig::PerOp).unwrap();
             let fs = SliceFsFilesystem::new(meta, io, Some(store.clone()));
             assert!(matches!(handlers::handle_mkdir(&fs, 1, "d", 0o755, 0, 0, 0), EntryResult::Ok(..)), "mkdir");
             fs.meta().flush_wal().unwrap();
