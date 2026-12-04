@@ -52,7 +52,12 @@ impl MemHome {
     /// A copy of the whole home, as a restore from a backup makes it: the same
     /// id of the machine, the same records, and no lock held.
     pub fn copy(&self) -> MemHome {
-        let to = MemHome::new(self.host);
+        self.copy_as(self.host)
+    }
+
+    /// A copy of the journals in a machine with the id `host`.
+    pub fn copy_as(&self, host: u128) -> MemHome {
+        let to = MemHome::new(host);
         for (key, from) in self.journals.lock().unwrap().iter() {
             let copy = to.store(key).expect("a journal");
             from.read(Lsn(0), &mut |_, rec| {

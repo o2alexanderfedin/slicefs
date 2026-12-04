@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use storage::{FileJournal, Journal, Lsn, WriterId};
 
-/// A note of the journal: its id and the writers.
+/// A note of the journal: its id, the id of the machine and the writers.
 const NOTE: u8 = 0;
 /// A record of the caller.
 const RECORD: u8 = 1;
@@ -132,6 +132,7 @@ pub struct BranchLog {
     _lock: Box<dyn Any + Send + Sync>,
     journal: Arc<dyn Journal>,
     id: u128,
+    host: u128,
     writers: Vec<u128>,
     aside: Option<PathBuf>,
     /// The records below are in a commit.
@@ -141,19 +142,22 @@ pub struct BranchLog {
 struct Found {
     journal: Arc<dyn Journal>,
     id: Option<u128>,
+    /// The machine that wrote the last note.
+    host: Option<u128>,
     writers: Vec<u128>,
     /// There is a record of the caller.
     records: bool,
 }
 
 fn read(journal: Arc<dyn Journal>) -> Result<Found> {
-    let (mut id, mut writers, mut records) = (None, Vec::new(), false);
+    let (mut id, mut host, mut writers, mut records) = (None, None, Vec::new(), false);
     journal.read(Lsn(0), &mut |_, rec| {
         match rec.split_first() {
             Some((&NOTE, note)) => {
                 let (all, _) = note.as_chunks::<16>();
                 let mut all = all.iter().map(|b| u128::from_le_bytes(*b));
                 id = all.next();
+                host = all.next();
                 writers = all.collect();
             }
             _ => records = true,
@@ -163,6 +167,7 @@ fn read(journal: Arc<dyn Journal>) -> Result<Found> {
     Ok(Found {
         journal,
         id,
+        host,
         writers,
         records,
     })
@@ -184,10 +189,16 @@ impl BranchLog {
     ) -> Result<(Writer, BranchLog)> {
         let key = key_of(branch)?;
         let lock = home.lock(&key)?;
+        let host = home.host()?;
         let first = read(home.journal(&key)?)?;
-        // The lock is held, so a writer of this journal is a dead process of
-        // this host.
-        let ours = first.writers.clone();
+        // The lock is held, so a writer of this journal on this machine is a
+        // dead process. A journal of another machine, or a copy of one, is
+        // not known to be: the open watches the branch for one renew (see
+        // `Writer::open_branch_with`).
+        let ours = match first.host == Some(host) {
+            true => first.writers.clone(),
+            false => Vec::new(),
+        };
         let on_wait = |holder, waited, most| {
             if let Some(f) = &opts.on_wait {
                 f(WaitInfo {
@@ -235,7 +246,7 @@ impl BranchLog {
                 f.writers.push(new.0);
                 let drop = f.writers.len().saturating_sub(WRITERS);
                 f.writers.drain(..drop);
-                f.journal.append(&note(id, &f.writers))?;
+                f.journal.append(&note(id, host, &f.writers))?;
                 f.journal.sync()?;
                 open = Some(f);
                 Ok(())
@@ -251,6 +262,7 @@ impl BranchLog {
             _lock: lock,
             journal: f.journal,
             id,
+            host,
             writers: f.writers,
             aside,
             covered,
@@ -313,14 +325,16 @@ impl BranchLog {
 
     /// Writes the note again, so that it is not dropped.
     fn keep_note(&self) -> Result<()> {
-        self.journal.append(&note(self.id, &self.writers))?;
+        self.journal
+            .append(&note(self.id, self.host, &self.writers))?;
         Ok(self.journal.sync()?)
     }
 }
 
-fn note(id: u128, writers: &[u128]) -> Vec<u8> {
+fn note(id: u128, host: u128, writers: &[u128]) -> Vec<u8> {
     let mut rec = vec![NOTE];
     rec.extend_from_slice(&id.to_le_bytes());
+    rec.extend_from_slice(&host.to_le_bytes());
     for w in writers {
         rec.extend_from_slice(&w.to_le_bytes());
     }
