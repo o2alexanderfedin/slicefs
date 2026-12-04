@@ -196,6 +196,16 @@ impl Reader {
         }
     }
 
+    /// The reader has a hold, and its lease is still there. False with no hold.
+    pub(crate) fn holds(&self) -> Result<bool> {
+        Ok(self.hold.is_some() && self.hold_alive()?)
+    }
+
+    /// The object is in one of the packs of the commit. No read of the data.
+    pub(crate) fn has(&self, id: &ObjectId) -> Result<bool> {
+        Ok(lock(&self.known).index.find(id)?.is_some())
+    }
+
     /// The lease of the hold is still there. True with no hold: then nobody
     /// can tell.
     fn hold_alive(&self) -> Result<bool> {
