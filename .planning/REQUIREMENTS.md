@@ -111,22 +111,22 @@
 | INT-01 | Phase 41 | Pending |
 | INT-02 | Phase 41 | Pending |
 | INT-03 | Phase 41 | Pending |
-| INT-04 | Phase 42 | Pending |
-| INT-05 | Phase 42 | Pending |
+| INT-04 | Phase 41 | Pending |
+| INT-05 | Phase 41 | Pending |
 | INT-06 | Phase 41 | Pending |
 | INT-07 | Phase 41 | Pending |
-| S3-01 | Phase 43 | Pending |
-| S3-02 | Phase 43 | Pending |
-| S3-03 | Phase 43 | Pending |
-| S3-04 | Phase 43 | Pending |
-| QUAL-01 | Phase 44 | Pending |
-| QUAL-02 | Phase 44 | Pending |
-| QUAL-03 | Phase 44 | Pending |
-| QUAL-04 | Phase 44 | Pending |
-| QUAL-05 | Phase 44 | Pending |
+| S3-01 | Phase 42 | Pending |
+| S3-02 | Phase 42 | Pending |
+| S3-03 | Phase 42 | Pending |
+| S3-04 | Phase 42 | Pending |
+| QUAL-01 | Phase 43 | Pending |
+| QUAL-02 | Phase 43 | Pending |
+| QUAL-03 | Phase 43 | Pending |
+| QUAL-04 | Phase 43 | Pending |
+| QUAL-05 | Phase 43 | Pending |
 
-QUAL-01 and QUAL-03 hold at each merge of Phases 37-44. They are mapped to Phase 44 and checked on every PR.
-INT-06 and INT-07 are mapped to Phase 41, where the traits land. The same rules hold in Phases 42 and 43.
+QUAL-01 and QUAL-03 hold at each merge of Phases 37-43. They are mapped to Phase 43 and checked on every PR.
+INT-06 and INT-07 are mapped to Phase 41, where the engine lands. The same rules hold in Phase 42. Phase 42 "Log, head, FORMAT and mount lock" was folded into Phase 41 on 2026-12-04 (owner decision); INT-04 and INT-05 moved with it.
 
 **Coverage:**
 - v2.5 requirements: 33 total
@@ -135,4 +135,4 @@ INT-06 and INT-07 are mapped to Phase 41, where the traits land. The same rules 
 
 ---
 *Requirements defined: 2026-12-02*
-*Last updated: 2026-12-02 after the roadmap (8 phases, 37-44; 33 of 33 requirements mapped)*
+*Last updated: 2026-12-04 after Phase 42 was folded into Phase 41 (7 phases, 37-43; 33 of 33 requirements mapped)*
