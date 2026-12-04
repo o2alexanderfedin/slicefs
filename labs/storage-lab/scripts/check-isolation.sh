@@ -8,7 +8,8 @@
 #     a [workspace] of its own. An exclude line in the root file is not needed
 #     for that; the line says if it is there.
 # (b) cargo metadata of the root lists no package of the lab
-# (c) the root Cargo.lock holds no package of the lab and no aws-* package
+# (c) the root Cargo.lock holds no package of the lab. The product has aws-*
+#     packages of its own, for crates/storage-s3
 # (d) the workspace root and the target directory of the lab are in the lab
 # (e) the coverage run tests with --workspace and names no manifest path
 # --self-test proves that each check can fail, with changed copies.
@@ -76,7 +77,7 @@ check_lock() {
     fail c "there is no root Cargo.lock"
     return
   fi
-  bad=$(grep -E '^name = "(lab-.*|s3-lane|aws-.*)"$' "$1" || true)
+  bad=$(grep -E '^name = "(lab-.*|s3-lane)"$' "$1" || true)
   if [ -n "$bad" ]; then
     fail c "the root Cargo.lock holds $(echo "$bad" | tr '\n' ' ')"
   else
@@ -165,7 +166,7 @@ self_test() {
   echo '{}' >"$SC/m.json"
   expect FAIL b check_packages "$SC/m.json"
 
-  for m in lab-facade s3-lane aws-sdk-s3; do
+  for m in lab-facade s3-lane; do
     { cat "$ROOT/Cargo.lock"; echo "name = \"$m\""; } >"$SC/lock"
     expect FAIL c check_lock "$SC/lock"
   done
