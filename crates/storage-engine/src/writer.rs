@@ -234,7 +234,44 @@ impl Writer {
     ) -> Result<Writer> {
         let key = key_of(name)?;
         let id = WriterId(store.random()?);
-        let (record, version) = loop {
+        // A marker under the own id: a collector that reads the lease of a
+        // writer of packs finds the branch, also when no list shows it.
+        let marker = Lease {
+            id,
+            branch: Some(key.clone()),
+            ..Lease::default()
+        };
+        let values = &*store.values;
+        swap_sure(
+            values,
+            Space::Lease,
+            &id.to_string(),
+            None,
+            &marker.to_bytes(),
+        )?;
+        let taken = Self::take_branch(store, &key, id, before);
+        if taken.is_err() {
+            // It ends by itself when this fails too.
+            let _ = store.again(|| values.remove(Space::Lease, &id.to_string()));
+        }
+        let (record, version) = taken?;
+        let lease = record.lease.clone().unwrap_or_default();
+        let base = record.head.iter().flat_map(|h| &h.packs).copied().collect();
+        let place = Place::Branch(record);
+        let w = Self::new(store, id, key, lease, place, version);
+        w.state().base = base;
+        w.refresh()?;
+        Ok(w)
+    }
+
+    fn take_branch(
+        store: &Store,
+        key: &str,
+        id: WriterId,
+        before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
+    ) -> Result<(Branch, Version)> {
+        let key = key.to_string();
+        let taken = loop {
             let (old, version) = match store.get_branch(&key)? {
                 None => (Branch::default(), None),
                 Some((None, _)) => return Err(Error::NameTaken),
@@ -270,13 +307,7 @@ impl Writer {
                 Err(e) => return Err(e.into()),
             }
         };
-        let lease = record.lease.clone().unwrap_or_default();
-        let base = record.head.iter().flat_map(|h| &h.packs).copied().collect();
-        let place = Place::Branch(record);
-        let w = Self::new(store, id, key, lease, place, version);
-        w.state().base = base;
-        w.refresh()?;
-        Ok(w)
+        Ok(taken)
     }
 
     fn new(
@@ -903,9 +934,9 @@ impl Writer {
             Err(e) if e.kind == ErrorKind::CasConflict => return Err(Error::LeaseLost),
             r => r?,
         };
-        if space == Space::Lease {
-            self.store.again(|| values.remove(space, &self.key))?;
-        }
+        // The lease of a writer of tags, or the marker of a branch writer.
+        let own = self.id.to_string();
+        self.store.again(|| values.remove(Space::Lease, &own))?;
         Ok(())
     }
 }

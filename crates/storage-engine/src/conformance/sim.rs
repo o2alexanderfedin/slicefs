@@ -84,6 +84,8 @@ struct State {
     turn: Option<usize>,
     plan: Plan,
     trace: Vec<String>,
+    /// Values that no list shows, as `space/key` starts.
+    hidden: Vec<String>,
 }
 
 /// The store.
@@ -177,6 +179,7 @@ impl Sim {
                 turn: None,
                 plan: Box::new(plan),
                 trace: Vec::new(),
+                hidden: Vec::new(),
             }),
             wake: Condvar::new(),
         })
@@ -197,6 +200,12 @@ impl Sim {
     /// Takes another plan.
     pub fn plan(&self, plan: impl FnMut(&Call<'_>, &mut Rng) -> Fate + Send + 'static) {
         self.lock().plan = Box::new(plan);
+    }
+
+    /// From now on no list shows a value whose `space/key` starts so. A read
+    /// still finds it: a list that is not up to date.
+    pub fn hide(&self, start: &str) {
+        self.lock().hidden.push(start.to_string());
     }
 
     /// The calls so far, for a person.
@@ -511,8 +520,14 @@ impl Values for Host {
         limit: usize,
     ) -> Result<Vec<(String, u64)>> {
         let s = self.look("list", space.dir())?;
+        let shown = |k: &str| {
+            let full = format!("{}/{k}", space.dir());
+            !s.hidden.iter().any(|h| full.starts_with(h.as_str()))
+        };
         let all = s.values.iter().filter(|((sp, k), _)| {
-            *sp == space && k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a)
+            let wanted =
+                *sp == space && k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a);
+            wanted && shown(k)
         });
         let item =
             |((_, k), (v, _)): (&(Space, String), &(Vec<u8>, u64))| (k.clone(), v.len() as u64);

@@ -148,3 +148,63 @@ fn a_branch_names_no_deleted_pack() {
     ]);
     assert!(check_end(&sim, &Shared::default()).is_empty());
 }
+
+/// Finding 2. No list shows the lease of a live writer. It wrote a pack, and
+/// it publishes much later. The same for the writer of a branch.
+#[test]
+fn a_lease_that_no_list_shows() {
+    for branch in [false, true] {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        // A hit in a dead pack of another writer, and a pack of its own.
+        dead_objects(&sim, 8);
+        // Nobody lists a lease or a branch.
+        sim.hide("lease/");
+        sim.hide("branch/b");
+        sim.run(vec![
+            Box::new(move |h: Arc<Host>| {
+                let s = store(&h);
+                let w = match branch {
+                    true => Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap(),
+                    false => Writer::open(&s).unwrap(),
+                };
+                let hit = w.put(&blob(3)).unwrap();
+                let own = w.put(&blob(500)).unwrap();
+                w.flush().unwrap();
+                let root = w
+                    .put_node(
+                        &storage_engine::conformance::node(&[hit, own]),
+                        &[(hit, 0), (own, 0)],
+                    )
+                    .unwrap();
+                for _ in 0..120 {
+                    s.clock.sleep(S);
+                    w.renew().unwrap();
+                }
+                match branch {
+                    true => drop(w.commit(root, 1, b"").unwrap()),
+                    false => drop(w.publish("t", root, 1, b"").unwrap()),
+                }
+                w.close().unwrap();
+            }),
+            Box::new(|h| {
+                let s = store(&h);
+                // Rounds while the writer lives, and longer than a lease lives.
+                for _ in 0..4 {
+                    s.clock.sleep(5 * S);
+                    collect(&s, &TestRefs, &options()).unwrap();
+                }
+            }),
+        ]);
+        let s = store(&sim.outside());
+        let r = match branch {
+            true => Reader::open_branch(&s, "b", false),
+            false => Reader::open_tag(&s, "t", false),
+        };
+        let r = r.unwrap();
+        for b in [blob(3), blob(500)] {
+            let id = storage_engine::object_id(&b);
+            assert_eq!(r.get(&id).unwrap(), b, "branch {branch}");
+        }
+        assert!(check_end(&sim, &Shared::default()).is_empty());
+    }
+}

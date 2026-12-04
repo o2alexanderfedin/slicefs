@@ -117,6 +117,7 @@ pub fn collect(store: &Store, refs: &dyn Refs, o: &CollectOptions) -> Result<Col
         writer,
         beaten: store.clock.now(),
         watch: HashMap::new(),
+        writers: BTreeSet::new(),
         out: Collected::default(),
     };
     let mut done = c.run();
@@ -187,6 +188,8 @@ struct Collector<'a> {
     /// The time of the last renewal.
     beaten: Duration,
     watch: HashMap<(Space, String, WriterId), Watch>,
+    /// The writers of the listed packs.
+    writers: BTreeSet<WriterId>,
     out: Collected,
 }
 
@@ -364,17 +367,24 @@ impl Collector<'_> {
     }
 
     /// All leases, also those in branches.
+    /// The leases that a list shows, and those of writers of packs, which are
+    /// read with no list.
     fn leases(&self) -> Result<Vec<Found>> {
-        let mut keys = Vec::new();
+        let mut keys = BTreeSet::new();
         for space in [Space::Lease, Space::Branch] {
             self.store.keys(space, "", &mut |key, _| {
-                keys.push((space, key));
+                keys.insert((space, key));
                 Ok(())
             })?;
         }
-        let mut out = Vec::new();
+        keys.extend(self.writers.iter().map(|w| (Space::Lease, w.to_string())));
+        let mut out: Vec<Found> = Vec::new();
         for (space, key) in keys {
-            out.extend(self.lease(space, key)?);
+            if let Some(f) = self.lease(space, key)?
+                && !out.iter().any(|o| o.space == f.space && o.key == f.key)
+            {
+                out.push(f);
+            }
         }
         Ok(out)
     }
@@ -387,6 +397,23 @@ impl Collector<'_> {
             Space::Branch => Branch::from_bytes(&v)?.and_then(|b| b.lease),
             _ => Lease::from_bytes(&v)?,
         };
+        // A marker leads to the branch. One that the branch does not name any
+        // more is of a dead writer: it expires as a lease does.
+        if let Some(b) = lease.as_ref().and_then(|l| l.branch.clone()) {
+            let id = lease.as_ref().map(|l| l.id);
+            if let Some((Some(record), v)) = self.store.get_branch(&b)?
+                && record.lease.as_ref().map(|l| l.id) == id
+            {
+                let lease = record.lease.expect("it has a lease");
+                let (space, key, version) = (Space::Branch, b, v);
+                return Ok(Some(Found {
+                    space,
+                    key,
+                    version,
+                    lease,
+                }));
+            }
+        }
         if lease.is_none() && space == Space::Lease {
             // It ended, and its owner did not come to the removal.
             self.store.again(|| self.store.values.remove(space, &key))?;
@@ -541,6 +568,8 @@ impl Collector<'_> {
             listed.push(l);
             Ok(())
         })?;
+        // A list can leave a lease out, a read cannot.
+        self.writers.extend(listed.iter().map(|l| l.name.writer));
         let leases = self.leases()?;
         let floors: HashMap<WriterId, u64> = leases
             .iter()

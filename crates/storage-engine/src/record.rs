@@ -53,6 +53,8 @@ pub struct Lease {
     pub holds: Vec<Commit>,
     /// The tag that is being published, and its key.
     pub committing: Option<(String, Commit)>,
+    /// Only a marker: the lease is in the record of this branch.
+    pub branch: Option<String>,
 }
 
 /// The record of a branch.
@@ -161,6 +163,10 @@ impl Out {
         if let Some((key, c)) = &l.committing {
             self.bytes(key.as_bytes());
             self.commit(c);
+        }
+        self.0.push(u8::from(l.branch.is_some()));
+        if let Some(key) = &l.branch {
+            self.bytes(key.as_bytes());
         }
     }
 
@@ -272,6 +278,13 @@ impl<'a> In<'a> {
                     let key = self.bytes()?;
                     let key = String::from_utf8(key).map_err(|_| corrupt(self.what))?;
                     Some((key, self.commit()?))
+                }
+            },
+            branch: match self.u8()? {
+                0 => None,
+                _ => {
+                    let key = self.bytes()?;
+                    Some(String::from_utf8(key).map_err(|_| corrupt(self.what))?)
                 }
             },
         })
@@ -455,6 +468,7 @@ mod tests {
             saved: vec![pack(2, 2)],
             holds: vec![commit()],
             committing: Some(("a%2fb".into(), commit())),
+            branch: Some("b".into()),
         };
         let branch = Branch {
             last: WriterId(6),
