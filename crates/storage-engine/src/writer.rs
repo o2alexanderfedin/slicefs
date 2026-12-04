@@ -50,12 +50,17 @@ struct State {
     excluded: HashMap<PackName, u64>,
     /// Counts the lists of packs.
     lists: u64,
-    /// The last state of the collector that this writer saw.
+    /// The last state of the collector that this writer saw: its counter and
+    /// its round.
+    gc_seq: u64,
     round: u64,
     condemned: HashSet<PackName>,
     generation: u64,
     /// The packs of hits, by generation.
     hits: BTreeMap<u64, BTreeSet<PackName>>,
+    /// The first generation that the lease protects for sure. A commit that is
+    /// on its way protects no older one any more.
+    keep: u64,
     /// The own packs that can have unpublished data, and their generation.
     own: BTreeMap<u64, (u64, PackName)>,
     /// The generations of streams that run.
@@ -139,6 +144,11 @@ impl State {
 
     /// Notes what the collector says.
     fn see(&mut self, gc: &Gc) {
+        // A renewal that read before another one must not go back.
+        if gc.seq < self.gc_seq {
+            return;
+        }
+        self.gc_seq = gc.seq;
         let now = self.lists;
         for p in gc.condemned.iter().chain(&gc.doomed) {
             self.excluded.insert(*p, now);
@@ -166,8 +176,9 @@ impl State {
 
     /// The pack has data of this writer that no commit covers.
     fn noted(&self, pack: &PackName) -> bool {
-        let own = |o: &(u64, PackName)| o.1 == *pack;
-        self.hits.values().any(|h| h.contains(pack)) || self.own.get(&pack.num).is_some_and(own)
+        let own = |o: &(u64, PackName)| o.1 == *pack && o.0 >= self.keep;
+        let hits = self.hits.range(self.keep..);
+        hits.into_iter().any(|(_, h)| h.contains(pack)) || self.own.get(&pack.num).is_some_and(own)
     }
 
     /// Adds a pack to the index.
@@ -223,7 +234,44 @@ impl Writer {
     ) -> Result<Writer> {
         let key = key_of(name)?;
         let id = WriterId(store.random()?);
-        let (record, version) = loop {
+        // A marker under the own id: a collector that reads the lease of a
+        // writer of packs finds the branch, also when no list shows it.
+        let marker = Lease {
+            id,
+            branch: Some(key.clone()),
+            ..Lease::default()
+        };
+        let values = &*store.values;
+        swap_sure(
+            values,
+            Space::Lease,
+            &id.to_string(),
+            None,
+            &marker.to_bytes(),
+        )?;
+        let taken = Self::take_branch(store, &key, id, before);
+        if taken.is_err() {
+            // It ends by itself when this fails too.
+            let _ = store.again(|| values.remove(Space::Lease, &id.to_string()));
+        }
+        let (record, version) = taken?;
+        let lease = record.lease.clone().unwrap_or_default();
+        let base = record.head.iter().flat_map(|h| &h.packs).copied().collect();
+        let place = Place::Branch(record);
+        let w = Self::new(store, id, key, lease, place, version);
+        w.state().base = base;
+        w.refresh()?;
+        Ok(w)
+    }
+
+    fn take_branch(
+        store: &Store,
+        key: &str,
+        id: WriterId,
+        before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
+    ) -> Result<(Branch, Version)> {
+        let key = key.to_string();
+        let taken = loop {
             let (old, version) = match store.get_branch(&key)? {
                 None => (Branch::default(), None),
                 Some((None, _)) => return Err(Error::NameTaken),
@@ -259,13 +307,7 @@ impl Writer {
                 Err(e) => return Err(e.into()),
             }
         };
-        let lease = record.lease.clone().unwrap_or_default();
-        let base = record.head.iter().flat_map(|h| &h.packs).copied().collect();
-        let place = Place::Branch(record);
-        let w = Self::new(store, id, key, lease, place, version);
-        w.state().base = base;
-        w.refresh()?;
-        Ok(w)
+        Ok(taken)
     }
 
     fn new(
@@ -294,10 +336,12 @@ impl Writer {
                 packs: Vec::new(),
                 excluded: HashMap::new(),
                 lists: 0,
+                gc_seq: 0,
                 round: 0,
                 condemned: HashSet::new(),
                 generation: 1,
                 hits: BTreeMap::new(),
+                keep: 0,
                 own: BTreeMap::new(),
                 streams: BTreeMap::new(),
                 next: 0,
@@ -649,16 +693,23 @@ impl Writer {
             (all, old)
         };
         for p in old {
-            let Some(to) = self.store.moved(p)? else {
+            // The collector knows nothing of hits that are not published, so a
+            // pack that this writer still needs stays.
+            if self.state().noted(&p) {
                 continue;
-            };
-            packs.extend(to);
-            // All that the last commit needs of it is in the others. But the
-            // collector knows nothing of hits that are not published.
-            let st = self.state();
-            let mine = st.hits.values().any(|h| h.contains(&p)) || p.writer == self.id;
-            if !mine {
-                packs.remove(&p);
+            }
+            match self.store.moved(p)? {
+                // All that the last commit needs of it is in the others.
+                Some(to) => {
+                    packs.extend(to);
+                    packs.remove(&p);
+                }
+                // A pack with no live object goes with no record. A read is
+                // sure that it is gone, a list is not.
+                None if self.store.table(p)?.is_none() => {
+                    packs.remove(&p);
+                }
+                None => {}
             }
         }
         Ok((cut, packs.into_iter().collect()))
@@ -827,12 +878,14 @@ impl Writer {
         marks.push(mark);
         marks.drain(..marks.len().saturating_sub(MARKS));
         let lease = held.lease.clone();
-        {
-            let st = self.state();
+        let before = {
+            let mut st = self.state();
             let keep = st.keep_from(cut);
             held.lease.saved = st.saved(self.id, keep);
             held.lease.floor = st.floor(keep);
-        }
+            // From now on a hit counts only when this lease saves its pack.
+            std::mem::replace(&mut st.keep, keep)
+        };
         held.place = Place::Branch(Branch {
             head: Some(commit.clone()),
             marks,
@@ -845,6 +898,10 @@ impl Writer {
                 Ok(commit)
             }
             Err(e) => {
+                // A swap that can still land keeps the stricter rule.
+                if !held.unsure {
+                    self.state().keep = before;
+                }
                 held.place = Place::Branch(old);
                 held.lease = lease;
                 match e {
@@ -877,9 +934,9 @@ impl Writer {
             Err(e) if e.kind == ErrorKind::CasConflict => return Err(Error::LeaseLost),
             r => r?,
         };
-        if space == Space::Lease {
-            self.store.again(|| values.remove(space, &self.key))?;
-        }
+        // The lease of a writer of tags, or the marker of a branch writer.
+        let own = self.id.to_string();
+        self.store.again(|| values.remove(Space::Lease, &own))?;
         Ok(())
     }
 }
@@ -923,5 +980,122 @@ pub(crate) fn finish_tag(store: &Store, lease: &Lease) -> Result<()> {
         // Another writer made it first: then this one publishes nothing.
         Err(Error::NameTaken) => Ok(()),
         r => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::GC_KEY;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use storage::{SharedDir, SharedPacks, Values};
+
+    /// Values where the first read of the state of the collector waits for a
+    /// word after it has read.
+    struct Slow {
+        inner: Arc<SharedDir>,
+        hold: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    }
+
+    impl Values for Slow {
+        fn get(&self, space: Space, key: &str) -> storage::Result<Option<(Vec<u8>, Version)>> {
+            let got = Values::get(&*self.inner, space, key);
+            if space == Space::Gc {
+                let wait = self.hold.lock().unwrap().take();
+                if let Some((read, go)) = wait {
+                    read.send(()).unwrap();
+                    go.recv().unwrap();
+                }
+            }
+            got
+        }
+        fn swap(
+            &self,
+            space: Space,
+            key: &str,
+            expected: Option<&Version>,
+            new: &[u8],
+        ) -> storage::Result<Version> {
+            Values::swap(&*self.inner, space, key, expected, new)
+        }
+        fn remove(&self, space: Space, key: &str) -> storage::Result<()> {
+            Values::remove(&*self.inner, space, key)
+        }
+        fn remove_if(&self, space: Space, key: &str, v: &Version) -> storage::Result<()> {
+            self.inner.remove_if(space, key, v)
+        }
+        fn list(
+            &self,
+            space: Space,
+            prefix: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> storage::Result<Vec<(String, u64)>> {
+            Values::list(&*self.inner, space, prefix, after, limit)
+        }
+    }
+
+    fn set_gc(s: &Store, gc: &Gc) {
+        let old = s.get(Space::Gc, GC_KEY).unwrap().map(|(_, v)| v);
+        let values = &*s.values;
+        swap_sure(values, Space::Gc, GC_KEY, old.as_ref(), &gc.to_bytes()).unwrap();
+    }
+
+    /// Finding 3. A renewal that read an older state of the collector, and
+    /// takes the lock after a newer renewal, moves the writer back. A pack that
+    /// the newer round condemned and that the writer needs is not saved any more.
+    #[test]
+    fn a_slow_renewal_does_not_go_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Arc::new(SharedDir::open(dir.path()).unwrap());
+        let slow = Arc::new(Slow {
+            inner: d.clone(),
+            hold: Mutex::default(),
+        });
+        let s = Store::new(d.clone(), slow.clone(), dir.path().join("scratch"));
+        // Two dead packs.
+        for data in [b"p", b"q"] {
+            let w = Writer::open(&s).unwrap();
+            w.put(data).unwrap();
+            w.flush().unwrap();
+            w.close().unwrap();
+        }
+        let packs: Vec<PackName> = {
+            let mut all = Vec::new();
+            SharedPacks::each(&*d, &mut |l| {
+                all.push(l.name);
+                Ok(())
+            })
+            .unwrap();
+            all
+        };
+        let w = Writer::open(&s).unwrap();
+        w.put(b"p").unwrap();
+        w.put(b"q").unwrap();
+        let state = |seq, round, p: PackName| Gc {
+            owner: 1,
+            seq,
+            round,
+            condemned: vec![p],
+            doomed: Vec::new(),
+            tombs: Vec::new(),
+        };
+        set_gc(&s, &state(5, 1, packs[0]));
+        let (read, wait) = channel();
+        let (go, gone) = channel();
+        *slow.hold.lock().unwrap() = Some((read, gone));
+        std::thread::scope(|sc| {
+            let old = sc.spawn(|| w.renew());
+            wait.recv().unwrap();
+            // Round 2 condemns the other pack, and the writer says so.
+            set_gc(&s, &state(6, 2, packs[1]));
+            w.renew().unwrap();
+            go.send(()).unwrap();
+            old.join().unwrap().unwrap();
+        });
+        let (v, _) = s.get(Space::Lease, &w.id().to_string()).unwrap().unwrap();
+        let lease = Lease::from_bytes(&v).unwrap().unwrap();
+        assert_eq!(lease.saw, 2);
+        assert!(lease.saved.contains(&packs[1]), "{:?}", lease.saved);
     }
 }

@@ -47,7 +47,7 @@ fn mem_root_create_race() {
 fn shared_directory() {
     let dir = tempfile::tempdir().unwrap();
     let open = || Arc::new(SharedDir::open(dir.path()).unwrap());
-    c::shared(&|| (open(), open()));
+    c::shared(&|| (open(), open()), true);
 }
 
 #[test]

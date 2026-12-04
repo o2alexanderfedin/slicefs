@@ -8,7 +8,8 @@ This replaces the one-writer contract (one epoch, one head) for publishing.
 
 Two kinds of entries point to content:
 
-- A **tag** is made one time and never changes. A deleted tag is never free again.
+- A **tag** is made one time and never changes. A deleted tag leaves a
+  tombstone; its name is free again after a grace time.
 - A **branch** changes with each commit. It has one writer at a time.
 
 ## The one rule of coordination
@@ -94,9 +95,26 @@ No rule here says how long a request can take.
 
 - `create_once(name, value)`: the value has a random 128-bit mark. When the name
   is there, the mark says who made it.
-- A name is **never free again**. A delete swaps in a tombstone, which keeps the
-  mark. So a late create can never bring a deleted name back, and a writer that
-  wakes up late still learns that its publish did work.
+- A delete swaps in a **tombstone**, which keeps the mark. While it is there a
+  late create cannot bring the deleted name back, and a writer that wakes up late
+  still learns that its publish did work.
+- **The collector removes a tombstone** (owner decision, 2026-12-03) when:
+  1. each writer whose lease was there when a collector first saw the tombstone
+     has ended or was expired, and
+  2. a grace time has passed since then, on the clock of one collector process
+     (default 24 hours). A collector in another process starts to count again.
+     So a short `gc` never frees a name; `gc --for` runs long enough.
+  3. The removal is of the version of the tombstone only. A create in between
+     wins, and nothing is removed. RustFS 1.0.7 takes the version of a delete
+     only with no quotes, so a refusal is tried again with no quotes. A server
+     that refuses a condition that holds keeps its tombstones: there a deleted
+     name stays taken.
+- Then the name is free again. A writer that stalled before the delete cannot
+  make it: its lease ended, so its swap to `Committing` fails.
+- **The risk that stays:** a create request that left before the delete and lands
+  after the grace brings the old tag back, and its data can be gone. Then a read
+  of it says "damaged". The grace bounds how late a request can be; 24 hours is
+  far longer than the 2 minutes that the client gives one request.
 - A list shows live names only. A tombstone is shorter than each live value, and
   a list gives the lengths. Cost: one small object for each deleted name.
 
@@ -204,6 +222,12 @@ time. A new collector drops the condemned list and deletes the doomed packs.
 10. **Doom** the rest: swap. From here there is no way back.
 11. Delete the doomed packs. Then swap the doomed list to empty.
 
+An object of a live tag, branch head or tag that is being published that does not
+read stops all deletes: nobody knows what it points to. The collector says which
+object it is, and tries again in each round. It goes on when the object reads
+again, or when its name is deleted. A hold of a reader that points to a commit
+that is gone stops nothing: its owner finds that out by itself.
+
 A pack whose table does not read is damaged. It goes only when no live object is
 missing and no live commit names it. Damage never stops the deletion of packs that read well.
 
@@ -277,7 +301,8 @@ So there is no such P.
 | B10 | Machine 1 takes its own branch and dies before it writes anything to its journal. | Its new id is in the journal before the swap, so the journal still fits. |
 | B11 | A takeover drops a tag that was `Committing` in the record. | **Hole.** Fixed: the new writer finishes it first. |
 | B12 | Two writers of one branch race to open it. | One swap wins. The other one sees a live writer. |
-| B13 | A branch is deleted and made again. | A deleted branch leaves a tombstone, as a tag does. |
+| B13 | A branch is deleted and made again. | A deleted branch leaves a tombstone, as a tag does, and is free again after the grace. |
+| B14 | A tombstone is removed while a create runs. | The removal is of its version only, so the create wins. |
 
 ## A local directory
 
@@ -315,6 +340,23 @@ small packs together, so many small builds do not make the open slow for ever.
 
 RAM: two packs, a fixed number of index entries, 10 bits per object, and
 about 100 bytes per pack. The rest of the index is in temporary files.
+
+## Lists
+
+Rule 3 says that a list shows each key that was there before it started. S3 gives
+this, and the local directory too (its lists take the lock of the swaps). Beside
+this the collector defends itself against a list that leaves a key out:
+
+- **Leases.** For each writer of a listed pack it reads `lease/<writer>`
+  directly. A writer of a branch has a marker there that names its branch. So a
+  lease that no list shows still counts.
+- **Tags and branches.** A round lists them two times (steps 4 and 8). A name that
+  one of the two lists shows stays alive.
+
+Not defended: a tag or a branch that **no** list of a round shows. Then its data
+can be deleted. A defense needs a set of names that a list cannot make smaller,
+kept by the collector, and the new tags of each writer in its lease until a round
+has taken them in. That is an open decision of the owner.
 
 ## Where objects are found
 

@@ -54,5 +54,5 @@ fn full_pages() {
 #[ignore = "needs an S3 server"]
 fn shared_store() {
     let s = server();
-    c::shared(&|| shared(&s));
+    c::shared(&|| shared(&s), true);
 }

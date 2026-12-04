@@ -230,6 +230,14 @@ impl Store {
                     "<InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
                 ))
             }
+            ("DELETE", false) => match self.condition(r) {
+                // A delete of nothing is no error on S3.
+                Some(bad) if self.objects.contains_key(&r.key) => bad,
+                _ => {
+                    self.objects.remove(&r.key);
+                    reply("204 No Content")
+                }
+            },
             ("PUT", false) => match self.condition(r) {
                 Some(bad) => bad,
                 None => {

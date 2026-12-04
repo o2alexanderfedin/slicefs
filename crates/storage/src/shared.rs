@@ -147,6 +147,11 @@ pub trait Values: Send + Sync {
     ) -> Result<Version>;
     /// Removes a value. One that is not there is no error.
     fn remove(&self, space: Space, key: &str) -> Result<()>;
+    /// Removes a value only when it has this version. CasConflict when it has
+    /// another one. One that is not there is no error. Ambiguous when the
+    /// removal may have happened. Unsupported when the backend cannot do it;
+    /// then nothing changed.
+    fn remove_if(&self, space: Space, key: &str, version: &Version) -> Result<()>;
     /// The keys after `after` that start with `prefix`, in order, and the
     /// lengths of their values. At most `limit` (at least 1); fewer only at
     /// the end.

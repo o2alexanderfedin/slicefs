@@ -160,6 +160,62 @@ impl Values for S3Store {
         self.delete("remove", &[self.value(space, key)])
     }
 
+    /// A delete with `If-Match`. After an unclear answer it reads: when the
+    /// old value is still there, it sends the delete again.
+    fn remove_if(&self, space: Space, key: &str, version: &Version) -> Result<()> {
+        let op = "remove_if";
+        check_key(op, key)?;
+        let key = self.value(space, key);
+        let tag = String::from_utf8(version.0.clone())
+            .map_err(|_| StoreError::new(ErrorKind::CasConflict, op))?;
+        let mut unsure = false;
+        let mut tag = tag;
+        for tried in 0..4u32 {
+            let delete = self.client.delete_object().bucket(&self.bucket).key(&key);
+            let sent = self.rt.block_on(delete.if_match(&tag).send());
+            let e = match sent {
+                Ok(_) => return Ok(()),
+                Err(e) => failed(e),
+            };
+            match e.why {
+                Why::Missing => return Ok(()),
+                // Some servers compare a delete with the tag with no quotes.
+                Why::Condition if tag.starts_with('"') => {
+                    tag = tag.trim_matches('"').to_string();
+                    continue;
+                }
+                Why::Condition if !unsure => {
+                    // A server that refuses a condition that holds does not
+                    // know conditional deletes.
+                    let kind = match self.get_value(&key)?.map(|(_, v)| v) {
+                        // Some servers say 412 for a key that is not there.
+                        None => return Ok(()),
+                        Some(now) if now == *version => ErrorKind::Unsupported,
+                        Some(_) => ErrorKind::CasConflict,
+                    };
+                    return Err(StoreError::with(kind, op, e.text));
+                }
+                Why::Fatal(k) => return Err(StoreError::with(k, op, e.text)),
+                Why::Busy | Why::Conflict => {}
+                _ => unsure = true,
+            }
+            match self.get_value(&key)? {
+                None => return Ok(()),
+                Some((_, v)) if v != *version => {
+                    let kind = if unsure {
+                        ErrorKind::Ambiguous
+                    } else {
+                        ErrorKind::CasConflict
+                    };
+                    return Err(StoreError::new(kind, op));
+                }
+                Some(_) => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20) * 4u32.pow(tried));
+        }
+        Err(StoreError::new(ErrorKind::Ambiguous, op))
+    }
+
     fn list(
         &self,
         space: Space,
