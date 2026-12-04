@@ -85,6 +85,9 @@ enum Command {
         #[arg(long)]
         read_only: bool,
     },
+    /// Make the bucket of an s3:// store. A bucket that is there already is not
+    /// an error
+    MakeBucket,
     /// List names
     List {
         /// Only names that start with this
@@ -125,6 +128,29 @@ fn s3_address(store: &str) -> Option<std::result::Result<(String, String), Strin
     })
 }
 
+/// Makes the bucket of an s3:// store (the emulators of the tests start with none).
+fn make_bucket(at: &At) -> Result<()> {
+    match s3_address(&at.store) {
+        Some(Err(why)) => Err(Error::BadInput(why)),
+        Some(Ok((bucket, prefix))) => Ok(connect(at, bucket, prefix)?.create_bucket()?),
+        None => unreachable!("main refuses a store that is not s3://"),
+    }
+}
+
+fn connect(at: &At, bucket: String, prefix: String) -> Result<S3Store> {
+    Ok(S3Store::connect(S3Config {
+        endpoint: at.endpoint.clone(),
+        region: at.region.clone(),
+        bucket,
+        prefix,
+        login: Login::Chain,
+        path_style: at.path_style,
+        allow_http: at.allow_http,
+        ca_file: at.ca_file.clone(),
+        page: 1000,
+    })?)
+}
+
 fn open(at: &At) -> Result<Store> {
     let scratch = || {
         let dir = at.scratch.clone();
@@ -133,17 +159,7 @@ fn open(at: &At) -> Result<Store> {
     let mut store = match s3_address(&at.store) {
         Some(Err(why)) => return Err(Error::BadInput(why)),
         Some(Ok((bucket, prefix))) => {
-            let s3 = Arc::new(S3Store::connect(S3Config {
-                endpoint: at.endpoint.clone(),
-                region: at.region.clone(),
-                bucket,
-                prefix,
-                login: Login::Chain,
-                path_style: at.path_style,
-                allow_http: at.allow_http,
-                ca_file: at.ca_file.clone(),
-                page: 1000,
-            })?);
+            let s3 = Arc::new(connect(at, bucket, prefix)?);
             Store::new(s3.clone(), s3, scratch())
         }
         None if at.store.contains("://") => {
@@ -295,6 +311,9 @@ fn gc(store: &Store, grace: u64, name_grace: u64, stay: u64) -> Result<()> {
 }
 
 fn run(cli: &Cli) -> Result<()> {
+    if matches!(cli.command, Command::MakeBucket) {
+        return make_bucket(&cli.at);
+    }
     let store = open(&cli.at)?;
     match &cli.command {
         Command::Put { name, path } => put(&store, name, path),
@@ -314,11 +333,16 @@ fn run(cli: &Cli) -> Result<()> {
             name_grace,
             r#for,
         } => gc(&store, *grace, *name_grace, *r#for),
+        Command::MakeBucket => unreachable!("handled before the store opens"),
     }
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if matches!(cli.command, Command::MakeBucket) && !cli.at.store.starts_with("s3://") {
+        eprintln!("slicefs-store: make-bucket needs an s3:// store");
+        return ExitCode::from(2);
+    }
     match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

@@ -9,7 +9,7 @@
 #                          with slicefs-store (later plans add versitygw and rustfs
 #                          runs of the whole mount)
 #
-# Prints "PROBE ok hash=<h>" and "PROBE s3 ok", or "PROBE FAILED: <step>" (exit 1).
+# Prints "PROBE s3 ok", "PROBE ok hash=<h>", or "PROBE FAILED: <step>" (exit 1).
 # Env: SLICEFS_TARGET_VOL the cargo target volume (default slicefs-target)
 #      SLICEFS_CARGO_VOL  the cargo registry volume (default slicefs-cargo)
 #      CARGO_BUILD_JOBS   passed to cargo when set
@@ -87,10 +87,37 @@ guest_read() {
   echo "m2 read hash=$h"
 }
 
+# The S3 steps use the keys of the compose file in AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+S3_ENDPOINT=${S3_ENDPOINT:-http://s3v:7070}
+store_tool() { /target/debug/slicefs-store --store s3://probe/p --endpoint "$S3_ENDPOINT" --path-style --allow-http "$@"; }
+
+# On m1: wait for the emulator, make the bucket (two times: it is no error to have it), put a directory.
+guest_s3_put() {
+  local i
+  for i in $(seq 1 60); do curl -s -o /dev/null --max-time 2 "$S3_ENDPOINT/" && break; sleep 1; done
+  curl -s -o /dev/null --max-time 2 "$S3_ENDPOINT/" || { echo "PROBE FAILED: s3 emulator not reached from m1"; return 1; }
+  store_tool make-bucket && store_tool make-bucket || { echo "PROBE FAILED: make-bucket"; return 1; }
+  rm -rf /local/s3src; mkdir -p /local/s3src/d
+  for i in 1 2 3; do head -c $((1000 * i)) <(openssl enc -aes-256-ctr -pass "pass:s3-$i" -pbkdf2 -nosalt </dev/zero 2>/dev/null) >"/local/s3src/d/f$i"; done
+  store_tool put probe-dir /local/s3src || { echo "PROBE FAILED: s3 put"; return 1; }
+  (cd /local/s3src && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -d' ' -f1) >/shared/s3-hash
+}
+
+# On m2: get the directory that m1 put, compare.
+guest_s3_get() {
+  rm -rf /local/s3dst
+  store_tool get probe-dir /local/s3dst || { echo "PROBE FAILED: s3 get"; return 1; }
+  local h; h=$(cd /local/s3dst && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -d' ' -f1)
+  [ "$h" = "$(cat /shared/s3-hash)" ] || { echo "PROBE FAILED: s3 hash m2=$h"; return 1; }
+  echo "PROBE s3 ok"
+}
+
 # A step of the in-container work, for the driver.
 case "${1:-}" in
   guest-write) guest_write; exit $? ;;
   guest-read) guest_read; exit $? ;;
+  guest-s3-put) guest_s3_put; exit $? ;;
+  guest-s3-get) guest_s3_get; exit $? ;;
 esac
 
 # ---- On the host ------------------------------------------------------------
@@ -115,11 +142,13 @@ probe() {
   "${COMPOSE[@]}" up -d </dev/null >/dev/null || fail "compose up"
   local jobs=""; [ -n "${CARGO_BUILD_JOBS:-}" ] && jobs="-j $CARGO_BUILD_JOBS"
   # shellcheck disable=SC2086
-  docker exec -w /src slicefs2m-m1 cargo build -q -p slicefs-cli $jobs </dev/null || fail "cargo build"
+  docker exec -w /src slicefs2m-m1 cargo build -q -p slicefs-cli -p storage-cli $jobs </dev/null || fail "cargo build"
   # Both containers must be 45 s old before the first mount (see run.sh).
   local w=$((45 - (SECONDS - start))); [ $w -le 0 ] || sleep "$w"
   docker exec slicefs2m-m1 unshare -m --propagation private /dk/two-machine.sh guest-write </dev/null || fail "m1 write"
   docker exec slicefs2m-m2 unshare -m --propagation private /dk/two-machine.sh guest-read </dev/null || fail "m2 read"
+  docker exec slicefs2m-m1 /dk/two-machine.sh guest-s3-put </dev/null || fail "m1 s3 put"
+  docker exec slicefs2m-m2 /dk/two-machine.sh guest-s3-get </dev/null || fail "m2 s3 get"
   echo "PROBE ok hash=$(docker exec slicefs2m-m2 cat /shared/hash </dev/null)"
 }
 
