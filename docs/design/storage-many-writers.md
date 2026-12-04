@@ -117,6 +117,9 @@ No rule here says how long a request can take.
   far longer than the 2 minutes that the client gives one request.
 - A list shows live names only. A tombstone is shorter than each live value, and
   a list gives the lengths. Cost: one small object for each deleted name.
+- Adopt: a tag can name a commit that a reader holds, with the packs of that commit.
+  The reader needs a live hold, and the root must be in those packs. The tag is
+  create-once as any other.
 
 ## Leases
 
@@ -167,6 +170,9 @@ writer **in the same record**. So one swap decides about both:
 - **Renew**: one swap. It also says which round the writer saw.
 - **Close**: swap the lease part out. The branch is free at once.
 - **Expire** by the collector: the same swap as close.
+- Fork: a new branch can start at a commit that a reader holds; its first head takes
+  the packs of that commit. The reader needs a live hold, the root must be in those
+  packs, and the name must be free: the head and the lease are made in one swap.
 
 An old writer that wakes up has an old version. Its swap fails, and it gets
 `LeaseLost`. A commit can use all objects of the head that it replaces.
@@ -328,6 +334,7 @@ So there is no such P.
 | B14 | A tombstone is removed while a create runs. | The removal is of its version only, so the create wins. |
 | B15 | A journal directory, with its `HOST` file, is copied to a second host while its writer lives. | The copy fits rules 1 to 3. The watch of rule 4 sees the renewal and gives BranchBusy. Force evicts the live writer, whose next swap fails (LeaseLost); no double commit. |
 | B16 | A journal is copied to a second host with no `HOST` file. | The second host makes its own id, so rule 3 fails and the open waits for `expire`. |
+| B17 | A fork or an adopt lands after the collector read the names, and the source is deleted. | The hold of the reader is in a lease, and the collector reads the leases again after the names (B8), so the packs stay. This holds while the reader keeps its hold: the caller closes the reader after the call. A hold that ends before the second read, with a name that came after the read of the names, is the one gap that is left. |
 
 ## A local directory
 
