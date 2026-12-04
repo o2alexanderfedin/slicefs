@@ -1,0 +1,33 @@
+//! A store of objects that many writers on many hosts share.
+//!
+//! - A [`Writer`] stores objects. It publishes a tag, which is made one time,
+//!   or it commits to a branch, which has one writer at a time.
+//! - A [`Reader`] reads one commit, which never changes under it.
+//! - [`collect`] deletes what nobody needs, beside all of them.
+//!
+//! The protocol, and why it is safe, is in
+//! `docs/design/storage-many-writers.md`.
+
+mod branch_log;
+pub mod build;
+mod collect;
+mod error;
+mod index;
+mod pack;
+mod reader;
+mod record;
+mod store;
+mod writer;
+
+#[cfg(feature = "conformance")]
+pub mod conformance;
+
+pub use branch_log::{BranchLog, read_aside};
+pub use chunk_store::ObjectId;
+pub use collect::{CollectOptions, Collected, collect};
+pub use error::{Error, Result};
+pub use pack::object_id;
+pub use reader::{Reader, walk};
+pub use record::Commit;
+pub use store::{Clock, Refs, Store, SystemClock, Tuning};
+pub use writer::{Stream, Writer};

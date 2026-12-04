@@ -1,0 +1,511 @@
+//! The small values of the protocol, and their bytes.
+
+use crate::error::{Result, corrupt};
+use crate::pack::{ID, id_at, short_hash, u64_at};
+use chunk_store::ObjectId;
+use storage::{PackName, WriterId};
+
+const TAG: &[u8; 8] = b"slfstag1";
+const DEAD: &[u8; 8] = b"slfsdead";
+const LEASE: &[u8; 8] = b"slfslse1";
+const BRANCH: &[u8; 8] = b"slfsbrn1";
+const GC: &[u8; 8] = b"slfsgc01";
+const MOVED: &[u8; 8] = b"slfsmov1";
+/// The commits that a branch remembers.
+pub const MARKS: usize = 16;
+/// The bytes of a tombstone. Each other value of a tag or a branch is longer.
+pub const TOMBSTONE: u64 = 24;
+
+/// What a tag or a branch points to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    /// Random: no two commits have the same.
+    pub mark: u128,
+    /// The count of the commits of a branch, from 1. 1 for a tag.
+    pub number: u64,
+    pub root: ObjectId,
+    /// How to read the root, for the walk of the collector.
+    pub kind: u8,
+    /// Bytes of the caller.
+    pub note: Vec<u8>,
+    /// The journal of the writer, and the position that the commit covers.
+    pub cover: Option<(u128, u64)>,
+    /// The packs that have all objects of the commit. A pack that is gone has
+    /// a record that says where its objects are now.
+    pub packs: Vec<PackName>,
+}
+
+/// The lease of a writer or of a reader.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lease {
+    pub id: WriterId,
+    /// Each swap raises it.
+    pub seq: u64,
+    /// A reader writes no pack and has no hits.
+    pub reader: bool,
+    /// The last round of the collector that the owner saw.
+    pub saw: u64,
+    /// The first own pack that can have unpublished data.
+    pub floor: u64,
+    /// The condemned packs that must stay.
+    pub saved: Vec<PackName>,
+    /// The commits that must stay.
+    pub holds: Vec<Commit>,
+    /// The tag that is being published, and its key.
+    pub committing: Option<(String, Commit)>,
+}
+
+/// The record of a branch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Branch {
+    /// The last writer, also when it closed the branch.
+    pub last: WriterId,
+    /// The writer that has the branch now.
+    pub lease: Option<Lease>,
+    pub head: Option<Commit>,
+    /// The marks of the last commits.
+    pub marks: Vec<u128>,
+}
+
+/// The value of a tag or of a branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tag {
+    Live(Commit),
+    /// The mark of the commit that was there.
+    Dead(u128),
+}
+
+/// The state of the collector.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Gc {
+    /// The collector that runs, or 0.
+    pub owner: u128,
+    /// Each swap raises it.
+    pub seq: u64,
+    pub round: u64,
+    pub condemned: Vec<PackName>,
+    pub doomed: Vec<PackName>,
+}
+
+/// Puts the parts of a value one after the other.
+struct Out(Vec<u8>);
+
+impl Out {
+    fn new(magic: &[u8; 8]) -> Self {
+        Out(magic.to_vec())
+    }
+
+    fn u64(&mut self, n: u64) {
+        self.0.extend_from_slice(&n.to_le_bytes());
+    }
+
+    fn u128(&mut self, n: u128) {
+        self.0.extend_from_slice(&n.to_le_bytes());
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        self.u64(b.len() as u64);
+        self.0.extend_from_slice(b);
+    }
+
+    /// A short form of a number.
+    fn short(&mut self, mut n: u64) {
+        while n >= 0x80 {
+            self.0.push(n as u8 | 0x80);
+            n >>= 7;
+        }
+        self.0.push(n as u8);
+    }
+
+    /// Packs in order. Those of one writer share its id.
+    fn packs(&mut self, packs: &[PackName]) {
+        let mut all = packs.to_vec();
+        all.sort_unstable();
+        all.dedup();
+        let groups: Vec<&[PackName]> = all.chunk_by(|a, b| a.writer == b.writer).collect();
+        self.short(groups.len() as u64);
+        for g in groups {
+            self.u128(g[0].writer.0);
+            self.short(g.len() as u64);
+            let mut last = 0;
+            for p in g {
+                self.short(p.num - last);
+                self.short(p.len);
+                last = p.num;
+            }
+        }
+    }
+
+    fn commit(&mut self, c: &Commit) {
+        self.u128(c.mark);
+        self.u64(c.number);
+        self.0.extend_from_slice(&c.root.0);
+        self.0.push(c.kind);
+        self.bytes(&c.note);
+        let (journal, upto) = c.cover.unwrap_or((0, 0));
+        self.u128(journal);
+        self.u64(upto);
+        self.packs(&c.packs);
+    }
+
+    fn lease(&mut self, l: &Lease) {
+        self.u128(l.id.0);
+        self.u64(l.seq);
+        self.0.push(u8::from(l.reader));
+        self.u64(l.saw);
+        self.u64(l.floor);
+        self.packs(&l.saved);
+        self.short(l.holds.len() as u64);
+        l.holds.iter().for_each(|c| self.commit(c));
+        self.0.push(u8::from(l.committing.is_some()));
+        if let Some((key, c)) = &l.committing {
+            self.bytes(key.as_bytes());
+            self.commit(c);
+        }
+    }
+
+    fn done(mut self) -> Vec<u8> {
+        let h = short_hash(&self.0);
+        self.0.extend_from_slice(&h);
+        self.0
+    }
+}
+
+/// Takes the parts of a value.
+struct In<'a> {
+    rest: &'a [u8],
+    what: &'static str,
+}
+
+impl<'a> In<'a> {
+    fn new(v: &'a [u8], magic: &[u8; 8], what: &'static str) -> Result<Self> {
+        let bad = || corrupt(what);
+        let (body, hash) = v.split_last_chunk::<16>().ok_or_else(bad)?;
+        let rest = body.strip_prefix(magic).ok_or_else(bad)?;
+        if short_hash(body) != *hash {
+            return Err(bad());
+        }
+        Ok(In { rest, what })
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let (a, b) = self
+            .rest
+            .split_at_checked(n)
+            .ok_or_else(|| corrupt(self.what))?;
+        self.rest = b;
+        Ok(a)
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64_at(self.take(8)?, 0))
+    }
+
+    fn u128(&mut self) -> Result<u128> {
+        let b = self.take(16)?.try_into().expect("16 bytes");
+        Ok(u128::from_le_bytes(b))
+    }
+
+    fn bytes(&mut self) -> Result<Vec<u8>> {
+        let n = self.u64()?;
+        Ok(self
+            .take(usize::try_from(n).unwrap_or(usize::MAX))?
+            .to_vec())
+    }
+
+    fn short(&mut self) -> Result<u64> {
+        let mut n = 0;
+        for shift in (0..64).step_by(7) {
+            let b = self.u8()?;
+            n |= u64::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return Ok(n);
+            }
+        }
+        Err(corrupt(self.what))
+    }
+
+    fn packs(&mut self) -> Result<Vec<PackName>> {
+        let mut out = Vec::new();
+        for _ in 0..self.short()? {
+            let writer = WriterId(self.u128()?);
+            let mut num = 0u64;
+            for _ in 0..self.short()? {
+                num = num.wrapping_add(self.short()?);
+                let len = self.short()?;
+                out.push(PackName { writer, num, len });
+            }
+        }
+        Ok(out)
+    }
+
+    fn commit(&mut self) -> Result<Commit> {
+        Ok(Commit {
+            mark: self.u128()?,
+            number: self.u64()?,
+            root: id_at(self.take(ID)?, 0),
+            kind: self.u8()?,
+            note: self.bytes()?,
+            cover: Some((self.u128()?, self.u64()?)).filter(|c| c.0 != 0),
+            packs: self.packs()?,
+        })
+    }
+
+    fn lease(&mut self) -> Result<Lease> {
+        Ok(Lease {
+            id: WriterId(self.u128()?),
+            seq: self.u64()?,
+            reader: self.u8()? != 0,
+            saw: self.u64()?,
+            floor: self.u64()?,
+            saved: self.packs()?,
+            holds: (0..self.short()?)
+                .map(|_| self.commit())
+                .collect::<Result<_>>()?,
+            committing: match self.u8()? {
+                0 => None,
+                _ => {
+                    let key = self.bytes()?;
+                    let key = String::from_utf8(key).map_err(|_| corrupt(self.what))?;
+                    Some((key, self.commit()?))
+                }
+            },
+        })
+    }
+
+    fn end(self) -> Result<()> {
+        match self.rest.is_empty() {
+            true => Ok(()),
+            false => Err(corrupt(self.what)),
+        }
+    }
+}
+
+impl Tag {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Tag::Live(c) => {
+                let mut o = Out::new(TAG);
+                o.commit(c);
+                o.done()
+            }
+            Tag::Dead(mark) => [&DEAD[..], &mark.to_le_bytes()].concat(),
+        }
+    }
+
+    pub fn from_bytes(v: &[u8]) -> Result<Tag> {
+        if v.len() as u64 == TOMBSTONE && v.starts_with(DEAD) {
+            let mark = v[8..].try_into().expect("16 bytes");
+            return Ok(Tag::Dead(u128::from_le_bytes(mark)));
+        }
+        let mut i = In::new(v, TAG, "a tag")?;
+        let c = i.commit()?;
+        i.end()?;
+        Ok(Tag::Live(c))
+    }
+}
+
+impl Lease {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut o = Out::new(LEASE);
+        o.lease(self);
+        o.done()
+    }
+
+    /// `None`: the lease has ended.
+    pub fn from_bytes(v: &[u8]) -> Result<Option<Lease>> {
+        if v.is_empty() {
+            return Ok(None);
+        }
+        let mut i = In::new(v, LEASE, "a lease")?;
+        let l = i.lease()?;
+        i.end()?;
+        Ok(Some(l))
+    }
+}
+
+impl Branch {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut o = Out::new(BRANCH);
+        o.u128(self.last.0);
+        o.0.push(u8::from(self.lease.is_some()));
+        if let Some(l) = &self.lease {
+            o.lease(l);
+        }
+        o.0.push(u8::from(self.head.is_some()));
+        if let Some(h) = &self.head {
+            o.commit(h);
+        }
+        o.short(self.marks.len() as u64);
+        self.marks.iter().for_each(|m| o.u128(*m));
+        o.done()
+    }
+
+    /// `None`: the branch was deleted.
+    pub fn from_bytes(v: &[u8]) -> Result<Option<Branch>> {
+        if v.len() as u64 == TOMBSTONE && v.starts_with(DEAD) {
+            return Ok(None);
+        }
+        let mut i = In::new(v, BRANCH, "a branch")?;
+        let b = Branch {
+            last: WriterId(i.u128()?),
+            lease: match i.u8()? {
+                0 => None,
+                _ => Some(i.lease()?),
+            },
+            head: match i.u8()? {
+                0 => None,
+                _ => Some(i.commit()?),
+            },
+            marks: (0..i.short()?).map(|_| i.u128()).collect::<Result<_>>()?,
+        };
+        i.end()?;
+        Ok(Some(b))
+    }
+}
+
+impl Gc {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut o = Out::new(GC);
+        o.u128(self.owner);
+        o.u64(self.seq);
+        o.u64(self.round);
+        o.packs(&self.condemned);
+        o.packs(&self.doomed);
+        o.done()
+    }
+
+    pub fn from_bytes(v: &[u8]) -> Result<Gc> {
+        let mut i = In::new(v, GC, "the state of the collector")?;
+        let g = Gc {
+            owner: i.u128()?,
+            seq: i.u64()?,
+            round: i.u64()?,
+            condemned: i.packs()?,
+            doomed: i.packs()?,
+        };
+        i.end()?;
+        Ok(g)
+    }
+}
+
+/// The packs that have the objects of a deleted pack.
+pub fn moved_to_bytes(to: &[PackName]) -> Vec<u8> {
+    let mut o = Out::new(MOVED);
+    o.packs(to);
+    o.done()
+}
+
+pub fn moved_from_bytes(v: &[u8]) -> Result<Vec<PackName>> {
+    let mut i = In::new(v, MOVED, "a moved pack")?;
+    let packs = i.packs()?;
+    i.end()?;
+    Ok(packs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack::object_id;
+
+    fn pack(writer: u128, num: u64) -> PackName {
+        PackName {
+            writer: WriterId(writer),
+            num,
+            len: 1 << 25,
+        }
+    }
+
+    fn commit() -> Commit {
+        Commit {
+            mark: 1 << 100,
+            number: 4,
+            root: object_id(b"root"),
+            kind: 2,
+            note: b"note".to_vec(),
+            cover: Some((3, 4)),
+            packs: vec![pack(1, 2), pack(1, 900), pack(7, 0)],
+        }
+    }
+
+    /// Each byte that changes, and each cut, is seen.
+    fn tight(v: &[u8], read: &dyn Fn(&[u8]) -> bool) {
+        assert!(read(v));
+        for i in 0..v.len() {
+            let mut bad = v.to_vec();
+            bad[i] ^= 0xff;
+            assert!(!read(&bad), "byte {i}");
+            // An ended lease has no bytes.
+            assert!(i == 0 || !read(&v[..i]), "cut at {i}");
+        }
+    }
+
+    #[test]
+    fn values_and_their_bytes() {
+        let lease = Lease {
+            id: WriterId(5),
+            seq: 9,
+            reader: true,
+            saw: 3,
+            floor: 8,
+            saved: vec![pack(2, 2)],
+            holds: vec![commit()],
+            committing: Some(("a%2fb".into(), commit())),
+        };
+        let branch = Branch {
+            last: WriterId(6),
+            lease: Some(lease.clone()),
+            head: Some(commit()),
+            marks: vec![1, 2],
+        };
+        let gc = Gc {
+            owner: 1,
+            seq: 2,
+            round: 3,
+            condemned: vec![pack(1, 1)],
+            doomed: vec![pack(3, 1), pack(3, 2)],
+        };
+        let tag = Tag::Live(commit());
+        assert_eq!(Tag::from_bytes(&tag.to_bytes()).unwrap(), tag);
+        let l = lease.to_bytes();
+        assert_eq!(Lease::from_bytes(&l).unwrap(), Some(lease));
+        let b = branch.to_bytes();
+        assert_eq!(Branch::from_bytes(&b).unwrap(), Some(branch));
+        assert_eq!(Gc::from_bytes(&gc.to_bytes()).unwrap(), gc);
+        let m = moved_to_bytes(&[pack(1, 1)]);
+        assert_eq!(moved_from_bytes(&m).unwrap(), [pack(1, 1)]);
+        tight(&tag.to_bytes(), &|v| Tag::from_bytes(v).is_ok());
+        tight(&l, &|v| Lease::from_bytes(v).is_ok());
+        tight(&b, &|v| Branch::from_bytes(v).is_ok());
+        tight(&gc.to_bytes(), &|v| Gc::from_bytes(v).is_ok());
+        tight(&m, &|v| moved_from_bytes(v).is_ok());
+        assert_eq!(Lease::from_bytes(b"").unwrap(), None);
+    }
+
+    #[test]
+    fn a_tombstone_is_shorter_than_each_live_value() {
+        let dead = Tag::Dead(77).to_bytes();
+        assert_eq!(dead.len() as u64, TOMBSTONE);
+        assert_eq!(Tag::from_bytes(&dead).unwrap(), Tag::Dead(77));
+        assert_eq!(Branch::from_bytes(&dead).unwrap(), None);
+        let least = Commit {
+            note: Vec::new(),
+            packs: Vec::new(),
+            ..commit()
+        };
+        assert!(Tag::Live(least).to_bytes().len() as u64 > TOMBSTONE);
+        assert!(Branch::default().to_bytes().len() as u64 > TOMBSTONE);
+    }
+
+    #[test]
+    fn many_packs_are_few_bytes() {
+        let all: Vec<PackName> = (0..10_000).map(|n| pack(n as u128 / 100, n)).collect();
+        let mut o = Out::new(GC);
+        o.packs(&all);
+        assert!(o.0.len() < 80_000, "{}", o.0.len());
+    }
+}
