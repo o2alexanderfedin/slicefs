@@ -36,7 +36,6 @@ tracing        = { workspace = true }
 serde          = { workspace = true }
 serde_json     = { workspace = true }
 parking_lot    = { workspace = true }
-tempfile       = { workspace = true }
 
 # Models of the lock protocol: built only with `--cfg loom`, never in a normal build.
 [target.'cfg(loom)'.dependencies]
@@ -47,9 +46,7 @@ loom = "0.7"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(kani)'] }
 
 [dev-dependencies]
-# Registers a second hasher (`chunk_store::hash::TestKeyedBlake3`) for tests
-# of a change of the write hash.
-chunk-store = { path = "../chunk-store", features = ["test-hasher"] }
+tempfile = { workspace = true }
 # The metadata trees are rebuilt in `boundary_salt_tests` to check their
 # cuts against the salt of the store.
 prolly = { path = "../prolly" }

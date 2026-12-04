@@ -1512,25 +1512,4 @@ mod tests {
         assert_eq!(label, RootLabel::Ref { id: entry.id.to_string(), text: "ref abababab (keep)".to_owned() });
         assert_eq!((RootLabel::Live.root(), RootLabel::Live.text()), ("live", "live"));
     }
-
-    /// Scrub verifies the objects of both hashes after a change of the
-    /// write hash; a recorded hash it does not know is an error.
-    #[test]
-    fn test_scrub_verifies_objects_of_both_hashes() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = dir.path();
-        std::fs::create_dir_all(store.join("segments")).unwrap();
-        let big: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
-        let old = commit_file(store, 1, "old.bin", &big);
-        crate::content::select_hash(store, Some("test-keyed-blake3")).unwrap();
-        let new = commit_file(store, 2, "new.bin", &big[1000..]);
-        assert_eq!((old.tag(), new.tag()), (0x1e, 0xf0));
-        let result = run_scrub(store, true);
-        assert!(result.is_ok(), "both tags verify: {result:?}");
-
-        let marker = std::fs::read_to_string(store.join(crate::content::FORMAT_FILE)).unwrap();
-        std::fs::write(store.join(crate::content::FORMAT_FILE), marker.replace("test-keyed-blake3", "no-such-hash")).unwrap();
-        let err = run_scrub(store, true).unwrap_err().to_string();
-        assert!(err.contains("no-such-hash"), "{err}");
-    }
 }

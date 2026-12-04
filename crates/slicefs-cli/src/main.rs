@@ -22,7 +22,7 @@ fn main() {
 
     let dirty = cli.command.dirty_config();
     match cli.command {
-        Cmd::Mount { mountpoint, store, noatime, allow_other, cache_size, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, workers, meta_cache_size, root, commit, temp, .. } => {
+        Cmd::Mount { mountpoint, store, noatime, allow_other, cache_size, wal_strategy, backend, force, commit_interval, gc_interval, compression, workers, meta_cache_size, root, commit, temp, .. } => {
             let dirty = dirty.expect("mount has dirty values");
             if let Err(e) = mount::run_mount(
                 &store,
@@ -36,8 +36,6 @@ fn main() {
                 commit_interval,
                 gc_interval,
                 compression,
-                hash.as_deref(),
-                chunk_profile,
                 dirty,
                 workers,
                 meta_cache_size,
@@ -64,8 +62,8 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt } => {
-            if let Err(e) = seed::run_seed_with_salt(&store, &source_dir, hash.as_deref(), chunk_profile, boundary_salt) {
+        Cmd::Seed { store, source_dir, boundary_salt } => {
+            if let Err(e) = seed::run_seed_with_salt(&store, &source_dir, boundary_salt) {
                 if json {
                     eprintln!("{}", json_error(&*e));
                 } else {

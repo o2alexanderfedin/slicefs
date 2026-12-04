@@ -25,7 +25,7 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&store, &src).unwrap();
     let main = head(&store).owner;
     (dir, store, main)
 }
@@ -1090,7 +1090,7 @@ fn seeded_with_a_bin() -> (TempDir, PathBuf, Vec<u8>) {
     let bytes = data(7, 300 << 10);
     std::fs::write(src.join("a.bin"), &bytes).unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&store, &src).unwrap();
     (dir, store, bytes)
 }
 
@@ -1311,7 +1311,7 @@ fn both_mount_loaders_refuse_a_store_with_refs_and_no_default() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let flag = header::Flag { class: header::Class::RoCompat, name: "test-ro-feature".to_owned(), release: "r-test".to_owned() };
     let errors = [
-        ("load_store", slicefs_cli::mount::load_store(&store, WalConfig::PerOp, None).map(drop).unwrap_err().to_string()),
+        ("load_store", slicefs_cli::mount::load_store(&store, WalConfig::PerOp).map(drop).unwrap_err().to_string()),
         ("load_store_read_only", slicefs_cli::mount::load_store_read_only(&store, &flag).map(drop).unwrap_err().to_string()),
     ];
     for (loader, err) in &errors {

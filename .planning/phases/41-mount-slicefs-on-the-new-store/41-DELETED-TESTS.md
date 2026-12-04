@@ -28,11 +28,36 @@ same file in the base branch.
 | 41-05 | crates/metadata/src/rehash/mod.rs | two_old_keys_of_one_content_merge_their_counts | rehash |
 | 41-05 | crates/slicefs-cli/src/cli.rs | rehash_parses_to_and_dry_run | rehash |
 | 41-05 | crates/slicefs-cli/src/cli.rs | rehash_refuses_an_unknown_hash | rehash |
+| 41-05 | crates/slicefs-cli/src/cli.rs | test_chunk_profile_flag | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/src/cli.rs | test_hash_flag | hash change (--hash, second hasher) |
+| 41-05 | crates/slicefs-cli/src/content.rs | a_refused_profile_is_named_once_in_kib | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/src/content.rs | parse_chunk_profile_refuses_bad_values | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/src/content.rs | parse_chunk_profile_takes_whole_kib | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/src/header.rs | a_bad_chunks_line_is_refused | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/src/header.rs | a_chunks_line_needs_the_flag_and_the_flag_needs_the_line | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/src/header.rs | a_profile_header_round_trips | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/src/header.rs | a_rewrite_keeps_the_boundary_salt_line | hash change (--hash) |
+| 41-05 | crates/slicefs-cli/src/header.rs | compat_flags_and_unknown_lines_are_kept_on_rewrite | hash change (--hash) |
+| 41-05 | crates/slicefs-cli/src/header.rs | hash_sha256_needs_the_incompat_flag | SHA-256 hash |
+| 41-05 | crates/slicefs-cli/src/header.rs | marker_of_sha256_has_the_flag | SHA-256 hash |
+| 41-05 | crates/slicefs-cli/src/header.rs | the_hash_sha256_flag_must_be_incompat | SHA-256 hash |
+| 41-05 | crates/slicefs-cli/src/header.rs | the_hash_sha256_flag_without_the_line_is_valid | SHA-256 hash |
 | 41-05 | crates/slicefs-cli/src/rehash.rs | a_live_commit_keeps_only_its_live_parents | rehash |
 | 41-05 | crates/slicefs-cli/src/rehash.rs | parents_first_ends_on_a_cycle | rehash |
 | 41-05 | crates/slicefs-cli/src/rehash.rs | parents_first_on_a_long_chain_and_wide_commits | rehash |
 | 41-05 | crates/slicefs-cli/src/rehash.rs | parents_first_puts_each_live_parent_before_its_child | rehash |
+| 41-05 | crates/slicefs-cli/src/scrub.rs | test_scrub_verifies_objects_of_both_hashes | hash change (--hash, second hasher) |
 | 41-05 | crates/slicefs-cli/tests/boundary_salt_tests.rs | a_rehash_keeps_salted_trees | rehash |
+| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | a_default_store_keeps_the_header_of_today | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | a_failed_seed_does_not_fix_the_profile | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | a_hash_change_keeps_the_chunk_profile | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | a_read_only_mount_refuses_another_profile | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | a_store_made_with_a_profile_seeds_with_it | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | another_profile_on_an_existing_store_is_refused | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | mount_checks_the_profile | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | seed_refuses_another_profile_and_changes_nothing | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | seed_with_a_profile_makes_the_store_with_it | non-default chunk profile |
+| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | two_profiles_through_the_file_system | non-default chunk profile |
 | 41-05 | crates/slicefs-cli/tests/cli_error_tests.rs | rehash_of_a_missing_store_is_an_error | rehash |
 | 41-05 | crates/slicefs-cli/tests/hash_change_tests.rs | a_new_write_hash_keeps_old_files_and_lookups | hash change (--hash, second hasher) |
 | 41-05 | crates/slicefs-cli/tests/hash_change_tests.rs | seed_hash_is_recorded_and_unknown_names_are_refused | hash change (--hash, second hasher) |
@@ -75,3 +100,4 @@ same file in the base branch.
 | 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | round_trip_mixed_store_ends_with_one_hash | rehash |
 | 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | round_trip_sha256_to_blake3_and_back | rehash |
 | 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | verify_a_damaged_object_stops_before_the_switch | rehash |
+| 41-05 | crates/slicefs-cli/tests/store_header_tests.rs | ro_compat_mount_refuses_hash | hash change (--hash, second hasher) |

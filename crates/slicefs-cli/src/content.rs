@@ -5,10 +5,10 @@
 //! zstd. The metadata keeps a file's content key as an `ObjectKey` (the same
 //! 33 bytes as an `ObjectId`).
 //!
-//! The format marker (`FORMAT`) also records the write hash of the store:
-//! the hash of the IDs of new objects, as a line `hash <name>`. A marker
-//! without that line means blake3-256. A line `chunks <min> <avg> <max>`
-//! records the chunk profile of the store; no such line means 4/8/32 KiB.
+//! The format marker (`FORMAT`) also records the write hash of the store, as
+//! a line `hash blake3-256`. BLAKE3-256 and the chunk profile 4/8/32 KiB are
+//! the only hash and profile: a store that records another one is refused
+//! when its header is parsed (`header::parse`).
 //! The metadata nodes are in the same chunk store (`metadata::store_io`,
 //! step 3).
 
@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use slicefs_traits::key::ObjectKey;
 use chunk_store::file::{FileReader, FileWriter};
-use chunk_store::{hasher_by_name, hasher_names, ChunkProfile, ChunkStore, ObjectHasher, Options, DEFAULT_HASHER};
+use chunk_store::{ChunkStore, Options};
 
 /// Shared handle of the content store.
 pub type Content = Arc<ChunkStore>;
@@ -25,7 +25,7 @@ pub type Content = Arc<ChunkStore>;
 /// The store header (`FORMAT`, its first line and the header of a new
 /// store) is owned by `crate::header`.
 pub use crate::header::{marker, FORMAT, FORMAT_FILE};
-use crate::header::{self, Header, Line, Want};
+use crate::header::{self, Header, Want};
 
 /// Refuse a path that is not an existing store (no `segments/` directory).
 /// The commands that write an existing store (gc)
@@ -36,60 +36,6 @@ pub fn require_store(store: &Path) -> Result<(), String> {
         return Ok(());
     }
     Err(format!("failed to load segments: store not found at {}: no segments/ directory", store.display()))
-}
-
-/// The write hash that the header of `store` records: blake3-256 if there
-/// is no header or no hash line. A name this build does not know is an
-/// error.
-pub fn write_hasher(store: &Path) -> std::io::Result<&'static dyn ObjectHasher> {
-    let h = header::read(store)?.map(|text| header::parse(store, &text)).transpose()?;
-    hasher_of(store, h.as_ref())
-}
-
-/// The write hash of the parsed header `h` of `store` (see [`write_hasher`]).
-fn hasher_of(store: &Path, h: Option<&Header>) -> std::io::Result<&'static dyn ObjectHasher> {
-    let Some(name) = h.and_then(Header::hash) else { return Ok(DEFAULT_HASHER) };
-    hasher_by_name(name).ok_or_else(|| {
-        std::io::Error::other(format!(
-            "{} records the write hash {name:?}, which this SliceFS does not know (known: {})",
-            store.display(),
-            hasher_names()
-        ))
-    })
-}
-
-/// The chunk profile of the parsed header `h`: the default profile
-/// (4/8/32 KiB) if there is no header or no `chunks` line.
-pub fn profile_of(h: Option<&Header>) -> ChunkProfile {
-    h.and_then(Header::chunk_profile).unwrap_or(ChunkProfile::DEFAULT)
-}
-
-/// Check `want` (`--chunk-profile`, `None`: none given) against the profile
-/// of the parsed header `h` of `store`. The profile of a store is fixed
-/// when the store is made: another profile is an error, never a rewrite.
-pub fn check_profile(store: &Path, h: Option<&Header>, want: Option<ChunkProfile>) -> std::io::Result<()> {
-    let have = profile_of(h);
-    match want {
-        Some(want) if want != have => Err(std::io::Error::other(header::msg_profile_differs(store, have, want))),
-        _ => Ok(()),
-    }
-}
-
-/// Parse `--chunk-profile`: `MIN/AVG/MAX`, three whole numbers of KiB (for
-/// example `16/64/256`) that [`ChunkProfile::new`] accepts. Refuses a sign,
-/// a unit, a space, an empty part and an overflow of the byte size.
-pub fn parse_chunk_profile(s: &str) -> Result<ChunkProfile, String> {
-    let bad = || format!("invalid chunk profile {s:?}; use MIN/AVG/MAX in KiB, for example 16/64/256");
-    let kib = |w: &str| {
-        if w.is_empty() || !w.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        w.parse::<u32>().ok()?.checked_mul(1024)
-    };
-    let parts: Vec<&str> = s.split('/').collect();
-    let [min, avg, max] = parts[..] else { return Err(bad()) };
-    let (min, avg, max) = (kib(min).ok_or_else(bad)?, kib(avg).ok_or_else(bad)?, kib(max).ok_or_else(bad)?);
-    ChunkProfile::new(min, avg, max).map_err(|reason| format!("chunk profile {s} KiB: {reason}"))
 }
 
 /// `--boundary-salt` of `seed`: the per-store key of the boundary hash of
@@ -148,78 +94,27 @@ fn check_salt(store: &Path, h: Option<&Header>, want: SaltOpt) -> std::io::Resul
     }
 }
 
-/// The refusals of `seed` options on an existing store: another salt
-/// ([`check_salt`], M18) and another profile ([`check_profile`], M16), against
-/// the header of `store` (no header: nothing to differ from). Writes nothing.
-pub fn check_seed_options(store: &Path, profile: Option<ChunkProfile>, salt: Option<SaltOpt>) -> std::io::Result<()> {
+/// The refusal of a `seed` option on an existing store: another salt
+/// ([`check_salt`], M18), against the header of `store` (no header: nothing
+/// to differ from). Writes nothing.
+pub fn check_seed_options(store: &Path, salt: Option<SaltOpt>) -> std::io::Result<()> {
     let existing = header::read(store)?.map(|text| header::parse(store, &text)).transpose()?;
-    if let Some(want) = salt {
-        check_salt(store, existing.as_ref(), want)?;
+    match salt {
+        Some(want) => check_salt(store, existing.as_ref(), want),
+        None => Ok(()),
     }
-    check_profile(store, existing.as_ref(), profile)
 }
 
-/// Parse `--hash`: the name of a known hasher.
-pub fn parse_hash(s: &str) -> Result<String, String> {
-    hasher_by_name(s)
-        .map(|h| h.name().to_string())
-        .ok_or_else(|| format!("unknown hash {s:?}; known: {}", hasher_names()))
-}
-
-/// Make `name` (if given) the write hash of `store`: new objects use it,
-/// objects of the old hash stay readable (each is verified by its own tag).
-/// Prints the line of [`check_write`] when the hash of an existing store
-/// changes. Call before the store opens.
-pub fn select_hash(store: &Path, name: Option<&str>) -> std::io::Result<()> {
-    if name.is_none() {
-        return Ok(());
-    }
-    if let Some(line) = check_write(store, name)? {
-        println!("{line}");
-    }
-    Ok(())
-}
-
-/// The header check of a command that writes (`Want::Write`), with the
-/// write hash `name` of `--hash` (`None`: keep the recorded one) and the
-/// default chunk profile for a new store: [`check_write_with`] with no
-/// `--chunk-profile`.
-pub fn check_write(store: &Path, name: Option<&str>) -> std::io::Result<Option<String>> {
-    check_write_with(store, name, None)
-}
-
-/// The header check of a command that writes (`Want::Write`), with the
-/// write hash `name` of `--hash` (`None`: keep the recorded one) and the
-/// chunk profile `profile` of `--chunk-profile` (`None`: the recorded one,
-/// the default for a new store). A store that this build may not write is
-/// refused, and is never rewritten. A new store gets the hash and the
-/// profile in its first header write. On an existing store, another
-/// profile is refused before any rewrite ([`check_profile`]). The hash is
-/// recorded in the header, and the line to print is returned when it
-/// changes the hash of an existing store. The rewrite changes only the hash
-/// line (it is line 2 when there was none); every other line stays in its
-/// order. A hash that needs a flag ([`header::hash_flag`]: SHA-256) gets it
-/// at the end of the lines in the same header write, so the flag is on disk
-/// before the first object of that hash. The flag stays when the hash
-/// changes back.
-pub fn check_write_with(store: &Path, name: Option<&str>, profile: Option<ChunkProfile>) -> std::io::Result<Option<String>> {
-    check_write_with_salt(store, name, profile, None)
-}
-
-/// [`check_write_with`] with `salt`, the boundary salt of
-/// `--boundary-salt` (`None`: keep the recorded one, no salt for a new
-/// store). A new store records it in its first header write. On an existing
-/// store any salt option is checked first and refused unless it is the
-/// recorded value ([`check_salt`], M18); nothing is written before that
+/// The header check of a command that writes (`Want::Write`), with `salt`,
+/// the boundary salt of `--boundary-salt` (`None`: keep the recorded one, no
+/// salt for a new store). A store that this build may not write (or that
+/// records another hash or chunk profile) is refused, and is never
+/// rewritten. A new store records the salt in its first header write. On an
+/// existing store any salt option is checked first and refused unless it is
+/// the recorded value ([`check_salt`], M18); nothing is written before that
 /// check.
-pub fn check_write_with_salt(store: &Path, name: Option<&str>, profile: Option<ChunkProfile>, salt: Option<SaltOpt>) -> std::io::Result<Option<String>> {
-    // The name first, so that an unknown name makes nothing; a new store
-    // gets the new hash and profile in its first header write.
-    let new = match name {
-        Some(n) => Some(hasher_by_name(n).ok_or_else(|| std::io::Error::other(parse_hash(n).unwrap_err()))?),
-        None => None,
-    };
-    // The salt next: an existing header refuses another salt before any
+pub fn check_write_with_salt(store: &Path, salt: Option<SaltOpt>) -> std::io::Result<()> {
+    // The salt first: an existing header refuses another salt before any
     // write; a new store gets random bytes now, so a failed read of the
     // random source makes nothing.
     let new_salt = match salt {
@@ -233,38 +128,12 @@ pub fn check_write_with_salt(store: &Path, name: Option<&str>, profile: Option<C
             })
         }
     };
-    let opened = header::check_with(store, Want::Write, new.unwrap_or(DEFAULT_HASHER), profile.unwrap_or(ChunkProfile::DEFAULT), new_salt)?;
-    check_profile(store, opened.header.as_ref(), profile)?;
+    let opened = header::check_with(store, Want::Write, new_salt)?;
     // A header that a parallel create installed after the read above.
     if let Some(v) = new_salt {
         check_salt(store, opened.header.as_ref(), SaltOpt::Value(v))?;
     }
-    let Some(new) = new else { return Ok(None) };
-    let mut h = opened.header.ok_or_else(|| std::io::Error::other(format!("{}/FORMAT is missing after its write", store.display())))?;
-    let current = hasher_of(store, Some(&h))?;
-    if current.name() == new.name() {
-        return Ok(None);
-    }
-    let line = format!("New objects use hash {} (was {}); stored objects stay readable.", new.name(), current.name());
-    match h.lines.iter_mut().find(|l| matches!(l, Line::Hash(_))) {
-        Some(l) => *l = Line::Hash(new.name().to_string()),
-        None => h.lines.insert(0, Line::Hash(new.name().to_string())),
-    }
-    add_hash_flag(&mut h, new);
-    header::write_header(store, &h)?;
-    Ok(Some(line))
-}
-
-/// Add the flag that `hasher` needs ([`header::hash_flag`]) at the end of
-/// the lines of `h`, when it is not there. True when it added the line.
-fn add_hash_flag(h: &mut Header, hasher: &dyn ObjectHasher) -> bool {
-    match header::hash_flag(hasher) {
-        Some(f) if !h.flags().any(|g| g.name == f.name) => {
-            h.lines.push(Line::Flag(f));
-            true
-        }
-        _ => false,
-    }
+    Ok(())
 }
 
 /// The temp files of a GC (`<store>/gc-tmp`: the sorted keys of the mark
@@ -281,27 +150,15 @@ pub const IDX_TMP_DIR: &str = "idx-tmp";
 /// chunk store makes `packs/`; a store that this build may not write is
 /// refused.
 pub fn open(store: &Path) -> std::io::Result<Content> {
-    open_inner(store, None)
+    open_with_salt(store).map(|(cs, _)| cs)
 }
 
 /// [`open`], with the boundary salt of the header that the open parsed
 /// (no second header read).
 fn open_with_salt(store: &Path) -> std::io::Result<(Content, Option<[u8; 32]>)> {
-    open_parsed(store, None)
-}
-
-fn open_inner(store: &Path, hasher: Option<&'static dyn ObjectHasher>) -> std::io::Result<Content> {
-    open_parsed(store, hasher).map(|(cs, _)| cs)
-}
-
-fn open_parsed(store: &Path, hasher: Option<&'static dyn ObjectHasher>) -> std::io::Result<(Content, Option<[u8; 32]>)> {
     let opened = header::check(store, Want::Write)?;
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
-    let hasher = match hasher {
-        Some(h) => h,
-        None => hasher_of(store, opened.header.as_ref())?,
-    };
-    let opts = Options { hasher, profile: profile_of(opened.header.as_ref()), gc_tmp_dir: Some(store.join(GC_TMP_DIR)), idx_tmp_dir: Some(store.join(IDX_TMP_DIR)), gc_free_space: Some(crate::gc_pacing::fs_space), ..Options::default() };
+    let opts = Options { gc_tmp_dir: Some(store.join(GC_TMP_DIR)), idx_tmp_dir: Some(store.join(IDX_TMP_DIR)), gc_free_space: Some(crate::gc_pacing::fs_space), ..Options::default() };
     let cs = ChunkStore::open_with(storage(store), opts).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), salt))
 }
@@ -346,11 +203,8 @@ pub fn open_read_only(store: &Path) -> std::io::Result<Content> {
 fn open_read_only_with_salt(store: &Path) -> std::io::Result<(Content, Option<[u8; 32]>)> {
     let opened = header::check(store, Want::Read)?;
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
-    let hasher = hasher_of(store, opened.header.as_ref())?;
     let opts = Options {
         read_only: true,
-        hasher,
-        profile: profile_of(opened.header.as_ref()),
         gc_tmp_dir: Some(store.join(GC_TMP_DIR)),
         ..Options::default()
     };
@@ -577,53 +431,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn parse_chunk_profile_takes_whole_kib() {
-        assert_eq!(parse_chunk_profile("16/64/256"), Ok(ChunkProfile::new(16384, 65536, 262144).unwrap()));
-        assert_eq!(parse_chunk_profile("4/8/32"), Ok(ChunkProfile::DEFAULT));
-        for v in ["8/32/128", "32/128/512", "64/256/1024"] {
-            assert!(parse_chunk_profile(v).is_ok(), "{v}");
-        }
-    }
-
-    #[test]
-    fn parse_chunk_profile_refuses_bad_values() {
-        for v in [
-            "16/64",
-            "16/64/256/1024",
-            "16k/64/256",
-            "+16/64/256",
-            "-16/64/256",
-            " 16/64/256",
-            "16//256",
-            "12/24/48",
-            "64/16/256",
-            "0/8/32",
-            "1/2/32768",
-            "4194304/8388608/16777216",
-            "128/512/2048",
-        ] {
-            assert!(parse_chunk_profile(v).is_err(), "{v:?} is refused");
-        }
-        let err = parse_chunk_profile("16/64").unwrap_err();
-        assert!(err.contains("MIN/AVG/MAX"), "{err}");
-    }
-
-    /// A refused profile is named once, in KiB as typed, with the reason.
-    #[test]
-    fn a_refused_profile_is_named_once_in_kib() {
-        for (v, reason) in [
-            ("12/24/48", "each size must be a power of two"),
-            ("64/16/256", "min < avg < max"),
-            ("128/512/2048", "1024 KiB (1 MiB)"),
-        ] {
-            let err = parse_chunk_profile(v).unwrap_err();
-            assert_eq!(err.matches("chunk profile").count(), 1, "{err}");
-            assert!(err.starts_with(&format!("chunk profile {v} KiB: ")), "{err}");
-            assert!(err.contains(reason) && !err.contains("bytes"), "{err}");
-        }
-    }
-
     /// Pseudo-random bytes (xorshift64): no FastCDC cut is at a fixed place.
     pub(crate) fn random_bytes(n: usize, mut seed: u64) -> Vec<u8> {
         (0..n)
@@ -676,7 +483,7 @@ pub(crate) mod tests {
         drop(cs);
         let text = std::fs::read_to_string(d.path().join(FORMAT_FILE)).unwrap();
         let node = header::parse(d.path(), &text).unwrap().node().expect("a node line");
-        assert_eq!(text, marker(DEFAULT_HASHER, node));
+        assert_eq!(text, marker(node));
         std::fs::remove_file(d.path().join(FORMAT_FILE)).unwrap();
         for err in [open(d.path()).err(), open_read_only(d.path()).err()] {
             let err = err.expect("refused").to_string();

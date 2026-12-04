@@ -95,7 +95,7 @@ fn assert_one_default_branch(state: &StoreState) {
 fn seed_makes_a_node_and_one_default_branch() {
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
-    seed::run_seed(&store, &source(dir.path()), None).unwrap();
+    seed::run_seed(&store, &source(dir.path())).unwrap();
 
     // The header: format 9, a node line of 32 lowercase hex digits and the flag.
     let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
@@ -126,8 +126,8 @@ fn two_new_stores_have_two_node_ids() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let (a, b) = (dir.path().join("a"), dir.path().join("b"));
-    seed::run_seed(&a, &src, None).unwrap();
-    seed::run_seed(&b, &src, None).unwrap();
+    seed::run_seed(&a, &src).unwrap();
+    seed::run_seed(&b, &src).unwrap();
     assert_ne!(node(&a), node(&b));
     assert_ne!(state(&a).head.unwrap().owner, state(&b).head.unwrap().owner);
 }
@@ -136,10 +136,10 @@ fn two_new_stores_have_two_node_ids() {
 fn a_commit_after_a_mount_load_carries_the_node_and_moves_the_default_branch() {
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
-    seed::run_seed(&store, &source(dir.path()), None).unwrap();
+    seed::run_seed(&store, &source(dir.path())).unwrap();
     let first = state(&store).head.unwrap();
 
-    let (meta, io, _locks) = load_store(&store, WalConfig::PerOp, None).unwrap();
+    let (meta, io, _locks) = load_store(&store, WalConfig::PerOp).unwrap();
     let ino = meta.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100_644)).unwrap();
     meta.link(1, "b.txt", ino).unwrap();
     meta.commit().unwrap();
@@ -159,19 +159,16 @@ fn a_second_seed_is_refused_and_changes_nothing() {
     let dir = TempDir::new().unwrap();
     let src = source(dir.path());
     let store = dir.path().join("store");
-    seed::run_seed(&store, &src, None).unwrap();
+    seed::run_seed(&store, &src).unwrap();
     let before = tree(&store);
 
-    let err = seed::run_seed(&store, &src, None).unwrap_err().to_string();
+    let err = seed::run_seed(&store, &src).unwrap_err().to_string();
     assert_eq!(err, seed::msg_store_has_data(&store));
     assert_eq!(tree(&store), before, "segments/, packs/ and FORMAT are unchanged");
 
-    // The salt and profile checks come first.
-    let err = seed::run_seed_with_salt(&store, &src, None, None, Some(SaltOpt::Random)).unwrap_err().to_string();
+    // The salt check comes first.
+    let err = seed::run_seed_with_salt(&store, &src, Some(SaltOpt::Random)).unwrap_err().to_string();
     assert_eq!(err, header::msg_salt_differs(&store, false, "random"));
-    let other = chunk_store::ChunkProfile::new(16384, 65536, 262144).unwrap();
-    let err = seed::run_seed_with(&store, &src, None, Some(other)).unwrap_err().to_string();
-    assert_eq!(err, header::msg_profile_differs(&store, chunk_store::ChunkProfile::DEFAULT, other));
     assert_eq!(tree(&store), before, "still unchanged");
 }
 
@@ -179,7 +176,7 @@ fn a_second_seed_is_refused_and_changes_nothing() {
 fn a_store_opened_with_load_attached_keeps_its_default_branch() {
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
-    seed::run_seed(&store, &source(dir.path()), None).unwrap();
+    seed::run_seed(&store, &source(dir.path())).unwrap();
     let first = state(&store).head.unwrap();
 
     let io = Arc::new(Mutex::new(content::store_io(&store).unwrap()));
@@ -201,7 +198,7 @@ fn a_commit_after_seed_and_load_names_the_seed_commit_as_parent() {
     let source = TempDir::new().unwrap();
     std::fs::write(source.path().join("a.txt"), b"alpha").unwrap();
     std::fs::write(source.path().join("b.txt"), b"beta").unwrap();
-    seed::run_seed(store.path(), source.path(), None).unwrap();
+    seed::run_seed(store.path(), source.path()).unwrap();
 
     let segs = store.path().join("segments");
     let seeded = scan_store(&segs).unwrap().head.expect("seed wrote a head");
@@ -215,7 +212,7 @@ fn a_commit_after_seed_and_load_names_the_seed_commit_as_parent() {
     };
 
     {
-        let (meta, _io, _locks) = mount::load_store(store.path(), WalConfig::PerOp, None).unwrap();
+        let (meta, _io, _locks) = mount::load_store(store.path(), WalConfig::PerOp).unwrap();
         assert_eq!(meta.head_commit(), Some(seed_commit));
         let ino = meta.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100_644)).unwrap();
         meta.link(1, "c.txt", ino).unwrap();
@@ -240,7 +237,7 @@ fn a_bad_checkpoint_refuses_the_load() {
     let store = TempDir::new().unwrap();
     let source = TempDir::new().unwrap();
     std::fs::write(source.path().join("a.txt"), b"alpha").unwrap();
-    seed::run_seed(store.path(), source.path(), None).unwrap();
+    seed::run_seed(store.path(), source.path()).unwrap();
 
     // Replace the seed's segment by one whose registry checkpoint is damaged.
     let segs = store.path().join("segments");
@@ -258,7 +255,7 @@ fn a_bad_checkpoint_refuses_the_load() {
         v
     };
     let before = listing(&segs);
-    let err = match mount::load_store(store.path(), WalConfig::PerOp, None) {
+    let err = match mount::load_store(store.path(), WalConfig::PerOp) {
         Ok(_) => panic!("a damaged checkpoint must refuse the load"),
         Err(e) => e.to_string(),
     };
