@@ -118,12 +118,11 @@ impl SharedDir {
     }
 
     /// Makes the directory of a writer. Its name is durable before a pack is
-    /// in it.
+    /// in it. The caller has the lock.
     fn make_writer(&self, dir: &Path) -> io::Result<()> {
         if dir.is_dir() {
             return Ok(());
         }
-        let _lock = self.lock("pack")?;
         match fs::create_dir(dir) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             r => r?,
@@ -134,10 +133,14 @@ impl SharedDir {
     fn write_pack(&self, name: PackName, data: &[u8]) -> io::Result<()> {
         let _turn = self.packs.lock().unwrap_or_else(|e| e.into_inner());
         let dir = self.writer_dir(name.writer);
-        self.make_writer(&dir)?;
         let [last, new] = self.paths(name);
         let part = dir.join(name.tail() + PART);
-        let file = new_locked(&part)?;
+        let file = {
+            // So nobody takes the directory away while it is empty.
+            let _lock = self.lock("pack")?;
+            self.make_writer(&dir)?;
+            new_locked(&part)?
+        };
         file.write_all_at(data, 0)?;
         self.synced(&file)?;
         fs::rename(&part, &new)?;
@@ -219,10 +222,10 @@ impl SharedPacks for SharedDir {
         Ok(n)
     }
 
-    /// Takes the directory of a writer away when it is empty.
+    /// Takes directories with no pack away too, and what killed writers left in
+    /// them.
     fn remove(&self, names: &[PackName]) -> Result<()> {
         let op = "remove";
-        let mut dirs = BTreeSet::new();
         for name in names {
             for path in self.paths(*name) {
                 match fs::remove_file(path) {
@@ -230,15 +233,19 @@ impl SharedPacks for SharedDir {
                     r => r.map_err(io_err(op))?,
                 }
             }
-            dirs.insert(self.writer_dir(name.writer));
         }
-        for dir in dirs {
-            // A part that a killed writer left.
-            match remove_dead(&dir, PART) {
-                Err(e) if missing(&e) => {}
+        let _lock = self.lock("pack").map_err(io_err(op))?;
+        for entry in fs::read_dir(self.dir.join("pack")).map_err(io_err(op))? {
+            let entry = entry.map_err(io_err(op))?;
+            let name = entry.file_name();
+            if name.to_str().and_then(WriterId::parse).is_none() {
+                continue;
+            }
+            match remove_dead(&entry.path(), PART) {
+                Err(e) if missing(&e) => continue,
                 r => r.map_err(io_err(op))?,
             }
-            match fs::remove_dir(&dir) {
+            match fs::remove_dir(entry.path()) {
                 Err(e) if missing(&e) || e.kind() == io::ErrorKind::DirectoryNotEmpty => {}
                 r => r.map_err(io_err(op))?,
             }
@@ -456,6 +463,28 @@ mod tests {
         // A killed writer left a part.
         fs::write(s.writer_dir(p.writer).join("x.part"), b"").unwrap();
         SharedPacks::remove(&s, &[p]).unwrap();
+        assert_eq!(fs::read_dir(dir.path().join("pack")).unwrap().count(), 0);
+    }
+
+    /// A live writer loses nothing when others take empty directories away.
+    #[test]
+    fn empty_directories_go_beside_a_live_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = SharedDir::with_sync(dir.path(), |_| Ok(())).unwrap();
+        fs::create_dir(s.writer_dir(WriterId(99))).unwrap();
+        fs::write(s.writer_dir(WriterId(99)).join("x.part"), b"").unwrap();
+        std::thread::scope(|sc| {
+            let done = sc.spawn(|| {
+                for n in 0..300 {
+                    let p = name(n, 1);
+                    SharedPacks::write(&s, p, b"a").unwrap();
+                    SharedPacks::remove(&s, &[p]).unwrap();
+                }
+            });
+            while !done.is_finished() {
+                SharedPacks::remove(&s, &[]).unwrap();
+            }
+        });
         assert_eq!(fs::read_dir(dir.path().join("pack")).unwrap().count(), 0);
     }
 
