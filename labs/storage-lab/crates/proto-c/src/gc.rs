@@ -17,6 +17,10 @@
 //! A list of packs is never trusted: a GC removes only packs that the index
 //! knew at `begin`. A pack that does not read goes only when no live object
 //! is missing.
+//!
+//! A suspect pack can be lost. While a live object of it does not read, a GC
+//! keeps that pack, each pack that has an older copy of such an object, and
+//! each pack whose table does not read.
 
 use crate::engine::{GcId, GcPace};
 use crate::host::{HostEngine, PackMeta, builder, is_cut, read_table};
@@ -375,24 +379,29 @@ impl HostEngine {
         let (live, missing) = self.sweep(&mut job, bound, device)?;
         let victims = self.victims(bound, &live, pace);
         let mut remove = victims.remove;
+        // Packs that do not read. Nobody knows what is in them.
+        let mut unread = Vec::new();
         if !missing {
-            remove.extend(&job.left);
+            unread.extend(&job.left);
             // A part of a pack can be in the index, and a live object too.
             let st = self.state();
             let lost = st.damaged.iter().filter(|(n, _)| !st.packs.contains_key(n));
-            remove.extend(
-                lost.map(|(_, (id, _))| *id)
-                    .filter(|_| st.suspect.is_empty()),
-            );
+            unread.extend(lost.map(|(_, (id, _))| *id));
         }
         self.compact(&victims.copy, &mut remove, &mut job.report.copied_bytes)?;
-        if !remove.is_empty() {
+        if !remove.is_empty() || !unread.is_empty() {
             // A newer copy of an object can be in the open pack.
             self.flush_in(&doomed)?;
-            if !self.state().suspect.is_empty() {
-                // The place of an object can be in a pack that is lost. Then
-                // an older copy is the only one.
-                remove.clear();
+            let held = {
+                let st = self.state();
+                st.suspect.iter().any(|n| live.contains_key(n))
+            };
+            if held {
+                // The place of a live object can be in a pack that is lost.
+                // Then an older copy is the only one.
+                self.keep_older(&mut remove)?;
+            } else {
+                remove.extend(unread);
             }
         }
         for part in remove.chunks(DOOMED) {
@@ -425,6 +434,33 @@ impl HostEngine {
         drop(job);
         drop(done);
         Ok(report)
+    }
+
+    /// Leaves out each pack that can have an older copy of an object whose
+    /// place is in a suspect pack. This holds the table of one pack.
+    fn keep_older(&self, remove: &mut Vec<PackId>) -> Result<()> {
+        let mut out = Vec::new();
+        for id in remove.drain(..) {
+            let pack = self.state().packs.get(&id.num).copied();
+            let Some(pack) = pack else { continue };
+            let entries = match read_table(&*self.packs, id, pack.len) {
+                Err(e) if e.kind == ErrorKind::NotFound => Vec::new(),
+                Err(e) if e.kind == ErrorKind::Corrupt => continue,
+                r => r?,
+            };
+            let mut older = false;
+            for page in entries.chunks(PAGE) {
+                let ids: Vec<ObjId> = page.iter().map(|(id, _)| *id).collect();
+                let (now, _) = self.find(&ids)?;
+                let st = self.state();
+                older |= now.iter().flatten().any(|l| st.suspect.contains(&l.pack));
+            }
+            if !older {
+                out.push(id);
+            }
+        }
+        *remove = out;
+        Ok(())
     }
 
     /// Takes in the packs of older epochs that the index does not know, and
