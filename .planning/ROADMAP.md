@@ -222,7 +222,7 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
 - Phase 37 records the baseline of the unmodified code and freezes the rule (criteria, weights, gates, workloads, run counts, noise rule, tie-break) before the first prototype measurement; the baseline may run first, and the noise rule is a procedure over its A/A floor. Its two inventories (`std::fs` call sites, `MemIo` fault switches) are the checklists of Phase 41.
 - Phase 38 builds the lab, the mocks and the conformance suite before any prototype, so the suite does not copy the accidents of the first prototype. The lab is an excluded workspace; its code does not count toward the coverage floor.
 - Phase 39 builds the three prototypes in parallel, one worktree each, with equal time boxes, the same suite, the same harness and the same three backends.
-- Phase 40 applies the frozen rule with no edits. The ADR is the owner gate: no product trait code exists before it. The winning traits are written again in the product, not copied from the lab.
+- Phase 40 applies the frozen rule with no edits. The ADR is the owner gate. Owner decision 2026-12-03: design C now, without the scored comparison (`docs/design/adr/0001-storage-design-c.md`); the product crates `storage`, `storage-s3`, `storage-engine` and `storage-cli` were written after that decision.
 - Phase 41 moves SliceFS onto `storage-engine`: the chunk store first, one file kind per PR, then the `MemIo` port, then the log side (a log-side fault mock first, INT-04, because the log has no in-process fault injection today), head, FORMAT and the mount lock (now the branch writer lease). It has the most risk (the lease and epoch rule, the crash window of log and head). INT-06 and INT-07 hold here and in Phase 42.
 - Phase 42 needs the engine in the product (Phase 41). The conformance suite is born in the lab; S3-02 needs it against the product code. Most of its code (`crates/storage-s3`, `storage-engine`) was built before Phase 41, outside GSD plans.
 - Phase 43 is last: dead-code deletion, the `std::fs` grep and the docs need every move done, and the docs describe the S3 backend. QUAL-01 and QUAL-03 hold at each merge; they are mapped here and checked on every PR of Phases 37-43.
@@ -351,7 +351,7 @@ Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 
 **Success Criteria** (what must be TRUE):
   1. The backend implements the chosen traits on `aws-sdk-s3` in an optional crate behind a cargo feature; the dependency tree of the default daemon build has no tokio, TLS or S3 crate
   2. The conformance suite passes against the S3 emulator in Docker, on `main` in CI and by hand
-  3. An upload larger than the memory bound is sent in parts with bounded memory (the Phase 41 bounded-memory test also passes on S3); create-if-absent and compare-and-swap use conditional writes and give exactly one winner in a race; an abandoned multipart upload that a kill left behind is gone after the next open
+  3. An upload larger than the memory bound is sent in parts with bounded memory (the Phase 41 bounded-memory test also passes on S3); create-if-absent and compare-and-swap use conditional writes and give exactly one winner in a race; uploads that were never completed are left to a lifecycle rule of the bucket (S3-03, owner decision 2026-12-03)
   4. GC on S3 retires first and purges only after a grace bound; a test parks a writer between a dedup hit and the root publish, runs the GC, and finds no object lost
 
 **Plans**: TBD
