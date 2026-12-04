@@ -6,6 +6,7 @@ members = [
     "crates/slicefs-cli",
     "crates/chunk-store",
     "crates/prolly",
+    "crates/storage",
     "benchmarks/chunk-bench",
     "benchmarks/index-bench",
     "benchmarks/prolly-bench",
