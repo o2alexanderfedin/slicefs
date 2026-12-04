@@ -1,0 +1,101 @@
+# Two SliceFS "machines" and one S3 emulator under Docker Compose (Phase 41, INT-05).
+# Driver: two-machine.sh. Project name: slicefs2m.
+#
+#   s3v   VersityGW (profile versitygw), host name s3v, port 7070
+#   s3r   RustFS    (profile rustfs),    host name s3r, port 9000
+#   m1    a machine with FUSE: writes
+#   m2    a machine with FUSE: reads
+#
+# m1 and m2 have a local volume each (/local) and share /shared (a directory
+# store that two machines on one host can both reach). The emulators have no
+# published port: only m1 and m2 reach them, by service name, on the private
+# Compose network. The keys are the fixed test keys of scripts/storage-s3/emulator.sh.
+# The images are pinned by digest, the same pins as emulator.sh.
+# Env of the driver: REPO (the tree to test), SLICEFS_TARGET_VOL, SLICEFS_CARGO_VOL.
+
+x-machine: &machine
+  image: slicefs-fusetest
+  init: true
+  command: ["sleep", "infinity"]
+  devices:
+    - /dev/fuse:/dev/fuse
+  cap_add:
+    - SYS_ADMIN
+  security_opt:
+    - apparmor=unconfined
+  environment:
+    CARGO_TARGET_DIR: /target
+    AWS_ACCESS_KEY_ID: storage-access-key
+    AWS_SECRET_ACCESS_KEY: storage-secret-key
+    AWS_REGION: us-east-1
+    AWS_EC2_METADATA_DISABLED: "true"
+  volumes:
+    - ${REPO:?set REPO}:/src:ro
+    - target:/target
+    - cargo:/usr/local/cargo/registry
+    - ${REPO}/scripts/docker-linux-test:/dk:ro
+    - shared-store:/shared
+
+services:
+  s3v:
+    profiles: [versitygw]
+    container_name: slicefs2m-s3v
+    hostname: s3v
+    image: versity/versitygw@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
+    command: ["--port", ":7070", "posix", "/data"]
+    environment:
+      ROOT_ACCESS_KEY: storage-access-key
+      ROOT_SECRET_KEY: storage-secret-key
+    volumes:
+      - s3v-data:/data
+
+  s3r:
+    profiles: [rustfs]
+    container_name: slicefs2m-s3r
+    hostname: s3r
+    image: rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    command: ["/data"]
+    environment:
+      RUSTFS_ACCESS_KEY: storage-access-key
+      RUSTFS_SECRET_KEY: storage-secret-key
+      RUSTFS_CONSOLE_ENABLE: "false"
+    volumes:
+      - s3r-data:/data
+
+  m1:
+    <<: *machine
+    container_name: slicefs2m-m1
+    hostname: m1
+    volumes:
+      - ${REPO:?set REPO}:/src:ro
+      - target:/target
+      - cargo:/usr/local/cargo/registry
+      - ${REPO}/scripts/docker-linux-test:/dk:ro
+      - shared-store:/shared
+      - m1-local:/local
+
+  m2:
+    <<: *machine
+    container_name: slicefs2m-m2
+    hostname: m2
+    volumes:
+      - ${REPO:?set REPO}:/src:ro
+      - target:/target
+      - cargo:/usr/local/cargo/registry
+      - ${REPO}/scripts/docker-linux-test:/dk:ro
+      - shared-store:/shared
+      - m2-local:/local
+
+volumes:
+  # The build cache outlives the project: down -v must not remove it.
+  target:
+    external: true
+    name: ${SLICEFS_TARGET_VOL:-slicefs-target}
+  cargo:
+    external: true
+    name: ${SLICEFS_CARGO_VOL:-slicefs-cargo}
+  shared-store:
+  m1-local:
+  m2-local:
+  s3v-data:
+  s3r-data:

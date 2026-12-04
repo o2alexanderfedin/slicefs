@@ -62,6 +62,8 @@ fi
 
 cargo llvm-cov report --json --summary-only --ignore-filename-regex "$IGNORE" --output-path /tmp/cov-tests.json
 summary /tmp/cov-tests.json tests 1
+# Keep the JSON in the target volume: scripts/coverage-delta.py reads it from the host side.
+mkdir -p "$CARGO_TARGET_DIR/coverage" && cp /tmp/cov-tests.json "$CARGO_TARGET_DIR/coverage/cov-tests.json"
 
 gate=0
 if [ -z "${COVERAGE_FLOOR:-}" ]; then

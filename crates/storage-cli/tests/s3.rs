@@ -59,3 +59,42 @@ fn the_commands_on_s3() {
     let o = run(true, &["--endpoint", "http://example.com", "list"]);
     assert!(String::from_utf8_lossy(&o.stderr).contains("plain HTTP"));
 }
+
+#[test]
+fn make_bucket_runs_twice_and_refuses_a_directory_store() {
+    let stub = Stub::start();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("file");
+    fs::write(&file, b"small").unwrap();
+    let run = |store: &str, args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_slicefs-store"))
+            .args(["--store", store, "--path-style"])
+            .arg("--scratch")
+            .arg(dir.path())
+            .args(args)
+            .stdin(Stdio::null())
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("AWS_ENDPOINT_URL_S3", &stub.url)
+            .env("AWS_ACCESS_KEY_ID", "ACCESSKEYTEXT")
+            .env("AWS_SECRET_ACCESS_KEY", "SECRETKEYTEXT")
+            .output()
+            .unwrap()
+    };
+    let s3 = "s3://made/prefix";
+    for _ in 0..2 {
+        let o = run(s3, &["make-bucket"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    assert!(run(s3, &["put", "small", file.to_str().unwrap()]).status.success());
+    let o = run(s3, &["get", "small", "-"]);
+    assert_eq!(o.stdout, b"small");
+    // A directory store has no bucket.
+    let o = run(dir.path().to_str().unwrap(), &["make-bucket"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("make-bucket needs an s3:// store"));
+    // So has an address that is not an S3 address.
+    let o = run("s3://bucket-only", &["make-bucket"]);
+    assert_eq!(o.status.code(), Some(1));
+}
