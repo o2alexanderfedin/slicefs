@@ -1,0 +1,247 @@
+//! A shared store on S3: see `docs/design/storage-many-writers.md`.
+
+use crate::answer::{failed, Failed, Why};
+use crate::{again, body, Found, S3Store, LIMITS, MARK, MARK_KEY};
+use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+use storage::{
+    check_key, check_pack, check_value, ErrorKind, Listed, PackName, Result, SharedPacks, Space,
+    StoreError, Values, Version,
+};
+
+impl S3Store {
+    fn shared_packs(&self) -> String {
+        format!("{}/packs/", self.prefix)
+    }
+
+    fn shared_pack(&self, name: PackName) -> String {
+        format!("{}{name}", self.shared_packs())
+    }
+
+    fn value(&self, space: Space, key: &str) -> String {
+        format!("{}/{}/{key}", self.prefix, space.dir())
+    }
+
+    /// One page of keys and lengths after a key, and if there are more.
+    fn page(
+        &self,
+        op: &'static str,
+        prefix: &str,
+        after: Option<&str>,
+        max: i32,
+    ) -> Result<(Vec<(String, u64)>, bool)> {
+        let list = || {
+            let list = self.client.list_objects_v2().bucket(&self.bucket);
+            let list = list.prefix(prefix).max_keys(max);
+            let list = list.set_start_after(after.map(str::to_string));
+            self.rt.block_on(list.send()).map_err(failed)
+        };
+        let out = again(list).map_err(|e| e.of_read(op))?;
+        let mut items = Vec::new();
+        for o in out.contents() {
+            match (o.key(), o.size()) {
+                (Some(k), Some(n)) => items.push((k.to_string(), n as u64)),
+                _ => return Err(Failed::strange("an object with no name").of_read(op)),
+            }
+        }
+        let more = out.is_truncated() == Some(true);
+        if more && items.is_empty() {
+            return Err(Failed::strange("an empty page that goes on").of_read(op));
+        }
+        Ok((items, more))
+    }
+
+    fn delete(&self, op: &'static str, keys: &[String]) -> Result<()> {
+        for keys in keys.chunks(self.page.into()) {
+            let mut list = Delete::builder().quiet(true);
+            for key in keys {
+                let o = ObjectIdentifier::builder().key(key).build();
+                list = list.objects(o.map_err(|e| StoreError::with(ErrorKind::Io, op, e))?);
+            }
+            let list = list.build();
+            let list = list.map_err(|e| StoreError::with(ErrorKind::Io, op, e))?;
+            let delete = || {
+                let delete = self.client.delete_objects().bucket(&self.bucket);
+                let sent = self.rt.block_on(delete.delete(list.clone()).send());
+                let out = sent.map_err(failed)?;
+                match out.errors().iter().find(|e| e.code() != Some("NoSuchKey")) {
+                    None => Ok(()),
+                    Some(e) => Err(Failed::strange(&format!("{e:?}"))),
+                }
+            };
+            again(delete).map_err(|e| e.of_change(op))?;
+        }
+        Ok(())
+    }
+}
+
+impl SharedPacks for S3Store {
+    fn max_pack(&self) -> u64 {
+        LIMITS.max_write
+    }
+
+    /// Sends the request one time. When the answer does not say what happened,
+    /// it looks for its own mark.
+    fn write(&self, name: PackName, data: &[u8]) -> Result<()> {
+        let op = "write";
+        check_pack(LIMITS.max_write, name, data)?;
+        let (key, mark) = (self.shared_pack(name), self.mark_text());
+        let put = self.client.put_object().bucket(&self.bucket).key(&key);
+        let put = put.if_none_match("*").metadata(MARK_KEY, &mark);
+        let Err(e) = self.rt.block_on(put.body(body(data)).send()) else {
+            return Ok(());
+        };
+        let e = failed(e);
+        match e.why {
+            Why::Fatal(k) => return Err(StoreError::with(k, op, e.text)),
+            // The server did nothing.
+            Why::Busy => return Err(StoreError::with(ErrorKind::Transient, op, e.text)),
+            _ => {}
+        }
+        match self.look_pack(op, &key, &mark) {
+            Ok(Found::Mine(())) => Ok(()),
+            Ok(Found::Other) => Err(StoreError::with(ErrorKind::AlreadyExists, op, e.text)),
+            // It can come later.
+            Ok(Found::Free) => Err(StoreError::with(ErrorKind::Ambiguous, op, e.text)),
+            Err(l) => Err(StoreError::with(ErrorKind::Ambiguous, op, l)),
+        }
+    }
+
+    fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> Result<usize> {
+        self.read_object("read", &self.shared_pack(name), off, buf)
+    }
+
+    fn remove(&self, names: &[PackName]) -> Result<()> {
+        let keys: Vec<String> = names.iter().map(|n| self.shared_pack(*n)).collect();
+        self.delete("remove", &keys)
+    }
+
+    fn each(&self, f: &mut dyn FnMut(Listed) -> Result<()>) -> Result<()> {
+        let prefix = self.shared_packs();
+        let mut after: Option<String> = None;
+        loop {
+            let (items, more) = self.page("each", &prefix, after.as_deref(), self.page.into())?;
+            after = items.last().map(|i| i.0.clone());
+            for (key, len) in items {
+                if let Some(name) = key.strip_prefix(&prefix).and_then(PackName::parse) {
+                    f(Listed {
+                        name,
+                        len,
+                        sure: true,
+                    })?;
+                }
+            }
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl Values for S3Store {
+    fn get(&self, space: Space, key: &str) -> Result<Option<(Vec<u8>, Version)>> {
+        check_key("get", key)?;
+        self.get_value(&self.value(space, key))
+    }
+
+    fn swap(
+        &self,
+        space: Space,
+        key: &str,
+        expected: Option<&Version>,
+        new: &[u8],
+    ) -> Result<Version> {
+        check_key("swap", key)?;
+        check_value("swap", new)?;
+        self.swap_value(&self.value(space, key), expected, new)
+    }
+
+    fn remove(&self, space: Space, key: &str) -> Result<()> {
+        check_key("remove", key)?;
+        self.delete("remove", &[self.value(space, key)])
+    }
+
+    /// A delete with `If-Match`. After an unclear answer it reads: when the
+    /// old value is still there, it sends the delete again.
+    fn remove_if(&self, space: Space, key: &str, version: &Version) -> Result<()> {
+        let op = "remove_if";
+        check_key(op, key)?;
+        let key = self.value(space, key);
+        let tag = String::from_utf8(version.0.clone())
+            .map_err(|_| StoreError::new(ErrorKind::CasConflict, op))?;
+        let mut unsure = false;
+        let mut tag = tag;
+        for tried in 0..4u32 {
+            let delete = self.client.delete_object().bucket(&self.bucket).key(&key);
+            let sent = self.rt.block_on(delete.if_match(&tag).send());
+            let e = match sent {
+                Ok(_) => return Ok(()),
+                Err(e) => failed(e),
+            };
+            match e.why {
+                Why::Missing => return Ok(()),
+                // Some servers compare a delete with the tag with no quotes.
+                Why::Condition if tag.starts_with('"') => {
+                    tag = tag.trim_matches('"').to_string();
+                    continue;
+                }
+                Why::Condition if !unsure => {
+                    // A server that refuses a condition that holds does not
+                    // know conditional deletes.
+                    let kind = match self.get_value(&key)?.map(|(_, v)| v) {
+                        // Some servers say 412 for a key that is not there.
+                        None => return Ok(()),
+                        Some(now) if now == *version => ErrorKind::Unsupported,
+                        Some(_) => ErrorKind::CasConflict,
+                    };
+                    return Err(StoreError::with(kind, op, e.text));
+                }
+                Why::Fatal(k) => return Err(StoreError::with(k, op, e.text)),
+                Why::Busy | Why::Conflict => {}
+                _ => unsure = true,
+            }
+            match self.get_value(&key)? {
+                None => return Ok(()),
+                Some((_, v)) if v != *version => {
+                    let kind = if unsure {
+                        ErrorKind::Ambiguous
+                    } else {
+                        ErrorKind::CasConflict
+                    };
+                    return Err(StoreError::new(kind, op));
+                }
+                Some(_) => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20) * 4u32.pow(tried));
+        }
+        Err(StoreError::new(ErrorKind::Ambiguous, op))
+    }
+
+    fn list(
+        &self,
+        space: Space,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, u64)>> {
+        let start = self.value(space, "");
+        let prefix = self.value(space, prefix);
+        let mut after = after.map(|a| format!("{start}{a}"));
+        let mut out: Vec<(String, u64)> = Vec::new();
+        let limit = limit.max(1);
+        loop {
+            let max = (limit - out.len()).min(self.page.into()) as i32;
+            let (items, more) = self.page("list", &prefix, after.as_deref(), max)?;
+            after = items.last().map(|i| i.0.clone());
+            for (key, len) in items {
+                let key = key[start.len()..].to_string();
+                // Something else that somebody put there.
+                if check_key("list", &key).is_ok() {
+                    out.push((key, len.saturating_sub(MARK as u64)));
+                }
+            }
+            if !more || out.len() >= limit {
+                return Ok(out);
+            }
+        }
+    }
+}

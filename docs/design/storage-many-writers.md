@@ -1,0 +1,400 @@
+# Many writers in one store
+
+Many build jobs on many hosts publish into one store at the same time. Each
+build has one name. Readers on other hosts look names up and read the content.
+No writer stops another one. There is no shared clock.
+
+This replaces the one-writer contract (one epoch, one head) for publishing.
+
+Two kinds of entries point to content:
+
+- A **tag** is made one time and never changes. A deleted tag leaves a
+  tombstone; its name is free again after a grace time.
+- A **branch** changes with each commit. It has one writer at a time.
+
+## The one rule of coordination
+
+Each object (chunk, file, directory, root, commit) is named by its hash. A tag or
+a branch is only a pointer to a hash. So:
+
+- **Content needs no coordination.** To write, to find or to read an object takes
+  no lock, no lease, no compare and swap, and no wait for another writer. Two
+  writers that store the same object only waste space; the collector drops the
+  copy later. A reader checks the BLAKE3 hash of each object that it gets.
+- Coordination is only for what a hash cannot say:
+  1. **Move a branch**: one compare and swap of its record.
+  2. **Make a tag**: one create-once.
+  3. **Delete**: the collector must not delete an object that somebody is about
+     to point to. Leases, condemn and rescue, and the check before a publish exist
+     only for this.
+
+| Operation | Requests that coordinate | Why |
+|---|---|---|
+| put an object | none | the pack has a name of this writer only (a create-once that never meets another writer: it only tells a lost answer from no answer) |
+| find a copy (dedup) | none | the tables of the packs, read at the open |
+| read an object | none | the hash is checked |
+| open a writer | 1 create of its lease, 1 read of `gc/state` | 3 |
+| renew (each 30 s) | 1 read of `gc/state`, 1 swap of the lease | 3 |
+| commit to a branch | 1 swap of the branch record; 1 read for each pack that the collector moved | 1, and the check before publish (3) |
+| publish a tag | 2 swaps of the lease, 1 create-once of the tag | 2, and 3: the collector sees the tag while it is not there yet |
+| open a branch | 1 swap of its record | 1 |
+| read a tag or a head | 1 read of its pointer; with a hold also 1 create of a lease, 1 second read, and 1 swap each 30 s | 3: a long read keeps its commit |
+| collect | its own state, the leases, all pointers, and the doomed list | 3 |
+
+## Words
+
+| Word | Meaning |
+|---|---|
+| object | bytes, named by their BLAKE3 hash |
+| pack | a file of objects with a table at its end; it never changes |
+| writer | one build session with a random 128-bit id |
+| lease | a small value of one writer or reader; its owner renews it |
+| tag | an entry that points to a root object for ever |
+| branch | an entry whose root object changes with each commit |
+| commit | one swap of a branch to a new root |
+| hold | a root in a lease that the collector must keep |
+| tombstone | what stays in place of a deleted name |
+| collector | the process that deletes what nobody needs |
+| condemned | a pack that the collector wants to delete; it still can be saved |
+| doomed | a pack that will be deleted for sure; nobody may use it again |
+
+## What is in the store
+
+| Key | Value | Who changes it |
+|---|---|---|
+| `pack/<writer>/<number>-<length>` | a pack | created once by its writer, deleted by the collector |
+| `lease/<id>` | the lease of a writer of tags, or of a reader | its owner; the collector can end it |
+| `name/<tag>` | a tag, or a tombstone | created once; deleted by swapping in a tombstone |
+| `branch/<branch>` | the head, and the lease of the writer of this branch | its writer; a new writer or the collector can end the lease part |
+| `gc/state` | collector, round, condemned and doomed packs | the collector |
+
+Each pack has one writer and one number, so writers share no counter. Two
+branches share no value, so their writers never wait for each other. The write
+log of a machine is not in the store.
+
+A pack is written with one request, so there are no unfinished uploads.
+
+## What the backend gives
+
+1. **Create** and **swap** are atomic. Exactly one of many wins.
+2. A version is never used again, also when the bytes are the same.
+3. A read and a list see each change that ended before they started. A list that
+   runs beside a change can show it or not.
+4. A change is durable when its call returns Ok.
+5. **A pack id is sent one time only.** When the answer is lost and the pack is
+   not there, the writer uses a new number. So a pack that was deleted can never
+   come back, however late a request lands.
+6. After a lost answer of a swap the caller reads the value. Its own bytes say
+   that the swap worked. When the old value is still there, it swaps again on the
+   same version. Then the first request can never match later, so the result is
+   certain. A lost answer is never called "somebody else".
+
+No rule here says how long a request can take.
+
+## Tags
+
+- `create_once(name, value)`: the value has a random 128-bit mark. When the name
+  is there, the mark says who made it.
+- A delete swaps in a **tombstone**, which keeps the mark. While it is there a
+  late create cannot bring the deleted name back, and a writer that wakes up late
+  still learns that its publish did work.
+- **The collector removes a tombstone** (owner decision, 2026-12-03) when:
+  1. each writer whose lease was there when a collector first saw the tombstone
+     has ended or was expired, and
+  2. a grace time has passed since then, on the clock of one collector process
+     (default 24 hours). A collector in another process starts to count again.
+     So a short `gc` never frees a name; `gc --for` runs long enough.
+  3. The removal is of the version of the tombstone only. A create in between
+     wins, and nothing is removed. RustFS 1.0.7 takes the version of a delete
+     only with no quotes, so a refusal is tried again with no quotes. A server
+     that refuses a condition that holds keeps its tombstones: there a deleted
+     name stays taken.
+- Then the name is free again. A writer that stalled before the delete cannot
+  make it: its lease ended, so its swap to `Committing` fails.
+- **The risk that stays:** a create request that left before the delete and lands
+  after the grace brings the old tag back, and its data can be gone. Then a read
+  of it says "damaged". The grace bounds how late a request can be; 24 hours is
+  far longer than the 2 minutes that the client gives one request.
+- A list shows live names only. A tombstone is shorter than each live value, and
+  a list gives the lengths. Cost: one small object for each deleted name.
+
+## Leases
+
+A lease has:
+
+- the id of its owner, and a counter that each renewal raises,
+- the last round of the collector that the owner saw, and the packs that it saves,
+- the first pack number that has unpublished data (the **floor**),
+- held roots,
+- a tag that is being published (`Committing`), or nothing (`Active`).
+
+Each change is a swap. A lease of a reader has only the counter and held roots.
+
+**Publish a tag**
+
+1. All packs of the writer are durable.
+2. Swap the lease from `Active` to `Committing(name, value)`. From here on the
+   collector counts the build as alive.
+3. Create the tag.
+4. Swap the lease back to `Active`.
+
+A lease ends when it is removed.
+
+**Expire.** The collector looks at a lease again and again. When it does not
+change for a set time on the collector's own clock, the writer counts as dead.
+The collector first finishes a `Committing` lease: it creates the name with the
+same mark. Then it swaps the lease to `Ended` and removes it. The swap fails when the
+writer made any move. So a writer that only sleeps goes on when it wakes in time. One
+that wakes too late gets the error `LeaseLost` and publishes nothing.
+
+A clock that runs wrong can only expire a live writer too early. That writer
+gets a clear error. No data is lost.
+
+**Hold a root** (a reader with a long read, or a writer that goes on from an old
+build): swap the root into the lease. **Then** read the tag or the branch again.
+When it is still the same, the root is safe until the lease ends. Else it is an
+error. The collector reads the leases also after the tags and branches.
+
+## Branches
+
+A branch record has the head (root and commit number), and the lease of its
+writer **in the same record**. So one swap decides about both:
+
+- **Open**: swap in a new writer id. When another writer is there, it gets the
+  error `BranchBusy`. When that record does not change for the set time, the new
+  one takes over. (It first finishes a `Committing` tag of the old one.)
+- **Commit**: make all packs durable, then one swap with the new head.
+- **Renew**: one swap. It also says which round the writer saw.
+- **Close**: swap the lease part out. The branch is free at once.
+- **Expire** by the collector: the same swap as close.
+
+An old writer that wakes up has an old version. Its swap fails, and it gets
+`LeaseLost`. A commit can use all objects of the head that it replaces.
+
+**A writer that lives for days.** Data is safe when it is in the head, or when the
+lease protects it. So a commit can let go of the protection of older data:
+
+- Each put belongs to a generation. A commit starts a new one.
+- After the commit, hits and own packs of the older generations have no protection
+  of their own any more. The floor goes up.
+- A stream that started before the commit and still runs keeps its generation.
+
+So dead data of a long writer is collected while it runs. It answers each round in
+its renewal, so it never stops a collector. When it hangs, it is expired.
+
+## The journal of a machine
+
+Each branch has a journal on the local disk of its machine. `fsync` is durable
+there. When that disk is lost, the branch is at its last commit.
+
+The record of a branch has the id of its last writer, also when it is closed. A
+journal has the ids of all writers that used it. Before a writer opens the branch,
+it writes its own new id into the journal and syncs it.
+
+- The last writer of the branch is in the journal: nobody else was there in
+  between. The records that no commit covers are replayed.
+- It is not: another machine took over. The records must not go onto the branch.
+  The journal is set aside under another name, and the caller is told where.
+
+## Collect
+
+One collector at a time. `gc/state` has its id and a counter that it raises.
+Another one takes over with a swap when the value does not change for the set
+time. A new collector drops the condemned list and deletes the doomed packs.
+
+1. Become the collector.
+2. Expire dead writers and readers.
+3. List packs. **After that** list leases (and branches). A pack of a live writer
+   is not looked at when its number is at the floor or higher. (A lease is there
+   before the first pack of its writer.)
+4. Find all live objects: from all `Committing` tags and holds, **then** from all
+   tags and branch heads. Follow the references.
+5. Pick packs: no live object, or few live bytes, or very small. Copy the live
+   objects of the last two into new packs. The collector is a writer for this,
+   with its own lease. When an object is in many packs, it counts for one only.
+6. **Condemn**: swap the list into `gc/state` with a new round number.
+7. List the writer leases that are there now. Wait until each of them is gone, is
+   ended, or says that it saw this round.
+8. Read all leases (saved packs, `Committing`, holds), **then** all tags and branch
+   heads, **then** all leases again. Follow only what step 4 did not have.
+9. A condemned pack stays when a lease saved it, or when it has a live object
+   that no other good pack has. "Good" means: not condemned, and its table reads.
+10. **Doom** the rest: swap. From here there is no way back.
+11. Delete the doomed packs. Then swap the doomed list to empty.
+
+An object of a live tag, branch head or tag that is being published that does not
+read stops all deletes: nobody knows what it points to. The collector says which
+object it is, and tries again in each round. It goes on when the object reads
+again, or when its name is deleted. A hold of a reader that points to a commit
+that is gone stops nothing: its owner finds that out by itself.
+
+A pack whose table does not read is damaged. It goes only when no live object is
+missing and no live commit names it. Damage never stops the deletion of packs that read well.
+
+**A writer that sees a round** (in its renewal, under its own lock):
+
+1. It reads `gc/state`. Condemned and doomed packs give no dedup hit any more, also
+   when they are on no list later. Only a new list of all packs ends this.
+2. It looks for condemned packs that it had hits in, or that it wrote itself.
+3. It swaps its lease: "saw round n, saves these packs".
+
+A hit notes its pack under the same lock, so no hit falls between 1 and 2.
+
+**A new writer** creates its lease first, then reads `gc/state`, then lists packs.
+
+## Why this is safe
+
+Let P be a pack that is deleted. Let X be an object in P that a published build
+needs, with no other copy. The build was published by writer W.
+
+- W got X by a put that was a hit in P, or that stored P itself.
+- **W had its lease before condemn** (seen in step 7). Then the collector waited.
+  - W published before it saw the round. Its name is there before step 8, or its
+    lease is still `Committing` in step 8. Both are read. X is live. P stays.
+  - W saw the round first. Then P is in its saved packs, and those are read
+    before the names. Or W had ended by then, and its name is there. P stays.
+  - W was expired. Then its publish swap failed, or the collector made the name
+    before step 8.
+- **W made its lease after condemn.** Then it read the condemned list before it
+  listed packs, so it had no hit in P.
+
+So there is no such P.
+
+## Attacks on the first proposal, and what changed
+
+| # | Attack | Result |
+|---|---|---|
+| A1 | A writer sleeps between its lease swap and the create of the name. The collector finishes, somebody deletes the name, and then the old create lands. | **Hole.** The deleted build came back with its data gone. Fixed: names leave a tombstone and are never free again. |
+| A2 | A collector sleeps just before a delete. A second one takes over and lets the pack live. A writer uses it. The first one wakes and deletes it. S3 cannot stop an old delete. | **Hole.** Fixed: the doomed list. Only doomed packs are deleted, and doomed is for ever. The old collector can only delete packs that nobody may use. Its swap to doomed fails after a takeover. |
+| A3 | A put of a pack is sent two times. The first one lands after the pack was doomed, deleted and taken off the list. A sleeping collector then deletes it again while somebody uses it. | **Hole.** Fixed: a pack id is sent one time only. |
+| A4 | The scan reads names first and leases second. A publish goes from lease to name between the two. | **Hole.** Fixed: leases first, names second, both times. |
+| A5 | Saved packs are read after the names. A writer publishes and ends between the two. | **Hole.** Fixed: saved packs first, then names. |
+| A6 | The collector lists leases first and packs second. A new writer comes between. Its pack looks like one of a dead writer. | **Hole.** Fixed: packs first. A writer also saves its own packs when it sees them condemned. |
+| A7 | A writer lists packs before it creates its lease. The collector does not wait for it, and it uses deleted packs. | **Hole.** Fixed: lease, then `gc/state`, then packs. |
+| A8 | A hit comes while the writer answers a round. | Safe: one lock for both. |
+| A9 | A pack has few live objects and is copied. The copy is lost, or the round is dropped. | Safe: step 9 asks for a good copy in a pack that stays. |
+| A10 | Two condemned packs have the only two copies of one object. Each one counts on the other. | **Hole.** Fixed: a pack that stays counts for the packs after it, and a condemned one does not count. |
+| A11 | A collector dies in any step. | Before doom nothing is deleted. After doom the next one goes on with the same list. |
+| A12 | A writer dies in any step. | Before `Committing` nothing is published. After it the collector makes the name. |
+| A13 | Two writers want one name, and both answers are lost. | The mark says who won. |
+| A14 | The collector makes the name for a dead writer, which then wakes up. | Same mark, so the writer learns that it did publish. |
+| A15 | The create of a lease is sent two times. The second one lands after the lease was ended and removed. | A ghost lease. It never renews, so it is expired again. It costs time, not data. |
+| A16 | A pack of a dead writer lands late, after its lease is gone. | It is a whole, good pack. It is used or collected like any other. |
+| A17 | A live writer renews but never answers a round. | Not possible in this code: a renewal answers. A writer that hangs does not renew and is expired. |
+| A18 | A reader reads a build that is deleted at that time. | It never gets wrong data. At some point it gets "not found". The collector waits a grace time between condemn and doom, on its own clock. |
+| A19 | A reader has an old place of an object that a collector copied. | The read gives "not found". The reader lists the packs again and goes on. |
+| A20 | A writer uses an object that it did not put, from an old build. | Safe only with a hold on that build, or with `pin`, which counts as a hit. The head that a commit replaces needs none. |
+| A21 | A writer had a hit in a pack of another writer that is not published. That one dies. | Safe: its pack is condemned like any other, and the first writer saves it. |
+| A22 | A round ends, and a writer that saved P is still open. The next round condemns P again. | Safe: the writer must answer each round, and its hits stay noted until it publishes. |
+
+| A23 | A round ends and the doomed list is empty again. A writer trusts the deleted pack, because it is on no list. | **Hole.** Fixed: a pack that was seen on a list gives no hits until the writer lists all packs again. |
+| A24 | A swap has an unclear answer, the old value is still there, and the request lands later. | **Hole.** Fixed: swap again on the same version. |
+| B1 | The writer lease and the branch are two values. The collector ends the lease and deletes the data. The writer wakes, and its branch swap still works. | **Hole.** Fixed: one record for both. |
+| B2 | Machine 2 takes over. Machine 1 wakes and commits. | Its version is old. The swap fails. |
+| B3 | Machine 1 sent its commit, the answer is lost, and machine 2 took over. | Machine 1 reads the record. The marks of the last 16 commits are in it, so it learns if its commit is there. |
+| B4 | A writer commits and lets go of its saved packs. The collector read the saved list before, or reads it after. | Safe: head and saved list change in one swap. A reader of the record sees the old pair or the new pair. |
+| B5 | A big file is being written while another thread commits. Its chunks are in an older generation. | **Hole.** Fixed: a running stream keeps its generation. |
+| B6 | A commit reuses a part of the head before. The collector runs at that time. | Safe: that part is live in the old head and in the new one, and the record has one of them at each moment. |
+| B7 | A reader reads a tag, and it is deleted before the reader has its hold. | The second look at the tag fails, so the reader gets "not found". |
+| B8 | A reader makes its hold after the collector read the leases, and the tag is deleted before the collector reads the tags. | **Hole.** Fixed: the collector reads the leases again after the tags. |
+| B9 | Machine 1 writes to its journal, machine 2 takes over and commits, machine 1 comes back. | The last writer of the branch is not in the journal. It is set aside. |
+| B10 | Machine 1 takes its own branch and dies before it writes anything to its journal. | Its new id is in the journal before the swap, so the journal still fits. |
+| B11 | A takeover drops a tag that was `Committing` in the record. | **Hole.** Fixed: the new writer finishes it first. |
+| B12 | Two writers of one branch race to open it. | One swap wins. The other one sees a live writer. |
+| B13 | A branch is deleted and made again. | A deleted branch leaves a tombstone, as a tag does, and is free again after the grace. |
+| B14 | A tombstone is removed while a create runs. | The removal is of its version only, so the create wins. |
+
+## A local directory
+
+Many processes can use one directory.
+
+- **Values.** Each swap holds a file lock, syncs the file and then its directory.
+  The lock is free again when its process is killed.
+- **Packs.** Each writer has a directory of its own. A pack first gets a name that
+  ends in `.new`, the directory is synced, and then the name loses its `.new`.
+  Only a pack without `.new` gives dedup hits, so a hit is always durable. After
+  a power loss a pack can have its `.new` name. It is read like the others, but it
+  gives no hits.
+
+**Why the failed-sync marks of design C are not needed here.** A failed sync can
+lose what others wrote into the same directory. Here no two live processes sync
+one directory at the same time: a pack directory has one owner, and a value
+directory has the lock. A failed sync breaks only the handle that saw it. A value
+that such a sync may have lost can be seen, but nobody got an Ok for it. Each
+later change of that value writes it again as a whole.
+
+## Costs
+
+| Action | Requests |
+|---|---|
+| open a writer | 2 values, the list of packs, one or two small reads for each pack (many at once) |
+| open a reader of one tag | 1 value, then the tables of the packs that the tag lists |
+| publish a tag | 2 swaps and 1 create |
+| commit to a branch | 1 swap |
+| renew | 1 read and 1 swap for each period |
+| collect | the lists, all tables, and all nodes (not the file data) |
+
+A pack has up to 32 MiB, so 1 TB of data is about 32,000 packs. An open reads all
+tables, 16 at a time: about 1 minute when a read takes 30 ms. The collector puts
+small packs together, so many small builds do not make the open slow for ever.
+
+RAM: two packs, a fixed number of index entries, 10 bits per object, and
+about 100 bytes per pack. The rest of the index is in temporary files.
+
+## Lists
+
+Rule 3 says that a list shows each key that was there before it started. S3 gives
+this, and the local directory too (its lists take the lock of the swaps). Beside
+this the collector defends itself against a list that leaves a key out:
+
+- **Leases.** For each writer of a listed pack it reads `lease/<writer>`
+  directly. A writer of a branch has a marker there that names its branch. So a
+  lease that no list shows still counts.
+- **Tags and branches.** A round lists them two times (steps 4 and 8). A name that
+  one of the two lists shows stays alive.
+
+Not defended: a tag or a branch that **no** list of a round shows. Then its data
+can be deleted. A defense needs a set of names that a list cannot make smaller,
+kept by the collector, and the new tags of each writer in its lease until a round
+has taken them in. That is an open decision of the owner.
+
+## Where objects are found
+
+A reader never lists the store. A commit names all packs that have its objects. A
+pack that the collector deletes after it copied its live objects leaves a record
+`moved/<pack>` with the packs that have them now. The collector removes the record
+when no live commit leads to it.
+
+Order of a publish: packs with their tables, then the proof that each referenced
+object is there (`put_node` and `pin` look for each one), then the one swap. Only
+the swap makes anything visible. A reader stays at its commit. An object of a
+commit that cannot be read is an error "damaged", never "does not exist".
+
+## Times
+
+| Setting | Value | Why |
+|---|---|---|
+| `renew` | 30 s | a renewal also answers the collector |
+| `expire` | 15 min | must be longer than a request can take (2 min, and 4 tries) |
+| `grace` | 0 | more than 0 only helps readers with no hold |
+
+All users of a store take the same `expire`. A collector that takes a shorter one
+ends writers that are only slow. They get a clear error, and no data is lost.
+
+A collection waits for a sign of life of each writer. So it takes one `renew` when
+all live, and one `expire` when one is dead.
+
+## Tests
+
+| Test | What it does |
+|---|---|
+| `storage-engine/tests/each_step.rs` | one fault at each single call of one actor: killed before, killed after, killed while the request is on its way, no answer, late, short sleep, long sleep |
+| `storage-engine/tests/model.rs` | 4 tag writers, 3 branch writers, 2 collectors, 2 readers, 1 deleter, faults from a seed |
+| `storage-cli/tests/processes.rs` | real processes, and some are killed |
+
+After each run a checker looks at the store: each tag and each head reads back
+whole, each tag has one winner, no commit with Ok is lost, and in the end only
+live objects are left.
+
+By hand, longer: `MODEL_RUNS=2000`, `EACH_STEP_SEEDS=4`, `PROCESS_SECONDS=120`.
+`MODEL_SEED=n` runs one seed again and prints each call.

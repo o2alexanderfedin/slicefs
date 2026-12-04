@@ -7,24 +7,32 @@
 //!   not say what happened, this crate reads the object and looks for its mark.
 //! - A pack or a root that a call wrote is durable when the call returns.
 //! - A call holds one copy of its part in memory, and nothing larger.
-//! - Only plain HTTP to this host is accepted: there is no TLS yet.
+//! - TLS is rustls. Plain HTTP is only for this host, or when the caller asks
+//!   for it.
+//! - The login is the standard chain of AWS: variables, profiles, SSO, web
+//!   identity, containers and instances. It is never in an error text.
 
 mod answer;
+mod shared;
 
 use answer::{failed, Failed, Why};
 use aws_sdk_s3::config::retry::RetryConfig;
 use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{
     BehaviorVersion, Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation,
-    StalledStreamProtectionConfig,
+    SharedCredentialsProvider, SharedHttpClient, StalledStreamProtectionConfig,
 };
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier};
 use aws_sdk_s3::Client;
+use aws_smithy_http_client::tls::{rustls_provider::CryptoMode, Provider, TlsContext, TrustStore};
+use rustls::pki_types::{pem::PemObject, CertificateDer};
 use std::fs::File;
 use std::future::Future;
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use storage::{
     check_write, ErrorKind, PackId, PackLimits, Packs, PartWriter, Result, RootKey, Roots,
@@ -49,17 +57,37 @@ const CALL_LIMIT: Duration = Duration::from_secs(120);
 const TRIES: u32 = 4;
 const WAIT: Duration = Duration::from_millis(20);
 
+/// How to log in.
+#[derive(Clone)]
+pub enum Login {
+    /// The standard chain of AWS.
+    Chain,
+    /// These keys.
+    Keys {
+        access_key: String,
+        secret_key: String,
+    },
+}
+
 /// Where the store is and how to log in.
 #[derive(Clone)]
 pub struct S3Config {
-    /// `http://127.0.0.1:<port>` or `http://localhost:<port>`.
-    pub endpoint: String,
-    pub region: String,
+    /// The URL of the server. `None`: the variable AWS_ENDPOINT_URL_S3 or
+    /// AWS_ENDPOINT_URL, the profile, or AWS itself.
+    pub endpoint: Option<String>,
+    /// `None`: from the variables or the profile.
+    pub region: Option<String>,
     pub bucket: String,
-    /// One plain name. Each store has its own.
+    /// Plain names with `/` between them. Each store has its own.
     pub prefix: String,
-    pub access_key: String,
-    pub secret_key: String,
+    pub login: Login,
+    /// The bucket is in the path of the URL, not in the name of the host.
+    pub path_style: bool,
+    /// Plain HTTP also to other hosts. Then anybody on the way can read and
+    /// change the data.
+    pub allow_http: bool,
+    /// A file of certificates to trust, beside those of the system.
+    pub ca_file: Option<PathBuf>,
     /// The items of one page of a list and of one removal, 1 to 1000.
     pub page: u16,
 }
@@ -74,6 +102,100 @@ pub struct S3Store {
     /// Random bytes of this handle, for the marks.
     nonce: [u8; 16],
     marks: AtomicU64,
+}
+
+/// HTTP and TLS: one client for the store and for the login chain, and if it
+/// has TLS. A machine with no certificates can still use plain HTTP.
+fn http_client(ca_file: Option<&std::path::Path>) -> Result<(SharedHttpClient, bool)> {
+    let op = "s3.connect";
+    // The SDK panics with a wrong certificate and with none, so they are
+    // looked at here.
+    let (mut good, mut pem) = system_certs();
+    if let Some(path) = ca_file {
+        let text = std::fs::read(path).map_err(io(op))?;
+        let bad = || StoreError::unsupported(op, "the file has a wrong certificate, or none");
+        let mut any = false;
+        for der in CertificateDer::pem_slice_iter(&text) {
+            let der = der.map_err(|_| bad())?;
+            good.add(der.clone()).map_err(|_| bad())?;
+            pem.push_str(&to_pem(&der));
+            any = true;
+        }
+        if !any {
+            return Err(bad());
+        }
+    }
+    let builder = aws_smithy_http_client::Builder::new();
+    if good.is_empty() {
+        return Ok((builder.build_http(), false));
+    }
+    let trust = TrustStore::empty().with_pem_certificate(pem);
+    let tls = TlsContext::builder().with_trust_store(trust).build();
+    let tls = tls.map_err(|e| StoreError::with(ErrorKind::Io, op, e))?;
+    let builder = builder.tls_provider(Provider::rustls(CryptoMode::Ring));
+    Ok((builder.tls_context(tls).build_https(), true))
+}
+
+/// The certificates of the system. To load them can take a second, so they are
+/// kept, but only when there are some.
+fn system_certs() -> (rustls::RootCertStore, String) {
+    static KEPT: Mutex<Option<(rustls::RootCertStore, String)>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(all) = &*kept {
+        return all.clone();
+    }
+    let mut all = (rustls::RootCertStore::empty(), String::new());
+    for der in rustls_native_certs::load_native_certs().certs {
+        if all.0.add(der.clone()).is_ok() {
+            all.1.push_str(&to_pem(&der));
+        }
+    }
+    if !all.0.is_empty() {
+        *kept = Some(all.clone());
+    }
+    all
+}
+
+/// The text form of a certificate.
+fn to_pem(der: &[u8]) -> String {
+    const CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in der.chunks(48) {
+        for three in line.chunks(3) {
+            let n = three.iter().fold(0u32, |n, b| n << 8 | u32::from(*b));
+            let n = n << (8 * (3 - three.len()));
+            for i in 0..4 {
+                out.push(match i <= three.len() {
+                    true => CHARS[(n >> (18 - 6 * i)) as usize & 63] as char,
+                    false => '=',
+                });
+            }
+        }
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+/// Plain HTTP only to this host, or when the caller asks for it.
+fn check_url(op: &'static str, url: &str, allow_http: bool) -> Result<()> {
+    let rest = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+        (Some(_), _) => return Ok(()),
+        (_, Some(rest)) => rest,
+        _ => return Err(StoreError::unsupported(op, "the endpoint is not a URL")),
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    let local = ["127.0.0.1", "localhost", "[::1]"].iter().any(|l| {
+        host.strip_prefix(l)
+            .is_some_and(|p| p.is_empty() || p.starts_with(':'))
+    });
+    match local || allow_http {
+        true => Ok(()),
+        false => Err(StoreError::unsupported(
+            op,
+            "plain HTTP to another host must be allowed",
+        )),
+    }
 }
 
 /// What a look at an object found.
@@ -161,20 +283,17 @@ fn settle<T>(
 }
 
 impl S3Store {
-    /// Makes a handle. It sends nothing.
+    /// Makes a handle. It sends nothing to the store. The login chain can ask
+    /// its own servers.
     pub fn connect(c: S3Config) -> Result<S3Store> {
         let op = "s3.connect";
         let good = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-        if c.prefix.is_empty() || c.prefix.starts_with('.') || !c.prefix.chars().all(good) {
+        let part = |p: &str| !p.is_empty() && !p.starts_with('.') && p.chars().all(good);
+        if !c.prefix.split('/').all(part) {
             return Err(StoreError::unsupported(
                 op,
-                "the prefix is not a plain name",
+                "the prefix is not plain names with / between them",
             ));
-        }
-        let host = ["http://127.0.0.1:", "http://localhost:"];
-        if !host.iter().any(|h| c.endpoint.starts_with(h)) {
-            let why = "only plain HTTP to this host; there is no TLS yet";
-            return Err(StoreError::unsupported(op, why));
         }
         if !(1..=1000).contains(&c.page) {
             return Err(StoreError::unsupported(op, "the page is not 1 to 1000"));
@@ -188,19 +307,57 @@ impl S3Store {
             .enable_all()
             .build()
             .map_err(io(op))?;
-        let config = aws_sdk_s3::Config::builder()
+        let (http, tls) = http_client(c.ca_file.as_deref())?;
+        let var = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
+        let mut region = c.region.map(Region::new);
+        let mut endpoint = c.endpoint;
+        let mut config = aws_sdk_s3::Config::builder();
+        match c.login {
+            Login::Keys {
+                access_key,
+                secret_key,
+            } => {
+                let keys = Credentials::new(access_key, secret_key, None, None, "slicefs");
+                config.set_credentials_provider(Some(SharedCredentialsProvider::new(keys)));
+            }
+            Login::Chain => {
+                let mut chain = aws_config::defaults(BehaviorVersion::latest())
+                    .http_client(http.clone())
+                    .retry_config(RetryConfig::standard());
+                if let Some(r) = &region {
+                    chain = chain.region(r.clone());
+                }
+                let found = rt.block_on(chain.load());
+                region = region.or_else(|| found.region().cloned());
+                endpoint = endpoint
+                    .or_else(|| var("AWS_ENDPOINT_URL_S3"))
+                    .or_else(|| found.endpoint_url().map(str::to_string));
+                config.set_credentials_provider(found.credentials_provider());
+            }
+        }
+        if !tls && !endpoint.as_ref().is_some_and(|u| u.starts_with("http://")) {
+            return Err(StoreError::unsupported(
+                op,
+                "this machine has no certificates to trust; give a file of them",
+            ));
+        }
+        if let Some(url) = &endpoint {
+            check_url(op, url, c.allow_http)?;
+            config = config.endpoint_url(url);
+            // A server that is not AWS takes each region.
+            region = region.or_else(|| Some(Region::new("us-east-1")));
+        }
+        let Some(region) = region else {
+            return Err(StoreError::unsupported(
+                op,
+                "no region: set AWS_REGION or give one",
+            ));
+        };
+        let config = config
             .behavior_version(BehaviorVersion::latest())
-            .region(Region::new(c.region))
-            .endpoint_url(c.endpoint)
-            .force_path_style(true)
-            .credentials_provider(Credentials::new(
-                c.access_key,
-                c.secret_key,
-                None,
-                None,
-                "slicefs",
-            ))
-            .http_client(aws_smithy_http_client::Builder::new().build_http())
+            .region(region)
+            .force_path_style(c.path_style)
+            .http_client(http)
             .retry_config(RetryConfig::disabled())
             .timeout_config(
                 TimeoutConfig::builder()
@@ -326,6 +483,86 @@ impl S3Store {
         }
     }
 
+    /// The value of a root, with no mark.
+    fn get_value(&self, key: &str) -> Result<Option<(Vec<u8>, Version)>> {
+        Ok(self.get_root(key)?.map(|(mut v, version)| {
+            v.drain(..MARK);
+            (v, version)
+        }))
+    }
+
+    fn read_object(&self, op: &'static str, key: &str, off: u64, buf: &mut [u8]) -> Result<usize> {
+        // S3 has no empty range.
+        let Some(more) = (buf.len() as u64).checked_sub(1) else {
+            return match self.look_pack(op, key, "")? {
+                Found::Free => Err(StoreError::new(ErrorKind::NotFound, op)),
+                _ => Ok(0),
+            };
+        };
+        let range = format!("bytes={off}-{}", off.saturating_add(more));
+        let mut get = || {
+            self.read_it(async {
+                let get = self.client.get_object().bucket(&self.bucket);
+                let mut out = get.key(key).range(&range).send().await.map_err(failed)?;
+                let mut n = 0;
+                while let Some(piece) = out.body.next().await {
+                    let piece = piece.map_err(|e| Failed::strange(&e.to_string()))?;
+                    let Some(to) = buf.get_mut(n..n + piece.len()) else {
+                        return Err(Failed::strange("more bytes than the range"));
+                    };
+                    to.copy_from_slice(&piece);
+                    n += piece.len();
+                }
+                // A server that ignored the range or cut the body is no
+                // reason to give wrong bytes.
+                match out.content_range().and_then(span) {
+                    Some((first, len))
+                        if first == off && (n == buf.len() || off + n as u64 == len) =>
+                    {
+                        Ok(n)
+                    }
+                    _ => Err(Failed::strange("not the range of the request")),
+                }
+            })
+        };
+        match again(&mut get) {
+            Err(e) if e.why == Why::Range => Ok(0),
+            r => r.map_err(|e| e.of_read(op)),
+        }
+    }
+
+    fn swap_value(&self, key: &str, expected: Option<&Version>, new: &[u8]) -> Result<Version> {
+        let op = "swap";
+        // A version that is no text is not of this backend.
+        let tag = match expected.map(|v| String::from_utf8(v.0.clone())) {
+            None => None,
+            Some(Ok(tag)) => Some(tag),
+            Some(Err(_)) => return Err(StoreError::new(ErrorKind::CasConflict, op)),
+        };
+        // An ETag comes from the bytes. The mark makes it new for each write.
+        let mark = self.mark();
+        let value = [&mark[..], new].concat();
+        let send = || {
+            let put = self.client.put_object().bucket(&self.bucket).key(key);
+            let put = match &tag {
+                None => put.if_none_match("*"),
+                Some(tag) => put.if_match(tag),
+            };
+            let sent = self.rt.block_on(put.body(body(&value)).send());
+            let tag = sent.map_err(failed)?.e_tag;
+            let tag = tag.ok_or_else(|| Failed::strange("no ETag"))?;
+            Ok(Version(tag.into_bytes()))
+        };
+        let look = || {
+            Ok(match self.get_root(key)? {
+                Some((v, version)) if v.starts_with(&mark) => Found::Mine(version),
+                now if now.as_ref().map(|(_, v)| v) == expected => Found::Free,
+                _ => Found::Other,
+            })
+        };
+        settle(op, ErrorKind::CasConflict, send, look)
+    }
+
     fn root(&self, key: RootKey) -> String {
         format!("{}/root/{}", self.prefix, key.name())
     }
@@ -360,7 +597,8 @@ impl Packs for S3Store {
         settle(op, ErrorKind::AlreadyExists, send, look)
     }
 
-    /// A lost answer leaves an upload that the next `abort_below` drops.
+    /// A lost answer, or a killed process, leaves an upload. The lifecycle rule
+    /// of the bucket removes it, see `docs/design/storage-backends.md`.
     fn begin(&self, id: PackId) -> Result<PartWriter> {
         let op = "begin";
         let mut w = PartWriter::start(id, String::new())?;
@@ -413,89 +651,20 @@ impl Packs for S3Store {
     }
 
     fn abort(&self, w: &PartWriter) -> Result<()> {
-        self.abort_upload("abort", &self.pack(w.id), upload(w).1)
-            .map(drop)
-    }
-
-    /// Lists until a whole list has no old upload. A page starts after a key,
-    /// not after an upload: a server can refuse the name of an upload that is
-    /// gone, and two uploads of one key can be on two pages.
-    fn abort_below(&self, epoch: u64) -> Result<()> {
-        let op = "abort_below";
-        let mut after: Option<String> = None;
-        let mut dropped = false;
-        loop {
-            let key = after.take();
-            let list = || {
-                let list = self.client.list_multipart_uploads();
-                let list = list.bucket(&self.bucket).prefix(self.packs());
-                let list = list.max_uploads(self.page.into());
-                let list = list.set_key_marker(key.clone());
-                self.rt.block_on(list.send()).map_err(failed)
-            };
-            let out = again(list).map_err(|e| e.of_read(op))?;
-            for u in out.uploads() {
-                let (Some(key), Some(id)) = (u.key(), u.upload_id()) else {
-                    return Err(Failed::strange("an upload with no name").of_read(op));
-                };
-                after = Some(key.to_string());
-                // A newer writer needs its own parts.
-                if self.parse(u.key()).is_some_and(|p| p.epoch() < epoch) {
-                    dropped |= self.abort_upload(op, key, id)?;
-                }
-            }
-            if out.is_truncated() == Some(true) {
-                if after.is_none() {
-                    return Err(Failed::strange("an empty page that goes on").of_read(op));
-                }
-            } else if dropped {
-                (after, dropped) = (None, false);
-            } else {
-                return Ok(());
-            }
+        let abort = || {
+            let abort = self.client.abort_multipart_upload();
+            let abort = abort.bucket(&self.bucket).key(self.pack(w.id));
+            let sent = self.rt.block_on(abort.upload_id(upload(w).1).send());
+            sent.map(drop).map_err(failed)
+        };
+        match again(abort) {
+            Err(e) if e.why == Why::NoUpload => Ok(()),
+            r => r.map_err(|e| e.of_change("abort")),
         }
     }
 
     fn read(&self, id: PackId, off: u64, buf: &mut [u8]) -> Result<usize> {
-        let op = "read";
-        let key = self.pack(id);
-        // S3 has no empty range.
-        let Some(more) = (buf.len() as u64).checked_sub(1) else {
-            return match self.look_pack(op, &key, "")? {
-                Found::Free => Err(StoreError::new(ErrorKind::NotFound, op)),
-                _ => Ok(0),
-            };
-        };
-        let range = format!("bytes={off}-{}", off.saturating_add(more));
-        let mut get = || {
-            self.read_it(async {
-                let get = self.client.get_object().bucket(&self.bucket);
-                let mut out = get.key(&key).range(&range).send().await.map_err(failed)?;
-                let mut n = 0;
-                while let Some(piece) = out.body.next().await {
-                    let piece = piece.map_err(|e| Failed::strange(&e.to_string()))?;
-                    let Some(to) = buf.get_mut(n..n + piece.len()) else {
-                        return Err(Failed::strange("more bytes than the range"));
-                    };
-                    to.copy_from_slice(&piece);
-                    n += piece.len();
-                }
-                // A server that ignored the range or cut the body is no
-                // reason to give wrong bytes.
-                match out.content_range().and_then(span) {
-                    Some((first, len))
-                        if first == off && (n == buf.len() || off + n as u64 == len) =>
-                    {
-                        Ok(n)
-                    }
-                    _ => Err(Failed::strange("not the range of the request")),
-                }
-            })
-        };
-        match again(&mut get) {
-            Err(e) if e.why == Why::Range => Ok(0),
-            r => r.map_err(|e| e.of_read(op)),
-        }
+        self.read_object("read", &self.pack(id), off, buf)
     }
 
     fn remove(&self, ids: &[PackId]) -> Result<()> {
@@ -554,63 +723,16 @@ impl Packs for S3Store {
     }
 }
 
-impl S3Store {
-    /// Drops an upload. False when it was gone, which is no error.
-    fn abort_upload(&self, op: &'static str, key: &str, id: &str) -> Result<bool> {
-        let abort = || {
-            let abort = self.client.abort_multipart_upload();
-            let abort = abort.bucket(&self.bucket).key(key).upload_id(id);
-            self.rt.block_on(abort.send()).map_err(failed)
-        };
-        match again(abort) {
-            Err(e) if e.why == Why::NoUpload => Ok(false),
-            r => r.map(|_| true).map_err(|e| e.of_change(op)),
-        }
-    }
-}
-
 impl Roots for S3Store {
     fn get(&self, key: RootKey) -> Result<Option<(Vec<u8>, Version)>> {
-        Ok(self.get_root(&self.root(key))?.map(|(mut v, version)| {
-            v.drain(..MARK);
-            (v, version)
-        }))
+        self.get_value(&self.root(key))
     }
 
     fn swap(&self, key: RootKey, expected: Option<&Version>, new: &[u8]) -> Result<Version> {
-        let op = "swap";
         if new.len() > MAX_ROOT {
-            return Err(StoreError::unsupported(op, "the value is too long"));
+            return Err(StoreError::unsupported("swap", "the value is too long"));
         }
-        // A version that is no text is not of this backend.
-        let tag = match expected.map(|v| String::from_utf8(v.0.clone())) {
-            None => None,
-            Some(Ok(tag)) => Some(tag),
-            Some(Err(_)) => return Err(StoreError::new(ErrorKind::CasConflict, op)),
-        };
-        let key = self.root(key);
-        // An ETag comes from the bytes. The mark makes it new for each write.
-        let mark = self.mark();
-        let value = [&mark[..], new].concat();
-        let send = || {
-            let put = self.client.put_object().bucket(&self.bucket).key(&key);
-            let put = match &tag {
-                None => put.if_none_match("*"),
-                Some(tag) => put.if_match(tag),
-            };
-            let sent = self.rt.block_on(put.body(body(&value)).send());
-            let tag = sent.map_err(failed)?.e_tag;
-            let tag = tag.ok_or_else(|| Failed::strange("no ETag"))?;
-            Ok(Version(tag.into_bytes()))
-        };
-        let look = || {
-            Ok(match self.get_root(&key)? {
-                Some((v, version)) if v.starts_with(&mark) => Found::Mine(version),
-                now if now.as_ref().map(|(_, v)| v) == expected => Found::Free,
-                _ => Found::Other,
-            })
-        };
-        settle(op, ErrorKind::CasConflict, send, look)
+        self.swap_value(&self.root(key), expected, new)
     }
 
     /// Does nothing: a root is durable when its call returns.
@@ -622,6 +744,17 @@ impl Roots for S3Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificates_as_text() {
+        for len in [0usize, 1, 2, 3, 47, 48, 49, 500] {
+            let der: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
+            let text = to_pem(&der);
+            let back = CertificateDer::pem_slice_iter(text.as_bytes());
+            let back: Vec<_> = back.map(|c| c.unwrap().to_vec()).collect();
+            assert_eq!(back, [der]);
+        }
+    }
 
     #[test]
     fn ranges() {

@@ -4,7 +4,7 @@ mod common;
 #[path = "common/stub.rs"]
 mod stub_server;
 
-use common::{config, handle};
+use common::{config, handle, shared};
 use std::time::Duration;
 use storage::conformance as c;
 use storage::{ErrorKind, PackId, Packs, Result, RetireList, RootKey, Roots, Version};
@@ -61,6 +61,69 @@ fn conformance() {
 }
 
 #[test]
+fn shared_conformance() {
+    let stub = Stub::start();
+    let cfg = config(&stub.url, "a", "b");
+    c::shared(&|| shared(&cfg), true);
+}
+
+/// A pack name is sent one time, whatever the answer is.
+#[test]
+fn a_shared_pack_is_sent_one_time() {
+    use storage::{PackName, SharedPacks, WriterId};
+    let (stub, s) = setup();
+    let name = |num| PackName {
+        writer: WriterId(1),
+        num,
+        len: 3,
+    };
+    let puts = |stub: &Stub| stub.seen().iter().filter(|r| r.starts_with("PUT")).count();
+    for (n, fault) in lost_answers().into_iter().enumerate() {
+        stub.fault("PUT ", fault);
+        SharedPacks::write(&s, name(n as u64), b"abc").unwrap();
+        assert_eq!(puts(&stub), 1, "{n}");
+    }
+    stub.fault("PUT ", |_, _| None);
+    fails(
+        SharedPacks::write(&s, name(90), b"abc"),
+        ErrorKind::Ambiguous,
+    );
+    assert_eq!(puts(&stub), 1);
+    stub.fault("PUT ", |_, _| {
+        Some(error("503 Service Unavailable", "SlowDown"))
+    });
+    fails(
+        SharedPacks::write(&s, name(91), b"abc"),
+        ErrorKind::Transient,
+    );
+    assert_eq!(puts(&stub), 1);
+    stub.fault("PUT ", |s, r| {
+        other(s, &r.key);
+        None
+    });
+    fails(
+        SharedPacks::write(&s, name(92), b"abc"),
+        ErrorKind::AlreadyExists,
+    );
+    stub.fault("PUT ", |_, _| Some(error("403 Forbidden", "AccessDenied")));
+    fails(SharedPacks::write(&s, name(93), b"abc"), ErrorKind::Io);
+    assert_eq!(stub.faults_left(), 0);
+}
+
+/// No error text has the keys.
+#[test]
+fn the_keys_are_in_no_error() {
+    let stub = Stub::start();
+    let s = S3Store::connect(config(&stub.url, "ACCESSKEYTEXT", "SECRETKEYTEXT")).unwrap();
+    stub.fault("PUT ", |_, _| Some(error("403 Forbidden", "AccessDenied")));
+    let a = s.write(id(1, 1), b"a").unwrap_err();
+    drop(stub);
+    for text in [a.to_string(), format!("{a:?}")] {
+        assert!(!text.contains("KEYTEXT"), "{text}");
+    }
+}
+
+#[test]
 fn the_bucket() {
     let (stub, s) = setup();
     stub.fault("PUT ", |_, _| {
@@ -79,9 +142,41 @@ fn wrong_settings() {
         f(&mut c);
         fails(S3Store::connect(c), ErrorKind::Unsupported);
     };
-    bad(|c| c.endpoint = "https://127.0.0.1:1".into());
-    bad(|c| c.endpoint = "http://10.0.0.1:1".into());
-    bad(|c| c.prefix = "a/b".into());
+    bad(|c| c.endpoint = Some("ftp://127.0.0.1:1".into()));
+    for other in [
+        "10.0.0.1:1",
+        "127.0.0.1.example.com",
+        "localhost.example.com:1",
+    ] {
+        let mut c = good.clone();
+        c.endpoint = Some(format!("http://{other}"));
+        fails(S3Store::connect(c.clone()), ErrorKind::Unsupported);
+        c.allow_http = true;
+        S3Store::connect(c.clone()).unwrap();
+        c.allow_http = false;
+        c.endpoint = Some(format!("https://{other}"));
+        S3Store::connect(c).unwrap();
+    }
+    let mut c = good.clone();
+    c.ca_file = Some("Cargo.toml/x".into());
+    fails(S3Store::connect(c.clone()), ErrorKind::Io);
+    // A file with no certificate, and one with a wrong one.
+    for text in [
+        "",
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca");
+        std::fs::write(&ca, text).unwrap();
+        c.ca_file = Some(ca);
+        fails(S3Store::connect(c.clone()), ErrorKind::Unsupported);
+    }
+    let mut c = good.clone();
+    c.prefix = "a/b.c/d-e".into();
+    S3Store::connect(c).unwrap();
+    bad(|c| c.prefix = "/a".into());
+    bad(|c| c.prefix = "a//b".into());
+    bad(|c| c.prefix = "a/..".into());
     bad(|c| c.prefix = "..".into());
     bad(|c| c.prefix = String::new());
     bad(|c| c.page = 0);
@@ -298,8 +393,6 @@ fn parts_that_are_gone() {
     s.abort(&w).unwrap();
     s.write(id(3, 1), b"a").unwrap();
     s.remove(&[id(3, 1)]).unwrap();
-    // The first begin left its upload.
-    s.abort_below(1).unwrap();
     assert_eq!(stub.faults_left(), 0);
 }
 
@@ -340,18 +433,6 @@ fn strange_answers() {
     };
     stub.fault("GET ", move |_, _| Some(more()));
     fails(s.each(&mut |_, _| Ok(())), ErrorKind::Transient);
-    let uploads = [
-        "<IsTruncated>true</IsTruncated>",
-        "<Upload><Key>k</Key></Upload>",
-    ];
-    for x in uploads {
-        stub.fault("GET ", move |_, _| {
-            Some(ok(&format!(
-                "<ListMultipartUploadsResult>{x}</ListMultipartUploadsResult>"
-            )))
-        });
-        fails(s.abort_below(9), ErrorKind::Transient);
-    }
     four(&stub, "POST ", || {
         ok("<DeleteResult><Error><Key>k</Key><Code>InternalError</Code></Error></DeleteResult>")
     });
@@ -389,6 +470,29 @@ fn strange_answers() {
     });
     let w = s.begin(id(6, 0)).unwrap();
     fails(s.abort(&w), ErrorKind::Io);
+    assert_eq!(stub.faults_left(), 0);
+}
+
+/// The lifecycle rule of the bucket removed the parts of a live writer. It
+/// publishes nothing, and it can start the pack again.
+#[test]
+fn parts_that_the_bucket_removed() {
+    let (stub, s) = setup();
+    let gone = |stub: &Stub, what: &str| {
+        stub.fault(what, |_, _| Some(error("404 Not Found", "NoSuchUpload")));
+    };
+    let mut w = s.begin(id(1, 0)).unwrap();
+    gone(&stub, "PUT ");
+    fails(s.part(&mut w, b"abc"), ErrorKind::NotFound);
+    let mut w = s.begin(id(1, 0)).unwrap();
+    s.part(&mut w, b"abc").unwrap();
+    gone(&stub, "POST ");
+    fails(s.finish(&w), ErrorKind::NotFound);
+    fails(s.read(id(1, 0), 0, &mut [0]), ErrorKind::NotFound);
+    let mut w = s.begin(id(1, 0)).unwrap();
+    s.part(&mut w, b"abc").unwrap();
+    s.finish(&w).unwrap();
+    assert_eq!(read(&s, id(1, 0)), b"abc");
     assert_eq!(stub.faults_left(), 0);
 }
 

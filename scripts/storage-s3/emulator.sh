@@ -6,7 +6,8 @@
 #
 # <server> is versitygw or rustfs. The script makes one container for each, with
 # a name of its own, and removes it by that name at the end, also after a failure.
-# Env: RUST_STABLE  the toolchain (default: the pin in safety.yml)
+# Env: RUST_STABLE      the toolchain (default: the pin in safety.yml)
+#      PROCESS_SECONDS  how long the process test runs (default: 30)
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 access=storage-access-key
@@ -45,6 +46,9 @@ run() {
   done
   cargo +"$RUST_STABLE" test --locked -p storage-s3 --test emulator --test emulator_memory \
     --no-fail-fast -- --ignored --nocapture --test-threads 1 </dev/null
+  # 16 writer processes, collectors and readers, and some are killed.
+  PROCESS_SECONDS="${PROCESS_SECONDS:-30}" cargo +"$RUST_STABLE" test --locked -p storage-cli \
+    --test processes -- --ignored --nocapture --exact an_s3_server </dev/null
 }
 
 [ "${1:-}" = test ] || usage
@@ -58,7 +62,7 @@ source "$REPO/scripts/safety/toolchains.sh"
 need_toolchain "$RUST_STABLE"
 cd "$REPO"
 # Build first, so no server waits for the compiler.
-cargo +"$RUST_STABLE" test --locked -p storage-s3 --no-run </dev/null
+cargo +"$RUST_STABLE" test --locked -p storage-s3 -p storage-cli --no-run </dev/null
 failed=0
 for s in "${servers[@]}"; do
   # Not in an `if`: that would switch off `set -e` in the subshell.

@@ -1,0 +1,1376 @@
+//! The collector. The steps have the numbers of the protocol, see
+//! `docs/design/storage-many-writers.md`, part "Collect".
+
+use crate::error::{Error, Result, corrupt};
+use crate::index::Index;
+use crate::pack::{ENTRY, ID, Loc, TAIL, check, u32_at};
+use crate::record::{
+    Branch, Commit, Gc, Lease, TOMBSTONE, Tag, Tomb, moved_from_bytes, moved_to_bytes,
+};
+use crate::store::{GC_KEY, Refs, Store};
+use crate::writer::{Writer, finish_tag};
+use chunk_store::ObjectId;
+use chunk_store::extsort::{
+    MERGE_FAN_IN, RecReader, SORT_CHUNK_BYTES, SortCfg, SortedFile, Sorter, TmpDir,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+use storage::{
+    ErrorKind, PackName, Space, TempScratch, Version, WriterId, decode, encode, swap_sure,
+};
+
+/// How much a collector does.
+#[derive(Clone, Debug)]
+pub struct CollectOptions {
+    /// The time between condemn and doom. A reader with no hold can go on that
+    /// long after its tag was deleted.
+    pub grace: Duration,
+    /// A pack is copied when at least one byte of so many is dead.
+    pub dead_one_of: u64,
+    /// Small packs are put together when there are so many.
+    pub small_packs: usize,
+    /// The most packs of one round.
+    pub max_packs: usize,
+    /// How long a tombstone of a tag or a branch stays before its name is
+    /// free again, on the clock of one collector process.
+    pub tombstone_grace: Duration,
+}
+
+impl Default for CollectOptions {
+    fn default() -> Self {
+        CollectOptions {
+            grace: Duration::ZERO,
+            dead_one_of: 5,
+            small_packs: 8,
+            max_packs: 4096,
+            tombstone_grace: Duration::from_secs(24 * 60 * 60),
+        }
+    }
+}
+
+/// What a round did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Collected {
+    /// Deleted packs and their bytes.
+    pub packs: u64,
+    pub bytes: u64,
+    /// The bytes that were copied into new packs.
+    pub copied: u64,
+    /// Dead writers and readers.
+    pub expired: u64,
+    /// Tombstones that were removed: their names are free again.
+    pub tombstones: u64,
+    /// Packs that do not read.
+    pub damaged: u64,
+    /// Live objects that no pack has.
+    pub missing: u64,
+}
+
+/// An id and the kind of its object.
+const NODE: usize = ID + 1;
+/// An id, how good the pack is, the pack, the stored bytes.
+const PLACE: usize = ID + 9;
+
+/// How good a pack is to be the one place of an object.
+const GOOD: u8 = 0;
+const OF_WRITER: u8 = 1;
+const NOT_SURE: u8 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Good,
+    /// Its writer lives, so it stays.
+    OfWriter,
+    /// It can be deleted, but it is no place to count on.
+    NotSure,
+    /// Its table does not read.
+    Damaged,
+}
+
+struct Pack {
+    name: PackName,
+    look: Look,
+}
+
+/// A lease and where it is.
+struct Found {
+    space: Space,
+    key: String,
+    version: Version,
+    lease: Lease,
+}
+
+/// A lease that somebody watches.
+struct Watch {
+    version: Version,
+    since: Duration,
+}
+
+/// Runs one round. `refs` knows the objects of all users of the store.
+///
+/// # Errors
+///
+/// CollectorBusy when another collector runs. After each error the store is
+/// whole, and the next call goes on.
+pub fn collect(store: &Store, refs: &dyn Refs, o: &CollectOptions) -> Result<Collected> {
+    let gc = acquire(store)?;
+    let writer = Writer::open_bare(store)?;
+    let mut c = Collector {
+        store,
+        refs,
+        o,
+        gc: gc.0,
+        version: gc.1,
+        writer,
+        beaten: store.clock.now(),
+        watch: HashMap::new(),
+        writers: BTreeSet::new(),
+        out: Collected::default(),
+    };
+    let mut done = c.run();
+    if matches!(done, Err(Error::Corrupt(_)))
+        && !matches!(store.gc_state()?, Some((_, v)) if v == c.version)
+    {
+        // The collector that took over deletes what this one still reads.
+        done = Err(Error::CollectorBusy);
+    }
+    // Also after an error the next one need not wait. When this fails too, it
+    // waits until the state counts as left behind.
+    let freed = c.free();
+    let closed = c.writer.close();
+    done?;
+    freed?;
+    match closed {
+        Ok(()) | Err(Error::LeaseLost) => Ok(c.out),
+        Err(e) => Err(e),
+    }
+}
+
+/// Step 1. Waits for a collector that shows no sign of life.
+fn acquire(store: &Store) -> Result<(Gc, Version)> {
+    let mut old = store.gc_state()?;
+    if let Some((gc, version)) = &old
+        && gc.owner != 0
+    {
+        let start = store.clock.now();
+        while store.clock.now() - start < store.t.expire {
+            store.clock.sleep(store.t.poll);
+            match store.gc_state()? {
+                Some((_, v)) if v == *version => {}
+                Some((now, v)) if now.owner == 0 => {
+                    old = Some((now, v));
+                    break;
+                }
+                _ => return Err(Error::CollectorBusy),
+            }
+        }
+    }
+    let (gc, version) = match old {
+        Some((gc, v)) => (gc, Some(v)),
+        None => (Gc::default(), None),
+    };
+    let new = Gc {
+        owner: store.random()?,
+        seq: gc.seq + 1,
+        round: gc.round,
+        condemned: Vec::new(),
+        doomed: gc.doomed,
+        tombs: gc.tombs,
+    };
+    let bytes = new.to_bytes();
+    match swap_sure(&*store.values, Space::Gc, GC_KEY, version.as_ref(), &bytes) {
+        Ok(v) => Ok((new, v)),
+        Err(e) if e.kind == ErrorKind::CasConflict => Err(Error::CollectorBusy),
+        Err(e) => Err(e.into()),
+    }
+}
+
+struct Collector<'a> {
+    store: &'a Store,
+    refs: &'a dyn Refs,
+    o: &'a CollectOptions,
+    gc: Gc,
+    version: Version,
+    /// Writes the copies.
+    writer: Writer,
+    /// The time of the last renewal.
+    beaten: Duration,
+    watch: HashMap<(Space, String, WriterId), Watch>,
+    /// The writers of the listed packs.
+    writers: BTreeSet<WriterId>,
+    out: Collected,
+}
+
+/// The roots of a walk, in sort files: those that must read, and holds.
+struct Seeds {
+    sure: (Sorter<ID>, Sorter<NODE>),
+    held: (Sorter<ID>, Sorter<NODE>),
+}
+
+impl Seeds {
+    fn add(&mut self, c: &Commit, sure: bool) -> Result<()> {
+        let (ids, nodes) = match sure {
+            true => &mut self.sure,
+            false => &mut self.held,
+        };
+        ids.push(c.root.0)?;
+        nodes.push(node(&c.root, c.kind))?;
+        Ok(())
+    }
+}
+
+/// The live set of a round.
+struct Live {
+    /// Sorted ids.
+    ids: Vec<SortedFile<ID>>,
+    /// The objects that were read for their references.
+    nodes: Vec<SortedFile<NODE>>,
+}
+
+impl Collector<'_> {
+    fn run(&mut self) -> Result<()> {
+        self.delete_doomed()?;
+        self.expire()?;
+        self.tombstones()?;
+        self.clean_moved()?;
+        // Step 3: the packs, and then the leases.
+        let (mut packs, index, mut places) = self.packs()?;
+        // Step 4.
+        let mut live = Live {
+            ids: Vec::new(),
+            nodes: Vec::new(),
+        };
+        let known: HashSet<PackName> = packs.iter().map(|p| p.name).collect();
+        let damaged: HashSet<PackName> = packs
+            .iter()
+            .filter(|p| p.look == Look::Damaged)
+            .map(|p| p.name)
+            .collect();
+        // The damaged packs that live commits name. Nobody knows what is in
+        // them, so there can be no record of where it is now.
+        let mut named = HashSet::new();
+        let mut late = BTreeSet::new();
+        let mut seeds = self.seeds()?;
+        self.roots(None, &mut seeds, &mut |p| {
+            if damaged.contains(p) {
+                named.insert(*p);
+            }
+            if !known.contains(p) {
+                late.insert(*p);
+            }
+        })?;
+        self.late_packs(&mut packs, &mut places, late)?;
+        self.mark(&mut live, seeds.sure, &packs, &index, true)?;
+        let mut sorted = places.finish()?;
+        let (_, missing) = self.count(&packs, &sorted, &live)?;
+        self.mark(&mut live, seeds.held, &packs, &index, false)?;
+        // Step 5.
+        let (bytes, _) = self.count(&packs, &sorted, &live)?;
+        self.out.missing = missing;
+        let mut condemned = self.pick(&packs, &bytes, missing);
+        condemned.retain(|n| !named.contains(&packs[*n].name));
+        if condemned.is_empty() {
+            return Ok(());
+        }
+        let copied = self.copy(&packs, &mut condemned, &sorted, &live)?;
+        if !copied.is_empty() {
+            places = self.sorter("places")?;
+            let mut r = sorted.reader()?;
+            while let Some(rec) = r.next_rec()? {
+                places.push(rec)?;
+            }
+            for (name, entries) in copied {
+                let n = packs.len();
+                packs.push(Pack {
+                    name,
+                    look: Look::Good,
+                });
+                for (id, l) in entries {
+                    places.push(place(&id, GOOD, n, l.stored))?;
+                }
+            }
+            sorted = places.finish()?;
+        }
+        // Step 6.
+        let names: Vec<PackName> = condemned.iter().map(|n| packs[*n].name).collect();
+        self.gc.round += 1;
+        self.gc.condemned = names;
+        self.swap()?;
+        let start = self.store.clock.now();
+        // Step 7.
+        self.wait()?;
+        while self.store.clock.now() - start < self.o.grace {
+            self.store.clock.sleep(self.store.t.poll);
+            self.beat()?;
+        }
+        // Step 8.
+        let mut saved = BTreeSet::new();
+        let mut seeds = self.seeds()?;
+        self.roots(Some(&mut saved), &mut seeds, &mut |p| {
+            if damaged.contains(p) {
+                named.insert(*p);
+            }
+        })?;
+        saved.extend(named);
+        self.mark(&mut live, seeds.sure, &packs, &index, true)?;
+        self.mark(&mut live, seeds.held, &packs, &index, false)?;
+        // Step 9.
+        let (doomed, moved) = self.decide(&packs, &condemned, &saved, &sorted, &live)?;
+        for (name, to) in moved {
+            self.write_moved(name, to)?;
+        }
+        // Step 10.
+        self.gc.condemned = Vec::new();
+        self.gc.doomed = doomed;
+        self.swap()?;
+        // Step 11.
+        self.delete_doomed()
+    }
+
+    fn sorter<const N: usize>(&self, name: &'static str) -> Result<Sorter<N>> {
+        let cfg = SortCfg {
+            chunk_records: SORT_CHUNK_BYTES / N,
+            fan_in: MERGE_FAN_IN,
+        };
+        // The files of two sorts must not meet.
+        let dir = TmpDir::new(&self.store.scratch)?;
+        Ok(Sorter::new(Arc::new(dir), name, cfg))
+    }
+
+    /// Swaps the state. After a takeover this fails, and nothing more is done.
+    fn swap(&mut self) -> Result<()> {
+        self.gc.seq += 1;
+        let new = self.gc.to_bytes();
+        let values = &*self.store.values;
+        match swap_sure(values, Space::Gc, GC_KEY, Some(&self.version), &new) {
+            Ok(v) => {
+                self.version = v;
+                self.beaten = self.store.clock.now();
+                Ok(())
+            }
+            Err(e) if e.kind == ErrorKind::CasConflict => Err(Error::CollectorBusy),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Shows that this collector lives.
+    fn beat(&mut self) -> Result<()> {
+        if self.store.clock.now() - self.beaten >= self.store.t.renew {
+            self.swap()?;
+            self.writer.renew()?;
+        }
+        Ok(())
+    }
+
+    fn free(&mut self) -> Result<()> {
+        // The state is only of use when the swaps before worked.
+        self.gc.owner = 0;
+        self.gc.condemned = Vec::new();
+        match self.store.gc_state()? {
+            Some((now, v)) if v == self.version => {
+                self.gc.doomed = now.doomed;
+                self.swap()
+            }
+            // Somebody took over, or a swap has an unknown result.
+            _ => Ok(()),
+        }
+    }
+
+    /// Step 11, and what an earlier collector left.
+    fn delete_doomed(&mut self) -> Result<()> {
+        if self.gc.doomed.is_empty() {
+            return Ok(());
+        }
+        for part in self.gc.doomed.clone().chunks(256) {
+            self.store
+                .again(|| self.store.packs.remove(part))
+                .or_else(|e| {
+                    // A delete can be made again with no harm.
+                    match e.kind {
+                        ErrorKind::Ambiguous => self.store.packs.remove(part),
+                        _ => Err(e),
+                    }
+                })?;
+            self.out.packs += part.len() as u64;
+            self.out.bytes += part.iter().map(|p| p.len).sum::<u64>();
+            self.beat()?;
+        }
+        self.gc.doomed = Vec::new();
+        self.swap()
+    }
+
+    /// All leases, also those in branches.
+    /// The leases that a list shows, and those of writers of packs, which are
+    /// read with no list.
+    fn leases(&self) -> Result<Vec<Found>> {
+        let mut keys = BTreeSet::new();
+        for space in [Space::Lease, Space::Branch] {
+            self.store.keys(space, "", &mut |key, _| {
+                keys.insert((space, key));
+                Ok(())
+            })?;
+        }
+        keys.extend(self.writers.iter().map(|w| (Space::Lease, w.to_string())));
+        let mut out: Vec<Found> = Vec::new();
+        for (space, key) in keys {
+            if let Some(f) = self.lease(space, key)?
+                && !out.iter().any(|o| o.space == f.space && o.key == f.key)
+            {
+                out.push(f);
+            }
+        }
+        Ok(out)
+    }
+
+    fn lease(&self, space: Space, key: String) -> Result<Option<Found>> {
+        let Some((v, version)) = self.store.get(space, &key)? else {
+            return Ok(None);
+        };
+        let lease = match space {
+            Space::Branch => Branch::from_bytes(&v)?.and_then(|b| b.lease),
+            _ => Lease::from_bytes(&v)?,
+        };
+        // A marker leads to the branch. One that the branch does not name any
+        // more is of a dead writer: it expires as a lease does.
+        if let Some(b) = lease.as_ref().and_then(|l| l.branch.clone()) {
+            let id = lease.as_ref().map(|l| l.id);
+            if let Some((Some(record), v)) = self.store.get_branch(&b)?
+                && record.lease.as_ref().map(|l| l.id) == id
+            {
+                let lease = record.lease.expect("it has a lease");
+                let (space, key, version) = (Space::Branch, b, v);
+                return Ok(Some(Found {
+                    space,
+                    key,
+                    version,
+                    lease,
+                }));
+            }
+        }
+        if lease.is_none() && space == Space::Lease {
+            // It ended, and its owner did not come to the removal.
+            self.store.again(|| self.store.values.remove(space, &key))?;
+        }
+        Ok(lease.map(|lease| Found {
+            space,
+            key,
+            version,
+            lease,
+        }))
+    }
+
+    /// Looks at a lease. True: its owner counts as dead, and it was ended.
+    fn look(&mut self, f: &Found) -> Result<bool> {
+        let now = self.store.clock.now();
+        let id = (f.space, f.key.clone(), f.lease.id);
+        let w = self.watch.entry(id).or_insert_with(|| Watch {
+            version: f.version.clone(),
+            since: now,
+        });
+        if w.version != f.version {
+            w.version = f.version.clone();
+            w.since = now;
+        }
+        if now - w.since < self.store.t.expire {
+            return Ok(false);
+        }
+        finish_tag(self.store, &f.lease)?;
+        let new = match f.space {
+            Space::Branch => match self.store.get_branch(&f.key)? {
+                Some((Some(b), v)) if v == f.version => Branch { lease: None, ..b }.to_bytes(),
+                _ => return Ok(false),
+            },
+            _ => Vec::new(),
+        };
+        let values = &*self.store.values;
+        match swap_sure(values, f.space, &f.key, Some(&f.version), &new) {
+            Ok(_) => {}
+            // It lives.
+            Err(e) if e.kind == ErrorKind::CasConflict => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        if f.space == Space::Lease {
+            self.store.again(|| values.remove(f.space, &f.key))?;
+        }
+        self.out.expired += 1;
+        Ok(true)
+    }
+
+    /// Removes the tombstones whose names can be free again: (a) each writer
+    /// that lived when a collector first saw one has ended, and (b) the grace
+    /// time has passed on the clock of one collector process. The removal is of
+    /// that version only, so a create in between wins.
+    fn tombstones(&mut self) -> Result<()> {
+        const MOST: usize = 4096;
+        let by = process_id(self.store)?;
+        let now = self.store.clock.now().as_millis() as u64;
+        let mut old: HashMap<(u8, String), Tomb> = std::mem::take(&mut self.gc.tombs)
+            .into_iter()
+            .map(|t| ((t.space, t.key.clone()), t))
+            .collect();
+        let mut writers: Option<Vec<u128>> = None;
+        let mut kept = Vec::new();
+        for (n, space) in [(0u8, Space::Name), (1, Space::Branch)] {
+            let mut dead = Vec::new();
+            self.store.keys(space, "", &mut |key, len| {
+                if len <= TOMBSTONE && dead.len() + kept.len() < MOST {
+                    dead.push(key);
+                }
+                Ok(())
+            })?;
+            for key in dead {
+                // A read says what it is now.
+                let Some((v, version)) = self.store.get(space, &key)? else {
+                    continue;
+                };
+                let is_dead = match space {
+                    Space::Name => matches!(Tag::from_bytes(&v)?, Tag::Dead(_)),
+                    _ => Branch::from_bytes(&v)?.is_none(),
+                };
+                if !is_dead {
+                    continue;
+                }
+                let t = match old.remove(&(n, key.clone())) {
+                    Some(t) if t.version == version.0 && t.by == by => t,
+                    // Another process counted: this one starts again.
+                    Some(t) if t.version == version.0 => Tomb {
+                        by,
+                        since: now,
+                        ..t
+                    },
+                    _ => {
+                        if writers.is_none() {
+                            let all = self.leases()?;
+                            // Its own writer ends with this round.
+                            let me = self.writer.id();
+                            let w = all.iter().filter(|f| !f.lease.reader && f.lease.id != me);
+                            writers = Some(w.map(|f| f.lease.id.0).collect());
+                        }
+                        Tomb {
+                            space: n,
+                            key: key.clone(),
+                            version: version.0.clone(),
+                            writers: writers.clone().unwrap_or_default(),
+                            by,
+                            since: now,
+                        }
+                    }
+                };
+                let grace = self.o.tombstone_grace.as_millis() as u64;
+                if now.saturating_sub(t.since) >= grace && self.all_ended(&t.writers)? {
+                    match self.store.values.remove_if(space, &key, &version) {
+                        Ok(()) => self.out.tombstones += 1,
+                        // It was made again.
+                        Err(e) if e.kind == ErrorKind::CasConflict => {}
+                        // The server cannot remove it safely, so it stays.
+                        Err(e) if e.kind == ErrorKind::Unsupported => {
+                            kept.push(t);
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                    continue;
+                }
+                kept.push(t);
+            }
+            self.beat()?;
+        }
+        self.gc.tombs = kept;
+        self.swap()
+    }
+
+    /// Each of these writers has ended. A read of its lease is sure; a list is
+    /// not needed.
+    fn all_ended(&self, writers: &[u128]) -> Result<bool> {
+        for w in writers {
+            let id = WriterId(*w);
+            if let Some(f) = self.lease(Space::Lease, id.to_string())?
+                && f.lease.id == id
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Step 2. Waits until each lease that is there now did something, or
+    /// counts as dead.
+    fn expire(&mut self) -> Result<()> {
+        let mut left = self.leases()?;
+        left.retain(|f| f.lease.id != self.writer.id());
+        loop {
+            let mut still = Vec::new();
+            for f in left {
+                let Some(now) = self.lease(f.space, f.key.clone())? else {
+                    continue;
+                };
+                let same = now.lease.id == f.lease.id && now.version == f.version;
+                if same && !self.look(&now)? {
+                    still.push(now);
+                }
+            }
+            if still.is_empty() {
+                return Ok(());
+            }
+            left = still;
+            self.store.clock.sleep(self.store.t.poll);
+            self.beat()?;
+        }
+    }
+
+    /// Step 7. Waits until each writer saw the round.
+    fn wait(&mut self) -> Result<()> {
+        let round = self.gc.round;
+        let mut left = self.leases()?;
+        loop {
+            let mut still = Vec::new();
+            for f in left {
+                let mine = f.lease.id == self.writer.id();
+                if mine || f.lease.reader || f.lease.saw >= round || self.look(&f)? {
+                    continue;
+                }
+                still.push(f);
+            }
+            if still.is_empty() {
+                return Ok(());
+            }
+            self.store.clock.sleep(self.store.t.poll);
+            self.beat()?;
+            left = Vec::new();
+            for f in still {
+                // Another owner came after the condemned list.
+                let now = self.lease(f.space, f.key)?;
+                left.extend(now.filter(|n| n.lease.id == f.lease.id));
+            }
+        }
+    }
+
+    fn seeds(&self) -> Result<Seeds> {
+        Ok(Seeds {
+            sure: (self.sorter("live")?, self.sorter("nodes")?),
+            held: (self.sorter("live")?, self.sorter("nodes")?),
+        })
+    }
+
+    /// The commits that must stay: first those of leases, then the tags and
+    /// the branches, then those of leases again. The saved packs come first.
+    /// The roots go to sort files and each pack that a commit names to
+    /// `on_pack`, so no commit stays in RAM. Names come one page at a time.
+    fn roots(
+        &mut self,
+        saved: Option<&mut BTreeSet<PackName>>,
+        seeds: &mut Seeds,
+        on_pack: &mut dyn FnMut(&PackName),
+    ) -> Result<()> {
+        let mut add = |c: &Commit, sure: bool, seeds: &mut Seeds| -> Result<()> {
+            c.packs.iter().for_each(&mut *on_pack);
+            seeds.add(c, sure)
+        };
+        type Add<'a> = dyn FnMut(&Commit, bool, &mut Seeds) -> Result<()> + 'a;
+        fn of_leases(all: &[Found], seeds: &mut Seeds, add: &mut Add<'_>) -> Result<()> {
+            for f in all {
+                if let Some((_, c)) = &f.lease.committing {
+                    add(c, true, seeds)?;
+                }
+                for c in &f.lease.holds {
+                    add(c, false, seeds)?;
+                }
+            }
+            Ok(())
+        }
+        let leases = self.leases()?;
+        if let Some(saved) = saved {
+            for f in &leases {
+                saved.extend(f.lease.saved.iter().copied());
+            }
+        }
+        of_leases(&leases, seeds, &mut add)?;
+        drop(leases);
+        let page = self.store.t.page.max(1);
+        for space in [Space::Name, Space::Branch] {
+            let mut after: Option<String> = None;
+            loop {
+                let list = || self.store.values.list(space, "", after.as_deref(), page);
+                let keys = self.store.again(list)?;
+                let end = keys.len() < page;
+                after = keys.last().map(|k| k.0.clone());
+                for (key, len) in keys {
+                    // A deleted one has the length of a tombstone.
+                    if len <= TOMBSTONE {
+                        continue;
+                    }
+                    let c = match space {
+                        Space::Name => match self.store.get_tag(&key)? {
+                            Some((Tag::Live(c), _)) => Some(c),
+                            _ => None,
+                        },
+                        _ => match self.store.get_branch(&key)? {
+                            Some((Some(b), _)) => b.head,
+                            _ => None,
+                        },
+                    };
+                    if let Some(c) = c {
+                        add(&c, true, seeds)?;
+                    }
+                }
+                self.beat()?;
+                if end {
+                    break;
+                }
+            }
+        }
+        of_leases(&self.leases()?, seeds, &mut add)
+    }
+
+    /// Step 3: the packs, the places of all objects, and an index of them.
+    #[allow(clippy::type_complexity, reason = "three results of one walk")]
+    fn packs(&mut self) -> Result<(Vec<Pack>, Index, Sorter<PLACE>)> {
+        let mut listed = Vec::new();
+        self.store.packs.each(&mut |l| {
+            listed.push(l);
+            Ok(())
+        })?;
+        // A list can leave a lease out, a read cannot.
+        self.writers.extend(listed.iter().map(|l| l.name.writer));
+        let leases = self.leases()?;
+        let floors: HashMap<WriterId, u64> = leases
+            .iter()
+            .filter(|f| !f.lease.reader)
+            .map(|f| (f.lease.id, f.lease.floor))
+            .collect();
+        let mut packs = Vec::new();
+        let mut at = HashMap::new();
+        for l in &listed {
+            let of_writer = floors.get(&l.name.writer).is_some_and(|f| l.name.num >= *f);
+            at.insert(l.name, packs.len());
+            packs.push(Pack {
+                name: l.name,
+                look: match (of_writer, l.sure) {
+                    (true, _) => Look::OfWriter,
+                    (_, false) => Look::NotSure,
+                    _ => Look::Good,
+                },
+            });
+        }
+        let scratch = Arc::new(TempScratch::new(&self.store.scratch));
+        let mut index = Index::new(scratch, self.store.t.index_in_ram);
+        let mut places = self.sorter("places")?;
+        // In parts, so that this collector can show that it lives.
+        let names: Vec<PackName> = listed.iter().map(|l| l.name).collect();
+        for part in names.chunks(64) {
+            let mut damaged = 0;
+            self.store.tables(part, &mut |name, table| {
+                let n = at[&name];
+                let Some(entries) = table else {
+                    if packs[n].look != Look::OfWriter {
+                        packs[n].look = Look::Damaged;
+                        damaged += 1;
+                    }
+                    return Ok(());
+                };
+                let good = match packs[n].look {
+                    Look::OfWriter => OF_WRITER,
+                    Look::NotSure => NOT_SURE,
+                    _ => GOOD,
+                };
+                for (id, l) in entries {
+                    places.push(place(&id, good, n, l.stored))?;
+                    let pack = n as u64;
+                    index.add(id, Loc { pack, ..l })?;
+                }
+                Ok(())
+            })?;
+            self.out.damaged += damaged;
+            self.beat()?;
+        }
+        Ok((packs, index, places))
+    }
+
+    /// Commits can have come after the list of packs. Their packs stay, and
+    /// their objects are not missing.
+    fn late_packs(
+        &mut self,
+        packs: &mut Vec<Pack>,
+        places: &mut Sorter<PLACE>,
+        late: BTreeSet<PackName>,
+    ) -> Result<()> {
+        let late: Vec<PackName> = late.into_iter().collect();
+        for part in late.chunks(64) {
+            self.store.tables(part, &mut |name, table| {
+                // One that is gone was moved.
+                let Some(entries) = table else { return Ok(()) };
+                let n = packs.len();
+                packs.push(Pack {
+                    name,
+                    look: Look::OfWriter,
+                });
+                for (id, l) in entries {
+                    places.push(place(&id, OF_WRITER, n, l.stored))?;
+                }
+                Ok(())
+            })?;
+            self.beat()?;
+        }
+        Ok(())
+    }
+
+    /// Steps 4 and 8: adds what the roots reach to the live set.
+    fn mark(
+        &mut self,
+        live: &mut Live,
+        seeds: (Sorter<ID>, Sorter<NODE>),
+        packs: &[Pack],
+        index: &Index,
+        strict: bool,
+    ) -> Result<()> {
+        let (mut ids, mut found) = seeds;
+        let mut reader = Nodes {
+            store: self.store,
+            packs: packs.iter().map(|p| p.name).collect(),
+            index,
+            late: None,
+        };
+        loop {
+            // The nodes that were not read before.
+            let next = found.finish()?;
+            let mut todo = Vec::new();
+            let mut fresh = self.sorter::<NODE>("nodes")?;
+            let mut any = false;
+            found = self.sorter("nodes")?;
+            let mut olds = Vec::new();
+            for f in &live.nodes {
+                let mut r = f.reader()?;
+                let first = r.next_rec()?;
+                olds.push((r, first));
+            }
+            let mut r = next.reader()?;
+            while let Some(rec) = r.next_rec()? {
+                if has(&mut olds, &rec)? {
+                    continue;
+                }
+                any = true;
+                fresh.push(rec)?;
+                todo.push(rec);
+                if todo.len() == 256 {
+                    self.follow(&mut reader, &mut todo, &mut ids, &mut found, strict)?;
+                }
+            }
+            self.follow(&mut reader, &mut todo, &mut ids, &mut found, strict)?;
+            if !any {
+                break;
+            }
+            live.nodes.push(fresh.finish()?);
+        }
+        live.ids.push(ids.finish()?);
+        Ok(())
+    }
+
+    /// Reads nodes, and adds what they refer to.
+    fn follow(
+        &mut self,
+        reader: &mut Nodes<'_>,
+        todo: &mut Vec<[u8; NODE]>,
+        ids: &mut Sorter<ID>,
+        found: &mut Sorter<NODE>,
+        strict: bool,
+    ) -> Result<()> {
+        for rec in todo.drain(..) {
+            let (id, kind) = (ObjectId(rec[..ID].try_into().expect("an id")), rec[ID]);
+            if kind == 0 {
+                continue;
+            }
+            let data = match reader.get(&id, &mut || self.beat()) {
+                // A hold can name a commit that went just before it: then its
+                // owner finds that out, and reads nothing.
+                Err(Error::Corrupt(_)) if !strict => continue,
+                r => r?,
+            };
+            for (id, kind) in self.refs.refs(kind, &data)? {
+                ids.push(id.0)?;
+                if kind != 0 {
+                    found.push(node(&id, kind))?;
+                }
+            }
+        }
+        self.beat()
+    }
+
+    /// Gives each live object to one pack. Gives the live bytes of the packs,
+    /// and the number of live objects that no pack has.
+    fn count(
+        &self,
+        packs: &[Pack],
+        places: &SortedFile<PLACE>,
+        live: &Live,
+    ) -> Result<(Vec<u64>, u64)> {
+        let mut bytes = vec![0u64; packs.len()];
+        let mut missing = 0;
+        join(places, live, &mut |_, at| {
+            match at.first() {
+                Some((_, n, stored)) => bytes[*n] += u64::from(*stored) + ENTRY as u64,
+                None => missing += 1,
+            }
+            Ok(())
+        })?;
+        Ok((bytes, missing))
+    }
+
+    /// Step 5: the packs to condemn.
+    fn pick(&self, packs: &[Pack], live: &[u64], missing: u64) -> Vec<usize> {
+        let small = |p: &Pack| p.name.len < self.store.t.pack_bytes as u64 / 8;
+        let good = |p: &&Pack| p.look == Look::Good;
+        let merge = packs.iter().filter(good).filter(|p| small(p)).count() >= self.o.small_packs;
+        let mut out = Vec::new();
+        for (n, p) in packs.iter().enumerate() {
+            let dead = p.name.len.saturating_sub(live[n] + TAIL as u64);
+            let many = dead > 0 && dead.saturating_mul(self.o.dead_one_of) >= p.name.len;
+            let take = match p.look {
+                Look::OfWriter => false,
+                Look::Damaged => missing == 0,
+                Look::NotSure => true,
+                Look::Good => live[n] == 0 || many || (merge && small(p)),
+            };
+            if take {
+                out.push(n);
+            }
+        }
+        out.truncate(self.o.max_packs);
+        out
+    }
+
+    /// Copies the live objects of condemned packs into new ones. A pack with an
+    /// object that does not read is not condemned.
+    #[allow(clippy::type_complexity, reason = "the packs and their tables")]
+    fn copy(
+        &mut self,
+        packs: &[Pack],
+        condemned: &mut Vec<usize>,
+        places: &SortedFile<PLACE>,
+        live: &Live,
+    ) -> Result<Vec<(PackName, Vec<(ObjectId, Loc)>)>> {
+        let chosen: HashSet<usize> = condemned.iter().copied().collect();
+        // The objects that only condemned packs have, by pack.
+        let mut need = self.sorter::<{ 4 + ID }>("copy")?;
+        let mut any = false;
+        join(places, live, &mut |id, at| {
+            if let Some((_, n, _)) = at.first()
+                && at.iter().all(|(_, n, _)| chosen.contains(n))
+            {
+                let mut rec = [0; 4 + ID];
+                rec[..4].copy_from_slice(&(*n as u32).to_be_bytes());
+                rec[4..].copy_from_slice(id);
+                need.push(rec)?;
+                any = true;
+            }
+            Ok(())
+        })?;
+        if !any {
+            return Ok(Vec::new());
+        }
+        let mut bad = HashSet::new();
+        let need = need.finish()?;
+        let mut r = need.reader()?;
+        let mut table: Option<(usize, HashMap<ObjectId, Loc>)> = None;
+        while let Some(rec) = r.next_rec()? {
+            let n = u32::from_be_bytes(rec[..4].try_into().expect("4 bytes")) as usize;
+            let id = ObjectId(rec[4..].try_into().expect("an id"));
+            if bad.contains(&n) {
+                continue;
+            }
+            if table.as_ref().is_none_or(|t| t.0 != n) {
+                let entries = self.store.table(packs[n].name)?.unwrap_or_default();
+                table = Some((n, entries.into_iter().collect()));
+                self.beat()?;
+            }
+            let loc = table.as_ref().and_then(|t| t.1.get(&id)).copied();
+            let stored = match loc {
+                Some(l) => read_stored(self.store, packs[n].name, &id, &l)?,
+                None => None,
+            };
+            let (Some(stored), Some(l)) = (stored, loc) else {
+                bad.insert(n);
+                continue;
+            };
+            self.out.copied += stored.len() as u64;
+            self.writer.store_new(id, &stored, l.raw, l.kind, false)?;
+        }
+        condemned.retain(|n| !bad.contains(n));
+        self.writer.flush()?;
+        let mut out = Vec::new();
+        for name in self.writer.own_packs() {
+            let t = self.store.table(name)?;
+            out.push((name, t.ok_or_else(|| corrupt("a new pack is gone"))?));
+        }
+        Ok(out)
+    }
+
+    /// Step 9: the packs to doom, and where the live objects of them are.
+    #[allow(clippy::type_complexity, reason = "the packs and their places")]
+    fn decide(
+        &self,
+        packs: &[Pack],
+        condemned: &[usize],
+        saved: &BTreeSet<PackName>,
+        places: &SortedFile<PLACE>,
+        live: &Live,
+    ) -> Result<(Vec<PackName>, BTreeMap<PackName, BTreeSet<PackName>>)> {
+        let mut go: BTreeSet<usize> = condemned.iter().copied().collect();
+        go.retain(|n| !saved.contains(&packs[*n].name));
+        let mut missing = false;
+        // A pack that stays counts for all objects, so more than one look can
+        // be needed until nothing changes. Each look can only let more stay.
+        loop {
+            let before = go.len();
+            join(places, live, &mut |_, at| {
+                missing |= at.is_empty();
+                let stays = |n: &usize, good: u8| !go.contains(n) && good != NOT_SURE;
+                if !at.iter().any(|(good, n, _)| stays(n, *good)) {
+                    // The best one stays.
+                    if let Some((_, n, _)) = at.first() {
+                        go.remove(n);
+                    }
+                }
+                Ok(())
+            })?;
+            if go.len() == before {
+                break;
+            }
+        }
+        if missing {
+            go.retain(|n| packs[*n].look != Look::Damaged);
+        }
+        let mut moved: BTreeMap<PackName, BTreeSet<PackName>> = BTreeMap::new();
+        join(places, live, &mut |_, at| {
+            let stays = at
+                .iter()
+                .find(|(g, n, _)| !go.contains(n) && *g != NOT_SURE);
+            for (_, n, _) in at {
+                if let (true, Some((_, to, _))) = (go.contains(n), stays) {
+                    let to = packs[*to].name;
+                    moved.entry(packs[*n].name).or_default().insert(to);
+                }
+            }
+            Ok(())
+        })?;
+        Ok((go.iter().map(|n| packs[*n].name).collect(), moved))
+    }
+
+    /// Says where the objects of a pack are, before it is doomed.
+    fn write_moved(&mut self, name: PackName, mut to: BTreeSet<PackName>) -> Result<()> {
+        let key = encode(&name.to_string());
+        loop {
+            let old = self.store.get(Space::Moved, &key)?;
+            let version = match &old {
+                Some((v, version)) => {
+                    // An earlier round that did not come to its end.
+                    to.extend(moved_from_bytes(v)?);
+                    Some(version)
+                }
+                None => None,
+            };
+            let all: Vec<PackName> = to.iter().copied().collect();
+            let new = moved_to_bytes(&all);
+            match swap_sure(&*self.store.values, Space::Moved, &key, version, &new) {
+                Ok(_) => return self.beat(),
+                Err(e) if e.kind == ErrorKind::CasConflict => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Removes the records of moved packs that no live commit can need. The
+    /// commits are read after the records: a commit names a deleted pack only
+    /// when the one before it did.
+    fn clean_moved(&mut self) -> Result<()> {
+        let mut moved: BTreeMap<PackName, Vec<PackName>> = BTreeMap::new();
+        let mut keys = Vec::new();
+        self.store.keys(Space::Moved, "", &mut |key, _| {
+            keys.push(key);
+            Ok(())
+        })?;
+        for key in keys {
+            let name = decode(&key).and_then(|t| PackName::parse(&t));
+            let name = name.ok_or_else(|| corrupt("the key of a moved pack"))?;
+            if let Some(to) = self.store.moved(name)? {
+                moved.insert(name, to);
+            }
+            self.beat()?;
+        }
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let mut there = HashSet::new();
+        self.store.packs.each(&mut |l| {
+            there.insert(l.name);
+            Ok(())
+        })?;
+        let mut need: BTreeSet<PackName> = BTreeSet::new();
+        let mut todo: Vec<PackName> = Vec::new();
+        let mut seeds = self.seeds()?;
+        self.roots(None, &mut seeds, &mut |p| {
+            if moved.contains_key(p) {
+                todo.push(*p);
+            }
+        })?;
+        while let Some(p) = todo.pop() {
+            if need.insert(p) {
+                todo.extend(moved[&p].iter().filter(|t| moved.contains_key(t)));
+            }
+        }
+        for name in moved.into_keys() {
+            // A pack that is still there was not doomed.
+            if !need.contains(&name) && !there.contains(&name) {
+                let key = encode(&name.to_string());
+                let values = &self.store.values;
+                self.store.again(|| values.remove(Space::Moved, &key))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads nodes for the walk.
+struct Nodes<'a> {
+    store: &'a Store,
+    packs: Vec<PackName>,
+    index: &'a Index,
+    /// The packs that came after step 3.
+    late: Option<(Vec<PackName>, Index)>,
+}
+
+impl Nodes<'_> {
+    /// `beat` shows that the collector lives.
+    fn get(&mut self, id: &ObjectId, beat: &mut dyn FnMut() -> Result<()>) -> Result<Vec<u8>> {
+        let one = |packs: &[PackName], index: &Index| -> Result<Option<Vec<u8>>> {
+            let Some(l) = index.find(id)? else {
+                return Ok(None);
+            };
+            let name = packs[l.pack as usize];
+            let stored = read_stored(self.store, name, id, &l)?;
+            Ok(stored.and_then(|s| check(id, &l, &s)))
+        };
+        if let Some(d) = one(&self.packs, self.index)? {
+            return Ok(d);
+        }
+        if let Some((packs, index)) = &self.late {
+            if let Some(d) = one(packs, index)? {
+                return Ok(d);
+            }
+            // One new list in a walk is enough: packs of commits that came
+            // after it are in the next round.
+            return Err(unreadable(id));
+        }
+        // A commit that came after the list, or one wrong copy.
+        let scratch = Arc::new(TempScratch::new(&self.store.scratch));
+        let mut index = Index::new(scratch, self.store.t.index_in_ram);
+        let mut names = Vec::new();
+        self.store.packs.each(&mut |l| {
+            names.push(l.name);
+            Ok(())
+        })?;
+        let mut packs = Vec::new();
+        let mut found = None;
+        self.store.tables(&names, &mut |name, table| {
+            for (i, l) in table.unwrap_or_default() {
+                let pack = packs.len() as u64;
+                index.add(i, Loc { pack, ..l })?;
+                if i == *id && found.is_none() {
+                    let stored = read_stored(self.store, name, id, &l)?;
+                    found = stored.and_then(|s| check(id, &l, &s));
+                }
+            }
+            packs.push(name);
+            beat()
+        })?;
+        self.late = Some((packs, index));
+        found.ok_or_else(|| unreadable(id))
+    }
+}
+
+/// The id of the clock of this collector: the times of tombstones are of that
+/// clock. Each clock counts from its own start, so each clock gets its own id.
+fn process_id(store: &Store) -> Result<u128> {
+    type Ids = std::sync::Mutex<Vec<(std::sync::Weak<dyn crate::store::Clock>, u128)>>;
+    static IDS: Ids = std::sync::Mutex::new(Vec::new());
+    let same = |w: &std::sync::Weak<dyn crate::store::Clock>| {
+        std::ptr::addr_eq(w.as_ptr(), Arc::as_ptr(&store.clock))
+    };
+    let known = |ids: &mut Vec<(std::sync::Weak<dyn crate::store::Clock>, u128)>| {
+        // A dropped clock frees its place, and a new clock there is new.
+        ids.retain(|(w, _)| w.strong_count() > 0);
+        ids.iter().find(|(w, _)| same(w)).map(|(_, id)| *id)
+    };
+    if let Some(id) = known(&mut IDS.lock().unwrap()) {
+        return Ok(id);
+    }
+    // Not under the lock: a random number can wait for other threads.
+    let id = store.random()?;
+    let mut ids = IDS.lock().unwrap();
+    match known(&mut ids) {
+        Some(id) => Ok(id),
+        None => {
+            ids.push((Arc::downgrade(&store.clock), id));
+            Ok(id)
+        }
+    }
+}
+
+/// With an unknown part of the live set nothing can be deleted: the next round
+/// tries again.
+fn unreadable(id: &ObjectId) -> Error {
+    corrupt(format_args!(
+        "object {} of a live tag or branch cannot be read; nothing is deleted until \
+         it reads again or its name is deleted",
+        id.to_hex()
+    ))
+}
+
+/// The stored bytes of an object, when they are right.
+fn read_stored(store: &Store, pack: PackName, id: &ObjectId, l: &Loc) -> Result<Option<Vec<u8>>> {
+    let mut buf = vec![0; l.stored as usize];
+    for _ in 0..3 {
+        match store.again(|| store.packs.read(pack, u64::from(l.off), &mut buf)) {
+            Ok(n) if n == buf.len() && check(id, l, &buf).is_some() => return Ok(Some(buf)),
+            Err(e) if !matches!(e.kind, ErrorKind::Corrupt | ErrorKind::NotFound) => {
+                return Err(e.into());
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+fn node(id: &ObjectId, kind: u8) -> [u8; NODE] {
+    let mut rec = [0; NODE];
+    rec[..ID].copy_from_slice(&id.0);
+    rec[ID] = kind;
+    rec
+}
+
+fn place(id: &ObjectId, good: u8, pack: usize, stored: u32) -> [u8; PLACE] {
+    let mut rec = [0; PLACE];
+    rec[..ID].copy_from_slice(&id.0);
+    rec[ID] = good;
+    rec[ID + 1..ID + 5].copy_from_slice(&(pack as u32).to_be_bytes());
+    rec[ID + 5..].copy_from_slice(&stored.to_le_bytes());
+    rec
+}
+
+type Cursor<const N: usize> = (RecReader<N>, Option<[u8; N]>);
+
+/// The record is in one of the files. The records of the calls go up.
+fn has<const N: usize>(files: &mut [Cursor<N>], rec: &[u8; N]) -> Result<bool> {
+    let mut found = false;
+    for (r, now) in files {
+        while now.is_some_and(|n| n < *rec) {
+            *now = r.next_rec()?;
+        }
+        found |= *now == Some(*rec);
+    }
+    Ok(found)
+}
+
+/// Takes a live id and its places.
+type OnPlaces<'a> = dyn FnMut(&[u8; ID], &[(u8, usize, u32)]) -> Result<()> + 'a;
+
+/// Gives each live id, one time, with its places: how good, the pack and the
+/// stored bytes, the best one first.
+fn join(places: &SortedFile<PLACE>, live: &Live, f: &mut OnPlaces<'_>) -> Result<()> {
+    let mut sets: Vec<Cursor<ID>> = Vec::new();
+    for s in &live.ids {
+        let mut r = s.reader()?;
+        let first = r.next_rec()?;
+        sets.push((r, first));
+    }
+    let mut r = places.reader()?;
+    let mut now = r.next_rec()?;
+    let mut at = Vec::new();
+    while let Some(id) = sets.iter().filter_map(|s| s.1).min() {
+        for (r, n) in &mut sets {
+            if *n == Some(id) {
+                *n = r.next_rec()?;
+            }
+        }
+        at.clear();
+        while let Some(rec) = now
+            && rec[..ID] <= id[..]
+        {
+            if rec[..ID] == id[..] {
+                let n = u32::from_be_bytes(rec[ID + 1..ID + 5].try_into().expect("4 bytes"));
+                at.push((rec[ID], n as usize, u32_at(&rec, ID + 5)));
+            }
+            now = r.next_rec()?;
+        }
+        f(&id, &at)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conformance::model::{options, store};
+    use crate::conformance::sim::{Fate, Sim};
+    use crate::conformance::{TestRefs, blob};
+    use crate::pack::object_id;
+
+    /// Finding 5. Holds of commits that are gone: the collector lists the
+    /// packs one time in a walk, not one time for each of them.
+    #[test]
+    fn misses_list_the_packs_one_time() {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        let s = store(&sim.outside());
+        let w = Writer::open(&s).unwrap();
+        for n in 0..5 {
+            w.put(&blob(n)).unwrap();
+        }
+        w.flush().unwrap();
+        w.close().unwrap();
+        let gone = |n: u64| Commit {
+            mark: u128::from(n),
+            number: 1,
+            root: object_id(&blob(100 + n)),
+            kind: 1,
+            note: Vec::new(),
+            cover: None,
+            packs: Vec::new(),
+        };
+        let lease = Lease {
+            id: WriterId(77),
+            reader: true,
+            holds: (0..20).map(gone).collect(),
+            ..Lease::default()
+        };
+        let key = lease.id.to_string();
+        swap_sure(&*s.values, Space::Lease, &key, None, &lease.to_bytes()).unwrap();
+        let lists = || sim.trace().iter().filter(|l| l.contains(" each ")).count();
+        let before = lists();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        sim.run(vec![
+            Box::new(|h| {
+                let s = store(&h);
+                collect(&s, &TestRefs, &options()).unwrap();
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+            // The owner of the lease renews it.
+            Box::new(|h| {
+                let s = store(&h);
+                let mut lease = lease.clone();
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    s.clock.sleep(Duration::from_secs(1));
+                    let (_, v) = s.get(Space::Lease, &key).unwrap().unwrap();
+                    lease.seq += 1;
+                    let new = lease.to_bytes();
+                    swap_sure(&*s.values, Space::Lease, &key, Some(&v), &new).unwrap();
+                }
+            }),
+        ]);
+        // Each list is one call for each pack, and there are a few lists.
+        let packs = sim.pack_names().len().max(1);
+        let calls = lists() - before;
+        assert!(
+            calls <= 6 * (packs + 1),
+            "{calls} calls of a list of {packs} packs"
+        );
+    }
+}

@@ -3,8 +3,8 @@
 //! The tests use pack numbers of their own, so one store can run all of them.
 
 use crate::{
-    open_writer, ErrorKind, Journal, Lsn, PackId, Packs, PartWriter, Result, RetireList, RootKey,
-    Roots, Scratch, Version,
+    encode, ErrorKind, Journal, Lsn, PackId, PackName, Packs, Result, RetireList, RootKey, Roots,
+    Scratch, SharedPacks, Space, Values, Version, WriterId,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -31,7 +31,7 @@ pub fn store(handle: &dyn Fn() -> Handle, local: &Path, page: u64) {
     one_winner_takes_parts(handle);
     root_values(&*roots);
     root_race(handle);
-    abandoned_parts(handle, local, page);
+    crate::open_writer(packs.clone(), roots.clone(), local).unwrap();
     retire_then_purge(&*packs, &*roots);
 }
 
@@ -314,36 +314,6 @@ pub fn root_create_race(handle: &dyn Fn() -> Handle) {
     assert_eq!(now, (vec![winner as u8], v));
 }
 
-/// The open of a writer drops the parts of older epochs, over more than one
-/// page, and no parts of its own epoch or of a newer one.
-fn abandoned_parts(handle: &dyn Fn() -> Handle, local: &Path, page: u64) {
-    let (p, r) = handle();
-    let start = |epoch, n| {
-        let mut w = p.begin(id(epoch, n, 0)).unwrap();
-        p.part(&mut w, b"left").unwrap();
-        w
-    };
-    let mut old: Vec<PartWriter> = (0..2 * page + 1).map(|n| start(10, n)).collect();
-    let mut empty = p.begin(id(10, 99, 0)).unwrap();
-    // Two uploads of one pack, over the end of a page.
-    old.push(start(10, page - 1));
-    let mut own = start(11, 1);
-    let newer = start(12, 1);
-    open_writer(p.clone(), r, local, 11).unwrap();
-    for w in &old {
-        fails(p.finish(w), ErrorKind::NotFound);
-    }
-    fails(p.part(&mut empty, b"late"), ErrorKind::NotFound);
-    // The last part was short, so a longer pack would need a longer first one.
-    if p.limits().min_part == 1 {
-        p.part(&mut own, b"more").unwrap();
-    }
-    p.finish(&own).unwrap();
-    p.finish(&newer).unwrap();
-    assert_eq!(of_epoch(&*p, 10), []);
-    p.remove(&[own.id, newer.id]).unwrap();
-}
-
 fn retire_then_purge(p: &dyn Packs, r: &dyn Roots) {
     let (a, b) = (id(20, 1, 1), id(20, 2, 1));
     p.write(a, b"a").unwrap();
@@ -389,6 +359,185 @@ pub fn stream(p: &dyn Packs, total: u64, part: usize, mut each: impl FnMut()) {
         each();
     }
     p.remove(&[a]).unwrap();
+}
+
+/// A handle of a shared store.
+pub type Shared = (Arc<dyn SharedPacks>, Arc<dyn Values>);
+
+/// All tests of a shared store, which must be empty. `handle` gives a new
+/// handle of one and the same store.
+/// `conditional_delete`: the backend can remove a value of one version.
+pub fn shared(handle: &(dyn Fn() -> Shared + Sync), conditional_delete: bool) {
+    let (p, v) = handle();
+    shared_packs(&*p);
+    values(&*v, conditional_delete);
+    value_race(handle);
+}
+
+fn shared_packs(p: &dyn SharedPacks) {
+    let name = |w: u128, num, len: usize| PackName {
+        writer: WriterId(w),
+        num,
+        len: len as u64,
+    };
+    let all = || {
+        let mut out = Vec::new();
+        p.each(&mut |l| {
+            assert!(l.sure && l.len == l.name.len);
+            out.push(l.name);
+            Ok(())
+        })
+        .unwrap();
+        out.sort();
+        out
+    };
+    let data = pattern(41, 0, 10_000);
+    let a = name(1, 1, data.len());
+    fails(p.read(a, 0, &mut [0; 4]), ErrorKind::NotFound);
+    p.write(a, &data).unwrap();
+    let mut b = vec![0; 20_000];
+    assert_eq!(p.read(a, 0, &mut b).unwrap(), data.len());
+    assert_eq!(b[..data.len()], data);
+    assert_eq!(p.read(a, 9_990, &mut b).unwrap(), 10);
+    assert_eq!(b[..10], data[9_990..]);
+    assert_eq!(p.read(a, 10_000, &mut b).unwrap(), 0);
+    fails(p.write(name(1, 2, 5), b"four"), ErrorKind::Unsupported);
+    fails(p.write(name(1, 2, 0), b""), ErrorKind::Unsupported);
+    // More than a page, of more than one writer.
+    let mut names: Vec<PackName> = (2..9).map(|n| name(1 + n as u128 % 2, n, 1)).collect();
+    for n in &names {
+        p.write(*n, b"x").unwrap();
+    }
+    names.push(a);
+    names.sort();
+    assert_eq!(all(), names);
+    names.push(name(9, 9, 9));
+    p.remove(&names).unwrap();
+    p.remove(&names).unwrap();
+    p.remove(&[]).unwrap();
+    assert_eq!(all(), []);
+    fails(p.read(a, 0, &mut [0; 4]), ErrorKind::NotFound);
+}
+
+fn values(v: &dyn Values, conditional_delete: bool) {
+    for space in [
+        Space::Name,
+        Space::Lease,
+        Space::Gc,
+        Space::Branch,
+        Space::Moved,
+    ] {
+        assert_eq!(v.get(space, "a").unwrap(), None);
+        let wrong = Version(b"\"wrong\"".to_vec());
+        fails(
+            v.swap(space, "a", Some(&wrong), b"x"),
+            ErrorKind::CasConflict,
+        );
+        let v1 = v.swap(space, "a", None, b"one").unwrap();
+        assert_eq!(
+            v.get(space, "a").unwrap(),
+            Some((b"one".to_vec(), v1.clone()))
+        );
+        fails(v.swap(space, "a", None, b"x"), ErrorKind::CasConflict);
+        // The same bytes again are another version.
+        let v2 = v.swap(space, "a", Some(&v1), b"one").unwrap();
+        assert_ne!(v1, v2);
+        fails(v.swap(space, "a", Some(&v1), b"x"), ErrorKind::CasConflict);
+        v.swap(space, "a", Some(&v2), b"").unwrap();
+        assert_eq!(v.get(space, "a").unwrap().unwrap().0, b"");
+        // A removal of an old version changes nothing.
+        let now = v.get(space, "a").unwrap().unwrap().1;
+        fails(v.remove_if(space, "a", &v1), ErrorKind::CasConflict);
+        assert!(v.get(space, "a").unwrap().is_some());
+        if !conditional_delete {
+            // It says so, and it changes nothing.
+            fails(v.remove_if(space, "a", &now), ErrorKind::Unsupported);
+            assert!(v.get(space, "a").unwrap().is_some());
+            v.remove(space, "a").unwrap();
+        } else {
+            v.remove_if(space, "a", &now).unwrap();
+        }
+        assert_eq!(v.get(space, "a").unwrap(), None);
+        v.remove_if(space, "a", &now).unwrap();
+        v.swap(space, "a", None, b"again").unwrap();
+        v.remove(space, "a").unwrap();
+        v.remove(space, "a").unwrap();
+        assert_eq!(v.get(space, "a").unwrap(), None);
+        fails(v.swap(space, "a", Some(&v2), b"x"), ErrorKind::CasConflict);
+        let long = vec![0; crate::MAX_ROOT + 1];
+        fails(v.swap(space, "a", None, &long), ErrorKind::Unsupported);
+        for bad in ["", "A", "a/b", ".."] {
+            fails(v.get(space, bad), ErrorKind::Unsupported);
+            fails(v.swap(space, bad, None, b""), ErrorKind::Unsupported);
+            fails(v.remove(space, bad), ErrorKind::Unsupported);
+        }
+        // Pages and prefixes.
+        let mut keys: Vec<String> = ["a/1", "a/2", "a", "b", "A", "a.x", "\u{fc}"]
+            .map(encode)
+            .into();
+        keys.sort();
+        for (n, k) in keys.iter().enumerate() {
+            v.swap(space, k, None, &vec![7; n]).unwrap();
+        }
+        let want: Vec<(String, u64)> = keys.iter().cloned().zip(0..).collect();
+        for limit in [1, 2, 3, 7, 100] {
+            let mut got: Vec<(String, u64)> = Vec::new();
+            loop {
+                let after = got.last().map(|l| l.0.clone());
+                let page = v.list(space, "", after.as_deref(), limit).unwrap();
+                assert!(page.len() <= limit);
+                let end = page.len() < limit;
+                got.extend(page);
+                if end {
+                    break;
+                }
+            }
+            assert_eq!(got, want, "{limit}");
+        }
+        let some = v.list(space, &encode("a/"), None, 9).unwrap();
+        assert_eq!(
+            some.iter().map(|k| &k.0).collect::<Vec<_>>(),
+            ["a%2f1", "a%2f2"]
+        );
+        for k in &keys {
+            v.remove(space, k).unwrap();
+        }
+        assert!(v.list(space, "", None, 9).unwrap().is_empty());
+    }
+}
+
+/// Each create and each swap has one winner.
+fn value_race(handle: &(dyn Fn() -> Shared + Sync)) {
+    let (_, v) = handle();
+    for round in 0..ROUNDS {
+        let key = format!("race{round}");
+        let mut version = None;
+        for _ in 0..2 {
+            let start = Barrier::new(THREADS);
+            let wins: Vec<Result<Version>> = std::thread::scope(|s| {
+                let run = |i: usize| {
+                    let (start, key, version) = (&start, &key, &version);
+                    s.spawn(move || {
+                        let (_, v) = handle();
+                        start.wait();
+                        v.swap(
+                            Space::Name,
+                            key,
+                            Option::<Version>::as_ref(version),
+                            &[i as u8],
+                        )
+                    })
+                };
+                let threads: Vec<_> = (0..THREADS).map(run).collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            let (winner, now) = one_winner(wins, ErrorKind::CasConflict);
+            let got = v.get(Space::Name, &key).unwrap();
+            assert_eq!(got, Some((vec![winner as u8], now.clone())));
+            version = Some(now);
+        }
+        v.remove(Space::Name, &key).unwrap();
+    }
 }
 
 /// All tests of a journal, which must be empty.
