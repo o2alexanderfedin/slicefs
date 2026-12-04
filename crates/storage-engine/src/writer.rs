@@ -50,7 +50,9 @@ struct State {
     excluded: HashMap<PackName, u64>,
     /// Counts the lists of packs.
     lists: u64,
-    /// The last state of the collector that this writer saw.
+    /// The last state of the collector that this writer saw: its counter and
+    /// its round.
+    gc_seq: u64,
     round: u64,
     condemned: HashSet<PackName>,
     generation: u64,
@@ -142,6 +144,11 @@ impl State {
 
     /// Notes what the collector says.
     fn see(&mut self, gc: &Gc) {
+        // A renewal that read before another one must not go back.
+        if gc.seq < self.gc_seq {
+            return;
+        }
+        self.gc_seq = gc.seq;
         let now = self.lists;
         for p in gc.condemned.iter().chain(&gc.doomed) {
             self.excluded.insert(*p, now);
@@ -298,6 +305,7 @@ impl Writer {
                 packs: Vec::new(),
                 excluded: HashMap::new(),
                 lists: 0,
+                gc_seq: 0,
                 round: 0,
                 condemned: HashSet::new(),
                 generation: 1,
@@ -934,5 +942,118 @@ pub(crate) fn finish_tag(store: &Store, lease: &Lease) -> Result<()> {
         // Another writer made it first: then this one publishes nothing.
         Err(Error::NameTaken) => Ok(()),
         r => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::GC_KEY;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use storage::{SharedDir, SharedPacks, Values};
+
+    /// Values where the first read of the state of the collector waits for a
+    /// word after it has read.
+    struct Slow {
+        inner: Arc<SharedDir>,
+        hold: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    }
+
+    impl Values for Slow {
+        fn get(&self, space: Space, key: &str) -> storage::Result<Option<(Vec<u8>, Version)>> {
+            let got = Values::get(&*self.inner, space, key);
+            if space == Space::Gc {
+                let wait = self.hold.lock().unwrap().take();
+                if let Some((read, go)) = wait {
+                    read.send(()).unwrap();
+                    go.recv().unwrap();
+                }
+            }
+            got
+        }
+        fn swap(
+            &self,
+            space: Space,
+            key: &str,
+            expected: Option<&Version>,
+            new: &[u8],
+        ) -> storage::Result<Version> {
+            Values::swap(&*self.inner, space, key, expected, new)
+        }
+        fn remove(&self, space: Space, key: &str) -> storage::Result<()> {
+            Values::remove(&*self.inner, space, key)
+        }
+        fn list(
+            &self,
+            space: Space,
+            prefix: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> storage::Result<Vec<(String, u64)>> {
+            Values::list(&*self.inner, space, prefix, after, limit)
+        }
+    }
+
+    fn set_gc(s: &Store, gc: &Gc) {
+        let old = s.get(Space::Gc, GC_KEY).unwrap().map(|(_, v)| v);
+        let values = &*s.values;
+        swap_sure(values, Space::Gc, GC_KEY, old.as_ref(), &gc.to_bytes()).unwrap();
+    }
+
+    /// Finding 3. A renewal that read an older state of the collector, and
+    /// takes the lock after a newer renewal, moves the writer back. A pack that
+    /// the newer round condemned and that the writer needs is not saved any more.
+    #[test]
+    fn a_slow_renewal_does_not_go_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Arc::new(SharedDir::open(dir.path()).unwrap());
+        let slow = Arc::new(Slow {
+            inner: d.clone(),
+            hold: Mutex::default(),
+        });
+        let s = Store::new(d.clone(), slow.clone(), dir.path().join("scratch"));
+        // Two dead packs.
+        for data in [b"p", b"q"] {
+            let w = Writer::open(&s).unwrap();
+            w.put(data).unwrap();
+            w.flush().unwrap();
+            w.close().unwrap();
+        }
+        let packs: Vec<PackName> = {
+            let mut all = Vec::new();
+            SharedPacks::each(&*d, &mut |l| {
+                all.push(l.name);
+                Ok(())
+            })
+            .unwrap();
+            all
+        };
+        let w = Writer::open(&s).unwrap();
+        w.put(b"p").unwrap();
+        w.put(b"q").unwrap();
+        let state = |seq, round, p: PackName| Gc {
+            owner: 1,
+            seq,
+            round,
+            condemned: vec![p],
+            doomed: Vec::new(),
+        };
+        set_gc(&s, &state(5, 1, packs[0]));
+        let (read, wait) = channel();
+        let (go, gone) = channel();
+        *slow.hold.lock().unwrap() = Some((read, gone));
+        std::thread::scope(|sc| {
+            let old = sc.spawn(|| w.renew());
+            wait.recv().unwrap();
+            // Round 2 condemns the other pack, and the writer says so.
+            set_gc(&s, &state(6, 2, packs[1]));
+            w.renew().unwrap();
+            go.send(()).unwrap();
+            old.join().unwrap().unwrap();
+        });
+        let (v, _) = s.get(Space::Lease, &w.id().to_string()).unwrap().unwrap();
+        let lease = Lease::from_bytes(&v).unwrap().unwrap();
+        assert_eq!(lease.saw, 2);
+        assert!(lease.saved.contains(&packs[1]), "{:?}", lease.saved);
     }
 }
