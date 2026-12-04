@@ -487,3 +487,35 @@ fn a_zstd_level_that_zstd_does_not_know_is_refused_at_open() {
     let e = EngineStore::open_dir(tmp.path(), opts).err().expect("an error");
     assert!(matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::InvalidInput), "{e}");
 }
+
+#[test]
+fn a_failed_flush_in_close_keeps_the_objects_for_the_next_close() {
+    let tmp = TempDir::new().unwrap();
+    let m = Arc::new(MemShared::new());
+    let store = Store::new(m.clone(), m.clone(), tmp.path().join("scratch"));
+    let s = EngineStore::new(store.clone(), FrontOptions::default()).unwrap();
+    let id = s.put(&random(3000, 8)).unwrap();
+    m.fail_writes(true);
+    let e = s.close().unwrap_err();
+    assert!(matches!(e, Error::Io(_)), "{e}");
+    assert!(m.fired(Switch::FailWrites) > 0);
+    // The writer is still there: the object is readable and the next close works.
+    assert_eq!(s.read(&id).unwrap(), random(3000, 8));
+    m.fail_writes(false);
+    s.close().unwrap();
+    let r = EngineStore::new(store, FrontOptions::default()).unwrap();
+    assert_eq!(r.read(&id).unwrap(), random(3000, 8));
+}
+
+#[test]
+fn the_same_zstd_level_keeps_the_writer_and_a_new_level_makes_a_new_one() {
+    let (s, m, _tmp) = mem_front(|_| {});
+    let first = leases_of(&m);
+    assert_eq!(first.len(), 1);
+    s.set_zstd_level(1);
+    assert_eq!(leases_of(&m), first, "the level is the same: the same writer");
+    s.set_zstd_level(2);
+    let now = leases_of(&m);
+    assert_eq!(now.len(), 1, "the old lease is given back");
+    assert_ne!(now, first, "a new level is a new writer");
+}

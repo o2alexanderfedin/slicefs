@@ -29,7 +29,7 @@ use crate::{hasher_by_tag, ChunkProfile, Error, ObjectHasher, ObjectId, Result, 
 use object_core::extsort;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use storage::mem_shared::MemShared;
 use storage::{ErrorKind, SharedDir};
@@ -71,6 +71,8 @@ pub struct EngineStore {
     store: Store,
     /// The lease is lost: each write is an error.
     failed: AtomicBool,
+    /// The zstd level of the writer.
+    level: AtomicI32,
     /// The zero chunk, made at the first call.
     zero: OnceLock<(Vec<ObjectId>, Vec<u8>)>,
     /// A directory that this front made, and removes at the end.
@@ -154,7 +156,8 @@ impl EngineStore {
     }
 
     fn made(engine: Engine, store: Store, owned_scratch: Option<PathBuf>) -> Self {
-        EngineStore { engine, store, failed: AtomicBool::new(false), zero: OnceLock::new(), owned_scratch }
+        let level = AtomicI32::new(store.t.zstd_level);
+        EngineStore { engine, store, failed: AtomicBool::new(false), level, zero: OnceLock::new(), owned_scratch }
     }
 
     /// The lease was lost: the front writes no more.
@@ -262,12 +265,19 @@ impl EngineStore {
         let Engine::Write(slot) = &self.engine else {
             return Ok(());
         };
+        // The flush runs with the writer still in its slot: when it fails, the
+        // buffered objects stay, and a later call can make them durable.
+        {
+            let held = unlock(slot.read());
+            match held.as_ref() {
+                None => return Ok(()),
+                Some(w) if !self.is_failed() => w.flush().map_err(|e| self.fail(e))?,
+                Some(_) => {}
+            }
+        }
         let Some(w) = unlock(slot.write()).take() else {
             return Ok(());
         };
-        if !self.is_failed() {
-            w.flush().map_err(|e| self.fail(e))?;
-        }
         w.close().map_err(|e| self.fail(e))
     }
 
@@ -293,8 +303,8 @@ impl EngineStore {
     /// Sets the zstd level of the objects that are put after this call. The
     /// engine reads the level of its tuning only, so the front makes the
     /// objects durable, gets a new writer with the new level, and gives the
-    /// old one back. A level that zstd does not know, or an error, keeps the
-    /// old writer.
+    /// old one back. The same level as now does nothing. A level that zstd does
+    /// not know, or an error, keeps the old writer.
     pub fn set_zstd_level(&self, level: i32) {
         let Engine::Write(slot) = &self.engine else {
             return;
@@ -307,11 +317,15 @@ impl EngineStore {
         let Some(old) = held.as_ref() else {
             return;
         };
+        if self.level.load(Ordering::SeqCst) == level {
+            return;
+        }
         let mut store = self.store.clone();
         store.t.zstd_level = level;
         let next = old.flush().and_then(|()| Writer::open(&store));
         match next {
             Ok(new) => {
+                self.level.store(level, Ordering::SeqCst);
                 if let Some(old) = held.replace(new) {
                     if let Err(e) = old.close() {
                         tracing::warn!(error = %e, "the old writer did not close");
