@@ -1099,6 +1099,25 @@ impl Writer {
         self.make_tag(&key, commit, Some(cut))
     }
 
+    /// Makes a tag for the commit that a held reader has, with its packs. It
+    /// refuses as [`Writer::open_branch_from`] does. A tag is made one time.
+    /// Nothing that this writer put is covered.
+    pub fn publish_from(
+        &self,
+        tag: &str,
+        from: &Reader,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+    ) -> Result<Commit> {
+        let key = key_of(tag)?;
+        if let Some(done) = self.settle(&key, root, kind, note)? {
+            return Ok(done);
+        }
+        let commit = Self::adopted(&self.store, from, root, kind, note)?;
+        self.make_tag(&key, commit, None)
+    }
+
     /// Finishes an earlier tag with an unknown result. Gives its commit when it
     /// is the one of this call.
     fn settle(&self, key: &str, root: ObjectId, kind: u8, note: &[u8]) -> Result<Option<Commit>> {
