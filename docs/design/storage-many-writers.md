@@ -11,6 +11,35 @@ Two kinds of entries point to content:
 - A **tag** is made one time and never changes. A deleted tag is never free again.
 - A **branch** changes with each commit. It has one writer at a time.
 
+## The one rule of coordination
+
+Each object (chunk, file, directory, root, commit) is named by its hash. A tag or
+a branch is only a pointer to a hash. So:
+
+- **Content needs no coordination.** To write, to find or to read an object takes
+  no lock, no lease, no compare and swap, and no wait for another writer. Two
+  writers that store the same object only waste space; the collector drops the
+  copy later. A reader checks the BLAKE3 hash of each object that it gets.
+- Coordination is only for what a hash cannot say:
+  1. **Move a branch**: one compare and swap of its record.
+  2. **Make a tag**: one create-once.
+  3. **Delete**: the collector must not delete an object that somebody is about
+     to point to. Leases, condemn and rescue, and the check before a publish exist
+     only for this.
+
+| Operation | Requests that coordinate | Why |
+|---|---|---|
+| put an object | none | the pack has a name of this writer only (a create-once that never meets another writer: it only tells a lost answer from no answer) |
+| find a copy (dedup) | none | the tables of the packs, read at the open |
+| read an object | none | the hash is checked |
+| open a writer | 1 create of its lease, 1 read of `gc/state` | 3 |
+| renew (each 30 s) | 1 read of `gc/state`, 1 swap of the lease | 3 |
+| commit to a branch | 1 swap of the branch record; 1 read for each pack that the collector moved | 1, and the check before publish (3) |
+| publish a tag | 2 swaps of the lease, 1 create-once of the tag | 2, and 3: the collector sees the tag while it is not there yet |
+| open a branch | 1 swap of its record | 1 |
+| read a tag or a head | 1 read of its pointer; with a hold also 1 create of a lease, 1 second read, and 1 swap each 30 s | 3: a long read keeps its commit |
+| collect | its own state, the leases, all pointers, and the doomed list | 3 |
+
 ## Words
 
 | Word | Meaning |
