@@ -187,10 +187,11 @@ impl Values for S3Store {
                 Why::Condition if !unsure => {
                     // A server that refuses a condition that holds does not
                     // know conditional deletes.
-                    let now = self.get_value(&key)?.map(|(_, v)| v);
-                    let kind = match now.as_ref() == Some(version) {
-                        true => ErrorKind::Unsupported,
-                        false => ErrorKind::CasConflict,
+                    let kind = match self.get_value(&key)?.map(|(_, v)| v) {
+                        // Some servers say 412 for a key that is not there.
+                        None => return Ok(()),
+                        Some(now) if now == *version => ErrorKind::Unsupported,
+                        Some(_) => ErrorKind::CasConflict,
                     };
                     return Err(StoreError::with(kind, op, e.text));
                 }
