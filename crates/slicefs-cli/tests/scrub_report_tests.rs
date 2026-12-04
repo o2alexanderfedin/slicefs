@@ -80,7 +80,7 @@ fn shared_chunk_damage_lists_both_files_and_exits_1() {
     std::fs::write(src.join("a.bin"), &bytes).unwrap();
     std::fs::write(src.join("b.bin"), &bytes).unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&store, &src).unwrap();
 
     let out = scrub(&store, false);
     let text = String::from_utf8_lossy(&out.stdout);
@@ -175,7 +175,7 @@ fn clean_store_json_exits_0() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.bin"), data(41, 64 << 10)).unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&store, &src).unwrap();
     let out = scrub(&store, true);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(0), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
@@ -250,7 +250,7 @@ fn seeded_with_big(big: &[u8]) -> (TempDir, std::path::PathBuf) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("big.bin"), big).unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&store, &src).unwrap();
     (dir, store)
 }
 

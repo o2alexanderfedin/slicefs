@@ -25,7 +25,7 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&store, &src).unwrap();
     let main = head(&store).owner;
     (dir, store, main)
 }
@@ -164,7 +164,7 @@ fn mounted_comes_from_the_root_flock_only() {
 }
 
 /// ROOT-02, offline scope: `root list` takes no store lock, so it runs
-/// while a mount (or `gc`, `seed`, `rehash`) holds the store.
+/// while a mount (or `gc`, `seed`) holds the store.
 #[test]
 fn list_runs_while_the_store_is_in_use() {
     let (_dir, store, main) = seeded();
@@ -503,7 +503,7 @@ fn mutating_commands_are_refused_while_the_store_is_in_use() {
     let out = create(&store, &["--name", "dev"]);
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("is in use: another command (gc, seed, rehash, root or pin) runs now"), "{err}");
+    assert!(err.contains("is in use: another command (gc, seed, root or pin) runs now"), "{err}");
     assert_eq!(segment_listing(&store), before);
 }
 
@@ -1090,7 +1090,7 @@ fn seeded_with_a_bin() -> (TempDir, PathBuf, Vec<u8>) {
     let bytes = data(7, 300 << 10);
     std::fs::write(src.join("a.bin"), &bytes).unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src, None).unwrap();
+    run_seed(&store, &src).unwrap();
     (dir, store, bytes)
 }
 
@@ -1311,7 +1311,7 @@ fn both_mount_loaders_refuse_a_store_with_refs_and_no_default() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let flag = header::Flag { class: header::Class::RoCompat, name: "test-ro-feature".to_owned(), release: "r-test".to_owned() };
     let errors = [
-        ("load_store", slicefs_cli::mount::load_store(&store, WalConfig::PerOp, None).map(drop).unwrap_err().to_string()),
+        ("load_store", slicefs_cli::mount::load_store(&store, WalConfig::PerOp).map(drop).unwrap_err().to_string()),
         ("load_store_read_only", slicefs_cli::mount::load_store_read_only(&store, &flag).map(drop).unwrap_err().to_string()),
     ];
     for (loader, err) in &errors {
@@ -1428,7 +1428,7 @@ fn log_of_a_new_branch_has_one_commit() {
 }
 
 /// ROOT-07, offline scope: `root log` takes no lock, so it runs while a mount
-/// (or `gc`, `seed`, `rehash`) holds the store.
+/// (or `gc`, `seed`) holds the store.
 #[test]
 fn log_runs_while_the_store_is_in_use() {
     let (_dir, store, _main) = seeded();

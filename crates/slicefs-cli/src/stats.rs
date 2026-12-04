@@ -244,7 +244,7 @@ pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::
 
     let opened = crate::header::check(store_path, crate::header::Want::Read)?;
     let (format, flags, access) = header_fields(&opened);
-    let chunk_profile = crate::content::profile_of(opened.header.as_ref());
+    let chunk_profile = chunk_store::ChunkProfile::DEFAULT;
     let segs_dir = store_path.join("segments");
 
     // Load store from segment replay.
@@ -566,7 +566,7 @@ mod tests {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.txt"), b"hello").unwrap();
         let store = dir.path().join("store");
-        crate::seed::run_seed(&store, &src, None).unwrap();
+        crate::seed::run_seed(&store, &src).unwrap();
         let mut f = std::fs::OpenOptions::new().append(true).open(store.join("FORMAT")).unwrap();
         std::io::Write::write_all(&mut f, lines.as_bytes()).unwrap();
         dir
@@ -603,24 +603,6 @@ mod tests {
 
     #[test]
     fn stats_shows_the_chunk_profile() {
-        use crate::header::{CHUNK_PROFILE_FLAG, CHUNK_PROFILE_RELEASE};
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("a.txt"), b"hello").unwrap();
-        let store = dir.path().join("store");
-        let p = chunk_store::ChunkProfile::new(16384, 65536, 262144).unwrap();
-        crate::seed::run_seed_with(&store, &src, None, Some(p)).unwrap();
-        let stats = store_stats(&store).unwrap();
-        assert_eq!(stats.chunk_profile, p);
-        let text = human_stats(&stats);
-        let flag = format!("Feature flags    : ro_compat {CHUNK_PROFILE_FLAG} (needs SliceFS {CHUNK_PROFILE_RELEASE}; known here)");
-        for line in ["Chunk profile    : 16/64/256 KiB", flag.as_str()] {
-            assert!(text.lines().any(|l| l == line), "no line {line:?} in:\n{text}");
-        }
-        let v = serde_json::to_value(&stats).unwrap();
-        assert_eq!(v["chunk_profile"], serde_json::json!({"min": 16384, "avg": 65536, "max": 262144}));
-
         let dir = seeded_with("");
         let stats = store_stats(&dir.path().join("store")).unwrap();
         let text = human_stats(&stats);

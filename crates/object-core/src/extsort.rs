@@ -1,7 +1,6 @@
 //! External sort of fixed-size records in bounded RAM: the keys of the GC
-//! mark walk (`ChunkStore::gc_sorter`, #207), the exact mark of a full GC
-//! (see `ChunkStore::gc_finish_full`), and the refcount rows of
-//! `slicefs rehash` (sorted by their new keys).
+//! mark walk (`ChunkStore::gc_sorter`, #207) and the exact mark of a full GC
+//! (see `ChunkStore::gc_finish_full`).
 //!
 //! Records go into a buffer of at most `SortCfg::chunk_records`; a full
 //! buffer is sorted, deduplicated and written to a run file. `finish` merges

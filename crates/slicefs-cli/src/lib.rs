@@ -25,7 +25,6 @@ pub mod online_gc;
 pub mod fuset_watch;
 pub mod mount;
 pub(crate) mod mount_target;
-pub mod rehash;
 pub mod roots;
 pub mod scrub;
 pub mod seed;
