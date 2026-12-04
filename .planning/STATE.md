@@ -6,15 +6,15 @@ current_phase: 37
 current_phase_name: Baseline and pre-registration
 status: executing
 stopped_at: Completed 37-06-PLAN.md
-last_updated: "2026-12-03T07:09:10.031Z"
-last_activity: 2026-12-02
+last_updated: "2026-12-04T10:00:47.526Z"
+last_activity: 2026-12-03
 last_activity_desc: Phase 37 execution started
-state_head: 7c7b58482d5a1fda490cc2c80e5261f026f94ee6
+state_head: 4be4ed0059bb1d848b1b0a596ee7218fddff72af
 progress:
-  total_phases: 8
+  total_phases: 7
   completed_phases: 0
-  total_plans: 10
-  completed_plans: 7
+  total_plans: 15
+  completed_plans: 11
   percent: 0
 ---
 
@@ -39,7 +39,7 @@ Open before Phase 39 can close: full S3 suite, 1 GiB and full-size runs. The las
 Owner decision 2026-12-03: design C now (docs/design/adr/0001-storage-design-c.md). This replaces the scored comparison (DEC-01) and the freeze (37-09). The baseline is still needed for QUAL-02.
 Open before Phase 37 can close: the rest of the baseline queue, 37-08, the freeze by the owner (37-09), 37-10.
 
-Progress: [░░░░░░░░░░] 0% (0 of 8 phases)
+Progress: [░░░░░░░░░░] 0% (0 of 7 phases)
 
 
 ## Performance Metrics
@@ -153,7 +153,7 @@ v2.4 (owner decisions at definition, in .planning/REQUIREMENTS.md): one registry
 - [Phase 35]: 35-07: GcChangedDuringVerify text is now 'the GC state changed before the write of the ref to target <hash>' (true for put_ref and put_ref_fresh)
 - [Phase 35]: 35-08: each flock holder unlocks before it closes the handle (header::Flock); a child process that another thread spawns keeps a copy of the handle until its exec ends, and a close alone left the lock to it (the ctl_spool_tests flake)
 - [Phase 35]: 35-08: the GC matrix keeps the 10 s per-command bound; commands take 0.2 to 0.8 s on an idle host
-- v2.5 (owner decisions at definition, in .planning/REQUIREMENTS.md): the write log stays a local journal on each host (D1/D2); the S3 backend is a reference implementation on `aws-sdk-s3` in an optional crate, tested against an S3 emulator (D4); draft score weights bench 35%, crash 20%, NVMe 2.0 fit 20%, backend fit 15%, code impact 10%, frozen in Phase 37 (D7); the lab is `labs/storage-lab/` and winning traits are rewritten in the product (D12); NVMe 2.0 backend code is postponed. Track: 37 baseline and rule, 38 lab and suite, 39 three prototypes, 40 score and ADR, 41 chunk store onto the traits, 42 log, head, FORMAT and lock, 43 S3 backend (after 41, may run beside 42), 44 cleanup and docs.
+- v2.5 (owner decisions at definition, in .planning/REQUIREMENTS.md): the write log stays a local journal on each host (D1/D2); the S3 backend is a reference implementation on `aws-sdk-s3` in an optional crate, tested against an S3 emulator (D4); draft score weights bench 35%, crash 20%, NVMe 2.0 fit 20%, backend fit 15%, code impact 10%, frozen in Phase 37 (D7); the lab is `labs/storage-lab/` and winning traits are rewritten in the product (D12); NVMe 2.0 backend code is postponed. Track: 37 baseline and rule, 38 lab and suite, 39 three prototypes, 40 score and ADR, 41 mount SliceFS on the new store (chunk store, log, head, FORMAT and lock; old 41+42, folded 2026-12-04), 42 S3 backend, 43 cleanup and docs.
 - [Phase 37]: 37-01: tolerance limit is the literal D11 rule (base, or 2 x N when N is larger); the max(base, 2N) variant is an owner item at the freeze
 - [Phase 37]: 37-01: census first_start uses all rows (warm-ups and failed attempts too); compare needs both cache classes complete
 - [Phase 37]: 37-02: test regions are found by brace depth after #[cfg(test)] for any item, not only mod blocks (wal/mod.rs has cfg(test) struct and impl)
@@ -199,6 +199,7 @@ None.
 - v2.3 roadmap: #215 is split into two phases (25 format and layout; 26 maps in the paths, GC, crash replay and the benchmark) instead of three, so the milestone has 6 phases and the benchmark (PMAP-07) is not a single-requirement phase
 - v2.4 roadmap: the research build order had seven steps; `root commit` (ROOT-06 only) is folded into the `ctl/` spool phase, so the milestone has six phases (31-36). MNT-02 (per-root flock) and PIN-02 (expiry) sit in Phase 33, where `root list`, `root delete` and `pin add --ttl` need them; REG-04 (selectors) sits there too; REG-06 (10,000-ref registry measurement) sits in Phase 32 with GC-03
 - v2.5 roadmap: the research suggested 7 phases; the owner added a reference S3 backend, which is its own phase (43) after the traits exist in the product. 8 phases (37-44) is above the standard band of 4-6: the milestone has three decision gates (37 freeze, 39 equal-effort prototypes, 40 ADR) and two high-risk integration steps (41, 42) that fold badly into neighbors. If fewer phases are wanted, the folds are 37+38 and 41+42. INT-04 (log-side fault mock) is mapped to Phase 42, where the log moves. QUAL-01 and QUAL-03 hold at each merge and are mapped to Phase 44.
+- Phase 41 edited: edited fields: title, goal, requirements, success_criteria (mount SliceFS on storage-engine, local and S3 emulators; takes in Phase 42)
 
 ## Deferred Items
 
