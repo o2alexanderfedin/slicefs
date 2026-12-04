@@ -111,7 +111,7 @@ fn mount(store: &Path, mp: &Path, workers: usize) -> Mounted {
             None,
             false,
             slicefs_cli::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS,
-            slicefs_cli::online_gc::DEFAULT_GC_INTERVAL_SECS,
+            0,
             0,
             DirtyConfig::default(),
             Some(workers),

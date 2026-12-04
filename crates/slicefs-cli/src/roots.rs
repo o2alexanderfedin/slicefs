@@ -872,7 +872,6 @@ pub(crate) struct DeletePlan {
 struct Deleted {
     deleted: String,
     last_commit: String,
-    gc: Option<String>,
 }
 
 /// The ref that `root delete` removed: the reply of the mount, too. The
@@ -893,9 +892,8 @@ fn mounted_text(id: &RefId) -> String {
 /// [`run_delete`]). On a mount (`view.mounted`), the mounted ref is refused
 /// first by its ID, so `--force` cannot pass it (CONTEXT [Delete online]).
 /// The rules that read the write log are offline rules: on a mount the log
-/// is live, and the owner is refused before them. `gc` is false on a mount:
-/// the mount never runs the GC of a delete.
-pub(crate) fn decide_delete(view: &View, store: &Path, sel: &str, force: bool, gc: bool) -> Result<DeletePlan, Box<dyn Error>> {
+/// is live, and the owner is refused before them.
+pub(crate) fn decide_delete(view: &View, store: &Path, sel: &str, force: bool) -> Result<DeletePlan, Box<dyn Error>> {
     let entry = view.registry.resolve(sel, |_| true)?.clone();
     let id = entry.id;
     let is_owner = id == view.owner;
@@ -917,9 +915,6 @@ pub(crate) fn decide_delete(view: &View, store: &Path, sel: &str, force: bool, g
             "ref {id} is the branch that the store head belongs to, and the store has a write log that a crash left; mount the store once so the log is replayed, then retry"
         )
         .into());
-    }
-    if gc && !view.log_is_empty {
-        return Err("--gc is refused: the store has a write log that a crash left; mount the store once so the log is replayed, then retry".into());
     }
     // A held lock is a mount. This look writes nothing; `act` takes the lock
     // itself, so a mount that starts now is still refused.
@@ -963,25 +958,8 @@ pub(crate) fn act_delete(
     Ok(DeletedRef { id: id.to_string(), name: plan.entry.props.get("name").cloned(), last_commit: plan.entry.target.to_hex() })
 }
 
-/// The error of a GC after a delete: the ref is gone by now, so the text
-/// names it and its last commit, and the command does not hide what it did.
-fn gc_after_delete_failed(d: &DeletedRef, reason: &str) -> String {
-    format!("deleted {}; last commit {}; but the GC failed: {reason}", d.id, d.last_commit)
-}
-
-/// The `GC:` text of `--gc` on a mounted store from the answer of the GC of
-/// the mount (`online_gc::request_gc`): an outcome that starts with `ok`, or
-/// the failure text with the outcome or the error.
-fn online_gc_line(d: &DeletedRef, answer: Result<String, String>) -> Result<String, Box<dyn Error>> {
-    match answer {
-        Ok(outcome) if outcome.starts_with("ok") => Ok(outcome),
-        Ok(outcome) | Err(outcome) => Err(gc_after_delete_failed(d, &outcome).into()),
-    }
-}
-
 /// ROOT-05: delete the ref that `sel` names and print its last commit. The
-/// command frees no object: the next GC does, or `--gc` runs one after the
-/// delete.
+/// command frees no object: object collection is off for now.
 ///
 /// The order is chosen so that every crash state scans, lists and can be
 /// repaired (research OQ1). Each step is durable before the next one:
@@ -994,59 +972,43 @@ fn online_gc_line(d: &DeletedRef, answer: Result<String, String>) -> Result<Stri
 ///    no default branch is a valid store, a mount of it names the repair);
 /// 4. the removal record (`del_ref`), then the lock file is removed.
 ///
-/// Offline, the owner delete and `--gc` need an empty write log: a commit
-/// installs a new root and deletes every older segment, and a log that a
-/// crash left must be replayed by a mount first. Both are refused before
-/// anything is written. `--gc` runs a GC on the open store.
+/// Offline, the owner delete needs an empty write log: a commit installs a
+/// new root and deletes every older segment, and a log that a crash left
+/// must be replayed by a mount first. It is refused before anything is
+/// written.
 ///
 /// On a mounted store the mount runs the delete (`ctl::Op::Delete`), and
-/// the mounted ref is refused, also with `--force`. With `--gc` the client
-/// then asks the GC thread of the mount for a GC (`online_gc::request_gc`)
-/// and waits for it; the request thread never runs a GC (research F9).
-fn run_delete(store: &Path, sel: &str, force: bool, gc: bool, json: bool) -> Result<(), Box<dyn Error>> {
-    let (deleted, gc_line) = match crate::ctl::mode(store)? {
+/// the mounted ref is refused, also with `--force`.
+fn run_delete(store: &Path, sel: &str, force: bool, json: bool) -> Result<(), Box<dyn Error>> {
+    let deleted = match crate::ctl::mode(store)? {
         crate::ctl::Mode::Offline(lock) => run_locked(
             store,
             &lock,
-            |view| decide_delete(view, store, sel, force, gc),
+            |view| decide_delete(view, store, sel, force),
             |off, plan| {
-                let deleted = act_delete(&off.ctx(store), &plan, |plan| {
+                act_delete(&off.ctx(store), &plan, |plan| {
                     if plan.is_owner {
                         off.detach_owner();
                         MetadataStore::commit(&off.meta).map_err(|e| format!("commit failed: {e}"))?;
                     }
                     Ok(())
-                })?;
-                let gc_line = if gc {
-                    MetadataStore::commit(&off.meta).map_err(|e| format!("commit failed: {e}"))?;
-                    let roots = off.meta.gc_roots().map_err(|e| gc_after_delete_failed(&deleted, &format!("GC refused: {e}")))?;
-                    let cs = Arc::clone(off.io.lock().unwrap().store());
-                    let stats = crate::gc::gc_on_open_store(&cs, &roots, false).map_err(|e| gc_after_delete_failed(&deleted, &e.to_string()))?;
-                    Some(crate::gc::stats_line(&stats))
-                } else {
-                    None
-                };
-                Ok((deleted, gc_line))
+                })
             },
         )?,
         crate::ctl::Mode::Online => {
             let crate::ctl::Reply::Deleted(deleted) = ask(store, crate::ctl::Op::Delete { sel: sel.to_owned(), force })? else {
                 return Err("the mount gave a reply that is not a deleted ref".into());
             };
-            let gc_line = if gc { Some(online_gc_line(&deleted, crate::online_gc::request_gc(store))?) } else { None };
-            (deleted, gc_line)
+            deleted
         }
     };
     if json {
-        let row = Deleted { deleted: deleted.id, last_commit: deleted.last_commit, gc: gc_line };
+        let row = Deleted { deleted: deleted.id, last_commit: deleted.last_commit };
         print_line(format_args!("{}", serde_json::to_string(&row)?))?;
     } else {
         match &deleted.name {
             Some(n) => print_line(format_args!("deleted {} ({}); last commit {}", deleted.id, printable(n), deleted.last_commit))?,
             None => print_line(format_args!("deleted {}; last commit {}", deleted.id, deleted.last_commit))?,
-        }
-        if let Some(line) = gc_line {
-            print_line(format_args!("GC: {line}"))?;
         }
     }
     Ok(())
@@ -1445,7 +1407,7 @@ pub fn run_root(cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
         RootCmd::Set { store, target, key, value } => run_set(&store, &target, &key, value.as_deref(), json),
         RootCmd::Unset { store, target, key } => run_unset(&store, &target, &key, json),
         RootCmd::Clone { store, source, name, kind } => run_clone(&store, &source, name.as_deref(), kind, json),
-        RootCmd::Delete { store, target, force, gc } => run_delete(&store, &target, force, gc, json),
+        RootCmd::Delete { store, target, force } => run_delete(&store, &target, force, json),
         RootCmd::Log { store, target } => run_log(&store, &target, json),
         RootCmd::Commit { store, target, message, snapshot, name } => run_commit(&store, target.as_deref(), message.as_deref(), snapshot, name.as_deref(), json),
         RootCmd::List { store, kind } => {
@@ -1484,7 +1446,7 @@ pub(crate) mod tests {
         assert_eq!(text(run_set(&store, "main", "color", Some("blue"), false)), not("a property change"));
         assert_eq!(text(run_unset(&store, "main", "color", false)), not("a property change"));
         assert_eq!(text(run_clone(&store, "main", None, CloneKind::Branch, false)), not("a new ref"));
-        assert_eq!(text(run_delete(&store, "main", false, false, false)), not("a deleted ref"));
+        assert_eq!(text(run_delete(&store, "main", false, false)), not("a deleted ref"));
         assert_eq!(text(run_commit(&store, None, None, false, None, false)), not("a commit"));
     }
 
@@ -1510,18 +1472,6 @@ pub(crate) mod tests {
         assert_eq!(utc(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(utc(951_782_399), "2000-02-28T23:59:59Z");
         assert_eq!(utc(4_102_444_800), "2100-01-01T00:00:00Z");
-    }
-
-    /// Research F9: the `GC:` text of `--gc` on a mounted store. An outcome
-    /// that starts with `ok` is the text; another outcome, or an error of
-    /// the request, gives the failure text that names the deleted ref.
-    #[test]
-    fn online_gc_line_maps_the_answer_of_the_mount() {
-        let d = DeletedRef { id: "01ab".to_owned(), name: Some("c".to_owned()), last_commit: "ff00".to_owned() };
-        assert_eq!(online_gc_line(&d, Ok("ok: 3 objects".to_owned())).unwrap(), "ok: 3 objects");
-        let failed = |answer| online_gc_line(&d, answer).unwrap_err().to_string();
-        assert_eq!(failed(Ok("GC failed: no space".to_owned())), "deleted 01ab; last commit ff00; but the GC failed: GC failed: no space");
-        assert_eq!(failed(Err("the mount ended before the GC finished".to_owned())), "deleted 01ab; last commit ff00; but the GC failed: the mount ended before the GC finished");
     }
 
     #[test]
@@ -1908,110 +1858,6 @@ pub(crate) mod tests {
         let empty = Registry::new();
         assert!(still_kept(&empty, Some(other), main.id, &other, false));
         assert!(!still_kept(&empty, None, main.id, &other, false));
-    }
-
-    /// Bytes that do not compress and do not repeat (a filler of a pack).
-    fn noise(n: usize, seed: u64) -> Vec<u8> {
-        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        (0..n)
-            .map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                x as u8
-            })
-            .collect()
-    }
-
-    /// The 36-04 crash fault. A commit object is two store objects: a chunk
-    /// with the commit bytes and the manifest node that names it (its key).
-    /// A GC frees the dead objects of a mostly live pack one by one: it
-    /// punches the whole blocks between kept records, and a dead record that
-    /// holds no such block stays. So a GC can free the chunk of an unnamed
-    /// parent and keep its manifest node. That parent is pruned (CMT-03), not
-    /// damaged: `root log` must end the chain there. A named commit is marked
-    /// whole, so it reads.
-    ///
-    /// The layout of the one pack (14-byte header; a record is a 42-byte head,
-    /// the data and a 4-byte CRC): a live value to 4096, a dead filler to 8
-    /// bytes before 8192, the parent's chunk across 8192, its manifest node,
-    /// the child commit (named), a live value. The GC punches [4096, 8192):
-    /// the filler and the parent's chunk go, the parent's node stays.
-    #[test]
-    fn a_parent_that_a_gc_freed_in_part_is_pruned() {
-        use chunk_store::{mem::MemIo, ChunkStore, Options};
-        use metadata::commit::write_commit;
-        use metadata::gc::GcRoots;
-        use metadata::store_io::{put_value, NodeWriter};
-
-        const HEAD: usize = 14;
-        const REC: usize = 42 + 4;
-        const NODE_REC: usize = REC + 9 + 41;
-        const BLOCK: usize = 4096;
-        let tmp = tempfile::tempdir().unwrap();
-        let opts = Options {
-            pack_limit: 64 << 10,
-            zstd_level: 0,
-            index_background_merge: false,
-            index_idle_merge_after: None,
-            gc_tmp_dir: Some(tmp.path().join("gc-tmp")),
-            ..Options::default()
-        };
-        let cs = Arc::new(ChunkStore::open_with(Arc::new(MemIo::new()), opts).unwrap());
-        let live1 = put_value(&cs, &noise(BLOCK - HEAD - REC - NODE_REC, 1)).unwrap();
-        cs.put(&noise(BLOCK - REC - 8, 2)).unwrap();
-        let mut w = NodeWriter::new(Arc::clone(&cs));
-        let parent = write_commit(&mut w, &commit_of(&[], 1));
-        let child = write_commit(&mut w, &commit_of(&[parent], 2));
-        w.result().unwrap();
-        let live2 = put_value(&cs, &noise(2000, 3)).unwrap();
-        let parts = chunk_store::file::file_objects(&cs, to_id(&parent)).unwrap();
-        assert_eq!(parts.len(), 2, "the parent is one node and one chunk: {parts:?}");
-        let parent_chunk = parts[1];
-
-        // The offline GC (`slicefs gc`): the child is the only named commit
-        // (a file root, as `Registry::gc_roots` gives it).
-        let roots = GcRoots { meta_roots: Vec::new(), file_roots: vec![child, live1, live2] };
-        let st = crate::gc::gc_on_open_store(&cs, &roots, false).unwrap();
-        assert_eq!((st.packs_punched, st.packs_compacted, st.packs_deleted), (1, 0, 0), "{st:?}");
-        assert!(cs.contains(&to_id(&parent)), "the parent's manifest node stays");
-        assert!(!cs.contains(&parent_chunk), "the parent's chunk is gone");
-        let mut reader = NodeReader(Arc::clone(&cs));
-        assert_eq!(read_commit(&mut reader, &child).unwrap(), commit_of(&[parent], 2), "the named commit reads whole");
-
-        let id = RefId::new_v7(1_000, [5; 10]);
-        let log = |start: ObjectKey, json: bool, live: &[ObjectKey]| {
-            let mut out = Vec::new();
-            let mut reader = NodeReader(Arc::clone(&cs));
-            let walk = Walk { live: |k: &ObjectKey| live.contains(k), contains: |k: &ObjectKey| cs.contains(&to_id(k)), recheck: |_: &ObjectKey, _| Ok(true) };
-            let r = write_log(&mut out, id, start, walk, |k| read_commit(&mut reader, k), json);
-            (String::from_utf8(out).unwrap(), r.map_err(|e| e.to_string()))
-        };
-        let (text, r) = log(child, false, &[]);
-        assert_eq!(r, Ok(()), "{text}");
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2, "{text}");
-        assert!(lines[0].starts_with(&short_hash(&child)), "{text}");
-        assert_eq!(lines[1], format!("(pruned) {}", short_hash(&parent)));
-        let (text, r) = log(child, true, &[]);
-        assert_eq!(r, Ok(()), "{text}");
-        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["pruned"], parent.to_hex(), "{v}");
-        assert!(v.get("error").is_none(), "{v}");
-
-        // A ref target is not a weak link: a target freed in part is an error.
-        let (text, r) = log(parent, false, &[]);
-        let e = r.expect_err("a target freed in part is an error");
-        assert!(e.contains(&parent.to_hex()) && e.contains("does not read"), "{e}");
-        assert!(text.is_empty(), "{text}");
-
-        // Phase 36 review WR-03: a parent that a ref names (or the head) is
-        // kept whole by every GC, so its lost chunk is damage, not pruned.
-        let (text, r) = log(child, false, &[parent]);
-        let e = r.expect_err("a live parent freed in part is an error");
-        assert!(e.contains(&parent.to_hex()) && e.contains("does not read"), "{e}");
-        assert_eq!(text.lines().count(), 1, "the child is printed, no (pruned): {text}");
-        assert!(!text.contains("(pruned)"), "{text}");
     }
 
     fn io_err(kind: io::ErrorKind) -> SegmentError {

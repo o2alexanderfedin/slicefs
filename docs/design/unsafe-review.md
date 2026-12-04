@@ -168,18 +168,6 @@ next entry is the check for that.
 
 ## metadata
 
-### gc/mod.rs: `sysconf` in `partition_ram`
-
-- **File and item**: `crates/metadata/src/gc/mod.rs`, `partition_ram`, one
-  `unsafe` block with two calls.
-- **What it does**: reads the number of physical memory pages and the page
-  size, for the RAM limit of the mark of a partitioned GC (#207).
-- **Safety argument**: `sysconf` takes one integer name and touches no
-  memory of the caller. An error (`-1`) or an unknown value gives 0, and the
-  limit is then the floor of 64 MiB.
-- **How it is tested**: `gc::tests::the_part_count_comes_from_the_vector_size_and_has_a_cap`
-  in `cargo test` of the CI jobs `linux` and `macos`.
-
 ### store.rs: `getuid` and `getgid` in `DictMetadataStore::new`
 
 - **File and item**: `crates/metadata/src/store.rs`,
@@ -266,16 +254,17 @@ next entry is the check for that.
   mount is gone. It calls `unmount::signal_pid` (below), so this file has no
   `unsafe` block for it (#196).
 
-### gc_pacing.rs: `statvfs` in `fs_space`
+### content.rs: `statvfs` in `fs_space`
 
-- **File and item**: `crates/slicefs-cli/src/gc_pacing.rs`, `fs_space`
-  (two `unsafe` blocks; `free_ratio` and the GC temp space check use it).
+- **File and item**: `crates/slicefs-cli/src/content.rs`, `fs_space`
+  (two `unsafe` blocks; the temp space check of the sorters of the chunk
+  store uses it).
 - **What it does**: reads the free and total blocks of the file system
   under the store.
 - **Safety argument**: All-zero is a valid value of `statvfs`. `c` is a
   `CString`, so it ends with a NUL and lives for the call. `&mut sv` is a
   valid out buffer. An error gives `None` and the struct is not read.
-- **How it is tested**: `gc_pacing::tests::the_free_ratio_of_a_real_path_is_a_ratio_and_an_error_is_plenty`
+- **How it is tested**: `content::tests::fs_space_reads_a_folder_and_not_a_missing_path`
   in the CI jobs `linux` and `macos`.
 
 ### signals.rs: `errno` and `write` in the handler `on_signal`
@@ -383,8 +372,6 @@ The `unsafe` in test code is listed here with one line per file.
   comment of the Miri test.
 - `crates/chunk-store/tests/gc_full_memory_tests.rs`: a counting
   `GlobalAlloc` that passes each call to `System`.
-- `crates/metadata/tests/gc_prolly_memory_tests.rs`: the same counting
-  allocator.
 - `crates/metadata/tests/xattr_memory_tests.rs`: the same counting
   allocator.
 - `crates/metadata/tests/commit_bench.rs`: `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`
@@ -686,17 +673,15 @@ compares these lines with the code.
 - count: benchmarks/prolly-bench/src/main.rs 2
 - count: crates/chunk-store/src/pack_io.rs 12
 - count: crates/chunk-store/tests/gc_full_memory_tests.rs 9
-- count: crates/metadata/src/gc/mod.rs 1
 - count: crates/metadata/src/store.rs 2
 - count: crates/metadata/tests/commit_bench.rs 1
-- count: crates/metadata/tests/gc_prolly_memory_tests.rs 9
 - count: crates/metadata/tests/wal_write_behind_tests.rs 3
 - count: crates/metadata/tests/xattr_memory_tests.rs 9
 - count: crates/slicefs-cli/src/alloc_tune.rs 4
+- count: crates/slicefs-cli/src/content.rs 2
 - count: crates/slicefs-cli/src/ctl.rs 1
 - count: crates/slicefs-cli/src/filesystem.rs 4
 - count: crates/slicefs-cli/src/fuset_watch.rs 1
-- count: crates/slicefs-cli/src/gc_pacing.rs 2
 - count: crates/slicefs-cli/src/signals.rs 16
 - count: crates/slicefs-cli/src/unmount.rs 1
 - count: crates/slicefs-cli/tests/dirty_budget_tests.rs 9

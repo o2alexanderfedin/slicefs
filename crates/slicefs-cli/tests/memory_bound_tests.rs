@@ -205,8 +205,6 @@ fn run_case(kind: BaseKind, size: u64) -> usize {
             fs.commit_cut().unwrap();
             assert_eq!(fs.test_rebase_count(), c, "a commit never rebases");
             relog = fs.test_last_relog_bytes();
-            let (_gc, _boundary) = fs.gc_start().unwrap();
-            fs.content().gc_abort();
         }
     }
     for &off in &reads {

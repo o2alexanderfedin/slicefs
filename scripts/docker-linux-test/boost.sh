@@ -45,8 +45,6 @@ finish() {
       END { for (k in mb) { printf "%s_mb_per_s=%.2f\n", k, mb[k]/d[k]; if (k ~ /^tree/) printf "%s_files_per_s=%.1f\n", k, f[k]/d[k] } }' $R/perf.csv | sort
     [ -n "${LOGICAL_COPY:-}" ] && echo "logical_after_copy_bytes=$LOGICAL_COPY"
     [ -n "${CAS_COPY:-}" ] && echo "cas_after_copy_bytes=$CAS_COPY"
-    [ -n "${LOGICAL_GC:-}" ] && echo "logical_after_gc_bytes=$LOGICAL_GC"
-    [ -n "${CAS_GC:-}" ] && echo "cas_after_gc_bytes=$CAS_GC"
     [ -n "${NF_ALL:-}" ] && { echo "store_files_count=$NF_ALL"; echo "pack_files_count=$NF_PACKS"
       echo "index_files_count=$NF_INDEX"; echo "segment_files_count=$NF_SEGS"; }
     [ "$HWM" -gt 0 ] && echo "daemon_hwm_bytes=$HWM"
@@ -181,21 +179,7 @@ done
 stats
 step "rm-all" $T rm -rf $R/mnt/trees $R/mnt/boost_*.tar
 step "empty-after-rm" 30 bash -c "[ \$(ls -A $R/mnt | grep -v -e '^s.txt\$' | wc -l) -eq 0 ]"
-before=$(objects)
-step "gc-mounted" $T $B gc $R/store && sed 's/^/      /' $R/step.out
-after=$(objects); echo "  CAS bytes: $before -> $after"
-# The file left on the mount is s.txt.
-left=$(find $R/mnt -type f -exec stat -c %s {} + 2>/dev/null | awk '{s+=$1} END{print s+0}')
+# The GC steps (gc-mounted, gc-offline-check, gc-freed) are off: object
+# collection is off until the store engine collector is on (phase 41).
 unmount_fs
-step "gc-offline-check" $T $B gc $R/store && head -1 $R/step.out | sed 's/^/      /'
-# After the GCs, the store holds only the data of the files left: the logical
-# bytes equal their sizes (+ up to 1 MiB), and the stored objects are at most
-# 2x that + 1 MiB (block and format cost). A leak of the deleted Boost data
-# (GBs) fails here.
-logical=$(bytes "Logical bytes"); cas=$(bytes "CAS bytes")
-LOGICAL_GC=$logical; CAS_GC=$cas
-echo "  left: $left bytes in files; store: logical $logical, CAS $cas bytes"
-if [ -n "$logical" ] && [ "$logical" -ge "$left" ] && [ "$logical" -le $(( left + 1048576 )) ] \
-   && [ "$cas" -le $(( 2 * logical + 1048576 )) ]; then echo "  gc-freed: ok"
-else echo "  gc-freed: FAIL"; FAILS=$((FAILS+1)); fi
 finish

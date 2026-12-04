@@ -434,8 +434,6 @@ Overlay tests (#98):
 - `write_path_tests.rs`: `a_rebase_rechunks_only_near_the_change`,
   `a_small_change_adds_only_the_changed_chunks`,
   `an_extend_without_a_handle_rechunks_little`.
-- `gc_online_tests.rs`: `online_gc_during_a_rebase_keeps_every_chunk`,
-  `gc_start_waits_for_a_rebase_in_a_callback`.
 - `write_log_replay_tests.rs`: `a_commit_relogs_only_the_bytes_changed_since_the_last_rebase`,
   `an_overlay_replays_after_a_crash_with_each_log_mode`,
   `an_overlay_with_more_than_64_mib_of_relog_replays`.
