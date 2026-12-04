@@ -11,9 +11,10 @@
 //! The caller calls [`Writer::renew`] each [`crate::Tuning::renew`], also while
 //! other calls run. No thread is made here.
 
-use crate::error::{Error, Result, bad};
+use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
 use crate::pack::{self, ENTRY, Loc, TAIL, object_id};
+use crate::reader::{Places, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::store::{Store, key_of};
 use object_core::ObjectId;
@@ -91,6 +92,24 @@ pub struct Writer {
     open: Mutex<Open>,
     held: Mutex<Held>,
     state: Mutex<State>,
+}
+
+impl Places for Writer {
+    fn place(&self, id: &ObjectId) -> Result<Option<(PackName, Loc)>> {
+        let st = self.state();
+        let found = st.index.find(id)?;
+        Ok(found.map(|l| (st.packs[l.pack as usize], l)))
+    }
+
+    fn relocate(&self, _gone: &[PackName]) -> Result<bool> {
+        // The collector may have moved them: the list shows the new packs.
+        self.refresh()?;
+        Ok(true)
+    }
+
+    fn lost(&self, id: &ObjectId) -> Error {
+        Error::Missing(*id)
+    }
 }
 
 /// A stream that is being written: a commit of another thread keeps what it
@@ -479,6 +498,57 @@ impl Writer {
             }
         }
         Err(Error::Missing(*id))
+    }
+
+    /// Reads one object that this writer put, or that a pack in its index has.
+    pub fn get(&self, id: &ObjectId) -> Result<Vec<u8>> {
+        let mut got = self.get_many(std::slice::from_ref(id))?;
+        got.pop().ok_or(Error::Missing(*id))
+    }
+
+    /// Reads objects, in the order of the ids. The caller bounds the bytes.
+    /// An object can be in the open pack, in a pack of this writer, or in a
+    /// pack that the index knows. An object that no known pack has is Missing.
+    /// No lock is held during a read of the backend.
+    pub fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
+        let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
+        // The open pack first, and under its lock only. An object that is not
+        // in it was sealed before this look, so the index has it.
+        {
+            let open = lock(&self.open);
+            if !open.entries.is_empty() {
+                let mut want: HashMap<&ObjectId, Vec<usize>> = HashMap::new();
+                for (i, id) in ids.iter().enumerate() {
+                    want.entry(id).or_default().push(i);
+                }
+                for (id, l) in &open.entries {
+                    let Some(at) = want.get(id) else { continue };
+                    let from = l.off as usize;
+                    let stored = open.data.get(from..from + l.stored as usize);
+                    let data = stored.and_then(|s| pack::check(id, l, s));
+                    let data = data.ok_or_else(|| corrupt(format_args!("object {}", id.to_hex())))?;
+                    for i in at {
+                        out[*i] = Some(data.clone());
+                    }
+                }
+            }
+        }
+        let rest: Vec<usize> = (0..ids.len()).filter(|i| out[*i].is_none()).collect();
+        if !rest.is_empty() {
+            let wanted: Vec<ObjectId> = rest.iter().map(|i| ids[*i]).collect();
+            let got = read_located(&self.store, self, &wanted)?;
+            for (i, data) in rest.into_iter().zip(got) {
+                out[i] = Some(data);
+            }
+        }
+        Ok(out.into_iter().flatten().collect())
+    }
+
+    /// The object is in the open pack or in a pack of the index. No read of
+    /// the backend, and no note of a hit.
+    pub fn contains(&self, id: &ObjectId) -> Result<bool> {
+        let st = self.state();
+        Ok(st.fresh.contains(id) || st.index.find(id)?.is_some())
     }
 
     /// Adds stored bytes to the open pack.
