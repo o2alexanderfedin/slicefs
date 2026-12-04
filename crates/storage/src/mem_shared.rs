@@ -324,8 +324,8 @@ impl SharedPacks for MemShared {
         check_pack(MAX_PACK, name, data)?;
         let mut s = self.park(self.lock(), WRITES, Switch::HoldWrites, op)?;
         let fails = countdown(&mut s.fail_next_writes)
-            | once_after(&mut s.fail_write_after)
-            | s.fail_writes;
+            || once_after(&mut s.fail_write_after)
+            || s.fail_writes;
         if fails {
             drop(s);
             self.fire(Switch::FailWrites);
