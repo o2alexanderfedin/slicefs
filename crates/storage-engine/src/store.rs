@@ -66,6 +66,12 @@ pub struct Tuning {
     pub poll: Duration,
     /// The keys of one page of a list.
     pub page: usize,
+    /// How many full packs upload at the same time. A put that fills one more
+    /// waits. RAM holds at most one more pack than this, for the open one.
+    pub seals_in_flight: usize,
+    /// The zstd level of the stored objects. A level that zstd does not know
+    /// makes each put fail with `BadInput`.
+    pub zstd_level: i32,
 }
 
 impl Default for Tuning {
@@ -82,6 +88,8 @@ impl Default for Tuning {
             renew: Duration::from_secs(30),
             poll: Duration::from_secs(2),
             page: 1000,
+            seals_in_flight: 2,
+            zstd_level: 1,
         }
     }
 }

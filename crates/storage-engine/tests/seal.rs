@@ -1,0 +1,296 @@
+//! A full pack uploads with no writer lock held, and at most
+//! `seals_in_flight` packs upload at the same time.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use storage::mem_shared::{MemShared, Switch};
+use storage::{PackName, SharedPacks};
+use storage_engine::{Error, ObjectId, Reader, Store, Tuning, Writer};
+
+const OBJECT: usize = 1500;
+
+fn store(m: &Arc<MemShared>, t: Tuning) -> Store {
+    let mut s = Store::new(m.clone(), m.clone(), std::env::temp_dir());
+    s.t = t;
+    s
+}
+
+fn branch(s: &Store) -> Writer {
+    Writer::open_branch(s, "b", &mut |_, _| Ok(())).unwrap()
+}
+
+/// Bytes that do not compress.
+fn noise(n: u64, len: usize) -> Vec<u8> {
+    let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 24) as u8
+        })
+        .collect()
+}
+
+fn packs_of(m: &MemShared) -> Vec<PackName> {
+    let mut names = Vec::new();
+    m.each(&mut |l| {
+        names.push(l.name);
+        Ok(())
+    })
+    .unwrap();
+    names
+}
+
+/// Waits until the test backend has `n` parked pack writes.
+fn wait_held(m: &MemShared, n: usize) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while m.held_writes() != n {
+        assert!(Instant::now() < end, "held writes: {}", m.held_writes());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn pairs(r: &Reader, put: &[(ObjectId, Vec<u8>)]) {
+    for (id, data) in put {
+        assert_eq!(&r.get(id).unwrap(), data);
+    }
+}
+
+#[test]
+fn put_passes_a_held_seal() {
+    let m = Arc::new(MemShared::new());
+    let s = store(
+        &m,
+        Tuning {
+            pack_objects: 2,
+            ..Tuning::default()
+        },
+    );
+    let w = branch(&s);
+    let data: Vec<Vec<u8>> = (0..4).map(|n| noise(n, OBJECT)).collect();
+    m.hold_writes(true);
+    let mut put = Vec::new();
+    std::thread::scope(|sc| {
+        // The third put fills the pack, and its upload waits in the backend.
+        let a = sc.spawn(|| data[..3].iter().map(|d| w.put(d).unwrap()).collect::<Vec<_>>());
+        wait_held(&m, 1);
+        let start = Instant::now();
+        let id4 = w.put(&data[3]).unwrap();
+        assert_eq!(w.get(&id4).unwrap(), data[3], "from the open pack");
+        let first = storage_engine::object_id(&data[0]);
+        assert_eq!(w.get(&first).unwrap(), data[0], "from the pack that waits");
+        assert!(w.contains(&first).unwrap());
+        assert!(start.elapsed() < Duration::from_secs(2), "a put waited");
+        assert_eq!(m.held_writes(), 1);
+        m.hold_writes(false);
+        let ids = a.join().unwrap();
+        put.extend(ids.into_iter().chain([id4]).zip(data.iter().cloned()));
+    });
+    w.flush().unwrap();
+    assert_eq!(m.fired(Switch::HoldWrites), 1);
+    let r = Reader::open_all(&s).unwrap();
+    pairs(&r, &put);
+    r.close().unwrap();
+}
+
+#[test]
+fn a_third_full_pack_waits_for_a_slot() {
+    let m = Arc::new(MemShared::new());
+    let s = store(
+        &m,
+        Tuning {
+            pack_objects: 1,
+            seals_in_flight: 2,
+            ..Tuning::default()
+        },
+    );
+    let w = branch(&s);
+    let data: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 10, OBJECT)).collect();
+    let third = AtomicBool::new(false);
+    m.hold_writes(true);
+    std::thread::scope(|sc| {
+        // Each put after the first fills a pack, and the upload waits.
+        sc.spawn(|| {
+            w.put(&data[0]).unwrap();
+            w.put(&data[1]).unwrap();
+        });
+        wait_held(&m, 1);
+        sc.spawn(|| {
+            w.put(&data[2]).unwrap();
+        });
+        wait_held(&m, 2);
+        sc.spawn(|| {
+            w.put(&data[3]).unwrap();
+            third.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!third.load(Ordering::SeqCst), "no slot was free");
+        assert_eq!(m.held_writes(), 2, "only two uploads run");
+        m.hold_writes(false);
+    });
+    assert!(third.load(Ordering::SeqCst));
+    w.flush().unwrap();
+    let r = Reader::open_all(&s).unwrap();
+    for d in &data {
+        let id = storage_engine::object_id(d);
+        assert_eq!(&r.get(&id).unwrap(), d);
+    }
+    r.close().unwrap();
+}
+
+#[test]
+fn a_failed_upload_keeps_the_objects_and_flush_retries() {
+    let m = Arc::new(MemShared::new());
+    let s = store(
+        &m,
+        Tuning {
+            pack_objects: 2,
+            ..Tuning::default()
+        },
+    );
+    let w = branch(&s);
+    let data: Vec<Vec<u8>> = (0..4).map(|n| noise(n + 20, OBJECT)).collect();
+    let ids: Vec<ObjectId> = data[..2].iter().map(|d| w.put(d).unwrap()).collect();
+    m.fail_next_writes(1);
+    let failed = w.put(&data[2]);
+    assert!(matches!(failed, Err(Error::Store(_))), "{failed:?}");
+    assert!(m.fired(Switch::FailWrites) > 0);
+    assert!(packs_of(&m).is_empty(), "nothing is durable yet");
+    for (id, d) in ids.iter().zip(&data) {
+        assert_eq!(&w.get(id).unwrap(), d, "from RAM");
+    }
+    let id3 = storage_engine::object_id(&data[2]);
+    assert_eq!(w.get(&id3).unwrap(), data[2]);
+    w.put(&data[3]).unwrap();
+    w.flush().unwrap();
+    assert_eq!(packs_of(&m).len(), 2, "the failed pack and the open one");
+    let r = Reader::open_all(&s).unwrap();
+    for d in &data {
+        assert_eq!(&r.get(&storage_engine::object_id(d)).unwrap(), d);
+    }
+    r.close().unwrap();
+}
+
+#[test]
+fn a_failed_pack_does_not_block_the_next_put() {
+    let m = Arc::new(MemShared::new());
+    let s = store(
+        &m,
+        Tuning {
+            pack_objects: 1,
+            seals_in_flight: 1,
+            ..Tuning::default()
+        },
+    );
+    let w = branch(&s);
+    let data: Vec<Vec<u8>> = (0..3).map(|n| noise(n + 30, OBJECT)).collect();
+    w.put(&data[0]).unwrap();
+    m.fail_next_writes(1);
+    assert!(w.put(&data[1]).is_err());
+    // The only slot holds the failed pack: this put sends it again.
+    w.put(&data[2]).unwrap();
+    assert_eq!(packs_of(&m).len(), 2);
+    w.flush().unwrap();
+    let r = Reader::open_all(&s).unwrap();
+    for d in &data {
+        assert_eq!(&r.get(&storage_engine::object_id(d)).unwrap(), d);
+    }
+    r.close().unwrap();
+}
+
+#[test]
+fn no_partial_pack_after_a_drop() {
+    let m = Arc::new(MemShared::new());
+    let s = store(
+        &m,
+        Tuning {
+            pack_objects: 1,
+            ..Tuning::default()
+        },
+    );
+    let w = branch(&s);
+    m.hold_writes(true);
+    std::thread::scope(|sc| {
+        let up = sc.spawn(|| {
+            w.put(&noise(40, OBJECT)).unwrap();
+            w.put(&noise(41, OBJECT))
+        });
+        wait_held(&m, 1);
+        // The process dies while the upload is in flight.
+        m.crash();
+        assert!(up.join().unwrap().is_err());
+    });
+    drop(w);
+    m.hold_writes(false);
+    assert!(packs_of(&m).is_empty(), "only whole packs are listed");
+    let r = Reader::open_all(&s).unwrap();
+    assert!(matches!(
+        r.get(&storage_engine::object_id(&noise(40, OBJECT))),
+        Err(Error::Missing(_))
+    ));
+}
+
+/// Text that zstd packs better at a high level.
+fn text(n: u64, len: usize) -> Vec<u8> {
+    let words: Vec<String> = (0..300)
+        .map(|i| format!("w{}x{}", i * 7919 % 1013, i))
+        .collect();
+    let mut x = n | 1;
+    let mut out = Vec::new();
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(words[(x % 300) as usize].as_bytes());
+        out.push(b' ');
+    }
+    out
+}
+
+fn written(level: i32) -> (u64, Vec<(ObjectId, Vec<u8>)>) {
+    let m = Arc::new(MemShared::new());
+    let s = store(
+        &m,
+        Tuning {
+            zstd_level: level,
+            ..Tuning::default()
+        },
+    );
+    let w = branch(&s);
+    let put: Vec<(ObjectId, Vec<u8>)> = (0..8)
+        .map(|n| {
+            let d = text(n, 40_000);
+            (w.put(&d).unwrap(), d)
+        })
+        .collect();
+    w.flush().unwrap();
+    let total = packs_of(&m).iter().map(|p| p.len).sum();
+    let r = Reader::open_all(&s).unwrap();
+    pairs(&r, &put);
+    r.close().unwrap();
+    (total, put)
+}
+
+#[test]
+fn zstd_level_is_a_tuning_value() {
+    let (low, a) = written(1);
+    let (high, b) = written(19);
+    assert_eq!(a, b, "the same objects");
+    assert!(high < low, "level 19 gave {high} bytes, level 1 gave {low}");
+}
+
+#[test]
+fn a_zstd_level_that_zstd_does_not_know_is_refused() {
+    let m = Arc::new(MemShared::new());
+    let s = store(
+        &m,
+        Tuning {
+            zstd_level: 1000,
+            ..Tuning::default()
+        },
+    );
+    let w = branch(&s);
+    assert!(matches!(w.put(b"abc"), Err(Error::BadInput(_))));
+}
