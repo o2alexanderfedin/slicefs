@@ -3,6 +3,8 @@
 //! - A pack is a file that gets its name with a hard link, after its bytes are
 //!   synced. So it is never seen in part, and a taken name is never written
 //!   over. The barrier syncs the directory.
+//! - A part file is locked while its writer lives. An open removes part files
+//!   with no lock: their process is dead.
 //! - A root is a file that a rename replaces, under a lock of the directory
 //!   that also holds between processes.
 
@@ -11,9 +13,10 @@ use crate::{
     check_write, ErrorKind, PackId, PackLimits, Packs, PartWriter, Result, RootKey, Roots,
     StoreError, Version, MAX_ROOT,
 };
-use std::fs::{self, File};
+use std::collections::HashMap;
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Read};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -55,6 +58,45 @@ pub(crate) fn make_dir(path: &Path) -> io::Result<()> {
     File::open(above)?.sync_all()
 }
 
+/// A new file that others see as one of a live process.
+pub(crate) fn new_locked(path: &Path) -> io::Result<File> {
+    loop {
+        let file = File::create_new(path)?;
+        file.lock()?;
+        // Before the lock, another process can take it for a dead one.
+        let mine = file.metadata()?;
+        match fs::metadata(path) {
+            Ok(m) if (m.dev(), m.ino()) == (mine.dev(), mine.ino()) => return Ok(file),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+}
+
+/// Removes the files with this end of their name whose process is dead: the
+/// system frees the lock of a file when its process ends.
+pub(crate) fn remove_dead(dir: &Path, end: &str) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if !path.to_string_lossy().ends_with(end) {
+            continue;
+        }
+        let file = match File::open(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            f => f?,
+        };
+        match file.try_lock() {
+            Ok(()) => match fs::remove_file(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                r => r?,
+            },
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Syncs whose failure is never forgotten. The kernel tells of a failure only
 /// once, so after a failure each later sync fails too.
 #[derive(Default)]
@@ -76,6 +118,8 @@ impl Sticky {
 pub struct LocalPacks {
     packs: PathBuf,
     parts: PathBuf,
+    /// The part files of this handle, open and locked.
+    open: Mutex<HashMap<String, File>>,
     synced: Sticky,
 }
 
@@ -85,17 +129,19 @@ impl LocalPacks {
         let p = LocalPacks {
             packs: dir.join("packs"),
             parts: dir.join("parts"),
+            open: Mutex::default(),
             synced: Sticky::default(),
         };
         make_dir(&p.packs).map_err(io_err("open"))?;
         make_dir(&p.parts).map_err(io_err("open"))?;
+        remove_dead(&p.parts, "").map_err(io_err("open"))?;
         Ok(p)
     }
 
     /// A new file for the bytes of a pack.
     fn temp(&self, id: PackId) -> io::Result<(String, File)> {
         let name = format!("{}.{}", id.name(), hex(&random()?));
-        let file = File::create_new(self.parts.join(&name))?;
+        let file = new_locked(&self.parts.join(&name))?;
         Ok((name, file))
     }
 
@@ -139,7 +185,9 @@ impl Packs for LocalPacks {
     fn begin(&self, id: PackId) -> Result<PartWriter> {
         // The id is checked before there is a file.
         let mut w = PartWriter::start(id, String::new())?;
-        w.upload = self.temp(id).map_err(io_err("begin"))?.0;
+        let (name, file) = self.temp(id).map_err(io_err("begin"))?;
+        self.open.lock().unwrap().insert(name.clone(), file);
+        w.upload = name;
         Ok(w)
     }
 
@@ -164,23 +212,14 @@ impl Packs for LocalPacks {
             .map_err(io_err(op))?;
         // A part that failed can have left bytes.
         file.set_len(w.bytes).map_err(io_err(op))?;
-        self.publish(op, w.id, &w.upload, &file)
+        self.publish(op, w.id, &w.upload, &file)?;
+        self.open.lock().unwrap().remove(&w.upload);
+        Ok(())
     }
 
     fn abort(&self, w: &PartWriter) -> Result<()> {
-        self.drop_temp("abort", &w.upload)
-    }
-
-    fn abort_below(&self, epoch: u64) -> Result<()> {
-        let op = "abort_below";
-        for entry in fs::read_dir(&self.parts).map_err(io_err(op))? {
-            let name = entry.map_err(io_err(op))?.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let id = name.split_once('.').and_then(|(id, _)| PackId::parse(id));
-            if id.is_some_and(|id| id.epoch() < epoch) {
-                self.drop_temp(op, name)?;
-            }
-        }
+        self.drop_temp("abort", &w.upload)?;
+        self.open.lock().unwrap().remove(&w.upload);
         Ok(())
     }
 
@@ -330,10 +369,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = LocalPacks::open(dir.path()).unwrap();
         fs::write(p.packs.join("note"), b"x").unwrap();
-        fs::write(p.parts.join("note"), b"x").unwrap();
         p.each(&mut |id, _| panic!("{id:?}")).unwrap();
-        p.abort_below(u64::MAX).unwrap();
-        assert!(p.parts.join("note").exists());
+    }
+
+    #[test]
+    fn an_open_removes_the_parts_of_dead_processes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = LocalPacks::open(dir.path()).unwrap();
+        let mut w = p.begin(PackId { num: 1, len: 0 }).unwrap();
+        let left = p.begin(PackId { num: 2, len: 0 }).unwrap();
+        // The end of a process frees its locks.
+        p.open.lock().unwrap().remove(&left.upload);
+        let other = LocalPacks::open(dir.path()).unwrap();
+        assert_eq!(fs::read_dir(&p.parts).unwrap().count(), 1);
+        p.part(&mut w, b"abc").unwrap();
+        p.finish(&w).unwrap();
+        assert_eq!(
+            p.finish(&left).err().map(|e| e.kind),
+            Some(ErrorKind::Unsupported)
+        );
+        assert_eq!(other.read(w.id, 0, &mut [0; 9]).unwrap(), 3);
     }
 
     #[test]

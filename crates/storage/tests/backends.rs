@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use storage::conformance as c;
 use storage::mem::MemStore;
-use storage::{FileJournal, LocalPacks, LocalRoots, TempScratch};
+use storage::{FileJournal, LocalPacks, LocalRoots, SharedDir, TempScratch};
 
 fn local(dir: &Path) -> c::Handle {
     (
@@ -41,6 +41,13 @@ fn mem_root_create_race() {
         let m = Arc::new(MemStore::new().unwrap());
         c::root_create_race(&|| (m.clone(), m.clone()));
     }
+}
+
+#[test]
+fn shared_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Arc::new(SharedDir::open(dir.path()).unwrap());
+    c::shared(&|| (open(), open()));
 }
 
 #[test]

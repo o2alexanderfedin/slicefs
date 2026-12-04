@@ -5,15 +5,18 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Reference S3 backend for the storage traits; not a part of the daemon"
 
-# No TLS feature: see docs/design/storage-backends.md. The SDK version is the one
-# of the storage lab. The HTTP client is pinned because `build_http` is a hidden
-# call.
+# The SDK version is the one of the storage lab.
 [dependencies]
 aws-sdk-s3 = { version = "=1.163.0", default-features = false, features = ["http-1x", "rt-tokio"] }
-aws-smithy-http-client = { version = "=1.5.3", default-features = false, features = ["default-client"] }
+aws-config = { version = "1", default-features = false, features = ["rt-tokio", "sso", "credentials-process"] }
+aws-smithy-http-client = { version = "=1.5.3", default-features = false, features = ["default-client", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-native-certs = "0.8"
 storage = { path = "../storage" }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time"] }
 
 [dev-dependencies]
 storage = { path = "../storage", features = ["conformance"] }
+storage-engine = { path = "../storage-engine", features = ["conformance"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 tempfile.workspace = true

@@ -1,0 +1,385 @@
+//! A store, and what all its users share: limits, retries, tables, tags.
+
+use crate::error::{Error, Result, bad, corrupt};
+use crate::pack::{self, Loc};
+use crate::record::{Branch, Commit, Gc, TOMBSTONE, Tag, moved_from_bytes};
+use chunk_store::ObjectId;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use storage::{
+    ErrorKind, MAX_KEY, PackName, SharedPacks, Space, Values, Version, WriterId, decode, encode,
+    swap_sure,
+};
+
+/// The one key of the state of the collector.
+pub const GC_KEY: &str = "state";
+
+/// Time that only goes up. Two processes never compare it.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Duration;
+    fn sleep(&self, d: Duration);
+}
+
+/// The clock of this process.
+pub struct SystemClock(Instant);
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        SystemClock(Instant::now())
+    }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+/// Sizes and times. None of them is in the store.
+#[derive(Clone, Debug)]
+pub struct Tuning {
+    /// The most bytes of a pack, which RAM holds.
+    pub pack_bytes: usize,
+    /// The most objects of a pack.
+    pub pack_objects: usize,
+    /// The most bytes of an object.
+    pub max_object: usize,
+    /// The index entries that stay in RAM.
+    pub index_in_ram: usize,
+    /// How many requests run at the same time when tables are read.
+    pub parallel: usize,
+    /// Objects of a pack that are this near are one read.
+    pub read_gap: u64,
+    /// The most bytes of one read of many objects.
+    pub read_bytes: u64,
+    /// A lease that does not change for this time is of a dead process. It
+    /// must be longer than a request can take, and much longer than `renew`.
+    pub expire: Duration,
+    /// The time between two renewals.
+    pub renew: Duration,
+    /// The time between two looks of somebody who waits.
+    pub poll: Duration,
+    /// The keys of one page of a list.
+    pub page: usize,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            pack_bytes: 32 << 20,
+            pack_objects: 16 << 10,
+            max_object: 1 << 20,
+            index_in_ram: 32 << 10,
+            parallel: 16,
+            read_gap: 64 << 10,
+            read_bytes: 8 << 20,
+            expire: Duration::from_secs(15 * 60),
+            renew: Duration::from_secs(30),
+            poll: Duration::from_secs(2),
+            page: 1000,
+        }
+    }
+}
+
+/// How to find the references of an object. Kind 0 has none.
+pub trait Refs: Send + Sync {
+    fn refs(&self, kind: u8, data: &[u8]) -> Result<Vec<(ObjectId, u8)>>;
+}
+
+/// A store.
+#[derive(Clone)]
+pub struct Store {
+    pub packs: Arc<dyn SharedPacks>,
+    pub values: Arc<dyn Values>,
+    /// A directory of this machine for temporary files.
+    pub scratch: PathBuf,
+    pub clock: Arc<dyn Clock>,
+    /// Gives random numbers that nobody ever got before.
+    pub ids: Arc<dyn Fn() -> storage::Result<u128> + Send + Sync>,
+    pub t: Tuning,
+}
+
+/// Takes a pack and its table.
+type OnTable<'a> = dyn FnMut(PackName, Option<Vec<(ObjectId, Loc)>>) -> Result<()> + 'a;
+
+/// The tries of a call that changed nothing.
+const TRIES: u32 = 4;
+
+impl Store {
+    /// A store with the normal sizes and the clock of this process.
+    pub fn new(packs: Arc<dyn SharedPacks>, values: Arc<dyn Values>, scratch: PathBuf) -> Store {
+        Store {
+            packs,
+            values,
+            scratch,
+            clock: Arc::new(SystemClock::default()),
+            ids: Arc::new(|| Ok(WriterId::random()?.0)),
+            t: Tuning::default(),
+        }
+    }
+
+    /// Makes a call again while that does no harm.
+    pub(crate) fn again<T>(&self, mut f: impl FnMut() -> storage::Result<T>) -> storage::Result<T> {
+        for tried in 1..TRIES {
+            match f() {
+                Err(e) if matches!(e.kind, ErrorKind::Transient | ErrorKind::TimedOut) => {
+                    self.clock.sleep(Duration::from_millis(20) * tried);
+                }
+                r => return r,
+            }
+        }
+        f()
+    }
+
+    pub(crate) fn random(&self) -> Result<u128> {
+        Ok((self.ids)()?)
+    }
+
+    pub(crate) fn get(&self, space: Space, key: &str) -> Result<Option<(Vec<u8>, Version)>> {
+        Ok(self.again(|| self.values.get(space, key))?)
+    }
+
+    /// All keys of a space that start with a prefix, page by page.
+    pub(crate) fn keys(
+        &self,
+        space: Space,
+        prefix: &str,
+        f: &mut dyn FnMut(String, u64) -> Result<()>,
+    ) -> Result<()> {
+        let page_len = self.t.page;
+        let mut after: Option<String> = None;
+        loop {
+            let page =
+                self.again(|| self.values.list(space, prefix, after.as_deref(), page_len))?;
+            let end = page.len() < page_len;
+            after = page.last().map(|k| k.0.clone());
+            for (key, len) in page {
+                f(key, len)?;
+            }
+            if end {
+                return Ok(());
+            }
+        }
+    }
+
+    pub(crate) fn gc_state(&self) -> Result<Option<(Gc, Version)>> {
+        match self.get(Space::Gc, GC_KEY)? {
+            None => Ok(None),
+            Some((v, version)) => Ok(Some((Gc::from_bytes(&v)?, version))),
+        }
+    }
+
+    /// Where the objects of a deleted pack are now.
+    pub(crate) fn moved(&self, pack: PackName) -> Result<Option<Vec<PackName>>> {
+        match self.get(Space::Moved, &encode(&pack.to_string()))? {
+            None => Ok(None),
+            Some((v, _)) => Ok(Some(moved_from_bytes(&v)?)),
+        }
+    }
+
+    /// The table of a pack. `None`: the pack is gone. One wrong read is no
+    /// damage.
+    pub(crate) fn table(&self, name: PackName) -> Result<Option<Vec<(ObjectId, Loc)>>> {
+        let read = || self.again(|| pack::read_table(&*self.packs, name));
+        for _ in 0..2 {
+            match read() {
+                Err(e) if e.kind == ErrorKind::Corrupt => {}
+                Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
+                r => return Ok(Some(r?)),
+            }
+        }
+        match read() {
+            Err(e) if e.kind == ErrorKind::NotFound => Ok(None),
+            r => Ok(Some(r?)),
+        }
+    }
+
+    /// Reads the tables of packs, many at the same time, and gives them in any
+    /// order. `None`: the pack is gone or damaged.
+    pub(crate) fn tables(&self, names: &[PackName], f: &mut OnTable<'_>) -> Result<()> {
+        let one = |name: PackName| match self.table(name) {
+            Err(Error::Store(e)) if e.kind == ErrorKind::Corrupt => Ok((name, None)),
+            r => r.map(|t| (name, t)),
+        };
+        let threads = self.t.parallel.min(names.len());
+        if threads <= 1 {
+            return names.iter().try_for_each(|n| {
+                let (name, t) = one(*n)?;
+                f(name, t)
+            });
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            // A bound, so that tables do not pile up in RAM.
+            let (send, get) = std::sync::mpsc::sync_channel(threads);
+            for _ in 0..threads {
+                let (send, next, one) = (send.clone(), &next, &one);
+                sc.spawn(move || {
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(name) = names.get(i) else { return };
+                        // The other end is gone after an error.
+                        if send.send(one(*name)).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+            drop(send);
+            get.into_iter().try_for_each(|got| {
+                let (name, t) = got?;
+                f(name, t)
+            })
+        })
+    }
+
+    /// The commit of a tag.
+    pub fn tag(&self, name: &str) -> Result<Commit> {
+        match self.get_tag(&key_of(name)?)? {
+            Some((Tag::Live(c), _)) => Ok(c),
+            _ => Err(Error::NotFound),
+        }
+    }
+
+    pub(crate) fn get_tag(&self, key: &str) -> Result<Option<(Tag, Version)>> {
+        match self.get(Space::Name, key)? {
+            None => Ok(None),
+            Some((v, version)) => Ok(Some((Tag::from_bytes(&v)?, version))),
+        }
+    }
+
+    /// The record of a branch. `None` in it: the branch was deleted.
+    pub(crate) fn get_branch(&self, key: &str) -> Result<Option<(Option<Branch>, Version)>> {
+        match self.get(Space::Branch, key)? {
+            None => Ok(None),
+            Some((v, version)) => Ok(Some((Branch::from_bytes(&v)?, version))),
+        }
+    }
+
+    /// The head of a branch. NotFound when nobody committed.
+    pub fn branch(&self, name: &str) -> Result<Commit> {
+        let record = self.get_branch(&key_of(name)?)?.and_then(|(b, _)| b);
+        record.and_then(|b| b.head).ok_or(Error::NotFound)
+    }
+
+    /// Makes a tag, also when an earlier try of the same commit did.
+    pub(crate) fn create_tag(&self, key: &str, commit: &Commit) -> Result<()> {
+        let new = Tag::Live(commit.clone()).to_bytes();
+        match swap_sure(&*self.values, Space::Name, key, None, &new) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind == ErrorKind::CasConflict => {}
+            Err(e) => return Err(e.into()),
+        }
+        // A tag with the bytes of this commit is no conflict.
+        match self.get_tag(key)? {
+            // It was made, and somebody deleted it after that.
+            Some((Tag::Dead(mark), _)) if mark == commit.mark => Ok(()),
+            Some(_) => Err(Error::NameTaken),
+            None => Err(corrupt("a tag is gone, but tags never go")),
+        }
+    }
+
+    /// Deletes a tag. Its name is never free again.
+    pub fn delete_tag(&self, name: &str) -> Result<()> {
+        let key = key_of(name)?;
+        loop {
+            let Some((Tag::Live(c), version)) = self.get_tag(&key)? else {
+                return Err(Error::NotFound);
+            };
+            let dead = Tag::Dead(c.mark).to_bytes();
+            match swap_sure(&*self.values, Space::Name, &key, Some(&version), &dead) {
+                Ok(_) => return Ok(()),
+                // Somebody else deleted it: the next look gives NotFound.
+                Err(e) if e.kind == ErrorKind::CasConflict => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Deletes a branch that nobody writes. Its name is never free again.
+    pub fn delete_branch(&self, name: &str) -> Result<()> {
+        let key = key_of(name)?;
+        loop {
+            let Some((Some(b), version)) = self.get_branch(&key)? else {
+                return Err(Error::NotFound);
+            };
+            if b.lease.is_some() {
+                return Err(Error::BranchBusy);
+            }
+            let mark = b.head.map_or(0, |h| h.mark);
+            let dead = Tag::Dead(mark).to_bytes();
+            match swap_sure(&*self.values, Space::Branch, &key, Some(&version), &dead) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind == ErrorKind::CasConflict => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// The tags after `after` that start with `prefix`, in the order of their
+    /// keys. At most `limit`; fewer only at the end.
+    pub fn list_tags(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.list(Space::Name, prefix, after, limit)
+    }
+
+    /// The same for branches.
+    pub fn list_branches(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.list(Space::Branch, prefix, after, limit)
+    }
+
+    fn list(
+        &self,
+        space: Space,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let limit = limit.max(1);
+        let prefix = encode(prefix);
+        let mut after = after.map(encode);
+        let mut out = Vec::new();
+        loop {
+            let page = self.again(|| self.values.list(space, &prefix, after.as_deref(), limit))?;
+            let end = page.len() < limit;
+            after = page.last().map(|k| k.0.clone());
+            for (key, len) in page {
+                // A deleted one has the length of a tombstone.
+                if len > TOMBSTONE {
+                    out.push(decode(&key).ok_or_else(|| corrupt("a key"))?);
+                    if out.len() == limit {
+                        return Ok(out);
+                    }
+                }
+            }
+            if end {
+                return Ok(out);
+            }
+        }
+    }
+}
+
+/// The key of a tag or of a branch.
+pub(crate) fn key_of(name: &str) -> Result<String> {
+    let key = encode(name);
+    if key.is_empty() || key.len() > MAX_KEY {
+        return Err(bad(
+            "a name has 1 to 240 bytes; other characters than a-z 0-9 . _ - count as 3",
+        ));
+    }
+    Ok(key)
+}

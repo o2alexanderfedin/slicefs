@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{config, handle};
+use common::{config, handle, shared};
 use storage::conformance as c;
 use storage_s3::{S3Config, S3Store};
 
@@ -48,4 +48,11 @@ fn full_pages() {
     s.page = 1000;
     let (p, _) = handle(&s);
     c::pages(&*p, &[1001]);
+}
+
+#[test]
+#[ignore = "needs an S3 server"]
+fn shared_store() {
+    let s = server();
+    c::shared(&|| shared(&s));
 }

@@ -1,0 +1,112 @@
+//! For tests: a store with faults, and a model with a checker.
+
+pub mod model;
+pub mod sim;
+
+use crate::error::Result;
+use crate::{ObjectId, Reader, Refs, Writer, object_id};
+
+/// Random numbers from a seed.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Rng(seed ^ 0x9E37_79B9_7F4A_7C15)
+    }
+
+    pub fn number(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// A number below `n`.
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.number() % n.max(1)
+    }
+
+    pub fn bytes(&mut self, len: usize) -> Vec<u8> {
+        (0..len.div_ceil(8))
+            .flat_map(|_| self.number().to_le_bytes())
+            .take(len)
+            .collect()
+    }
+}
+
+/// Objects of the tests: kind 0 has bytes, kind `n` has ids of kind `n - 1`.
+pub struct TestRefs;
+
+impl Refs for TestRefs {
+    fn refs(&self, kind: u8, data: &[u8]) -> Result<Vec<(ObjectId, u8)>> {
+        if kind == 0 {
+            return Ok(Vec::new());
+        }
+        let (ids, rest) = data.as_chunks::<33>();
+        assert!(rest.is_empty(), "a node has whole ids");
+        Ok(ids.iter().map(|id| (ObjectId(*id), kind - 1)).collect())
+    }
+}
+
+/// The bytes of a small object that many trees have.
+pub fn blob(n: u64) -> Vec<u8> {
+    Rng::new(n).bytes(40 + (n % 5) as usize * 17)
+}
+
+/// The bytes of a node.
+pub fn node(ids: &[ObjectId]) -> Vec<u8> {
+    ids.iter().flat_map(|id| id.0).collect()
+}
+
+/// The numbers of the blobs of a tree, in two levels.
+pub type Shape = Vec<Vec<u64>>;
+
+pub fn shape(rng: &mut Rng, pool: u64) -> Shape {
+    (0..1 + rng.below(3))
+        .map(|_| (0..1 + rng.below(4)).map(|_| rng.below(pool)).collect())
+        .collect()
+}
+
+/// The root of a shape.
+pub fn root_of(shape: &Shape) -> ObjectId {
+    let nodes: Vec<ObjectId> = shape
+        .iter()
+        .map(|g| {
+            let ids: Vec<ObjectId> = g.iter().map(|n| object_id(&blob(*n))).collect();
+            object_id(&node(&ids))
+        })
+        .collect();
+    object_id(&node(&nodes))
+}
+
+/// Puts a tree. `step` runs between the puts. The root has the kind 2.
+pub fn put_tree(
+    w: &Writer,
+    shape: &Shape,
+    step: &mut dyn FnMut() -> Result<()>,
+) -> Result<ObjectId> {
+    let mut nodes = Vec::new();
+    for group in shape {
+        let mut ids = Vec::new();
+        for n in group {
+            ids.push(w.put(&blob(*n))?);
+            step()?;
+        }
+        let refs: Vec<_> = ids.iter().map(|id| (*id, 0)).collect();
+        nodes.push(w.put_node(&node(&ids), &refs)?);
+        step()?;
+    }
+    let refs: Vec<_> = nodes.iter().map(|id| (*id, 1)).collect();
+    w.put_node(&node(&nodes), &refs)
+}
+
+/// Reads all of a commit. The bytes are checked by their ids.
+pub fn read_all(r: &Reader) -> Result<usize> {
+    let mut n = 0;
+    crate::walk(r, &TestRefs, &mut |_, _, _| {
+        n += 1;
+        Ok(())
+    })?;
+    Ok(n)
+}

@@ -1,0 +1,20 @@
+[package]
+name = "storage-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Command line tool for a shared SliceFS store in a directory or on S3"
+
+[[bin]]
+name = "slicefs-store"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true, features = ["env"] }
+storage = { path = "../storage" }
+storage-engine = { path = "../storage-engine" }
+storage-s3 = { path = "../storage-s3" }
+
+[dev-dependencies]
+storage-engine = { path = "../storage-engine", features = ["conformance"] }
+tempfile.workspace = true
