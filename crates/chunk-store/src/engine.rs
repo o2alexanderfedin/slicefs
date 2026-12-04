@@ -59,9 +59,9 @@ impl Default for FrontOptions {
 /// What the front holds of the engine.
 enum Engine {
     /// The writer, or `None` after `close`.
-    Write(RwLock<Option<Writer>>),
+    Write(Box<RwLock<Option<Writer>>>),
     /// A reader of every pack.
-    Read(Reader),
+    Read(Box<Reader>),
 }
 
 /// The engine behind the `ChunkStore` object API.
@@ -126,13 +126,13 @@ impl EngineStore {
     pub fn new(mut store: Store, opts: FrontOptions) -> Result<Self> {
         std::fs::create_dir_all(&store.scratch)?;
         let engine = if opts.read_only {
-            Engine::Read(Reader::open_all(&store).map_err(map_err)?)
+            Engine::Read(Box::new(Reader::open_all(&store).map_err(map_err)?))
         } else {
             if !level_ok(opts.zstd_level) {
                 return Err(Error::Io(io::Error::new(io::ErrorKind::InvalidInput, "the zstd level is out of range")));
             }
             store.t.zstd_level = opts.zstd_level;
-            Engine::Write(RwLock::new(Some(Writer::open(&store).map_err(map_err)?)))
+            Engine::Write(Box::new(RwLock::new(Some(Writer::open(&store).map_err(map_err)?))))
         };
         Ok(Self::made(engine, store, None))
     }

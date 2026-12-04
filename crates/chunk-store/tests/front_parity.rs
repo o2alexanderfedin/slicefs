@@ -205,3 +205,285 @@ fn both_stores_give_the_same_ids_for_the_same_bytes() {
         assert_eq!(old.put(&data).unwrap(), new.put(&data).unwrap(), "object {i}");
     }
 }
+
+// ── The front only: errors, the lost lease, the read-only front ───────────────
+
+use std::io;
+use std::sync::Arc;
+use storage::mem_shared::{MemShared, Switch};
+use storage::{ErrorKind, PackName, SharedPacks, Space, StoreError, Values};
+use storage_engine::{Store, Tuning};
+
+/// A front over a store in RAM that the test keeps a handle to.
+fn mem_front(t: impl FnOnce(&mut Tuning)) -> (EngineStore, Arc<MemShared>, TempDir) {
+    let tmp = TempDir::new().unwrap();
+    let m = Arc::new(MemShared::new());
+    let mut store = Store::new(m.clone(), m.clone(), tmp.path().join("scratch"));
+    t(&mut store.t);
+    (EngineStore::new(store, FrontOptions::default()).unwrap(), m, tmp)
+}
+
+fn packs_of(m: &MemShared) -> Vec<PackName> {
+    let mut all = Vec::new();
+    SharedPacks::each(m, &mut |l| {
+        all.push(l.name);
+        Ok(())
+    })
+    .unwrap();
+    all
+}
+
+fn leases_of(m: &MemShared) -> Vec<String> {
+    let all = Values::list(m, Space::Lease, "", None, 100).unwrap();
+    all.into_iter().map(|(k, _)| k).collect()
+}
+
+#[test]
+fn a_backend_read_error_is_io_not_corrupt() {
+    let (s, m, _tmp) = mem_front(|_| {});
+    let id = s.put(&random(2000, 1)).unwrap();
+    s.sync().unwrap();
+    m.fail_reads(true);
+    let e = s.read(&id).unwrap_err();
+    assert!(matches!(e, Error::Io(_)), "a backend that fails is Io: {e}");
+    assert!(m.fired(Switch::FailReads) > 0);
+    // The same for the other calls that read.
+    assert!(s.get(&id).is_none());
+    m.fail_reads(false);
+    assert_eq!(s.read(&id).unwrap(), random(2000, 1));
+}
+
+#[test]
+fn a_changed_byte_is_corrupt() {
+    let (s, m, _tmp) = mem_front(|_| {});
+    let id = s.put(&random(2000, 2)).unwrap();
+    s.sync().unwrap();
+    let packs = packs_of(&m);
+    assert_eq!(packs.len(), 1);
+    m.damage(packs[0], 10);
+    let e = s.read(&id).unwrap_err();
+    assert!(matches!(e, Error::Corrupt(_)), "a changed byte is Corrupt: {e}");
+    assert!(s.get(&id).is_none());
+}
+
+#[test]
+fn an_unknown_id_is_missing() {
+    let (s, _m, _tmp) = mem_front(|_| {});
+    let id = Blake3_256.id(b"never put");
+    assert!(matches!(s.read(&id), Err(Error::Missing(m)) if m == id));
+    // An id of a hash that this build does not know.
+    let other = ObjectId([0x77; chunk_store::ID_LEN]);
+    assert!(matches!(s.read(&other), Err(Error::UnknownHash(m)) if m == other));
+}
+
+#[test]
+fn a_lost_lease_fails_every_later_write() {
+    let (s, m, _tmp) = mem_front(|_| {});
+    let id = s.put(&random(500, 3)).unwrap();
+    s.sync().unwrap();
+    s.renew().unwrap();
+    assert!(!s.is_failed());
+    // Another process takes over: the value of the lease is gone.
+    let keys = leases_of(&m);
+    assert_eq!(keys.len(), 1);
+    Values::remove(&*m, Space::Lease, &keys[0]).unwrap();
+    let e = s.renew().unwrap_err();
+    assert!(matches!(&e, Error::Io(io) if io.to_string().contains("lease")), "{e}");
+    assert!(s.is_failed());
+    for e in [s.put(b"more").unwrap_err(), s.sync().unwrap_err(), s.renew().unwrap_err()] {
+        assert!(matches!(&e, Error::Io(io) if io.to_string().contains("lease of the store is lost")), "{e}");
+    }
+    // What is stored can still be read.
+    assert_eq!(s.read(&id).unwrap(), random(500, 3));
+    // The end of a failed front is an error once, and then it is closed.
+    assert!(s.close().is_err());
+    s.close().unwrap();
+}
+
+#[test]
+fn a_full_store_is_io_storage_full() {
+    let (s, m, _tmp) = mem_front(|_| {});
+    m.set_space_left(Some(0));
+    s.put(&random(1000, 4)).unwrap();
+    let e = s.sync().unwrap_err();
+    assert!(matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::StorageFull), "{e}");
+    assert!(m.fired(Switch::SpaceLeft) > 0);
+    // A small pack is sealed by the put itself: the put fails the same way.
+    let (s, m, _tmp) = mem_front(|t| t.pack_bytes = 1024);
+    m.set_space_left(Some(0));
+    let e = (0..10).find_map(|i| s.put(&random(900, 50 + i)).err()).expect("a put seals a pack");
+    assert!(matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::StorageFull), "{e}");
+}
+
+#[test]
+fn the_read_only_front_refuses_writes_and_makes_no_lease() {
+    let tmp = TempDir::new().unwrap();
+    let m = Arc::new(MemShared::new());
+    let store = Store::new(m.clone(), m.clone(), tmp.path().join("scratch"));
+    let id = {
+        let w = EngineStore::new(store.clone(), FrontOptions::default()).unwrap();
+        let id = w.put(&random(900, 5)).unwrap();
+        w.close().unwrap();
+        id
+    };
+    assert!(leases_of(&m).is_empty(), "the writer gave its lease back");
+    let r = EngineStore::read_only(store).unwrap();
+    assert!(leases_of(&m).is_empty(), "a reader makes no lease");
+    assert_eq!(r.read(&id).unwrap(), random(900, 5));
+    assert!(r.contains(&id));
+    assert!(r.try_contains(&id).unwrap());
+    assert_eq!(r.stored_len(&id), Some(900));
+    let unknown = Blake3_256.id(b"unknown");
+    assert!(!r.contains(&unknown));
+    assert!(r.get(&unknown).is_none());
+    for e in [r.put(b"x").unwrap_err(), r.sync().unwrap_err(), r.renew().unwrap_err()] {
+        assert!(matches!(&e, Error::Io(io) if io.to_string().contains("read-only")), "{e}");
+    }
+    r.set_zstd_level(5);
+    r.close().unwrap();
+    // A backend that fails is Io for a reader too.
+    m.fail_reads(true);
+    assert!(matches!(r.try_contains(&id), Err(Error::Io(_))));
+    assert!(leases_of(&m).is_empty());
+}
+
+#[test]
+fn map_err_gives_the_kind_that_a_user_must_see() {
+    use storage_engine::Error as E;
+    let store = |k| E::Store(StoreError::new(k, "test"));
+    for k in [
+        ErrorKind::Transient,
+        ErrorKind::TimedOut,
+        ErrorKind::Ambiguous,
+        ErrorKind::Io,
+        ErrorKind::Unsupported,
+        ErrorKind::NotFound,
+        ErrorKind::AlreadyExists,
+        ErrorKind::CasConflict,
+    ] {
+        assert!(matches!(chunk_store::engine::map_err(store(k)), Error::Io(_)), "{k:?} is Io");
+    }
+    assert!(matches!(chunk_store::engine::map_err(store(ErrorKind::Corrupt)), Error::Corrupt(_)));
+    let full = chunk_store::engine::map_err(store(ErrorKind::NoSpace));
+    assert!(matches!(&full, Error::Io(io) if io.kind() == io::ErrorKind::StorageFull));
+    let unfinished = chunk_store::engine::map_err(E::Unfinished(StoreError::new(ErrorKind::Ambiguous, "test")));
+    assert!(matches!(unfinished, Error::Io(_)));
+    let io = chunk_store::engine::map_err(E::Io(io::Error::from(io::ErrorKind::BrokenPipe)));
+    assert!(matches!(&io, Error::Io(io) if io.kind() == io::ErrorKind::BrokenPipe));
+    assert!(matches!(chunk_store::engine::map_err(E::Corrupt("x".into())), Error::Corrupt(s) if s == "x"));
+    let id = Blake3_256.id(b"m");
+    assert!(matches!(chunk_store::engine::map_err(E::Missing(id)), Error::Missing(m) if m == id));
+    for (e, what) in [
+        (E::LeaseLost, "lease"),
+        (E::BranchBusy, "branch"),
+        (E::NameTaken, "name"),
+        (E::CollectorBusy, "collector"),
+    ] {
+        let m = chunk_store::engine::map_err(e);
+        assert!(matches!(&m, Error::Io(io) if io.to_string().contains(what)), "{what}: {m}");
+    }
+    let nf = chunk_store::engine::map_err(E::NotFound);
+    assert!(matches!(&nf, Error::Io(io) if io.kind() == io::ErrorKind::NotFound));
+    let bad = chunk_store::engine::map_err(E::BadInput("why".into()));
+    assert!(matches!(&bad, Error::Io(io) if io.kind() == io::ErrorKind::InvalidInput));
+}
+
+#[test]
+fn a_closed_front_gives_an_error_and_a_second_close_is_ok() {
+    let s = EngineStore::in_memory().unwrap();
+    let id = s.put(b"before the close").unwrap();
+    s.sync().unwrap();
+    s.close().unwrap();
+    s.close().unwrap();
+    for e in [s.put(b"after").unwrap_err(), s.sync().unwrap_err(), s.read(&id).unwrap_err()] {
+        assert!(matches!(&e, Error::Io(io) if io.to_string().contains("closed")), "{e}");
+    }
+}
+
+#[test]
+fn close_makes_the_objects_durable_without_a_sync() {
+    let tmp = TempDir::new().unwrap();
+    let id = {
+        let s = EngineStore::open_dir(tmp.path(), FrontOptions::default()).unwrap();
+        let id = s.put(b"only closed").unwrap();
+        s.close().unwrap();
+        id
+    };
+    let s = EngineStore::open_dir(tmp.path(), FrontOptions::default()).unwrap();
+    assert_eq!(s.read(&id).unwrap(), b"only closed");
+}
+
+#[test]
+fn a_dropped_front_gives_its_lease_back() {
+    let (s, m, _tmp) = mem_front(|_| {});
+    assert_eq!(leases_of(&m).len(), 1);
+    drop(s);
+    assert!(leases_of(&m).is_empty());
+}
+
+#[test]
+fn in_memory_store_works() {
+    let s = EngineStore::in_memory().unwrap();
+    let id = s.put(&random(4000, 6)).unwrap();
+    assert_eq!(s.read(&id).unwrap(), random(4000, 6));
+    s.sync().unwrap();
+    assert!(!s.is_failed());
+}
+
+#[test]
+fn the_gc_sorter_sorts_in_the_scratch_directory() {
+    let tmp = TempDir::new().unwrap();
+    let scratch = tmp.path().join("my-scratch");
+    let opts = FrontOptions { scratch: Some(scratch.clone()), ..FrontOptions::default() };
+    let s = EngineStore::open_dir(&tmp.path().join("store"), opts).unwrap();
+    assert!(scratch.is_dir(), "the scratch option sets the directory");
+    let mut sorter = s.gc_sorter::<4>("test").unwrap();
+    for n in [9u32, 3, 7, 1, 5] {
+        sorter.push(n.to_be_bytes()).unwrap();
+    }
+    let sorted = sorter.finish().unwrap();
+    let mut r = sorted.reader().unwrap();
+    let mut got = Vec::new();
+    while let Some(rec) = r.next_rec().unwrap() {
+        got.push(u32::from_be_bytes(rec));
+    }
+    assert_eq!(got, [1, 3, 5, 7, 9]);
+}
+
+#[test]
+fn set_zstd_level_applies_to_the_next_objects_and_a_bad_level_is_ignored() {
+    // Words of a small dictionary, in a random order: zstd gains more at level 19.
+    let dict: Vec<Vec<u8>> = (0..3000u64).map(|i| random(3 + (i as usize % 7), 5000 + i).into_iter().map(|b| b'a' + b % 26).collect()).collect();
+    let order = random(60_000, 77);
+    let text: Vec<u8> = order.iter().flat_map(|b| [dict[(*b as usize * 11 + 3) % 3000].clone(), vec![b' ']].concat()).collect();
+    let text = text[..200_000.min(text.len())].to_vec();
+    let mut other = text.clone();
+    other[0] ^= 1;
+    let (s, m, _tmp) = mem_front(|_| {});
+    let a = s.put(&text).unwrap();
+    s.sync().unwrap();
+    s.set_zstd_level(19);
+    let b = s.put(&other).unwrap();
+    s.sync().unwrap();
+    s.set_zstd_level(100_000);
+    s.set_zstd_level(19);
+    let c = s.put(b"still works").unwrap();
+    s.sync().unwrap();
+    assert_eq!(s.read(&a).unwrap(), text);
+    assert_eq!(s.read(&b).unwrap(), other);
+    assert_eq!(s.read(&c).unwrap(), b"still works");
+    // The pack of an object is the stored form, a table of one entry and a tail.
+    let lens: Vec<u64> = packs_of(&m).into_iter().map(|p| p.len).collect();
+    let (l1, l19) = (zstd::bulk::compress(&text, 1).unwrap().len() as u64, zstd::bulk::compress(&other, 19).unwrap().len() as u64);
+    assert!(l19 + 400 < l1, "the test text must be much smaller at level 19");
+    let frame = |stored: u64| lens.iter().any(|l| *l >= stored && *l - stored < 200);
+    assert!(frame(l1) && frame(l19), "packs {lens:?} for stored sizes {l1} and {l19}");
+}
+
+#[test]
+fn a_zstd_level_that_zstd_does_not_know_is_refused_at_open() {
+    let tmp = TempDir::new().unwrap();
+    let opts = FrontOptions { zstd_level: 100_000, ..FrontOptions::default() };
+    let e = EngineStore::open_dir(tmp.path(), opts).err().expect("an error");
+    assert!(matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::InvalidInput), "{e}");
+}
