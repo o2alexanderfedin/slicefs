@@ -17,7 +17,7 @@
 use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
 use crate::pack::{self, ENTRY, Loc, TAIL, object_id};
-use crate::reader::{Places, read_located};
+use crate::reader::{Places, Reader, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::store::{Store, key_of};
 use object_core::ObjectId;
@@ -319,6 +319,47 @@ impl Writer {
     ) -> Result<Writer> {
         let key = key_of(name)?;
         let id = WriterId(store.random()?);
+        Self::open_marked(store, key.clone(), id, || {
+            Self::take_branch(store, &key, id, before, take)
+        })
+    }
+
+    /// Like [`Writer::open_branch`] for a name that is free: the first head of
+    /// the new branch has `root`, `kind` and `note`, and the packs of the
+    /// commit that `from` holds. The reader must keep its hold until this
+    /// call has returned; then the collector keeps the packs, see the protocol.
+    /// BadInput when `from` has no live hold, Missing when `root` is in none
+    /// of its packs, NameTaken when the branch is there. `take` is for the
+    /// signature of [`Writer::open_branch_with`]: a new name has no lease.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the call of open_branch_with, with the source of the first head"
+    )]
+    pub fn open_branch_from(
+        store: &Store,
+        name: &str,
+        from: &Reader,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+        before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
+        _take: &Take,
+    ) -> Result<Writer> {
+        let key = key_of(name)?;
+        let first = Self::adopted(store, from, root, kind, note)?;
+        let id = WriterId(store.random()?);
+        Self::open_marked(store, key.clone(), id, || {
+            Self::create_branch(store, &key, id, &first, before)
+        })
+    }
+
+    /// Takes the branch with a marker under the own id, and makes the writer.
+    fn open_marked(
+        store: &Store,
+        key: String,
+        id: WriterId,
+        taken: impl FnOnce() -> Result<(Branch, Version)>,
+    ) -> Result<Writer> {
         // A marker under the own id: a collector that reads the lease of a
         // writer of packs finds the branch, also when no list shows it.
         let marker = Lease {
@@ -334,7 +375,7 @@ impl Writer {
             None,
             &marker.to_bytes(),
         )?;
-        let taken = Self::take_branch(store, &key, id, before, take);
+        let taken = taken();
         if taken.is_err() {
             // It ends by itself when this fails too.
             let _ = store.again(|| values.remove(Space::Lease, &id.to_string()));
@@ -347,6 +388,61 @@ impl Writer {
         w.state().base = base;
         w.refresh()?;
         Ok(w)
+    }
+
+    /// The commit of a fork or an adopt: the one that the held reader has, with
+    /// another root.
+    fn adopted(
+        store: &Store,
+        from: &Reader,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+    ) -> Result<Commit> {
+        if !from.holds()? {
+            return Err(bad("a fork or an adopt needs a reader with a live hold"));
+        }
+        if !from.has(&root)? {
+            return Err(Error::Missing(root));
+        }
+        Ok(Commit {
+            mark: store.random()?,
+            number: 1,
+            root,
+            kind,
+            note: note.to_vec(),
+            cover: None,
+            packs: from.commit().packs.clone(),
+        })
+    }
+
+    /// Makes a branch that is not there, with its first head and its lease in
+    /// one swap.
+    fn create_branch(
+        store: &Store,
+        key: &str,
+        id: WriterId,
+        first: &Commit,
+        before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
+    ) -> Result<(Branch, Version)> {
+        if store.get_branch(key)?.is_some() {
+            return Err(Error::NameTaken);
+        }
+        before(Branch::default().last, id)?;
+        let new = Branch {
+            last: id,
+            lease: Some(Lease {
+                id,
+                ..Lease::default()
+            }),
+            head: Some(first.clone()),
+            marks: vec![first.mark],
+        };
+        match swap_sure(&*store.values, Space::Branch, key, None, &new.to_bytes()) {
+            Ok(v) => Ok((new, v)),
+            Err(e) if e.kind == ErrorKind::CasConflict => Err(Error::NameTaken),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn take_branch(
@@ -987,19 +1083,8 @@ impl Writer {
     /// ended before, but those of a [`Stream`] that still runs.
     pub fn publish(&self, tag: &str, root: ObjectId, kind: u8, note: &[u8]) -> Result<Commit> {
         let key = key_of(tag)?;
-        {
-            let mut held = lock(&self.held);
-            if let Some(done) = self.finish_pending(&mut held)? {
-                let same = done.root == root && done.kind == kind && done.note == note;
-                let this = same && held_key(&held) == key;
-                let ended = self.end_tag(&mut held);
-                if this {
-                    // The tag is there. When the lease is lost, the next call
-                    // says so.
-                    return Ok(done);
-                }
-                ended?;
-            }
+        if let Some(done) = self.settle(&key, root, kind, note)? {
+            return Ok(done);
         }
         let (cut, packs) = self.prepare(&root)?;
         let commit = Commit {
@@ -1011,15 +1096,58 @@ impl Writer {
             cover: None,
             packs,
         };
+        self.make_tag(&key, commit, Some(cut))
+    }
+
+    /// Makes a tag for the commit that a held reader has, with its packs. It
+    /// refuses as [`Writer::open_branch_from`] does. A tag is made one time.
+    /// Nothing that this writer put is covered.
+    pub fn publish_from(
+        &self,
+        tag: &str,
+        from: &Reader,
+        root: ObjectId,
+        kind: u8,
+        note: &[u8],
+    ) -> Result<Commit> {
+        let key = key_of(tag)?;
+        if let Some(done) = self.settle(&key, root, kind, note)? {
+            return Ok(done);
+        }
+        let commit = Self::adopted(&self.store, from, root, kind, note)?;
+        self.make_tag(&key, commit, None)
+    }
+
+    /// Finishes an earlier tag with an unknown result. Gives its commit when it
+    /// is the one of this call.
+    fn settle(&self, key: &str, root: ObjectId, kind: u8, note: &[u8]) -> Result<Option<Commit>> {
+        let mut held = lock(&self.held);
+        let Some(done) = self.finish_pending(&mut held)? else {
+            return Ok(None);
+        };
+        let same = done.root == root && done.kind == kind && done.note == note;
+        let this = same && held_key(&held) == key;
+        let ended = self.end_tag(&mut held);
+        if this {
+            // The tag is there. When the lease is lost, the next call says so.
+            return Ok(Some(done));
+        }
+        ended?;
+        Ok(None)
+    }
+
+    /// The lease steps of a tag: the commit is in the lease, then the tag is
+    /// made, then the lease forgets it.
+    fn make_tag(&self, key: &str, commit: Commit, cut: Option<u64>) -> Result<Commit> {
         let mut held = lock(&self.held);
         self.sync(&mut held)?;
-        held.lease.committing = Some((key.clone(), commit.clone()));
+        held.lease.committing = Some((key.to_string(), commit.clone()));
         if let Err(e) = self.swap(&mut held) {
             // Nobody can see a tag. After a swap that worked all the same, the
             // next call finishes it.
             return Err(self.unfinished(&mut held, e, &commit));
         }
-        if let Err(e) = self.store.create_tag(&key, &commit) {
+        if let Err(e) = self.store.create_tag(key, &commit) {
             if matches!(e, Error::NameTaken) {
                 self.end_tag(&mut held)?;
                 return Err(e);
@@ -1027,7 +1155,7 @@ impl Writer {
             return Err(self.unfinished(&mut held, e, &commit));
         }
         // The writer of a branch has data that only its next commit needs.
-        if matches!(held.place, Place::Lease) {
+        if let (Some(cut), Place::Lease) = (cut, &held.place) {
             drop(self.published(cut));
         }
         // The tag is there. When this fails, the next call says so.
