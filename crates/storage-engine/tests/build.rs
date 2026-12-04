@@ -268,6 +268,9 @@ fn a_damaged_pack_is_corrupt_and_not_empty() {
     let all = packs(dir.path());
     assert!(all.len() > 2);
     for (n, p) in all.iter().enumerate() {
+        // A new handle for each case: an open handle keeps a pack file that
+        // someone deleted behind its back, and then reads the good bytes.
+        let s = store(dir.path());
         let good = fs::read(p).unwrap();
         match n % 3 {
             0 => fs::remove_file(p).unwrap(),

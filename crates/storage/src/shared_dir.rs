@@ -34,13 +34,16 @@ use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// The bytes of a version, before its value.
 const VERSION: usize = 24;
 const MAX_PACK: u64 = 64 << 20;
 const NEW: &str = ".new";
 const PART: &str = ".part";
+/// The pack files that one handle keeps open, so random reads do not open and
+/// close a file for each object.
+const OPEN_PACKS: usize = 64;
 
 /// The store of a directory.
 pub struct SharedDir {
@@ -49,6 +52,9 @@ pub struct SharedDir {
     broken: AtomicBool,
     /// The threads of this process write packs one at a time.
     packs: Mutex<()>,
+    /// The open pack files, the last used one at the end. A pack never changes,
+    /// so an open file stays right until the pack is removed.
+    open: Mutex<Vec<(PackName, Arc<File>)>>,
     sync: fn(&File) -> io::Result<()>,
 }
 
@@ -70,6 +76,7 @@ impl SharedDir {
             dir: dir.to_path_buf(),
             broken: AtomicBool::new(false),
             packs: Mutex::new(()),
+            open: Mutex::new(Vec::new()),
             sync,
         })
     }
@@ -115,6 +122,43 @@ impl SharedDir {
         let dir = self.writer_dir(name.writer);
         let tail = name.tail();
         [dir.join(&tail), dir.join(tail + NEW)]
+    }
+
+    /// The open file of a pack. It can have its final name between two looks.
+    fn pack_file(&self, name: PackName) -> io::Result<Arc<File>> {
+        {
+            let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(at) = open.iter().position(|(n, _)| *n == name) {
+                let used = open.remove(at);
+                let file = used.1.clone();
+                open.push(used);
+                return Ok(file);
+            }
+        }
+        let [last, new] = self.paths(name);
+        let mut file = File::open(&last);
+        for other in [&new, &last] {
+            if matches!(&file, Err(e) if missing(e)) {
+                file = File::open(other);
+            }
+        }
+        let file = Arc::new(file?);
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        // Another thread can have opened it meanwhile.
+        if let Some((_, other)) = open.iter().find(|(n, _)| *n == name) {
+            return Ok(other.clone());
+        }
+        if open.len() >= OPEN_PACKS {
+            open.remove(0);
+        }
+        open.push((name, file.clone()));
+        Ok(file)
+    }
+
+    /// Closes the files of packs, for a pack that is removed or written again.
+    fn forget(&self, names: &[PackName]) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.retain(|(n, _)| !names.contains(n));
     }
 
     /// Makes the directory of a writer. Its name is durable before a pack is
@@ -193,6 +237,7 @@ impl SharedPacks for SharedDir {
         let op = "write";
         check_pack(MAX_PACK, name, data)?;
         self.alive(op)?;
+        self.forget(&[name]);
         self.write_pack(name, data).map_err(|e| match e.kind() {
             io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => io_err(op)(e),
             _ => StoreError::with(ErrorKind::Io, op, e),
@@ -201,15 +246,7 @@ impl SharedPacks for SharedDir {
 
     fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> Result<usize> {
         let op = "read";
-        let [last, new] = self.paths(name);
-        // It can get its final name between the first two looks.
-        let mut file = File::open(&last);
-        for other in [&new, &last] {
-            if matches!(&file, Err(e) if missing(e)) {
-                file = File::open(other);
-            }
-        }
-        let file = file.map_err(io_err(op))?;
+        let file = self.pack_file(name).map_err(io_err(op))?;
         let mut n = 0;
         while n < buf.len() {
             match file.read_at(&mut buf[n..], off.saturating_add(n as u64)) {
@@ -226,6 +263,7 @@ impl SharedPacks for SharedDir {
     /// them.
     fn remove(&self, names: &[PackName]) -> Result<()> {
         let op = "remove";
+        self.forget(names);
         for name in names {
             for path in self.paths(*name) {
                 match fs::remove_file(path) {
@@ -234,6 +272,8 @@ impl SharedPacks for SharedDir {
                 }
             }
         }
+        // A read between the first call and the delete can have opened one.
+        self.forget(names);
         let _lock = self.lock("pack").map_err(io_err(op))?;
         for entry in fs::read_dir(self.dir.join("pack")).map_err(io_err(op))? {
             let entry = entry.map_err(io_err(op))?;
@@ -428,6 +468,22 @@ mod tests {
         });
         LEFT.with(|l| l.store(n, Ordering::SeqCst));
         s.unwrap()
+    }
+
+    #[test]
+    fn the_cache_of_open_files_stays_bounded_and_forgets_removed_packs() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = SharedDir::open(dir.path()).unwrap();
+        let names: Vec<PackName> = (0..2 * OPEN_PACKS as u64).map(|n| name(n, 64)).collect();
+        for n in &names {
+            d.write(*n, &[9; 64]).unwrap();
+            assert_eq!(d.read(*n, 0, &mut [0; 8]).unwrap(), 8);
+            assert!(d.open.lock().unwrap().len() <= OPEN_PACKS);
+        }
+        assert_eq!(d.open.lock().unwrap().len(), OPEN_PACKS);
+        let last = *names.last().unwrap();
+        SharedPacks::remove(&d, &[last]).unwrap();
+        assert!(d.open.lock().unwrap().iter().all(|(n, _)| *n != last));
     }
 
     #[test]
