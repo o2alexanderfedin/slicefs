@@ -322,6 +322,23 @@ small packs together, so many small builds do not make the open slow for ever.
 RAM: two packs, a fixed number of index entries, 10 bits per object, and
 about 100 bytes per pack. The rest of the index is in temporary files.
 
+## Lists
+
+Rule 3 says that a list shows each key that was there before it started. S3 gives
+this, and the local directory too (its lists take the lock of the swaps). Beside
+this the collector defends itself against a list that leaves a key out:
+
+- **Leases.** For each writer of a listed pack it reads `lease/<writer>`
+  directly. A writer of a branch has a marker there that names its branch. So a
+  lease that no list shows still counts.
+- **Tags and branches.** A round lists them two times (steps 4 and 8). A name that
+  one of the two lists shows stays alive.
+
+Not defended: a tag or a branch that **no** list of a round shows. Then its data
+can be deleted. A defense needs a set of names that a list cannot make smaller,
+kept by the collector, and the new tags of each writer in its lease until a round
+has taken them in. That is an open decision of the owner.
+
 ## Where objects are found
 
 A reader never lists the store. A commit names all packs that have its objects. A

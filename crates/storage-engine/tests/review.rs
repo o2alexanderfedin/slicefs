@@ -208,3 +208,35 @@ fn a_lease_that_no_list_shows() {
         assert!(check_end(&sim, &Shared::default()).is_empty());
     }
 }
+
+/// Finding 2. The list of one step leaves a tag out, the list of the other step
+/// shows it. Its data stays. (A tag that no list ever shows is not defended:
+/// see "Lists" in docs/design/storage-many-writers.md.)
+#[test]
+fn a_tag_that_one_list_leaves_out() {
+    // Hidden in the first list of a round, in the second, and in none.
+    for until in [3, 40] {
+        let sim = Sim::new(1, |_, _| Fate::Go);
+        dead_objects(&sim, 8);
+        let s = store(&sim.outside());
+        let w = Writer::open(&s).unwrap();
+        let root = w.put(&blob(3)).unwrap();
+        w.publish("t", root, 0, b"").unwrap();
+        w.close().unwrap();
+        sim.hide_until("name/t", until * S);
+        sim.run(vec![Box::new(|h: Arc<Host>| {
+            let s = store(&h);
+            s.clock.sleep(2 * S);
+            let o = CollectOptions {
+                grace: 60 * S,
+                ..options()
+            };
+            collect(&s, &TestRefs, &o).unwrap();
+        })]);
+        let r = Reader::open_tag(&s, "t", false).unwrap();
+        let got = r
+            .get(&root)
+            .map_err(|e| format!("hidden until {until} s: {e}"));
+        assert_eq!(got.unwrap(), blob(3));
+    }
+}

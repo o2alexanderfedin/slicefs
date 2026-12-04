@@ -85,7 +85,7 @@ struct State {
     plan: Plan,
     trace: Vec<String>,
     /// Values that no list shows, as `space/key` starts.
-    hidden: Vec<String>,
+    hidden: Vec<(String, Duration)>,
 }
 
 /// The store.
@@ -205,7 +205,12 @@ impl Sim {
     /// From now on no list shows a value whose `space/key` starts so. A read
     /// still finds it: a list that is not up to date.
     pub fn hide(&self, start: &str) {
-        self.lock().hidden.push(start.to_string());
+        self.hide_until(start, Duration::MAX);
+    }
+
+    /// The same until a time.
+    pub fn hide_until(&self, start: &str, until: Duration) {
+        self.lock().hidden.push((start.to_string(), until));
     }
 
     /// The calls so far, for a person.
@@ -522,7 +527,9 @@ impl Values for Host {
         let s = self.look("list", space.dir())?;
         let shown = |k: &str| {
             let full = format!("{}/{k}", space.dir());
-            !s.hidden.iter().any(|h| full.starts_with(h.as_str()))
+            let hides =
+                |(h, until): &(String, Duration)| s.now < *until && full.starts_with(h.as_str());
+            !s.hidden.iter().any(hides)
         };
         let all = s.values.iter().filter(|((sp, k), _)| {
             let wanted =
