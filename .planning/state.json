@@ -34,12 +34,12 @@
       "status": "pending"
     },
     {
-      "number": "43",
+      "number": "42",
       "name": "Reference S3 backend",
       "status": "pending"
     },
     {
-      "number": "44",
+      "number": "43",
       "name": "Cleanup, docs and close-out",
       "status": "pending"
     }
@@ -47,7 +47,7 @@
   "next": {
     "command": "/gsd-progress --next",
     "label": "Advance to the next step",
-    "reason": "Phase 1 of 8 · 0% · executing"
+    "reason": "Phase 1 of 7 · 0% · executing"
   },
-  "updated_at": "2026-12-03T07:09:07.920Z"
+  "updated_at": "2026-12-04T10:00:47.565Z"
 }

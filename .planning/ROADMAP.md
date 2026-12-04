@@ -8,7 +8,7 @@
 - ✅ **v2.2 Concurrency & Store Evolution** - Phases 18-24 (shipped 2026-11-26, release `v2.3.0`)
 - ✅ **v2.3 Prolly Metadata & Robustness** - Phases 25-30 (archived 2026-11-29; release `v2.4.0` not tagged yet)
 - ✅ **v2.4 Commits and refs** - Phases 31-36 (archived 2026-12-02; not tagged yet)
-- 🚧 **v2.5 Storage backends** - Phases 37-44 (in progress)
+- 🚧 **v2.5 Storage backends** - Phases 37-43 (in progress)
 
 ## Phases
 
@@ -212,34 +212,32 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
 
 </details>
 
-### 🚧 v2.5 Storage backends (Phases 37-44)
+### 🚧 v2.5 Storage backends (Phases 37-43)
 
 **Milestone goal:** Choose, by a measured comparison of 3 prototypes, one set of traits and data types that lets SliceFS run on more than one kind of storage. Then move SliceFS onto it with the local FS backend, and add a reference S3 backend (`aws-sdk-s3`, an optional crate) that is tested against an S3 emulator. The backends are local FS, S3 and an in-memory fault mock. The NVMe 2.0 backend code is postponed, but NVMe 2.0 shapes the designs and is scored: with computational storage SliceFS can run its own store logic on the device, so the stock KV command limits are information, not constraints.
 
-**Order of work** (research build order, `research/SUMMARY.md`): baseline and the frozen scoring rule first, because nothing measured earlier can be trusted. Then the lab, the mocks and the conformance suite, before any prototype. Then the three prototypes. Then the bench, the scores and the ADR. Only after the ADR does product code change: first the chunk store, then the log side. The S3 backend comes after the traits exist in the product. Cleanup and docs come last.
+**Order of work** (research build order, `research/SUMMARY.md`): baseline and the frozen scoring rule first, because nothing measured earlier can be trusted. Then the lab, the mocks and the conformance suite, before any prototype. Then the three prototypes. Then the bench, the scores and the ADR. Only after the ADR does product code change: the chunk store, the log side and the mount move together in Phase 41 (owner decision, 2026-12-04: Phase 42 "Log, head, FORMAT and mount lock" was folded into Phase 41). The S3 backend comes after the engine exists in the product. Cleanup and docs come last.
 
 **Boundaries between phases:**
-- Phase 37 records the baseline of the unmodified code and freezes the rule (criteria, weights, gates, workloads, run counts, noise rule, tie-break) before the first prototype measurement; the baseline may run first, and the noise rule is a procedure over its A/A floor. Its two inventories (`std::fs` call sites, `MemIo` fault switches) are the checklists of Phases 41 and 42.
+- Phase 37 records the baseline of the unmodified code and freezes the rule (criteria, weights, gates, workloads, run counts, noise rule, tie-break) before the first prototype measurement; the baseline may run first, and the noise rule is a procedure over its A/A floor. Its two inventories (`std::fs` call sites, `MemIo` fault switches) are the checklists of Phase 41.
 - Phase 38 builds the lab, the mocks and the conformance suite before any prototype, so the suite does not copy the accidents of the first prototype. The lab is an excluded workspace; its code does not count toward the coverage floor.
 - Phase 39 builds the three prototypes in parallel, one worktree each, with equal time boxes, the same suite, the same harness and the same three backends.
 - Phase 40 applies the frozen rule with no edits. The ADR is the owner gate: no product trait code exists before it. The winning traits are written again in the product, not copied from the lab.
-- Phase 41 is the strangler step: the local adapter first, then one file kind per PR, then the `MemIo` port. INT-06 and INT-07 are mapped here because the traits land here; the same two rules hold in Phases 42 and 43 (stated in their criteria, not mapped again).
-- Phase 42 has the most risk (the fence and epoch rule, the crash window of log and head). It needs a log-side fault mock first (INT-04), because the log has no in-process fault injection today.
-- Phase 43 needs the traits in the product (Phase 41) and may run beside Phase 42. The conformance suite is born in the lab; S3-02 needs it against the product traits. No requirement names that port. The ADR decides how (a port or a shared crate), and Phase 43 plans it.
-- Phase 44 is last: dead-code deletion, the `std::fs` grep and the docs need every move done, and the docs describe the S3 backend. QUAL-01 and QUAL-03 hold at each merge; they are mapped here and checked on every PR of Phases 37-44.
+- Phase 41 moves SliceFS onto `storage-engine`: the chunk store first, one file kind per PR, then the `MemIo` port, then the log side (a log-side fault mock first, INT-04, because the log has no in-process fault injection today), head, FORMAT and the mount lock (now the branch writer lease). It has the most risk (the lease and epoch rule, the crash window of log and head). INT-06 and INT-07 hold here and in Phase 42.
+- Phase 42 needs the engine in the product (Phase 41). The conformance suite is born in the lab; S3-02 needs it against the product code. Most of its code (`crates/storage-s3`, `storage-engine`) was built before Phase 41, outside GSD plans.
+- Phase 43 is last: dead-code deletion, the `std::fs` grep and the docs need every move done, and the docs describe the S3 backend. QUAL-01 and QUAL-03 hold at each merge; they are mapped here and checked on every PR of Phases 37-43.
 
 **Owner decisions** (fixed at definition, see REQUIREMENTS.md): D1/D2 the write log stays a local journal on each host (on S3, fsync is durable on the host disk; if the host disk is lost, the store rolls back to the last commit); D4 the S3 backend is a reference implementation on `aws-sdk-s3` in an optional crate, not in the default daemon build; D7 draft weights (bench numbers 35%, crash semantics 20%, NVMe 2.0 fit 20%, backend fit 15%, code impact 10%) and hard gates, frozen in Phase 37; D12 the lab lives in `labs/storage-lab/`. Left for Phase 37 (BASE-03): D3, D5, D6, D8-D11.
 
-**Research flags** (run `/gsd-plan-phase <N> --research-phase`): Phase 38 (the lab uses `aws-sdk-s3`, the same client as the D4 reference backend, so the comparison and the product share one client; conditional-write behavior of the emulators under a threaded race; the C compiler for `aws-lc-rs` in the Docker image; what a faithful device mock needs), Phase 39 (the epoch rule of B, the GC protocol and the `Maintenance` surface of C, part size against the 10,000-part cap), Phase 42 (the crash window of log and head, the CAS cost of a large registry checkpoint (D3)), Phase 43 (conditional writes in the `aws-sdk-s3` version and in both emulators, the sweep of abandoned multipart uploads, the grace bound of retire-then-purge, a default build with no tokio or TLS). Skip for Phases 37, 40, 41 and 44: standard patterns.
+**Research flags** (run `/gsd-plan-phase <N> --research-phase`): Phase 38 (the lab uses `aws-sdk-s3`, the same client as the D4 reference backend, so the comparison and the product share one client; conditional-write behavior of the emulators under a threaded race; the C compiler for `aws-lc-rs` in the Docker image; what a faithful device mock needs), Phase 39 (the epoch rule of B, the GC protocol and the `Maintenance` surface of C, part size against the 10,000-part cap), Phase 41 (the crash window of log and head, the CAS cost of a large registry checkpoint (D3)), Phase 42 (conditional writes in the `aws-sdk-s3` version and in both emulators, the sweep of abandoned multipart uploads, the grace bound of retire-then-purge, a default build with no tokio or TLS). Skip for Phases 37, 40 and 43: standard patterns.
 
 - [ ] **Phase 37: Baseline and pre-registration** - baseline of the unmodified code with an A/A noise floor, the `std::fs` and `MemIo` inventories, the frozen scoring rule and the open owner decisions
 - [ ] **Phase 38: Lab, mocks and conformance suite** - `labs/storage-lab/`, the fault world, the NVMe 2.0 device mock, 14+ conformance properties, the S3 emulator lane with its create race, the bench driver
 - [ ] **Phase 39: Three prototypes** - A (file-ish), B (blobs, refs with CAS, log), C (batch object engine), each on local FS, the S3 emulator and the fault world, with equal time boxes
 - [ ] **Phase 40: Bench, score and ADR** - 3 designs x 3 backends scored with the frozen rule, NVMe facts re-checked, one ADR, a review of each prototype, the losers archived as tags
-- [ ] **Phase 41: Chunk store onto the traits** - the traits in `chunk-store`, a local adapter over `FileIo`, Pack, Idx, Run, Manifest and Trust moved one kind per PR, `MemIo` ported with every fault switch kept
-- [ ] **Phase 42: Log, head, FORMAT and mount lock onto the traits** - a log-side fault mock first, then segments, write log, head switch, FORMAT and the mount lock (now a writer fence), one component per PR
-- [ ] **Phase 43: Reference S3 backend** - an optional `aws-sdk-s3` crate that passes the conformance suite against the emulator, with streamed parts and retire-then-purge GC
-- [ ] **Phase 44: Cleanup, docs and close-out** - dead traits and `cas-local` deleted, no `std::fs` storage call outside the local backend, no bench loss, `docs/design/storage-backends.md` and the matching design docs
+- [ ] **Phase 41: Mount SliceFS on the new store** - chunk store, head, segments, FORMAT and mount lock on `storage-engine`, local disk and S3 emulators, one branch per machine, other machines read-only
+- [ ] **Phase 42: Reference S3 backend** - an optional `aws-sdk-s3` crate that passes the conformance suite against the emulator, with streamed parts and retire-then-purge GC
+- [ ] **Phase 43: Cleanup, docs and close-out** - dead traits and `cas-local` deleted, no `std::fs` storage call outside the local backend, no bench loss, `docs/design/storage-backends.md` and the matching design docs
 
 ### Phase 37: Baseline and pre-registration
 
@@ -331,38 +329,24 @@ Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 
 
 **Plans**: TBD
 
-### Phase 41: Chunk store onto the traits
+### Phase 41: Mount SliceFS on the new store
 
-**Goal**: SliceFS runs its pack, index, run, manifest and trust files through the chosen traits with the local FS backend and the fault mock, with no change of behavior
+**Goal**: SliceFS keeps its data and metadata in `storage-engine` (design C), so a SliceFS folder mounts on the local disk or on S3. Each machine writes its own branch; other machines read that branch by tag or commit, read-only. All S3 work and tests use the S3 emulators (VersityGW, RustFS) through the AWS SDK; no AWS account is needed (owner decision, 2026-12-04)
 **Depends on**: Phase 40
-**Requirements**: INT-01, INT-02, INT-03, INT-06, INT-07
+**Requirements**: INT-01, INT-02, INT-03, INT-04, INT-05, INT-06, INT-07
 **Success Criteria** (what must be TRUE):
-  1. The traits are in the product code (in `chunk-store` unless the ADR says otherwise) with the local FS backend as an adapter over today's `FileIo`; with only the adapter in place, `cargo test --workspace` gives the same results as before
-  2. Pack, Idx, Run, Manifest and Trust files each moved behind the traits in their own merged PR; each PR passed the full tests, clippy and the 95.00% coverage floor
-  3. The fault mock runs the new traits and keeps every `MemIo` fault switch of the Phase 37 inventory; each switch has a test that fails when the fault is removed
-  4. No backend call runs under `Rank::Store` or a higher lock rank: the debug rank checker (or a hold-time test) fails when a backend call is made under such a lock
-  5. No trait method or default reads or writes a whole file in RAM; the bounded-memory test (1 GiB streamed write, 256 MiB read) passes on the local backend and the fault mock
+  1. `chunk-store` keeps pack, index, run, manifest and trust data in `storage-engine` with the local backend; `cargo test --workspace` gives the same results as before
+  2. Head, segments and FORMAT move to the engine; the write log stays a local journal (D1/D2); the mount lock becomes the branch writer lease, with no exists-then-write race
+  3. In Docker on the VersityGW emulator: machine 1 mounts its branch, copies the Boost tree and unmounts; machine 2 mounts and reads the same files from that branch, read-only. The same run passes on RustFS
+  4. Every `MemIo` fault switch of the Phase 37 inventory is kept, and each has a test that fails when the fault is removed; the crash tests and the Docker kill tests pass; no backend call runs under `Rank::Store` or a higher lock rank; no trait method reads or writes a whole file in RAM, and the bounded-memory test passes on the local backend and on the emulator
+  5. Each PR passed the full tests, clippy and the 95.00% coverage floor
 
 **Plans**: TBD
 
-### Phase 42: Log, head, FORMAT and mount lock onto the traits
-
-**Goal**: The write log, segments, head switch, FORMAT header and mount lock run through the traits (the log as a local journal), the mount lock is a real writer fence, and a kill at any point still loses no acknowledged commit
-**Depends on**: Phase 41
-**Requirements**: INT-04, INT-05
-**Success Criteria** (what must be TRUE):
-  1. A fault mock for the log side exists with its own tests, and it was merged before the first log component moved
-  2. Segments, the write log, the head switch, the FORMAT header and the mount lock each moved behind the traits in their own PR; the log stays a local journal on each host. If the ADR needs a store-format change (D5), it is its own PR with an incompat flag
-  3. The mount lock is a writer fence with no exists-then-write window: a threaded race of several mounts of one store gives exactly one fence holder
-  4. The crash tests and the Docker kill tests pass: every acknowledged commit and every acknowledged fsync is found after `kill -9`
-  5. The Phase 41 rules still hold with the log and head on the traits: no backend call under `Rank::Store` or a higher rank, the bounded-memory test passes, and each PR passed the full tests, clippy and the 95.00% coverage floor
-
-**Plans**: TBD
-
-### Phase 43: Reference S3 backend
+### Phase 42: Reference S3 backend
 
 **Goal**: SliceFS has a reference S3 backend on the AWS SDK for Rust that passes the same conformance suite as the local backend, loses no object in GC, and stays out of the default daemon build
-**Depends on**: Phase 41 (may run beside Phase 42)
+**Depends on**: Phase 41
 **Requirements**: S3-01, S3-02, S3-03, S3-04
 **Success Criteria** (what must be TRUE):
   1. The backend implements the chosen traits on `aws-sdk-s3` in an optional crate behind a cargo feature; the dependency tree of the default daemon build has no tokio, TLS or S3 crate
@@ -372,13 +356,13 @@ Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 
 
 **Plans**: TBD
 
-### Phase 44: Cleanup, docs and close-out
+### Phase 43: Cleanup, docs and close-out
 
 **Goal**: The old seam is gone, the local numbers show no loss against the baseline, and the docs describe the traits, the backends and the NVMe 2.0 path as built
-**Depends on**: Phase 42, Phase 43
+**Depends on**: Phase 41, Phase 42
 **Requirements**: QUAL-01, QUAL-02, QUAL-03, QUAL-04, QUAL-05
 **Success Criteria** (what must be TRUE):
-  1. On every PR of Phases 37-44, `cargo test --workspace` passes, clippy is clean and workspace line coverage is at or above 95.00% (QUAL-01 and QUAL-03 are checked per PR, not only here); the CI of the closing PR is green on all three
+  1. On every PR of Phases 37-43, `cargo test --workspace` passes, clippy is clean and workspace line coverage is at or above 95.00% (QUAL-01 and QUAL-03 are checked per PR, not only here); the CI of the closing PR is green on all three
   2. The local bench (`chunk-bench`, `index-bench`, the Boost mount run, `crash_load`, test wall times), run with the Phase 37 method, shows no loss against the baseline beyond the pre-registered tolerance
   3. The dead `BlockStore` and `DedupIndex` traits and the `cas-local` crate are deleted and the workspace builds without them; a grep finds no `std::fs` storage call outside the local backend, local scratch and tests
   4. `docs/design/storage-backends.md` describes the traits, the backends and the NVMe 2.0 path; `store-format.md`, `write-log.md` and `chunk-store.md` match the code, each fact checked against it
@@ -395,9 +379,9 @@ Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 
 | v2.2 Concurrency & Store Evolution | 18-24 | 69 | Complete | 2026-11-26 |
 | v2.3 Prolly Metadata & Robustness | 25-30 | 34 | Complete (archived, not tagged) | 2026-11-29 |
 | v2.4 Commits and refs | 31-36 | 47 | Complete (archived, not tagged) | 2026-12-02 |
-| v2.5 Storage backends | 37-44 | 0 | In progress | - |
+| v2.5 Storage backends | 37-43 | 0 | In progress | - |
 
-**Execution order:** Phases run in numeric order: 37 → 38 → 39 → 40 → 41 → 42 → 44. Phase 43 starts after Phase 41 and may run beside Phase 42. Phase 39 builds its three prototypes in parallel.
+**Execution order:** Phases run in numeric order: 37 → 38 → 39 → 40 → 41 → 42 → 43. Phase 39 builds its three prototypes in parallel.
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
@@ -405,7 +389,6 @@ Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 
 | 38. Lab, mocks and conformance suite | 0/TBD | Not started | - |
 | 39. Three prototypes | 0/TBD | Not started | - |
 | 40. Bench, score and ADR | 0/TBD | Not started | - |
-| 41. Chunk store onto the traits | 0/TBD | Not started | - |
-| 42. Log, head, FORMAT and mount lock onto the traits | 0/TBD | Not started | - |
-| 43. Reference S3 backend | 0/TBD | Not started | - |
-| 44. Cleanup, docs and close-out | 0/TBD | Not started | - |
+| 41. Mount SliceFS on the new store | 0/TBD | Not started | - |
+| 42. Reference S3 backend | 0/TBD | Not started | - |
+| 43. Cleanup, docs and close-out | 0/TBD | Not started | - |
