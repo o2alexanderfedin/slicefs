@@ -159,6 +159,34 @@ impl Reader {
     /// Reads objects, in the order of the ids. The caller bounds the bytes.
     /// An object that is not there is Corrupt: the commit needs it.
     pub fn get_many(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
+        match self.read_many(ids) {
+            // With no lease the collector could delete the commit: that is no
+            // damage.
+            Err(Error::Corrupt(_)) if !self.hold_alive()? => Err(Error::LeaseLost),
+            r => r,
+        }
+    }
+
+    /// The lease of the hold is still there. True with no hold: then nobody
+    /// can tell.
+    fn hold_alive(&self) -> Result<bool> {
+        let Some(hold) = &self.hold else {
+            return Ok(true);
+        };
+        let mut h = lock(hold);
+        if h.lost {
+            return Ok(false);
+        }
+        let key = h.lease.id.to_string();
+        let alive = match self.store.get(Space::Lease, &key)? {
+            Some((v, _)) => Lease::from_bytes(&v)?.is_some_and(|l| l.id == h.lease.id),
+            None => false,
+        };
+        h.lost = !alive;
+        Ok(alive)
+    }
+
+    fn read_many(&self, ids: &[ObjectId]) -> Result<Vec<Vec<u8>>> {
         let mut out: Vec<Option<Vec<u8>>> = vec![None; ids.len()];
         let mut todo: Vec<usize> = (0..ids.len()).collect();
         for _ in 0..LOOKS {

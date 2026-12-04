@@ -85,3 +85,34 @@ fn a_hit_while_a_commit_is_on_its_way() {
     let r = Reader::open_branch(&s, "b", false).unwrap();
     assert_eq!(r.get(&r.commit().root).unwrap(), blob(3));
 }
+
+/// Finding 6. A reader slept longer than its lease lives. The tag is deleted
+/// and collected. Its read says that the lease is lost, not that data is
+/// damaged.
+#[test]
+fn a_reader_whose_hold_ended() {
+    let sim = Sim::new(1, |_, _| Fate::Go);
+    let s = store(&sim.outside());
+    let w = Writer::open(&s).unwrap();
+    let root = w.put(&blob(3)).unwrap();
+    w.publish("t", root, 0, b"").unwrap();
+    w.close().unwrap();
+    sim.run(vec![
+        Box::new(|h: Arc<Host>| {
+            let s = store(&h);
+            let r = Reader::open_tag(&s, "t", true).unwrap();
+            s.clock.sleep(300 * S);
+            let e = r.get(&r.commit().root).unwrap_err();
+            assert!(matches!(e, storage_engine::Error::LeaseLost), "{e}");
+        }),
+        Box::new(|h| {
+            let s = store(&h);
+            s.clock.sleep(5 * S);
+            s.delete_tag("t").unwrap();
+            for _ in 0..3 {
+                collect(&s, &TestRefs, &options()).unwrap();
+            }
+        }),
+    ]);
+    assert!(check_end(&sim, &Shared::default()).is_empty());
+}
