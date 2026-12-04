@@ -33,3 +33,25 @@ Median peak memory of the process (macOS) in w1: A 387 MB, B 266 MB, C 415 MB.
 
 The ranges of all three overlap in w3. Those of B and C overlap in w2 and
 w4-online.
+
+## C before and after the fixes of 39-FIX3-C.md
+
+Same settings. Old and new took turns in random order: five rounds on a local
+directory after one warm-up, three rounds on the S3 test server. All 90 runs gave
+`status=ok`. Load 11.5 to 221.9, median 25.8.
+
+Median wall time in seconds (lowest to highest):
+
+| Workload | Disk, old | Disk, new | S3, old | S3, new |
+|---|---|---|---|---|
+| w1 | 9.0 (8.0-11.7) | 9.4 (8.1-15.2) | 75.2 (72.1-81.6) | 75.6 (68.7-80.7) |
+| w2 | 3.9 (2.8-5.4) | 4.3 (3.0-4.8) | 506.1 (488.1-513.3) | 544.4 (499.3-559.6) |
+| w3 | 69.4 (65.0-70.9) | 71.6 (69.9-83.8) | 84.0 (77.6-114.8) | 87.6 (77.4-168.2) |
+| w4-full | 1.7 (1.7-1.9) | 1.8 (1.6-2.1) | 28.7 (28.6-30.9) | 29.9 (26.6-31.9) |
+| w4-online | 76.0 (69.0-82.0) | 71.7 (70.8-82.0) | 77.9 (76.3-96.3) | 80.0 (75.9-87.0) |
+
+- The ranges of old and new overlap in every row.
+- The counts of syncs and requests are the same or lower. Disk w3 used more CPU
+  (median 0.99 s old, 1.49 s new), which is small next to its wall time.
+- The disk numbers are higher than in 39-QUICK-SPEED.md, because the Mac had
+  more other work.
