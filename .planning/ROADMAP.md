@@ -335,10 +335,10 @@ Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 
 **Depends on**: Phase 40
 **Requirements**: INT-01, INT-02, INT-03, INT-04, INT-05, INT-06, INT-07
 **Success Criteria** (what must be TRUE):
-  1. `chunk-store` keeps pack, index, run, manifest and trust data in `storage-engine` with the local backend; `cargo test --workspace` gives the same results as before
-  2. Head, segments and FORMAT move to the engine; the write log stays a local journal (D1/D2); the mount lock becomes the branch writer lease, with no exists-then-write race
+  1. `chunk-store` keeps its data in `storage-engine` with the local backend (`SharedDir`); the index, run, manifest and trust files leave the store; `cargo test --workspace` passes, and the tests of deleted features are listed
+  2. Head, segments and FORMAT (as the create-once tag `sys/format`) move to the engine; the write log stays a local journal (D1/D2); the mount lock becomes the branch writer lease, with no exists-then-write race
   3. In Docker on the VersityGW emulator: machine 1 mounts its branch, copies the Boost tree and unmounts; machine 2 mounts and reads the same files from that branch, read-only. The same run passes on RustFS
-  4. Every `MemIo` fault switch of the Phase 37 inventory is kept, and each has a test that fails when the fault is removed; the crash tests and the Docker kill tests pass; no backend call runs under `Rank::Store` or a higher lock rank; no trait method reads or writes a whole file in RAM, and the bounded-memory test passes on the local backend and on the emulator
+  4. Every `MemIo` fault switch of the Phase 37 inventory is kept or re-targeted to the engine fault backend (the 2 punch switches are retired), and each has a test that fails when the fault is removed; peak RSS stays below 512 MiB and the open of a 10 GB store takes below 10 s; a crashed machine remounts its own branch without the 15 min wait (#313); the crash tests and the Docker kill tests pass; no backend call runs under `Rank::Store` or a higher lock rank; no trait method reads or writes a whole file in RAM, and the bounded-memory test passes on the local backend and on the emulator
   5. Each PR passed the full tests, clippy and the 95.00% coverage floor
 
 **Plans**: TBD
