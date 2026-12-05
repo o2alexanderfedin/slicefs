@@ -218,7 +218,7 @@ impl WalStrategy for PerOpWal {
         self.write_upto(upto.0, Instant::now() + super::WRITE_WAIT, true)
     }
 
-    /// Offline only (the switch): holds `writer` across the sync of
+    /// Offline only (the rehash switch): holds `writer` across the sync of
     /// the new segment. It waits for no record write in flight first.
     fn rotate(&self, seed: &[WalEntry]) -> Result<(), WalError> {
         // Records appended before the rotate belong to the old segment (the

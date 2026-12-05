@@ -196,7 +196,7 @@ fn store_with_garbage() -> TempDir {
         .collect();
     std::fs::write(src.join("gone.bin"), bytes).unwrap();
     let store = dir.path().join("store");
-    slicefs_cli::seed::run_seed(&store, &src).unwrap();
+    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
     let io = Arc::new(Mutex::new(slicefs_cli::content::store_io(&store).unwrap()));
     let mut meta = common::load_attached(&store, io.clone());
     meta.set_wal(create_wal(WalConfig::PerOp, &store, 100).unwrap());

@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 mod bloom;
 pub mod engine;
 pub mod file;
+#[cfg(test)]
+mod hash_tests;
 mod index;
 mod locality;
 pub mod lock_stats;
@@ -70,6 +72,13 @@ pub struct Options {
     /// writes, and `put` fails. For tools that read a store that a mount may
     /// write at the same time.
     pub read_only: bool,
+    /// The hash of the IDs of new objects. Objects of other known hashes
+    /// stay readable: each is verified with the hasher of its own tag.
+    pub hasher: &'static dyn ObjectHasher,
+    /// The FastCDC profile of the file data and metadata values of this
+    /// store. Fixed when the store is made; the caller takes it from the
+    /// store header.
+    pub profile: ChunkProfile,
     /// The index writes its memtable to a new run file when it holds this
     /// many entries (a tuning and test knob; at least 1).
     pub index_memtable_limit: usize,
@@ -139,6 +148,8 @@ impl Default for Options {
             pack_limit: 64 << 20,
             zstd_level: 3,
             read_only: false,
+            hasher: DEFAULT_HASHER,
+            profile: ChunkProfile::DEFAULT,
             index_memtable_limit: 1 << 18,
             index_bloom_bits: index::DEFAULT_BLOOM_BITS,
             index_merge_fan_in: 4,
@@ -1739,7 +1750,7 @@ impl ChunkStore {
         if self.opts.read_only {
             return Err(Error::Io(io::Error::other("the chunk store is open read-only")));
         }
-        let id = DEFAULT_HASHER.id(data);
+        let id = self.opts.hasher.id(data);
         // A failed index read counts as "not found" in every check: the
         // object is written again, and its new memtable entry hides the run
         // that could not be read. Its stats then count it as new.
@@ -3293,14 +3304,14 @@ impl ChunkStore {
         }
     }
 
-    /// The hasher of new objects: BLAKE3-256, the only hash.
+    /// The hasher of new objects.
     pub fn hasher(&self) -> &'static dyn ObjectHasher {
-        DEFAULT_HASHER
+        self.opts.hasher
     }
 
-    /// The chunk profile of the store: 4/8/32 KiB, the only profile.
+    /// The chunk profile of the store (see [`Options::profile`]).
     pub fn profile(&self) -> ChunkProfile {
-        ChunkProfile::DEFAULT
+        self.opts.profile
     }
 
     /// FastCDC cuts a run of zeros into chunks of the max size of the store
@@ -3310,7 +3321,7 @@ impl ChunkStore {
     /// files).
     pub fn zero_chunk(&self) -> &(Vec<ObjectId>, Vec<u8>) {
         self.zero.get_or_init(|| {
-            let z = vec![0u8; ChunkProfile::DEFAULT.max() as usize];
+            let z = vec![0u8; self.opts.profile.max() as usize];
             (hashers().iter().map(|h| h.id(&z)).collect(), z)
         })
     }

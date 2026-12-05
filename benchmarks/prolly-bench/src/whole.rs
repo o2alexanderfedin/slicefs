@@ -166,7 +166,7 @@ pub(crate) fn run(argv: &[String]) -> Res<()> {
     }
 
     // The version step: one commit that syncs the store tree to the next
-    // tree (`run_seed` cannot add a version to a store).
+    // tree (`run_seed_with` cannot add a version to a store).
     if let Some(next) = next_tree {
         let mut v = Version::default();
         w.sync_dir(1, next, &mut v)?;

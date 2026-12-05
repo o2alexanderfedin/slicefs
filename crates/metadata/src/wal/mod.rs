@@ -427,7 +427,7 @@ pub(crate) fn remove_segments_before(dir: &Path, id: u64) -> std::io::Result<()>
 
 /// Start segment `id + 1` next to `path` with `seed`, sync it and the
 /// directory, then delete the older segment files. The caller holds
-/// `writer` across this (offline only: the switch), with no record
+/// `writer` across this (offline only: the rehash switch), with no record
 /// write in flight. Returns the new writer,
 /// its path and id. On error before the new segment is synced, nothing is
 /// deleted (the current segment stays valid).

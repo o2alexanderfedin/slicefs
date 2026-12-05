@@ -7,7 +7,13 @@ description = "Object id, hashers, FastCDC chunk profile and external sort, shar
 
 [dependencies]
 blake3.workspace = true
+sha2.workspace = true
 fastcdc.workspace = true
+
+[features]
+# A second, test-only hasher (`hash::TestKeyedBlake3`) in the registry, for
+# tests of hash changes in the crates that use the store.
+test-hasher = []
 
 [dev-dependencies]
 tempfile.workspace = true
