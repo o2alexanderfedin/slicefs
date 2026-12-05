@@ -32,6 +32,7 @@ fn a_committed_root_loads_after_a_crash() {
     drop(meta);
 
     mem.crash();
+    assert!(mem.fired(Switch::Crash) > 0);
     let meta = DictMetadataStore::load_from_root(open(&mem), &root).unwrap();
     for (i, ino) in inos.iter().enumerate() {
         assert_eq!(meta.lookup(1, &format!("f{i}")).unwrap(), *ino);

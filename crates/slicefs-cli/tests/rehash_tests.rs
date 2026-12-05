@@ -812,6 +812,37 @@ fn a_copy_with_another_profile_rechunks() {
     assert_fresh_write_keys(&dst);
 }
 
+/// A copy to the biggest profile (owner order 2026-12-04): with 1/4/16 MiB the
+/// chunks of a 40 MiB file are larger than 1 MiB, the destination reads the
+/// same bytes, the keys are the keys of fresh writes under the new profile,
+/// and the source and the hash stay.
+#[test]
+fn a_copy_to_a_16mib_profile_rechunks() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("big.bin"), data(71, 40 << 20)).unwrap();
+    std::fs::write(src.join("small.txt"), b"ten bytes!").unwrap();
+    std::fs::write(src.join("mid.bin"), data(72, 3 << 20)).unwrap();
+    std::fs::write(src.join("mid2.bin"), data(73, 2 << 20)).unwrap();
+    let store = dir.path().join("store");
+    run_seed(&store, &src, None).unwrap();
+    let before = record(&store);
+    let files = tree(&store);
+    let huge = ChunkProfile::new(1 << 20, 4 << 20, 16 << 20).unwrap();
+    let dst = copy_path(&store);
+    let a = RehashArgs { profile: Some(huge), ..RehashArgs::new(&store, Some(&dst), None, false) };
+    let report = rehash_report_with(&a, &mut |_| {}).unwrap();
+    assert!(report.contains("chunk profile 1024/4096/16384 KiB"), "{report}");
+    assert_eq!(tree(&store), files, "the source is not changed");
+    assert_eq!(content::open_read_only(&dst).unwrap().profile(), huge);
+    assert!(marker(&dst).contains(&format!("chunks {} {} {}\n", 1 << 20, 4 << 20, 16 << 20)), "{}", marker(&dst));
+    assert!(max_object_len(&dst) > 1 << 20, "a 40 MiB file has chunks above 1 MiB");
+    assert!(marker(&dst).contains("hash blake3-256\n"), "the hash stays: {}", marker(&dst));
+    same_store(&before, &dst);
+    assert_fresh_write_keys(&dst);
+}
+
 /// A run to SHA-256 that a hook stops; the error text.
 fn stopped_run(store: &Path, stop_after: Option<Step>) -> String {
     let dst = copy_path(store);

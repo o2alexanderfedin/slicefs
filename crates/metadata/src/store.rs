@@ -2961,6 +2961,7 @@ mod tests {
             mem.fail_reads(true);
             let r = store.delete_inode(ino);
             mem.fail_reads(false);
+            assert!(mem.fired(storage::mem_shared::Switch::FailReads) > 0, "the failed pack read was the cause");
             assert!(r.is_err(), "the scan of {ino} failed");
             assert!(matches!(store.get_inode(ino), Err(MetaError::NotFound(_))), "{ino} is gone");
         }
@@ -4225,6 +4226,7 @@ mod tests {
             let b = rb.recv_timeout(LIMIT);
             let a_waited = ra.try_recv().is_err();
             mem.hold_reads(false);
+            assert!(mem.fired(storage::mem_shared::Switch::HoldReads) > 0, "a pack read was parked");
             assert!(parked, "A is in the held pack read");
             assert_eq!(b.expect("B finished while A loaded a cold directory"), (true, true, Some(f)));
             assert!(a_waited, "A was still in the cold load while B ran");
@@ -4463,6 +4465,7 @@ mod tests {
             let b = rb.recv_timeout(LIMIT);
             let a_waited = ra.try_recv().is_err();
             mem.hold_reads(false);
+            assert!(mem.fired(storage::mem_shared::Switch::HoldReads) > 0, "a pack read was parked");
             assert!(parked, "A is in the held pack read");
             assert_eq!(b.expect("B finished while A read a manifest"), (true, true));
             assert!(a_waited, "A was still in the manifest read while B ran");
@@ -4495,6 +4498,7 @@ mod tests {
         // Only what is durable is left after a crash: the root and the
         // manifest that the hot path put must read back.
         mem.crash();
+        assert!(mem.fired(storage::mem_shared::Switch::Crash) > 0);
         let cs = chunk_store::ChunkStore::on_mem(mem.clone(), chunk_store::Options::default()).unwrap();
         let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::new(cs))));
         let reloaded = DictMetadataStore::load_from_root(io, &root).unwrap();
@@ -4519,6 +4523,7 @@ mod tests {
         mem.fail_reads(true);
         store.increment_refcount(&k);
         mem.fail_reads(false);
+        assert!(mem.fired(storage::mem_shared::Switch::FailReads) > 0, "the failed pack read was the cause");
         for i in 0..3 {
             if let Ok(r) = store.commit() {
                 let saved = DictMetadataStore::load_from_root(Arc::clone(&io), &r).unwrap().get_refcount(&k);
