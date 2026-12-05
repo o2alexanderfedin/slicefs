@@ -43,20 +43,20 @@ key-decisions:
 status: complete
 duration: one session
 completed: 2026-12-05
-commits: 4
+commits: 5
 plan_head_before: 33cb073
-plan_head_after: 88f908229aa7b13a6fdcbd6fcb24637e93218b9d
+plan_head_after: a47ce1563b630c538c38216a1cee95e7ee02126e
 actuals:
   tokens: 22000
   tasks: 3
-  commits: 4
+  commits: 5
 ---
 
 # Phase 41 Plan 14: Kinds and SliceRefs Summary
 
 Every SFM1 node and every prolly node of the five maps is now a typed engine node: the front computes its links with `SliceRefs` (the same object that the collector will use) and the engine records them. An engine collect that follows `SliceRefs` keeps a 20 MiB file and the five maps of a 2,000-file store with xattrs (some spilled).
 
-`commits: 4` counts the four code commits; the commit of this summary follows.
+`commits: 5` counts the five code commits (`7345d33`, `8ad4b47`, `9e8a7c9`, `88f9082`, `a47ce15`); the commits of this summary follow.
 
 ## What was done
 
@@ -127,4 +127,4 @@ None. T-41-22: `SliceRefs` is total (proptest, 1,000 cases for each of 14 kinds,
 
 - `grep -c 'impl storage_engine::Refs for SliceRefs' crates/metadata/src/refs.rs`: 1. `grep -c 'pub fn put_kind' crates/chunk-store/src/engine.rs`: 1. `grep -c 'pub fn sfm_refs' crates/chunk-store/src/file.rs`: 1. `grep -c 'put_kind(ctx.kind' crates/prolly/src/tree.rs`: 2. `grep -c 'fn the_kind_numbers_are_fixed' crates/metadata/tests/slice_refs_tests.rs`: 1.
 - `pub const K_MANIFEST_PAGE: u8 = 9` is in `crates/metadata/src/kinds.rs`.
-- Commits 7345d33, 8ad4b47, 9e8a7c9 and 88f9082 are ancestors of HEAD.
+- Commits 7345d33, 8ad4b47, 9e8a7c9, 88f9082 and a47ce15 are ancestors of HEAD.
