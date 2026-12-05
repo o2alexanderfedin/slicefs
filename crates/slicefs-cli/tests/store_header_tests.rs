@@ -11,7 +11,7 @@ use std::path::Path;
 
 use slicefs_cli::header::{self, FORMAT_FILE};
 use slicefs_cli::mount::{start, StartArgs};
-use slicefs_cli::{content, gc, scrub, seed, stats};
+use slicefs_cli::{content, gc, rehash, scrub, seed, stats};
 use tempfile::TempDir;
 
 const INCOMPAT: &str = "incompat test-new-feature r-test\n";
@@ -55,7 +55,7 @@ fn seeded() -> TempDir {
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
-    seed::run_seed(&dir.path().join("store"), &src).unwrap();
+    seed::run_seed(&dir.path().join("store"), &src, None).unwrap();
     dir
 }
 
@@ -73,7 +73,8 @@ fn write_commands(dir: &Path) -> Vec<(&'static str, Outcome)> {
     let io = |r: std::io::Result<content::Content>| r.map(drop).map_err(|e| e.to_string());
     vec![
         ("gc", gc::gc_report(store).map(drop).map_err(|e| e.to_string())),
-        ("seed", s(seed::run_seed(store, src))),
+        ("seed", s(seed::run_seed(store, src, None))),
+        ("rehash", s(rehash::run_rehash(store, "blake3-256", false))),
         ("content::open", io(content::open(store))),
     ]
 }
@@ -149,64 +150,16 @@ fn ro_compat_flag_allows_read_commands() {
     assert_eq!(tree(&store), before, "the store tree does not change");
 }
 
-/// Every command refuses `store` with a message that has all of `parts`, and
-/// the store tree does not change.
-fn assert_refused_everywhere(dir: &Path, parts: &[&str]) {
-    let store = dir.join("store");
+/// [Ro options]: a ro_compat mount refuses `--hash`.
+#[test]
+fn ro_compat_mount_refuses_hash() {
+    let dir = seeded();
+    let store = dir.path().join("store");
+    append_line(&store, RO);
     let before = tree(&store);
-    let mut all = write_commands(dir);
-    all.extend(read_commands(dir));
-    all.push(("mount", mount(&store, &StartArgs::default())));
-    assert_refused(&all, parts);
+    let hash = StartArgs { hash: Some("blake3-256".to_string()), ..Default::default() };
+    assert_refused(&[("mount --hash", mount(&store, &hash))], &["--hash", "test-ro-feature"]);
     assert_eq!(tree(&store), before, "the store tree does not change");
-}
-
-/// INT-01 (as amended): a store that names the hash sha256 is refused by
-/// every command, with a message that names the hash. It is never read as a
-/// BLAKE3-256 store.
-#[test]
-fn a_sha256_store_is_refused_by_name() {
-    let dir = seeded();
-    let store = dir.path().join("store");
-    let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
-    assert!(text.contains("hash blake3-256\n"));
-    std::fs::write(store.join(FORMAT_FILE), text.replace("hash blake3-256\n", "hash sha256\nincompat hash-sha256 v2.3\n")).unwrap();
-    assert_refused_everywhere(dir.path(), &["this SliceFS reads only BLAKE3-256 stores; the store uses sha256"]);
-    // A store with no name of another hash can still hold SHA-256 objects:
-    // the old flag alone is refused too.
-    std::fs::write(store.join(FORMAT_FILE), format!("{text}incompat hash-sha256 v2.3\n")).unwrap();
-    assert_refused_everywhere(dir.path(), &["this SliceFS reads only BLAKE3-256 stores; the store uses sha256"]);
-    // Another unknown hash name is refused by its own name.
-    std::fs::write(store.join(FORMAT_FILE), text.replace("hash blake3-256\n", "hash md5\n")).unwrap();
-    assert_refused_everywhere(dir.path(), &["this SliceFS reads only BLAKE3-256 stores; the store uses md5"]);
-}
-
-/// INT-01 (as amended): a store with another chunk profile than 4/8/32 KiB is
-/// refused by every command, with a message that names the profile.
-#[test]
-fn a_non_default_chunk_profile_is_refused() {
-    let dir = seeded();
-    let store = dir.path().join("store");
-    append_line(&store, "chunks 16384 65536 262144\nro_compat chunk-profile v2.3\n");
-    assert_refused_everywhere(dir.path(), &["this SliceFS reads only the chunk profile 4K/8K/32K; the store uses 16/64/256 KiB"]);
-}
-
-/// `seed` has no `--hash` and no `--chunk-profile`; `mount` has neither;
-/// `rehash` is no command.
-#[test]
-fn seed_has_no_hash_or_chunk_profile_option() {
-    use clap::Parser;
-    for args in [
-        &["slicefs", "seed", "s", "src", "--hash", "blake3-256"][..],
-        &["slicefs", "seed", "s", "src", "--chunk-profile", "4/8/32"][..],
-        &["slicefs", "mount", "m", "--store", "s", "--hash", "blake3-256"][..],
-        &["slicefs", "mount", "m", "--store", "s", "--chunk-profile", "4/8/32"][..],
-    ] {
-        let e = slicefs_cli::cli::Cli::try_parse_from(args).expect_err("the option is removed");
-        assert_eq!(e.kind(), clap::error::ErrorKind::UnknownArgument, "{e}");
-    }
-    let e = slicefs_cli::cli::Cli::try_parse_from(["slicefs", "rehash", "--to", "blake3-256", "s"]).expect_err("rehash is removed");
-    assert_eq!(e.kind(), clap::error::ErrorKind::InvalidSubcommand, "{e}");
 }
 
 /// [New store]: a store with data and no header is refused by every
@@ -301,7 +254,7 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
     {
         // A 197-byte root record whose five map fields are plain values,
         // logged as the last root.
-        let (meta, io, _locks) = load_store(&store, WalConfig::PerOp).unwrap();
+        let (meta, io, _locks) = load_store(&store, WalConfig::PerOp, None).unwrap();
         let cs = std::sync::Arc::clone(io.lock().unwrap().store());
         let mut root = Vec::new();
         root.extend_from_slice(&1u64.to_le_bytes());
@@ -339,7 +292,7 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
         release: "r-test".to_string(),
     };
     let results = [
-        ("load_store", load_store(&store, WalConfig::PerOp).map(drop).map_err(|e| e.to_string())),
+        ("load_store", load_store(&store, WalConfig::PerOp, None).map(drop).map_err(|e| e.to_string())),
         ("load_store_read_only", load_store_read_only(&store, &flag).map(drop).map_err(|e| e.to_string())),
         ("mount", mount(&store, &StartArgs::default())),
     ];
@@ -356,7 +309,7 @@ fn seed_writes_the_header_first() {
     let dir = seeded();
     let text = std::fs::read_to_string(dir.path().join("store").join(FORMAT_FILE)).unwrap();
     let node = header::parse(&dir.path().join("store"), &text).unwrap().node().expect("a node line");
-    assert_eq!(text, header::marker(node));
+    assert_eq!(text, header::marker(chunk_store::DEFAULT_HASHER, node));
 }
 
 /// [Empty store reads]: stats of an empty store with no header writes
@@ -369,14 +322,18 @@ fn an_empty_store_read_writes_nothing() {
     assert!(!dir.path().join(FORMAT_FILE).exists(), "no header is written");
 }
 
-/// A command that writes an existing store (gc) refuses a path with no store and makes nothing there.
+/// A command that writes an existing store (gc, rehash) refuses a path with no store and makes nothing there.
 #[test]
 fn a_write_command_on_no_store_makes_nothing() {
     let dir = TempDir::new().unwrap();
     let (missing, empty) = (dir.path().join("missing"), dir.path().join("empty"));
     std::fs::create_dir_all(&empty).unwrap();
     for store in [&missing, &empty] {
-        let results = [("gc", gc::gc_report(store).map(drop).map_err(|e| e.to_string()))];
+        let s = |r: Result<(), Box<dyn std::error::Error>>| r.map_err(|e| e.to_string());
+        let results = [
+            ("gc", gc::gc_report(store).map(drop).map_err(|e| e.to_string())),
+            ("rehash", s(rehash::run_rehash(store, "blake3-256", false))),
+        ];
         assert_refused(&results, &["failed to load segments: store not found at"]);
     }
     assert!(!missing.exists(), "no directory is made");

@@ -36,6 +36,9 @@ tracing        = { workspace = true }
 serde          = { workspace = true }
 serde_json     = { workspace = true }
 parking_lot    = { workspace = true }
+# The old-to-new map of `rehash --dry-run`, in the system temp dir (not in
+# the store, which a dry-run does not write).
+tempfile       = { workspace = true }
 
 # Models of the lock protocol: built only with `--cfg loom`, never in a normal build.
 [target.'cfg(loom)'.dependencies]
@@ -46,7 +49,9 @@ loom = "0.7"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(kani)'] }
 
 [dev-dependencies]
-tempfile = { workspace = true }
+# Registers a second hasher (`chunk_store::hash::TestKeyedBlake3`) for tests
+# of a change of the write hash.
+chunk-store = { path = "../chunk-store", features = ["test-hasher"] }
 # The metadata trees are rebuilt in `boundary_salt_tests` to check their
 # cuts against the salt of the store.
 prolly = { path = "../prolly" }

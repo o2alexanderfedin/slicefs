@@ -113,6 +113,8 @@ fn mount(store: &Path, mp: &Path, workers: usize) -> Mounted {
             slicefs_cli::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS,
             0,
             0,
+            None,
+            None,
             DirtyConfig::default(),
             Some(workers),
             64 << 20,
@@ -197,7 +199,7 @@ fn setup() -> (TempDir, PathBuf, PathBuf) {
     fs::create_dir_all(&src).unwrap();
     fs::write(src.join("seed.txt"), b"seed-file\n").unwrap();
     let store = dir.path().join("store");
-    slicefs_cli::seed::run_seed(&store, &src).unwrap();
+    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
     let mp = dir.path().join("mnt");
     wait_container_age();
     (dir, store, mp)

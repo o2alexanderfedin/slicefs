@@ -34,7 +34,7 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src).unwrap();
+    run_seed(&store, &src, None).unwrap();
     let main = head(&store).owner;
     (dir, store, main)
 }
