@@ -65,7 +65,7 @@ impl LogHome for DirHome {
     fn lock(&self, key: &str) -> Result<Box<dyn Any + Send + Sync>> {
         fs::create_dir_all(&self.dir)?;
         let lock = File::create(self.dir.join(format!("{key}.lock")))?;
-        match lock.try_lock() {
+        match storage::try_lock_brief(&lock) {
             Ok(()) => Ok(Box::new(lock)),
             Err(TryLockError::WouldBlock) => Err(Error::BranchBusy),
             Err(TryLockError::Error(e)) => Err(e.into()),

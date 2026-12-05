@@ -461,7 +461,10 @@ fn copy_and_switch(
 ) -> Result<String, Error> {
     let fail = |e: &dyn std::fmt::Display| before_switch(dst, e);
     // Step 3: the copy (the open removes a stale `rehash-tmp`).
-    let (cs_dst, log) = content::open_copy_target(dst, &crate::host::selected_branch()?, crate::host::selected_local())?;
+    // With `--local-dir` the journal of the copy is in a folder of its own: the
+    // journal of the source (the same branch name) is in `--local-dir` itself.
+    let copy_local = crate::host::selected_local().map(|d| d.join("rehash-copy"));
+    let (cs_dst, log) = content::open_copy_target(dst, &crate::host::selected_branch()?, copy_local.as_deref())?;
     let before = gc::store_usage(args.src);
     let map_dir = dst.join(REHASH_TMP_DIR);
     let mut on_stats = |s: &Stats| progress(&copy_line(s));
