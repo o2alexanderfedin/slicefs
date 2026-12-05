@@ -16,10 +16,18 @@
 //! tree, with the time, node and message as they are. Its parents: a live
 //! parent by its new hash (the copy runs parents first), a parent that is not
 //! live by its old hash (it is not in the copy, so it reads as pruned,
-//! CMT-03). The head and the refs name the new commits, and the `parent` of a
-//! ref gets the new hash by the same rule. The new store keeps the node ID
-//! and the boundary salt of the source: the commit objects carry the node ID,
-//! and the salt is the key of the trees.
+//! CMT-03). The branch of the head and every other kept ref (a branch, a tag
+//! or a pin; not a temporary branch) name the new commits, with the engine
+//! name and the note of the old ref as they are: a note holds a ref ID and no
+//! object key, so the properties and the `parent` ref of a ref do not change.
+//! The new store keeps the node ID and the boundary salt of the source: the
+//! commit objects carry the node ID, and the salt is the key of the trees.
+//!
+//! The refs are the refs of the start of the run (one listing, before any
+//! write). A ref command takes no store lock, so a ref can change in `<src>`
+//! while the copy runs; the refs are listed again before the done tag, and a
+//! difference (a new ref, a ref that moved or is gone) stops the run: `<dst>`
+//! is not done.
 //!
 //! The command holds the exclusive store lock of `<dst>` and the shared lock
 //! of `<src>` from the start to the end. It refuses while a mount writes
@@ -44,18 +52,27 @@
 //!    then the commit objects; then a sync of the new chunk store. A crash
 //!    leaves objects in `<dst>`, which is not done and is refused at open.
 //! 4. The switch: one commit of the branch of `<dst>` (the branch that
-//!    `--branch` names, default this host), whose head record has the new
-//!    head and registry. It is the last write before the marker. A crash
-//!    leaves the commit; the copy is still not done. An unfinished copy has
-//!    a header, objects, and no commit of the branch.
+//!    `--branch` names, default this host), whose head is the new head
+//!    commit, with the note of the old branch. Its engine commit holds every
+//!    copied object. A crash leaves the commit; the copy is still not done.
+//!    An unfinished copy has a header, objects, and no commit of the branch.
+//!
+//!    The other refs follow the switch: each is made under its engine name,
+//!    from a held reader of the commit of the switch (a branch by a fork at
+//!    the new commit, a tag or a pin by a publish), so it takes the packs of
+//!    the copy and no object is written. A name that is there with the new
+//!    commit and the same note counts as done; a name with another commit or
+//!    note stops the run (the directory is not a copy of this source). A
+//!    crash leaves some of the refs; the copy is not done.
 //! 5. The tag `sys/rehash-done`, made last (it is durable when it exists).
 //!    From here `<dst>` opens like any store.
 //! 6. `rehash-tmp` is removed and the report is made.
 //!
 //! The same command again after a crash at any step finishes the job: the
 //! walk starts again from the first value, an object that is in `<dst>`
-//! already is a hit (the chunk store drops a duplicate), and the switch and
-//! the marker are written again. An error that is not a crash (a damaged
+//! already is a hit (the chunk store drops a duplicate), the switch is
+//! written again, the refs that are there are kept and the others are made,
+//! and the marker is written. An error that is not a crash (a damaged
 //! object or a failed read in `<src>`, a failed write) removes `rehash-tmp`;
 //! it leaves `<dst>` not done, and its message says to run the command again.
 //! A rerun on a copy that is done does nothing: its head may have moved since.
@@ -74,7 +91,7 @@ use std::time::Duration;
 
 use chunk_store::{hasher_by_name, ChunkProfile, ObjectHasher};
 use metadata::commit::{read_commit, write_commit, Commit};
-use metadata::names::RefInfo;
+use metadata::names::{Copied, RefInfo, RefKind, RefMap};
 use metadata::rehash::{rehash_roots, Mode, RehashError, RehashOptions, RootSet, Stats};
 use metadata::commit::Head;
 use metadata::store_io::{NodeReader, NodeWriter};
@@ -99,6 +116,8 @@ pub enum Step {
     Synced,
     /// The commit of the branch of the copy is written.
     Switched,
+    /// Every other ref of the source is made in the copy.
+    Refs,
     /// The tag `sys/rehash-done` is made.
     Done,
 }
@@ -126,13 +145,21 @@ pub struct RehashArgs<'a> {
     /// For crash tests: stop the copy after this many written values.
     #[doc(hidden)]
     pub stop_after_values: Option<u64>,
+    /// For crash tests: stop the copy of the refs after this many refs of the
+    /// source are done (made, or found made by an earlier run).
+    #[doc(hidden)]
+    pub stop_after_refs: Option<u64>,
+    /// For tests: called at the start of each step of a real run, before a stop
+    /// hook is looked at (a test changes the source here).
+    #[doc(hidden)]
+    pub on_step: Option<&'a dyn Fn(Step)>,
 }
 
 impl<'a> RehashArgs<'a> {
     /// A run with progress lines every [`PROGRESS_EVERY`], no hooks, and the
     /// profile of `src`.
     pub fn new(src: &'a Path, dst: Option<&'a Path>, to: Option<&'a str>, dry_run: bool) -> Self {
-        RehashArgs { src, dst, to, profile: None, dry_run, progress_every: PROGRESS_EVERY, stop_after: None, stop_after_values: None }
+        RehashArgs { src, dst, to, profile: None, dry_run, progress_every: PROGRESS_EVERY, stop_after: None, stop_after_values: None, stop_after_refs: None, on_step: None }
     }
 }
 
@@ -169,6 +196,9 @@ impl std::error::Error for HookStop {}
 
 /// Stop here if the hook asks for it.
 fn hook(args: &RehashArgs<'_>, step: Step) -> Result<(), Error> {
+    if let Some(f) = args.on_step {
+        f(step);
+    }
     if args.stop_after == Some(step) {
         return Err(Box::new(HookStop(format!("rehash stopped after step {step:?} (test hook)"))));
     }
@@ -276,7 +306,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     // The refs that a copy keeps: the branches, the tags and the pins (a
     // temporary branch is not a kept ref).
     let refs_src = content::ref_map(src)?;
-    let infos = refs_src.list(&[metadata::names::RefKind::Branch, metadata::names::RefKind::Tag, metadata::names::RefKind::Pin])?;
+    let infos = list_kept(&refs_src)?;
     let old = collect_old(&cs_src, &infos, &head)?;
     progress("rehash: checks passed");
 
@@ -316,7 +346,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     // Steps 3 to 6. An error that is not a test-hook stop (a crash leaves
     // its files) removes the temp files of the run, best effort: the error
     // of the run is the one returned.
-    let r = copy_and_switch(args, dst, target, target_profile, &cs_src, &old, &head, &state.note, infos.len(), tree_salt, progress);
+    let r = copy_and_switch(args, dst, target, target_profile, &cs_src, &old, &head, &state.note, &refs_src, &infos, tree_salt, progress);
     if let Err(e) = &r
         && !e.is::<HookStop>()
     {
@@ -329,7 +359,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
 /// indices of its live parents (review IN-03). The time, the node, the
 /// message (up to 64 KiB) and the parents that are not live are read again
 /// when the commit is rewritten, one commit at a time, so the run never holds
-/// all commit bodies at once (up to 1.2 GB at the registry cap).
+/// all commit bodies at once.
 struct LiveCommit {
     key: ObjectKey,
     tree: ObjectKey,
@@ -339,13 +369,15 @@ struct LiveCommit {
 
 /// What a run reads before it writes: the commits to rewrite and their trees.
 ///
-/// The RAM of this state is bounded by the registry cap: at most
-/// `MAX_REFS` + 1 live commits (16,385), each a [`LiveCommit`] of about
-/// 100 bytes plus 4 bytes per live parent (at most 255 parents), and one
-/// index entry per commit while it is built. So at most about 20 MB, and
-/// about 3 MB for commits with one parent each. The rewrite adds the
-/// old-to-new map of the commits (two keys per commit, about 70 bytes) and
-/// the stack of [`parents_first`] (at most one 16-byte frame per commit).
+/// The RAM of this state grows with the count of refs, not with the size of
+/// the store: one live commit for the head and each distinct ref target, each
+/// a [`LiveCommit`] of about 100 bytes plus 4 bytes per live parent (at most
+/// 255 parents), and one index entry per commit while it is built. The
+/// listing of the refs (`infos`) holds, for each ref, its name, its note (at
+/// most 8 KiB, about 100 bytes in practice) and its commit record, with no
+/// pack list. The rewrite adds the old-to-new map of the commits (two keys per
+/// commit, about 70 bytes) and the stack of [`parents_first`] (at most one
+/// 16-byte frame per commit).
 struct Old {
     /// The distinct trees, the tree of the head commit first.
     roots: RootSet,
@@ -359,16 +391,15 @@ fn live_parents(parents: &[ObjectKey], index: &HashMap<ObjectKey, u32>) -> Vec<u
     parents.iter().filter_map(|p| index.get(p).copied()).collect()
 }
 
-/// Read the head commit and the commit of every ref (the one root function
-/// reads the same set: `Registry::gc_roots`) from the source store `cs`. A
-/// commit that is missing or does not decode refuses the run; nothing is
-/// written yet. The keys of the
-/// live commits come from the registry with no read, so each commit is read
-/// once here, and only its key, tree and live parents stay in RAM.
+/// Read the head commit and the commit of every kept ref from the source
+/// store `cs`. A commit that is missing or does not decode refuses the run;
+/// nothing is written yet. The keys of the live commits come from the listing
+/// of the refs with no read, so each commit is read once here, and only its
+/// key, tree and live parents stay in RAM.
 fn collect_old(cs: &content::Content, refs: &[RefInfo], head: &Head) -> Result<Old, Error> {
     let mut io = NodeReader(Arc::clone(cs));
     // The index of each live commit: the head commit, then each distinct
-    // ref target in registry order (the order of `commits` below).
+    // ref target in the order of the listing (the order of `commits` below).
     let mut index: HashMap<ObjectKey, u32> = HashMap::new();
     index.insert(head.commit, 0);
     for e in refs {
@@ -445,6 +476,71 @@ fn parents_first(commits: &[LiveCommit]) -> Vec<usize> {
     order
 }
 
+/// The kinds of ref that a copy keeps: a temporary branch is not kept.
+const KEPT: [RefKind; 3] = [RefKind::Branch, RefKind::Tag, RefKind::Pin];
+
+/// The kept refs of `refs`, in the order of their IDs. The pack list of each
+/// engine commit is dropped: a run needs the name, the note and the commit
+/// object of a ref, and a pack list grows with the store while a run keeps
+/// every ref for its whole time.
+fn list_kept(refs: &RefMap) -> Result<Vec<RefInfo>, Error> {
+    let mut infos = refs.list(&KEPT)?;
+    for info in &mut infos {
+        info.head.packs = Vec::new();
+    }
+    Ok(infos)
+}
+
+/// The engine names (branch or tag space, then the name) of the refs of `after`
+/// that are not in `before` with the same commit and the same note, and of
+/// those of `before` that are gone: sorted, each once.
+fn changed_refs(before: &[RefInfo], after: &[RefInfo]) -> Vec<String> {
+    type Key = (bool, String);
+    let index = |refs: &[RefInfo]| -> HashMap<Key, (ObjectKey, Vec<u8>)> {
+        refs.iter().map(|r| ((r.kind == RefKind::Branch, r.engine_name.clone()), (r.commit_key(), r.head.note.clone()))).collect()
+    };
+    let (was, is) = (index(before), index(after));
+    let mut out: Vec<String> = was.iter().filter(|(k, v)| is.get(*k) != Some(*v)).map(|(k, _)| k.1.clone()).collect();
+    out.extend(is.keys().filter(|k| !was.contains_key(*k)).map(|k| k.1.clone()));
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Step 4b: make every kept ref of the source except the branch of the switch
+/// in the copy. Gives the count of refs done (made, or made by an earlier run).
+/// A name that is in the copy with another commit or other properties refuses
+/// the run: the directory is not a copy of this source.
+fn copy_refs(args: &RehashArgs<'_>, dst: &Path, host: &str, infos: &[RefInfo], commit_map: &HashMap<ObjectKey, ObjectKey>) -> Result<u64, Error> {
+    let refs_dst = content::copy_ref_map(dst)?;
+    let copier = refs_dst.copier(host)?;
+    let mut done = 0u64;
+    let r = (|| -> Result<(), Error> {
+        for info in infos.iter().filter(|i| !(i.kind == RefKind::Branch && i.engine_name == host)) {
+            let new = commit_map.get(&info.commit_key()).ok_or_else(|| format!("rehash: the commit of the ref {} was not copied", info.engine_name))?;
+            let made = copier.copy(info, *new).map_err(|e| format!("rehash stopped in the copy of the refs: {e}. The copy in {} is not done; run the same command again to finish it.", dst.display()))?;
+            if made == Copied::Differs {
+                return Err(format!(
+                    "rehash refused: the {} {} is in {} with another commit or other properties than the copy of the ref of the source. It is not a copy of this source: remove it and run the command again.",
+                    info.kind.name(),
+                    info.engine_name,
+                    dst.display()
+                )
+                .into());
+            }
+            done += 1;
+            if args.stop_after_refs == Some(done) {
+                return Err(Box::new(HookStop(format!("rehash stopped after {done} refs (test hook)"))));
+            }
+        }
+        Ok(())
+    })();
+    let closed = copier.close();
+    r?;
+    closed?;
+    Ok(done)
+}
+
 /// The error text of a stop before the switch.
 fn before_switch(dst: &Path, e: impl std::fmt::Display) -> String {
     format!("rehash stopped before the switch: {e}. The copy in {} is not done and is refused at open; run the same slicefs rehash command again to finish it.", dst.display())
@@ -461,7 +557,8 @@ fn copy_and_switch(
     old: &Old,
     head: &Head,
     note: &[u8],
-    ref_count: usize,
+    refs_src: &RefMap,
+    infos: &[RefInfo],
     tree_salt: Option<[u8; 32]>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, Error> {
@@ -508,21 +605,41 @@ fn copy_and_switch(
     }
     w.result().map_err(|e| fail(&format!("commit object write failed: {e}")))?;
     // The head names the new head commit. The note of the branch is copied as
-    // it is: it holds no object key. (The other refs of the store are made in
-    // the copy by plan 41-34.)
+    // it is: it holds no object key. The other refs are made after the switch.
     let new_head = commit_map[&head.commit];
     hook(args, Step::Copied)?;
     cs_dst.sync().map_err(|e| fail(&e))?;
     progress("rehash: synced");
     hook(args, Step::Synced)?;
 
-    // Step 4: the switch. Every object that the head and the registry reach
+    // Step 4: the switch. Every object that the head and the other refs reach
     // is durable (the sync above). The journal is empty (a new store), so the
-    // commit of the head record is all that the branch holds.
+    // commit of the head is all that the branch holds.
     let switch_failed = |e: &dyn std::fmt::Display| format!("rehash stopped in the switch: {e}. The copy in {} is not done; run the same command again to finish it.", dst.display());
     cs_dst.commit_branch(&log, chunk_store::ObjectId(new_head.0), metadata::kinds::K_COMMIT, note, None).map_err(|e| switch_failed(&e))?;
     progress("rehash: switch");
     hook(args, Step::Switched)?;
+
+    // The other refs: each is made in the copy with its engine name and its
+    // note as they are, at the new commit of its old commit. They take the
+    // packs of the commit of the switch, which holds every copied object.
+    let host = crate::host::selected_branch()?;
+    let refs_done = copy_refs(args, dst, &host, infos, &commit_map)?;
+    progress(&format!("rehash: refs: {refs_done} more refs copied"));
+    hook(args, Step::Refs)?;
+    // The source can change while the copy runs: a ref command takes no store
+    // lock. The copy has the refs of the start of the run, so it is refused as
+    // done when they are not the refs of the end.
+    let moved = changed_refs(infos, &list_kept(refs_src)?);
+    if !moved.is_empty() {
+        return Err(format!(
+            "rehash stopped: the refs of {} changed while the copy ran ({}). The copy in {} is not done and is refused at open; remove it and run the command again.",
+            args.src.display(),
+            moved.join(", "),
+            dst.display()
+        )
+        .into());
+    }
 
     // Step 5: the done marker, last.
     header::write_done(&cs_dst)?;
@@ -537,7 +654,7 @@ fn copy_and_switch(
     let after = gc::store_usage(dst);
     let name = target.name();
     let lines = [
-        format!("Rehash to {name}, chunk profile {profile}: {} roots ({} refs), copied into {}.", stats.roots_total, ref_count, dst.display()),
+        format!("Rehash to {name}, chunk profile {profile}: {} roots ({} refs), copied into {}.", stats.roots_total, infos.len(), dst.display()),
         format!("Read: {} values, {} bytes; each object read was verified.", stats.values_read, stats.bytes_read),
         format!("Written: {} values; objects put: {} ({} bytes before compression).", stats.values_written, stats.objects_written, stats.stored_bytes_written),
         format!("Stale refcount rows dropped: {}. The source store was not changed.", stats.stale_refcounts),

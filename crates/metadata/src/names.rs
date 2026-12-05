@@ -968,7 +968,7 @@ impl RefMap {
         let engine_name = engine_name_of(&props);
         let reader = self.hold(src)?;
         let root = reader.commit().root;
-        let made = self.adopt(&reader, root, reader.commit().kind, kind == RefKind::Branch, &engine_name, &props);
+        let made = props.encode().map_err(RefError::from).and_then(|note| self.adopt(&reader, root, reader.commit().kind, kind == RefKind::Branch, &engine_name, &note));
         let _ = reader.close();
         made?;
         self.get(kind, &engine_name)
@@ -1015,28 +1015,36 @@ impl RefMap {
             }
             Ok::<(), RefError>(())
         })();
-        let made = checked.and_then(|()| self.adopt(&reader, ObjectId(commit.0), K_COMMIT, branch, engine_name, props));
+        let made = checked.and_then(|()| self.adopt(&reader, ObjectId(commit.0), K_COMMIT, branch, engine_name, &props.encode()?));
         let _ = reader.close();
         made
     }
 
     /// The engine step of a clone, a pin and a tag: a branch from a held
     /// reader (`branch`), or a tag. `reader` must stay open until it returns.
-    fn adopt(&self, reader: &Reader, root: ObjectId, kind: u8, branch: bool, engine_name: &str, props: &Props) -> Result<(), RefError> {
+    fn adopt(&self, reader: &Reader, root: ObjectId, kind: u8, branch: bool, engine_name: &str, note: &[u8]) -> Result<(), RefError> {
         if kind != K_COMMIT {
             return Err(RefError::Failed(format!("the root of the commit has the kind {kind}, not {K_COMMIT}")));
         }
-        let note = props.encode()?;
         if branch {
             let take = Take { own: &|_| false, force: false, on_wait: &|_, _, _| {}, on_force: &|_| {} };
-            let w = Writer::open_branch_from(&self.store, engine_name, reader, root, kind, &note, &mut |_, _| Ok(()), &take).map_err(|e| engine_err(e, engine_name))?;
+            let w = Writer::open_branch_from(&self.store, engine_name, reader, root, kind, note, &mut |_, _| Ok(()), &take).map_err(|e| engine_err(e, engine_name))?;
             w.close().map_err(|e| RefError::Failed(format!("closing the new branch {engine_name} failed: {e}")))
         } else {
             let w = Writer::open_bare(&self.store).map_err(|e| RefError::Failed(e.to_string()))?;
-            let made = w.publish_from(engine_name, reader, root, kind, &note).map(|_| ()).map_err(|e| engine_err(e, engine_name));
+            let made = w.publish_from(engine_name, reader, root, kind, note).map(|_| ()).map_err(|e| engine_err(e, engine_name));
             let closed = w.close().map_err(|e| RefError::Failed(format!("closing the tag writer failed: {e}")));
             made.and(closed)
         }
+    }
+
+    /// A copier of refs into this map from another store (`slicefs rehash`).
+    /// `holder` is the engine name of a branch of this store whose last commit
+    /// holds every object that the copied refs name: the copied refs take its
+    /// packs. The copier holds that commit until [`RefCopy::close`].
+    pub fn copier(&self, holder: &str) -> Result<RefCopy<'_>, RefError> {
+        let reader = Reader::open_branch(&self.store, holder, true).map_err(|e| RefError::Failed(format!("the branch {holder}: {e}")))?;
+        Ok(RefCopy { map: self, reader })
     }
 
     /// Deletes a ref. A branch that a writer holds is `Busy`. The name stays
@@ -1086,6 +1094,52 @@ impl RefMap {
         })();
         let _ = cs.close();
         walked
+    }
+}
+
+/// The result of one [`RefCopy::copy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Copied {
+    /// The ref was made.
+    Made,
+    /// The name was there, with this commit and these properties (an earlier,
+    /// unfinished run made it).
+    Same,
+    /// The name is there with another commit or other properties: nothing was
+    /// changed.
+    Differs,
+}
+
+/// Copies refs of another store into a [`RefMap`], with their names and
+/// properties as they are (see [`RefMap::copier`]).
+pub struct RefCopy<'a> {
+    map: &'a RefMap,
+    reader: Reader,
+}
+
+impl RefCopy<'_> {
+    /// Makes the ref `src` of the other store here: the same engine name, the
+    /// note of `src` as it is (it holds no object key), at the commit object
+    /// `commit` (the copy of the commit of `src`). A branch, a tag or a pin is
+    /// copied; a temporary branch is not a kept ref. A name that is there is
+    /// not changed: it is [`Copied::Same`] or [`Copied::Differs`].
+    pub fn copy(&self, src: &RefInfo, commit: ObjectKey) -> Result<Copied, RefError> {
+        let branch = match src.kind {
+            RefKind::Branch => true,
+            RefKind::Tag | RefKind::Pin => false,
+            RefKind::Temp => return Err(RefError::Failed(format!("{} is a temporary branch: it is not copied", src.engine_name))),
+        };
+        if let Some(there) = self.map.info(branch, &src.engine_name)? {
+            let same = there.commit_key() == commit && there.head.note == src.head.note;
+            return Ok(if same { Copied::Same } else { Copied::Differs });
+        }
+        self.map.adopt(&self.reader, ObjectId(commit.0), K_COMMIT, branch, &src.engine_name, &src.head.note)?;
+        Ok(Copied::Made)
+    }
+
+    /// Lets go of the held commit.
+    pub fn close(self) -> Result<(), RefError> {
+        self.reader.close().map_err(|e| RefError::Failed(format!("closing the held commit failed: {e}")))
     }
 }
 

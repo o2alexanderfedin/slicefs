@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use chunk_store::ChunkStore;
 use metadata::commit::read_head;
-use metadata::names::{check_user_name, Fresh, LogItem, NameError, Props, RefError, RefId, RefKind, RefMap};
+use metadata::names::{check_user_name, Copied, Fresh, LogItem, NameError, Props, RefError, RefId, RefKind, RefMap};
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::StoreIo;
 use metadata::wal::{create_wal, WalConfig};
@@ -239,4 +239,42 @@ fn a_ref_change_is_durable_at_the_name_swap() {
     // The records are in the shared store: a third handle made after the
     // process of the first would see the same.
     assert_eq!(map(dir.path()).list_all().unwrap().len(), ids.len());
+}
+
+/// A copier makes the refs of another store with their names and notes as they
+/// are, on the packs of a holder branch; a name that is there is not changed.
+#[test]
+fn a_copier_makes_a_ref_once_and_reports_a_name_that_differs() {
+    let (a, b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let from = map(a.path());
+    let user = BTreeMap::from([("owner".to_owned(), "ann".to_owned())]);
+    let side = from.create_branch(Some("side"), user, Some(4_000_000_000), fresh(1)).unwrap();
+    let temp = from.create_temp(None, fresh(2)).unwrap();
+
+    source(b.path(), "holder", &["a", "b"]);
+    let to = map(b.path());
+    let holder = to.resolve("holder", |_| true).unwrap();
+    let copier = to.copier("holder").unwrap();
+    // A temporary branch is not copied.
+    assert!(matches!(copier.copy(&temp, holder.commit_key()), Err(RefError::Failed(_))));
+    assert_eq!(copier.copy(&side, holder.commit_key()).unwrap(), Copied::Made);
+    assert_eq!(copier.copy(&side, holder.commit_key()).unwrap(), Copied::Same);
+    // The same name with other properties, or on another commit, is not changed.
+    let mut other = side.clone();
+    other.head.note[1] ^= 1;
+    assert_eq!(copier.copy(&other, holder.commit_key()).unwrap(), Copied::Differs);
+    let mut head_key = holder.commit_key();
+    head_key.0[0] ^= 1;
+    assert_eq!(copier.copy(&side, head_key).unwrap(), Copied::Differs);
+    // A commit that the holder does not have is an error, and no ref is made.
+    let mut tag = side.clone();
+    (tag.kind, tag.engine_name) = (RefKind::Tag, "v1".to_owned());
+    assert!(copier.copy(&tag, head_key).is_err());
+    copier.close().unwrap();
+
+    let copied = to.resolve("side", |k| k == RefKind::Branch).unwrap();
+    assert_eq!((copied.id, &copied.props, copied.engine_name.as_str()), (side.id, &side.props, "side"));
+    assert_eq!(copied.commit_key(), holder.commit_key());
+    assert_eq!(files_of(&to, &copied), ["a", "b"]);
+    assert!(to.resolve("v1", |_| true).is_err(), "the failed copy made no ref");
 }

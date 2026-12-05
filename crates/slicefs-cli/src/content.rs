@@ -532,6 +532,19 @@ fn ref_map_for(store: &Path, write: bool) -> std::io::Result<metadata::names::Re
     Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt))
 }
 
+/// The refs of the copy `store` that `slicefs rehash` makes (`header::check_copy_target`:
+/// a copy that is not done is not refused). The map takes no lease and no lock;
+/// the caller holds the store lock of the copy.
+pub fn copy_ref_map(store: &Path) -> std::io::Result<metadata::names::RefMap> {
+    let header = header::check_copy_target(store)?;
+    let salt = header.boundary_salt();
+    let node = header.node().ok_or_else(|| std::io::Error::other("the store header has no node line"))?;
+    let hasher = hasher_of(store, Some(&header))?;
+    let opts = front_options(hasher, Some(&header), false);
+    let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt))
+}
+
 /// The node store of the branch `branch` for reading only: a reader of its
 /// head commit (`Reader::open_branch`), and the head commit. `None` for the
 /// commit: the branch has no commit. The header check comes first
