@@ -314,6 +314,16 @@ impl Store {
         }
     }
 
+    /// True when a writer holds the lease of the branch now (the lease is not
+    /// proved alive: a dead writer's lease counts until it is taken over).
+    /// NotFound when the branch is not there or was deleted.
+    pub fn branch_leased(&self, name: &str) -> Result<bool> {
+        match self.get_branch(&key_of(name)?)? {
+            Some((Some(b), _)) => Ok(b.lease.is_some()),
+            _ => Err(Error::NotFound),
+        }
+    }
+
     /// The head of a branch. NotFound when nobody committed.
     pub fn branch(&self, name: &str) -> Result<Commit> {
         let record = self.get_branch(&key_of(name)?)?.and_then(|(b, _)| b);

@@ -458,6 +458,19 @@ impl ChunkStore {
         })
     }
 
+    /// Commits `root` to the branch of this front with no journal: for a
+    /// branch that a command made (`Writer::open_branch_new`) and that has no
+    /// write log. Objects first, as in [`ChunkStore::commit_branch`]. No lock
+    /// of the store may be held.
+    pub fn commit_plain(&self, root: ObjectId, kind: u8, note: &[u8]) -> Result<Commit> {
+        assert_none_at_least(Rank::Store);
+        self.check_write()?;
+        self.with_writer(|w| {
+            w.flush()?;
+            w.commit(root, kind, note)
+        })
+    }
+
     /// The head of the branch that this front writes: the commit that the
     /// last open or commit gave. `None` for a front that has no branch, or a
     /// branch with no commit.

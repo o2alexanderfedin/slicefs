@@ -224,3 +224,24 @@ fn a_collect_between_hold_and_fork_keeps_the_packs() {
     let r = Reader::open_branch(&s, "b", false).unwrap();
     assert!(read_all(&r).unwrap() > 0);
 }
+
+#[test]
+fn a_new_branch_is_made_once_and_a_taken_name_is_refused() {
+    let s = world();
+    let w = Writer::open_branch_new(&s, "n", &mut |_, _| Ok(())).unwrap();
+    assert!(matches!(s.branch("n"), Err(Error::NotFound)), "no commit yet");
+    assert!(s.branch_leased("n").unwrap(), "the writer holds the lease");
+    // A second maker of the same name is refused while the first holds it.
+    assert!(matches!(Writer::open_branch_new(&s, "n", &mut |_, _| Ok(())), Err(Error::NameTaken)));
+    let root = put_tree(&w, &shape(&mut Rng::new(3), 10), &mut || Ok(())).unwrap();
+    w.commit(root, 2, b"first").unwrap();
+    w.close().unwrap();
+    // The branch is free and has a commit: it is still no name to make again.
+    assert!(!s.branch_leased("n").unwrap());
+    assert!(matches!(Writer::open_branch_new(&s, "n", &mut |_, _| Ok(())), Err(Error::NameTaken)));
+    // A deleted name is taken too, and a name that was never there is not.
+    s.delete_branch("n").unwrap();
+    assert!(matches!(Writer::open_branch_new(&s, "n", &mut |_, _| Ok(())), Err(Error::NameTaken)));
+    assert!(matches!(s.branch_leased("n"), Err(Error::NotFound)));
+    Writer::open_branch_new(&s, "m", &mut |_, _| Ok(())).unwrap().close().unwrap();
+}

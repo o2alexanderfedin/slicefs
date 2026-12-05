@@ -354,7 +354,23 @@ impl Writer {
         let first = Self::adopted(store, from, root, kind, note)?;
         let id = WriterId(store.random()?);
         Self::open_marked(store, key.clone(), id, || {
-            Self::create_branch(store, &key, id, &first, before)
+            Self::create_branch(store, &key, id, Some(&first), before)
+        })
+    }
+
+    /// Makes a new branch with no commit and its writer. The name must have no
+    /// record at all: a branch that is there (free or not) or a deleted name
+    /// gives NameTaken, in the same swap that makes the branch, so two callers
+    /// cannot both make it. `before` is as in [`Writer::open_branch`].
+    pub fn open_branch_new(
+        store: &Store,
+        name: &str,
+        before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
+    ) -> Result<Writer> {
+        let key = key_of(name)?;
+        let id = WriterId(store.random()?);
+        Self::open_marked(store, key.clone(), id, || {
+            Self::create_branch(store, &key, id, None, before)
         })
     }
 
@@ -427,7 +443,7 @@ impl Writer {
         store: &Store,
         key: &str,
         id: WriterId,
-        first: &Commit,
+        first: Option<&Commit>,
         before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
     ) -> Result<(Branch, Version)> {
         if store.get_branch(key)?.is_some() {
@@ -440,8 +456,8 @@ impl Writer {
                 id,
                 ..Lease::default()
             }),
-            head: Some(first.clone()),
-            marks: vec![first.mark],
+            head: first.cloned(),
+            marks: first.map(|c| c.mark).into_iter().collect(),
         };
         match swap_sure(&*store.values, Space::Branch, key, None, &new.to_bytes()) {
             Ok(v) => Ok((new, v)),
