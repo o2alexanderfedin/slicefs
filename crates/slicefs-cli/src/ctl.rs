@@ -399,6 +399,11 @@ fn change<D, T>(
     if fs.is_read_only() {
         return Err(read_only_refusal(fs, store));
     }
+    // A change is one record of the write log, so it would look done. After
+    // a lost lease no commit can take it (see `SliceFsFilesystem::refuses_changes`).
+    if fs.content().is_failed() {
+        return Err(crate::lease::LOST_REFUSAL.into());
+    }
     let now = crate::roots::Now::read();
     let decide_now = || {
         let registry = fs.meta().registry();

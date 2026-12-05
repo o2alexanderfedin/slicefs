@@ -455,7 +455,7 @@ fn a_second_writer_of_a_branch_is_refused() {
     // refused with the name of the branch, and writes nothing.
     let host = slicefs_cli::host::default_branch().unwrap();
     let err = content::store_io_on_branch(&store, &host, None, None).err().expect("a second writer of the branch is refused").to_string();
-    assert!(err.contains(&host) && err.contains("another live writer"), "{err}");
+    assert!(err.contains(&host) && err.contains("is held by a live writer"), "{err}");
     // The store lock keeps a second mount out of the same store directory.
     let err = start(&store, &StartArgs::default(), None).err().expect("a second mount is refused").to_string();
     assert!(err.contains("in use") || err.contains("held") || err.contains("BranchBusy"), "{err}");

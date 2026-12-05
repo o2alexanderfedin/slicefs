@@ -1693,6 +1693,21 @@ impl SliceFsFilesystem {
         self.read_only
     }
 
+    /// The errno that a change of the file system gets before it is made, or
+    /// `None` when changes are allowed. EROFS in the read-only mode. EIO when
+    /// the lease of the branch was lost (another writer took it): the front is
+    /// failed, so no change can be committed, and a change that only reaches
+    /// the write log must not look done. Reads go on.
+    pub fn refuses_changes(&self) -> Option<i32> {
+        if self.read_only {
+            Some(libc::EROFS)
+        } else if self.content().is_failed() {
+            Some(libc::EIO)
+        } else {
+            None
+        }
+    }
+
     /// Every FUSE callback holds this gate shared; the commit timer holds it
     /// exclusively, so a timed commit never sees half of an operation.
     /// Append a request to the write log (#20), unless the log is being replayed.

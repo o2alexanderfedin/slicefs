@@ -43,8 +43,9 @@ for W in 4 1; do   # 1 worker: the request runs on the reader thread (inline)
   if grep -q "panicked: abort" $R/mount.log; then ok "panic-line-w$W"
   else bad "panic-line-w$W" "($(grep -m2 -E 'panicked|WARNING' $R/mount.log | tr '\n' ' '))"; fi
   fusermount -uz $M 2>/dev/null || umount -l $M 2>/dev/null
-  # The remount after the abort waits for the lease of the dead writer (about 30 s).
-  if MNT_TRIES=240 mnt $S $M --workers $W; then
+  # The abort ended the daemon: the remount takes the branch at once (the lease
+  # of a dead writer is waited for in verify-phases.sh, step kill-remount).
+  if mnt $S $M --workers $W --force-takeover; then
     step "fsynced-file-replayed-w$W" 30 cmp $R/pa.bin $M/a.bin
     step "half-done-entry-absent-w$W" 10 test ! -e $M/b.txt
     umnt $M

@@ -127,6 +127,9 @@ pub struct Take<'a> {
     pub force: bool,
     /// Gets the holder, the time waited and the most time, after each look.
     pub on_wait: &'a dyn Fn(WriterId, Duration, Duration),
+    /// Gets the holder when `force` takes a branch that has a lease. Not
+    /// called for a branch with no lease.
+    pub on_force: &'a dyn Fn(WriterId),
 }
 
 /// A writer.
@@ -306,6 +309,7 @@ impl Writer {
             own: &|_| false,
             force: false,
             on_wait: &|_, _, _| {},
+            on_force: &|_| {},
         };
         Self::open_branch_with(store, name, before, &take)
     }
@@ -462,7 +466,9 @@ impl Writer {
             };
             if let Some(l) = &old.lease {
                 let v = version.as_ref().expect("a lease has a version");
-                if !take.force {
+                if take.force {
+                    (take.on_force)(l.id);
+                } else {
                     // The owner is a process of this host and journal, so
                     // only a live one can renew: watch for one renew.
                     let most = match (take.own)(l.id) {

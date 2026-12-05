@@ -15,6 +15,7 @@ mod fuse_callbacks;
 pub mod handlers;
 pub mod header;
 pub mod host;
+pub mod lease;
 pub mod locks;
 pub mod oplog;
 pub mod overlay;

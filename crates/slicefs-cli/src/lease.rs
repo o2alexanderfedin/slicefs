@@ -1,0 +1,282 @@
+//! The lease of the branch of a writable mount: how it is kept, and what the
+//! user reads when it is busy, waited for, forced or lost.
+//!
+//! - [`RenewThread`] renews the lease every `Tuning::renew`, from a thread that
+//!   holds no SliceFS lock. When another writer has taken the branch, the front
+//!   is failed (`ChunkStore::is_failed`): every later write and commit is an
+//!   error (EIO), reads of committed data go on. The thread prints one line
+//!   that names the branch.
+//! - [`LeaseSetup::open_options`] gives the open of the branch its progress
+//!   printer (one line at most every [`PRINT_EVERY`]) and the line of
+//!   `--force-takeover`.
+//! - The texts are functions, so a test reads the same words as a user.
+//!
+//! The times of the lease are the ones of the engine `Tuning`. A test gives
+//! shorter ones with [`LeaseTimes`] (`StartArgs::lease`); a mount takes the
+//! defaults.
+
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use chunk_store::ChunkStore;
+use storage_engine::{OpenOptions, Tuning, WaitInfo, WriterId};
+
+use crate::stop::StopSignal;
+
+/// The most often that a wait prints a line.
+pub const PRINT_EVERY: Duration = Duration::from_secs(10);
+
+/// Where the lines of the lease go. A mount: `stderr`. A test: a list.
+pub type Sink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// The sink of a mount.
+pub fn stderr_sink() -> Sink {
+    Arc::new(|line| eprintln!("{line}"))
+}
+
+/// Times of the lease that a test sets (`Tuning::{renew, poll, expire}`).
+#[derive(Debug, Clone, Copy)]
+pub struct LeaseTimes {
+    pub renew: Duration,
+    pub poll: Duration,
+    pub expire: Duration,
+}
+
+impl LeaseTimes {
+    /// Sets the three times of `t`.
+    pub fn apply(&self, t: &mut Tuning) {
+        t.renew = self.renew;
+        t.poll = self.poll;
+        t.expire = self.expire;
+    }
+}
+
+/// How the lease of one open is told and timed. `Default` is what a mount
+/// uses: the times of the engine, one line per [`PRINT_EVERY`], on `stderr`.
+#[derive(Clone)]
+pub struct LeaseSetup {
+    /// Other times than the defaults of the engine (a test).
+    pub times: Option<LeaseTimes>,
+    /// The most often that a wait prints a line.
+    pub print_every: Duration,
+    /// Where the lines go.
+    pub sink: Sink,
+}
+
+impl Default for LeaseSetup {
+    fn default() -> Self {
+        LeaseSetup { times: None, print_every: PRINT_EVERY, sink: stderr_sink() }
+    }
+}
+
+impl std::fmt::Debug for LeaseSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeaseSetup").field("times", &self.times).field("print_every", &self.print_every).finish_non_exhaustive()
+    }
+}
+
+impl LeaseSetup {
+    /// Applies the times of this setup to the tuning of a store.
+    pub fn apply(&self, t: &mut Tuning) {
+        if let Some(times) = &self.times {
+            times.apply(t);
+        }
+    }
+
+    /// The options of the open of a branch: the printer of a wait and, with
+    /// `force`, the takeover at once and the line that says it.
+    pub fn open_options(&self, force: bool) -> OpenOptions {
+        let (sink, every) = (self.sink.clone(), self.print_every);
+        let last: Mutex<Option<Instant>> = Mutex::new(None);
+        let on_wait: storage_engine::OnWait = Arc::new(move |info: WaitInfo| {
+            let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+            if last.is_none_or(|at| at.elapsed() >= every) {
+                *last = Some(Instant::now());
+                sink(&wait_text(&info));
+            }
+        });
+        // The engine tells the holder again when its swap lost a race (the old
+        // writer renewed at that moment): one line for each holder.
+        let sink = self.sink.clone();
+        let told: Mutex<Option<WriterId>> = Mutex::new(None);
+        let on_force: storage_engine::OnForce = Arc::new(move |branch, holder| {
+            let mut told = told.lock().unwrap_or_else(PoisonError::into_inner);
+            if *told != Some(holder) {
+                *told = Some(holder);
+                sink(&force_text(branch, holder));
+            }
+        });
+        OpenOptions { force_takeover: force, on_wait: Some(on_wait), on_force: Some(on_force) }
+    }
+}
+
+/// A time for a person: `250 ms`, `32 s`, `15 min`.
+pub fn fmt_dur(d: Duration) -> String {
+    match d.as_secs() {
+        0 => format!("{} ms", d.as_millis()),
+        s if s < 120 => format!("{s} s"),
+        s => format!("{} min", s.div_ceil(60)),
+    }
+}
+
+/// A live writer holds the branch (the open found it, and does not wait).
+pub fn busy_text(branch: &str) -> String {
+    format!("branch {branch} is held by a live writer; use --branch to mount another branch, or stop that mount")
+}
+
+/// The open waits for the holder of the branch to renew.
+pub fn wait_text(info: &WaitInfo) -> String {
+    format!(
+        "branch {} is held by writer {}; waiting up to {} for it to renew (waited {}); if that process is dead, use --force-takeover",
+        info.branch,
+        info.holder,
+        fmt_dur(info.most),
+        fmt_dur(info.waited)
+    )
+}
+
+/// `--force-takeover` took the branch from `holder`.
+pub fn force_text(branch: &str, holder: WriterId) -> String {
+    format!("--force-takeover: taking branch {branch} from writer {holder}; that writer loses the data that no commit has")
+}
+
+/// Another writer took the branch.
+pub fn lost_text(branch: &str) -> String {
+    format!("lease of branch {branch} lost: another writer took it; new writes fail with EIO; unmount this mount")
+}
+
+/// The reply to a `root` or `pin` change that goes to a mount that lost its lease.
+pub const LOST_REFUSAL: &str = "the lease of the branch of this mount is lost: another writer took it; a lost mount changes no ref; unmount it";
+
+/// A renew failed for another reason; it is tried again.
+pub fn renew_failed_text(branch: &str, why: &dyn std::fmt::Display) -> String {
+    let mut s = String::new();
+    let _ = write!(s, "cannot renew the lease of branch {branch}: {why}; trying again");
+    s
+}
+
+/// The thread that renews the lease of a mount.
+///
+/// It holds the front (`Arc<ChunkStore>`) and no other lock of SliceFS: the
+/// renew goes to the engine, which has its own locks. It ends at [`stop`]
+/// (the unmount joins it before the front gives the lease back), or when the
+/// lease is lost.
+///
+/// [`stop`]: RenewThread::stop
+pub struct RenewThread {
+    stop: Arc<StopSignal>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RenewThread {
+    /// Starts the thread. It renews every `cs.tuning().renew`.
+    pub fn start(cs: Arc<ChunkStore>, branch: String, sink: Sink) -> RenewThread {
+        let stop = StopSignal::new();
+        let flag = Arc::clone(&stop);
+        let every = cs.tuning().renew;
+        let handle = std::thread::Builder::new()
+            .name("lease-renew".into())
+            .spawn(move || renew_loop(&cs, &branch, every, &flag, &*sink))
+            .expect("the renew thread starts");
+        RenewThread { stop, handle: Some(handle) }
+    }
+
+    /// Ends the thread, and waits for it.
+    pub fn stop(mut self) {
+        self.end();
+    }
+
+    fn end(&mut self) {
+        self.stop.stop();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for RenewThread {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+fn renew_loop(cs: &ChunkStore, branch: &str, every: Duration, stop: &StopSignal, sink: &dyn Fn(&str)) {
+    let mut failing = false;
+    while !stop.wait(every) {
+        match cs.renew() {
+            Ok(()) => failing = false,
+            // Only a lost lease sets the flag. A backend that fails, or a
+            // front that is closed, is not a lost lease: try again.
+            Err(_) if cs.is_failed() => {
+                sink(&lost_text(branch));
+                return;
+            }
+            Err(e) => {
+                if !failing {
+                    sink(&renew_failed_text(branch, &e));
+                }
+                failing = true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_reads_in_the_unit_that_fits() {
+        assert_eq!(fmt_dur(Duration::from_millis(250)), "250 ms");
+        assert_eq!(fmt_dur(Duration::from_secs(32)), "32 s");
+        assert_eq!(fmt_dur(Duration::from_secs(119)), "119 s");
+        assert_eq!(fmt_dur(Duration::from_secs(15 * 60)), "15 min");
+    }
+
+    #[test]
+    fn the_texts_name_the_branch() {
+        let who = WriterId(0x1234);
+        let info = WaitInfo { branch: "b1".into(), holder: who, waited: Duration::from_secs(4), most: Duration::from_secs(32) };
+        for text in [busy_text("b1"), wait_text(&info), force_text("b1", who), lost_text("b1"), renew_failed_text("b1", &"x")] {
+            assert!(text.contains("b1"), "{text}");
+        }
+        assert!(wait_text(&info).contains("waiting up to 32 s for it to renew (waited 4 s)"));
+        assert!(wait_text(&info).ends_with("use --force-takeover"));
+        assert!(busy_text("b1").contains("use --branch"));
+    }
+
+    #[test]
+    fn a_forced_open_says_it_once_for_each_holder() {
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&lines);
+        let setup = LeaseSetup { sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())), ..LeaseSetup::default() };
+        let opts = setup.open_options(true);
+        assert!(opts.force_takeover);
+        let on_force = opts.on_force.expect("a printer");
+        // The same holder again: the swap of the open lost a race and tried again.
+        on_force("b", WriterId(1));
+        on_force("b", WriterId(1));
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        on_force("b", WriterId(2));
+        assert_eq!(lines.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_wait_prints_at_once_and_then_once_for_each_period() {
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&lines);
+        let setup = LeaseSetup { times: None, print_every: Duration::from_millis(80), sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())) };
+        let opts = setup.open_options(false);
+        let on_wait = opts.on_wait.expect("a printer");
+        let info = |ms| WaitInfo { branch: "b".into(), holder: WriterId(1), waited: Duration::from_millis(ms), most: Duration::from_secs(1) };
+        on_wait(info(1));
+        on_wait(info(2));
+        assert_eq!(lines.lock().unwrap().len(), 1, "the second look is inside the period");
+        std::thread::sleep(Duration::from_millis(120));
+        on_wait(info(3));
+        assert_eq!(lines.lock().unwrap().len(), 2);
+        assert!(!opts.force_takeover);
+    }
+}

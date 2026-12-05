@@ -124,6 +124,7 @@ fn mount(store: &Path, mp: &Path, workers: usize) -> Mounted {
             None,
             None,
             false,
+            false,
         );
         let _ = tx.send(r.map_err(|e| e.to_string()));
     });
