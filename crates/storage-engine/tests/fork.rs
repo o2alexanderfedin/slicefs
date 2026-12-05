@@ -20,6 +20,7 @@ fn no_wait() -> Take<'static> {
         own: &|_| false,
         force: false,
         on_wait: &|_, _, _| {},
+        on_force: &|_| {},
     }
 }
 

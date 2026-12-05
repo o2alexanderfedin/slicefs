@@ -191,6 +191,26 @@ mod virtual_time {
     }
 
     #[test]
+    fn force_names_the_writer_that_it_took_the_branch_from() {
+        let (s, _) = world();
+        // A branch with no lease: nothing to say.
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let log = told.clone();
+        let opts = OpenOptions {
+            force_takeover: true,
+            on_force: Some(Arc::new(move |branch, who| log.lock().unwrap().push((branch.to_string(), who)))),
+            ..OpenOptions::default()
+        };
+        let (w, l) = open(&s, &MemHome::new(1), &opts).unwrap();
+        assert!(told.lock().unwrap().is_empty(), "the branch had no lease");
+        // The lease of that writer stays (a kill); another machine forces.
+        let held = w.id();
+        drop((w, l));
+        let (_w, _l) = open(&s, &MemHome::new(2), &opts).unwrap();
+        assert_eq!(*told.lock().unwrap(), vec![("b".to_string(), held)]);
+    }
+
+    #[test]
     fn waiting_reports_progress() {
         let (s, _) = world();
         crashed(&s, &MemHome::new(1));

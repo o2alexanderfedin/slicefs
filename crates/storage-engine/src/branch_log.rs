@@ -122,6 +122,9 @@ pub struct WaitInfo {
 /// Gets the progress of an open that waits.
 pub type OnWait = Arc<dyn Fn(WaitInfo) + Send + Sync>;
 
+/// Gets the branch and the writer that a forced open took the branch from.
+pub type OnForce = Arc<dyn Fn(&str, WriterId) + Send + Sync>;
+
 /// What one call of [`BranchLog::open_with`] does, more than [`BranchLog::open`].
 #[derive(Clone, Default)]
 pub struct OpenOptions {
@@ -130,6 +133,9 @@ pub struct OpenOptions {
     pub force_takeover: bool,
     /// Gets the progress of a wait, after each look at the branch.
     pub on_wait: Option<OnWait>,
+    /// Gets the old holder, when `force_takeover` takes a branch that had a
+    /// lease (not when the branch had none).
+    pub on_force: Option<OnForce>,
 }
 
 /// The journal of a branch.
@@ -216,10 +222,16 @@ impl BranchLog {
                 });
             }
         };
+        let on_force = |holder| {
+            if let Some(f) = &opts.on_force {
+                f(branch, holder);
+            }
+        };
         let take = Take {
             own: &|w| ours.contains(&w.0),
             force: opts.force_takeover,
             on_wait: &on_wait,
+            on_force: &on_force,
         };
         let mut open: Option<Found> = Some(first);
         let mut aside = None;
