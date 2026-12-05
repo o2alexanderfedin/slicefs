@@ -25,7 +25,7 @@
 //! | 8 | a prolly node of the dir map | internal: children (8). Leaf: none |
 //! | 9 | a page of a manifest list, one object of at most 64 KiB | level 0: each content key (1). Higher levels: each page of the level below (9). The key ZERO (a put that failed) is no link |
 //! | 10 | the FORMAT text | none. Plan 41-16 |
-//! | 11 | the head record | plan 41-17 |
+//! | 11 | the head record, one object: the root of a commit of a branch | the head commit (2), the tree root (3), and the commit of each ref of the checkpoint (2) |
 
 /// A chunk of user data. It has no links.
 pub const K_CHUNK: u8 = 0;

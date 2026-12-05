@@ -24,7 +24,6 @@ use metadata::registry::{validate_name, RefEntry, RefId, RefKind, Registry, MAX_
 use metadata::segment::{scan_store, SegmentError, StoreState};
 use metadata::store::{DictMetadataStore, RefChangeError, RefsInit};
 use metadata::store_io::{to_id, NodeReader, StoreIo};
-use metadata::wal::{create_wal, WalConfig};
 use serde::{Deserialize, Serialize};
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
@@ -381,22 +380,12 @@ pub(crate) struct Offline {
 /// (`mount::load_store_with`) without its locks, its crash marker
 /// (`mount.lock`) and its write hash change: a command that crashes must not
 /// leave a marker that makes `gc` think the store is mounted.
-pub(crate) fn open_offline(store: &Path, _lock: &StoreLock, state: &StoreState) -> Result<Offline, Box<dyn Error>> {
-    let segs_dir = store.join("segments");
-    let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", segs_dir.display()))?;
-    let node_io = content::store_io(store)?;
-    let io = Arc::new(Mutex::new(node_io));
-    let mut meta = DictMetadataStore::load_from_root(io.clone(), &head.root).map_err(|e| format!("failed to reconstruct metadata store: {e}"))?;
-    mount::check_head(&io, &head, &state.registry)?;
-    let opened = header::check(store, Want::Read)?;
-    let node_id = mount::node_of(opened.header.as_ref())?;
-    meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry.clone() });
-    let wal = create_wal(WalConfig::NoWal, store, mount::next_segment_id(&segs_dir)).map_err(|e| format!("failed to create the write log: {e}"))?;
-    // The new segment file exists now: sync the directory once, so the first
-    // ref record, which lands in it, survives a power loss.
-    File::open(&segs_dir)?.sync_all()?;
-    meta.set_wal(wal);
-    Ok(Offline { meta, io, node_id, head: (head.commit, head.root), log_is_empty: state.log.is_empty() })
+pub(crate) fn open_offline(_store: &Path, _lock: &StoreLock, _state: &StoreState) -> Result<Offline, Box<dyn Error>> {
+    // The offline writers open the branch of the store with `BranchLog` (the
+    // writer lease and the journal) and read its head record: the segment files
+    // that this function read are not in a store on the engine branch.
+    // Plan 41-29 moves them. `mount::open_meta` is the open of a mount.
+    Err("this command is not ported to the engine branch yet (plan 41-29): an offline writer opens the branch of the store".into())
 }
 
 impl Offline {

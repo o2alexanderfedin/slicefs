@@ -6,6 +6,7 @@
 //! (`store_io`), next to the file content.
 
 pub mod commit;
+pub mod head;
 pub mod inode;
 pub mod kinds;
 pub mod refs;

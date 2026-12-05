@@ -85,7 +85,7 @@ pub fn write_switch_segment(dir: &Path, state: &RootState) -> Result<u64, Segmen
         return Err(e);
     }
     std::fs::File::open(dir)?.sync_all()?;
-    crate::wal::remove_segments_before(dir, id)?;
+    remove_segments_before(dir, id)?;
     std::fs::File::open(dir)?.sync_all()?;
     Ok(id)
 }
@@ -248,4 +248,16 @@ mod tests {
         write_seg(d.path(), 4, &[SegmentEntry::Op { bytes: vec![4, 5, 6] }]);
         assert_eq!(load(d.path()), (Some(k(10)), 1));
     }
+}
+
+/// Delete the segment files of `dir` whose id is lower than `id`.
+fn remove_segments_before(dir: &std::path::Path, id: u64) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)?.filter_map(|e| e.ok()) {
+        let name = e.file_name().to_string_lossy().to_string();
+        let old = name.strip_prefix("segment-").and_then(|n| n.strip_suffix(".seg")).and_then(|n| n.parse::<u64>().ok());
+        if matches!(old, Some(o) if o < id) {
+            std::fs::remove_file(e.path())?;
+        }
+    }
+    Ok(())
 }

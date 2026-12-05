@@ -31,16 +31,14 @@
 
 use std::error::Error;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 
 use metadata::registry::{RefEntry, RefId, RefKind, PROP_EXPIRES};
 use metadata::segment::{write_switch_segment, RootState, StoreState};
 use metadata::store::{CommitOutcome, DictMetadataStore};
-use metadata::store_io::StoreIo;
 use metadata::wal::WalConfig;
 use slicefs_traits::key::ObjectKey;
 
-use crate::filesystem::{DirtyConfig, SliceFsFilesystem};
+use crate::filesystem::DirtyConfig;
 use crate::mount::TempEnd;
 use crate::header::{Header, StoreLock};
 use crate::oplog::ReplayStats;
@@ -87,8 +85,8 @@ impl Target {
 /// exist. A branch mounts writable, a tag or a pin read-only. A temp ref is found by
 /// the selector and refused with the command that keeps it as a branch (a
 /// temp ref has an end time, so a mount of it is not defined). Writes nothing.
-pub(crate) fn resolve_target(root: Option<&str>, state: &StoreState, store: &Path) -> Result<Target, Box<dyn Error>> {
-    let head = state.head.as_ref().ok_or("no committed state found in the segments")?;
+pub(crate) fn resolve_target(root: Option<&str>, state: &crate::mount::BranchState, store: &Path) -> Result<Target, Box<dyn Error>> {
+    let head = state.head.as_ref().ok_or("no committed state found on the branch")?;
     let entry = match root {
         Some(sel) => {
             let e = state.registry.resolve(sel, |_| true).map_err(|e| format!("cannot mount {sel}: {e}"))?;
@@ -119,15 +117,15 @@ pub(crate) fn resolve_target(root: Option<&str>, state: &StoreState, store: &Pat
 /// replays and commits a pending log first ([`recover_pending_log`]), so the
 /// log is empty when it calls this guard; it stays as a second line of
 /// defense behind the recovery.
-pub(crate) fn refuse_foreign_log(store: &Path, state: &StoreState, target: &Target) -> Result<(), Box<dyn Error>> {
+pub(crate) fn refuse_foreign_log(store: &Path, state: &crate::mount::BranchState, target: &Target) -> Result<(), Box<dyn Error>> {
     let Some(head) = state.head.as_ref() else { return Ok(()) };
-    if state.log.is_empty() || target.id == head.owner {
+    if state.pending == 0 || target.id == head.owner {
         return Ok(());
     }
     if head.owner == RefId::NIL {
         return Err(format!(
             "the store has a write log of a head that no ref names, and no mount has replayed it. The mount is refused so that the log is kept ({} record(s)).",
-            state.log.len()
+            state.pending
         )
         .into());
     }
@@ -143,6 +141,7 @@ pub(crate) fn refuse_foreign_log(store: &Path, state: &StoreState, target: &Targ
 /// replay writes chunks and metadata, so it must write them as the mount
 /// does (T-34-10): the same write hash, compression level, dirty-data limits
 /// and write-log mode.
+#[allow(dead_code, reason = "the offline recovery (plan 41-29) reads the fields that the mount does not")]
 pub(crate) struct RecoverOpts<'a> {
     /// `--hash`: the write hash to record before the store opens (`None`:
     /// keep the recorded one). `start` skips its own record when it ran here.
@@ -169,13 +168,6 @@ pub(crate) struct Recovered {
     pub(crate) line: String,
     /// The commit of the replayed state.
     pub(crate) outcome: CommitOutcome,
-}
-
-/// Close `fs` with no commit: the write log and the chunk store. What is on
-/// disk afterwards is what a crash would leave.
-fn close_without_commit(fs: &SliceFsFilesystem) {
-    let _ = fs.meta().shutdown_wal();
-    let _ = fs.content().close();
 }
 
 /// The words that name the owner of a log in the `Replayed` line.
@@ -214,78 +206,24 @@ pub(crate) fn recovery_line(stats: &ReplayStats, owner: &RefId) -> String {
 /// lock `_lock` is the proof that no other process writes the store; the
 /// caller scans again afterwards.
 pub(crate) fn recover_pending_log(
-    store: &Path,
+    _store: &Path,
     _lock: &StoreLock,
     state: &StoreState,
-    opts: &RecoverOpts,
+    _opts: &RecoverOpts,
 ) -> Result<Option<Recovered>, Box<dyn Error>> {
     if state.log.is_empty() {
         return Ok(None);
     }
-    let head = state.head.ok_or("no committed state found in the segments")?;
-    let io = crate::mount::open_node_store(store, opts.hash, opts.meta_cache_size, Some(opts.zstd_level))?;
-    let meta = crate::mount::open_at_head(store, &io, head, state.registry.clone(), opts.header, opts.wal_config.clone())?;
-    let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
-    fs.content().set_zstd_level(opts.zstd_level);
-    fs.set_dirty_config(opts.dirty);
-
-    let stats = match crate::oplog::replay_log(&fs, &store.join("segments")) {
-        Ok(stats) => stats,
-        Err(e) => {
-            close_without_commit(&fs);
-            return Err(format!("write log replay failed: {e}").into());
-        }
-    };
-    let meta = fs.meta();
-    let outcome = match meta.begin_commit_with(opts.message.map(str::to_owned)).and_then(|p| meta.finish_commit_outcome(p)) {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            close_without_commit(&fs);
-            return Err(format!("commit after replay failed: {e}").into());
-        }
-    };
-    let synced = meta.flush_wal();
-    close_without_commit(&fs);
-    synced.map_err(|e| format!("sync after replay failed: {e}"))?;
-    Ok(Some(Recovered { line: recovery_line(&stats, &head.owner), outcome }))
-}
-
-/// Write the switch record: one `RootUpdate` whose owner is `target`, with
-/// the tree of the target commit and the registry of `state`. Returns `false`
-/// when the target already owns the head (nothing is written).
-///
-/// Preconditions: the exclusive store lock is held; `state` is the scan made
-/// after the last write of the start; the call comes before `create_wal`, so
-/// the write log of the mount starts after this record. The check of the
-/// write log is the last line of defense: the switch removes every older
-/// segment, so a log with records is refused here and nothing is written.
-pub(crate) fn switch_head(
-    store: &Path,
-    io: &Arc<Mutex<StoreIo>>,
-    state: &StoreState,
-    target: &Target,
-) -> Result<bool, Box<dyn Error>> {
-    let head = state.head.as_ref().ok_or("no committed state found in the segments")?;
-    if target.id == head.owner {
-        return Ok(false);
-    }
-    if !state.log.is_empty() {
-        return Err(format!("the switch to ref {} is refused: the store has a write log that it would remove", target.id).into());
-    }
-    let cs = Arc::clone(io.lock().unwrap().store());
-    let commit = metadata::commit::read_commit(&mut metadata::store_io::NodeReader(cs), &target.commit)
-        .map_err(|e| format!("the commit {} of ref {} cannot be read: {e}", target.commit.to_hex(), target.id))?;
-    write_switch_segment(
-        &store.join("segments"),
-        &RootState { owner: target.id, commit: target.commit, root: commit.tree, registry: state.registry.encode_checkpoint() },
-    )
-    .map_err(|e| format!("cannot write the switch record: {e}"))?;
-    Ok(true)
+    // The offline recovery (`root commit`) reads the segment files, which a
+    // store on the engine branch has not. The mount recovers its own branch in
+    // `mount::recover_pending`; plan 41-29 gives this command the same.
+    Err("the offline recovery of a write log is not ported to the engine branch yet (plan 41-29)".into())
 }
 
 /// The note on stderr that tells where the rescue kept a head: the commit,
 /// the ref, the end time (`ends`, Unix seconds; `None` when the clock is
 /// behind, see [`rescue_detached_head`]) and the command that keeps it.
+#[allow(dead_code, reason = "an offline writer of a ref: plan 41-29 moves it to the engine branch")]
 pub(crate) fn rescue_note(store: &Path, id: &RefId, commit: &ObjectKey, ends: Option<u64>) -> String {
     let until = match ends {
         Some(ends) => format!("until {}", roots::utc(ends)),
@@ -323,6 +261,7 @@ pub(crate) fn rescue_note(store: &Path, id: &RefId, commit: &ObjectKey, ends: Op
 /// its target is the head commit, so no closure is walked. The store is
 /// closed with no commit, so the segments get no new root. The caller scans
 /// again before the switch, so the switch record carries the new ref.
+#[allow(dead_code, reason = "an offline writer of a ref: plan 41-29 moves it to the engine branch")]
 pub(crate) fn rescue_detached_head(store: &Path, lock: &StoreLock, state: &StoreState, now: Now) -> Result<Option<RefId>, Box<dyn Error>> {
     let Some(head) = state.head.as_ref() else { return Ok(None) };
     if state.registry.is_empty() || head.owner != RefId::NIL || state.registry.iter().any(|e| e.target == head.commit) {
@@ -374,6 +313,7 @@ pub(crate) fn rescue_detached_head(store: &Path, lock: &StoreLock, state: &Store
 /// A crash after the put and before the switch leaves a temp ref with no
 /// owner and no end time; the sweep at the next mount handles it (research
 /// Pitfall 4).
+#[allow(dead_code, reason = "an offline writer of a ref: plan 41-29 moves it to the engine branch")]
 pub(crate) fn make_temp_ref(store: &Path, lock: &StoreLock, state: &StoreState, commit: ObjectKey, now: Now) -> Result<RefId, Box<dyn Error>> {
     let id = RefId::new_v7(now.ms, crate::content::random_bytes::<10>()?);
     let entry = RefEntry { id, kind: RefKind::Temp, target: commit, created_at: now.secs, parent: Some(commit), props: Default::default() };

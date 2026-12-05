@@ -17,6 +17,7 @@ use std::any::Any;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use storage::{FileJournal, Journal, Lsn, WriterId};
 
@@ -135,8 +136,9 @@ pub struct BranchLog {
     host: u128,
     writers: Vec<u128>,
     aside: Option<PathBuf>,
-    /// The records below are in a commit.
-    covered: Lsn,
+    /// The records below are in a commit. Changed only by `commit`; an atomic,
+    /// so that a commit and the appends of other threads need no common lock.
+    covered: AtomicU64,
 }
 
 struct Found {
@@ -265,7 +267,7 @@ impl BranchLog {
             host,
             writers: f.writers,
             aside,
-            covered,
+            covered: AtomicU64::new(covered.0),
         };
         Ok((writer, log))
     }
@@ -279,7 +281,7 @@ impl BranchLog {
     /// Gives the records that no commit has, in order.
     pub fn replay(&self, f: &mut dyn FnMut(Lsn, &[u8]) -> Result<()>) -> Result<()> {
         let mut failed = None;
-        self.journal.read(self.covered, &mut |l, rec| {
+        self.journal.read(Lsn(self.covered.load(Ordering::SeqCst)), &mut |l, rec| {
             if let Some((&RECORD, rec)) = rec.split_first()
                 && let Err(e) = f(l, rec)
             {
@@ -305,16 +307,17 @@ impl BranchLog {
     /// say, and they are not replayed any more. A branch with a journal is
     /// committed only with this.
     pub fn commit(
-        &mut self,
+        &self,
         w: &Writer,
         root: ObjectId,
         kind: u8,
         note: &[u8],
         last: Option<Lsn>,
     ) -> Result<Commit> {
-        let upto = last.map_or(self.covered, |l| Lsn(l.0 + 1));
+        let before = self.covered.load(Ordering::SeqCst);
+        let upto = last.map_or(Lsn(before), |l| Lsn(l.0 + 1));
         let c = w.commit_at(root, kind, note, Some((self.id, upto.0)))?;
-        self.covered = upto;
+        self.covered.store(upto.0, Ordering::SeqCst);
         // The commit is there, so an error here loses nothing: the records
         // stay a little longer.
         if self.keep_note().is_ok() {

@@ -2,8 +2,8 @@
 //!
 //! Walks the source directory recursively, stores file content in the chunk
 //! store (FastCDC + BLAKE3 in `pack/`),
-//! builds inode and directory records in `DictMetadataStore`, then writes a
-//! `RootUpdate` to `segments/segment-000001.seg` for crash-safe recovery.
+//! builds inode and directory records in `DictMetadataStore`, then commits a
+//! head record (`metadata::head`) to the engine branch of this host.
 //!
 //! Metadata nodes and file content go to `pack/`; no `dictionary.bin` or `root.bin` files are
 //! written.
@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex};
 use crate::content::{self, Content};
 use chunk_store::ChunkProfile;
 use metadata::registry::{RefId, Registry};
-use metadata::segment::{RootState, SegmentWriter, SegmentEntry};
 use metadata::store::{DictMetadataStore, RefsInit};
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeMeta, InodeId, MetadataStore};
@@ -40,7 +39,8 @@ const S_IFDIR: u32 = 0o040_000;
 /// Creates:
 /// - `<store_path>/pack/` and the other engine spaces — metadata nodes and
 ///   file content (the engine front of the chunk store)
-/// - `<store_path>/segments/segment-000001.seg` — root update segment
+/// - the branch of this host (`--branch` names another) with its first commit,
+///   whose root is the head record
 ///
 /// `hash` is `--hash`: the write hash of the new objects (`None`: the
 /// store's recorded hash, blake3-256 for a new store). The chunk profile is
@@ -48,6 +48,7 @@ const S_IFDIR: u32 = 0o040_000;
 pub fn run_seed(store_path: &Path, source_dir: &Path, hash: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     run_seed_with(store_path, source_dir, hash, None)
 }
+
 
 /// [`run_seed`] with `profile`, the chunk profile of `--chunk-profile`
 /// (`None`: the recorded one, 4/8/32 KiB for a new store). A new store
@@ -104,7 +105,7 @@ pub fn run_seed_full(
     // then a header that this build may not write (M1, M5, M6w), then a store
     // whose `segments/` holds a segment is refused (M20). A store that has the
     // header and no segment is a seed that a crash stopped: it goes on.
-    if crate::header::read(store_path)?.is_some() && crate::mount::next_segment_id(&store_path.join("segments")) > 1 {
+    if crate::header::read(store_path)?.is_some() && has_branch(store_path)? {
         content::check_seed_options(store_path, profile, salt)?;
         crate::header::check(store_path, crate::header::Want::Write)?;
         return Err(msg_store_has_data(store_path).into());
@@ -127,7 +128,11 @@ pub fn run_seed_full(
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
     let owner = RefId::new_v7(now_ms, content::random_bytes::<10>()?);
 
-    let io = Arc::new(Mutex::new(content::store_io_unchecked(store_path)?));
+    // The branch of this host (the journal is in `local/`): the writer lease
+    // is taken here, and the first commit goes to this branch.
+    let branch = crate::host::default_branch()?;
+    let (node_io, log) = content::store_io_on_branch_unchecked(store_path, &branch, None)?;
+    let io = Arc::new(Mutex::new(node_io));
     let meta_store = DictMetadataStore::new(io.clone());
     meta_store.attach_refs(RefsInit { owner, node_id, head: None, registry: Registry::new() });
     let cs = Arc::clone(io.lock().unwrap().store());
@@ -150,25 +155,33 @@ pub fn run_seed_full(
     // Commit the metadata nodes into the chunk store; get the root key.
     let root = meta_store.commit()?;
 
-    // Write root digest to segments/segment-000001.seg as a RootUpdate entry.
-    let segs_dir = store_path.join("segments");
-    std::fs::create_dir_all(&segs_dir)?;
-    let seg_path = segs_dir.join("segment-000001.seg");
-    let mut writer = SegmentWriter::new(&seg_path, 1)?;
+    // The head record is the root of the first commit of the branch.
     let commit = meta_store.head_commit().ok_or("seed: the commit wrote no commit object")?;
     // The one ref of the new store: the owner Branch (made by the commit,
     // targeting the first commit, which has no parent) is the default branch,
     // with the property `name` = `main`.
     let mut registry = meta_store.registry();
-    let mut branch = registry.get(&owner).cloned().ok_or("seed: the commit made no owner ref")?;
-    branch.props.insert("name".to_string(), DEFAULT_BRANCH_NAME.to_string());
-    registry.apply_put(branch);
+    let mut branch_ref = registry.get(&owner).cloned().ok_or("seed: the commit made no owner ref")?;
+    branch_ref.props.insert("name".to_string(), DEFAULT_BRANCH_NAME.to_string());
+    registry.apply_put(branch_ref);
     registry.set_default(Some(owner));
-    writer.write_entry(&SegmentEntry::RootUpdate(RootState { owner, commit, root, registry: registry.encode_checkpoint() }))?;
-    writer.close()?;
+    let head = metadata::head::HeadRecord { owner, commit: Some(commit), root, checkpoint: registry.encode_checkpoint() };
+    let head_id = cs.put_kind(metadata::kinds::K_HEAD, &head.encode())?;
+    cs.commit_branch(&log, head_id, metadata::kinds::K_HEAD, &[], None)?;
     cs.close()?;
 
     Ok(())
+}
+
+/// True when the store has a branch: one or more of its branches has a record.
+/// A header with no branch is a seed that a crash stopped (see
+/// `header::has_data`), and the same seed goes on.
+fn has_branch(store: &Path) -> std::io::Result<bool> {
+    match std::fs::read_dir(store.join("branch")) {
+        Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Recursively walk `dir_path`, creating inodes/dirs/manifests under `parent_ino`.

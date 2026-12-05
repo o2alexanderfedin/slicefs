@@ -58,7 +58,7 @@ use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, Metadata
 
 use crate::commit::{Commit, MAX_MESSAGE, read_commit, write_commit};
 use crate::registry::{RefEntry, RefId, RefKind, Registry, MAX_CHECKPOINT_BYTES, MAX_REFS};
-use crate::segment::RootState;
+use crate::head::HeadRecord;
 use crate::store_io::StoreIo;
 use crate::pmap::{MapTree, Taken, TreeIo};
 use crate::wal::{Lsn, WalCut, WalEntry, WalError, WalStrategy};
@@ -769,6 +769,21 @@ impl DictMetadataStore {
         }
     }
 
+    /// Says that every record of the write log up to `upto` was applied by the
+    /// caller (see `WalStrategy::replayed`): the next commit covers them. The
+    /// mount calls it after it applied the ref records and the requests of
+    /// the journal. `None` or no write log: nothing.
+    pub fn note_replayed(&self, upto: Option<crate::wal::JournalLsn>) {
+        if let (Some(upto), Some(w)) = (upto, self.wal_handle()) {
+            w.replayed(upto);
+        }
+    }
+
+    /// The journal of the branch of the write log, for a replay.
+    pub fn branch_log(&self) -> Option<Arc<storage_engine::BranchLog>> {
+        self.wal_handle().and_then(|w| w.branch_log().cloned())
+    }
+
     /// Append a file system request to the write log (#20). Durable after the
     /// next `flush_wal` (fsync) or commit; a commit makes it part of a root.
     pub fn log_op(&self, bytes: Vec<u8>) {
@@ -817,20 +832,6 @@ impl DictMetadataStore {
     fn note_wal_failure(&self, e: &WalError) {
         eprintln!("write log append failed (fsync fails until the next commit): {e}");
         self.wal_fail_seq.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Log a single WAL entry if a WAL strategy is configured.
-    ///
-    /// IMPORTANT: Do NOT hold any other Mutex when calling this — WAL I/O
-    /// may block and holding dict/inode_alloc locks would cause deadlocks.
-    fn log_wal_entry(&self, entry: &WalEntry) {
-        // A clone of the handle: the `wal` slot lock is not held while the
-        // log writes or syncs.
-        if let Some(w) = self.wal_handle()
-            && let Err(e) = w.log_mutation(entry)
-        {
-            self.note_wal_failure(&e);
-        }
     }
 
     /// Point directory `dir_ino`'s `..` entry at `parent_ino` (directory
@@ -1538,29 +1539,22 @@ impl DictMetadataStore {
         }
 
         self.injected_fault(CommitFault::BeforeRoot)?;
-        // Log the root only now, after all nodes are durable (crash-safe
-        // ordering): a crash before it leaves the last root plus the log.
+        // Commit the head only now, after all nodes are durable (crash-safe
+        // ordering): a crash before it leaves the last head plus the log.
         if let Some(wal) = &p.wal {
-            // The registry goes into every seed: a commit deletes the older
-            // segments, and with them the older checkpoints.
-            let state = RootState { owner, commit: commit_key, root: root_digest, registry: registry.encode_checkpoint() };
-            let seed = vec![WalEntry::RootUpdate(state.clone())];
-            match &p.cut {
-                Some(cut) => {
-                    wal.install_root(cut, &seed)
-                        .map_err(|e| MetaError::Corrupted(format!("commit: root write failed: {e}")))?;
-                    self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst);
-                }
-                // A log with no generations (`cut` gave None): the root goes
-                // at its end, then the log rotates.
-                None => {
-                    self.log_wal_entry(&WalEntry::RootUpdate(state));
-                    match wal.rotate(&seed) {
-                        Ok(()) => { self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst); }
-                        Err(e) => eprintln!("WAL rotation failed (the log keeps growing in the current segment): {e}"),
-                    }
-                }
+            // The registry goes into every head record: the head is the one
+            // object that holds the refs.
+            if let Some(cut) = &p.cut {
+                let head = HeadRecord { owner, commit: Some(commit_key), root: root_digest, checkpoint: registry.encode_checkpoint() };
+                let head_id = cs
+                    .put_kind(crate::kinds::K_HEAD, &head.encode())
+                    .map_err(|e| MetaError::Corrupted(format!("commit: head write failed: {e}")))?;
+                wal.commit_head(cut, &cs, head_id, &[])
+                    .map_err(|e| MetaError::Corrupted(format!("commit: head write failed: {e}")))?;
+                self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst);
             }
+            // A log with no generations (`cut` gave None) has no journal, so
+            // there is no head to write.
         }
 
         // The online-GC skip compares this root (`current_root`).

@@ -4,18 +4,22 @@
 //!
 //! ```text
 //! <store>/
-//!   segments/              # Segment files (new format)
-//!     segment-000001.seg   # Append-only WAL segment
-//!     segment-000002.seg   # ...
-//!   mount.lock             # Created on mount, removed on clean unmount
-//!   dictionary.bin         # Legacy format — refused at mount; re-seed needed
-//!   root.bin               # Legacy format — not read
+//!   pack/ name/ branch/ ...  # The engine store (objects, tags, branches)
+//!   local/                   # This machine: the journal of each branch
+//!     <branch>.journal/      # The write log of the branch
+//!   mount.lock               # Created on mount, removed on clean unmount
+//!   dictionary.bin           # Legacy format — refused at mount; re-seed needed
 //! ```
+//!
+//! A writable mount writes one branch of the store: the branch named after the
+//! host name, or `--branch NAME`. The head of the store is the root of the
+//! last commit of that branch (a head record, `metadata::head`), and the write
+//! log is the journal of the branch on this machine (`--local-dir`).
 //!
 //! ## Usage
 //!
 //! ```text
-//! slicefs mount <mountpoint> --store <store> [--noatime] [--cache-size <bytes>] [--wal-strategy <strategy>]
+//! slicefs mount <mountpoint> --store <store> [--noatime] [--cache-size <bytes>] [--wal-strategy <strategy>] [--branch <name>] [--local-dir <dir>]
 //! ```
 //!
 //! The command blocks until the FUSE session ends (SIGTERM, Ctrl+C, or `slicefs unmount`).
@@ -50,24 +54,91 @@ pub struct WriteLocks {
 /// The store of a writable mount: the metadata, its node store and its locks.
 type LoadedStore = (DictMetadataStore, Arc<Mutex<StoreIo>>, WriteLocks);
 
+/// What a mount reads of its branch (the shape of the old scan of the
+/// segments): the head, the registry, and the journal.
+pub(crate) struct BranchState {
+    /// The head commit of the branch: the head record that is the root of its
+    /// last commit. `None`: the branch has no commit yet.
+    pub(crate) head: Option<metadata::head::Head>,
+    /// The registry of the head record, with the ref records of the journal
+    /// applied in order.
+    pub(crate) registry: metadata::registry::Registry,
+    /// The requests (`Op` records) of the journal that no commit covers.
+    pub(crate) pending: usize,
+    /// The journal position of the last record that was read (a request or a
+    /// ref record), or `None`.
+    pub(crate) last: Option<metadata::wal::JournalLsn>,
+}
+
+/// Reads the head of a branch, and the journal that the branch has on this
+/// machine. `commit` is the head commit of the branch (`None`: no commit);
+/// the head record is the root of it. With `log`, the ref records that no
+/// commit covers are applied to the registry (the pass that `scan_store` made
+/// over the segments), and the requests are counted: they are replayed by the
+/// mount, one at a time, so memory does not grow with the log.
+pub(crate) fn read_branch_state(
+    cs: &chunk_store::ChunkStore,
+    commit: Option<&storage_engine::Commit>,
+    log: Option<&storage_engine::BranchLog>,
+) -> Result<BranchState, Box<dyn std::error::Error>> {
+    use metadata::wal::Record;
+    let record = commit
+        .map(|c| metadata::head::read_head(cs, c))
+        .transpose()
+        .map_err(|e| format!("the head of the branch cannot be read: {e}"))?;
+    let mut registry = match &record {
+        Some(r) => r.registry().map_err(|e| format!("the registry of the head does not decode: {e}"))?,
+        None => metadata::registry::Registry::new(),
+    };
+    let head = record.and_then(|r| r.head());
+    let (mut pending, mut last) = (0, None);
+    if let Some(log) = log {
+        last = metadata::wal::replay(log, &mut |rec| {
+            match rec {
+                Record::Op(_) => pending += 1,
+                Record::RefPut(bytes) => {
+                    let entry = metadata::registry::RefEntry::decode(bytes)
+                        .map_err(|e| metadata::wal::WalError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("a RefPut record does not decode: {e}"))))?;
+                    registry.apply_put(entry);
+                }
+                Record::RefDel(id) => {
+                    registry.apply_del(&id);
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("failed to read the write log: {e}"))?;
+    }
+    Ok(BranchState { head, registry, pending, last })
+}
+
+/// The branch that a mount writes: `--branch`, else the name of this host.
+fn branch_of(args_branch: Option<&str>) -> Result<String, Box<dyn std::error::Error>> {
+    match args_branch {
+        Some(b) => Ok(b.to_owned()),
+        None => Ok(crate::host::default_branch()?),
+    }
+}
+
 /// Load a seeded store from disk, returning `(DictMetadataStore, Arc<Mutex<StoreIo>>, WriteLocks)`.
 ///
 /// The returned `WriteLocks` must be kept alive for the duration of the mount;
 /// dropping it removes `mount.lock` from the store directory, then releases
-/// the store lock.
+/// the store lock. The branch is the branch of this host, with its journal in
+/// `local` of the store directory ([`load_store_on`] gives others).
 ///
 /// Steps:
-/// 1. Reject legacy `dictionary.bin` stores — re-seed required.
-/// 2. Take the exclusive store lock, with no wait. If another mount or an
+/// 1. Take the exclusive store lock, with no wait. If another mount or an
 ///    offline command holds it, refuse ("in use") and leave `mount.lock` as
 ///    it is: it belongs to that holder.
-/// 3. Acquire `mount.lock` (returns `DirtyMount` if previous mount crashed).
+/// 2. Acquire `mount.lock` (returns `DirtyMount` if previous mount crashed).
 ///    With the store lock held, an existing `mount.lock` is a crash leftover.
-///    On dirty mount, segment-based WAL replay is implicit (re-loading segments
-///    replays all mutations that were durably written before the crash).
-/// 4. Load state from segment files.
-/// 5. Reconstruct `DictMetadataStore` via `load_from_root`.
-/// 6. Create WAL with `wal_config` and attach it to the store.
+///    The write log of the branch (its journal) still holds every request
+///    that was durably written before the crash; the caller replays it.
+/// 3. Open the branch (the writer lease and the journal) and read its head
+///    record.
+/// 4. Reconstruct `DictMetadataStore` via `load_from_root`.
+/// 5. Create the write log with `wal_config` on the journal and attach it.
 ///
 /// `hash` is `--hash`: a new write hash, recorded under the mount lock
 /// before the store opens (`None` keeps the recorded one).
@@ -81,33 +152,54 @@ pub fn load_store(
 
 /// [`load_store`] with the byte cap of the metadata node cache
 /// (`--meta-cache-size`). It opens the head as it is (the owner of the last
-/// root record) and writes no switch record: [`start`] chooses a ref.
+/// head record) and writes no switch record: [`start`] chooses a ref.
 pub fn load_store_with(
     store_path: &Path,
     wal_config: WalConfig,
     hash: Option<&str>,
     meta_cache_size: usize,
 ) -> Result<LoadedStore, Box<dyn std::error::Error>> {
+    load_store_on(store_path, wal_config, hash, meta_cache_size, None, None)
+}
+
+/// [`load_store_with`] on the branch `branch` (`None`: the name of this host)
+/// with its journal in `local` (`None`: `local` in the store directory).
+pub fn load_store_on(
+    store_path: &Path,
+    wal_config: WalConfig,
+    hash: Option<&str>,
+    meta_cache_size: usize,
+    branch: Option<&str>,
+    local: Option<&Path>,
+) -> Result<LoadedStore, Box<dyn std::error::Error>> {
     let (locks, opened) = lock_for_write(store_path)?;
-    let state = scan_for_mount(store_path)?;
+    let branch = branch_of(branch)?;
+    let (io, log) = open_branch_io(store_path, &branch, local, hash, meta_cache_size, None)?;
+    let cs = Arc::clone(io.lock().unwrap().store());
+    let state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
     check_default(store_path, &state.registry)?;
-    let io = open_node_store(store_path, hash, meta_cache_size, None)?;
-    let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", store_path.join("segments").display()))?;
-    let meta = open_at_head(store_path, &io, head, state.registry, opened.header.as_ref(), wal_config)?;
+    if state.head.is_none() {
+        return Err(format!("no committed state found on the branch {branch} of {}", store_path.display()).into());
+    }
+    // A request in the journal is replayed by the caller (`oplog::replay_log`),
+    // and that also covers the ref records. With no request there is nothing
+    // to replay, and the first commit covers the ref records.
+    let replayed = if state.pending == 0 { state.last } else { None };
+    let meta = open_meta(store_path, &io, &log, state.head, state.registry, opened.header.as_ref(), wal_config, replayed)?;
     Ok((meta, io, locks))
 }
 
-/// The steps of a writable mount before any state is read: the legacy and
-/// header refusals, the exclusive store lock and `mount.lock`. Returns the
-/// locks (keep them for the whole mount) and the open decision of the header.
+/// The steps of a writable mount before any state is read: the refusals of
+/// the header, the exclusive store lock and `mount.lock`. Returns the locks
+/// (keep them for the whole mount) and the open decision of the header.
 ///
-/// 1. Reject a legacy `dictionary.bin` store: re-seed needed.
-/// 2. Check the store header. A store that this build may only read is
-///    refused ([`start`] chooses the read-only mode for it).
-/// 3. Take the exclusive store lock, with no wait. If another mount or an
+/// 1. Check the store header. A store that this build may only read is
+///    refused ([`start`] chooses the read-only mode for it). A store with no
+///    header is not a store.
+/// 2. Take the exclusive store lock, with no wait. If another mount or an
 ///    offline command holds it, refuse ("in use") and leave `mount.lock` as
 ///    it is: it belongs to that holder (#201).
-/// 4. Acquire `mount.lock` (`DirtyMount` if a previous mount crashed). With
+/// 3. Acquire `mount.lock` (`DirtyMount` if a previous mount crashed). With
 ///    the store lock held, an existing `mount.lock` is a crash leftover; the
 ///    write log is replayed by the mount, and the stale file is replaced.
 fn lock_for_write(store_path: &Path) -> Result<(WriteLocks, header::Opened), Box<dyn std::error::Error>> {
@@ -116,16 +208,17 @@ fn lock_for_write(store_path: &Path) -> Result<(WriteLocks, header::Opened), Box
             "legacy store format detected at {}. Re-seed required: slicefs seed <store> <source>",
             store_path.display()
         ).into());
-    } else if !store_path.join("segments").is_dir() {
-        return Err(format!(
-            "store not found at {}: no segments/ directory",
-            store_path.display()
-        ).into());
     }
 
     // The store header, before the lock. The read-only mode is
     // `load_store_read_only`, chosen by `start`: refuse it here.
     let opened = header::check(store_path, header::Want::Mount)?;
+    if opened.header.is_none() {
+        return Err(format!(
+            "store not found at {}: it has no header (the tag sys/format); make one with: slicefs seed",
+            store_path.display()
+        ).into());
+    }
     if let header::Access::ReadOnly(flag) = &opened.access {
         return Err(header::msg_ro_write(store_path, flag).into());
     }
@@ -136,7 +229,7 @@ fn lock_for_write(store_path: &Path) -> Result<(WriteLocks, header::Opened), Box
     let store_lock = header::lock_write_mount(store_path)?;
 
     // With the store lock held, no other mount runs: DirtyMount means a
-    // previous mount crashed. The segments hold every durably written
+    // previous mount crashed. The journal holds every durably written
     // request, and the mount replays them.
     let mount_lock = match acquire_mount_lock(store_path) {
         Ok(lock) => lock,
@@ -151,79 +244,162 @@ fn lock_for_write(store_path: &Path) -> Result<(WriteLocks, header::Opened), Box
     Ok((WriteLocks { mount: mount_lock, store: store_lock }, opened))
 }
 
-/// The scan of the segments of a mount. A store with no committed state is
-/// refused.
-fn scan_for_mount(store_path: &Path) -> Result<metadata::segment::StoreState, Box<dyn std::error::Error>> {
-    let segs_dir = store_path.join("segments");
-    let state = metadata::segment::scan_store(&segs_dir)
-        .map_err(|e| format!("failed to load segments: {}", e))?;
-    if state.head.is_none() {
-        return Err(format!("no committed state found in segments at {}", segs_dir.display()).into());
-    }
-    Ok(state)
-}
-
-/// The node store (the chunk store with the node cache) of a writable mount,
-/// with the write hash of `--hash` (recorded now, under the lock; `None`
-/// keeps the recorded one). The cache cap is set before the store loads: the
-/// store keeps the cache it is given.
-pub(crate) fn open_node_store(
+/// The node store (the front on the branch, with the node cache) of a
+/// writable mount, with the write hash of `--hash` (recorded now, under the
+/// lock; `None` keeps the recorded one), and the journal of the branch on this
+/// machine. The cache cap is set before the store loads: the store keeps the
+/// cache it is given. The writer holds the lease of the branch from here: a
+/// live writer of the same branch is `BranchBusy`.
+pub(crate) fn open_branch_io(
     store_path: &Path,
+    branch: &str,
+    local: Option<&Path>,
     hash: Option<&str>,
     meta_cache_size: usize,
     zstd_level: Option<i32>,
-) -> Result<Arc<Mutex<StoreIo>>, Box<dyn std::error::Error>> {
+) -> Result<(Arc<Mutex<StoreIo>>, Arc<storage_engine::BranchLog>), Box<dyn std::error::Error>> {
     crate::content::select_hash(store_path, hash)?;
-    let mut node_io = crate::content::store_io_with_level(store_path, zstd_level)?;
+    let (mut node_io, log) = crate::content::store_io_on_branch(store_path, branch, local, zstd_level)?;
     node_io.set_node_cache_bytes(meta_cache_size);
-    Ok(Arc::new(Mutex::new(node_io)))
+    Ok((Arc::new(Mutex::new(node_io)), log))
 }
 
-/// Build the metadata store at the head of `state`: reconstruct it with
-/// `load_from_root`, check the head, attach the head commit and the registry
-/// (`check_head` read the head commit), then create the write log and attach
-/// it. The write log starts after the last root record of the scan that gave
-/// `head` and `registry`, so the owner of that record owns the log. `header`
-/// is the header of the store (every commit object of the store carries its
-/// node ID).
-pub(crate) fn open_at_head(
+/// Build the metadata store at `head` (`None`: a new empty store, for a
+/// branch with no commit): reconstruct it with `load_from_root`, check the
+/// head, attach the head commit and the registry (`check_head` read the head
+/// commit), then create the write log on the journal `log` and attach it.
+/// `replayed` is the last record of the journal that the caller applied (see
+/// `DictMetadataStore::note_replayed`). `header` is the header of the store
+/// (every commit object of the store carries its node ID).
+#[allow(clippy::too_many_arguments, reason = "the parts of one open; a struct would only move them")]
+pub(crate) fn open_meta(
     store_path: &Path,
     io: &Arc<Mutex<StoreIo>>,
-    head: metadata::segment::Head,
+    log: &Arc<storage_engine::BranchLog>,
+    head: Option<metadata::head::Head>,
     registry: metadata::registry::Registry,
     header: Option<&header::Header>,
     wal_config: WalConfig,
+    replayed: Option<metadata::wal::JournalLsn>,
 ) -> Result<DictMetadataStore, Box<dyn std::error::Error>> {
-    let segs_dir = store_path.join("segments");
-    let mut meta = DictMetadataStore::load_from_root(io.clone(), &head.root)
-        .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
-    check_head(io, &head, &registry)?;
     let node_id = node_of(header)?;
-    meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry });
-
-    // Create the write log and attach it to the store. The next segment id
-    // comes from the existing segments.
-    let next_segment_id = next_segment_id(&segs_dir);
-    std::fs::create_dir_all(&segs_dir)?;
-    let wal = create_wal(wal_config, store_path, next_segment_id)
-        .map_err(|e| format!("failed to create WAL: {}", e))?;
-    // The new segment file is created above; sync the directory once, so that
-    // the first RefPut of this mount, which lands in it, survives a power loss.
-    std::fs::File::open(&segs_dir)?.sync_all()?;
+    let mut meta = match head {
+        Some(head) => {
+            let meta = DictMetadataStore::load_from_root(io.clone(), &head.root)
+                .map_err(|e| load_error(store_path, "failed to reconstruct metadata store", e))?;
+            check_head(io, &head, &registry)?;
+            meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry });
+            meta
+        }
+        None => {
+            let meta = DictMetadataStore::new(io.clone());
+            meta.attach_refs(RefsInit { owner: metadata::registry::RefId::NIL, node_id, head: None, registry });
+            meta
+        }
+    };
+    let wal = create_wal(wal_config, Arc::clone(log)).map_err(|e| format!("failed to create WAL: {}", e))?;
     meta.set_wal(wal);
+    meta.note_replayed(replayed);
     Ok(meta)
+}
+
+/// Replay the pending write log of the branch onto its own owner and commit
+/// it (MNT-03). The owner of a log is the owner of the head record that the
+/// log follows (`state.head`), so the requests apply to the tree they were
+/// made on, never to the tree of the ref that the mount will open. Nothing
+/// here moves the head to another ref, and no record leaves the journal
+/// before it is replayed and committed: the commit is the first write that
+/// covers the log.
+///
+/// It streams the journal (`oplog::replay_log`, bounded memory) and always
+/// commits when it runs, also when the replay applied nothing: the commit
+/// covers the log, so the log is closed. The commit carries `opts.message`.
+/// It returns the `Replayed` line and the outcome of the commit, and prints
+/// nothing. The front and the journal stay open: the caller goes on with
+/// them (the mount), and a failed replay or commit returns the error with the
+/// journal as it was, for the next start.
+pub(crate) fn recover_pending(
+    store_path: &Path,
+    io: &Arc<Mutex<StoreIo>>,
+    log: &Arc<storage_engine::BranchLog>,
+    state: &BranchState,
+    opts: &crate::mount_target::RecoverOpts,
+) -> Result<crate::mount_target::Recovered, Box<dyn std::error::Error>> {
+    let owner = state.head.map_or(metadata::registry::RefId::NIL, |h| h.owner);
+    let meta = open_meta(store_path, io, log, state.head, state.registry.clone(), opts.header, opts.wal_config.clone(), None)?;
+    let fs = SliceFsFilesystem::new(meta, io.clone(), Some(store_path.to_path_buf()));
+    fs.content().set_zstd_level(opts.zstd_level);
+    fs.set_dirty_config(opts.dirty);
+    let stop = |fs: &SliceFsFilesystem| {
+        let _ = fs.meta().shutdown_wal();
+    };
+    let stats = match crate::oplog::replay_log(&fs, log) {
+        Ok(stats) => stats,
+        Err(e) => {
+            stop(&fs);
+            return Err(format!("write log replay failed: {e}").into());
+        }
+    };
+    let meta = fs.meta();
+    let outcome = match meta.begin_commit_with(opts.message.map(str::to_owned)).and_then(|p| meta.finish_commit_outcome(p)) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            stop(&fs);
+            return Err(format!("commit after replay failed: {e}").into());
+        }
+    };
+    let synced = meta.flush_wal();
+    stop(&fs);
+    synced.map_err(|e| format!("sync after replay failed: {e}"))?;
+    Ok(crate::mount_target::Recovered { line: crate::mount_target::recovery_line(&stats, &owner), outcome })
+}
+
+/// The mount of the ref `target` as the head of the branch (the old switch
+/// record): one commit of a head record whose owner is `target`, with the tree
+/// of the target commit and the registry of `state`. Returns `false` when the
+/// target already owns the head (nothing is written).
+///
+/// Preconditions: the pending write log was replayed and committed
+/// ([`recover_pending`]); the switch moves the head of the branch, so a
+/// request that was not replayed would be applied to another tree. The commit
+/// covers the ref records that the registry of `state` already has.
+pub(crate) fn switch_head(
+    io: &Arc<Mutex<StoreIo>>,
+    log: &Arc<storage_engine::BranchLog>,
+    state: &BranchState,
+    target: &crate::mount_target::Target,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let head = state.head.as_ref().ok_or("no committed state found on the branch")?;
+    if target.id == head.owner {
+        return Ok(false);
+    }
+    if state.pending != 0 {
+        return Err(format!("the switch to ref {} is refused: the branch has a write log that it would drop", target.id).into());
+    }
+    let cs = Arc::clone(io.lock().unwrap().store());
+    let commit = metadata::commit::read_commit(&mut metadata::store_io::NodeReader(Arc::clone(&cs)), &target.commit)
+        .map_err(|e| format!("the commit {} of ref {} cannot be read: {e}", target.commit.to_hex(), target.id))?;
+    let record = metadata::head::HeadRecord {
+        owner: target.id,
+        commit: Some(target.commit),
+        root: commit.tree,
+        checkpoint: state.registry.encode_checkpoint(),
+    };
+    let id = cs.put_kind(metadata::kinds::K_HEAD, &record.encode()).map_err(|e| format!("cannot write the switch record: {e}"))?;
+    cs.commit_branch(log, id, metadata::kinds::K_HEAD, &[], state.last).map_err(|e| format!("cannot write the switch record: {e}"))?;
+    Ok(true)
 }
 
 /// The store of a read-only mount: the metadata and its node store.
 type ReadOnlyStore = (DictMetadataStore, Arc<Mutex<StoreIo>>);
 
 /// Load a store for the read-only daemon mode (a store with the unknown
-/// ro_compat flag `flag`): the root and the registry from the segments,
-/// a read-only chunk store and index, no write hash change, no write log,
-/// no `mount.lock`. Nothing on disk changes. Refuses a store that needs a
-/// writer first: `mount.lock` exists (a crash, or a mount runs now), or the
-/// write log has records to replay. It opens the head as it is; [`start`]
-/// opens the ref that a mount asks for with [`load_store_read_only_at`].
+/// ro_compat flag `flag`): the head record of the branch of this host, a
+/// reader of its head commit, no write hash change, no write log, no
+/// `mount.lock`. Nothing in the store changes. Refuses a store that needs a
+/// writer first: `mount.lock` exists (a crash, or a mount runs now). It opens
+/// the head as it is; [`start`] opens the ref that a mount asks for with
+/// [`load_store_read_only_at`].
 pub fn load_store_read_only(
     store_path: &Path,
     flag: &header::Flag,
@@ -238,44 +414,29 @@ pub fn load_store_read_only_with(
     flag: &header::Flag,
     meta_cache_size: usize,
 ) -> Result<ReadOnlyStore, Box<dyn std::error::Error>> {
-    let state = scan_read_only(store_path, flag)?;
-    let head = state.head.as_ref().ok_or_else(|| {
-        format!("no committed state found in segments at {}", store_path.join("segments").display())
-    })?;
+    let (io, state) = open_read_only_branch(store_path, flag, meta_cache_size, None)?;
+    let head = state.head.as_ref().ok_or_else(|| no_head(store_path))?;
     let target = crate::mount_target::Target { id: head.owner, commit: head.commit, kind: None, name: None };
-    let loaded = load_read_only_at(store_path, &state, &target, meta_cache_size)?;
+    let loaded = load_read_only_at(store_path, io, &state, &target)?;
     check_default(store_path, &state.registry)?;
     Ok(loaded)
 }
 
-/// The mount of a store with the unknown ro_compat flag `flag` at the ref
-/// that `root` names (`None`: the default branch, or the head of a store with
-/// no refs). It has the refusals of [`load_store_read_only`] (`mount.lock`, a
-/// pending write log) and then loads the commit of that ref, read-only: no
-/// switch record, no write log, nothing on disk changes. Returns the target
-/// too, so that the caller can print it. A tag, a pin and a branch mount the
-/// same way here; a temp ref is refused with the promote hint.
-fn load_store_read_only_at(
+fn no_head(store_path: &Path) -> String {
+    format!("no committed state found on the branch of {}", store_path.display())
+}
+
+/// The refusals of a mount of a store that this release can only read
+/// (`mount.lock` exists: a crash, or a mount runs now; a legacy store), then
+/// a reader of the head commit of the branch `branch` (`None`: this host).
+/// Reads only. The write log of the branch is not read: this release cannot
+/// replay it.
+fn open_read_only_branch(
     store_path: &Path,
     flag: &header::Flag,
     meta_cache_size: usize,
-    root: Option<&str>,
-) -> Result<(ReadOnlyStore, crate::mount_target::Target), Box<dyn std::error::Error>> {
-    let state = scan_read_only(store_path, flag)?;
-    if state.head.is_none() {
-        return Err(format!("no committed state found in segments at {}", store_path.join("segments").display()).into());
-    }
-    check_default(store_path, &state.registry)?;
-    let target = crate::mount_target::resolve_target(root, &state, store_path)?;
-    let loaded = load_read_only_at(store_path, &state, &target, meta_cache_size)?;
-    Ok((loaded, target))
-}
-
-/// The refusals of a mount of a store that this release can only read, and
-/// the scan of its segments: `mount.lock` exists (a crash, or a mount runs
-/// now), a legacy or missing store, or a write log with records to replay
-/// (this release cannot replay it). Reads only.
-fn scan_read_only(store_path: &Path, flag: &header::Flag) -> Result<metadata::segment::StoreState, Box<dyn std::error::Error>> {
+    branch: Option<&str>,
+) -> Result<(Arc<Mutex<StoreIo>>, BranchState), Box<dyn std::error::Error>> {
     if store_path.join("mount.lock").exists() {
         return Err(header::msg_lock_present(store_path, flag).into());
     }
@@ -284,40 +445,54 @@ fn scan_read_only(store_path: &Path, flag: &header::Flag) -> Result<metadata::se
             "legacy store format detected at {}. Re-seed required: slicefs seed <store> <source>",
             store_path.display()
         ).into());
-    } else if !store_path.join("segments").is_dir() {
-        return Err(format!(
-            "store not found at {}: no segments/ directory",
-            store_path.display()
-        ).into());
     }
-    let segs_dir = store_path.join("segments");
-    let state = metadata::segment::scan_store(&segs_dir)
-        .map_err(|e| format!("failed to load segments: {}", e))?;
-    if !state.log.is_empty() {
-        return Err(header::msg_log_pending(store_path, state.log.len(), flag).into());
-    }
-    Ok(state)
+    let branch = branch_of(branch)?;
+    let (mut node_io, commit) = crate::content::store_io_read_branch(store_path, &branch)?;
+    node_io.set_node_cache_bytes(meta_cache_size);
+    let cs = Arc::clone(node_io.store());
+    let state = read_branch_state(&cs, commit.as_ref(), None)?;
+    Ok((Arc::new(Mutex::new(node_io)), state))
 }
 
-/// Load the commit `target.commit` of the scan `state` on a read-only chunk
-/// store and index (nothing is written, no write log is made). The tree comes
-/// from that commit, not from the head, so a tag or a pin shows its own state.
-/// The head is checked as for every load, and the registry of `state` is
-/// attached with `target.id` as the owner: no commit runs on this store, so
-/// the owner never moves the head. The node store opens after the scan: it
-/// sees only the objects that are in the packs then.
+/// The mount of a store with the unknown ro_compat flag `flag` at the ref
+/// that `root` names (`None`: the default branch, or the head of a store with
+/// no refs). It has the refusal for `mount.lock` and then loads the commit of
+/// that ref, read-only: no switch record, no write log, nothing in the store
+/// changes. Returns the target too, so that the caller can print it. A tag, a
+/// pin and a branch mount the same way here; a temp ref is refused with the
+/// promote hint.
+fn load_store_read_only_at(
+    store_path: &Path,
+    flag: &header::Flag,
+    meta_cache_size: usize,
+    root: Option<&str>,
+    branch: Option<&str>,
+) -> Result<(ReadOnlyStore, crate::mount_target::Target), Box<dyn std::error::Error>> {
+    let (io, state) = open_read_only_branch(store_path, flag, meta_cache_size, branch)?;
+    if state.head.is_none() {
+        return Err(no_head(store_path).into());
+    }
+    check_default(store_path, &state.registry)?;
+    let target = crate::mount_target::resolve_target(root, &state, store_path)?;
+    let loaded = load_read_only_at(store_path, io, &state, &target)?;
+    Ok((loaded, target))
+}
+
+/// Load the commit `target.commit` of `state` on the node store `io`, with no
+/// write log (nothing is written, none is made). The tree comes from that
+/// commit, not from the head, so a tag or a pin shows its own state. The head
+/// is checked as for every load, and the registry of `state` is attached with
+/// `target.id` as the owner: no commit runs on this store, so the owner never
+/// moves the head.
 fn load_read_only_at(
     store_path: &Path,
-    state: &metadata::segment::StoreState,
+    io: Arc<Mutex<StoreIo>>,
+    state: &BranchState,
     target: &crate::mount_target::Target,
-    meta_cache_size: usize,
 ) -> Result<ReadOnlyStore, Box<dyn std::error::Error>> {
-    let head = state.head.as_ref().ok_or("no committed state found in the segments")?;
-    let mut node_io = crate::content::store_io_read_only(store_path)?;
-    node_io.set_node_cache_bytes(meta_cache_size);
-    let io = Arc::new(Mutex::new(node_io));
-    // The tree of the head is the root of the last root record (the order of
-    // the checks of a head load stays: tree first, so an interim store gets M19
+    let head = state.head.as_ref().ok_or_else(|| no_head(store_path))?;
+    // The tree of the head is the root of the head record (the order of the
+    // checks of a head load stays: tree first, so an interim store gets M19
     // before any other message, then `check_head`). Another commit gives its
     // own tree.
     let tree = if target.commit == head.commit {
@@ -337,12 +512,12 @@ fn load_read_only_at(
 }
 
 /// The checks of a head at load (CMT-03), shared by both loaders: the head
-/// commit decodes, its tree is the root of the `RootUpdate`, and the owner
+/// commit decodes, its tree is the root of the head record, and the owner
 /// ref names this commit. Only the head commit is read: a parent is weak,
 /// and one that is gone does not stop a mount.
 pub(crate) fn check_head(
     io: &Arc<Mutex<StoreIo>>,
-    head: &metadata::segment::Head,
+    head: &metadata::head::Head,
     registry: &metadata::registry::Registry,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cs = Arc::clone(io.lock().unwrap().store());
@@ -351,7 +526,7 @@ pub(crate) fn check_head(
         .map_err(|e| format!("the head commit {} cannot be read: {e}", head.commit.to_hex()))?;
     if commit.tree != head.root {
         return Err(format!(
-            "the head commit {} holds tree {}, but the last root record names tree {}",
+            "the head commit {} holds tree {}, but the head record names tree {}",
             head.commit.to_hex(),
             commit.tree.to_hex(),
             head.root.to_hex()
@@ -415,6 +590,7 @@ fn load_error(store_path: &Path, what: &str, e: MetaError) -> String {
 /// Determine the next segment ID by scanning existing segment files.
 ///
 /// Returns `max_existing_id + 1`, or `1` if no segments exist.
+#[allow(dead_code, reason = "the offline writers of plan 41-29 and the tests of the segment files still name it")]
 pub(crate) fn next_segment_id(segs_dir: &Path) -> u64 {
     let max_id = std::fs::read_dir(segs_dir)
         .ok()
@@ -589,6 +765,12 @@ pub struct StartArgs {
     pub commit: Option<String>,
     /// `--temp`: mount `commit` through a new temporary branch.
     pub temp: bool,
+    /// `--branch`: the branch that a writable mount writes (`None`: the host
+    /// name, see [`crate::host::default_branch`]).
+    pub branch: Option<String>,
+    /// `--local-dir`: the directory that holds the write log of the branch
+    /// (`None`: `local` in the store directory).
+    pub local_dir: Option<std::path::PathBuf>,
 }
 
 /// A mount after its setup: the file system, its FUSE configuration, and
@@ -780,31 +962,30 @@ pub fn start(
     let (meta, io, mount_writable) = match &access {
         header::Access::ReadWrite => {
             let (locks, _) = lock_for_write(store_path)?;
+            // A temp mount makes a temp ref with a write of the registry: it
+            // is not on the engine branch yet.
+            if temp_commit.is_some() {
+                return Err("--commit --temp is not ported to the engine branch yet (plan 41-29)".into());
+            }
+            let branch = branch_of(args.branch.as_deref())?;
+            // The branch of this host: the writer lease and the journal. A
+            // live writer of the same branch makes the mount fail here, with
+            // nothing changed. The recorded write hash is checked here too.
+            let (io, log) =
+                open_branch_io(store_path, &branch, args.local_dir.as_deref(), args.hash.as_deref(), meta_cache_size, Some(args.zstd_level))?;
+            let cs = Arc::clone(io.lock().unwrap().store());
             // The order matters (research Q2): the refusals first, then the
             // writes. A refused mount writes nothing, except the recovery of
             // a write log that a crash left (MNT-03).
-            let mut state = scan_for_mount(store_path)?;
+            let mut state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
             check_default(store_path, &state.registry)?;
-            // A temp mount needs a default branch to return to at its
-            // unmount. A store with refs and no default branch is refused
-            // above; a store with no refs is refused here.
-            if temp_commit.is_some() && state.registry.is_empty() {
-                return Err(format!(
-                    "the store at {0} has no refs, so a temporary branch has no default branch to return to; make a branch first with: slicefs root create {0} --name <name>, then: slicefs root set {0} <name> default",
-                    store_path.display()
-                )
-                .into());
-            }
             // MNT-03: a pending write log is replayed onto its own owner and
             // committed before the target is resolved and before any switch,
             // so no write is lost or applied to the ref that this mount opens.
-            // The commit cuts the log; the scan after it shows the new heads.
-            // The recovery records `--hash` (T-34-10), so the node store below
-            // must not record it again.
-            let mut hash = args.hash.as_deref();
-            if !state.log.is_empty() {
+            // The commit covers the log; the read after it shows the new head.
+            if state.pending > 0 {
                 let opts = crate::mount_target::RecoverOpts {
-                    hash,
+                    hash: None,
                     wal_config: wal_config.clone(),
                     meta_cache_size,
                     zstd_level: args.zstd_level,
@@ -812,61 +993,60 @@ pub fn start(
                     header: opened.header.as_ref(),
                     message: None,
                 };
-                if let Some(recovered) = crate::mount_target::recover_pending_log(store_path, &locks.store, &state, &opts)? {
-                    println!("{}", recovered.line);
-                }
-                hash = None;
-                state = scan_for_mount(store_path)?;
+                let recovered = recover_pending(store_path, &io, &log, &state, &opts)?;
+                println!("{}", recovered.line);
+                state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
             }
-            // A temp mount: the temp ref is made below, after the rescue, and
-            // its ID goes into `target.id` there.
-            let mut target = match temp_commit {
-                Some(commit) => crate::mount_target::Target {
-                    id: metadata::registry::RefId::NIL,
-                    commit,
-                    kind: Some(metadata::registry::RefKind::Temp),
-                    name: None,
-                },
-                None => crate::mount_target::resolve_target(args.root.as_deref(), &state, store_path)?,
+            // A branch with no commit is new: an empty store, with no refs.
+            // Else the ref to mount: a branch, a tag, a pin, or the head of a
+            // store with no refs.
+            let target = match state.head {
+                Some(_) => Some(crate::mount_target::resolve_target(args.root.as_deref(), &state, store_path)?),
+                None if args.root.is_some() => {
+                    return Err(format!("cannot mount {}: the branch {branch} has no commit and no refs", args.root.as_deref().unwrap_or("")).into())
+                }
+                None => None,
             };
-            crate::mount_target::refuse_foreign_log(store_path, &state, &target)?;
-            let mount_writable = target.is_writable();
-            let (meta, io) = if mount_writable {
-                // WR-02: a head that no ref names is kept as a temporary
-                // branch before the switch moves away from it. Its own chunk
-                // store opens and closes here, so it comes before the node
-                // store of the mount. The new ref is in the scan that the
-                // switch record carries.
-                if crate::mount_target::rescue_detached_head(store_path, &locks.store, &state, crate::roots::Now::read())?.is_some() {
-                    state = scan_for_mount(store_path)?;
+            if let Some(target) = &target {
+                crate::mount_target::refuse_foreign_log(store_path, &state, target)?;
+            }
+            let mount_writable = target.as_ref().is_none_or(|t| t.is_writable());
+            let meta = if mount_writable {
+                // WR-02: a head that no ref names was kept as a temporary
+                // branch before the switch moved away from it. That write of
+                // a ref is not on the engine branch yet.
+                if let (Some(head), Some(target)) = (&state.head, &target)
+                    && !state.registry.is_empty()
+                    && head.owner == metadata::registry::RefId::NIL
+                    && target.id != head.owner
+                    && !state.registry.iter().any(|e| e.target == head.commit)
+                {
+                    return Err(format!(
+                        "the head commit {} is named by no ref, and the switch to ref {} would drop it; keeping it as a temporary branch is not ported to the engine branch yet (plan 41-29)",
+                        head.commit.to_hex(),
+                        target.id
+                    )
+                    .into());
                 }
-                // TMP-01: the temp ref, after the rescue (the rule of the
-                // rescue sees the store without it) and before the switch,
-                // which names it as the owner. The switch record carries the
-                // registry of the scan after it.
-                if let Some(commit) = temp_commit {
-                    target.id = crate::mount_target::make_temp_ref(store_path, &locks.store, &state, commit, crate::roots::Now::read())?;
-                    state = scan_for_mount(store_path)?;
+                if let Some(target) = &target
+                    && switch_head(&io, &log, &state, target)?
+                {
+                    state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
                 }
-                let io = open_node_store(store_path, hash, meta_cache_size, Some(args.zstd_level))?;
-                if crate::mount_target::switch_head(store_path, &io, &state, &target)? {
-                    state = scan_for_mount(store_path)?;
-                }
-                let head = state.head.ok_or("no committed state found in the segments")?;
-                let meta = open_at_head(store_path, &io, head, state.registry, opened.header.as_ref(), wal_config)?;
-                (meta, io)
+                // With no request to replay (the recovery ran, or there was
+                // none), the first commit covers the ref records that the
+                // registry has.
+                open_meta(store_path, &io, &log, state.head, state.registry.clone(), opened.header.as_ref(), wal_config, state.last)?
             } else {
-                // A tag or a pin (MNT-01): no rescue and no switch, because the
-                // head stays with its owner and nothing is written; no write
-                // log; a read-only chunk store; the tree of the target commit.
-                // The store lock and `mount.lock` stay held for the whole
-                // mount: both were taken before the target was known, and the
-                // recovery above may have written. `--hash` is recorded as for
-                // a writable mount (the recovery did it already when it ran).
-                crate::content::select_hash(store_path, hash)?;
-                load_read_only_at(store_path, &state, &target, meta_cache_size)?
+                // A tag or a pin (MNT-01): no rescue and no switch, because
+                // the head stays with its owner and nothing is written; no
+                // write log; the tree of the target commit. The store lock,
+                // `mount.lock` and the writer of the branch stay held for
+                // the whole mount.
+                let Some(target) = &target else { unreachable!("a mount with no target is writable") };
+                load_read_only_at(store_path, Arc::clone(&io), &state, target)?.0
             };
-            if let Some(line) = target.line(mount_writable) {
+            if let Some(line) = target.as_ref().and_then(|t| t.line(mount_writable)) {
                 println!("{line}");
             }
             store_lock = Some(locks.store);
@@ -875,10 +1055,9 @@ pub fn start(
         }
         header::Access::ReadOnly(flag) => {
             let lock = header::lock_read_mount(store_path)?;
-            // `--root` opens the commit of that ref, read-only; the refusals
-            // for `mount.lock` and a pending log stay (this release cannot
-            // replay them).
-            let ((meta, io), target) = load_store_read_only_at(store_path, flag, meta_cache_size, args.root.as_deref())?;
+            // `--root` opens the commit of that ref, read-only; the refusal
+            // for `mount.lock` stays.
+            let ((meta, io), target) = load_store_read_only_at(store_path, flag, meta_cache_size, args.root.as_deref(), args.branch.as_deref())?;
             println!("{}", header::msg_mount_read_only(store_path, flag));
             if let Some(line) = target.line(false) {
                 println!("{line}");
@@ -1119,6 +1298,8 @@ pub fn run_mount(
     root: Option<&str>,
     commit: Option<&str>,
     temp: bool,
+    branch: Option<&str>,
+    local_dir: Option<&Path>,
     json: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
@@ -1191,6 +1372,8 @@ pub fn run_mount(
         root: root.map(str::to_string),
         commit: commit.map(str::to_string),
         temp,
+        branch: branch.map(str::to_string),
+        local_dir: local_dir.map(Path::to_path_buf),
     };
     // Only the mount daemon logs its pack syncs (`[t=..][pack] ...` on
     // stderr), also for the replay of its start. An offline command that
@@ -1371,7 +1554,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mnt = dir.path().join("mnt");
         let cfg = DirtyConfig { budget: 8 << 20, limit: 16 << 20, ..DirtyConfig::default() };
-        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES, None, None, false, false);
+        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES, None, None, false, None, None, false);
         let err = r.expect_err("run_mount refuses the dirty values").to_string();
         assert!(!mnt.exists(), "the mount point was not made ({err})");
         assert!(err.contains("16777216") && err.contains("8388608"), "{err}");

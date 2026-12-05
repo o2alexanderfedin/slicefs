@@ -176,6 +176,15 @@ pub enum Cmd {
         /// its final commit.
         #[arg(long, requires = "commit")]
         temp: bool,
+        /// The branch of the store that this mount writes. Default: the host
+        /// name (made a valid branch name). Another live writer that holds the
+        /// branch refuses the mount.
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
+        /// The directory of this machine that holds the write log (the
+        /// journal of the branch). Default: `local` in the store directory.
+        #[arg(long, value_name = "DIR")]
+        local_dir: Option<std::path::PathBuf>,
     },
 
     /// Unmount a SliceFS filesystem mounted at the given path.

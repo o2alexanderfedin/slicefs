@@ -13,9 +13,6 @@
 //!   the bytes that the length of the bytes does not hold.
 //! - An unknown kind is `Corrupt`. Not knowing a kind is no reason to delete
 //!   what it links to, and a collector that stops is safe.
-//! - A kind that no plan writes yet (the head record) is `Corrupt` ("not
-//!   written yet"). The collector is off until plan 41-21, and that kind is
-//!   written by plan 41-17.
 //! - Kind confusion. The collector parses one object under every kind that
 //!   reaches it, and the same bytes can come under two kinds (the empty leaf
 //!   of a prolly map has one id in all five maps). So the leaf of each map has a
@@ -134,7 +131,7 @@ impl storage_engine::Refs for SliceRefs {
             K_ROOT => root_refs(data),
             K_COMMIT => commit_refs(data),
             K_MANIFEST_PAGE => page_refs(data),
-            K_HEAD => Err(corrupt(format!("kind {kind} is not written yet"))),
+            K_HEAD => crate::head::head_refs(data),
             _ => Err(corrupt(format!("unknown kind {kind}"))),
         }
     }

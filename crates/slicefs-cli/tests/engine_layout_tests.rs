@@ -95,9 +95,12 @@ fn a_new_store_has_engine_spaces_and_no_old_files() {
     for old in ["packs", "index", "MANIFEST", "TRUST", "gc-tmp", "idx-tmp"] {
         assert!(!store.join(old).exists(), "a new store has no {old}");
     }
-    // The engine has files in pack/, and the head log is still in segments/.
+    // The engine has files in pack/, and the head is a commit of the branch of
+    // this host (branch/), not a segment file.
     assert!(!common::pack_state(&store).is_empty(), "pack/ holds the objects");
-    assert!(store.join("segments").is_dir());
+    let branch = slicefs_cli::host::default_branch().unwrap();
+    assert!(store.join("branch").join(&branch).is_file(), "the store has the branch {branch}");
+    assert!(!store.join("segments").exists(), "no segments/: the head is in the engine");
     assert!(!store.join(FORMAT_FILE).exists(), "the header is in the tag sys/format, not in a file");
 
     // The offline read (the path of a mount, with no FUSE) gives every file.
@@ -350,4 +353,112 @@ fn cache_size_warns_it_has_no_effect() {
     assert!(run(&["--cache-size", "1048576"]).contains(note));
     assert!(!run(&[]).contains(note), "the default prints no note");
     assert!(!run(&["--cache-size", "0"]).contains(note), "0 is the default");
+}
+
+/// Write the file `name` of `text` in the root directory of a started mount.
+fn write_file(started: &slicefs_cli::mount::Started, name: &str, text: &[u8]) {
+    let (ino, fh) = started.fs.test_create(1, name, 0o644, 0, 0, 0).unwrap();
+    started.fs.test_write(fh, 0, text).unwrap();
+    started.fs.test_release(ino, fh).unwrap();
+}
+
+/// The names of the engine branches of `store`.
+fn branches(store: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(store.join("branch")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_mount_commits_to_the_branch_of_this_host() {
+    let dir = TempDir::new().unwrap();
+    let files = source(dir.path());
+    let store = dir.path().join("store");
+    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    let host = slicefs_cli::host::default_branch().unwrap();
+    assert_eq!(branches(&store), vec![host.clone()], "seed commits to the branch of this host");
+
+    // A mount writes 3 files and commits them; they are in the head record of
+    // the branch of this host, and in no other branch.
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let before = started.fs.meta().current_root();
+    let new = [("one.txt", b"first".to_vec()), ("two.bin", data(11, 200_000)), ("three.txt", b"third".to_vec())];
+    for (name, bytes) in &new {
+        write_file(&started, name, bytes);
+    }
+    started.fs.meta().commit().unwrap();
+    assert_ne!(started.fs.meta().current_root(), before, "the commit moved the head");
+    started.stop();
+    assert_eq!(branches(&store), vec![host.clone()], "the commit made no other branch");
+
+    // The head of the branch is a head record: its commit is the tree that the
+    // mount committed, and the registry of the seed (the default branch) is in it.
+    let es = chunk_store::engine::dir_store(&store).unwrap();
+    let reader = storage_engine::Reader::open_branch(&es, &host, false).unwrap();
+    assert_eq!(reader.commit().kind, metadata::kinds::K_HEAD);
+    let cs = content::open_read_only(&store).unwrap();
+    let record = metadata::head::read_head(&cs, reader.commit()).unwrap();
+    assert!(record.head().is_some() && record.owner != metadata::registry::RefId::NIL);
+    assert_eq!(record.registry().unwrap().len(), 1, "the registry rides in the head record");
+    drop(cs);
+
+    // A new mount reads the 3 new files and the seeded ones back.
+    let mut want: Vec<(String, Vec<u8>)> = files.clone();
+    want.extend(new.iter().map(|(n, b)| (n.to_string(), b.clone())));
+    let got = read_all(&store, &names(&want));
+    for ((name, want), got) in want.iter().zip(&got) {
+        assert!(got == want, "{name}: {} bytes read, {} written", got.len(), want.len());
+    }
+}
+
+#[test]
+fn a_branch_option_writes_that_branch() {
+    let dir = TempDir::new().unwrap();
+    source(dir.path());
+    let store = dir.path().join("store");
+    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    let host = slicefs_cli::host::default_branch().unwrap();
+
+    // `--branch other` is a new branch: it starts empty (the seed is on the
+    // branch of the host), and it is the only one that the mount writes.
+    let args = StartArgs { branch: Some("other".to_string()), ..StartArgs::default() };
+    let started = start(&store, &args, None).unwrap();
+    assert!(started.fs.test_lookup(1, "a.txt").is_err(), "a new branch has no file of the seed");
+    write_file(&started, "mine.txt", b"on the other branch");
+    started.fs.meta().commit().unwrap();
+    started.stop();
+    assert_eq!(branches(&store), {
+        let mut v = vec![host.clone(), "other".to_string()];
+        v.sort();
+        v
+    });
+
+    // The other branch reads back; the branch of the host is as the seed left it.
+    let started = start(&store, &args, None).unwrap();
+    let (ino, size) = lookup(&started, "mine.txt");
+    assert_eq!(started.fs.test_read(ino, 0, size as u32).unwrap(), b"on the other branch");
+    started.stop();
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    assert!(started.fs.test_lookup(1, "mine.txt").is_err(), "the branch of the host has no file of the other branch");
+    assert!(started.fs.test_lookup(1, "a.txt").is_ok());
+    started.stop();
+}
+
+#[test]
+fn a_second_writer_of_a_branch_is_refused() {
+    let dir = TempDir::new().unwrap();
+    source(dir.path());
+    let store = dir.path().join("store");
+    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    let first = start(&store, &StartArgs::default(), None).unwrap();
+    // The writer of the branch holds it: a second open of the same branch is
+    // refused with the name of the branch, and writes nothing.
+    let host = slicefs_cli::host::default_branch().unwrap();
+    let err = content::store_io_on_branch(&store, &host, None, None).err().expect("a second writer of the branch is refused").to_string();
+    assert!(err.contains(&host) && err.contains("another live writer"), "{err}");
+    // The store lock keeps a second mount out of the same store directory.
+    let err = start(&store, &StartArgs::default(), None).err().expect("a second mount is refused").to_string();
+    assert!(err.contains("in use") || err.contains("held") || err.contains("BranchBusy"), "{err}");
+    first.stop();
+    start(&store, &StartArgs::default(), None).unwrap().stop();
 }

@@ -16,6 +16,9 @@ slicefs-traits = { path = "../slicefs-traits" }
 chunk-store = { path = "../chunk-store" }
 prolly = { path = "../prolly" }
 storage-engine = { path = "../storage-engine" }
+# `Lsn`, the position of a record in the journal of a branch; the tests use
+# the in-memory backend with fault switches (`MemShared`).
+storage = { path = "../storage" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 libc = { workspace = true }
@@ -23,8 +26,9 @@ crc32c = "0.6"
 parking_lot = { workspace = true }
 
 [dev-dependencies]
-# The in-memory backend with fault switches (`MemShared`) of the tests.
-storage = { path = "../storage" }
+# The in-memory journal home (`MemHome`) of the tests of the write log. The
+# in-memory backend with fault switches (`MemShared`) is in `storage`.
+storage-engine = { path = "../storage-engine", features = ["conformance"] }
 # Registers a second hasher (`chunk_store::hash::TestKeyedBlake3`) for tests
 # of a change of the write hash.
 chunk-store = { path = "../chunk-store", features = ["test-hasher"] }

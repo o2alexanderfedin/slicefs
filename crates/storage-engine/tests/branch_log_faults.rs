@@ -77,7 +77,7 @@ fn a_failed_journal_sync_fails_every_later_change_until_reopen() {
 fn another_home_had_the_branch_so_the_journal_is_set_aside() {
     let (s, _) = world();
     let (h1, h2) = (MemHome::new(1), MemHome::new(2));
-    let (w, mut log) = open(&s, &h1);
+    let (w, log) = open(&s, &h1);
     let a = log.append(b"a").unwrap();
     let root = w.put(b"has a").unwrap();
     log.commit(&w, root, 0, b"", Some(a)).unwrap();
@@ -86,7 +86,7 @@ fn another_home_had_the_branch_so_the_journal_is_set_aside() {
     log.sync().unwrap();
     drop((w, log));
     // Home 2 takes the branch from the last commit, and commits.
-    let (w, mut log2) = open(&s, &h2);
+    let (w, log2) = open(&s, &h2);
     assert!(records(&log2).is_empty() && log2.set_aside().is_none());
     let c = log2.append(b"c").unwrap();
     let root2 = w.put(b"of home 2").unwrap();

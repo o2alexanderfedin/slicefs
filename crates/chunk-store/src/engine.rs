@@ -42,8 +42,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use storage::mem_shared::MemShared;
-use storage::{ErrorKind, SharedDir};
-use storage_engine::{Reader, Store, Tuning, Writer};
+use storage::{ErrorKind, Lsn, SharedDir};
+use storage_engine::{BranchLog, Commit, Reader, Store, Tuning, Writer};
 
 /// The text of each write after the lease was lost.
 const LOST: &str = "the lease of the store is lost, so it writes no more; open the store again";
@@ -127,6 +127,10 @@ pub struct ChunkStore {
     zero: OnceLock<(Vec<ObjectId>, Vec<u8>)>,
     /// A directory that this front made, and removes at the end.
     owned_scratch: Option<PathBuf>,
+    /// The writer is the writer of a branch ([`ChunkStore::on_branch`]): the
+    /// zstd level is the one of its open, and a commit goes through
+    /// [`ChunkStore::commit_branch`].
+    on_branch: bool,
     /// Calls of `put` that the engine took, and their bytes.
     puts: AtomicU64,
     put_bytes: AtomicU64,
@@ -222,16 +226,8 @@ impl ChunkStore {
     /// the store. The sizes of the tuning follow the max chunk of the profile
     /// (`Tuning::for_chunk_max`): a size that the caller changed from the
     /// default stays, and the engine refuses a put that does not fit it.
-    pub fn new(mut store: Store, opts: Options) -> Result<Self> {
-        std::fs::create_dir_all(&store.scratch)?;
-        store.hasher = opts.hasher;
-        let (default, sized) = (Tuning::default(), Tuning::for_chunk_max(opts.profile.max()));
-        if store.t.max_object == default.max_object {
-            store.t.max_object = sized.max_object;
-        }
-        if store.t.pack_bytes == default.pack_bytes {
-            store.t.pack_bytes = sized.pack_bytes;
-        }
+    pub fn new(store: Store, opts: Options) -> Result<Self> {
+        let mut store = Self::prepare(store, &opts)?;
         let engine = if opts.read_only {
             Engine::Read(Box::new(Reader::open_all(&store).map_err(map_err)?))
         } else {
@@ -242,6 +238,52 @@ impl ChunkStore {
             Engine::Write(Box::new(RwLock::new(Some(Writer::open(&store).map_err(map_err)?))))
         };
         Ok(Self::made(engine, store, opts.hasher, opts.profile, opts.refs, None))
+    }
+
+    /// The store of a front: the scratch directory is there, the hasher is
+    /// the one of `opts`, and the sizes of the tuning follow the max chunk of
+    /// the profile (`Tuning::for_chunk_max`; a size that the caller changed
+    /// from the default stays). The zstd level of `opts` is set too, when the
+    /// front writes. A caller that opens a branch of its own
+    /// (`BranchLog::open_with`) takes the store from here, so that the writer
+    /// has the hash, the sizes and the level of the store, and then gives the
+    /// same store to [`ChunkStore::on_branch`].
+    pub fn prepare(mut store: Store, opts: &Options) -> Result<Store> {
+        std::fs::create_dir_all(&store.scratch)?;
+        store.hasher = opts.hasher;
+        let (default, sized) = (Tuning::default(), Tuning::for_chunk_max(opts.profile.max()));
+        if store.t.max_object == default.max_object {
+            store.t.max_object = sized.max_object;
+        }
+        if store.t.pack_bytes == default.pack_bytes {
+            store.t.pack_bytes = sized.pack_bytes;
+        }
+        if !opts.read_only {
+            if !level_ok(opts.zstd_level) {
+                return Err(Error::Io(io::Error::new(io::ErrorKind::InvalidInput, "the zstd level is out of range")));
+            }
+            store.t.zstd_level = opts.zstd_level;
+        }
+        Ok(store)
+    }
+
+    /// A front over the writer of a branch. `store` is the one that
+    /// [`ChunkStore::prepare`] gave and that the writer was opened with
+    /// (`BranchLog::open_with`), so the hash, the sizes and the level agree.
+    /// The writer keeps its level: [`ChunkStore::set_zstd_level`] does not
+    /// open another writer for a branch.
+    pub fn on_branch(store: Store, writer: Writer, opts: Options) -> Result<Self> {
+        let engine = Engine::Write(Box::new(RwLock::new(Some(writer))));
+        let mut me = Self::made(engine, store, opts.hasher, opts.profile, opts.refs, None);
+        me.on_branch = true;
+        Ok(me)
+    }
+
+    /// A front that only reads a commit: the reader of a branch or of a tag
+    /// (`Reader::open_branch`), no lease of its own. `store` is the one that
+    /// [`ChunkStore::prepare`] gave.
+    pub fn on_reader(store: Store, reader: Reader, opts: Options) -> Result<Self> {
+        Ok(Self::made(Engine::Read(Box::new(reader)), store, opts.hasher, opts.profile, opts.refs, None))
     }
 
     /// A front that only reads: a reader of every pack, and no lease. The
@@ -300,6 +342,7 @@ impl ChunkStore {
             refs,
             zero: OnceLock::new(),
             owned_scratch,
+            on_branch: false,
             puts: AtomicU64::new(0),
             put_bytes: AtomicU64::new(0),
             logged_bytes: AtomicU64::new(0),
@@ -399,6 +442,30 @@ impl ChunkStore {
         self.check_write()?;
         self.with_writer(|w| w.publish(tag, root, kind, &[]))?;
         Ok(())
+    }
+
+    /// Commits `root` to the branch of this front. Objects first: the front
+    /// makes everything that it put durable (`Writer::flush`), then
+    /// `BranchLog::commit` moves the head of the branch. The commit covers the
+    /// records of the journal up to `last` (`None`: no more than before), and
+    /// later records stay for replay. No lock of the store may be held.
+    pub fn commit_branch(&self, log: &BranchLog, root: ObjectId, kind: u8, note: &[u8], last: Option<Lsn>) -> Result<Commit> {
+        assert_none_at_least(Rank::Store);
+        self.check_write()?;
+        self.with_writer(|w| {
+            w.flush()?;
+            log.commit(w, root, kind, note, last)
+        })
+    }
+
+    /// The head of the branch that this front writes: the commit that the
+    /// last open or commit gave. `None` for a front that has no branch, or a
+    /// branch with no commit.
+    pub fn branch_head(&self) -> Option<Commit> {
+        let Engine::Write(slot) = &self.engine else {
+            return None;
+        };
+        unlock(slot.read()).as_ref().and_then(Writer::head)
     }
 
     /// What this front has put since it was made. The engine does not tell a
@@ -547,6 +614,15 @@ impl ChunkStore {
         };
         if !level_ok(level) || self.is_failed() {
             tracing::warn!(level, "the zstd level is not set");
+            return;
+        }
+        if self.on_branch {
+            // A branch writer cannot be opened again with another level
+            // (that would take the lease again): its level is the one of its
+            // open, which the caller gave to `prepare`.
+            if self.level.load(Ordering::SeqCst) != level {
+                tracing::warn!(level, "the zstd level of a branch is the one of its open; it is not changed");
+            }
             return;
         }
         let mut held = unlock(slot.write());

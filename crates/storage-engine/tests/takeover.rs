@@ -25,7 +25,7 @@ fn same_host_remount_after_a_crash_is_fast() {
     };
     let s = dir_store(dir.path(), t);
     let local = dir.path().join("local");
-    let (w, mut log) = BranchLog::open(&s, "b", &local).unwrap();
+    let (w, log) = BranchLog::open(&s, "b", &local).unwrap();
     let a = log.append(b"a").unwrap();
     let root = w.put(b"one").unwrap();
     let commit = log.commit(&w, root, 0, b"", Some(a)).unwrap();
@@ -67,7 +67,7 @@ mod virtual_time {
 
     /// A machine commits one record and is killed: the lease stays.
     fn crashed(s: &Store, home: &MemHome) -> storage_engine::Commit {
-        let (w, mut log) = open(s, home, &OpenOptions::default()).unwrap();
+        let (w, log) = open(s, home, &OpenOptions::default()).unwrap();
         let a = log.append(b"a").unwrap();
         let root = w.put(b"data").unwrap();
         log.commit(&w, root, 0, b"", Some(a)).unwrap()
@@ -124,7 +124,7 @@ mod virtual_time {
     fn a_copied_journal_of_a_live_writer_is_busy() {
         let (s, clock) = world();
         let home = MemHome::new(1);
-        let (w, mut log) = open(&s, &home, &OpenOptions::default()).unwrap();
+        let (w, log) = open(&s, &home, &OpenOptions::default()).unwrap();
         let w = Arc::new(w);
         let a = log.append(b"a").unwrap();
         let root = w.put(b"data").unwrap();
@@ -167,7 +167,7 @@ mod virtual_time {
     fn force_takes_over_at_once_and_the_old_writer_loses_its_lease() {
         let (s, clock) = world();
         let (h1, h2) = (MemHome::new(1), MemHome::new(2));
-        let (w, mut log) = open(&s, &h1, &OpenOptions::default()).unwrap();
+        let (w, log) = open(&s, &h1, &OpenOptions::default()).unwrap();
         let a = log.append(b"a").unwrap();
         let root = w.put(b"data").unwrap();
         let commit = log.commit(&w, root, 0, b"", Some(a)).unwrap();

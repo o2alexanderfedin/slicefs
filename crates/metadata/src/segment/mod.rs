@@ -87,14 +87,7 @@ pub fn scan_store_with_log(
     Ok((state.head.map(|h| h.root), state.registry, state.log))
 }
 
-/// The head of a store: the ref that owns it, its head commit and the tree
-/// root of that commit (from the last `RootUpdate`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Head {
-    pub owner: RefId,
-    pub commit: ObjectKey,
-    pub root: ObjectKey,
-}
+pub use crate::head::Head;
 
 /// What one replay of the segments finds (see [`scan_store`]).
 #[derive(Debug)]

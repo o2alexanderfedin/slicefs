@@ -21,6 +21,17 @@ const S_IFDIR: u32 = 0o040_000;
 /// Bytes `dump` reads at a time: a file is never read whole.
 const DUMP_PIECE: u64 = 64 << 10;
 
+/// The branch that the helpers below write: a test names no host.
+pub const BRANCH: &str = "main";
+
+/// A front on the branch `BRANCH` of `store`, with its journal in `local/` of
+/// the store. A crashed test store is opened again with the same call.
+pub fn branch_front(store: &Path, opts: chunk_store::Options) -> (Arc<chunk_store::ChunkStore>, Arc<storage_engine::BranchLog>) {
+    let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
+    let (writer, log) = storage_engine::BranchLog::open(&es, BRANCH, &store.join("local")).unwrap();
+    (Arc::new(chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap()), Arc::new(log))
+}
+
 /// A new store at `store` with a write log in mode `config`, committed once.
 pub fn new_fs_with(store: &Path, config: WalConfig) -> SliceFsFilesystem {
     new_fs_with_options(store, config, metadata::refs::options())
@@ -29,10 +40,9 @@ pub fn new_fs_with(store: &Path, config: WalConfig) -> SliceFsFilesystem {
 /// `new_fs_with` with chunk store options (for example a short
 /// `store_wait`, which makes a slow background sync a busy store).
 pub fn new_fs_with_options(store: &Path, config: WalConfig, opts: chunk_store::Options) -> SliceFsFilesystem {
-    std::fs::create_dir_all(store.join("segments")).unwrap();
-    let wal = create_wal(config, store, 1).unwrap();
-    let cs = chunk_store::ChunkStore::open(store, opts).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::new(store, Arc::new(cs))));
+    let (cs, log) = branch_front(store, opts);
+    let wal = create_wal(config, log).unwrap();
+    let io = Arc::new(Mutex::new(StoreIo::new(store, cs)));
     let mut meta = DictMetadataStore::new(io.clone());
     meta.set_wal(wal);
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
@@ -40,65 +50,80 @@ pub fn new_fs_with_options(store: &Path, config: WalConfig, opts: chunk_store::O
     fs
 }
 
-/// The store of the last root, attached to its owner ref as a mount does
+/// The head of the branch of this host (the one that `seed` made): the head
+/// record, read with a reader of the branch. `None` before any commit.
+pub fn seeded_head(store: &Path, io: &Arc<Mutex<StoreIo>>) -> Option<metadata::head::HeadRecord> {
+    let branch = slicefs_cli::host::default_branch().unwrap();
+    let es = chunk_store::engine::dir_store(store).unwrap();
+    let reader = storage_engine::Reader::open_branch(&es, &branch, false).ok()?;
+    let cs = Arc::clone(io.lock().unwrap().store());
+    Some(metadata::head::read_head(&cs, reader.commit()).unwrap())
+}
+
+/// The store of the last head, attached to its owner ref as a mount does
 /// (`mount::load_store`): the owner, the node ID of the header (all zero when
-/// the store has no header), the head and the scanned registry. A store loaded
-/// with `load_from_root` alone is detached: its next commit would write owner
-/// NIL and an empty registry, and drop the refs of the store.
+/// the store has no header), the head and the registry of the head record. A
+/// store loaded with `load_from_root` alone is detached: its next commit
+/// would write owner NIL and an empty registry, and drop the refs of the store.
 pub fn load_attached(store: &Path, io: Arc<Mutex<StoreIo>>) -> DictMetadataStore {
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
-    let head = state.head.expect("a committed head");
+    let record = seeded_head(store, &io).expect("a committed head");
+    let head = record.head().expect("a head commit");
     let meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
     let node_id = slicefs_cli::header::read(store)
         .unwrap()
         .map(|text| slicefs_cli::header::parse(store, &text).unwrap())
         .and_then(|h| h.node())
         .unwrap_or([0; 16]);
-    meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: state.registry });
+    meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: record.registry().unwrap() });
     meta
 }
 
-/// What a mount after a crash does: the last root, then replay the log.
+/// What a mount after a crash does: the last head, then replay the log.
 pub fn reload_and_replay(store: &Path) -> SliceFsFilesystem {
     reload_and_replay_with(store, |_| {})
 }
 
 /// `reload_and_replay` with `setup` run on the new file system before replay.
 pub fn reload_and_replay_with(store: &Path, setup: impl FnOnce(&SliceFsFilesystem)) -> SliceFsFilesystem {
-    let io = Arc::new(Mutex::new(StoreIo::open(store).unwrap()));
-    let mut meta = load_attached(store, io.clone());
-    // A new segment after the last one, as a mount makes.
-    let next = segment_paths(store).last()
-        .and_then(|p| p.file_name()?.to_str()?.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok())
-        .map_or(1, |n| n + 1);
-    let wal = create_wal(WalConfig::PerOp, store, next).unwrap();
-    meta.set_wal(wal);
+    let (cs, log) = branch_front(store, metadata::refs::options());
+    let io = Arc::new(Mutex::new(StoreIo::new(store, Arc::clone(&cs))));
+    let mut meta = match cs.branch_head() {
+        Some(commit) => {
+            let record = metadata::head::read_head(&cs, &commit).unwrap();
+            let head = record.head().expect("a head commit");
+            let meta = DictMetadataStore::load_from_root(io.clone(), &head.root).unwrap();
+            let node_id = slicefs_cli::header::read(store)
+                .unwrap()
+                .map(|text| slicefs_cli::header::parse(store, &text).unwrap())
+                .and_then(|h| h.node())
+                .unwrap_or([0; 16]);
+            meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: record.registry().unwrap() });
+            meta
+        }
+        None => DictMetadataStore::new(io.clone()),
+    };
+    meta.set_wal(create_wal(WalConfig::PerOp, Arc::clone(&log)).unwrap());
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
     setup(&fs);
     // The mount's replay: it streams the log (#106).
-    oplog::replay_log(&fs, &store.join("segments")).unwrap();
+    oplog::replay_log(&fs, &log).unwrap();
     fs
 }
 
-/// The segment files of `store`, by id.
-pub fn segment_paths(store: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<(u64, PathBuf)> = std::fs::read_dir(store.join("segments")).unwrap()
-        .filter_map(|e| {
-            let p = e.unwrap().path();
-            let n: u64 = p.file_name()?.to_str()?.strip_prefix("segment-")?.strip_suffix(".seg")?.parse().ok()?;
-            Some((n, p))
-        })
-        .collect();
-    v.sort();
-    v.into_iter().map(|(_, p)| p).collect()
-}
-
-/// The records of the write log of `store` after the last root (the log is
-/// synced first).
-pub fn log_len(fs: &SliceFsFilesystem, store: &Path) -> usize {
+/// The number of requests in the write log of the branch of `fs`, after the
+/// log is synced: the records that no commit covers.
+pub fn log_len(fs: &SliceFsFilesystem, _store: &Path) -> usize {
     fs.meta().flush_wal().unwrap();
-    let (_, _, log) = metadata::segment::scan_store_with_log(&store.join("segments")).unwrap();
-    log.records().count()
+    let log = fs.meta().branch_log().expect("a write log");
+    let mut n = 0;
+    metadata::wal::replay(&log, &mut |r| {
+        if matches!(r, metadata::wal::Record::Op(_)) {
+            n += 1;
+        }
+        Ok(())
+    })
+    .unwrap();
+    n
 }
 
 /// Path -> description of every entry under the root.

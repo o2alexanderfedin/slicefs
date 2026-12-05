@@ -311,7 +311,7 @@ fn a_journal_of_a_machine_is_replayed_or_set_aside() {
     let (s, clock) = timed(dir.path());
     let (one, two) = (dir.path().join("one"), dir.path().join("two"));
     // Machine 1 commits a record, and has two more that are not committed.
-    let (w, mut log) = BranchLog::open(&s, "main", &one).unwrap();
+    let (w, log) = BranchLog::open(&s, "main", &one).unwrap();
     assert!(records(&log).is_empty() && log.set_aside().is_none());
     let a = log.append(b"a").unwrap();
     let root = w.put(b"has a").unwrap();
@@ -338,7 +338,7 @@ fn a_journal_of_a_machine_is_replayed_or_set_aside() {
         drop((w, log));
     }
     // It is killed after its note and before the swap.
-    let (w, mut log) = BranchLog::open(&s, "main", &one).unwrap();
+    let (w, log) = BranchLog::open(&s, "main", &one).unwrap();
     let c = log.append(b"c").unwrap();
     let root = w.put(b"has a b").unwrap();
     log.commit(&w, root, 0, b"", Some(storage::Lsn(c.0 - 1)))
@@ -347,7 +347,7 @@ fn a_journal_of_a_machine_is_replayed_or_set_aside() {
     w.close().unwrap();
     drop(log);
     // Machine 2 takes the branch from the last commit.
-    let (w, mut log2) = BranchLog::open(&s, "main", &two).unwrap();
+    let (w, log2) = BranchLog::open(&s, "main", &two).unwrap();
     assert!(records(&log2).is_empty());
     assert_eq!(w.head().unwrap().root, root);
     let d = log2.append(b"d").unwrap();
@@ -423,7 +423,7 @@ fn a_commit_hides_its_records_also_when_they_stay() {
     let dir = tempfile::tempdir().unwrap();
     let s = store(dir.path());
     let one = dir.path().join("one");
-    let (w, mut log) = BranchLog::open(&s, "main", &one).unwrap();
+    let (w, log) = BranchLog::open(&s, "main", &one).unwrap();
     let a = log.append(b"a").unwrap();
     log.append(b"b").unwrap();
     log.sync().unwrap();
