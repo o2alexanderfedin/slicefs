@@ -342,6 +342,8 @@ fn spawn_writer(dir: &Path, store: &Path, local: &Path) -> Child {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "lease_child", "--ignored", "--nocapture", "--test-threads", "1"])
         .env("LEASE_CHILD", format!("{}|{}", store.display(), local.display()))
+        // A child that is killed leaves a profile that the coverage merge refuses.
+        .env("LLVM_PROFILE_FILE", "/dev/null")
         .stdin(Stdio::null())
         .stdout(File::create(&out).unwrap())
         .stderr(Stdio::null())
