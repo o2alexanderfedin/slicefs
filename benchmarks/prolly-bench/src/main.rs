@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use chunk_store::file::FileReader;
-use chunk_store::{ChunkStore, Options, Stats};
+use chunk_store::{ChunkStore, Options};
 use metadata::store_io::{get_value, to_id};
 use slicefs_traits::key::ObjectKey;
 
@@ -371,6 +371,22 @@ pub(crate) fn serialized_bytes(cs: &ChunkStore, rr: &RootRec) -> Res<u64> {
         }
     }
     Ok(n)
+}
+
+/// What the store has taken since it was opened. The engine front counts the
+/// calls of `put` and their bytes, and does not tell the stored (compressed)
+/// length, so `stored_bytes` is the raw length here.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Stats {
+    pub(crate) objects: u64,
+    pub(crate) raw_bytes: u64,
+    pub(crate) stored_bytes: u64,
+}
+
+/// The counts of `cs` now.
+pub(crate) fn stats_of(cs: &ChunkStore) -> Stats {
+    let p = cs.put_counts();
+    Stats { objects: p.puts, raw_bytes: p.bytes, stored_bytes: p.bytes }
 }
 
 /// The `new_*` fields of a `stats()` delta; record bytes count the record

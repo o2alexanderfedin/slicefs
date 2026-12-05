@@ -147,6 +147,17 @@ impl MemShared {
         self.fired[s as usize].load(Ordering::SeqCst)
     }
 
+    /// The bytes of all packs that are there now (a test looks at how much a
+    /// store holds, after the front synced).
+    pub fn pack_bytes(&self) -> u64 {
+        self.lock().packs.values().map(|p| p.len() as u64).sum()
+    }
+
+    /// How many packs are there now.
+    pub fn pack_count(&self) -> usize {
+        self.lock().packs.len()
+    }
+
     /// Writes may add at most `bytes` more. Then they fail with NoSpace and
     /// store nothing. `None` lifts the limit.
     pub fn set_space_left(&self, bytes: Option<u64>) {

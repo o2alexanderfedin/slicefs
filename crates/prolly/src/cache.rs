@@ -170,11 +170,11 @@ impl<'s> Ctx<'s> {
 mod tests {
     use super::*;
     use crate::{apply_in, build, get_in, iter_in, Config, Edit};
-    use chunk_store::mem::MemIo;
     use chunk_store::Options;
+    use storage::mem_shared::MemShared;
 
     fn mem_store() -> ChunkStore {
-        ChunkStore::open_with(Arc::new(MemIo::new()), Options { zstd_level: 0, ..Options::default() }).unwrap()
+        ChunkStore::on_mem(Arc::new(MemShared::new()), Options { zstd_level: 0, ..Options::default() }).unwrap()
     }
 
     fn entries(n: usize, stride: usize) -> Vec<(Vec<u8>, Vec<u8>)> {

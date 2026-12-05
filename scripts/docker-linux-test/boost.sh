@@ -164,8 +164,8 @@ echo "== dedup summary (data added -> store growth)"
 sed 's/^/  /' $R/dedup.csv
 # Store file count after the copies (#8: tens, not hundreds of thousands).
 nf() { if [ -d "$1" ]; then find "$1" -type f | wc -l | tr -d ' '; else echo 0; fi; }
-NF_ALL=$(nf $R/store); NF_PACKS=$(nf $R/store/packs); NF_INDEX=$(nf $R/store/index); NF_SEGS=$(nf $R/store/segments)
-echo "  store files: $NF_ALL (packs $NF_PACKS, index $NF_INDEX, segments $NF_SEGS)"
+NF_ALL=$(nf $R/store); NF_PACKS=$(nf $R/store/pack); NF_INDEX=$(nf $R/store/index); NF_SEGS=$(nf $R/store/segments)
+echo "  store files: $NF_ALL (pack $NF_PACKS, index $NF_INDEX, segments $NF_SEGS)"
 unmount_fs
 # The logical bytes of a mounted store show only the committed files, so they are read after the unmount.
 LOGICAL_COPY=$(bytes "Logical bytes"); CAS_COPY=$(bytes "CAS bytes")

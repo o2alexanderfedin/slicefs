@@ -57,5 +57,7 @@ chunk-store = { path = "../chunk-store", features = ["test-hasher"] }
 prolly = { path = "../prolly" }
 # Content hashes of the store tree in the read-only mount tracer.
 blake3 = { workspace = true }
+# The in-memory backend with fault switches (`MemShared`) of the tests.
+storage = { path = "../storage" }
 # Latency histograms of the stress harness (`tests/stress_harness.rs`).
 hdrhistogram = { version = "7.6", default-features = false }

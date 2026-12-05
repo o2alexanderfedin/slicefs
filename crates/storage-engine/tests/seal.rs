@@ -294,3 +294,43 @@ fn a_zstd_level_that_zstd_does_not_know_is_refused() {
     let w = branch(&s);
     assert!(matches!(w.put(b"abc"), Err(Error::BadInput(_))));
 }
+
+/// A put that needs a slot, when every slot waits in the backend, gives
+/// `Busy` after `slot_wait`. Nothing is lost: the writer works, and the same
+/// put works after the uploads end.
+#[test]
+fn a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy() {
+    let m = Arc::new(MemShared::new());
+    let wait = Duration::from_millis(100);
+    let s = store(&m, Tuning { pack_objects: 2, seals_in_flight: 2, slot_wait: wait, ..Tuning::default() });
+    let w = branch(&s);
+    let data: Vec<Vec<u8>> = (0..7).map(|n| noise(n, OBJECT)).collect();
+    m.hold_writes(true);
+    std::thread::scope(|sc| {
+        // The third put fills pack 1: its upload waits in the backend.
+        let a = sc.spawn(|| data[..3].iter().for_each(|d| {
+            w.put(d).unwrap();
+        }));
+        wait_held(&m, 1);
+        // Two more puts fill pack 2: the second slot is taken too.
+        let b = sc.spawn(|| data[3..5].iter().for_each(|d| {
+            w.put(d).unwrap();
+        }));
+        wait_held(&m, 2);
+        w.put(&data[5]).unwrap();
+        let start = Instant::now();
+        let err = w.put(&data[6]).unwrap_err();
+        let took = start.elapsed();
+        assert!(matches!(err, Error::Busy(d) if d == wait), "{err:?}");
+        assert!(took >= wait && took < Duration::from_secs(5), "{took:?}");
+        m.hold_writes(false);
+        a.join().unwrap();
+        b.join().unwrap();
+    });
+    let id = w.put(&data[6]).unwrap();
+    assert_eq!(w.get(&id).unwrap(), data[6]);
+    w.flush().unwrap();
+    for d in &data {
+        assert_eq!(&w.get(&storage_engine::object_id(d)).unwrap(), d);
+    }
+}

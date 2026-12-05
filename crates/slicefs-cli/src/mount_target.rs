@@ -223,7 +223,7 @@ pub(crate) fn recover_pending_log(
         return Ok(None);
     }
     let head = state.head.ok_or("no committed state found in the segments")?;
-    let io = crate::mount::open_node_store(store, opts.hash, opts.meta_cache_size)?;
+    let io = crate::mount::open_node_store(store, opts.hash, opts.meta_cache_size, Some(opts.zstd_level))?;
     let meta = crate::mount::open_at_head(store, &io, head, state.registry.clone(), opts.header, opts.wal_config.clone())?;
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
     fs.content().set_zstd_level(opts.zstd_level);

@@ -1,6 +1,6 @@
 //! INT-07 for the engine front: the memory of the process does not depend on
 //! the size of the data that goes through it. The old test targets the `Packs`
-//! trait only; these tests put the data through `EngineStore`.
+//! trait only; these tests put the data through `ChunkStore`.
 //!
 //! - `front_streams_64mib_with_bounded_memory`: the gate twin (4 MiB packs).
 //! - `front_streams_1gib_with_bounded_memory`: the long test (see
@@ -14,7 +14,7 @@
 
 mod common;
 
-use chunk_store::engine::{EngineStore, FrontOptions};
+use chunk_store::engine::{ChunkStore, Options};
 use chunk_store::{Blake3_256, ChunkProfile, ObjectHasher, ObjectId};
 use common::{big_dir, random, write_stream, Meter, MIB};
 use std::path::Path;
@@ -30,18 +30,18 @@ const OBJECT: usize = 8 << 10;
 
 /// A front on the directory `dir` with packs of `pack_bytes` (`None`: the
 /// default of the front).
-fn front_on(dir: &Path, pack_bytes: Option<usize>) -> EngineStore {
+fn front_on(dir: &Path, pack_bytes: Option<usize>) -> ChunkStore {
     let shared = std::sync::Arc::new(SharedDir::open(dir).unwrap());
     let mut store = Store::new(shared.clone(), shared, dir.join("local").join("scratch"));
     if let Some(n) = pack_bytes {
         store.t.pack_bytes = n;
     }
-    EngineStore::new(store, FrontOptions::default()).unwrap()
+    ChunkStore::new(store, Options::default()).unwrap()
 }
 
 /// Puts `n` distinct objects of 8 KiB (seeds `first..first + n`), syncs, and
 /// returns their ids. `each` runs after every 1,024 objects.
-fn put_objects(s: &EngineStore, first: u64, n: u64, mut each: impl FnMut()) -> Vec<ObjectId> {
+fn put_objects(s: &ChunkStore, first: u64, n: u64, mut each: impl FnMut()) -> Vec<ObjectId> {
     let mut ids = Vec::with_capacity(n as usize);
     for i in 0..n {
         ids.push(s.put(&random(OBJECT, first + i)).unwrap());
@@ -54,7 +54,7 @@ fn put_objects(s: &EngineStore, first: u64, n: u64, mut each: impl FnMut()) -> V
 }
 
 /// Reads `bytes` of objects from `ids` in random order, and checks the bytes.
-fn read_back(s: &EngineStore, ids: &[ObjectId], first: u64, bytes: u64, mut each: impl FnMut()) {
+fn read_back(s: &ChunkStore, ids: &[ObjectId], first: u64, bytes: u64, mut each: impl FnMut()) {
     let n = bytes / OBJECT as u64;
     assert!(n <= ids.len() as u64);
     // A walk in an order that jumps: a linear congruential step with a = 1 mod
@@ -125,7 +125,7 @@ fn front_streams_1gib_with_bounded_memory() {
 
 /// Checks the bytes of one stream: the hash of each chunk must be its id, and
 /// the chunks must add up to `total`.
-fn check_stream(s: &EngineStore, chunks: &[(ObjectId, usize)], total: usize) {
+fn check_stream(s: &ChunkStore, chunks: &[(ObjectId, usize)], total: usize) {
     let mut sum = 0;
     for (id, len) in chunks {
         let b = s.read(id).unwrap();
@@ -145,7 +145,7 @@ fn front_16mib_chunks_8_writers_stay_below_512mib() {
     let dir = big_dir();
     let shared = std::sync::Arc::new(SharedDir::open(dir.path()).unwrap());
     let store = Store::new(shared.clone(), shared, dir.path().join("local").join("scratch"));
-    let s = EngineStore::new(store, FrontOptions { profile, ..FrontOptions::default() }).unwrap();
+    let s = ChunkStore::new(store, Options { profile, ..Options::default() }).unwrap();
     assert_eq!(s.tuning().pack_bytes, 64 * MIB);
     let mut m = Meter::start();
     let all: Vec<Vec<(ObjectId, usize)>> = std::thread::scope(|sc| {

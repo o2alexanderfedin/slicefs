@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use chunk_store::file::{splice, FileReader, FileWriter, SpliceSource};
-use chunk_store::mem::MemIo;
 use chunk_store::{chunk_ranges, ChunkProfile, ChunkStore, ObjectId, Options};
+use storage::mem_shared::{MemShared, Switch};
 use tempfile::TempDir;
 
 const KIB: u32 = 1024;
@@ -78,11 +78,11 @@ fn bad_profiles_are_refused() {
 
 #[test]
 fn zero_chunks_of_each_store_need_no_store_read() {
-    let stores: Vec<(MemIo, ChunkStore)> = [ChunkProfile::DEFAULT, kib(16, 64, 256)]
+    let stores: Vec<(Arc<MemShared>, ChunkStore)> = [ChunkProfile::DEFAULT, kib(16, 64, 256)]
         .into_iter()
         .map(|profile| {
-            let mem = MemIo::new();
-            let s = ChunkStore::open_with(Arc::new(mem.clone()), Options { profile, ..Options::default() }).unwrap();
+            let mem = Arc::new(MemShared::new());
+            let s = ChunkStore::on_mem(mem.clone(), Options { profile, ..Options::default() }).unwrap();
             (mem, s)
         })
         .collect();
@@ -94,8 +94,9 @@ fn zero_chunks_of_each_store_need_no_store_read() {
         readers.push(FileReader::open(s, key).unwrap()); // reads the root node
     }
     for ((mem, s), r) in stores.iter().zip(&mut readers) {
-        mem.set_fail_reads(true);
+        mem.fail_reads(true);
         let got = r.read(s, 0, 2 << 20).unwrap_or_else(|e| panic!("{}: {e}", s.profile()));
+        assert_eq!(mem.fired(Switch::FailReads), 0, "{}: no read of the packs", s.profile());
         assert_eq!(got.len(), 2 << 20);
         assert!(got.iter().all(|&b| b == 0));
     }

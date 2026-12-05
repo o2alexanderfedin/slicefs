@@ -70,6 +70,11 @@ pub struct Tuning {
     /// How many full packs upload at the same time. A put that fills one more
     /// waits. RAM holds at most one more pack than this, for the open one.
     pub seals_in_flight: usize,
+    /// The most time that a put waits for a free upload slot (all
+    /// `seals_in_flight` slots are taken). After it the put gives
+    /// [`crate::Error::Busy`]; nothing is lost, and the caller can call again.
+    /// `flush` does not use it: it waits until its packs are durable.
+    pub slot_wait: Duration,
     /// The zstd level of the stored objects. A level that zstd does not know
     /// makes each put fail with `BadInput`.
     pub zstd_level: i32,
@@ -90,6 +95,7 @@ impl Default for Tuning {
             poll: Duration::from_secs(2),
             page: 1000,
             seals_in_flight: 2,
+            slot_wait: Duration::from_secs(10),
             zstd_level: 1,
         }
     }

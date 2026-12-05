@@ -56,3 +56,12 @@ fuser = { path = "vendor/fuser" }
 opt-level = 3
 [profile.dev.package.zstd-sys]
 opt-level = 3
+# The engine of the front runs under every metadata test; its maps and its
+# hashes are too slow in a debug build (plan 41-28: a lib test of prolly took
+# 60 s). Debug assertions stay on.
+[profile.dev.package.storage-engine]
+opt-level = 3
+[profile.dev.package.storage]
+opt-level = 3
+[profile.dev.package.blake3]
+opt-level = 3

@@ -17,7 +17,7 @@ use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 
 use crate::{
-    hex, is_tree, map_len, ms, print_disk, root_record, run_fail, rusage, segment_root, serialized_bytes, stats_delta,
+    hex, is_tree, map_len, ms, print_disk, root_record, run_fail, rusage, segment_root, serialized_bytes, stats_delta, stats_of,
     usage, usage_fields, Args, Fail, Res, Rng, CONTENT_BYTES, MAP_NAMES, S_IFDIR, S_IFMT, S_IFREG,
 };
 
@@ -370,7 +370,7 @@ impl Whole {
     /// CPU, RSS and store stats around both. Appends the root to the roots
     /// file and prints a `commit` line.
     fn commit(&mut self, pattern: &str, k: u64, seq: u64, kinds: [u64; 4]) -> Res<()> {
-        let s0 = self.cs.stats();
+        let s0 = stats_of(&self.cs);
         let u0 = rusage();
         let t = Instant::now();
         let p = self.meta.begin_commit()?;
@@ -380,7 +380,7 @@ impl Whole {
         let finish_ms = ms(t2);
         let total_ms = ms(t);
         let u1 = rusage();
-        let s1 = self.cs.stats();
+        let s1 = stats_of(&self.cs);
         let rr = root_record(&self.cs, &root)?;
         let cstats = self.meta.last_commit_stats();
         let ser = serialized_bytes(&self.cs, &rr)? + cstats.bytes_written;

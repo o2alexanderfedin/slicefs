@@ -4,7 +4,7 @@
 
 use chunk_store::mem::MemIo;
 use chunk_store::pack_io::{Kind, PackIo};
-use chunk_store::{ChunkStore, LiveFilter, ObjectId, Options};
+use chunk_store::{LegacyStore, LiveFilter, ObjectId, LegacyOptions};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -24,27 +24,27 @@ fn random(n: usize, seed: u64) -> Vec<u8> {
 
 type Obj = (ObjectId, Vec<u8>);
 
-fn opts(tmp: &Path) -> Options {
-    Options {
+fn opts(tmp: &Path) -> LegacyOptions {
+    LegacyOptions {
         pack_limit: 128 * 1024,
         zstd_level: 0,
         index_background_merge: false,
         gc_tmp_dir: Some(tmp.to_path_buf()),
-        ..Options::default()
+        ..LegacyOptions::default()
     }
 }
 
-fn open(mem: &MemIo, o: &Options) -> ChunkStore {
-    ChunkStore::open_with(Arc::new(mem.clone()), o.clone()).unwrap()
+fn open(mem: &MemIo, o: &LegacyOptions) -> LegacyStore {
+    LegacyStore::open_with(Arc::new(mem.clone()), o.clone()).unwrap()
 }
 
 /// `n` objects of 300 to 2,300 bytes (small ones fit in a 4 KiB block with
 /// live neighbours, so punching leaves them).
-fn fill(s: &ChunkStore, n: u64, seed: u64) -> Vec<Obj> {
+fn fill(s: &LegacyStore, n: u64, seed: u64) -> Vec<Obj> {
     (0..n).map(|i| { let d = random(300 + (i as usize * 997) % 2000, seed + i); (s.put(&d).unwrap(), d) }).collect()
 }
 
-fn full_gc(s: &ChunkStore, live: &HashSet<ObjectId>) -> chunk_store::GcStats {
+fn full_gc(s: &LegacyStore, live: &HashSet<ObjectId>) -> chunk_store::GcStats {
     let b = s.gc_begin_full().unwrap();
     let mut m = s.exact_mark().unwrap();
     for id in live {
@@ -55,7 +55,7 @@ fn full_gc(s: &ChunkStore, live: &HashSet<ObjectId>) -> chunk_store::GcStats {
 
 /// Every live object reads back; no dead object is left; the packs hold
 /// only the headers and the live records (no dead byte).
-fn exactly_live(mem: &MemIo, s: &ChunkStore, objs: &[Obj], live: &HashSet<ObjectId>, what: &str) {
+fn exactly_live(mem: &MemIo, s: &LegacyStore, objs: &[Obj], live: &HashSet<ObjectId>, what: &str) {
     for (id, d) in objs {
         if live.contains(id) {
             assert_eq!(s.get(id).as_deref(), Some(d.as_slice()), "{what}: live {id:?} lost");
@@ -133,7 +133,7 @@ fn a_full_gc_compacts_punched_packs_with_no_dead_entry_left() {
 fn tiny_sort_chunks_force_several_merge_passes() {
     let tmp = TempDir::new().unwrap();
     // 8 IDs a chunk, 2 chunks a merge: about 40 chunks, 6 passes.
-    let o = Options { gc_sort_chunk_ids: 8, gc_merge_fan_in: 2, ..opts(tmp.path()) };
+    let o = LegacyOptions { gc_sort_chunk_ids: 8, gc_merge_fan_in: 2, ..opts(tmp.path()) };
     let mem = MemIo::new();
     let s = open(&mem, &o);
     let objs = fill(&s, 500, 2);
@@ -149,7 +149,7 @@ fn tiny_sort_chunks_force_several_merge_passes() {
 fn objects_put_or_read_during_a_full_gc_survive() {
     let tmp = TempDir::new().unwrap();
     // A tiny chunk: the touched set before gc_finish_full spills to disk.
-    let o = Options { gc_sort_chunk_ids: 4, gc_merge_fan_in: 3, ..opts(tmp.path()) };
+    let o = LegacyOptions { gc_sort_chunk_ids: 4, gc_merge_fan_in: 3, ..opts(tmp.path()) };
     let mem = MemIo::new();
     let s = open(&mem, &o);
     let objs = fill(&s, 300, 3);
@@ -211,10 +211,10 @@ fn a_writable_open_removes_the_temp_files_of_a_crash() {
     let tmp = dir.path().join("gc-tmp");
     std::fs::create_dir_all(tmp.join("123-0")).unwrap();
     std::fs::write(tmp.join("123-0").join("live-000001"), [0u8; 66]).unwrap();
-    let ro = Options { read_only: true, ..Options::default() };
-    drop(ChunkStore::open(dir.path(), ro).unwrap());
+    let ro = LegacyOptions { read_only: true, ..LegacyOptions::default() };
+    drop(LegacyStore::open(dir.path(), ro).unwrap());
     assert!(tmp.join("123-0").exists(), "a read-only open changes nothing");
-    let s = ChunkStore::open(dir.path(), Options::default()).unwrap();
+    let s = LegacyStore::open(dir.path(), LegacyOptions::default()).unwrap();
     assert!(!tmp.exists(), "the writable open removes the temp files");
     // And a full GC on the files works, with the default temp dir.
     let objs = fill(&s, 50, 7);
@@ -229,13 +229,13 @@ fn a_writable_open_removes_the_temp_files_of_a_crash() {
 #[test]
 fn a_full_gc_without_a_temp_dir_fails_before_it_changes_anything() {
     let mem = MemIo::new();
-    let s = ChunkStore::open_with(Arc::new(mem.clone()), Options::default()).unwrap();
+    let s = LegacyStore::open_with(Arc::new(mem.clone()), LegacyOptions::default()).unwrap();
     s.put(b"x").unwrap();
     assert!(s.gc_begin_full().is_err());
     assert!(s.exact_mark().is_err());
 }
 
-fn exact_gc(s: &ChunkStore, live: &HashSet<ObjectId>) -> chunk_store::GcStats {
+fn exact_gc(s: &LegacyStore, live: &HashSet<ObjectId>) -> chunk_store::GcStats {
     let b = s.gc_begin_full().unwrap();
     let mut m = s.exact_mark().unwrap();
     for id in live {
@@ -286,7 +286,7 @@ fn an_exact_normal_gc_punches_and_keeps_no_false_positive() {
 #[test]
 fn objects_put_or_read_during_an_exact_normal_gc_survive() {
     let tmp = TempDir::new().unwrap();
-    let o = Options { gc_sort_chunk_ids: 4, gc_merge_fan_in: 3, ..opts(tmp.path()) };
+    let o = LegacyOptions { gc_sort_chunk_ids: 4, gc_merge_fan_in: 3, ..opts(tmp.path()) };
     let mem = MemIo::new();
     let s = open(&mem, &o);
     let objs = fill(&s, 300, 9);

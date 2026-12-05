@@ -6,6 +6,37 @@ still change before a freeze, which is a later decision.
 
 The code is `crates/slicefs-cli/src/header.rs`.
 
+## Store format 10 (phase 41)
+
+Format 10 puts every object in the engine spaces of the store (`pack/`,
+`name/`, `branch/`, `lease/`, `gc/`, `moved/` and `temp/`, and `local/` for
+temporary files). A new store has none of the files of the older formats
+(`packs/`, `index/`, `MANIFEST`, `TRUST`). The head log in `segments/`, `mount.lock`,
+`ctl/` and `roots/` stay as they were.
+
+- The first line is `slicefs-store 10 ...`. Every format 10 header has the
+  incompat flag `engine` (`ENGINE_FLAG`, release word `ENGINE_RELEASE`, now
+  `v2.5`), after the flag `refs`. A header with no `engine` flag, or with
+  another class for it, is refused.
+- A store with a format number below 10 is refused at every open, with the
+  number: `{store}: store format N is not supported: this SliceFS reads
+  format 10, and no migration tool exists. Copy the files out with the older
+  SliceFS, then into a new store (docs/user/upgrade.md).` Nothing in that
+  store changes.
+- The header keeps the lines `hash <name>` and `chunks <min> <avg> <max>`.
+  Every open gives both to the engine front (`chunk_store::Options`). A
+  store has one hash for all its life: `--hash` with another hash than the
+  recorded one is refused, and `slicefs rehash` makes a copy of the store with
+  another hash or chunk profile. A chunk profile has a max chunk of at most 16
+  MiB.
+- `--compression` sets the zstd level of the engine (the engine has no "no
+  compression": `none` gives the default level). `--cache-size` is accepted and
+  prints that it has no effect.
+
+The rest of this document is the text of format 9; where it names `packs/`,
+read the engine spaces, and where it says that a format 9 header has a
+line or a flag, read format 10.
+
 ## Header file
 
 - The header is the file `<store>/FORMAT` at the store root.
@@ -230,8 +261,8 @@ The SliceFS classes use the same meanings. The differences:
 
 ## Flag list
 
-Store format 9 has four flags: `KNOWN_FLAGS` is `chunk-profile`,
-`hash-sha256`, `boundary-salt` and `refs`.
+Store format 10 has five flags: `KNOWN_FLAGS` is `chunk-profile`,
+`hash-sha256`, `boundary-salt`, `refs` and `engine`.
 
 | Name | Class | Release | What it means |
 |------|-------|---------|---------------|
@@ -239,6 +270,7 @@ Store format 9 has four flags: `KNOWN_FLAGS` is `chunk-profile`,
 | hash-sha256 | incompat | `HASH_SHA256_RELEASE` | The store has, or had, objects with SHA-256 IDs (tag 0x12). An older SliceFS cannot verify or read these objects, so it must not open the store. SliceFS writes the flag before the first SHA-256 object: in the first header of `seed --hash sha256`, in the same header write as the hash line of `mount --hash sha256`, and in the first header of the new store of `rehash --to sha256`. The flag stays when the write hash goes back to `blake3-256`, because SHA-256 objects can still be live. Removing it after a GC that proves no SHA-256 object is left is deferred. |
 | boundary-salt | ro_compat | `BOUNDARY_SALT_RELEASE` | The store has a boundary salt, in its `boundary-salt` line. An older SliceFS can read the metadata trees, because a reader follows the node keys and does not cut. It must not write the store: it would cut the trees with another rule (no salt), so equal data would get different tree nodes, and the trees of the store would mix two rules. Same reason as `chunk-profile`. |
 | refs | incompat | `REFS_RELEASE` | The store has a ref registry (the branches and the default ref) and commit objects that carry the node ID of the store, in its `node` line. An older SliceFS would not see the refs, and its GC would free the objects that they keep alive, so it must not open the store. Every new store has the flag, in its first header. |
+| engine | incompat | `ENGINE_RELEASE` | The store keeps its objects in the engine spaces (`pack/` and the others), not in the pack files of the chunk store of older formats. An older SliceFS cannot read them, so it must not open the store. Every format 10 header has the flag. |
 
 The release words are the constants `CHUNK_PROFILE_RELEASE`,
 `HASH_SHA256_RELEASE`, `BOUNDARY_SALT_RELEASE` and `REFS_RELEASE` in

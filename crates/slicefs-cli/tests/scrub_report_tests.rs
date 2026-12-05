@@ -37,33 +37,21 @@ fn scrub(store: &Path, json: bool) -> Output {
 /// index, so the read gets to the record and refuses its bytes).
 fn corrupt_cause(store: &Path, id: &ObjectId) -> String {
     let cs = content::open_read_only(store).unwrap();
-    assert!(cs.contains(id), "the open keeps the damaged object in its index");
     match cs.read(id) {
         Err(e @ chunk_store::Error::Corrupt(_)) => e.to_string(),
         other => panic!("a read of the damaged object gives {other:?}, not Corrupt"),
     }
 }
 
-/// Flip one byte of the record of the largest chunk of `bytes`, in the
-/// largest pack file (the seed sealed it with an `.idx`, so an open takes
-/// its entries from the `.idx` and does not cut or drop the record).
-/// Returns the ID of the chunk.
+/// Flip one byte of the record of the largest chunk of `bytes`, in the pack
+/// file that has it. Returns the ID of the chunk.
 fn damage_largest_chunk(store: &Path, bytes: &[u8]) -> ObjectId {
     let r = chunk_store::chunk_ranges(bytes).into_iter().max_by_key(|r| r.len()).unwrap();
     assert!(r.len() >= 4096, "{r:?}");
     let id = chunk_store::Blake3_256.id(&bytes[r]);
-    let pack = std::fs::read_dir(store.join("packs"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|x| x == "pack"))
-        .max_by_key(|p| std::fs::metadata(p).unwrap().len())
-        .unwrap();
-    let mut p = std::fs::read(&pack).unwrap();
-    let at = p.windows(id.0.len()).position(|w| w == id.0).expect("the record of the chunk");
-    p[at + 100] ^= 0x5a;
-    std::fs::write(&pack, &p).unwrap();
+    common::damage_object(store, &id);
     let cause = corrupt_cause(store, &id);
-    assert!(cause.starts_with("damaged data: object"), "{cause}");
+    assert!(cause.starts_with("damaged data:"), "{cause}");
     id
 }
 

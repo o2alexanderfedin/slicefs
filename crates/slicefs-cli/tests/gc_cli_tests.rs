@@ -164,17 +164,9 @@ fn test_gc_report_has_the_off_line_and_the_store_size_before_and_after() {
 
 // ── Test 6: T-41-10, no object is deleted and the command says so ──────────
 
-/// Name and size of every file under `<store>/packs`, sorted.
+/// Path and size of every file under `<store>/pack`, sorted.
 fn pack_files(store: &Path) -> Vec<(String, u64)> {
-    let mut out: Vec<(String, u64)> = std::fs::read_dir(store.join("packs"))
-        .unwrap()
-        .map(|e| {
-            let e = e.unwrap();
-            (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().len())
-        })
-        .collect();
-    out.sort();
-    out
+    common::pack_state(store)
 }
 
 /// A store with a 300 KiB file that was written and then deleted: its

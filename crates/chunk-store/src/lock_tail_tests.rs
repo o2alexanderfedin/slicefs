@@ -8,7 +8,7 @@
 
 use crate::mem::{Hold, MemIo};
 use crate::pack_io::Kind;
-use crate::{ChunkStore, ObjectId, Options};
+use crate::{LegacyStore, ObjectId, LegacyOptions};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
@@ -26,12 +26,12 @@ fn data(i: u32, len: usize) -> Vec<u8> {
 
 /// Small packs (a few records fill one), no compression (fixed record
 /// sizes), no background merge.
-fn store(mem: &MemIo, o: Options) -> Arc<ChunkStore> {
-    Arc::new(ChunkStore::open_with(Arc::new(mem.clone()), o).unwrap())
+fn store(mem: &MemIo, o: LegacyOptions) -> Arc<LegacyStore> {
+    Arc::new(LegacyStore::open_with(Arc::new(mem.clone()), o).unwrap())
 }
 
-fn small_packs() -> Options {
-    Options { pack_limit: 4096, zstd_level: 0, index_background_merge: false, locality_cache: false, ..Options::default() }
+fn small_packs() -> LegacyOptions {
+    LegacyOptions { pack_limit: 4096, zstd_level: 0, index_background_merge: false, locality_cache: false, ..LegacyOptions::default() }
 }
 
 /// Wait until `cond` is true, at most `LIMIT`.
@@ -53,7 +53,7 @@ fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> mpsc::Rec
 }
 
 /// B: a put of a new small object and a read of `old`, on a new thread.
-fn put_and_read(s: &Arc<ChunkStore>, new: Vec<u8>, old: ObjectId) -> mpsc::Receiver<(ObjectId, Vec<u8>)> {
+fn put_and_read(s: &Arc<LegacyStore>, new: Vec<u8>, old: ObjectId) -> mpsc::Receiver<(ObjectId, Vec<u8>)> {
     let s = Arc::clone(s);
     spawn(move || (s.put(&new).unwrap(), s.read(&old).unwrap()))
 }
@@ -134,8 +134,8 @@ fn put_and_read_pass_a_held_keep_cap_wait() {
     const MIB: usize = 1 << 20;
     let mem = MemIo::new();
     let io = Arc::new(RetryingIo::with_backoff(Arc::new(mem.clone()), Vec::new()));
-    let o = Options { pack_limit: 1 << 30, ..small_packs() };
-    let s = Arc::new(ChunkStore::open_with(io, o).unwrap());
+    let o = LegacyOptions { pack_limit: 1 << 30, ..small_packs() };
+    let s = Arc::new(LegacyStore::open_with(io, o).unwrap());
     mem.hold_syncs(true);
     let n = KEEP_CAP / MIB + 2;
     let a = {
@@ -165,7 +165,7 @@ fn put_and_read_pass_a_held_keep_cap_wait() {
 #[test]
 fn put_and_read_pass_a_held_run_write() {
     let mem = MemIo::new();
-    let o = Options { pack_limit: 1 << 20, index_memtable_limit: 4, ..small_packs() };
+    let o = LegacyOptions { pack_limit: 1 << 20, index_memtable_limit: 4, ..small_packs() };
     let s = store(&mem, o);
     let x1 = s.put(&data(1, 300)).unwrap();
     s.put(&data(2, 300)).unwrap();
@@ -205,7 +205,7 @@ fn put_and_read_pass_a_held_run_write() {
 fn put_passes_a_held_trust_floor_write() {
     let mem = MemIo::new();
     // Every put goes to a run at once.
-    let o = Options { pack_limit: 1 << 20, index_memtable_limit: 1, ..small_packs() };
+    let o = LegacyOptions { pack_limit: 1 << 20, index_memtable_limit: 1, ..small_packs() };
     let s = store(&mem, o);
     let x1 = s.put(&data(1, 300)).unwrap();
     let y = s.put(&data(2, 300)).unwrap();
@@ -281,7 +281,7 @@ fn io_of(mem: &MemIo, retrying: bool) -> Arc<dyn crate::pack_io::PackIo> {
 /// after a crash every object put before the last sync reads back.
 fn phase_two_sync(retrying: bool) {
     let mem = MemIo::new();
-    let s = Arc::new(ChunkStore::open_with(io_of(&mem, retrying), small_packs()).unwrap());
+    let s = Arc::new(LegacyStore::open_with(io_of(&mem, retrying), small_packs()).unwrap());
     let x = s.put(&data(1, 300)).unwrap();
     mem.hold_syncs(true);
     let a = {
@@ -299,7 +299,7 @@ fn phase_two_sync(retrying: bool) {
     s.sync().unwrap();
     drop(s);
     mem.crash();
-    let s = ChunkStore::open_with(io_of(&mem, retrying), small_packs()).unwrap();
+    let s = LegacyStore::open_with(io_of(&mem, retrying), small_packs()).unwrap();
     assert_eq!(s.read(&x).unwrap(), data(1, 300));
     assert_eq!(s.read(&y).unwrap(), data(2, 300));
 }
@@ -323,7 +323,7 @@ fn retrying_put_and_read_pass_a_held_phase_two_sync() {
 fn put_and_read_pass_a_held_index_flush_sync() {
     use crate::pack_io::PackIo;
     let mem = MemIo::new();
-    let o = Options { pack_limit: 1 << 20, index_memtable_limit: 1, ..small_packs() };
+    let o = LegacyOptions { pack_limit: 1 << 20, index_memtable_limit: 1, ..small_packs() };
     let s = store(&mem, o.clone());
     let x = s.put(&data(1, 300)).unwrap();
     assert_eq!(s.index_info().runs, 1, "x's own flush ran");
@@ -373,7 +373,7 @@ fn runs_of(mem: &MemIo) -> Vec<u64> {
 #[test]
 fn put_and_read_pass_a_held_record_write() {
     let mem = MemIo::new();
-    let o = Options { pack_limit: 1 << 20, ..small_packs() };
+    let o = LegacyOptions { pack_limit: 1 << 20, ..small_packs() };
     let s = store(&mem, o.clone());
     let x1 = s.put(&data(1, 300)).unwrap();
     mem.hold_pack_writes(true);
@@ -419,7 +419,7 @@ fn put_and_read_pass_a_held_record_write() {
 #[test]
 fn a_record_in_flight_is_invisible_and_below_no_hwm() {
     let mem = MemIo::new();
-    let o = Options { pack_limit: 1 << 20, index_memtable_limit: 1 << 20, ..small_packs() };
+    let o = LegacyOptions { pack_limit: 1 << 20, index_memtable_limit: 1 << 20, ..small_packs() };
     let s = store(&mem, o.clone());
     let x1 = s.put(&data(1, 300)).unwrap();
     let (pack, offset) = {

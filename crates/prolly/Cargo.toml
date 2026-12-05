@@ -11,4 +11,6 @@ chunk-store = { path = "../chunk-store" }
 blake3.workspace = true
 
 [dev-dependencies]
+# The in-memory backend with fault switches (`MemShared`) of the tests.
+storage = { path = "../storage" }
 proptest.workspace = true

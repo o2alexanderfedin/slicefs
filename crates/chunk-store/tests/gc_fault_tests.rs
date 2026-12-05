@@ -3,7 +3,7 @@
 //! reopen after a power loss finds every durable live object.
 
 use chunk_store::mem::MemIo;
-use chunk_store::{ChunkStore, ObjectId, Options};
+use chunk_store::{LegacyStore, ObjectId, LegacyOptions};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -19,15 +19,15 @@ fn random(n: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-fn store(mem: &MemIo) -> ChunkStore {
-    ChunkStore::open_with(Arc::new(mem.clone()), Options { pack_limit: 256 * 1024, index_background_merge: false, ..Options::default() }).unwrap()
+fn store(mem: &MemIo) -> LegacyStore {
+    LegacyStore::open_with(Arc::new(mem.clone()), LegacyOptions { pack_limit: 256 * 1024, index_background_merge: false, ..LegacyOptions::default() }).unwrap()
 }
 
-fn put_many(s: &ChunkStore, n: u64, seed: u64) -> Vec<(ObjectId, Vec<u8>)> {
+fn put_many(s: &LegacyStore, n: u64, seed: u64) -> Vec<(ObjectId, Vec<u8>)> {
     (0..n).map(|i| { let d = random(8000, seed + i); (s.put(&d).unwrap(), d) }).collect()
 }
 
-fn readable(s: &ChunkStore, objs: &[&(ObjectId, Vec<u8>)], what: &str) {
+fn readable(s: &LegacyStore, objs: &[&(ObjectId, Vec<u8>)], what: &str) {
     for (id, d) in objs {
         assert_eq!(s.get(id).as_deref(), Some(d.as_slice()), "{what}: {id:?}");
     }
@@ -43,7 +43,7 @@ struct Case {
     boundary: u64,
 }
 
-fn begin(s: &ChunkStore, seed: u64) -> Case {
+fn begin(s: &LegacyStore, seed: u64) -> Case {
     let objs = put_many(s, 120, seed);
     s.sync().unwrap();
     let live: HashSet<ObjectId> = objs.iter().step_by(4).map(|(id, _)| *id).collect();
@@ -70,7 +70,7 @@ impl Case {
     }
 }
 
-fn retry_and_reopen(mem: &MemIo, s: ChunkStore, c: &Case) {
+fn retry_and_reopen(mem: &MemIo, s: LegacyStore, c: &Case) {
     let b = s.gc_begin().unwrap();
     s.gc_finish(&c.next_live(), b).expect("a later GC works");
     readable(&s, &c.live_objs(), "live after the retried GC");
@@ -149,23 +149,23 @@ mod on_runs {
     use super::{random, readable};
     use chunk_store::mem::MemIo;
     use chunk_store::pack_io::{Kind, PackIo};
-    use chunk_store::{ChunkStore, Error, ObjectId, Options};
+    use chunk_store::{LegacyStore, Error, ObjectId, LegacyOptions};
     use std::collections::HashSet;
     use std::sync::Arc;
 
     type Obj = (ObjectId, Vec<u8>);
 
     /// 64 KiB packs, the memtable limit `limit`, no background merges.
-    fn opts(limit: usize) -> Options {
-        Options { pack_limit: 64 << 10, index_memtable_limit: limit, index_background_merge: false, ..Options::default() }
+    fn opts(limit: usize) -> LegacyOptions {
+        LegacyOptions { pack_limit: 64 << 10, index_memtable_limit: limit, index_background_merge: false, ..LegacyOptions::default() }
     }
 
-    fn open(mem: &MemIo, o: &Options) -> ChunkStore {
-        ChunkStore::open_with(Arc::new(mem.clone()), o.clone()).unwrap()
+    fn open(mem: &MemIo, o: &LegacyOptions) -> LegacyStore {
+        LegacyStore::open_with(Arc::new(mem.clone()), o.clone()).unwrap()
     }
 
     /// 300 synced objects of 1,000 bytes; one in four is live.
-    fn setup(mem: &MemIo, o: &Options) -> (ChunkStore, Vec<Obj>, HashSet<ObjectId>) {
+    fn setup(mem: &MemIo, o: &LegacyOptions) -> (LegacyStore, Vec<Obj>, HashSet<ObjectId>) {
         let s = open(mem, o);
         let objs: Vec<Obj> = (0..300).map(|i| { let d = random(1000, 50_000 + i); (s.put(&d).unwrap(), d) }).collect();
         s.sync().unwrap();
@@ -190,7 +190,7 @@ mod on_runs {
     }
 
     /// Removed (not live) objects are missing; live ones read back.
-    fn only_live(s: &ChunkStore, objs: &[Obj], live: &HashSet<ObjectId>, what: &str) {
+    fn only_live(s: &LegacyStore, objs: &[Obj], live: &HashSet<ObjectId>, what: &str) {
         for (i, (id, d)) in objs.iter().enumerate() {
             if live.contains(id) {
                 assert_eq!(s.get(id).as_ref(), Some(d), "{what}: object {i}");
@@ -220,7 +220,7 @@ mod on_runs {
         assert_eq!(flags & 1, 1, "the MANIFEST asks for a rebuild");
         // A read-only open (a scrub or `slicefs stats` next to the mount)
         // reads every pack into RAM.
-        let ro = open(&mem, &Options { read_only: true, ..o.clone() });
+        let ro = open(&mem, &LegacyOptions { read_only: true, ..o.clone() });
         readable(&ro, &all(&objs), "read-only open");
         assert_eq!(ro.stats().objects, 300);
         drop(ro);

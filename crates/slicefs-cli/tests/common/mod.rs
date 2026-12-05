@@ -172,3 +172,80 @@ pub fn first_differences(a: &BTreeMap<String, String>, b: &BTreeMap<String, Stri
         .map(|k| format!("{k}: live={:?} replayed={:?}", a.get(k), b.get(k)))
         .collect()
 }
+
+/// The pack files of the store at `store` (`pack/<writer>/<number>-<length>`):
+/// each path below `pack/` and its size, sorted. A command that writes no
+/// object makes and changes no pack file, so a test compares this before and
+/// after it (the engine front has no object count of a store that is only
+/// read).
+pub fn pack_state(store: &Path) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    let mut todo = vec![store.join("pack")];
+    while let Some(dir) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries {
+            let e = e.unwrap();
+            let m = e.metadata().unwrap();
+            if m.is_dir() {
+                todo.push(e.path());
+            } else {
+                out.push((e.path().strip_prefix(store).unwrap().display().to_string(), m.len()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A `StoreIo` on a front with a small pack (512 KiB). The front keeps up to
+/// one open pack and two sealed packs in RAM; with the default pack (32 MiB)
+/// that is a fixed cost that hides what a memory test measures (the dirty
+/// bytes of the open files), so the test takes a small one.
+pub fn small_pack_io(store: &Path) -> StoreIo {
+    let cs = chunk_store::ChunkStore::open_tuned(store, chunk_store::Options::default(), |t| {
+        t.pack_bytes = 512 << 10;
+        t.max_object = 128 << 10;
+    })
+    .unwrap();
+    StoreIo::new(store, Arc::new(cs))
+}
+
+/// Damage the object `id` on disk (the stores are closed): flip the first
+/// stored byte of its record in the pack file that has it. The table of a
+/// pack has, for each object, its ID, then the offset and the stored length
+/// (4 bytes each, little endian); a copy of the ID that is not such an entry
+/// is skipped. Returns the path of the pack and its bytes before the flip, so
+/// a test can put them back. A read of `id` gives `Corrupt` after it.
+pub fn damage_object(store: &Path, id: &chunk_store::ObjectId) -> (PathBuf, Vec<u8>) {
+    let mut packs = Vec::new();
+    for writer in std::fs::read_dir(store.join("pack")).unwrap() {
+        let writer = writer.unwrap().path();
+        if writer.is_dir() {
+            packs.extend(std::fs::read_dir(&writer).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()));
+        }
+    }
+    packs.sort();
+    for pack in packs {
+        let good = std::fs::read(&pack).unwrap();
+        let mut from = 0;
+        while let Some(p) = good[from..].windows(id.0.len()).position(|w| w == id.0) {
+            let entry = from + p;
+            from = entry + 1;
+            let field = |k: usize| good.get(entry + id.0.len() + k..entry + id.0.len() + k + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+            let (Some(off), Some(stored)) = (field(0), field(4)) else { continue };
+            if stored == 0 || off + stored > entry {
+                continue;
+            }
+            let mut bad = good.clone();
+            bad[off] ^= 0x5a;
+            std::fs::write(&pack, &bad).unwrap();
+            let cs = slicefs_cli::content::open_read_only(store).unwrap();
+            if matches!(cs.read(id), Err(chunk_store::Error::Corrupt(_))) {
+                return (pack, good);
+            }
+            drop(cs);
+            std::fs::write(&pack, &good).unwrap();
+        }
+    }
+    panic!("no record of {id:?} could be damaged");
+}

@@ -9,13 +9,14 @@
 //! `memory_bound_tests.rs`). This binary has its own allocator, so it holds
 //! exactly one test: no other test can allocate at the same time.
 
+mod common;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use metadata::store::DictMetadataStore;
-use metadata::store_io::StoreIo;
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::filesystem::{SliceFsFilesystem, REBASE_STEP};
 use slicefs_traits::metadata::MetadataStore;
@@ -104,7 +105,7 @@ fn bytes_of(seed: u64, pos: u64, n: usize) -> Vec<u8> {
 fn new_fs(store: &Path) -> SliceFsFilesystem {
     std::fs::create_dir_all(store.join("segments")).unwrap();
     let wal = create_wal(WalConfig::FlushOnFsync, store, 1).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(store).unwrap()));
+    let io = Arc::new(Mutex::new(common::small_pack_io(store)));
     let mut meta = DictMetadataStore::new(io.clone());
     meta.set_wal(wal);
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));

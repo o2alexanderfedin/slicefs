@@ -4,7 +4,7 @@
 
 use chunk_store::mem::MemIo;
 use chunk_store::pack_io::{Kind, PackIo};
-use chunk_store::{ChunkStore, ObjectId, Options};
+use chunk_store::{LegacyStore, ObjectId, LegacyOptions};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -20,8 +20,8 @@ fn random(n: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-fn store(mem: &MemIo) -> ChunkStore {
-    ChunkStore::open_with(Arc::new(mem.clone()), Options { pack_limit: 256 * 1024, index_background_merge: false, ..Options::default() }).unwrap()
+fn store(mem: &MemIo) -> LegacyStore {
+    LegacyStore::open_with(Arc::new(mem.clone()), LegacyOptions { pack_limit: 256 * 1024, index_background_merge: false, ..LegacyOptions::default() }).unwrap()
 }
 
 #[test]

@@ -200,7 +200,7 @@ pub mod raw {
 ///   time).
 /// - The same rank for `Stripe` needs a strictly greater key (stripes in
 ///   ascending order).
-/// - The same rank may nest for `Short` and `Store`.
+/// - The same rank may nest for `Short`, `Apply` and `Store`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Rank {
     /// The head lock of a mount (`SliceFsFilesystem::hold_head` in
@@ -222,8 +222,14 @@ pub enum Rank {
     Cell = 4,
     /// A short map lock (handles, orphans, cell map shards, readers map).
     Short = 5,
+    /// The apply lock of the metadata store (`flush_trees` and `begin_commit`
+    /// hold it across reads and puts of tree nodes). It is below `Store`, so
+    /// the front of the engine (`assert_none_at_least(Rank::Store)`) can run
+    /// under it: a node read or put under this lock calls the engine, which
+    /// can wait for a backend. No other lock has this rank.
+    Apply = 6,
     /// Store internals (metadata store, WAL, chunk store).
-    Store = 6,
+    Store = 7,
 }
 
 /// The debug-build stack of locks held by this thread.
@@ -254,7 +260,7 @@ mod track {
                     match rank {
                         Rank::Head | Rank::Gate | Rank::Rename | Rank::Cell => true,
                         Rank::Stripe => key <= top_key,
-                        Rank::Short | Rank::Store => false,
+                        Rank::Short | Rank::Apply | Rank::Store => false,
                     }
                 };
                 if bad {
@@ -753,6 +759,37 @@ mod tests {
         let b = Mutex::new(Rank::Rename, ());
         let _a = a.lock();
         let _b = b.lock();
+    }
+
+    #[test]
+    fn apply_sits_between_short_and_store() {
+        let (s, a, st) = (Mutex::new(Rank::Short, ()), Mutex::new(Rank::Apply, ()), Mutex::new(Rank::Store, ()));
+        let (_s, _a, _st) = (s.lock(), a.lock(), st.lock());
+        assert_eq!(rank::held(), [(Rank::Short, 0), (Rank::Apply, 0), (Rank::Store, 0)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "lock rank violation")]
+    fn apply_after_store_panics() {
+        let (a, st) = (Mutex::new(Rank::Apply, ()), Mutex::new(Rank::Store, ()));
+        let _st = st.lock();
+        let _a = a.lock();
+    }
+
+    #[test]
+    fn a_store_call_may_run_under_the_apply_lock() {
+        let a = Mutex::new(Rank::Apply, ());
+        let _a = a.lock();
+        // The front calls this at each entry (INT-06): Apply is below Store.
+        super::assert_none_at_least(Rank::Store);
+    }
+
+    #[test]
+    #[should_panic(expected = "store call while holding")]
+    fn a_store_call_under_a_store_lock_panics() {
+        let st = Mutex::new(Rank::Store, ());
+        let _st = st.lock();
+        super::assert_none_at_least(Rank::Store);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use chunk_store::mem::MemIo;
 use chunk_store::pack_io::{Kind, PackFile, PackIo};
 use chunk_store::retry::{RetryingIo, KEEP_CAP, KEEP_LIMIT};
-use chunk_store::{ChunkStore, ObjectId, Options};
+use chunk_store::{LegacyStore, ObjectId, LegacyOptions};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
@@ -21,7 +21,7 @@ fn random(n: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-fn put_many(s: &ChunkStore, n: u64, seed: u64) -> Vec<(ObjectId, Vec<u8>)> {
+fn put_many(s: &LegacyStore, n: u64, seed: u64) -> Vec<(ObjectId, Vec<u8>)> {
     (0..n).map(|i| { let d = random(8000, seed + i); (s.put(&d).unwrap(), d) }).collect()
 }
 
@@ -29,8 +29,8 @@ fn retrying(mem: &MemIo) -> Arc<dyn PackIo> {
     Arc::new(RetryingIo::with_backoff(Arc::new(mem.clone()), vec![std::time::Duration::ZERO; 3]))
 }
 
-fn open(io: &Arc<dyn PackIo>) -> ChunkStore {
-    ChunkStore::open_with(Arc::clone(io), Options::default()).unwrap()
+fn open(io: &Arc<dyn PackIo>) -> LegacyStore {
+    LegacyStore::open_with(Arc::clone(io), LegacyOptions::default()).unwrap()
 }
 
 #[test]
@@ -282,8 +282,8 @@ fn writes_after_the_start_of_a_background_sync_are_kept_until_synced() {
 fn a_put_that_fills_a_pack_does_not_wait_for_its_seal() {
     let mem = MemIo::new();
     let io = retrying(&mem);
-    let o = Options { pack_limit: 64 << 10, index_background_merge: false, ..Options::default() };
-    let s = Arc::new(ChunkStore::open_with(Arc::clone(&io), o).unwrap());
+    let o = LegacyOptions { pack_limit: 64 << 10, index_background_merge: false, ..LegacyOptions::default() };
+    let s = Arc::new(LegacyStore::open_with(Arc::clone(&io), o).unwrap());
     s.sync().unwrap();
     mem.hold_syncs(true);
     // Objects of 8000 bytes: the ninth fills the first pack and seals it.
@@ -355,8 +355,8 @@ fn puts_go_on_while_a_store_sync_waits_for_the_disk() {
 fn puts_go_on_while_a_store_sync_waits_for_a_seal() {
     let mem = MemIo::new();
     let io = retrying(&mem);
-    let o = Options { pack_limit: 64 << 10, index_background_merge: false, ..Options::default() };
-    let s = Arc::new(ChunkStore::open_with(Arc::clone(&io), o).unwrap());
+    let o = LegacyOptions { pack_limit: 64 << 10, index_background_merge: false, ..LegacyOptions::default() };
+    let s = Arc::new(LegacyStore::open_with(Arc::clone(&io), o).unwrap());
     s.sync().unwrap();
     mem.hold_syncs(true);
     // Nine objects of 8000 bytes fill the first pack: its seal is held.
@@ -423,7 +423,7 @@ fn a_failed_handle_sync_fails_the_store() {
 }
 
 // A put that waits at `KEEP_CAP` for a slow background sync fails at
-// `Options::store_wait` with a busy error (issue #170). The store is not
+// `LegacyOptions::store_wait` with a busy error (issue #170). The store is not
 // failed: after the sync ends, the same put works. `is_store_busy` tells this
 // error from other errors, also when `io::Error::other` wraps it (as the CLI
 // does).
@@ -431,8 +431,8 @@ fn a_failed_handle_sync_fails_the_store() {
 fn a_put_that_waits_too_long_for_a_sync_gives_a_busy_error_and_the_store_goes_on() {
     let mem = MemIo::new();
     let io = retrying(&mem);
-    let o = Options { store_wait: Duration::from_millis(200), zstd_level: 0, index_background_merge: false, ..Options::default() };
-    let s = ChunkStore::open_with(Arc::clone(&io), o).unwrap();
+    let o = LegacyOptions { store_wait: Duration::from_millis(200), zstd_level: 0, index_background_merge: false, ..LegacyOptions::default() };
+    let s = LegacyStore::open_with(Arc::clone(&io), o).unwrap();
     mem.hold_syncs(true);
     let mut busy = None;
     for i in 0..(KEEP_CAP / MIB_PIECE + 4) as u64 {
@@ -479,8 +479,8 @@ fn a_short_error_of_a_durable_idx_write_is_written_again() {
     let mem = MemIo::new();
     let io = retrying(&mem);
     assert!(!io.exists(1, Kind::Idx), "no .idx yet");
-    let o = Options { pack_limit: 256 * 1024, index_background_merge: false, ..Options::default() };
-    let s = ChunkStore::open_with(Arc::clone(&io), o).unwrap();
+    let o = LegacyOptions { pack_limit: 256 * 1024, index_background_merge: false, ..LegacyOptions::default() };
+    let s = LegacyStore::open_with(Arc::clone(&io), o).unwrap();
     // Each seal writes its .idx: the first two writes fail once each.
     mem.fail_next_write_durable(Kind::Idx, 2);
     let objs = put_many(&s, 120, 3000);

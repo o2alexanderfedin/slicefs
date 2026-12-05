@@ -24,7 +24,7 @@ use object_core::ObjectId;
 use object_core::hash::ObjectHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use storage::{ErrorKind, Listed, PackName, Space, TempScratch, Version, WriterId, swap_sure};
 
 /// The value that the lease is in.
@@ -781,6 +781,9 @@ impl Writer {
     ) -> Result<()> {
         let t = &self.store.t;
         let most = (t.pack_bytes as u64).min(self.store.packs.max_pack()) as usize;
+        // The time of the first wait for a slot: a put does not wait for more
+        // than `slot_wait` in all.
+        let mut waiting: Option<Instant> = None;
         loop {
             let mut open = lock(&self.open);
             // Another thread can have put it.
@@ -796,7 +799,9 @@ impl Writer {
                 let mut fl = lock(&self.flight);
                 if fl.packs.len() >= t.seals_in_flight.max(1) {
                     drop(open);
-                    self.wait_slot(fl)?;
+                    let since = *waiting.get_or_insert_with(Instant::now);
+                    let left = t.slot_wait.checked_sub(since.elapsed());
+                    self.wait_slot(fl, Some(left.ok_or(Error::Busy(t.slot_wait))?))?;
                     continue;
                 }
                 job = Some(self.detach(&mut open, &mut fl));
@@ -851,12 +856,23 @@ impl Writer {
 
     /// All slots are taken. Uploads again a pack that failed, or waits until
     /// an upload ends. The caller tests the slots again after it.
-    fn wait_slot(&self, mut fl: MutexGuard<'_, Flight>) -> Result<()> {
+    ///
+    /// `limit` is the most time of this wait (`None`: until an upload ends). A
+    /// wait that ends by the limit with every slot still taken is `Busy`.
+    fn wait_slot(&self, mut fl: MutexGuard<'_, Flight>, limit: Option<Duration>) -> Result<()> {
         if let Some(job) = Self::claim(&mut fl, |_| true) {
             drop(fl);
             return self.upload(job);
         }
-        drop(self.slot.wait(fl).unwrap_or_else(|e| e.into_inner()));
+        match limit {
+            None => drop(self.slot.wait(fl).unwrap_or_else(|e| e.into_inner())),
+            Some(d) => {
+                let (fl, out) = self.slot.wait_timeout(fl, d).unwrap_or_else(|e| e.into_inner());
+                if out.timed_out() && fl.packs.len() >= self.store.t.seals_in_flight.max(1) {
+                    return Err(Error::Busy(self.store.t.slot_wait));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -947,7 +963,7 @@ impl Writer {
             }
             if fl.packs.len() >= limit {
                 drop(open);
-                self.wait_slot(fl)?;
+                self.wait_slot(fl, None)?;
                 continue;
             }
             let job = self.detach(&mut open, &mut fl);

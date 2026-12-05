@@ -455,10 +455,10 @@ fn ref_records(store: &Path) -> usize {
 }
 
 /// What a refused mount must not change: the registry (as its checkpoint
-/// bytes), the head, the number of ref records and the number of objects.
-fn state_of(store: &Path) -> (Vec<u8>, ObjectKey, usize, u64) {
+/// bytes), the head, the number of ref records and the pack files (what a command that writes no object leaves as it was).
+fn state_of(store: &Path) -> (Vec<u8>, ObjectKey, usize, Vec<(String, u64)>) {
     let state = scan(store);
-    (state.registry.encode_checkpoint(), state.head.unwrap().commit, ref_records(store), content::open_read_only(store).unwrap().stats().objects)
+    (state.registry.encode_checkpoint(), state.head.unwrap().commit, ref_records(store), common::pack_state(store))
 }
 
 /// T-34-15: a hash text that is not 66 hex digits, a key that is not a

@@ -3,20 +3,20 @@
 
 use std::sync::{Arc, Mutex};
 
-use chunk_store::mem::MemIo;
 use chunk_store::{ChunkStore, Options};
+use storage::mem_shared::{MemShared, Switch};
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 
-fn open(mem: &MemIo) -> Arc<Mutex<StoreIo>> {
-    let cs = ChunkStore::open_with(Arc::new(mem.clone()), Options::default()).unwrap();
+fn open(mem: &Arc<MemShared>) -> Arc<Mutex<StoreIo>> {
+    let cs = ChunkStore::on_mem(mem.clone(), Options::default()).unwrap();
     Arc::new(Mutex::new(StoreIo::new("/unused", Arc::new(cs))))
 }
 
 #[test]
 fn a_committed_root_loads_after_a_crash() {
-    let mem = MemIo::new();
+    let mem = Arc::new(MemShared::new());
     let meta = DictMetadataStore::new(open(&mem));
     let mut inos = Vec::new();
     for i in 0..20 {
@@ -32,6 +32,7 @@ fn a_committed_root_loads_after_a_crash() {
     drop(meta);
 
     mem.crash();
+    assert!(mem.fired(Switch::Crash) > 0);
     let meta = DictMetadataStore::load_from_root(open(&mem), &root).unwrap();
     for (i, ino) in inos.iter().enumerate() {
         assert_eq!(meta.lookup(1, &format!("f{i}")).unwrap(), *ino);
@@ -42,12 +43,13 @@ fn a_committed_root_loads_after_a_crash() {
 
 #[test]
 fn a_failed_node_sync_fails_the_commit() {
-    let mem = MemIo::new();
+    let mem = Arc::new(MemShared::new());
     let meta = DictMetadataStore::new(open(&mem));
     let ino = meta.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100644)).unwrap();
     meta.link(1, "f", ino).unwrap();
-    mem.set_fail_syncs(true);
+    mem.fail_writes(true);
     assert!(meta.commit().is_err(), "a root over nodes that are not durable must not be returned");
+    assert!(mem.fired(Switch::FailWrites) > 0, "the failed pack write was the cause");
 }
 
 /// The maps are stored whole at each commit, but in FastCDC chunks: a
@@ -55,7 +57,7 @@ fn a_failed_node_sync_fails_the_commit() {
 /// whole maps.
 #[test]
 fn a_small_change_stores_little_at_the_next_commit() {
-    let mem = MemIo::new();
+    let mem = Arc::new(MemShared::new());
     let io = open(&mem);
     let cs = Arc::clone(io.lock().unwrap().store());
     let meta = DictMetadataStore::new(io);
@@ -67,10 +69,12 @@ fn a_small_change_stores_little_at_the_next_commit() {
         last = ino;
     }
     meta.commit().unwrap();
-    let full = cs.stats().stored_bytes;
+    cs.sync().unwrap();
+    let full = mem.pack_bytes();
     meta.set_manifest(last, &[slicefs_traits::key::ObjectKey::example(9)]).unwrap();
     meta.commit().unwrap();
-    let grew = cs.stats().stored_bytes - full;
+    cs.sync().unwrap();
+    let grew = mem.pack_bytes() - full;
     eprintln!("first commit {full} bytes, next commit +{grew} bytes");
     assert!(grew * 10 < full, "first commit {full} bytes, next commit +{grew} bytes");
 }
@@ -81,17 +85,18 @@ fn a_small_change_stores_little_at_the_next_commit() {
 #[test]
 fn a_node_read_error_keeps_its_kind() {
     use slicefs_traits::metadata::MetaError;
-    let mem = MemIo::new();
+    let mem = Arc::new(MemShared::new());
     let meta = DictMetadataStore::new(open(&mem));
     let ino = meta.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100644)).unwrap();
     meta.link(1, "f", ino).unwrap();
     let root = meta.commit().unwrap();
     drop(meta);
 
-    mem.set_fail_reads(true);
+    mem.fail_reads(true);
     let e = DictMetadataStore::load_from_root(open_after_reads(&mem), &root).err().expect("reads fail");
     assert!(matches!(e, MetaError::Io(_)), "an I/O error, got {e:?}");
-    mem.set_fail_reads(false);
+    assert!(mem.fired(Switch::FailReads) > 0, "the failed pack read was the cause");
+    mem.fail_reads(false);
 
     use chunk_store::ObjectHasher;
     let absent = metadata::store_io::to_key(chunk_store::Blake3_256.id(b"no node has these bytes"));
@@ -103,9 +108,9 @@ fn a_node_read_error_keeps_its_kind() {
 }
 
 /// Open the store first, then let reads fail (the open itself reads).
-fn open_after_reads(mem: &MemIo) -> Arc<Mutex<StoreIo>> {
-    mem.set_fail_reads(false);
+fn open_after_reads(mem: &Arc<MemShared>) -> Arc<Mutex<StoreIo>> {
+    mem.fail_reads(false);
     let io = open(mem);
-    mem.set_fail_reads(true);
+    mem.fail_reads(true);
     io
 }
