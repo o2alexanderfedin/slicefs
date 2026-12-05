@@ -1333,7 +1333,11 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
         header: opened.header.as_ref(),
         message: if owner == id { message } else { None },
     };
-    if let Some(recovered) = crate::mount_target::recover_pending_log(store, &lock, &opts)? {
+    // The branch is opened (its lease and its journal) only when a request is
+    // pending: a command with nothing to do writes no file of the store.
+    if state.pending > 0
+        && let Some(recovered) = crate::mount_target::recover_pending_log(store, &lock, &opts)?
+    {
         eprintln!("{}", recovered.line);
         if owner == id {
             new = recovered.outcome.new;

@@ -30,12 +30,14 @@ pub use crate::header::{marker, FORMAT, FORMAT_FILE};
 use crate::header::{self, Header, Want};
 
 /// Refuse a path that is not an existing store (none of the directories `pack/`,
-/// `name/` and `branch/` of the engine layout).
+/// `name/` and `branch/` of the engine layout, and no FORMAT file of an old store).
 /// The commands that write an existing store (gc and rehash)
 /// call it before the header check, so that they make nothing on
 /// such a path. `seed` and `mount` make new stores and do not call it.
 pub fn require_store(store: &Path) -> Result<(), String> {
-    if ["pack", "name", "branch"].iter().any(|d| store.join(d).is_dir()) {
+    // An old store has a FORMAT file: it is a store, and the header check says
+    // that this SliceFS does not read it.
+    if ["pack", "name", "branch"].iter().any(|d| store.join(d).is_dir()) || store.join(FORMAT_FILE).is_file() {
         return Ok(());
     }
     Err(format!("store not found at {}: no pack/, name/ or branch/ directory", store.display()))

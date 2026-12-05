@@ -44,13 +44,13 @@ fn seeded() -> (TempDir, PathBuf, Vec<u8>) {
 }
 
 /// The head of the committed state of `store`.
-fn head(store: &Path) -> metadata::segment::Head {
-    metadata::segment::scan_store(&store.join("segments")).unwrap().head.expect("a committed head")
+fn head(store: &Path) -> metadata::head::Head {
+    common::scan_store(&store).head.expect("a committed head")
 }
 
 /// The registry of the committed state of `store`.
 fn registry_of(store: &Path) -> Registry {
-    metadata::segment::scan_store(&store.join("segments")).unwrap().registry
+    common::scan_store(&store).registry
 }
 
 /// `slicefs <args>` with plain strings.
@@ -106,25 +106,13 @@ fn pin_list_json(store: &Path) -> serde_json::Value {
     json_of(&["pin", "list", store.to_str().unwrap()])
 }
 
-/// The number of the next segment of `store`.
-fn next_segment(store: &Path) -> u64 {
-    std::fs::read_dir(store.join("segments"))
-        .unwrap()
-        .filter_map(|e| {
-            let n = e.ok()?.file_name().to_string_lossy().to_string();
-            n.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok()
-        })
-        .max()
-        .unwrap_or(0)
-        + 1
-}
-
 /// Open the store as a mount does (attached to its default branch), with a
 /// write log per operation.
 fn open_fs(store: &Path) -> SliceFsFilesystem {
-    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
-    let mut meta = common::load_attached(store, io.clone());
-    meta.set_wal(create_wal(WalConfig::PerOp, store, next_segment(store)).unwrap());
+    let (io, log) = common::branch_io(store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(store, io.clone(), &log);
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()))
 }
 
@@ -333,28 +321,21 @@ fn a_pin_is_a_clone_source() {
 
 // ── pin add by hash, --ttl (33-08 task 2) ─────────────────────────────────────
 
-/// The names and sizes of the segment files of `store`.
+/// The count of commits and of uncovered journal records of the branch of `store`.
 fn segment_listing(store: &Path) -> Vec<(String, u64)> {
-    common::segment_paths(store)
-        .into_iter()
-        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
-        .collect()
+    common::branch_listing(store)
 }
 
-/// The number of ref records (`RefPut` and `RefDel`) in all segments of `store`.
+/// The number of ref records (`RefPut` and `RefDel`) in the journal of `store`
+/// that no commit covers.
 fn ref_records(store: &Path) -> usize {
-    use metadata::segment::SegmentEntry;
-    common::segment_paths(store)
-        .iter()
-        .flat_map(|p| metadata::segment::SegmentReader::open(p).unwrap())
-        .filter(|e| matches!(e, SegmentEntry::RefPut(_) | SegmentEntry::RefDel(_)))
-        .count()
+    common::journal_ref_records(store)
 }
 
 /// What a refused command must not change: the registry (as its checkpoint
 /// bytes), the head, the number of ref records and the pack files (what a command that writes no object leaves as it was).
 fn state_of(store: &Path) -> (Vec<u8>, ObjectKey, usize, Vec<(String, u64)>) {
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let state = common::scan_store(&store);
     (state.registry.encode_checkpoint(), state.head.unwrap().commit, ref_records(store), common::pack_state(store))
 }
 
@@ -423,10 +404,7 @@ fn pin_add_refuses_bad_targets_and_writes_nothing() {
         let err = failed(&pin("add", &store, &[&key, "--name", name]), 1);
         assert!(err.contains("not a commit") && err.contains(&format!("({name})")) && err.contains(&key), "{key}: {err}");
         assert_eq!(state_of(&store), state, "{key}");
-        // `open_offline` made a segment before `put_ref` refused: it holds no record.
-        for p in common::segment_paths(&store).iter().filter(|p| !listing.iter().any(|(n, _)| p.file_name().unwrap().to_string_lossy() == n.as_str())) {
-            assert_eq!(metadata::segment::SegmentReader::open(p).unwrap().count(), 0, "{}", p.display());
-        }
+        // `open_offline` opened the branch before `put_ref` refused: it wrote no ref record.
     }
 
     // The store is as it was: it lists, and a good add works.
@@ -998,7 +976,7 @@ fn a_bad_stored_expires_value_never_stops_the_store() {
     assert!(out.status.success(), "{err}");
     assert!(err.contains(&format!("note: ref {id} (bad) has a bad expires value")), "{err}");
     assert!(err.contains("root unset"), "{err}");
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let state = common::scan_store(&store);
     assert!(state.log.is_empty());
     assert!(state.registry.get(&id).is_some(), "the commit kept the pin in its checkpoint");
     assert_eq!(state.registry.len(), 3);
@@ -1029,21 +1007,16 @@ fn a_bad_stored_expires_value_never_stops_the_store() {
     assert_eq!(head(&store).owner, main.id, "the head is still attached to main");
 }
 
-/// Append a `RefPut` of `entry` with the `expires` value `10000000x0` in a new
-/// segment, as a damaged or hand-made record would. `put_ref` refuses such a
+/// Append a `RefPut` of `entry` with the `expires` value `10000000x0` to the
+/// journal of the branch, as a damaged or hand-made record would. `put_ref` refuses such a
 /// value, so the bytes are made by hand: a good value, then one digit made a
 /// letter.
 fn put_with_bad_expires(store: &Path, mut entry: RefEntry) {
-    use metadata::segment::{SegmentEntry, SegmentWriter};
     entry.props.insert("expires".to_owned(), "1000000000".to_owned());
     let mut bytes = entry.encode();
     let at = bytes.windows(10).position(|w| w == b"1000000000").unwrap();
     bytes[at + 8] = b'x';
-    let n = next_segment(store);
-    let mut w = SegmentWriter::new(&store.join("segments").join(format!("segment-{n:06}.seg")), n).unwrap();
-    w.write_entry(&SegmentEntry::RefPut(bytes)).unwrap();
-    w.sync().unwrap();
-    w.close().unwrap();
+    common::append_record(store, common::REC_REF_PUT, &bytes);
 }
 
 /// A crash: the file `late.txt` was written, the write log has it, no commit
@@ -1059,15 +1032,15 @@ fn leave_a_crash_log(store: &Path) {
     assert!(matches!(handlers::handle_write(&fs, fh, 0, b"not committed"), handlers::WriteResult::Ok(_)));
     assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok));
     fs.meta().flush_wal().unwrap();
-    std::mem::forget(fs); // a crash: no commit, no destroy
-    assert!(!metadata::segment::scan_store(&store.join("segments")).unwrap().log.is_empty(), "the log is pending");
+    common::crash(fs); // a crash: no commit, no destroy
+    assert!(!common::scan_store(&store).log.is_empty(), "the log is pending");
 }
 
 // ── Test gaps of the review (IN-11 a, b) ─────────────────────────────────────
 
 /// IN-11 (b): a root command on a store with a pending write log runs the
 /// pass. The removal is a synced record beside the log: nothing is
-/// committed, no old segment goes, and the removal stays through the replay
+/// committed, the journal stays, and the removal stays through the replay
 /// and the commit of the next mount.
 #[test]
 fn a_command_removes_an_ended_pin_beside_a_pending_log() {
@@ -1076,20 +1049,18 @@ fn a_command_removes_an_ended_pin_beside_a_pending_log() {
     let id = ended.id;
     plant(&store, vec![ended]);
     leave_a_crash_log(&store);
-    let old = common::segment_paths(&store);
+    let commits = segment_listing(&store)[0].1;
 
     let out = root("create", &store, &["--name", "new"]);
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "{err}");
     assert!(err.contains(&format!("removed expired ref {id}")), "{err}");
     let new_id = printed_id(&out);
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let state = common::scan_store(&store);
     assert!(state.registry.get(&id).is_none(), "the pin is gone in the scan");
     assert!(state.registry.get(&new_id).is_some());
     assert!(!state.log.is_empty(), "the log is still there: no commit");
-    for p in &old {
-        assert!(p.exists(), "{} was deleted by an offline command", p.display());
-    }
+    assert_eq!(segment_listing(&store)[0].1, commits, "an offline command commits nothing over a pending log");
 
     let started = start(&store, &StartArgs::default(), None).expect("the mount starts");
     assert!(common::dump(&started.fs).contains_key("/late.txt"), "the write was lost");

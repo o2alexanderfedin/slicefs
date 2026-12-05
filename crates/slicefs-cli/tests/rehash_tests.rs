@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use chunk_store::file::file_objects;
 use chunk_store::{ChunkProfile, ObjectId};
-use metadata::segment::{load_store_from_segments, scan_store, scan_store_with_log};
+use common::{load_store_from_segments, scan_store};
 use metadata::store::{content_keys, referenced_roots, tree_nodes, DictMetadataStore};
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::content::{self, FORMAT, REHASH_TMP_DIR};
@@ -30,23 +30,12 @@ fn data(seed: u64, n: usize) -> Vec<u8> {
     (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
 }
 
-fn next_segment(store: &Path) -> u64 {
-    std::fs::read_dir(store.join("segments"))
-        .unwrap()
-        .filter_map(|e| {
-            let n = e.ok()?.file_name().to_string_lossy().to_string();
-            n.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok()
-        })
-        .max()
-        .unwrap_or(0)
-        + 1
-}
-
 /// Open the store as a mount does, with a write log per operation.
 fn open_fs(store: &Path) -> SliceFsFilesystem {
-    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
-    let mut meta = common::load_attached(store, io.clone());
-    meta.set_wal(create_wal(WalConfig::PerOp, store, next_segment(store)).unwrap());
+    let (io, log) = common::branch_io(store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(store, io.clone(), &log);
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()))
 }
 
@@ -148,9 +137,9 @@ fn dump_root(store: &Path, root: &ObjectKey) -> BTreeMap<String, String> {
 }
 
 /// The tree roots of the store: the head root first, then the tree of every
-/// other ref (the one root function, `StoreState::gc_roots`).
+/// other ref (the one root function, `BranchState::gc_roots`).
 fn loader_roots(store: &Path) -> Vec<ObjectKey> {
-    let state = scan_store(&store.join("segments")).unwrap();
+    let state = scan_store(&store);
     let head = state.head.as_ref().expect("a head").root;
     let mut io = content::store_io_read_only(store).unwrap();
     let all = state.gc_roots(&mut io).unwrap().meta_roots;
@@ -164,7 +153,7 @@ fn live_ids(store: &Path) -> BTreeSet<ObjectId> {
     let mut io = content::store_io_read_only(store).unwrap();
     let cs = Arc::clone(io.store());
     let mut ids = BTreeSet::new();
-    let state = scan_store(&store.join("segments")).unwrap();
+    let state = scan_store(&store);
     // A commit is one object.
     for c in state.gc_roots(&mut io).unwrap().file_roots {
         assert!(cs.contains(&content::to_id(&c)), "the commit object is in the store");
@@ -307,8 +296,8 @@ fn a_blake3_store_copies_to_sha256() {
         assert_eq!((new.time, new.node, &new.message), (old.time, old.node, &old.message), "ref {id}");
         assert_eq!(new.tree.tag(), 0x12);
     }
-    let new_head = scan_store(&dst.join("segments")).unwrap().head.unwrap();
-    let old_head = scan_store(&segs).unwrap().head.unwrap();
+    let new_head = scan_store(&dst).head.unwrap();
+    let old_head = scan_store(&store).head.unwrap();
     assert_eq!(new_head.owner, old_head.owner, "the same head branch");
     assert_eq!(commit_of(&dst, &new_head.commit).message, commit_of(&store, &old_head.commit).message, "the same head commit");
     slicefs_cli::scrub::run_scrub(&dst, false).unwrap();
@@ -400,8 +389,8 @@ fn store_with_log_records() -> TempDir {
     fs.meta().shutdown_wal().unwrap();
     fs.content().close().unwrap();
     drop(fs);
-    let (_, _, log) = scan_store_with_log(&store.join("segments")).unwrap();
-    assert!(!log.is_empty(), "the write log has records");
+    let log = scan_store(&store).log;
+    assert!(!log.is_empty(), "the write log has requests");
     dir
 }
 /// D-17: write-log records after the last root.
@@ -409,7 +398,7 @@ fn store_with_log_records() -> TempDir {
 fn refuse_with_write_log_records_after_the_last_root() {
     let dir = store_with_log_records();
     let store = dir.path().join("store");
-    assert_refused_and_unchanged(&store, &["write log has records that are not in a root", "commit and unmount first"], || refused(&store, "sha256", false));
+    assert_refused_and_unchanged(&store, &["write log has requests that no commit has", "commit and unmount first"], || refused(&store, "sha256", false));
 }
 
 /// D-23: an unknown target.
@@ -432,7 +421,6 @@ fn refuse_an_unknown_header_hash() {
     assert!(m.contains("hash blake3-256\n"), "{m}");
     let store = dir.path().join("foo-store");
     common::make_header(&store, &m.replace("hash blake3-256\n", "hash foo\n"));
-    std::fs::create_dir_all(store.join("segments")).unwrap();
     let parts = ["hash foo", "blake3-256"];
     assert_refused_and_unchanged(&store, &parts, || refused(&store, "sha256", false));
     assert_eq!(refused(&store, "sha256", true), refused(&store, "sha256", false));
@@ -524,11 +512,6 @@ fn refuse_a_new_store_that_is_not_a_copy_of_the_source() {
     assert_eq!(tree(&copied), files);
 }
 
-/// Names of the segment files.
-fn segment_names(store: &Path) -> BTreeSet<String> {
-    std::fs::read_dir(store.join("segments")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect()
-}
-
 /// D-22: the dry-run writes no file and reports an estimate.
 #[test]
 fn dry_run_changes_nothing_and_reports_an_estimate() {
@@ -590,7 +573,7 @@ fn dry_run_refuses_like_a_real_run() {
     let dir = store_with_log_records();
     let store = dir.path().join("store");
     let real = refused(&store, "sha256", false);
-    assert!(real.contains("write log has records"), "{real}");
+    assert!(real.contains("write log has requests"), "{real}");
     assert_eq!(refused(&store, "sha256", true), real);
 }
 
@@ -861,11 +844,6 @@ fn stopped_run(store: &Path, stop_after: Option<Step>) -> String {
     err_text(rehash_report_with(&a, &mut |_| {}))
 }
 
-/// Files ending in `.seg.tmp` in `segments/`.
-fn seg_tmps(store: &Path) -> Vec<String> {
-    segment_names(store).into_iter().filter(|n| n.ends_with(".seg.tmp")).collect()
-}
-
 /// After the rerun: one tag, the same files, the header line and the flag,
 /// the done marker, no temp files.
 fn assert_finished(dst: &Path, before: &Recorded) {
@@ -876,7 +854,6 @@ fn assert_finished(dst: &Path, before: &Recorded) {
     assert!(m.contains("rehash-of "), "{m}");
     assert!(is_done(dst));
     assert!(!dst.join(REHASH_TMP_DIR).exists());
-    assert_eq!(seg_tmps(dst), Vec::<String>::new());
 }
 
 /// HASH-04, D-06, D-18, T-41-58: after a crash at each step the copy is not
@@ -929,38 +906,21 @@ fn crash_inside_the_copy_then_rerun() {
     assert_finished(&dst, &before);
 }
 
-/// R-06: a stale `.seg.tmp` (a switch that a crash cut before its rename)
-/// is ignored by the loaders and removed by the rerun.
+/// R-06: a head commit that a crash left on the branch of the copy before the
+/// marker is replaced by the commit of the rerun (IN-02): the copy is refused
+/// until the marker, and then it has one head.
 #[test]
-fn crash_with_a_stale_seg_tmp_then_rerun() {
-    let dir = seeded_store();
-    let store = dir.path().join("store");
-    let dst = copy_path(&store);
-    let before = record(&store);
-    stopped_run(&store, Some(Step::Synced));
-    std::fs::create_dir_all(dst.join("segments")).unwrap();
-    let junk = dst.join("segments").join("segment-999999.seg.tmp");
-    std::fs::write(&junk, b"a switch segment cut by a crash").unwrap();
-    assert_refused_at_open(&dst);
-    rehash(&store, "sha256", false);
-    assert!(!junk.exists());
-    assert_finished(&dst, &before);
-}
-
-/// R-06: a switch segment that a crash left before the marker is replaced by
-/// the switch of the rerun, and the older segment goes (IN-02).
-#[test]
-fn crash_after_the_switch_then_rerun_leaves_one_segment() {
+fn crash_after_the_switch_then_rerun_keeps_one_head() {
     let dir = seeded_store();
     let store = dir.path().join("store");
     let dst = copy_path(&store);
     let before = record(&store);
     stopped_run(&store, Some(Step::Switched));
-    assert_eq!(segment_names(&dst).iter().filter(|n| n.ends_with(".seg")).count(), 1);
+    assert!(dst.join("branch").join(common::branch()).is_file(), "the commit of the switch is on the branch");
     assert_refused_at_open(&dst);
     rehash(&store, "sha256", false);
     assert_finished(&dst, &before);
-    assert_eq!(segment_names(&dst).iter().filter(|n| n.ends_with(".seg")).count(), 1, "{:?}", segment_names(&dst));
+    assert!(scan_store(&dst).head.is_some(), "the head is there after the rerun");
 }
 
 /// An unfinished copy is finished only with the same options: another hash
@@ -1040,7 +1000,7 @@ fn a_read_error_in_the_source_fails_and_leaves_dst_not_done() {
 #[test]
 fn a_rehash_moves_a_ref_to_the_new_head_commit() {
     use metadata::registry::{RefEntry, RefId, RefKind, Registry};
-    use metadata::segment::{RootState, SegmentEntry, SegmentWriter};
+    use metadata::head::HeadRecord;
 
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
@@ -1049,9 +1009,8 @@ fn a_rehash_moves_a_ref_to_the_new_head_commit() {
     let store = dir.path().join("store");
     run_seed(&store, &src, None).unwrap();
 
-    // Rewrite the seed's segment with a registry that has one tag on the head.
-    let segs = store.join("segments");
-    let head = scan_store(&segs).unwrap().head.unwrap();
+    // A new head commit with a registry that has one tag on the head.
+    let head = scan_store(&store).head.unwrap();
     let id = RefId::new_v7(1_700_000_000_000, [3; 10]);
     let mut registry = Registry::new();
     registry.apply_put(RefEntry {
@@ -1062,15 +1021,10 @@ fn a_rehash_moves_a_ref_to_the_new_head_commit() {
         parent: None,
         props: BTreeMap::new(),
     });
-    let path = segs.join("segment-000001.seg");
-    std::fs::remove_file(&path).unwrap();
-    let mut w = SegmentWriter::new(&path, 1).unwrap();
-    let state = RootState { owner: head.owner, commit: head.commit, root: head.root, registry: registry.encode_checkpoint() };
-    w.write_entry(&SegmentEntry::RootUpdate(state)).unwrap();
-    w.close().unwrap();
+    common::write_head(&store, &HeadRecord { owner: head.owner, commit: Some(head.commit), root: head.root, checkpoint: registry.encode_checkpoint() });
 
     let dst = copy(&store, "sha256");
-    let after = scan_store(&dst.join("segments")).unwrap();
+    let after = scan_store(&dst);
     let new_head = after.head.unwrap();
     assert_ne!(new_head.commit, head.commit);
     assert_eq!(after.registry.len(), 1);
@@ -1089,11 +1043,11 @@ fn a_rehash_keeps_the_new_head_commit_and_a_mount_accepts_it() {
 
     let dir = seeded_store();
     let store = dir.path().join("store");
-    let old = scan_store(&store.join("segments")).unwrap().head.unwrap();
+    let old = scan_store(&store).head.unwrap();
     let old_parents = commit_of(&store, &old.commit).parents;
     assert_eq!(old_parents.len(), 1, "the mount commit follows the seed commit");
     let dst = copy(&store, "sha256");
-    let head = scan_store(&dst.join("segments")).unwrap().head.unwrap();
+    let head = scan_store(&dst).head.unwrap();
     assert_ne!(head.commit, old.commit);
 
     let io = content::store_io_read_only(&dst).unwrap();
@@ -1142,7 +1096,7 @@ fn seeded_with_tag() -> TempDir {
 }
 /// Each ref of the store: its commit and the tree files of its commit.
 fn ref_dumps(store: &Path) -> BTreeMap<metadata::registry::RefId, (metadata::commit::Commit, BTreeMap<String, String>)> {
-    let registry = scan_store(&store.join("segments")).unwrap().registry;
+    let registry = scan_store(&store).registry;
     let io = content::store_io_read_only(store).unwrap();
     let mut reader = metadata::store_io::NodeReader(Arc::clone(io.store()));
     registry
@@ -1157,7 +1111,7 @@ fn ref_dumps(store: &Path) -> BTreeMap<metadata::registry::RefId, (metadata::com
 
 /// The target of each ref of the store.
 fn ref_targets(store: &Path) -> BTreeMap<metadata::registry::RefId, ObjectKey> {
-    scan_store(&store.join("segments")).unwrap().registry.iter().map(|e| (e.id, e.target)).collect()
+    scan_store(&store).registry.iter().map(|e| (e.id, e.target)).collect()
 }
 
 /// GC-01, CMT-03: a copy has the tree and the commit of every ref; the tag
@@ -1220,8 +1174,6 @@ fn a_store_with_a_tag_copies_every_ref_to_sha256() {
 #[test]
 fn rehash_refuses_a_ref_whose_commit_is_missing() {
     use metadata::registry::{RefEntry, RefId, RefKind};
-    use metadata::segment::{SegmentEntry, SegmentWriter};
-
     let dir = seeded_with_tag();
     let store = dir.path().join("store");
     let ghost = RefEntry {
@@ -1232,10 +1184,7 @@ fn rehash_refuses_a_ref_whose_commit_is_missing() {
         parent: None,
         props: BTreeMap::new(),
     };
-    let id = next_segment(&store);
-    let mut w = SegmentWriter::new(&store.join("segments").join(format!("segment-{id:06}.seg")), id).unwrap();
-    w.write_entry(&SegmentEntry::RefPut(ghost.encode())).unwrap();
-    w.close().unwrap();
+    common::append_record(&store, common::REC_REF_PUT, &ghost.encode());
 
     let ghost_id = ghost.id.to_string();
     assert_refused_and_unchanged(&store, &["rehash refused", &ghost_id], || refused(&store, "sha256", false));
@@ -1277,7 +1226,7 @@ fn chain_store() -> (TempDir, Chain) {
     std::fs::write(src.join("a.txt"), b"first").unwrap();
     let store = dir.path().join("store");
     run_seed(&store, &src, None).unwrap();
-    let main = scan_store(&store.join("segments")).unwrap().head.unwrap().owner;
+    let main = scan_store(&store).head.unwrap().owner;
     // UUIDv7 IDs with a time after the seed's: they sort after main; v2 sorts
     // before v1. `created_at` stays small.
     let chain = Chain {
@@ -1324,7 +1273,7 @@ fn assert_chain_links(store: &Path, chain: &Chain) {
 fn a_three_level_chain_is_copied_parents_first() {
     let (dir, chain) = chain_store();
     let store = dir.path().join("store");
-    let order: Vec<_> = scan_store(&store.join("segments")).unwrap().registry.iter().map(|e| e.id).collect();
+    let order: Vec<_> = scan_store(&store).registry.iter().map(|e| e.id).collect();
     let at = |id| order.iter().position(|x| *x == id).unwrap();
     assert!(at(chain.main) < at(chain.v2) && at(chain.v2) < at(chain.v1), "registry order: main, v2, v1");
     assert_chain_links(&store, &chain);
@@ -1431,10 +1380,10 @@ fn a_rehash_copy_is_refused_until_sys_rehash_done() {
     let before = record(&store);
     let e = stopped_run(&store, Some(Step::Switched));
     assert!(e.contains("test hook"), "{e}");
-    // The header is there, with the rehash-of line; the switch segment is
-    // written; the tag is not.
+    // The header is there, with the rehash-of line; the commit of the switch is
+    // on the branch; the tag is not.
     assert!(marker(&dst).contains("rehash-of "), "{}", marker(&dst));
-    assert!(!segment_names(&dst).is_empty(), "the switch segment is written");
+    assert!(dst.join("branch").join(common::branch()).is_file(), "the commit of the switch is written");
     assert!(!is_done(&dst));
     assert_refused_at_open(&dst);
     // The tag is made last.

@@ -42,26 +42,30 @@ fn seeded() -> (TempDir, PathBuf) {
 }
 
 /// The scan of `store`.
-fn scan(store: &Path) -> metadata::segment::StoreState {
-    metadata::segment::scan_store(&store.join("segments")).unwrap()
+fn scan(store: &Path) -> common::Scan {
+    common::scan_store(store)
 }
 
 /// The head of the committed state of `store`.
-fn head(store: &Path) -> metadata::segment::Head {
+fn head(store: &Path) -> metadata::head::Head {
     scan(store).head.expect("a committed head")
 }
 
 /// The entry of the ref `id` in the registry of `store`.
+/// The entry of the ref `id` in the registry of the mount `started` (the journal
+/// of a live mount cannot be read, so a change that the mount made and did not
+/// commit is seen in its memory).
+fn live_entry(started: &Started, id: &RefId) -> RefEntry {
+    started.fs.meta().registry().get(id).expect("the ref is in the registry").clone()
+}
+
 fn entry_of(store: &Path, id: &RefId) -> RefEntry {
     scan(store).registry.get(id).expect("the ref is in the registry").clone()
 }
 
-/// The names and sizes of the segment files of `store`.
+/// The count of commits and of uncovered journal records of the branch of `store`.
 fn segment_listing(store: &Path) -> Vec<(String, u64)> {
-    common::segment_paths(store)
-        .into_iter()
-        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
-        .collect()
+    common::branch_listing(store)
 }
 
 /// `slicefs <args>` with plain strings.
@@ -100,25 +104,13 @@ fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
 }
 
-/// The number of the next segment of `store`.
-fn next_segment(store: &Path) -> u64 {
-    std::fs::read_dir(store.join("segments"))
-        .unwrap()
-        .filter_map(|e| {
-            let n = e.ok()?.file_name().to_string_lossy().to_string();
-            n.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok()
-        })
-        .max()
-        .unwrap_or(0)
-        + 1
-}
-
 /// Open the store as a mount does (attached to its owner), with a write log
 /// per operation.
 fn open_fs(store: &Path) -> SliceFsFilesystem {
-    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
-    let mut meta = common::load_attached(store, io.clone());
-    meta.set_wal(create_wal(WalConfig::PerOp, store, next_segment(store)).unwrap());
+    let (io, log) = common::branch_io(store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(store, io.clone(), &log);
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()))
 }
 
@@ -444,14 +436,10 @@ fn a_temp_mount_of_a_detached_head_keeps_the_rescue_ref() {
     unmount(started);
 }
 
-/// The number of ref records (`RefPut` and `RefDel`) in all segments of `store`.
+/// The number of ref records (`RefPut` and `RefDel`) in the journal of `store`
+/// that no commit covers.
 fn ref_records(store: &Path) -> usize {
-    use metadata::segment::SegmentEntry;
-    common::segment_paths(store)
-        .iter()
-        .flat_map(|p| metadata::segment::SegmentReader::open(p).unwrap())
-        .filter(|e| matches!(e, SegmentEntry::RefPut(_) | SegmentEntry::RefDel(_)))
-        .count()
+    common::journal_ref_records(store)
 }
 
 /// What a refused mount must not change: the registry (as its checkpoint
@@ -503,9 +491,6 @@ fn temp_refusals_write_nothing() {
         assert_eq!(state_of(&store), state, "{key}");
         assert!(temps_of(&store).is_empty(), "{key}: no temp ref");
         assert!(!store.join("mount.lock").exists(), "{key}");
-        for p in common::segment_paths(&store).iter().filter(|p| !listing.iter().any(|(n, _)| p.file_name().unwrap().to_string_lossy() == n.as_str())) {
-            assert_eq!(metadata::segment::SegmentReader::open(p).unwrap().count(), 0, "{}", p.display());
-        }
     }
 
     // The store is as it was: a good temp mount starts.
@@ -691,7 +676,7 @@ fn crashed_temp_is_replayed_then_gets_a_ttl() {
     let started = start(&store, &StartArgs::default(), None).unwrap();
     let t1 = now_secs();
     assert_eq!(started.fs.meta().owner(), main, "the head owner is main");
-    let e = entry_of(&store, &t);
+    let e = live_entry(&started, &t);
     assert_eq!(e.kind, RefKind::Temp);
     assert_ne!(e.target, h, "the replay committed onto the temp ref");
     assert_eq!(file_in(&store, &e.target, "t.txt").as_deref(), Some(&b"before the crash"[..]));
@@ -744,7 +729,7 @@ fn orphan_temp_gets_a_ttl() {
     let t0 = now_secs();
     let started = start(&store, &StartArgs::default(), None).unwrap();
     let t1 = now_secs();
-    let after = entry_of(&store, &id);
+    let after = live_entry(&started, &id);
     assert_ttl_from(after.expires_at(), t0, t1);
     let mut want = before.clone();
     want.props.insert("expires".to_owned(), after.expires_at().unwrap().to_string());
@@ -775,8 +760,8 @@ fn the_sweep_leaves_held_and_timed_refs() {
     let t0 = now_secs();
     let started = start(&store, &StartArgs::default(), None).unwrap();
     let t1 = now_secs();
-    assert_ttl_from(entry_of(&store, &p).expires_at(), t0, t1);
-    assert_eq!(entry_of(&store, &q).expires_at(), Some(later));
+    assert_ttl_from(live_entry(&started, &p).expires_at(), t0, t1);
+    assert_eq!(live_entry(&started, &q).expires_at(), Some(later));
     unmount(started);
 }
 

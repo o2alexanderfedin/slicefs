@@ -62,18 +62,18 @@ type LoadedStore = (DictMetadataStore, Arc<Mutex<StoreIo>>, WriteLocks);
 
 /// What a mount reads of its branch (the shape of the old scan of the
 /// segments): the head, the registry, and the journal.
-pub(crate) struct BranchState {
+pub struct BranchState {
     /// The head commit of the branch: the head record that is the root of its
     /// last commit. `None`: the branch has no commit yet.
-    pub(crate) head: Option<metadata::head::Head>,
+    pub head: Option<metadata::head::Head>,
     /// The registry of the head record, with the ref records of the journal
     /// applied in order.
-    pub(crate) registry: metadata::registry::Registry,
+    pub registry: metadata::registry::Registry,
     /// The requests (`Op` records) of the journal that no commit covers.
-    pub(crate) pending: usize,
+    pub pending: usize,
     /// The journal position of the last record that was read (a request or a
     /// ref record), or `None`.
-    pub(crate) last: Option<metadata::wal::JournalLsn>,
+    pub last: Option<metadata::wal::JournalLsn>,
 }
 
 /// Reads the head of a branch, and the journal that the branch has on this

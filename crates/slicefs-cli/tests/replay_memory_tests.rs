@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use chunk_store::ChunkStore;
-use metadata::segment::load_store_from_segments;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{create_wal, WalConfig};
@@ -91,22 +90,22 @@ fn piece(i: usize) -> Vec<u8> {
 /// The store with a small pack: the front keeps up to one pack of unsynced
 /// bytes in RAM, and the default pack (32 MiB) would hide the replay's own
 /// memory.
-fn open_io(store: &Path) -> Arc<Mutex<StoreIo>> {
+fn open_io(store: &Path) -> (Arc<Mutex<StoreIo>>, Arc<storage_engine::BranchLog>) {
     let opts = chunk_store::Options { zstd_level: 1, ..metadata::refs::options() };
-    let cs = ChunkStore::open_tuned(store, opts, |t| {
-        t.pack_bytes = MIB;
-        t.max_object = MIB / 2;
-    })
-    .unwrap();
-    Arc::new(Mutex::new(StoreIo::new(store, Arc::new(cs))))
+    let mut es = ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
+    es.t.pack_bytes = MIB;
+    es.t.max_object = MIB / 2;
+    let branch = slicefs_cli::host::default_branch().unwrap();
+    let (writer, log) = storage_engine::BranchLog::open(&es, &branch, &store.join("local")).unwrap();
+    let cs = ChunkStore::on_branch(es, writer, opts).unwrap();
+    (Arc::new(Mutex::new(StoreIo::new(store, Arc::new(cs)))), Arc::new(log))
 }
 
 /// Write `pieces` MiB to one file with `config`, with no commit after the
 /// first one, sync the log, and "crash".
 fn write_and_crash(store: &Path, config: WalConfig, pieces: usize) {
-    std::fs::create_dir_all(store.join("segments")).unwrap();
-    let wal = create_wal(config, store, 1).unwrap();
-    let io = open_io(store);
+    let (io, log) = open_io(store);
+    let wal = create_wal(config, log).unwrap();
     let mut meta = DictMetadataStore::new(io.clone());
     meta.set_wal(wal);
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
@@ -124,23 +123,28 @@ fn write_and_crash(store: &Path, config: WalConfig, pieces: usize) {
     }
     assert!(matches!(h::handle_release(&fs, ino, fh), EmptyResult::Ok));
     fs.meta().flush_wal().unwrap();
-    std::mem::forget(fs); // a crash: no commit, no destroy
+    // A crash: no commit, no destroy. The drop closes the front (it syncs the
+    // objects and gives the lease back) and commits nothing: the head and the
+    // journal are what the crash left.
+    drop(fs);
 }
 
 /// What a mount does after a crash: load the last root, then replay the
 /// log. Returns the peak heap of the replay above the baseline, after a
 /// check of the content.
 fn reload_and_replay(store: &Path, pieces: usize) -> usize {
-    let segs = store.join("segments");
-    let (root, _registry) = load_store_from_segments(&segs).unwrap();
-    let io = open_io(store);
-    let mut meta = DictMetadataStore::load_from_root(io.clone(), &root.unwrap()).unwrap();
-    meta.set_wal(create_wal(WalConfig::PerOp, store, 99).unwrap());
+    let (io, log) = open_io(store);
+    let cs = Arc::clone(io.lock().unwrap().store());
+    let record = metadata::head::read_head(&cs, &cs.branch_head().expect("the branch has a commit")).unwrap();
+    let head = record.head().unwrap();
+    let mut meta = DictMetadataStore::load_from_root(io.clone(), &head.root).unwrap();
+    meta.attach_refs(metadata::store::RefsInit { owner: head.owner, node_id: [0; 16], head: Some((head.commit, head.root)), registry: record.registry().unwrap() });
+    meta.set_wal(create_wal(WalConfig::PerOp, Arc::clone(&log)).unwrap());
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
 
     let baseline = CURRENT.load(Relaxed);
     PEAK.store(baseline, Relaxed);
-    let stats = oplog::replay_log(&fs, &segs).unwrap();
+    let stats = oplog::replay_log(&fs, &log).unwrap();
     let peak = PEAK.load(Relaxed).saturating_sub(baseline);
     assert_eq!(stats.skipped, 0);
     assert!(stats.applied >= pieces, "{} record(s) applied", stats.applied);

@@ -182,9 +182,11 @@ if mnt $R/s5d $R/m5d --commit-interval 0; then
   mkdir $R/m5d/last; timeout -s KILL 10 sync $R/m5d
   kill -9 $MP; sleep 0.5
   fusermount -uz $R/m5d 2>/dev/null || umount -l $R/m5d 2>/dev/null
-  # Cut the last record as a power loss can.
-  SEG=$(ls $R/s5d/segments/segment-*.seg | sort -V | tail -1)
-  truncate -s -3 "$SEG"; echo "    cut 3 bytes of $(basename "$SEG")"
+  # Cut the last record of the journal of the branch as a power loss can. The
+  # branch is named after the host (a simple host name is its own journal key).
+  BR=$(hostname | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9._-]/-/g')
+  SEG=$R/s5d/local/$BR.journal/journal
+  truncate -s -3 "$SEG"; echo "    cut 3 bytes of the journal $(basename "$(dirname "$SEG")")"
   if mnt $R/s5d $R/m5d; then ok mount-with-torn-last-record
     grep -h "Replayed" $R/mount.log | tail -1 | sed 's/^/    /'
     step records-before-the-tear-kept 30 cmp $R/e.bin $R/m5d/e.bin

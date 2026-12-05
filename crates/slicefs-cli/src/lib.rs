@@ -2,7 +2,7 @@
 
 pub mod alloc_tune;
 pub mod backend;
-pub(crate) mod branch_read;
+pub mod branch_read;
 pub mod cli;
 pub mod commit_timer;
 pub mod content;

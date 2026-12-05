@@ -22,14 +22,25 @@ const S_IFDIR: u32 = 0o040_000;
 /// Bytes `dump` reads at a time: a file is never read whole.
 const DUMP_PIECE: u64 = 64 << 10;
 
-/// The branch that the helpers below write: a test names no host.
-pub const BRANCH: &str = "main";
+/// The branch that the helpers below write: the branch of this host, the one
+/// that `seed`, `mount` and the offline commands use when a test names no
+/// `--branch`.
+pub fn branch() -> String {
+    slicefs_cli::host::default_branch().unwrap()
+}
 
-/// A front on the branch `BRANCH` of `store`, with its journal in `local/` of
+/// A front and a journal on the branch of this host, as `StoreIo::open_on_branch`
+/// gives them for the metadata tests (the store directory holds the journal in
+/// `local/`).
+pub fn open_on_host(store: &Path) -> (StoreIo, Arc<storage_engine::BranchLog>) {
+    StoreIo::open_on(store, &branch()).unwrap()
+}
+
+/// A front on the branch of this host of `store`, with its journal in `local/` of
 /// the store. A crashed test store is opened again with the same call.
 pub fn branch_front(store: &Path, opts: chunk_store::Options) -> (Arc<chunk_store::ChunkStore>, Arc<storage_engine::BranchLog>) {
     let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
-    let (writer, log) = storage_engine::BranchLog::open(&es, BRANCH, &store.join("local")).unwrap();
+    let (writer, log) = storage_engine::BranchLog::open(&es, &branch(), &store.join("local")).unwrap();
     (Arc::new(chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap()), Arc::new(log))
 }
 
@@ -79,6 +90,40 @@ pub fn load_attached(store: &Path, io: Arc<Mutex<StoreIo>>) -> DictMetadataStore
     meta
 }
 
+/// [`load_attached`] on a store whose journal `log` is open: the registry has the
+/// ref records of the journal that no commit covers, as a mount reads it (a ref
+/// that a command put before it ended with no commit is there).
+pub fn load_attached_with(store: &Path, io: Arc<Mutex<StoreIo>>, log: &storage_engine::BranchLog) -> DictMetadataStore {
+    let record = seeded_head(store, &io).expect("a committed head");
+    let head = record.head().expect("a head commit");
+    let meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
+    let node_id = slicefs_cli::header::read(store)
+        .unwrap()
+        .map(|text| slicefs_cli::header::parse(store, &text).unwrap())
+        .and_then(|h| h.node())
+        .unwrap_or([0; 16]);
+    let mut registry = record.registry().unwrap();
+    apply_ref_records(log, &mut registry);
+    meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry });
+    meta
+}
+
+/// Applies the ref records of the journal `log` that no commit covers to `registry`.
+pub fn apply_ref_records(log: &storage_engine::BranchLog, registry: &mut Registry) {
+    use metadata::wal::Record;
+    metadata::wal::replay(log, &mut |r| {
+        match r {
+            Record::RefPut(bytes) => registry.apply_put(metadata::registry::RefEntry::decode(bytes).unwrap()),
+            Record::RefDel(id) => {
+                registry.apply_del(&id);
+            }
+            Record::Op(_) => {}
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
 /// What a mount after a crash does: the last head, then replay the log.
 pub fn reload_and_replay(store: &Path) -> SliceFsFilesystem {
     reload_and_replay_with(store, |_| {})
@@ -98,7 +143,9 @@ pub fn reload_and_replay_with(store: &Path, setup: impl FnOnce(&SliceFsFilesyste
                 .map(|text| slicefs_cli::header::parse(store, &text).unwrap())
                 .and_then(|h| h.node())
                 .unwrap_or([0; 16]);
-            meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry: record.registry().unwrap() });
+            let mut registry = record.registry().unwrap();
+            apply_ref_records(&log, &mut registry);
+            meta.attach_refs(RefsInit { owner: head.owner, node_id, head: Some((head.commit, head.root)), registry });
             meta
         }
         None => DictMetadataStore::new(io.clone()),
@@ -114,38 +161,55 @@ pub fn reload_and_replay_with(store: &Path, setup: impl FnOnce(&SliceFsFilesyste
 /// The tree root and the registry of the head of the store whose `segments/`
 /// folder is `segments_dir` (the shape of `metadata::segment::load_store_from_segments`
 /// for the tests that read the head of a store after a seed or a crash). The head
-/// is the head record of the branch of this host, or of the branch `BRANCH`
+/// is the head record of the branch of this host, or of the branch the branch of this host
 /// when a test made the store with `StoreIo::open_on_branch`. A store with no
 /// commit gives `None`.
 pub fn load_store_from_segments(segments_dir: &Path) -> Result<(Option<slicefs_traits::key::ObjectKey>, Registry), String> {
     let store = segments_dir.parent().ok_or("no store directory")?;
     let host = slicefs_cli::host::default_branch().map_err(|e| e.to_string())?;
-    // The store may have no header (a test that made it with `StoreIo::open_on_branch`).
-    let opts = chunk_store::Options { read_only: true, ..metadata::refs::options() };
-    for branch in [host.as_str(), BRANCH] {
-        let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(|e| e.to_string())?, &opts).map_err(|e| e.to_string())?;
-        let Ok(reader) = storage_engine::Reader::open_branch(&es, branch, false) else { continue };
-        let commit = reader.commit().clone();
-        let cs = chunk_store::ChunkStore::on_reader(es, reader, opts.clone()).map_err(|e| e.to_string())?;
-        let record = metadata::head::read_head(&cs, &commit).map_err(|e| e.to_string())?;
+    // A store with a header: the hash of the store is the one that its header
+    // names. A store with no header (a test that made it with `StoreIo`) has the
+    // default hash.
+    if slicefs_cli::header::read(store).map_err(|e| e.to_string())?.is_some() {
+        let (io, commit) = slicefs_cli::content::store_io_read_branch(store, &host).map_err(|e| e.to_string())?;
+        let Some(commit) = commit else { return Ok((None, Registry::new())) };
+        let record = metadata::head::read_head(io.store(), &commit).map_err(|e| e.to_string())?;
         return Ok((record.head().map(|h| h.root), record.registry().map_err(|e| e.to_string())?));
     }
-    Ok((None, Registry::new()))
+    let opts = chunk_store::Options { read_only: true, ..metadata::refs::options() };
+    let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(|e| e.to_string())?, &opts).map_err(|e| e.to_string())?;
+    let Ok(reader) = storage_engine::Reader::open_branch(&es, &host, false) else { return Ok((None, Registry::new())) };
+    let commit = reader.commit().clone();
+    let cs = chunk_store::ChunkStore::on_reader(es, reader, opts.clone()).map_err(|e| e.to_string())?;
+    let record = metadata::head::read_head(&cs, &commit).map_err(|e| e.to_string())?;
+    Ok((record.head().map(|h| h.root), record.registry().map_err(|e| e.to_string())?))
 }
 
-/// The segment files of `store`, by id. A store on the engine branch has none
-/// (the head is a commit of a branch and the write log is a journal), so this
-/// is empty; the tests that name it are for plan 41-29 to port or delete.
-pub fn segment_paths(store: &Path) -> Vec<PathBuf> {
-    let mut v: Vec<(u64, PathBuf)> = std::fs::read_dir(store.join("segments")).into_iter().flatten()
-        .filter_map(|e| {
-            let p = e.ok()?.path();
-            let n: u64 = p.file_name()?.to_str()?.strip_prefix("segment-")?.strip_suffix(".seg")?.parse().ok()?;
-            Some((n, p))
-        })
-        .collect();
-    v.sort();
-    v.into_iter().map(|(_, p)| p).collect()
+/// What a commit or a request changes of the branch of this host, for a test
+/// that says "nothing was written": the count of the commits of the branch, and
+/// the count of the records of its journal that no commit covers (requests and
+/// ref records; an open of the branch writes a note that is no record). A store
+/// with no commit gives a count of 0. The journal must not be open.
+pub fn branch_listing(store: &Path) -> Vec<(String, u64)> {
+    let host = branch();
+    let commit = slicefs_cli::content::store_io_read_branch(store, &host).ok().and_then(|(_, c)| c);
+    let commits = commit.as_ref().map_or(0, |c| c.number);
+    let from = commit.and_then(|c| c.cover).map_or(0, |(_, lsn)| lsn);
+    let dir = storage_engine::DirHome::new(&store.join("local")).journal_path(&host).unwrap();
+    let mut records = 0;
+    if dir.is_dir() {
+        let read = storage_engine::read_records(&dir, from, &mut |_| {
+            records += 1;
+            Ok(())
+        });
+        // A process that has the journal open (a mount) cannot be read as
+        // records: its length stands for them (a mount that is open writes no
+        // note while it runs).
+        if read.is_err() {
+            records = std::fs::metadata(dir.join("journal")).map_or(0, |m| m.len());
+        }
+    }
+    vec![("commits".to_owned(), commits), ("records".to_owned(), records)]
 }
 
 /// The number of requests in the write log of the branch of `fs`, after the
@@ -273,14 +337,14 @@ pub fn small_pack_io(store: &Path) -> StoreIo {
     StoreIo::new(store, Arc::new(cs))
 }
 
-/// [`small_pack_io`] on the branch `BRANCH`, with its journal: for a test that
+/// [`small_pack_io`] on the branch of this host, with its journal: for a test that
 /// makes a write log with `create_wal`.
 pub fn small_pack_io_branch(store: &Path) -> (StoreIo, Arc<storage_engine::BranchLog>) {
     let opts = metadata::refs::options();
     let mut es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
     es.t.pack_bytes = 512 << 10;
     es.t.max_object = 128 << 10;
-    let (writer, log) = storage_engine::BranchLog::open(&es, BRANCH, &store.join("local")).unwrap();
+    let (writer, log) = storage_engine::BranchLog::open(&es, &branch(), &store.join("local")).unwrap();
     (StoreIo::new(store, Arc::new(chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap())), Arc::new(log))
 }
 
@@ -350,3 +414,125 @@ pub fn make_header_with(dir: &Path, hasher: &'static dyn chunk_store::ObjectHash
     slicefs_cli::header::create_text(dir, &engine, text).unwrap();
 }
 
+
+/// A front and a journal on the branch of this host, with the checks of a
+/// writer (the store header is read): what the commands of the binary open.
+pub fn branch_io(store: &Path) -> (StoreIo, Arc<storage_engine::BranchLog>) {
+    slicefs_cli::content::store_io_on_branch(store, &branch(), None, None).unwrap()
+}
+
+/// The journal of a branch that no process has open: the requests that no
+/// commit covers.
+#[derive(Debug)]
+pub struct Log {
+    pub pending: usize,
+}
+
+impl Log {
+    pub fn is_empty(&self) -> bool {
+        self.pending == 0
+    }
+
+    pub fn len(&self) -> usize {
+        self.pending
+    }
+}
+
+/// What the old scan of the segments gave: the head, the registry, and the
+/// log of the branch of this host (a store that no process has open).
+#[derive(Debug)]
+pub struct Scan {
+    pub head: Option<metadata::head::Head>,
+    pub registry: Registry,
+    pub log: Log,
+}
+
+impl Scan {
+    /// The GC roots of this state: every ref of the registry and the head.
+    pub fn gc_roots(&self, io: &mut impl metadata::store_io::NodeRead) -> Result<metadata::gc::GcRoots, metadata::registry::RegistryError> {
+        let mounted = self.head.as_ref().map(|h| (&h.commit, &h.root));
+        self.registry.gc_roots(mounted, io)
+    }
+}
+
+/// Reads the branch of this host: its head record, and the ref records and
+/// the requests of its journal that no commit covers.
+pub fn scan_store(store: &Path) -> Scan {
+    let state = slicefs_cli::branch_read::read(store).unwrap();
+    Scan { head: state.head, registry: state.registry, log: Log { pending: state.pending } }
+}
+
+/// `Refs` that finds no reference: a front with it writes a head record that
+/// the front of SliceFS refuses to put (a damaged registry, a ref on an object
+/// that is not a commit), as damage or an old build would.
+struct NoRefs;
+
+impl storage_engine::Refs for NoRefs {
+    fn refs(&self, _: u8, _: &[u8]) -> storage_engine::Result<Vec<(chunk_store::ObjectId, u8)>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Commits the head record `record` to the branch of this host with a front
+/// that checks nothing of it (see [`NoRefs`]). The store is closed after it.
+pub fn write_head(store: &Path, record: &metadata::head::HeadRecord) {
+    let opts = chunk_store::Options { refs: Some(Arc::new(NoRefs)), ..metadata::refs::options() };
+    let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
+    let (writer, log) = storage_engine::BranchLog::open(&es, &branch(), &store.join("local")).unwrap();
+    let cs = chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap();
+    let id = cs.put_kind(metadata::kinds::K_HEAD, &record.encode()).unwrap();
+    cs.commit_branch(&log, id, metadata::kinds::K_HEAD, &[], None).unwrap();
+    drop(log);
+    cs.close().unwrap();
+}
+
+/// The type byte of a `RefPut` record of the journal (`metadata::wal`).
+pub const REC_REF_PUT: u8 = 0x05;
+
+/// Appends a raw record to the journal of the branch of this host: `kind`, then
+/// `payload`. The journal is synced. The store is closed after it.
+pub fn append_record(store: &Path, kind: u8, payload: &[u8]) {
+    let (io, log) = branch_io(store);
+    log.append(&[&[kind][..], payload].concat()).unwrap();
+    log.sync().unwrap();
+    let cs = Arc::clone(io.store());
+    drop(log);
+    drop(io);
+    cs.close().unwrap();
+}
+
+/// A crash of the mount that owns `fs`: nothing is committed, flushed or
+/// destroyed by the test. The file system is dropped, which does what the
+/// operating system does to a process that dies: the memory is gone (the
+/// records that a write log held in RAM are lost, the files that were not
+/// flushed are lost), the lock of the journal and the lease of the branch are
+/// given back (the lease of a dead process would be taken over without a wait
+/// on the same host), and the journal file keeps what was written to it. The
+/// drop also syncs the objects of the front (`Writer::close`); that cannot
+/// lose a state that a real crash would keep, because an object that no commit
+/// names is never read. `std::mem::forget` is not used: it would keep the
+/// journal lock and the lease of this process, and the next open would be
+/// `BranchBusy`.
+pub fn crash(fs: SliceFsFilesystem) {
+    drop(fs);
+}
+
+/// The ref records (`RefPut` and `RefDel`) of the journal of the branch of this
+/// host that no commit covers (the journal is not open).
+pub fn journal_ref_records(store: &Path) -> usize {
+    let host = branch();
+    let from = slicefs_cli::content::store_io_read_branch(store, &host).ok().and_then(|(_, c)| c).and_then(|c| c.cover).map_or(0, |(_, lsn)| lsn);
+    let dir = storage_engine::DirHome::new(&store.join("local")).journal_path(&host).unwrap();
+    if !dir.is_dir() {
+        return 0;
+    }
+    let mut n = 0;
+    storage_engine::read_records(&dir, from, &mut |rec| {
+        if matches!(metadata::wal::decode_record(rec), Ok(metadata::wal::Record::RefPut(_) | metadata::wal::Record::RefDel(_))) {
+            n += 1;
+        }
+        Ok(())
+    })
+    .unwrap();
+    n
+}

@@ -730,7 +730,7 @@ fn test_crash_recovery_committed_data_survives() {
 
     {
         let (fs, _) = {
-            let (io, log) = StoreIo::open_on_branch(store_dir.path()).unwrap();
+            let (io, log) = common::open_on_host(store_dir.path());
             let io = Arc::new(Mutex::new(io));
             let wal = create_wal(WalConfig::PerOp, log).unwrap();
             let mut meta = DictMetadataStore::new(io.clone());
@@ -772,7 +772,7 @@ fn test_crash_recovery_fsynced_data_survives() {
     let store_dir = TempDir::new().unwrap();
 
     {
-        let (io, log) = StoreIo::open_on_branch(store_dir.path()).unwrap();
+        let (io, log) = common::open_on_host(store_dir.path());
         let io = Arc::new(Mutex::new(io));
         let wal = create_wal(WalConfig::PerOp, log).unwrap();
         let mut meta = DictMetadataStore::new(io.clone());

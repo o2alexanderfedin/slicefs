@@ -312,11 +312,10 @@ fn seed(argv: &[String]) -> Res<()> {
 
 // ── store helpers ────────────────────────────────────────────────────────────
 
-/// The last root of the segments of `store`.
+/// The root of the head of the branch of `store` (the branch of this host).
 pub(crate) fn segment_root(store: &Path) -> Res<ObjectKey> {
-    let (root, _) = metadata::segment::load_store_from_segments(&store.join("segments"))
-        .map_err(|e| Fail::Run(format!("segments: {e}")))?;
-    root.ok_or_else(|| Fail::Run("the store has no root".into()))
+    let state = slicefs_cli::branch_read::read(store).map_err(|e| Fail::Run(format!("the branch: {e}")))?;
+    state.head.map(|h| h.root).ok_or_else(|| Fail::Run("the store has no root".into()))
 }
 
 /// The fields of a root record that the bench reads.

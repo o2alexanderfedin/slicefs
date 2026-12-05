@@ -8,7 +8,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use common::{dump, dump_open, new_fs_with, reload_and_replay, reload_and_replay_with, segment_paths};
+use common::{dump, dump_open, new_fs_with, reload_and_replay, reload_and_replay_with};
 use metadata::wal::WalConfig;
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::handlers::{self as h, AttrResult, CreateResult, EmptyResult, EntryResult, OpenResult, WriteResult};
@@ -56,7 +56,7 @@ fn check(scenario: impl FnOnce(&SliceFsFilesystem)) {
         scenario(&fs);
         fs.meta().flush_wal().unwrap();
         let d = dump(&fs);
-        std::mem::forget(fs); // a crash: no commit, no destroy
+        common::crash(fs); // a crash: no commit, no destroy
         d
     };
     let replayed = dump(&reload_and_replay(dir.path()));
@@ -73,7 +73,7 @@ fn check_with(config: WalConfig, scenario: impl FnOnce(&SliceFsFilesystem)) -> (
         scenario(&fs);
         fs.meta().flush_wal().unwrap();
         let d = dump_open(&fs);
-        std::mem::forget(fs); // a crash: no commit, no destroy
+        common::crash(fs); // a crash: no commit, no destroy
         d
     };
     let fs = reload_and_replay(dir.path());
@@ -140,7 +140,7 @@ fn a_file_still_open_at_the_crash_keeps_its_fsynced_bytes() {
         let (a, fa) = create(&fs, 1, "open.bin");
         write(&fs, fa, 0, &want);
         fsync(&fs, a, fa);
-        std::mem::forget(fs); // crash with the handle open
+        common::crash(fs); // crash with the handle open
     }
     let fs = reload_and_replay(dir.path());
     let ino = fs.meta().lookup(1, "open.bin").unwrap();
@@ -171,7 +171,7 @@ fn a_commit_with_open_files_is_a_clean_cut() {
         b[200_000..200_100].fill(0xCD);
         fsync(&fs, a, fa);
         fsync(&fs, bi, fb);
-        std::mem::forget(fs);
+        common::crash(fs);
     }
     let fs = reload_and_replay(dir.path());
     let a = fs.meta().lookup(1, "stream.bin").unwrap();
@@ -197,7 +197,7 @@ fn a_commit_keeps_out_of_order_bytes_pending_and_the_handle_streaming() {
         assert!(fs.test_is_streaming(fh), "the cut must not push the handle into an overlay");
         assert_eq!(fs.test_read(ino, 0, want.len() as u32 + 1).unwrap(), want);
         fsync(&fs, ino, fh);
-        std::mem::forget(fs);
+        common::crash(fs);
     }
     let fs = reload_and_replay(dir.path());
     let ino = fs.meta().lookup(1, "ooo.bin").unwrap();
@@ -270,7 +270,7 @@ fn a_commit_keeps_the_times_of_a_buffered_file() {
             fs.commit_cut().unwrap();
         }
         fs.meta().flush_wal().unwrap();
-        std::mem::forget(fs); // a crash with the handle open
+        common::crash(fs); // a crash with the handle open
     }
     let fs = reload_and_replay(dir.path());
     let ino = fs.meta().lookup(1, "buf.bin").unwrap();
@@ -281,7 +281,7 @@ fn a_commit_keeps_the_times_of_a_buffered_file() {
     assert_eq!((m.ctime_sec, m.ctime_nsec), (1_700_000_100, 0), "ctime is the time of the chmod");
 }
 
-// A commit deletes the old log segments and logs the RAM-only bytes again.
+// A commit drops the journal records that it covers and logs the RAM-only bytes again.
 // Those records must be on disk before the commit returns: an fsync before
 // the commit made them durable, and no later fsync may come before a crash.
 // Only a log that buffers records (--wal flush-on-fsync) can lose them.
@@ -298,7 +298,7 @@ fn fsynced_buffered_bytes_survive_a_commit_and_a_crash() {
         assert!(!fs.test_is_streaming(fh));
         fsync(&fs, ino, fh);
         fs.commit_cut().unwrap();
-        std::mem::forget(fs); // a crash right after the commit, no sync
+        common::crash(fs); // a crash right after the commit, no sync
     }
     let fs = reload_and_replay(dir.path());
     let ino = fs.meta().lookup(1, "buf.bin").unwrap();
@@ -353,17 +353,9 @@ fn a_rename_with_no_sync_after_it_is_lost_with_a_buffered_log() {
     assert_eq!(fs.test_read(tmp, 0, want.len() as u32 + 1).unwrap(), want);
 }
 
-/// The log segment with the largest number (by number, not by name).
-fn newest_segment(store: &Path) -> PathBuf {
-    std::fs::read_dir(store.join("segments")).unwrap()
-        .filter_map(|e| {
-            let p = e.unwrap().path();
-            let n: u64 = p.file_name()?.to_str()?.strip_prefix("segment-")?.strip_suffix(".seg")?.parse().ok()?;
-            Some((n, p))
-        })
-        .max_by_key(|(n, _)| *n)
-        .unwrap()
-        .1
+/// The file of the journal of the branch of this host (the journal is closed).
+fn journal_file(store: &Path) -> PathBuf {
+    storage_engine::DirHome::new(&store.join("local")).journal_path(&common::branch()).unwrap().join("journal")
 }
 
 // #20: a power loss can leave the last record of the log half written. The
@@ -389,11 +381,11 @@ fn a_torn_last_record_does_not_stop_the_mount() {
         // The sacrificial last record: one mkdir logs one record.
         assert!(matches!(h::handle_mkdir(&fs, 1, "last", S_IFDIR | 0o755, 0o022, 501, 20), EntryResult::Ok(..)));
         fs.meta().flush_wal().unwrap();
-        std::mem::forget(fs); // a crash
+        common::crash(fs); // a crash
         before
     };
-    // Cut before the reload: reload_and_replay makes a new segment.
-    let seg = newest_segment(dir.path());
+    // Cut before the reload: the open of the journal drops a torn tail.
+    let seg = journal_file(dir.path());
     let f = std::fs::OpenOptions::new().write(true).open(&seg).unwrap();
     let len = f.metadata().unwrap().len();
     f.set_len(len - 3).unwrap();
@@ -411,7 +403,7 @@ fn a_torn_last_record_does_not_stop_the_mount() {
         fsync(&fs, a, fa);
         release(&fs, a, fa);
         assert_eq!(fs.test_read(a, 0, after.len() as u32 + 1).unwrap(), after);
-        std::mem::forget(fs); // a second crash
+        common::crash(fs); // a second crash
     }
     let fs = reload_and_replay(dir.path());
     let a = fs.meta().lookup(1, "after.bin").unwrap();
@@ -447,7 +439,7 @@ fn an_explicit_mtime_after_a_write_is_kept_at_close_and_replay() {
         let m = fs.meta().get_inode(ino).unwrap();
         assert_eq!((m.mtime_sec, m.mtime_nsec), (1_600_000_000, 7), "live mtime after close");
         fs.meta().flush_wal().unwrap();
-        std::mem::forget(fs);
+        common::crash(fs);
     }
     let fs = reload_and_replay(dir.path());
     let ino = fs.meta().lookup(1, "p.bin").unwrap();
@@ -554,7 +546,7 @@ fn a_commit_relogs_only_the_bytes_changed_since_the_last_rebase() {
         // A crash with the handle open: replay gives the same file.
         fs.meta().flush_wal().unwrap();
         let live = dump_open(&fs);
-        std::mem::forget(fs);
+        common::crash(fs);
         let fs = reload_and_replay(dir.path());
         assert_eq!(dump_open(&fs), live, "{} MiB file after replay", size >> 20);
         assert_eq!(fs.test_read(ino, 0, size as u32 + 1).unwrap(), model, "replayed content");
@@ -696,7 +688,7 @@ fn an_overlay_with_more_than_64_mib_of_relog_replays() {
         fs.commit_cut().unwrap();
         assert!(fs.test_last_relog_bytes() > 64 << 20, "relog {}", fs.test_last_relog_bytes());
         fs.meta().flush_wal().unwrap();
-        std::mem::forget(fs); // a crash with the handle open
+        common::crash(fs); // a crash with the handle open
         ino
     };
     // The same high limit in replay: no rebase while the 65 pieces come in
@@ -757,7 +749,7 @@ fn rebase_steps_with_commits_between_them_replay_after_a_crash() {
             assert!(fs.test_read(ino, 0, model.len() as u32).unwrap() == model, "live content");
             fs.meta().flush_wal().unwrap();
             let d = dump_open(&fs);
-            std::mem::forget(fs); // a crash with the handle open
+            common::crash(fs); // a crash with the handle open
             (ino, d)
         };
         let fs = reload_and_replay_with(dir.path(), |fs| fs.test_set_dirty_limit(replay_limit));
@@ -816,7 +808,7 @@ fn cross_file_budget_steps_with_commits_replay_after_a_crash() {
             }
             fs.meta().flush_wal().unwrap();
             let d = dump_open(&fs);
-            std::mem::forget(fs); // a crash with both handles open
+            common::crash(fs); // a crash with both handles open
             (inos, d)
         };
         let fs = reload_and_replay_with(dir.path(), |fs| fs.test_set_dirty_budget(replay_budget));
@@ -848,14 +840,9 @@ enum Window {
     BeforePreRootSync,
     /// The nodes and the content are synced, the root is not logged.
     AfterSyncs,
-    /// The root segment is durable, the old segments are not deleted yet.
+    /// The head is committed to the branch; the journal still holds the
+    /// records that the commit covers (the journal drops them after the commit).
     AfterRoot,
-    /// A power loss while the root segment is written (before its sync): the
-    /// old segments are all there, and the root segment lost its last 3
-    /// bytes, has only its header, or is empty.
-    RootTorn,
-    RootHeaderOnly,
-    RootEmpty,
     /// The commit is done.
     Done,
 }
@@ -898,7 +885,7 @@ fn cutmap_requests(fs: &SliceFsFilesystem, tag: &str, seed: u64) -> CutMap {
 /// pending bytes, a directory of new files), a commit cut, requests after
 /// the cut (in the next generation, some fsynced), then the commit stopped
 /// at `w`, then one more write on each open handle.
-fn cut_window_scenario(fs: &SliceFsFilesystem, store: &Path, w: Window) {
+fn cut_window_scenario(fs: &SliceFsFilesystem, w: Window) {
     use metadata::store::CommitFault;
     // Flush the manifest tree at each manifest change, so the hot-path flush
     // runs before the cut, after it, and after a commit that failed.
@@ -1018,7 +1005,10 @@ fn cut_window_scenario(fs: &SliceFsFilesystem, store: &Path, w: Window) {
     }
     let _t = at(t0 + 60);
     match w {
-        Window::AfterCut => std::mem::forget(cut),
+        // The crash after the cut: the journal has the records up to the cut and
+        // the head is the old one. The prepared commit is dropped (a leak would
+        // keep the journal lock of this process, and the next open would be busy).
+        Window::AfterCut => drop(cut),
         Window::AfterApply => {
             fs.meta().test_fail_next_commit_at(CommitFault::AfterApply);
             assert!(fs.commit_cut_finish(cut).is_err());
@@ -1039,28 +1029,8 @@ fn cut_window_scenario(fs: &SliceFsFilesystem, store: &Path, w: Window) {
             fs.meta().test_fail_next_commit_at(CommitFault::BeforeRoot);
             assert!(fs.commit_cut_finish(cut).is_err());
         }
-        Window::AfterRoot | Window::RootTorn | Window::RootHeaderOnly | Window::RootEmpty => {
-            // The old segments are final at the cut: keep a copy, and put back
-            // the ones the commit deletes, as a crash before the delete leaves them.
-            let saved: Vec<(PathBuf, Vec<u8>)> = segment_paths(store).into_iter()
-                .map(|p| { let b = std::fs::read(&p).unwrap(); (p, b) }).collect();
+        Window::AfterRoot => {
             fs.commit_cut_finish(cut).unwrap();
-            let root_seg = segment_paths(store).into_iter()
-                .find(|p| !saved.iter().any(|(q, _)| q == p))
-                .expect("the commit wrote a root segment");
-            for (p, b) in saved {
-                if !p.exists() {
-                    std::fs::write(&p, b).unwrap();
-                }
-            }
-            let f = std::fs::OpenOptions::new().write(true).open(&root_seg).unwrap();
-            let len = f.metadata().unwrap().len();
-            match w {
-                Window::RootTorn => f.set_len(len - 3).unwrap(),
-                Window::RootHeaderOnly => f.set_len(16).unwrap(),
-                Window::RootEmpty => f.set_len(0).unwrap(),
-                _ => {}
-            }
         }
         Window::Done => {
             let root = fs.commit_cut_finish(cut).unwrap();
@@ -1115,8 +1085,7 @@ fn a_crash_between_the_cut_and_the_root_replays() {
     // Periodic with a 1 s timer: its syncs run beside the cut and the root install.
     for config in [WalConfig::PerOp, WalConfig::FlushOnFsync, WalConfig::Periodic { interval_secs: 1 }] {
         for w in [Window::AfterCut, Window::AfterApply, Window::AfterNodes, Window::AfterInstall,
-                  Window::BeforePreRootSync, Window::AfterSyncs, Window::AfterRoot,
-                  Window::RootTorn, Window::RootHeaderOnly, Window::RootEmpty, Window::Done] {
+                  Window::BeforePreRootSync, Window::AfterSyncs, Window::AfterRoot, Window::Done] {
             // One thread per run, and the crashed mount on a thread of its
             // own: a window that forgets the cut keeps its lock (a crash
             // does), and so its entry in the thread's lock-order stack, which
@@ -1127,10 +1096,10 @@ fn a_crash_between_the_cut_and_the_root_replays() {
                 let live = std::thread::scope(|s| {
                     s.spawn(|| {
                         let fs = new_fs_with(dir.path(), config.clone());
-                        cut_window_scenario(&fs, dir.path(), w);
+                        cut_window_scenario(&fs, w);
                         fs.meta().flush_wal().unwrap();
                         let d = dump_open(&fs);
-                        std::mem::forget(fs); // a crash with the handles open
+                        common::crash(fs); // a crash with the handles open
                         d
                     })
                     .join()
@@ -1145,83 +1114,19 @@ fn a_crash_between_the_cut_and_the_root_replays() {
     }
 }
 
-// #108: a power loss after a cut can keep the new segment while the tail of
-// the segment before it is lost (the cut does not sync it). The log after
-// the cut is then not replayed: replay must not apply it on top of a gap.
-#[test]
-fn a_torn_segment_before_a_cut_ends_the_log_there() {
-    let dir = TempDir::new().unwrap();
-    let kept = data(60, 50_000);
-    {
-        let fs = new_fs(dir.path());
-        let (k, fk) = create(&fs, 1, "kept.bin");
-        write(&fs, fk, 0, &kept);
-        fsync(&fs, k, fk);
-        release(&fs, k, fk);
-        // The sacrificial last record before the cut.
-        assert!(matches!(h::handle_mkdir(&fs, 1, "last", S_IFDIR | 0o755, 0o022, 501, 20), EntryResult::Ok(..)));
-        let cut = fs.commit_cut_begin().unwrap();
-        let (l, fl) = create(&fs, 1, "late.bin");
-        write(&fs, fl, 0, b"late");
-        release(&fs, l, fl);
-        std::mem::forget(cut);
-        // The new segment is on disk; the one before it loses its last record.
-        let segs = segment_paths(dir.path());
-        let old = &segs[segs.len() - 2];
-        let f = std::fs::OpenOptions::new().write(true).open(old).unwrap();
-        f.set_len(f.metadata().unwrap().len() - 3).unwrap();
-        std::mem::forget(fs);
-    }
-    let fs = reload_and_replay(dir.path());
-    let k = fs.meta().lookup(1, "kept.bin").unwrap();
-    assert_eq!(fs.test_read(k, 0, kept.len() as u32 + 1).unwrap(), kept);
-    assert!(fs.meta().lookup(1, "last").is_err(), "the torn record is not applied");
-    assert!(fs.meta().lookup(1, "late.bin").is_err(), "the log after the gap is not applied");
-}
-
-// #108: the break of the test above ends the log only up to the next mount.
-// When that replay applies nothing, the mount makes no commit, and its log
-// goes into a new segment (no Cut record). Its fsynced requests replay after
-// a second crash.
-#[test]
-fn the_log_of_a_mount_after_a_torn_cut_replays() {
-    let dir = TempDir::new().unwrap();
-    {
-        let fs = new_fs(dir.path());
-        // The only record before the cut: torn below.
-        assert!(matches!(h::handle_mkdir(&fs, 1, "last", S_IFDIR | 0o755, 0o022, 501, 20), EntryResult::Ok(..)));
-        let cut = fs.commit_cut_begin().unwrap();
-        let (l, fl) = create(&fs, 1, "late.bin");
-        release(&fs, l, fl);
-        std::mem::forget(cut);
-        let segs = segment_paths(dir.path());
-        let old = &segs[segs.len() - 2];
-        let f = std::fs::OpenOptions::new().write(true).open(old).unwrap();
-        f.set_len(f.metadata().unwrap().len() - 3).unwrap();
-        std::mem::forget(fs);
-    }
-    let after = data(61, 20_000);
-    {
-        let fs = reload_and_replay(dir.path()); // applies nothing: no commit
-        assert!(fs.meta().lookup(1, "late.bin").is_err());
-        let (a, fa) = create(&fs, 1, "after.bin");
-        write(&fs, fa, 0, &after);
-        fsync(&fs, a, fa);
-        release(&fs, a, fa);
-        fs.meta().flush_wal().unwrap();
-        std::mem::forget(fs); // a second crash
-    }
-    let fs = reload_and_replay(dir.path());
-    let a = fs.meta().lookup(1, "after.bin").expect("the mount's log replays");
-    assert_eq!(fs.test_read(a, 0, after.len() as u32 + 1).unwrap(), after);
-    assert!(fs.meta().lookup(1, "late.bin").is_err());
-}
-
 /// The ops of the write log of `store` so far (the log is synced first).
-fn logged_ops(fs: &SliceFsFilesystem, store: &Path) -> Vec<oplog::Op> {
+fn logged_ops(fs: &SliceFsFilesystem) -> Vec<oplog::Op> {
     fs.meta().flush_wal().unwrap();
-    let (_, _, log) = metadata::segment::scan_store_with_log(&store.join("segments")).unwrap();
-    log.records().map(|r| oplog::Record::decode(r.as_ref().unwrap()).unwrap().op).collect()
+    let log = fs.meta().branch_log().expect("a journal");
+    let mut ops = Vec::new();
+    metadata::wal::replay(&log, &mut |r| {
+        if let metadata::wal::Record::Op(bytes) = r {
+            ops.push(oplog::Record::decode(bytes).unwrap().op);
+        }
+        Ok(())
+    })
+    .unwrap();
+    ops
 }
 
 fn writes(ops: &[oplog::Op]) -> usize {
@@ -1267,12 +1172,12 @@ fn a_failed_write_appends_no_record() {
     let fs = new_fs(dir.path());
     let (_, fh) = create(&fs, 1, "f");
     write(&fs, fh, 0, b"hello");
-    let before = writes(&logged_ops(&fs, dir.path()));
+    let before = writes(&logged_ops(&fs));
     assert_eq!(before, 1);
     let max = slicefs_cli::filesystem::MAX_FILE_SIZE;
     assert!(matches!(h::handle_write(&fs, fh, max - 2, b"xyz"), WriteResult::Error(e) if e == libc::EFBIG));
     assert!(matches!(h::handle_write(&fs, 9999, 0, b"xyz"), WriteResult::Error(e) if e == libc::EBADF));
-    assert_eq!(writes(&logged_ops(&fs, dir.path())), before, "no record for a failed write");
+    assert_eq!(writes(&logged_ops(&fs)), before, "no record for a failed write");
 }
 
 fn releases(ops: &[oplog::Op]) -> usize {
@@ -1288,7 +1193,7 @@ fn check_in(scenario: impl FnOnce(&SliceFsFilesystem, &Path)) {
         scenario(&fs, dir.path());
         fs.meta().flush_wal().unwrap();
         let d = dump(&fs);
-        std::mem::forget(fs); // a crash: no commit, no destroy
+        common::crash(fs); // a crash: no commit, no destroy
         d
     };
     assert_eq!(dump(&reload_and_replay(dir.path())), live);
@@ -1298,16 +1203,16 @@ fn check_in(scenario: impl FnOnce(&SliceFsFilesystem, &Path)) {
 /// finalizes, so only it logs a `Release`; replay gives the live file.
 #[test]
 fn two_write_handles_release_replays() {
-    check_in(|fs, store| {
+    check_in(|fs, _store| {
         let (ino, a) = create(fs, 1, "f");
         let b = open_rw(fs, ino);
         write(fs, a, 0, &data(1, 70_000));
         write(fs, b, 4096, &data(2, 9000));
         release(fs, ino, a);
-        assert_eq!(releases(&logged_ops(fs, store)), 0, "A was not the last write handle");
+        assert_eq!(releases(&logged_ops(fs)), 0, "A was not the last write handle");
         write(fs, b, 100_000, &data(3, 5000));
         release(fs, ino, b);
-        assert_eq!(releases(&logged_ops(fs, store)), 1, "B's release finalized");
+        assert_eq!(releases(&logged_ops(fs)), 1, "B's release finalized");
     });
 }
 
@@ -1316,14 +1221,14 @@ fn two_write_handles_release_replays() {
 /// live file.
 #[test]
 fn an_o_trunc_open_beside_a_write_handle_replays() {
-    check_in(|fs, store| {
+    check_in(|fs, _store| {
         let (ino, a) = create(fs, 1, "f");
         write(fs, a, 0, &data(4, 50_000));
         let b = match h::handle_open(fs, ino, libc::O_RDWR | libc::O_TRUNC) {
             OpenResult::Ok(fh, true) => fh,
             _ => panic!("open with O_TRUNC"),
         };
-        assert!(logged_ops(fs, store).iter().any(|op| matches!(op, oplog::Op::Truncate { .. })));
+        assert!(logged_ops(fs).iter().any(|op| matches!(op, oplog::Op::Truncate { .. })));
         write(fs, b, 0, &data(5, 3000));
         write(fs, a, 2000, &data(6, 2000));
         release(fs, ino, a);
@@ -1371,7 +1276,7 @@ fn an_xattr_change_of_an_open_orphan_replays() {
         assert!(matches!(h::handle_unlink(&fs, 1, "f"), EmptyResult::Ok));
         assert!(matches!(h::handle_setxattr(&fs, ino, "user.k", b"v"), EmptyResult::Ok));
         assert!(matches!(h::handle_removexattr(&fs, ino, "user.k"), EmptyResult::Ok));
-        std::mem::forget(fs); // crash with the handle open
+        common::crash(fs); // crash with the handle open
     }
     let fs = reload_and_replay(dir.path());
     assert!(fs.meta().lookup(1, "f").is_err());
@@ -1464,7 +1369,7 @@ fn a_failed_namespace_op_appends_no_record() {
     let d = match h::handle_mkdir(&fs, 1, "d", S_IFDIR | 0o755, 0o022, 501, 20) { EntryResult::Ok(i, _) => i, _ => panic!() };
     let (a, fa) = create(&fs, d, "a");
     release(&fs, a, fa);
-    let before = logged_ops(&fs, dir.path()).len();
+    let before = logged_ops(&fs).len();
     assert!(matches!(h::handle_mkdir(&fs, 1, "d", S_IFDIR | 0o755, 0o022, 501, 20), EntryResult::Error(_)));
     assert!(matches!(h::handle_create(&fs, d, "a", S_IFREG | 0o644, 0o022, 501, 20, libc::O_RDWR), CreateResult::Error(_)));
     assert!(matches!(h::handle_symlink(&fs, 1, "d", "x", 501, 20), EntryResult::Error(_)));
@@ -1477,7 +1382,7 @@ fn a_failed_namespace_op_appends_no_record() {
     assert!(matches!(h::handle_setattr(&fs, a, None, None, None, Some(slicefs_cli::filesystem::MAX_FILE_SIZE + 1), None, None, None), AttrResult::Error(_)));
     assert!(matches!(h::handle_setxattr(&fs, 9999, "user.k", b"v"), EmptyResult::Error(_)));
     assert!(matches!(h::handle_removexattr(&fs, a, "user.none"), EmptyResult::Error(_)));
-    assert_eq!(logged_ops(&fs, dir.path()).len(), before, "no record for a failed request");
+    assert_eq!(logged_ops(&fs).len(), before, "no record for a failed request");
 }
 
 /// A setattr of an orphan replays (19-09 note). The orphan was unlinked
@@ -1495,7 +1400,7 @@ fn a_setattr_of_an_open_orphan_replays() {
         assert!(matches!(h::handle_open(&fs, ino, libc::O_RDONLY), OpenResult::Ok(..)));
         assert!(matches!(h::handle_unlink(&fs, 1, "f"), EmptyResult::Ok));
         assert!(matches!(h::handle_setattr(&fs, ino, Some(0o600), None, None, None, None, None, None), AttrResult::Ok(_)));
-        std::mem::forget(fs); // crash with the handle open
+        common::crash(fs); // crash with the handle open
     }
     let fs = reload_and_replay(dir.path());
     assert!(fs.meta().lookup(1, "f").is_err());
@@ -1594,7 +1499,7 @@ fn a_create_in_a_new_directory_waits_for_its_mkdir_record() {
             fs.meta().flush_wal().unwrap();
             (dump(fs), early.is_err())
         });
-        std::mem::forget(fs); // a crash: no commit, no destroy
+        common::crash(fs); // a crash: no commit, no destroy
         live
     };
     let (live, waited) = live;
@@ -1648,7 +1553,7 @@ fn a_size_change_of_a_new_file_comes_after_its_create_record() {
             fs.meta().flush_wal().unwrap();
             dump(fs)
         });
-        std::mem::forget(fs); // a crash: no commit, no destroy
+        common::crash(fs); // a crash: no commit, no destroy
         live
     };
     assert!(live.values().any(|v| v.contains("size=4096")), "the live size: {live:?}");

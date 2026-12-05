@@ -36,21 +36,18 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
 }
 
 /// The scan of `store`.
-fn scan(store: &Path) -> metadata::segment::StoreState {
-    metadata::segment::scan_store(&store.join("segments")).unwrap()
+fn scan(store: &Path) -> common::Scan {
+    common::scan_store(store)
 }
 
 /// The head of the committed state of `store`.
-fn head(store: &Path) -> metadata::segment::Head {
+fn head(store: &Path) -> metadata::head::Head {
     scan(store).head.expect("a committed head")
 }
 
-/// The names and sizes of the segment files of `store`.
+/// The count of commits and of uncovered journal records of the branch of `store`.
 fn segment_listing(store: &Path) -> Vec<(String, u64)> {
-    common::segment_paths(store)
-        .into_iter()
-        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
-        .collect()
+    common::branch_listing(store)
 }
 
 /// `slicefs <args>`.
@@ -367,10 +364,11 @@ fn a_detached_head_with_a_log_is_replayed_then_kept() {
     // A crash on the detached head, made with the library: a mount cannot open
     // a head that no ref names. Flush the write log, then drop with no commit.
     {
-        let io = Arc::new(Mutex::new(content::store_io(&store).unwrap()));
-        let mut meta = common::load_attached(&store, io.clone());
+        let (io, log) = common::branch_io(&store);
+        let io = Arc::new(Mutex::new(io));
+        let mut meta = common::load_attached_with(&store, io.clone(), &log);
         assert_eq!(meta.owner(), RefId::NIL);
-        meta.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, &store, next_segment(&store)).unwrap());
+        meta.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, log).unwrap());
         let fs = SliceFsFilesystem::new(meta, io, Some(store.clone()));
         write_file(&fs, "pending.txt", b"written on the detached head");
         fs.meta().flush_wal().unwrap();
@@ -428,33 +426,6 @@ fn crash_after_the_recovery_commit() {
     assert_eq!(file_in(&store, &target_of(&store, &dev), "w.txt").as_deref(), Some(&b"written on dev"[..]));
     assert_eq!(file_in(&store, &main_target, "w.txt"), None);
     assert_eq!(file_in(&store, &target_of(&store, &main), "w.txt"), None);
-}
-
-/// A crash while the switch record is written leaves a temp file that no
-/// loader reads. The scan gives the old head; the next start removes the file
-/// and switches.
-#[test]
-fn a_torn_switch_leaves_the_old_head() {
-    let (_dir, store, main) = seeded();
-    let dev = clone_branch(&store, "dev");
-    // One temp file has the name that the next switch uses (it is replaced),
-    // one has another name (only the removal of stale files deletes it).
-    let suffix = metadata::segment::switch::SWITCH_TMP_SUFFIX;
-    let tmp = store.join("segments").join(format!("segment-{:06}{suffix}", next_segment(&store)));
-    let tmp_far = store.join("segments").join(format!("segment-{:06}{suffix}", next_segment(&store) + 3));
-    for t in [&tmp, &tmp_far] {
-        std::fs::write(t, b"junk bytes of a switch that did not end").unwrap();
-    }
-
-    let state = scan(&store);
-    assert_eq!(state.head.as_ref().unwrap().owner, main, "the scan gives the old head");
-    assert!(state.log.is_empty());
-
-    let started = start_on(&store, Some("dev"));
-    assert!(!tmp.exists() && !tmp_far.exists(), "the start removed the stale temp files");
-    assert_eq!(started.fs.meta().owner(), dev);
-    assert_eq!(scan(&store).head.unwrap().owner, dev);
-    unmount(started);
 }
 
 /// A crash right after the switch, before any request: the store has owner
@@ -860,19 +831,6 @@ fn a_refused_start_makes_no_rescue_ref() {
 
 // ── `--root` with a temp ref or an ambiguous name (34-02 task 3) ─────────────
 
-/// The number of the next segment of `store`.
-fn next_segment(store: &Path) -> u64 {
-    std::fs::read_dir(store.join("segments"))
-        .unwrap()
-        .filter_map(|e| {
-            let n = e.ok()?.file_name().to_string_lossy().to_string();
-            n.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok()
-        })
-        .max()
-        .unwrap_or(0)
-        + 1
-}
-
 /// Plant a temp ref `name` at the head commit of `store` (parent the head
 /// commit, an end time 24 h away), the way a mount does: through the library,
 /// then commit and close, so that the next `start` finds a clean store.
@@ -887,9 +845,10 @@ fn plant_temp(store: &Path, name: &str) -> RefId {
         props: [("name".to_owned(), name.to_owned()), ("expires".to_owned(), (now_secs() + 86_400).to_string())].into_iter().collect(),
     };
     let id = entry.id;
-    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
-    let mut meta = common::load_attached(store, io.clone());
-    meta.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, store, next_segment(store)).unwrap());
+    let (io, log) = common::branch_io(store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(store, io.clone(), &log);
+    meta.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, log).unwrap());
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
     fs.meta().put_ref(entry).unwrap();
     fs.meta().commit().unwrap();

@@ -11,7 +11,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
-use metadata::segment::load_store_from_segments;
+use common::load_store_from_segments;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
@@ -26,10 +26,8 @@ const S_IFREG: u32 = 0o100_000;
 /// Helper: create a seeded store with one committed file and WAL shut down.
 fn make_seeded_store(store_dir: &TempDir) {
     slicefs_cli::header::create(store_dir.path()).unwrap();
-    let segs_dir = store_dir.path().join("segments");
-    std::fs::create_dir_all(&segs_dir).unwrap();
 
-    let (io, log) = StoreIo::open_on_branch(store_dir.path()).unwrap();
+    let (io, log) = common::open_on_host(store_dir.path());
     let io = Arc::new(Mutex::new(io));
     let wal = create_wal(WalConfig::PerOp, log).unwrap();
     let mut meta = DictMetadataStore::new(io);
@@ -47,10 +45,8 @@ fn make_seeded_store(store_dir: &TempDir) {
 /// Helper: create a store with a dead entry (created then unlinked before commit).
 fn make_store_with_dead_entries(store_dir: &TempDir) {
     slicefs_cli::header::create(store_dir.path()).unwrap();
-    let segs_dir = store_dir.path().join("segments");
-    std::fs::create_dir_all(&segs_dir).unwrap();
 
-    let (io, log) = StoreIo::open_on_branch(store_dir.path()).unwrap();
+    let (io, log) = common::open_on_host(store_dir.path());
     let io = Arc::new(Mutex::new(io));
     let wal = create_wal(WalConfig::PerOp, log).unwrap();
     let mut meta = DictMetadataStore::new(io);
@@ -191,9 +187,10 @@ fn store_with_garbage() -> TempDir {
     std::fs::write(src.join("gone.bin"), bytes).unwrap();
     let store = dir.path().join("store");
     slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
-    let io = Arc::new(Mutex::new(slicefs_cli::content::store_io(&store).unwrap()));
-    let mut meta = common::load_attached(&store, io.clone());
-    meta.set_wal(create_wal(WalConfig::PerOp, &store, 100).unwrap());
+    let (io, log) = common::branch_io(&store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(&store, io.clone(), &log);
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     let fs = slicefs_cli::filesystem::SliceFsFilesystem::new(meta, io, Some(store.clone()));
     fs.simulate_unlink(1, "gone.bin").unwrap();
     fs.meta().commit().unwrap();

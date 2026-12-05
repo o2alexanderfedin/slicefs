@@ -20,13 +20,13 @@ use crate::mount::{read_branch_state, BranchState};
 /// A branch with no commit, and a store with no header, have no head and an
 /// empty registry. A journal that a process has open (a mount, or a command
 /// that writes) cannot be read: the state is then the last commit.
-pub(crate) fn read(store: &Path) -> Result<BranchState, Box<dyn Error>> {
+pub fn read(store: &Path) -> Result<BranchState, Box<dyn Error>> {
     let branch = crate::host::selected_branch()?;
     read_branch(store, &branch)
 }
 
 /// [`read`] of the branch `branch`.
-pub(crate) fn read_branch(store: &Path, branch: &str) -> Result<BranchState, Box<dyn Error>> {
+pub fn read_branch(store: &Path, branch: &str) -> Result<BranchState, Box<dyn Error>> {
     // A store with no header has no branch, and a read makes nothing (the
     // engine makes its directories when it is opened).
     if crate::header::read(store)?.is_none() {
@@ -70,7 +70,7 @@ impl BranchState {
     /// The GC roots of this state: every ref of the registry and the head
     /// (see `Registry::gc_roots`). A state with no head gives the roots of the
     /// registry alone.
-    pub(crate) fn gc_roots(&self, io: &mut impl metadata::store_io::NodeRead) -> Result<metadata::gc::GcRoots, metadata::registry::RegistryError> {
+    pub fn gc_roots(&self, io: &mut impl metadata::store_io::NodeRead) -> Result<metadata::gc::GcRoots, metadata::registry::RegistryError> {
         let mounted = self.head.as_ref().map(|h| (&h.commit, &h.root));
         self.registry.gc_roots(mounted, io)
     }
@@ -78,7 +78,7 @@ impl BranchState {
     /// [`gc_roots`](Self::gc_roots) for scrub (see `Registry::gc_roots_lenient`):
     /// a ref whose target cannot be read as a commit goes to `unreadable`, and
     /// the other roots are still given.
-    pub(crate) fn gc_roots_lenient(
+    pub fn gc_roots_lenient(
         &self,
         io: &mut impl metadata::store_io::NodeRead,
         unreadable: impl FnMut(&RefEntry, metadata::commit::CommitError),

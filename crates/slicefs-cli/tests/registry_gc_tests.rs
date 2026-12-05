@@ -10,10 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use metadata::registry::{RefEntry, RefId, RefKind, Registry};
-use metadata::segment::{scan_store, RootState, SegmentEntry, SegmentWriter};
+use common::scan_store;
+use metadata::head::HeadRecord;
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::filesystem::SliceFsFilesystem;
-use slicefs_cli::{content, gc, mount, scrub, seed, stats};
+use slicefs_cli::{gc, mount, scrub, seed, stats};
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
@@ -23,24 +24,13 @@ fn data(seed: u64, n: usize) -> Vec<u8> {
     (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
 }
 
-fn next_segment(store: &Path) -> u64 {
-    std::fs::read_dir(store.join("segments"))
-        .unwrap()
-        .filter_map(|e| {
-            let n = e.ok()?.file_name().to_string_lossy().to_string();
-            n.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok()
-        })
-        .max()
-        .unwrap_or(0)
-        + 1
-}
-
 /// Open the store as a mount does (attached to its default branch), with a
 /// write log per operation.
 fn open_fs(store: &Path) -> SliceFsFilesystem {
-    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
-    let mut meta = common::load_attached(store, io.clone());
-    meta.set_wal(create_wal(WalConfig::PerOp, store, next_segment(store)).unwrap());
+    let (io, log) = common::branch_io(store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(store, io.clone(), &log);
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()))
 }
 
@@ -149,7 +139,7 @@ fn listing(dir: &Path) -> BTreeMap<String, u64> {
 fn a_bad_registry_refuses_every_reader() {
     let (fx, fs) = build();
     close_fs(fs);
-    // A last segment with a CRC-valid RefPut whose kind byte is 9.
+    // A last journal record: a RefPut whose kind byte is 9.
     let entry = RefEntry {
         id: ref_id(9),
         kind: RefKind::Tag,
@@ -160,18 +150,14 @@ fn a_bad_registry_refuses_every_reader() {
     };
     let mut bytes = entry.encode();
     bytes[16] = 9; // the kind byte follows the 16-byte id
-    let id = next_segment(&fx.store);
-    let mut w = SegmentWriter::new(&fx.store.join("segments").join(format!("segment-{id:06}.seg")), id).unwrap();
-    w.write_entry(&SegmentEntry::RefPut(bytes)).unwrap();
-    w.close().unwrap();
+    common::append_record(&fx.store, common::REC_REF_PUT, &bytes);
 
-    let (packs, segs) = (listing(&fx.store.join("pack")), listing(&fx.store.join("segments")));
+    let packs = listing(&fx.store.join("pack"));
     assert!(mount::load_store(&fx.store, WalConfig::PerOp, None).is_err(), "mount");
     assert!(gc::gc_report(&fx.store).is_err(), "gc");
     assert!(scrub::scrub(&fx.store, false).is_err(), "scrub");
     assert!(stats::store_stats(&fx.store).is_err(), "stats");
     assert_eq!(listing(&fx.store.join("pack")), packs, "pack/ is unchanged");
-    assert_eq!(listing(&fx.store.join("segments")), segs, "segments/ is unchanged");
 }
 
 #[test]
@@ -188,18 +174,14 @@ fn scrub_reports_a_ref_whose_commit_is_gone() {
         parent: None,
         props: BTreeMap::new(),
     };
-    let segs = fx.store.join("segments");
-    let state = scan_store(&segs).unwrap();
+    let state = scan_store(&fx.store);
     let head = state.head.unwrap();
     let mut registry = state.registry;
     registry.apply_put(ghost);
     // And a ref on an object that is there but is not a commit (a tree root).
     registry.apply_put(RefEntry { id: ref_id(9), target: head.root, ..registry.get(&ref_id(8)).unwrap().clone() });
-    let root = RootState { owner: head.owner, commit: head.commit, root: head.root, registry: registry.encode_checkpoint() };
-    let id = next_segment(&fx.store);
-    let mut w = SegmentWriter::new(&segs.join(format!("segment-{id:06}.seg")), id).unwrap();
-    w.write_entry(&SegmentEntry::RootUpdate(root)).unwrap();
-    w.close().unwrap();
+    let record = HeadRecord { owner: head.owner, commit: Some(head.commit), root: head.root, checkpoint: registry.encode_checkpoint() };
+    common::write_head(&fx.store, &record);
     // Scrub reports both refs and still checks the other roots (review WR-07).
     let report = scrub::scrub(&fx.store, false).expect("scrub runs and reports the damage");
     assert!(!report.is_clean());
@@ -214,19 +196,15 @@ fn scrub_reports_a_ref_whose_commit_is_gone() {
 
 /// The head check of a mount (CMT-03): a last root record whose commit holds
 /// another tree, or whose owner ref names another commit, is refused.
-fn refuse_head(change: impl FnOnce(&mut RootState, &Fixture), want: &[&str]) {
+fn refuse_head(change: impl FnOnce(&mut HeadRecord, &Fixture), want: &[&str]) {
     let (fx, fs) = build();
     close_fs(fs);
-    let segs = fx.store.join("segments");
-    let state = scan_store(&segs).unwrap();
+    let state = scan_store(&fx.store);
     let head = state.head.unwrap();
-    let mut root =
-        RootState { owner: head.owner, commit: head.commit, root: head.root, registry: state.registry.encode_checkpoint() };
-    change(&mut root, &fx);
-    let id = next_segment(&fx.store);
-    let mut w = SegmentWriter::new(&segs.join(format!("segment-{id:06}.seg")), id).unwrap();
-    w.write_entry(&SegmentEntry::RootUpdate(root)).unwrap();
-    w.close().unwrap();
+    let mut record =
+        HeadRecord { owner: head.owner, commit: Some(head.commit), root: head.root, checkpoint: state.registry.encode_checkpoint() };
+    change(&mut record, &fx);
+    common::write_head(&fx.store, &record);
 
     let err = match mount::load_store(&fx.store, WalConfig::PerOp, None) {
         Ok(_) => panic!("the head check must refuse this store"),
@@ -242,8 +220,8 @@ fn mount_refuses_a_head_commit_with_another_tree() {
     refuse_head(
         |root, fx| {
             // The head root stays; the commit becomes the Tag's, whose tree differs.
-            let reg = Registry::decode_checkpoint(&root.registry).unwrap();
-            root.commit = reg.get(&fx.tag).unwrap().target;
+            let reg = Registry::decode_checkpoint(&root.checkpoint).unwrap();
+            root.commit = Some(reg.get(&fx.tag).unwrap().target);
         },
         &["head commit", "holds tree", "names tree"],
     );
@@ -253,10 +231,10 @@ fn mount_refuses_a_head_commit_with_another_tree() {
 fn mount_refuses_an_owner_ref_that_names_another_commit() {
     refuse_head(
         |root, fx| {
-            let mut reg = Registry::decode_checkpoint(&root.registry).unwrap();
+            let mut reg = Registry::decode_checkpoint(&root.checkpoint).unwrap();
             let owner = reg.get(&root.owner).unwrap().clone();
             reg.apply_put(RefEntry { target: fx.temp_commit, ..owner });
-            root.registry = reg.encode_checkpoint();
+            root.checkpoint = reg.encode_checkpoint();
         },
         &["owner ref", "names commit"],
     );

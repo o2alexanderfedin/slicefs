@@ -237,7 +237,6 @@ fn a_format_8_store_is_refused() {
         let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with(drop_prefix)).collect();
         let other = TempDir::new().unwrap();
         common::make_header(other.path(), &(kept.join("\n") + "\n"));
-        std::fs::create_dir_all(other.path().join("segments")).unwrap();
         let results = [("mount", mount(other.path(), &StartArgs::default())), ("stats", stats::run_stats(other.path(), false).map_err(|e| e.to_string()))];
         assert_refused(&results, &["FORMAT line"]);
     }
@@ -250,7 +249,7 @@ fn a_format_8_store_is_refused() {
 #[test]
 fn an_interim_flat_map_store_is_refused_with_m19() {
     use metadata::commit::{write_commit, Commit};
-    use metadata::segment::{scan_store, write_switch_segment, RootState};
+    use metadata::head::HeadRecord;
     use metadata::store_io::{put_value, NodeWriter};
     use metadata::wal::WalConfig;
     use slicefs_cli::mount::{load_store, load_store_read_only};
@@ -259,7 +258,7 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
     let store = dir.path().join("store");
     {
         // A 197-byte root record whose five map fields are plain values,
-        // logged as the last root.
+        // committed as the head of the branch.
         let (meta, io, _locks) = load_store(&store, WalConfig::PerOp, None).unwrap();
         let cs = std::sync::Arc::clone(io.lock().unwrap().store());
         let mut root = Vec::new();
@@ -273,19 +272,26 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
         assert_eq!(root.len(), 197);
         let key = metadata::store_io::put_object(&cs, metadata::kinds::K_ROOT, &root).unwrap();
         // A commit object whose tree is the planted root, durable before the
-        // switch segment that names it as the head.
+        // head record that names it.
         let commit = Commit { tree: key, parents: vec![], time: 0, node: [0; 16], message: None };
         let mut w = NodeWriter::new(std::sync::Arc::clone(&cs));
         let commit_key = write_commit(&mut w, &commit);
         w.result().unwrap();
         cs.sync().unwrap();
-        meta.shutdown_wal().unwrap();
-        drop(meta);
-        let segs = store.join("segments");
-        let state = scan_store(&segs).unwrap();
+        // The head record that names it: committed by the writer that put the
+        // objects, so the commit names the packs that hold them.
+        let state = common::scan_store(&store);
         let owner = state.head.expect("a seeded head").owner;
-        let planted = RootState { owner, commit: commit_key, root: key, registry: state.registry.encode_checkpoint() };
-        write_switch_segment(&segs, &planted).unwrap();
+        let record = HeadRecord { owner, commit: Some(commit_key), root: key, checkpoint: state.registry.encode_checkpoint() };
+        let log = meta.branch_log().expect("a journal");
+        let id = cs.put_kind(metadata::kinds::K_HEAD, &record.encode()).unwrap();
+        cs.commit_branch(&log, id, metadata::kinds::K_HEAD, &[], None).unwrap();
+        meta.shutdown_wal().unwrap();
+        drop(log);
+        drop(meta);
+        drop(cs);
+        drop(io);
+        drop(_locks);
     }
     assert!(!store.join("mount.lock").exists());
     let before = tree(&store);
@@ -305,7 +311,12 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
     for (name, r) in &results {
         assert_eq!(r.as_ref().err(), Some(&m19), "{name}");
     }
-    assert_eq!(tree(&store), before, "the store tree does not change");
+    // A writable open takes the writer lease of the branch (the branch record and
+    // the journal note change); no other file changes.
+    let without_branch = |t: BTreeMap<String, String>| -> BTreeMap<String, String> {
+        t.into_iter().filter(|(k, _)| !k.starts_with("branch/") && !k.starts_with("local/")).collect()
+    };
+    assert_eq!(without_branch(tree(&store)), without_branch(before), "the store tree does not change");
 }
 
 /// [Durable first]: seed into a new directory writes the header of a new
@@ -325,7 +336,7 @@ fn seed_writes_the_header_first() {
 #[test]
 fn an_empty_store_read_writes_nothing() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+    std::fs::create_dir_all(dir.path().join("pack")).unwrap();
     stats::run_stats(dir.path(), false).unwrap();
     assert!(!dir.path().join(FORMAT_FILE).exists(), "no FORMAT file is written");
     assert!(header::read(dir.path()).unwrap().is_none(), "no header is written");
@@ -344,7 +355,7 @@ fn a_write_command_on_no_store_makes_nothing() {
             ("gc", gc::gc_report(store).map(drop).map_err(|e| e.to_string())),
             ("rehash", s(rehash::run_rehash(store, Some(&dir.path().join("copy")), Some("sha256"), None, false))),
         ];
-        assert_refused(&results, &["failed to load segments: store not found at"]);
+        assert_refused(&results, &["store not found at"]);
     }
     assert!(!missing.exists(), "no directory is made");
     assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0, "nothing is made");
