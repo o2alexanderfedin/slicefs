@@ -157,9 +157,19 @@ impl ChunkStore {
     /// The store of a directory: packs and values below `dir`, temporary files
     /// in `local/scratch` below it unless `opts.scratch` is set.
     pub fn open(dir: &Path, opts: Options) -> Result<Self> {
+        Self::open_tuned(dir, opts, |_| {})
+    }
+
+    /// [`ChunkStore::open`], with a change of the engine tuning (a smaller
+    /// pack, for a test of memory). `tune` runs before the front sizes the
+    /// tuning from the profile: a size that it changed stays, and the engine
+    /// refuses a put that does not fit it.
+    pub fn open_tuned(dir: &Path, opts: Options, tune: impl FnOnce(&mut Tuning)) -> Result<Self> {
         let shared = Arc::new(SharedDir::open(dir).map_err(|e| map_err(e.into()))?);
         let scratch = opts.scratch.clone().unwrap_or_else(|| dir.join("local").join("scratch"));
-        Self::new(Store::new(shared.clone(), shared, scratch), opts)
+        let mut store = Store::new(shared.clone(), shared, scratch);
+        tune(&mut store.t);
+        Self::new(store, opts)
     }
 
     /// A store of a directory that is only read: a reader of every pack, and
@@ -282,6 +292,7 @@ impl ChunkStore {
     /// Stores an object. It is durable after [`ChunkStore::sync`].
     pub fn put(&self, data: &[u8]) -> Result<ObjectId> {
         assert_none_at_least(Rank::Store);
+        crate::note_progress();
         self.check_write()?;
         if data.len() > self.store.t.max_object {
             return Err(Error::TooLarge(data.len()));
@@ -309,6 +320,7 @@ impl ChunkStore {
     /// `UnknownHash` (a tag of another hash), `Io` (the backend fails).
     pub fn read(&self, id: &ObjectId) -> Result<Vec<u8>> {
         assert_none_at_least(Rank::Store);
+        crate::note_progress();
         hasher_by_tag(id.tag()).ok_or(Error::UnknownHash(*id))?;
         match &self.engine {
             Engine::Write(_) => self.with_writer(|w| w.get(id)),

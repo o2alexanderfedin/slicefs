@@ -378,6 +378,69 @@ fn a_front_of_one_hash_refuses_the_ids_of_another_in_its_reads() {
     assert!(!s.contains(&blake));
 }
 
+/// A put and a read on a thread add to the progress count of that thread
+/// (`with_progress`), as the old store did; a thread that waits for the call
+/// tells a slow call from a stuck one by it.
+#[test]
+fn the_front_adds_to_the_progress_count() {
+    let s = ChunkStore::in_memory().unwrap();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let id = chunk_store::with_progress(&count, || {
+        let id = s.put(&random(100, 3)).unwrap();
+        s.read(&id).unwrap();
+        id
+    });
+    assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 2);
+    // No count is set outside the call.
+    s.read(&id).unwrap();
+    assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+/// `put_counts` counts the puts that the front took (a repeated object too)
+/// and their bytes; `gc_state` says that no GC runs or began.
+#[test]
+fn put_counts_and_the_gc_state() {
+    let s = ChunkStore::in_memory().unwrap();
+    assert_eq!(s.put_counts(), chunk_store::engine::PutCounts::default());
+    s.put(&random(100, 4)).unwrap();
+    s.put(&random(100, 4)).unwrap();
+    s.put(&random(50, 5)).unwrap();
+    assert_eq!(s.put_counts(), chunk_store::engine::PutCounts { puts: 3, bytes: 250 });
+    let g = s.gc_state();
+    assert_eq!((g.active, g.begun), (false, 0));
+}
+
+/// `open`, `read_only_dir` and `open_tuned` on a directory: a writer's objects
+/// are read by a read-only front after the sync; the tuning closure changes
+/// the pack size.
+#[test]
+fn open_read_only_dir_and_open_tuned() {
+    let tmp = TempDir::new().unwrap();
+    let w = ChunkStore::open_tuned(tmp.path(), Options::default(), |t| {
+        t.pack_bytes = 1 << 20;
+        t.max_object = 1 << 19;
+    })
+    .unwrap();
+    assert_eq!((w.tuning().pack_bytes, w.tuning().max_object), (1 << 20, 1 << 19));
+    let id = w.put(&random(1000, 6)).unwrap();
+    w.sync().unwrap();
+    let r = ChunkStore::read_only_dir(tmp.path(), Options::default()).unwrap();
+    assert_eq!(r.read(&id).unwrap(), random(1000, 6));
+    assert!(r.put(&random(10, 7)).is_err(), "a read-only front refuses a put");
+}
+
+/// A front on a `MemShared` that the test keeps: a second front on the same
+/// handle reads what the first one made durable (what a crash test does).
+#[test]
+fn on_mem_shares_the_store_through_the_handle() {
+    let m = std::sync::Arc::new(storage::mem_shared::MemShared::new());
+    let a = ChunkStore::on_mem(m.clone(), Options::default()).unwrap();
+    let id = a.put(&random(500, 8)).unwrap();
+    a.sync().unwrap();
+    let b = ChunkStore::on_mem(m, Options::default()).unwrap();
+    assert_eq!(b.read(&id).unwrap(), random(500, 8));
+}
+
 // ── The front only: errors, the lost lease, the read-only front ───────────────
 
 use std::io;

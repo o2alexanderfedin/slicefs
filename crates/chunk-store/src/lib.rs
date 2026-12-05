@@ -404,8 +404,8 @@ thread_local! {
 }
 
 /// Run `f` with `count` as the progress count of this thread: each put and
-/// each read of a [`LegacyStore`] on this thread adds 1 to it, and so does
-/// each store wait of a put that ends in time. Another thread that waits
+/// each read of a [`ChunkStore`] (and of a [`LegacyStore`]) on this thread adds
+/// 1 to it, and so does each store wait of a put that ends in time. Another thread that waits
 /// for `f` can so tell a slow `f` (the count moves) from a stuck one. Every
 /// store wait ends within `STORE_WAIT`.
 pub fn with_progress<R>(count: &Arc<std::sync::atomic::AtomicU64>, f: impl FnOnce() -> R) -> R {
@@ -421,7 +421,7 @@ pub fn with_progress<R>(count: &Arc<std::sync::atomic::AtomicU64>, f: impl FnOnc
 }
 
 /// Add 1 to the progress count of this thread, if it has one.
-fn note_progress() {
+pub(crate) fn note_progress() {
     PROGRESS.with(|p| {
         if let Some(c) = &*p.borrow() {
             c.fetch_add(1, Ordering::Relaxed);

@@ -115,7 +115,7 @@ pub enum Cmd {
         #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]
         hash: Option<String>,
         /// Refuse the mount when the store has another chunk profile
-        /// (MIN/AVG/MAX in KiB, MAX at most 1024, for example 16/64/256).
+        /// (MIN/AVG/MAX in KiB, MAX at most 16384, for example 16/64/256).
         /// Default: the profile that the store records. A mount does not
         /// make a store, so it never sets the profile: `slicefs seed` does.
         #[arg(long, value_name = "MIN/AVG/MAX", value_parser = crate::content::parse_chunk_profile)]
@@ -193,14 +193,15 @@ pub enum Cmd {
         store: PathBuf,
         /// Source directory to ingest.
         source_dir: PathBuf,
-        /// Refuse the mount when the store has another hash (`blake3-256` or
-        /// `sha256`). Default: the hash that the store records. The hash of a
-        /// store is fixed when the store is made; `slicefs rehash` copies a
-        /// store to another hash.
+        /// Hash of the IDs of the objects of a new store (`blake3-256` or
+        /// `sha256`). Default: the hash that the store records (blake3-256
+        /// for a new store). The hash of a store is fixed when the store is
+        /// made; a store with another hash is refused. `slicefs rehash`
+        /// copies a store to another hash.
         #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]
         hash: Option<String>,
         /// The FastCDC chunk sizes of a new store: MIN/AVG/MAX in KiB,
-        /// powers of two, MAX at most 1024 (for example 16/64/256). Default
+        /// powers of two, MAX at most 16384 (16 MiB; for example 16/64/256). Default
         /// 4/8/32. The profile is fixed when the store is made, so a store
         /// with another profile is refused.
         #[arg(long, value_name = "MIN/AVG/MAX", value_parser = crate::content::parse_chunk_profile)]
