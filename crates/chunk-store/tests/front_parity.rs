@@ -309,7 +309,11 @@ fn a_full_store_is_io_storage_full() {
     assert!(matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::StorageFull), "{e}");
     assert!(m.fired(Switch::SpaceLeft) > 0);
     // A small pack is sealed by the put itself: the put fails the same way.
-    let (s, m, _tmp) = mem_front(|t| t.pack_bytes = 1024);
+    // The pack holds an object of 900 bytes, its table entry and its tail.
+    let (s, m, _tmp) = mem_front(|t| {
+        t.pack_bytes = 1024;
+        t.max_object = 900;
+    });
     m.set_space_left(Some(0));
     let e = (0..10).find_map(|i| s.put(&random(900, 50 + i)).err()).expect("a put seals a pack");
     assert!(matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::StorageFull), "{e}");
