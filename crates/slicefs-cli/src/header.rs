@@ -1353,6 +1353,62 @@ mod tests {
         assert_eq!(h.flags().cloned().collect::<Vec<_>>(), [Flag { class: Class::Incompat, name: REFS_FLAG.to_string(), release: REFS_RELEASE.to_string() }, hash_flag(sha).unwrap()]);
     }
 
+    /// T-41-58: the `rehash-of` line names the node of the source store; the
+    /// header of a rehash copy round-trips, and every open decision refuses
+    /// it until the file `REHASH-DONE` is there. A copy is never refused
+    /// because of the line itself.
+    #[test]
+    fn a_rehash_copy_is_refused_until_it_is_done() {
+        let d = tempfile::tempdir().unwrap();
+        let sha = &chunk_store::hash::Sha256;
+        let text = marker_copy(sha, ChunkProfile::DEFAULT, None, NODE);
+        assert!(text.ends_with(&format!("rehash-of {NODE_HEX}\n")), "{text}");
+        let h = parse(d.path(), &text).unwrap();
+        assert_eq!((h.rehash_of(), h.node(), h.hash()), (Some(NODE), Some(NODE), Some("sha256")));
+        assert_eq!(h.to_text(), text, "the line is kept in its place");
+        for want in ALL {
+            let e = decide(d.path(), &h, want).unwrap_err().to_string();
+            assert!(e.contains("is not done: run the same slicefs rehash command again"), "{want:?}: {e}");
+        }
+        // The command that writes the copy decides the flags only.
+        std::fs::write(d.path().join(FORMAT_FILE), &text).unwrap();
+        assert_eq!(check_copy_target(d.path()).unwrap(), h);
+        write_done(d.path()).unwrap();
+        for want in ALL {
+            assert_eq!(decide(d.path(), &h, want).unwrap(), Access::ReadWrite, "{want:?}");
+        }
+        assert!(!d.path().join(format!("{REHASH_DONE_FILE}.tmp.{}", std::process::id())).exists(), "no temp file is left");
+    }
+
+    /// A store that is no copy has no `rehash-of` line and is no target of a
+    /// copy; a bad or a second `rehash-of` line is M9; a copy with an unknown
+    /// incompat flag is refused by the command that writes it.
+    #[test]
+    fn the_rehash_of_line_is_checked() {
+        let store = Path::new(STORE);
+        let plain = format!("{FORMAT}{HASH}");
+        assert_eq!(parse(store, &plain).unwrap().rehash_of(), None);
+        for (line, why) in [
+            ("rehash-of\n", "line 5: bad rehash-of line"),
+            ("rehash-of 00\n", "line 5: bad rehash-of line"),
+            ("rehash-of 000102030405060708090A0B0C0D0E0F\n", "line 5: bad rehash-of line"),
+            ("rehash-of 000102030405060708090a0b0c0d0e0f x\n", "line 5: bad rehash-of line"),
+        ] {
+            let e = parse(store, &format!("{FORMAT}{HASH}{line}")).unwrap_err().to_string();
+            assert!(e.contains(why), "{line:?}: {e}");
+        }
+        let two = format!("{FORMAT}{HASH}rehash-of {NODE_HEX}\nrehash-of {NODE_HEX}\n");
+        assert!(parse(store, &two).unwrap_err().to_string().contains("line 6: two rehash-of lines"));
+
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(FORMAT_FILE), &plain).unwrap();
+        let e = check_copy_target(d.path()).unwrap_err().to_string();
+        assert!(e.contains("is not a copy that slicefs rehash writes"), "{e}");
+        let unknown = format!("{FORMAT}{HASH}{INCOMPAT}rehash-of {NODE_HEX}\n");
+        std::fs::write(d.path().join(FORMAT_FILE), unknown).unwrap();
+        assert!(check_copy_target(d.path()).unwrap_err().to_string().contains("test-new-feature"));
+    }
+
     /// [Chunks line]: a `chunks` line has three sizes in decimal digits
     /// that `ChunkProfile::new` accepts; anything else is M9, never a panic.
     #[test]
