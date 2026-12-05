@@ -599,3 +599,29 @@ fn a_mount_commit_is_a_bare_commit_on_its_branch() {
     assert_ne!(after.root, seeded.root, "the mount made a new commit");
     assert_eq!(metadata::names::Props::decode(&after.note).unwrap(), props, "the note keeps the properties of the branch");
 }
+
+/// A mount of a branch that is not in the store makes it, with the properties of a
+/// new branch; a name with a reserved prefix is refused before any record is made.
+#[test]
+fn a_mount_makes_a_new_branch_with_a_note_and_refuses_a_reserved_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let store = dir.path().join("store");
+    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+    let es = chunk_store::engine::dir_store(&store).unwrap();
+
+    let args = slicefs_cli::mount::StartArgs { branch: Some("fresh".into()), ..Default::default() };
+    let started = slicefs_cli::mount::start(&store, &args, None).unwrap();
+    assert!(started.fs.shutdown());
+    started.stop();
+    let head = es.branch("fresh").unwrap();
+    let props = metadata::names::Props::decode(&head.note).unwrap();
+    assert_eq!((props.kind, props.name.as_deref()), (metadata::names::RefKind::Branch, Some("fresh")));
+
+    let before = es.list_branches("", None, 100).unwrap();
+    let bad = slicefs_cli::mount::StartArgs { branch: Some("pin/x".into()), ..Default::default() };
+    let err = slicefs_cli::mount::start(&store, &bad, None).err().expect("a reserved name is refused").to_string();
+    assert!(err.contains("are reserved"), "{err}");
+    assert_eq!(es.list_branches("", None, 100).unwrap(), before, "no record was made");
+}

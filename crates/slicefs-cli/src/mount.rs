@@ -845,6 +845,12 @@ pub fn start(
         header::Access::ReadWrite => {
             let (locks, _) = lock_for_write(store_path)?;
             let branch = branch_of(args.branch.as_deref())?;
+            // A branch that is not in the store is made by this mount: its name
+            // must not have a reserved prefix, and is refused before the open
+            // makes any record.
+            if chunk_store::engine::dir_store(store_path).is_ok_and(|es| es.branch(&branch).is_err()) {
+                new_branch_note(&branch)?;
+            }
             // The branch of this host: the writer lease and the journal. A
             // live writer of the same branch makes the mount fail here, with
             // nothing changed. The recorded write hash is checked here too.
