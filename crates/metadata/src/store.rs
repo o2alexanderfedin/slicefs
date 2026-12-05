@@ -57,7 +57,7 @@ use chunk_store::ChunkStore;
 use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, MetadataStore};
 
 use crate::commit::{Commit, MAX_MESSAGE, read_commit, write_commit};
-use crate::registry::{RefEntry, RefId, RefKind, Registry, MAX_CHECKPOINT_BYTES, MAX_REFS};
+use crate::registry::{RefEntry, RefId, RefKind, Registry, CHECKPOINT_MARGIN, MAX_CHECKPOINT_BYTES, MAX_REFS};
 use crate::head::HeadRecord;
 use crate::store_io::StoreIo;
 use crate::pmap::{MapTree, Taken, TreeIo};
@@ -1745,15 +1745,15 @@ impl DictMetadataStore {
         if r.owner != RefId::NIL && entry.id == r.owner && r.head.map(|(c, _)| c) != Some(entry.target) {
             return Err(RefChangeError::OwnerRef(entry.id));
         }
-        // Every root record carries the whole checkpoint: it must stay
-        // under the record limit (review WR-04).
+        // The head record carries the whole checkpoint: it must fit one
+        // engine object (review WR-04).
         let old = r.registry.get(&entry.id);
         if old.is_none() && r.registry.len() >= MAX_REFS {
             return Err(RefChangeError::TooManyRefs { max: MAX_REFS });
         }
         let len = r.registry.checkpoint_len() - old.map_or(0, |e| 4 + e.encoded_len()) + 4 + entry.encoded_len();
-        if len > MAX_CHECKPOINT_BYTES {
-            return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES });
+        if len > MAX_CHECKPOINT_BYTES - CHECKPOINT_MARGIN {
+            return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES - CHECKPOINT_MARGIN });
         }
         Ok(named)
     }

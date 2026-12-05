@@ -5,21 +5,21 @@ use std::sync::{Arc, Mutex};
 
 use metadata::commit::read_commit;
 use metadata::registry::{RefEntry, RefId, RefKind, Registry};
-use metadata::segment::{scan_store, RootState, SegmentEntry, SegmentWriter};
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::{NodeReader, StoreIo};
-use metadata::wal::{create_wal, WalConfig};
+use metadata::wal::WalConfig;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 use tempfile::TempDir;
 
 const CLOCK: u64 = 1_700_000_000;
 
+#[path = "support/branch.rs"]
+mod branch;
+use branch::{commit_for, reload, store_on, view};
+
 fn store(dir: &TempDir, config: WalConfig) -> DictMetadataStore {
-    std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-    let wal = create_wal(config, dir.path(), 1).unwrap();
-    let mut meta = DictMetadataStore::new(Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap())));
-    meta.set_wal(wal);
+    let meta = store_on(dir.path(), config);
     meta.test_set_clock(CLOCK);
     meta
 }
@@ -32,10 +32,6 @@ fn change(meta: &DictMetadataStore, name: &str) {
 
 fn reader(meta: &DictMetadataStore) -> NodeReader {
     NodeReader(Arc::clone(meta.io().lock().unwrap().store()))
-}
-
-fn segments(dir: &TempDir) -> std::path::PathBuf {
-    dir.path().join("segments")
 }
 
 #[test]
@@ -94,7 +90,7 @@ fn scan_store_reads_the_head_back() {
         let meta = store(&dir, config);
         change(&meta, "a");
         let root = meta.commit().unwrap();
-        let state = scan_store(&segments(&dir)).unwrap();
+        let state = view(&meta);
         let head = state.head.expect("a head in the segments");
         assert_eq!(Some(head.commit), meta.head_commit());
         assert_eq!(head.root, root);
@@ -110,14 +106,12 @@ fn a_reload_keeps_the_parent_chain() {
         change(&meta, "a");
         meta.commit().unwrap();
         meta.shutdown_wal().unwrap();
-        let state = scan_store(&segments(&dir)).unwrap();
+        let state = view(&meta);
         let h = state.head.unwrap();
         (h.commit, h.root)
     };
-    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
-    let meta = DictMetadataStore::load_from_root(Arc::clone(&io), &old_root).unwrap();
+    let meta = reload(dir.path());
     meta.test_set_clock(CLOCK + 5);
-    meta.attach_refs(RefsInit { node_id: [0; 16], owner: RefId::NIL, head: Some((old_head, old_root)), registry: Registry::new() });
     assert_eq!(meta.head_commit(), Some(old_head));
     change(&meta, "b");
     let root = meta.commit().unwrap();
@@ -161,9 +155,12 @@ fn an_unchanged_tree_writes_no_commit() {
         let second = meta.commit_head().unwrap();
         assert_eq!(second, first, "the same commit key");
         assert_eq!(meta.head_commit(), Some(first), "the head stays");
-        assert_eq!(objects(&meta), objects_after_first, "no commit object was written");
-        // The head in the segments is the same commit.
-        assert_eq!(scan_store(&segments(&dir)).unwrap().head.unwrap().commit, first);
+        // The head record is new (it holds the high-water time), and it is the
+        // only new object: it is far smaller than a tree.
+        let grew = objects(&meta) - objects_after_first;
+        assert!(grew < 1024, "no commit object was written: {grew} bytes are new");
+        // The head of the branch is the same commit.
+        assert_eq!(view(&meta).head.unwrap().commit, first);
     }
 }
 
@@ -214,13 +211,13 @@ fn a_change_after_an_unchanged_commit_links_to_it() {
     assert_eq!(c.parents, vec![first]);
 }
 
-/// A registry with one tag.
-fn one_tag() -> Registry {
+/// A registry with one tag at `target` (a commit of the store).
+fn one_tag(target: ObjectKey) -> Registry {
     let mut r = Registry::new();
     r.apply_put(RefEntry {
         id: RefId::new_v7(CLOCK * 1000, [7; 10]),
         kind: RefKind::Tag,
-        target: ObjectKey::example(77),
+        target,
         created_at: CLOCK,
         parent: None,
         props: [("name".to_owned(), "v1".to_owned())].into(),
@@ -231,55 +228,47 @@ fn one_tag() -> Registry {
 #[test]
 fn the_registry_survives_a_commit_and_a_reload() {
     let dir = TempDir::new().unwrap();
-    let registry = one_tag();
+    let registry;
     {
         let meta = store(&dir, WalConfig::PerOp);
+        registry = one_tag(commit_for(&meta, 1));
         meta.attach_refs(RefsInit { node_id: [0; 16], owner: RefId::NIL, head: None, registry: registry.clone() });
         change(&meta, "a");
         meta.commit().unwrap();
-        assert_eq!(scan_store(&segments(&dir)).unwrap().registry, registry);
+        assert_eq!(view(&meta).registry, registry);
         // A second commit rotates the log again: the registry is in the new seed.
         change(&meta, "b");
         meta.commit().unwrap();
-        assert_eq!(scan_store(&segments(&dir)).unwrap().registry, registry);
+        assert_eq!(view(&meta).registry, registry);
         meta.shutdown_wal().unwrap();
     }
-    // A reload attaches what the scan found; the next commit keeps it.
-    let state = scan_store(&segments(&dir)).unwrap();
-    let head = state.head.unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
-    let meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
-    meta.attach_refs(RefsInit { node_id: [0; 16], owner: head.owner, head: Some((head.commit, head.root)), registry: state.registry });
-    let wal = create_wal(WalConfig::PerOp, dir.path(), 9).unwrap();
-    let mut meta = meta;
-    meta.set_wal(wal);
+    // A reload attaches what the head record has; the next commit keeps it.
+    let meta = reload(dir.path());
     // The reloaded store has no test clock yet: a commit at the real time
     // would raise the high-water time above the registry built at CLOCK.
     meta.test_set_clock(CLOCK);
     change(&meta, "c");
     meta.commit().unwrap();
     meta.shutdown_wal().unwrap();
-    assert_eq!(scan_store(&segments(&dir)).unwrap().registry, registry);
+    assert_eq!(view(&meta).registry, registry);
 }
 
+/// A head record whose checkpoint does not decode cannot be written: the put
+/// reads the refs of the record (`SliceRefs`), and a refusal there writes
+/// nothing. The head of the branch stays the last good commit.
 #[test]
-fn a_bad_checkpoint_fails_the_scan() {
+fn a_bad_checkpoint_is_refused_at_the_put() {
+    use metadata::head::HeadRecord;
     let dir = TempDir::new().unwrap();
-    let segs = segments(&dir);
-    std::fs::create_dir_all(&segs).unwrap();
-    let path = segs.join("segment-000001.seg");
-    let mut w = SegmentWriter::new(&path, 1).unwrap();
-    let state = RootState {
-        owner: RefId::NIL,
-        commit: ObjectKey::example(1),
-        root: ObjectKey::example(2),
-        registry: vec![9],
-    };
-    w.write_entry(&SegmentEntry::RootUpdate(state)).unwrap();
-    w.close().unwrap();
-    let err = scan_store(&segs).unwrap_err().to_string();
-    assert!(err.contains("segment-000001.seg"), "names the segment: {err}");
-    assert!(err.contains("registry checkpoint"), "says what failed: {err}");
+    let meta = store(&dir, WalConfig::PerOp);
+    change(&meta, "a");
+    meta.commit().unwrap();
+    let head = view(&meta).head.unwrap();
+    let cs = Arc::clone(meta.io().lock().unwrap().store());
+    let record = HeadRecord { owner: RefId::NIL, commit: Some(head.commit), root: head.root, checkpoint: vec![9] };
+    let err = cs.put_kind(metadata::kinds::K_HEAD, &record.encode()).unwrap_err().to_string();
+    assert!(err.contains("registry"), "says what failed: {err}");
+    assert_eq!(view(&meta).head.unwrap().commit, head.commit, "the head is the last good commit");
 }
 
 /// CONTEXT [Research OQ3]: every commit puts its time into the high-water
@@ -289,37 +278,38 @@ fn commits_raise_the_high_water_time_and_never_lower_it() {
     let dir = TempDir::new().unwrap();
     // A ref created 100 s before the clock of the commit.
     let mut registry = Registry::new();
+    let meta0 = store(&dir, WalConfig::PerOp);
     registry.apply_put(RefEntry {
         id: RefId::new_v7((CLOCK - 100) * 1000, [3; 10]),
         kind: RefKind::Tag,
-        target: ObjectKey::example(77),
+        target: commit_for(&meta0, 77),
         created_at: CLOCK - 100,
         parent: None,
         props: [("name".to_owned(), "old".to_owned())].into(),
     });
     assert_eq!(registry.high_water(), CLOCK - 100);
     {
-        let meta = store(&dir, WalConfig::PerOp);
+        let meta = meta0;
         meta.attach_refs(RefsInit { node_id: [0; 16], owner: RefId::NIL, head: None, registry });
         assert_eq!(meta.high_water(), CLOCK - 100);
         assert_eq!(meta.owner(), RefId::NIL);
         change(&meta, "a");
         meta.commit().unwrap();
-        assert_eq!(scan_store(&segments(&dir)).unwrap().registry.high_water(), CLOCK);
+        assert_eq!(view(&meta).registry.high_water(), CLOCK);
         assert_eq!(meta.high_water(), CLOCK, "memory and disk agree");
         assert_eq!(meta.high_water(), meta.registry().high_water());
         // A later commit with a clock that went back keeps the high water.
         meta.test_set_clock(CLOCK - 50);
         change(&meta, "b");
         meta.commit().unwrap();
-        assert_eq!(scan_store(&segments(&dir)).unwrap().registry.high_water(), CLOCK);
+        assert_eq!(view(&meta).registry.high_water(), CLOCK);
         // note_time raises it in memory; a commit that changes no tree makes it durable.
         meta.test_set_clock(CLOCK);
         meta.note_time(CLOCK + 500);
         assert_eq!(meta.high_water(), CLOCK + 500);
-        assert_eq!(scan_store(&segments(&dir)).unwrap().registry.high_water(), CLOCK, "not durable before a commit");
+        assert_eq!(view(&meta).registry.high_water(), CLOCK, "not durable before a commit");
         meta.commit().unwrap();
-        assert!(scan_store(&segments(&dir)).unwrap().registry.high_water() >= CLOCK + 500);
+        assert!(view(&meta).registry.high_water() >= CLOCK + 500);
         // note_time with a lower time does nothing.
         meta.note_time(5);
         assert_eq!(meta.high_water(), CLOCK + 500);
@@ -327,20 +317,15 @@ fn commits_raise_the_high_water_time_and_never_lower_it() {
     }
     // After a reload the high-water time is still there, and a commit of the
     // reloaded store at an earlier clock (C - 50) does not lower it.
-    let state = scan_store(&segments(&dir)).unwrap();
-    let high = state.registry.high_water();
+    let meta = reload(dir.path());
+    let high = view(&meta).registry.high_water();
     assert!(high >= CLOCK + 500);
-    let head = state.head.unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
-    let mut meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
-    meta.attach_refs(RefsInit { node_id: [0; 16], owner: head.owner, head: Some((head.commit, head.root)), registry: state.registry });
     assert_eq!(meta.high_water(), high, "attach keeps the scanned high-water time");
-    meta.set_wal(create_wal(WalConfig::PerOp, dir.path(), 50).unwrap());
     meta.test_set_clock(CLOCK - 50);
     change(&meta, "c");
     meta.commit().unwrap();
     meta.shutdown_wal().unwrap();
-    assert_eq!(scan_store(&segments(&dir)).unwrap().registry.high_water(), high, "an earlier clock does not lower it");
+    assert_eq!(view(&meta).registry.high_water(), high, "an earlier clock does not lower it");
 }
 
 /// An unchanged-tree commit (the tree is the head's tree) still raises the
@@ -353,11 +338,11 @@ fn an_unchanged_commit_raises_the_high_water_time_with_the_clock() {
     change(&meta, "a");
     meta.commit().unwrap();
     let head = meta.head_commit().unwrap();
-    assert_eq!(scan_store(&segments(&dir)).unwrap().registry.high_water(), CLOCK);
+    assert_eq!(view(&meta).registry.high_water(), CLOCK);
     meta.test_set_clock(CLOCK + 900);
     meta.commit().unwrap();
     assert_eq!(meta.head_commit().unwrap(), head, "the tree did not change: no new commit");
-    assert_eq!(scan_store(&segments(&dir)).unwrap().registry.high_water(), CLOCK + 900);
+    assert_eq!(view(&meta).registry.high_water(), CLOCK + 900);
 }
 
 /// ROOT-06 (research F4): a commit carries the message of its own
