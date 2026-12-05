@@ -1,0 +1,270 @@
+//! Objects up to 16 MiB, in packs of up to 64 MiB: the sizes that follow the
+//! chunk profile (owner order of 2026-12-04).
+
+use object_core::hash::{Blake3_256, ObjectHasher, Sha256};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use storage::mem_shared::MemShared;
+use storage_engine::conformance::{TestRefs, node, read_all};
+use storage_engine::{CollectOptions, Error, ObjectId, Reader, Store, Tuning, Writer, collect};
+
+const MIB: usize = 1 << 20;
+
+/// `len` bytes that depend on `n`. An even `n` gives bytes that do not
+/// compress, an odd `n` gives bytes that do (their stored size is small).
+fn big(n: u64, len: usize) -> Vec<u8> {
+    let mut x = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = vec![0u8; len];
+    if n % 2 == 1 {
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        out[..8].copy_from_slice(&n.to_le_bytes());
+        return out;
+    }
+    for chunk in out.chunks_mut(8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        chunk.copy_from_slice(&x.to_le_bytes()[..chunk.len()]);
+    }
+    out
+}
+
+fn store(m: &Arc<MemShared>, t: Tuning, hasher: &'static dyn ObjectHasher) -> Store {
+    let mut s = Store::new(m.clone(), m.clone(), std::env::temp_dir());
+    s.t = t;
+    s.hasher = hasher;
+    s
+}
+
+/// Waits until the test backend has `n` parked pack writes.
+fn wait_held(m: &MemShared, n: usize) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while m.held_writes() != n {
+        assert!(Instant::now() < end, "held writes: {}", m.held_writes());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Five objects of 16 MiB that do not compress make two packs of 64 MiB, and
+/// a sixth that does compress joins the second. Each one reads from the open
+/// pack, from a pack that waits for its upload, from the backend and from a
+/// reader that opens later.
+fn round_trip(hasher: &'static dyn ObjectHasher) {
+    let m = Arc::new(MemShared::new());
+    let t = Tuning::for_chunk_max(16 << 20);
+    assert_eq!((t.max_object, t.pack_bytes), (16 * MIB, 64 * MIB));
+    let s = store(&m, t, hasher);
+    let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    let data: Vec<Vec<u8>> = [0, 2, 4, 6, 8, 1].map(|n| big(n, 16 * MIB)).to_vec();
+    let mut ids: Vec<ObjectId> = Vec::new();
+    m.hold_writes(true);
+    std::thread::scope(|sc| {
+        // The fourth object fills the first pack, and its upload waits.
+        let a = sc.spawn(|| {
+            data[..4]
+                .iter()
+                .map(|d| w.put(d).unwrap())
+                .collect::<Vec<_>>()
+        });
+        wait_held(&m, 1);
+        let fifth = w.put(&data[4]).unwrap();
+        let sixth = w.put(&data[5]).unwrap();
+        // The first three are in the pack that waits, the last three in the open one.
+        for (d, id) in data[3..].iter().zip([s.object_id(&data[3]), fifth, sixth]) {
+            assert_eq!(&w.get(&id).unwrap(), d, "from the open pack");
+        }
+        for d in &data[..3] {
+            let id = s.object_id(d);
+            assert_eq!(&w.get(&id).unwrap(), d, "from the pack that waits");
+        }
+        let got = w
+            .get_many(&data.iter().map(|d| s.object_id(d)).collect::<Vec<_>>())
+            .unwrap();
+        assert!(got == data, "all six in one call");
+        m.hold_writes(false);
+        ids.extend(a.join().unwrap());
+        ids.extend([fifth, sixth]);
+    });
+    for (d, id) in data.iter().zip(&ids) {
+        assert_eq!(id.tag(), hasher.tag());
+        assert_eq!(*id, hasher.id(d));
+    }
+    w.flush().unwrap();
+    for (d, id) in data.iter().zip(&ids) {
+        assert_eq!(&w.get(id).unwrap(), d, "after the flush");
+    }
+    let refs: Vec<_> = ids.iter().map(|id| (*id, 0)).collect();
+    let root = w.put_node(&node(&ids), &refs).unwrap();
+    w.commit(root, 1, b"").unwrap();
+    w.close().unwrap();
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    for (d, id) in data.iter().zip(&ids) {
+        assert_eq!(&r.get(id).unwrap(), d, "from a reader");
+    }
+    assert_eq!(read_all(&r).unwrap(), 7);
+}
+
+#[test]
+fn a_16mib_object_round_trip() {
+    round_trip(&Blake3_256);
+}
+
+#[test]
+fn a_16mib_object_round_trip_sha256() {
+    round_trip(&Sha256);
+}
+
+/// The first put of a writer refuses a Tuning that cannot hold its objects.
+#[test]
+fn a_tuning_that_cannot_hold_its_object_is_refused() {
+    let cases = [
+        (
+            "above the limit",
+            Tuning {
+                max_object: 17 * MIB,
+                pack_bytes: 64 * MIB,
+                ..Tuning::default()
+            },
+            "17825792",
+        ),
+        (
+            "a pack above the backend",
+            Tuning {
+                max_object: 16 * MIB,
+                pack_bytes: 128 * MIB,
+                ..Tuning::default()
+            },
+            "134217728",
+        ),
+        (
+            "an object that does not fit its pack",
+            Tuning {
+                max_object: 16 * MIB,
+                pack_bytes: 8 * MIB,
+                ..Tuning::default()
+            },
+            "8388608",
+        ),
+    ];
+    for (what, t, number) in cases {
+        let m = Arc::new(MemShared::new());
+        let s = store(&m, t, &Blake3_256);
+        let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+        for data in [&b"small"[..], &big(0, 2 * MIB)] {
+            match w.put(data) {
+                Err(Error::BadInput(text)) => {
+                    assert!(text.contains(number), "{what}: {text}");
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+        assert!(matches!(w.put_node(b"x", &[]), Err(Error::BadInput(_))));
+    }
+    // The edges are no error: 16 MiB in a pack of 64 MiB, and the least pack
+    // that holds one object of 1 MiB with its table entry and its tail.
+    for t in [
+        Tuning::for_chunk_max(16 << 20),
+        Tuning {
+            pack_bytes: MIB + 1024,
+            ..Tuning::default()
+        },
+    ] {
+        let m = Arc::new(MemShared::new());
+        let w = Writer::open_branch(&store(&m, t, &Blake3_256), "b", &mut |_, _| Ok(())).unwrap();
+        let data = big(0, MIB);
+        let id = w.put(&data).unwrap();
+        assert_eq!(w.get(&id).unwrap(), data);
+    }
+}
+
+/// What `for_chunk_max` gives.
+#[test]
+fn for_chunk_max_follows_the_chunk() {
+    let small = Tuning::for_chunk_max(64 << 10);
+    assert_eq!((small.max_object, small.pack_bytes), (MIB, 32 * MIB));
+    let mid = Tuning::for_chunk_max(12 << 20);
+    assert_eq!((mid.max_object, mid.pack_bytes), (12 * MIB, 48 * MIB));
+    let big = Tuning::for_chunk_max(16 << 20);
+    assert_eq!((big.max_object, big.pack_bytes), (16 * MIB, 64 * MIB));
+    assert_eq!(big.seals_in_flight, 2);
+    assert_eq!(Tuning::MAX_OBJECT_LIMIT, 16 * MIB);
+    // A chunk above the limit gives a Tuning that the first put refuses.
+    let over = Tuning::for_chunk_max(u32::MAX);
+    assert_eq!(over.pack_bytes, 64 * MIB);
+    let m = Arc::new(MemShared::new());
+    let w = Writer::open_branch(&store(&m, over, &Blake3_256), "b", &mut |_, _| Ok(())).unwrap();
+    assert!(matches!(w.put(b"x"), Err(Error::BadInput(_))));
+}
+
+/// A read of one object that is bigger than `read_bytes` is one read of that
+/// object. A read of many objects groups the small ones.
+#[test]
+fn an_object_larger_than_read_bytes_reads_whole() {
+    let m = Arc::new(MemShared::new());
+    let t = Tuning::for_chunk_max(16 << 20);
+    assert!(t.read_bytes < (16 * MIB) as u64);
+    let s = store(&m, t, &Blake3_256);
+    let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    let huge = big(0, 16 * MIB);
+    let smalls: Vec<Vec<u8>> = (10..14).map(|n| big(n * 2, 4096)).collect();
+    let mut ids = vec![w.put(&smalls[0]).unwrap(), w.put(&huge).unwrap()];
+    for d in &smalls[1..] {
+        ids.push(w.put(d).unwrap());
+    }
+    let tail_huge = big(2, 12 * MIB + 5);
+    ids.push(w.put(&tail_huge).unwrap());
+    let want: Vec<&[u8]> = vec![
+        &smalls[0], &huge, &smalls[1], &smalls[2], &smalls[3], &tail_huge,
+    ];
+    let refs: Vec<_> = ids.iter().map(|id| (*id, 0)).collect();
+    let root = w.put_node(&node(&ids), &refs).unwrap();
+    w.commit(root, 1, b"").unwrap();
+    w.close().unwrap();
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    // Alone.
+    assert!(r.get(&ids[1]).unwrap() == huge);
+    // With small objects, in the order of the ids and in another order.
+    for order in [[0, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0], [1, 5, 0, 4, 2, 3]] {
+        let asked: Vec<ObjectId> = order.iter().map(|i| ids[*i]).collect();
+        let got = r.get_many(&asked).unwrap();
+        for (g, i) in got.iter().zip(order) {
+            assert!(g == want[i], "object {i}");
+        }
+    }
+}
+
+/// The collector copies the live objects of a pack, big ones too.
+#[test]
+fn a_collect_copies_big_objects() {
+    let m = Arc::new(MemShared::new());
+    let s = store(&m, Tuning::for_chunk_max(16 << 20), &Blake3_256);
+    let w = Writer::open(&s).unwrap();
+    // One pack: a dead object, two live ones (one compresses) and the node.
+    let dead = big(100, 16 * MIB);
+    let live = [big(102, 16 * MIB), big(103, 16 * MIB)];
+    w.put(&dead).unwrap();
+    let ids: Vec<_> = live.iter().map(|d| w.put(d).unwrap()).collect();
+    let refs: Vec<_> = ids.iter().map(|id| (*id, 0)).collect();
+    let root = w.put_node(&node(&ids), &refs).unwrap();
+    w.publish("t", root, 1, b"").unwrap();
+    w.close().unwrap();
+    let o = CollectOptions {
+        dead_one_of: u64::MAX,
+        ..CollectOptions::default()
+    };
+    let mut copied = 0;
+    for _ in 0..4 {
+        copied += collect(&s, &TestRefs, &o).unwrap().copied;
+    }
+    assert!(copied >= 16 * MIB as u64, "copied {copied}");
+    let r = Reader::open_tag(&s, "t", false).unwrap();
+    for (d, id) in live.iter().zip(&ids) {
+        assert!(&r.get(id).unwrap() == d, "a live object after the collect");
+    }
+    assert_eq!(read_all(&r).unwrap(), 3);
+    // The dead one went with its old pack.
+    let gone = r.get(&s.object_id(&dead));
+    assert!(gone.is_err(), "the dead object is still there");
+}

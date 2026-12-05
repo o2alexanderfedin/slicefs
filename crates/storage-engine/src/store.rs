@@ -95,6 +95,33 @@ impl Default for Tuning {
     }
 }
 
+impl Tuning {
+    /// The most bytes of an object that any store holds: 16 MiB. A bigger
+    /// `max_object` is refused at the first put.
+    pub const MAX_OBJECT_LIMIT: usize = 16 << 20;
+
+    /// The most bytes of a pack that a backend takes: 64 MiB.
+    const MAX_PACK_BYTES: usize = 64 << 20;
+
+    /// The sizes for chunks of at most `max_chunk` bytes: an object can be a
+    /// whole chunk (at least 1 MiB), and a pack holds four of the biggest
+    /// (at least 32 MiB, at most 64 MiB). So 16 MiB chunks give 64 MiB packs.
+    /// `seals_in_flight` stays 2. A `max_chunk` above `MAX_OBJECT_LIMIT`
+    /// gives a `max_object` that the first put refuses.
+    pub fn for_chunk_max(max_chunk: u32) -> Tuning {
+        let chunk = max_chunk as usize;
+        let d = Tuning::default();
+        Tuning {
+            max_object: d.max_object.max(chunk),
+            pack_bytes: d
+                .pack_bytes
+                .max(chunk.saturating_mul(4))
+                .min(Self::MAX_PACK_BYTES),
+            ..d
+        }
+    }
+}
+
 /// How to find the references of an object. Kind 0 has none.
 pub trait Refs: Send + Sync {
     fn refs(&self, kind: u8, data: &[u8]) -> Result<Vec<(ObjectId, u8)>>;

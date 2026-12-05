@@ -56,6 +56,8 @@ fn timed(dir: &Path) -> (Store, Arc<TestClock>) {
     s.clock = clock.clone();
     s.t = Tuning {
         pack_bytes: 1 << 20,
+        // A pack holds the biggest object, its table entry and its tail.
+        max_object: 512 << 10,
         ..Tuning::default()
     };
     (s, clock)
