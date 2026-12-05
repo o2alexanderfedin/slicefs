@@ -113,3 +113,45 @@ fn a_tag_is_made_one_time() {
     let other = s.put(&[8u8; 64]).unwrap();
     assert!(s.publish_tag("t", other, K_CHUNK).is_err(), "the name is taken by another root too");
 }
+
+/// The cost of a typed node write over a plain `put` of the same bytes: one
+/// parse of the node and one lookup per link. Run by hand in Docker, release:
+/// `cargo test --release -p chunk-store --test put_kind_tests -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement: run by hand in release"]
+fn the_cost_of_a_node_write_over_a_plain_put() {
+    use std::time::Instant;
+    for entries in [64usize, 512, 4096] {
+        let s = front(Options { zstd_level: 0, ..Options::default() });
+        let chunks: Vec<ObjectId> = (0..entries).map(|i| s.put(&(i as u64).to_le_bytes().repeat(8)).unwrap()).collect();
+        let mut bytes = b"SFM1".to_vec();
+        bytes.push(0);
+        bytes.extend_from_slice(&(entries as u32).to_le_bytes());
+        for c in &chunks {
+            bytes.extend_from_slice(&c.0);
+            bytes.extend_from_slice(&64u64.to_le_bytes());
+        }
+        let rounds = 2_000usize;
+        let (mut plain, mut typed) = (0u128, 0u128);
+        for r in 0..rounds {
+            // A different node each time, so no put is a hit: the last byte of
+            // the first length changes the bytes, not the links.
+            let mut b = bytes.clone();
+            b[9 + 33..9 + 41].copy_from_slice(&(r as u64 + 1).to_le_bytes());
+            let t = Instant::now();
+            s.put(&b).unwrap();
+            plain += t.elapsed().as_nanos();
+            b[9 + 33..9 + 41].copy_from_slice(&(r as u64 + 1_000_000).to_le_bytes());
+            let t = Instant::now();
+            s.put_kind(K_SFM, &b).unwrap();
+            typed += t.elapsed().as_nanos();
+        }
+        eprintln!(
+            "COST entries={entries} plain={}ns typed={}ns extra={}ns per node, {}ns per entry",
+            plain / rounds as u128,
+            typed / rounds as u128,
+            (typed.saturating_sub(plain)) / rounds as u128,
+            (typed.saturating_sub(plain)) / (rounds * entries) as u128
+        );
+    }
+}
