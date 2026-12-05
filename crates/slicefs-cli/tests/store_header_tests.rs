@@ -5,8 +5,10 @@
 //! run; a store with data and no header is refused; a new store gets its
 //! header first. On each refusal the store tree does not change.
 
+mod common;
+
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 
 use slicefs_cli::header::{self, FORMAT_FILE};
@@ -14,8 +16,8 @@ use slicefs_cli::mount::{start, StartArgs};
 use slicefs_cli::{content, gc, rehash, scrub, seed, stats};
 use tempfile::TempDir;
 
-const INCOMPAT: &str = "incompat test-new-feature r-test\n";
-const RO: &str = "ro_compat test-ro-feature r-test\n";
+const INCOMPAT: &str = "incompat test-new-feature r-test";
+const RO: &str = "ro_compat test-ro-feature r-test";
 
 /// Names, sizes and blake3 hashes (read in 64 KiB pieces) of all files and
 /// directories under `root`, by relative name.
@@ -51,17 +53,20 @@ fn tree(root: &Path) -> BTreeMap<String, String> {
 /// A seeded store of one small file at `<dir>/store`, and its source at
 /// `<dir>/src`.
 fn seeded() -> TempDir {
+    seeded_with(&[])
+}
+
+/// [`seeded`], where the header of the store also has `lines` (a header is made
+/// once, so a test that needs a flag makes the store with it: the hidden
+/// `--format-line` option of `seed`).
+fn seeded_with(lines: &[&str]) -> TempDir {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
-    seed::run_seed(&dir.path().join("store"), &src, None).unwrap();
+    let lines: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    seed::run_seed_full(&dir.path().join("store"), &src, None, None, None, &lines).unwrap();
     dir
-}
-
-fn append_line(store: &Path, line: &str) {
-    let mut f = std::fs::OpenOptions::new().append(true).open(store.join(FORMAT_FILE)).unwrap();
-    f.write_all(line.as_bytes()).unwrap();
 }
 
 type Outcome = Result<(), String>;
@@ -108,9 +113,8 @@ fn assert_refused(results: &[(&str, Outcome)], parts: &[&str]) {
 /// names the flag and its release.
 #[test]
 fn incompat_flag_is_refused_at_every_open_point() {
-    let dir = seeded();
+    let dir = seeded_with(&[INCOMPAT]);
     let store = dir.path().join("store");
-    append_line(&store, INCOMPAT);
     let before = tree(&store);
     let mut all = write_commands(dir.path());
     all.extend(read_commands(dir.path()));
@@ -123,9 +127,8 @@ fn incompat_flag_is_refused_at_every_open_point() {
 /// also gc of a mounted store (no `gc.request` is written).
 #[test]
 fn ro_compat_flag_refuses_write_commands() {
-    let dir = seeded();
+    let dir = seeded_with(&[RO]);
     let store = dir.path().join("store");
-    append_line(&store, RO);
     let before = tree(&store);
     assert_refused(&write_commands(dir.path()), &["test-ro-feature", "r-test"]);
     assert_eq!(tree(&store), before, "the store tree does not change");
@@ -140,9 +143,8 @@ fn ro_compat_flag_refuses_write_commands() {
 /// flag and change nothing.
 #[test]
 fn ro_compat_flag_allows_read_commands() {
-    let dir = seeded();
+    let dir = seeded_with(&[RO]);
     let store = dir.path().join("store");
-    append_line(&store, RO);
     let before = tree(&store);
     for (name, r) in read_commands(dir.path()) {
         assert!(r.is_ok(), "{name}: {r:?}");
@@ -153,9 +155,8 @@ fn ro_compat_flag_allows_read_commands() {
 /// [Ro options]: a ro_compat mount refuses `--hash`.
 #[test]
 fn ro_compat_mount_refuses_hash() {
-    let dir = seeded();
+    let dir = seeded_with(&[RO]);
     let store = dir.path().join("store");
-    append_line(&store, RO);
     let before = tree(&store);
     let hash = StartArgs { hash: Some("blake3-256".to_string()), ..Default::default() };
     assert_refused(&[("mount --hash", mount(&store, &hash))], &["--hash", "test-ro-feature"]);
@@ -168,29 +169,34 @@ fn ro_compat_mount_refuses_hash() {
 fn data_and_no_header_is_refused_at_every_open_point() {
     let dir = seeded();
     let store = dir.path().join("store");
-    std::fs::remove_file(store.join(FORMAT_FILE)).unwrap();
+    // The tags of the store are gone; the head log and the packs stay.
+    std::fs::remove_dir_all(store.join("name")).unwrap();
     let before = tree(&store);
     let mut all = write_commands(dir.path());
     all.extend(read_commands(dir.path()));
     all.push(("mount", mount(&store, &StartArgs::default())));
-    assert_refused(&all, &["FORMAT is missing"]);
+    assert_refused(&all, &["sys/format is missing"]);
     assert_eq!(tree(&store), before, "no header is written");
 }
 
-/// [Number]: a format-6 store is refused with its number and the words
-/// "no migration tool".
+/// Put a `FORMAT` file of the number `n` into the store `store`: the header of
+/// an older SliceFS.
+fn plant_format_file(store: &Path, n: u32, text: &str) {
+    std::fs::write(store.join(FORMAT_FILE), format!("slicefs-store {n} ({text})\nnode 000102030405060708090a0b0c0d0e0f\n")).unwrap();
+}
+
+/// [Number]: a directory with a FORMAT file of format 6 is refused with its
+/// number and the words "no migration tool".
 #[test]
 fn a_format_6_store_is_refused() {
     let dir = seeded();
     let store = dir.path().join("store");
-    let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
-    let (_, rest) = text.split_once('\n').unwrap();
-    std::fs::write(store.join(FORMAT_FILE), format!("slicefs-store 6 (metadata and file content in packs, tagged object IDs)\n{rest}")).unwrap();
+    plant_format_file(&store, 6, "metadata and file content in packs, tagged object IDs");
     let results = [
         ("mount", mount(&store, &StartArgs::default())),
         ("stats", stats::run_stats(&store, false).map_err(|e| e.to_string())),
     ];
-    assert_refused(&results, &["store format 6 is not supported", "no migration tool"]);
+    assert_refused(&results, &["store format 6 in a FORMAT file is not supported", "no migration tool"]);
 }
 
 /// [Number]: a format-7 store (made by release v2.3.0) is refused by every
@@ -200,14 +206,12 @@ fn a_format_6_store_is_refused() {
 fn a_format_7_store_is_refused() {
     let dir = seeded();
     let store = dir.path().join("store");
-    let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
-    let (_, rest) = text.split_once('\n').unwrap();
-    std::fs::write(store.join(FORMAT_FILE), format!("slicefs-store 7 (store header with feature flags)\n{rest}")).unwrap();
+    plant_format_file(&store, 7, "store header with feature flags");
     let before = tree(&store);
     let mut all = write_commands(dir.path());
     all.extend(read_commands(dir.path()));
     all.push(("mount", mount(&store, &StartArgs::default())));
-    assert_refused(&all, &["store format 7 is not supported", "no migration tool", "docs/user/upgrade.md"]);
+    assert_refused(&all, &["store format 7 in a FORMAT file is not supported", "no migration tool", "docs/user/upgrade.md"]);
     assert_eq!(tree(&store), before, "the store tree does not change");
 }
 
@@ -219,21 +223,22 @@ fn a_format_7_store_is_refused() {
 fn a_format_8_store_is_refused() {
     let dir = seeded();
     let store = dir.path().join("store");
-    let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
-    let hash_line = text.lines().find(|l| l.starts_with("hash ")).unwrap();
-    std::fs::write(store.join(FORMAT_FILE), format!("slicefs-store 8 (store header with feature flags, prolly metadata maps)\n{hash_line}\n")).unwrap();
+    let text = common::header_text(&store);
+    plant_format_file(&store, 8, "store header with feature flags, prolly metadata maps");
     let before = tree(&store);
     let mut all = write_commands(dir.path());
     all.extend(read_commands(dir.path()));
     all.push(("mount", mount(&store, &StartArgs::default())));
-    assert_refused(&all, &["store format 8 is not supported"]);
+    assert_refused(&all, &["store format 8 in a FORMAT file is not supported"]);
     assert_eq!(tree(&store), before, "the store tree does not change");
 
     // A format 10 header without its node line, and one without each flag.
     for drop_prefix in ["node ", "incompat refs", "incompat engine"] {
         let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with(drop_prefix)).collect();
-        std::fs::write(store.join(FORMAT_FILE), kept.join("\n") + "\n").unwrap();
-        let results = [("mount", mount(&store, &StartArgs::default())), ("stats", stats::run_stats(&store, false).map_err(|e| e.to_string()))];
+        let other = TempDir::new().unwrap();
+        common::make_header(other.path(), &(kept.join("\n") + "\n"));
+        std::fs::create_dir_all(other.path().join("segments")).unwrap();
+        let results = [("mount", mount(other.path(), &StartArgs::default())), ("stats", stats::run_stats(other.path(), false).map_err(|e| e.to_string()))];
         assert_refused(&results, &["FORMAT line"]);
     }
 }
@@ -309,9 +314,10 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
 #[test]
 fn seed_writes_the_header_first() {
     let dir = seeded();
-    let text = std::fs::read_to_string(dir.path().join("store").join(FORMAT_FILE)).unwrap();
+    let text = common::header_text(&dir.path().join("store"));
     let node = header::parse(&dir.path().join("store"), &text).unwrap().node().expect("a node line");
     assert_eq!(text, header::marker(chunk_store::DEFAULT_HASHER, node));
+    assert!(!dir.path().join("store").join(FORMAT_FILE).exists(), "there is no FORMAT file");
 }
 
 /// [Empty store reads]: stats of an empty store with no header writes
@@ -321,7 +327,9 @@ fn an_empty_store_read_writes_nothing() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir_all(dir.path().join("segments")).unwrap();
     stats::run_stats(dir.path(), false).unwrap();
-    assert!(!dir.path().join(FORMAT_FILE).exists(), "no header is written");
+    assert!(!dir.path().join(FORMAT_FILE).exists(), "no FORMAT file is written");
+    assert!(header::read(dir.path()).unwrap().is_none(), "no header is written");
+    assert!(!dir.path().join("name").exists(), "no engine space is made");
 }
 
 /// A command that writes an existing store (gc, rehash) refuses a path with no store and makes nothing there.
@@ -340,4 +348,242 @@ fn a_write_command_on_no_store_makes_nothing() {
     }
     assert!(!missing.exists(), "no directory is made");
     assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0, "nothing is made");
+}
+
+// ── The header is the tag sys/format (plan 41-16) ────────────────────────────
+
+/// The commit of the tag `sys/format` of `store`, read from the engine.
+fn format_commit(store: &Path) -> storage_engine::Commit {
+    chunk_store::engine::dir_store(store).unwrap().tag(header::FORMAT_TAG).expect("the tag sys/format exists")
+}
+
+/// The header of a new store is one object of kind `K_FORMAT` under the
+/// create-once tag `sys/format`. There is no FORMAT file, and the open path of
+/// a mount reads the header from the tag.
+#[test]
+fn the_format_lives_in_the_sys_format_tag() {
+    let dir = seeded();
+    let store = dir.path().join("store");
+    let commit = format_commit(&store);
+    assert_eq!(commit.kind, metadata::kinds::K_FORMAT);
+    assert_eq!(commit.root.tag(), chunk_store::ObjectHasher::tag(chunk_store::DEFAULT_HASHER), "the id of the header has the tag byte of the hash of the store");
+
+    let text = common::header_text(&store);
+    assert!(text.starts_with(header::FORMAT), "{text}");
+    assert!(!store.join(FORMAT_FILE).exists(), "a new store has no FORMAT file");
+
+    // The open that a mount uses reads the header from the tag.
+    let opened = header::check(&store, header::Want::Mount).unwrap();
+    assert_eq!(opened.header.expect("a header").format, 10);
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    assert_eq!(started.fs.content().hasher().name(), "blake3-256");
+    started.stop();
+    assert!(!store.join(FORMAT_FILE).exists(), "a mount makes no FORMAT file");
+}
+
+/// The hash and the chunk profile of the store are in the record: a store of
+/// SHA-256 with chunks up to 16 MiB opens from `sys/format`, the id of the
+/// header has the SHA-256 tag, and the front has the hash and the profile.
+#[test]
+fn a_sha256_store_with_16mib_chunks_opens_from_sys_format() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"hello").unwrap();
+    let store = dir.path().join("store");
+    let profile = chunk_store::ChunkProfile::new(1 << 20, 4 << 20, 16 << 20).unwrap();
+    seed::run_seed_with(&store, &src, Some("sha256"), Some(profile)).unwrap();
+
+    assert_eq!(format_commit(&store).root.tag(), chunk_store::ObjectHasher::tag(&chunk_store::hash::Sha256), "the id of the header is made with SHA-256");
+    let text = common::header_text(&store);
+    assert!(text.lines().any(|l| l == "hash sha256") && text.lines().any(|l| l == "chunks 1048576 4194304 16777216"), "{text}");
+    assert!(!store.join(FORMAT_FILE).exists());
+
+    let cs = content::open(&store).unwrap();
+    assert_eq!((cs.hasher().name(), cs.profile()), ("sha256", profile));
+    drop(cs);
+    let ro = content::open_read_only(&store).unwrap();
+    assert_eq!((ro.hasher().name(), ro.profile()), ("sha256", profile));
+    drop(ro);
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    assert_eq!((started.fs.content().hasher().name(), started.fs.content().profile()), ("sha256", profile));
+    started.stop();
+}
+
+/// A header whose `hash` line does not name the hash of its own id is refused
+/// at every open, and the message names both hashes. The store is not changed.
+#[test]
+fn a_hash_line_that_does_not_match_the_id_is_refused_at_every_open() {
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    let text = format!("{}hash sha256\nincompat {} {}\n", header::marker(chunk_store::DEFAULT_HASHER, [7; 16]).replace("hash blake3-256\n", ""), header::HASH_SHA256_FLAG, header::HASH_SHA256_RELEASE);
+    common::make_header_with(&store, chunk_store::DEFAULT_HASHER, &text);
+    std::fs::create_dir_all(store.join("segments")).unwrap();
+    let before = tree(&store);
+    let mut all = read_commands(dir.path());
+    all.push(("content::open", content::open(&store).map(drop).map_err(|e| e.to_string())));
+    all.push(("mount", mount(&store, &StartArgs::default())));
+    assert_refused(&all, &["hash sha256", "blake3-256", "object id"]);
+    assert_eq!(tree(&store), before, "the store tree does not change");
+}
+
+/// A second seed of a store is refused because the tag exists, and it changes
+/// nothing: the tree of files is the same before and after.
+#[test]
+fn a_second_seed_is_refused() {
+    let dir = seeded();
+    let (store, src) = (dir.path().join("store"), dir.path().join("src"));
+    let before = tree(&store);
+    let header_before = common::header_text(&store);
+    let err = seed::run_seed(&store, &src, None).unwrap_err().to_string();
+    assert!(err.contains("the store exists: sys/format is there"), "{err}");
+    let err = seed::run_seed_with(&store, &src, Some("blake3-256"), None).unwrap_err().to_string();
+    assert!(err.contains("the store exists: sys/format is there"), "{err}");
+    assert_eq!(tree(&store), before, "a refused seed changes nothing");
+    assert_eq!(common::header_text(&store), header_before);
+    // The create of the header itself is create-once too.
+    let err = header::create(&store).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(tree(&store), before, "a refused create changes nothing");
+}
+
+/// The state that a crash leaves before the tag exists (engine directories
+/// and an orphan pack, no tag) is a new store: `seed` makes it, and the tag
+/// then exists. A header that exists with no head log is a seed that a crash
+/// stopped: the same seed goes on.
+#[test]
+fn a_seed_goes_on_after_a_crash_before_the_tag_or_before_the_head() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"hello").unwrap();
+
+    // Engine directories and a pack that nothing names; no tag.
+    let first = dir.path().join("first");
+    std::fs::create_dir_all(first.join("pack")).unwrap();
+    std::fs::write(first.join("pack").join("orphan"), b"x").unwrap();
+    drop(chunk_store::engine::dir_store(&first).unwrap());
+    assert!(header::read(&first).unwrap().is_none());
+    seed::run_seed(&first, &src, None).unwrap();
+    assert_eq!(format_commit(&first).kind, metadata::kinds::K_FORMAT);
+
+    // The header is there and the head log is not.
+    let second = dir.path().join("second");
+    header::create(&second).unwrap();
+    let node = header::read_parsed(&second).unwrap().unwrap().node().unwrap();
+    seed::run_seed(&second, &src, None).unwrap();
+    assert_eq!(header::read_parsed(&second).unwrap().unwrap().node().unwrap(), node, "the header is the one that was made first");
+    let started = start(&second, &StartArgs::default(), None).unwrap();
+    started.stop();
+}
+
+/// The hidden `--format-line` option: the lines go into the header of a new
+/// store, the seed finishes with an unknown flag, and a bad line makes no
+/// store.
+#[test]
+fn the_format_line_option_makes_a_store_with_the_flag() {
+    let dir = seeded_with(&[INCOMPAT, "compat test-compat-feature r-test"]);
+    let text = common::header_text(&dir.path().join("store"));
+    assert!(text.ends_with(&format!("{INCOMPAT}\ncompat test-compat-feature r-test\n")), "{text}");
+
+    let bad = TempDir::new().unwrap();
+    let store = bad.path().join("store");
+    let err = seed::run_seed_full(&store, &dir.path().join("src"), None, None, None, &["incompat Bad_Name r-test".to_string()]).unwrap_err().to_string();
+    assert!(err.contains("bad feature flag line"), "{err}");
+    assert!(header::read(&store).unwrap().is_none() && !store.join("name").exists() && !store.join("segments").exists(), "a bad line makes no store");
+
+    // The command line takes the option.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs"))
+        .args(["seed"])
+        .arg(bad.path().join("cli"))
+        .arg(dir.path().join("src"))
+        .args(["--format-line", "ro_compat test-ro-feature r-test"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(common::header_text(&bad.path().join("cli")).contains("ro_compat test-ro-feature r-test"));
+}
+
+/// Two creates of one new store at the same time: one wins, and the header is
+/// whole.
+#[test]
+fn two_creates_of_a_store_make_one_header() {
+    for _ in 0..10 {
+        let dir = TempDir::new().unwrap();
+        let store = dir.path().join("store");
+        let go = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let (store, go) = (store.clone(), std::sync::Arc::clone(&go));
+                std::thread::spawn(move || {
+                    go.wait();
+                    header::create(&store).map_err(|e| e.kind())
+                })
+            })
+            .collect();
+        let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+        assert!(results.contains(&Err(std::io::ErrorKind::AlreadyExists)), "{results:?}");
+        header::parse(&store, &common::header_text(&store)).unwrap();
+    }
+}
+
+/// Run the `slicefs` binary with `args`: (success, stdout and stderr).
+fn slicefs(args: &[&std::ffi::OsStr]) -> (bool, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).args(args).output().unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+}
+
+/// A store that the binary seeds with the hidden option, for the tests of unknown flags.
+fn cli_seeded(line: &str) -> (TempDir, std::path::PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"hello").unwrap();
+    let store = dir.path().join("store");
+    let (ok, text) = slicefs(&["seed".as_ref(), store.as_os_str(), src.as_os_str(), "--format-line".as_ref(), line.as_ref()]);
+    assert!(ok, "seed with --format-line {line:?}: {text}");
+    (dir, store)
+}
+
+/// The hidden `--format-line` option makes a store with an unknown incompat
+/// flag, and every command that opens it refuses it by the name of the flag.
+#[test]
+fn an_unknown_incompat_flag_refuses_the_store() {
+    let (_dir, store) = cli_seeded("incompat test-new-feature r-test");
+    for cmd in ["stats", "scrub", "gc"] {
+        let (ok, text) = slicefs(&[cmd.as_ref(), store.as_os_str()]);
+        assert!(!ok && text.contains("test-new-feature") && text.contains("r-test"), "{cmd}: {text}");
+    }
+}
+
+/// With an unknown ro_compat flag the read commands run and a write command is
+/// refused by the name of the flag.
+#[test]
+fn an_unknown_ro_compat_flag_gives_read_only() {
+    let (_dir, store) = cli_seeded("ro_compat test-ro-feature r-test");
+    let (ok, text) = slicefs(&["stats".as_ref(), store.as_os_str()]);
+    assert!(ok && text.contains("Access           : read-only") && text.contains("ro_compat test-ro-feature"), "{text}");
+    let (ok, text) = slicefs(&["scrub".as_ref(), store.as_os_str()]);
+    assert!(ok, "{text}");
+    let (ok, text) = slicefs(&["gc".as_ref(), store.as_os_str()]);
+    assert!(!ok && text.contains("test-ro-feature"), "{text}");
+}
+
+/// A directory with a FORMAT file that says 9, or 10, is refused by every
+/// command with the number in that file and the words "no migration tool
+/// exists"; no file changes.
+#[test]
+fn a_format_file_store_is_refused_by_number() {
+    for n in [9, 10] {
+        let dir = seeded();
+        let store = dir.path().join("store");
+        plant_format_file(&store, n, "an older store");
+        let before = tree(&store);
+        let mut all = write_commands(dir.path());
+        all.extend(read_commands(dir.path()));
+        all.push(("mount", mount(&store, &StartArgs::default())));
+        assert_refused(&all, &[&format!("store format {n} in a FORMAT file is not supported"), "no migration tool exists"]);
+        assert_eq!(tree(&store), before, "format {n}: the store tree does not change");
+    }
 }

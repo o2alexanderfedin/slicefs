@@ -1,7 +1,8 @@
 //! The layout of a store on the engine (phase 41, plan 41-12): a new store has
 //! the engine spaces and none of the old chunk-store files; FORMAT 10 has the
 //! incompat flag `engine`; the hash and the chunk profile of the store reach
-//! the front; a store of a format below 10 is refused by its number.
+//! the front; a directory with a FORMAT file (an older store) is refused by its
+//! number. The header of a store is the object under the tag `sys/format`.
 
 mod common;
 
@@ -78,9 +79,9 @@ fn lookup(started: &slicefs_cli::mount::Started, path: &str) -> (u64, u64) {
     (ino, size)
 }
 
-/// The text of the FORMAT file of `store`.
+/// The text of the header of `store` (the tag `sys/format`).
 fn format_text(store: &Path) -> String {
-    std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap()
+    common::header_text(store)
 }
 
 #[test]
@@ -97,6 +98,7 @@ fn a_new_store_has_engine_spaces_and_no_old_files() {
     // The engine has files in pack/, and the head log is still in segments/.
     assert!(!common::pack_state(&store).is_empty(), "pack/ holds the objects");
     assert!(store.join("segments").is_dir());
+    assert!(!store.join(FORMAT_FILE).exists(), "the header is in the tag sys/format, not in a file");
 
     // The offline read (the path of a mount, with no FUSE) gives every file.
     let got = read_all(&store, &names(&files));
@@ -104,7 +106,7 @@ fn a_new_store_has_engine_spaces_and_no_old_files() {
         assert!(got == want, "{name}: {} bytes read, {} written", got.len(), want.len());
     }
     // Reading the store makes no old-format file either.
-    for old in ["packs", "index", "MANIFEST", "TRUST"] {
+    for old in ["packs", "index", "MANIFEST", "TRUST", FORMAT_FILE] {
         assert!(!store.join(old).exists(), "a read made {old}");
     }
 }
@@ -165,7 +167,7 @@ fn a_sha256_store_with_16mib_chunks_round_trips() {
     assert!(ids.len() < 400, "{} objects for 100 MiB", ids.len());
 }
 
-/// A directory that holds a FORMAT of the number `n` and nothing else.
+/// A directory that holds a FORMAT file of the number `n` and nothing else.
 fn old_store(n: u32) -> TempDir {
     let dir = TempDir::new().unwrap();
     let text = format!("slicefs-store {n} (an older store)\nnode 000102030405060708090a0b0c0d0e0f\nincompat refs v2.5\nhash blake3-256\n");
@@ -192,22 +194,30 @@ fn open_commands(store: &Path, scratch: &Path) -> Vec<(&'static str, Option<Stri
 
 #[test]
 fn a_format_9_store_is_refused_by_number() {
-    for n in [4, 7, 9] {
+    // Every FORMAT file is refused, also one that says 10: this SliceFS keeps
+    // the header in the engine, so such a directory is not a store of it.
+    for n in [4, 7, 9, 10, 11] {
         let dir = old_store(n);
         let scratch = TempDir::new().unwrap();
-        let before = format_text(dir.path());
+        let before = std::fs::read_to_string(dir.path().join(FORMAT_FILE)).unwrap();
         for (name, err) in open_commands(dir.path(), scratch.path()) {
             let err = err.unwrap_or_else(|| panic!("format {n}: {name} opened the store"));
-            assert!(err.contains(&format!("store format {n} is not supported")), "format {n}: {name}: {err}");
-            assert!(err.contains("no migration tool"), "format {n}: {name}: {err}");
+            assert!(err.contains(&format!("store format {n} in a FORMAT file is not supported")), "format {n}: {name}: {err}");
+            assert!(err.contains("no migration tool exists"), "format {n}: {name}: {err}");
         }
-        assert_eq!(format_text(dir.path()), before, "a refusal does not change the header");
+        assert_eq!(std::fs::read_to_string(dir.path().join(FORMAT_FILE)).unwrap(), before, "a refusal does not change the file");
         assert!(!dir.path().join("pack").exists(), "format {n}: a refusal makes no engine space");
     }
-    // A newer number has its own text.
-    let dir = old_store(11);
+    // A header in the tag with a newer number has its own text.
+    let dir = TempDir::new().unwrap();
+    common::make_header(dir.path(), "slicefs-store 11 (x)\nany other layout\n");
     let err = content::open(dir.path()).err().expect("refused").to_string();
     assert!(err.contains("newer SliceFS") && err.contains("store format 11"), "{err}");
+    // And an older number in the tag is refused with the number.
+    let dir = TempDir::new().unwrap();
+    common::make_header(dir.path(), "slicefs-store 9 (x)\nany other layout\n");
+    let err = content::open(dir.path()).err().expect("refused").to_string();
+    assert!(err.contains("store format 9 is not supported") && err.contains("no migration tool"), "{err}");
 }
 
 /// A store whose header has the unknown hash or the profile above 16 MiB.
@@ -219,12 +229,14 @@ fn an_unknown_hash_and_a_profile_above_16mib_are_refused_with_their_name() {
     seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
     let good = format_text(&store);
 
-    // An unknown hash: every open names it.
-    std::fs::write(store.join(FORMAT_FILE), good.replace("hash blake3-256", "hash md5-fast")).unwrap();
+    // An unknown hash: every open names it. (The header is made with another
+    // hash for its id, so the `hash` line does not name the hash of the id.)
+    let unknown = TempDir::new().unwrap();
+    common::make_header(unknown.path(), &good.replace("hash blake3-256", "hash md5-fast"));
     for (name, err) in [
-        ("content::open", content::open(&store).err().map(|e| e.to_string())),
-        ("content::open_read_only", content::open_read_only(&store).err().map(|e| e.to_string())),
-        ("mount start", start(&store, &StartArgs::default(), None).err().map(|e| e.to_string())),
+        ("content::open", content::open(unknown.path()).err().map(|e| e.to_string())),
+        ("content::open_read_only", content::open_read_only(unknown.path()).err().map(|e| e.to_string())),
+        ("mount start", start(unknown.path(), &StartArgs::default(), None).err().map(|e| e.to_string())),
     ] {
         let err = err.unwrap_or_else(|| panic!("{name}: an unknown hash opened"));
         assert!(err.contains("md5-fast"), "{name}: {err}");
@@ -232,17 +244,19 @@ fn an_unknown_hash_and_a_profile_above_16mib_are_refused_with_their_name() {
 
     // A profile with a max chunk of 32 MiB: the header line is refused.
     let flag = format!("ro_compat {} {}\n", header::CHUNK_PROFILE_FLAG, header::CHUNK_PROFILE_RELEASE);
-    std::fs::write(store.join(FORMAT_FILE), format!("{good}chunks 1048576 4194304 33554432\n{flag}")).unwrap();
+    let big = TempDir::new().unwrap();
+    common::make_header(big.path(), &format!("{good}chunks 1048576 4194304 33554432\n{flag}"));
     for (name, err) in [
-        ("content::open", content::open(&store).err().map(|e| e.to_string())),
-        ("mount start", start(&store, &StartArgs::default(), None).err().map(|e| e.to_string())),
+        ("content::open", content::open(big.path()).err().map(|e| e.to_string())),
+        ("mount start", start(big.path(), &StartArgs::default(), None).err().map(|e| e.to_string())),
     ] {
         let err = err.unwrap_or_else(|| panic!("{name}: a 32 MiB profile opened"));
         assert!(err.contains("bad chunks line") && err.contains("33554432"), "{name}: {err}");
     }
     // The largest profile that is allowed (max 16 MiB) opens.
-    std::fs::write(store.join(FORMAT_FILE), format!("{good}chunks 1048576 4194304 16777216\n{flag}")).unwrap();
-    content::open(&store).unwrap();
+    let ok = TempDir::new().unwrap();
+    common::make_header(ok.path(), &format!("{good}chunks 1048576 4194304 16777216\n{flag}"));
+    assert_eq!(content::open(ok.path()).unwrap().profile().max(), 16 << 20);
 }
 
 #[test]

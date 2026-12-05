@@ -1546,9 +1546,16 @@ mod tests {
         let result = run_scrub(store, true);
         assert!(result.is_ok(), "the objects verify with their hash: {result:?}");
 
-        let marker = std::fs::read_to_string(store.join(crate::content::FORMAT_FILE)).unwrap();
-        std::fs::write(store.join(crate::content::FORMAT_FILE), marker.replace("test-keyed-blake3", "no-such-hash")).unwrap();
-        let err = run_scrub(store, true).unwrap_err().to_string();
+        // A header that names a hash that this SliceFS does not know (a header
+        // is never rewritten, so this is a second store): it is refused, and
+        // the message names the hash.
+        let marker = crate::header::read(store).unwrap().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(other.path().join("segments")).unwrap();
+        let mut engine = chunk_store::engine::dir_store(other.path()).unwrap();
+        engine.hasher = chunk_store::hasher_by_name("test-keyed-blake3").unwrap();
+        crate::header::create_text(other.path(), &engine, &marker.replace("test-keyed-blake3", "no-such-hash")).unwrap();
+        let err = run_scrub(other.path(), true).unwrap_err().to_string();
         assert!(err.contains("no-such-hash"), "{err}");
     }
 }

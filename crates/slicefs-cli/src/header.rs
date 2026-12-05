@@ -1,10 +1,16 @@
-//! The store header: the text file `<store>/FORMAT`.
+//! The store header: the text object under the create-once tag `sys/format`.
 //!
-//! The first line names the store format (`slicefs-store 10 ...`). Each
-//! later line is one item: the store setting `node <hex>` (the random ID of
-//! the store, 16 bytes, with the incompat flag `refs`), the store setting
-//! `hash <name>` (the write
-//! hash), the store setting `chunks <min> <avg> <max>` (the chunk profile,
+//! The header is an engine object of kind `K_FORMAT` (10), named by the tag
+//! [`FORMAT_TAG`]. There is no `FORMAT` file. The id of the object is made
+//! with the hash of the store, so its first byte (the tag byte of the id)
+//! names the hash: an open reads the tag, sets the hash of the engine store
+//! from that byte, and only then reads the object and any other object.
+//!
+//! The first line of the text names the store format (`slicefs-store 10 ...`).
+//! Each later line is one item: the store setting `node <hex>` (the random ID
+//! of the store, 16 bytes, with the incompat flag `refs`), the store setting
+//! `hash <name>` (the hash of the store; it must be the hash of the id of the
+//! header), the store setting `chunks <min> <avg> <max>` (the chunk profile,
 //! with the ro_compat flag `chunk-profile`), the store setting
 //! `boundary-salt <hex>` (the key of the boundary hash of the metadata
 //! trees, with the ro_compat flag `boundary-salt`), or a feature flag `<class> <name> <release>`, where the class is
@@ -16,14 +22,32 @@
 //! unknown ro_compat flag gives read-only access (a write is refused), an
 //! unknown compat flag changes nothing. A line of an unknown kind is
 //! allowed only next to an unknown flag (it belongs to that feature).
+//!
+//! A tag is made one time, so the header of a store never changes. A directory
+//! with a `FORMAT` file (the header of an older SliceFS) is refused with the
+//! number in that file.
+//!
+//! A rehash copy (`rehash-of` line) is not done until the create-once tag
+//! [`REHASH_DONE_TAG`] exists; until then every open is refused.
 
 use std::io::Read;
 use std::path::Path;
 
-use chunk_store::{ChunkProfile, ObjectHasher, DEFAULT_HASHER};
+use chunk_store::engine::dir_store;
+use chunk_store::{hasher_by_tag, ChunkProfile, ObjectHasher, DEFAULT_HASHER};
+use metadata::kinds::{K_CHUNK, K_FORMAT};
+use storage_engine::{Reader, Store, Writer};
 
-/// The header file in the store root.
+/// The header file of an older store (format 9 and before, and the first
+/// build of format 10). This build never writes it: a directory that has it is
+/// refused.
 pub const FORMAT_FILE: &str = "FORMAT";
+/// The create-once tag of the header of a store.
+pub const FORMAT_TAG: &str = "sys/format";
+/// The create-once tag of a finished rehash copy (`slicefs rehash SRC DST`),
+/// made last. A copy that has a `rehash-of` line and no such tag is not done
+/// and does not open.
+pub const REHASH_DONE_TAG: &str = "sys/rehash-done";
 /// The store format number that this build reads and writes.
 pub const FORMAT_NUMBER: u32 = 10;
 /// The first line that this build writes.
@@ -67,10 +91,6 @@ pub const ENGINE_FLAG: &str = "engine";
 /// The release word of the `engine` flag: the first release that writes it
 /// (the milestone v2.5). Tests use this constant, never its text.
 pub const ENGINE_RELEASE: &str = "v2.5";
-/// The marker file of a finished rehash copy (`slicefs rehash SRC DST`), in
-/// the root of the new store. It is written last, so a copy that has a
-/// `rehash-of` line and no such file is not done and does not open.
-pub const REHASH_DONE_FILE: &str = "REHASH-DONE";
 /// The feature flags that this build knows (Phase 22: `chunk-profile`;
 /// Phase 23: `hash-sha256`; Phase 25: `boundary-salt`; Phase 31: `refs`; Phase 41:
 /// `engine`). Add
@@ -258,7 +278,7 @@ pub enum Line {
     Flag(Flag),
     /// `rehash-of <32 lowercase hex>`: this store is a copy that `slicefs
     /// rehash` writes from the store with that node ID. The store opens only
-    /// when the copy is done (the file [`REHASH_DONE_FILE`] is there).
+    /// when the copy is done (the tag [`REHASH_DONE_TAG`] is there).
     RehashOf([u8; 16]),
     /// A line of a kind that this build does not know, as it is.
     Other(String),
@@ -384,7 +404,33 @@ pub struct Opened {
 
 fn msg_no_header(store: &Path) -> String {
     let store = store.display();
-    format!("{store} has data but no store header (the file FORMAT is missing). This SliceFS does not open a store with no header.")
+    format!("{store} has data but no store header (the tag sys/format is missing). This SliceFS does not open a store with no header.")
+}
+
+/// The refusal of a directory that has a `FORMAT` file: the store of an older
+/// SliceFS. It names the number in the file and says that no tool converts the
+/// store.
+pub fn msg_format_file(store: &Path, n: u32) -> String {
+    let store = store.display();
+    format!("{store}: store format {n} in a FORMAT file is not supported: this SliceFS keeps the format in the store engine; no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).")
+}
+
+/// The refusal of a second create of the header: the tag exists.
+pub fn msg_store_exists(store: &Path) -> String {
+    let store = store.display();
+    format!("{store}: the store exists: sys/format is there. A store is made one time: use a new directory.")
+}
+
+/// The refusal of a header whose `hash` line names another hash than the id of
+/// the header object.
+pub fn msg_hash_id_differs(store: &Path, line: &str, id: &str) -> String {
+    let store = store.display();
+    format!("{store}: the header says hash {line}, but its object id is made with {id}. The store is damaged or was edited.")
+}
+
+fn msg_bad_format_object(store: &Path, what: &str) -> String {
+    let store = store.display();
+    format!("{store}: the tag sys/format is not a store header: {what}")
 }
 
 /// The refusal of a store of a format below [`FORMAT_NUMBER`]. It names the
@@ -494,21 +540,100 @@ fn refuse(msg: String) -> std::io::Error {
 
 // ── Read, parse, decide ───────────────────────────────────────────────────────
 
-/// Read the header text of `store` (`None`: no header file). Reads at most
-/// [`MAX_HEADER`] + 1 bytes: a larger file or one that is not UTF-8 is an
-/// error.
-pub fn read(store: &Path) -> std::io::Result<Option<String>> {
+/// An engine error as an I/O error (the text of the engine error stays).
+fn engine_io(e: storage_engine::Error) -> std::io::Error {
+    std::io::Error::other(chunk_store::engine::map_err(e))
+}
+
+/// Refuse a directory that has a `FORMAT` file: the header of an older
+/// SliceFS. The message names the number in the first line of the file.
+fn refuse_format_file(store: &Path) -> std::io::Result<()> {
     let f = match std::fs::File::open(store.join(FORMAT_FILE)) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
     let mut bytes = Vec::new();
-    f.take(MAX_HEADER as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_HEADER {
-        return Err(refuse(msg_too_large(store)));
+    f.take(256).read_to_end(&mut bytes)?;
+    let line = bytes.split(|&b| b == b'\n').next().unwrap_or(&[]);
+    Err(refuse(match first_line_number(line) {
+        Some(n) => msg_format_file(store, n),
+        None => msg_unknown_format(store, &String::from_utf8_lossy(line)),
+    }))
+}
+
+/// Read the header text of `store` (`None`: no header). A directory with a
+/// `FORMAT` file is refused first ([`msg_format_file`]). A directory that is
+/// no engine store (no `name/`) has no header, and nothing is made in it: a
+/// read writes nothing.
+///
+/// Reads at most [`MAX_HEADER`] bytes: a larger text, one that is not UTF-8
+/// and one whose `hash` line is not the hash of its id are errors
+/// ([`read_text`]).
+pub fn read(store: &Path) -> std::io::Result<Option<String>> {
+    refuse_format_file(store)?;
+    // `dir_store` makes the engine directories, so it comes last.
+    if !store.join("name").is_dir() {
+        return Ok(None);
     }
-    String::from_utf8(bytes).map(Some).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, msg_not_text(store)))
+    read_text(store, &dir_store(store).map_err(std::io::Error::other)?)
+}
+
+/// The header text of the engine store `engine` (`None`: the tag
+/// [`FORMAT_TAG`] is not there). `label` names the store in messages.
+///
+/// The first byte of the id of the object names the hash of the store, so the
+/// hash of a copy of `engine` is set from it before the object is read. The
+/// `hash` line of the text must name the same hash.
+pub fn read_text(label: &Path, engine: &Store) -> std::io::Result<Option<String>> {
+    let commit = match engine.tag(FORMAT_TAG) {
+        Ok(commit) => commit,
+        Err(storage_engine::Error::NotFound) => return Ok(None),
+        Err(e) => return Err(engine_io(e)),
+    };
+    if commit.kind != K_FORMAT {
+        return Err(refuse(msg_bad_format_object(label, &format!("its kind is {}, not {K_FORMAT}", commit.kind))));
+    }
+    let hasher = hasher_by_tag(commit.root.tag())
+        .ok_or_else(|| refuse(msg_bad_format_object(label, &format!("the id tag byte {:#04x} names no hash that this SliceFS knows", commit.root.tag()))))?;
+    let mut engine = engine.clone();
+    engine.hasher = hasher;
+    let bytes = Reader::open_tag(&engine, FORMAT_TAG, false).and_then(|r| r.get(&commit.root)).map_err(engine_io)?;
+    if bytes.len() > MAX_HEADER {
+        return Err(refuse(msg_too_large(label)));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, msg_not_text(label)))?;
+    let line = text.lines().find_map(|l| l.strip_prefix("hash ")).unwrap_or(DEFAULT_HASHER.name());
+    if line != hasher.name() {
+        return Err(refuse(msg_hash_id_differs(label, line, hasher.name())));
+    }
+    Ok(Some(text))
+}
+
+/// The parsed header of `store`, with no decision on its flags (`None`: no
+/// header). For the commands that make a store, and for a rehash copy that is
+/// not done.
+pub fn read_parsed(store: &Path) -> std::io::Result<Option<Header>> {
+    read(store)?.map(|text| parse(store, &text)).transpose()
+}
+
+/// True when the rehash copy `store` is done: the tag [`REHASH_DONE_TAG`]
+/// exists. A directory with no engine store is not done. An engine error is an
+/// error, never "not done".
+pub fn rehash_done(store: &Path) -> std::io::Result<bool> {
+    if !store.join("name").is_dir() {
+        return Ok(false);
+    }
+    rehash_done_in(&dir_store(store).map_err(std::io::Error::other)?)
+}
+
+/// [`rehash_done`] for an engine store.
+pub fn rehash_done_in(engine: &Store) -> std::io::Result<bool> {
+    match engine.tag(REHASH_DONE_TAG) {
+        Ok(_) => Ok(true),
+        Err(storage_engine::Error::NotFound) => Ok(false),
+        Err(e) => Err(engine_io(e)),
+    }
 }
 
 /// Parse the header text of `store`. The first line must be
@@ -709,7 +834,7 @@ fn first_line_number(first: &[u8]) -> Option<u32> {
 pub fn decide(store: &Path, header: &Header, want: Want) -> std::io::Result<Access> {
     // A rehash copy that is not done never opens: its head may name objects
     // that are not written yet.
-    if header.rehash_of().is_some() && !store.join(REHASH_DONE_FILE).exists() {
+    if header.rehash_of().is_some() && !rehash_done(store)? {
         return Err(refuse(msg_copy_not_done(store)));
     }
     decide_flags(store, header, want)
@@ -718,7 +843,8 @@ pub fn decide(store: &Path, header: &Header, want: Want) -> std::io::Result<Acce
 /// The part of [`decide`] that reads the flags (and not the done rule of a
 /// rehash copy): `slicefs rehash` opens the copy that it writes with it.
 fn decide_flags(store: &Path, header: &Header, want: Want) -> std::io::Result<Access> {
-    let unknown: Vec<&Flag> = header.flags().filter(|f| !KNOWN_FLAGS.contains(&f.name.as_str())).collect();
+    let known = |f: &Flag| KNOWN_FLAGS.contains(&f.name.as_str()) || is_known_in_test(store, &f.name);
+    let unknown: Vec<&Flag> = header.flags().filter(|f| !known(f)).collect();
     let incompat: Vec<String> = unknown
         .iter()
         .filter(|f| f.class == Class::Incompat)
@@ -745,14 +871,63 @@ fn decide_flags(store: &Path, header: &Header, want: Want) -> std::io::Result<Ac
     Ok(Access::ReadWrite)
 }
 
+/// A flag that a test says this build knows for one store (see [`testing`]).
+#[cfg(test)]
+fn is_known_in_test(store: &Path, name: &str) -> bool {
+    testing::is_known(store, name)
+}
+
+/// Without `cfg(test)` no flag is known for a test.
+#[cfg(not(test))]
+fn is_known_in_test(_store: &Path, _name: &str) -> bool {
+    false
+}
+
+/// What a unit test does instead of a rewrite of the header (a header is a
+/// create-once tag): a flag of the header is "known" for one store, as if this
+/// build were a newer SliceFS that knows the flag. The store is named by its
+/// path (as `std::fs::canonicalize` gives it, when that works), so tests that
+/// run in parallel on their own stores do not see each other.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static KNOWN: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+    fn key(store: &Path) -> PathBuf {
+        std::fs::canonicalize(store).unwrap_or_else(|_| store.to_path_buf())
+    }
+
+    /// This build knows the flag `name` in the header of `store`.
+    pub(crate) fn know_flag(store: &Path, name: &str) {
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        known.push((key(store), name.to_string()));
+    }
+
+    /// This build does not know the flag `name` in the header of `store` (any
+    /// more).
+    pub(crate) fn forget_flag(store: &Path, name: &str) {
+        let key = key(store);
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        known.retain(|(s, n)| !(*s == key && n == name));
+    }
+
+    pub(crate) fn is_known(store: &Path, name: &str) -> bool {
+        let key = key(store);
+        let known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        known.iter().any(|(s, n)| *s == key && n == name)
+    }
+}
+
 /// The one check of the store header: read it, parse it, decide.
 ///
-/// No header: a store with data (an entry in `pack/` or `segments/`) is
-/// refused, for every `want`. A store with no data is new: with
-/// `Want::Write` it gets a new header ([`create`]) and the check goes on
-/// with it; with `Want::Read` or `Want::Mount` nothing is written and the
-/// access is read and write (`header: None`; a mount needs `segments/`, and
-/// `load_store` refuses a store with no committed state).
+/// No header: a store with data (an entry in `segments/`, or a tag or a
+/// branch that is not the header) is refused, for every `want`. A store with
+/// no data is new: with `Want::Write` it gets a new header ([`create`]) and
+/// the check goes on with it; with `Want::Read` or `Want::Mount` nothing is
+/// written and the access is read and write (`header: None`; a mount needs
+/// `segments/`, and `load_store` refuses a store with no committed state).
 pub fn check(store: &Path, want: Want) -> std::io::Result<Opened> {
     check_with(store, want, DEFAULT_HASHER, ChunkProfile::DEFAULT, None)
 }
@@ -761,20 +936,41 @@ pub fn check(store: &Path, want: Want) -> std::io::Result<Opened> {
 /// `profile` (`--chunk-profile`) and `salt` (`--boundary-salt`). The salt
 /// is used only for the header of a new store.
 pub fn check_with(store: &Path, want: Want, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>) -> std::io::Result<Opened> {
+    check_with_lines(store, want, hasher, profile, salt, &[])
+}
+
+/// [`check_with`], where a new store also gets the lines `lines` at the end of
+/// its header (the hidden option `--format-line` of `seed`, for the tests of
+/// unknown flags). The whole text is parsed first: a bad line makes nothing.
+/// The lines are the flags that the caller chose for the store, so a store
+/// that this call makes with lines is not decided: its flags do not refuse the
+/// command that made it.
+pub fn check_with_lines(
+    store: &Path,
+    want: Want,
+    hasher: &dyn ObjectHasher,
+    profile: ChunkProfile,
+    salt: Option<[u8; 32]>,
+    lines: &[String],
+) -> std::io::Result<Opened> {
+    let mut made = false;
     let text = match read(store)? {
         Some(text) => text,
         None if has_data(store)? => return Err(refuse(msg_no_header(store))),
         None if want == Want::Write => {
-            match create_with(store, hasher, profile, salt) {
-                Ok(()) => {}
+            match create_with(store, hasher, profile, salt, lines) {
+                Ok(()) => made = true,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
-            read(store)?.ok_or_else(|| refuse(format!("{}/FORMAT is missing after its write", store.display())))?
+            read(store)?.ok_or_else(|| refuse(format!("{}: the tag sys/format is missing after its write", store.display())))?
         }
         None => return Ok(Opened { header: None, access: Access::ReadWrite }),
     };
     let header = parse(store, &text)?;
+    if made && !lines.is_empty() {
+        return Ok(Opened { header: Some(header), access: Access::ReadWrite });
+    }
     let access = decide(store, &header, want)?;
     Ok(Opened { header: Some(header), access })
 }
@@ -787,16 +983,20 @@ pub fn check_copy_target(store: &Path) -> std::io::Result<Header> {
     let text = read(store)?.ok_or_else(|| refuse(msg_no_header(store)))?;
     let header = parse(store, &text)?;
     if header.rehash_of().is_none() {
-        return Err(refuse(format!("{} is not a copy that slicefs rehash writes (its FORMAT has no rehash-of line)", store.display())));
+        return Err(refuse(format!("{} is not a copy that slicefs rehash writes (its header has no rehash-of line)", store.display())));
     }
     decide_flags(store, &header, Want::Write)?;
     Ok(header)
 }
 
-/// True when `pack/` or `segments/` of `store` has an entry (a missing or
-/// empty directory is no data). Reads one entry of each, not the full list.
-fn has_data(store: &Path) -> std::io::Result<bool> {
-    for dir in ["pack", "segments"] {
+/// True when `store` holds data that no header names: an entry in `segments/`
+/// (the head log), or a tag or a branch (`name/`, `branch/`). Packs alone are
+/// no data: a crash between the upload of the pack of the header and the
+/// publish of its tag leaves a pack that nothing names, and the store is still
+/// new. A missing or empty directory is no data. Reads one entry of each, not
+/// the full list.
+pub fn has_data(store: &Path) -> std::io::Result<bool> {
+    for dir in ["segments", "name", "branch"] {
         match std::fs::read_dir(store.join(dir)) {
             Ok(mut entries) => {
                 if entries.next().transpose()?.is_some() {
@@ -808,6 +1008,24 @@ fn has_data(store: &Path) -> std::io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// True when everything in the directory `store` is a directory that the engine
+/// makes when it opens a store (`pack`, `name`, `lease`, `gc`, `branch`,
+/// `moved`, `temp`, and `local` for the scratch space) and the store has no
+/// data ([`has_data`]). It is what a crash leaves between the first write of
+/// the header and its publish: the directory is new, and the same command may
+/// make the store in it. A directory with any other entry is somebody's own.
+pub fn only_engine_leftovers(store: &Path) -> std::io::Result<bool> {
+    const ENGINE_DIRS: [&str; 8] = ["pack", "name", "lease", "gc", "branch", "moved", "temp", "local"];
+    for entry in std::fs::read_dir(store)? {
+        let entry = entry?;
+        let is_dir = entry.file_type()?.is_dir();
+        if !is_dir || !ENGINE_DIRS.iter().any(|d| entry.file_name() == *d) {
+            return Ok(false);
+        }
+    }
+    Ok(!has_data(store)?)
 }
 
 // ── Store lock ────────────────────────────────────────────────────────────────
@@ -915,115 +1133,197 @@ pub fn store_lock_held(store: &Path) -> bool {
 
 // ── Write ─────────────────────────────────────────────────────────────────────
 
-/// Make the header of a new store: the first step of a new store, before
-/// `pack/` or `segments/` exist. Makes the store directory if needed and
-/// writes [`marker`]`(DEFAULT_HASHER, node)` durably, with a new random node ID. Refuses (`AlreadyExists`)
-/// when FORMAT exists; the file stays as it is. Safe for parallel creates:
-/// the header is written to a temp file of its own, synced, and installed
-/// with a hard link, which never replaces a FORMAT that another create
-/// installed first. Tests that build a store with `StoreIo::open` or
-/// `ChunkStore::open` call it first.
+/// Make the header of a new store: the tag [`FORMAT_TAG`] with the text of
+/// [`marker`]`(DEFAULT_HASHER, node)` and a new random node ID. Makes the store
+/// directory if needed. Refuses (`AlreadyExists`) when the tag exists; the
+/// store stays as it is. Safe for parallel creates: the tag is create-once, so
+/// one create wins and the others get `AlreadyExists`. Tests that build a store
+/// with `StoreIo::open` or `ChunkStore::open` call it first.
 pub fn create(store: &Path) -> std::io::Result<()> {
-    create_with(store, DEFAULT_HASHER, ChunkProfile::DEFAULT, None)
+    create_with(store, DEFAULT_HASHER, ChunkProfile::DEFAULT, None, &[])
 }
 
-/// [`create`] with the header [`marker_with_salt`]`(hasher, profile, salt, node)`.
-fn create_with(store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>) -> std::io::Result<()> {
-    std::fs::create_dir_all(store)?;
+/// [`create`] with the header [`marker_with_salt`]`(hasher, profile, salt, node)`
+/// and the lines `lines` after it. The text is parsed before anything is
+/// written, so a bad line makes nothing.
+fn create_with(store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, lines: &[String]) -> std::io::Result<()> {
+    let known = hasher_by_tag(hasher.tag()).ok_or_else(|| refuse(format!("the hash {} is not a hash that this SliceFS knows", hasher.name())))?;
     let node = crate::content::random_bytes::<16>()?;
-    install_new(store, &marker_with_salt(hasher, profile, salt, node))
+    let mut text = marker_with_salt(hasher, profile, salt, node);
+    for line in lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    parse(store, &text)?;
+    install_new(store, known, &text)
 }
 
-/// Install `text` as the new FORMAT of `store` (see [`create`]).
-fn install_new(store: &Path, text: &str) -> std::io::Result<()> {
-    let format = store.join(FORMAT_FILE);
-    if format.exists() {
-        return Err(already_exists(store));
-    }
-    let tmp = write_tmp(store, text)?;
-    let linked = match std::fs::hard_link(&tmp, &format) {
-        // A file system with no hard links: the rename of before (it can
-        // replace a header that a parallel create wrote at the same time).
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists && !format.exists() => std::fs::rename(&tmp, &format),
-        r => r,
-    };
-    let _ = std::fs::remove_file(&tmp);
-    match linked {
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(already_exists(store)),
-        Err(e) => Err(e),
-        Ok(()) => std::fs::File::open(store)?.sync_all(),
-    }
-}
-
-/// Make the header of the new store of `slicefs rehash` ([`marker_copy`])
-/// durably, before `pack/` or `segments/` exist. Refuses (`AlreadyExists`)
-/// when FORMAT exists, as [`create`] does.
-pub fn create_copy(store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, node: [u8; 16]) -> std::io::Result<()> {
+/// Make the header `text` of `store`, with the ids of the engine store made by
+/// `hasher`. The first step of a new store: no tree is written before it.
+fn install_new(store: &Path, hasher: &'static dyn ObjectHasher, text: &str) -> std::io::Result<()> {
+    refuse_format_file(store)?;
     std::fs::create_dir_all(store)?;
-    install_new(store, &marker_copy(hasher, profile, salt, node))
+    let mut engine = dir_store(store).map_err(std::io::Error::other)?;
+    engine.hasher = hasher;
+    create_text(store, &engine, text)
 }
 
-/// Write the file [`REHASH_DONE_FILE`] of `store` durably: a synced temp file
-/// renamed into place, then a sync of the directory. The last step of a copy.
-pub fn write_done(store: &Path) -> std::io::Result<()> {
-    use std::io::Write;
-    let tmp = store.join(format!("{REHASH_DONE_FILE}.tmp.{}", std::process::id()));
-    let written = std::fs::File::create(&tmp).and_then(|mut f| {
-        f.write_all(b"done\n")?;
-        f.sync_all()
-    });
-    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, store.join(REHASH_DONE_FILE))) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+/// Put `text` into `engine` as the header: one object of kind `K_FORMAT`,
+/// named by the create-once tag [`FORMAT_TAG`]. Its id is made with the hash
+/// of `engine` (`Store::hasher`). The tag is looked at first, so a second
+/// create changes nothing (it does not open a writer); a create that loses a
+/// race gets `NameTaken` from the engine. Both are `AlreadyExists`.
+pub fn create_text(label: &Path, engine: &Store, text: &str) -> std::io::Result<()> {
+    create_bytes(label, engine, text.as_bytes())
+}
+
+/// [`create_text`] for the bytes of the object (a test makes a header that is
+/// not UTF-8).
+fn create_bytes(label: &Path, engine: &Store, bytes: &[u8]) -> std::io::Result<()> {
+    match engine.tag(FORMAT_TAG) {
+        Ok(_) => return Err(already_exists(label)),
+        Err(storage_engine::Error::NotFound) => {}
+        Err(e) => return Err(engine_io(e)),
     }
-    std::fs::File::open(store)?.sync_all()
+    let writer = Writer::open(engine).map_err(engine_io)?;
+    let id = writer.put(bytes).map_err(engine_io)?;
+    match writer.publish(FORMAT_TAG, id, K_FORMAT, &[]) {
+        Ok(_) => writer.close().map_err(engine_io),
+        Err(storage_engine::Error::NameTaken) => {
+            let _ = writer.close();
+            Err(already_exists(label))
+        }
+        Err(e) => Err(engine_io(e)),
+    }
+}
+
+/// Make the header of the new store of `slicefs rehash` ([`marker_copy`]),
+/// before the first object of the copy. Refuses (`AlreadyExists`) when the tag
+/// exists, as [`create`] does.
+pub fn create_copy(store: &Path, hasher: &'static dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, node: [u8; 16]) -> std::io::Result<()> {
+    install_new(store, hasher, &marker_copy(hasher, profile, salt, node))
+}
+
+/// Make the tag [`REHASH_DONE_TAG`] through the front `cs` of the copy: the
+/// last step of a copy. The tag is create-once; it names a small object, and
+/// the publish makes the objects of the front durable first.
+pub fn write_done(cs: &chunk_store::ChunkStore) -> std::io::Result<()> {
+    let id = cs.put(b"done\n").map_err(std::io::Error::other)?;
+    cs.publish_tag(REHASH_DONE_TAG, id, K_CHUNK).map_err(std::io::Error::other)
 }
 
 fn already_exists(store: &Path) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{}/FORMAT exists", store.display()))
-}
-
-/// Write `header` as the header of `store`, durably (see [`write_text`]).
-pub fn write_header(store: &Path, header: &Header) -> std::io::Result<()> {
-    write_text(store, &header.to_text())
-}
-
-/// Write `text` as the header of `store` durably: a synced temp file
-/// renamed over the old header, then a sync of the directory. A power loss
-/// leaves the old header or the new one, never an empty or torn file.
-fn write_text(store: &Path, text: &str) -> std::io::Result<()> {
-    let tmp = write_tmp(store, text)?;
-    if let Err(e) = std::fs::rename(&tmp, store.join(FORMAT_FILE)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    std::fs::File::open(store)?.sync_all()
-}
-
-/// Write `text` to a new temp file in `store` and sync it. The name
-/// (`FORMAT.tmp.<pid>.<n>`) is unique to this process and this call, so two
-/// writers never write the same temp file. On an error the file is removed.
-fn write_tmp(store: &Path, text: &str) -> std::io::Result<std::path::PathBuf> {
-    use std::io::Write;
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = store.join(format!("{FORMAT_FILE}.tmp.{}.{n}", std::process::id()));
-    let written = std::fs::File::options().write(true).create_new(true).open(&tmp).and_then(|mut f| {
-        f.write_all(text.as_bytes())?;
-        f.sync_all()
-    });
-    match written {
-        Ok(()) => Ok(tmp),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+    std::io::Error::new(std::io::ErrorKind::AlreadyExists, msg_store_exists(store))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Make the header `text` in `dir` (a store that is new), with the hash
+    /// that its `hash` line names.
+    fn install(dir: &Path, text: &str) {
+        let hasher = text.lines().find_map(|l| l.strip_prefix("hash ")).and_then(chunk_store::hasher_by_name).unwrap_or(DEFAULT_HASHER);
+        install_new(dir, hasher, text).unwrap();
+    }
+
+    /// An engine store in RAM, and the folder of its scratch space.
+    fn mem_engine() -> (std::sync::Arc<storage::mem_shared::MemShared>, Store, tempfile::TempDir) {
+        let mem = std::sync::Arc::new(storage::mem_shared::MemShared::new());
+        let scratch = tempfile::tempdir().unwrap();
+        let store = Store::new(mem.clone(), mem.clone(), scratch.path().to_path_buf());
+        (mem, store, scratch)
+    }
+
+    /// The header goes through any engine store, not only a directory: it is
+    /// made once, comes back as it went in, and a second create is refused
+    /// before a writer opens.
+    #[test]
+    fn the_header_goes_through_any_engine_store() {
+        let (mem, store, _scratch) = mem_engine();
+        let label = Path::new("mem");
+        assert_eq!(read_text(label, &store).unwrap(), None, "no tag, no header");
+        let text = format!("{FORMAT}{NODES}{HASH}");
+        create_text(label, &store, &text).unwrap();
+        assert_eq!(read_text(label, &store).unwrap(), Some(text.clone()));
+        let packs = mem.pack_count();
+        let err = create_text(label, &store, &format!("{text}{COMPAT}")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(err.to_string(), msg_store_exists(label));
+        assert_eq!(mem.pack_count(), packs, "a refused create writes no pack");
+        assert_eq!(read_text(label, &store).unwrap(), Some(text), "the header is the same");
+    }
+
+    /// A tag `sys/format` that is not a header is refused with what is wrong:
+    /// another kind, or an id whose tag byte names no hash that this build
+    /// knows.
+    #[test]
+    fn a_tag_that_is_not_a_header_is_refused() {
+        let label = Path::new("mem");
+        // Another kind.
+        let (_mem, store, _scratch) = mem_engine();
+        let w = Writer::open(&store).unwrap();
+        let id = w.put(format!("{FORMAT}{NODES}{HASH}").as_bytes()).unwrap();
+        w.publish(FORMAT_TAG, id, metadata::kinds::K_ROOT, &[]).unwrap();
+        w.close().unwrap();
+        let err = read_text(label, &store).unwrap_err().to_string();
+        assert!(err.contains("not a store header") && err.contains("its kind is 3"), "{err}");
+
+        // An id with a tag byte that no hash has.
+        struct Odd;
+        impl ObjectHasher for Odd {
+            fn name(&self) -> &'static str {
+                "odd"
+            }
+            fn tag(&self) -> u8 {
+                0x77
+            }
+            fn digest(&self, data: &[u8]) -> [u8; 32] {
+                *blake3::hash(data).as_bytes()
+            }
+        }
+        let (_mem, mut store, _scratch) = mem_engine();
+        store.hasher = &Odd;
+        create_text(label, &store, &format!("{FORMAT}{NODES}{HASH}")).unwrap();
+        let err = read_text(label, &store).unwrap_err().to_string();
+        assert!(err.contains("not a store header") && err.contains("0x77"), "{err}");
+    }
+
+    /// A backend that fails is an error, never "no header": a read that fails
+    /// does not make a store look new, and a create that fails leaves no tag.
+    #[test]
+    fn a_backend_that_fails_is_an_error_and_not_a_missing_header() {
+        use storage::mem_shared::Switch;
+        let (mem, store, _scratch) = mem_engine();
+        let label = Path::new("mem");
+        let text = format!("{FORMAT}{NODES}{HASH}");
+        mem.fail_writes(true);
+        assert!(create_text(label, &store, &text).is_err(), "the pack write fails");
+        assert!(mem.fired(Switch::FailWrites) > 0);
+        mem.fail_writes(false);
+        assert_eq!(read_text(label, &store).unwrap(), None, "a failed create left no tag");
+
+        create_text(label, &store, &text).unwrap();
+        mem.fail_reads(true);
+        assert!(read_text(label, &store).is_err(), "a failed read is not a missing header");
+        assert!(mem.fired(Switch::FailReads) > 0);
+        mem.fail_reads(false);
+        assert_eq!(read_text(label, &store).unwrap(), Some(text));
+    }
+
+    /// The done tag of a rehash copy, on an engine store: not there, then made
+    /// once through a front, then there.
+    #[test]
+    fn the_done_tag_is_made_once_through_a_front() {
+        let (mem, store, _scratch) = mem_engine();
+        assert!(!rehash_done_in(&store).unwrap());
+        let cs = chunk_store::ChunkStore::on_mem(mem, chunk_store::Options::default()).unwrap();
+        write_done(&cs).unwrap();
+        assert!(rehash_done_in(&store).unwrap());
+        let err = write_done(&cs).unwrap_err().to_string();
+        assert!(err.contains("name is taken"), "{err}");
+        cs.close().unwrap();
+    }
 
     /// A copy of the handle of the store lock, as a child process that
     /// another thread starts holds until its exec ends, does not keep the
@@ -1089,7 +1389,7 @@ mod tests {
     }
 
     /// WR-01: two parallel creates of the same new store both succeed and
-    /// agree on one full header; no temp file stays.
+    /// agree on one full header; the tag is create-once.
     #[test]
     fn two_parallel_creates_of_a_new_store_agree() {
         for _ in 0..20 {
@@ -1110,8 +1410,8 @@ mod tests {
             }
             let text = read(&store).unwrap().unwrap();
             assert_eq!(text, marker(DEFAULT_HASHER, parse(&store, &text).unwrap().node().unwrap()));
-            let names: Vec<_> = std::fs::read_dir(&store).unwrap().map(|e| e.unwrap().file_name()).collect();
-            assert_eq!(names, [FORMAT_FILE], "only FORMAT is in the store");
+            assert!(!store.join(FORMAT_FILE).exists(), "no FORMAT file is in the store");
+            assert!(dir_store(&store).unwrap().tag(FORMAT_TAG).is_ok(), "the tag is the one header");
         }
     }
 
@@ -1123,7 +1423,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let store = d.path().join("store");
         crate::content::open(&store).unwrap();
-        let text = read(&store).unwrap().expect("FORMAT exists");
+        let text = read(&store).unwrap().expect("the header exists");
         let h = parse(&store, &text).unwrap();
         let node = h.node().expect("a node line");
         assert_eq!(text, marker(DEFAULT_HASHER, node));
@@ -1135,12 +1435,11 @@ mod tests {
         let other_text = read(&other).unwrap().unwrap();
         assert_eq!(other_text, marker(DEFAULT_HASHER, parse(&other, &other_text).unwrap().node().unwrap()));
         assert_ne!(other_text, text, "each store gets its own node ID");
-        assert!(!other.join("pack").exists() && !other.join("segments").exists(), "create makes no pack/ and no segments/");
-        let kept = format!("{other_text}{COMPAT}");
-        std::fs::write(other.join(FORMAT_FILE), &kept).unwrap();
+        assert!(!other.join(FORMAT_FILE).exists() && !other.join("segments").exists(), "create makes no FORMAT file and no segments/");
         let err = create(&other).expect_err("a second create is refused");
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(read(&other).unwrap(), Some(kept), "the header is the same");
+        assert!(err.to_string().contains("the store exists: sys/format is there"), "{err}");
+        assert_eq!(read(&other).unwrap(), Some(other_text), "the header is the same");
     }
 
     /// [Number parse]: the number of the first line is parsed; its free text
@@ -1210,31 +1509,63 @@ mod tests {
         assert!(err.contains("line 6: bad feature flag line"), "{err}");
     }
 
-    /// [New store]: data (an entry in `pack/` or `segments/`) and no header
-    /// is refused for every `Want`; with no data, only `Want::Write` writes
-    /// the header.
+    /// [New store]: data (an entry in `segments/`, or a tag or a branch that is
+    /// not the header) and no header is refused for every `Want`; with no
+    /// data, only `Want::Write` writes the header. A pack alone is no data: it
+    /// is what a crash leaves between the upload of the pack of the header and
+    /// the publish of its tag.
     #[test]
     fn data_and_no_header_is_refused() {
-        for dir in ["pack", "segments"] {
+        for dir in ["segments", "name", "branch"] {
             let d = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(d.path().join(dir)).unwrap();
             std::fs::write(d.path().join(dir).join("x"), b"").unwrap();
             for want in ALL {
                 let err = check(d.path(), want).expect_err("refused").to_string();
-                assert!(err.contains("FORMAT is missing") && err.contains("no store header"), "{dir} {want:?}: {err}");
+                assert!(err.contains("sys/format is missing") && err.contains("no store header"), "{dir} {want:?}: {err}");
             }
             assert!(!d.path().join(FORMAT_FILE).exists(), "{dir}: no header is written");
+            assert!(read(d.path()).unwrap().is_none() || dir == "name", "{dir}: still no header");
+        }
+        for dir in [None, Some("pack")] {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(d.path().join("segments")).unwrap();
+            if let Some(dir) = dir {
+                std::fs::create_dir_all(d.path().join(dir)).unwrap();
+                std::fs::write(d.path().join(dir).join("orphan"), b"x").unwrap();
+            }
+            for want in [Want::Read, Want::Mount] {
+                assert_eq!(check(d.path(), want).unwrap(), Opened { header: None, access: Access::ReadWrite }, "{want:?}");
+                assert!(!d.path().join("name").exists() && !d.path().join(FORMAT_FILE).exists(), "{want:?} writes nothing");
+            }
+            assert!(check(d.path(), Want::Write).unwrap().header.is_some(), "{dir:?}");
+            let text = read(d.path()).unwrap().unwrap();
+            assert_eq!(text, marker(DEFAULT_HASHER, parse(d.path(), &text).unwrap().node().unwrap()));
+        }
+    }
+
+    /// A directory with a `FORMAT` file is the store of an older SliceFS: every
+    /// read refuses it with the number of the file, and nothing is written.
+    #[test]
+    fn a_format_file_is_refused_by_its_number() {
+        for (first, n) in [("slicefs-store 9 (x)", 9), ("slicefs-store 10 (engine store)", 10), ("slicefs-store 6", 6)] {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::write(d.path().join(FORMAT_FILE), format!("{first}\nnode x\n")).unwrap();
+            for want in ALL {
+                let err = check(d.path(), want).expect_err("refused").to_string();
+                assert_eq!(err, msg_format_file(d.path(), n), "{first} {want:?}");
+            }
+            assert!(err_has_no_migration(&msg_format_file(d.path(), n)));
+            assert!(!d.path().join("name").exists(), "nothing is made");
         }
         let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(d.path().join("pack")).unwrap();
-        std::fs::create_dir_all(d.path().join("segments")).unwrap();
-        for want in [Want::Read, Want::Mount] {
-            assert_eq!(check(d.path(), want).unwrap(), Opened { header: None, access: Access::ReadWrite }, "{want:?}");
-            assert!(!d.path().join(FORMAT_FILE).exists(), "{want:?} writes nothing");
-        }
-        assert!(check(d.path(), Want::Write).unwrap().header.is_some());
-        let text = read(d.path()).unwrap().unwrap();
-        assert_eq!(text, marker(DEFAULT_HASHER, parse(d.path(), &text).unwrap().node().unwrap()));
+        std::fs::write(d.path().join(FORMAT_FILE), "hello\n").unwrap();
+        assert!(read(d.path()).unwrap_err().to_string().contains("unknown store format"));
+        assert!(create(d.path()).is_err(), "no header is made next to a FORMAT file");
+    }
+
+    fn err_has_no_migration(msg: &str) -> bool {
+        msg.contains("no migration tool exists") && msg.contains("keeps the format in the store engine")
     }
 
     /// [Number]: every format below 10 gets one text: it names the number and
@@ -1378,7 +1709,7 @@ mod tests {
 
     /// T-41-58: the `rehash-of` line names the node of the source store; the
     /// header of a rehash copy round-trips, and every open decision refuses
-    /// it until the file `REHASH-DONE` is there. A copy is never refused
+    /// it until the tag `sys/rehash-done` is there. A copy is never refused
     /// because of the line itself.
     #[test]
     fn a_rehash_copy_is_refused_until_it_is_done() {
@@ -1394,13 +1725,21 @@ mod tests {
             assert!(e.contains("is not done: run the same slicefs rehash command again"), "{want:?}: {e}");
         }
         // The command that writes the copy decides the flags only.
-        std::fs::write(d.path().join(FORMAT_FILE), &text).unwrap();
+        install(d.path(), &text);
         assert_eq!(check_copy_target(d.path()).unwrap(), h);
-        write_done(d.path()).unwrap();
+        for want in ALL {
+            let e = decide(d.path(), &h, want).unwrap_err().to_string();
+            assert!(e.contains("is not done"), "the header is there, the tag is not: {want:?}: {e}");
+        }
+        assert!(!rehash_done(d.path()).unwrap());
+        let cs = chunk_store::ChunkStore::open(d.path(), chunk_store::Options { hasher: sha, ..Default::default() }).unwrap();
+        write_done(&cs).unwrap();
+        assert!(write_done(&cs).is_err(), "the tag is create-once");
+        cs.close().unwrap();
+        assert!(rehash_done(d.path()).unwrap());
         for want in ALL {
             assert_eq!(decide(d.path(), &h, want).unwrap(), Access::ReadWrite, "{want:?}");
         }
-        assert!(!d.path().join(format!("{REHASH_DONE_FILE}.tmp.{}", std::process::id())).exists(), "no temp file is left");
     }
 
     /// A store that is no copy has no `rehash-of` line and is no target of a
@@ -1424,11 +1763,12 @@ mod tests {
         assert!(parse(store, &two).unwrap_err().to_string().contains("line 7: two rehash-of lines"));
 
         let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join(FORMAT_FILE), &plain).unwrap();
+        install(d.path(), &plain);
         let e = check_copy_target(d.path()).unwrap_err().to_string();
         assert!(e.contains("is not a copy that slicefs rehash writes"), "{e}");
+        let d = tempfile::tempdir().unwrap();
         let unknown = format!("{FORMAT}{HASH}{INCOMPAT}rehash-of {NODE_HEX}\n");
-        std::fs::write(d.path().join(FORMAT_FILE), unknown).unwrap();
+        install(d.path(), &unknown);
         assert!(check_copy_target(d.path()).unwrap_err().to_string().contains("test-new-feature"));
     }
 
@@ -1642,45 +1982,69 @@ mod tests {
         assert!(KNOWN_FLAGS.contains(&REFS_FLAG));
     }
 
-    /// D-10, D-11: a rewrite of the header (the flag that SHA-256 needs, added
-    /// by `ensure_hash_flag`) keeps the salt line and its flag in their order.
+    /// D-10, D-11: a new SHA-256 header has the flag that SHA-256 needs from its
+    /// create, after the salt line and its flag, which keep their order. (A
+    /// header is never rewritten: the flag cannot be added later.)
     #[test]
-    fn a_rewrite_keeps_the_boundary_salt_line() {
+    fn a_sha256_header_keeps_the_boundary_salt_line_and_has_the_flag() {
         let d = tempfile::tempdir().unwrap();
+        let salt: [u8; 32] = parse_salt_hex(SALT).unwrap();
+        let text = marker_with_salt(&chunk_store::hash::Sha256, ChunkProfile::DEFAULT, Some(salt), NODE);
         let (line, ro) = (format!("boundary-salt {SALT}\n"), salt_flag("ro_compat"));
-        let old = format!("{FORMAT}{HASH}{line}{ro}");
-        std::fs::write(d.path().join(FORMAT_FILE), &old).unwrap();
-        assert!(crate::content::ensure_hash_flag(d.path(), &chunk_store::hash::Sha256).unwrap());
-        assert_eq!(read(d.path()).unwrap().unwrap(), format!("{old}{}", sha256_flag("incompat")));
+        assert!(text.ends_with(&format!("{line}{ro}")) || text.contains(&format!("{line}{ro}")), "{text}");
+        assert!(text.contains(&sha256_flag("incompat")), "{text}");
+        install(d.path(), &text);
+        assert_eq!(read(d.path()).unwrap().unwrap(), text, "the text comes back as it went in");
+        let h = parse(d.path(), &text).unwrap();
+        assert_eq!((h.boundary_salt(), h.hash()), (Some(salt), Some("sha256")));
     }
 
-    /// [Compat], [Parse order]: a rewrite by `ensure_hash_flag` keeps every
-    /// flag line and every unknown line in its order; only the new flag is
-    /// added, at the end.
+    /// [Compat], [Parse order]: the header keeps every flag line and every
+    /// unknown line in its order, byte for byte, through the tag.
     #[test]
-    fn compat_flags_and_unknown_lines_are_kept_on_rewrite() {
+    fn compat_flags_and_unknown_lines_are_kept_through_the_tag() {
         let d = tempfile::tempdir().unwrap();
         let line = "chunk-profile 16 64 256\n";
-        let old = format!("{FORMAT}{COMPAT}{line}{HASH}");
-        std::fs::write(d.path().join(FORMAT_FILE), &old).unwrap();
-        assert!(crate::content::ensure_hash_flag(d.path(), &chunk_store::hash::Sha256).unwrap());
-        assert_eq!(read(d.path()).unwrap().unwrap(), format!("{old}{}", sha256_flag("incompat")));
+        let text = format!("{FORMAT}{NODES}{COMPAT}{line}{HASH}");
+        install(d.path(), &text);
+        assert_eq!(read(d.path()).unwrap().unwrap(), text);
     }
 
     /// T-21.1-01: the read is bounded to 64 KiB, and the header is UTF-8 text.
+    /// A `hash` line must name the hash of the id of the header.
     #[test]
     fn a_large_header_is_refused() {
-        let d = tempfile::tempdir().unwrap();
         let max = format!("{FORMAT}{}\n", "x".repeat(MAX_HEADER - FORMAT.len() - 1));
         assert_eq!(max.len(), MAX_HEADER);
-        std::fs::write(d.path().join(FORMAT_FILE), &max).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        install(d.path(), &max);
         assert_eq!(read(d.path()).unwrap().map(|s| s.len()), Some(MAX_HEADER), "64 KiB is read");
-        std::fs::write(d.path().join(FORMAT_FILE), format!("{max}x")).unwrap();
+        let d = tempfile::tempdir().unwrap();
+        install(d.path(), &format!("{max}x"));
         let err = read(d.path()).expect_err("refused").to_string();
         assert!(err.contains("larger than 64 KiB"), "{err}");
-        std::fs::write(d.path().join(FORMAT_FILE), b"slicefs-store 8 \xff\xfe\n").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let engine = dir_store(d.path()).unwrap();
+        create_bytes(d.path(), &engine, b"slicefs-store 8 \xff\xfe\n").unwrap();
         let err = read(d.path()).expect_err("not UTF-8");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    }
+
+    /// The `hash` line of the header must name the hash of its own id: a SHA-256
+    /// line under a BLAKE3 id (and the other way round) is refused at every
+    /// open, and the message names both.
+    #[test]
+    fn a_hash_line_that_does_not_match_the_id_is_refused() {
+        for (id, line) in [(DEFAULT_HASHER, "sha256"), (&chunk_store::hash::Sha256 as &'static dyn ObjectHasher, "blake3-256")] {
+            let d = tempfile::tempdir().unwrap();
+            let mut engine = dir_store(d.path()).unwrap();
+            engine.hasher = id;
+            create_text(d.path(), &engine, &format!("{FORMAT}{NODES}hash {line}\n")).unwrap();
+            for want in ALL {
+                let err = check(d.path(), want).expect_err("refused").to_string();
+                assert!(err.contains(&format!("hash {line}")) && err.contains(id.name()), "{want:?}: {err}");
+            }
+        }
     }
 
     #[test]

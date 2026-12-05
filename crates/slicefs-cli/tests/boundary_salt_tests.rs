@@ -2,6 +2,8 @@
 //! it in its header when `seed --boundary-salt` makes it, and an existing
 //! store refuses any other salt with no change.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use chunk_store::{ChunkStore, DEFAULT_HASHER, ObjectId, Options};
@@ -10,8 +12,10 @@ use metadata::store_io::get_object;
 use slicefs_cli::content::{self, store_io, store_io_read_only};
 use slicefs_cli::rehash::{rehash_report_with, RehashArgs};
 use slicefs_traits::key::KEY_BYTES;
+use slicefs_traits::metadata::MetadataStore;
 use slicefs_cli::content::SaltOpt;
-use slicefs_cli::header::{self, BOUNDARY_SALT_FLAG, BOUNDARY_SALT_RELEASE, FORMAT_FILE};
+use slicefs_cli::header::{self, BOUNDARY_SALT_FLAG, BOUNDARY_SALT_RELEASE};
+use slicefs_cli::mount::{start, StartArgs};
 use slicefs_cli::seed;
 use tempfile::TempDir;
 
@@ -31,7 +35,7 @@ fn source(dir: &Path) -> PathBuf {
 }
 
 fn format(store: &Path) -> String {
-    std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap()
+    common::header_text(store)
 }
 
 fn parsed(store: &Path) -> header::Header {
@@ -95,26 +99,26 @@ fn an_existing_store_refuses_another_salt() {
     let src = source(dir.path());
     let store = dir.path().join("store");
     seed::run_seed_with_salt(&store, &src, None, None, Some(value(HEX_A))).unwrap();
-    let before = std::fs::read(store.join(FORMAT_FILE)).unwrap();
+    let before = format(&store);
 
     // The same salt again: seed makes a new store only (M20), and the header
     // is byte for byte the same.
     let err = seed::run_seed_with_salt(&store, &src, None, None, Some(value(HEX_A))).unwrap_err().to_string();
     assert_eq!(err, seed::msg_store_has_data(&store));
-    assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before);
+    assert_eq!(format(&store), before);
 
     // Another value, and `random`: M18, and no change.
     for (want, text) in [(value(HEX_B), HEX_B), (SaltOpt::Random, "random")] {
         let err = seed::run_seed_with_salt(&store, &src, None, None, Some(want)).expect_err(text).to_string();
         assert_eq!(err, header::msg_salt_differs(&store, true, text));
         assert!(err.contains("has a boundary salt") && err.contains("fixed when the store is made"), "{err}");
-        assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before, "{text}");
+        assert_eq!(format(&store), before, "{text}");
     }
 
     // No option: M20, and the salt is kept.
     let err = seed::run_seed_with_salt(&store, &src, None, None, None).unwrap_err().to_string();
     assert_eq!(err, seed::msg_store_has_data(&store));
-    assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before);
+    assert_eq!(format(&store), before);
     assert_eq!(header::salt_hex(&parsed(&store).boundary_salt().unwrap()), HEX_A);
 }
 
@@ -124,12 +128,12 @@ fn an_unsalted_store_refuses_a_salt() {
     let src = source(dir.path());
     let store = dir.path().join("store");
     seed::run_seed_with_salt(&store, &src, None, None, None).unwrap();
-    let before = std::fs::read(store.join(FORMAT_FILE)).unwrap();
+    let before = format(&store);
     for (want, text) in [(value(HEX_A), HEX_A), (SaltOpt::Random, "random")] {
         let err = seed::run_seed_with_salt(&store, &src, None, None, Some(want)).expect_err(text).to_string();
         assert_eq!(err, header::msg_salt_differs(&store, false, text));
         assert!(err.contains("has no boundary salt"), "{err}");
-        assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before, "{text}");
+        assert_eq!(format(&store), before, "{text}");
     }
 }
 
@@ -271,4 +275,33 @@ fn a_rehash_keeps_salted_trees() {
     assert_eq!(root.tag(), 0x12, "a tree of the target hash");
     assert_eq!(root, built_root(&entries, Some(salt_a()), "sha256"));
     assert_ne!(root, built_root(&entries, None, "sha256"));
+}
+
+/// The salt is read from the header (the tag `sys/format`) before any tree is
+/// written or read: `seed` writes the salted tree of a store that has no
+/// FORMAT file, and a mount on the same store (in process, no FUSE) reads the
+/// first tree back and cuts its next commit with the same salt.
+#[test]
+fn the_salt_is_read_before_any_tree() {
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    seed::run_seed_with_salt(&store, &big_source(dir.path()), None, None, Some(value(HEX_A))).unwrap();
+    assert!(!store.join(header::FORMAT_FILE).exists(), "the header is in the tag, not in a file");
+    let (seeded, entries) = manifest_tree(&store);
+    assert_eq!(seeded, built_root(&entries, Some(salt_a()), "blake3-256"), "seed cut the tree with the salt");
+
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let (old, attr) = started.fs.test_lookup(1, "f0001").unwrap();
+    assert_eq!(started.fs.test_read(old, 0, attr.size as u32).unwrap(), b"file 1", "the first tree reads back");
+    let (new, fh) = started.fs.test_create(1, "new-file", 0o644, 0, 0, 0).unwrap();
+    started.fs.test_write(fh, 0, b"after the mount").unwrap();
+    started.fs.test_release(new, fh).unwrap();
+    started.fs.meta().commit().unwrap();
+    started.stop();
+
+    let (root, entries) = manifest_tree(&store);
+    assert_ne!(root, seeded, "the mount made a new tree");
+    assert!(entries.len() > 1_500, "{}", entries.len());
+    assert_eq!(root, built_root(&entries, Some(salt_a()), "blake3-256"), "the mount cut its tree with the salt of the header");
+    assert_ne!(root, built_root(&entries, None, "blake3-256"));
 }

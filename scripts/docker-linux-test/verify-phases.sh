@@ -40,7 +40,7 @@ fi
 echo "== FMT-02 (Phase 21.1): an unknown ro_compat flag mounts read-only; an unknown incompat flag is refused"
 snap(){ # snap <dir>: every path, then the sha256 of every file, in sorted order
   (cd "$1" && find . -print0 | LC_ALL=C sort -z | tr '\0' '\n' && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum); }
-$B seed $R/sf $R/src >/dev/null 2>&1 && echo "ro_compat test-ro-feature r-test" >> $R/sf/FORMAT
+$B seed $R/sf $R/src --format-line "ro_compat test-ro-feature r-test" >/dev/null 2>&1
 snap $R/sf > $R/sf.before
 rm -rf $R/sfc; cp -a $R/sf $R/sfc
 if ! snap $R/sfc | cmp -s - $R/sf.before; then bad tree-check-sees-a-change "(a plain copy differs)"
@@ -61,7 +61,7 @@ fi
 snap $R/sf > $R/sf.after
 if cmp -s $R/sf.before $R/sf.after; then ok ro-store-unchanged
 else bad ro-store-unchanged "($(diff $R/sf.before $R/sf.after | grep '^[<>]' | head -5 | tr '\n' ' '))"; fi
-$B seed $R/si $R/src >/dev/null 2>&1 && echo "incompat test-new-feature r-test" >> $R/si/FORMAT
+$B seed $R/si $R/src --format-line "incompat test-new-feature r-test" >/dev/null 2>&1
 mkdir -p $R/mi
 timeout -s KILL 20 $B mount --store $R/si $R/mi </dev/null >$R/fmi.out 2>&1; e=$?
 if mountpoint -q $R/mi; then fusermount -u $R/mi 2>/dev/null; bad incompat-refused "(it mounted)"

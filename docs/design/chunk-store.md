@@ -278,8 +278,8 @@ the metadata trees. The engine is `metadata::rehash` (it reads one
 ### The unfinished copy
 
 The FORMAT of `<dst>` has the line `rehash-of <node ID of src>` from its first
-write, and the file `REHASH-DONE` is written last. Every open of a store
-with a `rehash-of` line and no `REHASH-DONE` file (a mount, `scrub`, `stats`,
+write, and the create-once tag `sys/rehash-done` is made last. Every open of a store
+with a `rehash-of` line and no `sys/rehash-done` tag (a mount, `scrub`, `stats`,
 a command that writes) is refused with `the copy of rehash into <dst> is not
 done: run the same slicefs rehash command again`. Only the command that
 writes the copy opens it, and it does so with the header rule of the flags
@@ -297,7 +297,7 @@ every case, a second run of the same command finishes the job.
 | 3. Copy | new objects in `<dst>`; temp files in `<dst>/rehash-tmp/`; then the commit objects | objects in `<dst>`; not done; the next run starts again from the first value, objects that are there are hits |
 | 4. Sync | the packs and the index of the new objects are durable | not done |
 | 5. Switch | one segment in `<dst>/segments/` with one `RootUpdate`: the new head commit, its tree and the registry with the new commit keys | not done; the next run writes a new switch segment and removes the older one |
-| 6. Done | the file `REHASH-DONE`, durably | a done copy |
+| 6. Done | the tag `sys/rehash-done` | a done copy |
 | 7. Report | `rehash-tmp` is removed; the report | done |
 
 An error that is not a crash (a damaged object or a failed read in `<src>`, a

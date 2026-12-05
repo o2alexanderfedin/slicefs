@@ -6,6 +6,14 @@ still change before a freeze, which is a later decision.
 
 The code is `crates/slicefs-cli/src/header.rs`.
 
+> From FORMAT 10 the text is an object of kind 10, named by the create-once
+> tag `sys/format`. There is no FORMAT file. Phase 43 updates the rest of
+> this page. In this page, "the FORMAT file" means that object. Its object
+> ID is made with the hash of the store, so the first byte of the ID names the
+> hash, and the `hash` line must name the same hash. A directory with a
+> `FORMAT` file is refused with the number in that file. A rehash copy is
+> refused at every open until the create-once tag `sys/rehash-done` exists.
+
 ## Store format 10 (phase 41)
 
 Format 10 puts every object in the engine spaces of the store (`pack/`,
@@ -371,7 +379,7 @@ A read-only mount makes no `mount.lock`, so the commands that look for
   goes to the system temp dir (`TMPDIR`), not to the store.
   Every writable open of a store removes what a crash left there.
 - The new store of `rehash` has a line `rehash-of <node ID of the source>`
-  in its header. Until the file `REHASH-DONE` is in its directory, every open
+  in its header. Until the create-once tag `sys/rehash-done` exists, every open
   of it is refused with `the copy of rehash into <store> is not done: run the
   same slicefs rehash command again`.
 - A writer (a mount, `seed`, `rehash`) keeps the `.idx` entries of the pack

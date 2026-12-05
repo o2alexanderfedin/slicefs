@@ -73,7 +73,7 @@ fn tag(fs: &SliceFsFilesystem, ino: u64) -> u8 {
 }
 
 fn marker(store: &Path) -> String {
-    std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap()
+    common::header_text(store)
 }
 
 /// The first line of the header, the node line and the `refs` flag of the
@@ -84,8 +84,7 @@ fn head(store: &Path) -> String {
 
 /// The node ID that the header of `store` records.
 fn node(store: &Path) -> [u8; 16] {
-    let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
-    header::parse(store, &text).unwrap().node().expect("a node line")
+    header::parse(store, &marker(store)).unwrap().node().expect("a node line")
 }
 
 /// A header with the node, refs and engine lines of a format 10 store and no
@@ -139,22 +138,24 @@ fn seed_hash_is_recorded_and_unknown_names_are_refused() {
 
     // A marker without a hash line: blake3-256.
     let plain = TempDir::new().unwrap();
-    std::fs::write(plain.path().join(FORMAT_FILE), plain_header()).unwrap();
+    common::make_header(plain.path(), &plain_header());
     assert_eq!(content::write_hasher(plain.path()).unwrap().name(), "blake3-256");
     slicefs_cli::header::check(plain.path(), slicefs_cli::header::Want::Read).unwrap();
 
-    // `--hash` on a store of an older format: refused, the marker stays.
+    // `--hash` on a store of an older format (a FORMAT file): refused, the file stays.
     let old = TempDir::new().unwrap();
     let five = "slicefs-store 5 (metadata and file content in packs)\n";
     std::fs::write(old.path().join(FORMAT_FILE), five).unwrap();
     let err = content::select_hash(old.path(), Some(TEST_HASH)).unwrap_err().to_string();
-    assert!(err.contains("older SliceFS"), "{err}");
-    assert_eq!(marker(old.path()), five);
+    assert!(err.contains("store format 5 in a FORMAT file is not supported"), "{err}");
+    assert_eq!(std::fs::read_to_string(old.path().join(FORMAT_FILE)).unwrap(), five);
 
-    // A recorded hash this build does not know: refused at open.
-    std::fs::write(plain.path().join(FORMAT_FILE), format!("{}hash sha3-1024\n", plain_header())).unwrap();
-    let err = content::open(plain.path()).err().expect("unknown recorded hash").to_string();
-    assert!(err.contains("sha3-1024") && err.contains("does not know"), "{err}");
+    // A recorded hash this build does not know: refused at open. (Its id is
+    // made with another hash, so the line and the id disagree.)
+    let unknown = TempDir::new().unwrap();
+    common::make_header(unknown.path(), &format!("{}hash sha3-1024\n", plain_header()));
+    let err = content::open(unknown.path()).err().expect("unknown recorded hash").to_string();
+    assert!(err.contains("sha3-1024"), "{err}");
 }
 
 /// The `hash-sha256` flag line of this build.
@@ -222,20 +223,31 @@ fn blake3_store() -> TempDir {
     dir
 }
 
-/// D-18 step 2: `ensure_hash_flag` writes only the flag line (the hash
-/// line does not change), once; a hash with no flag writes nothing.
+/// D-18 step 2: the flag that SHA-256 needs is in the header before the first
+/// object of that hash. The header is a create-once tag and is never
+/// rewritten, so `ensure_hash_flag` writes nothing: a SHA-256 store has the flag
+/// from its first header (`false`: nothing to add), and a store without the flag
+/// is refused, with its header unchanged. A hash with no flag needs none.
 #[test]
-fn sha256_ensure_hash_flag_writes_only_the_flag() {
+fn sha256_ensure_hash_flag_writes_nothing_and_the_flag_is_there_from_the_start() {
     let dir = blake3_store();
     let store = dir.path();
     let before = marker(store);
-    assert!(content::ensure_hash_flag(store, &chunk_store::hash::Sha256).unwrap());
-    assert_eq!(marker(store), format!("{before}{}", sha256_flag()));
-    let after = marker(store);
-    assert!(!content::ensure_hash_flag(store, &chunk_store::hash::Sha256).unwrap());
-    assert_eq!(marker(store), after, "a second call writes nothing");
+    let err = content::ensure_hash_flag(store, &chunk_store::hash::Sha256).unwrap_err().to_string();
+    assert!(err.contains("never rewritten") && err.contains("slicefs rehash --to sha256"), "{err}");
+    assert_eq!(marker(store), before, "a refusal writes nothing");
     assert!(!content::ensure_hash_flag(store, &chunk_store::Blake3_256).unwrap());
-    assert_eq!(marker(store), after);
+    assert_eq!(marker(store), before);
+
+    // A SHA-256 store has the flag line from its first header.
+    let src = TempDir::new().unwrap();
+    std::fs::write(src.path().join("a.txt"), b"hello").unwrap();
+    let sha = TempDir::new().unwrap();
+    run_seed(sha.path(), src.path(), Some("sha256")).unwrap();
+    let text = marker(sha.path());
+    assert!(text.ends_with(&sha256_flag()), "{text}");
+    assert!(!content::ensure_hash_flag(sha.path(), &chunk_store::hash::Sha256).unwrap());
+    assert_eq!(marker(sha.path()), text, "nothing is written");
 }
 
 /// HASH-06: a copy of a store to the test keyed hash and back. Each copy
@@ -263,12 +275,12 @@ fn a_copy_to_the_test_hash_and_back() {
         root.unwrap().tag()
     };
     let before = files(store);
-    let src_files = std::fs::read(store.join(FORMAT_FILE)).unwrap();
+    let src_files = marker(store);
     rehash_report_with(&RehashArgs::new(store, Some(&keyed), Some(TEST_HASH), false), &mut |_| {}).unwrap();
     assert_eq!(files(&keyed), before);
     assert_eq!(tag_of(&keyed), 0xf0, "the test hash tags the keys of the copy");
     rehash_report_with(&RehashArgs::new(&keyed, Some(&back), Some("blake3-256"), false), &mut |_| {}).unwrap();
     assert_eq!(files(&back), before);
     assert_eq!(tag_of(&back), 0x1e);
-    assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), src_files, "the source header is not changed");
+    assert_eq!(marker(store), src_files, "the source header is not changed");
 }

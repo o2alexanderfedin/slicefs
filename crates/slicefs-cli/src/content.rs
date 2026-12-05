@@ -27,7 +27,7 @@ pub type Content = Arc<ChunkStore>;
 /// The store header (`FORMAT`, its first line and the header of a new
 /// store) is owned by `crate::header`.
 pub use crate::header::{marker, FORMAT, FORMAT_FILE};
-use crate::header::{self, Header, Line, Want};
+use crate::header::{self, Header, Want};
 
 /// Refuse a path that is not an existing store (no `segments/` directory).
 /// The commands that write an existing store (gc and rehash)
@@ -44,7 +44,7 @@ pub fn require_store(store: &Path) -> Result<(), String> {
 /// is no header or no hash line. A name this build does not know is an
 /// error.
 pub fn write_hasher(store: &Path) -> std::io::Result<&'static dyn ObjectHasher> {
-    let h = header::read(store)?.map(|text| header::parse(store, &text)).transpose()?;
+    let h = header::read_parsed(store)?;
     hasher_of(store, h.as_ref())
 }
 
@@ -154,7 +154,7 @@ fn check_salt(store: &Path, h: Option<&Header>, want: SaltOpt) -> std::io::Resul
 /// ([`check_salt`], M18) and another profile ([`check_profile`], M16), against
 /// the header of `store` (no header: nothing to differ from). Writes nothing.
 pub fn check_seed_options(store: &Path, profile: Option<ChunkProfile>, salt: Option<SaltOpt>) -> std::io::Result<()> {
-    let existing = header::read(store)?.map(|text| header::parse(store, &text)).transpose()?;
+    let existing = header::read_parsed(store)?;
     if let Some(want) = salt {
         check_salt(store, existing.as_ref(), want)?;
     }
@@ -214,6 +214,19 @@ pub fn check_write_with(store: &Path, name: Option<&str>, profile: Option<ChunkP
 /// recorded value ([`check_salt`], M18); nothing is written before that
 /// check.
 pub fn check_write_with_salt(store: &Path, name: Option<&str>, profile: Option<ChunkProfile>, salt: Option<SaltOpt>) -> std::io::Result<Option<String>> {
+    check_write_full(store, name, profile, salt, &[])
+}
+
+/// [`check_write_with_salt`], where a new store also gets the header lines
+/// `lines` (see [`header::check_with_lines`]; the hidden `--format-line` of
+/// `seed`). On an existing store the lines are not used.
+pub fn check_write_full(
+    store: &Path,
+    name: Option<&str>,
+    profile: Option<ChunkProfile>,
+    salt: Option<SaltOpt>,
+    lines: &[String],
+) -> std::io::Result<Option<String>> {
     // The name first, so that an unknown name makes nothing; a new store
     // gets the new hash and profile in its first header write.
     let new = match name {
@@ -226,7 +239,7 @@ pub fn check_write_with_salt(store: &Path, name: Option<&str>, profile: Option<C
     let new_salt = match salt {
         None => None,
         Some(want) => {
-            let existing = header::read(store)?.map(|text| header::parse(store, &text)).transpose()?;
+            let existing = header::read_parsed(store)?;
             check_salt(store, existing.as_ref(), want)?;
             Some(match want {
                 SaltOpt::Random => random_salt()?,
@@ -234,14 +247,14 @@ pub fn check_write_with_salt(store: &Path, name: Option<&str>, profile: Option<C
             })
         }
     };
-    let opened = header::check_with(store, Want::Write, new.unwrap_or(DEFAULT_HASHER), profile.unwrap_or(ChunkProfile::DEFAULT), new_salt)?;
+    let opened = header::check_with_lines(store, Want::Write, new.unwrap_or(DEFAULT_HASHER), profile.unwrap_or(ChunkProfile::DEFAULT), new_salt, lines)?;
     check_profile(store, opened.header.as_ref(), profile)?;
     // A header that a parallel create installed after the read above.
     if let Some(v) = new_salt {
         check_salt(store, opened.header.as_ref(), SaltOpt::Value(v))?;
     }
     let Some(new) = new else { return Ok(None) };
-    let h = opened.header.ok_or_else(|| std::io::Error::other(format!("{}/FORMAT is missing after its write", store.display())))?;
+    let h = opened.header.ok_or_else(|| std::io::Error::other(format!("{}: the tag sys/format is missing after its write", store.display())))?;
     let current = hasher_of(store, Some(&h))?;
     if current.name() == new.name() {
         return Ok(None);
@@ -252,29 +265,24 @@ pub fn check_write_with_salt(store: &Path, name: Option<&str>, profile: Option<C
     Err(std::io::Error::other(header::msg_hash_differs(store, current.name(), new.name())))
 }
 
-/// Add the flag that `hasher` needs ([`header::hash_flag`]) at the end of
-/// the lines of `h`, when it is not there. True when it added the line.
-fn add_hash_flag(h: &mut Header, hasher: &dyn ObjectHasher) -> bool {
-    match header::hash_flag(hasher) {
-        Some(f) if !h.flags().any(|g| g.name == f.name) => {
-            h.lines.push(Line::Flag(f));
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Write the flag that `hasher` needs (only the flag line; the hash line
-/// does not change). True when it wrote. Step 2 of `slicefs rehash`: the
-/// flag is on disk before the first object of `hasher`.
+/// Check that the header of `store` has the flag that `hasher` needs
+/// ([`header::hash_flag`]: SHA-256): the flag must be on disk before the first
+/// object of `hasher`. Returns `false`: the header has the flag, or `hasher`
+/// needs none. A header is a create-once tag and is never rewritten, so a
+/// header that lacks the flag is an error: make a new store (`slicefs rehash`
+/// writes the copy with the flag from its first header).
 pub fn ensure_hash_flag(store: &Path, hasher: &dyn ObjectHasher) -> std::io::Result<bool> {
     let opened = header::check(store, Want::Write)?;
-    let mut h = opened.header.ok_or_else(|| std::io::Error::other(format!("{}/FORMAT is missing after its write", store.display())))?;
-    if !add_hash_flag(&mut h, hasher) {
-        return Ok(false);
+    let h = opened.header.ok_or_else(|| std::io::Error::other(format!("{}: the tag sys/format is missing after its write", store.display())))?;
+    match header::hash_flag(hasher) {
+        Some(f) if !h.flags().any(|g| g.name == f.name) => Err(std::io::Error::other(format!(
+            "{} has no feature {} in its header, and a header is never rewritten: copy the store with `slicefs rehash --to {}`",
+            store.display(),
+            f.name,
+            hasher.name()
+        ))),
+        _ => Ok(false),
     }
-    header::write_header(store, &h)?;
-    Ok(true)
 }
 
 /// The available and total bytes of the file system that holds `path`
@@ -356,19 +364,37 @@ fn open_inner(store: &Path, hasher: Option<&'static dyn ObjectHasher>) -> std::i
 }
 
 fn open_parsed(store: &Path, hasher: Option<&'static dyn ObjectHasher>, zstd_level: Option<i32>) -> std::io::Result<(Content, Option<[u8; 32]>)> {
-    let opened = header::check(store, Want::Write)?;
-    let salt = opened.header.as_ref().and_then(Header::boundary_salt);
+    open_parsed_with(store, hasher, zstd_level, true)
+}
+
+/// [`open_parsed`]; with `decide` false the flags of the header are not decided
+/// (`seed` writes the store that it made, with the lines that it was given).
+fn open_parsed_with(
+    store: &Path,
+    hasher: Option<&'static dyn ObjectHasher>,
+    zstd_level: Option<i32>,
+    decide: bool,
+) -> std::io::Result<(Content, Option<[u8; 32]>)> {
+    let header = if decide { header::check(store, Want::Write)?.header } else { header::read_parsed(store)? };
+    let salt = header.as_ref().and_then(Header::boundary_salt);
     let hasher = match hasher {
         Some(h) => h,
-        None => hasher_of(store, opened.header.as_ref())?,
+        None => hasher_of(store, header.as_ref())?,
     };
     remove_rehash_tmp(store)?;
-    let mut opts = front_options(hasher, opened.header.as_ref(), false);
+    let mut opts = front_options(hasher, header.as_ref(), false);
     if let Some(level) = zstd_level {
         opts.zstd_level = level;
     }
     let cs = ChunkStore::open(store, opts).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), salt))
+}
+
+/// [`store_io`] for `seed`: the flags of the header are not decided, so a store
+/// that `seed` made with a hidden `--format-line` flag is written to the end.
+pub fn store_io_unchecked(store: &Path) -> std::io::Result<metadata::store_io::StoreIo> {
+    let (cs, salt) = open_parsed_with(store, None, None, false)?;
+    Ok(metadata::store_io::StoreIo::new(store, cs).with_tree_salt(salt))
 }
 
 /// The node store (metadata) of `store`, on the same chunk store as the
@@ -730,15 +756,19 @@ pub(crate) mod tests {
         assert_eq!(get_all(&cs, &k).unwrap(), b"hello");
         cs.sync().unwrap();
         drop(cs);
-        let text = std::fs::read_to_string(d.path().join(FORMAT_FILE)).unwrap();
+        let text = header::read(d.path()).unwrap().unwrap();
         let node = header::parse(d.path(), &text).unwrap().node().expect("a node line");
         assert_eq!(text, marker(DEFAULT_HASHER, node));
-        std::fs::remove_file(d.path().join(FORMAT_FILE)).unwrap();
+        assert!(!d.path().join(FORMAT_FILE).exists(), "there is no FORMAT file");
+        // Data with no header: the tags are gone, and a head log is there.
+        std::fs::remove_dir_all(d.path().join("name")).unwrap();
+        std::fs::create_dir_all(d.path().join("segments")).unwrap();
+        std::fs::write(d.path().join("segments").join("segment-000001.seg"), b"x").unwrap();
         for err in [open(d.path()).err(), open_read_only(d.path()).err()] {
             let err = err.expect("refused").to_string();
-            assert!(err.contains("FORMAT is missing"), "{err}");
+            assert!(err.contains("sys/format is missing"), "{err}");
         }
-        assert!(!d.path().join(FORMAT_FILE).exists(), "no header is written");
+        assert!(header::read(d.path()).unwrap().is_none(), "no header is written");
     }
 
     /// The free-space reader gives (available, total) for a real folder and

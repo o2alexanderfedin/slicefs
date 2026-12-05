@@ -18,7 +18,7 @@ use metadata::segment::{scan_store, StoreState};
 use metadata::store_io::NodeReader;
 use metadata::wal::WalConfig;
 use slicefs_cli::content::{self, SaltOpt};
-use slicefs_cli::header::{self, FORMAT_FILE, REFS_FLAG, REFS_RELEASE};
+use slicefs_cli::header::{self, REFS_FLAG, REFS_RELEASE};
 use slicefs_cli::mount::load_store;
 use slicefs_cli::{mount, seed};
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
@@ -64,7 +64,7 @@ fn source(dir: &Path) -> std::path::PathBuf {
 
 /// The node ID in the header of `store`.
 fn node(store: &Path) -> [u8; 16] {
-    let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
+    let text = common::header_text(store);
     header::parse(store, &text).unwrap().node().expect("a node line")
 }
 
@@ -98,7 +98,7 @@ fn seed_makes_a_node_and_one_default_branch() {
     seed::run_seed(&store, &source(dir.path()), None).unwrap();
 
     // The header: format 10, a node line of 32 lowercase hex digits and the flag.
-    let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
+    let text = common::header_text(&store);
     assert!(text.starts_with("slicefs-store 10 "), "{text}");
     let node_lines: Vec<&str> = text.lines().filter(|l| l.starts_with("node ")).collect();
     assert_eq!(node_lines.len(), 1, "{text}");

@@ -27,6 +27,8 @@ deadlock-detect = ["chunk-store/deadlock-detect", "metadata/deadlock-detect"]
 slicefs-traits       = { path = "../slicefs-traits" }
 metadata             = { path = "../metadata" }
 chunk-store          = { path = "../chunk-store" }
+# The store header is an engine object under the tag `sys/format`.
+storage-engine       = { path = "../storage-engine" }
 
 clap           = { workspace = true }
 fuser          = { workspace = true }

@@ -27,11 +27,12 @@
 //! write log of `<src>` has records that are not in a root.
 //!
 //! The steps of a real run, and what a crash after each step leaves. `<dst>`
-//! is never opened by anything else until the last step: its FORMAT has the
-//! line `rehash-of <node of src>` from the first write, and every open of it
-//! (a mount, scrub, a command) is refused with "the copy of rehash into
-//! ... is not done: run the same slicefs rehash command again" until the file
-//! `REHASH-DONE` is there.
+//! is never opened by anything else until the last step: its header (the
+//! object under the tag `sys/format`) has the line `rehash-of <node of src>`
+//! from the first write, and every open of it (a mount, scrub, a command) is
+//! refused with "the copy of rehash into ... is not done: run the same
+//! slicefs rehash command again" until the create-once tag `sys/rehash-done`
+//! exists.
 //!
 //! 1. Checks (locks, header, `mount.lock`, write log, the state of
 //!    `<dst>`). Nothing written. `<dst>` is a new path, an empty directory,
@@ -45,8 +46,8 @@
 //! 4. The switch: one segment in `<dst>/segments/` with the new head and
 //!    registry, made current by one rename. A crash leaves the segment; the
 //!    copy is still not done.
-//! 5. The file `REHASH-DONE`, written last and durably. From here `<dst>`
-//!    opens like any store.
+//! 5. The tag `sys/rehash-done`, made last (it is durable when it exists).
+//!    From here `<dst>` opens like any store.
 //! 6. `rehash-tmp` is removed and the report is made.
 //!
 //! The same command again after a crash at any step finishes the job: the
@@ -96,7 +97,7 @@ pub enum Step {
     Synced,
     /// The switch segment is written.
     Switched,
-    /// The file `REHASH-DONE` is written.
+    /// The tag `sys/rehash-done` is made.
     Done,
 }
 
@@ -202,10 +203,16 @@ fn classify_dst(dst: &Path, src: &Path, node: [u8; 16], target: &dyn ObjectHashe
         return Ok(Dst::New);
     }
     let parsed = header::read(dst).ok().flatten().and_then(|text| header::parse(dst, &text).ok());
+    // A directory with engine directories only, and no tag, no branch and no
+    // segment, is what a crash leaves between the first write of the header
+    // and its publish: it is new.
+    if parsed.is_none() && header::only_engine_leftovers(dst)? {
+        return Ok(Dst::New);
+    }
     let Some(h) = parsed.filter(|h| h.rehash_of() == Some(node)) else {
         return Err(msg_not_a_copy(dst, src).into());
     };
-    if dst.join(header::REHASH_DONE_FILE).exists() {
+    if header::rehash_done(dst)? {
         return Ok(Dst::Done);
     }
     if h.hash() != Some(target.name()) || content::profile_of(Some(&h)) != profile || h.boundary_salt() != salt {
@@ -280,9 +287,9 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     hook(args, Step::Checked)?;
     if let Dst::Done = kind {
         return Ok(format!(
-            "The copy in {} is done already (the file {} is there); it is not changed. Remove it first to copy again.",
+            "The copy in {} is done already (the tag {} is there); it is not changed. Remove it first to copy again.",
             dst.display(),
-            header::REHASH_DONE_FILE
+            header::REHASH_DONE_TAG
         ));
     }
 
@@ -520,7 +527,7 @@ fn copy_and_switch(
     hook(args, Step::Switched)?;
 
     // Step 5: the done marker, last.
-    header::write_done(dst)?;
+    header::write_done(&cs_dst)?;
     progress("rehash: copy done");
     content::remove_rehash_tmp(dst)?;
     hook(args, Step::Done)?;

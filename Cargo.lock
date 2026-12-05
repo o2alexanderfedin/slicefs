@@ -2313,6 +2313,7 @@ dependencies = [
  "serde_json",
  "slicefs-traits",
  "storage",
+ "storage-engine",
  "tempfile",
  "thiserror",
  "tracing",
