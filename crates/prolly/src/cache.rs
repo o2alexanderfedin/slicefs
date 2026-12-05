@@ -152,17 +152,28 @@ impl NodeCache {
 pub struct Ctx<'s> {
     pub(crate) store: &'s ChunkStore,
     pub(crate) cache: Option<&'s NodeCache>,
+    /// The engine kind of the nodes that a write makes (`ChunkStore::put_kind`).
+    /// 0 is a plain tree, as in the tests of this crate; the five maps of
+    /// `metadata` have kinds 4 to 8.
+    pub(crate) kind: u8,
 }
 
 impl<'s> Ctx<'s> {
     /// A context with an optional cache.
     pub fn new(store: &'s ChunkStore, cache: Option<&'s NodeCache>) -> Self {
-        Self { store, cache }
+        Self { store, cache, kind: 0 }
     }
 
     /// A context without a cache: every load reads the store.
     pub fn uncached(store: &'s ChunkStore) -> Self {
-        Self { store, cache: None }
+        Self { store, cache: None, kind: 0 }
+    }
+
+    /// The same context, with the nodes of a write made as objects of `kind`:
+    /// the engine records the links of each node with it.
+    #[must_use]
+    pub fn with_kind(self, kind: u8) -> Self {
+        Self { kind, ..self }
     }
 }
 

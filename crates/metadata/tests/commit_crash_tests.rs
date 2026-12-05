@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chunk_store::{ChunkStore, ObjectId, Options};
+use chunk_store::{ChunkStore, ObjectId};
 use metadata::inode::deserialize_inode;
 use metadata::store::{CommitFault, DictMetadataStore, TestTree};
 use metadata::store_io::{get_value, StoreIo};
@@ -55,7 +55,7 @@ const DEFAULT_SEED: u64 = 0x2612_0808_5EED;
 /// default size); a small one makes packs seal in the middle of a commit.
 fn open(mem: &Arc<MemShared>, pack: Option<usize>) -> (Arc<Mutex<StoreIo>>, Arc<ChunkStore>) {
     let cs = Arc::new(
-        ChunkStore::on_mem_tuned(mem.clone(), Options::default(), |t| {
+        ChunkStore::on_mem_tuned(mem.clone(), metadata::refs::options(), |t| {
             if let Some(p) = pack {
                 t.pack_bytes = p;
                 t.max_object = p / 2;

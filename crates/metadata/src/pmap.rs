@@ -314,6 +314,8 @@ impl Tree {
 pub(crate) struct MapTree<K, V> {
     /// The map name for errors (`manifest_data`, ...).
     name: &'static str,
+    /// The engine kind of the nodes of this map (`kinds::K_MAP_*`).
+    kind: u8,
     overlay: Overlay<K, V>,
     tree: Tree,
     /// Test hooks (see `fail_next_flush` and `set_flush_hook`).
@@ -338,6 +340,7 @@ impl<K: TreeKey, V: TreeValue> MapTree<K, V> {
     pub(crate) fn with_sites(name: &'static str, shards: Site, root_site: Site, root: ObjectId) -> Self {
         MapTree {
             name,
+            kind: crate::kinds::map_kind(root_site),
             overlay: Overlay::new(shards),
             tree: Tree::new(root_site, root),
             fail_flush: AtomicBool::new(false),
@@ -613,7 +616,7 @@ impl<K: TreeKey, V: TreeValue> MapTree<K, V> {
                 None => prolly::Edit::Delete { key: k.encode() },
             })
             .collect();
-        prolly::apply_in(&io.ctx(), io.cfg, root, &edits).map_err(|e| tree_err(self.name, e))
+        prolly::apply_in(&io.ctx().with_kind(self.kind), io.cfg, root, &edits).map_err(|e| tree_err(self.name, e))
     }
 
     /// For `finish_commit`, under the apply lock: `root` (the result of
@@ -636,12 +639,14 @@ mod tests {
     use storage::mem_shared::MemShared;
 
     fn io() -> TreeIo {
-        let cs = ChunkStore::on_mem(Arc::new(MemShared::new()), chunk_store::Options::default()).unwrap();
+        let cs = ChunkStore::on_mem(Arc::new(MemShared::new()), crate::refs::options()).unwrap();
         TreeIo::new(Arc::new(cs), Arc::new(prolly::NodeCache::new(1 << 20)), prolly::Config::DEFAULT)
     }
 
+    /// The values are made-up keys that no store has, so the map is a refcount
+    /// map: its leaves have no links, and the engine pins nothing.
     fn map(io: &TreeIo) -> MapTree<u64, ObjectKey> {
-        MapTree::new("test", Site::ManifestData, prolly::empty_root(&io.cs).unwrap())
+        MapTree::new("test", Site::Refcounts, prolly::empty_root(&io.cs).unwrap())
     }
 
     fn lock() -> sync::Mutex<()> {

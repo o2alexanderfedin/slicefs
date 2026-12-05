@@ -6,15 +6,20 @@
 //!   `Corrupt`.
 //! - The kind numbers are persisted, so a test fixes them.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chunk_store::file::{FileReader, FileWriter};
 use chunk_store::{ChunkStore, ObjectId, Options};
 use metadata::kinds::*;
 use metadata::refs::SliceRefs;
+use metadata::store::DictMetadataStore;
+use metadata::store_io::{get_value, to_id, to_key, StoreIo};
+use proptest::prelude::*;
+use slicefs_traits::key::ObjectKey;
+use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 use storage::mem_shared::MemShared;
-use storage_engine::{collect, CollectOptions, Store};
+use storage_engine::{collect, CollectOptions, Refs, Store};
 use tempfile::TempDir;
 
 /// A seeded xorshift stream.
@@ -126,4 +131,320 @@ fn the_kind_numbers_are_fixed() {
     // `chunk-store` cannot name the kinds of this crate.
     assert_eq!(chunk_store::file::K_CHUNK, K_CHUNK);
     assert_eq!(chunk_store::file::K_SFM, K_SFM);
+}
+
+// ── The metadata trees ───────────────────────────────────────────────────────
+
+/// A store of 2,000 files in nested directories, on a typed front.
+struct Tree {
+    front: Arc<ChunkStore>,
+    io: Arc<Mutex<StoreIo>>,
+    store: DictMetadataStore,
+    /// The inode, and the bytes of its content.
+    files: Vec<(u64, Vec<u8>)>,
+    /// The inode of a file with a spilled xattr, and the value.
+    spilled: Vec<(u64, Vec<u8>)>,
+}
+
+fn tree_on(front: Arc<ChunkStore>) -> Tree {
+    let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::clone(&front))));
+    let store = DictMetadataStore::new(Arc::clone(&io));
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let (mut files, mut spilled) = (Vec::new(), Vec::new());
+    for i in 0..10 {
+        let top = store.create_directory(1, &format!("d{i}"), &InodeMeta::new_directory(0, 0, 0, 0o755)).unwrap();
+        for j in 0..4 {
+            let sub = store.create_directory(top, &format!("s{j}"), &InodeMeta::new_directory(0, 0, 0, 0o755)).unwrap();
+            for k in 0..50 {
+                let ino = store.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100644)).unwrap();
+                store.link(sub, &format!("f{k}"), ino).unwrap();
+                let n = (i * 200 + j * 50 + k) as usize;
+                let data = rng.bytes(500 + (n % 7) * 5_000);
+                let mut w = FileWriter::new();
+                w.write(&front, &data).unwrap();
+                let key = to_key(w.finish(&front).unwrap());
+                store.set_manifest_digest(ino, key).unwrap();
+                store.increment_refcount(&key);
+                if n % 10 == 0 {
+                    store.set_xattr(ino, "user.small", b"inline").unwrap();
+                }
+                if n % 50 == 0 {
+                    let value = rng.bytes(3_000);
+                    store.set_xattr(ino, "user.big", &value).unwrap();
+                    spilled.push((ino, value));
+                }
+                files.push((ino, data));
+            }
+        }
+    }
+    Tree { front, io, store, files, spilled }
+}
+
+/// The map roots of a root record, and the kind of each (the offsets of
+/// `store::root_rec`: two numbers of 8 bytes, then five keys of 33 bytes).
+fn map_roots(front: &ChunkStore, root: &ObjectKey) -> Vec<(&'static str, ObjectId, u8)> {
+    let rec = get_value(front, root).unwrap();
+    assert_eq!(rec.len(), 16 + 5 * 33 + 16, "the root record");
+    let at = |i: usize| ObjectId(rec[16 + i * 33..16 + (i + 1) * 33].try_into().unwrap());
+    vec![
+        ("map-inode", at(0), K_MAP_INODE),
+        ("map-dir", at(1), K_MAP_DIR),
+        ("map-manifest", at(2), K_MAP_MANIFEST),
+        ("map-xattr", at(3), K_MAP_XATTR),
+        ("map-refcount", at(4), K_MAP_REFCOUNT),
+    ]
+}
+
+#[test]
+fn a_metadata_tree_keeps_every_node_through_collect() {
+    let fx = Fixture::new();
+    let t = tree_on(Arc::new(fx.front()));
+    let root = t.store.commit().unwrap();
+    // The root record is a value (kind 1) until plan 41-15 writes it as a
+    // typed record, and the five maps hang below it as tags of their own.
+    t.front.publish_tag("root", to_id(&root), K_SFM).unwrap();
+    for (name, id, kind) in map_roots(&t.front, &root) {
+        t.front.publish_tag(name, id, kind).unwrap();
+    }
+    let mut rng = Rng(11);
+    let unrelated: Vec<ObjectId> = (0..100).map(|_| t.front.put(&rng.bytes(5000)).unwrap()).collect();
+    t.front.sync().unwrap();
+    t.front.close().unwrap();
+
+    collect_all(&fx.store);
+
+    let after = Arc::new(fx.reader());
+    assert!(unrelated.iter().all(|id| !after.contains(id)), "the unrelated chunks are gone");
+    let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::clone(&after))));
+    let loaded = DictMetadataStore::load_from_root(io, &root).unwrap();
+    for (ino, data) in &t.files {
+        let key = loaded.manifest_digest(*ino).expect("the manifest of a file");
+        assert!(same_content(&after, to_id(&key), data), "the content of inode {ino}");
+        assert_eq!(loaded.get_refcount(&key), 1, "the refcount of inode {ino}");
+    }
+    for (ino, value) in &t.spilled {
+        assert_eq!(&loaded.get_xattr(*ino, "user.big").unwrap(), value, "the spilled xattr of inode {ino}");
+    }
+    assert_eq!(loaded.list_directory(1).unwrap().len(), 12, "the root: ., .. and ten directories");
+    assert!(t.io.lock().is_ok());
+}
+
+/// A tree of `kind` over a typed front, with `n` entries of the form that the
+/// map holds, and the objects that the leaves link to.
+fn map_of(front: &ChunkStore, kind: u8, n: u64) -> (ObjectId, Vec<ObjectId>) {
+    let mut linked = Vec::new();
+    let mut b = prolly::Builder::new(front, prolly::Config::SMALL).with_kind(kind);
+    for i in 0..n {
+        let target = front.put_kind(K_SFM, &chunk_store_node(front, i)).unwrap();
+        let (key, value) = match kind {
+            K_MAP_MANIFEST => {
+                linked.push(target);
+                (i.to_be_bytes().to_vec(), target.0.to_vec())
+            }
+            K_MAP_XATTR => {
+                let mut key = i.to_be_bytes().to_vec();
+                key.extend_from_slice(b"user.big");
+                let mut v = vec![1u8];
+                v.extend_from_slice(&target.0);
+                linked.push(target);
+                (key, v)
+            }
+            K_MAP_REFCOUNT => ([vec![0x1e], i.to_be_bytes().repeat(4)].concat(), 1u64.to_le_bytes().to_vec()),
+            _ => (i.to_be_bytes().to_vec(), vec![9u8; 20]),
+        };
+        b.push(&key, &value).unwrap();
+    }
+    (b.finish().unwrap().0, linked)
+}
+
+/// The bytes of an SFM1 node of level 0 with one chunk (that the front puts first).
+fn chunk_store_node(front: &ChunkStore, i: u64) -> Vec<u8> {
+    let chunk = front.put(&i.to_le_bytes().repeat(8)).unwrap();
+    let mut node = b"SFM1".to_vec();
+    node.push(0);
+    node.extend_from_slice(&1u32.to_le_bytes());
+    node.extend_from_slice(&chunk.0);
+    node.extend_from_slice(&64u64.to_le_bytes());
+    node
+}
+
+#[test]
+fn internal_nodes_give_children_of_their_own_kind_and_leaves_the_kinds_of_the_table() {
+    let fx = Fixture::new();
+    let front = fx.front();
+    for kind in [K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR] {
+        let (root, linked) = map_of(&front, kind, 400);
+        let mut leaves = Vec::new();
+        let mut nodes = 0;
+        let mut todo = vec![root];
+        while let Some(id) = todo.pop() {
+            nodes += 1;
+            let refs = SliceRefs.refs(kind, &front.read(&id).unwrap()).unwrap();
+            match prolly::parse(&front.read(&id).unwrap()).unwrap() {
+                prolly::Parsed::Internal { children, .. } => {
+                    let want: Vec<_> = children.iter().map(|c| (*c, kind)).collect();
+                    assert_eq!(refs, want, "an internal node of kind {kind} links its children of kind {kind}");
+                    todo.extend(children);
+                }
+                prolly::Parsed::Leaf(_) => leaves.extend(refs),
+            }
+        }
+        assert!(nodes > 3, "kind {kind}: the tree has levels ({nodes} nodes)");
+        let mut got: Vec<_> = leaves.into_iter().inspect(|(_, k)| assert_eq!(*k, K_SFM, "kind {kind}")).map(|(id, _)| id).collect();
+        let mut want = linked;
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "the leaves of kind {kind} link what the table says");
+    }
+}
+
+#[test]
+fn the_empty_leaf_has_no_refs_under_every_map_kind() {
+    let fx = Fixture::new();
+    let front = fx.front();
+    let empty = prolly::empty_root(&front).unwrap();
+    let bytes = front.read(&empty).unwrap();
+    for kind in [K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR] {
+        assert_eq!(SliceRefs.refs(kind, &bytes).unwrap(), vec![], "kind {kind}");
+        // Written under each kind: the same object, put with no links.
+        assert_eq!(prolly::Builder::new(&front, prolly::Config::SMALL).with_kind(kind).finish().unwrap().0, empty);
+    }
+}
+
+#[test]
+fn a_failed_put_leaves_no_link_to_pin() {
+    // `NodeWriter::put_node` gives `ObjectKey::ZERO` for a put that failed,
+    // and keeps the error. A leaf with it is not a missing link.
+    let leaf = |value: &[u8]| {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"SPT1");
+        b.extend_from_slice(&[prolly::RULE_VERSION, 0]);
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&8u16.to_le_bytes());
+        b.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        b.extend_from_slice(&7u64.to_be_bytes());
+        b.extend_from_slice(value);
+        b
+    };
+    assert_eq!(SliceRefs.refs(K_MAP_MANIFEST, &leaf(&ObjectKey::ZERO.0)).unwrap(), vec![]);
+    assert_eq!(SliceRefs.refs(K_MAP_MANIFEST, &leaf(&[7u8; 33])).unwrap().len(), 1);
+    assert!(matches!(SliceRefs.refs(K_MAP_MANIFEST, &leaf(&[7u8; 20])), Err(storage_engine::Error::Corrupt(_))));
+}
+
+// ── Totality and kind confusion ──────────────────────────────────────────────
+
+/// One real node of each kind that a plan writes now, with its kind. Level 0
+/// and level 1 nodes of SFM1, and a leaf and an internal node of each map.
+fn real_nodes(front: &ChunkStore) -> Vec<(u8, Vec<u8>)> {
+    let mut out = vec![(K_CHUNK, front.put(&[5u8; 100]).map(|id| front.read(&id).unwrap()).unwrap()), (K_FORMAT, b"slicefs-format 10\n".to_vec())];
+    let mut w = FileWriter::new();
+    w.write(front, &Rng(3).bytes(20 << 20)).unwrap();
+    let sfm_root = w.finish(front).unwrap();
+    let mut todo = vec![sfm_root];
+    while let Some(id) = todo.pop() {
+        let bytes = front.read(&id).unwrap();
+        if bytes.starts_with(b"SFM1") {
+            if bytes[4] > 0 {
+                todo.extend(chunk_store::file::sfm_refs(&bytes).unwrap().into_iter().map(|(id, _)| id));
+            }
+            out.push((K_SFM, bytes));
+        }
+    }
+    for kind in [K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR] {
+        let (root, _) = map_of(front, kind, 400);
+        let mut todo = vec![root];
+        let (mut leaf, mut internal) = (false, false);
+        while let Some(id) = todo.pop() {
+            let bytes = front.read(&id).unwrap();
+            match prolly::parse(&bytes).unwrap() {
+                prolly::Parsed::Internal { children, .. } if !internal => {
+                    internal = true;
+                    todo.extend(children);
+                    out.push((kind, bytes));
+                }
+                prolly::Parsed::Internal { children, .. } => todo.extend(children),
+                prolly::Parsed::Leaf(_) if !leaf => {
+                    leaf = true;
+                    out.push((kind, bytes));
+                }
+                prolly::Parsed::Leaf(_) => {}
+            }
+        }
+    }
+    out
+}
+
+fn ok_or_corrupt(r: storage_engine::Result<Vec<(ObjectId, u8)>>) -> bool {
+    matches!(r, Ok(_) | Err(storage_engine::Error::Corrupt(_)))
+}
+
+#[test]
+fn a_real_node_under_a_wrong_kind_is_ok_or_corrupt() {
+    let fx = Fixture::new();
+    let front = fx.front();
+    let nodes = real_nodes(&front);
+    assert!(nodes.len() >= 14, "a node of each kind: {}", nodes.len());
+    assert!(nodes.iter().any(|(k, b)| *k == K_SFM && b[4] > 0), "an SFM1 node above level 0");
+    assert!(nodes.iter().any(|(k, b)| *k == K_SFM && b[4] == 0), "an SFM1 leaf");
+    for (own, bytes) in &nodes {
+        for kind in 0..=u8::MAX {
+            let r = SliceRefs.refs(kind, bytes);
+            assert!(ok_or_corrupt(r), "a node of kind {own} under kind {kind}");
+        }
+        // Under its own kind it is understood.
+        SliceRefs.refs(*own, bytes).unwrap();
+    }
+}
+
+#[test]
+fn an_unknown_kind_is_corrupt() {
+    for kind in 12..=u8::MAX {
+        for data in [&b""[..], b"SFM1", &[0u8; 100]] {
+            assert!(matches!(SliceRefs.refs(kind, data), Err(storage_engine::Error::Corrupt(_))), "kind {kind}");
+        }
+    }
+}
+
+/// Bytes that look like a node: a real node with a few changes, cut or
+/// extended, or noise with a node header.
+fn node_like(base: Vec<Vec<u8>>) -> impl Strategy<Value = Vec<u8>> {
+    let n = base.len();
+    prop_oneof![
+        proptest::collection::vec(any::<u8>(), 0..=70_000),
+        (0..n, proptest::collection::vec((any::<u16>(), any::<u8>()), 0..8), any::<u16>(), proptest::collection::vec(any::<u8>(), 0..40)).prop_map(
+            move |(i, flips, cut, tail)| {
+                let mut b = base[i].clone();
+                for (at, v) in flips {
+                    let at = at as usize % b.len().max(1);
+                    if let Some(x) = b.get_mut(at) {
+                        *x = v;
+                    }
+                }
+                b.truncate(b.len().saturating_sub(cut as usize % 8));
+                b.extend(tail);
+                b
+            }
+        ),
+        (proptest::sample::select(vec![&b"SFM1"[..], b"SPT1"]), proptest::collection::vec(any::<u8>(), 0..300)).prop_map(|(magic, rest)| [magic, &rest].concat()),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 1_000, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn refs_never_panics_on_random_bytes(
+        kind in prop_oneof![0u8..=12, Just(255u8)],
+        data in node_like(BASE.with(|b| b.clone())),
+    ) {
+        prop_assert!(ok_or_corrupt(SliceRefs.refs(kind, &data)));
+    }
+}
+
+thread_local! {
+    /// Real nodes for the generator of the property test.
+    static BASE: Vec<Vec<u8>> = {
+        let fx = Fixture::new();
+        real_nodes(&fx.front()).into_iter().map(|(_, b)| b).collect()
+    };
 }

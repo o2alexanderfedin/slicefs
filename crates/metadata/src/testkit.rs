@@ -150,10 +150,11 @@ fn io_err(e: impl std::fmt::Display) -> MetaError {
 fn build(
     cs: &ChunkStore,
     cfg: prolly::Config,
+    kind: u8,
     name: &str,
     entries: impl Iterator<Item = Result<(Vec<u8>, Vec<u8>), MetaError>>,
 ) -> Result<ObjectKey, MetaError> {
-    let mut b = prolly::Builder::new(cs, cfg);
+    let mut b = prolly::Builder::new(cs, cfg).with_kind(kind);
     for e in entries {
         let (k, v) = e?;
         b.push(&k, &v).map_err(|e| tree_err(name, e))?;
@@ -173,7 +174,7 @@ pub fn bulk_store(io: &Arc<Mutex<StoreIo>>, spec: &BulkSpec) -> Result<ObjectKey
     let ok = |k: Vec<u8>, v: Vec<u8>| Ok::<_, MetaError>((k, v));
 
     // inode_data: the root, the directories, the files (inode order).
-    let inode_data = build(&cs, cfg, "inode_data", (1..spec.next_ino()).map(|ino| {
+    let inode_data = build(&cs, cfg, crate::kinds::K_MAP_INODE, "inode_data", (1..spec.next_ino()).map(|ino| {
         ok(TreeKey::encode(&ino), spec.inode_meta(ino).encode())
     }))?;
 
@@ -191,13 +192,13 @@ pub fn bulk_store(io: &Arc<Mutex<StoreIo>>, spec: &BulkSpec) -> Result<ObjectKey
     let dir_entries = (0..spec.dirs).flat_map(move |j| {
         dot(spec.dir_ino(j), 1).into_iter().chain((j..spec.files).step_by(spec.dirs as usize).map(file_entry))
     });
-    let dir_data = build(&cs, cfg, "dir_data", root_entries.chain(dir_entries).map(|(k, v)| ok(k, v)))?;
+    let dir_data = build(&cs, cfg, crate::kinds::K_MAP_DIR, "dir_data", root_entries.chain(dir_entries).map(|(k, v)| ok(k, v)))?;
 
     // manifest_data: one manifest and one content object per group.
     let mut w = NodeWriter::new(Arc::clone(&cs));
     let mut group: Option<(u64, ObjectKey)> = None;
     let mut content_tag = None;
-    let manifest_data = build(&cs, cfg, "manifest_data", (0..spec.files).map(|i| {
+    let manifest_data = build(&cs, cfg, crate::kinds::K_MAP_MANIFEST, "manifest_data", (0..spec.files).map(|i| {
         let g = group_of(i);
         let manifest = match group {
             Some((at, m)) if at == g => m,
@@ -214,13 +215,13 @@ pub fn bulk_store(io: &Arc<Mutex<StoreIo>>, spec: &BulkSpec) -> Result<ObjectKey
     w.result().map_err(MetaError::Io)?;
 
     // xattr_data: one inline entry per xattr file, in inode order.
-    let xattr_data = build(&cs, cfg, "xattr_data", (0..spec.files).filter(|i| spec.has_xattr(*i)).map(|i| {
+    let xattr_data = build(&cs, cfg, crate::kinds::K_MAP_XATTR, "xattr_data", (0..spec.files).filter(|i| spec.has_xattr(*i)).map(|i| {
         ok(XattrKey::new(spec.file_ino(i), XATTR_NAME).encode(), XattrValue::Inline(xattr_value(i)).encode())
     }))?;
 
     // refcounts: the keys of the real content tag (any tag if no file).
     let tag = content_tag.unwrap_or(1);
-    let refcounts = build(&cs, cfg, "refcounts", (0..spec.files * spec.refcounts_per_file).map(|n| {
+    let refcounts = build(&cs, cfg, crate::kinds::K_MAP_REFCOUNT, "refcounts", (0..spec.files * spec.refcounts_per_file).map(|n| {
         ok(TreeKey::encode(&refcount_key(tag, n)), TreeValue::encode(&1u64))
     }))?;
 

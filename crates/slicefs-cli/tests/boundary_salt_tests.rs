@@ -208,7 +208,7 @@ fn manifest_tree(store: &Path) -> (ObjectId, Entries) {
 fn built_root(entries: &[(Vec<u8>, Vec<u8>)], salt: Option<[u8; 32]>, hash: &str) -> ObjectId {
     let dir = TempDir::new().unwrap();
     let hasher = chunk_store::hash::hasher_by_name(hash).unwrap();
-    let cs = ChunkStore::open(dir.path(), Options { hasher, ..Options::default() }).unwrap();
+    let cs = ChunkStore::open(dir.path(), Options { hasher, ..metadata::refs::options() }).unwrap();
     let cfg = prolly::Config::DEFAULT.with_salt(salt);
     prolly::build(&cs, cfg, entries.iter().map(|(k, v)| (k, v))).unwrap().0
 }

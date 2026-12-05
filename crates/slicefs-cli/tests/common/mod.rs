@@ -23,7 +23,7 @@ const DUMP_PIECE: u64 = 64 << 10;
 
 /// A new store at `store` with a write log in mode `config`, committed once.
 pub fn new_fs_with(store: &Path, config: WalConfig) -> SliceFsFilesystem {
-    new_fs_with_options(store, config, chunk_store::Options::default())
+    new_fs_with_options(store, config, metadata::refs::options())
 }
 
 /// `new_fs_with` with chunk store options (for example a short
@@ -202,7 +202,7 @@ pub fn pack_state(store: &Path) -> Vec<(String, u64)> {
 /// that is a fixed cost that hides what a memory test measures (the dirty
 /// bytes of the open files), so the test takes a small one.
 pub fn small_pack_io(store: &Path) -> StoreIo {
-    let cs = chunk_store::ChunkStore::open_tuned(store, chunk_store::Options::default(), |t| {
+    let cs = chunk_store::ChunkStore::open_tuned(store, metadata::refs::options(), |t| {
         t.pack_bytes = 512 << 10;
         t.max_object = 128 << 10;
     })

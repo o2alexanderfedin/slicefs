@@ -1854,6 +1854,7 @@ dependencies = [
  "chunk-store",
  "proptest",
  "storage",
+ "storage-engine",
 ]
 
 [[package]]

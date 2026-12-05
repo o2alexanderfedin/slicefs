@@ -3,14 +3,14 @@
 
 use std::sync::{Arc, Mutex};
 
-use chunk_store::{ChunkStore, Options};
+use chunk_store::ChunkStore;
 use storage::mem_shared::{MemShared, Switch};
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 
 fn open(mem: &Arc<MemShared>) -> Arc<Mutex<StoreIo>> {
-    let cs = ChunkStore::on_mem(mem.clone(), Options::default()).unwrap();
+    let cs = ChunkStore::on_mem(mem.clone(), metadata::refs::options()).unwrap();
     Arc::new(Mutex::new(StoreIo::new("/unused", Arc::new(cs))))
 }
 

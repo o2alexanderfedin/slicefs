@@ -13,4 +13,6 @@ blake3.workspace = true
 [dev-dependencies]
 # The in-memory backend with fault switches (`MemShared`) of the tests.
 storage = { path = "../storage" }
+# The `Refs` trait, for the tests of the kind of a node write.
+storage-engine = { path = "../storage-engine" }
 proptest.workspace = true

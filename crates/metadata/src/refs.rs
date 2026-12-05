@@ -56,6 +56,14 @@ fn leaf_refs(kind: u8, entries: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<(ObjectId, 
     match kind {
         K_MAP_MANIFEST => {
             for (k, v) in entries {
+                // The key of a put that failed: `NodeWriter::put_node` gives
+                // `ObjectKey::ZERO` and keeps the error, and the next commit
+                // fails with it. It is no object (no hash has tag 0), so it has
+                // no link, and the commit fails with the put error, not with
+                // a missing link.
+                if v.iter().all(|b| *b == 0) && v.len() == KEY_BYTES {
+                    continue;
+                }
                 let key: [u8; KEY_BYTES] = v
                     .as_slice()
                     .try_into()
@@ -92,4 +100,12 @@ impl storage_engine::Refs for SliceRefs {
             _ => Err(corrupt(format!("unknown kind {kind}"))),
         }
     }
+}
+
+/// The options of a front that writes SliceFS objects: the defaults of
+/// `chunk_store::Options`, with `SliceRefs` as the `Refs` of the front. A
+/// caller that sets the hash, the profile or the zstd level takes these and
+/// changes those fields.
+pub fn options() -> chunk_store::Options {
+    chunk_store::Options { refs: Some(std::sync::Arc::new(SliceRefs)), ..chunk_store::Options::default() }
 }

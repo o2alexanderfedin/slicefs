@@ -191,7 +191,7 @@ impl StoreIo {
     /// that is the only user of that directory (tests, tools).
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = root.into();
-        let cs = ChunkStore::open(&root, chunk_store::Options::default()).map_err(io::Error::other)?;
+        let cs = ChunkStore::open(&root, crate::refs::options()).map_err(io::Error::other)?;
         Ok(Self::new(root, Arc::new(cs)))
     }
 

@@ -20,7 +20,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chunk_store::{ChunkStore, Options};
+use chunk_store::ChunkStore;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use slicefs_cli::filesystem::SliceFsFilesystem;
@@ -45,7 +45,7 @@ struct Rig {
 
 fn rig() -> Rig {
     let mem = Arc::new(MemShared::new());
-    let cs = ChunkStore::on_mem_tuned(mem.clone(), Options::default(), |t| {
+    let cs = ChunkStore::on_mem_tuned(mem.clone(), metadata::refs::options(), |t| {
         t.pack_bytes = PACK;
         t.slot_wait = STORE_WAIT;
     })

@@ -240,7 +240,6 @@ mod tests {
     use std::sync::Mutex;
 
     use chunk_store::file::file_objects;
-    use chunk_store::Options;
     use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 
     use super::*;
@@ -250,7 +249,7 @@ mod tests {
     /// A chunk store on a directory. (The sorters of the front have fixed
     /// sizes: a test no longer makes them spill with a small option.)
     fn open(dir: &std::path::Path) -> Arc<ChunkStore> {
-        Arc::new(ChunkStore::open(dir, Options::default()).unwrap())
+        Arc::new(ChunkStore::open(dir, crate::refs::options()).unwrap())
     }
 
     fn add_file(m: &DictMetadataStore, cs: &ChunkStore, parent: u64, name: &str, bytes: &[u8]) {
@@ -335,7 +334,7 @@ mod tests {
     #[test]
     fn scrub_in_ram_gives_the_same_counts_and_makes_no_temp_dir() {
         let dir = tempfile::tempdir().unwrap();
-        let cs = Arc::new(ChunkStore::open(dir.path(), Options::default()).unwrap());
+        let cs = Arc::new(ChunkStore::open(dir.path(), crate::refs::options()).unwrap());
         let (roots, _) = build(&cs);
         let (counts, finds) = scrub_all(&cs, &roots);
         assert!(finds.is_empty(), "{finds:?}");
@@ -471,7 +470,7 @@ mod tests {
     #[test]
     fn verify_closure_keeps_a_read_io_error_an_io_error() {
         let mem = Arc::new(storage::mem_shared::MemShared::new());
-        let cs = Arc::new(ChunkStore::on_mem(mem.clone(), Options::default()).unwrap());
+        let cs = Arc::new(ChunkStore::on_mem(mem.clone(), crate::refs::options()).unwrap());
         let (roots, _) = build(&cs);
         let root = roots[0];
         cs.sync().unwrap();
@@ -490,7 +489,7 @@ mod tests {
     #[test]
     fn verify_closure_keeps_an_index_read_error_an_io_error() {
         let mem = Arc::new(storage::mem_shared::MemShared::new());
-        let cs = Arc::new(ChunkStore::on_mem(mem.clone(), Options::default()).unwrap());
+        let cs = Arc::new(ChunkStore::on_mem(mem.clone(), crate::refs::options()).unwrap());
         let (roots, _) = build(&cs);
         let root = roots[0];
         cs.sync().unwrap();
