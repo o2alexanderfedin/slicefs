@@ -300,6 +300,19 @@ fn compression_sets_the_engine_level() {
     assert!(high < low, "level 19 stores less than level 1: {high} against {low} bytes");
 }
 
+/// A command that gives no level (seed, rehash, a recovery) writes at the
+/// level that the old store used (3), not at the engine default (1).
+#[test]
+fn an_open_with_no_level_writes_at_zstd_level_3() {
+    let dir = TempDir::new().unwrap();
+    source(dir.path());
+    let store = dir.path().join("store");
+    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    assert_eq!(content::open(&store).unwrap().tuning().zstd_level, content::DEFAULT_ZSTD_LEVEL);
+    assert_eq!(content::DEFAULT_ZSTD_LEVEL, 3);
+    assert_eq!(content::store_io(&store).unwrap().store().tuning().zstd_level, 3);
+}
+
 #[test]
 fn cache_size_warns_it_has_no_effect() {
     let dir = TempDir::new().unwrap();

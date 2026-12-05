@@ -325,8 +325,13 @@ pub fn open_with_hasher(store: &Path, hasher: &'static dyn ObjectHasher) -> std:
 
 /// The options of the front for a store: its hash and its chunk profile come
 /// from the header (no header: blake3-256 and 4/8/32 KiB).
+/// The zstd level of new objects when the command gives none: the level that
+/// the old store used, and the default of `--compression` (`zstd:3`). The front
+/// has the engine default, level 1.
+pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
+
 fn front_options(hasher: &'static dyn ObjectHasher, header: Option<&Header>, read_only: bool) -> Options {
-    Options { hasher, profile: profile_of(header), read_only, ..Options::default() }
+    Options { hasher, profile: profile_of(header), read_only, zstd_level: DEFAULT_ZSTD_LEVEL, ..Options::default() }
 }
 
 /// Open the new store of a rehash copy to write (`slicefs rehash SRC DST`).
@@ -376,7 +381,7 @@ pub fn store_io(store: &Path) -> std::io::Result<metadata::store_io::StoreIo> {
 }
 
 /// [`store_io`] with the zstd level of new objects (`--compression`; `None`:
-/// the default of the front). The level is set when the front opens: the
+/// [`DEFAULT_ZSTD_LEVEL`]). The level is set when the front opens: the
 /// writer is not opened again for it. 0 is the default level of zstd.
 pub fn store_io_with_level(store: &Path, zstd_level: Option<i32>) -> std::io::Result<metadata::store_io::StoreIo> {
     let (cs, salt) = open_with_salt(store, zstd_level)?;

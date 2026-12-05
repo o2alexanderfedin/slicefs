@@ -441,6 +441,30 @@ fn on_mem_shares_the_store_through_the_handle() {
     assert_eq!(b.read(&id).unwrap(), random(500, 8));
 }
 
+/// Nothing renews the lease of the front until the mount has a renew thread
+/// (plan 41-18). The engine checks the lease only in `renew`, `commit` and
+/// `close`, and a tag-less writer has no other writer or collector that
+/// takes it, so a writer that is silent for longer than `expire` still syncs,
+/// puts and closes.
+#[test]
+fn a_writer_works_after_its_lease_time_passed_with_no_renew() {
+    let tmp = TempDir::new().unwrap();
+    let tune = |t: &mut Tuning| {
+        t.expire = std::time::Duration::from_millis(40);
+        t.renew = std::time::Duration::from_millis(10);
+    };
+    let w = ChunkStore::open_tuned(tmp.path(), Options::default(), tune).unwrap();
+    let a = w.put(&random(700, 21)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    w.sync().unwrap();
+    let b = w.put(&random(800, 22)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    w.close().unwrap();
+    let r = ChunkStore::read_only_dir(tmp.path(), Options::default()).unwrap();
+    assert_eq!(r.read(&a).unwrap(), random(700, 21));
+    assert_eq!(r.read(&b).unwrap(), random(800, 22));
+}
+
 // ── The front only: errors, the lost lease, the read-only front ───────────────
 
 use std::io;
