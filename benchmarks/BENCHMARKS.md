@@ -135,3 +135,11 @@ Sequential read:
 Random read:
 Small file create:
 ```
+
+## Removed benchmarks
+
+The LSM index of the old chunk store and its tool `benchmarks/index-bench`
+(modes `create`, `run`, `lookup`, `gc`, `rewrite`; `run.sh index-bench` and
+`run.sh index-bench-cold`) are gone (Phase 41). The engine has no index. Its
+put path is measured by `crates/storage-engine/tests/put_bench.rs`. The
+results of the old tool stay in `docs/design/chunk-store.md` as history.

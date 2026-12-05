@@ -1424,15 +1424,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "index-bench"
-version = "0.1.0"
-dependencies = [
- "chunk-store",
- "libc",
- "tempfile",
-]
-
-[[package]]
 name = "indexmap"
 version = "2.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -25,7 +25,7 @@ cd "$REPO"
 # The test modules of each crate that reach `unsafe` or the lock shim (D-13).
 modules_of() {
   case "$1" in
-    chunk-store) echo "pack_io::tests:: sync::tests:: lock_tail_tests:: run::tests:: index::tests::" ;;
+    chunk-store) echo "sync::tests::" ;;
     metadata) echo "wal:: inode::tests:: xattr::tests::" ;;
     *) echo "miri.sh: no module list for crate $1 (set MIRI_MODULES)" >&2; exit 1 ;;
   esac
@@ -64,10 +64,6 @@ for crate in ${MIRI_CRATES:-chunk-store metadata}; do
       echo "MIRI FAILED crate=$crate: no passed test in module $m"; exit 1
     fi
   done
-  # The only chunk-store unsafe Miri can run (D-14): the RunMap view, Send/Sync and munmap.
-  if [ "$crate" = chunk-store ] && ! grep -q '^test pack_io::tests::a_run_map_reads_back_moves_across_threads_and_unmaps \.\.\. ok$' "$LOG"; then
-    echo "MIRI FAILED crate=$crate: the RunMap test did not pass"; exit 1
-  fi
   passed=$(sed -n -E 's/^test result: ok\. ([0-9]+) passed.*/\1/p' "$LOG" | head -n 1)
   ignored=$(sed -n -E 's/^test result: ok\..* ([0-9]+) ignored.*/\1/p' "$LOG" | head -n 1)
   echo "MIRI crate=$crate passed=$passed ignored=$ignored secs=$secs"

@@ -12,7 +12,6 @@ members = [
     "crates/storage-engine",
     "crates/storage-cli",
     "benchmarks/chunk-bench",
-    "benchmarks/index-bench",
     "benchmarks/prolly-bench",
 ]
 exclude = ["vendor/fuser"]
