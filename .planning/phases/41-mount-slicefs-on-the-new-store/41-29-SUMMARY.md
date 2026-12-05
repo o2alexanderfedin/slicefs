@@ -100,8 +100,6 @@ None.
 
 None beyond the register. T-41-29: `a_failed_commit_swap_keeps_the_old_head` (old head and journal stay after a failed swap). T-41-54: the crash matrix of `commit_crash_tests` reopens every crash point from the head of the branch.
 
-## Self-Check
+## Self-Check: PASSED
 
 - `test ! -e crates/metadata/src/segment/mod.rs`: ok. `grep -c 'MAX_CHECKPOINT_BYTES: usize = 1 << 20' crates/metadata/src/registry.rs`: 1. `grep -c 'fn a_failed_commit_swap_keeps_the_old_head' crates/metadata/tests/commit_crash_tests.rs`: 1. `grep -c 'segments/segment' scripts/docker-linux-test/verify-phases.sh`: 0. `grep -c '| 41-29 |' 41-DELETED-TESTS.md`: 20.
-
-## Self-Check: PASSED
