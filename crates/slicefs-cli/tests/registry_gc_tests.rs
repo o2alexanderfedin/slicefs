@@ -90,7 +90,7 @@ fn build() -> (Fixture, SliceFsFilesystem) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("seed.txt"), b"seed bytes").unwrap();
     let store = dir.path().join("store");
-    seed::run_seed(&store, &src).unwrap();
+    seed::run_seed(&store, &src, None).unwrap();
 
     let fs = open_fs(&store);
     let (tag, pin, temp) = (ref_id(1), ref_id(2), ref_id(3));
@@ -166,7 +166,7 @@ fn a_bad_registry_refuses_every_reader() {
     w.close().unwrap();
 
     let (packs, segs) = (listing(&fx.store.join("packs")), listing(&fx.store.join("segments")));
-    assert!(mount::load_store(&fx.store, WalConfig::PerOp).is_err(), "mount");
+    assert!(mount::load_store(&fx.store, WalConfig::PerOp, None).is_err(), "mount");
     assert!(gc::gc_report(&fx.store).is_err(), "gc");
     assert!(scrub::scrub(&fx.store, false).is_err(), "scrub");
     assert!(stats::store_stats(&fx.store).is_err(), "stats");
@@ -228,7 +228,7 @@ fn refuse_head(change: impl FnOnce(&mut RootState, &Fixture), want: &[&str]) {
     w.write_entry(&SegmentEntry::RootUpdate(root)).unwrap();
     w.close().unwrap();
 
-    let err = match mount::load_store(&fx.store, WalConfig::PerOp) {
+    let err = match mount::load_store(&fx.store, WalConfig::PerOp, None) {
         Ok(_) => panic!("the head check must refuse this store"),
         Err(e) => e.to_string(),
     };

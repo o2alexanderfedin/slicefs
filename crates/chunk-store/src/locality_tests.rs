@@ -284,7 +284,7 @@ fn rewrite_and_read_all(s: &ChunkStore, n: u64) {
         s.put(&data(i)).unwrap();
     }
     for i in 0..n {
-        let id = s.hasher().id(&data(i));
+        let id = s.opts.hasher.id(&data(i));
         assert_eq!(s.get(&id), Some(data(i)), "object {i} is lost");
     }
 }

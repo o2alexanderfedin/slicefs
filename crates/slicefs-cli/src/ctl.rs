@@ -658,7 +658,7 @@ pub(crate) fn mode(store: &Path) -> Result<Mode, Box<dyn Error>> {
         None => match probe(store) {
             Server::Live => Ok(Mode::Online),
             Server::Absent => Err(format!(
-                "{} is in use: another command (gc, seed, root or pin) runs now, or a mount starts or stops now; retry when it ends",
+                "{} is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends",
                 store.display()
             )
             .into()),

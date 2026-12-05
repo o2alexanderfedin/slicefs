@@ -1055,25 +1055,33 @@ mod tests {
         }
     }
 
+    /// The five profiles of Phase 22 (4/8/32 to 32/128/512 KiB).
+    fn five_profiles() -> Vec<ChunkProfile> {
+        [(4, 8, 32), (8, 16, 64), (8, 32, 128), (16, 64, 256), (32, 128, 512)]
+            .into_iter()
+            .map(|(a, b, c)| ChunkProfile::new(a << 10, b << 10, c << 10).unwrap())
+            .collect()
+    }
+
     /// The premise of the zero shortcut: FastCDC cuts zeros at the max
     /// chunk size of the profile.
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
-    fn zero_runs_cut_at_max() {
-        let p = ChunkProfile::DEFAULT;
-        let max = p.max() as usize;
-        let lens: Vec<usize> = p.ranges(&vec![0u8; 4 * max + 100]).iter().map(|r| r.len()).collect();
-        assert_eq!(lens, vec![max, max, max, max, 100], "{p}");
+    fn zero_runs_cut_at_max_for_each_profile() {
+        for p in five_profiles() {
+            let max = p.max() as usize;
+            let lens: Vec<usize> = p.ranges(&vec![0u8; 4 * max + 100]).iter().map(|r| r.len()).collect();
+            assert_eq!(lens, vec![max, max, max, max, 100], "{p}");
+        }
     }
 
     /// The zero shortcut and the re-chunk of `splice` follow the store
     /// profile: the key is the key of a full write in that store.
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri")]
-    fn a_splice_over_zeros_gives_the_key_of_a_full_write() {
-        {
-            let p = ChunkProfile::DEFAULT;
-            let s = ChunkStore::open_with(Arc::new(MemIo::new()), Options { zstd_level: 0, ..Options::default() }).unwrap();
+    fn a_splice_over_zeros_gives_the_key_of_a_full_write_for_each_profile() {
+        for p in five_profiles() {
+            let s = ChunkStore::open_with(Arc::new(MemIo::new()), Options { zstd_level: 0, profile: p, ..Options::default() }).unwrap();
             let max = p.max() as u64;
             let mut rng = Rng(0x5eed_2201_abcd_0001);
             let mut base = vec![0u8; 4 * max as usize];

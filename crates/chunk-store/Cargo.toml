@@ -26,6 +26,9 @@ loom = "0.7"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(kani)'] }
 
 [features]
+# A second, test-only hasher (`hash::TestKeyedBlake3`) in the registry, for
+# tests of hash changes in the crates that use the store.
+test-hasher = ["object-core/test-hasher"]
 # Hold and wait times of the store lock and other locks, as hdrhistogram
 # histograms (`lock_stats::snapshot`). Off by default: no timing, no dependency.
 lock-stats = ["dep:hdrhistogram"]
@@ -33,4 +36,6 @@ lock-stats = ["dep:hdrhistogram"]
 deadlock-detect = ["parking_lot/deadlock_detection"]
 
 [dev-dependencies]
+# The tests of the store use the test-only hasher of object-core.
+object-core = { path = "../object-core", features = ["test-hasher"] }
 tempfile.workspace = true

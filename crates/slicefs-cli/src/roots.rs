@@ -1347,6 +1347,7 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
     let mut new = false;
     let dirty = crate::filesystem::DirtyConfig::default();
     let opts = crate::mount_target::RecoverOpts {
+        hash: None,
         wal_config: mount::parse_wal_config(None),
         meta_cache_size: metadata::store_io::NODE_CACHE_BYTES,
         zstd_level: content::parse_compression(crate::cli::DEFAULT_COMPRESSION)?,
@@ -1428,7 +1429,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("a.txt"), b"hello").unwrap();
         let store = dir.join("store");
-        crate::seed::run_seed(&store, &src).unwrap();
+        crate::seed::run_seed(&store, &src, None).unwrap();
         store
     }
 
@@ -1527,7 +1528,7 @@ pub(crate) mod tests {
         let src = dir.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
         let store = dir.path().join("store");
-        crate::seed::run_seed(&store, &src).unwrap();
+        crate::seed::run_seed(&store, &src, None).unwrap();
 
         // A store with no ended ref: one call of `decide`, and its result.
         let calls = std::cell::Cell::new(0u32);

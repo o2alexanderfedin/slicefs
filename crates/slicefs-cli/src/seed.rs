@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::content::{self, Content};
+use chunk_store::ChunkProfile;
 use metadata::registry::{RefId, Registry};
 use metadata::segment::{RootState, SegmentWriter, SegmentEntry};
 use metadata::store::{DictMetadataStore, RefsInit};
@@ -41,13 +42,22 @@ const S_IFDIR: u32 = 0o040_000;
 /// - `<store_path>/index/` — the on-disk chunk index
 /// - `<store_path>/segments/segment-000001.seg` — root update segment
 ///
-/// The write hash is BLAKE3-256 and the chunk profile is 4/8/32 KiB: a store
-/// that records another hash or profile is refused.
-pub fn run_seed(store_path: &Path, source_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    run_seed_with_salt(store_path, source_dir, None)
+/// `hash` is `--hash`: the write hash of the new objects (`None`: the
+/// store's recorded hash, blake3-256 for a new store). The chunk profile is
+/// the recorded one (4/8/32 KiB for a new store): see [`run_seed_with`].
+pub fn run_seed(store_path: &Path, source_dir: &Path, hash: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    run_seed_with(store_path, source_dir, hash, None)
 }
 
-/// [`run_seed`] with `salt`, the boundary salt of `--boundary-salt`
+/// [`run_seed`] with `profile`, the chunk profile of `--chunk-profile`
+/// (`None`: the recorded one, 4/8/32 KiB for a new store). A new store
+/// records it in its first header write; a store with another profile is
+/// refused before anything is written.
+pub fn run_seed_with(store_path: &Path, source_dir: &Path, hash: Option<&str>, profile: Option<ChunkProfile>) -> Result<(), Box<dyn std::error::Error>> {
+    run_seed_with_salt(store_path, source_dir, hash, profile, None)
+}
+
+/// [`run_seed_with`] with `salt`, the boundary salt of `--boundary-salt`
 /// (`None`: no salt for a new store, the recorded one for an existing
 /// store). A new store records it in its first header write. An existing
 /// store refuses any salt that is not its own (M18) before anything is
@@ -55,36 +65,42 @@ pub fn run_seed(store_path: &Path, source_dir: &Path) -> Result<(), Box<dyn std:
 pub fn run_seed_with_salt(
     store_path: &Path,
     source_dir: &Path,
+    hash: Option<&str>,
+    profile: Option<ChunkProfile>,
     salt: Option<content::SaltOpt>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // The exclusive store lock first, held to the end: seed writes a new
-    // root (and the header of a new store), so it must not run beside a
+    // root (and with --hash, the header), so it must not run beside a
     // mount or an offline command (#201). The directory is made first so a
     // new store can be locked too.
     std::fs::create_dir_all(store_path)?;
     let _store_lock = crate::header::lock_offline(store_path)?;
     // Then the source, before any store write: a bad source path must not
-    // make the header or the packs of a store with no data.
+    // make the header (it fixes the chunk profile) or the packs of a store
+    // with no data.
     let source_meta = std::fs::metadata(source_dir).map_err(|e| format!("source {}: {e}", source_dir.display()))?;
     if !source_meta.is_dir() {
         return Err(format!("source {} is not a directory", source_dir.display()).into());
     }
     std::fs::read_dir(source_dir).map_err(|e| format!("source {}: {e}", source_dir.display()))?;
-    // Then the existing-store check (seed makes a new store only): a salt that
-    // differs is refused first (M18), then a header that
+    // Then the existing-store check (seed makes a new store only): a salt or
+    // profile that differs is refused first (M18, M16), then a header that
     // this build may not write (M1, M5, M6w), then a directory whose
     // `segments/` holds a segment is refused (M20). Nothing is written: the
     // header exists, or the check refuses.
     if crate::mount::next_segment_id(&store_path.join("segments")) > 1 {
-        content::check_seed_options(store_path, salt)?;
+        content::check_seed_options(store_path, profile, salt)?;
         crate::header::check(store_path, crate::header::Want::Write)?;
         return Err(msg_store_has_data(store_path).into());
     }
     // Then the store header: a new store gets it durably before `packs/`
-    // and `segments/` exist (with the salt of `--boundary-salt`); a store
-    // that this build may not write, or that has another salt, hash or
-    // chunk profile, is refused.
-    content::check_write_with_salt(store_path, salt)?;
+    // and `segments/` exist (with the hash of `--hash` and the profile of
+    // `--chunk-profile` and the salt of `--boundary-salt`); a store that
+    // this build may not write, or that has another profile or salt, is
+    // refused.
+    if let Some(line) = content::check_write_with_salt(store_path, hash, profile, salt)? {
+        println!("{line}");
+    }
 
     // The node ID of the header, and the ref that owns the store: a UUIDv7
     // of the time now with 10 random bytes.
@@ -252,7 +268,7 @@ mod tests {
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
-        run_seed(store_dir.path(), source_dir.path()).expect("seed failed");
+        run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
 
         let segs_dir = store_dir.path().join("segments");
         assert!(segs_dir.is_dir(), "segments/ must exist after seed");
@@ -272,7 +288,7 @@ mod tests {
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
-        run_seed(store_dir.path(), source_dir.path()).expect("seed failed");
+        run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
 
         let segs_dir = store_dir.path().join("segments");
         let seg_file = segs_dir.join("segment-000001.seg");
@@ -292,7 +308,7 @@ mod tests {
         let content = b"hello from SliceFS seed test";
         std::fs::write(source_dir.path().join("hello.txt"), content).unwrap();
 
-        run_seed(store_dir.path(), source_dir.path()).expect("seed failed");
+        run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
 
         // Load from segments to get root
         let segs_dir = store_dir.path().join("segments");
@@ -331,7 +347,7 @@ mod tests {
         std::fs::write(source_dir.path().join("top.txt"), b"top level").unwrap();
         std::fs::write(source_dir.path().join("a").join("b").join("deep.txt"), b"deep file").unwrap();
 
-        run_seed(store_dir.path(), source_dir.path()).expect("seed failed");
+        run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
 
         // Reload from segments.
         let segs_dir = store_dir.path().join("segments");
@@ -364,7 +380,7 @@ mod tests {
         let data = content::tests::random_bytes(2 * content::READ_BUF + 4321, 9);
         std::fs::write(source_dir.path().join("big.bin"), &data).unwrap();
 
-        run_seed(store_dir.path(), source_dir.path()).expect("seed failed");
+        run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
 
         let segs_dir = store_dir.path().join("segments");
         let (root_opt, _) = load_store_from_segments(&segs_dir).expect("load failed");
@@ -389,7 +405,7 @@ mod tests {
         let content: Vec<u8> = (0u8..200u8).collect();
         std::fs::write(source_dir.path().join("sized.bin"), &content).unwrap();
 
-        run_seed(store_dir.path(), source_dir.path()).expect("seed failed");
+        run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
 
         let segs_dir = store_dir.path().join("segments");
         let (root_opt, _) = load_store_from_segments(&segs_dir).expect("load failed");

@@ -186,7 +186,7 @@ mod tests {
         let src = dir.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
         let store = dir.path().join("store");
-        crate::seed::run_seed(&store, &src).unwrap();
+        crate::seed::run_seed(&store, &src, None).unwrap();
         (dir, store)
     }
 

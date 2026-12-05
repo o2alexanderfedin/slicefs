@@ -135,7 +135,7 @@ For the details, see "Crash tests" in
 | Item | Limit |
 |---|---|
 | Size of one file | 1 TiB. A write or a truncate past it fails with `EFBIG`. |
-| Chunk sizes (FastCDC) | 4/8/32 KiB (minimum, average, maximum). This is the only profile. A store with another profile is refused. |
+| Chunk sizes (FastCDC) | 4/8/32 KiB (minimum, average, maximum) by default. `slicefs seed --chunk-profile` sets other sizes for a new store. A store keeps its sizes for its life. |
 | Length of one name | 255 bytes |
 | Length of one xattr name | 1 to 255 bytes |
 

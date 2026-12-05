@@ -36,7 +36,7 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
-    run_seed(&store, &src).unwrap();
+    run_seed(&store, &src, None).unwrap();
     let main = metadata::segment::scan_store(&store.join("segments")).unwrap().head.expect("a head").owner;
     (dir, store, main)
 }
@@ -403,7 +403,7 @@ fn mode_is_in_use_when_an_offline_command_holds_the_lock() {
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert!(
         run.stderr.contains(&format!(
-            "{} is in use: another command (gc, seed, root or pin) runs now, or a mount starts or stops now; retry when it ends",
+            "{} is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends",
             store.display()
         )),
         "{}",

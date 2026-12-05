@@ -259,7 +259,7 @@ fn gen(argv: &[String]) -> Res<()> {
 }
 
 /// N files in 16 subdirectories (a copy of `gen tree` of
-/// the removed `chunk_profile_bench` example). Each file has its
+/// `crates/chunk-store/examples/chunk_profile_bench.rs`). Each file has its
 /// own generator, made from the seed and the file number, so a change in
 /// one file does not move the bytes of the others. With `--change-every K`,
 /// every K-th file gets other bytes in 1 KiB at its middle.
@@ -301,7 +301,7 @@ fn seed(argv: &[String]) -> Res<()> {
     let tree = a.path("tree")?;
     let store = a.path("store")?;
     let t = Instant::now();
-    slicefs_cli::seed::run_seed(&store, &tree).map_err(|e| Fail::Run(format!("seed: {e}")))?;
+    slicefs_cli::seed::run_seed_with(&store, &tree, None, None).map_err(|e| Fail::Run(format!("seed: {e}")))?;
     let secs = t.elapsed().as_secs_f64();
     let root = segment_root(&store)?;
     let cs = ChunkStore::open(&store, Options { read_only: true, ..Options::default() })?;
