@@ -48,8 +48,9 @@ fn wait_held(m: &MemShared, n: usize) {
     }
 }
 
-/// Five objects of 16 MiB that do not compress make two packs of 64 MiB, and
-/// a sixth that does compress joins the second. Each one reads from the open
+/// Four objects of 16 MiB that do not compress fill a pack of 64 MiB (three
+/// fit, with the table and the tail), a fifth and a sixth (that does compress)
+/// are in the next pack. Each one reads from the open
 /// pack, from a pack that waits for its upload, from the backend and from a
 /// reader that opens later.
 fn round_trip(hasher: &'static dyn ObjectHasher) {
@@ -267,7 +268,12 @@ fn a_collect_copies_big_objects() {
     assert_eq!(read_all(&r).unwrap(), 3);
     // The dead one went with its old pack.
     let gone = r.get(&s.object_id(&dead));
-    assert!(gone.is_err(), "the dead object is still there");
+    // A reader says Corrupt for an id that no pack of its index has.
+    assert!(
+        matches!(gone, Err(Error::Corrupt(_) | Error::Missing(_))),
+        "the dead object is still there: {:?}",
+        gone.map(|d| d.len())
+    );
 }
 
 /// The resident memory of this process in bytes: on Linux its peak, else its
@@ -300,7 +306,8 @@ fn fill(n: u64, buf: &mut [u8]) {
 }
 
 /// Streams `total_mib` MiB of distinct 16 MiB objects through one writer on a
-/// directory, reads a quarter back in a random order, and checks the growth of
+/// directory (one thread: at most one pack uploads while the next one fills),
+/// reads a quarter back in a random order, and checks the growth of
 /// the memory of the process. The check is on Linux only. The process must
 /// have no other test: use `in_own_process`.
 fn stream_and_read(total_mib: usize) {
@@ -354,9 +361,11 @@ fn stream_and_read(total_mib: usize) {
             "grew {grew_mib} MiB, the bound is {} MiB",
             most >> 20
         );
+        // The owner's limit is on the whole process.
         assert!(
-            grew < 512 << 20,
-            "grew {grew_mib} MiB, the owner's bound is 512"
+            peak < 512 << 20,
+            "peak {} MiB, the owner's limit is 512",
+            peak >> 20
         );
     }
     w.close().unwrap();
