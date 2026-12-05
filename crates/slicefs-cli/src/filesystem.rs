@@ -4027,16 +4027,13 @@ impl SliceFsFilesystem {
         let commit_ms = t_commit.elapsed().as_millis();
         let t_relog = std::time::Instant::now();
         // These records go into the new generation of the log, after the cut
-        // and before any later request. When the root is logged, the old
-        // segments are deleted, so they are then the only copy of bytes an
-        // fsync may already have made durable: `finish_commit` syncs them
-        // before it logs the root. A crash before that replays them on top
-        // of the old root and the old log, where they change nothing.
-        // No write-behind step under the exclusive gate (issue #170): no
-        // background sync starts and nothing waits here (a wait would stop
-        // every request); the next write-out after the commit starts the
-        // sync of these bytes. The bytes are at most the dirty budget.
-        let relog_bytes = metadata::segment::writer::unpaced(|| -> Result<u64, MetaError> {
+        // and before any later request. When the head is committed, the journal
+        // drops the records before the cut, so these are then the only copy of
+        // bytes an fsync may already have made durable: `commit_head` syncs them
+        // before it commits the head. A crash before that replays them on top
+        // of the old head and the old log, where they change nothing. The bytes
+        // are at most the dirty budget.
+        let relog_bytes = (|| -> Result<u64, MetaError> {
             let mut relog_bytes = 0u64;
             for Item { ino, time, ctime, what } in items {
                 match what {
@@ -4090,7 +4087,7 @@ impl SliceFsFilesystem {
                 }
             }
             Ok(relog_bytes)
-        })?;
+        })()?;
         self.last_relog_bytes.store(relog_bytes, Ordering::Relaxed);
         let relog_ms = t_relog.elapsed().as_millis();
         eprintln!("[t={}][commit-cut] begin_ms={commit_ms} relog_bytes={relog_bytes} relog_ms={relog_ms}",

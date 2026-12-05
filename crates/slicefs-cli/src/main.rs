@@ -2,7 +2,7 @@
 //!
 //! Parses the CLI arguments and dispatches to the appropriate subcommand.
 
-use slicefs_cli::{cli, gc, mount, pins, rehash, roots, scrub, seed, stats, unmount};
+use slicefs_cli::{cli, gc, host, mount, pins, rehash, roots, scrub, seed, stats, unmount};
 use clap::Parser;
 use cli::{Cli, Cmd};
 
@@ -19,10 +19,12 @@ fn main() {
     slicefs_cli::alloc_tune::tune_at_start();
     let cli = Cli::parse();
     let json = cli.json;
+    let (branch, local_dir) = (cli.branch.clone(), cli.local_dir.clone());
+    host::select(branch.clone(), local_dir.clone());
 
     let dirty = cli.command.dirty_config();
     match cli.command {
-        Cmd::Mount { mountpoint, store, noatime, allow_other, cache_size, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, workers, meta_cache_size, root, commit, temp, branch, local_dir, .. } => {
+        Cmd::Mount { mountpoint, store, noatime, allow_other, cache_size, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, workers, meta_cache_size, root, commit, temp, .. } => {
             let dirty = dirty.expect("mount has dirty values");
             if let Err(e) = mount::run_mount(
                 &store,

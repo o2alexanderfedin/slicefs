@@ -3,10 +3,9 @@
 //!
 //! Read-only commands take no lock, so they run while a mount holds the
 //! store. `root list` asks the mount when its request server runs
-//! ([`list_registry`], `crate::ctl`). Else they replay the committed
-//! segments the way `stats` does. A mount may remove or start a segment
-//! while the scan runs, and the scan is retried a few times for that (see
-//! [`scan_with_retry`]).
+//! ([`list_registry`], `crate::ctl`). Else they read the branch the way
+//! `stats` does ([`crate::branch_read`]): the head record of the last commit,
+//! and the ref records of the journal that no commit covers.
 //!
 //! "Mounted" is decided by one thing only: the `flock` on
 //! `roots/<id>.lock` (MNT-02, D11). A lock file that nobody holds, and a
@@ -21,7 +20,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metadata::commit::{read_commit, Commit, CommitError, MAX_MESSAGE};
 use metadata::registry::{validate_name, RefEntry, RefId, RefKind, Registry, MAX_PROP_KEY, MAX_PROP_VALUE, PROP_DEFAULT, PROP_EXPIRES};
-use metadata::segment::{scan_store, SegmentError, StoreState};
 use metadata::store::{DictMetadataStore, RefChangeError, RefsInit};
 use metadata::store_io::{to_id, NodeReader, StoreIo};
 use serde::{Deserialize, Serialize};
@@ -32,7 +30,7 @@ use crate::cli::{CloneKind, RootCmd};
 use crate::content;
 use crate::expiry;
 use crate::header::{self, StoreLock, Want};
-use crate::mount;
+use crate::mount::{self, BranchState};
 
 /// How long a lock that another process holds is polled before it counts as
 /// held (as `header::try_store_lock`).
@@ -126,19 +124,19 @@ impl RootLock {
 
 // ── Reading the registry ──────────────────────────────────────────────────────
 
-/// The committed state of `store`: the header check, then the replay of the
-/// segments, retried when a segment moves under the scan. Takes no lock.
-pub fn read_registry(store: &Path) -> Result<StoreState, Box<dyn Error>> {
+/// The state of the branch of `store`: the header check, then the head
+/// record of its last commit and the ref records of its journal. Takes no
+/// lock.
+pub fn read_registry(store: &Path) -> Result<BranchState, Box<dyn Error>> {
     content::require_store(store)?;
     header::check(store, Want::Read)?;
-    let segments = store.join("segments");
-    Ok(scan_with_retry(|| scan_store(&segments))?)
+    crate::branch_read::read(store)
 }
 
 /// The registry for `root list` and `pin list`, with no store lock (F8):
 /// when a mount serves requests (`ctl::probe`), the registry of the mount in
-/// RAM, and its notes go to stderr; else the committed state of the
-/// segments ([`read_registry`]). When the server lock cannot be read
+/// RAM, and its notes go to stderr; else the state of the branch
+/// ([`read_registry`]). When the server lock cannot be read
 /// (review WR-04), or the mount ends before it answers (review IN-05), a
 /// note on stderr says so, and the list is the committed state.
 pub(crate) fn list_registry(store: &Path) -> Result<Registry, Box<dyn Error>> {
@@ -163,27 +161,6 @@ pub(crate) fn list_registry(store: &Path) -> Result<Registry, Box<dyn Error>> {
         }
     }
     Ok(read_registry(store)?.registry)
-}
-
-/// Run `f` up to 3 times, 50 ms apart, while it fails because a segment
-/// vanished between the listing and the open (`NotFound`), or a new segment
-/// has no header yet (`UnexpectedEof`, `InvalidData`). Any other error is
-/// returned at once: a retry cannot fix it.
-fn scan_with_retry<T>(mut f: impl FnMut() -> Result<T, SegmentError>) -> Result<T, SegmentError> {
-    const TRIES: usize = 3;
-    const PAUSE: Duration = Duration::from_millis(50);
-    let mut tries = 0;
-    loop {
-        tries += 1;
-        match f() {
-            Err(SegmentError::Io(e))
-                if tries < TRIES && matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData) =>
-            {
-                std::thread::sleep(PAUSE);
-            }
-            r => return r,
-        }
-    }
 }
 
 // ── Output ────────────────────────────────────────────────────────────────────
@@ -371,30 +348,41 @@ pub(crate) struct Offline {
     pub(crate) node_id: [u8; 16],
     /// `(commit, root)` of the head at the open.
     pub(crate) head: (ObjectKey, ObjectKey),
-    /// True when the scan found no write-log record after the last root.
+    /// True when the journal holds no request that no commit covers.
     pub(crate) log_is_empty: bool,
 }
 
-/// Open `store` for a changing command. The held `_lock` (the offline store
-/// lock) is the proof that no mount runs. This is the loader of a mount
-/// (`mount::load_store_with`) without its locks, its crash marker
-/// (`mount.lock`) and its write hash change: a command that crashes must not
-/// leave a marker that makes `gc` think the store is mounted.
-pub(crate) fn open_offline(_store: &Path, _lock: &StoreLock, _state: &StoreState) -> Result<Offline, Box<dyn Error>> {
-    // The offline writers open the branch of the store with `BranchLog` (the
-    // writer lease and the journal) and read its head record: the segment files
-    // that this function read are not in a store on the engine branch.
-    // Plan 41-29 moves them. `mount::open_meta` is the open of a mount.
-    Err("this command is not ported to the engine branch yet (plan 41-29): an offline writer opens the branch of the store".into())
+/// Open `store` for a changing command: the branch that `--branch` names
+/// (default: this host), with its writer lease and its journal. The held
+/// `_lock` (the offline store lock) is the proof that no mount of this
+/// machine runs. This is the loader of a mount (`mount::load_store_on`)
+/// without its locks, its crash marker (`mount.lock`) and its write hash
+/// change: a command that crashes must not leave a marker that makes `gc`
+/// think the store is mounted. The write log is `NoWal`: request records are
+/// dropped, and every ref record is written and synced. A branch that another
+/// live writer holds is `BranchBusy`.
+pub(crate) fn open_offline(store: &Path, _lock: &StoreLock) -> Result<Offline, Box<dyn Error>> {
+    let branch = crate::host::selected_branch()?;
+    let (io, log) = mount::open_branch_io(store, &branch, crate::host::selected_local(), None, metadata::store_io::NODE_CACHE_BYTES, None)?;
+    let cs = Arc::clone(io.lock().unwrap().store());
+    let opened = header::check(store, Want::Read)?;
+    let state = mount::read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
+    let head = state.head.ok_or_else(|| format!("no committed state found on the branch {branch} of {}", store.display()))?;
+    // A request in the journal is replayed by a mount, and that also covers
+    // the ref records: with a request pending, no commit covers anything here.
+    let replayed = if state.pending == 0 { state.last } else { None };
+    let node_id = mount::node_of(opened.header.as_ref())?;
+    let meta = mount::open_meta(store, &io, &log, Some(head), state.registry, opened.header.as_ref(), metadata::wal::WalConfig::NoWal, replayed)?;
+    Ok(Offline { meta, io, node_id, head: (head.commit, head.root), log_is_empty: state.pending == 0 })
 }
 
 impl Offline {
     /// End the command: commit, then close the write log and the chunk store.
     ///
-    /// The commit rule: a commit installs a new root and deletes EVERY older
-    /// segment, also when the tree did not change. A mount that crashed left
-    /// its un-replayed write log in those segments. So the commit runs only
-    /// when the scan found no log record; otherwise the synced ref records
+    /// The commit rule: a commit covers EVERY record of the journal up to its
+    /// cut, also when the tree did not change. A mount that crashed left its
+    /// un-replayed requests in the journal. So the commit runs only when the
+    /// journal held no request at the open; otherwise the synced ref records
     /// stay as they are and the next mount replays them with the log.
     pub(crate) fn finish(self) -> Result<(), Box<dyn Error>> {
         let committed = if self.log_is_empty { MetadataStore::commit(&self.meta).map(|_| ()).map_err(|e| format!("commit failed: {e}")) } else { Ok(()) };
@@ -409,7 +397,7 @@ impl Offline {
 
     /// Make the store a detached one: owner NIL, with the head and the
     /// registry it has now. No I/O. The next commit (with an unchanged tree)
-    /// writes a `RootUpdate` with owner NIL, and the head commit stays. A
+    /// writes a head record with owner NIL, and the head commit stays. A
     /// delete of the owner ref needs this: the owner ref cannot be deleted
     /// while the store is attached to it, and `check_head` accepts a head with
     /// owner NIL.
@@ -442,9 +430,9 @@ pub(crate) struct View<'a> {
 
 /// The one offline driver of every changing root and pin command, after
 /// `ctl::mode` gave the offline store lock `lock` (the store check, the
-/// header check and the lock are in `ctl::mode`): the clock, the scan,
-/// `decide` (an error returns before any write, so a refused command writes
-/// nothing), the writable open, the expiry pass, `act`, then the commit rule
+/// header check and the lock are in `ctl::mode`): the clock, the read of the
+/// branch (no lease, no journal lock), `decide` (an error returns before any
+/// write, so a refused command writes nothing), the writable open, the expiry pass, `act`, then the commit rule
 /// of [`Offline::finish`]. It never calls a loader of `mount.rs`. `root
 /// commit` holds the lock before its replay of a crash log, then calls it.
 ///
@@ -462,10 +450,12 @@ pub(crate) fn run_locked<D, T>(
     act: impl FnOnce(&Offline, D) -> Result<T, Box<dyn Error>>,
 ) -> Result<T, Box<dyn Error>> {
     let now = Now::read();
-    let state = scan_store(&store.join("segments")).map_err(|e| format!("failed to load segments: {e}"))?;
-    let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", store.join("segments").display()))?;
-    let mut decided = decide(&View { registry: &state.registry, owner: head.owner, log_is_empty: state.log.is_empty(), now, mounted: false })?;
-    let off = open_offline(store, lock, &state)?;
+    let state = crate::branch_read::read(store).map_err(|e| format!("failed to load the branch: {e}"))?;
+    let head = state.head.ok_or_else(|| format!("no committed state found on the branch of {}", store.display()))?;
+    let log_is_empty = state.pending == 0;
+    let mut decided = decide(&View { registry: &state.registry, owner: head.owner, log_is_empty, now, mounted: false })?;
+    drop(state);
+    let off = open_offline(store, lock)?;
     // The expiry pass (PIN-02): one `now` for the command and for the pass.
     // Its notes go to stderr first, also when the pass or `decide` fails.
     let pass = expiry::run_pass(&off.meta, store, now.secs);
@@ -478,7 +468,7 @@ pub(crate) fn run_locked<D, T>(
             // removals are durable, so a refusal still closes the store the
             // normal way (`finish`), and the command error is reported.
             let registry = off.meta.registry();
-            match decide(&View { registry: &registry, owner: head.owner, log_is_empty: state.log.is_empty(), now, mounted: false }) {
+            match decide(&View { registry: &registry, owner: head.owner, log_is_empty, now, mounted: false }) {
                 Ok(d) => decided = d,
                 Err(e) => {
                     let _ = off.finish();
@@ -1317,10 +1307,9 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
     };
     // The header for the recovery (`ctl::mode` checked it for a write).
     let opened = header::check(store, Want::Read)?;
-    let segs = store.join("segments");
-    let scan = || scan_store(&segs).map_err(|e| format!("failed to load segments: {e}"));
+    let scan = || crate::branch_read::read(store).map_err(|e| format!("failed to load the branch: {e}"));
     let mut state = scan()?;
-    let owner = state.head.ok_or_else(|| format!("no committed state found in segments at {}", segs.display()))?.owner;
+    let owner = state.head.ok_or_else(|| format!("no committed state found on the branch of {}", store.display()))?.owner;
     let entry = match sel {
         Some(sel) => state.registry.resolve(sel, |_| true)?,
         None => state
@@ -1344,7 +1333,7 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
         header: opened.header.as_ref(),
         message: if owner == id { message } else { None },
     };
-    if let Some(recovered) = crate::mount_target::recover_pending_log(store, &lock, &state, &opts)? {
+    if let Some(recovered) = crate::mount_target::recover_pending_log(store, &lock, &opts)? {
         eprintln!("{}", recovered.line);
         if owner == id {
             new = recovered.outcome.new;
@@ -1368,7 +1357,7 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
         // The expiry pass, only when it has a ref to remove.
         let now = Now::read().secs;
         if expiry::has_ended_ref(&state.registry, state.head.map(|h| h.owner), now) {
-            let off = open_offline(store, &lock, &state)?;
+            let off = open_offline(store, &lock)?;
             let pass = expiry::run_pass(&off.meta, store, now);
             for note in expiry::notes(&pass) {
                 eprintln!("{note}");
@@ -1848,50 +1837,5 @@ pub(crate) mod tests {
         let empty = Registry::new();
         assert!(still_kept(&empty, Some(other), main.id, &other, false));
         assert!(!still_kept(&empty, None, main.id, &other, false));
-    }
-
-    fn io_err(kind: io::ErrorKind) -> SegmentError {
-        SegmentError::Io(io::Error::from(kind))
-    }
-
-    #[test]
-    fn scan_retry_is_bounded() {
-        // A segment that vanishes, then a header that is not written yet,
-        // then success: three calls.
-        let mut calls = 0;
-        let r = scan_with_retry(|| {
-            calls += 1;
-            match calls {
-                1 => Err(io_err(io::ErrorKind::NotFound)),
-                2 => Err(io_err(io::ErrorKind::UnexpectedEof)),
-                _ => Ok(calls),
-            }
-        });
-        assert_eq!((r.unwrap(), calls), (3, 3));
-
-        // A cause that stays: exactly three calls, then the error.
-        let mut calls = 0;
-        let r = scan_with_retry::<()>(|| {
-            calls += 1;
-            Err(io_err(io::ErrorKind::InvalidData))
-        });
-        assert!(matches!(r, Err(SegmentError::Io(_))));
-        assert_eq!(calls, 3);
-
-        // A damaged store, or an error that a retry cannot fix: one call.
-        let mut calls = 0;
-        let r = scan_with_retry::<()>(|| {
-            calls += 1;
-            Err(SegmentError::Corrupt("bad".to_owned()))
-        });
-        assert!(matches!(r, Err(SegmentError::Corrupt(_))));
-        assert_eq!(calls, 1);
-        let mut calls = 0;
-        let r = scan_with_retry::<()>(|| {
-            calls += 1;
-            Err(io_err(io::ErrorKind::PermissionDenied))
-        });
-        assert!(r.is_err());
-        assert_eq!(calls, 1);
     }
 }

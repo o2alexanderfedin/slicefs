@@ -43,6 +43,18 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// The branch of the store that a command works on: the mount writes it,
+    /// `seed`, `gc`, `root` and `pin` commit to it, `stats` and `scrub` read
+    /// it. Default: the host name (made a valid branch name). Another live
+    /// writer that holds the branch refuses a writer.
+    #[arg(long, global = true, value_name = "NAME")]
+    pub branch: Option<String>,
+
+    /// The directory of this machine that holds the write log (the journal of
+    /// the branch). Default: `local` in the store directory.
+    #[arg(long, global = true, value_name = "DIR")]
+    pub local_dir: Option<std::path::PathBuf>,
+
     #[command(subcommand)]
     pub command: Cmd,
 }
@@ -176,15 +188,6 @@ pub enum Cmd {
         /// its final commit.
         #[arg(long, requires = "commit")]
         temp: bool,
-        /// The branch of the store that this mount writes. Default: the host
-        /// name (made a valid branch name). Another live writer that holds the
-        /// branch refuses the mount.
-        #[arg(long, value_name = "NAME")]
-        branch: Option<String>,
-        /// The directory of this machine that holds the write log (the
-        /// journal of the branch). Default: `local` in the store directory.
-        #[arg(long, value_name = "DIR")]
-        local_dir: Option<std::path::PathBuf>,
     },
 
     /// Unmount a SliceFS filesystem mounted at the given path.

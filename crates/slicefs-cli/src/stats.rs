@@ -21,7 +21,6 @@ use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
-use metadata::segment::load_store_from_segments;
 use metadata::store::DictMetadataStore;
 use slicefs_traits::metadata::{MetaError, MetadataStore};
 
@@ -203,11 +202,11 @@ fn ratio(num: u64, den: u64) -> f64 {
 ///
 /// # Errors
 ///
-/// Returns an error if segment files cannot be read.
+/// Returns an error if the branch cannot be read.
 pub fn run_stats(store_path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     // Check if store is currently mounted — stats work on mounted stores too.
     if store_path.join("mount.lock").exists() && !json {
-        eprintln!("Note: store appears to be mounted; stats reflect closed segments only.");
+        eprintln!("Note: store appears to be mounted; stats reflect the last commit of the branch only.");
     }
     let stats = store_stats(store_path)?;
     if json {
@@ -224,7 +223,7 @@ pub fn run_stats(store_path: &Path, json: bool) -> Result<(), Box<dyn std::error
 ///
 /// # Errors
 ///
-/// Returns an error if segment files cannot be read.
+/// Returns an error if the branch cannot be read.
 pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::Error>> {
     // A read-only mount makes no mount.lock; it holds the store lock.
     let mounted = store_path.join("mount.lock").exists() || crate::header::store_lock_held(store_path);
@@ -235,21 +234,16 @@ pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::
             "legacy store format detected at {}. Re-seed required: slicefs seed <store> <source>",
             store_path.display()
         ).into());
-    } else if !store_path.join("segments").is_dir() {
-        return Err(format!(
-            "store not found at {}: no segments/ directory",
-            store_path.display()
-        ).into());
     }
+    crate::content::require_store(store_path)?;
 
     let opened = crate::header::check(store_path, crate::header::Want::Read)?;
     let (format, flags, access) = header_fields(&opened);
     let chunk_profile = crate::content::profile_of(opened.header.as_ref());
-    let segs_dir = store_path.join("segments");
 
-    // Load store from segment replay.
-    let (root_opt, _) = load_store_from_segments(&segs_dir)
-        .map_err(|e| format!("failed to load segments: {}", e))?;
+    // The head of the branch that `--branch` names (default: this host).
+    let seen = crate::branch_read::read(store_path)?;
+    let root_opt = seen.head.as_ref().map(|h| h.root);
 
     // Physical bytes: the pack files (metadata nodes and file content).
     let (physical_bytes, physical_disk_bytes) = dir_size(&store_path.join("pack"));
@@ -360,10 +354,10 @@ mod tests {
 
     const S_IFREG: u32 = 0o100_000;
 
-    /// Create an empty segments directory so load_store_from_segments succeeds.
+    /// A store with no header and no commit: only the pack directory.
     fn make_empty_store() -> TempDir {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+        std::fs::create_dir_all(dir.path().join("pack")).unwrap();
         dir
     }
 
@@ -456,7 +450,7 @@ mod tests {
     #[test]
     fn test_stats_missing_store_returns_error() {
         let dir = tempfile::tempdir().unwrap();
-        // No dictionary.bin, no segments/ — should fail.
+        // No dictionary.bin, no engine directory — should fail.
         let result = run_stats(dir.path(), false);
         assert!(result.is_err(), "missing store should return error");
         let msg = result.err().unwrap().to_string();

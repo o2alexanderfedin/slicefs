@@ -6,6 +6,33 @@
 //! 240 bytes, and a character other than `a-z 0-9 . _ -` counts as 3 of them.
 
 use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// The branch and the journal directory that the command line chose
+/// (`--branch`, `--local-dir`), set once by `main`.
+static SELECTED: OnceLock<(Option<String>, Option<PathBuf>)> = OnceLock::new();
+
+/// Sets the branch and the journal directory of every command of this process.
+/// A second call changes nothing. A test that does not call it gets the
+/// default branch and the default directory.
+pub fn select(branch: Option<String>, local: Option<PathBuf>) {
+    let _ = SELECTED.set((branch, local));
+}
+
+/// The branch that a command works on: `--branch`, else [`default_branch`].
+pub fn selected_branch() -> io::Result<String> {
+    match SELECTED.get().and_then(|(b, _)| b.as_deref()) {
+        Some(b) => Ok(b.to_owned()),
+        None => default_branch(),
+    }
+}
+
+/// The journal directory that `--local-dir` named (`None`: `local` in the
+/// store directory).
+pub fn selected_local() -> Option<&'static Path> {
+    SELECTED.get().and_then(|(_, l)| l.as_deref())
+}
 
 /// The most bytes of a branch name that [`default_branch`] gives.
 pub const MAX_BRANCH: usize = 240;

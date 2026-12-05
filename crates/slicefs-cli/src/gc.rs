@@ -23,7 +23,6 @@
 
 use std::path::Path;
 
-use metadata::segment::scan_store;
 
 /// The line that says that no object was collected.
 pub const OFF_LINE: &str = "gc: object collection is off until the store engine collector is on; no object was deleted";
@@ -63,8 +62,8 @@ pub fn usage_line(before: (u64, u64), after: (u64, u64)) -> String {
 /// Returns an error if:
 /// - The store is missing, or its header refuses a write.
 /// - The store is in use (mounted, or another command that writes runs).
-/// - Segment files cannot be read.
-/// - No committed root is found in segments.
+/// - The branch cannot be read.
+/// - The branch has no commit.
 pub fn run_gc(store_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", gc_report(store_path)?);
     Ok(())
@@ -82,13 +81,12 @@ pub fn gc_report(store_path: &Path) -> Result<String, Box<dyn std::error::Error>
     let store_lock = crate::header::lock_offline(store_path)?;
 
     let before = store_usage(store_path);
-    let segs_dir = store_path.join("segments");
 
-    // Replay the segments: the head and the registry. An error (the
-    // registry did not load whole) refuses the command.
-    let state = scan_store(&segs_dir).map_err(|e| format!("GC refused: the registry did not load: {e}"))?;
+    // The head and the registry of the branch, with the ref records of its
+    // journal. An error (the registry did not load whole) refuses the command.
+    let state = crate::branch_read::read(store_path).map_err(|e| format!("GC refused: the registry did not load: {e}"))?;
     if state.head.is_none() {
-        return Err(format!("no committed state found in segments at {}", segs_dir.display()).into());
+        return Err(format!("no committed state found on the branch of {}", store_path.display()).into());
     }
 
     // The expiry pass (PIN-02). Only when a ref can be removed: nothing is
@@ -100,9 +98,9 @@ pub fn gc_report(store_path: &Path) -> Result<String, Box<dyn std::error::Error>
     let now = crate::roots::Now::read().secs;
     let expiry = if !crate::expiry::has_ended_ref(&state.registry, state.head.as_ref().map(|h| h.owner), now) {
         "expiry: no ended ref".to_owned()
-    } else if state.log.is_empty() {
+    } else if state.pending == 0 {
         let pass = (|| -> Result<usize, Box<dyn std::error::Error>> {
-            let off = crate::roots::open_offline(store_path, &store_lock, &state)?;
+            let off = crate::roots::open_offline(store_path, &store_lock)?;
             let pass = crate::expiry::run_pass(&off.meta, store_path, now);
             for note in crate::expiry::notes(&pass) {
                 eprintln!("{note}");

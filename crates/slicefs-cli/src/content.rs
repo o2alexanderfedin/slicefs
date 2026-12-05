@@ -29,15 +29,16 @@ pub type Content = Arc<ChunkStore>;
 pub use crate::header::{marker, FORMAT, FORMAT_FILE};
 use crate::header::{self, Header, Want};
 
-/// Refuse a path that is not an existing store (no `segments/` directory).
+/// Refuse a path that is not an existing store (none of the directories `pack/`,
+/// `name/` and `branch/` of the engine layout).
 /// The commands that write an existing store (gc and rehash)
 /// call it before the header check, so that they make nothing on
 /// such a path. `seed` and `mount` make new stores and do not call it.
 pub fn require_store(store: &Path) -> Result<(), String> {
-    if store.join("segments").is_dir() {
+    if ["pack", "name", "branch"].iter().any(|d| store.join(d).is_dir()) {
         return Ok(());
     }
-    Err(format!("failed to load segments: store not found at {}: no segments/ directory", store.display()))
+    Err(format!("store not found at {}: no pack/, name/ or branch/ directory", store.display()))
 }
 
 /// The write hash that the header of `store` records: blake3-256 if there
@@ -342,15 +343,26 @@ fn front_options(hasher: &'static dyn ObjectHasher, header: Option<&Header>, rea
     Options { hasher, profile: profile_of(header), read_only, zstd_level: DEFAULT_ZSTD_LEVEL, ..metadata::refs::options() }
 }
 
-/// Open the new store of a rehash copy to write (`slicefs rehash SRC DST`).
-/// The header is the one of [`header::check_copy_target`], which does not
-/// refuse a copy that is not done. New objects use the write hash and the
+/// Open the new store of a rehash copy to write (`slicefs rehash SRC DST`),
+/// on the branch `branch` (its journal is in `local`, else `local` of the
+/// store). The header is the one of [`header::check_copy_target`], which does
+/// not refuse a copy that is not done. New objects use the write hash and the
 /// chunk profile of that header. The temp files of a crashed copy are removed.
-pub fn open_copy_target(store: &Path) -> std::io::Result<Content> {
+pub fn open_copy_target(
+    store: &Path,
+    branch: &str,
+    local: Option<&Path>,
+) -> std::io::Result<(Content, Arc<storage_engine::BranchLog>)> {
     let header = header::check_copy_target(store)?;
     let hasher = hasher_of(store, Some(&header))?;
     remove_rehash_tmp(store)?;
-    ChunkStore::open(store, front_options(hasher, Some(&header), false)).map(Arc::new).map_err(std::io::Error::other)
+    let opts = front_options(hasher, Some(&header), false);
+    let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    let local = local.map_or_else(|| default_local_dir(store), Path::to_path_buf);
+    let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::new(&local), &storage_engine::OpenOptions::default())
+        .map_err(|e| branch_error(branch, e))?;
+    let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;
+    Ok((Arc::new(cs), Arc::new(log)))
 }
 
 /// [`open`], with the boundary salt of the header that the open parsed
@@ -438,7 +450,7 @@ pub fn open_branch(
     // The writer is made from the store of the front, so it has the hash, the
     // sizes of the profile and the level of the store.
     let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
-    let local = local.map_or_else(|| default_local_dir(store), Path::to_path_buf);
+    let local = local.or(crate::host::selected_local()).map_or_else(|| default_local_dir(store), Path::to_path_buf);
     let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::new(&local), take).map_err(|e| branch_error(branch, e))?;
     let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;
     Ok(BranchOpen { content: Arc::new(cs), log: Arc::new(log), salt })

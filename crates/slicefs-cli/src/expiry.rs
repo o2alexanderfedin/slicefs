@@ -178,7 +178,6 @@ mod tests {
     use super::*;
     use crate::roots::{open_offline, run_locked, Offline};
     use metadata::registry::{RefEntry, RefKind};
-    use metadata::segment::{scan_store, SegmentEntry, SegmentWriter};
 
     /// A seeded store (one branch, the owner and the default).
     fn seeded() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -193,14 +192,13 @@ mod tests {
     /// The store open for a change, as an offline command opens it.
     fn open(store: &Path) -> (crate::header::StoreLock, Offline) {
         let lock = crate::header::lock_offline(store).unwrap();
-        let state = scan_store(&store.join("segments")).unwrap();
-        let off = open_offline(store, &lock, &state).unwrap();
+        let off = open_offline(store, &lock).unwrap();
         (lock, off)
     }
 
     /// A pin named `name` at the head, with `props`.
     fn pin(store: &Path, tag: u8, name: &str, props: &[(&str, &str)]) -> RefEntry {
-        let head = scan_store(&store.join("segments")).unwrap().head.unwrap().commit;
+        let head = crate::branch_read::read(store).unwrap().head.unwrap().commit;
         let mut all: std::collections::BTreeMap<String, String> = [("name".to_owned(), name.to_owned())].into_iter().collect();
         all.extend(props.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
         RefEntry { id: RefId::new_v7(1_000, [tag; 10]), kind: RefKind::Pin, target: head, created_at: 1, parent: None, props: all }
@@ -222,11 +220,16 @@ mod tests {
         let mut bytes = bad.encode();
         let at = bytes.windows(10).position(|w| w == b"1000000000").unwrap();
         bytes[at + 8] = b'x';
-        let n = crate::mount::next_segment_id(&store.join("segments"));
-        let mut w = SegmentWriter::new(&store.join("segments").join(format!("segment-{n:06}.seg")), n).unwrap();
-        w.write_entry(&SegmentEntry::RefPut(bytes)).unwrap();
-        w.sync().unwrap();
-        w.close().unwrap();
+        // The damaged record goes into the journal of the branch: the type
+        // byte of a `RefPut` record (0x05), then the bytes.
+        let branch = crate::host::default_branch().unwrap();
+        let (io, log) = crate::mount::open_branch_io(&store, &branch, None, None, metadata::store_io::NODE_CACHE_BYTES, None).unwrap();
+        log.append(&[&[0x05_u8][..], &bytes].concat()).unwrap();
+        log.sync().unwrap();
+        let cs = std::sync::Arc::clone(io.lock().unwrap().store());
+        drop(log);
+        drop(io);
+        cs.close().unwrap();
 
         let (_lock, off) = open(&store);
         let report = run_pass(&off.meta, &store, 2_000_000_000).unwrap();

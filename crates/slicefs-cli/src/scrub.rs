@@ -77,7 +77,6 @@ use chunk_store::{ChunkStore, ObjectId};
 use metadata::commit::read_commit;
 use metadata::gc::{scrub_objects, ScrubFind};
 use metadata::registry::RefEntry;
-use metadata::segment::scan_store;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::{to_id, NodeRead, StoreIo};
 use serde::Serialize;
@@ -409,7 +408,7 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
     let lock_path = store_path.join("mount.lock");
     let mounted = lock_path.exists();
     if mounted {
-        let msg = "Store is mounted; scrubbing closed segments only. Active writes not covered.";
+        let msg = "Store is mounted; scrubbing the last commit of the branch only. Active writes not covered.";
         if json {
             eprintln!("{{\"warning\": \"{}\"}}", msg);
         } else {
@@ -423,19 +422,14 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
             "legacy store format detected at {}. Re-seed required: slicefs seed <store> <source>",
             store_path.display()
         ).into());
-    } else if !store_path.join("segments").is_dir() {
-        return Err(format!(
-            "store not found at {}: no segments/ directory",
-            store_path.display()
-        ).into());
     }
+    crate::content::require_store(store_path)?;
 
     crate::header::check(store_path, crate::header::Want::Read)?;
-    let segs_dir = store_path.join("segments");
 
-    // Replay the segments: the head and the registry. A registry that did
-    // not load whole means scrub cannot run.
-    let state = scan_store(&segs_dir).map_err(|e| format!("failed to load segments: {}", e))?;
+    // The head and the registry of the branch. A registry that did not load
+    // whole means scrub cannot run.
+    let state = crate::branch_read::read(store_path).map_err(|e| format!("failed to load the branch: {e}"))?;
     let root_opt = state.head.as_ref().map(|h| h.root);
 
     let mut io = crate::content::store_io_read_only(store_path)?;
@@ -910,14 +904,14 @@ mod tests {
 
     const S_IFREG: u32 = 0o100_000;
 
-    /// Create an empty segments directory so load_store_from_segments succeeds.
+    /// A store with a header and no commit on any branch.
     fn make_empty_store() -> TempDir {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+        crate::header::create(dir.path()).unwrap();
         dir
     }
 
-    /// Write a valid seeded store in segment format.
+    /// Write a valid seeded store: one commit on the branch of this host.
     fn write_segment_store(dir: &TempDir) {
         crate::header::create(dir.path()).unwrap();
         use metadata::wal::create_wal;
@@ -974,7 +968,7 @@ mod tests {
     #[test]
     fn test_scrub_missing_store_returns_error() {
         let dir = tempfile::tempdir().unwrap();
-        // No dictionary.bin, no segments/ — should fail.
+        // No dictionary.bin, no name/ — should fail.
         let result = run_scrub(dir.path(), false);
         assert!(result.is_err(), "missing store should return error");
         let msg = result.err().unwrap().to_string();
@@ -1074,15 +1068,14 @@ mod tests {
         assert!(result.is_ok(), "segment store --json scrub should succeed: {:?}", result);
     }
 
-    // ── empty segments directory (no committed state) ─────────────────────────
+    // ── a store with a header and no commit ──────────────────────────────────
 
     #[test]
-    fn test_scrub_empty_segments_dir_is_clean() {
-        // An empty segments/ directory (no WAL files) is valid — just no roots.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+    fn test_scrub_a_store_with_no_commit_is_clean() {
+        // A header and no branch commit is valid: there are just no roots.
+        let dir = make_empty_store();
         let result = run_scrub(dir.path(), false);
-        assert!(result.is_ok(), "empty segments dir should scrub clean: {:?}", result);
+        assert!(result.is_ok(), "a store with no commit should scrub clean: {:?}", result);
     }
 
     /// One commit on the store's recorded write hash: `f` changes the tree
@@ -1130,11 +1123,9 @@ mod tests {
         commit_with(store, segment, |meta, cs| add_file(meta, cs, 1, name, bytes).1)
     }
 
-    /// A new store (a `segments/` folder) in a temp folder.
+    /// A new store (a header, no commit) in a temp folder.
     fn new_store() -> TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        dir
+        make_empty_store()
     }
 
     /// `n` bytes from `seed` (no two chunks of one file are the same).
@@ -1146,7 +1137,7 @@ mod tests {
     /// The live root and a read-only metadata store on it.
     fn live_meta(store: &Path) -> (Arc<ChunkStore>, ObjectKey, DictMetadataStore) {
         let cs = crate::content::open_read_only(store).unwrap();
-        let root = scan_store(&store.join("segments")).unwrap().head.map(|h| h.root);
+        let root = crate::branch_read::read(store).unwrap().head.map(|h| h.root);
         let root = root.unwrap();
         let io = Arc::new(Mutex::new(StoreIo::new(store, Arc::clone(&cs))));
         let meta = DictMetadataStore::load_from_root(io, &root).unwrap();
@@ -1484,7 +1475,7 @@ mod tests {
         assert_eq!(report.roots_verified, 2, "{report:?}");
 
         let full = scrub_with(store, true, CAPS).unwrap();
-        let state = scan_store(&store.join("segments")).unwrap();
+        let state = crate::branch_read::read(store).unwrap();
         let (_, short) = state.registry.iter().zip(state.registry.short_prefix_lens()).find(|(e, _)| e.id == tag).unwrap();
         let in_tag = FileUse { root: "ref", ref_id: Some(tag.to_string()), label: format!("ref {}", &tag.hex()[..short]), ..live("/b") };
         assert_eq!(entry_of(&full, &id).files, vec![live("/a"), in_tag], "{full:?}");
@@ -1501,7 +1492,7 @@ mod tests {
         let dir = new_store();
         let store = dir.path();
         let (tag, _) = head_and_tag_on_one_chunk(store);
-        let state = scan_store(&store.join("segments")).unwrap();
+        let state = crate::branch_read::read(store).unwrap();
         let commit = state.registry.iter().find(|e| e.id == tag).unwrap().target;
         damage(store, &to_id(&commit));
 

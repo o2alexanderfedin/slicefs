@@ -122,7 +122,7 @@ pub(crate) fn read_branch_state(
 fn branch_of(args_branch: Option<&str>) -> Result<String, Box<dyn std::error::Error>> {
     match args_branch {
         Some(b) => Ok(b.to_owned()),
-        None => Ok(crate::host::default_branch()?),
+        None => Ok(crate::host::selected_branch()?),
     }
 }
 
@@ -474,7 +474,7 @@ fn open_read_only_branch(
     // A write log that a crash left has requests that this release cannot
     // replay. The journal is read with no lease and no change.
     if let Some(commit) = &commit {
-        let local = local.map_or_else(|| crate::content::default_local_dir(store_path), Path::to_path_buf);
+        let local = local.or(crate::host::selected_local()).map_or_else(|| crate::content::default_local_dir(store_path), Path::to_path_buf);
         let dir = storage_engine::DirHome::new(&local).journal_path(&branch).map_err(|e| format!("the journal of the branch {branch}: {e}"))?;
         if dir.is_dir() {
             let from = commit.cover.map_or(0, |(_, lsn)| lsn);
@@ -627,33 +627,6 @@ fn load_error(store_path: &Path, what: &str, e: MetaError) -> String {
         }
         _ => format!("{what}: {e}"),
     }
-}
-
-/// Determine the next segment ID by scanning existing segment files.
-///
-/// Returns `max_existing_id + 1`, or `1` if no segments exist.
-#[allow(dead_code, reason = "the offline writers of plan 41-29 and the tests of the segment files still name it")]
-pub(crate) fn next_segment_id(segs_dir: &Path) -> u64 {
-    let max_id = std::fs::read_dir(segs_dir)
-        .ok()
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    if name.starts_with("segment-") && name.ends_with(".seg") {
-                        // segment-000042.seg → parse "000042"
-                        let num_str = &name[8..name.len() - 4];
-                        num_str.parse::<u64>().ok()
-                    } else {
-                        None
-                    }
-                })
-                .max()
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
-    max_id + 1
 }
 
 // ── Mount options ─────────────────────────────────────────────────────────────
@@ -1004,11 +977,6 @@ pub fn start(
     let (meta, io, mount_writable) = match &access {
         header::Access::ReadWrite => {
             let (locks, _) = lock_for_write(store_path)?;
-            // A temp mount makes a temp ref with a write of the registry: it
-            // is not on the engine branch yet.
-            if temp_commit.is_some() {
-                return Err("--commit --temp is not ported to the engine branch yet (plan 41-29)".into());
-            }
             let branch = branch_of(args.branch.as_deref())?;
             // The branch of this host: the writer lease and the journal. A
             // live writer of the same branch makes the mount fail here, with
@@ -1021,6 +989,16 @@ pub fn start(
             // a write log that a crash left (MNT-03).
             let mut state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
             check_default(store_path, &state.registry)?;
+            // A temp mount needs a default branch to return to at its
+            // unmount. A store with refs and no default branch is refused
+            // above; a store with no refs is refused here.
+            if temp_commit.is_some() && state.registry.is_empty() {
+                return Err(format!(
+                    "the store at {0} has no refs, so a temporary branch has no default branch to return to; make a branch first with: slicefs root create {0} --name <name>, then: slicefs root set {0} <name> default",
+                    store_path.display()
+                )
+                .into());
+            }
             // MNT-03: a pending write log is replayed onto its own owner and
             // committed before the target is resolved and before any switch,
             // so no write is lost or applied to the ref that this mount opens.
@@ -1040,35 +1018,39 @@ pub fn start(
                 state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
             }
             // A branch with no commit is new: an empty store, with no refs.
-            // Else the ref to mount: a branch, a tag, a pin, or the head of a
-            // store with no refs.
-            let target = match state.head {
-                Some(_) => Some(crate::mount_target::resolve_target(args.root.as_deref(), &state, store_path)?),
-                None if args.root.is_some() => {
+            // Else the ref to mount: a branch, a tag, a pin, a temp branch of
+            // `--commit`, or the head of a store with no refs. The ID of the
+            // temp branch is made below.
+            let mut target = match (state.head, temp_commit) {
+                (Some(_), Some(commit)) => Some(crate::mount_target::Target {
+                    id: metadata::registry::RefId::NIL,
+                    commit,
+                    kind: Some(metadata::registry::RefKind::Temp),
+                    name: None,
+                }),
+                (Some(_), None) => Some(crate::mount_target::resolve_target(args.root.as_deref(), &state, store_path)?),
+                (None, _) if args.root.is_some() => {
                     return Err(format!("cannot mount {}: the branch {branch} has no commit and no refs", args.root.as_deref().unwrap_or("")).into())
                 }
-                None => None,
+                (None, _) => None,
             };
             if let Some(target) = &target {
                 crate::mount_target::refuse_foreign_log(store_path, &state, target)?;
             }
             let mount_writable = target.as_ref().is_none_or(|t| t.is_writable());
             let meta = if mount_writable {
-                // WR-02: a head that no ref names was kept as a temporary
-                // branch before the switch moved away from it. That write of
-                // a ref is not on the engine branch yet.
-                if let (Some(head), Some(target)) = (&state.head, &target)
-                    && !state.registry.is_empty()
-                    && head.owner == metadata::registry::RefId::NIL
-                    && target.id != head.owner
-                    && !state.registry.iter().any(|e| e.target == head.commit)
-                {
-                    return Err(format!(
-                        "the head commit {} is named by no ref, and the switch to ref {} would drop it; keeping it as a temporary branch is not ported to the engine branch yet (plan 41-29)",
-                        head.commit.to_hex(),
-                        target.id
-                    )
-                    .into());
+                // WR-02: a head that no ref names is kept as a temporary
+                // branch before the switch moves away from it. The record of
+                // the new ref is in the read that the switch carries.
+                if crate::mount_target::rescue_detached_head(store_path, &io, &log, &state, opened.header.as_ref(), crate::roots::Now::read())?.is_some() {
+                    state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
+                }
+                // TMP-01: the temp ref, after the rescue (the rule of the
+                // rescue sees the store without it) and before the switch,
+                // which names it as the owner.
+                if let (Some(commit), Some(target)) = (temp_commit, target.as_mut()) {
+                    target.id = crate::mount_target::make_temp_ref(store_path, &io, &log, &state, opened.header.as_ref(), commit, crate::roots::Now::read())?;
+                    state = read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))?;
                 }
                 if let Some(target) = &target
                     && switch_head(&io, &log, &state, target)?
@@ -1811,60 +1793,6 @@ mod tests {
         assert!(matches!(parse_wal_config(Some("periodic")), WalConfig::Periodic { .. }));
     }
 
-    // ── next_segment_id ───────────────────────────────────────────────────────
-
-    #[test]
-    fn test_next_segment_id_empty_dir_returns_1() {
-        let dir = tempfile::tempdir().unwrap();
-        let id = next_segment_id(dir.path());
-        assert_eq!(id, 1, "empty dir should return segment id 1");
-    }
-
-    #[test]
-    fn test_next_segment_id_with_single_segment() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("segment-000005.seg"), b"").unwrap();
-        let id = next_segment_id(dir.path());
-        assert_eq!(id, 6, "next id after segment 5 should be 6");
-    }
-
-    #[test]
-    fn test_next_segment_id_with_multiple_segments() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("segment-000001.seg"), b"").unwrap();
-        std::fs::write(dir.path().join("segment-000002.seg"), b"").unwrap();
-        std::fs::write(dir.path().join("segment-000042.seg"), b"").unwrap();
-        let id = next_segment_id(dir.path());
-        assert_eq!(id, 43, "next id should be max + 1");
-    }
-
-    #[test]
-    fn test_next_segment_id_ignores_non_segment_files() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("mount.lock"), b"").unwrap();
-        std::fs::write(dir.path().join("dictionary.bin"), b"").unwrap();
-        std::fs::write(dir.path().join("segment-000003.seg"), b"").unwrap();
-        let id = next_segment_id(dir.path());
-        assert_eq!(id, 4, "should ignore non-segment files");
-    }
-
-    #[test]
-    fn test_next_segment_id_nonexistent_dir_returns_1() {
-        let id = next_segment_id(std::path::Path::new("/nonexistent/path/that/cannot/exist"));
-        assert_eq!(id, 1, "nonexistent dir should return 1");
-    }
-
-    #[test]
-    fn test_next_segment_id_only_malformed_files_returns_1() {
-        let dir = tempfile::tempdir().unwrap();
-        // Files that look like segments but aren't parseable
-        std::fs::write(dir.path().join("segment-abc.seg"), b"").unwrap();
-        std::fs::write(dir.path().join("segment-.seg"), b"").unwrap();
-        std::fs::write(dir.path().join("notsegment-000001.seg"), b"").unwrap();
-        let id = next_segment_id(dir.path());
-        assert_eq!(id, 1, "malformed segment files should be ignored");
-    }
-
     // ── load_store dirty mount recovery ──────────────────────────────────────
 
     #[test]
@@ -2157,15 +2085,14 @@ mod tests {
     fn plant_ref(store: &Path, kind: metadata::registry::RefKind, name: &str) -> metadata::registry::RefId {
         use metadata::registry::{RefEntry, RefId, RefKind, PROP_EXPIRES};
         let lock = header::lock_offline(store).unwrap();
-        let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
-        let commit = state.head.as_ref().expect("a head").commit;
+        let commit = crate::branch_read::read(store).unwrap().head.as_ref().expect("a head").commit;
         let id = RefId::new_v7(1_700_000_000_000, [name.as_bytes()[0]; 10]);
         let mut props: std::collections::BTreeMap<String, String> = [("name".to_owned(), name.to_owned())].into_iter().collect();
         if kind == RefKind::Temp {
             props.insert(PROP_EXPIRES.to_owned(), "4000000000".to_owned());
         }
         let entry = RefEntry { id, kind, target: commit, created_at: 1_700_000_000, parent: Some(commit), props };
-        let off = crate::roots::open_offline(store, &lock, &state).unwrap();
+        let off = crate::roots::open_offline(store, &lock).unwrap();
         off.meta.put_ref(entry).unwrap();
         off.abort().unwrap();
         id
@@ -2204,11 +2131,12 @@ mod tests {
         assert!(!crate::ctl::server_live(&store), "the server lock is free after stop");
         assert!(!store.join("mount.lock").exists(), "stop removes mount.lock");
         drop(header::lock_offline(&store).expect("the store is free after stop"));
-        // A writable chunk store removes `gc-tmp/bait` at its open: the tag mount
-        // opens it read-only, so the store tree is as it was (the fixture planted
-        // the bait for this check), except `ctl/`.
+        // The mount of a store that this release can write holds the writer lease
+        // of its branch, so the branch record and the journal note change, and
+        // `ctl/` is made. The rest of the store tree is as it was (the fixture
+        // planted the bait of `gc-tmp/` for this check).
         let without_ctl = |t: BTreeMap<String, String>| -> BTreeMap<String, String> {
-            t.into_iter().filter(|(k, _)| k != "ctl/" && !k.starts_with("ctl/")).collect()
+            t.into_iter().filter(|(k, _)| !["ctl/", "branch/", "local/"].iter().any(|d| k.starts_with(d))).collect()
         };
         assert!(store.join("ctl").join("server.lock").is_file(), "the tag mount made ctl/server.lock");
         let (t0, t2) = (without_ctl(t0), without_ctl(tree(&store)));
