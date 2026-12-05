@@ -10,6 +10,7 @@
 
 use object_core::ObjectId;
 use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
+use std::sync::Mutex;
 use storage::{ErrorKind, PackName, Result, SharedPacks, StoreError};
 
 pub const ID: usize = 33;
@@ -69,10 +70,38 @@ pub fn id_at(b: &[u8], at: usize) -> ObjectId {
     ObjectId(b[at..at + ID].try_into().expect("33 bytes"))
 }
 
+/// Objects longer than this are compressed one at a time, into one buffer
+/// that all threads share (see [`compress`]).
+pub const BIG_OBJECT: usize = 1 << 20;
+
+/// The output buffer of the compression of big objects, as long as the bound
+/// of the longest big object so far. It stays.
+static BIG_OUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
 /// The stored form of an object, or `None` when it is stored as it is.
+///
+/// A big object (above [`BIG_OBJECT`], so a chunk of a big-chunk profile) is
+/// compressed into one shared buffer under a lock, and only a result that is
+/// worth it is copied out. A one-shot compression makes a new output buffer
+/// of the size of the object for each call, and random data fills it: eight
+/// threads that put 16 MiB chunks at the same time would hold 128 MiB of
+/// buffers. The cost is that big objects compress one at a time.
 pub fn compress(data: &[u8], level: i32) -> Option<Vec<u8>> {
-    let z = zstd::bulk::compress(data, level).ok()?;
-    (z.len() + data.len() / 16 < data.len()).then_some(z)
+    // The result is used only when it is shorter than this.
+    let worth = data.len() - data.len() / 16;
+    if data.len() <= BIG_OBJECT {
+        let z = zstd::bulk::compress(data, level).ok()?;
+        return (z.len() < worth).then_some(z);
+    }
+    let mut out = BIG_OUT.lock().unwrap_or_else(|e| e.into_inner());
+    // The room that zstd needs to be sure of the end. The buffer stays this
+    // long, so only the first big object of a size pays for the zeros.
+    let room = zstd::zstd_safe::compress_bound(data.len());
+    if out.len() < room {
+        out.resize(room, 0);
+    }
+    let n = zstd::bulk::compress_to_buffer(data, &mut out[..room], level).ok()?;
+    (n < worth).then(|| out[..n].to_vec())
 }
 
 /// The object of stored bytes, checked with the hash of the store. An id of
@@ -188,5 +217,61 @@ mod tests {
             };
             assert_eq!(check(DEFAULT_HASHER, &object_id(b"x"), &l, stored), None);
         }
+    }
+
+    /// Bytes that compress by a good factor, `n` of them.
+    fn text(n: usize) -> Vec<u8> {
+        (0..n).map(|i| b"abcdefgh"[(i / 7 + i % 3) % 8]).collect()
+    }
+
+    /// Bytes that do not compress, `n` of them.
+    fn noise(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_big_object_compresses_to_the_same_bytes_as_a_small_path_would() {
+        let data = text(3 * BIG_OBJECT);
+        let z = compress(&data, 1).expect("text is smaller");
+        assert_eq!(z, zstd::bulk::compress(&data, 1).unwrap());
+        assert_eq!(zstd::bulk::decompress(&z, data.len()).unwrap(), data);
+    }
+
+    #[test]
+    fn a_big_object_of_noise_is_stored_as_it_is() {
+        assert_eq!(compress(&noise(2 * BIG_OBJECT, 5), 1), None);
+        // The edge: one byte above the limit, and exactly the limit.
+        assert_eq!(compress(&noise(BIG_OBJECT + 1, 6), 1), None);
+        assert_eq!(compress(&noise(BIG_OBJECT, 7), 1), None);
+    }
+
+    #[test]
+    fn threads_that_compress_big_objects_at_the_same_time_get_their_own_bytes() {
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..8usize)
+                .map(|t| {
+                    s.spawn(move || {
+                        for round in 0..4 {
+                            let mut data = text((2 + t % 3) * BIG_OBJECT);
+                            data[round * 1000] = t as u8;
+                            let z = compress(&data, 1).expect("text is smaller");
+                            assert_eq!(zstd::bulk::decompress(&z, data.len()).unwrap(), data);
+                            assert_eq!(compress(&noise(BIG_OBJECT + 7, t as u64 + 1), 1), None);
+                        }
+                    })
+                })
+                .collect();
+            for j in jobs {
+                j.join().unwrap();
+            }
+        });
     }
 }
