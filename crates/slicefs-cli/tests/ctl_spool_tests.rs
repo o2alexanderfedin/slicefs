@@ -833,7 +833,7 @@ fn delete_outputs(dir: &Path, store: &Path, started: Option<&Started>) -> Vec<St
     let c2 = clone_of_main(dir, store, "c2", "branch");
     let registry = match started {
         Some(started) => started.fs.meta().registry(),
-        None => common::scan_store(&store).registry,
+        None => common::scan_store(store).registry,
     };
     let hash = registry.get(&c).unwrap().target.to_hex();
     let mask = |s: &str, id: &RefId| s.replace(&id.to_string(), "<id>").replace(&hash, "<hash>");
@@ -910,7 +910,7 @@ fn delete_on_a_tag_mount_is_refused() {
 fn pin_outputs(dir: &Path, store: &Path, main: RefId, started: Option<&Started>) -> Vec<String> {
     let hash = match started {
         Some(started) => started.fs.meta().registry(),
-        None => common::scan_store(&store).registry,
+        None => common::scan_store(store).registry,
     }
     .get(&main)
     .unwrap()

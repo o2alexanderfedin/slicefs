@@ -139,7 +139,7 @@ fn dump_root(store: &Path, root: &ObjectKey) -> BTreeMap<String, String> {
 /// The tree roots of the store: the head root first, then the tree of every
 /// other ref (the one root function, `BranchState::gc_roots`).
 fn loader_roots(store: &Path) -> Vec<ObjectKey> {
-    let state = scan_store(&store);
+    let state = scan_store(store);
     let head = state.head.as_ref().expect("a head").root;
     let mut io = content::store_io_read_only(store).unwrap();
     let all = state.gc_roots(&mut io).unwrap().meta_roots;
@@ -153,7 +153,7 @@ fn live_ids(store: &Path) -> BTreeSet<ObjectId> {
     let mut io = content::store_io_read_only(store).unwrap();
     let cs = Arc::clone(io.store());
     let mut ids = BTreeSet::new();
-    let state = scan_store(&store);
+    let state = scan_store(store);
     // A commit is one object.
     for c in state.gc_roots(&mut io).unwrap().file_roots {
         assert!(cs.contains(&content::to_id(&c)), "the commit object is in the store");
@@ -1096,7 +1096,7 @@ fn seeded_with_tag() -> TempDir {
 }
 /// Each ref of the store: its commit and the tree files of its commit.
 fn ref_dumps(store: &Path) -> BTreeMap<metadata::registry::RefId, (metadata::commit::Commit, BTreeMap<String, String>)> {
-    let registry = scan_store(&store).registry;
+    let registry = scan_store(store).registry;
     let io = content::store_io_read_only(store).unwrap();
     let mut reader = metadata::store_io::NodeReader(Arc::clone(io.store()));
     registry
@@ -1111,7 +1111,7 @@ fn ref_dumps(store: &Path) -> BTreeMap<metadata::registry::RefId, (metadata::com
 
 /// The target of each ref of the store.
 fn ref_targets(store: &Path) -> BTreeMap<metadata::registry::RefId, ObjectKey> {
-    scan_store(&store).registry.iter().map(|e| (e.id, e.target)).collect()
+    scan_store(store).registry.iter().map(|e| (e.id, e.target)).collect()
 }
 
 /// GC-01, CMT-03: a copy has the tree and the commit of every ref; the tag

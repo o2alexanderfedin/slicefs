@@ -45,12 +45,12 @@ fn seeded() -> (TempDir, PathBuf, Vec<u8>) {
 
 /// The head of the committed state of `store`.
 fn head(store: &Path) -> metadata::head::Head {
-    common::scan_store(&store).head.expect("a committed head")
+    common::scan_store(store).head.expect("a committed head")
 }
 
 /// The registry of the committed state of `store`.
 fn registry_of(store: &Path) -> Registry {
-    common::scan_store(&store).registry
+    common::scan_store(store).registry
 }
 
 /// `slicefs <args>` with plain strings.
@@ -335,7 +335,7 @@ fn ref_records(store: &Path) -> usize {
 /// What a refused command must not change: the registry (as its checkpoint
 /// bytes), the head, the number of ref records and the pack files (what a command that writes no object leaves as it was).
 fn state_of(store: &Path) -> (Vec<u8>, ObjectKey, usize, Vec<(String, u64)>) {
-    let state = common::scan_store(&store);
+    let state = common::scan_store(store);
     (state.registry.encode_checkpoint(), state.head.unwrap().commit, ref_records(store), common::pack_state(store))
 }
 
@@ -1033,7 +1033,7 @@ fn leave_a_crash_log(store: &Path) {
     assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok));
     fs.meta().flush_wal().unwrap();
     common::crash(fs); // a crash: no commit, no destroy
-    assert!(!common::scan_store(&store).log.is_empty(), "the log is pending");
+    assert!(!common::scan_store(store).log.is_empty(), "the log is pending");
 }
 
 // ── Test gaps of the review (IN-11 a, b) ─────────────────────────────────────

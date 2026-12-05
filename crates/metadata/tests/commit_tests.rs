@@ -101,7 +101,7 @@ fn scan_store_reads_the_head_back() {
 #[test]
 fn a_reload_keeps_the_parent_chain() {
     let dir = TempDir::new().unwrap();
-    let (old_head, old_root) = {
+    let (old_head, _old_root) = {
         let meta = store(&dir, WalConfig::PerOp);
         change(&meta, "a");
         meta.commit().unwrap();

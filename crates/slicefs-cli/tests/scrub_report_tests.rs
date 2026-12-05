@@ -262,7 +262,7 @@ fn tag_only_store(big: &[u8]) -> (TempDir, std::path::PathBuf, RefId) {
 /// The shortest unique prefix of the ID of the ref `id`, as `root list`
 /// shows it.
 fn short_id(store: &Path, id: &RefId) -> String {
-    let state = common::scan_store(&store);
+    let state = common::scan_store(store);
     let lens = state.registry.short_prefix_lens();
     let (_, len) = state.registry.iter().zip(lens).find(|(e, _)| e.id == *id).expect("the ref is in the registry");
     id.hex()[..len].to_owned()

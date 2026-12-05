@@ -32,7 +32,7 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
 
 /// The head of the committed state of `store`.
 fn head(store: &Path) -> metadata::head::Head {
-    common::scan_store(&store).head.expect("a committed head")
+    common::scan_store(store).head.expect("a committed head")
 }
 
 /// `slicefs <args>`.
@@ -555,7 +555,7 @@ fn only_head_records_added(before: &[(String, u64)], after: &[(String, u64)], mo
 }
 
 fn identity(store: &Path) -> Identity {
-    let state = common::scan_store(&store);
+    let state = common::scan_store(store);
     let targets = state.registry.iter().map(|e| (e.id, e.target)).collect();
     let objects = common::pack_state(store);
     (state.head.unwrap().commit, targets, objects)
@@ -827,7 +827,7 @@ fn clone_and_source_change_independently() {
 
 /// The refs of `store` as the library reads them: ID, target, properties.
 fn registry_of(store: &Path) -> metadata::registry::Registry {
-    common::scan_store(&store).registry
+    common::scan_store(store).registry
 }
 
 /// The text of the failure of a mount start (the mount must fail).
@@ -1032,7 +1032,7 @@ fn leave_a_crash_log(store: &Path) {
     assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok));
     fs.meta().flush_wal().unwrap();
     common::crash(fs); // a crash: no commit, no destroy
-    assert!(!common::scan_store(&store).log.is_empty(), "the crash left a log");
+    assert!(!common::scan_store(store).log.is_empty(), "the crash left a log");
 }
 
 /// T-33-21: a crash left a write log. A delete of the owner branch is
