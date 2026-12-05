@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use metadata::commit::read_commit;
 use metadata::registry::RefKind;
-use metadata::segment::{scan_store, StoreState};
+use common::{scan_store, Scan as StoreState};
 use metadata::store_io::NodeReader;
 use metadata::wal::WalConfig;
 use slicefs_cli::content::{self, SaltOpt};
@@ -69,7 +69,7 @@ fn node(store: &Path) -> [u8; 16] {
 }
 
 fn state(store: &Path) -> StoreState {
-    scan_store(&store.join("segments")).unwrap()
+    scan_store(store)
 }
 
 /// The commit object `key` of the store whose objects `io` reads.
@@ -164,7 +164,7 @@ fn a_second_seed_is_refused_and_changes_nothing() {
 
     let err = seed::run_seed(&store, &src, None).unwrap_err().to_string();
     assert_eq!(err, seed::msg_store_has_data(&store));
-    assert_eq!(tree(&store), before, "segments/, packs/ and FORMAT are unchanged");
+    assert_eq!(tree(&store), before, "the store tree is unchanged");
 
     // The salt and profile checks come first.
     let err = seed::run_seed_with_salt(&store, &src, None, None, Some(SaltOpt::Random)).unwrap_err().to_string();
@@ -182,9 +182,10 @@ fn a_store_opened_with_load_attached_keeps_its_default_branch() {
     seed::run_seed(&store, &source(dir.path()), None).unwrap();
     let first = state(&store).head.unwrap();
 
-    let io = Arc::new(Mutex::new(content::store_io(&store).unwrap()));
-    let mut meta = common::load_attached(&store, io);
-    meta.set_wal(metadata::wal::create_wal(WalConfig::PerOp, &store, 2).unwrap());
+    let (io, log) = common::branch_io(&store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(&store, io, &log);
+    meta.set_wal(metadata::wal::create_wal(WalConfig::PerOp, log).unwrap());
     let ino = meta.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100_644)).unwrap();
     meta.link(1, "c.txt", ino).unwrap();
     meta.commit().unwrap();
@@ -203,8 +204,7 @@ fn a_commit_after_seed_and_load_names_the_seed_commit_as_parent() {
     std::fs::write(source.path().join("b.txt"), b"beta").unwrap();
     seed::run_seed(store.path(), source.path(), None).unwrap();
 
-    let segs = store.path().join("segments");
-    let seeded = scan_store(&segs).unwrap().head.expect("seed wrote a head");
+    let seeded = scan_store(store.path()).head.expect("seed wrote a head");
     let seed_commit = {
         let io = metadata::store_io::StoreIo::open(store.path()).unwrap();
         let mut r = NodeReader(Arc::clone(io.store()));
@@ -223,7 +223,7 @@ fn a_commit_after_seed_and_load_names_the_seed_commit_as_parent() {
         meta.shutdown_wal().unwrap();
     }
 
-    let head = scan_store(&segs).unwrap().head.unwrap();
+    let head = scan_store(store.path()).head.unwrap();
     assert_ne!(head.commit, seed_commit);
     assert_ne!(head.root, seeded.root);
     let io = metadata::store_io::StoreIo::open(store.path()).unwrap();
@@ -234,34 +234,47 @@ fn a_commit_after_seed_and_load_names_the_seed_commit_as_parent() {
 
 #[test]
 fn a_bad_checkpoint_refuses_the_load() {
+    use metadata::head::HeadRecord;
     use metadata::registry::RefId;
-    use metadata::segment::{RootState, SegmentEntry, SegmentWriter};
 
     let store = TempDir::new().unwrap();
     let source = TempDir::new().unwrap();
     std::fs::write(source.path().join("a.txt"), b"alpha").unwrap();
     seed::run_seed(store.path(), source.path(), None).unwrap();
+    let head = scan_store(store.path()).head.unwrap();
 
-    // Replace the seed's segment by one whose registry checkpoint is damaged.
-    let segs = store.path().join("segments");
-    let head = scan_store(&segs).unwrap().head.unwrap();
-    let path = segs.join("segment-000001.seg");
-    std::fs::remove_file(&path).unwrap();
-    let mut w = SegmentWriter::new(&path, 1).unwrap();
-    let bad = RootState { owner: RefId::NIL, commit: head.commit, root: head.root, registry: vec![9] };
-    w.write_entry(&SegmentEntry::RootUpdate(bad)).unwrap();
-    w.close().unwrap();
+    // A new head commit of the branch whose registry checkpoint is damaged. A
+    // front whose `Refs` finds no reference writes it (the front of SliceFS
+    // refuses to put it).
+    struct NoRefs;
+    impl storage_engine::Refs for NoRefs {
+        fn refs(&self, _: u8, _: &[u8]) -> storage_engine::Result<Vec<(chunk_store::ObjectId, u8)>> {
+            Ok(Vec::new())
+        }
+    }
+    {
+        let opts = chunk_store::Options { refs: Some(Arc::new(NoRefs)), ..chunk_store::Options::default() };
+        let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store.path()).unwrap(), &opts).unwrap();
+        let (writer, log) = storage_engine::BranchLog::open(&es, &common::branch(), &store.path().join("local")).unwrap();
+        let cs = chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap();
+        let bad = HeadRecord { owner: RefId::NIL, commit: Some(head.commit), root: head.root, checkpoint: vec![9] };
+        let id = cs.put_kind(metadata::kinds::K_HEAD, &bad.encode()).unwrap();
+        cs.commit_branch(&log, id, metadata::kinds::K_HEAD, &[], None).unwrap();
+        drop(log);
+        cs.close().unwrap();
+    }
 
     let listing = |dir: &std::path::Path| {
         let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         v.sort();
         v
     };
-    let before = listing(&segs);
+    let before = (listing(&store.path().join("pack")), listing(&store.path().join("branch")), listing(&store.path().join("name")));
     let err = match mount::load_store(store.path(), WalConfig::PerOp, None) {
         Ok(_) => panic!("a damaged checkpoint must refuse the load"),
         Err(e) => e.to_string(),
     };
-    assert!(err.contains("registry checkpoint"), "{err}");
-    assert_eq!(listing(&segs), before, "segments/ is unchanged");
+    assert!(err.contains("registry"), "{err}");
+    let after = (listing(&store.path().join("pack")), listing(&store.path().join("branch")), listing(&store.path().join("name")));
+    assert_eq!(after, before, "the refused load wrote no pack, branch or tag");
 }

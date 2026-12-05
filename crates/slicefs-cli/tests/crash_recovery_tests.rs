@@ -11,7 +11,9 @@
 //! Tests use test_* helpers to drive the filesystem without FUSE mounting,
 //! making them portable to macOS where a FUSE mount is unavailable.
 
-use metadata::segment::load_store_from_segments;
+mod common;
+
+use common::load_store_from_segments;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
@@ -26,9 +28,9 @@ use tempfile::TempDir;
 /// Create a `SliceFsFilesystem` backed by a fresh PerOpWal store in `store_dir`.
 fn make_fs_per_op(store_dir: &TempDir) -> SliceFsFilesystem {
     slicefs_cli::header::create(store_dir.path()).unwrap();
-    std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
-    let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+    let (io, log) = common::open_on_host(store_dir.path());
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(WalConfig::PerOp, log).unwrap();
     let mut meta = DictMetadataStore::new(io.clone());
     meta.set_wal(wal);
     SliceFsFilesystem::new(meta, io, Some(store_dir.path().to_path_buf()))

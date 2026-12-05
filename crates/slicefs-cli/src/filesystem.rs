@@ -4027,16 +4027,13 @@ impl SliceFsFilesystem {
         let commit_ms = t_commit.elapsed().as_millis();
         let t_relog = std::time::Instant::now();
         // These records go into the new generation of the log, after the cut
-        // and before any later request. When the root is logged, the old
-        // segments are deleted, so they are then the only copy of bytes an
-        // fsync may already have made durable: `finish_commit` syncs them
-        // before it logs the root. A crash before that replays them on top
-        // of the old root and the old log, where they change nothing.
-        // No write-behind step under the exclusive gate (issue #170): no
-        // background sync starts and nothing waits here (a wait would stop
-        // every request); the next write-out after the commit starts the
-        // sync of these bytes. The bytes are at most the dirty budget.
-        let relog_bytes = metadata::segment::writer::unpaced(|| -> Result<u64, MetaError> {
+        // and before any later request. When the head is committed, the journal
+        // drops the records before the cut, so these are then the only copy of
+        // bytes an fsync may already have made durable: `commit_head` syncs them
+        // before it commits the head. A crash before that replays them on top
+        // of the old head and the old log, where they change nothing. The bytes
+        // are at most the dirty budget.
+        let relog_bytes = (|| -> Result<u64, MetaError> {
             let mut relog_bytes = 0u64;
             for Item { ino, time, ctime, what } in items {
                 match what {
@@ -4090,7 +4087,7 @@ impl SliceFsFilesystem {
                 }
             }
             Ok(relog_bytes)
-        })?;
+        })()?;
         self.last_relog_bytes.store(relog_bytes, Ordering::Relaxed);
         let relog_ms = t_relog.elapsed().as_millis();
         eprintln!("[t={}][commit-cut] begin_ms={commit_ms} relog_bytes={relog_bytes} relog_ms={relog_ms}",
@@ -7256,9 +7253,9 @@ mod tests {
     /// A file system on a disk store with a per-op write log (commit_cut logs).
     fn fs_with_log() -> (SliceFsFilesystem, TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, dir.path(), 1).unwrap();
-        let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+        let (io, log) = StoreIo::open_on_branch(dir.path()).unwrap();
+        let io = Arc::new(Mutex::new(io));
+        let wal = metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, log).unwrap();
         let mut meta = DictMetadataStore::new(io.clone());
         meta.set_wal(wal);
         let fs = SliceFsFilesystem::new(meta, io, Some(dir.path().to_path_buf()));
@@ -7400,7 +7397,16 @@ mod tests {
         assert_eq!(fs.test_rebase_count(), before, "a commit never rebases");
 
         // The log after the commit: Write records of at most 1 MiB that cover the extent.
-        let (_, _, ops) = metadata::segment::load_store_with_log(&dir.path().join("segments")).unwrap();
+        let _keep = &dir;
+        fs.meta().flush_wal().unwrap();
+        let mut ops: Vec<Vec<u8>> = Vec::new();
+        metadata::wal::replay(&fs.meta().branch_log().expect("a write log"), &mut |r| {
+            if let metadata::wal::Record::Op(bytes) = r {
+                ops.push(bytes.to_vec());
+            }
+            Ok(())
+        })
+        .unwrap();
         let mut covered = 0u64;
         for raw in &ops {
             if let Some(crate::oplog::Record { op: crate::oplog::Op::Write { ino: i, offset, data }, .. }) = crate::oplog::Record::decode(raw) {

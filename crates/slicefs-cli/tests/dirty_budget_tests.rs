@@ -107,9 +107,9 @@ fn bytes_of(seed: u64, pos: u64, n: usize) -> Vec<u8> {
 }
 
 fn new_fs(store: &Path) -> SliceFsFilesystem {
-    std::fs::create_dir_all(store.join("segments")).unwrap();
-    let wal = create_wal(WalConfig::FlushOnFsync, store, 1).unwrap();
-    let io = Arc::new(Mutex::new(common::small_pack_io(store)));
+    let (io, log) = common::small_pack_io_branch(store);
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(WalConfig::FlushOnFsync, log).unwrap();
     let mut meta = DictMetadataStore::new(io.clone());
     meta.set_wal(wal);
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));

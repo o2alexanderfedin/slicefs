@@ -12,7 +12,7 @@ step(){ local n=$1 t=$2; shift 2
 mnt(){ # mnt <store> <mountpoint> [extra args...]
   local s=$1 m=$2; shift 2; mkdir -p $m
   "${PRE[@]}" $B mount --store $s "$@" $m </dev/null >>$R/mount.log 2>&1 & MP=$!
-  for i in $(seq 1 20); do mountpoint -q $m && return 0; sleep 0.5; done
+  for i in $(seq 1 ${MNT_TRIES:-20}); do mountpoint -q $m && return 0; sleep 0.5; done
   echo "  NOT MOUNTED: $m"; tail -5 $R/mount.log; F=1; return 1; }
 umnt(){ # umnt <mountpoint>: unmount and require the daemon to exit
   timeout -s KILL 15 $B unmount $1 >/dev/null 2>&1 || fusermount -u $1 2>/dev/null
@@ -43,7 +43,8 @@ for W in 4 1; do   # 1 worker: the request runs on the reader thread (inline)
   if grep -q "panicked: abort" $R/mount.log; then ok "panic-line-w$W"
   else bad "panic-line-w$W" "($(grep -m2 -E 'panicked|WARNING' $R/mount.log | tr '\n' ' '))"; fi
   fusermount -uz $M 2>/dev/null || umount -l $M 2>/dev/null
-  if mnt $S $M --workers $W; then
+  # The remount after the abort waits for the lease of the dead writer (about 30 s).
+  if MNT_TRIES=240 mnt $S $M --workers $W; then
     step "fsynced-file-replayed-w$W" 30 cmp $R/pa.bin $M/a.bin
     step "half-done-entry-absent-w$W" 10 test ! -e $M/b.txt
     umnt $M

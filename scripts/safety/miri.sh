@@ -26,7 +26,7 @@ cd "$REPO"
 modules_of() {
   case "$1" in
     chunk-store) echo "sync::tests::" ;;
-    metadata) echo "wal:: inode::tests:: xattr::tests::" ;;
+    metadata) echo "wal::tests:: inode::tests:: xattr::tests::" ;;
     *) echo "miri.sh: no module list for crate $1 (set MIRI_MODULES)" >&2; exit 1 ;;
   esac
 }

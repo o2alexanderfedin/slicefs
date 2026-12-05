@@ -13,12 +13,12 @@ use metadata::store_io::StoreIo;
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 
 fn new_store(dir: &tempfile::TempDir) -> (Arc<ChunkStore>, DictMetadataStore) {
-    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+    let (io, log) = StoreIo::open_on_branch(dir.path()).unwrap();
+    let io = Arc::new(Mutex::new(io));
     let cs = Arc::clone(io.lock().unwrap().store());
     let mut store = DictMetadataStore::new(io);
     // A ref change needs a write log.
-    std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-    store.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, dir.path(), 1).unwrap());
+    store.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, log).unwrap());
     (cs, store)
 }
 

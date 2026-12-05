@@ -202,18 +202,10 @@ fn scrub_help_has_the_exit_status_block() {
 /// Open the store as a mount does (attached to its default branch), with a
 /// write log per operation.
 fn open_fs(store: &Path) -> SliceFsFilesystem {
-    let next = std::fs::read_dir(store.join("segments"))
-        .unwrap()
-        .filter_map(|e| {
-            let n = e.ok()?.file_name().to_string_lossy().to_string();
-            n.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok()
-        })
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
-    let mut meta = common::load_attached(store, io.clone());
-    meta.set_wal(create_wal(WalConfig::PerOp, store, next).unwrap());
+    let (io, log) = common::branch_io(store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(store, io.clone(), &log);
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()))
 }
 
@@ -270,7 +262,7 @@ fn tag_only_store(big: &[u8]) -> (TempDir, std::path::PathBuf, RefId) {
 /// The shortest unique prefix of the ID of the ref `id`, as `root list`
 /// shows it.
 fn short_id(store: &Path, id: &RefId) -> String {
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let state = common::scan_store(store);
     let lens = state.registry.short_prefix_lens();
     let (_, len) = state.registry.iter().zip(lens).find(|(e, _)| e.id == *id).expect("the ref is in the registry");
     id.hex()[..len].to_owned()

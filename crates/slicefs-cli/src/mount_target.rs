@@ -3,15 +3,15 @@
 //! of another ref, and the switch record that makes the mounted ref the
 //! owner of the write log.
 //!
-//! The owner of a write log is the owner of the last `RootUpdate` before its
-//! records. A mount of another ref than the head owner writes one
-//! `RootUpdate{owner=target}` first ([`switch_head`]), so that a crash after
-//! its first request replays the requests onto the tree of that ref.
-//! `write_switch_segment` removes every older segment, so the switch never
-//! runs while the write log has records. [`recover_pending_log`] comes
+//! The owner of a write log is the owner of the head record of the last
+//! commit of the branch. A mount of another ref than the head owner commits one
+//! head record with `owner=target` first (`mount::switch_head`), so that a
+//! crash after its first request replays the requests onto the tree of that
+//! ref. The commit covers every record of the journal, so the switch never
+//! runs while the write log has requests. [`recover_pending_log`] comes
 //! first: it replays a pending log onto its own owner and commits it, so the
 //! log is empty when the switch runs ([`refuse_foreign_log`] and the check in
-//! [`switch_head`] stay as guards).
+//! `mount::switch_head` stay as guards).
 //!
 //! The switch leaves the old head behind. When no ref names that head (owner
 //! NIL, after a forced delete of the owner), the next GC would free it, so
@@ -19,7 +19,7 @@
 //!
 //! A temp mount (`--commit <hash> --temp`) gets its temp ref from
 //! [`make_temp_ref`]. At its stop, [`finish_temp`] writes one more switch
-//! record, to the default branch, that leaves the temp ref out.
+//! head record, to the default branch, that leaves the temp ref out.
 //!
 //! A temp ref has no end time while it is mounted. When a mount does not end
 //! cleanly, the ref stays with no end time, so it would be a GC root forever
@@ -34,14 +34,13 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use metadata::registry::{RefEntry, RefId, RefKind, PROP_EXPIRES};
-use metadata::segment::{write_switch_segment, RootState, StoreState};
-use metadata::store::{CommitOutcome, DictMetadataStore};
 use metadata::store_io::StoreIo;
+use metadata::store::{CommitOutcome, DictMetadataStore};
 use metadata::wal::WalConfig;
 use slicefs_traits::key::ObjectKey;
 
-use crate::filesystem::{DirtyConfig, SliceFsFilesystem};
-use crate::mount::TempEnd;
+use crate::filesystem::DirtyConfig;
+use crate::mount::{BranchState, TempEnd};
 use crate::header::{Header, StoreLock};
 use crate::oplog::ReplayStats;
 use crate::roots::{self, Now, RootLock};
@@ -87,8 +86,8 @@ impl Target {
 /// exist. A branch mounts writable, a tag or a pin read-only. A temp ref is found by
 /// the selector and refused with the command that keeps it as a branch (a
 /// temp ref has an end time, so a mount of it is not defined). Writes nothing.
-pub(crate) fn resolve_target(root: Option<&str>, state: &StoreState, store: &Path) -> Result<Target, Box<dyn Error>> {
-    let head = state.head.as_ref().ok_or("no committed state found in the segments")?;
+pub(crate) fn resolve_target(root: Option<&str>, state: &crate::mount::BranchState, store: &Path) -> Result<Target, Box<dyn Error>> {
+    let head = state.head.as_ref().ok_or("no committed state found on the branch")?;
     let entry = match root {
         Some(sel) => {
             let e = state.registry.resolve(sel, |_| true).map_err(|e| format!("cannot mount {sel}: {e}"))?;
@@ -119,15 +118,15 @@ pub(crate) fn resolve_target(root: Option<&str>, state: &StoreState, store: &Pat
 /// replays and commits a pending log first ([`recover_pending_log`]), so the
 /// log is empty when it calls this guard; it stays as a second line of
 /// defense behind the recovery.
-pub(crate) fn refuse_foreign_log(store: &Path, state: &StoreState, target: &Target) -> Result<(), Box<dyn Error>> {
+pub(crate) fn refuse_foreign_log(store: &Path, state: &crate::mount::BranchState, target: &Target) -> Result<(), Box<dyn Error>> {
     let Some(head) = state.head.as_ref() else { return Ok(()) };
-    if state.log.is_empty() || target.id == head.owner {
+    if state.pending == 0 || target.id == head.owner {
         return Ok(());
     }
     if head.owner == RefId::NIL {
         return Err(format!(
             "the store has a write log of a head that no ref names, and no mount has replayed it. The mount is refused so that the log is kept ({} record(s)).",
-            state.log.len()
+            state.pending
         )
         .into());
     }
@@ -171,13 +170,6 @@ pub(crate) struct Recovered {
     pub(crate) outcome: CommitOutcome,
 }
 
-/// Close `fs` with no commit: the write log and the chunk store. What is on
-/// disk afterwards is what a crash would leave.
-fn close_without_commit(fs: &SliceFsFilesystem) {
-    let _ = fs.meta().shutdown_wal();
-    let _ = fs.content().close();
-}
-
 /// The words that name the owner of a log in the `Replayed` line.
 pub(crate) fn owner_words(owner: &RefId) -> String {
     if *owner == RefId::NIL {
@@ -193,94 +185,31 @@ pub(crate) fn recovery_line(stats: &ReplayStats, owner: &RefId) -> String {
     format!("Replayed {} request(s) from the write log of {} ({} skipped).", stats.applied, owner_words(owner), stats.skipped)
 }
 
-/// Replay the pending write log of `state` onto its own owner and commit it
-/// (MNT-03). The owner of a log is the owner of the last `RootUpdate`
-/// (`state.head`), so the requests apply to the tree they were made on, never
-/// to the tree of the ref that the mount will open. Nothing here writes a
-/// switch record, and nothing removes a log segment before its records are
-/// replayed and committed: the commit is the first write that cuts the log.
-///
-/// It streams the log (`oplog::replay_log`, bounded memory) and always
-/// commits when it runs, also when the replay applied nothing: the commit
-/// installs a root after the log, so the log is closed. The commit carries
-/// `opts.message`. It returns the `Replayed` line and the outcome of the
-/// commit, and prints nothing. A `state` with an empty log does nothing and
-/// returns `None`.
+/// Replay the pending write log of the branch onto its own owner and commit
+/// it (MNT-03), for `root commit` on a store that no mount holds: it opens
+/// the branch (the writer lease and the journal), and `mount::recover_pending`
+/// does the work, so a command and a mount recover the same way. A branch with
+/// no request in its journal does nothing and returns `None`.
 ///
 /// On a replay or commit error the file system is closed with no commit and
-/// the error is returned; the log stays for the next start.
-///
-/// `root commit` on a store that no mount holds calls it too. The held store
-/// lock `_lock` is the proof that no other process writes the store; the
-/// caller scans again afterwards.
-pub(crate) fn recover_pending_log(
-    store: &Path,
-    _lock: &StoreLock,
-    state: &StoreState,
-    opts: &RecoverOpts,
-) -> Result<Option<Recovered>, Box<dyn Error>> {
-    if state.log.is_empty() {
-        return Ok(None);
-    }
-    let head = state.head.ok_or("no committed state found in the segments")?;
-    let io = crate::mount::open_node_store(store, opts.hash, opts.meta_cache_size, Some(opts.zstd_level))?;
-    let meta = crate::mount::open_at_head(store, &io, head, state.registry.clone(), opts.header, opts.wal_config.clone())?;
-    let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
-    fs.content().set_zstd_level(opts.zstd_level);
-    fs.set_dirty_config(opts.dirty);
-
-    let stats = match crate::oplog::replay_log(&fs, &store.join("segments")) {
-        Ok(stats) => stats,
-        Err(e) => {
-            close_without_commit(&fs);
-            return Err(format!("write log replay failed: {e}").into());
-        }
-    };
-    let meta = fs.meta();
-    let outcome = match meta.begin_commit_with(opts.message.map(str::to_owned)).and_then(|p| meta.finish_commit_outcome(p)) {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            close_without_commit(&fs);
-            return Err(format!("commit after replay failed: {e}").into());
-        }
-    };
-    let synced = meta.flush_wal();
-    close_without_commit(&fs);
-    synced.map_err(|e| format!("sync after replay failed: {e}"))?;
-    Ok(Some(Recovered { line: recovery_line(&stats, &head.owner), outcome }))
-}
-
-/// Write the switch record: one `RootUpdate` whose owner is `target`, with
-/// the tree of the target commit and the registry of `state`. Returns `false`
-/// when the target already owns the head (nothing is written).
-///
-/// Preconditions: the exclusive store lock is held; `state` is the scan made
-/// after the last write of the start; the call comes before `create_wal`, so
-/// the write log of the mount starts after this record. The check of the
-/// write log is the last line of defense: the switch removes every older
-/// segment, so a log with records is refused here and nothing is written.
-pub(crate) fn switch_head(
-    store: &Path,
-    io: &Arc<Mutex<StoreIo>>,
-    state: &StoreState,
-    target: &Target,
-) -> Result<bool, Box<dyn Error>> {
-    let head = state.head.as_ref().ok_or("no committed state found in the segments")?;
-    if target.id == head.owner {
-        return Ok(false);
-    }
-    if !state.log.is_empty() {
-        return Err(format!("the switch to ref {} is refused: the store has a write log that it would remove", target.id).into());
-    }
+/// the error is returned; the log stays for the next start. The held store
+/// lock `_lock` is the proof that no other process on this machine writes the
+/// store; the caller reads the branch again afterwards.
+pub(crate) fn recover_pending_log(store: &Path, _lock: &StoreLock, opts: &RecoverOpts) -> Result<Option<Recovered>, Box<dyn Error>> {
+    let branch = crate::host::selected_branch()?;
+    let (io, log) = crate::mount::open_branch_io(store, &branch, crate::host::selected_local(), opts.hash, opts.meta_cache_size, Some(opts.zstd_level))?;
     let cs = Arc::clone(io.lock().unwrap().store());
-    let commit = metadata::commit::read_commit(&mut metadata::store_io::NodeReader(cs), &target.commit)
-        .map_err(|e| format!("the commit {} of ref {} cannot be read: {e}", target.commit.to_hex(), target.id))?;
-    write_switch_segment(
-        &store.join("segments"),
-        &RootState { owner: target.id, commit: target.commit, root: commit.tree, registry: state.registry.encode_checkpoint() },
-    )
-    .map_err(|e| format!("cannot write the switch record: {e}"))?;
-    Ok(true)
+    let state = crate::mount::read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log));
+    let recovered = match state {
+        Ok(state) if state.pending > 0 => crate::mount::recover_pending(store, &io, &log, &state, opts).map(Some),
+        Ok(_) => Ok(None),
+        Err(e) => Err(e),
+    };
+    drop(log);
+    let closed = cs.close();
+    let recovered = recovered?;
+    closed.map_err(|e| format!("closing the chunk store failed: {e}"))?;
+    Ok(recovered)
 }
 
 /// The note on stderr that tells where the rescue kept a head: the commit,
@@ -315,15 +244,20 @@ pub(crate) fn rescue_note(store: &Path, id: &RefId, commit: &ObjectKey, ends: Op
 /// new ref would make the next mount refuse the store for the lack of a
 /// default branch (`check_default`).
 ///
-/// Preconditions: the exclusive store lock `lock` is held, `state` is the scan
-/// made under it, and the write log is empty (`recover_pending_log` ran and
-/// the start scanned again). The
-/// call comes before the switch and before the mount opens its own chunk
-/// store: `open_offline` opens another one. The ref is one synced `RefPut`;
-/// its target is the head commit, so no closure is walked. The store is
-/// closed with no commit, so the segments get no new root. The caller scans
-/// again before the switch, so the switch record carries the new ref.
-pub(crate) fn rescue_detached_head(store: &Path, lock: &StoreLock, state: &StoreState, now: Now) -> Result<Option<RefId>, Box<dyn Error>> {
+/// Preconditions: the store lock is held, `state` is the read of the branch
+/// made under it, and the write log has no request (`mount::recover_pending`
+/// ran and the start read the branch again). The call comes before the switch.
+/// The ref is one synced `RefPut` record of the journal of the branch; its
+/// target is the head commit, so no closure is walked. The caller reads the
+/// branch again before the switch, so the switch record carries the new ref.
+pub(crate) fn rescue_detached_head(
+    store: &Path,
+    io: &Arc<Mutex<StoreIo>>,
+    log: &Arc<storage_engine::BranchLog>,
+    state: &BranchState,
+    header: Option<&Header>,
+    now: Now,
+) -> Result<Option<RefId>, Box<dyn Error>> {
     let Some(head) = state.head.as_ref() else { return Ok(None) };
     if state.registry.is_empty() || head.owner != RefId::NIL || state.registry.iter().any(|e| e.target == head.commit) {
         return Ok(None);
@@ -338,16 +272,29 @@ pub(crate) fn rescue_detached_head(store: &Path, lock: &StoreLock, state: &Store
         parent: Some(head.commit),
         props: ends.map(|ends| (PROP_EXPIRES.to_owned(), ends.to_string())).into_iter().collect(),
     };
-    let off = roots::open_offline(store, lock, state)?;
-    match off.meta.put_ref(entry) {
-        Ok(()) => off.abort()?,
-        Err(e) => {
-            let _ = off.abort();
-            return Err(format!("cannot keep the head commit {} as a temporary branch: {e}", head.commit.to_hex()).into());
-        }
-    }
+    put_ref_record(store, io, log, state, header, entry).map_err(|e| format!("cannot keep the head commit {} as a temporary branch: {e}", head.commit.to_hex()))?;
     eprintln!("{}", rescue_note(store, &id, &head.commit, ends));
     Ok(Some(id))
+}
+
+/// Writes the ref `entry` as one synced `RefPut` record of the journal `log`,
+/// with the checks of `put_ref` (the target is a commit, and a commit that no
+/// ref names and that is not the head is verified whole). Nothing is
+/// committed: the next commit covers the record.
+fn put_ref_record(
+    store: &Path,
+    io: &Arc<Mutex<StoreIo>>,
+    log: &Arc<storage_engine::BranchLog>,
+    state: &BranchState,
+    header: Option<&Header>,
+    entry: RefEntry,
+) -> Result<(), Box<dyn Error>> {
+    let meta = crate::mount::open_meta(store, io, log, state.head, state.registry.clone(), header, WalConfig::NoWal, None)?;
+    let put = meta.put_ref(entry);
+    let shut = meta.shutdown_wal();
+    put?;
+    shut.map_err(|e| format!("closing the write log failed: {e}"))?;
+    Ok(())
 }
 
 /// Make the temporary branch of `mount --commit <hash> --temp` (TMP-01): a
@@ -361,30 +308,28 @@ pub(crate) fn rescue_detached_head(store: &Path, lock: &StoreLock, state: &Store
 /// refusal no record is written, and the error of `put_ref` is returned as it
 /// is (its text says "not a commit" or "not whole" and names the hash).
 ///
-/// Preconditions: the exclusive store lock `lock` is held and `state` is the
-/// scan made under it; the write log is empty; the call comes before the
-/// mount opens its own chunk store (`open_offline` opens another one) and
-/// before the online GC thread starts, so no GC runs during the check
-/// (research Pitfall 9). The safety of a commit that is not the head, for the
-/// whole mount: protocol C checks its closure before the ref is published,
-/// the temp ref then names it (later its own commits) in every registry
-/// capture of the online GC, and the old head stays held by its own ref or by
-/// the rescue ref ([`rescue_detached_head`]).
+/// Preconditions: the store lock is held and `state` is the read of the
+/// branch made under it; the write log has no request; the call comes before
+/// the switch. The safety of a commit that is not the head, for the whole
+/// mount: protocol C checks its closure before the ref is published, the temp
+/// ref then names it (later its own commits), and the old head stays held by
+/// its own ref or by the rescue ref ([`rescue_detached_head`]).
 ///
 /// A crash after the put and before the switch leaves a temp ref with no
 /// owner and no end time; the sweep at the next mount handles it (research
 /// Pitfall 4).
-pub(crate) fn make_temp_ref(store: &Path, lock: &StoreLock, state: &StoreState, commit: ObjectKey, now: Now) -> Result<RefId, Box<dyn Error>> {
+pub(crate) fn make_temp_ref(
+    store: &Path,
+    io: &Arc<Mutex<StoreIo>>,
+    log: &Arc<storage_engine::BranchLog>,
+    state: &BranchState,
+    header: Option<&Header>,
+    commit: ObjectKey,
+    now: Now,
+) -> Result<RefId, Box<dyn Error>> {
     let id = RefId::new_v7(now.ms, crate::content::random_bytes::<10>()?);
     let entry = RefEntry { id, kind: RefKind::Temp, target: commit, created_at: now.secs, parent: Some(commit), props: Default::default() };
-    let off = roots::open_offline(store, lock, state)?;
-    match off.meta.put_ref(entry) {
-        Ok(()) => off.abort()?,
-        Err(e) => {
-            let _ = off.abort();
-            return Err(e.into());
-        }
-    }
+    put_ref_record(store, io, log, state, header, entry)?;
     Ok(id)
 }
 
@@ -489,8 +434,7 @@ pub(crate) fn finish_temp(store: &Path, temp: RefId, shut_down: bool, committed:
 /// The checks and the switch of [`finish_temp`]. Returns the end of the
 /// ref (`Removed` or `Promoted`), or the cause to keep it.
 fn remove_temp(store: &Path, temp: &RefId, shut_down: bool, committed: bool, final_commit: Option<ObjectKey>) -> Result<TempEnd, String> {
-    let segments = store.join("segments");
-    let scanned = metadata::segment::scan_store(&segments);
+    let scanned = crate::branch_read::read(store);
     if let Some(e) = scanned.as_ref().ok().and_then(|state| state.registry.get(temp)).filter(|e| e.kind != RefKind::Temp) {
         return Ok(TempEnd::Promoted { id: *temp, commit: e.target });
     }
@@ -500,25 +444,32 @@ fn remove_temp(store: &Path, temp: &RefId, shut_down: bool, committed: bool, fin
     if !committed {
         return Err("the final commit failed".to_owned());
     }
-    let state = scanned.map_err(|e| format!("the scan of the store failed: {e}"))?;
-    if !state.log.is_empty() {
-        return Err(format!("the store has a write log of {} record(s)", state.log.len()));
+    let state = scanned.map_err(|e| format!("the read of the branch failed: {e}"))?;
+    if state.pending > 0 {
+        return Err(format!("the branch has a write log of {} request(s)", state.pending));
     }
-    let head = state.head.ok_or("the store has no committed state")?;
+    let head = state.head.ok_or("the branch has no committed state")?;
     if head.owner != *temp || Some(head.commit) != final_commit {
         return Err("the head is not the last commit of the temporary branch".to_owned());
     }
     let mut registry = state.registry.clone();
     registry.apply_del(temp);
     let default = registry.default_ref().and_then(|id| registry.get(&id)).ok_or("the store has no default branch")?;
-    let cs = crate::content::open_read_only(store).map_err(|e| format!("the chunk store cannot be opened: {e}"))?;
-    let commit = metadata::commit::read_commit(&mut metadata::store_io::NodeReader(cs), &default.target)
-        .map_err(|e| format!("the commit {} of the default branch cannot be read: {e}", default.target.to_hex()))?;
-    write_switch_segment(
-        &segments,
-        &RootState { owner: default.id, commit: default.target, root: commit.tree, registry: registry.encode_checkpoint() },
-    )
-    .map_err(|e| format!("cannot write the switch record: {e}"))?;
+    let target = Target { id: default.id, commit: default.target, kind: Some(default.kind), name: default.props.get("name").cloned() };
+    // The switch is one commit of a head record whose owner is the default
+    // branch, with the registry that leaves the temp ref out.
+    let branch = crate::host::selected_branch().map_err(|e| e.to_string())?;
+    let (io, log) = crate::mount::open_branch_io(store, &branch, crate::host::selected_local(), None, metadata::store_io::NODE_CACHE_BYTES, None)
+        .map_err(|e| format!("the branch cannot be opened: {e}"))?;
+    let cs = Arc::clone(io.lock().unwrap().store());
+    // The commit covers every record of the journal that this open reads, so a
+    // `RefPut` of the temp ref cannot come back at a replay.
+    let switched = crate::mount::read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log))
+        .and_then(|now| crate::mount::switch_head(&io, &log, &BranchState { head: now.head, registry, pending: 0, last: now.last }, &target))
+        .map_err(|e| format!("cannot write the switch record: {e}"));
+    drop(log);
+    let _ = cs.close();
+    switched?;
     Ok(TempEnd::Removed { id: *temp, commit: head.commit })
 }
 
@@ -568,8 +519,8 @@ mod tests {
     }
 
     /// The switch guard stays after the recovery comes in front of it: a
-    /// switch with a pending write log is refused, and no segment file
-    /// changes (T-34-09).
+    /// switch with a pending write log is refused, and the head of the branch
+    /// does not change (T-34-09).
     #[test]
     fn switch_refuses_a_pending_log() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -589,26 +540,18 @@ mod tests {
         fs.meta().flush_wal().unwrap();
         started.stop();
 
-        let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
-        assert!(!state.log.is_empty(), "the stop with no shutdown left a write log");
+        // The next mount opens the branch of this host: its journal has the request.
+        let host = crate::host::default_branch().unwrap();
+        let (io, log) = crate::mount::open_branch_io(&store, &host, None, None, metadata::store_io::NODE_CACHE_BYTES, None).unwrap();
+        let cs = std::sync::Arc::clone(io.lock().unwrap().store());
+        let state = crate::mount::read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).unwrap();
+        assert!(state.pending > 0, "the stop with no shutdown left a write log");
         let head = state.head.as_ref().unwrap();
-        let listing = |p: &Path| -> Vec<(String, u64)> {
-            let mut v: Vec<(String, u64)> = std::fs::read_dir(p.join("segments"))
-                .unwrap()
-                .map(|e| {
-                    let e = e.unwrap();
-                    (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().len())
-                })
-                .collect();
-            v.sort();
-            v
-        };
-        let before = listing(&store);
+        let before = cs.branch_head().unwrap().mark;
 
         let other = Target { id: RefId::new_v7(1_700_000_000_000, [9; 10]), commit: head.commit, kind: Some(RefKind::Branch), name: None };
-        let io = Arc::new(Mutex::new(crate::content::store_io(&store).unwrap()));
-        let err = switch_head(&store, &io, &state, &other).expect_err("a switch with a pending log must be refused");
+        let err = crate::mount::switch_head(&io, &log, &state, &other).expect_err("a switch with a pending log must be refused");
         assert!(err.to_string().contains("write log"), "{err}");
-        assert_eq!(listing(&store), before, "the refused switch wrote nothing");
+        assert_eq!(cs.branch_head().unwrap().mark, before, "the refused switch wrote nothing: the head of the branch is the same commit");
     }
 }

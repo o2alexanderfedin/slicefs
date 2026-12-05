@@ -3,18 +3,17 @@
 //! Tests the pre-mount and post-mount logic WITHOUT calling mount()
 //! (which requires a live FUSE-T installation). Exercises:
 //!   - Mountpoint auto-creation
-//!   - Store loading edge cases (empty/truncated segments, legacy detection)
+//!   - Store loading edge cases (no commit, stray files, legacy detection)
 //!   - Mount options construction invariants
 //!   - WAL config parsing
 //!   - Backend selection (macOS only)
-//!   - next_segment_id edge cases
 //!   - Unmount error paths
 //!
 //! All tests use tempfile::TempDir — no persistent state.
 
-use metadata::segment::load_store_from_segments;
+mod common;
+
 use metadata::store::DictMetadataStore;
-use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
 use slicefs_cli::mount::{build_mount_options, load_store, parse_wal_config};
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
@@ -23,14 +22,14 @@ use tempfile::TempDir;
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-/// Write a valid seeded store in segment format with a single file.
+/// Write a valid seeded store: one commit of the branch of this host, with a
+/// single file.
 fn write_seeded_store_segments(store_dir: &TempDir) {
     slicefs_cli::header::create(store_dir.path()).unwrap();
-    let segs_dir = store_dir.path().join("segments");
-    std::fs::create_dir_all(&segs_dir).unwrap();
 
-    let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
-    let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
+    let (io, log) = common::branch_io(store_dir.path());
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(WalConfig::PerOp, log).unwrap();
     let mut meta = DictMetadataStore::new(io);
     meta.set_wal(wal);
 
@@ -93,17 +92,17 @@ fn test_load_store_valid_seeded_succeeds() {
 }
 
 #[test]
-fn test_load_store_missing_segments_dir_error() {
+fn test_load_store_missing_store_error() {
     let store_dir = TempDir::new().unwrap();
-    // No segments/ directory, no dictionary.bin — should fail.
+    // No header, no dictionary.bin — should fail.
     let result = load_store(store_dir.path(), WalConfig::NoWal, None);
     let msg = match result {
         Err(e) => e.to_string(),
-        Ok(_) => panic!("expected error for missing segments dir"),
+        Ok(_) => panic!("expected error for a missing store"),
     };
     assert!(
-        msg.contains("segments") || msg.contains("store not found"),
-        "error should mention missing segments directory, got: {}",
+        msg.contains("store not found"),
+        "error should say that the store is not found, got: {}",
         msg
     );
 }
@@ -141,82 +140,37 @@ fn test_load_store_dirty_mount_stale_lock_recovery() {
     assert!(ino.is_ok(), "hello.txt should be accessible after dirty mount recovery");
 }
 
-/// An empty segment file (0 bytes) should be skipped gracefully by
-/// load_store_from_segments — the valid segment should still be loaded.
+/// Stray files in the store directory and in a `segments/` directory of an old
+/// build (a folder that SliceFS no longer reads) do not stop a load.
 #[test]
-fn test_load_store_empty_segment_file_skipped() {
+fn test_load_store_ignores_stray_files() {
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
-
-    // Add an empty segment file (0 bytes) — should be skipped.
+    std::fs::write(store_dir.path().join("notes.txt"), b"junk").unwrap();
+    std::fs::write(store_dir.path().join(".DS_Store"), b"mac junk").unwrap();
     let segs_dir = store_dir.path().join("segments");
+    std::fs::create_dir_all(&segs_dir).unwrap();
     std::fs::write(segs_dir.join("segment-000099.seg"), b"").unwrap();
-
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-    assert!(result.is_ok(), "empty segment file should be skipped, got: {:?}", result.err());
-
-    let (meta, _io, _lock) = result.unwrap();
-    let ino = meta.lookup(1, "hello.txt");
-    assert!(ino.is_ok(), "hello.txt should still be accessible");
-}
-
-/// A truncated segment (< 16 bytes) should be skipped gracefully.
-#[test]
-fn test_load_store_truncated_segment_skipped() {
-    let store_dir = TempDir::new().unwrap();
-    write_seeded_store_segments(&store_dir);
-
-    // Add a truncated segment file (< 16 bytes) — should be skipped.
-    let segs_dir = store_dir.path().join("segments");
     std::fs::write(segs_dir.join("segment-000098.seg"), b"short").unwrap();
 
     let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-    assert!(result.is_ok(), "truncated segment should be skipped, got: {:?}", result.err());
-
+    assert!(result.is_ok(), "stray files should be ignored, got: {:?}", result.err());
     let (meta, _io, _lock) = result.unwrap();
-    let ino = meta.lookup(1, "hello.txt");
-    assert!(ino.is_ok(), "hello.txt should still be accessible");
+    assert!(meta.lookup(1, "hello.txt").is_ok(), "hello.txt should still be accessible");
 }
 
-/// Segment loading with only empty/truncated segments and no valid data
-/// should fail with "no committed state found".
+/// A store with a header and no commit on the branch has no state to load.
 #[test]
-fn test_load_store_only_empty_segments_fails() {
+fn test_load_store_with_no_commit_fails() {
     let store_dir = TempDir::new().unwrap();
     slicefs_cli::header::create(store_dir.path()).unwrap();
-    let segs_dir = store_dir.path().join("segments");
-    std::fs::create_dir_all(&segs_dir).unwrap();
-
-    // Only empty/truncated segment files — no valid committed state.
-    std::fs::write(segs_dir.join("segment-000001.seg"), b"").unwrap();
-    std::fs::write(segs_dir.join("segment-000002.seg"), b"tiny").unwrap();
 
     let result = load_store(store_dir.path(), WalConfig::NoWal, None);
     let msg = match result {
         Err(e) => e.to_string(),
-        Ok(_) => panic!("expected error with only empty/truncated segments"),
+        Ok(_) => panic!("expected error with no commit"),
     };
-    assert!(
-        msg.contains("no committed state") || msg.contains("segments"),
-        "error should mention no committed state, got: {}",
-        msg
-    );
-}
-
-/// load_store_from_segments directly: empty segment files are skipped.
-#[test]
-fn test_load_store_from_segments_skips_empty_files() {
-    let dir = TempDir::new().unwrap();
-    let segs_dir = dir.path().join("segments");
-    std::fs::create_dir_all(&segs_dir).unwrap();
-
-    std::fs::write(segs_dir.join("segment-000001.seg"), b"").unwrap();
-    std::fs::write(segs_dir.join("segment-000002.seg"), [0u8; 10]).unwrap();
-
-    let result = load_store_from_segments(&segs_dir);
-    assert!(result.is_ok(), "should not error on empty/truncated segments");
-    let (root, _snapshots) = result.unwrap();
-    assert!(root.is_none(), "no valid root should be found from empty segments");
+    assert!(msg.contains("no committed state"), "error should mention no committed state, got: {}", msg);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -475,21 +429,20 @@ fn test_non_mounted_path_passes_check() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// 7. Segment loading edge cases (next_segment_id via load_store)
+// 7. Loading a store that has an earlier commit
 // ════════════════════════════════════════════════════════════════════════════
 
-/// After loading a store, the WAL should get the next available segment ID.
-/// Verify by loading a store with multiple segments and checking it succeeds.
+/// After loading a store, the WAL goes on in the journal of the branch.
+/// Verify by loading a store with several commits and checking it succeeds.
 #[test]
-fn test_load_store_with_multiple_valid_segments() {
+fn test_load_store_with_multiple_commits() {
     let store_dir = TempDir::new().unwrap();
     slicefs_cli::header::create(store_dir.path()).unwrap();
-    let segs_dir = store_dir.path().join("segments");
-    std::fs::create_dir_all(&segs_dir).unwrap();
 
-    // Create two rounds of WAL segments (simulating two mount sessions).
-    let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
-    let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
+    // Create two rounds of commits (simulating two mount sessions).
+    let (io, log) = common::branch_io(store_dir.path());
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(WalConfig::PerOp, log).unwrap();
     let mut meta = DictMetadataStore::new(io);
     meta.set_wal(wal);
     let file_meta = InodeMeta::new_file(0, 0, 0, 0o100_644);
@@ -497,16 +450,18 @@ fn test_load_store_with_multiple_valid_segments() {
     meta.link(1, "first.txt", ino).unwrap();
     meta.commit().unwrap();
     meta.shutdown_wal().unwrap();
+    // The first session ends: the writer lease of the branch goes back.
+    drop(meta);
 
-    // Load again — this exercises next_segment_id with existing segments.
+    // Load again — the journal of the branch has a commit already.
     let result = load_store(store_dir.path(), WalConfig::PerOp, None);
-    assert!(result.is_ok(), "loading store with existing segments should work");
+    assert!(result.is_ok(), "loading a store with an earlier commit should work");
 
     let (meta2, _io2, _lock2) = result.unwrap();
     let ino2 = meta2.lookup(1, "first.txt");
     assert!(ino2.is_ok(), "first.txt should be accessible after reload");
 
-    // Write a second file in the loaded store to verify WAL works with new segment ID.
+    // Write a second file in the loaded store to verify the WAL works after a load.
     let file_meta2 = InodeMeta::new_file(0, 0, 0, 0o100_644);
     let ino3 = meta2.create_inode(&file_meta2).unwrap();
     meta2.link(1, "second.txt", ino3).unwrap();
@@ -521,22 +476,6 @@ fn test_load_store_with_multiple_valid_segments() {
     let (meta3, _io3, _lock3) = result3.unwrap();
     assert!(meta3.lookup(1, "first.txt").is_ok());
     assert!(meta3.lookup(1, "second.txt").is_ok());
-}
-
-/// Non-segment files in the segments directory should be ignored.
-#[test]
-fn test_load_store_ignores_non_segment_files() {
-    let store_dir = TempDir::new().unwrap();
-    write_seeded_store_segments(&store_dir);
-
-    let segs_dir = store_dir.path().join("segments");
-    // Add junk files that should be ignored.
-    std::fs::write(segs_dir.join("notes.txt"), b"junk").unwrap();
-    std::fs::write(segs_dir.join(".DS_Store"), b"mac junk").unwrap();
-    std::fs::write(segs_dir.join("segment-abc.seg"), b"malformed name").unwrap();
-
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-    assert!(result.is_ok(), "non-segment files should be ignored");
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -574,7 +513,7 @@ fn test_load_store_with_no_wal() {
 // 9. Legacy format with both dictionary.bin and segments dir
 // ════════════════════════════════════════════════════════════════════════════
 
-/// If dictionary.bin exists (even alongside segments/), it should be rejected
+/// If dictionary.bin exists (even alongside a branch), it should be rejected
 /// with a re-seed message. The legacy check comes first.
 #[test]
 fn test_load_store_dictionary_bin_takes_precedence() {
@@ -590,7 +529,7 @@ fn test_load_store_dictionary_bin_takes_precedence() {
     };
     assert!(
         msg.contains("legacy") || msg.contains("Re-seed"),
-        "should reject legacy format even if segments/ exists, got: {}",
+        "should reject legacy format even if the branch exists, got: {}",
         msg
     );
 }

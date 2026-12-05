@@ -208,15 +208,25 @@ pub const PROP_DEFAULT: &str = "default";
 /// seconds.
 pub const PROP_EXPIRES: &str = "expires";
 /// Most refs of a registry: a hard cap above the soft limit of about 10,000
-/// (measured in Phase 32). `put_ref` refuses a new ref past it.
-pub const MAX_REFS: usize = 16_384;
-/// Largest checkpoint, in bytes: half of the largest segment record
-/// (`segment::MAX_PAYLOAD`, 64 MiB), so a root record that holds it, and the
-/// owner entry a commit adds, always fit. `put_ref` refuses a change past
+/// (measured in Phase 32). `put_ref` refuses a new ref past it. A registry of
+/// this many refs of the smallest size is about 800 KB, under the checkpoint
+/// cap ([`MAX_CHECKPOINT_BYTES`]).
+pub const MAX_REFS: usize = 12_288;
+/// Largest checkpoint, in bytes. The checkpoint is in the head record, and the
+/// head record is one engine object (`Tuning::max_object`, 1 MiB), with the
+/// small part of the record that comes with it. `put_ref` refuses a change past
 /// it. A ref of a typical size (a name, about 100 bytes) leaves room for
-/// far more than `MAX_REFS`; a ref at the property limits is about 70 KB,
-/// so about 480 of those reach this cap first.
-pub const MAX_CHECKPOINT_BYTES: usize = 32 << 20;
+/// about 10,000 refs; a ref at the property limits is about 70 KB, so about 15
+/// of those reach this cap first.
+///
+/// Interim: the registry is moved to engine names (tags and branches) by plan
+/// 41-19, and this cap goes away with the checkpoint.
+pub const MAX_CHECKPOINT_BYTES: usize = 1 << 20;
+/// What a change of the registry leaves free below [`MAX_CHECKPOINT_BYTES`]: the
+/// fixed fields of the head record, and the owner entry that a commit adds. A
+/// checkpoint of `MAX_CHECKPOINT_BYTES - CHECKPOINT_MARGIN` bytes or less
+/// always fits the head record in one engine object.
+pub const CHECKPOINT_MARGIN: usize = 4096;
 
 const FLAG_PARENT: u8 = 1;
 

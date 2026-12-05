@@ -206,21 +206,41 @@ pub struct ReplayStats {
     /// Writes to an inode that was already reclaimed (unlinked while open,
     /// and the handle that kept it is not in the log).
     pub skipped: usize,
+    /// The journal position of the last record that the replay read (a
+    /// request or a ref record), for `DictMetadataStore::note_replayed`.
+    pub last: Option<metadata::wal::JournalLsn>,
 }
 
-/// Replay the write log of the store at `segments_dir` on `fs` (which holds
-/// the last committed root): what a mount does before it commits.
+/// Replay the write log (the journal of the branch) on `fs`, which holds the
+/// last committed head: what a mount does before it commits. The ref records
+/// of the journal are not replayed here: the mount applied them to the
+/// registry when it read the head.
 ///
-/// Two passes over the segment files (#106): the first finds where the log
-/// starts and ends; the second reads one record at a time and applies it
-/// before it reads the next. Memory does not grow with the log.
-pub fn replay_log(fs: &SliceFsFilesystem, segments_dir: &std::path::Path) -> Result<ReplayStats, String> {
-    let (_, _, log) = metadata::segment::scan_store_with_log(segments_dir)
-        .map_err(|e| format!("failed to read the write log: {}", e))?;
-    if log.is_empty() {
-        return Ok(ReplayStats::default());
+/// It streams the journal: each record is applied before the next is read,
+/// so memory does not grow with the log (#106). After it the write log of `fs`
+/// covers the records that it read (`DictMetadataStore::note_replayed`).
+pub fn replay_log(fs: &SliceFsFilesystem, log: &storage_engine::BranchLog) -> Result<ReplayStats, String> {
+    use metadata::wal::Record as Journal;
+    let mut replayer = Replayer::new(fs);
+    let mut failed = None;
+    let r = metadata::wal::replay(log, &mut |rec| match rec {
+        Journal::Op(bytes) => replayer.feed(bytes).map_err(|e| {
+            failed = Some(e.clone());
+            metadata::wal::WalError::Io(std::io::Error::other(e))
+        }),
+        Journal::RefPut(_) | Journal::RefDel(_) => Ok(()),
+    });
+    if let Some(e) = failed {
+        return Err(e);
     }
-    replay_stream(fs, log.records().map(|r| r.map_err(|e| format!("failed to read the write log: {}", e))))
+    let last = r.map_err(|e| format!("failed to read the write log: {e}"))?;
+    let mut stats = replayer.finish();
+    stats.last = last;
+    // Every record up to `last` was applied (the requests here, the ref records
+    // when the registry was read): the next commit covers them, so they are not
+    // replayed a second time.
+    fs.meta().note_replayed(last);
+    Ok(stats)
 }
 
 /// Replay `records` (encoded) on `fs`, which holds the last committed root.
@@ -239,13 +259,48 @@ pub fn replay_stream<B: AsRef<[u8]>>(
     fs: &SliceFsFilesystem,
     records: impl IntoIterator<Item = Result<B, String>>,
 ) -> Result<ReplayStats, String> {
-    let _quiet = fs.replay_guard();
-    let mut stats = ReplayStats::default();
-    let mut handles: HashMap<u64, u64> = HashMap::new(); // ino -> fh
-    for (i, bytes) in records.into_iter().enumerate() {
-        let bytes = bytes?;
-        let rec = Record::decode(bytes.as_ref()).ok_or_else(|| format!("write log record {i}: cannot decode"))?;
-        drop(bytes); // the decoded record has its own copy
+    let mut replayer = Replayer::new(fs);
+    for bytes in records {
+        replayer.feed(bytes?.as_ref())?;
+    }
+    Ok(replayer.finish())
+}
+
+/// The state of a replay between two records: the replay handles, the counts
+/// and the guard that keeps the file system from logging the replay again.
+struct Replayer<'a> {
+    fs: &'a SliceFsFilesystem,
+    stats: ReplayStats,
+    /// ino -> fh
+    handles: HashMap<u64, u64>,
+    /// The number of the next record.
+    i: usize,
+    _quiet: crate::filesystem::ReplayGuard<'a>,
+}
+
+impl<'a> Replayer<'a> {
+    fn new(fs: &'a SliceFsFilesystem) -> Self {
+        Replayer { fs, stats: ReplayStats::default(), handles: HashMap::new(), i: 0, _quiet: fs.replay_guard() }
+    }
+
+    /// Applies the next record.
+    fn feed(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let r = self.step(bytes);
+        self.i += 1;
+        r
+    }
+
+    /// Releases every replay handle and gives the counts.
+    fn finish(mut self) -> ReplayStats {
+        for (ino, fh) in std::mem::take(&mut self.handles) {
+            let _ = handlers::handle_release(self.fs, ino, fh);
+        }
+        self.stats
+    }
+
+    fn step(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let (fs, i) = (self.fs, self.i);
+        let rec = Record::decode(bytes).ok_or_else(|| format!("write log record {i}: cannot decode"))?;
         let _clock = Clock::freeze_at(rec.time);
         let bad = |what: &str| format!("write log record {i} ({what}) did not replay: {:?}", rec.op);
         match &rec.op {
@@ -255,7 +310,7 @@ pub fn replay_stream<B: AsRef<[u8]>>(
             // inode that exists already fails the create (AlreadyExists).
             Op::Create { parent, name, mode, umask, uid, gid, flags, ino } => {
                 match handlers::handle_create_at(fs, *parent, name, *mode, *umask, *uid, *gid, *flags, Some(*ino)) {
-                    handlers::CreateResult::Ok(_, fh, _) => { handles.insert(*ino, fh); }
+                    handlers::CreateResult::Ok(_, fh, _) => { self.handles.insert(*ino, fh); }
                     _ => return Err(bad("create")),
                 }
             }
@@ -301,11 +356,11 @@ pub fn replay_stream<B: AsRef<[u8]>>(
             Op::Setattr { ino, .. } | Op::Setxattr { ino, .. } | Op::Removexattr { ino, .. }
                 if fs.test_getattr(*ino).is_err() =>
             {
-                stats.skipped += 1;
-                continue;
+                self.stats.skipped += 1;
+                return Ok(());
             }
             Op::Setattr { ino, mode, uid, gid, size, atime, mtime } => {
-                let fh = handles.get(ino).copied();
+                let fh = self.handles.get(ino).copied();
                 if !matches!(
                     handlers::handle_setattr(fs, *ino, *mode, *uid, *gid, *size, fh, *atime, *mtime),
                     handlers::AttrResult::Ok(_)
@@ -324,11 +379,11 @@ pub fn replay_stream<B: AsRef<[u8]>>(
                 }
             }
             Op::Write { ino, offset, data } => {
-                let fh = match handles.get(ino) {
+                let fh = match self.handles.get(ino) {
                     Some(&fh) => fh,
                     None => match handlers::handle_open(fs, *ino, libc::O_RDWR) {
-                        handlers::OpenResult::Ok(fh, _) => { handles.insert(*ino, fh); fh }
-                        _ => { stats.skipped += 1; continue; }
+                        handlers::OpenResult::Ok(fh, _) => { self.handles.insert(*ino, fh); fh }
+                        _ => { self.stats.skipped += 1; return Ok(()); }
                     },
                 };
                 if !matches!(handlers::handle_write(fs, fh, *offset, data), handlers::WriteResult::Ok(_)) {
@@ -336,35 +391,32 @@ pub fn replay_stream<B: AsRef<[u8]>>(
                 }
             }
             Op::Flush { ino } => {
-                if let Some(&fh) = handles.get(ino)
+                if let Some(&fh) = self.handles.get(ino)
                     && !matches!(handlers::handle_flush(fs, *ino, fh), handlers::EmptyResult::Ok)
                 {
                     return Err(bad("flush"));
                 }
             }
             Op::Release { ino } => {
-                if let Some(fh) = handles.remove(ino)
+                if let Some(fh) = self.handles.remove(ino)
                     && !matches!(handlers::handle_release(fs, *ino, fh), handlers::EmptyResult::Ok)
                 {
                     return Err(bad("release"));
                 }
             }
             Op::Truncate { ino } => {
-                if let Some(fh) = handles.remove(ino) {
+                if let Some(fh) = self.handles.remove(ino) {
                     let _ = handlers::handle_release(fs, *ino, fh);
                 }
                 match handlers::handle_open(fs, *ino, libc::O_RDWR | libc::O_TRUNC) {
-                    handlers::OpenResult::Ok(fh, _) => { handles.insert(*ino, fh); }
-                    _ => { stats.skipped += 1; continue; }
+                    handlers::OpenResult::Ok(fh, _) => { self.handles.insert(*ino, fh); }
+                    _ => { self.stats.skipped += 1; return Ok(()); }
                 }
             }
         }
-        stats.applied += 1;
+        self.stats.applied += 1;
+        Ok(())
     }
-    for (ino, fh) in handles {
-        let _ = handlers::handle_release(fs, ino, fh);
-    }
-    Ok(stats)
 }
 
 #[cfg(test)]

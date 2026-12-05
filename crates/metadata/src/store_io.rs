@@ -233,6 +233,25 @@ impl StoreIo {
         Ok(Self::new(root, Arc::new(cs)))
     }
 
+    /// Open the front of `root` on the branch `main`, with its journal in
+    /// `local/` of `root`, for a test or a tool that writes a store with a
+    /// write log (`create_wal` takes the journal that this gives). A commit
+    /// of the metadata store goes to this branch.
+    pub fn open_on_branch(root: impl Into<PathBuf>) -> io::Result<(Self, Arc<storage_engine::BranchLog>)> {
+        Self::open_on(root, "main")
+    }
+
+    /// [`StoreIo::open_on_branch`] on the branch `branch`.
+    pub fn open_on(root: impl Into<PathBuf>, branch: &str) -> io::Result<(Self, Arc<storage_engine::BranchLog>)> {
+        let root = root.into();
+        let opts = crate::refs::options();
+        let store = ChunkStore::prepare(chunk_store::engine::dir_store(&root).map_err(io::Error::other)?, &opts).map_err(io::Error::other)?;
+        let (writer, log) =
+            storage_engine::BranchLog::open(&store, branch, &root.join("local")).map_err(|e| io::Error::other(chunk_store::engine::map_err(e)))?;
+        let cs = ChunkStore::on_branch(store, writer, opts).map_err(io::Error::other)?;
+        Ok((Self::new(root, Arc::new(cs)), Arc::new(log)))
+    }
+
     /// The store directory.
     pub fn root(&self) -> &Path {
         &self.root

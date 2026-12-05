@@ -116,15 +116,33 @@ fn install(dir: &Path, floor: u64, from: Option<(&File, u64, u64)>) -> io::Resul
     Ok(file)
 }
 
+/// Takes the exclusive lock of `file` with no wait, except for a short time
+/// (at most 200 ms) while another handle has it. A process that starts a child
+/// copies its open files into the child until the child runs its program, and
+/// a lock that the parent just gave back stays held by that copy for that
+/// short time: a try that fails at once would be wrong in that window.
+pub fn try_lock_brief(file: &File) -> std::result::Result<(), fs::TryLockError> {
+    let mut tries = 0;
+    loop {
+        match file.try_lock() {
+            Err(fs::TryLockError::WouldBlock) if tries < 40 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            r => return r,
+        }
+    }
+}
+
 impl FileJournal {
     /// Opens or makes the journal of a directory. Io when another process or
-    /// another handle has it.
+    /// another handle has it (after a wait of at most 200 ms, see
+    /// [`try_lock_brief`]).
     pub fn open(dir: &Path) -> Result<Self> {
         let op = "journal.open";
         make_dir(dir).map_err(io_err(op))?;
         let lock = File::create(dir.join("journal.lock")).map_err(io_err(op))?;
-        lock.try_lock()
-            .map_err(|_| StoreError::with(ErrorKind::Io, op, "the journal is in use"))?;
+        try_lock_brief(&lock).map_err(|_| StoreError::with(ErrorKind::Io, op, "the journal is in use"))?;
         let path = dir.join("journal");
         let file = match File::options().read(true).write(true).open(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => install(dir, 0, None),

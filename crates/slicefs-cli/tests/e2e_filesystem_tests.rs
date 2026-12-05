@@ -19,7 +19,9 @@
 //!  12. Write-after-fsync with new content
 //!  13. Directory xattr operations
 
-use metadata::segment::load_store_from_segments;
+mod common;
+
+use common::load_store_from_segments;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
@@ -43,9 +45,9 @@ fn fresh_fs() -> (SliceFsFilesystem, TempDir) {
 
 fn fresh_fs_with_wal() -> (SliceFsFilesystem, TempDir) {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-    let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+    let (io, log) = common::open_on_host(dir.path());
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(WalConfig::PerOp, log).unwrap();
     let mut meta = DictMetadataStore::new(io.clone());
     meta.set_wal(wal);
     let fs = SliceFsFilesystem::new(meta, io, Some(dir.path().to_path_buf()));
@@ -1162,9 +1164,9 @@ fn test_crash_recovery_directory_structure_survives() {
 
     {
         slicefs_cli::header::create(store_dir.path()).unwrap();
-        std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
-        let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+        let (io, log) = common::open_on_host(store_dir.path());
+        let io = Arc::new(Mutex::new(io));
+        let wal = create_wal(WalConfig::PerOp, log).unwrap();
         let mut meta = DictMetadataStore::new(io.clone());
         meta.set_wal(wal);
         let fs = SliceFsFilesystem::new(meta, io, Some(store_dir.path().to_path_buf()));
@@ -1196,9 +1198,9 @@ fn test_crash_recovery_metadata_survives() {
     let store_dir = TempDir::new().unwrap();
 
     {
-        std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
-        let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+        let (io, log) = common::open_on_host(store_dir.path());
+        let io = Arc::new(Mutex::new(io));
+        let wal = create_wal(WalConfig::PerOp, log).unwrap();
         let mut meta = DictMetadataStore::new(io.clone());
         meta.set_wal(wal);
         let fs = SliceFsFilesystem::new(meta, io, Some(store_dir.path().to_path_buf()));

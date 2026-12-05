@@ -43,9 +43,11 @@
 //! 3. The copy of the values, with the temp files in `<dst>/rehash-tmp/`;
 //!    then the commit objects; then a sync of the new chunk store. A crash
 //!    leaves objects in `<dst>`, which is not done and is refused at open.
-//! 4. The switch: one segment in `<dst>/segments/` with the new head and
-//!    registry, made current by one rename. A crash leaves the segment; the
-//!    copy is still not done.
+//! 4. The switch: one commit of the branch of `<dst>` (the branch that
+//!    `--branch` names, default this host), whose head record has the new
+//!    head and registry. It is the last write before the marker. A crash
+//!    leaves the commit; the copy is still not done. An unfinished copy has
+//!    a header, objects, and no commit of the branch.
 //! 5. The tag `sys/rehash-done`, made last (it is durable when it exists).
 //!    From here `<dst>` opens like any store.
 //! 6. `rehash-tmp` is removed and the report is made.
@@ -74,7 +76,7 @@ use chunk_store::{hasher_by_name, ChunkProfile, ObjectHasher};
 use metadata::commit::{read_commit, write_commit, Commit};
 use metadata::registry::Registry;
 use metadata::rehash::{rehash_roots, Mode, RehashError, RehashOptions, RootSet, Stats};
-use metadata::segment::{remove_switch_tmps, scan_store, write_switch_segment, Head, RootState};
+use metadata::head::{Head, HeadRecord};
 use metadata::store_io::{NodeReader, NodeWriter};
 use slicefs_traits::key::ObjectKey;
 
@@ -95,7 +97,7 @@ pub enum Step {
     Copied,
     /// The new chunk store is synced.
     Synced,
-    /// The switch segment is written.
+    /// The commit of the branch of the copy is written.
     Switched,
     /// The tag `sys/rehash-done` is made.
     Done,
@@ -263,12 +265,11 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     if src.join("mount.lock").exists() {
         return Err(msg_src_busy(src, "a mount.lock file is there, but no mount holds the store: a mount did not end cleanly; mount and unmount the store once").into());
     }
-    let segs = src.join("segments");
-    let state = scan_store(&segs).map_err(|e| format!("failed to load segments: {e}"))?;
-    if !state.log.is_empty() {
-        return Err(msg_src_busy(src, "the write log has records that are not in a root; mount and unmount the store once").into());
+    let state = crate::branch_read::read(src).map_err(|e| format!("failed to load the branch: {e}"))?;
+    if state.pending > 0 {
+        return Err(msg_src_busy(src, "the write log has requests that no commit has; mount and unmount the store once").into());
     }
-    let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", segs.display()))?;
+    let head = state.head.ok_or_else(|| format!("no committed state found on the branch of {}", src.display()))?;
     // Every ref target is read and decoded here, before any write: a ref
     // that names a missing or damaged commit refuses the run.
     let cs_src = content::open_read_only(src)?;
@@ -305,9 +306,6 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
         header::create_copy(dst, target, target_profile, tree_salt, node)?;
         progress("rehash: header of the new store written");
     }
-    // The directory of the segments exists from now on, so a command that
-    // looks for a store finds this one and meets the refusal of its header.
-    std::fs::create_dir_all(dst.join("segments"))?;
     std::fs::File::open(dst)?.sync_all()?;
     hook(args, Step::Created)?;
 
@@ -319,7 +317,6 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
         && !e.is::<HookStop>()
     {
         let _ = content::remove_rehash_tmp(dst);
-        let _ = remove_switch_tmps(&dst.join("segments"));
     }
     r
 }
@@ -462,11 +459,12 @@ fn copy_and_switch(
     tree_salt: Option<[u8; 32]>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, Error> {
-    let segs = dst.join("segments");
-    let segs = segs.as_path();
     let fail = |e: &dyn std::fmt::Display| before_switch(dst, e);
     // Step 3: the copy (the open removes a stale `rehash-tmp`).
-    let cs_dst = content::open_copy_target(dst)?;
+    // With `--local-dir` the journal of the copy is in a folder of its own: the
+    // journal of the source (the same branch name) is in `--local-dir` itself.
+    let copy_local = crate::host::selected_local().map(|d| d.join("rehash-copy"));
+    let (cs_dst, log) = content::open_copy_target(dst, &crate::host::selected_branch()?, copy_local.as_deref())?;
     let before = gc::store_usage(args.src);
     let map_dir = dst.join(REHASH_TMP_DIR);
     let mut on_stats = |s: &Stats| progress(&copy_line(s));
@@ -506,11 +504,11 @@ fn copy_and_switch(
     // The refs and the head name the new commits; the `parent` of a ref
     // too, when it is a live commit.
     registry.remap_targets(|k| commit_map.get(k).copied());
-    let state = RootState {
+    let record = HeadRecord {
         owner: head.owner,
-        commit: commit_map[&head.commit],
+        commit: Some(commit_map[&head.commit]),
         root: trees[&head.root],
-        registry: registry.encode_checkpoint(),
+        checkpoint: registry.encode_checkpoint(),
     };
     hook(args, Step::Copied)?;
     cs_dst.sync().map_err(|e| fail(&e))?;
@@ -518,11 +516,11 @@ fn copy_and_switch(
     hook(args, Step::Synced)?;
 
     // Step 4: the switch. Every object that the head and the registry reach
-    // is durable (the sync above). The write log is empty (a new store), so
-    // the head and the registry are all that the segments hold.
-    remove_switch_tmps(segs)?;
-    write_switch_segment(segs, &state)
-        .map_err(|e| format!("rehash stopped in the switch: {e}. The copy in {} is not done; run the same command again to finish it.", dst.display()))?;
+    // is durable (the sync above). The journal is empty (a new store), so the
+    // commit of the head record is all that the branch holds.
+    let switch_failed = |e: &dyn std::fmt::Display| format!("rehash stopped in the switch: {e}. The copy in {} is not done; run the same command again to finish it.", dst.display());
+    let head_id = cs_dst.put_kind(metadata::kinds::K_HEAD, &record.encode()).map_err(|e| switch_failed(&e))?;
+    cs_dst.commit_branch(&log, head_id, metadata::kinds::K_HEAD, &[], None).map_err(|e| switch_failed(&e))?;
     progress("rehash: switch");
     hook(args, Step::Switched)?;
 
@@ -533,6 +531,7 @@ fn copy_and_switch(
     hook(args, Step::Done)?;
 
     // Step 6: close and report.
+    drop(log);
     cs_dst.close()?;
     drop(cs_dst);
     let after = gc::store_usage(dst);

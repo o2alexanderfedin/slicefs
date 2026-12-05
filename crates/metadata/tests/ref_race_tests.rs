@@ -8,7 +8,6 @@
 //! a ref already is made as always. Any other raw hash is verified first (the
 //! closure of its state), then published only if no GC began or ran meanwhile.
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -25,14 +24,14 @@ use slicefs_traits::metadata::MetadataStore;
 /// attached registry).
 fn bulk_loaded(files: u64) -> (tempfile::TempDir, Arc<chunk_store::ChunkStore>, BulkSpec, DictMetadataStore) {
     let dir = tempfile::TempDir::new().unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+    let (io, log) = StoreIo::open_on_branch(dir.path()).unwrap();
+    let io = Arc::new(Mutex::new(io));
     let spec = BulkSpec { files, dirs: 30, xattr_every: 10, refcounts_per_file: 1 };
     let root = testkit::bulk_store(&io, &spec).unwrap();
     let cs = Arc::clone(io.lock().unwrap().store());
     let mut store = DictMetadataStore::load_from_root(io, &root).unwrap();
     store.attach_refs(RefsInit { owner: RefId::NIL, node_id: [0; 16], head: None, registry: Registry::new() });
-    std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-    store.set_wal(create_wal(WalConfig::PerOp, dir.path(), 1).unwrap());
+    store.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     (dir, cs, spec, store)
 }
 
@@ -65,15 +64,16 @@ fn tag_entry(commit: ObjectKey, n: u8) -> RefEntry {
     }
 }
 
-/// File name -> size of `<dir>/segments`.
-fn segments_listing(dir: &std::path::Path) -> BTreeMap<String, u64> {
-    std::fs::read_dir(dir.join("segments"))
-        .unwrap()
-        .map(|e| {
-            let e = e.unwrap();
-            (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().len())
-        })
-        .collect()
+/// The records of the journal of the branch that no commit covers.
+fn journal_records(store: &DictMetadataStore) -> usize {
+    let log = store.branch_log().expect("a write log");
+    let mut n = 0;
+    metadata::wal::replay(&log, &mut |_| {
+        n += 1;
+        Ok(())
+    })
+    .unwrap();
+    n
 }
 
 /// A store whose head moved off the commit `a`: (dir, chunk store, spec,
@@ -127,7 +127,7 @@ fn the_free_path_never_walks() {
 #[test]
 #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
 fn update_ref_applies_to_the_entry_of_now() {
-    let (dir, cs, spec, store) = bulk_loaded(10);
+    let (_dir, cs, spec, store) = bulk_loaded(10);
     let a = RefId::new_v7(5_000, [7; 10]);
     store.attach_refs(RefsInit { owner: a, node_id: [0; 16], head: None, registry: Registry::new() });
     store.commit().unwrap();
@@ -152,7 +152,7 @@ fn update_ref_applies_to_the_entry_of_now() {
     assert_eq!((entry.target, entry.props.get("name").map(String::as_str)), (head, Some("x")));
     assert_eq!(store.registry().get(&a), Some(&entry), "the registry has the new entry");
 
-    let (epoch, files) = (store.registry_epoch(), segments_listing(dir.path()));
+    let (epoch, files) = (store.registry_epoch(), journal_records(&store));
     let missing = RefId::new_v7(6_000, [8; 10]);
     let err = store.update_ref(&missing, |_| Ok(())).unwrap_err();
     assert_eq!(err.to_string(), format!("registry change refused: no ref {missing}"));
@@ -166,5 +166,5 @@ fn update_ref_applies_to_the_entry_of_now() {
         })
         .unwrap_err();
     assert_eq!(err.to_string(), format!("registry change refused: ref {a}: update_ref does not change the target of a ref"));
-    assert_eq!((store.registry_epoch(), segments_listing(dir.path())), (epoch, files), "a refused change writes no record");
+    assert_eq!((store.registry_epoch(), journal_records(&store)), (epoch, files), "a refused change writes no record");
 }

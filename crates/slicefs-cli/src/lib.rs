@@ -2,6 +2,7 @@
 
 pub mod alloc_tune;
 pub mod backend;
+pub mod branch_read;
 pub mod cli;
 pub mod commit_timer;
 pub mod content;
@@ -13,6 +14,7 @@ mod fuse_callbacks;
 #[doc(hidden)]
 pub mod handlers;
 pub mod header;
+pub mod host;
 pub mod locks;
 pub mod oplog;
 pub mod overlay;

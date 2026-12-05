@@ -31,8 +31,8 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
 }
 
 /// The head of the committed state of `store`.
-fn head(store: &Path) -> metadata::segment::Head {
-    metadata::segment::scan_store(&store.join("segments")).unwrap().head.expect("a committed head")
+fn head(store: &Path) -> metadata::head::Head {
+    common::scan_store(store).head.expect("a committed head")
 }
 
 /// `slicefs <args>`.
@@ -78,19 +78,6 @@ fn list_shows_the_seeded_branch() {
     assert!(text.contains(short) && text.contains("main") && text.contains("default"), "{text}");
 }
 
-/// The number of the next segment of `store`.
-fn next_segment(store: &Path) -> u64 {
-    std::fs::read_dir(store.join("segments"))
-        .unwrap()
-        .filter_map(|e| {
-            let n = e.ok()?.file_name().to_string_lossy().to_string();
-            n.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok()
-        })
-        .max()
-        .unwrap_or(0)
-        + 1
-}
-
 /// Put one ref per `(n, kind, name)` at the head of `store`, as a mount does
 /// (attached to its branch, a write log per operation), then commit and
 /// close. The IDs come from one millisecond, so they share a long prefix.
@@ -105,9 +92,10 @@ type PlantedRef<'a> = (u8, RefKind, &'a str, Vec<(&'a str, &'a str)>);
 
 /// Like `plant`, with more properties on each ref.
 fn plant_props(store: &Path, refs: &[PlantedRef]) -> Vec<RefId> {
-    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
-    let mut meta = common::load_attached(store, io.clone());
-    meta.set_wal(create_wal(WalConfig::PerOp, store, next_segment(store)).unwrap());
+    let (io, log) = common::branch_io(store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(store, io.clone(), &log);
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
     let mut ids = Vec::new();
     for (n, kind, name, extra) in refs {
@@ -281,9 +269,10 @@ fn a_name_never_shadows_a_listed_prefix() {
     let six = listed_id.hex()[..6].to_owned();
     let named_id = RefId::new_v7(1_900_000_000_000, [8; 10]);
     {
-        let io = Arc::new(Mutex::new(content::store_io(&store).unwrap()));
-        let mut meta = common::load_attached(&store, io.clone());
-        meta.set_wal(create_wal(WalConfig::PerOp, &store, next_segment(&store)).unwrap());
+        let (io, log) = common::branch_io(&store);
+        let io = Arc::new(Mutex::new(io));
+        let mut meta = common::load_attached_with(&store, io.clone(), &log);
+        meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
         let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
         for (id, name) in [(listed_id, "listed"), (named_id, six.as_str())] {
             let target = fs.meta().head_commit().unwrap();
@@ -385,7 +374,7 @@ fn create_prints_a_v7_id_and_list_shows_the_branch() {
 
     // The target: a commit with no parent, over a tree of the root directory
     // alone.
-    let entry = metadata::segment::scan_store(&store.join("segments")).unwrap().registry.get(&id).cloned().unwrap();
+    let entry = common::scan_store(&store).registry.get(&id).cloned().unwrap();
     assert_eq!(entry.target.to_hex(), target);
     assert_ne!(entry.target, head(&store).commit, "a new commit, not the head");
     let io = Arc::new(Mutex::new(content::store_io_read_only(&store).unwrap()));
@@ -398,57 +387,38 @@ fn create_prints_a_v7_id_and_list_shows_the_branch() {
     assert_eq!(names, [".", ".."]);
 }
 
-/// The names and sizes of the segment files of `store`.
+/// The count of commits and of uncovered journal records of the branch of `store`.
 fn segment_listing(store: &Path) -> Vec<(String, u64)> {
-    common::segment_paths(store)
-        .into_iter()
-        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
-        .collect()
-}
-
-/// The entries of the segment file `path`.
-fn segment_entries(path: &Path) -> Vec<metadata::segment::SegmentEntry> {
-    metadata::segment::SegmentReader::open(path).unwrap().collect()
+    common::branch_listing(store)
 }
 
 /// Spike (research assumption A1): an offline commit after `attach_refs`
 /// with a `NoWal` log keeps the owner and the head, and the store still
-/// mounts. The commit really ran: it deleted every older segment, and it
-/// leaves what any commit leaves (a segment with the root, then one that
-/// holds only the `Cut` record that starts the next log), so a second
-/// command does not add to it.
+/// mounts. The commit really ran: it is one more commit of the branch (the
+/// head record with the new ref), and it leaves no log, so a second command
+/// adds one commit more and no more.
 #[test]
 fn an_offline_commit_keeps_the_owner_and_the_store_mounts() {
-    use metadata::segment::SegmentEntry;
     let (_dir, store, main) = seeded();
     let before = head(&store);
-    let first_old = common::segment_paths(&store);
+    let commits = |store: &Path| segment_listing(store)[0].1;
+    let first = commits(&store);
     let out = create(&store, &["--name", "dev"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
-    let segs = common::segment_paths(&store);
-    assert_eq!(segs.len(), 2, "{:?}", segment_listing(&store));
-    for p in &first_old {
-        assert!(!p.exists(), "the commit must delete the older segment {}", p.display());
-    }
-    assert!(matches!(segment_entries(&segs[0]).as_slice(), [SegmentEntry::RootUpdate(_)]), "the first segment holds the root");
-    assert!(matches!(segment_entries(&segs[1]).as_slice(), [SegmentEntry::Cut { .. }]), "the second holds only a Cut");
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    assert_eq!(commits(&store), first + 1, "the command committed once");
+    let state = common::scan_store(&store);
     let after = state.head.expect("a head");
     assert_eq!((after.owner, after.commit, after.root), (before.owner, before.commit, before.root));
     assert_eq!(after.owner, main);
     assert!(state.log.is_empty(), "the commit leaves no log");
     assert_eq!(state.registry.len(), 2);
 
-    // A second command: no build-up, and the first command's files are gone.
-    let second_old = common::segment_paths(&store);
+    // A second command: one more commit, and no build-up.
     let out = create(&store, &["--name", "dev2"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(common::segment_paths(&store).len(), 2, "{:?}", segment_listing(&store));
-    for p in &second_old {
-        assert!(!p.exists(), "the commit must delete the older segment {}", p.display());
-    }
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    assert_eq!(commits(&store), first + 2, "the second command committed once");
+    let state = common::scan_store(&store);
     assert_eq!((state.head.unwrap().owner, state.registry.len(), state.log.is_empty()), (main, 3, true));
 
     let started = slicefs_cli::mount::start(&store, &slicefs_cli::mount::StartArgs::default(), None).expect("the store mounts after an offline commit");
@@ -456,14 +426,15 @@ fn an_offline_commit_keeps_the_owner_and_the_store_mounts() {
 }
 
 /// T-33-01: a crash left a write log. `root create` commits nothing, keeps
-/// every old segment, and the next mount replays the log with the new ref.
+/// the journal as it is, and the next mount replays the log with the new ref.
 #[test]
 fn a_pending_write_log_is_kept_and_replays() {
     let (_dir, store, _main) = seeded();
     {
-        let io = Arc::new(Mutex::new(content::store_io(&store).unwrap()));
-        let mut meta = common::load_attached(&store, io.clone());
-        meta.set_wal(create_wal(WalConfig::PerOp, &store, next_segment(&store)).unwrap());
+        let (io, log) = common::branch_io(&store);
+        let io = Arc::new(Mutex::new(io));
+        let mut meta = common::load_attached_with(&store, io.clone(), &log);
+        meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
         let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
         // Through the handlers, which log each request (the `test_*` calls do not).
         let (ino, fh) = match handlers::handle_create(&fs, 1, "pending.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
@@ -473,18 +444,16 @@ fn a_pending_write_log_is_kept_and_replays() {
         assert!(matches!(handlers::handle_write(&fs, fh, 0, b"not committed"), handlers::WriteResult::Ok(_)));
         assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok));
         fs.meta().flush_wal().unwrap();
-        std::mem::forget(fs); // a crash: no commit, no destroy
+        common::crash(fs); // a crash: no commit, no destroy
     }
-    let old = common::segment_paths(&store);
-    assert!(!metadata::segment::scan_store(&store.join("segments")).unwrap().log.is_empty(), "the crash left a log");
+    let commits = segment_listing(&store)[0].1;
+    assert!(!common::scan_store(&store).log.is_empty(), "the crash left a log");
 
     let out = create(&store, &["--name", "late"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
-    for p in &old {
-        assert!(p.exists(), "{} was deleted by an offline command", p.display());
-    }
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    assert_eq!(segment_listing(&store)[0].1, commits, "an offline command commits nothing over a pending log");
+    let state = common::scan_store(&store);
     assert!(!state.log.is_empty(), "the log must stay");
     assert!(state.registry.iter().any(|e| e.props.get("name").map(String::as_str) == Some("late")));
 
@@ -512,7 +481,7 @@ fn mutating_commands_are_refused_while_the_store_is_in_use() {
 fn bad_names_are_refused_and_write_nothing() {
     let (_dir, store, _main) = seeded();
     let before = segment_listing(&store);
-    let registry = metadata::segment::scan_store(&store.join("segments")).unwrap().registry.encode_checkpoint();
+    let registry = common::scan_store(&store).registry.encode_checkpoint();
     let uuid = RefId::new_v7(1_700_000_000_000, [1; 10]).to_string();
     let long = "a".repeat(256);
     let cases: [(&str, &str); 5] = [
@@ -528,7 +497,7 @@ fn bad_names_are_refused_and_write_nothing() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains(rule), "name {name:?}: {err}");
         assert_eq!(segment_listing(&store), before, "name {name:?}");
-        let now = metadata::segment::scan_store(&store.join("segments")).unwrap().registry.encode_checkpoint();
+        let now = common::scan_store(&store).registry.encode_checkpoint();
         assert_eq!(now, registry, "name {name:?}");
     }
 }
@@ -572,8 +541,21 @@ type Identity = (slicefs_traits::key::ObjectKey, Vec<(RefId, slicefs_traits::key
 
 /// What an offline property change must not touch: the head commit, the
 /// target of every ref, and the pack files of the closed store.
+/// The pack files of two states of a store: every old pack is as it was, and a
+/// command added at most `most` packs, each the size of a head record (a commit
+/// of the branch writes the new head record as one small object; no other object
+/// is new).
+fn only_head_records_added(before: &[(String, u64)], after: &[(String, u64)], most: usize, what: &str) {
+    for old in before {
+        assert!(after.contains(old), "{what}: the pack {old:?} changed");
+    }
+    let added: Vec<_> = after.iter().filter(|p| !before.contains(p)).collect();
+    assert!(added.len() <= most, "{what}: {added:?}");
+    assert!(added.iter().all(|(_, len)| *len < 400), "{what}: a new pack is larger than a head record: {added:?}");
+}
+
 fn identity(store: &Path) -> Identity {
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let state = common::scan_store(store);
     let targets = state.registry.iter().map(|e| (e.id, e.target)).collect();
     let objects = common::pack_state(store);
     (state.head.unwrap().commit, targets, objects)
@@ -620,7 +602,9 @@ fn set_and_unset_change_properties_and_no_commit_hash() {
     assert_eq!(r["name"], "dev2");
     assert!(r["props"].get("note").is_none(), "{r}");
     assert!(listed(&store, &main)["props"].get("note").is_none());
-    assert_eq!(identity(&store), before, "a property change must not change a commit, a target or an object");
+    let after = identity(&store);
+    assert_eq!((after.0, &after.1), (before.0, &before.1), "a property change must not change a commit or a target");
+    only_head_records_added(&before.2, &after.2, 8, "a property change must not write an object but the head record");
 }
 
 /// ROOT-03, CONTEXT [Default branch]: `set <ref> default` moves the default
@@ -630,7 +614,7 @@ fn set_and_unset_change_properties_and_no_commit_hash() {
 fn set_default_moves_the_default_and_unset_clears_it() {
     let (_dir, store, main) = seeded();
     let dev = create_named(&store, "dev");
-    let scan_default = || metadata::segment::scan_store(&store.join("segments")).unwrap().registry.default_ref();
+    let scan_default = || common::scan_store(&store).registry.default_ref();
     let flags = || (listed(&store, &main)["default"].as_bool().unwrap(), listed(&store, &dev)["default"].as_bool().unwrap());
     assert_eq!((flags(), scan_default()), ((true, false), Some(main)));
 
@@ -657,7 +641,7 @@ fn reserved_and_bad_keys_are_refused() {
     let (_dir, store, _main) = seeded();
     create_named(&store, "dev");
     let before = segment_listing(&store);
-    let registry = metadata::segment::scan_store(&store.join("segments")).unwrap().registry.encode_checkpoint();
+    let registry = common::scan_store(&store).registry.encode_checkpoint();
     let long_key = "k".repeat(65);
     let long_value = "v".repeat(1025);
     let cases: [(&[&str], &str); 10] = [
@@ -677,7 +661,7 @@ fn reserved_and_bad_keys_are_refused() {
         let err = failed(&root(sub, &store, rest), 1);
         assert!(err.contains(text), "{args:?}: {err}");
         assert_eq!(segment_listing(&store), before, "{args:?}");
-        let now = metadata::segment::scan_store(&store.join("segments")).unwrap().registry.encode_checkpoint();
+        let now = common::scan_store(&store).registry.encode_checkpoint();
         assert_eq!(now, registry, "{args:?}");
     }
     // `unset` of a key the ref lacks writes nothing either.
@@ -736,7 +720,7 @@ fn clone_is_o1_with_the_source_commit_as_parent() {
     assert_eq!(r["parent"], main_target.to_hex());
     assert_eq!(r["props"], serde_json::json!({ "name": "feat" }), "no property of the source is copied");
     assert!(r["expires_at"].is_null());
-    assert_eq!(identity(&store).2, before, "a clone writes no object");
+    only_head_records_added(&before, &identity(&store).2, 1, "a clone writes no object but the head record");
     // The source is as it was.
     let m = listed(&store, &main);
     assert_eq!((m["name"].as_str(), m["default"].as_bool(), m["target"].as_str()), (Some("main"), Some(true), Some(main_target.to_hex().as_str())), "{m}");
@@ -748,7 +732,7 @@ fn clone_is_o1_with_the_source_commit_as_parent() {
     assert_eq!(v["target"], main_target.to_hex());
     let nameless = listed(&store, &RefId::parse(v["id"].as_str().unwrap()).unwrap());
     assert_eq!(nameless["props"], serde_json::json!({}), "{nameless}");
-    assert_eq!(identity(&store).2, before);
+    only_head_records_added(&before, &identity(&store).2, 2, "a second clone writes no object but its head record");
 }
 
 /// ROOT-04: a clone is a branch or a tag; the source can be of any kind; a
@@ -793,9 +777,10 @@ fn clone_kinds_and_sources() {
 /// Move the owner branch of `store` one commit on: a file written through
 /// the library, then a commit, as a mount does.
 fn move_main(store: &Path, file: &str) {
-    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
-    let mut meta = common::load_attached(store, io.clone());
-    meta.set_wal(create_wal(WalConfig::PerOp, store, next_segment(store)).unwrap());
+    let (io, log) = common::branch_io(store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(store, io.clone(), &log);
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
     let (ino, fh) = fs.test_create(1, file, 0o644, 0, 0, 0).unwrap();
     fs.test_write(fh, 0, b"later").unwrap();
@@ -842,7 +827,7 @@ fn clone_and_source_change_independently() {
 
 /// The refs of `store` as the library reads them: ID, target, properties.
 fn registry_of(store: &Path) -> metadata::registry::Registry {
-    metadata::segment::scan_store(&store.join("segments")).unwrap().registry
+    common::scan_store(store).registry
 }
 
 /// The text of the failure of a mount start (the mount must fail).
@@ -875,7 +860,7 @@ fn delete_prints_the_last_commit_and_frees_nothing() {
     assert_eq!(ids, [main.to_string()], "only main is left: {refs}");
     let after = identity(&store);
     assert_eq!(after.0, before.0, "the head commit is the same");
-    assert_eq!(after.2, before.2, "no object is freed by a delete");
+    only_head_records_added(&before.2, &after.2, 1, "no object is freed by a delete");
     assert!(!RootLock::path(&store, &dev).exists(), "the lock file of the deleted ref is removed");
 
     // The JSON form, with a ref that has no name.
@@ -966,7 +951,7 @@ fn forced_delete_of_the_owner_detaches_the_head() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains(&before.commit.to_hex()), "the last commit is printed");
 
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let state = common::scan_store(&store);
     let after = state.head.expect("a head");
     assert_eq!((after.owner, after.commit, after.root), (RefId::NIL, before.commit, before.root));
     assert!(state.registry.get(&main).is_none());
@@ -996,7 +981,7 @@ fn delete_of_a_non_default_owner_detaches_the_head_and_keeps_the_default() {
     let before = head(&store);
     let out = root("delete", &store, &["main"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let state = common::scan_store(&store);
     let after = state.head.unwrap();
     assert_eq!((after.owner, after.commit), (RefId::NIL, before.commit));
     assert!(state.registry.get(&main).is_none());
@@ -1011,9 +996,10 @@ fn delete_of_a_non_default_owner_detaches_the_head_and_keeps_the_default() {
 /// library: attached as the scan says, a write log at the next segment that
 /// drops request records and syncs every ref record.
 fn open_builder(store: &Path) -> (metadata::store::DictMetadataStore, Arc<Mutex<metadata::store_io::StoreIo>>) {
-    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
-    let mut meta = common::load_attached(store, io.clone());
-    meta.set_wal(create_wal(WalConfig::NoWal, store, next_segment(store)).unwrap());
+    let (io, log) = common::branch_io(store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(store, io.clone(), &log);
+    meta.set_wal(create_wal(WalConfig::NoWal, log).unwrap());
     (meta, io)
 }
 
@@ -1033,9 +1019,10 @@ fn node_id(store: &Path) -> [u8; 16] {
 /// Leave a write log as a crash does: a file written through the handlers,
 /// logged, never committed.
 fn leave_a_crash_log(store: &Path) {
-    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
-    let mut meta = common::load_attached(store, io.clone());
-    meta.set_wal(create_wal(WalConfig::PerOp, store, next_segment(store)).unwrap());
+    let (io, log) = common::branch_io(store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(store, io.clone(), &log);
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
     let (ino, fh) = match handlers::handle_create(&fs, 1, "pending.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
         handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
@@ -1044,8 +1031,8 @@ fn leave_a_crash_log(store: &Path) {
     assert!(matches!(handlers::handle_write(&fs, fh, 0, b"not committed"), handlers::WriteResult::Ok(_)));
     assert!(matches!(handlers::handle_release(&fs, ino, fh), handlers::EmptyResult::Ok));
     fs.meta().flush_wal().unwrap();
-    std::mem::forget(fs); // a crash: no commit, no destroy
-    assert!(!metadata::segment::scan_store(&store.join("segments")).unwrap().log.is_empty(), "the crash left a log");
+    common::crash(fs); // a crash: no commit, no destroy
+    assert!(!common::scan_store(store).log.is_empty(), "the crash left a log");
 }
 
 /// T-33-21: a crash left a write log. A delete of the owner branch is
@@ -1055,7 +1042,7 @@ fn leave_a_crash_log(store: &Path) {
 fn owner_delete_is_refused_with_a_pending_log() {
     let (_dir, store, main) = seeded();
     leave_a_crash_log(&store);
-    let old = common::segment_paths(&store);
+    let commits = segment_listing(&store)[0].1;
 
     let listing = segment_listing(&store);
     let err = failed(&root("delete", &store, &["main", "--force"]), 1);
@@ -1067,10 +1054,8 @@ fn owner_delete_is_refused_with_a_pending_log() {
 
     let out = root("delete", &store, &["dev"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    for p in &old {
-        assert!(p.exists(), "{} was deleted by an offline command", p.display());
-    }
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    assert_eq!(segment_listing(&store)[0].1, commits, "an offline command commits nothing over a pending log");
+    let state = common::scan_store(&store);
     assert!(!state.log.is_empty(), "the log must stay");
     assert!(state.registry.get(&dev).is_none());
     assert_eq!(state.head.unwrap().owner, main);
@@ -1107,7 +1092,7 @@ fn a_crash_inside_a_forced_owner_delete_leaves_a_repairable_store() {
             meta.commit().unwrap();
             close_builder(meta, io);
         }
-        let scanned = metadata::segment::scan_store(&store.join("segments")).unwrap();
+        let scanned = common::scan_store(&store);
         let h = scanned.head.expect("a head");
         assert_eq!((h.owner, h.commit, h.root), (RefId::NIL, before.commit, before.root), "state A");
         assert!(scanned.registry.get(&main).is_some(), "state A");
@@ -1124,7 +1109,7 @@ fn a_crash_inside_a_forced_owner_delete_leaves_a_repairable_store() {
             cleared.props.remove("default");
             meta.put_ref(cleared).unwrap();
             close_builder(meta, io);
-            let scanned = metadata::segment::scan_store(&store.join("segments")).unwrap();
+            let scanned = common::scan_store(&store);
             assert_eq!(scanned.head.unwrap().owner, RefId::NIL, "state B");
             assert!(scanned.registry.get(&main).is_some(), "state B");
             assert_eq!(scanned.registry.default_ref(), None, "state B");
@@ -1140,7 +1125,7 @@ fn a_crash_inside_a_forced_owner_delete_leaves_a_repairable_store() {
             let (meta, io) = open_builder(&store);
             assert!(meta.del_ref(&main).unwrap());
             close_builder(meta, io);
-            let scanned = metadata::segment::scan_store(&store.join("segments")).unwrap();
+            let scanned = common::scan_store(&store);
             assert_eq!(scanned.head.unwrap().owner, RefId::NIL, "state C");
             assert!(scanned.registry.get(&main).is_none(), "state C");
             assert!(scanned.registry.get(&dev).is_some(), "state C");
@@ -1175,7 +1160,7 @@ fn delete_of_the_only_ref_leaves_a_store_that_still_mounts() {
     let (_dir, store, main) = seeded();
     let out = root("delete", &store, &["main", "--force"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
+    let state = common::scan_store(&store);
     assert!(state.registry.is_empty());
     assert_eq!(state.head.unwrap().owner, RefId::NIL);
     assert!(state.registry.get(&main).is_none());
@@ -1309,4 +1294,30 @@ fn log_errors_print_nothing_on_stdout() {
         assert!(failed(&out, 1).contains("no ref matches"), "json={json}");
         assert!(out.stdout.is_empty(), "json={json}");
     }
+}
+
+/// A command that changes a ref opens the branch of the store when no mount
+/// holds it, and commits one head record through the journal of the branch
+/// (`BranchLog`). When a mount holds the branch, a second writer is refused
+/// (`BranchBusy`), and the command goes to the mount through `ctl/`.
+#[test]
+fn an_offline_root_commit_uses_the_branch_journal() {
+    let (_dir, store, _main) = seeded();
+    let commits = |store: &Path| segment_listing(store)[0].1;
+    let first = commits(&store);
+    let out = create(&store, &["--name", "off"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(commits(&store), first + 1, "the free branch was committed once");
+    assert!(common::scan_store(&store).registry.iter().any(|e| e.props.get("name").map(String::as_str) == Some("off")));
+
+    let started = slicefs_cli::mount::start(&store, &slicefs_cli::mount::StartArgs::default(), None).expect("the mount starts");
+    let busy = content::store_io_on_branch(&store, &common::branch(), None, None).err().expect("a second writer of the branch is refused");
+    assert!(busy.to_string().to_lowercase().contains("branch"), "{busy}");
+    let out = create(&store, &["--name", "on"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        started.fs.meta().registry().iter().any(|e| e.props.get("name").map(String::as_str) == Some("on")),
+        "the mounted branch took the ref through ctl/"
+    );
+    started.stop();
 }

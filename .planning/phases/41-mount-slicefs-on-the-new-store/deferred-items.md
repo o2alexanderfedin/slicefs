@@ -55,3 +55,28 @@ than this one line. It is not changed here:
 - `scripts/power-loss/README.md:36` says that `FORMAT` records the target.
 - `scripts/baseline/syncshim.c:50` names the file `FORMAT` in a table of
   file kinds for the baseline runs (they are deferred to before Phase 43).
+
+## Found by plan 41-29 (head and write log on the engine branch)
+
+- **Write-behind of the journal (issue #170).** The segment writer kept the
+  dirty pages of the write log near `BEHIND_CAP` (a background sync past a
+  cap). The journal of the engine (`FileJournal`) writes with no write-behind,
+  so a long per-op log can again leave up to the kernel limit of dirty pages
+  that a later pack sync or commit sync waits for. The test
+  `the_write_log_keeps_few_unsynced_bytes` (Linux, `cachestat`) was deleted
+  with the segment writer (row in `41-DELETED-TESTS.md`). Plan 41-27 (speed)
+  must bound the unsynced bytes of the journal and bring the test back.
+- **The remount after `kill -9` is slow and silent (issue #313, plan 41-18).**
+  The remount of the same branch on the same host comes up after about 32 s (the
+  engine watches the lease of the dead writer for one renew) with the write log
+  replayed. `verify-phases.sh` and `panic-replay.sh` wait up to 120 s for these
+  remounts and pass. Plan 41-18 makes the takeover quick, with a progress line.
+- **A reader beside a live mount sees the last commit only.** `stats`,
+  `scrub`, `root list` (when the request server is not used), `gc` and `rehash`
+  read the head record of the branch and the ref records of its journal. A
+  journal that a mount holds open cannot be read (the file lock), so these
+  commands show the last commit, not the ref records since it. `root list` asks
+  the mount first, so it is not affected.
+- **A/B speed lines** (`commit_bench`, `small_file_bench` on `origin/develop`
+  and on this branch) were not run for this PR; the owner marked them
+  indicative only. Plan 41-27 measures the journal.

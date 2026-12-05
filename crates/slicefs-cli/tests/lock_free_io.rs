@@ -1041,7 +1041,7 @@ fn logged_dirty_overlay(fs: &SliceFsFilesystem) -> (u64, u64, Vec<u8>) {
 fn assert_replays(fs: SliceFsFilesystem, store: &Path) {
     fs.meta().flush_wal().unwrap();
     let live = common::dump(&fs);
-    std::mem::forget(fs); // a crash: no commit, no destroy
+    drop(fs); // a crash: no commit, no destroy (the journal lock and the lease go with the drop)
     assert_eq!(common::dump(&common::reload_and_replay(store)), live, "the replay gives the same tree");
 }
 

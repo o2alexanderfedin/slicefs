@@ -29,15 +29,18 @@ pub type Content = Arc<ChunkStore>;
 pub use crate::header::{marker, FORMAT, FORMAT_FILE};
 use crate::header::{self, Header, Want};
 
-/// Refuse a path that is not an existing store (no `segments/` directory).
+/// Refuse a path that is not an existing store (none of the directories `pack/`,
+/// `name/` and `branch/` of the engine layout, and no FORMAT file of an old store).
 /// The commands that write an existing store (gc and rehash)
 /// call it before the header check, so that they make nothing on
 /// such a path. `seed` and `mount` make new stores and do not call it.
 pub fn require_store(store: &Path) -> Result<(), String> {
-    if store.join("segments").is_dir() {
+    // An old store has a FORMAT file: it is a store, and the header check says
+    // that this SliceFS does not read it.
+    if ["pack", "name", "branch"].iter().any(|d| store.join(d).is_dir()) || store.join(FORMAT_FILE).is_file() {
         return Ok(());
     }
-    Err(format!("failed to load segments: store not found at {}: no segments/ directory", store.display()))
+    Err(format!("store not found at {}: no pack/, name/ or branch/ directory", store.display()))
 }
 
 /// The write hash that the header of `store` records: blake3-256 if there
@@ -342,15 +345,26 @@ fn front_options(hasher: &'static dyn ObjectHasher, header: Option<&Header>, rea
     Options { hasher, profile: profile_of(header), read_only, zstd_level: DEFAULT_ZSTD_LEVEL, ..metadata::refs::options() }
 }
 
-/// Open the new store of a rehash copy to write (`slicefs rehash SRC DST`).
-/// The header is the one of [`header::check_copy_target`], which does not
-/// refuse a copy that is not done. New objects use the write hash and the
+/// Open the new store of a rehash copy to write (`slicefs rehash SRC DST`),
+/// on the branch `branch` (its journal is in `local`, else `local` of the
+/// store). The header is the one of [`header::check_copy_target`], which does
+/// not refuse a copy that is not done. New objects use the write hash and the
 /// chunk profile of that header. The temp files of a crashed copy are removed.
-pub fn open_copy_target(store: &Path) -> std::io::Result<Content> {
+pub fn open_copy_target(
+    store: &Path,
+    branch: &str,
+    local: Option<&Path>,
+) -> std::io::Result<(Content, Arc<storage_engine::BranchLog>)> {
     let header = header::check_copy_target(store)?;
     let hasher = hasher_of(store, Some(&header))?;
     remove_rehash_tmp(store)?;
-    ChunkStore::open(store, front_options(hasher, Some(&header), false)).map(Arc::new).map_err(std::io::Error::other)
+    let opts = front_options(hasher, Some(&header), false);
+    let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    let local = local.map_or_else(|| default_local_dir(store), Path::to_path_buf);
+    let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::new(&local), &storage_engine::OpenOptions::default())
+        .map_err(|e| branch_error(branch, e))?;
+    let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;
+    Ok((Arc::new(cs), Arc::new(log)))
 }
 
 /// [`open`], with the boundary salt of the header that the open parsed
@@ -388,6 +402,115 @@ fn open_parsed_with(
     }
     let cs = ChunkStore::open(store, opts).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), salt))
+}
+
+/// The directory of this machine that holds the write log (the journal of the
+/// branch) when `--local-dir` gives none: `local` in the store directory.
+pub fn default_local_dir(store: &Path) -> std::path::PathBuf {
+    store.join("local")
+}
+
+/// The text of an engine error of a branch open.
+fn branch_error(branch: &str, e: storage_engine::Error) -> std::io::Error {
+    match e {
+        storage_engine::Error::BranchBusy => std::io::Error::other(format!(
+            "the branch {branch} of the store is held by another live writer (BranchBusy); unmount it, or name another branch with --branch NAME"
+        )),
+        e => std::io::Error::other(chunk_store::engine::map_err(e)),
+    }
+}
+
+/// What a writable open of one branch gives: the front, the journal of the
+/// branch on this machine, and the boundary salt of the header.
+pub struct BranchOpen {
+    pub content: Content,
+    pub log: Arc<storage_engine::BranchLog>,
+    pub salt: Option<[u8; 32]>,
+}
+
+/// Opens the branch `branch` for writing, with its journal in `local` (default:
+/// [`default_local_dir`]). The branch is made when it is not there; its head
+/// is [`ChunkStore::branch_head`]. `decide` is as in [`open_parsed_with`].
+/// Every later write of the front goes to this branch, and a commit goes
+/// through `ChunkStore::commit_branch`. The caller replays the journal.
+pub fn open_branch(
+    store: &Path,
+    branch: &str,
+    local: Option<&Path>,
+    zstd_level: Option<i32>,
+    decide: bool,
+    take: &storage_engine::OpenOptions,
+) -> std::io::Result<BranchOpen> {
+    let header = if decide { header::check(store, Want::Write)?.header } else { header::read_parsed(store)? };
+    let salt = header.as_ref().and_then(Header::boundary_salt);
+    let hasher = hasher_of(store, header.as_ref())?;
+    remove_rehash_tmp(store)?;
+    let mut opts = front_options(hasher, header.as_ref(), false);
+    if let Some(level) = zstd_level {
+        opts.zstd_level = level;
+    }
+    // The writer is made from the store of the front, so it has the hash, the
+    // sizes of the profile and the level of the store.
+    let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    let local = local.or(crate::host::selected_local()).map_or_else(|| default_local_dir(store), Path::to_path_buf);
+    let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::new(&local), take).map_err(|e| branch_error(branch, e))?;
+    let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;
+    Ok(BranchOpen { content: Arc::new(cs), log: Arc::new(log), salt })
+}
+
+/// The node store of the branch `branch`, for writing (see [`open_branch`]).
+pub fn store_io_on_branch(
+    store: &Path,
+    branch: &str,
+    local: Option<&Path>,
+    zstd_level: Option<i32>,
+) -> std::io::Result<(metadata::store_io::StoreIo, Arc<storage_engine::BranchLog>)> {
+    let o = open_branch(store, branch, local, zstd_level, true, &storage_engine::OpenOptions::default())?;
+    Ok((metadata::store_io::StoreIo::new(store, o.content).with_tree_salt(o.salt), o.log))
+}
+
+/// [`store_io_on_branch`] for `seed`: the flags of the header are not decided
+/// (see [`store_io_unchecked`]).
+pub fn store_io_on_branch_unchecked(
+    store: &Path,
+    branch: &str,
+    local: Option<&Path>,
+) -> std::io::Result<(metadata::store_io::StoreIo, Arc<storage_engine::BranchLog>)> {
+    let o = open_branch(store, branch, local, None, false, &storage_engine::OpenOptions::default())?;
+    Ok((metadata::store_io::StoreIo::new(store, o.content).with_tree_salt(o.salt), o.log))
+}
+
+/// The node store of the branch `branch` for reading only: a reader of its
+/// head commit (`Reader::open_branch`), and the head commit. `None` for the
+/// commit: the branch has no commit. The header check comes first
+/// (`Want::Read`).
+///
+/// The reader takes no hold (no lease record): a mount of a store that this
+/// release can only read writes nothing. The collector is off until plan
+/// 41-21, and the reader that follows new commits (plan 41-24) takes its hold
+/// then.
+pub fn store_io_read_branch(
+    store: &Path,
+    branch: &str,
+) -> std::io::Result<(metadata::store_io::StoreIo, Option<storage_engine::Commit>)> {
+    let opened = header::check(store, Want::Read)?;
+    let salt = opened.header.as_ref().and_then(Header::boundary_salt);
+    let hasher = hasher_of(store, opened.header.as_ref())?;
+    let opts = front_options(hasher, opened.header.as_ref(), true);
+    let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    match storage_engine::Reader::open_branch(&es, branch, false) {
+        Ok(reader) => {
+            let commit = reader.commit().clone();
+            let cs = ChunkStore::on_reader(es, reader, opts).map_err(std::io::Error::other)?;
+            Ok((metadata::store_io::StoreIo::new(store, Arc::new(cs)).with_tree_salt(salt), Some(commit)))
+        }
+        Err(storage_engine::Error::NotFound) => {
+            // No commit: the front reads every pack (there is nothing to read).
+            let cs = ChunkStore::new(es, opts).map_err(std::io::Error::other)?;
+            Ok((metadata::store_io::StoreIo::new(store, Arc::new(cs)).with_tree_salt(salt), None))
+        }
+        Err(e) => Err(branch_error(branch, e)),
+    }
 }
 
 /// [`store_io`] for `seed`: the flags of the header are not decided, so a store

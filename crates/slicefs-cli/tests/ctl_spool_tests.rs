@@ -37,16 +37,13 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
     run_seed(&store, &src, None).unwrap();
-    let main = metadata::segment::scan_store(&store.join("segments")).unwrap().head.expect("a head").owner;
+    let main = common::scan_store(&store).head.expect("a head").owner;
     (dir, store, main)
 }
 
-/// The names and sizes of the segment files of `store`.
+/// The count of commits and of uncovered journal records of the branch of `store`.
 fn segment_listing(store: &Path) -> Vec<(String, u64)> {
-    common::segment_paths(store)
-        .into_iter()
-        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
-        .collect()
+    common::branch_listing(store)
 }
 
 /// A writable mount of the default branch, with no commit timer and no
@@ -446,8 +443,7 @@ fn a_crash_leftover_mount_lock_does_not_decide() {
     std::fs::write(store.join("mount.lock"), b"").unwrap();
     let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "b"]);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    let names: Vec<String> = metadata::segment::scan_store(&store.join("segments"))
-        .unwrap()
+    let names: Vec<String> = common::scan_store(&store)
         .registry
         .iter()
         .filter_map(|e| e.props.get("name").cloned())
@@ -653,7 +649,7 @@ fn clone_of_the_mounted_ref_takes_its_last_commit() {
     assert_eq!((e.target, e.parent), (before, Some(before)), "the clone is at the last commit of main");
     unmount(started);
     assert_eq!(file_in(&store, &before, "new.txt"), None, "the tree of the clone has no new.txt");
-    let main_now = metadata::segment::scan_store(&store.join("segments")).unwrap().registry.get(&main).unwrap().target;
+    let main_now = common::scan_store(&store).registry.get(&main).unwrap().target;
     assert_eq!(file_in(&store, &main_now, "new.txt").as_deref(), Some(&b"not committed"[..]), "the unmount committed new.txt on main");
 }
 
@@ -671,7 +667,7 @@ fn registry_changes_under_no_wal_survive_a_crash() {
     let run = command(dir.path(), "set", false, "root", "set", &store, &["main", "color", "green"]);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     started.stop();
-    let registry = metadata::segment::scan_store(&store.join("segments")).unwrap().registry;
+    let registry = common::scan_store(&store).registry;
     assert_eq!(registry.get(&c3).and_then(|e| e.props.get("name")).map(String::as_str), Some("c3"));
     assert_eq!(registry.get(&main).and_then(|e| e.props.get("color")).map(String::as_str), Some("green"));
 }
@@ -837,7 +833,7 @@ fn delete_outputs(dir: &Path, store: &Path, started: Option<&Started>) -> Vec<St
     let c2 = clone_of_main(dir, store, "c2", "branch");
     let registry = match started {
         Some(started) => started.fs.meta().registry(),
-        None => metadata::segment::scan_store(&store.join("segments")).unwrap().registry,
+        None => common::scan_store(store).registry,
     };
     let hash = registry.get(&c).unwrap().target.to_hex();
     let mask = |s: &str, id: &RefId| s.replace(&id.to_string(), "<id>").replace(&hash, "<hash>");
@@ -914,7 +910,7 @@ fn delete_on_a_tag_mount_is_refused() {
 fn pin_outputs(dir: &Path, store: &Path, main: RefId, started: Option<&Started>) -> Vec<String> {
     let hash = match started {
         Some(started) => started.fs.meta().registry(),
-        None => metadata::segment::scan_store(&store.join("segments")).unwrap().registry,
+        None => common::scan_store(store).registry,
     }
     .get(&main)
     .unwrap()

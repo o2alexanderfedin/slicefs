@@ -40,12 +40,12 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
 }
 
 /// The scan of `store`.
-fn scan(store: &Path) -> metadata::segment::StoreState {
-    metadata::segment::scan_store(&store.join("segments")).unwrap()
+fn scan(store: &Path) -> common::Scan {
+    common::scan_store(store)
 }
 
 /// The head of the committed state of `store`.
-fn head(store: &Path) -> metadata::segment::Head {
+fn head(store: &Path) -> metadata::head::Head {
     scan(store).head.expect("a committed head")
 }
 
@@ -196,12 +196,9 @@ fn store_listing(store: &Path) -> Vec<(String, u64)> {
     out
 }
 
-/// The names and sizes of the segment files of `store`.
+/// The count of commits and of uncovered journal records of the branch of `store`.
 fn segment_listing(store: &Path) -> Vec<(String, u64)> {
-    common::segment_paths(store)
-        .into_iter()
-        .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::metadata(&p).unwrap().len()))
-        .collect()
+    common::branch_listing(store)
 }
 
 /// `root clone <store> <source> [--kind tag] --name <name>`: the new ID.
@@ -355,15 +352,10 @@ fn commit_json_stays_one_line_after_a_replay() {
 /// Put `entry` in the registry of `store` the way a mount does, commit and
 /// close.
 fn plant(store: &Path, entry: metadata::registry::RefEntry) {
-    let next = common::segment_paths(store)
-        .iter()
-        .filter_map(|p| p.file_name()?.to_str()?.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok())
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
-    let mut meta = common::load_attached(store, io.clone());
-    meta.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, store, next).unwrap());
+    let (io, log) = common::branch_io(store);
+    let io = Arc::new(Mutex::new(io));
+    let mut meta = common::load_attached_with(store, io.clone(), &log);
+    meta.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, log).unwrap());
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
     fs.meta().put_ref(entry).unwrap();
     fs.meta().commit().unwrap();

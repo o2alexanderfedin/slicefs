@@ -11,7 +11,7 @@ mod common;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use metadata::segment::load_store_from_segments;
+use common::load_store_from_segments;
 use metadata::store::DictMetadataStore;
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::content::{self, FORMAT, FORMAT_FILE};
@@ -24,30 +24,19 @@ use tempfile::TempDir;
 
 const TEST_HASH: &str = "test-keyed-blake3";
 
-fn next_segment(store: &Path) -> u64 {
-    std::fs::read_dir(store.join("segments"))
-        .unwrap()
-        .filter_map(|e| {
-            let n = e.ok()?.file_name().to_string_lossy().to_string();
-            n.strip_prefix("segment-")?.strip_suffix(".seg")?.parse::<u64>().ok()
-        })
-        .max()
-        .unwrap_or(0)
-        + 1
-}
-
 /// Open the store as a mount does: the chunk store with the recorded write
 /// hash, the metadata from the last root.
 fn open_fs(store: &Path) -> SliceFsFilesystem {
     let segs = store.join("segments");
     std::fs::create_dir_all(&segs).unwrap();
-    let io = Arc::new(Mutex::new(content::store_io(store).unwrap()));
+    let (io, log) = common::branch_io(store);
+    let io = Arc::new(Mutex::new(io));
     let (root, _) = load_store_from_segments(&segs).unwrap();
     let mut meta = match root {
-        Some(_) => common::load_attached(store, io.clone()),
+        Some(_) => common::load_attached_with(store, io.clone(), &log),
         None => DictMetadataStore::new(io.clone()),
     };
-    meta.set_wal(create_wal(WalConfig::PerOp, store, next_segment(store)).unwrap());
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()))
 }
 

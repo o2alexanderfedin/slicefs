@@ -2,7 +2,7 @@
 //!
 //! Parses the CLI arguments and dispatches to the appropriate subcommand.
 
-use slicefs_cli::{cli, gc, mount, pins, rehash, roots, scrub, seed, stats, unmount};
+use slicefs_cli::{cli, gc, host, mount, pins, rehash, roots, scrub, seed, stats, unmount};
 use clap::Parser;
 use cli::{Cli, Cmd};
 
@@ -19,6 +19,8 @@ fn main() {
     slicefs_cli::alloc_tune::tune_at_start();
     let cli = Cli::parse();
     let json = cli.json;
+    let (branch, local_dir) = (cli.branch.clone(), cli.local_dir.clone());
+    host::select(branch.clone(), local_dir.clone());
 
     let dirty = cli.command.dirty_config();
     match cli.command {
@@ -44,6 +46,8 @@ fn main() {
                 root.as_deref(),
                 commit.as_deref(),
                 temp,
+                branch.as_deref(),
+                local_dir.as_deref(),
                 json,
             ) {
                 if json {

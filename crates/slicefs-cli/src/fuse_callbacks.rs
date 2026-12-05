@@ -1128,9 +1128,9 @@ mod tests {
 
     /// A file system on a new per-op write-log store in `dir`.
     fn make_fs(dir: &TempDir) -> Arc<SliceFsFilesystem> {
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
-        let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+        let (io, log) = StoreIo::open_on_branch(dir.path()).unwrap();
+        let io = Arc::new(Mutex::new(io));
+        let wal = create_wal(WalConfig::PerOp, log).unwrap();
         let mut meta = DictMetadataStore::new(io.clone());
         meta.set_wal(wal);
         Arc::new(SliceFsFilesystem::new(meta, io, Some(dir.path().to_path_buf())))
