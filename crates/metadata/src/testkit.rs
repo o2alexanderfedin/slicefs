@@ -243,7 +243,29 @@ pub fn bulk_store(io: &Arc<Mutex<StoreIo>>, spec: &BulkSpec) -> Result<ObjectKey
     }
     put(root_rec::LOGICAL_BYTES, &logical.to_le_bytes());
     put(root_rec::INODE_COUNT, &spec.inode_count().to_le_bytes());
-    let root = put_value(&cs, &rec).map_err(io_err)?;
+    let root = crate::store_io::put_object(&cs, crate::kinds::K_ROOT, &rec).map_err(io_err)?;
     cs.sync().map_err(io_err)?;
     Ok(root)
+}
+
+/// The root of a manifest list that holds `keys` as they are: one level 0 page
+/// that is put as a plain object, so the engine does not check the keys. For
+/// tests whose keys name no object (a made-up key, or a tag that the store
+/// does not know). [`crate::manifest::intern_manifest`] pins each key, so it
+/// refuses those.
+pub fn raw_manifest(cs: &ChunkStore, keys: &[ObjectKey]) -> chunk_store::Result<ObjectKey> {
+    cs.put(&crate::manifest_pages::encode_page(0, keys)).map(to_key)
+}
+
+/// `set_manifest` with the keys as they are (see [`raw_manifest`]). A put
+/// error is kept for the next commit, as for `set_manifest`.
+pub fn set_raw_manifest(store: &crate::store::DictMetadataStore, ino: u64, keys: &[ObjectKey]) -> Result<(), MetaError> {
+    store.set_manifest_digest(ino, store.test_prepare_raw_manifest(keys))
+}
+
+/// `write_commit` with no check of the tree: the commit is put as a plain
+/// object, so its tree may be a key that names no root record. For tests
+/// whose commits name a made-up tree.
+pub fn raw_commit(w: &mut impl crate::store_io::NodeWrite, c: &crate::commit::Commit) -> ObjectKey {
+    w.put_with(&mut |cs| cs.put(&c.encode()).map(to_key))
 }

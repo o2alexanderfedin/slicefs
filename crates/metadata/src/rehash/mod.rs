@@ -17,11 +17,11 @@
 //!   The new key is the key of a fresh write of the same bytes. The tree is
 //!   not translated node by node: the manifest node cuts depend on the IDs
 //!   (`is_cut`), so only the real writer gives the fresh-write key.
-//! - **Translation of a key-carrying node.** The manifest lists and the
-//!   root record are read in windows of whole records; each key is replaced
-//!   by its new key, and the node is written again through a `FileWriter`. These nodes are always
-//!   translated, also when their own key has the target tag: they can list
-//!   keys of another tag.
+//! - **Translation of a key-carrying object.** The manifest lists (paged
+//!   `K_MANIFEST_PAGE` objects) and the root record (one `K_ROOT` object) are
+//!   read one page at a time; each key is replaced by its new key, and the
+//!   object is written again with `put_kind`. They are always translated, also
+//!   when their own key has the target tag: they can list keys of another tag.
 //! - **Rebuild of a map tree** (the `manifest_data`, `refcounts`,
 //!   `xattr_data`, `inode_data` and `dir_data` prolly trees). A tree
 //!   node holds the IDs of its children, so every node ID changes with the
@@ -53,7 +53,7 @@
 //!
 //! RAM does not grow with the object count: per value one read window, one
 //! reader and one writer (one path of nested values at a time: root record,
-//! manifest list, content); per tree one path of the cursor and one
+//! manifest list, content), and one page for each level of a manifest list; per tree one path of the cursor and one
 //! node per level of the builder; the map cache of
 //! `map::CACHE_SLOTS * map::SLOT` bytes (about 1.1 MB); the fixed buffers
 //! of the sorter (a 4 MiB sort chunk, 32 merge inputs of 64 KiB). No value
@@ -221,6 +221,26 @@ impl Walker<'_, '_> {
                 let mut other = 0u64;
                 for_each_file_object(self.src, to_id(&old), |id| other += u64::from(id.tag() != tag))
                     .map_err(|source| RehashError::Read { what, key: old, source })?;
+                if other > 0 {
+                    self.stats.other_tag_objects += other;
+                    self.stats.other_tag_bytes += len;
+                }
+                old
+            }
+        };
+        self.mapped(kind, old, new)
+    }
+
+    /// End a root record or a manifest list (one engine object or a tree of
+    /// pages, no file value): the new key from the writer, or in a dry run the
+    /// old key, with the pages that have another tag counted (`pages`).
+    fn done_pages(&mut self, kind: Kind, old: ObjectKey, len: u64, new: Option<ObjectKey>, other: u64) -> Result<ObjectKey, RehashError> {
+        let new = match new {
+            Some(new) => {
+                self.stats.values_written += 1;
+                new
+            }
+            None => {
                 if other > 0 {
                     self.stats.other_tag_objects += other;
                     self.stats.other_tag_bytes += len;
@@ -450,7 +470,8 @@ impl Walker<'_, '_> {
     }
 
     /// The new key of the manifest list `old`: each content key translated,
-    /// in the same order.
+    /// in the same order. One page for each level of the old list is in RAM,
+    /// and one for each level of the new list.
     fn manifest_list(&mut self, old: ObjectKey) -> Result<ObjectKey, RehashError> {
         let kind = Kind::ManifestList;
         if let Some(new) = self.hit(kind, &old)? {
@@ -458,40 +479,47 @@ impl Walker<'_, '_> {
         }
         let (src, dst) = (self.src, self.dst);
         let what = "manifest list";
-        let corrupt = |m: String| RehashError::Corrupt(format!("{what} {}: {m}", old.to_hex()));
-        let err = |source| RehashError::Read { what, key: old, source };
-        let mut r = FileReader::open(src, to_id(&old)).map_err(err)?;
-        let len = r.len();
-        let rec = KEY_BYTES;
-        let mut w = (!self.dry()).then(FileWriter::new);
-        if !len.is_multiple_of(rec as u64) {
-            return Err(corrupt(format!("{len} bytes is not a multiple of {rec}")));
+        let mut w = (!self.dry()).then(|| crate::manifest_pages::PageWriter::new(dst));
+        let (mut count, mut other) = (0u64, 0u64);
+        let tag = self.target.tag();
+        // An error of the translation stops the walk; the walk gets a plain
+        // error, and the real one is in `failed`.
+        let mut failed: Option<RehashError> = None;
+        let walked = crate::manifest_pages::walk_pages(
+            src,
+            &old,
+            &mut |page| {
+                other += u64::from(page.tag() != tag);
+                Ok(())
+            },
+            &mut |k| {
+                let put = match self.value("file content", k) {
+                    Ok(new) => w.as_mut().map_or(Ok(()), |w| w.push(new).map_err(RehashError::Write)),
+                    Err(e) => Err(e),
+                };
+                put.map_err(|e| {
+                    failed = Some(e);
+                    slicefs_traits::metadata::MetaError::Corrupted("the translation stopped".into())
+                })?;
+                count += 1;
+                Ok(())
+            },
+        );
+        if let Some(e) = failed {
+            return Err(e);
         }
-        let count = len / rec as u64;
-        let per = (WINDOW / rec) as u64;
-        let mut off = 0u64;
-        let mut done = 0u64;
-        let mut out = Vec::new();
-        while done < count {
-            let n = per.min(count - done);
-            let buf = r.read(src, off, n as usize * rec).map_err(err)?;
-            if buf.len() != n as usize * rec {
-                return Err(corrupt(format!("short read at {off}")));
-            }
-            out.clear();
-            for one in buf.chunks_exact(rec) {
-                let new = self.value("file content", ObjectKey::read(one, 0))?;
-                out.extend_from_slice(&new.0);
-            }
-            if let Some(w) = w.as_mut() {
-                w.write(dst, &out).map_err(RehashError::Write)?;
-            }
-            off += buf.len() as u64;
-            done += n;
-        }
+        walked.map_err(|e| match e {
+            slicefs_traits::metadata::MetaError::Io(io) => RehashError::Io(io),
+            e => RehashError::Corrupt(format!("{what} {}: {e}", old.to_hex())),
+        })?;
+        let new = match w {
+            Some(w) => Some(w.finish().map_err(RehashError::Write)?),
+            None => None,
+        };
+        let len = count * KEY_BYTES as u64;
         self.stats.values_read += 1;
         self.stats.bytes_read += len;
-        self.done(kind, what, old, len, w)
+        self.done_pages(kind, old, len, new, other)
     }
 
     /// The new root of the refcount tree `old`: read in key order with a
@@ -598,15 +626,10 @@ impl Walker<'_, '_> {
         }
         let (src, dst) = (self.src, self.dst);
         let err = |source| RehashError::Read { what: "root record", key: old, source };
-        let mut r = FileReader::open(src, to_id(&old)).map_err(err)?;
-        if r.len() != root_rec::SIZE as u64 {
-            return Err(RehashError::Corrupt(format!("root record {}: {} bytes, not {}", old.to_hex(), r.len(), root_rec::SIZE)));
-        }
-        let mut rec = r.read(src, 0, root_rec::SIZE).map_err(err)?;
+        let mut rec = src.read(&to_id(&old)).map_err(err)?;
         if rec.len() != root_rec::SIZE {
-            return Err(RehashError::Corrupt(format!("root record {}: short read", old.to_hex())));
+            return Err(RehashError::Corrupt(format!("root record {}: {} bytes, not {}", old.to_hex(), rec.len(), root_rec::SIZE)));
         }
-        drop(r);
         let at = |rec: &[u8], o: usize| ObjectKey::read(rec, o);
         enum Field {
             Manifest,
@@ -641,14 +664,9 @@ impl Walker<'_, '_> {
         }
         self.stats.values_read += 1;
         self.stats.bytes_read += root_rec::SIZE as u64;
-        let w = if self.dry() {
-            None
-        } else {
-            let mut w = FileWriter::new();
-            w.write(dst, &rec).map_err(RehashError::Write)?;
-            Some(w)
-        };
-        self.done(Kind::Root, "root record", old, root_rec::SIZE as u64, w)
+        let new = if self.dry() { None } else { Some(crate::store_io::put_object(dst, crate::kinds::K_ROOT, &rec).map_err(RehashError::Write)?) };
+        let other = u64::from(self.dry() && old.tag() != self.target.tag());
+        self.done_pages(Kind::Root, old, root_rec::SIZE as u64, new, other)
     }
 }
 
@@ -961,7 +979,7 @@ mod tests {
             (files, m.commit().unwrap())
         };
         let height = |cs: &ChunkStore, root: &ObjectKey| {
-            let rec = get_value(cs, root).unwrap();
+            let rec = crate::store_io::get_object(cs, root).unwrap();
             let tree = to_id(&ObjectKey::read(&rec, root_rec::MANIFEST_DATA));
             prolly::height(&prolly::Ctx::uncached(cs), &tree).unwrap()
         };
@@ -1063,18 +1081,22 @@ mod tests {
             let m = DictMetadataStore::new(io(&cs));
             let r = m.root_ino();
             let (y, ky) = add_file(&m, &cs, r, "y", &y_bytes);
-            // X holds the 33 bytes of Y's content key: the bytes of Y's
-            // manifest list node, so both have one old key.
-            let (x, kx) = add_file(&m, &cs, r, "x", &ky.0);
+            // X holds the bytes of the page of Y's manifest list. The chunk of
+            // X is the same object as that page (the same bytes), but X has its
+            // own value key.
+            let page = crate::manifest_pages::encode_page(0, &[ky]);
+            let (x, kx) = add_file(&m, &cs, r, "x", &page);
             let root = m.commit().unwrap();
             let mut nr = NodeReader(Arc::clone(&cs));
-            assert!(referenced_roots(&mut nr, &root).unwrap().contains(&kx), "X's content key is a node key");
+            let list = m.manifest_digest(y).unwrap();
+            assert!(file_objects(&cs, to_id(&kx)).unwrap().contains(&to_id(&list)), "X's chunk is the page of Y's list");
+            assert!(content_keys(&mut nr, &root).unwrap().contains(&kx));
             (x, y, ky, root)
         };
         let c = copy_of(&mem, one(root), KEYED);
         let m = load(&c.cs, &c.roots.roots[0]);
         let read = |ino| get_value(&c.cs, &m.get_manifest(ino).unwrap()[0]).unwrap();
-        assert_eq!(read(x), ky.0.to_vec(), "X keeps its old bytes");
+        assert_eq!(read(x), crate::manifest_pages::encode_page(0, &[ky]), "X keeps its old bytes");
         assert_eq!(read(y), y_bytes);
         assert_one_tag(&c.cs, &c.roots.roots[0], KEYED.tag());
     }
@@ -1201,7 +1223,7 @@ mod tests {
             let m = DictMetadataStore::new(io(&cs));
             let ino = m.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100644)).unwrap();
             m.link(m.root_ino(), "f", ino).unwrap();
-            m.set_manifest(ino, &[ObjectKey::new(0x77, [1; 32])]).unwrap();
+            crate::testkit::set_raw_manifest(&m, ino, &[ObjectKey::new(0x77, [1; 32])]).unwrap();
             m.commit().unwrap()
         };
         let src = open_read_only(&mem, BLAKE3);

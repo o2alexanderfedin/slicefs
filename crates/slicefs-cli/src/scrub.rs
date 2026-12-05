@@ -486,7 +486,7 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
 
     // Step 1: Verify each root node can be read; say why not (#65).
     for (i, (_, root)) in roots.iter().enumerate() {
-        match io.get_node(root) {
+        match io.get_object(root) {
             Ok(_bytes) => roots_verified += 1,
             Err(e) => {
                 let hex = root.to_hex();
@@ -807,7 +807,17 @@ fn check_entry(
             return true;
         }
     };
-    let (digest_hit, walked) = walk_value(cs, &digest, at, findings);
+    // The pages of the list (each one object), tested against the bad set.
+    let mut digest_hit = false;
+    let walked = metadata::manifest_pages::walk_pages(
+        cs,
+        &digest,
+        &mut |page| {
+            digest_hit |= findings.note(&to_id(page), at);
+            Ok(())
+        },
+        &mut |_| Ok(()),
+    );
     if let Err(e) = walked
         && !digest_hit
     {

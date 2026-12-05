@@ -26,9 +26,7 @@
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use thiserror::Error;
 
-use chunk_store::file::FileReader;
-
-use crate::store_io::{to_id, NodeRead, NodeWrite};
+use crate::store_io::{NodeRead, NodeWrite};
 
 /// The first bytes of every commit object: the domain tag and a zero byte.
 pub const COMMIT_PREFIX: &[u8; 18] = b"slicefs-commit-v1\0";
@@ -175,26 +173,23 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Store `c` as one node and give its key.
+/// Store `c` as one object of kind `K_COMMIT` and give its key. The engine
+/// links the tree of the commit (a root record that is in the store) and not
+/// its parents.
 pub fn write_commit(w: &mut impl NodeWrite, c: &Commit) -> ObjectKey {
-    w.put_node(&c.encode())
+    w.put_kind(crate::kinds::K_COMMIT, &c.encode())
 }
 
-/// Read and decode the commit object `key`. An object over
-/// [`MAX_COMMIT_BYTES`] is not a commit; it is refused from its length,
-/// before its bytes are read, so a key that names a large file never
-/// brings the file into RAM. An object of the value that is not in the
-/// store (the top node or a chunk) is [`CommitError::Missing`]; any other
-/// store error is [`CommitError::Unreadable`].
+/// Read and decode the commit object `key` (one engine object). An object
+/// over [`MAX_COMMIT_BYTES`] is not a commit. An object that is not in the
+/// store is [`CommitError::Missing`]; any other store error is
+/// [`CommitError::Unreadable`]. The object is read whole: it is at most
+/// `Tuning::max_object` bytes.
 pub fn read_commit(r: &mut impl NodeRead, key: &ObjectKey) -> Result<Commit, CommitError> {
-    let store_err = |e: chunk_store::Error| CommitError::of_store(key, e);
-    let cs = r.chunk_store();
-    let mut f = FileReader::open(cs, to_id(key)).map_err(store_err)?;
-    let len = f.len();
-    if len > MAX_COMMIT_BYTES as u64 {
-        return Err(CommitError::Bad(format!("an object of {len} bytes, over the commit limit of {MAX_COMMIT_BYTES}")));
+    let bytes = r.get_object(key).map_err(|e| CommitError::of_store(key, e))?;
+    if bytes.len() > MAX_COMMIT_BYTES {
+        return Err(CommitError::Bad(format!("an object of {} bytes, over the commit limit of {MAX_COMMIT_BYTES}", bytes.len())));
     }
-    let bytes = f.read(cs, 0, len as usize).map_err(store_err)?;
     Commit::decode(&bytes)
 }
 
@@ -255,17 +250,17 @@ mod tests {
         assert!(Commit::decode(&b).is_err(), "utf-8");
     }
 
-    /// A chunk store with `values` in it, and a reader over it.
+    /// A chunk store with `values` in it (each a plain object), and a reader over it.
     fn store_with(values: &[&[u8]]) -> (tempfile::TempDir, crate::store_io::NodeReader, Vec<ObjectKey>) {
         use std::sync::Arc;
         let dir = tempfile::tempdir().unwrap();
         let cs = Arc::new(chunk_store::ChunkStore::open(dir.path(), crate::refs::options()).unwrap());
-        let keys = values.iter().map(|v| crate::store_io::put_value(&cs, v).unwrap()).collect();
+        let keys = values.iter().map(|v| crate::store_io::to_key(cs.put(v).unwrap())).collect();
         (dir, crate::store_io::NodeReader(cs), keys)
     }
 
     /// The largest commit reads back; an object over the commit size is
-    /// refused for its size, before its bytes are read (review WR-05).
+    /// refused for its size (review WR-05).
     #[test]
     fn read_commit_refuses_an_object_over_the_commit_size() {
         let largest = Commit {
@@ -283,45 +278,23 @@ mod tests {
         assert!(matches!(&e, CommitError::Bad(m) if m.contains(&padded.len().to_string())), "{e}");
     }
 
-    /// A level-0 manifest node with one entry: `id`, of `len` bytes.
-    fn node_naming(id: chunk_store::ObjectId, len: u64) -> Vec<u8> {
-        let mut b = b"SFM1".to_vec();
-        b.push(0);
-        b.extend_from_slice(&1u32.to_le_bytes());
-        b.extend_from_slice(&id.0);
-        b.extend_from_slice(&len.to_le_bytes());
-        b
-    }
-
-    /// An object of the value that is not in the store (the top node, or the
-    /// chunk that a present node names: a value that a GC freed in part) is
-    /// `Missing`. A chunk that is there but does not match its node, and a
-    /// key with a hash tag that is not known, are `Unreadable`.
+    /// An object that is not in the store is `Missing`. A key with a hash tag
+    /// that is not known is `Unreadable`. An object that is there and is not a
+    /// commit (the root of a file value) is `Bad`.
     #[test]
     fn read_commit_tells_a_missing_object_from_damage() {
-        use crate::store_io::to_key;
-        let commit = sample(1, Some("m")).encode();
-        // The ID of a chunk (other bytes) that only another store has.
         let (_other, other, _) = store_with(&[]);
-        let absent = other.chunk_store().put(&sample(2, None).encode()).unwrap();
+        let absent = crate::store_io::to_key(other.chunk_store().put(&sample(2, None).encode()).unwrap());
         let (_dir, mut io, _) = store_with(&[]);
-        let cs = io.chunk_store();
-        let present = cs.put(&commit).unwrap();
-        let no_chunk = to_key(cs.put(&node_naming(absent, commit.len() as u64)).unwrap());
-        let wrong_len = to_key(cs.put(&node_naming(present, commit.len() as u64 + 1)).unwrap());
-        let whole = to_key(cs.put(&node_naming(present, commit.len() as u64)).unwrap());
-        assert_eq!(read_commit(&mut io, &whole).unwrap(), sample(1, Some("m")));
-
-        let e = read_commit(&mut io, &no_chunk).unwrap_err();
-        assert!(matches!(&e, CommitError::Missing { key, reason } if *key == no_chunk && reason.contains("not in the store")), "{e}");
+        let value = crate::store_io::put_value(io.chunk_store(), b"not a commit").unwrap();
+        let e = read_commit(&mut io, &absent).unwrap_err();
+        assert!(matches!(&e, CommitError::Missing { key, .. } if *key == absent), "{e}");
         assert!(e.to_string().contains("is missing"), "{e}");
-        let e = read_commit(&mut io, &to_key(absent)).unwrap_err();
-        assert!(matches!(&e, CommitError::Missing { .. }), "an absent top node: {e}");
         let e = read_commit(&mut io, &ObjectKey::example(77)).unwrap_err();
         assert!(matches!(&e, CommitError::Unreadable { .. }), "a hash tag that is not known: {e}");
-        let e = read_commit(&mut io, &wrong_len).unwrap_err();
-        assert!(matches!(&e, CommitError::Unreadable { key, .. } if *key == wrong_len), "{e}");
         assert!(e.to_string().contains("does not read"), "{e}");
+        let e = read_commit(&mut io, &value).unwrap_err();
+        assert!(matches!(&e, CommitError::Bad(_)), "{e}");
     }
 
     #[test]
