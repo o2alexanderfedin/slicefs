@@ -7,7 +7,8 @@ pub mod sim;
 pub use log_home::{MemHome, VirtualClock};
 
 use crate::error::Result;
-use crate::{ObjectId, Reader, Refs, Writer, object_id};
+use crate::{ObjectId, Reader, Refs, Writer};
+use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
 
 /// Random numbers from a seed.
 pub struct Rng(u64);
@@ -71,16 +72,21 @@ pub fn shape(rng: &mut Rng, pool: u64) -> Shape {
         .collect()
 }
 
-/// The root of a shape.
+/// The root of a shape, under the default hash (BLAKE3).
 pub fn root_of(shape: &Shape) -> ObjectId {
+    root_of_with(DEFAULT_HASHER, shape)
+}
+
+/// The root of a shape, under this hash.
+pub fn root_of_with(hasher: &dyn ObjectHasher, shape: &Shape) -> ObjectId {
     let nodes: Vec<ObjectId> = shape
         .iter()
         .map(|g| {
-            let ids: Vec<ObjectId> = g.iter().map(|n| object_id(&blob(*n))).collect();
-            object_id(&node(&ids))
+            let ids: Vec<ObjectId> = g.iter().map(|n| hasher.id(&blob(*n))).collect();
+            hasher.id(&node(&ids))
         })
         .collect();
-    object_id(&node(&nodes))
+    hasher.id(&node(&nodes))
 }
 
 /// Puts a tree. `step` runs between the puts. The root has the kind 2.

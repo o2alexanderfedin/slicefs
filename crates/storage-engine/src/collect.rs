@@ -1147,7 +1147,7 @@ impl Nodes<'_> {
             };
             let name = packs[l.pack as usize];
             let stored = read_stored(self.store, name, id, &l)?;
-            Ok(stored.and_then(|s| check(id, &l, &s)))
+            Ok(stored.and_then(|s| check(self.store.hasher, id, &l, &s)))
         };
         if let Some(d) = one(&self.packs, self.index)? {
             return Ok(d);
@@ -1176,7 +1176,7 @@ impl Nodes<'_> {
                 index.add(i, Loc { pack, ..l })?;
                 if i == *id && found.is_none() {
                     let stored = read_stored(self.store, name, id, &l)?;
-                    found = stored.and_then(|s| check(id, &l, &s));
+                    found = stored.and_then(|s| check(self.store.hasher, id, &l, &s));
                 }
             }
             packs.push(name);
@@ -1230,7 +1230,9 @@ fn read_stored(store: &Store, pack: PackName, id: &ObjectId, l: &Loc) -> Result<
     let mut buf = vec![0; l.stored as usize];
     for _ in 0..3 {
         match store.again(|| store.packs.read(pack, u64::from(l.off), &mut buf)) {
-            Ok(n) if n == buf.len() && check(id, l, &buf).is_some() => return Ok(Some(buf)),
+            Ok(n) if n == buf.len() && check(store.hasher, id, l, &buf).is_some() => {
+                return Ok(Some(buf));
+            }
             Err(e) if !matches!(e.kind, ErrorKind::Corrupt | ErrorKind::NotFound) => {
                 return Err(e.into());
             }

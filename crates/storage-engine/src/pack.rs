@@ -8,8 +8,8 @@
 //!
 //! An object is stored as it is, or as one zstd frame when that is smaller.
 
-use object_core::hash::{Blake3_256, ObjectHasher};
 use object_core::ObjectId;
+use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
 use storage::{ErrorKind, PackName, Result, SharedPacks, StoreError};
 
 pub const ID: usize = 33;
@@ -40,9 +40,10 @@ impl Loc {
     }
 }
 
-/// The id of an object.
+/// The id of an object under the default hash (BLAKE3). A store that uses
+/// another hash makes its ids with `Store::object_id`.
 pub fn object_id(data: &[u8]) -> ObjectId {
-    Blake3_256.id(data)
+    DEFAULT_HASHER.id(data)
 }
 
 pub fn corrupt(op: &'static str) -> StoreError {
@@ -74,14 +75,23 @@ pub fn compress(data: &[u8], level: i32) -> Option<Vec<u8>> {
     (z.len() + data.len() / 16 < data.len()).then_some(z)
 }
 
-/// The object of stored bytes, checked.
-pub fn check(id: &ObjectId, loc: &Loc, stored: &[u8]) -> Option<Vec<u8>> {
+/// The object of stored bytes, checked with the hash of the store. An id of
+/// another hash is never right.
+pub fn check(
+    hasher: &dyn ObjectHasher,
+    id: &ObjectId,
+    loc: &Loc,
+    stored: &[u8],
+) -> Option<Vec<u8>> {
+    if id.tag() != hasher.tag() {
+        return None;
+    }
     let data = match loc.kind {
         0 => stored.to_vec(),
         1 => zstd::bulk::decompress(stored, loc.raw as usize).ok()?,
         _ => return None,
     };
-    (data.len() == loc.raw as usize && object_id(&data) == *id).then_some(data)
+    (data.len() == loc.raw as usize && hasher.id(&data) == *id).then_some(data)
 }
 
 fn loc_at(b: &[u8], at: usize) -> (ObjectId, Loc) {
@@ -165,7 +175,10 @@ mod tests {
             raw: 5000,
             kind: 1,
         };
-        assert_eq!(check(&object_id(&same), &loc, &z), Some(same));
+        assert_eq!(
+            check(DEFAULT_HASHER, &object_id(&same), &loc, &z),
+            Some(same)
+        );
         assert_eq!(compress(b"short", 1), None);
         for (kind, stored) in [(0, &b"y"[..]), (1, b"no frame"), (2, b"x")] {
             let l = Loc {
@@ -173,7 +186,7 @@ mod tests {
                 raw: 1,
                 ..loc
             };
-            assert_eq!(check(&object_id(b"x"), &l, stored), None);
+            assert_eq!(check(DEFAULT_HASHER, &object_id(b"x"), &l, stored), None);
         }
     }
 }

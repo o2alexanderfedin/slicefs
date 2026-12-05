@@ -405,7 +405,7 @@ fn read_pack(
             left.retain(|(l, i)| {
                 let start = (u64::from(l.off) - first) as usize;
                 let stored = buf[..n].get(start..start + l.stored as usize);
-                let data = stored.and_then(|s| check(&ids[*i], l, s));
+                let data = stored.and_then(|s| check(store.hasher, &ids[*i], l, s));
                 let bad = data.is_none();
                 out[*i] = data;
                 bad
