@@ -696,3 +696,33 @@ fn the_same_zstd_level_keeps_the_writer_and_a_new_level_makes_a_new_one() {
     assert_eq!(now.len(), 1, "the old lease is given back");
     assert_ne!(now, first, "a new level is a new writer");
 }
+
+/// INT-06: no call into the front runs under a lock of rank Store or higher.
+/// The check is on in debug builds only.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "lock rank violation: store call")]
+fn a_front_call_under_a_store_lock_panics() {
+    let s = EngineStore::in_memory().unwrap();
+    let lock = chunk_store::sync::Mutex::new(chunk_store::sync::Rank::Store, ());
+    let _held = lock.lock();
+    let _ = s.put(&random(100, 1));
+}
+
+#[test]
+fn a_front_call_with_no_lock_works() {
+    let s = EngineStore::in_memory().unwrap();
+    let id = s.put(&random(100, 1)).unwrap();
+    assert_eq!(s.read(&id).unwrap(), random(100, 1));
+}
+
+/// A lock of a lower rank than Store is allowed around a front call, as the
+/// metadata and the file code do it.
+#[test]
+fn a_front_call_under_a_lower_rank_lock_works() {
+    let s = EngineStore::in_memory().unwrap();
+    let lock = chunk_store::sync::Mutex::new(chunk_store::sync::Rank::Short, ());
+    let _held = lock.lock();
+    let id = s.put(&random(100, 2)).unwrap();
+    assert!(s.contains(&id));
+}
