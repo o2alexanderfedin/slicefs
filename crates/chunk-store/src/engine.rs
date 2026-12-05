@@ -107,6 +107,8 @@ pub struct ChunkStore {
     /// Calls of `put` that the engine took, and their bytes.
     puts: AtomicU64,
     put_bytes: AtomicU64,
+    /// `put_bytes` at the last sync that was logged (`retry::LOG_SYNCS`).
+    logged_bytes: AtomicU64,
 }
 
 /// What a front has put since it was made (see [`ChunkStore::put_counts`]).
@@ -263,6 +265,7 @@ impl ChunkStore {
             owned_scratch,
             puts: AtomicU64::new(0),
             put_bytes: AtomicU64::new(0),
+            logged_bytes: AtomicU64::new(0),
         }
     }
 
@@ -375,11 +378,22 @@ impl ChunkStore {
         self.read(id).ok().map(|b| b.len() as u32)
     }
 
-    /// After Ok each earlier put is in a durable pack.
+    /// After Ok each earlier put is in a durable pack. In a mount daemon
+    /// (`retry::LOG_SYNCS`) each sync prints one `[pack]` line on stderr: the
+    /// bytes that were put since the last one and its duration (#108: match
+    /// slow writes to their cause).
     pub fn sync(&self) -> Result<()> {
         assert_none_at_least(Rank::Store);
         self.check_write()?;
-        self.with_writer(|w| w.flush())
+        let start = std::time::Instant::now();
+        let done = self.with_writer(|w| w.flush());
+        if crate::retry::LOG_SYNCS.load(Ordering::Relaxed) {
+            let now = self.put_bytes.load(Ordering::Relaxed);
+            let bytes = now.saturating_sub(self.logged_bytes.swap(now, Ordering::Relaxed));
+            let how = if done.is_ok() { "" } else { " (failed)" };
+            crate::retry::log(&format!("sync of {bytes} bytes took {} ms{how}", start.elapsed().as_millis()));
+        }
+        done
     }
 
     /// Renews the lease of the writer. Call it at a fixed time. A lost lease
