@@ -342,15 +342,15 @@ pub fn open_copy_target(store: &Path) -> std::io::Result<Content> {
 
 /// [`open`], with the boundary salt of the header that the open parsed
 /// (no second header read).
-fn open_with_salt(store: &Path) -> std::io::Result<(Content, Option<[u8; 32]>)> {
-    open_parsed(store, None)
+fn open_with_salt(store: &Path, zstd_level: Option<i32>) -> std::io::Result<(Content, Option<[u8; 32]>)> {
+    open_parsed(store, None, zstd_level)
 }
 
 fn open_inner(store: &Path, hasher: Option<&'static dyn ObjectHasher>) -> std::io::Result<Content> {
-    open_parsed(store, hasher).map(|(cs, _)| cs)
+    open_parsed(store, hasher, None).map(|(cs, _)| cs)
 }
 
-fn open_parsed(store: &Path, hasher: Option<&'static dyn ObjectHasher>) -> std::io::Result<(Content, Option<[u8; 32]>)> {
+fn open_parsed(store: &Path, hasher: Option<&'static dyn ObjectHasher>, zstd_level: Option<i32>) -> std::io::Result<(Content, Option<[u8; 32]>)> {
     let opened = header::check(store, Want::Write)?;
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = match hasher {
@@ -358,7 +358,11 @@ fn open_parsed(store: &Path, hasher: Option<&'static dyn ObjectHasher>) -> std::
         None => hasher_of(store, opened.header.as_ref())?,
     };
     remove_rehash_tmp(store)?;
-    let cs = ChunkStore::open(store, front_options(hasher, opened.header.as_ref(), false)).map_err(std::io::Error::other)?;
+    let mut opts = front_options(hasher, opened.header.as_ref(), false);
+    if let Some(level) = zstd_level {
+        opts.zstd_level = level;
+    }
+    let cs = ChunkStore::open(store, opts).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), salt))
 }
 
@@ -368,7 +372,14 @@ fn open_parsed(store: &Path, hasher: Option<&'static dyn ObjectHasher>) -> std::
 /// The trees of the store are written with the boundary salt of its header
 /// (none if the header has no salt), so every writer cuts them the same way.
 pub fn store_io(store: &Path) -> std::io::Result<metadata::store_io::StoreIo> {
-    let (cs, salt) = open_with_salt(store)?;
+    store_io_with_level(store, None)
+}
+
+/// [`store_io`] with the zstd level of new objects (`--compression`; `None`:
+/// the default of the front). The level is set when the front opens: the
+/// writer is not opened again for it. 0 is the default level of zstd.
+pub fn store_io_with_level(store: &Path, zstd_level: Option<i32>) -> std::io::Result<metadata::store_io::StoreIo> {
+    let (cs, salt) = open_with_salt(store, zstd_level)?;
     Ok(metadata::store_io::StoreIo::new(store, cs).with_tree_salt(salt))
 }
 

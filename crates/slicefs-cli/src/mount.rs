@@ -91,7 +91,7 @@ pub fn load_store_with(
     let (locks, opened) = lock_for_write(store_path)?;
     let state = scan_for_mount(store_path)?;
     check_default(store_path, &state.registry)?;
-    let io = open_node_store(store_path, hash, meta_cache_size)?;
+    let io = open_node_store(store_path, hash, meta_cache_size, None)?;
     let head = state.head.ok_or_else(|| format!("no committed state found in segments at {}", store_path.join("segments").display()))?;
     let meta = open_at_head(store_path, &io, head, state.registry, opened.header.as_ref(), wal_config)?;
     Ok((meta, io, locks))
@@ -171,9 +171,10 @@ pub(crate) fn open_node_store(
     store_path: &Path,
     hash: Option<&str>,
     meta_cache_size: usize,
+    zstd_level: Option<i32>,
 ) -> Result<Arc<Mutex<StoreIo>>, Box<dyn std::error::Error>> {
     crate::content::select_hash(store_path, hash)?;
-    let mut node_io = crate::content::store_io(store_path)?;
+    let mut node_io = crate::content::store_io_with_level(store_path, zstd_level)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     Ok(Arc::new(Mutex::new(node_io)))
 }
@@ -847,7 +848,7 @@ pub fn start(
                     target.id = crate::mount_target::make_temp_ref(store_path, &locks.store, &state, commit, crate::roots::Now::read())?;
                     state = scan_for_mount(store_path)?;
                 }
-                let io = open_node_store(store_path, hash, meta_cache_size)?;
+                let io = open_node_store(store_path, hash, meta_cache_size, Some(args.zstd_level))?;
                 if crate::mount_target::switch_head(store_path, &io, &state, &target)? {
                     state = scan_for_mount(store_path)?;
                 }

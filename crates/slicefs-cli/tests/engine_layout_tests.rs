@@ -278,6 +278,10 @@ fn pack_growth_at_level(level: i32) -> u64 {
     let text: Vec<u8> = data(5, 600_000).iter().flat_map(|b| words[usize::from(*b) % words.len()].iter().copied()).take(2_000_000).collect();
     let args = StartArgs { zstd_level: level, ..StartArgs::default() };
     let started = start(&store, &args, None).unwrap();
+    // The level is the one of the open: the front did not open its writer
+    // again to change it (the tuning of the front keeps the level it was
+    // opened with).
+    assert_eq!(started.fs.content().tuning().zstd_level, level);
     let (ino, fh) = started.fs.test_create(1, "text.txt", 0o644, 0, 0, 0).unwrap();
     for (i, piece) in text.chunks(64 << 10).enumerate() {
         started.fs.test_write(fh, (i * (64 << 10)) as u64, piece).unwrap();
