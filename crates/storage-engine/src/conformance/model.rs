@@ -19,6 +19,8 @@ use storage::{SharedPacks, Values};
 pub fn tuning() -> Tuning {
     Tuning {
         pack_bytes: 700,
+        // The objects of the tests are small. A pack holds one and its table.
+        max_object: 400,
         pack_objects: 8,
         index_in_ram: 9,
         parallel: 1,

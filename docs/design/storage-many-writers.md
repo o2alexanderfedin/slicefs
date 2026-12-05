@@ -370,9 +370,17 @@ later change of that value writes it again as a whole.
 | renew | 1 read and 1 swap for each period |
 | collect | the lists, all tables, and all nodes (not the file data) |
 
-A pack has up to 32 MiB, so 1 TB of data is about 32,000 packs. An open reads all
+A pack has up to 32 MiB (up to 64 MiB for a profile with big chunks: see below),
+so 1 TB of data is about 32,000 packs. An open reads all
 tables, 16 at a time: about 1 minute when a read takes 30 ms. The collector puts
 small packs together, so many small builds do not make the open slow for ever.
+
+Sizes follow the chunk profile: `Tuning::for_chunk_max(max_chunk)` gives an object
+of at most `max(1 MiB, max_chunk)` and a pack of `max(32 MiB, 4 x max_chunk)`, at
+most 64 MiB (the most of a backend). No object is above 16 MiB
+(`Tuning::MAX_OBJECT_LIMIT`). The first put of a writer refuses a `Tuning` that
+cannot hold its largest object (`BadInput`). With 16 MiB chunks the packs in RAM are
+the open one and 2 in flight, 64 MiB each, and a test checks that the peak stays under 512 MiB.
 
 RAM: two packs, a fixed number of index entries, 10 bits per object, and
 about 100 bytes per pack. The rest of the index is in temporary files.

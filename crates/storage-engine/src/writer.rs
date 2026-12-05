@@ -19,7 +19,7 @@ use crate::index::Index;
 use crate::pack::{self, ENTRY, Loc, TAIL};
 use crate::reader::{Places, Reader, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
-use crate::store::{Store, key_of};
+use crate::store::{Store, Tuning, key_of};
 use object_core::ObjectId;
 use object_core::hash::ObjectHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -639,6 +639,7 @@ impl Writer {
 
     /// Stores an object. It is durable after a publish or a commit.
     pub fn put(&self, data: &[u8]) -> Result<ObjectId> {
+        self.check_tuning()?;
         if data.len() > self.store.t.max_object {
             return Err(bad("the object is too long"));
         }
@@ -657,6 +658,35 @@ impl Writer {
         };
         self.store_new(id, stored, data.len() as u32, kind, true)?;
         Ok(id)
+    }
+
+    /// Refuses a `Tuning` that cannot hold its largest object, or that is
+    /// above the limits of the backend or of the engine.
+    fn check_tuning(&self) -> Result<()> {
+        let t = &self.store.t;
+        let max_pack = self.store.packs.max_pack();
+        if t.max_object > Tuning::MAX_OBJECT_LIMIT {
+            return Err(Error::BadInput(format!(
+                "max_object {} is above the limit {}",
+                t.max_object,
+                Tuning::MAX_OBJECT_LIMIT
+            )));
+        }
+        if t.pack_bytes as u64 > max_pack {
+            return Err(Error::BadInput(format!(
+                "pack_bytes {} is above the most of a pack of the backend, {max_pack}",
+                t.pack_bytes
+            )));
+        }
+        let need = t.max_object + ENTRY + TAIL;
+        if need > t.pack_bytes {
+            return Err(Error::BadInput(format!(
+                "an object of max_object {} needs {need} bytes in a pack, \
+                 but pack_bytes is {}",
+                t.max_object, t.pack_bytes
+            )));
+        }
+        Ok(())
     }
 
     /// Stores an object that has references. Each of them must be there: it

@@ -49,3 +49,10 @@ parking_lot = { version = "0.12", features = ["arc_lock"] }
 # Patched fuser (FUSE-T fixes on macOS). See vendor/fuser/PATCHES.md.
 [patch.crates-io]
 fuser = { path = "vendor/fuser" }
+
+# The hash and the compression of a 16 MiB object are slow in a debug build
+# (plan 41-31 tests).
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.zstd-sys]
+opt-level = 3
