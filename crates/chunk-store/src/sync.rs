@@ -400,6 +400,23 @@ pub mod rank {
     }
 }
 
+/// Panic when this thread holds a lock of `rank` or a higher rank (INT-06). The
+/// engine front calls it with `Rank::Store` at each entry: a call into the
+/// engine can wait for a backend, so no store lock may be held then. A no-op in
+/// a release build.
+#[cfg(all(debug_assertions, not(loom)))]
+pub fn assert_none_at_least(rank: Rank) {
+    if let Some((held, key)) = track::held().into_iter().find(|e| e.0 >= rank) {
+        panic!("lock rank violation: store call while holding {held:?}/{key}");
+    }
+}
+
+/// Panic when this thread holds a lock of `rank` or a higher rank. A no-op in
+/// this build.
+#[cfg(any(not(debug_assertions), loom))]
+#[inline(always)]
+pub fn assert_none_at_least(_rank: Rank) {}
+
 // ── Timing ───────────────────────────────────────────────────────────────────
 
 /// Wait and hold of one acquisition; records into `lock_stats` when dropped.

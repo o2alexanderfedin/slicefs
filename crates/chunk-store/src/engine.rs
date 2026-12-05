@@ -34,6 +34,7 @@
 //! - The lease of a writer must be renewed: call [`EngineStore::renew`] at a
 //!   fixed time (`Tuning::renew`).
 
+use crate::sync::{assert_none_at_least, Rank};
 use crate::{hasher_by_tag, ChunkProfile, Error, ObjectHasher, ObjectId, Result, DEFAULT_HASHER, ID_LEN};
 use object_core::extsort;
 use std::io;
@@ -249,6 +250,7 @@ impl EngineStore {
 
     /// Stores an object. It is durable after [`EngineStore::sync`].
     pub fn put(&self, data: &[u8]) -> Result<ObjectId> {
+        assert_none_at_least(Rank::Store);
         self.check_write()?;
         if data.len() > self.store.t.max_object {
             return Err(Error::TooLarge(data.len()));
@@ -259,6 +261,7 @@ impl EngineStore {
     /// The bytes of `id`. Errors: `Missing`, `Corrupt` (a changed byte),
     /// `UnknownHash` (a tag of another hash), `Io` (the backend fails).
     pub fn read(&self, id: &ObjectId) -> Result<Vec<u8>> {
+        assert_none_at_least(Rank::Store);
         hasher_by_tag(id.tag()).ok_or(Error::UnknownHash(*id))?;
         match &self.engine {
             Engine::Write(_) => self.with_writer(|w| w.get(id)),
@@ -268,6 +271,7 @@ impl EngineStore {
 
     /// The bytes of `id`, or `None` when there is an error of any kind.
     pub fn get(&self, id: &ObjectId) -> Option<Vec<u8>> {
+        assert_none_at_least(Rank::Store);
         self.read(id).ok()
     }
 
@@ -275,6 +279,7 @@ impl EngineStore {
     /// looks at its own objects and at the tables of the packs: no read of the
     /// backend. A reader reads the object.
     pub fn try_contains(&self, id: &ObjectId) -> Result<bool> {
+        assert_none_at_least(Rank::Store);
         match &self.engine {
             Engine::Write(_) => self.with_writer(|w| w.contains(id)),
             Engine::Read(r) => match r.get(id) {
@@ -287,6 +292,7 @@ impl EngineStore {
 
     /// True when the store has `id`, and false also on an error.
     pub fn contains(&self, id: &ObjectId) -> bool {
+        assert_none_at_least(Rank::Store);
         matches!(self.try_contains(id), Ok(true))
     }
 
@@ -294,11 +300,13 @@ impl EngineStore {
     /// error. This is the length of the object, not of its stored (compressed)
     /// form: the engine does not tell that.
     pub fn stored_len(&self, id: &ObjectId) -> Option<u32> {
+        assert_none_at_least(Rank::Store);
         self.read(id).ok().map(|b| b.len() as u32)
     }
 
     /// After Ok each earlier put is in a durable pack.
     pub fn sync(&self) -> Result<()> {
+        assert_none_at_least(Rank::Store);
         self.check_write()?;
         self.with_writer(|w| w.flush())
     }
@@ -306,6 +314,7 @@ impl EngineStore {
     /// Renews the lease of the writer. Call it at a fixed time. A lost lease
     /// is an error, and stops all later writes.
     pub fn renew(&self) -> Result<()> {
+        assert_none_at_least(Rank::Store);
         self.check_write()?;
         self.with_writer(|w| w.renew())
     }
@@ -314,6 +323,7 @@ impl EngineStore {
     /// Ok. After this the front gives an error for each call that needs the
     /// writer.
     pub fn close(&self) -> Result<()> {
+        assert_none_at_least(Rank::Store);
         let Engine::Write(slot) = &self.engine else {
             return Ok(());
         };
@@ -363,6 +373,7 @@ impl EngineStore {
     /// old one back. The same level as now does nothing. A level that zstd does
     /// not know, or an error, keeps the old writer.
     pub fn set_zstd_level(&self, level: i32) {
+        assert_none_at_least(Rank::Store);
         let Engine::Write(slot) = &self.engine else {
             return;
         };
@@ -396,6 +407,7 @@ impl EngineStore {
     /// An empty external sorter of `N`-byte records. Its files are in
     /// `gc` in the scratch directory, and go when it is dropped.
     pub fn gc_sorter<const N: usize>(&self, name: &'static str) -> Result<extsort::Sorter<N>> {
+        assert_none_at_least(Rank::Store);
         let tmp = Arc::new(extsort::TmpDir::new(&self.store.scratch.join("gc"))?);
         let cfg = extsort::SortCfg { chunk_records: extsort::SORT_CHUNK_BYTES / ID_LEN, fan_in: extsort::MERGE_FAN_IN };
         Ok(extsort::Sorter::new(tmp, name, cfg))
