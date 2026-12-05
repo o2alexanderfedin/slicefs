@@ -335,6 +335,18 @@ pub fn open_with_hasher(store: &Path, hasher: &'static dyn ObjectHasher) -> std:
     open_inner(store, Some(hasher))
 }
 
+/// Open the new store of a rehash copy to write (`slicefs rehash SRC DST`).
+/// The header is the one of [`header::check_copy_target`], which does not
+/// refuse a copy that is not done. New objects use the write hash and the
+/// chunk profile of that header. The temp files of a crashed copy are removed.
+pub fn open_copy_target(store: &Path) -> std::io::Result<Content> {
+    let header = header::check_copy_target(store)?;
+    let hasher = hasher_of(store, Some(&header))?;
+    remove_rehash_tmp(store)?;
+    let opts = Options { hasher, profile: profile_of(Some(&header)), gc_tmp_dir: Some(store.join(GC_TMP_DIR)), idx_tmp_dir: Some(store.join(IDX_TMP_DIR)), gc_free_space: Some(fs_space), ..Options::default() };
+    ChunkStore::open_with(storage(store), opts).map(Arc::new).map_err(std::io::Error::other)
+}
+
 /// [`open`], with the boundary salt of the header that the open parsed
 /// (no second header read).
 fn open_with_salt(store: &Path) -> std::io::Result<(Content, Option<[u8; 32]>)> {

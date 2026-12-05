@@ -59,6 +59,10 @@ pub const REFS_FLAG: &str = "refs";
 /// The release word of the `refs` flag: the first release that writes it.
 /// Tests use this constant, never its text.
 pub const REFS_RELEASE: &str = "v2.5";
+/// The marker file of a finished rehash copy (`slicefs rehash SRC DST`), in
+/// the root of the new store. It is written last, so a copy that has a
+/// `rehash-of` line and no such file is not done and does not open.
+pub const REHASH_DONE_FILE: &str = "REHASH-DONE";
 /// The feature flags that this build knows (Phase 22: `chunk-profile`;
 /// Phase 23: `hash-sha256`; Phase 25: `boundary-salt`; Phase 31: `refs`). Add
 /// a name here with the rule of docs/design/store-format.md.
@@ -107,6 +111,13 @@ pub fn marker_with_salt(hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: 
         s.push_str(&format!("ro_compat {BOUNDARY_SALT_FLAG} {BOUNDARY_SALT_RELEASE}\n"));
     }
     s
+}
+
+/// The header of the new store of `slicefs rehash`: [`marker_with_salt`] and
+/// the line `rehash-of <node>`. `node` is the node ID of the old store: the
+/// commit objects of the copy carry it, so the copy keeps it as its own.
+pub fn marker_copy(hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, node: [u8; 16]) -> String {
+    format!("{}rehash-of {}\n", marker_with_salt(hasher, profile, salt, node), node_hex(&node))
 }
 
 /// The 64 lowercase hex digits of a boundary salt.
@@ -231,6 +242,10 @@ pub enum Line {
     BoundarySalt([u8; 32]),
     /// `<class> <name> <release>`.
     Flag(Flag),
+    /// `rehash-of <32 lowercase hex>`: this store is a copy that `slicefs
+    /// rehash` writes from the store with that node ID. The store opens only
+    /// when the copy is done (the file [`REHASH_DONE_FILE`] is there).
+    RehashOf([u8; 16]),
     /// A line of a kind that this build does not know, as it is.
     Other(String),
 }
@@ -249,6 +264,15 @@ impl Header {
     pub fn node(&self) -> Option<[u8; 16]> {
         self.lines.iter().find_map(|l| match l {
             Line::Node(n) => Some(*n),
+            _ => None,
+        })
+    }
+
+    /// The node ID of the store that this store is a rehash copy of (`None`:
+    /// no `rehash-of` line, the store is no copy).
+    pub fn rehash_of(&self) -> Option<[u8; 16]> {
+        self.lines.iter().find_map(|l| match l {
+            Line::RehashOf(n) => Some(*n),
             _ => None,
         })
     }
@@ -296,6 +320,7 @@ impl Header {
                 Line::Chunks(p) => s.push_str(&format!("chunks {} {} {}\n", p.min(), p.avg(), p.max())),
                 Line::BoundarySalt(salt) => s.push_str(&format!("boundary-salt {}\n", salt_hex(salt))),
                 Line::Flag(f) => s.push_str(&format!("{} {} {}\n", f.class.word(), f.name, f.release)),
+                Line::RehashOf(n) => s.push_str(&format!("rehash-of {}\n", node_hex(n))),
                 Line::Other(text) => s.push_str(&format!("{text}\n")),
             }
         }
@@ -425,6 +450,12 @@ pub fn msg_salt_differs(store: &Path, has_salt: bool, want: &str) -> String {
     format!("{store} has {have}; --boundary-salt {want} is another salt. The boundary salt of a store is fixed when the store is made.")
 }
 
+/// The refusal of a rehash copy that is not done: every open of the new store
+/// is refused until the same command ends the copy.
+pub fn msg_copy_not_done(store: &Path) -> String {
+    format!("the copy of rehash into {} is not done: run the same slicefs rehash command again", store.display())
+}
+
 fn msg_bad_line(store: &Path, k: usize, reason: &str, line: &str) -> String {
     let store = store.display();
     format!("{store}/FORMAT line {k}: {reason}: {line:?}")
@@ -520,6 +551,13 @@ pub fn parse(store: &Path, text: &str) -> std::io::Result<Header> {
                 }
                 let node = if words.len() == 2 { parse_node_hex(words[1]) } else { None };
                 Line::Node(node.ok_or_else(|| bad("bad node line"))?)
+            }
+            ("rehash-of", _) => {
+                if lines.iter().any(|l| matches!(l, Line::RehashOf(_))) {
+                    return Err(bad("two rehash-of lines"));
+                }
+                let node = if words.len() == 2 { parse_node_hex(words[1]) } else { None };
+                Line::RehashOf(node.ok_or_else(|| bad("bad rehash-of line"))?)
             }
             ("chunks", _) => {
                 if lines.iter().any(|l| matches!(l, Line::Chunks(_))) {
@@ -653,6 +691,17 @@ fn first_line_number(first: &[u8]) -> Option<u32> {
 /// access, and refuses `Want::Write`. Else, when no flag is unknown, a line
 /// of an unknown kind is an error. Else read and write.
 pub fn decide(store: &Path, header: &Header, want: Want) -> std::io::Result<Access> {
+    // A rehash copy that is not done never opens: its head may name objects
+    // that are not written yet.
+    if header.rehash_of().is_some() && !store.join(REHASH_DONE_FILE).exists() {
+        return Err(refuse(msg_copy_not_done(store)));
+    }
+    decide_flags(store, header, want)
+}
+
+/// The part of [`decide`] that reads the flags (and not the done rule of a
+/// rehash copy): `slicefs rehash` opens the copy that it writes with it.
+fn decide_flags(store: &Path, header: &Header, want: Want) -> std::io::Result<Access> {
     let unknown: Vec<&Flag> = header.flags().filter(|f| !KNOWN_FLAGS.contains(&f.name.as_str())).collect();
     let incompat: Vec<String> = unknown
         .iter()
@@ -712,6 +761,20 @@ pub fn check_with(store: &Path, want: Want, hasher: &dyn ObjectHasher, profile: 
     let header = parse(store, &text)?;
     let access = decide(store, &header, want)?;
     Ok(Opened { header: Some(header), access })
+}
+
+/// The header of the new store of a rehash copy, for the command that writes
+/// the copy. The flags are decided as for a write ([`Want::Write`]); the
+/// done rule of [`decide`] is not applied, because the copy is not done yet.
+/// A store with no `rehash-of` line is an error.
+pub fn check_copy_target(store: &Path) -> std::io::Result<Header> {
+    let text = read(store)?.ok_or_else(|| refuse(msg_no_header(store)))?;
+    let header = parse(store, &text)?;
+    if header.rehash_of().is_none() {
+        return Err(refuse(format!("{} is not a copy that slicefs rehash writes (its FORMAT has no rehash-of line)", store.display())));
+    }
+    decide_flags(store, &header, Want::Write)?;
+    Ok(header)
 }
 
 /// True when `packs/` or `segments/` of `store` has an entry (a missing or
@@ -851,12 +914,17 @@ pub fn create(store: &Path) -> std::io::Result<()> {
 /// [`create`] with the header [`marker_with_salt`]`(hasher, profile, salt, node)`.
 fn create_with(store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>) -> std::io::Result<()> {
     std::fs::create_dir_all(store)?;
+    let node = crate::content::random_bytes::<16>()?;
+    install_new(store, &marker_with_salt(hasher, profile, salt, node))
+}
+
+/// Install `text` as the new FORMAT of `store` (see [`create`]).
+fn install_new(store: &Path, text: &str) -> std::io::Result<()> {
     let format = store.join(FORMAT_FILE);
     if format.exists() {
         return Err(already_exists(store));
     }
-    let node = crate::content::random_bytes::<16>()?;
-    let tmp = write_tmp(store, &marker_with_salt(hasher, profile, salt, node))?;
+    let tmp = write_tmp(store, text)?;
     let linked = match std::fs::hard_link(&tmp, &format) {
         // A file system with no hard links: the rename of before (it can
         // replace a header that a parallel create wrote at the same time).
@@ -869,6 +937,30 @@ fn create_with(store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, s
         Err(e) => Err(e),
         Ok(()) => std::fs::File::open(store)?.sync_all(),
     }
+}
+
+/// Make the header of the new store of `slicefs rehash` ([`marker_copy`])
+/// durably, before `packs/` or `segments/` exist. Refuses (`AlreadyExists`)
+/// when FORMAT exists, as [`create`] does.
+pub fn create_copy(store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, node: [u8; 16]) -> std::io::Result<()> {
+    std::fs::create_dir_all(store)?;
+    install_new(store, &marker_copy(hasher, profile, salt, node))
+}
+
+/// Write the file [`REHASH_DONE_FILE`] of `store` durably: a synced temp file
+/// renamed into place, then a sync of the directory. The last step of a copy.
+pub fn write_done(store: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = store.join(format!("{REHASH_DONE_FILE}.tmp.{}", std::process::id()));
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(b"done\n")?;
+        f.sync_all()
+    });
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, store.join(REHASH_DONE_FILE))) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::File::open(store)?.sync_all()
 }
 
 fn already_exists(store: &Path) -> std::io::Error {
@@ -1259,6 +1351,62 @@ mod tests {
         assert_eq!(marker(DEFAULT_HASHER, NODE), format!("{FORMAT}{HASH}"));
         let h = parse(Path::new(STORE), &marker(sha, NODE)).unwrap();
         assert_eq!(h.flags().cloned().collect::<Vec<_>>(), [Flag { class: Class::Incompat, name: REFS_FLAG.to_string(), release: REFS_RELEASE.to_string() }, hash_flag(sha).unwrap()]);
+    }
+
+    /// T-41-58: the `rehash-of` line names the node of the source store; the
+    /// header of a rehash copy round-trips, and every open decision refuses
+    /// it until the file `REHASH-DONE` is there. A copy is never refused
+    /// because of the line itself.
+    #[test]
+    fn a_rehash_copy_is_refused_until_it_is_done() {
+        let d = tempfile::tempdir().unwrap();
+        let sha = &chunk_store::hash::Sha256;
+        let text = marker_copy(sha, ChunkProfile::DEFAULT, None, NODE);
+        assert!(text.ends_with(&format!("rehash-of {NODE_HEX}\n")), "{text}");
+        let h = parse(d.path(), &text).unwrap();
+        assert_eq!((h.rehash_of(), h.node(), h.hash()), (Some(NODE), Some(NODE), Some("sha256")));
+        assert_eq!(h.to_text(), text, "the line is kept in its place");
+        for want in ALL {
+            let e = decide(d.path(), &h, want).unwrap_err().to_string();
+            assert!(e.contains("is not done: run the same slicefs rehash command again"), "{want:?}: {e}");
+        }
+        // The command that writes the copy decides the flags only.
+        std::fs::write(d.path().join(FORMAT_FILE), &text).unwrap();
+        assert_eq!(check_copy_target(d.path()).unwrap(), h);
+        write_done(d.path()).unwrap();
+        for want in ALL {
+            assert_eq!(decide(d.path(), &h, want).unwrap(), Access::ReadWrite, "{want:?}");
+        }
+        assert!(!d.path().join(format!("{REHASH_DONE_FILE}.tmp.{}", std::process::id())).exists(), "no temp file is left");
+    }
+
+    /// A store that is no copy has no `rehash-of` line and is no target of a
+    /// copy; a bad or a second `rehash-of` line is M9; a copy with an unknown
+    /// incompat flag is refused by the command that writes it.
+    #[test]
+    fn the_rehash_of_line_is_checked() {
+        let store = Path::new(STORE);
+        let plain = format!("{FORMAT}{HASH}");
+        assert_eq!(parse(store, &plain).unwrap().rehash_of(), None);
+        for (line, why) in [
+            ("rehash-of\n", "line 5: bad rehash-of line"),
+            ("rehash-of 00\n", "line 5: bad rehash-of line"),
+            ("rehash-of 000102030405060708090A0B0C0D0E0F\n", "line 5: bad rehash-of line"),
+            ("rehash-of 000102030405060708090a0b0c0d0e0f x\n", "line 5: bad rehash-of line"),
+        ] {
+            let e = parse(store, &format!("{FORMAT}{HASH}{line}")).unwrap_err().to_string();
+            assert!(e.contains(why), "{line:?}: {e}");
+        }
+        let two = format!("{FORMAT}{HASH}rehash-of {NODE_HEX}\nrehash-of {NODE_HEX}\n");
+        assert!(parse(store, &two).unwrap_err().to_string().contains("line 6: two rehash-of lines"));
+
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(FORMAT_FILE), &plain).unwrap();
+        let e = check_copy_target(d.path()).unwrap_err().to_string();
+        assert!(e.contains("is not a copy that slicefs rehash writes"), "{e}");
+        let unknown = format!("{FORMAT}{HASH}{INCOMPAT}rehash-of {NODE_HEX}\n");
+        std::fs::write(d.path().join(FORMAT_FILE), unknown).unwrap();
+        assert!(check_copy_target(d.path()).unwrap_err().to_string().contains("test-new-feature"));
     }
 
     /// [Chunks line]: a `chunks` line has three sizes in decimal digits
