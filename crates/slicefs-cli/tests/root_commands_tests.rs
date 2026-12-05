@@ -1295,3 +1295,29 @@ fn log_errors_print_nothing_on_stdout() {
         assert!(out.stdout.is_empty(), "json={json}");
     }
 }
+
+/// A command that changes a ref opens the branch of the store when no mount
+/// holds it, and commits one head record through the journal of the branch
+/// (`BranchLog`). When a mount holds the branch, a second writer is refused
+/// (`BranchBusy`), and the command goes to the mount through `ctl/`.
+#[test]
+fn an_offline_root_commit_uses_the_branch_journal() {
+    let (_dir, store, _main) = seeded();
+    let commits = |store: &Path| segment_listing(store)[0].1;
+    let first = commits(&store);
+    let out = create(&store, &["--name", "off"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(commits(&store), first + 1, "the free branch was committed once");
+    assert!(common::scan_store(&store).registry.iter().any(|e| e.props.get("name").map(String::as_str) == Some("off")));
+
+    let started = slicefs_cli::mount::start(&store, &slicefs_cli::mount::StartArgs::default(), None).expect("the mount starts");
+    let busy = content::store_io_on_branch(&store, &common::branch(), None, None).err().expect("a second writer of the branch is refused");
+    assert!(busy.to_string().to_lowercase().contains("branch"), "{busy}");
+    let out = create(&store, &["--name", "on"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        started.fs.meta().registry().iter().any(|e| e.props.get("name").map(String::as_str) == Some("on")),
+        "the mounted branch took the ref through ctl/"
+    );
+    started.stop();
+}
