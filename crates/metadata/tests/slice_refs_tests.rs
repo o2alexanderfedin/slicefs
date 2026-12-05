@@ -165,10 +165,10 @@ fn tree_on(front: Arc<ChunkStore>) -> Tree {
                 let key = to_key(w.finish(&front).unwrap());
                 store.set_manifest_digest(ino, key).unwrap();
                 store.increment_refcount(&key);
-                if n % 10 == 0 {
+                if n.is_multiple_of(10) {
                     store.set_xattr(ino, "user.small", b"inline").unwrap();
                 }
-                if n % 50 == 0 {
+                if n.is_multiple_of(50) {
                     let value = rng.bytes(3_000);
                     store.set_xattr(ino, "user.big", &value).unwrap();
                     spilled.push((ino, value));
