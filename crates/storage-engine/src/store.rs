@@ -4,6 +4,7 @@ use crate::error::{Error, Result, bad, corrupt};
 use crate::pack::{self, Loc};
 use crate::record::{Branch, Commit, Gc, TOMBSTONE, Tag, moved_from_bytes};
 use object_core::ObjectId;
+use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -110,6 +111,10 @@ pub struct Store {
     /// Gives random numbers that nobody ever got before.
     pub ids: Arc<dyn Fn() -> storage::Result<u128> + Send + Sync>,
     pub t: Tuning,
+    /// The one hash of this store: the ids of its objects are made with it,
+    /// and each object that is read is checked with it. The first byte of an
+    /// id names it. Set it before the first writer or reader opens.
+    pub hasher: &'static dyn ObjectHasher,
 }
 
 /// Takes a pack and its table.
@@ -128,7 +133,13 @@ impl Store {
             clock: Arc::new(SystemClock::default()),
             ids: Arc::new(|| Ok(WriterId::random()?.0)),
             t: Tuning::default(),
+            hasher: DEFAULT_HASHER,
         }
+    }
+
+    /// The id of an object in this store.
+    pub fn object_id(&self, data: &[u8]) -> ObjectId {
+        self.hasher.id(data)
     }
 
     /// Makes a call again while that does no harm.

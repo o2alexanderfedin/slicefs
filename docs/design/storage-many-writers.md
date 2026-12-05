@@ -68,6 +68,10 @@ a branch is only a pointer to a hash. So:
 | `branch/<branch>` | the head, and the lease of the writer of this branch | its writer; a new writer or the collector can end the lease part |
 | `gc/state` | collector, round, condemned and doomed packs | the collector |
 
+A store has one hash, SHA-256 or BLAKE3. The first byte of an object id names
+it. A reader checks each object with the hash of the store; an id of another
+hash is damage.
+
 Each pack has one writer and one number, so writers share no counter. Two
 branches share no value, so their writers never wait for each other. The write
 log of a machine is not in the store.
