@@ -723,6 +723,8 @@ dependencies = [
  "loom",
  "object-core",
  "parking_lot",
+ "storage",
+ "storage-engine",
  "tempfile",
  "thiserror",
  "tracing",

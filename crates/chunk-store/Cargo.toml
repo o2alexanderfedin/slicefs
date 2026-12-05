@@ -8,6 +8,8 @@ description = "Content-addressed chunk store: FastCDC + BLAKE3 objects in append
 [dependencies]
 blake3.workspace = true
 object-core = { path = "../object-core" }
+storage = { path = "../storage" }
+storage-engine = { path = "../storage-engine" }
 zstd.workspace = true
 crc32c = "0.6"
 thiserror.workspace = true
