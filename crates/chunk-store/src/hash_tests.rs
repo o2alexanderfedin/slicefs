@@ -24,7 +24,7 @@ fn every_known_hasher_round_trips() {
 }
 
 /// A new front on the same store reads what the first front wrote, and every
-/// object it writes has the tag of the one hash of the store. (The old store
+/// object it writes has the tag of the one hash of the store. (An older store
 /// could change its write hash and read objects of both; the engine verifies
 /// every object with the hash of the store, so a store has one hash.)
 #[test]

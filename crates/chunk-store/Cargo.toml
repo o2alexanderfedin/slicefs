@@ -3,17 +3,14 @@ name = "chunk-store"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Content-addressed chunk store: FastCDC + BLAKE3 objects in append-only pack files"
+description = "Content-addressed chunk store: a front over the storage engine, with FastCDC chunking and per-store hashes"
 
 [dependencies]
-blake3.workspace = true
 object-core = { path = "../object-core" }
 storage = { path = "../storage" }
 storage-engine = { path = "../storage-engine" }
 zstd.workspace = true
-crc32c = "0.6"
 thiserror.workspace = true
-libc.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
 # Lock timing recorder, only with the `lock-stats` feature (see `lock_stats`).
@@ -38,6 +35,7 @@ lock-stats = ["dep:hdrhistogram"]
 deadlock-detect = ["parking_lot/deadlock_detection"]
 
 [dev-dependencies]
+blake3.workspace = true
 # The tests of the store use the test-only hasher of object-core.
 object-core = { path = "../object-core", features = ["test-hasher"] }
 tempfile.workspace = true

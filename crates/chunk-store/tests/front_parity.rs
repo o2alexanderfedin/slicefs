@@ -1,9 +1,9 @@
-//! The engine front (`ChunkStore`) against the old `LegacyStore`: the same
-//! test bodies run on both, and the front has tests of its own for what the
-//! old store does not have (the error map, the lost lease, the read-only front).
+//! The engine front (`ChunkStore`): the same test bodies run for each case of
+//! hash and chunk profile, and the front has tests of its own (the error map,
+//! the lost lease, the read-only front).
 
 use chunk_store::hash::Sha256;
-use chunk_store::{Blake3_256, ChunkStore, Error, LegacyOptions, LegacyStore, ObjectHasher, ObjectId, Options};
+use chunk_store::{Blake3_256, ChunkStore, Error, ObjectHasher, ObjectId, Options};
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -86,22 +86,21 @@ fn engine_store_round_trip_on_sha256() {
     s.close().unwrap();
 }
 
-/// Each test body below runs on the old store and on the front, for each case
-/// of hash and chunk profile. `$open` opens the store of a directory; `$hash`
-/// is the hasher of the store; `$limit` is the most bytes of an object that
-/// the store takes (the engine: the max object of its tuning, which follows
-/// the profile), or `None` when it has no limit near 1 MiB.
+/// Each test body below runs on the front for each case of hash and chunk
+/// profile. `$open` opens the store of a directory; `$hash` is the hasher of
+/// the store; `$limit` is the most bytes of an object that the store takes
+/// (the max object of its tuning, which follows the profile).
 macro_rules! parity {
-    ($m:ident, $ty:ty, $hash:expr, $open:expr, $limit:expr) => {
+    ($m:ident, $hash:expr, $open:expr, $limit:expr) => {
         mod $m {
             use super::*;
 
-            fn open(dir: &Path) -> $ty {
+            fn open(dir: &Path) -> ChunkStore {
                 ($open)(dir)
             }
 
             #[test]
-            fn same_bytes_give_the_same_id_on_both_stores() {
+            fn same_bytes_give_the_same_id() {
                 let dir = TempDir::new().unwrap();
                 let s = open(dir.path());
                 for i in 0..100u64 {
@@ -131,7 +130,7 @@ macro_rules! parity {
                 let (ids, zeros) = s.zero_chunk();
                 assert_eq!(zeros.len(), s.profile().max() as usize);
                 assert!(zeros.iter().all(|b| *b == 0));
-                // The old store gives the id of each known hash; the front, one.
+                // The front has the id of its one hash.
                 let zid = $hash.id(zeros);
                 assert!(ids.contains(&zid));
                 assert_eq!(s.hasher().name(), $hash.name());
@@ -170,24 +169,15 @@ macro_rules! parity {
             }
 
             #[test]
-            fn an_object_larger_than_the_limit_is_refused_the_same_way() {
+            fn an_object_larger_than_the_limit_is_refused() {
                 let dir = TempDir::new().unwrap();
                 let s = open(dir.path());
-                match $limit {
-                    Some(limit) => {
-                        let big = vec![1u8; limit + 1];
-                        assert!(matches!(s.put(&big), Err(Error::TooLarge(n)) if n == limit + 1));
-                        // The refused object is not stored, and one of the limit is.
-                        assert!(!s.contains(&$hash.id(&big)));
-                        assert!(s.put(&random_fast(limit, 2)).is_ok());
-                    }
-                    // The engine is stricter: the old store has no limit near 1 MiB.
-                    None => {
-                        let big = random_fast(MIB + 1, 2);
-                        let id = s.put(&big).unwrap();
-                        assert_eq!(s.read(&id).unwrap(), big);
-                    }
-                }
+                let limit: usize = $limit;
+                let big = vec![1u8; limit + 1];
+                assert!(matches!(s.put(&big), Err(Error::TooLarge(n)) if n == limit + 1));
+                // The refused object is not stored, and one of the limit is.
+                assert!(!s.contains(&$hash.id(&big)));
+                assert!(s.put(&random_fast(limit, 2)).is_ok());
             }
 
             #[test]
@@ -213,11 +203,6 @@ macro_rules! parity {
     };
 }
 
-/// The old store of a hash and a profile.
-fn old_store(d: &Path, hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> LegacyStore {
-    LegacyStore::open(d, LegacyOptions { hasher, profile, ..LegacyOptions::default() }).unwrap()
-}
-
 /// The front of a hash and a profile.
 fn front(d: &Path, hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> ChunkStore {
     ChunkStore::open(d, Options { hasher, profile, ..Options::default() }).unwrap()
@@ -228,44 +213,36 @@ fn front_limit(profile: ChunkProfile) -> usize {
     Tuning::for_chunk_max(profile.max()).max_object
 }
 
-parity!(old, LegacyStore, Blake3_256, |d: &Path| old_store(d, &Blake3_256, ChunkProfile::DEFAULT), None::<usize>);
-parity!(old_sha256, LegacyStore, Sha256, |d: &Path| old_store(d, &Sha256, ChunkProfile::DEFAULT), None::<usize>);
 parity!(
     engine,
-    ChunkStore,
     Blake3_256,
     |d: &Path| front(d, &Blake3_256, ChunkProfile::DEFAULT),
-    Some(front_limit(ChunkProfile::DEFAULT))
+    front_limit(ChunkProfile::DEFAULT)
 );
 parity!(
     engine_sha256,
-    ChunkStore,
     Sha256,
     |d: &Path| front(d, &Sha256, ChunkProfile::DEFAULT),
-    Some(front_limit(ChunkProfile::DEFAULT))
+    front_limit(ChunkProfile::DEFAULT)
 );
 parity!(
     engine_16mib_chunks,
-    ChunkStore,
     Blake3_256,
     |d: &Path| front(d, &Blake3_256, big_profile()),
-    Some(front_limit(big_profile()))
+    front_limit(big_profile())
 );
 
 #[test]
-fn both_stores_give_the_same_ids_for_the_same_bytes() {
+fn the_front_gives_the_id_of_its_hasher_for_each_hash_and_profile() {
     let cases: [(&'static dyn ObjectHasher, ChunkProfile); 3] =
         [(&Blake3_256, ChunkProfile::DEFAULT), (&Sha256, ChunkProfile::DEFAULT), (&Blake3_256, big_profile())];
     for (hasher, profile) in cases {
-        let a = TempDir::new().unwrap();
         let b = TempDir::new().unwrap();
-        let old = old_store(a.path(), hasher, profile);
         let new = front(b.path(), hasher, profile);
         for i in 0..100u64 {
             let data = random((i as usize * 53) % 9000, 900 + i);
             let id = new.put(&data).unwrap();
-            assert_eq!(old.put(&data).unwrap(), id, "{} {profile}: object {i}", hasher.name());
-            assert_eq!(id, hasher.id(&data));
+            assert_eq!(id, hasher.id(&data), "{} {profile}: object {i}", hasher.name());
         }
     }
 }
@@ -379,7 +356,7 @@ fn a_front_of_one_hash_refuses_the_ids_of_another_in_its_reads() {
 }
 
 /// A put and a read on a thread add to the progress count of that thread
-/// (`with_progress`), as the old store did; a thread that waits for the call
+/// (`with_progress`); a thread that waits for the call
 /// tells a slow call from a stuck one by it.
 #[test]
 fn the_front_adds_to_the_progress_count() {

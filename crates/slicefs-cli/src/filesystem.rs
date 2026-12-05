@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chunk_store::lock_stats::Site;
-use chunk_store::pack_io::SyncWait;
+use chunk_store::sync::SyncWait;
 use chunk_store::sync::{self, raw, Rank};
 use crate::util::ts;
 

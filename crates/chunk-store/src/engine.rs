@@ -7,8 +7,7 @@
 //! lease. Nothing here caches an object: a read gives the bytes that were
 //! asked for, and no more.
 //!
-//! This is the store of every call site of SliceFS. The old store is
-//! [`crate::LegacyStore`], and only its own tests use it until it is deleted.
+//! This is the store of every call site of SliceFS.
 //!
 //! # Hash and chunk profile
 //!
@@ -24,11 +23,11 @@
 //! `Corrupt`: `metadata` turns each other kind into "damaged". A lost lease
 //! sets the `failed` flag, and each later write is an `Io` error.
 //!
-//! # Differences from the old store
+//! # Limits of the front
 //!
 //! - An object is at most `Tuning::max_object` bytes (1 MiB, or the max chunk
 //!   of the profile when that is more; at most 16 MiB): a longer one is
-//!   `TooLarge`. The old store refuses only objects near 4 GiB.
+//!   `TooLarge`.
 //! - The zstd level 0 is the default level of zstd (3), not "no compression".
 //! - [`ChunkStore::stored_len`] is the length of the object, not of its stored
 //!   form: the engine does not tell the stored length.
@@ -107,7 +106,7 @@ pub struct ChunkStore {
     /// Calls of `put` that the engine took, and their bytes.
     puts: AtomicU64,
     put_bytes: AtomicU64,
-    /// `put_bytes` at the last sync that was logged (`retry::LOG_SYNCS`).
+    /// `put_bytes` at the last sync that was logged (`LOG_SYNCS`).
     logged_bytes: AtomicU64,
 }
 
@@ -379,7 +378,7 @@ impl ChunkStore {
     }
 
     /// After Ok each earlier put is in a durable pack. In a mount daemon
-    /// (`retry::LOG_SYNCS`) each sync prints one `[pack]` line on stderr: the
+    /// (`LOG_SYNCS`) each sync prints one `[pack]` line on stderr: the
     /// bytes that were put since the last one and its duration (#108: match
     /// slow writes to their cause).
     pub fn sync(&self) -> Result<()> {
@@ -387,11 +386,11 @@ impl ChunkStore {
         self.check_write()?;
         let start = std::time::Instant::now();
         let done = self.with_writer(|w| w.flush());
-        if crate::retry::LOG_SYNCS.load(Ordering::Relaxed) {
+        if crate::LOG_SYNCS.load(Ordering::Relaxed) {
             let now = self.put_bytes.load(Ordering::Relaxed);
             let bytes = now.saturating_sub(self.logged_bytes.swap(now, Ordering::Relaxed));
             let how = if done.is_ok() { "" } else { " (failed)" };
-            crate::retry::log(&format!("sync of {bytes} bytes took {} ms{how}", start.elapsed().as_millis()));
+            crate::log(&format!("sync of {bytes} bytes took {} ms{how}", start.elapsed().as_millis()));
         }
         done
     }

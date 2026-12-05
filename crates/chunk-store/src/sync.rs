@@ -684,6 +684,55 @@ impl Condvar {
     }
 }
 
+// ── SyncWait ─────────────────────────────────────────────────────────────────
+
+/// The end of a background sync: one thread calls [`SyncWait::done`], others
+/// wait for it. Used by the write-ahead log, the segment writer and the write
+/// log of the file system.
+#[derive(Clone)]
+pub struct SyncWait(std::sync::Arc<(Mutex<bool>, Condvar)>);
+
+impl Default for SyncWait {
+    fn default() -> Self {
+        SyncWait(std::sync::Arc::new((Mutex::new(Rank::Store, false), Condvar::new())))
+    }
+}
+
+impl SyncWait {
+    /// Mark the sync as ended.
+    pub fn done(&self) {
+        *self.0 .0.lock() = true;
+        self.0 .1.notify_all();
+    }
+
+    /// True if the sync has ended.
+    pub fn is_done(&self) -> bool {
+        *self.0 .0.lock()
+    }
+
+    /// Wait until the sync has ended.
+    pub fn wait(&self) {
+        let mut d = self.0 .0.lock();
+        while !*d {
+            self.0 .1.wait(&mut d);
+        }
+    }
+
+    /// Wait until the sync has ended, at most `limit`. True if it ended.
+    pub fn wait_timeout(&self, limit: Duration) -> bool {
+        let until = std::time::Instant::now() + limit;
+        let mut d = self.0 .0.lock();
+        while !*d {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            self.0 .1.wait_for(&mut d, left);
+        }
+        true
+    }
+}
+
 #[cfg(all(test, debug_assertions, not(loom)))]
 mod tests {
     use super::*;

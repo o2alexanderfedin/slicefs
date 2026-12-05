@@ -1,6 +1,12 @@
 # Chunk store: FastCDC + BLAKE3 in pack files (#15, #8, #10, #4)
 
-Status: design. It replaces the blockset store (`data-id`, one file per
+Status: historical. Phase 41 deleted the store that this page describes
+(pack files with an LSM index, GC sweep, punch and compaction). The
+`ChunkStore` of SliceFS is now a front over the storage engine (see
+`docs/design/adr/0001-storage-design-c.md` and `crates/chunk-store/src/engine.rs`).
+What follows is the design of the deleted store.
+
+Original status: design. It replaces the blockset store (`data-id`, one file per
 object in `vt0/`). There is no migration: the store format can change
 without backward compatibility (no deployments yet). A store in the old
 format is rejected at open with a clear message.

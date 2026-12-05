@@ -79,11 +79,15 @@ const LIMIT: usize = 4 << 20;
 const BUDGET: usize = 4 << 20;
 /// Writes per file: about 4.7 MiB of 4 KiB writes, above the limit.
 const WRITES: u64 = 1200;
-/// Peak heap above the baseline: the budget, the chunk store's unsynced
-/// bytes (at most `KEEP_CAP` while a background pack sync runs, #108) and
-/// the step work space. The budget itself is checked exactly through
+/// What the chunk store may hold in RAM that is not dirty data of a file: the
+/// pack buffers of the engine front. The test packs are 512 KiB (see
+/// `common::small_pack_io`) and the engine has one open pack and two packs
+/// in upload, so about 1.5 MiB; this leaves room.
+const STORE_BUFFERS: usize = 4 << 20;
+/// Peak heap above the baseline: the budget, the buffers of the chunk store
+/// and the step work space. The budget itself is checked exactly through
 /// `test_dirty_total` below.
-const PEAK_BOUND: usize = BUDGET + chunk_store::retry::KEEP_CAP + (4 << 20);
+const PEAK_BOUND: usize = BUDGET + STORE_BUFFERS + (4 << 20);
 /// Most work of one write (see `rebase_step_tests.rs`).
 const WORK_BOUND: u64 = 6 * REBASE_STEP as u64;
 

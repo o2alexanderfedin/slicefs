@@ -1195,7 +1195,7 @@ pub fn run_mount(
     // Only the mount daemon logs its pack syncs (`[t=..][pack] ...` on
     // stderr), also for the replay of its start. An offline command that
     // replays a write log (`root commit`) prints no such line.
-    chunk_store::retry::LOG_SYNCS.store(true, std::sync::atomic::Ordering::Relaxed);
+    chunk_store::LOG_SYNCS.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     let started = start(store_path, &args, Some(&selected_backend))?;
     #[cfg(not(target_os = "macos"))]
