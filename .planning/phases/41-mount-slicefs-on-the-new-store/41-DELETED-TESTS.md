@@ -127,3 +127,10 @@ same file in the base branch.
 | 41-12 | crates/metadata/tests/ref_race_tests.rs | a_gc_that_began_and_ended_during_the_verify_makes_put_ref_verify_again | old GC start and end during the verify: the front has no GC that begins |
 | 41-12 | crates/metadata/tests/ref_race_tests.rs | a_gc_during_each_verify_refuses_the_ref_with_a_changed_state_error | old GC start during each verify: the front has no GC that begins |
 | 41-12 | crates/metadata/tests/ref_race_tests.rs | a_gc_still_running_at_the_retry_limit_is_gc_running | old GC that still runs at the retry limit: the front has no GC that runs |
+| 41-12 | crates/slicefs-cli/tests/hash_change_tests.rs | a_new_write_hash_keeps_old_files_and_lookups | a change of the write hash of an existing store: one hash for all the life of a store; --hash with another hash is refused (a_hash_option_that_differs_from_the_store_is_refused_and_names_rehash) |
+| 41-12 | crates/slicefs-cli/tests/hash_change_tests.rs | sha256_mount_hash_change_writes_the_flag_with_the_hash_line | a change of the write hash of an existing store (see above); the flag of a new SHA-256 store is tested by sha256_seed_records_the_flag_and_tags_every_object |
+| 41-12 | crates/slicefs-cli/tests/hash_change_tests.rs | sha256_flag_stays_after_the_hash_goes_back | a change of the write hash of an existing store (see above) |
+| 41-12 | crates/slicefs-cli/tests/rehash_tests.rs | round_trip_mixed_store_copies_to_one_hash | a store with objects of three hashes cannot exist: one hash for all the life of a store |
+| 41-12 | crates/slicefs-cli/tests/chunk_profile_tests.rs | a_hash_change_keeps_the_chunk_profile | renamed to a_store_of_another_hash_keeps_its_chunk_profile (no change of the hash of an existing store) |
+| 41-12 | crates/slicefs-cli/src/scrub.rs | test_scrub_verifies_objects_of_both_hashes | renamed to test_scrub_verifies_a_store_of_another_hash (a store has one hash) |
+| 41-12 | crates/slicefs-cli/src/stats.rs | stats_of_a_normal_store_shows_only_the_refs_flag | renamed to stats_of_a_normal_store_shows_only_the_refs_and_engine_flags (FORMAT 10 has the engine flag) |
