@@ -281,8 +281,11 @@ impl Writer {
         Ok(w)
     }
 
-    /// A writer that looks for no hits.
-    pub(crate) fn open_bare(store: &Store) -> Result<Writer> {
+    /// A writer of tags that looks for no hits: it reads no table of a pack, so
+    /// it costs a lease and nothing that grows with the store. It can publish
+    /// a tag of a held commit ([`Writer::publish_from`]); a writer that puts
+    /// objects uses [`Writer::open`] (it finds the hits of the packs).
+    pub fn open_bare(store: &Store) -> Result<Writer> {
         let id = WriterId(store.random()?);
         let lease = Lease {
             id,

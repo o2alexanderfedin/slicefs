@@ -1032,7 +1032,7 @@ impl RefMap {
             let w = Writer::open_branch_from(&self.store, engine_name, reader, root, kind, &note, &mut |_, _| Ok(()), &take).map_err(|e| engine_err(e, engine_name))?;
             w.close().map_err(|e| RefError::Failed(format!("closing the new branch {engine_name} failed: {e}")))
         } else {
-            let w = Writer::open(&self.store).map_err(|e| RefError::Failed(e.to_string()))?;
+            let w = Writer::open_bare(&self.store).map_err(|e| RefError::Failed(e.to_string()))?;
             let made = w.publish_from(engine_name, reader, root, kind, &note).map(|_| ()).map_err(|e| engine_err(e, engine_name));
             let closed = w.close().map_err(|e| RefError::Failed(format!("closing the tag writer failed: {e}")));
             made.and(closed)
