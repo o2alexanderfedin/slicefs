@@ -65,7 +65,7 @@ actuals:
 | `cargo test -p chunk-store` (old tests too) | exit 0 |
 | `cargo clippy --locked --workspace --all-targets -- -D warnings -D clippy::allow_attributes_without_reason` | clean; `UNSAFE files=37 tokens=169 result=ok` |
 | `scripts/storage-s3/check-daemon.sh` | `DAEMON ok` |
-| `scripts/safety/coverage.sh` | `COVERAGE floor=95.00 result=ok`, tests workspace 95.24 (was 95.23), chunk-store 94.59, storage-engine 95.26 |
+| `scripts/safety/coverage.sh` | `COVERAGE floor=95.00 result=ok`, tests workspace 95.25 (was 95.23), chunk-store 94.57, storage-engine 95.40; run on the head after the merge of 41-11 |
 
 ## Deviations from Plan
 
@@ -81,7 +81,9 @@ actuals:
 
 **6. [Rule 2] `stored_len` is the object length.** The engine does not give the stored length. The only callers are tests of the old store (`gc_tests`, `store_tests`, `index_tests`, `gc_full_tests`), so no non-test code depends on the old meaning.
 
-**7. `commits:` is 4** (the three task commits and the review fix). The SUMMARY commit comes after `plan_head_after`.
+**7. A first coverage run on the merged head failed with three old chunk-store tests that timed out (`StoreWaitTimeout`) while the host ran clippy and tests at the same time. The old store code is unchanged. The second run, with nothing else running, passed.**
+
+**8. `commits:` is 4** (the three task commits and the review fix). The SUMMARY commit comes after `plan_head_after`.
 
 ## Known follow-ups (not done here)
 
