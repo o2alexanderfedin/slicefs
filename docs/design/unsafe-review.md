@@ -3,8 +3,8 @@
 ## What this is
 
 This document is the written review of the `unsafe` code of SliceFS that
-Miri does not execute. It covers every crate of the build: chunk-store,
-metadata, slicefs-cli, the benchmark tools and the vendored fuser.
+Miri does not execute. It covers every crate of the build: metadata,
+slicefs-cli, the benchmark tools and the vendored fuser.
 
 Miri runs the lib tests of chunk-store and metadata (Safety job `miri`,
 script `scripts/safety/miri.sh`). The Safety workflow is the release gate:
@@ -50,121 +50,11 @@ the count line.
 
 ## chunk-store
 
-All `unsafe` of chunk-store `src` is in `crates/chunk-store/src/pack_io.rs`.
-
-### Executed by Miri
-
-| Item | What Miri runs | Test |
-|------|----------------|------|
-| `unsafe impl Send for RunMap` | a move of a map into another thread | `pack_io::tests::a_run_map_reads_back_moves_across_threads_and_unmaps` |
-| `unsafe impl Sync for RunMap` | a read of a shared map from another thread | the same test |
-| `RunMap::bytes` (`from_raw_parts`) | the view of the mapped bytes | the same test |
-| `Drop for RunMap` (`munmap`) | the unmap, in the thread that got the map | the same test |
-
-The test makes its map with `RunMap::anon_for_test`, a private anonymous
-mapping (test code, two `unsafe` blocks). Miri maps whole pages. Thus Miri
-does not see a `len` that is one byte too long. The `len` argument of the
-next entry is the check for that.
-
-### pack_io.rs: the `len` of a `RunMap` (applies to `bytes` and `Drop`)
-
-- **File and item**: `pack_io.rs`, the fields `ptr` and `len` of `RunMap`.
-- **What it does**: `bytes` makes `&[u8]` of `len` bytes at `ptr`. `Drop`
-  unmaps `len` bytes at `ptr`.
-- **Safety argument**: There are three places that make a `RunMap`. Each
-  stores the exact length that it gave to `mmap`. `new` stores `len = 0`
-  with a null pointer, or the `len` of the successful `mmap`.
-  `anon_for_test` (test only) does the same. The fields are private, no code
-  changes them after construction, and `RunMap` is not `Clone` or `Copy`.
-  Thus `munmap` runs once, on the mapping that `mmap` made. `bytes` and
-  `Drop` skip the pointer when `len` is 0. A successful `mmap` of `len`
-  bytes is never larger than `isize::MAX`, so the slice rule of
-  `from_raw_parts` holds. `bytes` borrows `&self`, so the slice cannot live
-  after the unmap.
-- **How it is tested**: the Miri test above, and the file tests of the next
-  entry. A wrong `len` that stays inside the last page is not visible to a
-  test. This argument is the check. chunk-store has no other `unsafe` that
-  reads the mapping, so every read of the slice is bounds-checked safe
-  Rust.
-
-### pack_io.rs: `RunMap::new` (`mmap` of a run file)
-
-- **File and item**: `pack_io.rs`, `RunMap::new`.
-- **What it does**: maps a whole index run file read-only
-  (`PROT_READ`, `MAP_SHARED`, offset 0, length from `file.metadata()`).
-- **Safety argument**: The fd is open for the call. A `MAP_FAILED` result
-  is an error and is never used. The length is the file size at the call.
-  Only index run files are mapped (`map_run`, `Kind::Run`); pack files are
-  never mapped. A run file is sealed before it is mapped: `RunWriter::finish`
-  takes the writer by value, so no writer is alive when `map_run` runs, and
-  no code calls `write_at`, `set_len` or `punch` on a run file (`punch` opens
-  only `Kind::Pack`). Thus the mapped bytes do not change while a `&[u8]`
-  of them is alive. `Run::open` refuses a map that is shorter than the
-  length in the MANIFEST, so a lookup does not read past the end of the
-  file. A merge or GC that removes a run file does not take the bytes away:
-  readers hold the run through an `Arc`, and the file system keeps a
-  removed file while a mapping of it exists.
-- **Accepted risk** (from the `RunMap` doc): a disk read error inside the
-  mapping, or a cut of the file by a program outside SliceFS, raises SIGBUS
-  and stops the process. SliceFS never cuts a sealed run file. Scrub, merge
-  and rebuild read runs with `read_at`, where a read error is a normal
-  error.
-- **How it is tested**: `run::tests::a_run_round_trips_through_each_io`,
-  `mapped_run_tests` (`lookups_on_files_stay_right_while_merges_and_gc_replace_the_runs`,
-  `a_run_file_cut_before_the_open_is_rebuilt_not_mapped_past_its_end`), in
-  `cargo test` of the CI jobs `linux` and `macos`. Miri does not support a
-  file-backed `mmap`.
-
-### pack_io.rs: `madvise` in `RunMap::new`
-
-- **File and item**: `pack_io.rs`, `RunMap::new`, the `madvise` call.
-- **What it does**: gives `MADV_RANDOM` for a run of at least
-  `MADV_RANDOM_MIN` (256 MiB).
-- **Safety argument**: The address and the length are those of the mapping
-  that `mmap` made one line before. `madvise` is only advice. It does not
-  change the bytes, and its result is ignored because a failure changes
-  nothing that is correct.
-- **How it is tested**: no test makes a run of 256 MiB (too large for a
-  unit test). Miri does not support `madvise`.
-
-### pack_io.rs: `punch_hole` on macOS (`fcntl F_PUNCHHOLE`)
-
-- **File and item**: `pack_io.rs`, `punch_hole` with
-  `cfg(target_os = "macos")`.
-- **What it does**: frees a byte range of a pack file.
-- **Safety argument**: The fd is open for the call. The argument is a
-  `fpunchhole_t` on the stack that lives for the call; the kernel only reads
-  it. A bad range (not aligned, or a negative `off_t` after the cast) gives
-  an error code, not memory damage. `punch` calls it only on `Kind::Pack`
-  files, which are never mapped.
-- **How it is tested**: `punch_tests` (for example
-  `a_mostly_live_pack_is_punched_and_the_live_objects_stay`) and the punch
-  probe of `FileIo`, in `cargo test` of the CI job `macos`. Miri does not
-  support this `fcntl` command.
-
-### pack_io.rs: `punch_hole` on Linux (`fallocate`)
-
-- **File and item**: `pack_io.rs`, `punch_hole` with
-  `cfg(target_os = "linux")`. This is Linux-only code.
-- **What it does**: `fallocate` with `FALLOC_FL_PUNCH_HOLE |
-  FALLOC_FL_KEEP_SIZE` frees a byte range of a pack file.
-- **Safety argument**: The fd is open for the call, and all arguments are
-  integers. A bad range gives an error code. `EOPNOTSUPP` and `ENOTSUP`
-  become `Unsupported` (on Linux the two values are equal). Same
-  `Kind::Pack` rule as on macOS.
-- **How it is tested**: `punch_tests` in `cargo test` of the CI job
-  `linux` (Docker). Miri does not support `fallocate`.
-
-### pack_io.rs: `full_sync` (`fcntl F_FULLFSYNC`)
-
-- **File and item**: `pack_io.rs`, `full_sync`, the macOS block.
-- **What it does**: flushes the file and the drive cache. On failure it
-  falls back to `sync_all`.
-- **Safety argument**: The fd is open for the call (`f` is borrowed), and
-  the call has no pointer argument.
-- **How it is tested**: every `FileIo::new` store test with sync on (for
-  example `punch_tests`) in `cargo test` of the CI job `macos`. No Miri-run
-  test reaches it.
+chunk-store `src` has no `unsafe`. The file layer of the old store
+(`pack_io.rs`: the `mmap` and `madvise` of index run files, the hole punch
+and `F_FULLFSYNC`) was deleted with that store in Phase 41, and its entries
+went with it. The Miri gate for this crate runs the lock shim tests
+(`sync::tests::`).
 
 ## metadata
 
@@ -367,13 +257,7 @@ next entry is the check for that.
 
 The `unsafe` in test code is listed here with one line per file.
 
-- `crates/chunk-store/src/pack_io.rs` (test part): `RunMap::anon_for_test`,
-  an anonymous `mmap` and a copy into it; one more token is in a doc
-  comment of the Miri test.
-- `crates/chunk-store/tests/gc_full_memory_tests.rs`: a counting
-  `GlobalAlloc` that passes each call to `System`.
-- `crates/metadata/tests/xattr_memory_tests.rs`: the same counting
-  allocator.
+- `crates/metadata/tests/xattr_memory_tests.rs`: a counting `GlobalAlloc` that passes each call to `System`.
 - `crates/metadata/tests/commit_bench.rs`: `clock_gettime(CLOCK_THREAD_CPUTIME_ID)`
   in `thread_cpu_ms`, for the ignored PMAP-07 benchmark. It writes one
   `timespec` that is valid for the whole call, with a constant clock id, and
@@ -648,9 +532,6 @@ calls none of them: it makes no `BackingId` and does not set `clone_fd`.
 These tools run by hand only. They are not part of the daemon.
 
 - `benchmarks/chunk-bench/src/main.rs`: a zeroed `rusage` and `getrusage`.
-- `benchmarks/index-bench/src/main.rs`: zeroed `rusage` and `getrusage`
-  (three places), `task_info` for the RSS on macOS (two places, with a
-  zeroed `mach_task_basic_info`), `sysconf(_SC_PAGESIZE)` and `sync`.
 - `benchmarks/prolly-bench/src/main.rs`: a zeroed `rusage` and `getrusage` in one helper (`rusage`).
 
 ## Follow-ups
@@ -669,10 +550,7 @@ and `vendor/fuser`, sorted by path. `scripts/safety/unsafe-count.sh`
 compares these lines with the code.
 
 - count: benchmarks/chunk-bench/src/main.rs 2
-- count: benchmarks/index-bench/src/main.rs 11
 - count: benchmarks/prolly-bench/src/main.rs 2
-- count: crates/chunk-store/src/pack_io.rs 12
-- count: crates/chunk-store/tests/gc_full_memory_tests.rs 9
 - count: crates/metadata/src/store.rs 2
 - count: crates/metadata/tests/commit_bench.rs 1
 - count: crates/metadata/tests/wal_write_behind_tests.rs 3

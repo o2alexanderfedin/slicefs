@@ -141,3 +141,280 @@ same file in the base branch.
 | 41-28 | crates/metadata/src/gc/mod.rs | scrub_without_a_temp_folder_is_an_err_and_no_find | the option `gc_tmp_dir` is gone: the front puts the sorter files in its own scratch directory (`local/scratch/gc`) |
 | 41-28 | crates/metadata/src/rehash/mod.rs | two_old_keys_of_one_content_merge_their_counts | a store with the same content under two hashes cannot exist: one hash for all the life of a store (two old keys of one content exist only in a store of two hashes; the counts of one key are tested by a_root_copies_to_the_same_tree) |
 | 41-28 | crates/metadata/tests/commit_crash_tests.rs | a_failed_chunk_store_sync_stops_writes_until_a_remount | renamed to a_failed_pack_write_fails_the_commit_and_a_root_that_follows_is_durable (the old store failed for good after a failed sync; the engine keeps the pack and writes it again at the next sync, so a later commit may return a root, and a root that is returned is durable) |
+| 41-13 | crates/chunk-store/src/bloom.rs | bytes_round_trip | Bloom filter of the index runs of the old store |
+| 41-13 | crates/chunk-store/src/bloom.rs | no_false_negatives | Bloom filter of the index runs of the old store |
+| 41-13 | crates/chunk-store/src/bloom.rs | the_false_positive_rate_is_about_one_percent | Bloom filter of the index runs of the old store |
+| 41-13 | crates/chunk-store/src/bloom.rs | the_size_is_ten_bits_per_key_in_whole_blocks | Bloom filter of the index runs of the old store |
+| 41-13 | crates/chunk-store/src/index.rs | a_failed_flush_keeps_the_memtable_and_the_old_manifest | LSM index of the old store (memtable, run files, MANIFEST, merge); the engine has its own pack tables and no index |
+| 41-13 | crates/chunk-store/src/index.rs | a_manifest_round_trips_and_damage_is_refused | LSM index of the old store (memtable, run files, MANIFEST, merge); the engine has its own pack tables and no index |
+| 41-13 | crates/chunk-store/src/index.rs | a_read_error_ends_get_and_iter_all_with_the_error | LSM index of the old store (memtable, run files, MANIFEST, merge); the engine has its own pack tables and no index |
+| 41-13 | crates/chunk-store/src/index.rs | a_stopped_merge_leaves_no_output | LSM index of the old store (memtable, run files, MANIFEST, merge); the engine has its own pack tables and no index |
+| 41-13 | crates/chunk-store/src/index.rs | the_idle_window_rewrites_a_run_only_for_enough_new_data | LSM index of the old store (memtable, run files, MANIFEST, merge); the engine has its own pack tables and no index |
+| 41-13 | crates/chunk-store/src/index.rs | the_newest_entry_wins_in_get_and_iter_all | LSM index of the old store (memtable, run files, MANIFEST, merge); the engine has its own pack tables and no index |
+| 41-13 | crates/chunk-store/src/index.rs | the_obsolete_runs_of_the_manifest_are_removed_at_open | LSM index of the old store (memtable, run files, MANIFEST, merge); the engine has its own pack tables and no index |
+| 41-13 | crates/chunk-store/src/locality.rs | a_fill_with_entries_of_another_pack_is_dropped | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality.rs | a_floor_during_a_fill_drops_it_and_empties_the_cache | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality.rs | a_gc_during_a_fill_drops_it_and_the_cached_pack | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality.rs | a_refused_untrusted_or_low_pack_is_never_filled | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality.rs | a_streak_of_hits_fills_the_pack | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality.rs | the_ram_stays_within_the_bounds | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | a_cache_hit_during_a_gc_keeps_the_object | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | a_cache_hit_that_gc_removed_before_the_lock_writes_again | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | a_crash_at_each_step_of_a_gc_never_leaves_a_stale_exact_idx | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | a_failed_clear_ends_the_gc_before_any_change | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | a_failed_install_after_the_copies_leaves_the_source_pack_untrusted | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | a_failed_lookup_ends_the_trust_in_the_packs_so_far | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | a_gc_drops_the_cached_pack_of_a_removed_object | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | a_gc_that_cannot_change_its_packs_leaves_no_exact_idx_of_them | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | a_pack_that_a_gc_changed_is_never_filled_from_its_stale_idx | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | a_put_whose_trust_floor_fails_writes_nothing | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | a_rewrite_in_pack_order_hits_the_cache_with_the_places_of_the_index | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | a_rewrite_in_the_active_pack_tries_no_fill | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | an_unreadable_trust_floor_is_written_again_at_the_next_failed_lookup | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | hits_in_random_order_never_fill | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | packs_of_an_earlier_process_are_cached_from_their_exact_idx | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/locality_tests.rs | the_trust_floor_of_a_failed_lookup_outlives_a_crash | locality cache and TRUST file of the old store (dedup check from the .idx of a sealed pack) |
+| 41-13 | crates/chunk-store/src/lock_tail_tests.rs | a_record_in_flight_is_invisible_and_below_no_hwm | lock tail tests of the old store (waits for a seal, a pack create, KEEP_CAP, a background sync) |
+| 41-13 | crates/chunk-store/src/lock_tail_tests.rs | gc_begin_waits_for_a_record_write_with_no_lock | lock tail tests of the old store (waits for a seal, a pack create, KEEP_CAP, a background sync) |
+| 41-13 | crates/chunk-store/src/lock_tail_tests.rs | put_and_read_pass_a_held_index_flush_sync | lock tail tests of the old store (waits for a seal, a pack create, KEEP_CAP, a background sync) |
+| 41-13 | crates/chunk-store/src/lock_tail_tests.rs | put_and_read_pass_a_held_keep_cap_wait | lock tail tests of the old store (waits for a seal, a pack create, KEEP_CAP, a background sync) |
+| 41-13 | crates/chunk-store/src/lock_tail_tests.rs | put_and_read_pass_a_held_pack_create | lock tail tests of the old store (waits for a seal, a pack create, KEEP_CAP, a background sync) |
+| 41-13 | crates/chunk-store/src/lock_tail_tests.rs | put_and_read_pass_a_held_phase_two_sync | lock tail tests of the old store (waits for a seal, a pack create, KEEP_CAP, a background sync) |
+| 41-13 | crates/chunk-store/src/lock_tail_tests.rs | put_and_read_pass_a_held_record_write | lock tail tests of the old store (waits for a seal, a pack create, KEEP_CAP, a background sync) |
+| 41-13 | crates/chunk-store/src/lock_tail_tests.rs | put_and_read_pass_a_held_run_write | lock tail tests of the old store (waits for a seal, a pack create, KEEP_CAP, a background sync) |
+| 41-13 | crates/chunk-store/src/lock_tail_tests.rs | put_and_read_pass_a_held_seal_join | lock tail tests of the old store (waits for a seal, a pack create, KEEP_CAP, a background sync) |
+| 41-13 | crates/chunk-store/src/lock_tail_tests.rs | put_passes_a_held_pack_open | lock tail tests of the old store (waits for a seal, a pack create, KEEP_CAP, a background sync) |
+| 41-13 | crates/chunk-store/src/lock_tail_tests.rs | put_passes_a_held_trust_floor_write | lock tail tests of the old store (waits for a seal, a pack create, KEEP_CAP, a background sync) |
+| 41-13 | crates/chunk-store/src/lock_tail_tests.rs | retrying_put_and_read_pass_a_held_phase_two_sync | lock tail tests of the old store (waits for a seal, a pack create, KEEP_CAP, a background sync) |
+| 41-13 | crates/chunk-store/src/mark.rs | a_live_filter_has_no_false_negatives | old GC mark (LiveFilter, LiveSet, touched set of gc_begin and gc_finish) |
+| 41-13 | crates/chunk-store/src/mark.rs | a_spilled_touched_set_has_no_false_negatives | old GC mark (LiveFilter, LiveSet, touched set of gc_begin and gc_finish) |
+| 41-13 | crates/chunk-store/src/mark.rs | an_exact_touched_set_never_spills | old GC mark (LiveFilter, LiveSet, touched set of gc_begin and gc_finish) |
+| 41-13 | crates/chunk-store/src/mark.rs | another_salt_gives_other_false_positives | old GC mark (LiveFilter, LiveSet, touched set of gc_begin and gc_finish) |
+| 41-13 | crates/chunk-store/src/pack_io.rs | a_run_map_reads_back_moves_across_threads_and_unmaps | PackIo file layer of the old store (FileIo, run mapping); the engine writes through the SharedPacks backend |
+| 41-13 | crates/chunk-store/src/phv.rs | a_count_that_is_too_low_is_an_error | perfect hash vector of the old GC mark (LiveSet); the engine collector marks by its own rules |
+| 41-13 | crates/chunk-store/src/phv.rs | a_repeated_id_is_an_error | perfect hash vector of the old GC mark (LiveSet); the engine collector marks by its own rules |
+| 41-13 | crates/chunk-store/src/phv.rs | a_scan_error_ends_the_build | perfect hash vector of the old GC mark (LiveSet); the engine collector marks by its own rules |
+| 41-13 | crates/chunk-store/src/phv.rs | each_id_gets_its_own_number | perfect hash vector of the old GC mark (LiveSet); the engine collector marks by its own rules |
+| 41-13 | crates/chunk-store/src/phv.rs | few_keys_left_are_read_from_ram_not_scanned_again | perfect hash vector of the old GC mark (LiveSet); the engine collector marks by its own rules |
+| 41-13 | crates/chunk-store/src/phv.rs | len_is_empty_and_ram_follow_the_ids | perfect hash vector of the old GC mark (LiveSet); the engine collector marks by its own rules |
+| 41-13 | crates/chunk-store/src/phv.rs | the_vector_is_exact_for_its_ids_and_keeps_the_others | perfect hash vector of the old GC mark (LiveSet); the engine collector marks by its own rules |
+| 41-13 | crates/chunk-store/src/phv.rs | with_many_keys_left_each_level_scans_again_until_few_are_left | perfect hash vector of the old GC mark (LiveSet); the engine collector marks by its own rules |
+| 41-13 | crates/chunk-store/src/race_tests.rs | a_flush_during_a_merge_keeps_the_new_runs | race tests of the locks of the old store (store lock, seal, sync, index merge) |
+| 41-13 | crates/chunk-store/src/race_tests.rs | a_gc_during_a_merge_stays_newer_than_the_merged_run | race tests of the locks of the old store (store lock, seal, sync, index merge) |
+| 41-13 | crates/chunk-store/src/race_tests.rs | a_listed_but_missing_run_requests_a_rebuild | race tests of the locks of the old store (store lock, seal, sync, index merge) |
+| 41-13 | crates/chunk-store/src/race_tests.rs | a_put_hit_that_gc_removed_before_the_lock_writes_again | race tests of the locks of the old store (store lock, seal, sync, index merge) |
+| 41-13 | crates/chunk-store/src/race_tests.rs | a_put_hit_without_a_gc_writes_nothing | race tests of the locks of the old store (store lock, seal, sync, index merge) |
+| 41-13 | crates/chunk-store/src/race_tests.rs | a_read_error_after_pending_runs_changes_nothing | race tests of the locks of the old store (store lock, seal, sync, index merge) |
+| 41-13 | crates/chunk-store/src/race_tests.rs | a_read_error_in_a_later_group_leaves_the_earlier_groups_done | race tests of the locks of the old store (store lock, seal, sync, index merge) |
+| 41-13 | crates/chunk-store/src/race_tests.rs | a_read_error_in_the_per_pack_pass_changes_nothing | race tests of the locks of the old store (store lock, seal, sync, index merge) |
+| 41-13 | crates/chunk-store/src/race_tests.rs | a_read_error_in_the_totals_pass_changes_nothing | race tests of the locks of the old store (store lock, seal, sync, index merge) |
+| 41-13 | crates/chunk-store/src/race_tests.rs | a_read_whose_loc_gc_moved_returns_the_bytes_from_the_new_pack | race tests of the locks of the old store (store lock, seal, sync, index merge) |
+| 41-13 | crates/chunk-store/src/race_tests.rs | a_transient_read_error_in_a_gc_pass_changes_nothing | race tests of the locks of the old store (store lock, seal, sync, index merge) |
+| 41-13 | crates/chunk-store/src/race_tests.rs | an_object_put_in_a_later_group_keeps_its_pack | race tests of the locks of the old store (store lock, seal, sync, index merge) |
+| 41-13 | crates/chunk-store/src/race_tests.rs | an_object_put_in_an_early_group_keeps_its_pack_in_a_later_group | race tests of the locks of the old store (store lock, seal, sync, index merge) |
+| 41-13 | crates/chunk-store/src/race_tests.rs | the_store_lock_is_free_during_the_gc_passes | race tests of the locks of the old store (store lock, seal, sync, index merge) |
+| 41-13 | crates/chunk-store/src/retry.rs | a_handle_sync_drops_the_copies_made_before_it | RetryingIo, the repair of a failed pack sync in the old store; the engine front has no PackIo layer (its write faults are in front_faults.rs and in storage-engine) |
+| 41-13 | crates/chunk-store/src/retry.rs | a_handle_sync_repairs_a_short_error | RetryingIo, the repair of a failed pack sync in the old store; the engine front has no PackIo layer (its write faults are in front_faults.rs and in storage-engine) |
+| 41-13 | crates/chunk-store/src/retry.rs | a_write_that_overlaps_a_failed_sync_is_written_again | RetryingIo, the repair of a failed pack sync in the old store; the engine front has no PackIo layer (its write faults are in front_faults.rs and in storage-engine) |
+| 41-13 | crates/chunk-store/src/run.rs | a_damaged_footer_or_table_is_refused | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | a_damaged_page_gives_no_false_miss_and_the_verified_reads_are_corrupt | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | a_damaged_tombstone_never_reads_as_a_miss_or_a_put | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | a_run_of_real_places_needs_about_42_bytes_for_each_entry | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | a_run_round_trips_through_each_io | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | a_run_with_a_filter_answers_misses_without_a_page_read | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | a_run_without_a_filter_round_trips | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | an_id_that_differs_only_in_the_shared_bytes_is_a_miss | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | each_tag_starts_a_new_page | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | ids_that_share_most_of_their_bytes_are_kept_apart | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | keys_with_the_prefix_of_a_page_fence_are_found | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | place_fields_of_each_width_round_trip | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | runs_of_each_size_round_trip | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | the_interpolation_search_finds_what_a_binary_search_finds | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | the_writer_refuses_keys_out_of_order | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | tombstones_are_in_the_filter | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/src/run.rs | tombstones_round_trip_and_are_counted | index run files of the old store (sorted runs, fences, tombstones) |
+| 41-13 | crates/chunk-store/tests/gc_fault_tests.rs | a_crash_in_the_middle_of_gc_finish_loses_nothing | old GC sweep and compaction (gc_begin, gc_finish) with faults on the old PackIo |
+| 41-13 | crates/chunk-store/tests/gc_fault_tests.rs | a_damaged_page_in_the_gc_passes_requests_a_rebuild | old GC sweep and compaction (gc_begin, gc_finish) with faults on the old PackIo |
+| 41-13 | crates/chunk-store/tests/gc_fault_tests.rs | a_failed_gc_finish_ends_the_gc_state | old GC sweep and compaction (gc_begin, gc_finish) with faults on the old PackIo |
+| 41-13 | crates/chunk-store/tests/gc_fault_tests.rs | a_failed_install_changes_no_pack | old GC sweep and compaction (gc_begin, gc_finish) with faults on the old PackIo |
+| 41-13 | crates/chunk-store/tests/gc_fault_tests.rs | a_failed_pack_removal_after_the_install | old GC sweep and compaction (gc_begin, gc_finish) with faults on the old PackIo |
+| 41-13 | crates/chunk-store/tests/gc_fault_tests.rs | a_gc_that_fails_in_the_middle_of_compaction_loses_nothing | old GC sweep and compaction (gc_begin, gc_finish) with faults on the old PackIo |
+| 41-13 | crates/chunk-store/tests/gc_fault_tests.rs | a_gc_that_fails_on_a_read_loses_nothing | old GC sweep and compaction (gc_begin, gc_finish) with faults on the old PackIo |
+| 41-13 | crates/chunk-store/tests/gc_fault_tests.rs | a_gc_that_fails_on_a_sync_loses_nothing | old GC sweep and compaction (gc_begin, gc_finish) with faults on the old PackIo |
+| 41-13 | crates/chunk-store/tests/gc_full_memory_tests.rs | full_gc_ram_does_not_grow_with_the_object_count | old full GC (exact mark on temp files, gc_finish_full) |
+| 41-13 | crates/chunk-store/tests/gc_full_tests.rs | a_full_gc_compacts_punched_packs_with_no_dead_entry_left | old full GC (exact mark on temp files, gc_finish_full) |
+| 41-13 | crates/chunk-store/tests/gc_full_tests.rs | a_full_gc_frees_what_a_filter_gc_and_punching_left | old full GC (exact mark on temp files, gc_finish_full) |
+| 41-13 | crates/chunk-store/tests/gc_full_tests.rs | a_full_gc_that_fails_loses_nothing_and_leaves_no_temp_files | old full GC (exact mark on temp files, gc_finish_full) |
+| 41-13 | crates/chunk-store/tests/gc_full_tests.rs | a_full_gc_without_a_temp_dir_fails_before_it_changes_anything | old full GC (exact mark on temp files, gc_finish_full) |
+| 41-13 | crates/chunk-store/tests/gc_full_tests.rs | a_writable_open_removes_the_temp_files_of_a_crash | old full GC (exact mark on temp files, gc_finish_full) |
+| 41-13 | crates/chunk-store/tests/gc_full_tests.rs | an_exact_normal_gc_punches_and_keeps_no_false_positive | old full GC (exact mark on temp files, gc_finish_full) |
+| 41-13 | crates/chunk-store/tests/gc_full_tests.rs | objects_put_or_read_during_a_full_gc_survive | old full GC (exact mark on temp files, gc_finish_full) |
+| 41-13 | crates/chunk-store/tests/gc_full_tests.rs | objects_put_or_read_during_an_exact_normal_gc_survive | old full GC (exact mark on temp files, gc_finish_full) |
+| 41-13 | crates/chunk-store/tests/gc_full_tests.rs | tiny_sort_chunks_force_several_merge_passes | old full GC (exact mark on temp files, gc_finish_full) |
+| 41-13 | crates/chunk-store/tests/gc_mark_tests.rs | a_false_positive_of_one_gc_is_removed_by_a_later_gc_with_another_salt | old GC mark (LiveFilter, LiveSet, perfect hash vector) |
+| 41-13 | crates/chunk-store/tests/gc_mark_tests.rs | a_filter_mark_keeps_every_live_object_and_removes_most_dead_ones | old GC mark (LiveFilter, LiveSet, perfect hash vector) |
+| 41-13 | crates/chunk-store/tests/gc_mark_tests.rs | a_filter_mark_removes_a_subset_of_what_an_exact_mark_removes | old GC mark (LiveFilter, LiveSet, perfect hash vector) |
+| 41-13 | crates/chunk-store/tests/gc_mark_tests.rs | a_saturated_filter_keeps_every_live_object | old GC mark (LiveFilter, LiveSet, perfect hash vector) |
+| 41-13 | crates/chunk-store/tests/gc_mark_tests.rs | an_empty_filter_removes_everything | old GC mark (LiveFilter, LiveSet, perfect hash vector) |
+| 41-13 | crates/chunk-store/tests/gc_mark_tests.rs | objects_read_before_gc_finish_survive_when_the_touched_set_spills_to_a_filter | old GC mark (LiveFilter, LiveSet, perfect hash vector) |
+| 41-13 | crates/chunk-store/tests/gc_no_idx_tests.rs | gc_scans_packs_with_no_idx | old GC over packs without a .idx file |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | a_gc_over_many_packs_keeps_a_bounded_number_of_handles_open | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | a_gc_that_keeps_everything_changes_nothing | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | a_gc_with_an_empty_memtable_moves_the_hwm_past_the_changed_packs | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | a_gc_with_nothing_live_deletes_every_pack | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | a_merge_after_gc_drops_the_tombstones_and_removed_objects_stay_missing | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | a_merge_between_gc_begin_and_gc_finish | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | an_object_put_during_the_gc_is_kept_even_if_the_mark_missed_it | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | compaction_into_an_empty_active_pack_from_open_keeps_every_live_object | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | every_gc_finish_refuses_a_gc_that_never_began | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | gc_state_follows_every_gc_from_begin_to_end | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | live_objects_stay_readable_and_mostly_dead_packs_are_compacted | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | many_packs_gc_with_a_small_memtable | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | removed_objects_stay_missing_for_each_kind_of_pack | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | the_put_dedup_check_of_a_removed_object_writes_it | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/gc_tests.rs | the_sweep_calls_the_pacer_between_pack_groups | old GC sweep, compaction and tombstones of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | a_crash_after_the_manifest | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | a_crash_after_the_merge_manifest_before_the_inputs_are_removed | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | a_crash_after_the_merge_output_before_the_manifest | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | a_crash_after_the_run_file_before_the_manifest | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | a_crash_during_the_replay_of_a_rebuild | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | a_damaged_page_found_by_the_merge_thread_leads_to_a_rebuild | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | a_drop_during_background_merges_returns | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | a_failed_active_pack_sync_before_a_flush | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | a_failed_merge_on_the_thread_is_tried_again_after_the_next_flush | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | a_failed_run_sync | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | a_power_loss_with_unsynced_puts_after_a_flush | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | a_read_error_during_a_merge_keeps_the_store_working | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | background_merges_keep_the_run_count_small | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | gc_copies_are_not_counted_twice_after_a_failed_tombstone_flush | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | the_idle_merge_leaves_at_most_two_runs_with_the_same_answers | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_crash_tests.rs | the_idle_merge_waits_for_the_idle_delay | crash and damage of the LSM index files (MANIFEST, runs, .idx) of the old store |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_cold_open_reads_no_entry_page | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_damaged_manifest_is_rebuilt_from_the_packs | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_damaged_newer_page_never_shows_an_older_entry | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_damaged_page_found_by_a_merge_leads_to_a_rebuild | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_damaged_record_below_the_hwm_costs_only_itself | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_damaged_run_entry_place_is_never_read_and_asks_for_a_rebuild | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_damaged_run_footer_is_rebuilt | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_damaged_run_page_gives_no_wrong_data | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_damaged_tombstone_never_shows_the_older_entry | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_failed_compaction_is_counted_once_after_a_reopen | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_flush_inside_the_active_pack_is_replayed_from_its_offset | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_gc_removal_is_a_durable_tombstone | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_gc_that_cannot_read_the_index_changes_nothing | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_hit_on_files_reads_the_run_page_in_place | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_manifest_of_another_version_is_rebuilt_from_the_packs | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_manifest_that_names_a_missing_run_is_rebuilt | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_merge_of_newer_runs_keeps_the_tombstones | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_merge_with_nothing_left_writes_no_run | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_read_error_at_open_is_not_damage | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_read_only_open_keeps_an_orphan_run | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_read_only_open_writes_nothing | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_read_only_store_keeps_reading_after_a_merge_removed_its_runs | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_read_only_store_refuses_a_merge | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_rebuild_request_rebuilds_the_index_at_the_next_writable_open | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_repair_that_stops_after_the_idx_is_done_again_at_the_next_open | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_store_without_a_manifest_is_indexed_at_its_first_writable_open | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | a_tombstone_hides_a_put_in_an_older_run_after_a_crash | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | an_active_pack_cut_below_the_hwm_is_rebuilt_from_the_packs | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | an_orphan_run_is_removed_at_a_writable_open | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | hits_read_one_page_and_misses_read_almost_none | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | lookups_never_miss_a_stored_object_during_background_merges | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | lookups_outside_the_lock_never_miss_a_stored_object | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | merge_index_all_drops_the_tombstones | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | merges_keep_the_run_count_small | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | objects_are_found_through_runs_after_a_reopen | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | stats_are_the_same_after_a_reopen | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | the_index_ram_is_about_two_bytes_per_object | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/index_tests.rs | the_same_flow_works_through_retrying_io | LSM index of the old store (runs, merges, tombstones, Bloom filters, RAM per object) |
+| 41-13 | crates/chunk-store/tests/io_tests.rs | a_crash_keeps_every_synced_object_and_no_wrong_data | ported to tests/front_faults.rs under the same name (on the engine front); the copy on the old store is deleted |
+| 41-13 | crates/chunk-store/tests/io_tests.rs | a_damaged_record_at_the_tail_is_cut_and_the_rest_stays | the old store on MemIo (open scan, GC, faults); the live front behavior is tested by front_faults.rs, front_parity.rs and file_tests.rs |
+| 41-13 | crates/chunk-store/tests/io_tests.rs | a_full_disk_fails_the_put_and_the_store_works_again_after | ported to tests/front_faults.rs under the same name (on the engine front); the copy on the old store is deleted |
+| 41-13 | crates/chunk-store/tests/io_tests.rs | a_gc_that_fails_before_its_copies_are_durable_loses_nothing | the old store on MemIo (open scan, GC, faults); the live front behavior is tested by front_faults.rs, front_parity.rs and file_tests.rs |
+| 41-13 | crates/chunk-store/tests/io_tests.rs | a_read_error_gives_no_data_not_wrong_data | ported to tests/front_faults.rs under the same name (on the engine front); the copy on the old store is deleted |
+| 41-13 | crates/chunk-store/tests/io_tests.rs | after_a_failed_sync_no_later_sync_reports_success | the old store on MemIo (open scan, GC, faults); the live front behavior is tested by front_faults.rs, front_parity.rs and file_tests.rs |
+| 41-13 | crates/chunk-store/tests/io_tests.rs | gc_keeps_the_live_set_and_frees_the_rest | the old store on MemIo (open scan, GC, faults); the live front behavior is tested by front_faults.rs, front_parity.rs and file_tests.rs |
+| 41-13 | crates/chunk-store/tests/io_tests.rs | objects_survive_close_and_reopen | covered by a_reopen_after_sync_keeps_every_object and close_makes_the_objects_durable_without_a_sync (front_parity.rs) |
+| 41-13 | crates/chunk-store/tests/io_tests.rs | objects_synced_without_close_survive_reopen | the old store on MemIo (open scan, GC, faults); the live front behavior is tested by front_faults.rs, front_parity.rs and file_tests.rs |
+| 41-13 | crates/chunk-store/tests/io_tests.rs | reads_from_many_packs_keep_few_files_open | the old store on MemIo (open scan, GC, faults); the live front behavior is tested by front_faults.rs, front_parity.rs and file_tests.rs |
+| 41-13 | crates/chunk-store/tests/mapped_run_tests.rs | a_run_file_cut_before_the_open_is_rebuilt_not_mapped_past_its_end | memory-mapped index run files of the old store |
+| 41-13 | crates/chunk-store/tests/mapped_run_tests.rs | lookups_on_files_stay_right_while_merges_and_gc_replace_the_runs | memory-mapped index run files of the old store |
+| 41-13 | crates/chunk-store/tests/mapped_run_tests.rs | the_guard_sees_a_write_to_a_mapped_run | memory-mapped index run files of the old store |
+| 41-13 | crates/chunk-store/tests/punch_tests.rs | a_crash_after_the_punch_loses_no_live_object | GC punch of dead records in a pack (the 2 retired punch fault switches) |
+| 41-13 | crates/chunk-store/tests/punch_tests.rs | a_dead_object_put_again_after_the_punch_is_stored_again | GC punch of dead records in a pack (the 2 retired punch fault switches) |
+| 41-13 | crates/chunk-store/tests/punch_tests.rs | a_failed_index_write_before_the_punch_punches_nothing | GC punch of dead records in a pack (the 2 retired punch fault switches) |
+| 41-13 | crates/chunk-store/tests/punch_tests.rs | a_failed_punch_loses_no_live_object | GC punch of dead records in a pack (the 2 retired punch fault switches) |
+| 41-13 | crates/chunk-store/tests/punch_tests.rs | a_mostly_live_pack_is_punched_and_the_live_objects_stay | GC punch of dead records in a pack (the 2 retired punch fault switches) |
+| 41-13 | crates/chunk-store/tests/punch_tests.rs | a_punched_pack_without_its_index_is_resynced_not_cut | GC punch of dead records in a pack (the 2 retired punch fault switches) |
+| 41-13 | crates/chunk-store/tests/punch_tests.rs | on_apfs_the_punch_frees_disk_blocks | GC punch of dead records in a pack (the 2 retired punch fault switches) |
+| 41-13 | crates/chunk-store/tests/punch_tests.rs | punch_twice_is_safe | GC punch of dead records in a pack (the 2 retired punch fault switches) |
+| 41-13 | crates/chunk-store/tests/punch_tests.rs | without_hole_support_gc_keeps_dead_records_and_compacts_later | GC punch of dead records in a pack (the 2 retired punch fault switches) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | a_cut_before_the_retry_is_kept | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | a_failed_background_sync_is_written_again_and_nothing_is_lost | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | a_failed_handle_sync_fails_the_store | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | a_lasting_sync_error_still_stops_the_store | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | a_plain_retry_of_a_failed_sync_loses_the_data | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | a_put_that_fills_a_pack_does_not_wait_for_its_seal | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | a_put_that_waits_too_long_for_a_sync_gives_a_busy_error_and_the_store_goes_on | covered by the four tests of store_busy_tests (slicefs-cli) and a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy (storage-engine) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | a_short_error_of_a_durable_idx_write_is_written_again | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | a_short_error_of_an_index_write_is_retried | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | a_short_sync_error_is_repaired_and_the_data_is_durable | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | a_single_sync_error_is_repaired_and_the_data_is_durable | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | a_write_does_not_wait_for_a_slow_background_sync | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | a_write_waits_for_the_sync_at_the_cap | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | puts_go_on_while_a_store_sync_waits_for_a_seal | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | puts_go_on_while_a_store_sync_waits_for_the_disk | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | sync_waits_for_the_background_sync_and_the_rest | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | the_copy_of_unsynced_writes_stays_below_the_keep_limit | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/retry_tests.rs | writes_after_the_start_of_a_background_sync_are_kept_until_synced | RetryingIo and the background pack sync of the old store (KEEP_LIMIT, KEEP_CAP, seal waits) |
+| 41-13 | crates/chunk-store/tests/store_tests.rs | a_corrupt_index_is_ignored_and_rebuilt | the old store on real files (open scan of packs, .idx rebuild, torn tail); the live front behavior is tested by front_parity.rs |
+| 41-13 | crates/chunk-store/tests/store_tests.rs | a_flipped_byte_in_a_record_is_detected | covered by a_changed_byte_is_corrupt (front_parity.rs) |
+| 41-13 | crates/chunk-store/tests/store_tests.rs | a_sealed_pack_without_its_index_is_scanned_and_indexed | the old store on real files (open scan of packs, .idx rebuild, torn tail); the live front behavior is tested by front_parity.rs |
+| 41-13 | crates/chunk-store/tests/store_tests.rs | a_torn_tail_of_the_active_pack_is_cut_and_the_rest_kept | the old store on real files (open scan of packs, .idx rebuild, torn tail); the live front behavior is tested by front_parity.rs |
+| 41-13 | crates/chunk-store/tests/store_tests.rs | chunks_cover_the_input_and_have_the_configured_sizes | moved to tests/profile_tests.rs (it tests chunk_ranges, not the store) |
+| 41-13 | crates/chunk-store/tests/store_tests.rs | compressible_data_is_compressed_and_random_data_is_not | reads `stats().stored_bytes` and `stored_len` of the old store; the engine front does not report the stored size. Compression on and off is covered by set_zstd_level_applies_to_the_next_objects_and_a_bad_level_is_ignored (front_parity.rs) |
+| 41-13 | crates/chunk-store/tests/store_tests.rs | objects_survive_a_reopen_after_sync | covered by a_reopen_after_sync_keeps_every_object (front_parity.rs) |
+| 41-13 | crates/chunk-store/tests/store_tests.rs | one_inserted_byte_changes_only_the_chunks_near_it | moved to tests/profile_tests.rs (it tests chunk_ranges, not the store) |
+| 41-13 | crates/chunk-store/tests/store_tests.rs | put_then_get_returns_the_bytes | covered by engine_store_round_trip_on_a_directory (front_parity.rs) |
+| 41-13 | crates/chunk-store/tests/store_tests.rs | the_compression_level_can_change_and_old_objects_stay_readable | reads `stats().stored_bytes` of the old store; covered on the front by set_zstd_level_applies_to_the_next_objects_and_a_bad_level_is_ignored (front_parity.rs) |
+| 41-13 | crates/chunk-store/tests/store_tests.rs | the_same_bytes_are_stored_once | covered by a_second_put_of_the_same_bytes_is_a_dedup_hit (front_parity.rs, one module for each hash and profile) |
+| 41-13 | crates/chunk-store/src/lib.rs | a_idx_read_in_windows_matches_the_whole_read | windowed read of the .idx file of the old store |
+| 41-13 | crates/chunk-store/src/lib.rs | a_spilled_idx_is_the_same_as_one_from_ram | .idx file of the old store (sorted spill of the entries of the active pack) |
+| 41-13 | crates/chunk-store/src/lib.rs | covers_spans_needs_records_from_the_header_to_the_hwm | index high-water mark of the old store |
+| 41-13 | crates/chunk-store/src/lib.rs | the_resync_scan_treats_an_unknown_tag_by_position | resync scan of the pack records of the old store |
+| 41-13 | crates/chunk-store/src/lib.rs | an_index_with_an_overflowing_count_is_refused | .idx file of the old store |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | old::same_bytes_give_the_same_id_on_both_stores | the copy of the parity test on the old store (`LegacyStore`); the same body runs on the front in the modules engine, engine_sha256 and engine_16mib_chunks |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | old::a_second_put_of_the_same_bytes_is_a_dedup_hit | the copy of the parity test on the old store (`LegacyStore`); the same body runs on the front in the modules engine, engine_sha256 and engine_16mib_chunks |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | old::the_zero_chunk_needs_no_store_read | the copy of the parity test on the old store (`LegacyStore`); the same body runs on the front in the modules engine, engine_sha256 and engine_16mib_chunks |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | old::contains_try_contains_get_and_stored_len_agree | the copy of the parity test on the old store (`LegacyStore`); the same body runs on the front in the modules engine, engine_sha256 and engine_16mib_chunks |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | old::read_your_writes_before_sync | the copy of the parity test on the old store (`LegacyStore`); the same body runs on the front in the modules engine, engine_sha256 and engine_16mib_chunks |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | old::an_object_larger_than_the_limit_is_refused_the_same_way | the copy of the parity test on the old store (`LegacyStore`); the same body runs on the front in the modules engine, engine_sha256 and engine_16mib_chunks |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | old::a_reopen_after_sync_keeps_every_object | the copy of the parity test on the old store (`LegacyStore`); the same body runs on the front in the modules engine, engine_sha256 and engine_16mib_chunks |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | old_sha256::same_bytes_give_the_same_id_on_both_stores | the copy of the parity test on the old store (`LegacyStore`); the same body runs on the front in the modules engine, engine_sha256 and engine_16mib_chunks |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | old_sha256::a_second_put_of_the_same_bytes_is_a_dedup_hit | the copy of the parity test on the old store (`LegacyStore`); the same body runs on the front in the modules engine, engine_sha256 and engine_16mib_chunks |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | old_sha256::the_zero_chunk_needs_no_store_read | the copy of the parity test on the old store (`LegacyStore`); the same body runs on the front in the modules engine, engine_sha256 and engine_16mib_chunks |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | old_sha256::contains_try_contains_get_and_stored_len_agree | the copy of the parity test on the old store (`LegacyStore`); the same body runs on the front in the modules engine, engine_sha256 and engine_16mib_chunks |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | old_sha256::read_your_writes_before_sync | the copy of the parity test on the old store (`LegacyStore`); the same body runs on the front in the modules engine, engine_sha256 and engine_16mib_chunks |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | old_sha256::an_object_larger_than_the_limit_is_refused_the_same_way | the copy of the parity test on the old store (`LegacyStore`); the same body runs on the front in the modules engine, engine_sha256 and engine_16mib_chunks |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | old_sha256::a_reopen_after_sync_keeps_every_object | the copy of the parity test on the old store (`LegacyStore`); the same body runs on the front in the modules engine, engine_sha256 and engine_16mib_chunks |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | both_stores_give_the_same_ids_for_the_same_bytes | renamed to the_front_gives_the_id_of_its_hasher_for_each_hash_and_profile (no old store to compare with) |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | engine::same_bytes_give_the_same_id_on_both_stores | renamed to same_bytes_give_the_same_id (one store; also in engine_sha256 and engine_16mib_chunks) |
+| 41-13 | crates/chunk-store/tests/front_parity.rs | engine::an_object_larger_than_the_limit_is_refused_the_same_way | renamed to an_object_larger_than_the_limit_is_refused (one store; also in engine_sha256 and engine_16mib_chunks) |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | run_creates_and_opens_a_small_store | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | open_reports_rss_per_object | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | lookup_finds_hits_not_misses_and_does_not_change_the_store | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | lookup_only_times_one_phase_and_counts_its_faults | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | drop_caches_fails_clearly_or_measures_cold | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | settle_merges_the_runs_of_an_idle_store | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | lookup_refuses_a_dir_without_the_marker | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | recover_on_a_multi_pack_store_restores_every_idx | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | recover_on_a_one_pack_store_takes_the_active_pack_path | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | recover_refuses_a_dir_without_the_marker | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | recover_refuses_a_store_with_saved_files_left | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | create_refuses_a_non_empty_dir | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | open_refuses_a_dir_without_the_marker | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | create_counts_the_whole_store | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | open_prints_the_index_keys | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | recover_counts_only_the_scanned_packs | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | gc_reports_the_lock_hold | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |
+| 41-13 | benchmarks/index-bench/tests/cli_tests.rs | bad_arguments_exit_with_code_2 | the index-bench tool, which measured the LSM index of the old store (the CLI of `create`, `run`, `lookup`, `gc`, `rewrite`); `storage-engine/tests/put_bench.rs` measures the engine put path |

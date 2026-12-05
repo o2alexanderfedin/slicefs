@@ -198,7 +198,7 @@ pub(crate) const WRITE_WAIT: std::time::Duration = std::time::Duration::from_sec
 
 /// Wait for the record write of `wait` to end, at most until `deadline`. At
 /// the limit: an I/O error of kind `TimedOut` that [`is_write_wait`] tells.
-pub(crate) fn wait_for(wait: &chunk_store::pack_io::SyncWait, deadline: std::time::Instant) -> Result<(), WalError> {
+pub(crate) fn wait_for(wait: &chunk_store::sync::SyncWait, deadline: std::time::Instant) -> Result<(), WalError> {
     let left = deadline.saturating_duration_since(std::time::Instant::now());
     if wait.wait_timeout(left) {
         return Ok(());
@@ -672,11 +672,11 @@ mod tests {
     // from any other error.
     #[test]
     fn a_write_wait_timeout_is_told_from_a_failure() {
-        let pending = chunk_store::pack_io::SyncWait::default();
+        let pending = chunk_store::sync::SyncWait::default();
         let e = wait_for(&pending, std::time::Instant::now()).unwrap_err();
         assert!(is_write_wait(&e), "{e}");
         assert_eq!(e.to_string(), "segment I/O error: a write-log record write did not end in time");
-        let done = chunk_store::pack_io::SyncWait::default();
+        let done = chunk_store::sync::SyncWait::default();
         done.done();
         assert!(wait_for(&done, std::time::Instant::now()).is_ok());
         assert!(!is_write_wait(&WalError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "a disk"))));

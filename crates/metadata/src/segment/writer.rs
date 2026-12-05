@@ -8,7 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use chunk_store::pack_io::SyncWait;
+use chunk_store::sync::SyncWait;
 
 use super::{SegmentEntry, SegmentHeader, RecordType};
 

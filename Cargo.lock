@@ -717,9 +717,7 @@ name = "chunk-store"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "crc32c",
  "hdrhistogram",
- "libc",
  "loom",
  "object-core",
  "parking_lot",
@@ -1423,15 +1421,6 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
-]
-
-[[package]]
-name = "index-bench"
-version = "0.1.0"
-dependencies = [
- "chunk-store",
- "libc",
- "tempfile",
 ]
 
 [[package]]

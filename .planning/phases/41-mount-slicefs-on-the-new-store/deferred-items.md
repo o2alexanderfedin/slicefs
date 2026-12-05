@@ -24,3 +24,20 @@ A fix is small: find the wanted ids in the entries by a lookup (a map of the
 open pack kept next to `entries`, or `entries` sorted by id) instead of a walk,
 and take the read out of the `open` lock. Plan 41-27 (open time and speed)
 is the place for it.
+
+## Phase 37 scripts that name deleted code (found by plan 41-13)
+
+Plan 41-13 deleted `benchmarks/index-bench` and the old chunk store files
+`mem.rs` and `pack_io.rs`. Three Phase 37 files still name them. No CI
+workflow runs them, and the plan rule says not to edit Phase 37 files, so they
+are not changed here:
+
+- `scripts/storage-inventory.sh` reads `crates/chunk-store/src/mem.rs` and
+  `pack_io.rs` (the inventory of the `MemIo` fault switches). It fails now.
+- `scripts/baseline/check-phase37.sh` runs the inventory script and compares
+  its output with `inventory.generated.tsv`, so it fails too.
+- `scripts/baseline/run-all.sh` builds `-p index-bench` and runs its
+  `run` mode (the baseline of the old index). The baseline runs are deferred
+  to before Phase 43; the owner decides then what the baseline measures on the
+  engine store. The old `index-bench` is in the history of `develop` before
+  the merge of plan 41-13.

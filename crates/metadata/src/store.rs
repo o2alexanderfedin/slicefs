@@ -2897,7 +2897,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
     fn a_write_out_wait_timeout_does_not_fail_later_fsyncs() {
-        let timeout = crate::wal::wait_for(&chunk_store::pack_io::SyncWait::default(), std::time::Instant::now()).unwrap_err();
+        let timeout = crate::wal::wait_for(&chunk_store::sync::SyncWait::default(), std::time::Instant::now()).unwrap_err();
         let (_d, mut store) = make_store();
         store.set_wal(Box::new(WriteOutOnce(std::sync::Mutex::new(Some(timeout)))));
         store.log_op(b"queued".to_vec());

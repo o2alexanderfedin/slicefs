@@ -17,8 +17,6 @@
 #        scripts/docker-linux-test/run.sh coverage   (TSAFE-05: line coverage of the tests and the FUSE smoke; COVERAGE_FLOOR gates the tests number; see coverage.sh)
 #        scripts/docker-linux-test/run.sh crash kill|stop   (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml; see crash-host.sh)
 #        scripts/docker-linux-test/run.sh soak   (CRSH-03: the long run with unmount and mount and a memory cap; by hand; see crash-host.sh)
-#        scripts/docker-linux-test/run.sh index-bench [SIZES...]   (default sizes: 1000000 10000000)
-#        scripts/docker-linux-test/run.sh index-bench-cold [SIZES...]   (cold page cache; privileged; by hand)
 #        scripts/docker-linux-test/run.sh chunk-profiles-smoke   (chunk profile benchmark, SMOKE=1, no FUSE; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh prolly-bench-smoke   (prolly prototype smoke, SMOKE=1, no FUSE; by hand, not in CI)
 #        OUT=<result dir> scripts/docker-linux-test/run.sh prolly-layout   (Phase 25 layout and constants matrix, synthetic rows only, no FUSE; env LAYOUT_SMOKE CONFIGS LAYOUTS SYNTH_NS SYNTH_KS COMMITS SEED ROW_TIMEOUT RESUME; stores on the volume slicefs-prolly-work; by hand, not in CI)
@@ -68,19 +66,6 @@ case "${1:-all}" in
         cargo test -q --release -p slicefs-cli ${HARNESS_FEATURES:+--features "$HARNESS_FEATURES"} --test stress_harness -- --ignored --exact --nocapture "$@"' harness ${@+"$@"} ;;
   crash) exec "$HERE/crash-host.sh" "$@" ;;
   soak) exec "$HERE/crash-host.sh" "$@" ;;
-  index-bench)
-    # The chunk index benchmark (#66). This mode does not mount anything: it needs
-    # no FUSE device, no SYS_ADMIN and no unshare, so it does not use RUN.
-    # The stores stay on the volume slicefs-index-bench and are used again.
-    shift
-    docker run --rm -v "$REPO":/src:ro -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry \
-      -v slicefs-index-bench:/bench -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL slicefs-fusetest bash -c '
-        grep MemAvailable /proc/meminfo && df -h /bench && cargo build -q --release --locked -p index-bench || exit 1
-        for n in "$@"; do
-          echo "# size $n, load before: $(cat /proc/loadavg)"
-          /target/release/index-bench run --dir /bench/$n --objects $n || exit 1
-          echo "# size $n, load after: $(cat /proc/loadavg)"
-        done' index-bench ${*:-1000000 10000000} ;;
   chunk-profiles-smoke)
     # The smoke mode of the chunk profile benchmark (#67, PROF-03). It mounts
     # nothing: no FUSE device, no SYS_ADMIN and no unshare, so it does not use RUN.
@@ -144,34 +129,5 @@ case "${1:-all}" in
         [ "${RESUME:-0}" = 1 ] || rm -rf "$R"
         echo "# layout.sh rc=$rc"
         exit $rc' ;;
-  index-bench-cold)
-    # The chunk index with a cold page cache (by hand). --privileged, because
-    # only then can root in the container write /proc/sys/vm/drop_caches; this
-    # drops the cache of the whole VM, so run nothing else in Docker meanwhile.
-    # For each size: create (if needed), settle (idle merge), warm opens and a
-    # warm lookup, cold opens and a cold lookup (K = 1M), then cold lookups of
-    # a small sample (K = N/1000), one phase per process, 3 seeds.
-    # Each step has a time limit of 30 min.
-    shift
-    docker run --rm --privileged -v "$REPO":/src:ro -v "${SLICEFS_TARGET_VOL:-slicefs-target}":/target -v "${SLICEFS_CARGO_VOL:-slicefs-cargo}":/usr/local/cargo/registry \
-      -v slicefs-index-bench:/bench -e CARGO_TARGET_DIR=/target -e CARGO_INCREMENTAL slicefs-fusetest bash -c '
-        grep MemAvailable /proc/meminfo && df -h /bench && uname -r && cargo build -q --release --locked -p index-bench || exit 1
-        B="timeout 1800 /target/release/index-bench"
-        for n in "$@"; do
-          d=/bench/cold/$n; k=$((n / 1000))
-          echo "# size $n, load before: $(cat /proc/loadavg)"
-          [ -f $d/index-bench.txt ] || { echo "# create"; $B create --dir $d --objects $n || exit 1; }
-          echo "# settle"; $B settle --dir $d || exit 1
-          echo "# open warm-up"; $B open --dir $d || exit 1
-          for r in 1 2 3; do echo "# open warm $r"; $B open --dir $d || exit 1; done
-          echo "# lookup warm"; $B lookup --dir $d || exit 1
-          for r in 1 2 3; do echo "# open cold $r"; $B open --dir $d --drop-caches || exit 1; done
-          echo "# lookup cold"; $B lookup --dir $d --drop-caches || exit 1
-          for s in 1 2 3; do for ph in hit miss put; do
-            echo "# lookup cold small $ph $s"
-            $B lookup --dir $d --drop-caches --hits $k --misses $k --seed $s --only $ph || exit 1
-          done; done
-          echo "# size $n, load after: $(cat /proc/loadavg)"
-        done' index-bench ${*:-1000000 10000000} ;;
-  *) echo "usage: $0 [smoke|test|all|verify|pjdfstest] | roots-smoke | coverage | bigwrite [size-MiB ...] (by hand; not in CI) | s1 (by hand) | s4 (by hand; not in CI) | s6 [files] (by hand; not in CI) | pool-bench (by hand; not in CI) | harness <test-name> (by hand; not in CI; HARNESS_FEATURES=lock-stats for lock rows) | index-bench [SIZES...] | index-bench-cold [SIZES...] | prolly-layout (OUT=<dir>; LAYOUT_SMOKE=1 for a small run; by hand; not in CI) | crash kill|stop (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml) | soak (CRSH-03: the long run with unmount and mount and a memory cap; by hand)"; exit 2 ;;
+  *) echo "usage: $0 [smoke|test|all|verify|pjdfstest] | roots-smoke | coverage | bigwrite [size-MiB ...] (by hand; not in CI) | s1 (by hand) | s4 (by hand; not in CI) | s6 [files] (by hand; not in CI) | pool-bench (by hand; not in CI) | harness <test-name> (by hand; not in CI; HARNESS_FEATURES=lock-stats for lock rows) | prolly-layout (OUT=<dir>; LAYOUT_SMOKE=1 for a small run; by hand; not in CI) | crash kill|stop (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml) | soak (CRSH-03: the long run with unmount and mount and a memory cap; by hand)"; exit 2 ;;
 esac

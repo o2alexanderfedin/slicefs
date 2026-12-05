@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use chunk_store::file::{splice, FileReader, FileWriter, SpliceSource};
-use chunk_store::{chunk_ranges, ChunkProfile, ChunkStore, ObjectId, Options};
+use chunk_store::{chunk_ranges, Blake3_256, ChunkProfile, ChunkStore, ObjectHasher, ObjectId, Options};
 use storage::mem_shared::{MemShared, Switch};
 use tempfile::TempDir;
 
@@ -42,6 +42,36 @@ fn the_five_profiles_and_the_limits_are_accepted() {
     assert_eq!(ChunkProfile::new(64, 256, 1024).unwrap().to_string(), "64/256/1024 B");
     let x = xorshift(300 << 10, 0x2267_c0de_5eed_0002);
     assert_eq!(chunk_ranges(&x), ChunkProfile::DEFAULT.ranges(&x));
+}
+
+/// The chunks of a stream cover it with no gap, and they have the sizes of
+/// the default profile. (Moved from the old `store_tests.rs`: it tests the
+/// cut, not a store.)
+#[test]
+fn chunks_cover_the_input_and_have_the_configured_sizes() {
+    let data = xorshift(1 << 20, 0x2267_c0de_5eed_0500);
+    let r = chunk_ranges(&data);
+    assert_eq!(r.first().unwrap().start, 0);
+    assert_eq!(r.last().unwrap().end, data.len());
+    assert!(r.windows(2).all(|w| w[0].end == w[1].start));
+    assert!(r[..r.len() - 1].iter().all(|c| (4096..=32768).contains(&c.len())));
+    let avg = data.len() / r.len();
+    assert!((4096..=16384).contains(&avg), "average {avg} near 8 KiB");
+}
+
+/// A byte put into a stream changes only the chunks near it. (Moved from the
+/// old `store_tests.rs`.)
+#[test]
+fn one_inserted_byte_changes_only_the_chunks_near_it() {
+    let data = xorshift(1 << 20, 0x2267_c0de_5eed_0600);
+    let mut shifted = data.clone();
+    shifted.insert(100, 0x42);
+    let ids = |d: &[u8]| -> std::collections::HashSet<ObjectId> {
+        chunk_ranges(d).into_iter().map(|r| Blake3_256.id(&d[r])).collect()
+    };
+    let (a, b) = (ids(&data), ids(&shifted));
+    let common = a.intersection(&b).count();
+    assert!(common + 3 >= a.len(), "{common} of {} chunks kept", a.len());
 }
 
 /// The max is at most 16 MiB (`ChunkProfile::MAX_LIMIT`): a stream holds up
