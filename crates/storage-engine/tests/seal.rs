@@ -308,10 +308,14 @@ fn a_put_waits_for_a_slot_no_longer_than_slot_wait_and_then_gives_busy() {
     m.hold_writes(true);
     std::thread::scope(|sc| {
         // The third put fills pack 1: its upload waits in the backend.
-        let a = sc.spawn(|| data[..3].iter().for_each(|d| drop(w.put(d).unwrap())));
+        let a = sc.spawn(|| data[..3].iter().for_each(|d| {
+            w.put(d).unwrap();
+        }));
         wait_held(&m, 1);
         // Two more puts fill pack 2: the second slot is taken too.
-        let b = sc.spawn(|| data[3..5].iter().for_each(|d| drop(w.put(d).unwrap())));
+        let b = sc.spawn(|| data[3..5].iter().for_each(|d| {
+            w.put(d).unwrap();
+        }));
         wait_held(&m, 2);
         w.put(&data[5]).unwrap();
         let start = Instant::now();
