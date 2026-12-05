@@ -6,9 +6,10 @@
 //! - Nothing live is deleted. Dead data is gone in the end.
 
 use super::sim::{Fate, Host, Sim};
-use super::{Rng, TestRefs, put_tree, read_all, root_of, shape};
+use super::{Rng, TestRefs, put_tree, read_all, root_of_with, shape};
 use crate::store::{Clock, Store, Tuning};
 use crate::{CollectOptions, Error, Reader, Writer, collect};
+use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -55,6 +56,7 @@ pub fn store(host: &Arc<Host>) -> Store {
             Arc::new(move || Ok(host.number()))
         },
         t: tuning(),
+        hasher: host.hasher(),
     }
 }
 
@@ -414,8 +416,47 @@ pub struct Rates {
     pub stall: u64,
 }
 
+/// No faults.
+pub const CALM: Rates = Rates {
+    transient: 0,
+    lost: 0,
+    late: 0,
+    kill: 0,
+    stall: 0,
+};
+
+/// The faults of a seed: calm, stalls, lost answers, or all kinds.
+pub fn rates_of(seed: u64) -> Rates {
+    match seed % 4 {
+        0 => CALM,
+        1 => Rates { stall: 40, ..CALM },
+        2 => Rates {
+            transient: 60,
+            lost: 60,
+            late: 60,
+            ..CALM
+        },
+        _ => Rates {
+            transient: 100,
+            lost: 100,
+            late: 100,
+            kill: 250,
+            stall: 100,
+        },
+    }
+}
+
 /// A run with many actors. Gives what is wrong, and the log.
 pub fn random_run(seed: u64, rates: Rates) -> (Vec<String>, Arc<Sim>, Log) {
+    random_run_with(DEFAULT_HASHER, seed, rates)
+}
+
+/// The same, in a store with this hash.
+pub fn random_run_with(
+    hasher: &'static dyn ObjectHasher,
+    seed: u64,
+    rates: Rates,
+) -> (Vec<String>, Arc<Sim>, Log) {
     let sim = Sim::new(seed, move |c, rng| {
         let mut hit = |n: u64| n > 0 && rng.below(n) == 0;
         if hit(rates.stall) {
@@ -440,6 +481,7 @@ pub fn random_run(seed: u64, rates: Rates) -> (Vec<String>, Arc<Sim>, Log) {
         }
         Fate::Go
     });
+    sim.set_hasher(hasher);
     let log: Shared = Arc::default();
     type Run = Box<dyn FnOnce(Arc<Host>) + Send>;
     let mut actors: Vec<Run> = Vec::new();
@@ -473,5 +515,5 @@ pub fn random_run(seed: u64, rates: Rates) -> (Vec<String>, Arc<Sim>, Log) {
 /// The root of a shape is the one of the tree that is put. For tests.
 pub fn same_root(w: &Writer, rng: &mut Rng) -> crate::Result<bool> {
     let s = shape(rng, 30);
-    Ok(put_tree(w, &s, &mut || Ok(()))? == root_of(&s))
+    Ok(put_tree(w, &s, &mut || Ok(()))? == root_of_with(w.hasher(), &s))
 }

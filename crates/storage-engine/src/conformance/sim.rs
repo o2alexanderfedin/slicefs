@@ -10,6 +10,7 @@
 
 use super::Rng;
 use crate::store::Clock;
+use object_core::hash::{DEFAULT_HASHER, ObjectHasher};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -93,6 +94,8 @@ struct State {
 /// The store.
 pub struct Sim {
     state: Mutex<State>,
+    /// The hash of the stores that the hosts of this sim make.
+    hasher: Mutex<&'static dyn ObjectHasher>,
     wake: Condvar,
 }
 
@@ -192,8 +195,14 @@ impl Sim {
                 trace: Vec::new(),
                 hidden: Vec::new(),
             }),
+            hasher: Mutex::new(DEFAULT_HASHER),
             wake: Condvar::new(),
         })
+    }
+
+    /// Makes the stores of the hosts use this hash, from now on.
+    pub fn set_hasher(&self, hasher: &'static dyn ObjectHasher) {
+        *self.hasher.lock().unwrap_or_else(|e| e.into_inner()) = hasher;
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -326,6 +335,11 @@ fn killed() -> StoreError {
 }
 
 impl Host {
+    /// The hash of the store of this host.
+    pub fn hasher(&self) -> &'static dyn ObjectHasher {
+        *self.sim.hasher.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A random number from the seed.
     pub fn number(&self) -> u128 {
         let mut s = self.sim.lock();
