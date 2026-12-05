@@ -3,12 +3,10 @@
 //! old store does not have (the error map, the lost lease, the read-only front).
 
 use chunk_store::engine::{EngineStore, FrontOptions};
+use chunk_store::hash::Sha256;
 use chunk_store::{Blake3_256, ChunkStore, Error, ObjectHasher, ObjectId, Options};
 use std::path::Path;
 use tempfile::TempDir;
-
-/// The most bytes of an object in the engine (`Tuning::max_object`).
-const ENGINE_MAX_OBJECT: usize = 1 << 20;
 
 /// The bytes of all files below `dir`.
 fn dir_bytes(dir: &Path) -> u64 {
@@ -64,11 +62,38 @@ fn engine_store_round_trip_on_a_directory() {
     s.close().unwrap();
 }
 
-/// Each test body below runs on the old store and on the front. `$open` opens
-/// the store of a directory; `$limit` is the most bytes of an object that the
-/// store takes, or `None` when it has no limit near 1 MiB.
+#[test]
+fn engine_store_round_trip_on_sha256() {
+    let dir = TempDir::new().unwrap();
+    let opts = || FrontOptions { hasher: &Sha256, ..FrontOptions::default() };
+    let mut want: Vec<(ObjectId, Vec<u8>)> = Vec::new();
+    {
+        let s = EngineStore::open_dir(dir.path(), opts()).unwrap();
+        assert_eq!(s.hasher().name(), Sha256.name());
+        for i in 0..1000u64 {
+            let data = random(64 + (i as usize % 300), i + 1);
+            let id = s.put(&data).unwrap();
+            assert_eq!(id.tag(), 0x12, "object {i} has a SHA-256 id");
+            assert_eq!(id, Sha256.id(&data));
+            want.push((id, data));
+        }
+        s.sync().unwrap();
+        s.close().unwrap();
+    }
+    let s = EngineStore::open_dir(dir.path(), opts()).unwrap();
+    for (id, data) in &want {
+        assert_eq!(&s.read(id).unwrap(), data);
+    }
+    s.close().unwrap();
+}
+
+/// Each test body below runs on the old store and on the front, for each case
+/// of hash and chunk profile. `$open` opens the store of a directory; `$hash`
+/// is the hasher of the store; `$limit` is the most bytes of an object that
+/// the store takes (the engine: the max object of its tuning, which follows
+/// the profile), or `None` when it has no limit near 1 MiB.
 macro_rules! parity {
-    ($m:ident, $ty:ty, $open:expr, $limit:expr) => {
+    ($m:ident, $ty:ty, $hash:expr, $open:expr, $limit:expr) => {
         mod $m {
             use super::*;
 
@@ -82,7 +107,7 @@ macro_rules! parity {
                 let s = open(dir.path());
                 for i in 0..100u64 {
                     let data = random(1 + (i as usize * 37) % 5000, i + 7);
-                    assert_eq!(s.put(&data).unwrap(), Blake3_256.id(&data), "object {i}");
+                    assert_eq!(s.put(&data).unwrap(), $hash.id(&data), "object {i}");
                 }
             }
 
@@ -107,11 +132,14 @@ macro_rules! parity {
                 let (ids, zeros) = s.zero_chunk();
                 assert_eq!(zeros.len(), s.profile().max() as usize);
                 assert!(zeros.iter().all(|b| *b == 0));
-                assert_eq!(ids[0], Blake3_256.id(zeros));
+                // The old store gives the id of each known hash; the front, one.
+                let zid = $hash.id(zeros);
+                assert!(ids.contains(&zid));
+                assert_eq!(s.hasher().name(), $hash.name());
                 assert!(ids.contains(&s.hasher().id(zeros)));
                 // Nothing is stored, and the helper still has the answer.
-                assert!(!s.contains(&ids[0]));
-                assert_eq!(s.put(zeros).unwrap(), ids[0]);
+                assert!(!s.contains(&zid));
+                assert_eq!(s.put(zeros).unwrap(), zid);
             }
 
             #[test]
@@ -124,7 +152,7 @@ macro_rules! parity {
                 assert!(s.try_contains(&id).unwrap());
                 assert_eq!(s.get(&id).unwrap(), data);
                 assert!(s.stored_len(&id).is_some());
-                let unknown = Blake3_256.id(b"nobody put this");
+                let unknown = $hash.id(b"nobody put this");
                 assert!(!s.contains(&unknown));
                 assert!(!s.try_contains(&unknown).unwrap());
                 assert!(s.get(&unknown).is_none());
@@ -151,12 +179,12 @@ macro_rules! parity {
                         let big = vec![1u8; limit + 1];
                         assert!(matches!(s.put(&big), Err(Error::TooLarge(n)) if n == limit + 1));
                         // The refused object is not stored, and one of the limit is.
-                        assert!(!s.contains(&Blake3_256.id(&big)));
-                        assert!(s.put(&random(limit, 2)).is_ok());
+                        assert!(!s.contains(&$hash.id(&big)));
+                        assert!(s.put(&random_fast(limit, 2)).is_ok());
                     }
                     // The engine is stricter: the old store has no limit near 1 MiB.
                     None => {
-                        let big = random(ENGINE_MAX_OBJECT + 1, 2);
+                        let big = random_fast(MIB + 1, 2);
                         let id = s.put(&big).unwrap();
                         assert_eq!(s.read(&id).unwrap(), big);
                     }
@@ -186,24 +214,169 @@ macro_rules! parity {
     };
 }
 
-parity!(old, ChunkStore, |d: &Path| ChunkStore::open(d, Options::default()).unwrap(), None::<usize>);
+/// The old store of a hash and a profile.
+fn old_store(d: &Path, hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> ChunkStore {
+    ChunkStore::open(d, Options { hasher, profile, ..Options::default() }).unwrap()
+}
+
+/// The front of a hash and a profile.
+fn front(d: &Path, hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> EngineStore {
+    EngineStore::open_dir(d, FrontOptions { hasher, profile, ..FrontOptions::default() }).unwrap()
+}
+
+/// The most bytes of an object that the front takes for a profile.
+fn front_limit(profile: ChunkProfile) -> usize {
+    Tuning::for_chunk_max(profile.max()).max_object
+}
+
+parity!(old, ChunkStore, Blake3_256, |d: &Path| old_store(d, &Blake3_256, ChunkProfile::DEFAULT), None::<usize>);
+parity!(old_sha256, ChunkStore, Sha256, |d: &Path| old_store(d, &Sha256, ChunkProfile::DEFAULT), None::<usize>);
 parity!(
     engine,
     EngineStore,
-    |d: &Path| EngineStore::open_dir(d, FrontOptions::default()).unwrap(),
-    Some(ENGINE_MAX_OBJECT)
+    Blake3_256,
+    |d: &Path| front(d, &Blake3_256, ChunkProfile::DEFAULT),
+    Some(front_limit(ChunkProfile::DEFAULT))
+);
+parity!(
+    engine_sha256,
+    EngineStore,
+    Sha256,
+    |d: &Path| front(d, &Sha256, ChunkProfile::DEFAULT),
+    Some(front_limit(ChunkProfile::DEFAULT))
+);
+parity!(
+    engine_16mib_chunks,
+    EngineStore,
+    Blake3_256,
+    |d: &Path| front(d, &Blake3_256, big_profile()),
+    Some(front_limit(big_profile()))
 );
 
 #[test]
 fn both_stores_give_the_same_ids_for_the_same_bytes() {
-    let a = TempDir::new().unwrap();
-    let b = TempDir::new().unwrap();
-    let old = ChunkStore::open(a.path(), Options::default()).unwrap();
-    let new = EngineStore::open_dir(b.path(), FrontOptions::default()).unwrap();
-    for i in 0..100u64 {
-        let data = random((i as usize * 53) % 9000, 900 + i);
-        assert_eq!(old.put(&data).unwrap(), new.put(&data).unwrap(), "object {i}");
+    let cases: [(&'static dyn ObjectHasher, ChunkProfile); 3] =
+        [(&Blake3_256, ChunkProfile::DEFAULT), (&Sha256, ChunkProfile::DEFAULT), (&Blake3_256, big_profile())];
+    for (hasher, profile) in cases {
+        let a = TempDir::new().unwrap();
+        let b = TempDir::new().unwrap();
+        let old = old_store(a.path(), hasher, profile);
+        let new = front(b.path(), hasher, profile);
+        for i in 0..100u64 {
+            let data = random((i as usize * 53) % 9000, 900 + i);
+            let id = new.put(&data).unwrap();
+            assert_eq!(old.put(&data).unwrap(), id, "{} {profile}: object {i}", hasher.name());
+            assert_eq!(id, hasher.id(&data));
+        }
     }
+}
+
+// ── Hash and chunk profile of the front ───────────────────────────────────────
+
+use chunk_store::ChunkProfile;
+
+const MIB: usize = 1 << 20;
+
+/// The profile with chunks up to 16 MiB: 1/4/16 MiB.
+fn big_profile() -> ChunkProfile {
+    ChunkProfile::new(MIB as u32, 4 * MIB as u32, 16 * MIB as u32).unwrap()
+}
+
+/// A front in RAM with the hasher and profile of `opts`.
+fn front_with(hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> (EngineStore, TempDir) {
+    let tmp = TempDir::new().unwrap();
+    let m = Arc::new(MemShared::new());
+    let store = Store::new(m.clone(), m, tmp.path().join("scratch"));
+    let opts = FrontOptions { hasher, profile, ..FrontOptions::default() };
+    (EngineStore::new(store, opts).unwrap(), tmp)
+}
+
+/// `n` bytes of a seeded stream, 8 bytes for each step (fast in a debug build).
+fn random_fast(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut v = vec![0u8; n];
+    for c in v.chunks_mut(8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        c.copy_from_slice(&x.to_le_bytes()[..c.len()]);
+    }
+    v
+}
+
+#[test]
+fn a_stream_cut_with_a_16mib_profile_round_trips_through_the_front() {
+    let profile = big_profile();
+    let max = profile.max() as usize;
+    let (s, _tmp) = front_with(&Blake3_256, profile);
+    assert_eq!(s.tuning().pack_bytes, 64 * MIB, "16 MiB chunks give 64 MiB packs");
+    assert!(s.tuning().max_object >= max);
+    let data = random_fast(100 * MIB, 42);
+    // Cut as a streaming writer does: a window of 2 x max bytes, and all its
+    // chunks but the last (the end of the window may have cut it short).
+    let mut chunks: Vec<(ObjectId, std::ops::Range<usize>)> = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let end = (pos + 2 * max).min(data.len());
+        let mut ranges = profile.ranges(&data[pos..end]);
+        if end < data.len() {
+            ranges.pop();
+        }
+        let base = pos;
+        for r in ranges {
+            let r = base + r.start..base + r.end;
+            assert!(r.len() <= max, "a chunk of {} bytes", r.len());
+            chunks.push((s.put(&data[r.clone()]).unwrap(), r.clone()));
+            pos = r.end;
+        }
+    }
+    s.sync().unwrap();
+    assert_eq!(pos, data.len());
+    assert!(chunks.len() >= 5, "{} chunks", chunks.len());
+    assert!(chunks.iter().any(|(_, r)| r.len() > MIB), "the chunks are big");
+    for (id, r) in &chunks {
+        assert_eq!(&s.read(id).unwrap(), &data[r.clone()]);
+    }
+    s.close().unwrap();
+}
+
+#[test]
+fn zero_chunk_follows_the_profile_and_hash() {
+    let (s, _tmp) = front_with(&Sha256, big_profile());
+    let (ids, zeros) = s.zero_chunk();
+    assert_eq!(zeros.len(), 16 * MIB);
+    assert!(zeros.iter().all(|b| *b == 0));
+    assert_eq!(ids, &[Sha256.id(&vec![0u8; 16 * MIB])]);
+    assert_eq!(ids[0].tag(), 0x12);
+    assert_eq!(s.profile(), big_profile());
+    assert_eq!(s.hasher().name(), Sha256.name());
+    // The default front: BLAKE3 and 32 KiB.
+    let (d, _tmp) = front_with(&Blake3_256, ChunkProfile::DEFAULT);
+    assert_eq!(d.zero_chunk().1.len(), 32 * 1024);
+    assert_eq!(d.zero_chunk().0, [Blake3_256.id(&vec![0u8; 32 * 1024])]);
+}
+
+#[test]
+fn put_limit_follows_the_profile() {
+    let (d, _tmp) = front_with(&Blake3_256, ChunkProfile::DEFAULT);
+    assert!(matches!(d.put(&vec![1u8; 2 * MIB]), Err(Error::TooLarge(n)) if n == 2 * MIB));
+    assert!(d.put(&random_fast(MIB, 1)).is_ok(), "1 MiB is the limit of the default profile");
+    let (b, _tmp) = front_with(&Blake3_256, big_profile());
+    let two = random_fast(2 * MIB, 2);
+    let id = b.put(&two).unwrap();
+    assert_eq!(b.read(&id).unwrap(), two);
+    let full = random_fast(16 * MIB, 3);
+    let id = b.put(&full).unwrap();
+    assert_eq!(b.read(&id).unwrap(), full);
+    assert!(matches!(b.put(&vec![1u8; 16 * MIB + 1]), Err(Error::TooLarge(n)) if n == 16 * MIB + 1));
+}
+
+#[test]
+fn a_front_of_one_hash_refuses_the_ids_of_another_in_its_reads() {
+    let (s, _tmp) = front_with(&Sha256, ChunkProfile::DEFAULT);
+    let blake = Blake3_256.id(b"made with another hash");
+    assert!(s.read(&blake).is_err(), "an id that this store did not make");
+    assert!(!s.contains(&blake));
 }
 
 // ── The front only: errors, the lost lease, the read-only front ───────────────
@@ -331,7 +504,7 @@ fn the_read_only_front_refuses_writes_and_makes_no_lease() {
         id
     };
     assert!(leases_of(&m).is_empty(), "the writer gave its lease back");
-    let r = EngineStore::read_only(store).unwrap();
+    let r = EngineStore::read_only(store, chunk_store::DEFAULT_HASHER, chunk_store::ChunkProfile::DEFAULT).unwrap();
     assert!(leases_of(&m).is_empty(), "a reader makes no lease");
     assert_eq!(r.read(&id).unwrap(), random(900, 5));
     assert!(r.contains(&id));

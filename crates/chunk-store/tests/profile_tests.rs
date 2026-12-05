@@ -44,18 +44,19 @@ fn the_five_profiles_and_the_limits_are_accepted() {
     assert_eq!(chunk_ranges(&x), ChunkProfile::DEFAULT.ranges(&x));
 }
 
-/// The max is at most 1 MiB (`ChunkProfile::MAX_LIMIT`): a stream holds up
+/// The max is at most 16 MiB (`ChunkProfile::MAX_LIMIT`): a stream holds up
 /// to 2 x max bytes outside `--dirty-budget`, so the limit bounds that at
-/// about 2 MiB per streaming file. 64/256/1024 KiB is accepted; the same
-/// shape at 128/512/2048 KiB is refused only for the limit, and the
-/// message names it.
+/// about 32 MiB per streaming file. 64/256/1024 KiB and 1/4/16 MiB are
+/// accepted; the same shape at 2/8/32 MiB is refused only for the limit, and
+/// the message names it.
 #[test]
-fn the_max_is_at_most_1_mib() {
-    assert_eq!(ChunkProfile::MAX_LIMIT, MIB);
+fn a_16mib_profile_is_accepted_and_a_32mib_one_refused() {
+    assert_eq!(ChunkProfile::MAX_LIMIT, 16 * MIB);
     assert!(ChunkProfile::new(64 * KIB, 256 * KIB, 1024 * KIB).is_ok());
-    for (a, b, c) in [(128 * KIB, 512 * KIB, 2048 * KIB), (MIB, 4 * MIB, 16 * MIB)] {
+    assert!(ChunkProfile::new(MIB, 4 * MIB, 16 * MIB).is_ok());
+    for (a, b, c) in [(2 * MIB, 8 * MIB, 32 * MIB), (4 * MIB, 16 * MIB, 64 * MIB)] {
         let e = ChunkProfile::new(a, b, c).unwrap_err();
-        assert!(e.contains("1024 KiB") && e.contains("1 MiB"), "{a}/{b}/{c}: {e}");
+        assert!(e.contains("16384 KiB") && e.contains("16 MiB"), "{a}/{b}/{c}: {e}");
     }
 }
 
