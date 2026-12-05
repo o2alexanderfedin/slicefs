@@ -130,7 +130,7 @@ pub fn run_seed_full(
 
     // The branch of this host (the journal is in `local/`): the writer lease
     // is taken here, and the first commit goes to this branch.
-    let branch = crate::host::default_branch()?;
+    let branch = crate::host::selected_branch()?;
     let (node_io, log) = content::store_io_on_branch_unchecked(store_path, &branch, None)?;
     let io = Arc::new(Mutex::new(node_io));
     let meta_store = DictMetadataStore::new(io.clone());
