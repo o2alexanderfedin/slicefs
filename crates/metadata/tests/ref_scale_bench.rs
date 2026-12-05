@@ -108,7 +108,7 @@ fn build_bench(files: u64) -> Bench {
     store.attach_refs(RefsInit { owner: RefId::NIL, node_id: [0; 16], head: None, registry: Registry::new() });
     std::fs::create_dir_all(dir.path().join("segments")).unwrap();
     store.set_wal(create_wal(WalConfig::PerOp, dir.path(), 1).unwrap());
-    let objects = cs.stats().objects;
+    let objects = cs.put_counts().puts;
     Bench { dir, cs, store, spec, build, objects }
 }
 

@@ -1,11 +1,11 @@
 //! `seed` subcommand — imports a directory tree into a SliceFS CAS store.
 //!
 //! Walks the source directory recursively, stores file content in the chunk
-//! store (FastCDC + BLAKE3 in `packs/`),
+//! store (FastCDC + BLAKE3 in `pack/`),
 //! builds inode and directory records in `DictMetadataStore`, then writes a
 //! `RootUpdate` to `segments/segment-000001.seg` for crash-safe recovery.
 //!
-//! Metadata nodes and file content go to `packs/`; no `dictionary.bin` or `root.bin` files are
+//! Metadata nodes and file content go to `pack/`; no `dictionary.bin` or `root.bin` files are
 //! written.
 
 use std::path::Path;
@@ -38,8 +38,8 @@ const S_IFDIR: u32 = 0o040_000;
 /// Import a directory tree rooted at `source_dir` into a CAS store at `store_path`.
 ///
 /// Creates:
-/// - `<store_path>/packs/` — metadata nodes and file content (chunk store)
-/// - `<store_path>/index/` — the on-disk chunk index
+/// - `<store_path>/pack/` and the other engine spaces — metadata nodes and
+///   file content (the engine front of the chunk store)
 /// - `<store_path>/segments/segment-000001.seg` — root update segment
 ///
 /// `hash` is `--hash`: the write hash of the new objects (`None`: the
@@ -93,7 +93,7 @@ pub fn run_seed_with_salt(
         crate::header::check(store_path, crate::header::Want::Write)?;
         return Err(msg_store_has_data(store_path).into());
     }
-    // Then the store header: a new store gets it durably before `packs/`
+    // Then the store header: a new store gets it durably before `pack/`
     // and `segments/` exist (with the hash of `--hash` and the profile of
     // `--chunk-profile` and the salt of `--boundary-salt`); a store that
     // this build may not write, or that has another profile or salt, is
@@ -262,7 +262,7 @@ mod tests {
         tempfile::tempdir().expect("failed to create tempdir")
     }
 
-    /// Seed an empty directory — store/segments/ and store/packs/ are created (no dictionary.bin).
+    /// Seed an empty directory — store/segments/ and store/pack/ are created (no dictionary.bin).
     #[test]
     fn test_seed_empty_directory() {
         let store_dir = make_tempdir();
@@ -272,7 +272,7 @@ mod tests {
 
         let segs_dir = store_dir.path().join("segments");
         assert!(segs_dir.is_dir(), "segments/ must exist after seed");
-        assert!(store_dir.path().join("packs").is_dir(), "packs/ must exist after seed (metadata nodes)");
+        assert!(store_dir.path().join("pack").is_dir(), "pack/ must exist after seed (metadata nodes)");
         assert!(!store_dir.path().join("vt0").exists(), "nothing is stored in vt0/ any more");
 
         // dictionary.bin must NOT exist

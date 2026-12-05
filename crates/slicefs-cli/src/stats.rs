@@ -576,28 +576,32 @@ mod tests {
     fn stats_shows_the_header() {
         let dir = seeded_with("compat test-compat-feature r-test\nro_compat test-ro-feature r-test\n");
         let stats = store_stats(&dir.path().join("store")).unwrap();
-        assert_eq!(stats.format, Some(9));
-        assert_eq!((stats.flags.compat.len(), stats.flags.ro_compat.len(), stats.flags.incompat.len()), (1, 1, 1));
+        assert_eq!(stats.format, Some(10));
+        assert_eq!((stats.flags.compat.len(), stats.flags.ro_compat.len(), stats.flags.incompat.len()), (1, 1, 2));
         assert_eq!(stats.access, "read-only");
         let text = human_stats(&stats);
         let refs_line = format!("                   incompat {} (needs SliceFS {}; known here)", crate::header::REFS_FLAG, crate::header::REFS_RELEASE);
+        let engine_line = format!("                   incompat {} (needs SliceFS {}; known here)", crate::header::ENGINE_FLAG, crate::header::ENGINE_RELEASE);
         for line in [
-            "Store format     : 9",
+            "Store format     : 10",
             "Feature flags    : compat test-compat-feature (needs SliceFS r-test; unknown here)",
             "                   ro_compat test-ro-feature (needs SliceFS r-test; unknown here)",
             refs_line.as_str(),
+            engine_line.as_str(),
             "Access           : read-only",
         ] {
             assert!(text.lines().any(|l| l == line), "no line {line:?} in:\n{text}");
         }
         let v = serde_json::to_value(&stats).unwrap();
-        assert_eq!(v["format"], 9);
+        assert_eq!(v["format"], 10);
         assert_eq!(v["flags"]["compat"][0]["name"], "test-compat-feature");
         assert_eq!(v["flags"]["ro_compat"][0]["name"], "test-ro-feature");
         assert_eq!(v["flags"]["ro_compat"][0]["release"], "r-test");
         assert_eq!(v["flags"]["ro_compat"][0]["known"], false);
         assert_eq!(v["flags"]["incompat"][0]["name"], crate::header::REFS_FLAG);
         assert_eq!(v["flags"]["incompat"][0]["known"], true);
+        assert_eq!(v["flags"]["incompat"][1]["name"], crate::header::ENGINE_FLAG);
+        assert_eq!(v["flags"]["incompat"][1]["known"], true);
         assert_eq!(v["access"], "read-only");
     }
 
@@ -629,12 +633,13 @@ mod tests {
     }
 
     #[test]
-    fn stats_of_a_normal_store_shows_only_the_refs_flag() {
+    fn stats_of_a_normal_store_shows_only_the_refs_and_engine_flags() {
         let dir = seeded_with("");
         let stats = store_stats(&dir.path().join("store")).unwrap();
         let text = human_stats(&stats);
         let refs_line = format!("Feature flags    : incompat {} (needs SliceFS {}; known here)", crate::header::REFS_FLAG, crate::header::REFS_RELEASE);
-        for line in ["Store format     : 9", refs_line.as_str(), "Access           : read-write"] {
+        let engine_line = format!("                   incompat {} (needs SliceFS {}; known here)", crate::header::ENGINE_FLAG, crate::header::ENGINE_RELEASE);
+        for line in ["Store format     : 10", refs_line.as_str(), engine_line.as_str(), "Access           : read-write"] {
             assert!(text.lines().any(|l| l == line), "no line {line:?} in:\n{text}");
         }
         let v = serde_json::to_value(&stats).unwrap();

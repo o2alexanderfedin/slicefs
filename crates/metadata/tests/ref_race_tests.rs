@@ -1,5 +1,6 @@
-//! Forced interleavings of ref changes and a GC start (GC-02, protocol C). No sleeps.
-//! The tests that ran a whole mark and sweep are gone with the old GC (phase 41).
+//! Ref changes with protocol C (GC-02). No sleeps. The tests that began a GC
+//! (`gc_begin_full`) are gone with the old GC (phase 41): the engine front never
+//! has a GC that runs, so `put_ref` verifies a raw hash and publishes it.
 //!
 //! A ref made from a raw commit hash while a GC runs is refused with
 //! `GcRunning` (the GC took its roots before the ref, so a sweep may delete
@@ -88,46 +89,6 @@ fn head_moved_off_a() -> (tempfile::TempDir, Arc<chunk_store::ChunkStore>, BulkS
 }
 
 #[test]
-#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-fn a_raw_hash_ref_during_a_gc_is_refused_and_names_the_ref() {
-    let (dir, cs, _spec, store, a, _a_root) = head_moved_off_a();
-    let (len, epoch, files) = (store.registry().len(), store.registry_epoch(), segments_listing(dir.path()));
-
-    cs.gc_begin_full().unwrap();
-    let entry = tag_entry(a, 7);
-    let id = entry.id;
-    let err = store.put_ref(entry).unwrap_err();
-    match &err {
-        RefChangeError::GcRunning { id: got, name, target } => {
-            assert_eq!(*got, id);
-            assert_eq!(name.as_deref(), Some("t7"));
-            assert_eq!(*target, a);
-        }
-        other => panic!("expected GcRunning, got {other:?}"),
-    }
-    let text = err.to_string();
-    assert!(text.contains(&id.to_string()), "the text names the ref id: {text}");
-    assert!(text.contains("(t7)"), "the text names the ref name: {text}");
-    assert_eq!(store.registry().len(), len, "the registry is unchanged");
-    assert_eq!(store.registry_epoch(), epoch, "the registry epoch is unchanged");
-    assert_eq!(segments_listing(dir.path()), files, "no segment file changed");
-    cs.gc_abort();
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-fn a_raw_hash_ref_after_the_gc_is_made() {
-    let (_dir, cs, _spec, store, a, _a_root) = head_moved_off_a();
-    cs.gc_begin_full().unwrap();
-    assert!(matches!(store.put_ref(tag_entry(a, 7)), Err(RefChangeError::GcRunning { .. })));
-    cs.gc_abort();
-    assert!(!cs.gc_state().active);
-
-    store.put_ref(tag_entry(a, 7)).expect("the same ref is made once the GC ended");
-    assert_eq!(store.registry().get(&tag_entry(a, 7).id).map(|e| e.target), Some(a));
-}
-
-#[test]
 fn not_a_commit_names_the_ref() {
     let (_dir, _cs, _spec, store) = bulk_loaded(10);
     let err = store.put_ref(tag_entry(ObjectKey::example(5), 5)).unwrap_err();
@@ -135,60 +96,11 @@ fn not_a_commit_names_the_ref() {
     assert!(err.to_string().contains("(t5)"), "{err}");
 }
 
-/// Set the verify hook of `store` to run `f` on its first call only; the
-/// counter of the calls is returned.
-fn hook_once(store: &Arc<DictMetadataStore>, f: impl Fn() + Send + Sync + 'static) -> Arc<AtomicUsize> {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&calls);
-    store.test_set_ref_verify_hook(Some(Arc::new(move || {
-        if seen.fetch_add(1, Ordering::SeqCst) == 0 {
-            f();
-        }
-    })));
-    calls
-}
-
 /// A store whose head moved off A, in an `Arc` (a hook holds the store).
 #[allow(clippy::type_complexity, reason = "a test fixture tuple")]
 fn shared_head_moved_off_a() -> (tempfile::TempDir, Arc<chunk_store::ChunkStore>, Arc<DictMetadataStore>, ObjectKey) {
     let (dir, cs, _spec, store, a, _a_root) = head_moved_off_a();
     (dir, cs, Arc::new(store), a)
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-fn a_gc_that_begins_between_verify_and_publish_refuses_the_ref() {
-    let (dir, cs, store, a) = shared_head_moved_off_a();
-    let (len, epoch, files) = (store.registry().len(), store.registry_epoch(), segments_listing(dir.path()));
-    let hcs = Arc::clone(&cs);
-    hook_once(&store, move || {
-        hcs.gc_begin_full().unwrap();
-    });
-
-    let entry = tag_entry(a, 8);
-    let id = entry.id;
-    let err = store.put_ref(entry).unwrap_err();
-    store.test_set_ref_verify_hook(None);
-    assert!(matches!(&err, RefChangeError::GcRunning { id: got, .. } if *got == id), "{err:?}");
-    assert!(err.to_string().contains("(t8)"), "{err}");
-    cs.gc_abort();
-    assert_eq!((store.registry().len(), store.registry_epoch(), segments_listing(dir.path())), (len, epoch, files));
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-fn a_gc_that_began_and_ended_during_the_verify_makes_put_ref_verify_again() {
-    let (_dir, cs, store, a) = shared_head_moved_off_a();
-    let hcs = Arc::clone(&cs);
-    let calls = hook_once(&store, move || {
-        hcs.gc_begin_full().unwrap();
-        hcs.gc_abort();
-    });
-
-    store.put_ref(tag_entry(a, 8)).expect("a GC that swept nothing does not refuse the ref");
-    store.test_set_ref_verify_hook(None);
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "the closure was verified twice");
-    assert_eq!(store.registry().get(&tag_entry(a, 8).id).map(|e| e.target), Some(a));
 }
 
 #[test]
@@ -205,61 +117,6 @@ fn the_free_path_never_walks() {
     store.put_ref(tag_entry(store.head_commit().unwrap(), 2)).expect("a ref at the head");
     store.put_ref(tag_entry(a, 3)).expect("a ref at a named target");
     assert_eq!(calls.load(Ordering::SeqCst), 0, "the free path ran no verify");
-}
-
-/// Set the verify hook of `store` to run `f` with the number of the call (0
-/// first) on every call.
-fn hook_each(store: &Arc<DictMetadataStore>, f: impl Fn(usize) + Send + Sync + 'static) {
-    let calls = Arc::new(AtomicUsize::new(0));
-    store.test_set_ref_verify_hook(Some(Arc::new(move || f(calls.fetch_add(1, Ordering::SeqCst)))));
-}
-
-/// Review WR-03: a GC that begins and ends during each of the two verifies
-/// refuses the ref at the retry limit. No GC runs then, so the error says
-/// that the GC state changed before the write of the ref (retry later), not
-/// that a GC is running; it still names the ref.
-#[test]
-#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-fn a_gc_during_each_verify_refuses_the_ref_with_a_changed_state_error() {
-    let (dir, cs, store, a) = shared_head_moved_off_a();
-    let (len, epoch, files) = (store.registry().len(), store.registry_epoch(), segments_listing(dir.path()));
-    let hcs = Arc::clone(&cs);
-    hook_each(&store, move |_| {
-        hcs.gc_begin_full().unwrap();
-        hcs.gc_abort();
-    });
-
-    let entry = tag_entry(a, 8);
-    let id = entry.id;
-    let err = store.put_ref(entry).unwrap_err();
-    store.test_set_ref_verify_hook(None);
-    assert!(!cs.gc_state().active, "no GC runs");
-    assert!(matches!(&err, RefChangeError::GcChangedDuringVerify { id: got, .. } if *got == id), "{err:?}");
-    let text = err.to_string();
-    assert!(text.contains(&id.to_string()) && text.contains("(t8)"), "the error names the ref: {text}");
-    assert!(!text.contains("is running"), "no GC runs, the text must not say one does: {text}");
-    assert!(text.contains("the GC state changed before the write of the ref") && text.contains("retry"), "{text}");
-    assert_eq!((store.registry().len(), store.registry_epoch(), segments_listing(dir.path())), (len, epoch, files));
-}
-
-/// At the retry limit a GC that is still running gives `GcRunning`.
-#[test]
-#[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-fn a_gc_still_running_at_the_retry_limit_is_gc_running() {
-    let (_dir, cs, store, a) = shared_head_moved_off_a();
-    let hcs = Arc::clone(&cs);
-    hook_each(&store, move |n| {
-        hcs.gc_begin_full().unwrap();
-        if n == 0 {
-            hcs.gc_abort();
-        }
-    });
-
-    let err = store.put_ref(tag_entry(a, 8)).unwrap_err();
-    store.test_set_ref_verify_hook(None);
-    assert!(cs.gc_state().active);
-    assert!(matches!(err, RefChangeError::GcRunning { .. }), "{err:?}");
-    cs.gc_abort();
 }
 
 /// F12 (35-05): `update_ref` applies its change to the entry of the registry

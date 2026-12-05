@@ -482,14 +482,14 @@ fn a_small_change_adds_only_the_changed_chunks() {
     let old_root = root_of(&fs, ino);
     let old = objects_of(&fs, &old_root);
     let old_model = model.clone();
-    let cas_before = fs.content().stats().raw_bytes;
+    let cas_before = fs.content().put_counts().bytes;
 
     small_change(&fs, ino, &mut model);
     let new_root = root_of(&fs, ino);
     assert_ne!(new_root, old_root);
     let new = objects_of(&fs, &new_root);
     let added = new.difference(&old).count();
-    let growth = fs.content().stats().raw_bytes - cas_before;
+    let growth = fs.content().put_counts().bytes - cas_before;
     eprintln!("a_small_change_adds_only_the_changed_chunks: {added} new objects, CAS +{growth} bytes");
     assert!(added <= 12, "{added} objects that the old root does not have");
     assert!(growth < MIB, "CAS grew by {growth} bytes");

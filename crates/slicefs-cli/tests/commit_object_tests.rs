@@ -97,9 +97,9 @@ fn seed_makes_a_node_and_one_default_branch() {
     let store = dir.path().join("store");
     seed::run_seed(&store, &source(dir.path()), None).unwrap();
 
-    // The header: format 9, a node line of 32 lowercase hex digits and the flag.
+    // The header: format 10, a node line of 32 lowercase hex digits and the flag.
     let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
-    assert!(text.starts_with("slicefs-store 9 "), "{text}");
+    assert!(text.starts_with("slicefs-store 10 "), "{text}");
     let node_lines: Vec<&str> = text.lines().filter(|l| l.starts_with("node ")).collect();
     assert_eq!(node_lines.len(), 1, "{text}");
     let hex = node_lines[0].strip_prefix("node ").unwrap();

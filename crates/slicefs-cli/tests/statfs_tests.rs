@@ -181,23 +181,25 @@ fn test_physical_bytes_nonzero_after_write() {
     fs.test_write(fh, 0, b"some data content here").expect("write");
     fs.test_release(ino, fh).expect("release");
 
-    // Physical bytes: actual bytes in the pack files on disk.
-    let vt0_path = dir.path().join("packs");
-    let physical_bytes: u64 = if vt0_path.exists() {
-        std::fs::read_dir(&vt0_path)
-            .unwrap()
-            .flatten()
-            .filter_map(|e| e.metadata().ok())
-            .filter(|m| m.is_file())
-            .map(|m| m.len())
-            .sum()
-    } else {
-        0
-    };
+    // Physical bytes: actual bytes in the pack files on disk. The engine
+    // writes a pack at the sync, not at each put.
+    fs.content().sync().expect("sync");
+    // The pack files are `pack/<writer>/<number>-<length>`.
+    let mut physical_bytes = 0u64;
+    let mut todo = vec![dir.path().join("pack")];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => todo.push(e.path()),
+                Ok(m) => physical_bytes += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
 
     assert!(
         physical_bytes > 0,
-        "physical bytes should be > 0 after writing a file (packs/ must contain data)"
+        "physical bytes should be > 0 after writing a file (pack/ must contain data)"
     );
 }
 

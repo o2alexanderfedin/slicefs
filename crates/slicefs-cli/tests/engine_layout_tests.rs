@@ -3,10 +3,15 @@
 //! incompat flag `engine`; the hash and the chunk profile of the store reach
 //! the front; a store of a format below 10 is refused by its number.
 
+mod common;
+
 use std::path::Path;
 
+use chunk_store::{ChunkProfile, ObjectHasher, ObjectId};
+use slicefs_cli::header::{self, FORMAT_FILE};
 use slicefs_cli::mount::{start, StartArgs};
-use slicefs_cli::seed;
+use slicefs_cli::{content, gc, rehash, scrub, seed, stats};
+use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
 
 /// A source tree of a few files, some in a directory, some with many chunks.
@@ -38,23 +43,18 @@ fn data(seed: u64, n: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Read a file of the store as a mount does, with no FUSE: start the mount
-/// code, look the path up, read it, stop.
+fn names(files: &[(String, Vec<u8>)]) -> Vec<String> {
+    files.iter().map(|(n, _)| n.clone()).collect()
+}
+
+/// Read the files of the store as a mount does, with no FUSE: start the mount
+/// code, look each path up, read it, stop.
 fn read_all(store: &Path, paths: &[String]) -> Vec<Vec<u8>> {
     let started = start(store, &StartArgs::default(), None).unwrap();
     let out = paths
         .iter()
         .map(|p| {
-            let mut ino = 1;
-            let mut attr = None;
-            for part in p.split('/') {
-                let (i, a) = started.fs.test_lookup(ino, part).unwrap_or_else(|e| panic!("{p}: {e:?}"));
-                (ino, attr) = (i, Some(a));
-            }
-            let size = attr.unwrap().size;
-            if size == 0 {
-                return Vec::new();
-            }
+            let (ino, size) = lookup(&started, p);
             let mut got = Vec::new();
             while (got.len() as u64) < size {
                 let n = (size - got.len() as u64).min(1 << 20) as u32;
@@ -67,8 +67,20 @@ fn read_all(store: &Path, paths: &[String]) -> Vec<Vec<u8>> {
     out
 }
 
-fn names(files: &[(String, Vec<u8>)]) -> Vec<String> {
-    files.iter().map(|(n, _)| n.clone()).collect()
+/// The inode and the size of the file at `path` of a started mount.
+fn lookup(started: &slicefs_cli::mount::Started, path: &str) -> (u64, u64) {
+    let mut ino = 1;
+    let mut size = 0;
+    for part in path.split('/') {
+        let (i, attr) = started.fs.test_lookup(ino, part).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        (ino, size) = (i, attr.size);
+    }
+    (ino, size)
+}
+
+/// The text of the FORMAT file of `store`.
+fn format_text(store: &Path) -> String {
+    std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap()
 }
 
 #[test]
@@ -83,7 +95,7 @@ fn a_new_store_has_engine_spaces_and_no_old_files() {
         assert!(!store.join(old).exists(), "a new store has no {old}");
     }
     // The engine has files in pack/, and the head log is still in segments/.
-    assert!(std::fs::read_dir(store.join("pack")).unwrap().next().is_some(), "pack/ holds the objects");
+    assert!(!common::pack_state(&store).is_empty(), "pack/ holds the objects");
     assert!(store.join("segments").is_dir());
 
     // The offline read (the path of a mount, with no FUSE) gives every file.
@@ -95,4 +107,216 @@ fn a_new_store_has_engine_spaces_and_no_old_files() {
     for old in ["packs", "index", "MANIFEST", "TRUST"] {
         assert!(!store.join(old).exists(), "a read made {old}");
     }
+}
+
+#[test]
+fn a_new_store_says_format_10_with_the_engine_flag() {
+    let dir = TempDir::new().unwrap();
+    source(dir.path());
+    let store = dir.path().join("store");
+    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    let text = format_text(&store);
+    assert!(text.starts_with("slicefs-store 10 "), "{text}");
+    let flag = format!("incompat {} {}", header::ENGINE_FLAG, header::ENGINE_RELEASE);
+    assert!(text.lines().any(|l| l == flag), "no line {flag:?} in {text}");
+    assert_eq!(header::FORMAT_NUMBER, 10);
+    let h = header::parse(&store, &text).unwrap();
+    assert_eq!((h.format, h.hash()), (10, Some("blake3-256")));
+}
+
+/// The ids of the objects of a file.
+fn file_ids(store: &Path, path: &str) -> Vec<ObjectId> {
+    let started = start(store, &StartArgs::default(), None).unwrap();
+    let (ino, _) = lookup(&started, path);
+    let cs = std::sync::Arc::clone(started.fs.content());
+    let mut ids = Vec::new();
+    for key in started.fs.meta().get_manifest(ino).unwrap() {
+        ids.extend(chunk_store::file::file_objects(&cs, metadata::store_io::to_id(&key)).unwrap());
+    }
+    started.stop();
+    ids
+}
+
+#[test]
+fn a_sha256_store_with_16mib_chunks_round_trips() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    // 100 MiB of bytes that do not compress, so the chunks are big.
+    let big = data(7, 100 << 20);
+    std::fs::write(src.join("big.bin"), &big).unwrap();
+    let store = dir.path().join("store");
+    let profile = ChunkProfile::new(1 << 20, 4 << 20, 16 << 20).unwrap();
+    seed::run_seed_with(&store, &src, Some("sha256"), Some(profile)).unwrap();
+
+    let text = format_text(&store);
+    assert!(text.lines().any(|l| l == "hash sha256"), "{text}");
+    assert!(text.lines().any(|l| l == "chunks 1048576 4194304 16777216"), "{text}");
+
+    let got = read_all(&store, &["big.bin".to_string()]);
+    assert!(got[0] == big, "the 100 MiB file reads back");
+
+    let ids = file_ids(&store, "big.bin");
+    assert!(ids.len() >= 4, "{} objects", ids.len());
+    let sha = chunk_store::hash::Sha256.tag();
+    assert!(ids.iter().all(|id| id.tag() == sha), "every id of the file has the SHA-256 tag");
+    // The store cut big chunks: the 4/8/32 KiB profile would make about
+    // 12,800 objects for 100 MiB.
+    assert!(ids.len() < 400, "{} objects for 100 MiB", ids.len());
+}
+
+/// A directory that holds a FORMAT of the number `n` and nothing else.
+fn old_store(n: u32) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let text = format!("slicefs-store {n} (an older store)\nnode 000102030405060708090a0b0c0d0e0f\nincompat refs v2.5\nhash blake3-256\n");
+    std::fs::write(dir.path().join(FORMAT_FILE), text).unwrap();
+    std::fs::create_dir_all(dir.path().join("segments")).unwrap();
+    dir
+}
+
+/// Every command that opens a store, as (name, error text or None).
+fn open_commands(store: &Path, scratch: &Path) -> Vec<(&'static str, Option<String>)> {
+    let e = |r: Result<(), Box<dyn std::error::Error>>| r.err().map(|e| e.to_string());
+    let io = |r: std::io::Result<content::Content>| r.err().map(|e| e.to_string());
+    vec![
+        ("content::open", io(content::open(store))),
+        ("content::open_read_only", io(content::open_read_only(store))),
+        ("mount start", start(store, &StartArgs::default(), None).err().map(|e| e.to_string())),
+        ("scrub", e(scrub::run_scrub(store, false))),
+        ("stats", stats::store_stats(store).err().map(|e| e.to_string())),
+        ("gc", gc::gc_report(store).err().map(|e| e.to_string())),
+        ("seed", e(seed::run_seed(store, scratch, None))),
+        ("rehash", rehash::run_rehash(store, Some(&scratch.join("copy")), Some("sha256"), None, false).err().map(|e| e.to_string())),
+    ]
+}
+
+#[test]
+fn a_format_9_store_is_refused_by_number() {
+    for n in [4, 7, 9] {
+        let dir = old_store(n);
+        let scratch = TempDir::new().unwrap();
+        let before = format_text(dir.path());
+        for (name, err) in open_commands(dir.path(), scratch.path()) {
+            let err = err.unwrap_or_else(|| panic!("format {n}: {name} opened the store"));
+            assert!(err.contains(&format!("store format {n} is not supported")), "format {n}: {name}: {err}");
+            assert!(err.contains("no migration tool"), "format {n}: {name}: {err}");
+        }
+        assert_eq!(format_text(dir.path()), before, "a refusal does not change the header");
+        assert!(!dir.path().join("pack").exists(), "format {n}: a refusal makes no engine space");
+    }
+    // A newer number has its own text.
+    let dir = old_store(11);
+    let err = content::open(dir.path()).err().expect("refused").to_string();
+    assert!(err.contains("newer SliceFS") && err.contains("store format 11"), "{err}");
+}
+
+/// A store whose header has the unknown hash or the profile above 16 MiB.
+#[test]
+fn an_unknown_hash_and_a_profile_above_16mib_are_refused_with_their_name() {
+    let dir = TempDir::new().unwrap();
+    source(dir.path());
+    let store = dir.path().join("store");
+    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    let good = format_text(&store);
+
+    // An unknown hash: every open names it.
+    std::fs::write(store.join(FORMAT_FILE), good.replace("hash blake3-256", "hash md5-fast")).unwrap();
+    for (name, err) in [
+        ("content::open", content::open(&store).err().map(|e| e.to_string())),
+        ("content::open_read_only", content::open_read_only(&store).err().map(|e| e.to_string())),
+        ("mount start", start(&store, &StartArgs::default(), None).err().map(|e| e.to_string())),
+    ] {
+        let err = err.unwrap_or_else(|| panic!("{name}: an unknown hash opened"));
+        assert!(err.contains("md5-fast"), "{name}: {err}");
+    }
+
+    // A profile with a max chunk of 32 MiB: the header line is refused.
+    let flag = format!("ro_compat {} {}\n", header::CHUNK_PROFILE_FLAG, header::CHUNK_PROFILE_RELEASE);
+    std::fs::write(store.join(FORMAT_FILE), format!("{good}chunks 1048576 4194304 33554432\n{flag}")).unwrap();
+    for (name, err) in [
+        ("content::open", content::open(&store).err().map(|e| e.to_string())),
+        ("mount start", start(&store, &StartArgs::default(), None).err().map(|e| e.to_string())),
+    ] {
+        let err = err.unwrap_or_else(|| panic!("{name}: a 32 MiB profile opened"));
+        assert!(err.contains("bad chunks line") && err.contains("33554432"), "{name}: {err}");
+    }
+    // The largest profile that is allowed (max 16 MiB) opens.
+    std::fs::write(store.join(FORMAT_FILE), format!("{good}chunks 1048576 4194304 16777216\n{flag}")).unwrap();
+    content::open(&store).unwrap();
+}
+
+#[test]
+fn a_hash_option_that_differs_from_the_store_is_refused_and_names_rehash() {
+    let dir = TempDir::new().unwrap();
+    source(dir.path());
+    let store = dir.path().join("store");
+    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    let before = format_text(&store);
+    let err = content::select_hash(&store, Some("sha256")).unwrap_err().to_string();
+    assert!(err.contains("has the hash blake3-256") && err.contains("slicefs rehash --to sha256"), "{err}");
+    let args = StartArgs { hash: Some("sha256".to_string()), ..StartArgs::default() };
+    let err = start(&store, &args, None).err().expect("a mount with another hash is refused").to_string();
+    assert!(err.contains("slicefs rehash --to sha256"), "{err}");
+    assert_eq!(format_text(&store), before, "a refusal does not change the header");
+    // The same hash is accepted.
+    content::select_hash(&store, Some("blake3-256")).unwrap();
+}
+
+/// Write 2 MB of text-like bytes through a mount that uses the zstd level
+/// `level`, and give the growth of `pack/` in bytes.
+fn pack_growth_at_level(level: i32) -> u64 {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let store = dir.path().join("store");
+    seed::run_seed(&store, &src, None).unwrap();
+    let size = |s: &Path| common::pack_state(s).iter().map(|(_, n)| n).sum::<u64>();
+    let before = size(&store);
+    // Words of a small alphabet in a random order: zstd finds more of the
+    // structure at a high level.
+    let words: [&[u8]; 8] = [b"slice ", b"store ", b"chunk ", b"object ", b"engine ", b"pack ", b"hash ", b"zstd "];
+    let text: Vec<u8> = data(5, 600_000).iter().flat_map(|b| words[usize::from(*b) % words.len()].iter().copied()).take(2_000_000).collect();
+    let args = StartArgs { zstd_level: level, ..StartArgs::default() };
+    let started = start(&store, &args, None).unwrap();
+    let (ino, fh) = started.fs.test_create(1, "text.txt", 0o644, 0, 0, 0).unwrap();
+    for (i, piece) in text.chunks(64 << 10).enumerate() {
+        started.fs.test_write(fh, (i * (64 << 10)) as u64, piece).unwrap();
+    }
+    started.fs.test_release(ino, fh).unwrap();
+    started.fs.meta().commit().unwrap();
+    started.stop();
+    size(&store) - before
+}
+
+#[test]
+fn compression_sets_the_engine_level() {
+    let low = pack_growth_at_level(1);
+    let high = pack_growth_at_level(19);
+    assert!(low > 0 && high > 0, "{low} {high}");
+    assert!(high < low, "level 19 stores less than level 1: {high} against {low} bytes");
+}
+
+#[test]
+fn cache_size_warns_it_has_no_effect() {
+    let dir = TempDir::new().unwrap();
+    // A store that does not exist: the mount stops at its checks, after the
+    // note, and never reaches FUSE.
+    let (store, mnt) = (dir.path().join("missing"), dir.path().join("mnt"));
+    std::fs::create_dir_all(&mnt).unwrap();
+    let run = |extra: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs"))
+            .arg("mount")
+            .arg(&mnt)
+            .arg("--store")
+            .arg(&store)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "the mount of a missing store fails");
+        String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout)
+    };
+    let note = "--cache-size has no effect: the store keeps no object cache";
+    assert!(run(&["--cache-size", "1048576"]).contains(note));
+    assert!(!run(&[]).contains(note), "the default prints no note");
+    assert!(!run(&["--cache-size", "0"]).contains(note), "0 is the default");
 }

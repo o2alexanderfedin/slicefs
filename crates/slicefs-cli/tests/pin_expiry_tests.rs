@@ -352,10 +352,10 @@ fn ref_records(store: &Path) -> usize {
 }
 
 /// What a refused command must not change: the registry (as its checkpoint
-/// bytes), the head, the number of ref records and the number of objects.
-fn state_of(store: &Path) -> (Vec<u8>, ObjectKey, usize, u64) {
+/// bytes), the head, the number of ref records and the pack files (what a command that writes no object leaves as it was).
+fn state_of(store: &Path) -> (Vec<u8>, ObjectKey, usize, Vec<(String, u64)>) {
     let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
-    (state.registry.encode_checkpoint(), state.head.unwrap().commit, ref_records(store), content::open_read_only(store).unwrap().stats().objects)
+    (state.registry.encode_checkpoint(), state.head.unwrap().commit, ref_records(store), common::pack_state(store))
 }
 
 /// PIN-01: a full commit hash (66 hex digits) makes a pin, in lower or upper

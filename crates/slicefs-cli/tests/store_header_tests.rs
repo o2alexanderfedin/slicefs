@@ -177,7 +177,8 @@ fn data_and_no_header_is_refused_at_every_open_point() {
     assert_eq!(tree(&store), before, "no header is written");
 }
 
-/// [Number]: a format-6 store is refused with the older-SliceFS message.
+/// [Number]: a format-6 store is refused with its number and the words
+/// "no migration tool".
 #[test]
 fn a_format_6_store_is_refused() {
     let dir = seeded();
@@ -189,11 +190,11 @@ fn a_format_6_store_is_refused() {
         ("mount", mount(&store, &StartArgs::default())),
         ("stats", stats::run_stats(&store, false).map_err(|e| e.to_string())),
     ];
-    assert_refused(&results, &["older SliceFS (store format 6, no feature flags)"]);
+    assert_refused(&results, &["store format 6 is not supported", "no migration tool"]);
 }
 
 /// [Number]: a format-7 store (made by release v2.3.0) is refused by every
-/// command, with the message that names the upgrade page; no file changes
+/// command, with the message that names its number and the upgrade page; no file changes
 /// and no lock file is left.
 #[test]
 fn a_format_7_store_is_refused() {
@@ -206,14 +207,14 @@ fn a_format_7_store_is_refused() {
     let mut all = write_commands(dir.path());
     all.extend(read_commands(dir.path()));
     all.push(("mount", mount(&store, &StartArgs::default())));
-    assert_refused(&all, &["store format 7, flat metadata maps", "docs/user/upgrade.md"]);
+    assert_refused(&all, &["store format 7 is not supported", "no migration tool", "docs/user/upgrade.md"]);
     assert_eq!(tree(&store), before, "the store tree does not change");
 }
 
 /// REG-03, D9: a format-8 store (no commits, no refs) is refused by every
 /// command with a text that names its format; no file changes and no lock
-/// file is left. A format 9 header with no node line or no refs flag is
-/// refused too.
+/// file is left. A format 10 header with no node line, no refs flag or no
+/// engine flag is refused too.
 #[test]
 fn a_format_8_store_is_refused() {
     let dir = seeded();
@@ -225,11 +226,11 @@ fn a_format_8_store_is_refused() {
     let mut all = write_commands(dir.path());
     all.extend(read_commands(dir.path()));
     all.push(("mount", mount(&store, &StartArgs::default())));
-    assert_refused(&all, &["store format 8"]);
+    assert_refused(&all, &["store format 8 is not supported"]);
     assert_eq!(tree(&store), before, "the store tree does not change");
 
-    // A format 9 header without its node line, and one without the flag.
-    for drop_prefix in ["node ", "incompat refs"] {
+    // A format 10 header without its node line, and one without each flag.
+    for drop_prefix in ["node ", "incompat refs", "incompat engine"] {
         let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with(drop_prefix)).collect();
         std::fs::write(store.join(FORMAT_FILE), kept.join("\n") + "\n").unwrap();
         let results = [("mount", mount(&store, &StartArgs::default())), ("stats", stats::run_stats(&store, false).map_err(|e| e.to_string()))];
@@ -303,7 +304,8 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
 }
 
 /// [Durable first]: seed into a new directory writes the header of a new
-/// store (format 9, a random node ID and the refs flag, the default hash).
+/// store (format 10, a random node ID, the refs and engine flags, the default
+/// hash).
 #[test]
 fn seed_writes_the_header_first() {
     let dir = seeded();

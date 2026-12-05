@@ -712,6 +712,7 @@ pub(crate) mod tests {
         let cs = open(d.path()).unwrap();
         let k = put_all(&cs, b"hello").unwrap();
         assert_eq!(get_all(&cs, &k).unwrap(), b"hello");
+        cs.sync().unwrap();
         drop(cs);
         let text = std::fs::read_to_string(d.path().join(FORMAT_FILE)).unwrap();
         let node = header::parse(d.path(), &text).unwrap().node().expect("a node line");

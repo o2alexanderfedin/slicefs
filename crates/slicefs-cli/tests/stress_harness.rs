@@ -2074,14 +2074,14 @@ fn s7_budget_baseline() {
     // Serialize on is the Phase 18 baseline form. With serialize off the writers
     // run in parallel (Phase 19 removed the cross-file take-out). The flusher
     // form has serialize off.
-    // `S7_STORE_WAIT_MS` (0: the store default, 10 s) shortens the wait of a store
-    // call for a slow background sync, so that an ordinary run meets a busy
-    // store often (issue #170): the writes and the flusher must go on.
+    // `S7_STORE_WAIT_MS` made a slow background sync of the old store a busy
+    // store (issue #170). The engine front has no store wait, so the value is
+    // read, printed and ignored.
     let store_wait_ms = env_num("S7_STORE_WAIT_MS", 0, 0, 60_000);
-    let mut store_opts = chunk_store::Options::default();
     if store_wait_ms > 0 {
-        store_opts.store_wait = Duration::from_millis(store_wait_ms);
+        eprintln!("S7_STORE_WAIT_MS is ignored: the engine front has no store wait");
     }
+    let store_opts = chunk_store::Options::default();
     let ctx = spike_ctx_with(serialize, seed, threads, WalConfig::PerOp, store_opts);
     let files: Vec<(u64, u64)> = (0..threads).map(|t| create_file(&ctx.fs, ROOT, &format!("s7-{t}"), seed)).collect();
     let blocks = file_mib as usize * MIB_BLOCKS;

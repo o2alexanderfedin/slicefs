@@ -121,3 +121,9 @@ same file in the base branch.
 | 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | root_list_shows_the_new_parent_of_a_clone_after_a_rehash | renamed to root_list_shows_the_new_parent_of_a_clone_in_the_copy (rehash writes a copy) |
 | 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | round_trip_mixed_store_ends_with_one_hash | renamed to round_trip_mixed_store_copies_to_one_hash (rehash writes a copy) |
 | 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | verify_a_damaged_object_stops_before_the_switch | renamed to a_read_error_in_the_source_fails_and_leaves_dst_not_done (rehash writes a copy) |
+| 41-12 | crates/metadata/tests/ref_race_tests.rs | a_raw_hash_ref_during_a_gc_is_refused_and_names_the_ref | old GC state (`gc_begin_full`): the front has no GC that runs, so `put_ref` never gives `GcRunning` |
+| 41-12 | crates/metadata/tests/ref_race_tests.rs | a_raw_hash_ref_after_the_gc_is_made | old GC state (`gc_begin_full`, `gc_abort`): the front has no GC that runs |
+| 41-12 | crates/metadata/tests/ref_race_tests.rs | a_gc_that_begins_between_verify_and_publish_refuses_the_ref | old GC start between verify and publish: the front has no GC that begins |
+| 41-12 | crates/metadata/tests/ref_race_tests.rs | a_gc_that_began_and_ended_during_the_verify_makes_put_ref_verify_again | old GC start and end during the verify: the front has no GC that begins |
+| 41-12 | crates/metadata/tests/ref_race_tests.rs | a_gc_during_each_verify_refuses_the_ref_with_a_changed_state_error | old GC start during each verify: the front has no GC that begins |
+| 41-12 | crates/metadata/tests/ref_race_tests.rs | a_gc_still_running_at_the_retry_limit_is_gc_running | old GC that still runs at the retry limit: the front has no GC that runs |

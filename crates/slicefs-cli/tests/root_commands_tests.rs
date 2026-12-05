@@ -569,10 +569,10 @@ fn listed(store: &Path, id: &RefId) -> serde_json::Value {
 
 /// What an offline property change must not touch: the head commit, the
 /// target of every ref, and the number of objects of the closed store.
-fn identity(store: &Path) -> (slicefs_traits::key::ObjectKey, Vec<(RefId, slicefs_traits::key::ObjectKey)>, u64) {
+fn identity(store: &Path) -> (slicefs_traits::key::ObjectKey, Vec<(RefId, slicefs_traits::key::ObjectKey)>, Vec<(String, u64)>) {
     let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
     let targets = state.registry.iter().map(|e| (e.id, e.target)).collect();
-    let objects = content::open_read_only(store).unwrap().stats().objects;
+    let objects = common::pack_state(store);
     (state.head.unwrap().commit, targets, objects)
 }
 

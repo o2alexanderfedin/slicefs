@@ -1,6 +1,8 @@
-//! A change of the write hash (`--hash`): the store records it, new objects
-//! carry the new tag, old files stay readable, directory lookups still work
-//! (name keys are always BLAKE3-256), and online GC handles both tags.
+//! The hash of a store (`--hash`): a new store records it, every object has its
+//! tag, and a store has one hash for all its life (phase 41): another `--hash`
+//! on an existing store is refused (`engine_layout_tests.rs`), and `slicefs
+//! rehash` makes a copy with another hash. Directory lookups use name keys that
+//! are always BLAKE3-256.
 //! The second hash is `test-keyed-blake3` (the `test-hasher` feature of
 //! `chunk-store`, on in the dev-dependencies).
 
@@ -14,7 +16,7 @@ use metadata::store::DictMetadataStore;
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::content::{self, FORMAT, FORMAT_FILE};
 use slicefs_cli::filesystem::SliceFsFilesystem;
-use slicefs_cli::header::{self, node_hex, HASH_SHA256_FLAG, HASH_SHA256_RELEASE, REFS_FLAG, REFS_RELEASE};
+use slicefs_cli::header::{self, node_hex, ENGINE_FLAG, ENGINE_RELEASE, HASH_SHA256_FLAG, HASH_SHA256_RELEASE, REFS_FLAG, REFS_RELEASE};
 use slicefs_cli::seed::run_seed;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
@@ -60,13 +62,6 @@ fn data(seed: u64, n: usize) -> Vec<u8> {
     (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
 }
 
-fn write_file(fs: &SliceFsFilesystem, parent: u64, name: &str, bytes: &[u8]) -> u64 {
-    let (ino, fh) = fs.test_create(parent, name, 0o644, 0, 0, 0).unwrap();
-    fs.test_write(fh, 0, bytes).unwrap();
-    fs.test_release(ino, fh).unwrap();
-    ino
-}
-
 fn read_file(fs: &SliceFsFilesystem, parent: u64, name: &str) -> Vec<u8> {
     let (ino, attr) = fs.test_lookup(parent, name).unwrap();
     fs.test_read(ino, 0, attr.size as u32).unwrap()
@@ -82,9 +77,9 @@ fn marker(store: &Path) -> String {
 }
 
 /// The first line of the header, the node line and the `refs` flag of the
-/// store `store` (what `FORMAT` starts with in a format 9 store).
+/// store `store` (what `FORMAT` starts with in a format 10 store).
 fn head(store: &Path) -> String {
-    format!("{FORMAT}node {}\nincompat {REFS_FLAG} {REFS_RELEASE}\n", node_hex(&node(store)))
+    format!("{FORMAT}node {}\nincompat {REFS_FLAG} {REFS_RELEASE}\nincompat {ENGINE_FLAG} {ENGINE_RELEASE}\n", node_hex(&node(store)))
 }
 
 /// The node ID that the header of `store` records.
@@ -93,74 +88,27 @@ fn node(store: &Path) -> [u8; 16] {
     header::parse(store, &text).unwrap().node().expect("a node line")
 }
 
-/// A header with the node and refs lines of a format 9 store and no hash line.
+/// A header with the node, refs and engine lines of a format 10 store and no
+/// hash line.
 fn plain_header() -> String {
-    format!("{FORMAT}node {}\nincompat {REFS_FLAG} {REFS_RELEASE}\n", node_hex(&[7u8; 16]))
-}
-
-#[test]
-fn a_new_write_hash_keeps_old_files_and_lookups() {
-    let dir = TempDir::new().unwrap();
-    let store = dir.path();
-
-    // A store written with the default hash.
-    let fs = open_fs(store);
-    let (sub, _) = fs.test_mkdir_full(1, "old_dir", 0o755, 0o022, 0, 0).unwrap();
-    let old_root = write_file(&fs, 1, "old.bin", &data(1, 200_000));
-    let old_sub = write_file(&fs, sub, "in_dir.bin", &data(2, 50_000));
-    assert_eq!((tag(&fs, old_root), tag(&fs, old_sub)), (0x1e, 0x1e));
-    close_fs(fs);
-    assert_eq!(marker(store), format!("{}hash blake3-256\n", head(store)));
-
-    // Mount with another hash: recorded, new objects carry its tag.
-    content::select_hash(store, Some(TEST_HASH)).unwrap();
-    assert_eq!(marker(store), format!("{}hash {TEST_HASH}\n", head(store)));
-    let fs = open_fs(store);
-    assert_eq!(fs.content().hasher().name(), TEST_HASH);
-
-    // Old files read back; lookups in old directories still work.
-    assert_eq!(read_file(&fs, 1, "old.bin"), data(1, 200_000));
-    let (sub2, _) = fs.test_lookup(1, "old_dir").unwrap();
-    assert_eq!(sub2, sub);
-    assert_eq!(read_file(&fs, sub, "in_dir.bin"), data(2, 50_000));
-
-    // New files (also in an old directory) and a new directory.
-    let new_sub = write_file(&fs, sub, "new_in_old_dir.bin", &data(4, 50_000));
-    let (new_dir, _) = fs.test_mkdir_full(1, "new_dir", 0o755, 0o022, 0, 0).unwrap();
-    let new_file = write_file(&fs, new_dir, "new.bin", &data(5, 200_000));
-    assert_eq!((tag(&fs, new_sub), tag(&fs, new_file)), (0xf0, 0xf0));
-    assert_eq!(fs.test_lookup(sub, "in_dir.bin").unwrap().0, old_sub, "old name, old dir");
-    assert_eq!(fs.test_lookup(sub, "new_in_old_dir.bin").unwrap().0, new_sub);
-
-    assert_eq!(read_file(&fs, 1, "old.bin"), data(1, 200_000));
-    assert_eq!(read_file(&fs, sub, "in_dir.bin"), data(2, 50_000));
-    assert_eq!(read_file(&fs, sub, "new_in_old_dir.bin"), data(4, 50_000));
-    assert_eq!(read_file(&fs, new_dir, "new.bin"), data(5, 200_000));
-    close_fs(fs);
-
-    // Back to blake3-256: both kinds of objects stay readable.
-    content::select_hash(store, Some("blake3-256")).unwrap();
-    let fs = open_fs(store);
-    assert_eq!(read_file(&fs, 1, "old.bin"), data(1, 200_000));
-    assert_eq!(read_file(&fs, new_dir, "new.bin"), data(5, 200_000));
-    close_fs(fs);
+    format!("{FORMAT}node {}\nincompat {REFS_FLAG} {REFS_RELEASE}\nincompat {ENGINE_FLAG} {ENGINE_RELEASE}\n", node_hex(&[7u8; 16]))
 }
 
 /// WR-03: the header step of `seed --hash` (`check_write`) on a new store
 /// gives no hash-change line and writes the chosen hash in the first
-/// header; an unknown name makes no header. On an existing store a change
-/// gives the line.
+/// header; an unknown name makes no header. On an existing store another hash
+/// is refused (one hash for all the life of a store) and the header stays.
 #[test]
 fn seed_hash_on_a_new_store_prints_no_change_line() {
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("new");
     assert_eq!(content::check_write(&store, Some(TEST_HASH)).unwrap(), None, "no line for a new store");
     assert_eq!(marker(&store), format!("{}hash {TEST_HASH}\n", head(&store)));
-    let line = content::check_write(&store, Some("blake3-256")).unwrap();
-    assert_eq!(
-        line.as_deref(),
-        Some("New objects use hash blake3-256 (was test-keyed-blake3); stored objects stay readable.")
-    );
+    let before = marker(&store);
+    let err = content::check_write(&store, Some("blake3-256")).unwrap_err().to_string();
+    assert!(err.contains("has the hash test-keyed-blake3") && err.contains("slicefs rehash --to blake3-256"), "{err}");
+    assert_eq!(marker(&store), before, "a refusal does not change the header");
+    assert_eq!(content::check_write(&store, Some(TEST_HASH)).unwrap(), None, "the same hash is no change");
     let bad = dir.path().join("bad");
     assert!(content::check_write(&bad, Some("md5")).is_err());
     assert!(!bad.exists(), "an unknown hash name makes no store");
@@ -261,7 +209,7 @@ fn sha256_seed_records_the_flag_and_tags_every_object() {
     slicefs_cli::scrub::run_scrub(store, false).unwrap();
     let st = slicefs_cli::stats::store_stats(store).unwrap();
     let names: Vec<_> = st.flags.incompat.iter().map(|f| (f.name.as_str(), f.release.as_str(), f.known)).collect();
-    assert_eq!(names, [(REFS_FLAG, REFS_RELEASE, true), (HASH_SHA256_FLAG, HASH_SHA256_RELEASE, true)]);
+    assert_eq!(names, [(REFS_FLAG, REFS_RELEASE, true), (ENGINE_FLAG, ENGINE_RELEASE, true), (HASH_SHA256_FLAG, HASH_SHA256_RELEASE, true)]);
 }
 
 /// A BLAKE3-256 store from `seed` with one 100 KiB file `old.bin`.
@@ -272,46 +220,6 @@ fn blake3_store() -> TempDir {
     run_seed(dir.path(), src.path(), None).unwrap();
     assert_eq!(marker(dir.path()), format!("{}hash blake3-256\n", head(dir.path())));
     dir
-}
-
-/// D-11, the `mount --hash` path: the hash line and the flag reach disk in
-/// one header write before the first SHA-256 object; new files get tag
-/// 0x12, old files keep 0x1e, both read back, scrub passes. Then a change
-/// back to blake3-256 keeps the flag.
-#[test]
-fn sha256_mount_hash_change_writes_the_flag_with_the_hash_line() {
-    let dir = blake3_store();
-    let store = dir.path();
-    content::select_hash(store, Some("sha256")).unwrap();
-    assert_eq!(marker(store), format!("{}hash sha256\n{}", head(store), sha256_flag()));
-
-    let fs = open_fs(store);
-    let new = write_file(&fs, 1, "new.bin", &data(2, 50_000));
-    let (old, _) = fs.test_lookup(1, "old.bin").unwrap();
-    assert_eq!((tag(&fs, new), tag(&fs, old)), (0x12, 0x1e));
-    assert_eq!(read_file(&fs, 1, "new.bin"), data(2, 50_000));
-    assert_eq!(read_file(&fs, 1, "old.bin"), data(1, 100_000));
-    close_fs(fs);
-    slicefs_cli::scrub::run_scrub(store, false).unwrap();
-}
-
-/// D-11: after the write hash goes back to blake3-256 the flag stays (the
-/// store still holds SHA-256 objects), and the store opens to write.
-#[test]
-fn sha256_flag_stays_after_the_hash_goes_back() {
-    let dir = blake3_store();
-    let store = dir.path();
-    content::select_hash(store, Some("sha256")).unwrap();
-    let fs = open_fs(store);
-    write_file(&fs, 1, "new.bin", &data(2, 50_000));
-    close_fs(fs);
-
-    content::select_hash(store, Some("blake3-256")).unwrap();
-    assert_eq!(marker(store), format!("{}hash blake3-256\n{}", head(store), sha256_flag()));
-    slicefs_cli::header::check(store, slicefs_cli::header::Want::Write).unwrap();
-    let fs = open_fs(store);
-    assert_eq!(read_file(&fs, 1, "new.bin"), data(2, 50_000));
-    close_fs(fs);
 }
 
 /// D-18 step 2: `ensure_hash_flag` writes only the flag line (the hash

@@ -127,8 +127,25 @@ fn a_reload_keeps_the_parent_chain() {
     assert_eq!(c.time, CLOCK + 5);
 }
 
+/// The bytes of the pack files of the store, after a sync. A new object
+/// makes a new pack file; a put of an object that the store has makes none
+/// (the front does not count a new object apart from a repeated one).
 fn objects(meta: &DictMetadataStore) -> u64 {
-    meta.io().lock().unwrap().store().stats().objects
+    let io = meta.io().lock().unwrap();
+    io.store().sync().unwrap();
+    let mut bytes = 0;
+    let mut todo = vec![io.root().join("pack")];
+    while let Some(dir) = todo.pop() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let m = e.metadata().unwrap();
+            if m.is_dir() {
+                todo.push(e.path());
+            } else {
+                bytes += m.len();
+            }
+        }
+    }
+    bytes
 }
 
 #[test]

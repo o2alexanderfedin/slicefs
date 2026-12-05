@@ -165,12 +165,12 @@ fn a_bad_registry_refuses_every_reader() {
     w.write_entry(&SegmentEntry::RefPut(bytes)).unwrap();
     w.close().unwrap();
 
-    let (packs, segs) = (listing(&fx.store.join("packs")), listing(&fx.store.join("segments")));
+    let (packs, segs) = (listing(&fx.store.join("pack")), listing(&fx.store.join("segments")));
     assert!(mount::load_store(&fx.store, WalConfig::PerOp, None).is_err(), "mount");
     assert!(gc::gc_report(&fx.store).is_err(), "gc");
     assert!(scrub::scrub(&fx.store, false).is_err(), "scrub");
     assert!(stats::store_stats(&fx.store).is_err(), "stats");
-    assert_eq!(listing(&fx.store.join("packs")), packs, "packs/ is unchanged");
+    assert_eq!(listing(&fx.store.join("pack")), packs, "pack/ is unchanged");
     assert_eq!(listing(&fx.store.join("segments")), segs, "segments/ is unchanged");
 }
 

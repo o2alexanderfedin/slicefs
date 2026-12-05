@@ -1150,35 +1150,42 @@ mod tests {
     }
 
     /// Damage the object `id` on disk (the stores are closed). Each copy of
-    /// its ID bytes in the `.pack` files is tried: flip the first payload
-    /// byte after it (record: ID, flags (1), raw length (4), stored length
-    /// (4), payload), and keep the flip only if a read of `id` now gives
-    /// `Corrupt`. A copy of the ID in the payload of another object (a
-    /// parent node, the root record) is put back as it was.
+    /// its ID bytes in the pack files below `pack/` is tried: the copy that is a table
+    /// entry (ID (33), offset (4), stored length (4), raw length (4), kind
+    /// (1)) says where the stored bytes are. Flip the first of them, and keep
+    /// the flip only if a read of `id` now gives `Corrupt`. A copy of the ID
+    /// in the payload of another object (a parent node, the root record) is
+    /// put back as it was.
     fn damage(store: &Path, id: &ObjectId) {
-        let mut packs: Vec<_> = std::fs::read_dir(store.join("packs"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|x| x == "pack"))
-            .collect();
+        // A pack is `pack/<writer>/<number>-<length>`.
+        let mut packs: Vec<std::path::PathBuf> = Vec::new();
+        for writer in std::fs::read_dir(store.join("pack")).unwrap() {
+            let writer = writer.unwrap().path();
+            if writer.is_dir() {
+                packs.extend(std::fs::read_dir(&writer).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()));
+            }
+        }
         packs.sort();
         for pack in packs {
             let mut bytes = std::fs::read(&pack).unwrap();
             let mut from = 0;
             while let Some(p) = bytes[from..].windows(id.0.len()).position(|w| w == id.0) {
-                let at = from + p + id.0.len() + 9;
-                from += p + 1;
-                if at >= bytes.len() {
+                let entry = from + p;
+                from = entry + 1;
+                let field = |k: usize| bytes.get(entry + id.0.len() + k..entry + id.0.len() + k + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+                let (Some(off), Some(stored)) = (field(0), field(4)) else { continue };
+                // The stored bytes are in the data part, before the table.
+                if stored == 0 || off + stored > entry {
                     continue;
                 }
-                bytes[at] ^= 0x5a;
+                bytes[off] ^= 0x5a;
                 std::fs::write(&pack, &bytes).unwrap();
                 let cs = crate::content::open_read_only(store).unwrap();
                 if matches!(cs.read(id), Err(chunk_store::Error::Corrupt(_))) {
                     return;
                 }
                 drop(cs);
-                bytes[at] ^= 0x5a;
+                bytes[off] ^= 0x5a;
                 std::fs::write(&pack, &bytes).unwrap();
             }
         }
@@ -1513,20 +1520,21 @@ mod tests {
         assert_eq!((RootLabel::Live.root(), RootLabel::Live.text()), ("live", "live"));
     }
 
-    /// Scrub verifies the objects of both hashes after a change of the
-    /// write hash; a recorded hash it does not know is an error.
+    /// Scrub verifies the objects of a store of another hash (the hash of a
+    /// store is fixed when it is made); a recorded hash it does not know is an
+    /// error.
     #[test]
-    fn test_scrub_verifies_objects_of_both_hashes() {
+    fn test_scrub_verifies_a_store_of_another_hash() {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path();
         std::fs::create_dir_all(store.join("segments")).unwrap();
-        let big: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
-        let old = commit_file(store, 1, "old.bin", &big);
+        // A new store gets the hash of `--hash` in its first header.
         crate::content::select_hash(store, Some("test-keyed-blake3")).unwrap();
-        let new = commit_file(store, 2, "new.bin", &big[1000..]);
-        assert_eq!((old.tag(), new.tag()), (0x1e, 0xf0));
+        let big: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let key = commit_file(store, 1, "new.bin", &big);
+        assert_eq!(key.tag(), 0xf0);
         let result = run_scrub(store, true);
-        assert!(result.is_ok(), "both tags verify: {result:?}");
+        assert!(result.is_ok(), "the objects verify with their hash: {result:?}");
 
         let marker = std::fs::read_to_string(store.join(crate::content::FORMAT_FILE)).unwrap();
         std::fs::write(store.join(crate::content::FORMAT_FILE), marker.replace("test-keyed-blake3", "no-such-hash")).unwrap();

@@ -1046,11 +1046,11 @@ mod tests {
     /// header has after its first line.
     const NODE: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     const NODE_HEX: &str = "000102030405060708090a0b0c0d0e0f";
-    const NODES: &str = "node 000102030405060708090a0b0c0d0e0f\nincompat refs v2.5\n";
+    const NODES: &str = "node 000102030405060708090a0b0c0d0e0f\nincompat refs v2.5\nincompat engine v2.5\n";
     /// The first line and [`NODES`]: the start of every test header (so
     /// the line numbers in the messages are 2 more than the line of a
     /// setting in the text after it).
-    const FORMAT: &str = "slicefs-store 9 (store header with feature flags, commits and refs)\nnode 000102030405060708090a0b0c0d0e0f\nincompat refs v2.5\n";
+    const FORMAT: &str = "slicefs-store 10 (engine store: header with feature flags, commits and refs)\nnode 000102030405060708090a0b0c0d0e0f\nincompat refs v2.5\nincompat engine v2.5\n";
     const HASH: &str = "hash blake3-256\n";
     const RO: &str = "ro_compat test-ro-feature r-test\n";
     const COMPAT: &str = "compat test-compat-feature r-test\n";
@@ -1127,15 +1127,15 @@ mod tests {
         let h = parse(&store, &text).unwrap();
         let node = h.node().expect("a node line");
         assert_eq!(text, marker(DEFAULT_HASHER, node));
-        assert_eq!(text, format!("slicefs-store 9 (store header with feature flags, commits and refs)\nnode {}\nincompat {REFS_FLAG} {REFS_RELEASE}\n{HASH}", node_hex(&node)));
-        assert_eq!((h.format, h.flags().count(), h.hash()), (9, 1, Some("blake3-256")));
+        assert_eq!(text, format!("slicefs-store 10 (engine store: header with feature flags, commits and refs)\nnode {}\nincompat {REFS_FLAG} {REFS_RELEASE}\nincompat {ENGINE_FLAG} {ENGINE_RELEASE}\n{HASH}", node_hex(&node)));
+        assert_eq!((h.format, h.flags().count(), h.hash()), (10, 2, Some("blake3-256")));
 
         let other = d.path().join("other");
         create(&other).unwrap();
         let other_text = read(&other).unwrap().unwrap();
         assert_eq!(other_text, marker(DEFAULT_HASHER, parse(&other, &other_text).unwrap().node().unwrap()));
         assert_ne!(other_text, text, "each store gets its own node ID");
-        assert!(!other.join("packs").exists() && !other.join("segments").exists(), "create makes no packs/ and no segments/");
+        assert!(!other.join("pack").exists() && !other.join("segments").exists(), "create makes no pack/ and no segments/");
         let kept = format!("{other_text}{COMPAT}");
         std::fs::write(other.join(FORMAT_FILE), &kept).unwrap();
         let err = create(&other).expect_err("a second create is refused");
@@ -1147,14 +1147,14 @@ mod tests {
     /// is not compared.
     #[test]
     fn the_number_is_parsed_not_the_line() {
-        let h = parse(Path::new(STORE), &format!("slicefs-store 9 other free text\n{NODES}{HASH}")).unwrap();
-        assert_eq!(h.format, 9);
+        let h = parse(Path::new(STORE), &format!("slicefs-store 10 other free text\n{NODES}{HASH}")).unwrap();
+        assert_eq!(h.format, 10);
         assert_eq!(decide(Path::new(STORE), &h, Want::Write).unwrap(), Access::ReadWrite);
-        assert_eq!(parse(Path::new(STORE), &format!("slicefs-store 9\n{NODES}")).unwrap().format, 9);
+        assert_eq!(parse(Path::new(STORE), &format!("slicefs-store 10\n{NODES}")).unwrap().format, 10);
         let err = parse(Path::new(STORE), &format!("slicefs-store x\n{HASH}")).expect_err("x").to_string();
         assert!(err.contains("unknown store format") && err.contains("slicefs-store x"), "{err}");
-        let err = parse(Path::new(STORE), &format!("slicefs-store 10 (x)\n{HASH}")).expect_err("10").to_string();
-        assert!(err.contains("newer SliceFS (store format 10)") && err.contains("reads store format 9 only"), "{err}");
+        let err = parse(Path::new(STORE), &format!("slicefs-store 11 (x)\n{HASH}")).expect_err("11").to_string();
+        assert!(err.contains("newer SliceFS (store format 11)") && err.contains("reads store format 10 only"), "{err}");
     }
 
     /// [Flags]: an unknown ro_compat flag gives read-only access; a write is
@@ -1196,7 +1196,7 @@ mod tests {
     fn an_unknown_line_needs_an_unknown_flag() {
         let line = "chunk-profile 16 64 256";
         let err = decide_text(&format!("{FORMAT}{line}\n"), Want::Read).expect_err("refused").to_string();
-        assert!(err.contains("FORMAT line 4: unknown setting") && err.contains(line), "{err}");
+        assert!(err.contains("FORMAT line 5: unknown setting") && err.contains(line), "{err}");
         let text = format!("{FORMAT}{line}\n{COMPAT}");
         assert_eq!(decide_text(&text, Want::Write).unwrap(), Access::ReadWrite);
         assert_eq!(parse(Path::new(STORE), &text).unwrap().to_text(), text, "the line stays in its place");
@@ -1207,15 +1207,15 @@ mod tests {
     #[test]
     fn a_flag_line_has_three_words() {
         let err = parse(Path::new(STORE), &format!("{FORMAT}{HASH}ro_compat test-ro-feature\n")).expect_err("refused").to_string();
-        assert!(err.contains("line 5: bad feature flag line"), "{err}");
+        assert!(err.contains("line 6: bad feature flag line"), "{err}");
     }
 
-    /// [New store]: data (an entry in `packs/` or `segments/`) and no header
+    /// [New store]: data (an entry in `pack/` or `segments/`) and no header
     /// is refused for every `Want`; with no data, only `Want::Write` writes
     /// the header.
     #[test]
     fn data_and_no_header_is_refused() {
-        for dir in ["packs", "segments"] {
+        for dir in ["pack", "segments"] {
             let d = tempfile::tempdir().unwrap();
             std::fs::create_dir_all(d.path().join(dir)).unwrap();
             std::fs::write(d.path().join(dir).join("x"), b"").unwrap();
@@ -1226,7 +1226,7 @@ mod tests {
             assert!(!d.path().join(FORMAT_FILE).exists(), "{dir}: no header is written");
         }
         let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(d.path().join("packs")).unwrap();
+        std::fs::create_dir_all(d.path().join("pack")).unwrap();
         std::fs::create_dir_all(d.path().join("segments")).unwrap();
         for want in [Want::Read, Want::Mount] {
             assert_eq!(check(d.path(), want).unwrap(), Opened { header: None, access: Access::ReadWrite }, "{want:?}");
@@ -1237,19 +1237,20 @@ mod tests {
         assert_eq!(text, marker(DEFAULT_HASHER, parse(d.path(), &text).unwrap().node().unwrap()));
     }
 
-    /// [Number]: a format below 7 gets the older-SliceFS text, 7 the flat-maps
-    /// text, 8 the older-SliceFS text with its format number, above 9 the
-    /// newer-SliceFS text, another first line `unknown store format`. The
-    /// lines after another number are not read.
+    /// [Number]: every format below 10 gets one text: it names the number and
+    /// says that no migration tool exists. Above 10 the newer-SliceFS text;
+    /// another first line `unknown store format`. The lines after another
+    /// number are not read.
     #[test]
     fn older_and_newer_formats_are_refused() {
         let cases = [
-            ("slicefs-store 4 (file content in packs)", "older SliceFS (metadata in vt0/)"),
-            ("slicefs-store 5 (metadata and file content in packs)", "older SliceFS (224-bit object IDs)"),
-            ("slicefs-store 6 (metadata and file content in packs, tagged object IDs)", "older SliceFS (store format 6, no feature flags)"),
-            ("slicefs-store 7 (store header with feature flags)", "store format 7, flat metadata maps"),
-            ("slicefs-store 8 (store header with feature flags, prolly metadata maps)", "older SliceFS (store format 8, no commits or refs)"),
-            ("slicefs-store 10 (x)", "newer SliceFS (store format 10)"),
+            ("slicefs-store 4 (file content in packs)", "store format 4 is not supported"),
+            ("slicefs-store 5 (metadata and file content in packs)", "store format 5 is not supported"),
+            ("slicefs-store 6 (metadata and file content in packs, tagged object IDs)", "store format 6 is not supported"),
+            ("slicefs-store 7 (store header with feature flags)", "store format 7 is not supported"),
+            ("slicefs-store 8 (store header with feature flags, prolly metadata maps)", "store format 8 is not supported"),
+            ("slicefs-store 9 (store header with feature flags, commits and refs)", "store format 9 is not supported"),
+            ("slicefs-store 11 (x)", "newer SliceFS (store format 11)"),
             ("slicefs-store", "unknown store format"),
             ("slicefs-store +7", "unknown store format"),
             ("hello", "unknown store format"),
@@ -1257,9 +1258,10 @@ mod tests {
         for (first, want) in cases {
             let err = parse(Path::new(STORE), &format!("{first}\nany other layout\n")).expect_err(first).to_string();
             assert!(err.contains(want), "{first}: {err}");
+            if want.contains("is not supported") {
+                assert!(err.contains("this SliceFS reads format 10") && err.contains("no migration tool exists"), "{first}: {err}");
+            }
         }
-        let err = parse(Path::new(STORE), "slicefs-store 7 (store header with feature flags)\n").expect_err("7").to_string();
-        assert!(err.contains("docs/user/upgrade.md") && !err.contains("store format 6"), "{err}");
     }
 
     /// [Flags]: a name is 1 to 64 of `a-z`, `0-9`, `-` (a letter or digit at
@@ -1270,11 +1272,11 @@ mod tests {
         let long = "a".repeat(65);
         for name in ["Test-x", "-a", "a-", "a--b", "a_b", long.as_str()] {
             let err = flag(name, "r-test").expect_err(name).to_string();
-            assert!(err.contains("line 5: bad feature flag line"), "{name}: {err}");
+            assert!(err.contains("line 6: bad feature flag line"), "{name}: {err}");
         }
         for release in ["r".repeat(33), "r\u{1}t".to_string()] {
             let err = flag("test-x", &release).expect_err("release").to_string();
-            assert!(err.contains("line 5: bad feature flag line"), "{release:?}: {err}");
+            assert!(err.contains("line 6: bad feature flag line"), "{release:?}: {err}");
         }
         assert!(flag(&"a".repeat(64), &"r".repeat(32)).is_ok());
         assert!(flag("test-x2", "r-test").is_ok());
@@ -1286,7 +1288,7 @@ mod tests {
         for class in ["compat", "ro_compat"] {
             let text = format!("{FORMAT}compat test-x r-test\n{class} test-x r-test\n");
             let err = parse(Path::new(STORE), &text).expect_err(class).to_string();
-            assert!(err.contains("line 5: the feature test-x is listed twice"), "{class}: {err}");
+            assert!(err.contains("line 6: the feature test-x is listed twice"), "{class}: {err}");
         }
     }
 
@@ -1294,7 +1296,7 @@ mod tests {
     #[test]
     fn one_hash_line_at_most() {
         let err = parse(Path::new(STORE), &format!("{FORMAT}{HASH}{HASH}")).expect_err("refused").to_string();
-        assert!(err.contains("line 5: two hash lines"), "{err}");
+        assert!(err.contains("line 6: two hash lines"), "{err}");
     }
 
     /// The `chunk-profile` flag line of this build.
@@ -1309,11 +1311,11 @@ mod tests {
         let chunks = "chunks 16384 65536 262144\n";
         let ro = profile_flag("ro_compat");
         let cases = [
-            (format!("{FORMAT}{HASH}{chunks}"), "line 5: chunks line with no chunk-profile flag"),
-            (format!("{FORMAT}{HASH}{ro}"), "line 5: chunk-profile flag with no chunks line"),
-            (format!("{FORMAT}{HASH}{chunks}{}", profile_flag("compat")), "line 6: the feature chunk-profile must be ro_compat"),
-            (format!("{FORMAT}{HASH}{}{chunks}", profile_flag("incompat")), "line 5: the feature chunk-profile must be ro_compat"),
-            (format!("{FORMAT}{HASH}{chunks}{ro}{chunks}"), "line 7: two chunks lines"),
+            (format!("{FORMAT}{HASH}{chunks}"), "line 6: chunks line with no chunk-profile flag"),
+            (format!("{FORMAT}{HASH}{ro}"), "line 6: chunk-profile flag with no chunks line"),
+            (format!("{FORMAT}{HASH}{chunks}{}", profile_flag("compat")), "line 7: the feature chunk-profile must be ro_compat"),
+            (format!("{FORMAT}{HASH}{}{chunks}", profile_flag("incompat")), "line 6: the feature chunk-profile must be ro_compat"),
+            (format!("{FORMAT}{HASH}{chunks}{ro}{chunks}"), "line 8: two chunks lines"),
         ];
         for (text, want) in cases {
             let err = parse(Path::new(STORE), &text).expect_err(want).to_string();
@@ -1331,20 +1333,20 @@ mod tests {
     #[test]
     fn hash_sha256_needs_the_incompat_flag() {
         let err = parse(Path::new(STORE), &format!("{FORMAT}hash sha256\n")).expect_err("refused").to_string();
-        assert!(err.contains("line 4: hash sha256 with no hash-sha256 flag"), "{err}");
+        assert!(err.contains("line 5: hash sha256 with no hash-sha256 flag"), "{err}");
     }
 
     /// D-11: the `hash-sha256` flag is incompat (M9 at the flag line).
     #[test]
     fn the_hash_sha256_flag_must_be_incompat() {
-        for (class, k) in [("ro_compat", 5), ("compat", 5)] {
+        for (class, k) in [("ro_compat", 6), ("compat", 6)] {
             let text = format!("{FORMAT}hash sha256\n{}", sha256_flag(class));
             let err = parse(Path::new(STORE), &text).expect_err(class).to_string();
             assert!(err.contains(&format!("line {k}: the feature hash-sha256 must be incompat")), "{class}: {err}");
         }
         let text = format!("{FORMAT}{}{HASH}", sha256_flag("compat"));
         let err = parse(Path::new(STORE), &text).expect_err("compat flag, no sha256 line").to_string();
-        assert!(err.contains("line 4: the feature hash-sha256 must be incompat"), "{err}");
+        assert!(err.contains("line 5: the feature hash-sha256 must be incompat"), "{err}");
     }
 
     /// D-11: the flag with no `hash sha256` line is valid (the store may
@@ -1366,7 +1368,12 @@ mod tests {
         assert_eq!(marker(sha, NODE), format!("{FORMAT}hash sha256\n{}", sha256_flag("incompat")));
         assert_eq!(marker(DEFAULT_HASHER, NODE), format!("{FORMAT}{HASH}"));
         let h = parse(Path::new(STORE), &marker(sha, NODE)).unwrap();
-        assert_eq!(h.flags().cloned().collect::<Vec<_>>(), [Flag { class: Class::Incompat, name: REFS_FLAG.to_string(), release: REFS_RELEASE.to_string() }, hash_flag(sha).unwrap()]);
+        assert_eq!(h.flags().cloned().collect::<Vec<_>>(), [
+                Flag { class: Class::Incompat, name: REFS_FLAG.to_string(), release: REFS_RELEASE.to_string() },
+                Flag { class: Class::Incompat, name: ENGINE_FLAG.to_string(), release: ENGINE_RELEASE.to_string() },
+                hash_flag(sha).unwrap()
+            ]
+        );
     }
 
     /// T-41-58: the `rehash-of` line names the node of the source store; the
@@ -1405,16 +1412,16 @@ mod tests {
         let plain = format!("{FORMAT}{HASH}");
         assert_eq!(parse(store, &plain).unwrap().rehash_of(), None);
         for (line, why) in [
-            ("rehash-of\n", "line 5: bad rehash-of line"),
-            ("rehash-of 00\n", "line 5: bad rehash-of line"),
-            ("rehash-of 000102030405060708090A0B0C0D0E0F\n", "line 5: bad rehash-of line"),
-            ("rehash-of 000102030405060708090a0b0c0d0e0f x\n", "line 5: bad rehash-of line"),
+            ("rehash-of\n", "line 6: bad rehash-of line"),
+            ("rehash-of 00\n", "line 6: bad rehash-of line"),
+            ("rehash-of 000102030405060708090A0B0C0D0E0F\n", "line 6: bad rehash-of line"),
+            ("rehash-of 000102030405060708090a0b0c0d0e0f x\n", "line 6: bad rehash-of line"),
         ] {
             let e = parse(store, &format!("{FORMAT}{HASH}{line}")).unwrap_err().to_string();
             assert!(e.contains(why), "{line:?}: {e}");
         }
         let two = format!("{FORMAT}{HASH}rehash-of {NODE_HEX}\nrehash-of {NODE_HEX}\n");
-        assert!(parse(store, &two).unwrap_err().to_string().contains("line 6: two rehash-of lines"));
+        assert!(parse(store, &two).unwrap_err().to_string().contains("line 7: two rehash-of lines"));
 
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join(FORMAT_FILE), &plain).unwrap();
@@ -1443,7 +1450,7 @@ mod tests {
             "chunks 16384 65536 99999999999",
         ] {
             let err = parse(Path::new(STORE), &format!("{FORMAT}{HASH}{line}\n{ro}")).expect_err(line).to_string();
-            assert!(err.contains("line 5: bad chunks line"), "{line}: {err}");
+            assert!(err.contains("line 6: bad chunks line"), "{line}: {err}");
         }
     }
 
@@ -1493,11 +1500,11 @@ mod tests {
         ];
         for line in lines {
             let err = parse(Path::new(STORE), &format!("{FORMAT}{HASH}{line}\n{ro}")).expect_err(&line).to_string();
-            assert!(err.contains("line 5: bad boundary-salt line"), "{line:?}: {err}");
+            assert!(err.contains("line 6: bad boundary-salt line"), "{line:?}: {err}");
         }
         let two = format!("{FORMAT}{HASH}boundary-salt {SALT}\n{ro}boundary-salt {SALT}\n");
         let err = parse(Path::new(STORE), &two).expect_err("two lines").to_string();
-        assert!(err.contains("line 7: two boundary-salt lines"), "{err}");
+        assert!(err.contains("line 8: two boundary-salt lines"), "{err}");
     }
 
     /// D-10: the salt line and the `boundary-salt` flag come together or
@@ -1507,11 +1514,11 @@ mod tests {
     fn boundary_salt_pairing() {
         let line = format!("boundary-salt {SALT}\n");
         let cases = [
-            (format!("{FORMAT}{HASH}{line}"), "line 5: boundary-salt line with no boundary-salt flag"),
-            (format!("{FORMAT}{HASH}{}", salt_flag("ro_compat")), "line 5: boundary-salt flag with no boundary-salt line"),
-            (format!("{FORMAT}{HASH}{}", salt_flag("compat")), "line 5: boundary-salt flag with no boundary-salt line"),
-            (format!("{FORMAT}{HASH}{line}{}", salt_flag("compat")), "line 6: the feature boundary-salt must be ro_compat"),
-            (format!("{FORMAT}{HASH}{}{line}", salt_flag("incompat")), "line 5: the feature boundary-salt must be ro_compat"),
+            (format!("{FORMAT}{HASH}{line}"), "line 6: boundary-salt line with no boundary-salt flag"),
+            (format!("{FORMAT}{HASH}{}", salt_flag("ro_compat")), "line 6: boundary-salt flag with no boundary-salt line"),
+            (format!("{FORMAT}{HASH}{}", salt_flag("compat")), "line 6: boundary-salt flag with no boundary-salt line"),
+            (format!("{FORMAT}{HASH}{line}{}", salt_flag("compat")), "line 7: the feature boundary-salt must be ro_compat"),
+            (format!("{FORMAT}{HASH}{}{line}", salt_flag("incompat")), "line 6: the feature boundary-salt must be ro_compat"),
         ];
         for (text, want) in cases {
             let err = parse(Path::new(STORE), &text).expect_err(want).to_string();
@@ -1548,7 +1555,7 @@ mod tests {
         assert_eq!(h.to_text(), text);
     }
 
-    const FIRST: &str = "slicefs-store 9 (x)\n";
+    const FIRST: &str = "slicefs-store 10 (x)\n";
     const NODE_LINE: &str = "node 000102030405060708090a0b0c0d0e0f\n";
 
     /// The `refs` flag line of this build, of the class `class`.
@@ -1557,11 +1564,12 @@ mod tests {
     }
 
     /// REG-03: the node line and the incompat `refs` flag come together, and
-    /// a format 9 header has both (M9 with the line number).
+    /// a format 10 header has both, and the incompat `engine` flag (M9 with
+    /// the line number).
     #[test]
     fn the_node_line_and_the_refs_flag_come_together() {
         let cases = [
-            (format!("{FIRST}{HASH}"), "line 1: a format 9 header needs a node line"),
+            (format!("{FIRST}{HASH}"), "line 1: a format 10 header needs a node line"),
             (format!("{FIRST}{NODE_LINE}{HASH}"), "line 2: node line with no refs flag"),
             (format!("{FIRST}{}{HASH}", refs_flag("incompat")), "line 2: refs flag with no node line"),
             (format!("{FIRST}{NODE_LINE}{}", refs_flag("ro_compat")), "line 3: the feature refs must be incompat"),
@@ -1572,13 +1580,33 @@ mod tests {
             let err = parse(Path::new(STORE), &text).expect_err(want).to_string();
             assert!(err.contains(want), "{text:?}: {err}");
         }
-        let ok = format!("{FIRST}{NODE_LINE}{}{HASH}", refs_flag("incompat"));
+        let engine = format!("incompat {ENGINE_FLAG} {ENGINE_RELEASE}\n");
+        let ok = format!("{FIRST}{NODE_LINE}{}{engine}{HASH}", refs_flag("incompat"));
         let h = parse(Path::new(STORE), &ok).unwrap();
         assert_eq!(h.node(), Some(NODE));
         assert_eq!(h.to_text(), ok);
         for want in ALL {
             assert_eq!(decide(Path::new(STORE), &h, want).unwrap(), Access::ReadWrite, "{want:?}");
         }
+    }
+
+    /// A format 10 header has the incompat flag `engine`: without it, or with
+    /// another class, the header is refused (M9 with the line number).
+    #[test]
+    fn the_engine_flag_is_in_every_format_10_header_and_is_incompat() {
+        let refs = refs_flag("incompat");
+        let none = format!("{FIRST}{NODE_LINE}{refs}{HASH}");
+        let err = parse(Path::new(STORE), &none).expect_err("no engine flag").to_string();
+        assert!(err.contains("line 1: a format 10 header needs the engine flag"), "{err}");
+        for class in ["ro_compat", "compat"] {
+            let text = format!("{FIRST}{NODE_LINE}{refs}{class} {ENGINE_FLAG} {ENGINE_RELEASE}\n{HASH}");
+            let err = parse(Path::new(STORE), &text).expect_err(class).to_string();
+            assert!(err.contains("line 4: the feature engine must be incompat"), "{class}: {err}");
+        }
+        // The flag is known: no refusal for it, and the header of this build has it.
+        let h = parse(Path::new(STORE), &marker(DEFAULT_HASHER, NODE)).unwrap();
+        assert!(h.flags().any(|f| f.name == ENGINE_FLAG && f.class == Class::Incompat));
+        assert!(KNOWN_FLAGS.contains(&ENGINE_FLAG));
     }
 
     /// REG-03, T-31-17: a node line is two words, the second 32 lowercase hex
@@ -1614,32 +1642,29 @@ mod tests {
         assert!(KNOWN_FLAGS.contains(&REFS_FLAG));
     }
 
-    /// D-10, D-11: a rewrite of the header by a `--hash` change keeps the
-    /// salt line and its flag in their order.
+    /// D-10, D-11: a rewrite of the header (the flag that SHA-256 needs, added
+    /// by `ensure_hash_flag`) keeps the salt line and its flag in their order.
     #[test]
     fn a_rewrite_keeps_the_boundary_salt_line() {
         let d = tempfile::tempdir().unwrap();
         let (line, ro) = (format!("boundary-salt {SALT}\n"), salt_flag("ro_compat"));
         let old = format!("{FORMAT}{HASH}{line}{ro}");
         std::fs::write(d.path().join(FORMAT_FILE), &old).unwrap();
-        crate::content::check_write_with(d.path(), Some("test-keyed-blake3"), None).unwrap();
-        assert_eq!(read(d.path()).unwrap().unwrap(), old.replace(HASH, "hash test-keyed-blake3\n"));
+        assert!(crate::content::ensure_hash_flag(d.path(), &chunk_store::hash::Sha256).unwrap());
+        assert_eq!(read(d.path()).unwrap().unwrap(), format!("{old}{}", sha256_flag("incompat")));
     }
 
-    /// [Compat], [Parse order]: a rewrite by `select_hash` keeps every flag
-    /// line and every unknown line in its order; only the hash line changes.
+    /// [Compat], [Parse order]: a rewrite by `ensure_hash_flag` keeps every
+    /// flag line and every unknown line in its order; only the new flag is
+    /// added, at the end.
     #[test]
     fn compat_flags_and_unknown_lines_are_kept_on_rewrite() {
         let d = tempfile::tempdir().unwrap();
-        let (line, new) = ("chunk-profile 16 64 256\n", "hash test-keyed-blake3\n");
-        let first = FORMAT.lines().next().unwrap();
+        let line = "chunk-profile 16 64 256\n";
         let old = format!("{FORMAT}{COMPAT}{line}{HASH}");
         std::fs::write(d.path().join(FORMAT_FILE), &old).unwrap();
-        crate::content::select_hash(d.path(), Some("test-keyed-blake3")).unwrap();
-        assert_eq!(read(d.path()).unwrap().unwrap(), old.replace(HASH, new));
-        std::fs::write(d.path().join(FORMAT_FILE), format!("{FORMAT}{COMPAT}{line}")).unwrap();
-        crate::content::select_hash(d.path(), Some("test-keyed-blake3")).unwrap();
-        assert_eq!(read(d.path()).unwrap().unwrap(), format!("{first}\n{new}{NODES}{COMPAT}{line}"), "the hash line is line 2");
+        assert!(crate::content::ensure_hash_flag(d.path(), &chunk_store::hash::Sha256).unwrap());
+        assert_eq!(read(d.path()).unwrap().unwrap(), format!("{old}{}", sha256_flag("incompat")));
     }
 
     /// T-21.1-01: the read is bounded to 64 KiB, and the header is UTF-8 text.

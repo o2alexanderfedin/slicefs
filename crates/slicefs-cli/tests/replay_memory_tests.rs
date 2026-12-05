@@ -88,17 +88,16 @@ fn piece(i: usize) -> Vec<u8> {
     (0..PIECE).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
 }
 
-/// The store with a small pack limit: the chunk store keeps up to one pack
-/// of unsynced bytes in RAM, and the default pack (64 MiB) would hide the
-/// replay's own memory.
+/// The store with a small pack: the front keeps up to one pack of unsynced
+/// bytes in RAM, and the default pack (32 MiB) would hide the replay's own
+/// memory.
 fn open_io(store: &Path) -> Arc<Mutex<StoreIo>> {
-    let opts = chunk_store::Options {
-        pack_limit: MIB as u64,
-        zstd_level: 0,
-        index_background_merge: false,
-        ..chunk_store::Options::default()
-    };
-    let cs = ChunkStore::open(store, opts).unwrap();
+    let opts = chunk_store::Options { zstd_level: 1, ..chunk_store::Options::default() };
+    let cs = ChunkStore::open_tuned(store, opts, |t| {
+        t.pack_bytes = MIB;
+        t.max_object = MIB / 2;
+    })
+    .unwrap();
     Arc::new(Mutex::new(StoreIo::new(store, Arc::new(cs))))
 }
 

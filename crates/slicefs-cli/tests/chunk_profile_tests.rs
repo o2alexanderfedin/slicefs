@@ -204,7 +204,7 @@ fn a_failed_seed_does_not_fix_the_profile() {
     std::fs::write(&file, b"not a dir").unwrap();
     for bad in [dir.path().join("missing"), file] {
         let err = seed::run_seed_with(&store, &bad, None, Some(large())).unwrap_err().to_string();
-        for part in [FORMAT_FILE, "packs", "index", "segments"] {
+        for part in [FORMAT_FILE, "pack", "segments"] {
             assert!(!store.join(part).exists(), "{part} after a failed seed from {}", bad.display());
         }
         assert!(err.contains(&bad.display().to_string()), "the error names the source: {err}");
@@ -215,25 +215,30 @@ fn a_failed_seed_does_not_fix_the_profile() {
     assert_eq!(content::open_read_only(&store).unwrap().profile(), p);
 }
 
-/// A `--hash` change rewrites the header: the `chunks` line and its flag
-/// are written back, and the store keeps its profile.
+/// A store of another hash keeps its chunk profile, and a mount with
+/// another `--hash` is refused with no change.
 #[test]
-fn a_hash_change_keeps_the_chunk_profile() {
+fn a_store_of_another_hash_keeps_its_chunk_profile() {
     let dir = TempDir::new().unwrap();
-    let (store, p) = (seeded_large(dir.path()), large());
+    let (store, p) = (dir.path().join("store"), large());
     let keyed = hasher_by_name("test-keyed-blake3").unwrap();
-    let id = node(&store);
-    content::select_hash(&store, Some("test-keyed-blake3")).unwrap();
-    assert_eq!(format(&store), header::marker_with(keyed, p, id));
+    seed::run_seed_with(&store, &source(dir.path()), Some("test-keyed-blake3"), Some(p)).unwrap();
+    assert_eq!(format(&store), header::marker_with(keyed, p, node(&store)));
     let cs = content::open_read_only(&store).unwrap();
     assert_eq!((cs.profile(), cs.hasher().name()), (p, "test-keyed-blake3"));
     drop(cs);
 
+    let before = format(&store);
     let args = StartArgs { hash: Some("blake3-256".to_string()), chunk_profile: Some(p), ..Default::default() };
+    let err = start(&store, &args, None).err().expect("another hash is refused").to_string();
+    assert!(err.contains("slicefs rehash --to blake3-256"), "{err}");
+    assert_eq!(format(&store), before, "a refusal does not change the header");
+
+    let args = StartArgs { hash: Some("test-keyed-blake3".to_string()), chunk_profile: Some(p), ..Default::default() };
     let started = start(&store, &args, None).unwrap();
     assert_eq!(started.fs.content().profile(), p);
     started.stop();
-    assert_eq!(format(&store), header::marker_with(DEFAULT_HASHER, p, node(&store)));
+    assert_eq!(format(&store), before);
 }
 
 #[test]
