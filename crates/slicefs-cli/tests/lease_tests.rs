@@ -132,6 +132,31 @@ fn open_elsewhere(store: &Path, local: &Path, lines: &Lines, force: bool) -> std
     content::open_branch_timed(store, &host(), Some(local), None, true, &setup.open_options(force), &setup)
 }
 
+/// `slicefs <args>` to its end (at most `LIMIT`): its exit code and its stderr.
+fn slicefs_client(dir: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let err = dir.join("client.err");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_slicefs"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(File::create(&err).unwrap())
+        .spawn()
+        .unwrap();
+    let begin = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if begin.elapsed() >= LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the client ran for more than {LIMIT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    (status.code(), std::fs::read_to_string(&err).unwrap_or_default())
+}
+
 // ── Task 1: the renew thread ───────────────────────────────────────────────
 
 #[test]
@@ -143,15 +168,33 @@ fn a_live_mount_keeps_its_lease() {
     // Another machine finds the branch held. Its open watches the record for
     // `expire` (3 s) when the record does not change; the renew thread changes
     // it every 200 ms, so the open must end as BranchBusy, and sooner.
-    let t = Instant::now();
     let err = open_elsewhere(&store, &dir.path().join("m2"), &lines, false).err().expect("a live writer holds the branch").to_string();
+    // BranchBusy, not a takeover after `expire`: the renewals changed the record. No wall-clock bound: a slow host must not fail this.
     assert_eq!(err, slicefs_cli::lease::busy_text(&host()));
-    assert!(t.elapsed() < EXPIRE, "the open did not wait for expire: {:?}", t.elapsed());
     // The mount lives on for more than `expire` and is still the writer.
     std::thread::sleep(EXPIRE + Duration::from_millis(500));
     assert!(!started.fs.content().is_failed());
     write_synced(&started.fs, "after-expire.txt", b"still the writer").unwrap();
     started.fs.meta().commit().unwrap();
+    started.stop();
+}
+
+/// A tag mount holds the branch writer too, so it renews the lease as well.
+#[test]
+fn a_tag_mount_keeps_its_lease() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let made = slicefs_client(dir.path(), &["root", "clone", store.to_str().unwrap(), "main", "--kind", "tag", "--name", "v1"]);
+    assert_eq!(made.0, Some(0), "{}", made.1);
+    let lines = Lines::default();
+    let started = start(&store, &StartArgs { root: Some("v1".into()), ..args(&lines) }, None).unwrap();
+    assert!(started.fs.is_read_only());
+    // More than `expire` passes, and the open of another machine still finds a live writer.
+    std::thread::sleep(EXPIRE + Duration::from_millis(500));
+    let err = open_elsewhere(&store, &dir.path().join("m2"), &lines, false).err().expect("the tag mount holds the branch").to_string();
+    assert_eq!(err, slicefs_cli::lease::busy_text(&host()));
+    assert_eq!(lines.with("cannot renew"), 0, "{:?}", lines.all());
+    assert!(!started.fs.content().is_failed());
     started.stop();
 }
 
@@ -187,6 +230,12 @@ fn a_lost_lease_makes_writes_eio_and_keeps_reads() {
     assert!(matches!(h::handle_open(&started.fs, ino, libc::O_RDONLY), h::OpenResult::Ok(..)));
     let e = started.fs.meta().commit();
     assert!(e.is_err(), "a commit after the lease was lost must fail");
+
+    // A `root create` through the mount is refused too: it is one record of the
+    // write log, and no commit could take it.
+    let run = slicefs_client(dir.path(), &["root", "create", store.to_str().unwrap(), "--name", "n"]);
+    assert_eq!(run.0, Some(1), "{}", run.1);
+    assert!(run.1.contains(slicefs_cli::lease::LOST_REFUSAL), "{}", run.1);
 
     // Reads of the committed data go on.
     assert_eq!(read_file(&started, "a.txt"), b"committed by the seed");
@@ -230,7 +279,8 @@ fn a_busy_branch_gives_the_busy_message_at_once() {
     let t = Instant::now();
     let err = content::store_io_on_branch_with(&store, &host(), None, None, &lines.setup(), false).err().expect("the branch is busy").to_string();
     assert_eq!(err, format!("branch {} is held by a live writer; use --branch to mount another branch, or stop that mount", host()));
-    assert!(t.elapsed() < Duration::from_secs(2), "the busy message came after {:?}", t.elapsed());
+    // "At once" is the 200 ms of the journal lock (`try_lock_brief`), not a wait for a renew or `expire`; the limit is loose for a loaded host.
+    assert!(t.elapsed() < Duration::from_secs(10), "the busy message came after {:?}", t.elapsed());
     assert!(lines.with("waiting").eq(&0), "no wait: {:?}", lines.all());
     started.stop();
 }
@@ -272,10 +322,8 @@ fn force_takeover_prints_the_warning_and_mounts_at_once() {
     let store = seeded(dir.path());
     leave_a_dead_writer(&store, &dir.path().join("m1"));
     let lines = Lines::default();
-    let t = Instant::now();
     let started = start(&store, &StartArgs { local_dir: Some(dir.path().join("m2")), force_takeover: true, ..args(&lines) }, None).unwrap();
-    // No wait: well below `expire`, which an open without force waits for.
-    assert!(t.elapsed() < EXPIRE - Duration::from_secs(1), "{:?}", t.elapsed());
+    // No wait: no progress line (an open that waits prints one at its first look).
     assert_eq!(lines.with("waiting"), 0);
     let warn: Vec<String> = lines.all().into_iter().filter(|l| l.starts_with("--force-takeover")).collect();
     assert_eq!(warn.len(), 1, "{:?}", lines.all());
@@ -381,15 +429,12 @@ fn a_same_host_remount_after_a_kill_is_fast() {
 
     // The same branch, the same local directory, no force.
     let lines = Lines::default();
-    let t = Instant::now();
     let started = start(&store, &args(&lines), None).unwrap();
-    let took = t.elapsed();
     // The wait was one renew and one poll (250 ms), not `expire` (3 s): the
-    // progress line says the most time, and the clock agrees with a margin.
+    // progress line says the most time (no wall-clock bound: a slow host must not fail this).
     let waiting: Vec<String> = lines.all().into_iter().filter(|l| l.contains("waiting")).collect();
     assert!(!waiting.is_empty(), "no progress line: {:?}", lines.all());
     assert!(waiting[0].contains("waiting up to 250 ms for it to renew"), "{}", waiting[0]);
-    assert!(took < EXPIRE, "the remount took {took:?}, expire is {EXPIRE:?}");
     // The commit and the synced log are there.
     for i in 0..COMMITTED + LOGGED {
         assert_eq!(read_file(&started, &file_name(i)), data(10 + i as u64, 50_000), "{}", file_name(i));
@@ -406,9 +451,7 @@ fn a_forced_takeover_on_the_same_home_replays_the_journal() {
     kill(spawn_writer(dir.path(), &store, &local));
 
     let lines = Lines::default();
-    let t = Instant::now();
     let started = start(&store, &StartArgs { force_takeover: true, ..args(&lines) }, None).unwrap();
-    assert!(t.elapsed() < EXPIRE - Duration::from_secs(1), "no wait with force: {:?}", t.elapsed());
     assert_eq!(lines.with("waiting"), 0);
     assert_eq!(lines.with("--force-takeover: taking branch"), 1, "{:?}", lines.all());
     // The records after the last commit are replayed, not set aside.

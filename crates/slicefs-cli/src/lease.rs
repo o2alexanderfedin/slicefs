@@ -147,6 +147,9 @@ pub fn lost_text(branch: &str) -> String {
     format!("lease of branch {branch} lost: another writer took it; new writes fail with EIO; unmount this mount")
 }
 
+/// The reply to a `root` or `pin` change that goes to a mount that lost its lease.
+pub const LOST_REFUSAL: &str = "the lease of the branch of this mount is lost: another writer took it; a lost mount changes no ref; unmount it";
+
 /// A renew failed for another reason; it is tried again.
 pub fn renew_failed_text(branch: &str, why: &dyn std::fmt::Display) -> String {
     let mut s = String::new();
