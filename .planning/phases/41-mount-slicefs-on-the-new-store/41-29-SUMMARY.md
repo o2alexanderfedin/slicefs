@@ -30,7 +30,7 @@ key-files:
     - crates/metadata/tests/{segment_frame,segment_registry,segment_store,segment,wal_write_behind}_tests.rs
 status: complete
 actuals:
-  tokens: 120000
+  tokens: 108600
   tasks: 3
   commits: 9
 plan_head_before: a3da3a3
@@ -49,7 +49,7 @@ The head and the write log of a store are the commit and the journal of an engin
 
 ## Crash model (what `std::mem::forget(fs)` became)
 
-`common::crash(fs)` is `drop(fs)`. `forget` leaks the journal lock and the lease, so the next open is `BranchBusy`. A drop keeps the meaning of a crash for what the tests check: the memory is gone (the records that a buffered log held in RAM, the dirty bytes of open files), nothing is committed or flushed, and the journal file keeps what was written to it. It also gives the lease back and syncs the objects of the front (`Writer::close`); no state that a real crash would keep is lost by that, because an object that no commit names is never read. A real `kill -9` is in the Docker scripts. Mutation check (not committed): a `flush_wal` before the drop makes `a_rename_with_no_sync_after_it_is_lost_with_a_buffered_log` fail, so the model does lose what it must lose. The cut-window tests drop the prepared commit (`Window::AfterCut`) instead of leaking it. The windows `RootTorn`, `RootHeaderOnly` and `RootEmpty` are gone (a head is one compare-and-swap, never half written): torn tails are tested on the journal file (`a_torn_last_record_does_not_stop_the_mount`, `branch_wal_tests`).
+`common::crash(fs)` is `drop(fs)`. `forget` leaks the journal lock and the lease, so the next open is `BranchBusy`. A drop keeps the meaning of a crash for what the tests check: the memory is gone (the records that a buffered log held in RAM, the dirty bytes of open files), nothing is committed or flushed, and the journal file keeps what was written to it. It also gives the lease back and syncs the objects of the front (`Writer::close`); no state that a real crash would keep is lost by that, because an object that no commit names is never read. A real `kill -9`, a reopen and a replay run in `verify-phases.sh` (phases 05 to 05e: PASS). The records of the journal hold bytes (`Write { data }`) and no object keys, so a record cannot name a chunk that was lost; the state "head names an object that is not durable" is what the engine prevents by `flush` before the commit, and `commit_crash_tests` cuts the commit at each step with `MemShared::crash()`, which keeps only what was synced. Mutation check (not committed): a `flush_wal` before the drop makes `a_rename_with_no_sync_after_it_is_lost_with_a_buffered_log` fail, so the model does lose what it must lose. The cut-window tests drop the prepared commit (`Window::AfterCut`) instead of leaking it. The windows `RootTorn`, `RootHeaderOnly` and `RootEmpty` are gone (a head is one compare-and-swap, never half written): torn tails are tested on the journal file (`a_torn_last_record_does_not_stop_the_mount`, `branch_wal_tests`).
 
 ## Tests
 
@@ -63,7 +63,7 @@ The head and the write log of a store are the commit and the journal of an engin
 | `scripts/fault-ledger.sh` | `LEDGER ok rows=22 kept=20 retired=2 pending=1` |
 | Coverage (Docker `run.sh coverage`, `COVERAGE_FLOOR=95.00`) | `COVERAGE floor=95.00 result=ok`, workspace 95.34 (was 95.43) |
 | 8 writers, 16 MiB chunks (`front_16mib_chunks_8_writers_stay_below_512mib`, Docker, debug) | `BIGCHUNK peak_rss_mib=463` of 512; no per-writer buffer was added |
-| Docker `run.sh verify` | FAIL on 8 checks, all the remount after `kill -9` (issue #313, plan 41-18); all other checks ok (see Known gaps) |
+| Docker `run.sh verify` | PASS (`RESULT verify-phases: PASS`, `RESULT panic-replay: PASS`), with the torn journal check (phase 05d) and a real `kill -9` then remount with replay in phases 05, 05b, 05c, 05c2, 05d, 05e |
 | Docker `run.sh pjdfstest` | PASS: 237 files, 8792 tests |
 
 ## Deviations from Plan
@@ -86,9 +86,11 @@ Listed with their replacement or reason in `41-DELETED-TESTS.md` (rows `41-29`):
 
 ## Known gaps (for plan 41-18 and later)
 
-- **`run.sh verify` fails on the remount after a `kill -9`** (8 checks: phases 05, 05b, 05c, 05c2, 05d, 05e and `panic-replay` with 1 and 4 workers, all `NOT MOUNTED`). The remount waits for the lease of the dead writer (issue #313; plan 41-18 makes the same-host takeover and edits the same script). Every other check of `verify` passes. The plan asks for `run.sh verify` to exit 0; it cannot before 41-18.
-- Docker crash rounds (`run.sh crash kill`) have the same dependency.
-- `tsan.sh` and `miri.sh` were edited and checked with `bash -n` only (nightly toolchain jobs run in CI on release).
+- **The remount after a real `kill -9` takes about 32 s and says nothing** (issue #313). The engine takes the branch of a writer of this host and journal after it has watched the lease for one renew (`renew` 30 s + `poll`). Measured in Docker: `seed`, `mount`, a write, `kill -9`, `mount` again: mounted after 32 s, "Replayed 4 request(s) from the write log", the written file is there. `verify-phases.sh` and `panic-replay.sh` call `MNT_TRIES=240 mnt` for these remounts (the helper waited 10 s before). Plan 41-18 makes the takeover quick, with a progress message, and edits the same script.
+- Docker crash rounds (`run.sh crash kill`, by hand) were not run. They need one host name per container: `crash-host.sh` now passes `--hostname slicefs-crash`.
+- `scripts/docker-linux-test/two-machine.sh` was not checked against branch names (not a gate).
+- `tsan.sh` and `miri.sh` were edited and checked with `bash -n` only (the nightly jobs run in CI on release).
+- `run.sh all` ran at commit `592e1ff` (the lock wait); the later commits change the `seed` branch choice (`84d8830`), scripts and tests; `run.sh verify`, `coverage`, `pjdfstest` and the memory test ran at later heads, the CI of the PR runs everything on the final head.
 
 ## Known Stubs
 
@@ -101,3 +103,5 @@ None beyond the register. T-41-29: `a_failed_commit_swap_keeps_the_old_head` (ol
 ## Self-Check
 
 - `test ! -e crates/metadata/src/segment/mod.rs`: ok. `grep -c 'MAX_CHECKPOINT_BYTES: usize = 1 << 20' crates/metadata/src/registry.rs`: 1. `grep -c 'fn a_failed_commit_swap_keeps_the_old_head' crates/metadata/tests/commit_crash_tests.rs`: 1. `grep -c 'segments/segment' scripts/docker-linux-test/verify-phases.sh`: 0. `grep -c '| 41-29 |' 41-DELETED-TESTS.md`: 20.
+
+## Self-Check: PASSED

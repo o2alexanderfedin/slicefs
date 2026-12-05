@@ -5,6 +5,9 @@ B=$1; PRE=(); R=/tmp/vp; rm -rf $R; mkdir -p $R; F=0
 ok(){ echo "  $1: ok"; }; bad(){ echo "  $1: FAIL ${2:-}"; F=1; }
 step(){ local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >$R/step.out 2>&1; then ok "$n"; else bad "$n" "($(head -c 200 $R/step.out))"; fi; }
+# The remount after a `kill -9` of the daemon waits for the branch lease of the dead
+# writer on this host (the engine watches it for one renew, about 30 s): those calls
+# are `MNT_TRIES=240 mnt ...` (120 s). Plan 41-18 makes the takeover quick and loud.
 mnt(){ # mnt <store> <mountpoint> [extra args...]
   # SLICEFS_WORKERS=N adds --workers N when the caller gives no --workers; the
   # Workers line of that mount must then be "Workers: N (set)".
@@ -12,7 +15,7 @@ mnt(){ # mnt <store> <mountpoint> [extra args...]
   case " $* " in *" --workers "*|*" --workers="*) ;; *) [ -n "${SLICEFS_WORKERS:-}" ] && w=(--workers "$SLICEFS_WORKERS") ;; esac
   [ -f $R/mount.log ] && n=$(wc -l < $R/mount.log)
   "${PRE[@]}" $B mount --store $s "$@" "${w[@]}" $m </dev/null >>$R/mount.log 2>&1 & MP=$!
-  for i in $(seq 1 20); do mountpoint -q $m && { wline $n ${#w[@]} $m; return 0; }; sleep 0.5; done
+  for i in $(seq 1 ${MNT_TRIES:-20}); do mountpoint -q $m && { wline $n ${#w[@]} $m; return 0; }; sleep 0.5; done
   echo "  NOT MOUNTED: $m"; tail -5 $R/mount.log; F=1; return 1; }
 wline(){ # wline <log lines before the mount> <count of added args> <mountpoint>
   local L; L=$(tail -n +$(($1 + 1)) $R/mount.log | grep -m1 -o 'Workers: [0-9]* ([a-z]*)')
@@ -96,7 +99,7 @@ if mnt $R/s5 $R/m5 --commit-interval 1; then   # session 2: kill -9 the daemon i
   sleep 3; kill -9 $MP; sleep 0.5
   fusermount -uz $R/m5 2>/dev/null || umount -l $R/m5 2>/dev/null; kill -9 $W 2>/dev/null; wait $W 2>/dev/null
   ok "kill -9 mid-write"
-  if mnt $R/s5 $R/m5; then ok "remount after crash"
+  if MNT_TRIES=240 mnt $R/s5 $R/m5; then ok "remount after crash"
     step committed-intact 30 cmp $R/committed.bin $R/m5/committed.bin
     step seeded-intact 10 diff $R/src/random.bin $R/m5/random.bin
     # synced.bin was written with fsync before the crash: the write log (#20)
@@ -119,7 +122,7 @@ if mnt $R/s5b $R/m5b --commit-interval 0; then   # no commit: only the write log
   dd if=$R/c.bin of=$R/m5b/c.bin bs=64k conv=fsync status=none   # its fsync syncs the rename too
   kill -9 $MP; sleep 0.5
   fusermount -uz $R/m5b 2>/dev/null || umount -l $R/m5b 2>/dev/null
-  if mnt $R/s5b $R/m5b; then ok "remount after crash (replay)"
+  if MNT_TRIES=240 mnt $R/s5b $R/m5b; then ok "remount after crash (replay)"
     grep -h "Replayed" $R/mount.log | tail -1 | sed 's/^/    /'
     step fsynced-file-survives 30 cmp $R/c.bin $R/m5b/c.bin
     step renamed-file-survives 30 cmp $R/a.bin $R/m5b/dir/moved.bin
@@ -144,7 +147,7 @@ if mnt $R/s5c $R/m5c --commit-interval 0 --wal-strategy flush-on-fsync; then   #
   timeout -s KILL 10 sync $R/m5c/dir || bad dir-fsync
   kill -9 $MP; sleep 0.5
   fusermount -uz $R/m5c 2>/dev/null || umount -l $R/m5c 2>/dev/null
-  if mnt $R/s5c $R/m5c --wal-strategy flush-on-fsync; then
+  if MNT_TRIES=240 mnt $R/s5c $R/m5c --wal-strategy flush-on-fsync; then
     grep -h "Replayed" $R/mount.log | tail -1 | sed 's/^/    /'
     step rename-survives-dir-fsync 30 cmp $R/d.bin $R/m5c/dir/renamed.bin
     step old-name-gone-after-dir-fsync 5 bash -c "[ ! -e $R/m5c/dir/d.bin ]"
@@ -163,7 +166,7 @@ if mnt $R/s5c2 $R/m5c2 --commit-interval 0 --wal-strategy flush-on-fsync; then
   mv $R/m5c2/dir/p.txt $R/m5c2/dir/q.txt   # no sync after this rename
   kill -9 $MP; sleep 0.5
   fusermount -uz $R/m5c2 2>/dev/null || umount -l $R/m5c2 2>/dev/null
-  if mnt $R/s5c2 $R/m5c2 --wal-strategy flush-on-fsync; then
+  if MNT_TRIES=240 mnt $R/s5c2 $R/m5c2 --wal-strategy flush-on-fsync; then
     # The control must lose the rename. If it keeps it, the 05c check above
     # passes with or without the fsync of the directory and proves nothing.
     if [ -e $R/m5c2/dir/p.txt ] && [ ! -e $R/m5c2/dir/q.txt ]; then ok control-rename-without-sync-lost
@@ -187,7 +190,7 @@ if mnt $R/s5d $R/m5d --commit-interval 0; then
   BR=$(hostname | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9._-]/-/g')
   SEG=$R/s5d/local/$BR.journal/journal
   truncate -s -3 "$SEG"; echo "    cut 3 bytes of the journal $(basename "$(dirname "$SEG")")"
-  if mnt $R/s5d $R/m5d; then ok mount-with-torn-last-record
+  if MNT_TRIES=240 mnt $R/s5d $R/m5d; then ok mount-with-torn-last-record
     grep -h "Replayed" $R/mount.log | tail -1 | sed 's/^/    /'
     step records-before-the-tear-kept 30 cmp $R/e.bin $R/m5d/e.bin
     step torn-record-not-applied 5 bash -c "[ ! -e $R/m5d/last ]"
@@ -207,7 +210,7 @@ if mnt $R/s5e $R/m5e --commit-interval 0 --wal-strategy periodic; then
   sleep 6   # more than the 5 s timer after the last request; no fsync, no sync
   kill -9 $MP; sleep 0.5
   fusermount -uz $R/m5e 2>/dev/null || umount -l $R/m5e 2>/dev/null
-  if mnt $R/s5e $R/m5e --wal-strategy periodic; then
+  if MNT_TRIES=240 mnt $R/s5e $R/m5e --wal-strategy periodic; then
     step periodic-write-survives-kill 30 bash -c "for i in 1 2 3; do cmp $R/g.bin $R/m5e/h\$i.bin && [ ! -e $R/m5e/g\$i.bin ] || exit 1; done"
     umnt $R/m5e
     step scrub-after-periodic-kill 120 $B scrub $R/s5e

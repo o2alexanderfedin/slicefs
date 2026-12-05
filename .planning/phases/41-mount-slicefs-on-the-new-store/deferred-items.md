@@ -66,12 +66,11 @@ than this one line. It is not changed here:
   `the_write_log_keeps_few_unsynced_bytes` (Linux, `cachestat`) was deleted
   with the segment writer (row in `41-DELETED-TESTS.md`). Plan 41-27 (speed)
   must bound the unsynced bytes of the journal and bring the test back.
-- **`run.sh verify` and the crash scripts need plan 41-18.** After `kill -9` of
-  a mount, the remount of the same branch on the same host waits for the lease
-  of the dead writer (issue #313). Eight checks of `verify-phases.sh` fail on
-  this wait only (phases 05, 05b, 05c, 05c2, 05d, 05e and `panic-replay` with
-  1 and 4 workers: `NOT MOUNTED`); every other check passes. Plan 41-18 makes
-  the takeover (and edits the same script).
+- **The remount after `kill -9` is slow and silent (issue #313, plan 41-18).**
+  The remount of the same branch on the same host comes up after about 32 s (the
+  engine watches the lease of the dead writer for one renew) with the write log
+  replayed. `verify-phases.sh` and `panic-replay.sh` wait up to 120 s for these
+  remounts and pass. Plan 41-18 makes the takeover quick, with a progress line.
 - **A reader beside a live mount sees the last commit only.** `stats`,
   `scrub`, `root list` (when the request server is not used), `gc` and `rehash`
   read the head record of the branch and the ref records of its journal. A

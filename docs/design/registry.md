@@ -363,9 +363,9 @@ In-process tests (no FUSE mount; `cargo test --workspace` runs them):
 | Test | What a crash hits |
 | --- | --- |
 | `commit_crash_tests.rs` `a_cut_commit_reloads_to_a_consistent_tree` (`cut_then_crash` at each `CommitFault`) | each step of a commit |
-| `segment_registry_tests.rs` `a_crash_window_gives_the_later_checkpoint_and_its_ref_records` | a crash after the root segment of a commit and before the removal of the older segment: the later checkpoint and its ref records win |
-| `segment_registry_tests.rs` `a_torn_last_record_gives_the_previous_state` | a torn last record |
-| `segment_registry_tests.rs` `a_commit_stopped_at_any_point_keeps_head_and_registry_together` | the head and the registry of a commit |
+| `branch_wal_tests.rs` `ref_put_and_ref_del_replay_above_the_covered_lsn` | a crash after the root segment of a commit and before the removal of the older segment: the later checkpoint and its ref records win |
+| `branch_wal_tests.rs` `an_unsynced_mutation_is_lost_but_the_tree_is_consistent` | a torn last record |
+| `registry_store_tests.rs` `a_commit_stopped_at_any_point_keeps_head_and_registry_together` | the head and the registry of a commit |
 | `ctl_spool_tests.rs` `registry_changes_under_no_wal_survive_a_crash` | ref changes through the spool under `no-wal` |
 | `mount_roots_tests.rs` `crash_matrix` | each step of a mount start |
 | `temp_branch_tests.rs` `a_temp_mount_that_did_not_shut_down_keeps_its_ref` | the end of a temp mount |
