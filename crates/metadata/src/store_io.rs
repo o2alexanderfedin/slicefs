@@ -1,10 +1,11 @@
 //! `StoreIo`: the metadata nodes (inodes, directory lists, maps, manifests,
 //! root records) in the chunk store, next to the file content.
 //!
-//! A node is stored like a file: FastCDC chunks under a manifest tree
-//! (`chunk_store::file`). A prolly tree node is small, so it is often one
-//! chunk, and a commit stores only the changed nodes of each map. The node
-//! key is the `ObjectId` of the manifest root, as a `ObjectKey`.
+//! A value (`put_value`) is stored like a file: FastCDC chunks under a
+//! manifest tree (`chunk_store::file`). The key is the `ObjectId` of the
+//! manifest root, as a `ObjectKey`. The root record, the commit and the pages
+//! of a manifest list are not values: each is one engine object of its own
+//! kind (`put_object`), so the engine reads its links from its bytes.
 //!
 //! The metadata and the file content share one `ChunkStore`: a commit syncs
 //! its active pack once, then logs the root.
@@ -23,6 +24,12 @@ pub trait NodeRead {
     /// The bytes of the node `key`, or `None` if it is missing or damaged.
     fn get_node(&mut self, key: &ObjectKey) -> chunk_store::Result<Vec<u8>>;
 
+    /// The bytes of the one object `key` (a root record, a commit or a page
+    /// of a manifest list: see [`put_object`]).
+    fn get_object(&mut self, key: &ObjectKey) -> chunk_store::Result<Vec<u8>> {
+        get_object(self.chunk_store(), key)
+    }
+
     /// The chunk store of the nodes (for reads of a node in windows).
     fn chunk_store(&self) -> &ChunkStore;
 }
@@ -32,6 +39,16 @@ pub trait NodeWrite: NodeRead {
     /// Store `bytes` as one node and return its key. An error is kept and
     /// returned by the next sync (so a commit never logs a root over it).
     fn put_node(&mut self, bytes: &[u8]) -> ObjectKey;
+
+    /// Run `put` on the chunk store as one put, with the error rule of
+    /// [`put_node`](Self::put_node): an error is kept and the key is
+    /// `ObjectKey::ZERO`.
+    fn put_with(&mut self, put: &mut dyn FnMut(&ChunkStore) -> chunk_store::Result<ObjectKey>) -> ObjectKey;
+
+    /// Store `bytes` as the one object of `kind` (see [`put_object`]).
+    fn put_kind(&mut self, kind: u8, bytes: &[u8]) -> ObjectKey {
+        self.put_with(&mut |cs| put_object(cs, kind, bytes))
+    }
 }
 
 impl<T: NodeRead + ?Sized> NodeRead for &mut T {
@@ -47,6 +64,10 @@ impl<T: NodeRead + ?Sized> NodeRead for &mut T {
 impl<T: NodeWrite + ?Sized> NodeWrite for &mut T {
     fn put_node(&mut self, bytes: &[u8]) -> ObjectKey {
         (**self).put_node(bytes)
+    }
+
+    fn put_with(&mut self, put: &mut dyn FnMut(&ChunkStore) -> chunk_store::Result<ObjectKey>) -> ObjectKey {
+        (**self).put_with(put)
     }
 }
 
@@ -77,6 +98,19 @@ pub fn get_value(cs: &ChunkStore, key: &ObjectKey) -> chunk_store::Result<Vec<u8
     let mut r = FileReader::open(cs, to_id(key))?;
     let n = r.len() as usize;
     r.read(cs, 0, n)
+}
+
+/// Store `bytes` as one engine object of `kind` and return its key. The engine
+/// records the links of the object (`SliceRefs`), and each link must be in the
+/// store already. The bytes are not cut: the object is at most
+/// `Tuning::max_object`.
+pub fn put_object(cs: &ChunkStore, kind: u8, bytes: &[u8]) -> chunk_store::Result<ObjectKey> {
+    cs.put_kind(kind, bytes).map(to_key)
+}
+
+/// The bytes of the one object `key` (written by [`put_object`]).
+pub fn get_object(cs: &ChunkStore, key: &ObjectKey) -> chunk_store::Result<Vec<u8>> {
+    cs.read(&to_id(key))
 }
 
 /// The metadata error for a node `what` that could not be read: an I/O error
@@ -140,8 +174,12 @@ impl NodeRead for NodeWriter {
 
 impl NodeWrite for NodeWriter {
     fn put_node(&mut self, bytes: &[u8]) -> ObjectKey {
+        self.put_with(&mut |cs| put_value(cs, bytes))
+    }
+
+    fn put_with(&mut self, put: &mut dyn FnMut(&ChunkStore) -> chunk_store::Result<ObjectKey>) -> ObjectKey {
         self.puts += 1;
-        match put_value(&self.cs, bytes) {
+        match put(&self.cs) {
             Ok(k) => k,
             Err(e) => {
                 if self.failed.is_none() {
@@ -297,8 +335,12 @@ impl NodeRead for StoreIo {
 
 impl NodeWrite for StoreIo {
     fn put_node(&mut self, bytes: &[u8]) -> ObjectKey {
+        self.put_with(&mut |cs| put_value(cs, bytes))
+    }
+
+    fn put_with(&mut self, put: &mut dyn FnMut(&ChunkStore) -> chunk_store::Result<ObjectKey>) -> ObjectKey {
         self.unsynced += 1;
-        match put_value(&self.cs, bytes) {
+        match put(&self.cs) {
             Ok(k) => k,
             Err(e) => {
                 if self.failed.is_none() {

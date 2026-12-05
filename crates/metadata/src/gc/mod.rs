@@ -18,7 +18,8 @@ use crate::store_io::{to_id, NodeReader};
 
 /// The roots of a GC or a scrub (GC-01): one list of metadata roots (the tree
 /// of each commit that a ref or the mounted head names) and one of file roots
-/// (the commit objects themselves, which are file values). The only source is
+/// (the commit objects themselves; each is one engine object, not a file
+/// value). The only source is
 /// `Registry::gc_roots`; a commit's parents are not in either list (CMT-03).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GcRoots {
@@ -49,8 +50,8 @@ fn tmp_err(e: chunk_store::Error) -> MetaError {
 
 /// The closure check of a raw-hash ref (protocol C step 3, phase 32): every
 /// object that a GC mark of `commit` would keep exists. That is the commit
-/// object, each node of the five map trees, each manifest, spilled value and
-/// content object, and each chunk those list (checked with
+/// object, each node of the five map trees, each page of each manifest list,
+/// spilled value and content object, and each chunk those list (checked with
 /// `ChunkStore::try_contains`: a read of the leaf chunks is not needed and would
 /// not show a missing one). An error names the missing object and its value.
 /// A read I/O error stays `MetaError::Io` (the walk keeps it too), also an
@@ -61,17 +62,28 @@ fn tmp_err(e: chunk_store::Error) -> MetaError {
 /// may run while its answer is trusted (`put_ref` rechecks `gc_state` under
 /// `commit_lock` before it publishes).
 pub(crate) fn verify_closure(cs: &Arc<ChunkStore>, commit: &ObjectKey, tree: &ObjectKey) -> Result<(), MetaError> {
-    check_value(cs, commit)?;
+    check_object(cs, commit)?;
     check_tree(cs, tree)
 }
 
-/// The walk of [`verify_closure`] on the root record `tree`.
+/// The one object `key` (a commit) is in the store.
+fn check_object(cs: &ChunkStore, key: &ObjectKey) -> Result<(), MetaError> {
+    match cs.try_contains(&to_id(key)) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(MetaError::Corrupted(format!("object {} is missing", key.to_hex()))),
+        Err(chunk_store::Error::Io(e)) => Err(MetaError::Io(e)),
+        Err(e) => Err(MetaError::Corrupted(format!("object {}: {e}", key.to_hex()))),
+    }
+}
+
+/// The walk of [`verify_closure`] on the root record `tree`. The root record,
+/// the map nodes and the manifest pages are read by the walk.
 fn check_tree(cs: &Arc<ChunkStore>, tree: &ObjectKey) -> Result<(), MetaError> {
     // A manifest or content key often repeats on the next entry.
     let mut last: Option<ObjectKey> = None;
     for_each_referenced(&mut NodeReader(Arc::clone(cs)), tree, &mut |r, k| match r {
         // The walk loaded this node, so it exists.
-        Ref::Tree => Ok(()),
+        Ref::Tree | Ref::Object => Ok(()),
         Ref::Node | Ref::Content => {
             if last == Some(k) {
                 return Ok(());
@@ -126,8 +138,7 @@ pub enum ScrubFind {
 /// The counts of [`scrub_objects`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ScrubCounts {
-    /// The unique file values opened (root records, manifest nodes,
-    /// spilled xattr values, file contents).
+    /// The unique file values opened (spilled xattr values, file contents).
     pub values: u64,
     /// The unique objects read with no error.
     pub objects: u64,
@@ -138,8 +149,9 @@ pub struct ScrubCounts {
 /// each object that a read refuses, and each walk that stops, to `found`.
 ///
 /// 1. The walk of each root (`for_each_referenced_lenient`, as the GC mark): the
-///    file values go to a key sorter. The nodes of the map trees are read
-///    and checked by the walk itself and go nowhere.
+///    file values go to a key sorter. The nodes of the map trees are read and
+///    checked by the walk itself and go nowhere, but the root record and the pages go to the
+///    object sorter of step 3, and so do the commit objects.
 /// 2. The values, read back sorted and unique: the walk of each one
 ///    (`for_each_file_object`) gives every object ID (manifest nodes and
 ///    chunks) to an object sorter.
@@ -165,9 +177,10 @@ pub fn scrub_objects(
 ) -> Result<ScrubCounts, MetaError> {
     let mut counts = ScrubCounts::default();
     let mut keys = cs.gc_sorter::<KEY_BYTES>("scrub-keys").map_err(tmp_err)?;
-    // The commit objects are file values: they go through the same sorter.
+    let mut objects = cs.gc_sorter::<ID_LEN>("scrub-objects").map_err(tmp_err)?;
+    // The commit objects are single objects: each goes to the object pass.
     for k in &roots.file_roots {
-        keys.push(k.0).map_err(MetaError::Io)?;
+        objects.push(k.0).map_err(MetaError::Io)?;
     }
     let mut io = NodeReader(Arc::clone(cs));
     for root in &roots.meta_roots {
@@ -178,6 +191,12 @@ pub fn scrub_objects(
             root,
             &mut |r, k| match r {
                 Ref::Tree => Ok(()),
+                // Read by the walk, and again by the object pass.
+                Ref::Object => objects.push(k.0).map_err(|e| {
+                    let msg = e.to_string();
+                    *sort_err.borrow_mut() = Some(e);
+                    MetaError::Io(std::io::Error::other(msg))
+                }),
                 Ref::Node | Ref::Content => keys.push(k.0).map_err(|e| {
                     let msg = e.to_string();
                     *sort_err.borrow_mut() = Some(e);
@@ -200,7 +219,6 @@ pub fn scrub_objects(
         }
     }
     let sorted = keys.finish().map_err(MetaError::Io)?;
-    let mut objects = cs.gc_sorter::<ID_LEN>("scrub-objects").map_err(tmp_err)?;
     let mut values = sorted.reader().map_err(MetaError::Io)?;
     while let Some(rec) = values.next_rec().map_err(MetaError::Io)? {
         let v = ObjectKey(rec);
@@ -300,10 +318,21 @@ mod tests {
     }
 
     /// The distinct values that `scrub_objects` opens for `roots` (the
-    /// values of every root, no file root), and their distinct objects.
+    /// values of every root, no file root), and their distinct objects: the
+    /// objects of the values, and the root records and manifest pages (single
+    /// objects that the walk gives to the object pass).
     fn scrub_want(cs: &Arc<ChunkStore>, roots: &[ObjectKey]) -> (BTreeSet<ObjectKey>, BTreeSet<ObjectId>) {
         let vals = values(cs, roots, &[]);
-        let objs = vals.iter().flat_map(|k| file_objects(cs, to_id(k)).unwrap()).collect();
+        let mut objs: BTreeSet<ObjectId> = vals.iter().flat_map(|k| file_objects(cs, to_id(k)).unwrap()).collect();
+        for r in roots {
+            for_each_referenced(&mut NodeReader(Arc::clone(cs)), r, &mut |kind, k| {
+                if kind == Ref::Object {
+                    objs.insert(to_id(&k));
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
         (vals, objs)
     }
 
@@ -440,7 +469,7 @@ mod tests {
         // It is a leaf of the directory map below an internal root, so a walk
         // that skips shared nodes would reach it through the first root only.
         let dir_root = {
-            let rec = crate::store_io::get_value(&cs, &a).unwrap();
+            let rec = crate::store_io::get_object(&cs, &a).unwrap();
             let at = crate::store::root_rec::DIR_DATA;
             to_id(&ObjectKey(rec[at..at + KEY_BYTES].try_into().unwrap()))
         };

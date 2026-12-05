@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use chunk_store::file::FileReader;
 use chunk_store::{ChunkStore, Options};
-use metadata::store_io::{get_value, to_id};
+use metadata::store_io::{get_object, to_id};
 use slicefs_traits::key::ObjectKey;
 
 const USAGE: &str = "usage: prolly-bench gen tree --dir D --files N --seed S [--max-bytes M] [--change-every K]
@@ -335,7 +335,7 @@ impl RootRec {
 }
 
 pub(crate) fn root_record(cs: &ChunkStore, root: &ObjectKey) -> Res<RootRec> {
-    let b = get_value(cs, root)?;
+    let b = get_object(cs, root)?;
     if b.len() != ROOT_REC_SIZE {
         return run_fail(format!("root record of {} bytes, want {ROOT_REC_SIZE}", b.len()));
     }

@@ -14,7 +14,7 @@ use chunk_store::{ChunkStore, ObjectId, Options};
 use metadata::kinds::*;
 use metadata::refs::SliceRefs;
 use metadata::store::DictMetadataStore;
-use metadata::store_io::{get_value, to_id, to_key, StoreIo};
+use metadata::store_io::{get_object, to_id, to_key, StoreIo};
 use proptest::prelude::*;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
@@ -163,7 +163,7 @@ fn tree_on(front: Arc<ChunkStore>) -> Tree {
                 let mut w = FileWriter::new();
                 w.write(&front, &data).unwrap();
                 let key = to_key(w.finish(&front).unwrap());
-                store.set_manifest_digest(ino, key).unwrap();
+                store.set_manifest(ino, &[key]).unwrap();
                 store.increment_refcount(&key);
                 if n.is_multiple_of(10) {
                     store.set_xattr(ino, "user.small", b"inline").unwrap();
@@ -180,32 +180,14 @@ fn tree_on(front: Arc<ChunkStore>) -> Tree {
     Tree { front, io, store, files, spilled }
 }
 
-/// The map roots of a root record, and the kind of each (the offsets of
-/// `store::root_rec`: two numbers of 8 bytes, then five keys of 33 bytes).
-fn map_roots(front: &ChunkStore, root: &ObjectKey) -> Vec<(&'static str, ObjectId, u8)> {
-    let rec = get_value(front, root).unwrap();
-    assert_eq!(rec.len(), 16 + 5 * 33 + 16, "the root record");
-    let at = |i: usize| ObjectId(rec[16 + i * 33..16 + (i + 1) * 33].try_into().unwrap());
-    vec![
-        ("map-inode", at(0), K_MAP_INODE),
-        ("map-dir", at(1), K_MAP_DIR),
-        ("map-manifest", at(2), K_MAP_MANIFEST),
-        ("map-xattr", at(3), K_MAP_XATTR),
-        ("map-refcount", at(4), K_MAP_REFCOUNT),
-    ]
-}
-
 #[test]
 fn a_metadata_tree_keeps_every_node_through_collect() {
     let fx = Fixture::new();
     let t = tree_on(Arc::new(fx.front()));
     let root = t.store.commit().unwrap();
-    // The root record is a value (kind 1) until plan 41-15 writes it as a
-    // typed record, and the five maps hang below it as tags of their own.
-    t.front.publish_tag("root", to_id(&root), K_SFM).unwrap();
-    for (name, id, kind) in map_roots(&t.front, &root) {
-        t.front.publish_tag(name, id, kind).unwrap();
-    }
+    // One tag on the root record keeps the five maps, the manifest lists and
+    // every file.
+    t.front.publish_tag("root", to_id(&root), K_ROOT).unwrap();
     let mut rng = Rng(11);
     let unrelated: Vec<ObjectId> = (0..100).map(|_| t.front.put(&rng.bytes(5000)).unwrap()).collect();
     t.front.sync().unwrap();
@@ -218,7 +200,7 @@ fn a_metadata_tree_keeps_every_node_through_collect() {
     let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::clone(&after))));
     let loaded = DictMetadataStore::load_from_root(io, &root).unwrap();
     for (ino, data) in &t.files {
-        let key = loaded.manifest_digest(*ino).expect("the manifest of a file");
+        let key = loaded.get_manifest(*ino).unwrap()[0];
         assert!(same_content(&after, to_id(&key), data), "the content of inode {ino}");
         assert_eq!(loaded.get_refcount(&key), 1, "the refcount of inode {ino}");
     }
@@ -227,6 +209,97 @@ fn a_metadata_tree_keeps_every_node_through_collect() {
     }
     assert_eq!(loaded.list_directory(1).unwrap().len(), 12, "the root: ., .. and ten directories");
     assert!(t.io.lock().is_ok());
+}
+
+/// One small file value: the key of its SFM1 root.
+fn small_value(front: &ChunkStore, i: u32) -> ObjectKey {
+    metadata::store_io::put_value(front, &Rng(u64::from(i) + 1).bytes(300 + (i as usize % 5) * 100)).unwrap()
+}
+
+/// Research blocker B3: a manifest list of 10,000 keys is 6 pages of level 0
+/// and a page of level 1. Every key is a link that the collector follows
+/// (before this plan the keys lay inside FastCDC chunks, and a collect with
+/// one tag on the manifest map lost every file of the list).
+#[test]
+fn a_long_manifest_keeps_every_content_key_through_collect() {
+    let fx = Fixture::new();
+    let front = Arc::new(fx.front());
+    let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::clone(&front))));
+    let store = DictMetadataStore::new(Arc::clone(&io));
+    let ino = store.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100644)).unwrap();
+    store.link(1, "long", ino).unwrap();
+    let keys: Vec<ObjectKey> = (0..10_000).map(|i| small_value(&front, i)).collect();
+    assert_eq!(keys.iter().collect::<std::collections::BTreeSet<_>>().len(), 10_000, "distinct blocks");
+    store.set_manifest(ino, &keys).unwrap();
+    let root = store.commit().unwrap();
+    // The manifest map (flushed by the commit): only its root has a tag.
+    let rec = get_object(&front, &root).unwrap();
+    let manifest_map = ObjectId(rec[82..82 + 33].try_into().unwrap());
+    front.publish_tag("manifests", manifest_map, K_MAP_MANIFEST).unwrap();
+    front.sync().unwrap();
+    front.close().unwrap();
+
+    collect_all(&fx.store);
+
+    let after = fx.reader();
+    let (leaf_key, _) = prolly::iter(&after, &manifest_map).unwrap().next().unwrap().map(|(k, v)| (v, k)).unwrap();
+    let list = ObjectKey(leaf_key.try_into().unwrap());
+    let mut seen = Vec::new();
+    metadata::manifest_pages::for_each_page_key(&after, &list, &mut |k| {
+        seen.push(k);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, keys, "the list is whole and in order");
+    for (i, k) in keys.iter().enumerate() {
+        let want = Rng(i as u64 + 1).bytes(300 + (i % 5) * 100);
+        assert!(same_content(&after, to_id(k), &want), "block {i}");
+    }
+}
+
+/// A page has whole keys only: its count fits its length, it has at most 64
+/// KiB, and a level over the limit is refused. A key at level 0 is a link of
+/// kind SFM1 and a key at a higher level a link of kind page; ZERO (a put that
+/// failed) is no link.
+#[test]
+fn pages_never_split_a_key() {
+    use metadata::manifest_pages::{encode_page, MAX_LEVEL, MAX_PAGE_BYTES, MAX_PAGE_KEYS};
+    let k = |n: u8| ObjectKey::new(0x1e, [n; 32]);
+    let page = |level: u8, keys: &[ObjectKey]| encode_page(level, keys);
+    // The links of a page.
+    assert_eq!(
+        SliceRefs.refs(K_MANIFEST_PAGE, &page(0, &[k(1), k(2)])).unwrap(),
+        vec![(ObjectId(k(1).0), K_SFM), (ObjectId(k(2).0), K_SFM)]
+    );
+    assert_eq!(SliceRefs.refs(K_MANIFEST_PAGE, &page(2, &[k(3)])).unwrap(), vec![(ObjectId(k(3).0), K_MANIFEST_PAGE)]);
+    assert_eq!(SliceRefs.refs(K_MANIFEST_PAGE, &page(0, &[])).unwrap(), vec![], "the empty list");
+    assert_eq!(SliceRefs.refs(K_MANIFEST_PAGE, &page(0, &[ObjectKey::ZERO, k(4)])).unwrap().len(), 1, "ZERO is no link");
+    // The fullest page fits in 64 KiB, and one more key does not.
+    let full: Vec<ObjectKey> = (0..MAX_PAGE_KEYS).map(|i| k(i as u8)).collect();
+    let bytes = page(0, &full);
+    assert!(bytes.len() <= MAX_PAGE_BYTES && bytes.len() + 33 > MAX_PAGE_BYTES);
+    assert_eq!(SliceRefs.refs(K_MANIFEST_PAGE, &bytes).unwrap().len(), MAX_PAGE_KEYS);
+    let over: Vec<ObjectKey> = (0..=MAX_PAGE_KEYS).map(|i| k(i as u8)).collect();
+    let corrupt = |b: &[u8]| matches!(SliceRefs.refs(K_MANIFEST_PAGE, b), Err(storage_engine::Error::Corrupt(_)));
+    let mut big = vec![0u8];
+    big.extend_from_slice(&(over.len() as u32).to_le_bytes());
+    big.extend(over.iter().flat_map(|k| k.0));
+    assert!(corrupt(&big), "a page over 64 KiB");
+    // Every cut of a page, and a count that does not match the bytes.
+    let two = page(0, &[k(1), k(2)]);
+    for n in 0..two.len() {
+        assert!(corrupt(&two[..n]), "cut at {n}");
+    }
+    for count in [0u32, 1, 3, u32::MAX] {
+        let mut b = two.clone();
+        b[1..5].copy_from_slice(&count.to_le_bytes());
+        assert!(corrupt(&b), "count {count}");
+    }
+    let mut extra = two.clone();
+    extra.push(0);
+    assert!(corrupt(&extra), "an extra byte");
+    assert!(corrupt(&page(MAX_LEVEL + 1, &[k(1)])), "a level over the limit");
+    SliceRefs.refs(K_MANIFEST_PAGE, &page(MAX_LEVEL, &[k(1)])).unwrap();
 }
 
 /// A tree of `kind` over a typed front, with `n` entries of the form that the
@@ -238,8 +311,12 @@ fn map_of(front: &ChunkStore, kind: u8, n: u64) -> (ObjectId, Vec<ObjectId>) {
         let target = front.put_kind(K_SFM, &chunk_store_node(front, i)).unwrap();
         let (key, value) = match kind {
             K_MAP_MANIFEST => {
-                linked.push(target);
-                (i.to_be_bytes().to_vec(), target.0.to_vec())
+                // The leaf value is the root page of a manifest list.
+                let page = front
+                    .put_kind(K_MANIFEST_PAGE, &metadata::manifest_pages::encode_page(0, &[ObjectKey(target.0)]))
+                    .unwrap();
+                linked.push(page);
+                (i.to_be_bytes().to_vec(), page.0.to_vec())
             }
             K_MAP_XATTR => {
                 let mut key = i.to_be_bytes().to_vec();
@@ -290,7 +367,8 @@ fn internal_nodes_give_children_of_their_own_kind_and_leaves_the_kinds_of_the_ta
             }
         }
         assert!(nodes > 3, "kind {kind}: the tree has levels ({nodes} nodes)");
-        let mut got: Vec<_> = leaves.into_iter().inspect(|(_, k)| assert_eq!(*k, K_SFM, "kind {kind}")).map(|(id, _)| id).collect();
+        let leaf_kind = if kind == K_MAP_MANIFEST { K_MANIFEST_PAGE } else { K_SFM };
+        let mut got: Vec<_> = leaves.into_iter().inspect(|(_, k)| assert_eq!(*k, leaf_kind, "kind {kind}")).map(|(id, _)| id).collect();
         let mut want = linked;
         got.sort();
         want.sort();
@@ -350,6 +428,21 @@ fn real_nodes(front: &ChunkStore) -> Vec<(u8, Vec<u8>)> {
             out.push((K_SFM, bytes));
         }
     }
+    // A page of a manifest list of each level, a commit and a root record.
+    let content: Vec<ObjectKey> = (0..3).map(|i| to_key(front.put_kind(K_SFM, &chunk_store_node(front, 100 + i)).unwrap())).collect();
+    let page0 = metadata::manifest_pages::encode_page(0, &content);
+    let leaf = to_key(front.put_kind(K_MANIFEST_PAGE, &page0).unwrap());
+    out.push((K_MANIFEST_PAGE, page0));
+    out.push((K_MANIFEST_PAGE, metadata::manifest_pages::encode_page(1, &[leaf])));
+    out.push((
+        K_COMMIT,
+        metadata::commit::Commit { tree: content[0], parents: vec![content[1]], time: 5, node: [1; 16], message: Some("m".into()) }.encode(),
+    ));
+    let mut record = vec![0u8; 197];
+    for (i, b) in record.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    out.push((K_ROOT, record));
     for kind in [K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR] {
         let (root, _) = map_of(front, kind, 400);
         let mut todo = vec![root];
@@ -383,7 +476,7 @@ fn a_real_node_under_a_wrong_kind_is_ok_or_corrupt() {
     let fx = Fixture::new();
     let front = fx.front();
     let nodes = real_nodes(&front);
-    assert!(nodes.len() >= 14, "a node of each kind: {}", nodes.len());
+    assert!(nodes.len() >= 18, "a node of each kind: {}", nodes.len());
     assert!(nodes.iter().any(|(k, b)| *k == K_SFM && b[4] > 0), "an SFM1 node above level 0");
     assert!(nodes.iter().any(|(k, b)| *k == K_SFM && b[4] == 0), "an SFM1 leaf");
     for (own, bytes) in &nodes {
@@ -465,7 +558,7 @@ impl Refs for Noting {
 }
 
 #[test]
-fn the_writers_of_the_five_maps_and_of_files_write_their_kinds() {
+fn the_writers_of_the_maps_files_lists_roots_and_commits_write_their_kinds() {
     let fx = Fixture::new();
     let seen = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
     let opts = Options { refs: Some(Arc::new(Noting(Arc::clone(&seen)))), ..Options::default() };
@@ -475,7 +568,7 @@ fn the_writers_of_the_five_maps_and_of_files_write_their_kinds() {
     let kinds: Vec<u8> = seen.lock().unwrap().iter().copied().collect();
     assert_eq!(
         kinds,
-        [K_SFM, K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR],
-        "a node of each map and of each file is put with the kind of its table row"
+        [K_SFM, K_COMMIT, K_ROOT, K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR, K_MANIFEST_PAGE],
+        "an object of each map, of each file, of each manifest list, the root record and the commit is put with the kind of its table row"
     );
 }

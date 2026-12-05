@@ -12,6 +12,7 @@ pub mod refs;
 pub mod inode_alloc;
 mod dirent;
 pub mod manifest;
+pub mod manifest_pages;
 pub mod xattr;
 pub mod store;
 pub mod store_io;

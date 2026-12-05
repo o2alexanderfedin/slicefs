@@ -16,14 +16,14 @@
 //! |---|---|---|
 //! | 0 | a chunk of user data | none |
 //! | 1 | an SFM1 node of a file | level 0: chunks (0). Higher levels: SFM1 nodes (1) |
-//! | 2 | a commit (`slicefs-commit-v1`) | the root record (3). Parents are weak links and are not followed. Plan 41-15 fills this in |
-//! | 3 | the root record | the five map roots (4 to 8). Plan 41-15 fills this in |
-//! | 4 | a prolly node of the manifest map | internal: children (4). Leaf: the value of each entry (1, until plan 41-15) |
+//! | 2 | a commit (`slicefs-commit-v1`), one object | the root record (3). Parents are weak links and are not followed |
+//! | 3 | the root record, one object | the five map roots: inode (7), dir (8), manifest (4), xattr (6), refcount (5), in the order of the record |
+//! | 4 | a prolly node of the manifest map | internal: children (4). Leaf: the value of each entry (9), the root page of a manifest list |
 //! | 5 | a prolly node of the refcount map | internal: children (5). Leaf: none |
 //! | 6 | a prolly node of the xattr map | internal: children (6). Leaf: the key of each spilled value (1) |
 //! | 7 | a prolly node of the inode map | internal: children (7). Leaf: none |
 //! | 8 | a prolly node of the dir map | internal: children (8). Leaf: none |
-//! | 9 | a page of the manifest list | plan 41-15 |
+//! | 9 | a page of a manifest list, one object of at most 64 KiB | level 0: each content key (1). Higher levels: each page of the level below (9). The key ZERO (a put that failed) is no link |
 //! | 10 | the FORMAT text | none. Plan 41-16 |
 //! | 11 | the head record | plan 41-17 |
 

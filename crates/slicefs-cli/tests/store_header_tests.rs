@@ -266,7 +266,7 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
         root.extend_from_slice(&5u64.to_le_bytes());
         root.extend_from_slice(&2u64.to_le_bytes());
         assert_eq!(root.len(), 197);
-        let key = put_value(&cs, &root).unwrap();
+        let key = metadata::store_io::put_object(&cs, metadata::kinds::K_ROOT, &root).unwrap();
         // A commit object whose tree is the planted root, durable before the
         // switch segment that names it as the head.
         let commit = Commit { tree: key, parents: vec![], time: 0, node: [0; 16], message: None };

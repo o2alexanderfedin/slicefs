@@ -983,7 +983,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cs = Arc::new(chunk_store::ChunkStore::open(dir.path(), crate::refs::options()).unwrap());
         let mut w = crate::store_io::NodeWriter::new(Arc::clone(&cs));
-        let keys = commits.iter().map(|c| crate::commit::write_commit(&mut w, c)).collect();
+        let keys = commits.iter().map(|c| crate::testkit::raw_commit(&mut w, c)).collect();
         w.result().unwrap();
         (dir, crate::store_io::NodeReader(cs), keys)
     }

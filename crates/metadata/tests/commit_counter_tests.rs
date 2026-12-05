@@ -20,7 +20,7 @@ fn store_with(n: u32) -> (tempfile::TempDir, DictMetadataStore, Vec<u64>) {
         .map(|i| {
             let ino = store.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100644)).unwrap();
             store.link(root, &format!("f{i}"), ino).unwrap();
-            store.set_manifest(ino, &[ObjectKey::example(i)]).unwrap();
+            metadata::testkit::set_raw_manifest(&store, ino, &[ObjectKey::example(i)]).unwrap();
             ino
         })
         .collect();
@@ -35,7 +35,7 @@ fn manifest(s: &CommitStats) -> &metadata::store::TreeStats {
 
 /// Change the manifest of one existing file and commit: the stats of that commit.
 fn one_change(store: &DictMetadataStore, files: &[u64]) -> CommitStats {
-    store.set_manifest(files[files.len() / 2], &[ObjectKey::example(files.len() as u32 + 7)]).unwrap();
+    metadata::testkit::set_raw_manifest(store, files[files.len() / 2], &[ObjectKey::example(files.len() as u32 + 7)]).unwrap();
     store.commit().unwrap();
     store.last_commit_stats()
 }
@@ -84,7 +84,7 @@ fn a_commit_without_change_keeps_the_root() {
 
 // ─── Bulk stores (plan 26-11): all five trees at two sizes ───────────────────
 
-use metadata::store_io::{get_value, put_value};
+use metadata::store_io::{get_object, put_value};
 use metadata::testkit::{self, BulkSpec};
 
 /// Offsets of the five tree roots in the root record (pinned by the
@@ -110,7 +110,7 @@ fn bulk(spec: &BulkSpec) -> (tempfile::TempDir, Arc<Mutex<StoreIo>>, ObjectKey) 
 
 /// The heights of the five trees of the root record `root`.
 fn heights(cs: &chunk_store::ChunkStore, root: &ObjectKey) -> Vec<u8> {
-    let rec = get_value(cs, root).unwrap();
+    let rec = get_object(cs, root).unwrap();
     let ctx = prolly::Ctx::uncached(cs);
     TREE_FIELDS
         .iter()
@@ -178,7 +178,7 @@ fn a_bulk_store_is_the_store_of_the_product_calls() {
         api.update_inode(&spec.inode_meta(ino)).unwrap();
     }
     let api_root = api.commit().unwrap();
-    assert_eq!(get_value(&cs2, &api_root).unwrap(), get_value(&cs, &root).unwrap(), "the same root record");
+    assert_eq!(get_object(&cs2, &api_root).unwrap(), get_object(&cs, &root).unwrap(), "the same root record");
 }
 
 /// Bulk stores of `sizes` files: one change in every tree (create, link,

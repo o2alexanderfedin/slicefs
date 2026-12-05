@@ -1451,7 +1451,7 @@ impl DictMetadataStore {
         root_bytes.extend_from_slice(&p.logical_bytes.to_le_bytes());
         root_bytes.extend_from_slice(&p.inode_count.to_le_bytes());
         assert_eq!(root_bytes.len(), root_rec::SIZE, "root record size");
-        let root_digest = w.put_node(&root_bytes);
+        let root_digest = w.put_kind(crate::kinds::K_ROOT, &root_bytes);
         // The commit object goes in with the nodes, so the syncs below make
         // it durable before the root record that names it. When the tree is
         // the tree of the head commit (CMT-02), there is no new commit object
@@ -1984,6 +1984,17 @@ impl DictMetadataStore {
         Ok(digest)
     }
 
+    /// [`Self::prepare_manifest`] with the keys as they are: one level 0 page
+    /// put as a plain object, so the engine does not check the keys (see
+    /// `testkit::raw_manifest`). A test seam.
+    #[doc(hidden)]
+    pub fn test_prepare_raw_manifest(&self, keys: &[ObjectKey]) -> ObjectKey {
+        let mut w = self.writer();
+        let digest = crate::store_io::NodeWrite::put_with(&mut w, &mut |cs| crate::testkit::raw_manifest(cs, keys));
+        self.kept(w);
+        digest
+    }
+
     /// The manifest digest of `ino`, if it has one: the overlay, else a
     /// read of the manifest tree (often a cached node). Callers may hold
     /// namespace stripes across it. A read error is logged and gives
@@ -2014,7 +2025,7 @@ impl DictMetadataStore {
         digest: &ObjectKey,
         f: &mut dyn FnMut(ObjectKey) -> Result<(), MetaError>,
     ) -> Result<(), MetaError> {
-        for_each_manifest_key(&self.cs, digest, f)
+        crate::manifest_pages::for_each_page_key(&self.cs, digest, f)
     }
 
     /// The entries of the manifest node `digest` (a node read, no lock of
@@ -2325,10 +2336,10 @@ impl MetadataStore for DictMetadataStore {
 }
 
 /// The metadata values that the root record `root` refers to, each a file
-/// value: the record itself, the manifest nodes and the spilled xattr
-/// values (metadata, with no refcount). The nodes of the map trees are not file values and are not
-/// here (see [`tree_nodes`]); nor are file content keys (see
-/// [`content_keys`]). The GC mark phase (#25) walks the object tree of each.
+/// value: the spilled xattr values (metadata, with no refcount). The root
+/// record, the nodes of the map trees and the pages of the manifest lists are
+/// single objects and are not here (see [`tree_nodes`]); nor are file content
+/// keys (see [`content_keys`]).
 pub fn referenced_roots(
     io: &mut impl crate::store_io::NodeRead,
     root: &ObjectKey,
@@ -2352,7 +2363,7 @@ pub(crate) fn referenced(
             Ref::Node => nodes.push(k),
             Ref::Content => content.push(k),
             // Not a file value: see `tree_nodes`.
-            Ref::Tree => {}
+            Ref::Tree | Ref::Object => {}
         }
         Ok(())
     })?;
@@ -2362,18 +2373,24 @@ pub(crate) fn referenced(
 /// What a key of [`for_each_referenced`] is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Ref {
-    /// A metadata node (see [`referenced_roots`]).
+    /// A metadata value (a file value, see [`referenced_roots`]).
     Node,
     /// A file content key (see [`content_keys`]).
     Content,
-    /// A node of a map tree (see [`tree_nodes`]): one chunk-store object,
-    /// not a file value.
+    /// A node of a map tree (see [`tree_nodes`]): one engine object, not a
+    /// file value. The walk reads it, so the read checks it.
     Tree,
+    /// The root record or a page of a manifest list (see [`tree_nodes`]): one
+    /// engine object, not a file value. It is given before the walk reads it,
+    /// so that a scrub finds it when it is missing or damaged.
+    Object,
 }
 
-/// The node IDs of the map trees of the root record `root` (each node once
-/// per parent that refers to it), as keys. [`referenced_roots`] has only
-/// file values; a tree node is one object (never open it as a file).
+/// The IDs of the objects of the root record `root` that are not file values,
+/// as keys: the root record itself, each node of the map trees (once per
+/// parent that refers to it), and each page of each manifest list.
+/// [`referenced_roots`] has only file values; these are single objects (never
+/// open one as a file).
 ///
 /// For tests only (unit and integration tests of the workspace): the list
 /// has every node of every tree, O(nodes) in RAM. Product code walks the
@@ -2383,9 +2400,10 @@ pub fn tree_nodes(io: &mut impl crate::store_io::NodeRead, root: &ObjectKey) -> 
     let cs = io.chunk_store();
     let bytes = read_root(cs, root)?;
     let at = |o: usize| parse_key(&bytes[o..o + KEY_BYTES]);
-    let mut out = Vec::new();
-    // The order of `for_each_referenced`: the manifest tree, the refcounts,
-    // the xattrs, the inodes, then the directories.
+    // The root record, then the objects of the trees in the order of
+    // `for_each_referenced`: the manifest tree (its nodes and its manifest
+    // pages), the refcounts, the xattrs, the inodes, then the directories.
+    let mut out = vec![*root];
     for (name, o) in [
         ("manifest_data", root_rec::MANIFEST_DATA),
         ("refcounts", root_rec::REFCOUNTS),
@@ -2393,10 +2411,17 @@ pub fn tree_nodes(io: &mut impl crate::store_io::NodeRead, root: &ObjectKey) -> 
         ("inode_data", root_rec::INODE_DATA),
         ("dir_data", root_rec::DIR_DATA),
     ] {
+        let out = std::cell::RefCell::new(&mut out);
         walk_tree(cs, name, &at(o), &mut |id| {
-            out.push(id);
+            out.borrow_mut().push(id);
             Ok(())
-        }, &mut |_, _| Ok(()))?;
+        }, &mut |k, v| {
+            if name == "manifest_data" {
+                let list = manifest_leaf(k, v)?;
+                crate::manifest_pages::walk_pages(cs, &list, &mut |p| { out.borrow_mut().push(*p); Ok(()) }, &mut |_| Ok(()))?;
+            }
+            Ok(())
+        })?;
     }
     Ok(out)
 }
@@ -2497,9 +2522,9 @@ fn xattr_leaf(k: &[u8], v: &[u8]) -> Result<Option<ObjectKey>, MetaError> {
 
 /// Call `f` with each key that the root record `root` refers to, without a
 /// list of them (the GC mark, #207). A key can come more than once. The
-/// manifest nodes are read in windows of [`WALK_WINDOW`] bytes of whole
-/// entries, never whole, and the trees with one path of nodes: RAM does
-/// not grow with the entry count. The tree nodes are `Ref::Tree`; a
+/// manifest lists are read one page for each level and the trees with one
+/// path of nodes: RAM does not grow with the entry count. The tree nodes are
+/// `Ref::Tree`; the root record and the manifest pages are `Ref::Object`; a
 /// spilled xattr value is `Ref::Node` (its manifest nodes and chunks).
 ///
 /// Strict: the first error ends the walk and is returned (the GC must
@@ -2546,18 +2571,23 @@ fn for_each_referenced_with(
     let bytes = read_root(cs, root)?;
     let at = |o: usize| parse_key(&bytes[o..o + KEY_BYTES]);
     let manifests = at(root_rec::MANIFEST_DATA);
-    f(Ref::Node, *root)?;
-    // The manifest tree: its nodes, and per leaf entry the manifest node and
-    // its content keys. `f` and `bad` are used by both callbacks, one at a
+    f(Ref::Object, *root)?;
+    // The manifest tree: its nodes, and per leaf entry the pages of the
+    // manifest list and its content keys. `f` and `bad` are used by both callbacks, one at a
     // time.
     let f = std::cell::RefCell::new(f);
     let bad = std::cell::RefCell::new(bad);
     let map = |r: Result<(), MetaError>| r.or_else(|e| (bad.borrow_mut())(e));
     map(walk_tree(cs, "manifest_data", &manifests, &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut |k, v| {
         let manifest = manifest_leaf(k, v)?;
-        let mut f = f.borrow_mut();
-        f(Ref::Node, manifest)?;
-        for_each_manifest_key(cs, &manifest, &mut |k| f(Ref::Content, k)).or_else(|e| (bad.borrow_mut())(e))
+        // An error of a page goes to `bad`: the walk goes on.
+        crate::manifest_pages::walk_pages(
+            cs,
+            &manifest,
+            &mut |p| (f.borrow_mut())(Ref::Object, *p),
+            &mut |k| (f.borrow_mut())(Ref::Content, k),
+        )
+        .or_else(|e| (bad.borrow_mut())(e))
     }))?;
     // The refcount tree: its nodes only (a counted content key is not a
     // reference; the manifests give the live content).
@@ -2575,66 +2605,11 @@ fn for_each_referenced_with(
     map(walk_tree(cs, "dir_data", &at(root_rec::DIR_DATA), &mut |id| (f.borrow_mut())(Ref::Tree, id), &mut dir_leaf))
 }
 
-/// Bytes of a manifest node that [`for_each_referenced`] reads at a
-/// time (rounded down to whole entries). Tiny in tests, so that a small
-/// node takes many windows.
-const WALK_WINDOW: usize = if cfg!(test) { 100 } else { 1 << 20 };
-
-/// The bytes of the root record `root`; its size is checked before the read.
+/// The bytes of the root record `root`: one object. Its size is checked.
 fn read_root(cs: &ChunkStore, root: &ObjectKey) -> Result<Vec<u8>, MetaError> {
-    let err = |e| crate::store_io::node_err("root node", root, e);
-    let mut r = chunk_store::file::FileReader::open(cs, crate::store_io::to_id(root)).map_err(err)?;
-    check_root_len(usize::try_from(r.len()).unwrap_or(usize::MAX))?;
-    let bytes = r.read(cs, 0, root_rec::SIZE).map_err(err)?;
+    let bytes = crate::store_io::get_object(cs, root).map_err(|e| crate::store_io::node_err("root node", root, e))?;
     check_root_len(bytes.len())?;
     Ok(bytes)
-}
-
-/// Call `f` with each `rec`-byte record of the node `r` (key `key`) from
-/// `off` to its end, read in windows of whole records. The caller checks
-/// that the length fits.
-fn for_each_window(
-    cs: &ChunkStore,
-    r: &mut chunk_store::file::FileReader,
-    what: &str,
-    mut off: u64,
-    rec: usize,
-    f: &mut dyn FnMut(&[u8]) -> Result<(), MetaError>,
-) -> Result<(), MetaError> {
-    let key = crate::store_io::to_key(r.key());
-    let per = WALK_WINDOW.max(rec) / rec * rec;
-    let end = r.len();
-    while off < end {
-        let n = (per as u64).min(end - off) as usize;
-        let buf = r.read(cs, off, n).map_err(|e| crate::store_io::node_err(what, &key, e))?;
-        if buf.len() != n {
-            return Err(MetaError::Corrupted(format!("{what} {key:?}: short read at {off}")));
-        }
-        for one in buf.chunks_exact(rec) {
-            f(one)?;
-        }
-        off += n as u64;
-    }
-    Ok(())
-}
-
-/// Call `f` with each key of the manifest node `key` (the checks of
-/// [`load_manifest`], but the node is read in windows).
-fn for_each_manifest_key(
-    cs: &ChunkStore,
-    key: &ObjectKey,
-    f: &mut dyn FnMut(ObjectKey) -> Result<(), MetaError>,
-) -> Result<(), MetaError> {
-    const WHAT: &str = "manifest node";
-    let mut r = chunk_store::file::FileReader::open(cs, crate::store_io::to_id(key))
-        .map_err(|e| crate::store_io::node_err(WHAT, key, e))?;
-    let len = r.len();
-    if !len.is_multiple_of(KEY_BYTES as u64) {
-        return Err(MetaError::Corrupted(format!(
-            "manifest: expected a multiple of {KEY_BYTES} bytes, got {len}"
-        )));
-    }
-    for_each_window(cs, &mut r, WHAT, 0, KEY_BYTES, &mut |e| f(ObjectKey::read(e, 0)))
 }
 
 /// The start of the error that [`DictMetadataStore::load_from_root`] gives
@@ -2703,7 +2678,7 @@ impl DictMetadataStore {
         let mut io_guard = lock_stats::lock(&io, Site::Io);
 
         // Read root record bytes
-        let bytes = (*io_guard).get_node(root)
+        let bytes = (*io_guard).get_object(root)
             .map_err(|e| crate::store_io::node_err("root node", root, e))?;
 
         check_root_len(bytes.len())?;
@@ -2923,7 +2898,7 @@ mod tests {
         // Leftover per-inode map entries keep deleted content reachable for GC.
         let (_d, store) = make_store();
         let ino = store.create_inode(&new_file_meta()).unwrap();
-        store.set_manifest(ino, &[ObjectKey::example(9)]).unwrap();
+        crate::testkit::set_raw_manifest(&store, ino, &[ObjectKey::example(9)]).unwrap();
         store.set_xattr(ino, "user.k", b"v").unwrap();
         store.delete_inode(ino).unwrap();
         assert!(store.get_manifest(ino).is_err());
@@ -3197,7 +3172,7 @@ mod tests {
         let file_ino = store.create_inode(&new_file_meta()).unwrap();
 
         let blocks: Vec<ObjectKey> = (0..5).map(|i| ObjectKey::example(i as u32)).collect();
-        store.set_manifest(file_ino, &blocks).unwrap();
+        crate::testkit::set_raw_manifest(&store, file_ino, &blocks).unwrap();
         let recovered = store.get_manifest(file_ino).unwrap();
         assert_eq!(recovered, blocks);
     }
@@ -3604,7 +3579,7 @@ mod tests {
         let file_ino = store.create_inode(&new_file_meta()).unwrap();
         store.link(1, "myfile", file_ino).unwrap();
         let blocks: Vec<ObjectKey> = vec![ObjectKey::example(1), ObjectKey::example(2)];
-        store.set_manifest(file_ino, &blocks).unwrap();
+        crate::testkit::set_raw_manifest(&store, file_ino, &blocks).unwrap();
 
         // Add a subdirectory
         let dir_ino = store.create_directory(1, "subdir", &new_dir_meta()).unwrap();
@@ -3694,7 +3669,7 @@ mod tests {
         store.link(store.root_ino(), "f", ino).unwrap();
         let root = store.commit().unwrap();
         let mut io = NodeReader(Arc::clone(store.io().lock().unwrap().store()));
-        let bytes = io.get_node(&root).unwrap();
+        let bytes = io.get_object(&root).unwrap();
         assert_eq!(bytes.len(), 197);
         let next = u64::from_le_bytes(bytes[root_rec::NEXT_INO..root_rec::NEXT_INO + 8].try_into().unwrap());
         assert_eq!(next, store.inode_alloc.lock().next_ino());
@@ -3718,12 +3693,12 @@ mod tests {
         store.link(store.root_ino(), "f", ino).unwrap();
         let good = store.commit().unwrap();
         let cs = Arc::clone(store.io().lock().unwrap().store());
-        let tree_root = crate::store_io::get_value(&cs, &good).unwrap();
+        let tree_root = crate::store_io::get_object(&cs, &good).unwrap();
         let fields = [root_rec::INODE_DATA, root_rec::DIR_DATA, root_rec::MANIFEST_DATA,
                       root_rec::XATTR_DATA, root_rec::REFCOUNTS];
         let flat = |i: usize| crate::store_io::put_value(&cs, format!("flat map {i}: 8-byte rows").as_bytes()).unwrap();
         let refused = |bytes: &[u8], field: &str| {
-            let root = crate::store_io::put_value(&cs, bytes).unwrap();
+            let root = crate::store_io::put_object(&cs, crate::kinds::K_ROOT, bytes).unwrap();
             let r = DictMetadataStore::load_from_root(Arc::clone(store.io()), &root);
             assert!(
                 matches!(&r, Err(MetaError::Corrupted(m)) if m.starts_with(FLAT_MAPS_REFUSED) && m.contains(field)),
@@ -3761,7 +3736,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
     fn a_230_byte_root_record_is_refused() {
         let (_dir, store) = make_store();
-        let old = crate::store_io::put_value(store.io().lock().unwrap().store(), &[0u8; 230]).unwrap();
+        let old = crate::store_io::to_key(store.io().lock().unwrap().store().put(&[0u8; 230]).unwrap());
         let r = DictMetadataStore::load_from_root(Arc::clone(store.io()), &old);
         assert!(matches!(&r, Err(MetaError::Corrupted(m)) if m.contains("expected 197 bytes, got 230")));
     }
@@ -3789,7 +3764,7 @@ mod tests {
         let (_dir, store) = make_store();
         let file_ino = store.create_inode(&new_file_meta()).unwrap();
         let blocks: Vec<ObjectKey> = (0..10).map(|i| ObjectKey::example(i as u32)).collect();
-        store.set_manifest(file_ino, &blocks).unwrap();
+        crate::testkit::set_raw_manifest(&store, file_ino, &blocks).unwrap();
 
         let root = store.commit().unwrap();
         let io = Arc::clone(store.io());
@@ -3825,7 +3800,7 @@ mod tests {
         let file_ino = store.create_inode(&new_file_meta()).unwrap();
         store.link(1, "file.txt", file_ino).unwrap();
         let blocks: Vec<ObjectKey> = vec![ObjectKey::example(0xAB)];
-        store.set_manifest(file_ino, &blocks).unwrap();
+        crate::testkit::set_raw_manifest(&store, file_ino, &blocks).unwrap();
         store.set_xattr(file_ino, "user.tag", b"important").unwrap();
 
         let root = store.commit().unwrap();
@@ -3991,7 +3966,7 @@ mod tests {
         store.increment_refcount(&b);
         store.commit().unwrap();
         assert_eq!(store.refcounts.dirty(), 0);
-        let rec = store.io().lock().unwrap().get_node(&store.current_root().unwrap()).unwrap();
+        let rec = store.io().lock().unwrap().get_object(&store.current_root().unwrap()).unwrap();
         let tree = crate::store_io::to_id(&parse_key(&rec[root_rec::REFCOUNTS..root_rec::REFCOUNTS + KEY_BYTES]));
         let cs = Arc::clone(&store.cs);
         assert_eq!(prolly::get(&cs, &tree, &a.0).unwrap(), Some(2u64.to_le_bytes().to_vec()), "8 bytes LE");
@@ -4004,7 +3979,7 @@ mod tests {
         store.decrement_refcount(&b);
         assert_eq!(store.get_refcount(&b), 0);
         store.commit().unwrap();
-        let rec = store.io().lock().unwrap().get_node(&store.current_root().unwrap()).unwrap();
+        let rec = store.io().lock().unwrap().get_object(&store.current_root().unwrap()).unwrap();
         let tree = crate::store_io::to_id(&parse_key(&rec[root_rec::REFCOUNTS..root_rec::REFCOUNTS + KEY_BYTES]));
         assert_eq!(prolly::count(&prolly::Ctx::uncached(&cs), &tree).unwrap(), 1, "the count of 0 is deleted");
         // Saturated in the tree: a decrement writes nothing.
@@ -4201,7 +4176,7 @@ mod tests {
         }
         store.link(b_dir, "m", f).unwrap();
         let root = store.commit().unwrap();
-        let dirs = crate::store_io::to_id(&parse_key(&store.reader().get_node(&root).unwrap()[root_rec::DIR_DATA..root_rec::DIR_DATA + KEY_BYTES]));
+        let dirs = crate::store_io::to_id(&parse_key(&store.reader().get_object(&root).unwrap()[root_rec::DIR_DATA..root_rec::DIR_DATA + KEY_BYTES]));
         assert!(prolly::height(&prolly::Ctx::uncached(&store.cs), &dirs).unwrap() >= 2, "more than one leaf");
         // A new store from the root, with an empty node cache.
         let cs = Arc::clone(lock_stats::lock(&io, Site::Io).store());
@@ -4444,7 +4419,7 @@ mod tests {
         let (io, store) = mem_store(&mem);
         let f1 = store.create_inode(&new_file_meta()).unwrap();
         let f2 = store.create_inode(&new_file_meta()).unwrap();
-        store.set_manifest(f1, &[ObjectKey::example(1)]).unwrap();
+        crate::testkit::set_raw_manifest(&store, f1, &[ObjectKey::example(1)]).unwrap();
         let root = store.commit().unwrap();
         let store = DictMetadataStore::load_from_root(io, &root).unwrap();
         store.get_inode(f2).unwrap();
@@ -4459,7 +4434,7 @@ mod tests {
             let (tb, rb) = mpsc::channel();
             s.spawn(move || {
                 let changed = store.modify_inode(f2, |m| m.size = 10).is_ok();
-                let stored = store.set_manifest(f2, &[ObjectKey::example(2)]).is_ok();
+                let stored = crate::testkit::set_raw_manifest(store, f2, &[ObjectKey::example(2)]).is_ok();
                 let _ = tb.send((changed, stored));
             });
             let b = rb.recv_timeout(LIMIT);
@@ -4488,12 +4463,12 @@ mod tests {
         // it, and the write of the pack fails: the store keeps that error.
         mem.set_space_left(Some(0));
         for k in 1..=6 {
-            store.set_manifest(f, &[ObjectKey::example(k)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, f, &[ObjectKey::example(k)]).unwrap();
         }
         mem.set_space_left(None);
         assert!(mem.fired(storage::mem_shared::Switch::SpaceLeft) > 0, "a pack write failed");
         assert!(store.commit().is_err(), "the kept put error fails the commit");
-        store.set_manifest(f, &[ObjectKey::example(2)]).unwrap();
+        crate::testkit::set_raw_manifest(&store, f, &[ObjectKey::example(2)]).unwrap();
         let root = store.commit().unwrap();
         // Only what is durable is left after a crash: the root and the
         // manifest that the hot path put must read back.
@@ -4551,18 +4526,19 @@ mod tests {
         assert_eq!(reloaded.inode_count(), count_before,
             "inode_count should match original after load_from_root round-trip");
     }
-    /// The walk of the GC mark reads the manifest nodes in tiny windows (in
-    /// tests) and gives the keys of the whole-node loads.
+    /// The walk gives the root record, the pages of each manifest list, the
+    /// spilled xattr values and the content keys, each in its own kind of
+    /// `Ref`.
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support the punch-hole probe of FileIo (fallocate, fcntl F_PUNCHHOLE)")]
-    fn the_windowed_walk_gives_the_keys_of_the_whole_nodes() {
+    fn the_walk_gives_the_pages_and_the_keys_of_the_lists() {
         let (_dir, store) = make_store();
         let r = store.root_ino();
         for i in 0..40u32 {
             let ino = store.create_inode(&new_file_meta()).unwrap();
             store.link(r, &format!("f{i}"), ino).unwrap();
             let parts: Vec<_> = (0..(i % 7)).map(|j| ObjectKey::example(1000 + i * 10 + j)).collect();
-            store.set_manifest(ino, &parts).unwrap();
+            crate::testkit::set_raw_manifest(&store, ino, &parts).unwrap();
             if i % 3 == 0 {
                 store.set_xattr(ino, "user.a", b"x").unwrap();
             }
@@ -4576,17 +4552,18 @@ mod tests {
         }
         let root = store.commit().unwrap();
         let mut io = NodeReader(Arc::clone(store.io().lock().unwrap().store()));
-        // The keys of whole-node loads, as the mark had them before #207.
-        let bytes = io.get_node(&root).unwrap();
+        let bytes = io.get_object(&root).unwrap();
         let at = |o: usize| parse_key(&bytes[o..o + KEY_BYTES]);
-        let mut want = vec![root];
-        // The manifests: the values of the manifest tree, in key order.
+        let mut want = Vec::new();
+        // The manifest lists: the values of the manifest tree, in key order
+        // (each list is one page).
+        let mut want_pages = vec![root];
         let mut want_content = Vec::new();
         let tree = crate::store_io::to_id(&at(root_rec::MANIFEST_DATA));
         let cs = Arc::clone(&io.0);
         for e in prolly::iter(&cs, &tree).unwrap() {
             let m = parse_key(&e.unwrap().1);
-            want.push(m);
+            want_pages.push(m);
             want_content.extend(load_manifest(&mut io, &m).unwrap());
         }
         // Then the spilled xattr values, in key order.
@@ -4602,17 +4579,23 @@ mod tests {
         let (nodes, content) = referenced(&mut io, &root).unwrap();
         assert_eq!(nodes, want);
         assert_eq!(content, want_content);
-        assert!(want_content.len() > 100 / KEY_BYTES, "many windows");
-        // The tree nodes come apart from the file values (`Ref::Tree`).
-        let mut trees = Vec::new();
+        assert!(want_content.len() > 100 / KEY_BYTES, "many keys");
+        // The tree nodes and the pages come apart from the file values.
+        let (mut trees, mut pages, mut all) = (Vec::new(), Vec::new(), Vec::new());
         for_each_referenced(&mut io, &root, &mut |r, k| {
-            if r == Ref::Tree {
-                trees.push(k);
+            match r {
+                Ref::Tree => trees.push(k),
+                Ref::Object => pages.push(k),
+                Ref::Node | Ref::Content => return Ok(()),
             }
+            all.push(k);
             Ok(())
         }).unwrap();
-        assert_eq!(trees, tree_nodes(&mut io, &root).unwrap());
-        assert_eq!(trees[0], at(root_rec::MANIFEST_DATA), "the tree root first");
+        assert_eq!(pages.len(), want_pages.len());
+        assert!(want_pages.iter().all(|p| pages.contains(p)), "the root record and each list");
+        assert_eq!(all, tree_nodes(&mut io, &root).unwrap());
+        assert_eq!(all[0], root, "the root record first");
+        assert_eq!(all[1], at(root_rec::MANIFEST_DATA), "then the manifest tree root");
         // The refcount tree root is a tree node, not a file value.
         let refcounts = at(root_rec::REFCOUNTS);
         assert!(prolly::count(&prolly::Ctx::uncached(&cs), &crate::store_io::to_id(&refcounts)).unwrap() > 100);
@@ -4643,9 +4626,9 @@ mod tests {
         assert!(xattr_leaf(&[0; 9], &[2]).is_err(), "bad tag");
         assert_eq!(xattr_leaf(&[0; 9], &[0, 1]).unwrap(), None);
 
-        // A manifest node whose length is not whole keys is refused.
+        // A value that is not a page of a manifest list is refused.
         let short = crate::store_io::put_value(io.chunk_store(), &[1, 2, 3]).unwrap();
-        assert!(for_each_manifest_key(io.chunk_store(), &short, &mut |_| Ok(())).is_err());
+        assert!(crate::manifest_pages::for_each_page_key(io.chunk_store(), &short, &mut |_| Ok(())).is_err());
     }
 
     /// A manifest read answers from the overlay while the change is dirty,
@@ -4660,13 +4643,13 @@ mod tests {
         let empty = store.manifest.root();
         // Dirty: below the flush limit, the tree is still empty.
         for (i, f) in files.iter().take(TREE_FLUSH - 1).enumerate() {
-            store.set_manifest(*f, &[ObjectKey::example(i as u32)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, *f, &[ObjectKey::example(i as u32)]).unwrap();
         }
         assert_eq!(store.manifest.root(), empty);
         assert_eq!(store.get_manifest(files[0]).unwrap(), vec![ObjectKey::example(0)]);
         // The next write reaches the limit: a flush moves the entries to the tree.
         for (i, f) in files.iter().enumerate().skip(TREE_FLUSH - 1) {
-            store.set_manifest(*f, &[ObjectKey::example(i as u32)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, *f, &[ObjectKey::example(i as u32)]).unwrap();
         }
         assert_ne!(store.manifest.root(), empty);
         assert!(store.manifest.dirty() < TREE_FLUSH);
@@ -4700,11 +4683,11 @@ mod tests {
         let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let files: Vec<u64> = (0..3 * TREE_FLUSH).map(|_| store.create_inode(&new_file_meta()).unwrap()).collect();
-        store.set_manifest(files[0], &[ObjectKey::example(1)]).unwrap();
+        crate::testkit::set_raw_manifest(&store, files[0], &[ObjectKey::example(1)]).unwrap();
         let p = store.begin_commit().unwrap();
         let at_cut = store.manifest.root();
         for f in &files[1..] {
-            store.set_manifest(*f, &[ObjectKey::example(2)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, *f, &[ObjectKey::example(2)]).unwrap();
         }
         assert_eq!(store.manifest.root(), at_cut, "no flush while prepared");
         assert_eq!(store.manifest.dirty(), files.len() - 1);
@@ -4713,11 +4696,11 @@ mod tests {
         assert_eq!(cut.get_manifest(files[0]).unwrap(), vec![ObjectKey::example(1)]);
         assert!(cut.get_manifest(files[1]).is_err(), "a write after the cut is not in the root");
         // After the install, flushes run again.
-        store.set_manifest(files[1], &[ObjectKey::example(3)]).unwrap();
+        crate::testkit::set_raw_manifest(&store, files[1], &[ObjectKey::example(3)]).unwrap();
         assert!(store.manifest.dirty() < TREE_FLUSH);
         assert_eq!(store.get_manifest(files[1]).unwrap(), vec![ObjectKey::example(3)]);
         // A dropped (unfinished) commit requeues and ends the prepared state.
-        store.set_manifest(files[2], &[ObjectKey::example(4)]).unwrap();
+        crate::testkit::set_raw_manifest(&store, files[2], &[ObjectKey::example(4)]).unwrap();
         drop(store.begin_commit().unwrap());
         let root = store.commit().unwrap();
         let again = DictMetadataStore::load_from_root(Arc::clone(store.io()), &root).unwrap();
@@ -4736,7 +4719,7 @@ mod tests {
             .map(|_| {
                 let ino = store.create_inode(&new_file_meta()).unwrap();
                 store.link(1, &format!("f{ino}"), ino).unwrap();
-                store.set_manifest(ino, &[mkey(ino, 0)]).unwrap();
+                crate::testkit::set_raw_manifest(store, ino, &[mkey(ino, 0)]).unwrap();
                 ino
             })
             .collect()
@@ -4760,13 +4743,13 @@ mod tests {
             store.commit().unwrap();
             // Changes of every kind: a manifest, a delete, a create, an inode.
             for f in &files[..5] {
-                store.set_manifest(*f, &[mkey(*f, 1)]).unwrap();
+                crate::testkit::set_raw_manifest(&store, *f, &[mkey(*f, 1)]).unwrap();
             }
             store.unlink(1, &format!("f{}", files[11])).unwrap();
             store.delete_inode(files[11]).unwrap();
             let new = store.create_inode(&new_file_meta()).unwrap();
             store.link(1, "new", new).unwrap();
-            store.set_manifest(new, &[mkey(new, 1)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, new, &[mkey(new, 1)]).unwrap();
             store.modify_inode(files[7], |m| m.size = 77).unwrap();
             let (rc_a, rc_b) = (mkey(1, 9), mkey(2, 9));
             store.increment_refcount(&rc_a);
@@ -4821,7 +4804,7 @@ mod tests {
             let files = files_with_manifests(&store, 12);
             store.commit().unwrap();
             for f in &files[..5] {
-                store.set_manifest(*f, &[mkey(*f, 1)]).unwrap();
+                crate::testkit::set_raw_manifest(&store, *f, &[mkey(*f, 1)]).unwrap();
             }
             store.unlink(1, &format!("f{}", files[11])).unwrap();
             store.delete_inode(files[11]).unwrap();
@@ -4894,7 +4877,7 @@ mod tests {
                     let _done = Done(writers_left);
                     for v in 1..=VERSIONS {
                         for ino in mine {
-                            store.set_manifest(*ino, &[mkey(*ino, v)]).unwrap();
+                            crate::testkit::set_raw_manifest(store, *ino, &[mkey(*ino, v)]).unwrap();
                             let got = store.get_manifest(*ino).unwrap();
                             assert_eq!(got, vec![mkey(*ino, v)], "inode {ino} read back an older version than {v}");
                         }
@@ -4943,7 +4926,7 @@ mod tests {
         }
         // The last write reaches TREE_FLUSH and flushes.
         for f in &files {
-            store.set_manifest(*f, &[mkey(*f, 1)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, *f, &[mkey(*f, 1)]).unwrap();
         }
         store.test_clear_flush_hook();
         let seen = seen.lock().unwrap();
@@ -4953,7 +4936,7 @@ mod tests {
         // Every key reads the flushed value in the window, not an older one
         // and not a miss.
         for (f, v) in files.iter().zip(values) {
-            assert_eq!(*v, Some(store.prepare_manifest(&[mkey(*f, 1)]).unwrap()), "key {f}");
+            assert_eq!(*v, Some(store.test_prepare_raw_manifest(&[mkey(*f, 1)])), "key {f}");
         }
         assert_eq!(store.manifest.dirty(), 0);
     }
@@ -4970,9 +4953,9 @@ mod tests {
         let after: Vec<u64> = (0..20).map(|_| store.create_inode(&new_file_meta()).unwrap()).collect();
         let p = store.begin_commit().unwrap();
         for f in &after {
-            store.set_manifest(*f, &[mkey(*f, 1)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, *f, &[mkey(*f, 1)]).unwrap();
         }
-        store.set_manifest(before[0], &[mkey(before[0], 9)]).unwrap();
+        crate::testkit::set_raw_manifest(&store, before[0], &[mkey(before[0], 9)]).unwrap();
         assert!(after.len() > TREE_FLUSH);
         let root = store.finish_commit(p).unwrap();
         let cut = reload(&store, &root);
@@ -5012,7 +4995,7 @@ mod tests {
                 });
                 cut_rx.recv_timeout(LIMIT).unwrap();
                 for f in &late {
-                    store.set_manifest(*f, &[mkey(*f, round)]).unwrap();
+                    crate::testkit::set_raw_manifest(store, *f, &[mkey(*f, round)]).unwrap();
                 }
                 committer.join().unwrap()
             });
@@ -5044,7 +5027,7 @@ mod tests {
         store.test_fail_next_flush();
         // The write that reaches TREE_FLUSH flushes, and the flush fails.
         for f in &files[..TREE_FLUSH] {
-            store.set_manifest(*f, &[mkey(*f, 1)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, *f, &[mkey(*f, 1)]).unwrap();
         }
         assert_eq!(store.manifest.root(), empty, "the failed flush installed nothing");
         assert_eq!(store.manifest.dirty(), TREE_FLUSH, "the entries are dirty again");
@@ -5053,7 +5036,7 @@ mod tests {
         }
         // The next write flushes again (the fault is used up).
         for f in &files[TREE_FLUSH..] {
-            store.set_manifest(*f, &[mkey(*f, 1)]).unwrap();
+            crate::testkit::set_raw_manifest(&store, *f, &[mkey(*f, 1)]).unwrap();
         }
         assert_ne!(store.manifest.root(), empty);
         let e = store.commit().unwrap_err();

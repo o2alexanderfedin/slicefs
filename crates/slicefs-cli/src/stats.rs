@@ -390,9 +390,11 @@ mod tests {
     fn test_content_stats_groups_files_by_content() {
         let dir = tempfile::tempdir().unwrap();
         let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+        // Real values: the engine checks each key of a manifest list.
+        let cs = Arc::clone(io.lock().unwrap().store());
         let meta = DictMetadataStore::new(io);
-        let d1 = slicefs_traits::key::ObjectKey::example(1);
-        let d2 = slicefs_traits::key::ObjectKey::example(2);
+        let d1 = metadata::store_io::put_value(&cs, b"content one").unwrap();
+        let d2 = metadata::store_io::put_value(&cs, b"content two").unwrap();
         let mk = |parent: u64, name: &str, size: u64, manifest: &[slicefs_traits::key::ObjectKey]| {
             let mut m = InodeMeta::new_file(0, 0, 0, S_IFREG | 0o644);
             m.size = size;
