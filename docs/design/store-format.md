@@ -379,7 +379,7 @@ A read-only mount makes no `mount.lock`, so the commands that look for
   goes to the system temp dir (`TMPDIR`), not to the store.
   Every writable open of a store removes what a crash left there.
 - The new store of `rehash` has a line `rehash-of <node ID of the source>`
-  in its header. Until the file `REHASH-DONE` is in its directory, every open
+  in its header. Until the create-once tag `sys/rehash-done` exists, every open
   of it is refused with `the copy of rehash into <store> is not done: run the
   same slicefs rehash command again`.
 - A writer (a mount, `seed`, `rehash`) keeps the `.idx` entries of the pack
