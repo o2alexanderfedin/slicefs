@@ -1,3 +1,5 @@
+> **Changed in phase 41.** Refs are engine names now. `root set`, `root unset` and a change of the default branch are refused (`not supported on this store: properties are written once, when the ref is made`). There is no default branch: a command without a ref takes the branch of this host (`--branch` names another). `root list`, `root create`, `root clone`, `root delete`, `pin add` and `pin rm` run beside a mount; only `root commit` goes through it. `mount --root` and `mount --commit --temp` come back with plan 41-20. The rest of this page is being rewritten with that plan.
+
 # Branches, tags and pins
 
 A SliceFS store keeps a registry of refs. A ref names one commit. GC keeps the
