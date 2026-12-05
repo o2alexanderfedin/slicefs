@@ -58,9 +58,9 @@ fn leaf_refs(kind: u8, entries: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<(ObjectId, 
             for (k, v) in entries {
                 // The key of a put that failed: `NodeWriter::put_node` gives
                 // `ObjectKey::ZERO` and keeps the error, and the next commit
-                // fails with it. It is no object (no hash has tag 0), so it has
-                // no link, and the commit fails with the put error, not with
-                // a missing link.
+                // returns that error. ZERO names no object (no hash has tag
+                // 0), so it has no link to follow or to pin. The commit then
+                // fails with the put error, not with a pin error that hides it.
                 if v.iter().all(|b| *b == 0) && v.len() == KEY_BYTES {
                     continue;
                 }

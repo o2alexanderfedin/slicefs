@@ -62,15 +62,15 @@ Every SFM1 node and every prolly node of the five maps is now a typed engine nod
 
 1. **Task 1 (tracer): files.** `metadata::kinds` and `metadata::refs::SliceRefs` (K_CHUNK, K_SFM, K_FORMAT, unknown). `chunk_store::file::sfm_refs` (level 0 gives chunks, higher levels give SFM1 nodes). `ChunkStore::put_kind` (kind 0 is a plain put; else links from the `Refs` of the front, then `Writer::put_node`) and `publish_tag`. `FileWriter` writes its nodes with `put_kind(K_SFM, ..)`. Test `a_file_keeps_every_chunk_through_collect` (20 MiB file, 100 unrelated chunks that the collect removes). A mutation check (sfm_refs returning no links) makes it fail.
 2. **Task 2: maps.** `prolly::Ctx` and `prolly::Builder` get a kind; `LevelWriter` takes a `Ctx`; the node writes call `put_kind(ctx.kind, ..)`. `MapTree` takes its kind from its site; the five `Builder`s of `rehash` and the five of `testkit` set it. `prolly::parse` is a new total public parse of a node (`Config::READ` limits). `SliceRefs` gives internal nodes the children of the same kind, the manifest leaf the value key as K_SFM, the xattr leaf the spilled key as K_SFM, and the refcount, inode and dir leaves none. `StoreIo::open` and `slicefs-cli` `front_options` give the front `SliceRefs`.
-3. **Task 3: totality and kind confusion.** `refs_never_panics_on_random_bytes` (1,000 cases for each of the kinds 0 to 12 and 255, with noise, mutated real nodes and noise behind a node header), `a_real_node_under_a_wrong_kind_is_ok_or_corrupt` (14 real nodes, every kind 0 to 255), `an_unknown_kind_is_corrupt`, `the_kind_numbers_are_fixed`. The table of kinds and the reason each number is fixed are in `kinds.rs` and `refs.rs`.
+3. **Task 3: totality and kind confusion.** `refs_never_panics_on_random_bytes` (1,000 byte strings, each under every kind 0 to 12 and 255, so 1,000 cases for each kind; the strings are noise, mutated real nodes and noise behind a node header), `a_real_node_under_a_wrong_kind_is_ok_or_corrupt` (14 real nodes, every kind 0 to 255), `an_unknown_kind_is_corrupt`, `the_kind_numbers_are_fixed`. The table of kinds and the reason each number is fixed are in `kinds.rs` and `refs.rs`.
 
 ## Results
 
 | Check | Result |
 |---|---|
-| `cargo test --workspace` (macOS host, debug) | 2283 passed, 0 failed, 29 ignored (plan 41-13: 2263 passed, 28 ignored; +20 tests, +1 ignored) |
-| new tests | `slice_refs_tests` 9, `put_kind_tests` 7 (+1 ignored by-hand measurement), prolly 4 |
-| `run.sh all` (Docker, Linux, workspace tests, mt-linux, dedup-probe, roots-smoke) | exit 0; 2399 passed, 0 failed, 29 ignored; `roots-smoke` `pack-lines: ok` |
+| `cargo test --workspace` (macOS host, debug) | 2283 passed, 0 failed, 29 ignored (plan 41-13: 2263 passed, 28 ignored; +20 tests, +1 ignored). One more test was added after that run (`the_writers_of_the_five_maps_and_of_files_write_their_kinds`); the `-p metadata` run after it is 380 passed, 0 failed, 6 ignored |
+| new tests | `slice_refs_tests` 10, `put_kind_tests` 7 (+1 ignored by-hand measurement), prolly 4 |
+| `run.sh all` (Docker, Linux, workspace tests, mt-linux, dedup-probe, roots-smoke), before the last test | exit 0; 2399 passed, 0 failed, 29 ignored; `roots-smoke` `pack-lines: ok` |
 | `rehash_tests`, `hash_change_tests`, `chunk_profile_tests`, chunk-store `profile_tests` | 37, 5, 10 and 9 passed (the same as before) |
 | `scripts/safety/clippy.sh` | `CLIPPY os=Darwin toolchain=1.100.0 result=ok`, `UNSAFE files=34 tokens=137 result=ok` |
 | `scripts/storage-s3/check-daemon.sh` | `DAEMON ok: slicefs-cli has no async, TLS, HTTP or S3 crate` |
@@ -97,7 +97,7 @@ A node of 4,096 entries stands for 4,096 chunk puts, so the extra is about 140 n
 
 **2. [Rule 3 - Blocking] Production and test opens give the front `SliceRefs`.** Not in the plan list: `crates/slicefs-cli/src/content.rs` (`front_options`: every mount, seed, scrub and rehash open) and `metadata::refs::options()` as the one helper. The tests that open a front on SliceFS maps now use it: `crates/metadata/src/{commit,registry,xattr,store,pmap,gc/mod,rehash/mod}.rs`, `crates/metadata/tests/{commit_crash,node_crash}_tests.rs`, `crates/slicefs-cli/tests/{common/mod,stress_harness,replay_memory_tests,store_busy_tests,boundary_salt_tests}.rs`. Without it 74 tests of slicefs-cli and 43 of metadata failed.
 
-**3. [Rule 1 - Bug] A failed put leaves ZERO in a manifest leaf.** `NodeWriter::put_node` gives `ObjectKey::ZERO` and keeps the error for the next commit. With typed leaves the commit failed earlier, with a pin error ("a reference has the hash of another store"), and the kept error stayed for one more commit (`hot_path_put_error_fails_the_next_commit_and_puts_are_synced`). `SliceRefs` gives no link for a ZERO value (test `a_failed_put_leaves_no_link_to_pin`). ZERO is no object (no hash has tag 0) and no commit that holds it can succeed. File: `crates/metadata/src/refs.rs`.
+**3. [Rule 1 - Bug] A failed put leaves ZERO in a manifest leaf.** `NodeWriter::put_node` gives `ObjectKey::ZERO` and keeps the error for the next commit. With typed leaves the commit failed earlier, with a pin error ("a reference has the hash of another store"), and the kept error stayed for one more commit (`hot_path_put_error_fails_the_next_commit_and_puts_are_synced`). `SliceRefs` gives no link for a ZERO value (test `a_failed_put_leaves_no_link_to_pin`). ZERO names no object (no hash has tag 0), so there is no link to follow or to pin; the commit that meets it returns the kept put error. File: `crates/metadata/src/refs.rs`.
 
 **4. [Rule 3 - Blocking] The prolly writers had no `Ctx`.** `LevelWriter::{push_leaf, push_child, flush}` take a `&Ctx`; `Builder` has a `kind` and `Builder::with_kind`; `empty_root_in(ctx)` is new. `prolly::empty_root(store)` stays and writes kind 0. `prolly::parse`/`Parsed` are new (the plan said `SliceRefs` decodes with the prolly decoder, which was `pub(crate)`). `prolly` gets `storage-engine` as a dev-dependency for the tests of the kind.
 
@@ -121,7 +121,7 @@ None.
 
 ## Threat Flags
 
-None. T-41-22: `SliceRefs` is total (proptest, 1,000 cases for each of 14 kinds, and real nodes under every kind). T-41-23: collect tests keep every node and chunk of a file and of the five maps, and a mutation of the xattr link or of the SFM1 link makes them fail; the collector stays off until plan 41-21.
+None. T-41-22: `SliceRefs` is total (proptest, 1,000 cases for each of 14 kinds, and real nodes under every kind). T-41-23: collect tests keep every node and chunk of a file and of the five maps, and a mutation of the xattr link or of the SFM1 link makes them fail, and `the_writers_of_the_five_maps_and_of_files_write_their_kinds` fails when `MapTree` writes with kind 0 (checked by mutation; the collect tests alone did not catch it); the collector stays off until plan 41-21.
 
 ## Self-Check: PASSED
 

@@ -432,12 +432,13 @@ fn node_like(base: Vec<Vec<u8>>) -> impl Strategy<Value = Vec<u8>> {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 1_000, failure_persistence: None, ..ProptestConfig::default() })]
 
+    /// 1,000 byte strings, each under every kind of the table (0 to 12) and
+    /// kind 255: 1,000 cases for each kind.
     #[test]
-    fn refs_never_panics_on_random_bytes(
-        kind in prop_oneof![0u8..=12, Just(255u8)],
-        data in node_like(BASE.with(|b| b.clone())),
-    ) {
-        prop_assert!(ok_or_corrupt(SliceRefs.refs(kind, &data)));
+    fn refs_never_panics_on_random_bytes(data in node_like(BASE.with(|b| b.clone()))) {
+        for kind in (0u8..=12).chain([255]) {
+            prop_assert!(ok_or_corrupt(SliceRefs.refs(kind, &data)), "kind {}", kind);
+        }
     }
 }
 
@@ -447,4 +448,34 @@ thread_local! {
         let fx = Fixture::new();
         real_nodes(&fx.front()).into_iter().map(|(_, b)| b).collect()
     };
+}
+
+// ── The write side of the kinds ──────────────────────────────────────────────
+
+/// `SliceRefs`, and a note of each kind that the front asks it about. The front
+/// asks for each put of a kind other than 0, so the notes are the kinds that
+/// the writers of SliceFS wrote with.
+struct Noting(Arc<Mutex<std::collections::BTreeSet<u8>>>);
+
+impl Refs for Noting {
+    fn refs(&self, kind: u8, data: &[u8]) -> storage_engine::Result<Vec<(ObjectId, u8)>> {
+        self.0.lock().unwrap().insert(kind);
+        SliceRefs.refs(kind, data)
+    }
+}
+
+#[test]
+fn the_writers_of_the_five_maps_and_of_files_write_their_kinds() {
+    let fx = Fixture::new();
+    let seen = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+    let opts = Options { refs: Some(Arc::new(Noting(Arc::clone(&seen)))), ..Options::default() };
+    let front = Arc::new(ChunkStore::new(fx.store.clone(), opts).unwrap());
+    let t = tree_on(Arc::clone(&front));
+    t.store.commit().unwrap();
+    let kinds: Vec<u8> = seen.lock().unwrap().iter().copied().collect();
+    assert_eq!(
+        kinds,
+        [K_SFM, K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR],
+        "a node of each map and of each file is put with the kind of its table row"
+    );
 }
