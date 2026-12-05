@@ -1337,6 +1337,7 @@ fn a_chain_after_a_stop_at_each_step_then_rerun() {
         rehash(&store, "sha256", false);
         assert_eq!(all_tags(&dst), BTreeSet::from([0x12]), "{step:?}");
         assert_chain_links(&dst, &chain);
+        assert_refs_copied(&store, &dst);
         let targets = ref_targets(&dst);
         let again = rehash(&store, "sha256", false);
         assert!(again.contains("is done already"), "{step:?}: {again}");
@@ -1581,4 +1582,22 @@ fn a_ref_made_in_the_source_during_the_copy_is_refused() {
     assert!(is_done(&dst));
     assert!(kept(&dst).iter().any(|e| e.engine_name == "late"), "the new ref is in the copy");
     assert_refs_copied(&store, &dst);
+}
+
+/// A ref that an unfinished copy made and that is then deleted in the source
+/// would stay in the copy: the rerun refuses it, and no done tag is made.
+#[test]
+fn a_ref_deleted_in_the_source_after_a_stop_is_refused_by_the_rerun() {
+    let dir = many_refs_store();
+    let store = dir.path().join("store");
+    let dst = copy_path(&store);
+    stopped_run(&store, Some(Step::Refs));
+    let refs = content::ref_map_for_write(&store).unwrap();
+    refs.delete(&refs.resolve("v1", |_| true).unwrap()).unwrap();
+    drop(refs);
+
+    let e = refused(&store, "sha256", false);
+    assert!(e.contains("rehash refused") && e.contains("tag v1") && e.contains("not a copy of this source"), "{e}");
+    assert!(!is_done(&dst), "no done tag");
+    assert_refused_at_open(&dst);
 }

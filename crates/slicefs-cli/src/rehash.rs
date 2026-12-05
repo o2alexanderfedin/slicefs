@@ -510,7 +510,8 @@ fn changed_refs(before: &[RefInfo], after: &[RefInfo]) -> Vec<String> {
 /// Step 4b: make every kept ref of the source except the branch of the switch
 /// in the copy. Gives the count of refs done (made, or made by an earlier run).
 /// A name that is in the copy with another commit or other properties refuses
-/// the run: the directory is not a copy of this source.
+/// the run, and so does a kept ref in the copy that the source does not have:
+/// the directory is not a copy of this source.
 fn copy_refs(args: &RehashArgs<'_>, dst: &Path, host: &str, infos: &[RefInfo], commit_map: &HashMap<ObjectKey, ObjectKey>) -> Result<u64, Error> {
     let refs_dst = content::copy_ref_map(dst)?;
     let copier = refs_dst.copier(host)?;
@@ -532,6 +533,23 @@ fn copy_refs(args: &RehashArgs<'_>, dst: &Path, host: &str, infos: &[RefInfo], c
             if args.stop_after_refs == Some(done) {
                 return Err(Box::new(HookStop(format!("rehash stopped after {done} refs (test hook)"))));
             }
+        }
+        // A ref of the copy that the source does not have (an earlier run made
+        // it, then it was deleted in the source): the copy would keep it.
+        let wanted: std::collections::HashSet<(bool, &str)> = infos.iter().map(|i| (i.kind == RefKind::Branch, i.engine_name.as_str())).collect();
+        let extra: Vec<String> = list_kept(&refs_dst)?
+            .into_iter()
+            .filter(|i| !wanted.contains(&(i.kind == RefKind::Branch, i.engine_name.as_str())))
+            .map(|i| format!("{} {}", i.kind.name(), i.engine_name))
+            .collect();
+        if !extra.is_empty() {
+            return Err(format!(
+                "rehash refused: {} has refs that {} does not have ({}). It is not a copy of this source: remove it and run the command again.",
+                dst.display(),
+                args.src.display(),
+                extra.join(", ")
+            )
+            .into());
         }
         Ok(())
     })();
