@@ -14,7 +14,9 @@
 //! All tests use `DictMetadataStore` and `SliceFsFilesystem` test_* helpers --
 //! no FUSE mount required.
 
-use metadata::segment::load_store_from_segments;
+mod common;
+
+use common::load_store_from_segments;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};

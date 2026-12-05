@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use metadata::registry::Registry;
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::StoreIo;
 use metadata::wal::{create_wal, WalConfig};
@@ -108,6 +109,28 @@ pub fn reload_and_replay_with(store: &Path, setup: impl FnOnce(&SliceFsFilesyste
     // The mount's replay: it streams the log (#106).
     oplog::replay_log(&fs, &log).unwrap();
     fs
+}
+
+/// The tree root and the registry of the head of the store whose `segments/`
+/// folder is `segments_dir` (the shape of `metadata::segment::load_store_from_segments`
+/// for the tests that read the head of a store after a seed or a crash). The head
+/// is the head record of the branch of this host, or of the branch `BRANCH`
+/// when a test made the store with `StoreIo::open_on_branch`. A store with no
+/// commit gives `None`.
+pub fn load_store_from_segments(segments_dir: &Path) -> Result<(Option<slicefs_traits::key::ObjectKey>, Registry), String> {
+    let store = segments_dir.parent().ok_or("no store directory")?;
+    let host = slicefs_cli::host::default_branch().map_err(|e| e.to_string())?;
+    // The store may have no header (a test that made it with `StoreIo::open_on_branch`).
+    let opts = chunk_store::Options { read_only: true, ..metadata::refs::options() };
+    for branch in [host.as_str(), BRANCH] {
+        let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(|e| e.to_string())?, &opts).map_err(|e| e.to_string())?;
+        let Ok(reader) = storage_engine::Reader::open_branch(&es, branch, false) else { continue };
+        let commit = reader.commit().clone();
+        let cs = chunk_store::ChunkStore::on_reader(es, reader, opts.clone()).map_err(|e| e.to_string())?;
+        let record = metadata::head::read_head(&cs, &commit).map_err(|e| e.to_string())?;
+        return Ok((record.head().map(|h| h.root), record.registry().map_err(|e| e.to_string())?));
+    }
+    Ok((None, Registry::new()))
 }
 
 /// The segment files of `store`, by id. A store on the engine branch has none

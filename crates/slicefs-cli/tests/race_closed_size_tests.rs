@@ -75,10 +75,17 @@ fn parker() -> (RebaseHook, Receiver<()>, Sender<()>) {
 }
 
 /// The ops of the write log of `store` so far (the log is synced first).
-fn logged_ops(fs: &SliceFsFilesystem, store: &Path) -> Vec<oplog::Op> {
+fn logged_ops(fs: &SliceFsFilesystem, _store: &Path) -> Vec<oplog::Op> {
     fs.meta().flush_wal().unwrap();
-    let (_, _, log) = metadata::segment::scan_store_with_log(&store.join("segments")).unwrap();
-    log.records().map(|r| oplog::Record::decode(r.as_ref().unwrap()).unwrap().op).collect()
+    let mut ops = Vec::new();
+    metadata::wal::replay(&fs.meta().branch_log().expect("a write log"), &mut |r| {
+        if let metadata::wal::Record::Op(bytes) = r {
+            ops.push(oplog::Record::decode(bytes).unwrap().op);
+        }
+        Ok(())
+    })
+    .unwrap();
+    ops
 }
 
 /// Window 1: the unlink of `f` runs while the size change of `f` is parked
@@ -157,7 +164,7 @@ fn an_unlink_inside_the_splice_replays_to_the_live_state() {
     assert!(matches!((unlink, size), (Some(u), Some(s)) if u < s), "Unlink before the size Setattr: {ops:?}");
 
     let live = dump(&fs);
-    std::mem::forget(fs); // a crash: no commit
+    drop(fs); // a crash: no commit (the journal lock and the lease go with the drop)
     let fs = reload_and_replay(dir.path());
     assert_eq!(dump(&fs), live, "replay gives the live state");
     assert!(fs.test_read(g, 0, LEN as u32 + 1).unwrap() == data, "g reads back after replay");

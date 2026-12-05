@@ -578,3 +578,18 @@ fn a_head_keeps_its_commit_tree_and_ref_targets_through_collect() {
     }
     o.end();
 }
+
+/// INT-06: a call of the journal runs with no `Rank::Store` lock held. A
+/// request that logs under a store lock is a bug, and the debug build says so.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "lock rank violation")]
+fn a_journal_call_under_a_store_lock_panics() {
+    use chunk_store::sync::{Mutex as RankedMutex, Rank};
+    let (w, home) = (World::new(), MemHome::new(1));
+    let (_cs, log) = w.front(&home);
+    let wal = PerOpWal::new(log);
+    let store_lock = RankedMutex::new(Rank::Store, ());
+    let _held = store_lock.lock();
+    let _ = wal.log_mutation(&WalEntry::Op { bytes: vec![1] });
+}

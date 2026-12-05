@@ -1466,7 +1466,7 @@ fn crash_replay_matches_apply() {
         let records = common::log_len(&fs, dir.path());
         assert!(records > 0, "seed={} mode={}: the log after the last cut is empty", cfg.seed, mode.name());
         let live = common::dump(&fs);
-        std::mem::forget(fs); // a crash: no commit, no destroy
+        drop(fs); // a crash: no commit, no destroy (the journal lock and the lease go with the drop)
         let replayed = common::dump(&common::reload_and_replay(dir.path()));
         println!("STRESS crash replay mode={} records={records} entries={}", mode.name(), live.len());
         if replayed != live {

@@ -7,7 +7,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use chunk_store::{ChunkStore, DEFAULT_HASHER, ObjectId, Options};
-use metadata::segment::load_store_from_segments;
+use common::load_store_from_segments;
 use metadata::store_io::get_object;
 use slicefs_cli::content::{self, store_io, store_io_read_only};
 use slicefs_cli::rehash::{rehash_report_with, RehashArgs};

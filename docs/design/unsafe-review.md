@@ -121,6 +121,21 @@ went with it. The Miri gate for this crate runs the lock shim tests
   `ctl::tests::a_symlink_server_lock_is_removed_and_not_followed`, in
   `cargo test` of the CI jobs `linux` and `macos`.
 
+### host.rs: `gethostname` in `host_name`
+
+- **File and item**: `crates/slicefs-cli/src/host.rs`, `host_name`.
+- **What it does**: reads the host name of the machine. A writable mount
+  writes the branch with that name, made a valid branch name by `branch_of`
+  (plan 41-17).
+- **Safety argument**: the call gets a pointer to a buffer of 256 bytes that
+  this function owns and the length of it. `gethostname` writes at most that
+  many bytes and, when the name is as long as the buffer, may leave out the
+  ending NUL. The code searches the buffer for the NUL and takes the whole
+  buffer when there is none, so it reads no byte that the call did not write.
+- **How it is tested**: `host::tests::this_host_has_a_branch_name_or_a_clear_error`
+  and every test that seeds or mounts a store (the branch of the host), in
+  `cargo test` of the CI jobs `linux` and `macos`.
+
 ### fuset_watch.rs: `getfsstat` in `is_mounted`
 
 - **File and item**: `crates/slicefs-cli/src/fuset_watch.rs`,
@@ -560,6 +575,7 @@ compares these lines with the code.
 - count: crates/slicefs-cli/src/ctl.rs 1
 - count: crates/slicefs-cli/src/filesystem.rs 4
 - count: crates/slicefs-cli/src/fuset_watch.rs 1
+- count: crates/slicefs-cli/src/host.rs 1
 - count: crates/slicefs-cli/src/signals.rs 16
 - count: crates/slicefs-cli/src/unmount.rs 1
 - count: crates/slicefs-cli/tests/dirty_budget_tests.rs 9

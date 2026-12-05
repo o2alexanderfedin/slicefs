@@ -1542,19 +1542,25 @@ impl DictMetadataStore {
         // Commit the head only now, after all nodes are durable (crash-safe
         // ordering): a crash before it leaves the last head plus the log.
         if let Some(wal) = &p.wal {
-            // The registry goes into every head record: the head is the one
-            // object that holds the refs.
-            if let Some(cut) = &p.cut {
-                let head = HeadRecord { owner, commit: Some(commit_key), root: root_digest, checkpoint: registry.encode_checkpoint() };
-                let head_id = cs
-                    .put_kind(crate::kinds::K_HEAD, &head.encode())
-                    .map_err(|e| MetaError::Corrupted(format!("commit: head write failed: {e}")))?;
-                wal.commit_head(cut, &cs, head_id, &[])
-                    .map_err(|e| MetaError::Corrupted(format!("commit: head write failed: {e}")))?;
-                self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst);
+            match &p.cut {
+                Some(cut) => {
+                    // The registry goes into every head record: the head is the
+                    // one object that holds the refs.
+                    let head = HeadRecord { owner, commit: Some(commit_key), root: root_digest, checkpoint: registry.encode_checkpoint() };
+                    let head_id = cs
+                        .put_kind(crate::kinds::K_HEAD, &head.encode())
+                        .map_err(|e| MetaError::Corrupted(format!("commit: head write failed: {e}")))?;
+                    wal.commit_head(cut, &cs, head_id, &[])
+                        .map_err(|e| MetaError::Corrupted(format!("commit: head write failed: {e}")))?;
+                    self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst);
+                }
+                // A log with no generations (`cut` gave None) has no journal, so
+                // there is no head to write. The commit still puts every request
+                // into its tree, so a failure of the log up to the cut ends here.
+                None => {
+                    self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst);
+                }
             }
-            // A log with no generations (`cut` gave None) has no journal, so
-            // there is no head to write.
         }
 
         // The online-GC skip compares this root (`current_root`).
