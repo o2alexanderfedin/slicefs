@@ -216,3 +216,27 @@ fn a_log_ends_at_the_first_commit_and_a_damaged_note_does_not_stop_the_list() {
     assert_eq!(odd.name(), Some("odd"));
     assert!(all.iter().find(|r| r.engine_name == "src").unwrap().damaged.is_none());
 }
+
+/// A ref change is durable at the swap of its engine record: a second handle of
+/// the store sees a branch that was made and a pin that was deleted at once, with
+/// no journal to replay.
+#[test]
+fn a_ref_change_is_durable_at_the_name_swap() {
+    let dir = TempDir::new().unwrap();
+    let writer = map(dir.path());
+    let reader = map(dir.path());
+    source(dir.path(), "src", &["a"]);
+    let src = writer.resolve("src", |_| true).unwrap();
+    assert_eq!(src.id, reader.resolve("src", |_| true).unwrap().id);
+    let made = writer.create_branch(Some("fresh"), BTreeMap::new(), None, fresh(1)).unwrap();
+    let pin = writer.pin(src.commit_key(), &src, None, None, fresh(2)).unwrap();
+    // Another handle, opened before the changes, lists them with no replay.
+    let ids: Vec<RefId> = reader.list_all().unwrap().into_iter().map(|r| r.id).collect();
+    assert!(ids.contains(&made.id) && ids.contains(&pin.id), "{ids:?}");
+    writer.delete(&pin).unwrap();
+    let ids: Vec<RefId> = reader.list_all().unwrap().into_iter().map(|r| r.id).collect();
+    assert!(ids.contains(&made.id) && !ids.contains(&pin.id), "{ids:?}");
+    // The records are in the shared store: a third handle made after the
+    // process of the first would see the same.
+    assert_eq!(map(dir.path()).list_all().unwrap().len(), ids.len());
+}

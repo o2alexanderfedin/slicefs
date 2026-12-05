@@ -391,15 +391,17 @@ fn a_mount_commits_to_the_branch_of_this_host() {
     started.stop();
     assert_eq!(branches(&store), vec![host.clone()], "the commit made no other branch");
 
-    // The head of the branch is a head record: its commit is the tree that the
-    // mount committed, and the registry of the seed (the default branch) is in it.
+    // The head of the branch is a commit object: its tree is the tree that the
+    // mount committed, and the properties of the branch (the note) ride in the
+    // engine commit.
     let es = chunk_store::engine::dir_store(&store).unwrap();
     let reader = storage_engine::Reader::open_branch(&es, &host, false).unwrap();
-    assert_eq!(reader.commit().kind, metadata::kinds::K_HEAD);
+    assert_eq!(reader.commit().kind, metadata::kinds::K_COMMIT);
     let cs = content::open_read_only(&store).unwrap();
-    let record = metadata::head::read_head(&cs, reader.commit()).unwrap();
-    assert!(record.head().is_some() && record.owner != metadata::registry::RefId::NIL);
-    assert_eq!(record.registry().unwrap().len(), 1, "the registry rides in the head record");
+    let head = metadata::commit::read_head(&cs, reader.commit()).unwrap();
+    assert_eq!(head.commit.0, reader.commit().root.0, "the root of the engine commit is the head commit");
+    let props = metadata::names::Props::decode(&reader.commit().note).unwrap();
+    assert_eq!(props.name.as_deref(), Some(host.as_str()));
     drop(cs);
 
     // A new mount reads the 3 new files and the seeded ones back.
@@ -562,4 +564,38 @@ fn a_crash_is_replayed_once_and_the_commit_covers_the_log() {
     let (ino, size) = lookup(&started, "r.txt");
     assert_eq!(started.fs.test_read(ino, 0, size as u32).unwrap(), b"replayed once");
     started.stop();
+}
+
+/// The root of the engine commit of a mount is a bare commit object, and the
+/// note keeps the properties of the branch (the ID and the name written by `seed`)
+/// through each commit of the mount.
+#[test]
+fn a_mount_commit_is_a_bare_commit_on_its_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"a").unwrap();
+    let store = dir.path().join("store");
+    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+    let host = slicefs_cli::host::default_branch().unwrap();
+    let es = chunk_store::engine::dir_store(&store).unwrap();
+    let seeded = es.branch(&host).unwrap();
+    let props = metadata::names::Props::decode(&seeded.note).unwrap();
+
+    let started = slicefs_cli::mount::start(&store, &slicefs_cli::mount::StartArgs::default(), None).unwrap();
+    match slicefs_cli::handlers::handle_create(&started.fs, 1, "b.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        slicefs_cli::handlers::CreateResult::Ok(ino, fh, _) => {
+            assert!(matches!(slicefs_cli::handlers::handle_release(&started.fs, ino, fh), slicefs_cli::handlers::EmptyResult::Ok));
+        }
+        _ => panic!("create b.txt"),
+    }
+    assert!(started.fs.shutdown(), "the final commit");
+    let head_commit = started.fs.meta().head_commit().unwrap();
+    started.stop();
+
+    let after = es.branch(&host).unwrap();
+    assert_eq!(after.kind, metadata::kinds::K_COMMIT, "the root is a commit object, not a head record");
+    assert_eq!(after.root.0, head_commit.0, "and it is the head commit of the mount");
+    assert_ne!(after.root, seeded.root, "the mount made a new commit");
+    assert_eq!(metadata::names::Props::decode(&after.note).unwrap(), props, "the note keeps the properties of the branch");
 }

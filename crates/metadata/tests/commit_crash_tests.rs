@@ -1281,7 +1281,8 @@ fn failed_swap_keeps_the_old_head(arm: impl Fn(&MemShared)) {
     let log = loaded.branch_log().expect("a journal");
     let mut ops = Vec::new();
     metadata::wal::replay(&log, &mut |r| {
-        if let metadata::wal::Record::Op(b) = r {
+        let metadata::wal::Record::Op(b) = r;
+        {
             ops.push(b.to_vec());
         }
         Ok(())

@@ -87,7 +87,7 @@ pub fn gc_report(store_path: &Path) -> Result<String, Box<dyn std::error::Error>
             for note in crate::expiry::notes(&report) {
                 eprintln!("{note}");
             }
-            format!("expiry: removed {} ended ref(s)", report.removed.len())
+            if report.removed.is_empty() { "expiry: no ended ref".to_owned() } else { format!("expiry: removed {} ended ref(s)", report.removed.len()) }
         }
         Err(e) => {
             eprintln!("note: expiry skipped: {e}");

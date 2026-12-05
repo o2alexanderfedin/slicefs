@@ -259,8 +259,9 @@ const ENDING: &str = "the mount is ending; its final commit holds the writes; ru
 ///    write; else the commit of the commit timer and the unmount
 ///    ([`commit_timer::commit_now`]), which returns after the sync. Another
 ///    ref: its head, no write;
-/// 5. `snapshot`: the expiry pass first, then the tag at the commit of step 4,
-///    in the same request (research F5).
+/// 5. `snapshot`: the tag at the commit of step 4, in the same request
+///    (research F5). The expiry pass runs before step 2, and its notes go
+///    with the reply (research F10).
 ///
 /// The request holds the head lock (`SliceFsFilesystem::hold_head`) from its
 /// start to its end, so the commit of step 4 is still the head of the branch at
@@ -275,11 +276,16 @@ fn commit(
     notes: &mut Vec<String>,
 ) -> Result<Reply, Box<dyn Error>> {
     let head = fs.hold_head();
+    // After a lost lease no commit can take the changes of the mount (see
+    // `SliceFsFilesystem::refuses_changes`).
+    if fs.content().is_failed() {
+        return Err(crate::lease::LOST_REFUSAL.into());
+    }
     crate::roots::check_commit_args(message.as_deref(), name)?;
     let message = message.filter(|m| !m.is_empty());
     let now = crate::roots::Now::read();
     let mine = metadata::names::Props::decode(&fs.meta().note()).ok().map(|p| p.id);
-    let refs = crate::roots::changing_with(store, now, |note| notes.push(note.to_owned()), snapshot)?;
+    let refs = crate::roots::changing_with(store, now, |note| notes.push(note.to_owned()), true)?;
     let info = match (sel, mine) {
         (Some(sel), _) => refs.resolve(sel, |_| true)?,
         (None, Some(id)) => refs.resolve(&id.to_string(), |_| true)?,

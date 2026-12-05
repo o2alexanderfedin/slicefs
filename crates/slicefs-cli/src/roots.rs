@@ -313,6 +313,10 @@ fn run_delete(store: &Path, sel: &str, force: bool, json: bool) -> Result<(), Bo
     let now = Now::read();
     let refs = changing(store, now)?;
     let info = refs.resolve(sel, |_| true)?;
+    // A branch that a writer holds is refused first, also with `--force`.
+    if refs.is_leased(&info) {
+        return Err(format!("{} is held by a writer (a mount): unmount it first", printable(&info.engine_name)).into());
+    }
     if info.kind == RefKind::Branch && !force {
         let branches = refs.list(&[RefKind::Branch])?;
         if branches.len() == 1 {
@@ -354,6 +358,9 @@ fn run_log(store: &Path, sel: &str, json: bool) -> Result<(), Box<dyn Error>> {
 fn write_log(out: &mut impl Write, refs: &RefMap, info: &RefInfo, json: bool) -> Result<(), Box<dyn Error>> {
     let mut count = 0usize;
     let mut gone: Option<slicefs_traits::key::ObjectKey> = None;
+    // The error of a write to `out` is kept as it is (a closed stdout is an
+    // `io::Error` of kind `BrokenPipe` that `main` ends with exit code 0).
+    let mut held: Option<Box<dyn Error>> = None;
     let walked = refs.log(info, &mut |item| {
         let step = (|| -> Result<(), Box<dyn Error>> {
             match item {
@@ -385,16 +392,21 @@ fn write_log(out: &mut impl Write, refs: &RefMap, info: &RefInfo, json: bool) ->
             }
             Ok(())
         })();
-        step.map(|()| true).map_err(|e| metadata::names::RefError::Failed(e.to_string()))
+        step.map(|()| true).map_err(|e| {
+            let text = e.to_string();
+            held = Some(e);
+            metadata::names::RefError::Failed(text)
+        })
     });
     if let Err(e) = walked {
         // JSON whose head is out: close the object with the error, so stdout
         // stays one JSON object (IN-06). The command still fails.
-        if json && count > 0 {
-            let _ = writeln!(out, "],\"gone\":null,\"error\":{}}}", serde_json::to_string(&e.to_string())?);
+        let error: Box<dyn Error> = held.take().unwrap_or_else(|| e.into());
+        if json && count > 0 && !is_broken_pipe(&*error) {
+            let _ = writeln!(out, "],\"gone\":null,\"error\":{}}}", serde_json::to_string(&error.to_string())?);
             let _ = out.flush();
         }
-        return Err(e.into());
+        return Err(error);
     }
     if json {
         let tail = gone.map_or_else(|| "null".to_owned(), |k| format!("\"{}\"", k.to_hex()));
@@ -503,7 +515,9 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
     let opened = header::check(store, Want::Read)?;
     let host = crate::host::selected_branch()?;
     let now = Now::read();
-    let refs = if snapshot { changing(store, now)? } else { content::ref_map(store)? };
+    // The expiry pass runs at the start of each command that holds the store
+    // lock: with no ended ref it writes nothing.
+    let refs = changing(store, now)?;
     let resolve = |refs: &RefMap| -> Result<RefInfo, Box<dyn Error>> {
         let info = match sel {
             Some(sel) => refs.resolve(sel, |_| true)?,

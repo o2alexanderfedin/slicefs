@@ -1,7 +1,7 @@
 //! The parent chain through seed and a non-FUSE load (CMT-01): the commit
 //! of a loaded store names the seed's commit as its parent. Store format 9 at
 //! the command level (REG-03): `seed` makes a store with a random node ID, one
-//! default branch and a first commit with no parent; every commit object of
+//! branch (the engine branch of this host) and a first commit with no parent; every commit object of
 //! the store carries the node ID of its header; a second `seed` into the store
 //! is refused and changes nothing.
 
@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use metadata::commit::read_commit;
-use metadata::registry::RefKind;
+use metadata::names::RefKind;
 use common::{scan_store, Scan as StoreState};
 use metadata::store_io::NodeReader;
 use metadata::wal::WalConfig;
@@ -78,21 +78,24 @@ fn commit_node(io: &Arc<Mutex<metadata::store_io::StoreIo>>, key: &slicefs_trait
     read_commit(&mut { reader }, key).unwrap()
 }
 
-/// The one ref of `state` must be the default Branch, the target of which is
-/// the head commit, with the property `name` = `main`.
-fn assert_one_default_branch(state: &StoreState) {
+/// The one ref of `store` must be the Branch of this host, the target of which
+/// is the head commit, with the property `name` = the name of the host branch.
+/// Returns its ID.
+fn assert_one_branch(store: &Path, state: &StoreState) -> metadata::names::RefId {
     let head = state.head.as_ref().expect("a head");
-    assert_eq!(state.registry.len(), 1, "one ref");
-    let id = state.registry.default_ref().expect("a default ref");
-    let entry = state.registry.get(&id).expect("the default ref is in the registry");
+    let infos = content::ref_map(store).unwrap().list_all().unwrap();
+    assert_eq!(infos.len(), 1, "one ref");
+    let entry = &infos[0];
     assert_eq!(entry.kind, RefKind::Branch);
-    assert_eq!(entry.target, head.commit, "the default branch targets the head commit");
-    assert_eq!(id, head.owner, "the default branch is the owner ref");
-    assert_eq!(entry.props.get("name").map(String::as_str), Some("main"));
+    assert!(entry.damaged.is_none(), "{:?}", entry.damaged);
+    assert_eq!(entry.commit_key(), head.commit, "the branch targets the head commit");
+    assert_eq!(entry.props.name.as_deref(), Some(common::branch().as_str()));
+    assert_eq!(entry.id.as_bytes()[6] >> 4, 7, "the ID is a UUIDv7");
+    entry.id
 }
 
 #[test]
-fn seed_makes_a_node_and_one_default_branch() {
+fn seed_makes_a_node_and_one_branch() {
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
     seed::run_seed(&store, &source(dir.path()), None).unwrap();
@@ -107,11 +110,10 @@ fn seed_makes_a_node_and_one_default_branch() {
     assert!(text.lines().any(|l| l == format!("incompat {REFS_FLAG} {REFS_RELEASE}")), "{text}");
     assert_ne!(node(&store), [0u8; 16], "the node ID is random");
 
-    // The registry: one Branch, the default, at the first commit.
+    // The refs: one Branch, the branch of this host, at the first commit.
     let state = state(&store);
-    assert_one_default_branch(&state);
+    assert_one_branch(&store, &state);
     let head = state.head.as_ref().unwrap();
-    assert_eq!(head.owner.as_bytes()[6] >> 4, 7, "the owner is a UUIDv7");
 
     // The first commit: no parent, the imported tree, the node of the header.
     let io = Arc::new(Mutex::new(content::store_io(&store).unwrap()));
@@ -129,11 +131,12 @@ fn two_new_stores_have_two_node_ids() {
     seed::run_seed(&a, &src, None).unwrap();
     seed::run_seed(&b, &src, None).unwrap();
     assert_ne!(node(&a), node(&b));
-    assert_ne!(state(&a).head.unwrap().owner, state(&b).head.unwrap().owner);
+    let id = |s: &Path| content::ref_map(s).unwrap().list_all().unwrap()[0].id;
+    assert_ne!(id(&a), id(&b), "each store has its own branch ID");
 }
 
 #[test]
-fn a_commit_after_a_mount_load_carries_the_node_and_moves_the_default_branch() {
+fn a_commit_after_a_mount_load_carries_the_node_and_moves_the_branch() {
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
     seed::run_seed(&store, &source(dir.path()), None).unwrap();
@@ -148,7 +151,8 @@ fn a_commit_after_a_mount_load_carries_the_node_and_moves_the_default_branch() {
     let after = state(&store);
     let head = after.head.as_ref().unwrap();
     assert_ne!(head.commit, first.commit, "the commit changed the head");
-    assert_one_default_branch(&after);
+    let id = assert_one_branch(&store, &after);
+    assert_eq!(content::ref_map(&store).unwrap().list_all().unwrap()[0].id, id);
     let c = commit_node(&io, &head.commit);
     assert_eq!(c.parents, [first.commit], "the parent is the seed commit");
     assert_eq!(c.node, node(&store));
@@ -176,7 +180,7 @@ fn a_second_seed_is_refused_and_changes_nothing() {
 }
 
 #[test]
-fn a_store_opened_with_load_attached_keeps_its_default_branch() {
+fn a_store_opened_with_load_attached_keeps_the_note_of_its_branch() {
     let dir = TempDir::new().unwrap();
     let store = dir.path().join("store");
     seed::run_seed(&store, &source(dir.path()), None).unwrap();
@@ -193,7 +197,7 @@ fn a_store_opened_with_load_attached_keeps_its_default_branch() {
 
     let after = state(&store);
     assert_ne!(after.head.as_ref().unwrap().commit, first.commit);
-    assert_one_default_branch(&after);
+    assert_one_branch(&store, &after);
 }
 
 #[test]
@@ -233,19 +237,16 @@ fn a_commit_after_seed_and_load_names_the_seed_commit_as_parent() {
 }
 
 #[test]
-fn a_bad_checkpoint_refuses_the_load() {
-    use metadata::head::HeadRecord;
-    use metadata::registry::RefId;
-
+fn a_head_record_of_an_older_release_refuses_the_load() {
     let store = TempDir::new().unwrap();
     let source = TempDir::new().unwrap();
     std::fs::write(source.path().join("a.txt"), b"alpha").unwrap();
     seed::run_seed(store.path(), source.path(), None).unwrap();
     let head = scan_store(store.path()).head.unwrap();
 
-    // A new head commit of the branch whose registry checkpoint is damaged. A
-    // front whose `Refs` finds no reference writes it (the front of SliceFS
-    // refuses to put it).
+    // A new engine commit of the branch whose root is a head record (kind 11,
+    // retired). A front whose `Refs` finds no reference writes it (the front
+    // of SliceFS refuses to put it).
     struct NoRefs;
     impl storage_engine::Refs for NoRefs {
         fn refs(&self, _: u8, _: &[u8]) -> storage_engine::Result<Vec<(chunk_store::ObjectId, u8)>> {
@@ -257,8 +258,10 @@ fn a_bad_checkpoint_refuses_the_load() {
         let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store.path()).unwrap(), &opts).unwrap();
         let (writer, log) = storage_engine::BranchLog::open(&es, &common::branch(), &store.path().join("local")).unwrap();
         let cs = chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap();
-        let bad = HeadRecord { owner: RefId::NIL, commit: Some(head.commit), root: head.root, checkpoint: vec![9] };
-        let id = cs.put_kind(metadata::kinds::K_HEAD, &bad.encode()).unwrap();
+        let mut old = vec![1u8];
+        old.extend_from_slice(&[0; 16]);
+        old.extend_from_slice(&head.commit.0);
+        let id = cs.put_kind(metadata::kinds::K_HEAD, &old).unwrap();
         cs.commit_branch(&log, id, metadata::kinds::K_HEAD, &[], None).unwrap();
         drop(log);
         cs.close().unwrap();
@@ -271,10 +274,10 @@ fn a_bad_checkpoint_refuses_the_load() {
     };
     let before = (listing(&store.path().join("pack")), listing(&store.path().join("branch")), listing(&store.path().join("name")));
     let err = match mount::load_store(store.path(), WalConfig::PerOp, None) {
-        Ok(_) => panic!("a damaged checkpoint must refuse the load"),
+        Ok(_) => panic!("a head record of an older release must refuse the load"),
         Err(e) => e.to_string(),
     };
-    assert!(err.contains("registry"), "{err}");
+    assert!(err.contains("the head of the branch cannot be read") && err.contains("kind 11"), "{err}");
     let after = (listing(&store.path().join("pack")), listing(&store.path().join("branch")), listing(&store.path().join("name")));
     assert_eq!(after, before, "the refused load wrote no pack, branch or tag");
 }

@@ -115,7 +115,8 @@ fn records_added_during_a_replay_are_not_read() {
     let wal = metadata::wal::PerOpWal::new(std::sync::Arc::clone(&log));
     let mut seen = Vec::new();
     replay(&log, &mut |r| {
-        if let Record::Op(b) = r {
+        let Record::Op(b) = r;
+        {
             seen.push(b.to_vec());
             wal.log_mutation(&WalEntry::Op { bytes: b"late".to_vec() }).unwrap();
         }

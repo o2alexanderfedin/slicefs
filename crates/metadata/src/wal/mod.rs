@@ -351,10 +351,8 @@ mod tests {
 
     #[test]
     fn a_record_round_trips_and_a_bad_one_is_refused() {
-        for (entry, want) in [(WalEntry::Op { bytes: vec![1, 2, 3] }, Record::Op(&[1, 2, 3]))] {
-            let bytes = entry.encode();
-            assert_eq!(decode_record(&bytes).unwrap(), want);
-        }
+        let bytes = WalEntry::Op { bytes: vec![1, 2, 3] }.encode();
+        assert_eq!(decode_record(&bytes).unwrap(), Record::Op(&[1, 2, 3]));
         assert!(decode_record(&[]).is_err());
         assert!(decode_record(&[0x77, 1]).is_err(), "an unknown type is refused, not skipped");
         // The record types 0x05 and 0x06 were RefPut and RefDel: they are

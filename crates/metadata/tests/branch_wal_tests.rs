@@ -92,7 +92,8 @@ impl Open {
 fn ops_of(log: &BranchLog) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     replay(log, &mut |r| {
-        if let Record::Op(bytes) = r {
+        let Record::Op(bytes) = r;
+        {
             out.push(bytes.to_vec());
         }
         Ok(())
@@ -524,12 +525,10 @@ fn a_head_keeps_its_commit_and_tree_through_collect() {
     let o = w.open(&home, WalConfig::PerOp);
     assert!(o.cs.read(&loose).is_err(), "an object that no head names is collected");
     // The head commit reads, with its tree.
-    for (commit, files) in [(second, vec!["first", "second"])] {
-        let tree = metadata::commit::read_commit(&mut metadata::store_io::NodeReader(Arc::clone(&o.cs)), &commit).unwrap().tree;
-        let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::clone(&o.cs))));
-        let meta = DictMetadataStore::load_from_root(io, &tree).unwrap();
-        assert_eq!(names(&meta), files);
-    }
+    let tree = metadata::commit::read_commit(&mut metadata::store_io::NodeReader(Arc::clone(&o.cs)), &second).unwrap().tree;
+    let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::clone(&o.cs))));
+    let meta = DictMetadataStore::load_from_root(io, &tree).unwrap();
+    assert_eq!(names(&meta), ["first", "second"]);
     o.end();
 }
 

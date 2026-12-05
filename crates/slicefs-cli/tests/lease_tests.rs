@@ -184,7 +184,7 @@ fn a_live_mount_keeps_its_lease() {
 fn a_tag_mount_keeps_its_lease() {
     let dir = TempDir::new().unwrap();
     let store = seeded(dir.path());
-    let made = slicefs_client(dir.path(), &["root", "clone", store.to_str().unwrap(), "main", "--kind", "tag", "--name", "v1"]);
+    let made = slicefs_client(dir.path(), &["root", "clone", store.to_str().unwrap(), &host(), "--kind", "tag", "--name", "v1"]);
     assert_eq!(made.0, Some(0), "{}", made.1);
     let lines = Lines::default();
     let started = start(&store, &StartArgs { root: Some("v1".into()), ..args(&lines) }, None).unwrap();
@@ -231,11 +231,14 @@ fn a_lost_lease_makes_writes_eio_and_keeps_reads() {
     let e = started.fs.meta().commit();
     assert!(e.is_err(), "a commit after the lease was lost must fail");
 
-    // A `root create` through the mount is refused too: it is one record of the
-    // write log, and no commit could take it.
-    let run = slicefs_client(dir.path(), &["root", "create", store.to_str().unwrap(), "--name", "n"]);
+    // A `root commit` through the mount is refused too: no commit could take
+    // the change that the mount holds. A `root create` is one swap of the
+    // engine names that needs no lease of this branch, so it works beside it.
+    let run = slicefs_client(dir.path(), &["root", "commit", store.to_str().unwrap()]);
     assert_eq!(run.0, Some(1), "{}", run.1);
     assert!(run.1.contains(slicefs_cli::lease::LOST_REFUSAL), "{}", run.1);
+    let run = slicefs_client(dir.path(), &["root", "create", store.to_str().unwrap(), "--name", "n"]);
+    assert_eq!(run.0, Some(0), "{}", run.1);
 
     // Reads of the committed data go on.
     assert_eq!(read_file(&started, "a.txt"), b"committed by the seed");

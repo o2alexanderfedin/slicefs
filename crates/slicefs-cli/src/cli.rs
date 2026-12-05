@@ -173,10 +173,8 @@ pub enum Cmd {
         #[arg(long, value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         workers: Option<usize>,
         /// The ref to mount: a branch mounts writable, a tag or a pin
-        /// read-only. A temporary branch is refused: keep it as a branch
-        /// first (root set ... kind branch). A full ID, a name, or an ID
-        /// prefix of at least 6 hex digits. Default: the default branch of
-        /// the store.
+        /// read-only. Not available in this build yet (plan 41-20 makes the
+        /// mounts of refs on the engine names): mount a branch with --branch.
         #[arg(long, value_name = "REF")]
         root: Option<String>,
         /// Mount the commit HASH (66 hex digits) through a new temporary
@@ -347,8 +345,10 @@ impl KindArg {
 pub enum RootCmd {
     /// Make a branch at an empty commit and print its ID.
     ///
-    /// The new branch holds an empty root directory and has no parent. On a
-    /// mounted store, the mount runs the command.
+    /// The new branch is an engine branch named NAME (or by its ID). It holds
+    /// an empty root directory and has no parent. A name that is taken, also
+    /// a deleted one that the collector has not freed, is refused, and so are
+    /// the prefixes pin/, tmp/ and sys/. The command runs beside a mount.
     Create {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -359,11 +359,11 @@ pub enum RootCmd {
     },
 
     /// List the refs of a store: ID prefix, kind, name, target commit,
-    /// parent, creation time, expiry, default and mounted.
+    /// parent, creation time, expiry and mounted.
     ///
-    /// Takes no lock. When a mount runs, it asks the mount for its refs;
-    /// else it reads the store. With `--json` it prints one object with
-    /// `schema`, full IDs and full commit hashes.
+    /// Takes no lock and asks no mount: it reads the engine names, so a ref
+    /// that was made a moment ago is there. With `--json` it prints one object
+    /// with `schema`, full IDs and full commit hashes.
     List {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -372,15 +372,8 @@ pub enum RootCmd {
         kind: Option<KindArg>,
     },
 
-    /// Set one property of a ref (the target and every commit stay the same).
-    ///
-    /// Rename a ref with `set <store> <ref> name <new>`. `default` takes no
-    /// value: `set <store> <ref> default` makes a branch the default branch
-    /// and takes the property from the old default. `expires` is written by
-    /// `pin add --ttl`; remove it with `unset`. `kind branch` keeps a
-    /// temporary branch: it becomes a branch and loses its end time (no other
-    /// kind change is allowed). Any other key takes a value of free text. On
-    /// a mounted store, the mount runs the command.
+    /// Not supported on this store: the properties of a ref are written once,
+    /// when the ref is made. The command is refused.
     Set {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -397,13 +390,8 @@ pub enum RootCmd {
         value: Option<String>,
     },
 
-    /// Remove one property of a ref (the target and every commit stay the
-    /// same).
-    ///
-    /// `unset <store> <ref> default` leaves the store with no default
-    /// branch. `unset ... expires` makes a ref that does not expire. A ref
-    /// that lacks the property is an error. `kind` is not a property and is
-    /// refused. On a mounted store, the mount runs the command.
+    /// Not supported on this store: the properties of a ref are written once,
+    /// when the ref is made. The command is refused.
     Unset {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -417,12 +405,12 @@ pub enum RootCmd {
 
     /// Make a new ref at the commit of another ref, in O(1).
     ///
-    /// The new ref has the commit of SOURCE as target and as parent. No
-    /// object is copied. The source can be of any kind. No property of the
-    /// source is copied (so never `default` or `expires`), only `--name`. If a
-    /// crash left a write log for the source, the clone takes the last
-    /// committed state. On a mounted store, the mount runs the command. A
-    /// clone of the mounted ref takes its last commit.
+    /// The new ref has the last commit of SOURCE as its first commit, and
+    /// SOURCE as its parent ref. No object is copied (the engine keeps the
+    /// packs of that commit for the new name). The source can be of any
+    /// kind. No property of the source is copied, only `--name`. A clone of
+    /// a mounted branch takes its last commit, and the command runs beside the
+    /// mount.
     Clone {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -441,12 +429,10 @@ pub enum RootCmd {
 
     /// Delete a ref and print its last commit.
     ///
-    /// A ref that a mount holds is refused, also with `--force`. The default
-    /// branch and the last branch need `--force`. The command frees no
-    /// object: object collection is off for now. A delete of the owner
-    /// branch of the head needs an empty write log: mount the store once, so
-    /// the log is replayed, then try again. On a mounted store, the mount
-    /// runs the command.
+    /// A branch that a mount holds is refused, also with `--force`. The last
+    /// branch needs `--force`. The engine leaves a tombstone: the name is
+    /// taken until a collector run frees it. The command frees no object:
+    /// object collection is off for now. The command runs beside a mount.
     Delete {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
@@ -454,7 +440,7 @@ pub enum RootCmd {
         /// 6 hex digits.
         #[arg(value_name = "REF", allow_hyphen_values = true)]
         target: String,
-        /// Delete the default branch or the last branch.
+        /// Delete the last branch.
         #[arg(long)]
         force: bool,
     },
@@ -463,12 +449,12 @@ pub enum RootCmd {
     ///
     /// One line for each commit: the short hash, the time (UTC), the first 8
     /// hex digits of the node and the message. The chain ends at the first
-    /// parent that is gone, in whole or in part (a GC frees such a parent
-    /// one object at a time); the last line is then `(pruned)` and the short
-    /// hash of that parent. A parent whose objects are all in the store and
-    /// do not read is an error, and so is a parent that is gone while a ref
-    /// or the head names it (every GC keeps those whole). With `--json`, the
-    /// command prints full 66 digit hashes. It takes no lock, so it also runs
+    /// parent that the collector removed (parents are weak links); the last
+    /// line is then `older commits were removed by the collector`, and the
+    /// command succeeds. A parent whose objects are in the store and do not
+    /// read is an error, and so is a commit that the ref names and that is
+    /// gone. With `--json`, the command prints full 66 digit hashes (and `gone`
+    /// names the first commit that is gone). It takes no lock, so it also runs
     /// while the store is mounted.
     Log {
         /// Path to the SliceFS block store directory.
@@ -482,9 +468,9 @@ pub enum RootCmd {
     /// Commit the current state of a branch or a temporary branch now, and
     /// print the commit hash.
     ///
-    /// Without REF: the default branch (on a mounted store: the mounted ref).
-    /// If a crash left a write log, the command first replays it onto the
-    /// ref that owns it and commits it. With no change and no --snapshot, it
+    /// Without REF: the branch of this host (`--branch` names another). If a
+    /// crash left a write log for that branch, the command first replays it
+    /// onto the branch and commits it. With no change and no --snapshot, it
     /// prints the hash that the ref has and writes nothing, except the
     /// removals of the expiry pass when a ref has ended. With --snapshot, it
     /// also makes a tag at the printed commit and prints the ID of the tag on
@@ -495,7 +481,7 @@ pub enum RootCmd {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
         /// The ref: a full ID, a name, or an ID prefix of at least 6 hex
-        /// digits (default: the default branch).
+        /// digits (default: the branch of this host).
         #[arg(value_name = "REF", allow_hyphen_values = true)]
         target: Option<String>,
         /// The commit message (at most 65536 bytes; an empty message is no

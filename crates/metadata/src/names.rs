@@ -1239,7 +1239,7 @@ mod tests {
         assert!(matches!(select(&refs, "abc", any), Err(SelectorError::TooShort { .. })));
         assert!(matches!(select(&refs, "zzzzzzz", any), Err(SelectorError::NotFound { .. })));
         assert_eq!(select(&refs, "10101010", any).unwrap().id, refs[0].id);
-        assert!(matches!(select(&refs, "30303030", any), Ok(_)));
+        assert!(select(&refs, "30303030", any).is_ok());
         // A prefix that two refs share is ambiguous; the text lists them.
         let same = vec![info(0x40, RefKind::Pin, None), info(0x40, RefKind::Tag, Some("x"))];
         let e = select(&same, "404040", any).unwrap_err().to_string();
@@ -1316,8 +1316,6 @@ mod tests {
     }
 
     #[test]
-
-    #[test]
     fn display_is_a_hyphenated_uuid() {
         let id = RefId([0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
         assert_eq!(id.to_string(), "01234567-89ab-cdef-0123-456789abcdef");
@@ -1339,8 +1337,6 @@ mod tests {
             assert_eq!(&id.0[0..6], &[0xFF; 6]);
         }
     }
-
-    #[test]
 
     #[test]
     fn kind_names() {
