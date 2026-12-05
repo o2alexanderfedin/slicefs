@@ -41,3 +41,17 @@ are not changed here:
   to before Phase 43; the owner decides then what the baseline measures on the
   engine store. The old `index-bench` is in the history of `develop` before
   the merge of plan 41-13.
+
+## Power-loss lab scripts read the FORMAT file (found by plan 41-16)
+
+Plan 41-16 moved the store header from the file `FORMAT` into the engine tag
+`sys/format`, and the done marker of `slicefs rehash` from the file
+`REHASH-DONE` into the tag `sys/rehash-done`. No CI workflow runs the
+power-loss lab, and the script also counts the old pack files, so it needs more
+than this one line. It is not changed here:
+
+- `scripts/power-loss/powerloss.sh:169` runs `grep -q "$TO" $S/FORMAT` (the header
+  records the target hash). There is no such file now.
+- `scripts/power-loss/README.md:36` says that `FORMAT` records the target.
+- `scripts/baseline/syncshim.c:50` names the file `FORMAT` in a table of
+  file kinds for the baseline runs (they are deferred to before Phase 43).

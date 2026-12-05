@@ -9,10 +9,12 @@ command does this: mount, stats, scrub, gc, seed and rehash.
 
 ## See the format of a store
 
-- Read the first line of the file `FORMAT` in the store directory. It starts
-  with `slicefs-store` and the number, for example `slicefs-store 9`.
-- Or run `slicefs stats <store>` with the release that made the store and read
-  the `Store format` row.
+- Run `slicefs stats <store>` and read the `Store format` row. A store of
+  format 10 keeps its format in the store engine (the tag `sys/format`).
+- A store of an older format has a file `FORMAT` in the store directory. Its
+  first line starts with `slicefs-store` and the number, for example
+  `slicefs-store 9`. This release refuses such a directory, and the message
+  names that number.
 
 ## What to do with an older store
 
