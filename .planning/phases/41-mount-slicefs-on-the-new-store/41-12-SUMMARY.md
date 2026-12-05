@@ -47,20 +47,20 @@ requirements-completed: [INT-01, INT-02, INT-05, INT-06]
 duration: one session
 completed: 2026-12-04
 status: complete
-commits: 6
+commits: 7
 plan_head_before: 3eaa06212a3fc25ce1e029dd13a0a78951ef2cbb
-plan_head_after: 876e5d0653aa8874b3f7dc940bfb5451e4ecd023
+plan_head_after: ea8bd164bf93311cdabd2f913639742bd3723555
 actuals:
-  tokens: 37000
+  tokens: 38000
   tasks: 2
-  commits: 6
+  commits: 7
 ---
 
 # Phase 41 Plan 12: The switch, part 1 Summary
 
 Every production call site of SliceFS now writes and reads objects through the engine front on the local disk, FORMAT is 10 with the incompat flag `engine`, and `apply_lock` has the new rank `Apply` below `Store`.
 
-Branch `feature/41-12-switch-to-engine` (pushed, no PR; plan 41-28 continues on it and opens the PR). Head `876e5d0`.
+Branch `feature/41-12-switch-to-engine` (pushed, no PR; plan 41-28 continues on it and opens the PR). The commits are in a linked worktree, on a `feature/*` branch, not on an `agent-*` branch (the owner order for this plan). Head: the commit that holds this summary (see `git log`); the code head before the summary is `ea8bd16`.
 
 ## What was done
 
@@ -81,6 +81,9 @@ Branch `feature/41-12-switch-to-engine` (pushed, no PR; plan 41-28 continues on 
 | `cargo test -p slicefs-cli` lib (482) and every integration target except `store_busy_tests` (`--no-fail-fast`) | pass, exit 0 |
 | `cargo test -p metadata` lib excluded, every integration target except `node_crash_tests` and `commit_crash_tests` | pass, exit 0 |
 | `memory_bound_tests` three more times | pass each time |
+| `cargo test -p slicefs-cli --example crash_load`, `prolly-bench`, `index-bench`, `chunk-bench` tests, doc tests of `prolly`, `chunk-store`, `metadata`, `slicefs-cli` | pass (78 tests; the doc tests are empty) |
+| `cargo clippy -p slicefs-cli -p metadata -p chunk-store` with `-D warnings -D clippy::allow_attributes_without_reason` on `--lib --bins` and on the test targets that this plan edited | clean |
+| `cargo check --workspace --all-targets --keep-going` at the head | fails only in the nine targets of the next table |
 
 Not run here (plan 41-28): `cargo test --workspace`, Docker suites (`run.sh all`, `verify`, `pjdfstest`), `check-daemon.sh`, coverage, the A/B bench.
 
@@ -99,7 +102,7 @@ Not run here (plan 41-28): `cargo test --workspace`, Docker suites (`run.sh all`
 | `prolly` lib tests (`cache.rs`, `tests.rs`) | `open_with(MemIo)`, `stats()` |
 | `slicefs-cli` test `store_busy_tests` | `Options::store_wait`, `index_background_merge`, `open_with(MemIo)`; the front has no store wait |
 
-No target fails to run: every target that compiles passes. Rules for the port: a front for a test is `ChunkStore::on_mem(Arc<MemShared>, Options)`; a small pack is `ChunkStore::open_tuned(dir, opts, |t| ..)`; "the number of objects" is `put_counts()` (puts, a repeated object counts again), or the pack files below `pack/` after a `sync` (see `tests/common/mod.rs` `pack_state`, `damage_object`, `small_pack_io`). A front that is dropped does not flush: a test that looks at `pack/` calls `sync()` first.
+Every target that compiles (lib, bins, tests, examples, doc tests, on macOS) passes, except none: no run fails. Not compiled here: the Linux-only targets (`fuse_mount_tests.rs`, `cfg(target_os = "linux")` code); `fuse_mount_tests.rs` has no store, option or format use that this plan changed. Docker and Linux were not run in this plan. Rules for the port: a front for a test is `ChunkStore::on_mem(Arc<MemShared>, Options)`; a small pack is `ChunkStore::open_tuned(dir, opts, |t| ..)`; "the number of objects" is `put_counts()` (puts, a repeated object counts again), or the pack files below `pack/` after a `sync` (see `tests/common/mod.rs` `pack_state`, `damage_object`, `small_pack_io`). A front that is dropped does not flush: a test that looks at `pack/` calls `sync()` first.
 
 ## Deviations from Plan
 
@@ -130,8 +133,12 @@ No target fails to run: every target that compiles passes. Rules for the port: a
 - **Lease renew.** Nothing renews the lease of the front yet (41-18 owns the renew thread). Until then it is harmless: the engine checks the lease value only in `renew`, `commit` and `close`, and only a collector or another writer that removes it can make `close` fail with `LeaseLost`; none runs.
 - **Open time.** A mount opens a writer several times (rescue, recovery, switch); each `Writer::open` reads every pack table. Plan 41-27 measures open time; the zstd level no longer adds one.
 - **Read-only opens make directories** (`SharedDir::open` makes the engine spaces; the front makes `local/scratch`). A read-only open of a store on a read-only file system fails; a store made by this build has all of them. No test or command in the suite does this.
+- **zstd default.** The front default is level 1 (plan 41-09); the old store default was 3, and `--compression` defaults to `zstd:3`. `content::DEFAULT_ZSTD_LEVEL = 3` is now the level of every open that gives none (seed, rehash copy, recovery), so sizes do not change with the switch (commit ea8bd16, test `an_open_with_no_level_writes_at_zstd_level_3`). The mount passes its own level.
+- **Read-only opens make directories.** `scrub` on a directory with only `segments/` (no header) now leaves the eight engine directories (`pack/`, `name/`, `lease/`, ...); `stats` leaves none. The old read-only open wrote nothing. Not guarded here.
+- **Memory tests use a small pack.** `dirty_budget_tests`, `memory_bound_tests` and `replay_memory_tests` open the front with a 512 KiB or 1 MiB pack (`common::small_pack_io`, `open_tuned`), so they measure the dirty bytes of open files and no longer include the default 32 MiB pack buffer (an allowed fixed cost, INT-07). The 41-10 tests measure the default pack.
 - **`--compression none`** gives zstd level 3 (the engine has no "no compression"); the mount prints that.
 - **The front does not flush on drop** (41-09 decision). Callers that need durable data call `sync()` or `close()`.
+- **For plans 41-13 and later:** `dirty_budget_tests` still uses `chunk_store::retry::KEEP_CAP` (in `PEAK_BOUND`), which goes when 41-13 deletes the old store; the `gc-tmp` asserts in `mount.rs` tests and `gc_cli_tests` can no longer fail (nothing makes `gc-tmp`); the message table (M1 to M19) of `docs/design/store-format.md` still has the format 9 texts.
 - **Docs and scripts that still name `packs/`:** `docs/design/chunk-store.md` (old store text), `docs/user/scrub.md`, `docs/research/gc-memory.md`, `scripts/pack-measure/*`, `scripts/macos-mount-test/boost-test.sh`, `scripts/storage-inventory.sh`, `scripts/power-loss/` and `scripts/gc-memory/` (old in-place rehash, see 41-33). `scripts/baseline/` is Phase 37 and was not touched.
 
 ## Known Stubs
