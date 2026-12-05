@@ -981,7 +981,7 @@ mod tests {
     fn store_with(commits: &[&crate::commit::Commit]) -> (tempfile::TempDir, crate::store_io::NodeReader, Vec<ObjectKey>) {
         use std::sync::Arc;
         let dir = tempfile::tempdir().unwrap();
-        let cs = Arc::new(chunk_store::ChunkStore::open(dir.path(), chunk_store::Options::default()).unwrap());
+        let cs = Arc::new(chunk_store::ChunkStore::open(dir.path(), crate::refs::options()).unwrap());
         let mut w = crate::store_io::NodeWriter::new(Arc::clone(&cs));
         let keys = commits.iter().map(|c| crate::commit::write_commit(&mut w, c)).collect();
         w.result().unwrap();

@@ -1,0 +1,68 @@
+//! The kinds of the objects that SliceFS keeps in the engine.
+//!
+//! The engine stores no kind with an object. The kind of an object comes from
+//! the object that links to it: a commit has the kind of its root, the root
+//! record names the kind of each map, and so on. [`crate::refs::SliceRefs`]
+//! gives the links of an object from its kind and its bytes, and the front
+//! (`ChunkStore::put_kind`) uses the same function when it writes a node.
+//!
+//! These numbers are persisted. They are in the packs through the links that
+//! the collector follows, and in the branch and tag records through
+//! `Commit.kind`. A change loses data at the next collection. The test
+//! `the_kind_numbers_are_fixed` (`tests/slice_refs_tests.rs`) fails when one
+//! of them changes.
+//!
+//! | Kind | Object | Links (kind of the target) |
+//! |---|---|---|
+//! | 0 | a chunk of user data | none |
+//! | 1 | an SFM1 node of a file | level 0: chunks (0). Higher levels: SFM1 nodes (1) |
+//! | 2 | a commit (`slicefs-commit-v1`) | the root record (3). Parents are weak links and are not followed. Plan 41-15 fills this in |
+//! | 3 | the root record | the five map roots (4 to 8). Plan 41-15 fills this in |
+//! | 4 | a prolly node of the manifest map | internal: children (4). Leaf: the value of each entry (1, until plan 41-15) |
+//! | 5 | a prolly node of the refcount map | internal: children (5). Leaf: none |
+//! | 6 | a prolly node of the xattr map | internal: children (6). Leaf: the key of each spilled value (1) |
+//! | 7 | a prolly node of the inode map | internal: children (7). Leaf: none |
+//! | 8 | a prolly node of the dir map | internal: children (8). Leaf: none |
+//! | 9 | a page of the manifest list | plan 41-15 |
+//! | 10 | the FORMAT text | none. Plan 41-16 |
+//! | 11 | the head record | plan 41-17 |
+
+/// A chunk of user data. It has no links.
+pub const K_CHUNK: u8 = 0;
+/// An SFM1 node of a file (`chunk_store::file`). `chunk-store` has the literal
+/// `1` (it cannot name this crate), and a test checks that they are equal.
+pub const K_SFM: u8 = 1;
+/// A commit object (`slicefs-commit-v1`).
+pub const K_COMMIT: u8 = 2;
+/// The root record: the roots of the five maps.
+pub const K_ROOT: u8 = 3;
+/// A prolly node of the manifest map.
+pub const K_MAP_MANIFEST: u8 = 4;
+/// A prolly node of the refcount map.
+pub const K_MAP_REFCOUNT: u8 = 5;
+/// A prolly node of the xattr map.
+pub const K_MAP_XATTR: u8 = 6;
+/// A prolly node of the inode map.
+pub const K_MAP_INODE: u8 = 7;
+/// A prolly node of the dir map.
+pub const K_MAP_DIR: u8 = 8;
+/// A page of the manifest list.
+pub const K_MANIFEST_PAGE: u8 = 9;
+/// The FORMAT text of the store.
+pub const K_FORMAT: u8 = 10;
+/// The head record.
+pub const K_HEAD: u8 = 11;
+
+/// The kind of the nodes of a map tree, from its place in the store.
+pub(crate) fn map_kind(site: chunk_store::lock_stats::Site) -> u8 {
+    use chunk_store::lock_stats::Site;
+    match site {
+        Site::ManifestData => K_MAP_MANIFEST,
+        Site::Refcounts => K_MAP_REFCOUNT,
+        Site::XattrData => K_MAP_XATTR,
+        Site::InodeData => K_MAP_INODE,
+        Site::DirData => K_MAP_DIR,
+        // Not a map tree: no links are known.
+        _ => K_CHUNK,
+    }
+}

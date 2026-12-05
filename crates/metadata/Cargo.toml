@@ -15,6 +15,7 @@ deadlock-detect = ["chunk-store/deadlock-detect"]
 slicefs-traits = { path = "../slicefs-traits" }
 chunk-store = { path = "../chunk-store" }
 prolly = { path = "../prolly" }
+storage-engine = { path = "../storage-engine" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 libc = { workspace = true }

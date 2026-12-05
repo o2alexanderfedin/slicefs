@@ -1504,7 +1504,7 @@ fn env_list(name: &str, default: &str, lo: u64, hi: u64) -> Vec<u64> {
 /// A context for the spike tests: no mode, no models; the file system, the
 /// gate and the harness mutex only.
 fn spike_ctx(serialize: bool, seed: u64, threads: usize, wal: WalConfig) -> Ctx {
-    spike_ctx_with(serialize, seed, threads, wal, chunk_store::Options::default())
+    spike_ctx_with(serialize, seed, threads, wal, metadata::refs::options())
 }
 
 /// `spike_ctx` with chunk store options.
@@ -2081,7 +2081,7 @@ fn s7_budget_baseline() {
     if store_wait_ms > 0 {
         eprintln!("S7_STORE_WAIT_MS is ignored: the engine front has no store wait");
     }
-    let store_opts = chunk_store::Options::default();
+    let store_opts = metadata::refs::options();
     let ctx = spike_ctx_with(serialize, seed, threads, WalConfig::PerOp, store_opts);
     let files: Vec<(u64, u64)> = (0..threads).map(|t| create_file(&ctx.fs, ROOT, &format!("s7-{t}"), seed)).collect();
     let blocks = file_mib as usize * MIB_BLOCKS;

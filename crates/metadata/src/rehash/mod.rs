@@ -265,7 +265,7 @@ impl Walker<'_, '_> {
         };
         let ctx = prolly::Ctx::uncached(src);
         let cfg = prolly::Config::DEFAULT.with_salt(self.tree_salt);
-        let mut b = (!self.dry()).then(|| prolly::Builder::new(dst, cfg));
+        let mut b = (!self.dry()).then(|| prolly::Builder::new(dst, cfg).with_kind(crate::kinds::K_MAP_MANIFEST));
         for e in prolly::iter_in(&ctx, &to_id(&old)).map_err(err)? {
             let (k, v) = e.map_err(err)?;
             if k.len() != 8 || v.len() != KEY_BYTES {
@@ -325,7 +325,7 @@ impl Walker<'_, '_> {
         };
         let ctx = prolly::Ctx::uncached(src);
         let cfg = prolly::Config::DEFAULT.with_salt(self.tree_salt);
-        let mut b = (!self.dry()).then(|| prolly::Builder::new(dst, cfg));
+        let mut b = (!self.dry()).then(|| prolly::Builder::new(dst, cfg).with_kind(crate::kinds::K_MAP_XATTR));
         for e in prolly::iter_in(&ctx, &to_id(&old)).map_err(err)? {
             let (k, v) = e.map_err(err)?;
             let corrupt = |m: String| RehashError::Corrupt(format!("{what} {}: {m}", old.to_hex()));
@@ -383,7 +383,12 @@ impl Walker<'_, '_> {
         };
         let ctx = prolly::Ctx::uncached(src);
         let cfg = prolly::Config::DEFAULT.with_salt(self.tree_salt);
-        let mut b = (!self.dry()).then(|| prolly::Builder::new(dst, cfg));
+        // Only the inode tree and the directory tree come here.
+        let map_kind = match kind {
+            Kind::InodeTree => crate::kinds::K_MAP_INODE,
+            _ => crate::kinds::K_MAP_DIR,
+        };
+        let mut b = (!self.dry()).then(|| prolly::Builder::new(dst, cfg).with_kind(map_kind));
         for e in prolly::iter_in(&ctx, &to_id(&old)).map_err(err)? {
             let (k, v) = e.map_err(err)?;
             if !ok(&k, &v) {
@@ -559,7 +564,7 @@ impl Walker<'_, '_> {
         };
         // One pass: the rows of one new key are next to each other.
         let sorted = sorter.finish()?;
-        let mut b = prolly::Builder::new(dst, prolly::Config::DEFAULT.with_salt(self.tree_salt));
+        let mut b = prolly::Builder::new(dst, prolly::Config::DEFAULT.with_salt(self.tree_salt)).with_kind(crate::kinds::K_MAP_REFCOUNT);
         let mut cur: Option<([u8; KEY_BYTES], u64)> = None;
         let mut rd = sorted.reader()?;
         loop {
@@ -715,7 +720,7 @@ mod tests {
     const BLAKE3: &dyn ObjectHasher = &Blake3_256;
 
     fn open(mem: &Arc<MemShared>, hasher: &'static dyn ObjectHasher) -> Arc<ChunkStore> {
-        let opts = Options { hasher, ..Options::default() };
+        let opts = Options { hasher, ..crate::refs::options() };
         Arc::new(ChunkStore::on_mem(mem.clone(), opts).unwrap())
     }
 
@@ -866,7 +871,7 @@ mod tests {
 
     /// A store of `mem` with the writes of `hasher` and `profile`.
     fn open_profile(mem: &Arc<MemShared>, hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> Arc<ChunkStore> {
-        let opts = Options { hasher, profile, ..Options::default() };
+        let opts = Options { hasher, profile, ..crate::refs::options() };
         Arc::new(ChunkStore::on_mem(mem.clone(), opts).unwrap())
     }
 
@@ -1086,7 +1091,7 @@ mod tests {
     }
 
     fn open_read_only(mem: &Arc<MemShared>, hasher: &'static dyn ObjectHasher) -> Arc<ChunkStore> {
-        let opts = Options { hasher, read_only: true, ..Options::default() };
+        let opts = Options { hasher, read_only: true, ..crate::refs::options() };
         Arc::new(ChunkStore::on_mem(mem.clone(), opts).unwrap())
     }
 
@@ -1303,7 +1308,7 @@ mod tests {
         {
             // Packs of 256 KiB, so the copy seals many packs while it runs and
             // a full disk stops it (it does not wait for the final sync).
-            let opts = Options { hasher: KEYED, ..Options::default() };
+            let opts = Options { hasher: KEYED, ..crate::refs::options() };
             let dst = Arc::new(
                 ChunkStore::on_mem_tuned(dmem.clone(), opts, |t| {
                     t.pack_bytes = 256 << 10;

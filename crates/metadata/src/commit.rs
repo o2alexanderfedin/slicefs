@@ -259,7 +259,7 @@ mod tests {
     fn store_with(values: &[&[u8]]) -> (tempfile::TempDir, crate::store_io::NodeReader, Vec<ObjectKey>) {
         use std::sync::Arc;
         let dir = tempfile::tempdir().unwrap();
-        let cs = Arc::new(chunk_store::ChunkStore::open(dir.path(), chunk_store::Options::default()).unwrap());
+        let cs = Arc::new(chunk_store::ChunkStore::open(dir.path(), crate::refs::options()).unwrap());
         let keys = values.iter().map(|v| crate::store_io::put_value(&cs, v).unwrap()).collect();
         (dir, crate::store_io::NodeReader(cs), keys)
     }

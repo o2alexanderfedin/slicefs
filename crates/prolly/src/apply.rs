@@ -28,7 +28,7 @@
 
 use crate::cache::Ctx;
 use crate::node::{self, leaf_entry_len, Child, Node};
-use crate::tree::{empty_root, BuildStats, Builder, LevelWriter, NodeRef};
+use crate::tree::{empty_root_in, BuildStats, Builder, LevelWriter, NodeRef};
 use crate::{Config, Error, Result};
 use chunk_store::{ChunkStore, ObjectId, ID_LEN};
 use std::cmp::Ordering;
@@ -295,8 +295,8 @@ fn entries(n: Arc<Node>) -> Vec<(Vec<u8>, Payload)> {
 
 fn push(w: &mut Work, lw: &mut LevelWriter, key: Vec<u8>, p: Payload) -> Result<Option<NodeRef>> {
     match p {
-        Payload::Value(v) => lw.push_leaf(w.ctx.store, &w.cfg, &key, &v, &mut w.writes),
-        Payload::Child { id, count } => lw.push_child(w.ctx.store, &w.cfg, Child { last_key: key, id, count }, &mut w.writes),
+        Payload::Value(v) => lw.push_leaf(&w.ctx, &w.cfg, &key, &v, &mut w.writes),
+        Payload::Child { id, count } => lw.push_child(&w.ctx, &w.cfg, Child { last_key: key, id, count }, &mut w.writes),
     }
 }
 
@@ -375,7 +375,7 @@ fn rewrite_level(w: &mut Work, root: &Root, level: u8, ops: &[Op]) -> Result<Rew
             out_bytes += c.last_key.len() + ID_LEN + 8;
             out.old.push(c);
             if !cur.advance(w)? {
-                if let Some(r) = lw.flush(w.ctx.store, &mut w.writes)? {
+                if let Some(r) = lw.flush(&w.ctx, &mut w.writes)? {
                     out.new.push(r);
                 }
                 break;
@@ -488,12 +488,12 @@ pub fn apply_in(ctx: &Ctx, cfg: Config, root: &ObjectId, batch: &[Edit]) -> Resu
         (None, _) => {
             w.writes.nodes_written += 1;
             w.writes.bytes_written += crate::NODE_HEADER as u64;
-            empty_root(store)?
+            empty_root_in(ctx)?
         }
         (Some(r), 0) => collapse(&mut w, r.id, top)?,
         (Some(r), _) => {
             let above = top.checked_add(1).ok_or_else(|| Error::Corrupt("prolly: tree too deep".into()))?;
-            let mut b = Builder::with_level(store, cfg, above);
+            let mut b = Builder::with_level(store, cfg, above).with_kind(ctx.kind);
             b.push_node(r)?;
             for r in new {
                 b.push_node(r)?;

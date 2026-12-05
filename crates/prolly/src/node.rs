@@ -210,6 +210,27 @@ pub(crate) fn decode(bytes: &[u8], cfg: &Config) -> Result<Node> {
 
 /// A node loaded through a `Ctx`: the decoded node, its encoded length, and
 /// whether the cache gave it.
+/// A node, as far as a reader of links needs it (see [`parse`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Parsed {
+    /// The entries of a leaf: key and value, in ascending key order.
+    Leaf(Vec<(Vec<u8>, Vec<u8>)>),
+    /// The children of an internal node, in key order, and the level of the
+    /// node (1 and up).
+    Internal { level: u8, children: Vec<ObjectId> },
+}
+
+/// Parses the bytes of a node under the largest limits (`Config::READ`).
+/// Total: bytes that are no node give `Err`, and nothing is allocated for a
+/// count that the length cannot hold. For the collector's `Refs`, which
+/// reads bytes of a shared store that another machine wrote.
+pub fn parse(bytes: &[u8]) -> Result<Parsed> {
+    Ok(match decode(bytes, &Config::READ)? {
+        Node::Leaf(entries) => Parsed::Leaf(entries),
+        Node::Internal { level, children } => Parsed::Internal { level, children: children.into_iter().map(|c| c.id).collect() },
+    })
+}
+
 pub(crate) struct Loaded {
     pub node: Arc<Node>,
     pub bytes: usize,

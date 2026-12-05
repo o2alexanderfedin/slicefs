@@ -331,7 +331,7 @@ pub fn open_with_hasher(store: &Path, hasher: &'static dyn ObjectHasher) -> std:
 pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
 
 fn front_options(hasher: &'static dyn ObjectHasher, header: Option<&Header>, read_only: bool) -> Options {
-    Options { hasher, profile: profile_of(header), read_only, zstd_level: DEFAULT_ZSTD_LEVEL, ..Options::default() }
+    Options { hasher, profile: profile_of(header), read_only, zstd_level: DEFAULT_ZSTD_LEVEL, ..metadata::refs::options() }
 }
 
 /// Open the new store of a rehash copy to write (`slicefs rehash SRC DST`).

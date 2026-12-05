@@ -4145,7 +4145,7 @@ mod tests {
 
     /// A store on a `MemShared` chunk store (for its hold knobs); also its `io`.
     fn mem_store(mem: &Arc<storage::mem_shared::MemShared>) -> (Arc<Mutex<StoreIo>>, DictMetadataStore) {
-        let cs = chunk_store::ChunkStore::on_mem(mem.clone(), chunk_store::Options::default()).unwrap();
+        let cs = chunk_store::ChunkStore::on_mem(mem.clone(), crate::refs::options()).unwrap();
         let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::new(cs))));
         (Arc::clone(&io), DictMetadataStore::new(io))
     }
@@ -4153,7 +4153,7 @@ mod tests {
     /// [`mem_store`] with packs of 2 objects, so a put seals a pack at once
     /// (a seal is the write that a fault can fail).
     fn mem_store_small(mem: &Arc<storage::mem_shared::MemShared>) -> (Arc<Mutex<StoreIo>>, Arc<chunk_store::ChunkStore>, DictMetadataStore) {
-        let cs = chunk_store::ChunkStore::on_mem_tuned(mem.clone(), chunk_store::Options::default(), |t| {
+        let cs = chunk_store::ChunkStore::on_mem_tuned(mem.clone(), crate::refs::options(), |t| {
             t.pack_bytes = 64 << 10;
             t.max_object = 16 << 10;
             t.pack_objects = 2;
@@ -4499,7 +4499,7 @@ mod tests {
         // manifest that the hot path put must read back.
         mem.crash();
         assert!(mem.fired(storage::mem_shared::Switch::Crash) > 0);
-        let cs = chunk_store::ChunkStore::on_mem(mem.clone(), chunk_store::Options::default()).unwrap();
+        let cs = chunk_store::ChunkStore::on_mem(mem.clone(), crate::refs::options()).unwrap();
         let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::new(cs))));
         let reloaded = DictMetadataStore::load_from_root(io, &root).unwrap();
         assert_eq!(reloaded.get_manifest(f).unwrap(), vec![ObjectKey::example(2)]);

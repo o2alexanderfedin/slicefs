@@ -1423,3 +1423,98 @@ fn errors_name_the_problem_and_the_store_error_is_the_source() {
     assert!(store.to_string().starts_with("prolly: chunk store: "), "{store}");
     assert!(store.source().is_some(), "a store error has its source");
 }
+
+// ── Kinds of nodes (plan 41-14) ──────────────────────────────────────────────
+
+/// A `Refs` that knows kind 4 and gives no links, to see the kind that a node
+/// is written with.
+struct Kind4;
+
+impl storage_engine::Refs for Kind4 {
+    fn refs(&self, kind: u8, _data: &[u8]) -> storage_engine::Result<Vec<(chunk_store::ObjectId, u8)>> {
+        match kind {
+            4 => Ok(Vec::new()),
+            _ => Err(storage_engine::Error::Corrupt(format!("kind {kind}"))),
+        }
+    }
+}
+
+fn kind4_store() -> ChunkStore {
+    let opts = Options { zstd_level: 0, refs: Some(Arc::new(Kind4)), ..Options::default() };
+    ChunkStore::on_mem(Arc::new(MemShared::new()), opts).unwrap()
+}
+
+#[test]
+fn a_builder_writes_its_nodes_with_its_kind() {
+    let es = u64_entries(500, 3);
+    // Kind 0 (the default) is a plain put: a front with no link rules takes it.
+    let s = kind4_store();
+    build(&s, Config::SMALL, es.iter().map(|(k, v)| (k, v))).unwrap();
+    // Kind 4 goes through the links of the front, which know it.
+    let mut b = Builder::new(&s, Config::SMALL).with_kind(4);
+    for (k, v) in &es {
+        b.push(k, v).unwrap();
+    }
+    b.finish().unwrap();
+    // Kind 5 is unknown to those rules: the first node write fails.
+    let mut b = Builder::new(&s, Config::SMALL).with_kind(5);
+    let failed = es.iter().try_for_each(|(k, v)| b.push(k, v)).and_then(|()| b.finish().map(|_| ()));
+    assert!(matches!(failed, Err(Error::Store(chunk_store::Error::Corrupt(_)))), "{failed:?}");
+}
+
+#[test]
+fn an_apply_writes_its_nodes_with_the_kind_of_its_context() {
+    let s = kind4_store();
+    let es = u64_entries(500, 3);
+    let (root, _) = build(&s, Config::SMALL, es.iter().map(|(k, v)| (k, v))).unwrap();
+    let edits = [Edit::Put { key: 7u64.to_be_bytes().to_vec(), value: vec![1u8; 33] }];
+    apply_in(&Ctx::uncached(&s).with_kind(4), Config::SMALL, &root, &edits).unwrap();
+    let err = apply_in(&Ctx::uncached(&s).with_kind(5), Config::SMALL, &root, &edits).unwrap_err();
+    assert!(matches!(err, Error::Store(chunk_store::Error::Corrupt(_))), "{err:?}");
+    // The empty tree has the same root under each kind it knows.
+    let empty = empty_root(&s).unwrap();
+    let all = [Edit::Delete { key: 3u64.to_be_bytes().to_vec() }];
+    let (small, _) = build(&s, Config::SMALL, [(3u64.to_be_bytes().to_vec(), vec![0u8; 4])]).unwrap();
+    assert_eq!(apply_in(&Ctx::uncached(&s).with_kind(4), Config::SMALL, &small, &all).unwrap().0, empty);
+}
+
+#[test]
+fn parse_gives_the_entries_of_a_leaf_and_the_children_of_an_internal_node() {
+    let s = mem_store();
+    let es = u64_entries(500, 3);
+    let (root, st) = build(&s, Config::SMALL, es.iter().map(|(k, v)| (k, v))).unwrap();
+    assert!(st.depth > 1);
+    let Parsed::Internal { level, children } = parse(&s.read(&root).unwrap()).unwrap() else {
+        panic!("the root of a deep tree is an internal node");
+    };
+    assert_eq!(level, st.depth - 1);
+    assert!(children.len() > 1 && children.iter().all(|c| s.contains(c)));
+    let leaf = empty_root(&s).unwrap();
+    assert_eq!(parse(&s.read(&leaf).unwrap()).unwrap(), Parsed::Leaf(Vec::new()));
+}
+
+#[test]
+fn parse_of_bytes_that_are_no_node_is_an_error() {
+    let good = {
+        let s = mem_store();
+        let (root, _) = build(&s, Config::SMALL, u64_entries(100, 3).iter().map(|(k, v)| (k, v))).unwrap();
+        s.read(&root).unwrap()
+    };
+    assert!(parse(&good).is_ok());
+    for len in 0..good.len().min(80) {
+        assert!(parse(&good[..len]).is_err(), "cut at {len}");
+    }
+    let mut wrong_magic = good.clone();
+    wrong_magic[0] ^= 1;
+    assert!(parse(&wrong_magic).is_err());
+    let mut wrong_rule = good.clone();
+    wrong_rule[4] = RULE_VERSION + 1;
+    assert!(matches!(parse(&wrong_rule), Err(Error::RuleVersion { .. })));
+    let mut too_many = good.clone();
+    too_many[6..10].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(parse(&too_many).is_err());
+    let mut longer = good;
+    longer.push(0);
+    assert!(parse(&longer).is_err());
+    assert!(parse(&vec![0xffu8; MAX_NODE_MAX + 1]).is_err());
+}
