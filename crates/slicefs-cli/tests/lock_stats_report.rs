@@ -22,9 +22,9 @@ const S_IFREG: u32 = 0o100_000;
 const ROOT: u64 = 1;
 
 fn new_fs(store: &Path, config: WalConfig) -> SliceFsFilesystem {
-    std::fs::create_dir_all(store.join("segments")).unwrap();
-    let wal = create_wal(config, store, 1).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(store).unwrap()));
+    let (io, log) = StoreIo::open_on_branch(store).unwrap();
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(config, log).unwrap();
     let mut meta = DictMetadataStore::new(io.clone());
     meta.set_wal(wal);
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));

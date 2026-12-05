@@ -110,6 +110,21 @@ pub fn reload_and_replay_with(store: &Path, setup: impl FnOnce(&SliceFsFilesyste
     fs
 }
 
+/// The segment files of `store`, by id. A store on the engine branch has none
+/// (the head is a commit of a branch and the write log is a journal), so this
+/// is empty; the tests that name it are for plan 41-29 to port or delete.
+pub fn segment_paths(store: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<(u64, PathBuf)> = std::fs::read_dir(store.join("segments")).into_iter().flatten()
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            let n: u64 = p.file_name()?.to_str()?.strip_prefix("segment-")?.strip_suffix(".seg")?.parse().ok()?;
+            Some((n, p))
+        })
+        .collect();
+    v.sort();
+    v.into_iter().map(|(_, p)| p).collect()
+}
+
 /// The number of requests in the write log of the branch of `fs`, after the
 /// log is synced: the records that no commit covers.
 pub fn log_len(fs: &SliceFsFilesystem, _store: &Path) -> usize {
@@ -233,6 +248,17 @@ pub fn small_pack_io(store: &Path) -> StoreIo {
     })
     .unwrap();
     StoreIo::new(store, Arc::new(cs))
+}
+
+/// [`small_pack_io`] on the branch `BRANCH`, with its journal: for a test that
+/// makes a write log with `create_wal`.
+pub fn small_pack_io_branch(store: &Path) -> (StoreIo, Arc<storage_engine::BranchLog>) {
+    let opts = metadata::refs::options();
+    let mut es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
+    es.t.pack_bytes = 512 << 10;
+    es.t.max_object = 128 << 10;
+    let (writer, log) = storage_engine::BranchLog::open(&es, BRANCH, &store.join("local")).unwrap();
+    (StoreIo::new(store, Arc::new(chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap())), Arc::new(log))
 }
 
 /// Damage the object `id` on disk (the stores are closed): flip the first

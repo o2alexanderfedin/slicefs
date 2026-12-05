@@ -138,9 +138,9 @@ fn expected(kind: BaseKind, writes: &[W], off: u64, n: usize) -> Vec<u8> {
 
 /// A disk store with a per-op write log (as the mount does by default).
 fn new_fs(store: &Path) -> SliceFsFilesystem {
-    std::fs::create_dir_all(store.join("segments")).unwrap();
-    let wal = create_wal(WalConfig::PerOp, store, 1).unwrap();
-    let io = Arc::new(Mutex::new(common::small_pack_io(store)));
+    let (io, log) = common::small_pack_io_branch(store);
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(WalConfig::PerOp, log).unwrap();
     let mut meta = DictMetadataStore::new(io.clone());
     meta.set_wal(wal);
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));

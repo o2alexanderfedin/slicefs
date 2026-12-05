@@ -215,10 +215,10 @@ mod tests {
     /// A file system on a disk store with a buffered write log, as a mount has.
     fn fs_on_disk(dir: &std::path::Path) -> Arc<SliceFsFilesystem> {
         use metadata::wal::{create_wal, WalConfig};
-        std::fs::create_dir_all(dir.join("segments")).unwrap();
-        let io = Arc::new(Mutex::new(StoreIo::open(dir).unwrap()));
+        let (io, log) = StoreIo::open_on_branch(dir).unwrap();
+        let io = Arc::new(Mutex::new(io));
         let mut meta = DictMetadataStore::new(io.clone());
-        meta.set_wal(create_wal(WalConfig::FlushOnFsync, dir, 1).unwrap());
+        meta.set_wal(create_wal(WalConfig::FlushOnFsync, log).unwrap());
         let fs = Arc::new(SliceFsFilesystem::new(meta, io, Some(dir.to_path_buf())));
         fs.meta().commit().unwrap();
         fs

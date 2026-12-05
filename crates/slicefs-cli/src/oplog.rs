@@ -217,7 +217,8 @@ pub struct ReplayStats {
 /// registry when it read the head.
 ///
 /// It streams the journal: each record is applied before the next is read,
-/// so memory does not grow with the log (#106).
+/// so memory does not grow with the log (#106). After it the write log of `fs`
+/// covers the records that it read (`DictMetadataStore::note_replayed`).
 pub fn replay_log(fs: &SliceFsFilesystem, log: &storage_engine::BranchLog) -> Result<ReplayStats, String> {
     use metadata::wal::Record as Journal;
     let mut replayer = Replayer::new(fs);
@@ -235,6 +236,10 @@ pub fn replay_log(fs: &SliceFsFilesystem, log: &storage_engine::BranchLog) -> Re
     let last = r.map_err(|e| format!("failed to read the write log: {e}"))?;
     let mut stats = replayer.finish();
     stats.last = last;
+    // Every record up to `last` was applied (the requests here, the ref records
+    // when the registry was read): the next commit covers them, so they are not
+    // replayed a second time.
+    fs.meta().note_replayed(last);
     Ok(stats)
 }
 

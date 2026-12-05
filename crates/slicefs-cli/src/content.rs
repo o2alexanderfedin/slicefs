@@ -467,9 +467,14 @@ pub fn store_io_on_branch_unchecked(
 }
 
 /// The node store of the branch `branch` for reading only: a reader of its
-/// head commit (`Reader::open_branch`, with a hold), and the head commit.
-/// `None` for the commit: the branch has no commit. The header check comes
-/// first (`Want::Read`).
+/// head commit (`Reader::open_branch`), and the head commit. `None` for the
+/// commit: the branch has no commit. The header check comes first
+/// (`Want::Read`).
+///
+/// The reader takes no hold (no lease record): a mount of a store that this
+/// release can only read writes nothing. The collector is off until plan
+/// 41-21, and the reader that follows new commits (plan 41-24) takes its hold
+/// then.
 pub fn store_io_read_branch(
     store: &Path,
     branch: &str,
@@ -479,7 +484,7 @@ pub fn store_io_read_branch(
     let hasher = hasher_of(store, opened.header.as_ref())?;
     let opts = front_options(hasher, opened.header.as_ref(), true);
     let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
-    match storage_engine::Reader::open_branch(&es, branch, true) {
+    match storage_engine::Reader::open_branch(&es, branch, false) {
         Ok(reader) => {
             let commit = reader.commit().clone();
             let cs = ChunkStore::on_reader(es, reader, opts).map_err(std::io::Error::other)?;

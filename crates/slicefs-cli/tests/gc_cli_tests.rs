@@ -29,8 +29,9 @@ fn make_seeded_store(store_dir: &TempDir) {
     let segs_dir = store_dir.path().join("segments");
     std::fs::create_dir_all(&segs_dir).unwrap();
 
-    let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+    let (io, log) = StoreIo::open_on_branch(store_dir.path()).unwrap();
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(WalConfig::PerOp, log).unwrap();
     let mut meta = DictMetadataStore::new(io);
     meta.set_wal(wal);
 
@@ -49,8 +50,9 @@ fn make_store_with_dead_entries(store_dir: &TempDir) {
     let segs_dir = store_dir.path().join("segments");
     std::fs::create_dir_all(&segs_dir).unwrap();
 
-    let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+    let (io, log) = StoreIo::open_on_branch(store_dir.path()).unwrap();
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(WalConfig::PerOp, log).unwrap();
     let mut meta = DictMetadataStore::new(io);
     meta.set_wal(wal);
 

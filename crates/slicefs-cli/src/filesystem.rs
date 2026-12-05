@@ -7256,9 +7256,9 @@ mod tests {
     /// A file system on a disk store with a per-op write log (commit_cut logs).
     fn fs_with_log() -> (SliceFsFilesystem, TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-        let wal = metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, dir.path(), 1).unwrap();
-        let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+        let (io, log) = StoreIo::open_on_branch(dir.path()).unwrap();
+        let io = Arc::new(Mutex::new(io));
+        let wal = metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, log).unwrap();
         let mut meta = DictMetadataStore::new(io.clone());
         meta.set_wal(wal);
         let fs = SliceFsFilesystem::new(meta, io, Some(dir.path().to_path_buf()));
@@ -7400,7 +7400,16 @@ mod tests {
         assert_eq!(fs.test_rebase_count(), before, "a commit never rebases");
 
         // The log after the commit: Write records of at most 1 MiB that cover the extent.
-        let (_, _, ops) = metadata::segment::load_store_with_log(&dir.path().join("segments")).unwrap();
+        let _keep = &dir;
+        fs.meta().flush_wal().unwrap();
+        let mut ops: Vec<Vec<u8>> = Vec::new();
+        metadata::wal::replay(&fs.meta().branch_log().expect("a write log"), &mut |r| {
+            if let metadata::wal::Record::Op(bytes) = r {
+                ops.push(bytes.to_vec());
+            }
+            Ok(())
+        })
+        .unwrap();
         let mut covered = 0u64;
         for raw in &ops {
             if let Some(crate::oplog::Record { op: crate::oplog::Op::Write { ino: i, offset, data }, .. }) = crate::oplog::Record::decode(raw) {

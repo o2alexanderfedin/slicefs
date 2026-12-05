@@ -921,11 +921,10 @@ mod tests {
     fn write_segment_store(dir: &TempDir) {
         crate::header::create(dir.path()).unwrap();
         use metadata::wal::create_wal;
-        let segs_dir = dir.path().join("segments");
-        std::fs::create_dir_all(&segs_dir).unwrap();
-
-        let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
+        let branch = crate::host::default_branch().unwrap();
+        let (io, log) = crate::content::store_io_on_branch(dir.path(), &branch, None, None).unwrap();
+        let io = Arc::new(Mutex::new(io));
+        let wal = create_wal(WalConfig::PerOp, log).unwrap();
         let mut meta = DictMetadataStore::new(io);
         meta.set_wal(wal);
 
@@ -1091,19 +1090,23 @@ mod tests {
     /// stores are closed at the end (the active pack is sealed).
     fn commit_with<T>(store: &Path, segment: u64, f: impl FnOnce(&DictMetadataStore, &ChunkStore) -> T) -> T {
         use metadata::wal::create_wal;
-        let io = Arc::new(Mutex::new(crate::content::store_io(store).unwrap()));
+        let branch = crate::host::default_branch().unwrap();
+        let (node_io, log) = crate::content::store_io_on_branch(store, &branch, None, None).unwrap();
+        let io = Arc::new(Mutex::new(node_io));
         let cs = Arc::clone(io.lock().unwrap().store());
-        let state = scan_store(&store.join("segments")).unwrap();
-        let mut meta = match state.head {
-            Some(h) => {
+        let mut meta = match cs.branch_head() {
+            Some(commit) => {
+                let record = metadata::head::read_head(&cs, &commit).unwrap();
+                let h = record.head().unwrap();
                 let meta = DictMetadataStore::load_from_root(io, &h.root).unwrap();
-                let init = metadata::store::RefsInit { owner: h.owner, node_id: [0; 16], head: Some((h.commit, h.root)), registry: state.registry };
+                let init = metadata::store::RefsInit { owner: h.owner, node_id: [0; 16], head: Some((h.commit, h.root)), registry: record.registry().unwrap() };
                 meta.attach_refs(init);
                 meta
             }
             None => DictMetadataStore::new(io),
         };
-        meta.set_wal(create_wal(WalConfig::PerOp, store, segment).unwrap());
+        let _ = segment;
+        meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
         let out = f(&meta, &cs);
         meta.commit().unwrap();
         meta.shutdown_wal().unwrap();

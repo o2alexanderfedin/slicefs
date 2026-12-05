@@ -462,3 +462,104 @@ fn a_second_writer_of_a_branch_is_refused() {
     first.stop();
     start(&store, &StartArgs::default(), None).unwrap().stop();
 }
+
+#[test]
+fn a_journal_that_another_machine_superseded_is_set_aside_at_the_mount() {
+    let dir = TempDir::new().unwrap();
+    source(dir.path());
+    let store = dir.path().join("store");
+    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+    let host = slicefs_cli::host::default_branch().unwrap();
+    let (l1, l2) = (dir.path().join("machine1"), dir.path().join("machine2"));
+    let on = |local: &Path| StartArgs { local_dir: Some(local.to_path_buf()), ..StartArgs::default() };
+
+    // Machine 1 writes a file, syncs its write log, and is lost (no commit).
+    let started = start(&store, &on(&l1), None).unwrap();
+    // A request through the handlers is logged (the `test_*` calls are not).
+    let fs = &started.fs;
+    let fh = match slicefs_cli::handlers::handle_create(fs, 1, "lost.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        slicefs_cli::handlers::CreateResult::Ok(_, fh, _) => fh,
+        _ => panic!("create lost.txt"),
+    };
+    assert!(matches!(slicefs_cli::handlers::handle_write(fs, fh, 0, b"only in the journal of machine 1"), slicefs_cli::handlers::WriteResult::Ok(_)));
+    started.fs.meta().flush_wal().unwrap();
+    started.stop();
+
+    // Machine 2 takes the branch from its last commit, and commits a file.
+    let started = start(&store, &on(&l2), None).unwrap();
+    assert!(started.fs.test_lookup(1, "lost.txt").is_err(), "the branch has the last commit only");
+    write_file(&started, "kept.txt", b"of machine 2");
+    started.fs.meta().commit().unwrap();
+    started.stop();
+
+    // Machine 1 comes back: its journal is set aside, and nothing of it replays.
+    let open = content::open_branch(&store, &host, Some(&l1), None, true, &storage_engine::OpenOptions::default()).unwrap();
+    let kept_at = open.log.set_aside().expect("the journal of machine 1 was set aside").to_path_buf();
+    assert!(kept_at.starts_with(&l1), "the records are kept in the local directory: {}", kept_at.display());
+    let message = slicefs_cli::mount::set_aside_message(&host, &kept_at);
+    assert!(message.starts_with(&format!("the write log of branch {host} was set aside at ")), "{message}");
+    assert!(message.ends_with(": another machine wrote the branch since; the records are not replayed"), "{message}");
+    // The records can be read from where the message says.
+    let mut kept = 0;
+    storage_engine::read_aside(&kept_at, &mut |rec| {
+        kept += usize::from(matches!(metadata::wal::decode_record(rec), Ok(metadata::wal::Record::Op(_))));
+        Ok(())
+    })
+    .unwrap();
+    assert!(kept >= 1, "the set-aside journal has the requests of machine 1");
+    drop(open);
+
+    let started = start(&store, &on(&l1), None).unwrap();
+    assert!(started.fs.test_lookup(1, "kept.txt").is_ok(), "the head is the commit of machine 2");
+    assert!(started.fs.test_lookup(1, "lost.txt").is_err(), "no record of machine 1 was replayed");
+    started.stop();
+}
+
+/// The requests of the journal of the branch of this host that the last commit
+/// of the branch does not cover (the store is not mounted).
+fn uncovered_requests(store: &Path) -> usize {
+    let host = slicefs_cli::host::default_branch().unwrap();
+    let es = chunk_store::engine::dir_store(store).unwrap();
+    let from = storage_engine::Reader::open_branch(&es, &host, false).unwrap().commit().cover.map_or(0, |(_, lsn)| lsn);
+    let dir = storage_engine::DirHome::new(&content::default_local_dir(store)).journal_path(&host).unwrap();
+    let mut n = 0;
+    storage_engine::read_records(&dir, from, &mut |rec| {
+        n += usize::from(matches!(metadata::wal::decode_record(rec), Ok(metadata::wal::Record::Op(_))));
+        Ok(())
+    })
+    .unwrap();
+    n
+}
+
+#[test]
+fn a_crash_is_replayed_once_and_the_commit_covers_the_log() {
+    let dir = TempDir::new().unwrap();
+    source(dir.path());
+    let store = dir.path().join("store");
+    seed::run_seed(&store, &dir.path().join("src"), None).unwrap();
+
+    // A request that no commit has, and the mount ends with no commit.
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let fs = &started.fs;
+    let fh = match slicefs_cli::handlers::handle_create(fs, 1, "r.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        slicefs_cli::handlers::CreateResult::Ok(_, fh, _) => fh,
+        _ => panic!("create r.txt"),
+    };
+    assert!(matches!(slicefs_cli::handlers::handle_write(fs, fh, 0, b"replayed once"), slicefs_cli::handlers::WriteResult::Ok(_)));
+    started.fs.meta().flush_wal().unwrap();
+    started.stop();
+    assert!(uncovered_requests(&store) >= 2, "the journal has the create and the write");
+
+    // The next mount replays them and commits: the journal is covered.
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let (ino, size) = lookup(&started, "r.txt");
+    assert_eq!(started.fs.test_read(ino, 0, size as u32).unwrap(), b"replayed once");
+    started.stop();
+    assert_eq!(uncovered_requests(&store), 0, "the commit of the recovery covers every replayed request");
+
+    // And the one after finds the file once, not a second create that fails.
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let (ino, size) = lookup(&started, "r.txt");
+    assert_eq!(started.fs.test_read(ino, 0, size as u32).unwrap(), b"replayed once");
+    started.stop();
+}

@@ -51,6 +51,12 @@ pub struct WriteLocks {
     pub(crate) store: header::StoreLock,
 }
 
+/// The node store of a writable mount on its branch, and the journal of the branch.
+pub(crate) type BranchIo = (Arc<Mutex<StoreIo>>, Arc<storage_engine::BranchLog>);
+
+/// The node store of a read-only mount, and what it read of the branch.
+type ReadOnlyBranch = (Arc<Mutex<StoreIo>>, BranchState);
+
 /// The store of a writable mount: the metadata, its node store and its locks.
 type LoadedStore = (DictMetadataStore, Arc<Mutex<StoreIo>>, WriteLocks);
 
@@ -257,11 +263,24 @@ pub(crate) fn open_branch_io(
     hash: Option<&str>,
     meta_cache_size: usize,
     zstd_level: Option<i32>,
-) -> Result<(Arc<Mutex<StoreIo>>, Arc<storage_engine::BranchLog>), Box<dyn std::error::Error>> {
+) -> Result<BranchIo, Box<dyn std::error::Error>> {
     crate::content::select_hash(store_path, hash)?;
     let (mut node_io, log) = crate::content::store_io_on_branch(store_path, branch, local, zstd_level)?;
     node_io.set_node_cache_bytes(meta_cache_size);
+    if let Some(kept_at) = log.set_aside() {
+        eprintln!("{}", set_aside_message(branch, kept_at));
+    }
     Ok((Arc::new(Mutex::new(node_io)), log))
+}
+
+/// The message of a mount whose journal was set aside: another machine wrote
+/// the branch after this journal's last commit, so its records must not go onto
+/// the branch. The records can be read with `storage_engine::read_aside`.
+pub fn set_aside_message(branch: &str, kept_at: &Path) -> String {
+    format!(
+        "the write log of branch {branch} was set aside at {}: another machine wrote the branch since; the records are not replayed",
+        kept_at.display()
+    )
 }
 
 /// Build the metadata store at `head` (`None`: a new empty store, for a
@@ -414,7 +433,7 @@ pub fn load_store_read_only_with(
     flag: &header::Flag,
     meta_cache_size: usize,
 ) -> Result<ReadOnlyStore, Box<dyn std::error::Error>> {
-    let (io, state) = open_read_only_branch(store_path, flag, meta_cache_size, None)?;
+    let (io, state) = open_read_only_branch(store_path, flag, meta_cache_size, None, None)?;
     let head = state.head.as_ref().ok_or_else(|| no_head(store_path))?;
     let target = crate::mount_target::Target { id: head.owner, commit: head.commit, kind: None, name: None };
     let loaded = load_read_only_at(store_path, io, &state, &target)?;
@@ -436,7 +455,8 @@ fn open_read_only_branch(
     flag: &header::Flag,
     meta_cache_size: usize,
     branch: Option<&str>,
-) -> Result<(Arc<Mutex<StoreIo>>, BranchState), Box<dyn std::error::Error>> {
+    local: Option<&Path>,
+) -> Result<ReadOnlyBranch, Box<dyn std::error::Error>> {
     if store_path.join("mount.lock").exists() {
         return Err(header::msg_lock_present(store_path, flag).into());
     }
@@ -450,7 +470,28 @@ fn open_read_only_branch(
     let (mut node_io, commit) = crate::content::store_io_read_branch(store_path, &branch)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     let cs = Arc::clone(node_io.store());
-    let state = read_branch_state(&cs, commit.as_ref(), None)?;
+    let mut state = read_branch_state(&cs, commit.as_ref(), None)?;
+    // A write log that a crash left has requests that this release cannot
+    // replay. The journal is read with no lease and no change.
+    if let Some(commit) = &commit {
+        let local = local.map_or_else(|| crate::content::default_local_dir(store_path), Path::to_path_buf);
+        let dir = storage_engine::DirHome::new(&local).journal_path(&branch).map_err(|e| format!("the journal of the branch {branch}: {e}"))?;
+        if dir.is_dir() {
+            let from = commit.cover.map_or(0, |(_, lsn)| lsn);
+            let mut pending = 0;
+            storage_engine::read_records(&dir, from, &mut |rec| {
+                if matches!(metadata::wal::decode_record(rec), Ok(metadata::wal::Record::Op(_))) {
+                    pending += 1;
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("the write log of the branch {branch} cannot be read: {e}"))?;
+            state.pending = pending;
+            if pending > 0 {
+                return Err(header::msg_log_pending(store_path, pending, flag).into());
+            }
+        }
+    }
     Ok((Arc::new(Mutex::new(node_io)), state))
 }
 
@@ -467,8 +508,9 @@ fn load_store_read_only_at(
     meta_cache_size: usize,
     root: Option<&str>,
     branch: Option<&str>,
+    local: Option<&Path>,
 ) -> Result<(ReadOnlyStore, crate::mount_target::Target), Box<dyn std::error::Error>> {
-    let (io, state) = open_read_only_branch(store_path, flag, meta_cache_size, branch)?;
+    let (io, state) = open_read_only_branch(store_path, flag, meta_cache_size, branch, local)?;
     if state.head.is_none() {
         return Err(no_head(store_path).into());
     }
@@ -1057,7 +1099,7 @@ pub fn start(
             let lock = header::lock_read_mount(store_path)?;
             // `--root` opens the commit of that ref, read-only; the refusal
             // for `mount.lock` stays.
-            let ((meta, io), target) = load_store_read_only_at(store_path, flag, meta_cache_size, args.root.as_deref(), args.branch.as_deref())?;
+            let ((meta, io), target) = load_store_read_only_at(store_path, flag, meta_cache_size, args.root.as_deref(), args.branch.as_deref(), args.local_dir.as_deref())?;
             println!("{}", header::msg_mount_read_only(store_path, flag));
             if let Some(line) = target.line(false) {
                 println!("{line}");
@@ -1512,11 +1554,10 @@ mod tests {
     fn write_seeded_store_segments(store_dir: &TempDir) {
         crate::header::create(store_dir.path()).unwrap();
         use metadata::wal::create_wal;
-        let segs_dir = store_dir.path().join("segments");
-        std::fs::create_dir_all(&segs_dir).unwrap();
-
-        let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
-        let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
+        let branch = crate::host::default_branch().unwrap();
+        let (io, log) = crate::content::store_io_on_branch(store_dir.path(), &branch, None, None).unwrap();
+        let io = Arc::new(Mutex::new(io));
+        let wal = create_wal(WalConfig::PerOp, log).unwrap();
         let mut meta = DictMetadataStore::new(io);
         meta.set_wal(wal);
 
@@ -1624,8 +1665,8 @@ mod tests {
         assert!(result.is_err(), "should fail with missing store");
         let msg = result.err().unwrap().to_string();
         assert!(
-            msg.contains("segments/") || msg.contains("store not found"),
-            "error should mention segments/, got: {}",
+            msg.contains("store not found"),
+            "error should say that the store is not found, got: {}",
             msg
         );
     }
@@ -2084,6 +2125,32 @@ mod tests {
         assert!(!store.join("ctl").exists(), "no ctl/ and no request thread (F7)");
     }
 
+    /// The head and the registry of the branch of this host, read as a
+    /// read-only mount reads them.
+    fn branch_state(store: &Path) -> BranchState {
+        let branch = crate::host::default_branch().unwrap();
+        let (io, commit) = crate::content::store_io_read_branch(store, &branch).unwrap();
+        read_branch_state(io.store(), commit.as_ref(), None).unwrap()
+    }
+
+    /// The requests that the journal of the branch of this host holds above its
+    /// last commit (the journal is not open).
+    fn journal_requests(store: &Path) -> usize {
+        let branch = crate::host::default_branch().unwrap();
+        let (_io, commit) = crate::content::store_io_read_branch(store, &branch).unwrap();
+        let from = commit.and_then(|c| c.cover).map_or(0, |(_, lsn)| lsn);
+        let dir = storage_engine::DirHome::new(&crate::content::default_local_dir(store)).journal_path(&branch).unwrap();
+        let mut n = 0;
+        storage_engine::read_records(&dir, from, &mut |rec| {
+            if matches!(metadata::wal::decode_record(rec), Ok(metadata::wal::Record::Op(_))) {
+                n += 1;
+            }
+            Ok(())
+        })
+        .unwrap();
+        n
+    }
+
     /// Plant a ref of kind `kind` named `name` at the head commit of `store`,
     /// with the library (the store is offline). A temp ref gets an end time far
     /// away.
@@ -2221,7 +2288,7 @@ mod tests {
     fn a_read_only_mount_shows_mounted_only_with_a_lock_file() {
         let dir = ro_fixture(true);
         let store = dir.path().join("store");
-        let owner = metadata::segment::scan_store(&store.join("segments")).unwrap().head.expect("a head").owner;
+        let owner = branch_state(&store).head.expect("a head").owner;
         assert_ne!(owner, metadata::registry::RefId::NIL, "the seeded store has an owner");
 
         // No lock file: no `roots/` folder, no lock.
@@ -2363,7 +2430,7 @@ mod tests {
     fn ro_compat_refuses_a_temp_mount() {
         let dir = ro_fixture(true);
         let store = dir.path().join("store");
-        let h = metadata::segment::scan_store(&store.join("segments")).unwrap().head.unwrap().commit;
+        let h = branch_state(&store).head.unwrap().commit;
         let t0 = tree(&store);
         let args = StartArgs { commit: Some(h.to_hex()), temp: true, ..ro_args() };
         let Err(e) = start(&store, &args, None) else { panic!("a temp mount of a ro_compat store must be refused") };
@@ -2399,11 +2466,11 @@ mod tests {
             let fs = SliceFsFilesystem::new(meta, io, Some(store.clone()));
             assert!(matches!(handlers::handle_mkdir(&fs, 1, "d", 0o755, 0, 0, 0), EntryResult::Ok(..)), "mkdir");
             fs.meta().flush_wal().unwrap();
-            std::mem::forget(fs); // a crash: no commit, no destroy
+            drop(fs); // a crash: no commit, no destroy (the journal is not locked any more)
             drop(lock); // as `slicefs unmount --store` removes it
         }
         append_line(&store, RO_FLAG_LINE);
-        let n = metadata::segment::scan_store_with_log(&store.join("segments")).unwrap().2.len();
+        let n = journal_requests(&store);
         assert!(n >= 1, "the write log has the mkdir record");
         let t0 = tree(&store);
         let err = start(&store, &ro_args(), None).err().expect("the mount is refused").to_string();

@@ -443,6 +443,20 @@ fn real_nodes(front: &ChunkStore) -> Vec<(u8, Vec<u8>)> {
         *b = (i % 251) as u8;
     }
     out.push((K_ROOT, record));
+    // A head record, with the registry of one ref.
+    let mut registry = metadata::registry::Registry::new();
+    registry.apply_put(metadata::registry::RefEntry {
+        id: metadata::registry::RefId([6; 16]),
+        kind: metadata::registry::RefKind::Branch,
+        target: content[2],
+        created_at: 1,
+        parent: None,
+        props: Default::default(),
+    });
+    out.push((
+        K_HEAD,
+        metadata::head::HeadRecord { owner: metadata::registry::RefId([5; 16]), commit: Some(content[0]), root: content[1], checkpoint: registry.encode_checkpoint() }.encode(),
+    ));
     for kind in [K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_MAP_INODE, K_MAP_DIR] {
         let (root, _) = map_of(front, kind, 400);
         let mut todo = vec![root];

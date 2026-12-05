@@ -97,7 +97,8 @@ fn build_bench(files: u64) -> Bench {
         Ok(d) => tempfile::TempDir::new_in(d).unwrap(),
         Err(_) => tempfile::TempDir::new().unwrap(),
     };
-    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+    let (io, log) = StoreIo::open_on_branch(dir.path()).unwrap();
+    let io = Arc::new(Mutex::new(io));
     let spec = BulkSpec { files, dirs: (files / 1_000).max(1), xattr_every: 10, refcounts_per_file: 1 };
     let t = Instant::now();
     let root = testkit::bulk_store(&io, &spec).unwrap();
@@ -106,8 +107,7 @@ fn build_bench(files: u64) -> Bench {
     let mut store = DictMetadataStore::load_from_root(io, &root).unwrap();
     // A ref change needs a write log and an attached registry.
     store.attach_refs(RefsInit { owner: RefId::NIL, node_id: [0; 16], head: None, registry: Registry::new() });
-    std::fs::create_dir_all(dir.path().join("segments")).unwrap();
-    store.set_wal(create_wal(WalConfig::PerOp, dir.path(), 1).unwrap());
+    store.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     let objects = cs.put_counts().puts;
     Bench { dir, cs, store, spec, build, objects }
 }

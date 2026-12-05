@@ -5,6 +5,18 @@ replace the full-file buffer (there is no Buffered mode). The re-chunk is a
 rebase at the dirty limit and at close, not at commit. See "Overlays (#98,
 part 2)".
 
+> Phase 41, plan 41-17: the write log is no longer a set of segment files in
+> `segments/`. It is the journal of the branch that the mount writes
+> (`storage_engine::BranchLog`, a local file journal for each branch in the
+> directory `--local-dir`, default `local/` in the store). The strategies, the
+> queue, the 4 MiB buffer rule and the lock rule (LOCK-04) are as below; their
+> file layer is `BranchLog::append` and `sync`. A commit is the commit of a
+> head record (`metadata::head`, kind `K_HEAD`) to the branch, and it covers the
+> journal up to the cut. A cut is a position in the journal, not a new segment;
+> the records after it are replayed at the next mount. A journal that another
+> machine superseded is set aside and not replayed. The text below that names
+> segments, `RootUpdate` or `Cut` describes the old layer.
+
 ## Goal
 
 `fsync` returns only when the change is durable. A crash (including power

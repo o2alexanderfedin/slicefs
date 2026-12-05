@@ -728,9 +728,9 @@ fn test_crash_recovery_committed_data_survives() {
 
     {
         let (fs, _) = {
-            std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
-            let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
-            let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+            let (io, log) = StoreIo::open_on_branch(store_dir.path()).unwrap();
+            let io = Arc::new(Mutex::new(io));
+            let wal = create_wal(WalConfig::PerOp, log).unwrap();
             let mut meta = DictMetadataStore::new(io.clone());
             meta.set_wal(wal);
             let fs = SliceFsFilesystem::new(meta, io, Some(store_dir.path().to_path_buf()));
@@ -770,9 +770,9 @@ fn test_crash_recovery_fsynced_data_survives() {
     let store_dir = TempDir::new().unwrap();
 
     {
-        std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
-        let wal = create_wal(WalConfig::PerOp, store_dir.path(), 1).unwrap();
-        let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+        let (io, log) = StoreIo::open_on_branch(store_dir.path()).unwrap();
+        let io = Arc::new(Mutex::new(io));
+        let wal = create_wal(WalConfig::PerOp, log).unwrap();
         let mut meta = DictMetadataStore::new(io.clone());
         meta.set_wal(wal);
         let fs = SliceFsFilesystem::new(meta, io, Some(store_dir.path().to_path_buf()));

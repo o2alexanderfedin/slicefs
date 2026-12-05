@@ -54,6 +54,11 @@ impl DirHome {
             dir: dir.to_path_buf(),
         }
     }
+
+    /// The directory of the journal of `branch`. It is not made by this call.
+    pub fn journal_path(&self, branch: &str) -> Result<PathBuf> {
+        Ok(self.dir.join(format!("{}.journal", key_of(branch)?)))
+    }
 }
 
 impl LogHome for DirHome {
@@ -359,8 +364,16 @@ fn put_aside(local: &Path, key: &str, dir: &Path) -> Result<PathBuf> {
 
 /// Reads the records of a journal that was set aside.
 pub fn read_aside(dir: &Path, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    read_records(dir, 0, f)
+}
+
+/// Reads the records of the caller in the journal directory `dir` from the
+/// position `from` on, with the journal not open (a journal that was set aside,
+/// or the journal of a branch that this process does not write, to see what a
+/// mount would replay). Io when a process has the journal.
+pub fn read_records(dir: &Path, from: u64, f: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
     let mut failed = None;
-    FileJournal::open(dir)?.read(Lsn(0), &mut |_, rec| {
+    FileJournal::open(dir)?.read(Lsn(from), &mut |_, rec| {
         if let Some((&RECORD, rec)) = rec.split_first()
             && let Err(e) = f(rec)
         {

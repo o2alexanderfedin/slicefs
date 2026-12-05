@@ -371,11 +371,10 @@ mod tests {
     fn write_segment_store(dir: &TempDir) {
         crate::header::create(dir.path()).unwrap();
         use metadata::wal::create_wal;
-        let segs_dir = dir.path().join("segments");
-        std::fs::create_dir_all(&segs_dir).unwrap();
-
-        let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
-        let wal = create_wal(WalConfig::PerOp, dir.path(), 1).unwrap();
+        let branch = crate::host::default_branch().unwrap();
+        let (io, log) = crate::content::store_io_on_branch(dir.path(), &branch, None, None).unwrap();
+        let io = Arc::new(Mutex::new(io));
+        let wal = create_wal(WalConfig::PerOp, log).unwrap();
         let mut meta = DictMetadataStore::new(io);
         meta.set_wal(wal);
 

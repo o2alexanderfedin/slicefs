@@ -281,17 +281,26 @@ fn dir_inode_meta(fs_meta: &std::fs::Metadata) -> InodeMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use metadata::segment::load_store_from_segments;
     use metadata::store::DictMetadataStore;
     use metadata::store_io::StoreIo;
     use slicefs_traits::metadata::MetadataStore;
     use tempfile::TempDir;
 
+    /// The node store of the seeded store, read on the branch of this host, and
+    /// the tree root of its head.
+    fn seeded(store: &Path) -> (Arc<Mutex<StoreIo>>, ObjectKey) {
+        let branch = crate::host::default_branch().unwrap();
+        let (io, commit) = content::store_io_read_branch(store, &branch).expect("the branch opens");
+        let cs = Arc::clone(io.store());
+        let head = metadata::head::read_head(&cs, &commit.expect("seed made a commit")).expect("the head record reads");
+        (Arc::new(Mutex::new(io)), head.head().expect("a head commit").root)
+    }
+
     fn make_tempdir() -> TempDir {
         tempfile::tempdir().expect("failed to create tempdir")
     }
 
-    /// Seed an empty directory — store/segments/ and store/pack/ are created (no dictionary.bin).
+    /// Seed an empty directory — store/pack/ and the branch of this host are made (no dictionary.bin).
     #[test]
     fn test_seed_empty_directory() {
         let store_dir = make_tempdir();
@@ -299,8 +308,9 @@ mod tests {
 
         run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
 
-        let segs_dir = store_dir.path().join("segments");
-        assert!(segs_dir.is_dir(), "segments/ must exist after seed");
+        let branch = crate::host::default_branch().unwrap();
+        assert!(store_dir.path().join("branch").join(branch).is_file(), "the branch of this host must exist after seed");
+        assert!(!store_dir.path().join("segments").exists(), "no segment file: the head is in the engine");
         assert!(store_dir.path().join("pack").is_dir(), "pack/ must exist after seed (metadata nodes)");
         assert!(!store_dir.path().join("vt0").exists(), "nothing is stored in vt0/ any more");
 
@@ -311,21 +321,22 @@ mod tests {
         );
     }
 
-    /// Seed creates a segment-000001.seg with a RootUpdate entry.
+    /// Seed commits a head record to the branch of this host: it names a head
+    /// commit and the tree root, and the registry of the seed.
     #[test]
-    fn test_seed_creates_segment_with_root() {
+    fn test_seed_commits_a_head_record_to_the_branch() {
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
         run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
 
-        let segs_dir = store_dir.path().join("segments");
-        let seg_file = segs_dir.join("segment-000001.seg");
-        assert!(seg_file.exists(), "segment-000001.seg must exist after seed");
-
-        // load_store_from_segments should find a root
-        let (root_opt, _snapshots) = load_store_from_segments(&segs_dir).expect("load failed");
-        assert!(root_opt.is_some(), "segment must contain a RootUpdate");
+        let branch = crate::host::default_branch().unwrap();
+        let (io, commit) = content::store_io_read_branch(store_dir.path(), &branch).unwrap();
+        let commit = commit.expect("the branch has a commit");
+        assert_eq!(commit.kind, metadata::kinds::K_HEAD, "the root of the commit is a head record");
+        let record = metadata::head::read_head(io.store(), &commit).unwrap();
+        assert!(record.head().is_some(), "the head record names a head commit");
+        assert_eq!(record.registry().unwrap().len(), 1, "the registry has the default branch of the seed");
     }
 
     /// Seed a directory with one file — content is retrievable via get_node.
@@ -339,13 +350,7 @@ mod tests {
 
         run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
 
-        // Load from segments to get root
-        let segs_dir = store_dir.path().join("segments");
-        let (root_opt, _snapshots) = load_store_from_segments(&segs_dir).expect("load failed");
-        let root = root_opt.expect("no root found");
-
-        // Reconstruct metadata store
-        let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+        let (io, root) = seeded(store_dir.path());
         let reloaded = DictMetadataStore::load_from_root(io.clone(), &root).expect("load_from_root failed");
 
         // Find the file inode via lookup.
@@ -378,12 +383,7 @@ mod tests {
 
         run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
 
-        // Reload from segments.
-        let segs_dir = store_dir.path().join("segments");
-        let (root_opt, _) = load_store_from_segments(&segs_dir).expect("load failed");
-        let root = root_opt.expect("no root found");
-
-        let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+        let (io, root) = seeded(store_dir.path());
         let reloaded = DictMetadataStore::load_from_root(io, &root).unwrap();
 
         // top.txt in root
@@ -411,10 +411,7 @@ mod tests {
 
         run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
 
-        let segs_dir = store_dir.path().join("segments");
-        let (root_opt, _) = load_store_from_segments(&segs_dir).expect("load failed");
-        let root = root_opt.expect("no root");
-        let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+        let (io, root) = seeded(store_dir.path());
         let reloaded = DictMetadataStore::load_from_root(io, &root).unwrap();
 
         let ino = reloaded.lookup(1, "big.bin").unwrap();
@@ -436,11 +433,7 @@ mod tests {
 
         run_seed(store_dir.path(), source_dir.path(), None).expect("seed failed");
 
-        let segs_dir = store_dir.path().join("segments");
-        let (root_opt, _) = load_store_from_segments(&segs_dir).expect("load failed");
-        let root = root_opt.expect("no root");
-
-        let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+        let (io, root) = seeded(store_dir.path());
         let reloaded = DictMetadataStore::load_from_root(io, &root).unwrap();
 
         let ino = reloaded.lookup(1, "sized.bin").unwrap();

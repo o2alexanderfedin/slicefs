@@ -508,8 +508,8 @@ mod tests {
     }
 
     /// The switch guard stays after the recovery comes in front of it: a
-    /// switch with a pending write log is refused, and no segment file
-    /// changes (T-34-09).
+    /// switch with a pending write log is refused, and the head of the branch
+    /// does not change (T-34-09).
     #[test]
     fn switch_refuses_a_pending_log() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -529,26 +529,18 @@ mod tests {
         fs.meta().flush_wal().unwrap();
         started.stop();
 
-        let state = metadata::segment::scan_store(&store.join("segments")).unwrap();
-        assert!(!state.log.is_empty(), "the stop with no shutdown left a write log");
+        // The next mount opens the branch of this host: its journal has the request.
+        let host = crate::host::default_branch().unwrap();
+        let (io, log) = crate::mount::open_branch_io(&store, &host, None, None, metadata::store_io::NODE_CACHE_BYTES, None).unwrap();
+        let cs = std::sync::Arc::clone(io.lock().unwrap().store());
+        let state = crate::mount::read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log)).unwrap();
+        assert!(state.pending > 0, "the stop with no shutdown left a write log");
         let head = state.head.as_ref().unwrap();
-        let listing = |p: &Path| -> Vec<(String, u64)> {
-            let mut v: Vec<(String, u64)> = std::fs::read_dir(p.join("segments"))
-                .unwrap()
-                .map(|e| {
-                    let e = e.unwrap();
-                    (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().len())
-                })
-                .collect();
-            v.sort();
-            v
-        };
-        let before = listing(&store);
+        let before = cs.branch_head().unwrap().mark;
 
         let other = Target { id: RefId::new_v7(1_700_000_000_000, [9; 10]), commit: head.commit, kind: Some(RefKind::Branch), name: None };
-        let io = Arc::new(Mutex::new(crate::content::store_io(&store).unwrap()));
-        let err = switch_head(&store, &io, &state, &other).expect_err("a switch with a pending log must be refused");
+        let err = crate::mount::switch_head(&io, &log, &state, &other).expect_err("a switch with a pending log must be refused");
         assert!(err.to_string().contains("write log"), "{err}");
-        assert_eq!(listing(&store), before, "the refused switch wrote nothing");
+        assert_eq!(cs.branch_head().unwrap().mark, before, "the refused switch wrote nothing: the head of the branch is the same commit");
     }
 }

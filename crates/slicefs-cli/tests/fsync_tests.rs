@@ -19,9 +19,9 @@ const S_IFREG: u32 = 0o100_000;
 
 /// Create a SliceFsFilesystem backed by PerOpWal in the given store directory.
 fn make_fs(store_dir: &TempDir, wal_config: WalConfig) -> SliceFsFilesystem {
-    std::fs::create_dir_all(store_dir.path().join("segments")).unwrap();
-    let wal = create_wal(wal_config, store_dir.path(), 1).unwrap();
-    let io = Arc::new(Mutex::new(StoreIo::open(store_dir.path()).unwrap()));
+    let (io, log) = StoreIo::open_on_branch(store_dir.path()).unwrap();
+    let io = Arc::new(Mutex::new(io));
+    let wal = create_wal(wal_config, log).unwrap();
     let mut meta = DictMetadataStore::new(io.clone());
     meta.set_wal(wal);
     SliceFsFilesystem::new(meta, io, Some(store_dir.path().to_path_buf()))
