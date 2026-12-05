@@ -16,11 +16,12 @@
 
 use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
-use crate::pack::{self, ENTRY, Loc, TAIL, object_id};
+use crate::pack::{self, ENTRY, Loc, TAIL};
 use crate::reader::{Places, Reader, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
 use crate::store::{Store, key_of};
 use object_core::ObjectId;
+use object_core::hash::ObjectHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -631,12 +632,17 @@ impl Writer {
         }
     }
 
+    /// The hash of the store of this writer.
+    pub fn hasher(&self) -> &'static dyn ObjectHasher {
+        self.store.hasher
+    }
+
     /// Stores an object. It is durable after a publish or a commit.
     pub fn put(&self, data: &[u8]) -> Result<ObjectId> {
         if data.len() > self.store.t.max_object {
             return Err(bad("the object is too long"));
         }
-        let id = object_id(data);
+        let id = self.store.object_id(data);
         if self.state().hit(&id)? {
             return Ok(id);
         }
@@ -657,6 +663,9 @@ impl Writer {
     /// was put by this writer, or it is in a pack that gives hits.
     pub fn put_node(&self, data: &[u8], refs: &[(ObjectId, u8)]) -> Result<ObjectId> {
         for (id, _) in refs {
+            if id.tag() != self.store.hasher.tag() {
+                return Err(bad("a reference has the hash of another store"));
+            }
             self.pin(id)?;
         }
         self.put(data)
@@ -695,7 +704,7 @@ impl Writer {
         // in it is in a pack that waits for its upload, or the index has it.
         {
             let open = lock(&self.open);
-            from_buffer(&open.data, &open.entries, ids, &mut out)?;
+            from_buffer(self.store.hasher, &open.data, &open.entries, ids, &mut out)?;
         }
         // The sealed packs: the object is in one of them or in the index,
         // because an upload adds to the index before it leaves the list.
@@ -708,7 +717,7 @@ impl Writer {
                     .collect()
             };
             for (data, entries) in sealed {
-                from_buffer(&data, &entries, ids, &mut out)?;
+                from_buffer(self.store.hasher, &data, &entries, ids, &mut out)?;
             }
         }
         let rest: Vec<usize> = (0..ids.len()).filter(|i| out[*i].is_none()).collect();
@@ -1339,6 +1348,7 @@ fn new_index(store: &Store) -> Index {
 
 /// Fills `out` with the objects of `ids` that the entries of a pack buffer have.
 fn from_buffer(
+    hasher: &dyn ObjectHasher,
     data: &[u8],
     entries: &[(ObjectId, Loc)],
     ids: &[ObjectId],
@@ -1357,7 +1367,7 @@ fn from_buffer(
         let Some(at) = want.get(id) else { continue };
         let from = l.off as usize;
         let stored = data.get(from..from + l.stored as usize);
-        let found = stored.and_then(|s| pack::check(id, l, s));
+        let found = stored.and_then(|s| pack::check(hasher, id, l, s));
         let found = found.ok_or_else(|| corrupt(format_args!("object {}", id.to_hex())))?;
         for i in at {
             out[*i] = Some(found.clone());
