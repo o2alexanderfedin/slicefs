@@ -1,0 +1,362 @@
+//! `EngineStore`: the `ChunkStore` object API over the engine.
+//!
+//! The front keeps the calls that metadata, prolly and the file code use
+//! (`put`, `read`, `get`, `contains`, `sync`, `close`, ...). A writable front
+//! holds one engine [`Writer`] (tag-less: it has a lease, and no branch). A
+//! read-only front holds one engine [`Reader`] of every pack, and makes no
+//! lease. Nothing here caches an object: a read gives the bytes that were
+//! asked for, and no more.
+//!
+//! The front is beside the old [`crate::ChunkStore`]. Nothing calls it yet.
+//!
+//! # Errors
+//!
+//! [`map_err`] decides what a user sees. A backend that fails is `Io`, never
+//! `Corrupt`: `metadata` turns each other kind into "damaged". A lost lease
+//! sets the `failed` flag, and each later write is an `Io` error.
+//!
+//! # Differences from the old store
+//!
+//! - An object is at most `Tuning::max_object` (1 MiB) bytes: a longer one is
+//!   `TooLarge`. The old store refuses only objects near 4 GiB.
+//! - The zstd level 0 is the default level of zstd (3), not "no compression".
+//! - [`EngineStore::stored_len`] is the length of the object, not of its stored
+//!   form: the engine does not tell the stored length.
+//! - The lease of a writer must be renewed: call [`EngineStore::renew`] at a
+//!   fixed time (`Tuning::renew`).
+
+use crate::{hasher_by_tag, ChunkProfile, Error, ObjectHasher, ObjectId, Result, DEFAULT_HASHER, ID_LEN};
+use object_core::extsort;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use storage::mem_shared::MemShared;
+use storage::{ErrorKind, SharedDir};
+use storage_engine::{Reader, Store, Writer};
+
+/// The text of each write after the lease was lost.
+const LOST: &str = "the lease of the store is lost, so it writes no more; open the store again";
+
+/// Options of a front.
+#[derive(Clone, Debug)]
+pub struct FrontOptions {
+    /// The zstd level of new objects. 0 is the default level of zstd.
+    pub zstd_level: i32,
+    /// The directory of temporary files. `None`: `local/scratch` below the
+    /// directory of the store.
+    pub scratch: Option<PathBuf>,
+    /// Open to read only: no lease, and each write is an error.
+    pub read_only: bool,
+}
+
+impl Default for FrontOptions {
+    fn default() -> Self {
+        FrontOptions { zstd_level: 1, scratch: None, read_only: false }
+    }
+}
+
+/// What the front holds of the engine.
+enum Engine {
+    /// The writer, or `None` after `close`.
+    Write(Box<RwLock<Option<Writer>>>),
+    /// A reader of every pack.
+    Read(Box<Reader>),
+}
+
+/// The engine behind the `ChunkStore` object API.
+pub struct EngineStore {
+    engine: Engine,
+    /// The store of the engine, with the tuning of this front.
+    store: Store,
+    /// The lease is lost: each write is an error.
+    failed: AtomicBool,
+    /// The zstd level of the writer.
+    level: AtomicI32,
+    /// The zero chunk, made at the first call.
+    zero: OnceLock<(Vec<ObjectId>, Vec<u8>)>,
+    /// A directory that this front made, and removes at the end.
+    owned_scratch: Option<PathBuf>,
+}
+
+/// What the engine says, as the error that a user must see. Pure: the flag of
+/// a lost lease is set by [`EngineStore`], which calls this.
+///
+/// | Engine | Front |
+/// |---|---|
+/// | `Store` of any kind but `NoSpace` and `Corrupt`, `Unfinished`, `Io`, `LeaseLost`, `BranchBusy`, `NameTaken`, `CollectorBusy`, `NotFound`, `BadInput` | `Io` |
+/// | `Store` of kind `NoSpace` | `Io` of kind `StorageFull` |
+/// | `Store` of kind `Corrupt`, `Corrupt` | `Corrupt` |
+/// | `Missing` | `Missing` |
+pub fn map_err(e: storage_engine::Error) -> Error {
+    use storage_engine::Error as E;
+    match e {
+        E::Store(s) if s.kind == ErrorKind::NoSpace => Error::Io(io::Error::new(io::ErrorKind::StorageFull, s)),
+        E::Store(s) if s.kind == ErrorKind::Corrupt => Error::Corrupt(s.to_string()),
+        E::Store(s) | E::Unfinished(s) => Error::Io(io::Error::other(s)),
+        E::Io(e) => Error::Io(e),
+        E::Corrupt(what) => Error::Corrupt(what),
+        E::Missing(id) => Error::Missing(id),
+        E::LeaseLost => Error::Io(io::Error::other(LOST)),
+        E::BranchBusy => Error::Io(io::Error::other("another live writer has this branch")),
+        E::NameTaken => Error::Io(io::Error::other("the name is taken, or was used before")),
+        E::CollectorBusy => Error::Io(io::Error::other("another collector runs")),
+        E::NotFound => Error::Io(io::Error::new(io::ErrorKind::NotFound, "it does not exist")),
+        E::BadInput(why) => Error::Io(io::Error::new(io::ErrorKind::InvalidInput, why)),
+    }
+}
+
+fn level_ok(level: i32) -> bool {
+    zstd::compression_level_range().contains(&level)
+}
+
+fn unlock<T>(r: std::sync::LockResult<T>) -> T {
+    r.unwrap_or_else(|e| e.into_inner())
+}
+
+impl EngineStore {
+    /// The store of a directory: packs and values below `dir`, temporary files
+    /// in `local/scratch` below it unless `opts.scratch` is set.
+    pub fn open_dir(dir: &Path, opts: FrontOptions) -> Result<Self> {
+        let shared = Arc::new(SharedDir::open(dir).map_err(|e| map_err(e.into()))?);
+        let scratch = opts.scratch.clone().unwrap_or_else(|| dir.join("local").join("scratch"));
+        Self::new(Store::new(shared.clone(), shared, scratch), opts)
+    }
+
+    /// A front over a store. `opts.read_only` gives a reader of every pack.
+    /// The zstd level of `opts` replaces the one of the tuning of the store.
+    pub fn new(mut store: Store, opts: FrontOptions) -> Result<Self> {
+        std::fs::create_dir_all(&store.scratch)?;
+        let engine = if opts.read_only {
+            Engine::Read(Box::new(Reader::open_all(&store).map_err(map_err)?))
+        } else {
+            if !level_ok(opts.zstd_level) {
+                return Err(Error::Io(io::Error::new(io::ErrorKind::InvalidInput, "the zstd level is out of range")));
+            }
+            store.t.zstd_level = opts.zstd_level;
+            Engine::Write(Box::new(RwLock::new(Some(Writer::open(&store).map_err(map_err)?))))
+        };
+        Ok(Self::made(engine, store, None))
+    }
+
+    /// A front that only reads: a reader of every pack, and no lease.
+    pub fn read_only(store: Store) -> Result<Self> {
+        Self::new(store, FrontOptions { read_only: true, ..FrontOptions::default() })
+    }
+
+    /// A store in RAM, with a temporary directory that goes with it.
+    pub fn in_memory() -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let scratch = std::env::temp_dir().join(format!("slicefs-front-{}-{n}", std::process::id()));
+        let shared = Arc::new(MemShared::new());
+        let mut me = Self::new(Store::new(shared.clone(), shared, scratch.clone()), FrontOptions::default())?;
+        me.owned_scratch = Some(scratch);
+        Ok(me)
+    }
+
+    fn made(engine: Engine, store: Store, owned_scratch: Option<PathBuf>) -> Self {
+        let level = AtomicI32::new(store.t.zstd_level);
+        EngineStore { engine, store, failed: AtomicBool::new(false), level, zero: OnceLock::new(), owned_scratch }
+    }
+
+    /// The lease was lost: the front writes no more.
+    pub fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    /// The error of an engine call. A lost lease also stops all later writes.
+    fn fail(&self, e: storage_engine::Error) -> Error {
+        if matches!(e, storage_engine::Error::LeaseLost) {
+            self.failed.store(true, Ordering::SeqCst);
+        }
+        map_err(e)
+    }
+
+    /// Runs `f` with the writer. No lock but the read side of the slot is held
+    /// by this call, so many threads put and read at the same time.
+    fn with_writer<T>(&self, f: impl FnOnce(&Writer) -> storage_engine::Result<T>) -> Result<T> {
+        let Engine::Write(slot) = &self.engine else {
+            return Err(Error::Io(io::Error::other("the chunk store is open read-only")));
+        };
+        let held = unlock(slot.read());
+        let w = held.as_ref().ok_or_else(|| Error::Io(io::Error::other("the chunk store is closed")))?;
+        f(w).map_err(|e| self.fail(e))
+    }
+
+    /// The error of a write when the front cannot write.
+    fn check_write(&self) -> Result<()> {
+        if matches!(self.engine, Engine::Read(_)) {
+            return Err(Error::Io(io::Error::other("the chunk store is open read-only")));
+        }
+        match self.is_failed() {
+            true => Err(Error::Io(io::Error::other(LOST))),
+            false => Ok(()),
+        }
+    }
+
+    /// Stores an object. It is durable after [`EngineStore::sync`].
+    pub fn put(&self, data: &[u8]) -> Result<ObjectId> {
+        self.check_write()?;
+        if data.len() > self.store.t.max_object {
+            return Err(Error::TooLarge(data.len()));
+        }
+        self.with_writer(|w| w.put(data))
+    }
+
+    /// The bytes of `id`. Errors: `Missing`, `Corrupt` (a changed byte),
+    /// `UnknownHash` (a tag of another hash), `Io` (the backend fails).
+    pub fn read(&self, id: &ObjectId) -> Result<Vec<u8>> {
+        hasher_by_tag(id.tag()).ok_or(Error::UnknownHash(*id))?;
+        match &self.engine {
+            Engine::Write(_) => self.with_writer(|w| w.get(id)),
+            Engine::Read(r) => r.get(id).map_err(map_err),
+        }
+    }
+
+    /// The bytes of `id`, or `None` when there is an error of any kind.
+    pub fn get(&self, id: &ObjectId) -> Option<Vec<u8>> {
+        self.read(id).ok()
+    }
+
+    /// True when the store has `id`. An error is an error, not "no". A writer
+    /// looks at its own objects and at the tables of the packs: no read of the
+    /// backend. A reader reads the object.
+    pub fn try_contains(&self, id: &ObjectId) -> Result<bool> {
+        match &self.engine {
+            Engine::Write(_) => self.with_writer(|w| w.contains(id)),
+            Engine::Read(r) => match r.get(id) {
+                Ok(_) => Ok(true),
+                Err(storage_engine::Error::Missing(_)) => Ok(false),
+                Err(e) => Err(map_err(e)),
+            },
+        }
+    }
+
+    /// True when the store has `id`, and false also on an error.
+    pub fn contains(&self, id: &ObjectId) -> bool {
+        matches!(self.try_contains(id), Ok(true))
+    }
+
+    /// The length of the object, or `None` when it is not there or on an
+    /// error. This is the length of the object, not of its stored (compressed)
+    /// form: the engine does not tell that.
+    pub fn stored_len(&self, id: &ObjectId) -> Option<u32> {
+        self.read(id).ok().map(|b| b.len() as u32)
+    }
+
+    /// After Ok each earlier put is in a durable pack.
+    pub fn sync(&self) -> Result<()> {
+        self.check_write()?;
+        self.with_writer(|w| w.flush())
+    }
+
+    /// Renews the lease of the writer. Call it at a fixed time. A lost lease
+    /// is an error, and stops all later writes.
+    pub fn renew(&self) -> Result<()> {
+        self.check_write()?;
+        self.with_writer(|w| w.renew())
+    }
+
+    /// Makes the objects durable and gives the lease back. Calls again are
+    /// Ok. After this the front gives an error for each call that needs the
+    /// writer.
+    pub fn close(&self) -> Result<()> {
+        let Engine::Write(slot) = &self.engine else {
+            return Ok(());
+        };
+        // The flush runs with the writer still in its slot: when it fails, the
+        // buffered objects stay, and a later call can make them durable.
+        {
+            let held = unlock(slot.read());
+            match held.as_ref() {
+                None => return Ok(()),
+                Some(w) if !self.is_failed() => w.flush().map_err(|e| self.fail(e))?,
+                Some(_) => {}
+            }
+        }
+        let Some(w) = unlock(slot.write()).take() else {
+            return Ok(());
+        };
+        w.close().map_err(|e| self.fail(e))
+    }
+
+    /// The hasher of new objects: BLAKE3-256.
+    pub fn hasher(&self) -> &'static dyn ObjectHasher {
+        DEFAULT_HASHER
+    }
+
+    /// The chunk profile: 4/8/32 KiB.
+    pub fn profile(&self) -> ChunkProfile {
+        ChunkProfile::DEFAULT
+    }
+
+    /// A run of zeros of the largest chunk, and its ID for each hasher. No
+    /// lookup and no read: one buffer for the front.
+    pub fn zero_chunk(&self) -> &(Vec<ObjectId>, Vec<u8>) {
+        self.zero.get_or_init(|| {
+            let z = vec![0u8; ChunkProfile::DEFAULT.max() as usize];
+            (vec![DEFAULT_HASHER.id(&z)], z)
+        })
+    }
+
+    /// Sets the zstd level of the objects that are put after this call. The
+    /// engine reads the level of its tuning only, so the front makes the
+    /// objects durable, gets a new writer with the new level, and gives the
+    /// old one back. The same level as now does nothing. A level that zstd does
+    /// not know, or an error, keeps the old writer.
+    pub fn set_zstd_level(&self, level: i32) {
+        let Engine::Write(slot) = &self.engine else {
+            return;
+        };
+        if !level_ok(level) || self.is_failed() {
+            tracing::warn!(level, "the zstd level is not set");
+            return;
+        }
+        let mut held = unlock(slot.write());
+        let Some(old) = held.as_ref() else {
+            return;
+        };
+        if self.level.load(Ordering::SeqCst) == level {
+            return;
+        }
+        let mut store = self.store.clone();
+        store.t.zstd_level = level;
+        let next = old.flush().and_then(|()| Writer::open(&store));
+        match next {
+            Ok(new) => {
+                self.level.store(level, Ordering::SeqCst);
+                if let Some(old) = held.replace(new) {
+                    if let Err(e) = old.close() {
+                        tracing::warn!(error = %e, "the old writer did not close");
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "the zstd level is not set"),
+        }
+    }
+
+    /// An empty external sorter of `N`-byte records. Its files are in
+    /// `gc` in the scratch directory, and go when it is dropped.
+    pub fn gc_sorter<const N: usize>(&self, name: &'static str) -> Result<extsort::Sorter<N>> {
+        let tmp = Arc::new(extsort::TmpDir::new(&self.store.scratch.join("gc"))?);
+        let cfg = extsort::SortCfg { chunk_records: extsort::SORT_CHUNK_BYTES / ID_LEN, fan_in: extsort::MERGE_FAN_IN };
+        Ok(extsort::Sorter::new(tmp, name, cfg))
+    }
+}
+
+impl Drop for EngineStore {
+    fn drop(&mut self) {
+        // The lease must not stay until it expires.
+        if let Engine::Write(slot) = &self.engine {
+            if let Some(w) = unlock(slot.write()).take() {
+                if !self.is_failed() {
+                    let _ = w.close();
+                }
+            }
+        }
+        if let Some(dir) = &self.owned_scratch {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
