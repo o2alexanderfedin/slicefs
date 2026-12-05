@@ -5,9 +5,9 @@ B=$1; PRE=(); R=/tmp/vp; rm -rf $R; mkdir -p $R; F=0
 ok(){ echo "  $1: ok"; }; bad(){ echo "  $1: FAIL ${2:-}"; F=1; }
 step(){ local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >$R/step.out 2>&1; then ok "$n"; else bad "$n" "($(head -c 200 $R/step.out))"; fi; }
-# The remount after a `kill -9` of the daemon waits for the branch lease of the dead
-# writer on this host (the engine watches it for one renew, about 30 s): those calls
-# are `MNT_TRIES=240 mnt ...` (120 s). Plan 41-18 makes the takeover quick and loud.
+# A remount after a `kill -9` that this script did itself uses --force-takeover: the
+# script knows the old daemon is dead, so the remount does not wait for its lease.
+# The step `kill-remount` is the one that remounts with no force and times the wait.
 mnt(){ # mnt <store> <mountpoint> [extra args...]
   # SLICEFS_WORKERS=N adds --workers N when the caller gives no --workers; the
   # Workers line of that mount must then be "Workers: N (set)".
@@ -99,7 +99,7 @@ if mnt $R/s5 $R/m5 --commit-interval 1; then   # session 2: kill -9 the daemon i
   sleep 3; kill -9 $MP; sleep 0.5
   fusermount -uz $R/m5 2>/dev/null || umount -l $R/m5 2>/dev/null; kill -9 $W 2>/dev/null; wait $W 2>/dev/null
   ok "kill -9 mid-write"
-  if MNT_TRIES=240 mnt $R/s5 $R/m5; then ok "remount after crash"
+  if mnt $R/s5 $R/m5 --force-takeover; then ok "remount after crash"
     step committed-intact 30 cmp $R/committed.bin $R/m5/committed.bin
     step seeded-intact 10 diff $R/src/random.bin $R/m5/random.bin
     # synced.bin was written with fsync before the crash: the write log (#20)
@@ -122,7 +122,7 @@ if mnt $R/s5b $R/m5b --commit-interval 0; then   # no commit: only the write log
   dd if=$R/c.bin of=$R/m5b/c.bin bs=64k conv=fsync status=none   # its fsync syncs the rename too
   kill -9 $MP; sleep 0.5
   fusermount -uz $R/m5b 2>/dev/null || umount -l $R/m5b 2>/dev/null
-  if MNT_TRIES=240 mnt $R/s5b $R/m5b; then ok "remount after crash (replay)"
+  if mnt $R/s5b $R/m5b --force-takeover; then ok "remount after crash (replay)"
     grep -h "Replayed" $R/mount.log | tail -1 | sed 's/^/    /'
     step fsynced-file-survives 30 cmp $R/c.bin $R/m5b/c.bin
     step renamed-file-survives 30 cmp $R/a.bin $R/m5b/dir/moved.bin
@@ -147,7 +147,7 @@ if mnt $R/s5c $R/m5c --commit-interval 0 --wal-strategy flush-on-fsync; then   #
   timeout -s KILL 10 sync $R/m5c/dir || bad dir-fsync
   kill -9 $MP; sleep 0.5
   fusermount -uz $R/m5c 2>/dev/null || umount -l $R/m5c 2>/dev/null
-  if MNT_TRIES=240 mnt $R/s5c $R/m5c --wal-strategy flush-on-fsync; then
+  if mnt $R/s5c $R/m5c --wal-strategy flush-on-fsync --force-takeover; then
     grep -h "Replayed" $R/mount.log | tail -1 | sed 's/^/    /'
     step rename-survives-dir-fsync 30 cmp $R/d.bin $R/m5c/dir/renamed.bin
     step old-name-gone-after-dir-fsync 5 bash -c "[ ! -e $R/m5c/dir/d.bin ]"
@@ -166,7 +166,7 @@ if mnt $R/s5c2 $R/m5c2 --commit-interval 0 --wal-strategy flush-on-fsync; then
   mv $R/m5c2/dir/p.txt $R/m5c2/dir/q.txt   # no sync after this rename
   kill -9 $MP; sleep 0.5
   fusermount -uz $R/m5c2 2>/dev/null || umount -l $R/m5c2 2>/dev/null
-  if MNT_TRIES=240 mnt $R/s5c2 $R/m5c2 --wal-strategy flush-on-fsync; then
+  if mnt $R/s5c2 $R/m5c2 --wal-strategy flush-on-fsync --force-takeover; then
     # The control must lose the rename. If it keeps it, the 05c check above
     # passes with or without the fsync of the directory and proves nothing.
     if [ -e $R/m5c2/dir/p.txt ] && [ ! -e $R/m5c2/dir/q.txt ]; then ok control-rename-without-sync-lost
@@ -190,7 +190,7 @@ if mnt $R/s5d $R/m5d --commit-interval 0; then
   BR=$(hostname | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9._-]/-/g')
   SEG=$R/s5d/local/$BR.journal/journal
   truncate -s -3 "$SEG"; echo "    cut 3 bytes of the journal $(basename "$(dirname "$SEG")")"
-  if MNT_TRIES=240 mnt $R/s5d $R/m5d; then ok mount-with-torn-last-record
+  if mnt $R/s5d $R/m5d --force-takeover; then ok mount-with-torn-last-record
     grep -h "Replayed" $R/mount.log | tail -1 | sed 's/^/    /'
     step records-before-the-tear-kept 30 cmp $R/e.bin $R/m5d/e.bin
     step torn-record-not-applied 5 bash -c "[ ! -e $R/m5d/last ]"
@@ -210,11 +210,33 @@ if mnt $R/s5e $R/m5e --commit-interval 0 --wal-strategy periodic; then
   sleep 6   # more than the 5 s timer after the last request; no fsync, no sync
   kill -9 $MP; sleep 0.5
   fusermount -uz $R/m5e 2>/dev/null || umount -l $R/m5e 2>/dev/null
-  if MNT_TRIES=240 mnt $R/s5e $R/m5e --wal-strategy periodic; then
+  if mnt $R/s5e $R/m5e --wal-strategy periodic --force-takeover; then
     step periodic-write-survives-kill 30 bash -c "for i in 1 2 3; do cmp $R/g.bin $R/m5e/h\$i.bin && [ ! -e $R/m5e/g\$i.bin ] || exit 1; done"
     umnt $R/m5e
     step scrub-after-periodic-kill 120 $B scrub $R/s5e
   fi
+fi
+
+echo "== kill-remount (#313): the remount of the own branch after kill -9 takes under 60 s, with no force"
+$B seed $R/skr $R/src >/dev/null 2>&1
+if mnt $R/skr $R/mkr --commit-interval 0; then
+  for i in $(seq 20); do
+    head -c 30000 /dev/urandom > $R/kr$i.bin
+    dd if=$R/kr$i.bin of=$R/mkr/f$i.bin conv=fsync status=none
+  done
+  if timeout -s KILL 30 $B root commit $R/skr -m kill-remount >$R/kr.commit 2>&1; then
+    kill -9 $MP; sleep 0.5
+    fusermount -uz $R/mkr 2>/dev/null || umount -l $R/mkr 2>/dev/null
+    T1=$SECONDS
+    if MNT_TRIES=120 mnt $R/skr $R/mkr; then
+      KR=$((SECONDS - T1)); allkr=1
+      for i in $(seq 20); do cmp -s $R/kr$i.bin $R/mkr/f$i.bin || allkr=0; done
+      if [ $allkr -eq 1 ] && [ $KR -lt 60 ]; then echo "ok kill-remount $KR"
+      else bad kill-remount "(${KR} s; files read back: $allkr)"; fi
+      grep -m1 'waiting up to' $R/mount.log | sed 's/^/    /'
+      umnt $R/mkr
+    else bad kill-remount "(no mount in 60 s)"; kill -9 $MP 2>/dev/null; fi
+  else bad kill-remount "(the commit failed: $(head -c 200 $R/kr.commit))"; kill -9 $MP 2>/dev/null; fi
 fi
 
 echo "== FUSET-05: SIGTERM, SIGINT (Ctrl+C) and SIGHUP end the mount cleanly (final commit, no mount.lock)"
