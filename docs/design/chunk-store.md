@@ -212,8 +212,8 @@ ObjectId = tag (1 byte) | digest (32 bytes)
   verifiable. A tag that the build does not know is an error (a damaged or
   newer store), never a panic.
 - The same bytes under two hashes are two objects: there is no dedup across
-  hashes. `slicefs rehash` converts a whole store to one hash (see
-  "Rehash (#62)" below).
+  hashes. `slicefs rehash` writes a copy of a whole store with one other
+  hash (see "Rehash (#62)" below).
 - Keys that are not content addresses do not change with the write hash: a
   directory entry key is the directory inode number and the name, so
   lookups keep working for the life of the store.
@@ -223,88 +223,104 @@ ObjectId = tag (1 byte) | digest (32 bytes)
 ## Rehash (#62)
 
 ```
-slicefs rehash --to <hash> [--dry-run] <store>
+slicefs rehash --to <hash> [--chunk-profile MIN/AVG/MAX] [--dry-run] <src> [<dst>]
 ```
 
-The command writes every live object of a store again under the hash
-`<hash>`. It does this for the head and for every ref target: the commit
-that each ref names and the tree of that commit. These are the live
-commits: the head commit and the ref targets. Each live commit is rewritten
-with its new tree, its time, node and message, and its parents. A parent
-that is a live commit gets its new hash: the rewrite does each live parent
-before its child (parents first). A parent that is not a live commit keeps
-its old hash; the GC of the run removes that object, so it reads as pruned.
-A commit whose tree and hash are already correct gets a new object when one
-of its parents got a new hash. The `parent` of a ref (the `PARENT` column of
-`root list`) follows the same rule: a live commit gets its new hash, another
-commit keeps its old hash. After the run every live object has the tag of
-`<hash>`, the files and the refs (kind, name, `created_at`, content) do not
-change, and the header records `hash <hash>`. The engine is `metadata::rehash`, and the
-command is `slicefs-cli/src/rehash.rs`.
+A store has one hash and one chunk profile for all its objects. So the
+command does not change a store: it writes a copy `<dst>` of the store
+`<src>` with another hash and/or another chunk profile. `<src>` is opened
+read-only with the shared store lock and is never written. `--to` and
+`--chunk-profile` default to the values of `<src>`, and at least one of them
+must differ (else the command says there is nothing to do). `<dst>` is a new
+path, an empty directory, or the unfinished copy of this `<src>` with the
+same options; it is required unless `--dry-run`.
 
-### Offline only
+The command writes every live object of `<src>` into `<dst>`, for the head
+and for every ref target: the commit that each ref names and the tree of
+that commit. Each live commit gets a new commit object in `<dst>` with its
+new tree, its time, node and message, and its parents. A parent that is a
+live commit gets its new hash: the copy does each live parent before its
+child (parents first). A parent that is not a live commit keeps its old hash;
+that object is not in `<dst>`, so it reads as pruned. The `parent` of a ref
+(the `PARENT` column of `root list`) follows the same rule. After the run
+every live object of `<dst>` has the tag of `<hash>`, its bytes are cut with
+the target profile, and the files and the refs (kind, name, `created_at`,
+content) are the same. `<dst>` keeps the node ID and the boundary salt of
+`<src>`: the commit objects carry the node ID, and the salt is the key of
+the metadata trees. The engine is `metadata::rehash` (it reads one
+`ChunkStore` and writes another), and the command is
+`slicefs-cli/src/rehash.rs`.
 
-- The command takes the exclusive store lock (`header::lock_offline`, see
-  `docs/design/store-format.md`) and holds it to its end, GC included. It
-  is refused while a mount or another command holds the lock.
-- It refuses a store with a `mount.lock` file (a mount that did not end
-  cleanly).
-- It refuses a store whose write log has records after the last root.
-- For the last two refusals: mount and unmount the store once, then run
-  rehash again.
-- It refuses an unknown target hash (before it takes the lock) and a path
-  that is not a store.
+### Checks
+
+- The command takes the shared store lock of `<src>` (`header::lock_read_mount`)
+  and the exclusive store lock of `<dst>`. It is refused while a mount that
+  writes `<src>` holds the lock.
+- It refuses a `<src>` with a `mount.lock` file (a mount that did not end
+  cleanly) and a `<src>` whose write log has records after the last root. All
+  three refusals say `<src> has changes that are not committed or a mount
+  writes it: commit and unmount first`.
+- It refuses a `<src>` that this build may not write (an unknown ro_compat or
+  incompat flag): the copy would lose that flag.
+- It refuses an unknown target hash, a path that is not a store, a `<dst>`
+  that is the source, a `<dst>` that exists and is not a copy of `<src>`
+  (`<dst> exists and is not a copy of <src>`), and an unfinished copy with
+  another hash or profile than the ones asked for.
+- A `<dst>` that is a done copy of `<src>` is not changed: the command says
+  so and stops (the copy may have been mounted and written since).
+
+### The unfinished copy
+
+The FORMAT of `<dst>` has the line `rehash-of <node ID of src>` from its first
+write, and the file `REHASH-DONE` is written last. Every open of a store
+with a `rehash-of` line and no `REHASH-DONE` file (a mount, `scrub`, `stats`,
+a command that writes) is refused with `the copy of rehash into <dst> is not
+done: run the same slicefs rehash command again`. Only the command that
+writes the copy opens it, and it does so with the header rule of the flags
+only.
 
 ### Steps and crash states
 
 A run has these steps. Each row says what a crash after the step leaves. In
-every case, a second run of `rehash` finishes the job.
+every case, a second run of the same command finishes the job.
 
 | Step | What it does | A crash after it leaves |
 |------|--------------|-------------------------|
-| 1. Checks | lock, header, `mount.lock`, write log | the old store; nothing written |
-| 2. Flag | the header flag of the target (SHA-256 only), before its first object | the old root; the flag alone is valid |
-| 3. Rewrite | new objects; temp files in `<store>/rehash-tmp/` | the old root; the new objects are garbage for the next GC; the next writable open removes `rehash-tmp` |
-| 4. Sync | the packs and the index of the new objects are durable | the old root |
-| 5. Switch | one new segment with one `RootUpdate`: the new head commit, its tree and the registry with the new commit keys | the new root, maybe with the old hash line (a mixed store, which is valid) |
-| 6. Header | the line `hash <hash>` | the new root; the old objects are not freed yet |
-| 7. GC | a full GC on the open store, with the new roots | the new root; the GC is crash-safe by its own design |
-| 8. Report | `rehash-tmp` is removed; the report | done |
+| 1. Checks | locks, header, `mount.lock`, write log, the state of `<dst>` | nothing written |
+| 2. Header | the FORMAT of `<dst>` (hash and chunks lines of the target, `rehash-of`), in one durable write; the `segments/` directory | a header and no object; not done |
+| 3. Copy | new objects in `<dst>`; temp files in `<dst>/rehash-tmp/`; then the commit objects | objects in `<dst>`; not done; the next run starts again from the first value, objects that are there are hits |
+| 4. Sync | the packs and the index of the new objects are durable | not done |
+| 5. Switch | one segment in `<dst>/segments/` with one `RootUpdate`: the new head commit, its tree and the registry with the new commit keys | not done; the next run writes a new switch segment and removes the older one |
+| 6. Done | the file `REHASH-DONE`, durably | a done copy |
+| 7. Report | `rehash-tmp` is removed; the report | done |
 
-A run always does the full GC, also when no root changed. Thus a second run
-after a crash between the switch and the GC frees the old objects.
-
-An error that is not a crash (a damaged object, a failed write) removes
-`rehash-tmp` and any `segment-*.seg.tmp` before the command returns. An
-error before the switch says that the new objects of the run stay until
-the next `slicefs gc` or rehash run.
+An error that is not a crash (a damaged object or a failed read in `<src>`, a
+failed write in `<dst>`) removes `rehash-tmp` and any `segment-*.seg.tmp` of
+`<dst>` before the command returns, and says that the copy is not done and
+that the same command finishes it.
 
 ### Conversion
 
 - Each value (a file content, and a spilled xattr value) is
-  read with verified reads and streamed, in windows of 1 MiB, into a
-  `FileWriter` of the store. That store is open with the target hash and
-  the chunk profile of the header. Thus a file gets the key of a fresh
-  write of its bytes under the target hash and the store profile. The tree
+  read from `<src>` with verified reads and streamed, in windows of 1 MiB,
+  into a `FileWriter` of `<dst>`. That store is open with the target hash and
+  the target chunk profile. Thus a file gets the key of a fresh
+  write of its bytes under the target hash and profile. The tree
   is not translated node by node, because the manifest node cuts depend on
   the IDs (`is_cut`).
 - The key-carrying nodes are translated: the manifest lists and the root
-  record. Each key is replaced by its new key. These nodes are always
-  translated, also when they have the target tag, because they can list
-  keys of another tag.
+  record. Each key is replaced by its new key.
 - The five map trees are rebuilt: each old tree is read in key order with
   a cursor, each value is translated, and the entries go into a
-  `prolly::Builder` with the boundary salt of the store (see "Rehash" in
-  `docs/design/metadata-maps.md`).
+  `prolly::Builder` of `<dst>` with the boundary salt of the store (see
+  "Rehash" in `docs/design/metadata-maps.md`).
 - Directory entry keys (the directory inode number and the name) and inode
   records are not content addresses. They are copied and do not change.
-- A value whose own key and every object of its tree already have the
-  target tag is kept as it is. Its nodes are read to check the tags; its
-  chunks are not read.
+- Every value is written to `<dst>`, also one whose key already has the
+  target tag: `<dst>` has none of them.
 - Every read is verified with the hasher of the tag of the object. A
   damaged object, a missing object or an unknown tag stops the run before
-  the switch. The error names the node kind and the cause, and nothing is
-  switched.
+  the switch. The error names the node kind and the cause.
 - The refcount rows get the new keys and are sorted by them in temp files
   (49 bytes per row: new key, count, row index), with fixed RAM (a 4 MiB
   sort chunk, at most 32 merge inputs of 64 KiB each). Rows that get one
@@ -313,23 +329,15 @@ the next `slicefs gc` or rehash run.
 
 ### Switch
 
-- The switch is one segment `segment-<N>.seg` with one `RootUpdate`. It
-  holds the new head commit, its tree root and the whole registry, whose
-  ref targets are the new commit keys. The refs keep their ID, kind, name
-  and `created_at`; only the targets change.
+- The switch is one segment `segment-<N>.seg` in `<dst>/segments/` with one
+  `RootUpdate`. It holds the new head commit, its tree root and the whole
+  registry, whose ref targets are the new commit keys. The refs keep their
+  ID, kind, name and `created_at`; only the targets change.
 - The segment is written as `segment-<N>.seg.tmp`, synced, renamed to
   `.seg`, and the directory is synced. The rename is the one atomic step.
   Then the older segments are removed.
 - A `.seg.tmp` file is ignored by every loader, and the next run removes
-  it.
-- When no root changes but more than one segment file is there (a crash
-  after the rename, before the older segments went), the run writes the
-  switch segment with the same roots. Thus the older segments are removed.
-  The write log is empty at that point, so the roots and the registry
-  are all that the segments hold.
-- The loaders take the last `RootUpdate`, in file order. So old segments
-  that a crash left after the rename change nothing: the record of the
-  switch segment wins.
+  it. The loaders take the last `RootUpdate`, in file order.
 
 ### Old-to-new map
 
@@ -337,9 +345,9 @@ the next `slicefs gc` or rehash run.
   did, so a value that many inodes, roots or refs share is done once.
   Its keys are files and nodes, not chunks: chunks dedup by themselves
   under the target hash.
-- A miss only costs a rewrite with the same result. So a map that a crash
-  lost or cut is safe.
-- On disk: one file in `<store>/rehash-tmp/`, an open-addressing table of
+- A miss only costs a write with the same result. So a map that a crash
+  lost or cut is safe, and each run makes a new map file.
+- On disk: one file in `<dst>/rehash-tmp/`, an open-addressing table of
   67-byte slots (kind, old key, new key). A new file has 2^16 slots
   (4.4 MB). At half load it grows to twice the slots. So a distinct key
   costs 134 to 268 bytes of disk.
@@ -348,7 +356,7 @@ the next `slicefs gc` or rehash run.
 
 ### Memory and disk
 
-- RAM does not grow with the object count during the rewrite. One path of
+- RAM does not grow with the object count during the copy. One path of
   nested values is open at a time (root record, map, manifest list,
   content), with one 1 MiB read window, one reader and one writer each. In
   addition there are the map cache and the fixed buffers of the refcount
@@ -357,61 +365,46 @@ the next `slicefs gc` or rehash run.
   `MAX_REFS` + 1 = 16,385) are in RAM only as their key, their tree and the
   indices of their live parents: about 100 bytes each, plus 4 bytes per
   live parent (at most 255 parents). So at most about 20 MB at the
-  registry cap, about 3 MB with one parent each. The rewrite of the
+  registry cap, about 3 MB with one parent each. The copy of the
   commits reads each commit again, one at a time (up to 74,032 bytes), and
   keeps only the old-to-new map of the commits (about 70 bytes each). The
   parents-first walk keeps at most one stack frame of 16 bytes per live
   commit, whatever the count of parents.
-  Before review IN-03 the run kept each commit whole, with its message:
-  up to about 1.2 GB at the cap.
-- Disk: the run writes the new objects next to the old ones. So it needs
-  room for up to a second copy of the live data until the GC of step 7
-  frees the old objects. The report shows the store disk usage before and
-  after.
-- The GC of step 7 uses the mark of every GC (see "The mark walk" below):
-  the RAM of its walk does not grow with the file or root count. Its temp
-  files take about 33 bytes per key per root (about 3 keys per file), up
-  to twice that at the last merge, plus the exact mark (about 33 bytes per
-  object, up to twice that). The rewrite's own temp files (`rehash-tmp`)
-  are removed before this GC.
-- Time: a rehash to SHA-256 on a CPU without SHA instructions runs at about
+- Disk: `<dst>` needs room for a full copy of the live data. `<src>` is not
+  changed, so it keeps its own space. The report shows the disk usage of
+  both.
+- Time: a copy to SHA-256 on a CPU without SHA instructions runs at about
   250 MB/s per core for the hash, plus zstd. A large store can take hours.
   The progress lines show where the run is.
 
 ### Dry run
 
-`--dry-run` takes the same lock and makes the same checks, so it refuses
-what a real run refuses. Then it reads and verifies the live tree through a
-read-only open and writes nothing in the store: no temp files, no flag,
-no header change, no pack. Its old-to-new map is the on-disk map of a real
-run, in a new directory of the system temp dir (`TMPDIR`, not the store),
-removed at the end. So a value that files, roots or refs share is
-read and counted once, as in a real run. The map takes about 134 bytes per
-distinct key there. Where the temp dir is a RAM file system (tmpfs), the
-map is in RAM: for a large store, set `TMPDIR` to a directory on a disk.
-It reports the values read and verified, and the objects of
-another hash with their bytes. That count is an estimate of what a real
-run rewrites and of what its GC frees.
+`--dry-run` takes the same lock and makes the same checks of `<src>`, so it
+refuses what a real run refuses. Then it reads and verifies the live tree
+through a read-only open and writes nothing: no `<dst>`, no temp files in
+`<src>`. Its old-to-new map is the on-disk map of a real run, in a new
+directory of the system temp dir (`TMPDIR`, not the store), removed at the
+end. So a value that files, roots or refs share is read and counted once, as
+in a real run. The map takes about 134 bytes per distinct key there. Where
+the temp dir is a RAM file system (tmpfs), the map is in RAM: for a large
+store, set `TMPDIR` to a directory on a disk. It reports the values read and
+verified, and the objects of another hash with their bytes. That count is an
+estimate of how many objects change their hash; a real run writes every
+value.
 
 ### Report
 
 Progress lines go to stderr: one line at each step (`rehash: checks
-passed`, `flag written`, `synced`, `switch` or `no switch needed`,
-`header`, `gc`), and a line of the rewrite every 5 s
-(`rehash: rewrite: root i of n: ...`). The report on stdout has these
-lines:
+passed`, `header of the new store written`, `synced`, `switch`, `copy
+done`), and a line of the copy every 5 s
+(`rehash: copy: root i of n: ...`). The report on stdout has these lines:
 
-- `Rehash to <hash>: N roots (M refs).`
+- `Rehash to <hash>, chunk profile <profile>: N roots (M refs), copied into <dst>.`
 - `Read: ...`: the values and bytes read. Each object read was verified.
-- `Rewritten: ...; new objects: ...`: the values written again, and the
-  new objects with their stored bytes. `Rewritten` also counts the
-  key-carrying nodes that get the same key again.
-- `Kept as is: ... Stale refcount rows dropped: ...`
-- `Every live object already has hash <hash>; no root changed.`, only
-  when no root changed.
-- `GC (full): ...`: the line of `slicefs gc`.
-- `Bytes freed: N.`: the stored bytes of the objects that the GC removed.
-- The store disk usage before and after.
+- `Written: ...; new objects: ...`: the values written, and the new objects
+  with their stored bytes.
+- `Stale refcount rows dropped: ... The source store was not changed.`
+- The store disk usage of the source and of the copy.
 
 ## Pack files
 

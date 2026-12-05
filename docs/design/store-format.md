@@ -236,7 +236,7 @@ Store format 9 has four flags: `KNOWN_FLAGS` is `chunk-profile`,
 | Name | Class | Release | What it means |
 |------|-------|---------|---------------|
 | chunk-profile | ro_compat | `CHUNK_PROFILE_RELEASE` | The store has a FastCDC chunk profile that is not 4/8/32 KiB, in its `chunks` line. An older SliceFS can read the store: a reader takes each chunk length from the manifest entries, and its zero shortcut matches only zero chunks of its own max length (it reads all other chunks). It must not write the store: it would cut new data with 4/8/32 KiB, so a store would have two profiles, and a spliced file would not have the key of a new write of the same bytes. |
-| hash-sha256 | incompat | `HASH_SHA256_RELEASE` | The store has, or had, objects with SHA-256 IDs (tag 0x12). An older SliceFS cannot verify or read these objects, so it must not open the store. SliceFS writes the flag before the first SHA-256 object: in the first header of `seed --hash sha256`, in the same header write as the hash line of `mount --hash sha256`, and alone before `rehash --to sha256` writes an object. The flag stays when the write hash goes back to `blake3-256`, because SHA-256 objects can still be live. Removing it after a GC that proves no SHA-256 object is left is deferred. |
+| hash-sha256 | incompat | `HASH_SHA256_RELEASE` | The store has, or had, objects with SHA-256 IDs (tag 0x12). An older SliceFS cannot verify or read these objects, so it must not open the store. SliceFS writes the flag before the first SHA-256 object: in the first header of `seed --hash sha256`, in the same header write as the hash line of `mount --hash sha256`, and in the first header of the new store of `rehash --to sha256`. The flag stays when the write hash goes back to `blake3-256`, because SHA-256 objects can still be live. Removing it after a GC that proves no SHA-256 object is left is deferred. |
 | boundary-salt | ro_compat | `BOUNDARY_SALT_RELEASE` | The store has a boundary salt, in its `boundary-salt` line. An older SliceFS can read the metadata trees, because a reader follows the node keys and does not cut. It must not write the store: it would cut the trees with another rule (no salt), so equal data would get different tree nodes, and the trees of the store would mix two rules. Same reason as `chunk-profile`. |
 | refs | incompat | `REFS_RELEASE` | The store has a ref registry (the branches and the default ref) and commit objects that carry the node ID of the store, in its `node` line. An older SliceFS would not see the refs, and its GC would free the objects that they keep alive, so it must not open the store. Every new store has the flag, in its first header. |
 
@@ -330,15 +330,18 @@ A read-only mount makes no `mount.lock`, so the commands that look for
 - The commands that need no live mount (`gc` with no `mount.lock`,
   `seed`, `rehash`) take it
   exclusive, with a short retry (250 ms), after their `mount.lock` check
-  (`seed`: first, before the header check; `rehash`: after the check
-  that the store exists and that the target hash is known, before the
-  header check), and hold it while they run (`rehash`: to its end, its GC
-  included). If it is held, they are refused (M14).
+  (`seed`: first, before the header check). `rehash` takes the shared lock
+  of its source (it only reads it) and the exclusive lock of the new store,
+  and holds them while it runs. If one is held, they are refused (M14).
 - `rehash` keeps its temp files (the old-to-new map and the refcount sort
-  files) in `<store>/rehash-tmp/`. It removes the directory at its end,
+  files) in `<new store>/rehash-tmp/`. It removes the directory at its end,
   and also on an error that is not a crash. The map of `rehash --dry-run`
   goes to the system temp dir (`TMPDIR`), not to the store.
-  Every writable open of the store removes what a crash left there.
+  Every writable open of a store removes what a crash left there.
+- The new store of `rehash` has a line `rehash-of <node ID of the source>`
+  in its header. Until the file `REHASH-DONE` is in its directory, every open
+  of it is refused with `the copy of rehash into <store> is not done: run the
+  same slicefs rehash command again`.
 - A writer (a mount, `seed`, `rehash`) keeps the `.idx` entries of the pack
   that it fills now in an external sort: 4 MiB in RAM, then sorted temp
   files in `<store>/idx-tmp/` (#207). The seal of the pack merges them into

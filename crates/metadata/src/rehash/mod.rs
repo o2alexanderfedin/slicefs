@@ -1,5 +1,8 @@
-//! The rehash engine: write every live value of a store again under another
-//! hash, and give the roots that refer to the new keys (`slicefs rehash`).
+//! The rehash engine: copy every live value of a store into a new store under
+//! another hash and/or another chunk profile, and give the roots that refer to
+//! the new keys (`slicefs rehash`). The source store is only read; the target
+//! store is a different store (a store has one hash, so the values cannot be
+//! written again into the store that holds them).
 //!
 //! Every file content and every metadata node is a value: bytes in FastCDC
 //! chunks under a manifest tree (`chunk_store::file`). The engine has two
@@ -9,7 +12,8 @@
 //!   hold no content address, so their bytes stay the same.
 //!   They are streamed from a [`FileReader`] (every object read is
 //!   verified, a read window of [`WINDOW`] bytes) into a [`FileWriter`] of
-//!   the store that is open with the target hasher and the store profile.
+//!   the target store, which is open with the target hasher and its profile
+//!   (the bytes are cut again with that profile).
 //!   The new key is the key of a fresh write of the same bytes. The tree is
 //!   not translated node by node: the manifest node cuts depend on the IDs
 //!   (`is_cut`), so only the real writer gives the fresh-write key.
@@ -39,12 +43,13 @@
 //!   costs only the puts of nodes that dedup drops. A dry run reads and
 //!   translates the same way and writes no node.
 //!
-//! A value whose own key and every object of its tree already have the
-//! target tag is kept as it is: its nodes are read to check the tags, its
-//! chunks are not read. The old-to-new map ([`KeyMap`], on disk in the map
-//! directory) maps (node kind, old key) to the new key, so a value that
-//! many inodes or roots share is done once. A miss only costs a
-//! rewrite with the same result.
+//! Every value is written to the target store, also one whose key already has
+//! the target tag: the target store has none of them. The old-to-new map
+//! ([`KeyMap`], on disk in the map directory) maps (node kind, old key) to the
+//! new key, so a value that many inodes or roots share is done once. A miss
+//! only costs a write with the same result (the target store drops a
+//! duplicate). A copy that a crash stopped is made again from the start by the
+//! same call: the objects that are in the target store already are hits.
 //!
 //! RAM does not grow with the object count: per value one read window, one
 //! reader and one writer (one path of nested values at a time: root record,
@@ -123,9 +128,7 @@ pub struct Stats {
     pub values_read: u64,
     pub bytes_read: u64,
     /// Values written again under the target hash.
-    pub values_rewritten: u64,
-    /// Values kept as they are (every object already has the target tag).
-    pub values_kept: u64,
+    pub values_written: u64,
     /// Values found in the old-to-new map (done before in this run).
     pub map_hits: u64,
     /// New objects in the store, and their stored bytes.
@@ -163,7 +166,10 @@ pub enum RehashError {
 const REF_ROW: usize = KEY_BYTES + 16;
 
 struct Walker<'c, 'a> {
-    cs: &'c ChunkStore,
+    /// The store that is read.
+    src: &'c ChunkStore,
+    /// The store that is written (in a dry run it is not used).
+    dst: &'c ChunkStore,
     target: &'static dyn ObjectHasher,
     /// The directory of the map file (and in a real run of the sort files).
     map_dir: PathBuf,
@@ -191,18 +197,6 @@ impl Walker<'_, '_> {
         }
     }
 
-    /// Do `old` and every object of its tree have the target tag? Reads
-    /// the nodes of the tree (verified), no chunk.
-    fn all_target(&self, old: ObjectKey) -> chunk_store::Result<bool> {
-        let tag = self.target.tag();
-        if old.tag() != tag {
-            return Ok(false);
-        }
-        let mut all = true;
-        for_each_file_object(self.cs, to_id(&old), |id| all &= id.tag() == tag)?;
-        Ok(all)
-    }
-
     fn hit(&mut self, kind: Kind, old: &ObjectKey) -> Result<Option<ObjectKey>, RehashError> {
         let got = self.map.get(kind, old)?;
         if got.is_some() {
@@ -217,14 +211,14 @@ impl Walker<'_, '_> {
     fn done(&mut self, kind: Kind, what: &'static str, old: ObjectKey, len: u64, w: Option<FileWriter>) -> Result<ObjectKey, RehashError> {
         let new = match w {
             Some(w) => {
-                let new = to_key(w.finish(self.cs).map_err(RehashError::Write)?);
-                self.stats.values_rewritten += 1;
+                let new = to_key(w.finish(self.dst).map_err(RehashError::Write)?);
+                self.stats.values_written += 1;
                 new
             }
             None => {
                 let tag = self.target.tag();
                 let mut other = 0u64;
-                for_each_file_object(self.cs, to_id(&old), |id| other += u64::from(id.tag() != tag))
+                for_each_file_object(self.src, to_id(&old), |id| other += u64::from(id.tag() != tag))
                     .map_err(|source| RehashError::Read { what, key: old, source })?;
                 if other > 0 {
                     self.stats.other_tag_objects += other;
@@ -241,7 +235,7 @@ impl Walker<'_, '_> {
     fn mapped(&mut self, kind: Kind, old: ObjectKey, new: ObjectKey) -> Result<ObjectKey, RehashError> {
         self.map.insert(kind, &old, &new)?;
         if let Some(n) = self.stop_after
-            && self.stats.values_rewritten == n
+            && self.stats.values_written == n
             && !self.dry()
         {
             return Err(RehashError::Stopped(n));
@@ -258,7 +252,7 @@ impl Walker<'_, '_> {
         if let Some(new) = self.hit(kind, &old)? {
             return Ok(new);
         }
-        let cs = self.cs;
+        let (src, dst) = (self.src, self.dst);
         let what = "manifest tree";
         let err = |e: prolly::Error| match e {
             prolly::Error::Store(source) => RehashError::Read { what, key: old, source },
@@ -268,9 +262,9 @@ impl Walker<'_, '_> {
             prolly::Error::Store(e) => RehashError::Write(e),
             e => RehashError::Corrupt(format!("{what} {}: {e}", old.to_hex())),
         };
-        let ctx = prolly::Ctx::uncached(cs);
+        let ctx = prolly::Ctx::uncached(src);
         let cfg = prolly::Config::DEFAULT.with_salt(self.tree_salt);
-        let mut b = (!self.dry()).then(|| prolly::Builder::new(cs, cfg));
+        let mut b = (!self.dry()).then(|| prolly::Builder::new(dst, cfg));
         for e in prolly::iter_in(&ctx, &to_id(&old)).map_err(err)? {
             let (k, v) = e.map_err(err)?;
             if k.len() != 8 || v.len() != KEY_BYTES {
@@ -287,7 +281,7 @@ impl Walker<'_, '_> {
         let new = match b {
             Some(b) => {
                 let (root, _) = b.finish().map_err(werr)?;
-                self.stats.values_rewritten += 1;
+                self.stats.values_written += 1;
                 to_key(root)
             }
             None => {
@@ -318,7 +312,7 @@ impl Walker<'_, '_> {
         if let Some(new) = self.hit(kind, &old)? {
             return Ok(new);
         }
-        let cs = self.cs;
+        let (src, dst) = (self.src, self.dst);
         let what = "xattr tree";
         let err = |e: prolly::Error| match e {
             prolly::Error::Store(source) => RehashError::Read { what, key: old, source },
@@ -328,9 +322,9 @@ impl Walker<'_, '_> {
             prolly::Error::Store(e) => RehashError::Write(e),
             e => RehashError::Corrupt(format!("{what} {}: {e}", old.to_hex())),
         };
-        let ctx = prolly::Ctx::uncached(cs);
+        let ctx = prolly::Ctx::uncached(src);
         let cfg = prolly::Config::DEFAULT.with_salt(self.tree_salt);
-        let mut b = (!self.dry()).then(|| prolly::Builder::new(cs, cfg));
+        let mut b = (!self.dry()).then(|| prolly::Builder::new(dst, cfg));
         for e in prolly::iter_in(&ctx, &to_id(&old)).map_err(err)? {
             let (k, v) = e.map_err(err)?;
             let corrupt = |m: String| RehashError::Corrupt(format!("{what} {}: {m}", old.to_hex()));
@@ -349,7 +343,7 @@ impl Walker<'_, '_> {
         let new = match b {
             Some(b) => {
                 let (root, _) = b.finish().map_err(werr)?;
-                self.stats.values_rewritten += 1;
+                self.stats.values_written += 1;
                 to_key(root)
             }
             None => {
@@ -377,7 +371,7 @@ impl Walker<'_, '_> {
         if let Some(new) = self.hit(kind, &old)? {
             return Ok(new);
         }
-        let cs = self.cs;
+        let (src, dst) = (self.src, self.dst);
         let err = |e: prolly::Error| match e {
             prolly::Error::Store(source) => RehashError::Read { what, key: old, source },
             e => RehashError::Corrupt(format!("{what} {}: {e}", old.to_hex())),
@@ -386,9 +380,9 @@ impl Walker<'_, '_> {
             prolly::Error::Store(e) => RehashError::Write(e),
             e => RehashError::Corrupt(format!("{what} {}: {e}", old.to_hex())),
         };
-        let ctx = prolly::Ctx::uncached(cs);
+        let ctx = prolly::Ctx::uncached(src);
         let cfg = prolly::Config::DEFAULT.with_salt(self.tree_salt);
-        let mut b = (!self.dry()).then(|| prolly::Builder::new(cs, cfg));
+        let mut b = (!self.dry()).then(|| prolly::Builder::new(dst, cfg));
         for e in prolly::iter_in(&ctx, &to_id(&old)).map_err(err)? {
             let (k, v) = e.map_err(err)?;
             if !ok(&k, &v) {
@@ -404,7 +398,7 @@ impl Walker<'_, '_> {
         let new = match b {
             Some(b) => {
                 let (root, _) = b.finish().map_err(werr)?;
-                self.stats.values_rewritten += 1;
+                self.stats.values_written += 1;
                 to_key(root)
             }
             None => {
@@ -428,25 +422,19 @@ impl Walker<'_, '_> {
         if let Some(new) = self.hit(Kind::Value, &old)? {
             return Ok(new);
         }
-        let cs = self.cs;
+        let (src, dst) = (self.src, self.dst);
         let err = |source| RehashError::Read { what, key: old, source };
-        if self.all_target(old).map_err(err)? {
-            self.stats.values_kept += 1;
-            self.map.insert(Kind::Value, &old, &old)?;
-            self.tick(false);
-            return Ok(old);
-        }
-        let mut r = FileReader::open(cs, to_id(&old)).map_err(err)?;
+        let mut r = FileReader::open(src, to_id(&old)).map_err(err)?;
         let len = r.len();
         let mut w = (!self.dry()).then(FileWriter::new);
         let mut off = 0u64;
         while off < len {
-            let b = r.read(cs, off, WINDOW).map_err(err)?;
+            let b = r.read(src, off, WINDOW).map_err(err)?;
             if b.is_empty() {
                 return Err(RehashError::Corrupt(format!("{what} {}: short read at {off}", old.to_hex())));
             }
             if let Some(w) = w.as_mut() {
-                w.write(cs, &b).map_err(RehashError::Write)?;
+                w.write(dst, &b).map_err(RehashError::Write)?;
             }
             off += b.len() as u64;
         }
@@ -462,11 +450,11 @@ impl Walker<'_, '_> {
         if let Some(new) = self.hit(kind, &old)? {
             return Ok(new);
         }
-        let cs = self.cs;
+        let (src, dst) = (self.src, self.dst);
         let what = "manifest list";
         let corrupt = |m: String| RehashError::Corrupt(format!("{what} {}: {m}", old.to_hex()));
         let err = |source| RehashError::Read { what, key: old, source };
-        let mut r = FileReader::open(cs, to_id(&old)).map_err(err)?;
+        let mut r = FileReader::open(src, to_id(&old)).map_err(err)?;
         let len = r.len();
         let rec = KEY_BYTES;
         let mut w = (!self.dry()).then(FileWriter::new);
@@ -480,7 +468,7 @@ impl Walker<'_, '_> {
         let mut out = Vec::new();
         while done < count {
             let n = per.min(count - done);
-            let buf = r.read(cs, off, n as usize * rec).map_err(err)?;
+            let buf = r.read(src, off, n as usize * rec).map_err(err)?;
             if buf.len() != n as usize * rec {
                 return Err(corrupt(format!("short read at {off}")));
             }
@@ -490,7 +478,7 @@ impl Walker<'_, '_> {
                 out.extend_from_slice(&new.0);
             }
             if let Some(w) = w.as_mut() {
-                w.write(cs, &out).map_err(RehashError::Write)?;
+                w.write(dst, &out).map_err(RehashError::Write)?;
             }
             off += buf.len() as u64;
             done += n;
@@ -511,7 +499,7 @@ impl Walker<'_, '_> {
         if let Some(new) = self.hit(kind, &old)? {
             return Ok(new);
         }
-        let cs = self.cs;
+        let (src, dst) = (self.src, self.dst);
         let what = "refcount tree";
         let err = |e: prolly::Error| match e {
             prolly::Error::Store(source) => RehashError::Read { what, key: old, source },
@@ -521,7 +509,7 @@ impl Walker<'_, '_> {
             prolly::Error::Store(e) => RehashError::Write(e),
             e => RehashError::Corrupt(format!("{what} {}: {e}", old.to_hex())),
         };
-        let ctx = prolly::Ctx::uncached(cs);
+        let ctx = prolly::Ctx::uncached(src);
         let mut sorter = if self.dry() {
             None
         } else {
@@ -570,7 +558,7 @@ impl Walker<'_, '_> {
         };
         // One pass: the rows of one new key are next to each other.
         let sorted = sorter.finish()?;
-        let mut b = prolly::Builder::new(cs, prolly::Config::DEFAULT.with_salt(self.tree_salt));
+        let mut b = prolly::Builder::new(dst, prolly::Config::DEFAULT.with_salt(self.tree_salt));
         let mut cur: Option<([u8; KEY_BYTES], u64)> = None;
         let mut rd = sorted.reader()?;
         loop {
@@ -592,7 +580,7 @@ impl Walker<'_, '_> {
             }
         }
         let (root, _) = b.finish().map_err(werr)?;
-        self.stats.values_rewritten += 1;
+        self.stats.values_written += 1;
         self.mapped(kind, old, to_key(root))
     }
 
@@ -602,13 +590,13 @@ impl Walker<'_, '_> {
         if let Some(new) = self.hit(Kind::Root, &old)? {
             return Ok(new);
         }
-        let cs = self.cs;
+        let (src, dst) = (self.src, self.dst);
         let err = |source| RehashError::Read { what: "root record", key: old, source };
-        let mut r = FileReader::open(cs, to_id(&old)).map_err(err)?;
+        let mut r = FileReader::open(src, to_id(&old)).map_err(err)?;
         if r.len() != root_rec::SIZE as u64 {
             return Err(RehashError::Corrupt(format!("root record {}: {} bytes, not {}", old.to_hex(), r.len(), root_rec::SIZE)));
         }
-        let mut rec = r.read(cs, 0, root_rec::SIZE).map_err(err)?;
+        let mut rec = r.read(src, 0, root_rec::SIZE).map_err(err)?;
         if rec.len() != root_rec::SIZE {
             return Err(RehashError::Corrupt(format!("root record {}: short read", old.to_hex())));
         }
@@ -651,31 +639,35 @@ impl Walker<'_, '_> {
             None
         } else {
             let mut w = FileWriter::new();
-            w.write(cs, &rec).map_err(RehashError::Write)?;
+            w.write(dst, &rec).map_err(RehashError::Write)?;
             Some(w)
         };
         self.done(Kind::Root, "root record", old, root_rec::SIZE as u64, w)
     }
 }
 
-/// Write every value of each root of `roots` under `opts.target`, and
-/// return the new roots, in the same order, with the counts. In
-/// [`Mode::Rewrite`], `cs` must be open with the target hasher and the
-/// store profile; the caller syncs `cs` before it uses the new roots.
-pub fn rehash_roots(cs: &ChunkStore, roots: &RootSet, opts: RehashOptions<'_>) -> Result<(RootSet, Stats), RehashError> {
+/// Copy every value of each root of `roots` from `src` into `dst` under
+/// `opts.target`, and return the new roots, in the same order, with the
+/// counts. Every value is written to `dst`, also one whose key already has the
+/// target tag: `dst` has none of them. In [`Mode::Rewrite`], `dst` must be
+/// open with the target hasher and the profile of the new store; the caller
+/// syncs `dst` before it uses the new roots. `src` is only read. In
+/// [`Mode::DryRun`] nothing is written and `dst` is not used (pass `src`).
+pub fn rehash_roots(src: &ChunkStore, dst: &ChunkStore, roots: &RootSet, opts: RehashOptions<'_>) -> Result<(RootSet, Stats), RehashError> {
     let (map_dir, dry) = match opts.mode {
         Mode::Rewrite { map_dir } => {
-            if cs.hasher().tag() != opts.target.tag() {
-                return Err(RehashError::WrongHasher { store: cs.hasher().name(), target: opts.target.name() });
+            if dst.hasher().tag() != opts.target.tag() {
+                return Err(RehashError::WrongHasher { store: dst.hasher().name(), target: opts.target.name() });
             }
             (map_dir, false)
         }
         Mode::DryRun { map_dir } => (map_dir, true),
     };
     let map = KeyMap::on_disk(&map_dir)?;
-    let before = cs.stats();
+    let before = dst.stats();
     let mut w = Walker {
-        cs,
+        src,
+        dst,
         target: opts.target,
         map_dir,
         dry,
@@ -694,7 +686,7 @@ pub fn rehash_roots(cs: &ChunkStore, roots: &RootSet, opts: RehashOptions<'_>) -
         w.stats.roots_done += 1;
         w.tick(true);
     }
-    let after = cs.stats();
+    let after = dst.stats();
     w.stats.objects_written = after.objects.saturating_sub(before.objects);
     w.stats.stored_bytes_written = after.stored_bytes.saturating_sub(before.stored_bytes);
     w.tick(true);
@@ -712,7 +704,7 @@ mod tests {
     use chunk_store::hash::TestKeyedBlake3;
     use chunk_store::mem::MemIo;
     use chunk_store::pack_io::{Kind as PackKind, PackIo};
-    use chunk_store::{Blake3_256, Options};
+    use chunk_store::{Blake3_256, ChunkProfile, Options};
     use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 
     use crate::store::{content_keys, referenced_roots, tree_nodes, DictMetadataStore};
@@ -851,8 +843,34 @@ mod tests {
         }
     }
 
+    /// The copy of a store: its own `MemIo`, the store open on it, the new
+    /// roots and the counts.
+    struct Copy {
+        mem: MemIo,
+        cs: Arc<ChunkStore>,
+        roots: RootSet,
+        stats: Stats,
+    }
+
+    /// Copy `roots` of the store in `src` (read only) into a new store that
+    /// writes with `target`.
+    fn copy_of(src: &MemIo, roots: RootSet, target: &'static dyn ObjectHasher) -> Copy {
+        let s = open_read_only(src, BLAKE3);
+        let mem = MemIo::new();
+        let cs = open(&mem, target);
+        let dir = tempfile::tempdir().unwrap();
+        let (roots, stats) = rehash_roots(&s, &cs, &roots, rewrite(target, dir.path())).unwrap();
+        Copy { mem, cs, roots, stats }
+    }
+
+    /// A store of `mem` with the writes of `hasher` and `profile`.
+    fn open_profile(mem: &MemIo, hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> Arc<ChunkStore> {
+        let opts = Options { hasher, profile, ..Options::default() };
+        Arc::new(ChunkStore::open_with(Arc::new(mem.clone()), opts).unwrap())
+    }
+
     #[test]
-    fn a_root_rehashes_to_the_same_tree() {
+    fn a_root_copies_to_the_same_tree() {
         let mem = MemIo::new();
         let root = build(&mem);
         let (old, lb, ic) = {
@@ -860,29 +878,30 @@ mod tests {
             let m = load(&cs, &root);
             (tree(&m, &cs), m.logical_bytes(), m.inode_count())
         };
-        let cs = open(&mem, KEYED);
-        let dir = tempfile::tempdir().unwrap();
-        let (new, stats) = rehash_roots(&cs, &one(root), rewrite(KEYED, dir.path())).unwrap();
-        assert_ne!(new.roots[0], root);
-        assert_eq!(stats.roots_done, 1);
-        let m = load(&cs, &new.roots[0]);
-        assert_eq!(tree(&m, &cs), old);
+        let before = open_read_only(&mem, BLAKE3).stats();
+        let c = copy_of(&mem, one(root), KEYED);
+        assert_eq!(open_read_only(&mem, BLAKE3).stats(), before, "the source does not change");
+        assert_ne!(c.roots.roots[0], root);
+        assert_eq!(c.stats.roots_done, 1);
+        let cs = &c.cs;
+        let m = load(cs, &c.roots.roots[0]);
+        assert_eq!(tree(&m, cs), old);
         assert_eq!((m.logical_bytes(), m.inode_count()), (lb, ic));
-        assert_one_tag(&cs, &new.roots[0], KEYED.tag());
-        let mut nr = NodeReader(Arc::clone(&cs));
-        for k in content_keys(&mut nr, &new.roots[0]).unwrap() {
-            let bytes = get_value(&cs, &k).unwrap();
-            assert_eq!(put_value(&cs, &bytes).unwrap(), k, "the key of a fresh write");
+        assert_one_tag(cs, &c.roots.roots[0], KEYED.tag());
+        let mut nr = NodeReader(Arc::clone(cs));
+        for k in content_keys(&mut nr, &c.roots.roots[0]).unwrap() {
+            let bytes = get_value(cs, &k).unwrap();
+            assert_eq!(put_value(cs, &bytes).unwrap(), k, "the key of a fresh write");
         }
         // Canonical form: a commit of the loaded root writes every map again
         // and gives the same root, with no new tree object. The only new
         // node is the commit object of the first commit of this store (as
         // many objects as a probe node of the same size).
         let probe_from = cs.stats().objects;
-        put_value(&cs, &[0xA5; 81]).unwrap();
+        put_value(cs, &[0xA5; 81]).unwrap();
         let one_node = cs.stats().objects - probe_from;
         let objects = cs.stats().objects;
-        assert_eq!(load(&cs, &new.roots[0]).commit().unwrap(), new.roots[0]);
+        assert_eq!(load(cs, &c.roots.roots[0]).commit().unwrap(), c.roots.roots[0]);
         assert_eq!(cs.stats().objects, objects + one_node);
     }
 
@@ -890,7 +909,7 @@ mod tests {
     /// spilled value is rebuilt under the target tag: every object has it
     /// (the spilled value's chunks too), and the xattrs read the same.
     #[test]
-    fn an_xattr_tree_rehashes_with_its_spilled_values() {
+    fn an_xattr_tree_copies_with_its_spilled_values() {
         let mem = MemIo::new();
         let big = noise(9, 100 << 10);
         let (root, old) = {
@@ -905,13 +924,11 @@ mod tests {
             let m = load(&cs, &root);
             (root, tree(&m, &cs))
         };
-        let cs = open(&mem, KEYED);
-        let dir = tempfile::tempdir().unwrap();
-        let (new, _) = rehash_roots(&cs, &one(root), rewrite(KEYED, dir.path())).unwrap();
-        assert_ne!(new.roots[0], root);
-        assert_one_tag(&cs, &new.roots[0], KEYED.tag());
-        let m = load(&cs, &new.roots[0]);
-        assert_eq!(tree(&m, &cs), old);
+        let c = copy_of(&mem, one(root), KEYED);
+        assert_ne!(c.roots.roots[0], root);
+        assert_one_tag(&c.cs, &c.roots.roots[0], KEYED.tag());
+        let m = load(&c.cs, &c.roots.roots[0]);
+        assert_eq!(tree(&m, &c.cs), old);
         let with_big = old.values().filter(|n| n.1.iter().any(|(k, v)| k == "user.big" && *v == big)).count();
         assert_eq!(with_big, 1, "the spilled value is in the tree");
     }
@@ -921,7 +938,7 @@ mod tests {
     /// the new manifest keys), and a store loaded from the new root reads
     /// every manifest.
     #[test]
-    fn a_manifest_tree_rehashes_under_the_target_tag() {
+    fn a_manifest_tree_copies_under_the_target_tag() {
         let mem = MemIo::new();
         let (files, root) = {
             let cs = open(&mem, BLAKE3);
@@ -929,22 +946,21 @@ mod tests {
             let files: Vec<u64> = (0..1_500).map(|i| add_file(&m, &cs, m.root_ino(), &format!("f{i}"), format!("{i}").as_bytes()).0).collect();
             (files, m.commit().unwrap())
         };
-        let cs = open(&mem, KEYED);
-        let height = |root: &ObjectKey| {
-            let rec = get_value(&cs, root).unwrap();
+        let height = |cs: &ChunkStore, root: &ObjectKey| {
+            let rec = get_value(cs, root).unwrap();
             let tree = to_id(&ObjectKey::read(&rec, root_rec::MANIFEST_DATA));
-            prolly::height(&prolly::Ctx::uncached(&cs), &tree).unwrap()
+            prolly::height(&prolly::Ctx::uncached(cs), &tree).unwrap()
         };
-        assert!(height(&root) >= 2, "a tree of more than one level");
-        let dir = tempfile::tempdir().unwrap();
-        let (new, _) = rehash_roots(&cs, &one(root), rewrite(KEYED, dir.path())).unwrap();
-        assert_eq!(height(&new.roots[0]), height(&root));
-        assert_one_tag(&cs, &new.roots[0], KEYED.tag());
-        let m = load(&cs, &new.roots[0]);
+        let old_height = height(&open(&mem, BLAKE3), &root);
+        assert!(old_height >= 2, "a tree of more than one level");
+        let c = copy_of(&mem, one(root), KEYED);
+        assert_eq!(height(&c.cs, &c.roots.roots[0]), old_height);
+        assert_one_tag(&c.cs, &c.roots.roots[0], KEYED.tag());
+        let m = load(&c.cs, &c.roots.roots[0]);
         for (i, f) in files.iter().enumerate() {
             let keys = m.get_manifest(*f).unwrap();
             assert_eq!(keys[0].tag(), KEYED.tag());
-            assert_eq!(get_value(&cs, &keys[0]).unwrap(), format!("{i}").into_bytes());
+            assert_eq!(get_value(&c.cs, &keys[0]).unwrap(), format!("{i}").into_bytes());
         }
     }
 
@@ -964,10 +980,8 @@ mod tests {
             (b, m.commit().unwrap(), k2)
         };
         assert_eq!(k2.tag(), KEYED.tag());
-        let cs = open(&mem, BLAKE3);
-        let dir = tempfile::tempdir().unwrap();
-        let (new, _) = rehash_roots(&cs, &one(root2), rewrite(BLAKE3, dir.path())).unwrap();
-        let m = load(&cs, &new.roots[0]);
+        let c = copy_of(&mem, one(root2), BLAKE3);
+        let m = load(&c.cs, &c.roots.roots[0]);
         let ka = m.get_manifest(a).unwrap()[0];
         assert_eq!(m.get_manifest(b).unwrap()[0], ka);
         assert_eq!(ka.tag(), BLAKE3.tag());
@@ -986,11 +1000,9 @@ mod tests {
             m.increment_refcount(&stale);
             m.commit().unwrap()
         };
-        let cs = open(&mem, KEYED);
-        let dir = tempfile::tempdir().unwrap();
-        let (new, stats) = rehash_roots(&cs, &one(root), rewrite(KEYED, dir.path())).unwrap();
-        assert_eq!(stats.stale_refcounts, 1);
-        let m = load(&cs, &new.roots[0]);
+        let c = copy_of(&mem, one(root), KEYED);
+        assert_eq!(c.stats.stale_refcounts, 1);
+        let m = load(&c.cs, &c.roots.roots[0]);
         assert_eq!(m.get_refcount(&stale), 0);
         let k = m.get_manifest(m.lookup(m.root_ino(), "f").unwrap()).unwrap()[0];
         assert_eq!(m.get_refcount(&k), 1);
@@ -1005,29 +1017,31 @@ mod tests {
         (r1, m.commit().unwrap())
     }
 
-    /// A run on a new store from `build_two`.
+    /// A copy on a new store from `build_two`.
     fn run_two(pick: impl Fn(ObjectKey, ObjectKey) -> RootSet) -> (RootSet, Stats) {
         let mem = MemIo::new();
         let (r1, r2) = build_two(&mem);
-        let cs = open(&mem, KEYED);
-        let dir = tempfile::tempdir().unwrap();
-        rehash_roots(&cs, &pick(r1, r2), rewrite(KEYED, dir.path())).unwrap()
+        let c = copy_of(&mem, pick(r1, r2), KEYED);
+        (c.roots, c.stats)
     }
 
     #[test]
-    fn shared_values_are_rewritten_once() {
+    fn shared_values_are_copied_once() {
         let (new, both) = run_two(|r1, r2| RootSet { roots: vec![r2, r1] });
         let (_, s1) = run_two(|r1, _| one(r1));
         let (_, s2) = run_two(|_, r2| one(r2));
         assert!(both.map_hits > 0);
-        assert!(both.values_rewritten < s1.values_rewritten + s2.values_rewritten, "{both:?} {s1:?} {s2:?}");
+        assert!(both.values_written < s1.values_written + s2.values_written, "{both:?} {s1:?} {s2:?}");
         assert_eq!(new.roots.len(), 2);
         assert_ne!(new.roots[0], new.roots[1], "the order of the roots is kept");
         assert_eq!(both.roots_total, 2);
     }
 
+    /// A copy writes every value, also one that already has the target tag:
+    /// the new store has none of them (an in-place rewrite kept such a value
+    /// as it was).
     #[test]
-    fn a_target_tag_value_is_kept() {
+    fn a_value_with_the_target_tag_is_written_to_the_copy() {
         let mem = MemIo::new();
         let (old_file, root1) = {
             let cs = open(&mem, BLAKE3);
@@ -1041,14 +1055,12 @@ mod tests {
             let (ino, k) = add_file(&m, &cs, m.root_ino(), "new", &noise(6, 40_000));
             (ino, k, m.commit().unwrap())
         };
-        let cs = open(&mem, KEYED);
-        let dir = tempfile::tempdir().unwrap();
-        let (new, stats) = rehash_roots(&cs, &one(root2), rewrite(KEYED, dir.path())).unwrap();
-        assert!(stats.values_kept >= 1, "{stats:?}");
-        let m = load(&cs, &new.roots[0]);
-        assert_eq!(m.get_manifest(new_file).unwrap(), vec![k_new], "kept as is");
+        let c = copy_of(&mem, one(root2), KEYED);
+        let m = load(&c.cs, &c.roots.roots[0]);
+        assert_eq!(m.get_manifest(new_file).unwrap(), vec![k_new], "the key of a fresh write is the same");
+        assert_eq!(get_value(&c.cs, &k_new).unwrap(), noise(6, 40_000), "the bytes are in the new store");
         assert_eq!(m.get_manifest(old_file).unwrap()[0].tag(), KEYED.tag());
-        assert_one_tag(&cs, &new.roots[0], KEYED.tag());
+        assert_one_tag(&c.cs, &c.roots.roots[0], KEYED.tag());
     }
 
     #[test]
@@ -1068,14 +1080,12 @@ mod tests {
             assert!(referenced_roots(&mut nr, &root).unwrap().contains(&kx), "X's content key is a node key");
             (x, y, ky, root)
         };
-        let cs = open(&mem, KEYED);
-        let dir = tempfile::tempdir().unwrap();
-        let (new, _) = rehash_roots(&cs, &one(root), rewrite(KEYED, dir.path())).unwrap();
-        let m = load(&cs, &new.roots[0]);
-        let read = |ino| get_value(&cs, &m.get_manifest(ino).unwrap()[0]).unwrap();
+        let c = copy_of(&mem, one(root), KEYED);
+        let m = load(&c.cs, &c.roots.roots[0]);
+        let read = |ino| get_value(&c.cs, &m.get_manifest(ino).unwrap()[0]).unwrap();
         assert_eq!(read(x), ky.0.to_vec(), "X keeps its old bytes");
         assert_eq!(read(y), y_bytes);
-        assert_one_tag(&cs, &new.roots[0], KEYED.tag());
+        assert_one_tag(&c.cs, &c.roots.roots[0], KEYED.tag());
     }
 
     fn dry<'a>(target: &'static dyn ObjectHasher, dir: &Path) -> RehashOptions<'a> {
@@ -1101,37 +1111,34 @@ mod tests {
         let cs = open_read_only(&mem, BLAKE3);
         let before = cs.stats();
         let tmp = tempfile::tempdir().unwrap();
-        let (same, stats) = rehash_roots(&cs, &one(root), dry(KEYED, tmp.path())).unwrap();
+        let (same, stats) = rehash_roots(&cs, &cs, &one(root), dry(KEYED, tmp.path())).unwrap();
         assert_eq!(same, one(root));
         assert!(stats.values_read > 0 && stats.other_tag_objects > 0 && stats.other_tag_bytes > 0, "{stats:?}");
-        assert_eq!((stats.objects_written, stats.values_rewritten), (0, 0));
+        assert_eq!((stats.objects_written, stats.values_written), (0, 0));
         assert_eq!(cs.stats(), before);
         drop(cs);
 
-        // Every object already has the target tag: nothing to do.
-        let new = {
-            let cs = open(&mem, KEYED);
-            let dir = tempfile::tempdir().unwrap();
-            let (new, _) = rehash_roots(&cs, &one(root), rewrite(KEYED, dir.path())).unwrap();
-            cs.sync().unwrap();
-            new
-        };
-        let cs = open_read_only(&mem, KEYED);
-        let (_, stats) = rehash_roots(&cs, &new, dry(KEYED, tmp.path())).unwrap();
+        // Every object of the source already has the target tag: none of
+        // another tag is counted.
+        let c = copy_of(&mem, one(root), KEYED);
+        c.cs.sync().unwrap();
+        let cs = open_read_only(&c.mem, KEYED);
+        let (_, stats) = rehash_roots(&cs, &cs, &c.roots, dry(KEYED, tmp.path())).unwrap();
         assert_eq!(stats.other_tag_objects, 0, "{stats:?}");
-        assert!(stats.values_kept > 0, "{stats:?}");
+        assert!(stats.values_read > 0, "{stats:?}");
     }
 
     #[test]
     fn progress_is_called_with_running_stats() {
         let mem = MemIo::new();
         let (r1, r2) = build_two(&mem);
-        let cs = open(&mem, KEYED);
+        let src = open_read_only(&mem, BLAKE3);
+        let dst = open(&MemIo::new(), KEYED);
         let dir = tempfile::tempdir().unwrap();
         let mut seen: Vec<Stats> = Vec::new();
         let mut f = |s: &Stats| seen.push(*s);
         let opts = RehashOptions { progress_every: Duration::ZERO, progress: Some(&mut f), ..rewrite(KEYED, dir.path()) };
-        rehash_roots(&cs, &RootSet { roots: vec![r2, r1] }, opts).unwrap();
+        rehash_roots(&src, &dst, &RootSet { roots: vec![r2, r1] }, opts).unwrap();
         for r in 0..=2 {
             assert!(seen.iter().any(|s| s.roots_done == r), "a call with {r} roots done");
         }
@@ -1141,8 +1148,7 @@ mod tests {
                 (a.roots_done, b.roots_done),
                 (a.values_read, b.values_read),
                 (a.bytes_read, b.bytes_read),
-                (a.values_rewritten, b.values_rewritten),
-                (a.values_kept, b.values_kept),
+                (a.values_written, b.values_written),
                 (a.map_hits, b.map_hits),
                 (a.objects_written, b.objects_written),
             ];
@@ -1157,10 +1163,11 @@ mod tests {
     fn stop_after_values_stops_the_run() {
         let mem = MemIo::new();
         let root = build(&mem);
-        let cs = open(&mem, KEYED);
+        let src = open_read_only(&mem, BLAKE3);
+        let dst = open(&MemIo::new(), KEYED);
         let dir = tempfile::tempdir().unwrap();
         let opts = RehashOptions { stop_after_values: Some(2), ..rewrite(KEYED, dir.path()) };
-        let r = rehash_roots(&cs, &one(root), opts);
+        let r = rehash_roots(&src, &dst, &one(root), opts);
         assert!(matches!(r, Err(RehashError::Stopped(2))), "{r:?}");
     }
 
@@ -1168,7 +1175,8 @@ mod tests {
     fn a_damaged_object_stops_the_run() {
         let mem = MemIo::new();
         let root = build(&mem);
-        let cs = open(&mem, KEYED);
+        let src = open_read_only(&mem, BLAKE3);
+        let dst = open(&MemIo::new(), KEYED);
         // Random bytes are stored as they are: find a piece of the random
         // file in the packs and change one byte of it.
         let piece = noise(1, 300 << 10)[100_000..100_064].to_vec();
@@ -1183,7 +1191,7 @@ mod tests {
             .expect("the random bytes in a pack");
         mem.flip(num, PackKind::Pack, at + 32);
         let dir = tempfile::tempdir().unwrap();
-        let err = rehash_roots(&cs, &one(root), rewrite(KEYED, dir.path())).unwrap_err();
+        let err = rehash_roots(&src, &dst, &one(root), rewrite(KEYED, dir.path())).unwrap_err();
         assert!(matches!(err, RehashError::Read { source: chunk_store::Error::Corrupt(_), .. }), "{err:?}");
         assert!(err.to_string().contains("file content"), "{err}");
     }
@@ -1199,11 +1207,35 @@ mod tests {
             m.set_manifest(ino, &[ObjectKey::new(0x77, [1; 32])]).unwrap();
             m.commit().unwrap()
         };
-        let cs = open(&mem, KEYED);
+        let src = open_read_only(&mem, BLAKE3);
+        let dst = open(&MemIo::new(), KEYED);
         let dir = tempfile::tempdir().unwrap();
-        let err = rehash_roots(&cs, &one(root), rewrite(KEYED, dir.path())).unwrap_err();
+        let err = rehash_roots(&src, &dst, &one(root), rewrite(KEYED, dir.path())).unwrap_err();
         assert!(matches!(err, RehashError::Read { source: chunk_store::Error::UnknownHash(_), .. }), "{err:?}");
         assert!(err.to_string().contains("file content"), "{err}");
+    }
+
+    /// A read error in the source stops the copy with a read error. The new
+    /// store is not made whole; a copy that starts again on the same source,
+    /// once the error is gone, gives the roots of a clean copy.
+    #[test]
+    fn a_read_error_in_the_source_stops_the_copy() {
+        let mem = MemIo::new();
+        let root = build(&mem);
+        let clean = copy_of(&mem, one(root), KEYED).roots;
+        let src = open_read_only(&mem, BLAKE3);
+        let dmem = MemIo::new();
+        let dst = open(&dmem, KEYED);
+        let dir = tempfile::tempdir().unwrap();
+        mem.set_fail_reads(true);
+        let err = rehash_roots(&src, &dst, &one(root), rewrite(KEYED, dir.path())).unwrap_err();
+        assert!(matches!(err, RehashError::Read { .. }), "{err:?}");
+        mem.set_fail_reads(false);
+        drop(dst);
+        dmem.crash();
+        let dst = open(&dmem, KEYED);
+        let (again, _) = rehash_roots(&src, &dst, &one(root), rewrite(KEYED, dir.path())).unwrap();
+        assert_eq!(again, clean);
     }
 
     #[test]
@@ -1214,15 +1246,113 @@ mod tests {
             let cs = open(&mem, BLAKE3);
             tree(&load(&cs, &root), &cs)
         };
-        let new = {
-            let cs = open(&mem, KEYED);
-            let dir = tempfile::tempdir().unwrap();
-            let (new, _) = rehash_roots(&cs, &one(root), rewrite(KEYED, dir.path())).unwrap();
-            cs.sync().unwrap();
-            new
+        let c = copy_of(&mem, one(root), KEYED);
+        c.cs.sync().unwrap();
+        c.mem.crash();
+        let cs = open(&c.mem, KEYED);
+        assert_eq!(tree(&load(&cs, &c.roots.roots[0]), &cs), old);
+    }
+
+    /// A copy that stops after `n` values, with a sync or not, and a power
+    /// loss on the new store: a copy that starts again on the new store ends
+    /// with the roots of a clean copy and the same tree. The source is
+    /// never written (its object count does not change).
+    #[test]
+    fn a_crash_during_the_copy_is_finished_by_a_rerun() {
+        let mem = MemIo::new();
+        let root = build(&mem);
+        let old = {
+            let cs = open(&mem, BLAKE3);
+            tree(&load(&cs, &root), &cs)
         };
-        mem.crash();
-        let cs = open(&mem, KEYED);
-        assert_eq!(tree(&load(&cs, &new.roots[0]), &cs), old);
+        let clean = copy_of(&mem, one(root), KEYED);
+        let total = clean.stats.values_written;
+        assert!(total > 12, "{total}");
+        let src = open_read_only(&mem, BLAKE3);
+        let src_before = src.stats();
+        for stop in (1..total).step_by(((total / 10).max(1)) as usize) {
+            for synced in [false, true] {
+                let dmem = MemIo::new();
+                {
+                    let dst = open(&dmem, KEYED);
+                    let dir = tempfile::tempdir().unwrap();
+                    let opts = RehashOptions { stop_after_values: Some(stop), ..rewrite(KEYED, dir.path()) };
+                    let r = rehash_roots(&src, &dst, &one(root), opts);
+                    assert!(matches!(r, Err(RehashError::Stopped(n)) if n == stop), "{stop}: {r:?}");
+                    if synced {
+                        dst.sync().unwrap();
+                    }
+                }
+                dmem.crash();
+                let dst = open(&dmem, KEYED);
+                let dir = tempfile::tempdir().unwrap();
+                let (again, _) = rehash_roots(&src, &dst, &one(root), rewrite(KEYED, dir.path())).unwrap();
+                assert_eq!(again, clean.roots, "stop {stop}, synced {synced}");
+                dst.sync().unwrap();
+                dmem.crash();
+                let dst = open(&dmem, KEYED);
+                assert_eq!(tree(&load(&dst, &again.roots[0]), &dst), old, "stop {stop}, synced {synced}");
+                assert_one_tag(&dst, &again.roots[0], KEYED.tag());
+            }
+        }
+        assert_eq!(src.stats(), src_before, "the source is never written");
+    }
+
+    /// A full new store (ENOSPC) stops the copy with a write error; after the
+    /// space comes back and a power loss, a copy that starts again finishes.
+    #[test]
+    fn a_write_error_in_the_copy_fails_and_a_rerun_finishes() {
+        let mem = MemIo::new();
+        let root = build(&mem);
+        let clean = copy_of(&mem, one(root), KEYED).roots;
+        let src = open_read_only(&mem, BLAKE3);
+        let dmem = MemIo::new();
+        {
+            let dst = open(&dmem, KEYED);
+            dmem.set_space_left(Some(1 << 20));
+            let dir = tempfile::tempdir().unwrap();
+            let err = rehash_roots(&src, &dst, &one(root), rewrite(KEYED, dir.path())).unwrap_err();
+            assert!(matches!(err, RehashError::Write(_)), "{err:?}");
+        }
+        dmem.set_space_left(None);
+        dmem.crash();
+        let dst = open(&dmem, KEYED);
+        let dir = tempfile::tempdir().unwrap();
+        let (again, _) = rehash_roots(&src, &dst, &one(root), rewrite(KEYED, dir.path())).unwrap();
+        assert_eq!(again, clean);
+    }
+
+    /// A copy with another chunk profile cuts the bytes again: the same
+    /// files, fewer and larger chunks, and the keys are the keys of fresh
+    /// writes of the new store.
+    #[test]
+    fn a_copy_with_another_profile_rechunks() {
+        let mem = MemIo::new();
+        let root = build(&mem);
+        let old = {
+            let cs = open(&mem, BLAKE3);
+            tree(&load(&cs, &root), &cs)
+        };
+        let big = ChunkProfile::new(64 << 10, 256 << 10, 1 << 20).unwrap();
+        let src = open_read_only(&mem, BLAKE3);
+        let dmem = MemIo::new();
+        let dst = open_profile(&dmem, BLAKE3, big);
+        let dir = tempfile::tempdir().unwrap();
+        let (new, _) = rehash_roots(&src, &dst, &one(root), rewrite(BLAKE3, dir.path())).unwrap();
+        let m = load(&dst, &new.roots[0]);
+        assert_eq!(tree(&m, &dst), old);
+        let mut nr = NodeReader(Arc::clone(&dst));
+        for k in content_keys(&mut nr, &new.roots[0]).unwrap().iter().filter(|k| **k != ObjectKey::ZERO) {
+            let bytes = get_value(&dst, k).unwrap();
+            assert_eq!(put_value(&dst, &bytes).unwrap(), *k, "the key of a fresh write under the new profile");
+        }
+        let random = |cs: &Arc<ChunkStore>, root: &ObjectKey| {
+            let m = load(cs, root);
+            let ino = m.lookup(m.root_ino(), "random").unwrap();
+            file_objects(cs, to_id(&m.get_manifest(ino).unwrap()[0])).unwrap().len()
+        };
+        let default_chunks = random(&open(&mem, BLAKE3), &root);
+        let big_chunks = random(&dst, &new.roots[0]);
+        assert!(big_chunks * 4 < default_chunks, "{big_chunks} chunks against {default_chunks}");
     }
 }

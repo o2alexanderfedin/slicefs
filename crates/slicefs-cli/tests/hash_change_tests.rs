@@ -329,3 +329,38 @@ fn sha256_ensure_hash_flag_writes_only_the_flag() {
     assert!(!content::ensure_hash_flag(store, &chunk_store::Blake3_256).unwrap());
     assert_eq!(marker(store), after);
 }
+
+/// HASH-06: a copy of a store to the test keyed hash and back. Each copy
+/// reads the same files; the keys of the first copy have the tag of the test
+/// hash, those of the second the tag of BLAKE3-256 again; the source of each
+/// copy is not changed.
+#[test]
+fn a_copy_to_the_test_hash_and_back() {
+    use slicefs_cli::rehash::{rehash_report_with, RehashArgs};
+    let dir = blake3_store();
+    let store = dir.path();
+    let out = TempDir::new().unwrap();
+    let keyed = out.path().join("keyed");
+    let back = out.path().join("back");
+    let files = |s: &Path| -> Vec<(u64, Vec<u8>)> {
+        let io = Arc::new(Mutex::new(content::store_io_read_only(s).unwrap()));
+        let (root, _) = load_store_from_segments(&s.join("segments")).unwrap();
+        let meta = DictMetadataStore::load_from_root(io.clone(), &root.unwrap()).unwrap();
+        let fs = SliceFsFilesystem::new(meta, io, None);
+        let (ino, _) = fs.test_lookup(1, "old.bin").unwrap();
+        vec![(ino, read_file(&fs, 1, "old.bin"))]
+    };
+    let tag_of = |s: &Path| {
+        let (root, _) = load_store_from_segments(&s.join("segments")).unwrap();
+        root.unwrap().tag()
+    };
+    let before = files(store);
+    let src_files = std::fs::read(store.join(FORMAT_FILE)).unwrap();
+    rehash_report_with(&RehashArgs::new(store, Some(&keyed), Some(TEST_HASH), false), &mut |_| {}).unwrap();
+    assert_eq!(files(&keyed), before);
+    assert_eq!(tag_of(&keyed), 0xf0, "the test hash tags the keys of the copy");
+    rehash_report_with(&RehashArgs::new(&keyed, Some(&back), Some("blake3-256"), false), &mut |_| {}).unwrap();
+    assert_eq!(files(&back), before);
+    assert_eq!(tag_of(&back), 0x1e);
+    assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), src_files, "the source header is not changed");
+}
