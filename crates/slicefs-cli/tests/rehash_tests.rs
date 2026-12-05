@@ -153,15 +153,18 @@ fn loader_roots(store: &Path) -> Vec<ObjectKey> {
     std::iter::once(head).chain(all.into_iter().filter(|r| *r != head)).collect()
 }
 
-/// Every object of every root: the commit objects, the metadata nodes, the
-/// file contents, and their manifest trees and chunks.
+/// Every object of every root: the commit objects, the root records, the
+/// metadata nodes, the manifest pages, the file contents, and their manifest
+/// trees and chunks.
 fn live_ids(store: &Path) -> BTreeSet<ObjectId> {
     let mut io = content::store_io_read_only(store).unwrap();
     let cs = Arc::clone(io.store());
     let mut ids = BTreeSet::new();
     let state = scan_store(&store.join("segments")).unwrap();
+    // A commit is one object.
     for c in state.gc_roots(&mut io).unwrap().file_roots {
-        ids.extend(file_objects(&cs, content::to_id(&c)).unwrap());
+        assert!(cs.contains(&content::to_id(&c)), "the commit object is in the store");
+        ids.insert(content::to_id(&c));
     }
     for r in loader_roots(store) {
         let mut keys = referenced_roots(&mut io, &r).unwrap();
@@ -169,7 +172,8 @@ fn live_ids(store: &Path) -> BTreeSet<ObjectId> {
         for k in keys.iter().filter(|k| **k != ObjectKey::ZERO) {
             ids.extend(file_objects(&cs, content::to_id(k)).unwrap());
         }
-        // A tree node is one object, not a file value.
+        // The root record, a tree node and a manifest page are each one object,
+        // not a file value.
         ids.extend(tree_nodes(&mut io, &r).unwrap().iter().map(content::to_id));
     }
     ids

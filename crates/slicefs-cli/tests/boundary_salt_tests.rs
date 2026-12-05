@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use chunk_store::{ChunkStore, DEFAULT_HASHER, ObjectId, Options};
 use metadata::segment::load_store_from_segments;
-use metadata::store_io::get_value;
+use metadata::store_io::get_object;
 use slicefs_cli::content::{self, store_io, store_io_read_only};
 use slicefs_cli::rehash::{rehash_report_with, RehashArgs};
 use slicefs_traits::key::KEY_BYTES;
@@ -196,7 +196,7 @@ type Entries = Vec<(Vec<u8>, Vec<u8>)>;
 fn manifest_tree(store: &Path) -> (ObjectId, Entries) {
     let (root, _) = load_store_from_segments(&store.join("segments")).unwrap();
     let cs = content::open_read_only(store).unwrap();
-    let rec = get_value(&cs, &root.unwrap()).unwrap();
+    let rec = get_object(&cs, &root.unwrap()).unwrap();
     let tree = ObjectId(rec[MANIFEST_DATA..MANIFEST_DATA + KEY_BYTES].try_into().unwrap());
     let entries = prolly::iter(&cs, &tree).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
     assert!(prolly::height(&prolly::Ctx::uncached(&cs), &tree).unwrap() >= 2, "a tree of several nodes");

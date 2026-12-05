@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use chunk_store::{ChunkStore, ObjectId};
 use metadata::inode::deserialize_inode;
 use metadata::store::{CommitFault, DictMetadataStore, TestTree};
-use metadata::store_io::{get_value, StoreIo};
+use metadata::store_io::{get_object, StoreIo};
 use metadata::xattr::fits_inline;
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
@@ -152,7 +152,7 @@ fn name_of(k: &[u8], tree: &str) -> Result<String, String> {
 /// the sum of the sizes; `list_directory` gives the entries of the tree.
 /// Then the state equals `want`.
 fn check_tree(meta: &DictMetadataStore, cs: &ChunkStore, root: &ObjectKey, want: &Model) -> Result<(), String> {
-    let rec = get_value(cs, root).map_err(|e| format!("root record: {e}"))?;
+    let rec = get_object(cs, root).map_err(|e| format!("root record: {e}"))?;
     let inode_entries = walk(cs, &rec, INODE_DATA, "inode_data")?;
     let dir_entries = walk(cs, &rec, DIR_DATA, "dir_data")?;
     let manifest_entries = walk(cs, &rec, MANIFEST_DATA, "manifest_data")?;
@@ -420,7 +420,7 @@ impl World {
 
     fn remanifest(&mut self, ino: u64) {
         let v = self.value();
-        self.store.set_manifest(ino, &v).unwrap();
+        metadata::testkit::set_raw_manifest(&self.store, ino, &v).unwrap();
         self.m.manifests.insert(ino, v);
     }
 
@@ -843,7 +843,7 @@ fn a_change_in_the_flush_window_of_each_tree_is_kept() {
                     let st = weak.upgrade().unwrap();
                     match tree {
                         TestTree::Inode => st.modify_inode(f0, |m| m.size = 12_345).unwrap(),
-                        TestTree::Manifest => st.set_manifest(f0, &[ObjectKey::example(999_999)]).unwrap(),
+                        TestTree::Manifest => metadata::testkit::set_raw_manifest(&st, f0, &[ObjectKey::example(999_999)]).unwrap(),
                         TestTree::Xattr => st.set_xattr(f0, "user.t0", b"set in the window").unwrap(),
                         TestTree::Dir => {
                             st.unlink(1, "t0").unwrap();
@@ -1083,7 +1083,7 @@ fn check_xattrs(meta: &DictMetadataStore, cs: &ChunkStore, root: &ObjectKey, ino
             assert_eq!(meta.read_xattr(*ino, name, len - 100, 200).unwrap(), &v[v.len() - 100..], "{what}: the tail of {name}");
         }
     }
-    let rec = get_value(cs, root).unwrap_or_else(|e| panic!("{what}: root record: {e}"));
+    let rec = get_object(cs, root).unwrap_or_else(|e| panic!("{what}: root record: {e}"));
     let tree = ObjectId(rec[XATTR_DATA..XATTR_DATA + KEY_BYTES].try_into().unwrap());
     let mut entries = 0u64;
     let all = prolly::visit(&prolly::Ctx::uncached(cs), &tree, &mut |v| {

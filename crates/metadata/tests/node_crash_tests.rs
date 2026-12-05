@@ -22,7 +22,7 @@ fn a_committed_root_loads_after_a_crash() {
     for i in 0..20 {
         let ino = meta.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100644)).unwrap();
         meta.link(1, &format!("f{i}"), ino).unwrap();
-        meta.set_manifest(ino, &[slicefs_traits::key::ObjectKey::example(i)]).unwrap();
+        metadata::testkit::set_raw_manifest(&meta, ino, &[slicefs_traits::key::ObjectKey::example(i)]).unwrap();
         inos.push(ino);
     }
     let root = meta.commit().unwrap();
@@ -65,13 +65,13 @@ fn a_small_change_stores_little_at_the_next_commit() {
     for i in 0..5000u32 {
         let ino = meta.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100644)).unwrap();
         meta.link(1, &format!("f{i}"), ino).unwrap();
-        meta.set_manifest(ino, &[slicefs_traits::key::ObjectKey::example(i)]).unwrap();
+        metadata::testkit::set_raw_manifest(&meta, ino, &[slicefs_traits::key::ObjectKey::example(i)]).unwrap();
         last = ino;
     }
     meta.commit().unwrap();
     cs.sync().unwrap();
     let full = mem.pack_bytes();
-    meta.set_manifest(last, &[slicefs_traits::key::ObjectKey::example(9)]).unwrap();
+    metadata::testkit::set_raw_manifest(&meta, last, &[slicefs_traits::key::ObjectKey::example(9)]).unwrap();
     meta.commit().unwrap();
     cs.sync().unwrap();
     let grew = mem.pack_bytes() - full;

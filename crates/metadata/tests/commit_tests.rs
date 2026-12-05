@@ -437,3 +437,176 @@ fn a_message_over_the_limit_is_refused() {
     let outcome = meta.finish_commit_outcome(meta.begin_commit_with(Some(max.clone())).unwrap()).unwrap();
     assert_eq!(read_commit(&mut reader(&meta), &outcome.commit).unwrap().message, Some(max));
 }
+
+// ── Commits and root records are typed single objects (plan 41-15) ──────────
+
+mod typed {
+    use std::time::Duration;
+
+    use chunk_store::file::FileWriter;
+    use chunk_store::{ChunkStore, Options};
+    use metadata::commit::{write_commit, Commit};
+    use metadata::kinds::{K_COMMIT, K_MAP_DIR, K_MAP_INODE, K_MAP_MANIFEST, K_MAP_REFCOUNT, K_MAP_XATTR, K_ROOT};
+    use metadata::refs::SliceRefs;
+    use metadata::store_io::{get_object, to_id, to_key};
+    use storage::mem_shared::MemShared;
+    use storage_engine::{collect, CollectOptions, Refs, Store};
+
+    use super::*;
+
+    /// A store of SliceFS on a front in RAM that records links with
+    /// `SliceRefs`, and the engine store under it (for a collection).
+    struct Fx {
+        engine: Store,
+        front: Arc<ChunkStore>,
+        meta: DictMetadataStore,
+        _scratch: TempDir,
+    }
+
+    fn fx() -> Fx {
+        let mem = Arc::new(MemShared::new());
+        let scratch = TempDir::new().unwrap();
+        let engine = Store::new(mem.clone(), mem, scratch.path().to_path_buf());
+        let front = Arc::new(ChunkStore::new(engine.clone(), Options { refs: Some(Arc::new(SliceRefs)), ..Options::default() }).unwrap());
+        let meta = DictMetadataStore::new(Arc::new(Mutex::new(StoreIo::new("mem", Arc::clone(&front)))));
+        meta.test_set_clock(CLOCK);
+        Fx { engine, front, meta, _scratch: scratch }
+    }
+
+    /// A file named `name` in the root with `bytes` as content: its inode.
+    fn file(fx: &Fx, name: &str, bytes: &[u8]) -> u64 {
+        let ino = fx.meta.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100_644)).unwrap();
+        fx.meta.link(1, name, ino).unwrap();
+        let mut w = FileWriter::new();
+        w.write(&fx.front, bytes).unwrap();
+        let key = to_key(w.finish(&fx.front).unwrap());
+        fx.meta.set_manifest(ino, &[key]).unwrap();
+        fx.meta.increment_refcount(&key);
+        ino
+    }
+
+    fn collect_all(engine: &Store) {
+        let o = CollectOptions { grace: Duration::ZERO, dead_one_of: u64::MAX, ..CollectOptions::default() };
+        collect(engine, &SliceRefs, &o).unwrap();
+    }
+
+    /// Three commits c1 <- c2 <- c3, each with a tree of its own (the file of
+    /// the one before is deleted). Only c3 has a tag. After a collection c3,
+    /// its root record, its tree and its file are there; the parents are
+    /// weak links, so c1, c2 and the files only they held are gone.
+    #[test]
+    fn a_commit_keeps_its_tree_but_not_its_parents() {
+        let fx = fx();
+        let a = file(&fx, "a", &[1u8; 20_000]);
+        let key_a = fx.meta.get_manifest(a).unwrap()[0];
+        fx.meta.commit().unwrap();
+        let c1 = fx.meta.head_commit().unwrap();
+        fx.meta.unlink(1, "a").unwrap();
+        fx.meta.delete_inode(a).unwrap();
+        let b = file(&fx, "b", &[2u8; 20_000]);
+        let key_b = fx.meta.get_manifest(b).unwrap()[0];
+        let r2 = fx.meta.commit().unwrap();
+        let c2 = fx.meta.head_commit().unwrap();
+        fx.meta.unlink(1, "b").unwrap();
+        fx.meta.delete_inode(b).unwrap();
+        file(&fx, "c", &[3u8; 20_000]);
+        let r3 = fx.meta.commit().unwrap();
+        let c3 = fx.meta.head_commit().unwrap();
+        assert!(c1 != c2 && c2 != c3);
+        let mut io = NodeReader(Arc::clone(&fx.front));
+        assert_eq!(read_commit(&mut io, &c3).unwrap().parents, vec![c2], "c3 names c2 as its parent");
+        let old_root = to_id(&r2);
+
+        fx.front.publish_tag("c3", to_id(&c3), K_COMMIT).unwrap();
+        fx.front.sync().unwrap();
+        fx.front.close().unwrap();
+        collect_all(&fx.engine);
+
+        let after = Arc::new(ChunkStore::new(fx.engine.clone(), Options { read_only: true, refs: Some(Arc::new(SliceRefs)), ..Options::default() }).unwrap());
+        let mut io = NodeReader(Arc::clone(&after));
+        let kept = read_commit(&mut io, &c3).expect("c3 is kept");
+        assert_eq!(kept.tree, r3, "its tree is the root record of c3");
+        assert!(after.contains(&to_id(&r3)), "the root record of c3");
+        assert!(!after.contains(&to_id(&c1)), "c1 is a weak link: gone");
+        assert!(!after.contains(&to_id(&c2)), "c2 is a weak link: gone");
+        assert!(!after.contains(&old_root), "the root record that only c2 held is gone");
+        assert!(!after.contains(&to_id(&key_a)) && !after.contains(&to_id(&key_b)), "the files that only c1 and c2 held are gone");
+        // Its tree is whole: load it and read the file.
+        let loaded = DictMetadataStore::load_from_root(Arc::new(Mutex::new(StoreIo::new("mem", Arc::clone(&after)))), &r3).unwrap();
+        let ino = loaded.lookup(1, "c").unwrap();
+        let key = loaded.get_manifest(ino).unwrap()[0];
+        let mut r = chunk_store::file::FileReader::open(&after, to_id(&key)).unwrap();
+        assert_eq!(r.read(&after, 0, 20_000).unwrap(), vec![3u8; 20_000]);
+        assert!(loaded.lookup(1, "a").is_err() && loaded.lookup(1, "b").is_err());
+    }
+
+    /// The five fields of a root record are the roots of the five maps, each
+    /// with the kind of its map. A swap would lose data without a sign, so the
+    /// order of the kinds is fixed here.
+    #[test]
+    fn the_root_record_links_the_five_map_roots() {
+        let fx = fx();
+        file(&fx, "a", b"x");
+        let root = fx.meta.commit().unwrap();
+        let rec = get_object(&fx.front, &root).unwrap();
+        let at = |o: usize| chunk_store::ObjectId(rec[o..o + 33].try_into().unwrap());
+        // The record: two numbers of 8 bytes, then the keys of inode, dir,
+        // manifest, xattr and refcount maps.
+        let want = vec![
+            (at(16), K_MAP_INODE),
+            (at(49), K_MAP_DIR),
+            (at(82), K_MAP_MANIFEST),
+            (at(115), K_MAP_XATTR),
+            (at(148), K_MAP_REFCOUNT),
+        ];
+        assert_eq!(SliceRefs.refs(K_ROOT, &rec).unwrap(), want);
+        assert!(SliceRefs.refs(K_ROOT, &rec[..196]).is_err(), "a short record is corrupt");
+        let mut long = rec.clone();
+        long.push(0);
+        assert!(SliceRefs.refs(K_ROOT, &long).is_err(), "a long record is corrupt");
+    }
+
+    /// The root record and the commit are each one engine object (a plain
+    /// read gives their bytes, there is no SFM1 root), and each is far below
+    /// the size limit of an object.
+    #[test]
+    fn a_commit_and_a_root_record_are_one_object_each() {
+        let fx = fx();
+        file(&fx, "a", b"x");
+        let root = fx.meta.commit().unwrap();
+        let commit = fx.meta.head_commit().unwrap();
+        let rec = get_object(&fx.front, &root).unwrap();
+        let obj = get_object(&fx.front, &commit).unwrap();
+        assert_eq!(rec.len(), 197, "the root record is its own bytes");
+        assert_eq!(Commit::decode(&obj).unwrap().tree, root, "the commit is its own bytes");
+        let max = fx.front.tuning().max_object;
+        assert!(rec.len() < max && obj.len() < max);
+        assert!(metadata::commit::MAX_COMMIT_BYTES < max);
+        assert!(!rec.starts_with(b"SFM1") && !obj.starts_with(b"SFM1"));
+        // The links are known to the engine: the commit has the root record.
+        assert_eq!(SliceRefs.refs(K_COMMIT, &obj).unwrap(), vec![(to_id(&root), K_ROOT)]);
+    }
+
+    /// A commit with 255 parents and a message of 64 KiB is stored and read
+    /// back.
+    #[test]
+    fn a_commit_of_the_largest_size_is_stored() {
+        let fx = fx();
+        file(&fx, "a", b"x");
+        let root = fx.meta.commit().unwrap();
+        let largest = Commit {
+            tree: root,
+            parents: (0..255).map(ObjectKey::example).collect(),
+            time: CLOCK,
+            node: [3; 16],
+            message: Some("m".repeat(metadata::commit::MAX_MESSAGE)),
+        };
+        let mut io = fx.meta.io().lock().unwrap();
+        let key = write_commit(&mut *io, &largest);
+        assert_ne!(key, ObjectKey::ZERO, "the put was refused");
+        io.sync_written().unwrap();
+        drop(io);
+        assert_eq!(read_commit(&mut NodeReader(Arc::clone(&fx.front)), &key).unwrap(), largest);
+        assert_eq!(get_object(&fx.front, &key).unwrap().len(), metadata::commit::MAX_COMMIT_BYTES);
+    }
+}
