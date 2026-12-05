@@ -26,9 +26,9 @@ status: complete
 actuals:
   tokens: 60000
   tasks: 3
-  commits: 5   # measured: git rev-list --count 47a2e16..HEAD before this summary commit
+  commits: 7   # measured: git rev-list --count 47a2e16..plan_head_after (6 code and docs commits, and the first summary commit)
 plan_head_before: 47a2e16
-plan_head_after: 2585e5a01cc4404651fb04e8539608bc61c62eb5
+plan_head_after: ae293860ae3292c6cec81c4c072184fa6cd44403
 ---
 
 # Phase 41 Plan 18: The lease lifecycle of a mount (renew, lost lease, busy, wait, force)
@@ -37,8 +37,8 @@ A writable mount now keeps its branch lease with a renew thread, fails safe when
 
 ## What was built
 
-1. **Renew thread (Task 1, tracer).** `lease::RenewThread` renews every `Tuning::renew` from its own thread. It holds the `Arc<ChunkStore>` and no other lock (the INT-06 check runs in `ChunkStore::renew`; a test shows a renew under a store lock panics). An error from `renew` is a lost lease only when the front is failed (`is_failed`); another error prints one `cannot renew ... trying again` line and goes on. It starts in `mount::start` after the replay, for every `Access::ReadWrite` mount (a tag or pin mount holds the branch writer too), and `Started::stop` joins it before the file system is dropped.
-2. **Lost lease.** The renew gets `LeaseLost`, the front is failed, and the daemon prints `lease of branch B lost: another writer took it; new writes fail with EIO; unmount this mount` once. Data writes and commits already failed with EIO through the front. A test found that a create or mkdir (only the journal) still succeeded, so `SliceFsFilesystem::refuses_changes` (EROFS or EIO) is checked in the 13 handler guards that had `is_read_only`. Reads of committed data go on.
+1. **Renew thread (Task 1, tracer).** `lease::RenewThread` renews every `Tuning::renew` from its own thread. It holds the `Arc<ChunkStore>` and no other lock (the INT-06 check runs in `ChunkStore::renew`; a test shows a renew under a store lock panics). An error from `renew` is a lost lease only when the front is failed (`is_failed`); another error prints one `cannot renew ... trying again` line and goes on. It starts in `mount::start` after the replay, for every `Access::ReadWrite` mount (a tag or pin mount holds the branch writer too; `a_tag_mount_keeps_its_lease`), and `Started::stop` joins it before the file system is dropped.
+2. **Lost lease.** The renew gets `LeaseLost`, the front is failed, and the daemon prints `lease of branch B lost: another writer took it; new writes fail with EIO; unmount this mount` once. Data writes and commits already failed with EIO through the front. A test found that a create or mkdir (only the journal) still succeeded, so `SliceFsFilesystem::refuses_changes` (EROFS or EIO) is checked in the 13 handler guards that had `is_read_only`, and `ctl::change` (a `root create` or `pin add` through the mount is one journal record too) refuses with `lease::LOST_REFUSAL`. Reads of committed data go on.
 3. **Busy, wait, force (Task 2).** `--force-takeover` (cli, `StartArgs`, `run_mount`). `LeaseSetup::open_options` gives the engine a progress printer (first line at once, then at most one per 10 s) and, with force, the line `--force-takeover: taking branch B from writer W; that writer loses the data that no commit has` (once for each holder: the swap can try again when the old writer renews at that moment). The BranchBusy text is `branch B is held by a live writer; use --branch to mount another branch, or stop that mount`. Offline commands (`root`, `pin`, `gc`, ...) print the wait progress too.
 4. **Engine change (small).** The force line needs the holder id, which only `take_branch` knows: `Take.on_force` / `OpenOptions.on_force`, called when `force` takes a branch that has a lease; `storage_engine::WriterId` is re-exported (slicefs-cli has `storage` only as a dev dependency). Test `force_names_the_writer_that_it_took_the_branch_from`.
 5. **Scripts (Task 3).** `verify-phases.sh` step `kill-remount` (20 files, fsync, `root commit`, `kill -9`, remount with no force, under 60 s, files read back, prints `ok kill-remount <seconds>` and the wait line). Every remount after a kill that a script did itself uses `--force-takeover` and the default try count (`verify-phases.sh` phases 05 to 05e, `panic-replay.sh`, `crash.sh` check_round). `crash.sh`, `crash-host.sh` and `crash_load` read no `segments/` any more (41-29), and the scratch copy `cp -a` keeps `<store>/local`; no edit was needed there.
@@ -47,7 +47,7 @@ A writable mount now keeps its branch lease with a renew thread, fails safe when
 
 | Run | Result |
 |---|---|
-| `cargo test -p slicefs-cli --test lease_tests` | 9 passed, 1 ignored (`lease_child`, the killed child), 8 runs in a row with no failure |
+| `cargo test -p slicefs-cli --test lease_tests` | 10 passed, 1 ignored (`lease_child`, the killed child), 5 runs in a row with no failure |
 | `cargo test -p slicefs-cli --lib lease::` | 4 passed (texts, time format, print rate, force line once for each holder) |
 | `cargo test -p storage-engine --features conformance --test takeover` | 10 passed (1 new) |
 | `cargo test --workspace` (macOS host, debug) | 2275 passed, 0 failed, 30 ignored (132 targets); before this plan: 2261 / 0 / 29 |
@@ -58,7 +58,7 @@ A writable mount now keeps its branch lease with a renew thread, fails safe when
 | Memory, `front_16mib_chunks_8_writers_stay_below_512mib` (Docker, debug) | `BIGCHUNK peak_rss_mib=455` of 512 (41-29: 463). No per-writer buffer was added; the renew thread holds no buffer |
 | clippy, workspace, all targets, `-D warnings -D clippy::allow_attributes_without_reason` | clean; `unsafe-count.sh` ok (34 files, 135 tokens); `check-daemon.sh` `DAEMON ok`; `fault-ledger.sh` `LEDGER ok rows=22 kept=20 retired=2 pending=1` |
 
-The lease tests: `a_live_mount_keeps_its_lease`, `a_lost_lease_makes_writes_eio_and_keeps_reads`, `renew_runs_with_no_store_lock` (debug), `a_busy_branch_gives_the_busy_message_at_once`, `a_wait_for_a_dead_writer_prints_progress`, `force_takeover_prints_the_warning_and_mounts_at_once`, `force_takeover_of_a_free_branch_prints_nothing`, `a_same_host_remount_after_a_kill_is_fast`, `a_forced_takeover_on_the_same_home_replays_the_journal`. The two kill tests run a real SIGKILL on a child process (this test binary again, `lease_child`, with `mount::start` and no FUSE), so the flock and the lease stay as a crash leaves them. Mutation check (not committed): with the renew thread not started, `a_live_mount_keeps_its_lease` and `a_lost_lease_makes_writes_eio_and_keeps_reads` fail.
+The lease tests: `a_live_mount_keeps_its_lease`, `a_lost_lease_makes_writes_eio_and_keeps_reads`, `renew_runs_with_no_store_lock` (debug), `a_busy_branch_gives_the_busy_message_at_once`, `a_wait_for_a_dead_writer_prints_progress`, `force_takeover_prints_the_warning_and_mounts_at_once`, `force_takeover_of_a_free_branch_prints_nothing`, `a_same_host_remount_after_a_kill_is_fast`, `a_forced_takeover_on_the_same_home_replays_the_journal`, `a_tag_mount_keeps_its_lease`. The tests have no wall-clock upper bound on a whole `start()`: they check the progress line (`waiting up to 250 ms`), the busy error and the force line instead. The two kill tests run a real SIGKILL on a child process (this test binary again, `lease_child`, with `mount::start` and no FUSE), so the flock and the lease stay as a crash leaves them. Mutation checks (not committed): with the renew thread not started, `a_live_mount_keeps_its_lease` and `a_lost_lease_makes_writes_eio_and_keeps_reads` fail; with the lost-lease check of `ctl::change` off, the `root create` assertion of the second test fails.
 
 ## Measured: the same-host remount after `kill -9` (issue #313)
 
@@ -103,4 +103,4 @@ None beyond the register. T-41-31: `a_lost_lease_makes_writes_eio_and_keeps_read
 ## Self-Check: PASSED
 
 - `grep -c 'pub struct RenewThread' crates/slicefs-cli/src/lease.rs`: 1. `grep -c 'pub fn renew' crates/chunk-store/src/engine.rs`: 1. `grep -c 'force_takeover' crates/slicefs-cli/src/cli.rs`: 1. `grep -c 'use --force-takeover' crates/slicefs-cli/src/lease.rs`: 2. `grep -c 'fn a_forced_takeover_on_the_same_home_replays_the_journal' crates/slicefs-cli/tests/lease_tests.rs`: 1. `grep -c 'kill-remount' scripts/docker-linux-test/verify-phases.sh`: more than 1.
-- Commits 061ed1f, 8b76349, 5a3d575, a109afc and 2585e5a are ancestors of HEAD.
+- Commits 061ed1f, 8b76349, 5a3d575, a109afc, 2585e5a and ae29386 are ancestors of HEAD.
