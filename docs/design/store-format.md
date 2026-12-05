@@ -533,10 +533,10 @@ Other texts:
 
 - FORMAT is not UTF-8 text:
   `{store}/FORMAT is not UTF-8 text; it is not a SliceFS store header.`
-- `gc` or `rehash` on a path with no
-  `segments/` directory (the command makes nothing there; the text is in
-  `content.rs`):
-  `failed to load segments: store not found at {store}: no segments/ directory`
+- `gc` or `rehash` on a path with none of the directories `pack/`, `name/` and
+  `branch/`, and no FORMAT file (the command makes nothing there; the text is
+  in `content.rs`):
+  `store not found at {store}: no pack/, name/ or branch/ directory`
 
 ## Stats
 

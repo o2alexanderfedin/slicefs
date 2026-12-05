@@ -293,15 +293,15 @@ every case, a second run of the same command finishes the job.
 | Step | What it does | A crash after it leaves |
 |------|--------------|-------------------------|
 | 1. Checks | locks, header, `mount.lock`, write log, the state of `<dst>` | nothing written |
-| 2. Header | the FORMAT of `<dst>` (hash and chunks lines of the target, `rehash-of`), in one durable write; the `segments/` directory | a header and no object; not done |
+| 2. Header | the FORMAT of `<dst>` (hash and chunks lines of the target, `rehash-of`), in one durable write | a header and no object; not done |
 | 3. Copy | new objects in `<dst>`; temp files in `<dst>/rehash-tmp/`; then the commit objects | objects in `<dst>`; not done; the next run starts again from the first value, objects that are there are hits |
 | 4. Sync | the packs and the index of the new objects are durable | not done |
-| 5. Switch | one segment in `<dst>/segments/` with one `RootUpdate`: the new head commit, its tree and the registry with the new commit keys | not done; the next run writes a new switch segment and removes the older one |
+| 5. Switch | one commit of the branch of `<dst>` (`--branch`, default the host name): its head record has the new head commit, its tree and the registry with the new commit keys | not done; the next run commits the branch again |
 | 6. Done | the tag `sys/rehash-done` | a done copy |
 | 7. Report | `rehash-tmp` is removed; the report | done |
 
 An error that is not a crash (a damaged object or a failed read in `<src>`, a
-failed write in `<dst>`) removes `rehash-tmp` and any `segment-*.seg.tmp` of
+failed write in `<dst>`) removes `rehash-tmp` of
 `<dst>` before the command returns, and says that the copy is not done and
 that the same command finishes it.
 
@@ -335,15 +335,15 @@ that the same command finishes it.
 
 ### Switch
 
-- The switch is one segment `segment-<N>.seg` in `<dst>/segments/` with one
-  `RootUpdate`. It holds the new head commit, its tree root and the whole
-  registry, whose ref targets are the new commit keys. The refs keep their
-  ID, kind, name and `created_at`; only the targets change.
-- The segment is written as `segment-<N>.seg.tmp`, synced, renamed to
-  `.seg`, and the directory is synced. The rename is the one atomic step.
-  Then the older segments are removed.
-- A `.seg.tmp` file is ignored by every loader, and the next run removes
-  it. The loaders take the last `RootUpdate`, in file order.
+- The switch is one commit of the branch of `<dst>` (the branch that `--branch`
+  names; default the host name). Its head record holds the new head commit, its
+  tree root and the whole registry, whose ref targets are the new commit keys.
+  The refs keep their ID, kind, name and `created_at`; only the targets
+  change.
+- The commit is one compare-and-swap of the branch record, so it is atomic: a
+  crash leaves no head, or the whole head. The tag `sys/rehash-done` follows it,
+  and the copy is not done before the tag. A second run commits the branch
+  again.
 
 ### Old-to-new map
 
