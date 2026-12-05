@@ -527,3 +527,63 @@ fn two_creates_of_a_store_make_one_header() {
         header::parse(&store, &common::header_text(&store)).unwrap();
     }
 }
+
+/// Run the `slicefs` binary with `args`: (success, stdout and stderr).
+fn slicefs(args: &[&std::ffi::OsStr]) -> (bool, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).args(args).output().unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+}
+
+/// A store that the binary seeds with the hidden option, for the tests of unknown flags.
+fn cli_seeded(line: &str) -> (TempDir, std::path::PathBuf) {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"hello").unwrap();
+    let store = dir.path().join("store");
+    let (ok, text) = slicefs(&["seed".as_ref(), store.as_os_str(), src.as_os_str(), "--format-line".as_ref(), line.as_ref()]);
+    assert!(ok, "seed with --format-line {line:?}: {text}");
+    (dir, store)
+}
+
+/// The hidden `--format-line` option makes a store with an unknown incompat
+/// flag, and every command that opens it refuses it by the name of the flag.
+#[test]
+fn an_unknown_incompat_flag_refuses_the_store() {
+    let (_dir, store) = cli_seeded("incompat test-new-feature r-test");
+    for cmd in ["stats", "scrub", "gc"] {
+        let (ok, text) = slicefs(&[cmd.as_ref(), store.as_os_str()]);
+        assert!(!ok && text.contains("test-new-feature") && text.contains("r-test"), "{cmd}: {text}");
+    }
+}
+
+/// With an unknown ro_compat flag the read commands run and a write command is
+/// refused by the name of the flag.
+#[test]
+fn an_unknown_ro_compat_flag_gives_read_only() {
+    let (_dir, store) = cli_seeded("ro_compat test-ro-feature r-test");
+    let (ok, text) = slicefs(&["stats".as_ref(), store.as_os_str()]);
+    assert!(ok && text.contains("Access           : read-only") && text.contains("ro_compat test-ro-feature"), "{text}");
+    let (ok, text) = slicefs(&["scrub".as_ref(), store.as_os_str()]);
+    assert!(ok, "{text}");
+    let (ok, text) = slicefs(&["gc".as_ref(), store.as_os_str()]);
+    assert!(!ok && text.contains("test-ro-feature"), "{text}");
+}
+
+/// A directory with a FORMAT file that says 9, or 10, is refused by every
+/// command with the number in that file and the words "no migration tool
+/// exists"; no file changes.
+#[test]
+fn a_format_file_store_is_refused_by_number() {
+    for n in [9, 10] {
+        let dir = seeded();
+        let store = dir.path().join("store");
+        plant_format_file(&store, n, "an older store");
+        let before = tree(&store);
+        let mut all = write_commands(dir.path());
+        all.extend(read_commands(dir.path()));
+        all.push(("mount", mount(&store, &StartArgs::default())));
+        assert_refused(&all, &[&format!("store format {n} in a FORMAT file is not supported"), "no migration tool exists"]);
+        assert_eq!(tree(&store), before, "format {n}: the store tree does not change");
+    }
+}

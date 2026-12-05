@@ -12,8 +12,10 @@ use metadata::store_io::get_object;
 use slicefs_cli::content::{self, store_io, store_io_read_only};
 use slicefs_cli::rehash::{rehash_report_with, RehashArgs};
 use slicefs_traits::key::KEY_BYTES;
+use slicefs_traits::metadata::MetadataStore;
 use slicefs_cli::content::SaltOpt;
 use slicefs_cli::header::{self, BOUNDARY_SALT_FLAG, BOUNDARY_SALT_RELEASE};
+use slicefs_cli::mount::{start, StartArgs};
 use slicefs_cli::seed;
 use tempfile::TempDir;
 
@@ -273,4 +275,33 @@ fn a_rehash_keeps_salted_trees() {
     assert_eq!(root.tag(), 0x12, "a tree of the target hash");
     assert_eq!(root, built_root(&entries, Some(salt_a()), "sha256"));
     assert_ne!(root, built_root(&entries, None, "sha256"));
+}
+
+/// The salt is read from the header (the tag `sys/format`) before any tree is
+/// written or read: `seed` writes the salted tree of a store that has no
+/// FORMAT file, and a mount on the same store (in process, no FUSE) reads the
+/// first tree back and cuts its next commit with the same salt.
+#[test]
+fn the_salt_is_read_before_any_tree() {
+    let dir = TempDir::new().unwrap();
+    let store = dir.path().join("store");
+    seed::run_seed_with_salt(&store, &big_source(dir.path()), None, None, Some(value(HEX_A))).unwrap();
+    assert!(!store.join(header::FORMAT_FILE).exists(), "the header is in the tag, not in a file");
+    let (seeded, entries) = manifest_tree(&store);
+    assert_eq!(seeded, built_root(&entries, Some(salt_a()), "blake3-256"), "seed cut the tree with the salt");
+
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let (old, attr) = started.fs.test_lookup(1, "f0001").unwrap();
+    assert_eq!(started.fs.test_read(old, 0, attr.size as u32).unwrap(), b"file 1", "the first tree reads back");
+    let (new, fh) = started.fs.test_create(1, "new-file", 0o644, 0, 0, 0).unwrap();
+    started.fs.test_write(fh, 0, b"after the mount").unwrap();
+    started.fs.test_release(new, fh).unwrap();
+    started.fs.meta().commit().unwrap();
+    started.stop();
+
+    let (root, entries) = manifest_tree(&store);
+    assert_ne!(root, seeded, "the mount made a new tree");
+    assert!(entries.len() > 1_500, "{}", entries.len());
+    assert_eq!(root, built_root(&entries, Some(salt_a()), "blake3-256"), "the mount cut its tree with the salt of the header");
+    assert_ne!(root, built_root(&entries, None, "blake3-256"));
 }
