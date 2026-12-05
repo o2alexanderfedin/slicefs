@@ -1016,15 +1016,14 @@ fn a_failed_pack_write_fails_the_commit_and_a_root_that_follows_is_durable() {
         w.add();
     }
     let a = w.store.commit().unwrap();
-    let state_a = w.m.clone();
     w.churn(60, 20, 30);
     mem.fail_write_after(0);
     assert!(w.store.commit().is_err(), "the commit fails at the sync");
     assert!(mem.fired(Switch::FailWrites) > 0, "the failed pack write was the cause");
-    let (last, state_last) = match w.store.commit() {
-        Ok(r) => (r, w.m.clone()),
-        Err(_) => (a, state_a),
-    };
+    // The pack is still in the front: this commit writes it again.
+    let last = w.store.commit().expect("the next commit writes the pack again");
+    let state_last = w.m.clone();
+    assert_ne!(last, a, "the root has the changes of the failed commit");
     let counters = w.counters();
     drop(w);
     drop(cs);

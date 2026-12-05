@@ -126,6 +126,7 @@ pub struct PutCounts {
 /// | `Store` of any kind but `NoSpace` and `Corrupt`, `Unfinished`, `Io`, `LeaseLost`, `BranchBusy`, `NameTaken`, `CollectorBusy`, `NotFound`, `BadInput` | `Io` |
 /// | `Store` of kind `NoSpace` | `Io` of kind `StorageFull` |
 /// | `Store` of kind `Corrupt`, `Corrupt` | `Corrupt` |
+/// | `Busy` | `Io` of kind `TimedOut` (`is_store_busy` is true) |
 /// | `Missing` | `Missing` |
 pub fn map_err(e: storage_engine::Error) -> Error {
     use storage_engine::Error as E;
@@ -137,6 +138,7 @@ pub fn map_err(e: storage_engine::Error) -> Error {
         E::Corrupt(what) => Error::Corrupt(what),
         E::Missing(id) => Error::Missing(id),
         E::LeaseLost => Error::Io(io::Error::other(LOST)),
+        E::Busy(wait) => crate::timed_out("a free upload slot of a pack", wait),
         E::BranchBusy => Error::Io(io::Error::other("another live writer has this branch")),
         E::NameTaken => Error::Io(io::Error::other("the name is taken, or was used before")),
         E::CollectorBusy => Error::Io(io::Error::other("another collector runs")),

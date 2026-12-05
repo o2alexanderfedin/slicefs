@@ -28,6 +28,9 @@ pub enum Error {
     Missing(ObjectId),
     /// The call is wrong.
     BadInput(String),
+    /// A put waited this long for a free upload slot (`Tuning::slot_wait`).
+    /// Nothing is lost and the writer works: the same call can be tried again.
+    Busy(std::time::Duration),
     /// The store does not say if the publish worked. Make the same call again.
     /// When this process ends, the collector finishes a tag, and the branch
     /// shows if the commit is there.
@@ -80,6 +83,7 @@ impl fmt::Display for Error {
             Error::Corrupt(what) => write!(f, "damaged data: {what}"),
             Error::Missing(id) => write!(f, "object {} is not there", id.to_hex()),
             Error::BadInput(why) => f.write_str(why),
+            Error::Busy(d) => write!(f, "all upload slots stayed busy for {} ms", d.as_millis()),
             Error::Unfinished(e) => write!(f, "nobody knows if the publish worked: {e}"),
         }
     }

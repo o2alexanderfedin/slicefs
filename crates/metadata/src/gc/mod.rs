@@ -330,6 +330,20 @@ mod tests {
         assert_eq!(tmp_entries(dir.path()), 0, "the temp files are removed");
     }
 
+    /// Sorters that keep every record in RAM: the same counts, and no temp
+    /// directory is made.
+    #[test]
+    fn scrub_in_ram_gives_the_same_counts_and_makes_no_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cs = Arc::new(ChunkStore::open(dir.path(), Options::default()).unwrap());
+        let (roots, _) = build(&cs);
+        let (counts, finds) = scrub_all(&cs, &roots);
+        assert!(finds.is_empty(), "{finds:?}");
+        let (vals, objs) = scrub_want(&cs, &roots);
+        assert_eq!(counts, ScrubCounts { values: vals.len() as u64, objects: objs.len() as u64 });
+        assert!(!dir.path().join("local").join("scratch").join("gc").exists(), "the temp directory was made");
+    }
+
     /// Flip the first stored byte of the record of `id` in the pack files of
     /// the store in `dir` (a write in place: the store stays open). The table
     /// of a pack has, for each object, its ID, then the offset and the stored
