@@ -2,6 +2,8 @@
 //! it in its header when `seed --boundary-salt` makes it, and an existing
 //! store refuses any other salt with no change.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use chunk_store::{ChunkStore, DEFAULT_HASHER, ObjectId, Options};
@@ -11,7 +13,7 @@ use slicefs_cli::content::{self, store_io, store_io_read_only};
 use slicefs_cli::rehash::{rehash_report_with, RehashArgs};
 use slicefs_traits::key::KEY_BYTES;
 use slicefs_cli::content::SaltOpt;
-use slicefs_cli::header::{self, BOUNDARY_SALT_FLAG, BOUNDARY_SALT_RELEASE, FORMAT_FILE};
+use slicefs_cli::header::{self, BOUNDARY_SALT_FLAG, BOUNDARY_SALT_RELEASE};
 use slicefs_cli::seed;
 use tempfile::TempDir;
 
@@ -31,7 +33,7 @@ fn source(dir: &Path) -> PathBuf {
 }
 
 fn format(store: &Path) -> String {
-    std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap()
+    common::header_text(store)
 }
 
 fn parsed(store: &Path) -> header::Header {
@@ -95,26 +97,26 @@ fn an_existing_store_refuses_another_salt() {
     let src = source(dir.path());
     let store = dir.path().join("store");
     seed::run_seed_with_salt(&store, &src, None, None, Some(value(HEX_A))).unwrap();
-    let before = std::fs::read(store.join(FORMAT_FILE)).unwrap();
+    let before = format(&store);
 
     // The same salt again: seed makes a new store only (M20), and the header
     // is byte for byte the same.
     let err = seed::run_seed_with_salt(&store, &src, None, None, Some(value(HEX_A))).unwrap_err().to_string();
     assert_eq!(err, seed::msg_store_has_data(&store));
-    assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before);
+    assert_eq!(format(&store), before);
 
     // Another value, and `random`: M18, and no change.
     for (want, text) in [(value(HEX_B), HEX_B), (SaltOpt::Random, "random")] {
         let err = seed::run_seed_with_salt(&store, &src, None, None, Some(want)).expect_err(text).to_string();
         assert_eq!(err, header::msg_salt_differs(&store, true, text));
         assert!(err.contains("has a boundary salt") && err.contains("fixed when the store is made"), "{err}");
-        assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before, "{text}");
+        assert_eq!(format(&store), before, "{text}");
     }
 
     // No option: M20, and the salt is kept.
     let err = seed::run_seed_with_salt(&store, &src, None, None, None).unwrap_err().to_string();
     assert_eq!(err, seed::msg_store_has_data(&store));
-    assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before);
+    assert_eq!(format(&store), before);
     assert_eq!(header::salt_hex(&parsed(&store).boundary_salt().unwrap()), HEX_A);
 }
 
@@ -124,12 +126,12 @@ fn an_unsalted_store_refuses_a_salt() {
     let src = source(dir.path());
     let store = dir.path().join("store");
     seed::run_seed_with_salt(&store, &src, None, None, None).unwrap();
-    let before = std::fs::read(store.join(FORMAT_FILE)).unwrap();
+    let before = format(&store);
     for (want, text) in [(value(HEX_A), HEX_A), (SaltOpt::Random, "random")] {
         let err = seed::run_seed_with_salt(&store, &src, None, None, Some(want)).expect_err(text).to_string();
         assert_eq!(err, header::msg_salt_differs(&store, false, text));
         assert!(err.contains("has no boundary salt"), "{err}");
-        assert_eq!(std::fs::read(store.join(FORMAT_FILE)).unwrap(), before, "{text}");
+        assert_eq!(format(&store), before, "{text}");
     }
 }
 

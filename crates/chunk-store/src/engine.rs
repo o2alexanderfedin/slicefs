@@ -180,6 +180,17 @@ fn unlock<T>(r: std::sync::LockResult<T>) -> T {
     r.unwrap_or_else(|e| e.into_inner())
 }
 
+/// The engine store of the directory `path`: a [`SharedDir`] for the packs and
+/// the values, and temporary files in `local/scratch` below it. The store has
+/// the default hasher and tuning: the caller sets the hasher of the store
+/// (`Store::hasher`) before it reads or writes an object. The front
+/// ([`ChunkStore::open`]) and the store header (`slicefs-cli`, tag
+/// `sys/format`) both open a directory with this.
+pub fn dir_store(path: &Path) -> Result<Store> {
+    let shared = Arc::new(SharedDir::open(path).map_err(|e| map_err(e.into()))?);
+    Ok(Store::new(shared.clone(), shared, path.join("local").join("scratch")))
+}
+
 impl ChunkStore {
     /// The store of a directory: packs and values below `dir`, temporary files
     /// in `local/scratch` below it unless `opts.scratch` is set.
@@ -192,9 +203,10 @@ impl ChunkStore {
     /// tuning from the profile: a size that it changed stays, and the engine
     /// refuses a put that does not fit it.
     pub fn open_tuned(dir: &Path, opts: Options, tune: impl FnOnce(&mut Tuning)) -> Result<Self> {
-        let shared = Arc::new(SharedDir::open(dir).map_err(|e| map_err(e.into()))?);
-        let scratch = opts.scratch.clone().unwrap_or_else(|| dir.join("local").join("scratch"));
-        let mut store = Store::new(shared.clone(), shared, scratch);
+        let mut store = dir_store(dir)?;
+        if let Some(scratch) = &opts.scratch {
+            store.scratch = scratch.clone();
+        }
         tune(&mut store.t);
         Self::new(store, opts)
     }

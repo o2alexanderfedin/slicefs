@@ -1786,20 +1786,22 @@ mod tests {
             std::fs::write(p, data).unwrap();
         }
         let store = dir.path().join("store");
-        crate::seed::run_seed(&store, &src, None).unwrap();
-        if flag {
-            append_line(&store, RO_FLAG_LINE);
+        // The header is made once, with the test flag. A store "without" the
+        // flag is a store for which this build knows the flag.
+        crate::seed::run_seed_full(&store, &src, None, None, None, &[RO_FLAG_LINE.trim_end().to_string()]).unwrap();
+        if !flag {
+            header::testing::know_flag(&store, "test-ro-feature");
         }
         std::fs::create_dir_all(store.join("gc-tmp")).unwrap();
         std::fs::write(store.join("gc-tmp").join("bait"), b"x").unwrap();
         dir
     }
 
-    /// Append `line` to the header of `store`.
+    /// Make the flag `line` count again in the header of `store`: this build
+    /// does not know it (the header is not rewritten).
     fn append_line(store: &Path, line: &str) {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().append(true).open(store.join(header::FORMAT_FILE)).unwrap();
-        f.write_all(line.as_bytes()).unwrap();
+        assert_eq!(line, RO_FLAG_LINE);
+        header::testing::forget_flag(store, "test-ro-feature");
     }
 
     /// The start values of these tests: the commit timer with a short
@@ -2069,8 +2071,8 @@ mod tests {
         let dir = ro_fixture(true);
         let store = dir.path().join("store");
         let s = start(&store, &ro_args(), None).expect("start");
-        let node = header::parse(&store, &header::read(&store).unwrap().unwrap()).unwrap().node().unwrap();
-        std::fs::write(store.join(header::FORMAT_FILE), header::marker(chunk_store::DEFAULT_HASHER, node)).unwrap();
+        // A SliceFS that knows the flag: it decides the offline commands.
+        header::testing::know_flag(&store, "test-ro-feature");
         let results = [
             ("gc", crate::gc::gc_report(&store).map(drop).map_err(|e| e.to_string())),
         ];

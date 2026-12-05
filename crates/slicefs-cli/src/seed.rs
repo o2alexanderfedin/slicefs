@@ -25,10 +25,10 @@ use std::os::unix::fs::PermissionsExt;
 /// The `name` property of the default branch that `seed` makes.
 const DEFAULT_BRANCH_NAME: &str = "main";
 
-/// M20: `seed` into a directory whose `segments/` already holds a segment.
+/// M20: `seed` into a store that exists (its tag `sys/format` is there and
+/// its `segments/` already holds a segment).
 pub fn msg_store_has_data(store: &Path) -> String {
-    let store = store.display();
-    format!("{store} already holds a store (segments/ has data). seed makes a new store only: seed into a new directory.")
+    crate::header::msg_store_exists(store)
 }
 
 // POSIX type bits
@@ -69,6 +69,21 @@ pub fn run_seed_with_salt(
     profile: Option<ChunkProfile>,
     salt: Option<content::SaltOpt>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    run_seed_full(store_path, source_dir, hash, profile, salt, &[])
+}
+
+/// [`run_seed_with_salt`] with `lines`, the hidden `--format-line` options:
+/// header lines that a new store gets after its own lines (for the scripts that
+/// test unknown feature flags). The whole header is parsed before anything is
+/// written, so a bad line makes no store. An existing store ignores them.
+pub fn run_seed_full(
+    store_path: &Path,
+    source_dir: &Path,
+    hash: Option<&str>,
+    profile: Option<ChunkProfile>,
+    salt: Option<content::SaltOpt>,
+    lines: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
     // The exclusive store lock first, held to the end: seed writes a new
     // root (and with --hash, the header), so it must not run beside a
     // mount or an offline command (#201). The directory is made first so a
@@ -83,35 +98,36 @@ pub fn run_seed_with_salt(
         return Err(format!("source {} is not a directory", source_dir.display()).into());
     }
     std::fs::read_dir(source_dir).map_err(|e| format!("source {}: {e}", source_dir.display()))?;
-    // Then the existing-store check (seed makes a new store only): a salt or
-    // profile that differs is refused first (M18, M16), then a header that
-    // this build may not write (M1, M5, M6w), then a directory whose
-    // `segments/` holds a segment is refused (M20). Nothing is written: the
-    // header exists, or the check refuses.
-    if crate::mount::next_segment_id(&store_path.join("segments")) > 1 {
+    // Then the existing-store check (seed makes a new store only). The tag
+    // `sys/format` is looked at first and read only, so a refused seed writes
+    // nothing. A salt or profile that differs is refused first (M18, M16),
+    // then a header that this build may not write (M1, M5, M6w), then a store
+    // whose `segments/` holds a segment is refused (M20). A store that has the
+    // header and no segment is a seed that a crash stopped: it goes on.
+    if crate::header::read(store_path)?.is_some() && crate::mount::next_segment_id(&store_path.join("segments")) > 1 {
         content::check_seed_options(store_path, profile, salt)?;
         crate::header::check(store_path, crate::header::Want::Write)?;
         return Err(msg_store_has_data(store_path).into());
     }
-    // Then the store header: a new store gets it durably before `pack/`
-    // and `segments/` exist (with the hash of `--hash` and the profile of
-    // `--chunk-profile` and the salt of `--boundary-salt`); a store that
-    // this build may not write, or that has another profile or salt, is
-    // refused.
-    if let Some(line) = content::check_write_with_salt(store_path, hash, profile, salt)? {
+    // Then the store header: a new store gets it durably, as the tag
+    // `sys/format`, before any tree is written (with the hash of `--hash`, the
+    // profile of `--chunk-profile`, the salt of `--boundary-salt` and the
+    // lines of `--format-line`); a store that this build may not write, or
+    // that has another profile or salt, is refused.
+    if let Some(line) = content::check_write_full(store_path, hash, profile, salt, lines)? {
         println!("{line}");
     }
 
     // The node ID of the header, and the ref that owns the store: a UUIDv7
-    // of the time now with 10 random bytes.
-    let node_id = crate::header::check(store_path, crate::header::Want::Read)?
-        .header
+    // of the time now with 10 random bytes. The flags of the header are not
+    // decided here: the lines of `--format-line` are the caller's own.
+    let node_id = crate::header::read_parsed(store_path)?
         .and_then(|h| h.node())
         .ok_or("the store header has no node line")?;
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
     let owner = RefId::new_v7(now_ms, content::random_bytes::<10>()?);
 
-    let io = Arc::new(Mutex::new(content::store_io(store_path)?));
+    let io = Arc::new(Mutex::new(content::store_io_unchecked(store_path)?));
     let meta_store = DictMetadataStore::new(io.clone());
     meta_store.attach_refs(RefsInit { owner, node_id, head: None, registry: Registry::new() });
     let cs = Arc::clone(io.lock().unwrap().store());

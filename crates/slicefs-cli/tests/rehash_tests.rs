@@ -17,9 +17,9 @@ use chunk_store::{ChunkProfile, ObjectId};
 use metadata::segment::{load_store_from_segments, scan_store, scan_store_with_log};
 use metadata::store::{content_keys, referenced_roots, tree_nodes, DictMetadataStore};
 use metadata::wal::{create_wal, WalConfig};
-use slicefs_cli::content::{self, FORMAT, FORMAT_FILE, REHASH_TMP_DIR};
+use slicefs_cli::content::{self, FORMAT, REHASH_TMP_DIR};
 use slicefs_cli::filesystem::SliceFsFilesystem;
-use slicefs_cli::header::{self, HASH_SHA256_FLAG, HASH_SHA256_RELEASE, REHASH_DONE_FILE};
+use slicefs_cli::header::{self, HASH_SHA256_FLAG, HASH_SHA256_RELEASE};
 use slicefs_cli::rehash::{rehash_report_with, run_rehash, RehashArgs, Step};
 use slicefs_cli::seed::{run_seed, run_seed_with};
 use slicefs_traits::key::ObjectKey;
@@ -63,7 +63,12 @@ fn write_file(fs: &SliceFsFilesystem, parent: u64, name: &str, bytes: &[u8]) {
 }
 
 fn marker(store: &Path) -> String {
-    std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap()
+    common::header_text(store)
+}
+
+/// True when the copy `dst` is done: the create-once tag `sys/rehash-done`.
+fn is_done(dst: &Path) -> bool {
+    header::rehash_done(dst).unwrap()
 }
 
 /// The first line of the header, the node line and the `refs` flag of the
@@ -81,8 +86,7 @@ fn head(store: &Path) -> String {
 
 /// The node ID that the header of `store` records.
 fn node(store: &Path) -> [u8; 16] {
-    let text = std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap();
-    header::parse(store, &text).unwrap().node().expect("a node line")
+    header::parse(store, &marker(store)).unwrap().node().expect("a node line")
 }
 
 /// Names, sizes and BLAKE3 sums of every file of the store tree.
@@ -231,7 +235,7 @@ const NOT_DONE: &str = "is not done: run the same slicefs rehash command again";
 /// Every way to open `dst` is refused with the not-done text, and `dst` has
 /// no done marker.
 fn assert_refused_at_open(dst: &Path) {
-    assert!(!dst.join(REHASH_DONE_FILE).exists(), "no done marker");
+    assert!(!is_done(dst), "no done tag");
     let all = [
         err_text(content::open(dst)),
         err_text(content::open_read_only(dst)),
@@ -287,7 +291,7 @@ fn a_blake3_store_copies_to_sha256() {
     assert_eq!(tree(&store), files, "the source is the same, byte for byte");
     let node_text = header::node_hex(&node(&store));
     assert_eq!(marker(&dst), format!("{}hash sha256\nincompat {HASH_SHA256_FLAG} {HASH_SHA256_RELEASE}\nrehash-of {node_text}\n", head(&dst)));
-    assert!(dst.join(REHASH_DONE_FILE).exists());
+    assert!(is_done(&dst));
     assert!(!dst.join(REHASH_TMP_DIR).exists());
     assert_eq!(live_tags(&dst), BTreeSet::from([0x12]), "every live id has the SHA-256 tag");
     let (new_root, _) = load_store_from_segments(&dst.join("segments")).unwrap();
@@ -370,7 +374,7 @@ fn a_read_only_mount_does_not_stop_a_copy() {
     let files = tree(&store);
     let dst = copy(&store, "sha256");
     assert_eq!(tree(&store), files);
-    assert!(dst.join(REHASH_DONE_FILE).exists());
+    assert!(is_done(&dst));
     drop(lock);
 }
 
@@ -418,15 +422,18 @@ fn refuse_an_unknown_target() {
 }
 
 /// WR-01: a header write hash that this build does not know is refused in
-/// the checks, before any write; the dry-run refuses with the same text.
+/// the checks, before any write; the dry-run refuses with the same text. (A
+/// header is never rewritten, so the source is a store whose header names the
+/// hash `foo` under an id of BLAKE3-256: the line and the id disagree.)
 #[test]
 fn refuse_an_unknown_header_hash() {
     let dir = seeded_small();
-    let store = dir.path().join("store");
-    let m = marker(&store);
+    let m = marker(&dir.path().join("store"));
     assert!(m.contains("hash blake3-256\n"), "{m}");
-    std::fs::write(store.join(FORMAT_FILE), m.replace("hash blake3-256\n", "hash foo\n")).unwrap();
-    let parts = ["\"foo\"", "does not know"];
+    let store = dir.path().join("foo-store");
+    common::make_header(&store, &m.replace("hash blake3-256\n", "hash foo\n"));
+    std::fs::create_dir_all(store.join("segments")).unwrap();
+    let parts = ["hash foo", "blake3-256"];
     assert_refused_and_unchanged(&store, &parts, || refused(&store, "sha256", false));
     assert_eq!(refused(&store, "sha256", true), refused(&store, "sha256", false));
 }
@@ -867,7 +874,7 @@ fn assert_finished(dst: &Path, before: &Recorded) {
     let m = marker(dst);
     assert!(m.contains("hash sha256\n") && m.contains(&format!("incompat {HASH_SHA256_FLAG} ")), "{m}");
     assert!(m.contains("rehash-of "), "{m}");
-    assert!(dst.join(REHASH_DONE_FILE).exists());
+    assert!(is_done(dst));
     assert!(!dst.join(REHASH_TMP_DIR).exists());
     assert_eq!(seg_tmps(dst), Vec::<String>::new());
 }
@@ -889,7 +896,7 @@ fn crash_after_each_step_then_rerun() {
         assert_eq!(tree(&store), files, "{step:?}: the source is not changed");
         match step {
             Step::Checked => assert!(!dst.exists(), "nothing is written before the first step"),
-            Step::Done => assert!(dst.join(REHASH_DONE_FILE).exists()),
+            Step::Done => assert!(is_done(&dst)),
             _ => {
                 let m = marker(&dst);
                 assert!(m.contains("hash sha256\n") && m.contains("rehash-of "), "{step:?}: {m}");
@@ -1410,4 +1417,55 @@ fn root_list_shows_the_new_parent_of_a_clone_in_the_copy() {
     assert!(after["parent"].as_str().unwrap().starts_with("12"), "{after}");
     assert_eq!(after["parent"], after["target"], "the parent has the new hash of the seed commit");
     assert_eq!(listed(&store, "dev"), before, "the source still lists the old hash");
+}
+
+/// The copy is not done until the create-once tag `sys/rehash-done` exists, and
+/// the tag is the last thing that the command makes: after the switch segment
+/// the copy is still refused at every open; after the tag it opens and is
+/// complete. A rerun of a done copy changes nothing.
+#[test]
+fn a_rehash_copy_is_refused_until_sys_rehash_done() {
+    let dir = seeded_store();
+    let store = dir.path().join("store");
+    let dst = copy_path(&store);
+    let before = record(&store);
+    let e = stopped_run(&store, Some(Step::Switched));
+    assert!(e.contains("test hook"), "{e}");
+    // The header is there, with the rehash-of line; the switch segment is
+    // written; the tag is not.
+    assert!(marker(&dst).contains("rehash-of "), "{}", marker(&dst));
+    assert!(!segment_names(&dst).is_empty(), "the switch segment is written");
+    assert!(!is_done(&dst));
+    assert_refused_at_open(&dst);
+    // The tag is made last.
+    let e = stopped_run(&store, Some(Step::Done));
+    assert!(e.contains("test hook"), "{e}");
+    assert!(is_done(&dst));
+    let tag = chunk_store::engine::dir_store(&dst).unwrap().tag(header::REHASH_DONE_TAG).unwrap();
+    assert_eq!(tag.kind, metadata::kinds::K_CHUNK, "the tag names a plain object");
+    same_store(&before, &dst);
+    content::open_read_only(&dst).unwrap();
+    // Run again: the copy is done, so nothing changes.
+    let files = tree(&dst);
+    let report = rehash(&store, "sha256", false);
+    assert!(report.contains("is done already") && report.contains(header::REHASH_DONE_TAG), "{report}");
+    assert_eq!(tree(&dst), files);
+}
+
+/// A crash between the first write of the header of the copy and its publish
+/// leaves engine directories and maybe a pack, but no tag, no branch and no
+/// segment: the copy is new, and the same command makes it.
+#[test]
+fn a_copy_with_engine_directories_and_no_header_is_new() {
+    let dir = seeded_small();
+    let store = dir.path().join("store");
+    let dst = copy_path(&store);
+    std::fs::create_dir_all(dst.join("pack")).unwrap();
+    std::fs::write(dst.join("pack").join("orphan"), b"x").unwrap();
+    drop(chunk_store::engine::dir_store(&dst).unwrap());
+    assert!(header::read(&dst).unwrap().is_none());
+    let report = rehash(&store, "sha256", false);
+    assert!(report.contains("copied into"), "{report}");
+    assert!(is_done(&dst));
+    assert!(marker(&dst).contains("rehash-of "));
 }

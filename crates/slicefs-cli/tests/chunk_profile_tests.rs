@@ -2,6 +2,8 @@
 //! FastCDC profile in its header, every open of the content store uses it,
 //! and another profile on an existing store is refused with no change.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -39,7 +41,7 @@ fn node(store: &Path) -> [u8; 16] {
 }
 
 fn format(store: &Path) -> String {
-    std::fs::read_to_string(store.join(FORMAT_FILE)).unwrap()
+    common::header_text(store)
 }
 
 #[test]
@@ -152,8 +154,13 @@ fn source(dir: &Path) -> PathBuf {
 
 /// A store at `<dir>/store` seeded with the 16/64/256 KiB profile.
 fn seeded_large(dir: &Path) -> PathBuf {
+    seeded_large_with(dir, &[])
+}
+
+/// [`seeded_large`], where the header also has `lines`.
+fn seeded_large_with(dir: &Path, lines: &[String]) -> PathBuf {
     let store = dir.join("store");
-    seed::run_seed_with(&store, &source(dir), None, Some(large())).unwrap();
+    seed::run_seed_full(&store, &source(dir), None, Some(large()), None, lines).unwrap();
     store
 }
 
@@ -204,7 +211,7 @@ fn a_failed_seed_does_not_fix_the_profile() {
     std::fs::write(&file, b"not a dir").unwrap();
     for bad in [dir.path().join("missing"), file] {
         let err = seed::run_seed_with(&store, &bad, None, Some(large())).unwrap_err().to_string();
-        for part in [FORMAT_FILE, "pack", "segments"] {
+        for part in [FORMAT_FILE, "pack", "name", "segments"] {
             assert!(!store.join(part).exists(), "{part} after a failed seed from {}", bad.display());
         }
         assert!(err.contains(&bad.display().to_string()), "the error names the source: {err}");
@@ -261,10 +268,7 @@ fn mount_checks_the_profile() {
 #[test]
 fn a_read_only_mount_refuses_another_profile() {
     let dir = TempDir::new().unwrap();
-    let (store, p) = (seeded_large(dir.path()), large());
-    let mut f = std::fs::OpenOptions::new().append(true).open(store.join(FORMAT_FILE)).unwrap();
-    std::io::Write::write_all(&mut f, b"ro_compat test-ro-feature r-test\n").unwrap();
-    drop(f);
+    let (store, p) = (seeded_large_with(dir.path(), &["ro_compat test-ro-feature r-test".to_string()]), large());
     let before = tree(&store);
     let other = StartArgs { chunk_profile: Some(ChunkProfile::DEFAULT), ..Default::default() };
     let err = start(&store, &other, None).err().expect("another profile is refused").to_string();

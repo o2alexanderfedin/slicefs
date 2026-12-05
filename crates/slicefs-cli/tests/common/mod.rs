@@ -249,3 +249,30 @@ pub fn damage_object(store: &Path, id: &chunk_store::ObjectId) -> (PathBuf, Vec<
     }
     panic!("no record of {id:?} could be damaged");
 }
+
+/// The header text of `store`: the object under the tag `sys/format`.
+pub fn header_text(store: &Path) -> String {
+    slicefs_cli::header::read(store).unwrap().expect("the store has a header")
+}
+
+/// Make the store directory `dir` with the header `text` and nothing else, with
+/// the hash that the `hash` line of the text names. For a test that needs a
+/// header that `seed` does not write (a header is never rewritten).
+pub fn make_header(dir: &Path, text: &str) {
+    let hasher = text
+        .lines()
+        .find_map(|l| l.strip_prefix("hash "))
+        .and_then(chunk_store::hasher_by_name)
+        .unwrap_or(chunk_store::DEFAULT_HASHER);
+    make_header_with(dir, hasher, text);
+}
+
+/// [`make_header`] with the hash `hasher` for the id of the header object, whatever
+/// the text says (a test of a `hash` line that does not match its id).
+pub fn make_header_with(dir: &Path, hasher: &'static dyn chunk_store::ObjectHasher, text: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut engine = chunk_store::engine::dir_store(dir).unwrap();
+    engine.hasher = hasher;
+    slicefs_cli::header::create_text(dir, &engine, text).unwrap();
+}
+

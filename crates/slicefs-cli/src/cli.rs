@@ -213,6 +213,11 @@ pub enum Cmd {
         /// an existing store refuses another salt.
         #[arg(long, value_name = "random|HEX", value_parser = crate::content::parse_boundary_salt)]
         boundary_salt: Option<SaltOpt>,
+        /// Test hook: a line to add to the header of a new store, for example
+        /// `incompat test-new-feature r-test`. Repeat it for more lines. The
+        /// scripts use it to make a store with an unknown feature flag.
+        #[arg(long = "format-line", value_name = "LINE", hide = true)]
+        format_line: Vec<String>,
     },
 
     /// Run the ref expiry pass on a SliceFS block store.
@@ -674,7 +679,8 @@ mod tests {
     fn test_seed() {
         let cli = Cli::try_parse_from(["slicefs", "seed", "/data", "/src"]).unwrap();
         match cli.command {
-            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt } => {
+            Cmd::Seed { store, source_dir, hash, chunk_profile, boundary_salt, format_line } => {
+                assert!(format_line.is_empty(), "no --format-line: the header has no extra line");
                 assert_eq!(store, PathBuf::from("/data"));
                 assert_eq!(source_dir, PathBuf::from("/src"));
                 assert!(hash.is_none(), "no --hash: keep the store's recorded hash");
