@@ -256,7 +256,7 @@ fn the_node_store_has_the_salt_of_the_header() {
     assert_eq!(store_io_read_only(&plain).unwrap().tree_config().salt(), None);
 }
 
-/// A rehash of a salted store rebuilds its manifest tree with the salt:
+/// A rehash copy of a salted store rebuilds its manifest tree with the salt:
 /// the new tree is the salted build of its own entries.
 #[test]
 fn a_rehash_keeps_salted_trees() {
@@ -264,8 +264,9 @@ fn a_rehash_keeps_salted_trees() {
     let store = dir.path().join("store");
     seed::run_seed_with_salt(&store, &big_source(dir.path()), None, None, Some(value(HEX_A))).unwrap();
     let (before, _) = manifest_tree(&store);
-    rehash_report_with(&RehashArgs::new(&store, "sha256", false), &mut |_| {}).unwrap();
-    let (root, entries) = manifest_tree(&store);
+    let dst = dir.path().join("copy");
+    rehash_report_with(&RehashArgs::new(&store, Some(&dst), Some("sha256"), false), &mut |_| {}).unwrap();
+    let (root, entries) = manifest_tree(&dst);
     assert_ne!(root, before);
     assert_eq!(root.tag(), 0x12, "a tree of the target hash");
     assert_eq!(root, built_root(&entries, Some(salt_a()), "sha256"));

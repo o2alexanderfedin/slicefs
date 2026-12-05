@@ -84,8 +84,8 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Cmd::Rehash { to, dry_run, store } => {
-            if let Err(e) = rehash::run_rehash(&store, &to, dry_run) {
+        Cmd::Rehash { to, chunk_profile, dry_run, src, dst } => {
+            if let Err(e) = rehash::run_rehash(&src, dst.as_deref(), to.as_deref(), chunk_profile, dry_run) {
                 if json {
                     eprintln!("{}", json_error(&*e));
                 } else {

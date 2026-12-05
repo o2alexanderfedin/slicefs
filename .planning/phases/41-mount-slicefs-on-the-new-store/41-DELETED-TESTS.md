@@ -7,117 +7,6 @@ same file in the base branch.
 
 | plan | file | test | removed feature |
 |------|------|------|-----------------|
-| 41-05 | crates/chunk-store/src/file.rs | a_splice_over_zeros_gives_the_key_of_a_full_write_for_each_profile | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/chunk-store/src/file.rs | zero_runs_cut_at_max_for_each_profile | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/chunk-store/src/hash_tests.rs | a_new_write_hash_keeps_old_objects_readable | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/chunk-store/src/hash_tests.rs | an_older_pack_format_is_refused | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/chunk-store/src/hash_tests.rs | an_unknown_hash_tag_is_an_error | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/chunk-store/src/hash_tests.rs | every_known_hasher_round_trips | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/chunk-store/src/hash_tests.rs | gc_keeps_live_objects_of_both_hashes | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/chunk-store/tests/profile_tests.rs | an_old_reader_reads_a_store_of_another_profile | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/chunk-store/tests/profile_tests.rs | bad_profiles_are_refused | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/chunk-store/tests/profile_tests.rs | golden_cut_points | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/chunk-store/tests/profile_tests.rs | the_five_profiles_and_the_limits_are_accepted | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/chunk-store/tests/profile_tests.rs | the_max_is_at_most_1_mib | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/chunk-store/tests/profile_tests.rs | two_profiles_in_one_process_read_back_byte_for_byte | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/chunk-store/tests/profile_tests.rs | zero_chunks_of_each_store_need_no_store_read | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/registry.rs | remap_targets_maps_the_parent_too | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/map.rs | a_missing_key_is_none_and_an_inserted_key_is_found | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/map.rs | cache_only_forgets_but_never_lies | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/map.rs | entries_survive_growth | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/map.rs | the_cache_stays_fixed_while_entries_grow | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/map.rs | the_kind_is_part_of_the_key | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/mod.rs | a_damaged_object_stops_the_run | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/mod.rs | a_file_byte_equal_to_a_node_gets_both_translations | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/mod.rs | a_manifest_tree_rehashes_under_the_target_tag | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/mod.rs | a_root_rehashes_to_the_same_tree | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/mod.rs | a_stale_refcount_is_dropped_and_counted | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/mod.rs | a_target_tag_value_is_kept | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/mod.rs | an_unknown_tag_stops_the_run | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/mod.rs | an_xattr_tree_rehashes_with_its_spilled_values | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/mod.rs | dry_run_writes_nothing_and_counts | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/mod.rs | new_objects_survive_a_crash_after_sync | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/mod.rs | progress_is_called_with_running_stats | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/mod.rs | shared_values_are_rewritten_once | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/mod.rs | stop_after_values_stops_the_run | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/metadata/src/rehash/mod.rs | two_old_keys_of_one_content_merge_their_counts | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/object-core/src/hash.rs | sha256_golden_vectors | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/object-core/src/hash.rs | sha256_speed | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/cli.rs | rehash_parses_to_and_dry_run | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/cli.rs | rehash_refuses_an_unknown_hash | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/cli.rs | test_chunk_profile_flag | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/cli.rs | test_hash_flag | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/content.rs | a_refused_profile_is_named_once_in_kib | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/content.rs | parse_chunk_profile_refuses_bad_values | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/content.rs | parse_chunk_profile_takes_whole_kib | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/header.rs | a_bad_chunks_line_is_refused | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/header.rs | a_chunks_line_needs_the_flag_and_the_flag_needs_the_line | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/header.rs | a_profile_header_round_trips | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/header.rs | a_rewrite_keeps_the_boundary_salt_line | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/header.rs | compat_flags_and_unknown_lines_are_kept_on_rewrite | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/header.rs | hash_sha256_needs_the_incompat_flag | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/header.rs | marker_of_sha256_has_the_flag | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/header.rs | the_hash_sha256_flag_must_be_incompat | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/header.rs | the_hash_sha256_flag_without_the_line_is_valid | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/rehash.rs | a_live_commit_keeps_only_its_live_parents | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/rehash.rs | parents_first_ends_on_a_cycle | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/rehash.rs | parents_first_on_a_long_chain_and_wide_commits | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/rehash.rs | parents_first_puts_each_live_parent_before_its_child | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/src/scrub.rs | test_scrub_verifies_objects_of_both_hashes | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/boundary_salt_tests.rs | a_rehash_keeps_salted_trees | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | a_default_store_keeps_the_header_of_today | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | a_failed_seed_does_not_fix_the_profile | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | a_hash_change_keeps_the_chunk_profile | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | a_read_only_mount_refuses_another_profile | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | a_store_made_with_a_profile_seeds_with_it | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | another_profile_on_an_existing_store_is_refused | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | mount_checks_the_profile | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | seed_refuses_another_profile_and_changes_nothing | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | seed_with_a_profile_makes_the_store_with_it | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/chunk_profile_tests.rs | two_profiles_through_the_file_system | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/cli_error_tests.rs | rehash_of_a_missing_store_is_an_error | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/hash_change_tests.rs | a_new_write_hash_keeps_old_files_and_lookups | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/hash_change_tests.rs | seed_hash_is_recorded_and_unknown_names_are_refused | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/hash_change_tests.rs | seed_hash_on_a_new_store_prints_no_change_line | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/hash_change_tests.rs | sha256_ensure_hash_flag_writes_only_the_flag | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/hash_change_tests.rs | sha256_flag_stays_after_the_hash_goes_back | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/hash_change_tests.rs | sha256_mount_hash_change_writes_the_flag_with_the_hash_line | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/hash_change_tests.rs | sha256_seed_records_the_flag_and_tags_every_object | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/registry_gc_tests.rs | rehash_keeps_every_ref | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | a_blake3_store_rehashes_to_sha256 | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | a_chain_after_a_stop_at_each_step_then_rerun | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | a_moved_parent_gives_a_new_child_commit | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | a_rehash_keeps_the_new_head_commit_and_a_mount_accepts_it | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | a_rehash_moves_a_ref_to_the_new_head_commit | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | a_second_run_finds_nothing_to_rewrite | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | a_store_with_a_tag_rehashes_every_ref_to_sha256 | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | a_store_with_only_target_objects_gets_the_header_line | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | a_three_level_chain_is_rewritten_parents_first | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | a_writable_open_removes_a_stale_rehash_tmp | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | crash_after_each_step_then_rerun | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | crash_inside_the_rewrite_then_rerun | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | crash_with_a_stale_seg_tmp_then_rerun | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | crash_with_old_segments_left_after_the_switch | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | dry_run_changes_nothing_and_reports_an_estimate | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | dry_run_counts_equal_the_real_run | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | dry_run_refuses_like_a_real_run | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | progress_lines_come_at_each_step | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | refuse_a_path_with_no_store | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | refuse_an_unknown_header_hash | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | refuse_an_unknown_target | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | refuse_while_the_store_lock_is_held_exclusive | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | refuse_while_the_store_lock_is_held_shared | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | refuse_with_a_mount_lock_file | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | refuse_with_write_log_records_after_the_last_root | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | rehash_refuses_a_ref_whose_commit_is_missing | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | report_has_the_counts_and_bytes_freed | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | root_list_shows_the_new_parent_of_a_clone_after_a_rehash | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | round_trip_blake3_to_sha256_and_back | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | round_trip_large_profile_keys_equal_fresh_writes | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | round_trip_mixed_store_ends_with_one_hash | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | round_trip_sha256_to_blake3_and_back | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/rehash_tests.rs | verify_a_damaged_object_stops_before_the_switch | restored by revert of #319 (owner, 2026-12-04) |
-| 41-05 | crates/slicefs-cli/tests/store_header_tests.rs | ro_compat_mount_refuses_hash | restored by revert of #319 (owner, 2026-12-04) |
 | 41-07 | crates/slicefs-cli/src/gc.rs | a_sorter_io_error_in_the_mark_fails_the_gc_and_deletes_nothing | old GC mark and sweep of `slicefs gc` |
 | 41-07 | crates/slicefs-cli/tests/pin_expiry_tests.rs | pin_add_refuses_a_commit_that_is_not_whole | old GC sweep (space freed by `slicefs gc`) |
 | 41-07 | crates/metadata/src/gc/mod.rs | a_mark_that_fits_in_ram_makes_no_temp_file | old GC mark (exact and partitioned mark, temp space estimate) |
@@ -215,3 +104,20 @@ same file in the base branch.
 | 41-07 | crates/slicefs-cli/tests/root_commands_tests.rs | log_stops_at_a_pruned_parent | old GC sweep (`root delete --gc`, a GC freeing a parent commit) |
 | 41-07 | crates/slicefs-cli/tests/scrub_report_tests.rs | a_pruned_parent_gives_no_scrub_finding | old GC sweep (a GC freeing a parent commit) |
 | 41-07 | crates/slicefs-cli/tests/scrub_report_tests.rs | root_log_fails_on_a_parent_that_a_ref_names_and_that_is_gone | old GC sweep (a GC freeing a parent commit) |
+| 41-33 | crates/metadata/src/rehash/mod.rs | a_manifest_tree_rehashes_under_the_target_tag | renamed to a_manifest_tree_copies_under_the_target_tag (rehash writes a copy) |
+| 41-33 | crates/metadata/src/rehash/mod.rs | a_root_rehashes_to_the_same_tree | renamed to a_root_copies_to_the_same_tree (rehash writes a copy) |
+| 41-33 | crates/metadata/src/rehash/mod.rs | a_target_tag_value_is_kept | in-place rule "a value with the target tag is kept as it is"; replaced by a_value_with_the_target_tag_is_written_to_the_copy |
+| 41-33 | crates/metadata/src/rehash/mod.rs | an_xattr_tree_rehashes_with_its_spilled_values | renamed to an_xattr_tree_copies_with_its_spilled_values (rehash writes a copy) |
+| 41-33 | crates/metadata/src/rehash/mod.rs | shared_values_are_rewritten_once | renamed to shared_values_are_copied_once (rehash writes a copy) |
+| 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | a_blake3_store_rehashes_to_sha256 | renamed to a_blake3_store_copies_to_sha256 (rehash writes a copy) |
+| 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | a_moved_parent_gives_a_new_child_commit | in-place rewrite that keeps a tree of the target hash; a copy writes every commit (the parent links are tested by a_three_level_chain_is_copied_parents_first) |
+| 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | a_second_run_finds_nothing_to_rewrite | in-place second run; replaced by a_second_run_on_a_done_copy_changes_nothing |
+| 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | a_store_with_a_tag_rehashes_every_ref_to_sha256 | renamed to a_store_with_a_tag_copies_every_ref_to_sha256 (rehash writes a copy) |
+| 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | a_store_with_only_target_objects_gets_the_header_line | in-place rehash that only sets the header hash line; a copy writes a new store |
+| 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | a_three_level_chain_is_rewritten_parents_first | renamed to a_three_level_chain_is_copied_parents_first (rehash writes a copy) |
+| 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | crash_inside_the_rewrite_then_rerun | renamed to crash_inside_the_copy_then_rerun (rehash writes a copy) |
+| 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | crash_with_old_segments_left_after_the_switch | in-place switch that leaves the old segments; replaced by crash_after_the_switch_then_rerun_leaves_one_segment |
+| 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | refuse_while_the_store_lock_is_held_shared | a copy only reads the source, so a shared lock does not stop it; replaced by a_read_only_mount_does_not_stop_a_copy |
+| 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | root_list_shows_the_new_parent_of_a_clone_after_a_rehash | renamed to root_list_shows_the_new_parent_of_a_clone_in_the_copy (rehash writes a copy) |
+| 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | round_trip_mixed_store_ends_with_one_hash | renamed to round_trip_mixed_store_copies_to_one_hash (rehash writes a copy) |
+| 41-33 | crates/slicefs-cli/tests/rehash_tests.rs | verify_a_damaged_object_stops_before_the_switch | renamed to a_read_error_in_the_source_fails_and_leaves_dst_not_done (rehash writes a copy) |
