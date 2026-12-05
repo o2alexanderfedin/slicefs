@@ -31,6 +31,11 @@ created: "2026-12-04"
 | INT-05 | replay, cover, takeover, lease, crash rounds | unit + Docker | `cargo test -p metadata --test commit_crash_tests`; `cargo test -p storage-engine --test takeover`; `scripts/docker-linux-test/run.sh crash kill` (CRASH_ROUNDS small by hand) ; `run.sh verify` | partly |
 | INT-06 | no engine call under a `Store` lock | debug-build check over the full suite | `cargo test --workspace` (debug) with the check on; plus a unit test that violates it and expects the panic | Wave 0 |
 | INT-07 | bounded memory on local and emulator | integration | `cargo test -p chunk-store --test front_bounded_memory --release` (local); `scripts/storage-s3/emulator.sh test versitygw` (emulator, new test `front_bounded_memory`) | Wave 0 |
+| INT-01 (owner order 2026-12-04) | one hash per store: engine on SHA-256 and BLAKE3 | unit | `cargo test -p storage-engine --test hashes` | plan 41-30 |
+| INT-01 (owner order 2026-12-04) | objects and chunks up to 16 MiB, 64 MiB packs | unit | `cargo test -p storage-engine --test big_objects`; `cargo test -p chunk-store --test front_parity` (cases BLAKE3, SHA-256, 1/4/16 MiB) | plans 41-31, 41-32 |
+| INT-01 (owner order 2026-12-04) | `slicefs rehash` writes a copy with another hash or profile; crash and rerun | integration | `cargo test -p slicefs-cli --test rehash_tests --test hash_change_tests --test chunk_profile_tests`; `cargo test -p metadata rehash` | plan 41-33; refs in 41-34 |
+| INT-01 (owner order 2026-12-04) | `sys/format` keeps hash and profile; the store hasher comes from its id | integration | `cargo test -p slicefs-cli --test store_header_tests --test engine_layout_tests` | plan 41-16 |
+| INT-07 (owner order 2026-12-04) | peak RSS below 512 MiB with 16 MiB chunks | integration | `cargo test -p chunk-store --test front_bounded_memory` (`front_16mib_chunks_8_writers_stay_below_512mib`, Linux) | plan 41-10; real mount in 41-27 |
 | criterion 3 | two machines on VersityGW and RustFS | Docker | `scripts/docker-linux-test/two-machine.sh versitygw` and `... rustfs` | Wave 0 |
 | criterion 5 | per PR gates | CI | `scripts/safety/clippy.sh`; `scripts/docker-linux-test/run.sh coverage` with `COVERAGE_FLOOR=95.00`; `scripts/storage-s3/check-daemon.sh`; `cargo build -p slicefs-cli --features s3` | exist |
 
@@ -42,7 +47,7 @@ created: "2026-12-04"
 ## Wave 0 Gaps
 - [ ] `crates/object-core` crate and re-exports (PR 0a)
 - [ ] `crates/storage/src/mem_shared.rs` + conformance run (PR 0f)
-- [ ] `crates/chunk-store/tests/front_parity.rs`, `bounded_memory.rs` (PR 1a)
+- [ ] `crates/chunk-store/tests/front_parity.rs`, `front_bounded_memory.rs` (plans 41-09, 41-10, 41-32)
 - [ ] fault-ledger tests and the name-check script
 - [ ] `scripts/docker-linux-test/two-machine.sh` + compose file; `slicefs-store bucket create`
 - [ ] `Refs` wrong-kind and long-manifest GC tests (PR 2)
@@ -56,6 +61,7 @@ created: "2026-12-04"
 | Behavior | Requirement | Why Manual | Test Instructions |
 |----------|-------------|------------|-------------------|
 | Full crash rounds (`run.sh crash kill` with the default round count) | INT-05 | long run, by hand or on main only (owner rule: long tests by hand) | `scripts/docker-linux-test/run.sh crash kill` in Docker |
+| Owner limits on the real mount, also with 16 MiB chunks and 8 writers | INT-07, owner order 2026-12-04 | writes 10 GiB in Docker; by hand | `scripts/docker-linux-test/run.sh limits dir`, the same with `LIMITS_PROFILE=1M/4M/16M LIMITS_WRITERS=8`, then `limits.sh verdict` (plan 41-27) |
 | QUAL-02 indicative A/B speed per PR | QUAL-02 (Phase 43) | the BASE-01 baseline is deferred | run `chunk-bench`/`index-bench` before and after in Docker; record in the PR |
 
 ---

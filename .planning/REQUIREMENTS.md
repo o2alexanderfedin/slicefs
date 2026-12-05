@@ -45,7 +45,7 @@
 
 ### Integration (INT)
 
-- [ ] **INT-01**: The chosen traits are in the product code: `storage` and `storage-engine` (design C), with `SharedDir` as the local backend and `ChunkStore` as a front over the engine. (Amended 2026-12-04, owner: the store format changes to FORMAT 10; punch, SHA-256 stores and non-default chunk profiles are removed.)
+- [ ] **INT-01**: The chosen traits are in the product code: `storage` and `storage-engine` (design C), with `SharedDir` as the local backend and `ChunkStore` as a front over the engine. (Amended 2026-12-04, owner: the store format changes to FORMAT 10; punch is removed. Second amendment 2026-12-04, owner: SHA-256 and BLAKE3 stores, `slicefs rehash` and chunk profiles with chunks up to 16 MiB stay supported on the new engine; one hash per store, kept in the format record; peak RSS stays below 512 MiB with 16 MiB chunks.)
 - [ ] **INT-02**: Pack data moves to engine packs, and the Idx, Run, Manifest and Trust files leave the store, in a sequence of PRs with all tests green. (Amended 2026-12-04, owner.)
 - [ ] **INT-03**: The fault mock runs the new traits. Each `MemIo` fault switch of the BASE-02 inventory is kept or re-targeted to the engine fault backend, except the 2 punch switches, which are retired with punch; each kept or re-targeted switch has a test that fails when the fault is removed. (Amended 2026-12-04, owner.)
 - [ ] **INT-04**: A fault mock for the log side exists before the log moves.
