@@ -3,6 +3,7 @@
 //! old store does not have (the error map, the lost lease, the read-only front).
 
 use chunk_store::engine::{EngineStore, FrontOptions};
+use chunk_store::hash::Sha256;
 use chunk_store::{Blake3_256, ChunkStore, Error, ObjectHasher, ObjectId, Options};
 use std::path::Path;
 use tempfile::TempDir;
@@ -58,6 +59,31 @@ fn engine_store_round_trip_on_a_directory() {
         s.close().unwrap();
     }
     let s = EngineStore::open_dir(dir.path(), FrontOptions::default()).unwrap();
+    for (id, data) in &want {
+        assert_eq!(&s.read(id).unwrap(), data);
+    }
+    s.close().unwrap();
+}
+
+#[test]
+fn engine_store_round_trip_on_sha256() {
+    let dir = TempDir::new().unwrap();
+    let opts = || FrontOptions { hasher: &Sha256, ..FrontOptions::default() };
+    let mut want: Vec<(ObjectId, Vec<u8>)> = Vec::new();
+    {
+        let s = EngineStore::open_dir(dir.path(), opts()).unwrap();
+        assert_eq!(s.hasher().name(), Sha256.name());
+        for i in 0..1000u64 {
+            let data = random(64 + (i as usize % 300), i + 1);
+            let id = s.put(&data).unwrap();
+            assert_eq!(id.tag(), 0x12, "object {i} has a SHA-256 id");
+            assert_eq!(id, Sha256.id(&data));
+            want.push((id, data));
+        }
+        s.sync().unwrap();
+        s.close().unwrap();
+    }
+    let s = EngineStore::open_dir(dir.path(), opts()).unwrap();
     for (id, data) in &want {
         assert_eq!(&s.read(id).unwrap(), data);
     }
@@ -331,7 +357,7 @@ fn the_read_only_front_refuses_writes_and_makes_no_lease() {
         id
     };
     assert!(leases_of(&m).is_empty(), "the writer gave its lease back");
-    let r = EngineStore::read_only(store).unwrap();
+    let r = EngineStore::read_only(store, chunk_store::DEFAULT_HASHER, chunk_store::ChunkProfile::DEFAULT).unwrap();
     assert!(leases_of(&m).is_empty(), "a reader makes no lease");
     assert_eq!(r.read(&id).unwrap(), random(900, 5));
     assert!(r.contains(&id));

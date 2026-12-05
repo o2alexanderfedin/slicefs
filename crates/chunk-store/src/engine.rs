@@ -9,6 +9,14 @@
 //!
 //! The front is beside the old [`crate::ChunkStore`]. Nothing calls it yet.
 //!
+//! # Hash and chunk profile
+//!
+//! A store has one hash and one chunk profile, fixed when it is made. The
+//! caller takes both from the header of the store and gives them in
+//! [`FrontOptions`]. The front sets the hasher of the engine store from them,
+//! and the sizes of the engine from the profile (`Tuning::for_chunk_max`), so
+//! a profile with chunks up to 16 MiB works.
+//!
 //! # Errors
 //!
 //! [`map_err`] decides what a user sees. A backend that fails is `Io`, never
@@ -17,7 +25,8 @@
 //!
 //! # Differences from the old store
 //!
-//! - An object is at most `Tuning::max_object` (1 MiB) bytes: a longer one is
+//! - An object is at most `Tuning::max_object` bytes (1 MiB, or the max chunk
+//!   of the profile when that is more; at most 16 MiB): a longer one is
 //!   `TooLarge`. The old store refuses only objects near 4 GiB.
 //! - The zstd level 0 is the default level of zstd (3), not "no compression".
 //! - [`EngineStore::stored_len`] is the length of the object, not of its stored
@@ -33,7 +42,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use storage::mem_shared::MemShared;
 use storage::{ErrorKind, SharedDir};
-use storage_engine::{Reader, Store, Writer};
+use storage_engine::{Reader, Store, Tuning, Writer};
 
 /// The text of each write after the lease was lost.
 const LOST: &str = "the lease of the store is lost, so it writes no more; open the store again";
@@ -48,11 +57,23 @@ pub struct FrontOptions {
     pub scratch: Option<PathBuf>,
     /// Open to read only: no lease, and each write is an error.
     pub read_only: bool,
+    /// The hash of the IDs of new objects: the hash of the store. The caller
+    /// takes it from the header of the store.
+    pub hasher: &'static dyn ObjectHasher,
+    /// The chunk profile of the store. Its max chunk (at most 16 MiB) sets the
+    /// sizes of the engine. The caller takes it from the header of the store.
+    pub profile: ChunkProfile,
 }
 
 impl Default for FrontOptions {
     fn default() -> Self {
-        FrontOptions { zstd_level: 1, scratch: None, read_only: false }
+        FrontOptions {
+            zstd_level: 1,
+            scratch: None,
+            read_only: false,
+            hasher: DEFAULT_HASHER,
+            profile: ChunkProfile::DEFAULT,
+        }
     }
 }
 
@@ -73,6 +94,10 @@ pub struct EngineStore {
     failed: AtomicBool,
     /// The zstd level of the writer.
     level: AtomicI32,
+    /// The hash of the store.
+    hasher: &'static dyn ObjectHasher,
+    /// The chunk profile of the store.
+    profile: ChunkProfile,
     /// The zero chunk, made at the first call.
     zero: OnceLock<(Vec<ObjectId>, Vec<u8>)>,
     /// A directory that this front made, and removes at the end.
@@ -124,9 +149,20 @@ impl EngineStore {
     }
 
     /// A front over a store. `opts.read_only` gives a reader of every pack.
-    /// The zstd level of `opts` replaces the one of the tuning of the store.
+    /// The zstd level, the hasher and the profile of `opts` replace those of
+    /// the store. The sizes of the tuning follow the max chunk of the profile
+    /// (`Tuning::for_chunk_max`): a size that the caller changed from the
+    /// default stays, and the engine refuses a put that does not fit it.
     pub fn new(mut store: Store, opts: FrontOptions) -> Result<Self> {
         std::fs::create_dir_all(&store.scratch)?;
+        store.hasher = opts.hasher;
+        let (default, sized) = (Tuning::default(), Tuning::for_chunk_max(opts.profile.max()));
+        if store.t.max_object == default.max_object {
+            store.t.max_object = sized.max_object;
+        }
+        if store.t.pack_bytes == default.pack_bytes {
+            store.t.pack_bytes = sized.pack_bytes;
+        }
         let engine = if opts.read_only {
             Engine::Read(Box::new(Reader::open_all(&store).map_err(map_err)?))
         } else {
@@ -136,12 +172,13 @@ impl EngineStore {
             store.t.zstd_level = opts.zstd_level;
             Engine::Write(Box::new(RwLock::new(Some(Writer::open(&store).map_err(map_err)?))))
         };
-        Ok(Self::made(engine, store, None))
+        Ok(Self::made(engine, store, opts.hasher, opts.profile, None))
     }
 
-    /// A front that only reads: a reader of every pack, and no lease.
-    pub fn read_only(store: Store) -> Result<Self> {
-        Self::new(store, FrontOptions { read_only: true, ..FrontOptions::default() })
+    /// A front that only reads: a reader of every pack, and no lease. The
+    /// hasher and the profile are those of the store.
+    pub fn read_only(store: Store, hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> Result<Self> {
+        Self::new(store, FrontOptions { read_only: true, hasher, profile, ..FrontOptions::default() })
     }
 
     /// A store in RAM, with a temporary directory that goes with it.
@@ -155,9 +192,24 @@ impl EngineStore {
         Ok(me)
     }
 
-    fn made(engine: Engine, store: Store, owned_scratch: Option<PathBuf>) -> Self {
+    fn made(
+        engine: Engine,
+        store: Store,
+        hasher: &'static dyn ObjectHasher,
+        profile: ChunkProfile,
+        owned_scratch: Option<PathBuf>,
+    ) -> Self {
         let level = AtomicI32::new(store.t.zstd_level);
-        EngineStore { engine, store, failed: AtomicBool::new(false), level, zero: OnceLock::new(), owned_scratch }
+        EngineStore {
+            engine,
+            store,
+            failed: AtomicBool::new(false),
+            level,
+            hasher,
+            profile,
+            zero: OnceLock::new(),
+            owned_scratch,
+        }
     }
 
     /// The lease was lost: the front writes no more.
@@ -281,22 +333,27 @@ impl EngineStore {
         w.close().map_err(|e| self.fail(e))
     }
 
-    /// The hasher of new objects: BLAKE3-256.
+    /// The hasher of new objects: the hash of the store.
     pub fn hasher(&self) -> &'static dyn ObjectHasher {
-        DEFAULT_HASHER
+        self.hasher
     }
 
-    /// The chunk profile: 4/8/32 KiB.
+    /// The chunk profile of the store.
     pub fn profile(&self) -> ChunkProfile {
-        ChunkProfile::DEFAULT
+        self.profile
     }
 
-    /// A run of zeros of the largest chunk, and its ID for each hasher. No
-    /// lookup and no read: one buffer for the front.
+    /// The tuning of the engine store of this front.
+    pub fn tuning(&self) -> &Tuning {
+        &self.store.t
+    }
+
+    /// A run of zeros of the largest chunk of the profile, and its ID for the
+    /// hasher of the store. No lookup and no read: one buffer for the front.
     pub fn zero_chunk(&self) -> &(Vec<ObjectId>, Vec<u8>) {
         self.zero.get_or_init(|| {
-            let z = vec![0u8; ChunkProfile::DEFAULT.max() as usize];
-            (vec![DEFAULT_HASHER.id(&z)], z)
+            let z = vec![0u8; self.profile.max() as usize];
+            (vec![self.hasher.id(&z)], z)
         })
     }
 
