@@ -232,6 +232,114 @@ fn both_stores_give_the_same_ids_for_the_same_bytes() {
     }
 }
 
+// ── Hash and chunk profile of the front ───────────────────────────────────────
+
+use chunk_store::ChunkProfile;
+
+const MIB: usize = 1 << 20;
+
+/// The profile with chunks up to 16 MiB: 1/4/16 MiB.
+fn big_profile() -> ChunkProfile {
+    ChunkProfile::new(MIB as u32, 4 * MIB as u32, 16 * MIB as u32).unwrap()
+}
+
+/// A front in RAM with the hasher and profile of `opts`.
+fn front_with(hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> (EngineStore, TempDir) {
+    let tmp = TempDir::new().unwrap();
+    let m = Arc::new(MemShared::new());
+    let store = Store::new(m.clone(), m, tmp.path().join("scratch"));
+    let opts = FrontOptions { hasher, profile, ..FrontOptions::default() };
+    (EngineStore::new(store, opts).unwrap(), tmp)
+}
+
+/// `n` bytes of a seeded stream, 8 bytes for each step (fast in a debug build).
+fn random_fast(n: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut v = vec![0u8; n];
+    for c in v.chunks_mut(8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        c.copy_from_slice(&x.to_le_bytes()[..c.len()]);
+    }
+    v
+}
+
+#[test]
+fn a_stream_cut_with_a_16mib_profile_round_trips_through_the_front() {
+    let profile = big_profile();
+    let max = profile.max() as usize;
+    let (s, _tmp) = front_with(&Blake3_256, profile);
+    assert_eq!(s.tuning().pack_bytes, 64 * MIB, "16 MiB chunks give 64 MiB packs");
+    assert!(s.tuning().max_object >= max);
+    let data = random_fast(100 * MIB, 42);
+    // Cut as a streaming writer does: a window of 2 x max bytes, and all its
+    // chunks but the last (the end of the window may have cut it short).
+    let mut chunks: Vec<(ObjectId, std::ops::Range<usize>)> = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let end = (pos + 2 * max).min(data.len());
+        let mut ranges = profile.ranges(&data[pos..end]);
+        if end < data.len() {
+            ranges.pop();
+        }
+        let base = pos;
+        for r in ranges {
+            let r = base + r.start..base + r.end;
+            assert!(r.len() <= max, "a chunk of {} bytes", r.len());
+            chunks.push((s.put(&data[r.clone()]).unwrap(), r.clone()));
+            pos = r.end;
+        }
+    }
+    s.sync().unwrap();
+    assert_eq!(pos, data.len());
+    assert!(chunks.len() >= 5, "{} chunks", chunks.len());
+    assert!(chunks.iter().any(|(_, r)| r.len() > MIB), "the chunks are big");
+    for (id, r) in &chunks {
+        assert_eq!(&s.read(id).unwrap(), &data[r.clone()]);
+    }
+    s.close().unwrap();
+}
+
+#[test]
+fn zero_chunk_follows_the_profile_and_hash() {
+    let (s, _tmp) = front_with(&Sha256, big_profile());
+    let (ids, zeros) = s.zero_chunk();
+    assert_eq!(zeros.len(), 16 * MIB);
+    assert!(zeros.iter().all(|b| *b == 0));
+    assert_eq!(ids, &[Sha256.id(&vec![0u8; 16 * MIB])]);
+    assert_eq!(ids[0].tag(), 0x12);
+    assert_eq!(s.profile(), big_profile());
+    assert_eq!(s.hasher().name(), Sha256.name());
+    // The default front: BLAKE3 and 32 KiB.
+    let (d, _tmp) = front_with(&Blake3_256, ChunkProfile::DEFAULT);
+    assert_eq!(d.zero_chunk().1.len(), 32 * 1024);
+    assert_eq!(d.zero_chunk().0, [Blake3_256.id(&vec![0u8; 32 * 1024])]);
+}
+
+#[test]
+fn put_limit_follows_the_profile() {
+    let (d, _tmp) = front_with(&Blake3_256, ChunkProfile::DEFAULT);
+    assert!(matches!(d.put(&vec![1u8; 2 * MIB]), Err(Error::TooLarge(n)) if n == 2 * MIB));
+    assert!(d.put(&random_fast(MIB, 1)).is_ok(), "1 MiB is the limit of the default profile");
+    let (b, _tmp) = front_with(&Blake3_256, big_profile());
+    let two = random_fast(2 * MIB, 2);
+    let id = b.put(&two).unwrap();
+    assert_eq!(b.read(&id).unwrap(), two);
+    let full = random_fast(16 * MIB, 3);
+    let id = b.put(&full).unwrap();
+    assert_eq!(b.read(&id).unwrap(), full);
+    assert!(matches!(b.put(&vec![1u8; 16 * MIB + 1]), Err(Error::TooLarge(n)) if n == 16 * MIB + 1));
+}
+
+#[test]
+fn a_front_of_one_hash_refuses_the_ids_of_another_in_its_reads() {
+    let (s, _tmp) = front_with(&Sha256, ChunkProfile::DEFAULT);
+    let blake = Blake3_256.id(b"made with another hash");
+    assert!(s.read(&blake).is_err(), "an id that this store did not make");
+    assert!(!s.contains(&blake));
+}
+
 // ── The front only: errors, the lost lease, the read-only front ───────────────
 
 use std::io;

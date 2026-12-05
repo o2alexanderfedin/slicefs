@@ -30,7 +30,7 @@ Measured on the macOS CI round trip (Boost 1.85, 77,655 files, FSKit):
   `seed` (`--chunk-profile MIN/AVG/MAX`, in KiB) and kept in FORMAT (the
   `chunks` line and the ro_compat flag `chunk-profile`, see
   `docs/design/store-format.md`). The default is 4/8/32 KiB. The max is
-  at most 1 MiB (`ChunkProfile::MAX_LIMIT`), which bounds the stream
+  at most 16 MiB (`ChunkProfile::MAX_LIMIT`), which bounds the stream
   buffer (see "Memory of a stream" below). The five measured profiles
   (max up to 512 KiB) are in `docs/research/chunk-profiles.md`. Metadata
   values (`metadata::store_io`) are cut with the same profile as file
@@ -115,11 +115,11 @@ these inputs at a rebase.
   most 2 x max of the store profile and one decoded node per tree level.
 - Memory of a stream: a `FileWriter` keeps under 2 x max bytes of the store
   profile, and a stream step clones it. This buffer is not counted in
-  `--dirty-budget`. At the 1 MiB limit of max, that is under 2 MiB per
-  streaming file plus the clone during a step (under 4 MiB): bounded, not
+  `--dirty-budget`. At the 16 MiB limit of max, that is under 32 MiB per
+  streaming file plus the clone during a step (under 64 MiB): bounded, not
   O(file size). The total is N x that for N files that stream at the same
-  time (for example 50 streams: under 100 MiB, under 200 MiB during steps),
-  on top of the budget. At the default profile it is under 64 KiB per
+  time (for example 50 streams: under 1.6 GiB, under 3.2 GiB during steps),
+  on top of the budget. At a max of 1 MiB the numbers are 16 times smaller. At the default profile it is under 64 KiB per
   stream.
 
 Small splices (debug build, tests in `file.rs` and `write_path_tests.rs`):

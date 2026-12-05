@@ -87,15 +87,16 @@ impl ChunkProfile {
     /// 4/8/32 KiB ([`CHUNK_MIN`], [`CHUNK_AVG`], [`CHUNK_MAX`]).
     pub const DEFAULT: ChunkProfile = ChunkProfile { min: CHUNK_MIN, avg: CHUNK_AVG, max: CHUNK_MAX };
 
-    /// The largest max chunk size (bytes): 1 MiB. A streaming file keeps up
-    /// to 2 x max bytes in its `FileWriter` outside the dirty budget of a
-    /// mount, so this limit bounds that at about 2 MiB per stream.
-    pub const MAX_LIMIT: u32 = 1 << 20;
+    /// The largest max chunk size (bytes): 16 MiB, the largest max of
+    /// fastcdc v2020. A streaming file keeps up to 2 x max bytes in its
+    /// `FileWriter` outside the dirty budget of a mount, so this limit bounds
+    /// that at about 32 MiB per stream.
+    pub const MAX_LIMIT: u32 = 16 << 20;
 
     /// The profile `min`/`avg`/`max` (bytes). Refused: a size that is not a
     /// power of two, sizes not in the order min < avg < max, a max above
-    /// [`ChunkProfile::MAX_LIMIT`] (1 MiB; so min is at most 256 KiB and
-    /// avg at most 512 KiB), a size below the fastcdc v2020 minimums (min
+    /// [`ChunkProfile::MAX_LIMIT`] (16 MiB; fastcdc keeps min at most 1 MiB
+    /// and avg at most 4 MiB), a size below the fastcdc v2020 minimums (min
     /// 64 B, avg 256 B, max 1 KiB), and a profile that does not cut a run
     /// of zeros into chunks of `max` bytes (the zero chunk of the readers
     /// and of `splice` needs it). The checks run in this order, so FastCDC
@@ -111,7 +112,7 @@ impl ChunkProfile {
             return Err("the sizes must be min < avg < max".to_string());
         }
         if max > Self::MAX_LIMIT {
-            return Err("the max is above the limit of 1024 KiB (1 MiB)".to_string());
+            return Err("the max is above the limit of 16384 KiB (16 MiB)".to_string());
         }
         if !(MINIMUM_MIN..=MINIMUM_MAX).contains(&min)
             || !(AVERAGE_MIN..=AVERAGE_MAX).contains(&avg)
@@ -193,7 +194,7 @@ mod tests {
     fn a_bad_profile_is_refused() {
         assert!(ChunkProfile::new(3, 8, 32).is_err(), "not a power of two");
         assert!(ChunkProfile::new(8, 8, 32).is_err(), "not in order");
-        assert!(ChunkProfile::new(1 << 12, 1 << 14, 1 << 21).is_err(), "above the limit");
+        assert!(ChunkProfile::new(1 << 12, 1 << 14, 1 << 25).is_err(), "above the limit");
         assert!(ChunkProfile::new(32, 256, 1024).is_err(), "below the fastcdc limit");
     }
 
