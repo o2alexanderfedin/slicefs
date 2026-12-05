@@ -2941,8 +2941,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_failed_delete_scan_still_counts_the_delete() {
-        use chunk_store::mem::MemIo;
-        let mem = MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (io, store) = mem_store(&mem);
         let mut m = new_file_meta();
         m.size = 4096;
@@ -2959,9 +2958,9 @@ mod tests {
         for ino in [f, d] {
             // The inode path is cached; the xattr and dir scans read the disk.
             store.get_inode(ino).unwrap();
-            mem.set_fail_reads(true);
+            mem.fail_reads(true);
             let r = store.delete_inode(ino);
-            mem.set_fail_reads(false);
+            mem.fail_reads(false);
             assert!(r.is_err(), "the scan of {ino} failed");
             assert!(matches!(store.get_inode(ino), Err(MetaError::NotFound(_))), "{ino} is gone");
         }
@@ -4143,15 +4142,42 @@ mod tests {
         }
     }
 
-    /// A store on a `MemIo` chunk store (for its hold knobs); also its `io`.
-    fn mem_store(mem: &chunk_store::mem::MemIo) -> (Arc<Mutex<StoreIo>>, DictMetadataStore) {
-        let cs = chunk_store::ChunkStore::open_with(Arc::new(mem.clone()), chunk_store::Options::default()).unwrap();
+    /// A store on a `MemShared` chunk store (for its hold knobs); also its `io`.
+    fn mem_store(mem: &Arc<storage::mem_shared::MemShared>) -> (Arc<Mutex<StoreIo>>, DictMetadataStore) {
+        let cs = chunk_store::ChunkStore::on_mem(mem.clone(), chunk_store::Options::default()).unwrap();
         let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::new(cs))));
         (Arc::clone(&io), DictMetadataStore::new(io))
     }
 
+    /// [`mem_store`] with packs of 2 objects, so a put seals a pack at once
+    /// (a seal is the write that a fault can fail).
+    fn mem_store_small(mem: &Arc<storage::mem_shared::MemShared>) -> (Arc<Mutex<StoreIo>>, Arc<chunk_store::ChunkStore>, DictMetadataStore) {
+        let cs = chunk_store::ChunkStore::on_mem_tuned(mem.clone(), chunk_store::Options::default(), |t| {
+            t.pack_bytes = 64 << 10;
+            t.max_object = 16 << 10;
+            t.pack_objects = 2;
+        })
+        .unwrap();
+        let cs = Arc::new(cs);
+        let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::clone(&cs))));
+        (Arc::clone(&io), cs, DictMetadataStore::new(io))
+    }
+
     /// The longest wait of a test for one step.
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Waits until `held()` calls are parked at a hold of the backend, at most
+    /// `limit`. True when they are.
+    fn wait_held(held: impl Fn() -> usize, n: usize, limit: std::time::Duration) -> bool {
+        let end = std::time::Instant::now() + limit;
+        while held() < n {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
 
     // LOCK-01: thread A looks up a name in a directory whose tree leaf is
     // not cached, and its pack read is held. Thread B changes a cached
@@ -4160,9 +4186,8 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn cold_dir_read_does_not_block_other_inodes() {
-        use chunk_store::mem::{Hold, MemIo};
         use std::sync::mpsc;
-        let mem = MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (io, store) = mem_store(&mem);
         let a_dir = store.create_directory(1, "a", &new_dir_meta()).unwrap();
         let b_dir = store.create_directory(1, "b", &new_dir_meta()).unwrap();
@@ -4183,14 +4208,14 @@ mod tests {
         let store = DictMetadataStore::load_from_root(io, &root).unwrap();
         assert_eq!(store.lookup(b_dir, "m").unwrap(), f);
         store.get_inode(f).unwrap();
-        mem.hold_pack_reads(true);
+        mem.hold_reads(true);
         std::thread::scope(|s| {
             let (ta, ra) = mpsc::channel();
             let store = &store;
             s.spawn(move || {
                 let _ = ta.send(store.lookup(a_dir, "n"));
             });
-            let parked = mem.wait_parked(Hold::PackReads, 1, LIMIT);
+            let parked = wait_held(|| mem.held_reads(), 1, LIMIT);
             let (tb, rb) = mpsc::channel();
             s.spawn(move || {
                 let changed = store.modify_inode(f, |m| m.nlinks += 1).is_ok();
@@ -4199,7 +4224,7 @@ mod tests {
             });
             let b = rb.recv_timeout(LIMIT);
             let a_waited = ra.try_recv().is_err();
-            mem.hold_pack_reads(false);
+            mem.hold_reads(false);
             assert!(parked, "A is in the held pack read");
             assert_eq!(b.expect("B finished while A loaded a cold directory"), (true, true, Some(f)));
             assert!(a_waited, "A was still in the cold load while B ran");
@@ -4412,9 +4437,8 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn manifest_read_does_not_block_inode_changes() {
-        use chunk_store::mem::{Hold, MemIo};
         use std::sync::mpsc;
-        let mem = MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (io, store) = mem_store(&mem);
         let f1 = store.create_inode(&new_file_meta()).unwrap();
         let f2 = store.create_inode(&new_file_meta()).unwrap();
@@ -4422,14 +4446,14 @@ mod tests {
         let root = store.commit().unwrap();
         let store = DictMetadataStore::load_from_root(io, &root).unwrap();
         store.get_inode(f2).unwrap();
-        mem.hold_pack_reads(true);
+        mem.hold_reads(true);
         std::thread::scope(|s| {
             let store = &store;
             let (ta, ra) = mpsc::channel();
             s.spawn(move || {
                 let _ = ta.send(store.get_manifest(f1));
             });
-            let parked = mem.wait_parked(Hold::PackReads, 1, LIMIT);
+            let parked = wait_held(|| mem.held_reads(), 1, LIMIT);
             let (tb, rb) = mpsc::channel();
             s.spawn(move || {
                 let changed = store.modify_inode(f2, |m| m.size = 10).is_ok();
@@ -4438,7 +4462,7 @@ mod tests {
             });
             let b = rb.recv_timeout(LIMIT);
             let a_waited = ra.try_recv().is_err();
-            mem.hold_pack_reads(false);
+            mem.hold_reads(false);
             assert!(parked, "A is in the held pack read");
             assert_eq!(b.expect("B finished while A read a manifest"), (true, true));
             assert!(a_waited, "A was still in the manifest read while B ran");
@@ -4453,21 +4477,25 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn hot_path_put_error_fails_the_next_commit_and_puts_are_synced() {
-        use chunk_store::mem::MemIo;
-        let mem = MemIo::new();
-        let (_io, store) = mem_store(&mem);
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
+        let (_io, _cs, store) = mem_store_small(&mem);
         let f = store.create_inode(&new_file_meta()).unwrap();
         store.commit().unwrap();
+        // With no space, the put of a manifest that fills the open pack seals
+        // it, and the write of the pack fails: the store keeps that error.
         mem.set_space_left(Some(0));
-        store.set_manifest(f, &[ObjectKey::example(1)]).unwrap();
+        for k in 1..=6 {
+            store.set_manifest(f, &[ObjectKey::example(k)]).unwrap();
+        }
         mem.set_space_left(None);
+        assert!(mem.fired(storage::mem_shared::Switch::SpaceLeft) > 0, "a pack write failed");
         assert!(store.commit().is_err(), "the kept put error fails the commit");
         store.set_manifest(f, &[ObjectKey::example(2)]).unwrap();
         let root = store.commit().unwrap();
         // Only what is durable is left after a crash: the root and the
         // manifest that the hot path put must read back.
         mem.crash();
-        let cs = chunk_store::ChunkStore::open_with(Arc::new(mem.clone()), chunk_store::Options::default()).unwrap();
+        let cs = chunk_store::ChunkStore::on_mem(mem.clone(), chunk_store::Options::default()).unwrap();
         let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::new(cs))));
         let reloaded = DictMetadataStore::load_from_root(io, &root).unwrap();
         assert_eq!(reloaded.get_manifest(f).unwrap(), vec![ObjectKey::example(2)]);
@@ -4479,8 +4507,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_dropped_refcount_change_is_never_committed() {
-        use chunk_store::mem::MemIo;
-        let mem = MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (io, store) = mem_store(&mem);
         let k = ObjectKey::example(5);
         store.increment_refcount(&k);
@@ -4489,9 +4516,9 @@ mod tests {
         let cs = Arc::clone(lock_stats::lock(&io, Site::Io).store());
         let io = Arc::new(Mutex::new(StoreIo::new("mem", cs)));
         let store = DictMetadataStore::load_from_root(Arc::clone(&io), &root).unwrap();
-        mem.set_fail_reads(true);
+        mem.fail_reads(true);
         store.increment_refcount(&k);
-        mem.set_fail_reads(false);
+        mem.fail_reads(false);
         for i in 0..3 {
             if let Ok(r) = store.commit() {
                 let saved = DictMetadataStore::load_from_root(Arc::clone(&io), &r).unwrap().get_refcount(&k);
@@ -4622,7 +4649,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn manifest_read_sees_the_overlay_then_the_tree() {
-        let mem = chunk_store::mem::MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let files: Vec<u64> = (0..TREE_FLUSH as u32 + 3).map(|_| store.create_inode(&new_file_meta()).unwrap()).collect();
         let empty = store.manifest.root();
@@ -4665,7 +4692,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_flush_does_not_run_while_a_commit_is_prepared() {
-        let mem = chunk_store::mem::MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let files: Vec<u64> = (0..3 * TREE_FLUSH).map(|_| store.create_inode(&new_file_meta()).unwrap()).collect();
         store.set_manifest(files[0], &[ObjectKey::example(1)]).unwrap();
@@ -4722,7 +4749,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_failed_commit_before_install_requeues_every_overlay() {
         for fault in [CommitFault::AfterApply, CommitFault::BeforeSync] {
-            let mem = chunk_store::mem::MemIo::new();
+            let mem = Arc::new(storage::mem_shared::MemShared::new());
             let (_io, store) = mem_store(&mem);
             let files = files_with_manifests(&store, 12);
             store.commit().unwrap();
@@ -4784,7 +4811,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_failed_commit_after_install_keeps_the_state() {
         for fault in [CommitFault::AfterInstall, CommitFault::BeforePreRootSync, CommitFault::BeforeRoot] {
-            let mem = chunk_store::mem::MemIo::new();
+            let mem = Arc::new(storage::mem_shared::MemShared::new());
             let (_io, store) = mem_store(&mem);
             let files = files_with_manifests(&store, 12);
             store.commit().unwrap();
@@ -4843,7 +4870,7 @@ mod tests {
         const THREADS: usize = 4;
         const PER: usize = 64;
         const VERSIONS: u32 = 40;
-        let mem = chunk_store::mem::MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let inos: Vec<u64> = (0..THREADS * PER).map(|_| store.create_inode(&new_file_meta()).unwrap()).collect();
         let writers_left = std::sync::atomic::AtomicUsize::new(THREADS);
@@ -4893,7 +4920,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_read_in_the_flush_window_sees_the_new_value() {
-        let mem = chunk_store::mem::MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let store = Arc::new(store);
         let files: Vec<u64> = (0..TREE_FLUSH).map(|_| store.create_inode(&new_file_meta()).unwrap()).collect();
@@ -4932,7 +4959,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_post_cut_change_is_not_in_the_committed_root() {
-        let mem = chunk_store::mem::MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let before = files_with_manifests(&store, 10);
         let after: Vec<u64> = (0..20).map(|_| store.create_inode(&new_file_meta()).unwrap()).collect();
@@ -4965,7 +4992,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn writes_during_the_finish_are_not_in_the_committed_root() {
-        let mem = chunk_store::mem::MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let base = files_with_manifests(&store, 10);
         for round in 1..=10u32 {
@@ -5005,7 +5032,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "Miri does not support getgid (DictMetadataStore::new)")]
     fn a_failed_flush_requeues_and_fails_the_next_commit() {
-        let mem = chunk_store::mem::MemIo::new();
+        let mem = Arc::new(storage::mem_shared::MemShared::new());
         let (_io, store) = mem_store(&mem);
         let files: Vec<u64> = (0..2 * TREE_FLUSH).map(|_| store.create_inode(&new_file_meta()).unwrap()).collect();
         let empty = store.manifest.root();

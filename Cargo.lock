@@ -1603,6 +1603,7 @@ dependencies = [
  "prolly",
  "proptest",
  "slicefs-traits",
+ "storage",
  "tempfile",
  "thiserror",
  "tracing",
@@ -1862,6 +1863,7 @@ dependencies = [
  "blake3",
  "chunk-store",
  "proptest",
+ "storage",
 ]
 
 [[package]]

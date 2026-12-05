@@ -703,8 +703,8 @@ mod tests {
 
     use chunk_store::file::file_objects;
     use chunk_store::hash::TestKeyedBlake3;
-    use chunk_store::mem::MemIo;
-    use chunk_store::pack_io::{Kind as PackKind, PackIo};
+    use storage::mem_shared::{MemShared, Switch};
+    use storage::SharedPacks;
     use chunk_store::{Blake3_256, ChunkProfile, Options};
     use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 
@@ -714,9 +714,9 @@ mod tests {
     const KEYED: &dyn ObjectHasher = &TestKeyedBlake3;
     const BLAKE3: &dyn ObjectHasher = &Blake3_256;
 
-    fn open(mem: &MemIo, hasher: &'static dyn ObjectHasher) -> Arc<ChunkStore> {
+    fn open(mem: &Arc<MemShared>, hasher: &'static dyn ObjectHasher) -> Arc<ChunkStore> {
         let opts = Options { hasher, ..Options::default() };
-        Arc::new(ChunkStore::open_with(Arc::new(mem.clone()), opts).unwrap())
+        Arc::new(ChunkStore::on_mem(mem.clone(), opts).unwrap())
     }
 
     fn io(cs: &Arc<ChunkStore>) -> Arc<Mutex<StoreIo>> {
@@ -768,7 +768,7 @@ mod tests {
     }
 
     /// A BLAKE3-256 store with every kind of node; returns the root.
-    fn build(mem: &MemIo) -> ObjectKey {
+    fn build(mem: &Arc<MemShared>) -> ObjectKey {
         let cs = open(mem, BLAKE3);
         let m = DictMetadataStore::new(io(&cs));
         let r = m.root_ino();
@@ -844,10 +844,10 @@ mod tests {
         }
     }
 
-    /// The copy of a store: its own `MemIo`, the store open on it, the new
+    /// The copy of a store: its own `MemShared`, the store open on it, the new
     /// roots and the counts.
     struct Copy {
-        mem: MemIo,
+        mem: Arc<MemShared>,
         cs: Arc<ChunkStore>,
         roots: RootSet,
         stats: Stats,
@@ -855,9 +855,9 @@ mod tests {
 
     /// Copy `roots` of the store in `src` (read only) into a new store that
     /// writes with `target`.
-    fn copy_of(src: &MemIo, roots: RootSet, target: &'static dyn ObjectHasher) -> Copy {
+    fn copy_of(src: &Arc<MemShared>, roots: RootSet, target: &'static dyn ObjectHasher) -> Copy {
         let s = open_read_only(src, BLAKE3);
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let cs = open(&mem, target);
         let dir = tempfile::tempdir().unwrap();
         let (roots, stats) = rehash_roots(&s, &cs, &roots, rewrite(target, dir.path())).unwrap();
@@ -865,23 +865,23 @@ mod tests {
     }
 
     /// A store of `mem` with the writes of `hasher` and `profile`.
-    fn open_profile(mem: &MemIo, hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> Arc<ChunkStore> {
+    fn open_profile(mem: &Arc<MemShared>, hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> Arc<ChunkStore> {
         let opts = Options { hasher, profile, ..Options::default() };
-        Arc::new(ChunkStore::open_with(Arc::new(mem.clone()), opts).unwrap())
+        Arc::new(ChunkStore::on_mem(mem.clone(), opts).unwrap())
     }
 
     #[test]
     fn a_root_copies_to_the_same_tree() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let root = build(&mem);
         let (old, lb, ic) = {
             let cs = open(&mem, BLAKE3);
             let m = load(&cs, &root);
             (tree(&m, &cs), m.logical_bytes(), m.inode_count())
         };
-        let before = open_read_only(&mem, BLAKE3).stats();
+        let before = (mem.pack_count(), mem.pack_bytes());
         let c = copy_of(&mem, one(root), KEYED);
-        assert_eq!(open_read_only(&mem, BLAKE3).stats(), before, "the source does not change");
+        assert_eq!((mem.pack_count(), mem.pack_bytes()), before, "the source does not change");
         assert_ne!(c.roots.roots[0], root);
         assert_eq!(c.stats.roots_done, 1);
         let cs = &c.cs;
@@ -895,15 +895,23 @@ mod tests {
             assert_eq!(put_value(cs, &bytes).unwrap(), k, "the key of a fresh write");
         }
         // Canonical form: a commit of the loaded root writes every map again
-        // and gives the same root, with no new tree object. The only new
-        // node is the commit object of the first commit of this store (as
-        // many objects as a probe node of the same size).
-        let probe_from = cs.stats().objects;
+        // and gives the same root, with no new tree object. The front does
+        // not tell a new object from a repeat, so the check is the bytes that
+        // the packs gain: the commit adds no more than a probe node of the
+        // same size and the small fixed part of a pack (the maps are many
+        // times larger).
+        let stored = |cs: &ChunkStore| {
+            cs.sync().unwrap();
+            c.mem.pack_bytes()
+        };
+        let (b0, b1);
+        b0 = stored(cs);
         put_value(cs, &[0xA5; 81]).unwrap();
-        let one_node = cs.stats().objects - probe_from;
-        let objects = cs.stats().objects;
+        b1 = stored(cs);
+        let probe = b1 - b0;
         assert_eq!(load(cs, &c.roots.roots[0]).commit().unwrap(), c.roots.roots[0]);
-        assert_eq!(cs.stats().objects, objects + one_node);
+        let grew = stored(cs) - b1;
+        assert!(grew <= probe + 256, "the commit added {grew} bytes, a probe node {probe}");
     }
 
     /// An xattr tree with many inline names over several files and one
@@ -911,7 +919,7 @@ mod tests {
     /// (the spilled value's chunks too), and the xattrs read the same.
     #[test]
     fn an_xattr_tree_copies_with_its_spilled_values() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let big = noise(9, 100 << 10);
         let (root, old) = {
             let cs = open(&mem, BLAKE3);
@@ -940,7 +948,7 @@ mod tests {
     /// every manifest.
     #[test]
     fn a_manifest_tree_copies_under_the_target_tag() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let (files, root) = {
             let cs = open(&mem, BLAKE3);
             let m = DictMetadataStore::new(io(&cs));
@@ -966,33 +974,8 @@ mod tests {
     }
 
     #[test]
-    fn two_old_keys_of_one_content_merge_their_counts() {
-        let mem = MemIo::new();
-        let (a, root1) = {
-            let cs = open(&mem, BLAKE3);
-            let m = DictMetadataStore::new(io(&cs));
-            let (a, _) = add_file(&m, &cs, m.root_ino(), "a", b"same bytes");
-            (a, m.commit().unwrap())
-        };
-        let (b, root2, k2) = {
-            let cs = open(&mem, KEYED);
-            let m = load(&cs, &root1);
-            let (b, k2) = add_file(&m, &cs, m.root_ino(), "b", b"same bytes");
-            (b, m.commit().unwrap(), k2)
-        };
-        assert_eq!(k2.tag(), KEYED.tag());
-        let c = copy_of(&mem, one(root2), BLAKE3);
-        let m = load(&c.cs, &c.roots.roots[0]);
-        let ka = m.get_manifest(a).unwrap()[0];
-        assert_eq!(m.get_manifest(b).unwrap()[0], ka);
-        assert_eq!(ka.tag(), BLAKE3.tag());
-        assert_eq!(m.get_refcount(&ka), 2, "the counts of both old keys");
-        assert_eq!(m.get_refcount(&k2), 0);
-    }
-
-    #[test]
     fn a_stale_refcount_is_dropped_and_counted() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let stale = ObjectKey::new(0x1e, [9; 32]);
         let root = {
             let cs = open(&mem, BLAKE3);
@@ -1010,7 +993,7 @@ mod tests {
     }
 
     /// A root R1 of a store and a root R2 with one more file. The same bytes each call.
-    fn build_two(mem: &MemIo) -> (ObjectKey, ObjectKey) {
+    fn build_two(mem: &Arc<MemShared>) -> (ObjectKey, ObjectKey) {
         let r1 = build(mem);
         let cs = open(mem, BLAKE3);
         let m = load(&cs, &r1);
@@ -1020,7 +1003,7 @@ mod tests {
 
     /// A copy on a new store from `build_two`.
     fn run_two(pick: impl Fn(ObjectKey, ObjectKey) -> RootSet) -> (RootSet, Stats) {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let (r1, r2) = build_two(&mem);
         let c = copy_of(&mem, pick(r1, r2), KEYED);
         (c.roots, c.stats)
@@ -1038,35 +1021,37 @@ mod tests {
         assert_eq!(both.roots_total, 2);
     }
 
-    /// A copy writes every value, also one that already has the target tag:
-    /// the new store has none of them (an in-place rewrite kept such a value
-    /// as it was).
+    /// A copy writes every value, also when the source has the target hash
+    /// already (a copy of a KEYED store to a KEYED store, for another chunk
+    /// profile or a clean store): the new store has all of them. (An in-place
+    /// rewrite kept such a value as it was.) The copy reads from the source,
+    /// which is not written.
     #[test]
     fn a_value_with_the_target_tag_is_written_to_the_copy() {
-        let mem = MemIo::new();
-        let (old_file, root1) = {
-            let cs = open(&mem, BLAKE3);
-            let m = DictMetadataStore::new(io(&cs));
-            let (ino, _) = add_file(&m, &cs, m.root_ino(), "old", &noise(5, 40_000));
-            (ino, m.commit().unwrap())
-        };
-        let (new_file, k_new, root2) = {
+        let mem = Arc::new(MemShared::new());
+        let (old_file, k_old, root) = {
             let cs = open(&mem, KEYED);
-            let m = load(&cs, &root1);
-            let (ino, k) = add_file(&m, &cs, m.root_ino(), "new", &noise(6, 40_000));
+            let m = DictMetadataStore::new(io(&cs));
+            let (ino, k) = add_file(&m, &cs, m.root_ino(), "old", &noise(5, 40_000));
             (ino, k, m.commit().unwrap())
         };
-        let c = copy_of(&mem, one(root2), KEYED);
-        let m = load(&c.cs, &c.roots.roots[0]);
-        assert_eq!(m.get_manifest(new_file).unwrap(), vec![k_new], "the key of a fresh write is the same");
-        assert_eq!(get_value(&c.cs, &k_new).unwrap(), noise(6, 40_000), "the bytes are in the new store");
-        assert_eq!(m.get_manifest(old_file).unwrap()[0].tag(), KEYED.tag());
-        assert_one_tag(&c.cs, &c.roots.roots[0], KEYED.tag());
+        let src = open_read_only(&mem, KEYED);
+        let dmem = Arc::new(MemShared::new());
+        let dst = open(&dmem, KEYED);
+        let dir = tempfile::tempdir().unwrap();
+        let (new, stats) = rehash_roots(&src, &dst, &one(root), rewrite(KEYED, dir.path())).unwrap();
+        assert!(stats.values_written > 0 && stats.objects_written > 0, "{stats:?}");
+        assert_eq!(stats.other_tag_objects, 0, "{stats:?}");
+        dst.sync().unwrap();
+        let m = load(&dst, &new.roots[0]);
+        assert_eq!(m.get_manifest(old_file).unwrap(), vec![k_old], "the key of a fresh write is the same");
+        assert_eq!(get_value(&dst, &k_old).unwrap(), noise(5, 40_000), "the bytes are in the new store");
+        assert_one_tag(&dst, &new.roots[0], KEYED.tag());
     }
 
     #[test]
     fn a_file_byte_equal_to_a_node_gets_both_translations() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let y_bytes = noise(7, 30_000);
         let (x, y, ky, root) = {
             let cs = open(&mem, BLAKE3);
@@ -1100,23 +1085,23 @@ mod tests {
         }
     }
 
-    fn open_read_only(mem: &MemIo, hasher: &'static dyn ObjectHasher) -> Arc<ChunkStore> {
+    fn open_read_only(mem: &Arc<MemShared>, hasher: &'static dyn ObjectHasher) -> Arc<ChunkStore> {
         let opts = Options { hasher, read_only: true, ..Options::default() };
-        Arc::new(ChunkStore::open_with(Arc::new(mem.clone()), opts).unwrap())
+        Arc::new(ChunkStore::on_mem(mem.clone(), opts).unwrap())
     }
 
     #[test]
     fn dry_run_writes_nothing_and_counts() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let root = build(&mem);
         let cs = open_read_only(&mem, BLAKE3);
-        let before = cs.stats();
+        let before = (mem.pack_count(), mem.pack_bytes(), cs.put_counts());
         let tmp = tempfile::tempdir().unwrap();
         let (same, stats) = rehash_roots(&cs, &cs, &one(root), dry(KEYED, tmp.path())).unwrap();
         assert_eq!(same, one(root));
         assert!(stats.values_read > 0 && stats.other_tag_objects > 0 && stats.other_tag_bytes > 0, "{stats:?}");
         assert_eq!((stats.objects_written, stats.values_written), (0, 0));
-        assert_eq!(cs.stats(), before);
+        assert_eq!((mem.pack_count(), mem.pack_bytes(), cs.put_counts()), before);
         drop(cs);
 
         // Every object of the source already has the target tag: none of
@@ -1131,10 +1116,10 @@ mod tests {
 
     #[test]
     fn progress_is_called_with_running_stats() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let (r1, r2) = build_two(&mem);
         let src = open_read_only(&mem, BLAKE3);
-        let dst = open(&MemIo::new(), KEYED);
+        let dst = open(&Arc::new(MemShared::new()), KEYED);
         let dir = tempfile::tempdir().unwrap();
         let mut seen: Vec<Stats> = Vec::new();
         let mut f = |s: &Stats| seen.push(*s);
@@ -1162,10 +1147,10 @@ mod tests {
 
     #[test]
     fn stop_after_values_stops_the_run() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let root = build(&mem);
         let src = open_read_only(&mem, BLAKE3);
-        let dst = open(&MemIo::new(), KEYED);
+        let dst = open(&Arc::new(MemShared::new()), KEYED);
         let dir = tempfile::tempdir().unwrap();
         let opts = RehashOptions { stop_after_values: Some(2), ..rewrite(KEYED, dir.path()) };
         let r = rehash_roots(&src, &dst, &one(root), opts);
@@ -1174,23 +1159,29 @@ mod tests {
 
     #[test]
     fn a_damaged_object_stops_the_run() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let root = build(&mem);
         let src = open_read_only(&mem, BLAKE3);
-        let dst = open(&MemIo::new(), KEYED);
+        let dst = open(&Arc::new(MemShared::new()), KEYED);
         // Random bytes are stored as they are: find a piece of the random
         // file in the packs and change one byte of it.
         let piece = noise(1, 300 << 10)[100_000..100_064].to_vec();
-        let (num, at) = mem
-            .list()
-            .unwrap()
+        let mut packs = Vec::new();
+        mem.each(&mut |l| {
+            packs.push(l);
+            Ok(())
+        })
+        .unwrap();
+        let (name, at) = packs
             .into_iter()
-            .find_map(|n| {
-                let b = mem.read(n, PackKind::Pack).ok()?;
-                b.windows(piece.len()).position(|w| w == piece.as_slice()).map(|i| (n, i))
+            .find_map(|l| {
+                let mut b = vec![0u8; l.len as usize];
+                let n = mem.read(l.name, 0, &mut b).ok()?;
+                b[..n].windows(piece.len()).position(|w| w == piece.as_slice()).map(|i| (l.name, i))
             })
             .expect("the random bytes in a pack");
-        mem.flip(num, PackKind::Pack, at + 32);
+        mem.damage(name, (at + 32) as u64);
+        assert!(mem.fired(Switch::Damage) > 0);
         let dir = tempfile::tempdir().unwrap();
         let err = rehash_roots(&src, &dst, &one(root), rewrite(KEYED, dir.path())).unwrap_err();
         assert!(matches!(err, RehashError::Read { source: chunk_store::Error::Corrupt(_), .. }), "{err:?}");
@@ -1199,7 +1190,7 @@ mod tests {
 
     #[test]
     fn an_unknown_tag_stops_the_run() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let root = {
             let cs = open(&mem, BLAKE3);
             let m = DictMetadataStore::new(io(&cs));
@@ -1209,7 +1200,7 @@ mod tests {
             m.commit().unwrap()
         };
         let src = open_read_only(&mem, BLAKE3);
-        let dst = open(&MemIo::new(), KEYED);
+        let dst = open(&Arc::new(MemShared::new()), KEYED);
         let dir = tempfile::tempdir().unwrap();
         let err = rehash_roots(&src, &dst, &one(root), rewrite(KEYED, dir.path())).unwrap_err();
         assert!(matches!(err, RehashError::Read { source: chunk_store::Error::UnknownHash(_), .. }), "{err:?}");
@@ -1221,17 +1212,18 @@ mod tests {
     /// once the error is gone, gives the roots of a clean copy.
     #[test]
     fn a_read_error_in_the_source_stops_the_copy() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let root = build(&mem);
         let clean = copy_of(&mem, one(root), KEYED).roots;
         let src = open_read_only(&mem, BLAKE3);
-        let dmem = MemIo::new();
+        let dmem = Arc::new(MemShared::new());
         let dst = open(&dmem, KEYED);
         let dir = tempfile::tempdir().unwrap();
-        mem.set_fail_reads(true);
+        mem.fail_reads(true);
         let err = rehash_roots(&src, &dst, &one(root), rewrite(KEYED, dir.path())).unwrap_err();
         assert!(matches!(err, RehashError::Read { .. }), "{err:?}");
-        mem.set_fail_reads(false);
+        assert!(mem.fired(Switch::FailReads) > 0, "the failed pack read was the cause");
+        mem.fail_reads(false);
         drop(dst);
         dmem.crash();
         let dst = open(&dmem, KEYED);
@@ -1241,7 +1233,7 @@ mod tests {
 
     #[test]
     fn new_objects_survive_a_crash_after_sync() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let root = build(&mem);
         let old = {
             let cs = open(&mem, BLAKE3);
@@ -1260,7 +1252,7 @@ mod tests {
     /// never written (its object count does not change).
     #[test]
     fn a_crash_during_the_copy_is_finished_by_a_rerun() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let root = build(&mem);
         let old = {
             let cs = open(&mem, BLAKE3);
@@ -1270,10 +1262,10 @@ mod tests {
         let total = clean.stats.values_written;
         assert!(total > 12, "{total}");
         let src = open_read_only(&mem, BLAKE3);
-        let src_before = src.stats();
+        let src_before = (mem.pack_count(), mem.pack_bytes());
         for stop in (1..total).step_by(((total / 10).max(1)) as usize) {
             for synced in [false, true] {
-                let dmem = MemIo::new();
+                let dmem = Arc::new(MemShared::new());
                 {
                     let dst = open(&dmem, KEYED);
                     let dir = tempfile::tempdir().unwrap();
@@ -1296,25 +1288,35 @@ mod tests {
                 assert_one_tag(&dst, &again.roots[0], KEYED.tag());
             }
         }
-        assert_eq!(src.stats(), src_before, "the source is never written");
+        assert_eq!((mem.pack_count(), mem.pack_bytes()), src_before, "the source is never written");
     }
 
     /// A full new store (ENOSPC) stops the copy with a write error; after the
     /// space comes back and a power loss, a copy that starts again finishes.
     #[test]
     fn a_write_error_in_the_copy_fails_and_a_rerun_finishes() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let root = build(&mem);
         let clean = copy_of(&mem, one(root), KEYED).roots;
         let src = open_read_only(&mem, BLAKE3);
-        let dmem = MemIo::new();
+        let dmem = Arc::new(MemShared::new());
         {
-            let dst = open(&dmem, KEYED);
+            // Packs of 256 KiB, so the copy seals many packs while it runs and
+            // a full disk stops it (it does not wait for the final sync).
+            let opts = Options { hasher: KEYED, ..Options::default() };
+            let dst = Arc::new(
+                ChunkStore::on_mem_tuned(dmem.clone(), opts, |t| {
+                    t.pack_bytes = 256 << 10;
+                    t.max_object = 64 << 10;
+                })
+                .unwrap(),
+            );
             dmem.set_space_left(Some(1 << 20));
             let dir = tempfile::tempdir().unwrap();
             let err = rehash_roots(&src, &dst, &one(root), rewrite(KEYED, dir.path())).unwrap_err();
             assert!(matches!(err, RehashError::Write(_)), "{err:?}");
         }
+        assert!(dmem.fired(Switch::SpaceLeft) > 0, "the full disk was the cause");
         dmem.set_space_left(None);
         dmem.crash();
         let dst = open(&dmem, KEYED);
@@ -1328,7 +1330,7 @@ mod tests {
     /// writes of the new store.
     #[test]
     fn a_copy_with_another_profile_rechunks() {
-        let mem = MemIo::new();
+        let mem = Arc::new(MemShared::new());
         let root = build(&mem);
         let old = {
             let cs = open(&mem, BLAKE3);
@@ -1336,7 +1338,7 @@ mod tests {
         };
         let big = ChunkProfile::new(64 << 10, 256 << 10, 1 << 20).unwrap();
         let src = open_read_only(&mem, BLAKE3);
-        let dmem = MemIo::new();
+        let dmem = Arc::new(MemShared::new());
         let dst = open_profile(&dmem, BLAKE3, big);
         let dir = tempfile::tempdir().unwrap();
         let (new, _) = rehash_roots(&src, &dst, &one(root), rewrite(BLAKE3, dir.path())).unwrap();

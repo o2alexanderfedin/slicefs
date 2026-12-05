@@ -633,10 +633,10 @@ impl<K: TreeKey, V: TreeValue> MapTree<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chunk_store::mem::MemIo;
+    use storage::mem_shared::MemShared;
 
     fn io() -> TreeIo {
-        let cs = ChunkStore::open_with(Arc::new(MemIo::new()), chunk_store::Options::default()).unwrap();
+        let cs = ChunkStore::on_mem(Arc::new(MemShared::new()), chunk_store::Options::default()).unwrap();
         TreeIo::new(Arc::new(cs), Arc::new(prolly::NodeCache::new(1 << 20)), prolly::Config::DEFAULT)
     }
 
@@ -645,7 +645,7 @@ mod tests {
     }
 
     fn lock() -> sync::Mutex<()> {
-        sync::Mutex::new(Rank::Store, ())
+        sync::Mutex::new(Rank::Apply, ())
     }
 
     #[test]

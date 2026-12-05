@@ -215,6 +215,14 @@ impl ChunkStore {
     /// faults, or crash it and open a new front on the same `mem`. Temporary
     /// files are in a directory that goes with the front.
     pub fn on_mem(mem: Arc<MemShared>, opts: Options) -> Result<Self> {
+        Self::on_mem_tuned(mem, opts, |_| {})
+    }
+
+    /// [`ChunkStore::on_mem`], with a change of the engine tuning (a small
+    /// pack, so a test makes packs seal in the middle of a commit). `tune`
+    /// runs before the front sizes the tuning from the profile, as in
+    /// [`ChunkStore::open_tuned`].
+    pub fn on_mem_tuned(mem: Arc<MemShared>, opts: Options, tune: impl FnOnce(&mut Tuning)) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let scratch = opts
@@ -222,7 +230,9 @@ impl ChunkStore {
             .clone()
             .unwrap_or_else(|| std::env::temp_dir().join(format!("slicefs-front-{}-{n}", std::process::id())));
         let owned = opts.scratch.is_none().then(|| scratch.clone());
-        let mut me = Self::new(Store::new(mem.clone(), mem, scratch), opts)?;
+        let mut store = Store::new(mem.clone(), mem, scratch);
+        tune(&mut store.t);
+        let mut me = Self::new(store, opts)?;
         me.owned_scratch = owned;
         Ok(me)
     }

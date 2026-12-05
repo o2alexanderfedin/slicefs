@@ -202,7 +202,7 @@ mod tests {
     use std::sync::Arc;
 
     fn cs() -> ChunkStore {
-        ChunkStore::open_with(Arc::new(chunk_store::mem::MemIo::new()), chunk_store::Options::default()).unwrap()
+        ChunkStore::on_mem(Arc::new(storage::mem_shared::MemShared::new()), chunk_store::Options::default()).unwrap()
     }
 
     #[test]
