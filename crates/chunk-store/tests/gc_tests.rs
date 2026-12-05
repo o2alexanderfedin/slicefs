@@ -1,6 +1,6 @@
 //! GC of the chunk store: pack deletion and compaction.
 
-use chunk_store::{ChunkStore, ObjectId, Options};
+use chunk_store::{LegacyStore, ObjectId, LegacyOptions};
 use std::collections::HashSet;
 use tempfile::TempDir;
 
@@ -16,8 +16,8 @@ fn random(n: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-fn opts() -> Options {
-    Options { pack_limit: 256 * 1024, ..Options::default() }
+fn opts() -> LegacyOptions {
+    LegacyOptions { pack_limit: 256 * 1024, ..LegacyOptions::default() }
 }
 
 fn packs(dir: &std::path::Path) -> usize {
@@ -26,14 +26,14 @@ fn packs(dir: &std::path::Path) -> usize {
     }).count()
 }
 
-fn put_many(s: &ChunkStore, n: u64, seed: u64) -> Vec<(ObjectId, Vec<u8>)> {
+fn put_many(s: &LegacyStore, n: u64, seed: u64) -> Vec<(ObjectId, Vec<u8>)> {
     (0..n).map(|i| { let d = random(8000, seed + i); (s.put(&d).unwrap(), d) }).collect()
 }
 
 #[test]
 fn a_gc_with_nothing_live_deletes_every_pack() {
     let dir = TempDir::new().unwrap();
-    let s = ChunkStore::open(dir.path(), opts()).unwrap();
+    let s = LegacyStore::open(dir.path(), opts()).unwrap();
     let objs = put_many(&s, 100, 1);
     let b = s.gc_begin().unwrap();
     let st = s.gc_finish(&HashSet::new(), b).unwrap();
@@ -46,7 +46,7 @@ fn a_gc_with_nothing_live_deletes_every_pack() {
 #[test]
 fn live_objects_stay_readable_and_mostly_dead_packs_are_compacted() {
     let dir = TempDir::new().unwrap();
-    let s = ChunkStore::open(dir.path(), opts()).unwrap();
+    let s = LegacyStore::open(dir.path(), opts()).unwrap();
     let objs = put_many(&s, 100, 100);
     // Keep one object in four: every pack is mostly dead.
     let live: HashSet<ObjectId> = objs.iter().step_by(4).map(|(id, _)| *id).collect();
@@ -61,7 +61,7 @@ fn live_objects_stay_readable_and_mostly_dead_packs_are_compacted() {
     }
     // And after a reopen.
     drop(s);
-    let s = ChunkStore::open(dir.path(), opts()).unwrap();
+    let s = LegacyStore::open(dir.path(), opts()).unwrap();
     assert_eq!(s.stats().objects, 25);
     for id in &live {
         assert!(s.get(id).is_some());
@@ -71,7 +71,7 @@ fn live_objects_stay_readable_and_mostly_dead_packs_are_compacted() {
 #[test]
 fn an_object_put_during_the_gc_is_kept_even_if_the_mark_missed_it() {
     let dir = TempDir::new().unwrap();
-    let s = ChunkStore::open(dir.path(), opts()).unwrap();
+    let s = LegacyStore::open(dir.path(), opts()).unwrap();
     let old = random(8000, 500);
     let id = s.put(&old).unwrap();
     let b = s.gc_begin().unwrap();
@@ -88,7 +88,7 @@ fn an_object_put_during_the_gc_is_kept_even_if_the_mark_missed_it() {
 #[test]
 fn a_gc_that_keeps_everything_changes_nothing() {
     let dir = TempDir::new().unwrap();
-    let s = ChunkStore::open(dir.path(), opts()).unwrap();
+    let s = LegacyStore::open(dir.path(), opts()).unwrap();
     let objs = put_many(&s, 100, 900);
     let live: HashSet<ObjectId> = objs.iter().map(|(id, _)| *id).collect();
     let b = s.gc_begin().unwrap();
@@ -106,7 +106,7 @@ fn compaction_into_an_empty_active_pack_from_open_keeps_every_live_object() {
     // gc_begin is inside the GC boundary. If compaction fills it with live
     // copies, the GC must not delete it.
     let dir = TempDir::new().unwrap();
-    let s = ChunkStore::open(dir.path(), opts()).unwrap();
+    let s = LegacyStore::open(dir.path(), opts()).unwrap();
     let objs = put_many(&s, 100, 300);
     s.close().unwrap();
     drop(s);
@@ -118,7 +118,7 @@ fn compaction_into_an_empty_active_pack_from_open_keeps_every_live_object() {
     let next: u64 = last.trim_end_matches(".pack").parse::<u64>().unwrap() + 1;
     std::fs::write(dir.path().join("packs").join(format!("{next:016}.pack")), b"").unwrap();
 
-    let s = ChunkStore::open(dir.path(), opts()).unwrap();
+    let s = LegacyStore::open(dir.path(), opts()).unwrap();
     // Keep 2 of 5: every old pack is less than half live, so all are
     // compacted. The copies (about 320 KB) overflow the empty active pack
     // (limit 256 KiB), so compaction seals it and starts a new one.
@@ -132,7 +132,7 @@ fn compaction_into_an_empty_active_pack_from_open_keeps_every_live_object() {
         assert_eq!(s.get(id).as_deref() == Some(d.as_slice()), live.contains(id));
     }
     drop(s);
-    let s = ChunkStore::open(dir.path(), opts()).unwrap();
+    let s = LegacyStore::open(dir.path(), opts()).unwrap();
     assert_eq!(s.stats().objects, 40);
     for id in &live {
         assert!(s.get(id).is_some());
@@ -144,21 +144,21 @@ fn compaction_into_an_empty_active_pack_from_open_keeps_every_live_object() {
 mod on_runs {
     use super::random;
     use chunk_store::mem::MemIo;
-    use chunk_store::{ChunkStore, GcStats, ObjectId, Options, Stats};
+    use chunk_store::{LegacyStore, GcStats, ObjectId, LegacyOptions, Stats};
     use std::collections::HashSet;
     use std::sync::Arc;
 
     type Obj = (ObjectId, Vec<u8>);
 
-    fn opts(memtable_limit: usize, pack_limit: u64) -> Options {
-        Options { pack_limit, index_memtable_limit: memtable_limit, index_background_merge: false, ..Options::default() }
+    fn opts(memtable_limit: usize, pack_limit: u64) -> LegacyOptions {
+        LegacyOptions { pack_limit, index_memtable_limit: memtable_limit, index_background_merge: false, ..LegacyOptions::default() }
     }
 
-    fn open(mem: &MemIo, o: &Options) -> ChunkStore {
-        ChunkStore::open_with(Arc::new(mem.clone()), o.clone()).unwrap()
+    fn open(mem: &MemIo, o: &LegacyOptions) -> LegacyStore {
+        LegacyStore::open_with(Arc::new(mem.clone()), o.clone()).unwrap()
     }
 
-    fn put_n(s: &ChunkStore, n: u64, size: usize, seed: u64) -> Vec<Obj> {
+    fn put_n(s: &LegacyStore, n: u64, size: usize, seed: u64) -> Vec<Obj> {
         (0..n).map(|i| { let d = random(size, seed + i); (s.put(&d).unwrap(), d) }).collect()
     }
 
@@ -247,13 +247,13 @@ mod on_runs {
     /// (compacted), 3 of 4 live (punched).
     struct Three {
         mem: MemIo,
-        o: Options,
+        o: LegacyOptions,
         objs: Vec<Obj>,
         live: HashSet<ObjectId>,
     }
 
     impl Three {
-        fn new() -> (Self, ChunkStore) {
+        fn new() -> (Self, LegacyStore) {
             let mem = MemIo::new();
             let o = opts(4, 30_000);
             let s = open(&mem, &o);
@@ -270,12 +270,12 @@ mod on_runs {
             self.objs.iter().filter(|(id, _)| !self.live.contains(id)).collect()
         }
 
-        fn gc(&self, s: &ChunkStore) -> GcStats {
+        fn gc(&self, s: &LegacyStore) -> GcStats {
             let b = s.gc_begin().unwrap();
             self.finish(s, b)
         }
 
-        fn finish(&self, s: &ChunkStore, b: u64) -> GcStats {
+        fn finish(&self, s: &LegacyStore, b: u64) -> GcStats {
             let st = s.gc_finish(&self.live, b).unwrap();
             assert_eq!((st.packs_deleted, st.packs_compacted, st.packs_punched), (1, 1, 1), "{st:?}");
             assert_eq!(st.removed_objects, 8, "{st:?}");
@@ -284,7 +284,7 @@ mod on_runs {
 
         /// Removed objects are missing (except `back`, put again), live
         /// objects read back.
-        fn check(&self, s: &ChunkStore, back: &[ObjectId], what: &str) {
+        fn check(&self, s: &LegacyStore, back: &[ObjectId], what: &str) {
             for (i, (id, d)) in self.objs.iter().enumerate() {
                 if self.live.contains(id) || back.contains(id) {
                     assert_eq!(s.get(id).as_ref(), Some(d), "{what}: object {i}");
@@ -303,7 +303,7 @@ mod on_runs {
 
         /// Put `obj` again: the put writes it (the pack bytes grow), it reads
         /// back, and the object count grows by one.
-        fn put_again(&self, s: &ChunkStore, (id, d): &Obj) {
+        fn put_again(&self, s: &LegacyStore, (id, d): &Obj) {
             let (bytes, objects) = (self.pack_bytes(), s.stats().objects);
             assert_eq!(s.put(d).unwrap(), *id);
             assert!(self.pack_bytes() > bytes, "the put of a removed object writes it");
@@ -311,7 +311,7 @@ mod on_runs {
             assert_eq!(s.stats().objects, objects + 1);
         }
 
-        fn reopen(&self, s: ChunkStore) -> ChunkStore {
+        fn reopen(&self, s: LegacyStore) -> LegacyStore {
             s.sync().unwrap();
             drop(s);
             open(&self.mem, &self.o)
@@ -436,7 +436,7 @@ fn the_sweep_calls_the_pacer_between_pack_groups() {
     }
     let dir = TempDir::new().unwrap();
     // About two objects in each pack: 50 packs, two groups.
-    let s = ChunkStore::open(dir.path(), Options { pack_limit: 16 * 1024, ..Options::default() }).unwrap();
+    let s = LegacyStore::open(dir.path(), LegacyOptions { pack_limit: 16 * 1024, ..LegacyOptions::default() }).unwrap();
     put_many(&s, 100, 7);
     assert!(packs(dir.path()) > chunk_store::GC_GROUP_PACKS);
     let pacer = Count(std::cell::Cell::new(0));
@@ -450,7 +450,7 @@ fn the_sweep_calls_the_pacer_between_pack_groups() {
 #[test]
 fn gc_state_follows_every_gc_from_begin_to_end() {
     struct Probe<'a> {
-        store: &'a ChunkStore,
+        store: &'a LegacyStore,
         active_in_sweep: std::cell::Cell<bool>,
     }
     impl chunk_store::GcPacer for Probe<'_> {
@@ -463,9 +463,9 @@ fn gc_state_follows_every_gc_from_begin_to_end() {
     let dir = TempDir::new().unwrap();
     let tmp = dir.path().join("gc-tmp");
     std::fs::create_dir_all(&tmp).unwrap();
-    let s = ChunkStore::open(
+    let s = LegacyStore::open(
         dir.path(),
-        Options { pack_limit: 16 * 1024, gc_tmp_dir: Some(tmp), ..Options::default() },
+        LegacyOptions { pack_limit: 16 * 1024, gc_tmp_dir: Some(tmp), ..LegacyOptions::default() },
     )
     .unwrap();
     assert_eq!(s.gc_state(), chunk_store::GcState { active: false, begun: 0 });
@@ -502,7 +502,7 @@ fn every_gc_finish_refuses_a_gc_that_never_began() {
     let dir = TempDir::new().unwrap();
     let tmp = dir.path().join("gc-tmp");
     std::fs::create_dir_all(&tmp).unwrap();
-    let s = ChunkStore::open(dir.path(), Options { pack_limit: 16 * 1024, gc_tmp_dir: Some(tmp), ..Options::default() })
+    let s = LegacyStore::open(dir.path(), LegacyOptions { pack_limit: 16 * 1024, gc_tmp_dir: Some(tmp), ..LegacyOptions::default() })
         .unwrap();
     let objs = put_many(&s, 20, 11);
     let none = HashSet::new();

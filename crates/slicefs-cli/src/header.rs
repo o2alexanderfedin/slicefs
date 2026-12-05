@@ -1,6 +1,6 @@
 //! The store header: the text file `<store>/FORMAT`.
 //!
-//! The first line names the store format (`slicefs-store 9 ...`). Each
+//! The first line names the store format (`slicefs-store 10 ...`). Each
 //! later line is one item: the store setting `node <hex>` (the random ID of
 //! the store, 16 bytes, with the incompat flag `refs`), the store setting
 //! `hash <name>` (the write
@@ -25,9 +25,9 @@ use chunk_store::{ChunkProfile, ObjectHasher, DEFAULT_HASHER};
 /// The header file in the store root.
 pub const FORMAT_FILE: &str = "FORMAT";
 /// The store format number that this build reads and writes.
-pub const FORMAT_NUMBER: u32 = 9;
+pub const FORMAT_NUMBER: u32 = 10;
 /// The first line that this build writes.
-pub const FORMAT: &str = "slicefs-store 9 (store header with feature flags, commits and refs)\n";
+pub const FORMAT: &str = "slicefs-store 10 (engine store: header with feature flags, commits and refs)\n";
 /// The largest header that [`read`] accepts, in bytes.
 pub const MAX_HEADER: usize = 64 * 1024;
 /// The ro_compat flag of a store with a non-default chunk profile (the
@@ -59,14 +59,23 @@ pub const REFS_FLAG: &str = "refs";
 /// The release word of the `refs` flag: the first release that writes it.
 /// Tests use this constant, never its text.
 pub const REFS_RELEASE: &str = "v2.5";
+/// The incompat flag of a store that keeps its objects in the engine spaces
+/// (`pack/`, `name/`, `branch/` and the others), not in the chunk-store pack
+/// files of older formats. Every format 10 header has it; an older build must
+/// not open the store.
+pub const ENGINE_FLAG: &str = "engine";
+/// The release word of the `engine` flag: the first release that writes it
+/// (the milestone v2.5). Tests use this constant, never its text.
+pub const ENGINE_RELEASE: &str = "v2.5";
 /// The marker file of a finished rehash copy (`slicefs rehash SRC DST`), in
 /// the root of the new store. It is written last, so a copy that has a
 /// `rehash-of` line and no such file is not done and does not open.
 pub const REHASH_DONE_FILE: &str = "REHASH-DONE";
 /// The feature flags that this build knows (Phase 22: `chunk-profile`;
-/// Phase 23: `hash-sha256`; Phase 25: `boundary-salt`; Phase 31: `refs`). Add
+/// Phase 23: `hash-sha256`; Phase 25: `boundary-salt`; Phase 31: `refs`; Phase 41:
+/// `engine`). Add
 /// a name here with the rule of docs/design/store-format.md.
-pub const KNOWN_FLAGS: &[&str] = &[CHUNK_PROFILE_FLAG, HASH_SHA256_FLAG, BOUNDARY_SALT_FLAG, REFS_FLAG];
+pub const KNOWN_FLAGS: &[&str] = &[CHUNK_PROFILE_FLAG, HASH_SHA256_FLAG, BOUNDARY_SALT_FLAG, REFS_FLAG, ENGINE_FLAG];
 
 /// The flag that a store needs before it holds objects of `hasher`
 /// (`None`: no flag). The one place that says which hash needs a flag.
@@ -86,7 +95,8 @@ pub fn marker(hasher: &dyn ObjectHasher, node: [u8; 16]) -> String {
 
 /// The header of a new store with the node ID `node`, the write hash
 /// `hasher` and the chunk profile `profile`. The first line is followed by
-/// the line `node <hex>` and the incompat flag `refs`. A non-default profile
+/// the line `node <hex>`, the incompat flag `refs` and the incompat flag
+/// `engine`, then the line `hash <name>`. A non-default profile
 /// adds the line `chunks <min> <avg> <max>` (bytes) and its ro_compat flag;
 /// the default profile adds nothing. A hash that needs a flag
 /// ([`hash_flag`]: SHA-256) gets its flag line right after the hash line.
@@ -98,7 +108,11 @@ pub fn marker_with(hasher: &dyn ObjectHasher, profile: ChunkProfile, node: [u8; 
 /// and its ro_compat flag after the chunks lines. `None` adds nothing: the
 /// default store has no salt.
 pub fn marker_with_salt(hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, node: [u8; 16]) -> String {
-    let mut s = format!("{FORMAT}node {}\nincompat {REFS_FLAG} {REFS_RELEASE}\nhash {}\n", node_hex(&node), hasher.name());
+    let mut s = format!(
+        "{FORMAT}node {}\nincompat {REFS_FLAG} {REFS_RELEASE}\nincompat {ENGINE_FLAG} {ENGINE_RELEASE}\nhash {}\n",
+        node_hex(&node),
+        hasher.name()
+    );
     if let Some(f) = hash_flag(hasher) {
         s.push_str(&format!("{} {} {}\n", f.class.word(), f.name, f.release));
     }
@@ -373,21 +387,18 @@ fn msg_no_header(store: &Path) -> String {
     format!("{store} has data but no store header (the file FORMAT is missing). This SliceFS does not open a store with no header.")
 }
 
-fn msg_older(store: &Path, what: &str) -> String {
-    let store = store.display();
-    format!("{store} was made by an older SliceFS ({what}). The store format changed without a migration: copy the files out with the older version, then into a new store")
-}
-
-fn msg_flat_maps(store: &Path) -> String {
-    let store = store.display();
-    format!("{store} was made by SliceFS v2.3.0 (store format 7, flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.")
+/// The refusal of a store of a format below [`FORMAT_NUMBER`]. It names the
+/// number and says that no tool converts the store.
+fn msg_older(store: &Path, n: u32) -> String {
+    let (store, known) = (store.display(), FORMAT_NUMBER);
+    format!("{store}: store format {n} is not supported: this SliceFS reads format {known}, and no migration tool exists. Copy the files out with the older SliceFS, then into a new store (docs/user/upgrade.md).")
 }
 
 /// The refusal of a store of an interim build: a format 8 header, but the
 /// root record fields are flat maps, not prolly trees (M19).
 pub fn msg_interim_flat_maps(store: &Path) -> String {
     let store = store.display();
-    format!("{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 9 only. Copy the files into a new store with the steps in docs/user/upgrade.md.")
+    format!("{store} was made by a development build of SliceFS (flat metadata maps). This SliceFS reads store format 10 only, and no migration tool exists. Copy the files into a new store with the steps in docs/user/upgrade.md.")
 }
 
 fn msg_newer(store: &Path, n: u32) -> String {
@@ -440,6 +451,12 @@ pub fn msg_lock_present(store: &Path, flag: &Flag) -> String {
 pub fn msg_profile_differs(store: &Path, have: ChunkProfile, want: ChunkProfile) -> String {
     let store = store.display();
     format!("{store} has the chunk profile {have}; --chunk-profile {want} is another profile. The chunk profile of a store is fixed when the store is made.")
+}
+
+/// `--hash want` on a store whose recorded hash is `have`.
+pub fn msg_hash_differs(store: &Path, have: &str, want: &str) -> String {
+    let store = store.display();
+    format!("{store} has the hash {have}; --hash {want} is another hash. The hash of a store is fixed when the store is made: copy the store with `slicefs rehash --to {want}`.")
 }
 
 /// `--boundary-salt want` on a store that has no salt (`has_salt` false) or
@@ -510,7 +527,8 @@ pub fn read(store: &Path) -> std::io::Result<Option<String>> {
 /// incompat; the flag with no `hash sha256` line is valid (the store can
 /// still hold SHA-256 objects after the write hash went back). The `node
 /// <32 lowercase hex>` line (at most one) and the flag [`REFS_FLAG`] come
-/// together, the flag is incompat, and a format 9 header has both.
+/// together, the flag is incompat, and a format 10 header has both. A format
+/// 10 header also has the incompat flag [`ENGINE_FLAG`].
 pub fn parse(store: &Path, text: &str) -> std::io::Result<Header> {
     let mut pieces: Vec<&str> = text.split('\n').collect();
     if text.ends_with('\n') {
@@ -519,18 +537,8 @@ pub fn parse(store: &Path, text: &str) -> std::io::Result<Header> {
     let first = pieces.first().copied().unwrap_or("");
     let format = first_line_number(first.as_bytes()).ok_or_else(|| refuse(msg_unknown_format(store, first)))?;
     match format {
-        n if n < FORMAT_NUMBER => {
-            // A new format number needs a new arm here, so the next bump
-            // cannot fall into the format 7 arm silently.
-            const _: () = assert!(FORMAT_NUMBER == 9);
-            return Err(refuse(match n {
-                0..=4 => msg_older(store, "metadata in vt0/"),
-                5 => msg_older(store, "224-bit object IDs"),
-                6 => msg_older(store, "store format 6, no feature flags"),
-                7 => msg_flat_maps(store),
-                _ => msg_older(store, "store format 8, no commits or refs"),
-            }));
-        }
+        // Every older store has the one refusal: its number, and no tool.
+        n if n < FORMAT_NUMBER => return Err(refuse(msg_older(store, n))),
         n if n > FORMAT_NUMBER => return Err(refuse(msg_newer(store, n))),
         _ => {}
     }
@@ -622,8 +630,16 @@ pub fn parse(store: &Path, text: &str) -> std::io::Result<Header> {
         (Some(_), Some(j)) if !matches!(&lines[j], Line::Flag(f) if f.class == Class::Incompat) => {
             return Err(bad_at(j, "the feature refs must be incompat"));
         }
-        (None, None) => return Err(refuse(msg_bad_line(store, 1, "a format 9 header needs a node line", first))),
+        (None, None) => return Err(refuse(msg_bad_line(store, 1, "a format 10 header needs a node line", first))),
         _ => {}
+    }
+    // The `engine` flag is in every format 10 header, and it is incompat.
+    match lines.iter().position(|l| matches!(l, Line::Flag(f) if f.name == ENGINE_FLAG)) {
+        None => return Err(refuse(msg_bad_line(store, 1, "a format 10 header needs the engine flag", first))),
+        Some(j) if !matches!(&lines[j], Line::Flag(f) if f.class == Class::Incompat) => {
+            return Err(bad_at(j, "the feature engine must be incompat"));
+        }
+        Some(_) => {}
     }
     // A `hash sha256` line needs the `hash-sha256` flag, and the flag is
     // incompat. The flag with no such line is valid: the store can still
@@ -731,7 +747,7 @@ fn decide_flags(store: &Path, header: &Header, want: Want) -> std::io::Result<Ac
 
 /// The one check of the store header: read it, parse it, decide.
 ///
-/// No header: a store with data (an entry in `packs/` or `segments/`) is
+/// No header: a store with data (an entry in `pack/` or `segments/`) is
 /// refused, for every `want`. A store with no data is new: with
 /// `Want::Write` it gets a new header ([`create`]) and the check goes on
 /// with it; with `Want::Read` or `Want::Mount` nothing is written and the
@@ -777,10 +793,10 @@ pub fn check_copy_target(store: &Path) -> std::io::Result<Header> {
     Ok(header)
 }
 
-/// True when `packs/` or `segments/` of `store` has an entry (a missing or
+/// True when `pack/` or `segments/` of `store` has an entry (a missing or
 /// empty directory is no data). Reads one entry of each, not the full list.
 fn has_data(store: &Path) -> std::io::Result<bool> {
-    for dir in ["packs", "segments"] {
+    for dir in ["pack", "segments"] {
         match std::fs::read_dir(store.join(dir)) {
             Ok(mut entries) => {
                 if entries.next().transpose()?.is_some() {
@@ -900,7 +916,7 @@ pub fn store_lock_held(store: &Path) -> bool {
 // ── Write ─────────────────────────────────────────────────────────────────────
 
 /// Make the header of a new store: the first step of a new store, before
-/// `packs/` or `segments/` exist. Makes the store directory if needed and
+/// `pack/` or `segments/` exist. Makes the store directory if needed and
 /// writes [`marker`]`(DEFAULT_HASHER, node)` durably, with a new random node ID. Refuses (`AlreadyExists`)
 /// when FORMAT exists; the file stays as it is. Safe for parallel creates:
 /// the header is written to a temp file of its own, synced, and installed
@@ -940,7 +956,7 @@ fn install_new(store: &Path, text: &str) -> std::io::Result<()> {
 }
 
 /// Make the header of the new store of `slicefs rehash` ([`marker_copy`])
-/// durably, before `packs/` or `segments/` exist. Refuses (`AlreadyExists`)
+/// durably, before `pack/` or `segments/` exist. Refuses (`AlreadyExists`)
 /// when FORMAT exists, as [`create`] does.
 pub fn create_copy(store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>, node: [u8; 16]) -> std::io::Result<()> {
     std::fs::create_dir_all(store)?;

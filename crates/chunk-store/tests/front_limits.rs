@@ -2,7 +2,7 @@
 //! store below 10 s, and the peak RSS below 512 MiB. Plan 41-27 measures the
 //! real mount and decides; this is the first answer.
 //!
-//! `front_open_of_a_10gb_store` builds the store through `EngineStore` (four
+//! `front_open_of_a_10gb_store` builds the store through `ChunkStore` (four
 //! sessions in a row, so the packs come from more than one writer, with four
 //! threads in each session), then opens it in a child process, so the peak RSS
 //! of the open is not mixed with that of the write. It prints one line:
@@ -17,7 +17,7 @@
 
 mod common;
 
-use chunk_store::engine::{EngineStore, FrontOptions};
+use chunk_store::engine::{ChunkStore, Options};
 use chunk_store::{ChunkProfile, ObjectId};
 use common::{big_dir, random, resident, write_stream, MIB};
 use std::path::Path;
@@ -31,18 +31,18 @@ const SESSIONS: u64 = 4;
 const THREADS: u64 = 4;
 
 /// The options of the front for a profile name.
-fn options(name: &str) -> FrontOptions {
+fn options(name: &str) -> Options {
     let profile = match name {
         "default" => ChunkProfile::DEFAULT,
         "1M/4M/16M" => ChunkProfile::new(MIB as u32, 4 * MIB as u32, 16 * MIB as u32).unwrap(),
         other => panic!("SLICEFS_LIMITS_PROFILE is `default` or `1M/4M/16M`, not `{other}`"),
     };
-    FrontOptions { profile, ..FrontOptions::default() }
+    Options { profile, ..Options::default() }
 }
 
 /// One thread of a session: its share of the bytes as objects. Returns the id
 /// of its first object.
-fn write_share(s: &EngineStore, name: &str, seed: u64, bytes: u64) -> ObjectId {
+fn write_share(s: &ChunkStore, name: &str, seed: u64, bytes: u64) -> ObjectId {
     if name == "default" {
         let n = bytes / (8 << 10);
         let first = s.put(&random(8 << 10, seed << 32)).unwrap();
@@ -62,7 +62,7 @@ fn build_and_measure(name: &str, gib: u64) {
     let share = gib * (1 << 30) / (SESSIONS * THREADS);
     let started = Instant::now();
     for session in 0..SESSIONS {
-        let s = EngineStore::open_dir(&dir.path().join("store"), options(name)).unwrap();
+        let s = ChunkStore::open(&dir.path().join("store"), options(name)).unwrap();
         let firsts: Vec<ObjectId> = std::thread::scope(|sc| {
             let front = &s;
             let jobs: Vec<_> = (0..THREADS)
@@ -109,7 +109,7 @@ fn open_and_report(store: &Path, name: &str) {
     let probe = store.parent().unwrap().join("probe.id");
     let id = ObjectId(std::fs::read(&probe).unwrap().try_into().unwrap());
     let t = Instant::now();
-    let s = EngineStore::open_dir(store, options(name)).unwrap();
+    let s = ChunkStore::open(store, options(name)).unwrap();
     let open_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let bytes = s.read(&id).unwrap();

@@ -187,7 +187,7 @@ impl StoreIo {
         }
     }
 
-    /// Open the chunk store of `root` (in `root/packs/`) for a `StoreIo`
+    /// Open the chunk store of `root` (the engine spaces below `root`) for a `StoreIo`
     /// that is the only user of that directory (tests, tools).
     pub fn open(root: impl Into<PathBuf>) -> io::Result<Self> {
         let root = root.into();

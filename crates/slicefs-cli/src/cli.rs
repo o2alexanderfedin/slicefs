@@ -104,12 +104,14 @@ pub enum Cmd {
         gc_interval: u64,
         /// Compression of new file data in this mount: `zstd`, `zstd:LEVEL`
         /// (1-22) or `none`. Data already stored keeps its form, so this can
-        /// change at each mount.
+        /// change at each mount. The engine has no "no compression": `none`
+        /// gives the default zstd level.
         #[arg(long, value_name = "SPEC", default_value = DEFAULT_COMPRESSION, value_parser = crate::content::parse_compression)]
         compression: i32,
-        /// Hash of the IDs of new objects (`blake3-256` or `sha256`). Default: the hash
-        /// that the store records (blake3-256 for a new store). A new hash is
-        /// recorded; objects of the old hash stay readable.
+        /// Refuse the mount when the store has another hash (`blake3-256` or
+        /// `sha256`). Default: the hash that the store records. The hash of a
+        /// store is fixed when the store is made; `slicefs rehash` copies a
+        /// store to another hash.
         #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]
         hash: Option<String>,
         /// Refuse the mount when the store has another chunk profile
@@ -191,9 +193,10 @@ pub enum Cmd {
         store: PathBuf,
         /// Source directory to ingest.
         source_dir: PathBuf,
-        /// Hash of the IDs of new objects (`blake3-256` or `sha256`). Default: the hash
-        /// that the store records (blake3-256 for a new store). A new hash is
-        /// recorded; objects of the old hash stay readable.
+        /// Refuse the mount when the store has another hash (`blake3-256` or
+        /// `sha256`). Default: the hash that the store records. The hash of a
+        /// store is fixed when the store is made; `slicefs rehash` copies a
+        /// store to another hash.
         #[arg(long, value_name = "NAME", value_parser = crate::content::parse_hash)]
         hash: Option<String>,
         /// The FastCDC chunk sizes of a new store: MIN/AVG/MAX in KiB,

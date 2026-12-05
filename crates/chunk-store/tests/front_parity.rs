@@ -1,10 +1,9 @@
-//! The engine front (`EngineStore`) against the old `ChunkStore`: the same
+//! The engine front (`ChunkStore`) against the old `LegacyStore`: the same
 //! test bodies run on both, and the front has tests of its own for what the
 //! old store does not have (the error map, the lost lease, the read-only front).
 
-use chunk_store::engine::{EngineStore, FrontOptions};
 use chunk_store::hash::Sha256;
-use chunk_store::{Blake3_256, ChunkStore, Error, ObjectHasher, ObjectId, Options};
+use chunk_store::{Blake3_256, ChunkStore, Error, LegacyOptions, LegacyStore, ObjectHasher, ObjectId, Options};
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -42,7 +41,7 @@ fn engine_store_round_trip_on_a_directory() {
     let dir = TempDir::new().unwrap();
     let mut want: Vec<(ObjectId, Vec<u8>)> = Vec::new();
     {
-        let s = EngineStore::open_dir(dir.path(), FrontOptions::default()).unwrap();
+        let s = ChunkStore::open(dir.path(), Options::default()).unwrap();
         for i in 0..1000u64 {
             let data = random(64 + (i as usize % 300), i + 1);
             let id = s.put(&data).unwrap();
@@ -55,7 +54,7 @@ fn engine_store_round_trip_on_a_directory() {
         s.sync().unwrap();
         s.close().unwrap();
     }
-    let s = EngineStore::open_dir(dir.path(), FrontOptions::default()).unwrap();
+    let s = ChunkStore::open(dir.path(), Options::default()).unwrap();
     for (id, data) in &want {
         assert_eq!(&s.read(id).unwrap(), data);
     }
@@ -65,10 +64,10 @@ fn engine_store_round_trip_on_a_directory() {
 #[test]
 fn engine_store_round_trip_on_sha256() {
     let dir = TempDir::new().unwrap();
-    let opts = || FrontOptions { hasher: &Sha256, ..FrontOptions::default() };
+    let opts = || Options { hasher: &Sha256, ..Options::default() };
     let mut want: Vec<(ObjectId, Vec<u8>)> = Vec::new();
     {
-        let s = EngineStore::open_dir(dir.path(), opts()).unwrap();
+        let s = ChunkStore::open(dir.path(), opts()).unwrap();
         assert_eq!(s.hasher().name(), Sha256.name());
         for i in 0..1000u64 {
             let data = random(64 + (i as usize % 300), i + 1);
@@ -80,7 +79,7 @@ fn engine_store_round_trip_on_sha256() {
         s.sync().unwrap();
         s.close().unwrap();
     }
-    let s = EngineStore::open_dir(dir.path(), opts()).unwrap();
+    let s = ChunkStore::open(dir.path(), opts()).unwrap();
     for (id, data) in &want {
         assert_eq!(&s.read(id).unwrap(), data);
     }
@@ -215,13 +214,13 @@ macro_rules! parity {
 }
 
 /// The old store of a hash and a profile.
-fn old_store(d: &Path, hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> ChunkStore {
-    ChunkStore::open(d, Options { hasher, profile, ..Options::default() }).unwrap()
+fn old_store(d: &Path, hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> LegacyStore {
+    LegacyStore::open(d, LegacyOptions { hasher, profile, ..LegacyOptions::default() }).unwrap()
 }
 
 /// The front of a hash and a profile.
-fn front(d: &Path, hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> EngineStore {
-    EngineStore::open_dir(d, FrontOptions { hasher, profile, ..FrontOptions::default() }).unwrap()
+fn front(d: &Path, hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> ChunkStore {
+    ChunkStore::open(d, Options { hasher, profile, ..Options::default() }).unwrap()
 }
 
 /// The most bytes of an object that the front takes for a profile.
@@ -229,25 +228,25 @@ fn front_limit(profile: ChunkProfile) -> usize {
     Tuning::for_chunk_max(profile.max()).max_object
 }
 
-parity!(old, ChunkStore, Blake3_256, |d: &Path| old_store(d, &Blake3_256, ChunkProfile::DEFAULT), None::<usize>);
-parity!(old_sha256, ChunkStore, Sha256, |d: &Path| old_store(d, &Sha256, ChunkProfile::DEFAULT), None::<usize>);
+parity!(old, LegacyStore, Blake3_256, |d: &Path| old_store(d, &Blake3_256, ChunkProfile::DEFAULT), None::<usize>);
+parity!(old_sha256, LegacyStore, Sha256, |d: &Path| old_store(d, &Sha256, ChunkProfile::DEFAULT), None::<usize>);
 parity!(
     engine,
-    EngineStore,
+    ChunkStore,
     Blake3_256,
     |d: &Path| front(d, &Blake3_256, ChunkProfile::DEFAULT),
     Some(front_limit(ChunkProfile::DEFAULT))
 );
 parity!(
     engine_sha256,
-    EngineStore,
+    ChunkStore,
     Sha256,
     |d: &Path| front(d, &Sha256, ChunkProfile::DEFAULT),
     Some(front_limit(ChunkProfile::DEFAULT))
 );
 parity!(
     engine_16mib_chunks,
-    EngineStore,
+    ChunkStore,
     Blake3_256,
     |d: &Path| front(d, &Blake3_256, big_profile()),
     Some(front_limit(big_profile()))
@@ -283,12 +282,12 @@ fn big_profile() -> ChunkProfile {
 }
 
 /// A front in RAM with the hasher and profile of `opts`.
-fn front_with(hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> (EngineStore, TempDir) {
+fn front_with(hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> (ChunkStore, TempDir) {
     let tmp = TempDir::new().unwrap();
     let m = Arc::new(MemShared::new());
     let store = Store::new(m.clone(), m, tmp.path().join("scratch"));
-    let opts = FrontOptions { hasher, profile, ..FrontOptions::default() };
-    (EngineStore::new(store, opts).unwrap(), tmp)
+    let opts = Options { hasher, profile, ..Options::default() };
+    (ChunkStore::new(store, opts).unwrap(), tmp)
 }
 
 /// `n` bytes of a seeded stream, 8 bytes for each step (fast in a debug build).
@@ -388,12 +387,12 @@ use storage::{ErrorKind, PackName, SharedPacks, Space, StoreError, Values};
 use storage_engine::{Store, Tuning};
 
 /// A front over a store in RAM that the test keeps a handle to.
-fn mem_front(t: impl FnOnce(&mut Tuning)) -> (EngineStore, Arc<MemShared>, TempDir) {
+fn mem_front(t: impl FnOnce(&mut Tuning)) -> (ChunkStore, Arc<MemShared>, TempDir) {
     let tmp = TempDir::new().unwrap();
     let m = Arc::new(MemShared::new());
     let mut store = Store::new(m.clone(), m.clone(), tmp.path().join("scratch"));
     t(&mut store.t);
-    (EngineStore::new(store, FrontOptions::default()).unwrap(), m, tmp)
+    (ChunkStore::new(store, Options::default()).unwrap(), m, tmp)
 }
 
 fn packs_of(m: &MemShared) -> Vec<PackName> {
@@ -498,13 +497,13 @@ fn the_read_only_front_refuses_writes_and_makes_no_lease() {
     let m = Arc::new(MemShared::new());
     let store = Store::new(m.clone(), m.clone(), tmp.path().join("scratch"));
     let id = {
-        let w = EngineStore::new(store.clone(), FrontOptions::default()).unwrap();
+        let w = ChunkStore::new(store.clone(), Options::default()).unwrap();
         let id = w.put(&random(900, 5)).unwrap();
         w.close().unwrap();
         id
     };
     assert!(leases_of(&m).is_empty(), "the writer gave its lease back");
-    let r = EngineStore::read_only(store, chunk_store::DEFAULT_HASHER, chunk_store::ChunkProfile::DEFAULT).unwrap();
+    let r = ChunkStore::read_only(store, chunk_store::DEFAULT_HASHER, chunk_store::ChunkProfile::DEFAULT).unwrap();
     assert!(leases_of(&m).is_empty(), "a reader makes no lease");
     assert_eq!(r.read(&id).unwrap(), random(900, 5));
     assert!(r.contains(&id));
@@ -567,7 +566,7 @@ fn map_err_gives_the_kind_that_a_user_must_see() {
 
 #[test]
 fn a_closed_front_gives_an_error_and_a_second_close_is_ok() {
-    let s = EngineStore::in_memory().unwrap();
+    let s = ChunkStore::in_memory().unwrap();
     let id = s.put(b"before the close").unwrap();
     s.sync().unwrap();
     s.close().unwrap();
@@ -581,12 +580,12 @@ fn a_closed_front_gives_an_error_and_a_second_close_is_ok() {
 fn close_makes_the_objects_durable_without_a_sync() {
     let tmp = TempDir::new().unwrap();
     let id = {
-        let s = EngineStore::open_dir(tmp.path(), FrontOptions::default()).unwrap();
+        let s = ChunkStore::open(tmp.path(), Options::default()).unwrap();
         let id = s.put(b"only closed").unwrap();
         s.close().unwrap();
         id
     };
-    let s = EngineStore::open_dir(tmp.path(), FrontOptions::default()).unwrap();
+    let s = ChunkStore::open(tmp.path(), Options::default()).unwrap();
     assert_eq!(s.read(&id).unwrap(), b"only closed");
 }
 
@@ -600,7 +599,7 @@ fn a_dropped_front_gives_its_lease_back() {
 
 #[test]
 fn in_memory_store_works() {
-    let s = EngineStore::in_memory().unwrap();
+    let s = ChunkStore::in_memory().unwrap();
     let id = s.put(&random(4000, 6)).unwrap();
     assert_eq!(s.read(&id).unwrap(), random(4000, 6));
     s.sync().unwrap();
@@ -611,8 +610,8 @@ fn in_memory_store_works() {
 fn the_gc_sorter_sorts_in_the_scratch_directory() {
     let tmp = TempDir::new().unwrap();
     let scratch = tmp.path().join("my-scratch");
-    let opts = FrontOptions { scratch: Some(scratch.clone()), ..FrontOptions::default() };
-    let s = EngineStore::open_dir(&tmp.path().join("store"), opts).unwrap();
+    let opts = Options { scratch: Some(scratch.clone()), ..Options::default() };
+    let s = ChunkStore::open(&tmp.path().join("store"), opts).unwrap();
     assert!(scratch.is_dir(), "the scratch option sets the directory");
     let mut sorter = s.gc_sorter::<4>("test").unwrap();
     for n in [9u32, 3, 7, 1, 5] {
@@ -660,8 +659,8 @@ fn set_zstd_level_applies_to_the_next_objects_and_a_bad_level_is_ignored() {
 #[test]
 fn a_zstd_level_that_zstd_does_not_know_is_refused_at_open() {
     let tmp = TempDir::new().unwrap();
-    let opts = FrontOptions { zstd_level: 100_000, ..FrontOptions::default() };
-    let e = EngineStore::open_dir(tmp.path(), opts).err().expect("an error");
+    let opts = Options { zstd_level: 100_000, ..Options::default() };
+    let e = ChunkStore::open(tmp.path(), opts).err().expect("an error");
     assert!(matches!(&e, Error::Io(io) if io.kind() == io::ErrorKind::InvalidInput), "{e}");
 }
 
@@ -670,7 +669,7 @@ fn a_failed_flush_in_close_keeps_the_objects_for_the_next_close() {
     let tmp = TempDir::new().unwrap();
     let m = Arc::new(MemShared::new());
     let store = Store::new(m.clone(), m.clone(), tmp.path().join("scratch"));
-    let s = EngineStore::new(store.clone(), FrontOptions::default()).unwrap();
+    let s = ChunkStore::new(store.clone(), Options::default()).unwrap();
     let id = s.put(&random(3000, 8)).unwrap();
     m.fail_writes(true);
     let e = s.close().unwrap_err();
@@ -680,7 +679,7 @@ fn a_failed_flush_in_close_keeps_the_objects_for_the_next_close() {
     assert_eq!(s.read(&id).unwrap(), random(3000, 8));
     m.fail_writes(false);
     s.close().unwrap();
-    let r = EngineStore::new(store, FrontOptions::default()).unwrap();
+    let r = ChunkStore::new(store, Options::default()).unwrap();
     assert_eq!(r.read(&id).unwrap(), random(3000, 8));
 }
 
@@ -703,7 +702,7 @@ fn the_same_zstd_level_keeps_the_writer_and_a_new_level_makes_a_new_one() {
 #[test]
 #[should_panic(expected = "lock rank violation: store call")]
 fn a_front_call_under_a_store_lock_panics() {
-    let s = EngineStore::in_memory().unwrap();
+    let s = ChunkStore::in_memory().unwrap();
     let lock = chunk_store::sync::Mutex::new(chunk_store::sync::Rank::Store, ());
     let _held = lock.lock();
     let _ = s.put(&random(100, 1));
@@ -711,7 +710,7 @@ fn a_front_call_under_a_store_lock_panics() {
 
 #[test]
 fn a_front_call_with_no_lock_works() {
-    let s = EngineStore::in_memory().unwrap();
+    let s = ChunkStore::in_memory().unwrap();
     let id = s.put(&random(100, 1)).unwrap();
     assert_eq!(s.read(&id).unwrap(), random(100, 1));
 }
@@ -720,7 +719,7 @@ fn a_front_call_with_no_lock_works() {
 /// metadata and the file code do it.
 #[test]
 fn a_front_call_under_a_lower_rank_lock_works() {
-    let s = EngineStore::in_memory().unwrap();
+    let s = ChunkStore::in_memory().unwrap();
     let lock = chunk_store::sync::Mutex::new(chunk_store::sync::Rank::Short, ());
     let _held = lock.lock();
     let id = s.put(&random(100, 2)).unwrap();

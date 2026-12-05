@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use chunk_store::file::{splice, FileReader, FileWriter, SpliceSource};
 use chunk_store::mem::MemIo;
-use chunk_store::{chunk_ranges, ChunkProfile, ChunkStore, ObjectId, Options};
+use chunk_store::{chunk_ranges, ChunkProfile, LegacyStore, ObjectId, LegacyOptions};
 use tempfile::TempDir;
 
 const KIB: u32 = 1024;
@@ -78,11 +78,11 @@ fn bad_profiles_are_refused() {
 
 #[test]
 fn zero_chunks_of_each_store_need_no_store_read() {
-    let stores: Vec<(MemIo, ChunkStore)> = [ChunkProfile::DEFAULT, kib(16, 64, 256)]
+    let stores: Vec<(MemIo, LegacyStore)> = [ChunkProfile::DEFAULT, kib(16, 64, 256)]
         .into_iter()
         .map(|profile| {
             let mem = MemIo::new();
-            let s = ChunkStore::open_with(Arc::new(mem.clone()), Options { profile, ..Options::default() }).unwrap();
+            let s = LegacyStore::open_with(Arc::new(mem.clone()), LegacyOptions { profile, ..LegacyOptions::default() }).unwrap();
             (mem, s)
         })
         .collect();
@@ -110,7 +110,7 @@ impl SpliceSource for Bytes<'_> {
     }
 }
 
-fn write(s: &ChunkStore, data: &[u8]) -> ObjectId {
+fn write(s: &LegacyStore, data: &[u8]) -> ObjectId {
     let mut w = FileWriter::new();
     for piece in data.chunks(1 << 20) {
         w.write(s, piece).unwrap();
@@ -118,7 +118,7 @@ fn write(s: &ChunkStore, data: &[u8]) -> ObjectId {
     w.finish(s).unwrap()
 }
 
-fn read_all(s: &ChunkStore, key: ObjectId) -> Vec<u8> {
+fn read_all(s: &LegacyStore, key: ObjectId) -> Vec<u8> {
     let mut r = FileReader::open(s, key).unwrap();
     let n = r.len() as usize;
     r.read(s, 0, n).unwrap()
@@ -126,7 +126,7 @@ fn read_all(s: &ChunkStore, key: ObjectId) -> Vec<u8> {
 
 /// 5000 random bytes, 3 MiB of zeros, 5000 random bytes: the bytes and the
 /// key of a write with `write_zeros`.
-fn sparse(s: &ChunkStore) -> (Vec<u8>, ObjectId) {
+fn sparse(s: &LegacyStore) -> (Vec<u8>, ObjectId) {
     let (head, tail) = (xorshift(5000, 0x2267_0000_0000_0b01), xorshift(5000, 0x2267_0000_0000_0b02));
     let mut w = FileWriter::new();
     w.write(s, &head).unwrap();
@@ -177,10 +177,10 @@ fn golden_cut_points() {
 #[test]
 fn two_profiles_in_one_process_read_back_byte_for_byte() {
     let dirs = [TempDir::new().unwrap(), TempDir::new().unwrap()];
-    let stores: Vec<ChunkStore> = [ChunkProfile::DEFAULT, kib(16, 64, 256)]
+    let stores: Vec<LegacyStore> = [ChunkProfile::DEFAULT, kib(16, 64, 256)]
         .into_iter()
         .zip(&dirs)
-        .map(|(profile, d)| ChunkStore::open(d.path(), Options { profile, ..Options::default() }).unwrap())
+        .map(|(profile, d)| LegacyStore::open(d.path(), LegacyOptions { profile, ..LegacyOptions::default() }).unwrap())
         .collect();
     let a = xorshift(3 << 20, 0x2267_0000_0000_0a01);
     let mut keys = Vec::new();
@@ -214,14 +214,14 @@ fn an_old_reader_reads_a_store_of_another_profile() {
     let d = TempDir::new().unwrap();
     let a = xorshift(3 << 20, 0x2267_0000_0000_0a01);
     let (key, b, bkey) = {
-        let s = ChunkStore::open(d.path(), Options { profile: kib(16, 64, 256), ..Options::default() }).unwrap();
+        let s = LegacyStore::open(d.path(), LegacyOptions { profile: kib(16, 64, 256), ..LegacyOptions::default() }).unwrap();
         let key = write(&s, &a);
         let (b, bkey) = sparse(&s);
         s.close().unwrap();
         (key, b, bkey)
     };
     // What a build with no profiles does: the default options.
-    let s = ChunkStore::open(d.path(), Options::default()).unwrap();
+    let s = LegacyStore::open(d.path(), LegacyOptions::default()).unwrap();
     assert!(read_all(&s, key) == a);
     assert!(read_all(&s, bkey) == b);
     // Its write of the same bytes gives another key: it must not write.

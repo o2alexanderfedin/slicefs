@@ -1,14 +1,16 @@
 //! File content on the chunk store (docs/design/chunk-store.md, step 2).
 //!
-//! File data goes into `<store>/packs/` through `chunk_store`: FastCDC chunks
-//! with tagged object IDs (a hash tag + a 32-byte digest), a manifest tree,
-//! zstd. The metadata keeps a file's content key as an `ObjectKey` (the same
-//! 33 bytes as an `ObjectId`).
+//! File data goes into the engine spaces of the store (`<store>/pack/` and the
+//! others) through `chunk_store`: FastCDC chunks with tagged object IDs (a
+//! hash tag + a 32-byte digest), a manifest tree, zstd. The metadata keeps a
+//! file's content key as an `ObjectKey` (the same 33 bytes as an `ObjectId`).
 //!
-//! The format marker (`FORMAT`) also records the write hash of the store:
-//! the hash of the IDs of new objects, as a line `hash <name>`. A marker
-//! without that line means blake3-256. A line `chunks <min> <avg> <max>`
+//! The format marker (`FORMAT`) also records the hash of the store: the hash
+//! of the IDs of its objects, as a line `hash <name>`. A marker without that
+//! line means blake3-256. A store has one hash for all its life; `slicefs
+//! rehash` makes a copy with another one. A line `chunks <min> <avg> <max>`
 //! records the chunk profile of the store; no such line means 4/8/32 KiB.
+//! Every open gives both to the front (`chunk_store::Options`).
 //! The metadata nodes are in the same chunk store (`metadata::store_io`,
 //! step 3).
 
@@ -166,10 +168,9 @@ pub fn parse_hash(s: &str) -> Result<String, String> {
         .ok_or_else(|| format!("unknown hash {s:?}; known: {}", hasher_names()))
 }
 
-/// Make `name` (if given) the write hash of `store`: new objects use it,
-/// objects of the old hash stay readable (each is verified by its own tag).
-/// Prints the line of [`check_write`] when the hash of an existing store
-/// changes. Call before the store opens.
+/// Check `name` (if given) against the hash of `store` (`--hash`). A new
+/// store gets it; an existing store has one hash for all its life, so another
+/// hash is refused (see [`check_write`]). Call before the store opens.
 pub fn select_hash(store: &Path, name: Option<&str>) -> std::io::Result<()> {
     if name.is_none() {
         return Ok(());
@@ -240,19 +241,15 @@ pub fn check_write_with_salt(store: &Path, name: Option<&str>, profile: Option<C
         check_salt(store, opened.header.as_ref(), SaltOpt::Value(v))?;
     }
     let Some(new) = new else { return Ok(None) };
-    let mut h = opened.header.ok_or_else(|| std::io::Error::other(format!("{}/FORMAT is missing after its write", store.display())))?;
+    let h = opened.header.ok_or_else(|| std::io::Error::other(format!("{}/FORMAT is missing after its write", store.display())))?;
     let current = hasher_of(store, Some(&h))?;
     if current.name() == new.name() {
         return Ok(None);
     }
-    let line = format!("New objects use hash {} (was {}); stored objects stay readable.", new.name(), current.name());
-    match h.lines.iter_mut().find(|l| matches!(l, Line::Hash(_))) {
-        Some(l) => *l = Line::Hash(new.name().to_string()),
-        None => h.lines.insert(0, Line::Hash(new.name().to_string())),
-    }
-    add_hash_flag(&mut h, new);
-    header::write_header(store, &h)?;
-    Ok(Some(line))
+    // One store has one hash for all its life: the engine checks every object
+    // with the hash of the store. `slicefs rehash` makes a copy with another
+    // hash.
+    Err(std::io::Error::other(header::msg_hash_differs(store, current.name(), new.name())))
 }
 
 /// Add the flag that `hasher` needs ([`header::hash_flag`]) at the end of
@@ -280,19 +277,10 @@ pub fn ensure_hash_flag(store: &Path, hasher: &dyn ObjectHasher) -> std::io::Res
     Ok(true)
 }
 
-/// The temp files of a GC (`<store>/gc-tmp`: the sorted keys of the mark
-/// walk, and the exact mark of a full GC; a writable open removes what a
-/// crash left).
-pub const GC_TMP_DIR: &str = "gc-tmp";
-
-/// The folder of the sorted temp files of the `.idx` entries of the pack
-/// that a writer fills now (#207). A writable open removes it.
-pub const IDX_TMP_DIR: &str = "idx-tmp";
-
 /// The available and total bytes of the file system that holds `path`
 /// (`statvfs`); `None` on an error or a file system that reports no blocks
 /// (some do on macOS). The temp space check of the sorters of the chunk
-/// store (`chunk_store::Options::gc_free_space`), which `slicefs scrub` uses.
+/// store, which `slicefs scrub` uses.
 pub fn fs_space(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
@@ -335,6 +323,12 @@ pub fn open_with_hasher(store: &Path, hasher: &'static dyn ObjectHasher) -> std:
     open_inner(store, Some(hasher))
 }
 
+/// The options of the front for a store: its hash and its chunk profile come
+/// from the header (no header: blake3-256 and 4/8/32 KiB).
+fn front_options(hasher: &'static dyn ObjectHasher, header: Option<&Header>, read_only: bool) -> Options {
+    Options { hasher, profile: profile_of(header), read_only, ..Options::default() }
+}
+
 /// Open the new store of a rehash copy to write (`slicefs rehash SRC DST`).
 /// The header is the one of [`header::check_copy_target`], which does not
 /// refuse a copy that is not done. New objects use the write hash and the
@@ -343,8 +337,7 @@ pub fn open_copy_target(store: &Path) -> std::io::Result<Content> {
     let header = header::check_copy_target(store)?;
     let hasher = hasher_of(store, Some(&header))?;
     remove_rehash_tmp(store)?;
-    let opts = Options { hasher, profile: profile_of(Some(&header)), gc_tmp_dir: Some(store.join(GC_TMP_DIR)), idx_tmp_dir: Some(store.join(IDX_TMP_DIR)), gc_free_space: Some(fs_space), ..Options::default() };
-    ChunkStore::open_with(storage(store), opts).map(Arc::new).map_err(std::io::Error::other)
+    ChunkStore::open(store, front_options(hasher, Some(&header), false)).map(Arc::new).map_err(std::io::Error::other)
 }
 
 /// [`open`], with the boundary salt of the header that the open parsed
@@ -365,17 +358,8 @@ fn open_parsed(store: &Path, hasher: Option<&'static dyn ObjectHasher>) -> std::
         None => hasher_of(store, opened.header.as_ref())?,
     };
     remove_rehash_tmp(store)?;
-    let opts = Options { hasher, profile: profile_of(opened.header.as_ref()), gc_tmp_dir: Some(store.join(GC_TMP_DIR)), idx_tmp_dir: Some(store.join(IDX_TMP_DIR)), gc_free_space: Some(fs_space), ..Options::default() };
-    let cs = ChunkStore::open_with(storage(store), opts).map_err(std::io::Error::other)?;
+    let cs = ChunkStore::open(store, front_options(hasher, opened.header.as_ref(), false)).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), salt))
-}
-
-/// The storage strategy of a store: chosen here, once, and injected into the
-/// chunk store (the store itself makes no checks of its environment). Files,
-/// with a retry of failed syncs that rewrites the unsynced data first.
-fn storage(store: &Path) -> Arc<dyn chunk_store::pack_io::PackIo> {
-    let files = Arc::new(chunk_store::pack_io::FileIo::new(store.join("packs")));
-    Arc::new(chunk_store::retry::RetryingIo::new(files))
 }
 
 /// The node store (metadata) of `store`, on the same chunk store as the
@@ -397,11 +381,9 @@ pub fn store_io_read_only(store: &Path) -> std::io::Result<metadata::store_io::S
 }
 
 /// Open the content store of `store` for reading only (for `scrub`): the
-/// open writes nothing, also while a mount writes to the store. The header
-/// check comes first (`Want::Read`). The GC sorters of scrub may make a
-/// temp directory `<store>/gc-tmp/<pid>-<n>` (only when their records pass
-/// the RAM part) and remove it when they end; a read-only open never
-/// removes `gc-tmp` (a writable open removes what a crash left).
+/// open writes no object and takes no lease, also while a mount writes to the
+/// store. The header check comes first (`Want::Read`). The sorters of scrub
+/// make temporary files in `<store>/local/scratch/gc`.
 pub fn open_read_only(store: &Path) -> std::io::Result<Content> {
     open_read_only_with_salt(store).map(|(cs, _)| cs)
 }
@@ -411,14 +393,7 @@ fn open_read_only_with_salt(store: &Path) -> std::io::Result<(Content, Option<[u
     let opened = header::check(store, Want::Read)?;
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(store, opened.header.as_ref())?;
-    let opts = Options {
-        read_only: true,
-        hasher,
-        profile: profile_of(opened.header.as_ref()),
-        gc_tmp_dir: Some(store.join(GC_TMP_DIR)),
-        ..Options::default()
-    };
-    let cs = ChunkStore::open_with(storage(store), opts).map_err(std::io::Error::other)?;
+    let cs = ChunkStore::read_only_dir(store, front_options(hasher, opened.header.as_ref(), true)).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), salt))
 }
 

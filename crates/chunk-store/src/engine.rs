@@ -1,4 +1,4 @@
-//! `EngineStore`: the `ChunkStore` object API over the engine.
+//! `ChunkStore`: the `ChunkStore` object API over the engine.
 //!
 //! The front keeps the calls that metadata, prolly and the file code use
 //! (`put`, `read`, `get`, `contains`, `sync`, `close`, ...). A writable front
@@ -7,13 +7,14 @@
 //! lease. Nothing here caches an object: a read gives the bytes that were
 //! asked for, and no more.
 //!
-//! The front is beside the old [`crate::ChunkStore`]. Nothing calls it yet.
+//! This is the store of every call site of SliceFS. The old store is
+//! [`crate::LegacyStore`], and only its own tests use it until it is deleted.
 //!
 //! # Hash and chunk profile
 //!
 //! A store has one hash and one chunk profile, fixed when it is made. The
 //! caller takes both from the header of the store and gives them in
-//! [`FrontOptions`]. The front sets the hasher of the engine store from them,
+//! [`Options`]. The front sets the hasher of the engine store from them,
 //! and the sizes of the engine from the profile (`Tuning::for_chunk_max`), so
 //! a profile with chunks up to 16 MiB works.
 //!
@@ -29,13 +30,13 @@
 //!   of the profile when that is more; at most 16 MiB): a longer one is
 //!   `TooLarge`. The old store refuses only objects near 4 GiB.
 //! - The zstd level 0 is the default level of zstd (3), not "no compression".
-//! - [`EngineStore::stored_len`] is the length of the object, not of its stored
+//! - [`ChunkStore::stored_len`] is the length of the object, not of its stored
 //!   form: the engine does not tell the stored length.
-//! - The lease of a writer must be renewed: call [`EngineStore::renew`] at a
+//! - The lease of a writer must be renewed: call [`ChunkStore::renew`] at a
 //!   fixed time (`Tuning::renew`).
 
 use crate::sync::{assert_none_at_least, Rank};
-use crate::{hasher_by_tag, ChunkProfile, Error, ObjectHasher, ObjectId, Result, DEFAULT_HASHER, ID_LEN};
+use crate::{hasher_by_tag, ChunkProfile, Error, GcState, ObjectHasher, ObjectId, Result, DEFAULT_HASHER, ID_LEN};
 use object_core::extsort;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -50,7 +51,7 @@ const LOST: &str = "the lease of the store is lost, so it writes no more; open t
 
 /// Options of a front.
 #[derive(Clone, Debug)]
-pub struct FrontOptions {
+pub struct Options {
     /// The zstd level of new objects. 0 is the default level of zstd.
     pub zstd_level: i32,
     /// The directory of temporary files. `None`: `local/scratch` below the
@@ -66,9 +67,9 @@ pub struct FrontOptions {
     pub profile: ChunkProfile,
 }
 
-impl Default for FrontOptions {
+impl Default for Options {
     fn default() -> Self {
-        FrontOptions {
+        Options {
             zstd_level: 1,
             scratch: None,
             read_only: false,
@@ -87,7 +88,7 @@ enum Engine {
 }
 
 /// The engine behind the `ChunkStore` object API.
-pub struct EngineStore {
+pub struct ChunkStore {
     engine: Engine,
     /// The store of the engine, with the tuning of this front.
     store: Store,
@@ -103,10 +104,22 @@ pub struct EngineStore {
     zero: OnceLock<(Vec<ObjectId>, Vec<u8>)>,
     /// A directory that this front made, and removes at the end.
     owned_scratch: Option<PathBuf>,
+    /// Calls of `put` that the engine took, and their bytes.
+    puts: AtomicU64,
+    put_bytes: AtomicU64,
+}
+
+/// What a front has put since it was made (see [`ChunkStore::put_counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PutCounts {
+    /// Calls of `put` that were taken, with a dedup hit or not.
+    pub puts: u64,
+    /// The bytes of those objects, before compression.
+    pub bytes: u64,
 }
 
 /// What the engine says, as the error that a user must see. Pure: the flag of
-/// a lost lease is set by [`EngineStore`], which calls this.
+/// a lost lease is set by [`ChunkStore`], which calls this.
 ///
 /// | Engine | Front |
 /// |---|---|
@@ -140,13 +153,19 @@ fn unlock<T>(r: std::sync::LockResult<T>) -> T {
     r.unwrap_or_else(|e| e.into_inner())
 }
 
-impl EngineStore {
+impl ChunkStore {
     /// The store of a directory: packs and values below `dir`, temporary files
     /// in `local/scratch` below it unless `opts.scratch` is set.
-    pub fn open_dir(dir: &Path, opts: FrontOptions) -> Result<Self> {
+    pub fn open(dir: &Path, opts: Options) -> Result<Self> {
         let shared = Arc::new(SharedDir::open(dir).map_err(|e| map_err(e.into()))?);
         let scratch = opts.scratch.clone().unwrap_or_else(|| dir.join("local").join("scratch"));
         Self::new(Store::new(shared.clone(), shared, scratch), opts)
+    }
+
+    /// A store of a directory that is only read: a reader of every pack, and
+    /// no lease. `opts.read_only` is set by this call.
+    pub fn read_only_dir(dir: &Path, opts: Options) -> Result<Self> {
+        Self::open(dir, Options { read_only: true, ..opts })
     }
 
     /// A front over a store. `opts.read_only` gives a reader of every pack.
@@ -154,7 +173,7 @@ impl EngineStore {
     /// the store. The sizes of the tuning follow the max chunk of the profile
     /// (`Tuning::for_chunk_max`): a size that the caller changed from the
     /// default stays, and the engine refuses a put that does not fit it.
-    pub fn new(mut store: Store, opts: FrontOptions) -> Result<Self> {
+    pub fn new(mut store: Store, opts: Options) -> Result<Self> {
         std::fs::create_dir_all(&store.scratch)?;
         store.hasher = opts.hasher;
         let (default, sized) = (Tuning::default(), Tuning::for_chunk_max(opts.profile.max()));
@@ -179,18 +198,28 @@ impl EngineStore {
     /// A front that only reads: a reader of every pack, and no lease. The
     /// hasher and the profile are those of the store.
     pub fn read_only(store: Store, hasher: &'static dyn ObjectHasher, profile: ChunkProfile) -> Result<Self> {
-        Self::new(store, FrontOptions { read_only: true, hasher, profile, ..FrontOptions::default() })
+        Self::new(store, Options { read_only: true, hasher, profile, ..Options::default() })
+    }
+
+    /// A front over a store in RAM. The caller keeps `mem`, so a test can set
+    /// faults, or crash it and open a new front on the same `mem`. Temporary
+    /// files are in a directory that goes with the front.
+    pub fn on_mem(mem: Arc<MemShared>, opts: Options) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let scratch = opts
+            .scratch
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("slicefs-front-{}-{n}", std::process::id())));
+        let owned = opts.scratch.is_none().then(|| scratch.clone());
+        let mut me = Self::new(Store::new(mem.clone(), mem, scratch), opts)?;
+        me.owned_scratch = owned;
+        Ok(me)
     }
 
     /// A store in RAM, with a temporary directory that goes with it.
     pub fn in_memory() -> Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let scratch = std::env::temp_dir().join(format!("slicefs-front-{}-{n}", std::process::id()));
-        let shared = Arc::new(MemShared::new());
-        let mut me = Self::new(Store::new(shared.clone(), shared, scratch.clone()), FrontOptions::default())?;
-        me.owned_scratch = Some(scratch);
-        Ok(me)
+        Self::on_mem(Arc::new(MemShared::new()), Options::default())
     }
 
     fn made(
@@ -201,7 +230,7 @@ impl EngineStore {
         owned_scratch: Option<PathBuf>,
     ) -> Self {
         let level = AtomicI32::new(store.t.zstd_level);
-        EngineStore {
+        ChunkStore {
             engine,
             store,
             failed: AtomicBool::new(false),
@@ -210,6 +239,8 @@ impl EngineStore {
             profile,
             zero: OnceLock::new(),
             owned_scratch,
+            puts: AtomicU64::new(0),
+            put_bytes: AtomicU64::new(0),
         }
     }
 
@@ -248,14 +279,30 @@ impl EngineStore {
         }
     }
 
-    /// Stores an object. It is durable after [`EngineStore::sync`].
+    /// Stores an object. It is durable after [`ChunkStore::sync`].
     pub fn put(&self, data: &[u8]) -> Result<ObjectId> {
         assert_none_at_least(Rank::Store);
         self.check_write()?;
         if data.len() > self.store.t.max_object {
             return Err(Error::TooLarge(data.len()));
         }
-        self.with_writer(|w| w.put(data))
+        let id = self.with_writer(|w| w.put(data))?;
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        self.put_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        Ok(id)
+    }
+
+    /// What this front has put since it was made. The engine does not tell a
+    /// new object from a dedup hit, so a repeated object counts again.
+    pub fn put_counts(&self) -> PutCounts {
+        PutCounts { puts: self.puts.load(Ordering::Relaxed), bytes: self.put_bytes.load(Ordering::Relaxed) }
+    }
+
+    /// Whether a collector runs. None runs in this phase (the engine collector
+    /// is off until plan 41-21), so a GC never runs and never begins: the
+    /// state is always the same. The ref protocol of `metadata` reads it.
+    pub fn gc_state(&self) -> GcState {
+        GcState { active: false, begun: 0 }
     }
 
     /// The bytes of `id`. Errors: `Missing`, `Corrupt` (a changed byte),
@@ -414,7 +461,7 @@ impl EngineStore {
     }
 }
 
-impl Drop for EngineStore {
+impl Drop for ChunkStore {
     fn drop(&mut self) {
         // The lease must not stay until it expires.
         if let Engine::Write(slot) = &self.engine {

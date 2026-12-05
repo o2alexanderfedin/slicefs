@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chunk_store::pack_io::{pack_name, Kind};
-use chunk_store::{ChunkStore, LiveFilter, ObjectId, Options};
+use chunk_store::{LegacyStore, LiveFilter, ObjectId, LegacyOptions};
 
 /// Where `drop_index` keeps the moved index files: next to `packs/`, so the
 /// store never sees them.
@@ -90,7 +90,7 @@ pub trait Store {
     }
 }
 
-/// Options of a new store. `None` keeps the default of the backend.
+/// LegacyOptions of a new store. `None` keeps the default of the backend.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CreateOpts {
     /// The pack size limit in bytes (for tests).
@@ -132,10 +132,10 @@ pub trait Backend {
     }
 }
 
-/// The chunk store of `crates/chunk-store`, opened with `ChunkStore::open`.
+/// The chunk store of `crates/chunk-store`, opened with `LegacyStore::open`.
 pub struct ChunkStoreBackend;
 
-struct ChunkStoreHandle(ChunkStore);
+struct ChunkStoreHandle(LegacyStore);
 
 fn err(e: chunk_store::Error) -> String {
     e.to_string()
@@ -250,7 +250,7 @@ impl Backend for ChunkStoreBackend {
     }
 
     fn create(&self, dir: &Path, c: CreateOpts) -> Result<Box<dyn Store>, String> {
-        let mut opts = Options::default();
+        let mut opts = LegacyOptions::default();
         if let Some(limit) = c.pack_limit {
             opts.pack_limit = limit;
         }
@@ -263,16 +263,16 @@ impl Backend for ChunkStoreBackend {
         if let Some(on) = c.locality_cache {
             opts.locality_cache = on;
         }
-        Ok(Box::new(ChunkStoreHandle(ChunkStore::open(dir, opts).map_err(err)?)))
+        Ok(Box::new(ChunkStoreHandle(LegacyStore::open(dir, opts).map_err(err)?)))
     }
 
     fn open(&self, dir: &Path, read_only: bool) -> Result<Box<dyn Store>, String> {
-        let opts = Options { read_only, index_idle_merge_after: None, ..Options::default() };
-        Ok(Box::new(ChunkStoreHandle(ChunkStore::open(dir, opts).map_err(err)?)))
+        let opts = LegacyOptions { read_only, index_idle_merge_after: None, ..LegacyOptions::default() };
+        Ok(Box::new(ChunkStoreHandle(LegacyStore::open(dir, opts).map_err(err)?)))
     }
 
     fn open_default(&self, dir: &Path) -> Result<Box<dyn Store>, String> {
-        Ok(Box::new(ChunkStoreHandle(ChunkStore::open(dir, Options::default()).map_err(err)?)))
+        Ok(Box::new(ChunkStoreHandle(LegacyStore::open(dir, LegacyOptions::default()).map_err(err)?)))
     }
 
     fn drop_index(&self, dir: &Path, scope: Scope) -> Result<Dropped, String> {

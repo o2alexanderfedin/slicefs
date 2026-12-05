@@ -10,7 +10,7 @@
 
 use chunk_store::mem::MemIo;
 use chunk_store::pack_io::{Kind, PackIo};
-use chunk_store::{ChunkStore, ObjectId, Options};
+use chunk_store::{LegacyStore, ObjectId, LegacyOptions};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,17 +30,17 @@ fn random(n: usize, seed: u64) -> Vec<u8> {
 }
 
 /// 64 KiB packs (about 120 objects of 500 bytes) and a run every 32 entries.
-fn opts() -> Options {
+fn opts() -> LegacyOptions {
     // A fixed run list and fault knobs that only the test uses: no
     // background merges.
-    Options { pack_limit: 64 << 10, index_memtable_limit: 32, index_background_merge: false, ..Options::default() }
+    LegacyOptions { pack_limit: 64 << 10, index_memtable_limit: 32, index_background_merge: false, ..LegacyOptions::default() }
 }
 
-fn store(mem: &MemIo, o: &Options) -> ChunkStore {
-    ChunkStore::open_with(Arc::new(mem.clone()), o.clone()).unwrap()
+fn store(mem: &MemIo, o: &LegacyOptions) -> LegacyStore {
+    LegacyStore::open_with(Arc::new(mem.clone()), o.clone()).unwrap()
 }
 
-fn put_many(s: &ChunkStore, n: u64, seed: u64) -> Vec<Obj> {
+fn put_many(s: &LegacyStore, n: u64, seed: u64) -> Vec<Obj> {
     (0..n)
         .map(|i| {
             let d = random(500, seed + i);
@@ -58,7 +58,7 @@ fn run_list(mem: &MemIo) -> Vec<u64> {
 /// Reopen after the crash and check the four rules (see the module doc).
 /// `committed`: runs that a durable MANIFEST listed before the fault. They
 /// must still be there: a rebuild would hide an ordering bug.
-fn reopen_and_check(mem: &MemIo, o: &Options, synced: &[Obj], unsynced: &[Obj], committed: &[u64]) -> ChunkStore {
+fn reopen_and_check(mem: &MemIo, o: &LegacyOptions, synced: &[Obj], unsynced: &[Obj], committed: &[u64]) -> LegacyStore {
     let s = store(mem, o);
     for (i, (id, d)) in synced.iter().enumerate() {
         assert_eq!(s.get(id).as_ref(), Some(d), "synced object {i}");
@@ -84,7 +84,7 @@ fn reopen_and_check(mem: &MemIo, o: &Options, synced: &[Obj], unsynced: &[Obj], 
 
 /// 40 synced objects (one flush: one run, the hwm inside pack 1), then 23
 /// more, so the memtable holds 31 entries and the next put flushes.
-fn before_a_flush(mem: &MemIo, o: &Options) -> (ChunkStore, Vec<Obj>, Vec<Obj>, Vec<u64>) {
+fn before_a_flush(mem: &MemIo, o: &LegacyOptions) -> (LegacyStore, Vec<Obj>, Vec<Obj>, Vec<u64>) {
     let s = store(mem, o);
     let synced = put_many(&s, 40, 1);
     s.sync().unwrap();
@@ -101,7 +101,7 @@ fn flushing_object() -> Vec<u8> {
 }
 
 /// The store is failed: no more writes or syncs until a reopen.
-fn assert_failed(s: &ChunkStore) {
+fn assert_failed(s: &LegacyStore) {
     assert!(s.put(&random(500, 31_337)).is_err(), "the store is failed");
     assert!(s.sync().is_err(), "the store is failed");
 }
@@ -232,7 +232,7 @@ fn a_power_loss_with_unsynced_puts_after_a_flush() {
 #[test]
 fn a_crash_during_the_replay_of_a_rebuild() {
     let mem = MemIo::new();
-    let s = store(&mem, &Options { pack_limit: 64 << 10, index_background_merge: false, ..Options::default() });
+    let s = store(&mem, &LegacyOptions { pack_limit: 64 << 10, index_background_merge: false, ..LegacyOptions::default() });
     let objs = put_many(&s, 600, 1);
     s.close().unwrap();
     drop(s);
@@ -240,10 +240,10 @@ fn a_crash_during_the_replay_of_a_rebuild() {
     let packs = mem.list().unwrap().len();
     assert!(packs >= 5, "{packs} packs");
 
-    let o = Options { index_memtable_limit: 64, ..opts() };
+    let o = LegacyOptions { index_memtable_limit: 64, ..opts() };
     // The first replay flush commits; the second MANIFEST write fails.
     mem.fail_write_durable_after(Kind::Manifest, 1);
-    assert!(ChunkStore::open_with(Arc::new(mem.clone()), o.clone()).is_err());
+    assert!(LegacyStore::open_with(Arc::new(mem.clone()), o.clone()).is_err());
     let committed = vec![run_list(&mem)[0]];
     assert_eq!(run_list(&mem).len(), 2, "the committed run and the orphan of the failed flush");
     mem.crash();
@@ -258,7 +258,7 @@ fn a_crash_during_the_replay_of_a_rebuild() {
 #[test]
 fn gc_copies_are_not_counted_twice_after_a_failed_tombstone_flush() {
     let mem = MemIo::new();
-    let o = Options { index_memtable_limit: 1000, ..opts() };
+    let o = LegacyOptions { index_memtable_limit: 1000, ..opts() };
     let s = store(&mem, &o);
     let objs = put_many(&s, 200, 1);
     s.sync().unwrap();
@@ -283,7 +283,7 @@ fn gc_copies_are_not_counted_twice_after_a_failed_tombstone_flush() {
 
 /// `n` synced objects; with `opts()` 200 objects give six runs of one tier
 /// (32 entries each), so `merge_index_now` merges the four oldest.
-fn before_a_merge(mem: &MemIo, o: &Options, n: u64) -> (ChunkStore, Vec<Obj>) {
+fn before_a_merge(mem: &MemIo, o: &LegacyOptions, n: u64) -> (LegacyStore, Vec<Obj>) {
     let s = store(mem, o);
     let objs = put_many(&s, n, 1);
     s.sync().unwrap();
@@ -291,7 +291,7 @@ fn before_a_merge(mem: &MemIo, o: &Options, n: u64) -> (ChunkStore, Vec<Obj>) {
     (s, objs)
 }
 
-fn all_exact(s: &ChunkStore, objs: &[Obj], what: &str) {
+fn all_exact(s: &LegacyStore, objs: &[Obj], what: &str) {
     for (i, (id, d)) in objs.iter().enumerate() {
         assert_eq!(s.get(id).as_ref(), Some(d), "{what}: object {i}");
     }
@@ -348,7 +348,7 @@ fn a_read_error_during_a_merge_keeps_the_store_working() {
     let mem = MemIo::new();
     // Runs of 150 entries (three pages): the sixth page read fails inside
     // the merge, after the first page of each input.
-    let o = Options { index_memtable_limit: 150, ..opts() };
+    let o = LegacyOptions { index_memtable_limit: 150, ..opts() };
     let (s, mut synced) = before_a_merge(&mem, &o, 650);
     let runs = run_list(&mem);
     mem.fail_reads_after(5);
@@ -369,7 +369,7 @@ fn a_read_error_during_a_merge_keeps_the_store_working() {
 #[test]
 fn a_drop_during_background_merges_returns() {
     let mem = MemIo::new();
-    let o = Options { index_memtable_limit: 16, index_background_merge: true, ..opts() };
+    let o = LegacyOptions { index_memtable_limit: 16, index_background_merge: true, ..opts() };
     let s = store(&mem, &o);
     let objs = put_many(&s, 2000, 1);
     s.sync().unwrap();
@@ -384,7 +384,7 @@ fn a_drop_during_background_merges_returns() {
 #[test]
 fn background_merges_keep_the_run_count_small() {
     let mem = MemIo::new();
-    let o = Options { index_memtable_limit: 50, index_background_merge: true, ..opts() };
+    let o = LegacyOptions { index_memtable_limit: 50, index_background_merge: true, ..opts() };
     let s = store(&mem, &o);
     let objs = put_many(&s, 2000, 1);
     s.wait_index_idle();
@@ -415,8 +415,8 @@ fn ten_runs(mem: &MemIo) -> Vec<Obj> {
     objs
 }
 
-fn background() -> Options {
-    Options { index_background_merge: true, ..opts() }
+fn background() -> LegacyOptions {
+    LegacyOptions { index_background_merge: true, ..opts() }
 }
 
 // A merge on the thread meets a damaged page: it asks for a rebuild and
@@ -488,8 +488,8 @@ fn tier(entries: u64, limit: u64) -> u32 {
 
 // ── Idle merge (#111) ─────────────────────────────────────────────────────────
 
-fn idle(after_ms: u64) -> Options {
-    Options {
+fn idle(after_ms: u64) -> LegacyOptions {
+    LegacyOptions {
         index_memtable_limit: 50,
         index_background_merge: true,
         index_idle_merge_after: Some(Duration::from_millis(after_ms)),
@@ -516,7 +516,7 @@ fn the_idle_merge_leaves_at_most_two_runs_with_the_same_answers() {
     assert!(s.index_info().run_tombstones > 0, "{:?}", s.index_info());
     let never: Vec<ObjectId> = (0..200).map(|i| ObjectId::new(1, [i as u8; 32])).collect();
     let ids: Vec<ObjectId> = kept.iter().chain(&gone).map(|o| o.0).chain(never.iter().copied()).collect();
-    let answers = |s: &ChunkStore| -> Vec<bool> { ids.iter().map(|id| s.contains(id)).collect() };
+    let answers = |s: &LegacyStore| -> Vec<bool> { ids.iter().map(|id| s.contains(id)).collect() };
     s.wait_index_idle();
     let before = answers(&s);
     assert!(before[..kept.len()].iter().all(|&b| b) && before[kept.len()..].iter().all(|&b| !b));

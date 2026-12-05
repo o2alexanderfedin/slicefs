@@ -5,7 +5,7 @@ use crate::file::{file_objects, FileReader, FileWriter};
 use crate::hash::{hashers, Blake3_256, ObjectHasher, TestKeyedBlake3};
 use crate::mem::MemIo;
 use crate::pack_io::{Kind, PackIo};
-use crate::{ChunkStore, Error, ObjectId, Options, DIGEST_LEN};
+use crate::{LegacyStore, Error, ObjectId, LegacyOptions, DIGEST_LEN};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -39,8 +39,8 @@ impl ObjectHasher for Unknown {
     }
 }
 
-fn open(mem: &MemIo, hasher: &'static dyn ObjectHasher) -> ChunkStore {
-    ChunkStore::open_with(Arc::new(mem.clone()), Options { hasher, ..Options::default() }).unwrap()
+fn open(mem: &MemIo, hasher: &'static dyn ObjectHasher) -> LegacyStore {
+    LegacyStore::open_with(Arc::new(mem.clone()), LegacyOptions { hasher, ..LegacyOptions::default() }).unwrap()
 }
 
 fn data(seed: u64, n: usize) -> Vec<u8> {
@@ -48,13 +48,13 @@ fn data(seed: u64, n: usize) -> Vec<u8> {
     (0..n).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect()
 }
 
-fn write_file(s: &ChunkStore, bytes: &[u8]) -> ObjectId {
+fn write_file(s: &LegacyStore, bytes: &[u8]) -> ObjectId {
     let mut w = FileWriter::default();
     w.write(s, bytes).unwrap();
     w.finish(s).unwrap()
 }
 
-fn read_file(s: &ChunkStore, key: ObjectId) -> Vec<u8> {
+fn read_file(s: &LegacyStore, key: ObjectId) -> Vec<u8> {
     let mut r = FileReader::open(s, key).unwrap();
     let n = r.len() as usize;
     r.read(s, 0, n).unwrap()
@@ -156,7 +156,7 @@ fn an_unknown_hash_tag_is_an_error() {
     drop(s);
     let first = *mem.list().unwrap().iter().min().unwrap();
     mem.remove(first, Kind::Idx).unwrap();
-    let r = ChunkStore::open_with(Arc::new(mem.clone()), Options::default());
+    let r = LegacyStore::open_with(Arc::new(mem.clone()), LegacyOptions::default());
     assert!(matches!(r, Err(Error::UnknownHash(_))), "the scan meets an unknown tag");
 }
 
@@ -172,6 +172,6 @@ fn an_older_pack_format_is_refused() {
     f.write_at(&h, 0).unwrap();
     f.sync().unwrap();
     drop(f);
-    let err = ChunkStore::open_with(Arc::new(mem.clone()), Options::default()).err().expect("refused");
+    let err = LegacyStore::open_with(Arc::new(mem.clone()), LegacyOptions::default()).err().expect("refused");
     assert!(err.to_string().contains("format version 1"), "{err}");
 }

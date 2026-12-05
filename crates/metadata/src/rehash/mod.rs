@@ -131,7 +131,8 @@ pub struct Stats {
     pub values_written: u64,
     /// Values found in the old-to-new map (done before in this run).
     pub map_hits: u64,
-    /// New objects in the store, and their stored bytes.
+    /// Objects put into the copy (a repeated object counts again), and their
+    /// bytes before compression.
     pub objects_written: u64,
     pub stored_bytes_written: u64,
     /// Objects of another tag in the values that a real run rewrites, and
@@ -664,7 +665,7 @@ pub fn rehash_roots(src: &ChunkStore, dst: &ChunkStore, roots: &RootSet, opts: R
         Mode::DryRun { map_dir } => (map_dir, true),
     };
     let map = KeyMap::on_disk(&map_dir)?;
-    let before = dst.stats();
+    let before = dst.put_counts();
     let mut w = Walker {
         src,
         dst,
@@ -686,9 +687,9 @@ pub fn rehash_roots(src: &ChunkStore, dst: &ChunkStore, roots: &RootSet, opts: R
         w.stats.roots_done += 1;
         w.tick(true);
     }
-    let after = dst.stats();
-    w.stats.objects_written = after.objects.saturating_sub(before.objects);
-    w.stats.stored_bytes_written = after.stored_bytes.saturating_sub(before.stored_bytes);
+    let after = dst.put_counts();
+    w.stats.objects_written = after.puts.saturating_sub(before.puts);
+    w.stats.stored_bytes_written = after.bytes.saturating_sub(before.bytes);
     w.tick(true);
     Ok((RootSet { roots: new }, w.stats))
 }

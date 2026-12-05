@@ -568,7 +568,7 @@ pub struct StartArgs {
     /// `--gc-interval` in seconds. Object collection is off, so a value
     /// other than 0 only prints a note.
     pub gc_interval_secs: u64,
-    /// The zstd level of new data (0: no compression).
+    /// The zstd level of new data (0: the default level of zstd; the engine has no "none").
     pub zstd_level: i32,
     /// `--hash`: a new write hash (`None` keeps the recorded one).
     pub hash: Option<String>,
@@ -943,7 +943,9 @@ pub fn start(
     if args.zstd_level > 0 {
         println!("Compression of new data: zstd level {}.", args.zstd_level);
     } else {
-        println!("Compression of new data: none.");
+        // The engine has no setting for "no compression": level 0 is the
+        // default level of zstd.
+        println!("Compression of new data: zstd default level (the engine has no setting for none).");
     }
 
     fs.set_dirty_config(&args.dirty);
@@ -1081,8 +1083,12 @@ impl Started {
 /// or `slicefs unmount`). The steps: pre-flight, [`start`], the signal
 /// handlers and the panic hook, `fuser::mount`, [`Started::stop`].
 ///
-/// `_cache_size` (`--cache-size`) is accepted but unused (there is no read
-/// cache); `--meta-cache-size` is the byte cap of the metadata node cache.
+/// The note that `--cache-size` prints when it is not the default.
+pub const CACHE_SIZE_NOTE: &str = "--cache-size has no effect: the store keeps no object cache";
+
+/// `cache_size` (`--cache-size`) is accepted and has no effect (the store keeps
+/// no object cache); a value other than the default 0 prints a note.
+/// `--meta-cache-size` is the byte cap of the metadata node cache.
 /// `allow_other` passes the `allow_other` FUSE mount option (multi-user access).
 /// `backend` is the FUSE-T backend (macOS only): "fskit", the default and only one.
 /// `force` is accepted but currently unused.
@@ -1097,7 +1103,7 @@ pub fn run_mount(
     mountpoint: &Path,
     noatime: bool,
     allow_other: bool,
-    _cache_size: usize,
+    cache_size: usize,
     wal_strategy: Option<&str>,
     backend: Option<&str>,
     force: bool,
@@ -1116,6 +1122,9 @@ pub fn run_mount(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
     let mmap_threshold = crate::alloc_tune::tune_at_start();
+    if cache_size != 0 {
+        eprintln!("{CACHE_SIZE_NOTE}");
+    }
     // Pre-flight: refuse bad dirty-data values before anything changes.
     dirty.check()?;
 

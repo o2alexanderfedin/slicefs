@@ -533,7 +533,7 @@ fn copy_and_switch(
     let lines = [
         format!("Rehash to {name}, chunk profile {profile}: {} roots ({} refs), copied into {}.", stats.roots_total, registry.len(), dst.display()),
         format!("Read: {} values, {} bytes; each object read was verified.", stats.values_read, stats.bytes_read),
-        format!("Written: {} values; new objects: {} ({} bytes stored).", stats.values_written, stats.objects_written, stats.stored_bytes_written),
+        format!("Written: {} values; objects put: {} ({} bytes before compression).", stats.values_written, stats.objects_written, stats.stored_bytes_written),
         format!("Stale refcount rows dropped: {}. The source store was not changed.", stats.stale_refcounts),
         format!(
             "store disk usage: source {} bytes ({} allocated), copy {} bytes ({} allocated)",

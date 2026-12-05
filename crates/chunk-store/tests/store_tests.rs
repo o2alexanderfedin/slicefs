@@ -1,11 +1,11 @@
 //! Behaviour of the chunk store (docs/design/chunk-store.md).
 
-use chunk_store::{chunk_ranges, Blake3_256, ChunkStore, ObjectHasher, ObjectId, Options};
+use chunk_store::{chunk_ranges, Blake3_256, LegacyStore, ObjectHasher, ObjectId, LegacyOptions};
 use std::fs;
 use tempfile::TempDir;
 
-fn small_packs() -> Options {
-    Options { pack_limit: 64 * 1024, ..Options::default() }
+fn small_packs() -> LegacyOptions {
+    LegacyOptions { pack_limit: 64 * 1024, ..LegacyOptions::default() }
 }
 
 fn random(n: usize, seed: u64) -> Vec<u8> {
@@ -34,7 +34,7 @@ fn pack_files(dir: &std::path::Path, ext: &str) -> Vec<String> {
 #[test]
 fn put_then_get_returns_the_bytes() {
     let dir = TempDir::new().unwrap();
-    let store = ChunkStore::open(dir.path(), Options::default()).unwrap();
+    let store = LegacyStore::open(dir.path(), LegacyOptions::default()).unwrap();
     let data = b"hello chunk store".to_vec();
     let id = store.put(&data).unwrap();
     assert_eq!(id, Blake3_256.id(&data));
@@ -46,7 +46,7 @@ fn put_then_get_returns_the_bytes() {
 #[test]
 fn the_same_bytes_are_stored_once() {
     let dir = TempDir::new().unwrap();
-    let store = ChunkStore::open(dir.path(), Options::default()).unwrap();
+    let store = LegacyStore::open(dir.path(), LegacyOptions::default()).unwrap();
     let data = random(8192, 1);
     store.put(&data).unwrap();
     let before = store.stats();
@@ -58,7 +58,7 @@ fn the_same_bytes_are_stored_once() {
 #[test]
 fn compressible_data_is_compressed_and_random_data_is_not() {
     let dir = TempDir::new().unwrap();
-    let store = ChunkStore::open(dir.path(), Options::default()).unwrap();
+    let store = LegacyStore::open(dir.path(), LegacyOptions::default()).unwrap();
     let text = b"#include <boost/config.hpp>\n".repeat(300);
     let noise = random(8192, 2);
     let t = store.put(&text).unwrap();
@@ -76,12 +76,12 @@ fn objects_survive_a_reopen_after_sync() {
     let dir = TempDir::new().unwrap();
     let ids: Vec<(ObjectId, Vec<u8>)>;
     {
-        let store = ChunkStore::open(dir.path(), small_packs()).unwrap();
+        let store = LegacyStore::open(dir.path(), small_packs()).unwrap();
         ids = (0..40).map(|i| { let d = random(4000, i + 10); (store.put(&d).unwrap(), d) }).collect();
         store.sync().unwrap();
     }
     assert!(pack_files(dir.path(), ".idx").len() >= 2, "64 KiB packs: several sealed");
-    let store = ChunkStore::open(dir.path(), small_packs()).unwrap();
+    let store = LegacyStore::open(dir.path(), small_packs()).unwrap();
     for (id, d) in &ids {
         assert_eq!(&store.get(id).unwrap(), d);
     }
@@ -93,14 +93,14 @@ fn a_sealed_pack_without_its_index_is_scanned_and_indexed() {
     let dir = TempDir::new().unwrap();
     let ids: Vec<ObjectId>;
     {
-        let store = ChunkStore::open(dir.path(), small_packs()).unwrap();
+        let store = LegacyStore::open(dir.path(), small_packs()).unwrap();
         ids = (0..40).map(|i| store.put(&random(4000, i + 100)).unwrap()).collect();
         store.close().unwrap();
     }
     for idx in pack_files(dir.path(), ".idx") {
         fs::remove_file(dir.path().join("packs").join(idx)).unwrap();
     }
-    let store = ChunkStore::open(dir.path(), small_packs()).unwrap();
+    let store = LegacyStore::open(dir.path(), small_packs()).unwrap();
     assert!(ids.iter().all(|id| store.contains(id)));
     drop(store);
     assert!(!pack_files(dir.path(), ".idx").is_empty(), "the index files are written again");
@@ -111,7 +111,7 @@ fn a_corrupt_index_is_ignored_and_rebuilt() {
     let dir = TempDir::new().unwrap();
     let ids: Vec<ObjectId>;
     {
-        let store = ChunkStore::open(dir.path(), small_packs()).unwrap();
+        let store = LegacyStore::open(dir.path(), small_packs()).unwrap();
         ids = (0..40).map(|i| store.put(&random(4000, i + 200)).unwrap()).collect();
         store.close().unwrap();
     }
@@ -120,7 +120,7 @@ fn a_corrupt_index_is_ignored_and_rebuilt() {
     let mid = b.len() / 2;
     b[mid] ^= 0xff;
     fs::write(&idx, b).unwrap();
-    let store = ChunkStore::open(dir.path(), small_packs()).unwrap();
+    let store = LegacyStore::open(dir.path(), small_packs()).unwrap();
     assert!(ids.iter().all(|id| store.contains(id)));
 }
 
@@ -130,7 +130,7 @@ fn a_torn_tail_of_the_active_pack_is_cut_and_the_rest_kept() {
     let (a, b) = (random(3000, 300), random(3000, 301));
     let (ia, ib);
     {
-        let store = ChunkStore::open(dir.path(), Options::default()).unwrap();
+        let store = LegacyStore::open(dir.path(), LegacyOptions::default()).unwrap();
         ia = store.put(&a).unwrap();
         store.sync().unwrap();
         ib = store.put(&b).unwrap();
@@ -141,14 +141,14 @@ fn a_torn_tail_of_the_active_pack_is_cut_and_the_rest_kept() {
     let len = fs::metadata(&pack).unwrap().len();
     fs::OpenOptions::new().write(true).open(&pack).unwrap().set_len(len - 10).unwrap();
 
-    let store = ChunkStore::open(dir.path(), Options::default()).unwrap();
+    let store = LegacyStore::open(dir.path(), LegacyOptions::default()).unwrap();
     assert_eq!(store.get(&ia).unwrap(), a);
     assert!(!store.contains(&ib), "the torn record is gone");
     // New writes go after the cut and read back.
     let ib2 = store.put(&b).unwrap();
     store.sync().unwrap();
     drop(store);
-    let store = ChunkStore::open(dir.path(), Options::default()).unwrap();
+    let store = LegacyStore::open(dir.path(), LegacyOptions::default()).unwrap();
     assert_eq!(store.get(&ib2).unwrap(), b);
     assert_eq!(store.get(&ia).unwrap(), a);
 }
@@ -159,7 +159,7 @@ fn a_flipped_byte_in_a_record_is_detected() {
     let d = random(3000, 400);
     let id;
     {
-        let store = ChunkStore::open(dir.path(), Options::default()).unwrap();
+        let store = LegacyStore::open(dir.path(), LegacyOptions::default()).unwrap();
         id = store.put(&d).unwrap();
         store.sync().unwrap();
     }
@@ -168,7 +168,7 @@ fn a_flipped_byte_in_a_record_is_detected() {
     let n = b.len();
     b[n - 100] ^= 1;
     fs::write(&pack, b).unwrap();
-    let store = ChunkStore::open(dir.path(), Options::default()).unwrap();
+    let store = LegacyStore::open(dir.path(), LegacyOptions::default()).unwrap();
     assert!(store.get(&id).is_none(), "a damaged record is not returned as data");
 }
 
@@ -200,7 +200,7 @@ fn one_inserted_byte_changes_only_the_chunks_near_it() {
 #[test]
 fn the_compression_level_can_change_and_old_objects_stay_readable() {
     let dir = TempDir::new().unwrap();
-    let s = ChunkStore::open(dir.path(), Options::default()).unwrap();
+    let s = LegacyStore::open(dir.path(), LegacyOptions::default()).unwrap();
     let text = |i: u32| format!("{i} the same words again and again; ").repeat(300).into_bytes();
     let a = s.put(&text(1)).unwrap();
     let packed = s.stats().stored_bytes;
@@ -212,8 +212,8 @@ fn the_compression_level_can_change_and_old_objects_stay_readable() {
     s.close().unwrap();
     drop(s);
     // The level is not kept: a new open starts with the option again.
-    let s = ChunkStore::open(dir.path(), Options::default()).unwrap();
-    assert_eq!(s.zstd_level(), Options::default().zstd_level);
+    let s = LegacyStore::open(dir.path(), LegacyOptions::default()).unwrap();
+    assert_eq!(s.zstd_level(), LegacyOptions::default().zstd_level);
     assert_eq!(s.get(&a).unwrap(), text(1));
     assert_eq!(s.get(&b).unwrap(), text(2));
 }

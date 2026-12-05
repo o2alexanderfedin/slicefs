@@ -6,7 +6,7 @@ use chunk_store::mem::MemIo;
 use chunk_store::hash::{Blake3_256, ObjectHasher};
 use chunk_store::pack_io::{FileIo, Kind, PackFile, PackIo, PackRead, RunMap};
 use chunk_store::retry::RetryingIo;
-use chunk_store::{ChunkStore, ObjectId, Options};
+use chunk_store::{LegacyStore, ObjectId, LegacyOptions};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -28,13 +28,13 @@ fn small(i: u64) -> Vec<u8> {
     i.to_le_bytes().to_vec()
 }
 
-fn opts(memtable_limit: usize, pack_limit: u64) -> Options {
+fn opts(memtable_limit: usize, pack_limit: u64) -> LegacyOptions {
     // A fixed run list: merges only where a test asks for them.
-    Options { pack_limit, index_memtable_limit: memtable_limit, index_background_merge: false, ..Options::default() }
+    LegacyOptions { pack_limit, index_memtable_limit: memtable_limit, index_background_merge: false, ..LegacyOptions::default() }
 }
 
-fn open(mem: &MemIo, o: &Options) -> ChunkStore {
-    ChunkStore::open_with(Arc::new(mem.clone()), o.clone()).unwrap()
+fn open(mem: &MemIo, o: &LegacyOptions) -> LegacyStore {
+    LegacyStore::open_with(Arc::new(mem.clone()), o.clone()).unwrap()
 }
 
 /// Pack numbers and lengths, sorted.
@@ -50,7 +50,7 @@ fn run_list(mem: &MemIo) -> Vec<u64> {
     r
 }
 
-fn put_random(s: &ChunkStore, n: u64, seed: u64) -> Vec<(ObjectId, Vec<u8>)> {
+fn put_random(s: &LegacyStore, n: u64, seed: u64) -> Vec<(ObjectId, Vec<u8>)> {
     (0..n).map(|i| {
         let d = random(1000, seed + i);
         (s.put(&d).unwrap(), d)
@@ -62,13 +62,13 @@ fn put_random(s: &ChunkStore, n: u64, seed: u64) -> Vec<(ObjectId, Vec<u8>)> {
 /// the runs; then again without the `.idx` files of the covered packs.
 fn found_through_runs(mem: &MemIo, io: &dyn Fn() -> Arc<dyn PackIo>) {
     let o = opts(64, 64 << 10);
-    let s = ChunkStore::open_with(io(), o.clone()).unwrap();
+    let s = LegacyStore::open_with(io(), o.clone()).unwrap();
     let ids: Vec<ObjectId> = (0..2000).map(|i| s.put(&small(i)).unwrap()).collect();
     let never = s.hasher().id(b"never put");
     s.close().unwrap();
     drop(s);
 
-    let check = |s: &ChunkStore| {
+    let check = |s: &LegacyStore| {
         let info = s.index_info();
         assert!(info.runs >= 1, "{info:?}");
         assert!(info.hwm_pack > 1, "{info:?}");
@@ -81,7 +81,7 @@ fn found_through_runs(mem: &MemIo, io: &dyn Fn() -> Arc<dyn PackIo>) {
         assert!(!s.contains(&never));
         assert!(s.get(&never).is_none());
     };
-    let s = ChunkStore::open_with(io(), o.clone()).unwrap();
+    let s = LegacyStore::open_with(io(), o.clone()).unwrap();
     check(&s);
     let info = s.index_info();
     drop(s);
@@ -91,7 +91,7 @@ fn found_through_runs(mem: &MemIo, io: &dyn Fn() -> Arc<dyn PackIo>) {
     for &num in &covered {
         mem.remove(num, Kind::Idx).unwrap();
     }
-    let s = ChunkStore::open_with(io(), o).unwrap();
+    let s = LegacyStore::open_with(io(), o).unwrap();
     check(&s);
     assert_eq!(s.index_info(), info, "the same runs, hwm and memtable");
     for &num in &covered {
@@ -129,7 +129,7 @@ fn a_gc_removal_is_a_durable_tombstone() {
     assert_eq!(s.stats().objects, 0);
     assert!(s.index_info().runs >= 1, "the tombstones are in a run");
 
-    let gone = |s: &ChunkStore, skip: usize, what: &str| {
+    let gone = |s: &LegacyStore, skip: usize, what: &str| {
         for (i, (id, _)) in objs.iter().enumerate().filter(|(i, _)| *i != skip) {
             assert!(!s.contains(id), "{what}: object {i}");
             assert!(s.get(id).is_none(), "{what}: object {i}");
@@ -356,8 +356,8 @@ fn a_read_only_open_writes_nothing() {
     let runs = run_list(&mem);
 
     // A limit of 1: a writable open would write a run after each pack.
-    let ro = Options { read_only: true, index_memtable_limit: 1, ..o.clone() };
-    let s = ChunkStore::open_with(Arc::new(mem.clone()), ro).unwrap();
+    let ro = LegacyOptions { read_only: true, index_memtable_limit: 1, ..o.clone() };
+    let s = LegacyStore::open_with(Arc::new(mem.clone()), ro).unwrap();
     assert_eq!(s.index_info().memtable_entries, 80);
     assert_eq!(s.stats().objects, 280);
     for (i, (id, d)) in objs.iter().enumerate() {
@@ -417,7 +417,7 @@ fn small_at(i: usize) -> usize {
 
 /// 120 small objects in one active pack with two flushes, so the hwm is
 /// inside the active pack. No close.
-fn hwm_inside_the_active_pack(mem: &MemIo) -> (Options, Vec<ObjectId>) {
+fn hwm_inside_the_active_pack(mem: &MemIo) -> (LegacyOptions, Vec<ObjectId>) {
     let o = opts(50, 64 << 20);
     let s = open(mem, &o);
     let ids: Vec<ObjectId> = (0..120).map(|i| s.put(&small(i)).unwrap()).collect();
@@ -432,7 +432,7 @@ fn hwm_inside_the_active_pack(mem: &MemIo) -> (Options, Vec<ObjectId>) {
 /// found and a put writes them again; every other object reads back; the
 /// stats count only what reads back; and puts after the reopen survive a
 /// power loss (they must not land below the hwm, where replay skips them).
-fn check_damage_below_the_hwm(mem: &MemIo, o: &Options, ids: &[ObjectId], lost: &[usize]) {
+fn check_damage_below_the_hwm(mem: &MemIo, o: &LegacyOptions, ids: &[ObjectId], lost: &[usize]) {
     let s = open(mem, o);
     for (i, id) in ids.iter().enumerate() {
         if lost.contains(&i) {
@@ -487,8 +487,8 @@ fn a_damaged_record_below_the_hwm_costs_only_itself() {
     let packs = pack_lens(&mem);
 
     // A read-only open sees the same and writes nothing.
-    let ro = Options { read_only: true, ..o.clone() };
-    let s = ChunkStore::open_with(Arc::new(mem.clone()), ro).unwrap();
+    let ro = LegacyOptions { read_only: true, ..o.clone() };
+    let s = LegacyStore::open_with(Arc::new(mem.clone()), ro).unwrap();
     for (i, id) in ids.iter().enumerate() {
         if i == 30 {
             assert!(!s.contains(id));
@@ -525,7 +525,7 @@ fn a_repair_that_stops_after_the_idx_is_done_again_at_the_next_open() {
         let (o, ids) = hwm_inside_the_active_pack(&mem);
         damage(&mem);
         mem.set_fail_removes(true);
-        assert!(ChunkStore::open_with(Arc::new(mem.clone()), o.clone()).is_err(), "the MANIFEST removal fails");
+        assert!(LegacyStore::open_with(Arc::new(mem.clone()), o.clone()).is_err(), "the MANIFEST removal fails");
         mem.set_fail_removes(false);
         assert!(mem.exists(1, Kind::Idx), "the pack was sealed first");
         assert!(mem.exists(0, Kind::Manifest));
@@ -537,7 +537,7 @@ fn a_repair_that_stops_after_the_idx_is_done_again_at_the_next_open() {
 
 /// 300 objects of 1,000 bytes in 64 KiB packs (five sealed packs) with a
 /// memtable limit of 32 (several runs), closed.
-fn closed_store(mem: &MemIo) -> (Options, Vec<(ObjectId, Vec<u8>)>) {
+fn closed_store(mem: &MemIo) -> (LegacyOptions, Vec<(ObjectId, Vec<u8>)>) {
     let o = opts(32, 64 << 10);
     let s = open(mem, &o);
     let objs = put_random(&s, 300, 4242);
@@ -547,7 +547,7 @@ fn closed_store(mem: &MemIo) -> (Options, Vec<(ObjectId, Vec<u8>)>) {
     (o, objs)
 }
 
-fn all_read_back(s: &ChunkStore, objs: &[(ObjectId, Vec<u8>)], what: &str) {
+fn all_read_back(s: &LegacyStore, objs: &[(ObjectId, Vec<u8>)], what: &str) {
     for (i, (id, d)) in objs.iter().enumerate() {
         assert_eq!(s.get(id).as_ref(), Some(d), "{what}: object {i}");
     }
@@ -564,8 +564,8 @@ fn snapshot(mem: &MemIo) -> Snapshot {
     (packs, idx, run_list(mem), mem.read(0, Kind::Manifest).ok())
 }
 
-fn read_only(mem: &MemIo, o: &Options) -> ChunkStore {
-    ChunkStore::open_with(Arc::new(mem.clone()), Options { read_only: true, ..o.clone() }).unwrap()
+fn read_only(mem: &MemIo, o: &LegacyOptions) -> LegacyStore {
+    LegacyStore::open_with(Arc::new(mem.clone()), LegacyOptions { read_only: true, ..o.clone() }).unwrap()
 }
 
 /// A run file that no MANIFEST lists (the leftover of a failed flush).
@@ -685,7 +685,7 @@ fn a_read_error_at_open_is_not_damage() {
     let before = snapshot(&mem);
     // The MANIFEST read works; the read of the first run footer fails.
     mem.fail_reads_after(1);
-    let r = ChunkStore::open_with(Arc::new(mem.clone()), o.clone());
+    let r = LegacyStore::open_with(Arc::new(mem.clone()), o.clone());
     mem.clear_fail_reads_after();
     assert!(r.is_err(), "an I/O error fails the open");
     assert_eq!(snapshot(&mem), before, "and does not remove the index");
@@ -966,7 +966,7 @@ impl PackIo for CountRunReads {
     }
 }
 
-// The lookup path on real files (the stack of `ChunkStore::open`: RetryingIo
+// The lookup path on real files (the stack of `LegacyStore::open`: RetryingIo
 // over FileIo) reads run pages in place from the mapping: a hit or a miss
 // makes no `read_at` call on a run. A return to pread on the hot path fails
 // this test. MemIo (no mapping) reads one page per hit, as a control.
@@ -975,7 +975,7 @@ fn a_hit_on_files_reads_the_run_page_in_place() {
     let dir = tempfile::tempdir().unwrap();
     let o = opts(500, 64 << 20);
     {
-        let s = ChunkStore::open(dir.path(), o.clone()).unwrap();
+        let s = LegacyStore::open(dir.path(), o.clone()).unwrap();
         for i in 0..3000 {
             s.put(&small(i)).unwrap();
         }
@@ -984,11 +984,11 @@ fn a_hit_on_files_reads_the_run_page_in_place() {
     let files = || Arc::new(RetryingIo::new(Arc::new(FileIo::new(dir.path().join("packs"))))) as Arc<dyn PackIo>;
     let runs = files().list_runs().unwrap();
     assert_eq!(runs.len(), 6);
-    assert!(files().map_run(runs[0]).unwrap().is_some(), "ChunkStore::open maps the runs");
+    assert!(files().map_run(runs[0]).unwrap().is_some(), "LegacyStore::open maps the runs");
 
     let reads = Arc::new(AtomicU64::new(0));
     let io = Arc::new(CountRunReads { inner: files(), reads: Arc::clone(&reads) });
-    let s = ChunkStore::open_with(io, o.clone()).unwrap();
+    let s = LegacyStore::open_with(io, o.clone()).unwrap();
     assert_eq!(s.index_info().memtable_entries, 0, "every lookup goes to a run");
     let opened = reads.swap(0, AtomicOrdering::SeqCst);
     assert!(opened > 0, "the open reads the footers and tables with read_at");
@@ -1016,7 +1016,7 @@ fn a_hit_on_files_reads_the_run_page_in_place() {
     s.close().unwrap();
     drop(s);
     let reads = Arc::new(AtomicU64::new(0));
-    let s = ChunkStore::open_with(Arc::new(CountRunReads { inner: Arc::new(mem.clone()), reads: Arc::clone(&reads) }), o).unwrap();
+    let s = LegacyStore::open_with(Arc::new(CountRunReads { inner: Arc::new(mem.clone()), reads: Arc::clone(&reads) }), o).unwrap();
     reads.store(0, AtomicOrdering::SeqCst);
     for i in 0..100 {
         assert!(s.contains(&Blake3_256.id(&small(i))));
@@ -1028,7 +1028,7 @@ fn a_hit_on_files_reads_the_run_page_in_place() {
 
 /// 6,000 small objects with a memtable limit of 500 (12 runs) in 64 KiB
 /// packs, closed, and the IDs.
-fn twelve_runs(mem: &MemIo) -> (Options, Vec<ObjectId>) {
+fn twelve_runs(mem: &MemIo) -> (LegacyOptions, Vec<ObjectId>) {
     let o = opts(500, 64 << 10);
     let s = open(mem, &o);
     let ids: Vec<ObjectId> = (0..6000).map(|i| s.put(&small(i)).unwrap()).collect();
@@ -1118,7 +1118,7 @@ fn lookups_never_miss_a_stored_object_during_background_merges() {
 
 fn lookups_never_miss(background: bool) {
     let mem = MemIo::new();
-    let o = Options { index_background_merge: background, ..opts(50, 64 << 10) };
+    let o = LegacyOptions { index_background_merge: background, ..opts(50, 64 << 10) };
     let s = Arc::new(open(&mem, &o));
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Objects 0..k are stored: k only goes up after the put returned.
@@ -1192,7 +1192,7 @@ fn tier(entries: u64, limit: u64) -> u32 {
     t
 }
 
-fn no_four_adjacent_runs_share_a_tier(s: &ChunkStore, limit: u64) {
+fn no_four_adjacent_runs_share_a_tier(s: &LegacyStore, limit: u64) {
     let tiers: Vec<u32> = s.index_run_entries().iter().map(|&e| tier(e, limit)).collect();
     assert!(tiers.windows(4).all(|w| w.iter().any(|&t| t != w[0])), "tiers {tiers:?}");
 }
@@ -1210,7 +1210,7 @@ fn merges_keep_the_run_count_small() {
         steps += 1;
         assert!(steps < 100, "the policy must end");
     }
-    let check = |s: &ChunkStore, what: &str| {
+    let check = |s: &LegacyStore, what: &str| {
         let info = s.index_info();
         no_four_adjacent_runs_share_a_tier(s, 50);
         assert!(info.runs <= 9 && (info.runs as f64) < 10.0 + 2000f64.log(4.0), "{what}: {info:?}");
@@ -1237,7 +1237,7 @@ type Obj = (ObjectId, Vec<u8>);
 /// of a higher tier); then four GC rounds that each remove up to 50
 /// objects, so four newer, smaller runs hold tombstones. Returns the
 /// objects and which of them the GC removed.
-fn store_with_tombstone_runs(mem: &MemIo) -> (Options, Vec<Obj>, Vec<bool>) {
+fn store_with_tombstone_runs(mem: &MemIo) -> (LegacyOptions, Vec<Obj>, Vec<bool>) {
     let o = opts(64, 64 << 10);
     let s = open(mem, &o);
     let objs = put_random(&s, 400, 77);
@@ -1263,7 +1263,7 @@ fn store_with_tombstone_runs(mem: &MemIo) -> (Options, Vec<Obj>, Vec<bool>) {
 
 /// Every removed object is missing (and a put would write it again);
 /// every other object reads back byte-exact.
-fn same_content(s: &ChunkStore, objs: &[Obj], missing: &[bool], what: &str) {
+fn same_content(s: &LegacyStore, objs: &[Obj], missing: &[bool], what: &str) {
     for (i, ((id, d), &gone)) in objs.iter().zip(missing).enumerate() {
         if gone {
             assert!(!s.contains(id), "{what}: removed object {i}");

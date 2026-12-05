@@ -1,9 +1,17 @@
-//! Content-addressed chunk store: objects by BLAKE3-256 in append-only pack
-//! files, with zstd per object. See `docs/design/chunk-store.md`.
+//! Content-addressed chunk store. [`ChunkStore`] is the store of SliceFS: a
+//! front over the storage engine (`engine.rs`), with objects named by a tagged
+//! hash (BLAKE3-256 or SHA-256) and zstd per object. Every call site of SliceFS
+//! uses it.
+//!
+//! [`LegacyStore`] is the older store, with append-only pack files. Only its own
+//! tests use it, until plan 41-13 deletes it. Its doc follows.
+//!
+//! The old store: objects by BLAKE3-256 in append-only pack files, with zstd
+//! per object. See `docs/design/chunk-store.md`.
 //!
 //! Layout: `<dir>/packs/NNNNNNNNNNNNNNNN.pack` (records) and `.idx` (index of a
 //! sealed pack). One pack is active (append-only); it is sealed when it
-//! reaches `Options::pack_limit`, and at `close`.
+//! reaches `LegacyOptions::pack_limit`, and at `close`.
 //!
 //! Crash safety: `sync` makes every object put before it durable. At open, a
 //! pack without a valid index is scanned; the scan stops at the first record
@@ -51,6 +59,7 @@ use crate::sync::{Condvar, Mutex, MutexGuard, Rank};
 use crate::index::{Counts, Hwm, Index, MergeOut, Snapshot};
 use crate::run::Run;
 use crate::pack_io::{FileIo, Kind, PackFile, PackIo, PackRead, PackSync, PackWrite, PUNCH_BLOCK, SyncWait};
+pub use crate::engine::{ChunkStore, Options};
 pub use crate::locality::LocalityStats;
 use crate::locality::LocalityCache;
 pub use crate::mark::{LiveFilter, LiveSet, LIVE_FILTER_BITS};
@@ -59,11 +68,11 @@ pub use object_core::{extsort, hash};
 pub use object_core::{chunk_ranges, ChunkProfile, ObjectId, CHUNK_AVG, CHUNK_MAX, CHUNK_MIN, DIGEST_LEN, ID_LEN};
 pub use crate::hash::{hasher_by_name, hasher_by_tag, hasher_names, hashers, Blake3_256, ObjectHasher, DEFAULT_HASHER};
 
-// ── Options and stats ─────────────────────────────────────────────────────────
+// ── LegacyOptions and stats ─────────────────────────────────────────────────────────
 
 /// Store options.
 #[derive(Clone, Debug)]
-pub struct Options {
+pub struct LegacyOptions {
     /// Seal the active pack when it reaches this size (bytes).
     pub pack_limit: u64,
     /// zstd level; 0 = no compression.
@@ -91,7 +100,7 @@ pub struct Options {
     pub index_merge_fan_in: usize,
     /// Merge index runs on a background thread of the store (a writable
     /// store only). Off: runs merge only through
-    /// [`ChunkStore::merge_index_now`] and [`ChunkStore::merge_index_all`]
+    /// [`LegacyStore::merge_index_now`] and [`LegacyStore::merge_index_all`]
     /// (tests that need a fixed run list).
     pub index_background_merge: bool,
     /// The idle merge (#111): when the index has had no new entry and no
@@ -105,14 +114,14 @@ pub struct Options {
     /// knob.
     pub gc_touched_exact: usize,
     /// The directory for the temp files of a GC: the sorted keys of the
-    /// mark walk ([`ChunkStore::gc_sorter`]), and for a full GC the exact
-    /// mark (see [`ChunkStore::gc_finish_full`]). A writable open removes
-    /// it (files that a crash left). [`ChunkStore::open`] sets
+    /// mark walk ([`LegacyStore::gc_sorter`]), and for a full GC the exact
+    /// mark (see [`LegacyStore::gc_finish_full`]). A writable open removes
+    /// it (files that a crash left). [`LegacyStore::open`] sets
     /// `<dir>/gc-tmp` if none. None: a GC fails.
     pub gc_tmp_dir: Option<PathBuf>,
     /// The folder for the sorted temp files of the `.idx` entries of the
     /// active pack (#207). A writable open removes it (files that a crash
-    /// left). [`ChunkStore::open`] sets `<dir>/idx-tmp` if none. None: the
+    /// left). [`LegacyStore::open`] sets `<dir>/idx-tmp` if none. None: the
     /// entries stay in RAM (about 56 bytes per record of the pack).
     pub idx_tmp_dir: Option<PathBuf>,
     /// IDs in one sorted chunk of the exact mark (RAM: 33 bytes each). A
@@ -124,7 +133,7 @@ pub struct Options {
     /// Reads the free and total bytes of the file system that holds a path
     /// (`statvfs`; injected in tests). With it, a GC mark that needs temp
     /// files first checks that they fit
-    /// ([`ChunkStore::gc_temp_space_check`]), and each write of the temp
+    /// ([`LegacyStore::gc_temp_space_check`]), and each write of the temp
     /// files of the mark checks it again, so that the GC leaves
     /// [`gc_tmp_reserve`] free for the writes of the store. None (or a
     /// reading of `None`): no check.
@@ -141,9 +150,9 @@ pub struct Options {
     pub store_wait: Duration,
 }
 
-impl Default for Options {
+impl Default for LegacyOptions {
     fn default() -> Self {
-        Options {
+        LegacyOptions {
             store_wait: STORE_WAIT,
             pack_limit: 64 << 20,
             zstd_level: 3,
@@ -167,7 +176,7 @@ impl Default for Options {
 }
 
 /// Reads `(free, total)` bytes of the file system that holds a path; `None`
-/// if it cannot tell (see `Options::gc_free_space`).
+/// if it cannot tell (see `LegacyOptions::gc_free_space`).
 pub type FreeSpaceFn = fn(&Path) -> Option<(u64, u64)>;
 
 /// The least free space that the temp files of a GC mark leave on a file
@@ -302,13 +311,13 @@ const MIN_COMPRESS: usize = 64;
 
 /// The longest wait of a store call for a slow job of another thread (a
 /// seal, a pack create, a background sync); the default of
-/// `Options::store_wait`. At the limit the call fails with an I/O error of
+/// `LegacyOptions::store_wait`. At the limit the call fails with an I/O error of
 /// kind `TimedOut`; the store is not failed, since nothing was lost. A caller
 /// that can wait more tells this error from a disk error with
 /// [`is_store_busy`].
 const STORE_WAIT: Duration = Duration::from_secs(10);
 
-/// The error of a wait that reached `limit` (`Options::store_wait`).
+/// The error of a wait that reached `limit` (`LegacyOptions::store_wait`).
 fn timed_out(what: &str, limit: Duration) -> Error {
     let secs = if limit.subsec_nanos() == 0 { format!("{} s", limit.as_secs()) } else { format!("{} ms", limit.as_millis()) };
     let msg = format!("the chunk store waited {secs} for {what}");
@@ -333,7 +342,7 @@ fn is_store_wait(e: &Error) -> bool {
     matches!(e, Error::Io(e) if e.get_ref().is_some_and(|r| r.is::<StoreWaitTimeout>()))
 }
 
-/// True if `e` is the timeout of a store wait (`Options::store_wait`): the
+/// True if `e` is the timeout of a store wait (`LegacyOptions::store_wait`): the
 /// store is busy (a slow seal, pack create or background sync), nothing was
 /// lost, the store is not failed, and the same call can be tried again later.
 /// `e` is a [`Error`], or any error that wraps one as its source (for example
@@ -395,7 +404,7 @@ thread_local! {
 }
 
 /// Run `f` with `count` as the progress count of this thread: each put and
-/// each read of a [`ChunkStore`] on this thread adds 1 to it, and so does
+/// each read of a [`LegacyStore`] on this thread adds 1 to it, and so does
 /// each store wait of a put that ends in time. Another thread that waits
 /// for `f` can so tell a slow `f` (the count moves) from a stuck one. Every
 /// store wait ends within `STORE_WAIT`.
@@ -813,7 +822,7 @@ fn encode_idx_entry(id: &ObjectId, l: &Loc) -> [u8; IDX_ENTRY] {
     e
 }
 
-/// A sync that runs with no store lock (see `ChunkStore::sync`): what it
+/// A sync that runs with no store lock (see `LegacyStore::sync`): what it
 /// syncs, and the marks that say which flags it may clear after.
 struct SyncJob {
     /// The active pack: its number, its `published` count, its handle.
@@ -824,7 +833,7 @@ struct SyncJob {
 
 struct Inner {
     /// The memtable and the run files: the same index as
-    /// `ChunkStore::index`. Changes happen under the store lock; lookups
+    /// `LegacyStore::index`. Changes happen under the store lock; lookups
     /// also run outside it (see `index.rs`).
     index: Arc<Index>,
     /// Open packs for reads, with the tick of their last use (LRU, at most
@@ -835,7 +844,7 @@ struct Inner {
     next_pack: u64,
     /// The durable trust floor (the `TRUST` file, see `locality.rs`) read at
     /// open; `None` if the open could not read it. After the open
-    /// `ChunkStore::trust` has it.
+    /// `LegacyStore::trust` has it.
     trust_floor: Option<u64>,
     stats: Stats,
     /// A pack file was created since the last directory sync.
@@ -852,27 +861,27 @@ struct Inner {
     /// (Linux can mark the pages clean), so the store refuses every write and
     /// sync until it is opened again; the open scan finds the durable state.
     failed: bool,
-    /// Told of every flush (see `MergeCtl`; the same as `ChunkStore::merge`).
+    /// Told of every flush (see `MergeCtl`; the same as `LegacyStore::merge`).
     merge: Arc<MergeCtl>,
-    /// The seal that runs in the background, if any (see `ChunkStore::seal`).
+    /// The seal that runs in the background, if any (see `LegacyStore::seal`).
     sealing: Option<Sealing>,
     /// A `put` creates the pack file with this number now, with no store
-    /// lock held, and signals the end (see `ChunkStore::prepare_append`).
+    /// lock held, and signals the end (see `LegacyStore::prepare_append`).
     /// The number is taken from `next_pack`.
     creating: Option<(u64, SyncWait)>,
-    /// A flush runs now (see `ChunkStore::flush_if_full`), and signals its
+    /// A flush runs now (see `LegacyStore::flush_if_full`), and signals its
     /// end: one flush at a time, and no GC install meanwhile.
     flushing: Option<SyncWait>,
     /// The temp folder for the `.idx` entries of the active pack (see
     /// [`IdxEntries`]); `None`: they stay in RAM.
     /// With the records of the sort buffer (the bytes of
-    /// `Options::gc_sort_chunk_ids` IDs).
+    /// `LegacyOptions::gc_sort_chunk_ids` IDs).
     /// The free-space test of the GC sorters is used too.
     idx_spill: Option<(PathBuf, usize, Option<FreeSpaceFn>)>,
 }
 
 /// A slow step that `put` does without the store lock before its append
-/// (see `ChunkStore::prepare_append`).
+/// (see `LegacyStore::prepare_append`).
 enum Before {
     /// Wait for this signal, then look again.
     Wait(SyncWait),
@@ -948,7 +957,7 @@ impl SealJob {
     }
 }
 
-/// Whether a GC runs (see [`ChunkStore::gc_state`]).
+/// Whether a GC runs (see [`LegacyStore::gc_state`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GcState {
     /// A GC is running: from `gc_begin` or `gc_begin_full` to the end of
@@ -983,7 +992,7 @@ pub struct GcStats {
     pub punched_bytes: u64,
 }
 
-/// The mark of a full GC (see [`ChunkStore::gc_finish_full`]): the IDs go
+/// The mark of a full GC (see [`LegacyStore::gc_finish_full`]): the IDs go
 /// to sorted temp files, so RAM does not grow with their count.
 pub struct ExactMark {
     sorter: extsort::Sorter<ID_LEN>,
@@ -1031,7 +1040,7 @@ enum Mark<'a> {
 const DEAD_REC: usize = 8 + ID_LEN;
 
 /// The time of a `gc_finish` and its holds of the store lock (puts and
-/// reads wait for the store lock; see [`ChunkStore::last_gc_timing`]).
+/// reads wait for the store lock; see [`LegacyStore::last_gc_timing`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GcTiming {
     /// The longest hold of the store lock.
@@ -1043,13 +1052,13 @@ pub struct GcTiming {
 }
 
 /// A content-addressed object store in pack files.
-pub struct ChunkStore {
+pub struct LegacyStore {
     io: Arc<dyn PackIo>,
     /// The strategy can punch holes (asked once, at open).
     punches: bool,
     /// zstd level for new objects (0 = none); starts as `opts.zstd_level`.
     zstd_level: AtomicI32,
-    opts: Options,
+    opts: LegacyOptions,
     /// The index, for lookups outside the store lock (also in `Inner`).
     index: Arc<Index>,
     inner: Arc<Mutex<Inner>>,
@@ -1071,7 +1080,7 @@ pub struct ChunkStore {
     /// One GC at a time: `gc_begin`, `gc_abort` and the whole `gc_finish`
     /// hold it. Lock order: this lock, then the store lock.
     gc: Mutex<()>,
-    /// See [`ChunkStore::last_gc_timing`].
+    /// See [`LegacyStore::last_gc_timing`].
     gc_timing: Mutex<GcTiming>,
     /// The locality cache of `put` (see `locality.rs`).
     locality: LocalityCache,
@@ -1081,7 +1090,7 @@ pub struct ChunkStore {
     trust: Mutex<Option<u64>>,
     /// The zero chunk of the store profile: one zero buffer of `max` bytes
     /// and its ID for each known hasher, made on first use (see
-    /// [`ChunkStore::zero_chunk`]; bounded memory: one buffer per store).
+    /// [`LegacyStore::zero_chunk`]; bounded memory: one buffer per store).
     zero: std::sync::OnceLock<(Vec<ObjectId>, Vec<u8>)>,
     /// Test hook: `gc_finish` calls it at the start of its pass 1 (with 1)
     /// and of its pass 2 (with 2), with no store lock held (see
@@ -1118,7 +1127,7 @@ struct MergeState {
     /// The thread is alive.
     running: bool,
     /// The idle merge check is due: the thread waits until the index is
-    /// idle, then runs the idle merge (see `Options::index_idle_merge_after`).
+    /// idle, then runs the idle merge (see `LegacyOptions::index_idle_merge_after`).
     idle_check: bool,
 }
 
@@ -1174,7 +1183,7 @@ struct MergeCfg {
 }
 
 impl MergeCfg {
-    fn of(o: &Options) -> Self {
+    fn of(o: &LegacyOptions) -> Self {
         MergeCfg {
             fan_in: o.index_merge_fan_in.max(2),
             memtable_limit: o.index_memtable_limit.max(1),
@@ -1195,7 +1204,7 @@ enum Policy {
 }
 
 /// What a merge step needs: the parts of the store that a merge thread
-/// shares (never the `ChunkStore` itself, so its `Drop` runs).
+/// shares (never the `LegacyStore` itself, so its `Drop` runs).
 #[derive(Clone)]
 struct Merger {
     io: Arc<dyn PackIo>,
@@ -1365,21 +1374,21 @@ impl Merger {
     }
 }
 
-/// See `ChunkStore::after_lookup`.
+/// See `LegacyStore::after_lookup`.
 #[cfg(test)]
-type LookupHook = Box<dyn FnMut(&ChunkStore) + Send>;
+type LookupHook = Box<dyn FnMut(&LegacyStore) + Send>;
 
-/// See `ChunkStore::gc_pass_hook`: the store and the pass number.
+/// See `LegacyStore::gc_pass_hook`: the store and the pass number.
 #[cfg(test)]
-type PassHook = Box<dyn FnMut(&ChunkStore, u32) + Send>;
+type PassHook = Box<dyn FnMut(&LegacyStore, u32) + Send>;
 
-impl ChunkStore {
-    fn new(io: Arc<dyn PackIo>, punches: bool, opts: Options, inner: Inner) -> Self {
+impl LegacyStore {
+    fn new(io: Arc<dyn PackIo>, punches: bool, opts: LegacyOptions, inner: Inner) -> Self {
         let trust_floor = inner.trust_floor;
         let floor = trust_floor.unwrap_or(u64::MAX);
         // Packs from here on have no `.idx` yet (the active pack).
         let unsealed = inner.active.as_ref().map_or(inner.next_pack, |a| a.num);
-        let s = ChunkStore {
+        let s = LegacyStore {
             io,
             punches,
             zstd_level: AtomicI32::new(opts.zstd_level),
@@ -1445,7 +1454,7 @@ impl ChunkStore {
     /// Wait until the merge thread has no merge to do and is not merging.
     /// Returns at once if background merges are off, the store is
     /// read-only, or the thread has stopped. Does not wait for the idle
-    /// merge (see [`ChunkStore::wait_index_settled`]). For tests and
+    /// merge (see [`LegacyStore::wait_index_settled`]). For tests and
     /// benchmarks.
     pub fn wait_index_idle(&self) {
         let mut s = self.merge.state();
@@ -1454,8 +1463,8 @@ impl ChunkStore {
         }
     }
 
-    /// [`ChunkStore::wait_index_idle`], and also the idle merge (see
-    /// [`Options::index_idle_merge_after`]): wait until the thread has no
+    /// [`LegacyStore::wait_index_idle`], and also the idle merge (see
+    /// [`LegacyOptions::index_idle_merge_after`]): wait until the thread has no
     /// merge to do and no idle check due, at most `timeout`. True if
     /// settled. Puts during the wait delay the idle merge. For tests and
     /// benchmarks.
@@ -1516,7 +1525,7 @@ impl ChunkStore {
     /// Open (or create) the store in `dir`. Packs without a valid index are
     /// scanned; the newest unsealed pack becomes the active pack, cut after
     /// its last valid record.
-    pub fn open(dir: &Path, mut opts: Options) -> Result<Self> {
+    pub fn open(dir: &Path, mut opts: LegacyOptions) -> Result<Self> {
         if opts.gc_tmp_dir.is_none() {
             opts.gc_tmp_dir = Some(dir.join("gc-tmp"));
         }
@@ -1541,7 +1550,7 @@ impl ChunkStore {
     /// there, the open starts again from an empty index and replays every
     /// pack: a writable open writes a new index, a read-only open keeps it
     /// in RAM.
-    pub fn open_with(io: Arc<dyn PackIo>, opts: Options) -> Result<Self> {
+    pub fn open_with(io: Arc<dyn PackIo>, opts: LegacyOptions) -> Result<Self> {
         if !opts.read_only {
             // The temp files of a full GC, or of an active pack, that a
             // crash ended.
@@ -1553,7 +1562,7 @@ impl ChunkStore {
             }
         }
         if !io.prepare(opts.read_only)? {
-            return Ok(ChunkStore::new(io, false, opts, Inner::empty()));
+            return Ok(LegacyStore::new(io, false, opts, Inner::empty()));
         }
         let index = Index::open(&*io, opts.read_only)?;
         let inner = match Self::load(&*io, &opts, index, None)? {
@@ -1568,7 +1577,7 @@ impl ChunkStore {
             }
         };
         let punches = !opts.read_only && io.can_punch();
-        Ok(ChunkStore::new(io, punches, opts, inner))
+        Ok(LegacyStore::new(io, punches, opts, inner))
     }
 
     /// The pack part of `open_with` on the index `index`. `resync` is a pack
@@ -1585,7 +1594,7 @@ impl ChunkStore {
     /// open first makes the pack sealed: resynced past the damage, synced,
     /// and with a durable `.idx`, so no later open cuts it. A `Corrupt`
     /// lookup during the replay (a damaged run page) also returns `Rebuild`.
-    fn load(io: &dyn PackIo, opts: &Options, mut index: Index, resync: Option<u64>) -> Result<Loaded> {
+    fn load(io: &dyn PackIo, opts: &LegacyOptions, mut index: Index, resync: Option<u64>) -> Result<Loaded> {
         index.set_bloom_bits(opts.index_bloom_bits);
         let mut nums = io.list()?;
         nums.sort_unstable();
@@ -1732,7 +1741,7 @@ impl ChunkStore {
     /// "not found": the object is written again, and its new entry hides the
     /// damaged page. The stats then count the object as new, so they can
     /// count it twice until the index is rebuilt (see
-    /// [`ChunkStore::request_index_rebuild`]).
+    /// [`LegacyStore::request_index_rebuild`]).
     ///
     /// The dedup lookup (with its run page read) runs outside the store
     /// lock. A GC can run between that lookup and the lock: a hit can then
@@ -1951,7 +1960,7 @@ impl ChunkStore {
     }
 
     /// The counters of the locality cache of `put` (see
-    /// [`Options::locality_cache`]).
+    /// [`LegacyOptions::locality_cache`]).
     pub fn locality_stats(&self) -> LocalityStats {
         self.locality.stats()
     }
@@ -2164,8 +2173,8 @@ impl ChunkStore {
         }
     }
 
-    /// Start a GC with an exact mark (see [`ChunkStore::gc_finish_full`]
-    /// and [`ChunkStore::gc_finish_exact`]): as [`ChunkStore::gc_begin`],
+    /// Start a GC with an exact mark (see [`LegacyStore::gc_finish_full`]
+    /// and [`LegacyStore::gc_finish_exact`]): as [`LegacyStore::gc_begin`],
     /// but the objects put or read from now on go to an exact set in temp
     /// files (bounded RAM), not to a Bloom filter.
     pub fn gc_begin_full(&self) -> Result<u64> {
@@ -2182,15 +2191,15 @@ impl ChunkStore {
         Ok(inner.next_pack - 1)
     }
 
-    /// An empty exact mark for [`ChunkStore::gc_finish_full`]: its IDs go
-    /// to sorted temp files in `Options::gc_tmp_dir`.
+    /// An empty exact mark for [`LegacyStore::gc_finish_full`]: its IDs go
+    /// to sorted temp files in `LegacyOptions::gc_tmp_dir`.
     pub fn exact_mark(&self) -> Result<ExactMark> {
         let sorter = self.with_space_check(extsort::Sorter::new(self.gc_tmp()?, "live", self.sort_cfg()));
         Ok(ExactMark { sorter, inserted: 0 })
     }
 
     /// An exact mark in RAM with no temp files, for a disk with no room for
-    /// those of [`ChunkStore::exact_mark`] (#207): a perfect hash vector
+    /// those of [`LegacyStore::exact_mark`] (#207): a perfect hash vector
     /// (see [`phv`]) of the IDs of the index now that `filter` takes (one
     /// part of a partitioned GC, or all). About 4.7 bits for each ID
     /// ([`phv::live_vector_ram`]). The index is read about 9 times at 1B
@@ -2226,13 +2235,13 @@ impl ChunkStore {
     }
 
     /// An empty external sorter of `N`-byte records, in a new temp
-    /// directory below `Options::gc_tmp_dir` (removed when the sorter, or
+    /// directory below `LegacyOptions::gc_tmp_dir` (removed when the sorter, or
     /// the sorted file it makes, is dropped; a writable open removes what a
     /// crash left). The GC mark streams the keys of its walk through it.
     ///
     /// No file is made while the records fit in RAM
-    /// (`Options::gc_sort_chunk_ids`). Each write of a temp file first
-    /// checks the free space (`Options::gc_free_space`).
+    /// (`LegacyOptions::gc_sort_chunk_ids`). Each write of a temp file first
+    /// checks the free space (`LegacyOptions::gc_free_space`).
     pub fn gc_sorter<const N: usize>(&self, name: &'static str) -> Result<extsort::Sorter<N>> {
         Ok(self.with_space_check(extsort::Sorter::new(self.gc_tmp()?, name, self.sort_cfg())))
     }
@@ -2267,7 +2276,7 @@ impl ChunkStore {
 
     fn gc_tmp(&self) -> Result<Arc<extsort::TmpDir>> {
         let Some(d) = &self.opts.gc_tmp_dir else {
-            return Err(Error::Io(io::Error::new(io::ErrorKind::Unsupported, "a GC needs Options::gc_tmp_dir")));
+            return Err(Error::Io(io::Error::new(io::ErrorKind::Unsupported, "a GC needs LegacyOptions::gc_tmp_dir")));
         };
         Ok(Arc::new(extsort::TmpDir::new(d)?))
     }
@@ -2342,13 +2351,13 @@ impl ChunkStore {
     /// copy, and the filter and fences of the pending runs; no map of every
     /// object. `live` is the caller's (a [`LiveFilter`]: 1.25 bytes for each
     /// object); the touched set before this call moves into a filter of the
-    /// same size after `Options::gc_touched_exact` IDs; the touched set
+    /// same size after `LegacyOptions::gc_touched_exact` IDs; the touched set
     /// during this call is exact. Cost: one sequential pass over the runs, and one verified
     /// snapshot lookup per `.idx` entry of each selected pack (two for a
     /// punched pack). Each store-lock hold is bounded by a batch of copies
     /// (`COPY_BATCH` records), by the memtable limit (a flush, the install),
     /// or by the objects touched during the GC; see
-    /// [`ChunkStore::last_gc_timing`].
+    /// [`LegacyStore::last_gc_timing`].
     ///
     /// Every `gc_finish*` refuses (an I/O error, nothing changes) when no GC
     /// began: no `gc_begin*`, after `gc_abort`, or after the finish of that
@@ -2357,19 +2366,19 @@ impl ChunkStore {
         self.gc_finish_mark(Mark::Filter(live), boundary, &NoPacer)
     }
 
-    /// [`ChunkStore::gc_finish`], with `pacer` called before each group of
+    /// [`LegacyStore::gc_finish`], with `pacer` called before each group of
     /// packs (no store lock held then).
     pub fn gc_finish_paced(&self, live: &impl LiveSet, boundary: u64, pacer: &dyn GcPacer) -> Result<GcStats> {
         self.gc_finish_mark(Mark::Filter(live), boundary, pacer)
     }
 
-    /// End a full GC (started with [`ChunkStore::gc_begin_full`]): as
-    /// [`ChunkStore::gc_finish`], but with an exact mark and no holes, so it
+    /// End a full GC (started with [`LegacyStore::gc_begin_full`]): as
+    /// [`LegacyStore::gc_finish`], but with an exact mark and no holes, so it
     /// removes every dead object of the packs up to `boundary`.
     ///
     /// - The mark `live` and the objects put or read since `gc_begin_full`
-    ///   are sorted in temp files (chunks of `Options::gc_sort_chunk_ids`
-    ///   IDs, then merges of at most `Options::gc_merge_fan_in` chunks at a
+    ///   are sorted in temp files (chunks of `LegacyOptions::gc_sort_chunk_ids`
+    ///   IDs, then merges of at most `LegacyOptions::gc_merge_fan_in` chunks at a
     ///   time) into one sorted file of distinct IDs.
     /// - Pass 1 joins the index (in ID order) with that file: no false
     ///   positive. The dead entries go, as (pack, ID), to a second sorted
@@ -2388,24 +2397,24 @@ impl ChunkStore {
         self.gc_finish_mark(Mark::Exact { mark: live, full: true }, boundary, &NoPacer)
     }
 
-    /// [`ChunkStore::gc_finish_full`], with `pacer` called before each group
+    /// [`LegacyStore::gc_finish_full`], with `pacer` called before each group
     /// of packs (no store lock held then).
     pub fn gc_finish_full_paced(&self, live: ExactMark, boundary: u64, pacer: &dyn GcPacer) -> Result<GcStats> {
         self.gc_finish_mark(Mark::Exact { mark: live, full: true }, boundary, pacer)
     }
 
     /// End a GC that has an exact mark (started with
-    /// [`ChunkStore::gc_begin_full`], marked into
-    /// [`ChunkStore::exact_mark`]), with the policy of
-    /// [`ChunkStore::gc_finish`]: it punches mostly live packs and compacts
+    /// [`LegacyStore::gc_begin_full`], marked into
+    /// [`LegacyStore::exact_mark`]), with the policy of
+    /// [`LegacyStore::gc_finish`]: it punches mostly live packs and compacts
     /// mostly dead ones. The mark and the join with the index are those of
-    /// [`ChunkStore::gc_finish_full`], so RAM does not grow with the object
+    /// [`LegacyStore::gc_finish_full`], so RAM does not grow with the object
     /// count and no dead object is kept for a false positive (#207).
     pub fn gc_finish_exact(&self, live: ExactMark, boundary: u64) -> Result<GcStats> {
         self.gc_finish_mark(Mark::Exact { mark: live, full: false }, boundary, &NoPacer)
     }
 
-    /// [`ChunkStore::gc_finish_exact`], with `pacer` called before each
+    /// [`LegacyStore::gc_finish_exact`], with `pacer` called before each
     /// group of packs (no store lock held then).
     pub fn gc_finish_exact_paced(&self, live: ExactMark, boundary: u64, pacer: &dyn GcPacer) -> Result<GcStats> {
         self.gc_finish_mark(Mark::Exact { mark: live, full: false }, boundary, pacer)
@@ -3193,7 +3202,7 @@ impl ChunkStore {
     }
 
     /// The bytes of `id`, or `None` if the store does not have the object,
-    /// its record is damaged, or its hash is unknown (see [`ChunkStore::read`]).
+    /// its record is damaged, or its hash is unknown (see [`LegacyStore::read`]).
     pub fn get(&self, id: &ObjectId) -> Option<Vec<u8>> {
         self.read(id).ok()
     }
@@ -3309,7 +3318,7 @@ impl ChunkStore {
         self.opts.hasher
     }
 
-    /// The chunk profile of the store (see [`Options::profile`]).
+    /// The chunk profile of the store (see [`LegacyOptions::profile`]).
     pub fn profile(&self) -> ChunkProfile {
         self.opts.profile
     }
@@ -3327,7 +3336,7 @@ impl ChunkStore {
     }
 
     /// True if the store has `id` (false also if the index cannot be read;
-    /// [`ChunkStore::try_contains`] tells that case apart). A point-in-time
+    /// [`LegacyStore::try_contains`] tells that case apart). A point-in-time
     /// answer: the lookup runs outside the store lock.
     pub fn contains(&self, id: &ObjectId) -> bool {
         matches!(self.try_contains(id), Ok(true))
@@ -3335,7 +3344,7 @@ impl ChunkStore {
 
     /// True if the store has `id`; an index read error is an error (an I/O
     /// error stays `Error::Io`), not "not in the store". A point-in-time
-    /// answer, as [`ChunkStore::contains`].
+    /// answer, as [`LegacyStore::contains`].
     pub fn try_contains(&self, id: &ObjectId) -> Result<bool> {
         Ok(self.index.get(id)?.is_some())
     }
@@ -3377,16 +3386,16 @@ impl ChunkStore {
     }
 
     /// One merge step of the index runs by the size-tiered policy (see
-    /// [`Options::index_merge_fan_in`]); false if no window is due. For tests
+    /// [`LegacyOptions::index_merge_fan_in`]); false if no window is due. For tests
     /// and tools: a writable store also merges in the background (see
-    /// [`Options::index_background_merge`]). An error is returned but does
+    /// [`LegacyOptions::index_background_merge`]). An error is returned but does
     /// not fail the store (see `Merger::step`). Refused on a read-only store.
     pub fn merge_index_now(&self) -> Result<bool> {
         self.merge_index(Policy::Tiered)
     }
 
     /// One step of the idle merge (#111; see
-    /// [`Options::index_idle_merge_after`]) now, with no wait for idle;
+    /// [`LegacyOptions::index_idle_merge_after`]) now, with no wait for idle;
     /// false if it has no window. For tests and tools; refused on a
     /// read-only store.
     pub fn merge_index_idle(&self) -> Result<bool> {
@@ -3642,7 +3651,7 @@ impl ChunkStore {
     /// An empty GC mark for this store: a [`LiveFilter`] for as many keys
     /// as the store has objects (the live objects are not more), at
     /// [`LIVE_FILTER_BITS`] bits each. Fill it and give it to
-    /// [`ChunkStore::gc_finish`].
+    /// [`LegacyStore::gc_finish`].
     pub fn live_filter(&self) -> LiveFilter {
         LiveFilter::new(self.stats().objects)
     }
@@ -3692,8 +3701,8 @@ impl ChunkStore {
     }
 }
 
-impl Drop for ChunkStore {
-    /// Stop and join the merge thread (it holds no `ChunkStore`, so this
+impl Drop for LegacyStore {
+    /// Stop and join the merge thread (it holds no `LegacyStore`, so this
     /// runs). A merge in progress stops between two input pages; its
     /// partial output is removed, and an open removes what is left.
     fn drop(&mut self) {
@@ -3703,7 +3712,7 @@ impl Drop for ChunkStore {
     }
 }
 
-/// Outcome of the pack part of an open (see `ChunkStore::load`).
+/// Outcome of the pack part of an open (see `LegacyStore::load`).
 enum Loaded {
     Done(Box<Inner>),
     /// The index cannot be used: start again from an empty index.
@@ -3911,7 +3920,7 @@ impl Inner {
     /// Sync the active pack if it has new bytes, after the background seal
     /// of the pack before it: then every record so far is durable. A failure
     /// is final. It syncs under the store lock: only GC, `gc_begin`, `close`
-    /// and the fallback below call it (`ChunkStore::sync` and the index
+    /// and the fallback below call it (`LegacyStore::sync` and the index
     /// flush sync through a handle with no lock).
     fn sync_active(&mut self) -> Result<()> {
         self.join_seal()?;
@@ -4149,8 +4158,8 @@ mod index_tests {
     #[cfg_attr(miri, ignore = "Miri cannot run file I/O here")]
     fn a_spilled_idx_is_the_same_as_one_from_ram() {
         let dir = tempfile::tempdir().unwrap();
-        let opts = Options { pack_limit: 64 << 10, gc_sort_chunk_ids: 64, index_background_merge: false, ..Options::default() };
-        let s = ChunkStore::open(dir.path(), opts.clone()).unwrap();
+        let opts = LegacyOptions { pack_limit: 64 << 10, gc_sort_chunk_ids: 64, index_background_merge: false, ..LegacyOptions::default() };
+        let s = LegacyStore::open(dir.path(), opts.clone()).unwrap();
         let data = |i: u64| format!("object {i} of the spill test").into_bytes();
         let ids: Vec<ObjectId> = (0..3000).map(|i| s.put(&data(i)).unwrap()).collect();
         s.close().unwrap();
@@ -4170,7 +4179,7 @@ mod index_tests {
         assert_eq!(left, 0, "temp files left in idx-tmp");
         assert!(dir.path().join("idx-tmp").exists(), "the sorter never spilled");
 
-        let s = ChunkStore::open(dir.path(), opts).unwrap();
+        let s = LegacyStore::open(dir.path(), opts).unwrap();
         for (i, id) in ids.iter().enumerate() {
             assert_eq!(s.get(id), Some(data(i as u64)), "object {i}");
         }

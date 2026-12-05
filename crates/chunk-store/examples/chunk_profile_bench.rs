@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use chunk_store::file::{splice, FileReader, FileWriter, SpliceSource};
-use chunk_store::{ChunkProfile, ChunkStore, ObjectId, Options, ID_LEN};
+use chunk_store::{ChunkProfile, LegacyStore, ObjectId, LegacyOptions, ID_LEN};
 
 /// The size of a file read and of a writer feed.
 const PIECE: usize = 1 << 20;
@@ -324,7 +324,7 @@ fn ingest(argv: &[String]) -> Res<()> {
         return usage("ingest: no INPUT");
     }
     let t = Instant::now();
-    let store = ChunkStore::open(&dir, Options { profile, ..Options::default() })?;
+    let store = LegacyStore::open(&dir, LegacyOptions { profile, ..LegacyOptions::default() })?;
     let mut buf = vec![0u8; PIECE];
     let (mut in_bytes, mut in_files) = (0u64, 0u64);
     let mut largest: Option<(u64, ObjectId)> = None;
@@ -380,7 +380,7 @@ fn open(argv: &[String]) -> Res<()> {
         return run_fail("open: the store dir does not exist");
     }
     let t = Instant::now();
-    let store = ChunkStore::open(&dir, Options { profile, read_only: true, ..Options::default() })?;
+    let store = LegacyStore::open(&dir, LegacyOptions { profile, read_only: true, ..LegacyOptions::default() })?;
     let ix = store.index_info();
     let open_ms = t.elapsed().as_secs_f64() * 1e3;
     let (mut apparent, mut alloc, mut files) = (0u64, 0u64, 0u64);
@@ -412,7 +412,7 @@ enum Origin {
 /// from the base or from the new bytes. Holds the new bytes only (a few
 /// KiB) and reads the base through a `FileReader` (no copy of the base).
 struct EditSource<'a> {
-    store: &'a ChunkStore,
+    store: &'a LegacyStore,
     base: FileReader,
     new: Vec<u8>,
     segs: Vec<(Range<u64>, Origin)>,
@@ -498,7 +498,7 @@ fn pct(sorted: &[f64], q: f64) -> String {
     format!("{:.1}", sorted[rank.clamp(1, sorted.len()) - 1])
 }
 
-fn timed_reads(store: &ChunkStore, r: &mut FileReader, offsets: impl Iterator<Item = u64>) -> Res<Vec<f64>> {
+fn timed_reads(store: &LegacyStore, r: &mut FileReader, offsets: impl Iterator<Item = u64>) -> Res<Vec<f64>> {
     let mut us = Vec::new();
     for off in offsets {
         let t = Instant::now();
@@ -526,7 +526,7 @@ fn probe(argv: &[String]) -> Res<()> {
     if k == 0 {
         return usage("--edit-size must be at least 1");
     }
-    let store = ChunkStore::open(&dir, Options { profile, ..Options::default() })?;
+    let store = LegacyStore::open(&dir, LegacyOptions { profile, ..LegacyOptions::default() })?;
     let mut r = FileReader::open(&store, key)?;
     let len = r.len();
     if len < READ as u64 {

@@ -2,7 +2,7 @@
 
 use chunk_store::mem::MemIo;
 use chunk_store::pack_io::{FileIo, Kind, PackIo};
-use chunk_store::{ChunkStore, ObjectId, Options};
+use chunk_store::{LegacyStore, ObjectId, LegacyOptions};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -19,11 +19,11 @@ fn random(n: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-fn opts() -> Options {
-    Options { pack_limit: 256 * 1024, index_background_merge: false, ..Options::default() }
+fn opts() -> LegacyOptions {
+    LegacyOptions { pack_limit: 256 * 1024, index_background_merge: false, ..LegacyOptions::default() }
 }
 
-fn put_many(s: &ChunkStore, n: u64, seed: u64) -> Vec<(ObjectId, Vec<u8>)> {
+fn put_many(s: &LegacyStore, n: u64, seed: u64) -> Vec<(ObjectId, Vec<u8>)> {
     (0..n).map(|i| { let d = random(8000, seed + i); (s.put(&d).unwrap(), d) }).collect()
 }
 
@@ -32,7 +32,7 @@ fn three_of_four(objs: &[(ObjectId, Vec<u8>)]) -> HashSet<ObjectId> {
     objs.iter().enumerate().filter(|(i, _)| i % 4 != 0).map(|(_, (id, _))| *id).collect()
 }
 
-fn check(s: &ChunkStore, objs: &[(ObjectId, Vec<u8>)], live: &HashSet<ObjectId>) {
+fn check(s: &LegacyStore, objs: &[(ObjectId, Vec<u8>)], live: &HashSet<ObjectId>) {
     for (id, d) in objs {
         let got = s.get(id);
         if live.contains(id) {
@@ -44,13 +44,13 @@ fn check(s: &ChunkStore, objs: &[(ObjectId, Vec<u8>)], live: &HashSet<ObjectId>)
 }
 
 /// Files and the mock; the bool says whether the strategy can punch for sure.
-fn on_each_io(f: impl Fn(&dyn Fn() -> ChunkStore, &dyn PackIo, bool)) {
+fn on_each_io(f: impl Fn(&dyn Fn() -> LegacyStore, &dyn PackIo, bool)) {
     let dir = TempDir::new().unwrap();
     let files: Arc<dyn PackIo> = Arc::new(FileIo::new(dir.path().join("packs")));
     // APFS can punch holes; other file systems (Docker overlays) may not.
-    f(&|| ChunkStore::open_with(Arc::clone(&files), opts()).unwrap(), &*files, cfg!(target_os = "macos"));
+    f(&|| LegacyStore::open_with(Arc::clone(&files), opts()).unwrap(), &*files, cfg!(target_os = "macos"));
     let mem: Arc<dyn PackIo> = Arc::new(MemIo::new());
-    f(&|| ChunkStore::open_with(Arc::clone(&mem), opts()).unwrap(), &*mem, true);
+    f(&|| LegacyStore::open_with(Arc::clone(&mem), opts()).unwrap(), &*mem, true);
 }
 
 #[test]
@@ -145,8 +145,8 @@ fn punch_twice_is_safe() {
 
 // ── Faults (mock only) ────────────────────────────────────────────────────────
 
-fn mem_store(mem: &MemIo) -> ChunkStore {
-    ChunkStore::open_with(Arc::new(mem.clone()), opts()).unwrap()
+fn mem_store(mem: &MemIo) -> LegacyStore {
+    LegacyStore::open_with(Arc::new(mem.clone()), opts()).unwrap()
 }
 
 #[test]
@@ -234,7 +234,7 @@ fn on_apfs_the_punch_frees_disk_blocks() {
             .map(|e| e.unwrap().metadata().unwrap().blocks())
             .sum()
     };
-    let s = ChunkStore::open(dir.path(), opts()).unwrap();
+    let s = LegacyStore::open(dir.path(), opts()).unwrap();
     let objs = put_many(&s, 120, 9);
     s.close().unwrap();
     let before = blocks();

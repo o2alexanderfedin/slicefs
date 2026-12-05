@@ -2,7 +2,7 @@
 //! process, a seeded byte stream, and a directory for big stores.
 #![allow(dead_code, reason = "each test file uses a part of these helpers")]
 
-use chunk_store::engine::EngineStore;
+use chunk_store::engine::ChunkStore;
 use chunk_store::{ChunkProfile, ObjectId};
 use tempfile::TempDir;
 
@@ -106,7 +106,7 @@ pub fn random(n: usize, seed: u64) -> Vec<u8> {
 /// One writer: a seeded stream of `total` bytes, cut as a streaming file writer cuts it
 /// (a window of 2 x max, and all its chunks but the last), each chunk put
 /// through the front. Returns the ids with the length of each chunk.
-pub fn write_stream(s: &EngineStore, profile: ChunkProfile, seed: u64, total: usize) -> Vec<(ObjectId, usize)> {
+pub fn write_stream(s: &ChunkStore, profile: ChunkProfile, seed: u64, total: usize) -> Vec<(ObjectId, usize)> {
     let max = profile.max() as usize;
     let mut x = seed_state(seed);
     let mut window: Vec<u8> = Vec::with_capacity(2 * max);

@@ -3,7 +3,7 @@
 
 use chunk_store::mem::MemIo;
 use chunk_store::pack_io::{FileIo, Kind, PackIo};
-use chunk_store::{ChunkStore, ObjectId, Options};
+use chunk_store::{LegacyStore, ObjectId, LegacyOptions};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -20,21 +20,21 @@ fn random(n: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-fn opts() -> Options {
-    Options { pack_limit: 256 * 1024, index_background_merge: false, ..Options::default() }
+fn opts() -> LegacyOptions {
+    LegacyOptions { pack_limit: 256 * 1024, index_background_merge: false, ..LegacyOptions::default() }
 }
 
 /// Run `f` once on files and once on the mock. `f` gets a function that
 /// opens the store again on the same storage.
-fn on_each_io(f: impl Fn(&dyn Fn() -> ChunkStore)) {
+fn on_each_io(f: impl Fn(&dyn Fn() -> LegacyStore)) {
     let dir = TempDir::new().unwrap();
     let files: Arc<dyn PackIo> = Arc::new(FileIo::new(dir.path().join("packs")));
-    f(&|| ChunkStore::open_with(Arc::clone(&files), opts()).unwrap());
+    f(&|| LegacyStore::open_with(Arc::clone(&files), opts()).unwrap());
     let mem: Arc<dyn PackIo> = Arc::new(MemIo::new());
-    f(&|| ChunkStore::open_with(Arc::clone(&mem), opts()).unwrap());
+    f(&|| LegacyStore::open_with(Arc::clone(&mem), opts()).unwrap());
 }
 
-fn put_many(s: &ChunkStore, n: u64, seed: u64) -> Vec<(ObjectId, Vec<u8>)> {
+fn put_many(s: &LegacyStore, n: u64, seed: u64) -> Vec<(ObjectId, Vec<u8>)> {
     (0..n).map(|i| { let d = random(8000, seed + i); (s.put(&d).unwrap(), d) }).collect()
 }
 
@@ -88,8 +88,8 @@ fn gc_keeps_the_live_set_and_frees_the_rest() {
 
 // ── Faults (mock only) ────────────────────────────────────────────────────────
 
-fn mem_store(mem: &MemIo) -> ChunkStore {
-    ChunkStore::open_with(Arc::new(mem.clone()), opts()).unwrap()
+fn mem_store(mem: &MemIo) -> LegacyStore {
+    LegacyStore::open_with(Arc::new(mem.clone()), opts()).unwrap()
 }
 
 #[test]
@@ -206,12 +206,12 @@ fn reads_from_many_packs_keep_few_files_open() {
     // Spike B: with about 2,000 packs and a limit of 256 open files, reads
     // failed with EMFILE, because the store kept one open file per pack.
     let mem = MemIo::new();
-    let small = Options { pack_limit: 16 * 1024, ..Options::default() };
-    let s = ChunkStore::open_with(Arc::new(mem.clone()), small.clone()).unwrap();
+    let small = LegacyOptions { pack_limit: 16 * 1024, ..LegacyOptions::default() };
+    let s = LegacyStore::open_with(Arc::new(mem.clone()), small.clone()).unwrap();
     let objs = put_many(&s, 300, 90); // about 2 objects per pack: 150 packs
     s.close().unwrap();
     drop(s);
-    let s = ChunkStore::open_with(Arc::new(mem.clone()), small).unwrap();
+    let s = LegacyStore::open_with(Arc::new(mem.clone()), small).unwrap();
     for (id, d) in &objs {
         assert_eq!(&s.get(id).unwrap(), d);
     }

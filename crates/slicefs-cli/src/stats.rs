@@ -92,7 +92,7 @@ pub struct StoreStats {
     pub logical_bytes: u64,
     /// Sum of sizes of distinct file contents in the live tree.
     pub unique_content_bytes: u64,
-    /// Apparent size of the stored objects (packs/).
+    /// Apparent size of the stored objects (pack/).
     pub physical_bytes: u64,
     /// Allocated size of the stored objects on the host filesystem (st_blocks).
     pub physical_disk_bytes: u64,
@@ -251,8 +251,8 @@ pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::
     let (root_opt, _) = load_store_from_segments(&segs_dir)
         .map_err(|e| format!("failed to load segments: {}", e))?;
 
-    // Physical bytes: the packs (metadata nodes and file content).
-    let (physical_bytes, physical_disk_bytes) = dir_size(&store_path.join("packs"));
+    // Physical bytes: the pack files (metadata nodes and file content).
+    let (physical_bytes, physical_disk_bytes) = dir_size(&store_path.join("pack"));
 
     // Host disk bytes: allocated size of the entire store directory.
     let host_disk_bytes = dir_size(store_path).1;
@@ -299,8 +299,8 @@ fn human_stats(stats: &StoreStats) -> String {
     let _ = writeln!(o, "========================");
     let _ = writeln!(o, "Logical bytes    : {}", format_bytes(stats.logical_bytes));
     let _ = writeln!(o, "Unique content   : {} (each distinct file content once)", format_bytes(stats.unique_content_bytes));
-    let _ = writeln!(o, "CAS bytes        : {} (packs/, apparent size)", format_bytes(stats.physical_bytes));
-    let _ = writeln!(o, "CAS on disk      : {} (packs/, allocated blocks)", format_bytes(stats.physical_disk_bytes));
+    let _ = writeln!(o, "CAS bytes        : {} (pack/, apparent size)", format_bytes(stats.physical_bytes));
+    let _ = writeln!(o, "CAS on disk      : {} (pack/, allocated blocks)", format_bytes(stats.physical_disk_bytes));
     let _ = writeln!(o, "Host disk used   : {} (whole store, allocated blocks)", format_bytes(stats.host_disk_bytes));
     let _ = writeln!(o, "File dedup ratio : {:.2}x (logical / unique content; whole-file duplicates)", stats.file_dedup_ratio);
     let _ = writeln!(o, "Overall ratio    : {:.2}x (logical / CAS bytes; block dedup and format cost included)", stats.overall_ratio);

@@ -10,7 +10,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use chunk_store::pack_io::FileIo;
-use chunk_store::{ChunkStore, ObjectId, Options};
+use chunk_store::{LegacyStore, ObjectId, LegacyOptions};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -67,7 +67,7 @@ static ALLOC: Counting = Counting;
 /// objects, one in two live. Returns (peak bytes, merge passes).
 fn full_gc_peak(n: u64) -> (usize, u32) {
     let dir = TempDir::new().unwrap();
-    let opts = Options {
+    let opts = LegacyOptions {
         pack_limit: 32 << 10,
         zstd_level: 0,
         index_memtable_limit: 2048,
@@ -79,12 +79,12 @@ fn full_gc_peak(n: u64) -> (usize, u32) {
         gc_sort_chunk_ids: 2048,
         gc_merge_fan_in: 8,
         gc_tmp_dir: Some(dir.path().join("gc-tmp")),
-        ..Options::default()
+        ..LegacyOptions::default()
     };
     // Real files (not the in-RAM mock, which would count the pack bytes),
     // without the syncs, which this test does not measure.
     let io = Arc::new(FileIo::unsynced(dir.path().join("packs")));
-    let s = ChunkStore::open_with(io, opts).unwrap();
+    let s = LegacyStore::open_with(io, opts).unwrap();
     let mut live: Vec<ObjectId> = Vec::new();
     for i in 0..n {
         let id = s.put(format!("object {i} {}", "x".repeat((i % 97) as usize)).as_bytes()).unwrap();

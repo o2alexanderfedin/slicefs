@@ -1,30 +1,30 @@
 //! The races of a lookup outside the store lock (17-05): `put` and `read`
 //! look up an ID, then take the store lock. A whole GC can run in between.
-//! The test hook `ChunkStore::after_lookup` runs that GC at exactly that
+//! The test hook `LegacyStore::after_lookup` runs that GC at exactly that
 //! point, so the tests need no threads and no timing. Each hook sets a flag
 //! that the test checks: a test whose hook never ran fails.
 
 use crate::mem::MemIo;
 use crate::pack_io::{Kind, PackIo};
-use crate::{ChunkStore, Options};
+use crate::{LegacyStore, LegacyOptions};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Every put goes to a run at once (memtable limit 1).
-fn store(mem: &MemIo) -> ChunkStore {
-    let o = Options { index_memtable_limit: 1, index_background_merge: false, ..Options::default() };
-    ChunkStore::open_with(Arc::new(mem.clone()), o).unwrap()
+fn store(mem: &MemIo) -> LegacyStore {
+    let o = LegacyOptions { index_memtable_limit: 1, index_background_merge: false, ..LegacyOptions::default() };
+    LegacyStore::open_with(Arc::new(mem.clone()), o).unwrap()
 }
 
 fn data(i: u8) -> Vec<u8> {
     (0..1000u32).map(|j| (j as u8).wrapping_mul(31).wrapping_add(i)).collect()
 }
 
-fn set_hook(s: &ChunkStore, ran: &Arc<AtomicBool>, f: impl FnOnce(&ChunkStore) + Send + 'static) {
+fn set_hook(s: &LegacyStore, ran: &Arc<AtomicBool>, f: impl FnOnce(&LegacyStore) + Send + 'static) {
     let ran = Arc::clone(ran);
     let mut f = Some(f);
-    *s.after_lookup.lock() = Some(Box::new(move |s: &ChunkStore| {
+    *s.after_lookup.lock() = Some(Box::new(move |s: &LegacyStore| {
         (f.take().unwrap())(s);
         ran.store(true, Ordering::SeqCst);
     }));
@@ -107,10 +107,10 @@ fn a_put_hit_without_a_gc_writes_nothing() {
     assert_eq!(s.stats().objects, 1);
 }
 
-fn set_merge_hook(s: &ChunkStore, ran: &Arc<AtomicBool>, f: impl FnOnce(&ChunkStore) + Send + 'static) {
+fn set_merge_hook(s: &LegacyStore, ran: &Arc<AtomicBool>, f: impl FnOnce(&LegacyStore) + Send + 'static) {
     let ran = Arc::clone(ran);
     let mut f = Some(f);
-    *s.after_merge_write.lock() = Some(Box::new(move |s: &ChunkStore| {
+    *s.after_merge_write.lock() = Some(Box::new(move |s: &LegacyStore| {
         (f.take().unwrap())(s);
         ran.store(true, Ordering::SeqCst);
     }));
@@ -176,7 +176,7 @@ fn a_gc_during_a_merge_stays_newer_than_the_merged_run() {
     // The GC tombstone run, the run of its copies (the memtable limit is 1,
     // so the copies flush during the GC, 17-07), and the merged run.
     assert_eq!(s.index_info().runs, 3);
-    let check = |s: &ChunkStore, what: &str| {
+    let check = |s: &LegacyStore, what: &str| {
         assert!(!s.contains(&x), "{what}");
         assert!(s.get(&x).is_none(), "{what}");
         for (id, d) in &objs[1..] {
@@ -203,8 +203,8 @@ fn a_gc_during_a_merge_stays_newer_than_the_merged_run() {
 
 type Obj = (crate::ObjectId, Vec<u8>);
 
-fn gc_opts() -> Options {
-    Options { pack_limit: 64 << 10, index_memtable_limit: 30, index_background_merge: false, ..Options::default() }
+fn gc_opts() -> LegacyOptions {
+    LegacyOptions { pack_limit: 64 << 10, index_memtable_limit: 30, index_background_merge: false, ..LegacyOptions::default() }
 }
 
 /// 1,000 bytes that differ for each `i`.
@@ -222,8 +222,8 @@ fn blob(i: u64) -> Vec<u8> {
 
 /// 300 synced objects in 64 KiB packs, ten flushes of 30 (so the memtable
 /// is empty when the GC starts and every entry is in a run).
-fn gc_store(mem: &MemIo) -> (ChunkStore, Vec<Obj>) {
-    let s = ChunkStore::open_with(Arc::new(mem.clone()), gc_opts()).unwrap();
+fn gc_store(mem: &MemIo) -> (LegacyStore, Vec<Obj>) {
+    let s = LegacyStore::open_with(Arc::new(mem.clone()), gc_opts()).unwrap();
     let objs: Vec<Obj> = (0..300).map(|i| (s.put(&blob(i)).unwrap(), blob(i))).collect();
     s.sync().unwrap();
     let info = s.index_info();
@@ -265,7 +265,7 @@ impl Files {
     /// no tombstone is durable), every object is there, a put of a victim
     /// is a dedup hit, the store takes new objects, and a reopen finds
     /// every object with an exact count.
-    fn unchanged(&self, mem: &MemIo, s: ChunkStore, objs: &[Obj], what: &str) {
+    fn unchanged(&self, mem: &MemIo, s: LegacyStore, objs: &[Obj], what: &str) {
         assert_eq!(pack_lens(mem), self.packs, "{what}: no pack is deleted, punched or cut");
         assert_eq!(mem.read(0, Kind::Manifest).unwrap(), self.manifest, "{what}: no tombstone is durable");
         assert_eq!(run_list(mem), self.runs, "{what}: no pending run is left");
@@ -281,7 +281,7 @@ impl Files {
         assert_eq!(s.get(&nid), Some(new.clone()), "{what}");
         s.sync().unwrap();
         drop(s);
-        let s = ChunkStore::open_with(Arc::new(mem.clone()), gc_opts()).unwrap();
+        let s = LegacyStore::open_with(Arc::new(mem.clone()), gc_opts()).unwrap();
         for (i, (id, d)) in objs.iter().enumerate() {
             assert_eq!(s.get(id).as_ref(), Some(d), "{what}: object {i} after a reopen");
         }
@@ -292,10 +292,10 @@ impl Files {
 
 /// Run `f` at pass `pass` of the next `gc_finish` (once); `ran` is set
 /// after it.
-fn at_pass(s: &ChunkStore, pass: u32, ran: &Arc<AtomicBool>, f: impl FnOnce(&ChunkStore) + Send + 'static) {
+fn at_pass(s: &LegacyStore, pass: u32, ran: &Arc<AtomicBool>, f: impl FnOnce(&LegacyStore) + Send + 'static) {
     let ran = Arc::clone(ran);
     let mut f = Some(f);
-    *s.gc_pass_hook.lock() = Some(Box::new(move |s: &ChunkStore, p: u32| {
+    *s.gc_pass_hook.lock() = Some(Box::new(move |s: &LegacyStore, p: u32| {
         if p == pass {
             if let Some(f) = f.take() {
                 f(s);
@@ -415,7 +415,7 @@ fn the_store_lock_is_free_during_the_gc_passes() {
     let (ran1, ran2) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let (r1, r2) = (Arc::clone(&ran1), Arc::clone(&ran2));
     let dx2 = dx.clone();
-    *s.gc_pass_hook.lock() = Some(Box::new(move |s: &ChunkStore, pass: u32| {
+    *s.gc_pass_hook.lock() = Some(Box::new(move |s: &LegacyStore, pass: u32| {
         assert!(s.inner.try_lock().is_some(), "pass {pass}: the store lock is free");
         assert_eq!(s.put(&blob(20_000 + pass as u64)).unwrap(), s.hasher().id(&blob(20_000 + pass as u64)));
         if pass == 2 {
@@ -454,7 +454,7 @@ fn a_listed_but_missing_run_requests_a_rebuild() {
     drop(s);
     let runs = run_list(&mem);
     mem.remove(runs[3], Kind::Run).unwrap();
-    let s = ChunkStore::open_with(Arc::new(mem.clone()), gc_opts()).expect("the open rebuilds, it does not fail");
+    let s = LegacyStore::open_with(Arc::new(mem.clone()), gc_opts()).expect("the open rebuilds, it does not fail");
     assert!(run_list(&mem).iter().all(|r| !runs.contains(r)), "the index was rebuilt");
     for (i, (id, d)) in objs.iter().enumerate() {
         assert_eq!(s.get(id).as_ref(), Some(d), "object {i}");
@@ -468,13 +468,13 @@ fn a_listed_but_missing_run_requests_a_rebuild() {
 // `GC_GROUP_PACKS`, so that only the pending runs of one group are open at
 // a time. These stores have more packs than three groups.
 
-fn many_opts() -> Options {
-    Options { pack_limit: 4096, index_memtable_limit: 64, index_background_merge: false, ..Options::default() }
+fn many_opts() -> LegacyOptions {
+    LegacyOptions { pack_limit: 4096, index_memtable_limit: 64, index_background_merge: false, ..LegacyOptions::default() }
 }
 
 /// Objects of 1,000 bytes in 4 KiB packs (four in each pack), synced.
-fn many_packs_store(mem: &MemIo) -> (ChunkStore, Vec<Obj>) {
-    let s = ChunkStore::open_with(Arc::new(mem.clone()), many_opts()).unwrap();
+fn many_packs_store(mem: &MemIo) -> (LegacyStore, Vec<Obj>) {
+    let s = LegacyStore::open_with(Arc::new(mem.clone()), many_opts()).unwrap();
     let n = (crate::GC_GROUP_PACKS * 4 * 3 + 40) as u64;
     let objs: Vec<Obj> = (0..n).map(|i| (s.put(&blob(i)).unwrap(), blob(i))).collect();
     s.sync().unwrap();
@@ -513,7 +513,7 @@ fn an_object_put_in_an_early_group_keeps_its_pack_in_a_later_group() {
     assert_eq!(st.removed_objects, removed, "{st:?}");
     assert_eq!(s.stats().objects, objs.len() as u64 - removed);
     drop(s);
-    let s = ChunkStore::open_with(Arc::new(mem.clone()), many_opts()).unwrap();
+    let s = LegacyStore::open_with(Arc::new(mem.clone()), many_opts()).unwrap();
     for (i, (id, d)) in objs.iter().enumerate() {
         assert_eq!(s.get(id).as_ref() == Some(d), kept(i), "object {i} after a reopen");
     }
@@ -536,7 +536,7 @@ fn an_object_put_in_a_later_group_keeps_its_pack() {
     let x_pack = packs[xi];
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let c = Arc::clone(&calls);
-    *s.gc_pass_hook.lock() = Some(Box::new(move |s: &ChunkStore, pass: u32| {
+    *s.gc_pass_hook.lock() = Some(Box::new(move |s: &LegacyStore, pass: u32| {
         if pass == 2 && c.fetch_add(1, Ordering::SeqCst) == 1 {
             assert_eq!(s.put(&dx).unwrap(), x);
         }
@@ -552,7 +552,7 @@ fn an_object_put_in_a_later_group_keeps_its_pack() {
     let removed = (0..objs.len()).filter(|&i| !kept(i)).count() as u64;
     assert_eq!(st.removed_objects, removed, "{st:?}");
     drop(s);
-    let s = ChunkStore::open_with(Arc::new(mem.clone()), many_opts()).unwrap();
+    let s = LegacyStore::open_with(Arc::new(mem.clone()), many_opts()).unwrap();
     assert_eq!(s.get(&objs[xi].0).as_ref(), Some(&objs[xi].1), "after a reopen");
     assert_eq!(s.stats().objects, objs.len() as u64 - removed, "after a reopen");
 }
@@ -569,7 +569,7 @@ fn a_read_error_in_a_later_group_leaves_the_earlier_groups_done() {
     let live = one_in_four(&objs);
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (c, m) = (Arc::clone(&calls), mem.clone());
-    *s.gc_pass_hook.lock() = Some(Box::new(move |_: &ChunkStore, pass: u32| {
+    *s.gc_pass_hook.lock() = Some(Box::new(move |_: &LegacyStore, pass: u32| {
         if pass == 2 && c.fetch_add(1, Ordering::SeqCst) == 1 {
             m.fail_reads_after(1);
         }
@@ -581,7 +581,7 @@ fn a_read_error_in_a_later_group_leaves_the_earlier_groups_done() {
     assert_eq!(calls.load(Ordering::SeqCst), 2, "the GC stopped in the pass of the second group");
     assert!(matches!(r, Err(crate::Error::Io(_))), "{r:?}");
     assert!(s.inner.lock().touched.is_none(), "the touched set ends with the GC");
-    let check = |s: &ChunkStore, what: &str| {
+    let check = |s: &LegacyStore, what: &str| {
         let mut gone = 0;
         for (i, (id, d)) in objs.iter().enumerate() {
             match s.get(id) {
@@ -602,7 +602,7 @@ fn a_read_error_in_a_later_group_leaves_the_earlier_groups_done() {
     let nid = s.put(&new).expect("the store is not failed");
     s.sync().unwrap();
     drop(s);
-    let s = ChunkStore::open_with(Arc::new(mem.clone()), many_opts()).unwrap();
+    let s = LegacyStore::open_with(Arc::new(mem.clone()), many_opts()).unwrap();
     assert_eq!(s.get(&nid), Some(new));
     assert_eq!(s.stats().objects, (objs.len() - gone + 1) as u64, "after a reopen");
     for (i, (id, d)) in objs.iter().enumerate() {

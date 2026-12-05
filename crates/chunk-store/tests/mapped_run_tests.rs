@@ -10,7 +10,7 @@
 use chunk_store::hash::{Blake3_256, ObjectHasher};
 use chunk_store::pack_io::{FileIo, Kind, PackFile, PackIo, PackRead, RunMap};
 use chunk_store::retry::RetryingIo;
-use chunk_store::{ChunkStore, ObjectId, Options};
+use chunk_store::{LegacyStore, ObjectId, LegacyOptions};
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io;
@@ -187,15 +187,15 @@ fn lookups_on_files_stay_right_while_merges_and_gc_replace_the_runs() {
     let removed = Arc::new(AtomicU64::new(0));
     let io = Arc::new(Guard { inner: files(dir.path()), seen: Arc::clone(&seen), removed_runs: Arc::clone(&removed) });
     // About 12 flushes in all: each one syncs (F_FULLFSYNC on macOS).
-    let o = Options {
+    let o = LegacyOptions {
         pack_limit: 128 << 10,
         index_memtable_limit: 300,
         index_merge_fan_in: 2,
         // The test asserts the run shape: no idle merge.
         index_idle_merge_after: None,
-        ..Options::default()
+        ..LegacyOptions::default()
     };
-    let s = ChunkStore::open_with(io, o.clone()).unwrap();
+    let s = LegacyStore::open_with(io, o.clone()).unwrap();
 
     let put = |from: u64, n: u64| -> Vec<(ObjectId, Vec<u8>)> {
         (from..from + n)
@@ -312,7 +312,7 @@ fn lookups_on_files_stay_right_while_merges_and_gc_replace_the_runs() {
     // And after a reopen.
     s.close().unwrap();
     drop(s);
-    let s = ChunkStore::open_with(files(dir.path()), o).unwrap();
+    let s = LegacyStore::open_with(files(dir.path()), o).unwrap();
     for (id, d) in stable.iter().chain(&live) {
         assert_eq!(s.get(id).as_deref(), Some(d.as_slice()));
     }
@@ -323,9 +323,9 @@ fn lookups_on_files_stay_right_while_merges_and_gc_replace_the_runs() {
 /// program could), then reopen. The MANIFEST still gives the old length.
 fn cut_run_and_reopen(cut: impl Fn(u64) -> u64, what: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let o = Options { pack_limit: 128 << 10, index_memtable_limit: 300, index_background_merge: false, ..Options::default() };
+    let o = LegacyOptions { pack_limit: 128 << 10, index_memtable_limit: 300, index_background_merge: false, ..LegacyOptions::default() };
     let objs: Vec<(ObjectId, Vec<u8>)> = {
-        let s = ChunkStore::open(dir.path(), o.clone()).unwrap();
+        let s = LegacyStore::open(dir.path(), o.clone()).unwrap();
         let objs = (0..700u64)
             .map(|i| {
                 let d = random(600, i);
@@ -344,7 +344,7 @@ fn cut_run_and_reopen(cut: impl Fn(u64) -> u64, what: &str) {
     assert!(new_len < len, "{what}");
     OpenOptions::new().write(true).open(&path).unwrap().set_len(new_len).unwrap();
 
-    let check = |s: &ChunkStore, how: &str| {
+    let check = |s: &LegacyStore, how: &str| {
         assert_eq!(s.stats().objects, objs.len() as u64, "{what}, {how}");
         for (id, d) in &objs {
             assert_eq!(s.get(id).as_deref(), Some(d.as_slice()), "{what}, {how}");
@@ -354,22 +354,22 @@ fn cut_run_and_reopen(cut: impl Fn(u64) -> u64, what: &str) {
     // A read-only open (a tool next to a mount) reads every pack and
     // changes nothing on disk.
     {
-        let ro = Options { read_only: true, ..o.clone() };
-        let s = ChunkStore::open(dir.path(), ro).unwrap();
+        let ro = LegacyOptions { read_only: true, ..o.clone() };
+        let s = LegacyStore::open(dir.path(), ro).unwrap();
         check(&s, "read-only open");
         assert_eq!(sorted(files(dir.path()).list_runs().unwrap()), runs, "{what}: a read-only open removes nothing");
         assert_eq!(std::fs::metadata(&path).unwrap().len(), new_len);
     }
     // A writable open builds the index again.
     {
-        let s = ChunkStore::open(dir.path(), o.clone()).unwrap();
+        let s = LegacyStore::open(dir.path(), o.clone()).unwrap();
         check(&s, "writable open");
         s.close().unwrap();
     }
     let rebuilt = sorted(files(dir.path()).list_runs().unwrap());
     assert!(rebuilt.iter().all(|n| !runs.contains(n)), "{what}: the old runs are replaced: {runs:?} -> {rebuilt:?}");
     // The new index is clean: a second open uses it as is.
-    let s = ChunkStore::open(dir.path(), o).unwrap();
+    let s = LegacyStore::open(dir.path(), o).unwrap();
     check(&s, "second writable open");
     s.close().unwrap();
     assert_eq!(sorted(files(dir.path()).list_runs().unwrap()), rebuilt, "{what}: no second rebuild");

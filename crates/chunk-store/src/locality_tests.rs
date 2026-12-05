@@ -5,7 +5,7 @@
 use crate::locality::FILL_STREAK;
 use crate::mem::MemIo;
 use crate::pack_io::{Kind, PackIo};
-use crate::{ChunkStore, ObjectId, Options};
+use crate::{LegacyStore, ObjectId, LegacyOptions};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -19,19 +19,19 @@ const REC: usize = 300;
 const XI: u64 = 10;
 const X_LEN: usize = 5000;
 
-fn opts(cache: bool) -> Options {
-    Options {
+fn opts(cache: bool) -> LegacyOptions {
+    LegacyOptions {
         pack_limit: PER_PACK * (REC as u64 + 60),
         zstd_level: 0,
         index_memtable_limit: 1,
         index_background_merge: false,
         locality_cache: cache,
-        ..Options::default()
+        ..LegacyOptions::default()
     }
 }
 
-fn store(mem: &MemIo, cache: bool) -> ChunkStore {
-    ChunkStore::open_with(Arc::new(mem.clone()), opts(cache)).unwrap()
+fn store(mem: &MemIo, cache: bool) -> LegacyStore {
+    LegacyStore::open_with(Arc::new(mem.clone()), opts(cache)).unwrap()
 }
 
 /// Incompressible bytes, different for each `i`.
@@ -47,7 +47,7 @@ fn data(i: u64) -> Vec<u8> {
     out
 }
 
-fn fill(s: &ChunkStore, n: u64) -> Vec<ObjectId> {
+fn fill(s: &LegacyStore, n: u64) -> Vec<ObjectId> {
     let ids = (0..n).map(|i| s.put(&data(i)).unwrap()).collect();
     // Seal the last pack (a GC begin seals; nothing is removed).
     s.gc_begin().unwrap();
@@ -56,7 +56,7 @@ fn fill(s: &ChunkStore, n: u64) -> Vec<ObjectId> {
 }
 
 /// Every cached entry is the current entry of the index.
-fn cache_matches_index(s: &ChunkStore) -> usize {
+fn cache_matches_index(s: &LegacyStore) -> usize {
     let e = s.locality.entries();
     for (id, l) in &e {
         assert_eq!(s.index.get(id).unwrap(), Some(*l), "a cached place differs from the index");
@@ -120,7 +120,7 @@ fn hits_in_random_order_never_fill() {
 
 /// GC removes X from a mostly live pack with small records: no whole block
 /// to punch, so the `.idx` of the pack still lists X.
-fn gc_remove(s: &ChunkStore, ids: &[ObjectId], x: ObjectId) {
+fn gc_remove(s: &LegacyStore, ids: &[ObjectId], x: ObjectId) {
     let live: HashSet<ObjectId> = ids.iter().copied().filter(|&i| i != x).collect();
     let b = s.gc_begin().unwrap();
     let st = s.gc_finish(&live, b).unwrap();
@@ -128,7 +128,7 @@ fn gc_remove(s: &ChunkStore, ids: &[ObjectId], x: ObjectId) {
     assert!(!s.contains(&x));
 }
 
-fn x_is_written_again(s: &ChunkStore, x: ObjectId, dx: &[u8], objects: u64) {
+fn x_is_written_again(s: &LegacyStore, x: ObjectId, dx: &[u8], objects: u64) {
     assert_eq!(s.put(dx).unwrap(), x);
     assert_eq!(s.get(&x), Some(dx.to_vec()), "X is readable");
     assert_eq!(s.stats().objects, objects, "X counts again");
@@ -208,7 +208,7 @@ fn a_cache_hit_that_gc_removed_before_the_lock_writes_again() {
     {
         let ran = Arc::clone(&ran);
         let ids = ids.clone();
-        *s.after_lookup.lock() = Some(Box::new(move |s: &ChunkStore| {
+        *s.after_lookup.lock() = Some(Box::new(move |s: &LegacyStore| {
             gc_remove(s, &ids, x);
             ran.store(true, Ordering::SeqCst);
         }));
@@ -260,7 +260,7 @@ fn packs_of_an_earlier_process_are_cached_from_their_exact_idx() {
 
 /// Every `.idx` that is marked exact, of a pack at or above the trust
 /// floor, lists only current index entries (the rule of `locality.rs`).
-fn exact_idx_files_match_the_index(mem: &MemIo, s: &ChunkStore) -> usize {
+fn exact_idx_files_match_the_index(mem: &MemIo, s: &LegacyStore) -> usize {
     let floor = crate::read_trust_floor(mem).unwrap_or(u64::MAX);
     let mut exact = 0;
     for num in mem.list().unwrap() {
@@ -279,7 +279,7 @@ fn exact_idx_files_match_the_index(mem: &MemIo, s: &ChunkStore) -> usize {
 /// Put every object of `0..n` again with the cache on, in pack order, then
 /// check that each one is readable: a cache hit on an object that a GC
 /// removed would skip its write and lose it.
-fn rewrite_and_read_all(s: &ChunkStore, n: u64) {
+fn rewrite_and_read_all(s: &LegacyStore, n: u64) {
     for i in 0..n {
         s.put(&data(i)).unwrap();
     }
@@ -294,7 +294,7 @@ const SWEEP_PACKS: u64 = 6;
 /// A store for the GC crash tests, and the IDs that the GC keeps: it
 /// punches X out of the first pack, deletes the second pack (all dead) and
 /// compacts the third (mostly dead, so its live objects are copied).
-fn sweep_store(mem: &MemIo) -> (ChunkStore, HashSet<ObjectId>) {
+fn sweep_store(mem: &MemIo) -> (LegacyStore, HashSet<ObjectId>) {
     let s = store(mem, true);
     let n = SWEEP_PACKS * PER_PACK;
     let ids = fill(&s, n);

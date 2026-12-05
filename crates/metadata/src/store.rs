@@ -18,7 +18,9 @@
 //!   shard, then a tree root lock. `begin_commit` holds `apply_lock` only
 //!   briefly: never across the write-log cut or a return to the file system.
 //!   A flush is never called with a shard lock held; it holds `apply_lock`
-//!   (`try_lock`) across its node reads and puts.
+//!   (`try_lock`) across its node reads and puts. `apply_lock` has `Rank::Apply`,
+//!   below `Rank::Store`, so the engine front (`assert_none_at_least(Rank::Store)`)
+//!   can run under it; no front call runs under a `Rank::Store` lock.
 //!   A refcount change (read-modify-write) holds one `refcounts` overlay
 //!   shard only for its check and edit (`MapTree::modify`); its tree read
 //!   runs with no lock held.
@@ -314,7 +316,8 @@ pub struct DictMetadataStore {
     /// One tree apply at a time: a hot-path flush holds it (`try_lock`)
     /// across its node reads and puts; `begin_commit` takes it briefly to
     /// wait out a flush and set `prepared`; `finish_commit` takes it to
-    /// install the new roots. Rank::Store, untimed.
+    /// install the new roots. `Rank::Apply`, below `Rank::Store`: the engine
+    /// front runs under it (INT-06). Untimed.
     apply_lock: sync::Mutex<()>,
     /// A commit is between its cut and the install of its roots: flushes
     /// skip, so no edit after the cut reaches the committed roots. Read and
@@ -564,7 +567,7 @@ impl DictMetadataStore {
             committed_changes: AtomicU64::new(0),
             manifest: MapTree::new("manifest_data", Site::ManifestData, empty),
             trees,
-            apply_lock: lk(()),
+            apply_lock: sync::Mutex::new(Rank::Apply, ()),
             prepared: AtomicBool::new(false),
             xattrs: MapTree::new("xattr_data", Site::XattrData, empty),
             pre_root_sync: lk(None),
@@ -2755,7 +2758,7 @@ impl DictMetadataStore {
             // The working root; no manifest is read here.
             manifest: MapTree::new("manifest_data", Site::ManifestData, crate::store_io::to_id(&manifest_data_digest)),
             trees,
-            apply_lock: lk(()),
+            apply_lock: sync::Mutex::new(Rank::Apply, ()),
             prepared: AtomicBool::new(false),
             // The working root; no xattr is read here.
             xattrs: MapTree::new("xattr_data", Site::XattrData, crate::store_io::to_id(&xattr_data_digest)),
