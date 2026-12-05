@@ -4,7 +4,6 @@
 use std::sync::{Arc, Mutex};
 
 use metadata::commit::read_commit;
-use metadata::registry::{RefEntry, RefId, RefKind, Registry};
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::{NodeReader, StoreIo};
 use metadata::wal::WalConfig;
@@ -16,7 +15,7 @@ const CLOCK: u64 = 1_700_000_000;
 
 #[path = "support/branch.rs"]
 mod branch;
-use branch::{commit_for, reload, store_on, view};
+use branch::{reload, store_on, view};
 
 fn store(dir: &TempDir, config: WalConfig) -> DictMetadataStore {
     let meta = store_on(dir.path(), config);
@@ -56,7 +55,7 @@ fn a_commit_carries_the_node_id_of_attach_refs() {
     let dir = TempDir::new().unwrap();
     let meta = store(&dir, WalConfig::PerOp);
     let node = [0xA5; 16];
-    meta.attach_refs(RefsInit { node_id: node, owner: RefId::NIL, head: None, registry: Registry::new() });
+    meta.attach_refs(RefsInit { node_id: node, head: None, note: Vec::new() });
     change(&meta, "a");
     meta.commit().unwrap();
     let first = meta.head_commit().unwrap();
@@ -211,138 +210,52 @@ fn a_change_after_an_unchanged_commit_links_to_it() {
     assert_eq!(c.parents, vec![first]);
 }
 
-/// A registry with one tag at `target` (a commit of the store).
-fn one_tag(target: ObjectKey) -> Registry {
-    let mut r = Registry::new();
-    r.apply_put(RefEntry {
-        id: RefId::new_v7(CLOCK * 1000, [7; 10]),
-        kind: RefKind::Tag,
-        target,
-        created_at: CLOCK,
-        parent: None,
-        props: [("name".to_owned(), "v1".to_owned())].into(),
-    });
-    r
-}
-
 #[test]
-fn the_registry_survives_a_commit_and_a_reload() {
+fn the_note_survives_a_commit_and_a_reload() {
     let dir = TempDir::new().unwrap();
-    let registry;
+    let note = b"the properties of the branch".to_vec();
     {
         let meta = store(&dir, WalConfig::PerOp);
-        registry = one_tag(commit_for(&meta, 1));
-        meta.attach_refs(RefsInit { node_id: [0; 16], owner: RefId::NIL, head: None, registry: registry.clone() });
+        meta.attach_refs(RefsInit { node_id: [0; 16], head: None, note: note.clone() });
         change(&meta, "a");
         meta.commit().unwrap();
-        assert_eq!(view(&meta).registry, registry);
-        // A second commit rotates the log again: the registry is in the new seed.
+        assert_eq!(head_of(&meta).note, note);
+        // A second commit keeps it.
         change(&meta, "b");
         meta.commit().unwrap();
-        assert_eq!(view(&meta).registry, registry);
+        assert_eq!(head_of(&meta).note, note);
         meta.shutdown_wal().unwrap();
     }
-    // A reload attaches what the head record has; the next commit keeps it.
+    // A reload attaches the note of the head; the next commit keeps it.
     let meta = reload(dir.path());
-    // The reloaded store has no test clock yet: a commit at the real time
-    // would raise the high-water time above the registry built at CLOCK.
-    meta.test_set_clock(CLOCK);
     change(&meta, "c");
     meta.commit().unwrap();
+    assert_eq!(head_of(&meta).note, note);
     meta.shutdown_wal().unwrap();
-    assert_eq!(view(&meta).registry, registry);
 }
 
-/// A head record whose checkpoint does not decode cannot be written: the put
-/// reads the refs of the record (`SliceRefs`), and a refusal there writes
-/// nothing. The head of the branch stays the last good commit.
+/// The engine commit of a branch has the commit object as its root: the
+/// head record of earlier plans (kind 11) is retired, and an object of that
+/// kind is refused when it is put.
 #[test]
-fn a_bad_checkpoint_is_refused_at_the_put() {
-    use metadata::head::HeadRecord;
+fn a_head_record_is_refused_at_the_put() {
     let dir = TempDir::new().unwrap();
     let meta = store(&dir, WalConfig::PerOp);
     change(&meta, "a");
     meta.commit().unwrap();
+    assert_eq!(head_of(&meta).kind, metadata::kinds::K_COMMIT);
     let head = view(&meta).head.unwrap();
+    assert_eq!(head_of(&meta).root.0, head.commit.0, "the root is the head commit");
     let cs = Arc::clone(meta.io().lock().unwrap().store());
-    let record = HeadRecord { owner: RefId::NIL, commit: Some(head.commit), root: head.root, checkpoint: vec![9] };
-    let err = cs.put_kind(metadata::kinds::K_HEAD, &record.encode()).unwrap_err().to_string();
-    assert!(err.contains("registry"), "says what failed: {err}");
+    let err = cs.put_kind(metadata::kinds::K_HEAD, &[1; 64]).unwrap_err().to_string();
+    assert!(err.contains("retired"), "says what failed: {err}");
     assert_eq!(view(&meta).head.unwrap().commit, head.commit, "the head is the last good commit");
 }
 
-/// CONTEXT [Research OQ3]: every commit puts its time into the high-water
-/// time of the checkpoint, and the high-water time never goes down.
-#[test]
-fn commits_raise_the_high_water_time_and_never_lower_it() {
-    let dir = TempDir::new().unwrap();
-    // A ref created 100 s before the clock of the commit.
-    let mut registry = Registry::new();
-    let meta0 = store(&dir, WalConfig::PerOp);
-    registry.apply_put(RefEntry {
-        id: RefId::new_v7((CLOCK - 100) * 1000, [3; 10]),
-        kind: RefKind::Tag,
-        target: commit_for(&meta0, 77),
-        created_at: CLOCK - 100,
-        parent: None,
-        props: [("name".to_owned(), "old".to_owned())].into(),
-    });
-    assert_eq!(registry.high_water(), CLOCK - 100);
-    {
-        let meta = meta0;
-        meta.attach_refs(RefsInit { node_id: [0; 16], owner: RefId::NIL, head: None, registry });
-        assert_eq!(meta.high_water(), CLOCK - 100);
-        assert_eq!(meta.owner(), RefId::NIL);
-        change(&meta, "a");
-        meta.commit().unwrap();
-        assert_eq!(view(&meta).registry.high_water(), CLOCK);
-        assert_eq!(meta.high_water(), CLOCK, "memory and disk agree");
-        assert_eq!(meta.high_water(), meta.registry().high_water());
-        // A later commit with a clock that went back keeps the high water.
-        meta.test_set_clock(CLOCK - 50);
-        change(&meta, "b");
-        meta.commit().unwrap();
-        assert_eq!(view(&meta).registry.high_water(), CLOCK);
-        // note_time raises it in memory; a commit that changes no tree makes it durable.
-        meta.test_set_clock(CLOCK);
-        meta.note_time(CLOCK + 500);
-        assert_eq!(meta.high_water(), CLOCK + 500);
-        assert_eq!(view(&meta).registry.high_water(), CLOCK, "not durable before a commit");
-        meta.commit().unwrap();
-        assert!(view(&meta).registry.high_water() >= CLOCK + 500);
-        // note_time with a lower time does nothing.
-        meta.note_time(5);
-        assert_eq!(meta.high_water(), CLOCK + 500);
-        meta.shutdown_wal().unwrap();
-    }
-    // After a reload the high-water time is still there, and a commit of the
-    // reloaded store at an earlier clock (C - 50) does not lower it.
-    let meta = reload(dir.path());
-    let high = view(&meta).registry.high_water();
-    assert!(high >= CLOCK + 500);
-    assert_eq!(meta.high_water(), high, "attach keeps the scanned high-water time");
-    meta.test_set_clock(CLOCK - 50);
-    change(&meta, "c");
-    meta.commit().unwrap();
-    meta.shutdown_wal().unwrap();
-    assert_eq!(view(&meta).registry.high_water(), high, "an earlier clock does not lower it");
-}
-
-/// An unchanged-tree commit (the tree is the head's tree) still raises the
-/// high-water time with the clock.
-#[test]
-fn an_unchanged_commit_raises_the_high_water_time_with_the_clock() {
-    let dir = TempDir::new().unwrap();
-    let meta = store(&dir, WalConfig::PerOp);
-    meta.attach_refs(RefsInit { node_id: [0; 16], owner: RefId::NIL, head: None, registry: Registry::new() });
-    change(&meta, "a");
-    meta.commit().unwrap();
-    let head = meta.head_commit().unwrap();
-    assert_eq!(view(&meta).registry.high_water(), CLOCK);
-    meta.test_set_clock(CLOCK + 900);
-    meta.commit().unwrap();
-    assert_eq!(meta.head_commit().unwrap(), head, "the tree did not change: no new commit");
-    assert_eq!(view(&meta).registry.high_water(), CLOCK + 900);
+/// The engine commit of the branch of `meta`.
+fn head_of(meta: &DictMetadataStore) -> storage_engine::Commit {
+    let cs = Arc::clone(meta.io().lock().unwrap().store());
+    cs.branch_head().expect("a commit")
 }
 
 /// ROOT-06 (research F4): a commit carries the message of its own

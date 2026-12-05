@@ -6,7 +6,6 @@
 //! (`store_io`), next to the file content.
 
 pub mod commit;
-pub mod head;
 pub mod inode;
 pub mod kinds;
 pub mod refs;
@@ -21,7 +20,7 @@ pub mod wal;
 pub mod mount_lock;
 pub mod gc;
 pub mod rehash;
-pub mod registry;
+pub mod names;
 mod pmap;
 #[doc(hidden)]
 pub mod testkit;

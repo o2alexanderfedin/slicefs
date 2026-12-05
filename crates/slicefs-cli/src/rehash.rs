@@ -74,9 +74,9 @@ use std::time::Duration;
 
 use chunk_store::{hasher_by_name, ChunkProfile, ObjectHasher};
 use metadata::commit::{read_commit, write_commit, Commit};
-use metadata::registry::Registry;
+use metadata::names::RefInfo;
 use metadata::rehash::{rehash_roots, Mode, RehashError, RehashOptions, RootSet, Stats};
-use metadata::head::{Head, HeadRecord};
+use metadata::commit::Head;
 use metadata::store_io::{NodeReader, NodeWriter};
 use slicefs_traits::key::ObjectKey;
 
@@ -273,12 +273,16 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     // Every ref target is read and decoded here, before any write: a ref
     // that names a missing or damaged commit refuses the run.
     let cs_src = content::open_read_only(src)?;
-    let old = collect_old(&cs_src, &state.registry, &head)?;
+    // The refs that a copy keeps: the branches, the tags and the pins (a
+    // temporary branch is not a kept ref).
+    let refs_src = content::ref_map(src)?;
+    let infos = refs_src.list(&[metadata::names::RefKind::Branch, metadata::names::RefKind::Tag, metadata::names::RefKind::Pin])?;
+    let old = collect_old(&cs_src, &infos, &head)?;
     progress("rehash: checks passed");
 
     if args.dry_run {
         hook(args, Step::Checked)?;
-        return dry_run(args, target, target_profile, &cs_src, &old.roots, state.registry.len(), tree_salt, progress);
+        return dry_run(args, target, target_profile, &cs_src, &old.roots, infos.len(), tree_salt, progress);
     }
     let dst = dst.expect("a real run has a dst");
     let node = src_header.as_ref().and_then(header::Header::node).ok_or("the store header has no node line")?;
@@ -312,7 +316,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     // Steps 3 to 6. An error that is not a test-hook stop (a crash leaves
     // its files) removes the temp files of the run, best effort: the error
     // of the run is the one returned.
-    let r = copy_and_switch(args, dst, target, target_profile, &cs_src, &old, &head, state.registry, tree_salt, progress);
+    let r = copy_and_switch(args, dst, target, target_profile, &cs_src, &old, &head, &state.note, infos.len(), tree_salt, progress);
     if let Err(e) = &r
         && !e.is::<HookStop>()
     {
@@ -361,15 +365,15 @@ fn live_parents(parents: &[ObjectKey], index: &HashMap<ObjectKey, u32>) -> Vec<u
 /// written yet. The keys of the
 /// live commits come from the registry with no read, so each commit is read
 /// once here, and only its key, tree and live parents stay in RAM.
-fn collect_old(cs: &content::Content, registry: &Registry, head: &Head) -> Result<Old, Error> {
+fn collect_old(cs: &content::Content, refs: &[RefInfo], head: &Head) -> Result<Old, Error> {
     let mut io = NodeReader(Arc::clone(cs));
     // The index of each live commit: the head commit, then each distinct
     // ref target in registry order (the order of `commits` below).
     let mut index: HashMap<ObjectKey, u32> = HashMap::new();
     index.insert(head.commit, 0);
-    for e in registry.iter() {
+    for e in refs {
         let next = index.len() as u32;
-        index.entry(e.target).or_insert(next);
+        index.entry(e.commit_key()).or_insert(next);
     }
     let mut commits: Vec<LiveCommit> = Vec::with_capacity(index.len());
     let c = read_commit(&mut io, &head.commit).map_err(|e| format!("rehash refused: head commit {}: {e}", head.commit.to_hex()))?;
@@ -383,12 +387,13 @@ fn collect_old(cs: &content::Content, registry: &Registry, head: &Head) -> Resul
         .into());
     }
     commits.push(LiveCommit { key: head.commit, tree: c.tree, live_parents: live_parents(&c.parents, &index) });
-    for e in registry.iter() {
+    for e in refs {
+        let target = e.commit_key();
         // A target seen before has an index below the next one.
-        if index[&e.target] as usize == commits.len() {
-            let c = read_commit(&mut io, &e.target)
-                .map_err(|err| format!("rehash refused: ref {} names commit {}: {err}", e.id, e.target.to_hex()))?;
-            commits.push(LiveCommit { key: e.target, tree: c.tree, live_parents: live_parents(&c.parents, &index) });
+        if index[&target] as usize == commits.len() {
+            let c = read_commit(&mut io, &target)
+                .map_err(|err| format!("rehash refused: ref {} names commit {}: {err}", e.id, target.to_hex()))?;
+            commits.push(LiveCommit { key: target, tree: c.tree, live_parents: live_parents(&c.parents, &index) });
         }
     }
     let mut trees = std::collections::HashSet::new();
@@ -455,7 +460,8 @@ fn copy_and_switch(
     cs_src: &content::Content,
     old: &Old,
     head: &Head,
-    mut registry: Registry,
+    note: &[u8],
+    ref_count: usize,
     tree_salt: Option<[u8; 32]>,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, Error> {
@@ -501,15 +507,10 @@ fn copy_and_switch(
         commit_map.insert(*key, write_commit(&mut w, &moved));
     }
     w.result().map_err(|e| fail(&format!("commit object write failed: {e}")))?;
-    // The refs and the head name the new commits; the `parent` of a ref
-    // too, when it is a live commit.
-    registry.remap_targets(|k| commit_map.get(k).copied());
-    let record = HeadRecord {
-        owner: head.owner,
-        commit: Some(commit_map[&head.commit]),
-        root: trees[&head.root],
-        checkpoint: registry.encode_checkpoint(),
-    };
+    // The head names the new head commit. The note of the branch is copied as
+    // it is: it holds no object key. (The other refs of the store are made in
+    // the copy by plan 41-34.)
+    let new_head = commit_map[&head.commit];
     hook(args, Step::Copied)?;
     cs_dst.sync().map_err(|e| fail(&e))?;
     progress("rehash: synced");
@@ -519,8 +520,7 @@ fn copy_and_switch(
     // is durable (the sync above). The journal is empty (a new store), so the
     // commit of the head record is all that the branch holds.
     let switch_failed = |e: &dyn std::fmt::Display| format!("rehash stopped in the switch: {e}. The copy in {} is not done; run the same command again to finish it.", dst.display());
-    let head_id = cs_dst.put_kind(metadata::kinds::K_HEAD, &record.encode()).map_err(|e| switch_failed(&e))?;
-    cs_dst.commit_branch(&log, head_id, metadata::kinds::K_HEAD, &[], None).map_err(|e| switch_failed(&e))?;
+    cs_dst.commit_branch(&log, chunk_store::ObjectId(new_head.0), metadata::kinds::K_COMMIT, note, None).map_err(|e| switch_failed(&e))?;
     progress("rehash: switch");
     hook(args, Step::Switched)?;
 
@@ -537,7 +537,7 @@ fn copy_and_switch(
     let after = gc::store_usage(dst);
     let name = target.name();
     let lines = [
-        format!("Rehash to {name}, chunk profile {profile}: {} roots ({} refs), copied into {}.", stats.roots_total, registry.len(), dst.display()),
+        format!("Rehash to {name}, chunk profile {profile}: {} roots ({} refs), copied into {}.", stats.roots_total, ref_count, dst.display()),
         format!("Read: {} values, {} bytes; each object read was verified.", stats.values_read, stats.bytes_read),
         format!("Written: {} values; objects put: {} ({} bytes before compression).", stats.values_written, stats.objects_written, stats.stored_bytes_written),
         format!("Stale refcount rows dropped: {}. The source store was not changed.", stats.stale_refcounts),

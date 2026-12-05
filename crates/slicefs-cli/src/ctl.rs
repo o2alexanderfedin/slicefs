@@ -1,5 +1,6 @@
-//! The request spool of a mount (D17, LIVE-01): the root and pin commands
-//! ask a live mount through files in `<store>/ctl/`.
+//! The request spool of a mount (D17, LIVE-01): `root commit` asks a live
+//! mount through files in `<store>/ctl/`. The other ref commands need no mount
+//! (see `Op`).
 //!
 //! A request is one file, named by a UUIDv7:
 //! 1. the client writes `<id>.req.tmp` and renames it to `<id>.req`;
@@ -7,11 +8,6 @@
 //!    the rename is the claim), runs it, writes `<id>.res.tmp`, renames it
 //!    to `<id>.res`, and removes `<id>.running`;
 //! 3. the client reads `<id>.res` and removes it.
-//!
-//! The reply to a list request (`root list`, `pin list`) has a second file:
-//! the raw registry checkpoint in `<id>.res.bin` (`<id>.res.bin.tmp`, then a
-//! rename), written before `<id>.res`. The JSON reply holds only its length,
-//! so neither side holds a hex copy (Phase 35 review IN-06).
 //!
 //! The body is JSON with `schema` 1. Both sides look every [`POLL`]. No
 //! reply is synced: a reply is not durable state.
@@ -48,13 +44,10 @@ use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use metadata::registry::RefId;
-use metadata::store::DictMetadataStore;
+use metadata::names::RefId;
 use serde::{Deserialize, Serialize};
-use slicefs_traits::key::ObjectKey;
 
 use crate::commit_timer;
-use crate::expiry;
 use crate::filesystem::SliceFsFilesystem;
 use crate::header::{self, StoreLock, Want};
 use crate::stop::StopSignal;
@@ -84,62 +77,26 @@ pub(crate) struct Request {
     pub op: Op,
 }
 
-/// What a request asks for. Later plans add one kind each.
+/// What a request asks for. A ref command (`root create`, `clone`, `delete`,
+/// `pin add`, `pin rm`, `list`) needs no mount: it is one swap of the engine
+/// names, so it runs in the client, also beside a mount. Only a commit needs
+/// the mount, which holds the writer of its branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Op {
-    /// The registry of the mount (`root list`, `pin list`).
-    List,
     /// `root commit` (ROOT-06): commit the ref that `sel` names (`None`: the
-    /// mounted ref) with `message`; with `snapshot`, a tag named `name` at
+    /// mounted branch) with `message`; with `snapshot`, a tag named `name` at
     /// the commit, in the same request.
     Commit { sel: Option<String>, message: Option<String>, snapshot: bool, name: Option<String> },
-    /// `root set`: set the property `key` of the ref that `sel` names.
-    Set { sel: String, key: String, value: Option<String> },
-    /// `root unset`: remove the property `key` of the ref that `sel` names.
-    Unset { sel: String, key: String },
-    /// `root clone`: a ref of `kind` at the last commit of `source`.
-    Clone { source: String, name: Option<String>, kind: crate::cli::CloneKind },
-    /// `root create`: a branch named `name` at a new commit of an empty
-    /// tree.
-    Create { name: Option<String> },
-    /// `root delete` of the ref that `sel` names.
-    Delete { sel: String, force: bool },
-    /// `pin add`: a pin at the commit `hash` or at the target of the ref
-    /// `from_ref`, with `name` and the TTL `ttl`.
-    PinAdd { hash: Option<String>, from_ref: Option<String>, name: Option<String>, ttl: Option<String> },
-    /// `pin rm` of the pin that `sel` names.
-    PinRm { sel: String },
 }
 
 /// The answer to an [`Op`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Reply {
-    /// The registry. The bytes of `Registry::encode_checkpoint` go in the
-    /// file `<id>.res.bin`, not in the JSON: the JSON has only their length
-    /// `len`. `checkpoint` holds the bytes in RAM on each side (the server
-    /// before the write, the client after the read).
-    Registry {
-        len: u64,
-        #[serde(skip)]
-        checkpoint: Vec<u8>,
-    },
     /// The result of [`Op::Commit`]: the fields of the JSON line of `root
     /// commit` (the ref ID, the hash, a new commit object, the tag ID).
     Committed { r#ref: String, commit: String, new: bool, tag: Option<String> },
-    /// The result of [`Op::Set`] and [`Op::Unset`]: the JSON line of the
-    /// command.
-    PropChanged(crate::roots::PropChanged),
-    /// The result of [`Op::Clone`] and [`Op::Create`]: the JSON line of the
-    /// command.
-    Created(crate::roots::Created),
-    /// The result of [`Op::Delete`]: the removed ref.
-    Deleted(crate::roots::DeletedRef),
-    /// The result of [`Op::PinAdd`]: the JSON line of the command.
-    Pinned(crate::pins::Pinned),
-    /// The result of [`Op::PinRm`]: the JSON line of the command.
-    Removed(crate::pins::Removed),
 }
 
 /// The result of a request.
@@ -245,10 +202,7 @@ fn euid() -> u32 {
 /// The last part of a server start: spawn the thread `slicefs-ctl`. It owns
 /// the lock of `prepared`, so the lock ends with the thread. The handle and
 /// the stop signal go to the file system ([`SliceFsFilesystem::stop_ctl`]).
-/// The node ID of the store (for the commit of `root create`) is read here,
-/// once.
 pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: Prepared) -> std::io::Result<()> {
-    let node_id = crate::mount::node_of(header::check(store, Want::Read)?.header.as_ref()).map_err(|e| std::io::Error::other(e.to_string()))?;
     let weak: Weak<SliceFsFilesystem> = Arc::downgrade(fs);
     let store = store.to_path_buf();
     let dir = store.join(CTL_DIR);
@@ -266,7 +220,7 @@ pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: 
             }
             // A stop with no shutdown first (a crash, `Started::stop`) also
             // ends the claims: the stop waits for at most one request.
-            serve_once(&dir, || fs.is_shut_down() || signal.is_stopped(), |op| handle(&fs, &store, node_id, op));
+            serve_once(&dir, || fs.is_shut_down() || signal.is_stopped(), |op| handle(&fs, &store, op));
         }
         // The lock goes last, after the last reply.
         drop(lock);
@@ -275,192 +229,42 @@ pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: 
     Ok(())
 }
 
-/// Run one request on the mount `fs` of `store` (whose node ID is
-/// `node_id`). The notes go with the reply and with an error.
-fn handle(fs: &SliceFsFilesystem, store: &Path, node_id: [u8; 16], op: Op) -> (Result<Reply, String>, Vec<String>) {
+/// Run one request on the mount `fs` of `store`. The notes go with the reply
+/// and with an error.
+fn handle(fs: &SliceFsFilesystem, store: &Path, op: Op) -> (Result<Reply, String>, Vec<String>) {
     match op {
-        // The clone of the registry is dropped at the end of the statement,
-        // so the checkpoint bytes are the only copy while they are written.
-        Op::List => (Ok(registry_reply(fs.meta().registry().encode_checkpoint())), Vec::new()),
         Op::Commit { sel, message, snapshot, name } => {
             let mut notes = Vec::new();
             let r = commit(fs, store, sel.as_deref(), message, snapshot, name.as_deref(), &mut notes);
             (r.map_err(|e| e.to_string()), notes)
         }
-        Op::Set { sel, key, value } => {
-            let mut notes = Vec::new();
-            let r = change(
-                fs,
-                store,
-                &mut notes,
-                |view| crate::roots::decide_set(view, &sel, &key, value.as_deref()),
-                |meta, id| crate::roots::act_set(meta, id, &key, value.as_deref()),
-            );
-            (r.map(Reply::PropChanged).map_err(|e| e.to_string()), notes)
-        }
-        Op::Unset { sel, key } => {
-            let mut notes = Vec::new();
-            let r = change(fs, store, &mut notes, |view| crate::roots::decide_unset(view, &sel, &key), |meta, id| crate::roots::act_unset(meta, id, &key));
-            (r.map(Reply::PropChanged).map_err(|e| e.to_string()), notes)
-        }
-        Op::Clone { source, name, kind } => {
-            let mut notes = Vec::new();
-            // The head lock from the read of the source to the write of the
-            // clone (review WR-02): the source can be the mounted ref.
-            let _head = fs.hold_head();
-            let r = change(
-                fs,
-                store,
-                &mut notes,
-                |view| crate::roots::decide_clone(view, &source, name.as_deref()),
-                |meta, decided| crate::roots::act_clone(meta, name.as_deref(), kind, decided),
-            );
-            (r.map(Reply::Created).map_err(|e| e.to_string()), notes)
-        }
-        Op::Create { name } => {
-            let mut notes = Vec::new();
-            let r = change(
-                fs,
-                store,
-                &mut notes,
-                |view| crate::roots::decide_create(view, name.as_deref()),
-                |meta, now| crate::roots::act_create(&crate::roots::Ctx { meta, store, node_id }, name.as_deref(), now),
-            );
-            (r.map(Reply::Created).map_err(|e| e.to_string()), notes)
-        }
-        Op::Delete { sel, force } => {
-            let mut notes = Vec::new();
-            let r = change(
-                fs,
-                store,
-                &mut notes,
-                |view| crate::roots::decide_delete(view, store, &sel, force),
-                |meta, plan| crate::roots::act_delete(&crate::roots::Ctx { meta, store, node_id }, &plan, |_| Ok(())),
-            );
-            (r.map(Reply::Deleted).map_err(|e| e.to_string()), notes)
-        }
-        Op::PinAdd { hash, from_ref, name, ttl } => {
-            let mut notes = Vec::new();
-            // `--ref`: the head lock from the read of the target to the
-            // write of the pin (review WR-02). A hash can need a verify of
-            // its whole state, so it runs with no head lock.
-            let _head = from_ref.is_some().then(|| fs.hold_head());
-            let r = change(
-                fs,
-                store,
-                &mut notes,
-                |view| crate::pins::decide_add(view, hash.as_deref(), from_ref.as_deref(), name.as_deref(), ttl.as_deref()),
-                crate::pins::act_add,
-            );
-            (r.map(Reply::Pinned).map_err(|e| e.to_string()), notes)
-        }
-        Op::PinRm { sel } => {
-            let mut notes = Vec::new();
-            let r = change(
-                fs,
-                store,
-                &mut notes,
-                |view| crate::pins::decide_rm(view, store, &sel),
-                |meta, entry| crate::pins::act_rm(&crate::roots::Ctx { meta, store, node_id }, entry),
-            );
-            (r.map(Reply::Removed).map_err(|e| e.to_string()), notes)
-        }
     }
-}
-
-/// The reply to a list request with the checkpoint bytes `checkpoint`.
-pub(crate) fn registry_reply(checkpoint: Vec<u8>) -> Reply {
-    Reply::Registry { len: checkpoint.len() as u64, checkpoint }
-}
-
-/// The one driver of a registry change on the mount (research Pattern 3),
-/// with the shape of the offline driver `roots::run_locked`:
-///
-/// 1. a tag or a pin mount: the read-only refusal, and nothing is written;
-/// 2. the clock, once for the command;
-/// 3. `decide` on the registry of the mount (a refusal returns before any
-///    write). The write log of the mount is live, not the log of a crash, so
-///    the view has `log_is_empty` true, and `mounted` true (its `owner` is
-///    the mounted ref);
-/// 4. the expiry pass, with its notes in `notes` before any error (they go
-///    with the reply and with an error, research F10). When it removed refs,
-///    `decide` again on the registry that is left: a refusal then returns
-///    the error, and the removals stay, as offline;
-/// 5. `act` on the store of the mount. Each change is one synced record
-///    before the reply, under every `--wal-strategy`; the mount commits on
-///    its own schedule.
-fn change<D, T>(
-    fs: &SliceFsFilesystem,
-    store: &Path,
-    notes: &mut Vec<String>,
-    decide: impl Fn(&crate::roots::View) -> Result<D, Box<dyn Error>>,
-    act: impl FnOnce(&DictMetadataStore, D) -> Result<T, Box<dyn Error>>,
-) -> Result<T, Box<dyn Error>> {
-    if fs.is_read_only() {
-        return Err(read_only_refusal(fs, store));
-    }
-    // A change is one record of the write log, so it would look done. After
-    // a lost lease no commit can take it (see `SliceFsFilesystem::refuses_changes`).
-    if fs.content().is_failed() {
-        return Err(crate::lease::LOST_REFUSAL.into());
-    }
-    let now = crate::roots::Now::read();
-    let decide_now = || {
-        let registry = fs.meta().registry();
-        decide(&crate::roots::View { registry: &registry, owner: fs.meta().owner(), log_is_empty: true, now, mounted: true })
-    };
-    let mut decided = decide_now()?;
-    let pass = expiry::run_pass(fs.meta(), store, now.secs);
-    notes.extend_from_slice(expiry::notes(&pass));
-    let report = pass.map_err(|failed| failed.error)?;
-    if !report.removed.is_empty() {
-        decided = decide_now()?;
-    }
-    fs.run_request_hook();
-    act(fs.meta(), decided)
 }
 
 /// The reply of a commit request that meets a mount after the start of its
 /// shutdown (F2): the final commit of the unmount holds the writes.
 const ENDING: &str = "the mount is ending; its final commit holds the writes; run root list after the unmount to see the commit";
 
-/// The refusal of a change on a tag or a pin mount (CONTEXT [Read-only
-/// mount]): it names the mounted ref and its kind.
-pub(crate) fn read_only_refusal(fs: &SliceFsFilesystem, store: &Path) -> Box<dyn Error> {
-    let owner = fs.meta().owner();
-    let registry = fs.meta().registry();
-    let kind = registry.get(&owner).map_or("ref", |e| e.kind.name());
-    format!(
-        "{} is mounted read-only (ref {owner}, a {kind}); a read-only mount changes no ref; unmount it, then run the command again",
-        store.display()
-    )
-    .into()
-}
-
 /// `root commit` on the mount (ROOT-06, CONTEXT [Online commit]). A
-/// refusal in steps 1 to 4 comes before any write. A refusal of the tag in
-/// step 7 (registry limits, a write-log error) comes after the commit of
-/// step 6; that commit stays, and the error has no commit hash:
+/// refusal in steps 1 to 3 comes before any write. A refusal of the tag in
+/// step 5 (a name that is taken, an engine error) comes after the commit of
+/// step 4; that commit stays, and the error has no commit hash:
 ///
 /// 1. the length of `message` and the name rules of `name`, again (the
 ///    server trusts no client);
-/// 2. the ref: `sel`, or the mounted ref;
+/// 2. the ref: `sel`, or the mounted branch;
 /// 3. the kind: a branch or a temporary branch;
-/// 4. `snapshot` on a tag or a pin mount: the read-only refusal;
-/// 5. on a writable mount, with `snapshot` or when a ref has ended: the
-///    expiry pass, with its notes in `notes` (they go with the reply and
-///    with an error, research F10);
-/// 6. the mounted ref on a writable mount: with no change (no uncommitted
-///    change and no open file with a write since its last stamp, research
-///    F3), its target and no write; else the commit of the commit timer and
-///    the unmount ([`commit_timer::commit_now`]), which returns after the
-///    sync. Another ref, or a read-only mount: the target, no write;
-/// 7. `snapshot`: the tag at the commit of step 6, in the same request
-///    (research F5).
+/// 4. the mounted branch: with no change (no uncommitted change and no open
+///    file with a write since its last stamp, research F3), its head and no
+///    write; else the commit of the commit timer and the unmount
+///    ([`commit_timer::commit_now`]), which returns after the sync. Another
+///    ref: its head, no write;
+/// 5. `snapshot`: the expiry pass first, then the tag at the commit of step 4,
+///    in the same request (research F5).
 ///
-/// The request holds the head lock (`SliceFsFilesystem::hold_head`) from
-/// its start to its end, so the commit of step 6 is still the head or the
-/// target of the ref at step 7, and the tag needs no verify of the state.
+/// The request holds the head lock (`SliceFsFilesystem::hold_head`) from its
+/// start to its end, so the commit of step 4 is still the head of the branch at
+/// step 5, and the tag of a held reader has it.
 fn commit(
     fs: &SliceFsFilesystem,
     store: &Path,
@@ -470,50 +274,35 @@ fn commit(
     name: Option<&str>,
     notes: &mut Vec<String>,
 ) -> Result<Reply, Box<dyn Error>> {
-    // The head lock for the whole request (review WR-02): no other commit
-    // moves the head between the commit (or the read of the target) and the
-    // tag of `--snapshot`.
     let head = fs.hold_head();
     crate::roots::check_commit_args(message.as_deref(), name)?;
     let message = message.filter(|m| !m.is_empty());
-    let owner = fs.meta().owner();
-    let registry = fs.meta().registry();
-    let entry = match sel {
-        Some(sel) => registry.resolve(sel, |_| true)?,
-        None => registry
-            .get(&owner)
-            .ok_or_else(|| format!("the mount has no ref; give the ref: slicefs root commit {} <ref>", store.display()))?,
-    };
-    crate::roots::committable(entry)?;
-    let id = entry.id;
-    let writable = !fs.is_read_only();
-    if snapshot && !writable {
-        return Err(read_only_refusal(fs, store));
-    }
     let now = crate::roots::Now::read();
-    if writable && (snapshot || expiry::has_ended_ref(&registry, Some(owner), now.secs)) {
-        let pass = expiry::run_pass(fs.meta(), store, now.secs);
-        notes.extend_from_slice(expiry::notes(&pass));
-        pass.map_err(|failed| failed.error)?;
-    }
-    let target = || -> Result<ObjectKey, Box<dyn Error>> {
-        Ok(fs.meta().registry().get(&id).ok_or_else(|| crate::roots::ended_text(&id))?.target)
+    let mine = metadata::names::Props::decode(&fs.meta().note()).ok().map(|p| p.id);
+    let refs = crate::roots::changing_with(store, now, |note| notes.push(note.to_owned()), snapshot)?;
+    let info = match (sel, mine) {
+        (Some(sel), _) => refs.resolve(sel, |_| true)?,
+        (None, Some(id)) => refs.resolve(&id.to_string(), |_| true)?,
+        (None, None) => return Err("the branch of this mount has no readable properties, so it has no ID; give the ref".into()),
     };
-    let (commit, new) = if id == owner && writable && (fs.meta().has_uncommitted_changes() || fs.has_open_writes()) {
+    crate::roots::committable(&info)?;
+    let (commit, new) = if mine == Some(info.id) && (fs.meta().has_uncommitted_changes() || fs.has_open_writes()) {
         match commit_timer::commit_now(fs, &fs.commit_gate(), message, &head).map_err(|e| format!("commit failed: {e}"))? {
             None => return Err(ENDING.into()),
             Some(o) => (o.commit, o.new),
         }
     } else {
-        (target()?, false)
+        (info.commit_key(), false)
     };
     let tag = if snapshot {
         fs.run_request_hook();
-        Some(crate::roots::snapshot_tag(fs.meta(), commit, name, now)?.to_string())
+        // The head moved with the commit: read the ref again for its reader.
+        let info = refs.resolve(&info.id.to_string(), |_| true)?;
+        Some(refs.tag(name, commit, &info, now.fresh()?)?.id.to_string())
     } else {
         None
     };
-    Ok(Reply::Committed { r#ref: id.to_string(), commit: commit.to_hex(), new, tag })
+    Ok(Reply::Committed { r#ref: info.id.to_string(), commit: commit.to_hex(), new, tag })
 }
 
 /// The ID of a spool name `<id>.req`: only an ID that `RefId` parses and
@@ -569,7 +358,7 @@ pub(crate) fn serve_once(
         if std::fs::rename(&req, &running).is_err() {
             continue;
         }
-        let (mut result, notes) = match read_request(&running, &id) {
+        let (result, notes) = match read_request(&running, &id) {
             Ok(op) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(op))) {
                 Ok((Ok(reply), notes)) => (Outcome::Ok(reply), notes),
                 Ok((Err(e), notes)) => (Outcome::Error(e), notes),
@@ -577,27 +366,16 @@ pub(crate) fn serve_once(
             },
             Err(e) => (Outcome::Error(e), Vec::new()),
         };
-        // The registry bytes go to `<id>.res.bin` before the JSON reply, so
-        // a client that sees `<id>.res` finds them. A failed write is an
-        // error reply.
-        let bin = dir.join(format!("{id}.res.bin"));
-        if let Outcome::Ok(Reply::Registry { checkpoint, .. }) = &mut result {
-            let bytes = std::mem::take(checkpoint);
-            if let Err(e) = write_file(dir, &format!("{id}.res.bin"), &bytes) {
-                result = Outcome::Error(format!("the registry of request {id} cannot be written: {e}"));
-            }
-        }
         let response = Response { schema: SCHEMA, id: id.to_string(), result, notes };
         let written = serde_json::to_vec(&response).map_err(std::io::Error::other).and_then(|body| write_file(dir, &format!("{id}.res"), &body));
         if let Err(e) = written {
             eprintln!("[slicefs-ctl] the reply to request {id} failed: {e}");
-            let _ = std::fs::remove_file(&bin);
         }
         let _ = std::fs::remove_file(&running);
     }
 }
 
-/// Write a reply file `name` (`<id>.res` or `<id>.res.bin`) with `body`:
+/// Write a reply file `name` (`<id>.res`) with `body`:
 /// `<name>.tmp` with mode 0600, then a rename to `name`. A stale
 /// `<name>.tmp` is removed first, and the new file is made with
 /// `create_new` (`O_EXCL`), so a symlink there is never followed (review
@@ -792,8 +570,6 @@ pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn
 type Answer = Result<(Reply, Vec<String>), Box<dyn Error>>;
 
 /// Read and remove the response `path` of `id` (`None`: not there yet).
-/// The registry bytes of a list reply come from `<path>.bin`
-/// ([`read_checkpoint`]); that file is removed on every path.
 fn take_response(path: &Path, id: &RefId) -> Result<Option<Answer>, Box<dyn Error>> {
     let body = match std::fs::read(path) {
         Ok(b) => b,
@@ -801,15 +577,7 @@ fn take_response(path: &Path, id: &RefId) -> Result<Option<Answer>, Box<dyn Erro
         Err(e) => return Err(e.into()),
     };
     let _ = std::fs::remove_file(path);
-    let bin = path.with_extension("res.bin");
-    let parsed = parse_response(&body, id).and_then(|mut r| {
-        if let Outcome::Ok(Reply::Registry { len, checkpoint }) = &mut r.result {
-            *checkpoint = read_checkpoint(&bin, *len).map_err(|e| format!("the registry of the reply to request {id} cannot be read: {e}"))?;
-        }
-        Ok(r)
-    });
-    let _ = std::fs::remove_file(&bin);
-    let r = parsed?;
+    let r = parse_response(&body, id)?;
     Ok(Some(match r.result {
         Outcome::Ok(reply) => Ok((reply, r.notes)),
         Outcome::Error(e) => {
@@ -830,82 +598,20 @@ fn parse_response(body: &[u8], id: &RefId) -> Result<Response, Box<dyn Error>> {
     Ok(r)
 }
 
-/// Read the registry bytes `path` of a list reply that says they are `len`
-/// bytes. The open follows no symlink; the file must be a regular file of
-/// exactly `len` bytes, and `len` is at most `MAX_CHECKPOINT_BYTES`. One
-/// buffer of `len` bytes, read once.
-fn read_checkpoint(path: &Path, len: u64) -> Result<Vec<u8>, Box<dyn Error>> {
-    let max = metadata::registry::MAX_CHECKPOINT_BYTES as u64;
-    if len > max {
-        return Err(format!("the reply names {len} bytes, more than {max}").into());
-    }
-    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() != len {
-        return Err(format!("{} is not a regular file of {len} bytes", path.display()).into());
-    }
-    let mut bytes = vec![0; len as usize];
-    file.read_exact(&mut bytes)?;
-    Ok(bytes)
-}
-
-/// The registry of the mount of `store`, and the notes of the reply.
-pub(crate) fn registry(store: &Path) -> Result<(metadata::registry::Registry, Vec<String>), Box<dyn Error>> {
-    let (Reply::Registry { checkpoint, .. }, notes) = send(store, Op::List)? else {
-        return Err("the mount gave a reply that is not a registry".into());
-    };
-    let registry = metadata::registry::Registry::decode_checkpoint(&checkpoint).map_err(|e| format!("the registry of the reply does not decode: {e}"))?;
-    Ok((registry, notes))
-}
-
-/// A server for tests that answers each request with a reply of the wrong
-/// kind: a commit for a list, a registry for every other request. It
-/// holds the store lock and the server lock of `store`, so each root and
-/// pin command goes to it. The drop stops and joins its thread.
-#[cfg(test)]
-pub(crate) struct WrongServer {
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    _locks: (StoreLock, Prepared),
-}
-
-#[cfg(test)]
-impl WrongServer {
-    pub(crate) fn start(store: &Path) -> WrongServer {
-        let locks = (header::lock_offline(store).unwrap(), prepare(store).unwrap());
-        let dir = store.join(CTL_DIR);
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seen = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || {
-            while !seen.load(std::sync::atomic::Ordering::SeqCst) {
-                serve_once(&dir, || false, |op| {
-                    let reply = match op {
-                        Op::List => Reply::Committed { r#ref: String::new(), commit: String::new(), new: false, tag: None },
-                        _ => registry_reply(Vec::new()),
-                    };
-                    (Ok(reply), Vec::new())
-                });
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        });
-        WrongServer { stop, thread: Some(thread), _locks: locks }
-    }
-}
-
-#[cfg(test)]
-impl Drop for WrongServer {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    /// A commit request with no field set.
+    fn commit_op() -> Op {
+        Op::Commit { sel: None, message: None, snapshot: false, name: None }
+    }
+
+    /// A reply of the kind that a commit request gets.
+    fn ok_reply() -> Reply {
+        Reply::Committed { r#ref: String::new(), commit: String::new(), new: false, tag: None }
+    }
 
     fn id(n: u8) -> RefId {
         RefId::new_v7(1_700_000_000_000 + u64::from(n), [n; 10])
@@ -913,7 +619,7 @@ mod tests {
 
     /// A list request of `id`.
     fn body(id: &RefId) -> String {
-        format!(r#"{{"schema":1,"id":"{id}","op":"list"}}"#)
+        format!(r#"{{"schema":1,"id":"{id}","op":{{"commit":{{"sel":null,"message":null,"snapshot":false,"name":null}}}}}}"#)
     }
 
     /// The names in `dir`, each with true for a symlink.
@@ -975,7 +681,7 @@ mod tests {
         let (big, bad, schema) = (id(1), id(2), id(3));
         File::create(dir.join(format!("{big}.req"))).unwrap().set_len(MAX_BODY + 1).unwrap();
         std::fs::write(dir.join(format!("{bad}.req")), b"{not json").unwrap();
-        std::fs::write(dir.join(format!("{schema}.req")), format!(r#"{{"schema":2,"id":"{schema}","op":"list"}}"#)).unwrap();
+        std::fs::write(dir.join(format!("{schema}.req")), format!(r#"{{"schema":2,"id":"{schema}","op":{{"commit":{{"sel":null,"message":null,"snapshot":false,"name":null}}}}}}"#)).unwrap();
         serve_once(dir, || false, |_| panic!("no request may run"));
         assert_eq!(error_of(dir, &big), format!("request {big} is over 1048576 bytes"));
         let e = error_of(dir, &bad);
@@ -998,14 +704,14 @@ mod tests {
         }
         let mut order = Vec::new();
         serve_once(dir, || false, |op| {
-            assert_eq!(op, Op::List);
+            assert_eq!(op, commit_op());
             order.push(listing(dir).into_iter().filter(|(n, _)| n.ends_with(".running")).map(|(n, _)| n).collect::<Vec<_>>());
-            (Ok(registry_reply(Vec::new())), vec!["note".to_string()])
+            (Ok(ok_reply()), vec!["note".to_string()])
         });
         assert_eq!(order, vec![vec![format!("{first}.running")], vec![format!("{second}.running")]]);
         for r in [&first, &second] {
             let res = response(dir, r);
-            assert_eq!(res.result, Outcome::Ok(registry_reply(Vec::new())));
+            assert_eq!(res.result, Outcome::Ok(ok_reply()));
             assert_eq!(res.notes, vec!["note".to_string()]);
             assert!(!dir.join(format!("{r}.running")).exists());
         }
@@ -1025,13 +731,13 @@ mod tests {
         serve_once(dir, || false, |_| {
             n += 1;
             assert!(n > 1, "a test panic");
-            (Ok(registry_reply(Vec::new())), Vec::new())
+            (Ok(ok_reply()), Vec::new())
         });
         assert_eq!(
             error_of(dir, &first),
             format!("the mount failed while it ran request {first}: a test panic; the request may or may not have run; root list shows the refs now")
         );
-        assert_eq!(response(dir, &second).result, Outcome::Ok(registry_reply(Vec::new())));
+        assert_eq!(response(dir, &second).result, Outcome::Ok(ok_reply()));
     }
 
     /// F2: after the start of a shutdown, nothing is claimed.
@@ -1052,7 +758,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = tmp.path();
         std::fs::create_dir(store.join(CTL_DIR)).unwrap();
-        let err = send(store, Op::List).unwrap_err().to_string();
+        let err = send(store, commit_op()).unwrap_err().to_string();
         let prefix = format!("the mount of {} ended before it answered request {}/", store.display(), store.join(CTL_DIR).display());
         assert!(err.starts_with(&prefix), "{err}");
         assert!(err.ends_with(".req; the request may or may not have run; root list shows the refs now"), "{err}");
@@ -1076,7 +782,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let s = store.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(send(&s, Op::List).map(|_| ()).map_err(|e| e.to_string()));
+            let _ = tx.send(send(&s, commit_op()).map(|_| ()).map_err(|e| e.to_string()));
         });
         let t = Instant::now();
         loop {
@@ -1163,123 +869,11 @@ mod tests {
         let a = id(1);
         std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
         symlink(&outside, dir.join(format!("{a}.res.tmp"))).unwrap();
-        serve_once(&dir, || false, |_| (Ok(registry_reply(Vec::new())), Vec::new()));
+        serve_once(&dir, || false, |_| (Ok(ok_reply()), Vec::new()));
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep", "the target of the link is unchanged");
         assert!(std::fs::symlink_metadata(dir.join(format!("{a}.res"))).unwrap().file_type().is_file());
-        assert_eq!(response(&dir, &a).result, Outcome::Ok(registry_reply(Vec::new())));
-        assert_eq!(listing(&dir), vec![(format!("{a}.res"), false), (format!("{a}.res.bin"), false)], "only the reply stays");
-    }
-
-    /// Phase 35 review IN-06: the registry of a list reply goes as raw bytes
-    /// to `<id>.res.bin` (mode 0600); the JSON has only the length and no
-    /// copy of the bytes. The client reads both files, removes both, and
-    /// gets the bytes back.
-    #[test]
-    fn a_list_reply_carries_the_registry_in_a_bin_file() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let dir = tmp.path();
-        let a = id(1);
-        let bytes: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
-        std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
-        let sent = bytes.clone();
-        serve_once(dir, || false, |_| (Ok(registry_reply(sent.clone())), vec!["n".to_string()]));
-        let bin = dir.join(format!("{a}.res.bin"));
-        assert_eq!(std::fs::read(&bin).unwrap(), bytes);
-        assert_eq!(std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777, 0o600);
-        let json = std::fs::read_to_string(dir.join(format!("{a}.res"))).unwrap();
-        assert!(json.contains(r#""registry":{"len":5000}"#) && !json.contains("checkpoint"), "{json}");
-
-        let (reply, notes) = take_response(&dir.join(format!("{a}.res")), &a).unwrap().unwrap().unwrap();
-        assert_eq!(reply, Reply::Registry { len: 5000, checkpoint: bytes });
-        assert_eq!(notes, vec!["n".to_string()]);
-        assert_eq!(listing(dir), Vec::new(), "the client removes both files");
-    }
-
-    /// Put a list reply of `len` bytes for `a` in `dir` (JSON only).
-    fn list_reply(dir: &Path, a: &RefId, len: u64) -> std::path::PathBuf {
-        let res = dir.join(format!("{a}.res"));
-        std::fs::write(&res, format!(r#"{{"schema":1,"id":"{a}","result":{{"ok":{{"registry":{{"len":{len}}}}}}},"notes":[]}}"#)).unwrap();
-        res
-    }
-
-    /// The client refuses a `.res.bin` that is missing, a symlink, of
-    /// another size than the reply says, or a length over the registry cap;
-    /// it removes both files in each case.
-    #[test]
-    fn a_bad_bin_file_is_refused_and_removed() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let ctl = tmp.path().join("ctl");
-        std::fs::create_dir(&ctl).unwrap();
-        let dir = ctl.as_path();
-        let a = id(1);
-        let bin = dir.join(format!("{a}.res.bin"));
-        let take = |len: u64| take_response(&list_reply(dir, &a, len), &a).unwrap_err().to_string();
-        let prefix = format!("the registry of the reply to request {a} cannot be read: ");
-
-        let e = take(3);
-        assert!(e.starts_with(&prefix), "a missing file: {e}");
-
-        let outside = tmp.path().join("outside");
-        std::fs::write(&outside, b"abc").unwrap();
-        symlink(&outside, &bin).unwrap();
-        let e = take(3);
-        assert!(e.starts_with(&prefix), "a symlink: {e}");
-        assert_eq!(std::fs::read(&outside).unwrap(), b"abc");
-        std::fs::remove_file(&outside).unwrap();
-        assert_eq!(listing(dir), Vec::new(), "both files removed");
-
-        std::fs::write(&bin, b"abcd").unwrap();
-        assert_eq!(take(3), format!("{prefix}{} is not a regular file of 3 bytes", bin.display()));
-        assert_eq!(listing(dir), Vec::new());
-
-        let over = metadata::registry::MAX_CHECKPOINT_BYTES as u64 + 1;
-        std::fs::write(&bin, b"").unwrap();
-        assert_eq!(take(over), format!("{prefix}the reply names {over} bytes, more than {}", over - 1));
-        assert_eq!(listing(dir), Vec::new());
-
-        // An error reply with a stale `.res.bin`: the client removes it too.
-        std::fs::write(&bin, b"x").unwrap();
-        std::fs::write(dir.join(format!("{a}.res")), format!(r#"{{"schema":1,"id":"{a}","result":{{"error":"no"}},"notes":[]}}"#)).unwrap();
-        let e = take_response(&dir.join(format!("{a}.res")), &a).unwrap().unwrap().unwrap_err();
-        assert_eq!(e.to_string(), "no");
-        assert_eq!(listing(dir), Vec::new());
-    }
-
-    /// The server does not follow a symlink at `<id>.res.bin.tmp`. A
-    /// folder there fails the write of the bytes: the reply is an error, and
-    /// no `.res.bin` is left.
-    #[test]
-    fn the_bin_file_follows_no_symlink_and_a_failed_write_is_an_error() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let dir = tmp.path().join("ctl");
-        std::fs::create_dir(&dir).unwrap();
-        let outside = tmp.path().join("outside");
-        std::fs::write(&outside, b"keep").unwrap();
-        let (a, b) = (id(1), id(2));
-        for r in [&a, &b] {
-            std::fs::write(dir.join(format!("{r}.req")), body(r)).unwrap();
-        }
-        symlink(&outside, dir.join(format!("{a}.res.bin.tmp"))).unwrap();
-        std::fs::create_dir_all(dir.join(format!("{b}.res.bin.tmp")).join("x")).unwrap();
-        serve_once(&dir, || false, |_| (Ok(registry_reply(b"new".to_vec())), Vec::new()));
-        assert_eq!(std::fs::read(&outside).unwrap(), b"keep", "the target of the link is unchanged");
-        assert_eq!(std::fs::read(dir.join(format!("{a}.res.bin"))).unwrap(), b"new");
-        let e = error_of(&dir, &b);
-        assert!(e.starts_with(&format!("the registry of request {b} cannot be written: ")), "{e}");
-        assert!(!dir.join(format!("{b}.res.bin")).exists());
-    }
-
-    /// A failed write of the JSON reply removes the `.res.bin` of the
-    /// request, so no bytes stay with no reply.
-    #[test]
-    fn a_failed_reply_removes_the_bin_file() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let dir = tmp.path();
-        let a = id(1);
-        std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
-        std::fs::create_dir_all(dir.join(format!("{a}.res.tmp")).join("x")).unwrap();
-        serve_once(dir, || false, |_| (Ok(registry_reply(b"x".to_vec())), Vec::new()));
-        assert_eq!(listing(dir), vec![(format!("{a}.res.tmp"), false)], "no reply, no bytes, no claim");
+        assert_eq!(response(&dir, &a).result, Outcome::Ok(ok_reply()));
+        assert_eq!(listing(&dir), vec![(format!("{a}.res"), false)], "only the reply stays");
     }
 
     /// Review WR-03: a `<id>.res.tmp` that is a folder is not removed, and
@@ -1291,7 +885,7 @@ mod tests {
         let a = id(1);
         std::fs::write(dir.join(format!("{a}.req")), body(&a)).unwrap();
         std::fs::create_dir_all(dir.join(format!("{a}.res.tmp")).join("x")).unwrap();
-        serve_once(dir, || false, |_| (Ok(registry_reply(Vec::new())), Vec::new()));
+        serve_once(dir, || false, |_| (Ok(ok_reply()), Vec::new()));
         assert_eq!(listing(dir), vec![(format!("{a}.res.tmp"), false)], "no reply, no claim");
     }
 

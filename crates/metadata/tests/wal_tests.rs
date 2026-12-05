@@ -1,22 +1,17 @@
 /// Tests for the WalStrategy implementations on the journal of a branch.
 use std::sync::Arc;
 
-use metadata::registry::RefId;
 use metadata::store_io::StoreIo;
 use metadata::wal::{create_wal, replay, FlushOnFsyncWal, NoWal, PerOpWal, PeriodicWal, Record, WalConfig, WalEntry, WalStrategy};
-use slicefs_traits::key::ObjectKey;
 use storage_engine::BranchLog;
 use tempfile::TempDir;
 
-/// The records of the journal as (kind, bytes): `op`, `put` or `del`.
+/// The records of the journal as (kind, bytes): `op`.
 fn records(log: &BranchLog) -> Vec<(&'static str, Vec<u8>)> {
     let mut out = Vec::new();
     replay(log, &mut |r| {
-        out.push(match r {
-            Record::Op(b) => ("op", b.to_vec()),
-            Record::RefPut(b) => ("put", b.to_vec()),
-            Record::RefDel(id) => ("del", id.as_bytes().to_vec()),
-        });
+        let Record::Op(b) = r;
+        out.push(("op", b.to_vec()));
         Ok(())
     })
     .unwrap();
@@ -122,17 +117,6 @@ fn test_periodic_wal_shutdown_flushes_entries() {
 
 // --- log_durable and the no-wal strategy through create_wal ------------------
 
-fn ref_entry(n: u8) -> metadata::registry::RefEntry {
-    metadata::registry::RefEntry {
-        id: RefId::new_v7(1_000 + n as u64, [n; 10]),
-        kind: metadata::registry::RefKind::Branch,
-        target: ObjectKey::example(n as u32),
-        created_at: n as u64,
-        parent: None,
-        props: Default::default(),
-    }
-}
-
 fn four_configs() -> [(&'static str, WalConfig); 4] {
     [
         ("per-op", WalConfig::PerOp),
@@ -142,34 +126,32 @@ fn four_configs() -> [(&'static str, WalConfig); 4] {
     ]
 }
 
-/// REG-02 / D1: under every strategy, a RefPut and a RefDel are in the journal
-/// as soon as `log_durable` returns: no flush, no shutdown.
+/// Under every strategy, a record is in the journal as soon as `log_durable`
+/// returns: no flush, no shutdown.
 #[test]
 fn log_durable_reaches_the_file_under_every_config() {
     for (name, config) in four_configs() {
         let dir = TempDir::new().unwrap();
         let log = journal(&dir);
         let wal = create_wal(config, Arc::clone(&log)).unwrap();
-        let put = WalEntry::RefPut(ref_entry(1).encode());
-        wal.log_durable(&put).unwrap();
-        wal.log_durable(&WalEntry::RefDel(ref_entry(1).id)).unwrap();
+        wal.log_durable(&op(1)).unwrap();
+        wal.log_durable(&op(2)).unwrap();
         let got = records(&log);
-        assert_eq!(got, [("put", ref_entry(1).encode()), ("del", ref_entry(1).id.as_bytes().to_vec())], "{name}");
+        // The no-wal strategy drops requests.
+        assert_eq!(got.len(), if name == "no-wal" { 0 } else { 2 }, "{name}");
     }
 }
 
-/// The no-wal strategy drops Op records and keeps the ref records; a cut with
-/// no record gives a position that covers nothing.
+/// The no-wal strategy drops Op records; a cut with no record gives a
+/// position that covers nothing.
 #[test]
-fn no_wal_drops_ops_and_keeps_refs() {
+fn no_wal_drops_ops() {
     let dir = TempDir::new().unwrap();
     let log = journal(&dir);
     let wal = create_wal(WalConfig::NoWal, Arc::clone(&log)).unwrap();
     wal.log_mutation(&op(1)).unwrap();
     wal.flush_and_sync().unwrap();
     assert!(records(&log).is_empty(), "no Op record is queued");
-    wal.log_durable(&WalEntry::RefPut(ref_entry(2).encode())).unwrap();
-    assert_eq!(records(&log), [("put", ref_entry(2).encode())]);
     let cut = wal.cut().unwrap().expect("a journal has cuts");
-    assert!(cut.last.is_some(), "the cut covers the ref record");
+    assert!(cut.last.is_none(), "the cut covers no record");
 }

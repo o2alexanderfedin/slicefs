@@ -25,8 +25,7 @@ use metadata::store_io::{get_object, StoreIo};
 use metadata::xattr::fits_inline;
 use slicefs_traits::key::{ObjectKey, KEY_BYTES};
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
-use metadata::head::read_head;
-use metadata::registry::{RefId, Registry};
+use metadata::commit::read_head;
 use metadata::store::RefsInit;
 use metadata::wal::{create_wal, WalConfig};
 use storage::mem_shared::{MemShared, Switch};
@@ -112,7 +111,7 @@ fn fresh(rig: &Rig, pack: Option<usize>) -> (DictMetadataStore, Arc<ChunkStore>)
     let (cs, log) = open(rig, pack);
     let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::clone(&cs))));
     let mut meta = DictMetadataStore::new(io);
-    meta.attach_refs(RefsInit { owner: RefId::new_v7(1, [1; 10]), node_id: [7; 16], head: None, registry: Registry::new() });
+    meta.attach_refs(RefsInit { node_id: [7; 16], head: None, note: Vec::new() });
     meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     (meta, cs)
 }
@@ -123,12 +122,11 @@ fn fresh(rig: &Rig, pack: Option<usize>) -> (DictMetadataStore, Arc<ChunkStore>)
 fn reopen(rig: &Rig, pack: Option<usize>, want: &ObjectKey) -> (DictMetadataStore, Arc<ChunkStore>) {
     let (cs, log) = open(rig, pack);
     let commit = cs.branch_head().expect("the branch has a commit after the power loss");
-    let record = read_head(&cs, &commit).unwrap();
-    let head = record.head().expect("a head commit");
+    let head = read_head(&cs, &commit).unwrap();
     assert_eq!(&head.root, want, "the head of the branch is the last root that a commit returned");
     let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::clone(&cs))));
     let mut meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
-    meta.attach_refs(RefsInit { owner: head.owner, node_id: [7; 16], head: Some((head.commit, head.root)), registry: record.registry().unwrap() });
+    meta.attach_refs(RefsInit { node_id: [7; 16], head: Some((head.commit, head.root)), note: commit.note.clone() });
     meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
     (meta, cs)
 }

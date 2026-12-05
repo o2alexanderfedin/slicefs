@@ -25,7 +25,7 @@
 //! | 8 | a prolly node of the dir map | internal: children (8). Leaf: none |
 //! | 9 | a page of a manifest list, one object of at most 64 KiB | level 0: each content key (1). Higher levels: each page of the level below (9). The key ZERO (a put that failed) is no link |
 //! | 10 | the FORMAT text | none. Plan 41-16 |
-//! | 11 | the head record, one object: the root of a commit of a branch | the head commit (2), the tree root (3), and the commit of each ref of the checkpoint (2) |
+//! | 11 | retired: the head record of plans 41-17 to 41-29. The number is never used again | an object of this kind is `Corrupt` |
 
 /// A chunk of user data. It has no links.
 pub const K_CHUNK: u8 = 0;
@@ -50,7 +50,8 @@ pub const K_MAP_DIR: u8 = 8;
 pub const K_MANIFEST_PAGE: u8 = 9;
 /// The FORMAT text of the store.
 pub const K_FORMAT: u8 = 10;
-/// The head record.
+/// Retired (the head record of an earlier plan): the number is reserved and
+/// an object of this kind is `Corrupt` (`SliceRefs`).
 pub const K_HEAD: u8 = 11;
 
 /// The kind of the nodes of a map tree, from its place in the store.

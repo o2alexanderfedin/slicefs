@@ -17,7 +17,7 @@
 use std::path::PathBuf;
 
 use chunk_store::ChunkProfile;
-use metadata::registry::RefKind;
+use metadata::names::RefKind;
 use crate::content::SaltOpt;
 use clap::{Parser, Subcommand};
 

@@ -13,16 +13,13 @@ use std::sync::{Arc, Mutex};
 
 use crate::content::{self, Content};
 use chunk_store::ChunkProfile;
-use metadata::registry::{RefId, Registry};
+use metadata::names::RefId;
 use metadata::store::{DictMetadataStore, RefsInit};
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::{InodeMeta, InodeId, MetadataStore};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-
-/// The `name` property of the default branch that `seed` makes.
-const DEFAULT_BRANCH_NAME: &str = "main";
 
 /// M20: `seed` into a store that exists (its tag `sys/format` is there and
 /// its `segments/` already holds a segment).
@@ -40,7 +37,7 @@ const S_IFDIR: u32 = 0o040_000;
 /// - `<store_path>/pack/` and the other engine spaces — metadata nodes and
 ///   file content (the engine front of the chunk store)
 /// - the branch of this host (`--branch` names another) with its first commit,
-///   whose root is the head record
+///   whose root is the commit object
 ///
 /// `hash` is `--hash`: the write hash of the new objects (`None`: the
 /// store's recorded hash, blake3-256 for a new store). The chunk profile is
@@ -119,22 +116,26 @@ pub fn run_seed_full(
         println!("{line}");
     }
 
-    // The node ID of the header, and the ref that owns the store: a UUIDv7
-    // of the time now with 10 random bytes. The flags of the header are not
-    // decided here: the lines of `--format-line` are the caller's own.
+    // The node ID of the header. The flags of the header are not decided
+    // here: the lines of `--format-line` are the caller's own.
     let node_id = crate::header::read_parsed(store_path)?
         .and_then(|h| h.node())
         .ok_or("the store header has no node line")?;
-    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64;
-    let owner = RefId::new_v7(now_ms, content::random_bytes::<10>()?);
 
     // The branch of this host (the journal is in `local/`): the writer lease
-    // is taken here, and the first commit goes to this branch.
+    // is taken here, and the first commit goes to this branch. It is an engine
+    // branch of that name, and its properties are written once, into the note
+    // of its commits: a new ref ID, the kind branch, the name, the time.
     let branch = crate::host::selected_branch()?;
+    crate::roots::check_name(&branch)?;
+    let now = crate::roots::Now::read();
+    let mut props = metadata::names::Props::new(RefId::new_v7(now.ms, content::random_bytes::<10>()?), metadata::names::RefKind::Branch, now.secs);
+    props.name = Some(branch.clone());
+    let note = props.encode()?;
     let (node_io, log) = content::store_io_on_branch_unchecked(store_path, &branch, None)?;
     let io = Arc::new(Mutex::new(node_io));
     let meta_store = DictMetadataStore::new(io.clone());
-    meta_store.attach_refs(RefsInit { owner, node_id, head: None, registry: Registry::new() });
+    meta_store.attach_refs(RefsInit { node_id, head: None, note: note.clone() });
     let cs = Arc::clone(io.lock().unwrap().store());
     let sync = Arc::clone(&cs);
     meta_store.set_pre_root_sync(Arc::new(move || sync.sync().map_err(std::io::Error::other)));
@@ -153,21 +154,11 @@ pub fn run_seed_full(
     walk_dir(source_dir, 1, &meta_store, &cs)?;
 
     // Commit the metadata nodes into the chunk store; get the root key.
-    let root = meta_store.commit()?;
+    meta_store.commit()?;
 
-    // The head record is the root of the first commit of the branch.
+    // The commit object is the root of the first commit of the branch.
     let commit = meta_store.head_commit().ok_or("seed: the commit wrote no commit object")?;
-    // The one ref of the new store: the owner Branch (made by the commit,
-    // targeting the first commit, which has no parent) is the default branch,
-    // with the property `name` = `main`.
-    let mut registry = meta_store.registry();
-    let mut branch_ref = registry.get(&owner).cloned().ok_or("seed: the commit made no owner ref")?;
-    branch_ref.props.insert("name".to_string(), DEFAULT_BRANCH_NAME.to_string());
-    registry.apply_put(branch_ref);
-    registry.set_default(Some(owner));
-    let head = metadata::head::HeadRecord { owner, commit: Some(commit), root, checkpoint: registry.encode_checkpoint() };
-    let head_id = cs.put_kind(metadata::kinds::K_HEAD, &head.encode())?;
-    cs.commit_branch(&log, head_id, metadata::kinds::K_HEAD, &[], None)?;
+    cs.commit_branch(&log, chunk_store::ObjectId(commit.0), metadata::kinds::K_COMMIT, &note, None)?;
     cs.close()?;
 
     Ok(())
@@ -292,8 +283,8 @@ mod tests {
         let branch = crate::host::default_branch().unwrap();
         let (io, commit) = content::store_io_read_branch(store, &branch).expect("the branch opens");
         let cs = Arc::clone(io.store());
-        let head = metadata::head::read_head(&cs, &commit.expect("seed made a commit")).expect("the head record reads");
-        (Arc::new(Mutex::new(io)), head.head().expect("a head commit").root)
+        let head = metadata::commit::read_head(&cs, &commit.expect("seed made a commit")).expect("the head commit reads");
+        (Arc::new(Mutex::new(io)), head.root)
     }
 
     fn make_tempdir() -> TempDir {
@@ -321,10 +312,11 @@ mod tests {
         );
     }
 
-    /// Seed commits a head record to the branch of this host: it names a head
-    /// commit and the tree root, and the registry of the seed.
+    /// Seed commits the commit object to the branch of this host as the root of
+    /// its first engine commit, with the properties of the branch in the note:
+    /// the ID, the kind and the name of the branch.
     #[test]
-    fn test_seed_commits_a_head_record_to_the_branch() {
+    fn test_seed_commits_a_commit_object_with_the_properties_of_the_branch() {
         let store_dir = make_tempdir();
         let source_dir = make_tempdir();
 
@@ -333,10 +325,12 @@ mod tests {
         let branch = crate::host::default_branch().unwrap();
         let (io, commit) = content::store_io_read_branch(store_dir.path(), &branch).unwrap();
         let commit = commit.expect("the branch has a commit");
-        assert_eq!(commit.kind, metadata::kinds::K_HEAD, "the root of the commit is a head record");
-        let record = metadata::head::read_head(io.store(), &commit).unwrap();
-        assert!(record.head().is_some(), "the head record names a head commit");
-        assert_eq!(record.registry().unwrap().len(), 1, "the registry has the default branch of the seed");
+        assert_eq!(commit.kind, metadata::kinds::K_COMMIT, "the root of the commit is a commit object");
+        let head = metadata::commit::read_head(io.store(), &commit).unwrap();
+        assert_eq!(head.commit.0, commit.root.0, "the root is the head commit");
+        let props = metadata::names::Props::decode(&commit.note).expect("the note holds the properties");
+        assert_eq!((props.kind, props.name.as_deref()), (metadata::names::RefKind::Branch, Some(branch.as_str())));
+        assert_ne!(props.id, metadata::names::RefId::NIL);
     }
 
     /// Seed a directory with one file — content is retrievable via get_node.

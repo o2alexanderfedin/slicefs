@@ -39,9 +39,8 @@
 //!   keys of the directory for a scan; the tree reads and the reads of the
 //!   scanned entries run with no lock held.
 //!   The test flush hook and the unit-test read hook of a tree (`pmap`,
-//!   `Rank::Store`) and the ref verify hook (`ref_verify_hook`) are leaves:
-//!   each is cloned or taken out and called with no tree lock held (the
-//!   verify hook, with no store lock at all).
+//!   `Rank::Store`) are leaves: each is cloned or taken out and called with
+//!   no tree lock held.
 //!   The commit stats lock (`last_stats`, `Rank::Store`, untimed) is a leaf: it
 //!   is set once at the end of a successful commit and cloned by
 //!   `last_commit_stats`; no other store-rank lock and no I/O runs under it.
@@ -56,9 +55,7 @@ use crate::store_io::{NodeRead, NodeReader, NodeWrite, NodeWriter};
 use chunk_store::ChunkStore;
 use slicefs_traits::metadata::{DirEntry, InodeId, InodeMeta, MetaError, MetadataStore};
 
-use crate::commit::{Commit, MAX_MESSAGE, read_commit, write_commit};
-use crate::registry::{RefEntry, RefId, RefKind, Registry, CHECKPOINT_MARGIN, MAX_CHECKPOINT_BYTES, MAX_REFS};
-use crate::head::HeadRecord;
+use crate::commit::{Commit, MAX_MESSAGE, write_commit};
 use crate::store_io::StoreIo;
 use crate::pmap::{MapTree, Taken, TreeIo};
 use crate::wal::{Lsn, WalCut, WalEntry, WalError, WalStrategy};
@@ -120,7 +117,7 @@ pub enum CommitFault {
     BeforePreRootSync = 5,
     /// The commit object is written and its node write ended; the trees have
     /// no new roots and nothing is synced. A crash here leaves the previous
-    /// head and the whole registry, and a commit object that nothing names.
+    /// head, and a commit object that nothing names.
     AfterCommitObject = 6,
 }
 
@@ -377,141 +374,32 @@ pub struct DictMetadataStore {
     refs: sync::Mutex<RefState>,
     /// Test clock for the commit time, in Unix seconds (0: system time).
     clock_override: AtomicU64,
-    /// Test hook of a raw-hash `put_ref` (between the closure verify and the
-    /// publish) and of `put_ref_fresh` (before the publish)
-    /// (`test_set_ref_verify_hook`). A leaf lock: the hook is cloned
-    /// out and called with no lock held.
-    ref_verify_hook: sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
-/// A copy of the registry, the head and the registry epoch, taken under one
-/// `refs` lock hold (see [`DictMetadataStore::gc_capture`]).
-pub struct GcCapture {
-    pub registry: Registry,
-    pub head: Option<(ObjectKey, ObjectKey)>,
-    pub epoch: u64,
-}
-
-/// What a commit needs to name itself: the owner ref, the node id and the
-/// head (commit key, tree key). A store made by `new` or `load_from_root`
-/// is detached (owner NIL, node zero, no head) until `attach_refs`.
+/// What a commit needs to name itself: the node id and the head (commit key,
+/// tree key), and the note of the branch (the properties of the ref, see
+/// `names::Props`), which each commit copies. A store made by `new` or
+/// `load_from_root` is detached (node zero, no head, no note) until
+/// `attach_refs`.
 struct RefState {
-    owner: RefId,
     node_id: [u8; 16],
     head: Option<(ObjectKey, ObjectKey)>,
-    /// The refs of the store; every `RootUpdate` carries a checkpoint of it.
-    /// Empty when detached.
-    registry: Registry,
-    /// Grows by 1 on every `put_ref` and `del_ref` (a GC skip reads it).
-    epoch: u64,
-    /// Loaded by `load_from_root` and not attached yet: the store on disk
-    /// may have refs that this empty registry does not hold, so a commit
-    /// (its checkpoint would drop them) and a ref change are refused.
-    needs_attach: bool,
+    note: Vec<u8>,
 }
 
 impl RefState {
     fn detached() -> Self {
-        RefState { owner: RefId::NIL, node_id: [0; 16], head: None, registry: Registry::new(), epoch: 0, needs_attach: false }
+        RefState { node_id: [0; 16], head: None, note: Vec::new() }
     }
 }
 
-/// What `DictMetadataStore::attach_refs` sets: the ref that owns the store,
-/// the node ID of the store (every commit object carries it) and its head,
-/// as `(commit key, tree key)`, and the registry that the last `RootUpdate`
-/// held.
+/// What `DictMetadataStore::attach_refs` sets: the node ID of the store (every
+/// commit object carries it), its head as `(commit key, tree key)`, and the
+/// note of the branch that each engine commit copies.
 pub struct RefsInit {
-    pub owner: RefId,
     pub node_id: [u8; 16],
     pub head: Option<(ObjectKey, ObjectKey)>,
-    pub registry: Registry,
-}
-
-/// Why `put_ref` or `del_ref` refused a change. The memory registry does not
-/// change. Every variant but `Store` writes no record; a `Store` error of a
-/// failed write-log sync may leave the record on disk, so the change may or
-/// may not survive a crash before the next commit (whose checkpoint settles it).
-#[derive(Debug, thiserror::Error)]
-pub enum RefChangeError {
-    /// The owner ref follows the head commit: only a commit moves it, and
-    /// it is never deleted (a store whose owner ref is gone or names another
-    /// commit does not mount).
-    #[error("registry change refused: ref {0} is the owner ref of this store; only a commit moves it")]
-    OwnerRef(RefId),
-    /// The default ref is not deleted.
-    #[error("registry change refused: ref {0} is the default ref")]
-    DefaultRef(RefId),
-    /// A ref target must be a commit object that the store holds (D3).
-    #[error(
-        "registry change refused: ref {id}{name}: target {target} is not a commit: {reason}",
-        name = name_suffix(name),
-        target = target.to_hex()
-    )]
-    NotACommit { id: RefId, name: Option<String>, target: ObjectKey, reason: String },
-    /// The commit of a raw-hash target is not whole: an object of its state
-    /// (a tree node, a manifest, a content object or a chunk) is missing or
-    /// damaged. A ref to it would point at lost data. Nothing changes
-    /// (protocol C step 3, phase 32). A read I/O error, a store wait
-    /// timeout or an index read error of a chunk check during the verify is
-    /// `Store` instead (review IN-06).
-    #[error(
-        "registry change refused: ref {id}{name}: target {target} is not whole in the store: {reason}",
-        name = name_suffix(name),
-        target = target.to_hex()
-    )]
-    TargetUnresolved { id: RefId, name: Option<String>, target: ObjectKey, reason: String },
-    /// A GC runs, and the target is neither the head commit nor the target
-    /// of a ref: the GC took its roots before this ref, so it may sweep
-    /// objects of the target. Nothing changes; retry after the GC (protocol
-    /// C, phase 32 research A2). `put_ref` gives it for a raw-hash target;
-    /// `put_ref_fresh` gives it when a GC began after `s0` and still runs at
-    /// the publish.
-    #[error(
-        "registry change refused: ref {id}{name}: a GC is running and target {target} is not the head and no ref names it; retry after the GC",
-        name = name_suffix(name),
-        target = target.to_hex()
-    )]
-    GcRunning { id: RefId, name: Option<String>, target: ObjectKey },
-    /// The GC state changed before the write of the ref, and no GC runs now
-    /// (else the error is `GcRunning`). `put_ref`: a GC began (and maybe
-    /// ended) during each of the verifies of a raw-hash target, so it gave
-    /// up at its retry limit (review WR-03, phase 32). `put_ref_fresh`: a GC
-    /// began after `s0` and ended before the publish. Nothing changes; retry
-    /// later.
-    #[error(
-        "registry change refused: ref {id}{name}: the GC state changed before the write of the ref to target {target} (a GC began or ran); retry later",
-        name = name_suffix(name),
-        target = target.to_hex()
-    )]
-    GcChangedDuringVerify { id: RefId, name: Option<String>, target: ObjectKey },
-    /// The store has no write log: the change would live in memory only.
-    #[error("registry change refused: this store has no write log")]
-    NoWriteLog,
-    /// The store was loaded with `load_from_root` and has no registry
-    /// attached (`attach_refs`).
-    #[error("registry change refused: this store has no registry attached")]
-    NotAttached,
-    /// The registry holds `MAX_REFS` refs already.
-    #[error("registry change refused: the registry holds {max} refs, the most it can hold")]
-    TooManyRefs { max: usize },
-    /// The checkpoint would be over `MAX_CHECKPOINT_BYTES`.
-    #[error("registry change refused: the registry checkpoint would be {len} bytes, over {max}")]
-    CheckpointTooLarge { len: usize, max: usize },
-    /// `update_ref` found no ref with this ID.
-    #[error("registry change refused: no ref {0}")]
-    NoRef(RefId),
-    /// The change function of `update_ref` refused the change; the text is
-    /// its own.
-    #[error("{0}")]
-    Refused(String),
-    /// An entry over the limits, or a write-log error.
-    #[error(transparent)]
-    Store(#[from] MetaError),
-}
-
-/// ` (name)` for the text of an error about a ref with a `name`, else empty.
-fn name_suffix(name: &Option<String>) -> String {
-    name.as_ref().map_or_else(String::new, |n| format!(" ({n})"))
+    pub note: Vec<u8>,
 }
 
 impl DictMetadataStore {
@@ -583,7 +471,6 @@ impl DictMetadataStore {
             last_stats: lk(CommitStats::default()),
             refs: lk(RefState::detached()),
             clock_override: AtomicU64::new(0),
-            ref_verify_hook: lk(None),
         }
     }
 }
@@ -1311,13 +1198,6 @@ impl DictMetadataStore {
         let message = message.filter(|m| !m.is_empty());
         let started = std::time::Instant::now();
         let serial = self.commit_lock.lock();
-        // A store loaded from a root with no registry attached: its root
-        // record would carry an empty registry and drop every ref.
-        if self.wal_handle().is_some() && self.refs.lock().needs_attach {
-            return Err(MetaError::Corrupted(
-                "commit refused: the store was loaded from a root and has no registry attached".into(),
-            ));
-        }
         // Wait out a running tree flush, and stop new ones until the roots of
         // this commit are installed. The lock is not held across the cut: the
         // cut takes locks of the file system that rank below it.
@@ -1458,10 +1338,10 @@ impl DictMetadataStore {
         // the tree of the head commit (CMT-02), there is no new commit object
         // and the head stays; the root record is still installed, so the log
         // generation closes and the older segments go.
-        let (owner, commit_key, commit_time, parent) = {
+        let (commit_key, commit_time, parent) = {
             let r = self.refs.lock();
             match r.head {
-                Some((c, t)) if t == root_digest => (r.owner, c, None, None),
+                Some((c, t)) if t == root_digest => (c, None, None),
                 head => {
                     let commit = Commit {
                         tree: root_digest,
@@ -1470,39 +1350,12 @@ impl DictMetadataStore {
                         node: r.node_id,
                         message: p.message.take(),
                     };
-                    let owner = r.owner;
                     drop(r);
                     let parent = commit.parents.first().copied();
-                    (owner, write_commit(&mut w, &commit), Some(commit.time), parent)
+                    (write_commit(&mut w, &commit), Some(commit.time), parent)
                 }
             }
         };
-        // `commit_lock` (`_serial`) is held from the cut to here, and every
-        // registry change takes it: this copy is the registry of the root
-        // record, and the live registry becomes it once the root is logged.
-        // A changing commit moves the owner ref to the new commit in the same
-        // checkpoint, so the head and the owner ref never disagree.
-        let mut registry = self.refs.lock().registry.clone();
-        // Every root record carries the commit time in the high-water time
-        // (an unchanged-tree commit too), so the highest time the registry
-        // has seen survives a reload and never goes down.
-        registry.note_time(commit_time.unwrap_or_else(|| self.now_secs()));
-        if let Some(time) = commit_time
-            && owner != RefId::NIL
-        {
-            let entry = match registry.get(&owner) {
-                Some(e) => RefEntry { target: commit_key, ..e.clone() },
-                None => RefEntry {
-                    id: owner,
-                    kind: RefKind::Branch,
-                    target: commit_key,
-                    created_at: time,
-                    parent: None,
-                    props: Default::default(),
-                },
-            };
-            registry.apply_put(entry);
-        }
         w.result().map_err(|e| MetaError::Corrupted(format!("commit: node write failed: {e}")))?;
         self.injected_fault(CommitFault::AfterCommitObject)?;
         self.injected_fault(CommitFault::BeforeSync)?;
@@ -1544,13 +1397,11 @@ impl DictMetadataStore {
         if let Some(wal) = &p.wal {
             match &p.cut {
                 Some(cut) => {
-                    // The registry goes into every head record: the head is the
-                    // one object that holds the refs.
-                    let head = HeadRecord { owner, commit: Some(commit_key), root: root_digest, checkpoint: registry.encode_checkpoint() };
-                    let head_id = cs
-                        .put_kind(crate::kinds::K_HEAD, &head.encode())
-                        .map_err(|e| MetaError::Corrupted(format!("commit: head write failed: {e}")))?;
-                    wal.commit_head(cut, &cs, head_id, &[])
+                    // The root of the engine commit is the commit object. The
+                    // note of the branch (its properties) is copied into each
+                    // commit, so a branch keeps its properties.
+                    let note = self.refs.lock().note.clone();
+                    wal.commit_head(cut, &cs, chunk_store::ObjectId(commit_key.0), &note)
                         .map_err(|e| MetaError::Corrupted(format!("commit: head write failed: {e}")))?;
                     self.wal_fail_cleared.fetch_max(p.fail_seq, Ordering::SeqCst);
                 }
@@ -1568,10 +1419,6 @@ impl DictMetadataStore {
         {
             let mut r = self.refs.lock();
             r.head = Some((commit_key, root_digest));
-            // `note_time` takes only the `refs` lock: one that ran since the
-            // copy above must not be lost, the high-water time never goes down.
-            registry.note_time(r.registry.high_water());
-            r.registry = registry;
         }
         self.committed_changes.store(p.changes, Ordering::Relaxed);
         let trees = vec![manifest_stats, refcount_stats, xattr_stats, inode_stats, dir_stats];
@@ -1601,288 +1448,6 @@ impl DictMetadataStore {
         *self.last_root.lock()
     }
 
-    /// Put a ref (or replace the ref with the same id), durable before this
-    /// returns: the `RefPut` record is written and synced under every `--wal`
-    /// strategy (D1). Takes `commit_lock`, so it waits for a running commit and
-    /// never lands between a cut and its root segment. Refused, and nothing
-    /// changes, when the write log is marked failed or the entry does not fit
-    /// the checkpoint. Refused with no write log (`NoWriteLog`) and on a
-    /// store loaded from a root that is not attached (`NotAttached`).
-    ///
-    /// The owner ref may only be put at the head commit (`OwnerRef`). The
-    /// target must be a commit object of the store (`NotACommit`).
-    ///
-    /// While a GC runs (`ChunkStore::gc_state`), a target that is the head
-    /// commit or the target of a ref in the registry is made as always: its
-    /// objects are roots of the GC, or were put during it. Any other target (a
-    /// raw commit hash) is refused with `GcRunning`: the GC took its roots
-    /// before this ref, and a sweep may delete part of the commit's state.
-    /// The check runs under `commit_lock`; retry after the GC. Such a target
-    /// is verified with no lock and published only if no GC began meanwhile;
-    /// if a GC began during each of two verifies and none runs now, the
-    /// error is `GcChangedDuringVerify` (retry later).
-    ///
-    /// Never call this (or `del_ref`) from inside a commit: `commit_lock` is
-    /// `Rank::Rename` and a second take panics in debug builds.
-    pub fn put_ref(&self, entry: RefEntry) -> Result<(), RefChangeError> {
-        entry.validate().map_err(|e| MetaError::Corrupted(format!("registry change refused: {e}")))?;
-        // A commit object never changes, so it is read before the lock.
-        let name = entry.props.get("name").cloned();
-        let commit = read_commit(&mut self.reader(), &entry.target).map_err(|e| RefChangeError::NotACommit {
-            id: entry.id,
-            name: name.clone(),
-            target: entry.target,
-            reason: e.to_string(),
-        })?;
-        let record = WalEntry::RefPut(entry.encode());
-        // Protocol C. A target that the head or a ref names is safe: it is
-        // published as it is. Any other target is verified with no lock held
-        // and published only if no GC began or ran since (`gc_state` equal to
-        // the state read before the verify). The start of a GC comes before the
-        // `commit_cut` of that GC, which takes `commit_lock`; so a recheck
-        // under `commit_lock` that sees the same state either publishes
-        // before the capture of that GC or sees the GC. A changed state
-        // gives one more verify, then `GcRunning` (a GC runs) or
-        // `GcChangedDuringVerify` (none runs now).
-        let gc_running = || RefChangeError::GcRunning { id: entry.id, name: name.clone(), target: entry.target };
-        let mut verified: Option<chunk_store::GcState> = None;
-        let mut verifies = 0u8;
-        loop {
-            {
-                let _serial = self.commit_lock.lock();
-                let named = self.put_checks(&entry)?;
-                // `refs` is released: the state probe takes the chunk-store lock.
-                if named || verified.is_some_and(|s0| self.cs.gc_state() == s0) {
-                    return self.publish_put(&record, entry);
-                }
-            }
-            if verifies == 2 {
-                // The retry limit. Say what happened: a GC still runs, or
-                // the state changed during the verify and no GC runs now.
-                if self.cs.gc_state().active {
-                    return Err(gc_running());
-                }
-                return Err(RefChangeError::GcChangedDuringVerify { id: entry.id, name: name.clone(), target: entry.target });
-            }
-            let s0 = self.cs.gc_state();
-            if s0.active {
-                return Err(gc_running());
-            }
-            crate::gc::verify_closure(&self.cs, &entry.target, &commit.tree).map_err(|e| match e {
-                // A read I/O error or a store wait timeout: the store was
-                // busy or failed, the target is not known to be lost.
-                MetaError::Io(e) => RefChangeError::Store(MetaError::Io(e)),
-                e => RefChangeError::TargetUnresolved { id: entry.id, name: name.clone(), target: entry.target, reason: e.to_string() },
-            })?;
-            let hook = self.ref_verify_hook.lock().clone();
-            if let Some(hook) = hook {
-                hook();
-            }
-            verified = Some(s0);
-            verifies += 1;
-        }
-    }
-
-    /// Put a ref whose target is a commit that the caller made just now,
-    /// durable before this returns (as `put_ref`): the fresh-target form of
-    /// protocol C (research F1, phase 35), for `root create` during a GC.
-    ///
-    /// Precondition: every object that `entry.target` reaches was put (a new
-    /// write or a dedup hit) after the caller read `s0` with
-    /// `ChunkStore::gc_state`. So there is no verify walk.
-    ///
-    /// Under `commit_lock`, the ref is published when its target is the head
-    /// or the target of a ref (as `put_ref`), or when `gc_state()` still
-    /// equals `s0`. This is safe:
-    /// - A GC ran at `s0`, and it is the same run now (`begun` did not
-    ///   change). Each object of the target was put after the start of
-    ///   that run, and a put (also a dedup hit) goes to its touched set, so
-    ///   its sweep keeps the object. The next GC sees the ref (below).
-    /// - No GC ran at `s0`, and none began. A later GC start comes after
-    ///   this check, and the `commit_cut` of that GC waits for
-    ///   `commit_lock`; its capture of the registry then has the ref.
-    /// - A partitioned GC starts once for each part, so a part
-    ///   that begins after `s0` changes `begun`, and the publish is refused.
-    ///
-    /// Else nothing changes, and the error is `GcRunning` when a GC runs now,
-    /// `GcChangedDuringVerify` when none runs: the caller makes the commit
-    /// again with a new `s0`. The other refusals are those of `put_ref`. The
-    /// verify hook (`test_set_ref_verify_hook`) runs once, with no lock held,
-    /// before `commit_lock`.
-    pub fn put_ref_fresh(&self, entry: RefEntry, s0: chunk_store::GcState) -> Result<(), RefChangeError> {
-        entry.validate().map_err(|e| MetaError::Corrupted(format!("registry change refused: {e}")))?;
-        let name = entry.props.get("name").cloned();
-        read_commit(&mut self.reader(), &entry.target).map_err(|e| RefChangeError::NotACommit {
-            id: entry.id,
-            name: name.clone(),
-            target: entry.target,
-            reason: e.to_string(),
-        })?;
-        let record = WalEntry::RefPut(entry.encode());
-        let hook = self.ref_verify_hook.lock().clone();
-        if let Some(hook) = hook {
-            hook();
-        }
-        let _serial = self.commit_lock.lock();
-        let named = self.put_checks(&entry)?;
-        // `refs` is released: the state probe takes the chunk-store lock.
-        let now = self.cs.gc_state();
-        if named || now == s0 {
-            return self.publish_put(&record, entry);
-        }
-        if now.active {
-            return Err(RefChangeError::GcRunning { id: entry.id, name, target: entry.target });
-        }
-        Err(RefChangeError::GcChangedDuringVerify { id: entry.id, name, target: entry.target })
-    }
-
-    /// The checks of a put of `entry`, with `commit_lock` held: the owner
-    /// ref, the ref count and the checkpoint size. Returns true when the
-    /// head or a ref names the target.
-    fn put_checks(&self, entry: &RefEntry) -> Result<bool, RefChangeError> {
-        let r = self.refs.lock();
-        let named = r.head.map(|(c, _)| c) == Some(entry.target) || r.registry.iter().any(|e| e.target == entry.target);
-        if r.owner != RefId::NIL && entry.id == r.owner && r.head.map(|(c, _)| c) != Some(entry.target) {
-            return Err(RefChangeError::OwnerRef(entry.id));
-        }
-        // The head record carries the whole checkpoint: it must fit one
-        // engine object (review WR-04).
-        let old = r.registry.get(&entry.id);
-        if old.is_none() && r.registry.len() >= MAX_REFS {
-            return Err(RefChangeError::TooManyRefs { max: MAX_REFS });
-        }
-        let len = r.registry.checkpoint_len() - old.map_or(0, |e| 4 + e.encoded_len()) + 4 + entry.encoded_len();
-        if len > MAX_CHECKPOINT_BYTES - CHECKPOINT_MARGIN {
-            return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES - CHECKPOINT_MARGIN });
-        }
-        Ok(named)
-    }
-
-    /// Write the `RefPut` `record` of `entry` and apply it, with
-    /// `commit_lock` held and `refs` released.
-    fn publish_put(&self, record: &WalEntry, entry: RefEntry) -> Result<(), RefChangeError> {
-        self.log_registry_change(record)?;
-        let mut r = self.refs.lock();
-        r.registry.apply_put(entry);
-        r.epoch += 1;
-        Ok(())
-    }
-
-    /// Change the ref `id` with `f`, durable before this returns (one synced
-    /// `RefPut`, as `put_ref`), and return the new entry. Under `commit_lock`,
-    /// `f` gets a copy of the entry that the registry has at the write. So a
-    /// commit that moved the owner ref after the caller looked cannot make
-    /// the change fail with `OwnerRef` (research F12, phase 35): use it for a
-    /// change of the properties or the kind of a ref.
-    ///
-    /// Refused, and nothing changes: no ref `id` (`NoRef`); an error of `f`
-    /// (`Refused`, with the text of `f`); a change of the target; an entry
-    /// that does not validate or does not fit the checkpoint; and every
-    /// refusal of the write (see `put_ref`). The target stays the target
-    /// that the registry has, so the ref names state that a ref names
-    /// already: no GC check and no closure walk is needed.
-    ///
-    /// Never call this from inside a commit (see `put_ref`), and never from
-    /// `f`: `f` runs with `commit_lock` and the registry lock held.
-    pub fn update_ref(&self, id: &RefId, f: impl FnOnce(&mut RefEntry) -> Result<(), String>) -> Result<RefEntry, RefChangeError> {
-        let _serial = self.commit_lock.lock();
-        let entry = {
-            let r = self.refs.lock();
-            let old = r.registry.get(id).ok_or(RefChangeError::NoRef(*id))?;
-            let mut entry = old.clone();
-            f(&mut entry).map_err(RefChangeError::Refused)?;
-            if entry.id != *id || entry.target != old.target {
-                return Err(RefChangeError::Refused(format!("registry change refused: ref {id}: update_ref does not change the target of a ref")));
-            }
-            entry.validate().map_err(|e| MetaError::Corrupted(format!("registry change refused: {e}")))?;
-            let len = r.registry.checkpoint_len() - (4 + old.encoded_len()) + 4 + entry.encoded_len();
-            if len > MAX_CHECKPOINT_BYTES {
-                return Err(RefChangeError::CheckpointTooLarge { len, max: MAX_CHECKPOINT_BYTES });
-            }
-            entry
-        };
-        // `refs` is released: the write takes it.
-        self.log_registry_change(&WalEntry::RefPut(entry.encode()))?;
-        let mut r = self.refs.lock();
-        r.registry.apply_put(entry.clone());
-        r.epoch += 1;
-        Ok(entry)
-    }
-
-    /// Delete a ref, durable before this returns (see `put_ref`). Returns
-    /// whether the ref was present. The owner ref (`OwnerRef`) and the
-    /// default ref (`DefaultRef`) are not deleted.
-    pub fn del_ref(&self, id: &RefId) -> Result<bool, RefChangeError> {
-        let record = WalEntry::RefDel(*id);
-        let _serial = self.commit_lock.lock();
-        {
-            let r = self.refs.lock();
-            if r.owner != RefId::NIL && *id == r.owner {
-                return Err(RefChangeError::OwnerRef(*id));
-            }
-            if r.registry.default_ref() == Some(*id) {
-                return Err(RefChangeError::DefaultRef(*id));
-            }
-        }
-        self.log_registry_change(&record)?;
-        let mut r = self.refs.lock();
-        r.epoch += 1;
-        Ok(r.registry.apply_del(id))
-    }
-
-    /// The write of a registry record, with `commit_lock` held. A failed
-    /// append or sync marks the log failed, as a failed request record does:
-    /// its tail may not be readable, and the next commit is the way back.
-    /// After a failed sync the record may still be on disk: the change may
-    /// or may not survive a crash before the next commit.
-    fn log_registry_change(&self, record: &WalEntry) -> Result<(), RefChangeError> {
-        if self.refs.lock().needs_attach {
-            return Err(RefChangeError::NotAttached);
-        }
-        let Some(w) = self.wal_handle() else {
-            return Err(RefChangeError::NoWriteLog);
-        };
-        if self.wal_fail_seq.load(Ordering::SeqCst) != self.wal_fail_cleared.load(Ordering::SeqCst) {
-            return Err(MetaError::Corrupted(
-                "registry change refused: an earlier write-log append failed; nothing is durable until the next commit".into(),
-            ).into());
-        }
-        if let Err(e) = w.log_durable(record) {
-            self.note_wal_failure(&e);
-            return Err(MetaError::Corrupted(format!("registry change not written: {e}")).into());
-        }
-        Ok(())
-    }
-
-    /// A copy of the registry.
-    pub fn registry(&self) -> Registry {
-        self.refs.lock().registry.clone()
-    }
-
-    /// Grows by 1 on every `put_ref` and `del_ref`.
-    pub fn registry_epoch(&self) -> u64 {
-        self.refs.lock().epoch
-    }
-
-    /// The high-water time of the registry, in Unix seconds: the highest time
-    /// it has seen (see `Registry::high_water`).
-    pub fn high_water(&self) -> u64 {
-        self.refs.lock().registry.high_water()
-    }
-
-    /// Raise the high-water time to `t` when `t` is larger. The expiry pass
-    /// calls it with its `now`. It becomes durable at the next commit; no
-    /// record is written here.
-    pub fn note_time(&self, t: u64) {
-        self.refs.lock().registry.note_time(t);
-    }
-
-    /// The ref this store is attached to as its owner; `RefId::NIL` for a
-    /// store made by `new` that has not been attached.
-    pub fn owner(&self) -> RefId {
-        self.refs.lock().owner
-    }
-
     /// The head commit: the commit object of the last commit (or of the
     /// head this store was attached to). `None` before the first commit of
     /// a detached store.
@@ -1890,36 +1455,10 @@ impl DictMetadataStore {
         self.refs.lock().head.map(|(c, _)| c)
     }
 
-    /// The GC roots of the live store: every ref of the registry and the head
-    /// commit (see `Registry::gc_roots`). The registry and the head are
-    /// copied under the `refs` lock; the commit objects are read after it is
-    /// released, so no I/O runs under the lock. An error (a registry commit
-    /// that is missing or does not decode) means no GC may run.
-    pub fn gc_roots(&self) -> Result<crate::gc::GcRoots, MetaError> {
-        let c = self.gc_capture();
-        self.gc_roots_from(&c.registry, &c)
-    }
-
-    /// Copy the registry, the head and the registry epoch under the `refs`
-    /// lock. No I/O. The online GC calls it inside its gate hold, after
-    /// `commit_cut`, so the copy is ordered after every `put_ref` that passed
-    /// its GC recheck before the GC began. The head tree and the epoch are
-    /// what the online-GC skip compares a later state with, so a change after
-    /// the capture is never hidden.
-    pub fn gc_capture(&self) -> GcCapture {
-        let r = self.refs.lock();
-        GcCapture { registry: r.registry.clone(), head: r.head, epoch: r.epoch }
-    }
-
-    /// The GC roots of a capture: every entry of `floor` (the first capture
-    /// of a GC run), every entry of the capture not in the floor, and the
-    /// head of the capture. Reads the commit objects with no lock held.
-    pub fn gc_roots_from(&self, floor: &Registry, c: &GcCapture) -> Result<crate::gc::GcRoots, MetaError> {
-        let mut io = self.reader();
-        let mounted = c.head.as_ref().map(|(commit, tree)| (commit, tree));
-        c.registry
-            .gc_roots_with_floor(floor, mounted, &mut io)
-            .map_err(|e| MetaError::Corrupted(format!("GC roots: {e}")))
+    /// The note that each engine commit of this store carries: the properties
+    /// of its branch (see `names::Props`).
+    pub fn note(&self) -> Vec<u8> {
+        self.refs.lock().note.clone()
     }
 
     /// Commit and return the head commit key (CMT-02): when the tree did not
@@ -1931,27 +1470,14 @@ impl DictMetadataStore {
         self.head_commit().ok_or_else(|| MetaError::Corrupted("commit: no head commit after a commit".into()))
     }
 
-    /// Make this store the state of the ref `init.owner` with head
-    /// `init.head`. A mount calls it after `load_from_root`, before the
-    /// write log is set.
+    /// Make this store the state of a branch with head `init.head`, node id
+    /// `init.node_id` and note `init.note`. A mount calls it after
+    /// `load_from_root`, before the write log is set.
     pub fn attach_refs(&self, init: RefsInit) {
         let mut r = self.refs.lock();
-        r.owner = init.owner;
         r.node_id = init.node_id;
         r.head = init.head;
-        r.registry = init.registry;
-        r.needs_attach = false;
-    }
-
-    /// Run `f` in a raw-hash `put_ref` after the closure verify and before
-    /// `commit_lock` is taken for the publish, and in `put_ref_fresh` before
-    /// `commit_lock`; `None` removes it. A GC run
-    /// inside it takes `commit_lock` through a commit, which is not
-    /// re-entrant, so the hook must run with no lock held. It runs once per
-    /// verify (so twice when the recheck sees a GC that began).
-    #[doc(hidden)]
-    pub fn test_set_ref_verify_hook(&self, f: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *self.ref_verify_hook.lock() = f;
+        r.note = init.note;
     }
 
     /// Set the clock of the commit time to `unix_secs` (0: the system
@@ -2748,9 +2274,8 @@ impl DictMetadataStore {
             commit_fault: std::sync::atomic::AtomicU8::new(0),
             last_root: lk(Some(*root)),
             last_stats: lk(CommitStats::default()),
-            refs: lk(RefState { needs_attach: true, ..RefState::detached() }),
+            refs: lk(RefState::detached()),
             clock_override: AtomicU64::new(0),
-            ref_verify_hook: lk(None),
         })
     }
 }

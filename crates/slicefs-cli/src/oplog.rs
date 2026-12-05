@@ -212,9 +212,7 @@ pub struct ReplayStats {
 }
 
 /// Replay the write log (the journal of the branch) on `fs`, which holds the
-/// last committed head: what a mount does before it commits. The ref records
-/// of the journal are not replayed here: the mount applied them to the
-/// registry when it read the head.
+/// last committed head: what a mount does before it commits.
 ///
 /// It streams the journal: each record is applied before the next is read,
 /// so memory does not grow with the log (#106). After it the write log of `fs`
@@ -228,7 +226,6 @@ pub fn replay_log(fs: &SliceFsFilesystem, log: &storage_engine::BranchLog) -> Re
             failed = Some(e.clone());
             metadata::wal::WalError::Io(std::io::Error::other(e))
         }),
-        Journal::RefPut(_) | Journal::RefDel(_) => Ok(()),
     });
     if let Some(e) = failed {
         return Err(e);
@@ -236,8 +233,7 @@ pub fn replay_log(fs: &SliceFsFilesystem, log: &storage_engine::BranchLog) -> Re
     let last = r.map_err(|e| format!("failed to read the write log: {e}"))?;
     let mut stats = replayer.finish();
     stats.last = last;
-    // Every record up to `last` was applied (the requests here, the ref records
-    // when the registry was read): the next commit covers them, so they are not
+    // Every record up to `last` was applied: the next commit covers them, so they are not
     // replayed a second time.
     fs.meta().note_replayed(last);
     Ok(stats)

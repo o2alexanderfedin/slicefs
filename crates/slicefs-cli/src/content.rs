@@ -506,6 +506,32 @@ pub fn store_io_on_branch_unchecked(
     Ok((metadata::store_io::StoreIo::new(store, o.content).with_tree_salt(o.salt), o.log))
 }
 
+/// The refs of `store` as the engine has them (`metadata::names::RefMap`). The
+/// header check comes first: `Want::Write` for a command that makes or deletes
+/// a ref (a store that this build may not write is refused), else `Want::Read`.
+/// The map takes no lease and no lock: a ref change is one swap of the engine,
+/// so it is safe beside a mount.
+pub fn ref_map(store: &Path) -> std::io::Result<metadata::names::RefMap> {
+    ref_map_for(store, false)
+}
+
+/// [`ref_map`] for a command that changes refs.
+pub fn ref_map_for_write(store: &Path) -> std::io::Result<metadata::names::RefMap> {
+    ref_map_for(store, true)
+}
+
+fn ref_map_for(store: &Path, write: bool) -> std::io::Result<metadata::names::RefMap> {
+    require_store(store).map_err(std::io::Error::other)?;
+    let opened = header::check(store, if write { Want::Write } else { Want::Read })?;
+    let header = opened.header.as_ref();
+    let salt = header.and_then(Header::boundary_salt);
+    let node = header.and_then(Header::node).ok_or_else(|| std::io::Error::other("the store header has no node line"))?;
+    let hasher = hasher_of(store, header)?;
+    let opts = front_options(hasher, header, false);
+    let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt))
+}
+
 /// The node store of the branch `branch` for reading only: a reader of its
 /// head commit (`Reader::open_branch`), and the head commit. `None` for the
 /// commit: the branch has no commit. The header check comes first

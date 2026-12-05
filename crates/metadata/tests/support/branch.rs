@@ -5,8 +5,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use metadata::head::{read_head, Head};
-use metadata::registry::{RefEntry, Registry};
+use metadata::commit::{read_head, Head};
 use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{create_wal, replay, Record, WalConfig};
@@ -25,9 +24,6 @@ pub fn store_on(dir: &Path, config: WalConfig) -> DictMetadataStore {
 pub struct View {
     /// The head of the last commit of the branch (`None`: no commit).
     pub head: Option<Head>,
-    /// The registry of that head record, with the ref records of the journal
-    /// applied in order.
-    pub registry: Registry,
     /// The requests of the journal that no commit covers, in order.
     pub ops: Vec<Vec<u8>>,
 }
@@ -41,26 +37,15 @@ pub fn view(meta: &DictMetadataStore) -> View {
 
 /// The [`View`] of the branch that `cs` writes, with the journal `log`.
 pub fn view_of(cs: &chunk_store::ChunkStore, log: &BranchLog) -> View {
-    let (head, mut registry) = match cs.branch_head() {
-        Some(commit) => {
-            let record = read_head(cs, &commit).unwrap();
-            (record.head(), record.registry().unwrap())
-        }
-        None => (None, Registry::new()),
-    };
+    let head = cs.branch_head().map(|commit| read_head(cs, &commit).unwrap());
     let mut ops = Vec::new();
     replay(log, &mut |r| {
-        match r {
-            Record::RefPut(bytes) => registry.apply_put(RefEntry::decode(bytes).unwrap()),
-            Record::RefDel(id) => {
-                registry.apply_del(&id);
-            }
-            Record::Op(bytes) => ops.push(bytes.to_vec()),
-        }
+        let Record::Op(bytes) = r;
+        ops.push(bytes.to_vec());
         Ok(())
     })
     .unwrap();
-    View { head, registry, ops }
+    View { head, ops }
 }
 
 /// What a mount does after a close: open the branch `main` of `dir`, read the
@@ -72,10 +57,11 @@ pub fn reload(dir: &Path) -> DictMetadataStore {
     let cs = Arc::clone(io.store());
     let io = Arc::new(Mutex::new(io));
     let seen = view_of(&cs, &log);
+    let note = cs.branch_head().map(|c| c.note).unwrap_or_default();
     let mut meta = match seen.head {
         Some(head) => {
             let meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
-            meta.attach_refs(metadata::store::RefsInit { node_id: [0; 16], owner: head.owner, head: Some((head.commit, head.root)), registry: seen.registry });
+            meta.attach_refs(metadata::store::RefsInit { node_id: [0; 16], head: Some((head.commit, head.root)), note });
             meta
         }
         None => DictMetadataStore::new(io),

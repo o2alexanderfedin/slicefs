@@ -11,8 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use chunk_store::ChunkStore;
-use metadata::head::read_head;
-use metadata::registry::{RefEntry, RefId, RefKind, Registry};
+use metadata::commit::read_head;
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::StoreIo;
 use metadata::wal::{create_wal, replay, FlushOnFsyncWal, PerOpWal, PeriodicWal, Record, WalConfig, WalEntry, WalStrategy, BUFFER_CAP_BYTES};
@@ -55,24 +54,21 @@ impl World {
         (Arc::new(ChunkStore::on_branch(store, writer, opts).unwrap()), Arc::new(log))
     }
 
-    /// What a mount does: open the branch on `home`, read the head record, and
-    /// attach a write log of the kind `config`. The ref records of the journal
-    /// are not applied (a test calls [`registry_of`]).
+    /// What a mount does: open the branch on `home`, read the head commit, and
+    /// attach a write log of the kind `config`.
     fn open(&self, home: &MemHome, config: WalConfig) -> Open {
         let (cs, log) = self.front(home);
         let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::clone(&cs))));
-        let owner = RefId::new_v7(1, [1; 10]);
         let mut meta = match cs.branch_head() {
             Some(commit) => {
-                let record = read_head(&cs, &commit).unwrap();
-                let head = record.head().expect("a head commit");
+                let head = read_head(&cs, &commit).unwrap();
                 let meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
-                meta.attach_refs(RefsInit { owner: head.owner, node_id: [7; 16], head: Some((head.commit, head.root)), registry: record.registry().unwrap() });
+                meta.attach_refs(RefsInit { node_id: [7; 16], head: Some((head.commit, head.root)), note: commit.note.clone() });
                 meta
             }
             None => {
                 let meta = DictMetadataStore::new(io);
-                meta.attach_refs(RefsInit { owner, node_id: [7; 16], head: None, registry: Registry::new() });
+                meta.attach_refs(RefsInit { node_id: [7; 16], head: None, note: b"props".to_vec() });
                 meta
             }
         };
@@ -112,26 +108,6 @@ fn last_lsn(log: &BranchLog) -> storage::Lsn {
     last.expect("a record")
 }
 
-/// The registry of the head record, with the ref records of the journal
-/// applied in order (what a mount reads).
-fn registry_of(cs: &ChunkStore, log: &BranchLog) -> Registry {
-    let mut registry = match cs.branch_head() {
-        Some(commit) => read_head(cs, &commit).unwrap().registry().unwrap(),
-        None => Registry::new(),
-    };
-    replay(log, &mut |r| {
-        match r {
-            Record::RefPut(bytes) => registry.apply_put(RefEntry::decode(bytes).unwrap()),
-            Record::RefDel(id) => {
-                registry.apply_del(&id);
-            }
-            Record::Op(_) => {}
-        }
-        Ok(())
-    })
-    .unwrap();
-    registry
-}
 
 /// A file in the root directory, so that a commit has a tree to keep.
 fn add_file(meta: &DictMetadataStore, name: &str) {
@@ -228,39 +204,26 @@ fn a_commit_covers_the_log_up_to_the_cut() {
     }
 }
 
+/// Each commit of a branch carries the note of its branch: the properties of
+/// the ref are written once, and a mount copies them into every later commit.
 #[test]
-fn ref_put_and_ref_del_replay_above_the_covered_lsn() {
+fn every_commit_of_a_branch_copies_its_note() {
     let (w, home) = (World::new(), MemHome::new(1));
     let o = w.open(&home, WalConfig::PerOp);
     add_file(&o.meta, "f");
     o.meta.commit().unwrap();
-    let commit = o.meta.head_commit().expect("a head commit");
-    let entry = |n: u8| RefEntry {
-        id: RefId::new_v7(1_000 + u64::from(n), [n; 10]),
-        kind: RefKind::Branch,
-        target: commit,
-        created_at: u64::from(n),
-        parent: None,
-        props: Default::default(),
-    };
-    let (a, b) = (entry(1), entry(2));
-    // A ref that a commit has, and two changes after the last commit: one new
-    // ref, and the delete of the first.
-    o.meta.put_ref(a.clone()).unwrap();
+    assert_eq!(o.cs.branch_head().unwrap().note, b"props");
+    assert_eq!(o.cs.branch_head().unwrap().kind, metadata::kinds::K_COMMIT, "the root of the engine commit is a commit object");
+    add_file(&o.meta, "g");
     o.meta.commit().unwrap();
-    o.meta.put_ref(b.clone()).unwrap();
-    assert!(o.meta.del_ref(&a.id).unwrap());
+    let head = o.cs.branch_head().unwrap();
+    assert_eq!(head.note, b"props");
+    assert_eq!(head.root.0, o.meta.head_commit().unwrap().0);
     o.end();
-    // No fsync was made: a ref record is synced before the call returns.
-    home.mem(BRANCH).crash(true);
-
     let o = w.open(&home, WalConfig::PerOp);
-    let registry = registry_of(&o.cs, &o.log);
-    assert!(registry.get(&b.id).is_some(), "the RefPut after the last commit is back");
-    assert!(registry.get(&a.id).is_none(), "the RefDel after the last commit is back");
-    // The head record has the registry of the last commit: the first ref.
-    let in_head = read_head(&o.cs, &o.cs.branch_head().unwrap()).unwrap().registry().unwrap();
-    assert!(in_head.get(&a.id).is_some() && in_head.get(&b.id).is_none());
+    add_file(&o.meta, "h");
+    o.meta.commit().unwrap();
+    assert_eq!(o.cs.branch_head().unwrap().note, b"props", "a reopened branch keeps the note of its head");
     o.end();
 }
 
@@ -350,10 +313,10 @@ fn ram_stays_at_most_the_cap_with_no_fsync() {
     assert_eq!(ops_of(&log).len(), count);
 }
 
-/// D1: a ref record is in the journal and durable when `log_durable` returns,
-/// under every strategy (the buffered ones hold requests, not these).
+/// A record is in the journal and durable when `log_durable` returns, under
+/// every strategy (the buffered ones hold requests, not these).
 #[test]
-fn log_durable_syncs_a_ref_put() {
+fn log_durable_syncs_a_record() {
     for make in [
         (|log| Box::new(PerOpWal::new(log)) as Box<dyn WalStrategy>) as fn(Arc<BranchLog>) -> Box<dyn WalStrategy>,
         |log| Box::new(FlushOnFsyncWal::new(log)),
@@ -362,27 +325,23 @@ fn log_durable_syncs_a_ref_put() {
         let (w, home) = (World::new(), MemHome::new(1));
         let (cs, log) = w.front(&home);
         let wal = make(Arc::clone(&log));
-        let entry = RefEntry { id: RefId::new_v7(5, [5; 10]), kind: RefKind::Branch, target: slicefs_traits::key::ObjectKey::example(5), created_at: 5, parent: None, props: Default::default() };
-        wal.log_durable(&WalEntry::RefPut(entry.encode())).unwrap();
+        wal.log_durable(&WalEntry::Op { bytes: b"durable".to_vec() }).unwrap();
         drop((wal, log, cs));
         home.mem(BRANCH).crash(true);
         let (_cs, log) = w.front(&home);
-        assert!(registry_of(&_cs, &log).get(&entry.id).is_some(), "the synced RefPut survives a torn tail");
+        assert_eq!(ops_of(&log), [b"durable".to_vec()], "the synced record survives a torn tail");
     }
 }
 
-/// No-wal: an `Op` record queues nothing; a ref record is written and synced.
+/// No-wal: an `Op` record queues nothing.
 #[test]
-fn without_ops_drops_ops_and_keeps_ref_records() {
+fn without_ops_drops_ops() {
     let (w, home) = (World::new(), MemHome::new(1));
-    let (cs, log) = w.front(&home);
+    let (_cs, log) = w.front(&home);
     let wal = PerOpWal::without_ops(Arc::clone(&log));
     wal.log_mutation(&WalEntry::Op { bytes: b"dropped".to_vec() }).unwrap();
     wal.flush_and_sync().unwrap();
     assert!(ops_of(&log).is_empty(), "an Op record queues nothing");
-    let entry = RefEntry { id: RefId::new_v7(6, [6; 10]), kind: RefKind::Tag, target: slicefs_traits::key::ObjectKey::example(6), created_at: 6, parent: None, props: Default::default() };
-    wal.log_durable(&WalEntry::RefPut(entry.encode())).unwrap();
-    assert!(registry_of(&cs, &log).get(&entry.id).is_some());
 }
 
 /// A request logs in two steps (LOCK-04): `append` is a memory copy, so it
@@ -538,11 +497,10 @@ fn timer_syncs_and_drop_stops_it() {
     assert_eq!(ops_of(&log), [vec![9; 100]], "the timer synced the record");
 }
 
-/// The collector follows the head record: the head commit, the tree, and the
-/// commit of each ref of the registry stay, also when the head moved on; an
-/// object that no head names goes.
+/// The collector follows the root of the head: the head commit and its tree
+/// stay; an object that no head names goes.
 #[test]
-fn a_head_keeps_its_commit_tree_and_ref_targets_through_collect() {
+fn a_head_keeps_its_commit_and_tree_through_collect() {
     use metadata::refs::SliceRefs;
     use storage_engine::{collect, CollectOptions};
     let (w, home) = (World::new(), MemHome::new(1));
@@ -550,10 +508,6 @@ fn a_head_keeps_its_commit_tree_and_ref_targets_through_collect() {
     add_file(&o.meta, "first");
     o.meta.commit().unwrap();
     let first = o.meta.head_commit().unwrap();
-    let id = RefId::new_v7(1_000, [4; 10]);
-    o.meta
-        .put_ref(RefEntry { id, kind: RefKind::Tag, target: first, created_at: 1, parent: None, props: Default::default() })
-        .unwrap();
     add_file(&o.meta, "second");
     o.meta.commit().unwrap();
     let second = o.meta.head_commit().unwrap();
@@ -569,8 +523,8 @@ fn a_head_keeps_its_commit_tree_and_ref_targets_through_collect() {
 
     let o = w.open(&home, WalConfig::PerOp);
     assert!(o.cs.read(&loose).is_err(), "an object that no head names is collected");
-    // The head commit and the commit of the ref read, with their trees.
-    for (commit, files) in [(second, vec!["first", "second"]), (first, vec!["first"])] {
+    // The head commit reads, with its tree.
+    for (commit, files) in [(second, vec!["first", "second"])] {
         let tree = metadata::commit::read_commit(&mut metadata::store_io::NodeReader(Arc::clone(&o.cs)), &commit).unwrap().tree;
         let io = Arc::new(Mutex::new(StoreIo::new("mem", Arc::clone(&o.cs))));
         let meta = DictMetadataStore::load_from_root(io, &tree).unwrap();
