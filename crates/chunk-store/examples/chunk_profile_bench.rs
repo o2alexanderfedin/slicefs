@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use chunk_store::file::{splice, FileReader, FileWriter, SpliceSource};
-use chunk_store::{ChunkProfile, LegacyStore, ObjectId, LegacyOptions, ID_LEN};
+use chunk_store::{ChunkProfile, ChunkStore, ObjectId, Options, ID_LEN};
 
 /// The size of a file read and of a writer feed.
 const PIECE: usize = 1 << 20;
@@ -35,6 +35,16 @@ const PIECE: usize = 1 << 20;
 const READ: usize = 4096;
 /// Bytes compared on each side of an edit.
 const CHECK_SIDE: u64 = 32 << 10;
+
+/// The bytes of the pack files below `dir` (the engine keeps objects in `pack/`).
+/// Call `sync` first: a front holds new objects in RAM until then.
+fn pack_bytes(dir: &Path) -> Res<u64> {
+    let mut sum = 0;
+    for e in fs::read_dir(dir.join("pack"))? {
+        sum += e?.metadata()?.len();
+    }
+    Ok(sum)
+}
 
 const USAGE: &str = "usage: chunk_profile_bench gen tree --dir D --files N --seed S [--max-bytes M] [--change-every K]
        chunk_profile_bench gen file --path F --bytes N --seed S [--sparse]
@@ -324,7 +334,7 @@ fn ingest(argv: &[String]) -> Res<()> {
         return usage("ingest: no INPUT");
     }
     let t = Instant::now();
-    let store = LegacyStore::open(&dir, LegacyOptions { profile, ..LegacyOptions::default() })?;
+    let store = ChunkStore::open(&dir, Options { profile, ..Options::default() })?;
     let mut buf = vec![0u8; PIECE];
     let (mut in_bytes, mut in_files) = (0u64, 0u64);
     let mut largest: Option<(u64, ObjectId)> = None;
@@ -350,16 +360,17 @@ fn ingest(argv: &[String]) -> Res<()> {
             }
         }
     }
-    store.close()?;
+    store.sync()?;
     let secs = t.elapsed().as_secs_f64();
-    let st = store.stats();
+    let (counts, stored) = (store.put_counts(), pack_bytes(&dir)?);
+    store.close()?;
     let (key_len, key) = match largest {
         Some((l, k)) => (l, k.to_hex()),
         None => (0, "NA".to_string()),
     };
     println!(
-        "ingest in_bytes={in_bytes} in_files={in_files} secs={secs:.3} objects={} raw_bytes={} stored_bytes={} key={key} key_len={key_len}",
-        st.objects, st.raw_bytes, st.stored_bytes
+        "ingest in_bytes={in_bytes} in_files={in_files} secs={secs:.3} objects={} raw_bytes={} stored_bytes={stored} key={key} key_len={key_len}",
+        counts.puts, counts.bytes
     );
     Ok(())
 }
@@ -380,8 +391,7 @@ fn open(argv: &[String]) -> Res<()> {
         return run_fail("open: the store dir does not exist");
     }
     let t = Instant::now();
-    let store = LegacyStore::open(&dir, LegacyOptions { profile, read_only: true, ..LegacyOptions::default() })?;
-    let ix = store.index_info();
+    let _store = ChunkStore::read_only_dir(&dir, Options { profile, ..Options::default() })?;
     let open_ms = t.elapsed().as_secs_f64() * 1e3;
     let (mut apparent, mut alloc, mut files) = (0u64, 0u64, 0u64);
     for p in files_of(&dir)? {
@@ -391,8 +401,7 @@ fn open(argv: &[String]) -> Res<()> {
         files += 1;
     }
     println!(
-        "open open_ms={open_ms:.3} index_runs={} index_run_entries={} index_memtable_entries={} index_filter_bytes={} index_fence_bytes={} apparent_bytes={apparent} alloc_bytes={alloc} files={files}",
-        ix.runs, ix.run_entries, ix.memtable_entries, ix.filter_bytes, ix.fence_bytes
+        "open open_ms={open_ms:.3} index_runs=0 index_run_entries=0 index_memtable_entries=0 index_filter_bytes=0 index_fence_bytes=0 apparent_bytes={apparent} alloc_bytes={alloc} files={files}"
     );
     Ok(())
 }
@@ -412,7 +421,7 @@ enum Origin {
 /// from the base or from the new bytes. Holds the new bytes only (a few
 /// KiB) and reads the base through a `FileReader` (no copy of the base).
 struct EditSource<'a> {
-    store: &'a LegacyStore,
+    store: &'a ChunkStore,
     base: FileReader,
     new: Vec<u8>,
     segs: Vec<(Range<u64>, Origin)>,
@@ -498,7 +507,7 @@ fn pct(sorted: &[f64], q: f64) -> String {
     format!("{:.1}", sorted[rank.clamp(1, sorted.len()) - 1])
 }
 
-fn timed_reads(store: &LegacyStore, r: &mut FileReader, offsets: impl Iterator<Item = u64>) -> Res<Vec<f64>> {
+fn timed_reads(store: &ChunkStore, r: &mut FileReader, offsets: impl Iterator<Item = u64>) -> Res<Vec<f64>> {
     let mut us = Vec::new();
     for off in offsets {
         let t = Instant::now();
@@ -526,7 +535,7 @@ fn probe(argv: &[String]) -> Res<()> {
     if k == 0 {
         return usage("--edit-size must be at least 1");
     }
-    let store = LegacyStore::open(&dir, LegacyOptions { profile, ..LegacyOptions::default() })?;
+    let store = ChunkStore::open(&dir, Options { profile, ..Options::default() })?;
     let mut r = FileReader::open(&store, key)?;
     let len = r.len();
     if len < READ as u64 {
@@ -568,12 +577,13 @@ fn probe(argv: &[String]) -> Res<()> {
             let mut new = vec![0u8; k as usize];
             rng.fill(&mut new);
             let mut src = EditSource { store: &store, base: FileReader::open(&store, base)?, new, segs: e.segs.clone() };
-            let before = store.stats();
+            store.sync()?;
+            let (before, before_bytes) = (store.put_counts(), pack_bytes(&dir)?);
             let changed = e.changed.clone().into_iter().collect::<Vec<_>>();
             let (id, ss) = splice(&store, Some(base), e.keep, &changed, e.new_len, &mut src)?;
-            let after = store.stats();
-            let objects = after.objects - before.objects;
-            let stored = after.stored_bytes - before.stored_bytes;
+            store.sync()?;
+            let objects = store.put_counts().puts - before.puts;
+            let stored = pack_bytes(&dir)?.saturating_sub(before_bytes);
 
             // Read the edited window back and compare it with the expected bytes.
             let mut nr = FileReader::open(&store, id)?;

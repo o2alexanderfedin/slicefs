@@ -752,7 +752,7 @@ pub fn splice(
 #[allow(clippy::single_range_in_vec_init, reason = "one changed range is a list of one")]
 mod tests {
     use super::*;
-    use crate::mem::MemIo;
+    use storage::mem_shared::MemShared;
     use crate::{chunk_ranges, Blake3_256, ChunkProfile, ObjectHasher, Options, CHUNK_MAX};
 
     /// A manifest of `entries` (fake chunks: only the nodes are stored).
@@ -769,7 +769,7 @@ mod tests {
     // child, or a child at the wrong level.
     #[test]
     fn a_malformed_tree_is_an_error_not_a_panic() {
-        let s = ChunkStore::open_with(std::sync::Arc::new(MemIo::new()), Options::default()).unwrap();
+        let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options::default()).unwrap();
         let chunk = s.put(&[7u8; 50]).unwrap();
         let e = |id, len| Entry { id, len };
         let leaf = s.put(&encode_node(0, &[e(chunk, 50)])).unwrap();
@@ -786,6 +786,15 @@ mod tests {
         assert_eq!(FileReader::open(&s, root).unwrap().read(&s, 10, 100).unwrap(), vec![7u8; 40]);
     }
 
+    /// The objects of `new` that `old` does not have: the new objects of an edit.
+    /// (The front does not tell a new object from a dedup hit, so this walks
+    /// both trees.)
+    fn new_objects(s: &ChunkStore, old: ObjectId, new: ObjectId) -> usize {
+        let before: std::collections::HashSet<ObjectId> = file_objects(s, old).unwrap().into_iter().collect();
+        let after: std::collections::HashSet<ObjectId> = file_objects(s, new).unwrap().into_iter().collect();
+        after.difference(&before).count()
+    }
+
     fn fake(n: u32) -> Vec<Entry> {
         (0..n).map(|i| Entry { id: Blake3_256.id(&i.to_le_bytes()), len: 8192 }).collect()
     }
@@ -795,23 +804,19 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri (over 300 s in the probe)")]
     fn a_shift_at_the_start_changes_few_nodes() {
-        let s = ChunkStore::open_with(Arc::new(MemIo::new()), Options::default()).unwrap();
+        let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options::default()).unwrap();
         let base = fake(200_000);
-        build(&s, &base);
-        let nodes = s.stats().objects;
+        let old = build(&s, &base);
+        let nodes = file_objects(&s, old).unwrap().len() - base.len();
         assert!(nodes > 300, "{nodes} nodes");
 
         let mut ins = vec![Entry { id: Blake3_256.id(b"new"), len: 100 }];
         ins.extend_from_slice(&base);
-        let before = s.stats().objects;
-        build(&s, &ins);
-        let added = s.stats().objects - before;
+        let added = new_objects(&s, old, build(&s, &ins)) - 1; // the new chunk is not a node
         eprintln!("insert: {added} new nodes of {nodes}");
         assert!(added <= 6, "insert: {added} new nodes of {nodes}");
 
-        let before = s.stats().objects;
-        build(&s, &base[1..]);
-        let added = s.stats().objects - before;
+        let added = new_objects(&s, old, build(&s, &base[1..]));
         eprintln!("delete: {added} new nodes of {nodes}");
         assert!(added <= 6, "delete: {added} new nodes of {nodes}");
     }
@@ -819,7 +824,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri (over 300 s in the probe)")]
     fn nodes_stay_within_the_size_limits() {
-        let s = ChunkStore::open_with(Arc::new(MemIo::new()), Options::default()).unwrap();
+        let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options::default()).unwrap();
         let root = build(&s, &fake(100_000));
         let mut todo = vec![root];
         let mut sizes = Vec::new();
@@ -874,7 +879,7 @@ mod tests {
 
     /// No compression: the IDs hash the raw bytes, so keys stay the same.
     fn fast_store() -> ChunkStore {
-        ChunkStore::open_with(Arc::new(MemIo::new()), Options { zstd_level: 0, ..Options::default() }).unwrap()
+        ChunkStore::on_mem(Arc::new(MemShared::new()), Options { zstd_level: 0, ..Options::default() }).unwrap()
     }
 
     fn full_write(s: &ChunkStore, data: &[u8]) -> ObjectId {
@@ -1081,7 +1086,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "too slow under Miri")]
     fn a_splice_over_zeros_gives_the_key_of_a_full_write_for_each_profile() {
         for p in five_profiles() {
-            let s = ChunkStore::open_with(Arc::new(MemIo::new()), Options { zstd_level: 0, profile: p, ..Options::default() }).unwrap();
+            let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options { zstd_level: 0, profile: p, ..Options::default() }).unwrap();
             let max = p.max() as u64;
             let mut rng = Rng(0x5eed_2201_abcd_0001);
             let mut base = vec![0u8; 4 * max as usize];
@@ -1156,9 +1161,8 @@ mod tests {
         let key = full_write(&s, &base);
         let ed = Edit { keep: n, changed: vec![n / 2..n / 2 + 4096], new_len: n };
         let data = new_content(&base, &ed, &mut rng);
-        let before = s.stats().objects;
         let (got, st) = splice(&s, Some(key), ed.keep, &ed.changed, ed.new_len, &mut VecSource(&data)).unwrap();
-        let added = s.stats().objects - before;
+        let added = new_objects(&s, key, got);
         eprintln!(
             "small splice: rechunked {} B, reused entries {}, reused nodes {}, new objects {added}",
             st.rechunked, st.reused_entries, st.reused_nodes
