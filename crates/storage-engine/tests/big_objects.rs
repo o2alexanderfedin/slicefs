@@ -4,6 +4,7 @@
 use object_core::hash::{Blake3_256, ObjectHasher, Sha256};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use storage::SharedDir;
 use storage::mem_shared::MemShared;
 use storage_engine::conformance::{TestRefs, node, read_all};
 use storage_engine::{CollectOptions, Error, ObjectId, Reader, Store, Tuning, Writer, collect};
@@ -267,4 +268,130 @@ fn a_collect_copies_big_objects() {
     // The dead one went with its old pack.
     let gone = r.get(&s.object_id(&dead));
     assert!(gone.is_err(), "the dead object is still there");
+}
+
+/// The resident memory of this process in bytes: on Linux its peak, else its
+/// size now.
+fn resident() -> u64 {
+    let kib = if cfg!(target_os = "linux") {
+        let text = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = text.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+        line.unwrap().trim().trim_end_matches(" kB").to_string()
+    } else {
+        let pid = std::process::id().to_string();
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    kib.trim().parse::<u64>().unwrap() * 1024
+}
+
+/// Fills `buf` with bytes that depend on `n` and do not compress.
+fn fill(n: u64, buf: &mut [u8]) {
+    let mut x = n.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    for chunk in buf.chunks_mut(8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        chunk.copy_from_slice(&x.to_le_bytes()[..chunk.len()]);
+    }
+}
+
+/// Streams `total_mib` MiB of distinct 16 MiB objects through one writer on a
+/// directory, reads a quarter back in a random order, and checks the growth of
+/// the memory of the process. The check is on Linux only. The process must
+/// have no other test: use `in_own_process`.
+fn stream_and_read(total_mib: usize) {
+    let count = total_mib / 16;
+    let dir = tempfile::tempdir().unwrap();
+    let d = Arc::new(SharedDir::open(&dir.path().join("store")).unwrap());
+    let mut s = Store::new(d.clone(), d, dir.path().join("scratch"));
+    s.t = Tuning::for_chunk_max(16 << 20);
+    let (seals, pack) = (s.t.seals_in_flight, s.t.pack_bytes);
+    let w = Writer::open_branch(&s, "b", &mut |_, _| Ok(())).unwrap();
+    // The two buffers of the test are in the base, and so are the first
+    // buffers of the writer.
+    let (mut obj, mut want) = (vec![0u8; 16 * MIB], vec![0u8; 16 * MIB]);
+    fill(u64::MAX, &mut obj);
+    fill(u64::MAX, &mut want);
+    let before = resident();
+    let mut peak = before;
+    let mut ids = Vec::with_capacity(count);
+    for n in 0..count {
+        fill(n as u64, &mut obj);
+        ids.push(w.put(&obj).unwrap());
+        peak = peak.max(resident());
+    }
+    w.flush().unwrap();
+    peak = peak.max(resident());
+    // A quarter of the objects, in an order that a seeded generator gives.
+    let mut order: Vec<usize> = (0..count).collect();
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    for i in (1..order.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        order.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+    for n in order.into_iter().take(count.div_ceil(4)) {
+        fill(n as u64, &mut want);
+        let got = w.get(&ids[n]).unwrap();
+        assert!(got == want, "object {n}");
+        drop(got);
+        peak = peak.max(resident());
+    }
+    let grew = peak.saturating_sub(before);
+    let (total, grew_mib) = (total_mib, grew >> 20);
+    println!("BIGMEM total_mib={total} grew_mib={grew_mib}");
+    if cfg!(target_os = "linux") {
+        // The open pack, the packs that upload, and one more pack for the
+        // buffer that a read or a seal makes.
+        let most = ((1 + seals) * pack + pack) as u64;
+        assert!(
+            grew < most,
+            "grew {grew_mib} MiB, the bound is {} MiB",
+            most >> 20
+        );
+        assert!(
+            grew < 512 << 20,
+            "grew {grew_mib} MiB, the owner's bound is 512"
+        );
+    }
+    w.close().unwrap();
+}
+
+/// Runs the test again in a process of its own, so that the peak of memory
+/// that the other tests make does not count. In the child it runs `f`.
+fn in_own_process(name: &str, f: impl FnOnce()) {
+    if std::env::var_os("BIGMEM_CHILD").is_some() {
+        return f();
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--include-ignored"])
+        .env("BIGMEM_CHILD", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = text.lines().find(|l| l.starts_with("BIGMEM"));
+    println!("{}", line.expect("a BIGMEM line"));
+}
+
+/// The gate: 256 MiB of 16 MiB objects.
+#[test]
+fn big_objects_memory_256mib() {
+    in_own_process("big_objects_memory_256mib", || stream_and_read(256));
+}
+
+/// The long run: 1 GiB of 16 MiB objects, 256 MiB read back.
+#[test]
+#[ignore = "long: see LONG-TESTS.md"]
+fn big_objects_memory_1gib() {
+    in_own_process("big_objects_memory_1gib", || stream_and_read(1024));
 }
