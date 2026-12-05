@@ -7,6 +7,8 @@
 
 pub mod commit;
 pub mod inode;
+pub mod kinds;
+pub mod refs;
 pub mod inode_alloc;
 mod dirent;
 pub mod manifest;

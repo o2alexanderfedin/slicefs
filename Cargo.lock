@@ -1593,6 +1593,7 @@ dependencies = [
  "proptest",
  "slicefs-traits",
  "storage",
+ "storage-engine",
  "tempfile",
  "thiserror",
  "tracing",

@@ -49,7 +49,7 @@ use storage_engine::{Reader, Store, Tuning, Writer};
 const LOST: &str = "the lease of the store is lost, so it writes no more; open the store again";
 
 /// Options of a front.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Options {
     /// The zstd level of new objects. 0 is the default level of zstd.
     pub zstd_level: i32,
@@ -64,6 +64,27 @@ pub struct Options {
     /// The chunk profile of the store. Its max chunk (at most 16 MiB) sets the
     /// sizes of the engine. The caller takes it from the header of the store.
     pub profile: ChunkProfile,
+    /// How to find the links of an object of a kind (the `Refs` of the
+    /// collector of the same store). [`ChunkStore::put_kind`] needs it for each
+    /// kind but 0. `None`: such a put is an error. The default is
+    /// [`crate::file::SfmRefs`] (chunks and SFM1 nodes). A caller that writes
+    /// more kinds gives the same object that it gives to
+    /// `storage_engine::collect`, so a writer and the collector cannot
+    /// disagree about links.
+    pub refs: Option<Arc<dyn storage_engine::Refs>>,
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("zstd_level", &self.zstd_level)
+            .field("scratch", &self.scratch)
+            .field("read_only", &self.read_only)
+            .field("hasher", &self.hasher)
+            .field("profile", &self.profile)
+            .field("refs", &self.refs.is_some())
+            .finish()
+    }
 }
 
 impl Default for Options {
@@ -74,6 +95,7 @@ impl Default for Options {
             read_only: false,
             hasher: DEFAULT_HASHER,
             profile: ChunkProfile::DEFAULT,
+            refs: Some(Arc::new(crate::file::SfmRefs)),
         }
     }
 }
@@ -99,6 +121,8 @@ pub struct ChunkStore {
     hasher: &'static dyn ObjectHasher,
     /// The chunk profile of the store.
     profile: ChunkProfile,
+    /// The links of objects of a kind, for `put_kind`.
+    refs: Option<Arc<dyn storage_engine::Refs>>,
     /// The zero chunk, made at the first call.
     zero: OnceLock<(Vec<ObjectId>, Vec<u8>)>,
     /// A directory that this front made, and removes at the end.
@@ -205,7 +229,7 @@ impl ChunkStore {
             store.t.zstd_level = opts.zstd_level;
             Engine::Write(Box::new(RwLock::new(Some(Writer::open(&store).map_err(map_err)?))))
         };
-        Ok(Self::made(engine, store, opts.hasher, opts.profile, None))
+        Ok(Self::made(engine, store, opts.hasher, opts.profile, opts.refs, None))
     }
 
     /// A front that only reads: a reader of every pack, and no lease. The
@@ -250,6 +274,7 @@ impl ChunkStore {
         store: Store,
         hasher: &'static dyn ObjectHasher,
         profile: ChunkProfile,
+        refs: Option<Arc<dyn storage_engine::Refs>>,
         owned_scratch: Option<PathBuf>,
     ) -> Self {
         let level = AtomicI32::new(store.t.zstd_level);
@@ -260,6 +285,7 @@ impl ChunkStore {
             level,
             hasher,
             profile,
+            refs,
             zero: OnceLock::new(),
             owned_scratch,
             puts: AtomicU64::new(0),
@@ -305,16 +331,62 @@ impl ChunkStore {
 
     /// Stores an object. It is durable after [`ChunkStore::sync`].
     pub fn put(&self, data: &[u8]) -> Result<ObjectId> {
+        self.put_with(data, |w| w.put(data))
+    }
+
+    /// Stores an object of `kind`, and records its links. Kind 0 is a plain
+    /// [`ChunkStore::put`]. For each other kind the links are
+    /// `refs.refs(kind, data)`, with the `Refs` that the front got at open (the
+    /// same object that the collector uses), and the engine records them
+    /// (`Writer::put_node`): each link must be in the store already. Without
+    /// `Options::refs` a kind other than 0 is an error. A kind that the
+    /// `Refs` does not know is `Corrupt`.
+    ///
+    /// Cost over `put`: one parse of the bytes, and one lookup in the index
+    /// for each link.
+    pub fn put_kind(&self, kind: u8, data: &[u8]) -> Result<ObjectId> {
+        if kind == 0 {
+            return self.put(data);
+        }
+        assert_none_at_least(Rank::Store);
+        self.check_write()?;
+        if data.len() > self.store.t.max_object {
+            return Err(Error::TooLarge(data.len()));
+        }
+        let Some(refs) = &self.refs else {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("an object of kind {kind} needs the Refs of the store, and the front was opened with none"),
+            )));
+        };
+        // The parse is of the bytes of this call, so it runs before the
+        // writer and holds no lock.
+        let links = refs.refs(kind, data).map_err(map_err)?;
+        self.put_with(data, |w| w.put_node(data, &links))
+    }
+
+    /// What `put` and `put_kind` share: the checks, `write`, and the counters.
+    fn put_with(&self, data: &[u8], write: impl FnOnce(&Writer) -> storage_engine::Result<ObjectId>) -> Result<ObjectId> {
         assert_none_at_least(Rank::Store);
         crate::note_progress();
         self.check_write()?;
         if data.len() > self.store.t.max_object {
             return Err(Error::TooLarge(data.len()));
         }
-        let id = self.with_writer(|w| w.put(data))?;
+        let id = self.with_writer(write)?;
         self.puts.fetch_add(1, Ordering::Relaxed);
         self.put_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(id)
+    }
+
+    /// Publishes a tag for `root` of `kind`, with an empty note. A tag is made
+    /// one time. The commit covers each object that this front put before, so
+    /// a tag and a collector keep them. A name that is taken is an error.
+    pub fn publish_tag(&self, tag: &str, root: ObjectId, kind: u8) -> Result<()> {
+        assert_none_at_least(Rank::Store);
+        self.check_write()?;
+        self.with_writer(|w| w.publish(tag, root, kind, &[]))?;
+        Ok(())
     }
 
     /// What this front has put since it was made. The engine does not tell a

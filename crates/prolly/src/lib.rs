@@ -152,6 +152,7 @@ mod tests;
 
 pub use apply::{apply, apply_in, ApplyStats, Edit};
 pub use cache::{CacheStats, Ctx, NodeCache};
+pub use node::{parse, Parsed};
 pub use range::{count, height, range, Range};
 pub use rule::{boundary_hash, boundary_hash_keyed, threshold, Splitter};
 pub use tree::{build, empty_root, get, get_in, iter, iter_in, walk, BuildStats, Builder, Cursor, NodeInfo};

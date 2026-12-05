@@ -46,6 +46,15 @@ fn is_cut(id: &ObjectId) -> bool {
     w & (NODE_CUT_ONE_IN - 1) == 0
 }
 
+/// The engine kind of an SFM1 node. `chunk-store` cannot name
+/// `metadata::kinds::K_SFM`, so the number is here, and a test of `metadata`
+/// (`the_kind_numbers_are_fixed`) fails when the two differ. It is persisted
+/// in the links that the collector follows, so it never changes.
+pub const K_SFM: u8 = 1;
+/// The engine kind of a chunk (a leaf of a file): no links. Same rule as
+/// [`K_SFM`].
+pub const K_CHUNK: u8 = 0;
+
 const NODE_MAGIC: &[u8; 4] = b"SFM1";
 const ENTRY: usize = ID_LEN + 8;
 
@@ -95,6 +104,34 @@ fn decode_node(b: &[u8]) -> Option<Node> {
         entries.push(Entry { id, len });
     }
     Some(Node { level, entries, starts, len: pos })
+}
+
+/// The links of an SFM1 node (the bytes of an object of kind [`K_SFM`]): each
+/// entry, with [`K_CHUNK`] at level 0 and [`K_SFM`] above. Total: bytes that
+/// are no node are `Corrupt`, and the count of entries is checked against the
+/// length before anything is allocated.
+pub fn sfm_refs(data: &[u8]) -> storage_engine::Result<Vec<(ObjectId, u8)>> {
+    let node = decode_node(data).ok_or_else(|| storage_engine::Error::Corrupt("an object of kind 1 is no SFM1 node".into()))?;
+    let kind = if node.level == 0 { K_CHUNK } else { K_SFM };
+    Ok(node.entries.iter().map(|e| (e.id, kind)).collect())
+}
+
+/// The links of the objects that this crate writes: chunks (kind 0, none) and
+/// SFM1 nodes (kind [`K_SFM`], see [`sfm_refs`]). It is the default `Refs` of
+/// [`crate::Options`], so a front that writes only files needs nothing else.
+/// Another kind is `Corrupt`: a front that writes other kinds (the trees of
+/// `metadata`) is given the `Refs` that know them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SfmRefs;
+
+impl storage_engine::Refs for SfmRefs {
+    fn refs(&self, kind: u8, data: &[u8]) -> storage_engine::Result<Vec<(ObjectId, u8)>> {
+        match kind {
+            K_CHUNK => Ok(Vec::new()),
+            K_SFM => sfm_refs(data),
+            _ => Err(storage_engine::Error::Corrupt(format!("kind {kind} is unknown to the Refs of chunk-store"))),
+        }
+    }
 }
 
 fn load_node(store: &ChunkStore, id: &ObjectId) -> Result<Node> {
@@ -189,7 +226,7 @@ impl FileWriter {
     }
 
     fn put_node(&self, store: &ChunkStore, level: usize, entries: &[Entry]) -> Result<Entry> {
-        let id = store.put(&encode_node(level as u8, entries))?;
+        let id = store.put_kind(K_SFM, &encode_node(level as u8, entries))?;
         Ok(Entry { id, len: entries.iter().map(|e| e.len).sum() })
     }
 
@@ -795,6 +832,22 @@ mod tests {
         after.difference(&before).count()
     }
 
+    /// A `Refs` with no links: for the tests that name fake chunks, which no
+    /// store has, so the engine could not pin them.
+    struct NoLinks;
+
+    impl storage_engine::Refs for NoLinks {
+        fn refs(&self, _kind: u8, _data: &[u8]) -> storage_engine::Result<Vec<(ObjectId, u8)>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A store whose nodes record no links (see [`NoLinks`]).
+    fn fake_store() -> ChunkStore {
+        let opts = Options { zstd_level: 0, refs: Some(Arc::new(NoLinks)), ..Options::default() };
+        ChunkStore::on_mem(Arc::new(MemShared::new()), opts).unwrap()
+    }
+
     fn fake(n: u32) -> Vec<Entry> {
         (0..n).map(|i| Entry { id: Blake3_256.id(&i.to_le_bytes()), len: 8192 }).collect()
     }
@@ -804,7 +857,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri (over 300 s in the probe)")]
     fn a_shift_at_the_start_changes_few_nodes() {
-        let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options::default()).unwrap();
+        let s = fake_store();
         let base = fake(200_000);
         let old = build(&s, &base);
         let nodes = file_objects(&s, old).unwrap().len() - base.len();
@@ -824,7 +877,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri (over 300 s in the probe)")]
     fn nodes_stay_within_the_size_limits() {
-        let s = ChunkStore::on_mem(Arc::new(MemShared::new()), Options::default()).unwrap();
+        let s = fake_store();
         let root = build(&s, &fake(100_000));
         let mut todo = vec![root];
         let mut sizes = Vec::new();
@@ -1154,7 +1207,8 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "too slow under Miri (over 300 s in the probe)")]
     fn a_small_splice_reuses_old_nodes() {
-        let s = fast_store();
+        // It also names fake chunks (a deep tree), so no links are recorded.
+        let s = fake_store();
         let mut rng = Rng(0x5eed_1234_abcd_0004);
         let base = rng.bytes(32 << 20);
         let n = base.len() as u64;
