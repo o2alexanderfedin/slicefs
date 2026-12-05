@@ -413,9 +413,7 @@ pub fn default_local_dir(store: &Path) -> std::path::PathBuf {
 /// The text of an engine error of a branch open.
 fn branch_error(branch: &str, e: storage_engine::Error) -> std::io::Error {
     match e {
-        storage_engine::Error::BranchBusy => std::io::Error::other(format!(
-            "the branch {branch} of the store is held by another live writer (BranchBusy); unmount it, or name another branch with --branch NAME"
-        )),
+        storage_engine::Error::BranchBusy => std::io::Error::other(crate::lease::busy_text(branch)),
         e => std::io::Error::other(chunk_store::engine::map_err(e)),
     }
 }
@@ -441,6 +439,19 @@ pub fn open_branch(
     decide: bool,
     take: &storage_engine::OpenOptions,
 ) -> std::io::Result<BranchOpen> {
+    open_branch_timed(store, branch, local, zstd_level, decide, take, &crate::lease::LeaseSetup::default())
+}
+
+/// [`open_branch`], with the lease times of `lease` (a test sets short ones).
+pub fn open_branch_timed(
+    store: &Path,
+    branch: &str,
+    local: Option<&Path>,
+    zstd_level: Option<i32>,
+    decide: bool,
+    take: &storage_engine::OpenOptions,
+    lease: &crate::lease::LeaseSetup,
+) -> std::io::Result<BranchOpen> {
     let header = if decide { header::check(store, Want::Write)?.header } else { header::read_parsed(store)? };
     let salt = header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(store, header.as_ref())?;
@@ -451,7 +462,8 @@ pub fn open_branch(
     }
     // The writer is made from the store of the front, so it has the hash, the
     // sizes of the profile and the level of the store.
-    let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    let mut es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    lease.apply(&mut es.t);
     let local = local.or(crate::host::selected_local()).map_or_else(|| default_local_dir(store), Path::to_path_buf);
     let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::new(&local), take).map_err(|e| branch_error(branch, e))?;
     let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;
@@ -459,13 +471,27 @@ pub fn open_branch(
 }
 
 /// The node store of the branch `branch`, for writing (see [`open_branch`]).
+/// A wait for a dead writer prints its progress on stderr.
 pub fn store_io_on_branch(
     store: &Path,
     branch: &str,
     local: Option<&Path>,
     zstd_level: Option<i32>,
 ) -> std::io::Result<(metadata::store_io::StoreIo, Arc<storage_engine::BranchLog>)> {
-    let o = open_branch(store, branch, local, zstd_level, true, &storage_engine::OpenOptions::default())?;
+    store_io_on_branch_with(store, branch, local, zstd_level, &crate::lease::LeaseSetup::default(), false)
+}
+
+/// [`store_io_on_branch`], with the lease setup of the caller: its times, its
+/// printer, and `force` (`--force-takeover`: take the branch at once).
+pub fn store_io_on_branch_with(
+    store: &Path,
+    branch: &str,
+    local: Option<&Path>,
+    zstd_level: Option<i32>,
+    lease: &crate::lease::LeaseSetup,
+    force: bool,
+) -> std::io::Result<(metadata::store_io::StoreIo, Arc<storage_engine::BranchLog>)> {
+    let o = open_branch_timed(store, branch, local, zstd_level, true, &lease.open_options(force), lease)?;
     Ok((metadata::store_io::StoreIo::new(store, o.content).with_tree_salt(o.salt), o.log))
 }
 

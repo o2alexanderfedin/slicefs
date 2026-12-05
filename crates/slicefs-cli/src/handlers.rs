@@ -193,8 +193,10 @@ pub fn handle_read(
 pub fn handle_open(fs: &SliceFsFilesystem, ino: u64, flags: i32) -> OpenResult {
     // A read-only file system opens for read only: a write access mode or
     // `O_TRUNC` gets EROFS (a backend may not honour the kernel `RO` option).
-    if fs.is_read_only() && (flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0) {
-        return OpenResult::Error(libc::EROFS);
+    if (flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0)
+        && let Some(errno) = fs.refuses_changes()
+    {
+        return OpenResult::Error(errno);
     }
     let l = logged();
     let (r, lsn) = fs.open_logged(ino, flags, Some(l.time));
@@ -324,8 +326,8 @@ pub fn handle_setxattr_flags(
     flags: i32,
 ) -> EmptyResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
-    if fs.is_read_only() {
-        return EmptyResult::Error(libc::EROFS);
+    if let Some(errno) = fs.refuses_changes() {
+        return EmptyResult::Error(errno);
     }
     let l = logged();
     let mut lsn = None;
@@ -341,8 +343,8 @@ pub fn handle_removexattr(
     name: &str,
 ) -> EmptyResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
-    if fs.is_read_only() {
-        return EmptyResult::Error(libc::EROFS);
+    if let Some(errno) = fs.refuses_changes() {
+        return EmptyResult::Error(errno);
     }
     let l = logged();
     let mut lsn = None;
@@ -390,8 +392,8 @@ pub fn handle_write_admitted(
     admit: Admit,
 ) -> WriteResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
-    if fs.is_read_only() {
-        return WriteResult::Error(libc::EROFS);
+    if let Some(errno) = fs.refuses_changes() {
+        return WriteResult::Error(errno);
     }
     let l = logged();
     // The record is appended in the cell-lock hold of the apply (D-08); it
@@ -531,8 +533,8 @@ pub fn handle_create_at(
     ino: Option<u64>,
 ) -> CreateResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
-    if fs.is_read_only() {
-        return CreateResult::Error(libc::EROFS);
+    if let Some(errno) = fs.refuses_changes() {
+        return CreateResult::Error(errno);
     }
     let l = logged();
     let mut lsn = None;
@@ -571,8 +573,8 @@ pub fn handle_mkdir_at(
     ino: Option<u64>,
 ) -> EntryResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
-    if fs.is_read_only() {
-        return EntryResult::Error(libc::EROFS);
+    if let Some(errno) = fs.refuses_changes() {
+        return EntryResult::Error(errno);
     }
     let l = logged();
     let mut lsn = None;
@@ -610,8 +612,8 @@ pub fn handle_mknod_at(
     ino: Option<u64>,
 ) -> EntryResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
-    if fs.is_read_only() {
-        return EntryResult::Error(libc::EROFS);
+    if let Some(errno) = fs.refuses_changes() {
+        return EntryResult::Error(errno);
     }
     let l = logged();
     let mut lsn = None;
@@ -643,8 +645,8 @@ pub fn handle_symlink_at(
     ino: Option<u64>,
 ) -> EntryResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
-    if fs.is_read_only() {
-        return EntryResult::Error(libc::EROFS);
+    if let Some(errno) = fs.refuses_changes() {
+        return EntryResult::Error(errno);
     }
     let l = logged();
     let mut lsn = None;
@@ -685,8 +687,8 @@ pub fn handle_link(
     newname: &str,
 ) -> EntryResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
-    if fs.is_read_only() {
-        return EntryResult::Error(libc::EROFS);
+    if let Some(errno) = fs.refuses_changes() {
+        return EntryResult::Error(errno);
     }
     let l = logged();
     let mut lsn = None;
@@ -702,8 +704,8 @@ pub fn handle_unlink(
     name: &str,
 ) -> EmptyResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
-    if fs.is_read_only() {
-        return EmptyResult::Error(libc::EROFS);
+    if let Some(errno) = fs.refuses_changes() {
+        return EmptyResult::Error(errno);
     }
     let l = logged();
     let mut lsn = None;
@@ -719,8 +721,8 @@ pub fn handle_rmdir(
     name: &str,
 ) -> EmptyResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
-    if fs.is_read_only() {
-        return EmptyResult::Error(libc::EROFS);
+    if let Some(errno) = fs.refuses_changes() {
+        return EmptyResult::Error(errno);
     }
     let l = logged();
     let mut lsn = None;
@@ -739,8 +741,8 @@ pub fn handle_rename(
     flags: u32,
 ) -> EmptyResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
-    if fs.is_read_only() {
-        return EmptyResult::Error(libc::EROFS);
+    if let Some(errno) = fs.refuses_changes() {
+        return EmptyResult::Error(errno);
     }
     let l = logged();
     let mut lsn = None;
@@ -765,8 +767,8 @@ pub fn handle_setattr(
     mtime: Option<(i64, u32)>,
 ) -> AttrResult {
     // A read-only file system changes nothing (a backend may not honour the kernel `RO` option).
-    if fs.is_read_only() {
-        return AttrResult::Error(libc::EROFS);
+    if let Some(errno) = fs.refuses_changes() {
+        return AttrResult::Error(errno);
     }
     let l = logged();
     let mut lsn = None;

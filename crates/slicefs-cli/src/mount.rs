@@ -36,6 +36,7 @@ use metadata::wal::{WalConfig, create_wal};
 use slicefs_traits::metadata::MetaError;
 use crate::filesystem::{DirtyConfig, SliceFsFilesystem};
 use crate::header;
+use crate::lease::{LeaseSetup, RenewThread};
 use crate::util::ts;
 use chunk_store::ChunkProfile;
 
@@ -264,8 +265,24 @@ pub(crate) fn open_branch_io(
     meta_cache_size: usize,
     zstd_level: Option<i32>,
 ) -> Result<BranchIo, Box<dyn std::error::Error>> {
+    open_branch_io_with(store_path, branch, local, hash, meta_cache_size, zstd_level, &LeaseSetup::default(), false)
+}
+
+/// [`open_branch_io`] with the lease setup of the caller and `force`
+/// (`--force-takeover`).
+#[allow(clippy::too_many_arguments, reason = "the arguments of open_branch_io and the lease")]
+pub(crate) fn open_branch_io_with(
+    store_path: &Path,
+    branch: &str,
+    local: Option<&Path>,
+    hash: Option<&str>,
+    meta_cache_size: usize,
+    zstd_level: Option<i32>,
+    lease: &LeaseSetup,
+    force: bool,
+) -> Result<BranchIo, Box<dyn std::error::Error>> {
     crate::content::select_hash(store_path, hash)?;
-    let (mut node_io, log) = crate::content::store_io_on_branch(store_path, branch, local, zstd_level)?;
+    let (mut node_io, log) = crate::content::store_io_on_branch_with(store_path, branch, local, zstd_level, lease, force)?;
     node_io.set_node_cache_bytes(meta_cache_size);
     if let Some(kept_at) = log.set_aside() {
         eprintln!("{}", set_aside_message(branch, kept_at));
@@ -786,6 +803,13 @@ pub struct StartArgs {
     /// `--local-dir`: the directory that holds the write log of the branch
     /// (`None`: `local` in the store directory).
     pub local_dir: Option<std::path::PathBuf>,
+    /// `--force-takeover`: take the branch at once from the writer that has
+    /// its lease. That writer loses the data that no commit has.
+    pub force_takeover: bool,
+    /// The times and the printer of the lease. The default is what a mount
+    /// uses; a test gives short times and a sink that it reads.
+    #[doc(hidden)]
+    pub lease: LeaseSetup,
 }
 
 /// A mount after its setup: the file system, its FUSE configuration, and
@@ -802,6 +826,10 @@ pub struct Started {
     /// The commit timer thread (`None`: not started) and its stop flag.
     commit_timer: Option<std::thread::JoinHandle<()>>,
     commit_shutdown: Arc<crate::stop::StopSignal>,
+    /// The thread that renews the lease of the branch (`None` for a store
+    /// that this release can only read). [`Started::stop`] joins it before the
+    /// file system is dropped, so it ends before the writer gives the lease back.
+    renew: Option<RenewThread>,
     /// The store path: [`Started::stop`] reads the segments of a temp mount.
     store: std::path::PathBuf,
     /// The temp ref of `--commit --temp` (`None` for every other mount).
@@ -974,15 +1002,23 @@ pub fn start(
     // `mount_writable` is the mode of this mount. `access` is the mode of the
     // store: a store that this release can write may still mount read-only,
     // when the target is a tag or a pin.
-    let (meta, io, mount_writable) = match &access {
+    let (meta, io, mount_writable, lease_branch) = match &access {
         header::Access::ReadWrite => {
             let (locks, _) = lock_for_write(store_path)?;
             let branch = branch_of(args.branch.as_deref())?;
             // The branch of this host: the writer lease and the journal. A
             // live writer of the same branch makes the mount fail here, with
             // nothing changed. The recorded write hash is checked here too.
-            let (io, log) =
-                open_branch_io(store_path, &branch, args.local_dir.as_deref(), args.hash.as_deref(), meta_cache_size, Some(args.zstd_level))?;
+            let (io, log) = open_branch_io_with(
+                store_path,
+                &branch,
+                args.local_dir.as_deref(),
+                args.hash.as_deref(),
+                meta_cache_size,
+                Some(args.zstd_level),
+                &args.lease,
+                args.force_takeover,
+            )?;
             let cs = Arc::clone(io.lock().unwrap().store());
             // The order matters (research Q2): the refusals first, then the
             // writes. A refused mount writes nothing, except the recovery of
@@ -1075,7 +1111,7 @@ pub fn start(
             }
             store_lock = Some(locks.store);
             mount_lock = Some(locks.mount);
-            (meta, io, mount_writable)
+            (meta, io, mount_writable, Some(branch))
         }
         header::Access::ReadOnly(flag) => {
             let lock = header::lock_read_mount(store_path)?;
@@ -1088,7 +1124,7 @@ pub fn start(
             }
             store_lock = Some(lock);
             mount_lock = None;
-            (meta, io, false)
+            (meta, io, false, None)
         }
     };
     // The root lock of the ref this mount uses (MNT-02): after the store
@@ -1196,6 +1232,10 @@ pub fn start(
         )
     });
 
+    // The renew thread: after the replay, with the branch writer of this
+    // mount (a tag or a pin mount holds it too). It holds no lock of SliceFS.
+    let renew = lease_branch.map(|branch| RenewThread::start(Arc::clone(fs.content()), branch, args.lease.sink.clone()));
+
     let started = Started {
         fs,
         config,
@@ -1203,6 +1243,7 @@ pub fn start(
         flusher_fs,
         commit_timer,
         commit_shutdown,
+        renew,
         store: store_path.to_path_buf(),
         temp,
         lock: mount_lock,
@@ -1239,6 +1280,7 @@ impl Started {
             flusher_fs,
             commit_timer,
             commit_shutdown,
+            renew,
             store,
             temp,
             lock,
@@ -1256,6 +1298,11 @@ impl Started {
         commit_shutdown.stop();
         if let Some(h) = commit_timer {
             let _ = h.join();
+        }
+        // The lease is renewed up to here, also through the final commit of
+        // the unmount; the thread ends before the writer is closed.
+        if let Some(r) = renew {
+            r.stop();
         }
         // Read before the drop: a clean unmount set the flag and made the
         // final commit, and the head commit moves only on a commit that
@@ -1325,6 +1372,7 @@ pub fn run_mount(
     branch: Option<&str>,
     local_dir: Option<&Path>,
     json: bool,
+    force_takeover: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
     let mmap_threshold = crate::alloc_tune::tune_at_start();
@@ -1398,6 +1446,8 @@ pub fn run_mount(
         temp,
         branch: branch.map(str::to_string),
         local_dir: local_dir.map(Path::to_path_buf),
+        force_takeover,
+        lease: LeaseSetup::default(),
     };
     // Only the mount daemon logs its pack syncs (`[t=..][pack] ...` on
     // stderr), also for the replay of its start. An offline command that
@@ -1577,7 +1627,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mnt = dir.path().join("mnt");
         let cfg = DirtyConfig { budget: 8 << 20, limit: 16 << 20, ..DirtyConfig::default() };
-        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES, None, None, false, None, None, false);
+        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES, None, None, false, None, None, false, false);
         let err = r.expect_err("run_mount refuses the dirty values").to_string();
         assert!(!mnt.exists(), "the mount point was not made ({err})");
         assert!(err.contains("16777216") && err.contains("8388608"), "{err}");

@@ -1,0 +1,423 @@
+//! The lease lifecycle of a writable mount (phase 41, plan 41-18): the renew
+//! thread, a lost lease, the busy, wait and force messages, and the quick
+//! remount of the own branch after a kill (issue #313).
+//!
+//! The mounts run in this process with no FUSE (`mount::start`), on a
+//! directory store, with short times of the lease: renew 200 ms, poll 50 ms,
+//! expire 3 s. A second writer on "another machine" is an open of the same
+//! branch with another local directory. A writer that is really killed (so
+//! its flock and its lease are left as a crash leaves them) is a child
+//! process: this binary again, with the ignored test `lease_child`.
+//!
+//! Every wait in this file has a limit, and a child that outlives its parent
+//! ends itself.
+
+mod common;
+
+use std::fs::File;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use slicefs_cli::content;
+use slicefs_cli::handlers::{self as h, CreateResult, EmptyResult, WriteResult};
+use slicefs_cli::lease::{LeaseSetup, LeaseTimes};
+use slicefs_cli::mount::{start, Started, StartArgs};
+use slicefs_cli::seed;
+use slicefs_traits::metadata::MetadataStore;
+use tempfile::TempDir;
+
+const RENEW: Duration = Duration::from_millis(200);
+const POLL: Duration = Duration::from_millis(50);
+const EXPIRE: Duration = Duration::from_secs(3);
+const TIMES: LeaseTimes = LeaseTimes { renew: RENEW, poll: POLL, expire: EXPIRE };
+/// No test waits longer than this for a thing that must happen.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// The lines that the lease printed.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<String>>>);
+
+impl Lines {
+    fn setup(&self) -> LeaseSetup {
+        let list = Arc::clone(&self.0);
+        LeaseSetup { times: Some(TIMES), print_every: Duration::from_secs(1), sink: Arc::new(move |l| list.lock().unwrap().push(l.to_string())) }
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn with(&self, part: &str) -> usize {
+        self.all().iter().filter(|l| l.contains(part)).count()
+    }
+}
+
+fn data(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// A seeded store in `dir/store` with the files `a.txt` (a few bytes) and `big.bin`.
+fn seeded(dir: &Path) -> PathBuf {
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("a.txt"), b"committed by the seed").unwrap();
+    std::fs::write(src.join("big.bin"), data(1, 300_000)).unwrap();
+    let store = dir.join("store");
+    seed::run_seed(&store, &src, None).unwrap();
+    store
+}
+
+fn args(lines: &Lines) -> StartArgs {
+    StartArgs { lease: lines.setup(), ..StartArgs::default() }
+}
+
+fn host() -> String {
+    slicefs_cli::host::default_branch().unwrap()
+}
+
+/// Creates `name`, writes `bytes`, and fsyncs. The fsync stores the data and
+/// makes the log durable. `Err` is the errno of the first call that failed.
+fn write_synced(fs: &slicefs_cli::filesystem::SliceFsFilesystem, name: &str, bytes: &[u8]) -> Result<(), i32> {
+    let (ino, fh) = match h::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        CreateResult::Ok(ino, fh, _) => (ino, fh),
+        CreateResult::Error(e) => return Err(e),
+    };
+    match h::handle_write(fs, fh, 0, bytes) {
+        WriteResult::Ok(_) => {}
+        WriteResult::Error(e) => return Err(e),
+    }
+    let synced = h::handle_fsync(fs, ino, fh);
+    let _ = h::handle_release(fs, ino, fh);
+    match synced {
+        EmptyResult::Ok => Ok(()),
+        EmptyResult::Error(e) => Err(e),
+    }
+}
+
+/// The bytes of `path` (a name in the root) of a started mount.
+fn read_file(started: &Started, name: &str) -> Vec<u8> {
+    let (ino, attr) = started.fs.test_lookup(1, name).unwrap_or_else(|e| panic!("{name}: errno {e}"));
+    let mut out = Vec::new();
+    while (out.len() as u64) < attr.size {
+        let n = (attr.size - out.len() as u64).min(1 << 20) as u32;
+        out.extend(started.fs.test_read(ino, out.len() as u64, n).unwrap());
+    }
+    out
+}
+
+/// Waits until `cond` holds, at most `LIMIT`.
+fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !cond() {
+        assert!(start.elapsed() < LIMIT, "no {what} after {LIMIT:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Opens the branch of this host as a writer of "another machine" (another
+/// local directory), below the store lock of `start`.
+fn open_elsewhere(store: &Path, local: &Path, lines: &Lines, force: bool) -> std::io::Result<content::BranchOpen> {
+    let setup = lines.setup();
+    content::open_branch_timed(store, &host(), Some(local), None, true, &setup.open_options(force), &setup)
+}
+
+// ── Task 1: the renew thread ───────────────────────────────────────────────
+
+#[test]
+fn a_live_mount_keeps_its_lease() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let lines = Lines::default();
+    let started = start(&store, &args(&lines), None).unwrap();
+    // Another machine finds the branch held. Its open watches the record for
+    // `expire` (3 s) when the record does not change; the renew thread changes
+    // it every 200 ms, so the open must end as BranchBusy, and sooner.
+    let t = Instant::now();
+    let err = open_elsewhere(&store, &dir.path().join("m2"), &lines, false).err().expect("a live writer holds the branch").to_string();
+    assert_eq!(err, slicefs_cli::lease::busy_text(&host()));
+    assert!(t.elapsed() < EXPIRE, "the open did not wait for expire: {:?}", t.elapsed());
+    // The mount lives on for more than `expire` and is still the writer.
+    std::thread::sleep(EXPIRE + Duration::from_millis(500));
+    assert!(!started.fs.content().is_failed());
+    write_synced(&started.fs, "after-expire.txt", b"still the writer").unwrap();
+    started.fs.meta().commit().unwrap();
+    started.stop();
+}
+
+#[test]
+fn a_lost_lease_makes_writes_eio_and_keeps_reads() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let lines = Lines::default();
+    let started = start(&store, &args(&lines), None).unwrap();
+    write_synced(&started.fs, "before.txt", b"committed before the takeover").unwrap();
+    started.fs.meta().commit().unwrap();
+
+    // Another machine forces the branch.
+    let other = open_elsewhere(&store, &dir.path().join("m2"), &lines, true).unwrap();
+    assert_eq!(lines.with("--force-takeover: taking branch"), 1, "{:?}", lines.all());
+
+    // Within a few renews the mount knows, and says it once, with the branch.
+    wait_until("lost-lease line", || lines.with("lost") >= 1);
+    let lost: Vec<String> = lines.all().into_iter().filter(|l| l.contains("lost")).collect();
+    assert_eq!(lost, vec![slicefs_cli::lease::lost_text(&host())]);
+    assert!(started.fs.content().is_failed());
+
+    // A write that reaches the store, and a commit, fail with EIO.
+    assert_eq!(write_synced(&started.fs, "after.txt", &data(2, 200_000)), Err(libc::EIO));
+    // A change that only reaches the write log is refused too, so it does not
+    // look done and is then lost. A read-only open is not a change.
+    let created = h::handle_create(&started.fs, 1, "empty.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR);
+    assert!(matches!(created, CreateResult::Error(e) if e == libc::EIO), "{created:?}");
+    let made = h::handle_mkdir(&started.fs, 1, "dir", 0o755, 0o022, 501, 20);
+    assert!(matches!(made, h::EntryResult::Error(e) if e == libc::EIO), "{made:?}");
+    let (ino, _) = started.fs.test_lookup(1, "a.txt").unwrap();
+    assert!(matches!(h::handle_open(&started.fs, ino, libc::O_RDWR), h::OpenResult::Error(e) if e == libc::EIO));
+    assert!(matches!(h::handle_open(&started.fs, ino, libc::O_RDONLY), h::OpenResult::Ok(..)));
+    let e = started.fs.meta().commit();
+    assert!(e.is_err(), "a commit after the lease was lost must fail");
+
+    // Reads of the committed data go on.
+    assert_eq!(read_file(&started, "a.txt"), b"committed by the seed");
+    assert_eq!(read_file(&started, "before.txt"), b"committed before the takeover");
+    assert_eq!(read_file(&started, "big.bin"), data(1, 300_000));
+    // The line did not repeat.
+    std::thread::sleep(RENEW * 3);
+    assert_eq!(lines.with("lost"), 1);
+
+    drop(other);
+    started.stop();
+}
+
+/// The check of the lock ranks runs in the renew path: a renew with a lock of
+/// the store held is a rank violation (debug builds), and the renew thread
+/// holds none (the tests above renew from it).
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "lock rank violation")]
+fn renew_runs_with_no_store_lock() {
+    use chunk_store::sync::{Mutex as RankedMutex, Rank};
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let open = content::open_branch(&store, &host(), None, None, true, &storage_engine::OpenOptions::default()).unwrap();
+    open.content.renew().expect("a renew with no lock held works");
+    let store_lock = RankedMutex::new(Rank::Store, ());
+    let _held = store_lock.lock();
+    let _ = open.content.renew();
+}
+
+// ── Task 2: busy, wait, force ───────────────────────────────────────────────
+
+#[test]
+fn a_busy_branch_gives_the_busy_message_at_once() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let lines = Lines::default();
+    let started = start(&store, &args(&lines), None).unwrap();
+    // The journal of the branch of this machine is locked by the live mount:
+    // a second open with the same local directory is refused at once.
+    let t = Instant::now();
+    let err = content::store_io_on_branch_with(&store, &host(), None, None, &lines.setup(), false).err().expect("the branch is busy").to_string();
+    assert_eq!(err, format!("branch {} is held by a live writer; use --branch to mount another branch, or stop that mount", host()));
+    assert!(t.elapsed() < Duration::from_secs(2), "the busy message came after {:?}", t.elapsed());
+    assert!(lines.with("waiting").eq(&0), "no wait: {:?}", lines.all());
+    started.stop();
+}
+
+/// A writer of another machine that died with no close: the lease stays, and
+/// nothing renews it. Its flock is the one of the leaked journal of `local`.
+fn leave_a_dead_writer(store: &Path, local: &Path) {
+    let lines = Lines::default();
+    let setup = lines.setup();
+    let open = content::open_branch_timed(store, &host(), Some(local), None, true, &setup.open_options(false), &setup).unwrap();
+    std::mem::forget(open);
+}
+
+#[test]
+fn a_wait_for_a_dead_writer_prints_progress() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    leave_a_dead_writer(&store, &dir.path().join("m1"));
+    let lines = Lines::default();
+    let t = Instant::now();
+    let started = start(&store, &StartArgs { local_dir: Some(dir.path().join("m2")), ..args(&lines) }, None).unwrap();
+    // Another machine's lease is waited for until it has not changed for `expire`.
+    assert!(t.elapsed() >= EXPIRE, "the mount took the branch after {:?}", t.elapsed());
+    let waiting: Vec<String> = lines.all().into_iter().filter(|l| l.contains("waiting")).collect();
+    assert!(!waiting.is_empty(), "no progress line: {:?}", lines.all());
+    let first = &waiting[0];
+    assert!(first.starts_with(&format!("branch {} is held by writer ", host())), "{first}");
+    assert!(first.contains("waiting up to 3 s for it to renew (waited "), "{first}");
+    assert!(first.ends_with("if that process is dead, use --force-takeover"), "{first}");
+    // One line for each print period (1 s here), not one for each look (50 ms).
+    assert!(waiting.len() <= 4, "{} lines: {waiting:?}", waiting.len());
+    assert_eq!(read_file(&started, "a.txt"), b"committed by the seed");
+    started.stop();
+}
+
+#[test]
+fn force_takeover_prints_the_warning_and_mounts_at_once() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    leave_a_dead_writer(&store, &dir.path().join("m1"));
+    let lines = Lines::default();
+    let t = Instant::now();
+    let started = start(&store, &StartArgs { local_dir: Some(dir.path().join("m2")), force_takeover: true, ..args(&lines) }, None).unwrap();
+    // No wait: well below `expire`, which an open without force waits for.
+    assert!(t.elapsed() < EXPIRE - Duration::from_secs(1), "{:?}", t.elapsed());
+    assert_eq!(lines.with("waiting"), 0);
+    let warn: Vec<String> = lines.all().into_iter().filter(|l| l.starts_with("--force-takeover")).collect();
+    assert_eq!(warn.len(), 1, "{:?}", lines.all());
+    assert!(warn[0].starts_with(&format!("--force-takeover: taking branch {} from writer ", host())), "{}", warn[0]);
+    assert!(warn[0].ends_with("that writer loses the data that no commit has"), "{}", warn[0]);
+    assert_eq!(read_file(&started, "a.txt"), b"committed by the seed");
+    started.stop();
+}
+
+#[test]
+fn force_takeover_of_a_free_branch_prints_nothing() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let lines = Lines::default();
+    let started = start(&store, &StartArgs { force_takeover: true, branch: Some("fresh".into()), ..args(&lines) }, None).unwrap();
+    assert!(lines.all().is_empty(), "{:?}", lines.all());
+    started.stop();
+}
+
+// ── The same host, a writer that is killed ──────────────────────────────────
+
+/// What the child writes: the number of files that it commits, and the number
+/// that it only syncs to the log (no commit after them).
+const COMMITTED: usize = 3;
+const LOGGED: usize = 10;
+
+fn file_name(i: usize) -> String {
+    format!("f{i:02}.bin")
+}
+
+/// The child: a mount that writes, commits some files, syncs more, says
+/// `READY`, and waits to be killed. It ends by itself when its parent is gone
+/// or after `LIMIT`.
+#[test]
+#[ignore = "runs as the child of a_killed_writer_..., with LEASE_CHILD set"]
+fn lease_child() {
+    let Ok(spec) = std::env::var("LEASE_CHILD") else { return };
+    let (store, local) = spec.split_once('|').expect("store|local");
+    let lines = Lines::default();
+    let args = StartArgs { local_dir: Some(PathBuf::from(local)), lease: LeaseSetup { sink: slicefs_cli::lease::stderr_sink(), ..lines.setup() }, ..StartArgs::default() };
+    let started = start(Path::new(store), &args, None).unwrap();
+    for i in 0..COMMITTED {
+        write_synced(&started.fs, &file_name(i), &data(10 + i as u64, 50_000)).unwrap();
+    }
+    started.fs.meta().commit().unwrap();
+    for i in COMMITTED..COMMITTED + LOGGED {
+        write_synced(&started.fs, &file_name(i), &data(10 + i as u64, 50_000)).unwrap();
+    }
+    println!("READY");
+    std::io::stdout().flush().unwrap();
+    let parent = std::os::unix::process::parent_id();
+    let begin = Instant::now();
+    while begin.elapsed() < LIMIT && std::os::unix::process::parent_id() == parent {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // The parent is gone or too slow: end with no clean stop, like a kill.
+    std::process::exit(3);
+}
+
+/// Starts the child on `store` with the journal in `local`; returns it when it
+/// printed `READY`.
+fn spawn_writer(dir: &Path, store: &Path, local: &Path) -> Child {
+    let out = dir.join("child.out");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "lease_child", "--ignored", "--nocapture", "--test-threads", "1"])
+        .env("LEASE_CHILD", format!("{}|{}", store.display(), local.display()))
+        .stdin(Stdio::null())
+        .stdout(File::create(&out).unwrap())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let begin = Instant::now();
+    loop {
+        if std::fs::read_to_string(&out).unwrap_or_default().contains("READY") {
+            return child;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("the child ended with {status} before it was ready:\n{}", std::fs::read_to_string(&out).unwrap_or_default());
+        }
+        if begin.elapsed() >= LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child was not ready after {LIMIT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// SIGKILL, and wait for the end: the kernel then gives back its flocks.
+fn kill(mut child: Child) {
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn a_same_host_remount_after_a_kill_is_fast() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let local = store.join("local");
+    kill(spawn_writer(dir.path(), &store, &local));
+
+    // The same branch, the same local directory, no force.
+    let lines = Lines::default();
+    let t = Instant::now();
+    let started = start(&store, &args(&lines), None).unwrap();
+    let took = t.elapsed();
+    // The wait was one renew and one poll (250 ms), not `expire` (3 s): the
+    // progress line says the most time, and the clock agrees with a margin.
+    let waiting: Vec<String> = lines.all().into_iter().filter(|l| l.contains("waiting")).collect();
+    assert!(!waiting.is_empty(), "no progress line: {:?}", lines.all());
+    assert!(waiting[0].contains("waiting up to 250 ms for it to renew"), "{}", waiting[0]);
+    assert!(took < EXPIRE, "the remount took {took:?}, expire is {EXPIRE:?}");
+    // The commit and the synced log are there.
+    for i in 0..COMMITTED + LOGGED {
+        assert_eq!(read_file(&started, &file_name(i)), data(10 + i as u64, 50_000), "{}", file_name(i));
+    }
+    assert_eq!(read_file(&started, "a.txt"), b"committed by the seed");
+    started.stop();
+}
+
+#[test]
+fn a_forced_takeover_on_the_same_home_replays_the_journal() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let local = store.join("local");
+    kill(spawn_writer(dir.path(), &store, &local));
+
+    let lines = Lines::default();
+    let t = Instant::now();
+    let started = start(&store, &StartArgs { force_takeover: true, ..args(&lines) }, None).unwrap();
+    assert!(t.elapsed() < EXPIRE - Duration::from_secs(1), "no wait with force: {:?}", t.elapsed());
+    assert_eq!(lines.with("waiting"), 0);
+    assert_eq!(lines.with("--force-takeover: taking branch"), 1, "{:?}", lines.all());
+    // The records after the last commit are replayed, not set aside.
+    let aside: Vec<String> = std::fs::read_dir(&local)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("aside"))
+        .collect();
+    assert!(aside.is_empty(), "the journal was set aside: {aside:?}");
+    for i in 0..COMMITTED + LOGGED {
+        assert_eq!(read_file(&started, &file_name(i)), data(10 + i as u64, 50_000), "{}", file_name(i));
+    }
+    started.stop();
+}

@@ -188,6 +188,14 @@ pub enum Cmd {
         /// its final commit.
         #[arg(long, requires = "commit")]
         temp: bool,
+        /// Take the branch at once, with no wait, from the writer that has
+        /// its lease. Use it when you know that writer is dead (a mount that
+        /// was killed, on a host that is lost). That writer loses the data
+        /// that no commit has; its next commit fails. Without this option, a
+        /// mount of a branch that another writer holds waits for that writer
+        /// to renew its lease, and prints how long it waits.
+        #[arg(long)]
+        force_takeover: bool,
     },
 
     /// Unmount a SliceFS filesystem mounted at the given path.
