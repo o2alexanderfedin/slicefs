@@ -428,6 +428,30 @@ ends writers that are only slow. They get a clear error, and no data is lost.
 A collection waits for a sign of life of each writer. So it takes one `renew` when
 all live, and one `expire` when one is dead.
 
+## The mount and the lease
+
+A writable mount (`slicefs mount`) renews the lease of its branch every `renew`
+from a thread that holds no SliceFS lock (`slicefs_cli::lease::RenewThread`). It
+stops at the unmount, before the writer gives the lease back.
+
+- **Lease lost.** Another writer took the branch (a `--force-takeover`, or a stall
+  longer than `expire`). The next renew gets `LeaseLost`; the front is failed, and
+  the daemon prints `lease of branch B lost: another writer took it; new writes
+  fail with EIO; unmount this mount`. Each later change (create, write, mkdir,
+  commit, ...) is EIO; reads of committed data go on. The new writer holds the
+  commits, so the compare-and-swap of the head keeps the old writer from changing
+  it.
+- **Busy.** A live writer holds the branch: the open ends with `branch B is held by
+  a live writer; use --branch to mount another branch, or stop that mount`.
+- **Wait.** A holder that does not renew is waited for: `expire` for a writer of
+  another home, one `renew` and one `poll` for a dead writer of this home (issue
+  #313). The mount prints one line at most every 10 s: `branch B is held by writer
+  W; waiting up to M for it to renew (waited T); if that process is dead, use
+  --force-takeover`.
+- **Force.** `--force-takeover` takes the branch at once and prints `--force-takeover:
+  taking branch B from writer W; that writer loses the data that no commit has`. It
+  is a flag of that one open; no store value changes.
+
 ## Tests
 
 | Test | What it does |
@@ -437,6 +461,7 @@ all live, and one `expire` when one is dead.
 | `storage-cli/tests/processes.rs` | real processes, and some are killed |
 | `storage-engine/tests/takeover.rs` | the four rules of the takeover of the own branch, force, and the progress of a wait, on a clock that no test waits for |
 | `storage-engine/tests/branch_log_faults.rs` | faults of the journal (torn tail, failed sync, another machine had the branch) on a journal in RAM |
+| `slicefs-cli/tests/lease_tests.rs` | the mount: the renew thread keeps the lease, a lost lease turns changes into EIO and keeps reads, the busy, wait and force messages, a killed writer (a child process) and the remount on the same home, with and without force |
 
 After each run a checker looks at the store: each tag and each head reads back
 whole, each tag has one winner, no commit with Ok is lost, and in the end only
