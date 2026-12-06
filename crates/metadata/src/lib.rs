@@ -18,7 +18,7 @@ pub mod store;
 pub mod store_io;
 pub mod wal;
 pub mod mount_lock;
-pub mod gc;
+mod closure;
 pub mod scrub_walk;
 pub mod rehash;
 pub mod names;
