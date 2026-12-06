@@ -627,13 +627,53 @@ pub fn store_io_read_tag(
     hold: bool,
     lease: &crate::lease::LeaseSetup,
 ) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
+    store_io_read_held(store, tag, hold, lease, storage_engine::Reader::open_tag)
+}
+
+/// The node store of the head that the branch `branch` has now, for reading
+/// only, with a hold: the collector keeps that commit while the front lives.
+/// A following mount ([`crate::follow`]) opens one of these for each commit
+/// that it shows. The caller renews the hold and closes the front. The
+/// branch has no lease and no journal here: nothing is written but the hold.
+/// The header check comes first (`Want::Read`).
+pub fn store_io_read_branch_held(
+    store: &Path,
+    branch: &str,
+    lease: &crate::lease::LeaseSetup,
+) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
+    store_io_read_held(store, branch, true, lease, storage_engine::Reader::open_branch)
+}
+
+/// The engine store of `store` as a reader sees it, with the lease times of
+/// `lease`: what a poll of a branch head reads (`Store::branch`). No pack is
+/// read and nothing is written.
+pub fn engine_store_for_read(store: &Path, lease: &crate::lease::LeaseSetup) -> std::io::Result<storage_engine::Store> {
+    let mut es = chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?;
+    lease.apply(&mut es.t);
+    Ok(es)
+}
+
+type OpenReader = fn(&storage_engine::Store, &str, bool) -> storage_engine::Result<storage_engine::Reader>;
+
+fn store_io_read_held(
+    store: &Path,
+    name: &str,
+    hold: bool,
+    lease: &crate::lease::LeaseSetup,
+    open: OpenReader,
+) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
     let opened = header::check(store, Want::Read)?;
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(store, opened.header.as_ref())?;
     let opts = front_options(hasher, opened.header.as_ref(), true);
     let mut es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
     lease.apply(&mut es.t);
-    let reader = storage_engine::Reader::open_tag(&es, tag, hold).map_err(|e| branch_error(tag, e))?;
+    let reader = open(&es, name, hold).map_err(|e| match e {
+        // The kind says "not there": a caller (a following mount) tells it
+        // from a store that fails.
+        storage_engine::Error::NotFound => std::io::Error::new(std::io::ErrorKind::NotFound, chunk_store::engine::map_err(e)),
+        e => branch_error(name, e),
+    })?;
     let commit = reader.commit().clone();
     let cs = ChunkStore::on_reader(es, reader, opts).map_err(std::io::Error::other)?;
     Ok((metadata::store_io::StoreIo::new(store, Arc::new(cs)).with_tree_salt(salt), commit))

@@ -628,6 +628,40 @@ fn a_front_over_a_held_reader_renews_and_gives_the_hold_back() {
     assert!(r.is_failed());
 }
 
+/// A read through a reader whose hold was lost, and whose pack the collector
+/// freed, is an I/O error that says the hold is lost (plan 41-24, pitfall 6).
+/// The same read with the hold alive is damage: the commit needs the object,
+/// and it is not there.
+#[test]
+fn a_lost_hold_reads_as_io_not_corrupt() {
+    let tmp = TempDir::new().unwrap();
+    let m = Arc::new(MemShared::new());
+    let store = Store::new(m.clone(), m.clone(), tmp.path().join("scratch"));
+    let id = {
+        let w = ChunkStore::new(store.clone(), Options::default()).unwrap();
+        let id = w.put(&random(900, 5)).unwrap();
+        w.publish_tag("t", id, 0).unwrap();
+        w.close().unwrap();
+        id
+    };
+    let opts = Options { read_only: true, ..Options::default() };
+    let held = || ChunkStore::on_reader(store.clone(), storage_engine::Reader::open_tag(&store, "t", true).unwrap(), opts.clone()).unwrap();
+    // The pack is gone and the hold is alive: damage.
+    let r = held();
+    SharedPacks::remove(&*m, &packs_of(&m)).unwrap();
+    assert!(matches!(r.read(&id), Err(Error::Corrupt(_))), "a missing object of a live commit is damage");
+    // The hold is gone too: the collector may have freed the commit, which is no damage.
+    for name in leases_of(&m) {
+        Values::remove(&*m, Space::Lease, &name).unwrap();
+    }
+    match r.read(&id) {
+        Err(Error::Io(e)) => assert!(e.to_string().contains("hold"), "{e}"),
+        other => panic!("a lost hold must read as Io, got {other:?}"),
+    }
+    assert!(matches!(r.try_contains(&id), Err(Error::Io(_))));
+    assert!(r.get(&id).is_none());
+}
+
 #[test]
 fn map_err_gives_the_kind_that_a_user_must_see() {
     use storage_engine::Error as E;

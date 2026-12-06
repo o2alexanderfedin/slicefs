@@ -29,7 +29,7 @@ refs that have reached their end time (see the section on expiry).
 
 `slicefs mount <mountpoint> --store <store> --root <ref>` mounts one ref of
 the store. `<ref>` is a full ID, a name or an ID prefix (see the section on the
-`<ref>` argument). A mount has no `--read-only` flag.
+`<ref>` argument). To mount a branch read-only, see the section "A read-only mount of a branch: `--read-only`".
 
 | Kind of the ref | The mount |
 |---|---|
@@ -91,6 +91,22 @@ A tag or a pin names a commit that must not change, so its mount is read-only:
 
 To change the state that a tag names, make a branch at it with `slicefs root
 clone <store> <tag> --name <name>`, and mount the branch.
+
+### A read-only mount of a branch: `--read-only`
+
+Use `slicefs mount <mountpoint> --store <store> --read-only [--branch <name>] [--follow-interval <secs>]` to mount a branch read-only. Use it to read the branch of another machine while that machine writes to it.
+
+- The mount does not take the lease of the branch. It does not write a write log and does not make a commit. The writer of the branch continues to run.
+- The mount holds a reader of the newest commit of the branch. The collector keeps the objects of that commit while the mount runs. A thread renews the hold.
+- The mount does not take the lock file `ctl/mounted.lock`. A writable mount of the same store can run on the same machine.
+- Every `--follow-interval` seconds (default 10), the mount reads the head of the branch. One read is one small record. When the branch has a new commit, new lookups, new directory listings and new opens show it. A new commit shows within the interval plus one second (the attribute time of the kernel). The value `0` turns the follow off. The mount then shows the commit that it opened.
+- A file that is open keeps its commit. It reads the commit that it was opened on, so a reader never sees a file change under an open handle. An open directory keeps its commit in the same way. The mount keeps one reader for each commit that an open handle uses. The hold of a commit ends when the mount has moved on and the last handle of that commit is closed.
+- The mount opens a file of a following mount with direct I/O. The kernel keeps no pages of the file, because the pages belong to the inode and not to the handle.
+- If the hold of a commit is lost, the mount prints `the hold on <branch> is lost`. A read of data that the collector freed then fails with an I/O error. It does not fail with a damaged-data error.
+- If the branch is deleted, the mount keeps the last commit and prints one note.
+- The mount refuses a branch that has no commit. The message is `the branch <name> of <store> has no commit; a read-only mount shows a commit, so the writer must make one first`.
+- The mount refuses `--follow-interval` without `--read-only`. It also refuses it for a store that this release can only read. For such a store, use `--follow-interval 0` or do not use the option.
+- The mount refuses `--read-only` together with `--root`, `--commit`, `--temp` or `--force-takeover`.
 
 ## Temporary branches
 

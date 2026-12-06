@@ -27,7 +27,7 @@ use crate::util::ts;
 use crate::handlers::{
     handle_create, handle_flush, handle_fsync, handle_fsyncdir, handle_getattr, handle_getlk,
     handle_getxattr, handle_link, handle_listxattr, handle_lookup, handle_mkdir,
-    handle_mknod, handle_open, handle_read, handle_readlink,
+    handle_mknod, handle_open, handle_read_fh, handle_readlink,
     handle_release, handle_removexattr, handle_rename, handle_rmdir, handle_setattr,
     handle_setxattr_flags, handle_statfs, handle_symlink, handle_unlink, handle_write_admitted, handle_write_retrying,
     AttrResult, CreateResult, DataResult, EmptyResult, EntryResult, LockResult,
@@ -230,7 +230,7 @@ impl Filesystem for MountedFs {
             match serve(&fs, || handle_getattr(&fs, ino)) {
                 AttrResult::Ok(attr) => {
                     fuse_trace!("[{}][FUSE] getattr: EXIT ino={} -> ok size={}, mode={:#o}, uid={}, gid={}, nlink={}, kind={:?}", ts(), ino, attr.size, attr.perm, attr.uid, attr.gid, attr.nlink, attr.kind);
-                    reply.attr(&TTL, &attr);
+                    reply.attr(&fs.ttl(), &attr);
                 }
                 AttrResult::Error(e) => {
                     fuse_trace!("[{}][FUSE] getattr: EXIT ino={} -> error {}", ts(), ino, e);
@@ -250,7 +250,7 @@ impl Filesystem for MountedFs {
             match serve(&fs, || handle_lookup(&fs, parent, name_str)) {
                 EntryResult::Ok(child_ino, attr) => {
                     fuse_trace!("[{}][FUSE] lookup: EXIT parent={}, name={:?} -> found ino={}, size={}, mode={:#o}, kind={:?}", ts(), parent, name, child_ino, attr.size, attr.perm, attr.kind);
-                    reply.entry(&TTL, &attr, Generation(0));
+                    reply.entry(&fs.ttl(), &attr, Generation(0));
                 }
                 EntryResult::Error(errno) => {
                     fuse_trace!("[{}][FUSE] lookup: EXIT parent={}, name={:?} -> error {}", ts(), parent, name, errno);
@@ -311,7 +311,7 @@ impl Filesystem for MountedFs {
         let fs = Arc::clone(&self.fs);
         self.run(0, move || {
             fuse_trace!("[{}][FUSE] read: ENTRY ino={}, fh={}, offset={}, size={}, flags={:#x}", ts(), ino, fh, offset, size, flags);
-            match serve(&fs, || handle_read(&fs, ino, offset, size)) {
+            match serve(&fs, || handle_read_fh(&fs, ino, fh, offset, size)) {
                 DataResult::Ok(data) => {
                     fuse_trace!("[{}][FUSE] read: EXIT ino={}, fh={} -> ok, {} bytes returned", ts(), ino, fh, data.len());
                     reply.data(&data);
@@ -343,7 +343,11 @@ impl Filesystem for MountedFs {
             match serve(&fs, || handle_open(&fs, ino, flags)) {
                 OpenResult::Ok(fh, is_write) => {
                     fuse_trace!("[{}][FUSE] open: EXIT ino={} -> ok, fh={}, writable={}", ts(), ino, fh, is_write);
-                    reply.opened(FileHandle(fh), FopenFlags::empty());
+                    // A following mount reads with direct I/O: the pages of a
+                    // file belong to its inode, and a handle must not read
+                    // the pages that a newer open of another commit made.
+                    let open_flags = if fs.is_following() { FopenFlags::FOPEN_DIRECT_IO } else { FopenFlags::empty() };
+                    reply.opened(FileHandle(fh), open_flags);
                 }
                 OpenResult::Error(e) => {
                     fuse_trace!("[{}][FUSE] open: EXIT ino={} -> error {}", ts(), ino, e);

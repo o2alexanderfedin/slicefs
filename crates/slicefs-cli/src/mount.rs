@@ -423,7 +423,7 @@ fn load_store_read_only_on(
 
 /// Load the head commit of `state` on the node store `io`, with no write log
 /// (nothing is written, none is made). No commit runs on this store.
-fn load_read_only_at(
+pub(crate) fn load_read_only_at(
     store_path: &Path,
     io: Arc<Mutex<StoreIo>>,
     state: &BranchState,
@@ -629,6 +629,16 @@ pub struct StartArgs {
     /// `--force-takeover`: take the branch at once from the writer that has
     /// its lease. That writer loses the data that no commit has.
     pub force_takeover: bool,
+    /// `--read-only`: mount the branch (`branch`, else the host branch)
+    /// read-only, through a reader that holds its head commit. It takes no
+    /// lease, no journal and no `ctl/` lock, so a writer of the branch (on
+    /// another machine, or beside it on this one) is not in its way.
+    pub read_only: bool,
+    /// `--follow-interval`: with `read_only`, how often the mount looks at the
+    /// head of the branch, in seconds (`None`: [`crate::follow::DEFAULT_INTERVAL_SECS`];
+    /// 0: the mount shows the commit that it opened, for ever). Refused with no
+    /// `read_only`, and with a store that this release can only read.
+    pub follow_interval_secs: Option<u64>,
     /// The times and the printer of the lease. The default is what a mount
     /// uses; a test gives short times and a sink that it reads.
     #[doc(hidden)]
@@ -656,6 +666,9 @@ pub struct Started {
     /// that this release can only read). [`Started::stop`] joins it before the
     /// file system is dropped, so it ends before the writer gives the lease back.
     renew: Option<RenewThread>,
+    /// The thread that follows the branch of a read-only mount with a poll
+    /// interval (`None`: every other mount). [`Started::stop`] joins it first.
+    follower: Option<crate::follow::Follower>,
     /// The store path: [`Started::stop`] removes the temporary branch.
     store: std::path::PathBuf,
     /// The temporary branch of `--commit --temp` (`None` for every other mount).
@@ -750,6 +763,15 @@ pub fn start(
     #[cfg(target_os = "macos")] backend: Option<&crate::backend::FuseTBackend>,
     #[cfg(not(target_os = "macos"))] backend: Option<()>,
 ) -> Result<Started, Box<dyn std::error::Error>> {
+    // `--read-only` and `--follow-interval`: the flag mix is checked before
+    // the store is read. The command line refuses the same mixes (clap); these
+    // guards are for a caller of the library.
+    if args.follow_interval_secs.is_some() && !args.read_only {
+        return Err("--follow-interval needs --read-only: a mount that writes does not follow another commit".into());
+    }
+    if args.read_only && (args.root.is_some() || args.commit.is_some() || args.temp || args.force_takeover) {
+        return Err("--read-only mounts a branch (--branch NAME); it cannot be used with --root, --commit, --temp or --force-takeover".into());
+    }
     // `--commit` and `--temp` (TMP-01): the flag mix and the hash text are
     // checked before the store is read, so a refusal writes nothing. The
     // command line refuses the same mixes; these guards are for a caller of
@@ -798,7 +820,25 @@ pub fn start(
     let meta_cache_size = args.meta_cache_size.unwrap_or(NODE_CACHE_BYTES);
     let mut held_ref: Option<String> = None;
     let mut temp: Option<metadata::names::RefInfo> = None;
+    // A read-only mount of a branch: where its views come from, and the views.
+    let mut follow_setup: Option<(crate::follow::Source, Arc<crate::follow::Following>)> = None;
     let (meta, io, mount_writable, lease_branch) = match &access {
+        header::Access::ReadWrite if args.read_only => {
+            check_writable(store_path)?;
+            // `--hash` is checked against the hash of the store, as for a tag.
+            crate::content::select_hash(store_path, args.hash.as_deref())?;
+            // The branch has no lease and no journal here: a reader of its
+            // head commit with a hold, and nothing else.
+            let branch = branch_of(args.branch.as_deref())?;
+            let src = crate::follow::Source::new(store_path, &branch, &args.lease, meta_cache_size)?;
+            let first = src.open_view()?;
+            let interval = Duration::from_secs(args.follow_interval_secs.unwrap_or(crate::follow::DEFAULT_INTERVAL_SECS));
+            let following = crate::follow::Following::new(first, interval);
+            let (meta, io) = crate::follow::placeholder(store_path)?;
+            follow_setup = Some((src, following));
+            reader_lock = None;
+            (meta, io, false, None)
+        }
         header::Access::ReadWrite => {
             check_writable(store_path)?;
             let target = crate::mount_target::resolve(store_path, args, temp_commit)?;
@@ -886,6 +926,14 @@ pub fn start(
             }
         }
         header::Access::ReadOnly(flag) => {
+            if args.follow_interval_secs.is_some_and(|n| n != 0) {
+                return Err(format!(
+                    "--follow-interval needs a store that this release can write; the store at {} is read-only for this release (unknown flag {})",
+                    store_path.display(),
+                    flag.name
+                )
+                .into());
+            }
             let lock = header::lock_read_mount(store_path)?;
             let (meta, io) = load_store_read_only_on(store_path, flag, meta_cache_size, args.branch.as_deref(), args.local_dir.as_deref())?;
             println!("{}", header::msg_mount_read_only(store_path, flag));
@@ -897,9 +945,12 @@ pub fn start(
     // server lock, before any thread starts, so a refusal here leaves no
     // thread. A store that this release can only read gets no server (F7):
     // the mount writes nothing. The thread starts last, below.
+    // A read-only mount of a branch takes no `ctl/` lock either: it serves no
+    // request, it fences no writer, and a writer of the same store may run
+    // beside it on this machine.
     let ctl = match access {
-        header::Access::ReadWrite => Some(crate::ctl::prepare(store_path)?),
-        header::Access::ReadOnly(_) => None,
+        header::Access::ReadWrite if follow_setup.is_none() => Some(crate::ctl::prepare(store_path)?),
+        _ => None,
     };
 
     // Expiry pass, sweep, flusher and commit timer: only a writable mount.
@@ -917,6 +968,14 @@ pub fn start(
     fs.set_read_only(!mount_writable);
     if !mount_writable {
         println!("Chunk store: read-only.");
+    }
+    if let Some((src, following)) = &follow_setup {
+        fs.set_follow(Arc::clone(following));
+        if following.interval().is_zero() {
+            println!("Read-only mount of branch {}: it shows the commit that it opened.", src.branch());
+        } else {
+            println!("Read-only mount of branch {}: it looks for a new commit every {} s.", src.branch(), following.interval().as_secs());
+        }
     }
     // The store of the collector thread, made here so that a refusal leaves no
     // thread. The thread starts below, after the renew thread.
@@ -972,10 +1031,17 @@ pub fn start(
     // The renew thread: after the replay, with the branch writer of this
     // mount, or with the reader of a tag or a pin (it renews the hold of the
     // commit). It holds no lock of SliceFS.
-    let renew = match (lease_branch, held_ref) {
-        (Some(branch), _) => Some(RenewThread::start(Arc::clone(fs.content()), branch, args.lease.sink.clone())),
-        (None, Some(tag)) => Some(RenewThread::start_hold(Arc::clone(fs.content()), tag, args.lease.sink.clone())),
-        (None, None) => None,
+    let renew = match (lease_branch, held_ref, &follow_setup) {
+        (Some(branch), _, _) => Some(RenewThread::start(Arc::clone(fs.content()), branch, args.lease.sink.clone())),
+        (None, Some(tag), _) => Some(RenewThread::start_hold(Arc::clone(fs.content()), tag, args.lease.sink.clone())),
+        // Each live view of a following mount has its own hold.
+        (None, None, Some((src, following))) => Some(RenewThread::start_views(Arc::clone(following), src.branch().to_owned(), args.lease.sink.clone())),
+        (None, None, None) => None,
+    };
+    // The follower: after the renew thread, so a view that it makes is renewed.
+    let follower = match follow_setup {
+        Some((src, following)) if !following.interval().is_zero() => Some(crate::follow::Follower::start(src, following, args.lease.sink.clone())?),
+        _ => None,
     };
 
     // The collector thread (`--gc-interval`): own engine store, no lock of
@@ -994,6 +1060,7 @@ pub fn start(
         commit_shutdown,
         collector,
         renew,
+        follower,
         store: store_path.to_path_buf(),
         temp,
         reader_lock,
@@ -1014,6 +1081,12 @@ pub fn start(
 }
 
 impl Started {
+    /// The follower of a read-only mount that polls for new commits (`None`:
+    /// every other mount). A test calls [`crate::follow::Follower::poll_now`].
+    pub fn follower(&self) -> Option<&crate::follow::Follower> {
+        self.follower.as_ref()
+    }
+
     /// Stop what [`start`] started, in this order: the request thread, the
     /// flusher, the commit timer; then drop the file system (it gives the
     /// lease of the branch back); for a temp mount, end the temporary branch
@@ -1031,6 +1104,7 @@ impl Started {
             commit_shutdown,
             collector,
             renew,
+            follower,
             store,
             temp,
             reader_lock,
@@ -1052,6 +1126,11 @@ impl Started {
         // while it runs the lease is still renewed.
         if let Some(c) = collector {
             c.stop();
+        }
+        // The follower swaps views: it ends before the renew thread and before
+        // the file system, which holds the views, is dropped.
+        if let Some(f) = follower {
+            f.stop();
         }
         // The lease is renewed up to here, also through the final commit of
         // the unmount; the thread ends before the writer is closed.
@@ -1098,6 +1177,8 @@ pub const CACHE_SIZE_NOTE: &str = "--cache-size has no effect: the store keeps n
 /// `workers` is the number of request worker threads (`None`: the default
 /// of `pool::default_workers`); with 1 there is no pool.
 /// `json` (`--json`) prints the line of a removed temp ref as one JSON line.
+/// `read_only` and `follow_interval` (`--read-only`, `--follow-interval`) mount a
+/// branch read-only and set how often it looks for a new commit (see [`crate::follow`]).
 #[allow(clippy::too_many_arguments, reason = "the mount options of the command line; a struct would only move them")]
 pub fn run_mount(
     store_path: &Path,
@@ -1123,6 +1204,8 @@ pub fn run_mount(
     local_dir: Option<&Path>,
     json: bool,
     force_takeover: bool,
+    read_only: bool,
+    follow_interval: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // The allocator first, before any thread of the mount starts (Phase 21 [Allocator]).
     let mmap_threshold = crate::alloc_tune::tune_at_start();
@@ -1197,6 +1280,8 @@ pub fn run_mount(
         branch: branch.map(str::to_string),
         local_dir: local_dir.map(Path::to_path_buf),
         force_takeover,
+        read_only,
+        follow_interval_secs: follow_interval,
         lease: LeaseSetup::default(),
     };
     // Only the mount daemon logs its pack syncs (`[t=..][pack] ...` on
@@ -1377,7 +1462,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mnt = dir.path().join("mnt");
         let cfg = DirtyConfig { budget: 8 << 20, limit: 16 << 20, ..DirtyConfig::default() };
-        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES, None, None, false, None, None, false, false);
+        let r = run_mount(&dir.path().join("no-store"), &mnt, true, false, 0, None, None, false, 0, 0, 0, None, None, cfg, None, NODE_CACHE_BYTES, None, None, false, None, None, false, false, false, None);
         let err = r.expect_err("run_mount refuses the dirty values").to_string();
         assert!(!mnt.exists(), "the mount point was not made ({err})");
         assert!(err.contains("16777216") && err.contains("8388608"), "{err}");
@@ -1828,6 +1913,31 @@ mod tests {
         assert_eq!(threads, [false; 2], "no thread started (flusher, commit timer)");
         assert!(!lock, "no mounted lock held");
         assert!(!store.join("ctl").exists(), "no ctl/ and no request thread (F7)");
+    }
+
+    /// A store that this release can only read takes no hold, so it cannot
+    /// follow: a poll interval that is not zero is refused, with nothing
+    /// changed; `--follow-interval 0` and no value mount as before.
+    #[test]
+    fn a_ro_compat_store_does_not_follow() {
+        let dir = ro_fixture(true);
+        let store = dir.path().join("store");
+        let t0 = tree(&store);
+        let args = StartArgs { read_only: true, follow_interval_secs: Some(5), ..ro_args() };
+        let err = match start(&store, &args, None) {
+            Ok(s) => {
+                s.stop();
+                panic!("must be refused");
+            }
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("--follow-interval needs a store that this release can write"), "{err}");
+        assert!(tree(&store) == t0, "a refused mount changes nothing");
+        for secs in [Some(0), None] {
+            let s = start(&store, &StartArgs { read_only: true, follow_interval_secs: secs, ..ro_args() }, None).expect("start");
+            assert!(s.follower().is_none() && s.fs.following().is_none());
+            s.stop();
+        }
     }
 
     /// The head and the registry of the branch of this host, read as a

@@ -48,6 +48,10 @@ use storage_engine::{BranchLog, Commit, Reader, Store, Tuning, Writer};
 /// The text of each write after the lease was lost.
 const LOST: &str = "the lease of the store is lost, so it writes no more; open the store again";
 
+/// The text of a read through a reader whose hold was lost: the collector may
+/// have freed the data of its commit. It is an I/O error, never damaged data.
+const HOLD_LOST: &str = "the hold on this commit is lost, so the collector may have freed its data; open the commit again";
+
 /// Options of a front.
 #[derive(Clone)]
 pub struct Options {
@@ -174,6 +178,14 @@ pub fn map_err(e: storage_engine::Error) -> Error {
         E::Stopped => Error::Io(io::Error::other("the call was stopped")),
         E::NotFound => Error::Io(io::Error::new(io::ErrorKind::NotFound, "it does not exist")),
         E::BadInput(why) => Error::Io(io::Error::new(io::ErrorKind::InvalidInput, why)),
+    }
+}
+
+/// [`map_err`] for a read through a reader: a lost hold has its own text.
+fn read_err(e: storage_engine::Error) -> Error {
+    match e {
+        storage_engine::Error::LeaseLost => Error::Io(io::Error::other(HOLD_LOST)),
+        e => map_err(e),
     }
 }
 
@@ -504,7 +516,7 @@ impl ChunkStore {
         hasher_by_tag(id.tag()).ok_or(Error::UnknownHash(*id))?;
         match &self.engine {
             Engine::Write(_) => self.with_writer(|w| w.get(id)),
-            Engine::Read(r) => r.get(id).map_err(map_err),
+            Engine::Read(r) => r.get(id).map_err(read_err),
         }
     }
 
@@ -524,7 +536,7 @@ impl ChunkStore {
             Engine::Read(r) => match r.get(id) {
                 Ok(_) => Ok(true),
                 Err(storage_engine::Error::Missing(_)) => Ok(false),
-                Err(e) => Err(map_err(e)),
+                Err(e) => Err(read_err(e)),
             },
         }
     }
