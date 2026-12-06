@@ -29,9 +29,11 @@
 //! difference (a new ref, a ref that moved or is gone) stops the run: `<dst>`
 //! is not done.
 //!
-//! The command holds the exclusive store lock of `<dst>` and the shared lock
-//! of `<src>` from the start to the end. It refuses while a mount writes
-//! `<src>` (the lock), while a `mount.lock` file is present, and while the
+//! The command holds the shared store lock of `<src>` from the start to the
+//! end (so `slicefs gc` and the collector of a mount run no round beside it).
+//! It takes no lock of `<dst>`: a run of rehash for one `<dst>` at a time is
+//! the duty of the user. It refuses while a branch of `<src>` has a writer
+//! (its lease: a mount holds it, or a mount did not end cleanly), and while the
 //! write log of `<src>` has records that are not in a root.
 //!
 //! The steps of a real run, and what a crash after each step leaves. `<dst>`
@@ -42,7 +44,7 @@
 //! slicefs rehash command again" until the create-once tag `sys/rehash-done`
 //! exists.
 //!
-//! 1. Checks (locks, header, `mount.lock`, write log, the state of
+//! 1. Checks (lock, header, branch writers, write log, the state of
 //!    `<dst>`). Nothing written. `<dst>` is a new path, an empty directory,
 //!    or the unfinished copy of this `<src>` with the same hash and profile.
 //! 2. The new header of `<dst>`: the hash and chunks lines of the target and
@@ -292,8 +294,8 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
         )
         .into());
     }
-    if src.join("mount.lock").exists() {
-        return Err(msg_src_busy(src, "a mount.lock file is there, but no mount holds the store: a mount did not end cleanly; mount and unmount the store once").into());
+    if let Some(name) = branch_with_writer(src)? {
+        return Err(msg_src_busy(src, &format!("the branch {name} has a writer: a mount holds it, or a mount did not end cleanly; end the mount, or mount and unmount the store once")).into());
     }
     let state = crate::branch_read::read(src).map_err(|e| format!("failed to load the branch: {e}"))?;
     if state.pending > 0 {
@@ -316,8 +318,6 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     }
     let dst = dst.expect("a real run has a dst");
     let node = src_header.as_ref().and_then(header::Header::node).ok_or("the store header has no node line")?;
-    // The state of `dst`, under its lock when it is there.
-    let _dst_lock = if dst.exists() { Some(header::lock_offline(dst)?) } else { None };
     let kind = classify_dst(dst, src, node, target, target_profile, tree_salt)?;
     hook(args, Step::Checked)?;
     if let Dst::Done = kind {
@@ -329,13 +329,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     }
 
     // Step 2: the header of the new store, before its first object.
-    let _dst_lock = match _dst_lock {
-        Some(l) => l,
-        None => {
-            std::fs::create_dir_all(dst)?;
-            header::lock_offline(dst)?
-        }
-    };
+    std::fs::create_dir_all(dst)?;
     if let Dst::New = kind {
         header::create_copy(dst, target, target_profile, tree_salt, node)?;
         progress("rehash: header of the new store written");
@@ -483,6 +477,14 @@ const KEPT: [RefKind; 3] = [RefKind::Branch, RefKind::Tag, RefKind::Pin];
 /// engine commit is dropped: a run needs the name, the note and the commit
 /// object of a ref, and a pack list grows with the store while a run keeps
 /// every ref for its whole time.
+/// The name of a branch of `src` that has a writer (a lease), or `None`. A
+/// temporary branch counts: a mount that runs holds one.
+fn branch_with_writer(src: &Path) -> Result<Option<String>, Error> {
+    let refs = content::ref_map(src)?;
+    let branches = refs.list(&[RefKind::Branch, RefKind::Temp])?;
+    Ok(branches.iter().find(|info| refs.is_leased(info)).map(|info| crate::roots::printable(info.props.name.as_deref().unwrap_or(&info.engine_name))))
+}
+
 fn list_kept(refs: &RefMap) -> Result<Vec<RefInfo>, Error> {
     let mut infos = refs.list(&KEPT)?;
     for info in &mut infos {

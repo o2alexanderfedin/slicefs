@@ -487,12 +487,6 @@ pub fn msg_log_pending(store: &Path, n: usize, flag: &Flag) -> String {
     format!("{store} has {n} request(s) in its write log. They must be replayed, but this SliceFS can only mount the store read-only (feature {name} needs SliceFS {release} or later). Mount it once with SliceFS {release} or later.")
 }
 
-/// A ro_compat mount of a store with `mount.lock`.
-pub fn msg_lock_present(store: &Path, flag: &Flag) -> String {
-    let (store, name, release) = (store.display(), &flag.name, &flag.release);
-    format!("{store}/mount.lock exists: the last mount did not end cleanly, or a mount runs now. This SliceFS can only mount the store read-only (feature {name} needs SliceFS {release} or later) and cannot replay the write log.")
-}
-
 /// `--chunk-profile want` on a store whose recorded profile is `have`.
 pub fn msg_profile_differs(store: &Path, have: ChunkProfile, want: ChunkProfile) -> String {
     let store = store.display();
@@ -1030,12 +1024,13 @@ pub fn only_engine_leftovers(store: &Path) -> std::io::Result<bool> {
 
 // ── Store lock ────────────────────────────────────────────────────────────────
 
-/// A `flock` on the store directory, held until the drop. A read-only
-/// mount holds it shared for its life (it writes nothing to the store, so
-/// it makes no `mount.lock`); a writable mount holds it exclusive for its
-/// life (taken before `mount.lock`, released after it); a command that
-/// needs no live mount (offline gc, seed, rehash)
-/// holds it exclusive while it runs.
+/// A shared `flock` on the store directory, held until the drop. It is the
+/// mark of a reader that holds nothing that the collector respects: a
+/// read-only mount of a store that this release can only read, and the source
+/// of `rehash`. It fences no writer: a writer has the lease of its branch, and
+/// the engine collector respects the lease. `slicefs gc` and the collector
+/// thread of a mount look for this mark ([`refuse_beside_readers`]) and run no
+/// round beside it.
 /// The lock is on the directory and not on FORMAT, because a header
 /// rewrite replaces the FORMAT file. A file system with no `flock` gives no
 /// lock (the commands run as before).
@@ -1064,7 +1059,7 @@ impl Drop for Flock {
 /// Take the store lock of `store`, shared or exclusive, without blocking.
 /// `Ok(None)` when another holder keeps it for more than `LOCK_RETRY`.
 ///
-/// A real holder, such as a live mount, keeps the lock, and the caller is
+/// A real holder, such as a read-only mount, keeps the lock, and the caller is
 /// refused after the short retry. Each holder of this process releases its
 /// lock with an unlock ([`Flock`]), so a copy of a handle in a child process
 /// does not give a false "held".
@@ -1091,61 +1086,34 @@ fn lock_result(dir: Flock, r: Result<(), std::fs::TryLockError>) -> std::io::Res
     }
 }
 
-/// The shared store lock of a read-only mount. Refused while a writable
-/// mount or a command that writes (offline gc, seed or rehash)
-/// holds it.
+/// The shared store lock of a reader that holds nothing that the collector
+/// respects: a read-only mount of a store that this release can only read, and
+/// the source of `rehash`. Many readers hold it together.
 pub fn lock_read_mount(store: &Path) -> std::io::Result<StoreLock> {
     try_store_lock(store, true)?.ok_or_else(|| {
-        refuse(format!("{} is in use: it is mounted to write, or a command that writes it (gc, seed or rehash) runs now. Mount it when that mount or command ends.", store.display()))
+        refuse(format!("{} is in use: a command that holds the store lock runs now. Run the command again when it ends.", store.display()))
     })
 }
 
-/// The exclusive store lock of a command that needs no live mount.
-/// Refused while a mount (or another such command) holds it.
-pub fn lock_offline(store: &Path) -> std::io::Result<StoreLock> {
-    try_store_lock(store, false)?.ok_or_else(|| {
-        refuse(format!("{} is in use: it is mounted, or another command (gc, seed or rehash) runs now. Unmount it or let that command end first.", store.display()))
-    })
-}
-
-/// The exclusive store lock of a root or pin command (`ctl::mode`), with
-/// the retry of [`lock_offline`]. `Ok(None)` when another holder keeps it:
-/// the caller then decides by the server lock of a mount, not by a text.
-pub(crate) fn try_lock_offline(store: &Path) -> std::io::Result<Option<StoreLock>> {
-    try_store_lock(store, false)
-}
-
-/// The exclusive store lock of a writable mount, held for the life of the
-/// daemon (#201). Refused while another mount or a command that needs no
-/// live mount holds it; then `mount.lock` belongs to that holder and is
-/// not touched.
-pub fn lock_write_mount(store: &Path) -> std::io::Result<StoreLock> {
-    try_store_lock(store, false)?.ok_or_else(|| {
-        refuse(format!("{} is in use: it is mounted, or a command (gc, seed or rehash) runs now. Unmount it or let that command end first.", store.display()))
-    })
-}
-
-/// Refuses when a holder of the shared store lock runs: a read-only mount of
-/// a store that this release can only read, or `rehash` (it reads its source
-/// by commit key). Such a reader takes no hold, so a collector round could
-/// delete a pack under it. A writable mount, a tag mount and the other
-/// commands that write hold the exclusive lock: they have a lease or a hold of
-/// the engine, which the collector respects, so they do not stop a round.
-/// `slicefs gc` calls this; it takes no lock itself.
+/// Refuses when a reader that holds nothing runs: a read-only mount of a store
+/// that this release can only read, or `rehash` (it reads its source by commit
+/// key). Such a reader takes no hold, so a collector round could delete a pack
+/// under it. A writer (a mount, `seed`, a command that commits) has a lease of
+/// its branch, and a reader of a tag or a pin has a hold of the engine: the
+/// collector respects both, so they do not stop a round. Nothing holds the
+/// store lock exclusive, so any holder is such a reader.
+/// `slicefs gc` and the collector thread of a mount call this; they take no
+/// lock themselves.
 pub fn refuse_beside_readers(store: &Path) -> std::io::Result<()> {
-    // Nobody holds it: the exclusive take works and is let go at once.
-    if try_store_lock(store, false)?.is_some() {
-        return Ok(());
+    if store_lock_held(store) {
+        return Err(refuse(format!("{} is in use: a read-only mount or a rehash reads it and holds nothing that the collector respects. Wait until it ends, then run gc again.", store.display())));
     }
-    // An exclusive holder keeps the shared take out. A shared one lets it in.
-    match try_store_lock(store, true)? {
-        Some(_) => Err(refuse(format!("{} is in use: a read-only mount or a rehash reads it and holds nothing that the collector respects. Wait until it ends, then run gc again.", store.display()))),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
-/// True when a read-only mount (or a command that writes) holds the store
-/// lock of `store` now. Takes the exclusive lock and drops it at once.
+/// True when a reader that holds nothing (a read-only mount of a store that
+/// this release can only read, or `rehash`) holds the store lock of `store`
+/// now. Takes the exclusive lock and drops it at once.
 pub fn store_lock_held(store: &Path) -> bool {
     matches!(try_store_lock(store, false), Ok(None))
 }
@@ -1350,11 +1318,11 @@ mod tests {
     #[test]
     fn a_copy_of_the_handle_does_not_keep_the_store_lock() {
         let d = tempfile::TempDir::new().unwrap();
-        let lock = lock_offline(d.path()).unwrap();
+        let lock = try_store_lock(d.path(), false).unwrap().unwrap();
         let copy = lock._dir.as_ref().unwrap().0.try_clone().unwrap();
         drop(lock);
         let t = std::time::Instant::now();
-        lock_offline(d.path()).expect("the lock is free after the drop");
+        try_store_lock(d.path(), false).unwrap().expect("the lock is free after the drop");
         assert!(t.elapsed() < std::time::Duration::from_millis(100), "no retry: {:?}", t.elapsed());
         drop(copy);
     }
@@ -1397,7 +1365,7 @@ mod tests {
                 }
             })
         };
-        let refused = (0..300).filter(|_| lock_offline(d.path()).is_err()).count();
+        let refused = (0..300).filter(|_| try_store_lock(d.path(), false).map_or(true, |l| l.is_none())).count();
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         spawner.join().unwrap();
         assert_eq!(refused, 0, "re-locks refused while another thread spawns");

@@ -31,7 +31,7 @@ use slicefs_traits::key::ObjectKey;
 
 use crate::filesystem::DirtyConfig;
 use crate::mount::{StartArgs, TempEnd};
-use crate::header::{Header, StoreLock};
+use crate::header::Header;
 use crate::oplog::ReplayStats;
 
 /// The settings of the mount that the recovery of a write log uses. The
@@ -76,13 +76,14 @@ pub(crate) fn recovery_line(stats: &ReplayStats, branch: &str) -> String {
 /// it (MNT-03), for `root commit` on a store that no mount holds: it opens
 /// the branch (the writer lease and the journal), and `mount::recover_pending`
 /// does the work, so a command and a mount recover the same way. A branch with
-/// no request in its journal does nothing and returns `None`.
+/// no request in its journal does nothing and returns `None`. The lease is the
+/// fence: a writer of the branch (a mount on this or another machine) makes
+/// the open fail with `BranchBusy`.
 ///
 /// On a replay or commit error the file system is closed with no commit and
-/// the error is returned; the log stays for the next start. The held store
-/// lock `_lock` is the proof that no other process on this machine writes the
-/// store; the caller reads the branch again afterwards.
-pub(crate) fn recover_pending_log(store: &Path, _lock: &StoreLock, opts: &RecoverOpts) -> Result<Option<Recovered>, Box<dyn Error>> {
+/// the error is returned; the log stays for the next start. The caller reads
+/// the branch again afterwards.
+pub(crate) fn recover_pending_log(store: &Path, opts: &RecoverOpts) -> Result<Option<Recovered>, Box<dyn Error>> {
     let branch = crate::host::selected_branch()?;
     let (io, log) = crate::mount::open_branch_io(store, &branch, crate::host::selected_local(), opts.hash, opts.meta_cache_size, Some(opts.zstd_level))?;
     let cs = Arc::clone(io.lock().unwrap().store());

@@ -147,8 +147,8 @@ impl Mounted {
     }
 
     /// `unmount`, through `slicefs unmount --store` (`unmount::run_unmount`):
-    /// it waits until the store lock is free (the stop steps of the mount
-    /// ended) and removes `mount.lock`.
+    /// it waits until no mount holds the store (the stop steps of the mount
+    /// ended).
     fn unmount_cli(self) {
         self.unmount_with(true);
     }
@@ -157,7 +157,7 @@ impl Mounted {
         let mp = self.mp.clone();
         if cli {
             slicefs_cli::unmount::run_unmount(&mp, Some(&self.store)).unwrap();
-            assert!(!self.store.join("mount.lock").exists(), "unmount removed mount.lock");
+            assert!(common::writer_of(&self.store, &common::branch()).is_none(), "the unmount waited until the mount gave back its lease");
         }
         let deadline = Instant::now() + WAIT;
         loop {

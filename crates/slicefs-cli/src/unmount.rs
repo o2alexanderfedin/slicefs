@@ -7,10 +7,11 @@
 //!    server of this mount point (never the servers of other mounts)
 //! 3. **Force unmount** — `diskutil unmount force` (macOS) or `umount -f` / lazy unmount (Linux)
 //! 4. **Wait for the daemon** — until the SliceFS daemon of the mount has
-//!    exited (its final commit is done), at most 30 s: with `--store`, until
-//!    the store lock is free; without, until the `slicefs mount` processes of
-//!    the mount point (found before the unmount) have exited
-//! 5. **Clean mount.lock** — remove `<store>/mount.lock` if `--store` provided
+//!    exited (its final commit is done and its writer has given back the
+//!    lease of its branch), at most 30 s: with `--store`, until the lock of
+//!    the mount (`ctl/mounted.lock`) is free; without, until the
+//!    `slicefs mount` processes of the mount point (found before the
+//!    unmount) have exited
 //!
 //! Returns `Ok(())` on successful unmount, `Err` with actionable message otherwise.
 
@@ -23,8 +24,8 @@ use std::time::{Duration, Instant};
 
 /// Run the `unmount` subcommand with enhanced multi-step cleanup.
 ///
-/// `store_path` is optional; when provided, `mount.lock` inside the store is
-/// removed after a successful unmount and the exit of the daemon. Returns
+/// `store_path` is optional; when provided, the wait for the daemon also
+/// looks at the lock of the mount. Returns
 /// after the daemon has exited, so a new mount of the store can start; an
 /// error if it still runs 30 s after the unmount.
 pub fn run_unmount(
@@ -292,12 +293,15 @@ fn wait_exit(pids: &[i32], limit: Duration) -> Vec<i32> {
     }
 }
 
-/// Wait until no process holds the store lock of `store`, at most
-/// `limit`. True when it is free.
+/// Wait until no mount holds the lock of `store` (`ctl/mounted.lock`)
+/// and no read-only mount holds its shared store lock, at most `limit`. A
+/// writable mount holds the first lock until its stop has ended, after the
+/// final commit and after its writer has given back the lease. True when both
+/// are free.
 fn wait_store_free(store: &Path, limit: Duration) -> bool {
     let t = Instant::now();
     loop {
-        if !crate::header::store_lock_held(store) {
+        if !crate::ctl::mount_live(store) && !crate::header::store_lock_held(store) {
             return true;
         }
         if t.elapsed() >= limit {
@@ -307,12 +311,11 @@ fn wait_store_free(store: &Path, limit: Duration) -> bool {
     }
 }
 
-/// After the unmount: wait until the daemon has exited, then clean
-/// `mount.lock`. With `store`, first until the store lock is free (the
-/// daemon releases it last); then, also without `store`, until the
+/// After the unmount: wait until the daemon has exited. With `store`, first
+/// until the lock of the mount is free (the daemon releases it last);
+/// then, also without `store`, until the
 /// `daemons` found before the unmount have exited (this covers a file
-/// system with no `flock`). An error after `EXIT_WAIT` in all; then
-/// `mount.lock` is left in place.
+/// system with no `flock`). An error after `EXIT_WAIT` in all.
 ///
 /// The daemons are found by the text of their arguments, so a mount point
 /// spelled otherwise at mount time (relative, or with spaces) is not
@@ -324,7 +327,7 @@ fn wait_daemon(mountpoint: &Path, store: Option<&Path>, daemons: &[i32]) -> Resu
     {
         return Err(format!(
             "{} is unmounted, but {} is still in use {} s later: the SliceFS daemon has not exited. \
-             mount.lock is left in place. Wait for the daemon, or end it.",
+             Wait for the daemon, or end it.",
             mountpoint.display(),
             store.display(),
             EXIT_WAIT.as_secs()
@@ -341,22 +344,7 @@ fn wait_daemon(mountpoint: &Path, store: Option<&Path>, daemons: &[i32]) -> Resu
         )
         .into());
     }
-    if store.is_some() {
-        clean_mount_lock(store);
-    }
     Ok(())
-}
-
-// ── mount.lock cleanup ────────────────────────────────────────────────────────
-
-/// Remove `<store_path>/mount.lock` if it exists.
-///
-/// No-op if `store_path` is `None` or the file doesn't exist.
-fn clean_mount_lock(store_path: Option<&Path>) {
-    if let Some(store) = store_path {
-        let lock = store.join("mount.lock");
-        let _ = std::fs::remove_file(lock);
-    }
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -404,33 +392,6 @@ mod tests {
         assert!(is_single_other_pid(204));
     }
 
-    #[test]
-    fn test_mount_lock_cleanup_on_success() {
-        // create a store dir with a mount.lock file
-        let dir = TempDir::new().unwrap();
-        let lock_path = dir.path().join("mount.lock");
-        std::fs::write(&lock_path, b"locked").unwrap();
-        assert!(lock_path.exists(), "setup: mount.lock should exist");
-
-        // Call clean_mount_lock directly (the integration with run_unmount
-        // can't be tested without a real mountpoint).
-        clean_mount_lock(Some(dir.path()));
-        assert!(!lock_path.exists(), "mount.lock should be removed after cleanup");
-    }
-
-    #[test]
-    fn test_mount_lock_cleanup_no_store() {
-        // Providing None for store_path is a no-op; should not panic.
-        clean_mount_lock(None);
-    }
-
-    #[test]
-    fn test_mount_lock_cleanup_nonexistent_lock() {
-        // If mount.lock doesn't exist, cleanup should be a no-op (no error).
-        let dir = TempDir::new().unwrap();
-        clean_mount_lock(Some(dir.path())); // lock file was never created
-    }
-
     // ── wait for the daemon ──────────────────────────────────────────────────
 
     #[test]
@@ -464,17 +425,29 @@ mod tests {
         slow.wait().unwrap();
     }
 
+    /// A read-only mount holds the shared store lock; a writable mount holds
+    /// `mounted.lock` to the end of its stop. The wait ends when both are free.
     #[test]
-    fn the_wait_ends_when_the_store_lock_is_free() {
+    fn the_wait_ends_when_the_store_and_server_locks_are_free() {
         let dir = TempDir::new().unwrap();
-        let held = crate::header::lock_offline(dir.path()).unwrap();
+        let reader = crate::header::lock_read_mount(dir.path()).unwrap();
+        let server = crate::ctl::prepare(dir.path()).unwrap();
         assert!(!wait_store_free(dir.path(), Duration::from_millis(300)), "held: not free after the limit");
         let h = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
-            drop(held);
+            std::thread::sleep(Duration::from_millis(200));
+            drop(server);
+            std::thread::sleep(Duration::from_millis(200));
+            drop(reader);
         });
-        assert!(wait_store_free(dir.path(), Duration::from_secs(10)), "free after the holder ends");
+        assert!(wait_store_free(dir.path(), Duration::from_secs(10)), "free after both holders end");
         h.join().unwrap();
+    }
+
+    /// A store with no mount is free at once.
+    #[test]
+    fn a_store_with_no_mount_is_free() {
+        let dir = TempDir::new().unwrap();
+        assert!(wait_store_free(dir.path(), Duration::from_millis(1)));
     }
 
     // ── kill_processes_at_mountpoint ─────────────────────────────────────────
@@ -509,9 +482,8 @@ mod tests {
 
     #[test]
     fn test_run_unmount_with_nonexistent_store_cleans_nothing() {
-        // run_unmount with a store path that has no mount.lock should not panic.
+        // run_unmount with a store path that no mount holds should not panic.
         let dir = TempDir::new().unwrap();
-        // No mount.lock in dir.
         let result = run_unmount(
             Path::new("/nonexistent/not_a_mountpoint"),
             Some(dir.path()),

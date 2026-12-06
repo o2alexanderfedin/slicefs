@@ -325,6 +325,18 @@ impl Store {
         }
     }
 
+    /// The writer that holds the lease of the branch now: `None` when the
+    /// branch has no lease (nobody writes it, or the writer closed it). Only
+    /// the lease counts, not the last writer that the record also keeps. Like
+    /// [`Store::branch_leased`], it does not prove that the writer lives.
+    /// NotFound when the branch is not there or was deleted.
+    pub fn branch_writer(&self, name: &str) -> Result<Option<WriterId>> {
+        match self.get_branch(&key_of(name)?)? {
+            Some((Some(b), _)) => Ok(b.lease.map(|l| l.id)),
+            _ => Err(Error::NotFound),
+        }
+    }
+
     /// The head of a branch. NotFound when nobody committed.
     pub fn branch(&self, name: &str) -> Result<Commit> {
         let record = self.get_branch(&key_of(name)?)?.and_then(|(b, _)| b);

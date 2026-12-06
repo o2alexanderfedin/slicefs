@@ -18,7 +18,6 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use metadata::names::RefId;
-use slicefs_cli::header;
 use slicefs_cli::mount::{start, Started, StartArgs};
 use slicefs_cli::seed::run_seed;
 use tempfile::TempDir;
@@ -137,12 +136,12 @@ fn command(dir: &Path, tag: &str, json: bool, group: &str, sub: &str, store: &Pa
     client(dir, tag, &args)
 }
 
-/// The names in `ctl/` other than `server.lock`.
+/// The names in `ctl/` other than the two lock files.
 fn spool_files(store: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(store.join("ctl"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n != "server.lock")
+        .filter(|n| n != "server.lock" && n != "mounted.lock")
         .collect();
     names.sort();
     names
@@ -252,7 +251,7 @@ fn stale_spool_files_are_removed_at_mount_start() {
 
 /// F2, Pitfall 1: `shutdown()` (the FUSE `destroy`) stops and joins the
 /// request thread before the final commit, so the server lock is free when
-/// it returns, while the store lock stays held until `stop`.
+/// it returns.
 #[test]
 fn shutdown_stops_the_server_before_the_final_commit() {
     let (_dir, store, _main) = seeded();
@@ -260,9 +259,8 @@ fn shutdown_stops_the_server_before_the_final_commit() {
     assert!(take_server_lock(&store).is_none(), "the request thread holds server.lock");
     assert!(started.fs.shutdown(), "the final commit");
     drop(take_server_lock(&store).expect("server.lock is free after shutdown"));
-    assert!(header::lock_offline(&store).is_err(), "the store lock is held until stop");
     started.stop();
-    drop(header::lock_offline(&store).expect("the store is free after stop"));
+    assert!(common::writer_of(&store, &common::branch()).is_none(), "the lease is given back at stop");
 }
 
 /// F2: a stop with no shutdown (a crash) also joins the request thread.
@@ -313,8 +311,7 @@ fn a_stop_with_no_shutdown_claims_no_more_requests() {
 }
 
 /// [Spool layout], T-35-06: a `ctl` that is not a directory refuses the
-/// mount. The refused start leaves the store lock and the root lock free,
-/// and an offline command works.
+/// mount. The refused start leaves no lease, and an offline command works.
 #[test]
 fn a_ctl_file_refuses_the_mount() {
     let (dir, store, _main) = seeded();
@@ -327,15 +324,14 @@ fn a_ctl_file_refuses_the_mount() {
         Err(e) => e.to_string(),
     };
     assert_eq!(err, format!("{}/ctl is not a directory; remove it, then mount again", store.display()));
-    drop(header::lock_offline(&store).expect("the store lock is free"));
-    assert!(!store.join("mount.lock").exists(), "the refused mount left no mount.lock");
+    assert!(common::writer_of(&store, &common::branch()).is_none(), "the refused mount left no lease");
     let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "b"]);
     assert_eq!(run.code, Some(0), "an offline command works: {}", run.stderr);
     assert!(std::fs::symlink_metadata(store.join("ctl")).unwrap().is_file(), "the ctl file stays");
 }
 
-/// LIVE-02: with a free store lock, `root commit` runs on the store, and it
-/// makes no `ctl/`.
+/// LIVE-02: with no mount on this machine, `root commit` runs on the store, and
+/// it makes no `ctl/`.
 #[test]
 fn mode_is_offline_when_the_store_is_free() {
     let (dir, store, main) = seeded();
@@ -346,45 +342,41 @@ fn mode_is_offline_when_the_store_is_free() {
     assert!(std::fs::symlink_metadata(store.join("ctl")).is_err(), "no ctl entry");
 }
 
-/// LIVE-02, IN-10: a busy store lock and no server: the store-in-use text,
-/// and nothing is written.
+/// An offline `root commit` takes the lease of the branch that it replays, and
+/// gives it back: a crash left a write log, the command replays and commits it,
+/// and after it the branch has no writer.
 #[test]
-fn mode_is_in_use_when_an_offline_command_holds_the_lock() {
-    let (dir, store, _main) = seeded();
-    let before = segment_listing(&store);
-    let held = header::lock_offline(&store).unwrap();
-    let run = command(dir.path(), "commit", false, "root", "commit", &store, &[]);
-    drop(held);
-    assert_eq!(run.code, Some(1), "{}", run.stderr);
-    assert!(
-        run.stderr.contains(&format!(
-            "{} is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends",
-            store.display()
-        )),
-        "{}",
-        run.stderr
-    );
-    assert_eq!(segment_listing(&store), before, "a refused command writes nothing");
+fn an_offline_command_of_a_free_branch_takes_its_lease_and_frees_it() {
+    let (dir, store, main) = seeded();
+    let started = mount(&store);
+    write_file(&started.fs, "crash.txt", b"written before the crash");
+    crash(started);
+    assert!(common::writer_of(&store, &common::branch()).is_none(), "the crash gave the lease back");
+    let before = slicefs_cli::content::ref_map(&store).unwrap().resolve(&main.to_string(), |_| true).unwrap().commit_key();
+    let run = command(dir.path(), "recover", false, "root", "commit", &store, &[]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(run.stderr.contains("Replayed"), "the command replayed the log: {}", run.stderr);
+    let after = slicefs_cli::content::ref_map(&store).unwrap().resolve(&main.to_string(), |_| true).unwrap().commit_key();
+    assert_ne!(after, before, "the replay made a commit");
+    assert_eq!(run.stdout.trim_end(), after.to_hex());
+    assert!(common::writer_of(&store, &common::branch()).is_none(), "the command gave the lease back");
 }
 
-/// Review WR-04: a busy store lock, and a `ctl/server.lock` that the
-/// command cannot read (here `ctl` is a file, so the open fails with `Not a
-/// directory`). A changing command names the lock file and the cause, not
-/// "in use, retry"; it writes nothing. `root list` reads the store and
-/// prints a note that names the cause.
+/// Review WR-04: a `ctl/server.lock` that the command cannot read (here `ctl`
+/// is a file, so the open fails with `Not a directory`). A changing command
+/// names the lock file and the cause; it writes nothing. `root list` reads the
+/// store and prints a note that names the cause.
 #[test]
 fn an_unreadable_server_lock_is_named() {
     let (dir, store, _main) = seeded();
     let before = segment_listing(&store);
     std::fs::write(store.join("ctl"), b"not a directory").unwrap();
-    let held = header::lock_offline(&store).unwrap();
     let run = command(dir.path(), "commit", false, "root", "commit", &store, &[]);
     let list = command(dir.path(), "list", false, "root", "list", &store, &[]);
-    drop(held);
     let lock = server_lock(&store);
     let err = refused(&run);
-    let head = format!("{} is in use, and {} cannot be read (Not a directory", store.display(), lock.display());
-    let tail = "), so the command cannot ask a mount; run it as the user of the mount, or retry when the store is free";
+    let head = format!("{} cannot be read (Not a directory", lock.display());
+    let tail = "), so the command cannot tell whether a mount runs on this store; run it as the user of the mount";
     assert!(err.contains(&head) && err.contains(tail), "{err}");
     assert_eq!(segment_listing(&store), before, "a refused command writes nothing");
     assert_eq!(list.code, Some(0), "{}", list.stderr);
@@ -425,14 +417,3 @@ fn a_commit_goes_to_the_mount_and_a_create_runs_beside_it() {
     assert!(infos.iter().any(|i| i.props.name.as_deref() == Some("beside")));
 }
 
-/// P10, T-35-11: a `mount.lock` that a crash left does not decide; the command
-/// runs on the store.
-#[test]
-fn a_crash_leftover_mount_lock_does_not_decide_a_create() {
-    let (dir, store, _main) = seeded();
-    std::fs::write(store.join("mount.lock"), b"").unwrap();
-    let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "b"]);
-    assert_eq!(run.code, Some(0), "{}", run.stderr);
-    let infos = slicefs_cli::content::ref_map(&store).unwrap().list_all().unwrap();
-    assert!(infos.iter().any(|i| i.props.name.as_deref() == Some("b")), "the branch was made");
-}

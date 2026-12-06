@@ -215,7 +215,7 @@ pub enum Cmd {
     Unmount {
         /// Mountpoint to unmount.
         mountpoint: PathBuf,
-        /// Path to the SliceFS store (optional; enables mount.lock cleanup).
+        /// Path to the SliceFS store (optional). With it, the command waits until no mount uses the store.
         #[arg(long)]
         store: Option<PathBuf>,
     },

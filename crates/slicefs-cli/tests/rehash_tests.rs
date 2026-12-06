@@ -362,14 +362,18 @@ fn assert_refused_and_unchanged(store: &Path, parts: &[&str], f: impl FnOnce() -
     assert!(!copy_path(store).exists(), "a refusal makes no new store");
 }
 
-/// D-02: a mount or a command holds the store lock exclusive.
+/// D-02: a mount writes the source: a branch of it has a writer (its lease).
+/// After the writer ends, the copy runs.
 #[test]
-fn refuse_while_the_store_lock_is_held_exclusive() {
+fn refuse_while_a_branch_has_a_writer() {
     let dir = seeded_small();
     let store = dir.path().join("store");
-    let lock = header::lock_offline(&store).unwrap();
-    assert_refused_and_unchanged(&store, &["in use", "a mount writes it: commit and unmount first"], || refused(&store, "sha256", false));
-    drop(lock);
+    let writer = common::branch_io(&store);
+    assert!(common::writer_of(&store, &common::branch()).is_some(), "the writer holds the lease");
+    assert_refused_and_unchanged(&store, &["a mount writes it: commit and unmount first", "has a writer"], || refused(&store, "sha256", false));
+    drop(writer);
+    let dst = copy(&store, "sha256");
+    assert!(is_done(&dst), "the copy runs after the writer ended");
 }
 
 /// A read-only mount holds the store lock shared: a copy only reads the
@@ -384,15 +388,6 @@ fn a_read_only_mount_does_not_stop_a_copy() {
     assert_eq!(tree(&store), files);
     assert!(is_done(&dst));
     drop(lock);
-}
-
-/// R-01: a `mount.lock` file with a free store lock (a crashed mount).
-#[test]
-fn refuse_with_a_mount_lock_file() {
-    let dir = seeded_small();
-    let store = dir.path().join("store");
-    std::fs::write(store.join("mount.lock"), b"").unwrap();
-    assert_refused_and_unchanged(&store, &["mount.lock", "mount and unmount the store once"], || refused(&store, "sha256", false));
 }
 
 /// Write-log records after the last root, and the store open with no
@@ -581,13 +576,9 @@ fn dry_run_counts_equal_the_real_run() {
 fn dry_run_refuses_like_a_real_run() {
     let dir = seeded_small();
     let store = dir.path().join("store");
-    let lock = header::lock_offline(&store).unwrap();
+    let writer = common::branch_io(&store);
     assert_eq!(refused(&store, "sha256", true), refused(&store, "sha256", false));
-    drop(lock);
-
-    std::fs::write(store.join("mount.lock"), b"").unwrap();
-    assert_eq!(refused(&store, "sha256", true), refused(&store, "sha256", false));
-    std::fs::remove_file(store.join("mount.lock")).unwrap();
+    drop(writer);
 
     let dir = store_with_log_records();
     let store = dir.path().join("store");

@@ -214,7 +214,6 @@ fn a_clean_unmount_deletes_the_temp_branch_and_prints_its_line() {
     assert!(temp_end_line(&end, true).unwrap().contains(r#""removed":true"#));
     assert!(temps_of(&store).is_empty(), "no temp branch is left");
     assert_eq!(listing(&store), before, "the other refs are as they were");
-    assert!(!store.join("mount.lock").exists());
     assert_eq!(file_in(&store, &commit, "new.txt").as_deref(), Some(&b"written on the temp branch"[..]), "the final commit stays in the store");
     // No ref names the final commit now, so `pin add` cannot keep it: a pin needs a ref that has the commit.
     let err = refused(&run(&["pin", "add", store.to_str().unwrap(), &commit.to_hex()]));
@@ -296,7 +295,6 @@ fn temp_refusals_write_nothing() {
         let err = start_error(&store, &args);
         assert!(err.contains(want), "{:?}: {err}", args.commit);
         assert_eq!(listing(&store), refs, "{:?}", args.commit);
-        assert!(!store.join("mount.lock").exists(), "{:?}", args.commit);
     }
     // The store is as it was: a good temp mount starts.
     let started = start(&store, &temp_args(&hex), None).unwrap();
