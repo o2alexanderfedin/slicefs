@@ -1101,11 +1101,21 @@ fn try_store_lock(store: &Path, shared: bool) -> std::io::Result<Option<StoreLoc
 /// S3 store (it has no directory) the file `store.lock` in `--local-dir`. The
 /// lock is then a lock of this machine for this folder.
 fn lock_file(store: &Path) -> std::io::Result<std::fs::File> {
+    lock_file_in(store, &crate::store_spec::local_home(store))
+}
+
+/// [`lock_file_in`] for the tests of `store_spec`.
+#[cfg(test)]
+pub(crate) fn lock_file_in_for_test(store: &Path, home: &Path) -> std::io::Result<std::fs::File> {
+    lock_file_in(store, home)
+}
+
+/// [`lock_file`] with the home of this machine given.
+fn lock_file_in(store: &Path, home: &Path) -> std::io::Result<std::fs::File> {
     if !crate::store_spec::StoreSpec::is_s3(store) {
         return std::fs::File::open(store);
     }
-    let home = crate::store_spec::local_home(store);
-    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(home)?;
     std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(home.join("store.lock"))
 }
 

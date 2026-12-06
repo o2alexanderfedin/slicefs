@@ -322,8 +322,13 @@ pub const REHASH_TMP_DIR: &str = "rehash-tmp";
 /// The folder of the temp files of a rehash into `store`: `rehash-tmp` in the
 /// store directory, and for an S3 store (it has no directory) in `--local-dir`.
 pub fn rehash_tmp_dir(store: &Path) -> std::path::PathBuf {
+    rehash_tmp_dir_in(store, &crate::store_spec::local_home(store))
+}
+
+/// [`rehash_tmp_dir`] with the home of this machine given.
+pub(crate) fn rehash_tmp_dir_in(store: &Path, home: &Path) -> std::path::PathBuf {
     if crate::store_spec::StoreSpec::is_s3(store) {
-        return crate::store_spec::local_home(store).join(REHASH_TMP_DIR);
+        return home.join(REHASH_TMP_DIR);
     }
     store.join(REHASH_TMP_DIR)
 }

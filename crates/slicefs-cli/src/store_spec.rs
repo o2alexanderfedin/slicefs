@@ -200,7 +200,12 @@ pub fn engine_store(store: &Path) -> io::Result<Store> {
 /// before this call when the option was missing ([`check_stores`]), and the
 /// path that is returned then is one that no command uses.
 pub fn local_home(store: &Path) -> PathBuf {
-    match crate::host::selected_local() {
+    home_of(store, crate::host::selected_local())
+}
+
+/// [`local_home`] with the choice of `--local-dir` given.
+pub(crate) fn home_of(store: &Path, selected: Option<PathBuf>) -> PathBuf {
+    match selected {
         Some(local) => local,
         None if StoreSpec::is_s3(store) => PathBuf::from("/nonexistent/slicefs-local-dir-is-required"),
         None => store.join("local"),
@@ -211,8 +216,13 @@ pub fn local_home(store: &Path) -> PathBuf {
 /// directory for a directory store, and in `--local-dir` for an S3 store
 /// (an S3 store has no directory). The folder is a host-local one in both cases.
 pub fn ctl_dir(store: &Path) -> PathBuf {
+    ctl_dir_in(store, &local_home(store))
+}
+
+/// [`ctl_dir`] with the home of this machine given.
+pub(crate) fn ctl_dir_in(store: &Path, home: &Path) -> PathBuf {
     if StoreSpec::is_s3(store) {
-        local_home(store).join(crate::ctl::CTL_DIR)
+        home.join(crate::ctl::CTL_DIR)
     } else {
         store.join(crate::ctl::CTL_DIR)
     }
@@ -297,7 +307,7 @@ mod tests {
         assert!(StoreSpec::parse(Path::new("s3://b/p//q")).is_err());
         // A path with `:` or `//` that is no scheme stays a directory.
         assert!(matches!(StoreSpec::parse(Path::new("/a://b")), Ok(StoreSpec::Dir(_))));
-        assert!(matches!(StoreSpec::parse(Path::new("S3://b/p")), Err(_)), "the scheme is lower case; another case is not a directory");
+        assert!(StoreSpec::parse(Path::new("S3://b/p")).is_err(), "the scheme is lower case; another case is not a directory");
     }
 
     #[test]
@@ -308,10 +318,88 @@ mod tests {
     }
 
     #[test]
+    fn the_host_files_of_an_s3_store_are_in_the_local_dir() {
+        let home = Path::new("/home-of-this-machine");
+        // A directory store keeps `ctl/` in the store; an S3 store has no directory.
+        assert_eq!(ctl_dir_in(Path::new("/data/store"), home), Path::new("/data/store/ctl"));
+        assert_eq!(ctl_dir_in(Path::new("s3://b/p"), home), Path::new("/home-of-this-machine/ctl"));
+        assert_eq!(crate::content::rehash_tmp_dir_in(Path::new("/data/store"), home), Path::new("/data/store/rehash-tmp"));
+        assert_eq!(crate::content::rehash_tmp_dir_in(Path::new("s3://b/p"), home), Path::new("/home-of-this-machine/rehash-tmp"));
+        // `--local-dir` wins; with none a directory store has `local`, and an S3
+        // store a path that no command uses (a command was refused before).
+        assert_eq!(home_of(Path::new("/data/store"), Some(home.into())), home);
+        assert_eq!(home_of(Path::new("/data/store"), None), Path::new("/data/store/local"));
+        assert!(home_of(Path::new("s3://b/p"), None).starts_with("/nonexistent"));
+        assert_eq!(home_of(Path::new("s3://b/p"), Some(home.into())), home);
+    }
+
+    #[test]
+    fn check_stores_looks_at_every_store_before_any_work() {
+        let (dir, s3_store) = (Path::new("/data/store"), Path::new("s3://b/p"));
+        let opts = S3Options::default();
+        assert!(check_stores(&[dir], None, &opts).is_ok(), "a directory needs nothing");
+        assert!(check_stores(&[], None, &opts).is_ok());
+        assert!(check_stores(&[dir, Path::new("s3://")], None, &opts).unwrap_err().contains("bucket name"));
+        assert!(check_stores(&[Path::new("http://h/p")], None, &opts).is_err());
+        let with_info = S3Options { endpoint: Some("http://u:p@h".into()), ..S3Options::default() };
+        let local = Some(Path::new("/l"));
+        if cfg!(feature = "s3") {
+            assert_eq!(check_stores(&[s3_store], None, &opts).unwrap_err(), NEEDS_LOCAL);
+            assert!(check_stores(&[s3_store], local, &opts).is_ok());
+            assert!(check_stores(&[dir, s3_store], local, &with_info).unwrap_err().contains("user name"));
+        } else {
+            assert_eq!(check_stores(&[s3_store], local, &opts).unwrap_err(), NO_FEATURE);
+            assert_eq!(check_stores(&[dir, s3_store], None, &opts).unwrap_err(), NO_FEATURE);
+        }
+    }
+
+    #[test]
+    fn the_store_lock_of_an_s3_store_is_a_file_in_the_home() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().join("made-by-the-lock");
+        let f = crate::header::lock_file_in_for_test(Path::new("s3://b/p"), &home).unwrap();
+        assert!(home.join("store.lock").is_file());
+        drop(f);
+        // A directory store is locked in place: its directory is the file.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(crate::header::lock_file_in_for_test(dir.path(), &home).unwrap().metadata().unwrap().is_dir());
+    }
+
+    #[cfg(not(feature = "s3"))]
+    #[test]
+    fn a_default_build_cannot_open_an_s3_store() {
+        let s3_store = Path::new("s3://b/p");
+        for e in [
+            open_store(&StoreSpec::parse(s3_store).unwrap(), &S3Options::default(), Some(Path::new("/l"))).map(drop).unwrap_err(),
+            engine_store(s3_store).map(drop).unwrap_err(),
+            crate::header::read(s3_store).unwrap_err(),
+            crate::header::has_data(s3_store).unwrap_err(),
+            crate::header::rehash_done(s3_store).unwrap_err(),
+            crate::content::open(s3_store).map(drop).unwrap_err(),
+            crate::gc::store_usage(s3_store).map(drop).unwrap_err(),
+        ] {
+            assert!(e.to_string().contains(NO_FEATURE), "{e}");
+        }
+        assert!(crate::content::require_store(s3_store).unwrap_err().contains(NO_FEATURE));
+        assert!(crate::header::only_engine_leftovers(s3_store).unwrap_err().to_string().contains(NO_FEATURE));
+    }
+
+    #[cfg(feature = "s3")]
+    #[test]
+    fn an_s3_store_needs_a_local_dir_before_any_network_call() {
+        let spec = StoreSpec::parse(Path::new("s3://b/p")).unwrap();
+        let e = open_store(&spec, &S3Options::default(), None).map(drop).unwrap_err();
+        assert_eq!(e.to_string(), NEEDS_LOCAL);
+        let info = S3Options { endpoint: Some("http://u:p@h".into()), ..S3Options::default() };
+        assert!(open_store(&spec, &info, Some(Path::new("/nonexistent/never-made"))).map(drop).unwrap_err().to_string().contains("user name"));
+        assert!(!Path::new("/nonexistent/never-made").exists());
+    }
+
+    #[test]
     fn an_endpoint_with_user_info_is_refused_without_its_text() {
-        for url in ["http://user:secret@127.0.0.1:9000", "https://key@host/path", "http://a:b@h"] {
+        for url in ["http://uname-x:pw-y@127.0.0.1:9000", "https://keyname-z@host/path", "http://a:b@h"] {
             let e = S3Options { endpoint: Some(url.into()), ..S3Options::default() }.check().unwrap_err();
-            assert!(!e.contains("secret") && !e.contains("user") && !e.contains("key@"), "{e}");
+            assert!(!e.contains("uname-x") && !e.contains("pw-y") && !e.contains("keyname-z") && !e.contains('@'), "{e}");
         }
         for url in ["http://127.0.0.1:9000", "https://host/a@b", "host:9000"] {
             assert!(S3Options { endpoint: Some(url.into()), ..S3Options::default() }.check().is_ok(), "{url}");
