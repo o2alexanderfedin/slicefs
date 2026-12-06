@@ -22,6 +22,9 @@ test = true
 lock-stats = ["chunk-store/lock-stats", "metadata/lock-stats"]
 # Lock cycle detection and the harness watchdog (stress builds).
 deadlock-detect = ["chunk-store/deadlock-detect", "metadata/deadlock-detect"]
+# S3 stores (`s3://BUCKET/PREFIX`). Off by default: the default daemon has no
+# async runtime, no TLS, no HTTP and no S3 crate (`scripts/storage-s3/check-daemon.sh`).
+s3 = ["dep:storage-s3"]
 
 [dependencies]
 slicefs-traits       = { path = "../slicefs-traits" }
@@ -29,6 +32,8 @@ metadata             = { path = "../metadata" }
 chunk-store          = { path = "../chunk-store" }
 # The store header is an engine object under the tag `sys/format`.
 storage-engine       = { path = "../storage-engine" }
+# The S3 backend, only with the feature `s3`.
+storage-s3           = { path = "../storage-s3", optional = true }
 
 clap           = { workspace = true }
 fuser          = { workspace = true }

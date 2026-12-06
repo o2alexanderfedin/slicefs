@@ -386,7 +386,7 @@ fn open_read_only_branch(
     // A write log that a crash left has requests that this release cannot
     // replay. The journal is read with no lease and no change.
     if let Some(commit) = &commit {
-        let local = local.or(crate::host::selected_local()).map_or_else(|| crate::content::default_local_dir(store_path), Path::to_path_buf);
+        let local = local.map(Path::to_path_buf).or_else(crate::host::selected_local).unwrap_or_else(|| crate::content::default_local_dir(store_path));
         let dir = storage_engine::DirHome::new(&local).journal_path(&branch).map_err(|e| format!("the journal of the branch {branch}: {e}"))?;
         if dir.is_dir() {
             let from = commit.cover.map_or(0, |(_, lsn)| lsn);
@@ -872,7 +872,7 @@ pub fn start(
                 // A branch that is not in the store is made by this mount: its name
                 // must not have a reserved prefix, and is refused before the open
                 // makes any record.
-                if chunk_store::engine::dir_store(store_path).is_ok_and(|es| es.branch(&branch).is_err()) {
+                if crate::store_spec::engine_store(store_path).is_ok_and(|es| es.branch(&branch).is_err()) {
                     new_branch_note(&branch)?;
                 }
                 // The branch of this host: the writer lease and the journal. A

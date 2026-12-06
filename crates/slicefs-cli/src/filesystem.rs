@@ -1304,19 +1304,40 @@ pub struct SliceFsFilesystem {
 
 /// Where the bytes of a store are, for `statfs`: the one place that knows how
 /// much room the store has. A store in a directory has the room of the disk that
-/// holds the directory. (The store on S3 comes with plan 41-25: it adds a case
-/// with a fixed large size, because a bucket has no free space to read.)
+/// holds the directory. A store on S3 has a fixed large size, because a bucket
+/// has no free space to read.
 pub enum StoreSpace<'a> {
     /// A store in the directory.
     Dir(&'a std::path::Path),
+    /// A store on S3: [`S3_SPACE_BYTES`] in all, and all of it free.
+    S3,
 }
 
-impl StoreSpace<'_> {
+/// The size that `statfs` reports for a store on S3 (1 PiB, total and free), so
+/// that a tool that looks at the free space does not stop.
+pub const S3_SPACE_BYTES: u64 = 1 << 50;
+
+impl<'a> StoreSpace<'a> {
+    /// The space of the store at `path`: an `s3://` store is [`StoreSpace::S3`],
+    /// any other path a directory.
+    pub fn of(path: &'a std::path::Path) -> StoreSpace<'a> {
+        if crate::store_spec::StoreSpec::is_s3(path) {
+            StoreSpace::S3
+        } else {
+            StoreSpace::Dir(path)
+        }
+    }
+
     /// `(blocks, bfree, bavail, bsize)`, or `None` when the system does not say
     /// (the caller then reports no space).
     pub fn space(&self) -> Option<(u64, u64, u64, u32)> {
         match self {
             StoreSpace::Dir(path) => dir_space(path),
+            StoreSpace::S3 => {
+                const BSIZE: u32 = 4096;
+                let blocks = S3_SPACE_BYTES / u64::from(BSIZE);
+                Some((blocks, blocks, blocks, BSIZE))
+            }
         }
     }
 }
@@ -4772,7 +4793,7 @@ impl SliceFsFilesystem {
         let ffree = u64::MAX.saturating_sub(files);
 
         if let Some(ref sp) = self.store_path
-            && let Some((blocks, bfree, bavail, bsize)) = StoreSpace::Dir(sp).space()
+            && let Some((blocks, bfree, bavail, bsize)) = StoreSpace::of(sp).space()
         {
             return (blocks, bfree, bavail, files, ffree, bsize);
         }

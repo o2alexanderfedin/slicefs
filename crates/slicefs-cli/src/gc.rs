@@ -75,7 +75,7 @@ pub struct StoreSize {
 ///
 /// The list of the packs fails.
 pub fn store_usage(path: &Path) -> std::io::Result<StoreSize> {
-    let store = chunk_store::engine::dir_store(path).map_err(std::io::Error::other)?;
+    let store = crate::store_spec::engine_store(path)?;
     let mut size = StoreSize::default();
     store
         .packs

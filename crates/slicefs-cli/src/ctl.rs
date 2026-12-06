@@ -144,7 +144,7 @@ pub(crate) struct Prepared {
 /// belongs to another user than the user of the mount, refuses the mount (the
 /// spool is private: review WR-03). The open of a lock file follows no symlink.
 pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
-    let dir = store.join(CTL_DIR);
+    let dir = crate::store_spec::ctl_dir(store);
     // A live mount of this store on this machine: refuse before the cleanup
     // below, which would remove the requests in flight of its server.
     refuse_live_mount(store)?;
@@ -244,7 +244,7 @@ pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: 
     let Prepared { lock, mounted } = prepared;
     let weak: Weak<SliceFsFilesystem> = Arc::downgrade(fs);
     let store = store.to_path_buf();
-    let dir = store.join(CTL_DIR);
+    let dir = crate::store_spec::ctl_dir(&store);
     let stop = StopSignal::new();
     let signal = Arc::clone(&stop);
     let h = std::thread::Builder::new().name("slicefs-ctl".into()).spawn(move || {
@@ -518,7 +518,7 @@ impl Server {
 
 /// `ctl/server.lock` of `store`.
 pub(crate) fn server_lock_path(store: &Path) -> std::path::PathBuf {
-    store.join(CTL_DIR).join(SERVER_LOCK)
+    crate::store_spec::ctl_dir(store).join(SERVER_LOCK)
 }
 
 /// Probe `ctl/server.lock` of `store` now. Opens the existing file only and
@@ -551,7 +551,7 @@ pub(crate) fn server_live(store: &Path) -> bool {
 /// the end of its stop, after the final commit and after the writer gave back
 /// its lease. The probe opens the existing file only and takes one shared try.
 pub(crate) fn mount_live(store: &Path) -> bool {
-    probe_file(&store.join(CTL_DIR).join(MOUNTED_LOCK)).is_live()
+    probe_file(&crate::store_spec::ctl_dir(store).join(MOUNTED_LOCK)).is_live()
 }
 
 /// The error of [`send`] when the mount ended, or the files of the request
@@ -578,7 +578,7 @@ impl Error for Gone {}
 /// Ctrl-C ends the client and leaves the request; the next mount start
 /// removes it.
 pub(crate) fn send(store: &Path, op: Op) -> Result<(Reply, Vec<String>), Box<dyn Error>> {
-    let dir = store.join(CTL_DIR);
+    let dir = crate::store_spec::ctl_dir(store);
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     let id = RefId::new_v7(ms, crate::content::random_bytes::<10>()?);
     let req = dir.join(format!("{id}.req"));

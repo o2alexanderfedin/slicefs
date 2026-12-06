@@ -1,0 +1,320 @@
+//! The store of a command: a directory, or an S3 bucket.
+//!
+//! A store is named by a path argument. A path that starts with `s3://` is an
+//! S3 store (`s3://BUCKET/PREFIX`); any other path is a directory. Both have
+//! the same engine layout: the S3 store holds the same objects and the same
+//! tags that the directory holds (one engine format for the local disk and for
+//! S3). Only the backend of the engine store differs.
+//!
+//! An S3 store has no directory on this machine. The journal of the branch (the
+//! write log), the temporary files and the host-local `ctl/` folder of a mount
+//! go to the directory of `--local-dir`, which an `s3://` store needs.
+//!
+//! The S3 code is in the cargo feature `s3`, which is off by default: the
+//! default daemon has no async runtime, no TLS, no HTTP and no S3 crate
+//! (`scripts/storage-s3/check-daemon.sh`). In a default build an `s3://` store
+//! is refused with [`NO_FEATURE`], and so is every `s3://` store that the build
+//! cannot open. The login is the standard chain of AWS (never an option of this
+//! program), and no key and no user info of a URL is in any message.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+use storage_engine::Store;
+
+/// The refusal of an `s3://` store in a build that has no S3 code.
+pub const NO_FEATURE: &str = "s3:// stores need the s3 feature: build slicefs with --features s3";
+
+/// The refusal of an `s3://` store with no `--local-dir`.
+pub const NEEDS_LOCAL: &str = "an s3:// store needs --local-dir DIR: the write log and the temporary files of this machine are kept there";
+
+/// The start of the path of an S3 store.
+const SCHEME: &str = "s3://";
+
+/// The most items of one page of a list of the S3 server.
+#[cfg(feature = "s3")]
+const PAGE: u16 = 1000;
+
+/// The place of a store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreSpec {
+    /// A directory of a local disk.
+    Dir(PathBuf),
+    /// A bucket and a prefix of an S3 server. The prefix has no `/` at its end
+    /// and is empty when the store is the whole bucket.
+    S3 { bucket: String, prefix: String },
+}
+
+impl StoreSpec {
+    /// The place that the path `path` names. `s3://BUCKET/PREFIX` is an S3
+    /// store, and so is `s3://BUCKET` (the prefix is empty). `s3://` and
+    /// `s3:///PREFIX` have no bucket, and a path with another scheme
+    /// (`http://...`) is not a store: both are refused. Any other path is a
+    /// directory.
+    pub fn parse(path: &Path) -> Result<StoreSpec, String> {
+        let Some(text) = path.to_str() else { return Ok(StoreSpec::Dir(path.to_path_buf())) };
+        let Some(rest) = text.strip_prefix(SCHEME) else {
+            if has_other_scheme(text) {
+                return Err("a store is a directory or s3://BUCKET/PREFIX".to_string());
+            }
+            return Ok(StoreSpec::Dir(path.to_path_buf()));
+        };
+        let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+        if bucket.is_empty() {
+            return Err("an S3 store is s3://BUCKET/PREFIX: the bucket name is missing".to_string());
+        }
+        let prefix = prefix.trim_end_matches('/');
+        if !prefix.is_empty() && prefix.split('/').any(str::is_empty) {
+            return Err("an S3 store is s3://BUCKET/PREFIX: the prefix has an empty part".to_string());
+        }
+        Ok(StoreSpec::S3 { bucket: bucket.to_string(), prefix: prefix.to_string() })
+    }
+
+    /// True when `path` names an S3 store (it starts with `s3://`).
+    pub fn is_s3(path: &Path) -> bool {
+        path.to_str().is_some_and(|t| t.starts_with(SCHEME))
+    }
+}
+
+/// True when `text` starts with `scheme://` of a scheme that is not `s3`.
+fn has_other_scheme(text: &str) -> bool {
+    let Some((scheme, _)) = text.split_once("://") else { return false };
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+}
+
+/// How to reach an S3 server (the global options `--s3-*`). The login is not
+/// here: it is the standard chain of AWS.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct S3Options {
+    /// `--s3-endpoint`: the URL of a server that is not Amazon.
+    pub endpoint: Option<String>,
+    /// `--s3-region`.
+    pub region: Option<String>,
+    /// `--s3-path-style`: the bucket is in the path of the URL.
+    pub path_style: bool,
+    /// `--s3-allow-http`: plain HTTP also to another host.
+    pub allow_http: bool,
+    /// `--s3-ca-file`: more certificates to trust.
+    pub ca_file: Option<PathBuf>,
+}
+
+impl S3Options {
+    /// Refuses an endpoint with a user name or a password in its URL: the text
+    /// of an error can name the endpoint, and no secret may be in a message.
+    /// The refusal does not repeat the URL.
+    pub fn check(&self) -> Result<(), String> {
+        let Some(url) = self.endpoint.as_deref() else { return Ok(()) };
+        let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return Err("--s3-endpoint must not have a user name or a password in the URL".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// What the command line chose (set by `main`, once).
+static SELECTED: RwLock<Option<S3Options>> = RwLock::new(None);
+
+/// Sets the S3 options of every command of this process. `main` calls it once;
+/// a second call replaces the choice (a test that plays two machines in one
+/// process, see [`crate::host::select`]). A test that does not call it gets the
+/// default options (no endpoint: the standard chain of AWS).
+pub fn select(s3: S3Options) {
+    *SELECTED.write().unwrap_or_else(|e| e.into_inner()) = Some(s3);
+}
+
+/// The S3 options that the command line chose.
+pub fn selected_s3() -> S3Options {
+    SELECTED.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+/// Checks the stores of a command before the command makes anything: no file,
+/// no folder and no network call has happened yet. An S3 store is refused with
+/// [`NO_FEATURE`] in a build that has no S3 code, and with [`NEEDS_LOCAL`] when
+/// `local` (`--local-dir`) is missing. A store that does not parse and an
+/// endpoint with user info are refused too.
+pub fn check_stores(stores: &[&Path], local: Option<&Path>, s3: &S3Options) -> Result<(), String> {
+    for store in stores {
+        match StoreSpec::parse(store)? {
+            StoreSpec::Dir(_) => {}
+            StoreSpec::S3 { .. } => {
+                if !cfg!(feature = "s3") {
+                    return Err(NO_FEATURE.to_string());
+                }
+                s3.check()?;
+                if local.is_none() {
+                    return Err(NEEDS_LOCAL.to_string());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The engine store of `spec`. A directory store is the one of
+/// [`chunk_store::engine::dir_store`] (its temporary files in `local/scratch`
+/// of the directory). An S3 store keeps its temporary files in `scratch` of
+/// `local` (`--local-dir`, made here) and needs it; the store has the default
+/// hasher and tuning, as `dir_store` gives. Nothing is written to the store.
+pub fn open_store(spec: &StoreSpec, s3: &S3Options, local: Option<&Path>) -> io::Result<Store> {
+    match spec {
+        StoreSpec::Dir(path) => chunk_store::engine::dir_store(path).map_err(io::Error::other),
+        StoreSpec::S3 { bucket, prefix } => {
+            if !cfg!(feature = "s3") {
+                return Err(io::Error::other(NO_FEATURE));
+            }
+            s3.check().map_err(io::Error::other)?;
+            let local = local.ok_or_else(|| io::Error::other(NEEDS_LOCAL))?;
+            std::fs::create_dir_all(local)?;
+            open_s3(bucket, prefix, s3, local)
+        }
+    }
+}
+
+#[cfg(feature = "s3")]
+fn open_s3(bucket: &str, prefix: &str, opts: &S3Options, local: &Path) -> io::Result<Store> {
+    let s3 = s3_backend::connect(bucket, prefix, opts)?;
+    Ok(Store::new(s3.clone(), s3, local.join("scratch")))
+}
+
+#[cfg(not(feature = "s3"))]
+fn open_s3(_bucket: &str, _prefix: &str, _opts: &S3Options, _local: &Path) -> io::Result<Store> {
+    Err(io::Error::other(NO_FEATURE))
+}
+
+/// The engine store of the path `store`, with the options of the command line
+/// (`--s3-*`, `--local-dir`). Every command that needs the engine of a store
+/// opens it here.
+pub fn engine_store(store: &Path) -> io::Result<Store> {
+    let spec = StoreSpec::parse(store).map_err(io::Error::other)?;
+    open_store(&spec, &selected_s3(), crate::host::selected_local().as_deref())
+}
+
+/// The directory of this machine that holds the host-local files of a store:
+/// the write log, and for a mount the `ctl/` folder. For a store in a
+/// directory it is `local` of that directory, unless `--local-dir` says
+/// another one. For an S3 store it is `--local-dir`; the command was refused
+/// before this call when the option was missing ([`check_stores`]), and the
+/// path that is returned then is one that no command uses.
+pub fn local_home(store: &Path) -> PathBuf {
+    match crate::host::selected_local() {
+        Some(local) => local,
+        None if StoreSpec::is_s3(store) => PathBuf::from("/nonexistent/slicefs-local-dir-is-required"),
+        None => store.join("local"),
+    }
+}
+
+/// The folder of the control files of a mount of `store` (`ctl/`): in the store
+/// directory for a directory store, and in `--local-dir` for an S3 store
+/// (an S3 store has no directory). The folder is a host-local one in both cases.
+pub fn ctl_dir(store: &Path) -> PathBuf {
+    if StoreSpec::is_s3(store) {
+        local_home(store).join(crate::ctl::CTL_DIR)
+    } else {
+        store.join(crate::ctl::CTL_DIR)
+    }
+}
+
+/// The front of the store `store` (see [`chunk_store::ChunkStore::open`]): the
+/// engine store of [`engine_store`], the scratch folder of `opts` when it has
+/// one, and the writer (or the reader of every pack, with `opts.read_only`).
+pub fn open_chunk_store(store: &Path, opts: chunk_store::Options) -> chunk_store::Result<chunk_store::ChunkStore> {
+    let mut es = engine_store(store).map_err(chunk_store::Error::Io)?;
+    if let Some(scratch) = &opts.scratch {
+        es.scratch = scratch.clone();
+    }
+    chunk_store::ChunkStore::new(es, opts)
+}
+
+#[cfg(feature = "s3")]
+mod s3_backend {
+    //! The S3 handle of a store, one for each place and set of options in a
+    //! process: a handle has a private runtime, and a command opens the engine
+    //! store of one S3 store many times.
+
+    use std::collections::HashMap;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    use storage_s3::{Login, S3Config, S3Store};
+
+    use super::{S3Options, PAGE};
+
+    type Key = (String, String, S3Options);
+
+    static HANDLES: Mutex<Option<HashMap<Key, Arc<S3Store>>>> = Mutex::new(None);
+
+    pub(super) fn connect(bucket: &str, prefix: &str, opts: &S3Options) -> io::Result<Arc<S3Store>> {
+        let key = (bucket.to_string(), prefix.to_string(), opts.clone());
+        let mut handles = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = handles.get_or_insert_with(HashMap::new).get(&key) {
+            return Ok(Arc::clone(h));
+        }
+        // The login is the standard chain of AWS; no key is passed here.
+        let config = S3Config {
+            endpoint: opts.endpoint.clone(),
+            region: opts.region.clone(),
+            bucket: bucket.to_string(),
+            prefix: prefix.to_string(),
+            login: Login::Chain,
+            path_style: opts.path_style,
+            allow_http: opts.allow_http,
+            ca_file: opts.ca_file.clone(),
+            page: PAGE,
+        };
+        let s3 = Arc::new(S3Store::connect(config).map_err(|e| io::Error::other(format!("the S3 store s3://{bucket}/{prefix} cannot be opened: {e}")))?);
+        handles.get_or_insert_with(HashMap::new).insert(key, Arc::clone(&s3));
+        Ok(s3)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s3(bucket: &str, prefix: &str) -> StoreSpec {
+        StoreSpec::S3 { bucket: bucket.into(), prefix: prefix.into() }
+    }
+
+    #[test]
+    fn a_path_is_a_dir_and_an_s3_address_has_a_bucket_and_a_prefix() {
+        assert_eq!(StoreSpec::parse(Path::new("/data/store")).unwrap(), StoreSpec::Dir("/data/store".into()));
+        assert_eq!(StoreSpec::parse(Path::new("rel/store")).unwrap(), StoreSpec::Dir("rel/store".into()));
+        assert_eq!(StoreSpec::parse(Path::new("s3://b/p/q")).unwrap(), s3("b", "p/q"));
+        assert_eq!(StoreSpec::parse(Path::new("s3://b/p/q/")).unwrap(), s3("b", "p/q"));
+        assert_eq!(StoreSpec::parse(Path::new("s3://b")).unwrap(), s3("b", ""));
+        assert_eq!(StoreSpec::parse(Path::new("s3://b/")).unwrap(), s3("b", ""));
+    }
+
+    #[test]
+    fn an_address_with_no_bucket_or_with_another_scheme_is_refused() {
+        for bad in ["s3://", "s3:///p", "s3:///", "http://h/p", "ftp://x", "file:///tmp/x"] {
+            assert!(StoreSpec::parse(Path::new(bad)).is_err(), "{bad}");
+        }
+        assert!(StoreSpec::parse(Path::new("s3://b/p//q")).is_err());
+        // A path with `:` or `//` that is no scheme stays a directory.
+        assert!(matches!(StoreSpec::parse(Path::new("/a://b")), Ok(StoreSpec::Dir(_))));
+        assert!(matches!(StoreSpec::parse(Path::new("S3://b/p")), Err(_)), "the scheme is lower case; another case is not a directory");
+    }
+
+    #[test]
+    fn is_s3_looks_at_the_start_only() {
+        assert!(StoreSpec::is_s3(Path::new("s3://b/p")));
+        assert!(!StoreSpec::is_s3(Path::new("/s3://b/p")));
+        assert!(!StoreSpec::is_s3(Path::new("s3:/b/p")));
+    }
+
+    #[test]
+    fn an_endpoint_with_user_info_is_refused_without_its_text() {
+        for url in ["http://user:secret@127.0.0.1:9000", "https://key@host/path", "http://a:b@h"] {
+            let e = S3Options { endpoint: Some(url.into()), ..S3Options::default() }.check().unwrap_err();
+            assert!(!e.contains("secret") && !e.contains("user") && !e.contains("key@"), "{e}");
+        }
+        for url in ["http://127.0.0.1:9000", "https://host/a@b", "host:9000"] {
+            assert!(S3Options { endpoint: Some(url.into()), ..S3Options::default() }.check().is_ok(), "{url}");
+        }
+    }
+}

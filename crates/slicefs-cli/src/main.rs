@@ -2,7 +2,7 @@
 //!
 //! Parses the CLI arguments and dispatches to the appropriate subcommand.
 
-use slicefs_cli::{cli, gc, host, mount, pins, rehash, roots, scrub, seed, stats, unmount};
+use slicefs_cli::{cli, gc, host, mount, pins, rehash, roots, scrub, seed, stats, store_spec, unmount};
 use clap::Parser;
 use cli::{Cli, Cmd};
 
@@ -21,6 +21,24 @@ fn main() {
     let json = cli.json;
     let (branch, local_dir) = (cli.branch.clone(), cli.local_dir.clone());
     host::select(branch.clone(), local_dir.clone(), cli.machine_id_file.clone());
+    let s3 = store_spec::S3Options {
+        endpoint: cli.s3_endpoint.clone(),
+        region: cli.s3_region.clone(),
+        path_style: cli.s3_path_style,
+        allow_http: cli.s3_allow_http,
+        ca_file: cli.s3_ca_file.clone(),
+    };
+    // The stores of the command, before it makes a file or a network call: an
+    // `s3://` store needs the s3 feature and `--local-dir`.
+    if let Err(why) = store_spec::check_stores(&cli.command.stores(), local_dir.as_deref(), &s3) {
+        if json {
+            eprintln!("{}", serde_json::json!({ "error": why }));
+        } else {
+            eprintln!("slicefs error: {why}");
+        }
+        std::process::exit(1);
+    }
+    store_spec::select(s3);
 
     let dirty = cli.command.dirty_config();
     match cli.command {

@@ -100,7 +100,7 @@ use metadata::commit::Head;
 use metadata::store_io::{NodeReader, NodeWriter};
 use slicefs_traits::key::ObjectKey;
 
-use crate::content::{self, REHASH_TMP_DIR};
+use crate::content;
 use crate::gc;
 use crate::header::{self, Want};
 
@@ -243,13 +243,16 @@ enum Dst {
 /// Look at `dst`: a new path (or an empty directory), the copy of `src`
 /// (unfinished or done), or something else (refused). Writes nothing.
 fn classify_dst(dst: &Path, src: &Path, node: [u8; 16], target: &dyn ObjectHasher, profile: ChunkProfile, salt: Option<[u8; 32]>) -> Result<Dst, Error> {
-    let mut entries = match std::fs::read_dir(dst) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Dst::New),
-        Err(e) => return Err(e.into()),
-    };
-    if entries.next().is_none() {
-        return Ok(Dst::New);
+    // An S3 store has no folder to list: its header and its data tell.
+    if !crate::store_spec::StoreSpec::is_s3(dst) {
+        let mut entries = match std::fs::read_dir(dst) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Dst::New),
+            Err(e) => return Err(e.into()),
+        };
+        if entries.next().is_none() {
+            return Ok(Dst::New);
+        }
     }
     let parsed = header::read(dst).ok().flatten().and_then(|text| header::parse(dst, &text).ok());
     // A directory with engine directories only, and no tag, no branch and no
@@ -284,7 +287,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
         (_, d) => d,
     };
     if let Some(d) = dst
-        && std::fs::canonicalize(d).is_ok_and(|d| std::fs::canonicalize(src).is_ok_and(|s| s == d))
+        && (d == src || std::fs::canonicalize(d).is_ok_and(|d| std::fs::canonicalize(src).is_ok_and(|s| s == d)))
     {
         return Err(format!("{} is the source store: rehash writes a copy, so give another path", d.display()).into());
     }
@@ -344,12 +347,17 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     }
 
     // Step 2: the header of the new store, before its first object.
-    std::fs::create_dir_all(dst)?;
+    let on_disk = !crate::store_spec::StoreSpec::is_s3(dst);
+    if on_disk {
+        std::fs::create_dir_all(dst)?;
+    }
     if let Dst::New = kind {
         header::create_copy(dst, target, target_profile, tree_salt, node)?;
         progress("rehash: header of the new store written");
     }
-    std::fs::File::open(dst)?.sync_all()?;
+    if on_disk {
+        std::fs::File::open(dst)?.sync_all()?;
+    }
     hook(args, Step::Created)?;
 
     // Steps 3 to 6. An error that is not a test-hook stop (a crash leaves
@@ -610,7 +618,7 @@ fn copy_and_switch(
         Err(e) => return Err(e.into()),
     };
     let before = gc::store_usage(args.src)?;
-    let map_dir = dst.join(REHASH_TMP_DIR);
+    let map_dir = content::rehash_tmp_dir(dst);
     let mut on_stats = |s: &Stats| progress(&copy_line(s));
     let opts = RehashOptions {
         target,
