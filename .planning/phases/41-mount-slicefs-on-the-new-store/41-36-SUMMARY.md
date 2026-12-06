@@ -21,11 +21,11 @@ key-files:
     - README.md
 status: complete
 actuals:
-  tokens: ACTUAL_TOKENS   # chars/4 over the added lines of the pages and the script
+  tokens: 16153   # chars/4 over the added lines of the pages and the script
   tasks: 3
-  commits: ACTUAL_COMMITS      # measured: git rev-list --count plan_head_before..plan_head_after
-plan_head_before: PLAN_HEAD_BEFORE
-plan_head_after: PLAN_HEAD_AFTER
+  commits: 4      # measured: git rev-list --count plan_head_before..plan_head_after (this SUMMARY commit follows)
+plan_head_before: d4422177f0bde4eb5ccd7dc09338b454c8445d56
+plan_head_after: 69cfd49145fc99fe90e8036f5a412bcc9082ba21
 ---
 
 # Phase 41 Plan 36: Docs for the ref model
@@ -676,4 +676,8 @@ All samples of command output in the pages come from the binary that I built at 
 
 ## Self-Check
 
-SELF_CHECK
+- Files exist: `docs/user/roots.md`, `docs/user/refs-overview.md`, `docs/design/refs.md`, `docs/design/registry.md` (7 lines) and `scripts/docs-check.py`.
+- Commits `b2058e7`, `d2a305b`, `64a9d09` and `69cfd49` are in `git log` (checked with `git merge-base --is-ancestor`).
+- Checks at the head `69cfd49` (`python3 -I scripts/docs-check.py`): `selftest` ok; `pages` ok for the four pages and the README; `pages --no-stale` ok for the stub; `facts` ok with 235 rows for `roots.md`, 127 for the overview, 147 for `refs.md` and 4 for the stub; `inbound` ok; `summary` ok. `git diff --name-only origin/develop...HEAD` lists only `docs/`, `README.md`, `scripts/docs-check.py` and `.planning/`.
+
+## Self-Check: PASSED
