@@ -385,6 +385,12 @@ pub enum Pause {
     /// A setattr of other fields (or another `with_inode_locked` call)
     /// holds the stripe and has read the cell map, before it locks a cell.
     FieldsStriped,
+    /// A commit (`commit_timer`) is past its first shutdown check and holds
+    /// the head lock, before it waits for the exclusive gate.
+    CommitGateWait,
+    /// A commit has made its cut and released the exclusive gate, before it
+    /// writes the nodes; it holds the head lock and the commit lock.
+    CommitGateReleased,
 }
 
 /// A function the tests run at a `Pause` point (see `test_set_pause_hook`).
@@ -1577,7 +1583,7 @@ impl SliceFsFilesystem {
     }
 
     /// Run the pause hook at `at`, with no hook lock held during the call.
-    fn pause(&self, at: Pause) {
+    pub(crate) fn pause(&self, at: Pause) {
         let hook = self.pause_hook.lock().clone();
         if let Some(hook) = hook {
             hook(at);
@@ -7690,6 +7696,7 @@ mod tests {
             let (seen, msg, go) = match at {
                 Pause::SizeClaimed => (&s_seen, "s-claimed", &go_s_rx),
                 Pause::FieldsStriped => (&f_seen, "f-armed", &go_f_rx),
+                Pause::CommitGateWait | Pause::CommitGateReleased => return,
             };
             if !seen.swap(true, Ordering::SeqCst) {
                 hook_tx.lock().unwrap().send(msg).unwrap();
