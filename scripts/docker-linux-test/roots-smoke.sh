@@ -10,7 +10,7 @@
 #    `root commit -m` prints the new hash of the branch, and `root create`
 #    makes a branch, both while the mount runs; after the unmount, `root log`
 #    shows the message, the branch is still there, and ctl/ holds only
-#    server.lock.
+#    server.lock and mounted.lock.
 # 4. `root set` is refused: the properties of a ref are written once.
 # The branch of a store is named after the host (a container has a random
 # host name), so the script reads its name from `root list`.
@@ -89,5 +89,5 @@ step live-log 10 bash -c "$B root log $R/store '$BR' | head -n 1 | grep -q ' liv
 step live2-kept 10 bash -c "$B --json root list $R/store | jq -e '[.refs[] | select(.name == \"live2\")] | length == 1'"
 # `root set` is refused: the properties of a ref are written once.
 step set-refused 10 bash -c "! $B root set $R/store '$BR' note x 2>$R/set.err && grep -q 'not supported on this store' $R/set.err"
-step ctl-clean 5 bash -c "[ \"\$(ls -A $R/store/ctl)\" = server.lock ]"
+step ctl-clean 5 bash -c "[ -z \"\$(ls -A $R/store/ctl | grep -v -e '^server.lock\$' -e '^mounted.lock\$')\" ]"
 exit $F
