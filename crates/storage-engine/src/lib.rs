@@ -28,7 +28,7 @@ pub use collect::{CollectOptions, Collected, collect, collect_until};
 pub use error::{Error, Result};
 pub use liveness::{Alive, HostIds, Verdict, judge};
 pub use object_core::ObjectId;
-pub use pack::object_id;
+pub use pack::{object_id, BIG_OBJECT};
 pub use storage::WriterId;
 pub use reader::{Reader, walk};
 pub use record::Commit;

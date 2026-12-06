@@ -11,8 +11,8 @@ mod common;
 const MIB: u32 = 1024 * 1024;
 
 /// 8 streaming file writers on a 1/4/16 MiB front write 64 MiB each at the
-/// same time and read it back (owner order 2026-12-04). Each writer holds a
-/// window of 2 x max bytes (32 MiB) and the front holds its pack buffers, so
+/// same time and read it back (owner order 2026-12-04). Each writer holds
+/// less than max + 1 MiB (17 MiB) and the front holds its pack buffers, so
 /// this is the memory of the files, not of the bare `put` of
 /// `front_16mib_chunks_8_writers_stay_below_512mib`. On Linux the peak of the
 /// process (`VmHWM`) must be below 512 MiB; elsewhere the test only runs.
