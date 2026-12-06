@@ -124,7 +124,7 @@ fn incompat_flag_is_refused_at_every_open_point() {
 }
 
 /// [Ro-compat]: an unknown ro_compat flag refuses the commands that write,
-/// also gc of a mounted store (no `gc.request` is written).
+/// also gc (it writes nothing).
 #[test]
 fn ro_compat_flag_refuses_write_commands() {
     let dir = seeded_with(&[RO]);
@@ -133,10 +133,8 @@ fn ro_compat_flag_refuses_write_commands() {
     assert_refused(&write_commands(dir.path()), &["test-ro-feature", "r-test"]);
     assert_eq!(tree(&store), before, "the store tree does not change");
 
-    std::fs::write(store.join("mount.lock"), b"").unwrap();
-    let locked = tree(&store);
-    assert_refused(&[("gc of a mounted store", gc::gc_report(&store, &gc::GcOptions::default()).map(drop).map_err(|e| e.to_string()))], &["test-ro-feature"]);
-    assert_eq!(tree(&store), locked, "no gc.request is written");
+    assert_refused(&[("gc", gc::gc_report(&store, &gc::GcOptions::default()).map(drop).map_err(|e| e.to_string()))], &["test-ro-feature"]);
+    assert_eq!(tree(&store), before, "gc writes nothing");
 }
 
 /// [Ro-compat]: the read commands run on a store with an unknown ro_compat
@@ -258,7 +256,7 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
     {
         // A 197-byte root record whose five map fields are plain values,
         // committed as the head of the branch.
-        let (meta, io, _locks) = load_store(&store, WalConfig::PerOp, None).unwrap();
+        let (meta, io, _log) = load_store(&store, WalConfig::PerOp, None).unwrap();
         let cs = std::sync::Arc::clone(io.lock().unwrap().store());
         let mut root = Vec::new();
         root.extend_from_slice(&1u64.to_le_bytes());
@@ -287,9 +285,8 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
         drop(meta);
         drop(cs);
         drop(io);
-        drop(_locks);
+        drop(_log);
     }
-    assert!(!store.join("mount.lock").exists());
     let before = tree(&store);
     let m19 = header::msg_interim_flat_maps(&store);
     assert!(m19.contains(&store.display().to_string()), "{m19}");

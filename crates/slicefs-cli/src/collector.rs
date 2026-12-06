@@ -133,11 +133,19 @@ pub struct CollectorThread {
 impl CollectorThread {
     /// Starts the thread. The first round runs after `every`.
     pub fn start(store: Store, every: Duration, opts: CollectOptions, sink: Sink) -> CollectorThread {
+        Self::start_beside(store, every, opts, sink, None)
+    }
+
+    /// [`start`](Self::start), and with `dir` (the store directory) each round
+    /// first looks for a reader that holds nothing that the collector
+    /// respects, as `slicefs gc` does ([`crate::header::refuse_beside_readers`]):
+    /// a round does not run beside one, and the thread says so once.
+    pub fn start_beside(store: Store, every: Duration, opts: CollectOptions, sink: Sink, dir: Option<std::path::PathBuf>) -> CollectorThread {
         let stop = StopSignal::new();
         let flag = Arc::clone(&stop);
         let handle = std::thread::Builder::new()
             .name("collector".into())
-            .spawn(move || collect_loop(&store, every, &opts, &flag, &*sink))
+            .spawn(move || collect_loop(&store, every, &opts, &flag, &*sink, dir.as_deref()))
             .expect("the collector thread starts");
         CollectorThread { stop, handle: Some(handle) }
     }
@@ -161,8 +169,22 @@ impl Drop for CollectorThread {
     }
 }
 
-fn collect_loop(store: &Store, every: Duration, opts: &CollectOptions, stop: &StopSignal, sink: &dyn Fn(&str)) {
+fn collect_loop(store: &Store, every: Duration, opts: &CollectOptions, stop: &StopSignal, sink: &dyn Fn(&str), dir: Option<&std::path::Path>) {
+    // True after a round that a reader stopped, so the note comes once for each stop.
+    let mut refused = false;
     while !stop.wait(every) {
+        if let Some(dir) = dir {
+            match crate::header::refuse_beside_readers(dir) {
+                Ok(()) => refused = false,
+                Err(e) => {
+                    if !refused {
+                        sink(&format!("gc: this round is skipped: {e}"));
+                    }
+                    refused = true;
+                    continue;
+                }
+            }
+        }
         match storage_engine::collect_until(store, &metadata::refs::SliceRefs, opts, stop.flag()) {
             // A round that did nothing says nothing: it comes every few seconds.
             Ok(c) if worked(&c) || c.damaged > 0 || c.missing > 0 => sink(&round_line(&c)),

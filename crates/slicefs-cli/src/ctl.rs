@@ -12,21 +12,29 @@
 //! The body is JSON with `schema` 1. Both sides look every [`POLL`]. No
 //! reply is synced: a reply is not durable state.
 //!
-//! One thread (`slicefs-ctl`) serves the requests, one at a time. The thread holds an
-//! exclusive `flock` on `ctl/server.lock` for its whole life; that lock is
-//! the sign of a live server. The kernel frees it when the process ends,
-//! also at a crash. A client sends only when the lock is held, and on each
-//! poll it probes the lock again: a free lock means that the mount ended.
+//! One thread (`slicefs-ctl`) serves the requests, one at a time. The thread
+//! holds an exclusive `flock` on `ctl/server.lock` for its whole life; that
+//! lock is the sign of a live server. The kernel frees it when the process
+//! ends, also at a crash. A client sends only when the lock is held, and on
+//! each poll it probes the lock again: a free lock means that the mount ended.
+//!
+//! The mount also holds an exclusive `flock` on `ctl/mounted.lock` from its
+//! start to the very end of its stop (after the writer gave back the lease of
+//! its branch). It is host-local and it fences no writer: the engine lease does
+//! that. It tells `unmount` and `stats` that a mount of this store still runs
+//! on this machine, and it keeps a second mount of another branch off the
+//! store on this machine.
 //!
 //! A mount start (a writable mount, and a tag or pin mount of a writable
-//! store) does three steps in this order, after the root lock and before
-//! the flusher and the commit timer start ([`prepare`]):
+//! store) does these steps in this order, after the open of its branch and
+//! before the flusher and the commit timer start ([`prepare`]):
 //! make `ctl/` with mode 0700 (or set that mode; a `ctl/` of another user
-//! refuses the mount), remove every file in it except a regular
-//! `server.lock`, then take the lock. The thread starts last
-//! ([`start_server`]). The cleanup comes before the lock, so it never
-//! removes the request of a client that saw the lock (Pitfall 5); a stale
-//! request of a crashed mount never runs. A mount of a store that this
+//! refuses the mount), refuse when a live mount holds `mounted.lock` (so the
+//! cleanup never touches a live server), remove every file in it except the
+//! regular files `server.lock` and `mounted.lock`, then take both locks. The
+//! thread starts last ([`start_server`]). The cleanup comes before the locks,
+//! so it never removes the request of a client that saw the lock (Pitfall 5); a
+//! stale request of a crashed mount never runs. A mount of a store that this
 //! release can only read writes nothing, so it makes no `ctl/` and starts no
 //! server (F7).
 //!
@@ -49,13 +57,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::commit_timer;
 use crate::filesystem::SliceFsFilesystem;
-use crate::header::{self, StoreLock, Want};
+use crate::header::{self, Want};
 use crate::stop::StopSignal;
 
 /// The spool folder in the store.
 pub(crate) const CTL_DIR: &str = "ctl";
 /// The lock file of the server, in [`CTL_DIR`].
 pub(crate) const SERVER_LOCK: &str = "server.lock";
+/// The lock file of a running mount, in [`CTL_DIR`]: held to the end of its stop.
+pub(crate) const MOUNTED_LOCK: &str = "mounted.lock";
 /// How often the server and the client look for a file.
 pub(crate) const POLL: Duration = Duration::from_millis(200);
 /// The largest request body that the server reads.
@@ -64,7 +74,7 @@ pub(crate) const MAX_BODY: u64 = 1 << 20;
 pub(crate) const SCHEMA: u32 = 1;
 
 /// How long the server tries to take its lock: a client probe holds it
-/// shared for a moment (as `header::try_store_lock`).
+/// shared for a moment.
 const LOCK_RETRY: Duration = Duration::from_millis(250);
 const LOCK_STEP: Duration = Duration::from_millis(10);
 
@@ -119,20 +129,25 @@ pub(crate) struct Response {
 
 // ── Server ────────────────────────────────────────────────────────────────────
 
-/// The lock of a server that is not started yet (see [`prepare`]). A drop
-/// frees the lock.
+/// The locks of a server that is not started yet (see [`prepare`]). A drop
+/// frees them.
 pub(crate) struct Prepared {
-    /// `None` on a file system with no `flock` (F4).
+    /// `ctl/server.lock`; `None` on a file system with no `flock` (F4).
     lock: Option<header::Flock>,
+    /// `ctl/mounted.lock`; `None` on a file system with no `flock`.
+    mounted: Option<header::Flock>,
 }
 
 /// The first part of a server start: `ctl/` with mode 0700, every file in
-/// it except a regular `server.lock` removed, then the exclusive lock on
-/// `server.lock`. A `ctl` that is not a directory, or that belongs to
-/// another user than the user of the mount, refuses the mount (the spool
-/// is private: review WR-03). The open of `server.lock` follows no symlink.
+/// it except the regular files `server.lock` and `mounted.lock` removed, then
+/// the exclusive locks on both. A `ctl` that is not a directory, or that
+/// belongs to another user than the user of the mount, refuses the mount (the
+/// spool is private: review WR-03). The open of a lock file follows no symlink.
 pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
     let dir = store.join(CTL_DIR);
+    // A live mount of this store on this machine: refuse before the cleanup
+    // below, which would remove the requests in flight of its server.
+    refuse_live_mount(store)?;
     match std::fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() => {
             check_owner(store, m.uid(), euid())?;
@@ -145,7 +160,7 @@ pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
     for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;
         // `file_type` does not follow a symlink.
-        if entry.file_name() == SERVER_LOCK && entry.file_type().is_ok_and(|t| t.is_file()) {
+        if (entry.file_name() == SERVER_LOCK || entry.file_name() == MOUNTED_LOCK) && entry.file_type().is_ok_and(|t| t.is_file()) {
             continue;
         }
         let path = entry.path();
@@ -159,7 +174,16 @@ pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
             Err(e) => return Err(format!("cannot remove {}: {e}", path.display()).into()),
         }
     }
-    let path = dir.join(SERVER_LOCK);
+    let lock = take_lock(&dir, SERVER_LOCK, store)?;
+    let mounted = take_lock(&dir, MOUNTED_LOCK, store)?;
+    Ok(Prepared { lock, mounted })
+}
+
+/// Make and lock the file `name` of `dir` (the `ctl/` folder of `store`),
+/// exclusive, with a short retry (a client probe holds it shared for a moment).
+/// `None` on a file system with no `flock`.
+fn take_lock(dir: &Path, name: &str, store: &Path) -> Result<Option<header::Flock>, Box<dyn Error>> {
+    let path = dir.join(name);
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -172,15 +196,26 @@ pub(crate) fn prepare(store: &Path) -> Result<Prepared, Box<dyn Error>> {
     let t = Instant::now();
     loop {
         match file.0.try_lock() {
-            Ok(()) => return Ok(Prepared { lock: Some(file) }),
+            Ok(()) => return Ok(Some(file)),
             Err(std::fs::TryLockError::WouldBlock) if t.elapsed() < LOCK_RETRY => std::thread::sleep(LOCK_STEP),
             Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(format!("{}/{CTL_DIR}/{SERVER_LOCK} is held by another process", store.display()).into());
+                return Err(format!("{}/{CTL_DIR}/{name} is held by another process", store.display()).into());
             }
-            Err(std::fs::TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => return Ok(Prepared { lock: None }),
+            Err(std::fs::TryLockError::Error(e)) if e.kind() == ErrorKind::Unsupported => return Ok(None),
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
         }
     }
+}
+
+/// Refuse when a mount of `store` on this machine holds `ctl/mounted.lock`
+/// ([`mount_live`]). The engine lease fences only the writers of one branch, so
+/// this host-local lock is what keeps a second mount of another branch off the
+/// store on this machine. [`prepare`] looks before it cleans `ctl/`.
+fn refuse_live_mount(store: &Path) -> Result<(), Box<dyn Error>> {
+    if mount_live(store) {
+        return Err(format!("{}/{CTL_DIR}/{MOUNTED_LOCK} is held by another process: another mount of this store runs on this machine", store.display()).into());
+    }
+    Ok(())
 }
 
 /// Refuse a `ctl` folder of `store` whose owner `owner` is not `euid`, the
@@ -199,17 +234,22 @@ fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// The last part of a server start: spawn the thread `slicefs-ctl`. It owns
-/// the lock of `prepared`, so the lock ends with the thread. The handle and
-/// the stop signal go to the file system ([`SliceFsFilesystem::stop_ctl`]).
-pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: Prepared) -> std::io::Result<()> {
+/// The last part of a server start: spawn the thread `slicefs-ctl`. The
+/// handle and the stop signal go to the file system
+/// ([`SliceFsFilesystem::stop_ctl`]). The thread owns the server lock, as
+/// before: the lock ends with the thread. The lock `mounted.lock` is returned
+/// (`None` on a file system with no `flock`): the caller keeps it until the
+/// mount has ended, also after the thread. A failed spawn drops the locks.
+pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: Prepared) -> std::io::Result<Option<header::Flock>> {
+    let Prepared { lock, mounted } = prepared;
     let weak: Weak<SliceFsFilesystem> = Arc::downgrade(fs);
     let store = store.to_path_buf();
     let dir = store.join(CTL_DIR);
     let stop = StopSignal::new();
     let signal = Arc::clone(&stop);
     let h = std::thread::Builder::new().name("slicefs-ctl".into()).spawn(move || {
-        let lock = prepared.lock;
+        // The thread owns the server lock: it ends with the thread.
+        let _lock = lock;
         loop {
             if signal.wait(POLL) {
                 break;
@@ -222,11 +262,9 @@ pub(crate) fn start_server(fs: &Arc<SliceFsFilesystem>, store: &Path, prepared: 
             // ends the claims: the stop waits for at most one request.
             serve_once(&dir, || fs.is_shut_down() || signal.is_stopped(), |op| handle(&fs, &store, op));
         }
-        // The lock goes last, after the last reply.
-        drop(lock);
     })?;
     fs.set_ctl_thread(h, stop);
-    Ok(())
+    Ok(mounted)
 }
 
 /// Run one request on the mount `fs` of `store`. The notes go with the reply
@@ -424,40 +462,39 @@ fn read_request(path: &Path, id: &RefId) -> Result<Op, String> {
 
 /// How a changing root or pin command runs (LIVE-02).
 pub(crate) enum Mode {
-    /// The command runs on the store, with this offline store lock.
-    Offline(StoreLock),
-    /// A mount holds the store, and its request server runs.
+    /// No mount runs on this machine: the command runs in this process. It
+    /// takes the lease of the branch that it writes, so a writer on another
+    /// machine makes it fail with `BranchBusy`.
+    Offline,
+    /// A mount holds the store on this machine, and its request server runs.
     Online,
 }
 
 /// Choose how a changing command runs: the store check and the header check
-/// (`Want::Write`), then the offline store lock. A free lock: offline. A busy
-/// lock and a live server ([`probe`]): online. A busy lock and no server: the
-/// store is in use (an offline command runs, or a mount starts or stops). A
-/// busy lock and a server lock that cannot be read (review WR-04): an error
-/// that names the lock file and the cause, because a retry does not help
-/// when the cause stays. The choice reads the lock results only: never
-/// `mount.lock`, which a crash leaves, and never the text of an error
-/// (IN-10).
+/// (`Want::Write`), then the server lock of a mount ([`probe`]). A live
+/// server: online (the mount holds the writer of its branch, and the command
+/// asks it). No server: offline. A server lock that cannot be read (review
+/// WR-04): an error that names the lock file and the cause, because a retry
+/// does not help when the cause stays. The choice reads the lock result only,
+/// never the text of an error (IN-10).
 pub(crate) fn mode(store: &Path) -> Result<Mode, Box<dyn Error>> {
     crate::content::require_store(store)?;
     header::check(store, Want::Write)?;
-    match header::try_lock_offline(store)? {
-        Some(lock) => Ok(Mode::Offline(lock)),
-        None => match probe(store) {
-            Server::Live => Ok(Mode::Online),
-            Server::Absent => Err(format!(
-                "{} is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends",
-                store.display()
-            )
-            .into()),
-            Server::Unknown(e) => Err(format!(
-                "{} is in use, and {} cannot be read ({e}), so the command cannot ask a mount; run it as the user of the mount, or retry when the store is free",
-                store.display(),
-                server_lock_path(store).display()
-            )
-            .into()),
-        },
+    match probe(store) {
+        Server::Live => Ok(Mode::Online),
+        // A mount that stops has ended its server already, and it still holds
+        // its writer until the stop is done: its final commit has the writes.
+        Server::Absent if mount_live(store) => Err(format!(
+            "{} is mounted and the mount is ending now: its final commit holds the writes; retry when the mount has ended",
+            store.display()
+        )
+        .into()),
+        Server::Absent => Ok(Mode::Offline),
+        Server::Unknown(e) => Err(format!(
+            "{} cannot be read ({e}), so the command cannot tell whether a mount runs on this store; run it as the user of the mount",
+            server_lock_path(store).display()
+        )
+        .into()),
     }
 }
 
@@ -473,6 +510,12 @@ pub(crate) enum Server {
     Unknown(std::io::Error),
 }
 
+impl Server {
+    fn is_live(&self) -> bool {
+        matches!(self, Server::Live)
+    }
+}
+
 /// `ctl/server.lock` of `store`.
 pub(crate) fn server_lock_path(store: &Path) -> std::path::PathBuf {
     store.join(CTL_DIR).join(SERVER_LOCK)
@@ -481,7 +524,12 @@ pub(crate) fn server_lock_path(store: &Path) -> std::path::PathBuf {
 /// Probe `ctl/server.lock` of `store` now. Opens the existing file only and
 /// never makes it; one shared try, no retry.
 pub(crate) fn probe(store: &Path) -> Server {
-    let file = match File::open(server_lock_path(store)) {
+    probe_file(&server_lock_path(store))
+}
+
+/// [`probe`] of the lock file `path`.
+fn probe_file(path: &Path) -> Server {
+    let file = match File::open(path) {
         Ok(f) => header::Flock(f),
         Err(e) if e.kind() == ErrorKind::NotFound => return Server::Absent,
         Err(e) => return Server::Unknown(e),
@@ -497,6 +545,13 @@ pub(crate) fn probe(store: &Path) -> Server {
 /// True when a server holds `ctl/server.lock` of `store` now ([`probe`]).
 pub(crate) fn server_live(store: &Path) -> bool {
     matches!(probe(store), Server::Live)
+}
+
+/// True when a mount holds `ctl/mounted.lock` of `store` now: from its start to
+/// the end of its stop, after the final commit and after the writer gave back
+/// its lease. The probe opens the existing file only and takes one shared try.
+pub(crate) fn mount_live(store: &Path) -> bool {
+    probe_file(&store.join(CTL_DIR).join(MOUNTED_LOCK)).is_live()
 }
 
 /// The error of [`send`] when the mount ended, or the files of the request

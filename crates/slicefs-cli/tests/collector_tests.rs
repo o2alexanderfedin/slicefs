@@ -265,6 +265,28 @@ fn a_second_collector_is_skipped_with_a_note() {
     assert!(done.packs >= 1, "the first collector freed the garbage: {done:?}");
 }
 
+/// A reader that holds nothing that the collector respects (a read-only mount
+/// of a store that this release can only read, or `rehash` on its source) holds
+/// the shared store lock. The thread of a mount runs no round beside it, as
+/// `slicefs gc` does, and says so once. After the reader ends, a round runs and
+/// frees the garbage.
+#[test]
+fn the_collector_thread_runs_no_round_beside_a_reader_that_holds_nothing() {
+    let dir = TempDir::new().unwrap();
+    let store = with_garbage(dir.path());
+    let lines = Lines::default();
+    let before = pack_bytes(&store);
+    let reader = slicefs_cli::header::lock_read_mount(&store).unwrap();
+    let thread = CollectorThread::start_beside(content::collector_store(&store, &lines.setup()).unwrap(), Duration::from_millis(100), CollectOptions::default(), lines.setup().sink, Some(store.clone()));
+    wait_until("the note of the skipped round", || lines.with("this round is skipped") > 0);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(lines.with("this round is skipped"), 1, "the note comes once: {:?}", lines.all());
+    assert_eq!(pack_bytes(&store), before, "no round ran beside the reader");
+    drop(reader);
+    wait_until("a round that frees the garbage", || lines.with("gc: freed") > 0);
+    thread.stop();
+}
+
 /// An unmount stops the thread while a round waits for its grace (120 s here):
 /// the stop does not wait for the end of the round, and the store is whole, so
 /// the next round frees the garbage.

@@ -888,6 +888,17 @@ impl RefMap {
         matches!(info.kind, RefKind::Branch | RefKind::Temp) && self.store.branch_leased(&info.engine_name).unwrap_or(false)
     }
 
+    /// The writer that holds the lease of the branch `info` now (a mount, or an
+    /// offline command). `None` for a tag or a pin, for a branch with no lease,
+    /// and for a branch that cannot be read. The lease is not proved alive: a
+    /// dead writer shows until an open or the collector ends its lease.
+    pub fn writer(&self, info: &RefInfo) -> Option<storage_engine::WriterId> {
+        if !matches!(info.kind, RefKind::Branch | RefKind::Temp) {
+            return None;
+        }
+        self.store.branch_writer(&info.engine_name).ok().flatten()
+    }
+
     /// Ends the leases of the branches among `infos` whose writers are dead
     /// (the rule of the open of a branch, see `BranchLog::end_dead_leases`; one
     /// watch serves all of them). True for each ref that has no writer after the

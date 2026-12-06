@@ -67,9 +67,10 @@
 //!
 //! ## Online stores (mounted)
 //!
-//! If `mount.lock` is present, we print a warning and continue. The active
-//! write-ahead segment is not included in closed segments, so in-flight data
-//! is not covered by this scan.
+//! Scrub takes no store lock. For each branch that has a writer (its lease),
+//! it prints a warning and continues: `branch <B> has a live writer; its
+//! newest changes may not be committed yet`. Scrub reads commits only, so
+//! the changes that the writer has not committed are not covered by this scan.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -418,6 +419,21 @@ impl Findings {
     }
 }
 
+/// The warning of a branch that has a writer.
+fn writer_note(info: &RefInfo) -> String {
+    let name = crate::roots::printable(info.props.name.as_deref().unwrap_or(&info.engine_name));
+    format!("branch {name} has a live writer; its newest changes may not be committed yet")
+}
+
+/// A warning of scrub: stderr, as text or as one JSON line.
+fn warn(msg: &str, json: bool) {
+    if json {
+        eprintln!("{}", serde_json::json!({ "warning": msg }));
+    } else {
+        eprintln!("Warning: {msg}");
+    }
+}
+
 /// Every check of scrub, with no output on stdout (the warning of a
 /// mounted store goes to stderr; `json` picks its form). `Err` only when
 /// scrub cannot run: damage is in the report.
@@ -427,18 +443,6 @@ pub fn scrub(store_path: &Path, json: bool) -> Result<ScrubReport, Box<dyn std::
 
 /// [`scrub`] with the caps `caps`.
 fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, Box<dyn std::error::Error>> {
-    // Check if store is currently mounted.
-    let lock_path = store_path.join("mount.lock");
-    let mounted = lock_path.exists();
-    if mounted {
-        let msg = "Store is mounted; scrubbing the last commit of the branch only. Active writes not covered.";
-        if json {
-            eprintln!("{{\"warning\": \"{}\"}}", msg);
-        } else {
-            eprintln!("Warning: {}", msg);
-        }
-    }
-
     // Reject legacy format.
     if store_path.join("dictionary.bin").exists() {
         return Err(format!(
@@ -464,6 +468,15 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
     // walked once, and the report names all of those refs.
     let refs = crate::content::ref_map(store_path)?;
     let infos = refs.list_all().map_err(|e| format!("failed to list the refs: {e}"))?;
+    // The writers (the leases of the branches), and a read-only mount (it holds
+    // the shared store lock): the store is mounted. Each writer is a warning.
+    let mut mounted = crate::header::store_lock_held(store_path);
+    for info in &infos {
+        if refs.writer(info).is_some() {
+            mounted = true;
+            warn(&writer_note(info), json);
+        }
+    }
     let shorts = metadata::names::short_prefix_lens(&infos);
     let mut commits: Vec<CommitWalk> = Vec::new();
     if let Some(head) = &state.head {
@@ -1086,10 +1099,10 @@ mod tests {
 
     #[test]
     fn test_scrub_mounted_store_emits_warning_but_continues() {
-        // Create a store with a mount.lock to simulate a mounted store.
+        // A read-only mount holds the shared store lock: the store is mounted.
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
-        std::fs::write(dir.path().join("mount.lock"), b"locked").unwrap();
+        let _mount = crate::header::lock_read_mount(dir.path()).unwrap();
 
         // scrub should still succeed (just warns) for a clean store.
         let result = run_scrub(dir.path(), false);
@@ -1101,7 +1114,7 @@ mod tests {
         // Same as above but in JSON mode — warning goes to stderr.
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
-        std::fs::write(dir.path().join("mount.lock"), b"locked").unwrap();
+        let _mount = crate::header::lock_read_mount(dir.path()).unwrap();
 
         let result = run_scrub(dir.path(), true);
         assert!(result.is_ok(), "scrub --json on mounted store should succeed for clean data: {:?}", result);

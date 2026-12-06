@@ -226,6 +226,7 @@ fn a_new_branch_is_made_once_and_a_taken_name_is_refused() {
     let w = Writer::open_branch_new(&s, "n", &mut |_, _| Ok(())).unwrap();
     assert!(matches!(s.branch("n"), Err(Error::NotFound)), "no commit yet");
     assert!(s.branch_leased("n").unwrap(), "the writer holds the lease");
+    assert_eq!(s.branch_writer("n").unwrap(), Some(w.id()), "the lease names the writer");
     // A second maker of the same name is refused while the first holds it.
     assert!(matches!(Writer::open_branch_new(&s, "n", &mut |_, _| Ok(())), Err(Error::NameTaken)));
     let root = put_tree(&w, &shape(&mut Rng::new(3), 10), &mut || Ok(())).unwrap();
@@ -233,10 +234,12 @@ fn a_new_branch_is_made_once_and_a_taken_name_is_refused() {
     w.close().unwrap();
     // The branch is free and has a commit: it is still no name to make again.
     assert!(!s.branch_leased("n").unwrap());
+    assert_eq!(s.branch_writer("n").unwrap(), None, "a closed branch has no writer, also though the record keeps the last one");
     assert!(matches!(Writer::open_branch_new(&s, "n", &mut |_, _| Ok(())), Err(Error::NameTaken)));
     // A deleted name is taken too, and a name that was never there is not.
     s.delete_branch("n").unwrap();
     assert!(matches!(Writer::open_branch_new(&s, "n", &mut |_, _| Ok(())), Err(Error::NameTaken)));
     assert!(matches!(s.branch_leased("n"), Err(Error::NotFound)));
+    assert!(matches!(s.branch_writer("n"), Err(Error::NotFound)));
     Writer::open_branch_new(&s, "m", &mut |_, _| Ok(())).unwrap().close().unwrap();
 }

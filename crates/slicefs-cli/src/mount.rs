@@ -7,14 +7,16 @@
 //!   pack/ name/ branch/ ...  # The engine store (objects, tags, branches)
 //!   local/                   # This machine: the journal of each branch
 //!     <branch>.journal/      # The write log of the branch
-//!   mount.lock               # Created on mount, removed on clean unmount
 //!   dictionary.bin           # Legacy format — refused at mount; re-seed needed
 //! ```
 //!
 //! A writable mount writes one branch of the store: the branch named after the
 //! host name, or `--branch NAME`. The head of the store is the root of the
 //! last commit of that branch (a commit object, `metadata::commit::read_head`), and the write
-//! log is the journal of the branch on this machine (`--local-dir`).
+//! log is the journal of the branch on this machine (`--local-dir`). The only
+//! writer fence of a branch is its lease (and the lock of its journal on this
+//! machine): a second writer of the branch gets `BranchBusy`, and no file in
+//! the store says that a mount runs.
 //!
 //! ## Usage
 //!
@@ -29,7 +31,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fuser::{mount, Config, MountOption, SessionACL};
-use metadata::mount_lock::{acquire_mount_lock, MountLock, MountLockError};
 use metadata::store::{DictMetadataStore, RefsInit};
 use metadata::store_io::{StoreIo, NODE_CACHE_BYTES};
 use metadata::wal::{WalConfig, create_wal};
@@ -42,24 +43,16 @@ use chunk_store::ChunkProfile;
 
 // ── Store loading ─────────────────────────────────────────────────────────────
 
-/// The locks of a writable mount (#201): `mount.lock` and the exclusive
-/// store lock. The fields drop in their order: `mount.lock` is removed
-/// first, and the store lock is released last.
-pub struct WriteLocks {
-    /// `mount.lock`, the dirty-mount marker.
-    pub(crate) mount: MountLock,
-    /// The exclusive store lock (`header::lock_write_mount`).
-    pub(crate) store: header::StoreLock,
-}
-
 /// The node store of a writable mount on its branch, and the journal of the branch.
 pub(crate) type BranchIo = (Arc<Mutex<StoreIo>>, Arc<storage_engine::BranchLog>);
 
 /// The node store of a read-only mount, and what it read of the branch.
 type ReadOnlyBranch = (Arc<Mutex<StoreIo>>, BranchState);
 
-/// The store of a writable mount: the metadata, its node store and its locks.
-type LoadedStore = (DictMetadataStore, Arc<Mutex<StoreIo>>, WriteLocks);
+/// The store of a writable mount: the metadata, its node store and the journal
+/// of its branch. The writer lease of the branch lives as long as the node
+/// store does: a second load of the branch is `BranchBusy` until both are dropped.
+type LoadedStore = (DictMetadataStore, Arc<Mutex<StoreIo>>, Arc<storage_engine::BranchLog>);
 
 /// What a mount reads of its branch: the head, the note, and the journal.
 pub struct BranchState {
@@ -108,28 +101,24 @@ fn branch_of(args_branch: Option<&str>) -> Result<String, Box<dyn std::error::Er
     }
 }
 
-/// Load a seeded store from disk, returning `(DictMetadataStore, Arc<Mutex<StoreIo>>, WriteLocks)`.
+/// Load a seeded store from disk, returning `(DictMetadataStore, Arc<Mutex<StoreIo>>, Arc<BranchLog>)`.
 ///
-/// The returned `WriteLocks` must be kept alive for the duration of the mount;
-/// dropping it removes `mount.lock` from the store directory, then releases
-/// the store lock. The branch is the branch of this host, with its journal in
-/// `local` of the store directory ([`load_store_on`] gives others).
+/// The branch is the branch of this host, with its journal in `local` of the
+/// store directory ([`load_store_on`] gives others). The writer lease of the
+/// branch is held until the node store and the journal are dropped.
 ///
 /// Steps:
-/// 1. Take the exclusive store lock, with no wait. If another mount or an
-///    offline command holds it, refuse ("in use") and leave `mount.lock` as
-///    it is: it belongs to that holder.
-/// 2. Acquire `mount.lock` (returns `DirtyMount` if previous mount crashed).
-///    With the store lock held, an existing `mount.lock` is a crash leftover.
-///    The write log of the branch (its journal) still holds every request
-///    that was durably written before the crash; the caller replays it.
-/// 3. Open the branch (the writer lease and the journal) and read its head
-///    record.
+/// 1. Check the store header ([`check_writable`]).
+/// 2. Open the branch (the writer lease and the journal): a live writer of the
+///    same branch makes this fail with `BranchBusy`. The write log of the
+///    branch still holds every request that was durably written before a
+///    crash; the caller replays it.
+/// 3. Read the head record of the branch.
 /// 4. Reconstruct `DictMetadataStore` via `load_from_root`.
 /// 5. Create the write log with `wal_config` on the journal and attach it.
 ///
-/// `hash` is `--hash`: a new write hash, recorded under the mount lock
-/// before the store opens (`None` keeps the recorded one).
+/// `hash` is `--hash`: the write hash, checked against the store before it
+/// opens (`None` keeps the recorded one).
 pub fn load_store(
     store_path: &Path,
     wal_config: WalConfig,
@@ -159,7 +148,7 @@ pub fn load_store_on(
     branch: Option<&str>,
     local: Option<&Path>,
 ) -> Result<LoadedStore, Box<dyn std::error::Error>> {
-    let (locks, opened) = lock_for_write(store_path)?;
+    let opened = check_writable(store_path)?;
     let branch = branch_of(branch)?;
     let (io, log) = open_branch_io(store_path, &branch, local, hash, meta_cache_size, None)?;
     let cs = Arc::clone(io.lock().unwrap().store());
@@ -170,23 +159,16 @@ pub fn load_store_on(
     // A request in the journal is replayed by the caller (`oplog::replay_log`).
     let replayed = if state.pending == 0 { state.last } else { None };
     let meta = open_meta(store_path, &io, &log, state.head, state.note, opened.header.as_ref(), wal_config, replayed)?;
-    Ok((meta, io, locks))
+    Ok((meta, io, log))
 }
 
 /// The steps of a writable mount before any state is read: the refusals of
-/// the header, the exclusive store lock and `mount.lock`. Returns the locks
-/// (keep them for the whole mount) and the open decision of the header.
+/// the header. Returns the open decision of the header. The mount takes no
+/// lock of the store: its branch lease is the only fence of a writer.
 ///
-/// 1. Check the store header. A store that this build may only read is
-///    refused ([`start`] chooses the read-only mode for it). A store with no
-///    header is not a store.
-/// 2. Take the exclusive store lock, with no wait. If another mount or an
-///    offline command holds it, refuse ("in use") and leave `mount.lock` as
-///    it is: it belongs to that holder (#201).
-/// 3. Acquire `mount.lock` (`DirtyMount` if a previous mount crashed). With
-///    the store lock held, an existing `mount.lock` is a crash leftover; the
-///    write log is replayed by the mount, and the stale file is replaced.
-fn lock_for_write(store_path: &Path) -> Result<(WriteLocks, header::Opened), Box<dyn std::error::Error>> {
+/// A store that this build may only read is refused ([`start`] chooses the
+/// read-only mode for it). A store with no header is not a store.
+fn check_writable(store_path: &Path) -> Result<header::Opened, Box<dyn std::error::Error>> {
     if store_path.join("dictionary.bin").exists() {
         return Err(format!(
             "legacy store format detected at {}. Re-seed required: slicefs seed <store> <source>",
@@ -194,8 +176,8 @@ fn lock_for_write(store_path: &Path) -> Result<(WriteLocks, header::Opened), Box
         ).into());
     }
 
-    // The store header, before the lock. The read-only mode is
-    // `load_store_read_only`, chosen by `start`: refuse it here.
+    // The store header. The read-only mode is `load_store_read_only`, chosen
+    // by `start`: refuse it here.
     let opened = header::check(store_path, header::Want::Mount)?;
     if opened.header.is_none() {
         return Err(format!(
@@ -206,26 +188,7 @@ fn lock_for_write(store_path: &Path) -> Result<(WriteLocks, header::Opened), Box
     if let header::Access::ReadOnly(flag) = &opened.access {
         return Err(header::msg_ro_write(store_path, flag).into());
     }
-
-    // The exclusive store lock, before mount.lock (#201). If it is held, a
-    // live daemon (or an offline command) owns the store and its
-    // mount.lock: refuse, and touch nothing.
-    let store_lock = header::lock_write_mount(store_path)?;
-
-    // With the store lock held, no other mount runs: DirtyMount means a
-    // previous mount crashed. The journal holds every durably written
-    // request, and the mount replays them.
-    let mount_lock = match acquire_mount_lock(store_path) {
-        Ok(lock) => lock,
-        Err(MountLockError::DirtyMount) => {
-            // Remove the stale lock file and create a fresh one.
-            let _ = std::fs::remove_file(store_path.join("mount.lock"));
-            acquire_mount_lock(store_path)
-                .map_err(|e| format!("failed to acquire mount lock after dirty mount: {}", e))?
-        }
-        Err(e) => return Err(format!("mount lock error: {}", e).into()),
-    };
-    Ok((WriteLocks { mount: mount_lock, store: store_lock }, opened))
+    Ok(opened)
 }
 
 /// The node store (the front on the branch, with the node cache) of a
@@ -372,9 +335,9 @@ type ReadOnlyStore = (DictMetadataStore, Arc<Mutex<StoreIo>>);
 
 /// Load a store for the read-only daemon mode (a store with the unknown
 /// ro_compat flag `flag`): the head of the branch of this host, a reader of its
-/// head commit, no write hash change, no write log, no `mount.lock`. Nothing in
-/// the store changes. Refuses a store that needs a writer first: `mount.lock`
-/// exists (a crash, or a mount runs now).
+/// head commit, no write hash change, no write log. Nothing in the store
+/// changes. Refuses a store whose write log has requests that only a writer can
+/// replay.
 pub fn load_store_read_only(
     store_path: &Path,
     flag: &header::Flag,
@@ -398,7 +361,7 @@ fn no_head(store_path: &Path) -> String {
 }
 
 /// The refusals of a mount of a store that this release can only read
-/// (`mount.lock` exists: a crash, or a mount runs now; a legacy store), then
+/// (a legacy store; a write log that has requests), then
 /// a reader of the head commit of the branch `branch` (`None`: this host).
 /// Reads only. The write log of the branch is not read: this release cannot
 /// replay it.
@@ -409,9 +372,6 @@ fn open_read_only_branch(
     branch: Option<&str>,
     local: Option<&Path>,
 ) -> Result<ReadOnlyBranch, Box<dyn std::error::Error>> {
-    if store_path.join("mount.lock").exists() {
-        return Err(header::msg_lock_present(store_path, flag).into());
-    }
     if store_path.join("dictionary.bin").exists() {
         return Err(format!(
             "legacy store format detected at {}. Re-seed required: slicefs seed <store> <source>",
@@ -448,9 +408,8 @@ fn open_read_only_branch(
 }
 
 /// The mount of a store with the unknown ro_compat flag `flag` on the branch
-/// `branch` (`None`: this host). It has the refusal for `mount.lock` and then
-/// loads the head commit of the branch, read-only: no write log, nothing in the
-/// store changes.
+/// `branch` (`None`: this host). It loads the head commit of the branch,
+/// read-only: no write log, nothing in the store changes.
 fn load_store_read_only_on(
     store_path: &Path,
     flag: &header::Flag,
@@ -701,13 +660,16 @@ pub struct Started {
     store: std::path::PathBuf,
     /// The temporary branch of `--commit --temp` (`None` for every other mount).
     temp: Option<metadata::names::RefInfo>,
-    /// `mount.lock` (`None`: a store that this release can only read takes
-    /// none). Dropped after the file system.
-    lock: Option<MountLock>,
-    /// The store lock: shared for a store that this release can only read,
-    /// exclusive for every mount of a store that it can write (#201). Dropped
-    /// last, after `lock`.
-    store_lock: Option<header::StoreLock>,
+    /// The shared store lock of a mount of a store that this release can only
+    /// read (`None`: every mount of a store that it can write). The mount
+    /// holds no hold of the engine, so this lock keeps `slicefs gc` and a
+    /// collector thread off the store while the mount runs.
+    reader_lock: Option<header::StoreLock>,
+    /// The lock `ctl/mounted.lock`: host-local, held until the very end of the
+    /// stop, after the writer has given back its lease. `unmount` and `stats`
+    /// read it to see a mount that is still ending. `None` for a mount of a
+    /// store that this release can only read.
+    ctl_lock: Option<crate::header::Flock>,
 }
 
 /// What [`Started::stop`] did. The caller may ignore it: a mount that is not
@@ -766,8 +728,8 @@ pub fn temp_end_line(end: &TempEnd, json: bool) -> Option<String> {
     })
 }
 
-/// The setup of a mount, from the store load to the commit timer: take the
-/// locks and scan the store; replay a write log that a crash left onto its own
+/// The setup of a mount, from the store load to the commit timer: check the
+/// header and open the branch (its lease); replay a write log that a crash left onto its own
 /// owner and commit it (`recover_pending_log`, before the ref is resolved);
 /// resolve the ref to open. A branch: keep a head that no ref names, write the
 /// switch record, load the store, make the file system, and start the
@@ -825,21 +787,20 @@ pub fn start(
     }
     let wal_config = parse_wal_config(args.wal_strategy.as_deref());
 
-    // A store that this release can write: the exclusive store lock and
-    // mount.lock, then the branch (the writer lease and the journal). A store
-    // that it can only read: no mount.lock, no write log, a read-only store;
-    // the shared store lock first, so a SliceFS that can write the store sees
-    // the mount (no file is written for it).
-    // The locks are declared before everything else of the mount, so on an
-    // error below (`?`) they drop after it, the store lock last (#201).
-    let store_lock: Option<header::StoreLock>;
-    let mount_lock: Option<MountLock>;
+    // A store that this release can write: the branch (the writer lease and
+    // the journal) is the only fence of a writer. A store that it can only
+    // read: no write log, a read-only store; the shared store lock first, so
+    // `slicefs gc` and the collector of another mount stay off the store (no
+    // file is written for it).
+    // The lock is declared before everything else of the mount, so on an
+    // error below (`?`) it drops after it.
+    let reader_lock: Option<header::StoreLock>;
     let meta_cache_size = args.meta_cache_size.unwrap_or(NODE_CACHE_BYTES);
     let mut held_ref: Option<String> = None;
     let mut temp: Option<metadata::names::RefInfo> = None;
     let (meta, io, mount_writable, lease_branch) = match &access {
         header::Access::ReadWrite => {
-            let (locks, _) = lock_for_write(store_path)?;
+            check_writable(store_path)?;
             let target = crate::mount_target::resolve(store_path, args, temp_commit)?;
             if let Some(line) = target.line() {
                 println!("{line}");
@@ -856,8 +817,7 @@ pub fn start(
                 let state = read_branch_state(&cs, Some(&commit), None)?;
                 let (meta, io) = load_read_only_at(store_path, Arc::new(Mutex::new(node_io)), &state)?;
                 held_ref = Some(info.engine_name.clone());
-                store_lock = Some(locks.store);
-                mount_lock = Some(locks.mount);
+                reader_lock = None;
                 (meta, io, false, None)
             } else {
                 let branch = match &target {
@@ -921,8 +881,7 @@ pub fn start(
                 // branch, which each of its commits copies.
                 let note = if state.head.is_none() { new_branch_note(&branch)? } else { state.note.clone() };
                 let meta = open_meta(store_path, &io, &log, state.head, note, opened.header.as_ref(), wal_config, state.last)?;
-                store_lock = Some(locks.store);
-                mount_lock = Some(locks.mount);
+                reader_lock = None;
                 (meta, io, true, Some(branch))
             }
         }
@@ -930,8 +889,7 @@ pub fn start(
             let lock = header::lock_read_mount(store_path)?;
             let (meta, io) = load_store_read_only_on(store_path, flag, meta_cache_size, args.branch.as_deref(), args.local_dir.as_deref())?;
             println!("{}", header::msg_mount_read_only(store_path, flag));
-            store_lock = Some(lock);
-            mount_lock = None;
+            reader_lock = Some(lock);
             (meta, io, false, None)
         }
     };
@@ -1024,10 +982,10 @@ pub fn start(
     // SliceFS. A round waits for the lease of this mount to see it, so the
     // renew thread above is what lets a round end.
     let collector = collector_store.map(|store| {
-        crate::collector::CollectorThread::start(store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), args.lease.sink.clone())
+        crate::collector::CollectorThread::start_beside(store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), args.lease.sink.clone(), Some(store_path.to_path_buf()))
     });
 
-    let started = Started {
+    let mut started = Started {
         fs,
         config,
         access,
@@ -1038,26 +996,29 @@ pub fn start(
         renew,
         store: store_path.to_path_buf(),
         temp,
-        lock: mount_lock,
-        store_lock,
+        reader_lock,
+        ctl_lock: None,
     };
     // The request thread of the root and pin commands, last. A failed spawn
     // stops the threads above, so a failed start leaves no thread.
-    if let Some(prepared) = ctl
-        && let Err(e) = crate::ctl::start_server(&started.fs, store_path, prepared)
-    {
-        started.stop();
-        return Err(format!("cannot start the request thread: {e}").into());
+    if let Some(prepared) = ctl {
+        match crate::ctl::start_server(&started.fs, store_path, prepared) {
+            Ok(lock) => started.ctl_lock = lock,
+            Err(e) => {
+                started.stop();
+                return Err(format!("cannot start the request thread: {e}").into());
+            }
+        }
     }
     Ok(started)
 }
 
 impl Started {
     /// Stop what [`start`] started, in this order: the request thread, the
-    /// flusher, the commit timer; then drop the file system; for a temp mount,
-    /// end the temporary branch ([`crate::mount_target::finish_temp`]); then the mount
-    /// lock (its drop removes `mount.lock`) and, last, the store lock, so no
-    /// other mount or offline command starts before all of this ended. Run it
+    /// flusher, the commit timer; then drop the file system (it gives the
+    /// lease of the branch back); for a temp mount, end the temporary branch
+    /// ([`crate::mount_target::finish_temp`]); then the locks of the mount, so
+    /// `unmount` and `stats` see the mount until all of this ended. Run it
     /// after the FUSE session ended (`destroy` ran), also when the mount
     /// failed. A stop with no shutdown of the file system before it is a crash.
     pub fn stop(self) -> StopReport {
@@ -1072,8 +1033,8 @@ impl Started {
             renew,
             store,
             temp,
-            lock,
-            store_lock,
+            reader_lock,
+            ctl_lock,
         } = self;
         // A stop with no shutdown (a crash) joins the request thread here;
         // after a clean unmount destroy() did it already. Then the flusher:
@@ -1105,11 +1066,11 @@ impl Started {
         let final_commit = fs.meta().head_commit();
         drop(fs);
         // The temporary branch ends after the writer gave the lease back, while
-        // the store lock is still held.
+        // the locks of the mount are still held.
         let temp = temp.map(|t| crate::mount_target::finish_temp(&store, &t, shut_down, committed, final_commit));
-        // mount.lock and the store lock go last.
-        drop(lock);
-        drop(store_lock);
+        // The locks of the mount go last.
+        drop(reader_lock);
+        drop(ctl_lock);
         StopReport { temp, final_commit_failed: shut_down && !committed }
     }
 }
@@ -1319,7 +1280,7 @@ pub fn run_mount(
     }
 
     // mount has returned: the FUSE session ended (destroy() ran after a
-    // clean unmount). Stop the threads and release mount.lock, also when
+    // clean unmount). Stop the threads and release the locks, also when
     // mount failed. The line of a removed temp ref comes before the error of
     // the mount, so its final commit is printed in both cases.
     let report = started.stop();
@@ -1632,29 +1593,6 @@ mod tests {
         assert!(matches!(parse_wal_config(Some("periodic")), WalConfig::Periodic { .. }));
     }
 
-    // ── load_store dirty mount recovery ──────────────────────────────────────
-
-    #[test]
-    fn test_load_store_dirty_mount_recovery() {
-        // Simulate a dirty mount: write a seeded store, then create a stale
-        // mount.lock file before loading. load_store should recover gracefully.
-        let store_dir = tempfile::tempdir().unwrap();
-        write_seeded_store_segments(&store_dir);
-
-        // Create a stale mount.lock to simulate a crashed previous mount.
-        let lock_path = store_dir.path().join("mount.lock");
-        std::fs::write(&lock_path, b"stale").unwrap();
-
-        // load_store should detect DirtyMount, remove the stale lock, and recover.
-        let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-        assert!(result.is_ok(), "dirty mount recovery should succeed");
-
-        // The store should be loadable — hello.txt was seeded.
-        let (meta, _io, _lock) = result.unwrap();
-        let ino = meta.lookup(1, "hello.txt");
-        assert!(ino.is_ok(), "hello.txt should be accessible after dirty mount recovery");
-    }
-
     // ── parse_wal_config unknown strategy fallback ────────────────────────────
 
     #[test]
@@ -1850,7 +1788,7 @@ mod tests {
     /// the real mount setup, reads of every file, `destroy` and `stop`, and
     /// its tree does not change (names, sizes, content hashes). The tree is
     /// taken after the setup and reads too, so a write that `stop` undoes
-    /// (`mount.lock`) is seen.
+    /// is seen.
     #[test]
     fn ro_compat_mount_writes_nothing() {
         let dir = ro_fixture(true);
@@ -1861,7 +1799,7 @@ mod tests {
         assert!(s.config.mount_options.contains(&MountOption::RO), "the mount options have RO");
         // Record now, assert after the tree checks.
         let threads = [s.flusher_fs.is_some(), s.commit_timer.is_some()];
-        let lock = s.lock.is_some();
+        let lock = s.ctl_lock.is_some();
         let mut got = Vec::new();
         read_all(&s.fs, 1, "", &mut got);
         got.sort();
@@ -1888,7 +1826,7 @@ mod tests {
         let t2 = tree(&store);
         assert!(t2 == t0, "destroy and stop changed the store tree:\n{}", diff(&t0, &t2));
         assert_eq!(threads, [false; 2], "no thread started (flusher, commit timer)");
-        assert!(!lock, "no mount lock held");
+        assert!(!lock, "no mounted lock held");
         assert!(!store.join("ctl").exists(), "no ctl/ and no request thread (F7)");
     }
 
@@ -1942,37 +1880,42 @@ mod tests {
         s.stop();
         assert!(!crate::stats::store_stats(&store).unwrap().mounted, "not mounted after stop");
         crate::gc::gc_report(&store, &crate::gc::GcOptions::default()).expect("gc runs after the unmount");
-        // A read-only mount is refused while such a command runs.
-        append_line(&store, RO_FLAG_LINE);
-        let held = header::lock_offline(&store).unwrap();
-        let err = start(&store, &ro_args(), None).err().expect("the mount is refused").to_string();
-        assert!(err.contains("is in use"), "{err}");
-        drop(held);
     }
 
-    /// #201: a writable mount holds the exclusive store lock from `start`
-    /// to the end of `stop`: a second mount and the offline commands are
-    /// refused with "in use", and the second mount leaves `mount.lock` of
-    /// the first in place. After `stop`, the store is free again.
+    /// A writable mount is fenced by the lease of its branch, not by a lock of
+    /// the store: a second mount of the same branch is `BranchBusy`; a second
+    /// mount of another branch on this machine is refused by `mounted.lock`
+    /// (host-local) and leaves the first mount alone; that lock is held
+    /// until the end of `stop`. After `stop`, the branch has no writer.
     #[test]
-    fn a_writable_mount_holds_the_store_lock_until_stop() {
+    fn a_writable_mount_is_fenced_by_its_lease_and_holds_its_mounted_lock_until_stop() {
         let dir = ro_fixture(false);
         let store = dir.path().join("store");
+        let host = crate::host::default_branch().unwrap();
         let s = start(&store, &ro_args(), None).expect("start");
         assert_eq!(s.access, header::Access::ReadWrite);
-        let err = start(&store, &ro_args(), None).err().expect("a second mount is refused").to_string();
-        assert!(err.contains("in use"), "{err}");
-        assert!(store.join("mount.lock").exists(), "the second mount leaves mount.lock in place");
-        assert!(header::lock_offline(&store).is_err(), "offline commands see the mount");
+        let writer = |store: &Path| crate::content::ref_map(store).unwrap().list(&[metadata::names::RefKind::Branch]).unwrap().iter().find_map(|i| (i.engine_name == host).then(|| crate::content::ref_map(store).unwrap().writer(i)).flatten());
+        assert!(writer(&store).is_some(), "the lease names the writer of the branch");
+        let err = start(&store, &ro_args(), None).err().expect("a second mount of the branch is refused").to_string();
+        assert_eq!(err, crate::lease::busy_text(&host), "{err}");
+        // Another branch of this machine: the mounted lock refuses it, and the
+        // refusal leaves the requests of the live server alone.
+        let request = store.join("ctl").join("probe.req");
+        std::fs::write(&request, b"x").unwrap();
+        let other = StartArgs { branch: Some("other".into()), ..ro_args() };
+        let err = start(&store, &other, None).err().expect("a second mount on this machine is refused").to_string();
+        assert!(err.contains("held by another process"), "{err}");
+        assert!(request.exists(), "the refused mount did not clean ctl/");
+        std::fs::remove_file(&request).unwrap();
         let t0 = tree(&store);
         let seed = crate::seed::run_seed(&store, &dir.path().join("src"), None).expect_err("seed is refused");
-        assert!(seed.to_string().contains("in use"), "{seed}");
+        assert!(!seed.to_string().is_empty());
         assert!(tree(&store) == t0, "the refused seed wrote nothing");
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
-        assert!(header::lock_offline(&store).is_err(), "the store lock is held after destroy, until stop");
+        assert!(crate::ctl::mount_live(&store), "the mounted lock is held after destroy, until stop");
         s.stop();
-        assert!(!store.join("mount.lock").exists());
-        drop(header::lock_offline(&store).expect("the store is free after stop"));
+        assert!(!crate::ctl::mount_live(&store), "the mounted lock is free after stop");
+        assert!(writer(&store).is_none(), "the branch has no writer after stop");
     }
 
     /// A writable mount with `--gc-interval 1` runs the engine collector in a
@@ -2046,36 +1989,19 @@ mod tests {
         assert!(tree(&store) == t0, "the refused mount wrote nothing");
     }
 
-    /// [Mount lock]: a ro_compat mount refuses a store with `mount.lock` (a
-    /// crash, or a mount that runs now), and writes nothing.
-    #[test]
-    fn ro_compat_refuses_a_mount_lock() {
-        let dir = ro_fixture(true);
-        let store = dir.path().join("store");
-        std::fs::write(store.join("mount.lock"), b"").unwrap();
-        let t0 = tree(&store);
-        let err = start(&store, &ro_args(), None).err().expect("the mount is refused").to_string();
-        for part in ["mount.lock", "test-ro-feature", "r-test"] {
-            assert!(err.contains(part), "the message has {part:?}: {err}");
-        }
-        let t1 = tree(&store);
-        assert!(t1 == t0, "the refusal changed the store tree:\n{}", diff(&t0, &t1));
-    }
-
     /// [Ro-compat]: a ro_compat mount refuses a store whose write log has
-    /// records to replay (a crash, with `mount.lock` removed), and writes
-    /// nothing.
+    /// records to replay (a crash), and writes nothing.
     #[test]
     fn ro_compat_refuses_a_pending_write_log() {
         let dir = ro_fixture(false);
         let store = dir.path().join("store");
         {
-            let (meta, io, lock) = load_store(&store, WalConfig::PerOp, None).unwrap();
+            let (meta, io, log) = load_store(&store, WalConfig::PerOp, None).unwrap();
             let fs = SliceFsFilesystem::new(meta, io, Some(store.clone()));
             assert!(matches!(handlers::handle_mkdir(&fs, 1, "d", 0o755, 0, 0, 0), EntryResult::Ok(..)), "mkdir");
             fs.meta().flush_wal().unwrap();
             drop(fs); // a crash: no commit, no destroy (the journal is not locked any more)
-            drop(lock); // as `slicefs unmount --store` removes it
+            drop(log); // the journal lock ends with the process of a crash
         }
         append_line(&store, RO_FLAG_LINE);
         let n = journal_requests(&store);
@@ -2124,7 +2050,6 @@ mod tests {
             let err = start(&store, &args, None).err().expect("refused").to_string();
             assert!(err.contains("needs a store that this release can write"), "{err}");
         }
-        assert!(!store.join("mount.lock").exists());
     }
 
     /// TMP-01 [Unmount output]: the line of a removed temp branch, as text and

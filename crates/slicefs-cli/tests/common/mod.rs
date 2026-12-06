@@ -28,6 +28,15 @@ pub fn branch() -> String {
     slicefs_cli::host::default_branch().unwrap()
 }
 
+/// The writer that holds the lease of the branch `name` of `store` now (`None`:
+/// the branch is free, or it is not in the store). A mount, a seed or a command
+/// that writes the branch holds the lease; a clean end gives it back.
+pub fn writer_of(store: &Path, name: &str) -> Option<storage_engine::WriterId> {
+    let refs = slicefs_cli::content::ref_map(store).ok()?;
+    let infos = refs.list(&[metadata::names::RefKind::Branch, metadata::names::RefKind::Temp]).ok()?;
+    infos.iter().find(|i| i.engine_name == name).and_then(|i| refs.writer(i))
+}
+
 /// The id of the store that these helpers give the engine: the proof of a
 /// lease is salted with it, so a test that crashes a writer and opens again on
 /// the same journal folder takes the branch at once (no wait for `expire`).

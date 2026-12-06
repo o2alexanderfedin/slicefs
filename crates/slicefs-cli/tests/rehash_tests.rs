@@ -362,14 +362,18 @@ fn assert_refused_and_unchanged(store: &Path, parts: &[&str], f: impl FnOnce() -
     assert!(!copy_path(store).exists(), "a refusal makes no new store");
 }
 
-/// D-02: a mount or a command holds the store lock exclusive.
+/// D-02: a mount writes the source: a branch of it has a writer (its lease).
+/// After the writer ends, the copy runs.
 #[test]
-fn refuse_while_the_store_lock_is_held_exclusive() {
+fn refuse_while_a_branch_has_a_writer() {
     let dir = seeded_small();
     let store = dir.path().join("store");
-    let lock = header::lock_offline(&store).unwrap();
-    assert_refused_and_unchanged(&store, &["in use", "a mount writes it: commit and unmount first"], || refused(&store, "sha256", false));
-    drop(lock);
+    let writer = common::branch_io(&store);
+    assert!(common::writer_of(&store, &common::branch()).is_some(), "the writer holds the lease");
+    assert_refused_and_unchanged(&store, &["a mount writes it: commit and unmount first", "has a writer"], || refused(&store, "sha256", false));
+    drop(writer);
+    let dst = copy(&store, "sha256");
+    assert!(is_done(&dst), "the copy runs after the writer ended");
 }
 
 /// A read-only mount holds the store lock shared: a copy only reads the
@@ -384,15 +388,6 @@ fn a_read_only_mount_does_not_stop_a_copy() {
     assert_eq!(tree(&store), files);
     assert!(is_done(&dst));
     drop(lock);
-}
-
-/// R-01: a `mount.lock` file with a free store lock (a crashed mount).
-#[test]
-fn refuse_with_a_mount_lock_file() {
-    let dir = seeded_small();
-    let store = dir.path().join("store");
-    std::fs::write(store.join("mount.lock"), b"").unwrap();
-    assert_refused_and_unchanged(&store, &["mount.lock", "mount and unmount the store once"], || refused(&store, "sha256", false));
 }
 
 /// Write-log records after the last root, and the store open with no
@@ -581,13 +576,9 @@ fn dry_run_counts_equal_the_real_run() {
 fn dry_run_refuses_like_a_real_run() {
     let dir = seeded_small();
     let store = dir.path().join("store");
-    let lock = header::lock_offline(&store).unwrap();
+    let writer = common::branch_io(&store);
     assert_eq!(refused(&store, "sha256", true), refused(&store, "sha256", false));
-    drop(lock);
-
-    std::fs::write(store.join("mount.lock"), b"").unwrap();
-    assert_eq!(refused(&store, "sha256", true), refused(&store, "sha256", false));
-    std::fs::remove_file(store.join("mount.lock")).unwrap();
+    drop(writer);
 
     let dir = store_with_log_records();
     let store = dir.path().join("store");
@@ -943,6 +934,27 @@ fn crash_after_the_switch_then_rerun_keeps_one_head() {
     rehash(&store, "sha256", false);
     assert_finished(&dst, &before);
     assert!(scan_store(&dst).head.is_some(), "the head is there after the rerun");
+}
+
+/// Two runs of rehash into one `<dst>`: the second finds the branch lease of
+/// the first and stops with `BranchBusy`, before it touches the temp files of
+/// the first run. After the first run ends, the second one goes on.
+#[test]
+fn a_second_run_into_the_same_copy_is_refused_and_leaves_the_first_alone() {
+    let dir = seeded_store();
+    let store = dir.path().join("store");
+    let dst = copy_path(&store);
+    stopped_run(&store, Some(Step::Created));
+    let (cs, log) = content::open_copy_target(&dst, &common::branch(), None).unwrap();
+    let tmp = dst.join(REHASH_TMP_DIR);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("running"), b"x").unwrap();
+    let e = err_text(run_rehash(&store, Some(&dst), Some("sha256"), None, false));
+    assert!(e.contains("held by a live writer"), "{e}");
+    assert!(tmp.join("running").exists(), "the second run did not remove the temp files of the first");
+    drop((cs, log));
+    rehash(&store, "sha256", false);
+    assert!(is_done(&dst), "the run goes on after the first one ended");
 }
 
 /// An unfinished copy is finished only with the same options: another hash

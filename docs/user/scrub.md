@@ -77,11 +77,15 @@ slicefs --json scrub <store>
 | `--json` | Output structured JSON instead of human-readable text |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-You can run scrub on a mounted store. Then it prints this warning:
+Scrub takes no lock of the store, so you can run it on a mounted store. For each
+branch that has a writer (a lease), it prints this warning on stderr:
 
 ```text
-Warning: Store is mounted; scrubbing closed segments only. Active writes not covered.
+Warning: branch <name> has a live writer; its newest changes may not be committed yet
 ```
+
+With `--json`, the warning is one JSON line on stderr, for example
+`{"warning":"branch <name> has a live writer; its newest changes may not be committed yet"}`.
 
 Writes that are not committed yet are not checked. For a full check,
 unmount the store first.

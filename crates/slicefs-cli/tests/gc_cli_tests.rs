@@ -331,7 +331,7 @@ fn gc_runs_beside_a_writable_mount() {
         s.fs.meta().commit().unwrap();
         assert!(matches!(slicefs_cli::handlers::handle_unlink(&s.fs, 1, "gone.bin"), slicefs_cli::handlers::EmptyResult::Ok));
         s.fs.meta().commit().unwrap();
-        assert!(slicefs_cli::header::lock_offline(&store).is_err(), "the mount holds the store lock");
+        assert!(common::writer_of(&store, &common::branch()).is_some(), "the mount holds the lease of its branch");
 
         let report = slicefs_cli::gc::gc_report(&store, &GcOptions { lease: quick(), ..GcOptions::default() }).unwrap_or_else(|e| panic!("gc beside the mount: {e}"));
         assert!(report.lines().any(|l| l.starts_with("gc: freed ")), "{report}");
@@ -347,10 +347,11 @@ fn gc_runs_beside_a_writable_mount() {
 
 /// A reader that holds the shared store lock (a read-only mount of a store
 /// that this release can only read, or `rehash` on its source) holds nothing
-/// that the collector respects, so gc refuses. A holder of the exclusive lock
-/// (a writable mount) does not stop it.
+/// that the collector respects, so gc refuses. A writer holds the lease of its
+/// branch, not a store lock, and does not stop gc (see
+/// `gc_runs_beside_a_writable_mount`).
 #[test]
-fn gc_refuses_beside_a_shared_reader_and_not_beside_an_exclusive_holder() {
+fn gc_refuses_beside_a_shared_reader() {
     let store_dir = TempDir::new().unwrap();
     make_seeded_store(&store_dir);
     let store = store_dir.path();
@@ -358,8 +359,5 @@ fn gc_refuses_beside_a_shared_reader_and_not_beside_an_exclusive_holder() {
     let err = run_gc(store, &GcOptions::default()).unwrap_err().to_string();
     assert!(err.contains("is in use") && err.contains("read-only mount or a rehash"), "{err}");
     drop(reader);
-    let writer = slicefs_cli::header::lock_write_mount(store).unwrap();
-    run_gc(store, &GcOptions::default()).unwrap_or_else(|e| panic!("gc beside an exclusive holder: {e}"));
-    drop(writer);
     run_gc(store, &GcOptions::default()).unwrap();
 }

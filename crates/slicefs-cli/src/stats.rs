@@ -171,6 +171,13 @@ fn header_fields(opened: &crate::header::Opened) -> (Option<u32>, FlagSets, &'st
     (Some(h.format), flags, access)
 }
 
+/// True when a branch of the store has a writer: its lease is held.
+fn has_writer(store_path: &Path) -> Result<bool, Box<dyn std::error::Error>> {
+    let refs = crate::content::ref_map(store_path)?;
+    let branches = refs.list(&[metadata::names::RefKind::Branch, metadata::names::RefKind::Temp]).map_err(|e| format!("failed to list the refs: {e}"))?;
+    Ok(branches.iter().any(|info| refs.is_leased(info)))
+}
+
 fn ratio(num: u64, den: u64) -> f64 {
     if den == 0 { 0.0 } else { num as f64 / den as f64 }
 }
@@ -181,11 +188,12 @@ fn ratio(num: u64, den: u64) -> f64 {
 ///
 /// Returns an error if the branch cannot be read.
 pub fn run_stats(store_path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    // Check if store is currently mounted — stats work on mounted stores too.
-    if store_path.join("mount.lock").exists() && !json {
+    let stats = store_stats(store_path)?;
+    // Stats work on mounted stores too: a branch with a writer (its lease) or a
+    // read-only mount shows as mounted.
+    if stats.mounted && !json {
         eprintln!("Note: store appears to be mounted; stats reflect the last commit of the branch only.");
     }
-    let stats = store_stats(store_path)?;
     if json {
         let output = serde_json::to_string_pretty(&stats)
             .map_err(|e| format!("JSON serialization error: {}", e))?;
@@ -202,9 +210,6 @@ pub fn run_stats(store_path: &Path, json: bool) -> Result<(), Box<dyn std::error
 ///
 /// Returns an error if the branch cannot be read.
 pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::Error>> {
-    // A read-only mount makes no mount.lock; it holds the store lock.
-    let mounted = store_path.join("mount.lock").exists() || crate::header::store_lock_held(store_path);
-
     // Reject legacy format.
     if store_path.join("dictionary.bin").exists() {
         return Err(format!(
@@ -215,6 +220,9 @@ pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::
     crate::content::require_store(store_path)?;
 
     let opened = crate::header::check(store_path, crate::header::Want::Read)?;
+    // Mounted: a branch has a writer (its lease), or a read-only mount holds
+    // the store lock. The lease is the fact that the engine uses to fence writers.
+    let mounted = crate::header::store_lock_held(store_path) || crate::ctl::mount_live(store_path) || (opened.header.is_some() && has_writer(store_path)?);
     let (format, flags, access) = header_fields(&opened);
     let chunk_profile = crate::content::profile_of(opened.header.as_ref());
 
@@ -504,21 +512,22 @@ mod tests {
 
     #[test]
     fn test_stats_mounted_store_succeeds() {
-        // Create a valid store with a mount.lock to simulate a mounted store.
+        // A read-only mount holds the shared store lock: the store is mounted.
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
-        std::fs::write(dir.path().join("mount.lock"), b"locked").unwrap();
+        let _mount = crate::header::lock_read_mount(dir.path()).unwrap();
 
-        // stats should still work on a mounted store (read-only scan of segments).
+        // stats should still work on a mounted store.
         let result = run_stats(dir.path(), false);
         assert!(result.is_ok(), "stats on mounted store should succeed: {:?}", result);
+        assert!(store_stats(dir.path()).unwrap().mounted, "the store shows as mounted");
     }
 
     #[test]
     fn test_stats_mounted_store_json_succeeds() {
         let dir = tempfile::tempdir().unwrap();
         write_segment_store(&dir);
-        std::fs::write(dir.path().join("mount.lock"), b"locked").unwrap();
+        let _mount = crate::header::lock_read_mount(dir.path()).unwrap();
 
         let result = run_stats(dir.path(), true);
         assert!(result.is_ok(), "stats --json on mounted store should succeed: {:?}", result);

@@ -186,7 +186,7 @@ fn stop_without_shutdown_leaves_the_write_log() {
     let state = common::scan_store(&store);
     assert!(!state.log.is_empty(), "the stop with no shutdown must leave the write log");
     assert_eq!(state.head.unwrap().commit, before, "no commit ran");
-    assert!(!store.join("mount.lock").exists(), "the drop of stop removes mount.lock (a kill -9 would not)");
+    assert!(common::writer_of(&store, &host()).is_none(), "stop gives the lease back (a kill -9 would not)");
 
     let started = start(&store, &StartArgs::default(), None).unwrap();
     assert!(sees(&started.fs, "crash.txt"), "the replay brings the file back");
@@ -213,7 +213,7 @@ fn mounts_the_named_branch() {
     assert_ne!(dev_after, dev_before, "the commit of the unmount moved dev");
     assert_eq!(file_in(&store, &dev_after, "on-dev.txt").as_deref(), Some(&b"written on dev"[..]));
     assert_eq!(info_of(&store, &host()).commit_key(), host_before, "the branch of this host did not move");
-    assert!(!store.join("mount.lock").exists(), "stop removed mount.lock");
+    assert!(common::writer_of(&store, &host()).is_none(), "stop gave the lease back");
 }
 
 /// T-41-36: a tag mounts read-only. The files read back, and every change
@@ -248,7 +248,7 @@ fn a_tag_mount_reads_and_refuses_writes() {
     assert_eq!(info_of(&store, "v1").commit_key(), v1.commit_key(), "the tag did not move");
     assert_eq!(info_of(&store, &host()).commit_key(), host_after, "the host branch did not move");
     assert!(common::scan_store(&store).log.is_empty(), "no write log");
-    assert!(!store.join("mount.lock").exists(), "stop removed mount.lock");
+    assert!(common::writer_of(&store, &host()).is_none(), "stop gave the lease back");
 }
 
 /// A pin mounts read-only and shows the commit that it holds, not the head of
@@ -347,7 +347,7 @@ fn a_tag_mount_leaves_the_host_branch_alone() {
     unmount(started);
 }
 
-/// Every refusal of `--root` writes nothing: no mount.lock is left, and no
+/// Every refusal of `--root` writes nothing: no lease is left, and no
 /// ref is made or moved. A temporary branch names the command that keeps it.
 #[test]
 fn root_selector_errors_write_nothing() {
@@ -368,19 +368,20 @@ fn root_selector_errors_write_nothing() {
     let err = start_error(&store, &StartArgs { root: Some("dev".into()), branch: Some("other".into()), ..StartArgs::default() });
     assert!(err.contains("--root names the branch dev and --branch names other"), "{err}");
 
-    assert!(!store.join("mount.lock").exists(), "a refused start leaves no lock file");
+    assert!(common::writer_of(&store, &host()).is_none(), "a refused start leaves no lease");
     let after: Vec<(String, String)> = content::ref_map(&store).unwrap().list_all().unwrap().iter().map(|i| (i.engine_name.clone(), i.commit_key().to_hex())).collect();
     assert_eq!(after, listing, "no ref was made or moved");
 }
 
-/// A tag mount takes the store lock like every mount: a second mount is refused.
+/// A tag mount takes the server lock like every mount of a store that can be
+/// written: a second mount on this machine is refused, and it writes nothing.
 #[test]
 fn a_second_mount_beside_a_tag_mount_is_refused() {
     let (_dir, store) = seeded();
     clone_ref(&store, &host(), "v1", Some("tag"));
     let started = start_on(&store, "v1");
     let err = start_error(&store, &StartArgs::default());
-    assert!(err.contains("is in use"), "{err}");
+    assert!(err.contains("held by another process"), "{err}");
     unmount(started);
 }
 
@@ -392,6 +393,73 @@ fn a_tag_mount_refuses_another_hash() {
     clone_ref(&store, &host(), "v1", Some("tag"));
     let err = start_error(&store, &StartArgs { root: Some("v1".into()), hash: Some("sha256".into()), ..StartArgs::default() });
     assert!(err.contains("hash"), "{err}");
-    assert!(!store.join("mount.lock").exists());
+    assert!(common::writer_of(&store, &host()).is_none());
     unmount(start_on(&store, "v1"));
+}
+
+// ── The lease is the only writer fence (plan 41-23) ──────────────────────────
+
+/// Short times of the lease for a mount that a command runs beside.
+fn quick_lease() -> LeaseSetup {
+    LeaseSetup { times: Some(LeaseTimes { renew: Duration::from_millis(200), poll: Duration::from_millis(50), expire: Duration::from_secs(3) }), ..LeaseSetup::default() }
+}
+
+/// The writer of the branch of this host in the JSON of `root list`, and in
+/// its table.
+fn listed_writer(store: &Path) -> (Option<String>, String) {
+    let json = slicefs(&["--json".as_ref(), "root".as_ref(), "list".as_ref(), store.as_os_str()]);
+    assert!(json.status.success(), "{}", String::from_utf8_lossy(&json.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let row = v["refs"].as_array().unwrap().iter().find(|r| r["engine_name"] == host().as_str()).expect("the host branch is listed");
+    let writer = row["writer"].as_str().map(str::to_owned);
+    let table = root("list", store, &[]);
+    assert!(table.status.success());
+    (writer, String::from_utf8_lossy(&table.stdout).into_owned())
+}
+
+/// `root list` reads the writer of each branch from its lease: a mounted
+/// branch shows its writer id, and after a clean unmount it shows `-`.
+#[test]
+fn root_list_shows_the_writer() {
+    let (_dir, store) = seeded();
+    let (free, table) = listed_writer(&store);
+    assert_eq!(free, None, "a branch with no mount has no writer");
+    let header = table.lines().next().unwrap();
+    assert!(header.contains("WRITER") && header.find("WRITER") < header.find("FLAGS"), "{header}");
+
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    let held = common::writer_of(&store, &host()).expect("the mount holds the lease");
+    let (writer, table) = listed_writer(&store);
+    assert_eq!(writer, Some(held.to_string()), "the JSON has the whole id of the writer");
+    assert!(table.contains(&held.to_string()[..12]), "the table has the start of the id: {table}");
+    unmount(started);
+
+    let (writer, table) = listed_writer(&store);
+    assert_eq!(writer, None, "after a clean unmount the branch has no writer");
+    assert!(!table.contains(&held.to_string()[..12]), "{table}");
+}
+
+/// `gc`, `scrub` and `stats` take no store lock: each runs while a mount
+/// writes. `scrub` says which branch has a live writer, and `stats` shows the
+/// store as mounted, both from the lease.
+#[test]
+fn gc_scrub_and_stats_run_beside_a_mount() {
+    let (_dir, store) = seeded();
+    let started = start(&store, &StartArgs { lease: quick_lease(), ..StartArgs::default() }, None).unwrap();
+    write_file(&started.fs, "live.txt", b"written beside the commands");
+
+    let scrub = slicefs(&["scrub".as_ref(), store.as_os_str()]);
+    assert!(scrub.status.success(), "scrub beside a mount: {}", String::from_utf8_lossy(&scrub.stderr));
+    let note = format!("branch {} has a live writer; its newest changes may not be committed yet", host());
+    assert!(String::from_utf8_lossy(&scrub.stderr).contains(&note), "{}", String::from_utf8_lossy(&scrub.stderr));
+    let stats = slicefs_cli::stats::store_stats(&store).unwrap();
+    assert!(stats.mounted, "stats shows the mount from the lease");
+    slicefs_cli::gc::gc_report(&store, &slicefs_cli::gc::GcOptions { lease: quick_lease(), ..Default::default() }).unwrap_or_else(|e| panic!("gc beside a mount: {e}"));
+    assert!(sees(&started.fs, "live.txt"), "the mount goes on");
+    unmount(started);
+
+    let scrub = slicefs(&["scrub".as_ref(), store.as_os_str()]);
+    assert!(scrub.status.success());
+    assert!(!String::from_utf8_lossy(&scrub.stderr).contains("live writer"), "no writer after the unmount");
+    assert!(!slicefs_cli::stats::store_stats(&store).unwrap().mounted);
 }

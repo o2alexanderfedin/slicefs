@@ -82,12 +82,11 @@ pub fn run_seed_full(
     salt: Option<content::SaltOpt>,
     lines: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // The exclusive store lock first, held to the end: seed writes a new
-    // root (and with --hash, the header), so it must not run beside a
-    // mount or an offline command (#201). The directory is made first so a
-    // new store can be locked too.
+    // Seed takes no store lock: it writes the branch of this host, and it
+    // takes the lease of that branch below, so a mount of the branch (or
+    // another seed) makes it fail with `BranchBusy`. The directory is made
+    // first so a new store can be made in it.
     std::fs::create_dir_all(store_path)?;
-    let _store_lock = crate::header::lock_offline(store_path)?;
     // Then the source, before any store write: a bad source path must not
     // make the header (it fixes the chunk profile) or the packs of a store
     // with no data.

@@ -349,7 +349,9 @@ fn front_options(hasher: &'static dyn ObjectHasher, header: Option<&Header>, rea
 /// on the branch `branch` (its journal is in `local`, else `local` of the
 /// store). The header is the one of [`header::check_copy_target`], which does
 /// not refuse a copy that is not done. New objects use the write hash and the
-/// chunk profile of that header. The temp files of a crashed copy are removed.
+/// chunk profile of that header. The branch is opened first (its lease and its
+/// journal lock are the fence of a second run of rehash into the same store, which
+/// gets `BranchBusy`); then the temp files of a crashed copy are removed.
 pub fn open_copy_target(
     store: &Path,
     branch: &str,
@@ -357,7 +359,6 @@ pub fn open_copy_target(
 ) -> std::io::Result<(Content, Arc<storage_engine::BranchLog>)> {
     let header = header::check_copy_target(store)?;
     let hasher = hasher_of(store, Some(&header))?;
-    remove_rehash_tmp(store)?;
     let opts = front_options(hasher, Some(&header), false);
     let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
     let local = local.map_or_else(|| default_local_dir(store), Path::to_path_buf);
@@ -365,6 +366,9 @@ pub fn open_copy_target(
     let take = storage_engine::OpenOptions { store_id: header.node(), ..storage_engine::OpenOptions::default() };
     let ids = crate::lease::host_ids(store, &local)?;
     let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::with_ids(&local, ids), &take).map_err(|e| branch_error(branch, e))?;
+    // The lease is held: no other run of rehash writes this store, so the temp
+    // files of the copy are stale.
+    remove_rehash_tmp(store)?;
     let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), Arc::new(log)))
 }

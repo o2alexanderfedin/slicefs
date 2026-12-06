@@ -162,14 +162,17 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
 
 ### Mounts and refs
 
-- One mount per store at a time
+- One mount per store at a time on one machine
   ([#92](https://github.com/o2alexanderfedin/slicefs/issues/92)). A second
-  mount of the same store is refused while a mount runs. The lock is a
-  `flock` on the store folder. The one exception: a store that this release
-  can only read (it has a `ro_compat` flag that this release does not know)
-  mounts read-only with a shared lock, so two such mounts can run at the
-  same time. A file system with no `flock` gives no lock.
-  On such a file system, a mount takes no store lock and no server lock
+  mount of the same store on the same machine is refused while a mount runs.
+  The lock is a `flock` on the file `ctl/mounted.lock`. On all machines, the
+  lease of the branch is the only fence of a writer: a second writer of the
+  same branch is refused with the busy text of the lease. The one exception:
+  a store that this release can only read (it has a `ro_compat` flag that this
+  release does not know) mounts read-only with a shared `flock` on the store
+  folder, so two such mounts can run at the same time. A file system with no
+  `flock` gives no lock.
+  On such a file system, a mount takes no `mounted.lock` and no server lock
   (`ctl/server.lock`). So a root or pin command does not see the mount, and
   it runs on the store next to the mount. Do not run root or pin commands on
   such a store while it is mounted.

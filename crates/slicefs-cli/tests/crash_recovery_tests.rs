@@ -245,8 +245,9 @@ fn test_sc4_multiple_fsync_cycles_all_survive() {
 
 // ── SC5: WAL replay on dirty mount ───────────────────────────────────────────
 
-/// (SC5) Create store with PerOpWal, write files, commit, leave mount.lock in place
-/// (simulate dirty unmount), call load_store — verifies state matches pre-crash state.
+/// (SC5) Create store with PerOpWal, write files, commit, call load_store —
+/// verifies state matches pre-crash state. A dirty mount needs no marker: the
+/// write log says what a replay has to do.
 #[test]
 fn test_sc5_wal_replay_on_dirty_mount() {
     use slicefs_cli::mount::load_store;
@@ -270,11 +271,7 @@ fn test_sc5_wal_replay_on_dirty_mount() {
         drop(fs);
     }
 
-    // Simulate dirty mount by creating mount.lock
-    std::fs::write(store_dir.path().join("mount.lock"), b"stale pid").unwrap();
-
-    // load_store should detect dirty mount, remove stale lock, and reload from segments
-    let (meta, _io, _lock) = load_store(store_dir.path(), WalConfig::PerOp, None)
+    let (meta, _io, _log) = load_store(store_dir.path(), WalConfig::PerOp, None)
         .expect("load_store should succeed on dirty mount (WAL replay)");
 
     // Both files must be accessible — WAL replay preserved state

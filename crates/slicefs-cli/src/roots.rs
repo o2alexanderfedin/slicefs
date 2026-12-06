@@ -6,7 +6,8 @@
 //! swap of the engine, so these commands need no store lock and no mount:
 //! they run beside a mount and a second machine sees the change at once.
 //! `root list` reads the engine names, and shows a branch that a writer holds
-//! (a mount) as `mounted`.
+//! (a mount) as `mounted`, with the writer from the lease of the branch (`-`
+//! when the branch is free): `RefMap::writer` reads `Store::branch_writer`.
 //!
 //! The properties of a ref are written once, when the ref is made, into the
 //! note of its commit. `root set`, `root unset` and a change of `default` are
@@ -33,6 +34,10 @@ use crate::header::{self, Want};
 
 /// The version of the JSON that `root list` and `pin list` print.
 const JSON_SCHEMA: u32 = 2;
+
+/// The length of the writer id in the table of `root list` (the JSON has the
+/// whole id).
+const WRITER_SHORT: usize = 12;
 
 /// What `root set`, `root unset` and a change of `default` say: the properties
 /// of a ref are written once, in the note of its commit, when the ref is made.
@@ -103,6 +108,8 @@ struct RefRow<'a> {
     created_at: u64,
     expires_at: Option<u64>,
     mounted: bool,
+    /// The writer that holds the lease of the branch (none: free).
+    writer: Option<String>,
     damaged: Option<&'a str>,
     props: &'a BTreeMap<String, String>,
 }
@@ -119,13 +126,14 @@ struct RefList<'a> {
 pub(crate) fn print_refs(refs: &RefMap, infos: &[RefInfo], keep: impl Fn(&RefInfo) -> bool, json: bool) -> Result<(), Box<dyn Error>> {
     let lens = short_prefix_lens(infos);
     let shown: Vec<(&RefInfo, usize)> = infos.iter().zip(lens).filter(|(e, _)| keep(e)).collect();
+    let writers: Vec<Option<storage_engine::WriterId>> = shown.iter().map(|(e, _)| refs.writer(e)).collect();
     let mounted: Vec<bool> = shown.iter().map(|(e, _)| refs.is_leased(e)).collect();
 
     if json {
         let rows = shown
             .iter()
-            .zip(&mounted)
-            .map(|((e, len), &mounted)| RefRow {
+            .zip(mounted.iter().zip(&writers))
+            .map(|((e, len), (&mounted, writer))| RefRow {
                 id: e.id.to_string(),
                 id_short: e.id.hex()[..*len].to_owned(),
                 kind: e.kind.name(),
@@ -136,6 +144,7 @@ pub(crate) fn print_refs(refs: &RefMap, infos: &[RefInfo], keep: impl Fn(&RefInf
                 created_at: e.props.created_at,
                 expires_at: e.props.expires,
                 mounted,
+                writer: writer.map(|w| w.to_string()),
                 damaged: e.damaged.as_deref(),
                 props: &e.props.user,
             })
@@ -144,8 +153,8 @@ pub(crate) fn print_refs(refs: &RefMap, infos: &[RefInfo], keep: impl Fn(&RefInf
         return Ok(());
     }
 
-    let mut rows: Vec<[String; 9]> = vec![["ID", "KIND", "NAME", "TARGET", "PARENT", "CREATED", "EXPIRES", "FLAGS", "PROPS"].map(str::to_owned)];
-    for ((e, len), &mounted) in shown.iter().zip(&mounted) {
+    let mut rows: Vec<[String; 10]> = vec![["ID", "KIND", "NAME", "TARGET", "PARENT", "CREATED", "EXPIRES", "WRITER", "FLAGS", "PROPS"].map(str::to_owned)];
+    for (((e, len), &mounted), writer) in shown.iter().zip(&mounted).zip(&writers) {
         let mut flags = Vec::new();
         if mounted {
             flags.push("mounted");
@@ -163,11 +172,12 @@ pub(crate) fn print_refs(refs: &RefMap, infos: &[RefInfo], keep: impl Fn(&RefInf
             e.props.parent.map_or_else(|| "-".to_owned(), |p| p.hex()[..12].to_owned()),
             utc(e.props.created_at),
             e.props.expires.map_or_else(|| "-".to_owned(), utc),
+            writer.map_or_else(|| "-".to_owned(), |w| w.to_string()[..WRITER_SHORT].to_owned()),
             dash(flags.join(" ")),
             dash(props.join(" ")),
         ]);
     }
-    let mut widths = [0usize; 9];
+    let mut widths = [0usize; 10];
     for row in &rows {
         for (w, cell) in widths.iter_mut().zip(row) {
             *w = (*w).max(cell.chars().count());
@@ -519,8 +529,8 @@ fn print_committed(c: &Committed, message_given: bool, json: bool) -> Result<(),
 fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: bool, name: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
     check_commit_args(message, name)?;
     let message = message.filter(|m| !m.is_empty());
-    let lock = match crate::ctl::mode(store)? {
-        crate::ctl::Mode::Offline(lock) => lock,
+    match crate::ctl::mode(store)? {
+        crate::ctl::Mode::Offline => {}
         crate::ctl::Mode::Online => {
             let op = crate::ctl::Op::Commit { sel: sel.map(str::to_owned), message: message.map(str::to_owned), snapshot, name: name.map(str::to_owned) };
             let (reply, notes) = crate::ctl::send(store, op)?;
@@ -530,13 +540,13 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
             let crate::ctl::Reply::Committed { r#ref, commit, new, tag } = reply;
             return print_committed(&Committed { id: r#ref, commit, new, tag }, message.is_some(), json);
         }
-    };
+    }
     // The header for the recovery (`ctl::mode` checked it for a write).
     let opened = header::check(store, Want::Read)?;
     let host = crate::host::selected_branch()?;
     let now = Now::read();
-    // The expiry pass runs at the start of each command that holds the store
-    // lock: with no ended ref it writes nothing.
+    // The expiry pass runs at the start of each command that changes refs:
+    // with no ended ref it writes nothing.
     let refs = changing(store, now)?;
     let resolve = |refs: &RefMap| -> Result<RefInfo, Box<dyn Error>> {
         let info = match sel {
@@ -564,7 +574,7 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
             header: opened.header.as_ref(),
             message: if mine { message } else { None },
         };
-        if let Some(recovered) = crate::mount_target::recover_pending_log(store, &lock, &opts)? {
+        if let Some(recovered) = crate::mount_target::recover_pending_log(store, &opts)? {
             eprintln!("{}", recovered.line);
             if mine {
                 new = recovered.outcome.new;

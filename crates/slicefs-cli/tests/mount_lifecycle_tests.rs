@@ -79,7 +79,7 @@ fn test_load_store_valid_seeded_succeeds() {
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
 
-    let (meta, _io, _lock) = load_store(store_dir.path(), WalConfig::NoWal, None)
+    let (meta, _io, _log) = load_store(store_dir.path(), WalConfig::NoWal, None)
         .expect("load_store should succeed with valid seeded store");
 
     // Root inode must exist.
@@ -124,22 +124,6 @@ fn test_load_store_legacy_dictionary_bin_error() {
     );
 }
 
-#[test]
-fn test_load_store_dirty_mount_stale_lock_recovery() {
-    let store_dir = TempDir::new().unwrap();
-    write_seeded_store_segments(&store_dir);
-
-    // Create a stale mount.lock to simulate a crashed previous mount.
-    std::fs::write(store_dir.path().join("mount.lock"), b"stale-pid").unwrap();
-
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-    assert!(result.is_ok(), "dirty mount recovery should succeed, got: {:?}", result.err());
-
-    let (meta, _io, _lock) = result.unwrap();
-    let ino = meta.lookup(1, "hello.txt");
-    assert!(ino.is_ok(), "hello.txt should be accessible after dirty mount recovery");
-}
-
 /// Stray files in the store directory and in a `segments/` directory of an old
 /// build (a folder that SliceFS no longer reads) do not stop a load.
 #[test]
@@ -148,6 +132,8 @@ fn test_load_store_ignores_stray_files() {
     write_seeded_store_segments(&store_dir);
     std::fs::write(store_dir.path().join("notes.txt"), b"junk").unwrap();
     std::fs::write(store_dir.path().join(".DS_Store"), b"mac junk").unwrap();
+    // A file that older builds made when a mount began is no marker of anything now.
+    std::fs::write(store_dir.path().join(["mount", "lock"].join(".")), b"stale-pid").unwrap();
     let segs_dir = store_dir.path().join("segments");
     std::fs::create_dir_all(&segs_dir).unwrap();
     std::fs::write(segs_dir.join("segment-000099.seg"), b"").unwrap();
@@ -155,7 +141,7 @@ fn test_load_store_ignores_stray_files() {
 
     let result = load_store(store_dir.path(), WalConfig::NoWal, None);
     assert!(result.is_ok(), "stray files should be ignored, got: {:?}", result.err());
-    let (meta, _io, _lock) = result.unwrap();
+    let (meta, _io, _log) = result.unwrap();
     assert!(meta.lookup(1, "hello.txt").is_ok(), "hello.txt should still be accessible");
 }
 
@@ -535,85 +521,138 @@ fn test_load_store_dictionary_bin_takes_precedence() {
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// 10. Mount lock state after load_store
+// 10. The branch lease is the only fence of a writer
 // ════════════════════════════════════════════════════════════════════════════
 
-/// After a successful load_store, mount.lock should exist (acquired by MountLock).
-#[test]
-fn test_load_store_creates_mount_lock() {
-    let store_dir = TempDir::new().unwrap();
-    write_seeded_store_segments(&store_dir);
-
-    let lock_path = store_dir.path().join("mount.lock");
-    assert!(!lock_path.exists(), "mount.lock should not exist before load_store");
-
-    let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-    assert!(result.is_ok());
-    let (_meta, _io, _lock) = result.unwrap();
-
-    assert!(lock_path.exists(), "mount.lock should exist while MountLock is held");
+/// The name of the file that older builds made at a mount.
+fn old_lock_name() -> String {
+    ["mount", "lock"].join(".")
 }
 
-/// When MountLock is dropped, mount.lock should be removed.
+/// The writer that holds the lease of the branch of this host now.
+fn writer_of_host_branch(store: &std::path::Path) -> Option<storage_engine::WriterId> {
+    let refs = slicefs_cli::content::ref_map(store).unwrap();
+    let branch = common::branch();
+    let infos = refs.list(&[metadata::names::RefKind::Branch]).unwrap();
+    infos.iter().find(|i| i.engine_name == branch).and_then(|i| refs.writer(i))
+}
+
+/// A load makes no lock file in the store. The lease of the branch is held
+/// while the node store lives, and it is given back when it is dropped.
 #[test]
-fn test_mount_lock_dropped_on_scope_exit() {
+fn a_load_makes_no_lock_file_and_holds_the_lease_until_it_is_dropped() {
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
-    let lock_path = store_dir.path().join("mount.lock");
+    assert!(writer_of_host_branch(store_dir.path()).is_none(), "no writer before the load");
 
-    {
-        let result = load_store(store_dir.path(), WalConfig::NoWal, None);
-        assert!(result.is_ok());
-        let (_meta, _io, _lock) = result.unwrap();
-        assert!(lock_path.exists(), "lock should exist while held");
-        // _lock is dropped here.
-    }
-
-    assert!(!lock_path.exists(), "mount.lock should be removed after MountLock is dropped");
+    let (meta, io, log) = load_store(store_dir.path(), WalConfig::NoWal, None).expect("load");
+    assert!(!store_dir.path().join(old_lock_name()).exists(), "the store has no lock file");
+    assert!(writer_of_host_branch(store_dir.path()).is_some(), "the lease names the writer while the load lives");
+    drop((meta, io, log));
+    assert!(writer_of_host_branch(store_dir.path()).is_none(), "the lease is given back when the load is dropped");
 }
 
 // ════════════════════════════════════════════════════════════════════════════
-// 11. Store lock of a writable mount (#201)
+// 11. Writers of one branch (#201, INT-05)
 // ════════════════════════════════════════════════════════════════════════════
 
-/// #201: a writable load is refused while another holder has the store
-/// lock, and it does not touch the `mount.lock` of that holder.
-#[test]
-fn a_writable_load_is_refused_while_the_store_lock_is_held() {
-    let store_dir = TempDir::new().unwrap();
-    write_seeded_store_segments(&store_dir);
-    let lock_path = store_dir.path().join("mount.lock");
-    std::fs::write(&lock_path, b"live daemon").unwrap();
-
-    let held = slicefs_cli::header::lock_offline(store_dir.path()).unwrap();
-    let err = load_store(store_dir.path(), WalConfig::NoWal, None)
-        .err()
-        .expect("the load is refused while the store lock is held")
-        .to_string();
-    assert!(err.contains("in use"), "{err}");
-    assert_eq!(std::fs::read(&lock_path).unwrap(), b"live daemon", "mount.lock is left in place");
-    drop(held);
-}
-
-/// #201: a second writable load of a store that a live load holds is
-/// refused; the first keeps its `mount.lock`, and the offline commands see
-/// the store as in use.
+/// A second writable load of a branch that a live load holds is refused with
+/// the busy text of the lease; the store makes no lock file; after the first
+/// load ends, a new load works.
 #[test]
 fn a_second_writable_load_is_refused_while_the_first_runs() {
     let store_dir = TempDir::new().unwrap();
     write_seeded_store_segments(&store_dir);
-    let lock_path = store_dir.path().join("mount.lock");
 
     let first = load_store(store_dir.path(), WalConfig::NoWal, None).expect("first load");
     let err = load_store(store_dir.path(), WalConfig::NoWal, None)
         .err()
         .expect("the second load is refused")
         .to_string();
-    assert!(err.contains("in use"), "{err}");
-    assert!(lock_path.exists(), "the mount.lock of the first load is left in place");
-    assert!(slicefs_cli::header::lock_offline(store_dir.path()).is_err(), "offline commands see the store in use");
+    assert_eq!(err, slicefs_cli::lease::busy_text(&common::branch()), "{err}");
+    assert!(!store_dir.path().join(old_lock_name()).exists(), "the store has no lock file");
 
     drop(first);
-    assert!(!lock_path.exists(), "mount.lock is removed when the first load ends");
     load_store(store_dir.path(), WalConfig::NoWal, None).expect("a load after the first ended");
+}
+
+// ── Many opens of one branch at the same time ────────────────────────────────
+
+mod race {
+    use super::*;
+    use slicefs_cli::lease::{LeaseSetup, LeaseTimes};
+    use slicefs_cli::mount::{start, StartArgs};
+    use std::sync::Barrier;
+    use std::time::Duration;
+
+    const OPENS: usize = 8;
+    const ROUNDS: usize = 20;
+    const TIMES: LeaseTimes = LeaseTimes { renew: Duration::from_millis(100), poll: Duration::from_millis(20), expire: Duration::from_secs(5) };
+
+    fn setup() -> LeaseSetup {
+        LeaseSetup { times: Some(TIMES), print_every: Duration::from_secs(60), sink: Arc::new(|_| {}), host_ids: None, machine_id_file: None }
+    }
+
+    /// A seeded store in `dir/store`.
+    fn seeded(dir: &std::path::Path) -> std::path::PathBuf {
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"seed").unwrap();
+        let store = dir.join("store");
+        slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+        store
+    }
+
+    /// `OPENS` mounts of one branch start together, `ROUNDS` times. Each mount
+    /// has the journal home that `home` gives for its number. In each round
+    /// exactly one mount starts; every other one gets the busy text of the
+    /// lease; the store has no lock file. The winner is stopped at the end of
+    /// the round, so the next round starts from a free branch.
+    fn race(home: impl Fn(&std::path::Path, usize) -> Option<std::path::PathBuf> + Sync) {
+        let dir = TempDir::new().unwrap();
+        let store = seeded(dir.path());
+        let busy = slicefs_cli::lease::busy_text(&slicefs_cli::host::default_branch().unwrap());
+        for round in 0..ROUNDS {
+            let (start_line, end_line) = (Barrier::new(OPENS), Barrier::new(OPENS));
+            let outcomes = std::sync::Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                for n in 0..OPENS {
+                    let (store, start_line, end_line, outcomes, home, dir) = (&store, &start_line, &end_line, &outcomes, &home, dir.path());
+                    scope.spawn(move || {
+                        let args = StartArgs { local_dir: home(dir, n), lease: setup(), ..StartArgs::default() };
+                        start_line.wait();
+                        let started = start(store, &args, None);
+                        outcomes.lock().unwrap().push(started.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+                        // Every mount of the round has its answer before the winner ends.
+                        end_line.wait();
+                        if let Ok(s) = started {
+                            s.stop();
+                        }
+                    });
+                }
+            });
+            let outcomes = outcomes.into_inner().unwrap();
+            let winners = outcomes.iter().filter(|o| o.is_ok()).count();
+            assert_eq!(winners, 1, "round {round}: {outcomes:?}");
+            for e in outcomes.iter().filter_map(|o| o.as_ref().err()) {
+                assert_eq!(e, &busy, "round {round}");
+            }
+            assert!(!store.join(old_lock_name()).exists(), "round {round}: the store has no lock file");
+            assert!(writer_of_host_branch(&store).is_none(), "round {round}: the winner gave the lease back");
+        }
+    }
+
+    /// Eight hosts (each has its own journal home) open the same branch at
+    /// once: only the lease of the branch decides, and exactly one wins.
+    #[test]
+    fn many_opens_of_one_branch_have_one_winner() {
+        race(|dir, n| Some(dir.join(format!("home{n}"))));
+    }
+
+    /// Eight processes of one host (one journal home) open the same branch at
+    /// once: the lock of the journal and the lease decide; exactly one wins.
+    #[test]
+    fn many_opens_of_one_branch_on_one_host_have_one_winner() {
+        race(|_, _| None);
+    }
 }

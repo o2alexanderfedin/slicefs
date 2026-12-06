@@ -56,12 +56,17 @@ Ref: <id> (-), temp, writable.
 ```
 
 `<name>` is `-` when the ref has no name. A pin has `pin` in the place of
-`tag`. A store has one mount at a time, also for two different refs. A second
-mount of the same store is refused with this message:
+`tag`. On one machine, a store has one mount at a time. This is also true for
+two different refs. A second mount of the same store on the same machine is
+refused with this message:
 
 ```
-<store> is in use: it is mounted, or a command (gc, seed or rehash) runs now. Unmount it or let that command end first.
+<store>/ctl/mounted.lock is held by another process: another mount of this store runs on this machine
 ```
+
+On another machine, a second mount of the same branch is refused by the lease of
+the branch. The error text is the busy text of the lease. `slicefs root list`
+shows the writer of each branch.
 
 ### A tag or a pin mount
 
@@ -81,7 +86,8 @@ A tag or a pin names a commit that must not change, so its mount is read-only:
 - The mount takes no lease of a branch. The branch of this host stays free for
   another machine, and a write log that a crash left on it stays as it is: the
   next mount of that branch replays it.
-- The mount holds the store lock (exclusive) and `mount.lock` until it ends.
+- The mount holds the lock file `ctl/mounted.lock` of this machine until it
+  ends. It holds no lock on the store folder.
 
 To change the state that a tag names, make a branch at it with `slicefs root
 clone <store> <tag> --name <name>`, and mount the branch.
@@ -180,10 +186,18 @@ The text output has one line for each ref, with these columns:
 | `PARENT` | 12 hex digits of the parent commit hash, the same digits as for `TARGET`, or `-` |
 | `CREATED` | The creation time, in UTC |
 | `EXPIRES` | The expiry time, in UTC, or `-` |
+| `WRITER` | The first 12 hex digits of the ID of the writer that holds the lease of the branch, or `-` when the branch has no writer. A tag or a pin has no writer. |
 | `FLAGS` | `default` for the default branch; `mounted` when a mount holds the lock of the ref |
 | `PROPS` | The properties other than `name`, `default` and `expires`, as `key=value`. A bad `expires` value shows here (see the section on expiry). |
 
 Control characters in names and properties are escaped.
+
+The writer comes from the lease of the branch. Only the lease keeps other
+writers out of the branch. A clean unmount gives the lease back. The end of a
+command that wrote the branch also gives the lease back. After that, the branch
+has no writer. After a crash, the lease stays in the store until the next open
+of the branch, or until the collector ends it. The JSON field `writer` has the
+full ID of the writer, or `null`.
 
 With the global flag `--json` (`slicefs --json root list <store>`), the
 command prints one JSON object with a `schema` field and the full IDs and
@@ -203,11 +217,11 @@ stops with `ref <id> is mounted by another process; unmount it first`.
 A read-only mount does not make the lock file. It takes
 the lock (shared) only when the file `roots/<id>.lock` exists and can be
 opened. When the file does not exist, `root list` shows a read-only mount as
-not `mounted` (`"mounted": false` in the JSON). No offline command changes
-the store while the read-only mount holds the store lock (shared for a store
-that this release can only read, exclusive for a tag or a pin mount). A
+not `mounted` (`"mounted": false` in the JSON). A mount of a store that this
+release can only read holds the store lock (shared). A tag or a pin mount holds
+a hold on its commit, so the collector keeps the objects of the commit. A
 command that goes to a tag or pin mount is refused (see the section on a
-mounted store). So no delete and no expiry runs while the mount runs.
+mounted store).
 
 A change in a read-only mount fails with `EROFS` (read-only file system).
 
@@ -226,12 +240,7 @@ The new branch is one synced record before the command returns. The commit
 of the empty tree does not use the node store of the mount, so a write error
 of the mount does not go to the command, and the next commit of the mount
 still reports it. A tag or a pin mount refuses the command (see the section
-on a mounted store). If another command holds the store, or a mount starts
-or stops at that time, the command stops with this message:
-
-```
-<store> is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends
-```
+on a mounted store).
 
 If a crash left a write log that was not replayed, the command keeps the
 log. The next mount replays it, and the new branch is kept.
@@ -1036,8 +1045,7 @@ of a mount, and [What a refused command writes](#what-a-refused-command-writes))
 On a mounted store, the mount runs the command, and the output is the same.
 A tag or a pin mount refuses it (see the section on a mounted store).
 
-The other errors are the errors of the `<ref>` argument, and the message
-for a store that is in use (see the section on a mounted store).
+The other errors are the errors of the `<ref>` argument.
 
 ## On a mounted store
 
@@ -1047,30 +1055,34 @@ the mount, because the mount keeps the refs in RAM while it runs.
 
 ### How a command chooses
 
-A command that changes the store first tries the store lock (an exclusive
-`flock` on the store folder):
+Only `root commit` must choose how to run. It looks at `ctl/server.lock`:
 
-- When the lock is free, the command takes it and runs on the store.
-- When a mount holds the lock, and the request server of that mount holds
-  `ctl/server.lock`, the command goes to the mount.
-- When the lock is held and the command cannot read `ctl/server.lock` (for
-  example, a mount of another user holds the store, and `ctl/` has mode
-  0700), the command cannot ask a mount, and it stops with this message:
+- If the request server of a mount holds `ctl/server.lock`, the command goes to
+  the mount.
+- If no server holds it, the command runs on the store. If a write log that a
+  crash left must be replayed, the command first takes the lease of the branch.
+  If a writer of that branch is on another machine, the command stops with the
+  busy text of the lease.
+- If the request server of a mount has ended but the mount still holds its
+  writer (the mount ends now), the command stops with this message. Run it
+  again when the mount has ended:
 
   ```
-  <store> is in use, and <store>/ctl/server.lock cannot be read (<cause>), so the command cannot ask a mount; run it as the user of the mount, or retry when the store is free
+  <store> is mounted and the mount is ending now: its final commit holds the writes; retry when the mount has ended
+  ```
+- If the command cannot read `ctl/server.lock` (for example, a mount of another
+  user runs and `ctl/` has mode 0700), it cannot tell if a mount runs. Then it
+  stops with this message:
+
+  ```
+  <store>/ctl/server.lock cannot be read (<cause>), so the command cannot tell whether a mount runs on this store; run it as the user of the mount
   ```
 
   `<cause>` is the error of the system, for example `Permission denied (os
   error 13)`.
-- Else (another command holds the lock, or a mount starts or stops now), the
-  command stops with this message:
 
-  ```
-  <store> is in use: another command (gc, seed, rehash, root or pin) runs now, or a mount starts or stops now; retry when it ends
-  ```
-
-A `mount.lock` file alone never decides: a crash leaves it.
+No file in the store shows that a mount runs. A crash leaves nothing that a
+command must remove. The lease of the branch tells the next open what to do.
 
 ### The lists
 
