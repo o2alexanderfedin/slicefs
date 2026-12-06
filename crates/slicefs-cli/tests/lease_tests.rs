@@ -43,7 +43,7 @@ struct Lines(Arc<Mutex<Vec<String>>>);
 impl Lines {
     fn setup(&self) -> LeaseSetup {
         let list = Arc::clone(&self.0);
-        LeaseSetup { times: Some(TIMES), print_every: Duration::from_secs(1), sink: Arc::new(move |l| list.lock().unwrap().push(l.to_string())) }
+        LeaseSetup { times: Some(TIMES), print_every: Duration::from_secs(1), sink: Arc::new(move |l| list.lock().unwrap().push(l.to_string())), host_ids: None }
     }
 
     fn all(&self) -> Vec<String> {
@@ -434,6 +434,9 @@ fn kill(mut child: Child) {
     child.wait().unwrap();
 }
 
+/// Issue #313: after `kill -9` the same kernel and the same lock file prove
+/// that the old writer is dead, so the remount waits for nothing. A long
+/// `expire` shows that the open does not wait for it.
 #[test]
 fn a_same_host_remount_after_a_kill_is_fast() {
     let dir = TempDir::new().unwrap();
@@ -443,12 +446,12 @@ fn a_same_host_remount_after_a_kill_is_fast() {
 
     // The same branch, the same local directory, no force.
     let lines = Lines::default();
-    let started = start(&store, &args(&lines), None).unwrap();
-    // The wait was one renew and one poll (250 ms), not `expire` (3 s): the
-    // progress line says the most time (no wall-clock bound: a slow host must not fail this).
-    let waiting: Vec<String> = lines.all().into_iter().filter(|l| l.contains("waiting")).collect();
-    assert!(!waiting.is_empty(), "no progress line: {:?}", lines.all());
-    assert!(waiting[0].contains("waiting up to 250 ms for it to renew"), "{}", waiting[0]);
+    let slow = LeaseSetup { times: Some(LeaseTimes { expire: Duration::from_secs(60), ..TIMES }), ..lines.setup() };
+    let t = Instant::now();
+    let started = start(&store, &StartArgs { lease: slow, ..StartArgs::default() }, None).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(2), "the remount took {:?}", t.elapsed());
+    assert_eq!(lines.with("waiting"), 0, "{:?}", lines.all());
+    assert_eq!(lines.with("taking it at once"), 1, "{:?}", lines.all());
     // The commit and the synced log are there.
     for i in 0..COMMITTED + LOGGED {
         assert_eq!(read_file(&started, &file_name(i)), data(10 + i as u64, 50_000), "{}", file_name(i));

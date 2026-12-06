@@ -1,10 +1,13 @@
 //! The takeover of a branch by the machine that had it (issue #313).
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use storage::SharedDir;
-use storage_engine::{BranchLog, Store, Tuning};
+use storage_engine::{BranchLog, DirHome, HostIds, OpenOptions, Store, Tuning, Verdict};
+
+/// The id of the store of these tests.
+const STORE: [u8; 16] = [0x5e; 16];
 
 fn dir_store(dir: &Path, t: Tuning) -> Store {
     let d = Arc::new(SharedDir::open(&dir.join("store")).unwrap());
@@ -12,6 +15,20 @@ fn dir_store(dir: &Path, t: Tuning) -> Store {
     std::fs::create_dir_all(&s.scratch).unwrap();
     s.t = t;
     s
+}
+
+/// Options that fail the test when an open waits, and that note each dead
+/// writer that the open takes the branch from.
+fn no_wait() -> (OpenOptions, Arc<Mutex<Vec<Verdict>>>) {
+    let dead = Arc::new(Mutex::new(Vec::new()));
+    let log = dead.clone();
+    let opts = OpenOptions {
+        store_id: Some(STORE),
+        on_wait: Some(Arc::new(|_| panic!("the open waited"))),
+        on_dead: Some(Arc::new(move |_, _, v| log.lock().unwrap().push(v))),
+        ..OpenOptions::default()
+    };
+    (opts, dead)
 }
 
 #[test]
@@ -25,19 +42,20 @@ fn same_host_remount_after_a_crash_is_fast() {
     };
     let s = dir_store(dir.path(), t);
     let local = dir.path().join("local");
-    let (w, log) = BranchLog::open(&s, "b", &local).unwrap();
+    // A host with a boot id and NO machine id: row 1 needs none.
+    let home = || DirHome::with_ids(&local, HostIds::new(None, Some([7; 16])));
+    let (opts, dead) = no_wait();
+    let (w, log) = BranchLog::open_with(&s, "b", &home(), &opts).unwrap();
     let a = log.append(b"a").unwrap();
     let root = w.put(b"one").unwrap();
     let commit = log.commit(&w, root, 0, b"", Some(a)).unwrap();
     // A killed process: the lock goes, and the lease stays.
     drop((w, log));
+    assert!(dead.lock().unwrap().is_empty(), "the branch had no lease");
     let start = Instant::now();
-    let (w, _log) = BranchLog::open(&s, "b", &local).unwrap();
-    assert!(
-        start.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        start.elapsed()
-    );
+    let (w, _log) = BranchLog::open_with(&s, "b", &home(), &opts).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    assert_eq!(*dead.lock().unwrap(), vec![Verdict::SameKernel]);
     assert_eq!(w.head().unwrap().root, commit.root);
 }
 
@@ -48,8 +66,10 @@ mod virtual_time {
     use storage::mem_shared::MemShared;
     use storage_engine::conformance::{MemHome, VirtualClock};
     use storage_engine::{
-        BranchLog, Clock, Error, OpenOptions, Reader, Store, WaitInfo, Writer, object_id,
+        BranchLog, Clock, Error, OpenOptions, Reader, Store, Verdict, WaitInfo, Writer, object_id,
     };
+
+    use super::STORE;
 
     fn world() -> (Store, Arc<VirtualClock>) {
         let m = Arc::new(MemShared::new());
@@ -61,8 +81,13 @@ mod virtual_time {
 
     type Opened = (Writer, BranchLog);
 
+    /// An open with the id of the store that the tests share.
     fn open(s: &Store, home: &MemHome, opts: &OpenOptions) -> Result<Opened, Error> {
-        BranchLog::open_with(s, "b", home, opts)
+        let opts = OpenOptions {
+            store_id: opts.store_id.or(Some(STORE)),
+            ..opts.clone()
+        };
+        BranchLog::open_with(s, "b", home, &opts)
     }
 
     /// A machine commits one record and is killed: the lease stays.
@@ -83,20 +108,58 @@ mod virtual_time {
         (opts, seen)
     }
 
+    /// The old writer, then an open on the same home: the verdicts it gave.
+    type Told = Arc<Mutex<Vec<Verdict>>>;
+    type Seen = Arc<Mutex<Vec<WaitInfo>>>;
+
+    fn dead_ones() -> (OpenOptions, Told, Seen) {
+        let (opts, seen) = watching();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let log = told.clone();
+        let opts = OpenOptions {
+            on_dead: Some(Arc::new(move |_, _, v| log.lock().unwrap().push(v))),
+            ..opts
+        };
+        (opts, told, seen)
+    }
+
     #[test]
-    fn the_same_host_waits_one_renew_and_not_expire() {
+    fn a_dead_writer_of_the_same_kernel_and_lock_is_taken_at_once() {
         let (s, clock) = world();
         let home = MemHome::new(1);
         let commit = crashed(&s, &home);
-        let (opts, seen) = watching();
+        let (opts, told, seen) = dead_ones();
         let (w, _log) = open(&s, &home, &opts).unwrap();
+        assert_eq!(clock.now(), Duration::ZERO, "no wait");
+        assert!(seen.lock().unwrap().is_empty(), "no on_wait");
+        assert_eq!(*told.lock().unwrap(), vec![Verdict::SameKernel]);
         assert_eq!(w.head().unwrap().root, commit.root);
-        let waited = clock.now();
-        assert!(waited >= s.t.renew + s.t.poll, "{waited:?}");
-        assert!(waited <= s.t.renew + 2 * s.t.poll, "{waited:?}");
-        let seen = seen.lock().unwrap();
-        assert!(!seen.is_empty());
-        assert!(seen.iter().all(|i| i.most == s.t.renew + s.t.poll));
+    }
+
+    #[test]
+    fn a_dead_writer_with_no_machine_id_is_taken_at_once() {
+        let (s, clock) = world();
+        let home = MemHome::new(1).without_machine();
+        let commit = crashed(&s, &home);
+        let (opts, told, seen) = dead_ones();
+        let (w, _log) = open(&s, &home, &opts).unwrap();
+        assert_eq!(clock.now(), Duration::ZERO, "no wait");
+        assert!(seen.lock().unwrap().is_empty(), "no on_wait");
+        assert_eq!(*told.lock().unwrap(), vec![Verdict::SameKernel]);
+        assert_eq!(w.head().unwrap().root, commit.root);
+    }
+
+    #[test]
+    fn a_missing_boot_id_waits_for_expire() {
+        let (s, clock) = world();
+        let home = MemHome::new(1);
+        crashed(&s, &home);
+        // The same files and journals, but this host has no ids at all: no proof.
+        let blind = home.with_boot(1).without_ids();
+        let (opts, told, _) = dead_ones();
+        let _ = open(&s, &blind, &opts).unwrap();
+        assert!(told.lock().unwrap().is_empty());
+        assert!(clock.now() >= s.t.expire, "{:?}", clock.now());
     }
 
     #[test]
@@ -106,17 +169,6 @@ mod virtual_time {
         let (opts, _) = watching();
         let (w, _log) = open(&s, &MemHome::new(2), &opts).unwrap();
         assert_eq!(w.head().unwrap().root, commit.root);
-        assert!(clock.now() >= s.t.expire, "{:?}", clock.now());
-    }
-
-    #[test]
-    fn host_id_mismatch_falls_back_to_the_wait() {
-        let (s, clock) = world();
-        let home = MemHome::new(1);
-        crashed(&s, &home);
-        // The journal has the writer, but the machine is another one.
-        let copy = home.copy_as(2);
-        let (_w, _log) = open(&s, &copy, &OpenOptions::default()).unwrap();
         assert!(clock.now() >= s.t.expire, "{:?}", clock.now());
     }
 
@@ -144,6 +196,7 @@ mod virtual_time {
                 }
             }
         };
+        // A copy of the folder has another lock file: no proof, so it waits.
         let e = clock.beside(live, || open(&s, &copy, &OpenOptions::default()));
         assert!(matches!(e, Err(Error::BranchBusy)), "{:?}", e.map(|_| ()));
         assert!(clock.now() <= s.t.renew + 2 * s.t.poll, "{:?}", clock.now());
@@ -224,18 +277,4 @@ mod virtual_time {
         assert!(seen.windows(2).all(|p| p[0].waited < p[1].waited));
         assert_eq!(seen.last().unwrap().waited, s.t.expire);
     }
-}
-
-#[test]
-fn the_dir_home_has_one_host_id_that_stays() {
-    use storage_engine::{DirHome, LogHome};
-    let dir = tempfile::tempdir().unwrap();
-    let a = DirHome::new(&dir.path().join("local")).host().unwrap();
-    let b = DirHome::new(&dir.path().join("local")).host().unwrap();
-    assert_eq!(a, b);
-    let other = DirHome::new(&dir.path().join("other")).host().unwrap();
-    assert_ne!(a, other);
-    // A file that is not an id is an error, and not a new id.
-    std::fs::write(dir.path().join("local/HOST"), b"short").unwrap();
-    assert!(DirHome::new(&dir.path().join("local")).host().is_err());
 }

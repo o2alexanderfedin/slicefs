@@ -4,6 +4,10 @@
 //!   lost, the branch is at its last commit (D2).
 //! - The journal has the ids of the writers that used it. A new writer is noted
 //!   and synced before it takes the branch.
+//! - The journal lock is a flock of a file of the home. A process that holds it
+//!   knows that no live process of this kernel uses that file. With the boot id,
+//!   the device and the inode of that file, the lease says whether its writer is
+//!   dead (see [`crate::liveness`]).
 //! - When the last writer of the branch is not in the journal, another machine
 //!   had the branch in between. Then the records must not go onto the branch:
 //!   the journal is set aside, and [`BranchLog::set_aside`] says where.
@@ -11,47 +15,64 @@
 //!   machine. A test can use another one.
 
 use crate::error::{Error, Result, bad};
+use crate::liveness::{Alive, HostIds, Verdict};
 use crate::store::{Store, key_of};
 use crate::{Commit, ObjectId, Take, Writer};
 use std::any::Any;
 use std::fs::{self, File, TryLockError};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use storage::{FileJournal, Journal, Lsn, WriterId};
 
-/// A note of the journal: its id, the id of the machine and the writers.
+/// A note of the journal: its id and the writers.
 const NOTE: u8 = 0;
 /// A record of the caller.
 const RECORD: u8 = 1;
 /// The writers that a note keeps. One is taken, and one is being taken.
 const WRITERS: usize = 16;
 
+/// A held journal lock, and the device and inode of its lock file.
+pub type Locked = (Box<dyn Any + Send + Sync>, Option<(u64, u64)>);
+
 /// Where the journals of the branches of one machine are.
 pub trait LogHome {
     /// Locks the journal of `key` for this process, until the token is
-    /// dropped. BranchBusy when a lock is held.
-    fn lock(&self, key: &str) -> Result<Box<dyn Any + Send + Sync>>;
+    /// dropped. BranchBusy when a lock is held. Also gives the device and the
+    /// inode of the lock file, read from the handle that holds the lock; a home
+    /// that cannot say it gives `None`, and then no lease gets a proof.
+    fn lock(&self, key: &str) -> Result<Locked>;
     /// The journal of `key`. A journal that is not there is made.
     fn journal(&self, key: &str) -> Result<Arc<dyn Journal>>;
     /// Gives the journal of `key` another name, so that the next call of
     /// [`LogHome::journal`] makes a new one. Says where the old one is. The
     /// caller has dropped its handle.
     fn set_aside(&self, key: &str) -> Result<String>;
-    /// The id of this machine. It is made one time, and it does not change.
-    fn host(&self) -> Result<u128>;
+    /// The ids of this host (the machine and the running kernel). Nothing
+    /// that the home gives leaves the process.
+    fn ids(&self) -> HostIds;
 }
 
 /// The journals in a directory of this machine.
 pub struct DirHome {
     dir: PathBuf,
+    ids: HostIds,
 }
 
 impl DirHome {
+    /// The journals in `dir`, with the ids that the system gives.
     pub fn new(dir: &Path) -> DirHome {
+        Self::with_ids(dir, HostIds::system())
+    }
+
+    /// The journals in `dir`, with the given ids (a test, or a caller that has
+    /// its own source of the machine id).
+    pub fn with_ids(dir: &Path, ids: HostIds) -> DirHome {
         DirHome {
             dir: dir.to_path_buf(),
+            ids,
         }
     }
 
@@ -62,11 +83,15 @@ impl DirHome {
 }
 
 impl LogHome for DirHome {
-    fn lock(&self, key: &str) -> Result<Box<dyn Any + Send + Sync>> {
+    fn lock(&self, key: &str) -> Result<Locked> {
         fs::create_dir_all(&self.dir)?;
         let lock = File::create(self.dir.join(format!("{key}.lock")))?;
         match storage::try_lock_brief(&lock) {
-            Ok(()) => Ok(Box::new(lock)),
+            Ok(()) => {
+                // From the handle that holds the flock, not from the path.
+                let file = lock.metadata()?;
+                Ok((Box::new(lock), Some((file.dev(), file.ino()))))
+            }
             Err(TryLockError::WouldBlock) => Err(Error::BranchBusy),
             Err(TryLockError::Error(e)) => Err(e.into()),
         }
@@ -84,26 +109,8 @@ impl LogHome for DirHome {
         Ok(to.to_string_lossy().into_owned())
     }
 
-    fn host(&self) -> Result<u128> {
-        fs::create_dir_all(&self.dir)?;
-        let file = self.dir.join("HOST");
-        // A new file is linked in, so that no process reads half of it.
-        if !file.exists() {
-            let tmp = self.dir.join(format!("HOST.new-{}", WriterId::random()?));
-            fs::write(&tmp, WriterId::random()?.0.to_le_bytes())?;
-            File::open(&tmp)?.sync_all()?;
-            let linked = fs::hard_link(&tmp, &file);
-            fs::remove_file(&tmp)?;
-            match linked {
-                Ok(()) => File::open(&self.dir)?.sync_all()?,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let bytes: [u8; 16] = fs::read(&file)?
-            .try_into()
-            .map_err(|_| Error::Corrupt("the file HOST has not 16 bytes".into()))?;
-        Ok(u128::from_le_bytes(bytes))
+    fn ids(&self) -> HostIds {
+        self.ids.clone()
     }
 }
 
@@ -125,6 +132,11 @@ pub type OnWait = Arc<dyn Fn(WaitInfo) + Send + Sync>;
 /// Gets the branch and the writer that a forced open took the branch from.
 pub type OnForce = Arc<dyn Fn(&str, WriterId) + Send + Sync>;
 
+/// Gets the branch, the writer that the open took the branch from, and why
+/// that writer counts as dead (not called for a branch with no lease, and not
+/// with `force_takeover`).
+pub type OnDead = Arc<dyn Fn(&str, WriterId, Verdict) + Send + Sync>;
+
 /// What one call of [`BranchLog::open_with`] does, more than [`BranchLog::open`].
 #[derive(Clone, Default)]
 pub struct OpenOptions {
@@ -136,15 +148,20 @@ pub struct OpenOptions {
     /// Gets the old holder, when `force_takeover` takes a branch that had a
     /// lease (not when the branch had none).
     pub on_force: Option<OnForce>,
+    /// Gets the old holder when the lease proves that it is dead (the open
+    /// then takes the branch with no wait for `expire`).
+    pub on_dead: Option<OnDead>,
+    /// The id of the store. With none, no lease has a proof, and a lease that
+    /// is there is waited for as an unknown one.
+    pub store_id: Option<[u8; 16]>,
 }
 
 /// The journal of a branch.
 pub struct BranchLog {
     /// Held while the journal is open.
-    _lock: Box<dyn Any + Send + Sync>,
+    _lock: Arc<dyn Any + Send + Sync>,
     journal: Arc<dyn Journal>,
     id: u128,
-    host: u128,
     writers: Vec<u128>,
     aside: Option<PathBuf>,
     /// The records below are in a commit. Changed only by `commit`; an atomic,
@@ -155,22 +172,19 @@ pub struct BranchLog {
 struct Found {
     journal: Arc<dyn Journal>,
     id: Option<u128>,
-    /// The machine that wrote the last note.
-    host: Option<u128>,
     writers: Vec<u128>,
     /// There is a record of the caller.
     records: bool,
 }
 
 fn read(journal: Arc<dyn Journal>) -> Result<Found> {
-    let (mut id, mut host, mut writers, mut records) = (None, None, Vec::new(), false);
+    let (mut id, mut writers, mut records) = (None, Vec::new(), false);
     journal.read(Lsn(0), &mut |_, rec| {
         match rec.split_first() {
             Some((&NOTE, note)) => {
                 let (all, _) = note.as_chunks::<16>();
                 let mut all = all.iter().map(|b| u128::from_le_bytes(*b));
                 id = all.next();
-                host = all.next();
                 writers = all.collect();
             }
             _ => records = true,
@@ -180,7 +194,6 @@ fn read(journal: Arc<dyn Journal>) -> Result<Found> {
     Ok(Found {
         journal,
         id,
-        host,
         writers,
         records,
     })
@@ -201,17 +214,12 @@ impl BranchLog {
         opts: &OpenOptions,
     ) -> Result<(Writer, BranchLog)> {
         let key = key_of(branch)?;
-        let lock = home.lock(&key)?;
-        let host = home.host()?;
+        let (lock, file) = home.lock(&key)?;
+        let lock: Arc<dyn Any + Send + Sync> = lock.into();
+        // The lock is held. A lease that has the same kernel and the same lock
+        // file as this open is the lease of a dead writer (`Writer::open_branch_with`).
+        let alive = alive_of(home, file, opts.store_id, branch);
         let first = read(home.journal(&key)?)?;
-        // The lock is held, so a writer of this journal on this machine is a
-        // dead process. A journal of another machine, or a copy of one, is
-        // not known to be: the open watches the branch for one renew (see
-        // `Writer::open_branch_with`).
-        let ours = match first.host == Some(host) {
-            true => first.writers.clone(),
-            false => Vec::new(),
-        };
         let on_wait = |holder, waited, most| {
             if let Some(f) = &opts.on_wait {
                 f(WaitInfo {
@@ -227,11 +235,17 @@ impl BranchLog {
                 f(branch, holder);
             }
         };
+        let on_dead = |holder, verdict| {
+            if let Some(f) = &opts.on_dead {
+                f(branch, holder, verdict);
+            }
+        };
         let take = Take {
-            own: &|w| ours.contains(&w.0),
+            alive: alive.as_ref(),
             force: opts.force_takeover,
             on_wait: &on_wait,
             on_force: &on_force,
+            on_dead: &on_dead,
         };
         let mut open: Option<Found> = Some(first);
         let mut aside = None;
@@ -265,7 +279,7 @@ impl BranchLog {
                 f.writers.push(new.0);
                 let drop = f.writers.len().saturating_sub(WRITERS);
                 f.writers.drain(..drop);
-                f.journal.append(&note(id, host, &f.writers))?;
+                f.journal.append(&note(id, &f.writers))?;
                 f.journal.sync()?;
                 open = Some(f);
                 Ok(())
@@ -281,7 +295,6 @@ impl BranchLog {
             _lock: lock,
             journal: f.journal,
             id,
-            host,
             writers: f.writers,
             aside,
             covered: AtomicU64::new(covered.0),
@@ -345,20 +358,25 @@ impl BranchLog {
 
     /// Writes the note again, so that it is not dropped.
     fn keep_note(&self) -> Result<()> {
-        self.journal
-            .append(&note(self.id, self.host, &self.writers))?;
+        self.journal.append(&note(self.id, &self.writers))?;
         Ok(self.journal.sync()?)
     }
 }
 
-fn note(id: u128, host: u128, writers: &[u128]) -> Vec<u8> {
+fn note(id: u128, writers: &[u128]) -> Vec<u8> {
     let mut rec = vec![NOTE];
     rec.extend_from_slice(&id.to_le_bytes());
-    rec.extend_from_slice(&host.to_le_bytes());
     for w in writers {
         rec.extend_from_slice(&w.to_le_bytes());
     }
     rec
+}
+
+/// The proof of a writer that holds the lock of `home` on the file with the id
+/// `file`. The one place where it is made, for the open and for the end of a
+/// dead lease.
+fn alive_of(home: &dyn LogHome, file: Option<(u64, u64)>, store_id: Option<[u8; 16]>, branch: &str) -> Option<Alive> {
+    Alive::of(&home.ids(), file, store_id, branch)
 }
 
 /// Gives the journal another name.

@@ -361,8 +361,9 @@ pub fn open_copy_target(
     let opts = front_options(hasher, Some(&header), false);
     let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
     let local = local.map_or_else(|| default_local_dir(store), Path::to_path_buf);
-    let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::new(&local), &storage_engine::OpenOptions::default())
-        .map_err(|e| branch_error(branch, e))?;
+    // The copy has its own node id, so its leases have a proof of their own.
+    let take = storage_engine::OpenOptions { store_id: header.node(), ..storage_engine::OpenOptions::default() };
+    let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::new(&local), &take).map_err(|e| branch_error(branch, e))?;
     let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), Arc::new(log)))
 }
@@ -465,7 +466,10 @@ pub fn open_branch_timed(
     let mut es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
     lease.apply(&mut es.t);
     let local = local.or(crate::host::selected_local()).map_or_else(|| default_local_dir(store), Path::to_path_buf);
-    let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::new(&local), take).map_err(|e| branch_error(branch, e))?;
+    // The proof of a lease is salted with the id of the store (row 3 when it has none).
+    let take = storage_engine::OpenOptions { store_id: take.store_id.or_else(|| header.as_ref().and_then(Header::node)), ..take.clone() };
+    let ids = lease.host_ids.clone().unwrap_or_else(storage_engine::HostIds::system);
+    let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::with_ids(&local, ids), &take).map_err(|e| branch_error(branch, e))?;
     let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;
     Ok(BranchOpen { content: Arc::new(cs), log: Arc::new(log), salt })
 }

@@ -1,14 +1,15 @@
 //! The small values of the protocol, and their bytes.
 
 use crate::error::{Result, corrupt};
+use crate::liveness::Alive;
 use crate::pack::{ID, id_at, short_hash, u64_at};
 use object_core::ObjectId;
 use storage::{PackName, WriterId};
 
 const TAG: &[u8; 8] = b"slfstag1";
 const DEAD: &[u8; 8] = b"slfsdead";
-const LEASE: &[u8; 8] = b"slfslse1";
-const BRANCH: &[u8; 8] = b"slfsbrn1";
+const LEASE: &[u8; 8] = b"slfslse2";
+const BRANCH: &[u8; 8] = b"slfsbrn2";
 const GC: &[u8; 8] = b"slfsgc01";
 const MOVED: &[u8; 8] = b"slfsmov1";
 /// The commits that a branch remembers.
@@ -55,6 +56,8 @@ pub struct Lease {
     pub committing: Option<(String, Commit)>,
     /// Only a marker: the lease is in the record of this branch.
     pub branch: Option<String>,
+    /// What an opener of the branch can use to tell that the writer is dead.
+    pub alive: Option<Alive>,
 }
 
 /// The record of a branch.
@@ -186,6 +189,18 @@ impl Out {
         if let Some(key) = &l.branch {
             self.bytes(key.as_bytes());
         }
+        // 0: no proof. 1: `kernel_file` and `kernel`. 2: and `machine`.
+        match &l.alive {
+            None => self.0.push(0),
+            Some(a) => {
+                self.0.push(1 + u8::from(a.machine.is_some()));
+                self.0.extend_from_slice(&a.kernel_file);
+                self.0.extend_from_slice(&a.kernel);
+                if let Some(m) = &a.machine {
+                    self.0.extend_from_slice(m);
+                }
+            }
+        }
     }
 
     fn done(mut self) -> Vec<u8> {
@@ -305,7 +320,20 @@ impl<'a> In<'a> {
                     Some(String::from_utf8(key).map_err(|_| corrupt(self.what))?)
                 }
             },
+            alive: match self.u8()? {
+                0 => None,
+                flag @ (1 | 2) => Some(Alive {
+                    kernel_file: self.digest()?,
+                    kernel: self.digest()?,
+                    machine: if flag == 2 { Some(self.digest()?) } else { None },
+                }),
+                _ => return Err(corrupt(self.what)),
+            },
         })
+    }
+
+    fn digest(&mut self) -> Result<[u8; 32]> {
+        Ok(self.take(32)?.try_into().expect("32 bytes"))
     }
 
     fn end(self) -> Result<()> {
@@ -465,6 +493,7 @@ pub fn moved_from_bytes(v: &[u8]) -> Result<Vec<PackName>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::liveness::HostIds;
     use crate::pack::object_id;
 
     fn pack(writer: u128, num: u64) -> PackName {
@@ -473,6 +502,16 @@ mod tests {
             num,
             len: 1 << 25,
         }
+    }
+
+    fn proof(machine: bool) -> Alive {
+        Alive::of(
+            &HostIds::new(machine.then_some([5; 16]), Some([6; 16])),
+            Some((7, 8)),
+            Some([9; 16]),
+            "b",
+        )
+        .expect("a proof")
     }
 
     fn commit() -> Commit {
@@ -511,6 +550,7 @@ mod tests {
             holds: vec![commit()],
             committing: Some(("a%2fb".into(), commit())),
             branch: Some("b".into()),
+            alive: Some(proof(true)),
         };
         let branch = Branch {
             last: WriterId(6),
@@ -548,6 +588,80 @@ mod tests {
         tight(&gc.to_bytes(), &|v| Gc::from_bytes(v).is_ok());
         tight(&m, &|v| moved_from_bytes(v).is_ok());
         assert_eq!(Lease::from_bytes(b"").unwrap(), None);
+    }
+
+    #[test]
+    fn a_lease_with_no_proof_or_a_part_of_one_has_its_bytes() {
+        for alive in [None, Some(proof(false)), Some(proof(true))] {
+            let lease = Lease {
+                id: WriterId(5),
+                alive: alive.clone(),
+                ..Lease::default()
+            };
+            let branch = Branch {
+                last: WriterId(6),
+                lease: Some(lease.clone()),
+                ..Branch::default()
+            };
+            let (l, b) = (lease.to_bytes(), branch.to_bytes());
+            assert_eq!(Lease::from_bytes(&l).unwrap(), Some(lease));
+            assert_eq!(Branch::from_bytes(&b).unwrap(), Some(branch));
+            tight(&l, &|v| Lease::from_bytes(v).is_ok());
+            tight(&b, &|v| Branch::from_bytes(v).is_ok());
+        }
+        // The lengths differ: 0, 64 and 96 bytes of digests.
+        let len = |a: Option<Alive>| Lease { alive: a, ..Lease::default() }.to_bytes().len();
+        assert_eq!(len(Some(proof(false))) - len(None), 64);
+        assert_eq!(len(Some(proof(true))) - len(Some(proof(false))), 32);
+    }
+
+    #[test]
+    fn an_unknown_flag_of_the_proof_is_corrupt() {
+        let mut lease = Lease::default().to_bytes();
+        // The flag is the last byte before the hash at the end.
+        let at = lease.len() - 16 - 1;
+        assert_eq!(lease[at], 0);
+        lease[at] = 3;
+        let h = short_hash(&lease[..lease.len() - 16]);
+        let end = lease.len() - 16;
+        lease[end..].copy_from_slice(&h);
+        assert!(Lease::from_bytes(&lease).is_err());
+    }
+
+    #[test]
+    fn the_lease_bytes_have_no_raw_ids() {
+        // Raw inputs: a machine id, a boot id, a device and an inode.
+        let machine = [0x5a; 16];
+        let boot = [0xc3; 16];
+        let (dev, ino) = (0x0123_4567_89AB_CDEFu64, 0x0FED_CBA9_8765_4321u64);
+        let a = Alive::of(&HostIds::new(Some(machine), Some(boot)), Some((dev, ino)), Some([9; 16]), "b").unwrap();
+        let lease = Lease { alive: Some(a), ..Lease::default() };
+        let branch = Branch { lease: Some(lease.clone()), ..Branch::default() };
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let dashed = |b: &[u8; 16]| {
+            let h = hex(b);
+            format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+        };
+        let mut needles: Vec<Vec<u8>> = vec![machine.to_vec(), boot.to_vec(), dev.to_le_bytes().to_vec(), dev.to_be_bytes().to_vec(), ino.to_le_bytes().to_vec(), ino.to_be_bytes().to_vec()];
+        for text in [hex(&machine), hex(&boot), dashed(&machine), dashed(&boot), format!("{dev:x}"), format!("{ino:x}"), format!("{dev:016x}"), format!("{ino:016x}")] {
+            needles.push(text.to_lowercase().into_bytes());
+            needles.push(text.to_uppercase().into_bytes());
+        }
+        for bytes in [lease.to_bytes(), branch.to_bytes()] {
+            for n in &needles {
+                assert!(!bytes.windows(n.len()).any(|w| w == n.as_slice()), "a raw id is in the bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn the_old_words_read_as_corrupt() {
+        let mut l = Lease::default().to_bytes();
+        l[7] = b'1';
+        assert!(Lease::from_bytes(&l).is_err());
+        let mut b = Branch::default().to_bytes();
+        b[7] = b'1';
+        assert!(Branch::from_bytes(&b).is_err());
     }
 
     #[test]

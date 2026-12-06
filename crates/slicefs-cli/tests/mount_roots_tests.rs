@@ -293,7 +293,7 @@ fn a_reader_mount_renews_its_hold() {
     host_drops_the_big_file(&store);
     let lines: Arc<Mutex<Vec<String>>> = Arc::default();
     let sink = Arc::clone(&lines);
-    let lease = LeaseSetup { times: Some(LeaseTimes { renew: RENEW, poll: POLL, expire: EXPIRE }), print_every: Duration::from_secs(1), sink: Arc::new(move |l| sink.lock().unwrap().push(l.to_string())) };
+    let lease = LeaseSetup { times: Some(LeaseTimes { renew: RENEW, poll: POLL, expire: EXPIRE }), print_every: Duration::from_secs(1), sink: Arc::new(move |l| sink.lock().unwrap().push(l.to_string())), ..LeaseSetup::default() };
 
     let started = start(&store, &StartArgs { root: Some("v1".into()), lease, ..StartArgs::default() }, None).unwrap();
     assert_eq!(started.fs.content().tuning().renew, RENEW, "the reader front has the times of the lease");

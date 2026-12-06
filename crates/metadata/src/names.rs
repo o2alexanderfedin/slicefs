@@ -1041,7 +1041,7 @@ impl RefMap {
             return Err(RefError::Failed(format!("the root of the commit has the kind {kind}, not {K_COMMIT}")));
         }
         if branch {
-            let take = Take { own: &|_| false, force: false, on_wait: &|_, _, _| {}, on_force: &|_| {} };
+            let take = Take::plain();
             let w = Writer::open_branch_from(&self.store, engine_name, reader, root, kind, note, &mut |_, _| Ok(()), &take).map_err(|e| engine_err(e, engine_name))?;
             w.close().map_err(|e| RefError::Failed(format!("closing the new branch {engine_name} failed: {e}")))
         } else {

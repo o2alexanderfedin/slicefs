@@ -1,22 +1,28 @@
 //! For tests: the journals of a machine in RAM, and a clock that no test waits
 //! for.
 
-use crate::branch_log::LogHome;
+use crate::branch_log::{LogHome, Locked};
 use crate::error::{Error, Result};
+use crate::liveness::HostIds;
 use crate::store::{Clock, key_of};
-use std::any::Any;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::mem::MemStore;
 use storage::{Journal, Lsn};
 
+/// The next fake id of a lock file. Each file of each [`MemHome`] has its own.
+static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
+
 /// The journals of one machine, in RAM. A test gets the [`MemStore`] of a
 /// branch, to make faults and crashes.
 pub struct MemHome {
-    host: u128,
-    journals: Mutex<HashMap<String, Arc<MemStore>>>,
+    ids: HostIds,
+    journals: Arc<Mutex<HashMap<String, Arc<MemStore>>>>,
     locks: Arc<Mutex<HashSet<String>>>,
+    /// The fake device and inode of the lock file of each key.
+    files: Arc<Mutex<HashMap<String, (u64, u64)>>>,
     asides: Mutex<u32>,
 }
 
@@ -33,14 +39,48 @@ impl Drop for Held {
 }
 
 impl MemHome {
-    /// A machine with the id `host`.
-    pub fn new(host: u128) -> MemHome {
+    /// A machine with the number `n`: its machine id and its boot id both come
+    /// from `n`, so two numbers are two machines.
+    pub fn new(n: u128) -> MemHome {
         MemHome {
-            host,
-            journals: Mutex::default(),
+            ids: HostIds::new(Some(n.to_le_bytes()), Some((!n).to_le_bytes())),
+            journals: Arc::default(),
             locks: Arc::default(),
+            files: Arc::default(),
             asides: Mutex::new(0),
         }
+    }
+
+    /// The same machine after a restart: the same journals, the same lock
+    /// files, and the boot id `boot`.
+    pub fn with_boot(&self, boot: u128) -> MemHome {
+        let ids = HostIds::new(self.ids.machine_bytes(), Some(boot.to_le_bytes()));
+        MemHome {
+            ids,
+            journals: self.journals.clone(),
+            locks: self.locks.clone(),
+            files: self.files.clone(),
+            asides: Mutex::new(0),
+        }
+    }
+
+    /// The same home with another set of ids, for a test of a host that has
+    /// less (or more) than this one.
+    pub fn with_ids(mut self, ids: HostIds) -> MemHome {
+        self.ids = ids;
+        self
+    }
+
+    /// A host that has no machine id.
+    pub fn without_machine(mut self) -> MemHome {
+        self.ids = self.ids.without_machine();
+        self
+    }
+
+    /// A host that has no machine id and no boot id.
+    pub fn without_ids(mut self) -> MemHome {
+        self.ids = HostIds::none();
+        self
     }
 
     /// The journal of a branch, as the store of the fault switches.
@@ -49,15 +89,17 @@ impl MemHome {
         self.store(&key).expect("a journal")
     }
 
-    /// A copy of the whole home, as a restore from a backup makes it: the same
-    /// id of the machine, the same records, and no lock held.
+    /// A copy of the whole home, as a copy of the folder makes it: the same
+    /// ids of the host, the same records, no lock held, and other lock files
+    /// (another file is another inode).
     pub fn copy(&self) -> MemHome {
-        self.copy_as(self.host)
-    }
-
-    /// A copy of the journals in a machine with the id `host`.
-    pub fn copy_as(&self, host: u128) -> MemHome {
-        let to = MemHome::new(host);
+        let to = MemHome {
+            ids: self.ids.clone(),
+            journals: Arc::default(),
+            locks: Arc::default(),
+            files: Arc::default(),
+            asides: Mutex::new(0),
+        };
         for (key, from) in self.journals.lock().unwrap().iter() {
             let copy = to.store(key).expect("a journal");
             from.read(Lsn(0), &mut |_, rec| {
@@ -82,14 +124,21 @@ impl MemHome {
 }
 
 impl LogHome for MemHome {
-    fn lock(&self, key: &str) -> Result<Box<dyn Any + Send + Sync>> {
+    fn lock(&self, key: &str) -> Result<Locked> {
         if !self.locks.lock().unwrap().insert(key.to_string()) {
             return Err(Error::BranchBusy);
         }
-        Ok(Box::new(Held {
+        let file = *self
+            .files
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_insert_with(|| (1, NEXT_FILE.fetch_add(1, Ordering::SeqCst)));
+        let held = Held {
             key: key.to_string(),
             locks: self.locks.clone(),
-        }))
+        };
+        Ok((Box::new(held), Some(file)))
     }
 
     fn journal(&self, key: &str) -> Result<Arc<dyn Journal>> {
@@ -107,8 +156,8 @@ impl LogHome for MemHome {
         Ok(to)
     }
 
-    fn host(&self) -> Result<u128> {
-        Ok(self.host)
+    fn ids(&self) -> HostIds {
+        self.ids.clone()
     }
 }
 

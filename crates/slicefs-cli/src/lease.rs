@@ -21,7 +21,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use chunk_store::ChunkStore;
-use storage_engine::{OpenOptions, Tuning, WaitInfo, WriterId};
+use storage_engine::{HostIds, OpenOptions, Tuning, Verdict, WaitInfo, WriterId};
 
 use crate::stop::StopSignal;
 
@@ -63,11 +63,14 @@ pub struct LeaseSetup {
     pub print_every: Duration,
     /// Where the lines go.
     pub sink: Sink,
+    /// The ids that stand for the system ids (a test; `None`: the system's).
+    #[doc(hidden)]
+    pub host_ids: Option<HostIds>,
 }
 
 impl Default for LeaseSetup {
     fn default() -> Self {
-        LeaseSetup { times: None, print_every: PRINT_EVERY, sink: stderr_sink() }
+        LeaseSetup { times: None, print_every: PRINT_EVERY, sink: stderr_sink(), host_ids: None }
     }
 }
 
@@ -108,7 +111,18 @@ impl LeaseSetup {
                 sink(&force_text(branch, holder));
             }
         });
-        OpenOptions { force_takeover: force, on_wait: Some(on_wait), on_force: Some(on_force) }
+        // The old holder is dead on proof: say it once for each holder.
+        let sink = self.sink.clone();
+        let watched = self.times.map_or_else(|| Tuning::default().renew + Tuning::default().poll, |t| t.renew + t.poll);
+        let told: Mutex<Option<WriterId>> = Mutex::new(None);
+        let on_dead: storage_engine::OnDead = Arc::new(move |branch, holder, verdict| {
+            let mut told = told.lock().unwrap_or_else(PoisonError::into_inner);
+            if *told != Some(holder) {
+                *told = Some(holder);
+                sink(&taken_text(branch, holder, verdict, watched));
+            }
+        });
+        OpenOptions { force_takeover: force, on_wait: Some(on_wait), on_force: Some(on_force), on_dead: Some(on_dead), store_id: None }
     }
 }
 
@@ -140,6 +154,15 @@ pub fn wait_text(info: &WaitInfo) -> String {
 /// `--force-takeover` took the branch from `holder`.
 pub fn force_text(branch: &str, holder: WriterId) -> String {
     format!("--force-takeover: taking branch {branch} from writer {holder}; that writer loses the data that no commit has")
+}
+
+/// The open takes a branch from a writer that its lease proves dead. `watched`
+/// is the time that the record of the branch did not change (a restart).
+pub fn taken_text(branch: &str, holder: WriterId, verdict: Verdict, watched: Duration) -> String {
+    match verdict {
+        Verdict::Restarted => format!("branch {branch} was held by writer {holder}; the machine restarted and no renew came in {}; taking it", fmt_dur(watched)),
+        _ => format!("branch {branch} was held by writer {holder}, a process of this kernel that ended (same boot, same journal lock); taking it at once"),
+    }
 }
 
 /// Another writer took the branch.
@@ -255,12 +278,30 @@ mod tests {
     fn the_texts_name_the_branch() {
         let who = WriterId(0x1234);
         let info = WaitInfo { branch: "b1".into(), holder: who, waited: Duration::from_secs(4), most: Duration::from_secs(32) };
-        for text in [busy_text("b1"), wait_text(&info), force_text("b1", who), lost_text("b1"), renew_failed_text("b1", &"x")] {
+        for text in [busy_text("b1"), wait_text(&info), force_text("b1", who), taken_text("b1", who, Verdict::SameKernel, Duration::ZERO), lost_text("b1"), renew_failed_text("b1", &"x")] {
             assert!(text.contains("b1"), "{text}");
         }
         assert!(wait_text(&info).contains("waiting up to 32 s for it to renew (waited 4 s)"));
         assert!(wait_text(&info).ends_with("use --force-takeover"));
         assert!(busy_text("b1").contains("use --branch"));
+    }
+
+    #[test]
+    fn a_dead_holder_is_told_once_with_the_branch_and_the_writer() {
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&lines);
+        let setup = LeaseSetup { sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())), ..LeaseSetup::default() };
+        let on_dead = setup.open_options(false).on_dead.expect("a printer");
+        on_dead("b", WriterId(1), Verdict::SameKernel);
+        on_dead("b", WriterId(1), Verdict::SameKernel);
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        let text = lines.lock().unwrap()[0].clone();
+        assert!(text.starts_with("branch b was held by writer "), "{text}");
+        assert!(text.ends_with("taking it at once"), "{text}");
+        on_dead("b", WriterId(2), Verdict::Restarted);
+        let text = lines.lock().unwrap()[1].clone();
+        assert!(text.contains("the machine restarted"), "{text}");
+        assert!(text.contains("no renew came in 32 s"), "{text}");
     }
 
     #[test]
@@ -283,7 +324,7 @@ mod tests {
     fn a_wait_prints_at_once_and_then_once_for_each_period() {
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let log = Arc::clone(&lines);
-        let setup = LeaseSetup { times: None, print_every: Duration::from_millis(80), sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())) };
+        let setup = LeaseSetup { print_every: Duration::from_millis(80), sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())), ..LeaseSetup::default() };
         let opts = setup.open_options(false);
         let on_wait = opts.on_wait.expect("a printer");
         let info = |ms| WaitInfo { branch: "b".into(), holder: WriterId(1), waited: Duration::from_millis(ms), most: Duration::from_secs(1) };
