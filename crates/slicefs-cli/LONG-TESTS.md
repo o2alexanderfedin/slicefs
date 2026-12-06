@@ -12,7 +12,7 @@ the tests read. The script skips the long tests by name.
 | ---- | ----------------------------- | ---------- | ------ |
 | `front_streams_1gib_on_s3_with_bounded_memory` | `--ignored --nocapture --test-threads 1 front_streams_1gib` | 1 min | RUN 2026-12-06 on Linux in Docker (debug build), VersityGW and RustFS: 1024 MiB in, 256 MiB read back. The memory grew by 4 MiB after the warm-up. Peak RSS was 96 and 95 MiB (bound: 160 MiB). |
 
-## front_streams_1gib_on_s3_with_bounded_memory
+## The 1 GiB test on S3
 
 The test is in `tests/s3_front_tests.rs`. It sends 1 GiB of different 8 KiB
 objects through a front (`ChunkStore`) on a new S3 store. The tuning is the
