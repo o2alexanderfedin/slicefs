@@ -328,3 +328,18 @@ pub(crate) fn placeholder(store_path: &Path) -> io::Result<(DictMetadataStore, A
     let io = Arc::new(Mutex::new(StoreIo::new(store_path, cs)));
     Ok((DictMetadataStore::new(Arc::clone(&io)), io))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_texts_name_the_branch() {
+        let store = Path::new("/s");
+        for text in [no_commit_text(store, "b1"), poll_failed_text("b1", "why"), branch_gone_text("b1"), open_failed_text("b1", "why")] {
+            assert!(text.contains("b1"), "{text}");
+        }
+        assert!(poll_failed_text("b1", "disk").contains("disk"));
+        assert!(open_failed_text("b1", "pack").contains("keeps the last commit"));
+    }
+}

@@ -1915,6 +1915,31 @@ mod tests {
         assert!(!store.join("ctl").exists(), "no ctl/ and no request thread (F7)");
     }
 
+    /// A store that this release can only read takes no hold, so it cannot
+    /// follow: a poll interval that is not zero is refused, with nothing
+    /// changed; `--follow-interval 0` and no value mount as before.
+    #[test]
+    fn a_ro_compat_store_does_not_follow() {
+        let dir = ro_fixture(true);
+        let store = dir.path().join("store");
+        let t0 = tree(&store);
+        let args = StartArgs { read_only: true, follow_interval_secs: Some(5), ..ro_args() };
+        let err = match start(&store, &args, None) {
+            Ok(s) => {
+                s.stop();
+                panic!("must be refused");
+            }
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("--follow-interval needs a store that this release can write"), "{err}");
+        assert!(tree(&store) == t0, "a refused mount changes nothing");
+        for secs in [Some(0), None] {
+            let s = start(&store, &StartArgs { read_only: true, follow_interval_secs: secs, ..ro_args() }, None).expect("start");
+            assert!(s.follower().is_none() && s.fs.following().is_none());
+            s.stop();
+        }
+    }
+
     /// The head and the registry of the branch of this host, read as a
     /// read-only mount reads them.
     fn branch_state(store: &Path) -> BranchState {
