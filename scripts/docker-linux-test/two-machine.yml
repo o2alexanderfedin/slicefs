@@ -6,12 +6,14 @@
 #   m1    a machine with FUSE: writes
 #   m2    a machine with FUSE: reads
 #
-# m1 and m2 have a local volume each (/local) and share /shared (a directory
-# store that two machines on one host can both reach). The emulators have no
+# m1 and m2 have a local volume each (/local: the write log of the branch and the
+# files of the machine) and share /shared (the scripts keep small notes there:
+# hashes, flags, the peak memory). The data is in the S3 emulator, not in /shared.
+# The Boost data volume of boost-docker.sh fetch is at /boost, read only. The emulators have no
 # published port: only m1 and m2 reach them, by service name, on the private
 # Compose network. The keys are the fixed test keys of scripts/storage-s3/emulator.sh.
 # The images are pinned by digest, the same pins as emulator.sh.
-# Env of the driver: REPO (the tree to test), SLICEFS_TARGET_VOL, SLICEFS_CARGO_VOL.
+# Env of the driver: REPO (the tree to test), SLICEFS_TARGET_VOL, SLICEFS_CARGO_VOL, BOOST_VOL.
 
 x-machine: &machine
   image: slicefs-fusetest
@@ -72,6 +74,7 @@ services:
       - cargo:/usr/local/cargo/registry
       - ${REPO}/scripts/docker-linux-test:/dk:ro
       - shared-store:/shared
+      - boost-data:/boost:ro
       - m1-local:/local
 
   m2:
@@ -84,6 +87,7 @@ services:
       - cargo:/usr/local/cargo/registry
       - ${REPO}/scripts/docker-linux-test:/dk:ro
       - shared-store:/shared
+      - boost-data:/boost:ro
       - m2-local:/local
 
 volumes:
@@ -94,6 +98,9 @@ volumes:
   cargo:
     external: true
     name: ${SLICEFS_CARGO_VOL:-slicefs-cargo}
+  boost-data:
+    external: true
+    name: ${BOOST_VOL:-slicefs-boost-data}
   shared-store:
   m1-local:
   m2-local:
