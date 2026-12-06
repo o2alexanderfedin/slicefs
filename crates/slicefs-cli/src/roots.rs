@@ -7,7 +7,7 @@
 //! they run beside a mount and a second machine sees the change at once.
 //! `root list` reads the engine names, and shows a branch that a writer holds
 //! (a mount) as `mounted`, with the writer from the lease of the branch (`-`
-//! when the branch is free).
+//! when the branch is free): `RefMap::writer` reads `Store::branch_writer`.
 //!
 //! The properties of a ref are written once, when the ref is made, into the
 //! note of its commit. `root set`, `root unset` and a change of `default` are
