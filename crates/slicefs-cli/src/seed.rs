@@ -86,7 +86,9 @@ pub fn run_seed_full(
     // takes the lease of that branch below, so a mount of the branch (or
     // another seed) makes it fail with `BranchBusy`. The directory is made
     // first so a new store can be made in it.
-    std::fs::create_dir_all(store_path)?;
+    if !crate::store_spec::StoreSpec::is_s3(store_path) {
+        std::fs::create_dir_all(store_path)?;
+    }
     // Then the source, before any store write: a bad source path must not
     // make the header (it fixes the chunk profile) or the packs of a store
     // with no data.
@@ -167,6 +169,10 @@ pub fn run_seed_full(
 /// A header with no branch is a seed that a crash stopped (see
 /// `header::has_data`), and the same seed goes on.
 fn has_branch(store: &Path) -> std::io::Result<bool> {
+    if crate::store_spec::StoreSpec::is_s3(store) {
+        let engine = crate::store_spec::engine_store(store)?;
+        return Ok(!engine.list_branches("", None, 1).map_err(|e| std::io::Error::other(chunk_store::engine::map_err(e)))?.is_empty());
+    }
     match std::fs::read_dir(store.join("branch")) {
         Ok(mut entries) => Ok(entries.next().transpose()?.is_some()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),

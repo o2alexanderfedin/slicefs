@@ -99,3 +99,12 @@ jobs:
 
       - name: The daemon has no S3, async or TLS crate
         run: scripts/storage-s3/check-daemon.sh
+
+      # The second build (plan 41-25): slicefs-cli with the feature s3. Its tests
+      # that need an S3 server are ignored here; the emulator lane runs them
+      # (.github/workflows/storage-s3.yml).
+      - name: slicefs-cli builds with --features s3
+        run: cargo build -p slicefs-cli --features s3
+
+      - name: slicefs-cli tests with --features s3
+        run: cargo test -p slicefs-cli --features s3 --test store_spec_tests --test s3_front_tests

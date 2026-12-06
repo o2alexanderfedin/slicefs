@@ -35,6 +35,14 @@ use crate::header::{self, Header, Want};
 /// call it before the header check, so that they make nothing on
 /// such a path. `seed` and `mount` make new stores and do not call it.
 pub fn require_store(store: &Path) -> Result<(), String> {
+    if crate::store_spec::StoreSpec::is_s3(store) {
+        // An S3 store has no folders: it is a store when it has a tag or a branch.
+        return match header::has_data(store) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!("store not found at {}: it has no tag and no branch", store.display())),
+            Err(e) => Err(e.to_string()),
+        };
+    }
     // An old store has a FORMAT file: it is a store, and the header check says
     // that this SliceFS does not read it.
     if ["pack", "name", "branch"].iter().any(|d| store.join(d).is_dir()) || store.join(FORMAT_FILE).is_file() {
@@ -311,10 +319,24 @@ pub fn fs_space(path: &Path) -> Option<(u64, u64)> {
 /// process would remove.
 pub const REHASH_TMP_DIR: &str = "rehash-tmp";
 
+/// The folder of the temp files of a rehash into `store`: `rehash-tmp` in the
+/// store directory, and for an S3 store (it has no directory) in `--local-dir`.
+pub fn rehash_tmp_dir(store: &Path) -> std::path::PathBuf {
+    rehash_tmp_dir_in(store, &crate::store_spec::local_home(store))
+}
+
+/// [`rehash_tmp_dir`] with the home of this machine given.
+pub(crate) fn rehash_tmp_dir_in(store: &Path, home: &Path) -> std::path::PathBuf {
+    if crate::store_spec::StoreSpec::is_s3(store) {
+        return home.join(REHASH_TMP_DIR);
+    }
+    store.join(REHASH_TMP_DIR)
+}
+
 /// Remove `<store>/rehash-tmp` with all its files; no such directory is no
 /// error.
 pub fn remove_rehash_tmp(store: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(store.join(REHASH_TMP_DIR)) {
+    match std::fs::remove_dir_all(rehash_tmp_dir(store)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
@@ -360,7 +382,7 @@ pub fn open_copy_target(
     let header = header::check_copy_target(store)?;
     let hasher = hasher_of(store, Some(&header))?;
     let opts = front_options(hasher, Some(&header), false);
-    let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    let es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
     let local = local.map_or_else(|| default_local_dir(store), Path::to_path_buf);
     // The copy has its own node id, so its leases have a proof of their own.
     let take = storage_engine::OpenOptions { store_id: header.node(), ..storage_engine::OpenOptions::default() };
@@ -406,20 +428,25 @@ fn open_parsed_with(
     if let Some(level) = zstd_level {
         opts.zstd_level = level;
     }
-    let cs = ChunkStore::open(store, opts).map_err(std::io::Error::other)?;
+    let cs = crate::store_spec::open_chunk_store(store, opts).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), salt))
 }
 
 /// The directory of this machine that holds the write log (the journal of the
 /// branch) when `--local-dir` gives none: `local` in the store directory.
 pub fn default_local_dir(store: &Path) -> std::path::PathBuf {
+    if crate::store_spec::StoreSpec::is_s3(store) {
+        // An S3 store has no directory: `--local-dir` is the home (a command
+        // without it was refused before this call).
+        return crate::store_spec::local_home(store);
+    }
     store.join("local")
 }
 
 /// The journal folder of a branch open: `local` (the argument), else
 /// `--local-dir`, else [`default_local_dir`].
 pub fn journal_dir(store: &Path, local: Option<&Path>) -> std::path::PathBuf {
-    local.or(crate::host::selected_local()).map_or_else(|| default_local_dir(store), Path::to_path_buf)
+    local.map(Path::to_path_buf).or_else(crate::host::selected_local).unwrap_or_else(|| default_local_dir(store))
 }
 
 /// The text of an engine error of a branch open.
@@ -474,7 +501,7 @@ pub fn open_branch_timed(
     }
     // The writer is made from the store of the front, so it has the hash, the
     // sizes of the profile and the level of the store.
-    let mut es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    let mut es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
     lease.apply(&mut es.t);
     let local = journal_dir(store, local);
     // The proof of a lease is salted with the id of the store (row 3 when it has none).
@@ -533,7 +560,7 @@ pub fn collector_store(store: &Path, lease: &crate::lease::LeaseSetup) -> std::i
     let header = header::read_parsed(store)?;
     let hasher = hasher_of(store, header.as_ref())?;
     let opts = front_options(hasher, header.as_ref(), false);
-    let mut es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    let mut es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
     lease.apply(&mut es.t);
     Ok(es)
 }
@@ -560,7 +587,7 @@ fn ref_map_for(store: &Path, write: bool) -> std::io::Result<metadata::names::Re
     let node = header.and_then(Header::node).ok_or_else(|| std::io::Error::other("the store header has no node line"))?;
     let hasher = hasher_of(store, header)?;
     let opts = front_options(hasher, header, false);
-    let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    let es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
     // The journal home of this machine: the sweep, `root keep` and `root delete`
     // end the lease of a writer that the proof of the lease says is dead.
     let journal = journal_dir(store, None);
@@ -578,7 +605,7 @@ pub fn copy_ref_map(store: &Path) -> std::io::Result<metadata::names::RefMap> {
     let node = header.node().ok_or_else(|| std::io::Error::other("the store header has no node line"))?;
     let hasher = hasher_of(store, Some(&header))?;
     let opts = front_options(hasher, Some(&header), false);
-    let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    let es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
     Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt))
 }
 
@@ -599,7 +626,7 @@ pub fn store_io_read_branch(
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(store, opened.header.as_ref())?;
     let opts = front_options(hasher, opened.header.as_ref(), true);
-    let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    let es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
     match storage_engine::Reader::open_branch(&es, branch, false) {
         Ok(reader) => {
             let commit = reader.commit().clone();
@@ -648,7 +675,7 @@ pub fn store_io_read_branch_held(
 /// `lease`: what a poll of a branch head reads (`Store::branch`). No pack is
 /// read and nothing is written.
 pub fn engine_store_for_read(store: &Path, lease: &crate::lease::LeaseSetup) -> std::io::Result<storage_engine::Store> {
-    let mut es = chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?;
+    let mut es = crate::store_spec::engine_store(store)?;
     lease.apply(&mut es.t);
     Ok(es)
 }
@@ -666,7 +693,7 @@ fn store_io_read_held(
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(store, opened.header.as_ref())?;
     let opts = front_options(hasher, opened.header.as_ref(), true);
-    let mut es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    let mut es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
     lease.apply(&mut es.t);
     let reader = open(&es, name, hold).map_err(|e| match e {
         // The kind says "not there": a caller (a following mount) tells it
@@ -724,7 +751,7 @@ fn open_read_only_with_salt(store: &Path) -> std::io::Result<(Content, Option<[u
     let opened = header::check(store, Want::Read)?;
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(store, opened.header.as_ref())?;
-    let cs = ChunkStore::read_only_dir(store, front_options(hasher, opened.header.as_ref(), true)).map_err(std::io::Error::other)?;
+    let cs = crate::store_spec::open_chunk_store(store, front_options(hasher, opened.header.as_ref(), true)).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), salt))
 }
 

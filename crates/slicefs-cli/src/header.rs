@@ -33,7 +33,6 @@
 use std::io::Read;
 use std::path::Path;
 
-use chunk_store::engine::dir_store;
 use chunk_store::{hasher_by_tag, ChunkProfile, ObjectHasher, DEFAULT_HASHER};
 use metadata::kinds::{K_CHUNK, K_FORMAT};
 use storage_engine::{Reader, Store, Writer};
@@ -542,6 +541,11 @@ fn engine_io(e: storage_engine::Error) -> std::io::Error {
 /// Refuse a directory that has a `FORMAT` file: the header of an older
 /// SliceFS. The message names the number in the first line of the file.
 fn refuse_format_file(store: &Path) -> std::io::Result<()> {
+    // An S3 store is of the engine format only: a FORMAT file is a file of a
+    // directory.
+    if crate::store_spec::StoreSpec::is_s3(store) {
+        return Ok(());
+    }
     let f = match std::fs::File::open(store.join(FORMAT_FILE)) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -567,10 +571,17 @@ fn refuse_format_file(store: &Path) -> std::io::Result<()> {
 pub fn read(store: &Path) -> std::io::Result<Option<String>> {
     refuse_format_file(store)?;
     // `dir_store` makes the engine directories, so it comes last.
-    if !store.join("name").is_dir() {
+    if !has_engine_dirs(store) {
         return Ok(None);
     }
-    read_text(store, &dir_store(store).map_err(std::io::Error::other)?)
+    read_text(store, &crate::store_spec::engine_store(store)?)
+}
+
+/// True when `store` can hold an engine store: a directory with the directory
+/// `name/` (a read makes nothing in any other directory), or an S3 store (a
+/// read of a store that is not there finds no tag).
+fn has_engine_dirs(store: &Path) -> bool {
+    crate::store_spec::StoreSpec::is_s3(store) || store.join("name").is_dir()
 }
 
 /// The header text of the engine store `engine` (`None`: the tag
@@ -615,10 +626,10 @@ pub fn read_parsed(store: &Path) -> std::io::Result<Option<Header>> {
 /// exists. A directory with no engine store is not done. An engine error is an
 /// error, never "not done".
 pub fn rehash_done(store: &Path) -> std::io::Result<bool> {
-    if !store.join("name").is_dir() {
+    if !has_engine_dirs(store) {
         return Ok(false);
     }
-    rehash_done_in(&dir_store(store).map_err(std::io::Error::other)?)
+    rehash_done_in(&crate::store_spec::engine_store(store)?)
 }
 
 /// [`rehash_done`] for an engine store.
@@ -990,6 +1001,11 @@ pub fn check_copy_target(store: &Path) -> std::io::Result<Header> {
 /// new. A missing or empty directory is no data. Reads one entry of each, not
 /// the full list.
 pub fn has_data(store: &Path) -> std::io::Result<bool> {
+    if crate::store_spec::StoreSpec::is_s3(store) {
+        // The same two spaces, through the engine: one tag or one branch.
+        let engine = crate::store_spec::engine_store(store)?;
+        return Ok(!engine.list_tags("", None, 1).map_err(engine_io)?.is_empty() || !engine.list_branches("", None, 1).map_err(engine_io)?.is_empty());
+    }
     for dir in ["segments", "name", "branch"] {
         match std::fs::read_dir(store.join(dir)) {
             Ok(mut entries) => {
@@ -1012,6 +1028,10 @@ pub fn has_data(store: &Path) -> std::io::Result<bool> {
 /// make the store in it. A directory with any other entry is somebody's own.
 pub fn only_engine_leftovers(store: &Path) -> std::io::Result<bool> {
     const ENGINE_DIRS: [&str; 8] = ["pack", "name", "lease", "gc", "branch", "moved", "temp", "local"];
+    if crate::store_spec::StoreSpec::is_s3(store) {
+        // A prefix of a bucket has no folder entries: only the data counts.
+        return Ok(!has_data(store)?);
+    }
     for entry in std::fs::read_dir(store)? {
         let entry = entry?;
         let is_dir = entry.file_type()?.is_dir();
@@ -1066,7 +1086,7 @@ impl Drop for Flock {
 fn try_store_lock(store: &Path, shared: bool) -> std::io::Result<Option<StoreLock>> {
     const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
     const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);
-    let dir = Flock(std::fs::File::open(store)?);
+    let dir = Flock(lock_file(store)?);
     let start = std::time::Instant::now();
     loop {
         let r = if shared { dir.0.try_lock_shared() } else { dir.0.try_lock() };
@@ -1075,6 +1095,28 @@ fn try_store_lock(store: &Path, shared: bool) -> std::io::Result<Option<StoreLoc
             r => return lock_result(dir, r),
         }
     }
+}
+
+/// The file that holds the store lock: the store directory itself, and for an
+/// S3 store (it has no directory) the file `store.lock` in `--local-dir`. The
+/// lock is then a lock of this machine for this folder.
+fn lock_file(store: &Path) -> std::io::Result<std::fs::File> {
+    lock_file_in(store, &crate::store_spec::local_home(store))
+}
+
+/// [`lock_file_in`] for the tests of `store_spec`.
+#[cfg(test)]
+pub(crate) fn lock_file_in_for_test(store: &Path, home: &Path) -> std::io::Result<std::fs::File> {
+    lock_file_in(store, home)
+}
+
+/// [`lock_file`] with the home of this machine given.
+fn lock_file_in(store: &Path, home: &Path) -> std::io::Result<std::fs::File> {
+    if !crate::store_spec::StoreSpec::is_s3(store) {
+        return std::fs::File::open(store);
+    }
+    std::fs::create_dir_all(home)?;
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(home.join("store.lock"))
 }
 
 fn lock_result(dir: Flock, r: Result<(), std::fs::TryLockError>) -> std::io::Result<Option<StoreLock>> {
@@ -1149,8 +1191,10 @@ fn create_with(store: &Path, hasher: &dyn ObjectHasher, profile: ChunkProfile, s
 /// `hasher`. The first step of a new store: no tree is written before it.
 fn install_new(store: &Path, hasher: &'static dyn ObjectHasher, text: &str) -> std::io::Result<()> {
     refuse_format_file(store)?;
-    std::fs::create_dir_all(store)?;
-    let mut engine = dir_store(store).map_err(std::io::Error::other)?;
+    if !crate::store_spec::StoreSpec::is_s3(store) {
+        std::fs::create_dir_all(store)?;
+    }
+    let mut engine = crate::store_spec::engine_store(store)?;
     engine.hasher = hasher;
     create_text(store, &engine, text)
 }
@@ -1206,6 +1250,7 @@ fn already_exists(store: &Path) -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chunk_store::engine::dir_store;
 
     /// Make the header `text` in `dir` (a store that is new), with the hash
     /// that its `hash` line names.
@@ -2069,6 +2114,7 @@ mod tests {
 #[cfg(kani)]
 mod proofs {
     use super::*;
+    use chunk_store::engine::dir_store;
 
     // Bound: names up to 8 bytes (the real limit is 64; the loops are the same).
     #[kani::proof]

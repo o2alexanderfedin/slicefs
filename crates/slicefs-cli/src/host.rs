@@ -8,7 +8,7 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
 /// What the command line chose (`--branch`, `--local-dir`, `--machine-id-file`).
 struct Selected {
@@ -17,38 +17,49 @@ struct Selected {
     machine_id_file: Option<PathBuf>,
 }
 
-/// Set once by `main`.
-static SELECTED: OnceLock<Selected> = OnceLock::new();
+/// Set by `main`, once. A process is one machine: the choice holds for its
+/// whole life. (A test that plays two machines in one process sets it again
+/// between the two; see [`select`].)
+static SELECTED: RwLock<Option<Selected>> = RwLock::new(None);
+
+/// Reads the choice (a poisoned lock holds a value that is still whole: the
+/// writer only replaces it).
+fn chosen<T>(f: impl FnOnce(&Selected) -> Option<T>) -> Option<T> {
+    SELECTED.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(f)
+}
 
 /// The variable that names the machine id file when `--machine-id-file` is not
 /// there.
 pub const MACHINE_ID_FILE_VAR: &str = "SLICEFS_MACHINE_ID_FILE";
 
 /// Sets the branch, the journal directory and the machine id file of every
-/// command of this process. A second call changes nothing. A test that does not
-/// call it gets the default branch and the default directory.
+/// command of this process. `main` calls it once. A second call replaces the
+/// choice: a test that plays two machines of one store (each has its own
+/// `--local-dir`) calls it between the two, and runs one such test at a time. A
+/// test that does not call it gets the default branch and the default
+/// directory.
 pub fn select(branch: Option<String>, local: Option<PathBuf>, machine_id_file: Option<PathBuf>) {
-    let _ = SELECTED.set(Selected { branch, local, machine_id_file });
+    *SELECTED.write().unwrap_or_else(|e| e.into_inner()) = Some(Selected { branch, local, machine_id_file });
 }
 
 /// The branch that a command works on: `--branch`, else [`default_branch`].
 pub fn selected_branch() -> io::Result<String> {
-    match SELECTED.get().and_then(|s| s.branch.as_deref()) {
-        Some(b) => Ok(b.to_owned()),
+    match chosen(|s| s.branch.clone()) {
+        Some(b) => Ok(b),
         None => default_branch(),
     }
 }
 
 /// The journal directory that `--local-dir` named (`None`: `local` in the
 /// store directory).
-pub fn selected_local() -> Option<&'static Path> {
-    SELECTED.get().and_then(|s| s.local.as_deref())
+pub fn selected_local() -> Option<PathBuf> {
+    chosen(|s| s.local.clone())
 }
 
 /// The file that names the machine id: `--machine-id-file`, else the value of
 /// `SLICEFS_MACHINE_ID_FILE`. The only read of that variable.
 pub fn machine_id_file() -> Option<PathBuf> {
-    machine_id_file_of(SELECTED.get().and_then(|s| s.machine_id_file.as_deref()), std::env::var_os(MACHINE_ID_FILE_VAR))
+    machine_id_file_of(chosen(|s| s.machine_id_file.clone()).as_deref(), std::env::var_os(MACHINE_ID_FILE_VAR))
 }
 
 /// [`machine_id_file`] from the two values: the option wins over the variable,

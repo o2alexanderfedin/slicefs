@@ -89,6 +89,14 @@ pub trait SharedPacks: Send + Sync {
     /// is sent one time. After Ambiguous the pack can be there or can come
     /// later, and the caller never uses the name again.
     fn write(&self, name: PackName, data: &[u8]) -> Result<()>;
+    /// [`SharedPacks::write`] for a pack that the caller holds in an `Arc`. A
+    /// backend that sends the bytes later than the call, or that must keep a
+    /// copy for a new try (S3), can keep the `Arc` and make no copy of its own:
+    /// the memory of a pack is then one buffer, not one for each upload that
+    /// runs at the same time. The default writes through `write`.
+    fn write_shared(&self, name: PackName, data: std::sync::Arc<Vec<u8>>) -> Result<()> {
+        self.write(name, &data)
+    }
     /// Fills the buffer from `off`, or gives fewer bytes at the end. NotFound
     /// is certain.
     fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> Result<usize>;

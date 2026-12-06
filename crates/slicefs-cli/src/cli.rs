@@ -53,7 +53,8 @@ pub struct Cli {
     /// The directory of this machine that holds the write log (the journal of
     /// the branch). Default: `local` in the store directory. It must be a
     /// directory on a local file system of this machine: the journal lock is a
-    /// flock, and a flock over NFS or SMB is not reliable.
+    /// flock, and a flock over NFS or SMB is not reliable. A store
+    /// `s3://BUCKET/PREFIX` has no directory of its own: it needs this option.
     #[arg(long, global = true, value_name = "DIR")]
     pub local_dir: Option<std::path::PathBuf>,
 
@@ -66,6 +67,33 @@ pub struct Cli {
     /// gives the same when this option is not there.
     #[arg(long, global = true, value_name = "FILE")]
     pub machine_id_file: Option<std::path::PathBuf>,
+
+    /// The URL of an S3 server that is not Amazon (for a store
+    /// `s3://BUCKET/PREFIX`; the s3 feature of the build). It must have no
+    /// user name and no password. The login is the standard one of AWS (the
+    /// variables AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, a profile, and so
+    /// on); this program never takes a key as an option.
+    #[arg(long, global = true, value_name = "URL")]
+    pub s3_endpoint: Option<String>,
+
+    /// The region of the bucket of an S3 store. Default: AWS_REGION, or the
+    /// profile.
+    #[arg(long, global = true, value_name = "REGION")]
+    pub s3_region: Option<String>,
+
+    /// Put the bucket into the path of the URL, not into the name of the host
+    /// (most S3 servers that are not Amazon need this).
+    #[arg(long, global = true)]
+    pub s3_path_style: bool,
+
+    /// Plain HTTP also to another host than this one. Anybody on the way can
+    /// then read and change the data: use it only toward a test server.
+    #[arg(long, global = true)]
+    pub s3_allow_http: bool,
+
+    /// A file with more certificates to trust for an S3 server.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub s3_ca_file: Option<std::path::PathBuf>,
 
     #[command(subcommand)]
     pub command: Cmd,
@@ -658,6 +686,32 @@ impl Cmd {
                 expire_secs: *dirty_expire,
             }),
             _ => None,
+        }
+    }
+
+    /// The stores that the command names (a store is a directory or
+    /// `s3://BUCKET/PREFIX`). `main` checks each one before the command runs
+    /// ([`crate::store_spec::check_stores`]).
+    pub fn stores(&self) -> Vec<&std::path::Path> {
+        fn root(c: &RootCmd) -> &std::path::Path {
+            match c {
+            RootCmd::Create { store, .. }
+            | RootCmd::List { store, .. }
+            | RootCmd::Set { store, .. }
+            | RootCmd::Unset { store, .. }
+            | RootCmd::Clone { store, .. }
+            | RootCmd::Keep { store, .. }
+            | RootCmd::Delete { store, .. }
+            | RootCmd::Log { store, .. }
+            | RootCmd::Commit { store, .. } => store.as_path(),
+            }
+        }
+        match self {
+            Cmd::Mount { store, .. } | Cmd::Seed { store, .. } | Cmd::Gc { store, .. } | Cmd::Stats { store } | Cmd::Scrub { store } => vec![store.as_path()],
+            Cmd::Unmount { store, .. } => store.iter().map(PathBuf::as_path).collect(),
+            Cmd::Rehash { src, dst, .. } => std::iter::once(src.as_path()).chain(dst.iter().map(PathBuf::as_path)).collect(),
+            Cmd::Root { cmd } => vec![root(cmd)],
+            Cmd::Pin { cmd: PinCmd::Add { store, .. } | PinCmd::List { store } | PinCmd::Rm { store, .. } } => vec![store.as_path()],
         }
     }
 }

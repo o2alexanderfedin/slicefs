@@ -85,7 +85,7 @@ pub(crate) fn recovery_line(stats: &ReplayStats, branch: &str) -> String {
 /// the branch again afterwards.
 pub(crate) fn recover_pending_log(store: &Path, opts: &RecoverOpts) -> Result<Option<Recovered>, Box<dyn Error>> {
     let branch = crate::host::selected_branch()?;
-    let (io, log) = crate::mount::open_branch_io(store, &branch, crate::host::selected_local(), opts.hash, opts.meta_cache_size, Some(opts.zstd_level))?;
+    let (io, log) = crate::mount::open_branch_io(store, &branch, crate::host::selected_local().as_deref(), opts.hash, opts.meta_cache_size, Some(opts.zstd_level))?;
     let cs = Arc::clone(io.lock().unwrap().store());
     let state = crate::mount::read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log));
     let recovered = match state {

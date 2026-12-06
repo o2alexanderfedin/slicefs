@@ -1,6 +1,7 @@
 #!/bin/bash
-# The tests of crates/storage-s3 on real S3 servers in Docker (S3-02). The
-# servers listen on 127.0.0.1 only, on a free port, with test keys.
+# The tests of crates/storage-s3, of storage-cli and of slicefs-cli (feature s3)
+# on real S3 servers in Docker (S3-02). The servers listen on 127.0.0.1 only, on
+# a free port, with test keys.
 #
 #   emulator.sh test [server...]   run the ignored tests (default: both servers)
 #
@@ -12,12 +13,14 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 access=storage-access-key
 secret=storage-secret-key
+# The test file of slicefs-cli that runs on the servers.
+front=s3_front_tests
 
 # VersityGW 1.11.0 and RustFS 1.0.7, by the digest of the multi-platform index.
 versitygw_image=versity/versitygw@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
 rustfs_image=rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
 
-usage() { sed -n '2,10p' "${BASH_SOURCE[0]}" >&2; exit 2; }
+usage() { sed -n '2,11p' "${BASH_SOURCE[0]}" >&2; exit 2; }
 
 create() {
   case "$1" in
@@ -49,6 +52,12 @@ run() {
   # 16 writer processes, collectors and readers, and some are killed.
   PROCESS_SECONDS="${PROCESS_SECONDS:-30}" cargo +"$RUST_STABLE" test --locked -p storage-cli \
     --test processes -- --ignored --nocapture --exact an_s3_server </dev/null
+  # SliceFS on the server (plan 41-25): slicefs logs in with the standard chain
+  # of AWS only, so the keys of the lane are exported under those names for this
+  # run. The 1 GiB test is long and is skipped by name.
+  AWS_ACCESS_KEY_ID="$access" AWS_SECRET_ACCESS_KEY="$secret" AWS_REGION=us-east-1 \
+    cargo +"$RUST_STABLE" test --locked -p slicefs-cli --features s3 --test "$front" \
+    -- --ignored --nocapture --test-threads 1 --skip 1gib </dev/null
 }
 
 [ "${1:-}" = test ] || usage
@@ -63,6 +72,7 @@ need_toolchain "$RUST_STABLE"
 cd "$REPO"
 # Build first, so no server waits for the compiler.
 cargo +"$RUST_STABLE" test --locked -p storage-s3 -p storage-cli --no-run </dev/null
+cargo +"$RUST_STABLE" test --locked -p slicefs-cli --features s3 --test "$front" --no-run </dev/null
 failed=0
 for s in "${servers[@]}"; do
   # Not in an `if`: that would switch off `set -e` in the subshell.

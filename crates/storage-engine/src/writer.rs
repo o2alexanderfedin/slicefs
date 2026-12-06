@@ -990,7 +990,7 @@ impl Writer {
                 num,
                 len,
             };
-            let wrote = self.store.packs.write(name, &job.data);
+            let wrote = self.store.packs.write_shared(name, Arc::clone(&job.data));
             let mut st = self.state();
             st.writing.remove(&num);
             match wrote {

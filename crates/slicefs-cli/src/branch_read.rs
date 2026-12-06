@@ -36,7 +36,7 @@ pub fn read_branch(store: &Path, branch: &str) -> Result<BranchState, Box<dyn Er
     let (io, commit) = crate::content::store_io_read_branch(store, branch)?;
     let cs = std::sync::Arc::clone(io.store());
     let mut state = read_branch_state(&cs, commit.as_ref(), None)?;
-    let local = crate::host::selected_local().map_or_else(|| crate::content::default_local_dir(store), Path::to_path_buf);
+    let local = crate::host::selected_local().unwrap_or_else(|| crate::content::default_local_dir(store));
     let dir = storage_engine::DirHome::new(&local).journal_path(branch).map_err(|e| format!("the journal of the branch {branch}: {e}"))?;
     if dir.is_dir() {
         let from = commit.as_ref().and_then(|c| c.cover).map_or(0, |(_, lsn)| lsn);
