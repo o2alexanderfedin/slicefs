@@ -79,8 +79,9 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Cmd::Gc { store, .. } => {
-            if let Err(e) = gc::run_gc(&store) {
+        Cmd::Gc { store, grace, name_grace, stay, .. } => {
+            let opts = gc::GcOptions { grace: std::time::Duration::from_secs(grace), name_grace: std::time::Duration::from_secs(name_grace), stay: std::time::Duration::from_secs(stay), ..gc::GcOptions::default() };
+            if let Err(e) = gc::run_gc(&store, &opts) {
                 if json {
                     eprintln!("{}", json_error(&*e));
                 } else {

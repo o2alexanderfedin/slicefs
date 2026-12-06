@@ -1,0 +1,109 @@
+//! The engine collector in SliceFS.
+//!
+//! `slicefs gc` and the collector thread of a mount call [`run_collect`]. It is
+//! [`storage_engine::collect`] with [`metadata::refs::SliceRefs`], so the
+//! collector and the writers of the nodes agree on the links of each object.
+//! Only the engine deletes objects. It does so by the protocol of
+//! `docs/design/storage-many-writers.md` (condemn, doom, grace, lease checks),
+//! which is safe beside live writers of this and of other machines. This module
+//! takes no lock of SliceFS.
+//!
+//! One engine round frees what no ref and no lease reaches, copies the live
+//! part of a pack that is one fifth dead, and puts small packs together. A
+//! copy can make more to free, so [`run_rounds`] goes on until a round does
+//! nothing.
+
+use std::time::Duration;
+
+use storage_engine::{Collected, CollectOptions, Error, Result, Store};
+
+/// What a round says when another collector runs.
+pub const BUSY_NOTE: &str = "gc: another collector runs; this round is skipped";
+
+/// The most rounds that one [`run_rounds`] does when nothing says to stop
+/// earlier: a round that frees or copies can make more to do, but a store that
+/// keeps changing must not hold the command for ever.
+const MOST_ROUNDS: usize = 16;
+
+/// Runs one round of the engine collector with the links of SliceFS.
+///
+/// # Errors
+///
+/// `CollectorBusy` when another collector runs. After each error the store is
+/// whole, and the next call goes on.
+pub fn run_collect(store: &Store, opts: &CollectOptions) -> Result<Collected> {
+    storage_engine::collect(store, &metadata::refs::SliceRefs, opts)
+}
+
+/// The result of one round that did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Round {
+    /// The round ran to its end.
+    Done(Collected),
+    /// Another collector runs: this round is skipped.
+    Busy,
+}
+
+/// [`run_collect`], with a busy collector as a result and not as an error.
+pub fn round(store: &Store, opts: &CollectOptions) -> Result<Round> {
+    match run_collect(store, opts) {
+        Ok(c) => Ok(Round::Done(c)),
+        Err(Error::CollectorBusy) => Ok(Round::Busy),
+        Err(e) => Err(e),
+    }
+}
+
+/// The line that tells what a round did.
+pub fn round_line(c: &Collected) -> String {
+    format!(
+        "gc: freed {} packs, {} bytes; copied {} bytes; expired {}; names freed {}; damaged {}; missing {}",
+        c.packs, c.bytes, c.copied, c.expired, c.tombstones, c.damaged, c.missing
+    )
+}
+
+/// True when a round changed the store (it freed, copied, ended a dead lease
+/// or freed a name). The next round can then find more.
+fn worked(c: &Collected) -> bool {
+    c.packs > 0 || c.copied > 0 || c.expired > 0 || c.tombstones > 0
+}
+
+/// Runs rounds until one does nothing, at most [`MOST_ROUNDS`], and then for
+/// `stay` more (a round that does nothing waits `Tuning::poll` first). Each
+/// round says one line. A busy collector says [`BUSY_NOTE`] and counts as a
+/// round that did nothing. The result has the sums; `damaged` and `missing`
+/// are those of the last round (they count the state, not the work).
+///
+/// # Errors
+///
+/// The first error of a round. The store is whole after it.
+pub fn run_rounds(store: &Store, opts: &CollectOptions, stay: Duration, say: &mut dyn FnMut(&str)) -> Result<Collected> {
+    let start = store.clock.now();
+    let mut all = Collected::default();
+    let mut rounds = 0;
+    loop {
+        rounds += 1;
+        let idle = match round(store, opts)? {
+            Round::Busy => {
+                say(BUSY_NOTE);
+                true
+            }
+            Round::Done(c) => {
+                say(&round_line(&c));
+                all.packs += c.packs;
+                all.bytes += c.bytes;
+                all.copied += c.copied;
+                all.expired += c.expired;
+                all.tombstones += c.tombstones;
+                (all.damaged, all.missing) = (c.damaged, c.missing);
+                !worked(&c)
+            }
+        };
+        let within = store.clock.now().saturating_sub(start) < stay;
+        match (idle, within) {
+            (true, false) => return Ok(all),
+            (true, true) => store.clock.sleep(store.t.poll),
+            (false, false) if rounds >= MOST_ROUNDS => return Ok(all),
+            (false, _) => {}
+        }
+    }
+}

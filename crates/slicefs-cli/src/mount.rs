@@ -1913,7 +1913,7 @@ mod tests {
         // A SliceFS that knows the flag: it decides the offline commands.
         header::testing::know_flag(&store, "test-ro-feature");
         let results = [
-            ("gc", crate::gc::gc_report(&store).map(drop).map_err(|e| e.to_string())),
+            ("gc", crate::gc::gc_report(&store, &crate::gc::GcOptions::default()).map(drop).map_err(|e| e.to_string())),
         ];
         for (name, r) in results {
             let err = r.err().unwrap_or_else(|| panic!("{name} is refused while a read-only mount runs"));
@@ -1923,7 +1923,7 @@ mod tests {
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         s.stop();
         assert!(!crate::stats::store_stats(&store).unwrap().mounted, "not mounted after stop");
-        crate::gc::gc_report(&store).expect("gc runs after the unmount");
+        crate::gc::gc_report(&store, &crate::gc::GcOptions::default()).expect("gc runs after the unmount");
         // A read-only mount is refused while such a command runs.
         append_line(&store, RO_FLAG_LINE);
         let held = header::lock_offline(&store).unwrap();

@@ -487,9 +487,10 @@ impl ChunkStore {
         PutCounts { puts: self.puts.load(Ordering::Relaxed), bytes: self.put_bytes.load(Ordering::Relaxed) }
     }
 
-    /// Whether a collector runs. None runs in this phase (the engine collector
-    /// is off until plan 41-21), so a GC never runs and never begins: the
-    /// state is always the same. The ref protocol of `metadata` reads it.
+    /// Whether a GC runs on this front. The front has none: the collector of
+    /// the engine (`storage_engine::collect`, run by `slicefs gc` and by the
+    /// mount thread) is safe beside the front by the leases and the holds of the
+    /// engine, so it needs no state here. The state is always the same.
     pub fn gc_state(&self) -> GcState {
         GcState { active: false, begun: 0 }
     }
