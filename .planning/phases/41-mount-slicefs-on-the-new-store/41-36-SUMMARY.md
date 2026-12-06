@@ -46,7 +46,9 @@ The pages of refs now describe the engine model of the merged code: names are en
 
 The skill `af:plain` loaded each time (it loads `writing-plainly`). Each call returned the rule text (ASD-STE100: no `-ing` forms, no perfect tenses, at most three nouns in a row, keep every fact) and **no rewrite**. As the owner order says, I applied the same rules by hand to each page and say so here. I wrote each page in a draft form first (outside the worktree), called the skill, applied the hand pass to the final text, and ran `same-facts` between the draft and the final text. What I changed by hand: `-ing` words and perfect tenses outside quoted messages and code, the table header word `Meaning`, a few long sentences, and the clause "has ended" of the tombstone rule.
 
-What I passed to the skill: for `refs-overview.md`, the first two sections and an outline of the rest (not the whole page); for `refs.md`, the first half of the page (up to the local disk part); for the stub, the whole text; for the README, the three new texts; for `roots.md`, the first sections (up to the refusal of `root set`); the `limits.md` edit is a deletion of 8 words and went with no separate call. The rest of each long page got the hand pass without the text in the call. I did not repeat the call for the rest because the result of each call was the rule text only.
+What I passed to the skill (exact text of the final page, prose only: headings and the text of tables and fenced blocks stay as they are, as the plan says): `refs-overview.md` in 2 calls (all prose); `refs.md` in 2 calls (all prose); the stub in 1 call; the README in 2 calls (the three texts, and the last link sentence is inside the bullet); `roots.md` in 4 calls (all prose; the text of the call is the prose with the tables and code blocks taken out); the `limits.md` edit in 1 call (the edit removes the words `How long a request waits` and keeps the link). After each call I did a sentence-level pass by hand on that text: sentences of more than about 25 words are split, `-ing` forms and perfect tenses outside quoted messages are gone, and the table header word `Meaning` is `What it is` or `What it means`.
+
+Two limits of the check, so that the owner can judge it: `same-facts` compares spans, numbers, link targets and code lines, not the grammar; and the texts inside the tables got no separate rewrite (a table cell that holds a message or a name stays as the code has it).
 
 ## Old-to-new map of `docs/user/roots.md`
 
@@ -104,6 +106,10 @@ All samples of command output in the pages come from the binary that I built at 
 
 **6. The PR is not merged and CI is not watched.** The order of the launcher overrides rule 8 of the plan.
 
+**7. Branch and commit rules.** The branch is `feature/41-36` (the order), not `feature/41-36-ref-docs`. The `agent-*` branch-name check of the commit protocol was skipped (as in plans 41-21 to 41-35): only the protected-branch and detached-HEAD checks ran. The commit trailer is `Claude Opus 5.5` (owner rule), not the trailer of the harness reminder.
+
+**8. [Review fix] Facts that a first draft had wrong.** A review of the first draft found: the lock `ctl/mounted.lock` is taken by a tag mount and a pin mount too (`mount.rs`: `Access::ReadWrite` with no follow setup), so the page now says "a mount takes the lock, except a `--read-only` mount"; a pin has an optional end time (README and overview said it always has one); two samples were not real output (the `root list` sample lacked the row `v1`, and the `gc:` line came from the old page); the sentence that all records end with a hash is wrong for a tombstone.
+
 ## Left stale, not in this plan
 
 `grep -ciE` of the stale words, by file (the owner is Phase 43 for the design pages named in the plan):
@@ -127,7 +133,7 @@ All samples of command output in the pages come from the binary that I built at 
 1. **A root on top of a branch.** There is no single command that makes a branch at an old commit of a branch. `root clone` and `root commit --snapshot` take only the last commit. The way that starts at an old commit is `mount --commit HASH --temp` followed by `root keep`, and it works only for a temp branch that a mount left behind: a clean unmount deletes the temp branch, and `root keep` refuses a temp branch that a live writer holds. To keep the writes of a temp mount while it runs, use `root commit <temp> --snapshot` (a tag) or `root clone <temp>` (a branch). If the owner wants `root keep` to work while the mount runs, or `root clone` to take a commit hash, that is a code change. The page says all of this in the table "A root on top of a branch".
 2. **Dead leases of other kinds.** A killed mount on this machine (same boot) is proven dead at once; after a restart it needs a machine id and one watch of `renew + poll` (32 s). A killed mount of another machine, of a copied folder, or with no boot id or store id stays a "writer" for `root list` and blocks `root keep` and `root delete` until the collector ends it after `expire` (15 min). The test `a_crashed_temp_mount_is_removed_by_the_expiry_sweep` has no `#[ignore]` now (only its child has).
 3. **A deleted name is freed only by a long collector process.** The grace of a tombstone counts on the clock of one collector process, and a new process starts again (`Another process counted: this one starts again`, `collect.rs`). `slicefs gc` with the default `--name-grace` (24 h) frees no name unless the process lives that long (I ran it: `names freed 0`, and `--name-grace 0` gave `names freed 2`). The mount thread uses `CollectOptions::default()` (24 h) and has no option for the grace. So a name of a deleted ref is in practice free only after a mount with `--gc-interval` ran for 24 h, or after `slicefs gc --name-grace SECS`. The page says so. Whether this is the wanted behavior is an owner decision.
-4. **Stale doc comments in the code (not fixed, as the order says).** They show in `slicefs --help`: `RootCmd::Delete` in `crates/slicefs-cli/src/cli.rs` says "The command frees no object: object collection is off for now" (plan 41-21 made `slicefs gc` free space); the help of `root` and `pin` says that `root list` and `pin list` ask the mount and that the mount runs the commands that change refs (only `root commit` goes through the mount; the list commands read the names); `Store::delete_tag` and `Store::delete_branch` in `crates/storage-engine/src/store.rs` say "Its name is never free again" (the collector removes a tombstone). No code bug that changes behavior was found.
+4. **Stale doc comments in the code (not fixed, as the order says).** They show in `slicefs --help`: `RootCmd::Delete` in `crates/slicefs-cli/src/cli.rs` says "The command frees no object: object collection is off for now" (plan 41-21 made `slicefs gc` free space); the help of `root` and `pin` says that `root list` and `pin list` ask the mount and that the mount runs the commands that change refs (only `root commit` goes through the mount; the list commands read the names); `Store::delete_tag` and `Store::delete_branch` in `crates/storage-engine/src/store.rs` say "Its name is never free again" (the collector removes a tombstone); the help of `root keep` says that the new branch can have "the ID of the temporary branch", but `RefMap::clone_ref` gives it a new ID (the page says a new ID). No code bug that changes behavior was found.
 5. **No option for the lease times.** The pages state the defaults of the engine `Tuning` (renew 30 s, expire 15 min, poll 2 s). I found no option in `cli.rs` to change them (a test can).
 6. **The skill `af:plain` returns rule text, not a rewrite** (see "The af:plain pass").
 
@@ -590,7 +596,7 @@ All samples of command output in the pages come from the binary that I built at 
 | 453 | docs/user/roots.md | the Ref line of a mount of a tag, a pin or a temp branch | crates/slicefs-cli/src/mount_target.rs:128 | `Some(format!("Ref: {} ({}), {}, {mode}.", info.id, info.name().unwrap_or("-"), info.kind.name()))` |
 | 454 | docs/user/roots.md | a thread renews the hold of a tag or a pin mount | crates/slicefs-cli/src/lease.rs:263 | `Self::spawn(cs, name, sink, hold_lost_text)` |
 | 455 | docs/user/roots.md | the hold lost text | crates/slicefs-cli/src/lease.rs:231 | `the hold on {name} is lost: reads of data that the collector freed fail with an error; unmount this mount` |
-| 456 | docs/user/roots.md | a writable mount takes ctl/mounted.lock; the second mount is refused with the text | crates/slicefs-cli/src/ctl.rs:216 | `is held by another process: another mount of this store runs on this machine` |
+| 456 | docs/user/roots.md | a mount takes ctl/mounted.lock, except a --read-only mount; the second mount is refused with the text | crates/slicefs-cli/src/ctl.rs:216 | `is held by another process: another mount of this store runs on this machine` |
 | 457 | docs/user/roots.md | the lock is a file in the host-local ctl folder | crates/slicefs-cli/src/ctl.rs:68 | `MOUNTED_LOCK` |
 | 458 | docs/user/roots.md | the option --commit needs --temp and conflicts with --root | crates/slicefs-cli/src/cli.rs:225 | `#[arg(long, value_name = "HASH", requires = "temp", conflicts_with = "root")]` |
 | 459 | docs/user/roots.md | the option --temp needs --commit | crates/slicefs-cli/src/cli.rs:230 | `#[arg(long, requires = "commit")]` |
@@ -653,6 +659,7 @@ All samples of command output in the pages come from the binary that I built at 
 | 516 | docs/user/roots.md | the temp mount is refused when no ref has the commit | crates/slicefs-cli/src/mount_target.rs:162 | `format!("cannot mount the commit {}: no branch, tag or pin has it in its history (a commit hash is a commit, not a tree or a file)", commit.to_hex())` |
 | 517 | docs/user/roots.md | the mount option --store names the store | crates/slicefs-cli/src/cli.rs:105 | `Mount a SliceFS store at the given mountpoint.` |
 | 518 | docs/user/roots.md | a clean unmount by SIGTERM, SIGINT or SIGHUP ends the session and runs destroy | crates/slicefs-cli/src/mount.rs:1312 | `SIGTERM, SIGINT and SIGHUP` |
+| 519 | docs/user/roots.md | a mount of a tag or a pin has write access to the store and takes the ctl lock; only a branch follow mount does not | crates/slicefs-cli/src/mount.rs:952 | `header::Access::ReadWrite if follow_setup.is_none() => Some(crate::ctl::prepare(store_path)?),` |
 
 ## af:plain
 
@@ -663,9 +670,9 @@ All samples of command output in the pages come from the binary that I built at 
 | docs/design/registry.md | stub | yes | ok |
 | docs/user/roots.md | rewritten | yes | ok |
 | README.md | paragraph | yes | ok |
-| docs/user/limits.md | link-only | n/a | n/a |
+| docs/user/limits.md | paragraph | yes | ok |
 
-`yes` means: the skill was called and its rules were applied by hand (see "The af:plain pass"). `ok` means `scripts/docs-check.py same-facts DRAFT FINAL` exited 0. The `limits.md` row is link-only: the edit removes the title of a section that does not exist now, and it adds no prose.
+`yes` means: the skill was called and its rules were applied by hand (see "The af:plain pass"). `ok` means `scripts/docs-check.py same-facts DRAFT FINAL` exited 0. The `limits.md` row is a deletion of the words `How long a request waits` from one sentence (the link stays); `same-facts` is the diff (no word is added). The README row was checked with `same-facts` on its three texts (draft against the lines of the README).
 
 ## Self-Check
 

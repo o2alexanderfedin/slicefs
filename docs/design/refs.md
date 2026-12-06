@@ -104,11 +104,11 @@ The store is a bucket and a prefix. A value is one object with the key `<prefix>
 - A plain delete has no condition.
 - A list uses the start-after parameter of the S3 list call.
 
-After an answer that is not clear, a swap reads the object and looks for its own mark. If the mark is there, the swap worked. If the old value is still there, the client sends the request again. Else another writer won.
+After an answer that is not clear, a swap reads the object and looks for its own mark. If the mark is there, the swap worked. If the old value is still there, the client sends the request again. If not, another writer won.
 
 ## The records
 
-All records start with 8 bytes that tell the kind of record, and end with 16 bytes of a BLAKE3 hash of the bytes before them. A reader refuses a record that has other magic bytes or a wrong hash.
+Each record, except a tombstone, starts with 8 bytes that tell the kind of record. It ends with 16 bytes of a BLAKE3 hash of the bytes before them. A reader refuses a record that has other magic bytes or a wrong hash.
 
 | Record | Magic bytes |
 |---|---|
@@ -118,7 +118,7 @@ All records start with 8 bytes that tell the kind of record, and end with 16 byt
 | the state of the collector | `slfsgc01` |
 | moved packs | `slfsmov1` |
 
-A tombstone is 24 bytes: `slfsdead` and the 16-byte mark of the commit that was there. A Tag record and a Branch record both use it, so a tag and a branch have the same tombstone. Each other value of a tag or a branch is longer than 24 bytes, so a list tells a tombstone by its length.
+A tombstone is 24 bytes: `slfsdead` and the 16-byte mark of the commit that was there. A Tag record and a Branch record both use it, so a tag and a branch have the same tombstone. Each other value of a tag or a branch is longer than 24 bytes, so a list finds a tombstone by its length.
 
 ### Commit
 

@@ -13,7 +13,7 @@ Every command in this page takes a store as its first argument. A store is a fol
 
 ## Names
 
-- A name is not empty, does not start with `-`, has no control character, has at most 255 bytes, and does not look like an ID (a UUID, with hyphens or as 32 hex digits). A refused name gives a message such as `the name pin/x is refused: the prefixes pin/, tmp/ and sys/ are reserved`.
+- A name has these rules. It is not empty. It does not start with `-`. It has no control character. It has at most 255 bytes. It does not look like an ID (a UUID, with hyphens or as 32 hex digits). A refused name gives a message such as `the name pin/x is refused: the prefixes pin/, tmp/ and sys/ are reserved`.
 - The prefixes `pin/`, `tmp/` and `sys/` are reserved. The store uses `sys/` for itself.
 - A name that a ref has is taken. A deleted name is also taken, until a collector run frees it (see [Space and cleanup](#space-and-cleanup)). The message is `the name feature is taken: a ref has this name, or it was deleted and the collector has not freed the name yet`.
 - A branch and a tag can have the same name. Then a command that takes a ref stops, and it lists the matches.
@@ -73,6 +73,7 @@ ID          KIND    NAME     TARGET        PARENT        CREATED               E
 01a24d45b   branch  host-a   539d79a625d0  -             2026-12-06T21:32:22Z  -                     -       -      -
 01a24d45e3  branch  feature  f27e3979751b  -             2026-12-06T21:32:35Z  -                     -       -      -
 01a24d45e5  tag     base     539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  -                     -       -      -
+01a24d45e6  tag     v1       539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  -                     -       -      -
 01a24d45e8  pin     keepme   539d79a625d0  01a24d45b21d  2026-12-06T21:32:36Z  2026-12-13T21:32:36Z  -       -      -
 ```
 
@@ -89,7 +90,7 @@ ID          KIND    NAME     TARGET        PARENT        CREATED               E
 | `FLAGS` | `mounted` when a writer has the lease. `damaged` when the note of the ref does not read. |
 | `PROPS` | The free properties, as `key=value`. |
 
-A control character in a name or a property is shown as an escape. `root list` shows the lease record. A writer that died shows as the writer and as `mounted` until an open of the branch, a command or the collector ends its lease (see [refs-overview.md](refs-overview.md#dead-leases-and-the-commands)).
+A control character in a name or a property is shown as an escape. `root list` shows the lease record. A writer that died shows as the writer and as `mounted`. This stays until an open of the branch, a command or the collector ends its lease (see [refs-overview.md](refs-overview.md#dead-leases-and-the-commands)).
 
 With `--json` (`slicefs --json root list <store>`), the command prints one object with `schema` (the value is 2) and a list `refs`. A row has `id`, `id_short`, `kind`, `name`, `engine_name`, `target` (the whole commit hash), `parent`, `created_at`, `expires_at`, `mounted`, `writer` (the whole ID or `null`), `damaged` and `props`.
 
@@ -110,7 +111,7 @@ slicefs root error: ref 01a24d45-e544-7860-9466-ef109464a0fb is a tag: a tag or 
 ```
 
 - On a mounted store, the mount runs the command. It commits the mounted branch, or prints the last commit of another ref. If the mount lost its lease, it refuses with `the lease of the branch of this mount is lost: another writer took it; a lost mount changes no ref; unmount it`.
-- On a store that no mount holds, the command first replays a journal that a crash left on the branch of this host, and commits it. It prints the `Replayed` line on stderr. If the branch of this host is not in the store, the command stops and says `give the ref`.
+- On a store that no mount holds, the command first replays a journal that a crash left on the branch of this host. Then it commits it. It prints the `Replayed` line on stderr. If the branch of this host is not in the store, the command stops and says `give the ref`.
 - With no change, it prints the hash that the ref has and writes nothing. If you gave `-m`, it prints this note on stderr: `note: ref <id> has no change since commit <hash>; the message is not stored`.
 - `-m MSG` (or `--message MSG`) sets the commit message. It has at most 65536 bytes. An empty message is no message.
 - `--snapshot` also makes a tag at the commit that the command prints, also when there was no change. It prints the ID of the tag on a second line. `--name N` names the tag.
@@ -211,7 +212,7 @@ Notes on the third way:
 - Without `--root`, the mount writes the branch of this host. The mount makes the branch if it is not there.
 - A mount of a tag, a pin or a temp branch prints one line at its start: `Ref: <id> (<name>), tag, read-only.` or `Ref: <id> (-), temp, writable.` (`<name>` is `-` for a ref with no name).
 - A thread of the mount renews the hold of a tag or a pin. If the hold is lost, the mount prints `the hold on <name> is lost: reads of data that the collector freed fail with an error; unmount this mount`.
-- A writable mount takes the lock `ctl/mounted.lock`. A second writable mount of the same store on the same machine is refused with `<store>/ctl/mounted.lock is held by another process: another mount of this store runs on this machine`. The lock is local to one machine. A second writer of the same branch on another machine is stopped by the lease of the branch.
+- A mount takes the lock `ctl/mounted.lock`, except a `--read-only` mount. A second mount of the same store on the same machine is refused with `<store>/ctl/mounted.lock is held by another process: another mount of this store runs on this machine`. The lock is local to one machine. A second writer of the same branch on another machine is stopped by the lease of the branch.
 
 ### A temp branch: `--commit HASH --temp`
 
@@ -222,7 +223,7 @@ slicefs mount --commit <hash> --temp --store <store> <mountpoint>
 This mounts the commit `<hash>` writable. It does not move a branch. It makes the temp branch `tmp/<uuid>`, with the commit as its first commit, and mounts that branch.
 
 - `<hash>` is a full commit hash of 66 hex digits. `slicefs root log <store> <ref> --json` shows full hashes.
-- The mount takes the first branch, tag or pin (in the order of the IDs) whose history has the commit, and makes the new branch from it. No object is copied. That ref is the parent of the new branch. If the commit is not the head of that ref, the mount checks it whole first, so a large state takes more time.
+- The mount takes the first branch, tag or pin (in the order of the IDs) whose history has the commit. It makes the new branch from it. No object is copied. That ref is the parent of the new branch. If the commit is not the head of that ref, the mount checks it whole first, so a large state takes more time.
 - The new branch has no name. Its end time is 24 hours after the start.
 - The writes and the commits of the mount move only the new branch.
 - `--commit` needs `--temp`, and `--temp` needs `--commit`. `--commit` cannot go with `--root`.
@@ -260,7 +261,7 @@ The mount shows a branch read-only, through a reader that holds its newest commi
 
 A pin and a temp branch can have an end time. The expiry pass deletes a pin or a temp branch whose end time is over. A branch and a tag of a user have no end time, and the pass never deletes them.
 
-- The pass runs at the start of each command that changes refs (`root create`, `root clone`, `root commit`, `root keep`, `root delete`, `pin add`, `pin rm`), at the start of a writable mount, and in `slicefs gc`.
+- The pass runs at the start of each command that changes refs (`root create`, `root clone`, `root commit`, `root keep`, `root delete`, `pin add`, `pin rm`). It also runs at the start of a writable mount, and in `slicefs gc`.
 - The pass deletes each ref by name. The engine leaves a tombstone.
 - A temp branch that a live writer has stays. The pass prints `note: expired ref <id> (<name>) stays: it is mounted`. A lease that the engine proves dead is ended first, so the pass deletes that temp branch.
 - The pass prints `note: removed expired ref <id> (<name>)` for each ref that it deletes.
@@ -284,7 +285,7 @@ Run the collector with `slicefs gc <store> [--grace SECS] [--name-grace SECS] [-
 Each round prints one line:
 
 ```
-gc: freed 3 packs, 4228269 bytes; copied 102 bytes; expired 0; names freed 0; damaged 0; missing 0
+gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 2; damaged 0; missing 0
 ```
 
 | Field | What it is |
@@ -297,7 +298,7 @@ gc: freed 3 packs, 4228269 bytes; copied 102 bytes; expired 0; names freed 0; da
 | `missing` | The live objects that no pack has. |
 
 - `--grace SECS` is the time between the choice of a pack and its delete. The default is 0.
-- `--name-grace SECS` is the time that a deleted name stays taken, on the clock of the process. The default is 24 hours. A new process starts the count again, so a run of `slicefs gc` frees a name only if the process runs for that time (use `--for SECS`) or if you give a smaller value.
+- `--name-grace SECS` is the time that a deleted name stays taken, on the clock of the process. The default is 24 hours. A new process starts the count again. So a run of `slicefs gc` frees a name only in one of two cases. The process runs for that time (use `--for SECS`). Or you give a smaller value.
 - The command takes no lock. It is safe beside mounts of this machine and of other machines. If another collector runs, the round prints `gc: another collector runs; this round is skipped`. That is not an error.
 - The exit status is 1 when a pack does not read or a live object has no pack. Run `slicefs scrub`.
 

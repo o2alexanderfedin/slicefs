@@ -8,7 +8,7 @@ A ref is a name for one commit. SliceFS names are engine names (names of the sto
 
 - A branch has one record in the space `branch/`. The record holds the head commit and the lease of the writer.
 - A tag has one record in the space `name/`. A tag is made once. Its commit does not change.
-- A pin is a tag with the name `pin/<uuid>` and an end time.
+- A pin is a tag with the name `pin/<uuid>`. A pin can have an end time.
 - A temp branch is a branch with the name `tmp/<uuid>` and an end time.
 - The prefix `sys/` is for the store itself (the format tag and the marker of a rehash). A user cannot make a name with `pin/`, `tmp/` or `sys/` at the start.
 
@@ -36,7 +36,7 @@ The option `--force-takeover` takes the branch at once, with no wait. It prints 
 
 ### Takeover of your own branch after a crash
 
-At open, the new writer compares the proof in the old lease with its own proof. The proof is a set of keyed one-way digests (BLAKE3). The store has no raw machine id, boot id, device number or inode number, and a log has none either. Each digest uses the store id and the branch name as salt, so a digest of one store does not link to a digest of another store.
+At open, the new writer compares the proof in the old lease with its own proof. The proof is a set of keyed one-way digests (BLAKE3). The store has no raw machine id, boot id, device number or inode number, and a log has none either. Each digest has the store id and the branch name as salt. So a digest of one store does not link to a digest of another store.
 
 | Case | What the open does | Code | Test |
 |---|---|---|---|
@@ -95,7 +95,7 @@ A delete of a branch or a tag leaves a tombstone (a record of 24 bytes). The tom
 - Each writer that was alive when the collector first saw the tombstone is now dead or closed.
 - The grace time is over on the clock of that one collector process. The default is 24 hours. These two conditions are the same for branch names and tag names.
 
-A new `slicefs gc` process starts the count again. So a run of `slicefs gc` frees a name only if you give a shorter time with `--name-grace SECS`, or if the process runs long (use `--for SECS`).
+A new `slicefs gc` process starts the count again. So a run of `slicefs gc` frees a name only in one of two cases. You give a shorter time with `--name-grace SECS`. Or the process runs long (use `--for SECS`).
 
 A collector runs in two ways:
 
