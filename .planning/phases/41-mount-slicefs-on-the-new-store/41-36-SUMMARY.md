@@ -145,10 +145,163 @@ status: in-progress
 | 131 | README.md | slicefs mount --root mounts a branch writable and a tag or a pin read-only | crates/slicefs-cli/src/cli.rs:216 | `a branch mounts writable, a tag or a pin` |
 | 132 | README.md | a commit names its tree root | crates/metadata/src/commit.rs:4 | `A commit names its tree root` |
 | 133 | README.md | refs and leases decide what the collector keeps | crates/storage-engine/src/collect.rs:697 | `for c in &f.lease.holds {` |
+| 134 | docs/design/refs.md | store format 10 | crates/slicefs-cli/src/header.rs:51 | `pub const FORMAT_NUMBER: u32 = 10;` |
+| 135 | docs/design/refs.md | code map: names and properties of refs are in crates/metadata/src/names.rs | crates/metadata/src/names.rs:1 | `//! SliceFS refs on engine names.` |
+| 136 | docs/design/refs.md | code map: the commit object is in crates/metadata/src/commit.rs | crates/metadata/src/commit.rs:1 | `//! The commit object: one immutable, content-addressed record per commit` |
+| 137 | docs/design/refs.md | code map: the records are in crates/storage-engine/src/record.rs | crates/storage-engine/src/record.rs:1 | `//! The small values of the protocol, and their bytes.` |
+| 138 | docs/design/refs.md | code map: operations on names are in crates/storage-engine/src/store.rs | crates/storage-engine/src/store.rs:364 | `pub fn delete_tag` |
+| 139 | docs/design/refs.md | code map: operations on names are in crates/storage-engine/src/writer.rs | crates/storage-engine/src/writer.rs:387 | `pub fn open_branch_new` |
+| 140 | docs/design/refs.md | code map: removal of tombstones is in crates/storage-engine/src/collect.rs | crates/storage-engine/src/collect.rs:526 | `fn tombstones(&mut self)` |
+| 141 | docs/design/refs.md | code map: spaces, keys and the Values trait are in crates/storage/src/shared.rs | crates/storage/src/shared.rs:143 | `pub trait Values: Send + Sync {` |
+| 142 | docs/design/refs.md | code map: values on a local disk are in crates/storage/src/shared_dir.rs | crates/storage/src/shared_dir.rs:1 | `//! A shared store in a directory of a local disk.` |
+| 143 | docs/design/refs.md | code map: values on S3 are in crates/storage-s3/src/lib.rs | crates/storage-s3/src/lib.rs:534 | `fn swap_value(&self, key: &str, expected: Option<&Version>, new: &[u8]) -> Result<Version>` |
+| 144 | docs/design/refs.md | code map: values on S3 are in crates/storage-s3/src/shared.rs | crates/storage-s3/src/shared.rs:167 | `impl Values for S3Store {` |
+| 145 | docs/design/refs.md | a SliceFS branch is an engine branch and a tag is an engine tag; the engine keeps the names | crates/metadata/src/names.rs:7 | `The engine keeps the names, so a` |
+| 146 | docs/design/refs.md | kind_of: a branch in the branch space | crates/metadata/src/names.rs:773 | `(true, _) => Some(RefKind::Branch),` |
+| 147 | docs/design/refs.md | kind_of: a name with tmp/ in the branch space is a temp branch | crates/metadata/src/names.rs:772 | `(true, n) if n.starts_with("tmp/") => Some(RefKind::Temp),` |
+| 148 | docs/design/refs.md | kind_of: a name with pin/ in the tag space is a pin | crates/metadata/src/names.rs:774 | `(false, n) if n.starts_with("pin/") => Some(RefKind::Pin),` |
+| 149 | docs/design/refs.md | kind_of: a tag in the tag space | crates/metadata/src/names.rs:775 | `(false, _) => Some(RefKind::Tag),` |
+| 150 | docs/design/refs.md | kind_of: a name with sys/ is no ref | crates/metadata/src/names.rs:771 | `(_, n) if n.starts_with("sys/") => None,` |
+| 151 | docs/design/refs.md | the format tag is sys/format | crates/slicefs-cli/src/header.rs:45 | `pub const FORMAT_TAG: &str = "sys/format";` |
+| 152 | docs/design/refs.md | the marker of a rehash is sys/rehash-done | crates/slicefs-cli/src/header.rs:49 | `pub const REHASH_DONE_TAG: &str = "sys/rehash-done";` |
+| 153 | docs/design/refs.md | a pin has the engine name pin/uuid | crates/metadata/src/names.rs:1043 | `let engine_name = format!("pin/{}", props.id);` |
+| 154 | docs/design/refs.md | a temp branch has the engine name tmp/uuid | crates/metadata/src/names.rs:966 | `let engine_name = format!("tmp/{}", props.id);` |
+| 155 | docs/design/refs.md | engine_name_of gives the name, else the text of the ID | crates/metadata/src/names.rs:1215 | `props.name.clone().unwrap_or_else(` |
+| 156 | docs/design/refs.md | check_user_name refuses the reserved prefixes | crates/metadata/src/names.rs:170 | `if RESERVED_PREFIXES.iter().any(` |
+| 157 | docs/design/refs.md | the properties are written once in the note of the commit (Props) | crates/metadata/src/names.rs:11 | `The properties of a ref are written once, when the ref is made, in the` |
+| 158 | docs/design/refs.md | a writer copies the note of its head into each new commit | crates/metadata/src/names.rs:14 | `A writer of a branch copies the note of its head` |
+| 159 | docs/design/refs.md | note layout: version byte NOTE_VERSION | crates/metadata/src/names.rs:250 | `pub const NOTE_VERSION: u8 = 1;` |
+| 160 | docs/design/refs.md | note layout table | crates/metadata/src/names.rs:31 | `(bit 0: name, bit 1: expires, bit 2: parent; other bits must be 0)` |
+| 161 | docs/design/refs.md | note layout: integers are little endian | crates/metadata/src/names.rs:24 | `//! Integers are little endian.` |
+| 162 | docs/design/refs.md | note layout: at most MAX_PROPS properties | crates/metadata/src/names.rs:244 | `pub const MAX_PROPS: usize = 64;` |
+| 163 | docs/design/refs.md | note layout: the property rows | crates/metadata/src/names.rs:37 | `key length (1), key, value length (2), value; keys in ascending order` |
+| 164 | docs/design/refs.md | a note whose kind differs from the name is damaged (fallback) | crates/metadata/src/names.rs:836 | `let why = format!("its note says {}, its name says {}", p.kind.name(), kind.name());` |
+| 165 | docs/design/refs.md | a damaged ref has the ID of its name or NIL and no other property | crates/metadata/src/names.rs:472 | `A damaged ref is listed, with` |
+| 166 | docs/design/refs.md | there are five spaces: name, lease, gc, branch, moved | crates/storage/src/shared.rs:112 | `pub enum Space {` |
+| 167 | docs/design/refs.md | the Space directory names | crates/storage/src/shared.rs:133 | `Space::Moved => "moved",` |
+| 168 | docs/design/refs.md | a value has a version, and a swap works only with the version that the value has now | crates/storage/src/shared.rs:146 | `/// Writes `new` when the version is `expected` (`None`: there is no value)` |
+| 169 | docs/design/refs.md | a tag key is the encoded name | crates/storage-engine/src/store.rs:296 | `match self.get_tag(&key_of(name)?)? {` |
+| 170 | docs/design/refs.md | the key of a lease is the ID of a writer | crates/storage-engine/src/writer.rs:417 | `&id.to_string(),` |
+| 171 | docs/design/refs.md | a branch writer puts a marker with its branch key in lease/ | crates/storage-engine/src/writer.rs:410 | `branch: Some(key.clone()),` |
+| 172 | docs/design/refs.md | the state of the collector has the key state | crates/storage-engine/src/store.rs:17 | `pub const GC_KEY: &str = "state";` |
+| 173 | docs/design/refs.md | moved/ is keyed by the encoded pack name | crates/storage-engine/src/store.rs:232 | `match self.get(Space::Moved, &encode(&pack.to_string()))? {` |
+| 174 | docs/design/refs.md | a value is at most 16 MiB | crates/storage/src/lib.rs:43 | `pub const MAX_ROOT: usize = 16 << 20;` |
+| 175 | docs/design/refs.md | a key is at most 240 bytes | crates/storage/src/shared.rs:139 | `pub const MAX_KEY: usize = 240;` |
+| 176 | docs/design/refs.md | encode keeps a-z, 0-9, _ and - | crates/storage/src/shared.rs:181 | `=> out.push(b as char),` |
+| 177 | docs/design/refs.md | encode keeps a dot except in the first place | crates/storage/src/shared.rs:182 | `b'.' if i > 0 => out.push('.'),` |
+| 178 | docs/design/refs.md | encode writes every other byte as %xx in lower case | crates/storage/src/shared.rs:183 | `_ => out.push_str(&format!("%{b:02x}")),` |
+| 179 | docs/design/refs.md | a key never differs only by case; a prefix of the text is a prefix of the key | crates/storage/src/shared.rs:175 | `No two texts have one key, also where the case of` |
+| 180 | docs/design/refs.md | example encode of B/x.1 | crates/storage/src/shared.rs:306 | `assert_eq!(encode("B/x.1"), "%42%2fx.1");` |
+| 181 | docs/design/refs.md | example: the key of a prefix is a prefix of the key | crates/storage/src/shared.rs:307 | `assert!(encode("ab/cd").starts_with(&encode("ab/")));` |
+| 182 | docs/design/refs.md | decode refuses every key that encode does not give | crates/storage/src/shared.rs:205 | `(encode(&text) == key).then_some(text)` |
+| 183 | docs/design/refs.md | the unit test named keys | crates/storage/src/shared.rs:300 | `fn keys() {` |
+| 184 | docs/design/refs.md | key_of: 1 to 240 bytes after the encoding | crates/storage-engine/src/store.rs:459 | `"a name has 1 to 240 bytes; other characters than a-z 0-9 . _ - count as 3",` |
+| 185 | docs/design/refs.md | local layout: folders of values and the version before each value | crates/storage/src/shared_dir.rs:6 | `//! name/ branch/ lease/ gc/ moved/` |
+| 186 | docs/design/refs.md | local layout: temp folder | crates/storage/src/shared_dir.rs:8 | `//! temp/                       values that are being written` |
+| 187 | docs/design/refs.md | local layout: lock files | crates/storage/src/shared_dir.rs:9 | `//! lock-pack lock-name ...     held by one change at a time` |
+| 188 | docs/design/refs.md | the version is 24 bytes before the value | crates/storage/src/shared_dir.rs:40 | `const VERSION: usize = 24;` |
+| 189 | docs/design/refs.md | the lock file of a space is lock-space | crates/storage/src/shared_dir.rs:111 | `let f = File::create(self.dir.join(format!("lock-{name}")))?;` |
+| 190 | docs/design/refs.md | swap step 1: take the lock of the space | crates/storage/src/shared_dir.rs:208 | `let _lock = self.lock(space.dir()).map_err(io_err(op))?;` |
+| 191 | docs/design/refs.md | swap step 2: compare the version; a different version is CasConflict | crates/storage/src/shared_dir.rs:210 | `if now.as_ref() != expected {` |
+| 192 | docs/design/refs.md | swap step 3: new random version, temp file temp/space | crates/storage/src/shared_dir.rs:215 | `let temp = self.dir.join("temp").join(space.dir());` |
+| 193 | docs/design/refs.md | swap step 3: write the version and the value and sync (fsync) | crates/storage/src/shared_dir.rs:220 | `self.synced(&file)` |
+| 194 | docs/design/refs.md | the sync is sync_all (fsync) | crates/storage/src/shared_dir.rs:68 | `Self::with_sync(dir, File::sync_all)` |
+| 195 | docs/design/refs.md | swap step 4: rename and sync the folder | crates/storage/src/shared_dir.rs:224 | `fs::rename(&temp, self.value(space, key))` |
+| 196 | docs/design/refs.md | a failure after the rename is Ambiguous | crates/storage/src/shared_dir.rs:226 | `StoreError::with(ErrorKind::Ambiguous, op, e)` |
+| 197 | docs/design/refs.md | swap_sure reads again after an unclear answer | crates/storage/src/shared.rs:234 | `/// A swap whose result is certain: after an unclear answer it reads, and when` |
+| 198 | docs/design/refs.md | a read (get) takes no lock | crates/storage/src/shared_dir.rs:351 | `let file = match File::open(self.value(space, key)) {` |
+| 199 | docs/design/refs.md | a list takes the lock so no swap renames a file during the list | crates/storage/src/shared_dir.rs:414 | `// No swap renames a file while the directory is read.` |
+| 200 | docs/design/refs.md | remove takes the lock and deletes the file | crates/storage/src/shared_dir.rs:384 | `match fs::remove_file(self.value(space, key)) {` |
+| 201 | docs/design/refs.md | remove_if compares the version and deletes only when it is the same | crates/storage/src/shared_dir.rs:396 | `Some((_, v)) if v != *version => Err(StoreError::new(ErrorKind::CasConflict, op)),` |
+| 202 | docs/design/refs.md | S3: a value is one object with the key prefix/space/key | crates/storage-s3/src/shared.rs:24 | `format!("{}/{}/{key}", self.prefix, space.dir())` |
+| 203 | docs/design/refs.md | S3: the mark is 24 bytes before the value | crates/storage-s3/src/lib.rs:51 | `const MARK: usize = 24;` |
+| 204 | docs/design/refs.md | S3: the mark makes the ETag new for each write | crates/storage-s3/src/lib.rs:542 | `An ETag comes from the bytes. The mark makes it new for each write.` |
+| 205 | docs/design/refs.md | S3: the version is the ETag | crates/storage-s3/src/lib.rs:554 | `Ok(Version(tag.into_bytes()))` |
+| 206 | docs/design/refs.md | S3: create is a PUT with If-None-Match: * | crates/storage-s3/src/lib.rs:548 | `None => put.if_none_match("*"),` |
+| 207 | docs/design/refs.md | S3: swap is a PUT with If-Match | crates/storage-s3/src/lib.rs:549 | `Some(tag) => put.if_match(tag),` |
+| 208 | docs/design/refs.md | S3: a delete with a version is a DELETE with If-Match | crates/storage-s3/src/shared.rs:202 | `let sent = self.rt.block_on(delete.if_match(&tag).send());` |
+| 209 | docs/design/refs.md | S3: the delete is tried again without quotes | crates/storage-s3/src/shared.rs:211 | `tag = tag.trim_matches('"').to_string();` |
+| 210 | docs/design/refs.md | S3: Unsupported when the server cannot do a conditional delete | crates/storage-s3/src/shared.rs:220 | `Some(now) if now == *version => ErrorKind::Unsupported,` |
+| 211 | docs/design/refs.md | S3: a plain delete has no condition | crates/storage-s3/src/shared.rs:187 | `self.delete("remove", &[self.value(space, key)])` |
+| 212 | docs/design/refs.md | S3: a list uses start-after | crates/storage-s3/src/shared.rs:38 | `let list = list.set_start_after(after.map(str::to_string));` |
+| 213 | docs/design/refs.md | S3: after an unclear answer the client looks for its own mark | crates/storage-s3/src/lib.rs:558 | `Some((v, version)) if v.starts_with(&mark) => Found::Mine(version),` |
+| 214 | docs/design/refs.md | S3: when the old value is still there the client sends again (Found::Free goes on) | crates/storage-s3/src/lib.rs:273 | `Ok(Found::Free) => {}` |
+| 215 | docs/design/refs.md | S3: another writer won gives CasConflict | crates/storage-s3/src/lib.rs:268 | `Ok(Found::Other) if taken == ErrorKind::CasConflict => return Err(error(taken)),` |
+| 216 | docs/design/refs.md | magic: Tag live | crates/storage-engine/src/record.rs:9 | `const TAG: &[u8; 8] = b"slfstag1";` |
+| 217 | docs/design/refs.md | magic: tombstone | crates/storage-engine/src/record.rs:10 | `const DEAD: &[u8; 8] = b"slfsdead";` |
+| 218 | docs/design/refs.md | magic: lease | crates/storage-engine/src/record.rs:11 | `const LEASE: &[u8; 8] = b"slfslse2";` |
+| 219 | docs/design/refs.md | magic: branch | crates/storage-engine/src/record.rs:12 | `const BRANCH: &[u8; 8] = b"slfsbrn2";` |
+| 220 | docs/design/refs.md | magic: gc | crates/storage-engine/src/record.rs:13 | `const GC: &[u8; 8] = b"slfsgc01";` |
+| 221 | docs/design/refs.md | magic: moved | crates/storage-engine/src/record.rs:14 | `const MOVED: &[u8; 8] = b"slfsmov1";` |
+| 222 | docs/design/refs.md | a record ends with 16 bytes of a BLAKE3 hash | crates/storage-engine/src/pack.rs:57 | `h.copy_from_slice(&blake3::hash(data).as_bytes()[..16]);` |
+| 223 | docs/design/refs.md | a reader refuses a wrong magic or a wrong hash | crates/storage-engine/src/record.rs:224 | `if short_hash(body) != *hash {` |
+| 224 | docs/design/refs.md | a tombstone has 24 bytes: slfsdead and a 16-byte mark | crates/storage-engine/src/record.rs:355 | `Tag::Dead(mark) => [&DEAD[..], &mark.to_le_bytes()].concat(),` |
+| 225 | docs/design/refs.md | TOMBSTONE is 24 bytes | crates/storage-engine/src/record.rs:18 | `pub const TOMBSTONE: u64 = 24;` |
+| 226 | docs/design/refs.md | Tag::Live and Tag::Dead are the two Tag values | crates/storage-engine/src/record.rs:350 | `Tag::Live(c) => {` |
+| 227 | docs/design/refs.md | a deleted branch uses the same tombstone (Tag::Dead) | crates/storage-engine/src/store.rs:393 | `let dead = Tag::Dead(mark).to_bytes();` |
+| 228 | docs/design/refs.md | a list tells a tombstone by its length | crates/storage-engine/src/store.rs:439 | `// A deleted one has the length of a tombstone.` |
+| 229 | docs/design/refs.md | Commit field mark | crates/storage-engine/src/record.rs:23 | `/// Random: no two commits have the same.` |
+| 230 | docs/design/refs.md | Commit field number | crates/storage-engine/src/record.rs:25 | `/// The count of the commits of a branch, from 1. 1 for a tag.` |
+| 231 | docs/design/refs.md | Commit field root | crates/storage-engine/src/record.rs:27 | `pub root: ObjectId,` |
+| 232 | docs/design/refs.md | Commit field kind | crates/storage-engine/src/record.rs:28 | `/// How to read the root, for the walk of the collector.` |
+| 233 | docs/design/refs.md | Commit field note | crates/storage-engine/src/record.rs:30 | `/// Bytes of the caller.` |
+| 234 | docs/design/refs.md | Commit field cover | crates/storage-engine/src/record.rs:32 | `/// The journal of the writer, and the position that the commit covers.` |
+| 235 | docs/design/refs.md | Commit field packs | crates/storage-engine/src/record.rs:34 | `/// The packs that have all objects of the commit. A pack that is gone has` |
+| 236 | docs/design/refs.md | Branch field last | crates/storage-engine/src/record.rs:66 | `/// The last writer, also when it closed the branch.` |
+| 237 | docs/design/refs.md | Branch field lease | crates/storage-engine/src/record.rs:68 | `/// The writer that has the branch now.` |
+| 238 | docs/design/refs.md | Branch field marks | crates/storage-engine/src/record.rs:71 | `/// The marks of the last commits.` |
+| 239 | docs/design/refs.md | a branch remembers 16 commits (MARKS) | crates/storage-engine/src/record.rs:16 | `pub const MARKS: usize = 16;` |
+| 240 | docs/design/refs.md | Lease field seq | crates/storage-engine/src/record.rs:43 | `/// Each swap raises it.` |
+| 241 | docs/design/refs.md | Lease field reader | crates/storage-engine/src/record.rs:45 | `/// A reader writes no pack and has no hits.` |
+| 242 | docs/design/refs.md | Lease field saw | crates/storage-engine/src/record.rs:47 | `/// The last round of the collector that the owner saw.` |
+| 243 | docs/design/refs.md | Lease field floor | crates/storage-engine/src/record.rs:49 | `/// The first own pack that can have unpublished data.` |
+| 244 | docs/design/refs.md | Lease field saved | crates/storage-engine/src/record.rs:51 | `/// The condemned packs that must stay.` |
+| 245 | docs/design/refs.md | Lease field holds | crates/storage-engine/src/record.rs:53 | `/// The commits that must stay.` |
+| 246 | docs/design/refs.md | Lease field committing | crates/storage-engine/src/record.rs:55 | `/// The tag that is being published, and its key.` |
+| 247 | docs/design/refs.md | Lease field branch (only a marker) | crates/storage-engine/src/record.rs:57 | `/// Only a marker: the lease is in the record of this branch.` |
+| 248 | docs/design/refs.md | Lease field alive | crates/storage-engine/src/record.rs:59 | `/// What an opener of the branch can use to tell that the writer is dead.` |
+| 249 | docs/design/refs.md | the proof has up to three digests (flag 1 or 2) | crates/storage-engine/src/record.rs:192 | `// 0: no proof. 1: `kernel_file` and `kernel`. 2: and `machine`.` |
+| 250 | docs/design/refs.md | each digest is 32 bytes | crates/storage-engine/src/record.rs:335 | `fn digest(&mut self) -> Result<[u8; 32]> {` |
+| 251 | docs/design/refs.md | make a tag: the lease steps (commit in the lease, tag made, lease forgets it) | crates/storage-engine/src/writer.rs:1263 | `/// The lease steps of a tag: the commit is in the lease, then the tag is` |
+| 252 | docs/design/refs.md | make a tag: a swap that expects no value | crates/storage-engine/src/store.rs:349 | `match swap_sure(&*self.values, Space::Name, key, None, &new) {` |
+| 253 | docs/design/refs.md | another writer finishes the tag of a dead writer (finish_tag) | crates/storage-engine/src/writer.rs:1627 | `/// Finishes the tag that a dead writer started to publish.` |
+| 254 | docs/design/refs.md | make a branch: the swap that makes the branch expects no value | crates/storage-engine/src/writer.rs:486 | `match swap_sure(&*store.values, Space::Branch, key, None, &new.to_bytes()) {` |
+| 255 | docs/design/refs.md | make a branch: a name with a record, also a deleted one, gives NameTaken | crates/storage-engine/src/writer.rs:383 | `/// Makes a new branch with no commit and its writer. The name must have no` |
+| 256 | docs/design/refs.md | commit: only this swap makes the new root visible | crates/storage-engine/src/writer.rs:1340 | `/// Commits to the branch. Only this makes the new root visible, with one` |
+| 257 | docs/design/refs.md | delete a tag swaps in a tombstone | crates/storage-engine/src/store.rs:371 | `match swap_sure(&*self.values, Space::Name, &key, Some(&version), &dead) {` |
+| 258 | docs/design/refs.md | delete a branch swaps in a tombstone | crates/storage-engine/src/store.rs:394 | `match swap_sure(&*self.values, Space::Branch, &key, Some(&version), &dead) {` |
+| 259 | docs/design/refs.md | delete a branch with a lease gives BranchBusy | crates/storage-engine/src/store.rs:389 | `if b.lease.is_some() {` |
+| 260 | docs/design/refs.md | the collector removes a tombstone with remove_if on the version that it read | crates/storage-engine/src/collect.rs:584 | `match self.store.values.remove_if(space, &key, &version) {` |
+| 261 | docs/design/refs.md | a create in between wins (CasConflict means it was made again) | crates/storage-engine/src/collect.rs:586 | `// It was made again.` |
+| 262 | docs/design/refs.md | a tombstone goes only when the grace time and the ended writers say so | crates/storage-engine/src/collect.rs:583 | `if now.saturating_sub(t.since) >= grace && self.all_ended(&t.writers)? {` |
+| 263 | docs/design/refs.md | the grace default is 24 hours | crates/storage-engine/src/collect.rs:48 | `tombstone_grace: Duration::from_secs(24 * 60 * 60),` |
+| 264 | docs/design/refs.md | the clock of one collector process | crates/storage-engine/src/collect.rs:558 | `Another process counted: this one starts again` |
+| 265 | docs/design/refs.md | the root of each engine commit is one slicefs-commit-v1 object | crates/metadata/src/commit.rs:32 | `pub const COMMIT_PREFIX: &[u8; 18] = b"slicefs-commit-v1\0";` |
+| 266 | docs/design/refs.md | commit object layout: version 1 byte | crates/metadata/src/commit.rs:35 | `pub const COMMIT_VERSION: u8 = 1;` |
+| 267 | docs/design/refs.md | commit object layout table | crates/metadata/src/commit.rs:20 | `message len` |
+| 268 | docs/design/refs.md | the tree is 33 bytes | crates/metadata/src/commit.rs:15 | `KEY_BYTES` |
+| 269 | docs/design/refs.md | the tree link is strong, the parents are weak | crates/metadata/src/commit.rs:4 | `//! A commit names its tree root (a strong link: GC keeps the tree alive),` |
+| 270 | docs/design/refs.md | the collector does not follow parents | crates/metadata/src/refs.rs:109 | `/// The tree of a commit. The parents are weak links: they are not returned,` |
+| 271 | docs/design/refs.md | the commit path writes one parent: the head before it | crates/metadata/src/store.rs:1348 | `parents: head.map(` |
+| 272 | docs/design/refs.md | limit: name of a ref 255 bytes | crates/metadata/src/names.rs:141 | `pub const MAX_NAME: usize = 255;` |
+| 273 | docs/design/refs.md | limit: a note 8192 bytes | crates/metadata/src/names.rs:253 | `pub const MAX_NOTE: usize = 8192;` |
+| 274 | docs/design/refs.md | limit: a property key is 64 bytes | crates/metadata/src/names.rs:246 | `pub const MAX_PROP_KEY: usize = 64;` |
+| 275 | docs/design/refs.md | limit: a property value is 1024 bytes | crates/metadata/src/names.rs:248 | `pub const MAX_PROP_VALUE: usize = 1024;` |
+| 276 | docs/design/refs.md | limit: the end time option `--ttl` is at most 3650 days | crates/metadata/src/names.rs:643 | `pub const MAX_TTL_SECS: u64 = 3650 * 86_400;` |
+| 277 | docs/design/refs.md | limit: a commit message is 64 KiB | crates/metadata/src/commit.rs:38 | `pub const MAX_MESSAGE: usize = 64 * 1024;` |
+| 278 | docs/design/refs.md | the option `--ttl` of pin add | crates/slicefs-cli/src/cli.rs:628 | `ttl: Option<String>,` |
+| 279 | docs/design/refs.md | RefMap::list keeps every ref in one vector | crates/metadata/src/names.rs:848 | `let mut out = Vec::new();` |
+| 280 | docs/design/refs.md | RefMap::list pushes each ref into that vector | crates/metadata/src/names.rs:854 | `out.push(info);` |
+| 281 | docs/design/registry.md | a pin is the tag pin/uuid | crates/metadata/src/names.rs:1043 | `let engine_name = format!("pin/{}", props.id);` |
+| 282 | docs/design/registry.md | a temp branch is the branch tmp/uuid | crates/metadata/src/names.rs:966 | `let engine_name = format!("tmp/{}", props.id);` |
+| 283 | docs/design/registry.md | a branch is an engine branch and a tag is an engine tag | crates/metadata/src/names.rs:3 | `A SliceFS branch is an engine branch` |
+| 284 | docs/design/registry.md | the registry is gone: refs are engine names now | crates/metadata/src/names.rs:1 | `//! SliceFS refs on engine names.` |
 
 ## af:plain
 
 | file | kind | af:plain | same-facts |
 |---|---|---|---|
 | docs/user/refs-overview.md | new | yes | ok |
+| docs/design/refs.md | new | yes | ok |
+| docs/design/registry.md | stub | yes | ok |
 | README.md | paragraph | yes | ok |

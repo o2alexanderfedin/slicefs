@@ -1,6 +1,6 @@
 # Refs, leases, holds and journals
 
-This page explains how the parts of a SliceFS store fit together: refs, writer leases, reader holds, local journals, and the rules that keep data from cleanup. The commands are in [roots.md](roots.md). The proof of the lease protocol is in [storage-many-writers.md](../design/storage-many-writers.md).
+This page explains how the parts of a SliceFS store fit together: refs, writer leases, reader holds, local journals, and the rules that keep data from cleanup. The commands are in [roots.md](roots.md). The storage format of refs is in [refs.md](../design/refs.md). The proof of the lease protocol is in [storage-many-writers.md](../design/storage-many-writers.md).
 
 ## Refs
 
