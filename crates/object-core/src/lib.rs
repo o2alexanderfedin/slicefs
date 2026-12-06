@@ -88,9 +88,9 @@ impl ChunkProfile {
     pub const DEFAULT: ChunkProfile = ChunkProfile { min: CHUNK_MIN, avg: CHUNK_AVG, max: CHUNK_MAX };
 
     /// The largest max chunk size (bytes): 16 MiB, the largest max of
-    /// fastcdc v2020. A streaming file keeps up to 2 x max bytes in its
+    /// fastcdc v2020. A streaming file keeps up to max + 1 MiB in its
     /// `FileWriter` outside the dirty budget of a mount, so this limit bounds
-    /// that at about 32 MiB per stream.
+    /// that at about 17 MiB per stream.
     pub const MAX_LIMIT: u32 = 16 << 20;
 
     /// The profile `min`/`avg`/`max` (bytes). Refused: a size that is not a
@@ -136,6 +136,15 @@ impl ChunkProfile {
         fastcdc::v2020::FastCDC::new(data, self.min, self.avg, self.max)
             .map(|c| c.offset..c.offset + c.length)
             .collect()
+    }
+
+    /// The length of the first chunk of `data`. When `data` has at least
+    /// `max` bytes, this is the length of the first range of
+    /// [`ChunkProfile::ranges`] of any longer data that starts with `data`:
+    /// FastCDC ends the first chunk within `max` bytes, so later bytes cannot
+    /// move it. Empty input gives 0.
+    pub fn first_len(&self, data: &[u8]) -> usize {
+        fastcdc::v2020::FastCDC::new(data, self.min, self.avg, self.max).next().map_or(0, |c| c.length)
     }
 
     /// The min chunk size (bytes).

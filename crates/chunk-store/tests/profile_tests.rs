@@ -75,8 +75,8 @@ fn one_inserted_byte_changes_only_the_chunks_near_it() {
 }
 
 /// The max is at most 16 MiB (`ChunkProfile::MAX_LIMIT`): a stream holds up
-/// to 2 x max bytes outside `--dirty-budget`, so the limit bounds that at
-/// about 32 MiB per streaming file. 64/256/1024 KiB and 1/4/16 MiB are
+/// to max + 1 MiB outside `--dirty-budget`, so the limit bounds that at
+/// about 17 MiB per streaming file. 64/256/1024 KiB and 1/4/16 MiB are
 /// accepted; the same shape at 2/8/32 MiB is refused only for the limit, and
 /// the message names it.
 #[test]

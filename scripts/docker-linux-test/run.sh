@@ -9,6 +9,7 @@
 # Usage: scripts/docker-linux-test/run.sh [smoke|test|all|verify|pjdfstest]   (default: all)
 #        scripts/docker-linux-test/run.sh roots-smoke   (a tag mount refuses a write; a --commit --temp mount prints its unmount line; a live root commit and root create on a writable mount; by hand, and in CI through all and smoke)
 #        scripts/docker-linux-test/run.sh bigwrite [size-MiB ...]   (#98 memory check; by hand, not in CI)
+#        scripts/docker-linux-test/run.sh limits dir|versitygw|verdict   (plan 41-27: the owner limits on the real mount, 10 GiB; LIMITS_GIB, LIMITS_PROFILE, LIMITS_WRITERS, LIMITS_FILES; by hand, not in CI; see limits.sh)
 #        scripts/docker-linux-test/run.sh s1   (spike S1 control: the probe shows request overlap on Linux; by hand)
 #        scripts/docker-linux-test/run.sh s4   (spike S4: FUSE queue depth during random writes and readahead; by hand, not in CI)
 #        scripts/docker-linux-test/run.sh s6 [files]   (spike S6: small fsynced files per WAL strategy; by hand, not in CI)
@@ -64,6 +65,7 @@ case "${1:-all}" in
       slicefs-fusetest bash -c '
         rustc -V
         cargo test -q --release -p slicefs-cli ${HARNESS_FEATURES:+--features "$HARNESS_FEATURES"} --test stress_harness -- --ignored --exact --nocapture "$@"' harness ${@+"$@"} ;;
+  limits) shift; exec "$HERE/limits.sh" "$@" ;;
   crash) exec "$HERE/crash-host.sh" "$@" ;;
   soak) exec "$HERE/crash-host.sh" "$@" ;;
   chunk-profiles-smoke)
@@ -129,5 +131,5 @@ case "${1:-all}" in
         [ "${RESUME:-0}" = 1 ] || rm -rf "$R"
         echo "# layout.sh rc=$rc"
         exit $rc' ;;
-  *) echo "usage: $0 [smoke|test|all|verify|pjdfstest] | roots-smoke | coverage | bigwrite [size-MiB ...] (by hand; not in CI) | s1 (by hand) | s4 (by hand; not in CI) | s6 [files] (by hand; not in CI) | pool-bench (by hand; not in CI) | harness <test-name> (by hand; not in CI; HARNESS_FEATURES=lock-stats for lock rows) | prolly-layout (OUT=<dir>; LAYOUT_SMOKE=1 for a small run; by hand; not in CI) | crash kill|stop (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml) | soak (CRSH-03: the long run with unmount and mount and a memory cap; by hand)"; exit 2 ;;
+  *) echo "usage: $0 [smoke|test|all|verify|pjdfstest] | roots-smoke | coverage | bigwrite [size-MiB ...] (by hand; not in CI) | limits dir|versitygw|verdict (by hand; not in CI) | s1 (by hand) | s4 (by hand; not in CI) | s6 [files] (by hand; not in CI) | pool-bench (by hand; not in CI) | harness <test-name> (by hand; not in CI; HARNESS_FEATURES=lock-stats for lock rows) | prolly-layout (OUT=<dir>; LAYOUT_SMOKE=1 for a small run; by hand; not in CI) | crash kill|stop (CRSH-01, CRSH-02: random crash rounds on a live mount; by hand, crash.yml) | soak (CRSH-03: the long run with unmount and mount and a memory cap; by hand)"; exit 2 ;;
 esac

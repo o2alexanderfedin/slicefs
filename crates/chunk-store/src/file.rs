@@ -25,9 +25,9 @@
 //! The key is the key of a full write of the same bytes.
 
 use crate::{ChunkStore, Error, ObjectId, Result, DIGEST_LEN, ID_LEN};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Most entries in a manifest node (a forced cut).
 pub const LEAF_ENTRIES: usize = 4096;
@@ -141,13 +141,44 @@ fn load_node(store: &ChunkStore, id: &ObjectId) -> Result<Node> {
 
 // ── Writer ────────────────────────────────────────────────────────────────────
 
+/// The size of a block of the write buffer of a [`FileWriter`]: 1 MiB, above
+/// the mmap threshold of the daemon allocator, so a block that goes is given
+/// back at once.
+const BLOCK: usize = 1 << 20;
+
+/// Windows above this size are copied into [`WINDOW`], so one copy of this
+/// size exists in the whole process. It is the size from which the engine
+/// compresses objects one at a time too.
+const SHARED_WINDOW_ABOVE: usize = storage_engine::BIG_OBJECT;
+
+/// The scratch of the one big chunk that is cut now. A chunk of a big-chunk
+/// profile lies in more than one block, so its bytes are copied to one place
+/// for the hash and the store. Eight writers that cut at the same time would
+/// hold eight such copies (up to 16 MiB each); this lock lets one of them
+/// hold it. The lock is held during the `put`: the compression of a big
+/// object is one at a time anyway (`storage_engine::pack::compress`).
+static WINDOW: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
 /// Streams file bytes into the store. `clone()` + `finish()` gives the key of
 /// the content written so far without ending the stream.
+///
+/// The bytes that are not cut yet are kept in blocks of 1 MiB. A clone shares
+/// the full blocks and copies the last one only (at most 1 MiB), because a
+/// write step clones the stream for each write (`SliceFsFilesystem::stream_step`):
+/// a copy of the whole buffer made each write cost as much memory as the
+/// buffer itself. A chunk is cut as soon as `max` bytes are held, since the
+/// first chunk of FastCDC ends within `max` bytes: no later byte can move it.
+/// So a stream holds at most `max` + 1 MiB (about 17 MiB at 16 MiB chunks),
+/// not 2 x `max`, and the cut chunks are the chunks of the whole data.
 #[derive(Clone, Default)]
 pub struct FileWriter {
-    /// Bytes not yet cut into chunks (less than 2 x the max chunk size of
-    /// the store profile after a write).
-    buf: Vec<u8>,
+    /// Bytes not yet cut into chunks. Every block but the last has `BLOCK`
+    /// bytes. A block is never changed once it is full.
+    blocks: VecDeque<Arc<Vec<u8>>>,
+    /// Bytes of the first block that are cut already.
+    head: usize,
+    /// Bytes held in `blocks` after `head` (less than `max` after a write).
+    held: usize,
     /// `levels[k]`: entries of the level-k node being filled.
     levels: Vec<Vec<Entry>>,
     len: u64,
@@ -169,10 +200,15 @@ impl FileWriter {
 
     /// Append `data`.
     pub fn write(&mut self, store: &ChunkStore, data: &[u8]) -> Result<()> {
-        self.buf.extend_from_slice(data);
-        self.len += data.len() as u64;
-        if self.buf.len() >= 2 * store.profile().max() as usize {
-            self.cut(store, false)?;
+        let max = store.profile().max() as usize;
+        // One block at a time, so a cut follows each block and the buffer
+        // does not grow with a big write.
+        for piece in data.chunks(BLOCK) {
+            self.append(piece);
+            self.len += piece.len() as u64;
+            if self.held >= max {
+                self.cut(store, false)?;
+            }
         }
         Ok(())
     }
@@ -188,18 +224,101 @@ impl FileWriter {
         Ok(())
     }
 
-    /// Store the chunks of `buf`. Without `all`, the last chunk stays in
-    /// `buf`: more bytes can move its end.
-    fn cut(&mut self, store: &ChunkStore, all: bool) -> Result<()> {
-        let ranges = store.profile().ranges(&self.buf);
-        let keep = if all { ranges.len() } else { ranges.len().saturating_sub(1) };
-        let mut used = 0;
-        for r in &ranges[..keep] {
-            let id = store.put(&self.buf[r.clone()])?;
-            self.push(store, 0, Entry { id, len: r.len() as u64 })?;
-            used = r.end;
+    /// Put `data` (at most `BLOCK` bytes) at the end of the buffer.
+    fn append(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            if !matches!(self.blocks.back(), Some(b) if b.len() < BLOCK) {
+                self.blocks.push_back(Arc::new(Vec::with_capacity(data.len().min(BLOCK))));
+            }
+            let Some(last) = self.blocks.back_mut() else { return };
+            let take = (BLOCK - last.len()).min(data.len());
+            match Arc::get_mut(last) {
+                Some(v) => v.extend_from_slice(&data[..take]),
+                None => {
+                    // Shared with a clone: copy this block (not the others).
+                    let mut v = Vec::with_capacity(last.len() + take);
+                    v.extend_from_slice(last);
+                    v.extend_from_slice(&data[..take]);
+                    *last = Arc::new(v);
+                }
+            }
+            self.held += take;
+            data = &data[take..];
         }
-        self.buf.drain(..used);
+    }
+
+    /// Forget the first `n` held bytes (they are in the store now).
+    fn consume(&mut self, mut n: usize) {
+        self.held -= n;
+        while n > 0 {
+            let Some(b) = self.blocks.front() else { return };
+            let left = b.len() - self.head;
+            if n >= left {
+                n -= left;
+                self.blocks.pop_front();
+                self.head = 0;
+            } else {
+                self.head += n;
+                n = 0;
+            }
+        }
+        // One partial block holds everything: drop its cut prefix, so the
+        // buffer of a small profile does not grow to a block.
+        if self.blocks.len() == 1 && self.head > 0 {
+            let head = std::mem::take(&mut self.head);
+            if let Some(b) = self.blocks.front_mut() {
+                match Arc::get_mut(b) {
+                    Some(v) => {
+                        v.drain(..head);
+                    }
+                    None => *b = Arc::new(b[head..].to_vec()),
+                }
+            }
+        }
+    }
+
+    /// Copy the first `n` held bytes into `out`.
+    fn copy_front(&self, out: &mut Vec<u8>, n: usize) {
+        out.clear();
+        let mut skip = self.head;
+        for b in &self.blocks {
+            if out.len() >= n {
+                break;
+            }
+            let part = &b[skip..];
+            out.extend_from_slice(&part[..part.len().min(n - out.len())]);
+            skip = 0;
+        }
+    }
+
+    /// Store the chunks that are final. A chunk is final when `max` bytes are
+    /// held from its start (or `all`: the data ends here). The last chunk of
+    /// the held bytes can still move, so without `all` it stays held.
+    fn cut(&mut self, store: &ChunkStore, all: bool) -> Result<()> {
+        let profile = store.profile();
+        let max = profile.max() as usize;
+        while self.held > 0 && (all || self.held >= max) {
+            let want = self.held.min(max);
+            let first = self.blocks.front().map_or(0, |b| b.len() - self.head);
+            let (id, n) = if first >= want {
+                // The window is in the first block: no copy.
+                let win = &self.blocks[0][self.head..self.head + want];
+                let n = profile.first_len(win);
+                (store.put(&win[..n])?, n)
+            } else if want <= SHARED_WINDOW_ABOVE {
+                let mut win = Vec::with_capacity(want);
+                self.copy_front(&mut win, want);
+                let n = profile.first_len(&win);
+                (store.put(&win[..n])?, n)
+            } else {
+                let mut win = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+                self.copy_front(&mut win, want);
+                let n = profile.first_len(&win);
+                (store.put(&win[..n])?, n)
+            };
+            self.consume(n);
+            self.push(store, 0, Entry { id, len: n as u64 })?;
+        }
         Ok(())
     }
 
@@ -220,7 +339,7 @@ impl FileWriter {
     /// Push an entry that is already in the store: a chunk at level 0, or a
     /// whole node at a higher level (for `splice`; `buf` must be empty).
     fn push_entry(&mut self, store: &ChunkStore, level: usize, e: Entry) -> Result<()> {
-        debug_assert!(self.buf.is_empty());
+        debug_assert!(self.held == 0);
         self.len += e.len;
         self.push(store, level, e)
     }
@@ -1408,5 +1527,120 @@ mod tests {
         assert!(bad(51, &[], 60), "keep past the base");
         assert!(bad(50, &[5..10, 0..2], 60), "unsorted ranges");
         assert!(bad(50, &[5..61], 60), "range past the new length");
+    }
+    // ── The write buffer (plan 41-27) ────────────────────────────────────────
+
+    /// Bytes of a repeatable stream that does not compress.
+    fn noise(n: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn mem_store(profile: ChunkProfile) -> ChunkStore {
+        ChunkStore::on_mem(Arc::new(MemShared::new()), Options { profile, ..Options::default() }).unwrap()
+    }
+
+    /// The key of `data` from its chunks as FastCDC cuts the whole data: no
+    /// write buffer is in this path.
+    fn oracle_key(s: &ChunkStore, data: &[u8]) -> ObjectId {
+        let mut w = FileWriter::default();
+        for r in s.profile().ranges(data) {
+            let id = s.put(&data[r.clone()]).unwrap();
+            w.push(s, 0, Entry { id, len: r.len() as u64 }).unwrap();
+        }
+        w.finish(s).unwrap()
+    }
+
+    /// Write `data` in pieces of the sizes that `next` gives. With `steps`,
+    /// each piece is written as the mount does it: into a clone, which then
+    /// replaces the writer. The held bytes must stay below `max` + 1 MiB.
+    fn key_in_pieces(s: &ChunkStore, data: &[u8], mut next: impl FnMut() -> usize, steps: bool) -> ObjectId {
+        let bound = s.profile().max() as usize + BLOCK;
+        let mut w = FileWriter::default();
+        let mut at = 0;
+        while at < data.len() {
+            let end = (at + next().max(1)).min(data.len());
+            if steps {
+                let mut c = w.clone();
+                c.write(s, &data[at..end]).unwrap();
+                w = c;
+            } else {
+                w.write(s, &data[at..end]).unwrap();
+            }
+            assert!(w.held < s.profile().max() as usize, "{} bytes held at {end}", w.held);
+            assert!(w.held + w.head <= bound + BLOCK, "{} bytes held at {end}", w.held);
+            at = end;
+        }
+        assert_eq!(w.len(), data.len() as u64);
+        w.finish(s).unwrap()
+    }
+
+    #[test]
+    fn the_key_is_the_key_of_the_whole_data_for_any_write_sizes_and_steps() {
+        let mib = |n: u32| n << 20;
+        // The zero run is longer than the max, so a chunk is cut at the max.
+        let profiles = [
+            (ChunkProfile::DEFAULT, 1 << 20, 100_000, true),
+            (ChunkProfile::new(64 << 10, 256 << 10, 1 << 20).unwrap(), 3 << 20, 1_300_000, true),
+            (ChunkProfile::new(mib(1), mib(4), mib(16)).unwrap(), 20 << 20, 17 << 20, false),
+        ];
+        for (profile, size, zeros, every_piece) in profiles {
+            let s = mem_store(profile);
+            // Noise, then a run of zeros, then noise again.
+            let (a, z) = ((size - zeros) / 2, zeros);
+            let mut data = noise(a, 1);
+            data.extend(std::iter::repeat_n(0u8, z));
+            data.extend(noise(size - a - z, 2));
+            let want = oracle_key(&s, &data);
+            let mut rnd = 7u64;
+            let mut sizes = move || {
+                rnd = rnd.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                match (rnd >> 33) % 6 {
+                    0 => 1 + (rnd >> 40) as usize % 100,
+                    1 => 4096,
+                    2 => 100_000 + (rnd >> 40) as usize % 50_000,
+                    3 => BLOCK,
+                    4 => BLOCK + 1 + (rnd >> 40) as usize % 1000,
+                    _ => 3 * BLOCK + (rnd >> 40) as usize % 7,
+                }
+            };
+            for steps in [false, true] {
+                assert_eq!(key_in_pieces(&s, &data, &mut sizes, steps), want, "{profile} steps={steps} random pieces");
+            }
+            let pieces: &[usize] = if every_piece { &[7, 4096, BLOCK, 5 * BLOCK + 3] } else { &[5 * BLOCK + 3] };
+            for &piece in pieces {
+                assert_eq!(key_in_pieces(&s, &data, || piece, true), want, "{profile} pieces of {piece}");
+            }
+            let mut one = FileWriter::default();
+            one.write(&s, &data).unwrap();
+            assert_eq!(one.finish(&s).unwrap(), want, "{profile} one write");
+        }
+    }
+
+    #[test]
+    fn a_clone_shares_the_full_blocks_and_a_writer_holds_at_most_max_and_a_block() {
+        let s = mem_store(ChunkProfile::new(1 << 20, 4 << 20, 16 << 20).unwrap());
+        let mut w = FileWriter::default();
+        // 5 MiB is below the max of 16 MiB: nothing is cut, five blocks are held.
+        w.write(&s, &noise(5 << 20, 3)).unwrap();
+        assert_eq!(w.held, 5 << 20);
+        let mut c = w.clone();
+        for (a, b) in w.blocks.iter().zip(c.blocks.iter()) {
+            assert!(Arc::ptr_eq(a, b), "a clone copied a block");
+        }
+        // A write into the clone changes no byte that the writer holds.
+        c.write(&s, &noise(100, 4)).unwrap();
+        assert_eq!(w.held, 5 << 20);
+        assert_eq!(c.held, (5 << 20) + 100);
+        // The writer never holds 16 MiB after a write: it cuts at the max.
+        w.write(&s, &noise(14 << 20, 5)).unwrap();
+        assert!(w.held < 16 << 20 && w.held + w.head <= (16 << 20) + BLOCK, "held {}", w.held);
     }
 }

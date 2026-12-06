@@ -2682,7 +2682,8 @@ impl SliceFsFilesystem {
     }
 
     /// One step of the stream of the locked cell `g` (D-02). Phase A clones
-    /// the stream (a buffer under 2 x CHUNK_MAX plus the level entries) and
+    /// the stream (it shares the full blocks of the write buffer and copies the
+    /// last one, at most 1 MiB, plus the level entries) and
     /// reads its generation. Phase B pushes zeros from the stream end up to
     /// `zeros_to`, then `bytes`, into the clone, as the cell's step with the
     /// cell unlocked (`CellGuard::run_step`; the push hook runs there; the
