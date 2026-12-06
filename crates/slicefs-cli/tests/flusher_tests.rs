@@ -840,6 +840,81 @@ fn a_commit_that_gets_the_gate_after_shutdown_does_no_commit() {
     b.check(&fs, "after reload and replay");
 }
 
+/// Issue #332, the other order: a commit that made its cut before
+/// `shutdown()` writes its nodes while the destroy work runs. The final
+/// commit waits for it (the commit lock of the metadata store), so the
+/// chunk store closes only after both. The pause hook parks the commit
+/// after its cut, with the gate released. The rebase hook tells the test
+/// when the destroy work writes the open files; only then does the commit
+/// go on. (Since #332 the parked-flusher test above always gets `Ok(None)`,
+/// so it no longer runs this order.)
+#[test]
+fn a_commit_that_finishes_during_the_destroy_work_ends_before_the_close() {
+    let _dog = watchdog(Duration::from_secs(60));
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let fs = Arc::new(common::new_fs_with(&store, WalConfig::PerOp));
+    fs.test_set_dirty_limit(2 * MIB);
+    let a = dirty_file(&fs, 1, 4 * MIB, 48);
+    let b = dirty_file(&fs, 2, 4 * MIB, 32);
+    let (cut_tx, cut_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let park = Mutex::new(Some((cut_tx, go_rx)));
+    fs.test_set_pause_hook(Some(Arc::new(move |at| {
+        if at != Pause::CommitGateReleased {
+            return;
+        }
+        let Some((cut, go)) = park.lock().unwrap().take() else { return };
+        let _ = cut.send(());
+        let _ = go.recv_timeout(Duration::from_secs(30));
+    })));
+    let (destroy_tx, destroy_rx) = mpsc::channel::<()>();
+    let destroy_tx = Mutex::new(Some(destroy_tx));
+    let weak = Arc::downgrade(&fs);
+    fs.test_set_rebase_hook(Some(Arc::new(move || {
+        if weak.upgrade().is_some_and(|f| f.is_shut_down())
+            && let Some(tx) = destroy_tx.lock().unwrap().take()
+        {
+            let _ = tx.send(());
+        }
+    })));
+    let (commit_tx, commit_rx) = mpsc::channel();
+    let commit = {
+        let fs = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            let r = timed_commit(&fs, &fs.commit_gate()).map(|t| t.is_some()).map_err(|e| e.to_string());
+            drop(fs);
+            let _ = commit_tx.send(r);
+        })
+    };
+    cut_rx.recv_timeout(Duration::from_secs(10)).expect("the commit made its cut and released the gate");
+    let (down_tx, down_rx) = mpsc::channel();
+    let down = {
+        let fs = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            let r = fs.shutdown();
+            drop(fs);
+            let _ = down_tx.send(r);
+        })
+    };
+    destroy_rx.recv_timeout(Duration::from_secs(10)).expect("the destroy work writes the open files");
+    // Only now does the commit write its nodes.
+    drop(go_tx);
+    let c = commit_rx.recv_timeout(Duration::from_secs(10)).expect("the commit ends");
+    assert_eq!(c, Ok(true), "the commit that made its cut before the shutdown is done");
+    let ok = down_rx.recv_timeout(Duration::from_secs(10)).expect("the shutdown ends");
+    assert!(ok, "the final commit of the shutdown succeeded");
+    commit.join().unwrap();
+    down.join().unwrap();
+
+    fs.test_set_pause_hook(None);
+    fs.test_set_rebase_hook(None);
+    drop(fs);
+    let fs = common::reload_and_replay(&store);
+    a.check(&fs, "after reload and replay");
+    b.check(&fs, "after reload and replay");
+}
+
 // ROADMAP criterion 3: all writers throttled while a commit waits.
 
 /// The hook type of `test_set_rebase_hook`.

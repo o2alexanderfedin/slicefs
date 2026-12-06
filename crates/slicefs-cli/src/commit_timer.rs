@@ -292,10 +292,11 @@ mod tests {
     // the gate released, so a write that comes then does not wait for the
     // commit. The pause hook stops the commit where it released the gate;
     // the test checks the state there and counts the puts, with no clock.
-    // The cut takes the dirty entries of the maps (at most `TREE_FLUSH` per
-    // map: the hot path flushes the rest), and the node writes are of the
-    // same entries, so the ratio of the two times is the CPU speed over the
-    // sync speed of the host. A test of that ratio failed on busy runners
+    // The cut takes the dirty entries of the maps (the hot path flushes a
+    // map at `TREE_FLUSH` dirty entries, but not while a commit is prepared
+    // or another flush runs), and the node writes are of the same entries,
+    // so the ratio of the two times is the CPU speed over the sync speed of
+    // the host. A test of that ratio failed on busy runners
     // (issue #332).
     #[test]
     fn a_timed_commit_writes_its_nodes_with_the_gate_released() {
