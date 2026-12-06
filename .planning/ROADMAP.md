@@ -341,7 +341,7 @@ Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 
   4. Every `MemIo` fault switch of the Phase 37 inventory is kept or re-targeted to the engine fault backend (the 2 punch switches are retired), and each has a test that fails when the fault is removed; peak RSS stays below 512 MiB and the open of a 10 GB store takes below 10 s; a crashed machine remounts its own branch without the 15 min wait (#313); the crash tests and the Docker kill tests pass; no backend call runs under `Rank::Store` or a higher lock rank; no trait method reads or writes a whole file in RAM, and the bounded-memory test passes on the local backend and on the emulator
   5. Each PR passed the full tests, clippy and the 95.00% coverage floor
 
-**Plans**: 34 plans (41-05 superseded and reverted; owner order 2026-12-04 added 41-30 to 41-34)
+**Plans**: 35 plans (41-05 superseded and reverted; owner order 2026-12-04 added 41-30 to 41-34; owner decision 2026-12-05 added 41-35 for #313)
 
 Plans:
 **Wave 1**
@@ -414,24 +414,27 @@ Plans:
 - [ ] 41-20-PLAN.md — mounts of tags, pins and temp branches; crash actor and smoke on the new refs (one PR for 41-19, 41-34 and 41-20)
 
 **Wave 22** *(blocked on Wave 21 completion)*
-- [ ] 41-21-PLAN.md — GC on the engine collector (also SHA-256 and 16 MiB chunks): slicefs gc and the mount thread; strict ledger
+- [ ] 41-35-PLAN.md — lease liveness proof (#313): a dead writer of the same kernel and journal lock, or of a restarted machine, is taken over at once; keyed digests only, no raw ids in the store
 
 **Wave 23** *(blocked on Wave 22 completion)*
-- [ ] 41-22-PLAN.md — scrub, stats and statfs on the engine; old metadata mark deleted
+- [ ] 41-21-PLAN.md — GC on the engine collector (also SHA-256 and 16 MiB chunks): slicefs gc and the mount thread; strict ledger
 
 **Wave 24** *(blocked on Wave 23 completion)*
-- [ ] 41-23-PLAN.md — the branch lease is the only writer fence: mount.lock and the writer flock deleted
+- [ ] 41-22-PLAN.md — scrub, stats and statfs on the engine; old metadata mark deleted
 
 **Wave 25** *(blocked on Wave 24 completion)*
-- [ ] 41-24-PLAN.md — read-only mounts follow another branch; open handles keep their commit
+- [ ] 41-23-PLAN.md — the branch lease is the only writer fence: mount.lock and the writer flock deleted
 
 **Wave 26** *(blocked on Wave 25 completion)*
-- [ ] 41-25-PLAN.md — S3 stores behind the s3 feature; emulator tests and bounded memory on S3
+- [ ] 41-24-PLAN.md — read-only mounts follow another branch; open handles keep their commit
 
 **Wave 27** *(blocked on Wave 26 completion)*
-- [ ] 41-26-PLAN.md — two-machine Docker test on VersityGW and RustFS (Boost, kill-and-remount, follow)
+- [ ] 41-25-PLAN.md — S3 stores behind the s3 feature; emulator tests and bounded memory on S3
 
 **Wave 28** *(blocked on Wave 27 completion)*
+- [ ] 41-26-PLAN.md — two-machine Docker test on VersityGW and RustFS (Boost, kill-and-remount, follow)
+
+**Wave 29** *(blocked on Wave 28 completion)*
 - [ ] 41-27-PLAN.md — owner limits on the real mount (peak RSS also with 16 MiB chunks, open of a 10 GB store); a failed limit requires a local index cache plan
 
 ### Phase 42: Reference S3 backend
