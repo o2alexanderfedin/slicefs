@@ -57,10 +57,7 @@ The default log mode is `per-op` (`slicefs mount --wal-strategy`).
    for. The write log is then empty. It prints `Replayed <n> request(s) from the
    write log of ref <id> (<m> skipped).`
 
-After `kill -9` of a mount, the next mount of the same branch on the same
-machine takes the branch at once, with no wait. After a restart of the machine,
-it takes the branch after one renew time (about 32 s), when the machine has an
-id. See [The machine id](machine-id.md).
+A mount can be killed with `kill -9`. The next mount of the same branch on the same machine then takes the branch at once. It does not wait. A machine can restart. If the machine has an id, the next mount takes the branch after one renew time (about 32 s). See [The machine id](machine-id.md).
 
 ### What the crash tests check
 

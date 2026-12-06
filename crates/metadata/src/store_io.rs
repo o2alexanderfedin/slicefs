@@ -241,7 +241,9 @@ impl StoreIo {
         Self::open_on(root, "main")
     }
 
-    /// [`StoreIo::open_on_branch`] on the branch `branch`.
+    /// [`StoreIo::open_on_branch`] on the branch `branch`. Only tests call it
+    /// (a mount opens its branch through `slicefs_cli::content`, with the node
+    /// id of the header as the store id), so it uses a fixed store id.
     pub fn open_on(root: impl Into<PathBuf>, branch: &str) -> io::Result<(Self, Arc<storage_engine::BranchLog>)> {
         let root = root.into();
         let opts = crate::refs::options();
