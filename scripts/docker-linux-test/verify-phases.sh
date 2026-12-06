@@ -3,6 +3,9 @@
 # Runs inside the Docker container. Usage: verify-phases.sh <slicefs-binary>
 B=$1; PRE=(); R=/tmp/vp; rm -rf $R; mkdir -p $R; F=0
 ok(){ echo "  $1: ok"; }; bad(){ echo "  $1: FAIL ${2:-}"; F=1; }
+# writers <store>: the number of branches that have a writer. The lease of a
+# branch is the only writer fence; `root list` shows it as the field `writer`.
+writers(){ $B --json root list "$1" | jq '[.refs[] | select(.kind == "branch" or .kind == "temp") | select(.writer != null)] | length'; }
 step(){ local n=$1 t=$2; shift 2
   if timeout -s KILL $t "$@" >$R/step.out 2>&1; then ok "$n"; else bad "$n" "($(head -c 200 $R/step.out))"; fi; }
 # A remount after a `kill -9` that this script did itself uses no force option:
@@ -56,7 +59,7 @@ then ok ro-stats; else bad ro-stats "($(head -c 300 $R/fst.out))"; fi
 if timeout -s KILL 20 $B gc $R/sf >$R/fgc.out 2>&1; then bad ro-gc-refused "(gc ran)"
 elif grep -q test-ro-feature $R/fgc.out; then ok ro-gc-refused; else bad ro-gc-refused "($(head -c 300 $R/fgc.out))"; fi
 if mnt $R/sf $R/mf; then
-  if [ -e $R/sf/mount.lock ]; then bad ro-no-lock "(mount.lock exists)"; else ok ro-no-lock; fi
+  if [ "$(writers $R/sf)" = 0 ]; then ok ro-no-writer; else bad ro-no-writer "(a read-only mount holds a lease)"; fi
   step ro-cat 10 bash -c "[ \"\$(cat $R/mf/hello.txt)\" = 'Hello SliceFS' ] && diff -r $R/src $R/mf"
   if timeout 10 touch $R/mf/test 2>$R/err; then bad ro-touch-erofs "(write succeeded)";
   elif grep -q "Read-only file system" $R/err; then ok ro-touch-erofs; else bad ro-touch-erofs "($(cat $R/err))"; fi
@@ -258,7 +261,7 @@ else
   fi
 fi
 
-echo "== FUSET-05: SIGTERM, SIGINT (Ctrl+C) and SIGHUP end the mount cleanly (final commit, no mount.lock)"
+echo "== FUSET-05: SIGTERM, SIGINT (Ctrl+C) and SIGHUP end the mount cleanly (final commit, no writer left)"
 # A background job ignores SIGINT; env --default-signal gives the mount the
 # default action, as a terminal does for Ctrl+C.
 PRE=(env --default-signal=INT)
@@ -271,7 +274,7 @@ for SIG in TERM INT HUP; do
     if kill -0 $MP 2>/dev/null; then bad "SIG$SIG-exits" "(still running after 15s)"; kill -9 $MP
     else ok "SIG$SIG-exits"; fi
     fusermount -uz $R/ms$SIG 2>/dev/null
-    step "SIG$SIG-no-mount-lock" 5 bash -c "[ ! -e $R/ss$SIG/mount.lock ]"
+    if [ "$(writers $R/ss$SIG)" = 0 ]; then ok "SIG$SIG-no-writer"; else bad "SIG$SIG-no-writer" "(the branch still has a writer)"; fi
     if mnt $R/ss$SIG $R/ms$SIG; then
       step "SIG$SIG-write-kept" 30 cmp $R/sig.bin $R/ms$SIG/sig.bin
       umnt $R/ms$SIG
