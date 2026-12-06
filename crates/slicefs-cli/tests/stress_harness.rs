@@ -907,11 +907,12 @@ impl Ctx {
             let tail = self.cfg.crash && (stopped || self.deadline.is_some_and(|d| Instant::now() + every > d));
             if !tail {
                 match timed_commit(&self.fs, &self.gate) {
-                    Ok(t) => {
+                    Ok(Some(t)) => {
                         ch.gate_wait.saturating_record(ns(t.gate_wait));
                         ch.hold.saturating_record(ns(t.hold));
                         ch.total.saturating_record(ns(t.total));
                     }
+                    Ok(None) => out.push(mm("commit", "no commit: the file system is shut down".to_string())),
                     Err(e) => out.push(mm("commit", format!("{e:?}"))),
                 }
             }
@@ -1853,7 +1854,7 @@ fn s5_gate_fairness() {
         let (ino, fh) = create_file(&ctx.fs, dirs[i % 100], &format!("f{i}"), seed);
         assert!(matches!(h::handle_release(&ctx.fs, ino, fh), EmptyResult::Ok), "seed={seed} release");
     }
-    timed_commit(&ctx.fs, &ctx.gate).expect("setup commit");
+    assert!(timed_commit(&ctx.fs, &ctx.gate).expect("setup commit").is_some(), "the setup commit runs");
     println!("S5 setup files={files} secs={:.1}", setup.elapsed().as_secs_f64());
     drop(setup_wd);
     let _watchdog = watchdog(Duration::from_secs(secs + 120), seed);
@@ -1928,11 +1929,12 @@ fn s5_gate_fairness() {
                 let r = timed_commit(&ctx.fs, &ctx.gate);
                 commit_active.store(false, Ordering::SeqCst);
                 match r {
-                    Ok(t) => {
+                    Ok(Some(t)) => {
                         ch.gate_wait.saturating_record(ns(t.gate_wait));
                         ch.hold.saturating_record(ns(t.hold));
                         ch.total.saturating_record(ns(t.total));
                     }
+                    Ok(None) => errs.push(mm("commit", "no commit: the file system is shut down".to_string())),
                     Err(e) => errs.push(mm("commit", format!("{e:?}"))),
                 }
             }

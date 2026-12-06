@@ -49,27 +49,25 @@ pub struct CommitTimes {
     pub total: Duration,
 }
 
-/// One timed commit: a clean cut of the open files (#20) under the exclusive
-/// gate, then the rest of the commit, with the head lock held.
-pub fn timed_commit(fs: &SliceFsFilesystem, gate: &RwLock<()>) -> Result<CommitTimes, MetaError> {
-    let head = fs.hold_head();
-    Ok(commit(fs, gate, false, None, &head)?.expect("a commit that does not check the shutdown always runs").0)
-}
-
-/// The commit of the timer: `timed_commit` that does no commit and returns
-/// `Ok(None)` when the file system is shut down
-/// (`SliceFsFilesystem::shutdown`). The check runs again with the
-/// exclusive gate held: a timer that waited for the gate while the destroy
+/// One timed commit (the commit of the timer): a clean cut of the open
+/// files (#20) under the exclusive gate, then the rest of the commit, with
+/// the head lock held. It does no commit and returns `Ok(None)` when the
+/// file system is shut down (`SliceFsFilesystem::shutdown`): the final
+/// commit of the shutdown holds the writes. The check runs again with the
+/// exclusive gate held: a commit that waited for the gate while the destroy
 /// work held it shared gets the gate only after that work, when the write
-/// log is shut down and the active pack is sealed.
-pub fn commit_unless_shut_down(fs: &SliceFsFilesystem, gate: &RwLock<()>) -> Result<Option<CommitTimes>, MetaError> {
+/// log is shut down and the chunk store is closed. A commit that is queued
+/// for the gate first does not always get it first: when the last shared
+/// hold ends, the std `RwLock` wakes the writer, and a new shared request
+/// can take the gate before the woken writer runs (issue #332).
+pub fn timed_commit(fs: &SliceFsFilesystem, gate: &RwLock<()>) -> Result<Option<CommitTimes>, MetaError> {
     let head = fs.hold_head();
-    Ok(commit(fs, gate, true, None, &head)?.map(|(t, _)| t))
+    Ok(commit(fs, gate, None, &head)?.map(|(t, _)| t))
 }
 
 /// The commit of `root commit` on a mounted store (ROOT-06): the commit of
 /// the timer and the unmount, with `message` in the commit object, and the
-/// outcome of the commit. As [`commit_unless_shut_down`], `Ok(None)` and no
+/// outcome of the commit. As [`timed_commit`], `Ok(None)` and no
 /// commit when the file system is shut down (checked before and after the
 /// gate), so no commit comes after the final commit of the unmount. It
 /// returns after the objects, the root record and the registry are synced.
@@ -81,20 +79,21 @@ pub fn commit_now(
     message: Option<String>,
     head: &MutexGuard<'_, ()>,
 ) -> Result<Option<CommitOutcome>, MetaError> {
-    Ok(commit(fs, gate, true, message, head)?.map(|(_, o)| o))
+    Ok(commit(fs, gate, message, head)?.map(|(_, o)| o))
 }
 
-/// `timed_commit` with `message`; with `check_shutdown`, `Ok(None)` and no
-/// commit when the file system is shut down (see `commit_unless_shut_down`).
-/// `_head` is the head lock, which the caller holds.
+/// `timed_commit` with `message`: `Ok(None)` and no commit when the file
+/// system is shut down, checked before the sync and with the exclusive gate
+/// held (see `timed_commit`). Every commit of this module comes here, so no
+/// commit runs after the final commit. `_head` is the head lock, which the
+/// caller holds.
 fn commit(
     fs: &SliceFsFilesystem,
     gate: &RwLock<()>,
-    check_shutdown: bool,
     message: Option<String>,
     _head: &MutexGuard<'_, ()>,
 ) -> Result<Option<(CommitTimes, CommitOutcome)>, MetaError> {
-    if check_shutdown && fs.is_shut_down() {
+    if fs.is_shut_down() {
         return Ok(None);
     }
     // Sync the objects so far before the gate: writes go on while
@@ -110,7 +109,7 @@ fn commit(
     let waiting = fs.exclusive_wait();
     let all = gate.write().unwrap_or_else(|e| e.into_inner());
     drop(waiting);
-    if check_shutdown && fs.is_shut_down() {
+    if fs.is_shut_down() {
         return Ok(None);
     }
     let gate_wait = w.elapsed();
@@ -148,7 +147,7 @@ pub fn spawn_commit_timer(
             if !fs.meta().has_uncommitted_changes() {
                 continue;
             }
-            match commit_unless_shut_down(&fs, &gate) {
+            match timed_commit(&fs, &gate) {
                 // The file system is shut down: no commit is left to do.
                 Ok(None) => return,
                 Ok(Some(t)) => eprintln!("[{}][t={}][commit-timer] committed: gate_wait_ms={} hold_ms={} total_ms={} relog_bytes={}",
@@ -237,8 +236,9 @@ mod tests {
     // IN-01 of the Phase 20 review: a commit of the timer that gets the gate
     // after `shutdown()` (it waited for the gate while the destroy work ran)
     // does no commit. The destroy work committed, then shut down the write
-    // log and sealed the active pack. Before the fix the timer called
-    // `timed_commit`, which made a full commit here.
+    // log and sealed the active pack. Before the fix the timer called a
+    // commit with no shutdown check, which made a full commit here. Since
+    // #332 every commit has the check (`timed_commit`).
     #[test]
     fn no_timed_commit_after_shutdown() {
         let dir = tempfile::tempdir().unwrap();
@@ -248,7 +248,7 @@ mod tests {
         fs.test_release(ino, fh).unwrap();
         assert!(fs.shutdown(), "the destroy commit succeeded");
         let root = fs.meta().current_root();
-        let r = commit_unless_shut_down(&fs, &fs.commit_gate());
+        let r = timed_commit(&fs, &fs.commit_gate());
         assert!(matches!(r, Ok(None)), "no timed commit after shutdown: {:?}", r.map(|t| t.map(|t| t.total)));
         assert_eq!(fs.meta().current_root(), root, "the root of the destroy work stays");
     }
@@ -347,7 +347,7 @@ mod tests {
                 }
             })));
         }
-        let t = timed_commit(&fs, &gate).unwrap();
+        let t = timed_commit(&fs, &gate).unwrap().expect("the file system is not shut down");
         let end_puts = fs.content().put_counts().puts;
         fs.test_set_pause_hook(None);
         let wait_puts = at_wait.lock().unwrap().take().expect("the hook ran before the gate wait");
