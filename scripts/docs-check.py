@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Mechanical checks of the user and design pages about refs.
+
+Run from the repository root: python3 -I scripts/docs-check.py MODE ARGS...
+
+  selftest                        check the checks on fixtures
+  pages [--no-stale] PAGE...      home paths, links, anchors, stale terms, flags
+  facts SUMMARY PAGE...           the fact table of the SUMMARY against the code
+  same-facts DRAFT FINAL          the rewrite changed no span, number, link or code line
+  inbound PAGE...                 every link in README.md and docs/ to a PAGE resolves
+  summary SUMMARY [BASE]          every changed page has a row in the af:plain table
+  stale PAGE...                   report only: the stale and the later terms (exit 0)
+
+Python 3 standard library only. It reads files and runs `git`; no network.
+"""
+import collections
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+# Words of the removed model. Each entry: (regex, regex of a line that allows it or None).
+STALE = [
+    (r"\bregistry\b", None),
+    (r"\bRefPut\b", None),
+    (r"\bRefDel\b", None),
+    (r"\bcheckpoint\b", None),
+    (r"\bdefault branch\b", r"\bno default branch\b|\bhas no default\b|\bthere is no default\b"),
+    (r"\broot (?:un)?set\b", r"refus|not supported"),
+    (r"collection is off", None),
+    (r"\b[Pp]lan 41-", None),
+    (r"\b[Pp]hase 41\b", None),
+    (r"mount\.lock", None),  # the base has no such file (plan 41-23 removed it)
+    (r"roots/<id>\.lock", None),
+]
+# Words that need a later plan; `stale` reports them, `pages` does not fail on them.
+LATER = [r"\bRootUpdate\b", r"store format 9", r"\bGC mark\b", r"\bsegments?\b", r"--full"]
+# Flags of other programs and of clap itself (never a flag of slicefs).
+FLAGS_OTHER = {
+    "--help": "clap built-in",
+    "--version": "clap built-in",
+    "--reflink": "cp",
+    "--release": "cargo",
+    "--workspace": "cargo",
+}
+
+FENCE = re.compile(r"^\s*(```|~~~)")
+SPAN = re.compile(r"`([^`\n]+)`")
+LINK = re.compile(r"(?<!\!)\[[^\]]*\]\(([^)\s]+)\)")
+FLAG = re.compile(r"(?<![\w-])--[a-z][a-z0-9-]*")
+NUMBER = re.compile(r"\d+(?:[.,]\d+)*")
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def split(text):
+    """Lines as (number, text, in_fence)."""
+    out, fence = [], False
+    for n, line in enumerate(text.split("\n"), 1):
+        if FENCE.match(line):
+            out.append((n, line, True))
+            fence = not fence
+        else:
+            out.append((n, line, fence))
+    return out
+
+
+def slug(heading):
+    h = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading)
+    h = h.replace("`", "").replace("*", "").strip().lower()
+    h = re.sub(r"[^\w\- ]", "", h)
+    return h.replace(" ", "-")
+
+
+def anchors(text):
+    seen, out = collections.Counter(), set()
+    for _, line, fenced in split(text):
+        m = re.match(r"^#{1,6}\s+(.*?)\s*#*\s*$", line)
+        if m and not fenced:
+            s = slug(m.group(1))
+            out.add(s if seen[s] == 0 else "%s-%d" % (s, seen[s]))
+            seen[s] += 1
+    return out
+
+
+def links(text):
+    return [(n, m) for n, line, fenced in split(text) if not fenced for m in LINK.findall(SPAN.sub("", line))]
+
+
+def resolve(page, target, root):
+    """(path, anchor) of a relative link, or None for an outside link."""
+    if re.match(r"^[a-z][a-z0-9+.-]*:", target):
+        return None
+    path, _, anchor = target.partition("#")
+    full = page if path == "" else os.path.normpath(os.path.join(os.path.dirname(page), path))
+    return full, anchor
+
+
+def check_links(page, root):
+    errs = []
+    for n, target in links(read(os.path.join(root, page))):
+        r = resolve(page, target, root)
+        if r is None:
+            continue
+        full, anchor = r
+        disk = os.path.join(root, full)
+        if not os.path.exists(disk):
+            errs.append("%s:%d: the link target %s is not there" % (page, n, target))
+        elif anchor and disk.endswith(".md") and anchor not in anchors(read(disk)):
+            errs.append("%s:%d: the heading %s is not in %s" % (page, n, anchor, full))
+    return errs
+
+
+def cli_flags(root):
+    """The long options of the CLI: literal `--x` in the sources, and clap field names."""
+    src = os.path.join(root, "crates", "slicefs-cli", "src")
+    flags = set()
+    for name in sorted(os.listdir(src)) if os.path.isdir(src) else []:
+        if name.endswith(".rs"):
+            flags.update(FLAG.findall(read(os.path.join(src, name))))
+    cli = os.path.join(src, "cli.rs")
+    if os.path.exists(cli):
+        want = False
+        for line in read(cli).split("\n"):
+            m = re.search(r'long\s*=\s*"([^"]+)"', line)
+            if m:
+                flags.add("--" + m.group(1))
+            elif re.search(r"#\[arg\([^\]]*\blong\b", line):
+                want = True
+            f = re.match(r"^\s*(?:pub\s+)?(\w+)\s*:", line)
+            if f and want:
+                flags.add("--" + f.group(1).replace("_", "-"))
+                want = False
+    return flags
+
+
+def check_page(page, root, stale=True):
+    errs, text = [], read(os.path.join(root, page))
+    lines = split(text)
+    known = cli_flags(root)
+    for n, line, fenced in lines:
+        if re.search(r"/Users/|/home/[A-Za-z0-9_.-]+", line) or (not fenced and re.search(r"(?<![\w.])~/", line)):
+            errs.append("%s:%d: a home path" % (page, n))
+        if stale:
+            window = line + "\n" + (lines[n][1] if n < len(lines) else "")
+            for term, allow in STALE:
+                if re.search(term, line) and not (allow and re.search(allow, window)):
+                    errs.append("%s:%d: the stale term %s" % (page, n, term))
+        scan = line if fenced else " ".join(SPAN.findall(line))
+        for flag in FLAG.findall(scan):
+            if flag not in known and flag not in FLAGS_OTHER:
+                errs.append("%s:%d: %s is no option of slicefs" % (page, n, flag))
+    return errs + check_links(page, root)
+
+
+def fact_rows(summary):
+    text = read(summary)
+    m = re.search(r"^## Fact check\s*$(.*?)(?=^## |\Z)", text, re.S | re.M)
+    rows = []
+    for line in (m.group(1) if m else "").split("\n"):
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) == 5 and not set(cells[0]) <= set("-: ") and cells[0] != "id":
+            rows.append(cells)
+    return rows
+
+
+def check_facts(summary, pages, root):
+    errs, rows = [], fact_rows(summary)
+    for rid, page, claim, source, token in rows:
+        m = re.match(r"^(.+?):(\d+)$", source.strip("`"))
+        if not m:
+            errs.append("row %s: the source %s is not path:line" % (rid, source))
+            continue
+        path, line = m.group(1), int(m.group(2))
+        disk = os.path.join(root, path)
+        if not os.path.isfile(disk):
+            errs.append("row %s: %s is not a file" % (rid, path))
+            continue
+        code = read(disk).split("\n")
+        if not 1 <= line <= len(code):
+            errs.append("row %s: line %d is out of range in %s" % (rid, line, path))
+            continue
+        near = "\n".join(code[max(0, line - 3):line + 2])
+        if token.strip("`") not in near:
+            errs.append("row %s: %s:%d does not hold the token %s" % (rid, path, line, token))
+    for page in pages:
+        mine = [r for r in rows if page.endswith(r[1].strip("`")) or r[1].strip("`").endswith(page)]
+        print("%s: %d fact rows" % (page, len(mine)))
+        if len(mine) < 3:
+            errs.append("%s: fewer than 3 fact rows" % page)
+        cells = "\n".join(" ".join(r[2:]) for r in mine)
+        for n, line, fenced in split(read(os.path.join(root, page))):
+            if fenced:
+                continue
+            for span in SPAN.findall(line):
+                keys = FLAG.findall(span)
+                if re.match(r"^(crates|docs|scripts)/", span):
+                    keys.append(span.split()[0])
+                if "::" in span and re.match(r"^[\w:]+$", span):
+                    keys.append(span)
+                for key in keys:
+                    if key not in cells:
+                        errs.append("%s:%d: %s has no fact row" % (page, n, key))
+    return errs
+
+
+def facts_of(text):
+    lines = split(text)
+    prose = "\n".join(line for _, line, fenced in lines if not fenced)
+    spans = set(SPAN.findall(prose))
+    targets = set(LINK.findall(prose))
+    bare = LINK.sub("", SPAN.sub("", prose))
+    numbers = collections.Counter(NUMBER.findall(bare))
+    blocks, cur = [], None
+    for _, line, fenced in lines:
+        if fenced and FENCE.match(line):
+            if cur is None:
+                cur = []
+            else:
+                blocks.append(cur)
+                cur = None
+        elif fenced and cur is not None:
+            cur.append(line)
+    return spans, targets, numbers, blocks
+
+
+def check_same(draft, final):
+    ds, dt, dn, db = facts_of(read(draft))
+    fs, ft, fn, fb = facts_of(read(final))
+    errs = ["span lost: %s" % s for s in sorted(ds - fs)]
+    errs += ["link target lost: %s" % t for t in sorted(dt - ft)]
+    errs += ["number changed or lost: %s (draft %d, final %d)" % (k, v, fn[k]) for k, v in sorted(dn.items()) if fn[k] < v]
+    if db != fb:
+        errs.append("the fenced blocks are not the same sequence")
+    return errs
+
+
+def md_files(root):
+    out = ["README.md"] if os.path.exists(os.path.join(root, "README.md")) else []
+    for base, _, names in os.walk(os.path.join(root, "docs")):
+        out += [os.path.relpath(os.path.join(base, n), root) for n in sorted(names) if n.endswith(".md")]
+    return out
+
+
+def check_inbound(pages, root):
+    errs = []
+    for src in md_files(root):
+        for n, target in links(read(os.path.join(root, src))):
+            r = resolve(src, target, root)
+            if r and r[0] in pages:
+                full, anchor = r
+                if anchor and anchor not in anchors(read(os.path.join(root, full))):
+                    errs.append("%s:%d: the heading %s is not in %s" % (src, n, anchor, full))
+    return errs
+
+
+def changed_pages(root, base):
+    names = set()
+    cmds = [["git", "diff", "--name-only", base + "...HEAD"], ["git", "status", "--porcelain", "-uall"]]
+    for cmd in cmds:
+        out = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=True).stdout
+        for line in out.splitlines():
+            names.add(line[3:].split(" -> ")[-1].strip() if cmd[1] == "status" else line.strip())
+    return sorted(n for n in names if n.endswith(".md") and (n == "README.md" or n.startswith("docs/")))
+
+
+def check_summary(summary, base, root):
+    text = read(summary)
+    m = re.search(r"^## af:plain\s*$(.*?)(?=^## |\Z)", text, re.S | re.M)
+    table = {}
+    for line in (m.group(1) if m else "").split("\n"):
+        cells = [c.strip().strip("`") for c in line.strip().strip("|").split("|")]
+        if len(cells) == 4 and cells[0] not in ("file", "") and not set(cells[0]) <= set("-: "):
+            table[cells[0]] = cells[1:]
+    errs = []
+    for page in changed_pages(root, base):
+        row = table.get(page)
+        if row is None:
+            errs.append("%s changed and has no row in the af:plain table" % page)
+        elif row[0] != "link-only" and (row[1] != "yes" or row[2] != "ok"):
+            errs.append("%s (%s) needs af:plain yes and same-facts ok" % (page, row[0]))
+    return errs
+
+
+def report_stale(pages, root):
+    for page in pages:
+        text = read(os.path.join(root, page))
+        count = sum(len(re.findall(t, text)) for t, _ in STALE) + sum(len(re.findall(t, text)) for t in LATER)
+        print("%s: %d lines of text" % (page, len(text.split("\n"))), "stale or later terms: %d" % count)
+
+
+def selftest():
+    failed = []
+
+    def expect(name, errs, want):
+        if bool(errs) != want:
+            failed.append("%s: %s" % (name, errs))
+
+    with tempfile.TemporaryDirectory() as root:
+        os.makedirs(os.path.join(root, "crates/slicefs-cli/src"))
+        os.makedirs(os.path.join(root, "docs"))
+        code = "#[arg(long)]\n    pub local_dir: Option<String>,\n    let x = \"--force\";\nline4\nline5\nTOKEN here\nline7\n"
+        with open(os.path.join(root, "crates/slicefs-cli/src/cli.rs"), "w") as f:
+            f.write(code)
+
+        def write(name, text):
+            with open(os.path.join(root, name), "w") as f:
+                f.write(text)
+
+        good = "# Top\n\nText with `--local-dir` and `--force`.\n\n[self](#top) [other](b.md#sub)\n"
+        write("docs/a.md", good)
+        write("docs/b.md", "# B\n\n## Sub\n")
+        expect("a good page", check_page("docs/a.md", root), False)
+        write("docs/a.md", good + "see /Users/x/y\n")
+        expect("a home path", check_page("docs/a.md", root), True)
+        write("docs/a.md", good + "[x](missing.md)\n")
+        expect("a missing file", check_page("docs/a.md", root), True)
+        write("docs/a.md", good + "[x](b.md#nope)\n")
+        expect("a missing heading", check_page("docs/a.md", root), True)
+        write("docs/a.md", good + "the registry of refs\n")
+        expect("a stale term", check_page("docs/a.md", root), True)
+        expect("a stale term, no-stale", check_page("docs/a.md", root, stale=False), False)
+        write("docs/a.md", good + "There is no default branch.\n`root set` is refused.\n")
+        expect("an allowed stale line", check_page("docs/a.md", root), False)
+        write("docs/a.md", good + "`--nonsense` is wrong\n")
+        expect("an unknown flag", check_page("docs/a.md", root), True)
+        write("docs/a.md", good + "```sh\n# --nonsense\n```\n")
+        expect("an unknown flag in a block", check_page("docs/a.md", root), True)
+        write("docs/a.md", good)
+
+        write("S.md", "## Fact check\n\n| id | page | claim | source | token |\n|---|---|---|---|---|\n"
+              "| 1 | docs/a.md | c | crates/slicefs-cli/src/cli.rs:7 | TOKEN |\n"
+              "| 2 | docs/a.md | `--local-dir` | crates/slicefs-cli/src/cli.rs:1 | arg(long) |\n"
+              "| 3 | docs/a.md | `--force` | crates/slicefs-cli/src/cli.rs:3 | --force |\n")
+        expect("good facts", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), False)
+        write("S.md", read(os.path.join(root, "S.md")).replace("cli.rs:7", "cli.rs:20"))
+        expect("a cited line out of range", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), True)
+        write("S.md", read(os.path.join(root, "S.md")).replace("cli.rs:20", "cli.rs:1"))
+        expect("a token far from the line", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), True)
+        write("S.md", "## Fact check\n\n| id | page | claim | source | token |\n|---|---|---|---|---|\n"
+              "| 1 | docs/a.md | c | crates/slicefs-cli/src/cli.rs:7 | TOKEN |\n")
+        expect("too few rows", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), True)
+        write("S.md", "## Fact check\n\n| id | page | claim | source | token |\n|---|---|---|---|---|\n"
+              + "".join("| %d | docs/a.md | c | crates/slicefs-cli/src/cli.rs:7 | TOKEN |\n" % i for i in range(3)))
+        expect("a flag with no row", check_facts(os.path.join(root, "S.md"), ["docs/a.md"], root), True)
+
+        write("draft.md", "# T\n\nIt waits `15 min` for 24 h. [x](b.md)\n\n```\nline one\nline two\n```\n")
+        write("final.md", "# T\n\nIt waits for 24 h, and `15 min` is the time. [x](b.md) Also `extra`.\n\n```\nline one\nline two\n```\n")
+        expect("same facts", check_same(os.path.join(root, "draft.md"), os.path.join(root, "final.md")), False)
+        write("final.md", read(os.path.join(root, "final.md")).replace("24 h", "25 h"))
+        expect("a number changed", check_same(os.path.join(root, "draft.md"), os.path.join(root, "final.md")), True)
+        write("final.md", read(os.path.join(root, "final.md")).replace("`15 min`", "15 min"))
+        expect("a span lost", check_same(os.path.join(root, "draft.md"), os.path.join(root, "final.md")), True)
+        write("final.md", "# T\n\nIt waits `15 min` for 24 h. [x](b.md)\n\n```\nline one\nline 2\n```\n")
+        expect("a code line changed", check_same(os.path.join(root, "draft.md"), os.path.join(root, "final.md")), True)
+
+        write("docs/c.md", "# C\n\n[a](a.md#top) [b](b.md#nope)\n")
+        expect("an inbound link", check_inbound({"docs/b.md"}, root), True)
+        expect("inbound, nothing broken", check_inbound({"docs/a.md"}, root), False)
+        write("README.md", "# R\n")
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "i"], cwd=root, check=True)
+        write("sum.md", "## af:plain\n\n| file | kind | af:plain | same-facts |\n|---|---|---|---|\n| docs/a.md | new | yes | ok |\n")
+        expect("a row for a changed page", [e for e in check_summary(os.path.join(root, "sum.md"), "HEAD", root) if "a.md" in e], False)
+        expect("a page with no row", [e for e in check_summary(os.path.join(root, "sum.md"), "HEAD", root) if "b.md" in e], True)
+    if failed:
+        print("SELFTEST FAILED")
+        print("\n".join(failed))
+        return 1
+    print("SELFTEST ok")
+    return 0
+
+
+def main(argv):
+    root = os.getcwd()
+    if len(argv) < 2:
+        print(__doc__)
+        return 2
+    mode, rest = argv[1], argv[2:]
+    if mode == "selftest":
+        return selftest()
+    if mode == "pages":
+        stale = "--no-stale" not in rest
+        errs = [e for p in rest if p != "--no-stale" for e in check_page(p, root, stale)]
+    elif mode == "facts":
+        errs = check_facts(rest[0], rest[1:], root)
+    elif mode == "same-facts":
+        errs = check_same(rest[0], rest[1])
+    elif mode == "inbound":
+        errs = check_inbound(set(rest), root)
+    elif mode == "summary":
+        errs = check_summary(rest[0], rest[1] if len(rest) > 1 else "origin/develop", root)
+    elif mode == "stale":
+        report_stale(rest, root)
+        return 0
+    else:
+        print(__doc__)
+        return 2
+    for e in errs:
+        print("FAIL " + e)
+    print("%s: %s" % (mode, "FAILED (%d)" % len(errs) if errs else "ok"))
+    return 1 if errs else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
