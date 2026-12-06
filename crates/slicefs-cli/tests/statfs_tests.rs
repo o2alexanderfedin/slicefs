@@ -348,15 +348,12 @@ fn a_directory_store_reports_the_free_space_of_its_disk() {
     let fs = SliceFsFilesystem::new(meta, io, Some(dir.path().to_path_buf()));
     let (blocks, bfree, bavail, _files, _ffree, bsize) = fs.test_statfs_values();
 
-    // SAFETY: `statvfs` is a plain C struct; all zero bytes is a valid value.
-    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
-    let path = std::ffi::CString::new(dir.path().to_str().unwrap()).unwrap();
-    // SAFETY: `path` is a NUL-terminated path that lives for the call; `sv` is a
-    // valid, writable out pointer.
-    assert_eq!(unsafe { libc::statvfs(path.as_ptr(), &mut sv) }, 0);
+    // The same call that the sorters use for their temp space: the available
+    // and the total bytes of the file system that holds the directory.
+    let (avail, total) = slicefs_cli::content::fs_space(dir.path()).expect("the disk reports its size");
     assert!(blocks > 0 && bsize >= 512, "{blocks} blocks of {bsize}");
-    assert_eq!(blocks, sv.f_blocks as u64, "the size of the disk");
-    assert_eq!(u64::from(bsize), sv.f_frsize as u64);
+    assert_eq!(blocks * u64::from(bsize), total, "the size of the disk");
+    assert!(bavail * u64::from(bsize) <= total && avail <= total);
     // The free numbers move a little while the test runs: they stay in range.
     assert!(bfree <= blocks && bavail <= bfree, "{bavail} <= {bfree} <= {blocks}");
 

@@ -245,7 +245,7 @@ fn the_walk_renews_the_hold() {
     let r = f.reader(true);
     let seen = |m: &MemShared| {
         let keys = m.list(Space::Lease, "", None, 10).unwrap();
-        keys.into_iter().map(|(k, _)| (m.get(Space::Lease, &k).unwrap().unwrap())).collect::<Vec<_>>()
+        keys.into_iter().map(|(k, _)| m.get(Space::Lease, &k).unwrap().unwrap()).collect::<Vec<_>>()
     };
     let before = seen(&f.mem);
     assert_eq!(before.len(), 1);

@@ -2053,10 +2053,8 @@ fn xattr_leaf(k: &[u8], v: &[u8]) -> Result<Option<ObjectKey>, MetaError> {
 /// `Ref::Tree`; the root record and the manifest pages are `Ref::Object`; a
 /// spilled xattr value is `Ref::Node` (its manifest nodes and chunks).
 ///
-/// Strict: the first error ends the walk and is returned (the GC must
-/// not go on after a missing object). This is
-/// [`for_each_referenced_lenient`] with a `bad` that returns the error. It
-/// visits every node of every tree.
+/// Strict: the first error ends the walk and is returned. It visits every node
+/// of every tree.
 pub(crate) fn for_each_referenced(
     io: &mut impl crate::store_io::NodeRead,
     root: &ObjectKey,
@@ -2065,28 +2063,9 @@ pub(crate) fn for_each_referenced(
     for_each_referenced_with(io, root, f, &mut Err)
 }
 
-/// [`for_each_referenced`] for scrub: the walk goes on after bad data.
-///
-/// - An error of one manifest (the listing of one leaf entry of the
-///   manifest tree) goes to `bad`, then the walk goes on with the next
-///   entry. The manifest key was given to `f` before, as `Ref::Node`.
-/// - An error of the walk of one map tree goes to `bad`, then the walk
-///   goes on with the next map.
-/// - An error of the root record read is returned: nothing else can be
-///   read.
-///
-/// An `Err` of `bad` ends the walk and is returned. An error of `f` also
-/// goes to `bad` (the caller keeps it apart and makes `bad` return it).
-pub(crate) fn for_each_referenced_lenient(
-    io: &mut impl crate::store_io::NodeRead,
-    root: &ObjectKey,
-    f: &mut dyn FnMut(Ref, ObjectKey) -> Result<(), MetaError>,
-    bad: &mut dyn FnMut(MetaError) -> Result<(), MetaError>,
-) -> Result<(), MetaError> {
-    for_each_referenced_with(io, root, f, bad)
-}
-
-/// The walk of [`for_each_referenced`] and [`for_each_referenced_lenient`].
+/// The walk of [`for_each_referenced`]. An error of a manifest page or of a map
+/// tree goes to `bad`; `bad` decides whether the walk goes on (the strict walk
+/// returns the error, so it ends).
 fn for_each_referenced_with(
     io: &mut impl crate::store_io::NodeRead,
     root: &ObjectKey,
