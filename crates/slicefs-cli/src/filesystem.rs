@@ -19,6 +19,7 @@ use crate::util::ts;
 
 use slicefs_traits::key::ObjectKey;
 use crate::content::{self, Content, Stream};
+use crate::follow::{Following, View};
 use crate::locks::{NamespaceLocks, NsGuard};
 use crate::overlay::{next_gen, Overlay};
 use fuser::{Errno, FileAttr, FileType, INodeNo};
@@ -1152,6 +1153,13 @@ struct HandleTable {
     open_count: HashMap<u64, u32>,
     /// Inodes whose last link was removed while handles were still open.
     orphans: HashSet<u64>,
+    /// The view of each open file handle of a following mount (plan 41-24): the
+    /// commit that the handle was opened on. The handle reads that commit
+    /// until it is closed, whatever the mount shows now. Empty for a mount
+    /// that does not follow.
+    views: HashMap<u64, Arc<View>>,
+    /// The same for each open directory handle of a following mount.
+    dir_views: HashMap<u64, Arc<View>>,
 }
 
 /// The resume cursor of an open directory handle: the offset and the name
@@ -1288,6 +1296,10 @@ pub struct SliceFsFilesystem {
     request_hook: sync::Mutex<Option<RebaseHook>>,
     /// The head lock (see `hold_head`). `Rank::Head`, before the gate.
     head_lock: sync::Mutex<()>,
+    /// The views of a read-only mount that follows a branch (plan 41-24).
+    /// The read requests go to the current view, or to the view of their
+    /// handle; this file system keeps no data of its own then.
+    follow: Option<Arc<Following>>,
 }
 
 /// Where the bytes of a store are, for `statfs`: the one place that knows how
@@ -1398,6 +1410,7 @@ impl SliceFsFilesystem {
             ctl_thread: sync::Mutex::new(Rank::Short, None),
             request_hook: sync::Mutex::new(Rank::Short, None),
             head_lock: sync::Mutex::new(Rank::Head, ()),
+            follow: None,
         }
     }
 
@@ -1739,6 +1752,54 @@ impl SliceFsFilesystem {
     /// True in the read-only daemon mode (see `set_read_only`).
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Makes this file system the entry of a following mount (plan 41-24): the
+    /// read requests go to the views of `follow`. Set once, before the mount.
+    /// The file system has no data of its own then (see
+    /// [`crate::follow::placeholder`]).
+    pub fn set_follow(&mut self, follow: Arc<Following>) {
+        self.follow = Some(follow);
+    }
+
+    /// The views of a following mount (`None`: a mount that does not follow).
+    pub fn following(&self) -> Option<&Arc<Following>> {
+        self.follow.as_ref()
+    }
+
+    /// True when the mount polls for new commits (a following mount with an
+    /// interval that is not zero). A file of such a mount is opened with
+    /// direct I/O: the kernel keeps no pages of a file, because the pages
+    /// belong to the inode and not to the handle, and a handle must read the
+    /// commit that it was opened on.
+    pub fn is_following(&self) -> bool {
+        self.follow.as_ref().is_some_and(|f| !f.interval().is_zero())
+    }
+
+    /// The time that the kernel may keep an entry or an attribute: [`TTL`],
+    /// and for a following mount at most its poll interval, so a new commit
+    /// shows within one interval and one TTL.
+    pub fn ttl(&self) -> Duration {
+        match &self.follow {
+            Some(f) if !f.interval().is_zero() => TTL.min(f.interval()),
+            _ => TTL,
+        }
+    }
+
+    /// The current view of a following mount (`None`: a mount that does not
+    /// follow, which serves its own tree).
+    fn served(&self) -> Option<Arc<View>> {
+        self.follow.as_ref().map(|f| f.current())
+    }
+
+    /// The view that the handle `fh` was opened on, else the current one.
+    fn served_by(&self, fh: u64, dir: bool) -> Option<Arc<View>> {
+        let f = self.follow.as_ref()?;
+        let bound = {
+            let t = self.handles.lock();
+            if dir { t.dir_views.get(&fh).cloned() } else { t.views.get(&fh).cloned() }
+        };
+        Some(bound.unwrap_or_else(|| f.current()))
     }
 
     /// The errno that a change of the file system gets before it is made, or
@@ -2368,7 +2429,11 @@ impl SliceFsFilesystem {
     /// SMB mount fails with EIO. Share the file-handle counter so every
     /// handle is unique.
     pub(crate) fn alloc_dir_handle(&self) -> u64 {
-        self.next_fh.fetch_add(1, Ordering::Relaxed) + 1
+        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(v) = self.served() {
+            self.handles.lock().dir_views.insert(fh, v);
+        }
+        fh
     }
 
     /// Allocate a file handle and record it as open on `ino` (for writing
@@ -3830,6 +3895,13 @@ impl SliceFsFilesystem {
     /// `test_release` that logs (see `release_write`); returns the LSN of
     /// the `Release` record, if one was appended.
     pub(crate) fn release_logged(&self, _ino: u64, fh: u64, time: Option<(i64, u32)>) -> (Result<(), i32>, Option<Lsn>) {
+        if self.follow.is_some() {
+            // The handle ends: the view that it kept loses one user. The last
+            // drop of a view is a store write, so it runs with no lock held.
+            let bound = self.handles.lock().views.remove(&fh);
+            drop(bound);
+            return (Ok(()), None);
+        }
         let Some(h) = self.take_handle(fh) else { return (Ok(()), None) };
         let result = if h.write { self.release_write(h.ino, time) } else { (Ok(()), None) };
         self.uncount(h.ino);
@@ -3867,6 +3939,9 @@ impl SliceFsFilesystem {
     ///
     /// Used by integration tests to bypass the FUSE request/reply layer.
     pub fn test_read(&self, ino: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
+        if let Some(v) = self.served() {
+            return v.fs().test_read(ino, offset, size);
+        }
         // Check for open write handles on this inode (cross-handle read support).
         enum WriterSnapshot {
             /// The stream clone (if the range starts below `streamed`), the
@@ -3956,6 +4031,33 @@ impl SliceFsFilesystem {
         };
 
         self.read_root(ino, &root, offset, size as usize).map_err(|_| libc::EIO)
+    }
+
+    /// [`SliceFsFilesystem::test_read`] through the handle `fh`: on a following
+    /// mount the read goes to the view that the handle was opened on, so the
+    /// handle never sees a file change under it. A handle that is not known
+    /// (and a mount that does not follow) reads as `test_read` does.
+    pub fn read_handle(&self, ino: u64, fh: u64, offset: u64, size: u32) -> Result<Vec<u8>, i32> {
+        match self.served_by(fh, false) {
+            Some(v) => v.fs().test_read(ino, offset, size),
+            None => self.test_read(ino, offset, size),
+        }
+    }
+
+    /// The open of a following mount: the handle keeps the current view, and
+    /// the inode check and every later read use that view only. A change of
+    /// the file (a write or `O_TRUNC`) is EROFS.
+    fn open_on_view(&self, ino: u64, change: bool) -> Result<(u64, bool), i32> {
+        if change {
+            return Err(libc::EROFS);
+        }
+        let view = self.served().expect("a following mount has a view");
+        if view.fs().meta().get_inode(ino).is_err() {
+            return Err(libc::ENOENT);
+        }
+        let fh = self.next_fh.fetch_add(1, Ordering::Relaxed) + 1;
+        self.handles.lock().views.insert(fh, view);
+        Ok((fh, false))
     }
 
     /// Flush the streaming state for `fh` to CAS without closing the handle.
@@ -4662,6 +4764,9 @@ impl SliceFsFilesystem {
     ///
     /// Returns `(blocks, bfree, bavail, files, ffree, bsize)`.
     pub fn compute_statfs(&self) -> (u64, u64, u64, u64, u64, u32) {
+        if let Some(v) = self.served() {
+            return v.fs().compute_statfs();
+        }
         let files = self.meta.inode_count();
         let ffree = u64::MAX.saturating_sub(files);
 
@@ -5119,6 +5224,9 @@ impl SliceFsFilesystem {
     ///
     /// Loads the manifest, reads raw bytes from the CAS, and returns as String.
     pub fn simulate_readlink(&self, ino: u64) -> Result<String, i32> {
+        if let Some(v) = self.served() {
+            return v.fs().simulate_readlink(ino);
+        }
         let manifest = self.meta.get_manifest(ino).map_err(|_| libc::EINVAL)?;
         if manifest.is_empty() {
             return Ok(String::new());
@@ -5132,6 +5240,9 @@ impl SliceFsFilesystem {
 
     /// Get inode attributes. Returns `InodeMeta` on success.
     pub fn test_getattr(&self, ino: u64) -> Result<InodeMeta, MetaError> {
+        if let Some(v) = self.served() {
+            return v.fs().test_getattr(ino);
+        }
         let mut meta = self.meta.get_inode(ino)?;
         self.overlay_open_size(&mut meta);
         Ok(meta)
@@ -5158,6 +5269,9 @@ impl SliceFsFilesystem {
 
     /// Lookup a name in a directory. Returns `(child_ino, InodeMeta)` on success.
     pub fn test_lookup(&self, parent: u64, name: &str) -> Result<(u64, InodeMeta), i32> {
+        if let Some(v) = self.served() {
+            return v.fs().test_lookup(parent, name);
+        }
         let child_ino = self.meta.lookup(parent, name).map_err(|e| meta_error_to_errno(&e))?;
         let mut meta = self.meta.get_inode(child_ino).map_err(|e| meta_error_to_errno(&e))?;
         self.overlay_open_size(&mut meta);
@@ -5193,7 +5307,11 @@ impl SliceFsFilesystem {
         offset: u64,
         f: &mut dyn FnMut(u64, FileType, &str, u64) -> ControlFlow<()>,
     ) -> Result<(), i32> {
+        if let Some(v) = self.served() {
+            return v.fs().readdir_entries(ino, offset, f);
+        }
         self.dir_page(ino, None, 0, offset, f)
+
     }
 
     /// The scan of `readdir_entries` and `readdir_handle`: the entries
@@ -5238,6 +5356,11 @@ impl SliceFsFilesystem {
         offset: u64,
         f: &mut dyn FnMut(u64, FileType, &str, u64) -> ControlFlow<()>,
     ) -> Result<(), i32> {
+        // The directory handle keeps the view that it was opened on, so the
+        // pages of one listing come from one commit.
+        if let Some(v) = self.served_by(fh, true) {
+            return v.fs().readdir_handle(ino, fh, offset, f);
+        }
         let after = if offset == 0 {
             None
         } else {
@@ -5266,6 +5389,16 @@ impl SliceFsFilesystem {
 
     /// The directory handle `fh` is closed: drop its resume cursor.
     pub(crate) fn release_dir_handle(&self, fh: u64) {
+        if self.follow.is_some() {
+            // The view of the handle holds the cursor. The last drop of a view
+            // is a store write: it runs with no lock held.
+            let bound = self.handles.lock().dir_views.remove(&fh);
+            let view = bound.or_else(|| self.served());
+            if let Some(v) = view {
+                v.fs().release_dir_handle(fh);
+            }
+            return;
+        }
         self.dir_cursors.lock().remove(&fh);
     }
 
@@ -5280,6 +5413,10 @@ impl SliceFsFilesystem {
     pub(crate) fn open_logged(&self, ino: u64, flags: i32, time: Option<(i64, u32)>) -> (Result<(u64, bool), i32>, Option<Lsn>) {
         let acc_mode = flags & libc::O_ACCMODE;
         let is_write = acc_mode == libc::O_WRONLY || acc_mode == libc::O_RDWR;
+
+        if self.follow.is_some() {
+            return (self.open_on_view(ino, is_write || flags & libc::O_TRUNC != 0), None);
+        }
 
         // Under stripe(ino): the inode exists (a create that linked it has
         // logged its record), and the handle is counted before an unlink
@@ -5317,12 +5454,18 @@ impl SliceFsFilesystem {
 
     /// Get an extended attribute value. Returns the raw bytes.
     pub fn test_getxattr(&self, ino: u64, name: &str) -> Result<Vec<u8>, i32> {
+        if let Some(v) = self.served() {
+            return v.fs().test_getxattr(ino, name);
+        }
         self.meta.get_xattr(ino, name).map_err(|_| libc::ENODATA)
     }
 
     /// List extended attribute names for an inode.
     /// Returns a null-separated byte buffer of attribute names.
     pub fn test_listxattr(&self, ino: u64) -> Result<Vec<u8>, i32> {
+        if let Some(v) = self.served() {
+            return v.fs().test_listxattr(ino);
+        }
         let names = self.meta.list_xattrs(ino).map_err(|e| meta_error_to_errno(&e))?;
         let mut buf = Vec::new();
         for name in &names {
@@ -5343,6 +5486,9 @@ impl SliceFsFilesystem {
     ///
     /// An absent name is ENODATA, a name above 255 bytes ERANGE (Linux).
     pub fn getxattr_reply(&self, ino: u64, name: &str, size: u32, position: u32) -> Result<XattrReply, i32> {
+        if let Some(v) = self.served() {
+            return v.fs().getxattr_reply(ino, name, size, position);
+        }
         let fork = name == RESOURCE_FORK;
         if position > 0 && !fork {
             return Err(libc::EINVAL);
@@ -5375,6 +5521,9 @@ impl SliceFsFilesystem {
     /// with no buffer; else the NUL-separated names, or ERANGE as soon as
     /// the next name does not fit (the scan stops there).
     pub fn listxattr_reply(&self, ino: u64, size: u32) -> Result<XattrReply, i32> {
+        if let Some(v) = self.served() {
+            return v.fs().listxattr_reply(ino, size);
+        }
         let mut over = false;
         if size == 0 {
             let mut total: u64 = 0;

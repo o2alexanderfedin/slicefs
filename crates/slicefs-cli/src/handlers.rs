@@ -187,6 +187,21 @@ pub fn handle_read(
     }
 }
 
+/// Handle `read` through the handle `fh`: as [`handle_read`], and on a
+/// following mount the read goes to the commit that `fh` was opened on.
+pub fn handle_read_fh(
+    fs: &SliceFsFilesystem,
+    ino: u64,
+    fh: u64,
+    offset: u64,
+    size: u32,
+) -> DataResult {
+    match fs.read_handle(ino, fh, offset, size) {
+        Ok(data) => DataResult::Ok(data),
+        Err(errno) => DataResult::Error(errno),
+    }
+}
+
 /// Handle `open`: open inode `ino` with `flags`.
 /// A write open with `O_TRUNC` appends its `Truncate` record in the cell
 /// hold of the truncate (D-08); it is written out here, before the reply.

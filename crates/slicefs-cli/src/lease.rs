@@ -263,6 +263,21 @@ impl RenewThread {
         Self::spawn(cs, name, sink, hold_lost_text)
     }
 
+    /// The same for a following mount: each tick renews the hold of every
+    /// live view of `following` ([`crate::follow`]). A view whose hold was lost
+    /// is told once (`name` is the branch) and is not renewed again; the
+    /// thread goes on for the other views.
+    pub fn start_views(following: Arc<crate::follow::Following>, name: String, sink: Sink) -> RenewThread {
+        let stop = StopSignal::new();
+        let flag = Arc::clone(&stop);
+        let every = following.current().front().tuning().renew;
+        let handle = std::thread::Builder::new()
+            .name("lease-renew".into())
+            .spawn(move || renew_views_loop(&following, &name, every, &flag, &*sink))
+            .expect("the renew thread starts");
+        RenewThread { stop, handle: Some(handle) }
+    }
+
     fn spawn(cs: Arc<ChunkStore>, branch: String, sink: Sink, lost: fn(&str) -> String) -> RenewThread {
         let stop = StopSignal::new();
         let flag = Arc::clone(&stop);
@@ -311,6 +326,37 @@ fn renew_loop(cs: &ChunkStore, branch: &str, every: Duration, stop: &StopSignal,
                 failing = true;
             }
         }
+    }
+}
+
+/// The renew loop of a following mount: one renew of each live view at each
+/// tick. A view that lost its hold is told once; a view whose renew failed for
+/// another reason (a backend that is down) is tried again at the next tick.
+fn renew_views_loop(following: &crate::follow::Following, name: &str, every: Duration, stop: &StopSignal, sink: &dyn Fn(&str)) {
+    let mut failing = false;
+    while !stop.wait(every) {
+        let mut failed = false;
+        for view in following.views() {
+            if view.is_lost() {
+                continue;
+            }
+            let front = view.front();
+            match front.renew() {
+                Ok(()) => {}
+                Err(_) if front.is_failed() => {
+                    if view.set_lost() {
+                        sink(&hold_lost_text(name));
+                    }
+                }
+                Err(e) => {
+                    failed = true;
+                    if !failing {
+                        sink(&renew_failed_text(name, &e));
+                    }
+                }
+            }
+        }
+        failing = failed;
     }
 }
 

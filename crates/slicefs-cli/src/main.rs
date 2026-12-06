@@ -24,7 +24,7 @@ fn main() {
 
     let dirty = cli.command.dirty_config();
     match cli.command {
-        Cmd::Mount { mountpoint, store, noatime, allow_other, cache_size, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, workers, meta_cache_size, root, commit, temp, force_takeover, .. } => {
+        Cmd::Mount { mountpoint, store, noatime, allow_other, cache_size, wal_strategy, backend, force, commit_interval, gc_interval, compression, hash, chunk_profile, workers, meta_cache_size, root, commit, temp, force_takeover, read_only, follow_interval, .. } => {
             let dirty = dirty.expect("mount has dirty values");
             if let Err(e) = mount::run_mount(
                 &store,
@@ -50,6 +50,8 @@ fn main() {
                 local_dir.as_deref(),
                 json,
                 force_takeover,
+                read_only,
+                follow_interval,
             ) {
                 if json {
                     eprintln!("{}", json_error(&*e));

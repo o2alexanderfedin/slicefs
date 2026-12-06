@@ -209,6 +209,22 @@ pub enum Cmd {
         /// to renew its lease, and prints how long it waits.
         #[arg(long)]
         force_takeover: bool,
+        /// Mount the branch (--branch NAME, else the branch of this host)
+        /// read-only, through a reader that holds its newest commit. The
+        /// mount takes no lease and writes nothing, so the writer of the
+        /// branch (for example on another machine) runs on. The mount
+        /// shows new commits of the branch (see --follow-interval); a file
+        /// that is open keeps its commit.
+        #[arg(long, conflicts_with_all = ["root", "commit", "temp", "force_takeover"])]
+        read_only: bool,
+        /// With --read-only: look at the head of the branch every SECS seconds
+        /// and show a new commit when there is one (default 10; 0 = show only
+        /// the commit that the mount opened). One look reads one small record.
+        /// A file that is open keeps reading the commit that it was opened
+        /// on; the newest commit shows for new opens and new lookups, within
+        /// SECS seconds and the attribute cache time of one second.
+        #[arg(long, value_name = "SECS", requires = "read_only")]
+        follow_interval: Option<u64>,
     },
 
     /// Unmount a SliceFS filesystem mounted at the given path.

@@ -11,6 +11,7 @@ pub(crate) mod ctl;
 pub mod filesystem;
 pub mod expiry;
 pub mod flusher;
+pub mod follow;
 mod fuse_callbacks;
 #[doc(hidden)]
 pub mod handlers;
