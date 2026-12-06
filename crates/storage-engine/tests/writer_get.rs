@@ -234,3 +234,24 @@ fn open_all_of_an_empty_store_has_no_object() {
     let r = Reader::open_all(&mem_store(&m)).unwrap();
     assert!(matches!(r.get(&unknown()), Err(Error::Missing(_))));
 }
+
+/// A reader tells the length of an object from the table of its pack, with no
+/// read of the data: a read that fails does not change the answer. An object
+/// that no pack of the commit has gives `None`.
+#[test]
+fn a_reader_tells_the_length_of_an_object_without_a_read() {
+    let m = Arc::new(MemShared::new());
+    let s = mem_store(&m);
+    let w = branch(&s, "b");
+    let data = noise(3, 5000);
+    let id = w.put(&data).unwrap();
+    let root = w.put(b"root").unwrap();
+    w.commit(root, 0, b"").unwrap();
+    w.close().unwrap();
+    let r = Reader::open_branch(&s, "b", false).unwrap();
+    m.fail_reads(true);
+    assert_eq!(r.len_of(&id).unwrap(), Some(5000), "the length before compression");
+    assert_eq!(r.len_of(&unknown()).unwrap(), None);
+    m.fail_reads(false);
+    assert_eq!(r.get(&id).unwrap(), data);
+}

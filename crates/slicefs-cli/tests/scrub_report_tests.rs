@@ -360,3 +360,43 @@ fn a_damaged_xattr_value_names_the_xattr() {
     assert_eq!(out.status.code(), Some(1), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
     assert!(text.lines().any(|l| l.trim() == "live: /x.txt (xattr user.big)"), "{text}");
 }
+
+/// OPS-02 (plan 41-22): a damaged object is reported with the ref that reaches
+/// it. The tag `t` is the only ref that holds `big.bin`: the branch `a` and the
+/// head are made after the file is gone. A clean store reports no finding and
+/// exits 0.
+#[test]
+fn scrub_names_the_ref_of_a_damaged_object() {
+    let big = data(61, 256 << 10);
+    let (_dir, store) = seeded_with_big(&big);
+    let fs = open_fs(&store);
+    let tag = put_ref_on_head(&store, &fs, RefKind::Tag, 3, Some("t"));
+    fs.simulate_unlink(1, "big.bin").unwrap();
+    write_file(&fs, "other.bin", &data(62, 4 << 10));
+    fs.meta().commit().unwrap();
+    put_ref_on_head(&store, &fs, RefKind::Branch, 4, Some("a"));
+    close_fs(fs);
+
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "clean: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(v["damaged"], serde_json::json!([]), "{stdout}");
+
+    let id = damage_largest_chunk(&store, &big);
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    let damaged = v["damaged"].as_array().expect("a damaged list");
+    assert_eq!(damaged.len(), 1, "{stdout}");
+    assert_eq!(damaged[0]["object"], id.to_hex().as_str(), "{stdout}");
+    assert_eq!(damaged[0]["error"], "damaged", "{stdout}");
+    let via = format!("ref {} (t)", short_id(&store, &tag));
+    assert_eq!(damaged[0]["via"], serde_json::json!([via]), "only the tag reaches it: {stdout}");
+
+    // The text report says it too.
+    let out = scrub(&store, false);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.lines().any(|l| l.trim() == format!("via {via}")), "{text}");
+}
