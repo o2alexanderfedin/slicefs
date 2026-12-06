@@ -13,6 +13,8 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
 access=storage-access-key
 secret=storage-secret-key
+# The test file of slicefs-cli that runs on the servers.
+front=s3_front_tests
 
 # VersityGW 1.11.0 and RustFS 1.0.7, by the digest of the multi-platform index.
 versitygw_image=versity/versitygw@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
@@ -54,7 +56,7 @@ run() {
   # of AWS only, so the keys of the lane are exported under those names for this
   # run. The 1 GiB test is long and is skipped by name.
   AWS_ACCESS_KEY_ID="$access" AWS_SECRET_ACCESS_KEY="$secret" AWS_REGION=us-east-1 \
-    cargo +"$RUST_STABLE" test --locked -p slicefs-cli --features s3 --test s3_front_tests \
+    cargo +"$RUST_STABLE" test --locked -p slicefs-cli --features s3 --test "$front" \
     -- --ignored --nocapture --test-threads 1 --skip 1gib </dev/null
 }
 
@@ -70,7 +72,7 @@ need_toolchain "$RUST_STABLE"
 cd "$REPO"
 # Build first, so no server waits for the compiler.
 cargo +"$RUST_STABLE" test --locked -p storage-s3 -p storage-cli --no-run </dev/null
-cargo +"$RUST_STABLE" test --locked -p slicefs-cli --features s3 --tests --no-run </dev/null
+cargo +"$RUST_STABLE" test --locked -p slicefs-cli --features s3 --test "$front" --no-run </dev/null
 failed=0
 for s in "${servers[@]}"; do
   # Not in an `if`: that would switch off `set -e` in the subshell.

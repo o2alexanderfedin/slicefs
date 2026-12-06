@@ -120,7 +120,7 @@ time, and all callers must use one clock.
 
 ## What is not done
 
-- The mount does not use the engine. That is the next task.
+- The mount uses the engine (Phase 41). It can use a directory store. With the `s3` feature, it can also use an S3 store.
 - No test has run against Amazon S3 itself. The bucket in the name of the host,
   and the logins other than by variables, are code of the SDK with no test here.
 - Objects are named with BLAKE3 only. A store with SHA-256 ids needs more code.

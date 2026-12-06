@@ -22,7 +22,7 @@ use slicefs_cli::handlers;
 use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_cli::store_spec::{self, S3Options};
 use slicefs_cli::{gc, header, host, seed};
-use slicefs_traits::metadata::MetadataStore;
+use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 use tempfile::TempDir;
 
 const MIB: usize = 1 << 20;
@@ -82,6 +82,16 @@ impl Lane {
     }
 }
 
+/// The start of every test: one at a time, with the allocator setting that every
+/// `slicefs` command has (`main` calls it first): without it each writer thread
+/// keeps its own free memory, and the memory of an earlier test stays in the
+/// process.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    slicefs_cli::alloc_tune::tune_at_start();
+    guard
+}
+
 // ── The bytes of the tests ────────────────────────────────────────────────────
 
 fn step(x: &mut u64) -> u64 {
@@ -94,7 +104,7 @@ fn step(x: &mut u64) -> u64 {
 /// `n` bytes of the stream of `seed`, from the `at`-th byte of it (`at` is a
 /// multiple of 8).
 fn stream_block(seed: u64, at: u64, n: usize) -> Vec<u8> {
-    assert!(at % 8 == 0);
+    assert!(at.is_multiple_of(8));
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     for _ in 0..at / 8 {
         step(&mut x);
@@ -121,6 +131,40 @@ impl Stream {
             c.copy_from_slice(&step(&mut self.0).to_le_bytes()[..c.len()]);
         }
         v
+    }
+}
+
+/// The bytes that a `StreamReader` makes at one time (a multiple of 8): small, so
+/// the test itself holds little memory.
+const BLOCK: usize = 64 << 10;
+
+/// A stream of `left` bytes of the seeded stream, as a `Read`.
+struct StreamReader {
+    stream: Stream,
+    left: usize,
+    block: Vec<u8>,
+    at: usize,
+}
+
+impl StreamReader {
+    fn new(seed: u64, total: usize) -> StreamReader {
+        StreamReader { stream: Stream::new(seed), left: total, block: Vec::new(), at: 0 }
+    }
+}
+
+impl std::io::Read for StreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.at == self.block.len() {
+            // A block is a multiple of 8 bytes, so the stream is not cut in a step.
+            let n = self.left.min(BLOCK);
+            self.block = self.stream.take(n);
+            self.left -= n;
+            self.at = 0;
+        }
+        let n = buf.len().min(self.block.len() - self.at);
+        buf[..n].copy_from_slice(&self.block[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
     }
 }
 
@@ -171,6 +215,12 @@ impl Meter {
 
     fn sample(&mut self) {
         self.peak = self.peak.max(resident());
+    }
+
+    /// The peak now (it has not gone down since the start).
+    fn peak_now(&mut self) -> u64 {
+        self.sample();
+        self.peak
     }
 
     fn grew(&mut self) -> u64 {
@@ -247,7 +297,7 @@ fn source(dir: &Path) -> PathBuf {
 #[test]
 #[ignore = "needs an S3 emulator: scripts/storage-s3/emulator.sh"]
 fn seed_write_commit_reopen_on_s3() {
-    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = one_at_a_time();
     let lane = Lane::from_env();
     let dir = TempDir::new().unwrap();
     let store = lane.new_store();
@@ -324,7 +374,7 @@ fn read_back(s: &ChunkStore, ids: &[ObjectId], first: u64, bytes: u64, mut each:
 /// out, and checks that the memory grows by less than `most`. The data is more
 /// than twice `most`, so a copy of it all would fail the check.
 fn stream_and_check(pack_bytes: usize, total: u64, back: u64, most: u64) {
-    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = one_at_a_time();
     assert!(total > 2 * most, "the data is too small to show a whole copy");
     let lane = Lane::from_env();
     let dir = TempDir::new().unwrap();
@@ -377,7 +427,7 @@ fn front_streams_1gib_on_s3_with_bounded_memory() {
 #[test]
 #[ignore = "needs an S3 emulator: scripts/storage-s3/emulator.sh"]
 fn sha256_16mib_chunks_on_s3_stay_below_512mib() {
-    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = one_at_a_time();
     let lane = Lane::from_env();
     let dir = TempDir::new().unwrap();
     let store = lane.new_store();
@@ -390,36 +440,41 @@ fn sha256_16mib_chunks_on_s3_stay_below_512mib() {
     let mut m = Meter::start();
     let w = writer(&store, &a, StartArgs::default());
     assert_eq!(w.fs.content().tuning().pack_bytes, 64 * MIB, "the packs of this profile");
-    std::thread::scope(|sc| {
-        let fs: &SliceFsFilesystem = &w.fs;
+    // 8 files at the same time through `FileWriter` (`content::put_reader`), on
+    // the front of the branch that the mount opened; then the files are named
+    // in the tree and the branch is committed. (The handlers of the mount go
+    // through the overlay: that path is measured by plan 41-27.)
+    let cs = std::sync::Arc::clone(w.fs.content());
+    let keys: Vec<(slicefs_traits::key::ObjectKey, u64)> = std::thread::scope(|sc| {
+        let cs = &*cs;
         let jobs: Vec<_> = (0..writers)
-            .map(|i| {
-                sc.spawn(move || {
-                    let (ino, fh) = create(fs, &format!("big{i}"));
-                    let mut stream = Stream::new(100 + i as u64);
-                    let mut at = 0u64;
-                    while at < total as u64 {
-                        let block = stream.take(MIB);
-                        write_at(fs, fh, at, &block);
-                        at += block.len() as u64;
-                    }
-                    release(fs, ino, fh);
-                })
-            })
+            .map(|i| sc.spawn(move || slicefs_cli::content::put_reader(cs, &mut StreamReader::new(100 + i as u64, total)).expect("a file is written")))
             .collect();
-        for j in jobs {
-            j.join().unwrap();
-        }
+        jobs.into_iter().map(|j| j.join().unwrap()).collect()
     });
+    for (i, (key, size)) in keys.iter().enumerate() {
+        assert_eq!(*size, total as u64);
+        let mut inode = InodeMeta::new_file(0, 501, 20, 0o100_644);
+        inode.size = *size;
+        let ino = w.fs.meta().create_inode(&inode).unwrap();
+        w.fs.meta().link(1, &format!("big{i}"), ino).unwrap();
+        w.fs.meta().set_manifest(ino, &[*key]).unwrap();
+    }
+    println!("S3BIG stage=written peak_rss_mib={}", m.peak_now() >> 20);
     w.fs.commit_cut().expect("the writer commits");
+    println!("S3BIG stage=committed peak_rss_mib={}", m.peak_now() >> 20);
     w.stop();
     let grew = m.grew();
+    println!("S3BIG stage=stopped peak_rss_mib={}", resident() >> 20);
 
     // Another machine reads it back, from the objects of the S3 store only.
     lane.machine(&b);
     let r = reader(&store, &b);
+    println!("S3BIG stage=reader-open peak_rss_mib={}", resident() >> 20);
     let sha = chunk_store::hasher_by_name("sha256").unwrap().tag();
-    let cs = std::sync::Arc::clone(r.fs.content());
+    // The reader mount serves each request from the view of its commit.
+    let view = r.fs.following().expect("a read-only mount of a branch follows it").current();
+    let cs = std::sync::Arc::clone(view.fs().content());
     let mut biggest = 0;
     for i in 0..writers {
         let name = format!("big{i}");
@@ -435,19 +490,107 @@ fn sha256_16mib_chunks_on_s3_stay_below_512mib() {
             assert!(got == want, "{name} differs at {at}");
             at += want.len() as u64;
         }
-        for key in r.fs.meta().get_manifest(ino).unwrap() {
+        for key in view.fs().meta().get_manifest(ino).unwrap() {
             for id in chunk_store::file::file_objects(&cs, metadata::store_io::to_id(&key)).unwrap() {
                 assert_eq!(id.tag(), sha, "{name}: an id of the file has no SHA-256 tag");
                 biggest = biggest.max(cs.stored_len(&id).unwrap_or(0));
             }
         }
     }
+    drop(view);
     r.stop();
     let packs = gc::store_usage(&store).unwrap().packs;
     let rss = resident();
     println!("S3BIG peak_rss_mib={} grew_mib={} packs={packs} biggest_object_bytes={biggest}", rss >> 20, grew >> 20);
     assert!(packs >= 1);
+    assert!(biggest as usize > MIB, "the chunks are big: the biggest object has {biggest} bytes");
     if cfg!(target_os = "linux") {
         assert!(rss < 512 << 20, "peak RSS {} MiB with 16 MiB chunks and {writers} writers on S3", rss >> 20);
     }
+}
+
+// ── Every command on S3 ───────────────────────────────────────────────────────
+
+/// Runs the `slicefs` binary on the emulator: the login comes from the
+/// environment (the standard chain), the server and the local directory from
+/// the options.
+fn slicefs(lane: &Lane, local: &Path, args: &[&str]) -> std::process::Output {
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs"))
+        .args(["--local-dir", local.to_str().unwrap(), "--s3-endpoint", &lane.endpoint, "--s3-region", "us-east-1", "--s3-path-style", "--s3-allow-http"])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run slicefs");
+    // A command that does not end in 4 minutes is stopped (by its PID).
+    let start = std::time::Instant::now();
+    while child.try_wait().expect("wait").is_none() {
+        if start.elapsed() > std::time::Duration::from_secs(240) {
+            child.kill().expect("stop the child");
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    child.wait_with_output().expect("output")
+}
+
+/// The command works, and its standard output has `want` (when given).
+fn works(lane: &Lane, local: &Path, args: &[&str], want: Option<&str>) -> String {
+    let out = slicefs(lane, local, args);
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{args:?} failed ({:?}): {stderr}", out.status.code());
+    if let Some(want) = want {
+        assert!(stdout.contains(want), "{args:?}: {want:?} is not in {stdout:?}");
+    }
+    stdout
+}
+
+/// Each command of the CLI runs once on an S3 store: `seed`, `stats`, `scrub`,
+/// `gc`, `root` (create, list, clone, log, delete, commit), `pin` and
+/// `rehash` from a directory to S3 and from S3 to a directory. (`mount` and
+/// `unmount` need FUSE: the two-machine test of plan 41-26 runs them.)
+#[test]
+#[ignore = "needs an S3 emulator: scripts/storage-s3/emulator.sh"]
+fn every_command_runs_on_s3() {
+    let _one = one_at_a_time();
+    let lane = Lane::from_env();
+    let dir = TempDir::new().unwrap();
+    let local = dir.path().join("local");
+    let src = source(dir.path());
+    let s3 = lane.new_store();
+    let s3 = s3.to_str().unwrap();
+    let s3_copy = lane.new_store();
+    let s3_copy = s3_copy.to_str().unwrap();
+    let (store, back) = (dir.path().join("dir-store"), dir.path().join("back-store"));
+    let (store, back) = (store.to_str().unwrap(), back.to_str().unwrap());
+    let w = |args: &[&str], want: Option<&str>| works(&lane, &local, args, want);
+
+    w(&["seed", s3, src.to_str().unwrap()], None);
+    w(&["stats", s3], None);
+    w(&["scrub", s3], None);
+    w(&["gc", s3], None);
+    w(&["root", "create", s3, "--name", "side"], None);
+    w(&["root", "list", s3], Some("side"));
+    w(&["--json", "root", "list", s3], Some("\"side\""));
+    w(&["root", "clone", s3, "side", "--name", "twin"], None);
+    w(&["root", "log", s3, "twin"], None);
+    w(&["root", "clone", s3, "side", "--kind", "tag", "--name", "tag1"], None);
+    w(&["root", "list", s3], Some("tag1"));
+    w(&["root", "commit", s3], None);
+    w(&["pin", "add", s3, "--ref", "side", "--name", "p1"], None);
+    w(&["pin", "list", s3], Some("p1"));
+    w(&["pin", "rm", s3, "p1"], None);
+    w(&["root", "delete", s3, "twin", "--force"], None);
+    w(&["gc", s3], None);
+    w(&["scrub", s3], None);
+
+    // A copy from a directory store to an S3 store, and back.
+    seed::run_seed(Path::new(store), &src, None).unwrap();
+    w(&["rehash", "--to", "sha256", store, s3_copy], None);
+    w(&["scrub", s3_copy], None);
+    w(&["rehash", "--to", "blake3-256", s3_copy, back], None);
+    w(&["scrub", back], None);
+    let text = header::read(Path::new(back)).unwrap().expect("the copy has a header");
+    assert!(text.lines().any(|l| l == "hash blake3-256"), "{text}");
 }
