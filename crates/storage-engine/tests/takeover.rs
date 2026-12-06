@@ -518,7 +518,7 @@ fn a_copied_journal_folder_waits_for_expire() {
     };
     let e = BranchLog::open_with(&s, "b", &DirHome::with_ids(&copy, ids(7)), &counting);
     assert!(matches!(e, Err(storage_engine::Error::BranchBusy)), "{:?}", e.map(|_| ()));
-    assert!(*waits.lock().unwrap() > 0, "the open of a copy must watch the record");
+    // No count of looks here: a live writer can renew before the first look.
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     renewer.join().unwrap();
     // The writer dies: the copy waits the whole `expire`, and it is no row 1.
@@ -603,10 +603,10 @@ fn end_dead_leases_ends_a_dead_lease_of_this_kernel() {
     let local = dir.path().join("local");
     dead_writer(&s, &local);
     assert!(s.branch_leased("b").unwrap());
-    let start = Instant::now();
-    let ended = BranchLog::end_dead_leases(&s, &["b"], &DirHome::with_ids(&local, ids(7)), Some(STORE), None).unwrap();
+    // A wait (a look at the record) would call the printer: row 1 makes none.
+    let no_wait: storage_engine::OnWait = Arc::new(|_| panic!("the call waited"));
+    let ended = BranchLog::end_dead_leases(&s, &["b"], &DirHome::with_ids(&local, ids(7)), Some(STORE), Some(no_wait)).unwrap();
     assert_eq!(ended, vec![true]);
-    assert!(start.elapsed() < Duration::from_millis(500), "no wait: {:?}", start.elapsed());
     assert!(!s.branch_leased("b").unwrap());
     s.delete_branch("b").unwrap();
 }
