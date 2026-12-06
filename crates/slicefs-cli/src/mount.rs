@@ -839,8 +839,9 @@ pub fn start(
             if let Some(line) = target.line() {
                 println!("{line}");
             }
-            // A tag or a pin: a reader of its commit, with a hold that the
-            // renew thread keeps. No writer, no journal and no write log.
+            // A tag or a pin: a reader of its commit (`Reader::open_tag` with a
+            // hold, in `store_io_read_tag`) that the renew thread keeps. No
+            // writer, no journal and no write log.
             if let crate::mount_target::Target::Held(info) = &target {
                 let (mut node_io, commit) = crate::content::store_io_read_tag(store_path, &info.engine_name, true, &args.lease)?;
                 node_io.set_node_cache_bytes(meta_cache_size);
