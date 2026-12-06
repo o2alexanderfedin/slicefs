@@ -1290,6 +1290,54 @@ pub struct SliceFsFilesystem {
     head_lock: sync::Mutex<()>,
 }
 
+/// Where the bytes of a store are, for `statfs`: the one place that knows how
+/// much room the store has. A store in a directory has the room of the disk that
+/// holds the directory. (The store on S3 comes with plan 41-25: it adds a case
+/// with a fixed large size, because a bucket has no free space to read.)
+pub enum StoreSpace<'a> {
+    /// A store in the directory.
+    Dir(&'a std::path::Path),
+}
+
+impl StoreSpace<'_> {
+    /// `(blocks, bfree, bavail, bsize)`, or `None` when the system does not say
+    /// (the caller then reports no space).
+    pub fn space(&self) -> Option<(u64, u64, u64, u32)> {
+        match self {
+            StoreSpace::Dir(path) => dir_space(path),
+        }
+    }
+}
+
+/// The space of the disk that holds `path`: `statvfs`, and `statfs(2)` when
+/// `statvfs` gives no block count (exFAT on macOS).
+fn dir_space(path: &std::path::Path) -> Option<(u64, u64, u64, u32)> {
+    use std::ffi::CString;
+    let path_cstr = CString::new(path.to_str()?).ok()?;
+    // SAFETY: `statvfs` is a plain C struct; all zero bytes is a valid value.
+    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path_cstr` is a NUL-terminated path that lives for the call; `sv`
+    // is a valid, writable out pointer.
+    let ret = unsafe { libc::statvfs(path_cstr.as_ptr(), &mut sv) };
+    // Some filesystems (exFAT on macOS) return 0 for block counts via statvfs
+    // even though space is available: they fall through to statfs(2), which
+    // uses a different struct and often works.
+    if ret == 0 && sv.f_blocks as u64 > 0 {
+        let bsize = if sv.f_frsize > 0 { sv.f_frsize as u32 } else { 4096 };
+        return Some((sv.f_blocks as u64, sv.f_bfree as u64, sv.f_bavail as u64, bsize));
+    }
+    // SAFETY: `statfs` is a plain C struct; all zero bytes is a valid value.
+    let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path_cstr` is a NUL-terminated path that lives for the call; `sf`
+    // is a valid, writable out pointer.
+    let ret2 = unsafe { libc::statfs(path_cstr.as_ptr(), &mut sf) };
+    if ret2 == 0 && sf.f_blocks > 0 {
+        let bsize = if sf.f_bsize > 0 { sf.f_bsize as u32 } else { 4096 };
+        return Some((sf.f_blocks as u64, sf.f_bfree as u64, sf.f_bavail as u64, bsize));
+    }
+    None
+}
+
 impl SliceFsFilesystem {
     /// Construct a new filesystem.
     ///
@@ -4617,45 +4665,10 @@ impl SliceFsFilesystem {
         let files = self.meta.inode_count();
         let ffree = u64::MAX.saturating_sub(files);
 
-        if let Some(ref sp) = self.store_path {
-            // Convert path to CString for libc::statvfs
-            use std::ffi::CString;
-            let path_cstr = match sp.to_str().and_then(|s| CString::new(s).ok()) {
-                Some(c) => c,
-                None => return (0, 0, 0, files, ffree, 4096),
-            };
-            // SAFETY: `statvfs` is a plain C struct; all zero bytes is a valid value.
-            let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
-            // SAFETY: `path_cstr` is a NUL-terminated path that lives for the
-            // call; `sv` is a valid, writable out pointer.
-            let ret = unsafe { libc::statvfs(path_cstr.as_ptr(), &mut sv) };
-            if ret == 0 {
-                let bsize = if sv.f_frsize > 0 { sv.f_frsize as u32 } else { 4096 };
-                let blocks = sv.f_blocks as u64;
-                let bfree = sv.f_bfree as u64;
-                let bavail = sv.f_bavail as u64;
-                // Some filesystems (exFAT on macOS) return 0 for block counts
-                // via statvfs even though space is available. Fall through to
-                // statfs(2) which uses a different struct and often works.
-                if blocks > 0 {
-                    return (blocks, bfree, bavail, files, ffree, bsize);
-                }
-            }
-            // statvfs returned zeros or failed — try statfs(2) as fallback.
-            // On macOS, statfs uses a different struct that handles exFAT correctly.
-            // SAFETY: `statfs` is a plain C struct; all zero bytes is a valid value.
-            let mut sf: libc::statfs = unsafe { std::mem::zeroed() };
-            // SAFETY: `path_cstr` is a NUL-terminated path that lives for the
-            // call; `sf` is a valid, writable out pointer.
-            let ret2 = unsafe { libc::statfs(path_cstr.as_ptr(), &mut sf) };
-            if ret2 == 0 && sf.f_blocks > 0 {
-                let bsize = if sf.f_bsize > 0 { sf.f_bsize as u32 } else { 4096 };
-                let blocks = sf.f_blocks as u64;
-                let bfree = sf.f_bfree as u64;
-                let bavail = sf.f_bavail as u64;
-                return (blocks, bfree, bavail, files, ffree, bsize);
-            }
-            // Both failed — fall through to graceful fallback
+        if let Some(ref sp) = self.store_path
+            && let Some((blocks, bfree, bavail, bsize)) = StoreSpace::Dir(sp).space()
+        {
+            return (blocks, bfree, bavail, files, ffree, bsize);
         }
 
         // Graceful fallback when store_path is None or statvfs fails.

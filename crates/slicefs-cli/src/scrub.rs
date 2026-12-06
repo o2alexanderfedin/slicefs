@@ -16,17 +16,20 @@
 //!    order) adds no root. A failure names its cause: missing, damaged,
 //!    unknown hash, or I/O. A ref target that does not read as a commit
 //!    adds no root: step 2 reports it.
-//! 2. Verify pass (`metadata::gc::scrub_objects`, the walk of the GC
-//!    mark, over the roots of `StoreState::gc_roots`: the commit and the
-//!    tree of every ref and of the head): the file values of every root,
-//!    the commit objects among them, go through one external sorter,
-//!    the object IDs of their walks (manifest nodes and chunks) through a
-//!    second one, and each unique object is read once. The read checks the
-//!    record CRC and the hash that the tag of the ID names (objects of an
-//!    older write hash are checked too). The nodes of the metadata trees
-//!    are checked as the walk reads them; the walk records a bad manifest
-//!    or a bad map tree and goes on. Each object that a read refuses goes
-//!    to the bad set.
+//! 2. Verify pass (`metadata::scrub_walk::scrub_commit`): each distinct
+//!    commit of the head of the branch and of the refs (a branch, a tag, a pin,
+//!    a temp branch) is read through its own reader. A reader has a hold when
+//!    the store can be written, so a collector does not free the commit during
+//!    the scrub, and the walk renews it. The walk follows the links of
+//!    `SliceRefs` from the commit object: the root record, the nodes of the
+//!    five maps, the manifest pages and the file nodes. The chunk IDs go to an
+//!    external sorter, and each unique chunk is read once in sorted batches. A
+//!    read checks the record CRC and the hash of the object. A commit that two
+//!    refs name is walked once and the report names both refs. An object that
+//!    is shared by two commits is read once for each commit. Each object that
+//!    cannot be read is a bad object, with the refs that reach it (`via`): it
+//!    is `missing` (no pack has it), `damaged` (its bytes do not match its ID)
+//!    or `I/O` (the backend failed the read).
 //! 3. Path pass, only when step 2 found damage: a depth-first walk of the
 //!    directories of each root of step 1, in the same order (the head tree
 //!    first), so each distinct tree is walked one time. A use names its
@@ -47,12 +50,13 @@
 //!
 //! It does not grow with the object or file count: the list of roots (one
 //! entry for each distinct tree, so at most one more than the ref count; the
-//! registry is in RAM already), the two sorters
-//! (each spills to `<store>/gc-tmp/<pid>-<n>` above its RAM part, and
-//! removes it at the end), one node path of each walk, one batch of at most
-//! [`DIR_BATCH`] names per directory level of the path that is walked (at
-//! most [`MAX_DEPTH`] levels), a node cache of [`NODE_CACHE`] bytes, and
-//! the report: at most [`BAD_CAP`] bad objects, [`PATH_CAP`] file entries,
+//! registry is in RAM already), the walk of a commit (a set of at most
+//! `scrub_walk::MAX_VISITED` node IDs, one stack of nodes, and one sorter of
+//! chunk IDs that spills to temp files below `<store>/local/scratch/scrub` and
+//! removes them at the end), one node path of each path walk, one batch of at
+//! most [`DIR_BATCH`] names per directory level of the path that is walked (at
+//! most [`MAX_DEPTH`] levels), a node cache of [`NODE_CACHE`] bytes, and the
+//! report: at most [`BAD_CAP`] bad objects, [`PATH_CAP`] file entries,
 //! [`ERROR_CAP`] metadata entries and [`ERROR_CAP`] error lines. Above a
 //! cap, scrub counts but does not record, and the report says that the
 //! list is cut.
@@ -75,8 +79,8 @@ use std::sync::{Arc, Mutex};
 
 use chunk_store::{ChunkStore, ObjectId};
 use metadata::commit::read_commit;
-use metadata::gc::{scrub_objects, ScrubFind};
-use metadata::names::RefInfo;
+use metadata::scrub_walk::{scrub_commit, Finding, Problem};
+use metadata::names::{RefInfo, RefKind};
 use metadata::store::DictMetadataStore;
 use metadata::store_io::{to_id, NodeRead, StoreIo};
 use serde::Serialize;
@@ -91,6 +95,8 @@ pub const PATH_CAP: usize = 10_000;
 /// The `unreadable metadata` entries that the report records, and also the
 /// lines of `errors`; above it, scrub only counts them.
 pub const ERROR_CAP: usize = 1_000;
+/// The refs that the report names for one bad object (`Damaged::via`).
+pub const VIA_CAP: usize = 8;
 /// Entries of one directory read at a time by the path pass.
 pub const DIR_BATCH: usize = 1024;
 /// The deepest directory level that the path pass walks (a guard against a
@@ -174,6 +180,11 @@ pub struct Damaged {
     pub error: &'static str,
     /// The error text (for metadata: the step and the error).
     pub detail: String,
+    /// The refs whose commit reaches the object: `live` (the head of the
+    /// branch) or `ref <short ID> (<name>)`, at most [`VIA_CAP`]. Not in the
+    /// JSON for `unreadable metadata`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<String>,
     /// The recorded uses (at most [`PATH_CAP`] in the whole report); one
     /// path for a metadata entry.
     pub files: Vec<FileUse>,
@@ -271,13 +282,12 @@ impl RootLabel {
     }
 }
 
-/// The kind of a read error, for the report.
-fn kind_of(e: &chunk_store::Error) -> &'static str {
-    match e {
-        chunk_store::Error::Missing(_) => "missing",
-        chunk_store::Error::Corrupt(_) | chunk_store::Error::TooLarge(_) => "damaged",
-        chunk_store::Error::UnknownHash(_) => "unknown hash",
-        chunk_store::Error::Io(_) => "I/O",
+/// The kind of a problem, for the report.
+fn kind_of(p: Problem) -> &'static str {
+    match p {
+        Problem::Missing => "missing",
+        Problem::Damaged => "damaged",
+        Problem::Io => "I/O",
     }
 }
 
@@ -285,6 +295,7 @@ fn kind_of(e: &chunk_store::Error) -> &'static str {
 struct BadEntry {
     kind: &'static str,
     detail: String,
+    via: Vec<String>,
     files: Vec<FileUse>,
     files_total: u64,
     /// The last use of the path pass that used it (0: none), so that a use
@@ -319,11 +330,21 @@ impl Findings {
         }
     }
 
-    fn add_bad(&mut self, id: ObjectId, e: &chunk_store::Error) {
+    /// A bad object that a walk of the refs `via` found. An object that a
+    /// walk of another commit found before counts once and gets the refs.
+    fn add_bad(&mut self, id: ObjectId, kind: &'static str, detail: String, via: &[String]) {
+        if let Some(b) = self.bad.get_mut(&id) {
+            for v in via {
+                if b.via.len() < VIA_CAP && !b.via.contains(v) {
+                    b.via.push(v.clone());
+                }
+            }
+            return;
+        }
         self.bad_objects += 1;
         if self.bad.len() < self.caps.bad {
-            let entry = BadEntry { kind: kind_of(e), detail: e.to_string(), files: Vec::new(), files_total: 0, last_use: 0 };
-            self.bad.insert(id, entry);
+            let via = via.iter().take(VIA_CAP).cloned().collect();
+            self.bad.insert(id, BadEntry { kind, detail, via, files: Vec::new(), files_total: 0, last_use: 0 });
         } else {
             self.truncated = true;
         }
@@ -345,6 +366,7 @@ impl Findings {
                 object: None,
                 error: UNREADABLE,
                 detail,
+                via: Vec::new(),
                 files: vec![at.file_use(incomplete)],
                 files_total: 1,
             });
@@ -381,6 +403,7 @@ impl Findings {
                 object: Some(id.to_hex()),
                 error: b.kind,
                 detail: b.detail,
+                via: b.via,
                 files: b.files,
                 files_total: b.files_total,
             })
@@ -425,7 +448,7 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
     }
     crate::content::require_store(store_path)?;
 
-    crate::header::check(store_path, crate::header::Want::Read)?;
+    let opened = crate::header::check(store_path, crate::header::Want::Read)?;
 
     // The head of the branch. A head that did not load whole means scrub
     // cannot run.
@@ -436,35 +459,28 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
     let mut roots_verified = 0usize;
     let mut findings = Findings::new(caps);
 
-    // The objects to verify come from the one root function: the commit and
-    // the tree of every ref, and of the head. A ref commit that cannot be
-    // read is a find, and the other roots are still checked: an object that
-    // cannot be read goes to the verify pass (as the head commit does, so it
-    // is reported as a bad object); one that is there but is not a commit is
-    // an error line.
+    // The refs, and the commits that the verify pass walks: the head of the
+    // branch first (`live`), then each ref. A commit that several refs name is
+    // walked once, and the report names all of those refs.
     let refs = crate::content::ref_map(store_path)?;
     let infos = refs.list_all().map_err(|e| format!("failed to list the refs: {e}"))?;
-    let mut unreadable = Vec::new();
-    let mut gc_roots = metadata::gc::GcRoots::default();
+    let shorts = metadata::names::short_prefix_lens(&infos);
+    let mut commits: Vec<CommitWalk> = Vec::new();
     if let Some(head) = &state.head {
-        gc_roots.push_commit(head.commit, head.root);
+        let branch = crate::host::selected_branch()?;
+        commits.push(CommitWalk { commit: head.commit, open: Open::Branch(branch), labels: vec![RootLabel::Live.text().to_string()] });
     }
-    for entry in &infos {
+    for (entry, short) in infos.iter().zip(&shorts) {
+        let label = RootLabel::of_ref(entry, *short).text().to_string();
         let target = entry.commit_key();
-        match read_commit(&mut io, &target) {
-            Ok(commit) => gc_roots.push_commit(target, commit.tree),
-            Err(e) => unreadable.push((entry.id, target, e)),
-        }
-    }
-    for (id, target, e) in unreadable {
-        match e {
-            metadata::commit::CommitError::Missing { .. } | metadata::commit::CommitError::Unreadable { .. } => {
-                if !gc_roots.file_roots.contains(&target) {
-                    gc_roots.file_roots.push(target);
-                }
-            }
-            metadata::commit::CommitError::Bad(_) => {
-                findings.error(format!("ref {id}: target {}: {e}", &target.to_hex()[..16]));
+        match commits.iter_mut().find(|c| c.commit == target) {
+            Some(c) => c.labels.push(label),
+            None => {
+                let open = match entry.kind {
+                    RefKind::Branch | RefKind::Temp => Open::Branch(entry.engine_name.clone()),
+                    RefKind::Tag | RefKind::Pin => Open::Tag(entry.engine_name.clone()),
+                };
+                commits.push(CommitWalk { commit: target, open, labels: vec![label] });
             }
         }
     }
@@ -472,14 +488,14 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
     // The roots of the path pass and of the report: the head tree, then the
     // tree of each ref (in ID order) that is not in the list yet, so each
     // distinct tree is walked one time. A ref target that does not read as a
-    // commit adds no root: it is a find of the step above.
+    // commit adds no root: the verify pass reports it.
     let mut roots: Vec<(RootLabel, ObjectKey)> = Vec::new();
     let mut trees: HashSet<ObjectKey> = HashSet::new();
     if let Some(root) = root_opt {
         trees.insert(root);
         roots.push((RootLabel::Live, root));
     }
-    for (entry, short) in infos.iter().zip(metadata::names::short_prefix_lens(&infos)) {
+    for (entry, short) in infos.iter().zip(shorts) {
         if let Ok(commit) = read_commit(&mut io, &entry.commit_key())
             && trees.insert(commit.tree)
         {
@@ -502,33 +518,20 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
         }
     }
 
-    // Step 2: the verify pass, every object of every root once.
+    // Step 2: the verify pass, every object of every commit once. A read-only
+    // store takes no hold (it writes no lease record).
     let cs = Arc::clone(io.store());
-    let mut walks = 0usize;
-    let counts = scrub_objects(&cs, &gc_roots, &mut |find| match find {
-        ScrubFind::Bad { id, error } => findings.add_bad(id, &error),
-        ScrubFind::Walk { key, error } => {
-            walks += 1;
-            let mut of_root = false;
-            for (i, (_, root)) in roots.iter().enumerate() {
-                if *root == key {
-                    bad_root[i] = true;
-                    of_root = true;
-                }
-            }
-            if of_root {
-                findings.error(format!("root {}: metadata walk: {error}", &key.to_hex()[..16]));
-            } else {
-                findings.error(error.to_string());
-            }
-        }
-    })
-    .map_err(|e| format!("scrub could not run: {e}"))?;
+    let hold = opened.access.is_read_write();
+    let scratch = refs.store().scratch.join("scrub");
+    let mut objects = 0u64;
+    for c in &commits {
+        objects += verify_commit(&refs, c, hold, &scratch, &mut findings)?;
+    }
 
     // Step 3: the path pass of each root, only after damage. When the report
     // holds all the uses that it keeps, the trees that are left are not
     // walked (a store with many refs gives one walk for each distinct tree).
-    if findings.bad_objects > 0 || walks > 0 {
+    if findings.bad_objects > 0 {
         let mut seq = 0u64;
         for (i, (label, root)) in roots.iter().enumerate() {
             if findings.recorded >= findings.caps.paths {
@@ -570,13 +573,66 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
         mounted,
         errors,
         saturated_blocks,
-        objects_verified: counts.objects,
+        objects_verified: objects,
         bad_objects,
         damaged,
         damaged_truncated,
     };
     report.status = if report.is_clean() { "clean" } else { "damaged" }.to_string();
     Ok(report)
+}
+
+/// A commit that the verify pass walks, and how to open a reader of it.
+struct CommitWalk {
+    commit: ObjectKey,
+    open: Open,
+    /// The refs that name the commit, as the report shows them.
+    labels: Vec<String>,
+}
+
+/// The name that a reader of a commit opens: a branch has a head that moves, a
+/// tag or a pin has one commit.
+enum Open {
+    Branch(String),
+    Tag(String),
+}
+
+/// The verify pass of one commit: a reader of it (with a hold when the store
+/// can be written), then [`scrub_commit`]. A commit that cannot be opened is a
+/// bad object (its commit object); a ref that is gone is an error line. Returns
+/// the objects read with no error. `Err` only when the pass cannot run.
+fn verify_commit(refs: &metadata::names::RefMap, c: &CommitWalk, hold: bool, scratch: &Path, findings: &mut Findings) -> Result<u64, Box<dyn std::error::Error>> {
+    let store = refs.store();
+    let reader = match &c.open {
+        Open::Branch(name) => storage_engine::Reader::open_branch(store, name, hold),
+        Open::Tag(name) => storage_engine::Reader::open_tag(store, name, hold),
+    };
+    let reader = match reader {
+        Ok(r) => r,
+        Err(storage_engine::Error::NotFound) => {
+            findings.error(format!("{}: the ref is gone", c.labels.join(", ")));
+            return Ok(0);
+        }
+        Err(e) => {
+            let (problem, id) = (problem_of(&e), ObjectId(c.commit.0));
+            findings.add_bad(id, kind_of(problem), e.to_string(), &c.labels);
+            return Ok(0);
+        }
+    };
+    let counts = scrub_commit(&reader, &metadata::refs::SliceRefs, scratch, &mut |f: Finding| {
+        findings.add_bad(f.id, kind_of(f.problem), f.detail, &c.labels);
+    });
+    let _ = reader.close();
+    Ok(counts.map_err(|e| format!("scrub could not run: {e}"))?.objects())
+}
+
+/// The problem of an error that opened no reader.
+fn problem_of(e: &storage_engine::Error) -> Problem {
+    match e {
+        storage_engine::Error::Corrupt(_) => Problem::Damaged,
+        storage_engine::Error::Missing(_) => Problem::Missing,
+        _ => Problem::Io,
+    }
 }
 
 /// Run the `scrub` subcommand: [`scrub`], then the report on stdout (text,
@@ -871,6 +927,9 @@ fn print_human_report(report: &ScrubReport) {
         for d in &report.damaged {
             let id = d.object.as_deref().map_or("metadata", |h| &h[..h.len().min(18)]);
             println!("{id}  {}: {}", d.error, d.detail);
+            for v in &d.via {
+                println!("  via {v}");
+            }
             for u in &d.files {
                 let mut line = format!("  {}: {}", u.label, u.path);
                 if let Some(x) = &u.xattr {
@@ -1332,6 +1391,27 @@ mod tests {
         assert_eq!(json["object"], serde_json::Value::Null);
         assert_eq!(json["files"], serde_json::json!([{ "root": "live", "version": null, "path": "/", "incomplete": true }]));
 
+        // The damaged node is a bad object that names its refs (plan 41-22); the
+        // reload of the head tree is the one error line.
+        assert_eq!(report.bad_objects, 1, "{report:?}");
+        assert_eq!(report.errors.len(), 1, "{report:?}");
+        let bad = report.damaged.iter().find(|d| d.object.is_some()).expect("the damaged node");
+        assert_eq!(bad.object.as_deref(), Some(dir_root.to_hex().as_str()));
+        assert_eq!(bad.via.first().map(String::as_str), Some("live"), "{report:?}");
+    }
+
+    /// Output, [JSON]: `errors` has a cap and a last line with the count. A
+    /// damaged root record gives two lines: the root cannot be read, and the
+    /// head tree cannot be loaded.
+    #[test]
+    fn the_error_lines_have_a_cap_and_a_last_line_with_the_count() {
+        let dir = new_store();
+        let store = dir.path();
+        commit_file(store, 1, "f", &data(5, 5_000));
+        let (cs, root, meta) = live_meta(store);
+        drop((meta, cs));
+        damage(store, &to_id(&root));
+        let report = scrub_with(store, true, CAPS).unwrap();
         let n = report.errors.len();
         assert!(n >= 2, "{report:?}");
         let cut = scrub_with(store, true, Caps { errors: 1, ..CAPS }).unwrap();

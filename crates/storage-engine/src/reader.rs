@@ -196,6 +196,14 @@ impl Reader {
         }
     }
 
+    /// The bytes of the object before compression, as the table of its pack
+    /// says, or `None` when no pack of the commit has it. No read of the data,
+    /// so a caller can bound the bytes of a batch before it reads, and can tell
+    /// an object that no pack has from one whose bytes are bad.
+    pub fn len_of(&self, id: &ObjectId) -> Result<Option<u32>> {
+        Ok(lock(&self.known).index.find(id)?.map(|l| l.raw))
+    }
+
     /// The reader has a hold, and its lease is still there. False with no hold.
     pub(crate) fn holds(&self) -> Result<bool> {
         Ok(self.hold.is_some() && self.hold_alive()?)

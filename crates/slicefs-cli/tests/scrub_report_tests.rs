@@ -270,7 +270,7 @@ fn short_id(store: &Path, id: &RefId) -> String {
     id.hex()[..len].to_owned()
 }
 
-/// GC-01: scrub takes its roots from `gc_roots`, so a tree that only a tag
+/// GC-01: scrub walks the commit of every ref, so a tree that only a tag
 /// reaches is verified: a damaged chunk of a file that only the tag still
 /// holds is found.
 #[test]
@@ -359,4 +359,88 @@ fn a_damaged_xattr_value_names_the_xattr() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
     assert!(text.lines().any(|l| l.trim() == "live: /x.txt (xattr user.big)"), "{text}");
+}
+
+/// OPS-02 (plan 41-22): a damaged object is reported with the ref that reaches
+/// it. The tag `t` is the only ref that holds `big.bin`: the branch `a` and the
+/// head are made after the file is gone. A clean store reports no finding and
+/// exits 0.
+#[test]
+fn scrub_names_the_ref_of_a_damaged_object() {
+    let big = data(61, 256 << 10);
+    let (_dir, store) = seeded_with_big(&big);
+    let fs = open_fs(&store);
+    let tag = put_ref_on_head(&store, &fs, RefKind::Tag, 3, Some("t"));
+    fs.simulate_unlink(1, "big.bin").unwrap();
+    write_file(&fs, "other.bin", &data(62, 4 << 10));
+    fs.meta().commit().unwrap();
+    put_ref_on_head(&store, &fs, RefKind::Branch, 4, Some("a"));
+    close_fs(fs);
+
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "clean: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(v["damaged"], serde_json::json!([]), "{stdout}");
+
+    let id = damage_largest_chunk(&store, &big);
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    let damaged = v["damaged"].as_array().expect("a damaged list");
+    assert_eq!(damaged.len(), 1, "{stdout}");
+    assert_eq!(damaged[0]["object"], id.to_hex().as_str(), "{stdout}");
+    assert_eq!(damaged[0]["error"], "damaged", "{stdout}");
+    let via = format!("ref {} (t)", short_id(&store, &tag));
+    assert_eq!(damaged[0]["via"], serde_json::json!([via]), "only the tag reaches it: {stdout}");
+
+    // The text report says it too.
+    let out = scrub(&store, false);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.lines().any(|l| l.trim() == format!("via {via}")), "{text}");
+}
+
+/// Owner order 2026-12-04: one hash for each store, chunks up to 16 MiB. A store
+/// with SHA-256 and chunks of 1/4/16 MiB scrubs clean, and a damaged chunk of
+/// it is a `damaged` find, as on the default store.
+#[test]
+fn scrub_checks_a_sha256_store_with_16mib_chunks() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("big.bin"), data(71, 24 << 20)).unwrap();
+    let store = dir.path().join("store");
+    let profile = content::parse_chunk_profile("1024/4096/16384").unwrap();
+    slicefs_cli::seed::run_seed_full(&store, &src, Some("sha256"), Some(profile), None, &[]).unwrap();
+
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!((v["status"].as_str(), v["bad_objects"].as_u64()), (Some("clean"), Some(0)), "{stdout}");
+    assert!(v["objects_verified"].as_u64().is_some_and(|n| n >= 4), "{stdout}");
+
+    // A chunk of the file: a SHA-256 object of kind 0 that the head reaches.
+    let es = content::collector_store(&store, &slicefs_cli::lease::LeaseSetup::default()).unwrap();
+    let reader = storage_engine::Reader::open_branch(&es, &slicefs_cli::host::default_branch().unwrap(), false).unwrap();
+    let mut chunk = None;
+    storage_engine::walk(&reader, &metadata::refs::SliceRefs, &mut |id, kind, data| {
+        if kind == metadata::kinds::K_CHUNK && data.len() > (1 << 20) {
+            chunk.get_or_insert(ObjectId(id.0));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let id = chunk.expect("a chunk of 1 MiB or more");
+    assert_eq!(id.tag(), chunk_store::hasher_by_name("sha256").unwrap().tag());
+    common::damage_object(&store, &id);
+
+    let out = scrub(&store, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(v["damaged"][0]["object"], id.to_hex().as_str(), "{stdout}");
+    assert_eq!(v["damaged"][0]["error"], "damaged", "{stdout}");
+    assert_eq!(v["bad_objects"], 1, "{stdout}");
 }

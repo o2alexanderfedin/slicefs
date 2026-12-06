@@ -1059,7 +1059,7 @@ impl RefMap {
             // that lost an object would name lost data.
             if commit != from.commit_key() {
                 let front = self.open_front(from)?;
-                let whole = crate::gc::verify_closure(&front, &commit, &c.tree);
+                let whole = crate::closure::verify_closure(&front, &commit, &c.tree);
                 let _ = front.close();
                 whole.map_err(|e| RefError::Failed(format!("the commit {} is not whole in the store: {e}", commit.to_hex())))?;
             }

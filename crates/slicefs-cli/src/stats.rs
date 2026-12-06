@@ -10,7 +10,7 @@
 //! Reports:
 //! - Logical bytes (sum of all inode sizes before deduplication)
 //! - Unique content bytes (each distinct file content counted once)
-//! - Stored bytes (apparent size of the packs) and on-disk bytes (allocated blocks)
+//! - Stored bytes (the sum of the pack list of the engine) and the pack count
 //! - File dedup ratio (logical / unique content) — whole-file duplicates only
 //! - Overall ratio (logical / stored) — all savings, including block-level
 //!   dedup inside and across files, minus the object-format cost
@@ -91,12 +91,10 @@ pub struct StoreStats {
     pub logical_bytes: u64,
     /// Sum of sizes of distinct file contents in the live tree.
     pub unique_content_bytes: u64,
-    /// Apparent size of the stored objects (pack/).
+    /// The bytes of the packs of the store, from the pack list of the engine.
     pub physical_bytes: u64,
-    /// Allocated size of the stored objects on the host filesystem (st_blocks).
-    pub physical_disk_bytes: u64,
-    /// Allocated size of the whole store directory (st_blocks).
-    pub host_disk_bytes: u64,
+    /// The number of packs in that list.
+    pub packs: u64,
     /// Whole-file dedup: logical / unique content.
     pub file_dedup_ratio: f64,
     /// Everything together: logical / CAS bytes (block-level dedup and the
@@ -173,27 +171,6 @@ fn header_fields(opened: &crate::header::Opened) -> (Option<u32>, FlagSets, &'st
     (Some(h.format), flags, access)
 }
 
-/// Recursively sum file sizes under `dir`: `(apparent bytes, allocated bytes)`.
-fn dir_size(dir: &Path) -> (u64, u64) {
-    use std::os::unix::fs::MetadataExt;
-    let (mut apparent, mut allocated) = (0u64, 0u64);
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_file() {
-                    apparent += meta.len();
-                    allocated += meta.blocks() * 512;
-                } else if meta.is_dir() {
-                    let (a, b) = dir_size(&entry.path());
-                    apparent += a;
-                    allocated += b;
-                }
-            }
-        }
-    }
-    (apparent, allocated)
-}
-
 fn ratio(num: u64, den: u64) -> f64 {
     if den == 0 { 0.0 } else { num as f64 / den as f64 }
 }
@@ -245,11 +222,11 @@ pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::
     let seen = crate::branch_read::read(store_path)?;
     let root_opt = seen.head.as_ref().map(|h| h.root);
 
-    // Physical bytes: the pack files (metadata nodes and file content).
-    let (physical_bytes, physical_disk_bytes) = dir_size(&store_path.join("pack"));
-
-    // Host disk bytes: allocated size of the entire store directory.
-    let host_disk_bytes = dir_size(store_path).1;
+    // Physical bytes: the packs (metadata nodes and file content), as the
+    // pack list of the engine gives them. A store with no header has none, and
+    // a read makes nothing there.
+    let size = if opened.header.is_some() { crate::gc::store_usage(store_path)? } else { crate::gc::StoreSize::default() };
+    let (physical_bytes, packs) = (size.bytes, size.packs);
 
     // Reconstruct the live tree for logical bytes and content sharing.
     let (logical_bytes, content) = if let Some(ref root) = root_opt {
@@ -271,8 +248,7 @@ pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::
         logical_bytes,
         unique_content_bytes: content.unique_content_bytes,
         physical_bytes,
-        physical_disk_bytes,
-        host_disk_bytes,
+        packs,
         file_dedup_ratio,
         overall_ratio,
         refcount_distribution: content.dist,
@@ -293,9 +269,7 @@ fn human_stats(stats: &StoreStats) -> String {
     let _ = writeln!(o, "========================");
     let _ = writeln!(o, "Logical bytes    : {}", format_bytes(stats.logical_bytes));
     let _ = writeln!(o, "Unique content   : {} (each distinct file content once)", format_bytes(stats.unique_content_bytes));
-    let _ = writeln!(o, "CAS bytes        : {} (pack/, apparent size)", format_bytes(stats.physical_bytes));
-    let _ = writeln!(o, "CAS on disk      : {} (pack/, allocated blocks)", format_bytes(stats.physical_disk_bytes));
-    let _ = writeln!(o, "Host disk used   : {} (whole store, allocated blocks)", format_bytes(stats.host_disk_bytes));
+    let _ = writeln!(o, "CAS bytes        : {} ({} packs)", format_bytes(stats.physical_bytes), stats.packs);
     let _ = writeln!(o, "File dedup ratio : {:.2}x (logical / unique content; whole-file duplicates)", stats.file_dedup_ratio);
     let _ = writeln!(o, "Overall ratio    : {:.2}x (logical / CAS bytes; block dedup and format cost included)", stats.overall_ratio);
     let d = &stats.refcount_distribution;
@@ -447,6 +421,31 @@ mod tests {
         assert!(result.is_ok(), "stats on segment store should succeed: {:?}", result);
     }
 
+    /// The size of the store is the sum of the pack list of the engine
+    /// (`SharedPacks::each`), not of the files in a folder: a file in `pack/`
+    /// that is no pack is not in it, and the pack count is there too.
+    #[test]
+    fn stats_sum_the_pack_list_of_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        write_segment_store(&dir);
+        let before = store_stats(dir.path()).unwrap();
+        assert!(before.physical_bytes > 0 && before.packs > 0, "{before:?}");
+        std::fs::write(dir.path().join("pack").join("stray.txt"), vec![7u8; 5000]).unwrap();
+        let after = store_stats(dir.path()).unwrap();
+        assert_eq!((after.physical_bytes, after.packs), (before.physical_bytes, before.packs), "a stray file is no pack");
+        let engine = chunk_store::engine::dir_store(dir.path()).unwrap();
+        let (mut bytes, mut packs) = (0, 0);
+        engine.packs.each(&mut |l| {
+            bytes += l.len;
+            packs += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((after.physical_bytes, after.packs), (bytes, packs));
+        let size = crate::gc::store_usage(dir.path()).unwrap();
+        assert_eq!((size.bytes, size.packs), (bytes, packs));
+    }
+
     #[test]
     fn test_stats_missing_store_returns_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -532,11 +531,10 @@ mod tests {
         let stats = StoreStats {
             logical_bytes: 1024,
             physical_bytes: 512,
-            host_disk_bytes: 2048,
+            packs: 3,
             file_dedup_ratio: 2.0,
             overall_ratio: 1.5,
             unique_content_bytes: 0,
-            physical_disk_bytes: 0,
             refcount_distribution: RefcountDist { unique: 10, shared_2x: 5, shared_3plus: 2 },
             mounted: false,
             format: Some(8),
