@@ -265,6 +265,28 @@ fn a_second_collector_is_skipped_with_a_note() {
     assert!(done.packs >= 1, "the first collector freed the garbage: {done:?}");
 }
 
+/// An unmount stops the thread while a round waits for its grace (120 s here):
+/// the stop does not wait for the end of the round, and the store is whole, so
+/// the next round frees the garbage.
+#[test]
+fn a_stop_does_not_wait_for_a_round_that_runs() {
+    let dir = TempDir::new().unwrap();
+    let store = with_garbage(dir.path());
+    let lines = Lines::default();
+    let opts = CollectOptions { grace: Duration::from_secs(120), ..CollectOptions::default() };
+    let thread = CollectorThread::start(content::collector_store(&store, &lines.setup()).unwrap(), Duration::from_millis(50), opts, lines.setup().sink);
+    // The round has chosen the garbage and waits for the grace.
+    std::thread::sleep(Duration::from_millis(1500));
+    let begin = Instant::now();
+    thread.stop();
+    assert!(begin.elapsed() < Duration::from_secs(20), "the stop took {:?}", begin.elapsed());
+    assert_eq!(lines.with("this round failed"), 0, "{:?}", lines.all());
+
+    let es = content::collector_store(&store, &lines.setup()).unwrap();
+    let done = collector::run_collect(&es, &CollectOptions::default()).unwrap();
+    assert!(done.packs >= 1, "the next round frees the garbage: {done:?}");
+}
+
 // ── A failed remove (ledger row 18) ─────────────────────────────────────────
 
 /// A store in RAM with a branch `b`: `live.bin` and a `gone.bin` that was
