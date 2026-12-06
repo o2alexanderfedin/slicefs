@@ -7,11 +7,18 @@ object damages.
 
 Scrub has two passes.
 
-1. **The check pass.** Scrub reads each object of the live root and of
-   every ref (the commit that the ref names and the files of its tree) one
-   time. It checks the CRC of the record and the hash of the data. A parent
-   commit that a GC removed is not damage: scrub does not read parent
-   commits, so it does not report a missing parent.
+1. **The check pass.** Scrub opens one reader for each distinct commit: the
+   commit of the live root and the commit of each ref. A commit that two refs
+   name has one reader. When the store can be written, the reader has a hold,
+   so a GC cannot free the commit during the scrub. Scrub renews the hold.
+   Scrub follows the links from the commit object to the root record, the
+   map nodes, the manifest pages and the file nodes. It reads each node
+   one time for each commit. It sorts the chunk IDs in temp files. Then it
+   reads each unique chunk one time. Each read checks the CRC of the record
+   and the hash of the data. A parent commit that a GC removed is not damage:
+   scrub does not read parent commits, so it does not report a missing
+   parent. A bad object is `missing` (no pack has it), `damaged` (its bytes
+   do not match its ID) or `I/O` (the store did not answer the read).
 2. **The path pass.** This pass runs only when the check pass finds damage.
    Scrub walks the directories of the tree of the live root, then of the
    tree of each ref, in ID order. It walks each distinct tree one time: a
@@ -25,8 +32,8 @@ tree of the live root and the tree of each ref. The line `Roots verified`
 gives the count.
 
 Scrub opens the store for reading only. It does not change the store, and
-it does not repair damage. Its sorters can write temp files below
-`<store>/gc-tmp`. Scrub removes these files at the end.
+it does not repair damage. Its sorter can write temp files below
+`<store>/local/scratch/scrub`. Scrub removes these files at the end.
 
 ## When to run it
 
@@ -49,9 +56,13 @@ it does not repair damage. Its sorters can write temp files below
   scrub.
 - A store with many refs and damage takes one walk for each distinct tree.
   Refs on the same commit, or on commits with the same tree, add no walk.
-- The memory of the scrub does not grow with the store. In the test, the
-  process used 21 MiB (30,000 files) and 28 MiB (300,000 files) of
-  anonymous memory. The index of a data pack is read in windows.
+- The memory of the scrub does not grow with the store. Scrub keeps at most
+  1,000,000 node IDs in memory. When that set is full, scrub empties it, and
+  a node that it sees again is read again. The chunk IDs are in temp files,
+  not in memory. In a test with 2,000,000 objects, the process grew by less
+  than 64 MiB during the scrub.
+- An object that two commits share is read one time for each commit. A store
+  with many refs on different commits takes one walk for each commit.
 
 ## How to run it
 
@@ -107,6 +118,7 @@ Bad objects      : 1
 Damaged objects
 ---------------
 1e5ce74d0ddf315f4c  damaged: damaged data: object ObjectId(1e:5ce74d0ddf315f4c)
+  via live
   live: /d00000/f5
 ```
 
@@ -127,13 +139,17 @@ Bad objects      : 1
 Damaged objects
 ---------------
 1ebf3b7fc3bf6e07c3  damaged: damaged data: object ObjectId(1e:bf3b7fc3bf6e07c3)
+  via ref 018bcf (v1)
   ref 018bcf (v1): /big.bin
 ```
 
 Then scrub writes `slicefs scrub error: scrub found damage: N bad
 object(s), M error(s)` to stderr.
 
-Each line below a bad object is one use of it:
+Each line `via <root>` below a bad object names a root whose commit reaches
+the object: `live`, or `ref <short ID> (<name>)`. A line shows at most 8 roots.
+
+The other lines below a bad object are the uses of it:
 
 - `live: <path>` is a file of the live root.
 - `ref <short ID> (<name>): <path>` is a file of the tree of a ref.
@@ -169,7 +185,8 @@ With `--json`, scrub prints one JSON object to stdout.
 | `bad_objects` | number | All bad objects found, also the ones not listed |
 | `damaged` | list | The bad objects (at most 10,000), then the metadata entries (at most 1,000) |
 | `damaged[].object` | string or null | The full object ID in hex; `null` for `unreadable metadata` |
-| `damaged[].error` | string | `missing`, `damaged`, `unknown hash`, `I/O` or `unreadable metadata` |
+| `damaged[].error` | string | `missing`, `damaged`, `I/O` or `unreadable metadata` |
+| `damaged[].via` | list of strings | The roots whose commit reaches the object (`live` or `ref <short ID> (<name>)`, at most 8). Not in the JSON for `unreadable metadata` |
 | `damaged[].detail` | string | The error text |
 | `damaged[].files` | list | The uses of the object (at most 10,000 in the whole report) |
 | `damaged[].files[].root` | string | `live` (the tree of the live root) or `ref` (the tree of a ref) |
@@ -192,7 +209,7 @@ Exit status:
   0    the store is clean
   1    damage found: a bad object, or a metadata node that cannot be read
   2    scrub could not run: no store, a legacy store, a refused header,
-       segments that do not load, or no temp folder in <store>/gc-tmp
+       a hold that is lost, or no temp folder below <store>/local
   101  an internal error (a panic); Rust prints the cause
 ```
 
