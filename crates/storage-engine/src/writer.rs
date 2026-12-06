@@ -1572,6 +1572,37 @@ pub(crate) fn proven_dead(store: &Store, items: &[Item], progress: &dyn Fn(usize
     Ok(out)
 }
 
+/// Ends the leases of the writers that [`proven_dead`] judges dead: the tag
+/// that a dead writer started is finished, and then the lease is cleared with
+/// a compare-and-swap on the version that was judged. True for each lease that
+/// is ended. A lease that is live or unknown, or that changed in between, gives
+/// false and no wait for `expire`.
+pub(crate) fn end_dead(store: &Store, items: &[Item], progress: &dyn Fn(usize, Duration, Duration)) -> Result<Vec<bool>> {
+    let proven = proven_dead(store, items, progress)?;
+    let mut out = Vec::with_capacity(items.len());
+    for (item, p) in items.iter().zip(proven) {
+        if !matches!(p, Proven::Dead(_)) {
+            out.push(false);
+            continue;
+        }
+        finish_tag(store, item.lease)?;
+        let new = match store.get_branch(item.key)? {
+            Some((Some(b), v)) if v == *item.version => Branch { lease: None, ..b }.to_bytes(),
+            _ => {
+                out.push(false);
+                continue;
+            }
+        };
+        match swap_sure(&*store.values, Space::Branch, item.key, Some(item.version), &new) {
+            Ok(_) => out.push(true),
+            // It lives, or another one ended it.
+            Err(e) if e.kind == ErrorKind::CasConflict => out.push(false),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(out)
+}
+
 /// Finishes the tag that a dead writer started to publish.
 pub(crate) fn finish_tag(store: &Store, lease: &Lease) -> Result<()> {
     let Some((key, commit)) = &lease.committing else {
@@ -1640,6 +1671,36 @@ mod tests {
         let old = s.get(Space::Gc, GC_KEY).unwrap().map(|(_, v)| v);
         let values = &*s.values;
         swap_sure(values, Space::Gc, GC_KEY, old.as_ref(), &gc.to_bytes()).unwrap();
+    }
+
+    /// A writer that died while it published a tag: the end of its lease first
+    /// makes the tag, so the commit is not lost (as the collector does).
+    #[test]
+    fn a_tag_that_a_dead_writer_started_is_finished_before_its_lease_ends() {
+        use crate::liveness::HostIds;
+        let m = Arc::new(storage::mem_shared::MemShared::new());
+        let s = Store::new(m.clone(), m, std::env::temp_dir());
+        let alive = Alive::of(&HostIds::new(None, Some([1; 16])), Some((1, 2)), Some([3; 16]), "b").unwrap();
+        let take = Take { alive: Some(&alive), ..Take::plain() };
+        let w = Writer::open_branch_with(&s, "b", &mut |_, _| Ok(()), &take).unwrap();
+        let root = w.put(b"x").unwrap();
+        let commit = w.commit(root, 0, b"").unwrap();
+        // The state of a writer that died in the middle of `publish`.
+        let (b, version) = s.get_branch("b").unwrap().unwrap();
+        let mut b = b.unwrap();
+        b.lease.as_mut().unwrap().committing = Some(("tag-key".to_string(), commit.clone()));
+        swap_sure(&*s.values, Space::Branch, "b", Some(&version), &b.to_bytes()).unwrap();
+        drop(w);
+        assert!(s.tag("tag-key").is_err(), "the tag is not there yet");
+        let (b, version) = s.get_branch("b").unwrap().unwrap();
+        let lease = b.unwrap().lease.unwrap();
+        let item = Item { key: "b", version: &version, lease: &lease, alive: Some(&alive) };
+        assert_eq!(end_dead(&s, &[item], &|_, _, _| {}).unwrap(), vec![true]);
+        assert_eq!(s.tag("tag-key").unwrap().root, commit.root);
+        assert!(s.get_branch("b").unwrap().unwrap().0.unwrap().lease.is_none());
+        // The same lease cannot be ended twice: the version moved.
+        let item = Item { key: "b", version: &version, lease: &lease, alive: Some(&alive) };
+        assert_eq!(end_dead(&s, &[item], &|_, _, _| {}).unwrap(), vec![false]);
     }
 
     /// Finding 3. A renewal that read an older state of the collector, and

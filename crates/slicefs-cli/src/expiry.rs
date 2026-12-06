@@ -20,7 +20,9 @@
 //!   caught: that is the residual risk of this rule.
 //!
 //! A temporary branch that a mount holds (a writer has its lease) is skipped
-//! with a note: the engine refuses to delete it.
+//! with a note: the engine refuses to delete it. A lease that its proof shows
+//! dead (a mount of this machine that was killed) is ended first, so the branch
+//! is deleted (see `RefMap::end_dead`).
 //!
 //! The pass prints nothing. It returns its notes in [`PassReport::notes`] and
 //! the caller prints them: a command and the mount start on stderr.
@@ -82,8 +84,23 @@ pub fn sweep(refs: &RefMap, now: u64) -> Result<PassReport, RefError> {
         report.clock_behind = true;
         return Ok(report);
     }
-    for e in listed.iter().filter(|e| e.damaged.is_none() && e.props.expires.is_some_and(|t| t <= now)) {
+    let ended: Vec<&metadata::names::RefInfo> = listed.iter().filter(|e| e.damaged.is_none() && e.props.expires.is_some_and(|t| t <= now)).collect();
+    // One rule and one watch for all of them: a lease that its proof shows dead
+    // (a killed mount of this machine) is ended, any other lease counts as live.
+    let free = match refs.end_dead(&ended) {
+        Ok(free) => free,
+        Err(e) => {
+            report.notes.push(format!("note: the leases of the ended refs could not be checked: {e}"));
+            vec![false; ended.len()]
+        }
+    };
+    for (e, free) in ended.into_iter().zip(free) {
         let name = e.props.name.as_deref().map_or_else(|| "-".to_owned(), printable);
+        if !free {
+            report.notes.push(format!("note: expired ref {} ({name}) stays: it is mounted", e.id));
+            report.skipped.push((e.id, Skip::Held));
+            continue;
+        }
         match refs.delete(e) {
             Ok(()) => {
                 report.notes.push(format!("note: removed expired ref {} ({name})", e.id));

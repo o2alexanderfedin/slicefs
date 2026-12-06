@@ -542,7 +542,12 @@ fn ref_map_for(store: &Path, write: bool) -> std::io::Result<metadata::names::Re
     let hasher = hasher_of(store, header)?;
     let opts = front_options(hasher, header, false);
     let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
-    Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt))
+    // The journal home of this machine: the sweep, `root keep` and `root delete`
+    // end the lease of a writer that the proof of the lease says is dead.
+    let journal = journal_dir(store, None);
+    let home = storage_engine::DirHome::with_ids(&journal, crate::lease::host_ids(store, &journal)?);
+    let on_wait = crate::lease::LeaseSetup::default().open_options(false).on_wait;
+    Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt).with_lease_home(Arc::new(home), on_wait))
 }
 
 /// The refs of the copy `store` that `slicefs rehash` makes (`header::check_copy_target`:

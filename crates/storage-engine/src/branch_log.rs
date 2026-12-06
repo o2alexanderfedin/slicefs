@@ -16,6 +16,7 @@
 
 use crate::error::{Error, Result, bad};
 use crate::liveness::{Alive, HostIds, Verdict};
+use crate::writer::{Item, end_dead};
 use crate::store::{Store, key_of};
 use crate::{Commit, ObjectId, Take, Writer};
 use std::any::Any;
@@ -302,6 +303,80 @@ impl BranchLog {
             covered: AtomicU64::new(covered.0),
         };
         Ok((writer, log))
+    }
+
+    /// Ends the leases of `branches` whose writers are dead, with the rule of
+    /// the open (`Take`): a lease of the same kernel and lock file, and a lease
+    /// of a restarted machine after one watch of one renew and one poll for all
+    /// of them. Any other lease counts as live and stays: it gives false, with
+    /// no wait for `expire` (the collector ends it after that time).
+    ///
+    /// True for each branch that has no lease after the call: it had none (no
+    /// lock is taken and no lock file is made), it is not there, or its lease
+    /// ended. For a branch with a lease, the call takes the journal lock as an
+    /// open does (a live process of this kernel that holds it gives false), and
+    /// keeps all locks until the leases are ended. The caller has no writer of
+    /// these branches.
+    pub fn end_dead_leases(
+        store: &Store,
+        branches: &[&str],
+        home: &dyn LogHome,
+        store_id: Option<[u8; 16]>,
+        on_wait: Option<OnWait>,
+    ) -> Result<Vec<bool>> {
+        struct Pending {
+            at: usize,
+            branch: String,
+            key: String,
+            version: storage::Version,
+            lease: crate::record::Lease,
+            alive: Option<Alive>,
+        }
+        let mut out = vec![false; branches.len()];
+        let mut locks = Vec::new();
+        let mut pending = Vec::new();
+        for (at, branch) in branches.iter().enumerate() {
+            let key = key_of(branch)?;
+            let (lease, version) = match store.get_branch(&key)? {
+                Some((Some(b), version)) => match b.lease {
+                    Some(lease) => (lease, version),
+                    None => {
+                        out[at] = true;
+                        continue;
+                    }
+                },
+                // Not there, or deleted: nothing to end.
+                _ => {
+                    out[at] = true;
+                    continue;
+                }
+            };
+            match home.lock(&key) {
+                Ok((token, file)) => {
+                    locks.push(token);
+                    let alive = alive_of(home, file, store_id, branch);
+                    pending.push(Pending { at, branch: (*branch).to_string(), key, version, lease, alive });
+                }
+                // A live process of this kernel holds it.
+                Err(Error::BranchBusy) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let items: Vec<Item> = pending
+            .iter()
+            .map(|p| Item { key: &p.key, version: &p.version, lease: &p.lease, alive: p.alive.as_ref() })
+            .collect();
+        let progress = |n: usize, waited: Duration, most: Duration| {
+            if let Some(f) = &on_wait {
+                f(WaitInfo { branch: pending[n].branch.clone(), holder: pending[n].lease.id, waited, most });
+            }
+        };
+        let ended = end_dead(store, &items, &progress)?;
+        for (p, done) in pending.iter().zip(ended) {
+            out[p.at] = done;
+        }
+        drop(locks);
+        Ok(out)
     }
 
     /// Where the records are that must not go onto the branch, when another

@@ -315,7 +315,8 @@ impl Store {
     }
 
     /// True when a writer holds the lease of the branch now (the lease is not
-    /// proved alive: a dead writer's lease counts until it is taken over).
+    /// proved alive: a dead writer's lease counts until an open, a call of
+    /// [`crate::BranchLog::end_dead_leases`] or the collector ends it).
     /// NotFound when the branch is not there or was deleted.
     pub fn branch_leased(&self, name: &str) -> Result<bool> {
         match self.get_branch(&key_of(name)?)? {
@@ -364,7 +365,9 @@ impl Store {
         }
     }
 
-    /// Deletes a branch that nobody writes. Its name is never free again.
+    /// Deletes a branch that nobody writes. A lease, also a dead writer's, gives
+    /// BranchBusy until an open, [`crate::BranchLog::end_dead_leases`] or the
+    /// collector ends it. Its name is never free again.
     pub fn delete_branch(&self, name: &str) -> Result<()> {
         let key = key_of(name)?;
         loop {

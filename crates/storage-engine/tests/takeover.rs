@@ -305,6 +305,84 @@ mod virtual_time {
         waits_for_expire(&s, &clock, &home, &OpenOptions::default());
     }
 
+    // ── The delete paths: the same rule, with the journal lock held ─────────
+
+    fn end_dead_on(s: &Store, branches: &[&str], home: &MemHome, opts: &OpenOptions) -> Vec<bool> {
+        BranchLog::end_dead_leases(s, branches, home, Some(STORE), opts.on_wait.clone()).unwrap()
+    }
+
+    #[test]
+    fn end_dead_leases_after_a_restart_watches_one_renew() {
+        let (s, clock) = world();
+        let home = MemHome::new(1);
+        crashed(&s, &home);
+        let (opts, seen) = watching();
+        let ended = end_dead_on(&s, &["b"], &home.with_boot(7), &opts);
+        assert_eq!(ended, vec![true]);
+        let waited = clock.now();
+        assert!(waited >= s.t.renew + s.t.poll && waited <= s.t.renew + 2 * s.t.poll, "{waited:?}");
+        assert!(!seen.lock().unwrap().is_empty());
+        assert!(!s.branch_leased("b").unwrap(), "the lease is gone");
+        s.delete_branch("b").unwrap();
+    }
+
+    #[test]
+    fn end_dead_leases_leaves_a_lease_of_another_machine() {
+        let (s, clock) = world();
+        crashed(&s, &MemHome::new(1));
+        let ended = end_dead_on(&s, &["b"], &MemHome::new(2), &OpenOptions::default());
+        assert_eq!(ended, vec![false]);
+        assert_eq!(clock.now(), Duration::ZERO, "row 3 makes no wait in the delete paths");
+        assert!(s.branch_leased("b").unwrap());
+    }
+
+    #[test]
+    fn end_dead_leases_leaves_a_live_clone() {
+        let (s, clock) = world();
+        let home = MemHome::new(1);
+        let (w, log) = open(&s, &home, &OpenOptions::default()).unwrap();
+        let w = Arc::new(w);
+        let a = log.append(b"a").unwrap();
+        let root = w.put(b"data").unwrap();
+        log.commit(&w, root, 0, b"", Some(a)).unwrap();
+        w.renew().unwrap();
+        let last = Arc::new(AtomicU64::new(0));
+        let renew = s.t.renew;
+        let live = {
+            let (w, last) = (w.clone(), last.clone());
+            move |now: Duration| {
+                if now.as_nanos() as u64 - last.load(Ordering::SeqCst) >= renew.as_nanos() as u64 {
+                    w.renew().unwrap();
+                    last.store(now.as_nanos() as u64, Ordering::SeqCst);
+                }
+            }
+        };
+        let clone = MemHome::new(1).with_boot(2);
+        let ended = clock.beside(live, || end_dead_on(&s, &["b"], &clone, &OpenOptions::default()));
+        assert_eq!(ended, vec![false]);
+        assert!(s.branch_leased("b").unwrap(), "the live writer keeps its lease");
+        let a = log.append(b"b").unwrap();
+        let root = w.put(b"more").unwrap();
+        log.commit(&w, root, 0, b"", Some(a)).unwrap();
+    }
+
+    #[test]
+    fn end_dead_leases_watches_once_for_many() {
+        let (s, clock) = world();
+        let home = MemHome::new(1);
+        for name in ["b1", "b2", "b3"] {
+            let (w, log) = BranchLog::open_with(&s, name, &home, &OpenOptions { store_id: Some(STORE), ..OpenOptions::default() }).unwrap();
+            let a = log.append(b"a").unwrap();
+            let root = w.put(name.as_bytes()).unwrap();
+            log.commit(&w, root, 0, b"", Some(a)).unwrap();
+        }
+        let ended = end_dead_on(&s, &["b1", "b2", "b3"], &home.with_boot(7), &OpenOptions::default());
+        assert_eq!(ended, vec![true, true, true]);
+        // One window for all of them: not three.
+        assert!(clock.now() <= s.t.renew + 2 * s.t.poll, "{:?}", clock.now());
+        assert!(clock.now() >= s.t.renew + s.t.poll, "{:?}", clock.now());
+    }
+
     #[test]
     fn a_live_writer_is_busy_at_once_on_the_same_host() {
         let (s, clock) = world();
@@ -506,4 +584,56 @@ fn the_journal_lock_lives_as_long_as_the_writer() {
     drop(w);
     // The writer is gone: row 1, at once.
     let (_w, _log) = BranchLog::open_with(&s, "b", &home(), &opts).unwrap();
+}
+
+// ── The delete paths on a real directory ───────────────────────────────────
+
+fn dead_writer(s: &Store, local: &Path) {
+    let (opts, _) = no_wait();
+    let (w, log) = BranchLog::open_with(s, "b", &DirHome::with_ids(local, ids(7)), &opts).unwrap();
+    let a = log.append(b"a").unwrap();
+    let root = w.put(b"one").unwrap();
+    log.commit(&w, root, 0, b"", Some(a)).unwrap();
+}
+
+#[test]
+fn end_dead_leases_ends_a_dead_lease_of_this_kernel() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = dir_store(dir.path(), quick());
+    let local = dir.path().join("local");
+    dead_writer(&s, &local);
+    assert!(s.branch_leased("b").unwrap());
+    let start = Instant::now();
+    let ended = BranchLog::end_dead_leases(&s, &["b"], &DirHome::with_ids(&local, ids(7)), Some(STORE), None).unwrap();
+    assert_eq!(ended, vec![true]);
+    assert!(start.elapsed() < Duration::from_millis(500), "no wait: {:?}", start.elapsed());
+    assert!(!s.branch_leased("b").unwrap());
+    s.delete_branch("b").unwrap();
+}
+
+#[test]
+fn end_dead_leases_leaves_a_live_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = dir_store(dir.path(), quick());
+    let local = dir.path().join("local");
+    let (opts, _) = no_wait();
+    let (_w, _log) = BranchLog::open_with(&s, "b", &DirHome::with_ids(&local, ids(7)), &opts).unwrap();
+    let ended = BranchLog::end_dead_leases(&s, &["b"], &DirHome::with_ids(&local, ids(7)), Some(STORE), None).unwrap();
+    assert_eq!(ended, vec![false], "the journal lock of a live writer is busy");
+    assert!(s.branch_leased("b").unwrap());
+}
+
+#[test]
+fn end_dead_leases_takes_no_lock_for_a_free_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = dir_store(dir.path(), quick());
+    let (local, other) = (dir.path().join("local"), dir.path().join("other"));
+    let (opts, _) = no_wait();
+    let (w, log) = BranchLog::open_with(&s, "b", &DirHome::with_ids(&local, ids(7)), &opts).unwrap();
+    drop(log);
+    w.close().unwrap();
+    // A free branch, and a branch that is not there: true, and no lock file.
+    let ended = BranchLog::end_dead_leases(&s, &["b", "missing"], &DirHome::with_ids(&other, ids(7)), Some(STORE), None).unwrap();
+    assert_eq!(ended, vec![true, true]);
+    assert!(!other.exists(), "no lock file and no folder for a branch with no lease");
 }

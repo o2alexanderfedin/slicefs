@@ -867,8 +867,9 @@ In the shell, wait until the container is 45 s old (see `run.sh`). Copy
 `/out/failed-r<R>/store-crashed` to a new folder, so the kept files stay
 as they are, and mount the copy with `/target/release/slicefs mount
 --store <copy> --force-takeover <mount point> &` (the daemon runs in the
-background; the daemon of the crash is dead, so the mount takes its branch at
-once). The mount replays the log. Then check each
+background; the daemon of the crash is dead, but a copy has other lock files,
+so it is row 3 of the liveness proof: with no force the mount waits for
+`expire`, so the option takes the branch at once). The mount replays the log. Then check each
 folder with the kept files:
 
 ```
