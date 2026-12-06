@@ -367,9 +367,11 @@ check_round(){
     LIVE=yes; LIVEOP=$(timeout 30 $T live --ctl $W/crashed/ctl); LIVEOP=${LIVEOP:-unknown}
   else LIVE=no; fi
   [ -f $W/refs.journal ] && REFS="$(whole $W/refs.journal | grep -c '^D ')/$(whole $W/refs.journal | grep -c '^S ')"
-  # The harness killed the old daemon itself (kill -9 or docker kill), so the
-  # remount takes the branch at once and a round does not wait for its lease.
-  t=$SECONDS; mnt $W/mnt $LIM_REMOUNT --force-takeover; c=$?; MP=$DPID; REM=$((SECONDS - t))
+  # The harness killed the old daemon itself (kill -9 or docker kill). The
+  # lease of the dead daemon proves it dead (same boot, same lock file: the
+  # check container has the same kernel, and the store is on the same work
+  # volume), so the remount takes the branch at once with no force.
+  t=$SECONDS; mnt $W/mnt $LIM_REMOUNT; c=$?; MP=$DPID; REM=$((SECONDS - t))
   [ $c -eq 0 ] || { [ $c -eq 2 ] && { RES=HANG; WHY=remount; } || { RES=FAIL; WHY="remount: the daemon exited ($(tail -2 $W/mount.log | tr '\n' ' '))"; }; return; }
   mountpoint -q $W/mnt || { RES=FAIL; WHY="no mount after the remount"; return; }
   names=$(timeout -s KILL 60 ls -A $W/mnt | sort | paste -sd' ')
