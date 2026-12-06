@@ -936,6 +936,27 @@ fn crash_after_the_switch_then_rerun_keeps_one_head() {
     assert!(scan_store(&dst).head.is_some(), "the head is there after the rerun");
 }
 
+/// Two runs of rehash into one `<dst>`: the second finds the branch lease of
+/// the first and stops with `BranchBusy`, before it touches the temp files of
+/// the first run. After the first run ends, the second one goes on.
+#[test]
+fn a_second_run_into_the_same_copy_is_refused_and_leaves_the_first_alone() {
+    let dir = seeded_store();
+    let store = dir.path().join("store");
+    let dst = copy_path(&store);
+    stopped_run(&store, Some(Step::Created));
+    let (cs, log) = content::open_copy_target(&dst, &common::branch(), None).unwrap();
+    let tmp = dst.join(REHASH_TMP_DIR);
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(tmp.join("running"), b"x").unwrap();
+    let e = err_text(run_rehash(&store, Some(&dst), Some("sha256"), None, false));
+    assert!(e.contains("held by a live writer"), "{e}");
+    assert!(tmp.join("running").exists(), "the second run did not remove the temp files of the first");
+    drop((cs, log));
+    rehash(&store, "sha256", false);
+    assert!(is_done(&dst), "the run goes on after the first one ended");
+}
+
 /// An unfinished copy is finished only with the same options: another hash
 /// or profile is refused, and nothing in it changes.
 #[test]

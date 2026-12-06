@@ -217,11 +217,11 @@ stops with `ref <id> is mounted by another process; unmount it first`.
 A read-only mount does not make the lock file. It takes
 the lock (shared) only when the file `roots/<id>.lock` exists and can be
 opened. When the file does not exist, `root list` shows a read-only mount as
-not `mounted` (`"mounted": false` in the JSON). No offline command changes
-the store while the read-only mount holds the store lock (shared for a store
-that this release can only read, exclusive for a tag or a pin mount). A
+not `mounted` (`"mounted": false` in the JSON). A mount of a store that this
+release can only read holds the store lock (shared). A tag or a pin mount holds
+a hold on its commit, so the collector keeps the objects of the commit. A
 command that goes to a tag or pin mount is refused (see the section on a
-mounted store). So no delete and no expiry runs while the mount runs.
+mounted store).
 
 A change in a read-only mount fails with `EROFS` (read-only file system).
 
@@ -1063,6 +1063,13 @@ Only `root commit` must choose how to run. It looks at `ctl/server.lock`:
   crash left must be replayed, the command first takes the lease of the branch.
   If a writer of that branch is on another machine, the command stops with the
   busy text of the lease.
+- If the request server of a mount has ended but the mount still holds its
+  writer (the mount ends now), the command stops with this message. Run it
+  again when the mount has ended:
+
+  ```
+  <store> is mounted and the mount is ending now: its final commit holds the writes; retry when the mount has ended
+  ```
 - If the command cannot read `ctl/server.lock` (for example, a mount of another
   user runs and `ctl/` has mode 0700), it cannot tell if a mount runs. Then it
   stops with this message:

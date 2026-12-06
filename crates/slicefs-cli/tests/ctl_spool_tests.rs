@@ -263,6 +263,25 @@ fn shutdown_stops_the_server_before_the_final_commit() {
     assert!(common::writer_of(&store, &common::branch()).is_none(), "the lease is given back at stop");
 }
 
+/// `root commit` while a mount ends: the server is gone and the mount still
+/// holds its writer. The command stops with a clear text and writes nothing: it
+/// does not print the old head as if it were the commit of the mount.
+#[test]
+fn a_commit_while_the_mount_ends_is_refused() {
+    let (dir, store, _main) = seeded();
+    let started = mount(&store);
+    write_file(&started.fs, "late.txt", b"in the final commit");
+    assert!(started.fs.shutdown(), "the final commit");
+    let before = segment_listing(&store);
+    let run = command(dir.path(), "late", false, "root", "commit", &store, &[]);
+    let err = refused(&run);
+    assert!(err.contains("the mount is ending now") && err.contains("retry when the mount has ended"), "{err}");
+    assert_eq!(segment_listing(&store), before, "a refused command writes nothing");
+    started.stop();
+    let run = command(dir.path(), "after", false, "root", "commit", &store, &[]);
+    assert_eq!(run.code, Some(0), "after the stop the command runs: {}", run.stderr);
+}
+
 /// F2: a stop with no shutdown (a crash) also joins the request thread.
 #[test]
 fn a_stop_with_no_shutdown_joins_the_server() {

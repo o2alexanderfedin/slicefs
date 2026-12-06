@@ -482,6 +482,13 @@ pub(crate) fn mode(store: &Path) -> Result<Mode, Box<dyn Error>> {
     header::check(store, Want::Write)?;
     match probe(store) {
         Server::Live => Ok(Mode::Online),
+        // A mount that stops has ended its server already, and it still holds
+        // its writer until the stop is done: its final commit has the writes.
+        Server::Absent if mount_live(store) => Err(format!(
+            "{} is mounted and the mount is ending now: its final commit holds the writes; retry when the mount has ended",
+            store.display()
+        )
+        .into()),
         Server::Absent => Ok(Mode::Offline),
         Server::Unknown(e) => Err(format!(
             "{} cannot be read ({e}), so the command cannot tell whether a mount runs on this store; run it as the user of the mount",

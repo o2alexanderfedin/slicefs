@@ -31,8 +31,9 @@
 //!
 //! The command holds the shared store lock of `<src>` from the start to the
 //! end (so `slicefs gc` and the collector of a mount run no round beside it).
-//! It takes no lock of `<dst>`: a run of rehash for one `<dst>` at a time is
-//! the duty of the user. It refuses while a branch of `<src>` has a writer
+//! It takes no lock of `<dst>`: the copy holds the lease of the branch of
+//! `<dst>`, so a second run into the same `<dst>` stops with the busy text of
+//! the lease and changes no file. It refuses while a branch of `<src>` has a writer
 //! (its lease: a mount holds it, or a mount did not end cleanly), and while the
 //! write log of `<src>` has records that are not in a root.
 //!
@@ -183,6 +184,20 @@ pub fn msg_copy_options_differ(dst: &Path) -> String {
         dst.display()
     )
 }
+
+/// The branch of `<dst>` has another writer: another run of rehash copies into
+/// the same store. This run leaves every file as it is, because they are the
+/// files of that run.
+#[derive(Debug)]
+struct DstBusy(String);
+
+impl std::fmt::Display for DstBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DstBusy {}
 
 /// A stop of a test hook: a crash, which leaves every file as it is.
 #[derive(Debug)]
@@ -343,6 +358,7 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     let r = copy_and_switch(args, dst, target, target_profile, &cs_src, &old, &head, &state.note, &refs_src, &infos, tree_salt, progress);
     if let Err(e) = &r
         && !e.is::<HookStop>()
+        && !e.is::<DstBusy>()
     {
         let _ = content::remove_rehash_tmp(dst);
     }
@@ -587,7 +603,12 @@ fn copy_and_switch(
     // With `--local-dir` the journal of the copy is in a folder of its own: the
     // journal of the source (the same branch name) is in `--local-dir` itself.
     let copy_local = crate::host::selected_local().map(|d| d.join("rehash-copy"));
-    let (cs_dst, log) = content::open_copy_target(dst, &crate::host::selected_branch()?, copy_local.as_deref())?;
+    let branch = crate::host::selected_branch()?;
+    let (cs_dst, log) = match content::open_copy_target(dst, &branch, copy_local.as_deref()) {
+        Ok(opened) => opened,
+        Err(e) if e.to_string() == crate::lease::busy_text(&branch) => return Err(Box::new(DstBusy(e.to_string()))),
+        Err(e) => return Err(e.into()),
+    };
     let before = gc::store_usage(args.src)?;
     let map_dir = dst.join(REHASH_TMP_DIR);
     let mut on_stats = |s: &Stats| progress(&copy_line(s));
