@@ -42,10 +42,10 @@ jobs:
             linux-docker-${{ hashFiles('Cargo.lock', 'scripts/docker-linux-test/Dockerfile') }}-
             linux-docker-
 
-      # INT-03: every kept fault switch has a product test that exists. Not
-      # strict yet: rows 10 and 11 wait for plan 41-29, row 18 for plan 41-21.
+      # INT-03: every kept fault switch has a product test that exists, and
+      # no row is pending.
       - name: Fault ledger
-        run: bash scripts/fault-ledger.sh
+        run: bash scripts/fault-ledger.sh --strict
 
       # The harness runs in a container with /dev/fuse, so a hung mount dies
       # with the container (see scripts/docker-linux-test/run.sh).

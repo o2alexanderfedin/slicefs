@@ -1,0 +1,467 @@
+//! The engine collector in SliceFS (phase 41, plan 41-21): the collector thread
+//! of a mount, a busy collector, a failed remove, a store with SHA-256 and 16 MiB
+//! chunks, and the lease of a dead writer.
+//!
+//! The mounts run in this process with no FUSE (`mount::start`), with short times
+//! of the lease: renew 200 ms, poll 50 ms, expire 3 s. Every wait has a limit.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use chunk_store::ChunkStore;
+use metadata::store::{DictMetadataStore, RefsInit};
+use metadata::store_io::StoreIo;
+use metadata::wal::{create_wal, WalConfig};
+use slicefs_cli::collector::{self, CollectorThread, BUSY_NOTE};
+use slicefs_cli::content;
+use slicefs_cli::filesystem::SliceFsFilesystem;
+use slicefs_cli::gc::{gc_report, GcOptions};
+use slicefs_cli::handlers as h;
+use slicefs_cli::lease::{LeaseSetup, LeaseTimes};
+use slicefs_cli::mount::{start, StartArgs, Started};
+use slicefs_traits::metadata::MetadataStore;
+use storage::mem_shared::{MemShared, Switch};
+use storage_engine::{CollectOptions, Error, Reader, Store};
+use tempfile::TempDir;
+
+const RENEW: Duration = Duration::from_millis(200);
+const POLL: Duration = Duration::from_millis(50);
+const EXPIRE: Duration = Duration::from_secs(3);
+const TIMES: LeaseTimes = LeaseTimes { renew: RENEW, poll: POLL, expire: EXPIRE };
+/// No test waits longer than this for a thing that must happen.
+const LIMIT: Duration = Duration::from_secs(60);
+const MIB: usize = 1 << 20;
+
+/// The lines that the lease and the collector printed.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<String>>>);
+
+impl Lines {
+    fn setup(&self) -> LeaseSetup {
+        let list = Arc::clone(&self.0);
+        LeaseSetup { times: Some(TIMES), print_every: Duration::from_secs(1), sink: Arc::new(move |l| list.lock().unwrap().push(l.to_string())), host_ids: None, machine_id_file: None }
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn with(&self, part: &str) -> usize {
+        self.all().iter().filter(|l| l.contains(part)).count()
+    }
+}
+
+/// Waits until `cond` holds, at most `LIMIT`.
+fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !cond() {
+        assert!(start.elapsed() < LIMIT, "no {what} after {LIMIT:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Bytes that do not repeat, so they neither compress nor dedup.
+fn data(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+fn name_of(seed: u64) -> String {
+    format!("f{seed:02}.bin")
+}
+
+fn write_big(fs: &SliceFsFilesystem, name: &str, bytes: &[u8]) {
+    let (ino, fh) = match h::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        h::CreateResult::Ok(ino, fh, _) => (ino, fh),
+        _ => panic!("create {name}"),
+    };
+    for (n, piece) in bytes.chunks(MIB).enumerate() {
+        assert!(matches!(h::handle_write(fs, fh, (n * MIB) as u64, piece), h::WriteResult::Ok(_)), "write {name}");
+    }
+    assert!(matches!(h::handle_release(fs, ino, fh), h::EmptyResult::Ok), "release {name}");
+}
+
+fn unlink(fs: &SliceFsFilesystem, name: &str) {
+    assert!(matches!(h::handle_unlink(fs, 1, name), h::EmptyResult::Ok), "unlink {name}");
+}
+
+/// The bytes of the file `name` of the root directory (`None`: no such file).
+fn read_big(fs: &SliceFsFilesystem, name: &str) -> Option<Vec<u8>> {
+    let ino = match h::handle_lookup(fs, 1, name) {
+        h::EntryResult::Ok(ino, _) => ino,
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    loop {
+        match h::handle_read(fs, ino, out.len() as u64, MIB as u32) {
+            h::DataResult::Ok(block) if block.is_empty() => return Some(out),
+            h::DataResult::Ok(block) => out.extend_from_slice(&block),
+            h::DataResult::Error(e) => panic!("read {name}: errno {e}"),
+        }
+    }
+}
+
+/// A clean unmount: the final commit, then stop.
+fn unmount(started: Started) {
+    assert!(started.fs.shutdown(), "the final commit must work");
+    started.stop();
+}
+
+/// Mounts `args`, runs `f`, and unmounts clean.
+fn mounted<T>(store: &Path, args: StartArgs, f: impl FnOnce(&Started) -> T) -> T {
+    let started = start(store, &args, None).unwrap_or_else(|e| panic!("start: {e}"));
+    let out = f(&started);
+    unmount(started);
+    out
+}
+
+fn pack_bytes(store: &Path) -> u64 {
+    common::pack_state(store).iter().map(|(_, n)| n).sum()
+}
+
+/// The bytes of the files below `pack/` while a collector may delete them (a
+/// file that goes during the walk counts as 0).
+fn pack_bytes_now(store: &Path) -> u64 {
+    let mut sum = 0;
+    let mut todo = vec![store.join("pack")];
+    while let Some(dir) = todo.pop() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() => todo.push(e.path()),
+                Ok(m) => sum += m.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    sum
+}
+
+fn seeded(dir: &Path) -> PathBuf {
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+    let store = dir.join("store");
+    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+    store
+}
+
+/// A store whose branch of this host has `live.bin` and whose pack of `gone.bin`
+/// is garbage. Nothing is mounted.
+fn with_garbage(dir: &Path) -> PathBuf {
+    let store = seeded(dir);
+    mounted(&store, StartArgs::default(), |s| {
+        write_big(&s.fs, "live.bin", &data(1, 2 * MIB));
+        write_big(&s.fs, "gone.bin", &data(2, 2 * MIB));
+        s.fs.meta().commit().unwrap();
+        unlink(&s.fs, "gone.bin");
+        s.fs.meta().commit().unwrap();
+    });
+    store
+}
+
+// ── The collector thread of a mount ─────────────────────────────────────────
+
+/// `--gc-interval 1`: a mount that writes and deletes files for 5 s. The
+/// collector thread frees the dead packs while the mount runs. After the
+/// unmount the files of the head read back and the store holds less than the
+/// bytes that were written.
+#[test]
+fn a_mount_collects_while_it_writes() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let lines = Lines::default();
+    let args = StartArgs { gc_interval_secs: 1, lease: lines.setup(), ..StartArgs::default() };
+    let started = start(&store, &args, None).unwrap();
+    let begin = Instant::now();
+    let mut written = 0usize;
+    let mut n = 0u64;
+    while (begin.elapsed() < Duration::from_secs(5) || n < 6) && begin.elapsed() < LIMIT {
+        n += 1;
+        write_big(&started.fs, &name_of(n), &data(n, 2 * MIB));
+        written += 2 * MIB;
+        started.fs.meta().commit().unwrap();
+        if n > 2 {
+            unlink(&started.fs, &name_of(n - 2));
+            started.fs.meta().commit().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(n >= 6, "the loop wrote {n} files");
+    // The writes ended. The rounds go on while the mount runs, and free the dead packs.
+    wait_until("a store that is smaller than the bytes written", || pack_bytes_now(&store) < written as u64 / 2);
+    assert!(lines.all().iter().any(|l| l.starts_with("gc: freed ") && !l.starts_with("gc: freed 0 packs")), "{:?}", lines.all());
+    unmount(started);
+    assert_eq!(lines.with("this round failed"), 0, "{:?}", lines.all());
+
+    // The last two files are the head. Read them with a mount that runs no collector.
+    mounted(&store, StartArgs::default(), |s| {
+        for seed in [n - 1, n] {
+            assert!(read_big(&s.fs, &name_of(seed)).as_deref() == Some(&data(seed, 2 * MIB)[..]), "{} reads back", name_of(seed));
+        }
+        assert!(read_big(&s.fs, &name_of(n - 2)).is_none());
+    });
+    let now = pack_bytes(&store);
+    assert!(now < written as u64, "the packs hold {now} bytes of {written} that were written: {:?}", lines.all());
+}
+
+/// A mount with no `--gc-interval` runs no collector, and one that only reads
+/// runs none either: no round, no line.
+#[test]
+fn no_gc_interval_and_a_read_only_mount_run_no_collector() {
+    let dir = TempDir::new().unwrap();
+    let store = with_garbage(dir.path());
+    let lines = Lines::default();
+    let started = start(&store, &StartArgs { lease: lines.setup(), ..StartArgs::default() }, None).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    unmount(started);
+    let before = pack_bytes(&store);
+    let made = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).args(["root", "clone"]).arg(&store).args([&common::branch(), "--kind", "tag", "--name", "t"]).output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let args = StartArgs { gc_interval_secs: 1, root: Some("t".into()), lease: lines.setup(), ..StartArgs::default() };
+    let started = start(&store, &args, None).unwrap();
+    std::thread::sleep(Duration::from_millis(2500));
+    started.stop();
+    assert_eq!(pack_bytes(&store), before, "nothing was freed");
+    assert!(lines.all().iter().all(|l| !l.starts_with("gc:")), "{:?}", lines.all());
+}
+
+// ── A busy collector ────────────────────────────────────────────────────────
+
+/// One collector runs a round with a grace of 3 s. Another one, `slicefs gc`,
+/// and the thread of a mount say that a collector runs and skip the round. They
+/// end with no error, and the first one frees the garbage.
+#[test]
+fn a_second_collector_is_skipped_with_a_note() {
+    let dir = TempDir::new().unwrap();
+    let store = with_garbage(dir.path());
+    let lines = Lines::default();
+    let first = {
+        let es = content::collector_store(&store, &lines.setup()).unwrap();
+        std::thread::spawn(move || collector::run_collect(&es, &CollectOptions { grace: Duration::from_secs(3), ..CollectOptions::default() }))
+    };
+    // The first collector holds the state and beats every `renew`.
+    std::thread::sleep(Duration::from_millis(700));
+
+    let report = gc_report(&store, &GcOptions { lease: lines.setup(), ..GcOptions::default() }).unwrap_or_else(|e| panic!("the second gc ends with no error: {e}"));
+    assert!(report.lines().any(|l| l == BUSY_NOTE), "{report}");
+    assert!(!report.contains("gc: freed"), "the skipped round freed nothing: {report}");
+
+    let thread = CollectorThread::start(content::collector_store(&store, &lines.setup()).unwrap(), Duration::from_millis(100), CollectOptions::default(), lines.setup().sink);
+    wait_until("the busy note of the thread", || lines.with(BUSY_NOTE) > 0);
+    thread.stop();
+
+    let done = first.join().unwrap().unwrap();
+    assert!(done.packs >= 1, "the first collector freed the garbage: {done:?}");
+}
+
+// ── A failed remove (ledger row 18) ─────────────────────────────────────────
+
+/// A store in RAM with a branch `b`: `live.bin` and a `gone.bin` that was
+/// deleted. The writer is closed, so no lease is left.
+struct Rig {
+    mem: Arc<MemShared>,
+    dir: TempDir,
+}
+
+impl Rig {
+    fn store(&self, name: &str, opts: &chunk_store::Options) -> Store {
+        let es = Store::new(self.mem.clone(), self.mem.clone(), self.dir.path().join(name));
+        let mut es = ChunkStore::prepare(es, opts).unwrap();
+        TIMES.apply(&mut es.t);
+        es
+    }
+
+    fn new() -> Rig {
+        let rig = Rig { mem: Arc::new(MemShared::new()), dir: TempDir::new().unwrap() };
+        let opts = metadata::refs::options();
+        let es = rig.store("scratch", &opts);
+        let (writer, log) = common::open_log(&es, "b", &rig.dir.path().join("local"));
+        let cs = Arc::new(ChunkStore::on_branch(es, writer, opts).unwrap());
+        let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::clone(&cs))));
+        let mut meta = DictMetadataStore::new(io.clone());
+        meta.attach_refs(RefsInit { node_id: [7; 16], head: None, note: Vec::new() });
+        meta.set_wal(create_wal(WalConfig::PerOp, Arc::new(log)).unwrap());
+        let fs = SliceFsFilesystem::new(meta, io, None);
+        write_big(&fs, "live.bin", &data(1, 2 * MIB));
+        write_big(&fs, "gone.bin", &data(2, 2 * MIB));
+        fs.meta().commit().unwrap();
+        unlink(&fs, "gone.bin");
+        fs.meta().commit().unwrap();
+        fs.meta().shutdown_wal().unwrap();
+        fs.content().close().unwrap();
+        rig
+    }
+
+    /// The bytes of `name` in the head of the branch, read by a new reader.
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        let opts = chunk_store::Options { read_only: true, ..metadata::refs::options() };
+        let es = self.store("scratch-read", &opts);
+        let reader = Reader::open_branch(&es, "b", false).ok()?;
+        let commit = reader.commit().clone();
+        let cs = Arc::new(ChunkStore::on_reader(es, reader, opts).ok()?);
+        let head = metadata::commit::read_head(&cs, &commit).ok()?;
+        let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::clone(&cs))));
+        let meta = DictMetadataStore::load_from_root(io, &head.root).ok()?;
+        let ino = meta.lookup(1, name).ok()?;
+        let manifest = meta.get_manifest(ino).ok()?;
+        content::get_all(&cs, &manifest[0])
+    }
+}
+
+/// Ledger row 18 (`set_fail_removes`). Every remove of a pack fails during a
+/// round: the round fails, the live file reads back, the switch fired. With the
+/// switch off the next round finishes and frees the garbage.
+#[test]
+fn a_collect_with_a_failed_remove_leaves_the_store_whole() {
+    let rig = Rig::new();
+    let es = rig.store("scratch-gc", &metadata::refs::options());
+    assert!(rig.read("live.bin").as_deref() == Some(&data(1, 2 * MIB)[..]), "the file reads before the round");
+
+    rig.mem.fail_removes(true);
+    let e = collector::run_collect(&es, &CollectOptions::default()).expect_err("a failed remove fails the round");
+    assert!(matches!(e, Error::Store(_)), "{e}");
+    assert!(rig.mem.fired(Switch::FailRemoves) > 0, "the switch fired");
+    assert!(rig.read("live.bin").as_deref() == Some(&data(1, 2 * MIB)[..]), "the file reads back after the failed round");
+
+    rig.mem.fail_removes(false);
+    let done = collector::run_collect(&es, &CollectOptions::default()).expect("the next round finishes");
+    assert!(done.packs >= 1, "the garbage is freed: {done:?}");
+    assert_eq!((done.damaged, done.missing), (0, 0));
+    assert!(rig.read("live.bin").as_deref() == Some(&data(1, 2 * MIB)[..]), "the file reads back after the round");
+    assert!(rig.read("gone.bin").is_none());
+}
+
+/// The thread of a mount says a failed round once and goes on: with the
+/// switch off the next round frees the garbage.
+#[test]
+fn the_collector_thread_says_a_failed_round_and_goes_on() {
+    let rig = Rig::new();
+    let lines = Lines::default();
+    rig.mem.fail_removes(true);
+    let thread = CollectorThread::start(rig.store("scratch-thread", &metadata::refs::options()), Duration::from_millis(100), CollectOptions::default(), lines.setup().sink);
+    wait_until("the line of a failed round", || lines.with("gc: this round failed, the next one goes on") > 0);
+    rig.mem.fail_removes(false);
+    wait_until("the line of a round that freed", || lines.with("gc: freed ") > 0);
+    thread.stop();
+    assert!(rig.read("live.bin").as_deref() == Some(&data(1, 2 * MIB)[..]), "the file reads back");
+}
+
+// ── SHA-256 and 16 MiB chunks ───────────────────────────────────────────────
+
+/// The same plan test as `gc_frees_deleted_files_and_keeps_every_ref`, on a
+/// store with SHA-256 and chunks of 1/4/16 MiB: a file that a tag and a pin
+/// keep, and two files in one pack of which one is deleted (the collector
+/// copies the live one). The space is freed, every ref reads back, and every
+/// object that a ref reaches has a SHA-256 id: the copies too.
+#[test]
+fn gc_keeps_every_ref_on_a_sha256_store_with_16mib_chunks() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+    let store = dir.path().join("store");
+    let profile = content::parse_chunk_profile("1024/4096/16384").unwrap();
+    slicefs_cli::seed::run_seed_full(&store, &src, Some("sha256"), Some(profile), None, &[]).unwrap();
+    let on_a = || StartArgs { branch: Some("a".into()), ..StartArgs::default() };
+
+    mounted(&store, on_a(), |s| {
+        write_big(&s.fs, &name_of(1), &data(1, 16 * MIB));
+        s.fs.meta().commit().unwrap();
+    });
+    let cli = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).args(&args[..2]).arg(&store).args(&args[2..]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    cli(&["root", "clone", "a", "--kind", "tag", "--name", "t"]);
+    cli(&["pin", "add", "--ref", "a", "--name", "p"]);
+    mounted(&store, on_a(), |s| {
+        write_big(&s.fs, &name_of(2), &data(2, 24 * MIB));
+        write_big(&s.fs, &name_of(3), &data(3, 24 * MIB));
+        s.fs.meta().commit().unwrap();
+    });
+    mounted(&store, on_a(), |s| {
+        unlink(&s.fs, &name_of(2));
+        unlink(&s.fs, &name_of(1));
+        s.fs.meta().commit().unwrap();
+    });
+    let before = pack_bytes(&store);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).args(["gc", "--grace", "0"]).arg(&store).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{text}{}", String::from_utf8_lossy(&out.stderr));
+    // "gc: freed P packs, B bytes; copied C bytes; ...": the words 2 and 5 of a line without its prefix.
+    let sum = |at: usize| -> u64 { text.lines().filter_map(|l| l.strip_prefix("gc: freed ")).filter_map(|l| l.split(' ').nth(at)?.parse::<u64>().ok()).sum() };
+    let (freed, copied) = (sum(2), sum(5));
+    let after = pack_bytes(&store);
+    assert!(before - after >= 20 * MIB as u64, "the packs went from {before} to {after} bytes: {text}");
+    assert!(freed >= 40 * MIB as u64 && copied > 0, "freed {freed}, copied {copied}: {text}");
+
+    // The head of `a` has file 3 only; the tag and the pin have file 1.
+    mounted(&store, on_a(), |s| {
+        assert!(read_big(&s.fs, &name_of(3)).as_deref() == Some(&data(3, 24 * MIB)[..]), "file 3 reads back");
+        assert!(read_big(&s.fs, &name_of(1)).is_none() && read_big(&s.fs, &name_of(2)).is_none());
+    });
+    for r in ["t", "p"] {
+        let args = StartArgs { root: Some(r.into()), ..StartArgs::default() };
+        let started = start(&store, &args, None).unwrap_or_else(|e| panic!("start {r}: {e}"));
+        assert!(read_big(&started.fs, &name_of(1)).as_deref() == Some(&data(1, 16 * MIB)[..]), "file 1 reads back from {r}");
+        started.stop();
+    }
+
+    // Every object that a ref reaches reads (the engine checks it against its
+    // id with the hash of the store) and has a SHA-256 id.
+    let es = content::collector_store(&store, &LeaseSetup::default()).unwrap();
+    let tag = chunk_store::hasher_by_name("sha256").expect("sha256 is known").tag();
+    let refs = content::ref_map(&store).unwrap().list_all().unwrap();
+    assert!(refs.len() >= 3, "the branches and the tag and the pin: {}", refs.len());
+    for r in refs {
+        let reader = match r.kind {
+            metadata::names::RefKind::Branch | metadata::names::RefKind::Temp => Reader::open_branch(&es, &r.engine_name, false),
+            _ => Reader::open_tag(&es, &r.engine_name, false),
+        }
+        .unwrap_or_else(|e| panic!("{}: {e}", r.engine_name));
+        let mut count = 0;
+        storage_engine::walk(&reader, &metadata::refs::SliceRefs, &mut |id, _, _| {
+            assert_eq!(id.tag(), tag, "{}: an object with another hash", r.engine_name);
+            count += 1;
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{}: {e}", r.engine_name));
+        assert!(count > 3, "{}: {count} objects", r.engine_name);
+    }
+}
+
+// ── A dead writer ───────────────────────────────────────────────────────────
+
+/// A writer that was killed (no close, no renew) holds the lease of its branch.
+/// A round that runs past `expire` ends it.
+#[test]
+fn a_dead_writer_lease_is_expired() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let lines = Lines::default();
+    let setup = lines.setup();
+    let take = storage_engine::OpenOptions { store_id: Some(common::TEST_STORE_ID), ..setup.open_options(false) };
+    let dead = content::open_branch_timed(&store, "dead", Some(&dir.path().join("local")), None, true, &take, &setup).unwrap();
+    // Nothing closes or renews it: this is what a kill leaves.
+    std::mem::forget(dead);
+    let es = content::collector_store(&store, &setup).unwrap();
+    let held = || es.branch_leased("dead").unwrap();
+    assert!(held(), "the lease record is there");
+
+    let begin = Instant::now();
+    let done = collector::run_collect(&es, &CollectOptions::default()).unwrap();
+    assert_eq!(done.expired, 1, "{done:?}");
+    assert!(begin.elapsed() >= EXPIRE, "the round waited for the lease to expire: {:?}", begin.elapsed());
+    assert!(!held(), "the lease record is gone");
+}

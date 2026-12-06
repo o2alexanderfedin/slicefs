@@ -338,3 +338,22 @@ fn gc_runs_beside_a_writable_mount() {
         assert!(read_big(&s.fs, "gone.bin").is_none());
     });
 }
+
+/// A reader that holds the shared store lock (a read-only mount of a store
+/// that this release can only read, or `rehash` on its source) holds nothing
+/// that the collector respects, so gc refuses. A holder of the exclusive lock
+/// (a writable mount) does not stop it.
+#[test]
+fn gc_refuses_beside_a_shared_reader_and_not_beside_an_exclusive_holder() {
+    let store_dir = TempDir::new().unwrap();
+    make_seeded_store(&store_dir);
+    let store = store_dir.path();
+    let reader = slicefs_cli::header::lock_read_mount(store).unwrap();
+    let err = run_gc(store, &GcOptions::default()).unwrap_err().to_string();
+    assert!(err.contains("is in use") && err.contains("read-only mount or a rehash"), "{err}");
+    drop(reader);
+    let writer = slicefs_cli::header::lock_write_mount(store).unwrap();
+    run_gc(store, &GcOptions::default()).unwrap_or_else(|e| panic!("gc beside an exclusive holder: {e}"));
+    drop(writer);
+    run_gc(store, &GcOptions::default()).unwrap();
+}

@@ -12,10 +12,19 @@
 //! part of a pack that is one fifth dead, and puts small packs together. A
 //! copy can make more to free, so [`run_rounds`] goes on until a round does
 //! nothing.
+//!
+//! A mount runs one round every `--gc-interval` seconds in a [`CollectorThread`].
+//! The thread holds no lock of SliceFS: it has its own engine store and calls
+//! the engine only through [`storage_engine::collect_until`].
 
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use storage_engine::{Collected, CollectOptions, Error, Result, Store};
+
+use crate::lease::Sink;
+use crate::stop::StopSignal;
 
 /// What a round says when another collector runs.
 pub const BUSY_NOTE: &str = "gc: another collector runs; this round is skipped";
@@ -104,6 +113,63 @@ pub fn run_rounds(store: &Store, opts: &CollectOptions, stay: Duration, say: &mu
             (true, true) => store.clock.sleep(store.t.poll),
             (false, false) if rounds >= MOST_ROUNDS => return Ok(all),
             (false, _) => {}
+        }
+    }
+}
+
+/// The collector thread of a mount: one round every `every`, with the lines of
+/// a round that did something, a busy collector, or an error going to `sink`.
+/// A busy collector of another process skips the round. Any other error is a
+/// line, and the next round goes on: the store is whole after each error. It
+/// ends at [`stop`], also in the middle of a round (the flag reaches the
+/// engine), so an unmount does not wait for a grace or for a dead writer.
+///
+/// [`stop`]: CollectorThread::stop
+pub struct CollectorThread {
+    stop: Arc<StopSignal>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl CollectorThread {
+    /// Starts the thread. The first round runs after `every`.
+    pub fn start(store: Store, every: Duration, opts: CollectOptions, sink: Sink) -> CollectorThread {
+        let stop = StopSignal::new();
+        let flag = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("collector".into())
+            .spawn(move || collect_loop(&store, every, &opts, &flag, &*sink))
+            .expect("the collector thread starts");
+        CollectorThread { stop, handle: Some(handle) }
+    }
+
+    /// Ends the thread, and waits for it.
+    pub fn stop(mut self) {
+        self.end();
+    }
+
+    fn end(&mut self) {
+        self.stop.stop();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for CollectorThread {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+fn collect_loop(store: &Store, every: Duration, opts: &CollectOptions, stop: &StopSignal, sink: &dyn Fn(&str)) {
+    while !stop.wait(every) {
+        match storage_engine::collect_until(store, &metadata::refs::SliceRefs, opts, stop.flag()) {
+            // A round that did nothing says nothing: it comes every few seconds.
+            Ok(c) if worked(&c) || c.damaged > 0 || c.missing > 0 => sink(&round_line(&c)),
+            Ok(_) => {}
+            Err(Error::Stopped) => return,
+            Err(Error::CollectorBusy) => sink(BUSY_NOTE),
+            Err(e) => sink(&format!("gc: this round failed, the next one goes on: {e}")),
         }
     }
 }

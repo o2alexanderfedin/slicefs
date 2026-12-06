@@ -152,7 +152,7 @@ pub struct PutCounts {
 ///
 /// | Engine | Front |
 /// |---|---|
-/// | `Store` of any kind but `NoSpace` and `Corrupt`, `Unfinished`, `Io`, `LeaseLost`, `BranchBusy`, `NameTaken`, `CollectorBusy`, `NotFound`, `BadInput` | `Io` |
+/// | `Store` of any kind but `NoSpace` and `Corrupt`, `Unfinished`, `Io`, `LeaseLost`, `BranchBusy`, `NameTaken`, `CollectorBusy`, `Stopped`, `NotFound`, `BadInput` | `Io` |
 /// | `Store` of kind `NoSpace` | `Io` of kind `StorageFull` |
 /// | `Store` of kind `Corrupt`, `Corrupt` | `Corrupt` |
 /// | `Busy` | `Io` of kind `TimedOut` (`is_store_busy` is true) |
@@ -171,6 +171,7 @@ pub fn map_err(e: storage_engine::Error) -> Error {
         E::BranchBusy => Error::Io(io::Error::other("another live writer has this branch")),
         E::NameTaken => Error::Io(io::Error::other("the name is taken, or was used before")),
         E::CollectorBusy => Error::Io(io::Error::other("another collector runs")),
+        E::Stopped => Error::Io(io::Error::other("the call was stopped")),
         E::NotFound => Error::Io(io::Error::new(io::ErrorKind::NotFound, "it does not exist")),
         E::BadInput(why) => Error::Io(io::Error::new(io::ErrorKind::InvalidInput, why)),
     }

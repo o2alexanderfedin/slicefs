@@ -15,6 +15,7 @@ use object_core::extsort::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use storage::{
     ErrorKind, PackName, Space, TempScratch, Version, WriterId, decode, encode, swap_sure,
@@ -114,12 +115,29 @@ struct Watch {
 /// CollectorBusy when another collector runs. After each error the store is
 /// whole, and the next call goes on.
 pub fn collect(store: &Store, refs: &dyn Refs, o: &CollectOptions) -> Result<Collected> {
+    collect_until(store, refs, o, &AtomicBool::new(false))
+}
+
+/// [`collect`] that ends when `stop` is set. The flag is looked at before the
+/// round starts and at each beat of the collector (each poll of a wait and each
+/// delete of up to 256 packs), so a round that waits for a dead writer ends
+/// within about `Tuning::poll`. The state is left as after any other error.
+///
+/// # Errors
+///
+/// `Stopped` when the flag was set. `CollectorBusy` when another collector
+/// runs.
+pub fn collect_until(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &AtomicBool) -> Result<Collected> {
+    if stop.load(Ordering::SeqCst) {
+        return Err(Error::Stopped);
+    }
     let gc = acquire(store)?;
     let writer = Writer::open_bare(store)?;
     let mut c = Collector {
         store,
         refs,
         o,
+        stop,
         gc: gc.0,
         version: gc.1,
         writer,
@@ -190,6 +208,7 @@ struct Collector<'a> {
     store: &'a Store,
     refs: &'a dyn Refs,
     o: &'a CollectOptions,
+    stop: &'a AtomicBool,
     gc: Gc,
     version: Version,
     /// Writes the copies.
@@ -356,6 +375,9 @@ impl Collector<'_> {
 
     /// Shows that this collector lives.
     fn beat(&mut self) -> Result<()> {
+        if self.stop.load(Ordering::SeqCst) {
+            return Err(Error::Stopped);
+        }
         if self.store.clock.now() - self.beaten >= self.store.t.renew {
             self.swap()?;
             self.writer.renew()?;

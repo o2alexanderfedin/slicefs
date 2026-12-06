@@ -14,10 +14,10 @@
 #                  fn in that file. These test the MemShared switch itself and
 #                  assert fired(switch) > 0.
 #   product_tests  <file>::<fn> items, or pending:<plan> while a plan has not
-#                  yet ported the product test (41-28 ported them; 41-29 ports
+#                  yet ported the product test (41-28 ported them; 41-29 ported
 #                  rows 10 and 11, 41-21 row 18; 41-08 added the journal test
 #                  of row 7). scripts/fault-ledger.sh --strict
-#                  fails while any row is pending.
+#                  fails while any row is pending; CI runs it strict.
 #   note           free text
 #
 # Model rules of MemShared (they replace the three rules of MemIo):
@@ -46,7 +46,7 @@ row	switch	class	home	backend_tests	product_tests	note
 15	hold_opens	re-targeted	MemShared::hold_reads	crates/storage/tests/mem_shared.rs::hold_reads_parks_pack_reads_until_released	crates/chunk-store/tests/front_faults.rs::a_cold_read_does_not_block_puts,crates/metadata/src/store.rs::cold_dir_read_does_not_block_other_inodes,crates/metadata/src/store.rs::manifest_read_does_not_block_inode_changes	-
 16	hold_pack_reads	re-targeted	MemShared::hold_reads	crates/storage/tests/mem_shared.rs::hold_reads_parks_pack_reads_until_released	crates/chunk-store/tests/front_faults.rs::a_cold_read_does_not_block_puts,crates/metadata/src/store.rs::cold_dir_read_does_not_block_other_inodes	-
 17	hold_pack_writes	re-targeted	MemShared::hold_writes	crates/storage/tests/mem_shared.rs::hold_writes_parks_pack_writes_until_released,crates/storage-engine/tests/seal.rs::put_passes_a_held_seal	crates/chunk-store/tests/front_faults.rs::put_and_read_pass_a_held_seal,crates/slicefs-cli/tests/store_busy_tests.rs::a_store_that_stays_busy_ends_the_write_with_eio_at_the_limit	merged into row 12 (a pack is one write)
-18	set_fail_removes	direct	MemShared::fail_removes	crates/storage/tests/mem_shared.rs::fail_removes_keeps_every_pack	pending:41-21	-
+18	set_fail_removes	direct	MemShared::fail_removes	crates/storage/tests/mem_shared.rs::fail_removes_keeps_every_pack	crates/slicefs-cli/tests/collector_tests.rs::a_collect_with_a_failed_remove_leaves_the_store_whole,crates/slicefs-cli/tests/collector_tests.rs::the_collector_thread_says_a_failed_round_and_goes_on	41-21 (a round with a failed remove, and the thread that goes on)
 19	set_fail_punch	retired	-	-	-	retired with punch (owner, 2026-12-04)
 20	set_no_punch	retired	-	-	-	retired with punch (owner, 2026-12-04)
 21	crash	direct	MemShared::crash + MemStore::crash	crates/storage/tests/mem_shared.rs::crash_drops_writes_in_flight_and_keeps_written_packs,crates/storage-engine/tests/branch_log_faults.rs::a_torn_journal_tail_replays_only_synced_records	crates/chunk-store/tests/front_faults.rs::a_crash_keeps_every_synced_object_and_no_wrong_data,crates/metadata/tests/node_crash_tests.rs::a_committed_root_loads_after_a_crash,crates/metadata/src/store.rs::hot_path_put_error_fails_the_next_commit_and_puts_are_synced	journal half: MemStore::crash(torn), plan 41-08
