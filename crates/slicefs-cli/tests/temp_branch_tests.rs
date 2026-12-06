@@ -503,11 +503,10 @@ fn spawn_temp_mount(dir: &Path, store: &Path, hash: &str) -> Child {
 
 /// TMP-02, T-41-37: after a `kill -9` of the temp mount, the expiry pass
 /// removes `tmp/<uuid>` once its end time is over. The dead mount still has
-/// its lease record, and `branch_leased` cannot tell a dead writer from a live
-/// one, so the pass says "it is mounted" and keeps the branch until plan 41-35
-/// gives the engine a liveness proof for a lease of this host.
+/// its lease record, but the proof in it (same kernel, same journal lock file)
+/// shows that the writer is dead, so the pass ends the lease and deletes the
+/// branch at once, with no wait for `expire` (plan 41-35).
 #[test]
-#[ignore = "needs plan 41-35 liveness proof"]
 fn a_crashed_temp_mount_is_removed_by_the_expiry_sweep() {
     let (dir, store) = seeded();
     let h = host_commit(&store);
@@ -519,5 +518,77 @@ fn a_crashed_temp_mount_is_removed_by_the_expiry_sweep() {
     let refs = content::ref_map_for_write(&store).unwrap();
     let late = slicefs_cli::expiry::sweep(&refs, t.expires_at().unwrap() + 1).unwrap();
     assert_eq!(late.removed, vec![t.id], "{:?}", late.notes);
+    assert!(temps_of(&store).is_empty());
+}
+
+/// Ends the child when the test ends, also on a panic.
+struct Reaper(Option<Child>);
+
+impl Reaper {
+    fn kill(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// T-41-67: a temp mount that lives holds its journal lock, so the pass keeps
+/// its branch after its end time, with the note that it is mounted. A killed
+/// mount (the lock is free and the lease proves it dead) is removed.
+#[test]
+fn a_live_temp_mount_stays_after_its_end_time() {
+    let (dir, store) = seeded();
+    let h = host_commit(&store);
+    let mut child = Reaper(Some(spawn_temp_mount(dir.path(), &store, &h.to_hex())));
+    let t = temps_of(&store)[0].clone();
+    let refs = content::ref_map_for_write(&store).unwrap();
+    let late = slicefs_cli::expiry::sweep(&refs, t.expires_at().unwrap() + 1).unwrap();
+    assert!(late.removed.is_empty(), "{:?}", late.notes);
+    assert_eq!(late.skipped, vec![(t.id, slicefs_cli::expiry::Skip::Held)]);
+    assert!(late.notes.iter().any(|n| n.contains("stays: it is mounted")), "{:?}", late.notes);
+    assert_eq!(temps_of(&store).len(), 1);
+    child.kill();
+    let after = slicefs_cli::expiry::sweep(&refs, t.expires_at().unwrap() + 1).unwrap();
+    assert_eq!(after.removed, vec![t.id], "{:?}", after.notes);
+}
+
+/// `root keep` takes a temp branch whose mount was killed, with no wait.
+#[test]
+fn root_keep_takes_a_killed_temp_mount() {
+    let (dir, store) = seeded();
+    let h = host_commit(&store);
+    let mut child = Reaper(Some(spawn_temp_mount(dir.path(), &store, &h.to_hex())));
+    let t = temps_of(&store)[0].clone();
+    // While the mount lives, the command refuses.
+    let refusal = refused(&root("keep", &store, &[&t.id.to_string(), "--name", "kept"]));
+    assert!(refusal.contains("is held by a writer"), "{refusal}");
+    child.kill();
+    let started = Instant::now();
+    let out = root("keep", &store, &[&t.id.to_string(), "--name", "kept"]);
+    let text = stdout_of(&out);
+    assert!(started.elapsed() < Duration::from_secs(20), "no wait for expire: {:?}", started.elapsed());
+    assert!(!text.is_empty());
+    assert!(temps_of(&store).is_empty(), "the temp branch is gone");
+    info_of(&store, "kept");
+}
+
+/// `root delete` takes a temp branch whose mount was killed, with no wait.
+#[test]
+fn root_delete_takes_a_killed_temp_mount() {
+    let (dir, store) = seeded();
+    let h = host_commit(&store);
+    let mut child = Reaper(Some(spawn_temp_mount(dir.path(), &store, &h.to_hex())));
+    let t = temps_of(&store)[0].clone();
+    let refusal = refused(&root("delete", &store, &[&t.id.to_string()]));
+    assert!(refusal.contains("is held by a writer"), "{refusal}");
+    child.kill();
+    stdout_of(&root("delete", &store, &[&t.id.to_string()]));
     assert!(temps_of(&store).is_empty());
 }

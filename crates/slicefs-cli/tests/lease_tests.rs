@@ -26,6 +26,7 @@ use slicefs_cli::handlers::{self as h, CreateResult, EmptyResult, WriteResult};
 use slicefs_cli::lease::{LeaseSetup, LeaseTimes};
 use slicefs_cli::mount::{start, Started, StartArgs};
 use slicefs_cli::seed;
+use storage_engine::HostIds;
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
 
@@ -43,7 +44,7 @@ struct Lines(Arc<Mutex<Vec<String>>>);
 impl Lines {
     fn setup(&self) -> LeaseSetup {
         let list = Arc::clone(&self.0);
-        LeaseSetup { times: Some(TIMES), print_every: Duration::from_secs(1), sink: Arc::new(move |l| list.lock().unwrap().push(l.to_string())) }
+        LeaseSetup { times: Some(TIMES), print_every: Duration::from_secs(1), sink: Arc::new(move |l| list.lock().unwrap().push(l.to_string())), host_ids: None, machine_id_file: None }
     }
 
     fn all(&self) -> Vec<String> {
@@ -377,7 +378,12 @@ fn lease_child() {
     let Ok(spec) = std::env::var("LEASE_CHILD") else { return };
     let (store, local) = spec.split_once('|').expect("store|local");
     let lines = Lines::default();
-    let args = StartArgs { local_dir: Some(PathBuf::from(local)), lease: LeaseSetup { sink: slicefs_cli::lease::stderr_sink(), ..lines.setup() }, ..StartArgs::default() };
+    // The ids of the parent's test: `LEASE_CHILD_IDS` is `none-boot-XX` (no machine id, the
+    // boot id XX repeated) or `system-no-machine`; `LEASE_CHILD_MACHINE_FILE` names a file.
+    let host_ids = std::env::var("LEASE_CHILD_IDS").ok().map(|v| child_ids(&v));
+    let machine_id_file = std::env::var_os("LEASE_CHILD_MACHINE_FILE").map(PathBuf::from);
+    let lease = LeaseSetup { sink: slicefs_cli::lease::stderr_sink(), host_ids, machine_id_file, ..lines.setup() };
+    let args = StartArgs { local_dir: Some(PathBuf::from(local)), lease, ..StartArgs::default() };
     let started = start(Path::new(store), &args, None).unwrap();
     for i in 0..COMMITTED {
         write_synced(&started.fs, &file_name(i), &data(10 + i as u64, 50_000)).unwrap();
@@ -397,11 +403,37 @@ fn lease_child() {
     std::process::exit(3);
 }
 
+/// The ids that a child gets from the text of `LEASE_CHILD_IDS`.
+fn child_ids(text: &str) -> HostIds {
+    match text.strip_prefix("none-boot-") {
+        Some(byte) => HostIds::new(None, Some([u8::from_str_radix(byte, 16).unwrap(); 16])),
+        None => HostIds::system().without_machine(),
+    }
+}
+
+/// What a child gets besides the store and the journal folder.
+#[derive(Default)]
+struct Extra<'a> {
+    ids: Option<&'a str>,
+    machine_id_file: Option<&'a Path>,
+}
+
 /// Starts the child on `store` with the journal in `local`; returns it when it
 /// printed `READY`.
 fn spawn_writer(dir: &Path, store: &Path, local: &Path) -> Child {
+    spawn_writer_with(dir, store, local, &Extra::default())
+}
+
+fn spawn_writer_with(dir: &Path, store: &Path, local: &Path, extra: &Extra) -> Child {
     let out = dir.join("child.out");
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    if let Some(ids) = extra.ids {
+        cmd.env("LEASE_CHILD_IDS", ids);
+    }
+    if let Some(file) = extra.machine_id_file {
+        cmd.env("LEASE_CHILD_MACHINE_FILE", file);
+    }
+    let mut child = cmd
         .args(["--exact", "lease_child", "--ignored", "--nocapture", "--test-threads", "1"])
         .env("LEASE_CHILD", format!("{}|{}", store.display(), local.display()))
         // A child that is killed leaves a profile that the coverage merge refuses.
@@ -434,6 +466,9 @@ fn kill(mut child: Child) {
     child.wait().unwrap();
 }
 
+/// Issue #313: after `kill -9` the same kernel and the same lock file prove
+/// that the old writer is dead, so the remount waits for nothing. A long
+/// `expire` shows that the open does not wait for it.
 #[test]
 fn a_same_host_remount_after_a_kill_is_fast() {
     let dir = TempDir::new().unwrap();
@@ -443,12 +478,12 @@ fn a_same_host_remount_after_a_kill_is_fast() {
 
     // The same branch, the same local directory, no force.
     let lines = Lines::default();
-    let started = start(&store, &args(&lines), None).unwrap();
-    // The wait was one renew and one poll (250 ms), not `expire` (3 s): the
-    // progress line says the most time (no wall-clock bound: a slow host must not fail this).
-    let waiting: Vec<String> = lines.all().into_iter().filter(|l| l.contains("waiting")).collect();
-    assert!(!waiting.is_empty(), "no progress line: {:?}", lines.all());
-    assert!(waiting[0].contains("waiting up to 250 ms for it to renew"), "{}", waiting[0]);
+    let slow = LeaseSetup { times: Some(LeaseTimes { expire: Duration::from_secs(60), ..TIMES }), ..lines.setup() };
+    let t = Instant::now();
+    let started = start(&store, &StartArgs { lease: slow, ..StartArgs::default() }, None).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(2), "the remount took {:?}", t.elapsed());
+    assert_eq!(lines.with("waiting"), 0, "{:?}", lines.all());
+    assert_eq!(lines.with("taking it at once"), 1, "{:?}", lines.all());
     // The commit and the synced log are there.
     for i in 0..COMMITTED + LOGGED {
         assert_eq!(read_file(&started, &file_name(i)), data(10 + i as u64, 50_000), "{}", file_name(i));
@@ -479,4 +514,195 @@ fn a_forced_takeover_on_the_same_home_replays_the_journal() {
         assert_eq!(read_file(&started, &file_name(i)), data(10 + i as u64, 50_000), "{}", file_name(i));
     }
     started.stop();
+}
+
+// ── Row 1 with no machine id, row 2 with a configured one, rows 3 ───────────
+
+/// Writes a machine id file outside the store: 32 hex digits.
+fn machine_file(dir: &Path, hex: &str) -> PathBuf {
+    let place = dir.join("etc");
+    std::fs::create_dir_all(&place).unwrap();
+    let file = place.join("machine-id");
+    std::fs::write(&file, format!("{hex}\n")).unwrap();
+    file
+}
+
+/// A host with no machine id and the boot id of the system.
+fn no_machine() -> HostIds {
+    HostIds::system().without_machine()
+}
+
+#[test]
+fn a_remount_after_a_kill_needs_no_machine_id() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    kill(spawn_writer_with(dir.path(), &store, &store.join("local"), &Extra { ids: Some("system-no-machine"), ..Extra::default() }));
+    let lines = Lines::default();
+    let setup = LeaseSetup { times: Some(LeaseTimes { expire: Duration::from_secs(60), ..TIMES }), host_ids: Some(no_machine()), ..lines.setup() };
+    let t = Instant::now();
+    let started = start(&store, &StartArgs { lease: setup, ..StartArgs::default() }, None).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert_eq!(lines.with("waiting"), 0, "{:?}", lines.all());
+    assert_eq!(lines.with("taking it at once"), 1, "{:?}", lines.all());
+    assert_eq!(read_file(&started, "a.txt"), b"committed by the seed");
+    started.stop();
+}
+
+#[test]
+fn a_restart_with_a_configured_machine_id_is_taken_after_one_renew() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let file = machine_file(dir.path(), "a1b2c3d4e5f60718293a4b5c6d7e8f90");
+    kill(spawn_writer_with(dir.path(), &store, &store.join("local"), &Extra { ids: Some("none-boot-a1"), machine_id_file: Some(&file) }));
+    // The machine restarted: another boot id, and the same machine id from the same file.
+    let lines = Lines::default();
+    let setup = LeaseSetup { host_ids: Some(HostIds::new(None, Some([0xb2; 16]))), machine_id_file: Some(file), ..lines.setup() };
+    let t = Instant::now();
+    let started = start(&store, &StartArgs { lease: setup, ..StartArgs::default() }, None).unwrap();
+    let took = t.elapsed();
+    assert!(took >= RENEW + POLL && took < EXPIRE, "{took:?}");
+    let waiting: Vec<String> = lines.all().into_iter().filter(|l| l.contains("waiting")).collect();
+    assert!(!waiting.is_empty(), "no progress line: {:?}", lines.all());
+    assert!(waiting[0].contains("waiting up to 250 ms for it to renew"), "{}", waiting[0]);
+    assert_eq!(lines.with("the machine restarted"), 1, "{:?}", lines.all());
+    for i in 0..COMMITTED + LOGGED {
+        assert_eq!(read_file(&started, &file_name(i)), data(10 + i as u64, 50_000), "{}", file_name(i));
+    }
+    started.stop();
+}
+
+/// Copies a directory with all that is in it.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &to.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_copied_store_does_not_take_over_at_once() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    kill(spawn_writer(dir.path(), &store, &store.join("local")));
+    // The same boot, but the lock file of the copy is another file.
+    let copy = dir.path().join("copy");
+    copy_dir(&store, &copy);
+    let lines = Lines::default();
+    let t = Instant::now();
+    let started = start(&copy, &args(&lines), None).unwrap();
+    assert!(t.elapsed() >= EXPIRE, "the copy took the branch after {:?}", t.elapsed());
+    assert!(lines.with("waiting") > 0, "{:?}", lines.all());
+    assert_eq!(lines.with("taking it at once"), 0, "{:?}", lines.all());
+    started.stop();
+}
+
+/// Ends the child when the test ends, also on a panic: a stopped child cannot
+/// end itself.
+struct Reaper(Option<Child>);
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+#[test]
+fn a_stopped_writer_stays_busy() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let child = Reaper(Some(spawn_writer(dir.path(), &store, &store.join("local"))));
+    let pid = child.0.as_ref().unwrap().id().to_string();
+    let stopped = Command::new("kill").args(["-STOP", &pid]).status().unwrap();
+    assert!(stopped.success());
+    // The hung writer holds its flock: the open is busy at once, also after `expire`.
+    for round in 0..2 {
+        let lines = Lines::default();
+        let t = Instant::now();
+        // Below the store lock of `start`, which the hung mount holds.
+        let e = content::store_io_on_branch_with(&store, &host(), Some(&store.join("local")), None, &lines.setup(), false).err().expect("a hung writer holds the branch").to_string();
+        assert_eq!(e, slicefs_cli::lease::busy_text(&host()), "round {round}");
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        assert_eq!(lines.with("waiting"), 0, "{:?}", lines.all());
+        std::thread::sleep(EXPIRE + Duration::from_millis(500));
+    }
+    drop(child);
+}
+
+/// The bytes that must not be in the store: the raw id and its hex forms.
+fn needles(id: &[u8; 16]) -> Vec<Vec<u8>> {
+    let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    let dashed = format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+    let mut out = vec![id.to_vec()];
+    for t in [hex, dashed] {
+        out.push(t.to_lowercase().into_bytes());
+        out.push(t.to_uppercase().into_bytes());
+    }
+    out
+}
+
+fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_dir() {
+            files_under(&e.path(), out);
+        } else {
+            out.push(e.path());
+        }
+    }
+}
+
+#[test]
+fn the_store_has_no_raw_host_ids() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let hex = "5a0f13c8d9e7b6a4120398fedcba7654";
+    let machine: [u8; 16] = std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
+    let file = machine_file(dir.path(), hex);
+    kill(spawn_writer_with(dir.path(), &store, &store.join("local"), &Extra { ids: Some("none-boot-c3"), machine_id_file: Some(&file) }));
+    let lines = Lines::default();
+    let setup = LeaseSetup { host_ids: Some(HostIds::new(None, Some([0xd4; 16]))), machine_id_file: Some(file), ..lines.setup() };
+    let started = start(&store, &StartArgs { lease: setup, ..StartArgs::default() }, None).unwrap();
+    assert_eq!(lines.with("the machine restarted"), 1, "a restart with the configured id: {:?}", lines.all());
+    write_synced(&started.fs, "new.bin", &data(99, 40_000)).unwrap();
+    started.fs.meta().commit().unwrap();
+    started.stop();
+    let mut all = Vec::new();
+    files_under(&store, &mut all);
+    let mut bad: Vec<Vec<u8>> = needles(&machine);
+    bad.extend(needles(&[0xc3; 16]));
+    bad.extend(needles(&[0xd4; 16]));
+    for f in &all {
+        let bytes = std::fs::read(f).unwrap();
+        for n in &bad {
+            assert!(!bytes.windows(n.len()).any(|w| w == n.as_slice()), "a raw host id is in {}", f.display());
+        }
+    }
+    assert!(!all.is_empty());
+    let text = lines.all().join("\n").into_bytes();
+    for n in &bad {
+        assert!(!text.windows(n.len()).any(|w| w == n.as_slice()), "a raw host id is in the output");
+    }
+}
+
+#[test]
+fn the_journal_folder_gets_no_id_file() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let lines = Lines::default();
+    let setup = LeaseSetup { host_ids: Some(no_machine()), ..lines.setup() };
+    let started = start(&store, &StartArgs { lease: setup, ..StartArgs::default() }, None).unwrap();
+    write_synced(&started.fs, "x.bin", b"x").unwrap();
+    started.stop();
+    let names: Vec<String> = std::fs::read_dir(store.join("local")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert!(!names.is_empty());
+    // `scratch` is the temp folder of the engine, not an id file.
+    assert!(names.iter().all(|n| n.ends_with(".lock") || n.ends_with(".journal") || n == "scratch"), "{names:?}");
 }

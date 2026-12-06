@@ -16,12 +16,14 @@
 //! defaults.
 
 use std::fmt::Write as _;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use chunk_store::ChunkStore;
-use storage_engine::{OpenOptions, Tuning, WaitInfo, WriterId};
+use storage_engine::{HostIds, OpenOptions, Tuning, Verdict, WaitInfo, WriterId};
 
 use crate::stop::StopSignal;
 
@@ -63,11 +65,18 @@ pub struct LeaseSetup {
     pub print_every: Duration,
     /// Where the lines go.
     pub sink: Sink,
+    /// The ids that stand for the system ids (a test; `None`: the system's).
+    #[doc(hidden)]
+    pub host_ids: Option<HostIds>,
+    /// The file that stands for `--machine-id-file` (a test; `None`: the option
+    /// or the variable). Its place and its form are checked as the option's.
+    #[doc(hidden)]
+    pub machine_id_file: Option<PathBuf>,
 }
 
 impl Default for LeaseSetup {
     fn default() -> Self {
-        LeaseSetup { times: None, print_every: PRINT_EVERY, sink: stderr_sink() }
+        LeaseSetup { times: None, print_every: PRINT_EVERY, sink: stderr_sink(), host_ids: None, machine_id_file: None }
     }
 }
 
@@ -108,7 +117,64 @@ impl LeaseSetup {
                 sink(&force_text(branch, holder));
             }
         });
-        OpenOptions { force_takeover: force, on_wait: Some(on_wait), on_force: Some(on_force) }
+        // The old holder is dead on proof: say it once for each holder.
+        let sink = self.sink.clone();
+        let watched = self.times.map_or_else(|| Tuning::default().renew + Tuning::default().poll, |t| t.renew + t.poll);
+        let told: Mutex<Option<WriterId>> = Mutex::new(None);
+        let on_dead: storage_engine::OnDead = Arc::new(move |branch, holder, verdict| {
+            let mut told = told.lock().unwrap_or_else(PoisonError::into_inner);
+            if *told != Some(holder) {
+                *told = Some(holder);
+                sink(&taken_text(branch, holder, verdict, watched));
+            }
+        });
+        OpenOptions { force_takeover: force, on_wait: Some(on_wait), on_force: Some(on_force), on_dead: Some(on_dead), store_id: None }
+    }
+}
+
+/// The ids of this host for the proof of a lease: the system ids, and the
+/// machine id from the configured file when the system has none (see
+/// [`host_ids_from`]).
+pub fn host_ids(store: &Path, journal_dir: &Path) -> io::Result<HostIds> {
+    host_ids_from(HostIds::system(), crate::host::machine_id_file().as_deref(), store, journal_dir)
+}
+
+/// `system` with the machine id of `file` when `system` has none. A named file
+/// is checked first, also when the system id wins: it must be outside the
+/// store and outside the journal folder (canonical paths), and it must hold 32
+/// hex digits. A bad file is an error that names its path and never its
+/// content.
+pub fn host_ids_from(system: HostIds, file: Option<&Path>, store: &Path, journal_dir: &Path) -> io::Result<HostIds> {
+    let Some(file) = file else { return Ok(system) };
+    let place = canonical(file);
+    if place.starts_with(canonical(store)) || place.starts_with(canonical(journal_dir)) {
+        return Err(io::Error::other(format!(
+            "the machine id file {} is inside the store or its journal folder; a copy of that folder would carry the id; put the file outside both",
+            file.display()
+        )));
+    }
+    let text = storage_engine::liveness::read_small(file).ok_or_else(|| io::Error::other(format!("the machine id file {} cannot be read", file.display())))?;
+    let id = HostIds::parse_machine(&text).ok_or_else(|| io::Error::other(format!("the machine id file {} does not hold 32 hex digits", file.display())))?;
+    Ok(if system.has_machine() { system } else { system.with_machine(id) })
+}
+
+/// The path with its symlinks resolved. A part of the path that is not there
+/// yet is kept as it is, after the canonical form of the nearest part that is.
+fn canonical(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut rest = Vec::new();
+    let mut at = abs.as_path();
+    loop {
+        if let Ok(c) = at.canonicalize() {
+            return rest.iter().rev().fold(c, |p, name| p.join(name));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                at = parent;
+            }
+            _ => return abs,
+        }
     }
 }
 
@@ -140,6 +206,15 @@ pub fn wait_text(info: &WaitInfo) -> String {
 /// `--force-takeover` took the branch from `holder`.
 pub fn force_text(branch: &str, holder: WriterId) -> String {
     format!("--force-takeover: taking branch {branch} from writer {holder}; that writer loses the data that no commit has")
+}
+
+/// The open takes a branch from a writer that its lease proves dead. `watched`
+/// is the time that the record of the branch did not change (a restart).
+pub fn taken_text(branch: &str, holder: WriterId, verdict: Verdict, watched: Duration) -> String {
+    match verdict {
+        Verdict::Restarted => format!("branch {branch} was held by writer {holder}; the machine restarted and no renew came in {}; taking it", fmt_dur(watched)),
+        _ => format!("branch {branch} was held by writer {holder}, a process of this kernel that ended (same boot, same journal lock); taking it at once"),
+    }
 }
 
 /// Another writer took the branch.
@@ -255,12 +330,124 @@ mod tests {
     fn the_texts_name_the_branch() {
         let who = WriterId(0x1234);
         let info = WaitInfo { branch: "b1".into(), holder: who, waited: Duration::from_secs(4), most: Duration::from_secs(32) };
-        for text in [busy_text("b1"), wait_text(&info), force_text("b1", who), lost_text("b1"), renew_failed_text("b1", &"x")] {
+        for text in [busy_text("b1"), wait_text(&info), force_text("b1", who), taken_text("b1", who, Verdict::SameKernel, Duration::ZERO), lost_text("b1"), renew_failed_text("b1", &"x")] {
             assert!(text.contains("b1"), "{text}");
         }
         assert!(wait_text(&info).contains("waiting up to 32 s for it to renew (waited 4 s)"));
         assert!(wait_text(&info).ends_with("use --force-takeover"));
         assert!(busy_text("b1").contains("use --branch"));
+    }
+
+    const MACHINE: &[u8] = b"0123456789abcdef0123456789abcdef\n";
+
+    fn ids(machine: bool) -> HostIds {
+        HostIds::new(machine.then_some([0x77; 16]), Some([0x88; 16]))
+    }
+
+    /// A store with a journal folder inside, and a file outside both.
+    struct Place {
+        _dir: tempfile::TempDir,
+        store: PathBuf,
+        local: PathBuf,
+        outside: PathBuf,
+    }
+
+    fn place(content: &[u8]) -> Place {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, outside) = (dir.path().join("store"), dir.path().join("etc"));
+        std::fs::create_dir_all(store.join("local")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("id"), content).unwrap();
+        Place { local: store.join("local"), store, outside: outside.join("id"), _dir: dir }
+    }
+
+    #[test]
+    fn the_system_machine_id_wins() {
+        let p = place(MACHINE);
+        let got = host_ids_from(ids(true), Some(&p.outside), &p.store, &p.local).unwrap();
+        assert!(got == ids(true));
+    }
+
+    #[test]
+    fn the_configured_id_is_used_when_the_system_has_none() {
+        let p = place(MACHINE);
+        let got = host_ids_from(ids(false), Some(&p.outside), &p.store, &p.local).unwrap();
+        assert!(got == ids(false).with_machine(HostIds::parse_machine(MACHINE).unwrap()));
+        // No file: the system ids as they are.
+        assert!(host_ids_from(ids(false), None, &p.store, &p.local).unwrap() == ids(false));
+    }
+
+    #[test]
+    fn a_machine_id_file_in_the_store_is_refused() {
+        let p = place(MACHINE);
+        let inside = p.store.join("machine-id");
+        std::fs::write(&inside, MACHINE).unwrap();
+        let e = host_ids_from(ids(false), Some(&inside), &p.store, &p.local).unwrap_err().to_string();
+        assert!(e.contains(&inside.display().to_string()) && e.contains("outside both"), "{e}");
+        assert!(!e.contains("0123456789abcdef"), "the content is in the error");
+    }
+
+    #[test]
+    fn a_machine_id_file_in_the_journal_folder_is_refused() {
+        let p = place(MACHINE);
+        // A journal folder that is not in the store, and one that is not there yet.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("journal")).unwrap();
+        for journal in [dir.path().join("journal"), dir.path().join("not-there-yet")] {
+            let inside = journal.join("id");
+            if journal.exists() {
+                std::fs::write(&inside, MACHINE).unwrap();
+            }
+            let e = host_ids_from(ids(false), Some(&inside), &p.store, &journal).unwrap_err().to_string();
+            assert!(e.contains("inside the store or its journal folder"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_symlink_to_a_file_in_the_store_is_refused() {
+        let p = place(MACHINE);
+        let inside = p.store.join("machine-id");
+        std::fs::write(&inside, MACHINE).unwrap();
+        let link = p.outside.with_file_name("link");
+        std::os::unix::fs::symlink(&inside, &link).unwrap();
+        let e = host_ids_from(ids(false), Some(&link), &p.store, &p.local).unwrap_err().to_string();
+        assert!(e.contains("inside the store or its journal folder"), "{e}");
+    }
+
+    #[test]
+    fn a_malformed_machine_id_file_is_refused() {
+        let secret = "uninitialized-but-secret";
+        for content in ["", "uninitialized\n", "00000000000000000000000000000000\n", "0123456789abcdef0123456789abcde\n", "zz23456789abcdef0123456789abcdef\n", secret] {
+            let p = place(content.as_bytes());
+            // Also when the system id wins: a bad setting is never hidden.
+            for system in [ids(false), ids(true)] {
+                let e = host_ids_from(system, Some(&p.outside), &p.store, &p.local).unwrap_err().to_string();
+                assert!(e.contains(&p.outside.display().to_string()) && e.contains("does not hold 32 hex digits"), "{e}");
+                assert!(!e.contains(secret) && !e.contains("0123456789abcdef"), "the content is in the error");
+            }
+        }
+        // A file that is not there.
+        let p = place(MACHINE);
+        let e = host_ids_from(ids(false), Some(&p.outside.with_file_name("missing")), &p.store, &p.local).unwrap_err().to_string();
+        assert!(e.contains("cannot be read"), "{e}");
+    }
+
+    #[test]
+    fn a_dead_holder_is_told_once_with_the_branch_and_the_writer() {
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = Arc::clone(&lines);
+        let setup = LeaseSetup { sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())), ..LeaseSetup::default() };
+        let on_dead = setup.open_options(false).on_dead.expect("a printer");
+        on_dead("b", WriterId(1), Verdict::SameKernel);
+        on_dead("b", WriterId(1), Verdict::SameKernel);
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        let text = lines.lock().unwrap()[0].clone();
+        assert!(text.starts_with("branch b was held by writer "), "{text}");
+        assert!(text.ends_with("taking it at once"), "{text}");
+        on_dead("b", WriterId(2), Verdict::Restarted);
+        let text = lines.lock().unwrap()[1].clone();
+        assert!(text.contains("the machine restarted"), "{text}");
+        assert!(text.contains("no renew came in 32 s"), "{text}");
     }
 
     #[test]
@@ -283,7 +470,7 @@ mod tests {
     fn a_wait_prints_at_once_and_then_once_for_each_period() {
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let log = Arc::clone(&lines);
-        let setup = LeaseSetup { times: None, print_every: Duration::from_millis(80), sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())) };
+        let setup = LeaseSetup { print_every: Duration::from_millis(80), sink: Arc::new(move |l| log.lock().unwrap().push(l.to_string())), ..LeaseSetup::default() };
         let opts = setup.open_options(false);
         let on_wait = opts.on_wait.expect("a printer");
         let info = |ms| WaitInfo { branch: "b".into(), holder: WriterId(1), waited: Duration::from_millis(ms), most: Duration::from_secs(1) };

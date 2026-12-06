@@ -241,13 +241,18 @@ impl StoreIo {
         Self::open_on(root, "main")
     }
 
-    /// [`StoreIo::open_on_branch`] on the branch `branch`.
+    /// [`StoreIo::open_on_branch`] on the branch `branch`. Only tests call it
+    /// (a mount opens its branch through `slicefs_cli::content`, with the node
+    /// id of the header as the store id), so it uses a fixed store id.
     pub fn open_on(root: impl Into<PathBuf>, branch: &str) -> io::Result<(Self, Arc<storage_engine::BranchLog>)> {
         let root = root.into();
         let opts = crate::refs::options();
         let store = ChunkStore::prepare(chunk_store::engine::dir_store(&root).map_err(io::Error::other)?, &opts).map_err(io::Error::other)?;
-        let (writer, log) =
-            storage_engine::BranchLog::open(&store, branch, &root.join("local")).map_err(|e| io::Error::other(chunk_store::engine::map_err(e)))?;
+        // A fixed id of the store: this helper has no header. A lease of a dead
+        // writer on this journal folder is then taken at once (liveness proof, row 1).
+        let take = storage_engine::OpenOptions { store_id: Some(*b"slicefs-test-sto"), ..storage_engine::OpenOptions::default() };
+        let (writer, log) = storage_engine::BranchLog::open_with(&store, branch, &storage_engine::DirHome::new(&root.join("local")), &take)
+            .map_err(|e| io::Error::other(chunk_store::engine::map_err(e)))?;
         let cs = ChunkStore::on_branch(store, writer, opts).map_err(io::Error::other)?;
         Ok((Self::new(root, Arc::new(cs)), Arc::new(log)))
     }

@@ -11,6 +11,9 @@ object-core = { path = "../object-core" }
 storage = { path = "../storage" }
 zstd.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
 [features]
 # The backend with faults and the tests that every backend must pass.
 conformance = []

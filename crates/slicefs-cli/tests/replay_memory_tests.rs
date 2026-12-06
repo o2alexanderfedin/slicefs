@@ -96,7 +96,9 @@ fn open_io(store: &Path) -> (Arc<Mutex<StoreIo>>, Arc<storage_engine::BranchLog>
     es.t.pack_bytes = MIB;
     es.t.max_object = MIB / 2;
     let branch = slicefs_cli::host::default_branch().unwrap();
-    let (writer, log) = storage_engine::BranchLog::open(&es, &branch, &store.join("local")).unwrap();
+    // A fixed id of the store, so that a remount after a crash takes the branch at once.
+    let take = storage_engine::OpenOptions { store_id: Some(*b"slicefs-test-sto"), ..storage_engine::OpenOptions::default() };
+    let (writer, log) = storage_engine::BranchLog::open_with(&es, &branch, &storage_engine::DirHome::new(&store.join("local")), &take).unwrap();
     let cs = ChunkStore::on_branch(es, writer, opts).unwrap();
     (Arc::new(Mutex::new(StoreIo::new(store, Arc::new(cs)))), Arc::new(log))
 }

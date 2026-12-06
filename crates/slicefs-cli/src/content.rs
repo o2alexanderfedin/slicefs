@@ -361,8 +361,10 @@ pub fn open_copy_target(
     let opts = front_options(hasher, Some(&header), false);
     let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
     let local = local.map_or_else(|| default_local_dir(store), Path::to_path_buf);
-    let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::new(&local), &storage_engine::OpenOptions::default())
-        .map_err(|e| branch_error(branch, e))?;
+    // The copy has its own node id, so its leases have a proof of their own.
+    let take = storage_engine::OpenOptions { store_id: header.node(), ..storage_engine::OpenOptions::default() };
+    let ids = crate::lease::host_ids(store, &local)?;
+    let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::with_ids(&local, ids), &take).map_err(|e| branch_error(branch, e))?;
     let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), Arc::new(log)))
 }
@@ -408,6 +410,12 @@ fn open_parsed_with(
 /// branch) when `--local-dir` gives none: `local` in the store directory.
 pub fn default_local_dir(store: &Path) -> std::path::PathBuf {
     store.join("local")
+}
+
+/// The journal folder of a branch open: `local` (the argument), else
+/// `--local-dir`, else [`default_local_dir`].
+pub fn journal_dir(store: &Path, local: Option<&Path>) -> std::path::PathBuf {
+    local.or(crate::host::selected_local()).map_or_else(|| default_local_dir(store), Path::to_path_buf)
 }
 
 /// The text of an engine error of a branch open.
@@ -464,8 +472,13 @@ pub fn open_branch_timed(
     // sizes of the profile and the level of the store.
     let mut es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
     lease.apply(&mut es.t);
-    let local = local.or(crate::host::selected_local()).map_or_else(|| default_local_dir(store), Path::to_path_buf);
-    let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::new(&local), take).map_err(|e| branch_error(branch, e))?;
+    let local = journal_dir(store, local);
+    // The proof of a lease is salted with the id of the store (row 3 when it has none).
+    let take = storage_engine::OpenOptions { store_id: take.store_id.or_else(|| header.as_ref().and_then(Header::node)), ..take.clone() };
+    let system = lease.host_ids.clone().unwrap_or_else(storage_engine::HostIds::system);
+    let file = lease.machine_id_file.clone().or_else(crate::host::machine_id_file);
+    let ids = crate::lease::host_ids_from(system, file.as_deref(), store, &local)?;
+    let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::with_ids(&local, ids), &take).map_err(|e| branch_error(branch, e))?;
     let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;
     Ok(BranchOpen { content: Arc::new(cs), log: Arc::new(log), salt })
 }
@@ -529,7 +542,12 @@ fn ref_map_for(store: &Path, write: bool) -> std::io::Result<metadata::names::Re
     let hasher = hasher_of(store, header)?;
     let opts = front_options(hasher, header, false);
     let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
-    Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt))
+    // The journal home of this machine: the sweep, `root keep` and `root delete`
+    // end the lease of a writer that the proof of the lease says is dead.
+    let journal = journal_dir(store, None);
+    let home = storage_engine::DirHome::with_ids(&journal, crate::lease::host_ids(store, &journal)?);
+    let on_wait = crate::lease::LeaseSetup::default().open_options(false).on_wait;
+    Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt).with_lease_home(Arc::new(home), on_wait))
 }
 
 /// The refs of the copy `store` that `slicefs rehash` makes (`header::check_copy_target`:

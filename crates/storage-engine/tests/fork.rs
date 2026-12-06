@@ -16,12 +16,7 @@ fn world() -> Store {
 }
 
 fn no_wait() -> Take<'static> {
-    Take {
-        own: &|_| false,
-        force: false,
-        on_wait: &|_, _, _| {},
-        on_force: &|_| {},
-    }
+    Take::plain()
 }
 
 /// A branch `name` with one commit of a tree.

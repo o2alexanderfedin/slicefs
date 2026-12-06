@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex};
 
 use chunk_store::{ChunkStore, ObjectId};
 use slicefs_traits::key::ObjectKey;
-use storage_engine::{Commit, Reader, Store, Take, Writer};
+use storage_engine::{BranchLog, Commit, LogHome, OnWait, Reader, Store, Take, Writer};
 use thiserror::Error;
 
 use crate::kinds::K_COMMIT;
@@ -755,6 +755,10 @@ pub struct RefMap {
     dir: PathBuf,
     node_id: [u8; 16],
     salt: Option<[u8; 32]>,
+    /// The journal home of this machine, to end the leases of dead writers
+    /// ([`RefMap::end_dead`]). None: a lease counts as live until another one ends it.
+    lease_home: Option<Arc<dyn LogHome + Send + Sync>>,
+    on_wait: Option<OnWait>,
 }
 
 /// Names per page of a listing.
@@ -778,7 +782,16 @@ impl RefMap {
     /// `dir` the store directory, `node_id` the node line of the header (every
     /// commit object carries it), and `salt` the boundary salt of the header.
     pub fn new(store: Store, opts: chunk_store::Options, dir: PathBuf, node_id: [u8; 16], salt: Option<[u8; 32]>) -> RefMap {
-        RefMap { store, opts, dir, node_id, salt }
+        RefMap { store, opts, dir, node_id, salt, lease_home: None, on_wait: None }
+    }
+
+    /// The same map, with the journal home of this machine. With it, the map
+    /// ends the lease of a branch whose writer is dead ([`RefMap::end_dead`]);
+    /// `on_wait` gets the progress of the watch that a restart needs.
+    pub fn with_lease_home(mut self, home: Arc<dyn LogHome + Send + Sync>, on_wait: Option<OnWait>) -> RefMap {
+        self.lease_home = Some(home);
+        self.on_wait = on_wait;
+        self
     }
 
     /// The engine store.
@@ -873,6 +886,29 @@ impl RefMap {
     /// A tag or a pin has no writer.
     pub fn is_leased(&self, info: &RefInfo) -> bool {
         matches!(info.kind, RefKind::Branch | RefKind::Temp) && self.store.branch_leased(&info.engine_name).unwrap_or(false)
+    }
+
+    /// Ends the leases of the branches among `infos` whose writers are dead
+    /// (the rule of the open of a branch, see `BranchLog::end_dead_leases`; one
+    /// watch serves all of them). True for each ref that has no writer after the
+    /// call: a tag, a pin, a branch with no lease, and a branch whose lease was
+    /// ended. False: a writer holds it, or no proof says that it is dead. With
+    /// no journal home, a lease counts as live: true only when there is none.
+    pub fn end_dead(&self, infos: &[&RefInfo]) -> Result<Vec<bool>, RefError> {
+        let mut out = vec![true; infos.len()];
+        let branches: Vec<usize> = (0..infos.len()).filter(|n| matches!(infos[*n].kind, RefKind::Branch | RefKind::Temp)).collect();
+        let Some(home) = &self.lease_home else {
+            for n in branches {
+                out[n] = !self.is_leased(infos[n]);
+            }
+            return Ok(out);
+        };
+        let names: Vec<&str> = branches.iter().map(|n| infos[*n].engine_name.as_str()).collect();
+        let ended = BranchLog::end_dead_leases(&self.store, &names, &**home, Some(self.node_id), self.on_wait.clone()).map_err(|e| RefError::Failed(e.to_string()))?;
+        for (n, done) in branches.into_iter().zip(ended) {
+            out[n] = done;
+        }
+        Ok(out)
     }
 
     fn get(&self, kind: RefKind, engine_name: &str) -> Result<RefInfo, RefError> {
@@ -1041,7 +1077,7 @@ impl RefMap {
             return Err(RefError::Failed(format!("the root of the commit has the kind {kind}, not {K_COMMIT}")));
         }
         if branch {
-            let take = Take { own: &|_| false, force: false, on_wait: &|_, _, _| {}, on_force: &|_| {} };
+            let take = Take::plain();
             let w = Writer::open_branch_from(&self.store, engine_name, reader, root, kind, note, &mut |_, _| Ok(()), &take).map_err(|e| engine_err(e, engine_name))?;
             w.close().map_err(|e| RefError::Failed(format!("closing the new branch {engine_name} failed: {e}")))
         } else {
@@ -1061,9 +1097,15 @@ impl RefMap {
         Ok(RefCopy { map: self, reader })
     }
 
-    /// Deletes a ref. A branch that a writer holds is `Busy`. The name stays
-    /// taken until a collector run frees it after its grace time.
+    /// Deletes a ref. A branch that a writer holds is `Busy`; the lease of a
+    /// dead writer is ended first ([`RefMap::end_dead`]), when the map has a
+    /// journal home. The name stays taken until a collector run frees it after
+    /// its grace time.
     pub fn delete(&self, info: &RefInfo) -> Result<(), RefError> {
+        if self.lease_home.is_some() && matches!(info.kind, RefKind::Branch | RefKind::Temp) {
+            // A failure or a false leaves the lease: the delete then says Busy.
+            let _ = self.end_dead(&[info]);
+        }
         match info.kind {
             RefKind::Branch | RefKind::Temp => self.store.delete_branch(&info.engine_name),
             RefKind::Tag | RefKind::Pin => self.store.delete_tag(&info.engine_name),

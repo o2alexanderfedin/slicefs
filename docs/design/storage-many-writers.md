@@ -208,26 +208,41 @@ it writes its own new id into the journal and syncs it.
 
 ### Takeover of the own branch after a crash
 
-A machine that was killed leaves its lease in the record. It would wait for
-`expire` to take its own branch again. The rule is shorter when all four hold:
+A machine can be killed. It then leaves its lease in the record. The lease also keeps a proof of liveness. The proof shows that the old writer is dead. So the next open of the branch does not wait for `expire`.
 
-1. The old lease id is in the writer list of this journal.
-2. This process holds the lock of the journal. The kernel frees a lock when its
-   process ends, so no process of this machine is the old writer.
-3. The id of the machine in the note of the journal is the id of this machine.
-   The id is a random value that is made one time and kept in the file `HOST`
-   of the journal directory.
-4. The record of the branch did not change for `renew` and one poll.
+**The proof.** The lease has up to three digests. Each digest is a keyed BLAKE3 digest (`derive_key` mode). Each digest has its own context text. All context texts start with `slicefs 2026 lease liveness v1`. Each input has its length in front. Each digest is salted with the id of the store (the `node` line of the header) and the name of the branch. So a digest says nothing about another store or another branch.
 
-Same host: all four hold, so the new writer takes over after about `renew` plus
-one poll (34 s with the default values). Else it waits for `expire`, or it gets
-BranchBusy at once when the lock is held. While it waits, it tells the holder,
-the time waited and the most time after each poll.
+| Digest | Inputs |
+|---|---|
+| `kernel_file` | boot id, device and inode of the lock file, store id, branch |
+| `kernel` | boot id, store id, branch |
+| `machine` | machine id, store id, branch |
 
-Force: the caller takes over with no wait. It is a flag of one open, not a value
-of the store, so the collector still uses the same `expire`. The old writer gets
-LeaseLost at its next renew or commit, and loses only data that no commit has.
-The swap of the branch stays a compare-and-swap, so there is no second commit.
+The opener holds the flock of the journal lock file. It makes the digests again from its own ids. Then it compares them with the old lease:
+
+| Row | Condition | Result |
+|---|---|---|
+| 1 | `kernel_file` is equal. The kernel is the same, the lock file is the same, and this process holds its flock. | The old writer is dead. Take the branch at once. No machine id is necessary. |
+| 2 | `machine` is present and equal on both sides. `kernel` is not equal. The machine is the same, and the boot is another. | Watch the record of the branch for one `renew` and one `poll`. If the record does not change, all processes of the old kernel are dead. Take the branch. If the record changes, a live writer holds the branch (for example a clone with the same machine id). The open gives BranchBusy and takes nothing. |
+| 3 | Anything else: another machine, a copied journal folder, no boot id, no store id, a machine id on one side only, a lease with no digests. | Wait for `expire`, or use force. |
+
+A boot id and a store id must be present. If one is missing, the lease has no digest. With a boot id and no machine id, the lease has `kernel_file` and `kernel`. Then only row 1 can apply. The `kernel` digest is necessary because `kernel_file` and `machine` cannot show the difference between two cases. These cases are "another boot" and "the same boot, another lock file". A journal folder that is copied on the same machine has another lock file. It must not look like a restart.
+
+**The sources of the ids.** If an id is missing, its row does not apply. The code never guesses.
+
+- Boot id: on Linux, `/proc/sys/kernel/random/boot_id`. On macOS, `kern.bootsessionuuid`. Another system gives none.
+- Machine id: first the system. On Linux it is `/etc/machine-id` (or else `/var/lib/dbus/machine-id`). On macOS it is the platform UUID. If the system gives none, the file that `--machine-id-file` names is used. If that option is not set, the file that the variable `SLICEFS_MACHINE_ID_FILE` names is used. The file must hold 32 hex digits. It must be outside the store and outside the journal folder (canonical paths). A file that breaks one of these rules stops the command with an error. SliceFS never makes this file. So a copy of the store or of the journal folder never carries the id. See [the machine id](../user/machine-id.md).
+- Only the CLI reads the variable. The engine gets the ids as a value.
+
+**The lock lives as long as the writer.** The flock is the proof that no live process of this kernel uses the lock file. So the writer keeps the lock token for as long as it lives. It keeps the token also when the journal object is dropped. A writer that is dropped with no close can no longer renew. So row 1 is correct for it.
+
+**The delete paths.** The expiry sweep, `root keep` and `root delete` use the same rule and the same watch. One call makes one watch. These paths take the journal lock first. Row 1 can show that a lease is dead. Row 2 can show it after the watch. Then the lease is ended. A tag that the dead writer started is finished first. Then the lease is cleared with a compare-and-swap on the version that was judged. The collector does the same. Any other lease counts as live. The collector ends such a lease after `expire`. `root list` only reads the record. So its `mounted` column can show a dead writer until one of these calls ends the lease.
+
+**The journal home must be on a local file system.** The journal lock is a flock. A flock over NFS or SMB is not reliable.
+
+If the kernel is the same, the new writer takes over at once. After a restart with a machine id, it takes over after about `renew` plus one poll (32 s with the default values). In all other cases it waits for `expire`, or it gets BranchBusy at once when the lock is held. While it waits, it tells the holder, the time waited and the most time after each poll.
+
+Force: the caller takes over with no wait. It is a flag of one open. It is not a value of the store, so the collector still uses the same `expire`. The old writer gets LeaseLost at its next renew or commit. It loses only data that no commit has. The swap of the branch stays a compare-and-swap, so there is no second commit.
 
 ## Collect
 
@@ -336,9 +351,14 @@ So there is no such P.
 | B12 | Two writers of one branch race to open it. | One swap wins. The other one sees a live writer. |
 | B13 | A branch is deleted and made again. | A deleted branch leaves a tombstone, as a tag does, and is free again after the grace. |
 | B14 | A tombstone is removed while a create runs. | The removal is of its version only, so the create wins. |
-| B15 | A journal directory, with its `HOST` file, is copied to a second host while its writer lives. | The copy fits rules 1 to 3. The watch of rule 4 sees the renewal and gives BranchBusy. Force evicts the live writer, whose next swap fails (LeaseLost); no double commit. |
-| B16 | A journal is copied to a second host with no `HOST` file. | The second host makes its own id, so rule 3 fails and the open waits for `expire`. |
+| B15 | A journal folder is copied to a second place or host while its writer lives. | The copy has another lock file, so it is row 3 (the digest `kernel_file` is not equal). The open waits, sees the renewal, and gives BranchBusy. Force evicts the live writer. The next swap of that writer fails (LeaseLost), so there is no double commit. |
+| B16 | A journal folder is copied while its writer is dead. | This is row 3 again. The copy has another lock file, so it never takes the branch at once. It waits for `expire`. |
 | B17 | A fork or an adopt lands after the collector read the names, and the source is deleted. | The hold of the reader is in a lease, and the collector reads the leases again after the names (B8), so the packs stay. This holds while the reader keeps its hold: the caller closes the reader after the call. A hold that ends before the second read, with a name that came after the read of the names, is the one gap that is left. |
+| B18 | A writer hangs (`SIGSTOP`). It is not dead. | It holds its flock. So an open of the same home gives BranchBusy, also after `expire`. The sweep, `root keep` and `root delete` keep its branch. Force is the explicit way out. |
+| B19 | The machine restarts, and a mount lived there. | This is row 2: the machine id is the same and the boot id is another. The open watches for one `renew` and one `poll`. Then it takes the branch. |
+| B20 | The machine id is cloned (a golden image, a VM template, or one configured file on two hosts), and the clone lives. | The watch of row 2 sees the renewal of the live clone. So the open gives BranchBusy, and the delete paths keep the branch. A clone that is paused for more than one `renew` can be evicted. Its next swap fails with LeaseLost, so there is no second commit. Each machine needs its own id. |
+| B21 | A mount of a temp branch is killed. | Row 1 shows that it is dead. The expiry sweep ends its lease and removes the branch after its end time. It does not wait. A mount that lives keeps its branch. |
+| B22 | A reader of the store looks for the ids of a host. | The store has only keyed digests, salted with the store id and the branch. It has no raw machine id, boot id, device or inode. It also has no raw id from a configured file. |
 
 ## A local directory
 
@@ -443,11 +463,8 @@ stops at the unmount, before the writer gives the lease back.
   it.
 - **Busy.** A live writer holds the branch: the open ends with `branch B is held by
   a live writer; use --branch to mount another branch, or stop that mount`.
-- **Wait.** A holder that does not renew is waited for: `expire` for a writer of
-  another home, one `renew` and one `poll` for a dead writer of this home (issue
-  #313). The mount prints one line at most every 10 s: `branch B is held by writer
-  W; waiting up to M for it to renew (waited T); if that process is dead, use
-  --force-takeover`.
+- **Dead writer.** The proof in the lease (see the takeover above) can show that a writer of this kernel is dead. Then the open takes the branch at once. It prints `branch B was held by writer W, a process of this kernel that ended (same boot, same journal lock); taking it at once` (issue #313). After a restart, the text says that the machine restarted and that no renew came in the time that was watched.
+- **Wait.** A holder with no proof that does not renew is waited for. A writer of another home or a copy is waited for until `expire`. The watch of row 2 takes one `renew` and one `poll`. The mount prints one line at most every 10 s: `branch B is held by writer W; waiting up to M for it to renew (waited T); if that process is dead, use --force-takeover`.
 - **Force.** `--force-takeover` takes the branch at once and prints `--force-takeover:
   taking branch B from writer W; that writer loses the data that no commit has`. It
   is a flag of that one open; no store value changes.
@@ -459,7 +476,7 @@ stops at the unmount, before the writer gives the lease back.
 | `storage-engine/tests/each_step.rs` | one fault at each single call of one actor: killed before, killed after, killed while the request is on its way, no answer, late, short sleep, long sleep |
 | `storage-engine/tests/model.rs` | 4 tag writers, 3 branch writers, 2 collectors, 2 readers, 1 deleter, faults from a seed |
 | `storage-cli/tests/processes.rs` | real processes, and some are killed |
-| `storage-engine/tests/takeover.rs` | the four rules of the takeover of the own branch, force, and the progress of a wait, on a clock that no test waits for |
+| `storage-engine/tests/takeover.rs` | the three rows of the takeover of the own branch, the delete paths, force, and the progress of a wait, on a clock that no test waits for |
 | `storage-engine/tests/branch_log_faults.rs` | faults of the journal (torn tail, failed sync, another machine had the branch) on a journal in RAM |
 | `slicefs-cli/tests/lease_tests.rs` | the mount: the renew thread keeps the lease, a lost lease turns changes into EIO and keeps reads, the busy, wait and force messages, a killed writer (a child process) and the remount on the same home, with and without force |
 

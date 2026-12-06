@@ -13,6 +13,7 @@ pub mod build;
 mod collect;
 mod error;
 mod index;
+pub mod liveness;
 mod pack;
 mod reader;
 mod record;
@@ -22,9 +23,10 @@ mod writer;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 
-pub use branch_log::{BranchLog, DirHome, LogHome, OnForce, OnWait, OpenOptions, WaitInfo, read_aside, read_records};
+pub use branch_log::{BranchLog, DirHome, LogHome, Locked, OnDead, OnForce, OnWait, OpenOptions, WaitInfo, read_aside, read_records};
 pub use collect::{CollectOptions, Collected, collect};
 pub use error::{Error, Result};
+pub use liveness::{Alive, HostIds, Verdict, judge};
 pub use object_core::ObjectId;
 pub use pack::object_id;
 pub use storage::WriterId;

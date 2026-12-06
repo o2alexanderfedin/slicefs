@@ -256,7 +256,7 @@ fn a_head_record_of_an_older_release_refuses_the_load() {
     {
         let opts = chunk_store::Options { refs: Some(Arc::new(NoRefs)), ..chunk_store::Options::default() };
         let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store.path()).unwrap(), &opts).unwrap();
-        let (writer, log) = storage_engine::BranchLog::open(&es, &common::branch(), &store.path().join("local")).unwrap();
+        let (writer, log) = common::open_log(&es, &common::branch(), &store.path().join("local"));
         let cs = chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap();
         let mut old = vec![1u8];
         old.extend_from_slice(&[0; 16]);

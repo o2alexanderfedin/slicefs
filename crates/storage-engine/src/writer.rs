@@ -16,6 +16,7 @@
 
 use crate::error::{Error, Result, bad, corrupt};
 use crate::index::Index;
+use crate::liveness::{Alive, Verdict, judge};
 use crate::pack::{self, ENTRY, Loc, TAIL};
 use crate::reader::{Places, Reader, read_located};
 use crate::record::{Branch, Commit, Gc, Lease, MARKS};
@@ -117,10 +118,12 @@ struct Job {
 
 /// How [`Writer::open_branch_with`] gets a branch that has a lease.
 pub struct Take<'a> {
-    /// Says that the owner of the lease is a dead process of this host. Then
-    /// the open watches the branch for one `renew` and does not wait for
-    /// `expire`.
-    pub own: &'a dyn Fn(WriterId) -> bool,
+    /// What this open can prove about itself: the lease of a writer that was
+    /// the same kernel and lock file is dead at once; one of the same machine
+    /// and another boot is dead when the record does not change for one `renew`
+    /// and one `poll`; any other lease is waited for until `expire`. `None`:
+    /// no proof.
+    pub alive: Option<&'a Alive>,
     /// Takes the branch at once. The old writer gets `LeaseLost`, and loses
     /// the data that no commit has. This holds for this call only: no other
     /// value of the store changes.
@@ -130,6 +133,23 @@ pub struct Take<'a> {
     /// Gets the holder when `force` takes a branch that has a lease. Not
     /// called for a branch with no lease.
     pub on_force: &'a dyn Fn(WriterId),
+    /// Gets the holder and the verdict when the lease proves that its writer
+    /// is dead, before the branch is taken.
+    pub on_dead: &'a dyn Fn(WriterId, Verdict),
+}
+
+impl Take<'static> {
+    /// No force, no proof and no callback: a lease is waited for until
+    /// `expire`.
+    pub fn plain() -> Take<'static> {
+        Take {
+            alive: None,
+            force: false,
+            on_wait: &|_, _, _| {},
+            on_force: &|_| {},
+            on_dead: &|_, _| {},
+        }
+    }
 }
 
 /// A writer.
@@ -146,6 +166,10 @@ pub struct Writer {
     slot: Condvar,
     held: Mutex<Held>,
     state: Mutex<State>,
+    /// The journal lock of a branch writer (see [`crate::BranchLog`]). Row 1 of
+    /// the liveness proof holds only while a live lease keeps its flock, so the
+    /// writer keeps it as long as it lives.
+    lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl Places for Writer {
@@ -308,13 +332,7 @@ impl Writer {
         name: &str,
         before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
     ) -> Result<Writer> {
-        let take = Take {
-            own: &|_| false,
-            force: false,
-            on_wait: &|_, _, _| {},
-            on_force: &|_| {},
-        };
-        Self::open_branch_with(store, name, before, &take)
+        Self::open_branch_with(store, name, before, &Take::plain())
     }
 
     /// Like [`Writer::open_branch`], with the rules of `take` for a branch that
@@ -338,7 +356,8 @@ impl Writer {
     /// call has returned; then the collector keeps the packs, see the protocol.
     /// BadInput when `from` has no live hold, Missing when `root` is in none
     /// of its packs, NameTaken when the branch is there. `take` is for the
-    /// signature of [`Writer::open_branch_with`]: a new name has no lease.
+    /// signature of [`Writer::open_branch_with`]: a new name has no lease, and
+    /// the new lease has the proof of `take`.
     #[allow(
         clippy::too_many_arguments,
         reason = "the call of open_branch_with, with the source of the first head"
@@ -351,13 +370,13 @@ impl Writer {
         kind: u8,
         note: &[u8],
         before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
-        _take: &Take,
+        take: &Take,
     ) -> Result<Writer> {
         let key = key_of(name)?;
         let first = Self::adopted(store, from, root, kind, note)?;
         let id = WriterId(store.random()?);
         Self::open_marked(store, key.clone(), id, || {
-            Self::create_branch(store, &key, id, Some(&first), before)
+            Self::create_branch(store, &key, id, Some(&first), take.alive, before)
         })
     }
 
@@ -373,7 +392,7 @@ impl Writer {
         let key = key_of(name)?;
         let id = WriterId(store.random()?);
         Self::open_marked(store, key.clone(), id, || {
-            Self::create_branch(store, &key, id, None, before)
+            Self::create_branch(store, &key, id, None, None, before)
         })
     }
 
@@ -447,6 +466,7 @@ impl Writer {
         key: &str,
         id: WriterId,
         first: Option<&Commit>,
+        alive: Option<&Alive>,
         before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
     ) -> Result<(Branch, Version)> {
         if store.get_branch(key)?.is_some() {
@@ -457,6 +477,7 @@ impl Writer {
             last: id,
             lease: Some(Lease {
                 id,
+                alive: alive.cloned(),
                 ..Lease::default()
             }),
             head: first.cloned(),
@@ -488,16 +509,25 @@ impl Writer {
                 if take.force {
                     (take.on_force)(l.id);
                 } else {
-                    // The owner is a process of this host and journal, so
-                    // only a live one can renew: watch for one renew.
-                    let most = match (take.own)(l.id) {
-                        true => store.t.renew + store.t.poll,
-                        false => store.t.expire,
+                    let item = Item {
+                        key: &key,
+                        version: v,
+                        lease: l,
+                        alive: take.alive,
                     };
-                    if !dead(store, Space::Branch, &key, v, most, &|waited| {
-                        (take.on_wait)(l.id, waited, most);
-                    })? {
-                        return Err(Error::BranchBusy);
+                    let seen = |_: usize, waited: Duration, most: Duration| (take.on_wait)(l.id, waited, most);
+                    match proven_dead(store, &[item], &seen)?.remove(0) {
+                        Proven::Dead(verdict) => (take.on_dead)(l.id, verdict),
+                        Proven::Live => return Err(Error::BranchBusy),
+                        // No proof: a writer that does not renew for `expire` is dead.
+                        Proven::Unknown => {
+                            let most = store.t.expire;
+                            if !dead(store, Space::Branch, &key, v, most, &|waited| {
+                                (take.on_wait)(l.id, waited, most);
+                            })? {
+                                return Err(Error::BranchBusy);
+                            }
+                        }
                     }
                 }
                 finish_tag(store, l)?;
@@ -505,6 +535,7 @@ impl Writer {
             before(old.last, id)?;
             let lease = Lease {
                 id,
+                alive: take.alive.cloned(),
                 ..Lease::default()
             };
             let new = Branch {
@@ -569,7 +600,13 @@ impl Writer {
                 fresh: HashSet::new(),
                 base: BTreeSet::new(),
             }),
+            lock: None,
         }
+    }
+
+    /// Keeps the journal lock until this writer is dropped.
+    pub(crate) fn keep_lock(&mut self, lock: Arc<dyn std::any::Any + Send + Sync>) {
+        self.lock = Some(lock);
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -1476,6 +1513,96 @@ fn dead(
     Ok(true)
 }
 
+/// A lease that an open or an end of a dead lease looks at.
+pub(crate) struct Item<'a> {
+    /// The key of the branch.
+    pub key: &'a str,
+    /// The version of its record, where the lease was read.
+    pub version: &'a Version,
+    pub lease: &'a Lease,
+    /// The proof of the one that looks.
+    pub alive: Option<&'a Alive>,
+}
+
+/// What the proof says about the writer of a lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Proven {
+    /// Dead: row 1, or row 2 after a watch with no change.
+    Dead(Verdict),
+    /// The record changed in the watch: a live writer renewed it.
+    Live,
+    /// No proof (row 3).
+    Unknown,
+}
+
+/// The one rule for the open and for the delete paths: judges each lease with
+/// [`judge`]. Row 1 is dead at once. All leases of row 2 share one watch of
+/// `renew + poll`: a record that changes in it has a live writer, one that
+/// does not is dead. Row 3 gives `Unknown`, with no wait. `progress` gets the
+/// index of the item, the time waited and the most time, after each look.
+pub(crate) fn proven_dead(store: &Store, items: &[Item], progress: &dyn Fn(usize, Duration, Duration)) -> Result<Vec<Proven>> {
+    let mut out: Vec<Proven> = items
+        .iter()
+        .map(|i| match judge(i.lease.alive.as_ref(), i.alive) {
+            Verdict::SameKernel => Proven::Dead(Verdict::SameKernel),
+            Verdict::Restarted => Proven::Dead(Verdict::Restarted),
+            Verdict::Unknown => Proven::Unknown,
+        })
+        .collect();
+    // A restart is only a guess until the watch has ended: a clone with the
+    // same machine id is alive and renews.
+    let mut watching: Vec<usize> = (0..items.len()).filter(|n| out[*n] == Proven::Dead(Verdict::Restarted)).collect();
+    let most = store.t.renew + store.t.poll;
+    let start = store.clock.now();
+    while !watching.is_empty() && store.clock.now() - start < most {
+        store.clock.sleep(store.t.poll);
+        let mut still = Vec::new();
+        for n in watching {
+            let i = &items[n];
+            match store.get(Space::Branch, i.key)? {
+                Some((_, v)) if v == *i.version => {
+                    progress(n, store.clock.now() - start, most);
+                    still.push(n);
+                }
+                _ => out[n] = Proven::Live,
+            }
+        }
+        watching = still;
+    }
+    Ok(out)
+}
+
+/// Ends the leases of the writers that [`proven_dead`] judges dead: the tag
+/// that a dead writer started is finished, and then the lease is cleared with
+/// a compare-and-swap on the version that was judged. True for each lease that
+/// is ended. A lease that is live or unknown, or that changed in between, gives
+/// false and no wait for `expire`.
+pub(crate) fn end_dead(store: &Store, items: &[Item], progress: &dyn Fn(usize, Duration, Duration)) -> Result<Vec<bool>> {
+    let proven = proven_dead(store, items, progress)?;
+    let mut out = Vec::with_capacity(items.len());
+    for (item, p) in items.iter().zip(proven) {
+        if !matches!(p, Proven::Dead(_)) {
+            out.push(false);
+            continue;
+        }
+        finish_tag(store, item.lease)?;
+        let new = match store.get_branch(item.key)? {
+            Some((Some(b), v)) if v == *item.version => Branch { lease: None, ..b }.to_bytes(),
+            _ => {
+                out.push(false);
+                continue;
+            }
+        };
+        match swap_sure(&*store.values, Space::Branch, item.key, Some(item.version), &new) {
+            Ok(_) => out.push(true),
+            // It lives, or another one ended it.
+            Err(e) if e.kind == ErrorKind::CasConflict => out.push(false),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(out)
+}
+
 /// Finishes the tag that a dead writer started to publish.
 pub(crate) fn finish_tag(store: &Store, lease: &Lease) -> Result<()> {
     let Some((key, commit)) = &lease.committing else {
@@ -1544,6 +1671,36 @@ mod tests {
         let old = s.get(Space::Gc, GC_KEY).unwrap().map(|(_, v)| v);
         let values = &*s.values;
         swap_sure(values, Space::Gc, GC_KEY, old.as_ref(), &gc.to_bytes()).unwrap();
+    }
+
+    /// A writer that died while it published a tag: the end of its lease first
+    /// makes the tag, so the commit is not lost (as the collector does).
+    #[test]
+    fn a_tag_that_a_dead_writer_started_is_finished_before_its_lease_ends() {
+        use crate::liveness::HostIds;
+        let m = Arc::new(storage::mem_shared::MemShared::new());
+        let s = Store::new(m.clone(), m, std::env::temp_dir());
+        let alive = Alive::of(&HostIds::new(None, Some([1; 16])), Some((1, 2)), Some([3; 16]), "b").unwrap();
+        let take = Take { alive: Some(&alive), ..Take::plain() };
+        let w = Writer::open_branch_with(&s, "b", &mut |_, _| Ok(()), &take).unwrap();
+        let root = w.put(b"x").unwrap();
+        let commit = w.commit(root, 0, b"").unwrap();
+        // The state of a writer that died in the middle of `publish`.
+        let (b, version) = s.get_branch("b").unwrap().unwrap();
+        let mut b = b.unwrap();
+        b.lease.as_mut().unwrap().committing = Some(("tag-key".to_string(), commit.clone()));
+        swap_sure(&*s.values, Space::Branch, "b", Some(&version), &b.to_bytes()).unwrap();
+        drop(w);
+        assert!(s.tag("tag-key").is_err(), "the tag is not there yet");
+        let (b, version) = s.get_branch("b").unwrap().unwrap();
+        let lease = b.unwrap().lease.unwrap();
+        let item = Item { key: "b", version: &version, lease: &lease, alive: Some(&alive) };
+        assert_eq!(end_dead(&s, &[item], &|_, _, _| {}).unwrap(), vec![true]);
+        assert_eq!(s.tag("tag-key").unwrap().root, commit.root);
+        assert!(s.get_branch("b").unwrap().unwrap().0.unwrap().lease.is_none());
+        // The same lease cannot be ended twice: the version moved.
+        let item = Item { key: "b", version: &version, lease: &lease, alive: Some(&alive) };
+        assert_eq!(end_dead(&s, &[item], &|_, _, _| {}).unwrap(), vec![false]);
     }
 
     /// Finding 3. A renewal that read an older state of the collector, and

@@ -212,12 +212,7 @@ fn tree_put_commit_read_collect_on_both_hashes() {
 }
 
 fn no_wait() -> Take<'static> {
-    Take {
-        own: &|_| false,
-        force: false,
-        on_wait: &|_, _, _| {},
-        on_force: &|_| {},
-    }
+    Take::plain()
 }
 
 fn source(s: &Store, name: &str, seed: u64) -> Commit {

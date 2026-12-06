@@ -71,6 +71,32 @@ went with it. The Miri gate for this crate runs the lock shim tests
   `cargo test` of the CI jobs `linux` and `macos`. Miri does not support
   `getgid`.
 
+## storage-engine
+
+### liveness.rs: `sysctlbyname` and `gethostuuid` on macOS
+
+- **File and item**: the file `liveness.rs` in `src` of the crate
+  `storage-engine`, the module `macos`: `boot` and `machine`. Each has one
+  `unsafe` block. They are for macOS only.
+- **What it does**: `boot` reads the text of `kern.bootsessionuuid`. This id
+  is new at each boot. `machine` reads the platform UUID (universally unique
+  id) of the machine. Both give input to the liveness proof of a lease
+  (issue #313). The code changes each value into digests. It does not store
+  or print the raw value.
+- **Safety argument**: For `sysctlbyname`: the name is a C string literal
+  that ends with NUL. The output buffer is a local array of 64 bytes. `len`
+  is a valid place that holds the size of the buffer. Thus the call writes
+  at most 64 bytes. The code reads only the first `len` bytes that the call
+  set. It passes no new value (a null pointer and size 0). For
+  `gethostuuid`: the buffer is a local array of 16 bytes. This is the size
+  that the call writes. The `timespec` is a local value that stays valid
+  during the call. If the call fails, it gives no id.
+- **How it is tested**: `liveness::tests::the_system_has_a_boot_id` and
+  `liveness::macos::tests::macos_has_a_machine_id` run in `cargo test` of the
+  CI (continuous integration) job `macos`. The second test compares the value
+  with the value that `ioreg` prints. Miri (a checker for memory errors in
+  Rust code) does not run this crate.
+
 ## slicefs-cli
 
 ### alloc_tune.rs: `mallopt` in `tune_at_start`
@@ -581,6 +607,7 @@ compares these lines with the code.
 - count: crates/slicefs-cli/tests/reply_after_locks.rs 2
 - count: crates/slicefs-cli/tests/signal_tests.rs 3
 - count: crates/slicefs-cli/tests/stress_harness.rs 2
+- count: crates/storage-engine/src/liveness.rs 2
 - count: vendor/fuser/examples/passthrough_fork.rs 3
 - count: vendor/fuser/examples/simple.rs 3
 - count: vendor/fuser/src/channel.rs 3

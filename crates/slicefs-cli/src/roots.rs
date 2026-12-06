@@ -308,7 +308,7 @@ fn run_keep(store: &Path, sel: &str, name: Option<&str>, json: bool) -> Result<(
     let now = Now::read();
     let refs = changing(store, now)?;
     let temp = refs.resolve(sel, |k| k == RefKind::Temp)?;
-    if refs.is_leased(&temp) {
+    if !refs.end_dead(&[&temp])?[0] {
         return Err(format!("{} is held by a writer (a mount): unmount it first", printable(&temp.engine_name)).into());
     }
     let info = refs.clone_ref(&temp, RefKind::Branch, name, now.fresh()?)?;
@@ -334,7 +334,7 @@ fn run_delete(store: &Path, sel: &str, force: bool, json: bool) -> Result<(), Bo
     let refs = changing(store, now)?;
     let info = refs.resolve(sel, |_| true)?;
     // A branch that a writer holds is refused first, also with `--force`.
-    if refs.is_leased(&info) {
+    if !refs.end_dead(&[&info])?[0] {
         return Err(format!("{} is held by a writer (a mount): unmount it first", printable(&info.engine_name)).into());
     }
     if info.kind == RefKind::Branch && !force {
