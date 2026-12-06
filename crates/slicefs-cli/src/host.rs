@@ -5,24 +5,35 @@
 //! writes the name into a file name or an object key, so the name has at most
 //! 240 bytes, and a character other than `a-z 0-9 . _ -` counts as 3 of them.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// The branch and the journal directory that the command line chose
-/// (`--branch`, `--local-dir`), set once by `main`.
-static SELECTED: OnceLock<(Option<String>, Option<PathBuf>)> = OnceLock::new();
+/// What the command line chose (`--branch`, `--local-dir`, `--machine-id-file`).
+struct Selected {
+    branch: Option<String>,
+    local: Option<PathBuf>,
+    machine_id_file: Option<PathBuf>,
+}
 
-/// Sets the branch and the journal directory of every command of this process.
-/// A second call changes nothing. A test that does not call it gets the
-/// default branch and the default directory.
-pub fn select(branch: Option<String>, local: Option<PathBuf>) {
-    let _ = SELECTED.set((branch, local));
+/// Set once by `main`.
+static SELECTED: OnceLock<Selected> = OnceLock::new();
+
+/// The variable that names the machine id file when `--machine-id-file` is not
+/// there.
+pub const MACHINE_ID_FILE_VAR: &str = "SLICEFS_MACHINE_ID_FILE";
+
+/// Sets the branch, the journal directory and the machine id file of every
+/// command of this process. A second call changes nothing. A test that does not
+/// call it gets the default branch and the default directory.
+pub fn select(branch: Option<String>, local: Option<PathBuf>, machine_id_file: Option<PathBuf>) {
+    let _ = SELECTED.set(Selected { branch, local, machine_id_file });
 }
 
 /// The branch that a command works on: `--branch`, else [`default_branch`].
 pub fn selected_branch() -> io::Result<String> {
-    match SELECTED.get().and_then(|(b, _)| b.as_deref()) {
+    match SELECTED.get().and_then(|s| s.branch.as_deref()) {
         Some(b) => Ok(b.to_owned()),
         None => default_branch(),
     }
@@ -31,7 +42,19 @@ pub fn selected_branch() -> io::Result<String> {
 /// The journal directory that `--local-dir` named (`None`: `local` in the
 /// store directory).
 pub fn selected_local() -> Option<&'static Path> {
-    SELECTED.get().and_then(|(_, l)| l.as_deref())
+    SELECTED.get().and_then(|s| s.local.as_deref())
+}
+
+/// The file that names the machine id: `--machine-id-file`, else the value of
+/// `SLICEFS_MACHINE_ID_FILE`. The only read of that variable.
+pub fn machine_id_file() -> Option<PathBuf> {
+    machine_id_file_of(SELECTED.get().and_then(|s| s.machine_id_file.as_deref()), std::env::var_os(MACHINE_ID_FILE_VAR))
+}
+
+/// [`machine_id_file`] from the two values: the option wins over the variable,
+/// and an empty variable is no value.
+pub fn machine_id_file_of(option: Option<&Path>, var: Option<OsString>) -> Option<PathBuf> {
+    option.map(Path::to_path_buf).or_else(|| var.filter(|v| !v.is_empty()).map(PathBuf::from))
 }
 
 /// The most bytes of a branch name that [`default_branch`] gives.
@@ -95,6 +118,15 @@ mod tests {
                 assert!(storage::encode(&name).len() <= storage::MAX_KEY, "{name}");
             }
         }
+    }
+
+    #[test]
+    fn the_option_wins_over_the_environment_variable() {
+        let var = || Some(OsString::from("/var/file"));
+        assert_eq!(machine_id_file_of(Some(Path::new("/opt/file")), var()), Some(PathBuf::from("/opt/file")));
+        assert_eq!(machine_id_file_of(None, var()), Some(PathBuf::from("/var/file")));
+        assert_eq!(machine_id_file_of(None, Some(OsString::new())), None);
+        assert_eq!(machine_id_file_of(None, None), None);
     }
 
     #[test]

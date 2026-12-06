@@ -16,6 +16,8 @@
 //! defaults.
 
 use std::fmt::Write as _;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -66,11 +68,15 @@ pub struct LeaseSetup {
     /// The ids that stand for the system ids (a test; `None`: the system's).
     #[doc(hidden)]
     pub host_ids: Option<HostIds>,
+    /// The file that stands for `--machine-id-file` (a test; `None`: the option
+    /// or the variable). Its place and its form are checked as the option's.
+    #[doc(hidden)]
+    pub machine_id_file: Option<PathBuf>,
 }
 
 impl Default for LeaseSetup {
     fn default() -> Self {
-        LeaseSetup { times: None, print_every: PRINT_EVERY, sink: stderr_sink(), host_ids: None }
+        LeaseSetup { times: None, print_every: PRINT_EVERY, sink: stderr_sink(), host_ids: None, machine_id_file: None }
     }
 }
 
@@ -123,6 +129,52 @@ impl LeaseSetup {
             }
         });
         OpenOptions { force_takeover: force, on_wait: Some(on_wait), on_force: Some(on_force), on_dead: Some(on_dead), store_id: None }
+    }
+}
+
+/// The ids of this host for the proof of a lease: the system ids, and the
+/// machine id from the configured file when the system has none (see
+/// [`host_ids_from`]).
+pub fn host_ids(store: &Path, journal_dir: &Path) -> io::Result<HostIds> {
+    host_ids_from(HostIds::system(), crate::host::machine_id_file().as_deref(), store, journal_dir)
+}
+
+/// `system` with the machine id of `file` when `system` has none. A named file
+/// is checked first, also when the system id wins: it must be outside the
+/// store and outside the journal folder (canonical paths), and it must hold 32
+/// hex digits. A bad file is an error that names its path and never its
+/// content.
+pub fn host_ids_from(system: HostIds, file: Option<&Path>, store: &Path, journal_dir: &Path) -> io::Result<HostIds> {
+    let Some(file) = file else { return Ok(system) };
+    let place = canonical(file);
+    if place.starts_with(canonical(store)) || place.starts_with(canonical(journal_dir)) {
+        return Err(io::Error::other(format!(
+            "the machine id file {} is inside the store or its journal folder; a copy of that folder would carry the id; put the file outside both",
+            file.display()
+        )));
+    }
+    let text = storage_engine::liveness::read_small(file).ok_or_else(|| io::Error::other(format!("the machine id file {} cannot be read", file.display())))?;
+    let id = HostIds::parse_machine(&text).ok_or_else(|| io::Error::other(format!("the machine id file {} does not hold 32 hex digits", file.display())))?;
+    Ok(if system.has_machine() { system } else { system.with_machine(id) })
+}
+
+/// The path with its symlinks resolved. A part of the path that is not there
+/// yet is kept as it is, after the canonical form of the nearest part that is.
+fn canonical(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut rest = Vec::new();
+    let mut at = abs.as_path();
+    loop {
+        if let Ok(c) = at.canonicalize() {
+            return rest.iter().rev().fold(c, |p, name| p.join(name));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                at = parent;
+            }
+            _ => return abs,
+        }
     }
 }
 
@@ -284,6 +336,100 @@ mod tests {
         assert!(wait_text(&info).contains("waiting up to 32 s for it to renew (waited 4 s)"));
         assert!(wait_text(&info).ends_with("use --force-takeover"));
         assert!(busy_text("b1").contains("use --branch"));
+    }
+
+    const MACHINE: &[u8] = b"0123456789abcdef0123456789abcdef\n";
+
+    fn ids(machine: bool) -> HostIds {
+        HostIds::new(machine.then_some([0x77; 16]), Some([0x88; 16]))
+    }
+
+    /// A store with a journal folder inside, and a file outside both.
+    struct Place {
+        _dir: tempfile::TempDir,
+        store: PathBuf,
+        local: PathBuf,
+        outside: PathBuf,
+    }
+
+    fn place(content: &[u8]) -> Place {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, outside) = (dir.path().join("store"), dir.path().join("etc"));
+        std::fs::create_dir_all(store.join("local")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("id"), content).unwrap();
+        Place { local: store.join("local"), store, outside: outside.join("id"), _dir: dir }
+    }
+
+    #[test]
+    fn the_system_machine_id_wins() {
+        let p = place(MACHINE);
+        let got = host_ids_from(ids(true), Some(&p.outside), &p.store, &p.local).unwrap();
+        assert!(got == ids(true));
+    }
+
+    #[test]
+    fn the_configured_id_is_used_when_the_system_has_none() {
+        let p = place(MACHINE);
+        let got = host_ids_from(ids(false), Some(&p.outside), &p.store, &p.local).unwrap();
+        assert!(got == ids(false).with_machine(HostIds::parse_machine(MACHINE).unwrap()));
+        // No file: the system ids as they are.
+        assert!(host_ids_from(ids(false), None, &p.store, &p.local).unwrap() == ids(false));
+    }
+
+    #[test]
+    fn a_machine_id_file_in_the_store_is_refused() {
+        let p = place(MACHINE);
+        let inside = p.store.join("machine-id");
+        std::fs::write(&inside, MACHINE).unwrap();
+        let e = host_ids_from(ids(false), Some(&inside), &p.store, &p.local).unwrap_err().to_string();
+        assert!(e.contains(&inside.display().to_string()) && e.contains("outside both"), "{e}");
+        assert!(!e.contains("0123456789abcdef"), "the content is in the error");
+    }
+
+    #[test]
+    fn a_machine_id_file_in_the_journal_folder_is_refused() {
+        let p = place(MACHINE);
+        // A journal folder that is not in the store, and one that is not there yet.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("journal")).unwrap();
+        for journal in [dir.path().join("journal"), dir.path().join("not-there-yet")] {
+            let inside = journal.join("id");
+            if journal.exists() {
+                std::fs::write(&inside, MACHINE).unwrap();
+            }
+            let e = host_ids_from(ids(false), Some(&inside), &p.store, &journal).unwrap_err().to_string();
+            assert!(e.contains("inside the store or its journal folder"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_symlink_to_a_file_in_the_store_is_refused() {
+        let p = place(MACHINE);
+        let inside = p.store.join("machine-id");
+        std::fs::write(&inside, MACHINE).unwrap();
+        let link = p.outside.with_file_name("link");
+        std::os::unix::fs::symlink(&inside, &link).unwrap();
+        let e = host_ids_from(ids(false), Some(&link), &p.store, &p.local).unwrap_err().to_string();
+        assert!(e.contains("inside the store or its journal folder"), "{e}");
+    }
+
+    #[test]
+    fn a_malformed_machine_id_file_is_refused() {
+        let secret = "uninitialized-but-secret";
+        for content in ["", "uninitialized\n", "00000000000000000000000000000000\n", "0123456789abcdef0123456789abcde\n", "zz23456789abcdef0123456789abcdef\n", secret] {
+            let p = place(content.as_bytes());
+            // Also when the system id wins: a bad setting is never hidden.
+            for system in [ids(false), ids(true)] {
+                let e = host_ids_from(system, Some(&p.outside), &p.store, &p.local).unwrap_err().to_string();
+                assert!(e.contains(&p.outside.display().to_string()) && e.contains("does not hold 32 hex digits"), "{e}");
+                assert!(!e.contains(secret) && !e.contains("0123456789abcdef"), "the content is in the error");
+            }
+        }
+        // A file that is not there.
+        let p = place(MACHINE);
+        let e = host_ids_from(ids(false), Some(&p.outside.with_file_name("missing")), &p.store, &p.local).unwrap_err().to_string();
+        assert!(e.contains("cannot be read"), "{e}");
     }
 
     #[test]

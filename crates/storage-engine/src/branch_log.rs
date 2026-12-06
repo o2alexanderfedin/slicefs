@@ -250,7 +250,7 @@ impl BranchLog {
         let mut open: Option<Found> = Some(first);
         let mut aside = None;
         let mut id = 0;
-        let writer = Writer::open_branch_with(
+        let mut writer = Writer::open_branch_with(
             store,
             branch,
             &mut |last, new| {
@@ -286,6 +286,8 @@ impl BranchLog {
             },
             &take,
         )?;
+        // The writer keeps the lock too: a live lease must keep its flock.
+        writer.keep_lock(lock.clone());
         let f = open.ok_or_else(|| bad("the branch was opened with no journal"))?;
         let covered = match writer.head().and_then(|h| h.cover) {
             Some((of, lsn)) if of == id => Lsn(lsn),

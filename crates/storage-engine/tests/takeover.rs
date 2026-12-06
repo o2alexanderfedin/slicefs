@@ -66,7 +66,7 @@ mod virtual_time {
     use storage::mem_shared::MemShared;
     use storage_engine::conformance::{MemHome, VirtualClock};
     use storage_engine::{
-        BranchLog, Clock, Error, OpenOptions, Reader, Store, Verdict, WaitInfo, Writer, object_id,
+        BranchLog, Clock, Error, HostIds, OpenOptions, Reader, Store, Verdict, WaitInfo, Writer, object_id,
     };
 
     use super::STORE;
@@ -163,7 +163,7 @@ mod virtual_time {
     }
 
     #[test]
-    fn another_home_waits_for_expire() {
+    fn another_machine_waits_for_expire() {
         let (s, clock) = world();
         let commit = crashed(&s, &MemHome::new(1));
         let (opts, _) = watching();
@@ -204,6 +204,105 @@ mod virtual_time {
         let a = log.append(b"b").unwrap();
         let root = w.put(b"more").unwrap();
         log.commit(&w, root, 0, b"", Some(a)).unwrap();
+    }
+
+    #[test]
+    fn a_restart_waits_one_renew_then_takes_over() {
+        let (s, clock) = world();
+        let home = MemHome::new(1);
+        let commit = crashed(&s, &home);
+        let (opts, told, seen) = dead_ones();
+        // The same machine after a restart: another boot id.
+        let (w, _log) = open(&s, &home.with_boot(99), &opts).unwrap();
+        let waited = clock.now();
+        assert!(waited >= s.t.renew + s.t.poll, "{waited:?}");
+        assert!(waited <= s.t.renew + 2 * s.t.poll, "{waited:?}");
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|i| i.most == s.t.renew + s.t.poll));
+        assert_eq!(*told.lock().unwrap(), vec![Verdict::Restarted]);
+        assert_eq!(w.head().unwrap().root, commit.root);
+    }
+
+    #[test]
+    fn a_live_clone_with_the_same_machine_id_is_not_evicted() {
+        let (s, clock) = world();
+        let home = MemHome::new(1);
+        let (w, log) = open(&s, &home, &OpenOptions::default()).unwrap();
+        let w = Arc::new(w);
+        let a = log.append(b"a").unwrap();
+        let root = w.put(b"data").unwrap();
+        log.commit(&w, root, 0, b"", Some(a)).unwrap();
+        // A clone: the same machine id, another boot, and its own journals.
+        let clone = MemHome::new(1).with_boot(2);
+        w.renew().unwrap();
+        let last = Arc::new(AtomicU64::new(0));
+        let renew = s.t.renew;
+        let live = {
+            let (w, last) = (w.clone(), last.clone());
+            move |now: Duration| {
+                if now.as_nanos() as u64 - last.load(Ordering::SeqCst) >= renew.as_nanos() as u64 {
+                    w.renew().unwrap();
+                    last.store(now.as_nanos() as u64, Ordering::SeqCst);
+                }
+            }
+        };
+        let (opts, told, _) = dead_ones();
+        let e = clock.beside(live, || open(&s, &clone, &opts));
+        assert!(matches!(e, Err(Error::BranchBusy)), "{:?}", e.map(|_| ()));
+        assert!(clock.now() <= s.t.renew + 2 * s.t.poll, "{:?}", clock.now());
+        assert!(told.lock().unwrap().is_empty(), "no takeover");
+        // The live writer goes on.
+        let a = log.append(b"b").unwrap();
+        let root = w.put(b"more").unwrap();
+        log.commit(&w, root, 0, b"", Some(a)).unwrap();
+    }
+
+    /// An open that waits for `expire`, as it does for a lease with no proof.
+    fn waits_for_expire(s: &Store, clock: &VirtualClock, home: &MemHome, opts: &OpenOptions) {
+        let (opts2, told, _) = dead_ones();
+        let opts2 = OpenOptions { store_id: opts.store_id, ..opts2 };
+        let _ = open(s, home, &opts2).unwrap();
+        assert!(told.lock().unwrap().is_empty(), "no proof, so no verdict");
+        assert!(clock.now() >= s.t.expire, "{:?}", clock.now());
+    }
+
+    #[test]
+    fn a_machine_id_on_one_side_only_waits_for_expire() {
+        // The old writer had a machine id, the opener has none.
+        let (s, clock) = world();
+        let home = MemHome::new(1);
+        crashed(&s, &home);
+        waits_for_expire(&s, &clock, &home.with_boot(2).without_machine(), &OpenOptions::default());
+        // The old writer had none, the opener has one.
+        let (s, clock) = world();
+        let home = MemHome::new(1).without_machine();
+        crashed(&s, &home);
+        let other = home.with_boot(2).with_ids(HostIds::new(Some([1; 16]), Some([2; 16])));
+        waits_for_expire(&s, &clock, &other, &OpenOptions::default());
+    }
+
+    #[test]
+    fn no_store_id_waits_for_expire() {
+        let (s, clock) = world();
+        let home = MemHome::new(1);
+        crashed(&s, &home);
+        // An open with no store id has no proof: the lease is waited for.
+        let (opts, told, _) = dead_ones();
+        let opts = OpenOptions { store_id: None, ..opts };
+        let _ = BranchLog::open_with(&s, "b", &home, &opts).unwrap();
+        assert!(told.lock().unwrap().is_empty());
+        assert!(clock.now() >= s.t.expire, "{:?}", clock.now());
+    }
+
+    #[test]
+    fn a_lease_with_no_proof_waits_for_expire() {
+        let (s, clock) = world();
+        let home = MemHome::new(1);
+        // The old writer opened with no store id: its lease has no proof.
+        let (w, log) = BranchLog::open_with(&s, "b", &home, &OpenOptions::default()).unwrap();
+        drop((w, log));
+        waits_for_expire(&s, &clock, &home, &OpenOptions::default());
     }
 
     #[test]
@@ -277,4 +376,134 @@ mod virtual_time {
         assert!(seen.windows(2).all(|p| p[0].waited < p[1].waited));
         assert_eq!(seen.last().unwrap().waited, s.t.expire);
     }
+}
+
+/// Copies a directory and all that is in it.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let target = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &target);
+        } else {
+            std::fs::copy(e.path(), target).unwrap();
+        }
+    }
+}
+
+fn quick() -> Tuning {
+    Tuning {
+        renew: Duration::from_millis(200),
+        poll: Duration::from_millis(50),
+        expire: Duration::from_secs(1),
+        ..Tuning::default()
+    }
+}
+
+fn ids(boot: u8) -> HostIds {
+    HostIds::new(Some([1; 16]), Some([boot; 16]))
+}
+
+/// What the open of a copy of the journal folder does with a live and a dead
+/// writer of the original: it never counts as the same kernel and file.
+#[test]
+fn a_copied_journal_folder_waits_for_expire() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = dir_store(dir.path(), quick());
+    let (local, copy) = (dir.path().join("local"), dir.path().join("copy"));
+    let (opts, told) = {
+        let (o, t) = no_wait();
+        (OpenOptions { on_wait: None, ..o }, t)
+    };
+    let (w, log) = BranchLog::open_with(&s, "b", &DirHome::with_ids(&local, ids(7)), &opts).unwrap();
+    let a = log.append(b"a").unwrap();
+    let root = w.put(b"one").unwrap();
+    log.commit(&w, root, 0, b"", Some(a)).unwrap();
+    copy_dir(&local, &copy);
+    // The writer lives and renews: the open from the copy is busy, not a takeover.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let w = Arc::new(w);
+    let renewer = {
+        let (w, stop) = (w.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                w.renew().unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        })
+    };
+    let waits = Arc::new(Mutex::new(0usize));
+    let counting = {
+        let waits = waits.clone();
+        OpenOptions { on_wait: Some(Arc::new(move |_| *waits.lock().unwrap() += 1)), ..opts.clone() }
+    };
+    let e = BranchLog::open_with(&s, "b", &DirHome::with_ids(&copy, ids(7)), &counting);
+    assert!(matches!(e, Err(storage_engine::Error::BranchBusy)), "{:?}", e.map(|_| ()));
+    assert!(*waits.lock().unwrap() > 0, "the open of a copy must watch the record");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    renewer.join().unwrap();
+    // The writer dies: the copy waits the whole `expire`, and it is no row 1.
+    drop((w, log));
+    let start = Instant::now();
+    *waits.lock().unwrap() = 0;
+    let (_w, _log) = BranchLog::open_with(&s, "b", &DirHome::with_ids(&copy, ids(7)), &counting).unwrap();
+    assert!(start.elapsed() >= s.t.expire, "{:?}", start.elapsed());
+    assert!(*waits.lock().unwrap() > 0);
+    assert!(told.lock().unwrap().is_empty(), "no verdict for a copy");
+}
+
+#[test]
+fn a_restart_is_taken_over_on_a_dir_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Tuning {
+        renew: Duration::from_secs(1),
+        poll: Duration::from_millis(100),
+        expire: Duration::from_secs(60),
+        ..Tuning::default()
+    };
+    let s = dir_store(dir.path(), t);
+    let local = dir.path().join("local");
+    let (opts, dead) = no_wait();
+    let (w, log) = BranchLog::open_with(&s, "b", &DirHome::with_ids(&local, ids(7)), &opts).unwrap();
+    let a = log.append(b"a").unwrap();
+    let root = w.put(b"one").unwrap();
+    let commit = log.commit(&w, root, 0, b"", Some(a)).unwrap();
+    drop((w, log));
+    // The machine restarted: the same machine id, another boot id. The watch of
+    // one renew and one poll is the wait that is allowed.
+    let waits = Arc::new(Mutex::new(0usize));
+    let counting = {
+        let waits = waits.clone();
+        OpenOptions { on_wait: Some(Arc::new(move |i| {
+            assert_eq!(i.most, Duration::from_millis(1100));
+            *waits.lock().unwrap() += 1;
+        })), ..opts }
+    };
+    let start = Instant::now();
+    let (w, _log) = BranchLog::open_with(&s, "b", &DirHome::with_ids(&local, ids(8)), &counting).unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(1100), "{:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    assert!(*waits.lock().unwrap() > 0);
+    assert_eq!(*dead.lock().unwrap(), vec![Verdict::Restarted]);
+    assert_eq!(w.head().unwrap().root, commit.root);
+}
+
+/// The flock lives as long as the writer, not only as long as the journal
+/// object: a writer with a live lease must keep it, else a second open on the
+/// same kernel would take the branch as a dead writer's.
+#[test]
+fn the_journal_lock_lives_as_long_as_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = dir_store(dir.path(), quick());
+    let local = dir.path().join("local");
+    let (opts, _) = no_wait();
+    let home = || DirHome::with_ids(&local, ids(7));
+    let (w, log) = BranchLog::open_with(&s, "b", &home(), &opts).unwrap();
+    drop(log);
+    let e = BranchLog::open_with(&s, "b", &home(), &opts);
+    assert!(matches!(e, Err(storage_engine::Error::BranchBusy)), "{:?}", e.map(|_| ()));
+    drop(w);
+    // The writer is gone: row 1, at once.
+    let (_w, _log) = BranchLog::open_with(&s, "b", &home(), &opts).unwrap();
 }

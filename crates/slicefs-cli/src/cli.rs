@@ -51,9 +51,21 @@ pub struct Cli {
     pub branch: Option<String>,
 
     /// The directory of this machine that holds the write log (the journal of
-    /// the branch). Default: `local` in the store directory.
+    /// the branch). Default: `local` in the store directory. It must be a
+    /// directory on a local file system of this machine: the journal lock is a
+    /// flock, and a flock over NFS or SMB is not reliable.
     #[arg(long, global = true, value_name = "DIR")]
     pub local_dir: Option<std::path::PathBuf>,
+
+    /// A file with the id of this machine: 32 hex digits, as `/etc/machine-id`.
+    /// It is used only when this machine has no system machine id
+    /// (`/etc/machine-id`, or the platform UUID on macOS). With an id, a mount
+    /// that the machine restarted takes its branch back after one renew time.
+    /// The file must be outside the store and outside the journal folder, and
+    /// each machine needs its own value. The variable `SLICEFS_MACHINE_ID_FILE`
+    /// gives the same when this option is not there.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub machine_id_file: Option<std::path::PathBuf>,
 
     #[command(subcommand)]
     pub command: Cmd,

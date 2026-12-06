@@ -20,7 +20,7 @@ fn main() {
     let cli = Cli::parse();
     let json = cli.json;
     let (branch, local_dir) = (cli.branch.clone(), cli.local_dir.clone());
-    host::select(branch.clone(), local_dir.clone());
+    host::select(branch.clone(), local_dir.clone(), cli.machine_id_file.clone());
 
     let dirty = cli.command.dirty_config();
     match cli.command {

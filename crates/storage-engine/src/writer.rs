@@ -166,6 +166,10 @@ pub struct Writer {
     slot: Condvar,
     held: Mutex<Held>,
     state: Mutex<State>,
+    /// The journal lock of a branch writer (see [`crate::BranchLog`]). Row 1 of
+    /// the liveness proof holds only while a live lease keeps its flock, so the
+    /// writer keeps it as long as it lives.
+    lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl Places for Writer {
@@ -596,7 +600,13 @@ impl Writer {
                 fresh: HashSet::new(),
                 base: BTreeSet::new(),
             }),
+            lock: None,
         }
+    }
+
+    /// Keeps the journal lock until this writer is dropped.
+    pub(crate) fn keep_lock(&mut self, lock: Arc<dyn std::any::Any + Send + Sync>) {
+        self.lock = Some(lock);
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
