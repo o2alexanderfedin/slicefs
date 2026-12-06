@@ -609,16 +609,6 @@ pub fn run_root(cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
 pub(crate) mod tests {
     use super::*;
 
-    /// A seeded store with one file, in `dir`.
-    pub(crate) fn seeded_store(dir: &Path) -> std::path::PathBuf {
-        let src = dir.join("src");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("a.txt"), b"hello").unwrap();
-        let store = dir.join("store");
-        crate::seed::run_seed(&store, &src, None).unwrap();
-        store
-    }
-
     #[test]
     fn utc_text() {
         assert_eq!(utc(0), "1970-01-01T00:00:00Z");

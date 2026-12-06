@@ -7416,9 +7416,8 @@ mod tests {
         fs.meta().flush_wal().unwrap();
         let mut ops: Vec<Vec<u8>> = Vec::new();
         metadata::wal::replay(&fs.meta().branch_log().expect("a write log"), &mut |r| {
-            if let metadata::wal::Record::Op(bytes) = r {
-                ops.push(bytes.to_vec());
-            }
+            let metadata::wal::Record::Op(bytes) = r;
+            ops.push(bytes.to_vec());
             Ok(())
         })
         .unwrap();
