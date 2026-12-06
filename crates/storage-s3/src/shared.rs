@@ -2,7 +2,10 @@
 
 use crate::answer::{failed, Failed, Why};
 use crate::{again, body, Found, S3Store, LIMITS, MARK, MARK_KEY};
+use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
+use bytes::Bytes;
+use std::sync::Arc;
 use storage::{
     check_key, check_pack, check_value, ErrorKind, Listed, PackName, Result, SharedPacks, Space,
     StoreError, Values, Version,
@@ -74,20 +77,24 @@ impl S3Store {
     }
 }
 
-impl SharedPacks for S3Store {
-    fn max_pack(&self) -> u64 {
-        LIMITS.max_write
-    }
+/// The bytes of a pack that the caller keeps in an `Arc`.
+struct Shared(Arc<Vec<u8>>);
 
-    /// Sends the request one time. When the answer does not say what happened,
-    /// it looks for its own mark.
-    fn write(&self, name: PackName, data: &[u8]) -> Result<()> {
+impl AsRef<[u8]> for Shared {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl S3Store {
+    /// Sends the pack with one request. The request is sent one time. When the
+    /// answer does not say what happened, it looks for its own mark.
+    fn put_pack(&self, name: PackName, body: ByteStream) -> Result<()> {
         let op = "write";
-        check_pack(LIMITS.max_write, name, data)?;
         let (key, mark) = (self.shared_pack(name), self.mark_text());
         let put = self.client.put_object().bucket(&self.bucket).key(&key);
         let put = put.if_none_match("*").metadata(MARK_KEY, &mark);
-        let Err(e) = self.rt.block_on(put.body(body(data)).send()) else {
+        let Err(e) = self.rt.block_on(put.body(body).send()) else {
             return Ok(());
         };
         let e = failed(e);
@@ -104,6 +111,26 @@ impl SharedPacks for S3Store {
             Ok(Found::Free) => Err(StoreError::with(ErrorKind::Ambiguous, op, e.text)),
             Err(l) => Err(StoreError::with(ErrorKind::Ambiguous, op, l)),
         }
+    }
+}
+
+impl SharedPacks for S3Store {
+    fn max_pack(&self) -> u64 {
+        LIMITS.max_write
+    }
+
+    /// Sends the request one time. When the answer does not say what happened,
+    /// it looks for its own mark.
+    fn write(&self, name: PackName, data: &[u8]) -> Result<()> {
+        check_pack(LIMITS.max_write, name, data)?;
+        self.put_pack(name, body(data))
+    }
+
+    /// The body is the buffer of the caller: no copy, so two uploads at the same
+    /// time hold no more memory than the packs themselves.
+    fn write_shared(&self, name: PackName, data: Arc<Vec<u8>>) -> Result<()> {
+        check_pack(LIMITS.max_write, name, &data)?;
+        self.put_pack(name, ByteStream::from(Bytes::from_owner(Shared(data))))
     }
 
     fn read(&self, name: PackName, off: u64, buf: &mut [u8]) -> Result<usize> {

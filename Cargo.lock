@@ -2395,6 +2395,7 @@ dependencies = [
  "aws-config",
  "aws-sdk-s3",
  "aws-smithy-http-client",
+ "bytes",
  "rcgen",
  "rustls",
  "rustls-native-certs",
