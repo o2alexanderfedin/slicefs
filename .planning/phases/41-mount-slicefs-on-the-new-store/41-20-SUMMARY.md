@@ -63,7 +63,7 @@ Last plan of the triple 41-19, 41-34 and 41-20. It makes the mounts of tags, pin
 |---|---|
 | Host `cargo test -p slicefs-cli` (head `a690326` plus clippy edits) | 1366 passed, 0 failed, 13 ignored |
 | Host `cargo test --workspace --exclude slicefs-cli` | 775 passed, 1 failed (`front_parity`, fixed in `70254a7`), 17 ignored |
-| Host `cargo test --workspace` (final head) | see the PR body |
+| Host `cargo test --workspace` (head `11adb3c`) | 2144 passed, 0 failed, 30 ignored, exit 0 |
 | Docker `run.sh all` (workspace tests, mt-linux, dedup-probe, roots-smoke) | exit 0: 2258 passed, 0 failed, 30 ignored; `roots-smoke` all ok including `set-refused` |
 | Docker `run.sh verify` | `RESULT verify-phases: PASS` |
 | Docker `run.sh pjdfstest` | `Result: PASS` (237 files, 8792 tests) |
