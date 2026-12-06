@@ -268,18 +268,19 @@ echo "== follow (plan 41-24): a read-only mount follows the next commit; an open
 fbad(){ echo "bad follow: $1"; F=1; }
 fwait(){ # fwait <seconds> <command...>: true when the command succeeds within the time
   local n=$(( $1 * 2 )) i; shift; for i in $(seq $n); do "$@" && return 0; sleep 0.5; done; return 1; }
-$B seed $R/sfo $R/src >/dev/null 2>&1
+# The branch w is made by the seed, so the live commit of the mount finds it.
+$B seed $R/sfo $R/src --branch w --local-dir $R/lfw >/dev/null 2>&1
 head -c 200000 /dev/urandom > $R/fo1.bin; head -c 180000 /dev/urandom > $R/fo2.bin
 if mnt $R/sfo $R/mfw --branch w --local-dir $R/lfw --commit-interval 0; then
   WP=$MP
   cp $R/fo1.bin $R/mfw/big; echo one > $R/mfw/a; sync
-  if timeout -s KILL 60 $B root commit $R/sfo w -m first >$R/fo.commit 2>&1; then
+  if timeout -s KILL 60 $B root commit $R/sfo -m first >$R/fo.commit 2>&1; then
     if mnt $R/sfo $R/mfr --read-only --branch w --follow-interval 2 --local-dir $R/lfr; then
       FP=$MP
       if fwait 10 bash -c "[ \"\$(cat $R/mfr/a 2>/dev/null)\" = one ]"; then
         exec 3<$R/mfr/big   # opened on the first commit, nothing read yet
         cp $R/fo2.bin $R/mfw/big; echo two > $R/mfw/a; echo new > $R/mfw/b; sync
-        if timeout -s KILL 60 $B root commit $R/sfo w -m second >$R/fo.commit 2>&1; then
+        if timeout -s KILL 60 $B root commit $R/sfo -m second >$R/fo.commit 2>&1; then
           if fwait 10 bash -c "[ \"\$(cat $R/mfr/b 2>/dev/null)\" = new ] && [ \"\$(cat $R/mfr/a)\" = two ]"; then
             cmp -s $R/fo2.bin $R/mfr/big || fbad "a new open does not read the second commit"
             # A block that no read of the descriptor touched before: the first commit.
