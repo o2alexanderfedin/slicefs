@@ -28,6 +28,17 @@ pub fn branch() -> String {
     slicefs_cli::host::default_branch().unwrap()
 }
 
+/// The id of the store that these helpers give the engine: the proof of a
+/// lease is salted with it, so a test that crashes a writer and opens again on
+/// the same journal folder takes the branch at once (no wait for `expire`).
+pub const TEST_STORE_ID: [u8; 16] = *b"slicefs-test-sto";
+
+/// `BranchLog::open` with [`TEST_STORE_ID`].
+pub fn open_log(es: &storage_engine::Store, branch: &str, local: &Path) -> (storage_engine::Writer, storage_engine::BranchLog) {
+    let take = storage_engine::OpenOptions { store_id: Some(TEST_STORE_ID), ..storage_engine::OpenOptions::default() };
+    storage_engine::BranchLog::open_with(es, branch, &storage_engine::DirHome::new(local), &take).unwrap()
+}
+
 /// A front and a journal on the branch of this host, as `StoreIo::open_on_branch`
 /// gives them for the metadata tests (the store directory holds the journal in
 /// `local/`).
@@ -39,7 +50,7 @@ pub fn open_on_host(store: &Path) -> (StoreIo, Arc<storage_engine::BranchLog>) {
 /// the store. A crashed test store is opened again with the same call.
 pub fn branch_front(store: &Path, opts: chunk_store::Options) -> (Arc<chunk_store::ChunkStore>, Arc<storage_engine::BranchLog>) {
     let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
-    let (writer, log) = storage_engine::BranchLog::open(&es, &branch(), &store.join("local")).unwrap();
+    let (writer, log) = open_log(&es, &branch(), &store.join("local"));
     (Arc::new(chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap()), Arc::new(log))
 }
 
@@ -311,7 +322,7 @@ pub fn small_pack_io_branch(store: &Path) -> (StoreIo, Arc<storage_engine::Branc
     let mut es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
     es.t.pack_bytes = 512 << 10;
     es.t.max_object = 128 << 10;
-    let (writer, log) = storage_engine::BranchLog::open(&es, &branch(), &store.join("local")).unwrap();
+    let (writer, log) = open_log(&es, &branch(), &store.join("local"));
     (StoreIo::new(store, Arc::new(chunk_store::ChunkStore::on_branch(es, writer, opts).unwrap())), Arc::new(log))
 }
 
