@@ -261,6 +261,42 @@ else
   fi
 fi
 
+echo "== follow (plan 41-24): a read-only mount follows the next commit; an open descriptor keeps its commit"
+# One container, one store, two mounts: the branch w is written at the first
+# mount point, and read at the second one with --read-only --follow-interval 2.
+# The follower takes no ctl lock, so both run here. Every wait is bounded.
+fbad(){ echo "bad follow: $1"; F=1; }
+fwait(){ # fwait <seconds> <command...>: true when the command succeeds within the time
+  local n=$(( $1 * 2 )) i; shift; for i in $(seq $n); do "$@" && return 0; sleep 0.5; done; return 1; }
+$B seed $R/sfo $R/src >/dev/null 2>&1
+head -c 200000 /dev/urandom > $R/fo1.bin; head -c 180000 /dev/urandom > $R/fo2.bin
+if mnt $R/sfo $R/mfw --branch w --local-dir $R/lfw --commit-interval 0; then
+  WP=$MP
+  cp $R/fo1.bin $R/mfw/big; echo one > $R/mfw/a; sync
+  if timeout -s KILL 60 $B root commit $R/sfo w -m first >$R/fo.commit 2>&1; then
+    if mnt $R/sfo $R/mfr --read-only --branch w --follow-interval 2 --local-dir $R/lfr; then
+      FP=$MP
+      if fwait 10 bash -c "[ \"\$(cat $R/mfr/a 2>/dev/null)\" = one ]"; then
+        exec 3<$R/mfr/big   # opened on the first commit, nothing read yet
+        cp $R/fo2.bin $R/mfw/big; echo two > $R/mfw/a; echo new > $R/mfw/b; sync
+        if timeout -s KILL 60 $B root commit $R/sfo w -m second >$R/fo.commit 2>&1; then
+          if fwait 10 bash -c "[ \"\$(cat $R/mfr/b 2>/dev/null)\" = new ] && [ \"\$(cat $R/mfr/a)\" = two ]"; then
+            cmp -s $R/fo2.bin $R/mfr/big || fbad "a new open does not read the second commit"
+            # A block that no read of the descriptor touched before: the first commit.
+            if cmp -s <(dd bs=4096 skip=25 count=1 status=none <&3) <(dd if=$R/fo1.bin bs=4096 skip=25 count=1 status=none); then
+              echo "ok follow"
+            else fbad "the open descriptor reads other bytes than the commit it was opened on"; fi
+          else fbad "the new commit did not show in 10 s"; fi
+        else fbad "the second commit failed: $(head -c 200 $R/fo.commit)"; fi
+        exec 3<&-
+      else fbad "the first commit did not show in 10 s"; fi
+      umnt $R/mfr
+    fi
+  else fbad "the first commit failed: $(head -c 200 $R/fo.commit)"; fi
+  MP=$WP; umnt $R/mfw
+fi
+rm -rf $R/sfo $R/fo1.bin $R/fo2.bin
+
 echo "== FUSET-05: SIGTERM, SIGINT (Ctrl+C) and SIGHUP end the mount cleanly (final commit, no writer left)"
 # A background job ignores SIGINT; env --default-signal gives the mount the
 # default action, as a terminal does for Ctrl+C.
