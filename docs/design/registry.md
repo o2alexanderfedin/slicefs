@@ -1,5 +1,16 @@
 # Commits, refs and the ref registry
 
+> **Superseded (phase 41, plan 41-19).** The registry, its checkpoint in the
+> head record, the `RefPut`/`RefDel` journal records and the default branch
+> are gone. A SliceFS branch is an engine branch, a tag is an engine tag, a
+> pin is the engine tag `pin/<uuid>`, a temporary branch is the engine branch
+> `tmp/<uuid>`; the prefixes `pin/`, `tmp/` and `sys/` are reserved. The
+> properties of a ref are written once into the note of its engine commit
+> (`crates/metadata/src/names.rs`, `Props`), and the root of each engine commit
+> is the commit object. `root set`, `root unset` and a change of the default
+> are refused. The text below describes the old model and is kept until plan
+> 41-20 rewrites it.
+
 Status: store format 9, with the flag `incompat refs` in the header (see
 "Flag list" in [store-format.md](store-format.md#flag-list)). The byte layouts
 are in [store-format.md](store-format.md#commits-and-refs-store-format-9). The

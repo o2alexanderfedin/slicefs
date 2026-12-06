@@ -76,7 +76,7 @@ use std::sync::{Arc, Mutex};
 use chunk_store::{ChunkStore, ObjectId};
 use metadata::commit::read_commit;
 use metadata::gc::{scrub_objects, ScrubFind};
-use metadata::registry::RefEntry;
+use metadata::names::RefInfo;
 use metadata::store::DictMetadataStore;
 use metadata::store_io::{to_id, NodeRead, StoreIo};
 use serde::Serialize;
@@ -244,11 +244,11 @@ enum RootLabel {
 
 impl RootLabel {
     /// The label of the ref `entry`; `short` is the length of the shortest
-    /// unique prefix of its ID (`Registry::short_prefix_lens`).
-    fn of_ref(entry: &RefEntry, short: usize) -> Self {
+    /// unique prefix of its ID (`metadata::names::short_prefix_lens`).
+    fn of_ref(entry: &RefInfo, short: usize) -> Self {
         let hex = entry.id.hex();
         let mut text = format!("ref {}", &hex[..short.min(hex.len())]);
-        if let Some(name) = entry.props.get("name") {
+        if let Some(name) = &entry.props.name {
             text.push_str(&format!(" ({name})"));
         }
         RootLabel::Ref { id: entry.id.to_string(), text }
@@ -427,8 +427,8 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
 
     crate::header::check(store_path, crate::header::Want::Read)?;
 
-    // The head and the registry of the branch. A registry that did not load
-    // whole means scrub cannot run.
+    // The head of the branch. A head that did not load whole means scrub
+    // cannot run.
     let state = crate::branch_read::read(store_path).map_err(|e| format!("failed to load the branch: {e}"))?;
     let root_opt = state.head.as_ref().map(|h| h.root);
 
@@ -442,8 +442,20 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
     // cannot be read goes to the verify pass (as the head commit does, so it
     // is reported as a bad object); one that is there but is not a commit is
     // an error line.
+    let refs = crate::content::ref_map(store_path)?;
+    let infos = refs.list_all().map_err(|e| format!("failed to list the refs: {e}"))?;
     let mut unreadable = Vec::new();
-    let mut gc_roots = state.gc_roots_lenient(&mut io, |entry, e| unreadable.push((entry.id, entry.target, e)));
+    let mut gc_roots = metadata::gc::GcRoots::default();
+    if let Some(head) = &state.head {
+        gc_roots.push_commit(head.commit, head.root);
+    }
+    for entry in &infos {
+        let target = entry.commit_key();
+        match read_commit(&mut io, &target) {
+            Ok(commit) => gc_roots.push_commit(target, commit.tree),
+            Err(e) => unreadable.push((entry.id, target, e)),
+        }
+    }
     for (id, target, e) in unreadable {
         match e {
             metadata::commit::CommitError::Missing { .. } | metadata::commit::CommitError::Unreadable { .. } => {
@@ -467,8 +479,8 @@ fn scrub_with(store_path: &Path, json: bool, caps: Caps) -> Result<ScrubReport, 
         trees.insert(root);
         roots.push((RootLabel::Live, root));
     }
-    for (entry, short) in state.registry.iter().zip(state.registry.short_prefix_lens()) {
-        if let Ok(commit) = read_commit(&mut io, &entry.target)
+    for (entry, short) in infos.iter().zip(metadata::names::short_prefix_lens(&infos)) {
+        if let Ok(commit) = read_commit(&mut io, &entry.commit_key())
             && trees.insert(commit.tree)
         {
             roots.push((RootLabel::of_ref(entry, short), commit.tree));
@@ -1089,10 +1101,9 @@ mod tests {
         let cs = Arc::clone(io.lock().unwrap().store());
         let mut meta = match cs.branch_head() {
             Some(commit) => {
-                let record = metadata::head::read_head(&cs, &commit).unwrap();
-                let h = record.head().unwrap();
+                let h = metadata::commit::read_head(&cs, &commit).unwrap();
                 let meta = DictMetadataStore::load_from_root(io, &h.root).unwrap();
-                let init = metadata::store::RefsInit { owner: h.owner, node_id: [0; 16], head: Some((h.commit, h.root)), registry: record.registry().unwrap() };
+                let init = metadata::store::RefsInit { node_id: [0; 16], head: Some((h.commit, h.root)), note: commit.note.clone() };
                 meta.attach_refs(init);
                 meta
             }
@@ -1429,25 +1440,24 @@ mod tests {
         assert!(metas[0].detail.contains("loop"), "{}", metas[0].detail);
     }
 
-    /// A tag on the head commit, with the name `name`, put through `meta`.
-    /// Returns its ID.
-    fn tag_head(meta: &DictMetadataStore, seed: u8, name: Option<&str>) -> metadata::registry::RefId {
-        use metadata::registry::{RefId, RefKind};
-        let id = RefId::new_v7(1_700_000_000_000, [seed; 10]);
-        let props = name.map(|n| BTreeMap::from([("name".to_owned(), n.to_owned())])).unwrap_or_default();
-        let target = meta.head_commit().unwrap();
-        meta.put_ref(RefEntry { id, kind: RefKind::Tag, target, created_at: 1_700_000_000, parent: None, props }).unwrap();
-        id
+    /// A tag on the head commit of the branch of this host, with the name
+    /// `name`, made through the refs of `store` (the branch is committed
+    /// already). Returns its ID.
+    fn tag_head(store: &Path, seed: u8, name: Option<&str>) -> metadata::names::RefId {
+        let refs = crate::content::ref_map_for_write(store).unwrap();
+        let host = refs.resolve(&crate::host::default_branch().unwrap(), |_| true).unwrap();
+        let fresh = metadata::names::Fresh { ms: 1_700_000_000_000, rand: [seed; 10] };
+        refs.clone_ref(&host, metadata::names::RefKind::Tag, name, fresh).unwrap().id
     }
 
     /// The store of the per-ref tests: the tree of a tag (no name) holds
     /// `/b`, the head tree holds `/a`; both files have the same bytes, so
     /// they share every chunk. Returns the tag and the content key.
-    fn head_and_tag_on_one_chunk(store: &Path) -> (metadata::registry::RefId, ObjectKey) {
+    fn head_and_tag_on_one_chunk(store: &Path) -> (metadata::names::RefId, ObjectKey) {
         let bytes = data(60, 20_000);
         let key = commit_file(store, 1, "b", &bytes);
         let tag = commit_with(store, 2, |meta, cs| {
-            let tag = tag_head(meta, 9, None);
+            let tag = tag_head(store, 9, None);
             meta.unlink(1, "b").unwrap();
             add_file(meta, cs, 1, "a", &bytes);
             tag
@@ -1475,8 +1485,8 @@ mod tests {
         assert_eq!(report.roots_verified, 2, "{report:?}");
 
         let full = scrub_with(store, true, CAPS).unwrap();
-        let state = crate::branch_read::read(store).unwrap();
-        let (_, short) = state.registry.iter().zip(state.registry.short_prefix_lens()).find(|(e, _)| e.id == tag).unwrap();
+        let infos = crate::content::ref_map(store).unwrap().list_all().unwrap();
+        let (_, short) = infos.iter().zip(metadata::names::short_prefix_lens(&infos)).find(|(e, _)| e.id == tag).unwrap();
         let in_tag = FileUse { root: "ref", ref_id: Some(tag.to_string()), label: format!("ref {}", &tag.hex()[..short]), ..live("/b") };
         assert_eq!(entry_of(&full, &id).files, vec![live("/a"), in_tag], "{full:?}");
         assert!(!full.damaged_truncated, "{full:?}");
@@ -1492,8 +1502,7 @@ mod tests {
         let dir = new_store();
         let store = dir.path();
         let (tag, _) = head_and_tag_on_one_chunk(store);
-        let state = crate::branch_read::read(store).unwrap();
-        let commit = state.registry.iter().find(|e| e.id == tag).unwrap().target;
+        let commit = crate::content::ref_map(store).unwrap().resolve(&tag.to_string(), |_| true).unwrap().commit_key();
         damage(store, &to_id(&commit));
 
         let report = scrub_with(store, true, CAPS).unwrap();
@@ -1506,18 +1515,13 @@ mod tests {
 
     #[test]
     fn a_ref_label_has_the_name_only_when_the_ref_has_one() {
-        use metadata::registry::{RefId, RefKind};
-        let mut entry = RefEntry {
-            id: RefId([0xab; 16]),
-            kind: RefKind::Pin,
-            target: ObjectKey::example(1),
-            created_at: 0,
-            parent: None,
-            props: BTreeMap::new(),
-        };
+        use metadata::names::{Props, RefId, RefKind};
+        let id = RefId([0xab; 16]);
+        let head = storage_engine::Commit { mark: 0, number: 1, root: chunk_store::ObjectId(ObjectKey::example(1).0), kind: 2, note: Vec::new(), cover: None, packs: Vec::new() };
+        let mut entry = RefInfo { kind: RefKind::Pin, engine_name: format!("pin/{id}"), id, props: Props::new(id, RefKind::Pin, 0), head, damaged: None };
         let label = RootLabel::of_ref(&entry, 6);
         assert_eq!((label.root(), label.text()), ("ref", "ref ababab"));
-        entry.props.insert("name".to_owned(), "keep".to_owned());
+        entry.props.name = Some("keep".to_owned());
         let label = RootLabel::of_ref(&entry, 8);
         assert_eq!(label.text(), "ref abababab (keep)");
         assert_eq!(label, RootLabel::Ref { id: entry.id.to_string(), text: "ref abababab (keep)".to_owned() });

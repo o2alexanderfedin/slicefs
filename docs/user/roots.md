@@ -1,3 +1,5 @@
+> **Changed in phase 41.** Refs are engine names now. `root set`, `root unset` and a change of the default branch are refused (`not supported on this store: properties are written once, when the ref is made`). There is no default branch: a command without a ref takes the branch of this host (`--branch` names another). `root list`, `root create`, `root clone`, `root delete`, `pin add` and `pin rm` run beside a mount; only `root commit` goes through it. The sections on `mount --root`, temporary branches and `root keep` describe the engine model. The sections below them that still talk about the registry, the write log switch, the default branch or `root set` describe the old model and are not rewritten yet.
+
 # Branches, tags and pins
 
 A SliceFS store keeps a registry of refs. A ref names one commit. GC keeps the
@@ -27,204 +29,62 @@ refs that have reached their end time (see the section on expiry).
 
 `slicefs mount <mountpoint> --store <store> --root <ref>` mounts one ref of
 the store. `<ref>` is a full ID, a name or an ID prefix (see the section on the
-`<ref>` argument). A branch mounts writable. A tag or a pin mounts read-only
-(see the section on a tag or a pin mount). A mount has no `--read-only` flag.
-To mount a commit writable with no change to a branch, use `--commit <hash>
---temp` in place of `--root` (see the section on temporary branches).
+`<ref>` argument). A mount has no `--read-only` flag.
 
-A temp ref is refused with the command that keeps it as a branch (see the
-section `Keep a temporary branch`). After that command, `--root` mounts it:
+| Kind of the ref | The mount |
+|---|---|
+| branch | writable, the same as `--branch <name>` |
+| tag or pin | read-only, through a reader that holds the commit |
+| temporary branch | refused: keep it first with `slicefs root keep` |
 
-```
-ref <id> is a temporary branch and is not mounted with --root; keep it as a branch first: slicefs root set <store> <id> kind branch
-```
+`--root` of a branch with another `--branch` is refused
+(`--root names the branch <a> and --branch names <b>; give one of them`). A name
+or an ID that no ref has is refused with `cannot mount <selector>: no ref
+matches "<selector>"`. A refused mount writes nothing. A store that this
+release can only read (an unknown `ro_compat` flag) refuses `--root` and `--commit
+--temp`: `a mount of a ref (--root) or of a temporary branch (--commit --temp)
+needs a store that this release can write`.
 
-A name or an ID that no ref has is refused in the same way, with the text
-`cannot mount <selector>: no ref matches "<selector>"`. A name that two refs
-share is refused with the text `cannot mount <selector>: "<selector>" is
-ambiguous; it matches:`, and one line for each candidate (see the section on the
-`<ref>` argument). Use the ID of the ref to mount it. A refused mount writes
-nothing. One case is the exception: a write log that a crash left is replayed
-first (see the section on the write log of a mount), also when the mount is
-refused after that. The replay also records `--hash` in the store header, so
-that the replayed data uses the hash of the mount. So a refused mount with
-`--hash` and a write log can change the hash of the store. On a damaged store,
-a refusal can also come after the record of `--hash`. An example is a commit of
-the ref that the mount cannot read, with the text `the commit <hash> of ref
-<id> cannot be read: <error>`.
+Without `--root`, the mount writes the branch of this host (`--branch` names
+another). There is no default branch.
 
-Without `--root`, the mount opens the default branch. A store that has no refs
-mounts its head, as before. A store that has refs and no default branch is
-refused (see the section on a store with no default branch).
-
-At the start, the mount prints one line:
+At the start, a mount of a tag, a pin or a temporary branch prints one line:
 
 ```
-Ref: <id> (<name>), branch, writable.
 Ref: <id> (<name>), tag, read-only.
+Ref: <id> (-), temp, writable.
 ```
 
-The first line is for a branch, the second for a tag. A pin has `pin` in its
-place. A temp mount prints `Ref: <id> (-), temp, writable.` `<name>` is `-` when the ref has no name. A store that has no refs prints
-no such line.
-
-A store has one mount at a time, also for two different refs. A second mount of
-the same store is refused with this message:
+`<name>` is `-` when the ref has no name. A pin has `pin` in the place of
+`tag`. A store has one mount at a time, also for two different refs. A second
+mount of the same store is refused with this message:
 
 ```
 <store> is in use: it is mounted, or a command (gc, seed or rehash) runs now. Unmount it or let that command end first.
 ```
-
-A store that this release can only read (an unknown `ro_compat` feature flag)
-is mounted read-only. `--root` mounts the commit of any branch, tag or pin of
-such a store, read-only, and its line is `Ref: <id> (<name>), branch,
-read-only.` (or `tag`, or `pin`). Without `--root`, the mount opens the default
-branch. A temp ref is refused as above. This release cannot replay a write log,
-so a store of this kind that has a write log with records, or a `mount.lock`,
-is refused whichever ref `--root` names. `--hash` is refused for it too.
 
 ### A tag or a pin mount
 
 A tag or a pin names a commit that must not change, so its mount is read-only:
 
 - The mount shows the tree of the commit that the ref names, not the tree of
-  the head.
+  a branch.
 - The mount has the `RO` option, and each request that changes the store gets
-  `EROFS` from the daemon.
-- The mount makes no write log and no switch record, and it never commits. It
-  does not start the flusher, the online GC or the commit timer, and it runs
-  no expiry pass. Its one thread is the request thread of the root and pin
-  commands, which serves `root list` and `pin list` (see the section on a
-  mounted store). It opens the chunk store read-only and prints `Chunk store: read-only.`
-  No segment file changes, and the head stays with the ref that owned it. So a
-  tag or a pin mount makes no temporary branch for a head that no ref names
-  (see the section on a head that no ref names).
-- The mount holds the store lock (exclusive) and `mount.lock`, as a writable
-  mount does, until it ends. A store has one mount at a time.
-- The mount takes the lock of the ref (shared) only when the file
-  `roots/<id>.lock` exists. It does not make the file.
-- If a crash left a write log, the mount first replays it onto the ref that
-  owns it and commits it, as every mount does (see the section on the write log
-  of a mount). So the start of a tag or pin mount can move the target of that
-  ref. The mount then opens the tag. It is never refused for a write log.
-- `--hash` is recorded as for a writable mount.
+  `EROFS` from the daemon. There is no writer, no write log and no commit, and
+  no flusher or commit timer starts.
+- The mount holds a reader of the commit. The reader keeps a hold on the
+  commit: the collector keeps its objects while the mount runs, also when the
+  tag or the pin is deleted or expires. A thread renews the hold at the same
+  interval as the lease of a branch. If the hold is lost, the mount prints
+  `the hold on <name> is lost` and a read of data that the collector freed
+  fails with an error.
+- The mount takes no lease of a branch. The branch of this host stays free for
+  another machine, and a write log that a crash left on it stays as it is: the
+  next mount of that branch replays it.
+- The mount holds the store lock (exclusive) and `mount.lock` until it ends.
 
 To change the state that a tag names, make a branch at it with `slicefs root
 clone <store> <tag> --name <name>`, and mount the branch.
-
-### The write log of a mount
-
-The write log of a mount belongs to the ref that the mount opened. Before the
-first request, a mount of a ref that does not own the head writes one record
-that makes this ref the owner of the head. After a crash, the next mount of
-this ref replays the log onto the tree of this ref.
-
-A write log that a crash left belongs to the ref of the mount that crashed.
-Each mount first replays that log, whichever ref it was asked to open. The mount
-takes these steps, in this order:
-
-1. It replays the log onto the tree of the ref that owns it.
-2. It commits the replayed state to that ref. The target of that ref moves, and
-   the log is closed.
-3. It opens the ref that was asked for. If that ref is not the owner of the log,
-   it is not changed.
-
-So a crash on branch `dev` and then `slicefs mount --root main` keeps every
-write on `dev`, and `main` shows none of them. The next mount of `dev` has the
-writes. The mount prints one line on stdout for the replay:
-
-```
-Replayed <n> request(s) from the write log of ref <id> (<m> skipped).
-```
-
-`<n>` is the number of requests that the replay applied. `<m>` is the number of
-requests that it skipped: a write to a file that was already removed. A log of a
-head that no ref names (the head of a branch that `root delete --force` removed)
-is replayed in the same way. The line then says `of the detached head` in place
-of `of ref <id>`. The next section tells what the mount does with that state.
-
-If a request does not apply, or the commit fails, the mount stops with one of
-these messages and keeps the log for the next mount:
-
-```
-write log replay failed: <error>
-commit after replay failed: <error>
-```
-
-If the sync of the write log fails after the commit, the mount stops with this
-message:
-
-```
-sync after replay failed: <error>
-```
-
-The replayed state can then already be committed, and the log can already be
-cut.
-
-A mount that starts after a crash always does this first. A mount with a bad
-`--root` still replays the log before it reports the error.
-
-### A failed final commit
-
-At a clean unmount, the mount makes a final commit to the ref that it opened.
-When this commit fails (for example, when the disk is full), the mount does
-all the other steps of the unmount: it keeps the ref, prints the lines of the
-unmount (also `SliceFS unmounted.`), and releases its locks. Then it prints
-this message on stderr and exits with status 1:
-
-```
-slicefs mount error: the final commit at the unmount failed; the head does not hold the last writes of the mount; the next mount replays a write log that the mount left
-```
-
-With `--json`, the message is one JSON object: `{"error":"<text>"}`. This is
-true for each mount, not only for a temp mount. With `--wal-strategy
-no-wal`, and with `flush-on-fsync` or `periodic` when the log buffer was not
-written out, the writes after the last commit that worked are lost.
-
-### A head that no ref names
-
-The head of the store can belong to no ref. This happens after `root delete`
-of the branch that the head belongs to: the head commit is the target of no
-ref. A GC frees a commit that no ref names and that is not the head. A mount
-that opens another ref leaves the head, so the next GC would free the old state.
-
-So the mount keeps it. Before it opens the ref, the mount makes a temporary
-branch at the head commit. The branch ends in 24 hours (a clock that is behind
-gives no end time, see below). The mount prints one note on stderr:
-
-```
-note: the head commit <hash> was named by no ref; it is kept as temporary branch <id> until <end time>; keep it with: slicefs root set <store> <id> kind branch
-```
-
-`<hash>` is the head commit, `<id>` is the ID of the new branch, and `<end
-time>` is the end of the 24 hours in UTC. To keep the state after that time, run
-the command of the note (see the section on `root set`). Without it, the expiry pass
-removes the branch after the end time, and the next GC frees the state. Until
-then, `slicefs root list <store> --kind temp` shows the branch and `gc` keeps
-the state. After the command of the note, `slicefs mount --root <id>` mounts it.
-
-When the clock of the mount is behind the newest time that the store has seen
-(see [When the clock is behind](#when-the-clock-is-behind)), the branch gets no
-end time. An end time from that clock can already be over when the clock is
-correct again, and the first expiry pass after that would then remove the
-branch at once. The note then has this form:
-
-```
-note: the head commit <hash> was named by no ref; it is kept as temporary branch <id> with no end time, because the clock is behind; the next writable mount with a clock that is not behind gives it an end time 24 h after its start; keep it with: slicefs root set <store> <id> kind branch
-```
-
-The branch stays until a writable mount with a clock that is not behind gives
-it an end time of 24 h after its start (see [The end time of a temp ref that a
-mount left](#the-end-time-of-a-temp-ref-that-a-mount-left)).
-
-A store that has no refs gets no such branch. A mount of a store that has refs
-and a head that a ref names gets none either.
-
-A mount that is refused makes no such branch. One case is the exception: a
-temp mount keeps the head first and then checks its commit (see the section on
-temporary branches). When that check refuses the mount, the branch of the head
-stays and ends after its 24 hours (or has no end time when the clock is behind,
-see above).
 
 ## Temporary branches
 
@@ -233,197 +93,76 @@ slicefs mount <mountpoint> --store <store> --commit <hash> --temp
 ```
 
 This command mounts the commit `<hash>` writable. It does not move a branch: it
-makes a new ref of kind `temp` at the commit and mounts that ref.
+makes the engine branch `tmp/<uuid>` (a ref of kind `temp`) with the commit as
+its first commit, and mounts that branch.
 
-- `<hash>` is a full commit hash: 66 hex digits, in lower or upper case. A
-  prefix or a ref name is not accepted. `slicefs root log <store> <ref> --json`
-  shows full hashes.
-- The mount checks the commit as `slicefs pin add <store> <hash>` does (see
-  [How the target is checked](#how-the-target-is-checked)). The object must be
-  a commit. If the head and the refs do not name it, the mount reads all objects
-  of the commit first, so a large state takes more time. No GC runs during the
-  check: the mount holds the store lock, and its online GC starts after the
-  temp ref is made.
-- The new ref has the kind `temp`, the target `<hash>` and the parent `<hash>`.
-  It has no name. It has no end time (`expires`) while it is mounted: the mount
-  holds the lock of the ref, so the expiry pass and `root delete` do not remove
-  it. It is not the default branch.
-- Before the first request, the mount writes one record that makes the temp
-  ref the owner of the head (see the section on the write log of a mount). So
-  the writes and the commits of the mount move only the temp ref. The commit
+- `<hash>` is a full commit hash: 66 hex digits. A prefix or a ref name is not
+  accepted. `slicefs root log <store> <ref> --json` shows full hashes.
+- The mount finds the first branch, tag or pin (in the order of the IDs) whose
+  history has the commit, and makes the new branch from it by a fork: no object
+  is copied. That ref is the parent of the new branch. A commit that is not
+  the head of that ref is checked whole first, so a large state takes more time.
+- The new branch has no name and the end time `expires`: 24 hours after the
+  start. A live mount holds the lease of the branch, so the expiry pass never
+  removes a mounted branch.
+- The writes and the commits of the mount move only the new branch. The commit
   `<hash>` and all branches do not change.
-- If the head belongs to no ref, the mount first keeps the head as another
-  temporary branch with an end time, or with no end time when the clock is
-  behind (see the section on a head that no ref names).
 
 `--commit` needs `--temp`, and `--temp` needs `--commit`. `--commit` cannot go
 with `--root`. The command line refuses these mixes before the mount starts.
-
-The mount refuses these cases, and a refused temp mount makes no temp ref:
+A refused temp mount makes no branch:
 
 | Case | Message |
 |---|---|
 | The hash is not 66 hex digits | `<text> is not a commit hash: a commit hash is 66 hex digits; slicefs root log --json shows full hashes` |
-| The object is not a commit, or is not in the store | `registry change refused: ref <id>: target <66 hex digits> is not a commit: <reason>` |
-| The commit is not whole | `registry change refused: ref <id>: target <66 hex digits> is not whole in the store: <reason>` |
-| The store has no refs | `the store at <store> has no refs, so a temporary branch has no default branch to return to; make a branch first with: slicefs root create <store> --name <name>, then: slicefs root set <store> <name> default` |
-| The store has refs and no default branch | The message in the section on a store with no default branch |
-| The store has an unknown `ro_compat` feature flag (this release can only read it) | `a temporary branch needs a store that this release can write` |
-
-`<id>` is the ID that the temp ref would have. The mount did not store it.
-
-A store with no refs has no default branch, so a temp mount of it has no branch
-to return to. Make a branch first, then make it the default branch:
-
-```
-slicefs root create <store> --name <name>
-slicefs root set <store> <name> default
-```
-
-The refusals of the hash text and of a store that this release can only read
-come before the mount takes a lock. The refusals of a store with no refs or
-with no default branch come after the store lock and before any write. The
-check of the commit comes after the replay of a write log that a crash left (see
-the section on the write log of a mount). When the check refuses, the mount can
-leave one new segment file with no record in it. The next commit removes that
-file.
+| No ref has the commit in its history (also an object that is not a commit) | `cannot mount the commit <hash>: no branch, tag or pin has it in its history (...)` |
+| The commit is not whole | `cannot mount the commit <hash>: ... is not whole in the store: <reason>` |
 
 ### At the unmount
 
-A clean unmount removes the temp ref. A clean unmount is `slicefs unmount
-<mountpoint>`, a SIGTERM, SIGINT or SIGHUP signal to the mount process, or (on
-macOS) the unmount of the volume. The mount first makes its last commit to the
-temp ref. Then it writes one root record. This record makes the default branch
-the owner of the head, and it leaves the temp ref out of the refs. The default
-branch and all other refs do not change. The mount also removes the lock file
-`roots/<id>.lock` of the temp ref.
-
-Then the mount process prints one line on stdout. `<id>` is the ID of the temp
-ref and `<hash>` is its final commit (66 hex digits):
+A clean unmount deletes the temporary branch. A clean unmount is `slicefs
+unmount <mountpoint>`, a SIGTERM, SIGINT or SIGHUP signal to the mount process,
+or (on macOS) the unmount of the volume. The mount makes its last commit, gives
+the lease back and deletes the branch. It then prints one line on stdout:
 
 ```
 temp branch <id> removed; final commit <hash>
 ```
 
-With the global flag `--json` (`slicefs --json mount ...`), the mount prints one
-JSON line in place of this line. The other lines of the mount stay text.
+With `--json` the line is `{"final_commit": ..., "removed": true, "temp_branch": ...}`.
+The commit stays in the store only until the collector runs. No ref names it
+after the unmount, so `slicefs pin add` cannot keep it (it needs a ref that has
+the commit). To keep the writes of a temp mount, make a tag while it runs:
+`slicefs root commit <store> <id of the temporary branch> --snapshot --name <name>`.
+
+When the mount does not end cleanly (a crash, or a failed final commit), the
+branch stays, and the mount prints a note on stderr that tells the end time and
+the command that keeps the branch. No mount opens a temporary branch again, so
+the write log of a crash on it is not replayed: `root keep` keeps the last
+commit of the branch only. The expiry pass deletes the branch after its end
+time (see the section on expiry). A mount that was killed leaves its lease
+record. Until plan 41-35 gives the engine a proof that the writer is dead, the
+expiry pass, `root keep` and `root delete` say that the branch is mounted and
+refuse it. Today `root keep` works after a clean stop with a failed final
+commit, and after a stop where the lease was given back.
+
+### Keep a temporary branch: `slicefs root keep <store> <ref> [--name N]`
 
 ```
-{"final_commit":"<hash>","removed":true,"temp_branch":"<id>"}
+slicefs root keep <store> <ref> --name <name>
 ```
 
-The mount prints the line also when the mount ends with an error. The line then
-comes before the error message.
+The command makes the branch `<name>` (or a branch with a new ID when you give
+no name) at the last commit of the temporary branch `<ref>`, with no end time,
+and then deletes the temporary branch. It prints the ID of the new branch (with
+`--json`, `{"id": ..., "target": ...}`). The new branch has the temporary
+branch as its parent. Writes that a crash left only in the write log of the
+temporary branch are not in the new branch.
 
-After the unmount, the temp ref does not name the final commit. If no other
-ref names it, the next GC frees it (the offline `slicefs gc`, or the online GC
-of the next mount). To keep the final commit, pin it before that GC:
-
-```
-slicefs pin add <store> <hash>
-```
-
-The line goes to the stdout of the mount process. `slicefs unmount` does not
-print it. If the mount process runs in the background, send its stdout to a
-file, or the final commit is lost.
-
-A temp ref that `slicefs root set <store> <id> kind branch` made a branch while
-it was mounted (see [Keep a temporary branch](#keep-a-temporary-branch)) is not
-removed. The mount writes no root record for it: the ref stays the owner of the
-head, at its final commit, and keeps its lock file `roots/<id>.lock`. The mount
-process prints this line on stdout in place of the line above:
-
-```
-temp branch <id> was made a branch while mounted; it stays; final commit <hash>
-```
-
-With `--json`, it prints this JSON line:
-
-```
-{"final_commit":"<hash>","promoted":true,"removed":false,"temp_branch":"<id>"}
-```
-
-The ref also stays as a branch when the mount does not end cleanly. Then
-`<hash>` is the last commit of the ref, and the next mount replays the write
-log of the mount onto the ref and commits it. The next writable mount gives
-the ref no end time, because it is a branch.
-
-When the final commit of the mount fails, the ref also stays as a branch, and
-the mount prints the same line, with no note. Then `<hash>` is the last commit
-of the ref that worked. The writes after that commit can be lost, as for a
-kept temp ref (see the next paragraphs). The process exits with status 1.
-
-When the file system of the mount did not end cleanly, the mount keeps the temp
-ref. This occurs when the FUSE session ends with no final commit (for example,
-when the mount itself fails), when the final commit fails (for example, when
-the disk is full), or when a step of the removal fails. The mount then prints
-this note on stderr in place of the line on stdout:
-
-```
-note: temporary branch <id> was kept: <cause>; the next mount replays a write log that it left; the next writable mount gives the branch an end time 24 h after its start; keep the branch with: slicefs root set <store> <id> kind branch
-```
-
-`<cause>` tells why. For example, it is `the mount did not end cleanly` when
-the file system did not shut down, and `the final commit failed` when the file
-system shut down but its last commit failed. In the second case, the head does
-not hold the last writes of the mount. With `--wal-strategy no-wal`, and with
-`flush-on-fsync` or `periodic` when the log buffer was not written out, these
-writes are lost. The process then exits with status 1 (see [A failed final
-commit](#a-failed-final-commit)). A crash (`kill -9`, a power loss, a second
-signal, or an abort of the mount process) keeps the temp ref too, with no note.
-
-A kept temp ref stays the owner of the head. The next mount replays its write
-log onto it and commits it, then opens the ref that was asked for (see the
-section on the write log of a mount). The next writable mount gives the kept
-temp ref an end time of 24 h after its start, and the expiry pass removes the
-ref after that time (see the next section). A mount whose clock is behind gives
-no end time; the next writable mount with a clock that is not behind gives it. To keep it, run `slicefs root set
-<store> <id> kind branch`, also before the next mount. To remove it before its
-end time, run `slicefs root delete <store> <id>` after the next mount.
-
-### The end time of a temp ref that a mount left
-
-A temp ref that a mount left has no end time. This occurs when a temp mount did
-not end cleanly (see the previous section). It also occurs after a crash that
-came after the mount made the temp ref and before the mount opened it. Such a
-temp ref is not mounted, and no expiry pass removes it.
-
-So a writable mount gives an end time to each such temp ref at its start. This
-step comes after the replay of a write log (see the section on the write log of
-a mount) and after the expiry pass, with the same time as the pass. So the
-writes of the mount that crashed are on the temp ref before its end time
-starts. The end time is 24 h after the start of the mount. The mount prints one
-note on stderr for each such ref:
-
-```
-note: temporary branch <id> was left by a mount that did not end; it ends <end time>; keep it with: slicefs root set <store> <id> kind branch
-```
-
-`<end time>` is in UTC. After that time, the expiry pass removes the ref (see
-the section on expiry), and the next GC frees the data that only the ref holds.
-The pass does not remove a ref whose lock a process holds. To keep the ref, run
-the command of the note. You can also run it before the next mount: the next
-mount then replays the write log onto the branch, and the branch gets no end
-time.
-
-The mount start does not change these refs:
-
-- The temp ref that the mount opens. It has no end time while it is mounted.
-- A temp ref whose lock (`roots/<id>.lock`) a process holds.
-- A temp ref that has an end time, or a bad `expires` value.
-- A branch, a tag or a pin.
-
-A writable mount whose clock is behind the newest time that the store has seen
-gives no end times: the expiry pass prints its note (see [When the clock is
-behind](#when-the-clock-is-behind)), and the mount does not do this step. An end
-time from that clock can already be over when the clock is correct again. The
-refs keep no end time, and the first writable mount with a clock that is not
-behind gives each of them an end time of 24 h after its start. So a clock that
-is behind does not make the 24 h shorter.
-
-A read-only mount (a tag, a pin, or a store with an unknown `ro_compat` feature
-flag) gives no end times. Offline `gc`, `root` and `pin` commands give no end
-times either. There is no option to change the 24 h.
+The command refuses a ref that is not a temporary branch, and a temporary
+branch that a mount holds (`... is held by a writer (a mount): unmount it
+first`). A refused command makes nothing. `slicefs root set <ref> kind branch`
+is refused like every `root set`.
 
 ## `slicefs root list <store>`
 

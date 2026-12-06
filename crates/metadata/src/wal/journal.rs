@@ -200,7 +200,7 @@ impl JournalLog {
         // replay of the records before it.
         self.sync()?;
         assert_none_at_least(Rank::Store);
-        cs.commit_branch(&self.log, head, crate::kinds::K_HEAD, note, cut.last)
+        cs.commit_branch(&self.log, head, crate::kinds::K_COMMIT, note, cut.last)
             .map(drop)
             .map_err(|e| WalError::Io(io::Error::other(e.to_string())))
     }

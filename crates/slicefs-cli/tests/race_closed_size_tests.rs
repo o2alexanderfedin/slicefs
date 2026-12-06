@@ -79,9 +79,8 @@ fn logged_ops(fs: &SliceFsFilesystem, _store: &Path) -> Vec<oplog::Op> {
     fs.meta().flush_wal().unwrap();
     let mut ops = Vec::new();
     metadata::wal::replay(&fs.meta().branch_log().expect("a write log"), &mut |r| {
-        if let metadata::wal::Record::Op(bytes) = r {
-            ops.push(oplog::Record::decode(bytes).unwrap().op);
-        }
+        let metadata::wal::Record::Op(bytes) = r;
+        ops.push(oplog::Record::decode(bytes).unwrap().op);
         Ok(())
     })
     .unwrap();

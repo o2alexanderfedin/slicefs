@@ -71,7 +71,9 @@ guest_write() {
   local h; h=$(tree_hash)
   echo "$h" >/shared/hash
   unmount_wait
-  "$B" root clone "$STORE" main --kind tag --name v1 >/dev/null 2>&1 || { echo "PROBE FAILED: tag"; return 1; }
+  # The branch is named after the host of m1.
+  local br; br=$("$B" --json root list "$STORE" | jq -r '[.refs[] | select(.kind == "branch")][0].name')
+  "$B" root clone "$STORE" "$br" --kind tag --name v1 >/dev/null 2>&1 || { echo "PROBE FAILED: tag"; return 1; }
   echo "m1 wrote 51 files hash=$h"
 }
 

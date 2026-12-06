@@ -506,6 +506,45 @@ pub fn store_io_on_branch_unchecked(
     Ok((metadata::store_io::StoreIo::new(store, o.content).with_tree_salt(o.salt), o.log))
 }
 
+/// The refs of `store` as the engine has them (`metadata::names::RefMap`). The
+/// header check comes first: `Want::Write` for a command that makes or deletes
+/// a ref (a store that this build may not write is refused), else `Want::Read`.
+/// The map takes no lease and no lock: a ref change is one swap of the engine,
+/// so it is safe beside a mount.
+pub fn ref_map(store: &Path) -> std::io::Result<metadata::names::RefMap> {
+    ref_map_for(store, false)
+}
+
+/// [`ref_map`] for a command that changes refs.
+pub fn ref_map_for_write(store: &Path) -> std::io::Result<metadata::names::RefMap> {
+    ref_map_for(store, true)
+}
+
+fn ref_map_for(store: &Path, write: bool) -> std::io::Result<metadata::names::RefMap> {
+    require_store(store).map_err(std::io::Error::other)?;
+    let opened = header::check(store, if write { Want::Write } else { Want::Read })?;
+    let header = opened.header.as_ref();
+    let salt = header.and_then(Header::boundary_salt);
+    let node = header.and_then(Header::node).ok_or_else(|| std::io::Error::other("the store header has no node line"))?;
+    let hasher = hasher_of(store, header)?;
+    let opts = front_options(hasher, header, false);
+    let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt))
+}
+
+/// The refs of the copy `store` that `slicefs rehash` makes (`header::check_copy_target`:
+/// a copy that is not done is not refused). The map takes no lease and no lock;
+/// the caller holds the store lock of the copy.
+pub fn copy_ref_map(store: &Path) -> std::io::Result<metadata::names::RefMap> {
+    let header = header::check_copy_target(store)?;
+    let salt = header.boundary_salt();
+    let node = header.node().ok_or_else(|| std::io::Error::other("the store header has no node line"))?;
+    let hasher = hasher_of(store, Some(&header))?;
+    let opts = front_options(hasher, Some(&header), false);
+    let es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt))
+}
+
 /// The node store of the branch `branch` for reading only: a reader of its
 /// head commit (`Reader::open_branch`), and the head commit. `None` for the
 /// commit: the branch has no commit. The header check comes first
@@ -537,6 +576,30 @@ pub fn store_io_read_branch(
         }
         Err(e) => Err(branch_error(branch, e)),
     }
+}
+
+/// The node store of the tag `tag` (a tag or a pin) for reading only: a reader
+/// of its commit (`Reader::open_tag`), and that commit. With `hold` the
+/// collector keeps the commit while the front lives, also when the tag is
+/// deleted; the caller renews the hold ([`crate::lease::RenewThread::start_hold`])
+/// and closes the front. A store that this release can only read takes no hold:
+/// it writes no lease record. The header check comes first (`Want::Read`).
+pub fn store_io_read_tag(
+    store: &Path,
+    tag: &str,
+    hold: bool,
+    lease: &crate::lease::LeaseSetup,
+) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
+    let opened = header::check(store, Want::Read)?;
+    let salt = opened.header.as_ref().and_then(Header::boundary_salt);
+    let hasher = hasher_of(store, opened.header.as_ref())?;
+    let opts = front_options(hasher, opened.header.as_ref(), true);
+    let mut es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    lease.apply(&mut es.t);
+    let reader = storage_engine::Reader::open_tag(&es, tag, hold).map_err(|e| branch_error(tag, e))?;
+    let commit = reader.commit().clone();
+    let cs = ChunkStore::on_reader(es, reader, opts).map_err(std::io::Error::other)?;
+    Ok((metadata::store_io::StoreIo::new(store, Arc::new(cs)).with_tree_salt(salt), commit))
 }
 
 /// [`store_io`] for `seed`: the flags of the header are not decided, so a store

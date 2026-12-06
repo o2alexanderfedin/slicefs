@@ -287,6 +287,14 @@ impl Reader {
 
     /// Ends the hold.
     pub fn close(self) -> Result<()> {
+        self.release()
+    }
+
+    /// Ends the hold, and keeps the reader for reads (the commit stays
+    /// readable until the collector frees it). A second call does nothing
+    /// more. A front that shares the reader uses this, as it cannot give the
+    /// reader away.
+    pub fn release(&self) -> Result<()> {
         if let Some(hold) = &self.hold {
             let key = lock(hold).lease.id.to_string();
             self.store

@@ -4,13 +4,12 @@
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
 use chunk_store::{ObjectHasher, ObjectId};
-use metadata::registry::{RefEntry, RefId, RefKind};
+use metadata::names::{RefId, RefKind};
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::content;
 use slicefs_cli::filesystem::SliceFsFilesystem;
@@ -234,12 +233,15 @@ fn seeded_with_big(big: &[u8]) -> (TempDir, std::path::PathBuf) {
 
 /// A ref of `kind` on the head commit of `fs`, with the name `name`.
 /// Returns its ID.
-fn put_ref_on_head(fs: &SliceFsFilesystem, kind: RefKind, seed: u8, name: Option<&str>) -> RefId {
-    let id = RefId::new_v7(1_700_000_000_000, [seed; 10]);
-    let props = name.map(|n| BTreeMap::from([("name".to_owned(), n.to_owned())])).unwrap_or_default();
-    let entry = RefEntry { id, kind, target: fs.meta().head_commit().unwrap(), created_at: 1_700_000_000, parent: None, props };
-    fs.meta().put_ref(entry).unwrap();
-    id
+fn put_ref_on_head(store: &Path, fs: &SliceFsFilesystem, kind: RefKind, seed: u8, name: Option<&str>) -> RefId {
+    let refs = slicefs_cli::content::ref_map_for_write(store).unwrap();
+    let host = refs.resolve(&slicefs_cli::host::default_branch().unwrap(), |_| true).unwrap();
+    assert_eq!(host.commit_key(), fs.meta().head_commit().unwrap(), "the head is committed");
+    let fresh = metadata::names::Fresh { ms: 1_700_000_000_000, rand: [seed; 10] };
+    match kind {
+        RefKind::Pin => refs.pin(host.commit_key(), &host, name, None, fresh).unwrap().id,
+        kind => refs.clone_ref(&host, kind, name, fresh).unwrap().id,
+    }
 }
 
 /// The store of `a_tag_only_chunk_is_scrubbed`: a tag `v1` on the seed
@@ -248,7 +250,7 @@ fn put_ref_on_head(fs: &SliceFsFilesystem, kind: RefKind, seed: u8, name: Option
 fn tag_only_store(big: &[u8]) -> (TempDir, std::path::PathBuf, RefId) {
     let (dir, store) = seeded_with_big(big);
     let fs = open_fs(&store);
-    let tag = put_ref_on_head(&fs, RefKind::Tag, 7, Some("v1"));
+    let tag = put_ref_on_head(&store, &fs, RefKind::Tag, 7, Some("v1"));
     fs.simulate_unlink(1, "big.bin").unwrap();
     write_file(&fs, "other.bin", &data(53, 4 << 10));
     close_fs(fs);
@@ -262,9 +264,9 @@ fn tag_only_store(big: &[u8]) -> (TempDir, std::path::PathBuf, RefId) {
 /// The shortest unique prefix of the ID of the ref `id`, as `root list`
 /// shows it.
 fn short_id(store: &Path, id: &RefId) -> String {
-    let state = common::scan_store(store);
-    let lens = state.registry.short_prefix_lens();
-    let (_, len) = state.registry.iter().zip(lens).find(|(e, _)| e.id == *id).expect("the ref is in the registry");
+    let infos = slicefs_cli::content::ref_map(store).unwrap().list_all().unwrap();
+    let lens = metadata::names::short_prefix_lens(&infos);
+    let (_, len) = infos.iter().zip(lens).find(|(e, _)| e.id == *id).expect("the ref is in the listing");
     id.hex()[..len].to_owned()
 }
 
@@ -323,8 +325,8 @@ fn refs_on_one_tree_are_walked_once() {
     let big = data(57, 256 << 10);
     let (_dir, store) = seeded_with_big(&big);
     let fs = open_fs(&store);
-    put_ref_on_head(&fs, RefKind::Branch, 8, Some("b2"));
-    put_ref_on_head(&fs, RefKind::Tag, 9, Some("t1"));
+    put_ref_on_head(&store, &fs, RefKind::Branch, 8, Some("b2"));
+    put_ref_on_head(&store, &fs, RefKind::Tag, 9, Some("t1"));
     close_fs(fs);
     damage_largest_chunk(&store, &big);
 

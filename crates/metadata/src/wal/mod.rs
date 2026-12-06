@@ -54,7 +54,6 @@ use thiserror::Error;
 /// The position of a record in the journal of a branch.
 pub use storage::Lsn as JournalLsn;
 
-use crate::registry::RefId;
 use chunk_store::ChunkStore;
 use storage_engine::BranchLog;
 
@@ -65,10 +64,6 @@ pub const BUFFER_CAP_BYTES: usize = 4 * 1024 * 1024;
 
 /// The type byte of an `Op` record of the journal.
 const REC_OP: u8 = 0x10;
-/// The type byte of a `RefPut` record of the journal.
-const REC_REF_PUT: u8 = 0x05;
-/// The type byte of a `RefDel` record of the journal.
-const REC_REF_DEL: u8 = 0x06;
 
 /// A logical WAL entry representing a metadata state change.
 #[derive(Debug, Clone)]
@@ -78,11 +73,6 @@ pub enum WalEntry {
     /// Not synced on its own: `flush_and_sync` (fsync, commit) makes it
     /// survive a power loss. PerOp writes it into the journal at once.
     Op { bytes: Vec<u8> },
-    /// A ref was put: the bytes of a `RefEntry` (`RefEntry::encode`). Logged
-    /// with [`WalStrategy::log_durable`], never as a request.
-    RefPut(Vec<u8>),
-    /// A ref was deleted. Logged with [`WalStrategy::log_durable`].
-    RefDel(RefId),
 }
 
 impl WalEntry {
@@ -90,8 +80,6 @@ impl WalEntry {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let (kind, payload): (u8, &[u8]) = match self {
             WalEntry::Op { bytes } => (REC_OP, bytes),
-            WalEntry::RefPut(bytes) => (REC_REF_PUT, bytes),
-            WalEntry::RefDel(id) => (REC_REF_DEL, id.as_bytes()),
         };
         let mut out = Vec::with_capacity(1 + payload.len());
         out.push(kind);
@@ -105,10 +93,6 @@ impl WalEntry {
 pub enum Record<'a> {
     /// A file system request.
     Op(&'a [u8]),
-    /// The bytes of a `RefEntry`.
-    RefPut(&'a [u8]),
-    /// A ref that was deleted.
-    RefDel(RefId),
 }
 
 /// Reads a record of the journal. A record that a replay cannot read refuses
@@ -117,11 +101,6 @@ pub fn decode_record(rec: &[u8]) -> Result<Record<'_>, WalError> {
     let bad = |what: String| WalError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, what));
     match rec.split_first() {
         Some((&REC_OP, payload)) => Ok(Record::Op(payload)),
-        Some((&REC_REF_PUT, payload)) => Ok(Record::RefPut(payload)),
-        Some((&REC_REF_DEL, payload)) => {
-            let id: [u8; 16] = payload.try_into().map_err(|_| bad(format!("a RefDel record of {} bytes, not 16", payload.len())))?;
-            Ok(Record::RefDel(RefId(id)))
-        }
         Some((t, _)) => Err(bad(format!("a journal record of the type 0x{t:02x}"))),
         None => Err(bad("an empty journal record".into())),
     }
@@ -219,10 +198,9 @@ pub trait WalStrategy: Send + Sync {
         let lsn = self.append(entry)?;
         self.write_out(lsn)
     }
-    /// Record a registry change and return only after it is synced to disk
-    /// (D1): `append`, `write_out` of that record, then `flush_and_sync`. The
-    /// first error is returned. For registry records (`RefPut`, `RefDel`)
-    /// only, never for `Op` records: it costs a disk sync per call.
+    /// Record a change and return only after it is synced to disk: `append`,
+    /// `write_out` of that record, then `flush_and_sync`. The first error is
+    /// returned. It costs a disk sync per call.
     fn log_durable(&self, entry: &WalEntry) -> Result<(), WalError> {
         let lsn = self.append(entry)?;
         self.write_out(lsn)?;
@@ -243,7 +221,7 @@ pub trait WalStrategy: Send + Sync {
     /// sync the journal (the records after the cut hold the relog of the open
     /// files, and they must be durable before the commit stops the replay of
     /// the records before it), then commit `head` (an object of the kind
-    /// `K_HEAD`) to the branch with `ChunkStore::commit_branch`, covering the
+    /// `K_COMMIT`) to the branch with `ChunkStore::commit_branch`, covering the
     /// records up to the cut. Holds no lock of the log across a disk sync, so
     /// requests can log meanwhile. A strategy with no journal does nothing.
     fn commit_head(&self, _cut: &WalCut, _cs: &ChunkStore, _head: chunk_store::ObjectId, _note: &[u8]) -> Result<(), WalError> {
@@ -320,20 +298,6 @@ pub fn create_wal(config: WalConfig, log: Arc<BranchLog>) -> Result<Box<dyn WalS
     }
 }
 
-/// A `RefPut` record for tests: ref `n`.
-#[cfg(test)]
-pub(crate) fn test_ref_put(n: u8) -> WalEntry {
-    let entry = crate::registry::RefEntry {
-        id: crate::registry::RefId::new_v7(1_000 + n as u64, [n; 10]),
-        kind: crate::registry::RefKind::Branch,
-        target: slicefs_traits::key::ObjectKey::example(n as u32),
-        created_at: n as u64,
-        parent: None,
-        props: Default::default(),
-    };
-    WalEntry::RefPut(entry.encode())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,9 +328,9 @@ mod tests {
 
     #[test]
     fn log_durable_returns_the_error_of_a_failing_append_or_sync() {
-        let e = Failing { fail_append: true }.log_durable(&test_ref_put(1)).unwrap_err();
+        let e = Failing { fail_append: true }.log_durable(&WalEntry::Op { bytes: vec![1] }).unwrap_err();
         assert!(e.to_string().contains("append failed"), "{e}");
-        let e = Failing { fail_append: false }.log_durable(&test_ref_put(1)).unwrap_err();
+        let e = Failing { fail_append: false }.log_durable(&WalEntry::Op { bytes: vec![1] }).unwrap_err();
         assert!(e.to_string().contains("sync failed"), "{e}");
     }
 
@@ -387,17 +351,13 @@ mod tests {
 
     #[test]
     fn a_record_round_trips_and_a_bad_one_is_refused() {
-        let id = RefId([7; 16]);
-        for (entry, want) in [
-            (WalEntry::Op { bytes: vec![1, 2, 3] }, Record::Op(&[1, 2, 3])),
-            (WalEntry::RefPut(vec![4, 5]), Record::RefPut(&[4, 5])),
-            (WalEntry::RefDel(id), Record::RefDel(id)),
-        ] {
-            let bytes = entry.encode();
-            assert_eq!(decode_record(&bytes).unwrap(), want);
-        }
+        let bytes = WalEntry::Op { bytes: vec![1, 2, 3] }.encode();
+        assert_eq!(decode_record(&bytes).unwrap(), Record::Op(&[1, 2, 3]));
         assert!(decode_record(&[]).is_err());
         assert!(decode_record(&[0x77, 1]).is_err(), "an unknown type is refused, not skipped");
-        assert!(decode_record(&[REC_REF_DEL, 1, 2]).is_err(), "a RefDel has 16 bytes");
+        // The record types 0x05 and 0x06 were RefPut and RefDel: they are
+        // refused now, and not skipped.
+        assert!(decode_record(&[0x05, 1]).is_err());
+        assert!(decode_record(&[0x06, 1]).is_err());
     }
 }

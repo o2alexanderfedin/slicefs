@@ -150,6 +150,12 @@ pub fn lost_text(branch: &str) -> String {
 /// The reply to a `root` or `pin` change that goes to a mount that lost its lease.
 pub const LOST_REFUSAL: &str = "the lease of the branch of this mount is lost: another writer took it; a lost mount changes no ref; unmount it";
 
+/// The hold of a tag or a pin mount was lost: the collector may free the
+/// commit now.
+pub fn hold_lost_text(name: &str) -> String {
+    format!("the hold on {name} is lost: reads of data that the collector freed fail with an error; unmount this mount")
+}
+
 /// A renew failed for another reason; it is tried again.
 pub fn renew_failed_text(branch: &str, why: &dyn std::fmt::Display) -> String {
     let mut s = String::new();
@@ -173,12 +179,22 @@ pub struct RenewThread {
 impl RenewThread {
     /// Starts the thread. It renews every `cs.tuning().renew`.
     pub fn start(cs: Arc<ChunkStore>, branch: String, sink: Sink) -> RenewThread {
+        Self::spawn(cs, branch, sink, lost_text)
+    }
+
+    /// The same for the front of a tag or a pin mount (`ChunkStore::on_reader`):
+    /// it renews the hold of the commit, and `name` is the tag.
+    pub fn start_hold(cs: Arc<ChunkStore>, name: String, sink: Sink) -> RenewThread {
+        Self::spawn(cs, name, sink, hold_lost_text)
+    }
+
+    fn spawn(cs: Arc<ChunkStore>, branch: String, sink: Sink, lost: fn(&str) -> String) -> RenewThread {
         let stop = StopSignal::new();
         let flag = Arc::clone(&stop);
         let every = cs.tuning().renew;
         let handle = std::thread::Builder::new()
             .name("lease-renew".into())
-            .spawn(move || renew_loop(&cs, &branch, every, &flag, &*sink))
+            .spawn(move || renew_loop(&cs, &branch, every, &flag, &*sink, lost))
             .expect("the renew thread starts");
         RenewThread { stop, handle: Some(handle) }
     }
@@ -202,7 +218,7 @@ impl Drop for RenewThread {
     }
 }
 
-fn renew_loop(cs: &ChunkStore, branch: &str, every: Duration, stop: &StopSignal, sink: &dyn Fn(&str)) {
+fn renew_loop(cs: &ChunkStore, branch: &str, every: Duration, stop: &StopSignal, sink: &dyn Fn(&str), lost: fn(&str) -> String) {
     let mut failing = false;
     while !stop.wait(every) {
         match cs.renew() {
@@ -210,7 +226,7 @@ fn renew_loop(cs: &ChunkStore, branch: &str, every: Duration, stop: &StopSignal,
             // Only a lost lease sets the flag. A backend that fails, or a
             // front that is closed, is not a lost lease: try again.
             Err(_) if cs.is_failed() => {
-                sink(&lost_text(branch));
+                sink(&lost(branch));
                 return;
             }
             Err(e) => {

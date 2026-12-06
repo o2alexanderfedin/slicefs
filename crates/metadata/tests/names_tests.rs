@@ -1,0 +1,280 @@
+//! Refs on engine names (`metadata::names::RefMap`) over a directory store.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chunk_store::ChunkStore;
+use metadata::commit::read_head;
+use metadata::names::{check_user_name, Copied, Fresh, LogItem, NameError, Props, RefError, RefId, RefKind, RefMap};
+use metadata::store::{DictMetadataStore, RefsInit};
+use metadata::store_io::StoreIo;
+use metadata::wal::{create_wal, WalConfig};
+use slicefs_traits::metadata::{InodeMeta, MetadataStore};
+use tempfile::TempDir;
+
+const NODE: [u8; 16] = [7; 16];
+
+fn map(dir: &Path) -> RefMap {
+    let opts = metadata::refs::options();
+    let store = ChunkStore::prepare(chunk_store::engine::dir_store(dir).unwrap(), &opts).unwrap();
+    RefMap::new(store, opts, dir.to_path_buf(), NODE, None)
+}
+
+fn fresh(n: u8) -> Fresh {
+    Fresh { ms: 1_700_000_000_000 + u64::from(n) * 1000, rand: [n; 10] }
+}
+
+/// A branch `name` that a writer made with `files` files, one commit after
+/// each. Its note is that of a branch made by `RefMap` (`props`).
+fn source(dir: &Path, name: &str, files: &[&str]) -> Props {
+    let mut props = Props::new(RefId::new_v7(1_700_000_000_000, [9; 10]), RefKind::Branch, 1_700_000_000);
+    props.name = Some(name.to_owned());
+    let (io, log) = StoreIo::open_on(dir, name).unwrap();
+    let cs = Arc::clone(io.store());
+    let mut meta = DictMetadataStore::new(Arc::new(Mutex::new(io)));
+    meta.attach_refs(RefsInit { node_id: NODE, head: None, note: props.encode().unwrap() });
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
+    for (i, f) in files.iter().enumerate() {
+        let ino = meta.create_inode(&InodeMeta::new_file(0, 0, 0, 0o100_644)).unwrap();
+        meta.link(1, f, ino).unwrap();
+        meta.commit().unwrap();
+        assert!(meta.head_commit().is_some(), "commit {i}");
+    }
+    meta.shutdown_wal().unwrap();
+    drop(meta);
+    cs.close().unwrap();
+    props
+}
+
+/// The names in the root directory of the tree that `info` names.
+fn files_of(refs: &RefMap, info: &metadata::names::RefInfo) -> Vec<String> {
+    let cs = refs.open_front(info).unwrap();
+    let head = read_head(&cs, &info.head).unwrap();
+    let io = Arc::new(Mutex::new(StoreIo::new("/unused", Arc::clone(&cs))));
+    let meta = DictMetadataStore::load_from_root(io, &head.root).unwrap();
+    let mut names: Vec<String> = meta.list_directory(1).unwrap().into_iter().map(|e| e.name).filter(|n| n != "." && n != "..").collect();
+    names.sort();
+    let _ = cs.close();
+    names
+}
+
+#[test]
+fn refs_live_in_engine_names() {
+    let dir = TempDir::new().unwrap();
+    let refs = map(dir.path());
+    let named = refs.create_branch(Some("feature"), BTreeMap::new(), None, fresh(1)).unwrap();
+    let unnamed = refs.create_branch(None, BTreeMap::new(), None, fresh(2)).unwrap();
+    assert_eq!((named.kind, named.engine_name.as_str()), (RefKind::Branch, "feature"));
+    assert_eq!(unnamed.engine_name, unnamed.id.to_string(), "a branch with no name is named by its UUID");
+    assert!(named.damaged.is_none() && unnamed.damaged.is_none());
+    // The engine has the names, and the note holds the properties.
+    let store = refs.store();
+    assert_eq!(Props::decode(&store.branch("feature").unwrap().note).unwrap(), named.props);
+    assert_eq!(store.branch("feature").unwrap().kind, metadata::kinds::K_COMMIT);
+    let listed: Vec<String> = refs.list_all().unwrap().into_iter().map(|r| r.engine_name).collect();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.contains(&"feature".to_owned()) && listed.contains(&unnamed.id.to_string()));
+    // The branch is empty, and it is free.
+    assert!(files_of(&refs, &named).is_empty());
+    assert!(!refs.is_leased(&named));
+    // A second branch of the same name is refused, and nothing changes.
+    assert!(matches!(refs.create_branch(Some("feature"), BTreeMap::new(), None, fresh(3)), Err(RefError::NameTaken(_))));
+    assert_eq!(refs.list_all().unwrap().len(), 2);
+    // Delete: a tombstone. The name is taken until the collector frees it.
+    refs.delete(&named).unwrap();
+    assert!(matches!(store.branch("feature"), Err(storage_engine::Error::NotFound)));
+    assert!(matches!(refs.create_branch(Some("feature"), BTreeMap::new(), None, fresh(4)), Err(RefError::NameTaken(_))));
+    assert_eq!(refs.list_all().unwrap().len(), 1);
+    // The reserved prefixes.
+    for name in ["pin/x", "tmp/x", "sys/x"] {
+        let e = refs.create_branch(Some(name), BTreeMap::new(), None, fresh(5)).unwrap_err();
+        assert!(matches!(e, RefError::Name(NameError::Reserved)), "{name}");
+        assert!(e.to_string().contains("are reserved"));
+        assert_eq!(check_user_name(name), Err(NameError::Reserved));
+    }
+    assert!(store.branch("pin/x").is_err() && store.branch("sys/x").is_err(), "nothing was made");
+}
+
+#[test]
+fn a_selector_finds_a_ref_by_name_or_by_id_prefix() {
+    let dir = TempDir::new().unwrap();
+    let refs = map(dir.path());
+    let a = refs.create_branch(Some("alpha"), BTreeMap::new(), None, fresh(1)).unwrap();
+    let b = refs.create_branch(None, BTreeMap::new(), None, fresh(2)).unwrap();
+    assert_eq!(refs.resolve("alpha", |_| true).unwrap().id, a.id);
+    assert_eq!(refs.resolve(&a.id.to_string(), |_| true).unwrap().id, a.id);
+    assert_eq!(refs.resolve(&b.id.hex()[..14], |_| true).unwrap().id, b.id);
+    assert!(matches!(refs.resolve("nothing", |_| true), Err(RefError::Select(_))));
+    assert!(matches!(refs.resolve("alpha", |k| k == RefKind::Tag), Err(RefError::Select(_))));
+}
+
+#[test]
+fn a_branch_that_a_writer_holds_cannot_be_deleted() {
+    let dir = TempDir::new().unwrap();
+    let refs = map(dir.path());
+    let made = refs.create_branch(Some("held"), BTreeMap::new(), None, fresh(1)).unwrap();
+    // A writer of the branch, as a mount holds it.
+    let (_io, _log) = StoreIo::open_on(dir.path(), "held").unwrap();
+    assert!(refs.is_leased(&made));
+    let e = refs.delete(&made).unwrap_err();
+    assert!(matches!(e, RefError::Busy(_)), "{e}");
+}
+
+#[test]
+fn clone_reads_back_whole() {
+    let dir = TempDir::new().unwrap();
+    let props = source(dir.path(), "src", &["a", "b", "c"]);
+    let refs = map(dir.path());
+    let src = refs.resolve("src", |_| true).unwrap();
+    assert_eq!(src.id, props.id);
+    let branch = refs.clone_ref(&src, RefKind::Branch, Some("copy"), fresh(1)).unwrap();
+    assert_eq!((branch.kind, branch.props.parent), (RefKind::Branch, Some(src.id)));
+    assert_eq!(files_of(&refs, &branch), ["a", "b", "c"]);
+    let tag = refs.clone_ref(&src, RefKind::Tag, Some("v1"), fresh(2)).unwrap();
+    assert_eq!(tag.kind, RefKind::Tag);
+    assert_eq!(files_of(&refs, &tag), ["a", "b", "c"]);
+    // The source goes; the clones keep every file.
+    refs.delete(&src).unwrap();
+    assert_eq!(files_of(&refs, &branch), ["a", "b", "c"]);
+    assert_eq!(files_of(&refs, &tag), ["a", "b", "c"]);
+    // A clone of a name that is taken is refused, also a tag.
+    assert!(matches!(refs.clone_ref(&branch, RefKind::Branch, Some("copy"), fresh(3)), Err(RefError::NameTaken(_))));
+    assert!(matches!(refs.clone_ref(&branch, RefKind::Tag, Some("v1"), fresh(4)), Err(RefError::NameTaken(_))));
+}
+
+#[test]
+fn a_pin_of_an_older_commit_of_another_branch_reads_back_whole() {
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a", "b", "c"]);
+    let refs = map(dir.path());
+    let src = refs.resolve("src", |_| true).unwrap();
+    // Walk the log of the branch to the commit that had one file.
+    let mut commits = Vec::new();
+    refs.log(&src, &mut |item| {
+        if let LogItem::Commit(key, c) = item {
+            commits.push((key, c));
+        }
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(commits.len(), 3, "three commits, newest first");
+    let (old, _) = commits[2];
+    let pin = refs.pin(old, &src, Some("old"), Some(2_000_000_000), fresh(1)).unwrap();
+    assert_eq!(pin.kind, RefKind::Pin);
+    assert_eq!(pin.engine_name, format!("pin/{}", pin.id));
+    assert_eq!((pin.props.expires, pin.props.parent), (Some(2_000_000_000), Some(src.id)));
+    assert_eq!(files_of(&refs, &pin), ["a"]);
+    // The head of the source pins too, and a key that is no commit does not.
+    let head = refs.pin(src.commit_key(), &src, None, None, fresh(2)).unwrap();
+    assert_eq!(files_of(&refs, &head), ["a", "b", "c"]);
+    assert!(refs.pin(slicefs_traits::key::ObjectKey::example(99), &src, None, None, fresh(3)).is_err());
+    // A tag of an older commit.
+    let tag = refs.tag(Some("old-tag"), old, &src, fresh(4)).unwrap();
+    assert_eq!(tag.engine_name, "old-tag");
+    // A stop of the log walk.
+    let mut seen = 0;
+    refs.log(&src, &mut |_| {
+        seen += 1;
+        Ok(false)
+    })
+    .unwrap();
+    assert_eq!(seen, 1);
+    assert_eq!(files_of(&refs, &tag), ["a"]);
+    // Delete the pin.
+    refs.delete(&pin).unwrap();
+    assert!(refs.list(&[RefKind::Pin]).unwrap().iter().all(|p| p.id != pin.id));
+}
+
+#[test]
+fn a_log_ends_at_the_first_commit_and_a_damaged_note_does_not_stop_the_list() {
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a"]);
+    let refs = map(dir.path());
+    let src = refs.resolve("src", |_| true).unwrap();
+    let mut n = 0;
+    refs.log(&src, &mut |_| {
+        n += 1;
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(n, 1);
+    // A branch whose note does not read: listed, and marked.
+    let (io, log) = StoreIo::open_on(dir.path(), "odd").unwrap();
+    let cs = Arc::clone(io.store());
+    let mut meta = DictMetadataStore::new(Arc::new(Mutex::new(io)));
+    meta.attach_refs(RefsInit { node_id: NODE, head: None, note: vec![1, 2, 3] });
+    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
+    meta.commit().unwrap();
+    meta.shutdown_wal().unwrap();
+    drop(meta);
+    cs.close().unwrap();
+    let all = refs.list_all().unwrap();
+    assert_eq!(all.len(), 2);
+    let odd = all.iter().find(|r| r.engine_name == "odd").unwrap();
+    assert!(odd.damaged.is_some(), "the bad note is reported");
+    assert_eq!(odd.name(), Some("odd"));
+    assert!(all.iter().find(|r| r.engine_name == "src").unwrap().damaged.is_none());
+}
+
+/// A ref change is durable at the swap of its engine record: a second handle of
+/// the store sees a branch that was made and a pin that was deleted at once, with
+/// no journal to replay.
+#[test]
+fn a_ref_change_is_durable_at_the_name_swap() {
+    let dir = TempDir::new().unwrap();
+    let writer = map(dir.path());
+    let reader = map(dir.path());
+    source(dir.path(), "src", &["a"]);
+    let src = writer.resolve("src", |_| true).unwrap();
+    assert_eq!(src.id, reader.resolve("src", |_| true).unwrap().id);
+    let made = writer.create_branch(Some("fresh"), BTreeMap::new(), None, fresh(1)).unwrap();
+    let pin = writer.pin(src.commit_key(), &src, None, None, fresh(2)).unwrap();
+    // Another handle, opened before the changes, lists them with no replay.
+    let ids: Vec<RefId> = reader.list_all().unwrap().into_iter().map(|r| r.id).collect();
+    assert!(ids.contains(&made.id) && ids.contains(&pin.id), "{ids:?}");
+    writer.delete(&pin).unwrap();
+    let ids: Vec<RefId> = reader.list_all().unwrap().into_iter().map(|r| r.id).collect();
+    assert!(ids.contains(&made.id) && !ids.contains(&pin.id), "{ids:?}");
+    // The records are in the shared store: a third handle made after the
+    // process of the first would see the same.
+    assert_eq!(map(dir.path()).list_all().unwrap().len(), ids.len());
+}
+
+/// A copier makes the refs of another store with their names and notes as they
+/// are, on the packs of a holder branch; a name that is there is not changed.
+#[test]
+fn a_copier_makes_a_ref_once_and_reports_a_name_that_differs() {
+    let (a, b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let from = map(a.path());
+    let user = BTreeMap::from([("owner".to_owned(), "ann".to_owned())]);
+    let side = from.create_branch(Some("side"), user, Some(4_000_000_000), fresh(1)).unwrap();
+    let temp = from.create_temp(None, fresh(2)).unwrap();
+
+    source(b.path(), "holder", &["a", "b"]);
+    let to = map(b.path());
+    let holder = to.resolve("holder", |_| true).unwrap();
+    let copier = to.copier("holder").unwrap();
+    // A temporary branch is not copied.
+    assert!(matches!(copier.copy(&temp, holder.commit_key()), Err(RefError::Failed(_))));
+    assert_eq!(copier.copy(&side, holder.commit_key()).unwrap(), Copied::Made);
+    assert_eq!(copier.copy(&side, holder.commit_key()).unwrap(), Copied::Same);
+    // The same name with other properties, or on another commit, is not changed.
+    let mut other = side.clone();
+    other.head.note[1] ^= 1;
+    assert_eq!(copier.copy(&other, holder.commit_key()).unwrap(), Copied::Differs);
+    let mut head_key = holder.commit_key();
+    head_key.0[0] ^= 1;
+    assert_eq!(copier.copy(&side, head_key).unwrap(), Copied::Differs);
+    // A commit that the holder does not have is an error, and no ref is made.
+    let mut tag = side.clone();
+    (tag.kind, tag.engine_name) = (RefKind::Tag, "v1".to_owned());
+    assert!(copier.copy(&tag, head_key).is_err());
+    copier.close().unwrap();
+
+    let copied = to.resolve("side", |k| k == RefKind::Branch).unwrap();
+    assert_eq!((copied.id, &copied.props, copied.engine_name.as_str()), (side.id, &side.props, "side"));
+    assert_eq!(copied.commit_key(), holder.commit_key());
+    assert_eq!(files_of(&to, &copied), ["a", "b"]);
+    assert!(to.resolve("v1", |_| true).is_err(), "the failed copy made no ref");
+}

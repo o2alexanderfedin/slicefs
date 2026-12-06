@@ -15,6 +15,7 @@ use std::time::Duration;
 use chunk_store::file::file_objects;
 use chunk_store::{ChunkProfile, ObjectId};
 use common::{load_store_from_segments, scan_store};
+use metadata::names::{Fresh, RefId, RefInfo, RefKind};
 use metadata::store::{content_keys, referenced_roots, tree_nodes, DictMetadataStore};
 use metadata::wal::{create_wal, WalConfig};
 use slicefs_cli::content::{self, FORMAT, REHASH_TMP_DIR};
@@ -136,14 +137,35 @@ fn dump_root(store: &Path, root: &ObjectKey) -> BTreeMap<String, String> {
     common::dump(&fs)
 }
 
+/// The kept refs of the store (branches, tags and pins; not temporary
+/// branches), in the order of their IDs.
+fn kept(store: &Path) -> Vec<RefInfo> {
+    content::ref_map(store).unwrap().list(&[RefKind::Branch, RefKind::Tag, RefKind::Pin]).unwrap()
+}
+
+/// The commit objects that the store keeps: the head commit first, then the
+/// commit of every kept ref, each once.
+fn commit_keys(store: &Path) -> Vec<ObjectKey> {
+    let mut keys = vec![scan_store(store).head.expect("a head").commit];
+    for info in kept(store) {
+        if !keys.contains(&info.commit_key()) {
+            keys.push(info.commit_key());
+        }
+    }
+    keys
+}
+
 /// The tree roots of the store: the head root first, then the tree of every
-/// other ref (the one root function, `BranchState::gc_roots`).
+/// other kept ref.
 fn loader_roots(store: &Path) -> Vec<ObjectKey> {
-    let state = scan_store(store);
-    let head = state.head.as_ref().expect("a head").root;
-    let mut io = content::store_io_read_only(store).unwrap();
-    let all = state.gc_roots(&mut io).unwrap().meta_roots;
-    std::iter::once(head).chain(all.into_iter().filter(|r| *r != head)).collect()
+    let mut roots = vec![scan_store(store).head.expect("a head").root];
+    for key in commit_keys(store) {
+        let tree = commit_of(store, &key).tree;
+        if !roots.contains(&tree) {
+            roots.push(tree);
+        }
+    }
+    roots
 }
 
 /// Every object of every root: the commit objects, the root records, the
@@ -153,9 +175,8 @@ fn live_ids(store: &Path) -> BTreeSet<ObjectId> {
     let mut io = content::store_io_read_only(store).unwrap();
     let cs = Arc::clone(io.store());
     let mut ids = BTreeSet::new();
-    let state = scan_store(store);
     // A commit is one object.
-    for c in state.gc_roots(&mut io).unwrap().file_roots {
+    for c in commit_keys(store) {
         assert!(cs.contains(&content::to_id(&c)), "the commit object is in the store");
         ids.insert(content::to_id(&c));
     }
@@ -266,7 +287,7 @@ fn a_blake3_store_copies_to_sha256() {
     assert!(cur_dump.contains_key("/new.bin"));
     assert_eq!(all_tags(&store), BTreeSet::from([0x1e]));
     let refs = ref_dumps(&store);
-    assert_eq!(refs.len(), 2, "the default branch and a tag");
+    assert_eq!(refs.len(), 2, "the branch of this host and a tag");
     let before = record(&store);
 
     let files = tree(&store);
@@ -290,15 +311,13 @@ fn a_blake3_store_copies_to_sha256() {
     same_store(&before, &dst);
     let after = ref_dumps(&dst);
     assert_eq!(after.keys().collect::<Vec<_>>(), refs.keys().collect::<Vec<_>>(), "the same refs");
-    for (id, (old, old_dump)) in &refs {
-        let (new, new_dump) = &after[id];
-        assert_eq!(new_dump, old_dump, "ref {id} reads the same files");
-        assert_eq!((new.time, new.node, &new.message), (old.time, old.node, &old.message), "ref {id}");
-        assert_eq!(new.tree.tag(), 0x12);
+    for (id, old) in &refs {
+        let new = &after[id];
+        assert_same_ref(id, old, new);
+        assert_eq!(new.commit.tree.tag(), 0x12);
     }
     let new_head = scan_store(&dst).head.unwrap();
     let old_head = scan_store(&store).head.unwrap();
-    assert_eq!(new_head.owner, old_head.owner, "the same head branch");
     assert_eq!(commit_of(&dst, &new_head.commit).message, commit_of(&store, &old_head.commit).message, "the same head commit");
     slicefs_cli::scrub::run_scrub(&dst, false).unwrap();
 }
@@ -599,7 +618,7 @@ fn progress_lines_come_at_each_step() {
     rehash_report_with(&args, &mut |l| lines.push(l.to_string())).unwrap();
     let at = |part: &str| lines.iter().position(|l| l.contains(part)).unwrap_or_else(|| panic!("no {part:?} line in {lines:#?}"));
     at("copy: root 1 of 1");
-    let order = [at("checks passed"), at("header of the new store"), at("copy: "), at("rehash: synced"), at("rehash: switch"), at("rehash: copy done")];
+    let order = [at("checks passed"), at("header of the new store"), at("copy: "), at("rehash: synced"), at("rehash: switch"), at("rehash: refs: "), at("rehash: copy done")];
     assert!(order.is_sorted(), "{order:?} {lines:#?}");
 }
 
@@ -837,6 +856,9 @@ fn a_copy_to_a_16mib_profile_rechunks() {
     assert_fresh_write_keys(&dst);
 }
 
+/// Every step that a hook can stop a run after, in the order of the run.
+const ALL_STEPS: [Step; 7] = [Step::Checked, Step::Created, Step::Copied, Step::Synced, Step::Switched, Step::Refs, Step::Done];
+
 /// A run to SHA-256 that a hook stops; the error text.
 fn stopped_run(store: &Path, stop_after: Option<Step>) -> String {
     let dst = copy_path(store);
@@ -862,7 +884,7 @@ fn assert_finished(dst: &Path, before: &Recorded) {
 /// same command again finishes the job.
 #[test]
 fn crash_after_each_step_then_rerun() {
-    for step in [Step::Checked, Step::Created, Step::Copied, Step::Synced, Step::Switched, Step::Done] {
+    for step in ALL_STEPS {
         let dir = seeded_store();
         let store = dir.path().join("store");
         let dst = copy_path(&store);
@@ -995,13 +1017,10 @@ fn a_read_error_in_the_source_fails_and_leaves_dst_not_done() {
     assert_finished(&dst, &before);
 }
 
-/// A ref that names the head commit names the new head commit after a
-/// copy, and the ref stays in the checkpoint (REG-02).
+/// A ref that names the head commit names the new head commit after a copy,
+/// with its ID, its name and its kind (REG-02).
 #[test]
 fn a_rehash_moves_a_ref_to_the_new_head_commit() {
-    use metadata::registry::{RefEntry, RefId, RefKind, Registry};
-    use metadata::head::HeadRecord;
-
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -1009,26 +1028,22 @@ fn a_rehash_moves_a_ref_to_the_new_head_commit() {
     let store = dir.path().join("store");
     run_seed(&store, &src, None).unwrap();
 
-    // A new head commit with a registry that has one tag on the head.
+    // A tag on the head commit.
     let head = scan_store(&store).head.unwrap();
-    let id = RefId::new_v7(1_700_000_000_000, [3; 10]);
-    let mut registry = Registry::new();
-    registry.apply_put(RefEntry {
-        id,
-        kind: RefKind::Tag,
-        target: head.commit,
-        created_at: 1_700_000_000,
-        parent: None,
-        props: BTreeMap::new(),
-    });
-    common::write_head(&store, &HeadRecord { owner: head.owner, commit: Some(head.commit), root: head.root, checkpoint: registry.encode_checkpoint() });
+    let refs = content::ref_map_for_write(&store).unwrap();
+    let host = refs.resolve(&common::branch(), |_| true).unwrap();
+    let tag = refs.clone_ref(&host, RefKind::Tag, Some("v1"), fresh(1_700_000_000_000, 3)).unwrap();
+    drop(refs);
+    assert_eq!(tag.commit_key(), head.commit);
 
     let dst = copy(&store, "sha256");
-    let after = scan_store(&dst);
-    let new_head = after.head.unwrap();
+    let new_head = scan_store(&dst).head.unwrap();
     assert_ne!(new_head.commit, head.commit);
-    assert_eq!(after.registry.len(), 1);
-    assert_eq!(after.registry.get(&id).unwrap().target, new_head.commit);
+    let after = kept(&dst);
+    assert_eq!(after.len(), 2, "the branch and the tag");
+    let moved = after.iter().find(|e| e.id == tag.id).expect("the tag is in the copy");
+    assert_eq!((moved.kind, moved.engine_name.as_str(), &moved.props), (RefKind::Tag, "v1", &tag.props));
+    assert_eq!(moved.commit_key(), new_head.commit, "the tag names the new head commit");
 }
 
 /// GC-01, CMT-03: the head commit of the copy has the head root as its
@@ -1065,12 +1080,21 @@ fn a_rehash_keeps_the_new_head_commit_and_a_mount_accepts_it() {
     let (_meta, _io, _locks) = slicefs_cli::mount::load_store(&dst, WalConfig::PerOp, None).expect("mount passes the head check");
 }
 
-/// A BLAKE3-256 store: the seed, a Tag on the seed commit, then a mount that
-/// drops `big.bin` and adds `new.bin`. The default branch and the tag name
-/// two different trees.
-fn seeded_with_tag() -> TempDir {
-    use metadata::registry::{RefEntry, RefId, RefKind};
+/// The ID and the time of a ref that a test makes: the same text gives the
+/// same ID.
+fn fresh(ms: u64, n: u8) -> Fresh {
+    Fresh { ms, rand: [n; 10] }
+}
 
+/// The ID of the tag of `seeded_with_tag`.
+fn v1_id() -> RefId {
+    RefId::new_v7(1_700_000_000_000, [5; 10])
+}
+
+/// A BLAKE3-256 store: the seed, a tag `v1` on the seed commit, then a mount
+/// that drops `big.bin` and adds `new.bin`. The branch of this host and the tag
+/// name two different trees.
+fn seeded_with_tag() -> TempDir {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -1079,55 +1103,81 @@ fn seeded_with_tag() -> TempDir {
     std::fs::write(src.join("empty"), b"").unwrap();
     let store = dir.path().join("store");
     run_seed(&store, &src, None).unwrap();
+    let refs = content::ref_map_for_write(&store).unwrap();
+    let host = refs.resolve(&common::branch(), |_| true).unwrap();
+    refs.clone_ref(&host, RefKind::Tag, Some("v1"), fresh(1_700_000_000_000, 5)).unwrap();
+    drop(refs);
     let fs = open_fs(&store);
-    let tag = RefEntry {
-        id: RefId::new_v7(1_700_000_000_000, [5; 10]),
-        kind: RefKind::Tag,
-        target: fs.meta().head_commit().unwrap(),
-        created_at: 1_700_000_000,
-        parent: None,
-        props: BTreeMap::from([("name".to_owned(), "v1".to_owned())]),
-    };
-    fs.meta().put_ref(tag).unwrap();
     fs.simulate_unlink(1, "big.bin").unwrap();
     write_file(&fs, 1, "new.bin", &data(5, 100 << 10));
     close_fs(fs);
     dir
 }
-/// Each ref of the store: its commit and the tree files of its commit.
-fn ref_dumps(store: &Path) -> BTreeMap<metadata::registry::RefId, (metadata::commit::Commit, BTreeMap<String, String>)> {
-    let registry = scan_store(store).registry;
-    let io = content::store_io_read_only(store).unwrap();
-    let mut reader = metadata::store_io::NodeReader(Arc::clone(io.store()));
-    registry
-        .iter()
-        .map(|e| {
-            let c = metadata::commit::read_commit(&mut reader, &e.target).unwrap();
-            let dump = dump_root(store, &c.tree);
-            (e.id, (c, dump))
+
+/// One kept ref of a store as a test compares it: the ref, its commit, and the
+/// files that the ref reads through its own engine commit.
+struct RefDump {
+    info: RefInfo,
+    commit: metadata::commit::Commit,
+    files: BTreeMap<String, String>,
+}
+
+/// The files of the tree of `info`, read through the engine commit of the ref
+/// (`RefMap::open_front`): only the packs that the ref itself names are read, so
+/// a ref that did not take the packs of its objects fails here.
+fn ref_files(store: &Path, info: &RefInfo) -> BTreeMap<String, String> {
+    let refs = content::ref_map(store).unwrap();
+    let cs = refs.open_front(info).unwrap();
+    let commit = metadata::commit::read_commit(&mut metadata::store_io::NodeReader(Arc::clone(&cs)), &info.commit_key()).unwrap();
+    let io = Arc::new(Mutex::new(metadata::store_io::StoreIo::new(store, Arc::clone(&cs))));
+    let meta = DictMetadataStore::load_from_root(io.clone(), &commit.tree).unwrap();
+    let files = common::dump(&SliceFsFilesystem::new(meta, io, None));
+    cs.close().unwrap();
+    files
+}
+
+/// Each kept ref of the store by ID.
+fn ref_dumps(store: &Path) -> BTreeMap<RefId, RefDump> {
+    kept(store)
+        .into_iter()
+        .map(|info| {
+            let commit = commit_of(store, &info.commit_key());
+            let files = ref_files(store, &info);
+            (info.id, RefDump { info, commit, files })
         })
         .collect()
 }
 
-/// The target of each ref of the store.
-fn ref_targets(store: &Path) -> BTreeMap<metadata::registry::RefId, ObjectKey> {
-    scan_store(store).registry.iter().map(|e| (e.id, e.target)).collect()
+/// The commit of each kept ref of the store.
+fn ref_targets(store: &Path) -> BTreeMap<RefId, ObjectKey> {
+    kept(store).iter().map(|e| (e.id, e.commit_key())).collect()
+}
+
+/// The ref `new` (in a copy) is the ref `old` (in its source): the same ID,
+/// kind, engine name and properties, the same files, and a commit with the same
+/// time, node and message.
+fn assert_same_ref(id: &RefId, old: &RefDump, new: &RefDump) {
+    assert_eq!((new.info.kind, &new.info.engine_name), (old.info.kind, &old.info.engine_name), "ref {id}");
+    assert_eq!(new.info.props, old.info.props, "ref {id} keeps its properties");
+    assert_eq!(new.info.damaged, None, "ref {id}");
+    assert_eq!(new.files, old.files, "ref {id} reads the same files");
+    assert_eq!((new.commit.time, new.commit.node, &new.commit.message), (old.commit.time, old.commit.node, &old.commit.message), "ref {id}");
 }
 
 /// GC-01, CMT-03: a copy has the tree and the commit of every ref; the tag
 /// keeps its files, each commit keeps time, node and message. The parent of
-/// main's commit is the tag's commit, a live commit: main's new commit
-/// names the tag's new commit (parents first).
+/// the commit of the branch is the commit of the tag, a live commit: the new
+/// commit of the branch names the new commit of the tag (parents first).
 #[test]
 fn a_store_with_a_tag_copies_every_ref_to_sha256() {
     let dir = seeded_with_tag();
     let store = dir.path().join("store");
     assert_eq!(all_tags(&store), BTreeSet::from([0x1e]));
     let before = ref_dumps(&store);
-    assert_eq!(before.len(), 2, "the default branch and the tag");
-    let trees: BTreeSet<_> = before.values().map(|(c, _)| c.tree).collect();
+    assert_eq!(before.len(), 2, "the branch of this host and the tag");
+    let trees: BTreeSet<_> = before.values().map(|d| d.commit.tree).collect();
     assert_eq!(trees.len(), 2, "two different trees");
-    let dumps: BTreeSet<_> = before.values().map(|(_, d)| d.keys().cloned().collect::<Vec<_>>()).collect();
+    let dumps: Vec<Vec<String>> = before.values().map(|d| d.files.keys().cloned().collect()).collect();
     assert!(dumps.iter().any(|d| d.contains(&"/big.bin".to_owned())), "the tag holds big.bin");
     assert!(dumps.iter().any(|d| d.contains(&"/new.bin".to_owned())), "the branch holds new.bin");
 
@@ -1143,23 +1193,21 @@ fn a_store_with_a_tag_copies_every_ref_to_sha256() {
     assert_eq!(all_tags(&dst), BTreeSet::from([0x12]), "every live object has the target hash");
     let after = ref_dumps(&dst);
     assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "every ref is still there");
-    for (id, (old, old_dump)) in &before {
-        let (new, new_dump) = &after[id];
-        assert_eq!(new_dump, old_dump, "ref {id} reads the same files");
-        assert_ne!(new.tree, old.tree);
-        assert_eq!((new.time, new.node, &new.message), (old.time, old.node, &old.message), "ref {id}");
+    for (id, old) in &before {
+        assert_same_ref(id, old, &after[id]);
+        assert_ne!(after[id].commit.tree, old.commit.tree);
     }
-    // The tag is on the seed commit (no parents); main's commit has the seed
-    // commit as its one parent. In the copy, main's parent is the tag's new
-    // commit: it reads, and its tree is the tag's new tree.
-    let tag = metadata::registry::RefId::new_v7(1_700_000_000_000, [5; 10]);
+    // The tag is on the seed commit (no parents); the commit of the branch has
+    // the seed commit as its one parent. In the copy, its parent is the new
+    // commit of the tag: it reads, and its tree is the new tree of the tag.
+    let tag = v1_id();
     let main = *before.keys().find(|id| **id != tag).unwrap();
     let targets = ref_targets(&dst);
-    assert_eq!(before[&main].0.parents.len(), 1);
-    assert_eq!(after[&tag].0.parents, Vec::<ObjectKey>::new(), "the tag's commit keeps its parents (none)");
-    assert_eq!(after[&main].0.parents, vec![targets[&tag]], "main names the tag's new commit");
-    let parent = commit_of(&dst, &after[&main].0.parents[0]);
-    assert_eq!(parent.tree, after[&tag].0.tree);
+    assert_eq!(before[&main].commit.parents.len(), 1);
+    assert_eq!(after[&tag].commit.parents, Vec::<ObjectKey>::new(), "the commit of the tag keeps its parents (none)");
+    assert_eq!(after[&main].commit.parents, vec![targets[&tag]], "the branch names the new commit of the tag");
+    let parent = commit_of(&dst, &after[&main].commit.parents[0]);
+    assert_eq!(parent.tree, after[&tag].commit.tree);
     let report = slicefs_cli::scrub::scrub(&dst, false).unwrap();
     assert!(report.is_clean(), "{:?}", report.errors);
     drop(slicefs_cli::mount::load_store(&dst, WalConfig::PerOp, None).expect("a mount accepts the store"));
@@ -1170,55 +1218,34 @@ fn a_store_with_a_tag_copies_every_ref_to_sha256() {
     assert_eq!(ref_targets(&dst), targets, "a second run moves no ref");
 }
 
-/// T-31-28: a ref whose commit is missing refuses the run before any write.
+/// T-31-28: a ref whose commit is damaged refuses the run before any write.
 #[test]
-fn rehash_refuses_a_ref_whose_commit_is_missing() {
-    use metadata::registry::{RefEntry, RefId, RefKind};
+fn rehash_refuses_a_ref_whose_commit_is_damaged() {
     let dir = seeded_with_tag();
     let store = dir.path().join("store");
-    let ghost = RefEntry {
-        id: RefId::new_v7(1_700_000_000_001, [6; 10]),
-        kind: RefKind::Tag,
-        target: ObjectKey::example(4242),
-        created_at: 1,
-        parent: None,
-        props: BTreeMap::new(),
-    };
-    common::append_record(&store, common::REC_REF_PUT, &ghost.encode());
+    let tag = kept(&store).into_iter().find(|e| e.id == v1_id()).unwrap();
+    assert_ne!(tag.commit_key(), scan_store(&store).head.unwrap().commit, "the tag is not the head");
+    common::damage_object(&store, &content::to_id(&tag.commit_key()));
 
-    let ghost_id = ghost.id.to_string();
-    assert_refused_and_unchanged(&store, &["rehash refused", &ghost_id], || refused(&store, "sha256", false));
-    assert_refused_and_unchanged(&store, &["rehash refused", &ghost_id], || refused(&store, "sha256", true));
+    let id = tag.id.to_string();
+    assert_refused_and_unchanged(&store, &["rehash refused", &id], || refused(&store, "sha256", false));
+    assert_refused_and_unchanged(&store, &["rehash refused", &id], || refused(&store, "sha256", true));
 }
 
 /// The refs of the chain fixture, by ID.
 struct Chain {
-    main: metadata::registry::RefId,
-    v1: metadata::registry::RefId,
-    v2: metadata::registry::RefId,
-    p1: metadata::registry::RefId,
-}
-
-/// A ref entry of the chain fixture.
-fn chain_ref(id: metadata::registry::RefId, kind: metadata::registry::RefKind, target: ObjectKey, name: &str) -> metadata::registry::RefEntry {
-    metadata::registry::RefEntry {
-        id,
-        kind,
-        target,
-        created_at: 1_700_000_000,
-        parent: None,
-        props: BTreeMap::from([("name".to_owned(), name.to_owned())]),
-    }
+    main: RefId,
+    v1: RefId,
+    v2: RefId,
+    p1: RefId,
 }
 
 /// A BLAKE3-256 store with a chain of three commits: the seed (C0) with the
 /// tag `v1`, a write and a commit (C1) with the tag `v2` and the pin `p1`,
-/// a write and a commit (C2, main). The IDs of the tags put main before
-/// `v2` and `v2` before `v1` in the registry, so a rewrite in registry
-/// order sees each child before its parent.
+/// a write and a commit (C2, the branch of this host). The IDs of the tags put
+/// the branch before `v2` and `v2` before `v1` in the listing, so a rewrite in
+/// listing order sees each child before its parent.
 fn chain_store() -> (TempDir, Chain) {
-    use metadata::registry::{RefId, RefKind};
-
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -1226,28 +1253,25 @@ fn chain_store() -> (TempDir, Chain) {
     std::fs::write(src.join("a.txt"), b"first").unwrap();
     let store = dir.path().join("store");
     run_seed(&store, &src, None).unwrap();
-    let main = scan_store(&store).head.unwrap().owner;
-    // UUIDv7 IDs with a time after the seed's: they sort after main; v2 sorts
-    // before v1. `created_at` stays small.
-    let chain = Chain {
-        main,
-        v1: RefId::new_v7(0xFFFF_FFFF_FFFF, [1; 10]),
-        v2: RefId::new_v7(0xFFFF_FFFF_FF00, [2; 10]),
-        p1: RefId::new_v7(1_700_000_000_000, [3; 10]),
-    };
+    let refs = content::ref_map_for_write(&store).unwrap();
+    let host = refs.resolve(&common::branch(), |_| true).unwrap();
+    // UUIDv7 IDs with a time after the seed's: they sort after the branch; v2
+    // sorts before v1.
+    let v1 = refs.clone_ref(&host, RefKind::Tag, Some("v1"), fresh(0xFFFF_FFFF_FFFF, 1)).unwrap().id;
     let fs = open_fs(&store);
-    let c0 = fs.meta().head_commit().unwrap();
-    fs.meta().put_ref(chain_ref(chain.v1, RefKind::Tag, c0, "v1")).unwrap();
     write_file(&fs, 1, "b.bin", &data(42, 50 << 10));
     fs.meta().commit().unwrap();
     let c1 = fs.meta().head_commit().unwrap();
-    assert_ne!(c1, c0);
-    fs.meta().put_ref(chain_ref(chain.v2, RefKind::Tag, c1, "v2")).unwrap();
-    fs.meta().put_ref(chain_ref(chain.p1, RefKind::Pin, c1, "p1")).unwrap();
+    let host = refs.resolve(&common::branch(), |_| true).unwrap();
+    assert_eq!(host.commit_key(), c1, "the branch names the commit of the mount");
+    let v2 = refs.clone_ref(&host, RefKind::Tag, Some("v2"), fresh(0xFFFF_FFFF_FF00, 2)).unwrap().id;
+    let p1 = refs.pin(c1, &host, Some("p1"), None, fresh(1_700_000_000_000, 3)).unwrap().id;
     write_file(&fs, 1, "c.bin", &data(43, 40 << 10));
     close_fs(fs);
-    (dir, chain)
+    drop(refs);
+    (dir, Chain { main: host.id, v1, v2, p1 })
 }
+
 /// The commit `key` of the store.
 fn commit_of(store: &Path, key: &ObjectKey) -> metadata::commit::Commit {
     let io = content::store_io_read_only(store).unwrap();
@@ -1264,18 +1288,17 @@ fn assert_chain_links(store: &Path, chain: &Chain) {
     assert_eq!(t[&chain.p1], t[&chain.v2], "p1 names the commit of v2");
 }
 
-/// SC1, OPS-01, CMT-03: a chain of three commits, its refs in the registry
-/// in the order child before parent, is copied parents first: each new
-/// commit names the new commit of its parent. Every ref reads the same
-/// files, scrub is clean, and every ref opens through `mount::start` (main
-/// writable, the tags and the pin read-only).
+/// SC1, OPS-01, CMT-03: a chain of three commits, its refs in the listing in
+/// the order child before parent, is copied parents first: each new commit
+/// names the new commit of its parent. Every ref reads the same files through
+/// its own engine commit, scrub is clean, and the branch mounts.
 #[test]
 fn a_three_level_chain_is_copied_parents_first() {
     let (dir, chain) = chain_store();
     let store = dir.path().join("store");
-    let order: Vec<_> = scan_store(&store).registry.iter().map(|e| e.id).collect();
+    let order: Vec<_> = kept(&store).iter().map(|e| e.id).collect();
     let at = |id| order.iter().position(|x| *x == id).unwrap();
-    assert!(at(chain.main) < at(chain.v2) && at(chain.v2) < at(chain.v1), "registry order: main, v2, v1");
+    assert!(at(chain.main) < at(chain.v2) && at(chain.v2) < at(chain.v1), "listing order: main, v2, v1");
     assert_chain_links(&store, &chain);
     assert_eq!(all_tags(&store), BTreeSet::from([0x1e]));
     let before = ref_dumps(&store);
@@ -1285,31 +1308,27 @@ fn a_three_level_chain_is_copied_parents_first() {
     assert_eq!(all_tags(&dst), BTreeSet::from([0x12]));
     assert_chain_links(&dst, &chain);
     let after = ref_dumps(&dst);
-    for (id, (old, old_dump)) in &before {
-        let (new, new_dump) = &after[id];
-        assert_eq!(new_dump, old_dump, "ref {id} reads the same files");
-        assert_eq!((new.time, new.node, &new.message), (old.time, old.node, &old.message), "ref {id}");
+    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+    for (id, old) in &before {
+        assert_same_ref(id, old, &after[id]);
     }
     let report = slicefs_cli::scrub::scrub(&dst, false).unwrap();
     assert!(report.is_clean(), "{:?}", report.errors);
 
-    // Each ref opens as `mount --root` opens it; main is last, as its
-    // writable mount can write the store.
-    for (sel, id, read_only) in [("v1", chain.v1, true), ("v2", chain.v2, true), ("p1", chain.p1, true), ("main", chain.main, false)] {
-        let args = slicefs_cli::mount::StartArgs { root: Some(sel.to_owned()), ..Default::default() };
-        let started = slicefs_cli::mount::start(&dst, &args, None).unwrap_or_else(|e| panic!("start --root {sel}: {e}"));
-        assert_eq!(started.fs.is_read_only(), read_only, "{sel}");
-        assert_eq!(common::dump(&started.fs), after[&id].1, "{sel} reads its files through the mount");
-        assert!(started.fs.shutdown(), "{sel}: the final commit must work");
-        started.stop();
-    }
+    // The branch mounts, writable; the tags and the pin read in `ref_dumps`
+    // through their own commits (a tag mount comes with plan 41-20).
+    let started = slicefs_cli::mount::start(&dst, &slicefs_cli::mount::StartArgs::default(), None).unwrap_or_else(|e| panic!("start: {e}"));
+    assert!(!started.fs.is_read_only());
+    assert_eq!(common::dump(&started.fs), after[&chain.main].files, "the branch reads its files through the mount");
+    assert!(started.fs.shutdown(), "the final commit must work");
+    started.stop();
 }
 
 /// HASH-04, D-18 over the chain: after a stop at each step, a run again
 /// gives the parent links, and the run after that changes nothing.
 #[test]
 fn a_chain_after_a_stop_at_each_step_then_rerun() {
-    for step in [Step::Checked, Step::Created, Step::Copied, Step::Synced, Step::Switched, Step::Done] {
+    for step in ALL_STEPS {
         let (dir, chain) = chain_store();
         let store = dir.path().join("store");
         let dst = copy_path(&store);
@@ -1318,6 +1337,7 @@ fn a_chain_after_a_stop_at_each_step_then_rerun() {
         rehash(&store, "sha256", false);
         assert_eq!(all_tags(&dst), BTreeSet::from([0x12]), "{step:?}");
         assert_chain_links(&dst, &chain);
+        assert_refs_copied(&store, &dst);
         let targets = ref_targets(&dst);
         let again = rehash(&store, "sha256", false);
         assert!(again.contains("is done already"), "{step:?}: {again}");
@@ -1336,35 +1356,38 @@ fn listed(store: &Path, name: &str) -> serde_json::Value {
     v["refs"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("no ref {name}: {v}")).clone()
 }
 
-/// A ref made by `root clone` has the commit of its source as its parent.
-/// That commit is live (the clone names it), so in the copy `root list`
-/// shows its new hash as the parent, the same as the target.
+/// A ref made by `root clone` has its source ref as its parent. A ref ID does
+/// not hold a hash, so in the copy `root list` shows the same ID, name and
+/// parent, and the new hash of the commit as the target.
 #[test]
-fn root_list_shows_the_new_parent_of_a_clone_in_the_copy() {
+fn root_list_shows_the_same_ref_with_a_new_target_in_the_copy() {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.bin"), data(51, 40 << 10)).unwrap();
     let store = dir.path().join("store");
     run_seed(&store, &src, None).unwrap();
+    let host = common::branch();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs"))
-        .args(["root".as_ref(), "clone".as_ref(), store.as_os_str(), "main".as_ref(), "--name".as_ref(), "dev".as_ref()])
+        .args(["root".as_ref(), "clone".as_ref(), store.as_os_str(), host.as_ref(), "--name".as_ref(), "dev".as_ref()])
         .output()
         .unwrap();
     assert!(out.status.success(), "root clone: {}", String::from_utf8_lossy(&out.stderr));
-    // Main moves on; the clone keeps the seed commit as its target and parent.
+    // The host branch moves on; the clone keeps the seed commit.
     let fs = open_fs(&store);
     write_file(&fs, 1, "b.bin", &data(52, 30 << 10));
     close_fs(fs);
     let before = listed(&store, "dev");
-    assert_eq!(before["parent"], before["target"]);
-    assert!(before["parent"].as_str().unwrap().starts_with("1e"), "{before}");
+    assert_eq!(before["parent"], listed(&store, &host)["id"], "the parent is the source ref");
+    assert!(before["target"].as_str().unwrap().starts_with("1e"), "{before}");
 
     let dst = copy(&store, "sha256");
     let after = listed(&dst, "dev");
+    for field in ["id", "kind", "name", "engine_name", "parent", "created_at", "props"] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
     assert_ne!(after["target"], before["target"]);
-    assert!(after["parent"].as_str().unwrap().starts_with("12"), "{after}");
-    assert_eq!(after["parent"], after["target"], "the parent has the new hash of the seed commit");
+    assert!(after["target"].as_str().unwrap().starts_with("12"), "{after}");
     assert_eq!(listed(&store, "dev"), before, "the source still lists the old hash");
 }
 
@@ -1417,4 +1440,164 @@ fn a_copy_with_engine_directories_and_no_header_is_new() {
     assert!(report.contains("copied into"), "{report}");
     assert!(is_done(&dst));
     assert!(marker(&dst).contains("rehash-of "));
+}
+
+/// A BLAKE3-256 store with every kind of kept ref, and a temporary branch: the
+/// seed commit C0; the branches `feature` (a clone at C0) and `side` (an empty
+/// tree, with a free property); the tag `v1` at C0; a temporary branch; then a
+/// mount commit C1 on the branch of this host; then a pin of the older commit
+/// C0 (it ends in 2096). Five kept refs, six refs in all.
+fn many_refs_store() -> TempDir {
+    let dir = seeded_small();
+    let store = dir.path().join("store");
+    let refs = content::ref_map_for_write(&store).unwrap();
+    let host = refs.resolve(&common::branch(), |_| true).unwrap();
+    let c0 = host.commit_key();
+    let ms = 1_700_000_000_000;
+    refs.clone_ref(&host, RefKind::Branch, Some("feature"), fresh(ms, 1)).unwrap();
+    refs.clone_ref(&host, RefKind::Tag, Some("v1"), fresh(ms, 2)).unwrap();
+    let owner = BTreeMap::from([("owner".to_owned(), "ann".to_owned())]);
+    refs.create_branch(Some("side"), owner, None, fresh(ms, 3)).unwrap();
+    refs.create_temp(Some(4_000_000_000), fresh(ms, 4)).unwrap();
+    let fs = open_fs(&store);
+    write_file(&fs, 1, "new.bin", &data(9, 30 << 10));
+    close_fs(fs);
+    let host = refs.resolve(&common::branch(), |_| true).unwrap();
+    assert_ne!(host.commit_key(), c0, "the branch of this host moved on");
+    refs.pin(c0, &host, None, Some(4_000_000_000), fresh(ms, 5)).unwrap();
+    assert_eq!(refs.list_all().unwrap().len(), 6);
+    dir
+}
+
+/// Every kept ref of `store` is in `copy`, with its engine name, kind, ID and
+/// properties, and reads the same files through its own commit.
+fn assert_refs_copied(store: &Path, copy: &Path) {
+    let (before, after) = (ref_dumps(store), ref_dumps(copy));
+    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>(), "the same refs");
+    for (id, old) in &before {
+        assert_same_ref(id, old, &after[id]);
+    }
+}
+
+/// INT-05, owner order 2026-12-04: a copy makes every branch, tag and pin of the
+/// source as an engine name, with the same name and properties, each on its copied
+/// commit; a temporary branch is not copied; `sys/rehash-done` is there.
+#[test]
+fn a_copy_keeps_every_ref_as_an_engine_name() {
+    let dir = many_refs_store();
+    let store = dir.path().join("store");
+    let before = ref_dumps(&store);
+    assert_eq!(before.len(), 5);
+    let files = tree(&store);
+
+    let report = rehash(&store, "sha256", false);
+    let dst = copy_path(&store);
+    assert!(report.contains("5 roots (5 refs)") || report.contains("(5 refs)"), "{report}");
+    assert_eq!(tree(&store), files, "the source is not changed");
+    assert!(is_done(&dst));
+    assert_refs_copied(&store, &dst);
+
+    let all = content::ref_map(&dst).unwrap().list_all().unwrap();
+    assert_eq!(all.len(), 5, "no temporary branch: {:?}", all.iter().map(|e| &e.engine_name).collect::<Vec<_>>());
+    let mut names: Vec<(&str, &str)> = all.iter().map(|e| (e.kind.name(), e.engine_name.as_str())).collect();
+    names.sort_unstable();
+    let host = common::branch();
+    let pin = all.iter().find(|e| e.kind == RefKind::Pin).expect("a pin");
+    assert!(pin.engine_name.starts_with("pin/") && pin.engine_name.ends_with(&pin.id.to_string()), "{}", pin.engine_name);
+    let mut want = vec![("branch", "feature"), ("branch", host.as_str()), ("branch", "side"), ("pin", pin.engine_name.as_str()), ("tag", "v1")];
+    want.sort_unstable();
+    assert_eq!(names, want);
+    let side = all.iter().find(|e| e.engine_name == "side").unwrap();
+    assert_eq!(side.props.user["owner"], "ann", "a free property is copied");
+    assert_eq!(pin.props.expires, Some(4_000_000_000), "the end time of a pin is copied");
+    assert_eq!(pin.props.parent, before.values().find(|d| d.info.engine_name == host).map(|d| d.info.id), "the parent ref ID stays");
+    let report = slicefs_cli::scrub::scrub(&dst, false).unwrap();
+    assert!(report.is_clean(), "{:?}", report.errors);
+}
+
+/// T-41-60: a copy that stops after two of the refs is not done and is refused at
+/// open; the same command makes the other refs and the done tag.
+#[test]
+fn a_crash_in_the_ref_step_is_finished_by_a_rerun() {
+    let dir = many_refs_store();
+    let store = dir.path().join("store");
+    let dst = copy_path(&store);
+    let before = record(&store);
+    let files = tree(&store);
+    let a = RehashArgs { stop_after_refs: Some(2), ..args(&store, &dst, "sha256", false) };
+    let e = err_text(rehash_report_with(&a, &mut |_| {}));
+    assert!(e.contains("test hook") && e.contains("2 refs"), "{e}");
+    assert_refused_at_open(&dst);
+    let made = content::copy_ref_map(&dst).unwrap().list(&[RefKind::Branch, RefKind::Tag, RefKind::Pin]).unwrap();
+    assert_eq!(made.len(), 3, "the branch of the switch, and two more refs: {:?}", made.iter().map(|e| &e.engine_name).collect::<Vec<_>>());
+    assert_eq!(tree(&store), files, "the source is not changed");
+
+    let report = rehash(&store, "sha256", false);
+    assert!(!report.contains("is done already"), "{report}");
+    assert_finished(&dst, &before);
+    assert_refs_copied(&store, &dst);
+    let again = rehash(&store, "sha256", false);
+    assert!(again.contains("is done already"), "{again}");
+}
+
+/// T-41-60: a name in the copy that holds another commit than the copy of its
+/// ref is an error that names it, and no done tag is made.
+#[test]
+fn a_name_with_another_commit_is_an_error() {
+    let dir = many_refs_store();
+    let store = dir.path().join("store");
+    let dst = copy_path(&store);
+    stopped_run(&store, Some(Step::Switched));
+    // Another branch under the name `feature`, made before the rerun.
+    content::copy_ref_map(&dst).unwrap().create_branch(Some("feature"), BTreeMap::new(), None, fresh(1_700_000_000_000, 9)).unwrap();
+
+    let e = refused(&store, "sha256", false);
+    assert!(e.contains("rehash refused") && e.contains("branch feature") && e.contains("another commit"), "{e}");
+    assert!(!is_done(&dst), "no done tag");
+    assert_refused_at_open(&dst);
+    assert!(!dst.join(REHASH_TMP_DIR).exists());
+}
+
+/// A ref command takes no store lock, so a ref can change in the source while a
+/// copy runs. The copy has the refs of the start, so it is not made done; the
+/// same command again takes the refs as they are then.
+#[test]
+fn a_ref_made_in_the_source_during_the_copy_is_refused() {
+    let dir = many_refs_store();
+    let store = dir.path().join("store");
+    let dst = copy_path(&store);
+    let path = store.clone();
+    let late = move |step: Step| {
+        if step == Step::Refs {
+            content::ref_map_for_write(&path).unwrap().create_branch(Some("late"), BTreeMap::new(), None, fresh(1_700_000_000_000, 8)).unwrap();
+        }
+    };
+    let a = RehashArgs { on_step: Some(&late), ..args(&store, &dst, "sha256", false) };
+    let e = err_text(rehash_report_with(&a, &mut |_| {}));
+    assert!(e.contains("changed while the copy ran") && e.contains("late") && e.contains("is not done"), "{e}");
+    assert!(!is_done(&dst));
+    assert_refused_at_open(&dst);
+
+    rehash(&store, "sha256", false);
+    assert!(is_done(&dst));
+    assert!(kept(&dst).iter().any(|e| e.engine_name == "late"), "the new ref is in the copy");
+    assert_refs_copied(&store, &dst);
+}
+
+/// A ref that an unfinished copy made and that is then deleted in the source
+/// would stay in the copy: the rerun refuses it, and no done tag is made.
+#[test]
+fn a_ref_deleted_in_the_source_after_a_stop_is_refused_by_the_rerun() {
+    let dir = many_refs_store();
+    let store = dir.path().join("store");
+    let dst = copy_path(&store);
+    stopped_run(&store, Some(Step::Refs));
+    let refs = content::ref_map_for_write(&store).unwrap();
+    refs.delete(&refs.resolve("v1", |_| true).unwrap()).unwrap();
+    drop(refs);
+
+    let e = refused(&store, "sha256", false);
+    assert!(e.contains("rehash refused") && e.contains("tag v1") && e.contains("not a copy of this source"), "{e}");
+    assert!(!is_done(&dst), "no done tag");
+    assert_refused_at_open(&dst);
 }

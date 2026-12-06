@@ -576,15 +576,56 @@ fn the_read_only_front_refuses_writes_and_makes_no_lease() {
     let unknown = Blake3_256.id(b"unknown");
     assert!(!r.contains(&unknown));
     assert!(r.get(&unknown).is_none());
-    for e in [r.put(b"x").unwrap_err(), r.sync().unwrap_err(), r.renew().unwrap_err()] {
+    for e in [r.put(b"x").unwrap_err(), r.sync().unwrap_err()] {
         assert!(matches!(&e, Error::Io(io) if io.to_string().contains("read-only")), "{e}");
     }
+    // A front over a reader with no hold has nothing to renew (a held reader renews its hold).
+    r.renew().unwrap();
     r.set_zstd_level(5);
     r.close().unwrap();
     // A backend that fails is Io for a reader too.
     m.fail_reads(true);
     assert!(matches!(r.try_contains(&id), Err(Error::Io(_))));
     assert!(leases_of(&m).is_empty());
+}
+
+/// A front over a held reader (a tag or a pin mount) renews its hold, and
+/// `close` and the drop give the hold back (the lease record is removed).
+#[test]
+fn a_front_over_a_held_reader_renews_and_gives_the_hold_back() {
+    let tmp = TempDir::new().unwrap();
+    let m = Arc::new(MemShared::new());
+    let store = Store::new(m.clone(), m.clone(), tmp.path().join("scratch"));
+    let opts = Options { read_only: true, ..Options::default() };
+    let id = {
+        let w = ChunkStore::new(store.clone(), Options::default()).unwrap();
+        let id = w.put(&random(900, 5)).unwrap();
+        w.publish_tag("t", id, 0).unwrap();
+        w.close().unwrap();
+        id
+    };
+    let held = |store: &Store| ChunkStore::on_reader(store.clone(), storage_engine::Reader::open_tag(store, "t", true).unwrap(), opts.clone()).unwrap();
+    let r = held(&store);
+    assert_eq!(leases_of(&m).len(), 1, "the reader holds the commit");
+    r.renew().unwrap();
+    r.renew().unwrap();
+    assert_eq!(r.read(&id).unwrap(), random(900, 5));
+    r.close().unwrap();
+    assert!(leases_of(&m).is_empty(), "close gives the hold back");
+    r.close().unwrap();
+    assert_eq!(r.read(&id).unwrap(), random(900, 5), "reads go on");
+    // The drop of a front that was not closed gives the hold back too.
+    let r = held(&store);
+    assert_eq!(leases_of(&m).len(), 1);
+    drop(r);
+    assert!(leases_of(&m).is_empty(), "the drop gives the hold back");
+    // A hold that was lost makes the renew fail, and the front is failed.
+    let r = held(&store);
+    for name in leases_of(&m) {
+        Values::remove(&*m, Space::Lease, &name).unwrap();
+    }
+    assert!(matches!(r.renew(), Err(Error::Io(_))));
+    assert!(r.is_failed());
 }
 
 #[test]

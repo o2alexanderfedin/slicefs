@@ -13,15 +13,13 @@ mod common;
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use metadata::registry::RefId;
+use metadata::names::RefId;
 use slicefs_cli::header;
 use slicefs_cli::mount::{start, Started, StartArgs};
-use slicefs_cli::roots::RootLock;
 use slicefs_cli::seed::run_seed;
 use tempfile::TempDir;
 
@@ -37,13 +35,32 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
     run_seed(&store, &src, None).unwrap();
-    let main = common::scan_store(&store).head.expect("a head").owner;
+    let host = slicefs_cli::host::default_branch().unwrap();
+    let main = slicefs_cli::content::ref_map(&store).unwrap().resolve(&host, |_| true).unwrap().id;
     (dir, store, main)
 }
 
 /// The count of commits and of uncovered journal records of the branch of `store`.
 fn segment_listing(store: &Path) -> Vec<(String, u64)> {
     common::branch_listing(store)
+}
+
+/// The stderr of a client run that must fail with exit code 1.
+fn refused(run: &Run) -> &str {
+    assert_eq!(run.code, Some(1), "the command must be refused: {} {}", run.stdout, run.stderr);
+    &run.stderr
+}
+
+/// Create `name` in the root directory with `bytes`, through the request
+/// handlers.
+fn write_file(fs: &slicefs_cli::filesystem::SliceFsFilesystem, name: &str, bytes: &[u8]) {
+    use slicefs_cli::handlers;
+    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
+        _ => panic!("create {name}"),
+    };
+    assert!(matches!(handlers::handle_write(fs, fh, 0, bytes), handlers::WriteResult::Ok(_)), "write {name}");
+    assert!(matches!(handlers::handle_release(fs, ino, fh), handlers::EmptyResult::Ok), "release {name}");
 }
 
 /// A writable mount of the default branch, with no commit timer and no
@@ -120,16 +137,6 @@ fn command(dir: &Path, tag: &str, json: bool, group: &str, sub: &str, store: &Pa
     client(dir, tag, &args)
 }
 
-/// The JSON of a list, with the `mounted` field of each ref masked.
-fn masked(run: &Run) -> serde_json::Value {
-    assert_eq!(run.code, Some(0), "the list failed: {}", run.stderr);
-    let mut v: serde_json::Value = serde_json::from_str(&run.stdout).unwrap_or_else(|e| panic!("{e}: {}", run.stdout));
-    for r in v["refs"].as_array_mut().expect("a refs array") {
-        r["mounted"] = serde_json::Value::Null;
-    }
-    v
-}
-
 /// The names in `ctl/` other than `server.lock`.
 fn spool_files(store: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(store.join("ctl"))
@@ -179,35 +186,6 @@ fn v7(n: u8) -> String {
     RefId::new_v7(1_700_000_000_000 + u64::from(n), [n; 10]).to_string()
 }
 
-/// LIVE-01 tracer: a writable mount makes `ctl/` (mode 0700) with
-/// `server.lock`; `root list` and `pin list` go to the mount and give the
-/// same JSON as the offline lists after the unmount (`mounted` masked); no
-/// spool file stays after a call.
-#[test]
-fn list_on_a_mounted_store_goes_to_the_mount() {
-    let (dir, store, _main) = seeded();
-    let started = mount(&store);
-    let ctl = store.join("ctl");
-    let m = std::fs::symlink_metadata(&ctl).expect("ctl/ exists");
-    assert!(m.is_dir(), "ctl is a directory");
-    assert_eq!(m.permissions().mode() & 0o777, 0o700, "ctl/ has mode 0700");
-    assert!(server_lock(&store).is_file(), "ctl/server.lock exists");
-
-    let roots_online = command(dir.path(), "roots-on", true, "root", "list", &store, &[]);
-    assert!(roots_online.stderr.is_empty(), "no note: {}", roots_online.stderr);
-    assert_eq!(spool_files(&store), Vec::<String>::new(), "no spool file stays after root list");
-    let pins_online = command(dir.path(), "pins-on", true, "pin", "list", &store, &[]);
-    assert_eq!(spool_files(&store), Vec::<String>::new(), "no spool file stays after pin list");
-    let online = (masked(&roots_online), masked(&pins_online));
-    let v: serde_json::Value = serde_json::from_str(&roots_online.stdout).unwrap();
-    assert_eq!(v["refs"][0]["mounted"], true, "the mount holds its ref");
-
-    unmount(started);
-    let roots_offline = command(dir.path(), "roots-off", true, "root", "list", &store, &[]);
-    let pins_offline = command(dir.path(), "pins-off", true, "pin", "list", &store, &[]);
-    assert_eq!(online, (masked(&roots_offline), masked(&pins_offline)), "the mount gives the refs of the store");
-}
-
 /// Start `slicefs <args>` against a mount whose request thread is stopped,
 /// while the test holds the server lock, so the client sees a live server
 /// that takes no request. When the request file is there, the lock goes
@@ -231,30 +209,13 @@ fn run_while_the_server_goes(dir: &Path, store: &Path, started: &Started, tag: &
     (wait(child, &out, &err, Duration::from_secs(2)), req)
 }
 
-/// Review IN-05: when the mount ends before it answers `root list`, the
-/// list reads the store and prints a note.
-#[test]
-fn list_reads_the_store_when_the_mount_ends_first() {
-    let (dir, store, _main) = seeded();
-    let started = mount(&store);
-    let (run, _req) = run_while_the_server_goes(dir.path(), &store, &started, "list-gone", &["root".as_ref(), "list".as_ref(), store.as_os_str()]);
-    assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
-    assert!(run.stdout.contains("main"), "{}", run.stdout);
-    assert!(
-        run.stderr.contains(&format!("note: the mount of {} gave no answer; the list shows the last committed state of the store", store.display())),
-        "{}",
-        run.stderr
-    );
-    started.stop();
-}
-
 /// LIVE-01, [Client wait]: when the server lock goes free before an answer,
 /// the client stops at once with a message that names its request file.
 #[test]
 fn the_client_stops_when_the_server_is_gone() {
     let (dir, store, _main) = seeded();
     let started = mount(&store);
-    let args: [&OsStr; 6] = ["root".as_ref(), "set".as_ref(), store.as_os_str(), "main".as_ref(), "k".as_ref(), "v".as_ref()];
+    let args: [&OsStr; 3] = ["root".as_ref(), "commit".as_ref(), store.as_os_str()];
     let (run, req) = run_while_the_server_goes(dir.path(), &store, &started, "gone", &args);
     assert_eq!(run.code, Some(1), "stderr: {}", run.stderr);
     assert!(
@@ -275,13 +236,10 @@ fn stale_spool_files_are_removed_at_mount_start() {
     let ctl = store.join("ctl");
     std::fs::create_dir_all(&ctl).unwrap();
     let id = v7(1);
-    std::fs::write(ctl.join(format!("{id}.req")), format!(r#"{{"schema":1,"id":"{id}","op":"list"}}"#)).unwrap();
+    std::fs::write(ctl.join(format!("{id}.req")), format!(r#"{{"schema":1,"id":"{id}","op":{{"commit":{{"sel":null,"message":null,"snapshot":false,"name":null}}}}}}"#)).unwrap();
     std::fs::write(ctl.join(format!("{}.running", v7(2))), b"{}").unwrap();
     std::fs::write(ctl.join(format!("{}.res", v7(3))), b"{}").unwrap();
     std::fs::write(ctl.join(format!("{}.req.tmp", v7(4))), b"{").unwrap();
-    // The registry bytes of a list reply (Phase 35 review IN-06).
-    std::fs::write(ctl.join(format!("{}.res.bin", v7(5))), b"\x02").unwrap();
-    std::fs::write(ctl.join(format!("{}.res.bin.tmp", v7(6))), b"\x02").unwrap();
     std::fs::write(ctl.join("junk"), b"x").unwrap();
 
     let started = mount(&store);
@@ -340,7 +298,7 @@ fn a_stop_with_no_shutdown_claims_no_more_requests() {
     let (first, second) = (v7(1), v7(2));
     let gate = started.fs.gate_shared();
     std::fs::write(ctl.join(format!("{first}.req")), format!(r#"{{"schema":1,"id":"{first}","op":{{"commit":{{"sel":null,"message":null,"snapshot":false,"name":null}}}}}}"#)).unwrap();
-    std::fs::write(ctl.join(format!("{second}.req")), format!(r#"{{"schema":1,"id":"{second}","op":"list"}}"#)).unwrap();
+    std::fs::write(ctl.join(format!("{second}.req")), format!(r#"{{"schema":1,"id":"{second}","op":{{"commit":{{"sel":null,"message":null,"snapshot":false,"name":null}}}}}}"#)).unwrap();
     wait_for("request 1 waits for the gate", || ctl.join(format!("{first}.running")).exists() && started.fs.test_gate_exclusive_waiters() > 0);
     let fs = std::sync::Arc::clone(&started.fs);
     let stopper = std::thread::spawn(move || fs.stop_ctl());
@@ -359,7 +317,7 @@ fn a_stop_with_no_shutdown_claims_no_more_requests() {
 /// and an offline command works.
 #[test]
 fn a_ctl_file_refuses_the_mount() {
-    let (dir, store, main) = seeded();
+    let (dir, store, _main) = seeded();
     std::fs::write(store.join("ctl"), b"not a directory").unwrap();
     let err = match start(&store, &StartArgs::default(), None) {
         Ok(started) => {
@@ -370,21 +328,21 @@ fn a_ctl_file_refuses_the_mount() {
     };
     assert_eq!(err, format!("{}/ctl is not a directory; remove it, then mount again", store.display()));
     drop(header::lock_offline(&store).expect("the store lock is free"));
-    drop(RootLock::try_acquire(&store, &main, false).unwrap().expect("the root lock is free"));
     assert!(!store.join("mount.lock").exists(), "the refused mount left no mount.lock");
     let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "b"]);
     assert_eq!(run.code, Some(0), "an offline command works: {}", run.stderr);
     assert!(std::fs::symlink_metadata(store.join("ctl")).unwrap().is_file(), "the ctl file stays");
 }
 
-/// LIVE-02: with a free store lock, a changing command runs on the store,
-/// and it makes no `ctl/`.
+/// LIVE-02: with a free store lock, `root commit` runs on the store, and it
+/// makes no `ctl/`.
 #[test]
 fn mode_is_offline_when_the_store_is_free() {
-    let (dir, store, _main) = seeded();
-    let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "a"]);
+    let (dir, store, main) = seeded();
+    let run = command(dir.path(), "commit", false, "root", "commit", &store, &[]);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    assert!(RefId::parse(run.stdout.trim_end()).is_some(), "an ID: {}", run.stdout);
+    let target = slicefs_cli::content::ref_map(&store).unwrap().resolve(&main.to_string(), |_| true).unwrap().commit_key();
+    assert_eq!(run.stdout.trim_end(), target.to_hex(), "the hash of the branch");
     assert!(std::fs::symlink_metadata(store.join("ctl")).is_err(), "no ctl entry");
 }
 
@@ -395,7 +353,7 @@ fn mode_is_in_use_when_an_offline_command_holds_the_lock() {
     let (dir, store, _main) = seeded();
     let before = segment_listing(&store);
     let held = header::lock_offline(&store).unwrap();
-    let run = command(dir.path(), "set", false, "root", "set", &store, &["main", "x", "1"]);
+    let run = command(dir.path(), "commit", false, "root", "commit", &store, &[]);
     drop(held);
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert!(
@@ -420,7 +378,7 @@ fn an_unreadable_server_lock_is_named() {
     let before = segment_listing(&store);
     std::fs::write(store.join("ctl"), b"not a directory").unwrap();
     let held = header::lock_offline(&store).unwrap();
-    let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "b"]);
+    let run = command(dir.path(), "commit", false, "root", "commit", &store, &[]);
     let list = command(dir.path(), "list", false, "root", "list", &store, &[]);
     drop(held);
     let lock = server_lock(&store);
@@ -430,678 +388,51 @@ fn an_unreadable_server_lock_is_named() {
     assert!(err.contains(&head) && err.contains(tail), "{err}");
     assert_eq!(segment_listing(&store), before, "a refused command writes nothing");
     assert_eq!(list.code, Some(0), "{}", list.stderr);
-    assert!(list.stdout.contains("main"), "{}", list.stdout);
-    let note = format!("note: {} cannot be read (Not a directory", lock.display());
-    assert!(list.stderr.contains(&note) && list.stderr.contains("); the list shows the last committed state of the store"), "{}", list.stderr);
+    // `root list` reads the engine names: it asks no mount, so it needs no
+    // server lock and says nothing about it.
+    assert!(list.stdout.contains(&slicefs_cli::host::default_branch().unwrap()), "{}", list.stdout);
+    assert!(list.stderr.is_empty(), "{}", list.stderr);
 }
 
-/// P10, T-35-11: a `mount.lock` that a crash left does not decide; the
-/// command runs on the store.
+// ── root commit on a mounted store ───────────────────────────────────────────
+
+/// `root commit` is the one command that goes through the mount: it commits the
+/// mounted branch with the commit of the commit timer and the unmount, and the
+/// reply holds the hash. A ref command (here `root create`) runs beside the mount
+/// with no request.
 #[test]
-fn a_crash_leftover_mount_lock_does_not_decide() {
+fn a_commit_goes_to_the_mount_and_a_create_runs_beside_it() {
+    let (dir, store, main) = seeded();
+    let started = mount(&store);
+    match slicefs_cli::handlers::handle_create(&started.fs, 1, "w.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        slicefs_cli::handlers::CreateResult::Ok(ino, fh, _) => {
+            assert!(matches!(slicefs_cli::handlers::handle_release(&started.fs, ino, fh), slicefs_cli::handlers::EmptyResult::Ok));
+        }
+        _ => panic!("create w.txt"),
+    }
+    let before = common::scan_store(&store).head.unwrap().commit;
+    let run = command(dir.path(), "commit", false, "root", "commit", &store, &["-m", "through the mount"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let printed = run.stdout.trim_end().to_owned();
+    assert_ne!(printed, before.to_hex(), "a new commit");
+    let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "beside"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(spool_files(&store).is_empty(), "no request file stays: {:?}", spool_files(&store));
+    unmount(started);
+    let infos = slicefs_cli::content::ref_map(&store).unwrap().list_all().unwrap();
+    let mine = infos.iter().find(|i| i.id == main).unwrap();
+    assert_eq!(mine.commit_key().to_hex(), printed, "the head of the mounted branch is the reply");
+    assert!(infos.iter().any(|i| i.props.name.as_deref() == Some("beside")));
+}
+
+/// P10, T-35-11: a `mount.lock` that a crash left does not decide; the command
+/// runs on the store.
+#[test]
+fn a_crash_leftover_mount_lock_does_not_decide_a_create() {
     let (dir, store, _main) = seeded();
     std::fs::write(store.join("mount.lock"), b"").unwrap();
     let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "b"]);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    let names: Vec<String> = common::scan_store(&store)
-        .registry
-        .iter()
-        .filter_map(|e| e.props.get("name").cloned())
-        .collect();
-    assert!(names.iter().any(|n| n == "b"), "the branch was made: {names:?}");
-}
-
-// ── Registry changes on a mounted store (35-05) ───────────────────────────────
-
-/// Create `name` in the root directory with `bytes`, through the request
-/// handlers.
-fn write_file(fs: &slicefs_cli::filesystem::SliceFsFilesystem, name: &str, bytes: &[u8]) {
-    use slicefs_cli::handlers;
-    let (ino, fh) = match handlers::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
-        handlers::CreateResult::Ok(ino, fh, _) => (ino, fh),
-        _ => panic!("create {name}"),
-    };
-    assert!(matches!(handlers::handle_write(fs, fh, 0, bytes), handlers::WriteResult::Ok(_)), "write {name}");
-    assert!(matches!(handlers::handle_release(fs, ino, fh), handlers::EmptyResult::Ok), "release {name}");
-}
-
-/// The stdout of a client run that must succeed, with each ID in `ids`
-/// replaced by `<id>`.
-fn ok_masked(run: &Run, ids: &[RefId]) -> String {
-    assert_eq!(run.code, Some(0), "the command failed: {}", run.stderr);
-    ids.iter().fold(run.stdout.clone(), |s, id| s.replace(&id.to_string(), "<id>"))
-}
-
-/// The stderr of a client run that must fail with exit code 1.
-fn refused(run: &Run) -> &str {
-    assert_eq!(run.code, Some(1), "the command must be refused: {} {}", run.stdout, run.stderr);
-    &run.stderr
-}
-
-/// The read-only text of a mount of `store` that holds the tag `id`.
-fn read_only_text(store: &Path, id: &RefId) -> String {
-    format!("{} is mounted read-only (ref {id}, a tag); a read-only mount changes no ref; unmount it, then run the command again", store.display())
-}
-
-/// A mount of the ref that `sel` names.
-fn mount_ref(store: &Path, sel: &str) -> Started {
-    let args = StartArgs { root: Some(sel.to_owned()), ..StartArgs::default() };
-    start(store, &args, None).unwrap_or_else(|e| panic!("start --root {sel}: {e}"))
-}
-
-/// The value of the property `key` of `id` in the registry of the mount.
-fn prop_of(started: &Started, id: &RefId, key: &str) -> Option<String> {
-    started.fs.meta().registry().get(id).and_then(|e| e.props.get(key).cloned())
-}
-
-/// SC3, research F12: on a mounted store `root set` goes to the mount, and
-/// its output is the output of the offline command (the ID masked). After
-/// a commit moved the mounted ref, a second `root set` of it works (no
-/// `OwnerRef`).
-#[test]
-fn set_on_a_mounted_store_goes_to_the_mount() {
-    let (dir, store, main) = seeded();
-    let started = mount(&store);
-    let run = command(dir.path(), "set-on", false, "root", "set", &store, &["main", "color", "blue"]);
-    let online = ok_masked(&run, &[main]);
-    assert_eq!(online, "ref <id>: color set\n");
-    assert_eq!(prop_of(&started, &main, "color").as_deref(), Some("blue"), "the registry of the mount changed");
-    let json_online = ok_masked(&command(dir.path(), "set-on-json", true, "root", "set", &store, &["main", "size", "9"]), &[main]);
-    assert_eq!(spool_files(&store), Vec::<String>::new(), "no spool file stays");
-
-    write_file(&started.fs, "b.txt", b"a change");
-    let commit = command(dir.path(), "commit", false, "root", "commit", &store, &[]);
-    assert_eq!(commit.code, Some(0), "{}", commit.stderr);
-    let head = started.fs.meta().head_commit().unwrap();
-    assert_eq!(commit.stdout.trim_end(), head.to_hex(), "the commit moved main");
-    let run = command(dir.path(), "set-again", false, "root", "set", &store, &["main", "color", "red"]);
-    assert_eq!(ok_masked(&run, &[main]), "ref <id>: color set\n", "no OwnerRef after the commit");
-    let entry = started.fs.meta().registry().get(&main).cloned().unwrap();
-    assert_eq!((entry.target, entry.props.get("color").map(String::as_str)), (head, Some("red")));
-    unmount(started);
-
-    let (dir2, store2, main2) = seeded();
-    let run = command(dir2.path(), "set-off", false, "root", "set", &store2, &["main", "color", "blue"]);
-    assert_eq!(ok_masked(&run, &[main2]), online, "the same output offline");
-    let run = command(dir2.path(), "set-off-json", true, "root", "set", &store2, &["main", "size", "9"]);
-    assert_eq!(ok_masked(&run, &[main2]), json_online, "the same JSON offline");
-}
-
-/// LIVE-02: a tag mount refuses `root set` with the read-only text and
-/// writes nothing.
-#[test]
-fn set_on_a_tag_mount_is_refused() {
-    let (dir, store, _main) = seeded();
-    let tag = command(dir.path(), "tag", false, "root", "clone", &store, &["main", "--kind", "tag", "--name", "v1"]);
-    let v1 = RefId::parse(tag.stdout.trim_end()).unwrap_or_else(|| panic!("a tag ID: {} {}", tag.stdout, tag.stderr));
-    let started = mount_ref(&store, "v1");
-    let before = segment_listing(&store);
-    let registry = started.fs.meta().registry();
-    let run = command(dir.path(), "set", false, "root", "set", &store, &["main", "color", "blue"]);
-    assert!(refused(&run).contains(&read_only_text(&store, &v1)), "{}", run.stderr);
-    assert_eq!(segment_listing(&store), before, "nothing was written");
-    assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
-    unmount(started);
-}
-
-/// The bytes of the file `name` in the tree of the commit `commit`, read from
-/// disk (`None` when the file is not there).
-fn file_in(store: &Path, commit: &slicefs_traits::key::ObjectKey, name: &str) -> Option<Vec<u8>> {
-    use slicefs_traits::metadata::MetadataStore;
-    let cs = slicefs_cli::content::open_read_only(store).unwrap();
-    let mut io = metadata::store_io::NodeReader(std::sync::Arc::clone(&cs));
-    let tree = metadata::commit::read_commit(&mut io, commit).unwrap().tree;
-    let sio = std::sync::Arc::new(std::sync::Mutex::new(metadata::store_io::StoreIo::new(store, std::sync::Arc::clone(&cs))));
-    let meta = metadata::store::DictMetadataStore::load_from_root(sio, &tree).unwrap();
-    let ino = meta.lookup(1, name).ok()?;
-    let manifest = meta.get_manifest(ino).ok()?;
-    slicefs_cli::content::get_all(&cs, &manifest[0])
-}
-
-/// The ID that a client run printed on its one line of stdout.
-fn printed_id(run: &Run) -> RefId {
-    assert_eq!(run.code, Some(0), "the command failed: {}", run.stderr);
-    RefId::parse(run.stdout.trim_end()).unwrap_or_else(|| panic!("an ID: {}", run.stdout))
-}
-
-/// The JSON of a client run that must succeed, with `id` (and `target`,
-/// when `mask_target`) replaced by `<id>` and `<target>`.
-fn json_masked(run: &Run, mask_target: bool) -> serde_json::Value {
-    assert_eq!(run.code, Some(0), "the command failed: {}", run.stderr);
-    let mut v: serde_json::Value = serde_json::from_str(&run.stdout).unwrap_or_else(|e| panic!("{e}: {}", run.stdout));
-    v["id"] = "<id>".into();
-    if mask_target {
-        v["target"] = "<target>".into();
-    }
-    v
-}
-
-/// The outputs of `root unset` (text, JSON and `default`) and `root clone`
-/// (text and JSON) on `store`, with the IDs and the target masked. On a
-/// mounted store, `started` is the mount: each change is then checked in the
-/// registry of the mount, and the clone has the target of `main`.
-fn unset_and_clone_outputs(dir: &Path, store: &Path, main: RefId, started: Option<&Started>) -> Vec<String> {
-    let tag = |s: &str| format!("{s}-{}", if started.is_some() { "on" } else { "off" });
-    for (key, value) in [("color", "blue"), ("size", "9")] {
-        let run = command(dir, &tag(&format!("set-{key}")), false, "root", "set", store, &["main", key, value]);
-        assert_eq!(run.code, Some(0), "{}", run.stderr);
-    }
-    let mut out = Vec::new();
-    let run = command(dir, &tag("unset"), false, "root", "unset", store, &["main", "color"]);
-    out.push(ok_masked(&run, &[main]));
-    let run = command(dir, &tag("unset-json"), true, "root", "unset", store, &["main", "size"]);
-    out.push(ok_masked(&run, &[main]));
-    let run = command(dir, &tag("unset-default"), false, "root", "unset", store, &["main", "default"]);
-    out.push(ok_masked(&run, &[main]));
-    if let Some(started) = started {
-        let e = started.fs.meta().registry().get(&main).cloned().unwrap();
-        assert_eq!(e.props.keys().collect::<Vec<_>>(), ["name"], "the mount removed the properties");
-    }
-    let run = command(dir, &tag("clone"), false, "root", "clone", store, &["main", "--name", "c1"]);
-    let c1 = printed_id(&run);
-    out.push(ok_masked(&run, &[c1]));
-    let run = command(dir, &tag("clone-json"), true, "root", "clone", store, &["main", "--kind", "tag", "--name", "t1"]);
-    let j = json_masked(&run, true);
-    out.push(j.to_string());
-    let raw: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
-    if let Some(started) = started {
-        let registry = started.fs.meta().registry();
-        let target = registry.get(&main).unwrap().target;
-        assert_eq!(registry.get(&c1).map(|e| (e.target, e.parent)), Some((target, Some(target))), "c1 is at the last commit of main");
-        assert_eq!(raw["target"], target.to_hex(), "the tag is at the last commit of main");
-    }
-    out
-}
-
-/// SC3: on a mounted store `root unset` and `root clone` go to the mount,
-/// and their output is the output of the offline commands (IDs and the
-/// hash masked). `root list` of the mount shows the clone at the last commit
-/// of `main`.
-#[test]
-fn unset_and_clone_on_a_mounted_store_go_to_the_mount() {
-    let (dir, store, main) = seeded();
-    let started = mount(&store);
-    let online = unset_and_clone_outputs(dir.path(), &store, main, Some(&started));
-    let list = command(dir.path(), "list", true, "root", "list", &store, &[]);
-    let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap_or_else(|e| panic!("{e}: {} {}", list.stdout, list.stderr));
-    let refs = v["refs"].as_array().unwrap();
-    let target_of = |name: &str| refs.iter().find(|r| r["name"] == name).map(|r| r["target"].clone());
-    let main_target = refs.iter().find(|r| r["id"] == main.to_string()).map(|r| r["target"].clone());
-    assert!(main_target.is_some() && target_of("c1") == main_target, "c1 is at the commit of main: {}", list.stdout);
-    unmount(started);
-
-    let (dir2, store2, main2) = seeded();
-    let offline = unset_and_clone_outputs(dir2.path(), &store2, main2, None);
-    assert_eq!(online, offline, "the same output offline");
-    assert_eq!(online[2], "ref <id>: default removed\nthe store has no default branch now; set one with: root set <store> <ref> default\n");
-}
-
-/// CONTEXT [Clone of the mounted ref], D18: a clone of the mounted ref takes
-/// its last commit, not the writes after it.
-#[test]
-fn clone_of_the_mounted_ref_takes_its_last_commit() {
-    let (dir, store, main) = seeded();
-    let started = mount(&store);
-    let before = started.fs.meta().registry().get(&main).unwrap().target;
-    write_file(&started.fs, "new.txt", b"not committed");
-    let c2 = printed_id(&command(dir.path(), "clone", false, "root", "clone", &store, &["main", "--name", "c2"]));
-    let e = started.fs.meta().registry().get(&c2).cloned().expect("the clone is in the registry of the mount");
-    assert_eq!((e.target, e.parent), (before, Some(before)), "the clone is at the last commit of main");
-    unmount(started);
-    assert_eq!(file_in(&store, &before, "new.txt"), None, "the tree of the clone has no new.txt");
-    let main_now = common::scan_store(&store).registry.get(&main).unwrap().target;
-    assert_eq!(file_in(&store, &main_now, "new.txt").as_deref(), Some(&b"not committed"[..]), "the unmount committed new.txt on main");
-}
-
-/// SC4, CONTEXT [no-wal]: on a `no-wal` mount, a registry change is one
-/// synced record before the reply. After a stop with no shutdown and no
-/// `flush_wal`, the scan has both changes. (An in-process stop keeps each
-/// record that reached the kernel, so the test shows the write, not the
-/// sync: research Pitfall 2.)
-#[test]
-fn registry_changes_under_no_wal_survive_a_crash() {
-    let (dir, store, main) = seeded();
-    let args = StartArgs { wal_strategy: Some("no-wal".to_owned()), ..StartArgs::default() };
-    let started = start(&store, &args, None).unwrap_or_else(|e| panic!("start --wal-strategy no-wal: {e}"));
-    let c3 = printed_id(&command(dir.path(), "clone", false, "root", "clone", &store, &["main", "--name", "c3"]));
-    let run = command(dir.path(), "set", false, "root", "set", &store, &["main", "color", "green"]);
-    assert_eq!(run.code, Some(0), "{}", run.stderr);
-    started.stop();
-    let registry = common::scan_store(&store).registry;
-    assert_eq!(registry.get(&c3).and_then(|e| e.props.get("name")).map(String::as_str), Some("c3"));
-    assert_eq!(registry.get(&main).and_then(|e| e.props.get("color")).map(String::as_str), Some("green"));
-}
-
-/// LIVE-02: a tag mount refuses `root unset` and `root clone` with the
-/// read-only text and writes nothing.
-#[test]
-fn unset_and_clone_on_a_tag_mount_are_refused() {
-    let (dir, store, _main) = seeded();
-    let v1 = printed_id(&command(dir.path(), "tag", false, "root", "clone", &store, &["main", "--kind", "tag", "--name", "v1"]));
-    let run = command(dir.path(), "set", false, "root", "set", &store, &["main", "color", "blue"]);
-    assert_eq!(run.code, Some(0), "{}", run.stderr);
-    let started = mount_ref(&store, "v1");
-    let before = segment_listing(&store);
-    let registry = started.fs.meta().registry();
-    for (sub, extra) in [("unset", &["main", "color"][..]), ("clone", &["main", "--name", "c"][..])] {
-        let run = command(dir.path(), sub, false, "root", sub, &store, extra);
-        assert!(refused(&run).contains(&read_only_text(&store, &v1)), "{sub}: {}", run.stderr);
-    }
-    assert_eq!(segment_listing(&store), before, "nothing was written");
-    assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
-    unmount(started);
-}
-
-// ── root create on a mounted store (35-06) ────────────────────────────────────
-
-/// An ended pin named `name` at the head of the mount (`expires` 1), put in
-/// the registry of the mount. Returns its ID.
-fn plant_ended_pin(started: &Started, name: &str, n: u8) -> RefId {
-    let meta = started.fs.meta();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let entry = metadata::registry::RefEntry {
-        id: RefId::new_v7(now * 1000, [n; 10]),
-        kind: metadata::registry::RefKind::Pin,
-        target: meta.head_commit().unwrap(),
-        created_at: now,
-        parent: None,
-        props: [("name".to_owned(), name.to_owned()), ("expires".to_owned(), "1".to_owned())].into(),
-    };
-    let id = entry.id;
-    meta.put_ref(entry).unwrap();
-    id
-}
-
-/// The handoff of 35-05 (research F10): on a mounted store the mount runs
-/// the expiry pass of a change, and the client prints its notes on stderr.
-/// When the pass removed the ref that the command names, the second
-/// `decide` refuses it, and the note is still printed. `root create` prints
-/// the note of its pass too.
-#[test]
-fn a_change_on_a_mounted_store_prints_the_notes_of_the_pass() {
-    let (dir, store, _main) = seeded();
-    let started = mount(&store);
-    let old = plant_ended_pin(&started, "old", 1);
-    let run = command(dir.path(), "clone-old", false, "root", "clone", &store, &["old", "--name", "c"]);
-    let err = refused(&run);
-    assert!(err.contains(&format!("note: removed expired ref {old} (old)")), "{err}");
-    assert!(err.contains("no ref matches \"old\""), "the second decide refused the removed ref: {err}");
-    assert!(started.fs.meta().registry().get(&old).is_none(), "the pass removed the pin");
-    assert!(!started.fs.meta().registry().iter().any(|e| e.props.get("name").map(String::as_str) == Some("c")), "no clone was made");
-
-    let old2 = plant_ended_pin(&started, "old2", 2);
-    let run = command(dir.path(), "create-old2", false, "root", "create", &store, &["--name", "n0"]);
-    assert_eq!(run.code, Some(0), "{}", run.stderr);
-    assert_eq!(run.stderr, format!("note: removed expired ref {old2} (old2)\n"));
-    unmount(started);
-}
-
-/// The names of the refs of `kind` in the JSON of `root list`.
-fn listed(run: &Run, kind: &str) -> Vec<String> {
-    let v: serde_json::Value = serde_json::from_str(&run.stdout).unwrap_or_else(|e| panic!("{e}: {} {}", run.stdout, run.stderr));
-    v["refs"].as_array().unwrap().iter().filter(|r| r["kind"] == kind).filter_map(|r| r["name"].as_str().map(str::to_owned)).collect()
-}
-
-/// The names in the root directory of the mount, without `.` and `..`.
-fn root_names(started: &Started) -> Vec<String> {
-    use slicefs_traits::metadata::MetadataStore;
-    let meta = started.fs.meta();
-    meta.list_directory(meta.root_ino()).unwrap().into_iter().map(|e| e.name).filter(|n| n != "." && n != "..").collect()
-}
-
-/// SC3: on a mounted store `root create` goes to the mount, and its output
-/// is the output of the offline command (the ID masked; the JSON with `id`
-/// and `target`). The new branch is in the list of the mount, and a mount of
-/// it shows an empty root folder.
-#[test]
-fn create_on_a_mounted_store_goes_to_the_mount() {
-    let (dir, store, _main) = seeded();
-    let started = mount(&store);
-    let run = command(dir.path(), "create-on", false, "root", "create", &store, &["--name", "n1"]);
-    let n1 = printed_id(&run);
-    let online = ok_masked(&run, &[n1]);
-    assert_eq!(online, "<id>\n");
-    let run = command(dir.path(), "create-on-json", true, "root", "create", &store, &["--name", "n2"]);
-    let json_online = json_masked(&run, true);
-    let raw: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
-    let n2 = RefId::parse(raw["id"].as_str().unwrap()).expect("an ID");
-    assert_eq!(started.fs.meta().registry().get(&n2).map(|e| e.target.to_hex()), raw["target"].as_str().map(str::to_owned), "the target is the target of the ref");
-    assert_eq!(spool_files(&store), Vec::<String>::new(), "no spool file stays");
-    let list = command(dir.path(), "list", true, "root", "list", &store, &[]);
-    assert_eq!(listed(&list, "branch").iter().filter(|n| *n == "n1" || *n == "n2").count(), 2, "{}", list.stdout);
-    assert_eq!(started.fs.meta().registry().get(&n1).map(|e| e.kind), Some(metadata::registry::RefKind::Branch));
-    unmount(started);
-
-    let started = mount_ref(&store, "n1");
-    assert_eq!(root_names(&started), Vec::<String>::new(), "the new branch has an empty root folder");
-    unmount(started);
-
-    let (dir2, store2, _main2) = seeded();
-    let run = command(dir2.path(), "create-off", false, "root", "create", &store2, &["--name", "n1"]);
-    let id = printed_id(&run);
-    assert_eq!(ok_masked(&run, &[id]), online, "the same output offline");
-    let run = command(dir2.path(), "create-off-json", true, "root", "create", &store2, &["--name", "n2"]);
-    assert_eq!(json_masked(&run, true), json_online, "the same JSON offline");
-}
-
-/// Research F14: the commit of `root create` on a mount has a `StoreIo` of
-/// its own. A put error that the `StoreIo` of the mount keeps does not reach
-/// the create, and it stays for the next commit of the mount.
-#[test]
-fn create_does_not_take_the_put_error_of_the_mount() {
-    let (dir, store, _main) = seeded();
-    let started = mount(&store);
-    started.fs.meta().io().lock().unwrap().test_keep_put_error(std::io::Error::other("a planted put error"));
-    let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "n2"]);
-    let n2 = printed_id(&run);
-    assert!(started.fs.meta().registry().get(&n2).is_some(), "the branch was made");
-    write_file(&started.fs, "b.txt", b"a change");
-    let run = command(dir.path(), "commit", false, "root", "commit", &store, &[]);
-    assert!(refused(&run).contains("a planted put error"), "the next commit of the mount took the error: {}", run.stderr);
-    unmount(started);
-}
-
-/// LIVE-02: a tag mount refuses `root create` with the read-only text and
-/// writes nothing.
-#[test]
-fn create_on_a_tag_mount_is_refused() {
-    let (dir, store, _main) = seeded();
-    let v1 = printed_id(&command(dir.path(), "tag", false, "root", "clone", &store, &["main", "--kind", "tag", "--name", "v1"]));
-    let started = mount_ref(&store, "v1");
-    let before = segment_listing(&store);
-    let registry = started.fs.meta().registry();
-    let run = command(dir.path(), "create", false, "root", "create", &store, &["--name", "n"]);
-    assert!(refused(&run).contains(&read_only_text(&store, &v1)), "{}", run.stderr);
-    assert_eq!(segment_listing(&store), before, "nothing was written");
-    assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
-    unmount(started);
-}
-
-// ── root delete on a mounted store (35-07) ────────────────────────────────────
-
-/// The ID of a new clone of `main` named `name` (`kind`: `branch` or `tag`).
-fn clone_of_main(dir: &Path, store: &Path, name: &str, kind: &str) -> RefId {
-    printed_id(&command(dir, &format!("clone-{name}"), false, "root", "clone", store, &["main", "--kind", kind, "--name", name]))
-}
-
-/// The outputs of `root delete` of two clones of `main` (`c` in text, `c2`
-/// in JSON) on `store`, with the IDs and the hash masked. On a mounted
-/// store, `started` is the mount: each delete is then checked in the
-/// registry of the mount and on the lock file of the ref.
-fn delete_outputs(dir: &Path, store: &Path, started: Option<&Started>) -> Vec<String> {
-    let c = clone_of_main(dir, store, "c", "branch");
-    let c2 = clone_of_main(dir, store, "c2", "branch");
-    let registry = match started {
-        Some(started) => started.fs.meta().registry(),
-        None => common::scan_store(store).registry,
-    };
-    let hash = registry.get(&c).unwrap().target.to_hex();
-    let mask = |s: &str, id: &RefId| s.replace(&id.to_string(), "<id>").replace(&hash, "<hash>");
-    let run = command(dir, "delete-c", false, "root", "delete", store, &["c"]);
-    let text = mask(&ok_masked(&run, &[]), &c);
-    let run = command(dir, "delete-c2", true, "root", "delete", store, &["c2"]);
-    let json = mask(&ok_masked(&run, &[]), &c2);
-    if let Some(started) = started {
-        let registry = started.fs.meta().registry();
-        assert!(registry.get(&c).is_none() && registry.get(&c2).is_none(), "the mount removed both refs");
-        for id in [c, c2] {
-            assert!(!RootLock::path(store, &id).exists(), "the lock file of {id} is gone");
-        }
-    }
-    vec![text, json]
-}
-
-/// SC3: on a mounted store `root delete` goes to the mount, and its output
-/// is the output of the offline command (the ID and the hash masked).
-#[test]
-fn delete_on_a_mounted_store_goes_to_the_mount() {
-    let (dir, store, _main) = seeded();
-    let started = mount(&store);
-    let online = delete_outputs(dir.path(), &store, Some(&started));
-    assert_eq!(online[0], "deleted <id> (c); last commit <hash>\n");
-    assert_eq!(online[1], "{\"deleted\":\"<id>\",\"last_commit\":\"<hash>\"}\n");
-    assert_eq!(spool_files(&store), Vec::<String>::new(), "no spool file stays");
-    unmount(started);
-
-    let (dir2, store2, _main2) = seeded();
-    assert_eq!(delete_outputs(dir2.path(), &store2, None), online, "the same output offline");
-}
-
-/// CONTEXT [Delete online], T-35-29: the mounted ref is refused by its ID,
-/// also with `--force`, and nothing changes.
-#[test]
-fn delete_of_the_mounted_ref_is_refused_also_with_force() {
-    let (dir, store, _main) = seeded();
-    let dev = clone_of_main(dir.path(), &store, "dev", "branch");
-    let started = mount_ref(&store, "dev");
-    let before = segment_listing(&store);
-    let registry = started.fs.meta().registry();
-    for (tag, extra) in [("delete", &["dev"][..]), ("delete-force", &["dev", "--force"][..])] {
-        let run = command(dir.path(), tag, false, "root", "delete", &store, extra);
-        assert!(refused(&run).contains(&format!("ref {dev} is mounted; unmount it first")), "{tag}: {}", run.stderr);
-    }
-    assert_eq!(segment_listing(&store), before, "nothing was written");
-    assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
-    unmount(started);
-}
-
-/// LIVE-02: a tag mount refuses `root delete` with the read-only text, also
-/// with `--force`, and writes nothing.
-#[test]
-fn delete_on_a_tag_mount_is_refused() {
-    let (dir, store, _main) = seeded();
-    let v1 = clone_of_main(dir.path(), &store, "v1", "tag");
-    let started = mount_ref(&store, "v1");
-    let before = segment_listing(&store);
-    let registry = started.fs.meta().registry();
-    let run = command(dir.path(), "delete", false, "root", "delete", &store, &["main", "--force"]);
-    assert!(refused(&run).contains(&read_only_text(&store, &v1)), "{}", run.stderr);
-    assert_eq!(segment_listing(&store), before, "nothing was written");
-    assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
-    unmount(started);
-}
-
-// ── pin add and pin rm on a mounted store (35-07) ─────────────────────────────
-
-/// The outputs of `pin add` and `pin rm` (text and JSON) on `store`, with
-/// the IDs and the target masked. On a mounted store, `started` is the
-/// mount: each change is then checked in the registry of the mount, and
-/// `pin list` (online) shows the end time of `p1`.
-fn pin_outputs(dir: &Path, store: &Path, main: RefId, started: Option<&Started>) -> Vec<String> {
-    let hash = match started {
-        Some(started) => started.fs.meta().registry(),
-        None => common::scan_store(store).registry,
-    }
-    .get(&main)
-    .unwrap()
-    .target
-    .to_hex();
-    let mask = |s: &str, id: &RefId| s.replace(&id.to_string(), "<id>").replace(&hash, "<hash>");
-    let mut out = Vec::new();
-    let run = command(dir, "pin-add", false, "pin", "add", store, &["--ref", "main", "--name", "p1", "--ttl", "1d"]);
-    let p1 = printed_id(&run);
-    out.push(mask(&run.stdout, &p1));
-    let run = command(dir, "pin-add-json", true, "pin", "add", store, &["--ref", "main", "--name", "p2"]);
-    let raw: serde_json::Value = serde_json::from_str(&run.stdout).unwrap_or_else(|e| panic!("{e}: {} {}", run.stdout, run.stderr));
-    let p2 = RefId::parse(raw["id"].as_str().unwrap()).expect("an ID");
-    out.push(mask(&ok_masked(&run, &[]), &p2));
-    let list = command(dir, "pin-list", true, "pin", "list", store, &[]);
-    let v: serde_json::Value = serde_json::from_str(&list.stdout).unwrap_or_else(|e| panic!("{e}: {} {}", list.stdout, list.stderr));
-    let row = v["refs"].as_array().unwrap().iter().find(|r| r["name"] == "p1").cloned().unwrap_or_else(|| panic!("p1 in the list: {}", list.stdout));
-    assert!(row["expires_at"].is_u64(), "p1 has an end time: {row}");
-    if let Some(started) = started {
-        let registry = started.fs.meta().registry();
-        assert_eq!(registry.get(&p1).map(|e| e.kind), Some(metadata::registry::RefKind::Pin), "the mount made p1");
-        assert!(registry.get(&p1).is_some_and(|e| e.props.contains_key("expires")), "p1 has an end time in the mount");
-    }
-    let run = command(dir, "pin-rm", false, "pin", "rm", store, &["p1"]);
-    out.push(mask(&ok_masked(&run, &[]), &p1));
-    let run = command(dir, "pin-rm-json", true, "pin", "rm", store, &["p2"]);
-    out.push(mask(&ok_masked(&run, &[]), &p2));
-    if let Some(started) = started {
-        let registry = started.fs.meta().registry();
-        assert!(registry.get(&p1).is_none() && registry.get(&p2).is_none(), "the mount removed both pins");
-    }
-    out
-}
-
-/// SC3: on a mounted store `pin add` and `pin rm` go to the mount, and their
-/// output is the output of the offline commands (IDs and the hash masked).
-#[test]
-fn pin_add_and_rm_on_a_mounted_store_go_to_the_mount() {
-    let (dir, store, main) = seeded();
-    let started = mount(&store);
-    let online = pin_outputs(dir.path(), &store, main, Some(&started));
-    assert_eq!(online[0], "<id>\n");
-    assert_eq!(online[1], "{\"id\":\"<id>\",\"target\":\"<hash>\",\"expires_at\":null}\n");
-    assert_eq!(online[2], "removed pin <id>; commit <hash>\n");
-    assert_eq!(online[3], "{\"removed\":\"<id>\",\"commit\":\"<hash>\"}\n");
-    assert_eq!(spool_files(&store), Vec::<String>::new(), "no spool file stays");
-    unmount(started);
-
-    let (dir2, store2, main2) = seeded();
-    assert_eq!(pin_outputs(dir2.path(), &store2, main2, None), online, "the same output offline");
-}
-
-/// Move `main` of the mount from its commit h0 to a new commit: write a
-/// file, then `root commit`. Returns h0, which no ref names now.
-fn move_main(dir: &Path, store: &Path, started: &Started, main: RefId) -> slicefs_traits::key::ObjectKey {
-    let h0 = started.fs.meta().registry().get(&main).unwrap().target;
-    write_file(&started.fs, "b.txt", b"a change");
-    let run = command(dir, "commit", false, "root", "commit", store, &[]);
-    assert_eq!(run.code, Some(0), "{}", run.stderr);
-    let registry = started.fs.meta().registry();
-    assert!(registry.iter().all(|e| e.target != h0), "no ref names h0 now");
-    h0
-}
-
-/// Protocol C on a mount: `pin add` of a hash that no ref names is verified
-/// whole in the mount and made.
-#[test]
-fn pin_add_of_a_hash_that_no_ref_names_on_a_mounted_store() {
-    let (dir, store, main) = seeded();
-    let started = mount(&store);
-    let h0 = move_main(dir.path(), &store, &started, main);
-    let p = printed_id(&command(dir.path(), "pin-h0", false, "pin", "add", &store, &[&h0.to_hex(), "--name", "old"]));
-    assert_eq!(started.fs.meta().registry().get(&p).map(|e| (e.kind, e.target)), Some((metadata::registry::RefKind::Pin, h0)));
-    unmount(started);
-}
-
-/// LIVE-02: a tag mount refuses `pin add` and `pin rm` with the read-only
-/// text and writes nothing.
-#[test]
-fn pin_add_and_rm_on_a_tag_mount_are_refused() {
-    let (dir, store, _main) = seeded();
-    let v1 = clone_of_main(dir.path(), &store, "v1", "tag");
-    printed_id(&command(dir.path(), "pin", false, "pin", "add", &store, &["--ref", "main", "--name", "p"]));
-    let started = mount_ref(&store, "v1");
-    let before = segment_listing(&store);
-    let registry = started.fs.meta().registry();
-    for (sub, extra) in [("add", &["--ref", "main"][..]), ("rm", &["p"][..])] {
-        let run = command(dir.path(), sub, false, "pin", sub, &store, extra);
-        assert!(refused(&run).contains(&read_only_text(&store, &v1)), "{sub}: {}", run.stderr);
-    }
-    assert_eq!(segment_listing(&store), before, "nothing was written");
-    assert_eq!(started.fs.meta().registry(), registry, "the registry did not change");
-    unmount(started);
-}
-
-// ── A commit between the read of a target and the write of a ref (WR-02) ────
-
-/// The result of [`with_a_commit_in_the_gap`].
-struct Gap {
-    run: Run,
-    /// The target of `main` before the request.
-    before: slicefs_traits::key::ObjectKey,
-    started: Started,
-    _dir: TempDir,
-    main: RefId,
-}
-
-/// Run `slicefs <group> <sub> <store> <extra...>` on a mount with a change.
-/// The request reads a target of the mounted ref, then writes a ref at it.
-/// Between the two, the request hook starts a timer commit (with one more
-/// change) on another thread and waits for it for up to 500 ms. The command must
-/// work, and its ref must go in with no verify of the state: no commit moves
-/// the head between the read and the write.
-fn with_a_commit_in_the_gap(tag: &str, group: &str, sub: &str, extra: &[&str]) -> Gap {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    let (dir, store, main) = seeded();
-    let started = mount(&store);
-    write_file(&started.fs, "first.txt", b"first");
-    let verifies = Arc::new(AtomicUsize::new(0));
-    let seen = Arc::clone(&verifies);
-    started.fs.meta().test_set_ref_verify_hook(Some(Arc::new(move || {
-        seen.fetch_add(1, Ordering::SeqCst);
-    })));
-    let committer: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
-    let slot = Arc::clone(&committer);
-    let weak = Arc::downgrade(&started.fs);
-    started.fs.test_set_request_hook(Some(Arc::new(move || {
-        let mut slot = slot.lock().unwrap();
-        if slot.is_some() {
-            return;
-        }
-        let fs = weak.upgrade().expect("the mount lives");
-        let (tx, rx) = std::sync::mpsc::channel();
-        *slot = Some(std::thread::spawn(move || {
-            write_file(&fs, "later.txt", b"later");
-            slicefs_cli::commit_timer::timed_commit(&fs, &fs.commit_gate()).expect("the timer commit");
-            let _ = tx.send(());
-        }));
-        // With no head lock, the commit ends in this wait.
-        let _ = rx.recv_timeout(Duration::from_millis(500));
-    })));
-    let before = started.fs.meta().registry().get(&main).unwrap().target;
-    let run = command(dir.path(), tag, false, group, sub, &store, extra);
-    let h = committer.lock().unwrap().take().expect("the request hook ran");
-    h.join().unwrap();
-    started.fs.test_set_request_hook(None);
-    started.fs.meta().test_set_ref_verify_hook(None);
-    assert_eq!(run.code, Some(0), "the command failed: {}", run.stderr);
-    assert_eq!(verifies.load(Ordering::SeqCst), 0, "the ref went in with no verify of the state");
-    assert_ne!(started.fs.meta().registry().get(&main).unwrap().target, before, "the timer commit ran after the request");
-    Gap { run, before, started, _dir: dir, main }
-}
-
-/// The target of the ref `id` in the registry of the mount of `gap`.
-fn gap_target(gap: &Gap, id: &RefId) -> slicefs_traits::key::ObjectKey {
-    gap.started.fs.meta().registry().get(id).unwrap_or_else(|| panic!("ref {id}")).target
-}
-
-/// Review WR-02: `root commit --snapshot` on a mount. The tag is at the
-/// printed commit, also when the commit timer wants to commit right after
-/// the commit of the request.
-#[test]
-fn snapshot_tags_its_commit_with_a_timer_commit_in_the_gap() {
-    let gap = with_a_commit_in_the_gap("snap", "root", "commit", &["--snapshot"]);
-    let mut lines = gap.run.stdout.lines();
-    let commit = lines.next().expect("the commit line");
-    let tag = RefId::parse(lines.next().expect("the tag line")).expect("a tag ID");
-    assert_eq!(gap_target(&gap, &tag).to_hex(), commit, "the tag is at the printed commit");
-    assert_ne!(commit, gap.before.to_hex(), "the request made a new commit");
-    crash(gap.started);
-}
-
-/// Review WR-02: `root clone` of the mounted ref takes the target that it
-/// read, with a timer commit in the gap.
-#[test]
-fn clone_of_the_mounted_ref_with_a_timer_commit_in_the_gap() {
-    let main = "main";
-    let gap = with_a_commit_in_the_gap("clone", "root", "clone", &[main, "--name", "c"]);
-    let id = printed_id(&gap.run);
-    assert_eq!(gap_target(&gap, &id), gap.before, "the clone is at the target that the request read");
-    let _ = gap.main;
-    crash(gap.started);
-}
-
-/// Review WR-02: `pin add --ref` of the mounted ref takes the target that
-/// it read, with a timer commit in the gap.
-#[test]
-fn pin_of_the_mounted_ref_with_a_timer_commit_in_the_gap() {
-    let gap = with_a_commit_in_the_gap("pin", "pin", "add", &["--ref", "main"]);
-    let id = printed_id(&gap.run);
-    assert_eq!(gap_target(&gap, &id), gap.before, "the pin is at the target that the request read");
-    crash(gap.started);
+    let infos = slicefs_cli::content::ref_map(&store).unwrap().list_all().unwrap();
+    assert!(infos.iter().any(|i| i.props.name.as_deref() == Some("b")), "the branch was made");
 }

@@ -179,22 +179,33 @@ fn a_live_mount_keeps_its_lease() {
     started.stop();
 }
 
-/// A tag mount holds the branch writer too, so it renews the lease as well.
+/// A tag mount holds no branch writer (T-41-36): it holds a reader of the
+/// commit, and the renew thread keeps that hold. After more than `expire`
+/// the collector finds no dead reader, the front is not failed, no line says
+/// that the hold is lost, and the branch of the host stays free for another
+/// machine.
 #[test]
 fn a_tag_mount_keeps_its_lease() {
     let dir = TempDir::new().unwrap();
     let store = seeded(dir.path());
-    let made = slicefs_client(dir.path(), &["root", "clone", store.to_str().unwrap(), "main", "--kind", "tag", "--name", "v1"]);
+    let made = slicefs_client(dir.path(), &["root", "clone", store.to_str().unwrap(), &host(), "--kind", "tag", "--name", "v1"]);
     assert_eq!(made.0, Some(0), "{}", made.1);
     let lines = Lines::default();
     let started = start(&store, &StartArgs { root: Some("v1".into()), ..args(&lines) }, None).unwrap();
     assert!(started.fs.is_read_only());
-    // More than `expire` passes, and the open of another machine still finds a live writer.
+    // More than `expire` passes: the hold lives only because it is renewed.
     std::thread::sleep(EXPIRE + Duration::from_millis(500));
-    let err = open_elsewhere(&store, &dir.path().join("m2"), &lines, false).err().expect("the tag mount holds the branch").to_string();
-    assert_eq!(err, slicefs_cli::lease::busy_text(&host()));
+    let opts = chunk_store::Options { read_only: false, ..metadata::refs::options() };
+    let mut es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(&store).unwrap(), &opts).unwrap();
+    lines.setup().apply(&mut es.t);
+    let done = storage_engine::collect(&es, &metadata::refs::SliceRefs, &storage_engine::CollectOptions::default()).unwrap();
+    assert_eq!(done.expired, 0, "the hold of the mount was renewed: {done:?}");
+    assert_eq!(lines.with("lost"), 0, "{:?}", lines.all());
     assert_eq!(lines.with("cannot renew"), 0, "{:?}", lines.all());
     assert!(!started.fs.content().is_failed());
+    // The tag mount is no writer: another machine takes the host branch at once.
+    let other = open_elsewhere(&store, &dir.path().join("m2"), &lines, false).expect("no writer holds the host branch");
+    other.content.close().unwrap();
     started.stop();
 }
 
@@ -231,11 +242,14 @@ fn a_lost_lease_makes_writes_eio_and_keeps_reads() {
     let e = started.fs.meta().commit();
     assert!(e.is_err(), "a commit after the lease was lost must fail");
 
-    // A `root create` through the mount is refused too: it is one record of the
-    // write log, and no commit could take it.
-    let run = slicefs_client(dir.path(), &["root", "create", store.to_str().unwrap(), "--name", "n"]);
+    // A `root commit` through the mount is refused too: no commit could take
+    // the change that the mount holds. A `root create` is one swap of the
+    // engine names that needs no lease of this branch, so it works beside it.
+    let run = slicefs_client(dir.path(), &["root", "commit", store.to_str().unwrap()]);
     assert_eq!(run.0, Some(1), "{}", run.1);
     assert!(run.1.contains(slicefs_cli::lease::LOST_REFUSAL), "{}", run.1);
+    let run = slicefs_client(dir.path(), &["root", "create", store.to_str().unwrap(), "--name", "n"]);
+    assert_eq!(run.0, Some(0), "{}", run.1);
 
     // Reads of the committed data go on.
     assert_eq!(read_file(&started, "a.txt"), b"committed by the seed");

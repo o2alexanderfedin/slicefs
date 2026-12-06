@@ -131,7 +131,7 @@ impl storage_engine::Refs for SliceRefs {
             K_ROOT => root_refs(data),
             K_COMMIT => commit_refs(data),
             K_MANIFEST_PAGE => page_refs(data),
-            K_HEAD => crate::head::head_refs(data),
+            K_HEAD => Err(corrupt("kind 11 is retired".into())),
             _ => Err(corrupt(format!("unknown kind {kind}"))),
         }
     }

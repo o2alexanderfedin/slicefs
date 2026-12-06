@@ -135,10 +135,10 @@ fn write_and_crash(store: &Path, config: WalConfig, pieces: usize) {
 fn reload_and_replay(store: &Path, pieces: usize) -> usize {
     let (io, log) = open_io(store);
     let cs = Arc::clone(io.lock().unwrap().store());
-    let record = metadata::head::read_head(&cs, &cs.branch_head().expect("the branch has a commit")).unwrap();
-    let head = record.head().unwrap();
+    let commit = cs.branch_head().expect("the branch has a commit");
+    let head = metadata::commit::read_head(&cs, &commit).unwrap();
     let mut meta = DictMetadataStore::load_from_root(io.clone(), &head.root).unwrap();
-    meta.attach_refs(metadata::store::RefsInit { owner: head.owner, node_id: [0; 16], head: Some((head.commit, head.root)), registry: record.registry().unwrap() });
+    meta.attach_refs(metadata::store::RefsInit { node_id: [0; 16], head: Some((head.commit, head.root)), note: commit.note.clone() });
     meta.set_wal(create_wal(WalConfig::PerOp, Arc::clone(&log)).unwrap());
     let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
 

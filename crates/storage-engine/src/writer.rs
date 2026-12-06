@@ -281,8 +281,11 @@ impl Writer {
         Ok(w)
     }
 
-    /// A writer that looks for no hits.
-    pub(crate) fn open_bare(store: &Store) -> Result<Writer> {
+    /// A writer of tags that looks for no hits: it reads no table of a pack, so
+    /// it costs a lease and nothing that grows with the store. It can publish
+    /// a tag of a held commit ([`Writer::publish_from`]); a writer that puts
+    /// objects uses [`Writer::open`] (it finds the hits of the packs).
+    pub fn open_bare(store: &Store) -> Result<Writer> {
         let id = WriterId(store.random()?);
         let lease = Lease {
             id,
@@ -354,7 +357,23 @@ impl Writer {
         let first = Self::adopted(store, from, root, kind, note)?;
         let id = WriterId(store.random()?);
         Self::open_marked(store, key.clone(), id, || {
-            Self::create_branch(store, &key, id, &first, before)
+            Self::create_branch(store, &key, id, Some(&first), before)
+        })
+    }
+
+    /// Makes a new branch with no commit and its writer. The name must have no
+    /// record at all: a branch that is there (free or not) or a deleted name
+    /// gives NameTaken, in the same swap that makes the branch, so two callers
+    /// cannot both make it. `before` is as in [`Writer::open_branch`].
+    pub fn open_branch_new(
+        store: &Store,
+        name: &str,
+        before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
+    ) -> Result<Writer> {
+        let key = key_of(name)?;
+        let id = WriterId(store.random()?);
+        Self::open_marked(store, key.clone(), id, || {
+            Self::create_branch(store, &key, id, None, before)
         })
     }
 
@@ -427,7 +446,7 @@ impl Writer {
         store: &Store,
         key: &str,
         id: WriterId,
-        first: &Commit,
+        first: Option<&Commit>,
         before: &mut dyn FnMut(WriterId, WriterId) -> Result<()>,
     ) -> Result<(Branch, Version)> {
         if store.get_branch(key)?.is_some() {
@@ -440,8 +459,8 @@ impl Writer {
                 id,
                 ..Lease::default()
             }),
-            head: Some(first.clone()),
-            marks: vec![first.mark],
+            head: first.cloned(),
+            marks: first.map(|c| c.mark).into_iter().collect(),
         };
         match swap_sure(&*store.values, Space::Branch, key, None, &new.to_bytes()) {
             Ok(v) => Ok((new, v)),

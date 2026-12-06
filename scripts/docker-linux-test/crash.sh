@@ -7,7 +7,7 @@
 #   `crash_load plan --base-seed <seed> --round R` gives the seed, the
 #   kill time, the kill kind (time or sight) and the wanted command class
 #   (want=) of round R.
-#   The setup also makes the tag t0 of the default branch (offline) and
+#   The setup also makes the tag t0 of the branch of the host (offline) and
 #   keeps its target in t0.target.
 #   Each round: load from CRASH_PROCS processes on a live mount and the ref
 #   actor (`crash_load refs`: root create, root clone, root delete, root
@@ -20,7 +20,7 @@
 #   group. Then a scratch copy of the crashed store,
 #   remount, check every process subtree with crash_load, clean unmount,
 #   the ref check (`crash_load refs-check`: the journal of the actor against
-#   root list, the commits against root log of main in the scratch copy
+#   root list, the commits against root log of the host branch in the scratch copy
 #   and the commit links of mount.log,
 #   root log of every ref, the tag t0), a read-only mount of one tag or pin
 #   of the actor (ro=), scrub, stats, gc. The store and the models carry
@@ -210,6 +210,7 @@ freeze_actor(){
 # --- Setup: a fresh store, one folder per process, the empty models, the
 # header of the run log. run.t0 is the start of the run (epoch seconds): the
 # stop mode runs in many containers, so SECONDS cannot measure the run.
+MAINB=$(cat $W/main.branch 2>/dev/null) # the branch of the host; setup() writes it
 setup(){
   local i
   rm -rf $W; mkdir -p $W/empty $W/mnt
@@ -228,7 +229,12 @@ setup(){
   MP=
   for ((i = 0; i < P; i++)); do timeout 30 $T init --model-out $W/p$i.model || die "init p$i"; done
   # The setup tag and its first target; the ref check of each round wants it.
-  timeout 60 $B --json root clone $W/store main --kind tag --name t0 2>>$W/seed.out | jq -r .target > $W/t0.target
+  # The branch is named after the host. Every container of a stop run has the
+  # same host name (crash-host.sh), so each mount writes this branch.
+  MAINB=$($B --json root list $W/store | jq -r '[.refs[] | select(.kind == "branch")][0].name')
+  [ -n "$MAINB" ] && [ "$MAINB" != null ] || die "no branch in the seeded store"
+  echo "$MAINB" > $W/main.branch
+  timeout 60 $B --json root clone $W/store "$MAINB" --kind tag --name t0 2>>$W/seed.out | jq -r .target > $W/t0.target
   grep -qE '^[0-9a-f]+$' $W/t0.target || die "the tag $TAG ($(tail -1 $W/seed.out))"
   : > $W/refs.model
 
@@ -277,7 +283,7 @@ load_round(){
   # started (freeze_actor). In the stop mode it ends with the container.
   if [ $RM != soak ]; then
     setsid $T refs --bin $B --store $W/store --seed $RSEED --round $R --journal $W/refs.journal \
-      --model-in $W/refs.model --daemon-pid $MP --tag-target "$(cat $W/t0.target)" </dev/null >$W/refs.out 2>&1 & RP=$!
+      --model-in $W/refs.model --main "$MAINB" --daemon-pid $MP --tag-target "$(cat $W/t0.target)" </dev/null >$W/refs.out 2>&1 & RP=$!
   fi
   return 0
 }
@@ -392,11 +398,11 @@ check_round(){
   [ $c -eq 0 ] || { [ $c -eq 2 ] && { RES=HANG; WHY=unmount; } || { [ $RES = PASS ] && { RES=FAIL; WHY="unmount: daemon exit status $UMNT_ST"; }; }; return; }
   MP=
   # The ref check on the unmounted store: the journal of the actor against
-  # root list, the commits against the chain of main in the scratch copy
+  # root list, the commits against the chain of the host branch in the scratch copy
   # and the commit links of mount.log,
   # root log of every ref, the tag t0.
   timeout -s KILL $LIM_CHECK $T refs-check --bin $B --store $W/store --journal $W/refs.journal --model-in $W/refs.model \
-    --model-out $W/refs.model.out --tag-name $TAG --tag-target "$(cat $W/t0.target)" --crashed $W/crashed-check --mount-log $W/mount.log >$W/refs-check.out 2>&1; c=$?
+    --model-out $W/refs.model.out --tag-name $TAG --tag-target "$(cat $W/t0.target)" --main "$MAINB" --crashed $W/crashed-check --mount-log $W/mount.log >$W/refs-check.out 2>&1; c=$?
   rm -rf $W/crashed-check
   tee -a $LOG < $W/refs-check.out
   case $c in
@@ -504,8 +510,8 @@ end_run(){
     nl=$(grep -c '^round .* live=yes' $LOG)
     ops=$(grep -o 'liveop=[a-z,-]*' $LOG | sed 's/liveop=//' | tr ',' '\n' | sort | uniq -c | awk '{ printf "%s%s=%s", s, $2, $1; s = "," }')
     log "live rounds=$nl of $N ops=${ops:--}"
-    for c in clone commit snapshot pin-add pin-rm; do
-      case $c in clone) pat='clone|clone-tag' ;; pin-add) pat='pin-ref|pin-hash' ;; *) pat=$c ;; esac
+    for c in commit snapshot; do
+      pat=$c
       grep -qE "liveop=([a-z-]*,)*($pat)(,| |$)" $LOG || log "NOTE class $c: no live kill in this run"
     done
     if [ -z "$ONLY" ] && [ "$N" -ge 10 ] && [ "$nl" -eq 0 ]; then

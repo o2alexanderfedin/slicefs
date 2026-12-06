@@ -193,6 +193,32 @@ pub fn read_commit(r: &mut impl NodeRead, key: &ObjectKey) -> Result<Commit, Com
     Commit::decode(&bytes)
 }
 
+/// The head of a branch: the commit object that is the root of its last
+/// engine commit, and the root record of the tree of that commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub commit: ObjectKey,
+    pub root: ObjectKey,
+}
+
+/// Reads the head of a branch from its engine commit `engine`, whose root is a
+/// commit object (kind `K_COMMIT`) of the front `cs`. A root of another kind
+/// (the head record of an older release, kind 11) is `Corrupt`.
+pub fn read_head(cs: &chunk_store::ChunkStore, engine: &storage_engine::Commit) -> storage_engine::Result<Head> {
+    if engine.kind != crate::kinds::K_COMMIT {
+        return Err(storage_engine::Error::Corrupt(format!(
+            "the head of the branch has the kind {}, not {}",
+            engine.kind,
+            crate::kinds::K_COMMIT
+        )));
+    }
+    let commit = ObjectKey(engine.root.0);
+    let bytes = crate::store_io::get_object(cs, &commit)
+        .map_err(|e| storage_engine::Error::Corrupt(format!("the head commit of the branch cannot be read: {e}")))?;
+    let c = Commit::decode(&bytes).map_err(|e| storage_engine::Error::Corrupt(format!("the head commit of the branch does not decode: {e}")))?;
+    Ok(Head { commit, root: c.tree })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

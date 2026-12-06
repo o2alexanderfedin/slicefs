@@ -249,7 +249,6 @@ fn a_format_8_store_is_refused() {
 #[test]
 fn an_interim_flat_map_store_is_refused_with_m19() {
     use metadata::commit::{write_commit, Commit};
-    use metadata::head::HeadRecord;
     use metadata::store_io::{put_value, NodeWriter};
     use metadata::wal::WalConfig;
     use slicefs_cli::mount::{load_store, load_store_read_only};
@@ -278,14 +277,11 @@ fn an_interim_flat_map_store_is_refused_with_m19() {
         let commit_key = write_commit(&mut w, &commit);
         w.result().unwrap();
         cs.sync().unwrap();
-        // The head record that names it: committed by the writer that put the
+        // The engine commit that names it: committed by the writer that put the
         // objects, so the commit names the packs that hold them.
-        let state = common::scan_store(&store);
-        let owner = state.head.expect("a seeded head").owner;
-        let record = HeadRecord { owner, commit: Some(commit_key), root: key, checkpoint: state.registry.encode_checkpoint() };
+        let note = cs.branch_head().expect("a seeded head").note;
         let log = meta.branch_log().expect("a journal");
-        let id = cs.put_kind(metadata::kinds::K_HEAD, &record.encode()).unwrap();
-        cs.commit_branch(&log, id, metadata::kinds::K_HEAD, &[], None).unwrap();
+        cs.commit_branch(&log, chunk_store::ObjectId(commit_key.0), metadata::kinds::K_COMMIT, &note, None).unwrap();
         meta.shutdown_wal().unwrap();
         drop(log);
         drop(meta);

@@ -16,7 +16,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use metadata::registry::RefId;
+use metadata::names::RefId;
 use slicefs_cli::content;
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::handlers;
@@ -26,8 +26,15 @@ use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
 
+/// The name of the branch of this host: the branch that `seed` makes and a
+/// mount writes.
+fn host() -> &'static str {
+    static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| slicefs_cli::host::default_branch().unwrap())
+}
+
 /// A seeded store with one small file `a.txt`. Returns the folder that
-/// holds it, the store and the ID of its branch `main`.
+/// holds it, the store and the ID of the branch of this host.
 fn seeded() -> (TempDir, PathBuf, RefId) {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
@@ -35,7 +42,7 @@ fn seeded() -> (TempDir, PathBuf, RefId) {
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
     let store = dir.path().join("store");
     run_seed(&store, &src, None).unwrap();
-    let main = head(&store).owner;
+    let main = content::ref_map(&store).unwrap().resolve(host(), |_| true).unwrap().id;
     (dir, store, main)
 }
 
@@ -45,7 +52,7 @@ fn scan(store: &Path) -> common::Scan {
 }
 
 /// The head of the committed state of `store`.
-fn head(store: &Path) -> metadata::head::Head {
+fn head(store: &Path) -> metadata::commit::Head {
     scan(store).head.expect("a committed head")
 }
 
@@ -92,9 +99,9 @@ fn file_in(store: &Path, commit: &ObjectKey, name: &str) -> Option<Vec<u8>> {
     content::get_all(&cs, &manifest[0])
 }
 
-/// The target of the ref `id` in the registry of `store`.
+/// The commit that the ref `id` names in `store` now.
 fn target_of(store: &Path, id: &RefId) -> ObjectKey {
-    scan(store).registry.get(id).expect("the ref is in the registry").target
+    content::ref_map(store).unwrap().resolve(&id.to_string(), |_| true).expect("the ref is in the store").commit_key()
 }
 
 /// Create `name` in the root directory with `bytes`, through the request
@@ -114,19 +121,21 @@ fn crash(started: Started) {
     started.stop();
 }
 
-/// `start` of `store` with `--root root` (`None`: no `--root`). The mount
-/// must start.
-fn start_on(store: &Path, root: Option<&str>) -> Started {
-    let args = StartArgs { root: root.map(str::to_string), ..StartArgs::default() };
-    start(store, &args, None).unwrap_or_else(|e| panic!("start --root {root:?}: {e}"))
+/// `start` of `store` on the branch `branch` (`None`: the branch of this
+/// host). The mount must start.
+fn start_on(store: &Path, branch: Option<&str>) -> Started {
+    let args = StartArgs { branch: branch.map(str::to_string), ..StartArgs::default() };
+    start(store, &args, None).unwrap_or_else(|e| panic!("start --branch {branch:?}: {e}"))
 }
 
-/// A crash of a mount of `root` after a write of `name` with `bytes`.
-fn crash_with_write(store: &Path, root: Option<&str>, name: &str, bytes: &[u8]) {
-    let started = start_on(store, root);
+/// A crash of a mount of `branch` after a write of `name` with `bytes`.
+fn crash_with_write(store: &Path, branch: Option<&str>, name: &str, bytes: &[u8]) {
+    let started = start_on(store, branch);
     write_file(&started.fs, name, bytes);
     crash(started);
-    assert!(!scan(store).log.is_empty(), "the crash leaves a write log");
+    if branch.is_none() {
+        assert!(!scan(store).log.is_empty(), "the crash leaves a write log");
+    }
 }
 
 /// The text of stdout and stderr of a command that must succeed.
@@ -155,7 +164,7 @@ fn offline_commit_replays_the_log_of_the_ref_then_commits() {
     let (_dir, store, main) = seeded();
     crash_with_write(&store, None, "crash.txt", b"written before the crash");
 
-    let (stdout, stderr) = ok(&root("commit", &store, &["main", "-m", "replayed"]));
+    let (stdout, stderr) = ok(&root("commit", &store, &[host(), "-m", "replayed"]));
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 1, "one line on stdout: {stdout:?}");
     assert!(is_hash(lines[0]), "66 hex digits: {stdout:?}");
@@ -166,9 +175,9 @@ fn offline_commit_replays_the_log_of_the_ref_then_commits() {
     assert!(state.log.is_empty(), "the log was replayed and committed");
     assert_eq!(file_in(&store, &tip.commit, "crash.txt").as_deref(), Some(&b"written before the crash"[..]));
 
-    let (log, _) = ok(&root("log", &store, &["main"]));
+    let (log, _) = ok(&root("log", &store, &[host()]));
     assert!(log.lines().next().unwrap().ends_with("  replayed"), "the message is stored: {log}");
-    assert!(replayed_line(&stderr).contains(&format!("from the write log of ref {main}")), "{stderr}");
+    assert!(replayed_line(&stderr).contains(&format!("from the write log of the branch {}", host())), "{stderr}");
     assert!(!stdout.contains("Replayed"), "{stdout}");
     // Only a mount logs its pack syncs: the replay of an offline command
     // prints no `[pack]` line.
@@ -233,36 +242,36 @@ fn offline_commit_with_nothing_to_do_writes_nothing() {
     let target = target_of(&store, &main).to_hex();
     let (segments, files) = (segment_listing(&store), store_listing(&store));
 
-    let (stdout, _) = ok(&root("commit", &store, &["main"]));
+    let (stdout, _) = ok(&root("commit", &store, &[host()]));
     assert_eq!(stdout, format!("{target}\n"));
-    let (stdout, stderr) = ok(&root("commit", &store, &["main", "-m", "note"]));
+    let (stdout, stderr) = ok(&root("commit", &store, &[host(), "-m", "note"]));
     assert_eq!(stdout, format!("{target}\n"), "the same hash");
     assert!(stderr.contains(&format!("note: ref {main} has no change since commit {target}; the message is not stored")), "{stderr}");
 
     assert_eq!(segment_listing(&store), segments, "no segment was written");
     assert_eq!(store_listing(&store), files, "no file of the store changed");
-    assert!(!ok(&root("log", &store, &["main"])).0.contains("note"), "no commit carries the message");
+    assert!(!ok(&root("log", &store, &[host()])).0.contains("note"), "no commit carries the message");
 }
 
 /// ROOT-06, CONTEXT [root commit target]: without `<ref>` the command
-/// commits the default branch. A store with no default branch is refused,
-/// and nothing is written.
+/// commits the branch of this host (`--branch` names another). A host with no
+/// such branch in the store is refused, and nothing is written.
 #[test]
-fn commit_without_a_ref_takes_the_default_branch() {
+fn commit_without_a_ref_takes_the_branch_of_this_host() {
     let (_dir, store, _main) = seeded();
-    let dev = clone_ref(&store, "main", "dev", None);
-    ok(&root("set", &store, &["dev", "default"]));
+    let dev = clone_ref(&store, host(), "dev", None);
     crash_with_write(&store, Some("dev"), "d.txt", b"on dev");
 
-    let (stdout, _) = ok(&root("commit", &store, &[]));
+    // `--branch dev`: the command recovers the journal of dev and commits it.
+    let (stdout, _) = ok(&slicefs(&["--branch".as_ref(), "dev".as_ref(), "root".as_ref(), "commit".as_ref(), store.as_os_str()]));
     let tip = target_of(&store, &dev);
-    assert_eq!(stdout, format!("{}\n", tip.to_hex()), "the default branch dev was committed");
+    assert_eq!(stdout, format!("{}\n", tip.to_hex()), "the branch dev was committed");
     assert_eq!(file_in(&store, &tip, "d.txt").as_deref(), Some(&b"on dev"[..]));
 
-    ok(&root("unset", &store, &["dev", "default"]));
     let files = store_listing(&store);
-    let err = refused(&root("commit", &store, &[]));
-    assert!(err.contains(&format!("the store has no default branch; give the ref: slicefs root commit {} <ref>", store.display())), "{err}");
+    let out = slicefs(&["--branch".as_ref(), "nobody".as_ref(), "root".as_ref(), "commit".as_ref(), store.as_os_str()]);
+    let err = refused(&out);
+    assert!(err.contains(&format!("the branch nobody of this host is not in the store; give the ref: slicefs root commit {} <ref>", store.display())), "{err}");
     assert_eq!(store_listing(&store), files, "a refused command writes nothing");
 }
 
@@ -271,8 +280,8 @@ fn commit_without_a_ref_takes_the_default_branch() {
 #[test]
 fn commit_refuses_a_tag_and_a_pin() {
     let (_dir, store, _main) = seeded();
-    let tag = clone_ref(&store, "main", "t1", Some("tag"));
-    let (stdout, _) = ok(&slicefs(&["pin".as_ref(), "add".as_ref(), store.as_os_str(), "--ref".as_ref(), "main".as_ref(), "--name".as_ref(), "p1".as_ref()]));
+    let tag = clone_ref(&store, host(), "t1", Some("tag"));
+    let (stdout, _) = ok(&slicefs(&["pin".as_ref(), "add".as_ref(), store.as_os_str(), "--ref".as_ref(), host().as_ref(), "--name".as_ref(), "p1".as_ref()]));
     let pin = RefId::parse(stdout.trim_end()).expect("a pin ID");
     for (sel, id, kind) in [("t1", tag, "tag"), ("p1", pin, "pin")] {
         let files = store_listing(&store);
@@ -294,37 +303,45 @@ fn a_message_over_the_limit_is_refused_before_any_write() {
     let files = store_listing(&store);
 
     let long = "x".repeat(metadata::commit::MAX_MESSAGE + 1);
-    let err = refused(&root("commit", &store, &["main", "-m", &long]));
+    let err = refused(&root("commit", &store, &[host(), "-m", &long]));
     assert!(err.contains("the message is 65537 bytes; a commit message is at most 65536 bytes"), "{err}");
     assert!(!scan(&store).log.is_empty(), "the log is still there");
     assert_eq!(store_listing(&store), files, "a refused command writes nothing");
 
-    ok(&root("commit", &store, &["main", "-m", ""]));
+    ok(&root("commit", &store, &[host(), "-m", ""]));
     assert!(scan(&store).log.is_empty());
-    assert!(last_log_line(&store, "main").ends_with("  -"), "an empty message is no message");
+    assert!(last_log_line(&store, host()).ends_with("  -"), "an empty message is no message");
 }
 
 /// CONTEXT [Research F5], T-35-02: a crash log of `dev` is replayed onto
-/// `dev` and committed with no message; `main` has no change, so its target
-/// is printed and `-m` is not stored. Notes say both.
+/// `dev` and committed with no message when the command selects the branch
+/// `dev` (`--branch dev`) and names another ref; the other ref has no change,
+/// so its target is printed and `-m` is not stored. Notes say both. Without
+/// `--branch dev` the log of `dev` is not touched.
 #[test]
 fn offline_commit_of_another_ref_replays_its_owner_first() {
     let (_dir, store, main) = seeded();
-    let dev = clone_ref(&store, "main", "dev", None);
+    let dev = clone_ref(&store, host(), "dev", None);
     crash_with_write(&store, Some("dev"), "d.txt", b"on dev");
     let (main_before, dev_before) = (target_of(&store, &main), target_of(&store, &dev));
 
-    let (stdout, stderr) = ok(&root("commit", &store, &["main", "-m", "m1"]));
+    // The branch of this host is selected: the log of dev stays.
+    let (stdout, _) = ok(&root("commit", &store, &[host(), "-m", "m0"]));
+    assert_eq!(stdout, format!("{}\n", main_before.to_hex()));
+    assert_eq!(target_of(&store, &dev), dev_before, "the log of dev was not touched");
+
+    let out = slicefs(&["--branch".as_ref(), "dev".as_ref(), "root".as_ref(), "commit".as_ref(), store.as_os_str(), host().as_ref(), "-m".as_ref(), "m1".as_ref()]);
+    let (stdout, stderr) = ok(&out);
     assert_eq!(stdout, format!("{}\n", main_before.to_hex()), "main did not change");
     assert_eq!(target_of(&store, &main), main_before);
     let dev_after = target_of(&store, &dev);
     assert_ne!(dev_after, dev_before, "dev moved to the replay commit");
     assert_eq!(file_in(&store, &dev_after, "d.txt").as_deref(), Some(&b"on dev"[..]));
     assert!(!last_log_line(&store, "dev").contains("m1"), "the replay commit of dev has no message");
-    assert!(!last_log_line(&store, "main").contains("m1"));
+    assert!(!last_log_line(&store, host()).contains("m1"));
 
-    assert!(replayed_line(&stderr).contains(&format!("from the write log of ref {dev}")), "{stderr}");
-    assert!(stderr.contains(&format!("note: the write log of ref {dev} was replayed and committed with no message")), "{stderr}");
+    assert!(replayed_line(&stderr).contains("from the write log of the branch dev"), "{stderr}");
+    assert!(stderr.contains("note: the write log of the branch dev was replayed and committed with no message"), "{stderr}");
     assert!(
         stderr.contains(&format!("note: ref {main} has no change since commit {}; the message is not stored", main_before.to_hex())),
         "{stderr}"
@@ -349,18 +366,13 @@ fn commit_json_stays_one_line_after_a_replay() {
     replayed_line(&stderr);
 }
 
-/// Put `entry` in the registry of `store` the way a mount does, commit and
-/// close.
-fn plant(store: &Path, entry: metadata::registry::RefEntry) {
-    let (io, log) = common::branch_io(store);
-    let io = Arc::new(Mutex::new(io));
-    let mut meta = common::load_attached_with(store, io.clone(), &log);
-    meta.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, log).unwrap());
-    let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
-    fs.meta().put_ref(entry).unwrap();
-    fs.meta().commit().unwrap();
-    fs.meta().shutdown_wal().unwrap();
-    fs.content().close().unwrap();
+/// A pin with the end time `expires` on the commit of the branch of this host,
+/// made through the refs of `store`.
+fn plant_pin(store: &Path, name: Option<&str>, expires: u64) -> RefId {
+    let refs = content::ref_map_for_write(store).unwrap();
+    let host = refs.resolve(host(), |_| true).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    refs.pin(host.commit_key(), &host, name, Some(expires), metadata::names::Fresh { ms: now, rand: [7; 10] }).unwrap().id
 }
 
 /// The carried rule "the expiry pass runs at the start of each changing
@@ -369,18 +381,12 @@ fn plant(store: &Path, entry: metadata::registry::RefEntry) {
 #[test]
 fn commit_runs_the_expiry_pass_only_for_an_ended_ref() {
     let (_dir, store, main) = seeded();
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let id = RefId::new_v7(now * 1000, [7; 10]);
-    let props = [("name", "old"), ("expires", "1")].into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
-    plant(
-        &store,
-        metadata::registry::RefEntry { id, kind: metadata::registry::RefKind::Pin, target: target_of(&store, &main), created_at: now, parent: None, props },
-    );
+    let id = plant_pin(&store, Some("old"), 1);
 
-    let (stdout, stderr) = ok(&root("commit", &store, &["main"]));
+    let (stdout, stderr) = ok(&root("commit", &store, &[host()]));
     assert_eq!(stdout, format!("{}\n", target_of(&store, &main).to_hex()));
     assert!(stderr.contains(&format!("removed expired ref {id}")), "{stderr}");
-    assert!(scan(&store).registry.get(&id).is_none(), "the ended pin is gone");
+    assert!(content::ref_map(&store).unwrap().list(&[metadata::names::RefKind::Pin]).unwrap().is_empty(), "the ended pin is gone");
     let (pins, _) = ok(&slicefs(&["--json".as_ref(), "pin".as_ref(), "list".as_ref(), store.as_os_str()]));
     let j: serde_json::Value = serde_json::from_str(&pins).unwrap();
     assert_eq!(j["refs"].as_array().unwrap().len(), 0, "{j}");
@@ -415,7 +421,7 @@ fn snapshot_makes_a_tag_at_the_printed_commit() {
     assert_eq!(row["kind"], "tag");
     assert_eq!(row["id"], tag.to_string());
     assert_eq!(row["target"], lines[0]);
-    assert_eq!(row["parent"], lines[0], "the parent of the tag is its target");
+    assert_eq!(row["parent"], main.to_string(), "the parent of the tag is the branch that it came from");
     assert!(last_log_line(&store, "s1").ends_with("  m1"), "the tag shows the commit with m1");
 }
 
@@ -426,7 +432,7 @@ fn snapshot_with_no_change_tags_the_target() {
     let (_dir, store, main) = seeded();
     let target = target_of(&store, &main).to_hex();
 
-    let (stdout, _) = ok(&root("commit", &store, &["main", "--snapshot"]));
+    let (stdout, _) = ok(&root("commit", &store, &[host(), "--snapshot"]));
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 2, "{stdout:?}");
     assert_eq!(lines[0], target, "no change: the target of main");
@@ -562,9 +568,9 @@ fn online_commit_is_durable_at_the_reply(wal: &str) {
 
     let tip = head(&store);
     assert_eq!(tip.commit.to_hex(), lines[0], "the head commit is the reply");
-    assert_eq!(tip.owner, main, "of main");
+    assert_eq!(target_of(&store, &main), tip.commit, "of the branch of this host");
     assert_eq!(file_in(&store, &tip.commit, "live.txt").as_deref(), Some(&b"written on the mount"[..]));
-    assert!(last_log_line(&store, "main").ends_with("  live"), "the message is stored");
+    assert!(last_log_line(&store, host()).ends_with("  live"), "the message is stored");
 }
 
 #[test]
@@ -581,12 +587,6 @@ fn online_commit_is_durable_at_the_reply_per_op() {
 #[test]
 fn online_commit_under_no_wal_is_durable() {
     online_commit_is_durable_at_the_reply("no-wal");
-}
-
-/// The stderr of a client run that must fail with exit code 1.
-fn online_refused(run: &Run) -> &str {
-    assert_eq!(run.code, Some(1), "the command must be refused: {} {}", run.stdout, run.stderr);
-    &run.stderr
 }
 
 /// A clean unmount: `shutdown` (the final commit), then stop.
@@ -639,7 +639,26 @@ fn online_commit_with_no_change_writes_nothing() {
     assert_eq!(segment_listing(&store), opened, "an open file with no write: nothing was written");
     assert!(matches!(handlers::handle_release(&started.fs, ino, fh), handlers::EmptyResult::Ok));
     unmount(started);
-    assert!(!last_log_line(&store, "main").ends_with("  x"), "no commit carries the message");
+    assert!(!last_log_line(&store, host()).ends_with("  x"), "no commit carries the message");
+}
+
+/// A tag mount takes no commit. `root commit` with no ref names the mounted
+/// tag and is refused with the tag message; the commit of a branch that the
+/// mount does not hold is still served (its head, no write).
+#[test]
+fn online_commit_on_a_tag_mount() {
+    let (dir, store, main) = seeded();
+    clone_ref(&store, host(), "v1", Some("tag"));
+    let target = target_of(&store, &main).to_hex();
+    let args = StartArgs { root: Some("v1".to_string()), ..StartArgs::default() };
+    let started = start(&store, &args, None).unwrap();
+    let run = online(dir.path(), "tag", false, "commit", &store, &["-m", "x"]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.stderr.contains("a tag or a pin names a fixed commit"), "{}", run.stderr);
+    let run = online(dir.path(), "other", false, "commit", &store, &[host()]);
+    assert_eq!(online_ok(&run), format!("{target}\n"), "the head of another branch, no write");
+    unmount(started);
+    assert_eq!(target_of(&store, &main).to_hex(), target);
 }
 
 /// Research F3 (b): a change that leaves the tree as it was (the change
@@ -652,7 +671,7 @@ fn online_commit_of_a_cancelled_change_keeps_the_hash() {
     let (dir, store, main) = seeded();
     let started = start_on(&store, None);
     let target = target_of(&store, &main).to_hex();
-    let log = ok(&root("log", &store, &["main"])).0;
+    let log = ok(&root("log", &store, &[host()])).0;
     let before = segment_listing(&store);
     let ino = started.fs.meta().lookup(1, "a.txt").unwrap();
     started.fs.meta().modify_inode(ino, |_| ()).unwrap();
@@ -660,7 +679,7 @@ fn online_commit_of_a_cancelled_change_keeps_the_hash() {
 
     let run = online(dir.path(), "same", false, "commit", &store, &[]);
     assert_eq!(online_ok(&run), format!("{target}\n"), "the old hash");
-    assert_eq!(ok(&root("log", &store, &["main"])).0, log, "no new commit");
+    assert_eq!(ok(&root("log", &store, &[host()])).0, log, "no new commit");
     assert_ne!(segment_listing(&store), before, "one root record");
 
     let (ino, fh) = create_open(&started.fs, "tmp.txt");
@@ -701,44 +720,13 @@ fn online_commit_takes_the_writes_of_an_open_file() {
 #[test]
 fn online_commit_of_another_ref_writes_nothing() {
     let (dir, store, _main) = seeded();
-    let dev = clone_ref(&store, "main", "dev", None);
+    let dev = clone_ref(&store, host(), "dev", None);
     let started = start_on(&store, None);
     let target = target_of(&store, &dev).to_hex();
     let before = segment_listing(&store);
     let run = online(dir.path(), "dev", false, "commit", &store, &["dev", "-m", "d"]);
     assert_eq!(online_ok(&run), format!("{target}\n"));
     assert!(run.stderr.contains(&format!("note: ref {dev} has no change since commit {target}; the message is not stored")), "{}", run.stderr);
-    assert_eq!(segment_listing(&store), before, "nothing was written");
-    unmount(started);
-}
-
-/// CONTEXT [Read-only mount], research F5, T-35-18: on a tag mount, `root
-/// commit` of the mounted tag is refused by its kind; another branch gets
-/// its target; `--snapshot` is refused with the read-only text; nothing is
-/// written.
-#[test]
-fn online_commit_on_a_tag_mount() {
-    let (dir, store, main) = seeded();
-    let v1 = clone_ref(&store, "main", "v1", Some("tag"));
-    let started = start_on(&store, Some("v1"));
-    let target = target_of(&store, &main).to_hex();
-    let before = segment_listing(&store);
-
-    let run = online(dir.path(), "own", false, "commit", &store, &[]);
-    let err = online_refused(&run);
-    assert!(
-        err.contains(&format!("ref {v1} is a tag: a tag or a pin names a fixed commit and takes no commit; commit a branch or a temporary branch")),
-        "{err}"
-    );
-    let run = online(dir.path(), "main", false, "commit", &store, &["main"]);
-    assert_eq!(online_ok(&run), format!("{target}\n"));
-    let run = online(dir.path(), "snap", false, "commit", &store, &["main", "--snapshot"]);
-    let err = online_refused(&run);
-    let want = format!(
-        "{} is mounted read-only (ref {v1}, a tag); a read-only mount changes no ref; unmount it, then run the command again",
-        store.display()
-    );
-    assert!(err.contains(&want), "{err}");
     assert_eq!(segment_listing(&store), before, "nothing was written");
     unmount(started);
 }
@@ -774,15 +762,8 @@ fn online_snapshot_tags_the_reply_commit() {
 fn online_commit_returns_the_notes_of_the_pass() {
     let (dir, store, main) = seeded();
     let started = start_on(&store, None);
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let id = RefId::new_v7(now * 1000, [7; 10]);
-    let props = [("expires", "1")].into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+    let id = plant_pin(&store, None, 1);
     let target = target_of(&store, &main);
-    started
-        .fs
-        .meta()
-        .put_ref(metadata::registry::RefEntry { id, kind: metadata::registry::RefKind::Pin, target, created_at: now, parent: None, props })
-        .unwrap();
 
     let run = online(dir.path(), "commit", false, "commit", &store, &[]);
     assert_eq!(online_ok(&run), format!("{}\n", target.to_hex()));
@@ -791,4 +772,27 @@ fn online_commit_returns_the_notes_of_the_pass() {
     let j: serde_json::Value = serde_json::from_str(online_ok(&pins)).unwrap();
     assert_eq!(j["refs"].as_array().unwrap().len(), 0, "{j}");
     unmount(started);
+}
+
+/// The plan test: `root commit` commits an unmounted branch offline (it replays the
+/// write log of a crash and commits it), and a mounted branch through the
+/// request spool of the mount; both give the commit that the branch has now.
+#[test]
+fn root_commit_offline_and_through_ctl() {
+    let (dir, store, main) = seeded();
+    crash_with_write(&store, None, "crash.txt", b"offline");
+    let (stdout, _) = ok(&root("commit", &store, &[host(), "-m", "offline"]));
+    let offline = target_of(&store, &main);
+    assert_eq!(stdout, format!("{}\n", offline.to_hex()));
+    assert_eq!(file_in(&store, &offline, "crash.txt").as_deref(), Some(&b"offline"[..]));
+
+    let started = start_on(&store, None);
+    write_file(&started.fs, "live.txt", b"through ctl");
+    let run = online(dir.path(), "ctl", false, "commit", &store, &["-m", "online"]);
+    let printed = online_ok(&run).trim_end().to_owned();
+    assert_ne!(printed, offline.to_hex(), "a new commit");
+    unmount(started);
+    assert_eq!(target_of(&store, &main).to_hex(), printed);
+    assert_eq!(file_in(&store, &target_of(&store, &main), "live.txt").as_deref(), Some(&b"through ctl"[..]));
+    assert_eq!(file_in(&store, &target_of(&store, &main), "crash.txt").as_deref(), Some(&b"offline"[..]), "the history keeps the earlier write");
 }

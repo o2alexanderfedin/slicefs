@@ -8,17 +8,16 @@
 //!
 //! Object collection is off until the store engine collector is on (phase
 //! 41). The command does the one job that stays: the expiry pass (PIN-02),
-//! which removes each ref whose `expires` time has passed. It deletes no
-//! object, and it says so ([`OFF_LINE`]). `--full` is accepted and has no
-//! effect.
+//! which deletes each pin and each temporary branch whose `expires` time has
+//! passed (by name; the engine leaves a tombstone). It deletes no object, and
+//! it says so ([`OFF_LINE`]). `--full` is accepted and has no effect.
 //!
 //! The command:
 //! 1. Checks that the store exists and that its header allows a write.
 //! 2. Takes the store lock (refused while a mount or another command that
 //!    writes holds it).
-//! 3. Loads the segment files (the registry and the head).
-//! 4. Runs the expiry pass when a ref has ended.
-//! 5. Prints the result of the pass, [`OFF_LINE`] and the disk usage of the
+//! 3. Runs the expiry pass.
+//! 4. Prints the result of the pass, [`OFF_LINE`] and the disk usage of the
 //!    store before and after.
 
 use std::path::Path;
@@ -62,8 +61,6 @@ pub fn usage_line(before: (u64, u64), after: (u64, u64)) -> String {
 /// Returns an error if:
 /// - The store is missing, or its header refuses a write.
 /// - The store is in use (mounted, or another command that writes runs).
-/// - The branch cannot be read.
-/// - The branch has no commit.
 pub fn run_gc(store_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     println!("{}", gc_report(store_path)?);
     Ok(())
@@ -82,50 +79,20 @@ pub fn gc_report(store_path: &Path) -> Result<String, Box<dyn std::error::Error>
 
     let before = store_usage(store_path);
 
-    // The head and the registry of the branch, with the ref records of its
-    // journal. An error (the registry did not load whole) refuses the command.
-    let state = crate::branch_read::read(store_path).map_err(|e| format!("GC refused: the registry did not load: {e}"))?;
-    if state.head.is_none() {
-        return Err(format!("no committed state found on the branch of {}", store_path.display()).into());
-    }
-
-    // The expiry pass (PIN-02). Only when a ref can be removed: nothing is
-    // opened or written otherwise. Not while a write log that no mount
-    // replayed is in the store: an offline command does not commit then, and
-    // the mount that replays the log runs the pass. A failure of the pass
-    // (for example a full disk) is a note on stderr, not an error of the
-    // command.
+    // The expiry pass (PIN-02). A failure of the pass (for example a full
+    // disk) is a note on stderr, not an error of the command.
     let now = crate::roots::Now::read().secs;
-    let expiry = if !crate::expiry::has_ended_ref(&state.registry, state.head.as_ref().map(|h| h.owner), now) {
-        "expiry: no ended ref".to_owned()
-    } else if state.pending == 0 {
-        let pass = (|| -> Result<usize, Box<dyn std::error::Error>> {
-            let off = crate::roots::open_offline(store_path, &store_lock)?;
-            let pass = crate::expiry::run_pass(&off.meta, store_path, now);
-            for note in crate::expiry::notes(&pass) {
+    let expiry = match crate::content::ref_map_for_write(store_path).map_err(|e| e.to_string()).and_then(|refs| crate::expiry::sweep(&refs, now).map_err(|e| e.to_string())) {
+        Ok(report) => {
+            for note in crate::expiry::notes(&report) {
                 eprintln!("{note}");
             }
-            match pass {
-                Ok(report) => {
-                    off.finish()?;
-                    Ok(report.removed.len())
-                }
-                Err(failed) => {
-                    let _ = off.abort();
-                    Err(failed.error)
-                }
-            }
-        })();
-        match pass {
-            Ok(n) => format!("expiry: removed {n} ended ref(s)"),
-            Err(e) => {
-                eprintln!("note: expiry skipped: {e}");
-                "expiry: skipped".to_owned()
-            }
+            if report.removed.is_empty() { "expiry: no ended ref".to_owned() } else { format!("expiry: removed {} ended ref(s)", report.removed.len()) }
         }
-    } else {
-        eprintln!("note: expiry skipped: the store has a write log that no mount has replayed; mount the store once, then run the command again");
-        "expiry: skipped".to_owned()
+        Err(e) => {
+            eprintln!("note: expiry skipped: {e}");
+            "expiry: skipped".to_owned()
+        }
     };
 
     drop(store_lock);

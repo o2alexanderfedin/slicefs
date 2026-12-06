@@ -1,53 +1,58 @@
-//! Tests of `slicefs mount --root` (MNT-01, MNT-03). The mounts run in the
-//! test process through `slicefs_cli::mount::start` and `Started::stop`:
-//! nothing is mounted on the host. A crash is `flush_wal` and then `stop`
-//! with no `shutdown` (no commit runs, the write log stays, as after a
-//! `kill -9`). A clean unmount is `shutdown` and then `stop`. A test never
-//! leaks a `Started`: a leaked store lock would block the next `start`.
+//! Tests of `slicefs mount --root` (MNT-01, plan 41-20 task 1): a branch
+//! mounts writable, a tag or a pin mounts read-only through a reader that
+//! holds its commit. The mounts run in the test process through
+//! `slicefs_cli::mount::start` and `Started::stop`: nothing is mounted on the
+//! host. A crash is `flush_wal` and then `stop` with no `shutdown` (no commit
+//! runs, the write log stays, as after a `kill -9`). A clean unmount is
+//! `shutdown` and then `stop`. A test never leaks a `Started`: a leaked store
+//! lock would block the next `start`.
 
 mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use metadata::registry::RefId;
+use metadata::names::RefInfo;
+use slicefs_cli::content;
 use slicefs_cli::filesystem::SliceFsFilesystem;
 use slicefs_cli::handlers;
-use slicefs_cli::mount::{start, Started, StartArgs};
-use slicefs_cli::roots::RootLock;
+use slicefs_cli::lease::{LeaseSetup, LeaseTimes};
+use slicefs_cli::mount::{start, StartArgs, Started};
 use slicefs_cli::seed::run_seed;
-use slicefs_cli::content;
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetadataStore;
 use tempfile::TempDir;
 
-/// A seeded store with one small file `a.txt`. Returns the folder that
-/// holds it, the store and the ID of its branch `main`.
-fn seeded() -> (TempDir, PathBuf, RefId) {
+/// A random-looking file: the same bytes for the same `seed`.
+fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+/// A seeded store with `a.txt` (5 bytes) and `big.bin` (300 KB of bytes that
+/// no other file has, so only the commits that name it keep its chunks).
+fn seeded() -> (TempDir, PathBuf) {
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.txt"), b"hello").unwrap();
+    std::fs::write(src.join("big.bin"), pseudo_random(300_000, 7)).unwrap();
     let store = dir.path().join("store");
     run_seed(&store, &src, None).unwrap();
-    let main = head(&store).owner;
-    (dir, store, main)
+    (dir, store)
 }
 
-/// The scan of `store`.
-fn scan(store: &Path) -> common::Scan {
-    common::scan_store(store)
-}
-
-/// The head of the committed state of `store`.
-fn head(store: &Path) -> metadata::head::Head {
-    scan(store).head.expect("a committed head")
-}
-
-/// The count of commits and of uncovered journal records of the branch of `store`.
-fn segment_listing(store: &Path) -> Vec<(String, u64)> {
-    common::branch_listing(store)
+fn host() -> String {
+    common::branch()
 }
 
 /// `slicefs <args>`.
@@ -62,20 +67,19 @@ fn root(sub: &str, store: &Path, extra: &[&str]) -> Output {
     slicefs(&args)
 }
 
-/// `root clone <store> <source> [--kind tag] --name <name>`: the new ID.
-fn clone_ref(store: &Path, source: &str, name: &str, kind: Option<&str>) -> RefId {
+/// `root clone <store> <source> [--kind tag] --name <name>`.
+fn clone_ref(store: &Path, source: &str, name: &str, kind: Option<&str>) {
     let mut extra = vec![source, "--name", name];
     if let Some(kind) = kind {
         extra.extend(["--kind", kind]);
     }
     let out = root("clone", store, &extra);
     assert!(out.status.success(), "root clone failed: {}", String::from_utf8_lossy(&out.stderr));
-    RefId::parse(String::from_utf8(out.stdout).unwrap().trim_end()).expect("a ref ID")
 }
 
-/// A new branch `name` cloned from `main`.
-fn clone_branch(store: &Path, name: &str) -> RefId {
-    clone_ref(store, "main", name, None)
+/// The ref that `sel` names now.
+fn info_of(store: &Path, sel: &str) -> RefInfo {
+    content::ref_map(store).unwrap().resolve(sel, |_| true).unwrap_or_else(|e| panic!("{sel}: {e}"))
 }
 
 /// The tree of the commit `commit`, as a read-only metadata store.
@@ -94,11 +98,6 @@ fn file_in(store: &Path, commit: &ObjectKey, name: &str) -> Option<Vec<u8>> {
     let ino = meta.lookup(1, name).ok()?;
     let manifest = meta.get_manifest(ino).ok()?;
     content::get_all(&cs, &manifest[0])
-}
-
-/// The target of the ref `id` in the registry of `store`.
-fn target_of(store: &Path, id: &RefId) -> ObjectKey {
-    scan(store).registry.get(id).expect("the ref is in the registry").target
 }
 
 /// Create `name` in the root directory with `bytes`, through the request
@@ -146,750 +145,253 @@ fn unmount(started: Started) {
     started.stop();
 }
 
-/// Research assumption A5, confirmed first: `stop` with no `shutdown` commits
-/// nothing and leaves the write log of a `kill -9`. Every crash test of the
-/// phase rests on it.
-#[test]
-fn stop_without_shutdown_leaves_the_write_log() {
-    let (_dir, store, main) = seeded();
-    let before = head(&store);
-
-    let started = start(&store, &StartArgs::default(), None).unwrap();
-    write_file(&started.fs, "crash.txt", b"written before the crash");
-    crash(started);
-
-    let state = scan(&store);
-    assert!(!state.log.is_empty(), "the stop with no shutdown must leave the write log");
-    let after = state.head.unwrap();
-    assert_eq!((after.owner, after.commit), (main, before.commit), "no commit ran");
-    assert!(!store.join("mount.lock").exists(), "the drop of stop removes mount.lock (a kill -9 would not)");
-
-    let started = start(&store, &StartArgs::default(), None).unwrap();
-    assert!(sees(&started.fs, "crash.txt"), "the replay brings the file back");
-    unmount(started);
-    let tip = head(&store);
-    assert_eq!(file_in(&store, &tip.commit, "crash.txt").as_deref(), Some(&b"written before the crash"[..]));
-}
-
-/// `start` of `store` with `--root root` (`None`: no `--root`). The mount
-/// must start.
-fn start_on(store: &Path, root: Option<&str>) -> Started {
-    let args = StartArgs { root: root.map(str::to_string), ..StartArgs::default() };
+/// `start` of `store` with `--root root`. The mount must start.
+fn start_on(store: &Path, root: &str) -> Started {
+    let args = StartArgs { root: Some(root.to_string()), ..StartArgs::default() };
     start(store, &args, None).unwrap_or_else(|e| panic!("start --root {root:?}: {e}"))
 }
 
 /// The error text of a `start` that must be refused.
-fn start_error(store: &Path, root: Option<&str>) -> String {
-    let args = StartArgs { root: root.map(str::to_string), ..StartArgs::default() };
-    match start(store, &args, None) {
+fn start_error(store: &Path, args: &StartArgs) -> String {
+    match start(store, args, None) {
         Ok(started) => {
             started.stop();
-            panic!("start --root {root:?} must be refused");
+            panic!("the start must be refused");
         }
         Err(e) => e.to_string(),
     }
 }
 
-/// MNT-01, tracer: `--root dev` mounts the branch `dev` writable. The mount
-/// owns it (the file system, the lock of the ref and the head of the scan),
-/// and a write moves only `dev`.
+/// Mount the branch of this host, drop the big file, and unmount: the host
+/// branch then has a commit that does not name `big.bin`. Returns that commit.
+fn host_drops_the_big_file(store: &Path) -> ObjectKey {
+    let started = start(store, &StartArgs::default(), None).unwrap();
+    assert!(matches!(handlers::handle_unlink(&started.fs, 1, "big.bin"), handlers::EmptyResult::Ok));
+    unmount(started);
+    info_of(store, &host()).commit_key()
+}
+
+/// Research assumption A5, confirmed first: `stop` with no `shutdown` commits
+/// nothing and leaves the write log of a `kill -9`. Every crash test of the
+/// phase rests on it.
+#[test]
+fn stop_without_shutdown_leaves_the_write_log() {
+    let (_dir, store) = seeded();
+    let before = info_of(&store, &host()).commit_key();
+
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    write_file(&started.fs, "crash.txt", b"written before the crash");
+    crash(started);
+
+    let state = common::scan_store(&store);
+    assert!(!state.log.is_empty(), "the stop with no shutdown must leave the write log");
+    assert_eq!(state.head.unwrap().commit, before, "no commit ran");
+    assert!(!store.join("mount.lock").exists(), "the drop of stop removes mount.lock (a kill -9 would not)");
+
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    assert!(sees(&started.fs, "crash.txt"), "the replay brings the file back");
+    unmount(started);
+    let tip = info_of(&store, &host()).commit_key();
+    assert_eq!(file_in(&store, &tip, "crash.txt").as_deref(), Some(&b"written before the crash"[..]));
+}
+
+/// MNT-01, tracer: `--root dev` mounts the branch `dev` writable, and a write
+/// moves only `dev`.
 #[test]
 fn mounts_the_named_branch() {
-    let (_dir, store, main) = seeded();
-    let dev = clone_branch(&store, "dev");
-    let main_target = target_of(&store, &main);
-    let dev_target = target_of(&store, &dev);
+    let (_dir, store) = seeded();
+    clone_ref(&store, &host(), "dev", None);
+    let (dev_before, host_before) = (info_of(&store, "dev").commit_key(), info_of(&store, &host()).commit_key());
 
-    let started = start_on(&store, Some("dev"));
-    assert_eq!(started.fs.meta().owner(), dev);
-    assert!(RootLock::is_held(&store, &dev), "the mount holds the lock of dev");
-    assert!(!RootLock::is_held(&store, &main), "the mount does not hold the lock of main");
-    let state = scan(&store);
-    let h = state.head.unwrap();
-    assert_eq!((h.owner, h.commit), (dev, dev_target), "the switch record names dev right after the start");
-    assert!(state.log.is_empty());
-
-    write_file(&started.fs, "dev.txt", b"only on dev");
-    unmount(started);
-
-    let moved = target_of(&store, &dev);
-    assert_ne!(moved, dev_target, "the commit of the mount moved dev");
-    assert_eq!(file_in(&store, &moved, "dev.txt").as_deref(), Some(&b"only on dev"[..]));
-    assert_eq!(target_of(&store, &main), main_target, "main did not move");
-    assert_eq!(file_in(&store, &main_target, "dev.txt"), None);
-    assert_eq!(file_in(&store, &main_target, "a.txt").as_deref(), Some(&b"hello"[..]));
-}
-
-/// MNT-03: the switch record is written before the write log of the mount,
-/// so a crash on `dev` leaves a log that the scan gives to `dev`, and the
-/// next start of `dev` replays it onto `dev`.
-#[test]
-fn the_log_after_a_switch_belongs_to_the_new_owner() {
-    let (_dir, store, main) = seeded();
-    let dev = clone_branch(&store, "dev");
-    assert_eq!(head(&store).owner, main, "the head belongs to main before the mount");
-
-    let started = start_on(&store, Some("dev"));
-    write_file(&started.fs, "x.txt", b"written on dev");
-    crash(started);
-
-    let state = scan(&store);
-    assert!(!state.log.is_empty(), "the crash left a log");
-    assert_eq!(state.head.unwrap().owner, dev, "the log belongs to dev, not to main");
-
-    let started = start_on(&store, Some("dev"));
-    assert!(sees(&started.fs, "x.txt"), "the replay brings x.txt back on dev");
-    unmount(started);
-    let dev_target = target_of(&store, &dev);
-    assert_eq!(file_in(&store, &dev_target, "x.txt").as_deref(), Some(&b"written on dev"[..]));
-    assert_eq!(file_in(&store, &target_of(&store, &main), "x.txt"), None, "main has no x.txt");
-}
-
-/// Pseudo random bytes (a fixed LCG), so that the chunker cuts them into more
-/// than one chunk and the content does not dedup into one object.
-fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
-    let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-    (0..len)
-        .map(|_| {
-            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            (x >> 33) as u8
-        })
-        .collect()
-}
-
-/// MNT-03, SC2: a crash on `dev`, then a start of `main`. The mount first
-/// replays the write log onto `dev` and commits it (the target of `dev`
-/// moves), then switches to `main`. Nothing is lost, nothing reaches `main`,
-/// and the log is gone before the first request of the mount.
-#[test]
-fn crash_on_b_then_mount_a_replays_onto_b() {
-    let (_dir, store, main) = seeded();
-    let dev = clone_branch(&store, "dev");
-    let bytes = pseudo_random(300 * 1024, 7);
-
-    let started = start_on(&store, Some("dev"));
-    write_file(&started.fs, "b.bin", &bytes);
-    crash(started);
-    let state = scan(&store);
-    assert!(!state.log.is_empty(), "the crash left a log");
-    assert_eq!(state.head.unwrap().owner, dev, "the log belongs to dev");
-    let m = target_of(&store, &main);
-    let d = target_of(&store, &dev);
-
-    let started = start_on(&store, Some("main"));
-    assert!(!sees(&started.fs, "b.bin"), "main does not show a write of dev");
+    let started = start_on(&store, "dev");
+    assert!(!started.fs.is_read_only());
     assert!(sees(&started.fs, "a.txt"));
-    let state = scan(&store);
-    let h = state.head.as_ref().unwrap();
-    assert_eq!((h.owner, h.commit), (main, m), "the mount of main owns the head, main is unchanged");
-    assert!(state.log.is_empty(), "no record of dev is left in the log of main");
-    assert_eq!(state.registry.get(&main).unwrap().target, m, "the target of main did not move");
-    let d_after = state.registry.get(&dev).unwrap().target;
-    assert_ne!(d_after, d, "the replay commit moved the target of dev");
+    write_file(&started.fs, "on-dev.txt", b"written on dev");
     unmount(started);
 
-    assert_eq!(file_in(&store, &d_after, "b.bin").as_deref(), Some(&bytes[..]), "dev has every write");
-    assert_eq!(file_in(&store, &d_after, "a.txt").as_deref(), Some(&b"hello"[..]));
-    assert_eq!(file_in(&store, &m, "b.bin"), None, "main has no write of dev");
-    assert_eq!(file_in(&store, &target_of(&store, &main), "b.bin"), None, "main has no write of dev after its unmount");
-
-    let started = start_on(&store, Some("dev"));
-    assert_eq!(read_all(&started.fs, "b.bin").as_deref(), Some(&bytes[..]), "a later mount of dev reads the same 300 KiB");
-    unmount(started);
-}
-
-/// MNT-03, the crash matrix: (crashed ref, requested ref) for `main` and
-/// `dev`. In each case the crash leaves a write on the crashed ref, and the
-/// start of the requested ref must put that write on the crashed ref and on no
-/// other: the file is in the committed tree of the crashed ref, the mount shows
-/// it only when it mounts the crashed ref, the head owner is the mounted ref
-/// with an empty log, and every other ref keeps its target.
-#[test]
-fn crash_matrix() {
-    // (crashed, requested, mounted): `None` requests the default branch.
-    let cases: [(&str, Option<&str>, &str); 4] =
-        [("dev", Some("main"), "main"), ("dev", Some("dev"), "dev"), ("dev", None, "main"), ("main", Some("dev"), "dev")];
-    for (i, (crashed, requested, mounted)) in cases.into_iter().enumerate() {
-        let case = format!("{crashed}->{}", requested.unwrap_or("default"));
-        let file = format!("case{i}.bin");
-        let bytes = pseudo_random(40 * 1024 + i, 100 + i as u64);
-
-        let (_dir, store, main) = seeded();
-        let dev = clone_branch(&store, "dev");
-        let id_of = |name: &str| if name == "main" { main } else { dev };
-        let before: Vec<(RefId, ObjectKey)> = [main, dev].iter().map(|id| (*id, target_of(&store, id))).collect();
-
-        let started = start_on(&store, Some(crashed));
-        write_file(&started.fs, &file, &bytes);
-        crash(started);
-        assert!(!scan(&store).log.is_empty(), "{case}: the crash left a log");
-
-        let started = start_on(&store, requested);
-        let state = scan(&store);
-        let h = state.head.as_ref().unwrap();
-        assert_eq!(h.owner, id_of(mounted), "{case}: the head owner is the mounted ref");
-        assert!(state.log.is_empty(), "{case}: the log is empty after the start");
-        assert_eq!(started.fs.meta().owner(), id_of(mounted), "{case}");
-        assert_eq!(sees(&started.fs, &file), mounted == crashed, "{case}: the mount shows the write only when it mounts the crashed ref");
-        if mounted == crashed {
-            assert_eq!(read_all(&started.fs, &file).as_deref(), Some(&bytes[..]), "{case}: the mount reads the write back");
-        }
-        let targets: Vec<(RefId, ObjectKey)> = [main, dev].iter().map(|id| (*id, state.registry.get(id).unwrap().target)).collect();
-        for ((id, was), (_, now)) in before.iter().zip(&targets) {
-            if *id != id_of(crashed) {
-                assert_eq!(was, now, "{case}: the target of {id} did not change");
-            }
-        }
-        unmount(started);
-
-        let crashed_target = target_of(&store, &id_of(crashed));
-        assert_eq!(file_in(&store, &crashed_target, &file).as_deref(), Some(&bytes[..]), "{case}: the crashed ref has the write");
-        let other = if crashed == "main" { dev } else { main };
-        let other_before = before.iter().find(|(id, _)| *id == other).unwrap().1;
-        assert_eq!(file_in(&store, &other_before, &file), None, "{case}: the other ref has no write");
-        assert_eq!(file_in(&store, &target_of(&store, &other), &file), None, "{case}: the other ref has no write after the unmount");
-    }
-}
-
-/// MNT-03 and WR-02 together: a crash on a head that no ref names leaves a log
-/// with owner NIL. The next start replays it onto that head and commits, then
-/// the rescue keeps the replayed commit as a temporary branch before the switch
-/// to the default branch. Nothing is lost, and the default branch is unchanged.
-#[test]
-fn a_detached_head_with_a_log_is_replayed_then_kept() {
-    let (_dir, store, _main) = seeded();
-    let (dev, old_head) = detach_head(&store);
-    let dev_target = target_of(&store, &dev);
-
-    // A crash on the detached head, made with the library: a mount cannot open
-    // a head that no ref names. Flush the write log, then drop with no commit.
-    {
-        let (io, log) = common::branch_io(&store);
-        let io = Arc::new(Mutex::new(io));
-        let mut meta = common::load_attached_with(&store, io.clone(), &log);
-        assert_eq!(meta.owner(), RefId::NIL);
-        meta.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, log).unwrap());
-        let fs = SliceFsFilesystem::new(meta, io, Some(store.clone()));
-        write_file(&fs, "pending.txt", b"written on the detached head");
-        fs.meta().flush_wal().unwrap();
-    }
-    let state = scan(&store);
-    assert!(!state.log.is_empty(), "the crash left a log");
-    assert_eq!(state.head.unwrap().owner, RefId::NIL, "the log belongs to the detached head");
-
-    let started = start_on(&store, None);
-    assert_eq!(started.fs.meta().owner(), dev);
-    assert!(!sees(&started.fs, "pending.txt"), "the default branch does not show the write");
-    let state = scan(&store);
-    assert!(state.log.is_empty());
-    assert_eq!(state.head.unwrap().owner, dev);
-    assert_eq!(state.registry.get(&dev).unwrap().target, dev_target, "the default branch is unchanged");
-    let temps = refs_of_kind(&store, metadata::registry::RefKind::Temp);
-    assert_eq!(temps.len(), 1, "the rescue kept the replayed head");
-    assert_ne!(temps[0].target, old_head, "it is the replayed commit, not the old head");
-    let kept = temps[0].target;
-    assert!(temps[0].props.contains_key("expires"), "the rescue ref has an end time");
-    unmount(started);
-    assert_eq!(file_in(&store, &kept, "pending.txt").as_deref(), Some(&b"written on the detached head"[..]));
-    assert_eq!(file_in(&store, &kept, "a.txt").as_deref(), Some(&b"hello"[..]));
-    assert_eq!(file_in(&store, &target_of(&store, &dev), "pending.txt"), None);
-}
-
-// ── Crash points of the start (34-03 task 3) ─────────────────────────────────
-
-/// A crash after the recovery commit and before any switch: `start` of `dev`
-/// recovers its own log (no switch is needed) and the process dies with no
-/// write. The store has owner `dev` and an empty log. The next start, of
-/// `main`, switches; `dev` keeps the write, `main` is unchanged.
-#[test]
-fn crash_after_the_recovery_commit() {
-    let (_dir, store, main) = seeded();
-    let dev = clone_branch(&store, "dev");
-    let main_target = target_of(&store, &main);
-    let started = start_on(&store, Some("dev"));
-    write_file(&started.fs, "w.txt", b"written on dev");
-    crash(started);
-
-    let started = start_on(&store, Some("dev"));
-    started.stop();
-    let state = scan(&store);
-    assert_eq!(state.head.as_ref().unwrap().owner, dev);
-    assert!(state.log.is_empty(), "the recovery commit closed the log");
-    let dev_target = state.registry.get(&dev).unwrap().target;
-    assert_eq!(file_in(&store, &dev_target, "w.txt").as_deref(), Some(&b"written on dev"[..]), "the recovery commit kept the write");
-
-    let started = start_on(&store, Some("main"));
-    assert!(!sees(&started.fs, "w.txt"));
-    assert_eq!(scan(&store).head.unwrap().owner, main);
-    unmount(started);
-    assert_eq!(target_of(&store, &dev), dev_target, "dev is unchanged by the switch");
-    assert_eq!(file_in(&store, &target_of(&store, &dev), "w.txt").as_deref(), Some(&b"written on dev"[..]));
-    assert_eq!(file_in(&store, &main_target, "w.txt"), None);
-    assert_eq!(file_in(&store, &target_of(&store, &main), "w.txt"), None);
-}
-
-/// A crash right after the switch, before any request: the store has owner
-/// `dev` and an empty log; the next start of `main` works and `main` is
-/// unchanged.
-#[test]
-fn crash_right_after_the_switch() {
-    let (_dir, store, main) = seeded();
-    let dev = clone_branch(&store, "dev");
-    let main_target = target_of(&store, &main);
-
-    let started = start_on(&store, Some("dev"));
-    started.stop();
-    let state = scan(&store);
-    assert_eq!(state.head.as_ref().unwrap().owner, dev);
-    assert!(state.log.is_empty());
-
-    let started = start_on(&store, Some("main"));
-    let h = scan(&store).head.unwrap();
-    assert_eq!((h.owner, h.commit), (main, main_target));
-    assert!(sees(&started.fs, "a.txt"));
-    unmount(started);
-    assert_eq!(file_in(&store, &target_of(&store, &main), "a.txt").as_deref(), Some(&b"hello"[..]));
-}
-
-/// An offline command beside a pending log: `root create` writes a synced
-/// ref record and runs no commit. The recovery then commits a registry that
-/// has the new ref, so the ref survives, and the write stays on `dev`.
-#[test]
-fn an_offline_ref_beside_a_log_then_mount_another_ref() {
-    let (_dir, store, main) = seeded();
-    let dev = clone_branch(&store, "dev");
-    let main_target = target_of(&store, &main);
-    let started = start_on(&store, Some("dev"));
-    write_file(&started.fs, "w.txt", b"written on dev");
-    crash(started);
-
-    let late = create_named(&store, "late");
-    assert!(!scan(&store).log.is_empty(), "the offline command did not cut the log");
-
-    let started = start_on(&store, Some("main"));
-    let state = scan(&store);
-    assert!(state.registry.get(&late).is_some(), "the ref made beside the log survives");
-    assert!(state.log.is_empty());
-    assert_eq!(state.registry.get(&main).unwrap().target, main_target);
-    unmount(started);
-    assert!(scan(&store).registry.get(&late).is_some());
-    assert_eq!(file_in(&store, &target_of(&store, &dev), "w.txt").as_deref(), Some(&b"written on dev"[..]));
-    assert_eq!(file_in(&store, &target_of(&store, &main), "w.txt"), None);
-}
-
-/// The switch record does not depend on the write-log mode: with `no-wal` the
-/// start still names the mounted ref as the owner of the head.
-#[test]
-fn the_switch_runs_under_no_wal() {
-    let (_dir, store, _main) = seeded();
-    let dev = clone_branch(&store, "dev");
-    let args = StartArgs { wal_strategy: Some("no-wal".to_owned()), root: Some("dev".to_owned()), ..StartArgs::default() };
-    let started = start(&store, &args, None).unwrap();
-    assert_eq!(scan(&store).head.unwrap().owner, dev);
-    assert_eq!(started.fs.meta().owner(), dev);
-    unmount(started);
-}
-
-/// MNT-01: with no `--root` the mount opens the default branch, also when
-/// the head belongs to another branch.
-#[test]
-fn mounts_the_default_branch() {
-    let (_dir, store, main) = seeded();
-    let dev = clone_branch(&store, "dev");
-    let out = root("set", &store, &["dev", "default"]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(head(&store).owner, main);
-
-    let started = start_on(&store, None);
-    assert_eq!(started.fs.meta().owner(), dev);
-    assert!(RootLock::is_held(&store, &dev));
-    assert_eq!(head(&store).owner, dev, "the scan names the default branch");
-    started.stop();
-}
-
-/// One mount per store: while `dev` is mounted, a mount of `main` is refused
-/// with the store-in-use message.
-#[test]
-fn a_second_mount_of_another_ref_is_refused() {
-    let (_dir, store, _main) = seeded();
-    clone_branch(&store, "dev");
-    let started = start_on(&store, Some("dev"));
-    let err = start_error(&store, Some("main"));
-    assert!(err.contains("is in use"), "{err}");
-    assert!(store.join("mount.lock").exists(), "the mount.lock of the first mount stays");
-    started.stop();
-}
-
-/// A selector that names no ref is refused with `cannot mount`, and nothing
-/// is written: not for a missing name, not for an ID prefix that no ref has.
-/// (A tag mounts read-only since 34-05, so it is no longer a refused case.)
-#[test]
-fn root_selector_errors_write_nothing() {
-    let (_dir, store, _main) = seeded();
-    clone_ref(&store, "main", "v1", Some("tag"));
-    let listing = segment_listing(&store);
-    for sel in ["nosuch", "ffffffffffff"] {
-        let err = start_error(&store, Some(sel));
-        assert!(err.starts_with("cannot mount "), "{sel}: {err}");
-        assert!(err.contains(sel), "{sel}: {err}");
-        assert_eq!(segment_listing(&store), listing, "{sel}: nothing was written");
-        assert!(!store.join("mount.lock").exists(), "{sel}");
-    }
-}
-
-// ── Tag and pin mounts (34-05): read-only, no switch, no log ─────────────────
-
-/// MNT-01, SC1: a tag mounts read-only. Main moves after the tag was made, so
-/// the mount shows the tag's tree, not the head. The mount has the `RO`
-/// option and the handlers refuse a change with `EROFS`. The ref lock of the
-/// tag is not held (no lock file), the head owner stays `main`, and after the
-/// unmount the segments, the head and every target are as they were.
-#[test]
-fn a_tag_mounts_read_only() {
-    let (_dir, store, main) = seeded();
-    let v1 = clone_ref(&store, "main", "v1", Some("tag"));
-    let v1_target = target_of(&store, &v1);
-
-    // Main moves: its tree gets `new.txt`, the tag's tree does not have it.
-    let started = start_on(&store, Some("main"));
-    write_file(&started.fs, "new.txt", b"after the tag");
-    unmount(started);
-    let main_target = target_of(&store, &main);
-    assert_ne!(main_target, v1_target);
-    let listing = segment_listing(&store);
-    let before = head(&store);
-    assert_eq!(before.owner, main);
-
-    let started = start_on(&store, Some("v1"));
-    assert!(started.config.mount_options.contains(&fuser::MountOption::RO), "a tag mount has the RO option");
-    assert!(started.fs.is_read_only());
-    assert!(sees(&started.fs, "a.txt"));
-    assert!(!sees(&started.fs, "new.txt"), "the tag's tree has no file of a later commit");
-    assert_eq!(read_all(&started.fs, "a.txt").as_deref(), Some(&b"hello"[..]));
-    assert!(matches!(handlers::handle_create(&started.fs, 1, "x.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR), handlers::CreateResult::Error(e) if e == libc::EROFS));
-    assert!(matches!(handlers::handle_mkdir(&started.fs, 1, "d", 0o755, 0o022, 501, 20), handlers::EntryResult::Error(e) if e == libc::EROFS));
-    assert!(!RootLock::is_held(&store, &v1), "no lock file, so no lock");
-    assert!(!store.join("roots").join(format!("{v1}.lock")).exists(), "a read-only mount makes no lock file");
-    let state = scan(&store);
-    let h = state.head.as_ref().unwrap();
-    assert_eq!((h.owner, h.commit), (before.owner, before.commit), "no switch: the head owner stays main");
-    assert!(state.log.is_empty(), "no write log");
-    assert_eq!(segment_listing(&store), listing, "the start and the refused changes wrote no segment");
-    unmount(started);
-
-    assert_eq!(segment_listing(&store), listing, "the unmount wrote no segment");
-    let after = head(&store);
-    assert_eq!((after.owner, after.commit), (before.owner, before.commit));
-    assert_eq!(target_of(&store, &v1), v1_target, "the tag did not move");
-    assert_eq!(target_of(&store, &main), main_target, "main did not move");
-    assert!(!store.join("roots").join(format!("{v1}.lock")).exists());
+    let dev_after = info_of(&store, "dev").commit_key();
+    assert_ne!(dev_after, dev_before, "the commit of the unmount moved dev");
+    assert_eq!(file_in(&store, &dev_after, "on-dev.txt").as_deref(), Some(&b"written on dev"[..]));
+    assert_eq!(info_of(&store, &host()).commit_key(), host_before, "the branch of this host did not move");
     assert!(!store.join("mount.lock").exists(), "stop removed mount.lock");
 }
 
-/// MNT-02 rule of 33-10: a tag mount makes no lock file. When the file
-/// `roots/<id>.lock` exists, the mount takes the lock shared while it runs, and
-/// it does not remove the file.
+/// T-41-36: a tag mounts read-only. The files read back, and every change
+/// gives EROFS. The tag does not move, and the mount commits nothing.
 #[test]
-fn a_tag_mount_takes_an_existing_ref_lock_shared() {
-    let (_dir, store, _main) = seeded();
-    let v1 = clone_ref(&store, "main", "v1", Some("tag"));
-    std::fs::create_dir_all(store.join("roots")).unwrap();
-    let file = RootLock::path(&store, &v1);
-    std::fs::write(&file, b"").unwrap();
-    assert!(!RootLock::is_held(&store, &v1));
+fn a_tag_mount_reads_and_refuses_writes() {
+    let (_dir, store) = seeded();
+    clone_ref(&store, &host(), "v1", Some("tag"));
+    let v1 = info_of(&store, "v1");
 
-    let started = start_on(&store, Some("v1"));
-    assert!(RootLock::is_held(&store, &v1), "the file exists, so the mount holds the lock");
-    // Shared, not exclusive: a second shared lock is granted while the mount runs.
-    let second = RootLock::try_acquire_existing(&store, &v1, true).unwrap();
-    assert!(second.is_some(), "the mount holds the lock of the tag shared");
-    drop(second);
+    // The host branch moves on: its tree gets `new.txt`, the tag's tree does not have it.
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    write_file(&started.fs, "new.txt", b"after the tag");
     unmount(started);
-    assert!(!RootLock::is_held(&store, &v1), "stop released the lock");
-    assert!(file.exists(), "a read-only mount does not remove the file");
+    let host_after = info_of(&store, &host()).commit_key();
+    assert_ne!(host_after, v1.commit_key());
+
+    let started = start_on(&store, "v1");
+    assert!(started.config.mount_options.contains(&fuser::MountOption::RO), "a tag mount has the RO option");
+    assert!(started.fs.is_read_only());
+    assert!(started.fs.content().tuning().renew > Duration::ZERO);
+    assert!(sees(&started.fs, "a.txt"));
+    assert!(!sees(&started.fs, "new.txt"), "the tag's tree has no file of a later commit");
+    assert_eq!(read_all(&started.fs, "a.txt").as_deref(), Some(&b"hello"[..]));
+    assert_eq!(read_all(&started.fs, "big.bin").as_deref(), Some(&pseudo_random(300_000, 7)[..]));
+    assert!(matches!(handlers::handle_create(&started.fs, 1, "x.txt", 0o100_644, 0o022, 501, 20, libc::O_RDWR), handlers::CreateResult::Error(e) if e == libc::EROFS));
+    assert!(matches!(handlers::handle_mkdir(&started.fs, 1, "d", 0o755, 0o022, 501, 20), handlers::EntryResult::Error(e) if e == libc::EROFS));
+    assert!(matches!(handlers::handle_unlink(&started.fs, 1, "a.txt"), handlers::EmptyResult::Error(e) if e == libc::EROFS));
+    assert!(!sees(&started.fs, "x.txt") && !sees(&started.fs, "d"));
+    unmount(started);
+
+    assert_eq!(info_of(&store, "v1").commit_key(), v1.commit_key(), "the tag did not move");
+    assert_eq!(info_of(&store, &host()).commit_key(), host_after, "the host branch did not move");
+    assert!(common::scan_store(&store).log.is_empty(), "no write log");
+    assert!(!store.join("mount.lock").exists(), "stop removed mount.lock");
 }
 
-/// A pin mounts read-only and shows the tree of main at the time of the pin.
+/// A pin mounts read-only and shows the commit that it holds, not the head of
+/// its branch. The pin is made at an older commit by its hash.
 #[test]
-fn a_pin_mounts_read_only() {
-    let (_dir, store, main) = seeded();
-    let out = slicefs(&["pin".as_ref(), "add".as_ref(), store.as_os_str(), "--ref".as_ref(), "main".as_ref(), "--name".as_ref(), "p".as_ref()]);
-    assert!(out.status.success(), "pin add failed: {}", String::from_utf8_lossy(&out.stderr));
-    let started = start_on(&store, Some("main"));
+fn a_pin_mount_reads_the_pinned_commit() {
+    let (_dir, store) = seeded();
+    let old = info_of(&store, &host()).commit_key();
+    let started = start(&store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "late.txt", b"after the pin");
     unmount(started);
-    let main_target = target_of(&store, &main);
-    let listing = segment_listing(&store);
-    let before = head(&store);
+    let head = info_of(&store, &host()).commit_key();
+    assert_ne!(head, old);
 
-    let started = start_on(&store, Some("p"));
-    assert!(started.config.mount_options.contains(&fuser::MountOption::RO));
+    // The pin is of the older commit; `pin add` finds the ref that has it.
+    let out = slicefs(&["pin".as_ref(), "add".as_ref(), store.as_os_str(), old.to_hex().as_ref(), "--name".as_ref(), "p".as_ref()]);
+    assert!(out.status.success(), "pin add failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let started = start_on(&store, "p");
     assert!(started.fs.is_read_only());
     assert!(sees(&started.fs, "a.txt"));
-    assert!(!sees(&started.fs, "late.txt"), "the pin shows main as it was at the pin time");
+    assert!(!sees(&started.fs, "late.txt"), "the pin shows the commit that it holds, not the head of the branch");
     assert!(matches!(handlers::handle_mkdir(&started.fs, 1, "d", 0o755, 0o022, 501, 20), handlers::EntryResult::Error(e) if e == libc::EROFS));
     unmount(started);
 
-    assert_eq!(segment_listing(&store), listing, "nothing was written");
-    let after = head(&store);
-    assert_eq!((after.owner, after.commit), (before.owner, before.commit));
-    assert_eq!(target_of(&store, &main), main_target);
+    assert_eq!(info_of(&store, "p").commit_key(), old, "the pin did not move");
+    assert_eq!(info_of(&store, &host()).commit_key(), head, "the host branch did not move");
 }
 
-/// OQ1: a crash on `main` leaves a write log. A tag mount replays it onto
-/// `main` first and commits it (the target of `main` moves), then mounts the
-/// tag read-only. The tag's tree does not show the replayed file, and the
-/// head owner stays `main` (no switch).
-#[test]
-fn a_tag_mount_replays_a_crash_log_first() {
-    let (_dir, store, main) = seeded();
-    let v1 = clone_ref(&store, "main", "v1", Some("tag"));
-    let v1_target = target_of(&store, &v1);
-    let main_before = target_of(&store, &main);
+const RENEW: Duration = Duration::from_millis(100);
+const POLL: Duration = Duration::from_millis(50);
+const EXPIRE: Duration = Duration::from_secs(1);
 
-    let started = start_on(&store, Some("main"));
+/// The reader of a tag mount holds the commit, and the renew thread keeps the
+/// hold: the collector, which frees what no ref and no live hold reaches,
+/// keeps the data of the tag after the tag was deleted and more than `expire`
+/// passed. Only the tag has `big.bin`: the host branch dropped it.
+#[test]
+fn a_reader_mount_renews_its_hold() {
+    let (_dir, store) = seeded();
+    clone_ref(&store, &host(), "v1", Some("tag"));
+    host_drops_the_big_file(&store);
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = Arc::clone(&lines);
+    let lease = LeaseSetup { times: Some(LeaseTimes { renew: RENEW, poll: POLL, expire: EXPIRE }), print_every: Duration::from_secs(1), sink: Arc::new(move |l| sink.lock().unwrap().push(l.to_string())) };
+
+    let started = start(&store, &StartArgs { root: Some("v1".into()), lease, ..StartArgs::default() }, None).unwrap();
+    assert_eq!(started.fs.content().tuning().renew, RENEW, "the reader front has the times of the lease");
+    // The tag goes. Its name was the only ref to the commit; the hold is what keeps it.
+    let out = root("delete", &store, &["v1"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    std::thread::sleep(EXPIRE * 3);
+
+    let opts = chunk_store::Options { read_only: false, ..metadata::refs::options() };
+    let mut es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(&store).unwrap(), &opts).unwrap();
+    es.t.expire = EXPIRE;
+    es.t.renew = RENEW;
+    es.t.poll = POLL;
+    let collect = storage_engine::CollectOptions { grace: Duration::ZERO, ..storage_engine::CollectOptions::default() };
+    let done = storage_engine::collect(&es, &metadata::refs::SliceRefs, &collect).unwrap();
+    // Without the renew the hold expires: the collector would count one dead
+    // reader and delete the pack that has `big.bin`.
+    assert_eq!((done.expired, done.packs), (0, 0), "the hold is alive, so nothing is freed: {done:?}");
+
+    assert_eq!(read_all(&started.fs, "big.bin").as_deref(), Some(&pseudo_random(300_000, 7)[..]), "the collector kept the held commit");
+    assert!(!started.fs.content().is_failed());
+    assert!(lines.lock().unwrap().iter().all(|l| !l.contains("lost")), "{:?}", lines.lock().unwrap());
+    started.stop();
+}
+
+/// A tag mount opens no writer: the host branch has no lease while the tag is
+/// mounted, a write log that a crash left on it stays as it is (the next
+/// mount of that branch replays it), and the host head does not move.
+#[test]
+fn a_tag_mount_leaves_the_host_branch_alone() {
+    let (_dir, store) = seeded();
+    clone_ref(&store, &host(), "v1", Some("tag"));
+    let before = info_of(&store, &host()).commit_key();
+
+    let started = start(&store, &StartArgs::default(), None).unwrap();
     write_file(&started.fs, "m.txt", b"written before the crash");
     crash(started);
-    assert!(!scan(&store).log.is_empty(), "the crash left a log");
+    assert!(!common::scan_store(&store).log.is_empty(), "the crash left a log");
 
-    let started = start_on(&store, Some("v1"));
-    assert!(started.fs.is_read_only());
-    assert!(!sees(&started.fs, "m.txt"), "the tag's tree does not show the replayed file");
-    assert!(sees(&started.fs, "a.txt"));
-    let state = scan(&store);
-    let h = state.head.as_ref().unwrap();
-    assert_eq!(h.owner, main, "no switch: the head owner is the crashed ref");
-    assert!(state.log.is_empty(), "the recovery closed the log");
-    let main_after = state.registry.get(&main).unwrap().target;
-    assert_ne!(main_after, main_before, "the replay commit moved main");
-    assert_eq!(state.registry.get(&v1).unwrap().target, v1_target, "the tag did not move");
+    let started = start_on(&store, "v1");
+    assert!(!sees(&started.fs, "m.txt"));
+    let refs = content::ref_map(&store).unwrap();
+    assert!(!refs.is_leased(&info_of(&store, &host())), "no writer holds the host branch");
     unmount(started);
+    assert_eq!(info_of(&store, &host()).commit_key(), before, "the tag mount did not replay or commit");
+    assert!(!common::scan_store(&store).log.is_empty(), "the write log is still there");
 
-    assert_eq!(file_in(&store, &main_after, "m.txt").as_deref(), Some(&b"written before the crash"[..]), "main has the write");
-    assert_eq!(file_in(&store, &v1_target, "m.txt"), None, "the tag has no write");
-    assert_eq!(target_of(&store, &main), main_after, "the tag mount did not move main again");
-}
-
-// ── The WR-02 rescue (34-02): a head that no ref names ───────────────────────
-
-/// `root create <store> --name <name>`: the ID of the new branch (a branch at
-/// an empty commit, not at the commit of `main`).
-fn create_named(store: &Path, name: &str) -> RefId {
-    let out = root("create", store, &["--name", name]);
-    assert!(out.status.success(), "root create failed: {}", String::from_utf8_lossy(&out.stderr));
-    RefId::parse(String::from_utf8(out.stdout).unwrap().trim_end()).expect("a ref ID")
-}
-
-/// `root <sub> <store> <extra...>` that must succeed.
-fn root_ok(sub: &str, store: &Path, extra: &[&str]) {
-    let out = root(sub, store, extra);
-    assert!(out.status.success(), "root {sub} {extra:?} failed: {}", String::from_utf8_lossy(&out.stderr));
-}
-
-/// The WR-02 state: `dev` is a new branch with its own empty commit and the
-/// default branch, and `main` is deleted. The head has owner NIL, and its
-/// commit `C` (the old tree with `a.txt`) is the target of no ref. Returns
-/// `dev` and `C`.
-fn detach_head(store: &Path) -> (RefId, ObjectKey) {
-    let dev = create_named(store, "dev");
-    root_ok("set", store, &["dev", "default"]);
-    root_ok("delete", store, &["main"]);
-    let h = head(store);
-    assert_eq!(h.owner, RefId::NIL, "the head is detached");
-    let state = scan(store);
-    assert!(state.registry.iter().all(|e| e.target != h.commit), "no ref names the head commit");
-    (dev, h.commit)
-}
-
-/// The refs of `store` of kind `kind`.
-fn refs_of_kind(store: &Path, kind: metadata::registry::RefKind) -> Vec<metadata::registry::RefEntry> {
-    scan(store).registry.iter().filter(|e| e.kind == kind).cloned().collect()
-}
-
-/// The clock in Unix seconds.
-fn now_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
-}
-
-/// WR-02, the rule of the rescue: a mount never switches away from a head that
-/// no ref names, unless a ref holds that head first. The start of the default
-/// branch keeps the old head `C` as one temporary branch with an end time of
-/// 24 h; the scan right after the start (the switch is done, the mount runs)
-/// shows the ref; `gc` does not free `C`.
-#[test]
-fn a_detached_head_is_kept_as_a_temp_branch() {
-    let (_dir, store, _main) = seeded();
-    let (dev, c) = detach_head(&store);
-
-    let t0 = now_secs();
-    let started = start_on(&store, None);
-    let t1 = now_secs();
-    assert_eq!(started.fs.meta().owner(), dev, "the mount switched to the default branch");
-
-    // The invariant, checked on the state of the running mount.
-    let state = scan(&store);
-    assert_eq!(state.head.unwrap().owner, dev);
-    let temps = refs_of_kind(&store, metadata::registry::RefKind::Temp);
-    assert_eq!(temps.len(), 1, "exactly one temporary branch");
-    let temp = &temps[0];
-    assert_eq!(temp.target, c, "it keeps the old head");
-    assert_eq!(temp.parent, Some(c));
-    let expires: u64 = temp.props.get("expires").expect("an end time").parse().unwrap();
-    assert!((t0 + 86_400..=t1 + 86_400).contains(&expires), "the end time is now + 24 h: {expires} not in [{t0}, {t1}] + 86400");
-    assert!(state.registry.iter().any(|e| e.target == c), "a ref names C while the mount runs");
-    unmount(started);
-
-    assert_eq!(refs_of_kind(&store, metadata::registry::RefKind::Temp).len(), 1, "the unmount keeps it");
-    assert!(state_names(&store, &c));
-}
-
-/// True when a ref of the committed state of `store` has the target `commit`.
-fn state_names(store: &Path, commit: &ObjectKey) -> bool {
-    scan(store).registry.iter().any(|e| e.target == *commit)
-}
-
-/// The state that was kept survives `gc`: its data is still readable after
-/// the mount of the default branch and a garbage collection.
-#[test]
-fn a_detached_head_survives_gc() {
-    let (_dir, store, _main) = seeded();
-    let (_dev, c) = detach_head(&store);
-    unmount(start_on(&store, None));
-
-    let out = slicefs(&[std::ffi::OsStr::new("gc"), store.as_os_str()]);
-    assert!(out.status.success(), "gc failed: {}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(file_in(&store, &c, "a.txt").as_deref(), Some(&b"hello"[..]), "the old head is not freed");
-}
-
-/// The note on stderr is the text of `rescue_note` (checked in a unit test);
-/// here the binary-free part: the rescue makes its ref before the switch
-/// record, so a crash right after the start still has the ref in the scan.
-#[test]
-fn the_rescue_ref_is_durable_after_a_crash() {
-    let (_dir, store, _main) = seeded();
-    let (dev, c) = detach_head(&store);
-
-    let started = start_on(&store, None);
-    write_file(&started.fs, "crash.txt", b"after the rescue");
-    crash(started);
-
-    let state = scan(&store);
-    assert_eq!(state.head.unwrap().owner, dev);
-    assert!(state.registry.iter().any(|e| e.target == c && e.kind == metadata::registry::RefKind::Temp), "the rescue ref survives the crash");
-    let started = start_on(&store, None);
-    assert!(sees(&started.fs, "crash.txt"));
-    unmount(started);
-    assert_eq!(refs_of_kind(&store, metadata::registry::RefKind::Temp).len(), 1, "the second start made no second rescue ref");
-}
-
-/// A store with no refs gets no rescue ref: its head is "named by no ref" too,
-/// and a ref would make `check_default` refuse the next mount (Pitfall 5).
-#[test]
-fn no_rescue_on_a_store_with_no_refs() {
-    let (_dir, store, _main) = seeded();
-    root_ok("delete", &store, &["main", "--force"]);
-    assert!(scan(&store).registry.is_empty());
-    assert_eq!(head(&store).owner, RefId::NIL);
-
-    unmount(start_on(&store, None));
-    assert!(scan(&store).registry.is_empty(), "no rescue ref on a store with no refs");
-    assert_eq!(head(&store).owner, RefId::NIL);
-
-    unmount(start_on(&store, None));
-    assert!(scan(&store).registry.is_empty());
-}
-
-/// A head that a ref names needs no rescue ref.
-#[test]
-fn no_rescue_when_a_ref_names_the_head() {
-    let (_dir, store, _main) = seeded();
-    let dev = clone_branch(&store, "dev");
-    root_ok("set", &store, &["dev", "default"]);
-    root_ok("delete", &store, &["main"]);
-    let h = head(&store);
-    assert_eq!(h.owner, RefId::NIL);
-    assert_eq!(target_of(&store, &dev), h.commit, "dev names the head commit");
-
-    let started = start_on(&store, None);
-    assert_eq!(started.fs.meta().owner(), dev);
-    assert!(refs_of_kind(&store, metadata::registry::RefKind::Temp).is_empty(), "no rescue ref");
-    unmount(started);
-    assert!(refs_of_kind(&store, metadata::registry::RefKind::Temp).is_empty());
-}
-
-/// A refused start makes no rescue ref: the rescue runs after the log guard.
-#[test]
-fn a_refused_start_makes_no_rescue_ref() {
-    let (_dir, store, _main) = seeded();
-    detach_head(&store);
-    let listing = segment_listing(&store);
-    let err = start_error(&store, Some("nosuch"));
-    assert!(err.starts_with("cannot mount "), "{err}");
-    assert_eq!(segment_listing(&store), listing, "nothing was written");
-    assert!(refs_of_kind(&store, metadata::registry::RefKind::Temp).is_empty());
-}
-
-// ── `--root` with a temp ref or an ambiguous name (34-02 task 3) ─────────────
-
-/// Plant a temp ref `name` at the head commit of `store` (parent the head
-/// commit, an end time 24 h away), the way a mount does: through the library,
-/// then commit and close, so that the next `start` finds a clean store.
-fn plant_temp(store: &Path, name: &str) -> RefId {
-    let commit = head(store).commit;
-    let entry = metadata::registry::RefEntry {
-        id: RefId::new_v7(1_700_000_000_000, [9; 10]),
-        kind: metadata::registry::RefKind::Temp,
-        target: commit,
-        created_at: 1_700_000_000,
-        parent: Some(commit),
-        props: [("name".to_owned(), name.to_owned()), ("expires".to_owned(), (now_secs() + 86_400).to_string())].into_iter().collect(),
-    };
-    let id = entry.id;
-    let (io, log) = common::branch_io(store);
-    let io = Arc::new(Mutex::new(io));
-    let mut meta = common::load_attached_with(store, io.clone(), &log);
-    meta.set_wal(metadata::wal::create_wal(metadata::wal::WalConfig::PerOp, log).unwrap());
-    let fs = SliceFsFilesystem::new(meta, io, Some(store.to_path_buf()));
-    fs.meta().put_ref(entry).unwrap();
-    fs.meta().commit().unwrap();
-    fs.meta().shutdown_wal().unwrap();
-    fs.content().close().unwrap();
-    id
-}
-
-/// OQ2: `--root` of a temp ref is refused, by ID and by name, before any
-/// write. The message names the ref and the command that promotes it.
-#[test]
-fn root_temp_is_refused_with_the_promote_hint() {
-    let (_dir, store, _main) = seeded();
-    let t = plant_temp(&store, "t");
-    let listing = segment_listing(&store);
-    for sel in [t.to_string(), "t".to_owned()] {
-        let err = start_error(&store, Some(&sel));
-        assert!(err.contains(&t.to_string()), "{sel}: the message names the ref: {err}");
-        assert!(err.contains("temporary branch"), "{sel}: {err}");
-        assert!(err.contains(&format!("slicefs root set {} {t} kind branch", store.display())), "{sel}: the promote command: {err}");
-        assert_eq!(segment_listing(&store), listing, "{sel}: nothing was written");
-        assert!(!store.join("mount.lock").exists(), "{sel}");
-    }
-    // After the promote the same selector mounts.
-    root_ok("set", &store, &[&t.to_string(), "kind", "branch"]);
-    let started = start_on(&store, Some("t"));
-    assert_eq!(started.fs.meta().owner(), t);
+    // The next mount of the host branch replays it.
+    let started = start(&store, &StartArgs::default(), None).unwrap();
+    assert_eq!(read_all(&started.fs, "m.txt").as_deref(), Some(&b"written before the crash"[..]));
     unmount(started);
 }
 
-/// A name that two refs share is ambiguous: the mount is refused, the message
-/// names both IDs, and nothing is written.
+/// Every refusal of `--root` writes nothing: no mount.lock is left, and no
+/// ref is made or moved. A temporary branch names the command that keeps it.
 #[test]
-fn an_ambiguous_root_is_refused() {
-    let (_dir, store, _main) = seeded();
-    let a = clone_branch(&store, "x");
-    let b = clone_branch(&store, "x");
-    let listing = segment_listing(&store);
-    let err = start_error(&store, Some("x"));
-    assert!(err.starts_with("cannot mount x"), "{err}");
-    assert!(err.contains(&a.to_string()) && err.contains(&b.to_string()), "both candidates are named: {err}");
-    assert_eq!(segment_listing(&store), listing, "nothing was written");
+fn root_selector_errors_write_nothing() {
+    let (_dir, store) = seeded();
+    clone_ref(&store, &host(), "v1", Some("tag"));
+    clone_ref(&store, &host(), "dev", None);
+    let temp = content::ref_map_for_write(&store).unwrap().create_temp(None, metadata::names::Fresh { ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64, rand: [9; 10] }).unwrap();
+    let listing: Vec<(String, String)> = content::ref_map(&store).unwrap().list_all().unwrap().iter().map(|i| (i.engine_name.clone(), i.commit_key().to_hex())).collect();
+
+    let none = StartArgs { root: Some("nosuchref".into()), ..StartArgs::default() };
+    let err = start_error(&store, &none);
+    assert!(err.contains("no ref matches") && err.contains("nosuchref"), "{err}");
+
+    let err = start_error(&store, &StartArgs { root: Some(temp.id.to_string()), ..StartArgs::default() });
+    assert!(err.contains("temporary branch") && err.contains("slicefs root keep"), "{err}");
+
+    // `--root dev` and `--branch other` name two branches.
+    let err = start_error(&store, &StartArgs { root: Some("dev".into()), branch: Some("other".into()), ..StartArgs::default() });
+    assert!(err.contains("--root names the branch dev and --branch names other"), "{err}");
+
+    assert!(!store.join("mount.lock").exists(), "a refused start leaves no lock file");
+    let after: Vec<(String, String)> = content::ref_map(&store).unwrap().list_all().unwrap().iter().map(|i| (i.engine_name.clone(), i.commit_key().to_hex())).collect();
+    assert_eq!(after, listing, "no ref was made or moved");
+}
+
+/// A tag mount takes the store lock like every mount: a second mount is refused.
+#[test]
+fn a_second_mount_beside_a_tag_mount_is_refused() {
+    let (_dir, store) = seeded();
+    clone_ref(&store, &host(), "v1", Some("tag"));
+    let started = start_on(&store, "v1");
+    let err = start_error(&store, &StartArgs::default());
+    assert!(err.contains("is in use"), "{err}");
+    unmount(started);
+}
+
+/// `--hash` is checked for a tag mount as for a branch mount: a store has one
+/// hash, and another one is refused with nothing changed.
+#[test]
+fn a_tag_mount_refuses_another_hash() {
+    let (_dir, store) = seeded();
+    clone_ref(&store, &host(), "v1", Some("tag"));
+    let err = start_error(&store, &StartArgs { root: Some("v1".into()), hash: Some("sha256".into()), ..StartArgs::default() });
+    assert!(err.contains("hash"), "{err}");
     assert!(!store.join("mount.lock").exists());
+    unmount(start_on(&store, "v1"));
 }
