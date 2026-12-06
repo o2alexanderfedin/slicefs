@@ -642,6 +642,25 @@ fn online_commit_with_no_change_writes_nothing() {
     assert!(!last_log_line(&store, host()).ends_with("  x"), "no commit carries the message");
 }
 
+/// A tag mount takes no commit. `root commit` with no ref names the mounted
+/// tag and is refused with the tag message; the commit of a branch that the
+/// mount does not hold is still served (its head, no write).
+#[test]
+fn online_commit_on_a_tag_mount() {
+    let (dir, store, main) = seeded();
+    clone_ref(&store, host(), "v1", Some("tag"));
+    let target = target_of(&store, &main).to_hex();
+    let args = StartArgs { root: Some("v1".to_string()), ..StartArgs::default() };
+    let started = start(&store, &args, None).unwrap();
+    let run = online(dir.path(), "tag", false, "commit", &store, &["-m", "x"]);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(run.stderr.contains("a tag or a pin names a fixed commit"), "{}", run.stderr);
+    let run = online(dir.path(), "other", false, "commit", &store, &[host()]);
+    assert_eq!(online_ok(&run), format!("{target}\n"), "the head of another branch, no write");
+    unmount(started);
+    assert_eq!(target_of(&store, &main).to_hex(), target);
+}
+
 /// Research F3 (b): a change that leaves the tree as it was (the change
 /// counter moved, the tree did not) gives the old hash and no new commit
 /// object; the commit still writes one root record. A file made and removed

@@ -6,18 +6,31 @@
 //! ([`recover_pending_log`], `mount::recover_pending`), so the log is empty
 //! when the mount starts.
 //!
-//! The mount targets of plan 41-20 (a tag or a pin mounted read-only, a
-//! temporary branch made by fork) are not here yet: `mount --root` and `mount
-//! --commit --temp` refuse with a message that names that plan.
+//! The mount targets, all on engine names ([`metadata::names::RefMap`]):
+//!
+//! - a branch (`--root NAME` of a branch, `--branch NAME`, or the branch of
+//!   this host) mounts writable;
+//! - a tag or a pin (`--root`) mounts read-only through a reader that holds
+//!   its commit (`Reader::open_tag`, in [`crate::content::store_io_read_tag`]);
+//!   the renew thread keeps the hold;
+//! - `--commit HASH --temp` makes the temporary branch `tmp/<uuid>` by fork
+//!   (`Writer::open_branch_from`, through [`RefMap::fork_temp`]) from the ref
+//!   whose history has the commit, and mounts it writable. A clean unmount
+//!   deletes it ([`finish_temp`]). A crash leaves it; it has an end time
+//!   ([`TEMP_TTL_SECS`] after the start) and the expiry pass removes it then.
+//!   A live mount holds its lease, so the pass never removes a mounted branch.
 
 use std::error::Error;
 use std::path::Path;
 use std::sync::Arc;
 
+use metadata::names::{RefInfo, RefKind, RefMap};
 use metadata::store::CommitOutcome;
 use metadata::wal::WalConfig;
+use slicefs_traits::key::ObjectKey;
 
 use crate::filesystem::DirtyConfig;
+use crate::mount::{StartArgs, TempEnd};
 use crate::header::{Header, StoreLock};
 use crate::oplog::ReplayStats;
 
@@ -84,4 +97,154 @@ pub(crate) fn recover_pending_log(store: &Path, _lock: &StoreLock, opts: &Recove
     let recovered = recovered?;
     closed.map_err(|e| format!("closing the chunk store failed: {e}"))?;
     Ok(recovered)
+}
+
+/// The end time of a temporary branch, in seconds after the mount start that
+/// makes it (24 h).
+pub(crate) const TEMP_TTL_SECS: u64 = 86_400;
+
+/// What a mount opens.
+pub(crate) enum Target {
+    /// The branch of this host, or `--branch`: the caller makes it if it is
+    /// not there.
+    Host,
+    /// A branch that `--root` names (its engine name), writable.
+    Branch(String),
+    /// A tag or a pin, read-only through a held reader.
+    Held(RefInfo),
+    /// The temporary branch that this mount made, writable.
+    Temp(RefInfo),
+}
+
+impl Target {
+    /// The line that the mount prints for a ref that is not a plain branch.
+    pub(crate) fn line(&self) -> Option<String> {
+        let (info, mode) = match self {
+            Target::Held(info) => (info, "read-only"),
+            Target::Temp(info) => (info, "writable"),
+            Target::Host | Target::Branch(_) => return None,
+        };
+        Some(format!("Ref: {} ({}), {}, {mode}.", info.id, info.name().unwrap_or("-"), info.kind.name()))
+    }
+}
+
+/// The first branch, tag or pin (in the order of their IDs) whose history has
+/// the commit `target`. Each history is walked from its head, one commit at a
+/// time, until the commit is found or the chain ends. A history that does not
+/// read is not the holder: the next one may be.
+pub(crate) fn find_holder(refs: &RefMap, target: &ObjectKey) -> Result<Option<RefInfo>, Box<dyn Error>> {
+    for info in refs.list(&[RefKind::Branch, RefKind::Tag, RefKind::Pin])? {
+        let mut found = false;
+        let walked = refs.log(&info, &mut |item| {
+            if let metadata::names::LogItem::Commit(key, _) = &item
+                && key == target
+            {
+                found = true;
+            }
+            Ok(!found)
+        });
+        if walked.is_ok() && found {
+            return Ok(Some(info));
+        }
+    }
+    Ok(None)
+}
+
+/// What the mount opens, from `--root` and `--commit --temp`. It writes
+/// nothing, except the temporary branch of `--commit --temp`: a hold of the
+/// ref that has the commit keeps its packs while the new name is made. The
+/// caller holds the store lock.
+pub(crate) fn resolve(store: &Path, args: &StartArgs, commit: Option<ObjectKey>) -> Result<Target, Box<dyn Error>> {
+    if let Some(commit) = commit {
+        let refs = crate::content::ref_map_for_write(store)?;
+        let from = find_holder(&refs, &commit)?.ok_or_else(|| {
+            format!("cannot mount the commit {}: no branch, tag or pin has it in its history (a commit hash is a commit, not a tree or a file)", commit.to_hex())
+        })?;
+        let now = crate::roots::Now::read();
+        let temp = refs
+            .fork_temp(commit, &from, Some(now.secs + TEMP_TTL_SECS), now.fresh()?)
+            .map_err(|e| format!("cannot mount the commit {}: {e}", commit.to_hex()))?;
+        return Ok(Target::Temp(temp));
+    }
+    let Some(sel) = args.root.as_deref() else {
+        return Ok(Target::Host);
+    };
+    let refs = crate::content::ref_map(store)?;
+    let info = refs.resolve(sel, |_| true).map_err(|e| format!("cannot mount {}: {e}", crate::roots::printable(sel)))?;
+    if let Some(why) = &info.damaged {
+        return Err(format!("cannot mount {}: its note does not read ({why})", crate::roots::printable(&info.engine_name)).into());
+    }
+    match info.kind {
+        RefKind::Branch => match args.branch.as_deref() {
+            Some(b) if b != info.engine_name => {
+                Err(format!("--root names the branch {} and --branch names {}; give one of them", crate::roots::printable(&info.engine_name), crate::roots::printable(b)).into())
+            }
+            _ => Ok(Target::Branch(info.engine_name)),
+        },
+        RefKind::Tag | RefKind::Pin => Ok(Target::Held(info)),
+        RefKind::Temp => Err(format!(
+            "ref {} is a temporary branch and is not mounted with --root; keep it as a branch first: slicefs root keep {} {} --name NAME",
+            info.id,
+            store.display(),
+            info.id
+        )
+        .into()),
+    }
+}
+
+/// Remove a temporary branch that no mount holds (the open of its branch
+/// failed). Best effort: the expiry pass removes it later if this fails.
+pub(crate) fn drop_temp(store: &Path, temp: &RefInfo) {
+    if let Ok(refs) = crate::content::ref_map_for_write(store) {
+        let _ = refs.delete(temp);
+    }
+}
+
+/// The note on stderr when a stop keeps the temporary branch of a temp mount:
+/// the branch, the cause `why`, its end time and the command that keeps it.
+pub(crate) fn kept_note(store: &Path, temp: &RefInfo, why: &str) -> String {
+    let ends = temp.expires_at().map_or_else(|| "has no end time".to_owned(), |t| format!("ends {}", crate::roots::utc(t)));
+    format!(
+        "note: temporary branch {} was kept: {why}; the next mount of the commit starts a new one; this one {ends}; keep it with: slicefs root keep {} {} --name NAME",
+        temp.id,
+        store.display(),
+        temp.id
+    )
+}
+
+/// End the temporary branch `temp` of a temp mount at its stop (TMP-01).
+/// After a clean unmount (the shutdown ran and its final commit worked) the
+/// branch is deleted and [`TempEnd::Removed`] has its final commit. Else it
+/// stays ([`TempEnd::Kept`], with the note of [`kept_note`] on stderr): the
+/// write log of a crash is replayed by the next mount of the branch, and the
+/// expiry pass removes the branch when it ends. It never panics: the stop must
+/// release the locks.
+///
+/// The writer must have given the lease back (the file system was dropped), or
+/// the engine refuses the delete.
+pub(crate) fn finish_temp(store: &Path, temp: &RefInfo, shut_down: bool, committed: bool, final_commit: Option<ObjectKey>) -> TempEnd {
+    match remove_temp(store, temp, shut_down, committed, final_commit) {
+        Ok(end) => end,
+        Err(why) => {
+            eprintln!("{}", kept_note(store, temp, &why));
+            TempEnd::Kept { id: temp.id }
+        }
+    }
+}
+
+fn remove_temp(store: &Path, temp: &RefInfo, shut_down: bool, committed: bool, final_commit: Option<ObjectKey>) -> Result<TempEnd, String> {
+    if !shut_down {
+        return Err("the mount did not end cleanly".to_owned());
+    }
+    if !committed {
+        return Err("the final commit failed".to_owned());
+    }
+    let commit = final_commit.ok_or("the branch has no commit")?;
+    let refs = crate::content::ref_map_for_write(store).map_err(|e| format!("the store cannot be opened: {e}"))?;
+    let now = refs.resolve(&temp.id.to_string(), |k| k == RefKind::Temp).map_err(|e| format!("the branch cannot be read: {e}"))?;
+    if now.commit_key() != commit {
+        return Err("the head is not the last commit of the temporary branch".to_owned());
+    }
+    refs.delete(&now).map_err(|e| format!("the delete failed: {e}"))?;
+    Ok(TempEnd::Removed { id: temp.id, commit })
 }

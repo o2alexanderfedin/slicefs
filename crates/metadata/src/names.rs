@@ -911,13 +911,27 @@ impl RefMap {
         self.get(RefKind::Branch, &engine_name)
     }
 
-    /// Makes a temporary branch `tmp/<uuid>` with an empty root directory. Plan
-    /// 41-20 makes the temporary branch of a mount by fork; this one is for
-    /// a store that needs a temporary branch with no commit to start from.
+    /// Makes a temporary branch `tmp/<uuid>` with an empty root directory, for a
+    /// store that needs a temporary branch with no commit to start from. A mount
+    /// of a commit uses [`RefMap::fork_temp`].
     pub fn create_temp(&self, expires: Option<u64>, fresh: Fresh) -> Result<RefInfo, RefError> {
         let props = self.new_props(RefKind::Temp, None, BTreeMap::new(), expires, None, fresh)?;
         let engine_name = format!("tmp/{}", props.id);
         self.make_branch(&engine_name, &props)?;
+        self.get(RefKind::Temp, &engine_name)
+    }
+
+    /// Makes a temporary branch `tmp/<uuid>` whose first commit is `commit`, a
+    /// commit of the history of `from` (`Writer::open_branch_from`, so no object
+    /// is copied). A hold of `from` keeps the packs of the commit until the new
+    /// name has them, and a commit that is not the head of `from` is checked
+    /// whole first. `from` is the parent of the new ref; `expires` is its end
+    /// time in Unix seconds (the expiry pass removes it then, unless a mount
+    /// holds it).
+    pub fn fork_temp(&self, commit: ObjectKey, from: &RefInfo, expires: Option<u64>, fresh: Fresh) -> Result<RefInfo, RefError> {
+        let props = self.new_props(RefKind::Temp, None, BTreeMap::new(), expires, Some(from.id), fresh)?;
+        let engine_name = format!("tmp/{}", props.id);
+        self.adopt_commit(from, commit, true, &engine_name, &props)?;
         self.get(RefKind::Temp, &engine_name)
     }
 

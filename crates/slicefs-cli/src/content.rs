@@ -578,6 +578,30 @@ pub fn store_io_read_branch(
     }
 }
 
+/// The node store of the tag `tag` (a tag or a pin) for reading only: a reader
+/// of its commit (`Reader::open_tag`), and that commit. With `hold` the
+/// collector keeps the commit while the front lives, also when the tag is
+/// deleted; the caller renews the hold ([`crate::lease::RenewThread::start_hold`])
+/// and closes the front. A store that this release can only read takes no hold:
+/// it writes no lease record. The header check comes first (`Want::Read`).
+pub fn store_io_read_tag(
+    store: &Path,
+    tag: &str,
+    hold: bool,
+    lease: &crate::lease::LeaseSetup,
+) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
+    let opened = header::check(store, Want::Read)?;
+    let salt = opened.header.as_ref().and_then(Header::boundary_salt);
+    let hasher = hasher_of(store, opened.header.as_ref())?;
+    let opts = front_options(hasher, opened.header.as_ref(), true);
+    let mut es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    lease.apply(&mut es.t);
+    let reader = storage_engine::Reader::open_tag(&es, tag, hold).map_err(|e| branch_error(tag, e))?;
+    let commit = reader.commit().clone();
+    let cs = ChunkStore::on_reader(es, reader, opts).map_err(std::io::Error::other)?;
+    Ok((metadata::store_io::StoreIo::new(store, Arc::new(cs)).with_tree_salt(salt), commit))
+}
+
 /// [`store_io`] for `seed`: the flags of the header are not decided, so a store
 /// that `seed` made with a hidden `--format-line` flag is written to the end.
 pub fn store_io_unchecked(store: &Path) -> std::io::Result<metadata::store_io::StoreIo> {

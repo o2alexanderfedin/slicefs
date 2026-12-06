@@ -296,6 +296,26 @@ fn run_clone(store: &Path, source: &str, name: Option<&str>, kind: CloneKind, js
     print_created(&Created { id: info.id.to_string(), target: info.commit_key().to_hex() }, json)
 }
 
+// ── root keep ─────────────────────────────────────────────────────────────────
+
+/// Keep a temporary branch: make a branch at its last commit (a fork of the
+/// held commit, no object is copied), then delete the temporary branch. A
+/// temporary branch that a writer holds is refused before anything is made.
+fn run_keep(store: &Path, sel: &str, name: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
+    if let Some(n) = name {
+        check_name(n)?;
+    }
+    let now = Now::read();
+    let refs = changing(store, now)?;
+    let temp = refs.resolve(sel, |k| k == RefKind::Temp)?;
+    if refs.is_leased(&temp) {
+        return Err(format!("{} is held by a writer (a mount): unmount it first", printable(&temp.engine_name)).into());
+    }
+    let info = refs.clone_ref(&temp, RefKind::Branch, name, now.fresh()?)?;
+    refs.delete(&temp).map_err(|e| format!("the branch {} was made, but the temporary branch {} was not deleted: {e}", info.id, temp.id))?;
+    print_created(&Created { id: info.id.to_string(), target: info.commit_key().to_hex() }, json)
+}
+
 // ── root delete ───────────────────────────────────────────────────────────────
 
 /// The JSON of `root delete`.
@@ -572,6 +592,7 @@ pub fn run_root(cmd: RootCmd, json: bool) -> Result<(), Box<dyn Error>> {
         RootCmd::Create { store, name } => run_create(&store, name, json),
         RootCmd::Set { .. } | RootCmd::Unset { .. } => run_set_refused(),
         RootCmd::Clone { store, source, name, kind } => run_clone(&store, &source, name.as_deref(), kind, json),
+        RootCmd::Keep { store, target, name } => run_keep(&store, &target, name.as_deref(), json),
         RootCmd::Delete { store, target, force } => run_delete(&store, &target, force, json),
         RootCmd::Log { store, target } => run_log(&store, &target, json),
         RootCmd::Commit { store, target, message, snapshot, name } => run_commit(&store, target.as_deref(), message.as_deref(), snapshot, name.as_deref(), json),

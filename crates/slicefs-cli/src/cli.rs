@@ -173,8 +173,10 @@ pub enum Cmd {
         #[arg(long, value_name = "N", value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         workers: Option<usize>,
         /// The ref to mount: a branch mounts writable, a tag or a pin
-        /// read-only. Not available in this build yet (plan 41-20 makes the
-        /// mounts of refs on the engine names): mount a branch with --branch.
+        /// read-only (a write gives "Read-only file system"). A tag mount
+        /// holds its commit, so the collector keeps it while the mount runs,
+        /// also when the tag is deleted. A temporary branch is not mounted
+        /// this way: keep it first with `slicefs root keep`.
         #[arg(long, value_name = "REF")]
         root: Option<String>,
         /// Mount the commit HASH (66 hex digits) through a new temporary
@@ -381,8 +383,8 @@ pub enum RootCmd {
         /// digits.
         #[arg(value_name = "REF", allow_hyphen_values = true)]
         target: String,
-        /// The property: `name`, `default`, `kind` (only `kind branch`, to keep
-        /// a temporary branch), or a free key (at most 64 bytes).
+        /// The property: `name`, `default`, `kind`, or a free key (at most
+        /// 64 bytes).
         key: String,
         /// The value (none for `default`; `branch` for `kind`; at most 1024
         /// bytes).
@@ -425,6 +427,26 @@ pub enum RootCmd {
         /// The kind of the clone.
         #[arg(long, value_enum, default_value_t = CloneKind::Branch)]
         kind: CloneKind,
+    },
+
+    /// Keep a temporary branch as a branch.
+    ///
+    /// Makes the branch NAME (or a branch with the ID of the temporary
+    /// branch) at the last commit of the temporary branch, with no end time,
+    /// then deletes the temporary branch. Prints the ID of the new branch. A
+    /// temporary branch that a mount holds is refused: unmount it first. A
+    /// crashed mount leaves its temporary branch until the expiry pass
+    /// removes it; keep it before that.
+    Keep {
+        /// Path to the SliceFS block store directory.
+        store: PathBuf,
+        /// The temporary branch: a full ID, or an ID prefix of at least 6 hex
+        /// digits.
+        #[arg(value_name = "REF", allow_hyphen_values = true)]
+        target: String,
+        /// A name for the new branch (the name rules of root create).
+        #[arg(long, allow_hyphen_values = true)]
+        name: Option<String>,
     },
 
     /// Delete a ref and print its last commit.

@@ -34,26 +34,11 @@ pub(crate) struct Removed {
     commit: String,
 }
 
-/// The ref whose history has the commit `target`: the first branch, tag or pin
-/// (in the order of their IDs) that holds it. Each history is walked from its
-/// head, one commit at a time, until the commit is found or the chain ends.
+/// The ref whose history has the commit `target` (see
+/// [`crate::mount_target::find_holder`]), or the error that tells to use `--ref`.
 fn holder_of(refs: &RefMap, target: &ObjectKey) -> Result<RefInfo, Box<dyn Error>> {
-    for info in refs.list(&[RefKind::Branch, RefKind::Tag, RefKind::Pin])? {
-        let mut found = false;
-        let walked = refs.log(&info, &mut |item| {
-            if let metadata::names::LogItem::Commit(key, _) = &item
-                && key == target
-            {
-                found = true;
-            }
-            Ok(!found)
-        });
-        // A history that does not read is not the holder: the next one may be.
-        if walked.is_ok() && found {
-            return Ok(info);
-        }
-    }
-    Err(format!("no branch, tag or pin has the commit {} in its history; give the ref with --ref", target.to_hex()).into())
+    crate::mount_target::find_holder(refs, target)?
+        .ok_or_else(|| format!("no branch, tag or pin has the commit {} in its history; give the ref with --ref", target.to_hex()).into())
 }
 
 /// PIN-01: make a pin at a commit and print its ID. The commit is a full hash

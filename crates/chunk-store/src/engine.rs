@@ -559,10 +559,14 @@ impl ChunkStore {
         done
     }
 
-    /// Renews the lease of the writer. Call it at a fixed time. A lost lease
-    /// is an error, and stops all later writes.
+    /// Renews the lease of the writer, or the hold of a reader. Call it at a
+    /// fixed time. A lost lease is an error, and stops all later writes.
     pub fn renew(&self) -> Result<()> {
         assert_none_at_least(Rank::Store);
+        // A front over a reader renews the hold of its commit.
+        if let Engine::Read(r) = &self.engine {
+            return r.renew().map_err(|e| self.fail(e));
+        }
         self.check_write()?;
         self.with_writer(|w| w.renew())
     }
@@ -572,8 +576,10 @@ impl ChunkStore {
     /// writer.
     pub fn close(&self) -> Result<()> {
         assert_none_at_least(Rank::Store);
-        let Engine::Write(slot) = &self.engine else {
-            return Ok(());
+        let slot = match &self.engine {
+            Engine::Write(slot) => slot,
+            // A front over a reader gives its hold back; reads go on.
+            Engine::Read(r) => return r.release().map_err(map_err),
         };
         // The flush runs with the writer still in its slot: when it fails, the
         // buffered objects stay, and a later call can make them durable.
@@ -674,11 +680,16 @@ impl ChunkStore {
 impl Drop for ChunkStore {
     fn drop(&mut self) {
         // The lease must not stay until it expires.
-        if let Engine::Write(slot) = &self.engine {
-            if let Some(w) = unlock(slot.write()).take() {
-                if !self.is_failed() {
-                    let _ = w.close();
+        match &self.engine {
+            Engine::Write(slot) => {
+                if let Some(w) = unlock(slot.write()).take() {
+                    if !self.is_failed() {
+                        let _ = w.close();
+                    }
                 }
+            }
+            Engine::Read(r) => {
+                let _ = r.release();
             }
         }
         if let Some(dir) = &self.owned_scratch {
