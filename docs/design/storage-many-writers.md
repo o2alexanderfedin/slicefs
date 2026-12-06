@@ -413,7 +413,12 @@ this the collector defends itself against a list that leaves a key out:
 
 - **Leases.** For each writer of a listed pack it reads `lease/<writer>`
   directly. A writer of a branch has a marker there that names its branch. So a
-  lease that no list shows still counts.
+  lease that no list shows still counts. A marker that its branch does not
+  name any more is of a dead writer, and the collector waits for `expire` before
+  it ends the marker. A writer that takes a branch from a dead writer removes
+  the marker of that writer, and so does a command that ends the lease of a dead
+  writer by its proof (`end_dead`). The collector then does not wait. A
+  takeover by force leaves the marker, because that writer can be alive.
 - **Tags and branches.** A round lists them two times (steps 4 and 8). A name that
   one of the two lists shows stays alive.
 

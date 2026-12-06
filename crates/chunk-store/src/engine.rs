@@ -152,7 +152,7 @@ pub struct PutCounts {
 ///
 /// | Engine | Front |
 /// |---|---|
-/// | `Store` of any kind but `NoSpace` and `Corrupt`, `Unfinished`, `Io`, `LeaseLost`, `BranchBusy`, `NameTaken`, `CollectorBusy`, `NotFound`, `BadInput` | `Io` |
+/// | `Store` of any kind but `NoSpace` and `Corrupt`, `Unfinished`, `Io`, `LeaseLost`, `BranchBusy`, `NameTaken`, `CollectorBusy`, `Stopped`, `NotFound`, `BadInput` | `Io` |
 /// | `Store` of kind `NoSpace` | `Io` of kind `StorageFull` |
 /// | `Store` of kind `Corrupt`, `Corrupt` | `Corrupt` |
 /// | `Busy` | `Io` of kind `TimedOut` (`is_store_busy` is true) |
@@ -171,6 +171,7 @@ pub fn map_err(e: storage_engine::Error) -> Error {
         E::BranchBusy => Error::Io(io::Error::other("another live writer has this branch")),
         E::NameTaken => Error::Io(io::Error::other("the name is taken, or was used before")),
         E::CollectorBusy => Error::Io(io::Error::other("another collector runs")),
+        E::Stopped => Error::Io(io::Error::other("the call was stopped")),
         E::NotFound => Error::Io(io::Error::new(io::ErrorKind::NotFound, "it does not exist")),
         E::BadInput(why) => Error::Io(io::Error::new(io::ErrorKind::InvalidInput, why)),
     }
@@ -487,9 +488,10 @@ impl ChunkStore {
         PutCounts { puts: self.puts.load(Ordering::Relaxed), bytes: self.put_bytes.load(Ordering::Relaxed) }
     }
 
-    /// Whether a collector runs. None runs in this phase (the engine collector
-    /// is off until plan 41-21), so a GC never runs and never begins: the
-    /// state is always the same. The ref protocol of `metadata` reads it.
+    /// Whether a GC runs on this front. The front has none: the collector of
+    /// the engine (`storage_engine::collect`, run by `slicefs gc` and by the
+    /// mount thread) is safe beside the front by the leases and the holds of the
+    /// engine, so it needs no state here. The state is always the same.
     pub fn gc_state(&self) -> GcState {
         GcState { active: false, begun: 0 }
     }

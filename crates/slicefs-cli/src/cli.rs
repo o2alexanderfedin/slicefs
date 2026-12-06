@@ -4,7 +4,7 @@
 //! - `mount`    — mount a SliceFS volume at a mountpoint
 //! - `unmount`  — unmount a SliceFS volume
 //! - `seed`     — ingest files from a source directory into a store
-//! - `gc`       — run the ref expiry pass (object collection is off)
+//! - `gc`       — run the ref expiry pass and the engine collector
 //! - `rehash`   — write a copy of a store with another hash or chunk profile
 //! - `stats`    — show store statistics (dedup ratio, block counts, etc.)
 //! - `scrub`    — check every stored object and list the files that a bad
@@ -121,9 +121,10 @@ pub enum Cmd {
         /// the daemon can also lose that much.
         #[arg(long, value_name = "SECS", default_value_t = crate::commit_timer::DEFAULT_COMMIT_INTERVAL_SECS)]
         commit_interval: u64,
-        /// Accepted, with no effect: object collection is off in this build
-        /// (a value other than 0 prints a note). It gets its meaning back
-        /// with the store engine collector.
+        /// Run the engine collector in a thread of the mount every SECS
+        /// seconds (0: off). A round does what `slicefs gc` does, and it is
+        /// skipped with a note when another collector runs. Only a mount that
+        /// writes runs it.
         #[arg(long, value_name = "SECS", default_value_t = 0)]
         gc_interval: u64,
         /// Compression of new file data in this mount: `zstd`, `zstd:LEVEL`
@@ -254,14 +255,34 @@ pub enum Cmd {
 
     /// Run the ref expiry pass on a SliceFS block store.
     ///
-    /// Object collection is off until the store engine collector is on: the
-    /// command deletes no object and says so. It removes each ref whose
-    /// `expires` time has passed. A store that a mount holds is refused.
+    /// Free the space of deleted data with the engine collector.
+    ///
+    /// First the expiry pass: each pin and each temporary branch whose end
+    /// time has passed is deleted by name. Then collector rounds: the packs
+    /// that no ref and no lease reaches are deleted, the live part of a pack
+    /// that is one fifth dead is copied, and small packs are put together. The
+    /// command takes no lock: it is safe beside mounts of this and of other
+    /// machines, and a mount of a store that this release can only read is the
+    /// one case that stops it. Another collector that runs makes a round
+    /// skipped, with a note; that is no error. Exit status 1 when a pack does
+    /// not read or a live object has no pack.
     Gc {
         /// Path to the SliceFS block store directory.
         store: PathBuf,
-        /// Accepted, with no effect while object collection is off.
-        #[arg(long)]
+        /// Seconds between the choice of a pack and its delete. A reader with
+        /// no hold can go on that long after its ref was deleted.
+        #[arg(long, value_name = "SECS", default_value_t = 0)]
+        grace: u64,
+        /// Seconds that the name of a deleted tag or branch stays taken, on
+        /// the clock of this process (default 24 h).
+        #[arg(long, value_name = "SECS", default_value_t = 24 * 60 * 60)]
+        name_grace: u64,
+        /// Go on with rounds for so many seconds after a round has found
+        /// nothing to do.
+        #[arg(long = "for", value_name = "SECS", default_value_t = 0)]
+        stay: u64,
+        /// Accepted, with no effect: the engine collector has one mode.
+        #[arg(long, hide = true)]
         full: bool,
     },
 

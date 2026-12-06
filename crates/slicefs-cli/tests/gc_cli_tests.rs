@@ -1,10 +1,10 @@
-//! Integration tests for the `slicefs gc` command (object collection is off).
+//! Integration tests for the `slicefs gc` command (the engine collector).
 //!
 //! Covers:
-//! - `slicefs gc` deletes no object and says so (T-41-10)
+//! - `slicefs gc` frees the space of deleted files and keeps every ref (T-41-38)
 //! - `run_gc` on a clean store and on a store with dead entries succeeds
-//! - `run_gc` on a store that a mount holds fails
-//! - CLI parses `gc` subcommand with store path argument
+//! - `slicefs gc` runs beside a mount that holds the store
+//! - CLI parses `gc` subcommand with its options
 
 mod common;
 
@@ -16,7 +16,7 @@ use metadata::store::DictMetadataStore;
 use metadata::store_io::StoreIo;
 use metadata::wal::{WalConfig, create_wal};
 use slicefs_cli::cli::{Cli, Cmd};
-use slicefs_cli::gc::run_gc;
+use slicefs_cli::gc::{run_gc, GcOptions};
 use slicefs_traits::metadata::{InodeMeta, MetadataStore};
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
@@ -77,25 +77,8 @@ fn test_run_gc_clean_store_reports_zero_removed() {
     let store_dir = TempDir::new().unwrap();
     make_seeded_store(&store_dir);
 
-    let result = run_gc(store_dir.path());
+    let result = run_gc(store_dir.path(), &GcOptions::default());
     assert!(result.is_ok(), "run_gc should succeed on clean store: {:?}", result.err());
-}
-
-// ── Test 2: run_gc on a store that a mount holds fails ───────────────────────
-
-/// A mount holds the store lock. `run_gc` is refused and names the cause.
-#[test]
-fn test_run_gc_locked_store_refuses() {
-    let store_dir = TempDir::new().unwrap();
-    make_seeded_store(&store_dir);
-
-    // Simulate a mount: the store lock is held.
-    let _held = slicefs_cli::header::lock_offline(store_dir.path()).unwrap();
-
-    let result = run_gc(store_dir.path());
-    assert!(result.is_err(), "run_gc should fail on a locked store");
-    let msg = result.unwrap_err().to_string();
-    assert!(msg.contains("is in use") && msg.contains("Unmount"), "error message should mention the mount, got: {msg}");
 }
 
 // ── Test 3: run_gc on store with dead entries compacts segments ──────────────
@@ -107,7 +90,7 @@ fn test_run_gc_with_dead_entries_compacts() {
     let store_dir = TempDir::new().unwrap();
     make_store_with_dead_entries(&store_dir);
 
-    let result = run_gc(store_dir.path());
+    let result = run_gc(store_dir.path(), &GcOptions::default());
     assert!(result.is_ok(), "run_gc should succeed on store with dead entries: {:?}", result.err());
 
     // After GC, store should still be loadable and the live file still reachable
@@ -124,98 +107,253 @@ fn test_run_gc_with_dead_entries_compacts() {
     assert!(ino > 1, "live.txt inode should be valid");
 }
 
+
 // ── Test 4: CLI parses gc subcommand ────────────────────────────────────────
 
-/// `slicefs gc /path/to/store` should parse correctly.
+/// `slicefs gc /path/to/store` and its options parse.
 #[test]
 fn test_cli_parses_gc_subcommand() {
-    let cli = Cli::try_parse_from(["slicefs", "gc", "/data/store"])
-        .expect("gc subcommand should parse");
-
+    let cli = Cli::try_parse_from(["slicefs", "gc", "/data/store"]).expect("gc subcommand should parse");
     match cli.command {
-        Cmd::Gc { store, full } => {
+        Cmd::Gc { store, grace, name_grace, stay, full } => {
             assert_eq!(store, PathBuf::from("/data/store"));
-            assert!(!full);
+            assert_eq!((grace, name_grace, stay, full), (0, 24 * 60 * 60, 0, false));
         }
         _ => panic!("expected Gc subcommand"),
     }
+    let cli = Cli::try_parse_from(["slicefs", "gc", "--grace", "5", "--name-grace", "6", "--for", "7", "/data/store"]).expect("the options parse");
+    assert!(matches!(cli.command, Cmd::Gc { grace: 5, name_grace: 6, stay: 7, .. }));
+    // The old flag is still accepted.
     let cli = Cli::try_parse_from(["slicefs", "gc", "--full", "/data/store"]).expect("gc --full should parse");
     assert!(matches!(cli.command, Cmd::Gc { full: true, .. }));
 }
 
-// ── Test 5: the report says that no object was deleted ─────────────────────
+// ── Test 5: the report ──────────────────────────────────────────────────────
 
-/// The report has the expiry line, the off line and the store size before
-/// and after.
+/// The report has the expiry line, a line for each round, and the store size
+/// before and after. The last round did nothing: that is why the command stops.
 #[test]
-fn test_gc_report_has_the_off_line_and_the_store_size_before_and_after() {
+fn test_gc_report_has_the_expiry_line_the_round_lines_and_the_store_size() {
     let store_dir = TempDir::new().unwrap();
     make_store_with_dead_entries(&store_dir);
-    let report = slicefs_cli::gc::gc_report(store_dir.path()).unwrap();
+    let report = slicefs_cli::gc::gc_report(store_dir.path(), &GcOptions::default()).unwrap();
     println!("{report}");
     assert!(report.starts_with("expiry: no ended ref\n"), "{report}");
-    assert!(report.contains(slicefs_cli::gc::OFF_LINE), "{report}");
+    let rounds: Vec<&str> = report.lines().filter(|l| l.starts_with("gc: ")).collect();
+    assert!(rounds.len() >= 2 && rounds[0].starts_with("gc: freed 1 packs, "), "the first round frees the pack of the dead entry: {report}");
+    assert_eq!(rounds.last(), Some(&"gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0"), "{report}");
     let line = report.lines().find(|l| l.starts_with("store disk usage: before ")).unwrap_or_else(|| panic!("{report}"));
     assert!(line.contains(" allocated), after ") && line.ends_with(" allocated)"), "{line}");
-    assert!(!store_dir.path().join("gc-tmp").exists() || std::fs::read_dir(store_dir.path().join("gc-tmp")).unwrap().count() == 0);
+    assert!(!report.contains("collection is off"), "{report}");
 }
 
-// ── Test 6: T-41-10, no object is deleted and the command says so ──────────
+// ── Test 6: gc frees the space of deleted files and keeps every ref ─────────
 
-/// Path and size of every file under `<store>/pack`, sorted.
-fn pack_files(store: &Path) -> Vec<(String, u64)> {
-    common::pack_state(store)
-}
-
-/// A store with a 300 KiB file that was written and then deleted: its
-/// objects are garbage that the old GC freed.
-fn store_with_garbage() -> TempDir {
-    let dir = TempDir::new().unwrap();
-    let src = dir.path().join("src");
-    std::fs::create_dir_all(&src).unwrap();
-    std::fs::write(src.join("keep.txt"), b"keep this").unwrap();
-    // Bytes that do not repeat, so they neither compress nor dedup.
-    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
-    let bytes: Vec<u8> = (0..300 << 10)
+/// Bytes that do not repeat, so they neither compress nor dedup.
+fn data(seed: u64, n: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
         .map(|_| {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
             x as u8
         })
-        .collect();
-    std::fs::write(src.join("gone.bin"), bytes).unwrap();
-    let store = dir.path().join("store");
-    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
-    let (io, log) = common::branch_io(&store);
-    let io = Arc::new(Mutex::new(io));
-    let mut meta = common::load_attached_with(&store, io.clone(), &log);
-    meta.set_wal(create_wal(WalConfig::PerOp, log).unwrap());
-    let fs = slicefs_cli::filesystem::SliceFsFilesystem::new(meta, io, Some(store.clone()));
-    fs.simulate_unlink(1, "gone.bin").unwrap();
-    fs.meta().commit().unwrap();
-    fs.meta().shutdown_wal().unwrap();
-    fs.content().close().unwrap();
-    dir
+        .collect()
 }
 
-/// `slicefs gc` after files were deleted: exit 0, the line of the off
-/// message, and every pack file is as it was (no object, no byte freed).
-#[test]
-fn gc_deletes_no_object_and_says_so() {
-    let dir = store_with_garbage();
-    let store = dir.path().join("store");
-    let before = pack_files(&store);
-    assert!(before.iter().map(|(_, n)| n).sum::<u64>() > 300 << 10, "the garbage is in the packs: {before:?}");
+const MIB: usize = 1 << 20;
+/// The files of a batch: 10 files of 5 MiB. `first` is the seed of the first.
+const FILES: usize = 10;
+const FILE_LEN: usize = 5 * MIB;
 
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).args(["gc"]).arg(&store).output().unwrap();
+fn name_of(seed: u64) -> String {
+    format!("f{seed:02}.bin")
+}
+
+fn write_big(fs: &slicefs_cli::filesystem::SliceFsFilesystem, name: &str, bytes: &[u8]) {
+    use slicefs_cli::handlers as h;
+    let (ino, fh) = match h::handle_create(fs, 1, name, 0o100_644, 0o022, 501, 20, libc::O_RDWR) {
+        h::CreateResult::Ok(ino, fh, _) => (ino, fh),
+        _ => panic!("create {name}"),
+    };
+    for (n, piece) in bytes.chunks(MIB).enumerate() {
+        assert!(matches!(h::handle_write(fs, fh, (n * MIB) as u64, piece), h::WriteResult::Ok(_)), "write {name}");
+    }
+    assert!(matches!(h::handle_release(fs, ino, fh), h::EmptyResult::Ok), "release {name}");
+}
+
+/// The bytes of the file `name` of the root directory (`None`: no such file).
+fn read_big(fs: &slicefs_cli::filesystem::SliceFsFilesystem, name: &str) -> Option<Vec<u8>> {
+    use slicefs_cli::handlers as h;
+    let ino = match h::handle_lookup(fs, 1, name) {
+        h::EntryResult::Ok(ino, _) => ino,
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    loop {
+        match h::handle_read(fs, ino, out.len() as u64, MIB as u32) {
+            h::DataResult::Ok(block) if block.is_empty() => return Some(out),
+            h::DataResult::Ok(block) => out.extend_from_slice(&block),
+            h::DataResult::Error(e) => panic!("read {name}: errno {e}"),
+        }
+    }
+}
+
+/// Mounts `args`, runs `f`, and unmounts clean (the final commit).
+fn mounted<T>(store: &Path, args: slicefs_cli::mount::StartArgs, f: impl FnOnce(&slicefs_cli::mount::Started) -> T) -> T {
+    let started = slicefs_cli::mount::start(store, &args, None).unwrap_or_else(|e| panic!("start: {e}"));
+    let out = f(&started);
+    assert!(started.fs.shutdown(), "the final commit must work");
+    started.stop();
+    out
+}
+
+fn branch_a() -> slicefs_cli::mount::StartArgs {
+    slicefs_cli::mount::StartArgs { branch: Some("a".into()), ..Default::default() }
+}
+
+fn on_ref(name: &str) -> slicefs_cli::mount::StartArgs {
+    slicefs_cli::mount::StartArgs { root: Some(name.into()), ..Default::default() }
+}
+
+fn slicefs(args: &[&std::ffi::OsStr]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).args(args).output().unwrap()
+}
+
+fn pack_bytes(store: &Path) -> u64 {
+    common::pack_state(store).iter().map(|(_, n)| n).sum()
+}
+
+/// Every file `seeds` of the mount reads back whole; no file of `absent` is there.
+fn check_files(started: &slicefs_cli::mount::Started, seeds: std::ops::Range<u64>, absent: std::ops::Range<u64>) {
+    for seed in seeds {
+        assert!(read_big(&started.fs, &name_of(seed)).as_deref() == Some(&data(seed, FILE_LEN)[..]), "{} reads back whole", name_of(seed));
+    }
+    for seed in absent {
+        assert!(read_big(&started.fs, &name_of(seed)).is_none(), "{} is not there", name_of(seed));
+    }
+}
+
+/// The plan test. 50 MiB on branch `a`, a commit, a tag and a pin at that
+/// commit; 50 MiB more, a commit; the second 50 MiB deleted and one file of the
+/// first 50 MiB too (so only the tag and the pin have it), a commit. `slicefs
+/// gc`: the packs of the store are smaller by at least 40 MiB, and the head
+/// of `a`, the tag and the pin read back whole.
+#[test]
+fn gc_frees_deleted_files_and_keeps_every_ref() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+    let store = dir.path().join("store");
+    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+
+    // Batch 1: the files 1 to 10.
+    mounted(&store, branch_a(), |s| {
+        for seed in 1..=FILES as u64 {
+            write_big(&s.fs, &name_of(seed), &data(seed, FILE_LEN));
+        }
+        s.fs.meta().commit().unwrap();
+    });
+    let made = slicefs(&["root".as_ref(), "clone".as_ref(), store.as_os_str(), "a".as_ref(), "--kind".as_ref(), "tag".as_ref(), "--name".as_ref(), "t".as_ref()]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let made = slicefs(&["pin".as_ref(), "add".as_ref(), store.as_os_str(), "--ref".as_ref(), "a".as_ref(), "--name".as_ref(), "p".as_ref()]);
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+
+    // Batch 2: the files 11 to 20, and then they go, with file 1.
+    mounted(&store, branch_a(), |s| {
+        for seed in FILES as u64 + 1..=2 * FILES as u64 {
+            write_big(&s.fs, &name_of(seed), &data(seed, FILE_LEN));
+        }
+        s.fs.meta().commit().unwrap();
+    });
+    mounted(&store, branch_a(), |s| {
+        for seed in FILES as u64 + 1..=2 * FILES as u64 {
+            assert!(matches!(slicefs_cli::handlers::handle_unlink(&s.fs, 1, &name_of(seed)), slicefs_cli::handlers::EmptyResult::Ok));
+        }
+        assert!(matches!(slicefs_cli::handlers::handle_unlink(&s.fs, 1, &name_of(1)), slicefs_cli::handlers::EmptyResult::Ok));
+        s.fs.meta().commit().unwrap();
+    });
+    let before = pack_bytes(&store);
+    assert!(before > 100 * MIB as u64, "both batches are in the packs: {before}");
+
+    let out = slicefs(&["gc".as_ref(), "--grace".as_ref(), "0".as_ref(), store.as_os_str()]);
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     assert_eq!(out.status.code(), Some(0), "{text}{}", String::from_utf8_lossy(&out.stderr));
-    assert!(text.contains(slicefs_cli::gc::OFF_LINE), "{text}");
-    assert!(text.contains("object collection is off"), "{text}");
-    assert_eq!(pack_files(&store), before, "the pack files changed");
-    // `--full` is accepted and does the same.
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_slicefs")).args(["gc", "--full"]).arg(&store).output().unwrap();
-    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(pack_files(&store), before, "the pack files changed after gc --full");
+    let freed: u64 = text.lines().filter_map(|l| l.strip_prefix("gc: freed ")).filter_map(|l| l.split(' ').nth(2)?.parse::<u64>().ok()).sum();
+    let after = pack_bytes(&store);
+    assert!(before - after >= 40 * MIB as u64, "the packs went from {before} to {after} bytes: {text}");
+    assert!(freed >= 40 * MIB as u64, "the rounds say {freed} bytes freed: {text}");
+    assert!(!text.contains("collection is off"), "{text}");
+
+    // The head of `a`: files 2 to 10; the tag and the pin: files 1 to 10.
+    mounted(&store, branch_a(), |s| {
+        check_files(s, 2..FILES as u64 + 1, 11..2 * FILES as u64 + 1);
+        assert!(read_big(&s.fs, &name_of(1)).is_none());
+    });
+    for r in ["t", "p"] {
+        let started = slicefs_cli::mount::start(&store, &on_ref(r), None).unwrap_or_else(|e| panic!("start {r}: {e}"));
+        check_files(&started, 1..FILES as u64 + 1, FILES as u64 + 1..2 * FILES as u64 + 1);
+        started.stop();
+    }
+}
+
+// ── Test 7: gc takes no store lock ──────────────────────────────────────────
+
+/// Short times of the lease: a round waits for a live writer to renew.
+fn quick() -> slicefs_cli::lease::LeaseSetup {
+    let times = slicefs_cli::lease::LeaseTimes { renew: std::time::Duration::from_millis(200), poll: std::time::Duration::from_millis(50), expire: std::time::Duration::from_secs(3) };
+    slicefs_cli::lease::LeaseSetup { times: Some(times), ..Default::default() }
+}
+
+/// `slicefs gc` runs while a mount holds the store. The mount goes on, and
+/// what it wrote before and after the round reads back.
+#[test]
+fn gc_runs_beside_a_writable_mount() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+    let store = dir.path().join("store");
+    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+
+    let args = slicefs_cli::mount::StartArgs { lease: quick(), ..Default::default() };
+    mounted(&store, args, |s| {
+        write_big(&s.fs, "a.bin", &data(1, MIB));
+        write_big(&s.fs, "gone.bin", &data(2, MIB));
+        s.fs.meta().commit().unwrap();
+        assert!(matches!(slicefs_cli::handlers::handle_unlink(&s.fs, 1, "gone.bin"), slicefs_cli::handlers::EmptyResult::Ok));
+        s.fs.meta().commit().unwrap();
+        assert!(slicefs_cli::header::lock_offline(&store).is_err(), "the mount holds the store lock");
+
+        let report = slicefs_cli::gc::gc_report(&store, &GcOptions { lease: quick(), ..GcOptions::default() }).unwrap_or_else(|e| panic!("gc beside the mount: {e}"));
+        assert!(report.lines().any(|l| l.starts_with("gc: freed ")), "{report}");
+
+        write_big(&s.fs, "b.bin", &data(3, MIB));
+        s.fs.meta().commit().unwrap();
+        for (name, seed) in [("a.bin", 1), ("b.bin", 3)] {
+            assert!(read_big(&s.fs, name).as_deref() == Some(&data(seed, MIB)[..]), "{name} reads back");
+        }
+        assert!(read_big(&s.fs, "gone.bin").is_none());
+    });
+}
+
+/// A reader that holds the shared store lock (a read-only mount of a store
+/// that this release can only read, or `rehash` on its source) holds nothing
+/// that the collector respects, so gc refuses. A holder of the exclusive lock
+/// (a writable mount) does not stop it.
+#[test]
+fn gc_refuses_beside_a_shared_reader_and_not_beside_an_exclusive_holder() {
+    let store_dir = TempDir::new().unwrap();
+    make_seeded_store(&store_dir);
+    let store = store_dir.path();
+    let reader = slicefs_cli::header::lock_read_mount(store).unwrap();
+    let err = run_gc(store, &GcOptions::default()).unwrap_err().to_string();
+    assert!(err.contains("is in use") && err.contains("read-only mount or a rehash"), "{err}");
+    drop(reader);
+    let writer = slicefs_cli::header::lock_write_mount(store).unwrap();
+    run_gc(store, &GcOptions::default()).unwrap_or_else(|e| panic!("gc beside an exclusive holder: {e}"));
+    drop(writer);
+    run_gc(store, &GcOptions::default()).unwrap();
 }

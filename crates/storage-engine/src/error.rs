@@ -20,6 +20,9 @@ pub enum Error {
     BranchBusy,
     /// Another collector runs.
     CollectorBusy,
+    /// The caller asked a long call to stop (`collect_until`). The store is
+    /// whole.
+    Stopped,
     /// The tag or the branch does not exist.
     NotFound,
     /// Published data is damaged or missing.
@@ -79,6 +82,7 @@ impl fmt::Display for Error {
             Error::NameTaken => f.write_str("the name is taken, or was used before"),
             Error::BranchBusy => f.write_str("another writer has this branch"),
             Error::CollectorBusy => f.write_str("another collector runs"),
+            Error::Stopped => f.write_str("the call was stopped"),
             Error::NotFound => f.write_str("it does not exist"),
             Error::Corrupt(what) => write!(f, "damaged data: {what}"),
             Error::Missing(id) => write!(f, "object {} is not there", id.to_hex()),

@@ -1,30 +1,61 @@
-//! `gc` subcommand: the ref expiry pass of a SliceFS block store.
+//! `gc` subcommand: the ref expiry pass and the engine collector.
 //!
 //! ## Usage
 //!
 //! ```text
-//! slicefs gc [--full] <store>
+//! slicefs gc [--grace SECS] [--name-grace SECS] [--for SECS] <store>
 //! ```
 //!
-//! Object collection is off until the store engine collector is on (phase
-//! 41). The command does the one job that stays: the expiry pass (PIN-02),
-//! which deletes each pin and each temporary branch whose `expires` time has
-//! passed (by name; the engine leaves a tombstone). It deletes no object, and
-//! it says so ([`OFF_LINE`]). `--full` is accepted and has no effect.
+//! The command takes no store lock, so it runs beside live mounts of this and
+//! of other machines. Only the engine deletes objects, by its own protocol
+//! (see [`crate::collector`]). The steps:
 //!
-//! The command:
-//! 1. Checks that the store exists and that its header allows a write.
-//! 2. Takes the store lock (refused while a mount or another command that
-//!    writes holds it).
-//! 3. Runs the expiry pass.
-//! 4. Prints the result of the pass, [`OFF_LINE`] and the disk usage of the
-//!    store before and after.
+//! 1. Check that the store exists and that its header allows a write. Refuse
+//!    when a reader that holds nothing runs ([`crate::header::refuse_beside_readers`]).
+//! 2. Run the expiry pass (PIN-02): delete each pin and each temporary branch
+//!    whose `expires` time has passed (by name; the engine leaves a
+//!    tombstone). End the lease of each branch whose writer is dead on this
+//!    machine, so that a round does not wait for it.
+//! 3. Run collector rounds until one does nothing, and then for `--for`
+//!    seconds more. `--grace` is the time between condemn and doom (default
+//!    0). `--name-grace` is the time that a deleted name stays taken (default
+//!    24 h). A round says one line ([`crate::collector::round_line`]).
+//! 4. Print the disk usage of the store before and after.
+//!
+//! Exit status 1 when a round shows a pack that does not read (`damaged`) or a
+//! live object that no pack has (`missing`); the other collector of a busy
+//! round is no error.
 
 use std::path::Path;
+use std::time::Duration;
 
+use metadata::names::RefKind;
 
-/// The line that says that no object was collected.
-pub const OFF_LINE: &str = "gc: object collection is off until the store engine collector is on; no object was deleted";
+/// The options of `slicefs gc`.
+#[derive(Debug, Clone)]
+pub struct GcOptions {
+    /// The time between condemn and doom of a round (`--grace`).
+    pub grace: Duration,
+    /// The time that a deleted name stays taken (`--name-grace`).
+    pub name_grace: Duration,
+    /// Go on with rounds for so long (`--for`).
+    pub stay: Duration,
+    /// The lease times of the store (a test gives short ones).
+    pub lease: crate::lease::LeaseSetup,
+}
+
+impl Default for GcOptions {
+    fn default() -> Self {
+        GcOptions { grace: Duration::ZERO, name_grace: Duration::from_secs(24 * 60 * 60), stay: Duration::ZERO, lease: crate::lease::LeaseSetup::default() }
+    }
+}
+
+impl GcOptions {
+    /// The options of the collector.
+    pub fn collect_options(&self) -> storage_engine::CollectOptions {
+        storage_engine::CollectOptions { grace: self.grace, tombstone_grace: self.name_grace, ..storage_engine::CollectOptions::default() }
+    }
+}
 
 /// Bytes of all files under `path`: (apparent size, allocated on disk).
 pub fn store_usage(path: &Path) -> (u64, u64) {
@@ -54,35 +85,42 @@ pub fn usage_line(before: (u64, u64), after: (u64, u64)) -> String {
     )
 }
 
-/// Run `slicefs gc` on the store at `store_path` and print the report.
+/// Run `slicefs gc` on the store at `store_path` and print the report, a line
+/// at a time.
 ///
 /// # Errors
 ///
 /// Returns an error if:
 /// - The store is missing, or its header refuses a write.
-/// - The store is in use (mounted, or another command that writes runs).
-pub fn run_gc(store_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    println!("{}", gc_report(store_path)?);
-    Ok(())
+/// - A reader that holds nothing runs on the store.
+/// - A round fails, or shows a damaged pack or a missing live object.
+pub fn run_gc(store_path: &Path, opts: &GcOptions) -> Result<(), Box<dyn std::error::Error>> {
+    gc_with(store_path, opts, &mut |line| println!("{line}"))
 }
 
-/// Run the expiry pass and return the report (the lines that `slicefs gc`
-/// prints). It deletes no object.
-pub fn gc_report(store_path: &Path) -> Result<String, Box<dyn std::error::Error>> {
+/// Run the command and return the lines that it prints.
+pub fn gc_report(store_path: &Path, opts: &GcOptions) -> Result<String, Box<dyn std::error::Error>> {
+    let mut lines = Vec::new();
+    gc_with(store_path, opts, &mut |line| lines.push(line.to_owned()))?;
+    Ok(lines.join("\n"))
+}
+
+fn gc_with(store_path: &Path, opts: &GcOptions, say: &mut dyn FnMut(&str)) -> Result<(), Box<dyn std::error::Error>> {
     // An existing store only, then the store header, before anything writes.
     crate::content::require_store(store_path)?;
     crate::header::check(store_path, crate::header::Want::Write)?;
-
-    // Refused while a mount (also a read-only one) or another command that
-    // writes holds the store. Held to the end.
-    let store_lock = crate::header::lock_offline(store_path)?;
+    crate::header::refuse_beside_readers(store_path)?;
 
     let before = store_usage(store_path);
 
     // The expiry pass (PIN-02). A failure of the pass (for example a full
     // disk) is a note on stderr, not an error of the command.
     let now = crate::roots::Now::read().secs;
-    let expiry = match crate::content::ref_map_for_write(store_path).map_err(|e| e.to_string()).and_then(|refs| crate::expiry::sweep(&refs, now).map_err(|e| e.to_string())) {
+    let expiry = match crate::content::ref_map_for_write(store_path).map_err(|e| e.to_string()).and_then(|refs| {
+        let report = crate::expiry::sweep(&refs, now).map_err(|e| e.to_string())?;
+        end_dead_leases(&refs);
+        Ok(report)
+    }) {
         Ok(report) => {
             for note in crate::expiry::notes(&report) {
                 eprintln!("{note}");
@@ -94,7 +132,27 @@ pub fn gc_report(store_path: &Path) -> Result<String, Box<dyn std::error::Error>
             "expiry: skipped".to_owned()
         }
     };
+    say(&expiry);
 
-    drop(store_lock);
-    Ok(format!("{expiry}\n{OFF_LINE}\n{}", usage_line(before, store_usage(store_path))))
+    let store = crate::content::collector_store(store_path, &opts.lease)?;
+    let total = crate::collector::run_rounds(&store, &opts.collect_options(), opts.stay, say).map_err(|e| format!("gc: {e}"))?;
+    say(&usage_line(before, store_usage(store_path)));
+    if total.damaged > 0 || total.missing > 0 {
+        return Err(format!("gc: {} packs do not read and {} live objects have no pack: run slicefs scrub", total.damaged, total.missing).into());
+    }
+    Ok(())
+}
+
+/// Ends the lease of each branch whose writer is dead on this machine, so a
+/// round does not wait `expire` for it (the rule of the open of a branch). A
+/// failure is a note: the round then waits as it would.
+fn end_dead_leases(refs: &metadata::names::RefMap) {
+    let listed = match refs.list(&[RefKind::Branch, RefKind::Temp]) {
+        Ok(listed) => listed,
+        Err(e) => return eprintln!("note: the leases of the branches were not checked: {e}"),
+    };
+    let leased: Vec<&metadata::names::RefInfo> = listed.iter().filter(|r| r.damaged.is_none()).collect();
+    if let Err(e) = refs.end_dead(&leased) {
+        eprintln!("note: the leases of the branches could not be checked: {e}");
+    }
 }

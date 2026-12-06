@@ -533,6 +533,8 @@ impl Writer {
                 finish_tag(store, l)?;
             }
             before(old.last, id)?;
+            // The writer that this one takes the branch from, when it is dead.
+            let gone = old.lease.as_ref().filter(|_| !take.force).map(|l| l.id);
             let lease = Lease {
                 id,
                 alive: take.alive.cloned(),
@@ -551,7 +553,12 @@ impl Writer {
                 &new.to_bytes(),
             );
             match swap {
-                Ok(v) => break (new, v),
+                Ok(v) => {
+                    if let Some(gone) = gone {
+                        drop_marker(store, gone);
+                    }
+                    break (new, v);
+                }
                 Err(e) if e.kind == ErrorKind::CasConflict => {}
                 Err(e) => return Err(e.into()),
             }
@@ -1594,13 +1601,27 @@ pub(crate) fn end_dead(store: &Store, items: &[Item], progress: &dyn Fn(usize, D
             }
         };
         match swap_sure(&*store.values, Space::Branch, item.key, Some(item.version), &new) {
-            Ok(_) => out.push(true),
+            Ok(_) => {
+                drop_marker(store, item.lease.id);
+                out.push(true);
+            }
             // It lives, or another one ended it.
             Err(e) if e.kind == ErrorKind::CasConflict => out.push(false),
             Err(e) => return Err(e.into()),
         }
     }
     Ok(out)
+}
+
+/// Removes the marker (`lease/<id>`) of a branch writer that is dead and that
+/// another writer replaced, or whose lease was ended. A marker that the branch
+/// does not name any more makes a collector wait for `expire` to see that
+/// its writer is dead; here the death is known (a proof, or the wait of `expire`
+/// that took the branch), so the wait is not needed. The writer has no packs
+/// that something needs: what it did not commit is in its journal. A failure
+/// leaves the marker, and the collector ends it after `expire`, as before.
+fn drop_marker(store: &Store, writer: WriterId) {
+    let _ = store.again(|| store.values.remove(Space::Lease, &writer.to_string()));
 }
 
 /// Finishes the tag that a dead writer started to publish.

@@ -636,8 +636,10 @@ pub struct StartArgs {
     pub wal_strategy: Option<String>,
     /// The interval of the commit timer in seconds (0: no commit timer).
     pub commit_interval_secs: u64,
-    /// `--gc-interval` in seconds. Object collection is off, so a value
-    /// other than 0 only prints a note.
+    /// `--gc-interval` in seconds: a writable mount runs a round of the engine
+    /// collector this often, in a thread (0: no collector thread). A mount
+    /// that only reads (a tag, a pin, a store that this release can only
+    /// read) runs none.
     pub gc_interval_secs: u64,
     /// The zstd level of new data (0: the default level of zstd; the engine has no "none").
     pub zstd_level: i32,
@@ -688,6 +690,9 @@ pub struct Started {
     /// The commit timer thread (`None`: not started) and its stop flag.
     commit_timer: Option<std::thread::JoinHandle<()>>,
     commit_shutdown: Arc<crate::stop::StopSignal>,
+    /// The collector thread (`None`: `--gc-interval 0`, or a mount that does
+    /// not write). [`Started::stop`] ends it before the renew thread.
+    collector: Option<crate::collector::CollectorThread>,
     /// The thread that renews the lease of the branch (`None` for a store
     /// that this release can only read). [`Started::stop`] joins it before the
     /// file system is dropped, so it ends before the writer gives the lease back.
@@ -952,13 +957,12 @@ pub fn start(
         Some(store_path.to_path_buf()),
     );
     fs.set_read_only(!mount_writable);
-    // No mount runs a GC while object collection is off.
     if !mount_writable {
         println!("Chunk store: read-only.");
     }
-    if args.gc_interval_secs != 0 {
-        eprintln!("--gc-interval: object collection is off in this build");
-    }
+    // The store of the collector thread, made here so that a refusal leaves no
+    // thread. The thread starts below, after the renew thread.
+    let collector_store = if mount_writable && args.gc_interval_secs != 0 { Some(crate::content::collector_store(store_path, &args.lease)?) } else { None };
     fs.content().set_zstd_level(args.zstd_level);
     if args.zstd_level > 0 {
         println!("Compression of new data: zstd level {}.", args.zstd_level);
@@ -1016,6 +1020,13 @@ pub fn start(
         (None, None) => None,
     };
 
+    // The collector thread (`--gc-interval`): own engine store, no lock of
+    // SliceFS. A round waits for the lease of this mount to see it, so the
+    // renew thread above is what lets a round end.
+    let collector = collector_store.map(|store| {
+        crate::collector::CollectorThread::start(store, Duration::from_secs(args.gc_interval_secs), storage_engine::CollectOptions::default(), args.lease.sink.clone())
+    });
+
     let started = Started {
         fs,
         config,
@@ -1023,6 +1034,7 @@ pub fn start(
         flusher_fs,
         commit_timer,
         commit_shutdown,
+        collector,
         renew,
         store: store_path.to_path_buf(),
         temp,
@@ -1056,6 +1068,7 @@ impl Started {
             flusher_fs,
             commit_timer,
             commit_shutdown,
+            collector,
             renew,
             store,
             temp,
@@ -1073,6 +1086,11 @@ impl Started {
         commit_shutdown.stop();
         if let Some(h) = commit_timer {
             let _ = h.join();
+        }
+        // The collector ends first: a round that runs ends at its next beat, and
+        // while it runs the lease is still renewed.
+        if let Some(c) = collector {
+            c.stop();
         }
         // The lease is renewed up to here, also through the final commit of
         // the unmount; the thread ends before the writer is closed.
@@ -1913,7 +1931,7 @@ mod tests {
         // A SliceFS that knows the flag: it decides the offline commands.
         header::testing::know_flag(&store, "test-ro-feature");
         let results = [
-            ("gc", crate::gc::gc_report(&store).map(drop).map_err(|e| e.to_string())),
+            ("gc", crate::gc::gc_report(&store, &crate::gc::GcOptions::default()).map(drop).map_err(|e| e.to_string())),
         ];
         for (name, r) in results {
             let err = r.err().unwrap_or_else(|| panic!("{name} is refused while a read-only mount runs"));
@@ -1923,7 +1941,7 @@ mod tests {
         fuser::Filesystem::destroy(&mut crate::fuse_callbacks::MountedFs::new(Arc::clone(&s.fs), None));
         s.stop();
         assert!(!crate::stats::store_stats(&store).unwrap().mounted, "not mounted after stop");
-        crate::gc::gc_report(&store).expect("gc runs after the unmount");
+        crate::gc::gc_report(&store, &crate::gc::GcOptions::default()).expect("gc runs after the unmount");
         // A read-only mount is refused while such a command runs.
         append_line(&store, RO_FLAG_LINE);
         let held = header::lock_offline(&store).unwrap();
@@ -1957,11 +1975,12 @@ mod tests {
         drop(header::lock_offline(&store).expect("the store is free after stop"));
     }
 
-    /// Object collection is off: a writable mount with `--gc-interval 1`
-    /// starts no GC thread and writes no `gc.*` file, in the store or in
-    /// `ctl/`.
+    /// A writable mount with `--gc-interval 1` runs the engine collector in a
+    /// thread. The collector keeps its state in the engine, so the mount writes
+    /// no `gc.*` file, in the store or in `ctl/` (the files of the old online
+    /// collector).
     #[test]
-    fn a_mount_starts_no_gc_and_writes_no_gc_file() {
+    fn a_mount_with_a_gc_interval_writes_no_gc_file() {
         let dir = ro_fixture(false);
         let store = dir.path().join("store");
         let args = StartArgs { gc_interval_secs: 1, ..ro_args() };

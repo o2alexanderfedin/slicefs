@@ -1125,6 +1125,25 @@ pub fn lock_write_mount(store: &Path) -> std::io::Result<StoreLock> {
     })
 }
 
+/// Refuses when a holder of the shared store lock runs: a read-only mount of
+/// a store that this release can only read, or `rehash` (it reads its source
+/// by commit key). Such a reader takes no hold, so a collector round could
+/// delete a pack under it. A writable mount, a tag mount and the other
+/// commands that write hold the exclusive lock: they have a lease or a hold of
+/// the engine, which the collector respects, so they do not stop a round.
+/// `slicefs gc` calls this; it takes no lock itself.
+pub fn refuse_beside_readers(store: &Path) -> std::io::Result<()> {
+    // Nobody holds it: the exclusive take works and is let go at once.
+    if try_store_lock(store, false)?.is_some() {
+        return Ok(());
+    }
+    // An exclusive holder keeps the shared take out. A shared one lets it in.
+    match try_store_lock(store, true)? {
+        Some(_) => Err(refuse(format!("{} is in use: a read-only mount or a rehash reads it and holds nothing that the collector respects. Wait until it ends, then run gc again.", store.display()))),
+        None => Ok(()),
+    }
+}
+
 /// True when a read-only mount (or a command that writes) holds the store
 /// lock of `store` now. Takes the exclusive lock and drops it at once.
 pub fn store_lock_held(store: &Path) -> bool {

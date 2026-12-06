@@ -659,6 +659,7 @@ fn map_err_gives_the_kind_that_a_user_must_see() {
         (E::BranchBusy, "branch"),
         (E::NameTaken, "name"),
         (E::CollectorBusy, "collector"),
+        (E::Stopped, "stopped"),
     ] {
         let m = chunk_store::engine::map_err(e);
         assert!(matches!(&m, Error::Io(io) if io.to_string().contains(what)), "{what}: {m}");

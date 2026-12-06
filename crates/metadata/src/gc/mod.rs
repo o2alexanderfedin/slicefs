@@ -1,8 +1,8 @@
 //! The scrub walk and the roots of a verify pass.
 //!
 //! The mark and sweep of the old collector (the exact mark, the partitioned
-//! mark and the online GC) is gone: object collection is off until the store
-//! engine collector is on (phase 41). What stays is:
+//! mark and the online GC) is gone: the engine collector frees objects (see
+//! `slicefs_cli::collector`). What stays is:
 //! - [`scrub_objects`]: the verify pass of `slicefs scrub`
 //! - [`GcRoots`]: the roots that the pass starts from
 //! - `verify_closure`: the closure check of a raw-hash ref

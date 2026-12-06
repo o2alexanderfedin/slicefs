@@ -77,7 +77,7 @@ fn write_commands(dir: &Path) -> Vec<(&'static str, Outcome)> {
     let s = |r: Result<(), Box<dyn std::error::Error>>| r.map_err(|e| e.to_string());
     let io = |r: std::io::Result<content::Content>| r.map(drop).map_err(|e| e.to_string());
     vec![
-        ("gc", gc::gc_report(store).map(drop).map_err(|e| e.to_string())),
+        ("gc", gc::gc_report(store, &gc::GcOptions::default()).map(drop).map_err(|e| e.to_string())),
         ("seed", s(seed::run_seed(store, src, None))),
         ("rehash", s(rehash::run_rehash(store, Some(&dir.join("copy")), Some("sha256"), None, false))),
         ("content::open", io(content::open(store))),
@@ -135,7 +135,7 @@ fn ro_compat_flag_refuses_write_commands() {
 
     std::fs::write(store.join("mount.lock"), b"").unwrap();
     let locked = tree(&store);
-    assert_refused(&[("gc of a mounted store", gc::gc_report(&store).map(drop).map_err(|e| e.to_string()))], &["test-ro-feature"]);
+    assert_refused(&[("gc of a mounted store", gc::gc_report(&store, &gc::GcOptions::default()).map(drop).map_err(|e| e.to_string()))], &["test-ro-feature"]);
     assert_eq!(tree(&store), locked, "no gc.request is written");
 }
 
@@ -348,7 +348,7 @@ fn a_write_command_on_no_store_makes_nothing() {
     for store in [&missing, &empty] {
         let s = |r: Result<(), Box<dyn std::error::Error>>| r.map_err(|e| e.to_string());
         let results = [
-            ("gc", gc::gc_report(store).map(drop).map_err(|e| e.to_string())),
+            ("gc", gc::gc_report(store, &gc::GcOptions::default()).map(drop).map_err(|e| e.to_string())),
             ("rehash", s(rehash::run_rehash(store, Some(&dir.path().join("copy")), Some("sha256"), None, false))),
         ];
         assert_refused(&results, &["store not found at"]);

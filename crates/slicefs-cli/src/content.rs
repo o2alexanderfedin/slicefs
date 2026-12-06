@@ -519,6 +519,21 @@ pub fn store_io_on_branch_unchecked(
     Ok((metadata::store_io::StoreIo::new(store, o.content).with_tree_salt(o.salt), o.log))
 }
 
+/// The engine store that a collector uses (`slicefs gc` and the collector
+/// thread of a mount): the hash and the chunk profile of the header give the
+/// hash and the sizes (a store with 16 MiB chunks needs the big sizes for the
+/// copies of a round), `lease` gives the times. It takes no lock and opens no
+/// writer: [`storage_engine::collect`] opens its own. The caller decided
+/// about the header flags before (`header::check`).
+pub fn collector_store(store: &Path, lease: &crate::lease::LeaseSetup) -> std::io::Result<storage_engine::Store> {
+    let header = header::read_parsed(store)?;
+    let hasher = hasher_of(store, header.as_ref())?;
+    let opts = front_options(hasher, header.as_ref(), false);
+    let mut es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
+    lease.apply(&mut es.t);
+    Ok(es)
+}
+
 /// The refs of `store` as the engine has them (`metadata::names::RefMap`). The
 /// header check comes first: `Want::Write` for a command that makes or deletes
 /// a ref (a store that this build may not write is refused), else `Want::Read`.
@@ -569,9 +584,9 @@ pub fn copy_ref_map(store: &Path) -> std::io::Result<metadata::names::RefMap> {
 /// (`Want::Read`).
 ///
 /// The reader takes no hold (no lease record): a mount of a store that this
-/// release can only read writes nothing. The collector is off until plan
-/// 41-21, and the reader that follows new commits (plan 41-24) takes its hold
-/// then.
+/// release can only read writes nothing. The collector does not run beside
+/// such a mount (`header::refuse_beside_readers`), and the reader that follows
+/// new commits (plan 41-24) takes its hold then.
 pub fn store_io_read_branch(
     store: &Path,
     branch: &str,

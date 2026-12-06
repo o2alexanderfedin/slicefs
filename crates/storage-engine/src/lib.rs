@@ -24,7 +24,7 @@ mod writer;
 pub mod conformance;
 
 pub use branch_log::{BranchLog, DirHome, LogHome, Locked, OnDead, OnForce, OnWait, OpenOptions, WaitInfo, read_aside, read_records};
-pub use collect::{CollectOptions, Collected, collect};
+pub use collect::{CollectOptions, Collected, collect, collect_until};
 pub use error::{Error, Result};
 pub use liveness::{Alive, HostIds, Verdict, judge};
 pub use object_core::ObjectId;
