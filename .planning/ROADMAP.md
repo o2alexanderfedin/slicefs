@@ -341,7 +341,7 @@ Written but NOT RUN in these plans: the race on the two S3 servers (criterion 4 
   4. Every `MemIo` fault switch of the Phase 37 inventory is kept or re-targeted to the engine fault backend (the 2 punch switches are retired), and each has a test that fails when the fault is removed; peak RSS stays below 512 MiB and the open of a 10 GB store takes below 10 s; a crashed machine remounts its own branch without the 15 min wait (#313); the crash tests and the Docker kill tests pass; no backend call runs under `Rank::Store` or a higher lock rank; no trait method reads or writes a whole file in RAM, and the bounded-memory test passes on the local backend and on the emulator
   5. Each PR passed the full tests, clippy and the 95.00% coverage floor
 
-**Plans**: 35 plans (41-05 superseded and reverted; owner order 2026-12-04 added 41-30 to 41-34; owner decision 2026-12-05 added 41-35 for #313)
+**Plans**: 36 plans (41-05 superseded and reverted; owner order 2026-12-04 added 41-30 to 41-34; owner decision 2026-12-05 added 41-35 for #313 and 41-36 for the ref docs)
 
 Plans:
 **Wave 1**
@@ -436,6 +436,9 @@ Plans:
 
 **Wave 29** *(blocked on Wave 28 completion)*
 - [ ] 41-27-PLAN.md — owner limits on the real mount (peak RSS also with 16 MiB chunks, open of a 10 GB store); a failed limit requires a local index cache plan
+
+**Wave 30** *(blocked on Wave 29 completion)*
+- [ ] 41-36-PLAN.md — user and design docs for refs on the engine store (roots.md, refs design page, refs overview), each page through the af:plain skill; every fact checked against code
 
 ### Phase 42: Reference S3 backend
 
