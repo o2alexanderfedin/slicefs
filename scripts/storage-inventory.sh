@@ -43,7 +43,7 @@ OBSERVERS='new parked wait_parked reads bytes_read reset_read_counters files_rea
 
 # Names that D8 lists as local by contract. Each must be found in crates/*/src.
 D8_NAMES=('gc-tmp' 'idx-tmp' 'rehash-tmp' '"ctl"' 'gc.request' 'gc.running'
-  'gc.result' 'gc.active' 'mount.lock' 'FORMAT' 'TryLockError' 'struct Flock'
+  'gc.result' 'gc.active' 'FORMAT' 'TryLockError' 'struct Flock'
   'extsort' 'probe_punch')
 
 # The role of a file, from its path. The first match wins, so a longer path
@@ -58,7 +58,6 @@ role_of() {
   case "$1" in
     crates/metadata/src/wal/*) echo wal ;;
     crates/metadata/src/segment/*) echo segment ;;
-    crates/metadata/src/mount_lock.rs) echo mount-lock ;;
     crates/metadata/src/rehash/*) echo rehash ;;
     crates/metadata/src/store.rs) echo not-storage ;;
     crates/chunk-store/src/extsort.rs) echo extsort ;;
