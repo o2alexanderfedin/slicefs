@@ -119,14 +119,10 @@ these inputs at a rebase.
   resync at, so a rebase can cut again up to the end of the file. The CPU
   then follows the file size, but the memory stays fixed: one piece of at
   most 2 x max of the store profile and one decoded node per tree level.
-- Memory of a stream: a `FileWriter` keeps under 2 x max bytes of the store
-  profile, and a stream step clones it. This buffer is not counted in
-  `--dirty-budget`. At the 16 MiB limit of max, that is under 32 MiB per
-  streaming file plus the clone during a step (under 64 MiB): bounded, not
-  O(file size). The total is N x that for N files that stream at the same
-  time (for example 50 streams: under 1.6 GiB, under 3.2 GiB during steps),
-  on top of the budget. At a max of 1 MiB the numbers are 16 times smaller. At the default profile it is under 64 KiB per
-  stream.
+- Memory of a stream: a `FileWriter` keeps the bytes that are not cut yet in blocks of 1 MiB. It cuts a chunk as soon as it holds `max` bytes. The first chunk of FastCDC (the chunk cutter) ends within `max` bytes, and no later byte can move it. So a stream holds less than `max` plus one block. This is about 17 MiB at the 16 MiB limit of `max`. At the default profile, it is less than 64 KiB.
+  A stream step clones the writer. The clone shares the full blocks. It copies only the last block (1 MiB at most). So a step does not double the buffer.
+  A chunk above 1 MiB lies in more than one block. So the cut copies it into one scratch buffer (a temporary buffer) for the whole process. Only one such cut runs at a time.
+  `--dirty-budget` does not count this memory. The memory is bounded. It is not O(file size). The total is N times that for N files that stream at the same time. For example, 8 streams with 16 MiB chunks use about 140 MiB. This is on top of the budget and the pack buffers.
 
 Small splices (debug build, tests in `file.rs` and `write_path_tests.rs`):
 
