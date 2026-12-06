@@ -435,8 +435,8 @@ pub enum RootCmd {
     /// branch) at the last commit of the temporary branch, with no end time,
     /// then deletes the temporary branch. Prints the ID of the new branch. A
     /// temporary branch that a mount holds is refused: unmount it first. A
-    /// crashed mount leaves its temporary branch until the expiry pass
-    /// removes it; keep it before that.
+    /// mount that was killed leaves its lease record, and the command refuses
+    /// that branch too until the engine can prove that the writer is dead.
     Keep {
         /// Path to the SliceFS block store directory.
         store: PathBuf,

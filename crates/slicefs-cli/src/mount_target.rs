@@ -215,9 +215,10 @@ pub(crate) fn kept_note(store: &Path, temp: &RefInfo, why: &str) -> String {
 /// End the temporary branch `temp` of a temp mount at its stop (TMP-01).
 /// After a clean unmount (the shutdown ran and its final commit worked) the
 /// branch is deleted and [`TempEnd::Removed`] has its final commit. Else it
-/// stays ([`TempEnd::Kept`], with the note of [`kept_note`] on stderr): the
-/// write log of a crash is replayed by the next mount of the branch, and the
-/// expiry pass removes the branch when it ends. It never panics: the stop must
+/// stays ([`TempEnd::Kept`], with the note of [`kept_note`] on stderr). No mount
+/// opens a temporary branch again, so the write log of a crash on it is not
+/// replayed; `root keep` keeps its last commit, and the expiry pass removes the
+/// branch when it ends. It never panics: the stop must
 /// release the locks.
 ///
 /// The writer must have given the lease back (the file system was dropped), or

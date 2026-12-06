@@ -216,6 +216,28 @@ fn a_clean_unmount_deletes_the_temp_branch_and_prints_its_line() {
     assert_eq!(listing(&store), before, "the other refs are as they were");
     assert!(!store.join("mount.lock").exists());
     assert_eq!(file_in(&store, &commit, "new.txt").as_deref(), Some(&b"written on the temp branch"[..]), "the final commit stays in the store");
+    // No ref names the final commit now, so `pin add` cannot keep it: a pin needs a ref that has the commit.
+    let err = refused(&run(&["pin", "add", store.to_str().unwrap(), &commit.to_hex()]));
+    assert!(err.contains("no branch, tag or pin has the commit"), "{err}");
+}
+
+/// While a temp mount runs, `root commit --snapshot --name N` on its branch
+/// makes a tag at the commit, so the writes outlive the deleted branch.
+#[test]
+fn a_temp_mount_can_keep_its_writes_with_a_snapshot_tag() {
+    let (_dir, store) = seeded();
+    let h = host_commit(&store);
+    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let t = temps_of(&store)[0].clone();
+    write_file(&started.fs, "keep.txt", b"kept by a tag");
+    let out = root("commit", &store, &[&t.id.to_string(), "-m", "keep", "--snapshot", "--name", "saved"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = unmount(started);
+    assert!(matches!(report.temp, Some(TempEnd::Removed { .. })), "{report:?}");
+    assert!(temps_of(&store).is_empty());
+    let saved = info_of(&store, "saved");
+    assert_eq!(saved.kind, RefKind::Tag);
+    assert_eq!(file_in(&store, &saved.commit_key(), "keep.txt").as_deref(), Some(&b"kept by a tag"[..]));
 }
 
 /// A temp mount that wrote nothing still ends with a removed branch.

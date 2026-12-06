@@ -34,7 +34,7 @@ plan_head_after: 11adb3cc842c84c5b4cf51a09558f4fec0472ede
 
 # Phase 41 Plan 20: Mounts on engine refs, crash actor and smoke script (part 3 of 3)
 
-Last plan of the triple 41-19, 41-34 and 41-20. It makes the mounts of tags, pins and temporary branches, adds `root keep`, ports the two test files that did not compile, moves the crash actor and the smoke scripts to engine names, runs the gates, and opens the one PR for the three plans. Branch `feature/41-19-refs-on-engine-names`, worktree `/Users/alexanderfedin/projects/slicefs-41-19`.
+Last plan of the triple 41-19, 41-34 and 41-20. It makes the mounts of tags, pins and temporary branches, adds `root keep`, ports the two test files that did not compile, moves the crash actor and the smoke scripts to engine names, runs the gates, and opens the one PR for the three plans. Branch `feature/41-19-refs-on-engine-names`, in the worktree of plan 41-19.
 
 ## What was built
 
@@ -49,7 +49,7 @@ Last plan of the triple 41-19, 41-34 and 41-20. It makes the mounts of tags, pin
 
 1. **[Decision] A tag or pin mount holds no writer of the host branch.** The plan and T-41-36 say the front over a reader has no writer; plan 41-18 had written `a_tag_mount_keeps_its_lease` for a mount that also held the host branch. I followed the plan. The test keeps its name and now checks the reader hold (the collector finds no dead reader after more than `expire`, no "lost" line, the host branch is free for another machine). A side effect: a write log that a crash left on the host branch is not replayed by a tag mount (it stays for the next mount of that branch); the old test `a_tag_mount_replays_a_crash_log_first` is replaced by `a_tag_mount_leaves_the_host_branch_alone`.
 2. **[Rule 3] Engine and front code outside the file list:** `Reader::release` (`reader.rs`), `ChunkStore::renew/close/drop` for reader fronts (`engine.rs`), `RefMap::fork_temp` (`names.rs`), `content::store_io_read_tag`. `front_parity` `the_read_only_front_refuses_writes_and_makes_no_lease` now expects `renew` on a front with no hold to be `Ok`; `a_front_over_a_held_reader_renews_and_gives_the_hold_back` is new.
-3. **[Decision] Temp end time and the expiry pass.** The end time is set when the branch is made (24 h). A live mount holds the lease, so the pass cannot delete it (`Busy`). A killed mount leaves its lease record, which the engine cannot tell from a live one, so the pass keeps the branch until plan 41-35. The plan's `a_crashed_temp_mount_is_removed_by_the_expiry_sweep` is therefore `#[ignore = "needs plan 41-35 liveness proof"]` (a real `kill -9` of a child process; run with `--ignored` it fails with `note: expired ref ... stays: it is mounted`, as expected). The in-process crash (`stop` with no shutdown) gives the lease back, so `a_temp_mount_that_stopped_with_no_shutdown_is_removed_by_the_sweep` tests the rest of the path.
+3. **[Decision] Temp end time and the expiry pass.** The end time is set when the branch is made (24 h). A live mount holds the lease, so the pass cannot delete it (`Busy`). A killed mount leaves its lease record, which the engine cannot tell from a live one, so the pass keeps the branch. `root keep` and `root delete` refuse it too (`branch_leased`). Plan 41-35 proves liveness when a branch is opened; its text does not name `branch_leased` or `delete_branch`, so it may not unblock this test. The plan's `a_crashed_temp_mount_is_removed_by_the_expiry_sweep` is therefore `#[ignore = "needs plan 41-35 liveness proof"]` (a real `kill -9` of a child process; run with `--ignored` it fails with `note: expired ref ... stays: it is mounted`, as expected). The in-process crash (`stop` with no shutdown) gives the lease back, so `a_temp_mount_that_stopped_with_no_shutdown_is_removed_by_the_sweep` tests the rest of the path.
 4. **[Decision] `TempEnd::Promoted` is gone.** `root keep` refuses a mounted temp branch, so no ref is promoted while it is mounted.
 5. **[Decision] A store that this release can only read refuses `--root` and `--commit --temp`** (`a_ro_compat_mount_refuses_a_ref_mount`). A hold writes a lease record, and a temp branch is a new branch. `--root` of a branch there needs `--branch` instead.
 6. **[Rule 1] `--hash` was not checked for a tag mount** (the branch open did it). Fixed in `start` (`a_tag_mount_refuses_another_hash`).
@@ -75,7 +75,7 @@ Last plan of the triple 41-19, 41-34 and 41-20. It makes the mounts of tags, pin
 
 The Docker runs of `all`, `verify`, `pjdfstest`, coverage and crash ran at `a690326` plus the clippy and test edits that followed it; the later code changes are the `--hash` check in `start`, two comments, the reader-front test and the merge of `origin/develop` (documents only).
 
-New tests of the plan: `a_tag_mount_reads_and_refuses_writes`, `a_pin_mount_reads_the_pinned_commit`, `a_reader_mount_renews_its_hold` (without the renew thread it fails: the collector then counts one dead reader and deletes the pack of `big.bin`), `a_tag_mount_keeps_its_lease`, `a_tag_mount_leaves_the_host_branch_alone`, `a_second_mount_beside_a_tag_mount_is_refused`, `a_tag_mount_refuses_another_hash`, `online_commit_on_a_tag_mount`, `a_temp_mount_writes_its_own_branch`, `a_clean_unmount_deletes_the_temp_branch_and_prints_its_line`, `a_temp_mount_of_an_older_commit`, `temp_refusals_write_nothing`, `root_keep_turns_a_temp_branch_into_a_branch`, `root_keep_refusals_write_nothing`, `a_failed_final_commit_keeps_the_temp_branch`.
+New tests of the plan: `a_tag_mount_reads_and_refuses_writes`, `a_pin_mount_reads_the_pinned_commit`, `a_reader_mount_renews_its_hold` (without the renew thread it fails: the collector then counts one dead reader and deletes the pack of `big.bin`), `a_tag_mount_keeps_its_lease`, `a_tag_mount_leaves_the_host_branch_alone`, `a_second_mount_beside_a_tag_mount_is_refused`, `a_tag_mount_refuses_another_hash`, `online_commit_on_a_tag_mount`, `a_temp_mount_writes_its_own_branch`, `a_clean_unmount_deletes_the_temp_branch_and_prints_its_line`, `a_temp_mount_of_an_older_commit`, `a_temp_mount_can_keep_its_writes_with_a_snapshot_tag`, `temp_refusals_write_nothing`, `root_keep_turns_a_temp_branch_into_a_branch`, `root_keep_refusals_write_nothing`, `a_failed_final_commit_keeps_the_temp_branch`.
 
 ## Ignored test
 
@@ -87,6 +87,9 @@ Rows `41-20` of `41-DELETED-TESTS.md`: the tests of the head switch, the rescue 
 
 ## Deferred
 
+- **The kill -9 case of a temp branch may need more than plan 41-35.** `branch_leased`, the expiry pass, `root keep` and `root delete` treat any lease record as a live writer. Plan 41-35 (as planned) proves a dead writer at the open of a branch. Until the delete path uses a proof too, `root keep` works only after a stop that gave the lease back.
+- Not run here: `crash stop` (the `main.branch` file across containers) and `two-machine.sh`.
+- With the renew thread off, the collector deleted the pack that only the tag held (`packs: 1`) and the read of `big.bin` still passed; the test asserts on the collector result instead. Why the read passes is not explained (for plan 41-21).
 - `docs/user/roots.md` (all sections but mount, temporary branches and `root keep`) and `docs/design/registry.md` describe the old registry model.
 - The kill -9 case of the temp branch (plan 41-35).
 - A tag mount of a store that this release can only read (refused now).

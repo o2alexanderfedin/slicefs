@@ -130,15 +130,21 @@ temp branch <id> removed; final commit <hash>
 ```
 
 With `--json` the line is `{"final_commit": ..., "removed": true, "temp_branch": ...}`.
-The commit stays in the store. To keep it, run `slicefs pin add <store> <hash>`
-before the collector runs.
+The commit stays in the store only until the collector runs. No ref names it
+after the unmount, so `slicefs pin add` cannot keep it (it needs a ref that has
+the commit). To keep the writes of a temp mount, make a tag while it runs:
+`slicefs root commit <store> <id of the temporary branch> --snapshot --name <name>`.
 
 When the mount does not end cleanly (a crash, or a failed final commit), the
 branch stays, and the mount prints a note on stderr that tells the end time and
-the command that keeps the branch. The write log of a crash stays with the
-branch. The expiry pass deletes the branch after its end time (see the section
-on expiry). A mount that was killed leaves its lease record, and until the
-lease is taken over the pass says that the branch is mounted and keeps it.
+the command that keeps the branch. No mount opens a temporary branch again, so
+the write log of a crash on it is not replayed: `root keep` keeps the last
+commit of the branch only. The expiry pass deletes the branch after its end
+time (see the section on expiry). A mount that was killed leaves its lease
+record. Until plan 41-35 gives the engine a proof that the writer is dead, the
+expiry pass, `root keep` and `root delete` say that the branch is mounted and
+refuse it. Today `root keep` works after a clean stop with a failed final
+commit, and after a stop where the lease was given back.
 
 ### Keep a temporary branch: `slicefs root keep <store> <ref> [--name N]`
 
