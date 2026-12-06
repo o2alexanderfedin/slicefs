@@ -383,3 +383,15 @@ fn a_second_mount_beside_a_tag_mount_is_refused() {
     assert!(err.contains("is in use"), "{err}");
     unmount(started);
 }
+
+/// `--hash` is checked for a tag mount as for a branch mount: a store has one
+/// hash, and another one is refused with nothing changed.
+#[test]
+fn a_tag_mount_refuses_another_hash() {
+    let (_dir, store) = seeded();
+    clone_ref(&store, &host(), "v1", Some("tag"));
+    let err = start_error(&store, &StartArgs { root: Some("v1".into()), hash: Some("sha256".into()), ..StartArgs::default() });
+    assert!(err.contains("hash"), "{err}");
+    assert!(!store.join("mount.lock").exists());
+    unmount(start_on(&store, "v1"));
+}

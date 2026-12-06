@@ -843,6 +843,8 @@ pub fn start(
             // hold, in `store_io_read_tag`) that the renew thread keeps. No
             // writer, no journal and no write log.
             if let crate::mount_target::Target::Held(info) = &target {
+                // `--hash` is checked against the hash of the store, as for a branch.
+                crate::content::select_hash(store_path, args.hash.as_deref())?;
                 let (mut node_io, commit) = crate::content::store_io_read_tag(store_path, &info.engine_name, true, &args.lease)?;
                 node_io.set_node_cache_bytes(meta_cache_size);
                 let cs = Arc::clone(node_io.store());
