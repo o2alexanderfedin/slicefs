@@ -2428,7 +2428,8 @@ impl SliceFsFilesystem {
     /// treats handle 0 as invalid: with `fh=0` from opendir, `mkdir` on an
     /// SMB mount fails with EIO. Share the file-handle counter so every
     /// handle is unique.
-    pub(crate) fn alloc_dir_handle(&self) -> u64 {
+    #[doc(hidden)]
+    pub fn alloc_dir_handle(&self) -> u64 {
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed) + 1;
         if let Some(v) = self.served() {
             self.handles.lock().dir_views.insert(fh, v);
@@ -5388,7 +5389,8 @@ impl SliceFsFilesystem {
     }
 
     /// The directory handle `fh` is closed: drop its resume cursor.
-    pub(crate) fn release_dir_handle(&self, fh: u64) {
+    #[doc(hidden)]
+    pub fn release_dir_handle(&self, fh: u64) {
         if self.follow.is_some() {
             // The view of the handle holds the cursor. The last drop of a view
             // is a store write: it runs with no lock held.

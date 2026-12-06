@@ -668,7 +668,12 @@ fn store_io_read_held(
     let opts = front_options(hasher, opened.header.as_ref(), true);
     let mut es = ChunkStore::prepare(chunk_store::engine::dir_store(store).map_err(std::io::Error::other)?, &opts).map_err(std::io::Error::other)?;
     lease.apply(&mut es.t);
-    let reader = open(&es, name, hold).map_err(|e| branch_error(name, e))?;
+    let reader = open(&es, name, hold).map_err(|e| match e {
+        // The kind says "not there": a caller (a following mount) tells it
+        // from a store that fails.
+        storage_engine::Error::NotFound => std::io::Error::new(std::io::ErrorKind::NotFound, chunk_store::engine::map_err(e)),
+        e => branch_error(name, e),
+    })?;
     let commit = reader.commit().clone();
     let cs = ChunkStore::on_reader(es, reader, opts).map_err(std::io::Error::other)?;
     Ok((metadata::store_io::StoreIo::new(store, Arc::new(cs)).with_tree_salt(salt), commit))
