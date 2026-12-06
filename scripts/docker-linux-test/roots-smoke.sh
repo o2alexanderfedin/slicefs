@@ -5,11 +5,15 @@
 #    and the file is not there after it.
 # 2. A mount of a commit with --temp takes a write. At `slicefs unmount` the
 #    mount process prints "temp branch <id> removed; final commit <hash>", and
-#    the store has no temp ref after it; main does not move.
-# 3. Live commands on a writable mount of main (phase 35): `root commit -m`
-#    prints the new hash of main, and `root create` makes a branch, both while
-#    the mount runs; after the unmount, `root log` shows the message, the
-#    branch is still there, and ctl/ holds only server.lock.
+#    the store has no temp branch after it; the branch of the host does not move.
+# 3. Live commands on a writable mount of the branch of the host (phase 35):
+#    `root commit -m` prints the new hash of the branch, and `root create`
+#    makes a branch, both while the mount runs; after the unmount, `root log`
+#    shows the message, the branch is still there, and ctl/ holds only
+#    server.lock.
+# 4. `root set` is refused: the properties of a ref are written once.
+# The branch of a store is named after the host (a container has a random
+# host name), so the script reads its name from `root list`.
 B=$1; R=/tmp/roots-smoke; rm -rf $R; mkdir -p $R/src $R/mnt; echo seed-file > $R/src/a.txt
 F=0; MP=
 # On each exit (also after a failed step), stop a daemon that still runs and
@@ -39,7 +43,12 @@ unmount_wait(){
   mountpoint -q $R/mnt && { echo "  mountpoint-gone: FAIL"; exit 1; }; }
 
 $B seed $R/store $R/src >/dev/null 2>&1 || { echo "  seed: FAIL"; exit 1; }
-step tag-clone 10 $B root clone $R/store main --kind tag --name v1
+# The branch of this host and its target now.
+BR=$($B --json root list $R/store | jq -r '[.refs[] | select(.kind == "branch")][0].name')
+target(){ $B --json root list $R/store | jq -r --arg n "$BR" '.refs[] | select(.name == $n) | .target'; }
+echo "  branch: $BR"
+step branch-name 5 test -n "$BR"
+step tag-clone 10 $B root clone $R/store "$BR" --kind tag --name v1
 
 # A tag mounts read-only.
 mount_bg $R/tag.log --root v1
@@ -50,9 +59,9 @@ step tag-no-file 5 test ! -e $R/mnt/new.txt
 unmount_wait
 step tag-line 5 grep -q 'tag, read-only' $R/tag.log
 
-# A temp mount of the commit of main (the default branch).
-H=$($B --json root list $R/store | jq -r '.refs[] | select(.default) | .target')
-echo "  main: $H"
+# A temp mount of the commit of the branch of the host.
+H=$(target)
+echo "  commit: $H"
 step main-hash 5 bash -c "[[ '$H' =~ ^[0-9a-f]{66}$ ]]"
 mount_bg $R/temp.log --commit $H --temp
 step temp-write 10 bash -c "echo hi > $R/mnt/t.txt"
@@ -65,18 +74,20 @@ if [ "$L" = 1 ]; then echo "  temp-line-once: ok"; else echo "  temp-line-once: 
 step pack-lines 5 grep -q '\[pack\]' $R/temp.log
 step final-commit-new 5 bash -c "! grep -q 'final commit $H\$' $R/temp.log"
 step no-temp-ref 10 bash -c "[ \$($B --json root list $R/store | jq '[.refs[] | select(.kind == \"temp\")] | length') = 0 ]"
-step main-unchanged 10 bash -c "[ \"\$($B --json root list $R/store | jq -r '.refs[] | select(.default) | .target')\" = '$H' ]"
+step main-unchanged 10 bash -c "[ \"\$($B --json root list $R/store | jq -r --arg n '$BR' '.refs[] | select(.name == \$n) | .target')\" = '$H' ]"
 
-# Live root commit and root create on a writable mount of main.
+# Live root commit and root create on a writable mount of the host branch.
 mount_bg $R/live.log
 step live-write 10 bash -c "echo live > $R/mnt/live.txt"
 H2=$(timeout -s KILL 15 $B root commit $R/store -m live 2>$R/live-commit.err)
 echo "  live-commit: $H2 $(cat $R/live-commit.err)"
 step live-hash 5 bash -c "[[ '$H2' =~ ^[0-9a-f]{66}$ ]] && [ '$H2' != '$H' ]"
-step live-list 15 bash -c "[ \"\$($B --json root list $R/store | jq -r '.refs[] | select(.default) | .target')\" = '$H2' ]"
+step live-list 15 bash -c "[ \"\$($B --json root list $R/store | jq -r --arg n '$BR' '.refs[] | select(.name == \$n) | .target')\" = '$H2' ]"
 step live-create 15 bash -c "$B root create $R/store --name live2 && $B --json root list $R/store | jq -e '[.refs[] | select(.name == \"live2\")] | length == 1'"
 unmount_wait
-step live-log 10 bash -c "$B root log $R/store main | head -n 1 | grep -q ' live\$'"
+step live-log 10 bash -c "$B root log $R/store '$BR' | head -n 1 | grep -q ' live\$'"
 step live2-kept 10 bash -c "$B --json root list $R/store | jq -e '[.refs[] | select(.name == \"live2\")] | length == 1'"
+# `root set` is refused: the properties of a ref are written once.
+step set-refused 10 bash -c "! $B root set $R/store '$BR' note x 2>$R/set.err && grep -q 'not supported on this store' $R/set.err"
 step ctl-clean 5 bash -c "[ \"\$(ls -A $R/store/ctl)\" = server.lock ]"
 exit $F

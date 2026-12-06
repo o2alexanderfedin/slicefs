@@ -3,9 +3,12 @@
 //! `crash_load refs` runs the ref and pin commands of `slicefs` against the
 //! store of a live mount while the file load runs: `root create`, `root
 //! clone` (a branch or `--kind tag`), `root delete`, `root commit -m` (half of
-//! them with `--snapshot --name`), `pin add --ref main`, `pin add <hash>` (a
-//! hash that a ref names) and `pin rm`. The mount holds the store lock, so
-//! each command goes through the `ctl/` spool of the mount. The journal of
+//! them with `--snapshot --name`), `pin add --ref <main>`, `pin add <hash>` (a
+//! hash that a ref names) and `pin rm`. `<main>` is the branch that the mount
+//! writes (`--main`; the name of the host). A ref command is one swap of the
+//! engine, so it runs in the client beside the mount; only `root commit` goes
+//! through the `ctl/` spool of the mount. The actor makes no `root set`,
+//! `root unset` or default change (the store refuses them). The journal of
 //! the actor is a text file outside the mount, one record per line, each
 //! record synced:
 //!
@@ -44,8 +47,10 @@ pub const BOUND: usize = 16;
 pub const GONE_TEXTS: [&str; 2] = ["ended before it answered request", "are gone with no answer"];
 
 /// The command classes that a kill on sight looks for, one per round
-/// ([`want_of`]): the commands that 36-03 did not run.
-pub const CLASSES: [&str; 5] = ["clone", "commit", "snapshot", "pin-add", "pin-rm"];
+/// ([`want_of`]). Only a commit goes through the `ctl/` spool of the mount
+/// (the other ref commands are single swaps of the engine that run in the
+/// client, so no request of theirs can be seen live).
+pub const CLASSES: [&str; 2] = ["commit", "snapshot"];
 
 /// A command of the actor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,7 +303,7 @@ pub fn parse_listing(json: &str) -> Result<Vec<Listed>, String> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Chain {
     pub commits: Vec<String>,
-    pub pruned: Option<String>,
+    pub gone: Option<String>,
 }
 
 /// The parent links of the commits of the mounts: commit hash to the hash of
@@ -335,7 +340,7 @@ pub fn parse_chain(json: &str) -> Result<Chain, String> {
         .iter()
         .map(|c| c.get("commit").and_then(|h| h.as_str()).map(str::to_string).ok_or("root log: a commit with no hash"))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Chain { commits, pruned: v.get("pruned").and_then(|p| p.as_str()).map(str::to_string) })
+    Ok(Chain { commits, gone: v.get("gone").and_then(|p| p.as_str()).map(str::to_string) })
 }
 
 /// A ref of the actor in its model.
@@ -434,7 +439,7 @@ pub fn commit_rule(h: &str, before: &str, chain: &Chain, links: &Links) -> Resul
     if chain.commits.iter().any(|c| c == before) {
         return Err(lost());
     }
-    let Some(pruned) = &chain.pruned else {
+    let Some(pruned) = &chain.gone else {
         return Err(format!("the acknowledged commit {h} is not in the chain of main ({} commits, to the first commit)", chain.commits.len()));
     };
     if pruned == h {
@@ -607,7 +612,7 @@ pub fn check_tag(listing: &[Listed], name: &str, target: &str) -> Result<(), Str
 /// `--ref main` or the hash of `t0` (`t0_target`) or of a tag of the actor
 /// (half and half). The `before` of a commit is empty: the actor reads it
 /// just before the command.
-pub fn draw(rng: &mut Rng, own: &[Own], t0_target: &str, round: u64, k: u64) -> RefOp {
+pub fn draw(rng: &mut Rng, own: &[Own], main: &str, t0_target: &str, round: u64, k: u64) -> RefOp {
     let name = format!("r{round}-{k}");
     let refs: Vec<&Own> = own.iter().filter(|o| o.kind != "pin").collect();
     let pins: Vec<&Own> = own.iter().filter(|o| o.kind == "pin").collect();
@@ -627,7 +632,7 @@ pub fn draw(rng: &mut Rng, own: &[Own], t0_target: &str, round: u64, k: u64) -> 
             let tag = rng.below(2) == 0;
             let i = pick(rng, own.len() + 2);
             let source = match i {
-                0 => "main".to_string(),
+                0 => main.to_string(),
                 1 => "t0".to_string(),
                 _ => own[i - 2].id.clone(),
             };
@@ -725,13 +730,15 @@ pub struct ActorArgs<'a> {
     pub round: u64,
     pub journal: &'a Path,
     pub model_in: &'a Path,
+    /// The name of the mounted branch (the name of the host; the actor calls it main).
+    pub main: &'a str,
     pub daemon_pid: u32,
     /// The target of the setup tag `t0`, for `pin add <hash>`.
     pub tag_target: &'a str,
 }
 
 /// The arguments of the command line of `op` (after `slicefs --json`).
-pub fn command_args(op: &RefOp, store: &Path, round: u64, k: u64) -> Vec<std::ffi::OsString> {
+pub fn command_args(op: &RefOp, store: &Path, main: &str, round: u64, k: u64) -> Vec<std::ffi::OsString> {
     let (group, verb) = match op {
         RefOp::Create { .. } => ("root", "create"),
         RefOp::Clone { .. } => ("root", "clone"),
@@ -754,7 +761,7 @@ pub fn command_args(op: &RefOp, store: &Path, round: u64, k: u64) -> Vec<std::ff
         RefOp::Delete { id } | RefOp::PinRm { id } => add(&[id]),
         RefOp::Commit { .. } => add(&["-m", &msg]),
         RefOp::Snapshot { name, .. } => add(&["-m", &msg, "--snapshot", "--name", name]),
-        RefOp::PinRef { name } => add(&["--ref", "main", "--name", name]),
+        RefOp::PinRef { name } => add(&["--ref", main, "--name", name]),
         RefOp::PinHash { name, hash } => add(&[hash, "--name", name]),
     }
     a
@@ -776,8 +783,8 @@ pub fn printed(op: &RefOp, stdout: &str) -> Option<Vec<String>> {
 
 /// The target of main now, from `root log` (no lock, no ctl request), or
 /// `-` when it does not read.
-fn main_target(bin: &Path, store: &Path) -> String {
-    slicefs(bin, &["--json".as_ref(), "root".as_ref(), "log".as_ref(), store.as_os_str(), "main".as_ref()])
+fn main_target(bin: &Path, store: &Path, main: &str) -> String {
+    slicefs(bin, &["--json".as_ref(), "root".as_ref(), "log".as_ref(), store.as_os_str(), main.as_ref()])
         .and_then(|out| parse_chain(&out))
         .ok()
         .and_then(|c| c.commits.into_iter().next())
@@ -801,9 +808,9 @@ pub fn run_actor(a: &ActorArgs) -> Result<u8, String> {
     let mut k = 0;
     loop {
         k += 1;
-        let mut op = draw(&mut rng, &own, a.tag_target, a.round, k);
+        let mut op = draw(&mut rng, &own, a.main, a.tag_target, a.round, k);
         if let RefOp::Commit { before } | RefOp::Snapshot { before, .. } = &mut op {
-            *before = main_target(a.bin, a.store);
+            *before = main_target(a.bin, a.store, a.main);
         }
         // The check comes last, just before the command (the `root log` of
         // a commit takes time). It ends the actor when the daemon ended
@@ -814,7 +821,7 @@ pub fn run_actor(a: &ActorArgs) -> Result<u8, String> {
         w.start(k, &op).map_err(jerr)?;
         let out = Command::new(a.bin)
             .arg("--json")
-            .args(command_args(&op, a.store, a.round, k))
+            .args(command_args(&op, a.store, a.main, a.round, k))
             .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("{}: {e}", a.bin.display()))?;
@@ -853,6 +860,8 @@ pub struct CheckArgs<'a> {
     pub model_out: &'a Path,
     pub tag_name: &'a str,
     pub tag_target: &'a str,
+    /// The name of the mounted branch.
+    pub main: &'a str,
     /// A scratch copy of the crashed store, made before the remount: the
     /// chain of main for [`commit_rule`].
     pub crashed: Option<&'a Path>,
@@ -889,7 +898,7 @@ pub fn run_check(a: &CheckArgs) -> Result<u8, String> {
     let mut early = Vec::new();
     let chain = match a.crashed {
         None => None,
-        Some(dir) => match slicefs(a.bin, &["--json".as_ref(), "root".as_ref(), "log".as_ref(), dir.as_os_str(), "main".as_ref()])
+        Some(dir) => match slicefs(a.bin, &["--json".as_ref(), "root".as_ref(), "log".as_ref(), dir.as_os_str(), a.main.as_ref()])
             .and_then(|out| parse_chain(&out))
         {
             Ok(c) => Some(c),
@@ -947,11 +956,11 @@ mod tests {
     /// given refs `(id, name, kind, target)`.
     fn listing4(refs: &[(&str, &str, &str, &str)]) -> String {
         let mut rows = vec![
-            format!(r#"{{"id":"{MAIN}","kind":"branch","name":"main","target":"aa","default":true}}"#),
-            format!(r#"{{"id":"{T0}","kind":"tag","name":"t0","target":"a0","default":false}}"#),
+            format!(r#"{{"id":"{MAIN}","kind":"branch","name":"main","target":"aa"}}"#),
+            format!(r#"{{"id":"{T0}","kind":"tag","name":"t0","target":"a0"}}"#),
         ];
         for (id, name, kind, target) in refs {
-            rows.push(format!(r#"{{"id":"{id}","kind":"{kind}","name":"{name}","target":"{target}","default":false}}"#));
+            rows.push(format!(r#"{{"id":"{id}","kind":"{kind}","name":"{name}","target":"{target}"}}"#));
         }
         format!(r#"{{"schema":1,"refs":[{}]}}"#, rows.join(","))
     }
@@ -978,7 +987,7 @@ mod tests {
     }
 
     fn chain(commits: &[&str], pruned: Option<&str>) -> Chain {
-        Chain { commits: commits.iter().map(|c| c.to_string()).collect(), pruned: pruned.map(str::to_string) }
+        Chain { commits: commits.iter().map(|c| c.to_string()).collect(), gone: pruned.map(str::to_string) }
     }
 
     /// The links of a mount log: `(commit, parent)`.
@@ -1312,12 +1321,12 @@ mod tests {
         assert_eq!(l[0].name, None);
         assert!(parse_listing("not json").is_err());
         assert!(parse_listing(r#"{"schema":1}"#).is_err());
-        let c = parse_chain(r#"{"schema":1,"ref":"x","commits":[{"commit":"h2","time":1,"node":"00","message":null},{"commit":"h1","time":1,"node":"00","message":"m"}],"pruned":"h0"}"#).unwrap();
+        let c = parse_chain(r#"{"schema":1,"ref":"x","commits":[{"commit":"h2","time":1,"node":"00","message":null},{"commit":"h1","time":1,"node":"00","message":"m"}],"gone":"h0"}"#).unwrap();
         assert_eq!(c, chain(&["h2", "h1"], Some("h0")));
-        let c = parse_chain(r#"{"schema":1,"ref":"x","commits":[{"commit":"h1","time":1,"node":"00","message":null}],"pruned":null}"#).unwrap();
+        let c = parse_chain(r#"{"schema":1,"ref":"x","commits":[{"commit":"h1","time":1,"node":"00","message":null}],"gone":null}"#).unwrap();
         assert_eq!(c, chain(&["h1"], None));
-        assert!(parse_chain(r#"],"pruned":"h0"}"#).is_err());
-        assert!(parse_chain(r#"{"commits":[{"time":1}],"pruned":null}"#).is_err());
+        assert!(parse_chain(r#"],"gone":"h0"}"#).is_err());
+        assert!(parse_chain(r#"{"commits":[{"time":1}],"gone":null}"#).is_err());
     }
 
     #[test]
@@ -1369,7 +1378,7 @@ mod tests {
             let mut mine: Vec<Own> = Vec::new();
             for k in 1..200 {
                 let full = mine.len() >= BOUND;
-                let op = draw(&mut rng2, &mine, "a0", 3, k);
+                let op = draw(&mut rng2, &mine, "main", "a0", 3, k);
                 match &op {
                     RefOp::Delete { id } => assert!(mine.iter().any(|o| o.id == *id && o.kind != "pin"), "{op:?}"),
                     RefOp::PinRm { id } => assert!(mine.iter().any(|o| o.id == *id && o.kind == "pin"), "{op:?}"),
@@ -1387,7 +1396,7 @@ mod tests {
                     }
                     _ => assert!(!full, "{op:?} at the bound"),
                 }
-                let args: Vec<String> = command_args(&op, Path::new("/s"), 3, k).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+                let args: Vec<String> = command_args(&op, Path::new("/s"), "main", 3, k).iter().map(|a| a.to_string_lossy().into_owned()).collect();
                 assert!(!(args[1] == "delete" && (args[3] == "main" || args[3] == "t0")), "{args:?}");
                 if args[1] == "commit" {
                     // No REF argument: the mounted ref (main), never a tag or a pin.
@@ -1415,7 +1424,7 @@ mod tests {
         let mut count = std::collections::BTreeMap::<&str, usize>::new();
         let n = 20_000;
         for k in 1..=n {
-            let op = draw(&mut rng, &mine, "a0", 1, k);
+            let op = draw(&mut rng, &mine, "main", "a0", 1, k);
             *count.entry(class_of(op.label())).or_default() += 1;
             if let Some(rid) = op.removed() {
                 mine.retain(|o| o.id != rid);
@@ -1430,7 +1439,7 @@ mod tests {
         // Both kinds of clone and of pin add.
         let mut rng = Rng::new(5);
         let some = own(4, &["branch", "tag"]);
-        let labels: Vec<&str> = (0..2000).map(|k| draw(&mut rng, &some, "a0", 1, k).label()).collect();
+        let labels: Vec<&str> = (0..2000).map(|k| draw(&mut rng, &some, "main", "a0", 1, k).label()).collect();
         for l in ["clone", "clone-tag", "pin-ref", "pin-hash", "snapshot", "commit"] {
             assert!(labels.contains(&l), "{l}");
         }
@@ -1439,7 +1448,7 @@ mod tests {
     #[test]
     fn the_command_lines() {
         let s = Path::new("/s");
-        let line = |op: RefOp| command_args(&op, s, 2, 5).iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+        let line = |op: RefOp| command_args(&op, s, "main", 2, 5).iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
         assert_eq!(line(RefOp::Create { name: "r2-5".into() }), "root create /s --name r2-5");
         assert_eq!(line(RefOp::Clone { name: "r2-5".into(), tag: false, source: "main".into() }), "root clone /s main --name r2-5");
         assert_eq!(line(RefOp::Clone { name: "r2-5".into(), tag: true, source: A.into() }), format!("root clone /s {A} --name r2-5 --kind tag"));
@@ -1495,19 +1504,18 @@ mod tests {
         assert_eq!(class_of("pin-hash"), "pin-add");
         assert_eq!(class_of("pin-ref"), "pin-add");
         assert_eq!(class_of("snapshot"), "snapshot");
-        // Each label of the actor has a class of CLASSES, or is create or delete.
-        for (_, label) in &cases[..9] {
-            let c = class_of(label);
-            assert!(CLASSES.contains(&c) || c == "create" || c == "delete", "{label}");
+        // Only a commit goes through the spool of the mount: both its labels have a class of CLASSES.
+        for label in ["commit", "snapshot"] {
+            assert!(CLASSES.contains(&class_of(label)), "{label}");
         }
     }
 
     #[test]
     fn the_class_of_a_round() {
-        assert_eq!(want_of(0), "clone");
-        assert_eq!(want_of(4), "pin-rm");
-        assert_eq!(want_of(5), "clone");
-        let mut seen: Vec<&str> = (0..5).map(want_of).collect();
+        assert_eq!(want_of(0), "commit");
+        assert_eq!(want_of(1), "snapshot");
+        assert_eq!(want_of(2), "commit");
+        let mut seen: Vec<&str> = (0..2).map(want_of).collect();
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), CLASSES.len());
