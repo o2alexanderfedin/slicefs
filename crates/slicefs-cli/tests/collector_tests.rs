@@ -198,8 +198,9 @@ fn a_mount_collects_while_it_writes() {
     }
     assert!(n >= 6, "the loop wrote {n} files");
     // The writes ended. The rounds go on while the mount runs, and free the dead packs.
-    wait_until("a store that is smaller than the bytes written", || pack_bytes_now(&store) < written as u64 / 2);
-    assert!(lines.all().iter().any(|l| l.starts_with("gc: freed ") && !l.starts_with("gc: freed 0 packs")), "{:?}", lines.all());
+    // (The line of a round comes when the round ends, a moment after its deletes.)
+    let freed_line = || lines.all().iter().any(|l| l.starts_with("gc: freed ") && !l.starts_with("gc: freed 0 packs"));
+    wait_until("a store that is smaller than the bytes written, and the line of the round", || pack_bytes_now(&store) < written as u64 / 2 && freed_line());
     unmount(started);
     assert_eq!(lines.with("this round failed"), 0, "{:?}", lines.all());
 
@@ -464,4 +465,34 @@ fn a_dead_writer_lease_is_expired() {
     assert_eq!(done.expired, 1, "{done:?}");
     assert!(begin.elapsed() >= EXPIRE, "the round waited for the lease to expire: {:?}", begin.elapsed());
     assert!(!held(), "the lease record is gone");
+}
+
+
+// ── Data that only the write log names ──────────────────────────────────────
+
+/// A mount writes and fsyncs a file and never commits it, then crashes (no
+/// shutdown): the write log names the data, and no commit does. A `slicefs gc`
+/// runs before the next mount. The file reads back after the replay.
+#[test]
+fn gc_after_a_crash_keeps_what_only_the_write_log_names() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let lines = Lines::default();
+    let args = StartArgs { lease: lines.setup(), ..StartArgs::default() };
+    let started = start(&store, &args, None).unwrap();
+    write_big(&started.fs, "logged.bin", &data(7, 3 * MIB));
+    let (ino, _) = started.fs.test_lookup(1, "logged.bin").unwrap();
+    let fh = match h::handle_open(&started.fs, ino, libc::O_RDWR) {
+        h::OpenResult::Ok(fh, ..) => fh,
+        _ => panic!("open"),
+    };
+    assert!(matches!(h::handle_fsync(&started.fs, ino, fh), h::EmptyResult::Ok));
+    started.fs.meta().flush_wal().unwrap();
+    started.stop();
+
+    let report = gc_report(&store, &GcOptions { lease: lines.setup(), ..GcOptions::default() }).unwrap();
+    eprintln!("{report}");
+    let started = start(&store, &args, None).unwrap();
+    assert!(read_big(&started.fs, "logged.bin").as_deref() == Some(&data(7, 3 * MIB)[..]), "the data that the log names is still there after gc");
+    unmount(started);
 }

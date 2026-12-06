@@ -49,13 +49,17 @@ fn same_host_remount_after_a_crash_is_fast() {
     let a = log.append(b"a").unwrap();
     let root = w.put(b"one").unwrap();
     let commit = log.commit(&w, root, 0, b"", Some(a)).unwrap();
-    // A killed process: the lock goes, and the lease stays.
+    // A killed process: the lock goes, and the lease stays, with its marker.
+    let marker = dir.path().join("store").join("lease").join(w.id().to_string());
     drop((w, log));
     assert!(dead.lock().unwrap().is_empty(), "the branch had no lease");
+    assert!(marker.exists(), "the marker of the writer is there");
     let start = Instant::now();
     let (w, _log) = BranchLog::open_with(&s, "b", &home(), &opts).unwrap();
     assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
     assert_eq!(*dead.lock().unwrap(), vec![Verdict::SameKernel]);
+    // The takeover knows that the old writer is dead: no collector needs to wait for `expire` to see it.
+    assert!(!marker.exists(), "the marker of the dead writer is gone");
     assert_eq!(w.head().unwrap().root, commit.root);
 }
 
@@ -608,6 +612,8 @@ fn end_dead_leases_ends_a_dead_lease_of_this_kernel() {
     let ended = BranchLog::end_dead_leases(&s, &["b"], &DirHome::with_ids(&local, ids(7)), Some(STORE), Some(no_wait)).unwrap();
     assert_eq!(ended, vec![true]);
     assert!(!s.branch_leased("b").unwrap());
+    let markers = std::fs::read_dir(dir.path().join("store").join("lease")).map_or(0, Iterator::count);
+    assert_eq!(markers, 0, "the marker of the dead writer is gone with its lease");
     s.delete_branch("b").unwrap();
 }
 

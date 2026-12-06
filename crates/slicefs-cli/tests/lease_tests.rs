@@ -492,6 +492,34 @@ fn a_same_host_remount_after_a_kill_is_fast() {
     started.stop();
 }
 
+/// A writer is killed: some files are committed, more are only in the write
+/// log. `slicefs gc` runs and frees what no ref reaches; the lease of the dead
+/// writer and its marker end by the proof, so the round does not wait. The remount replays the log
+/// and every file reads back: the collector does not free what the log needs.
+#[test]
+fn gc_after_a_kill_keeps_what_only_the_write_log_names() {
+    let dir = TempDir::new().unwrap();
+    let store = seeded(dir.path());
+    let local = store.join("local");
+    kill(spawn_writer(dir.path(), &store, &local));
+
+    let lines = Lines::default();
+    let opts = slicefs_cli::gc::GcOptions { lease: lines.setup(), ..Default::default() };
+    let begin = Instant::now();
+    let report = slicefs_cli::gc::gc_report(&store, &opts).unwrap_or_else(|e| panic!("gc after the kill: {e}"));
+    // The proof ends the lease and its marker, so the round does not wait for `expire` (3 s here).
+    assert!(begin.elapsed() < EXPIRE, "gc took {:?}:\n{report}", begin.elapsed());
+    assert!(report.lines().any(|l| l.starts_with("gc: freed ") && l.contains("expired 0;")), "{report}");
+
+    let started = start(&store, &args(&lines), None).unwrap();
+    for i in 0..COMMITTED + LOGGED {
+        assert_eq!(read_file(&started, &file_name(i)), data(10 + i as u64, 50_000), "{}", file_name(i));
+    }
+    assert_eq!(read_file(&started, "a.txt"), b"committed by the seed");
+    assert_eq!(read_file(&started, "big.bin"), data(1, 300_000));
+    started.stop();
+}
+
 #[test]
 fn a_forced_takeover_on_the_same_home_replays_the_journal() {
     let dir = TempDir::new().unwrap();
