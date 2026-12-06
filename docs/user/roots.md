@@ -460,8 +460,8 @@ With `--json`, the command prints `{"id": ..., "target": ...}`.
 ## `slicefs root delete <store> <ref> [--force]`
 
 Deletes one ref and prints its last commit. The command frees no object.
-Object collection is off for now (see [Space and GC](#space-and-gc)), so the
-objects that no other ref holds stay in the store. An exception is the branch that the head of the
+Run `slicefs gc` to free the objects that no other ref holds (see [Space and
+GC](#space-and-gc)). An exception is the branch that the head of the
 store belongs to (on a store that no mount holds): its last commit
 stays the head, and a GC keeps the head. The next mount keeps that state as a
 temporary branch (see [A head that no ref names](#a-head-that-no-ref-names)).
@@ -1400,12 +1400,57 @@ records too, and the next commit of the mount saves them.
 
 ## Space and GC
 
-A command that deletes a ref (`root delete`, `pin rm`, the expiry pass) frees
-no object. Object collection is off until the store engine collector is on
-(phase 41): `slicefs gc` runs the expiry pass only and deletes no object, and
-a mount runs no GC. A store keeps the objects of deleted refs for now. The
-option `root delete --gc` is gone. `mount --gc-interval` is still accepted,
-has no effect, and prints a note when its value is not 0.
+A command that deletes a ref (`root delete`, `pin rm`, the expiry pass) does
+not free an object at once. The engine collector frees the objects that no ref
+and no running mount can reach. The option `root delete --gc` is gone.
+
+Run the collector with `slicefs gc <store> [--grace SECS] [--name-grace SECS]
+[--for SECS]`. The command does these steps:
+
+1. It runs the expiry pass.
+2. It ends the lease of each branch whose writer is dead on this machine.
+3. It runs rounds of the collector until one round does nothing. With `--for`,
+   it then runs rounds for that number of seconds more.
+
+Each round prints one line:
+
+```text
+gc: freed 3 packs, 4228269 bytes; copied 102 bytes; expired 0; names freed 0; damaged 0; missing 0
+```
+
+| Field | Meaning |
+|---|---|
+| `freed` | The packs and bytes that the round deleted. |
+| `copied` | The bytes of live data that the round copied to new packs. |
+| `expired` | The dead writers and readers that the round ended. |
+| `names freed` | The deleted names that can be used again. |
+| `damaged` | The packs that do not read. |
+| `missing` | The live objects that no pack has. |
+
+The options are:
+
+- `--grace SECS`: the time between the choice of a pack and its delete. The
+  default is 0. A reader with no hold can go on that long after its ref is
+  deleted.
+- `--name-grace SECS`: the time that the name of a deleted tag or branch stays
+  taken. The default is 24 hours.
+- `--for SECS`: the time to go on with rounds after a round did nothing.
+
+The command takes no lock. It is safe when a mount of this machine or of
+another machine runs. When another collector runs, the round prints `gc:
+another collector runs; this round is skipped`. This is not an error. The
+command refuses to run only when a reader that holds nothing runs: a read-only
+mount of a store that this release can only read, or `slicefs rehash`. The
+exit status is 1 when a pack does not read or a live object has no pack. Then
+run `slicefs scrub`.
+
+A mount can run the collector. `slicefs mount --gc-interval SECS` runs one
+round every SECS seconds, in a thread. The value 0 is the default, and it
+means off. Only a mount that writes runs the thread. A tag mount, a pin mount
+and a read-only mount do not run it. The thread prints a line only when a round
+does work, when another collector runs, or when a round fails. After a failed
+round, the store is whole, and the next round goes on. An unmount does not wait
+for a round that runs.
 
 A pin keeps all files of its commit through every GC, also when the branch that
 made the commit has new commits.

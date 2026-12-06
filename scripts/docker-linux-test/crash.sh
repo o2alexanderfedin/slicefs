@@ -356,7 +356,7 @@ check_round(){
   [ $tot -ge 10 ] || void="only $tot operations in all (ops=$OPS)"
   n1=$(wc -l < $W/mount.log)
   COM=$(sed -n "$((N0 + 1)),${n1}p" $W/mount.log | grep -c '\[commit-timer\] committed:')
-  GCS=$(sed -n "$((N0 + 1)),${n1}p" $W/mount.log | grep -c '\[slicefs-gc\]')
+  GCS=$(sed -n "$((N0 + 1)),${n1}p" $W/mount.log | grep -c '^gc: freed ')
   cp -a $W/store $W/crashed || { RES=FAIL; WHY="copy of the crashed store"; return; }
   # A scratch copy for the commit rule of refs-check: root log may write
   # lock files, so the kept copy `crashed` stays as the crash left it.
@@ -444,6 +444,9 @@ check_round(){
   if [ $RES = PASS ] && [ -z "$void" ]; then
     timeout -s KILL $LIM_GC $B gc $W/store >$W/gc.out 2>&1; c=$?
     if [ $c -eq 0 ]; then GCR=ok; elif [ $c -eq 137 ]; then GCR=hang; RES=HANG; WHY=gc; else GCR=bad; RES=FAIL; WHY="gc status $c: $(tail -1 $W/gc.out)"; fi
+    # A round that shows a pack that does not read, or a live object that no
+    # pack has, is a failure (the command says so with status 1 too).
+    if grep -Eq '^gc: freed .*(damaged|missing) [1-9]' $W/gc.out; then GCR=bad; [ $RES = PASS ] && { RES=FAIL; WHY="gc: $(grep -m1 -E '(damaged|missing) [1-9]' $W/gc.out)"; }; fi
   fi
   MIB=$(du -sm $W/store | cut -f1)
   [ $RES = PASS ] && [ -n "$void" ] && { RES=VOID; WHY=$void; }
@@ -665,7 +668,7 @@ soak_cycle(){
   wait $HP; HP=
   n1=$(wc -l < $W/mount.log)
   COM=$(sed -n "$((N0 + 1)),${n1}p" $W/mount.log | grep -c '\[commit-timer\] committed:')
-  GCS=$(sed -n "$((N0 + 1)),${n1}p" $W/mount.log | grep -c '\[slicefs-gc\]')
+  GCS=$(sed -n "$((N0 + 1)),${n1}p" $W/mount.log | grep -c '^gc: freed ')
   # The memory check. An empty sample is a FAIL, not a pass.
   HWM=$(cat $W/hwm.last 2>/dev/null)
   case $HWM in
