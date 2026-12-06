@@ -10,7 +10,19 @@
 #             name, m1), copies the tree, compares the tree hash with the source, unmounts
 #   m2-read   m2 mounts the branch m1 read-only, compares the tree hash, and checks that a
 #             write fails with a read-only error
-# The last line is "TWO ok server=<s> tree=<t> hash=<h>", or "TWO FAILED step=<name>: <reason>"
+#   kill      m1 writes and commits 20 files, starts a large write, and the host runs
+#             docker kill on the m1 container, then docker compose start m1 (the volume
+#             /local with the write log stays)
+#   kill-remount  m1 mounts its branch again, with no --force-takeover: the mount must be up
+#             in under 60 s and the 20 files and the tree must read back
+#   follow    m2 mounts the branch m1 read-only with --follow-interval 2 and keeps a file open;
+#             m1 changes that file, adds a file and commits; m2 must show the new file within
+#             10 s, and the open file must keep its old bytes
+#   packs     the number of packs of the store before the copy and at the end (the pack count
+#             of research pitfall 4), and the peak memory (VmHWM) of each daemon, which must
+#             stay below 512 MiB
+# The last line is "TWO ok server=<s> tree=<t> hash=<h> remount_s=<n> follow_s=<n> packs_before=<n>
+# packs_after=<n> m1_peak_rss_mib=<n> m2_peak_rss_mib=<n>", or "TWO FAILED step=<name>: <reason>"
 # with exit 1. The script writes that last line to target/two-machine/<server>-<tree>.result
 # (an older file of the same server and tree goes away first).
 # Env: TREE          boost (default; the Boost data volume of boost-docker.sh fetch, read only)
@@ -59,13 +71,27 @@ mount_bg() {
   gfail mount "no mount point in 60 s ($*): $(tail -n 5 "$log" | tr '\n' ' ')"
 }
 
+# rss_note: keep the largest VmHWM (KiB) of the daemon in /shared/<host>.rss. The high-water
+# mark only grows, so the last look before the daemon ends gives its peak.
+rss_note() {
+  local kb cur=0 f; f=/shared/$(hostname).rss
+  kb=$(awk '/^VmHWM:/{print $2}' "/proc/$MP/status" 2>/dev/null) || true
+  [ -n "$kb" ] || return 0
+  [ -f "$f" ] && cur=$(cat "$f")
+  [ "$kb" -le "$cur" ] || echo "$kb" >"$f"
+  return 0
+}
+
 # Unmount, wait for the daemon (it commits first; up to 15 min), wait for the mount point to go.
+# The peak memory is read before the unmount and on each look at the daemon, because the
+# commit at the end uploads the packs.
 unmount_wait() {
   local i
+  rss_note
   if ! timeout -s KILL 60 "$B" "${G[@]}" unmount "$MNT" >/dev/null 2>&1; then
     fusermount -u "$MNT" 2>/dev/null || { gfail unmount "unmount of $MNT failed"; return 1; }
   fi
-  for i in $(seq 1 1800); do kill -0 "$MP" 2>/dev/null || break; sleep 0.5; done
+  for i in $(seq 1 1800); do kill -0 "$MP" 2>/dev/null || break; rss_note; sleep 0.5; done
   if kill -0 "$MP" 2>/dev/null; then kill -9 "$MP" 2>/dev/null || true; gfail unmount "the daemon did not exit in 15 min"; return 1; fi
   wait "$MP" || { MP=; gfail unmount "the daemon ended with an error status"; return 1; }
   MP=
@@ -81,6 +107,20 @@ guest_cleanup() {
 
 # The hash of a tree: the sha256 of every regular file, sorted, then hashed again.
 tree_hash() { (cd "$1" && find . -type f -print0 | xargs -0 -P 8 -n 200 sha256sum | LC_ALL=C sort | sha256sum | cut -d' ' -f1); }
+
+# The number of packs of the store (the field packs of `slicefs stats`).
+store_packs() { "$B" "${G[@]}" --json stats "$STORE" 2>/dev/null | jq -r '.packs'; }
+
+# wait_file <path> <seconds>: wait for a file of the other machine; stop at once when a step has failed.
+wait_file() {
+  local i
+  for i in $(seq 1 $(($2 * 5))); do
+    [ -f "$1" ] && return 0
+    [ -f /shared/failed ] && return 1
+    sleep 0.2
+  done
+  return 1
+}
 
 # gen <seed> <bytes>: repeatable data that does not compress.
 gen() { head -c "$2" <(openssl enc -aes-256-ctr -pass "pass:$1" -pbkdf2 -nosalt </dev/zero 2>/dev/null); }
@@ -116,6 +156,8 @@ guest_write() {
   echo "$h0" >/shared/hash
   rm -rf /tmp/seed; mkdir -p /tmp/seed; echo seed-file >/tmp/seed/seed.txt
   "$B" "${G[@]}" seed "$STORE" /tmp/seed >/tmp/seed.log 2>&1 || { gfail seed "$(tail -n 3 /tmp/seed.log | tr '\n' ' ')"; return 1; }
+  store_packs >/shared/packs_before
+  [ -s /shared/packs_before ] || { gfail packs "slicefs stats gave no pack count"; return 1; }
   mount_bg /tmp/m1-mount.log || return 1
   mkdir -p "$MNT/tree"
   t0=$SECONDS
@@ -140,10 +182,106 @@ guest_read() {
   echo "TWO ok step=m2-read hash=$h"
 }
 
+# On m1: write 20 files and commit them, start a large write, tell the driver, wait for docker kill.
+guest_kill() {
+  trap guest_cleanup EXIT
+  local i size
+  mount_bg /tmp/m1-kill-mount.log --commit-interval 0 || return 1
+  mkdir -p "$MNT/kill" "$MNT/follow"
+  for i in $(seq 1 20); do
+    gen "kill-$i" $((30000 + i * 1000)) | dd of="$MNT/kill/f$i.bin" conv=fsync status=none || { gfail kill "write of file $i"; return 1; }
+  done
+  gen old 4194304 | dd of="$MNT/follow/old.bin" bs=1M conv=fsync status=none || { gfail kill "write of old.bin"; return 1; }
+  timeout -s KILL 300 "$B" "${G[@]}" root commit "$STORE" -m before-kill >/tmp/kill-commit.log 2>&1 \
+    || { gfail kill "the commit before the kill failed: $(tail -n 2 /tmp/kill-commit.log | head -c 300 | tr '\n' ' ')"; return 1; }
+  # A large write that is still running when the container dies: 1 MiB at a time, 400 MiB at most.
+  ( for i in $(seq 1 400); do dd if=/dev/urandom bs=1M count=1 status=none >>"$MNT/big.bin" || exit 1; sleep 0.05; done ) &
+  for i in $(seq 1 300); do
+    size=$(stat -c %s "$MNT/big.bin" 2>/dev/null || echo 0)
+    [ "$size" -ge 4194304 ] && break
+    sleep 0.2
+  done
+  [ "$size" -ge 4194304 ] || { gfail kill "the large write did not start"; return 1; }
+  rss_note
+  touch /shared/kill-ready
+  for i in $(seq 1 600); do [ -f /shared/failed ] && return 1; sleep 1; done
+  gfail kill "the container was not killed in 10 min"
+}
+
+# On m1, after the restart: mount the same branch with no force, time it, read everything back; then
+# change a file that m2 holds open, add a file and commit.
+guest_remount() {
+  trap guest_cleanup EXIT
+  local i h t1 at_once=no
+  mount_bg /tmp/m1-remount-mount.log --commit-interval 0 || return 1
+  [ "$MOUNT_MS" -lt 60000 ] || { gfail kill-remount "the remount took $MOUNT_MS ms"; return 1; }
+  echo "$MOUNT_MS" >/shared/remount_ms
+  grep -q 'taking it at once' /tmp/m1-remount-mount.log && at_once=yes
+  for i in $(seq 1 20); do
+    cmp -s <(gen "kill-$i" $((30000 + i * 1000))) "$MNT/kill/f$i.bin" || { gfail kill-remount "file kill/f$i.bin reads back wrong"; return 1; }
+  done
+  cmp -s <(gen old 4194304) "$MNT/follow/old.bin" || { gfail kill-remount "follow/old.bin reads back wrong"; return 1; }
+  h=$(tree_hash "$MNT/tree")
+  [ "$h" = "$(cat /shared/hash)" ] || { gfail kill-remount "tree hash after the remount $h"; return 1; }
+  echo "TWO ok step=kill-remount remount_ms=$MOUNT_MS at_once=$at_once machine_id=$([ -e /etc/machine-id ] && echo yes || echo no) files=20"
+  wait_file /shared/m2-ready 900 || { gfail follow "m2 is not ready"; return 1; }
+  gen new 4194304 >"$MNT/follow/old.bin" || { gfail follow "write of old.bin"; return 1; }
+  echo new >"$MNT/follow/new.txt" || { gfail follow "write of new.txt"; return 1; }
+  sync
+  timeout -s KILL 300 "$B" "${G[@]}" root commit "$STORE" -m follow >/tmp/follow-commit.log 2>&1 \
+    || { gfail follow "the commit failed: $(tail -n 2 /tmp/follow-commit.log | head -c 300 | tr '\n' ' ')"; return 1; }
+  t1=$(date +%s%N)
+  echo "$t1" >/shared/m1-committed
+  wait_file /shared/m2-done 300 || { gfail follow "m2 did not finish"; return 1; }
+  unmount_wait
+}
+
+# On m2: mount the branch m1 read-only with a follow interval of 2 s, keep a file open, wait for the
+# next commit of m1, and time how long the new file takes to show.
+guest_follow() {
+  trap guest_cleanup EXIT
+  local i t1 t2 ms
+  mount_bg /tmp/m2-follow-mount.log --read-only --branch m1 --follow-interval 2 || return 1
+  [ -f "$MNT/follow/old.bin" ] || { gfail follow "follow/old.bin is not in the branch that m2 sees"; return 1; }
+  exec 3<"$MNT/follow/old.bin"
+  touch /shared/m2-ready
+  wait_file /shared/m1-committed 900 || { gfail follow "m1 did not commit"; return 1; }
+  t1=$(cat /shared/m1-committed)
+  for i in $(seq 1 300); do
+    [ "$(cat "$MNT/follow/new.txt" 2>/dev/null)" = new ] && break
+    sleep 0.1
+  done
+  t2=$(date +%s%N)
+  ms=$(( (t2 - t1) / 1000000 )); [ "$ms" -ge 0 ] || ms=0
+  [ "$(cat "$MNT/follow/new.txt" 2>/dev/null)" = new ] || { gfail follow "the new file did not show in 30 s"; return 1; }
+  [ "$ms" -le 10000 ] || { gfail follow "the new file showed after $ms ms; the limit is 10000"; return 1; }
+  cmp -s <(gen new 4194304) "$MNT/follow/old.bin" || { gfail follow "a new open of old.bin does not read the new commit"; return 1; }
+  # A block that no read of the open descriptor touched before: the commit it was opened on.
+  cmp -s <(dd bs=4096 skip=500 count=1 status=none <&3) <(gen old 4194304 | dd bs=4096 skip=500 count=1 status=none) \
+    || { gfail follow "the open descriptor reads other bytes than the commit it was opened on"; return 1; }
+  exec 3<&-
+  echo "$ms" >/shared/follow_ms
+  touch /shared/m2-done
+  unmount_wait || return 1
+  echo "TWO ok step=follow follow_ms=$ms"
+}
+
+# On m1, with no mount: the pack count at the end.
+guest_stats() {
+  local n; n=$(store_packs)
+  [ -n "$n" ] || { gfail packs "slicefs stats gave no pack count"; return 1; }
+  echo "$n" >/shared/packs_after
+  echo "TWO ok step=packs before=$(cat /shared/packs_before) after=$n"
+}
+
 # A step of the in-container work, for the driver.
 case "${1:-}" in
   guest-write) guest_write; exit $? ;;
   guest-read) guest_read; exit $? ;;
+  guest-kill) guest_kill; exit $? ;;
+  guest-remount) guest_remount; exit $? ;;
+  guest-follow) guest_follow; exit $? ;;
+  guest-stats) guest_stats; exit $? ;;
 esac
 
 # ---- On the host ------------------------------------------------------------
@@ -203,7 +341,7 @@ main() {
   docker volume create "$SLICEFS_CARGO_VOL" >/dev/null </dev/null
   docker volume create "$BOOST_VOL" >/dev/null </dev/null
   "${COMPOSE[@]}" down -v --remove-orphans -t 2 </dev/null >/dev/null 2>&1 || true
-  local start=$SECONDS jobs=""
+  local start=$SECONDS jobs="" w
   "${COMPOSE[@]}" up -d </dev/null >/dev/null || die setup "compose up"
   [ -n "${CARGO_BUILD_JOBS:-}" ] && jobs="-j $CARGO_BUILD_JOBS"
   # shellcheck disable=SC2086
@@ -213,7 +351,33 @@ main() {
   local w=$((45 - (SECONDS - start))); [ $w -le 0 ] || sleep "$w"
   gexec slicefs2m-m1 guest-write || die m1-copy "the step failed"
   gexec slicefs2m-m2 guest-read || die m2-read "the step failed"
-  FINAL="TWO ok server=$SERVER tree=$TREE hash=$(docker exec slicefs2m-m2 cat /shared/hash </dev/null)"
+
+  # The kill: m1 runs in the background; when it says that its write runs, the container is killed.
+  local kp fp i
+  gexec slicefs2m-m1 guest-kill & kp=$!
+  for i in $(seq 1 1200); do
+    docker exec slicefs2m-m2 test -f /shared/kill-ready </dev/null 2>/dev/null && break
+    kill -0 "$kp" 2>/dev/null || break
+    sleep 0.5
+  done
+  docker exec slicefs2m-m2 test -f /shared/kill-ready </dev/null 2>/dev/null || { wait "$kp" || true; die kill "m1 did not reach the large write"; }
+  docker kill slicefs2m-m1 </dev/null >/dev/null || die kill "docker kill"
+  wait "$kp" || true
+  "${COMPOSE[@]}" start m1 </dev/null >/dev/null 2>&1 || die kill-remount "compose start m1"
+  start=$SECONDS
+  # m2 follows while m1 restarts; the remount waits until the container is 45 s old.
+  gexec slicefs2m-m2 guest-follow & fp=$!
+  w=$((45 - (SECONDS - start))); [ $w -le 0 ] || sleep "$w"
+  gexec slicefs2m-m1 guest-remount || { wait "$fp" || true; die kill-remount "the step failed"; }
+  wait "$fp" || die follow "the step failed"
+  gexec slicefs2m-m1 guest-stats || die packs "the step failed"
+
+  local m1 m2 rs
+  shared() { docker exec slicefs2m-m2 cat "/shared/$1" </dev/null; }
+  m1=$(( $(shared m1.rss) / 1024 )); m2=$(( $(shared m2.rss) / 1024 ))
+  [ "$m1" -lt 512 ] && [ "$m2" -lt 512 ] || die rss "peak memory of a daemon: m1 $m1 MiB, m2 $m2 MiB; the limit is 512 MiB"
+  rs=$(awk -v a="$(shared remount_ms)" -v b="$(shared follow_ms)" 'BEGIN { printf "remount_s=%.2f follow_s=%.1f", a / 1000, b / 1000 }')
+  FINAL="TWO ok server=$SERVER tree=$TREE hash=$(shared hash) $rs packs_before=$(shared packs_before) packs_after=$(shared packs_after) m1_peak_rss_mib=$m1 m2_peak_rss_mib=$m2"
   echo "$FINAL"
 }
 
