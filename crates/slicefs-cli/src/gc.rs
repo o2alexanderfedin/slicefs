@@ -57,31 +57,42 @@ impl GcOptions {
     }
 }
 
-/// Bytes of all files under `path`: (apparent size, allocated on disk).
-pub fn store_usage(path: &Path) -> (u64, u64) {
-    use std::os::unix::fs::MetadataExt;
-    let mut sum = (0, 0);
-    let mut todo = vec![path.to_path_buf()];
-    while let Some(dir) = todo.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let Ok(m) = std::fs::symlink_metadata(e.path()) else { continue };
-            if m.is_dir() {
-                todo.push(e.path());
-            } else if m.is_file() {
-                sum.0 += m.len();
-                sum.1 += m.blocks() * 512;
-            }
-        }
-    }
-    sum
+/// The size of a store as its pack list gives it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StoreSize {
+    /// The bytes of all packs.
+    pub bytes: u64,
+    /// The number of packs.
+    pub packs: u64,
 }
 
-/// "store disk usage: before A bytes (B allocated), after C bytes (D allocated)".
-pub fn usage_line(before: (u64, u64), after: (u64, u64)) -> String {
+/// The size of the store at `path`: the sum of the lengths in the pack list of
+/// the engine (`SharedPacks::each`, one page in memory at a time). A file in
+/// the folder that is no pack is not counted, and a store on S3 has the same
+/// answer from the same call.
+///
+/// # Errors
+///
+/// The list of the packs fails.
+pub fn store_usage(path: &Path) -> std::io::Result<StoreSize> {
+    let store = chunk_store::engine::dir_store(path).map_err(std::io::Error::other)?;
+    let mut size = StoreSize::default();
+    store
+        .packs
+        .each(&mut |l| {
+            size.bytes += l.len;
+            size.packs += 1;
+            Ok(())
+        })
+        .map_err(|e| std::io::Error::other(format!("the list of the packs: {e}")))?;
+    Ok(size)
+}
+
+/// "store disk usage: before A bytes (N packs), after C bytes (M packs)".
+pub fn usage_line(before: StoreSize, after: StoreSize) -> String {
     format!(
-        "store disk usage: before {} bytes ({} allocated), after {} bytes ({} allocated)",
-        before.0, before.1, after.0, after.1
+        "store disk usage: before {} bytes ({} packs), after {} bytes ({} packs)",
+        before.bytes, before.packs, after.bytes, after.packs
     )
 }
 
@@ -111,7 +122,7 @@ fn gc_with(store_path: &Path, opts: &GcOptions, say: &mut dyn FnMut(&str)) -> Re
     crate::header::check(store_path, crate::header::Want::Write)?;
     crate::header::refuse_beside_readers(store_path)?;
 
-    let before = store_usage(store_path);
+    let before = store_usage(store_path)?;
 
     // The expiry pass (PIN-02). A failure of the pass (for example a full
     // disk) is a note on stderr, not an error of the command.
@@ -136,7 +147,7 @@ fn gc_with(store_path: &Path, opts: &GcOptions, say: &mut dyn FnMut(&str)) -> Re
 
     let store = crate::content::collector_store(store_path, &opts.lease)?;
     let total = crate::collector::run_rounds(&store, &opts.collect_options(), opts.stay, say).map_err(|e| format!("gc: {e}"))?;
-    say(&usage_line(before, store_usage(store_path)));
+    say(&usage_line(before, store_usage(store_path)?));
     if total.damaged > 0 || total.missing > 0 {
         return Err(format!("gc: {} packs do not read and {} live objects have no pack: run slicefs scrub", total.damaged, total.missing).into());
     }

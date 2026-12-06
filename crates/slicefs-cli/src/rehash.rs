@@ -586,7 +586,7 @@ fn copy_and_switch(
     // journal of the source (the same branch name) is in `--local-dir` itself.
     let copy_local = crate::host::selected_local().map(|d| d.join("rehash-copy"));
     let (cs_dst, log) = content::open_copy_target(dst, &crate::host::selected_branch()?, copy_local.as_deref())?;
-    let before = gc::store_usage(args.src);
+    let before = gc::store_usage(args.src)?;
     let map_dir = dst.join(REHASH_TMP_DIR);
     let mut on_stats = |s: &Stats| progress(&copy_line(s));
     let opts = RehashOptions {
@@ -669,7 +669,7 @@ fn copy_and_switch(
     drop(log);
     cs_dst.close()?;
     drop(cs_dst);
-    let after = gc::store_usage(dst);
+    let after = gc::store_usage(dst)?;
     let name = target.name();
     let lines = [
         format!("Rehash to {name}, chunk profile {profile}: {} roots ({} refs), copied into {}.", stats.roots_total, infos.len(), dst.display()),
@@ -677,8 +677,8 @@ fn copy_and_switch(
         format!("Written: {} values; objects put: {} ({} bytes before compression).", stats.values_written, stats.objects_written, stats.stored_bytes_written),
         format!("Stale refcount rows dropped: {}. The source store was not changed.", stats.stale_refcounts),
         format!(
-            "store disk usage: source {} bytes ({} allocated), copy {} bytes ({} allocated)",
-            before.0, before.1, after.0, after.1
+            "store disk usage: source {} bytes ({} packs), copy {} bytes ({} packs)",
+            before.bytes, before.packs, after.bytes, after.packs
         ),
     ];
     Ok(lines.join("\n"))

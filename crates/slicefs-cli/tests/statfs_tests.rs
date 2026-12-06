@@ -334,3 +334,34 @@ fn test_logical_bytes_decremented_on_delete() {
         before
     );
 }
+
+// ── The free space of a directory store ───────────────────────────────────────
+
+/// A store in a directory reports the space of the disk that holds the
+/// directory: the numbers of `statvfs` on it (not a size that the packs add up
+/// to).
+#[test]
+fn a_directory_store_reports_the_free_space_of_its_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
+    let meta = DictMetadataStore::new(io.clone());
+    let fs = SliceFsFilesystem::new(meta, io, Some(dir.path().to_path_buf()));
+    let (blocks, bfree, bavail, _files, _ffree, bsize) = fs.test_statfs_values();
+
+    // SAFETY: `statvfs` is a plain C struct; all zero bytes is a valid value.
+    let mut sv: libc::statvfs = unsafe { std::mem::zeroed() };
+    let path = std::ffi::CString::new(dir.path().to_str().unwrap()).unwrap();
+    // SAFETY: `path` is a NUL-terminated path that lives for the call; `sv` is a
+    // valid, writable out pointer.
+    assert_eq!(unsafe { libc::statvfs(path.as_ptr(), &mut sv) }, 0);
+    assert!(blocks > 0 && bsize >= 512, "{blocks} blocks of {bsize}");
+    assert_eq!(blocks, sv.f_blocks as u64, "the size of the disk");
+    assert_eq!(u64::from(bsize), sv.f_frsize as u64);
+    // The free numbers move a little while the test runs: they stay in range.
+    assert!(bfree <= blocks && bavail <= bfree, "{bavail} <= {bfree} <= {blocks}");
+
+    // A write to the store does not change the size of the disk.
+    std::fs::write(dir.path().join("big"), vec![1u8; 1 << 20]).unwrap();
+    let (blocks2, ..) = fs.test_statfs_values();
+    assert_eq!(blocks2, blocks);
+}

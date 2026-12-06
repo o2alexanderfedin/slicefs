@@ -143,7 +143,13 @@ fn test_gc_report_has_the_expiry_line_the_round_lines_and_the_store_size() {
     assert!(rounds.len() >= 2 && rounds[0].starts_with("gc: freed 1 packs, "), "the first round frees the pack of the dead entry: {report}");
     assert_eq!(rounds.last(), Some(&"gc: freed 0 packs, 0 bytes; copied 0 bytes; expired 0; names freed 0; damaged 0; missing 0"), "{report}");
     let line = report.lines().find(|l| l.starts_with("store disk usage: before ")).unwrap_or_else(|| panic!("{report}"));
-    assert!(line.contains(" allocated), after ") && line.ends_with(" allocated)"), "{line}");
+    // The size comes from the pack list of the engine: bytes and packs. The
+    // first round freed the pack of the dead entry and copied what was live, so
+    // the bytes go down (the number of packs can stay).
+    assert!(line.contains(" packs), after ") && line.ends_with(" packs)"), "{line}");
+    let nums: Vec<u64> = line.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).map(|n| n.parse().unwrap()).collect();
+    assert_eq!(nums.len(), 4, "{line}");
+    assert!(nums[2] < nums[0] && nums[1] > 0 && nums[3] > 0, "the bytes went down: {line}");
     assert!(!report.contains("collection is off"), "{report}");
 }
 
