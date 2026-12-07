@@ -72,20 +72,19 @@ pub(crate) fn recovery_line(stats: &ReplayStats, branch: &str) -> String {
     format!("Replayed {} request(s) from the write log of the branch {branch} ({} skipped).", stats.applied, stats.skipped)
 }
 
-/// Replay the pending write log of the branch onto its own owner and commit
-/// it (MNT-03), for `root commit` on a store that no mount holds: it opens
-/// the branch (the writer lease and the journal), and `mount::recover_pending`
-/// does the work, so a command and a mount recover the same way. A branch with
-/// no request in its journal does nothing and returns `None`. The lease is the
-/// fence: a writer of the branch (a mount on this or another machine) makes
-/// the open fail with `BranchBusy`.
+/// Replay the pending write log of the branch `branch` onto its own owner and
+/// commit it (MNT-03), for `root commit` and `root keep` on a store that no
+/// mount holds: it opens the branch (the writer lease and the journal), and
+/// `mount::recover_pending` does the work, so a command and a mount recover the
+/// same way. A branch with no request in its journal does nothing and returns
+/// `None`. The lease is the fence: a writer of the branch (a mount on this or
+/// another machine) makes the open fail with `BranchBusy`.
 ///
 /// On a replay or commit error the file system is closed with no commit and
 /// the error is returned; the log stays for the next start. The caller reads
 /// the branch again afterwards.
-pub(crate) fn recover_pending_log(store: &Path, opts: &RecoverOpts) -> Result<Option<Recovered>, Box<dyn Error>> {
-    let branch = crate::host::selected_branch()?;
-    let (io, log) = crate::mount::open_branch_io(store, &branch, crate::host::selected_local().as_deref(), opts.hash, opts.meta_cache_size, Some(opts.zstd_level))?;
+pub(crate) fn recover_pending_log(store: &Path, branch: &str, opts: &RecoverOpts) -> Result<Option<Recovered>, Box<dyn Error>> {
+    let (io, log) = crate::mount::open_branch_io(store, branch, crate::host::selected_local().as_deref(), opts.hash, opts.meta_cache_size, Some(opts.zstd_level))?;
     let cs = Arc::clone(io.lock().unwrap().store());
     let state = crate::mount::read_branch_state(&cs, cs.branch_head().as_ref(), Some(&log));
     let recovered = match state {
@@ -206,7 +205,7 @@ pub(crate) fn drop_temp(store: &Path, temp: &RefInfo) {
 pub(crate) fn kept_note(store: &Path, temp: &RefInfo, why: &str) -> String {
     let ends = temp.expires_at().map_or_else(|| "has no end time".to_owned(), |t| format!("ends {}", crate::roots::utc(t)));
     format!(
-        "note: temporary branch {} was kept: {why}; the next mount of the commit starts a new one; this one {ends}; keep it with: slicefs root keep {} {} --name NAME",
+        "note: temporary branch {} was kept: {why}; the next mount of the commit starts a new one; this one {ends}; keep it, with the writes in its write log on this machine, with: slicefs root keep {} {} --name NAME",
         temp.id,
         store.display(),
         temp.id
@@ -217,9 +216,9 @@ pub(crate) fn kept_note(store: &Path, temp: &RefInfo, why: &str) -> String {
 /// After a clean unmount (the shutdown ran and its final commit worked) the
 /// branch is deleted and [`TempEnd::Removed`] has its final commit. Else it
 /// stays ([`TempEnd::Kept`], with the note of [`kept_note`] on stderr). No mount
-/// opens a temporary branch again, so the write log of a crash on it is not
-/// replayed; `root keep` keeps its last commit, and the expiry pass removes the
-/// branch when it ends. It never panics: the stop must
+/// opens a temporary branch again: `root keep` on this machine replays the
+/// write log of a crash on it, commits it and keeps that commit, and the
+/// expiry pass removes the branch when it ends. It never panics: the stop must
 /// release the locks.
 ///
 /// The writer must have given the lease back (the file system was dropped), or

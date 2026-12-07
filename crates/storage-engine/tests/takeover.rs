@@ -458,6 +458,127 @@ mod virtual_time {
         assert!(seen.windows(2).all(|p| p[0].waited < p[1].waited));
         assert_eq!(seen.last().unwrap().waited, s.t.expire);
     }
+    /// WR-01 of the Phase 41 review: a live clone (the same machine id,
+    /// another boot) whose renewals land 3 s late is not evicted. Its renew
+    /// thread starts a renewal `renew_every` after the last one ended, and the
+    /// calls of a renewal take 3 s before the record changes.
+    #[test]
+    fn a_live_clone_whose_renewals_land_late_is_not_evicted() {
+        let (s, clock) = world();
+        let home = MemHome::new(1);
+        let (w, log) = open(&s, &home, &OpenOptions::default()).unwrap();
+        let w = Arc::new(w);
+        let a = log.append(b"a").unwrap();
+        let root = w.put(b"data").unwrap();
+        log.commit(&w, root, 0, b"", Some(a)).unwrap();
+        let clone = MemHome::new(1).with_boot(2);
+        // The writer has just renewed: the worst time for the watch.
+        w.renew().unwrap();
+        let late = Duration::from_secs(3).as_nanos() as u64;
+        let every = s.t.renew_every().as_nanos() as u64;
+        let start = Arc::new(AtomicU64::new(every));
+        let live = {
+            let (w, start) = (w.clone(), start.clone());
+            move |now: Duration| {
+                let now = now.as_nanos() as u64;
+                if now >= start.load(Ordering::SeqCst) + late {
+                    w.renew().unwrap();
+                    start.store(now + every, Ordering::SeqCst);
+                }
+            }
+        };
+        let (opts, told, _) = dead_ones();
+        let e = clock.beside(live, || open(&s, &clone, &opts));
+        assert!(matches!(e, Err(Error::BranchBusy)), "the live clone was evicted: {:?}", e.map(|_| ()));
+        assert!(told.lock().unwrap().is_empty(), "no takeover");
+        let a = log.append(b"b").unwrap();
+        let root = w.put(b"more").unwrap();
+        log.commit(&w, root, 0, b"", Some(a)).unwrap();
+    }
+
+    /// Values whose swaps of tags (`Space::Name`) wait at a gate until the
+    /// test opens it. `entered` gets one message for each swap that waits.
+    struct GatedNames {
+        inner: Arc<MemShared>,
+        open: Mutex<bool>,
+        opened: std::sync::Condvar,
+        entered: Mutex<std::sync::mpsc::Sender<()>>,
+    }
+
+    /// No wait of these tests is longer than this.
+    const LIMIT: Duration = Duration::from_secs(60);
+
+    impl GatedNames {
+        fn open_gate(&self) {
+            *self.open.lock().unwrap() = true;
+            self.opened.notify_all();
+        }
+    }
+
+    impl storage::Values for GatedNames {
+        fn get(&self, space: storage::Space, key: &str) -> storage::Result<Option<(Vec<u8>, storage::Version)>> {
+            self.inner.get(space, key)
+        }
+        fn swap(&self, space: storage::Space, key: &str, expected: Option<&storage::Version>, new: &[u8]) -> storage::Result<storage::Version> {
+            if space == storage::Space::Name {
+                let _ = self.entered.lock().unwrap().send(());
+                let open = self.open.lock().unwrap();
+                let (open, _) = self.opened.wait_timeout_while(open, LIMIT, |o| !*o).unwrap();
+                assert!(*open, "the test opens the gate");
+            }
+            self.inner.swap(space, key, expected, new)
+        }
+        fn remove(&self, space: storage::Space, key: &str) -> storage::Result<()> {
+            storage::Values::remove(&*self.inner, space, key)
+        }
+        fn remove_if(&self, space: storage::Space, key: &str, version: &storage::Version) -> storage::Result<()> {
+            self.inner.remove_if(space, key, version)
+        }
+        fn list(&self, space: storage::Space, prefix: &str, after: Option<&str>, limit: usize) -> storage::Result<Vec<(String, u64)>> {
+            self.inner.list(space, prefix, after, limit)
+        }
+    }
+
+    /// WR-01 of the Phase 41 review: a renewal does not wait behind the tag
+    /// call of a publish (a backend call on another key). While the tag call
+    /// of the branch writer waits, a renewal swaps the lease record.
+    #[test]
+    fn a_renewal_does_not_wait_behind_a_tag_call() {
+        let m = Arc::new(MemShared::new());
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let gated = Arc::new(GatedNames { inner: m.clone(), open: Mutex::new(false), opened: std::sync::Condvar::new(), entered: Mutex::new(entered) });
+        let s = Store::new(m, gated.clone(), std::env::temp_dir());
+        let home = MemHome::new(1);
+        let (w, _log) = open(&s, &home, &OpenOptions::default()).unwrap();
+        let w = Arc::new(w);
+        let root = w.put(b"data").unwrap();
+        let publisher = {
+            let w = w.clone();
+            std::thread::spawn(move || w.publish("t1", root, 0, b""))
+        };
+        entered_rx.recv_timeout(LIMIT).expect("the publish makes its tag");
+        let before = s.values.get(storage::Space::Branch, "b").unwrap().unwrap().1;
+        let (done, done_rx) = std::sync::mpsc::channel();
+        let renewer = {
+            let w = w.clone();
+            std::thread::spawn(move || {
+                let r = w.renew();
+                let _ = done.send(());
+                r
+            })
+        };
+        // A renewal that waits behind the tag call ends only when the gate opens.
+        let renewed = done_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        let after = s.values.get(storage::Space::Branch, "b").unwrap().unwrap().1;
+        gated.open_gate();
+        renewer.join().unwrap().unwrap();
+        let tag = publisher.join().unwrap().unwrap();
+        assert!(renewed, "the renewal waited behind the tag call");
+        assert_ne!(before, after, "the renewal changed the lease record while the tag call waited");
+        assert_eq!(s.tag("t1").unwrap(), tag);
+        // The lease forgot the tag: a takeover finishes nothing.
+        w.renew().unwrap();
+    }
 }
 
 /// Copies a directory and all that is in it.
@@ -627,6 +748,7 @@ fn end_dead_leases_leaves_a_live_writer() {
     let ended = BranchLog::end_dead_leases(&s, &["b"], &DirHome::with_ids(&local, ids(7)), Some(STORE), None).unwrap();
     assert_eq!(ended, vec![false], "the journal lock of a live writer is busy");
     assert!(s.branch_leased("b").unwrap());
+
 }
 
 #[test]

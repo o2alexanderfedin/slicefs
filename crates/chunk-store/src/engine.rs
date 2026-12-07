@@ -202,9 +202,12 @@ fn unlock<T>(r: std::sync::LockResult<T>) -> T {
 /// the default hasher and tuning: the caller sets the hasher of the store
 /// (`Store::hasher`) before it reads or writes an object. The front
 /// ([`ChunkStore::open`]) and the store header (`slicefs-cli`, tag
-/// `sys/format`) both open a directory with this.
+/// `sys/format`) both open a directory with this. Every store of one
+/// directory in a process shares one [`SharedDir`] ([`SharedDir::shared`]):
+/// one bounded set of open pack files for the mount, its collector and its
+/// views, and a pack that one of them removes is closed for all.
 pub fn dir_store(path: &Path) -> Result<Store> {
-    let shared = Arc::new(SharedDir::open(path).map_err(|e| map_err(e.into()))?);
+    let shared = SharedDir::shared(path).map_err(|e| map_err(e.into()))?;
     Ok(Store::new(shared.clone(), shared, path.join("local").join("scratch")))
 }
 

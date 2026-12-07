@@ -467,7 +467,11 @@ pub struct RefInfo {
     pub engine_name: String,
     pub id: RefId,
     pub props: Props,
-    /// The engine commit that the ref names now.
+    /// The engine commit that the ref names now, with no pack list
+    /// (`packs` is empty). The pack list of a commit grows with the store,
+    /// and a listing keeps every ref, so a list of refs with their pack lists
+    /// would grow as refs × packs. An engine call that needs the packs opens
+    /// the ref by its name (a held reader reads the whole commit).
     pub head: Commit,
     /// Why the note does not read, or `None`. A damaged ref is listed, with
     /// the ID that its name gives (or `RefId::NIL`) and no other property.
@@ -825,11 +829,13 @@ impl RefMap {
         let Some(kind) = kind_of(branch, name) else {
             return Ok(None);
         };
-        let head = match if branch { self.store.branch(name) } else { self.store.tag(name) } {
+        let mut head = match if branch { self.store.branch(name) } else { self.store.tag(name) } {
             Ok(c) => c,
             Err(storage_engine::Error::NotFound) => return Ok(None),
             Err(e) => return Err(RefError::Failed(format!("the ref {name}: {e}"))),
         };
+        // See `RefInfo::head`: a listing keeps no pack list.
+        head.packs = Vec::new();
         let (props, damaged) = match Props::decode(&head.note) {
             Ok(p) if p.kind == kind => (p, None),
             Ok(p) => {
@@ -1064,21 +1070,77 @@ impl RefMap {
                 .map_err(|e| RefError::Failed(format!("the commit {} is not in the history of {} that the store still holds: {e}", commit.to_hex(), from.engine_name)))?;
             let c = crate::commit::Commit::decode(&bytes).map_err(|e| RefError::Failed(format!("the object {} is not a commit: {e}", commit.to_hex())))?;
             reader.get(&ObjectId(c.tree.0)).map_err(|e| RefError::Failed(format!("the tree of the commit {} cannot be read: {e}", commit.to_hex())))?;
-            // The head of the source is held whole by the engine. An older
-            // commit of its history is checked whole before the name is made
-            // (a closure walk, one path of nodes at a time): a pin of a commit
-            // that lost an object would name lost data.
-            if commit != from.commit_key() {
-                let front = self.open_front(from)?;
-                let whole = crate::closure::verify_closure(&front, &commit, &c.tree);
-                let _ = front.close();
-                whole.map_err(|e| RefError::Failed(format!("the commit {} is not whole in the store: {e}", commit.to_hex())))?;
-            }
-            Ok::<(), RefError>(())
+            Ok::<_, RefError>(c)
         })();
-        let made = checked.and_then(|()| self.adopt(&reader, ObjectId(commit.0), K_COMMIT, branch, engine_name, &props.encode()?));
+        let note = props.encode();
+        let made = checked.and_then(|c| {
+            let note = note?;
+            // The head of the source is held whole by the engine (B17).
+            if commit == from.commit_key() {
+                return self.adopt(&reader, ObjectId(commit.0), K_COMMIT, branch, engine_name, &note);
+            }
+            self.adopt_older(from, commit, &c.tree, branch, engine_name, &note)
+        });
         let _ = reader.close();
         made
+    }
+
+    /// The engine step of a pin, a tag or a temporary branch of an older commit
+    /// of the history of `from` (not its head).
+    ///
+    /// No hold keeps an older commit: the collector seeds only the root of a
+    /// held commit, and parents are weak links. So the objects that only the
+    /// older commit reaches are dead to a collector round, and a round that
+    /// read the roots and the leases before the new name is there could delete
+    /// them after a check (WR-03 of the Phase 41 review). Here a writer of the
+    /// new ref pins each object of the closure of the commit (a closure walk,
+    /// one path of nodes at a time, through a hold of `from`): a pin is a hit
+    /// of the writer, so each round keeps its pack (the writer answers with it),
+    /// and a pack that a round has condemned or doomed already gives no hit.
+    /// Then the writer publishes the tag, or makes the first commit of the new
+    /// branch, with the packs of its hits. A commit that is not whole, or whose
+    /// packs a round is taking away, is refused, and nothing is made.
+    fn adopt_older(&self, from: &RefInfo, commit: ObjectKey, tree: &ObjectKey, branch: bool, engine_name: &str, note: &[u8]) -> Result<(), RefError> {
+        let front = self.open_front(from)?;
+        let w = match branch {
+            true => Writer::open_branch_new(&self.store, engine_name, &mut |_, _| Ok(())).map_err(|e| engine_err(e, engine_name)),
+            false => Writer::open(&self.store).map_err(|e| RefError::Failed(e.to_string())),
+        };
+        let w = match w {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = front.close();
+                return Err(e);
+            }
+        };
+        let every = self.store.t.renew;
+        let mut renewed = std::time::Instant::now();
+        let kept = crate::closure::keep_closure(&front, &commit, tree, &mut |id| {
+            // A long walk answers the rounds of the collector and keeps the lease.
+            if renewed.elapsed() >= every {
+                w.renew().map_err(chunk_store::engine::map_err)?;
+                renewed = std::time::Instant::now();
+            }
+            match w.pin(id) {
+                Ok(()) => Ok(true),
+                Err(storage_engine::Error::Missing(_)) => Ok(false),
+                Err(e) => Err(chunk_store::engine::map_err(e)),
+            }
+        })
+        .map_err(|e| RefError::Failed(format!("the commit {} is not whole in the store: {e}", commit.to_hex())));
+        let _ = front.close();
+        let root = ObjectId(commit.0);
+        let made = kept.and_then(|()| {
+            let done = if branch { w.commit(root, K_COMMIT, note) } else { w.publish(engine_name, root, K_COMMIT, note) };
+            done.map(drop).map_err(|e| engine_err(e, engine_name))
+        });
+        let closed = w.close().map_err(|e| RefError::Failed(format!("closing the writer of {engine_name} failed: {e}")));
+        if branch && made.is_err() {
+            // A branch with no commit would keep the name: delete it (the name
+            // is free again after the grace time).
+            let _ = self.store.delete_branch(engine_name);
+        }
+        made.and(closed)
     }
 
     /// The engine step of a clone, a pin and a tag: a branch from a held

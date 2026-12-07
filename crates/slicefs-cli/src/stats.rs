@@ -210,6 +210,13 @@ pub fn run_stats(store_path: &Path, json: bool) -> Result<(), Box<dyn std::error
 ///
 /// Returns an error if the branch cannot be read.
 pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::Error>> {
+    store_stats_after_head(store_path, &mut || {})
+}
+
+/// [`store_stats`] with `after_head` called once the head of the branch is
+/// read (a test commits and runs a collector round there).
+#[doc(hidden)]
+pub fn store_stats_after_head(store_path: &Path, after_head: &mut dyn FnMut()) -> Result<StoreStats, Box<dyn std::error::Error>> {
     // Reject legacy format.
     if store_path.join("dictionary.bin").exists() {
         return Err(format!(
@@ -226,9 +233,28 @@ pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::
     let (format, flags, access) = header_fields(&opened);
     let chunk_profile = crate::content::profile_of(opened.header.as_ref());
 
-    // The head of the branch that `--branch` names (default: this host).
-    let seen = crate::branch_read::read(store_path)?;
-    let root_opt = seen.head.as_ref().map(|h| h.root);
+    // The head of the branch that `--branch` names (default: this host),
+    // through a front that holds it while stats runs: a commit of the branch
+    // and a collector round, on this or another machine, do not free what the
+    // walk reads. A thread renews the hold. A store that this release can only
+    // read takes no hold (it writes no lease record); a store with no header
+    // has no branch, and a read makes nothing there.
+    let branch = crate::host::selected_branch()?;
+    let hold = opened.access.is_read_write();
+    let lease = crate::lease::LeaseSetup::default();
+    let front = match opened.header {
+        None => None,
+        Some(_) => match crate::content::store_io_read_ref(store_path, &branch, true, hold, &lease) {
+            Ok((io, commit)) => {
+                let renew = hold.then(|| crate::lease::RenewThread::start_hold(Arc::clone(io.store()), branch.clone(), Arc::clone(&lease.sink)));
+                let head = metadata::commit::read_head(io.store(), &commit).map_err(|e| format!("failed to load the branch: {e}"))?;
+                Some((renew, io, head.root))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("failed to load the branch: {e}").into()),
+        },
+    };
+    after_head();
 
     // Physical bytes: the packs (metadata nodes and file content), as the
     // pack list of the engine gives them. A store with no header has none, and
@@ -237,12 +263,14 @@ pub fn store_stats(store_path: &Path) -> Result<StoreStats, Box<dyn std::error::
     let (physical_bytes, packs) = (size.bytes, size.packs);
 
     // Reconstruct the live tree for logical bytes and content sharing.
-    let (logical_bytes, content) = if let Some(ref root) = root_opt {
-        let io = Arc::new(Mutex::new(crate::content::store_io_read_only(store_path)?));
-        let meta = DictMetadataStore::load_from_root(io, root)
+    let (logical_bytes, content) = if let Some((renew, io, root)) = front {
+        let io = Arc::new(Mutex::new(io));
+        let meta = DictMetadataStore::load_from_root(io, &root)
             .map_err(|e| format!("failed to reconstruct metadata: {}", e))?;
         let content = content_stats(&meta)
             .map_err(|e| format!("failed to walk metadata: {}", e))?;
+        // The hold ends after the walk: the renew thread first, then the front.
+        drop(renew);
         (meta.logical_bytes(), content)
     } else {
         // No committed root — store is fresh or empty.

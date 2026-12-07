@@ -8,7 +8,9 @@
 //!
 //! An S3 store has no directory on this machine. The journal of the branch (the
 //! write log), the temporary files and the host-local `ctl/` folder of a mount
-//! go to the directory of `--local-dir`, which an `s3://` store needs.
+//! go to the directory of `--local-dir`, which an `s3://` store needs. Each
+//! store has a folder of its own in `--local-dir` ([`store_home_in`]), so two
+//! stores that share one `--local-dir` share no file.
 //!
 //! The S3 code is in the cargo feature `s3`, which is off by default: the
 //! default daemon has no async runtime, no TLS, no HTTP and no S3 crate
@@ -157,8 +159,9 @@ pub fn check_stores(stores: &[&Path], local: Option<&Path>, s3: &S3Options) -> R
 /// The engine store of `spec`. A directory store is the one of
 /// [`chunk_store::engine::dir_store`] (its temporary files in `local/scratch`
 /// of the directory). An S3 store keeps its temporary files in `scratch` of
-/// `local` (`--local-dir`, made here) and needs it; the store has the default
-/// hasher and tuning, as `dir_store` gives. Nothing is written to the store.
+/// its own folder in `local` (`--local-dir`, made here, see
+/// [`store_home_in`]) and needs it; the store has the default hasher and
+/// tuning, as `dir_store` gives. Nothing is written to the store.
 pub fn open_store(spec: &StoreSpec, s3: &S3Options, local: Option<&Path>) -> io::Result<Store> {
     match spec {
         StoreSpec::Dir(path) => chunk_store::engine::dir_store(path).map_err(io::Error::other),
@@ -168,20 +171,21 @@ pub fn open_store(spec: &StoreSpec, s3: &S3Options, local: Option<&Path>) -> io:
             }
             s3.check().map_err(io::Error::other)?;
             let local = local.ok_or_else(|| io::Error::other(NEEDS_LOCAL))?;
-            std::fs::create_dir_all(local)?;
-            open_s3(bucket, prefix, s3, local)
+            let home = local.join(home_name(spec, s3));
+            std::fs::create_dir_all(&home)?;
+            open_s3(bucket, prefix, s3, &home)
         }
     }
 }
 
 #[cfg(feature = "s3")]
-fn open_s3(bucket: &str, prefix: &str, opts: &S3Options, local: &Path) -> io::Result<Store> {
+fn open_s3(bucket: &str, prefix: &str, opts: &S3Options, home: &Path) -> io::Result<Store> {
     let s3 = s3_backend::connect(bucket, prefix, opts)?;
-    Ok(Store::new(s3.clone(), s3, local.join("scratch")))
+    Ok(Store::new(s3.clone(), s3, home.join("scratch")))
 }
 
 #[cfg(not(feature = "s3"))]
-fn open_s3(_bucket: &str, _prefix: &str, _opts: &S3Options, _local: &Path) -> io::Result<Store> {
+fn open_s3(_bucket: &str, _prefix: &str, _opts: &S3Options, _home: &Path) -> io::Result<Store> {
     Err(io::Error::other(NO_FEATURE))
 }
 
@@ -196,9 +200,10 @@ pub fn engine_store(store: &Path) -> io::Result<Store> {
 /// The directory of this machine that holds the host-local files of a store:
 /// the write log, and for a mount the `ctl/` folder. For a store in a
 /// directory it is `local` of that directory, unless `--local-dir` says
-/// another one. For an S3 store it is `--local-dir`; the command was refused
-/// before this call when the option was missing ([`check_stores`]), and the
-/// path that is returned then is one that no command uses.
+/// another one. With `--local-dir` it is the folder of this store in it
+/// ([`store_home_in`]). An S3 store needs `--local-dir`; the command was
+/// refused before this call when the option was missing ([`check_stores`]),
+/// and the path that is returned then is one that no command uses.
 pub fn local_home(store: &Path) -> PathBuf {
     home_of(store, crate::host::selected_local())
 }
@@ -206,10 +211,92 @@ pub fn local_home(store: &Path) -> PathBuf {
 /// [`local_home`] with the choice of `--local-dir` given.
 pub(crate) fn home_of(store: &Path, selected: Option<PathBuf>) -> PathBuf {
     match selected {
-        Some(local) => local,
+        Some(local) => store_home_in(store, &local),
         None if StoreSpec::is_s3(store) => PathBuf::from("/nonexistent/slicefs-local-dir-is-required"),
         None => store.join("local"),
     }
+}
+
+/// The folder of the store `store` in the folder `local` of this machine
+/// (`--local-dir`): `local/store-<digest>`. One `--local-dir` can serve many
+/// stores, and the journals, the locks, `ctl/`, `rehash-tmp`, `store.lock` and
+/// the scratch files of one store must never meet those of another: a journal
+/// of one store that the open of another store reads is set aside, and its
+/// acknowledged records are not replayed. The digest is a keyed BLAKE3 digest
+/// of the place of the store ([`home_name`]), so the name has no raw path, URL
+/// or id in it. A store that `path` does not parse as gets the digest of the
+/// path text (the command refuses such a store before it uses the folder).
+///
+/// The folder `local` of a directory store is that store's own: there it is
+/// the folder itself, so `--local-dir STORE/local` and no `--local-dir` name
+/// one folder.
+pub fn store_home_in(store: &Path, local: &Path) -> PathBuf {
+    match StoreSpec::parse(store) {
+        Ok(StoreSpec::Dir(dir)) if place_of(local) == place_of(&dir.join("local")) => local.to_path_buf(),
+        Ok(spec) => local.join(home_name(&spec, &selected_s3())),
+        Err(_) => local.join(digest_name(store.as_os_str().as_encoded_bytes())),
+    }
+}
+
+/// The context of the keyed digest of [`home_name`].
+const HOME_CONTEXT: &str = "slicefs 2026-12 local-dir store folder v1";
+
+/// The name of the folder of a store in `--local-dir`: a keyed digest of its
+/// place. For a directory that is its absolute path, with the symlinks of the
+/// part that is there resolved ([`place_of`]), so `rel/store`, `/abs/store`
+/// and a path through a symlink give the same folder, also before the store is
+/// made. For an S3 store it is the endpoint (`--s3-endpoint`, none for AWS),
+/// the bucket and the prefix: two servers with the same bucket name are two
+/// stores. A copy of a store (`slicefs rehash SRC DST`) is at another place,
+/// so it gets a folder of its own, although it keeps the node id of its source.
+pub(crate) fn home_name(spec: &StoreSpec, s3: &S3Options) -> String {
+    let mut id: Vec<u8> = Vec::new();
+    match spec {
+        StoreSpec::Dir(path) => {
+            id.extend_from_slice(b"dir\0");
+            id.extend_from_slice(place_of(path).as_os_str().as_encoded_bytes());
+        }
+        StoreSpec::S3 { bucket, prefix } => {
+            id.extend_from_slice(b"s3\0");
+            for part in [s3.endpoint.as_deref().unwrap_or(""), bucket, prefix] {
+                id.extend_from_slice(&(part.len() as u64).to_le_bytes());
+                id.extend_from_slice(part.as_bytes());
+            }
+        }
+    }
+    digest_name(&id)
+}
+
+/// `store-` and 32 hex digits of the keyed digest of `id`.
+fn digest_name(id: &[u8]) -> String {
+    let mut h = blake3::Hasher::new_derive_key(HOME_CONTEXT);
+    h.update(id);
+    let hex = h.finalize().to_hex();
+    format!("store-{}", &hex.as_str()[..32])
+}
+
+/// The absolute place of the directory `path`: the longest start of it that
+/// is there, with its symlinks resolved, and then the rest of the path, with
+/// `.` dropped and `..` taken back. So the place is the same before the
+/// directory is made and after.
+fn place_of(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let parts: Vec<Component<'_>> = abs.components().collect();
+    for there in (1..=parts.len()).rev() {
+        let Ok(mut out) = std::fs::canonicalize(parts[..there].iter().collect::<PathBuf>()) else { continue };
+        for part in &parts[there..] {
+            match part {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::CurDir => {}
+                other => out.push(other),
+            }
+        }
+        return out;
+    }
+    abs
 }
 
 /// The folder of the control files of a mount of `store` (`ctl/`): in the store
@@ -325,12 +412,41 @@ mod tests {
         assert_eq!(ctl_dir_in(Path::new("s3://b/p"), home), Path::new("/home-of-this-machine/ctl"));
         assert_eq!(crate::content::rehash_tmp_dir_in(Path::new("/data/store"), home), Path::new("/data/store/rehash-tmp"));
         assert_eq!(crate::content::rehash_tmp_dir_in(Path::new("s3://b/p"), home), Path::new("/home-of-this-machine/rehash-tmp"));
-        // `--local-dir` wins; with none a directory store has `local`, and an S3
-        // store a path that no command uses (a command was refused before).
-        assert_eq!(home_of(Path::new("/data/store"), Some(home.into())), home);
+        // `--local-dir` wins, with a folder for each store in it; with none a
+        // directory store has `local`, and an S3 store a path that no command
+        // uses (a command was refused before).
+        assert_eq!(home_of(Path::new("/data/store"), Some(home.into())), store_home_in(Path::new("/data/store"), home));
         assert_eq!(home_of(Path::new("/data/store"), None), Path::new("/data/store/local"));
         assert!(home_of(Path::new("s3://b/p"), None).starts_with("/nonexistent"));
-        assert_eq!(home_of(Path::new("s3://b/p"), Some(home.into())), home);
+        assert_eq!(home_of(Path::new("s3://b/p"), Some(home.into())), store_home_in(Path::new("s3://b/p"), home));
+        assert_eq!(store_home_in(Path::new("s3://b/p"), home).parent(), Some(home));
+    }
+
+    /// CR-01: two S3 stores with one `--local-dir` share no host-local file:
+    /// not `ctl/` (so `root commit` of one never goes to the mount of the
+    /// other), not `rehash-tmp`, not `store.lock` and not the journals.
+    #[test]
+    fn two_stores_in_one_local_dir_share_no_host_file() {
+        let local = Path::new("/home-of-this-machine");
+        let (a, b) = (Path::new("s3://bucket/a"), Path::new("s3://bucket/b"));
+        let (ha, hb) = (home_of(a, Some(local.into())), home_of(b, Some(local.into())));
+        assert_ne!(ha, hb);
+        assert_ne!(ctl_dir_in(a, &ha), ctl_dir_in(b, &hb));
+        assert_ne!(crate::content::rehash_tmp_dir_in(a, &ha), crate::content::rehash_tmp_dir_in(b, &hb));
+        // The same bucket and prefix on another server is another store; the
+        // same store is the same folder each time.
+        let other = S3Options { endpoint: Some("http://127.0.0.1:9000".into()), ..S3Options::default() };
+        let spec = StoreSpec::parse(a).unwrap();
+        assert_ne!(home_name(&spec, &S3Options::default()), home_name(&spec, &other));
+        assert_eq!(home_name(&spec, &other), home_name(&spec, &other));
+        // A trailing `/` names the same prefix.
+        assert_eq!(home_of(Path::new("s3://bucket/a/"), Some(local.into())), ha);
+        // The store lock files of the two stores are two files.
+        let dir = tempfile::tempdir().unwrap();
+        let (la, lb) = (home_of(a, Some(dir.path().into())), home_of(b, Some(dir.path().into())));
+        drop(crate::header::lock_file_in_for_test(a, &la).unwrap());
+        drop(crate::header::lock_file_in_for_test(b, &lb).unwrap());
+        assert!(la.join("store.lock").is_file() && lb.join("store.lock").is_file());
     }
 
     #[test]

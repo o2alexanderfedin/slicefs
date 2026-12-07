@@ -158,8 +158,15 @@ pub struct Writer {
     id: WriterId,
     /// The key of the lease or of the branch.
     key: String,
-    /// Lock order: `open`, then `flight`, then `held`, then `state`. A backend
-    /// call runs with none of them held.
+    /// Lock order: `tag`, then `open`, then `flight`, then `held`, then
+    /// `state`. A backend call runs with none of `open`, `flight` and `state`
+    /// held. `held` is held only across the calls on the lease record itself
+    /// (its swap, and its read after a swap with an unknown result): the record
+    /// has one chain of versions. No other backend call (the tag of a publish)
+    /// runs under `held`, so a renew never waits behind one (WR-01 of the
+    /// Phase 41 review). `tag` is held across a whole publish of a tag: the
+    /// lease has one `committing` slot.
+    tag: Mutex<()>,
     open: Mutex<Open>,
     flight: Mutex<Flight>,
     /// Tells that a sealed pack ended its upload, or failed.
@@ -578,6 +585,7 @@ impl Writer {
             store: store.clone(),
             id,
             key,
+            tag: Mutex::default(),
             open: Mutex::default(),
             flight: Mutex::default(),
             slot: Condvar::new(),
@@ -1207,6 +1215,7 @@ impl Writer {
     /// ended before, but those of a [`Stream`] that still runs.
     pub fn publish(&self, tag: &str, root: ObjectId, kind: u8, note: &[u8]) -> Result<Commit> {
         let key = key_of(tag)?;
+        let _one = lock(&self.tag);
         if let Some(done) = self.settle(&key, root, kind, note)? {
             return Ok(done);
         }
@@ -1235,6 +1244,7 @@ impl Writer {
         note: &[u8],
     ) -> Result<Commit> {
         let key = key_of(tag)?;
+        let _one = lock(&self.tag);
         if let Some(done) = self.settle(&key, root, kind, note)? {
             return Ok(done);
         }
@@ -1245,13 +1255,13 @@ impl Writer {
     /// Finishes an earlier tag with an unknown result. Gives its commit when it
     /// is the one of this call.
     fn settle(&self, key: &str, root: ObjectId, kind: u8, note: &[u8]) -> Result<Option<Commit>> {
-        let mut held = lock(&self.held);
-        let Some(done) = self.finish_pending(&mut held)? else {
+        let Some(done) = self.finish_pending()? else {
             return Ok(None);
         };
+        let mut held = lock(&self.held);
         let same = done.root == root && done.kind == kind && done.note == note;
         let this = same && held_key(&held) == key;
-        let ended = self.end_tag(&mut held);
+        let ended = self.sync(&mut held).and_then(|()| self.end_tag(&mut held));
         if this {
             // The tag is there. When the lease is lost, the next call says so.
             return Ok(Some(done));
@@ -1261,18 +1271,27 @@ impl Writer {
     }
 
     /// The lease steps of a tag: the commit is in the lease, then the tag is
-    /// made, then the lease forgets it.
+    /// made, then the lease forgets it. The caller holds `tag`. The tag is made
+    /// with no `held`: a renew can swap the lease meanwhile (the lease keeps
+    /// `committing`), so the record of a live writer keeps changing also when
+    /// the tag call is slow. The lease is read again before the last swap when
+    /// a swap between had an unknown result.
     fn make_tag(&self, key: &str, commit: Commit, cut: Option<u64>) -> Result<Commit> {
-        let mut held = lock(&self.held);
-        self.sync(&mut held)?;
-        held.lease.committing = Some((key.to_string(), commit.clone()));
-        if let Err(e) = self.swap(&mut held) {
-            // Nobody can see a tag. After a swap that worked all the same, the
-            // next call finishes it.
-            return Err(self.unfinished(&mut held, e, &commit));
+        {
+            let mut held = lock(&self.held);
+            self.sync(&mut held)?;
+            held.lease.committing = Some((key.to_string(), commit.clone()));
+            if let Err(e) = self.swap(&mut held) {
+                // Nobody can see a tag. After a swap that worked all the same, the
+                // next call finishes it.
+                return Err(self.unfinished(&mut held, e, &commit));
+            }
         }
-        if let Err(e) = self.store.create_tag(key, &commit) {
+        let made = self.store.create_tag(key, &commit);
+        let mut held = lock(&self.held);
+        if let Err(e) = made {
             if matches!(e, Error::NameTaken) {
+                self.sync(&mut held)?;
                 self.end_tag(&mut held)?;
                 return Err(e);
             }
@@ -1283,7 +1302,7 @@ impl Writer {
             drop(self.published(cut));
         }
         // The tag is there. When this fails, the next call says so.
-        let _ = self.end_tag(&mut held);
+        let _ = self.sync(&mut held).and_then(|()| self.end_tag(&mut held));
         Ok(commit)
     }
 
@@ -1298,27 +1317,37 @@ impl Writer {
     }
 
     /// Finishes a tag with an unknown result. Gives its commit when it is
-    /// published.
-    fn finish_pending(&self, held: &mut Held) -> Result<Option<Commit>> {
-        let Some(commit) = held.pending.clone() else {
-            return Ok(None);
+    /// published. The tag is made with no `held`, as in [`Writer::make_tag`];
+    /// the caller holds `tag` or owns the writer.
+    fn finish_pending(&self) -> Result<Option<Commit>> {
+        let (key, c) = {
+            let mut held = lock(&self.held);
+            let Some(commit) = held.pending.clone() else {
+                return Ok(None);
+            };
+            self.sync(&mut held)?;
+            let mine = held.lease.committing.clone();
+            match mine.filter(|(_, c)| c.mark == commit.mark) {
+                Some(kc) => kc,
+                None => {
+                    // The first swap did not work, and it never will.
+                    held.pending = None;
+                    held.lease.committing = None;
+                    return Ok(None);
+                }
+            }
         };
-        self.sync(held)?;
-        let mine = held.lease.committing.clone();
-        let Some((key, c)) = mine.filter(|(_, c)| c.mark == commit.mark) else {
-            // The first swap did not work, and it never will.
-            held.pending = None;
-            held.lease.committing = None;
-            return Ok(None);
-        };
-        match self.store.create_tag(&key, &c) {
+        let made = self.store.create_tag(&key, &c);
+        let mut held = lock(&self.held);
+        match made {
             Ok(()) => {
                 held.pending = None;
                 Ok(Some(c))
             }
             Err(Error::NameTaken) => {
                 held.pending = None;
-                self.end_tag(held)?;
+                self.sync(&mut held)?;
+                self.end_tag(&mut held)?;
                 Err(Error::NameTaken)
             }
             Err(Error::Store(e)) => Err(Error::Unfinished(e)),
@@ -1425,10 +1454,10 @@ impl Writer {
 
     /// Ends the writer. What it did not publish goes.
     pub fn close(self) -> Result<()> {
-        let mut held = lock(&self.held);
-        if self.finish_pending(&mut held)?.is_some() {
-            held.lease.committing = None;
+        if self.finish_pending()?.is_some() {
+            lock(&self.held).lease.committing = None;
         }
+        let mut held = lock(&self.held);
         self.sync(&mut held)?;
         let (space, new) = match &held.place {
             Place::Lease => (Space::Lease, Vec::new()),

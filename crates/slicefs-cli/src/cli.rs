@@ -55,6 +55,8 @@ pub struct Cli {
     /// directory on a local file system of this machine: the journal lock is a
     /// flock, and a flock over NFS or SMB is not reliable. A store
     /// `s3://BUCKET/PREFIX` has no directory of its own: it needs this option.
+    /// One directory can serve many stores: each store gets a folder of its
+    /// own in it.
     #[arg(long, global = true, value_name = "DIR")]
     pub local_dir: Option<std::path::PathBuf>,
 

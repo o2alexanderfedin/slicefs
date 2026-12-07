@@ -46,6 +46,8 @@ parking_lot    = { workspace = true }
 # The old-to-new map of `rehash --dry-run`, in the system temp dir (not in
 # the store, which a dry-run does not write).
 tempfile       = { workspace = true }
+# The keyed digest that names the host-local folder of a store in `--local-dir`.
+blake3         = { workspace = true }
 
 # Models of the lock protocol: built only with `--cfg loom`, never in a normal build.
 [target.'cfg(loom)'.dependencies]
@@ -62,8 +64,6 @@ chunk-store = { path = "../chunk-store", features = ["test-hasher"] }
 # The metadata trees are rebuilt in `boundary_salt_tests` to check their
 # cuts against the salt of the store.
 prolly = { path = "../prolly" }
-# Content hashes of the store tree in the read-only mount tracer.
-blake3 = { workspace = true }
 # The in-memory backend with fault switches (`MemShared`) of the tests.
 storage = { path = "../storage" }
 # Latency histograms of the stress harness (`tests/stress_harness.rs`).

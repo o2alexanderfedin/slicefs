@@ -61,7 +61,11 @@ pub struct Tuning {
     /// A lease that does not change for this time is of a dead process. It
     /// must be longer than a request can take, and much longer than `renew`.
     pub expire: Duration,
-    /// The time between two renewals.
+    /// The longest time that the lease record of a live writer stays the same:
+    /// the watch of a restarted machine (row 2 of the liveness proof) waits
+    /// `renew + poll` for a change. A live writer starts a renewal every
+    /// [`Tuning::renew_every`], so a renewal lands in time also when its calls
+    /// take up to half of `renew`.
     pub renew: Duration,
     /// The time between two looks of somebody who waits.
     pub poll: Duration,
@@ -102,6 +106,19 @@ impl Default for Tuning {
 }
 
 impl Tuning {
+    /// The time from the end of one renewal of a live writer to the start of
+    /// the next: half of `renew`. A renewal is calls of the backend (a read of
+    /// the state of the collector and the swap of the lease record), and they
+    /// take time, so the record changes at most `renew_every` and one renewal
+    /// apart. With half of `renew` that is in the watch of `renew + poll` (the
+    /// proof that a writer of a restarted machine is dead, row 2) while a
+    /// renewal takes less than `renew / 2 + poll`. With `renew` itself, one
+    /// renewal that took more than `poll` (2 s) let the watch evict a live
+    /// clone (WR-01 of the Phase 41 review).
+    pub fn renew_every(&self) -> Duration {
+        self.renew / 2
+    }
+
     /// The most bytes of an object that any store holds: 16 MiB. A bigger
     /// `max_object` is refused at the first put.
     pub const MAX_OBJECT_LIMIT: usize = 16 << 20;

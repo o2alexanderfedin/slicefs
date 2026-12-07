@@ -311,15 +311,42 @@ fn run_clone(store: &Path, source: &str, name: Option<&str>, kind: CloneKind, js
 /// Keep a temporary branch: make a branch at its last commit (a fork of the
 /// held commit, no object is copied), then delete the temporary branch. A
 /// temporary branch that a writer holds is refused before anything is made.
+///
+/// A crash of the temp mount on this machine can leave acknowledged (synced)
+/// requests in the write log of the temporary branch. No mount opens a
+/// temporary branch again, so keep replays that log onto the head of the
+/// temporary branch and commits it first, as a mount start does for its own
+/// branch (`recover_pending_log`): the kept branch has every acknowledged
+/// write. A log that does not replay stops the keep, with nothing made.
 fn run_keep(store: &Path, sel: &str, name: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
     if let Some(n) = name {
         check_name(n)?;
     }
     let now = Now::read();
     let refs = changing(store, now)?;
-    let temp = refs.resolve(sel, |k| k == RefKind::Temp)?;
+    let mut temp = refs.resolve(sel, |k| k == RefKind::Temp)?;
     if !refs.end_dead(&[&temp])?[0] {
         return Err(format!("{} is held by a writer (a mount): unmount it first", printable(&temp.engine_name)).into());
+    }
+    let pending = crate::branch_read::read_branch(store, &temp.engine_name).map_err(|e| format!("the write log of {} cannot be read: {e}", printable(&temp.engine_name)))?.pending;
+    if pending > 0 {
+        let opened = header::check(store, Want::Write)?;
+        let dirty = crate::filesystem::DirtyConfig::default();
+        let opts = crate::mount_target::RecoverOpts {
+            hash: None,
+            wal_config: crate::mount::parse_wal_config(None),
+            meta_cache_size: metadata::store_io::NODE_CACHE_BYTES,
+            zstd_level: content::parse_compression(crate::cli::DEFAULT_COMPRESSION)?,
+            dirty: &dirty,
+            header: opened.header.as_ref(),
+            message: None,
+        };
+        let recovered = crate::mount_target::recover_pending_log(store, &temp.engine_name, &opts)
+            .map_err(|e| format!("the write log of {} did not replay, so nothing was kept: {e}", printable(&temp.engine_name)))?;
+        if let Some(recovered) = recovered {
+            eprintln!("{}", recovered.line);
+        }
+        temp = refs.resolve(&temp.id.to_string(), |k| k == RefKind::Temp)?;
     }
     let info = refs.clone_ref(&temp, RefKind::Branch, name, now.fresh()?)?;
     refs.delete(&temp).map_err(|e| format!("the branch {} was made, but the temporary branch {} was not deleted: {e}", info.id, temp.id))?;
@@ -574,7 +601,7 @@ fn run_commit(store: &Path, sel: Option<&str>, message: Option<&str>, snapshot: 
             header: opened.header.as_ref(),
             message: if mine { message } else { None },
         };
-        if let Some(recovered) = crate::mount_target::recover_pending_log(store, &opts)? {
+        if let Some(recovered) = crate::mount_target::recover_pending_log(store, &host, &opts)? {
             eprintln!("{}", recovered.line);
             if mine {
                 new = recovered.outcome.new;

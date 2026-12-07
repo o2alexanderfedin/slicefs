@@ -497,10 +497,9 @@ fn parents_first(commits: &[LiveCommit]) -> Vec<usize> {
 /// The kinds of ref that a copy keeps: a temporary branch is not kept.
 const KEPT: [RefKind; 3] = [RefKind::Branch, RefKind::Tag, RefKind::Pin];
 
-/// The kept refs of `refs`, in the order of their IDs. The pack list of each
-/// engine commit is dropped: a run needs the name, the note and the commit
-/// object of a ref, and a pack list grows with the store while a run keeps
-/// every ref for its whole time.
+/// The kept refs of `refs`, in the order of their IDs. A listing has no pack
+/// list of an engine commit (`RefInfo::head`): a run needs the name, the note
+/// and the commit object of a ref.
 /// The name of a branch of `src` that has a writer (a lease), or `None`. A
 /// temporary branch counts: a mount that runs holds one.
 fn branch_with_writer(src: &Path) -> Result<Option<String>, Error> {
@@ -510,11 +509,7 @@ fn branch_with_writer(src: &Path) -> Result<Option<String>, Error> {
 }
 
 fn list_kept(refs: &RefMap) -> Result<Vec<RefInfo>, Error> {
-    let mut infos = refs.list(&KEPT)?;
-    for info in &mut infos {
-        info.head.packs = Vec::new();
-    }
-    Ok(infos)
+    Ok(refs.list(&KEPT)?)
 }
 
 /// The engine names (branch or tag space, then the name) of the refs of `after`
@@ -607,12 +602,12 @@ fn copy_and_switch(
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, Error> {
     let fail = |e: &dyn std::fmt::Display| before_switch(dst, e);
-    // Step 3: the copy (the open removes a stale `rehash-tmp`).
-    // With `--local-dir` the journal of the copy is in a folder of its own: the
-    // journal of the source (the same branch name) is in `--local-dir` itself.
-    let copy_local = crate::host::selected_local().map(|d| d.join("rehash-copy"));
+    // Step 3: the copy (the open removes a stale `rehash-tmp`). With
+    // `--local-dir` the copy has a folder of its own there, as each store has
+    // (`store_spec::store_home_in`), so its journal never meets the journal of
+    // the source, which has the same branch name.
     let branch = crate::host::selected_branch()?;
-    let (cs_dst, log) = match content::open_copy_target(dst, &branch, copy_local.as_deref()) {
+    let (cs_dst, log) = match content::open_copy_target(dst, &branch, None) {
         Ok(opened) => opened,
         Err(e) if e.to_string() == crate::lease::busy_text(&branch) => return Err(Box::new(DstBusy(e.to_string()))),
         Err(e) => return Err(e.into()),
