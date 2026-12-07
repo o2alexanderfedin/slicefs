@@ -386,7 +386,7 @@ fn open_read_only_branch(
     // A write log that a crash left has requests that this release cannot
     // replay. The journal is read with no lease and no change.
     if let Some(commit) = &commit {
-        let local = local.map(Path::to_path_buf).or_else(crate::host::selected_local).unwrap_or_else(|| crate::content::default_local_dir(store_path));
+        let local = crate::content::journal_dir(store_path, local);
         let dir = storage_engine::DirHome::new(&local).journal_path(&branch).map_err(|e| format!("the journal of the branch {branch}: {e}"))?;
         if dir.is_dir() {
             let from = commit.cover.map_or(0, |(_, lsn)| lsn);

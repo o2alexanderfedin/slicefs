@@ -320,7 +320,8 @@ pub fn fs_space(path: &Path) -> Option<(u64, u64)> {
 pub const REHASH_TMP_DIR: &str = "rehash-tmp";
 
 /// The folder of the temp files of a rehash into `store`: `rehash-tmp` in the
-/// store directory, and for an S3 store (it has no directory) in `--local-dir`.
+/// store directory, and for an S3 store (it has no directory) in the folder of
+/// the store in `--local-dir` ([`crate::store_spec::store_home_in`]).
 pub fn rehash_tmp_dir(store: &Path) -> std::path::PathBuf {
     rehash_tmp_dir_in(store, &crate::store_spec::local_home(store))
 }
@@ -383,7 +384,7 @@ pub fn open_copy_target(
     let hasher = hasher_of(store, Some(&header))?;
     let opts = front_options(hasher, Some(&header), false);
     let es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
-    let local = local.map_or_else(|| default_local_dir(store), Path::to_path_buf);
+    let local = journal_dir(store, local);
     // The copy has its own node id, so its leases have a proof of their own.
     let take = storage_engine::OpenOptions { store_id: header.node(), ..storage_engine::OpenOptions::default() };
     let ids = crate::lease::host_ids(store, &local)?;
@@ -443,10 +444,17 @@ pub fn default_local_dir(store: &Path) -> std::path::PathBuf {
     store.join("local")
 }
 
-/// The journal folder of a branch open: `local` (the argument), else
-/// `--local-dir`, else [`default_local_dir`].
+/// The journal folder of the branches of `store` on this machine: the folder
+/// of the store ([`crate::store_spec::store_home_in`]) in `local` (the
+/// argument, a `--local-dir`), else in `--local-dir`, else
+/// [`default_local_dir`]. Every open, read and replay of a journal of the store
+/// takes its folder from here: a journal that one path reads in another
+/// folder than the open wrote counts no record and replays nothing.
 pub fn journal_dir(store: &Path, local: Option<&Path>) -> std::path::PathBuf {
-    local.map(Path::to_path_buf).or_else(crate::host::selected_local).unwrap_or_else(|| default_local_dir(store))
+    match local.map(Path::to_path_buf).or_else(crate::host::selected_local) {
+        Some(local) => crate::store_spec::store_home_in(store, &local),
+        None => default_local_dir(store),
+    }
 }
 
 /// The text of an engine error of a branch open.

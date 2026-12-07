@@ -1098,8 +1098,9 @@ fn try_store_lock(store: &Path, shared: bool) -> std::io::Result<Option<StoreLoc
 }
 
 /// The file that holds the store lock: the store directory itself, and for an
-/// S3 store (it has no directory) the file `store.lock` in `--local-dir`. The
-/// lock is then a lock of this machine for this folder.
+/// S3 store (it has no directory) the file `store.lock` in the folder of the
+/// store in `--local-dir` ([`crate::store_spec::store_home_in`]). The lock is
+/// then a lock of this machine for this store.
 fn lock_file(store: &Path) -> std::io::Result<std::fs::File> {
     lock_file_in(store, &crate::store_spec::local_home(store))
 }

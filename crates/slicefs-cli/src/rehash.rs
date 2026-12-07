@@ -607,12 +607,12 @@ fn copy_and_switch(
     progress: &mut dyn FnMut(&str),
 ) -> Result<String, Error> {
     let fail = |e: &dyn std::fmt::Display| before_switch(dst, e);
-    // Step 3: the copy (the open removes a stale `rehash-tmp`).
-    // With `--local-dir` the journal of the copy is in a folder of its own: the
-    // journal of the source (the same branch name) is in `--local-dir` itself.
-    let copy_local = crate::host::selected_local().map(|d| d.join("rehash-copy"));
+    // Step 3: the copy (the open removes a stale `rehash-tmp`). With
+    // `--local-dir` the copy has a folder of its own there, as each store has
+    // (`store_spec::store_home_in`), so its journal never meets the journal of
+    // the source, which has the same branch name.
     let branch = crate::host::selected_branch()?;
-    let (cs_dst, log) = match content::open_copy_target(dst, &branch, copy_local.as_deref()) {
+    let (cs_dst, log) = match content::open_copy_target(dst, &branch, None) {
         Ok(opened) => opened,
         Err(e) if e.to_string() == crate::lease::busy_text(&branch) => return Err(Box::new(DstBusy(e.to_string()))),
         Err(e) => return Err(e.into()),
