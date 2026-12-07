@@ -679,6 +679,25 @@ pub fn store_io_read_branch_held(
     store_io_read_held(store, branch, true, lease, storage_engine::Reader::open_branch)
 }
 
+/// The node store of the commit that the ref `name` names now (a branch with
+/// `branch`, else a tag or a pin), for reading only, and that commit. With
+/// `hold` the collector keeps the commit while the front lives, on this and on
+/// every other machine (the hold is a lease record of the store); the caller
+/// renews it ([`crate::lease::RenewThread::start_hold`]) and closes the front.
+/// `scrub` and `stats` read through it. A store that this release can only
+/// read takes no hold: it writes no lease record. The header check comes first
+/// (`Want::Read`). A ref that is not there is `NotFound`.
+pub fn store_io_read_ref(
+    store: &Path,
+    name: &str,
+    branch: bool,
+    hold: bool,
+    lease: &crate::lease::LeaseSetup,
+) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
+    let open: OpenReader = if branch { storage_engine::Reader::open_branch } else { storage_engine::Reader::open_tag };
+    store_io_read_held(store, name, hold, lease, open)
+}
+
 /// The engine store of `store` as a reader sees it, with the lease times of
 /// `lease`: what a poll of a branch head reads (`Store::branch`). No pack is
 /// read and nothing is written.

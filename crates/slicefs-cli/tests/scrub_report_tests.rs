@@ -444,3 +444,58 @@ fn scrub_checks_a_sha256_store_with_16mib_chunks() {
     assert_eq!(v["damaged"][0]["error"], "damaged", "{stdout}");
     assert_eq!(v["bad_objects"], 1, "{stdout}");
 }
+
+/// One collector round with no grace, as `slicefs gc` runs it.
+fn collect_now(store: &Path) -> storage_engine::Collected {
+    let opts = chunk_store::Options { read_only: false, ..metadata::refs::options() };
+    let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
+    let collect = storage_engine::CollectOptions { grace: std::time::Duration::ZERO, ..storage_engine::CollectOptions::default() };
+    storage_engine::collect(&es, &metadata::refs::SliceRefs, &collect).unwrap()
+}
+
+/// What a mount and a collector do while `scrub` or `stats` runs (WR-02 of the
+/// Phase 41 review): the branch gets a new head without `big.bin`, and a
+/// collector round with no grace runs. With no hold it frees what only the
+/// old head has.
+fn commit_and_collect(store: &Path) {
+    let fs = open_fs(store);
+    assert!(matches!(slicefs_cli::handlers::handle_unlink(&fs, 1, "big.bin"), slicefs_cli::handlers::EmptyResult::Ok));
+    write_file(&fs, "small.txt", b"small");
+    close_fs(fs);
+    collect_now(store);
+}
+
+/// After the command: with its hold gone, a round frees what only the old head
+/// had. So the hold, and nothing else, kept it during the command.
+fn freed_after(store: &Path) {
+    let done = collect_now(store);
+    assert!(done.packs >= 1, "a round after the command frees the old head: {done:?}");
+}
+
+/// WR-02: every read of `scrub` goes through a hold of the commit that it
+/// reads. The head that scrub read at its start is kept while scrub runs, also
+/// when the branch moves on and a collector round runs: a healthy store is
+/// clean.
+#[test]
+fn scrub_holds_the_head_that_it_reads() {
+    let (_dir, store) = seeded_with_big(&data(7, 3 << 20));
+    let mut ran = false;
+    let report = slicefs_cli::scrub::scrub_after_head(&store, false, &mut || {
+        commit_and_collect(&store);
+        ran = true;
+    })
+    .unwrap();
+    assert!(ran);
+    assert!(report.is_clean(), "{report:?}");
+    freed_after(&store);
+}
+
+/// WR-02: `stats` reads the head through a hold too.
+#[test]
+fn stats_holds_the_head_that_it_reads() {
+    let big = data(8, 3 << 20);
+    let (_dir, store) = seeded_with_big(&big);
+    let stats = slicefs_cli::stats::store_stats_after_head(&store, &mut || commit_and_collect(&store)).unwrap();
+    assert_eq!(stats.logical_bytes, big.len() as u64, "the stats of the head that was read at the start");
+    freed_after(&store);
+}
