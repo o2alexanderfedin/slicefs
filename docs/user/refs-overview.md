@@ -70,7 +70,7 @@ A mount of a tag or a pin, and each command that reads a commit, holds the commi
 
 ## Local journals
 
-The journal of a branch is a directory and a lock file in the folder that `--local-dir` names. The default folder is `local` in the store folder. One `--local-dir` can serve many stores: each store gets its own subfolder `store-<digest>` in it. The digest is a keyed digest of the place of the store (the path, or the S3 server, bucket and prefix), so the stores share no file.
+The journal of a branch is a directory and a lock file in the folder that `--local-dir` names. The default folder is `local` in the store folder. One `--local-dir` can serve many stores. Each store gets its own subfolder `store-<digest>` in it. The digest is a keyed digest of the place of the store (the path, or the S3 server, bucket and prefix). Thus the stores share no file.
 
 - The mount writes each request to the journal at once (the default `--wal-strategy` is `per-op`). A call of `fsync` or a commit makes it survive a power loss.
 - The next mount of the branch replays the requests that no commit covers.
@@ -85,7 +85,7 @@ The collector frees a pack when no root reaches it. The roots are:
 |---|---|
 | A live tag | Its commit. A pin is a tag, so a pin keeps its commit. |
 | A branch | Its head commit. |
-| A lease | The commits that it holds (a reader, or a writer that makes a branch from an older commit), and the packs that it saves. |
+| A lease | The commits that it holds (a reader), and the packs that it saves (a writer). A writer that makes a branch, a tag or a pin from an older commit pins each object of that commit, so it saves the packs of the commit. |
 | A tag that a writer publishes now | Its commit, until the tag is made. |
 
 The collector does not follow commit parents. A parent that no ref holds is freed. `root log` then prints `older commits were removed by the collector`.

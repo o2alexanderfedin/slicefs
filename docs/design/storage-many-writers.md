@@ -246,9 +246,11 @@ Some leases have a lease record but no journal:
 - a writer of tags (the collector is one),
 - a branch writer with no journal lock (`root create`, `root clone`, `pin add`).
 
-Before this change, these leases had no proof. A process that was killed left its record. A collector waited `expire` (15 min) for that record in step 2 and in step 7. So the first `slicefs gc` after a crash waited 15 min (nightly crash test, run 47735520841).
+Before this change, these leases had no proof. A process that was killed left its record. A collector waited `expire` (15 min) for that record in step 2 and in step 7. Thus the first `slicefs gc` after a crash waited 15 min (nightly crash test, run 47735520841).
 
-Now each of these leases has its own lock file on this machine: `lease+<id>.lock` in the journal folder of the store. No branch key has the character `+`, so this name is never the name of a journal lock. The file is in the journal folder itself, not in a new folder. So a command that only reads a store (for example the source of `rehash`) leaves no new entry in the store.
+Now each of these leases has its own lock file on this machine. The file is `lease+<id>.lock` in the journal folder of the store. No branch key has the character `+`. Thus this name is never the name of a journal lock. The file is in the journal folder itself, not in a new folder. Thus a command that only reads a store (for example the source of `rehash`) adds no new entry to the store.
+
+The owner is the process of the lease:
 
 - The owner makes the file and takes its flock before it writes the record.
 - The owner keeps the flock while it lives.
@@ -270,9 +272,9 @@ When a lease does not change, the collector does these steps:
 
 After the collector ends a lease, it removes the lock file. For a branch lease, it also removes the marker of the writer.
 
-The state of the collector names the lease of its owner. So the next collector takes over from a killed collector at once (row 1 only). Step 2 of its round then ends the lease of the dead collector.
+The state of the collector names the lease of its owner. Thus the next collector takes over from a killed collector at once (row 1 only). Step 2 of its round then ends the lease of the dead collector.
 
-Limit: a collector of another machine can end a lease after `expire`. Then the lock file of that lease stays on this machine. The file is small.
+Limit: a collector on another machine can end a lease after `expire`. Then the lock file of that lease stays on this machine. The file is small.
 
 **The journal home must be on a local file system.** The journal lock is a flock. A flock over NFS or SMB is not reliable.
 
@@ -389,10 +391,10 @@ So there is no such P.
 | B14 | A tombstone is removed while a create runs. | The removal is of its version only, so the create wins. |
 | B15 | A journal folder is copied to a second place or host while its writer lives. | The copy has another lock file, so it is row 3 (the digest `kernel_file` is not equal). The open waits, sees the renewal, and gives BranchBusy. Force evicts the live writer. The next swap of that writer fails (LeaseLost), so there is no double commit. |
 | B16 | A journal folder is copied while its writer is dead. | This is row 3 again. The copy has another lock file, so it never takes the branch at once. It waits for `expire`. |
-| B17 | A fork or an adopt lands after the collector read the names, and the source is deleted. | The hold of the reader is in a lease, and the collector reads the leases again after the names (B8), so the packs stay. This holds while the reader keeps its hold: the caller closes the reader after the call. A hold that ends before the second read, with a name that came after the read of the names, is the one gap that is left. A pin, a tag or a temporary branch of an older commit (not the head of the source) has no hold of its root: the writer of the new ref pins each object of the closure of that commit, so each one is a hit (A20). A pack that a round condemned or doomed gives no hit, and then the call is refused. |
+| B17 | A fork or an adopt occurs after the collector read the names, and the source is deleted. | The hold of the reader is in a lease. The collector reads the leases again after the names (B8). Thus the packs stay. This is true while the reader keeps its hold: the caller closes the reader after the call. One gap is left: a hold that ends before the second read, with a name that came after the read of the names. A pin, a tag or a temporary branch of an older commit (not the head of the source) has no hold of its root. The writer of the new ref pins each object of the closure of that commit. Thus each object is a hit (A20). A pack that a round condemned or doomed gives no hit. Then the call is refused. |
 | B18 | A writer hangs (`SIGSTOP`). It is not dead. | It holds its flock. So an open of the same home gives BranchBusy, also after `expire`. The sweep, `root keep` and `root delete` keep its branch. Force is the explicit way out. |
 | B19 | The machine restarts, and a mount lived there. | This is row 2: the machine id is the same and the boot id is another. The open watches for one `renew` and one `poll`. Then it takes the branch. |
-| B20 | The machine id is cloned (a golden image, a VM template, or one configured file on two hosts), and the clone lives. | The watch of row 2 sees the renewal of the live clone. A live writer starts a renewal half a `renew` after the last one ended, and no tag call holds the lock of its lease record, so its record changes in each watch also when a renewal takes seconds. So the open gives BranchBusy, and the delete paths keep the branch. A clone that is paused for more than one `renew` can be evicted. Its next swap fails with LeaseLost, so there is no second commit. Each machine needs its own id. |
+| B20 | The machine id is cloned (a golden image, a VM template, or one configured file on two hosts), and the clone lives. | The watch of row 2 sees the renewal of the live clone. A live writer starts a renewal half a `renew` after the end of the last renewal. No tag call holds the lock of its lease record. Thus its record changes in each watch, also when a renewal takes seconds. So the open gives BranchBusy, and the delete paths keep the branch. A clone that is paused for more than one `renew` can be evicted. Its next swap fails with LeaseLost, so there is no second commit. Each machine needs its own id. |
 | B21 | A mount of a temp branch is killed. | Row 1 shows that it is dead. The expiry sweep ends its lease and removes the branch after its end time. It does not wait. A mount that lives keeps its branch. |
 | B22 | A reader of the store looks for the ids of a host. | The store has only keyed digests, salted with the store id and the branch. It has no raw machine id, boot id, device or inode. It also has no raw id from a configured file. |
 
@@ -447,15 +449,16 @@ Rule 3 says that a list shows each key that was there before it started. S3 give
 this, and the local directory too (its lists take the lock of the swaps). Beside
 this the collector defends itself against a list that leaves a key out:
 
-- **Leases.** For each writer of a listed pack it reads `lease/<writer>`
-  directly. A writer of a branch has a marker there that names its branch. So a
-  lease that no list shows still counts. A marker that its branch does not
-  name any more is of a dead writer. The collector ends it as a lease: by its
-  proof, or else after `expire`. When the collector ends the lease of a branch,
-  it also removes the marker. A writer that takes a branch from a dead writer removes
-  the marker of that writer, and so does a command that ends the lease of a dead
-  writer by its proof (`end_dead`). The collector then does not wait. A
-  takeover by force leaves the marker, because that writer can be alive.
+- **Leases.** For each writer of a listed pack, the collector reads
+  `lease/<writer>` directly. A writer of a branch has a marker there that names
+  its branch. Thus a lease that no list shows still counts. If the branch of a
+  marker does not name its writer any more, the marker is of a dead writer. The
+  collector ends that marker as a lease: by its proof, or else after `expire`.
+  When the collector ends the lease of a branch, it also removes the marker. A
+  writer that takes a branch from a dead writer removes the marker of that
+  writer. A command that ends the lease of a dead writer by its proof
+  (`end_dead`) also removes it. The collector then does not wait. A takeover by
+  force leaves the marker, because that writer can be alive.
 - **Tags and branches.** A round lists them two times (steps 4 and 8). A name that
   one of the two lists shows stays alive.
 

@@ -15,24 +15,27 @@ Scrub has two passes.
    map nodes, the manifest pages and the file nodes. It reads each node
    one time for each commit. It sorts the chunk IDs in temp files. Then it
    reads each unique chunk one time. Each read checks the CRC of the record
-   and the hash of the data. A parent commit that a GC removed is not damage:
-   scrub does not read parent commits, so it does not report a missing
+   and the hash of the data. A parent commit that a GC removed is not damage.
+   Scrub does not read parent commits, so it does not report a missing
    parent. A bad object is `missing` (no pack has it), `damaged` (its bytes
    do not match its ID) or `I/O` (the store did not answer the read).
 2. **The path pass.** This pass runs only when the check pass finds damage.
-   Scrub walks the directories of the tree of the live root, then of the
-   tree of each ref, in ID order. It walks each distinct tree one time: a
+   Scrub walks the directories of the tree of the live root. Then it walks the
+   tree of each ref, in ID order. It walks each distinct tree one time. A
    ref whose tree is the tree of the live root or of an earlier ref adds no
    walk. It prints the paths of the files that use each bad object, and the
    root of each path. When the report holds 10,000 uses, scrub does not walk
-   the trees that are left, and the report says that the list is cut.
+   the remaining trees. The report then says that the list is cut.
 
 Before the two passes, scrub reads the root node of each distinct tree: the
 tree of the live root and the tree of each ref. The line `Roots verified`
 gives the count.
 
-Scrub opens the store for reading only. It does not change the store, and
-it does not repair damage. Its sorter can write temp files below
+Scrub opens the store only to read it. It does not change the data of the
+store. It does not repair damage. A hold is a lease record in the store.
+When the store header has a node id and this machine has a boot id, the
+hold also has a lock file `lease+<id>.lock` in the journal folder of this
+machine. Scrub removes the record and the file at the end. Its sorter can write temp files below
 `<store>/local/scratch/scrub`. Scrub removes these files at the end.
 
 ## When to run it
@@ -45,7 +48,7 @@ it does not repair damage. Its sorter can write temp files below
 
 ## Run time and memory
 
-- Scrub reads every stored object one time. In our test it read
+- Scrub reads every stored object one time. In our test, scrub read at
   33.7 MB/s (a store of 205.6 MiB with 300,000 small files) and
   37.5 MB/s (a store of 16.4 MiB with 30,000 small files). See the section
   "Scrub (#210)" of [the memory research](../research/gc-memory.md).
@@ -57,8 +60,8 @@ it does not repair damage. Its sorter can write temp files below
 - A store with many refs and damage takes one walk for each distinct tree.
   Refs on the same commit, or on commits with the same tree, add no walk.
 - The memory of the scrub does not grow with the store. Scrub keeps at most
-  1,000,000 node IDs in memory. When that set is full, scrub empties it, and
-  a node that it sees again is read again. The chunk IDs are in temp files,
+  1,000,000 node IDs in memory. When that set is full, scrub empties it.
+  Then scrub reads a node again when it sees that node again. The chunk IDs are in temp files,
   not in memory. In a test with 2,000,000 objects, the process grew by less
   than 64 MiB during the scrub.
 - An object that two commits share is read one time for each commit. A store
@@ -77,8 +80,8 @@ slicefs --json scrub <store>
 | `--json` | Output structured JSON instead of human-readable text |
 | `-h, --help` | Print help (see a summary with '-h') |
 
-Scrub takes no lock of the store, so you can run it on a mounted store. For each
-branch that has a writer (a lease), it prints this warning on stderr:
+Scrub takes no lock of the store. Thus you can run it on a mounted store. For
+each branch that has a writer (a lease), scrub prints this warning on stderr:
 
 ```text
 Warning: branch <name> has a live writer; its newest changes may not be committed yet
@@ -87,7 +90,7 @@ Warning: branch <name> has a live writer; its newest changes may not be committe
 With `--json`, the warning is one JSON line on stderr, for example
 `{"warning":"branch <name> has a live writer; its newest changes may not be committed yet"}`.
 
-Writes that are not committed yet are not checked. For a full check,
+Scrub does not check writes that are not committed yet. For a full check,
 unmount the store first.
 
 ## The output
@@ -127,7 +130,7 @@ Damaged objects
 ```
 
 A store with one bad chunk that only the tag `v1` holds. The live root does
-not have the file `/big.bin`, the tree of the tag has it:
+not have the file `/big.bin`. The tree of the tag has it:
 
 ```text
 SliceFS Scrub Report
@@ -159,19 +162,19 @@ The other lines below a bad object are the uses of it:
 - `ref <short ID> (<name>): <path>` is a file of the tree of a ref.
   `<short ID>` is the shortest unique prefix of the ref ID, as `root list`
   shows it. A ref with no name has no ` (<name>)` part. When the live root
-  and a ref, or two refs, have the same tree, scrub walks the tree one time:
-  the line names the live root, or else the first of the refs in ID order.
+  and a ref, or two refs, have the same tree, scrub walks the tree one time.
+  The line then names the live root, or else the first of the refs in ID order.
 - ` (xattr <name>)` at the end: the value of that extended attribute uses
-  the object, not the file content.
+  the object. The file content does not use it.
 - ` (listing incomplete below here)` at the end: scrub cannot read that
-  directory, so the files below it are not listed.
+  directory. Thus the files below it are not listed.
 - `metadata` in place of the object ID: a metadata node that scrub cannot
   read. The line below it gives the path where the walk stopped.
 - Each name of a hard-linked file is its own line.
 - `(N more files not listed)`: there are more uses than the report keeps.
   When the report is cut (`The list is cut: ...`), scrub can stop the walk
-  of the trees early, so N counts only the uses in the trees that it
-  walked: there can be more.
+  of the trees early. Then N counts only the uses in the trees that scrub
+  walked. There can be more uses.
 
 ### JSON fields
 
@@ -180,7 +183,7 @@ With `--json`, scrub prints one JSON object to stdout.
 | Field | Type | Meaning |
 |---|---|---|
 | `roots_verified` | number | The root nodes read with no error: the tree of the live root and each distinct tree of the refs |
-| `corrupted_roots` | number | The roots (the tree of the live root and each distinct tree of the refs) with at least one find. A lower bound when `damaged_truncated` is true: the trees that the path pass did not walk are not counted |
+| `corrupted_roots` | number | The roots (the tree of the live root and each distinct tree of the refs) where scrub found at least one problem. A lower bound when `damaged_truncated` is true: the trees that the path pass did not walk are not counted |
 | `status` | string | `clean` or `damaged` |
 | `mounted` | bool | True if the store was mounted |
 | `errors` | list of strings | Other errors; at most 1,000 lines, then one line with the count not listed |
@@ -196,14 +199,14 @@ With `--json`, scrub prints one JSON object to stdout.
 | `damaged[].files[].root` | string | `live` (the tree of the live root) or `ref` (the tree of a ref) |
 | `damaged[].files[].ref` | string | Only for `ref`: the full ref ID, as `root list --json` prints it in `id` |
 | `damaged[].files[].version` | null | Always `null` |
-| `damaged[].files[].path` | string | The path from the root directory, starting with `/` |
+| `damaged[].files[].path` | string | The path from the root directory. It starts with `/` |
 | `damaged[].files[].xattr` | string | Only for an xattr value: the name of the xattr |
 | `damaged[].files[].incomplete` | bool | Only when true: the files below `path` are not listed |
 | `damaged[].files_total` | number | All uses found, also the ones not listed. A lower bound when `damaged_truncated` is true: the trees that the path pass did not walk are not counted |
 | `damaged_truncated` | bool | True if a limit cut `damaged` or a `files` list, or stopped the path pass before the last tree |
 
 When scrub finds damage or cannot run, it also writes one line
-`{"error":"<text>"}` to stderr. The line is valid JSON: quotes,
+`{"error":"<text>"}` to stderr. The line is valid JSON. The quotes,
 backslashes and newlines in the text are escaped.
 
 ## Exit status
@@ -221,33 +224,33 @@ Exit status:
 
 1. Mount the store. For each `live:` path in the report, delete the file.
    Then copy the file back from a backup. Do not write over the file in
-   place: a write to a part of the file can read the bad chunk.
+   place. A write to a part of the file can read the bad chunk.
    For each `ref` path, the file is in the tree of that ref:
    - A branch: mount it with `slicefs mount <mountpoint> --store <store>
-     --root <ref>`, then delete the file and copy it back as above.
-   - A tag or a pin: its mount is read-only, so you cannot delete the file.
+     --root <ref>`. Then delete the file and copy it back as above.
+   - A tag or a pin: its mount is read-only. Thus you cannot delete the file.
      If you do not need the state of the ref, delete the ref with
      `slicefs root delete <store> <ref>`. See [Branches, tags and
      pins](roots.md).
 2. Unmount the store. Run `slicefs scrub <store>` again. Then run `slicefs gc
-   <store>`: it frees a bad object when no file and no ref uses it.
+   <store>`. It frees a bad object when no file and no ref uses it.
 
 GC removes a bad object only when no file and no ref uses it:
 
 - GC keeps a bad object while a file or a ref uses it. The GC does not
-  read the chunk data, so it does not see that the chunk is bad.
-- GC can copy the bad record to a new pack. It copies the record unchanged,
-  so scrub still finds the damage.
+  read the chunk data. Thus it does not see that the chunk is bad.
+- GC can copy the bad record to a new pack. It copies the record with no
+  change. Thus scrub still finds the damage.
 - In our test, `slicefs gc` and `slicefs gc --full` exited 0 on a store
   with a bad chunk. Scrub found the same bad object and the same path
-  after each GC. After the files that used the chunk were deleted, a GC
-  removed it, and scrub exited 0.
-- If the bad object is a node of a file's chunk list, GC cannot read it.
+  after each GC. The files that used the chunk were then deleted. After
+  that, a GC removed the chunk, and scrub exited 0.
+- If the bad object is a node of the chunk list of a file, GC cannot read it.
   Then GC stops with an error (`GC mark: object ...`) and deletes nothing.
-  Delete the listed files first, then run GC again.
+  Delete the listed files first. Then run GC again.
 
 Metadata:
 
 - An `unreadable metadata` entry with `(listing incomplete below here)`
-  means that the files below that path are not listed. They can be damaged
-  too. Restore all of them from a backup.
+  tells you that the files below that path are not listed. They can also be
+  damaged. Restore all of them from a backup.
