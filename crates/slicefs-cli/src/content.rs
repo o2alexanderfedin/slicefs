@@ -654,7 +654,10 @@ pub fn copy_ref_map(store: &Path) -> std::io::Result<metadata::names::RefMap> {
     let node = header.node().ok_or_else(|| std::io::Error::other("the store header has no node line"))?;
     let hasher = hasher_of(store, Some(&header))?;
     let opts = front_options(hasher, Some(&header), false);
-    let es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
+    let mut es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
+    // The hold and the writers of the copy get the proof of a lock file: a
+    // killed run leaves no lease that makes a later gc of the copy wait.
+    es.lease_home = lease_home(store, Some(&header), None);
     Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt))
 }
 

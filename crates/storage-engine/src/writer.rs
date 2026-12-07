@@ -1499,7 +1499,14 @@ impl Writer {
         };
         let values = &*self.store.values;
         match swap_sure(values, space, &self.key, Some(&held.version), &new) {
-            Err(e) if e.kind == ErrorKind::CasConflict => return Err(Error::LeaseLost),
+            Err(e) if e.kind == ErrorKind::CasConflict => {
+                // Another one ended the lease: its lock file has no use now.
+                drop(held);
+                if let Some(lock) = self.own.take() {
+                    lock.remove();
+                }
+                return Err(Error::LeaseLost);
+            }
             r => r?,
         };
         // The lease of a writer of tags, or the marker of a branch writer.

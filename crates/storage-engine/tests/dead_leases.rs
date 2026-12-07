@@ -240,3 +240,18 @@ fn a_proof_of_another_home_is_not_taken() {
     assert!(t.elapsed() >= s.t.expire, "a copied lock file proved a lease dead after {:?}", t.elapsed());
     assert_eq!(c.expired, 1, "{c:?}");
 }
+
+/// A live writer whose lease a collector ended after `expire` (it did not
+/// renew) gets `LeaseLost` at its close, and its lock file goes too.
+#[test]
+fn a_writer_that_lost_its_lease_leaves_no_lock_file() {
+    let dir = TempDir::new().unwrap();
+    let mut s = store(dir.path(), true);
+    s.t.expire = Duration::from_millis(300);
+    let w = Writer::open_bare(&s).unwrap();
+    let c = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
+    assert_eq!(c.expired, 1, "{c:?}");
+    assert_eq!(locks(dir.path()), 1, "the lock file of a live owner stays");
+    assert!(matches!(w.close(), Err(storage_engine::Error::LeaseLost)));
+    assert_eq!(locks(dir.path()), 0, "the close removes it");
+}
