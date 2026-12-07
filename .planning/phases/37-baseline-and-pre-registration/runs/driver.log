@@ -1,0 +1,19 @@
+2026-12-07T18:30:33Z cell index10m-linux: warm-up, 10 warm, 5 cold
+2026-12-07T18:30:34Z build linux (for index10m-linux)
+2026-12-07T18:32:28Z run index10m-linux warmup seq=0 attempt=1 status=loaded rc=0
+2026-12-07T18:32:42Z run index10m-linux warm seq=1 attempt=1 status=loaded rc=0
+2026-12-07T18:32:55Z run index10m-linux warm seq=2 attempt=1 status=loaded rc=0
+2026-12-07T18:33:08Z run index10m-linux warm seq=3 attempt=1 status=loaded rc=0
+2026-12-07T18:33:23Z run index10m-linux warm seq=4 attempt=1 status=loaded rc=0
+2026-12-07T18:33:42Z run index10m-linux warm seq=5 attempt=1 status=loaded rc=0
+2026-12-07T18:34:02Z run index10m-linux warm seq=6 attempt=1 status=loaded rc=0
+2026-12-07T18:34:21Z run index10m-linux warm seq=7 attempt=1 status=loaded rc=0
+2026-12-07T18:34:41Z run index10m-linux warm seq=8 attempt=1 status=loaded rc=0
+2026-12-07T18:35:03Z run index10m-linux warm seq=9 attempt=1 status=loaded rc=0
+2026-12-07T18:35:22Z run index10m-linux warm seq=10 attempt=1 status=loaded rc=0
+2026-12-07T18:36:59Z run index10m-linux cold seq=1 attempt=1 status=loaded rc=0
+2026-12-07T18:38:32Z run index10m-linux cold seq=2 attempt=1 status=loaded rc=0
+2026-12-07T18:40:13Z run index10m-linux cold seq=3 attempt=1 status=loaded rc=0
+2026-12-07T18:41:59Z run index10m-linux cold seq=4 attempt=1 status=loaded rc=0
+2026-12-07T18:43:31Z run index10m-linux cold seq=5 attempt=1 status=loaded rc=0
+2026-12-07T18:43:31Z done

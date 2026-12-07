@@ -1,0 +1,15 @@
+os_version=26.2
+host_cpus=32
+host_mem_bytes=206158430208
+docker_server=29.8.2
+vm_cpus_mem=32 cpus, 16837255168 bytes
+vm_kernel=7.2.12-orbstack-00394-gbecdd6130068
+vm_rustc=rustc 1.100.0 (0ef1bc386 2026-11-09)
+host_rustc=rustc 1.95.0-nightly (9e79395f9 2026-02-10)
+rustc_wrapper_set=no
+src_rev=3eaa06212a3fc25ce1e029dd13a0a78951ef2cbb
+product_code=4ce7e604fc041794b79a14fdc969c0d75b08f3ef
+driver_tree_rev=3eaa06212a3fc25ce1e029dd13a0a78951ef2cbb
+driver_tree_dirty=no
+boost_tar_sha256=fda716c965911f8609aa52764c940469020e30ceeb79311ddf65f8c69d67ff71
+macos_cold=fresh-dir (no sudo for purge): the first run on a new directory, not a cold page cache
