@@ -187,7 +187,7 @@ With `--json`, scrub prints one JSON object to stdout.
 | `status` | string | `clean` or `damaged` |
 | `mounted` | bool | True if the store was mounted |
 | `errors` | list of strings | Other errors; at most 1,000 lines, then one line with the count not listed |
-| `saturated_blocks` | number | Blocks whose refcount is at its highest value. GC does not use refcounts. GC removes a block when no live root reaches it |
+| `saturated_blocks` | number | Blocks whose refcount is at its highest value. GC does not use refcounts. GC removes a block when no file or ref uses it |
 | `objects_verified` | number | The objects read with no error |
 | `bad_objects` | number | All bad objects found, also the ones not listed |
 | `damaged` | list | The bad objects (at most 10,000), then the metadata entries (at most 1,000) |

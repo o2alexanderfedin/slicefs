@@ -234,9 +234,9 @@ object damages. See [Check a store with scrub](scrub.md).
   is busy when all its upload slots stay busy for 10 s. For example, a pack
   upload does not end on a disk that stops. On a busy store, a write, a
   `flush` (`close`) and an `fsync` wait and try again for up to 60 s. Then
-  they fail with `EIO`. The journal of the write log has no write-behind
-  (format 9 had one). On a slow disk, the kernel can keep many unsynced bytes
-  of the journal. The next sync then waits for all of them. A release or a
+  they fail with `EIO`. The journal of the write log has no write-behind. On
+  a slow disk, the kernel can keep many unsynced bytes of the journal. The
+  next sync then waits for all of them. A release or a
   commit that meets a busy store loses no data. The file stays in memory and
   in the write log, and a later commit stores it. The write waits on its
   worker. With 1 worker (the macOS default), the mount can give no answer for
