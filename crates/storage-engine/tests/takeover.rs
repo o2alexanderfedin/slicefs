@@ -370,6 +370,41 @@ mod virtual_time {
         log.commit(&w, root, 0, b"", Some(a)).unwrap();
     }
 
+    /// The rule of `slicefs gc` (row 1 only): a live writer that does not
+    /// renew (the target of `rehash`, `seed`), seen from another boot with the
+    /// same machine id (a clone), keeps its lease, and no watch is made. The
+    /// watch of `end_dead_leases` would end it.
+    #[test]
+    fn end_dead_leases_now_leaves_a_writer_of_another_boot() {
+        let (s, clock) = world();
+        let home = MemHome::new(1);
+        let (w, log) = open(&s, &home, &OpenOptions::default()).unwrap();
+        let a = log.append(b"a").unwrap();
+        let root = w.put(b"data").unwrap();
+        log.commit(&w, root, 0, b"", Some(a)).unwrap();
+        let clone = MemHome::new(1).with_boot(2);
+        let ended = BranchLog::end_dead_leases_now(&s, &["b"], &clone, Some(STORE)).unwrap();
+        assert_eq!(ended, vec![false]);
+        assert_eq!(clock.now(), Duration::ZERO, "no watch");
+        assert!(s.branch_leased("b").unwrap(), "the live writer keeps its lease");
+        let a = log.append(b"b").unwrap();
+        let root = w.put(b"more").unwrap();
+        log.commit(&w, root, 0, b"", Some(a)).unwrap();
+        // The old rule ends it after the watch.
+        assert_eq!(end_dead_on(&s, &["b"], &clone, &OpenOptions::default()), vec![true]);
+    }
+
+    /// Row 1 still ends a dead lease at once with the rule of `slicefs gc`.
+    #[test]
+    fn end_dead_leases_now_ends_a_dead_lease_of_this_kernel() {
+        let (s, clock) = world();
+        let home = MemHome::new(1);
+        crashed(&s, &home);
+        assert_eq!(BranchLog::end_dead_leases_now(&s, &["b"], &home, Some(STORE)).unwrap(), vec![true]);
+        assert_eq!(clock.now(), Duration::ZERO);
+        assert!(!s.branch_leased("b").unwrap());
+    }
+
     #[test]
     fn end_dead_leases_watches_once_for_many() {
         let (s, clock) = world();

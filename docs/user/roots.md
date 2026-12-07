@@ -279,7 +279,7 @@ A command that deletes a ref (`root delete`, `pin rm`, the expiry pass) frees no
 Run the collector with `slicefs gc <store> [--grace SECS] [--name-grace SECS] [--for SECS]`. The command does these steps:
 
 1. It runs the expiry pass.
-2. It ends the lease of each branch whose writer is dead on this machine.
+2. It ends the lease of each branch whose writer is dead on this machine. Only the proof of the same boot counts. A lease of an earlier boot stays, also when the machine id is the same. The collector ends that lease after `expire` (15 minutes).
 3. It runs rounds of the collector until one round does nothing. With `--for`, it then runs rounds for that number of seconds more.
 
 Each round prints one line:
