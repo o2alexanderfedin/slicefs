@@ -467,7 +467,11 @@ pub struct RefInfo {
     pub engine_name: String,
     pub id: RefId,
     pub props: Props,
-    /// The engine commit that the ref names now.
+    /// The engine commit that the ref names now, with no pack list
+    /// (`packs` is empty). The pack list of a commit grows with the store,
+    /// and a listing keeps every ref, so a list of refs with their pack lists
+    /// would grow as refs × packs. An engine call that needs the packs opens
+    /// the ref by its name (a held reader reads the whole commit).
     pub head: Commit,
     /// Why the note does not read, or `None`. A damaged ref is listed, with
     /// the ID that its name gives (or `RefId::NIL`) and no other property.
@@ -825,11 +829,13 @@ impl RefMap {
         let Some(kind) = kind_of(branch, name) else {
             return Ok(None);
         };
-        let head = match if branch { self.store.branch(name) } else { self.store.tag(name) } {
+        let mut head = match if branch { self.store.branch(name) } else { self.store.tag(name) } {
             Ok(c) => c,
             Err(storage_engine::Error::NotFound) => return Ok(None),
             Err(e) => return Err(RefError::Failed(format!("the ref {name}: {e}"))),
         };
+        // See `RefInfo::head`: a listing keeps no pack list.
+        head.packs = Vec::new();
         let (props, damaged) = match Props::decode(&head.note) {
             Ok(p) if p.kind == kind => (p, None),
             Ok(p) => {

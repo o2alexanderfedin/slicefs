@@ -497,10 +497,9 @@ fn parents_first(commits: &[LiveCommit]) -> Vec<usize> {
 /// The kinds of ref that a copy keeps: a temporary branch is not kept.
 const KEPT: [RefKind; 3] = [RefKind::Branch, RefKind::Tag, RefKind::Pin];
 
-/// The kept refs of `refs`, in the order of their IDs. The pack list of each
-/// engine commit is dropped: a run needs the name, the note and the commit
-/// object of a ref, and a pack list grows with the store while a run keeps
-/// every ref for its whole time.
+/// The kept refs of `refs`, in the order of their IDs. A listing has no pack
+/// list of an engine commit (`RefInfo::head`): a run needs the name, the note
+/// and the commit object of a ref.
 /// The name of a branch of `src` that has a writer (a lease), or `None`. A
 /// temporary branch counts: a mount that runs holds one.
 fn branch_with_writer(src: &Path) -> Result<Option<String>, Error> {
@@ -510,11 +509,7 @@ fn branch_with_writer(src: &Path) -> Result<Option<String>, Error> {
 }
 
 fn list_kept(refs: &RefMap) -> Result<Vec<RefInfo>, Error> {
-    let mut infos = refs.list(&KEPT)?;
-    for info in &mut infos {
-        info.head.packs = Vec::new();
-    }
-    Ok(infos)
+    Ok(refs.list(&KEPT)?)
 }
 
 /// The engine names (branch or tag space, then the name) of the refs of `after`

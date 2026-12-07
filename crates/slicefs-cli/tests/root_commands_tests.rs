@@ -529,3 +529,27 @@ fn an_offline_root_commit_uses_the_branch_journal() {
     assert!(content::ref_map(&store).unwrap().resolve("on", |_| true).is_ok(), "a ref command runs beside the mount");
     started.stop();
 }
+
+/// WR-04 of the Phase 41 review: a ref listing keeps no pack list. The pack
+/// list of a commit grows with the store, so a listing of every ref with its
+/// pack list (the expiry sweep, `root list`, `resolve`) grew as refs × packs.
+#[test]
+fn a_ref_listing_keeps_no_pack_list() {
+    let (_dir, store, _) = seeded();
+    for name in ["t1", "t2"] {
+        let out = root("clone", &store, &[host(), "--kind", "tag", "--name", name]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let refs = content::ref_map(&store).unwrap();
+    // The engine commit of the branch has packs; the listing has none of them.
+    let whole = storage_engine::Reader::open_branch(refs.store(), host(), false).unwrap();
+    assert!(!whole.commit().packs.is_empty(), "the head commit names its packs");
+    let all = refs.list_all().unwrap();
+    assert_eq!(all.len(), 3);
+    for info in &all {
+        assert!(info.head.packs.is_empty(), "{} keeps {} packs", info.engine_name, info.head.packs.len());
+    }
+    let one = refs.resolve("t1", |_| true).unwrap();
+    assert!(one.head.packs.is_empty());
+    assert_eq!(one.commit_key(), all.iter().find(|i| i.engine_name == "t1").unwrap().commit_key());
+}
