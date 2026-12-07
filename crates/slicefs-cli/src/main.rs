@@ -2,7 +2,7 @@
 //!
 //! Parses the CLI arguments and dispatches to the appropriate subcommand.
 
-use slicefs_cli::{cli, gc, host, mount, pins, rehash, roots, scrub, seed, stats, store_spec, unmount};
+use slicefs_cli::{cli, compose, gc, host, mount, pins, rehash, roots, scrub, seed, stats, store_spec, unmount};
 use clap::Parser;
 use cli::{Cli, Cmd};
 
@@ -38,7 +38,24 @@ fn main() {
         }
         std::process::exit(1);
     }
+    // The composition root: the values of the command line become one
+    // `Config`, and the `Config` one `App`. The commands that get the `App`
+    // open their stores through it.
+    let app = compose::config_from(branch.clone(), local_dir.clone(), host::machine_id_file(), &s3)
+        .map_err(std::io::Error::other)
+        .and_then(compose::app);
     store_spec::select(s3);
+    let app = match app {
+        Ok(app) => app,
+        Err(why) => {
+            if json {
+                eprintln!("{}", json_error(&why));
+            } else {
+                eprintln!("slicefs error: {why}");
+            }
+            std::process::exit(1);
+        }
+    };
 
     let dirty = cli.command.dirty_config();
     match cli.command {
@@ -121,7 +138,7 @@ fn main() {
             }
         }
         Cmd::Stats { store } => {
-            if let Err(e) = stats::run_stats(&store, json) {
+            if let Err(e) = stats::run_stats(&app, &store, json) {
                 if json {
                     eprintln!("{}", json_error(&*e));
                 } else {

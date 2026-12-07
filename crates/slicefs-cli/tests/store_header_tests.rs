@@ -89,7 +89,7 @@ fn read_commands(dir: &Path) -> Vec<(&'static str, Outcome)> {
     let store = &dir.join("store");
     let s = |r: Result<(), Box<dyn std::error::Error>>| r.map_err(|e| e.to_string());
     vec![
-        ("stats", s(stats::run_stats(store, false))),
+        ("stats", s(stats::run_stats(&slicefs_cli::compose::current().unwrap(), store, false))),
         ("scrub", s(scrub::run_scrub(store, false))),
         ("content::open_read_only", content::open_read_only(store).map(drop).map_err(|e| e.to_string())),
     ]
@@ -192,7 +192,7 @@ fn a_format_6_store_is_refused() {
     plant_format_file(&store, 6, "metadata and file content in packs, tagged object IDs");
     let results = [
         ("mount", mount(&store, &StartArgs::default())),
-        ("stats", stats::run_stats(&store, false).map_err(|e| e.to_string())),
+        ("stats", stats::run_stats(&slicefs_cli::compose::current().unwrap(), &store, false).map_err(|e| e.to_string())),
     ];
     assert_refused(&results, &["store format 6 in a FORMAT file is not supported", "no migration tool"]);
 }
@@ -235,7 +235,7 @@ fn a_format_8_store_is_refused() {
         let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with(drop_prefix)).collect();
         let other = TempDir::new().unwrap();
         common::make_header(other.path(), &(kept.join("\n") + "\n"));
-        let results = [("mount", mount(other.path(), &StartArgs::default())), ("stats", stats::run_stats(other.path(), false).map_err(|e| e.to_string()))];
+        let results = [("mount", mount(other.path(), &StartArgs::default())), ("stats", stats::run_stats(&slicefs_cli::compose::current().unwrap(), other.path(), false).map_err(|e| e.to_string()))];
         assert_refused(&results, &["FORMAT line"]);
     }
 }
@@ -330,7 +330,7 @@ fn seed_writes_the_header_first() {
 fn an_empty_store_read_writes_nothing() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir_all(dir.path().join("pack")).unwrap();
-    stats::run_stats(dir.path(), false).unwrap();
+    stats::run_stats(&slicefs_cli::compose::current().unwrap(), dir.path(), false).unwrap();
     assert!(!dir.path().join(FORMAT_FILE).exists(), "no FORMAT file is written");
     assert!(header::read(dir.path()).unwrap().is_none(), "no header is written");
     assert!(!dir.path().join("name").exists(), "no engine space is made");

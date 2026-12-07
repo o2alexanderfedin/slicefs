@@ -2326,6 +2326,7 @@ dependencies = [
  "prolly",
  "serde",
  "serde_json",
+ "slicefs",
  "slicefs-traits",
  "storage",
  "storage-engine",

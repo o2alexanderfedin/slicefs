@@ -44,10 +44,15 @@ pub fn select(branch: Option<String>, local: Option<PathBuf>, machine_id_file: O
 
 /// The branch that a command works on: `--branch`, else [`default_branch`].
 pub fn selected_branch() -> io::Result<String> {
-    match chosen(|s| s.branch.clone()) {
+    match selected_branch_option() {
         Some(b) => Ok(b),
         None => default_branch(),
     }
+}
+
+/// The branch that `--branch` named (`None`: the host name).
+pub(crate) fn selected_branch_option() -> Option<String> {
+    chosen(|s| s.branch.clone())
 }
 
 /// The journal directory that `--local-dir` named (`None`: `local` in the
@@ -69,49 +74,16 @@ pub fn machine_id_file_of(option: Option<&Path>, var: Option<OsString>) -> Optio
 }
 
 /// The most bytes of a branch name that [`default_branch`] gives.
-pub const MAX_BRANCH: usize = 240;
+pub const MAX_BRANCH: usize = slicefs::host::MAX_BRANCH;
 
-/// The host name as the name of a branch: lower case, and each character
-/// other than `a-z 0-9 . _ -` becomes `-`. An empty name, a name of more than
-/// [`MAX_BRANCH`] bytes, or a name that is only dots and dashes is an error,
-/// and the text asks for `--branch`.
+/// The host name as the name of a branch (see [`slicefs::host::default_branch`]).
 pub fn default_branch() -> io::Result<String> {
-    branch_of(&host_name()?)
+    slicefs::host::default_branch()
 }
 
-/// The name of a branch from a host name (the part of [`default_branch`] that
-/// needs no system call).
+/// The name of a branch from a host name (see [`slicefs::host::branch_of`]).
 pub fn branch_of(host: &str) -> io::Result<String> {
-    let ask = |why: &str| io::Error::other(format!("the host name {host:?} is not a branch name ({why}); name the branch with --branch NAME"));
-    let name: String = host
-        .trim()
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-') { c } else { '-' })
-        .collect();
-    // A name made of dots would be a path name like `.` or `..`.
-    let name = name.trim_matches(|c| c == '.' || c == '-').to_string();
-    if name.is_empty() {
-        return Err(ask("it is empty"));
-    }
-    if name.len() > MAX_BRANCH {
-        return Err(ask(&format!("it has {} bytes, the most is {MAX_BRANCH}", name.len())));
-    }
-    Ok(name)
-}
-
-/// The host name of the system (`gethostname`).
-fn host_name() -> io::Result<String> {
-    let mut buf = vec![0u8; 256];
-    // SAFETY: `buf` is valid for `buf.len()` bytes, and `gethostname` writes
-    // at most that many (it may not end the text with a NUL when the name is
-    // that long: the buffer is searched for the end below).
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-    if rc != 0 {
-        return Err(io::Error::other(format!("the host name cannot be read ({}); name the branch with --branch NAME", io::Error::last_os_error())));
-    }
-    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-    Ok(String::from_utf8_lossy(&buf[..end]).into_owned())
+    slicefs::host::branch_of(host)
 }
 
 #[cfg(test)]

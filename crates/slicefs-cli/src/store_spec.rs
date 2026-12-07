@@ -23,6 +23,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+use slicefs::location::{self, Location};
+use slicefs::{OpenMode, StoreOpener};
 use storage_engine::Store;
 
 /// The refusal of an `s3://` store in a build that has no S3 code.
@@ -33,10 +35,6 @@ pub const NEEDS_LOCAL: &str = "an s3:// store needs --local-dir DIR: the write l
 
 /// The start of the path of an S3 store.
 const SCHEME: &str = "s3://";
-
-/// The most items of one page of a list of the S3 server.
-#[cfg(feature = "s3")]
-const PAGE: u16 = 1000;
 
 /// The place of a store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,22 +53,18 @@ impl StoreSpec {
     /// (`http://...`) is not a store: both are refused. Any other path is a
     /// directory.
     pub fn parse(path: &Path) -> Result<StoreSpec, String> {
-        let Some(text) = path.to_str() else { return Ok(StoreSpec::Dir(path.to_path_buf())) };
-        let Some(rest) = text.strip_prefix(SCHEME) else {
-            if has_other_scheme(text) {
-                return Err("a store is a directory or s3://BUCKET/PREFIX".to_string());
-            }
-            return Ok(StoreSpec::Dir(path.to_path_buf()));
-        };
-        let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
-        if bucket.is_empty() {
-            return Err("an S3 store is s3://BUCKET/PREFIX: the bucket name is missing".to_string());
+        Ok(match Location::parse(path)? {
+            Location::Dir(dir) => StoreSpec::Dir(dir),
+            Location::Url { bucket, prefix, .. } => StoreSpec::S3 { bucket, prefix },
+        })
+    }
+
+    /// The place as a [`Location`] of the library.
+    pub fn location(&self) -> Location {
+        match self {
+            StoreSpec::Dir(dir) => Location::Dir(dir.clone()),
+            StoreSpec::S3 { bucket, prefix } => Location::Url { scheme: "s3".to_string(), bucket: bucket.clone(), prefix: prefix.clone() },
         }
-        let prefix = prefix.trim_end_matches('/');
-        if !prefix.is_empty() && prefix.split('/').any(str::is_empty) {
-            return Err("an S3 store is s3://BUCKET/PREFIX: the prefix has an empty part".to_string());
-        }
-        Ok(StoreSpec::S3 { bucket: bucket.to_string(), prefix: prefix.to_string() })
     }
 
     /// True when `path` names an S3 store (it starts with `s3://`).
@@ -79,42 +73,15 @@ impl StoreSpec {
     }
 }
 
-/// True when `text` starts with `scheme://` of a scheme that is not `s3`.
-fn has_other_scheme(text: &str) -> bool {
-    let Some((scheme, _)) = text.split_once("://") else { return false };
-    let mut chars = scheme.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
-}
-
 /// How to reach an S3 server (the global options `--s3-*`). The login is not
 /// here: it is the standard chain of AWS.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct S3Options {
-    /// `--s3-endpoint`: the URL of a server that is not Amazon.
-    pub endpoint: Option<String>,
-    /// `--s3-region`.
-    pub region: Option<String>,
-    /// `--s3-path-style`: the bucket is in the path of the URL.
-    pub path_style: bool,
-    /// `--s3-allow-http`: plain HTTP also to another host.
-    pub allow_http: bool,
-    /// `--s3-ca-file`: more certificates to trust.
-    pub ca_file: Option<PathBuf>,
-}
+pub type S3Options = slicefs::S3Config;
 
-impl S3Options {
-    /// Refuses an endpoint with a user name or a password in its URL: the text
-    /// of an error can name the endpoint, and no secret may be in a message.
-    /// The refusal does not repeat the URL.
-    pub fn check(&self) -> Result<(), String> {
-        let Some(url) = self.endpoint.as_deref() else { return Ok(()) };
-        let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
-        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-        if authority.contains('@') {
-            return Err("--s3-endpoint must not have a user name or a password in the URL".to_string());
-        }
-        Ok(())
-    }
+/// Refuses an endpoint with a user name or a password in its URL: the text of
+/// an error can name the endpoint, and no secret may be in a message. The
+/// refusal does not repeat the URL.
+fn check_s3(s3: &S3Options) -> Result<(), String> {
+    s3.endpoint.as_deref().map_or(Ok(()), slicefs::config::check_endpoint)
 }
 
 /// What the command line chose (set by `main`, once).
@@ -146,7 +113,7 @@ pub fn check_stores(stores: &[&Path], local: Option<&Path>, s3: &S3Options) -> R
                 if !cfg!(feature = "s3") {
                     return Err(NO_FEATURE.to_string());
                 }
-                s3.check()?;
+                check_s3(s3)?;
                 if local.is_none() {
                     return Err(NEEDS_LOCAL.to_string());
                 }
@@ -156,45 +123,37 @@ pub fn check_stores(stores: &[&Path], local: Option<&Path>, s3: &S3Options) -> R
     Ok(())
 }
 
-/// The engine store of `spec`. A directory store is the one of
-/// [`chunk_store::engine::dir_store`] (its temporary files in `local/scratch`
-/// of the directory). An S3 store keeps its temporary files in `scratch` of
-/// its own folder in `local` (`--local-dir`, made here, see
-/// [`store_home_in`]) and needs it; the store has the default hasher and
-/// tuning, as `dir_store` gives. Nothing is written to the store.
+/// The engine store of `spec`, from the factory of an `App` of `s3` and
+/// `local` ([`slicefs::StoreOpener::open_store`], a bare open). A directory
+/// store is the one of [`chunk_store::engine::dir_store`] (its temporary files
+/// in `local/scratch` of the directory). An S3 store keeps its temporary files
+/// in `scratch` of its own folder in `local` (`--local-dir`, made by the open,
+/// see [`store_home_in`]) and needs it. The store has the default hasher and
+/// tuning. Nothing is written to the store.
 pub fn open_store(spec: &StoreSpec, s3: &S3Options, local: Option<&Path>) -> io::Result<Store> {
-    match spec {
-        StoreSpec::Dir(path) => chunk_store::engine::dir_store(path).map_err(io::Error::other),
-        StoreSpec::S3 { bucket, prefix } => {
-            if !cfg!(feature = "s3") {
-                return Err(io::Error::other(NO_FEATURE));
-            }
-            s3.check().map_err(io::Error::other)?;
-            let local = local.ok_or_else(|| io::Error::other(NEEDS_LOCAL))?;
-            let home = local.join(home_name(spec, s3));
-            std::fs::create_dir_all(&home)?;
-            open_s3(bucket, prefix, s3, &home)
-        }
+    refuse_without_feature(spec)?;
+    open_store_in(&crate::compose::app_from(None, local.map(Path::to_path_buf), None, s3)?, spec, &OpenMode::bare())
+}
+
+/// The engine store of `spec` from the factory of `app`, built as `mode` says.
+pub fn open_store_in(app: &impl StoreOpener, spec: &StoreSpec, mode: &OpenMode) -> io::Result<Store> {
+    refuse_without_feature(spec)?;
+    app.open_store(&spec.location(), mode)
+}
+
+/// [`NO_FEATURE`] for an S3 store in a build with no S3 code.
+fn refuse_without_feature(spec: &StoreSpec) -> io::Result<()> {
+    if matches!(spec, StoreSpec::S3 { .. }) && !cfg!(feature = "s3") {
+        return Err(io::Error::other(NO_FEATURE));
     }
-}
-
-#[cfg(feature = "s3")]
-fn open_s3(bucket: &str, prefix: &str, opts: &S3Options, home: &Path) -> io::Result<Store> {
-    let s3 = s3_backend::connect(bucket, prefix, opts)?;
-    Ok(Store::new(s3.clone(), s3, home.join("scratch")))
-}
-
-#[cfg(not(feature = "s3"))]
-fn open_s3(_bucket: &str, _prefix: &str, _opts: &S3Options, _home: &Path) -> io::Result<Store> {
-    Err(io::Error::other(NO_FEATURE))
+    Ok(())
 }
 
 /// The engine store of the path `store`, with the options of the command line
-/// (`--s3-*`, `--local-dir`). Every command that needs the engine of a store
-/// opens it here.
+/// (`--s3-*`, `--local-dir`), from the factory of [`crate::compose::current`].
 pub fn engine_store(store: &Path) -> io::Result<Store> {
     let spec = StoreSpec::parse(store).map_err(io::Error::other)?;
-    open_store(&spec, &selected_s3(), crate::host::selected_local().as_deref())
+    open_store_in(&crate::compose::current()?, &spec, &OpenMode::bare())
 }
 
 /// The directory of this machine that holds the host-local files of a store:
@@ -223,7 +182,7 @@ pub(crate) fn home_of(store: &Path, selected: Option<PathBuf>) -> PathBuf {
 /// the scratch files of one store must never meet those of another: a journal
 /// of one store that the open of another store reads is set aside, and its
 /// acknowledged records are not replayed. The digest is a keyed BLAKE3 digest
-/// of the place of the store ([`home_name`]), so the name has no raw path, URL
+/// of the place of the store ([`home_key`]), so the name has no raw path, URL
 /// or id in it. A store that `path` does not parse as gets the digest of the
 /// path text (the command refuses such a store before it uses the folder).
 ///
@@ -232,71 +191,26 @@ pub(crate) fn home_of(store: &Path, selected: Option<PathBuf>) -> PathBuf {
 /// one folder.
 pub fn store_home_in(store: &Path, local: &Path) -> PathBuf {
     match StoreSpec::parse(store) {
-        Ok(StoreSpec::Dir(dir)) if place_of(local) == place_of(&dir.join("local")) => local.to_path_buf(),
-        Ok(spec) => local.join(home_name(&spec, &selected_s3())),
-        Err(_) => local.join(digest_name(store.as_os_str().as_encoded_bytes())),
+        Ok(spec) => location::store_home_in(&spec.location(), &home_key(&spec, &selected_s3()), local),
+        Err(_) => local.join(location::digest_name(store.as_os_str().as_encoded_bytes())),
     }
 }
 
-/// The context of the keyed digest of [`home_name`].
-const HOME_CONTEXT: &str = "slicefs 2026-12 local-dir store folder v1";
-
-/// The name of the folder of a store in `--local-dir`: a keyed digest of its
-/// place. For a directory that is its absolute path, with the symlinks of the
-/// part that is there resolved ([`place_of`]), so `rel/store`, `/abs/store`
-/// and a path through a symlink give the same folder, also before the store is
-/// made. For an S3 store it is the endpoint (`--s3-endpoint`, none for AWS),
-/// the bucket and the prefix: two servers with the same bucket name are two
-/// stores. A copy of a store (`slicefs rehash SRC DST`) is at another place,
-/// so it gets a folder of its own, although it keeps the node id of its source.
-pub(crate) fn home_name(spec: &StoreSpec, s3: &S3Options) -> String {
-    let mut id: Vec<u8> = Vec::new();
+/// The bytes of the place of a store (as `slicefs::Backend::home_key` gives
+/// them). Their keyed digest ([`location::digest_name`]) is the name of the
+/// folder of the store in `--local-dir`. For a directory the place is its
+/// absolute path, with the symlinks of the part that is there resolved, so
+/// `rel/store`, `/abs/store` and a path through a symlink give the same
+/// folder, also before the store is made. For an S3 store it is the endpoint
+/// (`--s3-endpoint`, none for AWS), the bucket and the prefix: two servers
+/// with the same bucket name are two stores. A copy of a store (`slicefs
+/// rehash SRC DST`) is at another place, so it gets a folder of its own,
+/// although it keeps the node id of its source.
+fn home_key(spec: &StoreSpec, s3: &S3Options) -> Vec<u8> {
     match spec {
-        StoreSpec::Dir(path) => {
-            id.extend_from_slice(b"dir\0");
-            id.extend_from_slice(place_of(path).as_os_str().as_encoded_bytes());
-        }
-        StoreSpec::S3 { bucket, prefix } => {
-            id.extend_from_slice(b"s3\0");
-            for part in [s3.endpoint.as_deref().unwrap_or(""), bucket, prefix] {
-                id.extend_from_slice(&(part.len() as u64).to_le_bytes());
-                id.extend_from_slice(part.as_bytes());
-            }
-        }
+        StoreSpec::Dir(dir) => location::dir_key(dir),
+        StoreSpec::S3 { bucket, prefix } => location::url_key("s3", &[s3.endpoint.as_deref().unwrap_or(""), bucket, prefix]),
     }
-    digest_name(&id)
-}
-
-/// `store-` and 32 hex digits of the keyed digest of `id`.
-fn digest_name(id: &[u8]) -> String {
-    let mut h = blake3::Hasher::new_derive_key(HOME_CONTEXT);
-    h.update(id);
-    let hex = h.finalize().to_hex();
-    format!("store-{}", &hex.as_str()[..32])
-}
-
-/// The absolute place of the directory `path`: the longest start of it that
-/// is there, with its symlinks resolved, and then the rest of the path, with
-/// `.` dropped and `..` taken back. So the place is the same before the
-/// directory is made and after.
-fn place_of(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let parts: Vec<Component<'_>> = abs.components().collect();
-    for there in (1..=parts.len()).rev() {
-        let Ok(mut out) = std::fs::canonicalize(parts[..there].iter().collect::<PathBuf>()) else { continue };
-        for part in &parts[there..] {
-            match part {
-                Component::ParentDir => {
-                    out.pop();
-                }
-                Component::CurDir => {}
-                other => out.push(other),
-            }
-        }
-        return out;
-    }
-    abs
 }
 
 /// The folder of the control files of a mount of `store` (`ctl/`): in the store
@@ -328,48 +242,6 @@ pub fn open_chunk_store_on(mut es: Store, opts: chunk_store::Options) -> chunk_s
         es.scratch = scratch.clone();
     }
     chunk_store::ChunkStore::new(es, opts)
-}
-
-#[cfg(feature = "s3")]
-mod s3_backend {
-    //! The S3 handle of a store, one for each place and set of options in a
-    //! process: a handle has a private runtime, and a command opens the engine
-    //! store of one S3 store many times.
-
-    use std::collections::HashMap;
-    use std::io;
-    use std::sync::{Arc, Mutex};
-
-    use storage_s3::{Login, S3Config, S3Store};
-
-    use super::{S3Options, PAGE};
-
-    type Key = (String, String, S3Options);
-
-    static HANDLES: Mutex<Option<HashMap<Key, Arc<S3Store>>>> = Mutex::new(None);
-
-    pub(super) fn connect(bucket: &str, prefix: &str, opts: &S3Options) -> io::Result<Arc<S3Store>> {
-        let key = (bucket.to_string(), prefix.to_string(), opts.clone());
-        let mut handles = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(h) = handles.get_or_insert_with(HashMap::new).get(&key) {
-            return Ok(Arc::clone(h));
-        }
-        // The login is the standard chain of AWS; no key is passed here.
-        let config = S3Config {
-            endpoint: opts.endpoint.clone(),
-            region: opts.region.clone(),
-            bucket: bucket.to_string(),
-            prefix: prefix.to_string(),
-            login: Login::Chain,
-            path_style: opts.path_style,
-            allow_http: opts.allow_http,
-            ca_file: opts.ca_file.clone(),
-            page: PAGE,
-        };
-        let s3 = Arc::new(S3Store::connect(config).map_err(|e| io::Error::other(format!("the S3 store s3://{bucket}/{prefix} cannot be opened: {e}")))?);
-        handles.get_or_insert_with(HashMap::new).insert(key, Arc::clone(&s3));
-        Ok(s3)
-    }
 }
 
 #[cfg(test)]
@@ -441,8 +313,8 @@ mod tests {
         // same store is the same folder each time.
         let other = S3Options { endpoint: Some("http://127.0.0.1:9000".into()), ..S3Options::default() };
         let spec = StoreSpec::parse(a).unwrap();
-        assert_ne!(home_name(&spec, &S3Options::default()), home_name(&spec, &other));
-        assert_eq!(home_name(&spec, &other), home_name(&spec, &other));
+        assert_ne!(home_key(&spec, &S3Options::default()), home_key(&spec, &other));
+        assert_eq!(home_key(&spec, &other), home_key(&spec, &other));
         // A trailing `/` names the same prefix.
         assert_eq!(home_of(Path::new("s3://bucket/a/"), Some(local.into())), ha);
         // The store lock files of the two stores are two files.
@@ -518,11 +390,11 @@ mod tests {
     #[test]
     fn an_endpoint_with_user_info_is_refused_without_its_text() {
         for url in ["http://uname-x:pw-y@127.0.0.1:9000", "https://keyname-z@host/path", "http://a:b@h"] {
-            let e = S3Options { endpoint: Some(url.into()), ..S3Options::default() }.check().unwrap_err();
+            let e = check_s3(&S3Options { endpoint: Some(url.into()), ..S3Options::default() }).unwrap_err();
             assert!(!e.contains("uname-x") && !e.contains("pw-y") && !e.contains("keyname-z") && !e.contains('@'), "{e}");
         }
         for url in ["http://127.0.0.1:9000", "https://host/a@b", "host:9000"] {
-            assert!(S3Options { endpoint: Some(url.into()), ..S3Options::default() }.check().is_ok(), "{url}");
+            assert!(check_s3(&S3Options { endpoint: Some(url.into()), ..S3Options::default() }).is_ok(), "{url}");
         }
     }
 }

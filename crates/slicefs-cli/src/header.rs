@@ -35,6 +35,7 @@ use std::path::Path;
 
 use chunk_store::{hasher_by_tag, ChunkProfile, ObjectHasher, DEFAULT_HASHER};
 use metadata::kinds::{K_CHUNK, K_FORMAT};
+use slicefs::StoreOpener;
 use storage_engine::{Reader, Store, Writer};
 
 /// The header file of an older store (format 9 and before, and the first
@@ -569,12 +570,23 @@ fn refuse_format_file(store: &Path) -> std::io::Result<()> {
 /// and one whose `hash` line is not the hash of its id are errors
 /// ([`read_text`]).
 pub fn read(store: &Path) -> std::io::Result<Option<String>> {
+    read_text_in(&crate::compose::current()?, store)
+}
+
+/// [`read`], with the engine store from the factory of `app` (a bare open).
+pub fn read_text_in(app: &impl StoreOpener, store: &Path) -> std::io::Result<Option<String>> {
     refuse_format_file(store)?;
-    // `dir_store` makes the engine directories, so it comes last.
+    // The open makes the engine directories, so it comes last.
     if !has_engine_dirs(store) {
         return Ok(None);
     }
-    read_text(store, &crate::store_spec::engine_store(store)?)
+    read_text(store, &open_bare(app, store)?)
+}
+
+/// The bare engine store of the path `store` from the factory of `app`.
+fn open_bare(app: &impl StoreOpener, store: &Path) -> std::io::Result<Store> {
+    let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
+    crate::store_spec::open_store_in(app, &spec, &slicefs::OpenMode::bare())
 }
 
 /// True when `store` can hold an engine store: a directory with the directory
@@ -958,17 +970,36 @@ pub fn check_with_lines(
     salt: Option<[u8; 32]>,
     lines: &[String],
 ) -> std::io::Result<Opened> {
+    check_with_lines_in(&crate::compose::current()?, store, want, hasher, profile, salt, lines)
+}
+
+/// [`check`], with the reads of the store from the factory of `app`. The
+/// header of a new store (`Want::Write`) is still written through
+/// [`create`] (Phase 42.1 plan 07 moves it).
+pub fn check_in(app: &impl StoreOpener, store: &Path, want: Want) -> std::io::Result<Opened> {
+    check_with_lines_in(app, store, want, DEFAULT_HASHER, ChunkProfile::DEFAULT, None, &[])
+}
+
+fn check_with_lines_in(
+    app: &impl StoreOpener,
+    store: &Path,
+    want: Want,
+    hasher: &dyn ObjectHasher,
+    profile: ChunkProfile,
+    salt: Option<[u8; 32]>,
+    lines: &[String],
+) -> std::io::Result<Opened> {
     let mut made = false;
-    let text = match read(store)? {
+    let text = match read_text_in(app, store)? {
         Some(text) => text,
-        None if has_data(store)? => return Err(refuse(msg_no_header(store))),
+        None if has_data_in(app, store)? => return Err(refuse(msg_no_header(store))),
         None if want == Want::Write => {
             match create_with(store, hasher, profile, salt, lines) {
                 Ok(()) => made = true,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
-            read(store)?.ok_or_else(|| refuse(format!("{}: the tag sys/format is missing after its write", store.display())))?
+            read_text_in(app, store)?.ok_or_else(|| refuse(format!("{}: the tag sys/format is missing after its write", store.display())))?
         }
         None => return Ok(Opened { header: None, access: Access::ReadWrite }),
     };
@@ -1001,9 +1032,14 @@ pub fn check_copy_target(store: &Path) -> std::io::Result<Header> {
 /// new. A missing or empty directory is no data. Reads one entry of each, not
 /// the full list.
 pub fn has_data(store: &Path) -> std::io::Result<bool> {
+    has_data_in(&crate::compose::current()?, store)
+}
+
+/// [`has_data`], with the engine store from the factory of `app`.
+pub fn has_data_in(app: &impl StoreOpener, store: &Path) -> std::io::Result<bool> {
     if crate::store_spec::StoreSpec::is_s3(store) {
         // The same two spaces, through the engine: one tag or one branch.
-        let engine = crate::store_spec::engine_store(store)?;
+        let engine = open_bare(app, store)?;
         return Ok(!engine.list_tags("", None, 1).map_err(engine_io)?.is_empty() || !engine.list_branches("", None, 1).map_err(engine_io)?.is_empty());
     }
     for dir in ["segments", "name", "branch"] {

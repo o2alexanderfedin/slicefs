@@ -197,7 +197,7 @@ fn sha256_seed_records_the_flag_and_tags_every_object() {
     }
     close_fs(fs);
     slicefs_cli::scrub::run_scrub(store, false).unwrap();
-    let st = slicefs_cli::stats::store_stats(store).unwrap();
+    let st = slicefs_cli::stats::store_stats(&slicefs_cli::compose::current().unwrap(), store).unwrap();
     let names: Vec<_> = st.flags.incompat.iter().map(|f| (f.name.as_str(), f.release.as_str(), f.known)).collect();
     assert_eq!(names, [(REFS_FLAG, REFS_RELEASE, true), (ENGINE_FLAG, ENGINE_RELEASE, true), (HASH_SHA256_FLAG, HASH_SHA256_RELEASE, true)]);
 }

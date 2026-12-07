@@ -188,7 +188,7 @@ fn open_commands(store: &Path, scratch: &Path) -> Vec<(&'static str, Option<Stri
         ("content::open_read_only", io(content::open_read_only(store))),
         ("mount start", start(store, &StartArgs::default(), None).err().map(|e| e.to_string())),
         ("scrub", e(scrub::run_scrub(store, false))),
-        ("stats", stats::store_stats(store).err().map(|e| e.to_string())),
+        ("stats", stats::store_stats(&slicefs_cli::compose::current().unwrap(), store).err().map(|e| e.to_string())),
         ("gc", gc::gc_report(store, &gc::GcOptions::default()).err().map(|e| e.to_string())),
         ("seed", e(seed::run_seed(store, scratch, None))),
         ("rehash", rehash::run_rehash(store, Some(&scratch.join("copy")), Some("sha256"), None, false).err().map(|e| e.to_string())),

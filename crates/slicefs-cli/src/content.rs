@@ -28,6 +28,7 @@ pub type Content = Arc<ChunkStore>;
 /// store) is owned by `crate::header`.
 pub use crate::header::{marker, FORMAT, FORMAT_FILE};
 use crate::header::{self, Header, Want};
+use slicefs::{HostPlaces, OpenMode, StoreOpener};
 
 /// Refuse a path that is not an existing store (none of the directories `pack/`,
 /// `name/` and `branch/` of the engine layout, and no FORMAT file of an old store).
@@ -35,9 +36,14 @@ use crate::header::{self, Header, Want};
 /// call it before the header check, so that they make nothing on
 /// such a path. `seed` and `mount` make new stores and do not call it.
 pub fn require_store(store: &Path) -> Result<(), String> {
+    require_store_in(&crate::compose::current().map_err(|e| e.to_string())?, store)
+}
+
+/// [`require_store`], with the engine store of an S3 store from the factory of `app`.
+pub fn require_store_in(app: &impl StoreOpener, store: &Path) -> Result<(), String> {
     if crate::store_spec::StoreSpec::is_s3(store) {
         // An S3 store has no folders: it is a store when it has a tag or a branch.
-        return match header::has_data(store) {
+        return match header::has_data_in(app, store) {
             Ok(true) => Ok(()),
             Ok(false) => Err(format!("store not found at {}: it has no tag and no branch", store.display())),
             Err(e) => Err(e.to_string()),
@@ -624,20 +630,26 @@ pub fn ref_map_for_write(store: &Path) -> std::io::Result<metadata::names::RefMa
 }
 
 fn ref_map_for(store: &Path, write: bool) -> std::io::Result<metadata::names::RefMap> {
-    require_store(store).map_err(std::io::Error::other)?;
-    let opened = header::check(store, if write { Want::Write } else { Want::Read })?;
+    ref_map_in(&crate::compose::current()?, store, write)
+}
+
+/// [`ref_map`] (with `write`: [`ref_map_for_write`]), with the engine store
+/// and the places of this machine from `app`.
+pub fn ref_map_in(app: &(impl StoreOpener + HostPlaces), store: &Path, write: bool) -> std::io::Result<metadata::names::RefMap> {
+    require_store_in(app, store).map_err(std::io::Error::other)?;
+    let opened = header::check_in(app, store, if write { Want::Write } else { Want::Read })?;
     let header = opened.header.as_ref();
     let salt = header.and_then(Header::boundary_salt);
     let node = header.and_then(Header::node).ok_or_else(|| std::io::Error::other("the store header has no node line"))?;
     let hasher = hasher_of(store, header)?;
     let opts = front_options(hasher, header, false);
-    let mut es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
+    let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
+    let mode = OpenMode { front: Some(opts.clone()), lease_proof: Some(node), ..OpenMode::bare() };
+    let es = crate::store_spec::open_store_in(app, &spec, &mode)?;
     // The journal home of this machine: the sweep, `root keep` and `root delete`
     // end the lease of a writer that the proof of the lease says is dead.
-    let journal = journal_dir(store, None);
-    let ids = crate::lease::host_ids(store, &machine_dir(store, None))?;
-    es.lease_home = lease_home(store, header, Some(ids.clone()));
-    let home = storage_engine::DirHome::with_ids(&journal, ids);
+    let at = spec.location();
+    let home = storage_engine::DirHome::with_ids(&app.journal_dir(&at, None), app.host_ids(&at, None)?);
     let on_wait = crate::lease::LeaseSetup::default().open_options(false).on_wait;
     Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt).with_lease_home(Arc::new(home), on_wait))
 }
@@ -735,8 +747,20 @@ pub fn store_io_read_ref(
     hold: bool,
     lease: &crate::lease::LeaseSetup,
 ) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
+    store_io_read_ref_in(&crate::compose::current()?, store, name, branch, hold, lease)
+}
+
+/// [`store_io_read_ref`], with the engine store from the factory of `app`.
+pub fn store_io_read_ref_in(
+    app: &impl StoreOpener,
+    store: &Path,
+    name: &str,
+    branch: bool,
+    hold: bool,
+    lease: &crate::lease::LeaseSetup,
+) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
     let open: OpenReader = if branch { storage_engine::Reader::open_branch } else { storage_engine::Reader::open_tag };
-    store_io_read_held(store, name, hold, lease, open)
+    store_io_read_held_in(app, store, name, hold, lease, open)
 }
 
 /// The engine store of `store` as a reader sees it, with the lease times of
@@ -757,11 +781,26 @@ fn store_io_read_held(
     lease: &crate::lease::LeaseSetup,
     open: OpenReader,
 ) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
-    let opened = header::check(store, Want::Read)?;
+    store_io_read_held_in(&crate::compose::current()?, store, name, hold, lease, open)
+}
+
+/// The front that reads the ref `name` (the open matrix: the front read only,
+/// and a lease home when the header has a node id).
+fn store_io_read_held_in(
+    app: &impl StoreOpener,
+    store: &Path,
+    name: &str,
+    hold: bool,
+    lease: &crate::lease::LeaseSetup,
+    open: OpenReader,
+) -> std::io::Result<(metadata::store_io::StoreIo, storage_engine::Commit)> {
+    let opened = header::check_in(app, store, Want::Read)?;
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(store, opened.header.as_ref())?;
     let opts = front_options(hasher, opened.header.as_ref(), true);
-    let mut es = ChunkStore::prepare(engine_store_with(store, opened.header.as_ref())?, &opts).map_err(std::io::Error::other)?;
+    let spec = crate::store_spec::StoreSpec::parse(store).map_err(std::io::Error::other)?;
+    let mode = OpenMode { front: Some(opts.clone()), lease_proof: opened.header.as_ref().and_then(Header::node), ..OpenMode::bare() };
+    let mut es = crate::store_spec::open_store_in(app, &spec, &mode)?;
     lease.apply(&mut es.t);
     let reader = open(&es, name, hold).map_err(|e| match e {
         // The kind says "not there": a caller (a following mount) tells it

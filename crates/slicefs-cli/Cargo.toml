@@ -9,6 +9,8 @@ description = "SliceFS FUSE binary — mounts, seeds, and manages SliceFS volume
 [[bin]]
 name = "slicefs"
 path = "src/main.rs"
+# The library `slicefs` has the same name: its docs are the docs of that name.
+doc = false
 
 # The load and oracle of the crash and soak tests (Phase 28). `test = true`
 # makes `cargo test --workspace` run its unit tests.
@@ -24,9 +26,11 @@ lock-stats = ["chunk-store/lock-stats", "metadata/lock-stats"]
 deadlock-detect = ["chunk-store/deadlock-detect", "metadata/deadlock-detect"]
 # S3 stores (`s3://BUCKET/PREFIX`). Off by default: the default daemon has no
 # async runtime, no TLS, no HTTP and no S3 crate (`scripts/storage-s3/check-daemon.sh`).
-s3 = ["dep:storage-s3"]
+s3 = ["dep:storage-s3", "slicefs/s3"]
 
 [dependencies]
+# The library: Config, App and the one factory of engine stores.
+slicefs              = { path = "../slicefs" }
 slicefs-traits       = { path = "../slicefs-traits" }
 metadata             = { path = "../metadata" }
 chunk-store          = { path = "../chunk-store" }
