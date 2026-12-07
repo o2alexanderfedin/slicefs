@@ -233,21 +233,27 @@ Exit status:
      `slicefs root delete <store> <ref>`. See [Branches, tags and
      pins](roots.md).
 2. Unmount the store. Run `slicefs scrub <store>` again. Then run `slicefs gc
-   <store>`. It frees a bad object when no file and no ref uses it.
+   <store>`. A GC round can then delete the bad record.
 
 GC removes a bad object only when no file and no ref uses it:
 
-- GC keeps a bad object while a file or a ref uses it. The GC does not
-  read the chunk data. Thus it does not see that the chunk is bad.
-- GC can copy the bad record to a new pack. It copies the record with no
-  change. Thus scrub still finds the damage.
-- In our test, `slicefs gc` and `slicefs gc --full` exited 0 on a store
-  with a bad chunk. Scrub found the same bad object and the same path
-  after each GC. The files that used the chunk were then deleted. After
-  that, a GC removed the chunk, and scrub exited 0.
-- If the bad object is a node of the chunk list of a file, GC cannot read it.
-  Then GC stops with an error (`GC mark: object ...`) and deletes nothing.
-  Delete the listed files first. Then run GC again.
+- GC keeps a bad object while a file or a ref uses it. To find the live
+  objects, GC reads the metadata nodes, but not the chunk data. Thus it does
+  not see that a chunk is bad.
+- GC can copy the live objects of a pack to a new pack. It checks the hash of
+  each object that it copies. If an object does not match its ID, GC does not
+  copy it, and the pack stays. Thus GC does not copy a bad record, and scrub
+  still finds the damage.
+- When you delete the files that use a bad chunk, no live commit uses the
+  chunk. Scrub then does not report it. A later GC round deletes the bad
+  record when it deletes or rewrites the pack of the record.
+- GC can fail to read a metadata node of a live tag or branch head, for
+  example a node of the chunk list of a file. Then GC stops and deletes
+  nothing. The error is `object <id> of a live tag or branch cannot be read;
+  nothing is deleted until it reads again or its name is deleted`. Delete the
+  listed files, or the ref that holds them, first. Then run GC again.
+- GC exits with status 1 when a pack does not read or a live object has no
+  pack.
 
 Metadata:
 
