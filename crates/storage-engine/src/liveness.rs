@@ -240,6 +240,96 @@ pub fn judge(old: Option<&Alive>, new: Option<&Alive>) -> Verdict {
     }
 }
 
+/// The lock files of this machine that prove the leases of one store that are
+/// not in a branch journal: the hold of a reader, a writer of tags, and a
+/// branch writer that has no journal lock. Each such lease gets a lock file
+/// `<dir>/<id>.lock`; the owner holds its flock from before the lease record
+/// is written until after it is removed, and the proof of the lease is
+/// [`Alive::of`] that file, with the id of the lease in place of a branch name.
+/// A process that is killed lets the flock go. A collector of this machine
+/// that then takes the flock and makes the same digest knows that the owner is
+/// dead (row 1), with no wait for `expire`. A lease with no proof, of another
+/// machine, or whose flock is held, is judged as before.
+pub struct LeaseHome {
+    dir: std::path::PathBuf,
+    ids: HostIds,
+    store_id: [u8; 16],
+}
+
+/// The flock of the lock file of one lease. Dropping it lets the flock go and
+/// keeps the file, so that a collector can still prove the lease dead;
+/// [`LeaseLock::remove`] also removes the file (after the lease record is gone).
+pub struct LeaseLock {
+    _file: std::fs::File,
+    path: std::path::PathBuf,
+}
+
+impl LeaseLock {
+    /// Removes the lock file, then lets the flock go.
+    pub fn remove(self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl LeaseHome {
+    /// The lock files in `dir`, for the store with the id `store_id`.
+    pub fn new(dir: &Path, ids: HostIds, store_id: [u8; 16]) -> LeaseHome {
+        LeaseHome { dir: dir.to_path_buf(), ids, store_id }
+    }
+
+    fn path(&self, id: storage::WriterId) -> std::path::PathBuf {
+        self.dir.join(format!("{id}.lock"))
+    }
+
+    fn proof(&self, id: storage::WriterId, file: &std::fs::File) -> Option<Alive> {
+        use std::os::unix::fs::MetadataExt;
+        // From the handle that holds the flock, not from the path.
+        let m = file.metadata().ok()?;
+        Alive::of(&self.ids, Some((m.dev(), m.ino())), Some(self.store_id), &id.to_string())
+    }
+
+    /// Makes the lock file of the new lease `id`, takes its flock, and gives
+    /// the proof of the lease. `None` (no proof, the lease is judged by time as
+    /// before) when the file cannot be made or locked, or the host has no boot id.
+    pub fn take(&self, id: storage::WriterId) -> Option<(LeaseLock, Alive)> {
+        std::fs::create_dir_all(&self.dir).ok()?;
+        let path = self.path(id);
+        let file = std::fs::File::create(&path).ok()?;
+        file.try_lock().ok()?;
+        match self.proof(id, &file) {
+            Some(alive) => Some((LeaseLock { _file: file, path }, alive)),
+            None => {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                None
+            }
+        }
+    }
+
+    /// Judges the lease `id` with the proof `alive` by its lock file on this
+    /// machine. `SameKernel` and `Restarted` come with the flock of the file:
+    /// the caller ends the lease, then removes the file. A file that is not
+    /// there, whose flock is held (a live owner), or a lease with no proof is
+    /// `Unknown`.
+    pub fn judge(&self, id: storage::WriterId, alive: Option<&Alive>) -> (Verdict, Option<LeaseLock>) {
+        let Some(old) = alive else {
+            return (Verdict::Unknown, None);
+        };
+        let path = self.path(id);
+        let Ok(file) = std::fs::File::open(&path) else {
+            return (Verdict::Unknown, None);
+        };
+        if file.try_lock().is_err() {
+            return (Verdict::Unknown, None);
+        }
+        let mine = self.proof(id, &file);
+        match judge(Some(old), mine.as_ref()) {
+            Verdict::Unknown => (Verdict::Unknown, None),
+            v => (v, Some(LeaseLock { _file: file, path })),
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use super::HostIds;

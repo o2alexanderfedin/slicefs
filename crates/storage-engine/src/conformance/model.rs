@@ -59,6 +59,7 @@ pub fn store(host: &Arc<Host>) -> Store {
         },
         t: tuning(),
         hasher: host.hasher(),
+        lease_home: None,
     }
 }
 

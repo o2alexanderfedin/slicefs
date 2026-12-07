@@ -319,7 +319,11 @@ pub(crate) fn ctl_dir_in(store: &Path, home: &Path) -> PathBuf {
 /// engine store of [`engine_store`], the scratch folder of `opts` when it has
 /// one, and the writer (or the reader of every pack, with `opts.read_only`).
 pub fn open_chunk_store(store: &Path, opts: chunk_store::Options) -> chunk_store::Result<chunk_store::ChunkStore> {
-    let mut es = engine_store(store).map_err(chunk_store::Error::Io)?;
+    open_chunk_store_on(engine_store(store).map_err(chunk_store::Error::Io)?, opts)
+}
+
+/// [`open_chunk_store`] on the engine store `es` of the store.
+pub fn open_chunk_store_on(mut es: Store, opts: chunk_store::Options) -> chunk_store::Result<chunk_store::ChunkStore> {
     if let Some(scratch) = &opts.scratch {
         es.scratch = scratch.clone();
     }

@@ -383,8 +383,9 @@ pub fn open_copy_target(
     let header = header::check_copy_target(store)?;
     let hasher = hasher_of(store, Some(&header))?;
     let opts = front_options(hasher, Some(&header), false);
-    let es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
+    let mut es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
     let ids = crate::lease::host_ids(store, &machine_dir(store, local))?;
+    es.lease_home = lease_home(store, Some(&header), Some(ids.clone()));
     let local = journal_dir(store, local);
     // The copy has its own node id, so its leases have a proof of their own.
     let take = storage_engine::OpenOptions { store_id: header.node(), ..storage_engine::OpenOptions::default() };
@@ -429,7 +430,8 @@ fn open_parsed_with(
     if let Some(level) = zstd_level {
         opts.zstd_level = level;
     }
-    let cs = crate::store_spec::open_chunk_store(store, opts).map_err(std::io::Error::other)?;
+    let es = engine_store_with(store, header.as_ref())?;
+    let cs = crate::store_spec::open_chunk_store_on(es, opts).map_err(std::io::Error::other)?;
     Ok((Arc::new(cs), salt))
 }
 
@@ -463,6 +465,31 @@ pub fn journal_dir(store: &Path, local: Option<&Path>) -> std::path::PathBuf {
 /// ([`journal_dir`]): a copy of `--local-dir` must not carry the id.
 fn machine_dir(store: &Path, local: Option<&Path>) -> std::path::PathBuf {
     local.map(Path::to_path_buf).or_else(crate::host::selected_local).unwrap_or_else(|| default_local_dir(store))
+}
+
+/// The folder in the journal folder of a store that holds the lock files of
+/// the leases that have no branch journal ([`storage_engine::liveness::LeaseHome`]).
+pub const LEASE_LOCKS: &str = "leases";
+
+/// The lock files of this machine that prove the holds, the writers of tags and
+/// the branch writers with no journal of `store` (`Store::lease_home`): a lease
+/// of a process that was killed is then ended at once by a collector of this
+/// machine, not after `expire`. `None` (the leases have no proof, as before)
+/// when the header has no node id or the host ids do not read.
+fn lease_home(store: &Path, header: Option<&Header>, ids: Option<storage_engine::HostIds>) -> Option<Arc<storage_engine::liveness::LeaseHome>> {
+    let node = header?.node()?;
+    let ids = match ids {
+        Some(ids) => ids,
+        None => crate::lease::host_ids(store, &machine_dir(store, None)).ok()?,
+    };
+    Some(Arc::new(storage_engine::liveness::LeaseHome::new(&journal_dir(store, None).join(LEASE_LOCKS), ids, node)))
+}
+
+/// The engine store of `store` with the lease home of this machine ([`lease_home`]).
+fn engine_store_with(store: &Path, header: Option<&Header>) -> std::io::Result<storage_engine::Store> {
+    let mut es = crate::store_spec::engine_store(store)?;
+    es.lease_home = lease_home(store, header, None);
+    Ok(es)
 }
 
 /// The text of an engine error of a branch open.
@@ -526,6 +553,9 @@ pub fn open_branch_timed(
     let system = lease.host_ids.clone().unwrap_or_else(storage_engine::HostIds::system);
     let file = lease.machine_id_file.clone().or_else(crate::host::machine_id_file);
     let ids = crate::lease::host_ids_from(system, file.as_deref(), store, &machine)?;
+    if let Some(node) = header.as_ref().and_then(Header::node) {
+        es.lease_home = Some(Arc::new(storage_engine::liveness::LeaseHome::new(&local.join(LEASE_LOCKS), ids.clone(), node)));
+    }
     let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::with_ids(&local, ids), &take).map_err(|e| branch_error(branch, e))?;
     let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;
     Ok(BranchOpen { content: Arc::new(cs), log: Arc::new(log), salt })
@@ -577,7 +607,7 @@ pub fn collector_store(store: &Path, lease: &crate::lease::LeaseSetup) -> std::i
     let header = header::read_parsed(store)?;
     let hasher = hasher_of(store, header.as_ref())?;
     let opts = front_options(hasher, header.as_ref(), false);
-    let mut es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
+    let mut es = ChunkStore::prepare(engine_store_with(store, header.as_ref())?, &opts).map_err(std::io::Error::other)?;
     lease.apply(&mut es.t);
     Ok(es)
 }
@@ -604,11 +634,13 @@ fn ref_map_for(store: &Path, write: bool) -> std::io::Result<metadata::names::Re
     let node = header.and_then(Header::node).ok_or_else(|| std::io::Error::other("the store header has no node line"))?;
     let hasher = hasher_of(store, header)?;
     let opts = front_options(hasher, header, false);
-    let es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
+    let mut es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
     // The journal home of this machine: the sweep, `root keep` and `root delete`
     // end the lease of a writer that the proof of the lease says is dead.
     let journal = journal_dir(store, None);
-    let home = storage_engine::DirHome::with_ids(&journal, crate::lease::host_ids(store, &machine_dir(store, None))?);
+    let ids = crate::lease::host_ids(store, &machine_dir(store, None))?;
+    es.lease_home = lease_home(store, header, Some(ids.clone()));
+    let home = storage_engine::DirHome::with_ids(&journal, ids);
     let on_wait = crate::lease::LeaseSetup::default().open_options(false).on_wait;
     Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt).with_lease_home(Arc::new(home), on_wait))
 }
@@ -729,7 +761,7 @@ fn store_io_read_held(
     let salt = opened.header.as_ref().and_then(Header::boundary_salt);
     let hasher = hasher_of(store, opened.header.as_ref())?;
     let opts = front_options(hasher, opened.header.as_ref(), true);
-    let mut es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
+    let mut es = ChunkStore::prepare(engine_store_with(store, opened.header.as_ref())?, &opts).map_err(std::io::Error::other)?;
     lease.apply(&mut es.t);
     let reader = open(&es, name, hold).map_err(|e| match e {
         // The kind says "not there": a caller (a following mount) tells it

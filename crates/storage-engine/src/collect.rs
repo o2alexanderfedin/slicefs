@@ -8,7 +8,8 @@ use crate::record::{
     Branch, Commit, Gc, Lease, TOMBSTONE, Tag, Tomb, moved_from_bytes, moved_to_bytes,
 };
 use crate::store::{GC_KEY, Refs, Store};
-use crate::writer::{Writer, finish_tag};
+use crate::liveness::Verdict;
+use crate::writer::{Writer, drop_marker, finish_tag};
 use object_core::ObjectId;
 use object_core::extsort::{
     MERGE_FAN_IN, RecReader, SORT_CHUNK_BYTES, SortCfg, SortedFile, Sorter, TmpDir,
@@ -131,8 +132,17 @@ pub fn collect_until(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &
     if stop.load(Ordering::SeqCst) {
         return Err(Error::Stopped);
     }
-    let gc = acquire(store)?;
+    // The lease first (as for each new writer): the state names it as the
+    // owner, so that a collector that comes after a crash of this process can
+    // prove it dead by the lock file of the lease.
     let writer = Writer::open_bare(store)?;
+    let gc = match acquire(store, writer.id()) {
+        Ok(gc) => gc,
+        Err(e) => {
+            let _ = writer.close();
+            return Err(e);
+        }
+    };
     let mut c = Collector {
         store,
         refs,
@@ -165,14 +175,20 @@ pub fn collect_until(store: &Store, refs: &dyn Refs, o: &CollectOptions, stop: &
     }
 }
 
-/// Step 1. Waits for a collector that shows no sign of life.
-fn acquire(store: &Store) -> Result<(Gc, Version)> {
+/// Step 1. Waits for a collector that shows no sign of life: for `expire`, or
+/// not at all when the lock file of its lease proves it dead (row 1). `me` is
+/// the lease of this collector.
+fn acquire(store: &Store, me: WriterId) -> Result<(Gc, Version)> {
     let mut old = store.gc_state()?;
     if let Some((gc, version)) = &old
         && gc.owner != 0
     {
         let start = store.clock.now();
-        while store.clock.now() - start < store.t.expire {
+        let most = match owner_dead(store, gc.owner)? {
+            true => Duration::ZERO,
+            false => store.t.expire,
+        };
+        while store.clock.now() - start < most {
             store.clock.sleep(store.t.poll);
             match store.gc_state()? {
                 Some((_, v)) if v == *version => {}
@@ -189,7 +205,7 @@ fn acquire(store: &Store) -> Result<(Gc, Version)> {
         None => (Gc::default(), None),
     };
     let new = Gc {
-        owner: store.random()?,
+        owner: me.0,
         seq: gc.seq + 1,
         round: gc.round,
         condemned: Vec::new(),
@@ -202,6 +218,22 @@ fn acquire(store: &Store) -> Result<(Gc, Version)> {
         Err(e) if e.kind == ErrorKind::CasConflict => Err(Error::CollectorBusy),
         Err(e) => Err(e.into()),
     }
+}
+
+/// True when the lease of the collector `owner` proves on this machine that
+/// its process is dead (row 1: the same kernel, and its lock file is free).
+/// Its lease itself is ended in step 2 of the round that takes over.
+fn owner_dead(store: &Store, owner: u128) -> Result<bool> {
+    let Some(home) = &store.lease_home else {
+        return Ok(false);
+    };
+    let Some((v, _)) = store.get(Space::Lease, &WriterId(owner).to_string())? else {
+        return Ok(false);
+    };
+    let Some(lease) = Lease::from_bytes(&v)?.filter(|l| l.id.0 == owner) else {
+        return Ok(false);
+    };
+    Ok(home.judge(lease.id, lease.alive.as_ref()).0 == Verdict::SameKernel)
 }
 
 struct Collector<'a> {
@@ -483,6 +515,12 @@ impl Collector<'_> {
     }
 
     /// Looks at a lease. True: its owner counts as dead, and it was ended.
+    ///
+    /// A lease whose proof the lock file of this machine confirms
+    /// ([`crate::liveness::LeaseHome::judge`]) has a dead owner: row 1 (the
+    /// same kernel) at once, row 2 (the same machine, another boot) when the
+    /// record does not change for one `renew` and one `poll`. Any other lease
+    /// counts as dead when it does not change for `expire`.
     fn look(&mut self, f: &Found) -> Result<bool> {
         let now = self.store.clock.now();
         let id = (f.space, f.key.clone(), f.lease.id);
@@ -494,7 +532,17 @@ impl Collector<'_> {
             w.version = f.version.clone();
             w.since = now;
         }
-        if now - w.since < self.store.t.expire {
+        let since = w.since;
+        let (verdict, proof) = match &self.store.lease_home {
+            Some(home) => home.judge(f.lease.id, f.lease.alive.as_ref()),
+            None => (Verdict::Unknown, None),
+        };
+        let most = match verdict {
+            Verdict::SameKernel => Duration::ZERO,
+            Verdict::Restarted => self.store.t.renew + self.store.t.poll,
+            Verdict::Unknown => self.store.t.expire,
+        };
+        if now - since < most {
             return Ok(false);
         }
         finish_tag(self.store, &f.lease)?;
@@ -512,8 +560,15 @@ impl Collector<'_> {
             Err(e) if e.kind == ErrorKind::CasConflict => return Ok(false),
             Err(e) => return Err(e.into()),
         }
-        if f.space == Space::Lease {
-            self.store.again(|| values.remove(f.space, &f.key))?;
+        match f.space {
+            Space::Lease => self.store.again(|| values.remove(f.space, &f.key))?,
+            // The marker of the branch writer: else it is found again as the
+            // lease of a dead writer, and waited for once more.
+            _ => drop_marker(self.store, f.lease.id),
+        }
+        // The record is gone: the lock file of its proof goes too.
+        if let Some(lock) = proof {
+            lock.remove();
         }
         self.out.expired += 1;
         Ok(true)

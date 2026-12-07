@@ -166,6 +166,12 @@ pub struct Store {
     /// and each object that is read is checked with it. The first byte of an
     /// id names it. Set it before the first writer or reader opens.
     pub hasher: &'static dyn ObjectHasher,
+    /// The lock files of this machine that give a proof to each lease that has
+    /// none of its own (a hold, a writer of tags, a branch writer with no
+    /// journal lock), so that a collector of this machine ends the lease of a
+    /// killed process at once. `None`: those leases have no proof, and a dead
+    /// one is ended after `expire`.
+    pub lease_home: Option<Arc<crate::liveness::LeaseHome>>,
 }
 
 /// Takes a pack and its table.
@@ -185,7 +191,15 @@ impl Store {
             ids: Arc::new(|| Ok(WriterId::random()?.0)),
             t: Tuning::default(),
             hasher: DEFAULT_HASHER,
+            lease_home: None,
         }
+    }
+
+    /// A proof for a new lease `id` from [`Store::lease_home`], and the flock
+    /// that keeps it true while the owner lives. `None` with no home, or when
+    /// the lock file cannot be made.
+    pub(crate) fn lease_proof(&self, id: WriterId) -> Option<(crate::liveness::LeaseLock, crate::liveness::Alive)> {
+        self.lease_home.as_ref()?.take(id)
     }
 
     /// The id of an object in this store.

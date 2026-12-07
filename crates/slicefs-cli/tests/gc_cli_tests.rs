@@ -361,3 +361,89 @@ fn gc_refuses_beside_a_shared_reader() {
     drop(reader);
     run_gc(store, &GcOptions::default()).unwrap();
 }
+
+// ── A process that holds a commit is killed ─────────────────────────────────
+
+/// The longest wait for the child to be ready, and its own end.
+const CHILD_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The child: holds the head of the branch of the seed through a front, as
+/// `root log`, a clone or a pin of a killed command does, says `READY`, and
+/// waits to be killed. It ends by itself when its parent is gone.
+#[test]
+#[ignore = "runs as the child of gc_does_not_wait_for_the_hold_of_a_killed_process, with GC_HOLD_CHILD set"]
+fn gc_hold_child() {
+    use std::io::Write;
+    let Ok(store) = std::env::var("GC_HOLD_CHILD") else { return };
+    let refs = slicefs_cli::content::ref_map(Path::new(&store)).unwrap();
+    let branch = refs.list(&[metadata::names::RefKind::Branch]).unwrap().into_iter().next().expect("the branch of the seed");
+    let _front = refs.open_front(&branch).unwrap();
+    println!("READY");
+    std::io::stdout().flush().unwrap();
+    let parent = std::os::unix::process::parent_id();
+    let begin = std::time::Instant::now();
+    while begin.elapsed() < CHILD_LIMIT && std::os::unix::process::parent_id() == parent {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // No close: the end of a process that is killed.
+    std::process::exit(3);
+}
+
+/// The number of entries in `dir` (0 when it is not there).
+fn entries(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0)
+}
+
+/// The nightly crash test, run 47735520841: a process that held a commit was
+/// killed (`kill -9` of a mount in a snapshot, or of `root log` and `root
+/// clone`), and the next `slicefs gc` waited `expire` (15 min) for its lease
+/// record. The hold has the proof of its lock file, so gc on the same machine
+/// ends it at once. `expire` is 60 s here: a gc that waits for it fails.
+#[test]
+fn gc_does_not_wait_for_the_hold_of_a_killed_process() {
+    use std::process::{Command, Stdio};
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+    let store = dir.path().join("store");
+    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+    let before = entries(&store.join("lease"));
+
+    let out = dir.path().join("child.out");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "gc_hold_child", "--ignored", "--nocapture", "--test-threads", "1"])
+        .env("GC_HOLD_CHILD", &store)
+        // A child that is killed leaves a profile that the coverage merge refuses.
+        .env("LLVM_PROFILE_FILE", "/dev/null")
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let begin = std::time::Instant::now();
+    while !std::fs::read_to_string(&out).unwrap_or_default().contains("READY") {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("the child ended with {status} before it was ready");
+        }
+        if begin.elapsed() >= CHILD_LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child was not ready after {CHILD_LIMIT:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // SIGKILL, and the wait: the kernel then gives back its flocks.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(entries(&store.join("lease")), before + 1, "the hold of the killed process stays");
+
+    let times = slicefs_cli::lease::LeaseTimes { renew: std::time::Duration::from_millis(200), poll: std::time::Duration::from_millis(50), expire: std::time::Duration::from_secs(60) };
+    let opts = GcOptions { lease: slicefs_cli::lease::LeaseSetup { times: Some(times), ..Default::default() }, ..GcOptions::default() };
+    let t = std::time::Instant::now();
+    let report = slicefs_cli::gc::gc_report(&store, &opts).unwrap();
+    assert!(t.elapsed() < std::time::Duration::from_secs(20), "gc waited {:?} for a dead hold:\n{report}", t.elapsed());
+    assert!(report.contains("expired 1;"), "the hold of the killed process ends:\n{report}");
+    assert_eq!(entries(&store.join("lease")), before, "no lease record of the child or of gc stays");
+    assert_eq!(entries(&slicefs_cli::content::journal_dir(&store, None).join(slicefs_cli::content::LEASE_LOCKS)), 0, "no lock file stays");
+}
