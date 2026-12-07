@@ -466,14 +466,20 @@ Plans:
 **Goal:** SliceFS can be configured and run from code, as a library or framework, and from the CLI. The CLI is one thin user of the library API. `main` (or a library user) is the only place that builds the services of SliceFS. Each command gets its services as arguments, not from global state. A test can give a command a virtual clock, `MemIo` or an emulator, and short `Tuning`, without env variables or side doors.
 **Requirements**: DI-01..DI-05 (to be added to REQUIREMENTS.md at planning)
 **Depends on:** Phase 42
-**Owner decisions (2026-12-07):** SliceFS must be usable as a library/framework, configured in code; plain constructor injection, no DI framework crate; a TOML config file (`--config <file>`) in addition to flags and env, and a flag overrides the file, and env overrides only the file; ADR 0002 before code; sliced PRs, each with PR CI and the crash gate (leases and GC are in the wiring).
+**Owner decisions (2026-12-07):** SliceFS must be usable as a library/framework, configured in code; follow the SOLID principles; plain constructor injection, no DI framework crate; a TOML config file (`--config <file>`) in addition to flags and env, and a flag overrides the file, and env overrides only the file; ADR 0002 before code; sliced PRs, each with PR CI and the crash gate (leases and GC are in the wiring).
 **Success criteria:**
 1. ADR `docs/design/adr/0002-composition-root.md` names the `Config`, `App` and factory types, the TOML keys and the precedence (flag > env > file > default).
 2. One `Config` struct (data only, no IO) is built once in `main` from clap, env and the TOML file. `slicefs --config f.toml mount ...` works, and a flag overrides the same key of the file. A bad key or bad value in the file is an error that names the key.
 3. One `App` owns the shared services: `HostIds`, `LeaseHome`, the S3 client cache, the clock, the hasher registry and `Tuning`. Exactly one function builds an engine `Store`; the open variants of `content.rs` call it or are deleted. A grep finds `lease_home =` only in that function.
 4. `host::select`, `store_spec::select`, the global `HANDLES` (`store_spec.rs`) and `KNOWN` (`header.rs`) are deleted; `mount::run_mount` takes a typed options struct, not about 28 arguments.
 5. Library API: a public crate (not `slicefs-cli`) exports `Config` with a typed builder (`Config::builder()...build()`) and `App::new(config)` / `App::builder()` that take a user-supplied service in place of a default one (at least the clock, the store backend and `Tuning`; the services are traits or enums, not concrete globals). A doc example and an integration test (in `examples/` or `tests/`) mount or open a store and do one commit with only library calls: no clap, no env, no TOML. The CLI builds its `Config` from flags, env and TOML and then calls the same API.
-6. Tests: unit tests for TOML parsing and precedence; at least one lease or GC test moves from `lease::Times::apply`/env to an `App` with a virtual clock. `cargo test --workspace`, clippy `-D warnings`, PR CI and a crash run (both modes, 50 rounds) pass on each PR that changes the wiring. No file format changes.
+6. SOLID, checked in the ADR and in review of each PR:
+   - S: each type has one reason to change: `Config` holds data and does no IO; parsing (clap, env, TOML) is in the CLI adapter; `App` wires and owns services; the factory builds stores.
+   - O: a new backend, clock or hasher is added by a new implementation of a trait, with no edit of `App` or of the commands.
+   - L: each implementation of a service trait passes the same contract tests (the conformance suite for store backends; a shared test set for clocks and IO).
+   - I: commands and library users depend on small traits (for example a clock, a lease home, a store opener), not on all of `App`.
+   - D: commands, the mount and the collector depend on those traits; only the composition root (`main` or the library user) names concrete types.
+7. Tests: unit tests for TOML parsing and precedence; at least one lease or GC test moves from `lease::Times::apply`/env to an `App` with a virtual clock. `cargo test --workspace`, clippy `-D warnings`, PR CI and a crash run (both modes, 50 rounds) pass on each PR that changes the wiring. No file format changes.
 **Plans:** 0 plans
 
 Plans:
