@@ -238,6 +238,42 @@ A boot id and a store id must be present. If one is missing, the lease has no di
 
 **The delete paths.** The expiry sweep, `root keep` and `root delete` use the same rule and the same watch. One call makes one watch. These paths take the journal lock first. Row 1 can show that a lease is dead. Row 2 can show it after the watch. Then the lease is ended. A tag that the dead writer started is finished first. Then the lease is cleared with a compare-and-swap on the version that was judged. The collector does the same. Any other lease counts as live. The collector ends such a lease after `expire`. `root list` only reads the record. So its `mounted` column can show a dead writer until one of these calls ends the lease.
 
+### Leases with no journal
+
+Some leases have a lease record but no journal:
+
+- the hold of a reader,
+- a writer of tags (the collector is one),
+- a branch writer with no journal lock (`root create`, `root clone`, `pin add`).
+
+Before this change, these leases had no proof. A process that was killed left its record. A collector waited `expire` (15 min) for that record in step 2 and in step 7. So the first `slicefs gc` after a crash waited 15 min (nightly crash test, run 47735520841).
+
+Now each of these leases has its own lock file on this machine: `leases/<id>.lock` in the journal folder of the store.
+
+- The owner makes the file and takes its flock before it writes the record.
+- The owner keeps the flock while it lives.
+- The owner removes the file after it removes the record.
+
+The proof has the same three digests. The lease id is in place of the branch name. This lock file is in place of the journal lock.
+
+When a lease does not change, the collector does these steps:
+
+1. It opens the lock file of the lease.
+2. It tries to take the flock of the file.
+3. It makes the digests again and compares them with the table above.
+
+| Row | Result |
+|---|---|
+| 1 | The owner is dead. The collector ends the lease at once. |
+| 2 | The collector ends the lease when the record does not change for one `renew` and one `poll`. |
+| 3, a flock that is held, or no lock file | The collector waits for `expire`, as before. |
+
+After the collector ends a lease, it removes the lock file. For a branch lease, it also removes the marker of the writer.
+
+The state of the collector names the lease of its owner. So the next collector takes over from a killed collector at once (row 1 only). Step 2 of its round then ends the lease of the dead collector.
+
+Limit: a collector of another machine can end a lease after `expire`. Then the lock file of that lease stays on this machine. The file is small.
+
 **The journal home must be on a local file system.** The journal lock is a flock. A flock over NFS or SMB is not reliable.
 
 If the kernel is the same, the new writer takes over at once. After a restart with a machine id, it takes over after about `renew` plus one poll (32 s with the default values). In all other cases it waits for `expire`, or it gets BranchBusy at once when the lock is held. While it waits, it tells the holder, the time waited and the most time after each poll.
@@ -414,8 +450,9 @@ this the collector defends itself against a list that leaves a key out:
 - **Leases.** For each writer of a listed pack it reads `lease/<writer>`
   directly. A writer of a branch has a marker there that names its branch. So a
   lease that no list shows still counts. A marker that its branch does not
-  name any more is of a dead writer, and the collector waits for `expire` before
-  it ends the marker. A writer that takes a branch from a dead writer removes
+  name any more is of a dead writer. The collector ends it as a lease: by its
+  proof, or else after `expire`. When the collector ends the lease of a branch,
+  it also removes the marker. A writer that takes a branch from a dead writer removes
   the marker of that writer, and so does a command that ends the lease of a dead
   writer by its proof (`end_dead`). The collector then does not wait. A
   takeover by force leaves the marker, because that writer can be alive.
@@ -450,8 +487,12 @@ commit that cannot be read is an error "damaged", never "does not exist".
 All users of a store take the same `expire`. A collector that takes a shorter one
 ends writers that are only slow. They get a clear error, and no data is lost.
 
-A collection waits for a sign of life of each writer. So it takes one `renew` when
-all live, and one `expire` when one is dead.
+A collection waits for a sign of life of each writer. When all writers live, it
+takes one `renew`. When one writer is dead, the time depends on its proof:
+
+- row 1: no wait,
+- row 2: one `renew` and one `poll`,
+- no proof: one `expire`.
 
 ## The mount and the lease
 
