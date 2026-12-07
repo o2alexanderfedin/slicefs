@@ -5,3 +5,4 @@ cell=chunk-macos start=2026-12-07T19:01:09Z end=2026-12-07T19:08:40Z rc=0
 cell=index1m-macos start=2026-12-07T19:08:40Z end=2026-12-07T19:14:54Z rc=0
 cell=index10m-macos start=2026-12-07T19:14:54Z end=2026-12-07T19:42:26Z rc=0
 cell=boost-linux start=2026-12-07T19:42:26Z end=2026-12-07T20:38:48Z rc=0
+cell=crash-linux start=2026-12-07T20:39:04Z end=2026-12-07T23:04:56Z rc=0
