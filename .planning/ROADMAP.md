@@ -237,7 +237,7 @@ Not tagged yet (owner decides). Audit: 32/32 requirements, 12/12 flows, 16 tech-
 - [ ] **Phase 40: Bench, score and ADR** - 3 designs x 3 backends scored with the frozen rule, NVMe facts re-checked, one ADR, a review of each prototype, the losers archived as tags
 - [x] **Phase 41: Mount SliceFS on the new store** - chunk store, head, segments, FORMAT and mount lock on `storage-engine`, local disk and S3 emulators, one branch per machine, other machines read-only (completed 2026-12-07)
 - [ ] **Phase 42: Reference S3 backend** - an optional `aws-sdk-s3` crate that passes the conformance suite against the emulator, with streamed parts and retire-then-purge GC
-- [ ] **Phase 42.1: Composition root: DI/IoC wiring in main** - one `Config` (flags, env, TOML file), one `App` that `main` builds, one store-open factory, no global select state
+- [ ] **Phase 42.1: Composition root: DI/IoC wiring in main** - library API configured in code (builder), one `Config` (code, flags, env, TOML file), one `App`, one store-open factory, no global select state; the CLI is a thin user of the library
 - [ ] **Phase 43: Cleanup, docs and close-out** - dead traits and `cas-local` deleted, no `std::fs` storage call outside the local backend, no bench loss, `docs/design/storage-backends.md` and the matching design docs
 
 ### Phase 37: Baseline and pre-registration
@@ -463,16 +463,17 @@ Plans:
 
 ### Phase 42.1: Composition root: DI/IoC wiring in main (INSERTED)
 
-**Goal:** `main` is the only place that builds the services of SliceFS. Each command gets its services as arguments, not from global state. A test can give a command a virtual clock, `MemIo` or an emulator, and short `Tuning`, without env variables or side doors.
+**Goal:** SliceFS can be configured and run from code, as a library or framework, and from the CLI. The CLI is one thin user of the library API. `main` (or a library user) is the only place that builds the services of SliceFS. Each command gets its services as arguments, not from global state. A test can give a command a virtual clock, `MemIo` or an emulator, and short `Tuning`, without env variables or side doors.
 **Requirements**: DI-01..DI-05 (to be added to REQUIREMENTS.md at planning)
 **Depends on:** Phase 42
-**Owner decisions (2026-12-07):** plain constructor injection, no DI framework crate; a TOML config file (`--config <file>`) in addition to flags and env, and a flag overrides the file, and env overrides only the file; ADR 0002 before code; sliced PRs, each with PR CI and the crash gate (leases and GC are in the wiring).
+**Owner decisions (2026-12-07):** SliceFS must be usable as a library/framework, configured in code; plain constructor injection, no DI framework crate; a TOML config file (`--config <file>`) in addition to flags and env, and a flag overrides the file, and env overrides only the file; ADR 0002 before code; sliced PRs, each with PR CI and the crash gate (leases and GC are in the wiring).
 **Success criteria:**
 1. ADR `docs/design/adr/0002-composition-root.md` names the `Config`, `App` and factory types, the TOML keys and the precedence (flag > env > file > default).
 2. One `Config` struct (data only, no IO) is built once in `main` from clap, env and the TOML file. `slicefs --config f.toml mount ...` works, and a flag overrides the same key of the file. A bad key or bad value in the file is an error that names the key.
 3. One `App` owns the shared services: `HostIds`, `LeaseHome`, the S3 client cache, the clock, the hasher registry and `Tuning`. Exactly one function builds an engine `Store`; the open variants of `content.rs` call it or are deleted. A grep finds `lease_home =` only in that function.
 4. `host::select`, `store_spec::select`, the global `HANDLES` (`store_spec.rs`) and `KNOWN` (`header.rs`) are deleted; `mount::run_mount` takes a typed options struct, not about 28 arguments.
-5. Tests: unit tests for TOML parsing and precedence; at least one lease or GC test moves from `lease::Times::apply`/env to an `App` with a virtual clock. `cargo test --workspace`, clippy `-D warnings`, PR CI and a crash run (both modes, 50 rounds) pass on each PR that changes the wiring. No file format changes.
+5. Library API: a public crate (not `slicefs-cli`) exports `Config` with a typed builder (`Config::builder()...build()`) and `App::new(config)` / `App::builder()` that take a user-supplied service in place of a default one (at least the clock, the store backend and `Tuning`; the services are traits or enums, not concrete globals). A doc example and an integration test (in `examples/` or `tests/`) mount or open a store and do one commit with only library calls: no clap, no env, no TOML. The CLI builds its `Config` from flags, env and TOML and then calls the same API.
+6. Tests: unit tests for TOML parsing and precedence; at least one lease or GC test moves from `lease::Times::apply`/env to an `App` with a virtual clock. `cargo test --workspace`, clippy `-D warnings`, PR CI and a crash run (both modes, 50 rounds) pass on each PR that changes the wiring. No file format changes.
 **Plans:** 0 plans
 
 Plans:
