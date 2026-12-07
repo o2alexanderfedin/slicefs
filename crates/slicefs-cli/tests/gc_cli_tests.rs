@@ -470,5 +470,6 @@ fn gc_after_a_killed_hold(via: &str) {
     assert!(t.elapsed() < std::time::Duration::from_secs(20), "gc waited {:?} for a dead hold:\n{report}", t.elapsed());
     assert!(report.contains("expired 1;"), "the hold of the killed process ends:\n{report}");
     assert_eq!(entries(&store.join("lease")), before, "no lease record of the child or of gc stays");
-    assert_eq!(entries(&slicefs_cli::content::journal_dir(&store, None).join(slicefs_cli::content::LEASE_LOCKS)), 0, "no lock file stays");
+    let locks = std::fs::read_dir(slicefs_cli::content::journal_dir(&store, None)).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(storage_engine::liveness::LOCK_PREFIX)).count();
+    assert_eq!(locks, 0, "no lock file stays");
 }

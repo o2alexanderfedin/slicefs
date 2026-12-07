@@ -467,12 +467,9 @@ fn machine_dir(store: &Path, local: Option<&Path>) -> std::path::PathBuf {
     local.map(Path::to_path_buf).or_else(crate::host::selected_local).unwrap_or_else(|| default_local_dir(store))
 }
 
-/// The folder in the journal folder of a store that holds the lock files of
-/// the leases that have no branch journal ([`storage_engine::liveness::LeaseHome`]).
-pub const LEASE_LOCKS: &str = "leases";
-
 /// The lock files of this machine that prove the holds, the writers of tags and
-/// the branch writers with no journal of `store` (`Store::lease_home`): a lease
+/// the branch writers with no journal of `store` (`Store::lease_home`), in its
+/// journal folder: a lease
 /// of a process that was killed is then ended at once by a collector of this
 /// machine, not after `expire`. `None` (the leases have no proof, as before)
 /// when the header has no node id or the host ids do not read.
@@ -482,7 +479,7 @@ fn lease_home(store: &Path, header: Option<&Header>, ids: Option<storage_engine:
         Some(ids) => ids,
         None => crate::lease::host_ids(store, &machine_dir(store, None)).ok()?,
     };
-    Some(Arc::new(storage_engine::liveness::LeaseHome::new(&journal_dir(store, None).join(LEASE_LOCKS), ids, node)))
+    Some(Arc::new(storage_engine::liveness::LeaseHome::new(&journal_dir(store, None), ids, node)))
 }
 
 /// The engine store of `store` with the lease home of this machine ([`lease_home`]).
@@ -554,7 +551,7 @@ pub fn open_branch_timed(
     let file = lease.machine_id_file.clone().or_else(crate::host::machine_id_file);
     let ids = crate::lease::host_ids_from(system, file.as_deref(), store, &machine)?;
     if let Some(node) = header.as_ref().and_then(Header::node) {
-        es.lease_home = Some(Arc::new(storage_engine::liveness::LeaseHome::new(&local.join(LEASE_LOCKS), ids.clone(), node)));
+        es.lease_home = Some(Arc::new(storage_engine::liveness::LeaseHome::new(&local, ids.clone(), node)));
     }
     let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::with_ids(&local, ids), &take).map_err(|e| branch_error(branch, e))?;
     let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;

@@ -248,7 +248,7 @@ Some leases have a lease record but no journal:
 
 Before this change, these leases had no proof. A process that was killed left its record. A collector waited `expire` (15 min) for that record in step 2 and in step 7. So the first `slicefs gc` after a crash waited 15 min (nightly crash test, run 47735520841).
 
-Now each of these leases has its own lock file on this machine: `leases/<id>.lock` in the journal folder of the store.
+Now each of these leases has its own lock file on this machine: `lease+<id>.lock` in the journal folder of the store. No branch key has the character `+`, so this name is never the name of a journal lock. The file is in the journal folder itself, not in a new folder. So a command that only reads a store (for example the source of `rehash`) leaves no new entry in the store.
 
 - The owner makes the file and takes its flock before it writes the record.
 - The owner keeps the flock while it lives.

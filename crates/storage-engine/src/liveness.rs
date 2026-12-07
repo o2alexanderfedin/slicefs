@@ -243,13 +243,20 @@ pub fn judge(old: Option<&Alive>, new: Option<&Alive>) -> Verdict {
 /// The lock files of this machine that prove the leases of one store that are
 /// not in a branch journal: the hold of a reader, a writer of tags, and a
 /// branch writer that has no journal lock. Each such lease gets a lock file
-/// `<dir>/<id>.lock`; the owner holds its flock from before the lease record
+/// `<dir>/lease+<id>.lock` (see [`LOCK_PREFIX`]); the owner holds its flock from before the lease record
 /// is written until after it is removed, and the proof of the lease is
 /// [`Alive::of`] that file, with the id of the lease in place of a branch name.
 /// A process that is killed lets the flock go. A collector of this machine
 /// that then takes the flock and makes the same digest knows that the owner is
 /// dead (row 1), with no wait for `expire`. A lease with no proof, of another
 /// machine, or whose flock is held, is judged as before.
+/// The start of the name of the lock file of a lease. A branch key has only
+/// `a-z 0-9 _ - .` and `%XX`, so no journal lock of a branch (`<key>.lock` in
+/// the same folder) has this name. The files are in the folder itself, not in
+/// a folder of their own: a lease that ends removes its file, so a command
+/// that only reads a store (the source of `rehash`) leaves no new entry.
+pub const LOCK_PREFIX: &str = "lease+";
+
 pub struct LeaseHome {
     dir: std::path::PathBuf,
     ids: HostIds,
@@ -278,7 +285,7 @@ impl LeaseHome {
     }
 
     fn path(&self, id: storage::WriterId) -> std::path::PathBuf {
-        self.dir.join(format!("{id}.lock"))
+        self.dir.join(format!("{LOCK_PREFIX}{id}.lock"))
     }
 
     fn proof(&self, id: storage::WriterId, file: &std::fs::File) -> Option<Alive> {
