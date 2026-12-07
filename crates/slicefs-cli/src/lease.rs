@@ -252,7 +252,7 @@ pub struct RenewThread {
 }
 
 impl RenewThread {
-    /// Starts the thread. It renews every `cs.tuning().renew`.
+    /// Starts the thread. It renews every `cs.tuning().renew_every()`.
     pub fn start(cs: Arc<ChunkStore>, branch: String, sink: Sink) -> RenewThread {
         Self::spawn(cs, branch, sink, lost_text)
     }
@@ -281,7 +281,9 @@ impl RenewThread {
     fn spawn(cs: Arc<ChunkStore>, branch: String, sink: Sink, lost: fn(&str) -> String) -> RenewThread {
         let stop = StopSignal::new();
         let flag = Arc::clone(&stop);
-        let every = cs.tuning().renew;
+        // Half of `renew`: the record changes in each watch of `renew + poll`
+        // also when a renewal is slow (`Tuning::renew_every`).
+        let every = cs.tuning().renew_every();
         let handle = std::thread::Builder::new()
             .name("lease-renew".into())
             .spawn(move || renew_loop(&cs, &branch, every, &flag, &*sink, lost))
