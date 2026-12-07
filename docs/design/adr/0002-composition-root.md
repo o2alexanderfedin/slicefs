@@ -126,6 +126,10 @@ pub struct Parts {
 pub trait Backend: Send + Sync {
     /// The URL scheme that this backend serves ("" for a directory).
     fn scheme(&self) -> &str;
+    /// The bytes that name the place of the store (for an S3 store: the
+    /// endpoint, the bucket and the prefix). A keyed digest of them names the
+    /// host-local folder of the store in `--local-dir`.
+    fn home_key(&self, at: &Location) -> Vec<u8>;
     /// Connects to the store at `at`. `home` is the host-local folder of the
     /// store. The S3 backend keeps its handle cache in `self`.
     fn connect(&self, at: &Location, home: &Path) -> io::Result<Parts>;
@@ -141,6 +145,10 @@ pub struct OpenMode {
     pub lease_proof: Option<[u8; 16]>,
     /// Another scratch folder (for example the scratch of a sorter).
     pub scratch: Option<PathBuf>,
+    /// The `--local-dir` of this call, if the call has one (a mount with
+    /// `StartArgs::local_dir`, `rehash` into a copy). It wins over
+    /// `Config.host.local_dir`.
+    pub local: Option<PathBuf>,
 }
 
 /// The small traits that the commands use (I, D).
@@ -150,9 +158,16 @@ pub trait StoreOpener {
 }
 pub trait HostPlaces {
     fn branch(&self) -> io::Result<String>;
-    fn journal_dir(&self, at: &Location) -> PathBuf;
-    fn ctl_dir(&self, at: &Location) -> PathBuf;
-    fn host_ids(&self, at: &Location) -> io::Result<HostIds>;
+    fn journal_dir(&self, at: &Location, local: Option<&Path>) -> PathBuf;
+    fn ctl_dir(&self, at: &Location, local: Option<&Path>) -> PathBuf;
+    fn host_ids(&self, at: &Location, local: Option<&Path>) -> io::Result<HostIds>;
+}
+
+/// The hashers that this program knows (O: a new hasher is given to the
+/// builder). The header check and the open take the hasher from here.
+pub trait Hashers {
+    fn hasher_by_name(&self, name: &str) -> Option<&'static dyn ObjectHasher>;
+    fn hasher_by_tag(&self, tag: u8) -> Option<&'static dyn ObjectHasher>;
 }
 
 /// Owns the shared services. Cheap to clone (one `Arc`).
@@ -189,8 +204,14 @@ handles). `App::open_store` is the only function that builds an engine
 2. Connect (the backend makes `packs`, `values` and `scratch`).
 3. Set `clock`, `t` (the `Tuning` of `App`), and, with `front`, call
    `ChunkStore::prepare` (hash, sizes of the profile, zstd level).
-4. With `lease_proof`, set `lease_home` from `journal_dir`, `host_ids` and the
-   node id. Without it, set no lease home.
+4. With `lease_proof`, set `lease_home` from `journal_dir(at, mode.local)`,
+   `host_ids(at, mode.local)` and the node id. Without it, set no lease home.
+
+The journal folder has one rule. The `local` of the call wins, then
+`Config.host.local_dir`, then `local` in the store directory. The lease home
+and the `DirHome` of the branch journal use the same function
+(`HostPlaces::journal_dir`) with the same `local`, so they are always one
+folder. The branch name is not part of the folder.
 
 ### The open matrix
 
@@ -243,6 +264,13 @@ file. An environment variable overrides only the file.
 - A flag: the CLI knows that a flag was given from
   `ArgMatches::value_source(id) == Some(ValueSource::CommandLine)`. A value
   that `clap` set from `default_value_t` does not override the file.
+- A key of the file or of the environment is a default of its flag. It obeys
+  the same rules as the flag. Each flag that the file can set has a named
+  parse function (for example `parse_wal_strategy`, `parse_workers`), and
+  `clap` and the key table use the same function. A key whose flag needs
+  another flag applies only when that flag is given: `mount.follow_interval`
+  applies only with `--read-only`; with a writable mount it is not used and is
+  no error.
 - An unknown key in the file is an error that names the key. A bad value in the
   file or in a variable is an error that names the key or the variable and gives
   the reason. The value of a key goes through the same parser as the flag
@@ -324,6 +352,10 @@ let store = app.open_store(&Location::Dir("/tmp/store".into()), &OpenMode::bare(
 // open a branch on `store`, put an object, commit
 ```
 
+This store has no SliceFS header, so the CLI does not open it. Plan 09 adds
+an example that seeds a store and commits a file through the open functions
+of the library, with the header.
+
 The CLI uses the same API:
 
 ```rust
@@ -335,7 +367,7 @@ fn main() {
     let mut app = App::builder(config);
     #[cfg(feature = "s3")]
     {
-        app = app.backend(Arc::new(slicefs::backend::S3Backend::new()));
+        app = app.backend(Arc::new(slicefs::backend::S3Backend::new(config.s3.clone())));
     }
     let app = app.build()?;
     cmd::run(&app, cli.command)
