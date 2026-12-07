@@ -2,4 +2,4 @@ window=loaded
 hours=-
 answered=2026-12-02
 driver_flags=--accept-loaded
-src_rev=830b8f288512fc17e981b0661086e1cc5299bfc2
+src_rev=3eaa06212a3fc25ce1e029dd13a0a78951ef2cbb

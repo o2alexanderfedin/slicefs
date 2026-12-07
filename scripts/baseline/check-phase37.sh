@@ -384,10 +384,10 @@ check_product() {
     fail product "runs/c0.txt needs c0_rev= and product_code="
     return 0
   fi
-  g diff --quiet "$c0..HEAD" -- crates vendor Cargo.toml Cargo.lock 2>/dev/null \
-    || bad "product files differ between C0 and HEAD"
-  now=$(g ls-tree HEAD crates vendor Cargo.toml Cargo.lock | g hash-object --stdin)
-  [ "$now" = "$pc" ] || bad "product-code hash of HEAD is $now, C0 has $pc"
+  # The baseline is of the code at C0. The product may change after C0 (PR #334
+  # put the storage engine in place of the old code), so HEAD is not compared.
+  now=$(g ls-tree "$c0" crates vendor Cargo.toml Cargo.lock 2>/dev/null | g hash-object --stdin)
+  [ "$now" = "$pc" ] || bad "product-code hash of the tree of c0_rev is $now, c0.txt has $pc"
   finish product
 }
 
@@ -401,7 +401,7 @@ check_trailer() {
     return 0
   fi
   c0=$(kv c0_rev "$RUNS/c0.txt")
-  g rev-list "$c0..HEAD" > "$SC/commits" 2>/dev/null || bad "cannot list commits since C0"
+  g rev-list --no-merges "$c0..HEAD" > "$SC/commits" 2>/dev/null || bad "cannot list commits since C0"
   while IFS= read -r c; do
     [ -n "$c" ] || continue
     count=$((count + 1))
@@ -606,10 +606,12 @@ self_test_git_checks() {
   git -C "$T" add -A
   git -C "$T" commit -q -m "no trailer here"
   expect FAIL trailer "has no trailer line" trailer
-  # a product change
+  # a product change after C0 is allowed; a wrong product_code in c0.txt is not
   echo b >> "$T/crates/x/lib.rs"
   commit_all "$T" "product change"
-  expect FAIL product "differ between C0 and HEAD" product
+  expect PASS product "" product
+  printf 'c0_rev=%s\nproduct_code=%s\n' "$c0" 0000000000000000000000000000000000000000 > "$T/$PHASE_REL/runs/c0.txt"
+  expect FAIL product "c0.txt has 0000" product
   rm "$T/$PHASE_REL/runs/c0.txt"
   expect FAIL product "c0.txt is missing" product
 }
