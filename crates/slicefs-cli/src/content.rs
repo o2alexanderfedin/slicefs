@@ -384,10 +384,10 @@ pub fn open_copy_target(
     let hasher = hasher_of(store, Some(&header))?;
     let opts = front_options(hasher, Some(&header), false);
     let es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
+    let ids = crate::lease::host_ids(store, &machine_dir(store, local))?;
     let local = journal_dir(store, local);
     // The copy has its own node id, so its leases have a proof of their own.
     let take = storage_engine::OpenOptions { store_id: header.node(), ..storage_engine::OpenOptions::default() };
-    let ids = crate::lease::host_ids(store, &local)?;
     let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::with_ids(&local, ids), &take).map_err(|e| branch_error(branch, e))?;
     // The lease is held: no other run of rehash writes this store, so the temp
     // files of the copy are stale.
@@ -457,6 +457,14 @@ pub fn journal_dir(store: &Path, local: Option<&Path>) -> std::path::PathBuf {
     }
 }
 
+/// The whole folder of this machine that holds the journals: `local` (the
+/// argument), else `--local-dir`, else [`default_local_dir`]. The machine id
+/// file must be outside all of it, not only outside the folder of this store
+/// ([`journal_dir`]): a copy of `--local-dir` must not carry the id.
+fn machine_dir(store: &Path, local: Option<&Path>) -> std::path::PathBuf {
+    local.map(Path::to_path_buf).or_else(crate::host::selected_local).unwrap_or_else(|| default_local_dir(store))
+}
+
 /// The text of an engine error of a branch open.
 fn branch_error(branch: &str, e: storage_engine::Error) -> std::io::Error {
     match e {
@@ -511,12 +519,13 @@ pub fn open_branch_timed(
     // sizes of the profile and the level of the store.
     let mut es = ChunkStore::prepare(crate::store_spec::engine_store(store)?, &opts).map_err(std::io::Error::other)?;
     lease.apply(&mut es.t);
+    let machine = machine_dir(store, local);
     let local = journal_dir(store, local);
     // The proof of a lease is salted with the id of the store (row 3 when it has none).
     let take = storage_engine::OpenOptions { store_id: take.store_id.or_else(|| header.as_ref().and_then(Header::node)), ..take.clone() };
     let system = lease.host_ids.clone().unwrap_or_else(storage_engine::HostIds::system);
     let file = lease.machine_id_file.clone().or_else(crate::host::machine_id_file);
-    let ids = crate::lease::host_ids_from(system, file.as_deref(), store, &local)?;
+    let ids = crate::lease::host_ids_from(system, file.as_deref(), store, &machine)?;
     let (writer, log) = storage_engine::BranchLog::open_with(&es, branch, &storage_engine::DirHome::with_ids(&local, ids), &take).map_err(|e| branch_error(branch, e))?;
     let cs = ChunkStore::on_branch(es, writer, opts).map_err(std::io::Error::other)?;
     Ok(BranchOpen { content: Arc::new(cs), log: Arc::new(log), salt })
@@ -599,7 +608,7 @@ fn ref_map_for(store: &Path, write: bool) -> std::io::Result<metadata::names::Re
     // The journal home of this machine: the sweep, `root keep` and `root delete`
     // end the lease of a writer that the proof of the lease says is dead.
     let journal = journal_dir(store, None);
-    let home = storage_engine::DirHome::with_ids(&journal, crate::lease::host_ids(store, &journal)?);
+    let home = storage_engine::DirHome::with_ids(&journal, crate::lease::host_ids(store, &machine_dir(store, None))?);
     let on_wait = crate::lease::LeaseSetup::default().open_options(false).on_wait;
     Ok(metadata::names::RefMap::new(es, opts, store.to_path_buf(), node, salt).with_lease_home(Arc::new(home), on_wait))
 }

@@ -97,3 +97,19 @@ fn the_folder_of_a_store_does_not_depend_on_how_its_path_is_written() {
     assert_eq!(content::journal_dir(&store, None), store.join("local"));
     assert_eq!(content::journal_dir(&dir.path().join("link"), None), store.join("local"));
 }
+
+/// The machine id file must be outside all of `--local-dir`, not only outside
+/// the folder of the store in it: a copy of `--local-dir` would carry the id.
+#[test]
+fn a_machine_id_file_in_the_local_dir_is_refused() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new().unwrap();
+    let (store, local) = (dir.path().join("s"), dir.path().join("local"));
+    std::fs::create_dir_all(&local).unwrap();
+    let file = local.join("machine-id");
+    std::fs::write(&file, "0123456789abcdef0123456789abcdef\n").unwrap();
+    host::select(Some(BRANCH.into()), Some(local.clone()), Some(file));
+    let e = content::store_io_on_branch(&store, BRANCH, None, None).map(drop).unwrap_err();
+    host::select(Some(BRANCH.into()), Some(local), None);
+    assert!(e.to_string().contains("inside the store or its journal folder"), "{e}");
+}
