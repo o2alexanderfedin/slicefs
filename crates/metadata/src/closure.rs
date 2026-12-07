@@ -1,13 +1,15 @@
 //! The closure check of a commit (`verify_closure`): every object that the
-//! engine collector would keep for it is in the store. `RefMap` runs it before
-//! it names an older commit of a history (a pin, a tag, a clone), so a ref never
-//! names a commit that lost an object.
+//! engine collector would keep for it is in the store. `RefMap` runs its form
+//! `keep_closure` when it names an older commit of a history (a pin, a tag, a
+//! temporary branch): each object is pinned into the writer of the new ref, so
+//! a ref never names a commit that lost an object, also while a collector
+//! round runs.
 //!
 //! This is the walk of the old metadata mark, kept for that one use.
 
 use std::sync::Arc;
 
-use chunk_store::ChunkStore;
+use chunk_store::{ChunkStore, ObjectId};
 use slicefs_traits::key::ObjectKey;
 use slicefs_traits::metadata::MetaError;
 
@@ -25,14 +27,40 @@ use crate::store_io::{to_id, NodeReader};
 ///
 /// It streams: one path of nodes at a time, no list of keys, no sorter, so RAM
 /// does not grow with the state.
+#[cfg(test)]
 pub(crate) fn verify_closure(cs: &Arc<ChunkStore>, commit: &ObjectKey, tree: &ObjectKey) -> Result<(), MetaError> {
-    check_object(cs, commit)?;
-    check_tree(cs, tree)
+    walk_closure(cs, commit, tree, false, &mut |id| cs.try_contains(id))
+}
+
+/// The walk of [`verify_closure`], with `keep` called for every object of the
+/// closure, also for each node that the walk read (the commit object, the root
+/// record, the map nodes and the manifest pages). `keep` says whether the
+/// object is there. `RefMap` pins each object with it into the writer of the
+/// new ref, so each one counts as a hit of that writer, and the collector keeps
+/// its pack until the ref has it (WR-03 of the Phase 41 review).
+pub(crate) fn keep_closure(
+    cs: &Arc<ChunkStore>,
+    commit: &ObjectKey,
+    tree: &ObjectKey,
+    keep: &mut dyn FnMut(&ObjectId) -> chunk_store::Result<bool>,
+) -> Result<(), MetaError> {
+    walk_closure(cs, commit, tree, true, keep)
+}
+
+/// Says whether one object is there.
+type Present<'a> = dyn FnMut(&ObjectId) -> chunk_store::Result<bool> + 'a;
+
+fn walk_closure(cs: &Arc<ChunkStore>, commit: &ObjectKey, tree: &ObjectKey, every: bool, present: &mut Present<'_>) -> Result<(), MetaError> {
+    check_object(present, commit)?;
+    if every {
+        check_object(present, tree)?;
+    }
+    check_tree(cs, tree, every, present)
 }
 
 /// The one object `key` (a commit) is in the store.
-fn check_object(cs: &ChunkStore, key: &ObjectKey) -> Result<(), MetaError> {
-    match cs.try_contains(&to_id(key)) {
+fn check_object(present: &mut Present<'_>, key: &ObjectKey) -> Result<(), MetaError> {
+    match present(&to_id(key)) {
         Ok(true) => Ok(()),
         Ok(false) => Err(MetaError::Corrupted(format!("object {} is missing", key.to_hex()))),
         Err(chunk_store::Error::Io(e)) => Err(MetaError::Io(e)),
@@ -41,18 +69,20 @@ fn check_object(cs: &ChunkStore, key: &ObjectKey) -> Result<(), MetaError> {
 }
 
 /// The walk of [`verify_closure`] on the root record `tree`. The root record,
-/// the map nodes and the manifest pages are read by the walk.
-fn check_tree(cs: &Arc<ChunkStore>, tree: &ObjectKey) -> Result<(), MetaError> {
+/// the map nodes and the manifest pages are read by the walk; with `every`
+/// each of them is given to `present` too.
+fn check_tree(cs: &Arc<ChunkStore>, tree: &ObjectKey, every: bool, present: &mut Present<'_>) -> Result<(), MetaError> {
     // A manifest or content key often repeats on the next entry.
     let mut last: Option<ObjectKey> = None;
     for_each_referenced(&mut NodeReader(Arc::clone(cs)), tree, &mut |r, k| match r {
         // The walk loaded this node, so it exists.
+        Ref::Tree | Ref::Object if every => check_object(present, &k),
         Ref::Tree | Ref::Object => Ok(()),
         Ref::Node | Ref::Content => {
             if last == Some(k) {
                 return Ok(());
             }
-            check_value(cs, &k)?;
+            check_value(cs, &k, present)?;
             last = Some(k);
             Ok(())
         }
@@ -61,14 +91,14 @@ fn check_tree(cs: &Arc<ChunkStore>, tree: &ObjectKey) -> Result<(), MetaError> {
 
 /// The objects of the file value `key` (its nodes and chunks) are all in the
 /// store.
-fn check_value(cs: &ChunkStore, key: &ObjectKey) -> Result<(), MetaError> {
+fn check_value(cs: &ChunkStore, key: &ObjectKey, present: &mut Present<'_>) -> Result<(), MetaError> {
     let mut missing = None;
     let mut failed = None;
     chunk_store::file::for_each_file_object(cs, to_id(key), |id| {
         if missing.is_some() || failed.is_some() {
             return;
         }
-        match cs.try_contains(&id) {
+        match present(&id) {
             Ok(true) => {}
             Ok(false) => missing = Some(id),
             Err(e) => failed = Some(e),

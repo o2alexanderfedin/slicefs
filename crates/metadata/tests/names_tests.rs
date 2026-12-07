@@ -278,3 +278,81 @@ fn a_copier_makes_a_ref_once_and_reports_a_name_that_differs() {
     assert_eq!(files_of(&to, &copied), ["a", "b"]);
     assert!(to.resolve("v1", |_| true).is_err(), "the failed copy made no ref");
 }
+
+/// Packs whose remove waits until the test lets it go: the collector of the
+/// test stops after its last read of the roots and the leases, and after its
+/// doomed list is out, right before it deletes the packs.
+struct HeldRemove {
+    inner: Arc<storage::SharedDir>,
+    removing: Mutex<std::sync::mpsc::Sender<()>>,
+    go: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+/// No wait of these tests is longer than this.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl storage::SharedPacks for HeldRemove {
+    fn max_pack(&self) -> u64 {
+        self.inner.max_pack()
+    }
+    fn write(&self, name: storage::PackName, data: &[u8]) -> storage::Result<()> {
+        storage::SharedPacks::write(&*self.inner, name, data)
+    }
+    fn read(&self, name: storage::PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        storage::SharedPacks::read(&*self.inner, name, off, buf)
+    }
+    fn remove(&self, names: &[storage::PackName]) -> storage::Result<()> {
+        if !names.is_empty() {
+            let _ = self.removing.lock().unwrap().send(());
+            self.go.lock().unwrap().recv_timeout(LIMIT).expect("the test lets the remove go");
+        }
+        storage::SharedPacks::remove(&*self.inner, names)
+    }
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        storage::SharedPacks::each(&*self.inner, f)
+    }
+}
+
+/// WR-03 of the Phase 41 review: a pin or a tag of an older commit of a
+/// history (not the head) is made while a collector round has doomed the packs
+/// that only that commit uses, before the collector deletes them. The new ref
+/// must never name objects that are gone: the ref is refused, or it is whole
+/// after the round.
+#[test]
+fn a_pin_of_an_older_commit_never_names_what_a_round_deletes() {
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a", "b", "c"]);
+    let refs = map(dir.path());
+    let src = refs.resolve("src", |_| true).unwrap();
+    let mut commits = Vec::new();
+    refs.log(&src, &mut |item| {
+        if let LogItem::Commit(key, _) = item {
+            commits.push(key);
+        }
+        Ok(true)
+    })
+    .unwrap();
+    let old = commits[2];
+
+    // A collector round that stops right before its delete.
+    let (removing_tx, removing) = std::sync::mpsc::channel();
+    let (go, go_rx) = std::sync::mpsc::channel();
+    let shared = storage::SharedDir::shared(dir.path()).unwrap();
+    let held = Arc::new(HeldRemove { inner: Arc::clone(&shared), removing: Mutex::new(removing_tx), go: Mutex::new(go_rx) });
+    let opts = metadata::refs::options();
+    let es = ChunkStore::prepare(storage_engine::Store::new(held, shared, dir.path().join("local").join("gc-scratch")), &opts).unwrap();
+    let round = std::thread::spawn(move || storage_engine::collect(&es, &metadata::refs::SliceRefs, &storage_engine::CollectOptions::default()));
+    removing.recv_timeout(LIMIT).expect("the round dooms the packs of the old commit");
+
+    let pin = refs.pin(old, &src, Some("old"), None, fresh(1));
+    let tag = refs.tag(Some("old-tag"), old, &src, fresh(2));
+    go.send(()).unwrap();
+    let done = round.join().unwrap().unwrap();
+    assert!(done.packs >= 1, "the round deleted packs: {done:?}");
+    for made in [pin, tag] {
+        match made {
+            Ok(r) => assert_eq!(files_of(&refs, &r), ["a"], "{} names objects that the round deleted", r.engine_name),
+            Err(e) => assert!(e.to_string().contains("not whole"), "{e}"),
+        }
+    }
+}
