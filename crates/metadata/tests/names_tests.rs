@@ -356,3 +356,121 @@ fn a_pin_of_an_older_commit_never_names_what_a_round_deletes() {
         }
     }
 }
+
+/// A store that moves a virtual clock on each pack read (while `armed`), and
+/// writes down the time of each swap of a lease record. The walk of a pin then
+/// takes time that the test controls, with no sleep.
+struct Timed {
+    inner: Arc<storage::SharedDir>,
+    clock: Arc<storage_engine::conformance::VirtualClock>,
+    step: std::time::Duration,
+    armed: std::sync::atomic::AtomicBool,
+    reads: std::sync::atomic::AtomicUsize,
+    swaps: Mutex<Vec<(String, std::time::Duration)>>,
+}
+
+impl storage::SharedPacks for Timed {
+    fn max_pack(&self) -> u64 {
+        self.inner.max_pack()
+    }
+    fn write(&self, name: storage::PackName, data: &[u8]) -> storage::Result<()> {
+        storage::SharedPacks::write(&*self.inner, name, data)
+    }
+    fn read(&self, name: storage::PackName, off: u64, buf: &mut [u8]) -> storage::Result<usize> {
+        if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            storage_engine::Clock::sleep(&*self.clock, self.step);
+        }
+        storage::SharedPacks::read(&*self.inner, name, off, buf)
+    }
+    fn remove(&self, names: &[storage::PackName]) -> storage::Result<()> {
+        storage::SharedPacks::remove(&*self.inner, names)
+    }
+    fn each(&self, f: &mut dyn FnMut(storage::Listed) -> storage::Result<()>) -> storage::Result<()> {
+        storage::SharedPacks::each(&*self.inner, f)
+    }
+}
+
+impl storage::Values for Timed {
+    fn get(&self, space: storage::Space, key: &str) -> storage::Result<Option<(Vec<u8>, storage::Version)>> {
+        self.inner.get(space, key)
+    }
+    fn swap(&self, space: storage::Space, key: &str, expected: Option<&storage::Version>, new: &[u8]) -> storage::Result<storage::Version> {
+        let done = self.inner.swap(space, key, expected, new);
+        if space == storage::Space::Lease && self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            self.swaps.lock().unwrap().push((key.to_owned(), storage_engine::Clock::now(&*self.clock)));
+        }
+        done
+    }
+    fn remove(&self, space: storage::Space, key: &str) -> storage::Result<()> {
+        self.inner.remove(space, key)
+    }
+    fn remove_if(&self, space: storage::Space, key: &str, version: &storage::Version) -> storage::Result<()> {
+        self.inner.remove_if(space, key, version)
+    }
+    fn list(&self, space: storage::Space, prefix: &str, after: Option<&str>, limit: usize) -> storage::Result<Vec<(String, u64)>> {
+        self.inner.list(space, prefix, after, limit)
+    }
+}
+
+/// The walk of a pin of an older commit (WR-03 of the Phase 41 review) takes a
+/// long time: each read of a pack takes 0.6 of `renew` on the virtual clock.
+/// The writer of the new ref must change its lease record at least once in
+/// each watch of `renew + poll`, the proof that a watcher uses to judge a
+/// writer dead (row 2). So the walk renews after half of `renew`, as the renew
+/// loop of a mount does (`Tuning::renew_every`), not after the full `renew`.
+#[test]
+fn a_long_pin_walk_renews_the_lease_in_the_watch() {
+    let dir = TempDir::new().unwrap();
+    source(dir.path(), "src", &["a", "b", "c"]);
+    let clock = Arc::new(storage_engine::conformance::VirtualClock::default());
+    let shared = storage::SharedDir::shared(dir.path()).unwrap();
+    let mut tuning = storage_engine::Tuning::default();
+    let step = tuning.renew.mul_f64(0.6);
+    let timed = Arc::new(Timed {
+        inner: shared,
+        clock: Arc::clone(&clock),
+        step,
+        armed: false.into(),
+        reads: 0.into(),
+        swaps: Mutex::new(Vec::new()),
+    });
+    let mut engine = storage_engine::Store::new(timed.clone(), timed.clone(), dir.path().join("local").join("gc-scratch"));
+    engine.clock = clock.clone();
+    tuning = engine.t.clone();
+    let opts = metadata::refs::options();
+    let store = ChunkStore::prepare(engine, &opts).unwrap();
+    let refs = RefMap::new(store, opts, dir.path().to_path_buf(), NODE, None);
+    let src = refs.resolve("src", |_| true).unwrap();
+    let mut commits = Vec::new();
+    refs.log(&src, &mut |item| {
+        if let LogItem::Commit(key, _) = item {
+            commits.push(key);
+        }
+        Ok(true)
+    })
+    .unwrap();
+
+    timed.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let pin = refs.pin(commits[2], &src, Some("old"), None, fresh(1));
+    timed.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    let end = storage_engine::Clock::now(&*clock);
+    pin.expect("the pin is made");
+    let swaps = timed.swaps.lock().unwrap().clone();
+    // The writer of the new ref is the last one that opened. Its record changes
+    // at its open, at each renewal of the walk, and at its end.
+    let writer = &swaps.last().expect("the writer changed its lease record").0;
+    let times: Vec<std::time::Duration> = swaps.iter().filter(|(k, _)| k == writer).map(|(_, t)| *t).collect();
+    let reads = timed.reads.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(reads >= 6, "the walk is long enough to need renewals: {reads} reads");
+    // The walk reads a few packs before its first pin, and the test moves the
+    // clock on each read, so the first gap after the open is not the rule here.
+    // From the first renewal on, the record changes in each watch.
+    let renewals: Vec<_> = times.iter().copied().filter(|t| *t > times[0] && *t < end).collect();
+    assert!(renewals.len() >= 3, "the walk renewed the lease while it ran: {times:?}");
+    let watch = tuning.renew + tuning.poll;
+    for pair in renewals.windows(2) {
+        let gap = pair[1] - pair[0];
+        assert!(gap < watch, "the lease record did not change for {gap:?} (the watch is {watch:?}): {times:?}");
+    }
+}
