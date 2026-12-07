@@ -385,6 +385,12 @@ pub enum Pause {
     /// A setattr of other fields (or another `with_inode_locked` call)
     /// holds the stripe and has read the cell map, before it locks a cell.
     FieldsStriped,
+    /// A commit (`commit_timer`) is past its first shutdown check and holds
+    /// the head lock, before it waits for the exclusive gate.
+    CommitGateWait,
+    /// A commit has made its cut and released the exclusive gate, before it
+    /// writes the nodes; it holds the head lock and the commit lock.
+    CommitGateReleased,
 }
 
 /// A function the tests run at a `Pause` point (see `test_set_pause_hook`).
@@ -1277,7 +1283,7 @@ pub struct SliceFsFilesystem {
     /// The flush control block (Phase 20; see `FlushCtl`).
     flush_ctl: Arc<FlushCtl>,
     /// Set at the start of `shutdown()`, never cleared: a timed commit
-    /// that gets the gate later does no commit (`commit_unless_shut_down`).
+    /// that gets the gate later does no commit (`commit_timer::timed_commit`).
     shut_down: AtomicBool,
     /// The result of the final commit of the last `shutdown()` (WR-01): true
     /// only when `test_destroy` committed. The stop of a temp mount reads it
@@ -1577,7 +1583,7 @@ impl SliceFsFilesystem {
     }
 
     /// Run the pause hook at `at`, with no hook lock held during the call.
-    fn pause(&self, at: Pause) {
+    pub(crate) fn pause(&self, at: Pause) {
         let hook = self.pause_hook.lock().clone();
         if let Some(hook) = hook {
             hook(at);
@@ -3787,9 +3793,10 @@ impl SliceFsFilesystem {
     /// flusher step may run then). The join comes before the gate: under
     /// the gate it could wait for a flusher that waits for the gate behind
     /// a queued commit, and that commit waits for this hold. First it
-    /// marks the file system as shut down, so a timed commit that waits
-    /// for the gate now does no commit after the destroy work (see
-    /// `commit_timer::commit_unless_shut_down`). Returns the result of
+    /// marks the file system as shut down, so a commit that waits for the
+    /// gate now does no commit after the destroy work (see
+    /// `commit_timer::timed_commit`), also when it was queued for the gate
+    /// before this hold (#332). Returns the result of
     /// `test_destroy` (true if the commit succeeded), and keeps it for
     /// [`Self::final_commit_ok`].
     pub fn shutdown(&self) -> bool {
@@ -7690,6 +7697,7 @@ mod tests {
             let (seen, msg, go) = match at {
                 Pause::SizeClaimed => (&s_seen, "s-claimed", &go_s_rx),
                 Pause::FieldsStriped => (&f_seen, "f-armed", &go_f_rx),
+                Pause::CommitGateWait | Pause::CommitGateReleased => return,
             };
             if !seen.swap(true, Ordering::SeqCst) {
                 hook_tx.lock().unwrap().send(msg).unwrap();
