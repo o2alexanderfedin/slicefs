@@ -24,6 +24,8 @@ struct Hold {
     lease: Lease,
     version: Version,
     lost: bool,
+    /// The flock of the lock file that proves this hold (`Store::lease_home`).
+    own: Option<crate::liveness::LeaseLock>,
 }
 
 /// A reader of one commit.
@@ -89,10 +91,14 @@ impl Reader {
             return Self::at(store, commit, None);
         }
         let id = WriterId(store.random()?);
+        // The flock is taken before the record is there: a collector of this
+        // machine that can take it later knows that this process is dead.
+        let (own, alive) = store.lease_proof(id).unzip();
         let mut lease = Lease {
             id,
             reader: true,
             holds: vec![commit],
+            alive,
             ..Lease::default()
         };
         let key = id.to_string();
@@ -116,7 +122,11 @@ impl Reader {
                 Ok(v) => version = v,
                 Err(e) => {
                     // The lease ends by itself when this fails too.
-                    let _ = values.remove(Space::Lease, &key);
+                    if values.remove(Space::Lease, &key).is_ok()
+                        && let Some(own) = own
+                    {
+                        own.remove();
+                    }
                     return Err(e);
                 }
             }
@@ -126,6 +136,7 @@ impl Reader {
             lease,
             version,
             lost: false,
+            own,
         };
         Self::at(store, commit, Some(Mutex::new(hold)))
     }
@@ -307,6 +318,10 @@ impl Reader {
             let key = lock(hold).lease.id.to_string();
             self.store
                 .again(|| self.store.values.remove(Space::Lease, &key))?;
+            // The record is gone: the lock file goes too.
+            if let Some(own) = lock(hold).own.take() {
+                own.remove();
+            }
         }
         Ok(())
     }

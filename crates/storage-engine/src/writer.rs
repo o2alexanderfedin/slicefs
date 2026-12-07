@@ -177,6 +177,10 @@ pub struct Writer {
     /// the liveness proof holds only while a live lease keeps its flock, so the
     /// writer keeps it as long as it lives.
     lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// The flock of the lock file that proves a lease with no journal lock
+    /// (`Store::lease_home`). Kept while the writer lives; [`Writer::close`]
+    /// removes the file after the record.
+    own: Option<crate::liveness::LeaseLock>,
 }
 
 impl Places for Writer {
@@ -300,13 +304,16 @@ impl Writer {
     /// A writer of tags. It reads the tables of all packs, to find hits.
     pub fn open(store: &Store) -> Result<Writer> {
         let id = WriterId(store.random()?);
+        let (own, alive) = store.lease_proof(id).unzip();
         let lease = Lease {
             id,
+            alive,
             ..Lease::default()
         };
         let key = id.to_string();
         let version = swap_sure(&*store.values, Space::Lease, &key, None, &lease.to_bytes())?;
-        let w = Self::new(store, id, key, lease, Place::Lease, version);
+        let mut w = Self::new(store, id, key, lease, Place::Lease, version);
+        w.own = own;
         // Only after the lease is there: see A7 of the protocol.
         w.refresh()?;
         Ok(w)
@@ -318,14 +325,18 @@ impl Writer {
     /// objects uses [`Writer::open`] (it finds the hits of the packs).
     pub fn open_bare(store: &Store) -> Result<Writer> {
         let id = WriterId(store.random()?);
+        let (own, alive) = store.lease_proof(id).unzip();
         let lease = Lease {
             id,
+            alive,
             ..Lease::default()
         };
         let key = id.to_string();
         let new = lease.to_bytes();
         let version = swap_sure(&*store.values, Space::Lease, &key, None, &new)?;
-        Ok(Self::new(store, id, key, lease, Place::Lease, version))
+        let mut w = Self::new(store, id, key, lease, Place::Lease, version);
+        w.own = own;
+        Ok(w)
     }
 
     /// The writer of a branch, which it makes when it is not there. Waits for
@@ -352,8 +363,8 @@ impl Writer {
     ) -> Result<Writer> {
         let key = key_of(name)?;
         let id = WriterId(store.random()?);
-        Self::open_marked(store, key.clone(), id, || {
-            Self::take_branch(store, &key, id, before, take)
+        Self::open_marked(store, key.clone(), id, take.alive, |alive| {
+            Self::take_branch(store, &key, id, before, &Take { alive, ..*take })
         })
     }
 
@@ -382,8 +393,8 @@ impl Writer {
         let key = key_of(name)?;
         let first = Self::adopted(store, from, root, kind, note)?;
         let id = WriterId(store.random()?);
-        Self::open_marked(store, key.clone(), id, || {
-            Self::create_branch(store, &key, id, Some(&first), take.alive, before)
+        Self::open_marked(store, key.clone(), id, take.alive, |alive| {
+            Self::create_branch(store, &key, id, Some(&first), alive, before)
         })
     }
 
@@ -398,23 +409,32 @@ impl Writer {
     ) -> Result<Writer> {
         let key = key_of(name)?;
         let id = WriterId(store.random()?);
-        Self::open_marked(store, key.clone(), id, || {
-            Self::create_branch(store, &key, id, None, None, before)
+        Self::open_marked(store, key.clone(), id, None, |alive| {
+            Self::create_branch(store, &key, id, None, alive, before)
         })
     }
 
     /// Takes the branch with a marker under the own id, and makes the writer.
+    /// `given` is the proof of the caller (a journal lock); with none, the
+    /// marker and the lease get the proof of a lock file of the lease
+    /// (`Store::lease_home`). `taken` gets the proof of the lease.
     fn open_marked(
         store: &Store,
         key: String,
         id: WriterId,
-        taken: impl FnOnce() -> Result<(Branch, Version)>,
+        given: Option<&Alive>,
+        taken: impl FnOnce(Option<&Alive>) -> Result<(Branch, Version)>,
     ) -> Result<Writer> {
+        let (own, alive) = match given {
+            Some(a) => (None, Some(a.clone())),
+            None => store.lease_proof(id).unzip(),
+        };
         // A marker under the own id: a collector that reads the lease of a
         // writer of packs finds the branch, also when no list shows it.
         let marker = Lease {
             id,
             branch: Some(key.clone()),
+            alive: alive.clone(),
             ..Lease::default()
         };
         let values = &*store.values;
@@ -425,16 +445,23 @@ impl Writer {
             None,
             &marker.to_bytes(),
         )?;
-        let taken = taken();
-        if taken.is_err() {
-            // It ends by itself when this fails too.
-            let _ = store.again(|| values.remove(Space::Lease, &id.to_string()));
-        }
-        let (record, version) = taken?;
+        let (record, version) = match taken(alive.as_ref()) {
+            Ok(t) => t,
+            Err(e) => {
+                // It ends by itself when this fails too.
+                if store.again(|| values.remove(Space::Lease, &id.to_string())).is_ok()
+                    && let Some(own) = own
+                {
+                    own.remove();
+                }
+                return Err(e);
+            }
+        };
         let lease = record.lease.clone().unwrap_or_default();
         let base = record.head.iter().flat_map(|h| &h.packs).copied().collect();
         let place = Place::Branch(record);
-        let w = Self::new(store, id, key, lease, place, version);
+        let mut w = Self::new(store, id, key, lease, place, version);
+        w.own = own;
         w.state().base = base;
         w.refresh()?;
         Ok(w)
@@ -616,6 +643,7 @@ impl Writer {
                 base: BTreeSet::new(),
             }),
             lock: None,
+            own: None,
         }
     }
 
@@ -1453,7 +1481,7 @@ impl Writer {
     }
 
     /// Ends the writer. What it did not publish goes.
-    pub fn close(self) -> Result<()> {
+    pub fn close(mut self) -> Result<()> {
         if self.finish_pending()?.is_some() {
             lock(&self.held).lease.committing = None;
         }
@@ -1471,12 +1499,24 @@ impl Writer {
         };
         let values = &*self.store.values;
         match swap_sure(values, space, &self.key, Some(&held.version), &new) {
-            Err(e) if e.kind == ErrorKind::CasConflict => return Err(Error::LeaseLost),
+            Err(e) if e.kind == ErrorKind::CasConflict => {
+                // Another one ended the lease: its lock file has no use now.
+                drop(held);
+                if let Some(lock) = self.own.take() {
+                    lock.remove();
+                }
+                return Err(Error::LeaseLost);
+            }
             r => r?,
         };
         // The lease of a writer of tags, or the marker of a branch writer.
         let own = self.id.to_string();
         self.store.again(|| values.remove(Space::Lease, &own))?;
+        drop(held);
+        // The record is gone: the lock file of its proof goes too.
+        if let Some(lock) = self.own.take() {
+            lock.remove();
+        }
         Ok(())
     }
 }
@@ -1649,7 +1689,7 @@ pub(crate) fn end_dead(store: &Store, items: &[Item], progress: &dyn Fn(usize, D
 /// that took the branch), so the wait is not needed. The writer has no packs
 /// that something needs: what it did not commit is in its journal. A failure
 /// leaves the marker, and the collector ends it after `expire`, as before.
-fn drop_marker(store: &Store, writer: WriterId) {
+pub(crate) fn drop_marker(store: &Store, writer: WriterId) {
     let _ = store.again(|| store.values.remove(Space::Lease, &writer.to_string()));
 }
 

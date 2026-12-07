@@ -361,3 +361,115 @@ fn gc_refuses_beside_a_shared_reader() {
     drop(reader);
     run_gc(store, &GcOptions::default()).unwrap();
 }
+
+// ── A process that holds a commit is killed ─────────────────────────────────
+
+/// The longest wait for the child to be ready, and its own end.
+const CHILD_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The child: holds the head of the branch of the seed, says `READY`, and
+/// waits to be killed. It ends by itself when its parent is gone.
+/// `GC_HOLD_VIA` says how it holds: `front` through `RefMap::open_front`, as
+/// `root log`, a clone or a pin does; `ref` through
+/// `content::store_io_read_ref`, as `rehash` (its live refs), `scrub` and
+/// `stats` do.
+#[test]
+#[ignore = "runs as the child of the gc tests of a killed hold, with GC_HOLD_CHILD set"]
+fn gc_hold_child() {
+    use std::io::Write;
+    let Ok(store) = std::env::var("GC_HOLD_CHILD") else { return };
+    let store = Path::new(&store);
+    let refs = slicefs_cli::content::ref_map(store).unwrap();
+    let branch = refs.list(&[metadata::names::RefKind::Branch]).unwrap().into_iter().next().expect("the branch of the seed");
+    let _front = refs.open_front(&branch).unwrap();
+    let _held = match std::env::var("GC_HOLD_VIA").as_deref() {
+        Ok("ref") => {
+            drop(_front);
+            Some(slicefs_cli::content::store_io_read_ref(store, &branch.engine_name, true, true, &slicefs_cli::lease::LeaseSetup::default()).unwrap())
+        }
+        _ => None,
+    };
+    println!("READY");
+    std::io::stdout().flush().unwrap();
+    let parent = std::os::unix::process::parent_id();
+    let begin = std::time::Instant::now();
+    while begin.elapsed() < CHILD_LIMIT && std::os::unix::process::parent_id() == parent {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // No close: the end of a process that is killed.
+    std::process::exit(3);
+}
+
+/// The number of entries in `dir` (0 when it is not there).
+fn entries(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map(|d| d.count()).unwrap_or(0)
+}
+
+/// The nightly crash test, run 47735520841: a process that held a commit was
+/// killed (`kill -9` of a mount in a snapshot, or of `root log` and `root
+/// clone`), and the next `slicefs gc` waited `expire` (15 min) for its lease
+/// record. The hold has the proof of its lock file, so gc on the same machine
+/// ends it at once. `expire` is 60 s here: a gc that waits for it fails.
+#[test]
+fn gc_does_not_wait_for_the_hold_of_a_killed_process() {
+    gc_after_a_killed_hold("front");
+}
+
+/// The same for a hold of `rehash` (each live ref of its source), `scrub` and
+/// `stats`: they hold through `content::store_io_read_ref`.
+#[test]
+fn gc_does_not_wait_for_a_killed_rehash_scrub_or_stats_hold() {
+    gc_after_a_killed_hold("ref");
+}
+
+/// A child holds a commit by the way `via` ([`gc_hold_child`]) and is killed
+/// with SIGKILL; then gc runs with `expire` 60 s and must not wait for it.
+fn gc_after_a_killed_hold(via: &str) {
+    use std::process::{Command, Stdio};
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("seed.txt"), b"seed").unwrap();
+    let store = dir.path().join("store");
+    slicefs_cli::seed::run_seed(&store, &src, None).unwrap();
+    let before = entries(&store.join("lease"));
+
+    let out = dir.path().join("child.out");
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "gc_hold_child", "--ignored", "--nocapture", "--test-threads", "1"])
+        .env("GC_HOLD_CHILD", &store)
+        .env("GC_HOLD_VIA", via)
+        // A child that is killed leaves a profile that the coverage merge refuses.
+        .env("LLVM_PROFILE_FILE", "/dev/null")
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let begin = std::time::Instant::now();
+    while !std::fs::read_to_string(&out).unwrap_or_default().contains("READY") {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("the child ended with {status} before it was ready");
+        }
+        if begin.elapsed() >= CHILD_LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the child was not ready after {CHILD_LIMIT:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // SIGKILL, and the wait: the kernel then gives back its flocks.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(entries(&store.join("lease")), before + 1, "the hold of the killed process stays");
+
+    let times = slicefs_cli::lease::LeaseTimes { renew: std::time::Duration::from_millis(200), poll: std::time::Duration::from_millis(50), expire: std::time::Duration::from_secs(60) };
+    let opts = GcOptions { lease: slicefs_cli::lease::LeaseSetup { times: Some(times), ..Default::default() }, ..GcOptions::default() };
+    let t = std::time::Instant::now();
+    let report = slicefs_cli::gc::gc_report(&store, &opts).unwrap();
+    assert!(t.elapsed() < std::time::Duration::from_secs(20), "gc waited {:?} for a dead hold:\n{report}", t.elapsed());
+    assert!(report.contains("expired 1;"), "the hold of the killed process ends:\n{report}");
+    assert_eq!(entries(&store.join("lease")), before, "no lease record of the child or of gc stays");
+    let locks = std::fs::read_dir(slicefs_cli::content::journal_dir(&store, None)).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(storage_engine::liveness::LOCK_PREFIX)).count();
+    assert_eq!(locks, 0, "no lock file stays");
+}

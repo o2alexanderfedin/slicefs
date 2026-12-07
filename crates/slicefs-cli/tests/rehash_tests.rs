@@ -1552,6 +1552,33 @@ fn a_crash_in_the_ref_step_is_finished_by_a_rerun() {
     assert!(again.contains("is done already"), "{again}");
 }
 
+/// The nightly crash test, run 47735520841: the lease of a killed process made
+/// the next `slicefs gc` wait `expire`. A rehash holds a commit of the copy
+/// while it copies the refs (`RefMap::copier`). Here that hold is left as a
+/// killed run leaves it (dropped with no close: the record stays, the flock
+/// goes); the rerun finishes the copy, and gc of the copy (with `expire` 60 s)
+/// ends the dead hold at once by the proof of its lock file.
+#[test]
+fn gc_of_a_copy_does_not_wait_for_the_hold_of_a_killed_rehash() {
+    let dir = many_refs_store();
+    let store = dir.path().join("store");
+    let dst = copy_path(&store);
+    let a = RehashArgs { stop_after_refs: Some(2), ..args(&store, &dst, "sha256", false) };
+    assert!(err_text(rehash_report_with(&a, &mut |_| {})).contains("test hook"));
+    let map = content::copy_ref_map(&dst).unwrap();
+    drop(map.copier(&common::branch()).unwrap());
+    drop(map);
+    rehash(&store, "sha256", false);
+    assert!(is_done(&dst), "the rerun finishes the copy");
+
+    let times = slicefs_cli::lease::LeaseTimes { renew: Duration::from_millis(200), poll: Duration::from_millis(50), expire: Duration::from_secs(60) };
+    let opts = slicefs_cli::gc::GcOptions { lease: slicefs_cli::lease::LeaseSetup { times: Some(times), ..Default::default() }, ..Default::default() };
+    let t = std::time::Instant::now();
+    let report = slicefs_cli::gc::gc_report(&dst, &opts).unwrap();
+    assert!(t.elapsed() < Duration::from_secs(20), "gc of the copy waited {:?} for a dead hold:\n{report}", t.elapsed());
+    assert!(report.contains("expired 1;"), "the dead hold of the copy ends:\n{report}");
+}
+
 /// T-41-60: a name in the copy that holds another commit than the copy of its
 /// ref is an error that names it, and no done tag is made.
 #[test]
