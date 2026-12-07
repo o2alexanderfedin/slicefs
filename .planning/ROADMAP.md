@@ -464,7 +464,7 @@ Plans:
 ### Phase 42.1: Composition root: DI/IoC wiring in main (INSERTED)
 
 **Goal:** SliceFS can be configured and run from code, as a library or framework, and from the CLI. The CLI is one thin user of the library API. `main` (or a library user) is the only place that builds the services of SliceFS. Each command gets its services as arguments, not from global state. A test can give a command a virtual clock, `MemIo` or an emulator, and short `Tuning`, without env variables or side doors.
-**Requirements**: DI-01..DI-05 (to be added to REQUIREMENTS.md at planning)
+**Requirements**: DI-01, DI-02, DI-03, DI-04, DI-05, DI-06, DI-07
 **Depends on:** Phase 42
 **Owner decisions (2026-12-07):** SliceFS must be usable as a library/framework, configured in code; follow the SOLID principles; plain constructor injection, no DI framework crate; a TOML config file (`--config <file>`) in addition to flags and env, and a flag overrides the file, and env overrides only the file; ADR 0002 before code; sliced PRs, each with PR CI and the crash gate (leases and GC are in the wiring).
 **Success criteria:**
@@ -480,10 +480,29 @@ Plans:
    - I: commands and library users depend on small traits (for example a clock, a lease home, a store opener), not on all of `App`.
    - D: commands, the mount and the collector depend on those traits; only the composition root (`main` or the library user) names concrete types.
 7. Tests: unit tests for TOML parsing and precedence; at least one lease or GC test moves from `lease::Times::apply`/env to an `App` with a virtual clock. `cargo test --workspace`, clippy `-D warnings`, PR CI and a crash run (both modes, 50 rounds) pass on each PR that changes the wiring. No file format changes.
-**Plans:** 0 plans
+**Plans:** 0/9 plans executed (design: `docs/design/adr/0002-composition-root.md`)
 
 Plans:
-- [ ] TBD (run /gsd-plan-phase 42.1 to break down)
+**Wave 1**
+- [ ] 42.1-01-PLAN.md — tracer: crate `slicefs` (Config + builder, App + builder, Location, Backend, OpenMode, the one store factory), `stats` on `&App`, library commit test
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 42.1-02-PLAN.md — every open of `content.rs` through the factory (`open.rs`); `lease_home =` in one place
+- [ ] 42.1-03-PLAN.md — CLI adapter: `--config FILE`, `SLICEFS_*` variables, precedence flag > env > file > default; dispatch to `src/cmd/`
+
+**Wave 3** *(blocked on Wave 2 completion; 42.1-04 also on the merge of PR #363)*
+- [ ] 42.1-04-PLAN.md — `gc`, `seed`, `rehash`, `scrub` and the collector on `&App`; a GC test with a virtual clock
+- [ ] 42.1-05-PLAN.md — `root` and `pin` on `&App`, typed library functions (no clap types in the library)
+- [ ] 42.1-06-PLAN.md — `run_mount(app, &MountOptions)`; the mount path on `&App`; no `SLICEFS_TEST_PANIC_CREATE`
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 42.1-07-PLAN.md — delete `host::select`, `store_spec::select`, `selected_*`, `HANDLES`, `KNOWN`; header on the opener
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 42.1-08-PLAN.md — delete the bridge `compose::current()` and the `LeaseSetup` side doors; tests build an `App`
+
+**Wave 6** *(blocked on Wave 5 completion; no open PR may change `crates/slicefs-cli/src`)*
+- [ ] 42.1-09-PLAN.md — move the library modules into `slicefs`; thin CLI; framework example; design page
 
 ### Phase 43: Cleanup, docs and close-out
 
@@ -520,4 +539,5 @@ Plans:
 | 40. Bench, score and ADR | 0/TBD | Not started | - |
 | 41. Mount SliceFS on the new store | 35/35 | Complete    | 2026-12-07 |
 | 42. Reference S3 backend | 0/TBD | Not started | - |
+| 42.1. Composition root: DI/IoC wiring in main | 0/9 | Planned | - |
 | 43. Cleanup, docs and close-out | 0/TBD | Not started | - |

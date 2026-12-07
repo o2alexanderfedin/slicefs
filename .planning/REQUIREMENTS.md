@@ -60,6 +60,18 @@
 - [ ] **S3-03**: Uploads stream in parts with bounded memory; create-if-absent and compare-and-swap use conditional writes; uploads that were never completed are left to a lifecycle rule of the bucket (owner decision, 2026-12-03; before: removed at open).
 - [ ] **S3-04**: GC on S3 uses retire-then-purge with a grace bound; a test parks a writer between a dedup hit and the root publish and no object is lost.
 
+### Composition root (DI)
+
+Phase 42.1, owner decisions 2026-12-07. Design: `docs/design/adr/0002-composition-root.md`.
+
+- [ ] **DI-01**: ADR `docs/design/adr/0002-composition-root.md` names the `Config`, `App` and factory types, the TOML keys and the precedence (flag > env > file > default).
+- [ ] **DI-02**: One `Config` (data only, no IO) is built once in `main` from clap, env and the TOML file; `slicefs --config f.toml mount ...` works; a flag overrides the same key of the file; a bad key or value is an error that names the key.
+- [ ] **DI-03**: One `App` owns `HostIds`, the lease home inputs, the S3 client cache, the clock, the hasher list and `Tuning`; exactly one function builds an engine `Store`; a grep finds `lease_home =` only in that function.
+- [ ] **DI-04**: `host::select`, `store_spec::select`, the global `HANDLES` (`store_spec.rs`) and `KNOWN` (`header.rs`) are deleted; `mount::run_mount` takes a typed options struct.
+- [ ] **DI-05**: A public crate `slicefs` (not `slicefs-cli`) exports `Config::builder()` and `App::new`/`App::builder()` that take a user clock, store backend and `Tuning`; a doc example and an integration test open a store and commit with library calls only; the CLI calls the same API.
+- [ ] **DI-06**: SOLID holds and is checked in the ADR and in the review of each PR: `Config` does no IO, a new backend/clock/hasher is a new trait impl, each backend passes the conformance suite and each clock a shared test set, commands take small traits, only the composition root names concrete types.
+- [ ] **DI-07**: Unit tests cover TOML parsing and precedence; at least one lease or GC test uses an `App` with a virtual clock in place of `LeaseTimes`/env; each wiring PR passes `cargo test --workspace`, clippy `-D warnings`, PR CI and a crash run (mode both, 50 rounds); no file format change.
+
 ### Quality and close-out (QUAL)
 
 - [ ] **QUAL-01**: `cargo test --workspace` passes and clippy is clean at each merge.
@@ -119,6 +131,13 @@
 | S3-02 | Phase 42 | Pending |
 | S3-03 | Phase 42 | Pending |
 | S3-04 | Phase 42 | Pending |
+| DI-01 | Phase 42.1 | Pending |
+| DI-02 | Phase 42.1 | Pending |
+| DI-03 | Phase 42.1 | Pending |
+| DI-04 | Phase 42.1 | Pending |
+| DI-05 | Phase 42.1 | Pending |
+| DI-06 | Phase 42.1 | Pending |
+| DI-07 | Phase 42.1 | Pending |
 | QUAL-01 | Phase 43 | Pending |
 | QUAL-02 | Phase 43 | Pending |
 | QUAL-03 | Phase 43 | Pending |
@@ -129,10 +148,10 @@ QUAL-01 and QUAL-03 hold at each merge of Phases 37-43. They are mapped to Phase
 INT-06 and INT-07 are mapped to Phase 41, where the engine lands. The same rules hold in Phase 42. Phase 42 "Log, head, FORMAT and mount lock" was folded into Phase 41 on 2026-12-04 (owner decision); INT-04 and INT-05 moved with it.
 
 **Coverage:**
-- v2.5 requirements: 33 total
-- Mapped to phases: 33
+- v2.5 requirements: 40 total
+- Mapped to phases: 40
 - Unmapped: 0
 
 ---
 *Requirements defined: 2026-12-02*
-*Last updated: 2026-12-04 after Phase 42 was folded into Phase 41 (7 phases, 37-43; 33 of 33 requirements mapped)*
+*Last updated: 2026-12-07 after Phase 42.1 was planned (DI-01 to DI-07 added; 40 of 40 requirements mapped)*
