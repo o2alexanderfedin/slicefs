@@ -17,3 +17,117 @@
 2026-12-07T18:41:59Z run index10m-linux cold seq=4 attempt=1 status=loaded rc=0
 2026-12-07T18:43:31Z run index10m-linux cold seq=5 attempt=1 status=loaded rc=0
 2026-12-07T18:43:31Z done
+2026-12-07T18:43:58Z cell index1m-linux: warm-up, 10 warm, 5 cold
+2026-12-07T18:43:58Z build linux (for index1m-linux)
+2026-12-07T18:45:04Z run index1m-linux warmup seq=0 attempt=1 status=loaded rc=0
+2026-12-07T18:45:35Z run index1m-linux warm seq=1 attempt=1 status=loaded rc=0
+2026-12-07T18:46:12Z run index1m-linux warm seq=2 attempt=1 status=loaded rc=0
+2026-12-07T18:46:46Z run index1m-linux warm seq=3 attempt=1 status=loaded rc=0
+2026-12-07T18:47:16Z run index1m-linux warm seq=4 attempt=1 status=loaded rc=0
+2026-12-07T18:47:58Z run index1m-linux warm seq=5 attempt=1 status=loaded rc=0
+2026-12-07T18:48:29Z run index1m-linux warm seq=6 attempt=1 status=loaded rc=0
+2026-12-07T18:48:56Z run index1m-linux warm seq=7 attempt=1 status=loaded rc=0
+2026-12-07T18:49:50Z run index1m-linux warm seq=8 attempt=1 status=loaded rc=0
+2026-12-07T18:50:22Z run index1m-linux warm seq=9 attempt=1 status=loaded rc=0
+2026-12-07T18:50:48Z run index1m-linux warm seq=10 attempt=1 status=loaded rc=0
+2026-12-07T18:51:29Z run index1m-linux cold seq=1 attempt=1 status=loaded rc=0
+2026-12-07T18:52:28Z run index1m-linux cold seq=2 attempt=1 status=loaded rc=0
+2026-12-07T18:53:22Z run index1m-linux cold seq=3 attempt=1 status=loaded rc=0
+2026-12-07T18:53:50Z run index1m-linux cold seq=4 attempt=1 status=loaded rc=0
+2026-12-07T18:54:33Z run index1m-linux cold seq=5 attempt=1 status=loaded rc=0
+2026-12-07T18:54:34Z done
+2026-12-07T18:54:34Z cell chunk-linux: warm-up, 10 warm, 5 cold
+2026-12-07T18:54:35Z build linux (for chunk-linux)
+2026-12-07T18:55:18Z run chunk-linux warmup seq=0 attempt=1 status=loaded rc=0
+2026-12-07T18:56:12Z run chunk-linux warm seq=1 attempt=1 status=loaded rc=0
+2026-12-07T18:56:37Z run chunk-linux warm seq=2 attempt=1 status=loaded rc=0
+2026-12-07T18:56:56Z run chunk-linux warm seq=3 attempt=1 status=loaded rc=0
+2026-12-07T18:57:03Z run chunk-linux warm seq=4 attempt=1 status=loaded rc=0
+2026-12-07T18:57:28Z run chunk-linux warm seq=5 attempt=1 status=loaded rc=0
+2026-12-07T18:58:03Z run chunk-linux warm seq=6 attempt=1 status=loaded rc=0
+2026-12-07T18:58:16Z run chunk-linux warm seq=7 attempt=1 status=loaded rc=0
+2026-12-07T18:58:36Z run chunk-linux warm seq=8 attempt=1 status=loaded rc=0
+2026-12-07T18:58:42Z run chunk-linux warm seq=9 attempt=1 status=loaded rc=0
+2026-12-07T18:59:13Z run chunk-linux warm seq=10 attempt=1 status=loaded rc=0
+2026-12-07T18:59:49Z run chunk-linux cold seq=1 attempt=1 status=loaded rc=0
+2026-12-07T19:00:12Z run chunk-linux cold seq=2 attempt=1 status=loaded rc=0
+2026-12-07T19:00:34Z run chunk-linux cold seq=3 attempt=1 status=loaded rc=0
+2026-12-07T19:00:59Z run chunk-linux cold seq=4 attempt=1 status=loaded rc=0
+2026-12-07T19:01:09Z run chunk-linux cold seq=5 attempt=1 status=loaded rc=0
+2026-12-07T19:01:09Z done
+2026-12-07T19:01:09Z cell chunk-macos: warm-up, 10 warm, 5 cold
+2026-12-07T19:01:10Z build macos (for chunk-macos)
+2026-12-07T19:02:15Z run chunk-macos warmup seq=0 attempt=1 status=loaded rc=0
+2026-12-07T19:02:23Z run chunk-macos warm seq=1 attempt=1 status=loaded rc=0
+2026-12-07T19:02:33Z run chunk-macos warm seq=2 attempt=1 status=loaded rc=0
+2026-12-07T19:02:42Z run chunk-macos warm seq=3 attempt=1 status=loaded rc=0
+2026-12-07T19:02:50Z run chunk-macos warm seq=4 attempt=1 status=loaded rc=0
+2026-12-07T19:03:00Z run chunk-macos warm seq=5 attempt=1 status=loaded rc=0
+2026-12-07T19:03:09Z run chunk-macos warm seq=6 attempt=1 status=loaded rc=0
+2026-12-07T19:03:19Z run chunk-macos warm seq=7 attempt=1 status=loaded rc=0
+2026-12-07T19:03:27Z run chunk-macos warm seq=8 attempt=1 status=loaded rc=0
+2026-12-07T19:03:36Z run chunk-macos warm seq=9 attempt=1 status=loaded rc=0
+2026-12-07T19:03:47Z run chunk-macos warm seq=10 attempt=1 status=loaded rc=0
+2026-12-07T19:04:55Z run chunk-macos cold seq=1 attempt=1 status=loaded rc=0
+2026-12-07T19:05:50Z run chunk-macos cold seq=2 attempt=1 status=loaded rc=0
+2026-12-07T19:06:45Z run chunk-macos cold seq=3 attempt=1 status=loaded rc=0
+2026-12-07T19:07:39Z run chunk-macos cold seq=4 attempt=1 status=loaded rc=0
+2026-12-07T19:08:40Z run chunk-macos cold seq=5 attempt=1 status=loaded rc=0
+2026-12-07T19:08:40Z done
+2026-12-07T19:08:41Z cell index1m-macos: warm-up, 10 warm, 5 cold
+2026-12-07T19:08:41Z build macos (for index1m-macos)
+2026-12-07T19:09:10Z run index1m-macos warmup seq=0 attempt=1 status=loaded rc=0
+2026-12-07T19:09:28Z run index1m-macos warm seq=1 attempt=1 status=loaded rc=0
+2026-12-07T19:09:46Z run index1m-macos warm seq=2 attempt=1 status=loaded rc=0
+2026-12-07T19:10:05Z run index1m-macos warm seq=3 attempt=1 status=loaded rc=0
+2026-12-07T19:10:25Z run index1m-macos warm seq=4 attempt=1 status=loaded rc=0
+2026-12-07T19:10:42Z run index1m-macos warm seq=5 attempt=1 status=loaded rc=0
+2026-12-07T19:10:59Z run index1m-macos warm seq=6 attempt=1 status=loaded rc=0
+2026-12-07T19:11:17Z run index1m-macos warm seq=7 attempt=1 status=loaded rc=0
+2026-12-07T19:11:34Z run index1m-macos warm seq=8 attempt=1 status=loaded rc=0
+2026-12-07T19:11:55Z run index1m-macos warm seq=9 attempt=1 status=loaded rc=0
+2026-12-07T19:12:15Z run index1m-macos warm seq=10 attempt=1 status=loaded rc=0
+2026-12-07T19:12:43Z run index1m-macos cold seq=1 attempt=1 status=loaded rc=0
+2026-12-07T19:13:15Z run index1m-macos cold seq=2 attempt=1 status=loaded rc=0
+2026-12-07T19:13:42Z run index1m-macos cold seq=3 attempt=1 status=loaded rc=0
+2026-12-07T19:14:23Z run index1m-macos cold seq=4 attempt=1 status=loaded rc=0
+2026-12-07T19:14:54Z run index1m-macos cold seq=5 attempt=1 status=loaded rc=0
+2026-12-07T19:14:54Z done
+2026-12-07T19:14:54Z cell index10m-macos: warm-up, 10 warm, 5 cold
+2026-12-07T19:14:54Z build macos (for index10m-macos)
+2026-12-07T19:16:50Z run index10m-macos warmup seq=0 attempt=1 status=loaded rc=0
+2026-12-07T19:17:03Z run index10m-macos warm seq=1 attempt=1 status=loaded rc=0
+2026-12-07T19:17:15Z run index10m-macos warm seq=2 attempt=1 status=loaded rc=0
+2026-12-07T19:17:30Z run index10m-macos warm seq=3 attempt=1 status=loaded rc=0
+2026-12-07T19:17:43Z run index10m-macos warm seq=4 attempt=1 status=loaded rc=0
+2026-12-07T19:18:00Z run index10m-macos warm seq=5 attempt=1 status=loaded rc=0
+2026-12-07T19:18:15Z run index10m-macos warm seq=6 attempt=1 status=loaded rc=0
+2026-12-07T19:18:33Z run index10m-macos warm seq=7 attempt=1 status=loaded rc=0
+2026-12-07T19:18:49Z run index10m-macos warm seq=8 attempt=1 status=loaded rc=0
+2026-12-07T19:19:07Z run index10m-macos warm seq=9 attempt=1 status=loaded rc=0
+2026-12-07T19:19:55Z run index10m-macos warm seq=10 attempt=1 status=loaded rc=0
+2026-12-07T19:24:53Z run index10m-macos cold seq=1 attempt=1 status=loaded rc=0
+2026-12-07T19:30:51Z run index10m-macos cold seq=2 attempt=1 status=loaded rc=0
+2026-12-07T19:39:02Z run index10m-macos cold seq=3 attempt=1 status=loaded rc=0
+2026-12-07T19:40:53Z run index10m-macos cold seq=4 attempt=1 status=loaded rc=0
+2026-12-07T19:42:26Z run index10m-macos cold seq=5 attempt=1 status=loaded rc=0
+2026-12-07T19:42:26Z done
+2026-12-07T19:42:27Z cell boost-linux: warm-up, 10 warm, 5 cold
+2026-12-07T19:42:27Z build linux (for boost-linux)
+2026-12-07T19:45:56Z run boost-linux warmup seq=0 attempt=1 status=loaded rc=0
+2026-12-07T19:50:12Z run boost-linux warm seq=1 attempt=1 status=loaded rc=0
+2026-12-07T19:54:57Z run boost-linux warm seq=2 attempt=1 status=loaded rc=0
+2026-12-07T19:58:53Z run boost-linux warm seq=3 attempt=1 status=loaded rc=0
+2026-12-07T20:02:36Z run boost-linux warm seq=4 attempt=1 status=loaded rc=0
+2026-12-07T20:06:22Z run boost-linux warm seq=5 attempt=1 status=loaded rc=0
+2026-12-07T20:10:14Z run boost-linux warm seq=6 attempt=1 status=loaded rc=0
+2026-12-07T20:14:00Z run boost-linux warm seq=7 attempt=1 status=loaded rc=0
+2026-12-07T20:17:51Z run boost-linux warm seq=8 attempt=1 status=loaded rc=0
+2026-12-07T20:21:18Z run boost-linux warm seq=9 attempt=1 status=loaded rc=0
+2026-12-07T20:24:43Z run boost-linux warm seq=10 attempt=1 status=loaded rc=0
+2026-12-07T20:27:39Z run boost-linux cold seq=1 attempt=1 status=loaded rc=0
+2026-12-07T20:30:28Z run boost-linux cold seq=2 attempt=1 status=loaded rc=0
+2026-12-07T20:33:16Z run boost-linux cold seq=3 attempt=1 status=loaded rc=0
+2026-12-07T20:36:03Z run boost-linux cold seq=4 attempt=1 status=loaded rc=0
+2026-12-07T20:38:48Z run boost-linux cold seq=5 attempt=1 status=loaded rc=0
+2026-12-07T20:38:48Z done
