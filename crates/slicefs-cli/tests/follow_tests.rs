@@ -717,3 +717,45 @@ fn a_follower_runs_beside_a_writer_and_another_follower() {
     f2.stop();
     w.stop();
 }
+
+/// WR-06 of the Phase 41 review: each open handle keeps the view of the commit
+/// that it was opened on, but at most `MAX_VIEWS` views live. Then a poll keeps
+/// the current commit and says so once (no reader is opened), and the mount
+/// moves on when a handle of an older commit closes.
+#[test]
+fn the_live_views_stay_at_most_max_views() {
+    use slicefs_cli::follow::MAX_VIEWS;
+    let (dir, store) = seeded();
+    let w = writer(&store, &dir.path().join("local-w"));
+    first_commit(&w);
+    let (lines, lease) = sink_of();
+    let f = follower_with(&store, 60, lease);
+    let first = open_read(&f.fs, "a");
+    let mut handles = Vec::new();
+    for i in 0..MAX_VIEWS + 2 {
+        write_file(&w.fs, &format!("n{i}"), b"new");
+        commit(&w);
+        let moved = poll(&f);
+        assert_eq!(moved, i + 1 < MAX_VIEWS, "poll {i}: {:?}", lines.lock().unwrap());
+        assert!(live_views(&f) <= MAX_VIEWS, "poll {i}: {} views", live_views(&f));
+        // A handle on the commit that is shown now keeps it.
+        handles.push(open_read(&f.fs, "a"));
+    }
+    assert_eq!(live_views(&f), MAX_VIEWS);
+    let told = |lines: &std::sync::Mutex<Vec<String>>| lines.lock().unwrap().iter().filter(|l| l.contains("keeps the last commit that it has until")).count();
+    assert_eq!(told(&lines), 1, "one note for the polls at the limit: {:?}", lines.lock().unwrap());
+    assert!(!sees(&f.fs, &format!("n{}", MAX_VIEWS + 1)), "the mount keeps the commit that it shows");
+
+    // The handle of the first commit closes: its view ends, and the next poll
+    // moves on to the last commit.
+    close(&f.fs, first.0, first.1);
+    assert!(wait_for(Duration::from_secs(5), || live_views(&f) < MAX_VIEWS), "the view of the first commit ended with its handle");
+    assert!(poll(&f));
+    assert!(sees(&f.fs, &format!("n{}", MAX_VIEWS + 1)));
+    assert!(live_views(&f) <= MAX_VIEWS);
+    for (ino, fh) in handles {
+        close(&f.fs, ino, fh);
+    }
+    f.stop();
+    w.stop();
+}

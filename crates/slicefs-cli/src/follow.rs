@@ -23,7 +23,12 @@
 //! collector freed fail with an I/O error (`LeaseLost`, never `Corrupt`).
 //!
 //! The number of live views is the number of commits that open handles use,
-//! plus one. No file is read into RAM here.
+//! plus one, and at most [`MAX_VIEWS`]: each view has a reader index, a node
+//! cache of up to `--meta-cache-size` and a hold, so the memory of the mount
+//! must not grow with the commits that long-lived handles keep. When the limit
+//! is reached and the current view is in use, the mount keeps the current
+//! view, says so once, and moves on when handles of older commits close. No
+//! file is read into RAM here.
 
 use std::error::Error;
 use std::io;
@@ -42,6 +47,10 @@ use crate::content::Content;
 use crate::filesystem::SliceFsFilesystem;
 use crate::lease::{LeaseSetup, Sink};
 use crate::stop::StopSignal;
+
+/// The most live views of a following mount (WR-06 of the Phase 41 review):
+/// the current one and three older ones that open handles use.
+pub const MAX_VIEWS: usize = 4;
 
 /// The default of `--follow-interval`, in seconds. One poll is one read of
 /// the branch record, so a short interval is cheap, and a person who waits for
@@ -138,6 +147,34 @@ impl Following {
         std::mem::replace(&mut *self.current.lock(), next)
     }
 
+    /// Makes `next` the current view as [`Following::swap_in`] does, only when
+    /// the live views stay at most `max`: when `max` views are alive and the
+    /// current one is in use (a handle or a request has it), `next` is given
+    /// back and nothing changes. The look at the current view and the swap are
+    /// one step under its lock, so no handle takes the current view between
+    /// them; the count can only get smaller meanwhile (only the follower adds a
+    /// view). The two locks are never held together. The caller drops the view
+    /// that it gets back with no lock held.
+    pub fn swap_in_at_most(&self, next: Arc<View>, max: usize) -> Result<Arc<View>, Arc<View>> {
+        let alive = self.live_count();
+        let old = {
+            let mut current = self.current.lock();
+            // The count has the current view too.
+            if alive >= max && Arc::strong_count(&current) > 1 {
+                return Err(next);
+            }
+            std::mem::replace(&mut *current, Arc::clone(&next))
+        };
+        self.live.lock().push(Arc::downgrade(&next));
+        Ok(old)
+    }
+
+    /// True when the live views are `max` or more and the current view is in
+    /// use, so a new view would make one more ([`Following::swap_in_at_most`]).
+    pub fn full(&self, max: usize) -> bool {
+        self.live_count() >= max && Arc::strong_count(&self.current.lock()) > 1
+    }
+
     /// Every view that is alive now (the current one and the older ones that
     /// a handle or a request uses). A view that ended leaves the list.
     pub fn views(&self) -> Vec<Arc<View>> {
@@ -210,6 +247,12 @@ pub fn branch_gone_text(branch: &str) -> String {
     format!("branch {branch} has no commit now; the mount keeps the last commit that it has")
 }
 
+/// The note when the live views are at [`MAX_VIEWS`]: open handles keep
+/// older commits, so the mount keeps the commit that it shows.
+pub fn views_full_text(branch: &str) -> String {
+    format!("open files and directories keep {MAX_VIEWS} commits of branch {branch}; the mount keeps the last commit that it has until some of them are closed")
+}
+
 /// The note when a new commit cannot be opened.
 pub fn open_failed_text(branch: &str, why: &str) -> String {
     format!("cannot open the new commit of branch {branch}: {why}; the mount keeps the last commit that it has")
@@ -257,15 +300,26 @@ impl Shared {
         if head.mark == self.following.current_mark() {
             return Ok(false);
         }
+        // No reader is opened for a view that could not be swapped in.
+        if self.following.full(MAX_VIEWS) {
+            return Err(views_full_text(name));
+        }
         let view = self.src.open_view().map_err(|e| open_failed_text(name, &e.to_string()))?;
         // The branch moved between the poll and the open, and the open found
         // the commit that is shown already: the new view is not needed.
         if view.mark() == self.following.current_mark() {
             return Ok(false);
         }
-        let old = self.following.swap_in(view);
-        drop(old);
-        Ok(true)
+        match self.following.swap_in_at_most(view, MAX_VIEWS) {
+            Ok(old) => {
+                drop(old);
+                Ok(true)
+            }
+            Err(view) => {
+                drop(view);
+                Err(views_full_text(name))
+            }
+        }
     }
 }
 
@@ -336,7 +390,7 @@ mod tests {
     #[test]
     fn the_texts_name_the_branch() {
         let store = Path::new("/s");
-        for text in [no_commit_text(store, "b1"), poll_failed_text("b1", "why"), branch_gone_text("b1"), open_failed_text("b1", "why")] {
+        for text in [no_commit_text(store, "b1"), poll_failed_text("b1", "why"), branch_gone_text("b1"), open_failed_text("b1", "why"), views_full_text("b1")] {
             assert!(text.contains("b1"), "{text}");
         }
         assert!(poll_failed_text("b1", "disk").contains("disk"));
