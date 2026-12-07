@@ -343,8 +343,7 @@ fn a_temp_mount_that_stopped_with_no_shutdown_is_removed_by_the_sweep() {
 }
 
 /// `root keep` makes a branch at the head of the temp branch, with no end
-/// time, and deletes the temp branch. What the temp branch committed stays;
-/// a write that only reached the write log does not.
+/// time, and deletes the temp branch. What the temp branch committed stays.
 #[test]
 fn root_keep_turns_a_temp_branch_into_a_branch() {
     let (_dir, store) = seeded();
@@ -369,6 +368,30 @@ fn root_keep_turns_a_temp_branch_into_a_branch() {
     let started = start(&store, &StartArgs { root: Some("saved".into()), ..StartArgs::default() }, None).unwrap();
     assert!(sees(&started.fs, "kept.txt"));
     unmount(started);
+}
+
+/// WR-07 of the Phase 41 review: a crash of a temp mount leaves acknowledged
+/// (synced) writes in the write log of the temp branch on this machine. `root
+/// keep` replays that log onto the head of the temp branch and commits it before
+/// it keeps the branch, so the kept branch has the writes.
+#[test]
+fn root_keep_keeps_the_write_log_of_a_crashed_temp_mount() {
+    let (_dir, store) = seeded();
+    let h = host_commit(&store);
+    let started = start(&store, &temp_args(&h.to_hex()), None).unwrap();
+    let t = temps_of(&store)[0].clone();
+    write_file(&started.fs, "logged.txt", b"only in the write log");
+    let report = crash(started);
+    assert_eq!(report.temp, Some(TempEnd::Kept { id: t.id }), "the crash keeps the temp branch");
+    assert_eq!(info_of(&store, &t.id.to_string()).commit_key(), h, "the write is in no commit");
+
+    let out = root("keep", &store, &[&t.id.to_string(), "--name", "saved"]);
+    stdout_of(&out);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Replayed "), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(temps_of(&store).is_empty(), "the temp branch is deleted");
+    let saved = info_of(&store, "saved");
+    assert_eq!(file_in(&store, &saved.commit_key(), "logged.txt").as_deref(), Some(&b"only in the write log"[..]), "the acknowledged write is kept");
+    assert_eq!(host_commit(&store), h, "the host branch did not change");
 }
 
 /// `root keep` is refused, with nothing made, for a temp branch that a mount
