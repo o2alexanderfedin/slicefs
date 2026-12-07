@@ -28,13 +28,13 @@ use crate::shared::{check_key, check_pack, check_value, decode};
 use crate::{
     ErrorKind, Listed, PackName, Result, SharedPacks, Space, StoreError, Values, Version, WriterId,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 /// The bytes of a version, before its value.
 const VERSION: usize = 24;
@@ -42,8 +42,14 @@ const MAX_PACK: u64 = 64 << 20;
 const NEW: &str = ".new";
 const PART: &str = ".part";
 /// The pack files that one handle keeps open, so random reads do not open and
-/// close a file for each object.
+/// close a file for each object. A process has one handle for each store
+/// directory ([`SharedDir::shared`]), so this bounds the open pack files of a
+/// process for each store.
 const OPEN_PACKS: usize = 64;
+
+/// The handles of this process, one for each store directory (its canonical
+/// path). A handle that nobody uses any more leaves the map at the next call.
+static HANDLES: Mutex<Option<HashMap<PathBuf, Weak<SharedDir>>>> = Mutex::new(None);
 
 /// The store of a directory.
 pub struct SharedDir {
@@ -55,6 +61,9 @@ pub struct SharedDir {
     /// The open pack files, the last used one at the end. A pack never changes,
     /// so an open file stays right until the pack is removed.
     open: Mutex<Vec<(PackName, Arc<File>)>>,
+    /// The calls of [`SharedDir::pack_file`]: each [`OPEN_PACKS`]th one looks
+    /// for open files of removed packs.
+    uses: AtomicUsize,
     sync: fn(&File) -> io::Result<()>,
 }
 
@@ -68,6 +77,25 @@ impl SharedDir {
         Self::with_sync(dir, File::sync_all)
     }
 
+    /// The handle of the store `dir` for this process: the one that is open
+    /// already, or a new one. Every user of one store in a process (a mount,
+    /// its collector thread, each view of a following mount) shares one cache of
+    /// open pack files, so the open files of the process stay bounded, and a
+    /// pack that one of them removes is closed for all. A broken handle (a sync
+    /// failed) is not given out again: the caller gets a new one.
+    pub fn shared(dir: &Path) -> Result<Arc<Self>> {
+        let made = Arc::new(Self::open(dir)?);
+        let key = fs::canonicalize(dir).map_err(io_err("open"))?;
+        let mut handles = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+        let handles = handles.get_or_insert_with(HashMap::new);
+        handles.retain(|_, h| h.strong_count() > 0);
+        if let Some(h) = handles.get(&key).and_then(Weak::upgrade).filter(|h| !h.broken.load(Ordering::SeqCst)) {
+            return Ok(h);
+        }
+        handles.insert(key, Arc::downgrade(&made));
+        Ok(made)
+    }
+
     fn with_sync(dir: &Path, sync: fn(&File) -> io::Result<()>) -> Result<Self> {
         for d in ["pack", "name", "lease", "gc", "branch", "moved", "temp"] {
             make_dir(&dir.join(d)).map_err(io_err("open"))?;
@@ -77,6 +105,7 @@ impl SharedDir {
             broken: AtomicBool::new(false),
             packs: Mutex::new(()),
             open: Mutex::new(Vec::new()),
+            uses: AtomicUsize::new(0),
             sync,
         })
     }
@@ -125,7 +154,15 @@ impl SharedDir {
     }
 
     /// The open file of a pack. It can have its final name between two looks.
+    ///
+    /// A pack that another handle removed (another process: `slicefs gc`) stays
+    /// on the disk while a file of it is open here. So each [`OPEN_PACKS`]th
+    /// call, and each open of a new file, closes the cached files of packs
+    /// that have no name any more ([`SharedDir::close_removed`]).
     fn pack_file(&self, name: PackName) -> io::Result<Arc<File>> {
+        if self.uses.fetch_add(1, Ordering::Relaxed) % OPEN_PACKS == OPEN_PACKS - 1 {
+            self.close_removed();
+        }
         {
             let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(at) = open.iter().position(|(n, _)| *n == name) {
@@ -143,6 +180,7 @@ impl SharedDir {
             }
         }
         let file = Arc::new(file?);
+        self.close_removed();
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         // Another thread can have opened it meanwhile.
         if let Some((_, other)) = open.iter().find(|(n, _)| *n == name) {
@@ -153,6 +191,14 @@ impl SharedDir {
         }
         open.push((name, file.clone()));
         Ok(file)
+    }
+
+    /// Closes the cached files of packs that have no name in the directory any
+    /// more (a link count of 0): their disk space is free when the last file is
+    /// closed. A file that cannot be looked at is closed too.
+    fn close_removed(&self) {
+        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.retain(|(_, f)| f.metadata().is_ok_and(|m| m.nlink() > 0));
     }
 
     /// Closes the files of packs, for a pack that is removed or written again.
@@ -484,6 +530,54 @@ mod tests {
         let last = *names.last().unwrap();
         SharedPacks::remove(&d, &[last]).unwrap();
         assert!(d.open.lock().unwrap().iter().all(|(n, _)| *n != last));
+    }
+
+    /// WR-05 of the Phase 41 review: a pack that another handle (another
+    /// process) removed is closed here too, so its disk space is free. The
+    /// next open of a new pack file looks, and so does each `OPEN_PACKS`th read.
+    #[test]
+    fn a_pack_that_another_handle_removed_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (here, there) = (SharedDir::open(dir.path()).unwrap(), SharedDir::open(dir.path()).unwrap());
+        let (gone, other, third) = (name(1, 64), name(2, 64), name(3, 64));
+        for n in [gone, other, third] {
+            here.write(n, &[9; 64]).unwrap();
+        }
+        assert_eq!(here.read(gone, 0, &mut [0; 8]).unwrap(), 8);
+        assert_eq!(here.read(other, 0, &mut [0; 8]).unwrap(), 8);
+        let cached = |d: &SharedDir, n: PackName| d.open.lock().unwrap().iter().any(|(m, _)| *m == n);
+        assert!(cached(&here, gone));
+        SharedPacks::remove(&there, &[gone]).unwrap();
+        // The open of a new file closes it.
+        assert_eq!(here.read(third, 0, &mut [0; 8]).unwrap(), 8);
+        assert!(!cached(&here, gone), "the removed pack stays open");
+        // Reads of cached files only: the OPEN_PACKS-th read closes it.
+        assert_eq!(here.read(gone, 0, &mut [0; 8]).map_err(|e| e.kind), Err(ErrorKind::NotFound));
+        here.write(name(4, 64), &[9; 64]).unwrap();
+        assert_eq!(here.read(name(4, 64), 0, &mut [0; 8]).unwrap(), 8);
+        SharedPacks::remove(&there, &[name(4, 64)]).unwrap();
+        for _ in 0..OPEN_PACKS {
+            assert_eq!(here.read(other, 0, &mut [0; 8]).unwrap(), 8);
+        }
+        assert!(!cached(&here, name(4, 64)), "a removed pack stays open while only cached files are read");
+    }
+
+    /// WR-05: one handle for each store directory in a process, so the open
+    /// files of all users of the store are one bounded set, and a remove
+    /// through one user closes the file for every user.
+    #[test]
+    fn a_process_has_one_handle_for_each_store_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = SharedDir::shared(dir.path()).unwrap();
+        let b = SharedDir::shared(&dir.path().join(".")).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+        let other = tempfile::tempdir().unwrap();
+        assert!(!Arc::ptr_eq(&a, &SharedDir::shared(other.path()).unwrap()));
+        // A broken handle is not given out again.
+        a.broken.store(true, Ordering::SeqCst);
+        let c = SharedDir::shared(dir.path()).unwrap();
+        assert!(!Arc::ptr_eq(&a, &c));
+        assert!(Arc::ptr_eq(&c, &SharedDir::shared(dir.path()).unwrap()));
     }
 
     #[test]

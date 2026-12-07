@@ -531,9 +531,14 @@ fn a_lost_hold_reads_as_io_not_corrupt() {
     }
     // A reader that opens the file again on the old view meets the same rule.
     let old_view = f.fs.following().unwrap().views().into_iter().find(|v| v.mark() != f.fs.following().unwrap().current_mark()).expect("the first view is alive");
-    let mut r = slicefs_cli::content::Reader::open(old_view.front(), &key).expect("the manifest of the file is in a pack that is alive");
-    match r.read(old_view.front(), 250_000, 4096) {
-        Ok(bytes) => assert_eq!(bytes, big_v1()[250_000..254_096]),
+    // All users of the store in this process share one cache of open pack
+    // files, and the collector of this test removed the packs through it, so
+    // the open of the manifest can meet the freed pack too.
+    match slicefs_cli::content::Reader::open(old_view.front(), &key) {
+        Ok(mut r) => match r.read(old_view.front(), 250_000, 4096) {
+            Ok(bytes) => assert_eq!(bytes, big_v1()[250_000..254_096]),
+            Err(e) => assert!(!e.to_string().contains("damaged"), "a lost hold must be an I/O error, got: {e}"),
+        },
         Err(e) => assert!(!e.to_string().contains("damaged"), "a lost hold must be an I/O error, got: {e}"),
     }
     drop(old_view);
