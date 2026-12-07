@@ -2,18 +2,30 @@
 
 ## Status
 
-DRAFT. Not frozen. The owner reads this draft before the freeze (plan 37-09). After the freeze, PREREG.freeze names the commit.
+FROZEN on 2026-12-07. PREREG.freeze names the commit of this text.
 
-Open items for the freeze review. Plan 37-09 removes this list when it freezes the text. Each item needs an answer from the owner.
+### Use after ADR 0001
 
-1. Host window. The baseline needs a quiet host or the owner accepts a loaded host. There is no answer yet, and the file runs/window.txt does not exist. The pilot shows the problem: 32 of 36 pilot rows were loaded. The median host load1 was 36.56 (limit HOST_LOAD1_MAX = 8.0). The median VM load1 was 48.65 (limit VM_LOAD1_MAX = 2.0). The section "Host state and void runs" has the rule for both cases.
-2. Limit formula. The text of D11 says: if the A/A noise floor is larger, the limit is 2 x the A/A spread. tolerance.py does this word for word: the limit is the base tolerance when N is at most the base tolerance, and NOISE_FACTOR x N when N is larger. The variant max(base, 2 x N) is different for a spread N between 1% and 2% (median) and between 2.5% and 5% (tail): the variant gives a wider limit there. The draft keeps the wording of D11. The owner chooses.
-3. Tail limit and median limit. Both limits use the same spread N. For N above 2.5% and up to 5%, the median limit (2 x N, that is 5% to 10%) is larger than the tail limit (5%). The tail then is the stricter check, which is the reverse of the usual order. For N from 2% to 2.5%, the median limit (4% to 5%) is still below the tail limit. The owner confirms or changes this.
-4. Census start time. The census (tolerance.py census) takes first_start from all rows of the cell CSV files, with warm-ups and failed attempts. A run of any kind before the commit of the rule is therefore seen. The check "order" uses this value. The owner confirms that the strict form is wanted.
-5. Score formulas. The formulas of the section "Score formulas" are drafts that this plan wrote from the research and from CONTEXT. CONTEXT gives the weights but no formula. The owner reads each formula, with the sub-scores N1 to N5, the D8 split share and the code impact counter.
-6. Failed runs. The pilot shows that a product test can fail on a loaded host: lock_tail_tests::put_and_read_pass_a_held_keep_cap_wait (in crates/chunk-store/src/lock_tail_tests.rs) failed in 4 of 6 coverage-linux pilot runs. All 3 attempts of one warm run failed. A run with an rc other than 0 is not a final run, so the cell has 9 warm runs and the census is incomplete. The draft does not say how the baseline treats such a run (repeat later, mark the cell, ask for a quiet host, or fix the test in a separate product change). This phase makes no product code change. The owner decides.
-7. Cold class of lab rows. tolerance.py compare needs WARM_RUNS warm and COLD_RUNS cold runs in every row. The draft therefore gives W1, W3 and W4 a cold class too (a run after a cache drop), although only W2 has a cold meaning in the research. The owner confirms.
-8. Item count of N1. The draft takes the object count of the W1 store as the item count of the operation "verify a store". The research does not name this number.
+On 2026-12-03 the owner picked design C without a scored comparison (docs/design/adr/0001-storage-design-c.md). The three prototypes of Phase 39 were built, but no speed or count of a prototype was measured, and the scored comparison of Phase 40 was dropped. This text was not frozen at that time.
+
+This text is frozen on 2026-12-07 for one use: QUAL-02. Phase 43 runs the product cells again on the storage engine and compares each cell with BASELINE.md by this rule. No engine measurement with this method exists before the freeze.
+
+These sections stay in force for QUAL-02: "Workloads" (the product benches only), "Run counts" (the product benches only), "Host state and void runs", "Noise rule", "Tolerance rule" and "Which baseline each gate uses". The hard gate G7 (coverage) stays in force through QUAL-03.
+
+These sections are kept as a record of the plan, but are not used, because no prototype is scored: "Criteria and weights", "Score formulas", the gates G1 to G6, the lab workloads W1 to W5, the D3 measurement, "Tie-break" and "Decision inputs". A later use of them needs an amendment.
+
+### Answers at the freeze
+
+The draft had eight open items. The answers at the freeze:
+
+1. Host window: loaded. The owner accepted a loaded host on 2026-12-02 ("Accept loaded host"). runs/window.txt records it, and the driver runs with --accept-loaded.
+2. Limit formula: the wording of D11, as tolerance.py has it. The limit is the base tolerance when N is at most the base tolerance, and NOISE_FACTOR x N when N is larger.
+3. Tail limit and median limit: both use the same spread N, as in tolerance.py. No change.
+4. Census start time: the strict form. first_start comes from all rows, with warm-ups and failed attempts.
+5. Score formulas: not used (see "Use after ADR 0001").
+6. Failed runs: the driver repeats a failed run up to MAX_RERUNS times. A run with an rc other than 0 is not a final run. A cell that has fewer final runs than WARM_RUNS warm and COLD_RUNS cold is incomplete, and BASELINE.md names it. A product failure in a run is a finding of BASELINE.md. This phase makes no product change.
+7. Cold class of lab rows: not used.
+8. Item count of N1: not used.
 
 ## Scope and order
 
@@ -118,7 +130,7 @@ C is the share of the W5 rounds in which every check holds, over local, the S3 e
 
 100 x (N1 + N2 + N3 + N4 + N5) / 25
 
-- N1 is the count of the five operations (put 1,000 chunks, read 1,000 chunks, sweep 1,000,000 objects, compact 100 packs, verify a store) whose call count is at most ceil(items / (0.9 x max_batch_items)) + 2. The item count of "verify a store" is the object count of the W1 store (open item 8).
+- N1 is the count of the five operations (put 1,000 chunks, read 1,000 chunks, sweep 1,000,000 objects, compact 100 packs, verify a store) whose call count is at most ceil(items / (0.9 x max_batch_items)) + 2. The item count of "verify a store" is the object count of the W1 store (item 8 of "Answers at the freeze").
 - N2 is 5 minus the number of distinct host-only kinds that the contract lint finds. The kinds are: Path, mmap, flock, a &mut file handle, and a per-object callback. N2 is at least 0. N2 is 0 when the device mock cannot implement the whole contract.
 - N3 is 5 minus the number of host-policy items that the contract makes the device side implement or call back. The items are: FUSE and overlay, dirty budget, commit and head publication, write log, ref registry and roots, locks, GC pacing, and hash and chunk profile. N3 is at least 0.
 - N4 is 5 x (the cases that end correct, or that catch a wrong result before any delete) / (all cases). A case is one operation of `info().ops` with one fault: refuse, fail or wrong result. When the design has no offload operation, N4 is 5 only when every offloadable operation (verify, sweep, compact, mark, ingest) has a host path, and N4 is 0 in the other case.
@@ -193,7 +205,7 @@ What one run is:
 - coverage: one coverage.sh run. Cold means after a cache drop.
 - crash_load: one `run.sh crash kill` of 10 rounds. Cold means after a cache drop.
 - Boost: one launcher run. Cold means after a cache drop.
-- lab rows W1 to W4: one driver run for each (design, backend, workload). W2 cold is after a cache drop. The other rows get a cold class the same way (open item 7).
+- lab rows W1 to W4: one driver run for each (design, backend, workload). W2 cold is after a cache drop. The other rows get a cold class the same way (item 7 of "Answers at the freeze").
 - W5: one run of 50 rounds for each (design, backend).
 
 A Linux cache drop is VM-wide: a privileged container writes 3 to /proc/sys/vm/drop_caches. A run is therefore cold in the VM only. The VM disk is a file on the macOS host.
@@ -213,7 +225,7 @@ Idle means: host load1 is at most HOST_LOAD1_MAX, VM load1 is at most VM_LOAD1_M
 
 A run outside these limits is repeated up to MAX_RERUNS times. After that the run is kept and marked loaded.
 
-The owner can accept a loaded host for a window. In that case the answer is recorded in runs/window.txt. In that window, runs are kept at once and marked loaded. This draft has no such answer (open item 1).
+The owner can accept a loaded host for a window. In that case the answer is recorded in runs/window.txt. In that window, runs are kept at once and marked loaded. The owner accepted a loaded host for the baseline (item 1 of "Answers at the freeze").
 
 Loaded rows are used. Every table gives the loaded count. The raw load values are in every row, so a later change of a limit classifies the rows again without a new run.
 
@@ -239,7 +251,7 @@ COLD_RUNS = 5
 
 The rule in code is scripts/baseline/tolerance.py at the blob that PREREG.freeze names.
 
-The limit of the median is MEDIAN_TOL, or NOISE_FACTOR x N when N is larger than MEDIAN_TOL. The limit of the tail is TAIL_TOL, or NOISE_FACTOR x N when N is larger than TAIL_TOL. N is the spread of the baseline rows (see open items 2 and 3).
+The limit of the median is MEDIAN_TOL, or NOISE_FACTOR x N when N is larger than MEDIAN_TOL. The limit of the tail is TAIL_TOL, or NOISE_FACTOR x N when N is larger than TAIL_TOL. N is the spread of the baseline rows (items 2 and 3 of "Answers at the freeze").
 
 A change is its difference to the baseline median, divided by the divisor of the noise rule.
 
@@ -253,7 +265,7 @@ The names and the directions of the metrics follow the suffix grammar of toleran
 
 Phase 40 (DEC-01, gate G6) compares each prototype with Candidate 0. Candidate 0 is today's product code (the chunk store and the metadata through the facade), run through the Phase 38 bench driver with the procedure of this document.
 
-Phase 44 (QUAL-02) runs the 11 product cells again with `scripts/baseline/run-all.sh` at the final commit. It compares each cell with BASELINE.md by `tolerance.py compare`.
+Phase 43 (QUAL-02) runs the 11 product cells again with `scripts/baseline/run-all.sh` at the final commit. It compares each cell with BASELINE.md by `tolerance.py compare`. The baseline is of C0, the last commit before PR #334 (`3eaa06212a3fc25ce1e029dd13a0a78951ef2cbb`, runs/c0.txt). A cell whose command must change to drive the engine store (for example index-bench, which opens the old store) keeps its workload and its metric names; the change of the command is an amendment that names it. The tests and coverage cells run a different test set after C0, so their wall times compare two test sets, not one.
 
 The coverage floor is `scripts/safety/coverage-floor.txt`.
 
