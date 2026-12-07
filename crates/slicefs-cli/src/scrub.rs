@@ -659,7 +659,7 @@ struct CommitWalk {
 /// The name that a reader of a commit opens: a branch has a head that moves, a
 /// tag or a pin has one commit.
 #[derive(Clone)]
-enum Open {
+pub(crate) enum Open {
     Branch(String),
     Tag(String),
 }
@@ -669,7 +669,7 @@ enum Open {
 /// and on every other machine, and a thread renews the hold. Steps 1, 3 and 4
 /// read through such fronts, so a commit of a mount and a collector round
 /// during the scrub do not free what they read (WR-02 of the Phase 41 review).
-struct Front {
+pub(crate) struct Front {
     /// Ends first: the thread has a clone of the front.
     _renew: Option<crate::lease::RenewThread>,
     io: StoreIo,
@@ -677,6 +677,11 @@ struct Front {
 }
 
 impl Front {
+    /// The key of the commit that the front holds.
+    pub(crate) fn commit_key(&self) -> ObjectKey {
+        ObjectKey(self.commit.root.0)
+    }
+
     fn cs(&self) -> Arc<ChunkStore> {
         Arc::clone(self.io.store())
     }
@@ -689,7 +694,7 @@ impl Front {
 }
 
 /// [`Front`] of `open`. A ref that is not there is `NotFound`.
-fn open_front(store: &Path, open: &Open, hold: bool) -> std::io::Result<Front> {
+pub(crate) fn open_front(store: &Path, open: &Open, hold: bool) -> std::io::Result<Front> {
     let (name, branch) = match open {
         Open::Branch(n) => (n.as_str(), true),
         Open::Tag(n) => (n.as_str(), false),
