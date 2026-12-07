@@ -671,8 +671,12 @@ All samples of command output in the pages come from the binary that I built at 
 | docs/user/roots.md | rewritten | yes | ok |
 | README.md | paragraph | yes | ok |
 | docs/user/limits.md | paragraph | yes | ok |
+| docs/user/scrub.md | reworded (41-21, 41-23 text; one hold sentence) | yes | ok |
+| docs/design/storage-many-writers.md | reworded (41-21 bullet, #355, #358 parts) | yes | ok |
 
 `yes` means: the skill was called and its rules were applied by hand (see "The af:plain pass"). `ok` means `scripts/docs-check.py same-facts DRAFT FINAL` exited 0. The `limits.md` row is a deletion of the words `How long a request waits` from one sentence (the link stays); `same-facts` is the diff (no word is added). The README row was checked with `same-facts` on its three texts (draft against the lines of the README).
+
+Later pass (branch `docs/41-plain`): `limits.md`, `scrub.md`, `roots.md`, `refs-overview.md` and the 41-21, #355 and #358 parts of `storage-many-writers.md` went through `af:plain` again, wording only. Each page passed `same-facts` against its draft. `scrub.md` got one new fact: a hold has a lease record and a lock file `lease+<id>.lock`, and scrub removes both at the end.
 
 ## Self-Check
 

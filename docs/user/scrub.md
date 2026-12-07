@@ -31,8 +31,10 @@ Before the two passes, scrub reads the root node of each distinct tree: the
 tree of the live root and the tree of each ref. The line `Roots verified`
 gives the count.
 
-Scrub opens the store only to read it. It does not change the store. It
-does not repair damage. Its sorter can write temp files below
+Scrub opens the store only to read it. It does not change the data of the
+store. It does not repair damage. A hold is a lease record in the store,
+with a lock file `lease+<id>.lock` in the journal folder of this machine.
+Scrub removes both at the end. Its sorter can write temp files below
 `<store>/local/scratch/scrub`. Scrub removes these files at the end.
 
 ## When to run it
