@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use chunk_store::sync::raw::RwLock;
 use chunk_store::sync::MutexGuard;
 
-use crate::filesystem::SliceFsFilesystem;
+use crate::filesystem::{Pause, SliceFsFilesystem};
 use crate::stop::StopSignal;
 use metadata::store::CommitOutcome;
 use slicefs_traits::metadata::MetaError;
@@ -49,27 +49,25 @@ pub struct CommitTimes {
     pub total: Duration,
 }
 
-/// One timed commit: a clean cut of the open files (#20) under the exclusive
-/// gate, then the rest of the commit, with the head lock held.
-pub fn timed_commit(fs: &SliceFsFilesystem, gate: &RwLock<()>) -> Result<CommitTimes, MetaError> {
-    let head = fs.hold_head();
-    Ok(commit(fs, gate, false, None, &head)?.expect("a commit that does not check the shutdown always runs").0)
-}
-
-/// The commit of the timer: `timed_commit` that does no commit and returns
-/// `Ok(None)` when the file system is shut down
-/// (`SliceFsFilesystem::shutdown`). The check runs again with the
-/// exclusive gate held: a timer that waited for the gate while the destroy
+/// One timed commit (the commit of the timer): a clean cut of the open
+/// files (#20) under the exclusive gate, then the rest of the commit, with
+/// the head lock held. It does no commit and returns `Ok(None)` when the
+/// file system is shut down (`SliceFsFilesystem::shutdown`): the final
+/// commit of the shutdown holds the writes. The check runs again with the
+/// exclusive gate held: a commit that waited for the gate while the destroy
 /// work held it shared gets the gate only after that work, when the write
-/// log is shut down and the active pack is sealed.
-pub fn commit_unless_shut_down(fs: &SliceFsFilesystem, gate: &RwLock<()>) -> Result<Option<CommitTimes>, MetaError> {
+/// log is shut down and the chunk store is closed. A commit that is queued
+/// for the gate first does not always get it first: when the last shared
+/// hold ends, the std `RwLock` wakes the writer, and a new shared request
+/// can take the gate before the woken writer runs (issue #332).
+pub fn timed_commit(fs: &SliceFsFilesystem, gate: &RwLock<()>) -> Result<Option<CommitTimes>, MetaError> {
     let head = fs.hold_head();
-    Ok(commit(fs, gate, true, None, &head)?.map(|(t, _)| t))
+    Ok(commit(fs, gate, None, &head)?.map(|(t, _)| t))
 }
 
 /// The commit of `root commit` on a mounted store (ROOT-06): the commit of
 /// the timer and the unmount, with `message` in the commit object, and the
-/// outcome of the commit. As [`commit_unless_shut_down`], `Ok(None)` and no
+/// outcome of the commit. As [`timed_commit`], `Ok(None)` and no
 /// commit when the file system is shut down (checked before and after the
 /// gate), so no commit comes after the final commit of the unmount. It
 /// returns after the objects, the root record and the registry are synced.
@@ -81,20 +79,21 @@ pub fn commit_now(
     message: Option<String>,
     head: &MutexGuard<'_, ()>,
 ) -> Result<Option<CommitOutcome>, MetaError> {
-    Ok(commit(fs, gate, true, message, head)?.map(|(_, o)| o))
+    Ok(commit(fs, gate, message, head)?.map(|(_, o)| o))
 }
 
-/// `timed_commit` with `message`; with `check_shutdown`, `Ok(None)` and no
-/// commit when the file system is shut down (see `commit_unless_shut_down`).
-/// `_head` is the head lock, which the caller holds.
+/// `timed_commit` with `message`: `Ok(None)` and no commit when the file
+/// system is shut down, checked before the sync and with the exclusive gate
+/// held (see `timed_commit`). Every commit of this module comes here, so no
+/// commit runs after the final commit. `_head` is the head lock, which the
+/// caller holds.
 fn commit(
     fs: &SliceFsFilesystem,
     gate: &RwLock<()>,
-    check_shutdown: bool,
     message: Option<String>,
     _head: &MutexGuard<'_, ()>,
 ) -> Result<Option<(CommitTimes, CommitOutcome)>, MetaError> {
-    if check_shutdown && fs.is_shut_down() {
+    if fs.is_shut_down() {
         return Ok(None);
     }
     // Sync the objects so far before the gate: writes go on while
@@ -102,6 +101,7 @@ fn commit(
     // has only the bytes written since (#108). An error here is
     // seen again by that sync, which fails the commit.
     let _ = fs.content().sync();
+    fs.pause(Pause::CommitGateWait);
     let w = Instant::now();
     // The gate's rank entry, for the span of the hold (D-16).
     let rank = chunk_store::sync::rank::enter(chunk_store::sync::Rank::Gate);
@@ -109,7 +109,7 @@ fn commit(
     let waiting = fs.exclusive_wait();
     let all = gate.write().unwrap_or_else(|e| e.into_inner());
     drop(waiting);
-    if check_shutdown && fs.is_shut_down() {
+    if fs.is_shut_down() {
         return Ok(None);
     }
     let gate_wait = w.elapsed();
@@ -119,7 +119,9 @@ fn commit(
     drop(all);
     drop(rank);
     let hold = t.elapsed();
-    let outcome = fs.commit_cut_finish_outcome(cut?)?;
+    let cut = cut?;
+    fs.pause(Pause::CommitGateReleased);
+    let outcome = fs.commit_cut_finish_outcome(cut)?;
     Ok(Some((CommitTimes { gate_wait, hold, total: w.elapsed() }, outcome)))
 }
 
@@ -145,7 +147,7 @@ pub fn spawn_commit_timer(
             if !fs.meta().has_uncommitted_changes() {
                 continue;
             }
-            match commit_unless_shut_down(&fs, &gate) {
+            match timed_commit(&fs, &gate) {
                 // The file system is shut down: no commit is left to do.
                 Ok(None) => return,
                 Ok(Some(t)) => eprintln!("[{}][t={}][commit-timer] committed: gate_wait_ms={} hold_ms={} total_ms={} relog_bytes={}",
@@ -160,7 +162,6 @@ pub fn spawn_commit_timer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use crate::filesystem::SliceFsFilesystem;
     use metadata::store::DictMetadataStore;
     use slicefs_traits::metadata::MetadataStore;
@@ -178,24 +179,32 @@ mod tests {
         f()
     }
 
+    // The timer commits a change, and it waits for an operation in progress.
+    // The gate is held before the timer starts, so the timer cannot commit
+    // before the operation, and the test sees the timer queued for the
+    // exclusive gate (no fixed sleep). Issue #332: the timer started first,
+    // and a test thread that did not run for one interval (200 ms) before
+    // its gate hold let the timer commit the create first.
     #[test]
     fn timer_commits_changes_and_waits_for_the_gate() {
         let dir = tempfile::tempdir().unwrap();
         let io = Arc::new(Mutex::new(StoreIo::open(dir.path()).unwrap()));
         let fs = Arc::new(SliceFsFilesystem::new(DictMetadataStore::new(io.clone()), io.clone(), None));
         let stop = crate::stop::StopSignal::new();
-        let h = spawn_commit_timer(Arc::downgrade(&fs), fs.commit_gate(), Duration::from_millis(200), stop.clone());
 
         let (ino, fh) = fs.test_create(1, "f", 0o100_644, 0o022, 0, 0).unwrap();
         // An operation in progress holds the gate: no commit may happen meanwhile.
-        {
+        let h = {
             let gate = fs.commit_gate();
             let _op = gate.read().unwrap();
+            let h = spawn_commit_timer(Arc::downgrade(&fs), fs.commit_gate(), Duration::from_millis(200), stop.clone());
             fs.test_write(fh, 0, b"timer").unwrap();
             fs.test_release(ino, fh).unwrap();
-            std::thread::sleep(Duration::from_millis(600));
+            assert!(wait_until(Duration::from_secs(10), || fs.test_gate_exclusive_waiters() == 1),
+                "the timer tries a commit and waits for the gate");
             assert!(fs.meta().current_root().is_none(), "commit must wait for the operation");
-        }
+            h
+        };
         assert!(wait_until(Duration::from_secs(5), || !fs.meta().has_uncommitted_changes()), "no timed commit");
         let root = fs.meta().current_root().unwrap();
 
@@ -227,8 +236,9 @@ mod tests {
     // IN-01 of the Phase 20 review: a commit of the timer that gets the gate
     // after `shutdown()` (it waited for the gate while the destroy work ran)
     // does no commit. The destroy work committed, then shut down the write
-    // log and sealed the active pack. Before the fix the timer called
-    // `timed_commit`, which made a full commit here.
+    // log and sealed the active pack. Before the fix the timer called a
+    // commit with no shutdown check, which made a full commit here. Since
+    // #332 every commit has the check (`timed_commit`).
     #[test]
     fn no_timed_commit_after_shutdown() {
         let dir = tempfile::tempdir().unwrap();
@@ -238,7 +248,7 @@ mod tests {
         fs.test_release(ino, fh).unwrap();
         assert!(fs.shutdown(), "the destroy commit succeeded");
         let root = fs.meta().current_root();
-        let r = commit_unless_shut_down(&fs, &fs.commit_gate());
+        let r = timed_commit(&fs, &fs.commit_gate());
         assert!(matches!(r, Ok(None)), "no timed commit after shutdown: {:?}", r.map(|t| t.map(|t| t.total)));
         assert_eq!(fs.meta().current_root(), root, "the root of the destroy work stays");
     }
@@ -277,12 +287,20 @@ mod tests {
         assert_eq!(fs.meta().current_root(), root, "the root of the destroy work stays");
     }
 
-    // #108 / S5: a timed commit holds the gate exclusively only to switch the
-    // generation. Writing the metadata nodes and the syncs run with the gate
-    // released, so a write that comes during the commit does not wait for it.
+    // #108 / S5: a timed commit holds the gate exclusively only for its cut
+    // (the generation switch). It writes the metadata nodes and syncs with
+    // the gate released, so a write that comes then does not wait for the
+    // commit. The pause hook stops the commit where it released the gate;
+    // the test checks the state there and counts the puts, with no clock.
+    // The cut takes the dirty entries of the maps (the hot path flushes a
+    // map at `TREE_FLUSH` dirty entries, but not while a commit is prepared
+    // or another flush runs), and the node writes are of the same entries,
+    // so the ratio of the two times is the CPU speed over the sync speed of
+    // the host. A test of that ratio failed on busy runners
+    // (issue #332).
     #[test]
-    fn a_timed_commit_holds_the_gate_for_a_small_part_of_the_commit() {
-        const FILES: usize = 20_000;
+    fn a_timed_commit_writes_its_nodes_with_the_gate_released() {
+        const FILES: usize = 2_000;
         let dir = tempfile::tempdir().unwrap();
         let fs = fs_on_disk(dir.path());
         let gate = fs.commit_gate();
@@ -292,37 +310,60 @@ mod tests {
             fs.test_release(ino, fh).unwrap();
         }
         let (ino, fh) = fs.test_create(1, "busy", 0o100_644, 0o022, 0, 0).unwrap();
+        let before = fs.meta().current_root();
 
-        // A writer that takes the gate shared for each write, as a FUSE
-        // callback does, and records its slowest write.
-        let stop = Arc::new(AtomicBool::new(false));
-        let writer = {
-            let (fs, gate, stop) = (Arc::clone(&fs), Arc::clone(&gate), Arc::clone(&stop));
-            std::thread::spawn(move || {
-                let (mut off, mut slowest) = (0u64, Duration::ZERO);
-                let block = vec![7u8; 4096];
-                while !stop.load(Ordering::SeqCst) {
-                    let t = Instant::now();
-                    {
-                        let _op = gate.read().unwrap();
-                        fs.test_write(fh, off, &block).unwrap();
+        /// What the hook sees where the commit released the gate.
+        struct Released {
+            puts: u64,
+            gate_free: bool,
+            root_moved: bool,
+            wrote: bool,
+        }
+        let at_wait = Arc::new(Mutex::new(None::<u64>));
+        let at_release = Arc::new(Mutex::new(None::<Released>));
+        {
+            let (weak, gate) = (Arc::downgrade(&fs), Arc::clone(&gate));
+            let (at_wait, at_release) = (Arc::clone(&at_wait), Arc::clone(&at_release));
+            fs.test_set_pause_hook(Some(Arc::new(move |at| {
+                let Some(fs) = weak.upgrade() else { return };
+                match at {
+                    Pause::CommitGateWait => *at_wait.lock().unwrap() = Some(fs.content().put_counts().puts),
+                    Pause::CommitGateReleased => {
+                        let puts = fs.content().put_counts().puts;
+                        let gate_free = gate.try_write().is_ok();
+                        let root_moved = fs.meta().current_root() != before;
+                        // A write as a FUSE callback makes it: on another
+                        // thread, with the gate shared. It ends at once when
+                        // the gate is free.
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let w = Arc::clone(&fs);
+                        std::thread::spawn(move || {
+                            let _op = w.gate_shared();
+                            let _ = tx.send(w.test_write(fh, 0, b"during").is_ok());
+                        });
+                        let wrote = rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false);
+                        *at_release.lock().unwrap() = Some(Released { puts, gate_free, root_moved, wrote });
                     }
-                    slowest = slowest.max(t.elapsed());
-                    off += block.len() as u64;
-                    std::thread::sleep(Duration::from_millis(1));
+                    _ => {}
                 }
-                slowest
-            })
-        };
-        std::thread::sleep(Duration::from_millis(50));
-        let t = timed_commit(&fs, &gate).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-        stop.store(true, Ordering::SeqCst);
-        let slowest = writer.join().unwrap();
+            })));
+        }
+        let t = timed_commit(&fs, &gate).unwrap().expect("the file system is not shut down");
+        let end_puts = fs.content().put_counts().puts;
+        fs.test_set_pause_hook(None);
+        let wait_puts = at_wait.lock().unwrap().take().expect("the hook ran before the gate wait");
+        let r = at_release.lock().unwrap().take().expect("the hook ran where the gate was released");
+        let nodes = fs.meta().last_commit_stats().nodes_written;
+        eprintln!("commit of {FILES} files: puts in the cut {}, after the cut {}, nodes {nodes}, hold {:?}, total {:?}",
+            r.puts - wait_puts, end_puts - r.puts, t.hold, t.total);
+        assert!(r.gate_free, "the gate is free when the commit writes its nodes");
+        assert!(!r.root_moved, "the root moves only after the gate is released");
+        assert!(r.wrote, "a write ended while the commit was stopped after its cut");
+        assert_eq!(r.puts, wait_puts, "the cut put no object with the gate held");
+        assert!(nodes > 1 && end_puts - r.puts >= nodes,
+            "the {nodes} nodes of the commit were put after the gate was released ({} puts)", end_puts - r.puts);
+        assert_ne!(fs.meta().current_root(), before, "the commit moved the root");
         fs.test_release(ino, fh).unwrap();
-        eprintln!("commit of {FILES} files: hold {:?}, total {:?}, gate wait {:?}, slowest write {:?}",
-            t.hold, t.total, t.gate_wait, slowest);
-        assert!(t.hold * 4 < t.total, "the gate was held {:?} of a {:?} commit", t.hold, t.total);
-        assert!(slowest * 3 < t.total, "a write waited {:?} during a {:?} commit", slowest, t.total);
+        assert_eq!(fs.test_read(ino, 0, 16).unwrap(), b"during", "the write during the commit is kept");
     }
 }

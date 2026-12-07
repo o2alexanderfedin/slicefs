@@ -27,7 +27,7 @@ use metadata::store::DictMetadataStore;
 use metadata::wal::WalConfig;
 use metadata::store_io::StoreIo;
 use slicefs_cli::commit_timer::timed_commit;
-use slicefs_cli::filesystem::{DirtyConfig, SliceFsFilesystem, REBASE_STEP};
+use slicefs_cli::filesystem::{DirtyConfig, Pause, SliceFsFilesystem, REBASE_STEP};
 use slicefs_cli::flusher;
 use slicefs_cli::handlers::{self as h, WriteResult};
 use slicefs_cli::overlay::EXTENT_OVERHEAD;
@@ -785,6 +785,130 @@ fn shutdown_with_a_parked_flusher_step_and_a_queued_commit_ends() {
 
     fs.test_set_rebase_hook(None);
     drop(end);
+    drop(fs);
+    let fs = common::reload_and_replay(&store);
+    a.check(&fs, "after reload and replay");
+    b.check(&fs, "after reload and replay");
+}
+
+/// Issue #332: a commit that found the file system not shut down, and gets
+/// the exclusive gate only after `shutdown()` ended (its final commit is
+/// made and the chunk store is closed), does no commit. The final commit
+/// holds the writes. The pause hook parks the commit before its gate wait,
+/// so this is the order of the CI failure, with no timing: there the
+/// destroy work got the gate shared before the woken commit got it.
+#[test]
+fn a_commit_that_gets_the_gate_after_shutdown_does_no_commit() {
+    let _dog = watchdog(Duration::from_secs(60));
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let fs = Arc::new(common::new_fs_with(&store, WalConfig::PerOp));
+    fs.test_set_dirty_limit(2 * MIB);
+    let a = dirty_file(&fs, 1, 4 * MIB, 48);
+    let b = dirty_file(&fs, 2, 4 * MIB, 32);
+    let (at_tx, at_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let park = Mutex::new(Some((at_tx, go_rx)));
+    fs.test_set_pause_hook(Some(Arc::new(move |at| {
+        if at != Pause::CommitGateWait {
+            return;
+        }
+        let Some((at, go)) = park.lock().unwrap().take() else { return };
+        let _ = at.send(());
+        let _ = go.recv_timeout(Duration::from_secs(30));
+    })));
+    let (commit_tx, commit_rx) = mpsc::channel();
+    let commit = {
+        let fs = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            let r = timed_commit(&fs, &fs.commit_gate()).map(|t| t.is_some()).map_err(|e| e.to_string());
+            drop(fs);
+            let _ = commit_tx.send(r);
+        })
+    };
+    at_rx.recv_timeout(Duration::from_secs(10)).expect("the commit is parked before its gate wait");
+    assert!(fs.shutdown(), "the final commit of the shutdown succeeded");
+    drop(go_tx);
+    let c = commit_rx.recv_timeout(Duration::from_secs(10)).expect("the commit ends");
+    commit.join().unwrap();
+    assert_eq!(c, Ok(false), "no commit after the final commit");
+
+    fs.test_set_pause_hook(None);
+    drop(fs);
+    let fs = common::reload_and_replay(&store);
+    a.check(&fs, "after reload and replay");
+    b.check(&fs, "after reload and replay");
+}
+
+/// Issue #332, the other order: a commit that made its cut before
+/// `shutdown()` writes its nodes while the destroy work runs. The final
+/// commit waits for it (the commit lock of the metadata store), so the
+/// chunk store closes only after both. The pause hook parks the commit
+/// after its cut, with the gate released. The rebase hook tells the test
+/// when the destroy work writes the open files; only then does the commit
+/// go on. (Since #332 the parked-flusher test above always gets `Ok(None)`,
+/// so it no longer runs this order.)
+#[test]
+fn a_commit_that_finishes_during_the_destroy_work_ends_before_the_close() {
+    let _dog = watchdog(Duration::from_secs(60));
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let fs = Arc::new(common::new_fs_with(&store, WalConfig::PerOp));
+    fs.test_set_dirty_limit(2 * MIB);
+    let a = dirty_file(&fs, 1, 4 * MIB, 48);
+    let b = dirty_file(&fs, 2, 4 * MIB, 32);
+    let (cut_tx, cut_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let park = Mutex::new(Some((cut_tx, go_rx)));
+    fs.test_set_pause_hook(Some(Arc::new(move |at| {
+        if at != Pause::CommitGateReleased {
+            return;
+        }
+        let Some((cut, go)) = park.lock().unwrap().take() else { return };
+        let _ = cut.send(());
+        let _ = go.recv_timeout(Duration::from_secs(30));
+    })));
+    let (destroy_tx, destroy_rx) = mpsc::channel::<()>();
+    let destroy_tx = Mutex::new(Some(destroy_tx));
+    let weak = Arc::downgrade(&fs);
+    fs.test_set_rebase_hook(Some(Arc::new(move || {
+        if weak.upgrade().is_some_and(|f| f.is_shut_down())
+            && let Some(tx) = destroy_tx.lock().unwrap().take()
+        {
+            let _ = tx.send(());
+        }
+    })));
+    let (commit_tx, commit_rx) = mpsc::channel();
+    let commit = {
+        let fs = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            let r = timed_commit(&fs, &fs.commit_gate()).map(|t| t.is_some()).map_err(|e| e.to_string());
+            drop(fs);
+            let _ = commit_tx.send(r);
+        })
+    };
+    cut_rx.recv_timeout(Duration::from_secs(10)).expect("the commit made its cut and released the gate");
+    let (down_tx, down_rx) = mpsc::channel();
+    let down = {
+        let fs = Arc::clone(&fs);
+        std::thread::spawn(move || {
+            let r = fs.shutdown();
+            drop(fs);
+            let _ = down_tx.send(r);
+        })
+    };
+    destroy_rx.recv_timeout(Duration::from_secs(10)).expect("the destroy work writes the open files");
+    // Only now does the commit write its nodes.
+    drop(go_tx);
+    let c = commit_rx.recv_timeout(Duration::from_secs(10)).expect("the commit ends");
+    assert_eq!(c, Ok(true), "the commit that made its cut before the shutdown is done");
+    let ok = down_rx.recv_timeout(Duration::from_secs(10)).expect("the shutdown ends");
+    assert!(ok, "the final commit of the shutdown succeeded");
+    commit.join().unwrap();
+    down.join().unwrap();
+
+    fs.test_set_pause_hook(None);
+    fs.test_set_rebase_hook(None);
     drop(fs);
     let fs = common::reload_and_replay(&store);
     a.check(&fs, "after reload and replay");
