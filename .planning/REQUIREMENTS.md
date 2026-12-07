@@ -45,13 +45,13 @@
 
 ### Integration (INT)
 
-- [ ] **INT-01**: The chosen traits are in the product code: `storage` and `storage-engine` (design C), with `SharedDir` as the local backend and `ChunkStore` as a front over the engine. (Amended 2026-12-04, owner: the store format changes to FORMAT 10; punch is removed. Second amendment 2026-12-04, owner: SHA-256 and BLAKE3 stores, `slicefs rehash` and chunk profiles with chunks up to 16 MiB stay supported on the new engine; one hash per store, kept in the format record; peak RSS stays below 512 MiB with 16 MiB chunks.)
-- [ ] **INT-02**: Pack data moves to engine packs, and the Idx, Run, Manifest and Trust files leave the store, in a sequence of PRs with all tests green. (Amended 2026-12-04, owner.)
-- [ ] **INT-03**: The fault mock runs the new traits. Each `MemIo` fault switch of the BASE-02 inventory is kept or re-targeted to the engine fault backend, except the 2 punch switches, which are retired with punch; each kept or re-targeted switch has a test that fails when the fault is removed. (Amended 2026-12-04, owner.)
-- [ ] **INT-04**: A fault mock for the log side exists before the log moves.
-- [ ] **INT-05**: The write log, segments, head switch, FORMAT header and mount lock go behind the traits (the log as a local journal, FORMAT as the create-once tag `sys/format`), one component per PR; the mount lock becomes the branch writer lease with no exists-then-write race; the crash tests and the Docker kill tests pass. (Amended 2026-12-04, owner.)
-- [ ] **INT-06**: No backend call runs under `Rank::Store` or a higher lock rank.
-- [ ] **INT-07**: No trait method or default reads or writes a whole file in RAM; the bounded-memory test runs on every backend.
+- [x] **INT-01**: The chosen traits are in the product code: `storage` and `storage-engine` (design C), with `SharedDir` as the local backend and `ChunkStore` as a front over the engine. (Amended 2026-12-04, owner: the store format changes to FORMAT 10; punch is removed. Second amendment 2026-12-04, owner: SHA-256 and BLAKE3 stores, `slicefs rehash` and chunk profiles with chunks up to 16 MiB stay supported on the new engine; one hash per store, kept in the format record; peak RSS stays below 512 MiB with 16 MiB chunks.)
+- [x] **INT-02**: Pack data moves to engine packs, and the Idx, Run, Manifest and Trust files leave the store, in a sequence of PRs with all tests green. (Amended 2026-12-04, owner.)
+- [x] **INT-03**: The fault mock runs the new traits. Each `MemIo` fault switch of the BASE-02 inventory is kept or re-targeted to the engine fault backend, except the 2 punch switches, which are retired with punch; each kept or re-targeted switch has a test that fails when the fault is removed. (Amended 2026-12-04, owner.)
+- [x] **INT-04**: A fault mock for the log side exists before the log moves.
+- [x] **INT-05**: The write log, segments, head switch, FORMAT header and mount lock go behind the traits (the log as a local journal, FORMAT as the create-once tag `sys/format`), one component per PR; the mount lock becomes the branch writer lease with no exists-then-write race; the crash tests and the Docker kill tests pass. (Amended 2026-12-04, owner.)
+- [x] **INT-06**: No backend call runs under `Rank::Store` or a higher lock rank.
+- [x] **INT-07**: No trait method or default reads or writes a whole file in RAM; the bounded-memory test runs on every backend.
 
 ### Reference S3 backend (S3)
 
@@ -108,13 +108,13 @@
 | DEC-01 | Phase 40 | Pending |
 | DEC-02 | Phase 40 | Pending |
 | DEC-03 | Phase 40 | Pending |
-| INT-01 | Phase 41 | Pending |
-| INT-02 | Phase 41 | Pending |
-| INT-03 | Phase 41 | Pending |
-| INT-04 | Phase 41 | Pending |
-| INT-05 | Phase 41 | Pending |
-| INT-06 | Phase 41 | Pending |
-| INT-07 | Phase 41 | Pending |
+| INT-01 | Phase 41 | Complete |
+| INT-02 | Phase 41 | Complete |
+| INT-03 | Phase 41 | Complete |
+| INT-04 | Phase 41 | Complete |
+| INT-05 | Phase 41 | Complete |
+| INT-06 | Phase 41 | Complete |
+| INT-07 | Phase 41 | Complete |
 | S3-01 | Phase 42 | Pending |
 | S3-02 | Phase 42 | Pending |
 | S3-03 | Phase 42 | Pending |

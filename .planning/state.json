@@ -25,13 +25,8 @@
     },
     {
       "number": "41",
-      "name": "Chunk store onto the traits",
-      "status": "pending"
-    },
-    {
-      "number": "42",
-      "name": "Log, head, FORMAT and mount lock onto the traits",
-      "status": "pending"
+      "name": "Mount SliceFS on the new store",
+      "status": "complete"
     },
     {
       "number": "42",
@@ -47,7 +42,7 @@
   "next": {
     "command": "/gsd-progress --next",
     "label": "Advance to the next step",
-    "reason": "Phase 1 of 7 · 0% · executing"
+    "reason": "Phase 41 complete · next Phase 42 (Reference S3 backend) · 14%"
   },
-  "updated_at": "2026-12-04T10:00:47.565Z"
+  "updated_at": "2026-12-07T09:13:31.998Z"
 }

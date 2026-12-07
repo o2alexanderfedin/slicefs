@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v2.5
 milestone_name: Storage backends
-current_phase: 37
-current_phase_name: Baseline and pre-registration
+current_phase: 42
+current_phase_name: Reference S3 backend
 status: executing
-stopped_at: Completed 37-06-PLAN.md
-last_updated: "2026-12-04T10:00:47.526Z"
-last_activity: 2026-12-03
-last_activity_desc: Phase 37 execution started
-state_head: 4be4ed0059bb1d848b1b0a596ee7218fddff72af
+stopped_at: Phase 41 complete, next is Phase 42 (Reference S3 backend)
+last_updated: "2026-12-07T09:13:31.962Z"
+last_activity: 2026-12-07
+last_activity_desc: Phase 41 complete (verification passed, 20/20); next is Phase 42
+state_head: 904f6ab0953eae27358cb68d0d424fc563a90693
 progress:
   total_phases: 7
-  completed_phases: 0
-  total_plans: 15
-  completed_plans: 11
-  percent: 0
+  completed_phases: 1
+  total_plans: 50
+  completed_plans: 46
+  percent: 14
 ---
 
 # Project State
@@ -29,17 +29,17 @@ See: .planning/PROJECT.md (updated 2026-12-02)
 
 ## Current Position
 
-Phase: 37 (Baseline and pre-registration) — EXECUTING
-Plan: 7 of 10 complete (37-06 and 37-07 done; next is 37-08)
-Status: Ready to execute
-Last activity: 2026-12-04 — Phase 41 planned: 29 plans in 23 waves, plan check passed (2 rounds)
+Phase: 42 — Reference S3 backend
+Plan: not planned yet
+Status: Ready to plan
+Last activity: 2026-12-07 — Phase 41 complete (41-VERIFICATION.md passed, 20/20); next is Phase 42 (Reference S3 backend)
 
 Open before Phase 38 can close: the create race (LAB-06), 1 GiB tests and full-size runs. NOT RUN, long tests are postponed by the owner.
 Open before Phase 39 can close: full S3 suite, 1 GiB and full-size runs. The last fix round is done; quick results are in 39-FIX2-RESULTS.md. The owner asked for a quick speed run before the freeze: 39-QUICK-SPEED.md, not used in the score.
 Owner decision 2026-12-03: design C now (docs/design/adr/0001-storage-design-c.md). This replaces the scored comparison (DEC-01) and the freeze (37-09). The baseline is still needed for QUAL-02.
 Open before Phase 37 can close: the rest of the baseline queue, 37-08, the freeze by the owner (37-09), 37-10.
 
-Progress: [░░░░░░░░░░] 0% (0 of 7 phases)
+Progress: [█░░░░░░░░░] 14% (1 of 7 phases)
 
 
 ## Performance Metrics
@@ -239,7 +239,7 @@ Items acknowledged and deferred at milestone close, most recent first:
 ## Session Continuity
 
 Last session: 2026-12-03T07:09:09.961Z
-Stopped at: Phase 41 planned; next execute-phase 41
+Stopped at: Phase 41 complete; next is Phase 42 (Reference S3 backend)
 Resume file: None
 
 ## Operator Next Steps
