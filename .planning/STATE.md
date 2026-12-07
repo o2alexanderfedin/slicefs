@@ -6,16 +6,16 @@ current_phase: 42
 current_phase_name: Reference S3 backend
 status: executing
 stopped_at: Phase 41 complete, next is Phase 42 (Reference S3 backend)
-last_updated: "2026-12-07T09:13:31.962Z"
+last_updated: "2026-12-07T22:25:56.841Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 41 complete (verification passed, 20/20); next is Phase 42
-state_head: 904f6ab0953eae27358cb68d0d424fc563a90693
+state_head: e3aa874accc1927d3a85f2f75f5c43bfae411dde
 progress:
-  total_phases: 7
+  total_phases: 8
   completed_phases: 1
-  total_plans: 50
-  completed_plans: 46
-  percent: 14
+  total_plans: 52
+  completed_plans: 47
+  percent: 13
 ---
 
 # Project State
@@ -39,7 +39,7 @@ Open before Phase 39 can close: full S3 suite, 1 GiB and full-size runs. The las
 Owner decision 2026-12-03: design C now (docs/design/adr/0001-storage-design-c.md). This replaces the scored comparison (DEC-01) and the freeze (37-09). The baseline is still needed for QUAL-02.
 Open before Phase 37 can close: the rest of the baseline queue, 37-08, the freeze by the owner (37-09), 37-10.
 
-Progress: [█░░░░░░░░░] 14% (1 of 7 phases)
+Progress: [█░░░░░░░░░] 13% (1 of 7 phases)
 
 
 ## Performance Metrics
@@ -200,6 +200,7 @@ None.
 - v2.4 roadmap: the research build order had seven steps; `root commit` (ROOT-06 only) is folded into the `ctl/` spool phase, so the milestone has six phases (31-36). MNT-02 (per-root flock) and PIN-02 (expiry) sit in Phase 33, where `root list`, `root delete` and `pin add --ttl` need them; REG-04 (selectors) sits there too; REG-06 (10,000-ref registry measurement) sits in Phase 32 with GC-03
 - v2.5 roadmap: the research suggested 7 phases; the owner added a reference S3 backend, which is its own phase (43) after the traits exist in the product. 8 phases (37-44) is above the standard band of 4-6: the milestone has three decision gates (37 freeze, 39 equal-effort prototypes, 40 ADR) and two high-risk integration steps (41, 42) that fold badly into neighbors. If fewer phases are wanted, the folds are 37+38 and 41+42. INT-04 (log-side fault mock) is mapped to Phase 42, where the log moves. QUAL-01 and QUAL-03 hold at each merge and are mapped to Phase 44.
 - Phase 41 edited: edited fields: title, goal, requirements, success_criteria (mount SliceFS on storage-engine, local and S3 emulators; takes in Phase 42)
+- Phase 42.1 inserted after Phase 42: Owner request 2026-12-07: DI/IoC composition root in main (Config from clap+env+TOML --config, App owns shared services, one store-open factory, commands take &App, delete global select state); ADR 0002 first, sliced PRs with CI and crash gate
 
 ## Deferred Items
 
