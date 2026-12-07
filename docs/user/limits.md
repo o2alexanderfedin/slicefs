@@ -230,30 +230,21 @@ object damages. See [Check a store with scrub](scrub.md).
 ## Known issues
 
 - [#170](https://github.com/o2alexanderfedin/slicefs/issues/170) and
-  [#174](https://github.com/o2alexanderfedin/slicefs/issues/174): on a busy
-  store (a pack sync or seal that does not end in 10 s, for example on a
-  disk that stops), a write, a
+  [#174](https://github.com/o2alexanderfedin/slicefs/issues/174): a store
+  is busy when all its upload slots stay busy for 10 s. For example, a pack
+  upload does not end on a disk that stops. On a busy store, a write, a
   `flush` (`close`) and an `fsync` wait and try again for up to 60 s. Then
-  they fail with `EIO`. On Linux the write log syncs in the background
-  every 8 MiB. It keeps at most about 24 MiB unsynced (plus, after each
-  commit, the bytes that the commit logs again: at most the dirty budget).
-  Thus a sync waits for at most that much of it, and writers wait at the
-  speed of the disk. With
-  a disk limited to 40 MB/s and 4 writers, no store wait ended in a busy
-  error. A slower disk can still make the store busy (see "Write-behind" in
-  [docs/design/write-log.md](../design/write-log.md)). On macOS the write
-  log has no write-behind. A release or a commit that meets a busy store loses
-  no data. The file stays in memory and in the write log, and a later
-  commit stores it. The write
-  waits on its worker. Thus with 1 worker (the macOS default) the mount can
-  give no answer for about 70 s. On a disk that stops, the daemon can stop.
-  The mount then gives `ENOTCONN`.
+  they fail with `EIO`. The journal of the write log has no write-behind. On
+  a slow disk, the kernel can keep many unsynced bytes of the journal. The
+  next sync then waits for all of them. A release or a
+  commit that meets a busy store loses no data. The file stays in memory and
+  in the write log, and a later commit stores it. The write waits on its
+  worker. With 1 worker (the macOS default), the mount can give no answer for
+  about 70 s. On a disk that stops, the daemon can stop. The mount then gives
+  `ENOTCONN`.
 - [#166](https://github.com/o2alexanderfedin/slicefs/issues/166): in a
   container or a systemd unit with a low memory limit, the daemon can be
   stopped by the OOM killer. The defaults do not read that limit.
-- [#141](https://github.com/o2alexanderfedin/slicefs/issues/141): an index
-  merge after a pause of 5 s can rewrite GBs of index data on a very large
-  store. New writes do not stop it.
 - [#92](https://github.com/o2alexanderfedin/slicefs/issues/92): one mount
   per store at a time.
 - GC keeps a bad object while a file or a ref uses it. Delete the files that
