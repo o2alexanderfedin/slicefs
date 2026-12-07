@@ -9,7 +9,7 @@ and the limits of a store. The design source of the limits is
 - SliceFS is a preview. The store format can change until the format
   freeze ([#156](https://github.com/o2alexanderfedin/slicefs/issues/156)).
 - There is no backward compatibility of stores. This release reads and
-  writes store format 9 only. It refuses a store of an older format and
+  writes store format 10 only. It refuses a store of an older format and
   changes nothing in it. See [Upgrade a store](upgrade.md).
 - There is no migration tool yet
   ([#155](https://github.com/o2alexanderfedin/slicefs/issues/155)). Keep a
@@ -45,17 +45,20 @@ The default log mode is `per-op` (`slicefs mount --wal-strategy`).
 
 ### What replay does at mount
 
-1. The mount loads the last committed root and the ref that owns the write log
-   after it (the owner of that root). This is the ref that the crashed mount
-   used, not the ref that the new mount was asked to open.
-2. It runs again, in order, each log record after that root.
+Each branch has its own write log (the journal of the branch) on this
+machine.
+
+1. The mount opens the branch and its write log. If another machine had the
+   branch after the last write to this log, the log is set aside and not
+   replayed. The mount prints where the log is.
+2. It runs again, in order, each log record that no commit covers.
 3. It stops at the first record with a bad CRC, a short read or a gap in
    the record numbers (a cut last record). The records before it are kept.
 4. If a record does not apply, the mount stops with an error that names
    the record. Nothing is lost with no message.
-5. It commits the replayed state to that ref. Then it opens the ref that was asked
-   for. The write log is then empty. It prints `Replayed <n> request(s) from the
-   write log of ref <id> (<m> skipped).`
+5. It commits the replayed state to the branch. The write log is then empty.
+   It prints `Replayed <n> request(s) from the write log of the branch <name>
+   (<m> skipped).`
 
 A mount can be killed with `kill -9`. The next mount of the same branch on the same machine then takes the branch at once. It does not wait. A machine can restart. If the machine has an id, the next mount takes the branch after one renew time (about 32 s). See [The machine id](machine-id.md).
 
@@ -166,53 +169,47 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
 - One mount per store at a time on one machine
   ([#92](https://github.com/o2alexanderfedin/slicefs/issues/92)). A second
   mount of the same store on the same machine is refused while a mount runs.
-  The lock is a `flock` on the file `ctl/mounted.lock`. On all machines, the
-  lease of the branch is the only fence of a writer. A second writer of the
-  same branch is refused with the busy text of the lease. There is one exception.
+  The lock is a `flock` on the file `ctl/mounted.lock`. A `--read-only` mount
+  does not take this lock. On all machines, the lease of the branch is the
+  only fence of a writer. A second writer of the same branch is refused with
+  the busy text of the lease. There is one exception.
   A store that this release can only read (it has a `ro_compat` flag that this
   release does not know) mounts read-only with a shared `flock` on the store
   folder. Thus two such mounts can run at the same time. A file system with no
   `flock` gives no lock.
   On such a file system, a mount takes no `mounted.lock` and no server lock
-  (`ctl/server.lock`). Thus a root or pin command does not see the mount.
-  The command runs on the store next to the mount. Do not run root or pin commands on
-  such a store while it is mounted.
-- The ref registry (branches, tags, pins) is held whole in RAM and written
-  whole in every commit. The soft limit is 10,000 refs. It was measured with
-  10,000 refs that have short names: the registry is about 769 KB (about
-  77 bytes for each ref), and a commit takes 95 to 104 ms (85 ms with 1
-  ref). The hard caps are 16,384 refs and a 32 MiB registry. On a mounted
-  store, `root list` and `pin list` get the refs from the mount as raw bytes
-  in a file (`ctl/<id>.res.bin`). For this, the mount holds at most about
-  two copies of the registry (64 MiB at the cap). The command holds the
-  bytes and the refs that it reads from them. A GC with 10,000 refs on
-  commits that share one 1,000,000-file state marks in 11.24 s (3.95 s with
-  1 ref). The files of that state share their content, so this is the time
-  of the tree walk. These numbers are from a Mac with an Intel CPU. The cost of fsync is different
-  on Linux. See [docs/research/ref-scale.md](../research/ref-scale.md). The
-  design of commits, refs and the registry is in
-  [docs/design/registry.md](../design/registry.md).
-- A writable mount holds the lock `roots/<id>.lock` of its ref. Thus `root
-  list` shows it as `mounted`. A read-only mount makes no lock file. It holds
-  that lock only when the file already exists. If not, `root list` shows it as
-  not mounted. See [docs/user/roots.md](roots.md).
-- Refs are made and removed with `slicefs root` and `slicefs pin`, also
-  while the store is mounted. The mount then runs the command (see
-  [docs/user/roots.md](roots.md)). A mount opens one ref: the one
-  that `--root <ref>` names, or the default branch, or a new temporary
-  branch at the commit of `--commit <hash> --temp`. A branch and a
-  temporary branch mount writable. A tag or a pin mounts read-only. A store has one mount at a time and
-  one writable root. More writable roots per mount are a
-  design only
-  ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
-- On a mounted store, one thread of the mount runs the root and pin
-  commands, one at a time. The longest one is `pin add` of a hash that no
-  ref names. It reads the whole state of that commit. See
+  (`ctl/server.lock`). Thus `root commit` does not see the mount. Do not run
+  `root commit` on such a store while it is mounted.
+- Each ref is one record in the store: a branch in the space `branch/`, a tag
+  or a pin in the space `name/`. A commit changes only the record of its
+  branch. The code has no limit on the number of refs. `root list` and
+  `pin list` read every ref and keep the list in memory. The design of refs is in
+  [docs/design/refs.md](../design/refs.md).
+- `root list` shows a branch as `mounted` while a writer has the lease of the
+  branch. A writable mount has the lease. A mount of a tag or a pin and a
+  `--read-only` mount take no lease. Thus `root list` does not show them as
+  `mounted`. A writer that died shows as `mounted` until an open of the
+  branch, a command or the collector ends its lease. See
   [docs/user/roots.md](roots.md).
-- A mount that does not end cleanly leaves a temporary branch. That branch
-  ends 24 h after the start of the next writable mount whose clock is not
-  behind the newest time in the store. No option
-  changes that time. See [docs/user/roots.md](roots.md).
+- Refs are made and removed with `slicefs root` and `slicefs pin`, also
+  while the store is mounted. Only `root commit` goes through the mount. The
+  other commands change the names in the store (see
+  [docs/user/roots.md](roots.md)). A mount opens one ref: the one
+  that `--root <ref>` names, or the branch of this host (`--branch NAME` names
+  another), or a new temporary branch at the commit of
+  `--commit <hash> --temp`. A branch and a temporary branch mount writable. A tag or a pin
+  mounts read-only. A mount has one writable root at most. More writable roots
+  per mount are a design only
+  ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
+- On a mounted store, one thread of the mount runs the `root commit`
+  requests, one at a time. A `pin add` or a `--commit <hash> --temp` mount of
+  a commit that is not the head of its ref reads the whole state of that
+  commit first. See [docs/user/roots.md](roots.md).
+- A `--commit <hash> --temp` mount makes a temporary branch. Its end time is
+  24 h after the start of that mount. A clean unmount deletes it. A mount that
+  does not end cleanly leaves it. The expiry pass then deletes it after its end
+  time. Two conditions apply: no live writer has it, and the clock is not
+  behind the newest ref of the store. No option changes that time. See [docs/user/roots.md](roots.md).
 
 The other limits (inode numbers, metadata entries, store header, tree
 nodes) are in [docs/design/limits.md](../design/limits.md).
@@ -259,7 +256,7 @@ object damages. See [Check a store with scrub](scrub.md).
   store. New writes do not stop it.
 - [#92](https://github.com/o2alexanderfedin/slicefs/issues/92): one mount
   per store at a time.
-- GC keeps a bad object while a file or a ref uses it. GC can also
-  copy the bad record to a new pack. Delete the files that use it first. See "What to do after damage" in
+- GC keeps a bad object while a file or a ref uses it. Delete the files that
+  use it first. See "What to do after damage" in
   [scrub.md](scrub.md#what-to-do-after-damage).
 

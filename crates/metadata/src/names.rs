@@ -975,12 +975,12 @@ impl RefMap {
     }
 
     /// Makes a temporary branch `tmp/<uuid>` whose first commit is `commit`, a
-    /// commit of the history of `from` (`Writer::open_branch_from`, so no object
-    /// is copied). A hold of `from` keeps the packs of the commit until the new
-    /// name has them, and a commit that is not the head of `from` is checked
-    /// whole first. `from` is the parent of the new ref; `expires` is its end
-    /// time in Unix seconds (the expiry pass removes it then, unless a mount
-    /// holds it).
+    /// commit of the history of `from`. No object is copied (`adopt_commit`).
+    /// The head of `from` is held, so its packs stay until the new name has
+    /// them. An older commit has no hold: a writer of the new ref pins each
+    /// object of its closure (`adopt_older`); a commit that is not whole is
+    /// refused. `from` is the parent of the new ref; `expires` is its end time
+    /// in Unix seconds (the expiry pass removes it then, unless a mount holds it).
     pub fn fork_temp(&self, commit: ObjectKey, from: &RefInfo, expires: Option<u64>, fresh: Fresh) -> Result<RefInfo, RefError> {
         let props = self.new_props(RefKind::Temp, None, BTreeMap::new(), expires, Some(from.id), fresh)?;
         let engine_name = format!("tmp/{}", props.id);
