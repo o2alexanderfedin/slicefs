@@ -451,7 +451,14 @@ Plans:
   3. An upload larger than the memory bound is sent in parts with bounded memory (the Phase 41 bounded-memory test also passes on S3); create-if-absent and compare-and-swap use conditional writes and give exactly one winner in a race; uploads that were never completed are left to a lifecycle rule of the bucket (S3-03, owner decision 2026-12-03)
   4. GC on S3 retires first and purges only after a grace bound; a test parks a writer between a dedup hit and the root publish, runs the GC, and finds no object lost
 
-**Plans**: TBD
+**Plans**: 0/2 plans executed (verify first: `42-GAPS.md`)
+
+Plans:
+**Wave 1**
+- [ ] 42-01-PLAN.md — a parked writer loses no object to the engine collector on both S3 servers (S3-04)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 42-02-PLAN.md — S3 runs of the current code (CI and by hand), 42-VERIFICATION.md, owner question on S3-04, the run on main
 
 ### Phase 43: Cleanup, docs and close-out
 
