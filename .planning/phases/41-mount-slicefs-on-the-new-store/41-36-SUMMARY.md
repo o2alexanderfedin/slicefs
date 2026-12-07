@@ -670,8 +670,8 @@ All samples of command output in the pages come from the binary that I built at 
 | docs/design/registry.md | stub | yes | ok |
 | docs/user/roots.md | rewritten | yes | ok |
 | README.md | paragraph | yes | ok |
-| docs/user/limits.md | paragraph; later the engine model (docs/41-stale) | yes | ok |
-| docs/user/scrub.md | reworded (41-21, 41-23 text; one hold sentence); later the GC part (docs/41-stale) | yes | ok |
+| docs/user/limits.md | paragraph; later the engine model (docs/41-stale); the #170 bullet and #141 (docs/41-close-2) | yes | ok |
+| docs/user/scrub.md | reworded (41-21, 41-23 text; one hold sentence); later the GC part (docs/41-stale); the `saturated_blocks` row (docs/41-close-2) | yes | ok |
 | docs/design/storage-many-writers.md | reworded (41-21 bullet, #355, #358 parts) | yes | ok |
 
 `yes` means: the skill was called and its rules were applied by hand (see "The af:plain pass"). `ok` means `scripts/docs-check.py same-facts DRAFT FINAL` exited 0. The `limits.md` row is a deletion of the words `How long a request waits` from one sentence (the link stays); `same-facts` is the diff (no word is added). The README row was checked with `same-facts` on its three texts (draft against the lines of the README).
@@ -679,6 +679,8 @@ All samples of command output in the pages come from the binary that I built at 
 Later pass (branch `docs/41-plain`): `limits.md`, `scrub.md`, `roots.md`, `refs-overview.md` and the 41-21, #355 and #358 parts of `storage-many-writers.md` went through `af:plain` again, wording only. Each page passed `same-facts` against its draft. `scrub.md` got one new fact: a hold has a lease record and a lock file `lease+<id>.lock`, and scrub removes both at the end.
 
 Stale pass (branch `docs/41-stale`): the old-model text of `scrub.md` and `limits.md` now describes the engine model. `scrub.md`: the GC part (no `gc --full`, no `GC mark` error; a copy checks the hash of each object, so GC never copies a bad record; the `unreadable` error of `collect.rs`; exit 1 on a damaged pack or a missing live object). `limits.md`: store format 10; the replay of the journal of the branch; refs are one record each, with no ref limit (the registry numbers are gone); `mounted` comes from the lease; only `root commit` goes through the mount; the branch of this host in place of a default branch; the end time of a temp branch. Each page went through `af:plain` and passed `same-facts` against its draft. `docs-check.py stale` counts 0 for both pages. Row 427 now cites the new comment of `fork_temp` (`names.rs:978`).
+
+Close pass (branch `docs/41-close-2`): two claims were false for the engine model. `scrub.md`: the `saturated_blocks` row said that GC never removes such blocks. The collector of the engine marks what the live roots reach and does not read refcounts (`collect.rs` `mark`), so the row now says that. `limits.md`: the #170 bullet named a write-behind of the write log (8 MiB, 24 MiB, a 40 MB/s result). The segment writer that had it is gone, and the journal (`storage/src/journal.rs`) has none, so the bullet now says that, and the busy store is the 10 s wait for an upload slot (`Tuning::slot_wait`). The #141 bullet is removed: the index merge left with the old chunk index (INT-02). Both texts went through `af:plain` and passed `same-facts` against the draft.
 
 ## Self-Check
 
