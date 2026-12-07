@@ -206,8 +206,8 @@ workers" in the [README](../../README.md#dirty-data-mount-options).
   ([#86](https://github.com/o2alexanderfedin/slicefs/issues/86)).
 - On a mounted store, one thread of the mount runs the root and pin
   commands, one at a time. The longest one is `pin add` of a hash that no
-  ref names: it reads the whole state of that commit. See "How long a
-  request waits" in [docs/user/roots.md](roots.md).
+  ref names: it reads the whole state of that commit. See
+  [docs/user/roots.md](roots.md).
 - A temporary branch that a mount left (the mount did not end cleanly)
   ends 24 h after the start of the next writable mount whose clock is not
   behind the newest time that the store has seen. There is no option
