@@ -1,0 +1,240 @@
+//! The configuration of SliceFS: data only, no IO.
+//!
+//! A program builds a [`Config`] with [`Config::builder`]. The CLI builds it
+//! from its flags. [`ConfigBuilder::build`] checks the values and does no IO.
+//! An error names the key ([`ConfigError`]).
+
+use std::path::PathBuf;
+
+/// All the configuration of SliceFS. Each field that is `None` has the default
+/// of its key (ADR 0002, "The configuration keys").
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Config {
+    pub host: HostConfig,
+    pub s3: S3Config,
+    pub mount: MountConfig,
+    pub gc: GcConfig,
+}
+
+/// The keys of this machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostConfig {
+    /// `branch`: the branch that a command works on (`None`: the host name).
+    pub branch: Option<String>,
+    /// `local_dir`: the folder of the host-local files (`None`: `local` in the
+    /// store directory).
+    pub local_dir: Option<PathBuf>,
+    /// `machine_id_file`: the file that names the machine id when the system
+    /// has none.
+    pub machine_id_file: Option<PathBuf>,
+}
+
+/// How to reach an S3 server. The login is not here: it is the standard chain
+/// of AWS.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct S3Config {
+    /// `s3.endpoint`: the URL of a server that is not Amazon.
+    pub endpoint: Option<String>,
+    /// `s3.region`.
+    pub region: Option<String>,
+    /// `s3.path_style`: the bucket is in the path of the URL.
+    pub path_style: bool,
+    /// `s3.allow_http`: plain HTTP also to another host.
+    pub allow_http: bool,
+    /// `s3.ca_file`: more certificates to trust.
+    pub ca_file: Option<PathBuf>,
+}
+
+/// The defaults of the mount options. `None`: the default of the flag.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MountConfig {
+    pub noatime: Option<bool>,
+    pub allow_other: Option<bool>,
+    pub wal_strategy: Option<String>,
+    pub backend: Option<String>,
+    /// Seconds.
+    pub commit_interval: Option<u64>,
+    /// Seconds.
+    pub gc_interval: Option<u64>,
+    /// The zstd level.
+    pub compression: Option<i32>,
+    /// Bytes.
+    pub dirty_budget: Option<usize>,
+    /// Bytes.
+    pub dirty_limit: Option<usize>,
+    /// Seconds.
+    pub dirty_idle: Option<u64>,
+    /// Seconds.
+    pub dirty_expire: Option<u64>,
+    /// Bytes.
+    pub meta_cache_size: Option<usize>,
+    pub workers: Option<usize>,
+    /// Seconds.
+    pub follow_interval: Option<u64>,
+}
+
+/// The defaults of `slicefs gc`. `None`: the default of the flag.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GcConfig {
+    /// Seconds.
+    pub grace: Option<u64>,
+    /// Seconds.
+    pub name_grace: Option<u64>,
+}
+
+/// A bad value of a configuration key.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the configuration key {key}: {why}")]
+pub struct ConfigError {
+    /// The key, for example `s3.endpoint`.
+    pub key: &'static str,
+    /// The reason. It never repeats a secret of the value.
+    pub why: String,
+}
+
+impl Config {
+    /// A builder with every key at its default.
+    pub fn builder() -> ConfigBuilder {
+        ConfigBuilder::default()
+    }
+}
+
+/// Builds a [`Config`]: one setter for each key.
+#[derive(Clone, Debug, Default)]
+pub struct ConfigBuilder {
+    config: Config,
+}
+
+macro_rules! setters {
+    ($($(#[$doc:meta])* $name:ident: $part:ident . $field:ident: $ty:ty;)*) => {
+        $(
+            $(#[$doc])*
+            pub fn $name(mut self, value: impl Into<$ty>) -> Self {
+                self.config.$part.$field = Some(value.into());
+                self
+            }
+        )*
+    };
+}
+
+impl ConfigBuilder {
+    setters! {
+        /// `branch`.
+        branch: host.branch: String;
+        /// `local_dir`.
+        local_dir: host.local_dir: PathBuf;
+        /// `machine_id_file`.
+        machine_id_file: host.machine_id_file: PathBuf;
+        /// `s3.endpoint`.
+        s3_endpoint: s3.endpoint: String;
+        /// `s3.region`.
+        s3_region: s3.region: String;
+        /// `s3.ca_file`.
+        s3_ca_file: s3.ca_file: PathBuf;
+        /// `mount.noatime`.
+        mount_noatime: mount.noatime: bool;
+        /// `mount.allow_other`.
+        mount_allow_other: mount.allow_other: bool;
+        /// `mount.wal_strategy`.
+        mount_wal_strategy: mount.wal_strategy: String;
+        /// `mount.backend`.
+        mount_backend: mount.backend: String;
+        /// `mount.commit_interval` (seconds).
+        mount_commit_interval: mount.commit_interval: u64;
+        /// `mount.gc_interval` (seconds).
+        mount_gc_interval: mount.gc_interval: u64;
+        /// `mount.compression` (the zstd level).
+        mount_compression: mount.compression: i32;
+        /// `mount.dirty_budget` (bytes).
+        mount_dirty_budget: mount.dirty_budget: usize;
+        /// `mount.dirty_limit` (bytes).
+        mount_dirty_limit: mount.dirty_limit: usize;
+        /// `mount.dirty_idle` (seconds).
+        mount_dirty_idle: mount.dirty_idle: u64;
+        /// `mount.dirty_expire` (seconds).
+        mount_dirty_expire: mount.dirty_expire: u64;
+        /// `mount.meta_cache_size` (bytes).
+        mount_meta_cache_size: mount.meta_cache_size: usize;
+        /// `mount.workers`.
+        mount_workers: mount.workers: usize;
+        /// `mount.follow_interval` (seconds).
+        mount_follow_interval: mount.follow_interval: u64;
+        /// `gc.grace` (seconds).
+        gc_grace: gc.grace: u64;
+        /// `gc.name_grace` (seconds).
+        gc_name_grace: gc.name_grace: u64;
+    }
+
+    /// `s3.path_style`.
+    pub fn s3_path_style(mut self, on: bool) -> Self {
+        self.config.s3.path_style = on;
+        self
+    }
+
+    /// `s3.allow_http`.
+    pub fn s3_allow_http(mut self, on: bool) -> Self {
+        self.config.s3.allow_http = on;
+        self
+    }
+
+    /// Checks the values (no IO). An error names the key.
+    pub fn build(self) -> Result<Config, ConfigError> {
+        if let Some(url) = &self.config.s3.endpoint {
+            check_endpoint(url).map_err(|why| ConfigError { key: "s3.endpoint", why })?;
+        }
+        Ok(self.config)
+    }
+}
+
+/// Refuses an endpoint with a user name or a password in its URL: the text of
+/// an error can name the endpoint, and no secret may be in a message. The
+/// refusal does not repeat the URL.
+pub fn check_endpoint(url: &str) -> Result<(), String> {
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("--s3-endpoint must not have a user name or a password in the URL".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_builder_sets_each_key() {
+        let c = Config::builder()
+            .branch("b")
+            .local_dir("/l")
+            .machine_id_file("/m")
+            .s3_endpoint("http://127.0.0.1:9000")
+            .s3_region("r")
+            .s3_path_style(true)
+            .s3_allow_http(true)
+            .s3_ca_file("/ca")
+            .mount_commit_interval(10u64)
+            .mount_compression(6)
+            .gc_name_grace(5u64)
+            .build()
+            .unwrap();
+        assert_eq!(c.host, HostConfig { branch: Some("b".into()), local_dir: Some("/l".into()), machine_id_file: Some("/m".into()) });
+        assert_eq!(c.s3, S3Config { endpoint: Some("http://127.0.0.1:9000".into()), region: Some("r".into()), path_style: true, allow_http: true, ca_file: Some("/ca".into()) });
+        assert_eq!((c.mount.commit_interval, c.mount.compression, c.gc.name_grace), (Some(10), Some(6), Some(5)));
+        assert_eq!(Config::builder().build().unwrap(), Config::default());
+    }
+
+    #[test]
+    fn an_endpoint_with_user_info_is_refused_by_key_without_its_text() {
+        for url in ["http://uname-x:pw-y@127.0.0.1:9000", "https://keyname-z@host/path", "http://a:b@h"] {
+            let e = Config::builder().s3_endpoint(url).build().unwrap_err();
+            assert_eq!(e.key, "s3.endpoint");
+            let text = e.to_string();
+            assert!(text.contains("s3.endpoint") && text.contains("user name"), "{text}");
+            assert!(!text.contains("uname-x") && !text.contains("pw-y") && !text.contains("keyname-z") && !text.contains('@'), "{text}");
+        }
+        for url in ["http://127.0.0.1:9000", "https://host/a@b", "host:9000"] {
+            assert!(Config::builder().s3_endpoint(url).build().is_ok(), "{url}");
+        }
+    }
+}

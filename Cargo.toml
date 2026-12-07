@@ -3,6 +3,7 @@ members = [
     "crates/slicefs-traits",
     "crates/cas-local",
     "crates/metadata",
+    "crates/slicefs",
     "crates/slicefs-cli",
     "crates/chunk-store",
     "crates/object-core",
