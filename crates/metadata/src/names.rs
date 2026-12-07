@@ -1113,13 +1113,17 @@ impl RefMap {
                 return Err(e);
             }
         };
-        let every = self.store.t.renew;
-        let mut renewed = std::time::Instant::now();
+        // The same rule as the renew loop of a mount: half of `renew`, so that
+        // the record changes in each watch of `renew + poll` also when a renewal
+        // is late (WR-01). The time is the clock of the store.
+        let every = self.store.t.renew_every();
+        let clock = Arc::clone(&self.store.clock);
+        let mut renewed = clock.now();
         let kept = crate::closure::keep_closure(&front, &commit, tree, &mut |id| {
             // A long walk answers the rounds of the collector and keeps the lease.
-            if renewed.elapsed() >= every {
+            if clock.now().saturating_sub(renewed) >= every {
                 w.renew().map_err(chunk_store::engine::map_err)?;
-                renewed = std::time::Instant::now();
+                renewed = clock.now();
             }
             match w.pin(id) {
                 Ok(()) => Ok(true),

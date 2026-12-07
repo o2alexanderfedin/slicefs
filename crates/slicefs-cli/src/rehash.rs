@@ -315,18 +315,26 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
     if let Some(name) = branch_with_writer(src)? {
         return Err(msg_src_busy(src, &format!("the branch {name} has a writer: a mount holds it, or a mount did not end cleanly; end the mount, or mount and unmount the store once")).into());
     }
+    // Every live commit is held from here to the end of the run, and a thread
+    // renews each hold. The host-local store lock above does not stop a
+    // collector on another machine (an S3 store), and a ref that is moved or
+    // deleted there would free what the run still reads (WR-02 (b) of the
+    // Phase 41 review). The refs are listed before the head is read, so the
+    // head is one of the held commits.
+    let refs_src = content::ref_map(src)?;
+    let infos = list_kept(&refs_src)?;
+    let held = hold_live(src, &infos)?;
     let state = crate::branch_read::read(src).map_err(|e| format!("failed to load the branch: {e}"))?;
     if state.pending > 0 {
         return Err(msg_src_busy(src, "the write log has requests that no commit has; mount and unmount the store once").into());
     }
     let head = state.head.ok_or_else(|| format!("no committed state found on the branch of {}", src.display()))?;
+    if !held.iter().any(|f| f.commit_key() == head.commit) {
+        return Err(format!("rehash stopped: the head of the branch of {} moved while the run started; run the command again", src.display()).into());
+    }
     // Every ref target is read and decoded here, before any write: a ref
     // that names a missing or damaged commit refuses the run.
     let cs_src = content::open_read_only(src)?;
-    // The refs that a copy keeps: the branches, the tags and the pins (a
-    // temporary branch is not a kept ref).
-    let refs_src = content::ref_map(src)?;
-    let infos = list_kept(&refs_src)?;
     let old = collect_old(&cs_src, &infos, &head)?;
     progress("rehash: checks passed");
 
@@ -371,6 +379,28 @@ pub fn rehash_report_with(args: &RehashArgs<'_>, progress: &mut dyn FnMut(&str))
         let _ = content::remove_rehash_tmp(dst);
     }
     r
+}
+
+/// A held front of the commit of each kept ref of `src` (the branches, the tags
+/// and the pins; a temporary branch is not kept): the collector keeps each
+/// commit while its front lives, on this and on every other machine (the hold
+/// is a lease record of the store), and a thread renews the hold. A ref that
+/// moved since the listing refuses the run.
+fn hold_live(src: &Path, infos: &[RefInfo]) -> Result<Vec<crate::scrub::Front>, Error> {
+    infos
+        .iter()
+        .map(|e| {
+            let open = match e.kind {
+                RefKind::Branch | RefKind::Temp => crate::scrub::Open::Branch(e.engine_name.clone()),
+                RefKind::Tag | RefKind::Pin => crate::scrub::Open::Tag(e.engine_name.clone()),
+            };
+            let front = crate::scrub::open_front(src, &open, true).map_err(|err| format!("rehash refused: ref {} cannot be held: {err}", e.id))?;
+            if front.commit_key() != e.commit_key() {
+                return Err(format!("rehash stopped: the ref {} of {} moved while the run started; run the command again", e.id, src.display()).into());
+            }
+            Ok(front)
+        })
+        .collect()
 }
 
 /// A live commit as a run keeps it in RAM: its key, its tree and the

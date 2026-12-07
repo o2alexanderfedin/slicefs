@@ -1613,3 +1613,43 @@ fn a_ref_deleted_in_the_source_after_a_stop_is_refused_by_the_rerun() {
     assert!(!is_done(&dst), "no done tag");
     assert_refused_at_open(&dst);
 }
+
+/// One collector round with no grace, as `slicefs gc` runs it, or a collector
+/// on another machine (it does not know the store lock of this host).
+fn collect_now(store: &Path) -> storage_engine::Collected {
+    let opts = chunk_store::Options { read_only: false, ..metadata::refs::options() };
+    let es = chunk_store::ChunkStore::prepare(chunk_store::engine::dir_store(store).unwrap(), &opts).unwrap();
+    let collect = storage_engine::CollectOptions { grace: Duration::ZERO, ..storage_engine::CollectOptions::default() };
+    storage_engine::collect(&es, &metadata::refs::SliceRefs, &collect).unwrap()
+}
+
+/// WR-02 (b) of the Phase 41 review: the source of a run is read through holds
+/// of its live commits. After the checks, a mount makes a new head with no
+/// `big.bin`, and a collector round with no grace runs. With no hold, the
+/// round frees what only the old head has, and the copy cannot read it. With
+/// the hold, the copy reads it all; the run then stops because the branch
+/// moved (the refs are the refs of the start), and it never fails on a read.
+#[test]
+fn a_collector_round_during_the_copy_frees_nothing_that_the_run_reads() {
+    let dir = seeded_store();
+    let store = dir.path().join("store");
+    let dst = copy_path(&store);
+    let path = store.clone();
+    let ran = std::cell::Cell::new(false);
+    let during = |step: Step| {
+        if step == Step::Checked {
+            let fs = open_fs(&path);
+            assert!(matches!(slicefs_cli::handlers::handle_unlink(&fs, 1, "big.bin"), slicefs_cli::handlers::EmptyResult::Ok));
+            close_fs(fs);
+            collect_now(&path);
+            ran.set(true);
+        }
+    };
+    let a = RehashArgs { on_step: Some(&during), ..args(&store, &dst, "sha256", false) };
+    let e = err_text(rehash_report_with(&a, &mut |_| {}));
+    assert!(ran.get());
+    assert!(e.contains("changed while the copy ran") && e.contains("is not done"), "the run read all of the old head: {e}");
+    // The holds are gone with the run: a round now frees what only the old head had.
+    let done = collect_now(&store);
+    assert!(done.packs >= 1, "a round after the run frees the old head: {done:?}");
+}
