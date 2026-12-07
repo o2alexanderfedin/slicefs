@@ -367,17 +367,28 @@ fn gc_refuses_beside_a_shared_reader() {
 /// The longest wait for the child to be ready, and its own end.
 const CHILD_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The child: holds the head of the branch of the seed through a front, as
-/// `root log`, a clone or a pin of a killed command does, says `READY`, and
+/// The child: holds the head of the branch of the seed, says `READY`, and
 /// waits to be killed. It ends by itself when its parent is gone.
+/// `GC_HOLD_VIA` says how it holds: `front` through `RefMap::open_front`, as
+/// `root log`, a clone or a pin does; `ref` through
+/// `content::store_io_read_ref`, as `rehash` (its live refs), `scrub` and
+/// `stats` do.
 #[test]
-#[ignore = "runs as the child of gc_does_not_wait_for_the_hold_of_a_killed_process, with GC_HOLD_CHILD set"]
+#[ignore = "runs as the child of the gc tests of a killed hold, with GC_HOLD_CHILD set"]
 fn gc_hold_child() {
     use std::io::Write;
     let Ok(store) = std::env::var("GC_HOLD_CHILD") else { return };
-    let refs = slicefs_cli::content::ref_map(Path::new(&store)).unwrap();
+    let store = Path::new(&store);
+    let refs = slicefs_cli::content::ref_map(store).unwrap();
     let branch = refs.list(&[metadata::names::RefKind::Branch]).unwrap().into_iter().next().expect("the branch of the seed");
     let _front = refs.open_front(&branch).unwrap();
+    let _held = match std::env::var("GC_HOLD_VIA").as_deref() {
+        Ok("ref") => {
+            drop(_front);
+            Some(slicefs_cli::content::store_io_read_ref(store, &branch.engine_name, true, true, &slicefs_cli::lease::LeaseSetup::default()).unwrap())
+        }
+        _ => None,
+    };
     println!("READY");
     std::io::stdout().flush().unwrap();
     let parent = std::os::unix::process::parent_id();
@@ -401,6 +412,19 @@ fn entries(dir: &Path) -> usize {
 /// ends it at once. `expire` is 60 s here: a gc that waits for it fails.
 #[test]
 fn gc_does_not_wait_for_the_hold_of_a_killed_process() {
+    gc_after_a_killed_hold("front");
+}
+
+/// The same for a hold of `rehash` (each live ref of its source), `scrub` and
+/// `stats`: they hold through `content::store_io_read_ref`.
+#[test]
+fn gc_does_not_wait_for_a_killed_rehash_scrub_or_stats_hold() {
+    gc_after_a_killed_hold("ref");
+}
+
+/// A child holds a commit by the way `via` ([`gc_hold_child`]) and is killed
+/// with SIGKILL; then gc runs with `expire` 60 s and must not wait for it.
+fn gc_after_a_killed_hold(via: &str) {
     use std::process::{Command, Stdio};
     let dir = TempDir::new().unwrap();
     let src = dir.path().join("src");
@@ -414,6 +438,7 @@ fn gc_does_not_wait_for_the_hold_of_a_killed_process() {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "gc_hold_child", "--ignored", "--nocapture", "--test-threads", "1"])
         .env("GC_HOLD_CHILD", &store)
+        .env("GC_HOLD_VIA", via)
         // A child that is killed leaves a profile that the coverage merge refuses.
         .env("LLVM_PROFILE_FILE", "/dev/null")
         .stdin(Stdio::null())
