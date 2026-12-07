@@ -85,7 +85,7 @@ The collector frees a pack when no root reaches it. The roots are:
 |---|---|
 | A live tag | Its commit. A pin is a tag, so a pin keeps its commit. |
 | A branch | Its head commit. |
-| A lease | The commits that it holds (a reader, or a writer that makes a branch from an older commit), and the packs that it saves. |
+| A lease | The commits that it holds (a reader), and the packs that it saves (a writer). A writer that makes a branch, a tag or a pin from an older commit pins each object of that commit, so it saves the packs of the commit. |
 | A tag that a writer publishes now | Its commit, until the tag is made. |
 
 The collector does not follow commit parents. A parent that no ref holds is freed. `root log` then prints `older commits were removed by the collector`.

@@ -247,7 +247,7 @@ All samples of command output in the pages come from the binary that I built at 
 | 104 | docs/user/refs-overview.md | a lease keeps the commits it holds | crates/storage-engine/src/collect.rs:752 | `for c in &f.lease.holds {` |
 | 105 | docs/user/refs-overview.md | a lease keeps the packs it saves | crates/storage-engine/src/collect.rs:761 | `saved.extend(f.lease.saved.iter().copied());` |
 | 106 | docs/user/refs-overview.md | a tag that is being published keeps its commit | crates/storage-engine/src/collect.rs:749 | `if let Some((_, c)) = &f.lease.committing {` |
-| 107 | docs/user/refs-overview.md | a writer that makes a branch from an older commit holds it | crates/metadata/src/names.rs:979 | `A hold of `from` keeps the packs of the commit until the new` |
+| 107 | docs/user/refs-overview.md | a writer that makes a branch, a tag or a pin from an older commit pins each object of that commit | crates/metadata/src/names.rs:1096 | `new ref pins each object of the closure of the commit` |
 | 108 | docs/user/refs-overview.md | commit parents are weak links; the collector does not follow them | crates/metadata/src/refs.rs:109 | `The parents are weak links: they are not returned,` |
 | 109 | docs/user/refs-overview.md | root log prints the text for a parent that the collector removed | crates/slicefs-cli/src/roots.rs:47 | `pub(crate) const GONE_LINE: &str = "older commits were removed by the collector";` |
 | 110 | docs/user/refs-overview.md | a tombstone has 24 bytes | crates/storage-engine/src/record.rs:18 | `pub const TOMBSTONE: u64 = 24;` |
