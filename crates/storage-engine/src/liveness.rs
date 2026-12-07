@@ -6,7 +6,7 @@
 //! | row | condition | result |
 //! |-----|-----------|--------|
 //! | 1 | `kernel_file` is equal: same running kernel, same lock file, and the opener holds its flock | the old writer is dead: take at once |
-//! | 2 | `machine` is present and equal on both sides, `kernel` is not equal: same machine, other boot | watch the record for one renew and one poll, then take |
+//! | 2 | `machine` is present and equal on both sides, `kernel` is not equal: same machine, other boot | the open of a branch watches the record for one renew and one poll, then takes; the collector waits `expire` |
 //! | 3 | anything else | wait `expire`, or force |
 //!
 //! The digests are keyed BLAKE3 digests (`derive_key` mode, one context string
@@ -248,8 +248,8 @@ pub fn judge(old: Option<&Alive>, new: Option<&Alive>) -> Verdict {
 /// [`Alive::of`] that file, with the id of the lease in place of a branch name.
 /// A process that is killed lets the flock go. A collector of this machine
 /// that then takes the flock and makes the same digest knows that the owner is
-/// dead (row 1), with no wait for `expire`. A lease with no proof, of another
-/// machine, or whose flock is held, is judged as before.
+/// dead (row 1), with no wait for `expire`. Any other lease (also row 2, the
+/// same machine after another boot) waits for `expire`, as before.
 /// The start of the name of the lock file of a lease. A branch key has only
 /// `a-z 0-9 _ - .` and `%XX`, so no journal lock of a branch (`<key>.lock` in
 /// the same folder) has this name. The files are in the folder itself, not in
@@ -315,9 +315,9 @@ impl LeaseHome {
 
     /// Judges the lease `id` with the proof `alive` by its lock file on this
     /// machine. `SameKernel` and `Restarted` come with the flock of the file:
-    /// the caller ends the lease, then removes the file. A file that is not
-    /// there, whose flock is held (a live owner), or a lease with no proof is
-    /// `Unknown`.
+    /// the collector ends the lease (row 2 only after `expire`), then removes
+    /// the file, so no stale file stays after a reboot. A file that is not
+    /// there, whose flock is held (a live owner), or with no proof is `Unknown`.
     pub fn judge(&self, id: storage::WriterId, alive: Option<&Alive>) -> (Verdict, Option<LeaseLock>) {
         let Some(old) = alive else {
             return (Verdict::Unknown, None);

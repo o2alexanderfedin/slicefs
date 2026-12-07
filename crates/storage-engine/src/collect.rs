@@ -516,11 +516,11 @@ impl Collector<'_> {
 
     /// Looks at a lease. True: its owner counts as dead, and it was ended.
     ///
-    /// A lease whose proof the lock file of this machine confirms
-    /// ([`crate::liveness::LeaseHome::judge`]) has a dead owner: row 1 (the
-    /// same kernel) at once, row 2 (the same machine, another boot) when the
-    /// record does not change for one `renew` and one `poll`. Any other lease
-    /// counts as dead when it does not change for `expire`.
+    /// Only row 1 ([`crate::liveness::LeaseHome::judge`]: the same kernel, a
+    /// free flock, the same digest) proves the owner dead, and ends the lease
+    /// at once. Any other lease, also row 2 (the same machine, another boot: a
+    /// clone that lives and renews only each `renew`), ends when its record
+    /// does not change for `expire`.
     fn look(&mut self, f: &Found) -> Result<bool> {
         let now = self.store.clock.now();
         let id = (f.space, f.key.clone(), f.lease.id);
@@ -539,8 +539,8 @@ impl Collector<'_> {
         };
         let most = match verdict {
             Verdict::SameKernel => Duration::ZERO,
-            Verdict::Restarted => self.store.t.renew + self.store.t.poll,
-            Verdict::Unknown => self.store.t.expire,
+            // Row 2 is no proof here: a live clone can renew only each `renew`.
+            Verdict::Restarted | Verdict::Unknown => self.store.t.expire,
         };
         if now - since < most {
             return Ok(false);

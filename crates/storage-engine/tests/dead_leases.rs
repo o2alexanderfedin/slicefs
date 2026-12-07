@@ -241,6 +241,32 @@ fn a_proof_of_another_home_is_not_taken() {
     assert_eq!(c.expired, 1, "{c:?}");
 }
 
+/// Row 2 is no proof for the collector: a hold of the same machine id and
+/// another boot (a restart, or a live clone of the machine that renews only
+/// each `renew`) waits for `expire`, not for `renew + poll`. Then the round
+/// ends it and removes its lock file.
+#[test]
+fn a_hold_of_another_boot_waits_for_expire() {
+    let dir = TempDir::new().unwrap();
+    let m = Arc::new(MemShared::new());
+    let home = |boot: u8| Arc::new(LeaseHome::new(&dir.path().join("leases"), HostIds::new(Some([0x11; 16]), Some([boot; 16])), [0x33; 16]));
+    let mut old = store_with(m.clone(), m.clone(), dir.path(), false);
+    old.lease_home = Some(home(0x22));
+    tag(&old, "t", 1);
+    drop(Reader::open_tag(&old, "t", true).unwrap());
+    assert_eq!((leases(&old).len(), locks(dir.path())), (1, 1));
+    let mut s = store_with(m.clone(), m, dir.path(), false);
+    s.lease_home = Some(home(0x23));
+    s.t.expire = Duration::from_millis(500);
+    assert!(s.t.renew + s.t.poll < s.t.expire);
+    let t = Instant::now();
+    let c = collect(&s, &TestRefs, &CollectOptions::default()).unwrap();
+    assert!(t.elapsed() >= s.t.expire, "a hold of another boot was ended after {:?}", t.elapsed());
+    assert_eq!(c.expired, 1, "{c:?}");
+    assert!(leases(&s).is_empty(), "{:?}", leases(&s));
+    assert_eq!(locks(dir.path()), 0, "the lock file goes with the lease");
+}
+
 /// A live writer whose lease a collector ended after `expire` (it did not
 /// renew) gets `LeaseLost` at its close, and its lock file goes too.
 #[test]

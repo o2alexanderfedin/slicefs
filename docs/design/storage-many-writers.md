@@ -236,7 +236,7 @@ A boot id and a store id must be present. If one is missing, the lease has no di
 
 **The lock lives as long as the writer.** The flock is the proof that no live process of this kernel uses the lock file. So the writer keeps the lock token for as long as it lives. It keeps the token also when the journal object is dropped. A writer that is dropped with no close can no longer renew. So row 1 is correct for it.
 
-**The delete paths.** The expiry sweep, `root keep` and `root delete` use the same rule and the same watch. One call makes one watch. These paths take the journal lock first. Row 1 can show that a lease is dead. Row 2 can show it after the watch. Then the lease is ended. A tag that the dead writer started is finished first. Then the lease is cleared with a compare-and-swap on the version that was judged. The collector does the same. Any other lease counts as live. The collector ends such a lease after `expire`. `root list` only reads the record. So its `mounted` column can show a dead writer until one of these calls ends the lease.
+**The delete paths.** The expiry sweep, `root keep` and `root delete` use the same rule and the same watch. One call makes one watch. These paths take the journal lock first. Row 1 can show that a lease is dead. Row 2 can show it after the watch. Then the lease is ended. A tag that the dead writer started is finished first. Then the lease is cleared with a compare-and-swap on the version that was judged. Any other lease counts as live. The collector uses only row 1. It does not use the watch of row 2. It ends all other leases after `expire`. `root list` only reads the record. So its `mounted` column can show a dead writer until one of these calls ends the lease.
 
 ### Leases with no journal
 
@@ -267,8 +267,9 @@ When a lease does not change, the collector does these steps:
 | Row | Result |
 |---|---|
 | 1 | The owner is dead. The collector ends the lease at once. |
-| 2 | The collector ends the lease when the record does not change for one `renew` and one `poll`. |
-| 3, a flock that is held, or no lock file | The collector waits for `expire`, as before. |
+| 2, 3, a flock that is held, or no lock file | The collector waits for `expire`. |
+
+Row 2 is not a proof for the collector. A clone of a machine (for example a VM from one image) has the same machine id and another boot id. A hold and a follow view renew their lease only one time in each `renew`. Thus the watch of one `renew` and one `poll` can end the lease of a live clone after about 32 s. After `expire`, the collector ends the lease and removes its lock file.
 
 After the collector ends a lease, it removes the lock file. For a branch lease, it also removes the marker of the writer.
 
@@ -494,8 +495,7 @@ A collection waits for a sign of life of each writer. When all writers live, it
 takes one `renew`. When one writer is dead, the time depends on its proof:
 
 - row 1: no wait,
-- row 2: one `renew` and one `poll`,
-- no proof: one `expire`.
+- row 2 and no proof: one `expire`.
 
 ## The mount and the lease
 
