@@ -13,7 +13,10 @@
 use std::io;
 use std::path::PathBuf;
 
-use slicefs::{App, Config, ConfigError};
+use slicefs::{App, AppBuilder, Config, ConfigError};
+use storage_engine::Tuning;
+
+use crate::lease::LeaseSetup;
 
 use crate::store_spec::S3Options;
 
@@ -45,12 +48,17 @@ pub fn config_from(branch: Option<String>, local: Option<PathBuf>, machine_id_fi
 /// The `App` of `config`: the default services, and the S3 backend in a build
 /// with the feature `s3`.
 pub fn app(config: Config) -> io::Result<App> {
+    builder(config).build()
+}
+
+/// The builder of [`app`].
+fn builder(config: Config) -> AppBuilder {
     #[cfg(feature = "s3")]
     let s3 = config.s3.clone();
     let builder = App::builder(config);
     #[cfg(feature = "s3")]
     let builder = builder.backend(std::sync::Arc::new(slicefs::backend::S3Backend::new(s3)));
-    builder.build()
+    builder
 }
 
 /// [`config_from`] and [`app`] in one call.
@@ -63,4 +71,21 @@ pub fn app_from(branch: Option<String>, local: Option<PathBuf>, machine_id_file:
 /// of `store_spec::select`.
 pub fn current() -> io::Result<App> {
     app_from(crate::host::selected_branch_option(), crate::host::selected_local(), crate::host::machine_id_file(), &crate::store_spec::selected_s3())
+}
+
+/// Bridge of Phase 42.1. Plan 08 deletes it, with the fields `times`,
+/// `host_ids` and `machine_id_file` of `LeaseSetup`. [`current`], with the
+/// side doors of a test in `lease`: its lease times in the `Tuning`, its host
+/// ids as the base ids, and its machine id file (else the one of
+/// `host::select` or of the variable).
+pub fn current_with(lease: &LeaseSetup) -> io::Result<App> {
+    let file = lease.machine_id_file.clone().or_else(crate::host::machine_id_file);
+    let config = config_from(crate::host::selected_branch_option(), crate::host::selected_local(), file, &crate::store_spec::selected_s3()).map_err(io::Error::other)?;
+    let mut t = Tuning::default();
+    lease.apply(&mut t);
+    let mut b = builder(config).tuning(t);
+    if let Some(ids) = &lease.host_ids {
+        b = b.host_ids(ids.clone());
+    }
+    b.build()
 }

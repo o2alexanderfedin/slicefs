@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 
 use metadata::store::DictMetadataStore;
-use slicefs::{HostPlaces, OpenMode, StoreOpener};
+use slicefs::{Hashers, HostPlaces, OpenMode, StoreOpener};
 use slicefs_traits::metadata::{MetaError, MetadataStore};
 
 const S_IFMT: u32 = 0o170_000;
@@ -173,8 +173,8 @@ fn header_fields(opened: &crate::header::Opened) -> (Option<u32>, FlagSets, &'st
 }
 
 /// True when a branch of the store has a writer: its lease is held.
-fn has_writer(app: &(impl StoreOpener + HostPlaces), store_path: &Path) -> Result<bool, Box<dyn std::error::Error>> {
-    let refs = crate::content::ref_map_in(app, store_path, false)?;
+fn has_writer(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path) -> Result<bool, Box<dyn std::error::Error>> {
+    let refs = crate::open::ref_map(app, store_path)?;
     let branches = refs.list(&[metadata::names::RefKind::Branch, metadata::names::RefKind::Temp]).map_err(|e| format!("failed to list the refs: {e}"))?;
     Ok(branches.iter().any(|info| refs.is_leased(info)))
 }
@@ -205,7 +205,7 @@ fn ratio(num: u64, den: u64) -> f64 {
 /// # Errors
 ///
 /// Returns an error if the branch cannot be read.
-pub fn run_stats(app: &(impl StoreOpener + HostPlaces), store_path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_stats(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let stats = store_stats(app, store_path)?;
     // Stats work on mounted stores too: a branch with a writer (its lease) or a
     // read-only mount shows as mounted.
@@ -228,14 +228,14 @@ pub fn run_stats(app: &(impl StoreOpener + HostPlaces), store_path: &Path, json:
 /// # Errors
 ///
 /// Returns an error if the branch cannot be read.
-pub fn store_stats(app: &(impl StoreOpener + HostPlaces), store_path: &Path) -> Result<StoreStats, Box<dyn std::error::Error>> {
+pub fn store_stats(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path) -> Result<StoreStats, Box<dyn std::error::Error>> {
     store_stats_after_head(app, store_path, &mut || {})
 }
 
 /// [`store_stats`] with `after_head` called once the head of the branch is
 /// read (a test commits and runs a collector round there).
 #[doc(hidden)]
-pub fn store_stats_after_head(app: &(impl StoreOpener + HostPlaces), store_path: &Path, after_head: &mut dyn FnMut()) -> Result<StoreStats, Box<dyn std::error::Error>> {
+pub fn store_stats_after_head(app: &(impl StoreOpener + HostPlaces + Hashers), store_path: &Path, after_head: &mut dyn FnMut()) -> Result<StoreStats, Box<dyn std::error::Error>> {
     // Reject legacy format.
     if store_path.join("dictionary.bin").exists() {
         return Err(format!(
@@ -263,7 +263,7 @@ pub fn store_stats_after_head(app: &(impl StoreOpener + HostPlaces), store_path:
     let lease = crate::lease::LeaseSetup::default();
     let front = match opened.header {
         None => None,
-        Some(_) => match crate::content::store_io_read_ref_in(app, store_path, &branch, true, hold, &lease) {
+        Some(_) => match crate::open::store_io_read_ref(app, store_path, &branch, true, hold, &lease) {
             Ok((io, commit)) => {
                 let renew = hold.then(|| crate::lease::RenewThread::start_hold(Arc::clone(io.store()), branch.clone(), Arc::clone(&lease.sink)));
                 let head = metadata::commit::read_head(io.store(), &commit).map_err(|e| format!("failed to load the branch: {e}"))?;
