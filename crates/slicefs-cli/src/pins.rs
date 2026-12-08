@@ -13,10 +13,9 @@ use std::path::Path;
 
 use metadata::names::{parse_ttl, RefInfo, RefKind, RefMap};
 use serde::{Deserialize, Serialize};
+use slicefs::{Hashers, HostPlaces, StoreOpener};
 use slicefs_traits::key::ObjectKey;
 
-use crate::cli::PinCmd;
-use crate::content;
 use crate::roots::{changing, check_name, print_line, print_refs, printable, Now};
 
 /// The JSON of `pin add`.
@@ -51,7 +50,15 @@ fn holder_of(refs: &RefMap, target: &ObjectKey) -> Result<RefInfo, Box<dyn Error
 ///
 /// `--ttl` is stored as the absolute end time `now + ttl` in the note of the
 /// pin, never as a duration.
-fn run_add(store: &Path, hash: Option<&str>, from_ref: Option<&str>, name: Option<&str>, ttl: Option<&str>, json: bool) -> Result<(), Box<dyn Error>> {
+pub fn add(
+    app: &(impl StoreOpener + HostPlaces + Hashers),
+    store: &Path,
+    hash: Option<&str>,
+    from_ref: Option<&str>,
+    name: Option<&str>,
+    ttl: Option<&str>,
+    json: bool,
+) -> Result<(), Box<dyn Error>> {
     // Every input is checked before the store is opened.
     let given = match (hash, from_ref) {
         (Some(h), _) => Some(ObjectKey::from_hex(h).ok_or_else(|| {
@@ -74,7 +81,7 @@ fn run_add(store: &Path, hash: Option<&str>, from_ref: Option<&str>, name: Optio
         }
         None => None,
     };
-    let refs = changing(store, now)?;
+    let refs = changing(app, store, now)?;
     let (target, from) = match (given, from_ref) {
         (Some(target), Some(sel)) => (target, refs.resolve(sel, |_| true)?),
         (Some(target), None) => (target, holder_of(&refs, &target)?),
@@ -97,9 +104,9 @@ fn run_add(store: &Path, hash: Option<&str>, from_ref: Option<&str>, name: Optio
 /// PIN-01: delete the pin that `sel` names and print its commit. Only a pin is
 /// taken (`root delete` takes any kind). The command frees no object: the next
 /// collector run does.
-fn run_rm(store: &Path, sel: &str, json: bool) -> Result<(), Box<dyn Error>> {
+pub fn rm(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, sel: &str, json: bool) -> Result<(), Box<dyn Error>> {
     let now = Now::read();
-    let refs = changing(store, now)?;
+    let refs = changing(app, store, now)?;
     let pin = refs.resolve(sel, |k| k == RefKind::Pin)?;
     refs.delete(&pin)?;
     let removed = Removed { removed: pin.id.to_string(), commit: pin.commit_key().to_hex() };
@@ -111,15 +118,9 @@ fn run_rm(store: &Path, sel: &str, json: bool) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Run one `slicefs pin` command.
-pub fn run_pin(cmd: PinCmd, json: bool) -> Result<(), Box<dyn Error>> {
-    match cmd {
-        PinCmd::Add { store, hash, from_ref, name, ttl } => run_add(&store, hash.as_deref(), from_ref.as_deref(), name.as_deref(), ttl.as_deref(), json),
-        PinCmd::List { store } => {
-            let refs = content::ref_map(&store)?;
-            let infos = refs.list_all()?;
-            print_refs(&refs, &infos, |e| e.kind == RefKind::Pin, json)
-        }
-        PinCmd::Rm { store, target } => run_rm(&store, &target, json),
-    }
+/// PIN-01: print the pins of the store.
+pub fn list(app: &(impl StoreOpener + HostPlaces + Hashers), store: &Path, json: bool) -> Result<(), Box<dyn Error>> {
+    let refs = crate::open::ref_map(app, store)?;
+    let infos = refs.list_all()?;
+    print_refs(&refs, &infos, |e| e.kind == RefKind::Pin, json)
 }
