@@ -7,7 +7,7 @@ Usage: python3 -I scripts/coverage-delta.py <cov-tests.json> <prefix>...
 <cov-tests.json> is the summary that scripts/docker-linux-test/coverage.sh writes
 (cargo llvm-cov report --json --summary-only). A prefix is a path from the
 repository root, for example crates/metadata/src/rehash/ or
-crates/slicefs-cli/src/rehash.rs. Files under /tests/, /benches/, /benchmarks/,
+crates/slicefs/src/rehash.rs. Files under /tests/, /benches/, /benchmarks/,
 /vendor/ and /examples/ do not count (the ignore rule of coverage.sh).
 
 Prints: DELTA workspace_now=<x> workspace_after=<y> removed_lines=<n>

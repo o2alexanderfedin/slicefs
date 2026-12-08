@@ -116,12 +116,17 @@ def check_links(page, root):
 
 
 def cli_flags(root):
-    """The long options of the CLI: literal `--x` in the sources, and clap field names."""
+    """The long options of the CLI: literal `--x` in the sources, and clap field names.
+
+    The sources are the CLI (`slicefs-cli`) and the file system that it runs
+    (the library `slicefs`, which has the texts of the commands since plan 42.1-09).
+    """
     src = os.path.join(root, "crates", "slicefs-cli", "src")
     flags = set()
-    for name in sorted(os.listdir(src)) if os.path.isdir(src) else []:
-        if name.endswith(".rs"):
-            flags.update(FLAG.findall(read(os.path.join(src, name))))
+    for lib in (src, os.path.join(root, "crates", "slicefs", "src")):
+        for name in sorted(os.listdir(lib)) if os.path.isdir(lib) else []:
+            if name.endswith(".rs"):
+                flags.update(FLAG.findall(read(os.path.join(lib, name))))
     cli = os.path.join(src, "cli.rs")
     if os.path.exists(cli):
         want = False

@@ -66,19 +66,19 @@ role_of() {
     crates/chunk-store/src/retry.rs) echo packio-wrapper ;;
     crates/chunk-store/src/lib.rs | crates/chunk-store/src/run.rs) echo packio-user ;;
     crates/chunk-store/src/lock_stats.rs | crates/chunk-store/src/sync.rs) echo not-storage ;;
-    crates/slicefs-cli/src/header.rs) echo header-format ;;
-    crates/slicefs-cli/src/roots.rs) echo roots-lock ;;
-    crates/slicefs-cli/src/ctl.rs) echo ctl ;;
-    crates/slicefs-cli/src/gc.rs) echo gc ;;
-    crates/slicefs-cli/src/filesystem.rs) echo statfs-space ;;
-    crates/slicefs-cli/src/content.rs) echo scratch ;;
-    crates/slicefs-cli/src/rehash.rs) echo rehash ;;
-    crates/slicefs-cli/src/mount.rs | crates/slicefs-cli/src/unmount.rs) echo mount ;;
-    crates/slicefs-cli/src/seed.rs) echo seed ;;
-    crates/slicefs-cli/src/stats.rs | crates/slicefs-cli/src/scrub.rs) echo stats ;;
-    crates/slicefs-cli/src/fuset_watch.rs | crates/slicefs-cli/src/backend.rs | \
-      crates/slicefs-cli/src/alloc_tune.rs | crates/slicefs-cli/src/signals.rs | \
-      crates/slicefs-cli/src/fuse_callbacks.rs | crates/slicefs-cli/src/handlers.rs) echo not-storage ;;
+    crates/slicefs/src/header.rs) echo header-format ;;
+    crates/slicefs/src/roots.rs) echo roots-lock ;;
+    crates/slicefs/src/ctl.rs) echo ctl ;;
+    crates/slicefs/src/gc.rs) echo gc ;;
+    crates/slicefs/src/filesystem.rs) echo statfs-space ;;
+    crates/slicefs/src/content.rs) echo scratch ;;
+    crates/slicefs/src/rehash.rs) echo rehash ;;
+    crates/slicefs/src/mount.rs | crates/slicefs/src/unmount.rs) echo mount ;;
+    crates/slicefs/src/seed.rs) echo seed ;;
+    crates/slicefs/src/stats.rs | crates/slicefs/src/scrub.rs) echo stats ;;
+    crates/slicefs/src/fuset_watch.rs | crates/slicefs/src/fuset_backend.rs | \
+      crates/slicefs/src/alloc_tune.rs | crates/slicefs/src/signals.rs | \
+      crates/slicefs/src/fuse_callbacks.rs | crates/slicefs/src/handlers.rs) echo not-storage ;;
     crates/cas-local/*) echo dead-crate ;;
     benchmarks/*) echo bench ;;
     *) echo unclassified ;;

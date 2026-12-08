@@ -12,14 +12,14 @@ held whole in RAM.
 
 | Item | Limit | Set by |
 | --- | --- | --- |
-| Size of one file | 1 TiB (2^40 bytes); a larger write or truncate fails with `EFBIG` | `MAX_FILE_SIZE` in `crates/slicefs-cli/src/filesystem.rs` |
+| Size of one file | 1 TiB (2^40 bytes); a larger write or truncate fails with `EFBIG` | `MAX_FILE_SIZE` in `crates/slicefs/src/filesystem.rs` |
 | Inodes created in one store | 2^64 (inode numbers are `u64`, only go up, never reused) | `InodeAlloc` in `crates/metadata/src/inode_alloc.rs` |
 | Files and directories in one store (design target) | 1,000,000,000 or more, no map whole in RAM | `docs/design/store-format.md`, "Metadata maps (store format 9)" |
 | Entries in one directory | no limit (one tree entry per name) | `dir_data` key grammar |
 | Length of one name | 255 bytes | `NAME_MAX` in `crates/metadata/src/store.rs` |
-| Depth checked by a rename | 2^20 ancestor levels | `MAX_ANCESTOR_STEPS` in `crates/slicefs-cli/src/filesystem.rs` |
+| Depth checked by a rename | 2^20 ancestor levels | `MAX_ANCESTOR_STEPS` in `crates/slicefs/src/filesystem.rs` |
 | Head per store | 1: the last `RootUpdate` names one head commit and the ref that owns it (no ref after a delete of that ref) | `RootState` in `crates/metadata/src/segment/mod.rs` |
-| Mounts of one store at a time | 1; mounts of a store that this release can only read share the lock | the store lock (`lock_write_mount`, `lock_read_mount` in `crates/slicefs-cli/src/header.rs`) |
+| Mounts of one store at a time | 1; mounts of a store that this release can only read share the lock | the store lock (`lock_write_mount`, `lock_read_mount` in `crates/slicefs/src/header.rs`) |
 | Refs per store (branches, tags, pins, temp) | 16,384 (`MAX_REFS`); soft limit 10,000, measured ([ref-scale.md](../research/ref-scale.md)); see "Roots and refs" below | `crates/metadata/src/registry.rs` |
 | Registry checkpoint | 32 MiB | `MAX_CHECKPOINT_BYTES` in `crates/metadata/src/registry.rs` |
 | Stores | no limit (each store is its own folder) | — |
@@ -27,7 +27,7 @@ held whole in RAM.
 | Prolly key | 1,024 bytes | `MAX_KEY` |
 | Prolly node | 16 KiB when written; readers accept up to 32 KiB | `NODE_MAX`, `MAX_NODE_MAX` |
 | Root record | 197 bytes | `crates/metadata/src/store.rs` |
-| Store header (`FORMAT` file) | 64 KiB | `MAX_HEADER` in `crates/slicefs-cli/src/header.rs` |
+| Store header (`FORMAT` file) | 64 KiB | `MAX_HEADER` in `crates/slicefs/src/header.rs` |
 | Length of one xattr name | 1 to 255 bytes | `XATTR_NAME_MAX` in `crates/metadata/src/xattr.rs` |
 | Xattrs per file, and their total size | no limit; memory per call is bounded | "Xattrs" below |
 

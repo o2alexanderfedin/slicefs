@@ -101,7 +101,7 @@ went with it. The Miri gate for this crate runs the lock shim tests
 
 ### alloc_tune.rs: `mallopt` in `tune_at_start`
 
-- **File and item**: `crates/slicefs-cli/src/alloc_tune.rs`,
+- **File and item**: `crates/slicefs/src/alloc_tune.rs`,
   `tune_at_start`, `cfg(all(target_os = "linux", target_env = "gnu"))`.
   This is Linux-only code.
 - **What it does**: sets the glibc mmap threshold to 128 KiB.
@@ -136,7 +136,7 @@ went with it. The Miri gate for this crate runs the lock shim tests
 
 ### ctl.rs: `geteuid` in `euid`
 
-- **File and item**: `crates/slicefs-cli/src/ctl.rs`, `euid`.
+- **File and item**: `crates/slicefs/src/ctl.rs`, `euid`.
 - **What it does**: reads the effective user ID of the process. A mount
   start compares it with the owner of `<store>/ctl` and refuses a folder of
   another user (review WR-03 of Phase 35).
@@ -149,7 +149,7 @@ went with it. The Miri gate for this crate runs the lock shim tests
 
 ### host.rs: `gethostname` in `host_name`
 
-- **File and item**: `crates/slicefs-cli/src/host.rs`, `host_name`.
+- **File and item**: `crates/slicefs/src/host.rs`, `host_name`.
 - **What it does**: reads the host name of the machine. A writable mount
   writes the branch with that name, made a valid branch name by `branch_of`
   (plan 41-17).
@@ -164,7 +164,7 @@ went with it. The Miri gate for this crate runs the lock shim tests
 
 ### fuset_watch.rs: `getfsstat` in `is_mounted`
 
-- **File and item**: `crates/slicefs-cli/src/fuset_watch.rs`,
+- **File and item**: `crates/slicefs/src/fuset_watch.rs`,
   `is_mounted`. The module is `cfg(target_os = "macos")`.
 - **What it does**: reads the kernel mount table and compares each mount
   point with the path.
@@ -187,7 +187,7 @@ went with it. The Miri gate for this crate runs the lock shim tests
 
 ### content.rs: `statvfs` in `fs_space`
 
-- **File and item**: `crates/slicefs-cli/src/content.rs`, `fs_space`
+- **File and item**: `crates/slicefs/src/content.rs`, `fs_space`
   (two `unsafe` blocks; the temp space check of the sorters of the chunk
   store uses it).
 - **What it does**: reads the free and total blocks of the file system
@@ -200,7 +200,7 @@ went with it. The Miri gate for this crate runs the lock shim tests
 
 ### signals.rs: `errno` and `write` in the handler `on_signal`
 
-- **File and item**: `crates/slicefs-cli/src/signals.rs`, `on_signal` and
+- **File and item**: `crates/slicefs/src/signals.rs`, `on_signal` and
   `errno_ptr` (`__errno_location` on Linux, `__error` on macOS).
 - **What it does**: saves `errno`, writes the signal number as one byte to
   the pipe, and restores `errno` (#197).
@@ -254,7 +254,7 @@ went with it. The Miri gate for this crate runs the lock shim tests
 
 ### unmount.rs: `kill` in `signal_pid`
 
-- **File and item**: `crates/slicefs-cli/src/unmount.rs`, `signal_pid`
+- **File and item**: `crates/slicefs/src/unmount.rs`, `signal_pid`
   (used by `kill_processes_at_mountpoint` for SIGTERM and SIGKILL, and by
   `fuset_watch.rs`).
 - **What it does**: sends a signal to one process.
@@ -269,7 +269,7 @@ went with it. The Miri gate for this crate runs the lock shim tests
 
 ### filesystem.rs: `statvfs` in `compute_statfs`
 
-- **File and item**: `crates/slicefs-cli/src/filesystem.rs`,
+- **File and item**: `crates/slicefs/src/filesystem.rs`,
   `compute_statfs` (two `unsafe` blocks).
 - **What it does**: reads the block numbers of the file system under the
   store for the FUSE `statfs` reply.
@@ -591,14 +591,6 @@ compares these lines with the code.
 - count: crates/metadata/src/store.rs 2
 - count: crates/metadata/tests/commit_bench.rs 1
 - count: crates/metadata/tests/xattr_memory_tests.rs 9
-- count: crates/slicefs-cli/src/alloc_tune.rs 4
-- count: crates/slicefs-cli/src/content.rs 2
-- count: crates/slicefs-cli/src/ctl.rs 1
-- count: crates/slicefs-cli/src/filesystem.rs 4
-- count: crates/slicefs-cli/src/fuset_watch.rs 1
-- count: crates/slicefs-cli/src/host.rs 1
-- count: crates/slicefs-cli/src/signals.rs 16
-- count: crates/slicefs-cli/src/unmount.rs 1
 - count: crates/slicefs-cli/tests/dirty_budget_tests.rs 9
 - count: crates/slicefs-cli/tests/fuse_mount_tests.rs 12
 - count: crates/slicefs-cli/tests/memory_bound_tests.rs 9
@@ -607,6 +599,14 @@ compares these lines with the code.
 - count: crates/slicefs-cli/tests/reply_after_locks.rs 2
 - count: crates/slicefs-cli/tests/signal_tests.rs 3
 - count: crates/slicefs-cli/tests/stress_harness.rs 2
+- count: crates/slicefs/src/alloc_tune.rs 4
+- count: crates/slicefs/src/content.rs 2
+- count: crates/slicefs/src/ctl.rs 1
+- count: crates/slicefs/src/filesystem.rs 4
+- count: crates/slicefs/src/fuset_watch.rs 1
+- count: crates/slicefs/src/host.rs 1
+- count: crates/slicefs/src/signals.rs 16
+- count: crates/slicefs/src/unmount.rs 1
 - count: crates/storage-engine/src/liveness.rs 2
 - count: vendor/fuser/examples/passthrough_fork.rs 3
 - count: vendor/fuser/examples/simple.rs 3

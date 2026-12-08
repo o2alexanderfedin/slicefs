@@ -4,7 +4,7 @@ This document gives the store header, the feature flags, the messages and
 the format policy of a SliceFS store. The format is not frozen yet: it can
 still change before a freeze, which is a later decision.
 
-The code is `crates/slicefs-cli/src/header.rs`.
+The code is `crates/slicefs/src/header.rs`.
 
 > From FORMAT 10 the text is an object of kind 10, named by the create-once
 > tag `sys/format`. There is no FORMAT file. Phase 43 updates the rest of
@@ -1075,7 +1075,7 @@ code is `RootState::encode` and `RootState::decode` in
 ### Ref files in the store
 
 `roots/<id>.lock` is the lock file of one ref. `<id>` is the ref ID in its
-hyphenated text (`RootLock::path` in `crates/slicefs-cli/src/roots.rs`). The
+hyphenated text (`RootLock::path` in `crates/slicefs/src/roots.rs`). The
 lock is a `flock` on the file, never the file alone: a file that no process
 holds means "not mounted".
 
@@ -1089,7 +1089,7 @@ holds means "not mounted".
 A holder that keeps the lock for more than 250 ms makes a take fail. On a
 file system with no `flock` there is no lock.
 
-`ctl/` is the request spool of a mount (`crates/slicefs-cli/src/ctl.rs`):
+`ctl/` is the request spool of a mount (`crates/slicefs/src/ctl.rs`):
 
 - A mount of a store that this release can write makes `ctl/` with mode
   0700, or sets that mode. A `ctl/` that is not a directory, or whose owner

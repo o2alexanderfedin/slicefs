@@ -251,7 +251,7 @@ content) are the same. `<dst>` keeps the node ID and the boundary salt of
 `<src>`: the commit objects carry the node ID, and the salt is the key of
 the metadata trees. The engine is `metadata::rehash` (it reads one
 `ChunkStore` and writes another), and the command is
-`slicefs-cli/src/rehash.rs`.
+`slicefs/src/rehash.rs`.
 
 ### Checks
 
